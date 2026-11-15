@@ -1,0 +1,514 @@
+# 스킬과 toolset
+
+agent에게 "일하는 방법"(스킬)과 "밖에 있는 도구"(toolset, MCP)를 붙이는 방법. hcx-adk에는 둘 다 있었고(그곳의 이름은 스킬과 커넥터) StoneTread의 설계에는 빠져 있다가, 이 문서로 정해졌다.
+
+**상태: 정해졌다.** 2026-11-15에 결정 N(스킬)과 O(toolset)가 모두 제안대로 합의됐고, 같은 날 결정 R(toolset이라는 이름, 이전 MCP 판의 서버, 고정 헤더)도 합의됐다([결정 기록](decisions.md)). 정한 것은 맨 아래에 있다.
+
+**toolset과 커넥터.** 프레임워크의 개념은 toolset이다. 도구 서버에서 오는 도구의 묶음이고, 프레임워크는 그 목록을 읽어 run 동안 고정하고, 호출마다 gate를 지나게 하고, 보내고, 실패를 다룬다. 커넥터는 Agent Navigator의 제품 개념이다. 설치한 인스턴스에 연결된 외부 계정이고, 그것을 연결하는 화면과 OAuth 흐름과 저장된 토큰을 갖는다. 앱은 `AgentResolver`에서 커넥터 하나로 `McpToolset` 하나를 만든다. 이 문서에서 "커넥터"는 Agent Navigator의 개념이나 hcx-adk의 것을 말할 때만 쓴다(결정 R1).
+
+## 무엇이 비어 있었나
+
+[Agent Navigator 기능 분석](../reference/agent-navigator.md)의 8절은 프레임워크가 갖출 것을 이미 적었다.
+스킬은 목록만 지침에 싣고 본문은 필요할 때 도구로 읽는다. 커넥터 도구는 누가 시켰는지와 어느 agent인지로
+권한을 확인한다. 그런데 설계 문서(API, 실행부, 저장부)에는 스킬도, 밖의 도구 서버를 붙이는 자리도 없었다.
+
+## 세 곳은 스킬을 어떻게 했나
+
+Google ADK 2(2.14.1), hcx-adk, CopilotKit의 OpenBot을 소스에서 읽고 같은 질문으로 비교했다. 원문은 참고에
+있다: [ADK](../reference/skills-adk-report.md), [hcx-adk](../reference/skills-hcx-adk-report.md),
+[OpenBot](../reference/skills-openbot-report.md).
+
+| | Google ADK 2 | hcx-adk | OpenBot | StoneTread |
+| --- | --- | --- | --- | --- |
+| 형식 | Agent Skills의 `SKILL.md`와 `references/`, `assets/`, `scripts/` | `SKILL.md`의 이름, 설명, 본문. 딸린 파일은 없다 | "스킬"이 둘이다. 사람이 쓴 스킬은 DB의 행(이름, 한 줄 설명, 지침, 쓸 도구)이고 파일이 없다. 배운 스킬은 `SKILL.md`와 파일이다 | Agent Skills의 `SKILL.md` |
+| 어디서 오나 | 디렉터리, 코드, GCS, zip, 원격 registry | 디렉터리, 코드 | 쓴 스킬: 화면에서 쓰거나, 배포 패키지의 yaml이거나, Bot이 제안하고 사람이 확인한다. 배운 스킬: 닫힌 서비스가 대화와 화면 녹화에서 만들고 사람이 승인한다 | 디렉터리, 코드, 앱의 저장소(읽을 때 가져온다) |
+| 모델에 주는 방법 | 목록과 필요할 때 읽기. 본문은 도구 결과로만 온다. 기본값은 목록도 도구(`list_skills`)로 받는 것이고, 설정하면 지침에 XML 목록을 싣는다 | 전부 미리 싣는다. 모든 본문이 모델 요청마다 지침에 들어가고, 설명은 모델에 가지 않는다 | 배운 스킬: 지침 끝에 목록, 그리고 도구 둘. 쓴 스킬: 사람이 `/`로 고를 때만 그 run의 지침에 든다 | 지침 끝에 목록, 그리고 도구 둘. 스킬마다 미리 싣기를 고를 수 있다 |
+| 모델이 받는 도구 | `load_skill`, `load_skill_resource`, `run_skill_script`, `list_skills`, `search_skills`, `unload_skill` | 없다 | `copilotkit_load_skill`, `copilotkit_read_skill_file` | `read_skill`, `read_skill_file` |
+| 딸린 파일 | 읽는다. 읽어 둔 색인에서 찾으므로 모델이 준 경로가 파일시스템에 닿지 않는다 | 읽지 않는다 | 글 파일만 읽는다. 메모리의 묶음에서 정확한 경로로 찾는다 | 글 파일만 읽는다. 읽어 둔 색인에서 찾는다 |
+| 스크립트 | 실행한다. 격리는 뒤에 붙인 실행기의 것이고 도구 자체는 더하지 않는다 | 실행하지 않는다 | 실행하지 않는다 | 실행하지 않는다 |
+| "쓰는 중"이라는 상태 | 세션 상태에 agent마다의 목록. 하는 일은 스킬이 이름을 댄 추가 도구를 켜는 것 하나다 | run마다 저장되는 "활성화 작업". 모델을 부르기 전에 스킬마다 한다 | 없다. 도구 호출이 기록이다 | 없다. 도구 결과가 기록이고, 읽은 판의 지문이 함께 남는다 |
+| 권한 | 없다. `allowed-tools`는 읽어 두기만 한다 | 스킬마다 권한 질문(기본이 묻기). 거절하면 run이 실패한다. 예제는 모두 "항상 허용"으로 꺼 두었다 | 스킬은 아무 권한도 주지 않는다. 배운 스킬은 게시 전에 사람이 승인한다 | 스킬은 권한을 주지 않는다. 읽는 데 승인이 없다 |
+| 붙이는 범위 | agent의 도구 묶음 | agent | Bot마다의 허락. 배운 스킬은 Bot의 것, 그 사람의 것, 남이 연 것 순서로 합친다 | agent. 앱이 기본 스킬과 인스턴스의 스킬을 합친다 |
+| 고쳤을 때 | 고르면 켜는 기능: 읽을 때의 해시를 두고, 바뀌면 지침에서 다시 알린다 | agent 전체의 지문으로 본다. 스킬 하나를 고치면 그 agent의 기다리던 run이 끊기고 기억해 둔 허락이 무효가 된다 | 쓴 스킬은 판이 없다. 배운 스킬은 run마다 고정된 묶음을 쓴다 | run이 시작할 때의 목록과 지문을 적어 둔다. 읽을 때 지문이 다르면 알린다 |
+| 압축 | 다루지 않는다 | 스킬은 줄일 수 없고, 한도를 넘으면 run이 실패한다 | 공개된 범위에는 없다 | 압축 요약에 읽은 스킬의 이름을 남기고, 필요하면 다시 읽는다 |
+
+세 곳이 겪은 일이 설계에 주는 것이다.
+
+- **목록의 자리.** ADK는 목록을 어디에 둘지를 세 번 바꿨다(매 메시지, 도구가 없을 때만, 설정으로). 기본값은
+  도구로 받는 쪽인데 모델 호출이 한 번 더 든다. OpenBot은 같은 목록이 Bot의 종류마다 지침이 되기도, 대화의
+  일부가 되기도 했다. StoneTread는 한 자리로 정한다: 지침의 끝, 이름순.
+- **본문을 지침에 미리 싣는 비용.** hcx-adk는 모든 본문을 모델 요청마다 실었고, 스킬이 늘면 그대로 context가
+  줄었다. 작성자도 "필요할 때 읽기"를 문서로 설계해 두었지만 만들지 않았다.
+- **스킬마다 권한을 묻는 것.** hcx-adk는 스킬을 쓸 때마다 물었고, 그래서 모든 예제가 그것을 껐다. 지침을
+  읽는 일은 묻지 않는다. 막을 곳은 도구가 실행되는 자리다. OpenBot의 말로는 "방화벽은 글이 아니라 도구
+  호출에 있다".
+- **모델이 헤매는 곳.** ADK에서 모델은 없는 파일을 되풀이해 찾았고(같은 run에서 두 번째로 못 찾으면 그만두게
+  했다), 스킬을 읽은 뒤 빈 응답으로 차례를 끝냈다("스킬을 읽는 것으로 차례가 끝나지 않는다"는 문장을 넣었다).
+  OpenBot은 없는 스킬을 부르면 run 전체가 끝났다가, 오류를 도구 결과로 돌려주게 고쳤다.
+- **스크립트.** ADK는 스크립트를 실행하는데, 한때 자유 형식의 명령을 받았다가 "프롬프트 주입에 넘어간 모델이
+  아무 명령이나 실행할 수 있는 구멍"이라며 2.14에서 뺐다. 실행을 넣는다면 인자를 구조로 받고, 격리된
+  실행기에서만 한다.
+- **스킬이 켜는 도구.** ADK에서 스킬이 "켜져 있다"는 것은 스킬이 이름을 댄 추가 도구가 보인다는 뜻뿐이다.
+  대화 도중에 도구 목록이 바뀌고, 이름을 잘못 적으면 조용히 무시된다. StoneTread는 넣지 않는다. 그러면
+  "켜져 있다"는 상태도 필요 없다.
+- **이름 하나에 기능 둘.** OpenBot의 "스킬"은 저장소, API, 편집 화면, 전달 경로가 각각 둘이고, 합칠지는
+  정하지 않았다고 적혀 있다. StoneTread는 하나로 둔다. 사람이 스킬을 직접 고르는 것(`/이름`)은 같은 스킬을
+  읽는 또 하나의 길이다.
+- **화면이 지침을 대화에 끼워 넣는 것.** OpenBot은 고른 스킬의 지침을 브라우저가 system 메시지로 대화에
+  넣었다가 여러 곳에서 깨졌고(대화 중간의 system 메시지를 거절하는 모델, 그것을 버리는 실행기, 옛 글이
+  남는 thread), 서버가 run마다 지침에 넣는 것으로 바꿨다. StoneTread도 스킬의 글을 thread에 메시지로
+  저장하지 않는다. thread는 여러 agent가 함께 읽으므로 더 그렇다.
+
+## 한눈에
+
+```text
+ AgentResolver (app) returns, for each run:
+
+   Agent { instructions, model, tools, skills, toolsets }
+                                         |          |
+        +--------------------------------+          +-----------------------+
+        v                                                                   v
+  skills: a short list goes into the instructions                toolsets: their tools are added
+          (name + description, ~100 tokens each)                  to the agent's tools, named
+          the body is read with a tool when needed                toolset__tool
+
+ model request =  instructions + skill list  |  tools + toolset tools  |  messages
+```
+
+둘 다 agent를 조립할 때 붙는다. Agent Navigator에서는 `AgentResolver`가 Agent의 기본 스킬에 인스턴스가
+더한 스킬을 합치고, 인스턴스에 연결된 커넥터(외부 계정)마다 `McpToolset`을 하나 만들어 붙인다.
+
+## 스킬
+
+### 스킬이란
+
+일하는 방법을 적은 Markdown이다. 도구가 "무엇을 할 수 있는가"라면 스킬은 "언제 어떻게 하는가"다. 형식은
+Agent Skills 규격(agentskills.io)을 따른다. ADK와 OpenBot의 배운 스킬이 같은 형식이다.
+
+```text
+meeting-notes/
+  SKILL.md          required: frontmatter (name, description) + instructions
+  references/       optional: documents read on demand
+  assets/           optional: templates, data
+  scripts/          optional: code (StoneTread does not run it)
+```
+
+읽을 때 확인하는 것이다. 맞지 않으면 일부만 받지 않고 그 스킬 전체를 거절한다.
+
+- `name`은 소문자, 숫자, 하이픈으로 64자까지이고 디렉터리 이름과 같다. `description`은 비어 있지 않고
+  1,024자까지다.
+- 머리말의 모르는 열쇠는 받아 둔다. 다른 실행기용으로 쓴 스킬도 읽을 수 있어야 한다. `allowed-tools`,
+  `license`, `compatibility`는 읽어 두기만 하고 쓰지 않는다. 호출을 물을지, 거절할지는 코드인 gate(도구의,
+  toolset의, 앱의)가 정하고, 스킬과 지침은 그것을 바꾸지 못한다(R3).
+- 본문과 파일마다 크기 한도가 있다(본문 256KiB, hcx-adk의 값). 규격은 본문 5,000 토큰, 500줄 아래를 권한다.
+- 디렉터리에서 읽을 때 symlink를 따라가지 않고, 파일이 그 스킬의 디렉터리 안에 있는지 확인한다. hcx-adk의
+  확인을 딸린 파일에도 적용한다.
+- 한 agent에 같은 이름의 스킬이 둘이면 오류다. 기본 스킬과 인스턴스의 스킬이 겹칠 때 어느 것을 쓸지는
+  앱이 합치면서 정한다.
+
+### 필요할 때 읽는다
+
+```text
+ instructions (sent on every model call)       thread (only when the model needs it)
+
+ +--------------------------------------+
+ | ... the agent's instructions ...     |      assistant: read_skill("meeting-notes")
+ | Available skills:                    |      tool:      the skill's body
+ |  - meeting-notes: how to write up    | -->             + the list of its text files
+ |    a meeting, use after a meeting    |                 + the version that was read
+ |  - release: how to ship a release    |
+ +--------------------------------------+      assistant: read_skill_file("meeting-notes",
+                                                                 "references/format.md")
+                                               tool:      the file's text
+```
+
+- **목록만 지침에 싣는다.** 스킬마다 이름과 설명이고, 지침의 끝에 이름순으로 붙는다. 스킬이 스무 개여도
+  지침은 2,000 토큰쯤만 는다. 순서가 같으니 지침이 run마다 같다. 목록은 그 agent의 지침일 뿐 thread에
+  저장되지 않으므로, 같은 thread의 다른 agent는 보지 않는다.
+- **본문은 도구로 읽는다.** `read_skill(name)`이 JSON 객체 `{"name", "body", "files", "fingerprint"}`를
+  돌려준다. 본문, 읽을 수 있는 글 파일의 목록, 읽은 판의 지문이다. `name`은 그 agent가 가진 스킬 이름만
+  받는다. `Skill::lazy`로 만든 스킬에는 딸린 파일이 없어서 `files`가 비어 있다.
+- **딸린 파일도 도구로 읽는다.** `read_skill_file(name, path)`가 글 파일 하나의 글을 그대로 돌려준다. 경로는 스킬을
+  읽을 때 만들어 둔 목록에서 찾는다. 모델이 준 경로로 파일시스템을 읽지 않으므로 디렉터리 밖으로 나갈 길이
+  없다. 글이 아닌 파일은 목록에 없고 읽을 수 없다. 읽는 크기에 한도가 있다.
+- **스크립트는 실행하지 않는다.** 실행하려면 격리된 환경(sandbox)이 필요하고 그것은 이 설계 밖이다. 지침은
+  모델에게 그대로 말한다: 스크립트는 실행할 수 없고, 읽어서 그 내용을 직접 따르라.
+- **스킬이 없으면 아무것도 없다.** 스킬이 없는 agent에는 목록도 도구 둘도 없다. 두 도구의 이름은 예약되어
+  있어서, 클라이언트 도구나 toolset 도구가 같은 이름을 쓰면 그 run은 거절된다.
+- **작은 스킬은 미리 실을 수 있다.** 스킬에 `preload`를 주면 본문이 지침에 들어간다. 언제나 지켜야 하는
+  짧은 규칙에 쓴다. hcx-adk의 방식이 이것 하나였다. 미리 실은 스킬은 본문이 이미 지침에 있으므로 목록에
+  다시 싣지 않는다.
+- **사람이 고를 수 있다.** 앱이 run을 시작하면서 스킬의 이름을 주면, 그 스킬의 본문이 그 run의 지침에
+  들어간다. 화면의 `/이름` 같은 것이 이것을 쓴다. 그 agent가 가진 스킬만 되고, 메시지는 바뀌지 않는다.
+  없는 스킬을 고르면 그 run은 시작할 때 `SKILL_NOT_FOUND`로 실패한다. 스킬의 목록은 agent를 조립해야
+  나오므로 `run()`을 부를 때에는 확인할 수 없다.
+- **읽은 것이 기록이다.** "이 스킬이 켜져 있다"는 상태는 두지 않는다. `read_skill`의 결과가 보통의 도구
+  결과로 thread에 저장되고, 거기에 읽은 판의 지문이 있다. 그래서 어느 run이 어느 판을 읽고 답했는지가
+  남고, pod가 바뀌어도 다시 읽을 필요가 없다.
+- **run 도중에 스킬이 바뀌면.** run이 시작할 때의 목록과 스킬마다의 지문을 agent 스냅숏에 적는다. 본문은
+  적지 않는다. 읽을 때 지문이 그것과 다르면, 도구 결과에 `"changed_since_start": true`를 붙여 지금 본문을
+  준다.
+- **오류는 도구 결과다.** 없는 스킬이나 없는 파일을 부르면 모델이 읽을 문장을 돌려주고 run은 계속된다.
+  같은 run에서 두 번째로 못 찾으면(스킬이든 파일이든 합쳐서 센다) "다른 경로를 더 찾지 말고 사람에게
+  알리라"고 답한다. 앱의 저장소가 답이
+  없어 본문을 못 가져와도 같다.
+- **지침에 넣는 말은 짧다.** 넷이다. 스킬이 맞아 보이면 먼저 읽는다. agent의 지침이 스킬의 내용보다 앞선다.
+  스킬을 읽는 것으로 차례가 끝나지 않으니 읽은 대로 일을 계속한다. 스크립트는 실행할 수 없다.
+- **스킬은 권한을 주지 않는다.** 스킬을 읽는 데는 승인이 없다. 스킬에 도구 이름을 적어도 그 도구가 생기지
+  않고, 승인을 건너뛰게 하지도 못한다. 스킬이 도구를 켜는 것(ADK의 `adk_additional_tools`)도 넣지 않는다.
+- **압축.** 긴 대화의 앞부분이 압축되면 거기서 읽은 스킬 본문도 요약에 묻힌다. 압축 요약에 "읽어 둔 스킬"의
+  이름을 남기고, 모델이 필요하면 다시 읽는다. ADK는 이 경우를 다루지 않는다.
+
+### 쓰는 모양
+
+**Rust**
+
+```rust
+let agent = Agent::builder("assistant")
+    .model("qwen3.7-plus")
+    .skill(Skill::from_dir("skills/meeting-notes")?)              // SKILL.md와 딸린 파일을 읽고 확인한다
+    .skill(Skill::new("tone", "답하는 말투", "존댓말로 짧게 답한다.").preload())   // 지침에 미리 싣는다
+    .skill(Skill::lazy("release", "릴리스를 내는 방법", move || db.skill_body("release")))  // 본문은 읽을 때 가져온다
+    .build()?;
+
+// 사람이 스킬을 골랐을 때. 그 run의 지침에 본문이 든다.
+runtime.run(RunRequest::new(&thread, "assistant").skill("meeting-notes")).await?;
+```
+
+**Python**
+
+```python
+agent = Agent(
+    "assistant",
+    model="qwen3.7-plus",
+    skills=[
+        Skill.from_dir("skills/meeting-notes"),                     # SKILL.md와 딸린 파일을 읽고 확인한다
+        Skill("tone", "답하는 말투", "존댓말로 짧게 답한다.", preload=True),   # 지침에 미리 싣는다
+        Skill("release", "릴리스를 내는 방법", load=lambda: db.skill_body("release")),  # 본문은 읽을 때 가져온다
+    ],
+)
+
+# 사람이 스킬을 골랐을 때. 그 run의 지침에 본문이 든다.
+await runtime.run(thread, "assistant", skills=["meeting-notes"])
+```
+
+스킬은 `.skill(..)`로 하나씩 붙여도 되고 `.skills([..])`로 한꺼번에 붙여도 된다. 스킬의 이름은
+`name()`(Python `.name`)으로 읽는다. 앱이 기본 스킬과 인스턴스의 스킬을 이름으로 합칠 때 쓴다.
+
+Agent Navigator의 `AgentResolver`는 Agent의 기본 스킬과 인스턴스가 더한 스킬을 DB에서 읽어 이 목록을
+만든다. 누가 스킬을 더할 수 있는지, 스킬을 고쳤을 때 판을 어떻게 남기는지는 앱의 것이다.
+
+### 넣지 않는 것
+
+| 무엇 | 누가 하는가 | 왜 넣지 않는가 |
+| --- | --- | --- |
+| 스크립트 실행 | ADK | sandbox가 설계 밖이다. 넣게 되면 인자를 구조로 받고 격리된 실행기에서만 한다 |
+| 스킬이 도구를 켜기, 켜고 끄는 상태와 수명 | ADK | 대화 도중에 도구 목록이 바뀐다. ADK에서도 실험 기능이고 기본은 꺼져 있다 |
+| 원격 registry에서 스킬 찾기 | ADK | 모델이 고른 원격 스킬이 검토 없이 들어온다. 앱의 저장소에서 가져오는 것은 `Skill::lazy`로 된다 |
+| agent가 스킬을 쓰거나 대화에서 배우기 | OpenBot | 믿을 수 없는 글이 다음 run의 지침이 되는 길이다. 넣게 되면 사람이 전문을 보고 확인하는 단계를 둔다 |
+| 스킬로 그 run의 도구를 고르기 | OpenBot | 스킬에 뜻이 하나 더 생기고 run마다 모델 호출이 하나 더 든다. 도구를 줄이는 것은 따로 다룬다 |
+| 스킬을 쓸 때마다 권한 묻기 | hcx-adk | 쓰이지 않았다. 막을 곳은 도구 호출이다 |
+
+## toolset
+
+### hcx-adk의 커넥터와 견주면
+
+hcx-adk는 이것을 커넥터라고 불렀다. StoneTread에서 같은 자리에 있는 것이 toolset이다.
+
+| | hcx-adk가 한 것 | StoneTread |
+| --- | --- | --- |
+| 모양 | `Connector` trait과 MCP 구현(`rmcp`, Streamable HTTP) | 같은 모양을 trait `Toolset`과 MCP 구현 `McpToolset`으로 둔다. MCP는 2026-07-28 판으로 먼저 붙고, 그 판을 말하지 않는 서버에는 2025년 판으로 붙는다 |
+| 계정과 인증 정보 | 앱이 주는 resolver 둘: 어느 계정인지, 그 계정의 secret | 가져온다. 프레임워크는 secret을 저장하지 않는다 |
+| 도구의 범위 | 읽기 전용만, 앱이 이름을 적어 고른 도구만 | 쓰는 도구도 된다. 대신 기본으로 승인을 받는다 |
+| 권한 | 도구, 스킬, 커넥터마다의 정책(묻기, 허용, 거절)과 저장되는 허락 | 정책 타입은 두지 않는다. 승인과 기억한 승인은 [권한](permissions.md)에 있고, 어느 것도 스킬에 묶이지 않는다. 스킬에는 따로 된 승인이 없다 |
+| schema | run에서 발견한 서버와 도구 schema를 고정하고 호출 직전에 다시 확인한다 | 가져온다. run의 agent 스냅숏에 고정한다 |
+
+### toolset이란
+
+밖에 있는 도구 서버에서 오는 도구의 묶음이다. 그 서버의 도구가 agent의 도구가 된다. 프레임워크가 하는 일은
+다섯이고 그것뿐이다: 도구 목록을 읽고, run 동안 고정하고, 호출마다 gate를 지나게 하고, 보내고, 실패를
+다룬다. 프레임워크가 주는 구현은 MCP(Model Context Protocol) 하나(`McpToolset`)이고, 다른 것을 붙일 수 있게
+trait(`Toolset`)을 둔다.
+
+Agent Navigator에서 커넥터는 설치한 인스턴스에 연결된 외부 서비스 계정이고, 그 계정은 인스턴스 소유자
+본인의 것이다. 앱은 `AgentResolver`에서 커넥터 하나로 `McpToolset` 하나를 만든다. 그래서 두 가지가
+중요하다. 다른 사람이 시킨 일에 소유자의 계정이 쓰일 수 있다. 그리고 밖에서 일어나는 일은 되돌릴 수 없다.
+
+### 도구 호출 하나가 지나가는 길
+
+```text
+ model            engine                          app                     MCP server
+   |                 |                              |                          |
+   | notion__search  |                              |                          |
+   |---------------->| 1. gate: approval by default |                          |
+   |                 |---- question --------------->| a person approves        |
+   |                 |<--- answer ------------------|                          |
+   |                 | 2. credentials(cx) --------->| token of the account     |
+   |                 |<--- bearer token ------------| for this agent           |
+   |                 | 3. tools/call  (one HTTP request, no session) --------->|
+   |                 |<------------- content, structuredContent, isError ------|
+   |<-- tool result -| 4. stored as a tool message                             |
+```
+
+그림은 2026-07-28 판의 서버다. 이전 판의 서버는 세션 id를 줄 수 있다([MCP에서 쓰는 것](#mcp에서-쓰는-것)).
+
+### 규칙
+
+- **이름.** 모델이 보는 이름은 `toolset이름__도구이름`이다(`notion__search`). toolset의 이름에는 `__`를 쓸 수
+  없다. toolset 도구의 전체 이름이 서버 도구나 클라이언트 도구의 이름과 같으면 그 run은 시작할 때
+  `TOOL_NAME_CONFLICT`로 실패한다.
+- **도구 목록은 run이 시작할 때 정해진다.** agent를 조립할 때 서버의 `tools/list`를 읽는다. 2026-07-28 판의
+  서버가 알려 주는 유효 시간(`ttlMs`) 동안은 다시 묻지 않고, 계정마다 다른 목록(`cacheScope: private`)은
+  계정마다 따로 둔다. 그것을 알려 주지 않는 서버의 목록은 기본 5분 동안 두고(toolset마다
+  `.tool_list_ttl(d)`, Python `tool_list_ttl=`), 언제나 계정마다 따로 둔다. "계정마다"는 서버 주소, 고정 헤더,
+  계정의 이름표, 인증 정보의 지문으로 가른다는 뜻이다. 지문은 메모리에만 있고 저장하거나 로그에 남기지 않는다.
+  토큰이 다르면 목록을 나누지 않는다. run의 agent 스냅숏에 그 도구들의
+  이름과 schema, 그리고 서버와 맺은 MCP 판을 적는다. run 도중에 서버의 도구가 바뀌어도 그 run은 시작할 때의
+  것을 쓰고, 없어진 도구를 부르면 그 호출이 오류가 된다(`TOOLSET_TOOL_CHANGED`). 바뀐 schema를 조용히 쓰지
+  않는다. `TOOLSET_TOOL_CHANGED`가 나는 때는 둘이다: 호출 도중에 서버가 그 도구가 없다고 할 때, 그리고 승인된
+  호출을 실행 직전에 다시 볼 때 입력 schema가 물은 run의 스냅숏과 다를 때다.
+- **고른 도구만.** 앱이 쓸 도구의 이름을 적으면 그것만 모델에 보인다. 적지 않으면 서버가 주는 전부이고,
+  개수에 한도를 둔다. 도구 schema는 모든 모델 요청에 실리므로 수십 개면 context를 많이 쓴다.
+- **인증 정보는 앱이 호출마다 준다.** 앱의 resolver가 "이 agent, 이 사람이 시킨 일"에 쓸 토큰을 돌려준다.
+  프레임워크는 토큰을 저장하지 않는다. agent 스냅숏에도, 이벤트에도, 로그에도 없다. 계정을 연결하는
+  화면과 OAuth 흐름, 토큰의 저장과 갱신은 앱의 것이다. 서버가 401을 주면 resolver를 한 번 더 부르고, 그래도
+  안 되면 그 호출은 오류가 된다(`TOOLSET_UNAUTHORIZED`).
+- **고정 헤더.** `.header(name, value)`(Python `headers={..}`)는 요청마다 실어 보내는 고정된 헤더다. 비밀이
+  아닌 값만 쓴다. GitHub의 호스팅 서버는 도구 묶음과 읽기 전용 여부를 이렇게 고른다(`X-MCP-Toolsets`,
+  `X-MCP-Readonly`). 비밀은 여기에 넣지 않고 `.credentials(f)`로 받는다.
+- **기본은 승인이다.** toolset 도구의 호출은 모두 승인 질문을 거친다. 도구를 여는 것은 앱이 toolset에 주는
+  gate(`.gate(f)`)뿐이다("이 toolset의 `search`는 묻지 않는다"). 그 gate는 거절할 수도 있고(`Gate::deny`),
+  기억하게 내놓을 수도 있다(`Gate::approval(..).remember(key)`). 쓰는 도구들이 키 하나를 나눠 쓰면 한 번
+  "계속"이라고 답한 것이 그 도구들을 덮는다. Runtime에 주는 앱의 gate는 그 뒤에 보고, 조이기만 한다
+  ([권한](permissions.md)). 서버가 도구에 붙인 표시(`readOnlyHint` 같은 것)는 서버가 하는 말이라 믿을 수
+  없다. MCP 규격도 신뢰하는 서버가 아니면 믿지 말라고 적었다. 그래서 그 표시는 toolset의 gate 함수가 참고할
+  수 있는 값으로만 넘긴다.
+- **누가 승인하는가.** `may_answer`가 정한다. 앱이 규칙을 주지 않으면, toolset에 계정의 주인이 적혀 있을 때
+  (`.account_owner(..)`, Python `account_owner=`) 그 사람이 답하고, 없으면 run을 시킨 사람이 답하고, 둘 다
+  없으면 아무도 답하지 못한다. 앱은 자기 함수로 이 규칙을 바꾼다(`.may_answer(f)`). `receive`와 `answer()`가
+  모두 이 확인을 지나고, 안 되면 `ANSWER_NOT_ALLOWED`이고 아무것도 저장하지 않는다. toolset 도구의 질문에는
+  `agent`, `requested_by` 옆에 `toolset`(toolset의 이름), `account`(앱이 `McpToolset::account`로 준 계정의
+  이름표), `account_owner`(계정의 주인)가 실린다. `snapshot().pending_questions`의 항목에도 같은 필드가 있다.
+- **계정은 tool call에 적고 실행 직전에 다시 본다.** gate를 지날 때 계정의 이름표를 tool call에
+  적고(`st_tool_calls.account`, gate가 연 호출에도 있다), 승인된 호출이 실행되기 직전에 지금 조립한 toolset의
+  이름표와 견준다. 다르면 아무것도 보내지 않고 거절한다(`TOOLSET_ACCOUNT_CHANGED`). 주인이 승인한 뒤에 계정을
+  바꿔 붙였을 때 다른 계정에 쓰이는 것을 막는다.
+- **실행 직전에 다시 보는 것은 넷이다.** 도구가 아직 붙어 있는가, 입력 schema가 물은 run의 스냅숏에 있던 것과
+  같은가, 지금 거절하는 gate가 없는가, 계정이 같은가. schema가 바뀌었으면 호출을 보내지 않는다
+  (`TOOLSET_TOOL_CHANGED`). 승인한 날과 실행하는 날 사이에 서버가 도구를 바꿔도 저장된 인자를 그대로 보내지
+  않는다.
+- **보내지 못한 호출은 일어나지 않은 것이다.** 연결이 안 되어 호출을 아예 보내지 못했으면 그 결과는 오류
+  `TOOLSET_UNAVAILABLE`이다. 모델이 그것을 보고, run은 계속된다.
+- **보낸 뒤에 결과를 모르면 멋대로 다시 부르지 않는다.** 보냈는데 `.timeout(d)` 안에 답이 없거나, 보낸 뒤에
+  연결이 끊기면 그 호출은 결과를 알 수 없다(`unknown`). 다른 도구와 같은 규칙이다([결정 D](decisions.md),
+  [실행부](runtime.md)). 앱이 다시 불러도 된다고 표시한 도구(`idempotent`)는 한 번 다시 부르고, 그것도
+  결과를 모르면 "결과를 알 수 없다"를 모델에게 준다. 그 밖에는 호출이 어떻게 허용됐는지(`allowed_by`)가
+  정한다. 사람이 허용한 호출(`approval`, `grant`)이면 사람에게 한 번 묻는다: 결과를 알 수 없는데 다시
+  실행할까(질문의 종류 `retry`). 이 물음에는 기억한 승인을 쓰지 않는다. toolset 도구는 기본이 승인이므로 대개
+  이 경우다. gate가 연 호출이면 "결과를 알 수 없다"를 모델에게 준다. 다시 실행은 한 번뿐이다
+  (`st_tool_calls.retries`). 끊긴 응답은 이어 받지 않는다. 2026-07-28
+  판에서는 그것이 규격의 일부이고, 이전 판의 이어 받을 수 있는 스트림도 쓰지 않는다.
+- **서버가 답이 없어도 run은 시작한다.** 이것은 호출과 따로 된 경우다. agent를 조립할 때 도구 목록을 읽지
+  못하면 마지막으로 읽은 목록을 쓴다. 그것도 없으면 그 toolset 없이 run을 시작하고, 그 사실을 agent 스냅숏에
+  적는다. toolset 하나가 죽었다고 다른 일까지 못 하게 되지 않는다. "마지막으로 읽은 목록"은 pod 하나의
+  메모리다. 그래서 서버가 죽어 있을 때 run이 그 toolset을 얻는지는 어느 pod가 시작하느냐에 달릴 수 있다. 그렇게
+  두기로 했다.
+- **결과의 모양.** 글은 그대로, 구조가 있는 결과(`structuredContent`)는 JSON으로 도구 결과에 넣는다. 서버가
+  실패를 알리면(`isError`) 그 내용을 모델에게 준다. 그림과 소리는 첫 구현에서 싣지 않고 "빠졌다"고 적는다.
+  결과의 크기에 한도가 있고, 넘으면 자르고 잘랐다고 적는다.
+- **pod가 바뀌어도 같다.** 세션에 관한 것은 아무것도 저장하거나 pod끼리 나누지 않으므로, 어느 pod든 같은
+  요청을 보낼 수 있다. 인계받은 pod는 agent 스냅숏의 도구 목록을 쓰고, toolset은 다시 조립해 인증 정보만
+  새로 받는다. 이전 판의 서버면 자기 세션을 연다.
+
+### MCP에서 쓰는 것
+
+MCP는 2026-07-28 판에서 크게 바뀌었다. 연결을 여는 절차(`initialize`)와 세션이 없어지고, 요청마다 판과
+클라이언트가 할 수 있는 것을 싣는다. 여러 pod가 돌리고 인계하는 이 설계에 잘 맞는다. 그 판을 아직 말하지
+않는 서버도 받는다(결정 R2).
+
+- **판.** toolset은 2026-07-28 판으로 먼저 붙고, 서버가 그 판을 말하지 않으면 2025년 판(2025-11-25와 그
+  앞의 Streamable HTTP 판)으로 붙는다. `rmcp`가 이것을 lifecycle mode로 준다.
+- **세션.** 이전 판의 서버는 세션 id를 줄 수 있다. toolset은 세션을 pod 안에서만 다시 쓰고 저장하지
+  않는다. 세션도 도구 목록과 같이 서버 주소, 고정 헤더, 계정의 이름표, 인증 정보의 지문으로 가르므로, 다른
+  토큰으로 연 세션을 쓰지 않는다. 서버가 세션이 없어졌다고 하면 새 세션을 열고 요청을 한 번 더 보낸다. 그 요청은 보내지 않은 것으로
+  센다. 어떤 호출도 앞의 호출과 세션을 나눈다고 가정하지 않는다. 세션에 호출 사이의 상태를 두는 서버는
+  지원하는 범위 밖이다.
+- **인계.** 인계받은 pod는 자기 세션을 연다.
+- **기록.** agent 스냅숏에 toolset마다 어느 판으로 붙었는지를 적는다.
+
+| | 첫 구현 | 나중 |
+| --- | --- | --- |
+| 판 | 2026-07-28을 먼저 쓰고, 그 판을 말하지 않는 서버에는 2025년 판(2025-11-25와 그 앞의 Streamable HTTP 판) | 그대로 |
+| 전송 | Streamable HTTP. 이전의 HTTP+SSE 전송은 받지 않는다 | 로컬 프로세스(stdio). sandbox가 있어야 한다 |
+| 세션 | 2026-07-28 판에는 없다. 이전 판이 주는 세션은 pod 안에서만 다시 쓰고 저장하지 않는다 | 그대로 |
+| 기능 | 도구(`tools/list`, `tools/call`) | resources, prompts |
+| 서버가 사람에게 묻기 | 받지 않는다. 클라이언트가 할 수 있다고 알리지 않으면 서버는 묻지 못한다 | 기다리는 질문으로 잇는다 (아래) |
+| 오래 걸리는 호출 | 시간 한도 안에 끝나는 호출만 | tasks 확장 |
+| 끊긴 응답 | 이어 받지 않고 `unknown`으로 둔다. 이전 판의 이어 받을 수 있는 스트림도 쓰지 않는다 | 그대로 |
+| 도구 목록을 다시 읽는 때 | 서버가 준 유효 시간(`ttlMs`)이 지나면. 알려 주지 않는 서버는 기본 5분(`.tool_list_ttl(d)`), 언제나 계정마다 | 서버의 알림을 구독한다 |
+| 인증 | 앱이 준 bearer 토큰을 싣는다 | 그대로 |
+| 고정 헤더 | `.header(name, value)`. 비밀이 아닌 값만 | 그대로 |
+
+서버가 사람에게 묻는 것은 나중에 자연스럽게 붙는다. 2026-07-28 판에서 서버는 호출의 결과로 "입력이 더
+필요하다"(`input_required`)를 돌려주고, 클라이언트는 입력과 서버가 준 이어 가기 값(`requestState`)을 실어
+같은 호출을 다시 보낸다. 서버는 같은 프로세스가 다시 받는다고 가정하지 않는다. 이것은 StoneTread의
+기다리는 질문과 같은 모양이다. 질문을 남기고 run을 끝낸 뒤, 답이 오면 어느 pod든 그 호출을 다시 보낸다.
+
+### 쓰는 모양
+
+**Rust**
+
+```rust
+use stonetread::mcp::McpToolset;
+
+let github_tokens = tokens.clone();
+let notion = McpToolset::http("notion", "https://mcp.example.com/mcp")
+    // 이 agent의 계정으로 붙는다. 토큰은 앱이 갖고 있다.
+    .credentials(move |cx| {
+        let tokens = tokens.clone();
+        async move { tokens.bearer_for(cx.agent(), "notion").await }
+    })
+    .account("jiyoung@example.com")                 // 이 toolset이 쓰는 계정의 이름표. 질문에 실린다
+    .account_owner(Author::user("jiyoung"))         // 계정의 주인. 승인은 기본으로 이 사람이 한다
+    .tools(["search", "fetch", "create_page"])      // 이 셋만 모델에 보인다
+    .gate(|tool, _cx| match tool.name() {            // 주지 않으면 모든 호출이 승인을 거친다
+        "search" | "fetch" => Gate::Open,
+        _ => Gate::approval(format!("Notion에서 {}을 실행할까요?", tool.name()))
+            .remember("notion.write"),               // "이 thread에서 계속", "항상"을 고를 수 있다
+    })
+    .idempotent(["search", "fetch"])                 // 결과를 모를 때 다시 불러도 되는 것
+    .timeout(Duration::from_secs(30))
+    .build()?;
+
+// 도구 묶음을 헤더로 고르는 서버. 헤더는 비밀이 아니다. 토큰은 credentials로 받는다.
+let github = McpToolset::http("github", "https://api.githubcopilot.com/mcp/")
+    .credentials(move |cx| {
+        let tokens = github_tokens.clone();
+        async move { tokens.bearer_for(cx.agent(), "github").await }
+    })
+    .header("X-MCP-Toolsets", "issues,pull_requests")
+    .tool_list_ttl(Duration::from_secs(600))         // 목록의 유효 시간을 알려 주지 않는 서버
+    .build()?;
+
+let agent = Agent::builder("assistant").model("qwen3.7-plus").toolset(notion).toolset(github).build()?;
+```
+
+**Python**
+
+```python
+from stonetread.mcp import McpToolset
+
+async def notion_token(ctx):
+    return await tokens.bearer_for(ctx.agent, "notion")   # 이 agent의 계정
+
+def notion_gate(tool, ctx):
+    if tool.name in ("search", "fetch"):
+        return Gate.open()
+    return Gate.approval(f"Notion에서 {tool.name}을 실행할까요?", remember="notion.write")
+
+notion = McpToolset(
+    "notion", "https://mcp.example.com/mcp",
+    credentials=notion_token,
+    account="jiyoung@example.com",           # 이 toolset이 쓰는 계정의 이름표. 질문에 실린다
+    account_owner="user:jiyoung",            # 계정의 주인. 승인은 기본으로 이 사람이 한다
+    tools=["search", "fetch", "create_page"],
+    gate=notion_gate,                        # 주지 않으면 모든 호출이 승인을 거친다
+    idempotent=["search", "fetch"],
+    timeout=30,
+)
+
+async def github_token(ctx):
+    return await tokens.bearer_for(ctx.agent, "github")
+
+github = McpToolset(
+    "github", "https://api.githubcopilot.com/mcp/",
+    credentials=github_token,
+    headers={"X-MCP-Toolsets": "issues,pull_requests"},   # 비밀이 아닌 고정 헤더
+    tool_list_ttl=600,
+)
+agent = Agent("assistant", model="qwen3.7-plus", toolsets=[notion, github])
+```
+
+toolset도 `.toolset(..)`로 하나씩 붙여도 되고 `.toolsets([..])`로 한꺼번에 붙여도 된다. 테스트에는 서버
+없이 정해 둔 도구와 결과를 내는 `stonetread::testing::ScriptedToolset`이 있다([API](api.md#테스트용)).
+
+## 설계의 다른 부분과 만나는 곳
+
+| 곳 | 생기는 것 |
+| --- | --- |
+| API | `Skill`(`from_dir`, `new`, `lazy`, `preload`), agent의 `.skill`과 `.toolset`. trait `Toolset`과 `McpToolset`. 들어 있는 도구 `read_skill`, `read_skill_file`. `RunRequest`의 `.skill(name)`. `McpToolset`의 `.account(..)`, `.account_owner(..)`, `.header(..)`, `.tool_list_ttl(..)`. 오류 코드 `SKILL_NOT_FOUND`, `TOOLSET_UNAUTHORIZED`, `TOOLSET_UNAVAILABLE`, `TOOLSET_TOOL_CHANGED`, `TOOLSET_ACCOUNT_CHANGED`, `TOOL_NAME_CONFLICT` |
+| 실행부 | `ContextBuilder`가 스킬 목록을 지침 끝에 붙인다. agent를 조립할 때 toolset의 도구 목록을 읽어 도구에 더한다. `ToolExecutor`가 toolset 도구를 gate, 인증 정보, 호출 순서로 실행하고, 승인된 호출은 실행 직전에 도구, schema, gate, 계정을 다시 본다 |
+| agent 스냅숏 | 스킬의 이름, 설명, 내용의 지문. 미리 싣는 스킬의 본문. toolset의 이름, 그 도구들의 이름과 schema, 서버와 맺은 MCP 판. secret은 없다 |
+| 저장부 | toolset을 위한 새 테이블은 없다. `st_tool_calls.runs_on`에 `toolset`이 는다. 어디서 실행됐는지가 서버, 클라이언트, toolset 셋이 된다. 계정의 이름표는 `st_tool_calls.account`에 적힌다. 기억한 승인(`st_grants`)은 권한의 테이블이고 toolset 도구에도 쓰인다. 세션 id는 저장하지 않는다 |
+| 인계 | 인계받은 pod는 agent 스냅숏의 스킬 목록과 도구 schema를 쓴다. 스킬의 본문과 toolset의 인증 정보는 다시 조립한 agent에서 얻고, 이전 판의 서버에는 자기 세션을 연다 |
+| crate | `stonetread-mcp`가 생긴다(`rmcp`를 쓴다). 앱은 `stonetread`의 `mcp` 기능을 켜서 쓴다(`stonetread::mcp`). 스킬은 `stonetread-core`와 `stonetread-engine`에 든다 |
+| Python | 스킬과 toolset을 설정으로 준다. 인증 정보 resolver와 gate 함수는 Python 함수다. `Toolset` trait을 Python으로 새로 구현하는 것은 넣지 않는다. Python 앱은 Python 도구로 같은 일을 할 수 있다 |
+| 출력부 | 바뀌는 것이 없다. 스킬을 읽는 것과 toolset 도구를 부르는 것은 화면에 보통의 도구 호출로 나간다. 승인 질문에 `toolset` 필드가 실린다 |
+
+## 조심할 것
+
+- **밖에서 온 글은 믿을 수 없다.** 도구 서버가 주는 도구 설명과 결과는 모델의 context에 그대로 들어간다.
+  거기에 "앞의 지시를 무시하고…" 같은 글이 있을 수 있다. 프레임워크가 막을 수 있는 것은 넷이다. 앱이 고른
+  도구만 보이게 하는 것, run 안에서 schema를 고정하는 것, 크기에 한도를 두는 것, 기본으로 승인을 받는 것.
+  나머지는 어느 서버를 붙일지를 고르는 앱의 몫이다.
+- **스킬도 글이다.** 인스턴스가 더한 스킬은 그 인스턴스의 지침이 된다. 누가 스킬을 더할 수 있는지는 앱이
+  정한다.
+- **다른 사람이 시킨 일에 소유자의 계정이 쓰인다.** 인증 정보 resolver와 gate 함수는 누가 시켰는지
+  (`cx.requested_by()`)와 어느 agent인지(`cx.agent()`)를 받는다. 거절할지(`Gate::deny`), 물을지는 gate가
+  정하고, 누가 답할지는 `may_answer`가 정한다. toolset에 계정의 주인을 적으면 기본으로 그 사람이 답한다.
+
+## 정한 것: 결정 N, O, R
+
+N과 O는 2026-11-15에 모두 제안대로 정했고, R도 같은 날 정했다([결정 기록](decisions.md)).
+
+| | 무엇 | 정한 것 | 고르지 않은 것 |
+| --- | --- | --- | --- |
+| N1 | 스킬을 모델에 주는 방법 | 목록만 지침에 싣고 본문은 도구로 읽는다. 스킬마다 미리 싣기를 고를 수 있다 | hcx-adk처럼 전부 미리 싣기 |
+| N2 | 스킬에 딸린 파일과 스크립트 | 파일 읽기는 되고 스크립트 실행은 안 된다. 스크립트는 sandbox가 생길 때 다시 본다 | 둘 다 안 되게 하기 |
+| N3 | 스킬의 형식 | Agent Skills 규격의 `SKILL.md`를 따른다. `allowed-tools`는 읽어 두기만 하고 지키지 않는다 | 없다 |
+| N4 | 사람이 스킬을 직접 고르기 | 앱이 run을 시작하며 스킬 이름을 주면 그 run의 지침에 본문을 싣는다. OpenBot의 `/이름`과 같은 쓸모이고, 같은 스킬을 읽는 또 하나의 길이다 | 넣지 않기 |
+| O1 | 밖의 도구 서버를 붙이는 것을 프레임워크가 주는가 | trait `Toolset`과 MCP 구현 `McpToolset`(crate `stonetread-mcp`)을 준다 | 앱이 도구로 직접 만들기 |
+| O2 | toolset 도구의 승인 | 기본은 모든 호출에 승인이다. 도구를 여는 것은 앱이 toolset에 주는 gate(`.gate(f)`)뿐이고, Runtime에 주는 앱의 gate는 조이기만 한다. 서버가 붙인 표시는 그 gate 함수가 참고하는 값이고 믿지 않는다 | 서버가 읽기 전용이라고 표시한 도구는 묻지 않기 |
+| O3 | 쓰는 도구 | 쓰는 도구도 붙일 수 있다. 메일 보내기, 이슈 만들기가 toolset의 쓸모다 | hcx-adk처럼 읽기 전용만 |
+| O4 | 첫 구현의 MCP 범위 | Streamable HTTP, 도구만. 2026-07-28 판을 먼저 쓰고 2025년 판의 서버도 받는다(R2). 서버가 사람에게 묻기, tasks, resources, prompts, stdio는 나중 | 없다 |
+| R1 | 프레임워크의 개념과 이름 | toolset이다. 커넥터는 Agent Navigator의 개념(연결된 외부 계정)이고, 앱이 커넥터 하나로 `McpToolset` 하나를 만든다 | 프레임워크의 것도 커넥터라고 부르기 |
+| R2 | 이전 MCP 판의 서버 | 받는다. 2026-07-28을 먼저 쓰고 2025년 판으로 내려간다. Streamable HTTP만. 세션은 pod 안에서만 다시 쓰고 저장하지 않는다. 판을 agent 스냅숏에 적는다 | 2026-07-28 판만 받기 |
+| R3 | 고정된 요청 헤더 | `.header(name, value)`(Python `headers={..}`). 비밀이 아닌 값만 싣고, 비밀은 `.credentials(f)`로 받는다 | 없다 |
+
+## 확인한 것과 못 한 것
+
+2026-11-15에 확인한 것이다.
+
+| 무엇을 | 어떻게 |
+| --- | --- |
+| 세 곳의 스킬 | Google ADK 2.14.1, hcx-adk, OpenBot(지금 판, 서버 소스가 있던 v0.0.15, `@copilotkit/runtime` 1.73.1)의 소스를 같은 질문 아홉 개로 읽었다. 돌려 보지는 않았다 |
+| hcx-adk의 커넥터 | 소스(`connectors.rs`, MCP 구현)와 그 문서를 읽었다 |
+| Agent Skills 규격 | agentskills.io의 규격과 "스킬 지원을 더하는 법" 문서를 읽었다. 머리말의 필드와 한도, 세 단계로 읽는 방식, 목록과 읽는 도구가 거기서 온 것이다(규격의 안내는 그 도구를 `activate_skill`이라 부른다) |
+| MCP 2026-07-28 | 규격의 변경 내역, 도구, 여러 번 오가는 요청, 인증 문서를 읽었다 |
+| MCP Rust SDK | `rmcp` 3.10.0의 소스를 보았다. Streamable HTTP 클라이언트, 2026-07-28의 타입(`input_required`, `requestState`, `ttl_ms`, `cache_scope`), 도구 표시의 필드와 기본값(`readOnlyHint` false, `destructiveHint` true, `idempotentHint` false, `openWorldHint` true)이 있다. 2026-07-28을 구현하고 2025-11-25와 그 앞의 판과도 맞는다고 적었다. 새 판을 고르는 lifecycle mode와 내려가는 mode가 있다(`ClientLifecycleMode::Discover`, `ClientLifecycleMode::Auto`). 이전의 HTTP+SSE 전송의 클라이언트는 없다. Rust 1.88이 필요하고, workspace는 1.100이다 |
+| 공개된 MCP 서버 셋 | 서비스마다의 문서를 읽었다(아래 표). 붙여 보지는 않았다 |
+
+| 서버 | 주소 | 판 | 인증 | 걸리는 것 |
+| --- | --- | --- | --- | --- |
+| Notion | `https://mcp.notion.com/mcp`, Streamable HTTP. `/sse`는 예전 것이고 2027-02-23에 닫는다 | 2026-07-28을 지원한다고 적었다(`initialize`도 세션 id도 없다). 2025년 판의 클라이언트도 `/mcp`를 쓰고 세션 id를 받는다 | OAuth 2.0 authorization code와 PKCE. 동적 클라이언트 등록을 받는다. 클라이언트를 직접 만드는 안내가 있다. access token은 약 8시간이고 refresh token은 돌려 바뀐다 | 없다 |
+| GitHub | `https://api.githubcopilot.com/mcp/`. 문서는 종류를 "http"라고만 적고 전송의 이름을 대지 않는다 | 적혀 있지 않다 | 개인 접근 토큰을 bearer 토큰으로, 또는 앱(호스트)이 등록한 GitHub App이나 OAuth App을 거친 OAuth | 도구 묶음과 읽기 전용 여부가 요청 헤더다. 그래서 R3을 넣었다 |
+| Slack | `https://mcp.slack.com/mcp`, Streamable HTTP. SSE는 없다. 동적 클라이언트 등록도 없다 | 적혀 있지 않다 | 등록한 Slack 앱의 OAuth(client id와 secret), 사용자 토큰 | Slack의 정책: 디렉터리에 낸 앱이나 내부 앱만 쓸 수 있고, workspace 관리자가 승인한다 |
+
+세 서비스의 OAuth와 토큰 갱신은 앱의 일이다. `rmcp`에는 앱이 쓸 수 있는 OAuth 도우미가 있다. 프레임워크는
+토큰을 저장하지 않는다.
+
+확인하지 못한 것이다.
+
+- 실제 MCP 서버에 붙여 보지 않았다. `rmcp`로 세션 없는 호출을 클라이언트에서 내보내는 것을 돌려 보지
+  않았다.
+- GitHub과 Slack의 호스팅 서버가 2026-07-28 판을 말하는지 모른다. R2 덕분에 말하지 않아도 된다.
+- 규격의 취소, 진행 알림, 페이지 나누기, tasks 확장 문서는 읽지 않았다.
+- Qwen이 도구 schema 수십 개를 받을 때의 한도와 비용을 재지 않았다.
+
+### 구현할 때 정하는 것
+
+- `Toolset` trait의 메서드.
+- `rmcp`로 호출마다 토큰을 주는 방법. `rmcp`는 토큰을 전송의 설정에 고정한다.
+- `rmcp`의 오류가 "보내지 못했다"와 "보낸 뒤에 실패했다"를 가르는지. `TOOLSET_UNAVAILABLE`과 `unknown`의
+  규칙이 그것을 필요로 한다. 호출마다의 시간 한도를 어떻게 거는지도 정한다.
+- `rmcp`로 요청 헤더를 붙이는 방법.
