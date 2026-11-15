@@ -25,6 +25,7 @@ StoneTread는 agent 플랫폼 서비스를 만드는 프레임워크다. Rust로
 | 묶음 | 문서 | 내용 |
 | --- | --- | --- |
 | 시작 | [지금 어디까지 왔나](status.md) | 돌려서 확인한 것과 아닌 것, 시험 삼아 쓴 코드의 상태 |
+| | [구현 계획](implementation-plan.md) | 일하는 방식, 0단계부터 10단계까지 단계마다 만드는 것과 닫는 것, 확인하는 방법, 시작할 때 사용자와 정할 것 |
 | 설계 | [전체 구조](design/overview.md) | 실행부를 가운데 둔 구조, 부분마다의 컴포넌트, 요청 하나가 지나가는 길 |
 | | [실행부](design/runtime.md) | run lifecycle(줄, 담당과 인계, 쓰기)과 agent loop(context, 도구, 승인, 압축) |
 | | [출력부](design/output.md) | AG-UI 프로토콜과 전달. 구독, 표준 클라이언트가 요구하는 것 |
