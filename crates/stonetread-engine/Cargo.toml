@@ -1,0 +1,27 @@
+[package]
+name = "stonetread-engine"
+description = "StoneTread's runtime layer: the agent loop, runs, context and tools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+stonetread-core.workspace = true
+stonetread-agui.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+stonetread-store = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

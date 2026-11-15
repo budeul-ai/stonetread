@@ -1,0 +1,8 @@
+include = ["**/*.toml"]
+exclude = ["target/**"]
+
+[formatting]
+align_entries = false
+array_auto_collapse = true
+column_width = 100
+indent_string = "  "

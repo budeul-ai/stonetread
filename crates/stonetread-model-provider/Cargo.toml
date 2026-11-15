@@ -1,0 +1,26 @@
+[package]
+name = "stonetread-model-provider"
+description = "Model providers for StoneTread: any OpenAI-compatible chat completions API, with Qwen Cloud ready to use."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-stream.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stonetread-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }
+
+[lints]
+workspace = true

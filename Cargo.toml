@@ -1,0 +1,76 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# The Python extension is built by maturin, not by a plain `cargo build`.
+default-members = [
+  "crates/stonetread",
+  "crates/stonetread-core",
+  "crates/stonetread-model-provider",
+  "crates/stonetread-engine",
+  "crates/stonetread-store",
+  "crates/stonetread-agui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "UNLICENSED"
+repository = "https://github.com/nodeul-ai/stonetread"
+publish = false
+
+[workspace.dependencies]
+# ---- internal ----
+stonetread = { path = "crates/stonetread" }
+stonetread-core = { path = "crates/stonetread-core" }
+stonetread-model-provider = { path = "crates/stonetread-model-provider" }
+stonetread-engine = { path = "crates/stonetread-engine" }
+stonetread-store = { path = "crates/stonetread-store" }
+stonetread-agui = { path = "crates/stonetread-agui" }
+
+# ---- protocol ----
+ag-ui = { version = "=0.5.0-alpha.3", default-features = false }
+
+# ---- async ----
+async-stream = "0.3.6"
+futures = "0.3.34"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7.20"
+
+# ---- data ----
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+unicode-segmentation = "1.12"
+uuid = { version = "1.29.2", features = ["v7"] }
+
+# ---- io ----
+axum = "0.8.9"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
+sqlx = { version = "0.9.0", default-features = false, features = [
+  "chrono",
+  "json",
+  "mysql",
+  "runtime-tokio",
+  "tls-rustls",
+] }
+
+# ---- diagnostics ----
+thiserror = "2.0.21"
+tracing = "0.1.44"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+unwrap_used = "warn"
+dbg_macro = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

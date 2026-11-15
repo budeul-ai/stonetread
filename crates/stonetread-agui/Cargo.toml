@@ -1,0 +1,33 @@
+[package]
+name = "stonetread-agui"
+description = "StoneTread's output layer: AG-UI events to every client watching a thread, replayed and paced."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# An axum response that streams a subscription as server-sent events.
+axum = ["dep:axum", "dep:async-stream"]
+
+[dependencies]
+ag-ui = { workspace = true, features = ["server", "sse"] }
+async-stream = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+chrono.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+stonetread-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+ag-ui = { workspace = true, features = ["server", "sse", "verify"] }
+stonetread-store = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
