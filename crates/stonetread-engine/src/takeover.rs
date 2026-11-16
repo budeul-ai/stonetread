@@ -59,10 +59,7 @@ pub(crate) async fn read(
 
     // 4. Compare with what is stored.
     let stored: Vec<MessageId> = store
-        .messages(&MessageQuery {
-            run: Some(run.run_id.clone()),
-            ..MessageQuery::new(&run.thread_id)
-        })
+        .messages(&MessageQuery::new(&run.thread_id).run(run.run_id.clone()))
         .await?
         .into_iter()
         .map(|stored| stored.message.id)
@@ -151,10 +148,7 @@ async fn read_base(store: &dyn Store, thread_id: &ThreadId) -> Result<ReadBackBa
         .await?
         .and_then(|thread| thread.state);
     let activities = store
-        .messages(&MessageQuery {
-            roles: vec![Role::Activity],
-            ..MessageQuery::new(thread_id)
-        })
+        .messages(&MessageQuery::new(thread_id).roles([Role::Activity]))
         .await?
         .into_iter()
         .filter_map(|stored| {
@@ -199,12 +193,7 @@ fn closing(output: &OutputSoFar) -> Vec<RunEvent> {
 fn estimate(text_bytes: usize, reasoning_bytes: usize) -> Usage {
     let tokens = |bytes: usize| u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX);
     let reasoning = tokens(reasoning_bytes);
-    Usage {
-        input_tokens: 0,
-        output_tokens: tokens(text_bytes) + reasoning,
-        reasoning_tokens: reasoning,
-        cached_tokens: 0,
-    }
+    Usage::new(0, tokens(text_bytes) + reasoning).reasoning_tokens(reasoning)
 }
 
 /// What the read-back events say: the state, the activities, and what was opened and closed.

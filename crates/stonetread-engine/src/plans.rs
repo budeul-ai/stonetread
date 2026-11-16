@@ -127,18 +127,18 @@ mod tests {
     impl EventTranslator for Echo {
         fn run_event(&self, run: &RunScope<'_>, event: &RunEvent) -> Vec<EventDraft> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            vec![EventDraft {
-                event_type: "ECHO".to_owned(),
-                payload: json!({ "run": run.run_id.as_str(), "event": format!("{event:?}") }),
-            }]
+            vec![EventDraft::new(
+                "ECHO",
+                json!({ "run": run.run_id.as_str(), "event": format!("{event:?}") }),
+            )]
         }
 
         fn news(&self, at: &ThreadMoment) -> Vec<EventDraft> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            vec![EventDraft {
-                event_type: "NEWS".to_owned(),
-                payload: json!({ "news": format!("{:?}", at.news) }),
-            }]
+            vec![EventDraft::new(
+                "NEWS",
+                json!({ "news": format!("{:?}", at.news) }),
+            )]
         }
 
         fn read_back(&self, _events: &[StoredEvent], _base: &ReadBackBase) -> Vec<RunEvent> {

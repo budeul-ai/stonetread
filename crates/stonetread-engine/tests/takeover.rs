@@ -895,10 +895,7 @@ async fn a19_a_handle_on_the_old_owner_still_sees_the_run_finish(backend: Backen
     let mut finish = RunFinish::new(RunStatus::Succeeded);
     finish.totals = RunTotals {
         steps: 1,
-        usage: Usage {
-            output_tokens: 7,
-            ..Usage::default()
-        },
+        usage: Usage::new(0, 7),
     };
     h.body
         .on_takeover("a", vec![text("done"), Act::End(finish)]);
@@ -1031,4 +1028,139 @@ async fn a5_of_two_engines_that_take_over_at_once_one_wins() {
     assert!(won >= 1);
     next.release();
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
+}
+
+// ---- dogfooding D4: a lost run says so once ----
+
+/// The `run lease lost` lines logged so far about `run`.
+fn lost_lines(log: &std::sync::Mutex<Vec<u8>>, run: &RunHandle) -> Vec<String> {
+    logged(log)
+        .lines()
+        .filter(|line| line.contains("run lease lost") && line.contains(run.run_id.as_str()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The writer fences out a run; separately, a renewal finds another owner: one WARN line each,
+/// with the thread, the run, the attempt and why (7A.100).
+#[tokio::test]
+async fn losing_a_run_logs_one_warning() {
+    let (log, _guard) = capture();
+    let h = Harness::memory(2).await;
+    // A write fenced out: another writer finished the run.
+    let t = thread("t1");
+    let hold = Hold::new();
+    let fenced = started(
+        &h,
+        0,
+        &t,
+        "a",
+        vec![delta("x"), Act::Hold(hold.clone())],
+        &hold,
+    )
+    .await;
+    let fence = h.run(&fenced.run_ref()).await.fence();
+    let plan = |_: &stonetread_core::ThreadMoment| Vec::new();
+    h.base
+        .finish_run(
+            &fenced.run_ref(),
+            fence,
+            RunFinish::new(RunStatus::Succeeded),
+            &plan,
+        )
+        .await
+        .unwrap();
+    h.a().tick_flush().await;
+    h.wait_ended(&fenced.run_ref(), 1).await;
+    // A renewal that finds another owner.
+    let t = thread("t2");
+    let hold = Hold::new();
+    let renewed = started(&h, 0, &t, "a", vec![Act::Hold(hold.clone())], &hold).await;
+    h.advance(PAST_THE_LEASE);
+    h.body.on_takeover("a", vec![end(RunStatus::Succeeded)]);
+    h.b().tick_sweep().await;
+    h.wait_status(&renewed.run_ref(), RunStatus::Succeeded)
+        .await;
+    h.a().tick_lease().await;
+    hold.release();
+    h.wait_ended(&renewed.run_ref(), 1).await;
+
+    for (run, thread, why) in [
+        (&fenced, "t1", "a write was fenced out"),
+        (&renewed, "t2", "the renewal found another owner"),
+    ] {
+        let lines = lost_lines(&log, run);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        for part in ["WARN", &format!("thread={thread}"), "attempt=1", why] {
+            assert!(lines[0].contains(part), "{part:?} in {}", lines[0]);
+        }
+    }
+}
+
+// ---- dogfooding D23: the health rule is for lapsed leases only ----
+
+/// B is young (its healthy span starts again after a failed call); A shuts down holding `x`'s
+/// run, and C dies holding `y`'s. At B's next sweep it takes the handed-over run, and the lapsed
+/// one only once it has been healthy for a lease (7A.98).
+#[tokio::test]
+async fn a_young_engine_takes_a_handed_over_run_at_its_next_sweep() {
+    let (log, _guard) = capture();
+    let h = Harness::memory(3).await;
+    let waits_for_release = || {
+        act(|ctx| async move {
+            ctx.signals.released().await;
+            Ok("told to shut down".into())
+        })
+    };
+    let (tx, ty) = (thread("tx"), thread("ty"));
+    // At the release its next step is not begun: the run is handed over.
+    h.body.script(
+        "x",
+        vec![
+            waits_for_release(),
+            Act::BeginStep { merge: false },
+            text("never"),
+        ],
+    );
+    let handed = h.a().engine.run(ask(&tx, "x")).await.unwrap();
+    let hold = Hold::new();
+    let lapsed = started(&h, 2, &ty, "y", vec![Act::Hold(hold.clone())], &hold).await;
+    h.a().engine.shutdown().await;
+    h.pods[2].kill();
+    h.advance(PAST_THE_LEASE);
+    h.body.on_takeover("x", vec![end(RunStatus::Succeeded)]);
+    h.body.on_takeover("y", vec![end(RunStatus::Succeeded)]);
+    // This sweep's first call fails, so B's span of working calls starts again with its next
+    // one: B is younger than a lease for the takeovers of this sweep.
+    h.b().store.fault_next(ANY, Fault::Before);
+    h.b().tick_sweep().await;
+    let record = h.run(&handed.run_ref()).await;
+    assert_eq!(
+        (record.attempt, record.lease_owner.as_deref()),
+        (2, Some("pod-b")),
+        "the handed-over run, at once"
+    );
+    assert_eq!(
+        h.run(&lapsed.run_ref()).await.attempt,
+        1,
+        "not the lapsed one yet"
+    );
+    h.advance(Duration::from_secs(15));
+    h.b().tick_sweep().await;
+    assert_eq!(
+        h.run(&lapsed.run_ref()).await.attempt,
+        2,
+        "once healthy for a lease"
+    );
+    h.wait_status(&handed.run_ref(), RunStatus::Succeeded).await;
+    h.wait_status(&lapsed.run_ref(), RunStatus::Succeeded).await;
+    hold.release();
+    let text = logged(&log);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("run taken over"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].contains(handed.run_id.as_str()) && lines[0].contains("handed over"));
+    assert!(lines[1].contains(lapsed.run_id.as_str()) && lines[1].contains("lease lapsed"));
 }

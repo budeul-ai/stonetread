@@ -827,14 +827,17 @@ async fn too_many_attempts_with_its_finish_lost_or_refused() {
 // ---- E8 ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hung_observer_is_a_failed_attempt_and_is_abandoned() {
+async fn a_hung_observer_is_a_failed_attempt_and_is_given_up_in_time() {
     let h = Setup::new(1)
         .observer("feed")
-        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(100))
+        .settings(|settings| {
+            settings.shutdown_timeout = Duration::from_millis(100);
+            settings.observer_retry_for = Duration::from_mins(2);
+        })
         .memory()
         .await;
     let t = thread("t");
-    let holds: Vec<Hold> = (0..8).map(|_| h.observer.hold_next()).collect();
+    let holds: Vec<Hold> = (0..4).map(|_| h.observer.hold_next()).collect();
     h.body.script("a", vec![text("done")]);
     let r = h.a().engine.run(ask(&t, "a")).await.unwrap();
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
@@ -845,7 +848,7 @@ async fn a_hung_observer_is_a_failed_attempt_and_is_abandoned() {
         h.advance(Duration::from_secs(31));
         h.a().tick_sweep().await;
         assert_eq!(h.observer.count(), n, "one delivery at a time");
-        let wait = 1u64 << (n - 1).min(16);
+        let wait = 1u64 << (n - 1);
         h.advance(Duration::from_secs(wait + 1));
         // This round starts the next delivery, which hangs: the tick would wait for it, so it
         // is dropped once the observer is called (the delivery goes on without it).
@@ -855,12 +858,13 @@ async fn a_hung_observer_is_a_failed_attempt_and_is_abandoned() {
         }
         hold.entered().await;
     }
-    // The eighth fails, and the row is abandoned.
+    // The fourth hangs past the 2 minutes since the run finished: given up (D8, 7A.99).
     h.advance(Duration::from_secs(31));
     h.a().tick_sweep().await;
     h.advance(Duration::from_secs(400));
     h.a().tick_sweep().await;
-    assert_eq!(h.observer.count(), 8);
+    assert_eq!(h.observer.count(), 4);
+    assert_empty(&h.base.due_observers(10).await.unwrap());
     h.a().engine.shutdown().await;
     for hold in &holds {
         hold.release();

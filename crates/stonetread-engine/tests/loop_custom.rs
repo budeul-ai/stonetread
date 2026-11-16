@@ -29,10 +29,7 @@ fn with(compaction: Compaction, run_summary: SummaryPolicy) -> ContextPolicy {
 }
 
 fn at(through_seq: u64, summary: &str) -> Compacts {
-    Compacts::At(CompactionOutput {
-        through_seq,
-        summary: summary.into(),
-    })
+    Compacts::At(CompactionOutput::new(through_seq, summary))
 }
 
 async fn thread_of(h: &Harness, t: &ThreadId, n: usize) {
@@ -261,10 +258,7 @@ fn brief(then: Summarizes) -> FakeSummary {
 
 #[tokio::test]
 async fn a_custom_summary_writes_the_run_summary_as_given() {
-    let summary = brief(Summarizes::With(SummaryOutput {
-        request: "R".into(),
-        response: "A".into(),
-    }));
+    let summary = brief(Summarizes::With(SummaryOutput::new("R", "A")));
     let hold = support::Hold::new();
     let (work, _) = held("work", &hold);
     let model = ScriptedProvider::new()
@@ -487,10 +481,7 @@ async fn a_takeover_uses_the_same_named_policies_of_the_re_resolved_agent(backen
     let (a1, a2) = (FakeCompaction::new([]), brief(Summarizes::Nothing));
     let (b1, b2) = (
         FakeCompaction::new([]),
-        brief(Summarizes::With(SummaryOutput {
-            request: "B".into(),
-            response: "2".into(),
-        })),
+        brief(Summarizes::With(SummaryOutput::new("B", "2"))),
     );
     let then = custom_agent(
         Compaction::custom("trim", b1.clone()),

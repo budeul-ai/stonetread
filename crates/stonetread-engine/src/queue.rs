@@ -497,6 +497,7 @@ async fn finish_run(
         port.hurry();
     }
     complete_finish(inner, &mut finish);
+    close_owed(inner, key, port, &mut finish).await;
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, key, finished).await,
         Err(RunLost) => match signals.refusal() {
@@ -518,10 +519,129 @@ async fn finish_refused(inner: &Arc<Inner>, key: &Key, port: &RunPort, refusal: 
         refusal.message()
     )));
     complete_finish(inner, &mut finish);
+    close_owed(inner, key, port, &mut finish).await;
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, key, finished).await,
         Err(RunLost) => lost(inner, key),
     }
+}
+
+/// A carrier that fails leaves nothing in limbo (dogfooding D10, 7A.97): at a `Failed` finish of
+/// a run that continues an asking run, the agent's calls still `approved` without a result whose
+/// answering question's run is that asking run are closed in the same finish. By C4 no other
+/// carrier is queued for it, so this one was the last. A read that fails leaves them as they are
+/// (logged): the finish itself is written all the same.
+async fn close_owed(inner: &Arc<Inner>, key: &Key, port: &RunPort, finish: &mut RunFinish) {
+    if finish.status != RunStatus::Failed {
+        return;
+    }
+    let code = finish
+        .error
+        .as_ref()
+        .map_or(ErrorCode::Internal, Error::code);
+    match owed_closings(inner, &key.0, code).await {
+        Ok(closings) => {
+            for (update, event) in closings {
+                port.emit(event);
+                finish.tool_call_updates.push(update);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, run = %key.0.run_id, "the approved calls a failed carrier owed could not be read; they stay approved");
+        }
+    }
+}
+
+/// The closings of [`close_owed`]: each call's update with its result, and its `ToolResult`
+/// event.
+async fn owed_closings(
+    inner: &Arc<Inner>,
+    run: &RunRef,
+    code: ErrorCode,
+) -> Result<Vec<(ToolCallUpdate, stonetread_core::RunEvent)>> {
+    let Some(record) = inner.store.run(run).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(asking) = record.continues.clone() else {
+        return Ok(Vec::new());
+    };
+    let calls = inner
+        .store
+        .tool_calls(
+            &ToolCallQuery::new(&run.thread_id)
+                .agent(record.agent.clone())
+                .statuses([ToolCallStatus::Approved])
+                .without_result(),
+        )
+        .await?;
+    let author = plans::run_author(&record);
+    let mut closings = Vec::new();
+    for call in calls {
+        let questions = inner
+            .store
+            .questions(
+                &stonetread_core::QuestionQuery::new(&run.thread_id)
+                    .tool_call(call.tool_call_id.clone()),
+            )
+            .await?;
+        let Some(question) = questions
+            .iter()
+            .filter(|question| question.status == stonetread_core::QuestionStatus::Answered)
+            .max_by_key(|question| question.answered_at)
+        else {
+            continue;
+        };
+        if question.run_id != asking {
+            continue;
+        }
+        let (status, content, error) = if crate::tools::is_waiting_ask_user(question) {
+            // Its answer is its result, as the carrier would have written it; nothing runs.
+            let answer = crate::tools::stored_answer(question)
+                .map_err(|_| Error::internal("an answer that does not read back"))?;
+            let content = match answer.kind {
+                stonetread_core::AnswerKind::Reply(serde_json::Value::String(text)) => text,
+                stonetread_core::AnswerKind::Reply(value) => value.to_string(),
+                _ => String::new(),
+            };
+            (ToolCallStatus::Succeeded, content, None)
+        } else if call.started_at.is_some() {
+            // An approved retry of a call that had started once.
+            let why = format!("the run that was to do it failed before it started ({code})");
+            let sent = call.runs_on == stonetread_core::RunsOn::Toolset;
+            (
+                ToolCallStatus::Unknown,
+                crate::sentences::unknown_not_again(sent, &why),
+                None,
+            )
+        } else {
+            (
+                ToolCallStatus::Failed,
+                crate::sentences::approved_not_run(code),
+                Some(code.as_str().to_owned()),
+            )
+        };
+        let message = stonetread_core::Message::tool(call.tool_call_id.clone(), content.clone())
+            .id(stonetread_core::MessageId::generate())
+            .author(author.clone());
+        let event = stonetread_core::RunEvent::ToolResult {
+            message: message.id.clone(),
+            call: call.tool_call_id.clone(),
+            content,
+        };
+        closings.push((
+            ToolCallUpdate {
+                tool_call_id: call.tool_call_id,
+                expect: vec![ToolCallStatus::Approved],
+                status,
+                account: None,
+                error,
+                result: Some(message),
+                allowed_by: None,
+            },
+            event,
+        ));
+    }
+    Ok(closings)
 }
 
 /// What the lifecycle sets on every finish: the observers, their hold and the client tool
@@ -562,10 +682,7 @@ async fn after_finish(inner: &Arc<Inner>, key: &Key, finished: RunFinished) {
 async fn start_next(inner: &Arc<Inner>, thread_id: &ThreadId, mut queued: Vec<RunRecord>) {
     match inner
         .store
-        .runs(&RunQuery {
-            statuses: vec![RunStatus::Queued],
-            ..RunQuery::new(thread_id)
-        })
+        .runs(&RunQuery::new(thread_id).statuses([RunStatus::Queued]))
         .await
     {
         Ok(read) => {
@@ -615,6 +732,15 @@ async fn take_over(inner: &Arc<Inner>, run: &RunRef) {
         .record(inner.store.run(run).await)
         .ok()
         .flatten();
+    // runtime.md "남의 run은 조심해서 인계받는다": a lapsed lease only after a lease's length of
+    // working calls; a run its owner handed over, by any process at its next sweep, so a rolling
+    // deploy of young processes goes on (dogfooding D23, 7A.98). A row that could not be read
+    // counts as lapsed.
+    let handed_over = before.as_ref().is_some_and(|row| row.lease_handed_over);
+    if !handed_over && !inner.health.healthy_for(inner.settings.healthy_for()) {
+        inner.queue.unreserve();
+        return;
+    }
     inner.freeze.pass().await;
     let sent = inner.clock.now();
     let taken = inner.health.record(
@@ -662,15 +788,15 @@ async fn take_over(inner: &Arc<Inner>, run: &RunRef) {
     taken_over(inner, record, sent).await;
 }
 
-/// One line at info for each run taken over (dogfooding D4, 7A.95): why is `lease lapsed` when
-/// the takeover counted a failed attempt (core O6), `handed over` when it did not.
+/// One line at info for each run taken over (dogfooding D4, 7A.95): why is `handed over` when
+/// the row before says its owner let it go (`lease_handed_over`, D23), `lease lapsed` otherwise.
 fn log_takeover(record: &RunRecord, before: Option<&RunRecord>) {
     let previous_owner = before
         .and_then(|row| row.lease_owner.as_deref())
         .unwrap_or("unknown");
     let why = match before {
-        Some(row) if record.failed_attempts > row.failed_attempts => "lease lapsed",
-        Some(_) => "handed over",
+        Some(row) if row.lease_handed_over => "handed over",
+        Some(_) => "lease lapsed",
         None => "unknown (the row before could not be read)",
     };
     tracing::info!(
@@ -762,10 +888,7 @@ async fn too_many_attempts(
     // (O2), so each is this run's doing (review E7, 7A.68).
     let running = match inner
         .store
-        .tool_calls(&ToolCallQuery {
-            statuses: vec![ToolCallStatus::Running],
-            ..ToolCallQuery::new(&run.thread_id)
-        })
+        .tool_calls(&ToolCallQuery::new(&run.thread_id).statuses([ToolCallStatus::Running]))
         .await
     {
         Ok(calls) => calls,
@@ -806,6 +929,7 @@ async fn too_many_attempts(
         })
         .collect();
     complete_finish(inner, &mut finish);
+    close_owed(inner, &key, port, &mut finish).await;
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, &key, finished).await,
         Err(RunLost) => match signals.refusal() {
@@ -855,11 +979,8 @@ async fn sweep_startable(inner: &Arc<Inner>) {
 
 async fn sweep_takeovers(inner: &Arc<Inner>) {
     let free = inner.queue.free().min(SWEEP_LIMIT);
-    // runtime.md "남의 run은 조심해서 인계받는다": only after a lease's length of working calls.
-    if free == 0
-        || inner.queue.is_closed()
-        || !inner.health.healthy_for(inner.settings.healthy_for())
-    {
+    // The health rule is applied per run, from its row (dogfooding D23, 7A.98).
+    if free == 0 || inner.queue.is_closed() {
         return;
     }
     inner.freeze.pass().await;

@@ -376,6 +376,7 @@ impl EngineBuilder {
                 health.clone(),
                 freeze.clone(),
                 clock.clone(),
+                settings.observer_retry_for,
             ),
             jobs,
             sweeping: tokio::sync::Mutex::new(()),
@@ -617,10 +618,7 @@ impl Engine {
         let asked = self
             .inner
             .store
-            .questions(&stonetread_core::QuestionQuery {
-                ids: Some(vec![first.clone()]),
-                ..stonetread_core::QuestionQuery::new(thread_id)
-            })
+            .questions(&stonetread_core::QuestionQuery::new(thread_id).ids(vec![first.clone()]))
             .await?
             .into_iter()
             .next();

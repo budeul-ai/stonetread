@@ -986,12 +986,7 @@ async fn a_toolset_listing_a_tool_twice_keeps_the_first() {
 #[tokio::test]
 async fn an_estimated_step_clears_the_providers_count() {
     let (tool, _) = counting("t");
-    let big = Usage {
-        input_tokens: 5_000,
-        output_tokens: 1,
-        reasoning_tokens: 0,
-        cached_tokens: 0,
-    };
+    let big = Usage::new(5_000, 1);
     let model = ScriptedProvider::new()
         .spec(ModelSpec::new().context_window(2_000))
         .then(Reply::call("t", json!({})).usage(big))
@@ -1398,12 +1393,7 @@ async fn max_steps_counts_the_steps_of_earlier_attempts() {
 
 #[tokio::test]
 async fn compaction_follows_the_providers_reported_count() {
-    let reported = Usage {
-        input_tokens: 5_000,
-        output_tokens: 1,
-        reasoning_tokens: 0,
-        cached_tokens: 0,
-    };
+    let reported = Usage::new(5_000, 1);
     let (tool, _) = counting("t");
     let model = ScriptedProvider::new()
         .spec(ModelSpec::new().context_window(2_000))

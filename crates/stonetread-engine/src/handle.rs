@@ -113,11 +113,11 @@ pub(crate) async fn run_result(store: &dyn Store, record: &RunRecord) -> Result<
     let pending = pending_questions(store, record).await?;
     let messages = run_messages(store, record).await?;
     let calls = store
-        .tool_calls(&ToolCallQuery {
-            run: Some(record.run_id.clone()),
-            statuses: vec![ToolCallStatus::AwaitingClient],
-            ..ToolCallQuery::new(&record.thread_id)
-        })
+        .tool_calls(
+            &ToolCallQuery::new(&record.thread_id)
+                .run(record.run_id.clone())
+                .statuses([ToolCallStatus::AwaitingClient]),
+        )
         .await?;
     Ok(RunResult {
         outcome: outcome(record, &pending),
@@ -155,11 +155,11 @@ pub(crate) async fn finished_run(store: &dyn Store, record: &RunRecord) -> Resul
 /// the agent's are read and the run's kept.
 async fn pending_questions(store: &dyn Store, record: &RunRecord) -> Result<Vec<QuestionRecord>> {
     Ok(store
-        .questions(&QuestionQuery {
-            agent: Some(record.agent.clone()),
-            status: Some(QuestionStatus::Pending),
-            ..QuestionQuery::new(&record.thread_id)
-        })
+        .questions(
+            &QuestionQuery::new(&record.thread_id)
+                .agent(record.agent.clone())
+                .status(QuestionStatus::Pending),
+        )
         .await?
         .into_iter()
         .filter(|question| question.run_id == record.run_id)
@@ -168,10 +168,7 @@ async fn pending_questions(store: &dyn Store, record: &RunRecord) -> Result<Vec<
 
 async fn run_messages(store: &dyn Store, record: &RunRecord) -> Result<Vec<Message>> {
     Ok(store
-        .messages(&MessageQuery {
-            run: Some(record.run_id.clone()),
-            ..MessageQuery::new(&record.thread_id)
-        })
+        .messages(&MessageQuery::new(&record.thread_id).run(record.run_id.clone()))
         .await?
         .into_iter()
         .map(|stored| stored.message)
@@ -206,13 +203,13 @@ fn tool_call(record: &ToolCallRecord) -> ToolCall {
     let toolset = (record.runs_on == RunsOn::Toolset)
         .then(|| split_toolset_tool(&record.name).map(|(toolset, _)| toolset.to_owned()))
         .flatten();
-    ToolCall {
-        id: record.tool_call_id.clone(),
-        name: record.name.clone(),
-        arguments: record.arguments.clone(),
-        runs_on: record.runs_on,
-        toolset,
-        account: record.account.clone(),
-        account_owner: None,
-    }
+    let mut call = ToolCall::new(
+        record.tool_call_id.clone(),
+        record.name.clone(),
+        record.arguments.clone(),
+    )
+    .runs_on(record.runs_on);
+    call.toolset = toolset;
+    call.account.clone_from(&record.account);
+    call
 }

@@ -347,10 +347,10 @@ async fn a_posted_question_too_large_is_a_tool_error() {
 
 #[tokio::test]
 async fn a_compaction_summary_too_large_is_skipped() {
-    let trim = FakeCompaction::new([Compacts::At(CompactionOutput {
-        through_seq: 4,
-        summary: "S".repeat(17 * 1024 * 1024),
-    })]);
+    let trim = FakeCompaction::new([Compacts::At(CompactionOutput::new(
+        4,
+        "S".repeat(17 * 1024 * 1024),
+    ))]);
     let model = ScriptedProvider::new()
         .spec(ModelSpec::new().context_window(8_000))
         .then_text("done");

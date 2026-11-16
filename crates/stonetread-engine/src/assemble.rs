@@ -826,10 +826,7 @@ async fn starting_output(owned: &OwnedRun) -> Result<Shared, Exit> {
     }
     let activities = so_far.map_or(&[][..], |so_far| so_far.activities.as_slice());
     if !activities.is_empty() {
-        let query = MessageQuery {
-            roles: vec![Role::Activity],
-            ..MessageQuery::new(thread)
-        };
+        let query = MessageQuery::new(thread).roles([Role::Activity]);
         let stored: HashSet<_> = read(|| owned.store.messages(&query))
             .await?
             .into_iter()

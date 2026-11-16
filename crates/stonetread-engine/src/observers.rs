@@ -20,7 +20,7 @@ use crate::clock::{Freeze, LocalClock};
 use crate::handle::finished_run;
 use crate::lease::Health;
 use crate::limits;
-use crate::settings::{OBSERVER_HOLD, OBSERVER_MAX_FAILURES, OBSERVER_MAX_RETRY, SWEEP_LIMIT};
+use crate::settings::{OBSERVER_HOLD, OBSERVER_MAX_RETRY, SWEEP_LIMIT};
 
 pub(crate) struct ObserverDispatcher {
     store: Arc<dyn Store>,
@@ -32,6 +32,8 @@ pub(crate) struct ObserverDispatcher {
     /// The rows in delivery on this engine, at most one delivery each (review E8).
     in_flight: Arc<Mutex<HashMap<(RunRef, String), InFlight>>>,
     next: Mutex<u64>,
+    /// How long a failing observer is tried again, from the run's finish (7A.99).
+    retry_for: Duration,
 }
 
 /// One delivery in flight.
@@ -52,6 +54,7 @@ impl ObserverDispatcher {
         health: Arc<Health>,
         freeze: Freeze,
         clock: LocalClock,
+        retry_for: Duration,
     ) -> Self {
         Self {
             store,
@@ -62,6 +65,7 @@ impl ObserverDispatcher {
             deliveries: TaskTracker::new(),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             next: Mutex::new(0),
+            retry_for,
         }
     }
 
@@ -162,8 +166,9 @@ impl ObserverDispatcher {
         let store = self.store.clone();
         let entries = self.in_flight.clone();
         let forget = key.clone();
+        let retry_for = self.retry_for;
         let handle = self.deliveries.spawn(async move {
-            deliver(store, run, name, handler, failures).await;
+            deliver(store, run, name, handler, (failures, retry_for)).await;
             let mut entries = entries.lock().unwrap_or_else(PoisonError::into_inner);
             if entries.get(&forget).is_some_and(|entry| entry.id == id) {
                 entries.remove(&forget);
@@ -204,11 +209,23 @@ impl ObserverDispatcher {
             let failures = failures + 1;
             tracing::warn!(observer = %name, failures, "an observer did not return within its hold");
             self.freeze.pass().await;
-            if let Err(error) = self.health.record(
-                self.store
-                    .observer_failed(&run, &name, HUNG, retry_in(failures))
-                    .await,
-            ) {
+            // A hung delivery is a failed attempt: the time limit applies to it too (7A.99).
+            let finished_at = match self.store.run(&run).await {
+                Ok(record) => record.and_then(|record| record.finished_at),
+                Err(_) => None,
+            };
+            let retry = next_try(
+                &*self.store,
+                (&run, &name),
+                (failures, HUNG),
+                finished_at,
+                self.retry_for,
+            )
+            .await;
+            if let Err(error) = self
+                .health
+                .record(self.store.observer_failed(&run, &name, HUNG, retry).await)
+            {
                 tracing::warn!(%error, observer = %name, "an observer's row could not be updated");
             }
         }
@@ -236,10 +253,14 @@ async fn deliver(
     run: RunRef,
     name: String,
     handler: Arc<dyn RunFinishedHandler>,
-    failures: u32,
+    (failures, retry_for): (u32, Duration),
 ) {
+    let mut finished_at = None;
     let read = match store.run(&run).await {
-        Ok(Some(record)) => finished_run(&*store, &record).await,
+        Ok(Some(record)) => {
+            finished_at = record.finished_at;
+            finished_run(&*store, &record).await
+        }
         // The row went with its thread (a purge); nothing is left to tell.
         Ok(None) => return,
         Err(error) => Err(error),
@@ -247,9 +268,9 @@ async fn deliver(
     let finished = match read {
         Ok(finished) => finished,
         Err(error) => {
-            // A failed try like any other: the backoff and the abandon rule apply. Only if this
-            // write fails too does the hold lapse by itself (the lead's ruling on the phase 3
-            // report).
+            // A failed try: the backoff applies, and it is never given up for this (7A.99).
+            // Only if this write fails too does the hold lapse by itself (the lead's ruling on
+            // the phase 3 report).
             let failures = failures + 1;
             let reason = format!("the finished run could not be read: {error}");
             tracing::warn!(observer = %name, %error, failures, "a finished run could not be read for its observer");
@@ -258,7 +279,7 @@ async fn deliver(
                     &run,
                     &name,
                     &limits::error_text(&reason),
-                    retry_in(failures),
+                    Some(retry_in(failures)),
                 )
                 .await
             {
@@ -284,8 +305,16 @@ async fn deliver(
         Some(error) => {
             let failures = failures + 1;
             tracing::warn!(observer = %name, %error, failures, "an observer failed");
+            let retry = next_try(
+                &*store,
+                (&run, &name),
+                (failures, &error),
+                finished_at,
+                retry_for,
+            )
+            .await;
             store
-                .observer_failed(&run, &name, &limits::error_text(&error), retry_in(failures))
+                .observer_failed(&run, &name, &limits::error_text(&error), retry)
                 .await
         }
     };
@@ -294,14 +323,39 @@ async fn deliver(
     }
 }
 
-/// When to try again after `failures` failed deliveries: 1, 2, 4, .. seconds, at most 300; none
-/// after the eighth, and the row is abandoned (runtime.md "끝난 run 알리기").
-fn retry_in(failures: u32) -> Option<Duration> {
-    if failures >= OBSERVER_MAX_FAILURES {
-        return None;
-    }
+/// When to try again after `failures` failed deliveries: 1, 2, 4, .. seconds, at most 300
+/// (runtime.md "끝난 run 알리기").
+fn retry_in(failures: u32) -> Duration {
     let seconds = 1u64 << failures.saturating_sub(1).min(16);
-    Some(Duration::from_secs(seconds).min(OBSERVER_MAX_RETRY))
+    Duration::from_secs(seconds).min(OBSERVER_MAX_RETRY)
+}
+
+/// The next try after a failed attempt, or none when the run finished more than `retry_for`
+/// ago by the store's clock: the observer is given up, with one ERROR line (dogfooding D8,
+/// 7A.99). A run whose finish is not known (it could not be read) is tried again.
+async fn next_try(
+    store: &dyn Store,
+    (run, name): (&RunRef, &str),
+    (failures, error): (u32, &str),
+    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    retry_for: Duration,
+) -> Option<Duration> {
+    let (Some(finished_at), Ok(now)) = (finished_at, store.now().await) else {
+        return Some(retry_in(failures));
+    };
+    let past = (now - finished_at).to_std().unwrap_or(Duration::ZERO);
+    if past <= retry_for {
+        return Some(retry_in(failures));
+    }
+    tracing::error!(
+        observer = %name,
+        thread = %run.thread_id,
+        run = %run.run_id,
+        attempts = failures,
+        last_error = %error,
+        "an observer is given up: it kept failing for longer than observer_retry_for"
+    );
+    None
 }
 
 #[cfg(test)]
@@ -309,14 +363,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_observer_is_tried_again_after_one_two_four_seconds_and_abandoned_after_eight_failures() {
-        let waits: Vec<_> = (1..=8).map(retry_in).collect();
+    fn an_observer_is_tried_again_after_one_two_four_seconds_at_most_five_minutes_apart() {
+        let waits: Vec<_> = (1..=12).map(retry_in).collect();
         assert_eq!(
             waits,
-            [1, 2, 4, 8, 16, 32, 64]
-                .map(|s| Some(Duration::from_secs(s)))
+            [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300]
+                .map(Duration::from_secs)
                 .into_iter()
-                .chain([None])
                 .collect::<Vec<_>>()
         );
     }

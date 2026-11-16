@@ -209,10 +209,9 @@ impl stonetread_core::ContextSource for TestSource {
         *self.calls.lock().unwrap() += 1;
         let result = match &self.fails {
             Some(message) => Err(stonetread_core::ContextError::new(message.clone())),
-            None => Ok(stonetread_core::ContextAddition {
-                instructions: self.instructions.clone(),
-                messages: self.messages.clone(),
-            }),
+            None => Ok(stonetread_core::ContextAddition::new()
+                .instructions(self.instructions.clone())
+                .messages(self.messages.clone())),
         };
         futures::future::ready(result).boxed()
     }

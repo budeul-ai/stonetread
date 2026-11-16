@@ -175,11 +175,13 @@ async fn a_failed_carrier_is_not_replaced() {
         .await
         .unwrap();
     h.wait_status(&carrier.run_ref(), RunStatus::Failed).await;
+    // The carrier was the last: the call it did not reach is closed as not run (D10, 7A.97).
     let call = h.call(&t, &c1).await;
     assert_eq!(
-        (call.status, call.result_seq),
-        (ToolCallStatus::Approved, None)
+        (call.status, call.error.as_deref()),
+        (ToolCallStatus::Failed, Some("MODEL_FAILED"))
     );
+    assert!(call.result_seq.is_some());
     let runs = h.runs(&t).await.len();
     h.a().tick_sweep().await;
     assert_eq!(h.runs(&t).await.len(), runs, "nothing queued");

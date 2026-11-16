@@ -382,13 +382,8 @@ async fn a_compaction_names_the_skills_read_before_it() {
     let model = ScriptedProvider::new()
         .then_call("read_skill", json!({"name": "meeting-notes"}))
         .then_text("ok");
-    let compaction = FakeCompaction::new([
-        Compacts::Not,
-        Compacts::At(CompactionOutput {
-            through_seq: 0,
-            summary: "S".into(),
-        }),
-    ]);
+    let compaction =
+        FakeCompaction::new([Compacts::Not, Compacts::At(CompactionOutput::new(0, "S"))]);
     let h = Harness::agents(
         1,
         Parts::new(&model).agent(

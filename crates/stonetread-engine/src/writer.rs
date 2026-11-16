@@ -1265,10 +1265,7 @@ async fn run_messages(
     run: &RunRef,
 ) -> Result<Vec<stonetread_core::StoredMessage>> {
     store
-        .messages(&MessageQuery {
-            run: Some(run.run_id.clone()),
-            ..MessageQuery::new(&run.thread_id)
-        })
+        .messages(&MessageQuery::new(&run.thread_id).run(run.run_id.clone()))
         .await
 }
 
@@ -1278,10 +1275,7 @@ async fn read_calls(
     ids: Vec<stonetread_core::ToolCallId>,
 ) -> Result<Vec<stonetread_core::ToolCallRecord>> {
     store
-        .tool_calls(&ToolCallQuery {
-            ids: Some(ids),
-            ..ToolCallQuery::new(&run.thread_id)
-        })
+        .tool_calls(&ToolCallQuery::new(&run.thread_id).ids(ids))
         .await
 }
 
@@ -1318,10 +1312,7 @@ async fn read_prepared(
     let record = read_run(store, run).await?;
     let stored = run_messages(store, run).await?;
     let answers_read = store
-        .questions(&QuestionQuery {
-            agent: Some(record.agent.clone()),
-            ..QuestionQuery::new(&run.thread_id)
-        })
+        .questions(&QuestionQuery::new(&run.thread_id).agent(record.agent.clone()))
         .await?
         .into_iter()
         .filter(|question| question.read_by.as_ref() == Some(&run.run_id))
@@ -1341,11 +1332,11 @@ async fn read_prepared(
 async fn read_finished(store: &dyn Store, run: &RunRef) -> Result<Written> {
     let record = read_run(store, run).await?;
     let queued = store
-        .runs(&RunQuery {
-            agent: Some(record.agent.clone()),
-            statuses: vec![RunStatus::Queued],
-            ..RunQuery::new(&run.thread_id)
-        })
+        .runs(
+            &RunQuery::new(&run.thread_id)
+                .agent(record.agent.clone())
+                .statuses([RunStatus::Queued]),
+        )
         .await?;
     let events = stonetread_core::EventRange {
         first_seq: record.first_event_seq.unwrap_or_default(),

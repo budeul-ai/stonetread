@@ -119,16 +119,12 @@ async fn what_it_was(live: &Live) -> Result<(Vec<StoredMessage>, String), Exit> 
         first_created = first_created.min(earlier.created_at);
         next = earlier.continues;
     }
-    let query = RunQuery {
-        agent: Some(live.key().clone()),
-        statuses: vec![
-            RunStatus::Succeeded,
-            RunStatus::Failed,
-            RunStatus::Cancelled,
-            RunStatus::Interrupted,
-        ],
-        ..RunQuery::new(thread)
-    };
+    let query = RunQuery::new(thread).agent(live.key().clone()).statuses([
+        RunStatus::Succeeded,
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::Interrupted,
+    ]);
     let prev = read(|| live.store().runs(&query))
         .await?
         .iter()
@@ -136,23 +132,19 @@ async fn what_it_was(live: &Live) -> Result<(Vec<StoredMessage>, String), Exit> 
         .map(|run| run.input_through_seq)
         .max()
         .unwrap_or(0);
-    let query = MessageQuery {
-        after_seq: prev,
-        through_seq: Some(live.boundary),
-        roles: vec![Role::User],
-        visible_only: true,
-        ..MessageQuery::new(thread)
-    };
+    let query = MessageQuery::new(thread)
+        .after_seq(prev)
+        .through_seq(live.boundary)
+        .roles([Role::User])
+        .visible_only();
     let request: Vec<StoredMessage> = read(|| live.store().messages(&query))
         .await?
         .into_iter()
         .filter(|stored| stored.message.visible)
         .collect();
-    let query = MessageQuery {
-        run: Some(record.run_id.clone()),
-        roles: vec![Role::Assistant],
-        ..MessageQuery::new(thread)
-    };
+    let query = MessageQuery::new(thread)
+        .run(record.run_id.clone())
+        .roles([Role::Assistant]);
     let response = read(|| live.store().messages(&query))
         .await?
         .iter()

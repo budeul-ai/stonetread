@@ -157,16 +157,14 @@ impl Questions {
         }
         let tool_results = cut;
         // Every field set: `ThreadInput::new`'s 60 s clock is not the engine's (brief 2.2).
-        let input = ThreadInput {
-            thread_id,
-            by,
-            answers: kept,
-            tool_results,
-            messages: replies.into_iter().chain(messages).collect(),
-            closed,
-            client_tool_timeout: self.client_tool_timeout,
-            client_tools,
-        };
+        let mut input = ThreadInput::new(thread_id)
+            .answers(kept)
+            .tool_results(tool_results)
+            .messages(replies.into_iter().chain(messages))
+            .closed(closed)
+            .client_tool_timeout(self.client_tool_timeout);
+        input.by = by;
+        input.client_tools = client_tools;
         let plan = |moment: &ThreadMoment| self.translator.news(moment);
         let mut outcome = self.store.record_input(input, &plan).await?;
         for id in skipped {
@@ -205,10 +203,7 @@ impl Questions {
             return Ok(Vec::new());
         }
         self.store
-            .questions(&QuestionQuery {
-                ids: Some(ids),
-                ..QuestionQuery::new(thread_id)
-            })
+            .questions(&QuestionQuery::new(thread_id).ids(ids))
             .await
     }
 

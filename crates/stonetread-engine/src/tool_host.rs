@@ -82,10 +82,7 @@ impl ToolHost for Host {
             // A call run again asks the same questions: one posted before is given back as it
             // is, and nothing is written or sent (review L8, 7A.99).
             let id = stonetread_core::QuestionId::posted(cx.tool_call_id(), n);
-            let query = stonetread_core::QuestionQuery {
-                ids: Some(vec![id.clone()]),
-                ..stonetread_core::QuestionQuery::new(&self.thread)
-            };
+            let query = stonetread_core::QuestionQuery::new(&self.thread).ids(vec![id.clone()]);
             match self.store.questions(&query).await {
                 Ok(found) if !found.is_empty() => return Ok(PostedQuestion { id }),
                 Ok(_) => {}

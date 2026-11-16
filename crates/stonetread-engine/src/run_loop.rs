@@ -256,10 +256,8 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
 /// Whether the run's last stored message that is not incomplete is its own answer without
 /// tool calls.
 async fn last_stored_is_own_answer(live: &Live) -> Result<bool, Exit> {
-    let query = MessageQuery {
-        run: Some(live.owned.record.run_id.clone()),
-        ..MessageQuery::new(&live.owned.record.thread_id)
-    };
+    let query =
+        MessageQuery::new(&live.owned.record.thread_id).run(live.owned.record.run_id.clone());
     let messages = read(|| live.store().messages(&query)).await?;
     Ok(messages
         .iter()
@@ -344,10 +342,7 @@ pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Ex
         .map_or(0, |compaction| compaction.through_seq);
     // To the end: a run's own steps and their results lie past its boundary, which rises only
     // with new input (core B2).
-    let query = MessageQuery {
-        after_seq: after,
-        ..MessageQuery::new(thread)
-    };
+    let query = MessageQuery::new(thread).after_seq(after);
     let all = read(|| live.store().messages(&query)).await?;
     let mut results = HashMap::new();
     let mut messages = Vec::new();
@@ -374,10 +369,7 @@ pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Ex
     let calls: HashMap<ToolCallId, ToolCallRecord> = if own_calls.is_empty() {
         HashMap::new()
     } else {
-        let query = ToolCallQuery {
-            ids: Some(own_calls),
-            ..ToolCallQuery::new(thread)
-        };
+        let query = ToolCallQuery::new(thread).ids(own_calls);
         read(|| live.store().tool_calls(&query))
             .await?
             .into_iter()
@@ -397,10 +389,7 @@ pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Ex
     let questions = if question_ids.is_empty() {
         HashMap::new()
     } else {
-        let query = QuestionQuery {
-            ids: Some(question_ids),
-            ..QuestionQuery::new(thread)
-        };
+        let query = QuestionQuery::new(thread).ids(question_ids);
         read(|| live.store().questions(&query))
             .await?
             .into_iter()
@@ -418,12 +407,10 @@ pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Ex
                     && stored.message.visible
             }) =>
         {
-            let query = MessageQuery {
-                through_seq: Some(compaction.through_seq.min(boundary)),
-                roles: vec![Role::User],
-                visible_only: true,
-                ..MessageQuery::new(thread)
-            };
+            let query = MessageQuery::new(thread)
+                .through_seq(compaction.through_seq.min(boundary))
+                .roles([Role::User])
+                .visible_only();
             read(|| live.store().messages(&query)).await?.pop()
         }
         _ => None,
@@ -833,12 +820,11 @@ fn estimate(request: &ModelRequest, open: &Open) -> Usage {
         .iter()
         .map(|call| call.name.len() + call.arguments.len())
         .sum();
-    Usage {
-        input_tokens: token_count(request),
-        output_tokens: third(open.text.len() + calls) + third(reasoning),
-        reasoning_tokens: third(reasoning),
-        cached_tokens: 0,
-    }
+    Usage::new(
+        token_count(request),
+        third(open.text.len() + calls) + third(reasoning),
+    )
+    .reasoning_tokens(third(reasoning))
 }
 
 /// The step's messages, calls and model call usage, in one write (brief 2.2.1 "What is
@@ -882,14 +868,12 @@ async fn write_response(
         .author(live.author.clone());
     assistant.tool_calls = calls
         .iter()
-        .map(|call| ToolCall {
-            id: call.key.clone(),
-            name: call.name.clone(),
-            arguments: call.arguments.clone(),
-            runs_on: call.runs_on,
-            toolset: call.toolset.clone(),
-            account: None,
-            account_owner: None,
+        .map(|call| {
+            let mut made =
+                ToolCall::new(call.key.clone(), call.name.clone(), call.arguments.clone())
+                    .runs_on(call.runs_on);
+            made.toolset.clone_from(&call.toolset);
+            made
         })
         .collect();
     messages.push(assistant);
@@ -1030,11 +1014,9 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
 /// `pending` → `cancelled` for every call of this run still `pending` (written by a step, never
 /// gated or started).
 async fn never_started(live: &Live) -> Result<Vec<ToolCallUpdate>, Exit> {
-    let query = ToolCallQuery {
-        run: Some(live.owned.record.run_id.clone()),
-        statuses: vec![ToolCallStatus::Pending],
-        ..ToolCallQuery::new(&live.owned.record.thread_id)
-    };
+    let query = ToolCallQuery::new(&live.owned.record.thread_id)
+        .run(live.owned.record.run_id.clone())
+        .statuses([ToolCallStatus::Pending]);
     let calls = read(|| live.store().tool_calls(&query)).await?;
     Ok(calls
         .into_iter()
@@ -1067,10 +1049,7 @@ async fn activities(live: &Live) -> Result<(Vec<Message>, Vec<(MessageId, JsonOb
         .iter()
         .any(|(_, entry)| !entry.made_here && entry.content.is_none());
     let stored: HashMap<MessageId, JsonObject> = if unread {
-        let query = MessageQuery {
-            roles: vec![Role::Activity],
-            ..MessageQuery::new(&live.owned.record.thread_id)
-        };
+        let query = MessageQuery::new(&live.owned.record.thread_id).roles([Role::Activity]);
         read(|| live.store().messages(&query))
             .await?
             .into_iter()

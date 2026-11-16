@@ -674,14 +674,12 @@ async fn e15c_a_carrier_that_fails_is_not_replaced_and_its_call_never_runs() {
         .wait()
         .await
         .unwrap();
+    // r2 was the last carrier: the approved call it did not reach is closed (D10, 7A.97).
     let mail_call = calls_named(&h, &t, "send_mail").await.remove(0);
-    assert_eq!(mail_call.status, ToolCallStatus::Approved);
+    assert_eq!(mail_call.status, ToolCallStatus::Failed);
     assert_eq!(sent.get(), 0);
     assert_eq!(moved.get(), 0);
-    assert_eq!(
-        result_of(&model, 1, &mail_call.tool_call_id),
-        "Not run: this call was approved, but it has not been run."
-    );
+    assert_eq!(result_of(&model, 1, &mail_call.tool_call_id), NOT_RUN);
     let money_call = calls_named(&h, &t, "transfer").await.remove(0);
     assert_eq!(
         result_of(&model, 1, &money_call.tool_call_id),
@@ -837,6 +835,159 @@ async fn e18_an_open_call_and_an_asking_call_in_one_step() {
             search_call.tool_call_id.to_string(),
             mail_call.tool_call_id.to_string()
         ]
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+// ---- dogfooding D10: a carrier that fails leaves nothing in limbo ----
+
+const NOT_RUN: &str = "Not run: this call was approved, but the run that was to carry it out failed before it started (AGENT_SETUP_FAILED). Ask again if it is still wanted.";
+
+/// What the log's `TOOL_RESULT` events say about `call`.
+async fn told_in_log(h: &Harness, t: &ThreadId, call: &stonetread_core::ToolCallId) -> Vec<String> {
+    payloads(&h.events(t).await, "TOOL_RESULT")
+        .into_iter()
+        .filter(|payload| payload["call"] == call.as_str())
+        .map(|payload| payload["content"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+crate::both!(a_failed_carrier_closes_the_approved_call_it_did_not_reach);
+/// The finding's `d10_approved_call_after_a_failed_setup` (7A.97): an approval is answered and
+/// the carrier's resolver fails.
+async fn a_failed_carrier_closes_the_approved_call_it_did_not_reach(backend: Backend) {
+    let (mail, sent) = send_mail();
+    let model = ScriptedProvider::new()
+        .then(mail_call())
+        .then_text("다시 물어볼게요");
+    let resolver = TestResolver::with(vec![agent("a").tool(mail).build().unwrap()]);
+    let Some(h) =
+        Harness::agents_on(backend, 1, Parts::new(&model).resolver(resolver.clone())).await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    resolver.fail_once(ResolveError::new("db down"));
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    assert_eq!(
+        failure(&carrier.wait().await.unwrap()).code(),
+        ErrorCode::AgentSetupFailed
+    );
+    let call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert_eq!(
+        (call.status, call.error.as_deref()),
+        (ToolCallStatus::Failed, Some("AGENT_SETUP_FAILED"))
+    );
+    assert_eq!(
+        told_in_log(&h, &t, &call.tool_call_id).await,
+        [NOT_RUN],
+        "the card closes"
+    );
+    assert_eq!(
+        h.question(&t, &asks[0].id).await.status,
+        stonetread_core::QuestionStatus::Answered
+    );
+    h.a().tick_sweep().await;
+    assert_eq!(h.runs(&t).await.len(), 2, "no other carrier");
+    // The agent's next run neither runs nor asks about it; its model reads why.
+    h.a()
+        .engine
+        .run(ask(&t, "a").message(Message::user("어떻게 됐어?").author(minsu())))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(sent.get(), 0);
+    assert_eq!(h.questions(&t).await.len(), 1);
+    assert_eq!(result_of(&model, 1, &call.tool_call_id), NOT_RUN);
+    assert_eq!(model.remaining(), 0);
+}
+
+/// The same with an answered waiting `ask_user`, and with an approved retry of a call whose
+/// result is unknown (7A.97).
+#[tokio::test]
+async fn a_failed_carrier_writes_an_answered_ask_user_and_an_approved_retry() {
+    // An answered waiting `ask_user`: its answer is its result, and nothing runs.
+    let model =
+        ScriptedProvider::new().then_call("ask_user", json!({"question": "언제?", "wait": true}));
+    let resolver = TestResolver::with(vec![agent("a").tool(ask_user()).build().unwrap()]);
+    let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    resolver.fail_once(ResolveError::new("db down"));
+    let carrier = h
+        .a()
+        .engine
+        .answer(
+            &t,
+            vec![Answer::reply(asks[0].id.clone(), json!("내일"))],
+            &minsu(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        failure(&carrier.wait().await.unwrap()).code(),
+        ErrorCode::AgentSetupFailed
+    );
+    let call = calls_named(&h, &t, "ask_user").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Succeeded);
+    assert_eq!(told_in_log(&h, &t, &call.tool_call_id).await, ["내일"]);
+    assert_eq!(model.remaining(), 0);
+
+    // An approved retry: the call ran once, its result is unknown after a takeover, and the
+    // retry a person approved never starts.
+    let hold = Hold::new();
+    let (tool, count) = support::tools::held("t", &hold);
+    let model = ScriptedProvider::new().script("a", [Reply::call("t", json!({}))]);
+    let resolver = TestResolver::with(vec![agent_own("a").tool(tool.approval()).build().unwrap()]);
+    let h = Harness::agents(2, Parts::new(&model).resolver(resolver.clone())).await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    h.a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a().kill();
+    hold.release();
+    h.advance(std::time::Duration::from_secs(17));
+    h.b().tick_sweep().await;
+    let retry =
+        stonetread_core::QuestionId::retry_of(&calls_named(&h, &t, "t").await[0].tool_call_id);
+    wait_until("the retry question", || async {
+        h.questions(&t).await.iter().any(|q| q.question_id == retry)
+    })
+    .await;
+    resolver.fail_once(ResolveError::new("db down"));
+    let carrier = h
+        .b()
+        .engine
+        .answer(&t, vec![Answer::approve(retry)], &minsu())
+        .await
+        .unwrap();
+    assert_eq!(
+        failure(&carrier.wait().await.unwrap()).code(),
+        ErrorCode::AgentSetupFailed
+    );
+    let call = calls_named(&h, &t, "t").await.remove(0);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(count.get(), 1, "not run again");
+    assert_eq!(
+        told_in_log(&h, &t, &call.tool_call_id)
+            .await
+            .last()
+            .map(String::as_str),
+        Some(
+            "The result of this call is unknown: an earlier attempt was started, but no result came back. It was not run again because the run that was to do it failed before it started (AGENT_SETUP_FAILED)."
+        )
     );
     assert_eq!(model.remaining(), 0);
 }

@@ -179,6 +179,43 @@ async fn a_panicking_tool_is_its_result() {
     assert_eq!(model.remaining(), 0);
 }
 
+/// Dogfooding D15 (7A.124): one WARN line naming the thread, the run, the tool and the call; the
+/// call `failed` with `TOOL_CRASHED`; no retry question; the run goes on.
+#[tokio::test]
+async fn a_panicking_tool_logs_a_warning() {
+    let (log, _guard) = capture();
+    let model = ScriptedProvider::new()
+        .then_call("boom", json!({}))
+        .then_text("터졌네요");
+    let h = Harness::agents(
+        1,
+        one_agent(&model, agent("a").tool(panicking("boom")).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let result = ran(&h, ask(&t, "a")).await;
+    assert_eq!(result.outcome, Outcome::Succeeded, "the run goes on");
+    let call = calls_named(&h, &t, "boom").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Failed);
+    assert_empty(&h.questions(&t).await);
+    let text = logged(&log);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("a tool panicked"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    for part in [
+        "WARN",
+        "thread=t",
+        call.run_id.as_str(),
+        "tool=boom",
+        call.tool_call_id.as_str(),
+    ] {
+        assert!(lines[0].contains(part), "{part:?} in {}", lines[0]);
+    }
+    assert_eq!(model.remaining(), 0);
+}
+
 #[tokio::test]
 async fn the_tools_of_one_step_run_side_by_side() {
     let (one, two) = (support::Hold::new(), support::Hold::new());
@@ -1051,10 +1088,7 @@ async fn a_run_that_changes_no_state_leaves_the_threads_alone() {
 
 #[tokio::test]
 async fn the_request_carries_the_agents_params_and_not_the_specs() {
-    let spec_params = ModelParams {
-        temperature: Some(0.1),
-        ..ModelParams::default()
-    };
+    let spec_params = ModelParams::new().temperature(0.1);
     let model = ScriptedProvider::new()
         .spec(ModelSpec::new().params(spec_params))
         .script("a", [Reply::text("a")])
@@ -1064,10 +1098,7 @@ async fn the_request_carries_the_agents_params_and_not_the_specs() {
         Parts::new(&model)
             .agent(
                 agent_own("a")
-                    .params(ModelParams {
-                        temperature: Some(0.7),
-                        ..ModelParams::default()
-                    })
+                    .params(ModelParams::new().temperature(0.7))
                     .build()
                     .unwrap(),
             )
@@ -2062,11 +2093,10 @@ impl stonetread_core::Toolset for StuckCredentials {
                 self.entered.wait().await;
                 futures::future::pending::<()>().await;
             }
-            Ok(stonetread_core::ToolsetListing {
-                tools: vec![toolset_tool("w", &[])],
-                revision: None,
-                stale: false,
-            })
+            Ok(stonetread_core::ToolsetListing::new([toolset_tool(
+                "w",
+                &[],
+            )]))
         })
     }
 

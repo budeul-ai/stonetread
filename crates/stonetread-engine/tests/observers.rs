@@ -114,26 +114,54 @@ async fn a_failing_observer_is_tried_again_later() {
     assert_eq!(h.base.undelivered_observers().await.unwrap(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_observer_that_keeps_failing_is_abandoned() {
-    let h = Setup::new(1).observer("feed").memory().await;
+/// Dogfooding D8 (7A.99): an observer that always fails is tried again after 1, 2, 4, .. s, at
+/// most 300 s apart, until its run finished more than `observer_retry_for` ago; then it is given
+/// up, with one ERROR line naming the observer, the run, the attempts and the last error.
+#[tokio::test]
+async fn an_observer_is_given_up_after_its_retry_time() {
+    let (log, _guard) = capture();
+    let h = Setup::new(1)
+        .observer("feed")
+        .settings(|settings| settings.observer_retry_for = Duration::from_mins(10))
+        .memory()
+        .await;
     let t = thread("t");
     h.observer.fail_always();
-    finished(&h, 0, &t, "a").await;
+    let r = finished(&h, 0, &t, "a").await;
     wait_until("the first try", || async {
         h.a().store.count("observer_failed") == 1
     })
     .await;
-    for failures in 1..8u32 {
-        h.advance(Duration::from_secs(1 << (failures - 1)));
-        sweeps_until(&h, "the next try", failures as usize + 1).await;
+    // Tried at 0 s, then 1, 2, 4, .. s later, the waits capped at 300 s: the try at 811 s is
+    // past the 10 minutes and gives the observer up.
+    let waits = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300];
+    for (tries, wait) in waits.into_iter().enumerate() {
+        h.advance(Duration::from_secs(wait - 1));
+        h.a().tick_sweep().await;
+        assert_eq!(h.observer.count(), tries + 1, "not due before its wait");
+        h.advance(Duration::from_secs(1));
+        sweeps_until(&h, "the next try", tries + 2).await;
     }
-    // Eight failures: the row is abandoned, never due again.
     h.advance(Duration::from_secs(1_000));
     h.a().tick_sweep().await;
-    assert_eq!(h.observer.count(), 8);
+    assert_eq!(h.observer.count(), 11);
     assert_empty(&h.base.due_observers(10).await.unwrap());
     h.a().engine.observers_delivered().await.unwrap();
+    let text = logged(&log);
+    let given_up: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("an observer is given up"))
+        .collect();
+    assert_eq!(given_up.len(), 1, "{text}");
+    for part in [
+        "ERROR",
+        "observer=feed",
+        r.run_id.as_str(),
+        "attempts=11",
+        "last_error",
+    ] {
+        assert!(given_up[0].contains(part), "{part:?} in {}", given_up[0]);
+    }
 }
 
 crate::both!(another_engine_tells_what_a_dead_engine_did_not, threads);
@@ -237,11 +265,7 @@ async fn a_finished_run_carries_what_an_observer_needs() {
     finish.summary = Some(("what was asked".into(), "what was answered".into()));
     finish.totals = RunTotals {
         steps: 2,
-        usage: Usage {
-            input_tokens: 10,
-            output_tokens: 4,
-            ..Usage::default()
-        },
+        usage: Usage::new(10, 4),
     };
     h.body
         .script("a", vec![text("the answer"), Act::End(finish)]);

@@ -628,10 +628,7 @@ async fn the_answer_to_a_question_says_which_question() {
 
 #[tokio::test]
 async fn the_compaction_summary_stands_in_for_what_it_covers() {
-    let trim = FakeCompaction::new([Compacts::At(CompactionOutput {
-        through_seq: 8,
-        summary: "앞의 여덟 개".into(),
-    })]);
+    let trim = FakeCompaction::new([Compacts::At(CompactionOutput::new(8, "앞의 여덟 개"))]);
     let model = ScriptedProvider::new().then_text("done");
     let policy = ContextPolicy::new()
         .compaction(Compaction::custom("trim", trim.clone()))

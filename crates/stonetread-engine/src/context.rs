@@ -87,10 +87,12 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> ModelRequest {
                     tool_calls: message
                         .tool_calls
                         .iter()
-                        .map(|call| ToolCallRequest {
-                            id: call.id.to_string(),
-                            name: call.name.clone(),
-                            arguments: call.arguments.clone(),
+                        .map(|call| {
+                            ToolCallRequest::new(
+                                call.id.to_string(),
+                                call.name.clone(),
+                                call.arguments.clone(),
+                            )
                         })
                         .collect(),
                 });
@@ -128,12 +130,9 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> ModelRequest {
     {
         messages.push(ChatMessage::user(CONTINUE));
     }
-    ModelRequest {
-        model: input.model.to_owned(),
-        messages,
-        tools: input.tools.clone(),
-        params: input.params.clone(),
-    }
+    ModelRequest::new(input.model, messages)
+        .tools(input.tools.iter().cloned())
+        .params(input.params.clone())
 }
 
 /// The system message: the layers, preloaded and picked skills, the skill list, the approval
@@ -427,22 +426,17 @@ mod tests {
 
     #[test]
     fn the_token_count_is_a_third_of_the_bytes_plus_overheads() {
-        let request = ModelRequest {
-            model: "m".into(),
-            messages: vec![
+        let request = ModelRequest::new(
+            "m",
+            [
                 ChatMessage::system("abcdef"),
                 ChatMessage::Assistant {
                     content: "가".into(),
-                    tool_calls: vec![ToolCallRequest {
-                        id: "c".into(),
-                        name: "ab".into(),
-                        arguments: "{}".into(),
-                    }],
+                    tool_calls: vec![ToolCallRequest::new("c", "ab", "{}")],
                 },
             ],
-            tools: vec![ToolSpec::new("t", "d", serde_json::json!({}))],
-            params: ModelParams::default(),
-        };
+        )
+        .tools([ToolSpec::new("t", "d", serde_json::json!({}))]);
         let spec = serde_json::to_string(&request.tools[0]).unwrap().len();
         // 3 + (4 + 2) + (4 + 1 + 3 + 2) + ceil(spec / 3)
         assert_eq!(

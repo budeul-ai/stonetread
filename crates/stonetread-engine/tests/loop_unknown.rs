@@ -981,3 +981,116 @@ async fn the_re_checks_run_before_the_retry_question() {
     );
     assert_eq!(model.remaining(), 0);
 }
+
+// ---- the Python review's S5: a tool that cannot tell whether it took effect ----
+
+/// `u` says it cannot tell (`ToolError::unknown`) on its first call and answers on the next;
+/// the counter counts its calls.
+fn unsure() -> (Tool, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let tool = Tool::function(
+        "u",
+        "The u tool.",
+        support::tools::schema(&[]),
+        move |_cx, _args| {
+            let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    Err(stonetread_core::ToolError::unknown("the server timed out"))
+                } else {
+                    Ok("done".to_owned())
+                }
+            }
+        },
+    );
+    (tool, calls)
+}
+
+/// 7A.126: the call is `unknown` without a result, and the unknown rules apply at once: a call a
+/// gate opened is told unknown, an approved one is asked about, an idempotent one runs again.
+#[tokio::test]
+async fn a_tool_error_unknown_follows_the_unknown_rules() {
+    use std::sync::atomic::Ordering;
+    let request = |t: &ThreadId| {
+        ask(t, "a")
+            .message(stonetread_core::Message::user("해 줘").author(minsu()))
+            .requested_by(minsu())
+    };
+
+    // A gate opened it, and it is not idempotent: told unknown, not asked about.
+    let (tool, calls) = unsure();
+    let model = ScriptedProvider::new()
+        .then_call("u", json!({}))
+        .then_text("모릅니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent_own("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let run = h.a().engine.run(request(&t)).await.unwrap();
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(
+        result_of(&model, 1, &call),
+        "The result of this call is unknown: it was started, but no result came back. It may or may not have taken effect."
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_empty(&h.questions(&t).await);
+    assert_eq!(model.remaining(), 0);
+
+    // A person approved it, and it is not idempotent: asked whether to run it again.
+    let (tool, calls) = unsure();
+    let model = ScriptedProvider::new().then_call("u", json!({}));
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent_own("a").tool(tool.approval()).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(request(&t))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    let retry = interrupts(&carrier.wait().await.unwrap());
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].kind, QuestionKind::Retry);
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::AwaitingApproval);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(model.remaining(), 0);
+
+    // Idempotent: run again once, which answers.
+    let (tool, calls) = unsure();
+    let model = ScriptedProvider::new()
+        .then_call("u", json!({}))
+        .then_text("했습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent_own("a").tool(tool.idempotent()).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let run = h.a().engine.run(request(&t)).await.unwrap();
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Succeeded, 1));
+    assert_eq!(result_of(&model, 1, &call), "done");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(model.remaining(), 0);
+}

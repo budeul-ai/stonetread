@@ -437,15 +437,7 @@ async fn perform(
             });
             port.emit(RunEvent::ToolCallFinished { call: call.clone() });
             let mut message = Message::assistant("").id(id).author(author.clone());
-            message.tool_calls = vec![ToolCall {
-                id: call.clone(),
-                name: name.clone(),
-                arguments: "{}".into(),
-                runs_on: RunsOn::Server,
-                toolset: None,
-                account: None,
-                account_owner: None,
-            }];
+            message.tool_calls = vec![ToolCall::new(call.clone(), name.clone(), "{}")];
             port.write_step(StepWrite {
                 messages: vec![message],
                 tool_calls: vec![NewToolCall {

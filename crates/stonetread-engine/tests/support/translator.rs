@@ -30,10 +30,7 @@ impl TestTranslator {
 }
 
 fn draft(event_type: &str, payload: Value) -> EventDraft {
-    EventDraft {
-        event_type: event_type.to_owned(),
-        payload,
-    }
+    EventDraft::new(event_type, payload)
 }
 
 impl EventTranslator for TestTranslator {

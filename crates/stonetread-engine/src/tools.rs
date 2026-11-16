@@ -254,15 +254,12 @@ pub(crate) async fn gate_call(
     let app = match &live.parts.gate {
         None => None,
         Some(gate) => {
-            let call = ToolCall {
-                id: exec.key.clone(),
-                name: exec.name.clone(),
-                arguments: exec.arguments.clone(),
-                runs_on: exec.runs_on,
-                toolset: exec.toolset.clone(),
-                account: exec.account.clone(),
-                account_owner: exec.owner.clone(),
-            };
+            let mut call =
+                ToolCall::new(exec.key.clone(), exec.name.clone(), exec.arguments.clone())
+                    .runs_on(exec.runs_on);
+            call.toolset.clone_from(&exec.toolset);
+            call.account.clone_from(&exec.account);
+            call.account_owner.clone_from(&exec.owner);
             // The application's gate cannot hold a stop (review F2, 7A.115).
             Some(
                 crate::run_loop::hooked(
@@ -603,10 +600,8 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
             }
             ToolCallStarted::WrongStatus(ToolCallStatus::Unknown) if exec.retry => {
                 // A read-back cannot tell `RetryUsed` from `GrantGone`: the row can (7A.97).
-                let query = ToolCallQuery {
-                    ids: Some(vec![exec.key.clone()]),
-                    ..ToolCallQuery::new(&live.owned.record.thread_id)
-                };
+                let query =
+                    ToolCallQuery::new(&live.owned.record.thread_id).ids(vec![exec.key.clone()]);
                 let row = read(|| live.store().tool_calls(&query)).await?;
                 let content = match row.first() {
                     Some(call) if call.retries >= 1 => RESULT_UNKNOWN_AFTER_RETRY,
@@ -670,10 +665,7 @@ async fn post_ask_user(live: &Live, exec: &Exec) -> Result<(), Exit> {
         return batch.write(live).await;
     }
     let id = QuestionId::posted(&exec.key, 1);
-    let query = QuestionQuery {
-        ids: Some(vec![id.clone()]),
-        ..QuestionQuery::new(&live.owned.record.thread_id)
-    };
+    let query = QuestionQuery::new(&live.owned.record.thread_id).ids(vec![id.clone()]);
     if !read(|| live.store().questions(&query)).await?.is_empty() {
         // Run again: the question stands as it is; only the call's result is written (7A.99).
         let mut batch = Batch::default();
@@ -765,6 +757,12 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                         content: output.content,
                     },
                     Err(error) if error.is_stopped() => Ran::Stopped(error.message().to_owned()),
+                    // The tool cannot tell whether it took effect: `unknown` without a result,
+                    // and the unknown rules at once, as for a toolset's (7A.126).
+                    Err(error) if error.is_unknown() => {
+                        tracing::warn!(message = %error.message(), "a tool's result is unknown");
+                        Ran::Unknown
+                    }
                     Err(error) => Ran::Content {
                         succeeded: false,
                         content: tool_error(error.message()),
@@ -1120,7 +1118,7 @@ async fn unknown_rules(
 }
 
 /// The answer as it was given (core row 3); one that does not read back fails the run (7A.66).
-fn stored_answer(question: &QuestionRecord) -> Result<Answer, Exit> {
+pub(crate) fn stored_answer(question: &QuestionRecord) -> Result<Answer, Exit> {
     let stored = question.answer.clone().unwrap_or(Value::Null);
     Answer::from_stored(question.question_id.clone(), stored).map_err(|error| {
         Exit::Failed(Error::internal(format!(
@@ -1138,7 +1136,7 @@ fn latest(questions: &[QuestionRecord], status: QuestionStatus) -> Option<&Quest
         .max_by_key(|question| (question.created_at, question.kind == QuestionKind::Retry))
 }
 
-fn is_waiting_ask_user(question: &QuestionRecord) -> bool {
+pub(crate) fn is_waiting_ask_user(question: &QuestionRecord) -> bool {
     question.kind == QuestionKind::Input && !question.gates_call
 }
 
@@ -1166,12 +1164,10 @@ async fn asking_run<'a>(
 pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
     use ToolCallStatus::{Approved, Expired, Pending, Rejected, Running, Succeeded, Unknown};
     let thread = live.owned.record.thread_id.clone();
-    let query = ToolCallQuery {
-        agent: Some(live.key().clone()),
-        statuses: vec![Pending, Running, Approved, Rejected, Expired, Unknown],
-        without_result: true,
-        ..ToolCallQuery::new(&thread)
-    };
+    let query = ToolCallQuery::new(&thread)
+        .agent(live.key().clone())
+        .statuses([Pending, Running, Approved, Rejected, Expired, Unknown])
+        .without_result();
     let mut calls = read(|| live.store().tool_calls(&query)).await?;
     calls.sort_by_key(|call| (call.message_seq, call.ordinal));
     let takeover = matches!(live.owned.ownership, Ownership::TakenOver(_));
@@ -1195,10 +1191,7 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
     let mut pending = Vec::new();
     let mut any = false;
     for call in calls {
-        let query = QuestionQuery {
-            tool_call: Some(call.tool_call_id.clone()),
-            ..QuestionQuery::new(&thread)
-        };
+        let query = QuestionQuery::new(&thread).tool_call(call.tool_call_id.clone());
         let questions = read(|| live.store().questions(&query)).await?;
         let id = &call.tool_call_id;
         match call.status {

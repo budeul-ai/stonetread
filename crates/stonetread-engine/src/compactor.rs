@@ -262,10 +262,11 @@ enum Summarized {
 /// The summary request, streamed; a stop or a failure gives the estimate (2.2.1's rule).
 async fn summarize(live: &Live, model: &ResolvedModel, request: ModelRequest) -> Summarized {
     let signals = live.owned.signals.clone();
-    let estimate = |text: &str| Usage {
-        input_tokens: token_count(&request),
-        output_tokens: u64::try_from(text.len().div_ceil(3)).unwrap_or(u64::MAX),
-        ..Usage::default()
+    let estimate = |text: &str| {
+        Usage::new(
+            token_count(&request),
+            u64::try_from(text.len().div_ceil(3)).unwrap_or(u64::MAX),
+        )
     };
     let started = tokio::select! {
         biased;
@@ -354,18 +355,14 @@ async fn auto(
         .iter()
         .filter(|stored| stored.seq <= through)
         .count();
-    let request = ModelRequest {
-        model: model.model.clone(),
-        messages: vec![
+    let request = ModelRequest::new(
+        model.model.clone(),
+        [
             ChatMessage::system(SUMMARIZE),
             ChatMessage::user(summary_text(live, window, through)),
         ],
-        tools: Vec::new(),
-        params: ModelParams {
-            thinking: Some(false),
-            ..ModelParams::default()
-        },
-    };
+    )
+    .params(ModelParams::new().thinking(false));
     // Before the compaction's model request (review L2, 7A.91).
     crate::run_loop::may_start(live)?;
     let port = live.owned.port.clone();
@@ -567,12 +564,7 @@ mod tests {
 
     #[test]
     fn the_providers_larger_count_is_used() {
-        let request = ModelRequest {
-            model: "m".into(),
-            messages: vec![ChatMessage::user("abc")],
-            tools: Vec::new(),
-            params: ModelParams::default(),
-        };
+        let request = ModelRequest::new("m", [ChatMessage::user("abc")]);
         let own = token_count(&request);
         assert_eq!(tokens(&request, None), own);
         assert_eq!(tokens(&request, Some(own - 1)), own);

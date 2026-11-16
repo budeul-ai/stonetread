@@ -46,6 +46,15 @@ pub(crate) const RESULT_UNKNOWN_NOT_RUN_AGAIN: &str = "The result of this call i
 pub(crate) const RESULT_UNKNOWN_NOBODY_ANSWERED: &str = "The result of this call is unknown: it was started, but no result came back. Nobody answered whether to run it again, so it was not run again.";
 
 /// The result is unknown after the one retry.
+/// An approved call that never ran because the run that was to carry it out failed before it
+/// started (dogfooding D10, the phase 3 brief's 7A.97); `code` is that run's error code.
+pub(crate) fn approved_not_run(code: stonetread_core::ErrorCode) -> String {
+    format!(
+        "Not run: this call was approved, but the run that was to carry it out failed before \
+         it started ({code}). Ask again if it is still wanted."
+    )
+}
+
 /// A call that already started (or was sent) and that the re-check refuses to run again
 /// (dogfooding D7, 7A.120): it stays `unknown`, and the model reads why it was not run again.
 /// `sent` for a toolset's call, else "started".

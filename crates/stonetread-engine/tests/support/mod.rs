@@ -649,11 +649,7 @@ pub fn approve(call: &ToolCallId) -> Answer {
 }
 
 pub fn reply(id: &QuestionId, value: Value) -> Answer {
-    Answer {
-        question_id: id.clone(),
-        kind: AnswerKind::Reply(value),
-        remember: None,
-    }
+    Answer::reply(id.clone(), value)
 }
 
 // ---- the agent loop's requests ----

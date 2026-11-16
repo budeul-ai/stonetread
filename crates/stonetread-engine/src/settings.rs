@@ -20,9 +20,6 @@ pub(crate) const TAKEOVER_GRACE: Duration = Duration::from_secs(1);
 /// 30초).
 pub(crate) const OBSERVER_HOLD: Duration = Duration::from_secs(30);
 
-/// After this many failed deliveries an observer row is abandoned (runtime.md: "여덟 번 실패하면").
-pub(crate) const OBSERVER_MAX_FAILURES: u32 = 8;
-
 /// The longest wait between two deliveries of one observer row (runtime.md: "300초까지").
 pub(crate) const OBSERVER_MAX_RETRY: Duration = Duration::from_secs(300);
 
@@ -102,6 +99,10 @@ pub struct EngineSettings {
     pub question_timeout: Option<Duration>,
     /// How often the sweep and the observer round run. Default 2 s.
     pub sweep_interval: Duration,
+    /// How long a failing observer is tried again, counted from the run's finish; then it is
+    /// given up with one ERROR line (dogfooding D8, 7A.99). Default 24 h; more than 0, at most
+    /// 366 days.
+    pub observer_retry_for: Duration,
 }
 
 impl Default for EngineSettings {
@@ -116,6 +117,7 @@ impl Default for EngineSettings {
             client_tool_timeout: Duration::from_mins(1),
             question_timeout: None,
             sweep_interval: Duration::from_secs(2),
+            observer_retry_for: Duration::from_hours(24),
         }
     }
 }
@@ -132,7 +134,8 @@ impl EngineSettings {
     /// characters, every duration is above zero, a lease is at least three write cycles, and
     /// `max_concurrent_runs` and `max_attempts` are at least 1. `lease_duration`,
     /// `flush_interval`, `sweep_interval` and `shutdown_timeout` are at most 24 hours,
-    /// `client_tool_timeout` and `question_timeout` at most 366 days (review E11).
+    /// `client_tool_timeout`, `question_timeout` and `observer_retry_for` at most 366 days (review
+    /// E11, 7A.99).
     /// `INVALID_ARGUMENT` otherwise.
     pub fn validate(&self) -> Result<()> {
         check_name("worker_name", &self.worker_name, MAX_WORKER_NAME)?;
@@ -149,6 +152,11 @@ impl EngineSettings {
             (
                 "client_tool_timeout",
                 self.client_tool_timeout,
+                MAX_LONG_DURATION,
+            ),
+            (
+                "observer_retry_for",
+                self.observer_retry_for,
                 MAX_LONG_DURATION,
             ),
         ];

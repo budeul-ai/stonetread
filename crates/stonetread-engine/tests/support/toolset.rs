@@ -159,11 +159,7 @@ impl Toolset for TestToolset {
         let listed = if state.list_fails {
             Err(ToolsetCallError::NotSent("the server is down".into()))
         } else {
-            Ok(ToolsetListing {
-                tools: state.tools.clone(),
-                revision: Some("2025-06-18".into()),
-                stale: false,
-            })
+            Ok(ToolsetListing::new(state.tools.clone()).revision("2025-06-18"))
         };
         futures::future::ready(listed).boxed()
     }
@@ -190,12 +186,7 @@ impl Toolset for TestToolset {
                 .and_then(std::collections::VecDeque::pop_front);
             let result = once
                 .or_else(|| state.results.get(&call.tool).cloned())
-                .unwrap_or_else(|| {
-                    Ok(ToolsetOutput {
-                        content: format!("{} ran", call.tool),
-                        is_error: false,
-                    })
-                });
+                .unwrap_or_else(|| Ok(ToolsetOutput::new(format!("{} ran", call.tool))));
             (state.holds.get(&call.tool).cloned(), result)
         };
         async move {
