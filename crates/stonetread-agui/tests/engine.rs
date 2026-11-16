@@ -1922,3 +1922,85 @@ async fn d1b_a_request_cannot_add_a_client_tool_the_asking_run_did_not_offer() {
     }]);
     d1b_the_carrier_offers_no_client_tool(Vec::new(), offered).await;
 }
+
+// ---- dogfooding D30: a delete seen from the other process ----
+
+/// D30 [M][Y]: pod A writes to a thread and deletes it before pod B's tailer has read the new
+/// events (they are purged). B's screen gets `stonetread.closing` with reason
+/// `thread_deleted`, as A's would, with no `STORE_FAILED` and no ERROR log; B's watch says
+/// `deleted`.
+async fn d30_a_delete_seen_from_the_other_process_says_closing(backend: Backend) {
+    let model = Model::new();
+    model.then_for("x", Reply::text("hello"));
+    let Some(e) = Setup::new(2, &model)
+        .agent(agent("x"))
+        .manual_tailer()
+        .on(backend)
+        .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let run = e
+        .a()
+        .engine
+        .run(RunRequest::new(&t, "x").message(said("u1", "hi")))
+        .await
+        .unwrap();
+    wait(&run).await;
+    let mut screen = e
+        .b()
+        .subscriptions
+        .subscribe(&t, Subscribe::join())
+        .await
+        .unwrap();
+    let mut watch = e.b().subscriptions.watch(vec![t.clone()]).await.unwrap();
+    let head = e.head(&t).await;
+    e.b().tailer.wake(&t);
+    e.b().tailer.tick().await;
+    until(&mut screen, head).await;
+    // New events B has not read, then the delete, which purges them.
+    e.a()
+        .engine
+        .append(&t, vec![said("u2", "one more")])
+        .await
+        .unwrap();
+    let captured = support::capture_errors();
+    e.a().engine.delete_thread(&t).await.unwrap();
+    for _ in 0..3 {
+        e.b().tailer.wake(&t);
+        e.b().tailer.tick().await;
+    }
+    let mut rest = Vec::new();
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), screen.next())
+            .await
+            .expect("the screen's stream ends within 5 s");
+        match next {
+            Some(frame) => rest.push(frame.expect("no STORE_FAILED for a delete")),
+            None => break,
+        }
+    }
+    let last = as_json(&rest.last().expect("a closing").event);
+    assert_eq!(last["type"], "RUN_FINISHED", "{:?}", types(&rest));
+    let closing = rest
+        .iter()
+        .map(|frame| as_json(&frame.event))
+        .find(|event| event["name"] == "stonetread.closing")
+        .unwrap_or_else(|| panic!("no closing: {:?}", types(&rest)));
+    assert_eq!(closing["value"]["reason"], "thread_deleted");
+    let update = tokio::time::timeout(std::time::Duration::from_secs(5), watch.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(update.deleted, "{update:?}");
+    assert_eq!(
+        captured.errors(),
+        Vec::<String>::new(),
+        "no ERROR for a delete"
+    );
+    e.finish().await;
+}
+
+on_both_stores!(d30_a_delete_seen_from_the_other_process_says_closing);

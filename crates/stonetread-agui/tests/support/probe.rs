@@ -205,11 +205,6 @@ impl Store for Probe {
             .expire_question(thread_id, question_id, client_tool_timeout, plan)
     }
 
-    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
-        self.count("queue_continuations");
-        self.inner.queue_continuations(limit)
-    }
-
     fn start_run<'a>(
         &'a self,
         run: &'a RunRef,

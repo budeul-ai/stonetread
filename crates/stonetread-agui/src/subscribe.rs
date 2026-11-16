@@ -30,13 +30,13 @@ pub struct Frame {
     pub seq: Option<u64>,
     /// The event.
     pub event: Event,
-    /// The stored payload, sent as it is; `None` for a catch-up event.
-    payload: Option<Arc<Value>>,
+    /// The stored payload as compact text, sent as it is; `None` for a catch-up event.
+    payload: Option<Arc<str>>,
 }
 
 impl Frame {
-    /// The stored payload, for a frame of a stored event.
-    pub(crate) fn payload(&self) -> Option<&Value> {
+    /// The stored payload's text, for a frame of a stored event.
+    pub(crate) fn payload(&self) -> Option<&str> {
         self.payload.as_deref()
     }
 }
@@ -546,7 +546,7 @@ async fn decoded(
     let mut refusals = Vec::new();
     for stored in stored {
         let seq = stored.seq;
-        match Logged::read(thread_id, stored).event {
+        match Logged::read(thread_id, &stored).1 {
             Some(event) => events.push(event),
             None => refusals.push(format!("event {seq} does not decode")),
         }
@@ -692,13 +692,13 @@ impl Delivery {
                             gap_since = None;
                             for logged in logged {
                                 self.position = logged.seq;
-                                if let Some(event) = &logged.event {
+                                if let Some(event) = logged.event() {
                                     yielded = true;
-                                    open = leaves_open(open, event);
+                                    open = leaves_open(open, &event);
                                     yield Ok(Frame {
                                         seq: Some(logged.seq),
-                                        event: event.clone(),
-                                        payload: Some(Arc::clone(&logged.payload)),
+                                        event,
+                                        payload: Some(Arc::clone(&logged.text)),
                                     });
                                 } else {
                                     // It cannot be a typed frame: skipped for the subscriber

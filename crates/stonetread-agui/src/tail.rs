@@ -12,7 +12,6 @@ use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use serde_json::Value;
 use stonetread_core::{
     AgentKey, Author, CancelOutcome, CancelTarget, CompactionRecord, EventBatch, EventPlan,
     EventRange, ExpiredQuestion, Fence, Fenced, Grant, GrantId, GrantLookup, GrantQuery,
@@ -30,7 +29,9 @@ use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::{GAP_WAIT, IDLE_POLL, PAGE, PAGES_PER_CYCLE, RECENT, TAIL_CONCURRENCY, wire};
+use crate::{
+    GAP_WAIT, IDLE_POLL, PAGE, PAGES_PER_CYCLE, RECENT, RECENT_BYTES, TAIL_CONCURRENCY, wire,
+};
 
 /// How the tailer polls.
 #[derive(Debug, Clone)]
@@ -88,18 +89,24 @@ pub(crate) struct Head {
     pub idle: Option<(u64, bool)>,
 }
 
-/// One event of the log as the tailer read it: the stored payload (what is sent) and the
-/// decoded event.
+/// One event of the log as the tailer keeps it: the stored payload once, as the compact text that
+/// SSE sends (the performance review F3). The text keeps every field as stored, which a decoded
+/// event would not (g11), and is the smallest form; a subscriber decodes the frames it yields.
 #[derive(Debug)]
 pub(crate) struct Logged {
     pub seq: u64,
-    pub payload: Arc<Value>,
-    pub event: Option<Event>,
+    pub text: Arc<str>,
 }
 
+/// What one kept event costs besides its text: the `Logged`, its `Arc`'s counts, and its slot.
+const ENTRY_OVERHEAD: usize = std::mem::size_of::<Logged>()
+    + 2 * std::mem::size_of::<usize>()
+    + std::mem::size_of::<Arc<Logged>>();
+
 impl Logged {
-    /// A stored event, its payload decoded once.
-    pub(crate) fn read(thread_id: &ThreadId, stored: StoredEvent) -> Self {
+    /// A stored event as kept, and decoded once for the reader that needs it now (the check, a
+    /// catch-up). An event that does not decode is logged here.
+    pub(crate) fn read(thread_id: &ThreadId, stored: &StoredEvent) -> (Self, Option<Event>) {
         let event = match wire::decode(&stored.payload) {
             Ok(event) => Some(event),
             Err(error) => {
@@ -107,11 +114,54 @@ impl Logged {
                 None
             }
         };
-        Self {
+        let logged = Self {
             seq: stored.seq,
-            payload: Arc::new(stored.payload),
-            event,
+            text: stored.payload.to_string().into(),
+        };
+        (logged, event)
+    }
+
+    /// The event, decoded from its text; `None` when it does not decode (logged when read).
+    pub(crate) fn event(&self) -> Option<Event> {
+        wire::decode_text(&self.text).ok()
+    }
+
+    fn bytes(&self) -> usize {
+        self.text.len() + ENTRY_OVERHEAD
+    }
+}
+
+/// A followed thread's recent events: one unbroken run of sequence numbers, bounded by
+/// `RECENT` events and by `RECENT_BYTES` (the performance review F3).
+#[derive(Debug, Default)]
+pub(crate) struct Recent {
+    events: VecDeque<Arc<Logged>>,
+    bytes: usize,
+}
+
+impl Recent {
+    fn push(&mut self, logged: Arc<Logged>) {
+        self.bytes += logged.bytes();
+        self.events.push_back(logged);
+        while self.events.len() > RECENT || self.bytes > RECENT_BYTES {
+            let Some(oldest) = self.events.pop_front() else {
+                break;
+            };
+            self.bytes -= oldest.bytes();
         }
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.bytes = 0;
+    }
+
+    fn front(&self) -> Option<&Arc<Logged>> {
+        self.events.front()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Arc<Logged>> {
+        self.events.iter()
     }
 }
 
@@ -168,13 +218,16 @@ struct Followed {
     head: watch::Sender<Head>,
     /// The last event read into `recent` (the head at follow time before the first read).
     known: u64,
-    recent: VecDeque<Arc<Logged>>,
+    recent: Recent,
     woken: bool,
     last_polled: Option<Instant>,
     check: Check,
     /// Since when the tailer has been held at a gap above the pruned point, and whether it was
     /// reported.
     gap: Option<(Instant, bool)>,
+    /// The thread was deleted and the events after `known` were purged before the tailer read
+    /// them: what it read is all there is (dogfooding D30). It is not read again.
+    gone: bool,
     /// How many subscriptions wait for the idle probe.
     idle_waiters: usize,
 }
@@ -262,7 +315,9 @@ impl EventTailer {
     }
 
     /// How many events the production check (and the check of each catch-up) has refused since
-    /// start (rulings item 4: "a counter").
+    /// start (rulings item 4: "a counter"). For tests: each refusal is logged at `error` with the
+    /// thread, the seq and the rule, which is what production reads.
+    #[cfg(feature = "testing")]
     #[must_use]
     pub fn check_failures(&self) -> u64 {
         self.inner.failures.load(Ordering::Relaxed)
@@ -349,11 +404,12 @@ impl EventTailer {
                 readers: usize::from(reads_events),
                 head: sender,
                 known,
-                recent: VecDeque::new(),
+                recent: Recent::default(),
                 woken: false,
                 last_polled: None,
                 check: Check::Waiting,
                 gap: None,
+                gone: false,
                 idle_waiters: 0,
             },
         );
@@ -510,7 +566,7 @@ async fn plan(inner: &Inner, in_flight: &HashSet<ThreadId>) -> Vec<Job> {
         let mut threads = inner.threads();
         threads
             .iter_mut()
-            .filter(|(thread_id, _)| !in_flight.contains(*thread_id))
+            .filter(|(thread_id, followed)| !in_flight.contains(*thread_id) && !followed.gone)
             .filter_map(|(thread_id, followed)| {
                 let head = followed.head.borrow();
                 let probe =
@@ -617,21 +673,36 @@ async fn probe_idle(inner: &Inner, due: &[Due]) -> HashMap<ThreadId, bool> {
         .await
 }
 
-/// What one job read.
+/// What one job read: each event as kept, and decoded once for the check.
 struct Read {
     job: Job,
-    events: Vec<Arc<Logged>>,
+    events: Vec<(Arc<Logged>, Option<Event>)>,
     /// Every page up to the head was read.
     complete: bool,
     seed: Option<Vec<ag_ui::Message>>,
 }
 
-async fn read_job(store: Arc<dyn Store>, job: Job) -> Read {
+async fn read_job(store: Arc<dyn Store>, mut job: Job) -> Read {
     let (events, complete) = read_new(store.as_ref(), &job).await;
+    if complete && !job.head.deleted && holed(&job, &events) {
+        // Events missing below the head are a hole only when the thread is still there: another
+        // process may have deleted it and purged them since its head was read (dogfooding D30).
+        match store
+            .thread_heads(std::slice::from_ref(&job.thread_id))
+            .await
+        {
+            Ok(heads) => {
+                job.head.deleted = heads.first().is_none_or(|head| head.deleted_at.is_some());
+            }
+            Err(error) => {
+                tracing::warn!(thread = %job.thread_id, %error, "the tailer could not read whether the thread still exists; it reads again next cycle");
+            }
+        }
+    }
     let seed = if job.seed_needed
         && events
             .iter()
-            .any(|logged| matches!(logged.event, Some(Event::RunStarted(_))))
+            .any(|(_, event)| matches!(event, Some(Event::RunStarted(_))))
     {
         match seed(store.as_ref(), &job.thread_id).await {
             Ok(seed) => Some(seed),
@@ -651,9 +722,25 @@ async fn read_job(store: Arc<dyn Store>, job: Job) -> Read {
     }
 }
 
+/// Whether a complete read left events below the head missing: a jump in the sequence, or an end
+/// short of the head, that pruning does not explain.
+fn holed(job: &Job, events: &[(Arc<Logged>, Option<Event>)]) -> bool {
+    if job.head.last_pruned_event_seq >= job.head.last_event_seq {
+        return false;
+    }
+    let mut expected = job.known + 1;
+    for (logged, _) in events {
+        if logged.seq != expected && logged.seq > job.head.last_pruned_event_seq + 1 {
+            return true;
+        }
+        expected = logged.seq + 1;
+    }
+    expected <= job.head.last_event_seq
+}
+
 /// The events after `job.known` up to the head, at most `PAGES_PER_CYCLE` pages; `false` when
 /// some are left for the next cycle.
-async fn read_new(store: &dyn Store, job: &Job) -> (Vec<Arc<Logged>>, bool) {
+async fn read_new(store: &dyn Store, job: &Job) -> (Vec<(Arc<Logged>, Option<Event>)>, bool) {
     let mut read = Vec::new();
     let mut after = job.known;
     for _ in 0..PAGES_PER_CYCLE {
@@ -665,7 +752,8 @@ async fn read_new(store: &dyn Store, job: &Job) -> (Vec<Arc<Logged>>, bool) {
                 let full = events.len() >= PAGE as usize;
                 for event in events {
                     after = event.seq;
-                    read.push(Arc::new(Logged::read(&job.thread_id, event)));
+                    let (logged, event) = Logged::read(&job.thread_id, &event);
+                    read.push((Arc::new(logged), event));
                 }
                 if !full || after >= job.head.last_event_seq {
                     return (read, true);
@@ -693,7 +781,7 @@ fn take_in(inner: &Inner, read: Read) {
     followed.last_polled = Some(now);
     let pruned = read.job.head.last_pruned_event_seq;
     let mut gap = None;
-    for logged in read.events {
+    for (logged, event) in read.events {
         if logged.seq <= followed.known {
             continue;
         }
@@ -706,18 +794,19 @@ fn take_in(inner: &Inner, read: Read) {
             followed.recent.clear();
         }
         followed.known = logged.seq;
-        if let Some(event) = &logged.event
+        if let Some(event) = &event
             && let Some(error) = followed.check.observe(event, read.seed.as_deref())
         {
             inner.report(thread_id, logged.seq, &error);
         }
-        followed.recent.push_back(logged);
-        while followed.recent.len() > RECENT {
-            followed.recent.pop_front();
-        }
+        followed.recent.push(logged);
     }
     let unread = read.job.head.last_event_seq > followed.known;
-    if gap.is_none() && read.complete && unread {
+    if read.job.head.deleted && read.complete && (gap.is_some() || unread) {
+        // Deleted, and the rest purged: not a hole (dogfooding D30).
+        gap = None;
+        followed.gone = true;
+    } else if gap.is_none() && read.complete && unread {
         if pruned >= read.job.head.last_event_seq {
             // Everything up to the head is pruned: nothing is left to read.
             followed.recent.clear();
@@ -762,7 +851,7 @@ fn publish(followed: &mut Followed, store: &Head) {
         last_event_seq: followed.known,
         last_pruned_event_seq: store.last_pruned_event_seq,
         running_run: store.running_run.clone(),
-        deleted: store.deleted && followed.known >= store.last_event_seq,
+        deleted: store.deleted && (followed.gone || followed.known >= store.last_event_seq),
         stuck,
         // Idle only when every event up to the store's head is read.
         idle: store
@@ -851,7 +940,7 @@ impl Follow {
             .await?;
         Ok(events
             .into_iter()
-            .map(|event| Arc::new(Logged::read(&self.thread_id, event)))
+            .map(|event| Arc::new(Logged::read(&self.thread_id, &event).0))
             .collect())
     }
 }
@@ -959,10 +1048,6 @@ impl Store for Waking {
                 .await;
             self.woke(thread_id, result)
         })
-    }
-
-    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
-        self.inner.queue_continuations(limit)
     }
 
     fn start_run<'a>(
@@ -1278,5 +1363,135 @@ impl Store for Waking {
 
     fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>> {
         self.inner.run_summaries(query)
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use stonetread_core::{
+        EventDraft, Message, Store, Subscribe, ThreadId, ThreadInput, ThreadMoment,
+    };
+    use stonetread_store::MemoryStore;
+
+    use super::{ENTRY_OVERHEAD, EventTailer, TailerSettings};
+    use crate::{RECENT, RECENT_BYTES, Subscriptions};
+
+    /// Writes `count` `CUSTOM` events of `bytes` value characters each, in one wrapping run, with
+    /// a person's message `id`.
+    async fn write(store: &dyn Store, thread: &ThreadId, id: &str, count: usize, bytes: usize) {
+        let value = "x".repeat(bytes);
+        let run = format!("news {id}");
+        let thread_id = thread.to_string();
+        let plan = move |_: &ThreadMoment| -> Vec<EventDraft> {
+            let mut drafts = vec![EventDraft::new(
+                "RUN_STARTED",
+                json!({ "type": "RUN_STARTED", "threadId": thread_id, "runId": run }),
+            )];
+            drafts.extend((0..count).map(|n| {
+                EventDraft::new(
+                    "CUSTOM",
+                    json!({ "type": "CUSTOM", "name": "big", "value": { "n": n, "text": value } }),
+                )
+            }));
+            drafts.push(EventDraft::new(
+                "RUN_FINISHED",
+                json!({ "type": "RUN_FINISHED", "threadId": thread_id, "runId": run }),
+            ));
+            drafts
+        };
+        let input = ThreadInput::new(thread)
+            .by("user:1")
+            .messages([Message::user("hi").id(id)]);
+        store.record_input(input, &plan).await.unwrap();
+    }
+
+    /// The recent events of a followed thread: how many, how many bytes, and their seqs.
+    fn kept(tailer: &EventTailer, thread: &ThreadId) -> (usize, usize, Vec<u64>) {
+        let threads = tailer.inner.threads();
+        let recent = &threads.get(thread).unwrap().recent;
+        let seqs: Vec<u64> = recent.iter().map(|logged| logged.seq).collect();
+        let bytes = recent
+            .iter()
+            .map(|logged| logged.text.len() + ENTRY_OVERHEAD)
+            .sum::<usize>();
+        assert_eq!(bytes, recent.bytes, "the count of bytes kept is exact");
+        (seqs.len(), bytes, seqs)
+    }
+
+    /// The performance review F3: a followed thread keeps at most `RECENT` events and
+    /// `RECENT_BYTES` bytes of them, the newest, as one unbroken run; a subscriber still gets
+    /// every event, the older ones read from the store.
+    #[tokio::test]
+    async fn the_recent_events_are_bounded_by_bytes_and_by_count() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let thread = ThreadId::from("t-1");
+        let mut settings = TailerSettings::new(Duration::from_millis(5));
+        settings.manual = true;
+        let tailer = EventTailer::start(Arc::clone(&store), settings);
+        let subscriptions =
+            Subscriptions::new(Arc::clone(&store), tailer.clone(), Duration::from_millis(5));
+        let mut subscription = subscriptions
+            .subscribe(&thread, Subscribe::beginning())
+            .await
+            .unwrap();
+
+        // 40 events of 20 KiB: 800 KiB written, at most 256 KiB kept.
+        write(store.as_ref(), &thread, "u1", 40, 20 * 1024).await;
+        // What `Waking` does after a write; an idle thread is otherwise polled every second.
+        tailer.wake(&thread);
+        tailer.tick().await;
+        let head = store
+            .thread_heads(std::slice::from_ref(&thread))
+            .await
+            .unwrap()[0]
+            .last_event_seq;
+        let (count, bytes, seqs) = kept(&tailer, &thread);
+        assert!(bytes <= RECENT_BYTES, "{bytes} bytes kept");
+        let one = 20 * 1024 + ENTRY_OVERHEAD;
+        assert!(
+            count >= RECENT_BYTES / one - 1 && count <= RECENT_BYTES / one + 1,
+            "{count} kept"
+        );
+        assert_eq!(seqs.last(), Some(&head), "the newest");
+        assert!(
+            seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "one unbroken run"
+        );
+
+        // 1,500 small events: the count bounds it.
+        write(store.as_ref(), &thread, "u2", 1_500, 10).await;
+        tailer.wake(&thread);
+        tailer.tick().await;
+        let (count, bytes, _) = kept(&tailer, &thread);
+        assert_eq!(count, RECENT);
+        assert!(bytes <= RECENT_BYTES, "{bytes} bytes kept");
+
+        // The subscriber, which has read nothing yet, gets every event, in order, as stored.
+        let head = store
+            .thread_heads(std::slice::from_ref(&thread))
+            .await
+            .unwrap()[0]
+            .last_event_seq;
+        let stored = store.events(&thread, 0, None, 10_000).await.unwrap();
+        let mut seen = Vec::new();
+        while seen.len() < stored.len() {
+            let frame = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            seen.push(frame);
+        }
+        assert_eq!(seen.last().unwrap().seq, Some(head));
+        for (frame, stored) in seen.iter().zip(&stored) {
+            assert_eq!(frame.seq, Some(stored.seq));
+            assert_eq!(frame.payload(), Some(stored.payload.to_string().as_str()));
+        }
+        tailer.close().await;
     }
 }

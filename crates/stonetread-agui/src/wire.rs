@@ -319,6 +319,11 @@ pub(crate) fn decode(payload: &Value) -> Result<Event, serde_json::Error> {
     Event::deserialize(payload)
 }
 
+/// A stored payload's compact text as an event.
+pub(crate) fn decode_text(text: &str) -> Result<Event, serde_json::Error> {
+    serde_json::from_str(text)
+}
+
 /// `metadata.stonetread.incomplete == true` on an event.
 pub(crate) fn is_incomplete(event: &Event) -> bool {
     event

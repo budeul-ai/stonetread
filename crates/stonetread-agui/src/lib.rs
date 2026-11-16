@@ -54,6 +54,11 @@ pub(crate) const IDLE_POLL: Duration = Duration::from_secs(1);
 /// How many recent events the tailer keeps for each followed thread.
 pub(crate) const RECENT: usize = 1_000;
 
+/// How many bytes of recent events the tailer keeps for each followed thread at most (the
+/// performance review F3): a few large events (tool results, state snapshots) do not hold
+/// a thousand slots' worth. Older events are read from the store.
+pub(crate) const RECENT_BYTES: usize = 256 * 1024;
+
 /// How many events one read asks for.
 pub(crate) const PAGE: u32 = 1_000;
 

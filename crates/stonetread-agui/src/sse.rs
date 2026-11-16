@@ -22,7 +22,7 @@ use crate::subscribe::{Frame, Subscription};
 #[must_use]
 pub fn frame(frame: &Frame) -> String {
     let text = match frame.payload() {
-        Some(payload) => payload.to_string(),
+        Some(payload) => payload.to_owned(),
         None => crate::wire::text(&frame.event),
     };
     let data = sse::frame(&text);

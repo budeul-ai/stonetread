@@ -26,7 +26,8 @@
 //! - `POST /control/shutdown` shuts the serving engine down gracefully (its `Subscriptions`
 //!   close, so its streams say `stonetread.closing`); the other engine serves from then on and
 //!   takes its runs over; a new standby starts (r14).
-//! - `POST /control/delete/{id}` deletes the thread (r15).
+//! - `POST /control/delete/{id}` deletes the thread (r15); with `?from=other` the engine that does
+//!   not serve the screens deletes it (r16, dogfooding D30).
 //!
 //! The person is the header `x-user` (default `user:1`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::missing_panics_doc)]
@@ -499,9 +500,17 @@ async fn shutdown(State(app): State<Arc<App>>) -> StatusCode {
 async fn delete(
     State(app): State<Arc<App>>,
     Path(thread): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<StatusCode, Failed> {
     let thread = ThreadId::from(thread.as_str());
-    app.pod().engine.delete_thread(&thread).await?;
+    // `?from=other`: the engine that does not serve the screens deletes it (dogfooding D30).
+    let pod = if query.get("from").is_some_and(|from| from == "other") {
+        let other = (app.current.load(Ordering::SeqCst) + 1) % 2;
+        Arc::clone(&app.pods.lock().unwrap()[other])
+    } else {
+        app.pod()
+    };
+    pod.engine.delete_thread(&thread).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
