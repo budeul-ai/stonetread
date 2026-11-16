@@ -319,15 +319,18 @@ async fn rv34_a_dropped_pending_next_during_close_loses_no_closing() {
                 subscriptions.close();
             }
             let timer = tokio::time::sleep(Duration::from_micros((step * 37 + round) % 3000));
-            tokio::select! {
-                next = subscription.next() => match next {
-                    Some(frame) => got.push(frame.unwrap()),
-                    None => {
-                        ended = true;
-                        break;
-                    }
-                },
-                () = timer => {}
+            // `None`: the timer won and the pending `next()` was dropped.
+            let polled = tokio::select! {
+                next = subscription.next() => Some(next),
+                () = timer => None,
+            };
+            match polled {
+                Some(Some(frame)) => got.push(frame.unwrap()),
+                Some(None) => {
+                    ended = true;
+                    break;
+                }
+                None => {}
             }
         }
         assert!(ended, "round {round}: {:?}", types(&got));
@@ -406,11 +409,11 @@ async fn rv36_the_snapshot_json_is_camel_case(backend: Backend) {
     question.body.toolset = Some("mail".into());
     question.body.account = Some("work".into());
     question.body.account_owner = Some(Author::new("user:2").name("Jiyoung"));
-    question.body.remember = Some(RememberOffer {
-        key: "mail.send".into(),
-        any_requester: true,
-        expires_in: Some(Duration::from_hours(1)),
-    });
+    question.body.remember = Some(
+        RememberOffer::new("mail.send")
+            .any_requester()
+            .expires_in(Duration::from_hours(1)),
+    );
     question.expires_in = Some(Duration::from_hours(1));
     log.finish_with(x, RunStatus::Interrupted, vec![question], |mut finish| {
         finish.state = Some(json!({ "step": 2 }));
@@ -469,6 +472,37 @@ async fn rv36_the_snapshot_json_is_camel_case(backend: Backend) {
     assert!(!json.to_string().contains("null"), "{json}");
 }
 
+/// rv37: `close()` before the first poll, for a `join` on a running thread and for an `after(n)`
+/// inside a run: the closing run with the start position, since the standard client refuses a
+/// response whose first event is not `RUN_STARTED` (brief 2.7 "In a catch-up being sent").
+async fn rv37_close_before_the_first_poll_sends_the_closing_run(backend: Backend) {
+    let log = backend.log().await;
+    streaming(&log).await;
+    let head = log.head().await;
+    for at in [Subscribe::join(), Subscribe::after(head - 1)] {
+        let start = if at == Subscribe::join() {
+            head
+        } else {
+            head - 1
+        };
+        let (_tailer, pod) = subscriptions(&log.store);
+        let mut subscription = pod.subscribe(&log.thread, at).await.unwrap();
+        pod.close();
+        let frames = to_end(&mut subscription).await;
+        assert_eq!(types(&frames), ["RUN_STARTED", "CUSTOM", "RUN_FINISHED"]);
+        assert_eq!(
+            as_json(&frames[0].event)["runId"],
+            format!("catch-up {} {start}", log.thread)
+        );
+        assert_eq!(
+            closing_value(&frames[1]),
+            json!({ "reason": "shutdown", "lastEventSeq": start })
+        );
+        assert_eq!(frames[2].seq, Some(start));
+        check(&[], &events(&frames), false);
+    }
+}
+
 on_both_stores!(
     rv28_close_inside_a_run_says_closing_and_ends_without_run_finished,
     rv29_close_between_runs_sends_a_closing_run_with_the_open_interrupts,
@@ -477,4 +511,5 @@ on_both_stores!(
     rv32_a_watch_reports_a_deleted_thread_once,
     rv33_the_closing_frame_has_the_position_as_its_sse_id,
     rv36_the_snapshot_json_is_camel_case,
+    rv37_close_before_the_first_poll_sends_the_closing_run,
 );

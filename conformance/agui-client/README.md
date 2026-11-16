@@ -31,7 +31,7 @@ node q01-join.mjs        # or one at a time
 - `sh run-real.sh` builds and starts `crates/stonetread-agui/examples/probe_server.rs` (two engines, the
   scripted model, the output part), runs every `real/rNN-*.mjs` against it with the standard
   TypeScript client (`thread-agent.mjs` is the web's agent class of output.md "웹이 할 일", reduced to
-  what the probes need), writes `out/real-rNN.txt`, and stops the server. A probe exits non-zero on a
+  what the probes need, closings included), writes `out/real-rNN.txt`, and stops the server. A probe exits non-zero on a
   failed check. One probe alone: start the server (`cargo run -p stonetread-agui --example
   probe_server`), then `STONETREAD_PROBE_URL=http://127.0.0.1:<port> node real/r01-join-mid-run.mjs`.
 

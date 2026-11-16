@@ -346,10 +346,10 @@ async fn g10_an_event_that_does_not_decode_is_skipped(backend: Backend) {
     let n = log.head().await;
     log.emit_drafts(
         &mut run,
-        vec![EventDraft {
-            event_type: "NOPE".into(),
-            payload: serde_json::json!({ "type": "NOPE" }),
-        }],
+        vec![EventDraft::new(
+            "NOPE",
+            serde_json::json!({ "type": "NOPE" }),
+        )],
     )
     .await;
     log.emit(&mut run, &text("m1", &["after"])).await;
@@ -371,14 +371,8 @@ async fn g11_a_stored_event_goes_out_as_its_stored_text(backend: Backend) {
     let n = log.head().await;
     let payload =
         serde_json::json!({ "type": "STEP_STARTED", "stepName": "compaction", "futureField": 1 });
-    log.emit_drafts(
-        &mut run,
-        vec![EventDraft {
-            event_type: "STEP_STARTED".into(),
-            payload,
-        }],
-    )
-    .await;
+    log.emit_drafts(&mut run, vec![EventDraft::new("STEP_STARTED", payload)])
+        .await;
     let (_tailer, subscriptions) = subscriptions(&log.store);
     let mut subscription = subscriptions
         .subscribe(&log.thread, Subscribe::after(n))

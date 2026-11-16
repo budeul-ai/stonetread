@@ -202,9 +202,9 @@ impl Log {
         if message.author.is_none() {
             message.author = Some(Author::new(by));
         }
-        let mut input = ThreadInput::new(&self.thread);
-        input.by = Some(Author::new(by));
-        input.messages = vec![message];
+        let input = ThreadInput::new(&self.thread)
+            .by(Author::new(by))
+            .messages([message]);
         let plan = self.news();
         let outcome = self.store.record_input(input, &plan).await.unwrap();
         outcome
@@ -217,10 +217,10 @@ impl Log {
 
     /// Answers through `record_input`, as `receive` with `resume` does.
     pub async fn answer(&self, answers: Vec<Answer>, by: &str) -> stonetread_core::InputOutcome {
-        let mut input = ThreadInput::new(&self.thread);
-        input.by = Some(Author::new(by));
-        input.answers = answers;
-        input.closed = ClosedQuestions::Skip;
+        let input = ThreadInput::new(&self.thread)
+            .by(Author::new(by))
+            .answers(answers)
+            .closed(ClosedQuestions::Skip);
         let plan = self.news();
         self.store.record_input(input, &plan).await.unwrap()
     }
@@ -305,10 +305,7 @@ impl Log {
     /// Starts a queued run: `start_run` with its `RUN_STARTED`.
     pub async fn start_queued(&self, run_id: &str, agent: &str) -> Running {
         let author = Author::new(agent).name(display_name(agent));
-        let run = RunRef {
-            thread_id: self.thread.clone(),
-            run_id: RunId::from(run_id),
-        };
+        let run = RunRef::new(self.thread.clone(), RunId::from(run_id));
         let scope = RunScope {
             thread_id: &run.thread_id,
             run_id: &run.run_id,
@@ -850,7 +847,8 @@ fn apply(
 }
 
 /// Brief 3.1 `export(..)`: with `STONETREAD_EXPORT_STREAMS` naming a directory, a stream that a
-/// test of group A, B or F gives to `client(..)` is written there as a case of
+/// test of group A, B or F (or rv20 to rv39, the closings among them) gives to `client(..)` is
+/// written there as a case of
 /// `conformance/agui-client/rust-replay.mjs`: the messages the screen held before, the events,
 /// and what the Rust client held after them (the messages' digest, the state, and the
 /// interrupts of the stream's last `RUN_FINISHED`, which the TypeScript client keeps).
@@ -865,7 +863,10 @@ fn export(before: &[ag_ui::Message], events: &[ag_ui::Event], held: &ag_ui::clie
         .unwrap_or("unnamed")
         .to_owned();
     let group = test.as_bytes();
-    if !(group.len() > 1 && b"abf".contains(&group[0]) && group[1].is_ascii_digit()) {
+    let group_abf = group.len() > 1 && b"abf".contains(&group[0]) && group[1].is_ascii_digit();
+    // Group R's tests of what a client gets at a close (rv28 to rv37).
+    let closing = test.starts_with("rv2") || test.starts_with("rv3");
+    if !(group_abf || closing) {
         return;
     }
     let interrupts: Vec<String> = events

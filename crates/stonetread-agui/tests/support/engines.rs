@@ -553,15 +553,13 @@ impl stonetread_core::Toolset for Mailbox {
     ) -> BoxFuture<'a, Result<stonetread_core::ToolsetListing, stonetread_core::ToolsetCallError>>
     {
         Box::pin(async {
-            Ok(stonetread_core::ToolsetListing {
-                tools: vec![stonetread_core::ToolsetTool::new(
+            Ok(stonetread_core::ToolsetListing::new(vec![
+                stonetread_core::ToolsetTool::new(
                     "send",
                     "Sends a mail.",
                     serde_json::json!({ "type": "object", "properties": { "to": { "type": "string" } } }),
-                )],
-                revision: None,
-                stale: false,
-            })
+                ),
+            ]))
         })
     }
 
@@ -582,10 +580,10 @@ impl stonetread_core::Toolset for Mailbox {
     ) -> BoxFuture<'a, Result<stonetread_core::ToolsetOutput, stonetread_core::ToolsetCallError>>
     {
         Box::pin(async move {
-            Ok(stonetread_core::ToolsetOutput {
-                content: format!("{} ran", call.tool),
-                is_error: false,
-            })
+            Ok(stonetread_core::ToolsetOutput::new(format!(
+                "{} ran",
+                call.tool
+            )))
         })
     }
 }

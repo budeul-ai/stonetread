@@ -67,11 +67,11 @@ fn approval() -> PendingQuestion {
         toolset: Some("gmail".into()),
         account: Some("work".into()),
         account_owner: Some(Author::new("user:2").name("지영")),
-        remember: Some(RememberOffer {
-            key: "gmail.send".into(),
-            any_requester: true,
-            expires_in: Some(Duration::from_hours(1)),
-        }),
+        remember: Some(
+            RememberOffer::new("gmail.send")
+                .any_requester()
+                .expires_in(Duration::from_hours(1)),
+        ),
         expires_at: Some(Utc.with_ymd_and_hms(2026, 11, 16, 10, 0, 0).unwrap()),
     }
 }

@@ -414,10 +414,7 @@ fn head_of(head: ThreadHead) -> Head {
 
 /// The thread's visible messages as AG-UI messages, for the check's seed.
 async fn seed(store: &dyn Store, thread_id: &ThreadId) -> Result<Vec<ag_ui::Message>> {
-    let query = MessageQuery {
-        visible_only: true,
-        ..MessageQuery::new(thread_id)
-    };
+    let query = MessageQuery::new(thread_id).visible_only();
     Ok(store
         .messages(&query)
         .await?

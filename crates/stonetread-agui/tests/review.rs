@@ -496,18 +496,15 @@ async fn rv06_a_tool_message_with_another_messages_id_is_refused(backend: Backen
         .await
         .unwrap();
     let before = log.head().await;
-    let mut input = ThreadInput::new("t-1");
-    input.by = Some("user:2".into());
-    input.tool_results = read.tool_results;
-    input.client_tools = Some(read.client_tools);
+    let input = ThreadInput::new("t-1")
+        .by("user:2")
+        .tool_results(read.tool_results)
+        .client_tools(read.client_tools);
     let plan = |_: &stonetread_core::ThreadMoment| Vec::new();
     let error = log.store.record_input(input, &plan).await.unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidArgument, "store ruling M-6");
     assert_eq!(log.head().await, before, "nothing stored");
-    let query = ToolCallQuery {
-        ids: Some(vec!["c5".into()]),
-        ..ToolCallQuery::new(&log.thread)
-    };
+    let query = ToolCallQuery::new(&log.thread).ids(["c5"]);
     let c5 = log.store.tool_calls(&query).await.unwrap().remove(0);
     assert_eq!(c5.status, ToolCallStatus::AwaitingClient);
 }
@@ -1433,10 +1430,7 @@ async fn rv22_a_catch_up_checks_that_it_has_every_event(backend: Backend) {
     .await;
     log.emit_drafts(
         &mut run,
-        vec![EventDraft {
-            event_type: "NOPE".into(),
-            payload: json!({ "type": "NOPE" }),
-        }],
+        vec![EventDraft::new("NOPE", json!({ "type": "NOPE" }))],
     )
     .await;
     let bad = log.head().await;

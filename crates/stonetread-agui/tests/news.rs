@@ -281,11 +281,8 @@ async fn client_call(log: &Log) -> Option<support::Running> {
 }
 
 fn result(message_id: &str) -> ThreadInput {
-    let mut input = ThreadInput::new("t-1");
-    let mut result = ClientToolResult::new("c5", r#"{"date":"Mon"}"#);
-    result.message_id = Some(message_id.into());
-    input.tool_results = vec![result];
-    input
+    ThreadInput::new("t-1")
+        .tool_results([ClientToolResult::new("c5", r#"{"date":"Mon"}"#).message_id(message_id)])
 }
 
 async fn c10_a_client_tool_result_reaches_other_screens(backend: Backend) {
@@ -326,13 +323,13 @@ async fn c12_one_receive_with_messages_and_answers_is_one_wrapping_run(backend: 
     waits(&log, "r2", "x", "c1", approval("c1", "delete_file")).await;
     waits(&log, "r3", "y", "c2", approval("c2", "delete_file")).await;
     let before = log.head().await;
-    let mut input = ThreadInput::new("t-1");
-    input.by = Some("user:1".into());
-    input.answers = vec![Answer::approve("c1")];
-    input.messages = vec![
-        card_answer().author("user:1"),
-        Message::user("thanks").id("u3").author("user:1"),
-    ];
+    let input = ThreadInput::new("t-1")
+        .by("user:1")
+        .answers([Answer::approve("c1")])
+        .messages([
+            card_answer().author("user:1"),
+            Message::user("thanks").id("u3").author("user:1"),
+        ]);
     log.input(input).await;
     let events = written_after(&log, before).await;
     assert_eq!(
@@ -377,11 +374,11 @@ async fn c13_a_client_tool_result_keeps_the_screens_message_id(backend: Backend)
             // (review F17), and the request stores nothing.
             assert_eq!(read.tool_results, []);
             let before = log.head().await;
-            let mut input = ThreadInput::new("t-1");
-            input.by = Some("user:1".into());
-            input.messages = read.messages;
             // As `receive` does: the request's tools, given even when empty (ruling D1b).
-            input.client_tools = Some(read.client_tools);
+            let input = ThreadInput::new("t-1")
+                .by("user:1")
+                .messages(read.messages)
+                .client_tools(read.client_tools);
             log.input(input).await;
             assert_eq!(written_after(&log, before).await, Vec::<Value>::new());
             continue;
@@ -394,11 +391,11 @@ async fn c13_a_client_tool_result_keeps_the_screens_message_id(backend: Backend)
             Some("tm-1")
         );
         let before = log.head().await;
-        let mut input = ThreadInput::new("t-1");
-        input.by = Some("user:1".into());
-        input.tool_results = read.tool_results;
-        input.messages = read.messages;
-        input.client_tools = Some(read.client_tools);
+        let input = ThreadInput::new("t-1")
+            .by("user:1")
+            .tool_results(read.tool_results)
+            .messages(read.messages)
+            .client_tools(read.client_tools);
         log.input(input).await;
         let events = written_after(&log, before).await;
         assert_eq!(

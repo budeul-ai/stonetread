@@ -228,10 +228,7 @@ async fn tool_results(
     }
     // One small read of the calls that wait for a client, not one by every tool message the
     // client holds (review F17).
-    let query = ToolCallQuery {
-        statuses: vec![ToolCallStatus::AwaitingClient],
-        ..ToolCallQuery::new(thread_id)
-    };
+    let query = ToolCallQuery::new(thread_id).statuses([ToolCallStatus::AwaitingClient]);
     let waiting: HashSet<ToolCallId> = store
         .tool_calls(&query)
         .await?
@@ -264,15 +261,11 @@ async fn answers(
     let Some(resume) = request.resume.as_ref().filter(|resume| !resume.is_empty()) else {
         return Ok(Vec::new());
     };
-    let query = QuestionQuery {
-        ids: Some(
-            resume
-                .iter()
-                .map(|entry| QuestionId::from(entry.interrupt_id.as_str()))
-                .collect(),
-        ),
-        ..QuestionQuery::new(thread_id)
-    };
+    let query = QuestionQuery::new(thread_id).ids(
+        resume
+            .iter()
+            .map(|entry| QuestionId::from(entry.interrupt_id.as_str())),
+    );
     let kinds: HashMap<QuestionId, QuestionKind> = store
         .questions(&query)
         .await?

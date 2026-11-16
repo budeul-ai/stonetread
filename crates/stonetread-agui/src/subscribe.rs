@@ -375,10 +375,7 @@ async fn read_stored(store: &dyn Store, thread_id: &ThreadId) -> Result<(Stored,
 
 /// The thread's open interrupts: its pending questions that are interrupts.
 async fn open_interrupts(store: &dyn Store, thread_id: &ThreadId) -> Result<Vec<PendingQuestion>> {
-    let pending = QuestionQuery {
-        status: Some(QuestionStatus::Pending),
-        ..QuestionQuery::new(thread_id)
-    };
+    let pending = QuestionQuery::new(thread_id).status(QuestionStatus::Pending);
     Ok(store
         .questions(&pending)
         .await?
@@ -395,10 +392,7 @@ async fn join(store: &dyn Store, thread_id: &ThreadId) -> Result<(CatchUp, u64)>
     let Some(running) = &position.running else {
         return Ok((projection::join_idle(thread_id, head, &stored), head));
     };
-    let run = RunRef {
-        thread_id: thread_id.clone(),
-        run_id: running.clone(),
-    };
+    let run = RunRef::new(thread_id.clone(), running.clone());
     let first = store.run(&run).await?.and_then(|run| run.first_event_seq);
     let Some(first) = first else {
         // `start_run` always sets it (M-8): a missing run or `None` is a store fault (brief 2.7).
@@ -440,10 +434,7 @@ async fn after(
     };
     let first = match &open.run_id {
         Some(run_id) => {
-            let run = RunRef {
-                thread_id: thread_id.clone(),
-                run_id: run_id.clone(),
-            };
+            let run = RunRef::new(thread_id.clone(), run_id.clone());
             let first = store.run(&run).await?.and_then(|run| run.first_event_seq);
             if first.is_none() {
                 // A run with an event at `n` has started, and `start_run` always sets its first
@@ -463,10 +454,7 @@ async fn after(
             // conversation (J3, J6; brief 2.5, review F7). That first refusal is not a failure.
             let mut reopened = projection::reopen(&[], &events);
             if reopened.unknown_id {
-                let query = MessageQuery {
-                    visible_only: true,
-                    ..MessageQuery::new(thread_id)
-                };
+                let query = MessageQuery::new(thread_id).visible_only();
                 let seed: Vec<ag_ui::Message> = store
                     .messages(&query)
                     .await?

@@ -299,11 +299,11 @@ pub(crate) fn card_event(question: &PendingQuestion, content: JsonObject) -> Eve
 
 /// The draft of an event: its type and the event as JSON, as it is stored and sent.
 pub(crate) fn draft(event: &Event) -> EventDraft {
-    EventDraft {
-        event_type: event.event_type().as_str().to_owned(),
+    EventDraft::new(
+        event.event_type().as_str(),
         // An AG-UI event is plain data with string keys only: serializing it cannot fail.
-        payload: serde_json::to_value(event).expect("an AG-UI event always serializes"),
-    }
+        serde_json::to_value(event).expect("an AG-UI event always serializes"),
+    )
 }
 
 /// An event as compact JSON, for a catch-up frame that has no stored payload.
