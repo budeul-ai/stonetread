@@ -49,6 +49,24 @@ async def awaited(awaitable: Any) -> Any:
     return await awaitable
 
 
+def resolve(loop: asyncio.AbstractEventLoop, future: asyncio.Future[Any], ok: bool, value: Any) -> None:
+    """Hands a native awaitable's outcome to its loop, from a thread of the bindings' runtime. A
+    closed loop drops it: the program left the loop without waiting for the outcome."""
+    try:
+        loop.call_soon_threadsafe(_settle, future, ok, value)
+    except RuntimeError:
+        pass
+
+
+def _settle(future: asyncio.Future[Any], ok: bool, value: Any) -> None:
+    if future.done():
+        return  # cancelled meanwhile
+    if ok:
+        future.set_result(value)
+    else:
+        future.set_exception(value)
+
+
 def log_wrong_result(f: object, message: str) -> None:
     """Logs a hook that returned something it may not return (the call is refused or failed)."""
     log.warning("%s: %s", hook_name(f), message)

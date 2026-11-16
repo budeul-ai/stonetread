@@ -7,7 +7,7 @@ from fastapi import Depends  # added
 from app.server import app  # added
 from app.web import User, current_user  # added
 
-# ---- examples/skills-and-toolsets.md block 5 (lines 550-580) ----
+# ---- examples/skills-and-toolsets.md block 5 (lines 556-586) ----
 from typing import Literal
 
 from fastapi import HTTPException

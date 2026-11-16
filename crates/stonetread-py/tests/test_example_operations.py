@@ -43,7 +43,7 @@ from app.testing import Hold
 
 
 async def operations_block_1(db: Db) -> None:
-    # ---- examples/operations.md block 1 (lines 65-98) ----
+    # ---- examples/operations.md block 1 (lines 67-100) ----
     import os
 
     from stonetread import Compaction, ContextPolicy, ModelSpec, MysqlStore, OutputSpeed, Runtime, SummaryPolicy, qwen_cloud
@@ -82,7 +82,7 @@ async def operations_block_1(db: Db) -> None:
 
 
 async def operations_block_2() -> None:
-    # ---- examples/operations.md block 2 (lines 148-159) ----
+    # ---- examples/operations.md block 2 (lines 158-169) ----
     import os
 
     from stonetread import MemoryStore, MysqlStore
@@ -99,7 +99,7 @@ async def operations_block_2() -> None:
 
 
 async def operations_block_3(app: Any) -> AsyncIterator[None]:
-    # ---- examples/operations.md block 3 (lines 183-194) ----
+    # ---- examples/operations.md block 3 (lines 193-204) ----
     # FastAPI의 lifespan 안에서.
     # uvicorn은 열린 연결이 닫힌 뒤에야 lifespan을 나간다. async with Runtime(...)을 나갈 때 부르는
     # shutdown으로는 열린 SSE 응답을 끝내기에 늦다. 그래서 Runtime이 신호를 직접 받는다.
@@ -116,7 +116,7 @@ async def operations_block_3(app: Any) -> AsyncIterator[None]:
 
 
 async def operations_block_5(start: RunStart, runtime: Runtime, thread: str) -> None:
-    # ---- examples/operations.md block 5 (lines 327-336) ----
+    # ---- examples/operations.md block 5 (lines 354-363) ----
     # agent: Instances가 nodeul을 조립할 때. 화면에서 읽히는 속도로 쓴다.
     Agent(
         start.agent,
@@ -131,7 +131,7 @@ async def operations_block_5(start: RunStart, runtime: Runtime, thread: str) -> 
 
 
 def operations_block_6(start: RunStart) -> None:
-    # ---- examples/operations.md block 6 (lines 384-390) ----
+    # ---- examples/operations.md block 6 (lines 418-424) ----
     # 대화가 짧고 답이 긴 agent. 압축은 끄고, 다른 thread에 전할 응답은 짧게 자른다.
     Agent(
         start.agent,

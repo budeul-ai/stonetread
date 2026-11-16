@@ -130,23 +130,16 @@ impl Failure {
 /// How a native awaitable's value becomes a Python object, with the GIL held.
 pub(crate) type Convert<T> = for<'py> fn(Python<'py>, T) -> PyResult<Bound<'py, PyAny>>;
 
-/// A future's outcome and its conversion, run by pyo3-async-runtimes with the GIL in a
-/// blocking-pool thread.
-struct Settled<T> {
+/// A native awaitable's outcome as Python, with the GIL held: the value converted by `convert`,
+/// or the failure as its exception.
+pub(crate) fn settle<T>(
+    py: Python<'_>,
     outcome: Result<T, Failure>,
     convert: Convert<T>,
-}
-
-impl<'py, T> IntoPyObject<'py> for Settled<T> {
-    type Target = PyAny;
-    type Output = Bound<'py, PyAny>;
-    type Error = PyErr;
-
-    fn into_pyobject(self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        match self.outcome {
-            Ok(value) => (self.convert)(py, value),
-            Err(failure) => Err(failure.into_py(py)),
-        }
+) -> PyResult<Bound<'_, PyAny>> {
+    match outcome {
+        Ok(value) => convert(py, value),
+        Err(failure) => Err(failure.into_py(py)),
     }
 }
 
@@ -161,12 +154,7 @@ where
     T: Send + 'static,
     F: Future<Output = Result<T, Failure>> + Send + 'static,
 {
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        Ok(Settled {
-            outcome: fut.await,
-            convert,
-        })
-    })
+    crate::rt::awaitable(py, fut, convert)
 }
 
 /// The same as [`awaitable`], as a coroutine: what a public method an application calls

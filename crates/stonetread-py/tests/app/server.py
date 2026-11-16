@@ -11,12 +11,13 @@ from app.feed import Feed  # added
 from app.instances import Instances  # added
 from app.web import User, current_user  # added
 
-# ---- examples/server.md block 1 (lines 214-355) ----
+# ---- examples/server.md block 1 (lines 215-366) ----
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from stonetread import (
     SSE_HEADERS,
     AnswerNotAllowedError,
@@ -24,15 +25,16 @@ from stonetread import (
     InvalidArgumentError,
     InvalidIdError,
     MysqlStore,
+    Received,
     RememberNotOfferedError,
-    RunNotFoundError,
     Runtime,
+    StoneTreadError,
     qwen_cloud,
 )
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     db = await Db.connect(os.environ["DATABASE_URL"])
 
     async def app_gate(call, ctx):
@@ -59,13 +61,24 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# 아래 "오류를 HTTP 상태로"의 표. Rust의 ApiError가 하는 일이다. 표에 없는 코드는 서버의 잘못이라 500이다.
+STATUS = {"INVALID_ID": 400, "INVALID_ARGUMENT": 400, "REMEMBER_NOT_OFFERED": 400,
+          "ANSWER_NOT_ALLOWED": 403, "THREAD_NOT_FOUND": 404, "RUN_NOT_FOUND": 404,
+          "QUESTION_NOT_PENDING": 409, "THREAD_ARCHIVED": 409, "THREAD_DELETED": 410,
+          "SHUT_DOWN": 503}
 
-def sse(chunks) -> StreamingResponse:
+
+@app.exception_handler(StoneTreadError)
+async def stonetread_error(request: Request, error: StoneTreadError) -> JSONResponse:
+    return JSONResponse({"code": error.code, "message": error.message}, status_code=STATUS.get(error.code, 500))
+
+
+def sse(chunks: AsyncIterator[bytes]) -> StreamingResponse:
     # Rust의 응답과 같은 헤더(cache-control, x-accel-buffering)다. 프록시가 스트림을 모아 두지 않게 한다.
     return StreamingResponse(chunks, media_type="text/event-stream", headers=SSE_HEADERS)
 
 
-async def receive(runtime, thread: str, request: Request, me: User):
+async def receive(runtime: Runtime, thread: str, request: Request, me: User) -> Received:
     """답할 수 없는 답이나 기억을 내놓지 않은 질문에 기억하게 한 답이 있으면 아무것도 저장되지 않는다."""
     # 본문을 바이트로 넘긴다. request: dict로 받으면 FastAPI가 JSON Content-Type이 없는 본문에
     # handler를 부르기도 전에 422로 답한다. Rust의 agui::Input처럼 그런 본문도 읽는다.
@@ -76,8 +89,9 @@ async def receive(runtime, thread: str, request: Request, me: User):
         raise HTTPException(403, "이 질문에 답할 수 없습니다")
     except RememberNotOfferedError:
         raise HTTPException(400, "이 질문은 기억하게 답할 수 없습니다")
-    except (InvalidIdError, InvalidArgumentError):
-        raise HTTPException(400, "AG-UI 요청이 아닙니다")  # 읽지 못하는 본문이나 틀린 id. Rust의 agui::Input도 400이다
+    except (InvalidIdError, InvalidArgumentError) as e:
+        # 읽지 못하는 본문이나 틀린 id. Rust의 agui::Input도 400이다. 까닭을 함께 돌려준다
+        raise HTTPException(400, f"AG-UI 요청이 아닙니다: {e}")
 
 
 @app.post("/threads/{thread}/runs")
@@ -126,14 +140,15 @@ async def events(
     value = (last_event_id or "").strip()
     if after is None and value.isascii() and value.isdigit():
         after = int(value)
-    return sse(app.state.runtime.sse(thread, after=after, until_idle=True))
+    # until_idle을 주지 않는다. 열어 두어야 다른 화면이 나중에 시작한 run도 받는다.
+    return sse(app.state.runtime.sse(thread, after=after))
 
 
 @app.get("/threads/{thread}")
 async def history(thread: str, me: User = Depends(current_user)):
     """화면을 처음 열 때 읽는 것."""
     await app.state.db.require_member(thread, me)
-    return await app.state.runtime.snapshot(thread)  # AG-UI 모양의 dict
+    return await app.state.runtime.snapshot(thread)  # Rust의 응답과 같은 camelCase JSON의 dict. 그대로 돌려준다
 
 
 @app.post("/threads/{thread}/stop")
@@ -146,12 +161,7 @@ async def stop(thread: str, me: User = Depends(current_user)):
 async def run_status(thread: str, run_id: str, me: User = Depends(current_user)):
     """run 하나의 지금 상태. run id만 가진 쪽(다시 연 페이지, 다른 pod의 일)이 읽는다."""
     await app.state.db.require_member(thread, me)
-    try:
-        # 이 프로세스가 시작하지 않은 run도 store에서 읽는다
-        handle = await app.state.runtime.run_handle(thread, run_id)
-    except RunNotFoundError:
-        raise HTTPException(404, "그런 run이 없습니다")
-    except InvalidIdError:
-        raise HTTPException(400, "id가 틀렸습니다")
+    # 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run의 RunNotFoundError는 위의 처리기가 404로 바꾼다
+    handle = await app.state.runtime.run_handle(thread, run_id)
     return handle.status  # "running" 같은 문자열. 끝나기를 기다리려면 await handle.wait()
 # ---- end of examples/server.md block 1 ----

@@ -1,13 +1,16 @@
-"""examples/memory.md lines 256-279, as written."""
+"""examples/memory.md lines 256-279, as written. Added: the import of the application's `Db`
+the block names."""
 
-# ---- examples/memory.md block 3 (lines 257-280) ----
+from app.db import Db  # added
+
+# ---- examples/memory.md block 3 (lines 259-282) ----
 from stonetread import FinishedRun, Runtime
 
 
 class Feed:
     """끝난 run을 시킨 사람의 피드에 "작업 완료"로 올린다."""
 
-    def __init__(self, db):
+    def __init__(self, db: Db) -> None:
         self.db = db
 
     async def run_finished(self, runtime: Runtime, run: FinishedRun) -> None:

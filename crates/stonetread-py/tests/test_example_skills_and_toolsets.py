@@ -48,7 +48,7 @@ async def skills_block_2(runtime: Runtime, thread: str, request: Any, me: User, 
     # ---- end of examples/skills-and-toolsets.md block 2 ----
 
 
-# ---- examples/skills-and-toolsets.md block 6 (lines 717-781) ----
+# ---- examples/skills-and-toolsets.md block 6 (lines 723-787) ----
 import pytest
 from stonetread import Agent, Answer, AnswerNotAllowedError, MemoryStore, Message, Runtime, Skill
 from stonetread.testing import Call, ScriptedToolset, ScriptedProvider, Text

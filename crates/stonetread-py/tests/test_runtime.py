@@ -159,7 +159,9 @@ async def test_watch_yields_each_thread_that_moved() -> None:
         await rt.append("t-b", [Message.user("나", author="user:1")])
         update = await asyncio.wait_for(updates.get(), 5)
         assert (update.thread_id, update.last_event_seq) == ("t-b", await rt.last_event_seq("t-b"))
-    await asyncio.wait_for(follower, 5)  # it ends at shutdown
+    # The shutdown ends it with one ShutDownError (D3).
+    with pytest.raises(ShutDownError):
+        await asyncio.wait_for(follower, 5)
 
 
 @pytest.mark.asyncio
@@ -266,7 +268,8 @@ async def test_an_empty_watch_stays_open_until_shutdown() -> None:
     await asyncio.sleep(0.05)
     assert not follower.done()
     await rt.shutdown()
-    await asyncio.wait_for(follower, 5)
+    with pytest.raises(ShutDownError):
+        await asyncio.wait_for(follower, 5)
     assert seen == []
 
 

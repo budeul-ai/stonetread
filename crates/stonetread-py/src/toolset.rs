@@ -80,7 +80,7 @@ impl PyMcpToolset {
         headers: Option<&Bound<'_, PyAny>>,
         tool_list_ttl: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let _tokio = pyo3_async_runtimes::tokio::get_runtime().enter();
+        let _tokio = crate::rt::handle().enter();
         let mut builder = McpToolset::http(name, url);
         if let Some(credentials) = credentials.filter(|c| !c.is_none()) {
             if !credentials.is_callable() {

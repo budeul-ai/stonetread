@@ -1,6 +1,7 @@
 """examples/memory.md lines 80-116, as written. Added: the import of the memory tools the block
-names (memory.md lines 167-188, `app.memory_tools`)."""
+names (memory.md lines 167-188, `app.memory_tools`), and of the application's `Db`."""
 
+from app.db import Db  # added
 from app.memory_tools import memory_read, memory_write  # added
 
 # ---- examples/memory.md block 1 (lines 76-112) ----
@@ -10,7 +11,7 @@ from stonetread import Agent, AgentNotFoundError, Instruction, RecentRuns, RunSt
 class Instances:
     """Agent Navigator의 인스턴스를 run마다 agent로 조립한다."""
 
-    def __init__(self, db):
+    def __init__(self, db: Db) -> None:
         self.db = db
 
     async def resolve(self, start: RunStart) -> Agent:

@@ -350,7 +350,7 @@ async def test_starts_after_lets_the_summary_wait_for_the_search_and_its_approva
         await multi_agent_block_5(rt, THREAD, me)
 
         async def asked() -> list[Any]:
-            return list((await rt.snapshot(THREAD))["pending_questions"])
+            return list((await rt.snapshot(THREAD))["pendingQuestions"])
 
         await wait_until(asked)
         await asyncio.sleep(0.03)  # a few write cycles: the summary has not started

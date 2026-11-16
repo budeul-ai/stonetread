@@ -198,7 +198,13 @@ fn tool_gate(
             },
             |py, result| gate_from(py, &gate, result),
         )
+        .unwrap_or_else(exiting)
     }
+}
+
+/// The gate of a call made while the program exits: denied, the gate is not called.
+fn exiting() -> Gate {
+    Gate::deny(stonetread::sentences::PERMISSION_NOT_CHECKED)
 }
 
 /// The adapter for a toolset's synchronous gate (`McpToolset`, `ScriptedToolset`).
@@ -216,6 +222,7 @@ pub(crate) fn toolset_gate(
             },
             |py, result| gate_from(py, &gate, result),
         )
+        .unwrap_or_else(exiting)
     }
 }
 
@@ -314,13 +321,11 @@ pub(crate) struct PyToolContext {
 }
 
 fn require_loop(py: Python<'_>, method: &str) -> PyResult<()> {
-    pyo3_async_runtimes::get_running_loop(py)
-        .map(|_| ())
-        .map_err(|_| {
-            PyRuntimeError::new_err(format!(
-                "ctx.{method} is awaitable: call it from an async def tool"
-            ))
-        })
+    crate::rt::running_loop(py).map(|_| ()).map_err(|_| {
+        PyRuntimeError::new_err(format!(
+            "ctx.{method} is awaitable: call it from an async def tool"
+        ))
+    })
 }
 
 #[pymethods]

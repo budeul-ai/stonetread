@@ -14,6 +14,7 @@ mod messages;
 mod policy;
 mod provider;
 mod question;
+mod rt;
 mod runtime;
 mod store;
 mod stream;
@@ -56,9 +57,7 @@ fn install_log() {
 
 #[pymodule(name = "_native", gil_used = true)]
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all().thread_name("stonetread");
-    pyo3_async_runtimes::tokio::init(builder);
+    rt::init()?;
     install_log();
 
     m.add_function(wrap_pyfunction!(error_codes, m)?)?;
@@ -66,6 +65,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bridge::release_home_loop, m)?)?;
     m.add_function(wrap_pyfunction!(bridge::live_runtimes, m)?)?;
     m.add_function(wrap_pyfunction!(bridge::call_soon, m)?)?;
+    m.add_function(wrap_pyfunction!(rt::finalize, m)?)?;
     messages::register(m)?;
     agent::register(m)?;
     policy::register(m)?;

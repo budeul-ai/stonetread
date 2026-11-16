@@ -19,7 +19,7 @@ pub(crate) struct PyMemoryStore {
 impl PyMemoryStore {
     #[new]
     fn new() -> Self {
-        let _tokio = pyo3_async_runtimes::tokio::get_runtime().enter();
+        let _tokio = crate::rt::handle().enter();
         Self {
             store: MemoryStore::new(),
         }

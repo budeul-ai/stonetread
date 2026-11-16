@@ -60,7 +60,7 @@ impl PyOpenAiCompatible {
         max_retries: Option<u32>,
         thinking_field: Option<String>,
     ) -> PyResult<Self> {
-        let _tokio = pyo3_async_runtimes::tokio::get_runtime().enter();
+        let _tokio = crate::rt::handle().enter();
         let mut provider = OpenAiCompatible::new(name, base_url, api_key)
             .map_err(|error| errors::to_py(py, &stonetread::Error::from(error)))?;
         if let Some(max_retries) = max_retries {
@@ -88,7 +88,7 @@ fn py_qwen_cloud(
     py: Python<'_>,
     models: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyOpenAiCompatible> {
-    let _tokio = pyo3_async_runtimes::tokio::get_runtime().enter();
+    let _tokio = crate::rt::handle().enter();
     let provider =
         qwen_cloud().map_err(|error| errors::to_py(py, &stonetread::Error::from(error)))?;
     Ok(PyOpenAiCompatible {

@@ -6,6 +6,7 @@ Every method that does work is a coroutine, so `asyncio.create_task(runtime.run(
 
 from __future__ import annotations
 
+import atexit
 import contextvars
 import logging
 import signal
@@ -110,6 +111,22 @@ class _Signals:
 
 
 _HANDLERS = _Signals()
+
+# The Runtimes started and not shut down, for the exit (ruling P2).
+_LIVE: weakref.WeakSet[Runtime] = weakref.WeakSet()
+
+
+def _before_exit() -> None:
+    """Runs before the interpreter is torn down (ruling P2): every Runtime still started stops
+    its engine at once (the engine logs one warning naming the runs it lets go), then the
+    bindings' tokio runtime stops within a short bound, so that none of its threads enters Python
+    while the interpreter finalizes."""
+    for runtime in list(_LIVE):
+        runtime._close()
+    _native._finalize()
+
+
+atexit.register(_before_exit)
 
 
 def _list(value: object, what: str, item: str) -> None:
@@ -227,6 +244,7 @@ class Runtime:
         self._native = native
         self._claim = claim
         self._state = "started"
+        _LIVE.add(self)
         if self._handle_signals:
             self._install_signals()
 
@@ -245,6 +263,20 @@ class Runtime:
             _native._release_home_loop(self._claim)
             self._claim = None
         self._state = "shut down"
+        _LIVE.discard(self)
+
+    def _close(self) -> None:
+        """Stops the engine at once, without waiting for its runs (a Runtime collected or left
+        started at exit, brief 2.10, ruling P2)."""
+        if self._state != "started" or self._native is None:
+            return
+        self._state = "shut down"
+        _LIVE.discard(self)
+        self._native._close_now()
+        self._restore_signals()
+        if self._claim is not None:
+            _native._release_home_loop(self._claim)
+            self._claim = None
 
     def __del__(self) -> None:
         # A Runtime collected without shutdown() must not leave its engine running (brief 2.10).
@@ -256,12 +288,7 @@ class Runtime:
                 "a Runtime was garbage-collected without shutdown(); its engine stops now "
                 "without waiting for its runs: call await runtime.shutdown()"
             )
-            self._native._close_now()
-            self._restore_signals()
-            if self._claim is not None:
-                _native._release_home_loop(self._claim)
-                self._claim = None
-            self._state = "shut down"
+            self._close()
         except Exception:  # noqa: BLE001 - at interpreter exit the modules may be gone
             pass
 

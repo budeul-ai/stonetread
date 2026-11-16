@@ -1,5 +1,7 @@
 """examples/multi-agent.md lines 271-295, as written (the lifespan lines 297-306 that follow are a
-fragment; the page's test places them)."""
+fragment; the page's test places them). Added: the import of the application's `Db`."""
+
+from app.db import Db  # added
 
 # ---- examples/multi-agent.md block 4, part (lines 270-293) ----
 from stonetread import FinishedRun, Runtime
@@ -8,7 +10,7 @@ from stonetread import FinishedRun, Runtime
 class Handoff:
     """인스턴스의 답이 다른 인스턴스를 부르면 그 인스턴스의 run을 시작한다."""
 
-    def __init__(self, db):
+    def __init__(self, db: Db) -> None:
         self.db = db
 
     async def run_finished(self, runtime: Runtime, run: FinishedRun) -> None:

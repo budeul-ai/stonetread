@@ -27,7 +27,7 @@ def testing_block_1() -> None:
     # ---- end of examples/testing.md block 1 ----
 
 
-# ---- examples/testing.md block 2 (lines 115-142) ----
+# ---- examples/testing.md block 2 (lines 118-145) ----
 import pytest
 from stonetread import Agent, MemoryStore, Message, Runtime
 from stonetread.testing import ScriptedProvider, Text
@@ -59,7 +59,7 @@ async def test_each_agent_reads_its_own_script():
 # ---- end of examples/testing.md block 2 ----
 
 
-# ---- examples/testing.md block 3 (lines 223-279) ----
+# ---- examples/testing.md block 3 (lines 226-282) ----
 import pytest
 from stonetread import Agent, Answer, MemoryStore, Message, QuestionNotPendingError, Runtime
 from stonetread.testing import Call, ScriptedProvider, Text
@@ -120,7 +120,7 @@ async def test_send_mail_waits_for_approval():
 # ---- end of examples/testing.md block 3 ----
 
 
-# ---- examples/testing.md block 4 (lines 427-512) ----
+# ---- examples/testing.md block 4 (lines 430-515) ----
 import pytest
 from stonetread import Agent, Answer, AnswerNotAllowedError, MemoryStore, Message, Runtime
 from stonetread.testing import Call, ScriptedProvider, Text
@@ -174,7 +174,7 @@ async def test_only_the_requester_may_approve():
         with pytest.raises(AnswerNotAllowedError):
             await runtime.answer("t-1", [Answer.approve(ask.id)], by="user:2")
         # 아무것도 저장되지 않았다. 질문은 열려 있고 메일은 나가지 않았다.
-        assert len((await runtime.snapshot("t-1"))["pending_questions"]) == 1
+        assert len((await runtime.snapshot("t-1"))["pendingQuestions"]) == 1
         assert mailer.sent == []
 
         # 시킨 사람이 답하면 받는다.
@@ -210,7 +210,7 @@ async def test_remembered_approval_skips_the_second_question():
 # ---- end of examples/testing.md block 4 ----
 
 
-# ---- examples/testing.md block 5 (lines 595-639) ----
+# ---- examples/testing.md block 5 (lines 598-642) ----
 import pytest
 from stonetread import Agent, Answer, MemoryStore, Message, Runtime, tools
 from stonetread.testing import Call, ScriptedProvider, Text
@@ -242,7 +242,7 @@ async def test_reads_the_answer_at_the_next_step():
 
         # 1. build()가 도는 중이다. 질문은 열려 있고 run은 끝나지 않았다.
         await building.entered()
-        question = (await runtime.snapshot("t-1"))["pending_questions"][0]
+        question = (await runtime.snapshot("t-1"))["pendingQuestions"][0]
 
         # 2. 답한다. 새 run이 생기지 않고, 돌아오는 handle은 답을 읽을 run의 것이다.
         reader = await runtime.answer("t-1", [Answer.reply(question["id"], "스테이징부터")], by="user:1")
@@ -254,12 +254,12 @@ async def test_reads_the_answer_at_the_next_step():
         assert result.outcome == "succeeded"
         seen = lambda i: any("스테이징부터" in m.text for m in model.requests[i].messages)
         assert not seen(1) and seen(2)
-        assert (await runtime.snapshot("t-1"))["pending_questions"] == []
+        assert (await runtime.snapshot("t-1"))["pendingQuestions"] == []
         model.assert_done()
 # ---- end of examples/testing.md block 5 ----
 
 
-# ---- examples/testing.md block 6 (lines 739-754) ----
+# ---- examples/testing.md block 6 (lines 742-757) ----
 import pytest
 from stonetread.testing import tool_context
 
@@ -279,7 +279,7 @@ async def test_send_mail_says_whom_it_sent_to():
 # ---- end of examples/testing.md block 6 ----
 
 
-# ---- examples/testing.md block 7 (lines 859-926) ----
+# ---- examples/testing.md block 7 (lines 862-929) ----
 import pytest
 from stonetread import AgentNotFoundError, MemoryStore, Message, Runtime
 from stonetread.testing import ScriptedProvider, Text
@@ -351,7 +351,7 @@ async def test_paused_instance_is_not_found():
 # ---- end of examples/testing.md block 7 ----
 
 
-# ---- examples/testing.md block 8 (lines 1009-1042) ----
+# ---- examples/testing.md block 8 (lines 1012-1045) ----
 from stonetread import FinishedRun
 from stonetread.testing import observers_delivered
 

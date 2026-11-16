@@ -83,6 +83,14 @@ python = "crates/stonetread-py/tests/test_example_server.py::test_post_runs_stre
 rust = "crates/stonetread/tests/example_server.rs::post_runs_streams_the_new_message_and_the_run_until_idle"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_get_a_run_reads_its_status_from_the_store"
+rust = "crates/stonetread/tests/example_server.rs::get_a_run_reads_its_status_from_the_store"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_the_events_stream_stays_open_while_idle"
+rust = "crates/stonetread/tests/example_server.rs::the_events_stream_stays_open_while_idle"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_example_server.py::test_post_runs_with_after_starts_after_that_event"
 rust = "crates/stonetread/tests/example_server.rs::post_runs_with_after_starts_after_that_event"
 
@@ -783,6 +791,14 @@ rust = "crates/stonetread/tests/runtime.rs::a_carrier_only_narrows_the_asking_ru
 why = "needs a model reply paused mid-answer (Pause is Rust only, 7.34)"
 
 [[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::a_carrier_made_through_receive_only_narrows_the_asking_runs_client_tools"
+why = "waits: the twin comes with the client_tools tests of brief 5.4 (D1b), after sync point 1"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::the_tool_result_limit_cuts_what_the_model_reads"
+why = "waits: ContextPolicy(tool_result_limit=) (S12) comes after sync point 1, with its twin a_long_tool_result_reaches_the_model_cut_to_the_limit"
+
+[[rust_only]]
 rust = "crates/stonetread/tests/shutdown.rs::shutdown_signal_waits_without_a_signal"
 why = "the Rust shutdown_signal helper; Python has handle_signals (test_signals.py)"
 
@@ -809,6 +825,10 @@ why = "needs a shutdown held open by a paused model reply (Pause is Rust only, 7
 [[rust_only]]
 rust = "crates/stonetread/tests/shutdown.rs::while_shutting_down_answers_and_stops_work"
 why = "needs a shutdown held open by a paused model reply (Pause is Rust only, 7.34)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::open_streams_say_closing_on_shutdown"
+why = "waits: the stonetread.closing tests of brief 2.11 (D3) come after sync point 1"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/tool_macro.rs::a_tools_array_of_two_macro_tools_compiles"
@@ -917,6 +937,10 @@ why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
 [[python_only]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_pydantic_model_is_validated_and_given_as_the_model"
 why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_model_that_refers_to_itself_is_read_and_a_recursive_alias_is_refused"
+why = "Python's own hints (P1): a pydantic model that refers to itself, and a 3.12 type alias that does; the macro reads Rust types"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_nested_model_definitions_are_hoisted_to_the_root"

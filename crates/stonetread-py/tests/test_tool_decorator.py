@@ -3,6 +3,7 @@ hints the macro has no counterpart for, ruling 7.26; the worker thread of a `def
 
 from __future__ import annotations
 
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, TypedDict
@@ -404,6 +405,36 @@ async def test_a_pydantic_model_is_validated_and_given_as_the_model() -> None:
     assert greet.input_schema["properties"]["person"]["properties"]["name"] == {"title": "Name", "type": "string"}
     assert await greet.call(tool_context("assistant"), {"person": {"name": "지영"}}) == "hello 지영"
     assert isinstance(received[0], Person)
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_refers_to_itself_is_read_and_a_recursive_alias_is_refused() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Node(pydantic.BaseModel):  # type: ignore[name-defined,misc]
+        name: str
+        children: list[Node] = []
+
+    @tool
+    async def count(tree: Node) -> int:
+        """마디를 센다."""
+        return 1 + sum([await count.fn(child) for child in tree.children])
+
+    assert count.input_schema["properties"]["tree"] == {"$ref": "#/$defs/Node"}
+    assert count.input_schema["$defs"]["Node"]["properties"]["children"]["items"] == {"$ref": "#/$defs/Node"}
+    tree = {"name": "a", "children": [{"name": "b", "children": [{"name": "c"}]}]}
+    assert await count.call(tool_context("assistant"), {"tree": tree}) == "3"
+
+    if sys.version_info < (3, 12):
+        return  # the `type` statement is 3.12's
+    namespace: dict[str, Any] = {}
+    exec("type Tree = list[Tree] | int", namespace)  # noqa: S102 - 3.12 syntax in a 3.11 file
+    with pytest.raises(TypeError, match="has the type Tree, which @tool does not read"):
+
+        @tool
+        async def walk(tree: namespace["Tree"]) -> str:  # type: ignore[valid-type,name-defined]
+            """걷는다."""
+            return "x"
 
 
 def test_nested_model_definitions_are_hoisted_to_the_root() -> None:

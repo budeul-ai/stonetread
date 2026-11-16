@@ -392,7 +392,7 @@ impl NativeRuntime {
         let mut task = self.shutdown.lock().unwrap_or_else(PoisonError::into_inner);
         task.get_or_insert_with(|| {
             let runtime = self.facade.get().ok();
-            let spawned = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+            let spawned = crate::rt::handle().spawn(async move {
                 if let Some(runtime) = runtime {
                     runtime.shutdown().await;
                 }
@@ -412,7 +412,7 @@ impl NativeRuntime {
         self.closed.store(true, Ordering::SeqCst);
         if let Some(runtime) = self.facade.take() {
             // The engine lets go of its runs on tokio.
-            let _tokio = pyo3_async_runtimes::tokio::get_runtime().enter();
+            let _tokio = crate::rt::handle().enter();
             drop(runtime);
         }
     }

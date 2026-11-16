@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -189,6 +190,67 @@ async def test_a_tool_result_that_is_not_json_fails_the_call_with_its_path() -> 
     async with runtime(Call("odd", {}), Text("끝"), agent={"tools": [odd]}) as (rt, model):
         await ask(rt)
         assert told(model, 1) == ["Error: the result could not be written as JSON: the result['ids']: set is not JSON"]
+
+
+def looped() -> list[Any]:
+    value: list[Any] = []
+    value.append(value)
+    return value
+
+
+def far_too_deep() -> list[Any]:
+    deep: list[Any] = []
+    end = deep
+    for _ in range(200_000):
+        end.append([])
+        end = end[0]
+    return deep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [
+        (looped, "the result[0]: the value contains itself, so it is not JSON"),
+        (far_too_deep, "the result" + "[0]" * 100 + ": the value is nested deeper than 100 lists and dicts, so it is not JSON"),
+    ],
+    ids=["contains-itself", "200000-deep"],
+)
+async def test_a_tool_result_that_is_not_bounded_json_fails_the_call_and_the_run_goes_on(value: Any, why: str) -> None:
+    @tool
+    async def report() -> object:
+        """보고서를 준다."""
+        return value()
+
+    async with runtime(Call("report", {}), Text("끝"), agent={"tools": [report]}) as (rt, model):
+        result = await ask(rt)
+        assert told(model, 1) == [f"Error: the result could not be written as JSON: {why}"]
+    assert (result.outcome, result.text) == ("succeeded", "끝")
+
+
+@pytest.mark.asyncio
+async def test_receive_with_metadata_that_contains_itself_is_a_type_error_and_the_runtime_goes_on() -> None:
+    body = {"threadId": "t-1", "runId": "r-1", "messages": [{"id": "m-1", "role": "user", "content": "x", "metadata": looped()}]}
+    async with runtime(Text("끝")) as (rt, _):
+        with pytest.raises(TypeError) as caught:
+            await rt.receive("t-1", body, by="user:1")
+        assert str(caught.value) == "request['messages'][0]['metadata'][0]: the value contains itself, so it is not JSON"
+        result = await ask(rt)
+    assert result.text == "끝"
+
+
+@pytest.mark.asyncio
+async def test_a_context_source_returning_a_value_that_contains_itself_is_agent_setup_failed() -> None:
+    async def before_run(start: RunStart) -> ContextAddition:
+        note = Message.user("참고", author="user:1")
+        return ContextAddition(messages=[dataclasses.replace(note, metadata={"loop": looped()})])
+
+    model = ScriptedProvider([])
+    agent = Agent("a", model="scripted", context_sources=[before_run])
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001) as rt:
+        result = await ask(rt)
+    assert isinstance(result.error, AgentSetupFailedError)
+    assert "TypeError: Message.metadata['loop'][0]: the value contains itself" in result.error.message
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,9 @@
 """examples/tools.md lines 81-125 and 327-331, as written; and the tools `build` and `deploy` of
 examples/testing.md "기다리지 않는 질문" (the page imports them from app.tools)."""
 
-# ---- examples/tools.md block 1 (lines 77-123) ----
+# ---- examples/tools.md block 1 (lines 77-124) ----
 from datetime import timedelta
+from typing import Any
 
 from stonetread import Gate, ToolContext, tool
 
@@ -21,7 +22,7 @@ async def send_mail(ctx: ToolContext, to: str, subject: str, body: str) -> str:
     return f"{to}에게 보냈다"
 
 
-def transfer_gate(args: dict, ctx: ToolContext) -> Gate:
+def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> Gate:
     if args["amount"] > 10_000_000:
         return Gate.deny("한 번에 1,000만 원을 넘게 보낼 수 없다")   # 묻지 않고 거절한다
     if args["amount"] > 100_000:
@@ -37,7 +38,7 @@ async def transfer(ctx: ToolContext, to: str, amount: int) -> str:
     return f"{amount}원을 보냈다"
 
 
-def push_gate(args: dict, ctx: ToolContext) -> Gate:
+def push_gate(args: dict[str, Any], ctx: ToolContext) -> Gate:
     if args["branch"] == "main":
         return Gate.deny("main에는 직접 push하지 않는다")
     # 기억을 내놓는다. 저장소를 키에 넣어서, "계속"이라고 하면 같은 저장소의 push만 다시 묻지 않는다.
@@ -52,7 +53,7 @@ async def push(ctx: ToolContext, repo: str, branch: str) -> str:
 # ---- end of examples/tools.md block 1 ----
 
 
-# ---- examples/tools.md block 5 (lines 332-336) ----
+# ---- examples/tools.md block 5 (lines 352-356) ----
 @tool
 async def plan_release(ctx: ToolContext, version: str) -> str:
     """릴리스를 준비한다."""

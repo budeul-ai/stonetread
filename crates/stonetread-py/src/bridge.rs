@@ -111,9 +111,7 @@ pub(crate) struct HomeLoop {
 impl HomeLoop {
     /// The running loop and a copy of the current context.
     pub(crate) fn current(py: Python<'_>) -> PyResult<Self> {
-        let event_loop = pyo3_async_runtimes::get_running_loop(py)?
-            .into_any()
-            .unbind();
+        let event_loop = crate::rt::running_loop(py)?.into_any().unbind();
         let context = py
             .import("contextvars")?
             .call_method0("copy_context")?
@@ -157,7 +155,7 @@ fn current_loop() -> Option<Arc<HomeLoop>> {
 #[pyfunction]
 #[pyo3(name = "_claim_home_loop")]
 pub(crate) fn claim_home_loop(py: Python<'_>, context: &Bound<'_, PyAny>) -> PyResult<u64> {
-    let event_loop = pyo3_async_runtimes::get_running_loop(py)?.into_any();
+    let event_loop = crate::rt::running_loop(py)?;
     loop {
         // No Python is called while the lock is held: a call may let another thread take the
         // GIL, and that thread may be waiting for this lock.
@@ -250,6 +248,8 @@ pub(crate) enum BridgeError {
     Scheduling(String),
     /// The Runtime the hook belongs to was closed without `shutdown()`.
     Closed,
+    /// The program is exiting: nothing enters Python any more (ruling P2).
+    Exiting,
 }
 
 impl BridgeError {
@@ -262,6 +262,7 @@ impl BridgeError {
             Self::LoopClosed => "the Python event loop of the Runtime is closed".to_owned(),
             Self::Scheduling(text) => text.clone(),
             Self::Closed => "the Runtime was closed without shutdown()".to_owned(),
+            Self::Exiting => "the program is exiting".to_owned(),
         }
     }
 }
@@ -304,8 +305,13 @@ impl Drop for CancelOnDrop {
         let Some(cancel) = self.0.take() else {
             return;
         };
+        // While the program exits the task is left to the loop's end: nothing enters Python
+        // (ruling P2), and the reference is let go without the GIL.
+        if crate::rt::finalizing() {
+            return;
+        }
         let run = move || {
-            Python::attach(|py| {
+            crate::rt::with_python(|py| {
                 // A closed loop raises here; the task is gone with it.
                 let _ = cancel.bind(py).call0();
             });
@@ -335,7 +341,7 @@ where
     let is_async = hook.is_async;
     let closed = hook.closed.clone();
     let scheduled = tokio::task::spawn_blocking(move || {
-        Python::attach(|py| -> Result<Option<Py<PyAny>>, BridgeError> {
+        crate::rt::with_python(|py| -> Result<Option<Py<PyAny>>, BridgeError> {
             // Checked with the GIL held, and the callable is taken as a reference of this call
             // at once, with nothing allocated in between: the collector, which needs the GIL,
             // cannot clear it from here on (brief 2.10, "Cycles through Rust").
@@ -391,6 +397,7 @@ where
                 }
             }
         })
+        .unwrap_or(Err(BridgeError::Exiting))
     })
     .await
     .map_err(|error| BridgeError::Scheduling(error.to_string()))??;
@@ -405,13 +412,14 @@ where
 }
 
 /// Calls a synchronous gate at once, on the calling thread (brief 2.5): the only place besides
-/// `CancelOnDrop` where a tokio worker takes the GIL.
+/// `CancelOnDrop` where a tokio worker takes the GIL. `None` once the program is exiting
+/// (ruling P2): the gate is not called.
 pub(crate) fn call_python_now<T>(
     callable: &Py<PyAny>,
     args: impl for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>>,
     take: impl for<'py> FnOnce(Python<'py>, PyResult<Bound<'py, PyAny>>) -> T,
-) -> T {
-    Python::attach(|py| {
+) -> Option<T> {
+    crate::rt::with_python(|py| {
         let result = args(py).and_then(|args| callable.bind(py).call1(args));
         take(py, result)
     })
@@ -432,7 +440,7 @@ pub(crate) fn call_soon<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let hook = Hook::new(f)?;
     let arg = Arc::new(arg.unbind());
-    let task = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+    let task = crate::rt::handle().spawn(async move {
         let call = call_python(
             &hook,
             move |py| PyTuple::new(py, [arg.bind(py)]),

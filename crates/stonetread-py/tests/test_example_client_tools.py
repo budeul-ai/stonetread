@@ -149,7 +149,7 @@ async def test_the_run_request_stream_ends_when_the_thread_waits_for_the_client(
         ended_with = await asyncio.wait_for(last(), 5)
         assert ended_with is not None and ended_with["type"] == "RUN_FINISHED", ended_with
         # The call waits for the screen.
-        pending = (await s.runtime.snapshot("t-1"))["pending_questions"]
+        pending = (await s.runtime.snapshot("t-1"))["pendingQuestions"]
         assert [q["kind"] for q in pending] == ["client_tool"], pending
 
 
@@ -220,7 +220,7 @@ async def test_cancel_closes_a_waiting_client_tool_call() -> None:
     async with setup(opens()) as s:
         run, call = await s.opened("t-1")
         await s.runtime.cancel(run)
-        assert (await s.runtime.snapshot("t-1"))["pending_questions"] == []
+        assert (await s.runtime.snapshot("t-1"))["pendingQuestions"] == []
         # A result after the stop queues nothing (review-store A.3).
         handles = await s.runtime.submit_tool_results("t-1", [ClientToolResult(call, "늦었다")])
         assert handles == []

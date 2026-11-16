@@ -2,7 +2,7 @@
 
 from stonetread import ToolContext, tool  # added
 
-# ---- examples/operations.md block 4 (lines 285-291) ----
+# ---- examples/operations.md block 4 (lines 312-318) ----
 @tool(approval=True, idempotent=True)
 async def send_mail(ctx: ToolContext, to: str, subject: str, body: str) -> str:
     """메일을 보낸다. 같은 tool call로는 한 번만 나간다."""

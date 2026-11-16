@@ -21,7 +21,7 @@ from stonetread import (
     Runtime,
     ToolEvent,
 )
-from stonetread.testing import ScriptedProvider, Text
+from stonetread.testing import ScriptedProvider, Text, tool_context
 
 
 def round_trip(value: Any) -> Any:
@@ -49,6 +49,72 @@ def test_nan_is_not_json() -> None:
         round_trip({"x": math.nan})
     with pytest.raises(TypeError, match="inf is not JSON"):
         round_trip(math.inf)
+
+
+def nested(depth: int) -> Any:
+    """`depth` lists around 1, as core's limit counts them."""
+    value: Any = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_a_value_that_contains_itself_is_a_type_error_naming_where() -> None:
+    looped: list[Any] = []
+    looped.append(looped)
+    with pytest.raises(TypeError) as caught:
+        Answer.reply("q", looped)
+    assert str(caught.value) == "value[0]: the value contains itself, so it is not JSON"
+    back: dict[str, Any] = {"to": {}}
+    back["to"]["back"] = back
+    with pytest.raises(TypeError) as caught:
+        ToolEvent.state(back)
+    assert str(caught.value) == "value['to']['back']: the value contains itself, so it is not JSON"
+    inner: list[Any] = []
+    pair = (inner,)
+    inner.append(pair)
+    with pytest.raises(TypeError, match=r"^value\[0\]\[0\]: the value contains itself"):
+        round_trip(pair)
+    with pytest.raises(TypeError, match=r"^input\[0\]: the value contains itself"):
+        tool_context("a", input=looped)
+
+
+def test_a_value_used_twice_without_a_loop_is_json() -> None:
+    shared = [1, {"k": "v"}]
+    assert round_trip([shared, shared, {"again": shared}]) == [shared, shared, {"again": shared}]
+
+
+def test_a_value_nested_deeper_than_a_hundred_is_a_type_error() -> None:
+    assert round_trip(nested(100)) == nested(100)
+    with pytest.raises(TypeError) as caught:
+        round_trip(nested(101))
+    assert str(caught.value) == "value" + "[0]" * 100 + ": the value is nested deeper than 100 lists and dicts, so it is not JSON"
+    # Far deeper than a stack holds: refused at the 101st level, without walking the rest.
+    deep: list[Any] = []
+    end = deep
+    for _ in range(200_000):
+        end.append([])
+        end = end[0]
+    with pytest.raises(TypeError, match="nested deeper than 100 lists and dicts"):
+        ToolEvent.state(deep)
+    with pytest.raises(TypeError, match="nested deeper than 100 lists and dicts"):
+        tool_context("a", input={"deep": deep})
+
+
+def test_the_walk_reads_a_container_by_its_items_and_runs_no_python_code() -> None:
+    class Endless(list[Any]):
+        def __iter__(self) -> Any:
+            while True:
+                yield self
+
+    class Key(str):
+        def __repr__(self) -> str:
+            raise AssertionError("the walk called a key's __repr__")
+
+    assert round_trip(Endless([1, 2])) == [1, 2]
+    with pytest.raises(TypeError) as caught:
+        round_trip({Key("k"): {1}})
+    assert str(caught.value) == "value['k']: set is not JSON"
 
 
 @pytest.mark.asyncio

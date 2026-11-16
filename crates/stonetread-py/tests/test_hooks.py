@@ -132,7 +132,7 @@ async def test_may_answer_that_fails_is_a_refusal(result: str) -> None:
         ask_ = (await ask(rt)).interrupts[0]
         with pytest.raises(AnswerNotAllowedError):
             await rt.answer("t-1", [Answer.approve(ask_.id)], by="user:1")
-        assert len((await rt.snapshot("t-1"))["pending_questions"]) == 1
+        assert len((await rt.snapshot("t-1"))["pendingQuestions"]) == 1
 
 
 @pytest.mark.asyncio

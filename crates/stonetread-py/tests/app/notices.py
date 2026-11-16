@@ -1,6 +1,6 @@
 """examples/memory.md lines 418-436, as written."""
 
-# ---- examples/memory.md block 4 (lines 424-442) ----
+# ---- examples/memory.md block 4 (lines 426-444) ----
 from stonetread import ContextAddition, Message, RunStart
 
 

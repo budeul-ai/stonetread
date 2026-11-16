@@ -192,7 +192,7 @@ pub(crate) fn to_json_object(obj: &Bound<'_, PyAny>, root: &str) -> PyResult<Map
     }
 }
 
-/// The deepest JSON value handed to Python: serde_json's parser reads at most 128 levels, so
+/// The deepest JSON value handed to Python: `serde_json`'s parser reads at most 128 levels, so
 /// nothing a store, a model or an MCP server gives is deeper. A deeper value (built in Rust) is a
 /// `TypeError` instead of a walk without end.
 const DEEPEST_TO_PYTHON: usize = 128;
