@@ -414,6 +414,61 @@ impl ToolError {
 /// What a tool returns.
 pub type ToolResult<T> = std::result::Result<T, ToolError>;
 
+/// Writes what the message-only error types share: `from_error`, `message()`, `Display`, and
+/// `From` any error. The type has a `message: String` field and a `new(message)`. With
+/// `struct`, it writes the type and its `new` as well.
+macro_rules! message_error {
+    (struct $(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name {
+            message: String,
+        }
+
+        impl $name {
+            /// A failure with this message.
+            pub fn new(message: impl Into<String>) -> Self {
+                Self {
+                    message: message.into(),
+                }
+            }
+        }
+
+        message_error!($name);
+    };
+    ($name:ident) => {
+        impl $name {
+            #[doc = concat!(
+                "From any error that displays, such as an `anyhow::Error` or a boxed error, ",
+                "which `?`\ncannot convert: `.map_err(",
+                stringify!($name),
+                "::from_error)?`."
+            )]
+            pub fn from_error(error: impl fmt::Display) -> Self {
+                Self::new(error.to_string())
+            }
+
+            /// The message.
+            #[must_use]
+            pub fn message(&self) -> &str {
+                &self.message
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.message)
+            }
+        }
+
+        impl<E: std::error::Error + Send + Sync + 'static> From<E> for $name {
+            fn from(error: E) -> Self {
+                Self::new(error.to_string())
+            }
+        }
+    };
+}
+
 /// An `AgentResolver` could not give the agent (api.md "agent").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveError {
@@ -439,106 +494,33 @@ impl ResolveError {
         }
     }
 
-    /// From any error that displays, such as an `anyhow::Error` or a boxed error, which `?`
-    /// cannot convert: `.map_err(ResolveError::from_error)?`.
-    pub fn from_error(error: impl fmt::Display) -> Self {
-        Self::new(error.to_string())
-    }
-
     /// Whether the resolver said there is no such agent.
     #[must_use]
     pub fn is_not_found(&self) -> bool {
         self.not_found
     }
-
-    /// The message.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
 }
 
-/// A `ContextSource` failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextError {
-    message: String,
-}
+message_error!(ResolveError);
 
-impl ContextError {
-    /// A failure with this message.
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
+message_error!(
+    struct
+    /// A `ContextSource` failed.
+    ContextError
+);
 
-    /// From any error that displays, such as an `anyhow::Error` or a boxed error, which `?`
-    /// cannot convert: `.map_err(ContextError::from_error)?`.
-    pub fn from_error(error: impl fmt::Display) -> Self {
-        Self::new(error.to_string())
-    }
+message_error!(
+    struct
+    /// A run observer failed; it is tried again later.
+    ObserverError
+);
 
-    /// The message.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-/// A run observer failed; it is tried again later.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObserverError {
-    message: String,
-}
-
-impl ObserverError {
-    /// A failure with this message.
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-
-    /// From any error that displays, such as an `anyhow::Error` or a boxed error, which `?`
-    /// cannot convert: `.map_err(ObserverError::from_error)?`.
-    pub fn from_error(error: impl fmt::Display) -> Self {
-        Self::new(error.to_string())
-    }
-
-    /// The message.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-/// The application's gate or its `may_answer` failed. A failed gate refuses the call; a failed
-/// `may_answer` means "may not" (api.md "권한").
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GateError {
-    message: String,
-}
-
-impl GateError {
-    /// A failure with this message.
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-
-    /// From any error that displays, such as an `anyhow::Error` or a boxed error, which `?`
-    /// cannot convert: `.map_err(GateError::from_error)?`.
-    pub fn from_error(error: impl fmt::Display) -> Self {
-        Self::new(error.to_string())
-    }
-
-    /// The message.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
+message_error!(
+    struct
+    /// The application's gate or its `may_answer` failed. A failed gate refuses the call; a
+    /// failed `may_answer` means "may not" (api.md "권한").
+    GateError
+);
 
 impl fmt::Display for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -547,54 +529,6 @@ impl fmt::Display for ToolError {
 }
 
 impl<E: std::error::Error + Send + Sync + 'static> From<E> for ToolError {
-    fn from(error: E) -> Self {
-        Self::new(error.to_string())
-    }
-}
-
-impl fmt::Display for ResolveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl<E: std::error::Error + Send + Sync + 'static> From<E> for ResolveError {
-    fn from(error: E) -> Self {
-        Self::new(error.to_string())
-    }
-}
-
-impl fmt::Display for ContextError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl<E: std::error::Error + Send + Sync + 'static> From<E> for ContextError {
-    fn from(error: E) -> Self {
-        Self::new(error.to_string())
-    }
-}
-
-impl fmt::Display for ObserverError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl<E: std::error::Error + Send + Sync + 'static> From<E> for ObserverError {
-    fn from(error: E) -> Self {
-        Self::new(error.to_string())
-    }
-}
-
-impl fmt::Display for GateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl<E: std::error::Error + Send + Sync + 'static> From<E> for GateError {
     fn from(error: E) -> Self {
         Self::new(error.to_string())
     }

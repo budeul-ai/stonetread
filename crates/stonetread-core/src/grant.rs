@@ -17,8 +17,7 @@ use crate::limits::{check_account, check_duration};
 /// (`st_grants.grant_key` is an ASCII column compared byte for byte). `INVALID_ARGUMENT`
 /// otherwise. The engine applies it to a key a gate offers.
 pub fn check_grant_key(key: &str) -> Result<()> {
-    let fits = !key.is_empty() && key.len() <= MAX_ID_LEN;
-    if fits && key.bytes().all(|byte| byte.is_ascii_graphic()) {
+    if crate::limits::is_key(key, MAX_ID_LEN) {
         Ok(())
     } else {
         let shown: String = key.chars().take(64).collect();

@@ -1111,13 +1111,12 @@ mod tests {
     }
 
     #[test]
-    fn a_toolset_can_be_given_as_a_shared_or_boxed_trait_object() {
+    fn a_toolset_can_be_given_as_a_shared_trait_object() {
         let toolsets: Vec<Arc<dyn Toolset>> =
             vec![Arc::new(Named("notion")), Arc::new(Named("github"))];
-        let boxed: Box<dyn Toolset> = Box::new(Named("slack"));
         let agent = assistant()
             .toolsets(toolsets)
-            .toolset(boxed)
+            .toolset(Named("slack"))
             .build()
             .unwrap();
         let names: Vec<&str> = agent.toolsets().iter().map(Toolset::name).collect();

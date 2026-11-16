@@ -102,7 +102,7 @@ pub use run::{
 pub use skill::{Skill, SkillContent, SkillFile, SkillSnapshot};
 pub use store::{
     CancelOutcome, CancelTarget, ClockOffset, ClosedQuestions, CompactionRecord, EventBatch,
-    EventRange, ExpiredQuestion, Fence, Fenced, InputOutcome, LeaseState, MessageQuery,
+    EventRange, ExpiredQuestion, Fence, Fenced, InputOutcome, IntoStore, LeaseState, MessageQuery,
     ModelCallFinish, ModelCallPurpose, ModelCallRecord, ModelCallStart, NewCompaction, NewQuestion,
     NewRun, NewToolCall, NotStartable, ObserverRow, PostQuestion, Prepared, PruneOutcome,
     QuestionQuery, QuestionRecord, Release, RequestOutcome, RunFinish, RunFinished, RunPreparation,

@@ -25,8 +25,7 @@ pub const MAX_ID_LEN: usize = 128;
 /// Whether `value` can be an identifier: 1 to 128 bytes of printable ASCII, no spaces. The
 /// store compares identifiers byte for byte.
 pub(crate) fn check(kind: &'static str, value: &str) -> Result<()> {
-    let fits = !value.is_empty() && value.len() <= MAX_ID_LEN;
-    if fits && value.bytes().all(|byte| byte.is_ascii_graphic()) {
+    if crate::limits::is_key(value, MAX_ID_LEN) {
         Ok(())
     } else {
         Err(Error::invalid_id(kind, value))

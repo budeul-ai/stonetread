@@ -161,14 +161,6 @@ pub enum RunEvent {
     },
 }
 
-impl RunEvent {
-    /// Whether this ends a run.
-    #[must_use]
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::RunFinished { .. } | Self::RunFailed { .. })
-    }
-}
-
 /// How a run that did not fail ended, as the wire says it (output.md: three outcomes only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -325,30 +317,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    #[test]
-    fn finished_and_failed_end_a_run() {
-        assert!(
-            RunEvent::RunFinished {
-                outcome: WireOutcome::Success
-            }
-            .is_terminal()
-        );
-        assert!(
-            RunEvent::RunFailed {
-                code: ErrorCode::ModelFailed,
-                message: "the model provider failed".into(),
-            }
-            .is_terminal()
-        );
-        assert!(
-            !RunEvent::TextDelta {
-                message: "m-1".into(),
-                delta: "안녕".into(),
-            }
-            .is_terminal()
-        );
-    }
 
     #[test]
     fn a_closing_event_says_whether_its_message_was_cut_short() {

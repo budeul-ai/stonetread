@@ -378,39 +378,6 @@ impl<T: Toolset + ?Sized> Toolset for std::sync::Arc<T> {
     }
 }
 
-impl<T: Toolset + ?Sized> Toolset for Box<T> {
-    fn name(&self) -> &str {
-        (**self).name()
-    }
-
-    fn account(&self) -> Option<&str> {
-        (**self).account()
-    }
-
-    fn account_owner(&self) -> Option<&Author> {
-        (**self).account_owner()
-    }
-
-    fn list_tools<'a>(
-        &'a self,
-        start: &'a RunStart,
-    ) -> BoxFuture<'a, std::result::Result<ToolsetListing, ToolsetCallError>> {
-        (**self).list_tools(start)
-    }
-
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> Gate {
-        (**self).gate(tool, cx)
-    }
-
-    fn call<'a>(
-        &'a self,
-        call: ToolsetCall,
-        cx: &'a ToolContext,
-    ) -> BoxFuture<'a, std::result::Result<ToolsetOutput, ToolsetCallError>> {
-        (**self).call(call, cx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use futures::FutureExt;

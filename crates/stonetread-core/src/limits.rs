@@ -18,10 +18,6 @@ pub use crate::grant::check_grant_key;
 pub use crate::id::MAX_ID_LEN;
 pub use crate::toolset::check_toolset_name;
 
-/// The longest grant key, in bytes: a grant key follows the id rule (`st_grants.grant_key`,
-/// `VARCHAR(128) ascii`). Checked by [`check_grant_key`].
-pub const MAX_GRANT_KEY_LEN: usize = MAX_ID_LEN;
-
 /// The longest observer name, in bytes (`st_observer_outbox.observer`, `VARCHAR(64) ascii`).
 pub const MAX_OBSERVER_NAME_LEN: usize = 64;
 
@@ -67,7 +63,7 @@ pub const MAX_EVENT_TYPE_LEN: usize = 48;
 /// `VARCHAR(255) utf8mb4`).
 pub const MAX_ACCOUNT_LEN: usize = 255;
 
-/// The longest lease owner (a process's `worker_name`), in characters (`st_runs.lease_owner`,
+/// The longest lease owner (a process's `worker_name`), in bytes (`st_runs.lease_owner`,
 /// `VARCHAR(128)`).
 pub const MAX_LEASE_OWNER_LEN: usize = 128;
 
@@ -98,17 +94,17 @@ pub const MAX_JSON_DEPTH: usize = 100;
 /// not be represented, and "no expiry" is `None`, not a long duration.
 pub const MAX_DURATION: Duration = Duration::from_hours(1000 * 365 * 24);
 
-/// An id of `kind` ("thread", "run", ..): 1 to [`MAX_ID_LEN`] bytes of printable ASCII without
-/// spaces (the `*_key` columns, `VARCHAR(128) ascii`). `INVALID_ID` otherwise.
-pub fn check_id(kind: &'static str, value: &str) -> Result<()> {
-    crate::id::check(kind, value)
+/// Whether `value` is 1 to `max` bytes of printable ASCII without spaces: the rule of every
+/// name kept in an ASCII key column, where a padded comparison would make "feed" and "feed "
+/// the same (ids, grant keys, observer names, lease owners).
+pub(crate) fn is_key(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 /// An observer name: 1 to [`MAX_OBSERVER_NAME_LEN`] bytes of printable ASCII without spaces.
 /// `INVALID_ARGUMENT` otherwise.
 pub fn check_observer_name(name: &str) -> Result<()> {
-    let fits = !name.is_empty() && name.len() <= MAX_OBSERVER_NAME_LEN;
-    if fits && name.bytes().all(|byte| byte.is_ascii_graphic()) {
+    if is_key(name, MAX_OBSERVER_NAME_LEN) {
         Ok(())
     } else {
         Err(Error::invalid_argument(format!(
@@ -182,10 +178,18 @@ pub fn check_account(label: &str) -> Result<()> {
     at_most_chars("an account label", label, MAX_ACCOUNT_LEN)
 }
 
-/// A lease owner (a process's `worker_name`): at most [`MAX_LEASE_OWNER_LEN`] characters.
-/// `INVALID_ARGUMENT` otherwise.
+/// A lease owner (a process's `worker_name`): 1 to [`MAX_LEASE_OWNER_LEN`] bytes of printable
+/// ASCII without spaces. `INVALID_ARGUMENT` otherwise.
 pub fn check_lease_owner(owner: &str) -> Result<()> {
-    at_most_chars("a lease owner", owner, MAX_LEASE_OWNER_LEN)
+    if is_key(owner, MAX_LEASE_OWNER_LEN) {
+        Ok(())
+    } else {
+        Err(Error::invalid_argument(format!(
+            "a lease owner (`worker_name`) must be 1 to {MAX_LEASE_OWNER_LEN} printable ASCII \
+             characters without spaces, not `{}`",
+            shown(owner)
+        )))
+    }
 }
 
 /// An error text: at most [`MAX_ERROR_TEXT_LEN`] bytes. `INVALID_ARGUMENT` otherwise.
@@ -321,16 +325,6 @@ mod tests {
     }
 
     #[test]
-    fn an_id_is_checked_by_the_id_rule() {
-        check_id("thread", &"t".repeat(MAX_ID_LEN)).unwrap();
-        assert_eq!(
-            refused(check_id("thread", &"t".repeat(MAX_ID_LEN + 1))),
-            ErrorCode::InvalidId
-        );
-        assert_eq!(refused(check_id("thread", "t-3 ")), ErrorCode::InvalidId);
-    }
-
-    #[test]
     fn an_observer_name_is_1_to_64_printable_ascii_bytes() {
         check_observer_name(&"o".repeat(64)).unwrap();
         for bad in ["", &"o".repeat(65), "my feed", "피드"] {
@@ -433,12 +427,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_owner_is_at_most_128_characters() {
+    fn a_lease_owner_is_1_to_128_printable_ascii_bytes() {
         check_lease_owner(&"w".repeat(128)).unwrap();
-        assert_eq!(
-            refused(check_lease_owner(&"w".repeat(129))),
-            ErrorCode::InvalidArgument
-        );
+        check_lease_owner("worker-1@host").unwrap();
+        for bad in [
+            String::new(),
+            "w".repeat(129),
+            "worker 1".into(),
+            "작업자".into(),
+        ] {
+            assert_eq!(
+                refused(check_lease_owner(&bad)),
+                ErrorCode::InvalidArgument,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

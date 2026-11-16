@@ -1520,9 +1520,11 @@ pub trait Store: Send + Sync + 'static {
     ///   an `Approve` on it is `INVALID_ARGUMENT`; nothing is stored either way. The question
     ///   keeps the answer in its stored form (`Answer::to_stored`, which `Answer::from_stored`
     ///   reads back as it was given), who gave it and when.
-    /// - **A4.** `remember` on an answer whose question offered nothing:
-    ///   `REMEMBER_NOT_OFFERED`, nothing stored. A `RememberOffer` with an empty key is
-    ///   nothing offered. `remember` is only taken with `Approve` on an `Approval` question.
+    /// - **A4.** `remember` is taken only on an `Approve` answer to an `Approval` question that
+    ///   offers a key. Any other answer that carries `remember` is refused with
+    ///   `REMEMBER_NOT_OFFERED` and nothing is stored: a `Reject` or a `Reply`, an answer to
+    ///   another kind of question, or an answer to a question that offered nothing (no
+    ///   `RememberOffer`, or one whose key is empty).
     /// - **A5.** An approving answer with `remember` writes the grant in the same transaction:
     ///   agent = the asking agent; key and `any_requester` from the question's offer; account
     ///   = the call's (or none); requester = the asking run's, or anyone when offered; thread =
@@ -2219,336 +2221,28 @@ pub trait Store: Send + Sync + 'static {
     fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>>;
 }
 
-/// A shared store is a store: an application can choose its store at run time and hand the
-/// engine an `Arc<dyn Store>`. Every method is forwarded.
-impl<S: Store + ?Sized> Store for Arc<S> {
-    fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
-        (**self).now()
-    }
+/// What a runtime can be given as its store: a store, or a shared one (`Arc<S>`,
+/// `Arc<dyn Store>`) when the application chooses its store at run time.
+pub trait IntoStore {
+    /// The store, shared.
+    fn into_store(self) -> Arc<dyn Store>;
+}
 
-    fn request_run<'a>(
-        &'a self,
-        request: NewRun,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, RunRequested> {
-        (**self).request_run(request, plan)
+impl<S: Store> IntoStore for S {
+    fn into_store(self) -> Arc<dyn Store> {
+        Arc::new(self)
     }
+}
 
-    fn record_input<'a>(
-        &'a self,
-        input: ThreadInput,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, InputOutcome> {
-        (**self).record_input(input, plan)
+impl<S: Store> IntoStore for Arc<S> {
+    fn into_store(self) -> Arc<dyn Store> {
+        self
     }
+}
 
-    fn cancel<'a>(
-        &'a self,
-        target: CancelTarget,
-        client_tool_timeout: Duration,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, CancelOutcome> {
-        (**self).cancel(target, client_tool_timeout, plan)
-    }
-
-    fn cancel_requests<'a>(&'a self, runs: &'a [RunRef]) -> StoreFuture<'a, Vec<RunRef>> {
-        (**self).cancel_requests(runs)
-    }
-
-    fn expire_question<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        question_id: &'a QuestionId,
-        client_tool_timeout: Duration,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, Option<ExpiredQuestion>> {
-        (**self).expire_question(thread_id, question_id, client_tool_timeout, plan)
-    }
-
-    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
-        (**self).queue_continuations(limit)
-    }
-
-    fn start_run<'a>(
-        &'a self,
-        run: &'a RunRef,
-        start: RunStartWrite,
-    ) -> StoreFuture<'a, StartOutcome> {
-        (**self).start_run(run, start)
-    }
-
-    fn take_over<'a>(
-        &'a self,
-        run: &'a RunRef,
-        lease_owner: &'a str,
-        lease_duration: Duration,
-    ) -> StoreFuture<'a, Option<RunRecord>> {
-        (**self).take_over(run, lease_owner, lease_duration)
-    }
-
-    fn renew_leases<'a>(
-        &'a self,
-        lease_owner: &'a str,
-        runs: &'a [(RunRef, u32)],
-        lease_duration: Duration,
-    ) -> StoreFuture<'a, Vec<LeaseState>> {
-        (**self).renew_leases(lease_owner, runs, lease_duration)
-    }
-
-    fn release_run<'a>(
-        &'a self,
-        run: &'a RunRef,
-        lease_owner: &'a str,
-        attempt: u32,
-        how: Release,
-    ) -> StoreFuture<'a, ()> {
-        (**self).release_run(run, lease_owner, attempt, how)
-    }
-
-    fn prepare_run<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        preparation: RunPreparation,
-    ) -> StoreFuture<'a, Fenced<Prepared>> {
-        (**self).prepare_run(run, fence, preparation)
-    }
-
-    fn begin_step<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        step: StepStart,
-    ) -> StoreFuture<'a, Fenced<StepInput>> {
-        (**self).begin_step(run, fence, step)
-    }
-
-    fn write_step<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        step: StepWrite,
-    ) -> StoreFuture<'a, Fenced<StepWritten>> {
-        (**self).write_step(run, fence, step)
-    }
-
-    fn start_tool_calls<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        calls: Vec<ToolCallStart>,
-    ) -> StoreFuture<'a, Fenced<Vec<ToolCallStarted>>> {
-        (**self).start_tool_calls(run, fence, calls)
-    }
-
-    fn update_tool_calls<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        updates: Vec<ToolCallUpdate>,
-        events: Vec<EventDraft>,
-    ) -> StoreFuture<'a, Fenced<Vec<bool>>> {
-        (**self).update_tool_calls(run, fence, updates, events)
-    }
-
-    fn post_question<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        post: PostQuestion,
-    ) -> StoreFuture<'a, Fenced<PostedQuestion>> {
-        (**self).post_question(run, fence, post)
-    }
-
-    fn flush_events(&self, batches: Vec<EventBatch>) -> StoreFuture<'_, Vec<Fenced<EventRange>>> {
-        (**self).flush_events(batches)
-    }
-
-    fn save_compaction<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        compaction: NewCompaction,
-    ) -> StoreFuture<'a, Fenced<()>> {
-        (**self).save_compaction(run, fence, compaction)
-    }
-
-    fn start_model_call<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        call: ModelCallStart,
-    ) -> StoreFuture<'a, Fenced<u64>> {
-        (**self).start_model_call(run, fence, call)
-    }
-
-    fn finish_model_call<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        finish: ModelCallFinish,
-    ) -> StoreFuture<'a, Fenced<()>> {
-        (**self).finish_model_call(run, fence, finish)
-    }
-
-    fn finish_run<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        finish: RunFinish,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, Fenced<RunFinished>> {
-        (**self).finish_run(run, fence, finish, plan)
-    }
-
-    fn startable_runs(&self, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
-        (**self).startable_runs(limit)
-    }
-
-    fn expired_leases(&self, grace: Duration, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
-        (**self).expired_leases(grace, limit)
-    }
-
-    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ThreadId, QuestionId)>> {
-        (**self).expired_questions(limit)
-    }
-
-    fn threads_to_prune(&self, older_than: Duration, limit: u32) -> StoreFuture<'_, Vec<ThreadId>> {
-        (**self).threads_to_prune(older_than, limit)
-    }
-
-    fn prune_events<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        older_than: Duration,
-        max_rows: u32,
-    ) -> StoreFuture<'a, PruneOutcome> {
-        (**self).prune_events(thread_id, older_than, max_rows)
-    }
-
-    fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
-        (**self).due_observers(limit)
-    }
-
-    fn claim_observer<'a>(
-        &'a self,
-        run: &'a RunRef,
-        observer: &'a str,
-        hold_for: Duration,
-    ) -> StoreFuture<'a, bool> {
-        (**self).claim_observer(run, observer, hold_for)
-    }
-
-    fn observer_delivered<'a>(&'a self, run: &'a RunRef, observer: &'a str) -> StoreFuture<'a, ()> {
-        (**self).observer_delivered(run, observer)
-    }
-
-    fn observer_failed<'a>(
-        &'a self,
-        run: &'a RunRef,
-        observer: &'a str,
-        error: &'a str,
-        retry_in: Option<Duration>,
-    ) -> StoreFuture<'a, ()> {
-        (**self).observer_failed(run, observer, error, retry_in)
-    }
-
-    fn undelivered_observers(&self) -> StoreFuture<'_, u64> {
-        (**self).undelivered_observers()
-    }
-
-    fn find_grant<'a>(&'a self, lookup: &'a GrantLookup) -> StoreFuture<'a, Option<Grant>> {
-        (**self).find_grant(lookup)
-    }
-
-    fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
-        (**self).grants(query)
-    }
-
-    fn put_grant(&self, grant: NewGrant) -> StoreFuture<'_, Grant> {
-        (**self).put_grant(grant)
-    }
-
-    fn revoke_grant<'a>(&'a self, grant_id: GrantId, by: &'a Author) -> StoreFuture<'a, bool> {
-        (**self).revoke_grant(grant_id, by)
-    }
-
-    fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>> {
-        (**self).thread(thread_id)
-    }
-
-    fn thread_heads<'a>(&'a self, thread_ids: &'a [ThreadId]) -> StoreFuture<'a, Vec<ThreadHead>> {
-        (**self).thread_heads(thread_ids)
-    }
-
-    fn thread_activity<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ThreadActivity> {
-        (**self).thread_activity(thread_id)
-    }
-
-    fn archive_thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ()> {
-        (**self).archive_thread(thread_id)
-    }
-
-    fn delete_thread<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, CancelOutcome> {
-        (**self).delete_thread(thread_id, plan)
-    }
-
-    fn purge_thread<'a>(&'a self, thread_id: &'a ThreadId, max_rows: u32) -> StoreFuture<'a, bool> {
-        (**self).purge_thread(thread_id, max_rows)
-    }
-
-    fn conversation<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, StoredConversation> {
-        (**self).conversation(thread_id)
-    }
-
-    fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>> {
-        (**self).run(run)
-    }
-
-    fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
-        (**self).runs(query)
-    }
-
-    fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
-        (**self).messages(query)
-    }
-
-    fn tool_calls<'a>(&'a self, query: &'a ToolCallQuery) -> StoreFuture<'a, Vec<ToolCallRecord>> {
-        (**self).tool_calls(query)
-    }
-
-    fn questions<'a>(&'a self, query: &'a QuestionQuery) -> StoreFuture<'a, Vec<QuestionRecord>> {
-        (**self).questions(query)
-    }
-
-    fn latest_compaction<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        agent: &'a AgentKey,
-    ) -> StoreFuture<'a, Option<CompactionRecord>> {
-        (**self).latest_compaction(thread_id, agent)
-    }
-
-    fn model_calls<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Vec<ModelCallRecord>> {
-        (**self).model_calls(run)
-    }
-
-    fn events<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        after_seq: u64,
-        through_seq: Option<u64>,
-        limit: u32,
-    ) -> StoreFuture<'a, Vec<StoredEvent>> {
-        (**self).events(thread_id, after_seq, through_seq, limit)
-    }
-
-    fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>> {
-        (**self).run_summaries(query)
+impl IntoStore for Arc<dyn Store> {
+    fn into_store(self) -> Arc<dyn Store> {
+        self
     }
 }
 
@@ -2989,11 +2683,10 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_store_is_a_store() {
-        // An application chooses its store at run time and hands the engine `Arc<dyn Store>`.
-        fn is_store<S: Store + ?Sized>() {}
-        is_store::<Arc<dyn Store>>();
-        is_store::<Arc<Arc<dyn Store>>>();
+    fn a_shared_store_can_be_given_as_the_store() {
+        // An application that chooses its store at run time hands over `Arc<dyn Store>`.
+        fn is_into_store<S: IntoStore>() {}
+        is_into_store::<Arc<dyn Store>>();
     }
 
     #[test]

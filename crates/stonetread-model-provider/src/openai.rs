@@ -768,4 +768,100 @@ mod tests {
         assert_eq!(provider.model_spec("qwen3.7-plus"), Some(spec));
         assert_eq!(provider.model_spec("qwen3.6-flash"), None);
     }
+
+    /// A local server that answers every request with `status` and `Retry-After: 0`, on a
+    /// connection of its own, and counts the requests.
+    async fn always_failing(
+        status: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counted = Arc::clone(&counted);
+                tokio::spawn(async move {
+                    // Read the head and the body before answering.
+                    let mut seen = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        let Ok(read) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        seen.extend_from_slice(&buffer[..read]);
+                        let text = String::from_utf8_lossy(&seen);
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let length = text[..end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if seen.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":{"message":"busy"}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{address}"), requests)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_can_pass_is_tried_max_retries_more_times() {
+        for (retries, requests) in [(0, 1), (1, 2), (3, 4)] {
+            let (url, seen) = always_failing("503 Service Unavailable").await;
+            let provider = OpenAiCompatible::new("test", url, "key")
+                .unwrap()
+                .max_retries(retries);
+            let error = provider
+                .stream(ModelRequest::new("m", [ChatMessage::user("hi")]))
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, ModelError::Api { status: 503, .. }),
+                "{error:?}"
+            );
+            assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_pass_is_not_tried_again() {
+        let (url, seen) = always_failing("400 Bad Request").await;
+        let provider = OpenAiCompatible::new("test", url, "key")
+            .unwrap()
+            .max_retries(3);
+        let error = provider
+            .stream(ModelRequest::new("m", [ChatMessage::user("hi")]))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, ModelError::Api { status: 400, .. }),
+            "{error:?}"
+        );
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }
