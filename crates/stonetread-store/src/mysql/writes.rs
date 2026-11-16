@@ -1,0 +1,1185 @@
+//! Writes for a run. Every one takes the thread row first, then makes the write check
+//! (storage.md "쓰기 확인"; W1 to W4, W7): one `UPDATE st_runs .. WHERE attempt = ? AND
+//! write_seq = ? AND status = 'running'`, which is the check and the run row's lock; when it
+//! changes no row, the run row is read once, in the same transaction, to say why. Locks go
+//! thread row, then run rows, in every transaction of the store, so two of them never wait for
+//! each other in a cycle.
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use sqlx::types::Json;
+use sqlx::{AssertSqlSafe, Row};
+use stonetread_core::{
+    AllowedBy, Error, ErrorCode, EventBatch, EventDraft, EventPlan, EventRange, Fence, Fenced,
+    ModelCallFinish, ModelCallStart, NewCompaction, NewQuestion, PostQuestion, PostedQuestion,
+    Prepared, QuestionId, QuestionKind, Result, Role, RunFinish, RunFinished, RunPreparation,
+    RunRef, RunStatus, StepInput, StepStart, StepWrite, StepWritten, ThreadMoment, ToolCallStart,
+    ToolCallStarted, ToolCallStatus, ToolCallUpdate,
+};
+
+use super::rows::{self, RunRow};
+use super::tx::{Tx, later};
+use super::{MysqlStore, Res};
+
+/// Why a fenced write did not happen.
+#[derive(Clone, Copy)]
+enum Miss {
+    AlreadyApplied,
+    Lost,
+    OutOfStep,
+}
+
+impl Miss {
+    fn fenced<T>(self) -> Fenced<T> {
+        match self {
+            Self::AlreadyApplied => Fenced::AlreadyApplied,
+            Self::Lost => Fenced::Lost,
+            Self::OutOfStep => Fenced::OutOfStep,
+        }
+    }
+}
+
+/// W1 to W4, W7 on the run row as it is: its attempt, `write_seq` and status. `finishing`:
+/// the write is `finish_run`, whose reply may be lost after the run is no longer running (W2).
+fn judge(found: Option<(u32, u32, String)>, fence: Fence, finishing: bool) -> Miss {
+    let Some((attempt, write_seq, status)) = found else {
+        return Miss::Lost;
+    };
+    if attempt != fence.attempt {
+        return Miss::Lost;
+    }
+    let written_before = fence.write_seq.checked_add(1) == Some(write_seq);
+    if status != RunStatus::Running.as_str() {
+        let finished = RunStatus::parse(&status).is_some_and(RunStatus::is_finished);
+        return if finishing && finished && written_before {
+            Miss::AlreadyApplied
+        } else {
+            Miss::Lost
+        };
+    }
+    if written_before {
+        Miss::AlreadyApplied
+    } else {
+        Miss::OutOfStep
+    }
+}
+
+const WRITE_CHECK: &str = "UPDATE st_runs SET write_seq = write_seq + 1 WHERE thread_id = ? \
+     AND run_key = ? AND attempt = ? AND write_seq = ? AND status = 'running'";
+
+/// The thread row, then the write check; `Err(miss)` when the write does not happen. The same
+/// number of statements as the check first: the lock, the clock, the check, the run row.
+async fn checked(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    finishing: bool,
+) -> Res<std::result::Result<(Tx, RunRow), Miss>> {
+    // W7: a run whose thread does not exist is lost.
+    let Some(mut tx) = Tx::thread(store, &run.thread_id).await? else {
+        return Ok(Err(Miss::Lost));
+    };
+    let done = sqlx::query(WRITE_CHECK)
+        .bind(tx.thread.id)
+        .bind(run.run_id.as_str())
+        .bind(fence.attempt)
+        .bind(fence.write_seq)
+        .execute(&mut *tx.conn)
+        .await;
+    let done = match done {
+        Ok(done) => done,
+        Err(error) => return tx.finish(Err(error.into())).await,
+    };
+    if done.rows_affected() == 0 {
+        // W7: a run whose row was purged is lost, as is any other miss the row explains.
+        let found: std::result::Result<Option<(u32, u32, String)>, sqlx::Error> = sqlx::query_as(
+            "SELECT attempt, write_seq, status FROM st_runs WHERE thread_id = ? AND run_key = ?",
+        )
+        .bind(tx.thread.id)
+        .bind(run.run_id.as_str())
+        .fetch_optional(&mut *tx.conn)
+        .await;
+        // The check changed nothing, but the thread row and its search are held: let go.
+        tx.abandon().await?;
+        return Ok(Err(judge(found?, fence, finishing)));
+    }
+    let Some(found) = tx.run(&run.run_id).await? else {
+        let _ = tx.finish(Ok(())).await;
+        return Ok(Err(Miss::Lost));
+    };
+    Ok(Ok((tx, found)))
+}
+
+/// The answered questions that did not wait, of this run's agent, that no run has read and
+/// whose asking run had this run's requester: the input P1 and B2 read.
+async fn unread_answers(tx: &mut Tx, run: &RunRow) -> Res<Vec<(u64, QuestionId)>> {
+    let requester = rows::author_column(run.run.requested_by.as_ref());
+    Ok(tx
+        .questions_where(
+            "q.agent_key = ? AND q.blocking = 0 AND q.status = 'answered' \
+             AND q.read_by_run_id IS NULL AND EXISTS (SELECT 1 FROM st_runs a \
+             WHERE a.id = q.run_id AND a.requested_by = ?)",
+            &[run.run.agent.as_str(), &requester],
+        )
+        .await?
+        .into_iter()
+        .map(|(id, question)| (id, question.question_id))
+        .collect())
+}
+
+async fn mark_read(tx: &mut Tx, answers: &[(u64, QuestionId)], reader: &RunRow) -> Res<()> {
+    for (id, _) in answers {
+        sqlx::query("UPDATE st_questions SET read_by_run_id = ? WHERE id = ?")
+            .bind(reader.id)
+            .bind(id)
+            .execute(&mut *tx.conn)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn prepare_run(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    preparation: RunPreparation,
+) -> Res<Fenced<Prepared>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        // P1: hidden messages are not shown and are read by this run's agent only.
+        let mut hidden_stored = Vec::new();
+        for mut message in preparation.hidden_messages {
+            message.visible = false;
+            message.for_agent = Some(record.run.agent.clone());
+            if let Some(stored) = tx.store_message(message, Some(&record)).await? {
+                hidden_stored.push(stored.message.id);
+            }
+        }
+        let answers = unread_answers(&mut tx, &record).await?;
+        mark_read(&mut tx, &answers, &record).await?;
+        let input_through_seq = tx.thread.last_message_seq;
+        sqlx::query(
+            "UPDATE st_runs SET model = ?, agent_snapshot = ?, input_through_seq = ? WHERE id = ?",
+        )
+        .bind(&preparation.model)
+        .bind(Json(&preparation.agent_snapshot))
+        .bind(input_through_seq)
+        .bind(record.id)
+        .execute(&mut *tx.conn)
+        .await?;
+        Ok(Fenced::Applied(Prepared {
+            input_through_seq,
+            hidden_stored,
+            answers_read: answers.into_iter().map(|(_, id)| id).collect(),
+        }))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+pub(super) async fn begin_step(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    step: StepStart,
+) -> Res<Fenced<StepInput>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        let answers = unread_answers(&mut tx, &record).await?;
+        // B2, B3: a queued run of the same agent and requester, unless it has an order, picked
+        // skills, or carries a stopped step on.
+        let merge = if step.merge_queued {
+            let requester = rows::author_column(record.run.requested_by.as_ref());
+            tx.queued_run_of(&record.run.agent, &requester)
+                .await?
+                // A queued run with `continues` never sits beside a running run of its agent
+                // and requester through the trait (C1, C3 pick the running run first); the
+                // check stays as a safety net.
+                .filter(|queued| {
+                    queued.run.starts_after.is_none()
+                        && queued.run.request.skills.is_empty()
+                        && queued.run.continues.is_none()
+                })
+        } else {
+            None
+        };
+        let mut input_through_seq = record.run.input_through_seq;
+        if !answers.is_empty() || merge.is_some() {
+            input_through_seq = tx.thread.last_message_seq;
+            mark_read(&mut tx, &answers, &record).await?;
+            if let Some(merged) = &merge {
+                sqlx::query(
+                    "UPDATE st_runs SET status = 'merged', merged_into_run_id = ?, finished_at = ? \
+                     WHERE id = ?",
+                )
+                .bind(record.id)
+                .bind(tx.now)
+                .bind(merged.id)
+                .execute(&mut *tx.conn)
+                .await?;
+                sqlx::query(
+                    "UPDATE st_runs SET starts_after_run_id = ? WHERE thread_id = ? \
+                     AND starts_after_run_id = ? AND status = 'queued'",
+                )
+                .bind(record.id)
+                .bind(tx.thread.id)
+                .bind(merged.id)
+                .execute(&mut *tx.conn)
+                .await?;
+            }
+            sqlx::query("UPDATE st_runs SET input_through_seq = ? WHERE id = ?")
+                .bind(input_through_seq)
+                .bind(record.id)
+                .execute(&mut *tx.conn)
+                .await?;
+        }
+        // B1: always, with the boundary as it is after this call.
+        let model_call_id =
+            add_model_call(&mut tx, &record, &step.model_call, Some(input_through_seq)).await?;
+        Ok(Fenced::Applied(StepInput {
+            input_through_seq,
+            answers_read: answers.into_iter().map(|(_, id)| id).collect(),
+            merged: merge.into_iter().map(|merged| merged.run.run_id).collect(),
+            model_call_id,
+        }))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+async fn add_model_call(
+    tx: &mut Tx,
+    run: &RunRow,
+    start: &ModelCallStart,
+    input_through_seq: Option<u64>,
+) -> Res<u64> {
+    let done = sqlx::query(
+        "INSERT INTO st_model_calls (run_id, attempt, step, purpose, input_through_seq, provider, \
+         model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(run.id)
+    .bind(run.run.attempt)
+    .bind(start.step)
+    .bind(start.purpose.as_str())
+    .bind(input_through_seq)
+    .bind(&start.provider)
+    .bind(&start.model)
+    .bind(tx.now)
+    .execute(&mut *tx.conn)
+    .await?;
+    Ok(done.last_insert_id())
+}
+
+/// M3: a model call's usage, on a row of this run. Another run's row, or none, is left alone.
+async fn finish_call(tx: &mut Tx, run: &RunRow, finish: ModelCallFinish) -> Res<()> {
+    sqlx::query(
+        "UPDATE st_model_calls SET input_tokens = ?, output_tokens = ?, token_usage = ?, \
+         usage_estimated = ?, detail = ?, finished_at = ? WHERE id = ? AND run_id = ?",
+    )
+    .bind(u32::try_from(finish.usage.input_tokens).unwrap_or(u32::MAX))
+    .bind(u32::try_from(finish.usage.output_tokens).unwrap_or(u32::MAX))
+    .bind(Json(&finish.usage))
+    .bind(finish.usage_estimated)
+    .bind(finish.detail.map(Json))
+    .bind(tx.now)
+    .bind(finish.id)
+    .bind(run.id)
+    .execute(&mut *tx.conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn write_step(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    step: StepWrite,
+) -> Res<Fenced<StepWritten>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        let assistant = step
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .cloned();
+        if !step.tool_calls.is_empty() {
+            let Some(assistant) = &assistant else {
+                // S1: the calls have no message to belong to.
+                return Err(Error::invalid_argument(
+                    "tool calls need the assistant message that made them",
+                )
+                .into());
+            };
+            // S1: calls belong to a new assistant message; one already stored (K4) takes none.
+            if tx.message_seq(assistant).await?.is_some() {
+                return Err(Error::invalid_argument(
+                    "tool calls need a new assistant message: this one is already stored",
+                )
+                .into());
+            }
+        }
+        let mut message_seqs = Vec::new();
+        for message in step.messages {
+            let existing = tx.message_seq(&message).await?;
+            match existing {
+                Some(seq) => message_seqs.push(seq),
+                None => {
+                    if let Some(stored) = tx.store_message(message, Some(&record)).await? {
+                        message_seqs.push(stored.seq);
+                    }
+                }
+            }
+        }
+        if let Some(assistant) = assistant
+            && !step.tool_calls.is_empty()
+        {
+            let Some(message_seq) = tx.message_seq(&assistant).await? else {
+                return Err(Error::store("the assistant message went missing").into());
+            };
+            for (at, call) in step.tool_calls.into_iter().enumerate() {
+                let ordinal = u16::try_from(at)
+                    .map_err(|_| Error::invalid_argument("an assistant message made too many tool calls"))?;
+                // `uq_tool_calls_key` refuses a key the thread has: the step fails (STORE_FAILED).
+                sqlx::query(
+                    "INSERT INTO st_tool_calls (thread_id, message_seq, ordinal, tool_call_key, run_id, \
+                     name, arguments, runs_on, status, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                )
+                .bind(tx.thread.id)
+                .bind(message_seq)
+                .bind(ordinal)
+                .bind(call.tool_call_id.as_str())
+                .bind(record.id)
+                .bind(&call.name)
+                .bind(&call.arguments)
+                .bind(call.runs_on.as_str())
+                .bind(tx.now)
+                .execute(&mut *tx.conn)
+                .await?;
+            }
+        }
+        let events = tx.append_events(Some(record.id), step.events).await?;
+        if let Some(finish) = step.model_call {
+            finish_call(&mut tx, &record, finish).await?;
+        }
+        Ok(Fenced::Applied(StepWritten {
+            message_seqs,
+            events,
+        }))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+pub(super) async fn start_tool_calls(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    calls: Vec<ToolCallStart>,
+) -> Res<Fenced<Vec<ToolCallStarted>>> {
+    let (mut tx, _) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        let mut started = Vec::new();
+        for start in calls {
+            started.push(start_call(&mut tx, start).await?);
+        }
+        Ok(Fenced::Applied(started))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+/// S2, S3, S4, S6 for one call. With `AllowedBy::Grant`, the statement that marks the call
+/// running checks the grant is live, so a revoke committed just before stops it (storage.md
+/// "기억한 승인으로 실행할 때").
+async fn start_call(tx: &mut Tx, start: ToolCallStart) -> Res<ToolCallStarted> {
+    let found: Option<(String, u8)> = sqlx::query_as(
+        "SELECT status, retries FROM st_tool_calls WHERE thread_id = ? AND tool_call_key = ?",
+    )
+    .bind(tx.thread.id)
+    .bind(start.tool_call_id.as_str())
+    .fetch_optional(&mut *tx.conn)
+    .await?;
+    let Some((status, retries)) = found else {
+        // S2: the whole write fails.
+        return Err(Error::new(
+            ErrorCode::ToolCallNotFound,
+            format!("tool call `{}` is not in the thread", start.tool_call_id),
+        )
+        .into());
+    };
+    let current = ToolCallStatus::parse(&status)
+        .ok_or_else(|| Error::store(format!("unknown tool call status `{status}`")))?;
+    let from_status = if start.retry {
+        matches!(current, ToolCallStatus::Unknown | ToolCallStatus::Approved)
+    } else {
+        match start.allowed_by {
+            AllowedBy::Gate | AllowedBy::Grant => current == ToolCallStatus::Pending,
+            AllowedBy::Approval => current == ToolCallStatus::Approved,
+        }
+    };
+    if !from_status {
+        return Ok(ToolCallStarted::WrongStatus(current));
+    }
+    if start.retry && retries > 0 {
+        return Ok(ToolCallStarted::RetryUsed);
+    }
+    let mut sql = String::from(
+        "UPDATE st_tool_calls SET status = 'running', allowed_by = ?, grant_id = ?, \
+         started_at = ?, retries = IF(?, 1, retries), account = COALESCE(account, ?) \
+         WHERE thread_id = ? AND tool_call_key = ? AND status = ?",
+    );
+    let by_grant = start.allowed_by == AllowedBy::Grant;
+    if by_grant {
+        let _ = write!(sql, " AND {}", super::grants::LIVE_GRANT);
+    }
+    let mut update = sqlx::query(AssertSqlSafe(sql))
+        .bind(start.allowed_by.as_str())
+        .bind(start.grant_id.map(|grant| grant.0))
+        .bind(tx.now)
+        .bind(start.retry)
+        .bind(start.account)
+        .bind(tx.thread.id)
+        .bind(start.tool_call_id.as_str())
+        .bind(current.as_str());
+    if by_grant {
+        update = update
+            .bind(start.grant_id.map(|grant| grant.0))
+            .bind(tx.now);
+    }
+    let done = update.execute(&mut *tx.conn).await?;
+    Ok(if done.rows_affected() == 1 {
+        ToolCallStarted::Started
+    } else {
+        ToolCallStarted::GrantGone
+    })
+}
+
+pub(super) async fn update_tool_calls(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    updates: Vec<ToolCallUpdate>,
+    events: Vec<EventDraft>,
+) -> Res<Fenced<Vec<bool>>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        let mut changed = Vec::new();
+        for update in updates {
+            changed.push(tx.update_call(&record, update).await?);
+        }
+        tx.append_events(Some(record.id), events).await?;
+        Ok(Fenced::Applied(changed))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+async fn insert_question(
+    tx: &mut Tx,
+    run: &RunRow,
+    new: NewQuestion,
+    blocking: bool,
+    expires_at: Option<DateTime<Utc>>,
+) -> Res<()> {
+    sqlx::query(
+        "INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, blocking, \
+         gates_call, tool_call_key, body, status, expires_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+    )
+    .bind(new.question_id.as_str())
+    .bind(tx.thread.id)
+    .bind(run.id)
+    .bind(run.run.agent.as_str())
+    .bind(new.kind.as_str())
+    .bind(blocking)
+    .bind(new.gates_call)
+    .bind(
+        new.tool_call_id
+            .as_ref()
+            .map(|call| call.as_str().to_owned()),
+    )
+    .bind(Json(&new.body))
+    .bind(expires_at)
+    .bind(tx.now)
+    .execute(&mut *tx.conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn post_question(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    post: PostQuestion,
+) -> Res<Fenced<PostedQuestion>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        let id = post.question.question_id.clone();
+        // Q1: a question id once per thread; asking again in the same order writes nothing. A
+        // posted question never blocks.
+        if tx.question(id.as_str()).await?.is_none() {
+            let expires_at = post
+                .question
+                .expires_in
+                .map(|expires_in| later(tx.now, expires_in));
+            insert_question(&mut tx, &record, post.question, false, expires_at).await?;
+            tx.store_message(post.card, Some(&record)).await?;
+        }
+        if let Some(result) = post.result {
+            tx.update_call(&record, result).await?;
+        }
+        tx.append_events(Some(record.id), post.events).await?;
+        Ok(Fenced::Applied(PostedQuestion { id }))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+pub(super) async fn save_compaction(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    compaction: NewCompaction,
+) -> Res<Fenced<()>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        // M1, `uq_compactions_through`: the same thread, agent and range again does not write
+        // the summary again.
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM st_compactions WHERE thread_id = ? AND agent_key = ? \
+             AND through_seq = ?)",
+        )
+        .bind(tx.thread.id)
+        .bind(compaction.agent.as_str())
+        .bind(compaction.through_seq)
+        .fetch_one(&mut *tx.conn)
+        .await?;
+        if !exists {
+            sqlx::query(
+                "INSERT INTO st_compactions (thread_id, agent_key, through_seq, summary, detail, \
+                 run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(tx.thread.id)
+            .bind(compaction.agent.as_str())
+            .bind(compaction.through_seq)
+            .bind(&compaction.summary)
+            .bind(Json(&compaction.detail))
+            .bind(record.id)
+            .bind(tx.now)
+            .execute(&mut *tx.conn)
+            .await?;
+        }
+        // Its model call row is finished even when the summary was there already (M3).
+        if let Some(finish) = compaction.model_call {
+            finish_call(&mut tx, &record, finish).await?;
+        }
+        Ok(Fenced::Applied(()))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+/// M2.
+pub(super) async fn start_model_call(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    call: ModelCallStart,
+) -> Res<Fenced<u64>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        let id = add_model_call(&mut tx, &record, &call, None).await?;
+        Ok(Fenced::Applied(id))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+/// M3.
+pub(super) async fn finish_model_call(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    finish: ModelCallFinish,
+) -> Res<Fenced<()>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        finish_call(&mut tx, &record, finish).await?;
+        Ok(Fenced::Applied(()))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+pub(super) async fn finish_run(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    finish: RunFinish,
+    plan: EventPlan<'_>,
+) -> Res<Fenced<RunFinished>> {
+    if !matches!(
+        finish.status,
+        RunStatus::Succeeded | RunStatus::Interrupted | RunStatus::Failed | RunStatus::Cancelled
+    ) {
+        return Err(Error::invalid_argument(format!(
+            "a run finishes succeeded, interrupted, failed or cancelled, not {}",
+            finish.status.as_str()
+        ))
+        .into());
+    }
+    let (mut tx, record) = match checked(store, run, fence, true).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let mut finish = finish;
+    let dropped = crate::finish::stopped(&mut finish, record.run.cancel_requested_at.is_some());
+    let result: Res<_> = async {
+        let first_written = tx.append_events(Some(record.id), finish.events).await?;
+        tx.store_messages(finish.messages, Some(&record)).await?;
+        for update in finish.tool_call_updates {
+            tx.update_call(&record, update).await?;
+        }
+        tx.cancel_waiting_calls(&dropped).await?;
+        add_questions(
+            &mut tx,
+            &record,
+            finish.questions,
+            finish.client_tool_timeout,
+        )
+        .await?;
+        write_contents(
+            &mut tx,
+            &record,
+            finish.state.as_ref(),
+            &finish.activities,
+            &finish.observers,
+            finish.observer_hold,
+        )
+        .await?;
+        if let Some(model_call) = finish.model_call {
+            finish_call(&mut tx, &record, model_call).await?;
+        }
+        // F3: only a run that succeeded queues the reading run.
+        let queued = if finish.status == RunStatus::Succeeded {
+            queue_readers(&mut tx, &record).await?
+        } else {
+            Vec::new()
+        };
+        // F1: the plan sees this run still in progress, and this run's new interrupts.
+        let moment = ThreadMoment {
+            thread_id: tx.thread.key.clone(),
+            running_run: tx.running_run_key().await?,
+            open_interrupts: tx.open_interrupts().await?,
+            news: Vec::new(),
+            finished_status: Some(finish.status),
+        };
+        let terminal = tx.append_events(Some(record.id), plan(&moment)).await?;
+        let last_event_seq = tx.thread.last_event_seq;
+        let first_event_seq = record
+            .run
+            .first_event_seq
+            .or(first_written.or(terminal).map(|range| range.first_seq));
+        let head = RunFinishHead {
+            status: finish.status,
+            error: finish.error.as_ref(),
+            totals: &finish.totals,
+        };
+        close_run(
+            &mut tx,
+            &record,
+            &head,
+            finish.summary.as_ref(),
+            first_event_seq,
+        )
+        .await?;
+        let Some(finished) = tx.run(&run.run_id).await? else {
+            return Err(Error::store("the finishing run went missing").into());
+        };
+        let mut queued_runs = Vec::new();
+        for run_id in &queued {
+            if let Some(found) = tx.run(run_id).await? {
+                queued_runs.push(found.run);
+            }
+        }
+        Ok(Fenced::Applied(RunFinished {
+            events: EventRange {
+                first_seq: first_event_seq.unwrap_or(last_event_seq),
+                last_seq: last_event_seq,
+            },
+            run: finished.run,
+            queued: queued_runs,
+        }))
+    }
+    .await;
+    tx.finish(result).await
+}
+
+/// F1: the run's own row (status, error, summary, totals, end, events, the lease cleared) and
+/// the thread's `running_run_id` cleared.
+async fn close_run(
+    tx: &mut Tx,
+    record: &RunRow,
+    finish: &RunFinishHead<'_>,
+    summary: Option<&(String, String)>,
+    first_event_seq: Option<u64>,
+) -> Res<()> {
+    let summary =
+        summary.map(|(request, response)| json!({ "request": request, "response": response }));
+    sqlx::query(
+        "UPDATE st_runs SET status = ?, error_code = ?, error_message = ?, summary = ?, \
+         token_usage = ?, finished_at = ?, lease_owner = NULL, lease_until = NULL, \
+         last_event_seq = ?, first_event_seq = ? WHERE id = ?",
+    )
+    .bind(finish.status.as_str())
+    .bind(finish.error.map(|error| error.code().as_str()))
+    .bind(finish.error.map(|error| error.message().to_owned()))
+    .bind(summary.map(Json))
+    .bind(Json(finish.totals))
+    .bind(tx.now)
+    .bind(tx.thread.last_event_seq)
+    .bind(first_event_seq)
+    .bind(record.id)
+    .execute(&mut *tx.conn)
+    .await?;
+    sqlx::query("UPDATE st_threads SET running_run_id = NULL WHERE id = ? AND running_run_id = ?")
+        .bind(tx.thread.id)
+        .bind(record.id)
+        .execute(&mut *tx.conn)
+        .await?;
+    Ok(())
+}
+
+/// What `close_run` reads of a finish.
+struct RunFinishHead<'a> {
+    status: RunStatus,
+    error: Option<&'a Error>,
+    totals: &'a stonetread_core::RunTotals,
+}
+
+/// F1: the thread's shared state (when given), the final content of the activity messages, and
+/// one outbox row per observer.
+async fn write_contents(
+    tx: &mut Tx,
+    record: &RunRow,
+    state: Option<&Value>,
+    activities: &[(stonetread_core::MessageId, stonetread_core::JsonObject)],
+    observers: &[String],
+    observer_hold: Duration,
+) -> Res<()> {
+    if let Some(state) = state {
+        sqlx::query("UPDATE st_threads SET state = ? WHERE id = ?")
+            .bind(Json(state))
+            .bind(tx.thread.id)
+            .execute(&mut *tx.conn)
+            .await?;
+    }
+    for (message_id, content) in activities {
+        // The one rewrite of a message row storage.md allows.
+        sqlx::query(
+            "UPDATE st_messages SET body = JSON_SET(body, '$.activity.content', CAST(? AS JSON)) \
+             WHERE thread_id = ? AND for_agent_key = '' AND message_key = ? AND role = 'activity' \
+             AND JSON_CONTAINS_PATH(body, 'one', '$.activity')",
+        )
+        .bind(Value::Object(content.clone()).to_string())
+        .bind(tx.thread.id)
+        .bind(message_id.as_str())
+        .execute(&mut *tx.conn)
+        .await?;
+    }
+    let next_attempt_at = later(tx.now, observer_hold);
+    for observer in observers {
+        // `st_observer_outbox`'s primary key refuses a name given twice.
+        sqlx::query(
+            "INSERT INTO st_observer_outbox (run_id, observer, next_attempt_at, created_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(record.id)
+        .bind(observer)
+        .bind(next_attempt_at)
+        .bind(tx.now)
+        .execute(&mut *tx.conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// F3: the answers of the finishing run's agent that no run has read get the run that reads
+/// them (C3). The runs picked or made, once each.
+async fn queue_readers(tx: &mut Tx, finishing: &RunRow) -> Res<Vec<stonetread_core::RunId>> {
+    let unread = tx
+        .questions_where(
+            "q.agent_key = ? AND q.blocking = 0 AND q.status = 'answered' AND q.read_by_run_id IS NULL",
+            &[finishing.run.agent.as_str()],
+        )
+        .await?;
+    let mut queued = Vec::new();
+    for (_, question) in unread {
+        let Some(asking) = tx.run(&question.run_id).await? else {
+            continue;
+        };
+        if let Some(reader) = tx.pick_reader(asking.id, Some(finishing.id)).await?
+            && !queued.contains(&reader)
+        {
+            queued.push(reader);
+        }
+    }
+    Ok(queued)
+}
+
+/// F2 and F5 for the blocking questions a run ends on.
+async fn add_questions(
+    tx: &mut Tx,
+    run: &RunRow,
+    questions: Vec<NewQuestion>,
+    client_tool_timeout: Duration,
+) -> Res<()> {
+    let mut new_client_tools = Vec::new();
+    for new in questions {
+        if tx.question(new.question_id.as_str()).await?.is_some() {
+            // `uq_questions_key`: the whole finish fails.
+            return Err(Error::store(format!(
+                "question `{}` is already in the thread",
+                new.question_id
+            ))
+            .into());
+        }
+        if new.blocking
+            && let Some(call) = &new.tool_call_id
+        {
+            let waits = if new.kind == QuestionKind::ClientTool {
+                "awaiting_client"
+            } else {
+                "awaiting_approval"
+            };
+            sqlx::query(
+                "UPDATE st_tool_calls SET status = ? WHERE thread_id = ? AND tool_call_key = ? \
+                 AND status IN ('pending', 'unknown')",
+            )
+            .bind(waits)
+            .bind(tx.thread.id)
+            .bind(call.as_str())
+            .execute(&mut *tx.conn)
+            .await?;
+        }
+        if new.kind == QuestionKind::ClientTool {
+            new_client_tools.push(new.question_id.to_string());
+        }
+        let expires_at = new.expires_in.map(|expires_in| later(tx.now, expires_in));
+        let blocking = new.blocking;
+        insert_question(tx, run, new, blocking, expires_at).await?;
+    }
+    // F5: the client tool clock runs only while the thread has no pending interrupt.
+    if tx.interrupt_count().await? > 0 {
+        sqlx::query(
+            "UPDATE st_questions SET expires_at = NULL WHERE thread_id = ? AND status = 'pending' \
+             AND kind = 'client_tool'",
+        )
+        .bind(tx.thread.id)
+        .execute(&mut *tx.conn)
+        .await?;
+    } else if !new_client_tools.is_empty() {
+        let sql = format!(
+            "UPDATE st_questions SET expires_at = ? WHERE thread_id = ? AND question_key IN ({})",
+            super::tx::marks(new_client_tools.len())
+        );
+        let mut update = sqlx::query(AssertSqlSafe(sql))
+            .bind(later(tx.now, client_tool_timeout))
+            .bind(tx.thread.id);
+        for key in &new_client_tools {
+            update = update.bind(key.as_str());
+        }
+        update.execute(&mut *tx.conn).await?;
+    }
+    Ok(())
+}
+
+// ---- the write cycle ----
+
+/// A string as a MySQL literal that cannot be anything else: its bytes in hex, read in
+/// `charset`.
+fn literal(value: &str, charset: &str) -> String {
+    let mut out = String::with_capacity(value.len() * 2 + 32);
+    out.push_str("CONVERT(X'");
+    for byte in value.bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    let _ = write!(out, "' USING {charset})");
+    out
+}
+
+/// W6: every batch in one transaction and one round trip, its commit included (storage.md
+/// "쓰기 주기"). Each batch is judged on its own by its own write check; a batch that does not
+/// match writes nothing. The values are written into the statements as hex literals, since a
+/// text protocol batch takes no parameters.
+pub(super) async fn flush_events(
+    store: &MysqlStore,
+    batches: Vec<EventBatch>,
+) -> Result<Vec<Fenced<EventRange>>> {
+    // M-10: no batch, nothing to send.
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(empty) = batches.iter().find(|batch| batch.events.is_empty()) {
+        return Err(Error::invalid_argument(format!(
+            "a batch for run `{}` has no events",
+            empty.run.run_id
+        )));
+    }
+    let mut threads = Vec::new();
+    for batch in &batches {
+        match store.thread_row_id(&batch.run.thread_id).await {
+            Ok(id) => threads.push(id),
+            Err(super::Failure::Db(error)) => return Err(store.failed(error).await),
+            Err(super::Failure::Contract(error)) => return Err(error),
+        }
+    }
+    let scripts = flush_scripts(flush_statements(&batches, &threads, store.clock.micros()));
+    let began = std::time::Instant::now();
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        match run_flush(store, &scripts, batches.len()).await {
+            Ok(found) => {
+                return Ok(found
+                    .into_iter()
+                    .zip(&batches)
+                    .map(|(found, batch)| match found {
+                        Flushed::Applied(last) => {
+                            let n = u64::try_from(batch.events.len()).unwrap_or(u64::MAX);
+                            Fenced::Applied(EventRange {
+                                first_seq: last + 1 - n,
+                                last_seq: last,
+                            })
+                        }
+                        Flushed::Missed(row) => judge(row, batch.fence, false).fenced(),
+                    })
+                    .collect());
+            }
+            Err(error) if super::again(&error, tried, began) => {
+                super::tell_retry(&error, tried);
+                tokio::time::sleep(super::pause(tried)).await;
+            }
+            Err(error) => return Err(store.failed(error).await),
+        }
+    }
+}
+
+/// What one batch of a flush found.
+enum Flushed {
+    /// Written; the last event's sequence number.
+    Applied(u64),
+    /// Not written; the run row as it is.
+    Missed(Option<(u32, u32, String)>),
+}
+
+/// The most text one round trip of a write cycle sends (M-1): far under the server's 64 MB
+/// packet. A normal cycle is a few kilobytes and one round trip; only a cycle above this is
+/// split into several, all in its one transaction.
+const SCRIPT_BUDGET: usize = 16 * 1024 * 1024;
+
+/// The statements of one write cycle, in order, the first opening its transaction and the last
+/// answering and committing. The batches go in the order of their thread's row id, and each
+/// takes its thread row before its write check: thread row, then run row, as in every other
+/// transaction, and two cycles take their thread rows in one order. A batch's events go in as
+/// few multi-row inserts as the size budget allows. The variables keep each batch's index, so
+/// the last `SELECT` answers in the order the batches came.
+fn flush_statements(batches: &[EventBatch], threads: &[Option<u64>], offset: i64) -> Vec<String> {
+    let now = format!("(UTC_TIMESTAMP(6) + INTERVAL {offset} MICROSECOND)");
+    // `READ COMMITTED` for this transaction, whatever pool the connection came from (an
+    // application's may be at `REPEATABLE READ`), at no cost: it is part of the round trip.
+    let mut statements = vec![
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED".to_owned(),
+        "START TRANSACTION".to_owned(),
+    ];
+    let mut order: Vec<usize> = (0..batches.len()).collect();
+    order.sort_by_key(|&i| (threads[i], i));
+    for i in order {
+        let batch = &batches[i];
+        // A thread that does not exist: no row can match, and the batch is lost (W7).
+        let thread = threads[i].unwrap_or(0);
+        let run_key = literal(batch.run.run_id.as_str(), "ascii");
+        let n = batch.events.len();
+        // The thread row first (`INTO` a variable: no result set), then the write check.
+        statements.extend([
+            format!("SELECT id FROM st_threads WHERE id = {thread} FOR UPDATE INTO @thread{i}"),
+            format!(
+                "UPDATE st_runs SET write_seq = write_seq + 1 WHERE thread_id = {thread} \
+                 AND run_key = {run_key} AND attempt = {attempt} AND write_seq = {write_seq} \
+                 AND status = 'running'",
+                attempt = batch.fence.attempt,
+                write_seq = batch.fence.write_seq,
+            ),
+            format!("SET @ok{i} = ROW_COUNT()"),
+            format!(
+                "SET @run{i} = (SELECT id FROM st_runs WHERE thread_id = {thread} \
+                 AND run_key = {run_key})"
+            ),
+            format!(
+                "SET @row{i} = (SELECT CONCAT(attempt, ',', write_seq, ',', status) \
+                 FROM st_runs WHERE thread_id = {thread} AND run_key = {run_key})"
+            ),
+            format!(
+                "UPDATE st_threads SET last_event_seq = LAST_INSERT_ID(last_event_seq + {n}), \
+                 oldest_event_at = COALESCE(oldest_event_at, {now}) \
+                 WHERE id = {thread} AND @ok{i} = 1"
+            ),
+            format!("SET @last{i} = IF(@ok{i} = 1, LAST_INSERT_ID(), NULL)"),
+        ]);
+        // One insert of many rows (a row constructor each), cut where the budget says.
+        let head = format!(
+            "INSERT INTO st_events (thread_id, seq, run_id, event_type, payload, created_at) \
+             SELECT {thread}, @last{i} - v.back, @run{i}, v.event_type, \
+             CAST(v.payload AS JSON), {now} FROM (VALUES "
+        );
+        let tail = format!(") AS v (back, event_type, payload) WHERE @ok{i} = 1");
+        let mut insert = String::new();
+        for (k, event) in batch.events.iter().enumerate() {
+            let row = format!(
+                "ROW({back}, {event_type}, {payload})",
+                back = n - 1 - k,
+                event_type = literal(&event.event_type, "ascii"),
+                payload = literal(&event.payload.to_string(), "utf8mb4"),
+            );
+            if !insert.is_empty() && insert.len() + row.len() > SCRIPT_BUDGET {
+                statements.push(format!("{head}{insert}{tail}"));
+                insert.clear();
+            }
+            if !insert.is_empty() {
+                insert.push_str(", ");
+            }
+            insert.push_str(&row);
+        }
+        statements.push(format!("{head}{insert}{tail}"));
+    }
+    let answers: Vec<String> = (0..batches.len())
+        .map(|i| format!("@ok{i}, @last{i}, @row{i}"))
+        .collect();
+    statements.push(format!("SELECT {}", answers.join(", ")));
+    statements.push("COMMIT".to_owned());
+    statements
+}
+
+/// The statements as scripts of at most the budget each (one statement larger than the budget
+/// is a script of its own): one script for a normal cycle.
+fn flush_scripts(statements: Vec<String>) -> Vec<String> {
+    let mut scripts = Vec::new();
+    let mut script = String::new();
+    for statement in statements {
+        if !script.is_empty() && script.len() + statement.len() + 2 > SCRIPT_BUDGET {
+            scripts.push(std::mem::take(&mut script));
+        }
+        script.push_str(&statement);
+        script.push_str(";\n");
+    }
+    scripts.push(script);
+    scripts
+}
+
+/// One try of a flush, in a task of its own that owns the connection until the script has
+/// ended. The script opens its own transaction, which sqlx does not know of: a caller dropped
+/// mid-script (a timeout, an abort) would otherwise leave it open on a pooled connection, its
+/// locks held, and a later `BEGIN` there would commit half of it. The task always goes on to
+/// the commit or to the rollback; the write is made even when nobody waits for its answer (a
+/// repeat with the same fence is then `AlreadyApplied`).
+async fn run_flush(
+    store: &MysqlStore,
+    scripts: &[String],
+    n: usize,
+) -> std::result::Result<Vec<Flushed>, sqlx::Error> {
+    let pool = store.pool.clone();
+    let scripts = scripts.to_vec();
+    tokio::spawn(async move { flush_on(&pool, scripts, n).await })
+        .await
+        .map_err(|ended| sqlx::Error::Protocol(format!("the write cycle's task ended: {ended}")))?
+}
+
+/// The script on one connection, and a rollback when it fails half-way.
+async fn flush_on(
+    pool: &sqlx::MySqlPool,
+    scripts: Vec<String>,
+    n: usize,
+) -> std::result::Result<Vec<Flushed>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let mut found = Ok(Vec::new());
+    for script in scripts {
+        found = sqlx::raw_sql(AssertSqlSafe(script))
+            .fetch_all(&mut *conn)
+            .await;
+        if found.is_err() {
+            break;
+        }
+    }
+    let rows = match found {
+        Ok(rows) => rows,
+        Err(error) => {
+            // After a lock wait timeout the transaction is still open; after a deadlock InnoDB
+            // rolled it back already. Either way nothing of it stays.
+            let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+            return Err(error);
+        }
+    };
+    let Some(row) = rows.first() else {
+        return Err(sqlx::Error::Protocol(
+            "the write cycle returned no row".into(),
+        ));
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let ok: Option<i64> = row.try_get(3 * i)?;
+        let last: Option<u64> = row.try_get::<Option<u64>, _>(3 * i + 1).or_else(|_| {
+            row.try_get::<Option<i64>, _>(3 * i + 1)
+                .map(|value| value.and_then(|value| u64::try_from(value).ok()))
+        })?;
+        let found: Option<String> = row.try_get::<Option<String>, _>(3 * i + 2).or_else(|_| {
+            row.try_get::<Option<Vec<u8>>, _>(3 * i + 2)
+                .map(|value| value.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+        })?;
+        out.push(match (ok, last) {
+            (Some(1), Some(last)) => Flushed::Applied(last),
+            _ => Flushed::Missed(found.and_then(|found| parse_row(&found))),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_row(found: &str) -> Option<(u32, u32, String)> {
+    let mut parts = found.splitn(3, ',');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.to_owned(),
+    ))
+}

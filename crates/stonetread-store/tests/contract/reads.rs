@@ -1,0 +1,695 @@
+//! RD1 to RD6 (the order of reads), and the reads and sweeps that have no statement of their
+//! own: the engine and the output part build on them, so every store must answer them the
+//! same way.
+
+use std::time::Duration;
+
+use stonetread_core::{
+    Answer, ErrorCode, GrantId, GrantQuery, Message, MessageQuery, NewCompaction, NewGrant,
+    QuestionQuery, QuestionStatus, Role, RunQuery, RunStatus, RunSummaryQuery, RunsOn, ThreadHead,
+    ThreadId, ToolCallStatus,
+};
+
+use super::Harness;
+use super::build::{
+    AGENT, KIM, LEASE, LEE, OTHER_AGENT, POD_1, all_messages, answering, approval, calls_query,
+    draft, ending_on, finish, input, new_run, none, posted, purge_all, quiet, result, run_ref,
+    running, said, step_with_calls, thread,
+};
+
+/// RD1: `messages` returns rows in `seq` order, after a sequence number, through one, of one
+/// run, the visible ones only and at most so many; an assistant message carries its calls
+/// back.
+pub async fn rd1_messages_come_in_seq_order_by_their_filters(h: &Harness) {
+    let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
+    request.messages = vec![said("m-z", "하나"), said("m-a", "둘")];
+    h.store.request_run(request, &quiet).await.unwrap();
+    let mut writer = super::build::start(h, "t-1", "r-1").await;
+    writer
+        .prepare(&*h.store, vec![said("h-1", "숨은 맥락")])
+        .await;
+    writer
+        .write_step(
+            &*h.store,
+            step_with_calls("a-1", &["call-1"], RunsOn::Toolset),
+        )
+        .await;
+    let read = async |query: MessageQuery| -> Vec<u64> {
+        h.store
+            .messages(&query)
+            .await
+            .unwrap()
+            .iter()
+            .map(|message| message.seq)
+            .collect()
+    };
+
+    assert_eq!(read(all_messages("t-1")).await, [1, 2, 3, 4]);
+    let ids: Vec<String> = h
+        .store
+        .messages(&all_messages("t-1"))
+        .await
+        .unwrap()
+        .iter()
+        .map(|message| message.id.to_string())
+        .collect();
+    assert_eq!(ids, ["m-z", "m-a", "h-1", "a-1"]);
+    let range = MessageQuery {
+        after_seq: 1,
+        through_seq: Some(3),
+        ..all_messages("t-1")
+    };
+    assert_eq!(read(range).await, [2, 3]);
+    let of_run = MessageQuery {
+        run: Some("r-1".into()),
+        ..all_messages("t-1")
+    };
+    assert_eq!(read(of_run).await, [3, 4]);
+    let visible = MessageQuery {
+        visible_only: true,
+        ..all_messages("t-1")
+    };
+    assert_eq!(read(visible).await, [1, 2, 4]);
+    let limited = MessageQuery {
+        limit: Some(2),
+        ..all_messages("t-1")
+    };
+    assert_eq!(read(limited).await, [1, 2]);
+    let assistant = h
+        .store
+        .messages(&all_messages("t-1"))
+        .await
+        .unwrap()
+        .remove(3);
+    let call = &assistant.tool_calls[0];
+    assert_eq!(
+        (call.id.as_str(), call.runs_on),
+        ("call-1", RunsOn::Toolset)
+    );
+    assert_eq!(call.arguments, r#"{"to":"team@example.com"}"#);
+}
+
+/// RD2: `tool_calls` returns rows in `(message_seq, ordinal)` order, by ids, run, agent,
+/// statuses and "without a result".
+pub async fn rd2_tool_calls_come_in_message_and_ordinal_order_by_their_filters(h: &Harness) {
+    let mut first = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    first
+        .call(&*h.store, "a-1", &["call-9", "call-1", "call-2"])
+        .await;
+    first
+        .update_calls(
+            &*h.store,
+            vec![result(
+                "call-9",
+                &[ToolCallStatus::Pending],
+                ToolCallStatus::Succeeded,
+            )],
+        )
+        .await;
+    first
+        .update_calls(
+            &*h.store,
+            vec![result(
+                "call-1",
+                &[ToolCallStatus::Pending],
+                ToolCallStatus::Succeeded,
+            )],
+        )
+        .await;
+    first.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    let mut second = running(h, "t-1", "r-2", OTHER_AGENT, Some(KIM)).await;
+    second.call(&*h.store, "a-2", &["call-3"]).await;
+    let ids = async |query| -> Vec<String> {
+        h.store
+            .tool_calls(&query)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|call| call.tool_call_id.to_string())
+            .collect()
+    };
+
+    assert_eq!(
+        ids(stonetread_core::ToolCallQuery::new("t-1")).await,
+        ["call-9", "call-1", "call-2", "call-3"]
+    );
+    assert_eq!(
+        ids(calls_query("t-1", &["call-2", "call-3"])).await,
+        ["call-2", "call-3"]
+    );
+    let of_run = stonetread_core::ToolCallQuery {
+        run: Some("r-2".into()),
+        ..stonetread_core::ToolCallQuery::new("t-1")
+    };
+    assert_eq!(ids(of_run).await, ["call-3"]);
+    let of_agent = stonetread_core::ToolCallQuery {
+        agent: Some(AGENT.into()),
+        ..stonetread_core::ToolCallQuery::new("t-1")
+    };
+    assert_eq!(ids(of_agent).await, ["call-9", "call-1", "call-2"]);
+    let pending = stonetread_core::ToolCallQuery {
+        statuses: vec![ToolCallStatus::Pending],
+        ..stonetread_core::ToolCallQuery::new("t-1")
+    };
+    assert_eq!(ids(pending).await, ["call-2", "call-3"]);
+    let without_result = stonetread_core::ToolCallQuery {
+        without_result: true,
+        ..stonetread_core::ToolCallQuery::new("t-1")
+    };
+    assert_eq!(ids(without_result).await, ["call-2", "call-3"]);
+}
+
+/// RD10: a list of ids is a scope. `None` reads any call or question of the thread,
+/// `Some(list)` only those, and an empty list matches nothing, whatever else the query asks.
+pub async fn rd10_an_empty_id_list_reads_no_call_and_no_question(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer.call(&*h.store, "a-1", &["call-1", "call-2"]).await;
+    writer
+        .finish(&*h.store, ending_on(vec![approval("call-1")]))
+        .await;
+    let calls = async |query: stonetread_core::ToolCallQuery| -> Vec<String> {
+        let found = h.store.tool_calls(&query).await.unwrap();
+        found.iter().map(|c| c.tool_call_id.to_string()).collect()
+    };
+    let asked = async |query: QuestionQuery| -> Vec<String> {
+        let found = h.store.questions(&query).await.unwrap();
+        found.iter().map(|q| q.question_id.to_string()).collect()
+    };
+
+    let any_call = stonetread_core::ToolCallQuery::new("t-1");
+    assert_eq!(any_call.ids, None);
+    assert_eq!(calls(any_call.clone()).await, ["call-1", "call-2"]);
+    assert_eq!(
+        calls(calls_query("t-1", &["call-2", "call-9"])).await,
+        ["call-2"]
+    );
+    none(&calls(calls_query("t-1", &[])).await);
+    let no_pending = stonetread_core::ToolCallQuery {
+        ids: Some(Vec::new()),
+        agent: Some(AGENT.into()),
+        statuses: vec![ToolCallStatus::Pending],
+        ..any_call
+    };
+    none(&calls(no_pending).await);
+
+    let any_question = QuestionQuery::new("t-1");
+    assert_eq!(any_question.ids, None);
+    assert_eq!(asked(any_question.clone()).await, ["call-1"]);
+    let by_id = QuestionQuery {
+        ids: Some(vec!["call-1".into(), "call-9".into()]),
+        ..any_question.clone()
+    };
+    assert_eq!(asked(by_id).await, ["call-1"]);
+    let no_ids = QuestionQuery {
+        ids: Some(Vec::new()),
+        ..any_question.clone()
+    };
+    none(&asked(no_ids).await);
+    let no_pending_of_agent = QuestionQuery {
+        ids: Some(Vec::new()),
+        status: Some(QuestionStatus::Pending),
+        agent: Some(AGENT.into()),
+        ..any_question
+    };
+    none(&asked(no_pending_of_agent).await);
+}
+
+/// RD3: `questions` returns rows in the order they were made, by ids, status, agent, call and
+/// blocking.
+pub async fn rd3_questions_come_in_the_order_they_were_made(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer.call(&*h.store, "a-1", &["call-1", "call-2"]).await;
+    writer.post(&*h.store, posted("call-2", 1)).await;
+    writer
+        .finish(&*h.store, ending_on(vec![approval("call-1")]))
+        .await;
+    let all = || QuestionQuery {
+        thread_id: thread("t-1"),
+        ids: None,
+        status: None,
+        agent: None,
+        tool_call: None,
+        blocking: None,
+    };
+    let ids = async |query| -> Vec<String> {
+        h.store
+            .questions(&query)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|question| question.question_id.to_string())
+            .collect()
+    };
+
+    assert_eq!(ids(all()).await, ["call-2:q1", "call-1"]);
+    let blocking = QuestionQuery {
+        blocking: Some(true),
+        ..all()
+    };
+    assert_eq!(ids(blocking).await, ["call-1"]);
+    let of_call = QuestionQuery {
+        tool_call: Some("call-2".into()),
+        ..all()
+    };
+    assert_eq!(ids(of_call).await, ["call-2:q1"]);
+    let pending_of_agent = QuestionQuery {
+        status: Some(QuestionStatus::Pending),
+        agent: Some(AGENT.into()),
+        ..all()
+    };
+    assert_eq!(ids(pending_of_agent).await, ["call-2:q1", "call-1"]);
+    let other_agent = QuestionQuery {
+        agent: Some(OTHER_AGENT.into()),
+        ..all()
+    };
+    none(&ids(other_agent).await);
+    let by_id = QuestionQuery {
+        ids: Some(vec!["call-1".into()]),
+        ..all()
+    };
+    assert_eq!(ids(by_id).await, ["call-1"]);
+}
+
+/// RD3: `runs` returns a thread's runs in the order they were made, by agent and statuses.
+pub async fn rd3_runs_come_in_the_order_they_were_made(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-3", AGENT, Some(KIM)).await;
+    writer.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    super::build::queued(h, "t-1", "r-1", OTHER_AGENT, Some(KIM)).await;
+    super::build::queued(h, "t-1", "r-2", AGENT, Some(LEE)).await;
+    let ids = async |query: RunQuery| -> Vec<String> {
+        h.store
+            .runs(&query)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|run| run.run_id.to_string())
+            .collect()
+    };
+    let all = || RunQuery {
+        thread_id: thread("t-1"),
+        agent: None,
+        statuses: Vec::new(),
+        limit: None,
+    };
+
+    assert_eq!(ids(all()).await, ["r-3", "r-1", "r-2"]);
+    let of_agent = RunQuery {
+        agent: Some(AGENT.into()),
+        ..all()
+    };
+    assert_eq!(ids(of_agent).await, ["r-3", "r-2"]);
+    let queued = RunQuery {
+        statuses: vec![RunStatus::Queued],
+        limit: Some(1),
+        ..all()
+    };
+    assert_eq!(ids(queued).await, ["r-1"]);
+}
+
+/// Two threads of `AGENT` with a summary each (`t-1`, then `t-2`), and one of `OTHER_AGENT`.
+async fn three_summaries(h: &Harness) {
+    for (thread_id, agent) in [("t-1", AGENT), ("t-2", AGENT), ("t-3", OTHER_AGENT)] {
+        let mut writer = running(h, thread_id, "r-1", agent, Some(KIM)).await;
+        let done = stonetread_core::RunFinish {
+            summary: Some((format!("{thread_id}의 물음"), format!("{thread_id}의 답"))),
+            ..finish(RunStatus::Succeeded)
+        };
+        writer.finish(&*h.store, done).await;
+        h.advance(Duration::from_secs(1));
+    }
+}
+
+fn summary_threads(summaries: &[stonetread_core::RunSummary]) -> Vec<&str> {
+    summaries.iter().map(|s| s.thread_id.as_str()).collect()
+}
+
+/// A query with no list of threads (`None`, as `new()` makes it) reads the runs of any
+/// thread.
+pub async fn reads_run_summaries_without_a_thread_list_read_every_thread(h: &Harness) {
+    three_summaries(h).await;
+    let query = RunSummaryQuery::new().agent(AGENT);
+    assert_eq!(query.threads, None);
+    let summaries = h.store.run_summaries(&query).await.unwrap();
+    assert_eq!(summary_threads(&summaries), ["t-2", "t-1"]);
+
+    let every = h
+        .store
+        .run_summaries(&RunSummaryQuery::new())
+        .await
+        .unwrap();
+    assert_eq!(summary_threads(&every), ["t-3", "t-2", "t-1"]);
+}
+
+/// A list of threads is a scope: only runs of those threads, whatever else the agent has.
+pub async fn reads_run_summaries_with_a_thread_list_read_only_those_threads(h: &Harness) {
+    three_summaries(h).await;
+    let query = RunSummaryQuery::new()
+        .agent(AGENT)
+        .threads(["t-2", "t-3", "t-9"]);
+    let summaries = h.store.run_summaries(&query).await.unwrap();
+    assert_eq!(summary_threads(&summaries), ["t-2"]);
+    assert_eq!(summaries[0].response, "t-2의 답");
+}
+
+/// D1: an empty list of threads matches nothing, even when the agent has summaries in other
+/// threads (an empty scope never widens to "every thread"), with or without an agent.
+pub async fn reads_run_summaries_with_an_empty_thread_list_read_nothing(h: &Harness) {
+    three_summaries(h).await;
+    let of_agent = RunSummaryQuery::new()
+        .agent(AGENT)
+        .threads(Vec::<ThreadId>::new());
+    assert_eq!(of_agent.threads, Some(Vec::new()));
+    let read = h.store.run_summaries(&of_agent).await.unwrap();
+    assert_eq!(summary_threads(&read), Vec::<&str>::new());
+    let any_agent = RunSummaryQuery {
+        threads: Some(Vec::new()),
+        ..RunSummaryQuery::new()
+    };
+    let read = h.store.run_summaries(&any_agent).await.unwrap();
+    assert_eq!(summary_threads(&read), Vec::<&str>::new());
+    let limited = RunSummaryQuery {
+        limit: Some(10),
+        ..of_agent
+    };
+    let read = h.store.run_summaries(&limited).await.unwrap();
+    assert_eq!(summary_threads(&read), Vec::<&str>::new());
+}
+
+/// `run_summaries` gives the summaries of an agent's succeeded runs in the given threads,
+/// newest first.
+pub async fn reads_run_summaries_newest_first(h: &Harness) {
+    for (thread_id, agent, status) in [
+        ("t-1", AGENT, RunStatus::Succeeded),
+        ("t-2", AGENT, RunStatus::Succeeded),
+        ("t-3", AGENT, RunStatus::Succeeded),
+        ("t-4", AGENT, RunStatus::Failed),
+        ("t-5", OTHER_AGENT, RunStatus::Succeeded),
+    ] {
+        let mut writer = running(h, thread_id, "r-1", agent, Some(KIM)).await;
+        let done = stonetread_core::RunFinish {
+            summary: Some((
+                format!("{thread_id}에서 물음"),
+                format!("{thread_id}에서 답"),
+            )),
+            ..finish(status)
+        };
+        writer.finish(&*h.store, done).await;
+        h.advance(Duration::from_secs(1));
+    }
+    let query = RunSummaryQuery::new().agent(AGENT).threads([
+        thread("t-1"),
+        thread("t-3"),
+        thread("t-4"),
+        thread("t-5"),
+    ]);
+    let summaries = h.store.run_summaries(&query).await.unwrap();
+
+    let threads: Vec<&str> = summaries.iter().map(|s| s.thread_id.as_str()).collect();
+    assert_eq!(threads, ["t-3", "t-1"]);
+    assert_eq!(summaries[0].response, "t-3에서 답");
+    assert_eq!(summaries[0].agent, AGENT);
+    let limited = h
+        .store
+        .run_summaries(&RunSummaryQuery::new().agent(AGENT).limit(1))
+        .await
+        .unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].thread_id, thread("t-3"));
+}
+
+/// RD8: `conversation` gives the thread row, its visible messages as `messages` gives them,
+/// and its pending questions and those that do not wait, in any status; not a blocking
+/// question that is closed. Unknown thread: `THREAD_NOT_FOUND`; deleted: `THREAD_DELETED`.
+pub async fn rd8_conversation_reads_what_a_joining_screen_needs(h: &Harness) {
+    let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
+    request.messages = vec![said("m-1", "하나")];
+    h.store.request_run(request, &quiet).await.unwrap();
+    let mut writer = super::build::start(h, "t-1", "r-1").await;
+    writer
+        .prepare(&*h.store, vec![said("h-1", "숨은 맥락")])
+        .await;
+    writer.call(&*h.store, "a-1", &["call-1", "call-2"]).await;
+    writer.post(&*h.store, posted("call-1", 1)).await;
+    writer.post(&*h.store, posted("call-1", 2)).await;
+    writer
+        .finish(
+            &*h.store,
+            ending_on(vec![approval("call-2"), approval("call-1")]),
+        )
+        .await;
+    // One blocking question closed, one pending; one posted question answered, one not.
+    let mut sent = answering("t-1", KIM, vec![Answer::approve("call-2")]);
+    sent.messages
+        .push(super::build::answer_message("m-a", "call-1:q1", "네"));
+    h.store.record_input(sent, &quiet).await.unwrap();
+    let read = h.store.conversation(&thread("t-1")).await.unwrap();
+
+    assert_eq!(
+        Some(read.thread),
+        h.store.thread(&thread("t-1")).await.unwrap()
+    );
+    let visible = MessageQuery {
+        visible_only: true,
+        ..all_messages("t-1")
+    };
+    assert_eq!(read.messages, h.store.messages(&visible).await.unwrap());
+    assert!(
+        read.messages
+            .iter()
+            .all(|message| message.message.id != "h-1")
+    );
+    let questions: Vec<(&str, QuestionStatus)> = read
+        .questions
+        .iter()
+        .map(|question| (question.question_id.as_str(), question.status))
+        .collect();
+    assert_eq!(
+        questions,
+        [
+            ("call-1:q1", QuestionStatus::Answered),
+            ("call-1:q2", QuestionStatus::Pending),
+            ("call-1", QuestionStatus::Pending),
+        ]
+    );
+    let unknown = h.store.conversation(&thread("t-9")).await.unwrap_err();
+    assert_eq!(unknown.code(), ErrorCode::ThreadNotFound);
+    h.store.delete_thread(&thread("t-1"), &quiet).await.unwrap();
+    let deleted = h.store.conversation(&thread("t-1")).await.unwrap_err();
+    assert_eq!(deleted.code(), ErrorCode::ThreadDeleted);
+}
+
+/// RD4: `thread_heads` gives the head of each known thread asked for, in no promised order,
+/// and leaves unknown ones out; a deleted thread is there with `deleted_at`, also after its
+/// purge. `events` reads a range in order, at most so many.
+pub async fn rd4_thread_heads_leave_unknown_threads_out(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer
+        .flush(&*h.store, vec![draft("A"), draft("B"), draft("C")])
+        .await;
+    for id in ["t-2", "t-3"] {
+        let mut sent = input(id, KIM);
+        sent.messages.push(said("m-1", "안녕"));
+        h.store.record_input(sent, &quiet).await.unwrap();
+    }
+    h.store.delete_thread(&thread("t-3"), &quiet).await.unwrap();
+    let asked = [thread("t-2"), thread("t-9"), thread("t-1"), thread("t-3")];
+    let mut heads = h.store.thread_heads(&asked).await.unwrap();
+    heads.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+
+    assert_eq!(heads.len(), 3);
+    assert_eq!(
+        heads[..2],
+        [
+            ThreadHead {
+                thread_id: thread("t-1"),
+                last_event_seq: 4,
+                last_pruned_event_seq: 0,
+                running_run: Some("r-1".into()),
+                deleted_at: None,
+            },
+            ThreadHead {
+                thread_id: thread("t-2"),
+                last_event_seq: 0,
+                last_pruned_event_seq: 0,
+                running_run: None,
+                deleted_at: None,
+            },
+        ]
+    );
+    assert_eq!(heads[2].thread_id, thread("t-3"));
+    assert!(heads[2].deleted_at.is_some());
+    purge_all(h, "t-3", 100).await;
+    let purged = h.store.thread_heads(&[thread("t-3")]).await.unwrap();
+    assert_eq!(purged.len(), 1);
+    assert!(purged[0].deleted_at.is_some());
+    let some = h
+        .store
+        .events(&thread("t-1"), 1, Some(3), 10)
+        .await
+        .unwrap();
+    let types: Vec<&str> = some.iter().map(|event| event.event_type.as_str()).collect();
+    assert_eq!(types, ["A", "B"]);
+    let limited = h.store.events(&thread("t-1"), 0, None, 2).await.unwrap();
+    assert_eq!(limited.len(), 2);
+    assert_eq!(limited[1].seq, 2);
+}
+
+/// RD5: `revoke_grant` is false when there is no live row with that id: unknown, or already
+/// revoked.
+pub async fn rd5_revoking_what_is_not_live_is_false(h: &Harness) {
+    super::build::queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let grant = h
+        .store
+        .put_grant(
+            NewGrant::new(AGENT, "mail.send")
+                .requested_by(KIM)
+                .thread(&thread("t-1"))
+                .granted_by(KIM),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !h.store
+            .revoke_grant(GrantId(grant.id.0 + 1000), &KIM.into())
+            .await
+            .unwrap()
+    );
+    assert!(h.store.revoke_grant(grant.id, &KIM.into()).await.unwrap());
+    assert!(!h.store.revoke_grant(grant.id, &LEE.into()).await.unwrap());
+    let kept = h
+        .store
+        .grants(&GrantQuery::new().include_revoked())
+        .await
+        .unwrap();
+    assert_eq!(
+        kept[0].revoked_by.as_ref().map(stonetread_core::Author::id),
+        Some(KIM)
+    );
+}
+
+/// RD6: `latest_compaction` is the agent's summary with the highest `through_seq`, whatever
+/// the order they were saved in.
+pub async fn rd6_the_latest_compaction_has_the_highest_through_seq(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    for (through_seq, summary) in [(20, "멀리"), (10, "가까이")] {
+        let compaction = NewCompaction {
+            agent: AGENT.into(),
+            through_seq,
+            summary: summary.into(),
+            detail: serde_json::json!({}),
+            model_call: None,
+        };
+        let saved = h
+            .store
+            .save_compaction(&writer.run, writer.fence, compaction)
+            .await
+            .unwrap();
+        assert_eq!(saved, stonetread_core::Fenced::Applied(()));
+        writer.fence = writer.fence.next();
+    }
+    let latest = h
+        .store
+        .latest_compaction(&thread("t-1"), &AGENT.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((latest.through_seq, latest.summary.as_str()), (20, "멀리"));
+    assert_eq!(
+        h.store
+            .latest_compaction(&thread("t-1"), &OTHER_AGENT.into())
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// `expired_leases` lists running runs whose lease passed more than `grace` ago.
+pub async fn sweeps_list_runs_whose_lease_passed_more_than_grace_ago(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let renewed = running(h, "t-2", "r-1", AGENT, Some(KIM)).await;
+    // The lease passed 1 s ago, well within `grace`, whatever real time is spent meanwhile.
+    let grace = Duration::from_secs(10);
+    h.advance(LEASE + Duration::from_secs(1));
+    none(&h.store.expired_leases(grace, 10).await.unwrap());
+    h.store
+        .renew_leases(POD_1, &[(renewed.run.clone(), 1)], LEASE)
+        .await
+        .unwrap();
+    h.advance(grace);
+
+    assert_eq!(
+        h.store.expired_leases(grace, 10).await.unwrap(),
+        [run_ref("t-1", "r-1")]
+    );
+    writer
+        .flush(&*h.store, vec![draft("TEXT_MESSAGE_START")])
+        .await;
+    writer.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    none(&h.store.expired_leases(grace, 10).await.unwrap());
+}
+
+/// RD7: with roles given, `messages` returns only messages of those roles, still in `seq`
+/// order.
+pub async fn rd7_messages_of_the_roles_asked_for(h: &Harness) {
+    let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
+    request.messages = vec![said("m-1", "하나")];
+    h.store.request_run(request, &quiet).await.unwrap();
+    let mut writer = super::build::start(h, "t-1", "r-1").await;
+    let mut step = step_with_calls("a-1", &["call-1"], RunsOn::Server);
+    step.messages
+        .insert(0, Message::reasoning("생각").id("think-1"));
+    writer.write_step(&*h.store, step).await;
+    let mut sent = input("t-1", KIM);
+    sent.messages.push(said("m-2", "둘"));
+    h.store.record_input(sent, &quiet).await.unwrap();
+    let of = async |roles: Vec<Role>| -> Vec<String> {
+        let query = MessageQuery {
+            roles,
+            ..MessageQuery::new("t-1")
+        };
+        h.store
+            .messages(&query)
+            .await
+            .unwrap()
+            .iter()
+            .map(|message| message.id.to_string())
+            .collect()
+    };
+
+    assert_eq!(of(vec![Role::User]).await, ["m-1", "m-2"]);
+    assert_eq!(
+        of(vec![Role::Assistant, Role::Reasoning]).await,
+        ["think-1", "a-1"]
+    );
+    assert_eq!(of(Vec::new()).await, ["m-1", "think-1", "a-1", "m-2"]);
+}
+
+/// RD1: a toolset tool's call read back with its message says its toolset, taken from its
+/// name.
+pub async fn rd1_a_toolset_call_reads_back_with_its_toolset(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let mut step = step_with_calls("a-1", &["call-1", "call-2"], RunsOn::Toolset);
+    step.tool_calls[0].name = "notion__create_page".into();
+    step.tool_calls[1].runs_on = RunsOn::Server;
+    step.tool_calls[1].name = "search".into();
+    writer.write_step(&*h.store, step).await;
+
+    let message = h
+        .store
+        .messages(&MessageQuery::new("t-1"))
+        .await
+        .unwrap()
+        .remove(0);
+    let calls: Vec<(&str, Option<&str>)> = message
+        .tool_calls
+        .iter()
+        .map(|call| (call.id.as_str(), call.toolset.as_deref()))
+        .collect();
+    assert_eq!(calls, [("call-1", Some("notion")), ("call-2", None)]);
+    assert!(
+        message
+            .tool_calls
+            .iter()
+            .all(|call| call.account_owner.is_none())
+    );
+}

@@ -1,0 +1,390 @@
+//! R1 to R6: `request_run`.
+
+use serde_json::json;
+use stonetread_core::{Answer, ErrorCode, RequestOutcome, RunId, RunStatus, ThreadNews};
+
+use super::Harness;
+use super::build::{
+    AGENT, KIM, LEE, OTHER_AGENT, Recorder, answering, approval, ended_on, events, finish,
+    messages, new_run, none, queued, queued_runs, quiet, run, running, said, thread,
+};
+
+/// R1: a new request stores its messages and a queued run.
+pub async fn r1_a_request_stores_its_messages_and_a_queued_run(h: &Harness) {
+    let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
+    request.messages = vec![said("m-1", "안녕"), said("m-2", "회의는 몇 시지?")];
+    let accepted = h.store.request_run(request, &quiet).await.unwrap();
+
+    assert_eq!(accepted.how, RequestOutcome::Queued);
+    assert_eq!(accepted.run.status, RunStatus::Queued);
+    assert_eq!(
+        accepted
+            .run
+            .requested_by
+            .as_ref()
+            .map(stonetread_core::Author::id),
+        Some(KIM)
+    );
+    assert_eq!(accepted.run.attempt, 0);
+    assert_eq!(accepted.run.lease_owner, None);
+    let seqs: Vec<u64> = accepted.stored.iter().map(|m| m.seq).collect();
+    assert_eq!(seqs, vec![1, 2]);
+    assert_eq!(accepted.last_message_seq, 2);
+    let kept = messages(h, "t-1").await;
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|message| message.run_id.is_none()));
+    assert_eq!(run(h, "t-1", "r-1").await, accepted.run);
+}
+
+/// R2: asking again with a run id the thread has returns that run and stores nothing.
+pub async fn r2_asking_again_with_an_existing_run_id_returns_that_run_and_stores_nothing(
+    h: &Harness,
+) {
+    let mut first = new_run("t-1", "r-1", AGENT, Some(KIM));
+    first.messages.push(said("m-1", "안녕"));
+    h.store.request_run(first, &quiet).await.unwrap();
+    let recorder = Recorder::default();
+    let plan = recorder.news();
+    let mut again = new_run("t-1", "r-1", AGENT, Some(KIM));
+    again.messages.push(said("m-2", "또"));
+    let accepted = h.store.request_run(again, &plan).await.unwrap();
+
+    assert_eq!(accepted.how, RequestOutcome::Existing);
+    assert_eq!(accepted.run.run_id, RunId::from("r-1"));
+    none(&accepted.stored);
+    assert_eq!(accepted.last_message_seq, 1);
+    assert_eq!(messages(h, "t-1").await.len(), 1);
+    none(&recorder.moments());
+    assert_eq!(queued_runs(h, "t-1").await.len(), 1);
+}
+
+/// R3: a second request for the same thread, agent and requester is absorbed by the queued
+/// run, and its messages are stored. Check group 3 (one queued run per thread, agent,
+/// requester).
+pub async fn r3_a_second_request_of_the_same_agent_and_requester_is_absorbed(h: &Harness) {
+    queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let mut second = new_run("t-1", "r-2", AGENT, Some(KIM));
+    second.run_id_given = false;
+    second.messages.push(said("m-1", "하나 더"));
+    let accepted = h.store.request_run(second, &quiet).await.unwrap();
+
+    assert_eq!(accepted.how, RequestOutcome::Absorbed);
+    assert_eq!(accepted.run.run_id, RunId::from("r-1"));
+    assert_eq!(accepted.stored.len(), 1);
+    let waiting = queued_runs(h, "t-1").await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].run_id, RunId::from("r-1"));
+}
+
+/// R3: the absorbed request's picked skills are added to the queued run's, without
+/// duplicates.
+pub async fn r3_absorbed_skills_are_added_without_duplicates(h: &Harness) {
+    let mut first = new_run("t-1", "r-1", AGENT, Some(KIM));
+    first.request.skills = vec!["deploy".into(), "review".into()];
+    h.store.request_run(first, &quiet).await.unwrap();
+    let mut second = new_run("t-1", "r-2", AGENT, Some(KIM));
+    second.request.skills = vec!["review".into(), "release".into()];
+    h.store.request_run(second, &quiet).await.unwrap();
+
+    assert_eq!(
+        run(h, "t-1", "r-1").await.request.skills,
+        vec![
+            "deploy".to_owned(),
+            "review".to_owned(),
+            "release".to_owned()
+        ]
+    );
+}
+
+/// R3: an absorbed request whose client tools are given replaces the queued run's, an empty
+/// list included (the latest screen's offer wins); one that gives none leaves them.
+pub async fn r3_absorbed_client_tools_replace_the_queued_runs_only_when_given(h: &Harness) {
+    let tool = |name: &str| stonetread_core::ToolSpec::new(name, "a client tool", json!({}));
+    let absorb = async |run_id: &str, tools: Option<Vec<stonetread_core::ToolSpec>>| {
+        let mut request = new_run("t-1", run_id, AGENT, Some(KIM));
+        request.request.client_tools = tools;
+        let accepted = h.store.request_run(request, &quiet).await.unwrap();
+        assert_eq!(accepted.how, RequestOutcome::Absorbed, "{run_id}");
+        run(h, "t-1", "r-1").await.request.client_tools
+    };
+    queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+
+    assert_eq!(absorb("r-2", None).await, None);
+    assert_eq!(
+        absorb("r-3", Some(vec![tool("camera")])).await,
+        Some(vec![tool("camera")])
+    );
+    assert_eq!(absorb("r-4", None).await, Some(vec![tool("camera")]));
+    assert_eq!(
+        absorb("r-5", Some(vec![tool("location"), tool("files")])).await,
+        Some(vec![tool("location"), tool("files")])
+    );
+    assert_eq!(absorb("r-6", Some(Vec::new())).await, Some(Vec::new()));
+    assert_eq!(absorb("r-7", None).await, Some(Vec::new()));
+}
+
+/// R3: the absorbed request's `starts_after` replaces the queued run's.
+pub async fn r3_an_absorbed_starts_after_replaces_the_queued_runs(h: &Harness) {
+    queued(h, "t-1", "x-1", OTHER_AGENT, Some(KIM)).await;
+    queued(h, "t-1", "x-2", OTHER_AGENT, Some(LEE)).await;
+    let mut first = new_run("t-1", "r-1", AGENT, Some(KIM));
+    first.starts_after = Some("x-1".into());
+    h.store.request_run(first, &quiet).await.unwrap();
+    let mut second = new_run("t-1", "r-2", AGENT, Some(KIM));
+    second.starts_after = Some("x-2".into());
+    h.store.request_run(second, &quiet).await.unwrap();
+
+    assert_eq!(run(h, "t-1", "r-1").await.starts_after, Some("x-2".into()));
+}
+
+/// R3: an absorbed request without `starts_after` leaves the queued run's as it was.
+pub async fn r3_an_absorbed_request_without_starts_after_keeps_the_queued_runs(h: &Harness) {
+    queued(h, "t-1", "x-1", OTHER_AGENT, Some(KIM)).await;
+    let mut first = new_run("t-1", "r-1", AGENT, Some(KIM));
+    first.starts_after = Some("x-1".into());
+    h.store.request_run(first, &quiet).await.unwrap();
+    h.store
+        .request_run(new_run("t-1", "r-2", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+
+    assert_eq!(run(h, "t-1", "r-1").await.starts_after, Some("x-1".into()));
+}
+
+/// R3: when the queued run carries a stopped step on, the absorbed `starts_after` is dropped
+/// (O5).
+pub async fn r3_an_absorbed_starts_after_is_dropped_when_the_queued_run_carries_a_step_on(
+    h: &Harness,
+) {
+    ended_on(h, "t-1", "r-1", Some(KIM), "call-1", approval("call-1")).await;
+    let outcome = h
+        .store
+        .record_input(
+            answering("t-1", KIM, vec![Answer::approve("call-1")]),
+            &quiet,
+        )
+        .await
+        .unwrap();
+    let carrier = outcome.continued[0].run_id.clone();
+    queued(h, "t-1", "x-1", OTHER_AGENT, Some(KIM)).await;
+    let mut later = new_run("t-1", "r-3", AGENT, Some(KIM));
+    later.starts_after = Some("x-1".into());
+    let accepted = h.store.request_run(later, &quiet).await.unwrap();
+
+    assert_eq!(accepted.how, RequestOutcome::Absorbed);
+    assert_eq!(accepted.run.run_id, carrier);
+    let carrying = run(h, "t-1", carrier.as_str()).await;
+    assert_eq!(carrying.continues, Some("r-1".into()));
+    assert_eq!(carrying.starts_after, None);
+}
+
+/// R3: requests by different people queue separately. Check group 3 (one queued run per
+/// thread, agent, requester).
+pub async fn r3_requests_by_different_people_queue_separately(h: &Harness) {
+    queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let accepted = h
+        .store
+        .request_run(new_run("t-1", "r-2", AGENT, Some(LEE)), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(accepted.how, RequestOutcome::Queued);
+    let other_agent = h
+        .store
+        .request_run(new_run("t-1", "r-3", OTHER_AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(other_agent.how, RequestOutcome::Queued);
+    assert_eq!(queued_runs(h, "t-1").await.len(), 3);
+}
+
+/// R3: "nobody" is a requester like any other: two requests nobody made are one queued run,
+/// and a request someone made queues apart from them. Check group 3 (one queued run per
+/// thread, agent, requester).
+pub async fn r3_nobody_is_a_requester_like_any_other(h: &Harness) {
+    queued(h, "t-1", "r-1", AGENT, None).await;
+    let again = h
+        .store
+        .request_run(new_run("t-1", "r-2", AGENT, None), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(again.how, RequestOutcome::Absorbed);
+    assert_eq!(again.run.run_id, RunId::from("r-1"));
+    let someone = h
+        .store
+        .request_run(new_run("t-1", "r-3", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(someone.how, RequestOutcome::Queued);
+    assert_eq!(queued_runs(h, "t-1").await.len(), 2);
+}
+
+/// R4: an absorbed request with the application's run id leaves a `merged` row with that id,
+/// pointing at the queued run; asking again with it returns that row (R2).
+pub async fn r4_an_absorbed_request_with_a_given_run_id_leaves_a_merged_row(h: &Harness) {
+    queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    h.store
+        .request_run(new_run("t-1", "r-2", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+
+    let merged = run(h, "t-1", "r-2").await;
+    assert_eq!(merged.status, RunStatus::Merged);
+    assert_eq!(merged.merged_into, Some("r-1".into()));
+    assert!(merged.finished_at.is_some());
+    let again = h
+        .store
+        .request_run(new_run("t-1", "r-2", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(again.how, RequestOutcome::Existing);
+    assert_eq!(again.run, merged);
+}
+
+/// R4: an absorbed request whose run id the engine generated leaves no row.
+pub async fn r4_an_absorbed_request_without_a_given_run_id_leaves_no_row(h: &Harness) {
+    queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let mut generated = new_run("t-1", "r-gen", AGENT, Some(KIM));
+    generated.run_id_given = false;
+    h.store.request_run(generated, &quiet).await.unwrap();
+
+    assert_eq!(
+        h.store
+            .run(&super::build::run_ref("t-1", "r-gen"))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// R5: `starts_after` naming a run that is not in the thread is `RUN_NOT_FOUND`, and nothing
+/// is stored, not even a new thread.
+pub async fn r5_starts_after_an_unknown_run_is_run_not_found_and_stores_nothing(h: &Harness) {
+    let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
+    request.messages.push(said("m-1", "안녕"));
+    request.starts_after = Some("nope".into());
+    let refused = h.store.request_run(request, &quiet).await.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RunNotFound);
+    assert_eq!(h.store.thread(&thread("t-1")).await.unwrap(), None);
+
+    queued(h, "t-2", "r-1", AGENT, Some(KIM)).await;
+    let mut request = new_run("t-2", "r-2", AGENT, Some(LEE));
+    request.messages.push(said("m-1", "안녕"));
+    request.starts_after = Some("nope".into());
+    let refused = h.store.request_run(request, &quiet).await.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RunNotFound);
+    none(&messages(h, "t-2").await);
+    assert_eq!(super::build::runs(h, "t-2").await.len(), 1);
+}
+
+/// R6: the messages newly stored, the visible ones only, are told through the plan in one
+/// `Messages` entry.
+pub async fn r6_stored_messages_are_told_through_the_plan(h: &Harness) {
+    let recorder = Recorder::default();
+    let plan = recorder.news();
+    let mut hidden = said("m-2", "숨은 말");
+    hidden.visible = false;
+    let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
+    request.messages = vec![said("m-1", "안녕"), hidden];
+    h.store.request_run(request, &plan).await.unwrap();
+
+    let moment = recorder.moment();
+    assert_eq!(moment.thread_id, thread("t-1"));
+    assert_eq!(moment.running_run, None);
+    assert_eq!(moment.finished_status, None);
+    let [ThreadNews::Messages { messages: told }] = moment.news.as_slice() else {
+        panic!("one Messages entry, got {:?}", moment.news);
+    };
+    let ids: Vec<&str> = told.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["m-1"]);
+}
+
+/// R6: the plan is not called when nothing visible was stored.
+pub async fn r6_the_plan_is_not_called_when_nothing_visible_was_stored(h: &Harness) {
+    let recorder = Recorder::default();
+    let plan = recorder.news();
+    let mut hidden = said("m-1", "숨은 말");
+    hidden.visible = false;
+    let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
+    request.messages = vec![hidden];
+    h.store.request_run(request, &plan).await.unwrap();
+    h.store
+        .request_run(new_run("t-1", "r-2", OTHER_AGENT, Some(KIM)), &plan)
+        .await
+        .unwrap();
+
+    none(&recorder.moments());
+    none(&events(h, "t-1").await);
+}
+
+/// R6, A10, W5: news is written inside the run in progress, as the thread row says under its
+/// lock, without touching that run's `write_seq`; after the run ends it wraps. Check group 24
+/// (the thread row says which run runs).
+pub async fn r6_news_goes_inside_the_run_in_progress_and_wraps_otherwise(h: &Harness) {
+    let recorder = Recorder::default();
+    let plan = recorder.news();
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let mut during = new_run("t-1", "r-2", OTHER_AGENT, Some(LEE));
+    during.messages.push(said("m-1", "내일 회의 몇 시지?"));
+    h.store.request_run(during, &plan).await.unwrap();
+    assert_eq!(run(h, "t-1", "r-1").await.write_seq, writer.fence.write_seq);
+    writer.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    let mut after = new_run("t-1", "r-3", OTHER_AGENT, Some(KIM));
+    after.messages.push(said("m-2", "그다음"));
+    h.store.request_run(after, &plan).await.unwrap();
+
+    let moments = recorder.moments();
+    assert_eq!(moments[0].running_run, Some("r-1".into()));
+    assert_eq!(moments[1].running_run, None);
+    let log: Vec<(String, Option<RunId>)> = events(h, "t-1")
+        .await
+        .into_iter()
+        .map(|event| (event.event_type, event.run_id))
+        .collect();
+    let r1 = Some(RunId::from("r-1"));
+    assert_eq!(
+        log,
+        vec![
+            ("RUN_STARTED".to_owned(), r1.clone()),
+            ("CUSTOM".to_owned(), r1.clone()),
+            ("RUN_FINISHED".to_owned(), r1),
+            ("RUN_STARTED".to_owned(), None),
+            ("RUN_FINISHED".to_owned(), None),
+        ]
+    );
+    let finished = run(h, "t-1", "r-1").await;
+    assert_eq!(
+        (finished.first_event_seq, finished.last_event_seq),
+        (Some(1), Some(3))
+    );
+}
+
+/// R3: an absorbed request's `starts_after` that names the absorbing run itself is dropped: a
+/// run never waits for itself.
+pub async fn r3_a_run_never_waits_for_itself(h: &Harness) {
+    queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let mut again = new_run("t-1", "r-2", AGENT, Some(KIM));
+    again.starts_after = Some("r-1".into());
+    let accepted = h.store.request_run(again, &quiet).await.unwrap();
+
+    assert_eq!(accepted.how, RequestOutcome::Absorbed);
+    assert_eq!(run(h, "t-1", "r-1").await.starts_after, None);
+}
+
+/// R5: a `starts_after` naming a `merged` run is stored as the run it merged into, followed to
+/// its end.
+pub async fn r5_starts_after_a_merged_run_waits_for_the_run_it_merged_into(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-0", AGENT, Some(KIM)).await;
+    queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    h.store
+        .request_run(new_run("t-1", "r-2", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(run(h, "t-1", "r-2").await.merged_into, Some("r-1".into()));
+    writer.begin_step(&*h.store, 1, true).await;
+    assert_eq!(run(h, "t-1", "r-1").await.merged_into, Some("r-0".into()));
+    let mut follows = new_run("t-1", "w-1", OTHER_AGENT, Some(KIM));
+    follows.starts_after = Some("r-2".into());
+    h.store.request_run(follows, &quiet).await.unwrap();
+
+    assert_eq!(run(h, "t-1", "w-1").await.starts_after, Some("r-0".into()));
+}

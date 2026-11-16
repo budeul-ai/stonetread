@@ -1,0 +1,1431 @@
+//! True concurrency on MySQL: real tasks on separate pools, started together behind a barrier,
+//! each case repeated. The races every store must win (R3, O2, O6, V3, A2, G3, K3) are the
+//! shared suite's (`contract::concurrent`, run on MySQL by `contract_mysql.rs`); these are the
+//! rest of the brief's cases, numbered as there, and a mixed workload that meets no deadlock
+//! (13). Also what only MySQL can show: a session in another time zone (T1), a write cycle
+//! that fails half-way (W6), lock wait timeouts retried (1205), and values that survive the
+//! write cycle's literals.
+//!
+//! Skipped, saying so, without `STONETREAD_TEST_MYSQL_URL` (see `contract_mysql.rs`).
+#![cfg(feature = "mysql")]
+#![allow(clippy::missing_panics_doc, clippy::unwrap_used)]
+
+// The suite's builders; its tests run in `contract_mysql.rs`.
+#[allow(dead_code, unused_macros)]
+mod contract;
+// `stonetread_store::testing`, compiled from its file (see `contract_mysql.rs`).
+#[allow(dead_code)]
+#[path = "../src/testing.rs"]
+mod testing;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::TimeDelta;
+use contract::Harness;
+use contract::build::{
+    AGENT, CLIENT_TOOL_TIMEOUT, KIM, LEASE, LEE, POD_1, POD_2, Writer, answering, by_approval,
+    call_of, draft, ended_on, finish, input, new_run, quiet, run, run_ref, running, said, start_by,
+};
+use sqlx::Executor;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+use stonetread_core::{
+    Answer, CancelTarget, ErrorCode, EventBatch, EventDraft, Fenced, LeaseState, NewGrant,
+    RequestOutcome, RunStatus, RunSummaryQuery, RunsOn, StartOutcome, Store, ThreadId,
+    ThreadMoment, ToolCallStart, ToolCallStarted, ToolCallStatus,
+};
+use stonetread_store::{ClockOffset, MysqlStore};
+use testing::TestDatabase;
+use tokio::sync::Barrier;
+
+/// How many times each race is run.
+const ROUNDS: usize = 12;
+
+/// Another agent.
+const OTHER: &str = contract::build::OTHER_AGENT;
+
+/// An empty database with the schema, dropped at the end, and stores on it that share a clock.
+struct Db {
+    url: String,
+    clock: ClockOffset,
+    harness: Harness,
+    database: Arc<TestDatabase>,
+}
+
+impl Db {
+    /// One more pool on the database.
+    async fn store(&self) -> Arc<MysqlStore> {
+        Arc::new(self.database.second_store().await)
+    }
+}
+
+async fn database() -> Option<Db> {
+    let database = Arc::new(TestDatabase::create("st_race").await?);
+    let harness = Harness::new(
+        Arc::new(database.store()),
+        database.clock().clone(),
+        Arc::new(database.second_store().await),
+    )
+    .cleaned_up_by(database.clone());
+    Some(Db {
+        url: database.url(),
+        clock: database.clock().clone(),
+        harness,
+        database,
+    })
+}
+
+/// Runs `a` and `b` at once, started together.
+async fn together<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
+where
+    A: std::future::Future<Output = RA> + Send + 'static,
+    B: std::future::Future<Output = RB> + Send + 'static,
+    RA: Send + 'static,
+    RB: Send + 'static,
+{
+    let barrier = Arc::new(Barrier::new(2));
+    let (first, second) = (barrier.clone(), barrier);
+    let a = tokio::spawn(async move {
+        first.wait().await;
+        a.await
+    });
+    let b = tokio::spawn(async move {
+        second.wait().await;
+        b.await
+    });
+    (a.await.unwrap(), b.await.unwrap())
+}
+
+fn news(moment: &ThreadMoment) -> Vec<EventDraft> {
+    if moment.running_run.is_some() {
+        vec![draft("CUSTOM")]
+    } else {
+        vec![draft("RUN_STARTED"), draft("RUN_FINISHED")]
+    }
+}
+
+/// 3. Two requests with the same run id: one run row; the second gets `Existing`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_requests_with_one_run_id_make_one_run() {
+    let Some(db) = database().await else { return };
+    let (a, b) = (db.store().await, db.store().await);
+    for round in 0..ROUNDS {
+        let thread = format!("t-{round}");
+        let (one, two) = (
+            new_run(&thread, "r-1", AGENT, Some(KIM)),
+            new_run(&thread, "r-1", AGENT, Some(LEE)),
+        );
+        let (sa, sb) = (a.clone(), b.clone());
+        let (x, y) = together(
+            async move { sa.request_run(one, &quiet).await.unwrap() },
+            async move { sb.request_run(two, &quiet).await.unwrap() },
+        )
+        .await;
+        let mut hows = [x.how, y.how];
+        hows.sort_by_key(|how| *how == RequestOutcome::Existing);
+        assert_eq!(
+            hows,
+            [RequestOutcome::Queued, RequestOutcome::Existing],
+            "round {round}"
+        );
+        assert_eq!(contract::build::runs(&db.harness, &thread).await.len(), 1);
+    }
+}
+
+/// 5. The owner writes in a loop while another process takes the run over: every batch the
+/// old owner got `Applied` for is before the new owner's first event; afterwards the old fence
+/// only gets `Lost`; the thread's events have no gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_cuts_the_old_owner_off_cleanly() {
+    let Some(db) = database().await else { return };
+    let (a, b) = (db.store().await, db.store().await);
+    for round in 0..4 {
+        let thread = format!("t-{round}");
+        let owner = running(&db.harness, &thread, "r-1", AGENT, Some(KIM)).await;
+        let clock = db.clock.clone();
+        let (sa, sb) = (a.clone(), b.clone());
+        let thread_for_b = thread.clone();
+        // The takeover comes once the owner has written a few batches; every loop is bounded.
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = written.clone();
+        let (old, new) = together(
+            async move {
+                let mut fence = owner.fence;
+                let mut applied = Vec::new();
+                let mut lost = 0;
+                for _ in 0..1000 {
+                    if lost == 3 {
+                        break;
+                    }
+                    let batch = EventBatch {
+                        run: owner.run.clone(),
+                        fence,
+                        events: vec![draft("TEXT_MESSAGE_CONTENT")],
+                    };
+                    match sa.flush_events(vec![batch]).await.unwrap().remove(0) {
+                        Fenced::Applied(range) => {
+                            applied.push(range);
+                            fence = fence.next();
+                            written.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Fenced::Lost => lost += 1,
+                        other => panic!("the owner got {other:?}"),
+                    }
+                }
+                assert_eq!(lost, 3, "the owner never lost the run");
+                applied
+            },
+            async move {
+                for _ in 0..10_000 {
+                    if seen.load(std::sync::atomic::Ordering::SeqCst) >= 3 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                clock.advance(LEASE + Duration::from_secs(1));
+                let run = run_ref(&thread_for_b, "r-1");
+                let taken = sb
+                    .take_over(&run, POD_2, LEASE)
+                    .await
+                    .unwrap()
+                    .expect("the lease had passed");
+                let mut writer = Writer::of(&taken);
+                writer.flush(&*sb, vec![draft("TEXT_MESSAGE_START")]).await
+            },
+        )
+        .await;
+        assert!(
+            old.iter().all(|range| range.last_seq < new.first_seq),
+            "round {round}"
+        );
+        let seqs: Vec<u64> = contract::build::events(&db.harness, &thread)
+            .await
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(seqs, (1..=new.last_seq).collect::<Vec<_>>());
+    }
+}
+
+/// 6. News from outside a run while runs start, write and finish: no wrapping event lies inside
+/// a run's range, every in-run news event lies inside its run's, and news never moved a run's
+/// `write_seq` (W5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn news_lands_inside_the_run_in_progress_or_outside_every_run() {
+    let Some(db) = database().await else { return };
+    let (a, b) = (db.store().await, db.store().await);
+    let thread = "t-news".to_owned();
+    let (thread_a, thread_b) = (thread.clone(), thread.clone());
+    let harness_store = db.harness.store.clone();
+    together(
+        async move {
+            for i in 0..30 {
+                let mut sent = input(&thread_a, LEE);
+                sent.messages.push(said(&format!("m-{i}"), "끼어든 말"));
+                a.record_input(sent, &news).await.unwrap();
+            }
+        },
+        async move {
+            for i in 0..10 {
+                let run_id = format!("r-{i}");
+                b.request_run(new_run(&thread_b, &run_id, AGENT, None), &quiet)
+                    .await
+                    .unwrap();
+                let StartOutcome::Started(started) = b
+                    .start_run(&run_ref(&thread_b, &run_id), start_by(POD_1))
+                    .await
+                    .unwrap()
+                else {
+                    panic!("run {run_id} did not start");
+                };
+                let mut writer = Writer::of(&started);
+                writer.flush(&*b, vec![draft("TEXT_MESSAGE_START")]).await;
+                writer.finish(&*b, finish(RunStatus::Succeeded)).await;
+            }
+        },
+    )
+    .await;
+    let events = harness_store
+        .events(&thread.as_str().into(), 0, None, 10_000)
+        .await
+        .unwrap();
+    let runs = contract::build::runs(&db.harness, &thread).await;
+    for record in &runs {
+        let (first, last) = (
+            record.first_event_seq.unwrap(),
+            record.last_event_seq.unwrap(),
+        );
+        assert_eq!(
+            record.write_seq, 2,
+            "run {} was written by news",
+            record.run_id
+        );
+        for event in &events {
+            let inside = first <= event.seq && event.seq <= last;
+            if event.run_id.is_none() {
+                assert!(
+                    !inside,
+                    "a wrapping event at {} lies inside {}",
+                    event.seq, record.run_id
+                );
+            }
+            if event.run_id.as_ref() == Some(&record.run_id) {
+                assert!(
+                    inside,
+                    "an event of {} at {} lies outside it",
+                    record.run_id, event.seq
+                );
+            }
+        }
+    }
+    let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
+    assert_eq!(
+        seqs,
+        (1..=u64::try_from(seqs.len()).unwrap()).collect::<Vec<_>>()
+    );
+}
+
+/// 8. An answer and `cancel(Thread)` at once: the call ends cancelled whichever came first, and
+/// it does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_racing_a_stop_leaves_the_call_cancelled() {
+    let Some(db) = database().await else { return };
+    let (a, b) = (db.store().await, db.store().await);
+    for round in 0..ROUNDS {
+        let thread = format!("t-{round}");
+        ended_on(
+            &db.harness,
+            &thread,
+            "r-1",
+            Some(KIM),
+            "call-1",
+            contract::build::approval("call-1"),
+        )
+        .await;
+        let answer = answering(&thread, KIM, vec![Answer::approve("call-1")]);
+        let target = CancelTarget::Thread(thread.as_str().into());
+        let (sa, sb) = (a.clone(), b.clone());
+        together(
+            async move { sa.record_input(answer, &quiet).await.unwrap() },
+            async move {
+                sb.cancel(target, CLIENT_TOOL_TIMEOUT, &quiet)
+                    .await
+                    .unwrap()
+            },
+        )
+        .await;
+        assert_eq!(
+            call_of(&db.harness, &thread, "call-1").await.status,
+            ToolCallStatus::Cancelled,
+            "round {round}"
+        );
+        let mut writer = running(&db.harness, &thread, "r-later", AGENT, Some(LEE)).await;
+        let started = writer
+            .start_calls(&*db.harness.store, vec![by_approval("call-1")])
+            .await;
+        assert_eq!(
+            started,
+            [ToolCallStarted::WrongStatus(ToolCallStatus::Cancelled)]
+        );
+    }
+}
+
+fn by_grant(call: &str, grant: stonetread_core::GrantId) -> ToolCallStart {
+    ToolCallStart {
+        allowed_by: stonetread_core::AllowedBy::Grant,
+        grant_id: Some(grant),
+        ..contract::build::by_gate(call)
+    }
+}
+
+/// 9. A revoke that has returned stops a start by that grant on another connection; started
+/// together, the start is either `Started` or `GrantGone`, and afterwards the grant lets
+/// nothing through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_stops_every_later_start() {
+    let Some(db) = database().await else { return };
+    let (a, b) = (db.store().await, db.store().await);
+    for round in 0..ROUNDS {
+        let thread = format!("t-{round}");
+        let mut writer = running(&db.harness, &thread, "r-1", AGENT, Some(KIM)).await;
+        writer
+            .call(&*db.harness.store, "a-1", &["call-1", "call-2"])
+            .await;
+        let grant = db
+            .harness
+            .store
+            .put_grant(
+                NewGrant::new(AGENT, "mail.send")
+                    .requested_by(KIM)
+                    .thread(&thread.as_str().into())
+                    .granted_by(KIM),
+            )
+            .await
+            .unwrap();
+        let (run, fence) = (writer.run.clone(), writer.fence);
+        let (sa, sb) = (a.clone(), b.clone());
+        let (_, raced) = together(
+            async move { sa.revoke_grant(grant.id, &KIM.into()).await.unwrap() },
+            async move {
+                sb.start_tool_calls(&run, fence, vec![by_grant("call-1", grant.id)])
+                    .await
+                    .unwrap()
+            },
+        )
+        .await;
+        let raced = raced.applied().unwrap();
+        assert!(
+            matches!(
+                raced[..],
+                [ToolCallStarted::Started | ToolCallStarted::GrantGone]
+            ),
+            "round {round}: {raced:?}"
+        );
+        writer.fence = writer.fence.next();
+        let later = b
+            .start_tool_calls(
+                &writer.run,
+                writer.fence,
+                vec![by_grant("call-2", grant.id)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(later, Fenced::Applied(vec![ToolCallStarted::GrantGone]));
+    }
+}
+
+/// 10. A third connection holds the thread row; a store whose lock wait is 1 s gets 1205,
+/// tries again, and succeeds once the row is released; nothing is reported lost. One thread
+/// runs the test, so the store's own log of the second try can be watched.
+#[tokio::test]
+async fn a_lock_wait_timeout_is_tried_again() {
+    let Some(db) = database().await else { return };
+    let options: MySqlConnectOptions = db.url.parse().unwrap();
+    let pool = MySqlPoolOptions::new()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                conn.execute("SET SESSION innodb_lock_wait_timeout = 1")
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .unwrap();
+    let impatient = Arc::new(
+        MysqlStore::from_pool(pool)
+            .await
+            .unwrap()
+            .with_clock(db.clock.clone()),
+    );
+    let writer = running(&db.harness, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    let mut held = holder.begin().await.unwrap();
+    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-1' FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let (run, fence) = (writer.run.clone(), writer.fence);
+    let store = impatient.clone();
+    let tried_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        target: "stonetread_store",
+        seen: tried_again.clone(),
+    }));
+    let write = tokio::spawn(async move {
+        store
+            .flush_events(vec![EventBatch {
+                run,
+                fence,
+                events: vec![draft("TEXT_MESSAGE_START")],
+            }])
+            .await
+    });
+    // The row is held until the store says it runs the transaction again (the first try gave
+    // up after the 1 s lock wait), at most 10 s.
+    let mut waited = 0;
+    while tried_again.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(waited < 100, "the write never met the lock wait timeout");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waited += 1;
+    }
+    held.rollback().await.unwrap();
+    let written = write.await.unwrap().unwrap();
+    drop(counting);
+    assert!(written[0].is_applied(), "{written:?}");
+}
+
+/// 12. Renewing leases while the runs are written on another connection: renewals take run
+/// rows only and writes take the thread row first, so the two never wait in a cycle (no
+/// deadlock is retried), and renewals never move `write_seq`. One thread runs the test, so
+/// the store's log of a deadlock retry is seen.
+#[tokio::test]
+async fn renewals_and_writes_never_wait_in_a_cycle() {
+    let Some(db) = database().await else { return };
+    let (a, b) = (db.store().await, db.store().await);
+    let mut writers = Vec::new();
+    for i in 0..3 {
+        writers.push(running(&db.harness, &format!("t-{i}"), "r-1", AGENT, Some(KIM)).await);
+    }
+    // Renewed in the opposite order of the writes.
+    let held: Vec<_> = writers
+        .iter()
+        .rev()
+        .map(|writer| (writer.run.clone(), 1))
+        .collect();
+    let retried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watching = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        target: "stonetread_store::deadlock",
+        seen: retried.clone(),
+    }));
+    let renewals = async {
+        for _ in 0..30 {
+            let states = a.renew_leases(POD_1, &held, LEASE).await.unwrap();
+            assert!(
+                states
+                    .iter()
+                    .all(|state| matches!(state, LeaseState::Renewed { .. }))
+            );
+        }
+    };
+    let cycles = async {
+        for _ in 0..10 {
+            let batches = writers
+                .iter()
+                .map(|writer| EventBatch {
+                    run: writer.run.clone(),
+                    fence: writer.fence,
+                    events: vec![draft("TEXT_MESSAGE_CONTENT")],
+                })
+                .collect();
+            let written = b.flush_events(batches).await.unwrap();
+            assert!(written.iter().all(Fenced::is_applied));
+            for writer in &mut writers {
+                writer.fence = writer.fence.next();
+            }
+        }
+    };
+    tokio::join!(renewals, cycles);
+    drop(watching);
+
+    assert_eq!(retried.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for i in 0..3 {
+        assert_eq!(
+            run(&db.harness, &format!("t-{i}"), "r-1").await.write_seq,
+            10
+        );
+    }
+}
+
+/// The server's deadlock count (all its databases).
+async fn server_deadlocks(db: &Db) -> u64 {
+    let pool = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count FROM information_schema.innodb_metrics WHERE name = 'lock_deadlocks'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    u64::try_from(count).unwrap()
+}
+
+/// 13. One lock order (thread row, then run rows): a running run flushes and writes steps on
+/// one handle while people's messages, an answer, a cancel and an expiry arrive on another,
+/// and no transaction meets a deadlock (none is retried, and the server counts none).
+#[tokio::test]
+async fn a_mixed_workload_on_one_thread_meets_no_deadlock() {
+    let Some(db) = database().await else { return };
+    let (a, b) = (db.store().await, db.store().await);
+    let mut owner = running(&db.harness, "t-mix", "r-1", AGENT, Some(KIM)).await;
+    owner.call(&*a, "a-0", &["call-0"]).await;
+    let mut expiring = contract::build::posted("call-0", 1);
+    expiring.question.expires_in = Some(Duration::from_secs(1));
+    owner.post(&*a, expiring).await;
+    db.clock.advance(Duration::from_secs(2));
+    let server_before = server_deadlocks(&db).await;
+    let retried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watching = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        target: "stonetread_store::deadlock",
+        seen: retried.clone(),
+    }));
+
+    let writes = async {
+        for i in 1..=12 {
+            owner
+                .flush(&*a, vec![draft("TEXT_MESSAGE_CONTENT"), draft("CUSTOM")])
+                .await;
+            let call = format!("call-{i}");
+            owner.call(&*a, &format!("a-{i}"), &[&call]).await;
+            owner
+                .start_calls(&*a, vec![contract::build::by_gate(&call)])
+                .await;
+            owner.post(&*a, contract::build::posted(&call, 1)).await;
+        }
+    };
+    let news = async {
+        for i in 1..=12 {
+            // Each of these writes its news inside the running run (an event with its id),
+            // so it needs that run's row after the thread's.
+            let mut sent = input("t-mix", LEE);
+            sent.messages.push(said(&format!("m-{i}"), "끼어든 말"));
+            // The answer to a card the owner may have posted by now; skipped if not.
+            sent.messages.push(contract::build::answer_message(
+                &format!("ans-{i}"),
+                &format!("call-{i}:q1"),
+                "네",
+            ));
+            b.record_input(sent, &news).await.unwrap();
+            let queued = new_run("t-mix", &format!("q-{i}"), OTHER, Some(LEE));
+            b.request_run(queued, &news).await.unwrap();
+            b.cancel(
+                CancelTarget::Run(run_ref("t-mix", &format!("q-{i}"))),
+                CLIENT_TOOL_TIMEOUT,
+                &news,
+            )
+            .await
+            .unwrap();
+            // A stop of the running run, which changes its row after the thread's: its owner
+            // goes on writing until it ends the run.
+            b.cancel(
+                CancelTarget::Run(run_ref("t-mix", "r-1")),
+                CLIENT_TOOL_TIMEOUT,
+                &news,
+            )
+            .await
+            .unwrap();
+            if i == 6 {
+                b.expire_question(
+                    &"t-mix".into(),
+                    &"call-0:q1".into(),
+                    CLIENT_TOOL_TIMEOUT,
+                    &news,
+                )
+                .await
+                .unwrap();
+            }
+        }
+    };
+    tokio::join!(writes, news);
+    drop(watching);
+
+    assert_eq!(retried.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(server_deadlocks(&db).await, server_before);
+    assert_eq!(
+        run(&db.harness, "t-mix", "r-1").await.status,
+        RunStatus::Running
+    );
+}
+
+/// Transactions open and locks held on the test database, by any session but `holder`'s own
+/// query.
+async fn open_on(holder: &sqlx::MySqlPool) -> (i64, i64) {
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.innodb_trx t \
+         JOIN performance_schema.threads p ON p.processlist_id = t.trx_mysql_thread_id \
+         WHERE p.processlist_db = DATABASE()",
+    )
+    .fetch_one(holder)
+    .await
+    .unwrap();
+    let locks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM performance_schema.data_locks WHERE object_schema = DATABASE()",
+    )
+    .fetch_one(holder)
+    .await
+    .unwrap();
+    (open, locks)
+}
+
+/// Waits, at most `bound`, until no transaction is open and no lock is held on the test
+/// database; the last count when the bound runs out.
+async fn settled(holder: &sqlx::MySqlPool, bound: Duration) -> (i64, i64) {
+    let began = std::time::Instant::now();
+    loop {
+        let found = open_on(holder).await;
+        if found == (0, 0) || began.elapsed() >= bound {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits, at most 10 s, until `n` lock waits are seen on the test database.
+async fn waiting(holder: &sqlx::MySqlPool, n: i64) {
+    let began = std::time::Instant::now();
+    loop {
+        let waits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM performance_schema.data_lock_waits w \
+             JOIN performance_schema.data_locks l ON l.engine_lock_id = w.requesting_engine_lock_id \
+             WHERE l.object_schema = DATABASE()",
+        )
+        .fetch_one(holder)
+        .await
+        .unwrap();
+        if waits >= n {
+            return;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{waits} lock waits seen, {n} expected"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A store on a pool of two connections whose lock waits last `wait` seconds, with the thread
+/// ids of t-1 and t-2 cached (so a flush is its script alone), and the batches that write one
+/// event to each of r-1 in t-1 and t-2 with their current fences.
+async fn two_thread_flush(db: &Db, wait: u32) -> (MysqlStore, impl Fn() -> Vec<EventBatch>) {
+    let w1 = running(&db.harness, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let w2 = running(&db.harness, "t-2", "r-1", AGENT, Some(KIM)).await;
+    let options: MySqlConnectOptions = db.url.parse().unwrap();
+    let pool = MySqlPoolOptions::new()
+        .max_connections(2)
+        .after_connect(move |conn, _| {
+            Box::pin(async move {
+                conn.execute(sqlx::AssertSqlSafe(format!(
+                    "SET SESSION innodb_lock_wait_timeout = {wait}"
+                )))
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .unwrap();
+    let store = MysqlStore::from_pool(pool)
+        .await
+        .unwrap()
+        .with_clock(db.clock.clone());
+    for id in ["t-1", "t-2"] {
+        store.thread(&id.into()).await.unwrap();
+        let _ = store.run(&run_ref(id, "r-1")).await.unwrap();
+    }
+    let batches = move || {
+        vec![
+            EventBatch {
+                run: w1.run.clone(),
+                fence: w1.fence,
+                events: vec![draft("TEXT_MESSAGE_CONTENT")],
+            },
+            EventBatch {
+                run: w2.run.clone(),
+                fence: w2.fence,
+                events: vec![draft("TEXT_MESSAGE_CONTENT")],
+            },
+        ]
+    };
+    (store, batches)
+}
+
+/// Each thread's `TEXT_MESSAGE_CONTENT` events.
+async fn written(db: &Db) -> Vec<usize> {
+    let mut found = Vec::new();
+    for id in ["t-1", "t-2"] {
+        found.push(
+            contract::build::events(&db.harness, id)
+                .await
+                .iter()
+                .filter(|event| event.event_type == "TEXT_MESSAGE_CONTENT")
+                .count(),
+        );
+    }
+    found
+}
+
+/// B-1, W6: a caller that drops `flush_events` while its script waits (a timeout, an abort)
+/// leaves no transaction open: the script still ends, with a rollback or a commit, no lock
+/// stays, and the same batches with the same fences are then written at once on the same
+/// pool, once in all.
+#[tokio::test]
+async fn a_dropped_flush_leaves_no_transaction_open() {
+    let Some(db) = database().await else { return };
+    let (store, batches) = two_thread_flush(&db, 1).await;
+    let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    let mut held = holder.begin().await.unwrap();
+    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-2' FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let gave_up =
+        tokio::time::timeout(Duration::from_millis(300), store.flush_events(batches())).await;
+    assert!(
+        gave_up.is_err(),
+        "the flush was expected to wait on t-2's row"
+    );
+    // The server ends the waiting statement after its 1 s lock wait (InnoDB checks lock waits
+    // about once a second, later on a busy server), and the script's task rolls its
+    // transaction back; or the wait is still on when the row is let go below, and the script
+    // commits. Either way it ends, so the test waits for that end (bounded), not for a moment.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    held.rollback().await.unwrap();
+    assert_eq!(
+        settled(&holder, Duration::from_secs(10)).await,
+        (0, 0),
+        "a transaction stayed open or a lock stayed held on the test database"
+    );
+    let again = tokio::time::timeout(Duration::from_secs(2), store.flush_events(batches()))
+        .await
+        .expect("the flush again waited")
+        .unwrap();
+    // All or nothing either way: rolled back, the second flush applies both batches; committed,
+    // it finds both written with these fences.
+    assert!(
+        again.iter().all(Fenced::is_applied)
+            || again.iter().all(|done| *done == Fenced::AlreadyApplied),
+        "{again:?}"
+    );
+    assert_eq!(written(&db).await, [1, 1]);
+    holder.close().await;
+}
+
+/// W2, B-1: a flush whose caller has gone is not tried again by the store (the retries belong
+/// to the call that was dropped), but its script, already sent, ends on its own; when it
+/// commits late, after the writer sent the same batches again with the same fences, the
+/// events are written once: the scripts meet on the thread rows, one after the other, and the
+/// one that comes second finds the fences moved on and writes nothing (`AlreadyApplied`).
+#[tokio::test]
+async fn an_abandoned_flush_that_commits_late_and_its_resend_write_once() {
+    let Some(db) = database().await else { return };
+    let (store, batches) = two_thread_flush(&db, 20).await;
+    let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    let mut held = holder.begin().await.unwrap();
+    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-2' FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let before: Vec<u64> = sqlx::query_scalar(
+        "SELECT r.write_seq FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
+         ORDER BY t.thread_key",
+    )
+    .fetch_all(&holder)
+    .await
+    .unwrap();
+    // The first flush holds t-1's row and waits for t-2's; its caller gives up.
+    let gave_up =
+        tokio::time::timeout(Duration::from_millis(300), store.flush_events(batches())).await;
+    assert!(gave_up.is_err(), "the flush was expected to wait");
+    waiting(&holder, 1).await;
+    // The writer sends the same batches again: that script waits behind the first, on t-1.
+    let resend = tokio::spawn({
+        let store = store.clone();
+        let batches = batches();
+        async move { store.flush_events(batches).await }
+    });
+    waiting(&holder, 2).await;
+    held.rollback().await.unwrap();
+
+    let again = tokio::time::timeout(Duration::from_secs(10), resend)
+        .await
+        .expect("the resend did not end")
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, [Fenced::AlreadyApplied, Fenced::AlreadyApplied]);
+    assert_eq!(written(&db).await, [1, 1]);
+    let after: Vec<u64> = sqlx::query_scalar(
+        "SELECT r.write_seq FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
+         ORDER BY t.thread_key",
+    )
+    .fetch_all(&holder)
+    .await
+    .unwrap();
+    assert_eq!(after, before.iter().map(|seq| seq + 1).collect::<Vec<_>>());
+    assert_eq!(settled(&holder, Duration::from_secs(10)).await, (0, 0));
+    holder.close().await;
+}
+
+/// B-3, K1: bursts of first requests for new threads at once (UUID v7 keys, all in the last
+/// gap of the key index) all succeed, and none meets a deadlock: a new thread is inserted
+/// first, so no gap lock is taken. One thread runs the test, so the store's log of a deadlock
+/// retry is seen; the requests still meet on the server through their own connections.
+#[tokio::test]
+async fn first_requests_for_new_threads_never_deadlock() {
+    let Some(db) = database().await else { return };
+    let store = db.store().await;
+    let server_before = server_deadlocks(&db).await;
+    let retried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watching = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        target: "stonetread_store::deadlock",
+        seen: retried.clone(),
+    }));
+    for round in 0..5 {
+        let barrier = Arc::new(Barrier::new(24));
+        let mut tasks = Vec::new();
+        for _ in 0..24 {
+            let (store, barrier) = (store.clone(), barrier.clone());
+            tasks.push(tokio::spawn(async move {
+                let thread = stonetread_core::ThreadId::generate();
+                barrier.wait().await;
+                store
+                    .request_run(new_run(thread.as_str(), "r-1", AGENT, Some(KIM)), &quiet)
+                    .await
+            }));
+        }
+        for task in tasks {
+            let made = task.await.unwrap();
+            assert!(made.is_ok(), "round {round}: {made:?}");
+        }
+    }
+    drop(watching);
+
+    assert_eq!(retried.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(server_deadlocks(&db).await, server_before);
+}
+
+// ---- what only MySQL can show ----
+
+/// S-5, C4: a sweep that makes nothing costs a bounded number of statements, however many
+/// threads once kept a call without a result: 200 threads whose rejected call's carrier was
+/// cancelled are owed nothing, and the sweep does not visit them.
+#[tokio::test]
+async fn a_sweep_that_makes_nothing_sends_one_statement() {
+    let Some(db) = database().await else { return };
+    for i in 0..200 {
+        let thread = format!("t-{i}");
+        ended_on(
+            &db.harness,
+            &thread,
+            "r-1",
+            Some(KIM),
+            "call-1",
+            contract::build::approval("call-1"),
+        )
+        .await;
+        let answered = db
+            .harness
+            .store
+            .record_input(
+                answering(&thread, KIM, vec![Answer::reject("call-1")]),
+                &quiet,
+            )
+            .await
+            .unwrap();
+        db.harness
+            .store
+            .cancel(
+                CancelTarget::Run(answered.continued[0].run_ref()),
+                CLIENT_TOOL_TIMEOUT,
+                &quiet,
+            )
+            .await
+            .unwrap();
+    }
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        target: "sqlx::query",
+        seen: sent.clone(),
+    }));
+    let made = db.harness.store.queue_continuations(10).await.unwrap();
+    drop(counting);
+
+    assert!(made.is_empty(), "{made:?}");
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// D1b: a request stored before client tools could be "not given" kept an empty list by
+/// leaving the key out; such a row reads back as not given (`None`), so its run inherits, as
+/// it did. A list stored empty on purpose (`Some(empty)`) reads back as given and empty.
+#[tokio::test]
+async fn a_stored_request_without_client_tools_reads_back_as_not_given() {
+    let Some(db) = database().await else { return };
+    let mut offering_none = new_run("t-1", "r-1", AGENT, Some(KIM));
+    offering_none.request.client_tools = Some(Vec::new());
+    db.harness
+        .store
+        .request_run(offering_none, &quiet)
+        .await
+        .unwrap();
+    db.harness
+        .store
+        .request_run(new_run("t-2", "r-1", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    let admin = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT CAST(r.request AS CHAR) FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
+         ORDER BY t.thread_key",
+    )
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(stored, [r#"{"client_tools": []}"#, "{}"]);
+    // A row as the store wrote it before: skills, and no key for the empty client tools.
+    admin
+        .execute(
+            "UPDATE st_runs r JOIN st_threads t ON t.id = r.thread_id \
+             SET r.request = JSON_OBJECT('skills', JSON_ARRAY('deploy')) WHERE t.thread_key = 't-2'",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        run(&db.harness, "t-1", "r-1").await.request.client_tools,
+        Some(Vec::new())
+    );
+    let old = run(&db.harness, "t-2", "r-1").await.request;
+    assert_eq!(old.client_tools, None);
+    assert_eq!(old.skills, ["deploy"]);
+}
+
+/// D1, RD10: an empty list of threads, tool calls or questions reads nothing and sends
+/// nothing to the database.
+#[tokio::test]
+async fn an_empty_scope_list_sends_no_statement() {
+    let Some(db) = database().await else { return };
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        target: "sqlx::query",
+        seen: sent.clone(),
+    }));
+    let query = RunSummaryQuery::new()
+        .agent(contract::build::AGENT)
+        .threads(Vec::<ThreadId>::new());
+    let read = db.harness.store.run_summaries(&query).await.unwrap();
+    let calls = db
+        .harness
+        .store
+        .tool_calls(&contract::build::calls_query("t-1", &[]))
+        .await
+        .unwrap();
+    let no_ids = stonetread_core::QuestionQuery {
+        ids: Some(Vec::new()),
+        ..stonetread_core::QuestionQuery::new("t-1")
+    };
+    let questions = db.harness.store.questions(&no_ids).await.unwrap();
+    drop(counting);
+
+    assert!(read.is_empty(), "{read:?}");
+    assert!(calls.is_empty(), "{calls:?}");
+    assert!(questions.is_empty(), "{questions:?}");
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// S-4: the schema states every text column's character set, so a database whose default is
+/// `latin1` still stores Korean tool arguments, a Korean error and a Korean summary.
+#[tokio::test]
+async fn the_schema_does_not_take_the_databases_character_set() {
+    let Some(database) = TestDatabase::create_in_charset("st_race", "latin1").await else {
+        return;
+    };
+    let store = database.store();
+    let mut writer = running_on(&store, "t-1").await;
+    let mut step = contract::build::step_with_calls("a-1", &["call-1"], RunsOn::Server);
+    step.tool_calls[0].arguments = r#"{"q":"서울 날씨"}"#.into();
+    writer.write_step(&store, step).await;
+    let summary = stonetread_core::NewCompaction {
+        agent: AGENT.into(),
+        through_seq: 1,
+        summary: "요약입니다".into(),
+        detail: serde_json::json!({}),
+        model_call: None,
+    };
+    let saved = store
+        .save_compaction(&writer.run, writer.fence, summary)
+        .await
+        .unwrap();
+    assert!(saved.is_applied());
+    writer.fence = writer.fence.next();
+    let failed = stonetread_core::RunFinish {
+        error: Some(stonetread_core::Error::new(
+            ErrorCode::ModelFailed,
+            "모델이 응답하지 않았습니다",
+        )),
+        ..finish(RunStatus::Failed)
+    };
+    writer.finish(&store, failed).await;
+
+    let calls = store
+        .tool_calls(&contract::build::calls_query("t-1", &["call-1"]))
+        .await
+        .unwrap();
+    assert_eq!(calls[0].arguments, r#"{"q":"서울 날씨"}"#);
+    let kept = store
+        .latest_compaction(&"t-1".into(), &AGENT.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.summary, "요약입니다");
+    let run = store.run(&run_ref("t-1", "r-1")).await.unwrap().unwrap();
+    assert_eq!(run.error.unwrap().message(), "모델이 응답하지 않았습니다");
+}
+
+/// A running `r-1` in `thread` on `store`, and its writer.
+async fn running_on(store: &MysqlStore, thread: &str) -> Writer {
+    store
+        .request_run(new_run(thread, "r-1", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    let StartOutcome::Started(record) = store
+        .start_run(&run_ref(thread, "r-1"), start_by(POD_1))
+        .await
+        .unwrap()
+    else {
+        panic!("r-1 did not start");
+    };
+    Writer::of(&record)
+}
+
+/// A database without the schema, or with an older one, says what to do: call `migrate()`. The
+/// store does not apply the schema on its own (a deploy step), and a missing table is not
+/// retried.
+#[tokio::test]
+async fn a_missing_schema_says_to_call_migrate() {
+    let Some(db) = database().await else { return };
+    let admin = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    // An older schema: an earlier migration recorded, and a table of the current one missing.
+    admin
+        .execute("UPDATE st_migrations SET version = 0")
+        .await
+        .unwrap();
+    admin.execute("DROP TABLE st_grants").await.unwrap();
+    let refused = db
+        .harness
+        .store
+        .put_grant(
+            NewGrant::new(AGENT, "mail.send")
+                .requested_by(KIM)
+                .every_thread()
+                .granted_by(KIM),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::StoreFailed);
+    assert!(
+        refused.message().contains("older than this store")
+            && refused
+                .message()
+                .contains("call `migrate()` on the store before it is used"),
+        "{}",
+        refused.message()
+    );
+
+    // No schema at all.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()",
+    )
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    let mut conn = admin.acquire().await.unwrap();
+    conn.execute("SET FOREIGN_KEY_CHECKS = 0").await.unwrap();
+    for table in tables {
+        conn.execute(sqlx::AssertSqlSafe(format!("DROP TABLE `{table}`")))
+            .await
+            .unwrap();
+    }
+    drop(conn);
+    let refused = db
+        .harness
+        .store
+        .request_run(new_run("t-1", "r-1", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::StoreFailed);
+    assert!(
+        refused.message().contains("schema is not applied")
+            && refused.message().contains("st_threads")
+            && refused
+                .message()
+                .contains("call `migrate()` on the store once before the first use"),
+        "{}",
+        refused.message()
+    );
+    admin.close().await;
+}
+
+/// S-7: the store does not take a pool whose sessions are not strict, where MySQL cuts a
+/// value that does not fit instead of refusing it.
+#[tokio::test]
+async fn a_pool_that_is_not_strict_is_refused() {
+    let Some(db) = database().await else { return };
+    let options: MySqlConnectOptions = db.url.parse().unwrap();
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                conn.execute("SET SESSION sql_mode = ''").await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .unwrap();
+    let refused = MysqlStore::from_pool(pool).await.unwrap_err();
+
+    assert_eq!(refused.code(), ErrorCode::InvalidArgument);
+}
+
+/// T1: the store's times are UTC though the session's time zone is `+09:00`.
+#[tokio::test]
+async fn t1_times_are_utc_whatever_the_sessions_zone() {
+    let Some(db) = database().await else { return };
+    let options: MySqlConnectOptions = db.url.parse().unwrap();
+    let pool = MySqlPoolOptions::new()
+        .connect_with(options.timezone(Some("+09:00".to_owned())))
+        .await
+        .unwrap();
+    let zone: String = sqlx::query_scalar("SELECT @@session.time_zone")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(zone, "+09:00");
+    let store = MysqlStore::from_pool(pool)
+        .await
+        .unwrap()
+        .with_clock(db.clock.clone());
+    store
+        .request_run(new_run("t-1", "r-1", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    let created_at = store
+        .thread(&"t-1".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .created_at;
+    // Compared with a UTC session's clock on the same server, not with this host's: a zone
+    // error would be nine hours.
+    let utc = db.harness.store.now().await.unwrap();
+    assert!(
+        (created_at - utc).abs() < TimeDelta::minutes(1),
+        "{created_at} against {utc}"
+    );
+    assert!((store.now().await.unwrap() - utc).abs() < TimeDelta::minutes(1));
+}
+
+/// W6, S-2: a write cycle whose second batch cannot get its thread row (held by another
+/// session past the store's retry time) fails as a whole, `STORE_FAILED`: nothing of the
+/// first batch, written before, stays. The store's sessions here wait 1 s for a lock.
+#[tokio::test]
+async fn w6_a_write_cycle_that_fails_writes_nothing() {
+    let Some(db) = database().await else { return };
+    let first = running(&db.harness, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let second = running(&db.harness, "t-2", "r-1", AGENT, Some(KIM)).await;
+    let options: MySqlConnectOptions = db.url.parse().unwrap();
+    let pool = MySqlPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                conn.execute("SET SESSION innodb_lock_wait_timeout = 1")
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .unwrap();
+    let store = MysqlStore::from_pool(pool)
+        .await
+        .unwrap()
+        .with_clock(db.clock.clone());
+    let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    let mut held = holder.begin().await.unwrap();
+    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-2' FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let began = std::time::Instant::now();
+    let refused = store
+        .flush_events(vec![
+            EventBatch {
+                run: first.run.clone(),
+                fence: first.fence,
+                events: vec![draft("TEXT_MESSAGE_START")],
+            },
+            EventBatch {
+                run: second.run.clone(),
+                fence: second.fence,
+                events: vec![draft("TEXT_MESSAGE_START")],
+            },
+        ])
+        .await
+        .unwrap_err();
+    // Bounded by the retry time (6 s), not by the tries' lock waits alone.
+    assert!(began.elapsed() < Duration::from_secs(8));
+    held.rollback().await.unwrap();
+
+    assert_eq!(refused.code(), ErrorCode::StoreFailed);
+    assert_eq!(contract::build::events(&db.harness, "t-1").await.len(), 1);
+    assert_eq!(
+        run(&db.harness, "t-1", "r-1").await.write_seq,
+        first.fence.write_seq
+    );
+    assert_eq!(
+        run(&db.harness, "t-2", "r-1").await.write_seq,
+        second.fence.write_seq
+    );
+    holder.close().await;
+}
+
+/// Counts the log events whose target starts with `target`. sqlx reports each statement it
+/// sends to the server, once, as a `sqlx::query` event; the store logs each transaction it
+/// runs again.
+/// Every event's fields, as text, whatever its target and level.
+struct Capture {
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = format!("{} {}", event.metadata().level(), event.metadata().target());
+        event.record(&mut Fields(&mut text));
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// One flush of an event whose payload holds `secret`, held for over a second by a lock on the
+/// thread row, so sqlx sees a slow statement: everything logged meanwhile.
+async fn logged_while_slow(
+    db: &Db,
+    store: &MysqlStore,
+    writer: &Writer,
+    fence: stonetread_core::Fence,
+    secret: &str,
+) -> Vec<String> {
+    let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    let mut held = holder.begin().await.unwrap();
+    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-1' FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capturing =
+        tracing::dispatcher::set_default(&tracing::Dispatch::new(Capture { seen: seen.clone() }));
+    let flush = store.flush_events(vec![EventBatch {
+        run: writer.run.clone(),
+        fence,
+        events: vec![EventDraft {
+            event_type: "TEXT_MESSAGE_CONTENT".into(),
+            payload: serde_json::json!({ "type": "TEXT_MESSAGE_CONTENT", "delta": secret }),
+        }],
+    }]);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        held.rollback().await.unwrap();
+    };
+    let (flushed, ()) = tokio::join!(flush, release);
+    drop(capturing);
+    assert!(flushed.unwrap()[0].is_applied());
+    holder.close().await;
+    seen.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// D9: the pool `MysqlStore::connect` makes logs no statement text, slow statements included:
+/// a write cycle held over a second writes a person's text into its script (as hex), and
+/// nothing logged meanwhile holds that text, plain or in hex. The same flush on a pool with
+/// sqlx's default logging shows the text in a `WARN` slow statement, so the capture would see
+/// it.
+#[tokio::test]
+async fn a_slow_statement_logs_no_payload_text() {
+    let Some(db) = database().await else { return };
+    let writer = running(&db.harness, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let secret = "비밀번호는 hunter2-7741";
+    let hex = secret.bytes().fold(String::new(), |mut hex, byte| {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    });
+    let found = |seen: &[String]| {
+        seen.iter()
+            .any(|line| line.contains(secret) || line.to_lowercase().contains(&hex))
+    };
+
+    let quiet_store = MysqlStore::connect(&db.url)
+        .await
+        .unwrap()
+        .with_clock(db.clock.clone());
+    let seen = logged_while_slow(&db, &quiet_store, &writer, writer.fence, secret).await;
+    assert!(!found(&seen), "{seen:#?}");
+
+    // The control: sqlx's defaults log the slow script, text and all.
+    let options: MySqlConnectOptions = db.url.parse().unwrap();
+    let pool = MysqlStore::pool_options()
+        .connect_with(options.timezone(Some("+00:00".to_owned())))
+        .await
+        .unwrap();
+    let logging_store = MysqlStore::from_pool(pool)
+        .await
+        .unwrap()
+        .with_clock(db.clock.clone());
+    let seen = logged_while_slow(&db, &logging_store, &writer, writer.fence.next(), secret).await;
+    assert!(
+        seen.iter()
+            .any(|line| line.starts_with("WARN sqlx::query") && line.to_lowercase().contains(&hex)),
+        "{seen:#?}"
+    );
+}
+
+struct Count {
+    target: &'static str,
+    seen: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tracing::Subscriber for Count {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target().starts_with(self.target) {
+            self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// `flush_events` for three runs in three threads is one round trip to the server, its commit
+/// included (storage.md "쓰기 주기"): one statement batch, and no ping before it, since the
+/// store's pool does not test a connection before each use (M-2).
+#[tokio::test]
+async fn a_write_cycle_is_one_round_trip() {
+    let Some(db) = database().await else { return };
+    let mut batches = Vec::new();
+    for i in 0..3 {
+        let writer = running(&db.harness, &format!("t-{i}"), "r-1", AGENT, Some(KIM)).await;
+        batches.push(EventBatch {
+            run: writer.run.clone(),
+            fence: writer.fence,
+            events: vec![draft("TEXT_MESSAGE_START"), draft("TEXT_MESSAGE_CONTENT")],
+        });
+    }
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        target: "sqlx::query",
+        seen: sent.clone(),
+    }));
+    let written = db.harness.store.flush_events(batches).await.unwrap();
+    drop(counting);
+
+    assert!(written.iter().all(Fenced::is_applied), "{written:?}");
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

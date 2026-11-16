@@ -1,0 +1,396 @@
+//! Core's limits (`stonetread_core::limits`), checked on the way into both stores, before any
+//! row is touched: an id beyond the id rule is `INVALID_ID`, any other value beyond its bound
+//! (a name with a column, a payload over 16 MiB, JSON nested deeper than 100, a duration whose
+//! end cannot be stored) is `INVALID_ARGUMENT`. The data would never fit, so it must never be
+//! `STORE_FAILED`, which a caller retries. The two stores answer alike because they call the
+//! same functions.
+
+use std::time::Duration;
+
+use serde_json::Value;
+use stonetread_core::limits::{
+    check_account, check_duration, check_error_text, check_event_type, check_json,
+    check_lease_owner, check_model_name, check_observer_name, check_payload_text,
+    check_provider_name, check_stored_tool_name, check_tool_name,
+};
+use stonetread_core::{
+    Answer, AnswerKind, CancelTarget, ClientToolResult, Error, EventBatch, EventDraft, GrantLookup,
+    Message, ModelCallFinish, ModelCallStart, NewCompaction, NewQuestion, NewRun, NewToolCall,
+    PostQuestion, QuestionKind, QuestionQuery, Result, RunFinish, RunPreparation, RunRef,
+    RunStartWrite, RunSummaryQuery, StepWrite, ThreadId, ThreadInput, ToolCallQuery, ToolCallStart,
+    ToolCallUpdate,
+};
+
+/// A serializable value as JSON, for the size and depth checks.
+fn as_json(what: &str, value: &impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(value)
+        .map_err(|error| Error::invalid_argument(format!("{what} is not JSON: {error}")))
+}
+
+/// A run's thread and run ids.
+pub(crate) fn run(run: &RunRef) -> Result<()> {
+    run.thread_id.validate()?;
+    run.run_id.validate()
+}
+
+/// Every run of a list.
+pub(crate) fn runs(runs: &[RunRef]) -> Result<()> {
+    runs.iter().try_for_each(run)
+}
+
+/// Every thread of a list.
+pub(crate) fn threads(threads: &[ThreadId]) -> Result<()> {
+    threads.iter().try_for_each(ThreadId::validate)
+}
+
+/// A run summary query: its agent and every thread of its list.
+pub(crate) fn summaries(query: &RunSummaryQuery) -> Result<()> {
+    if let Some(agent) = &query.agent {
+        agent.validate()?;
+    }
+    query.threads.as_deref().map_or(Ok(()), threads)
+}
+
+/// A tool call query: its thread, its run and every id of its list.
+pub(crate) fn calls_query(query: &ToolCallQuery) -> Result<()> {
+    query.thread_id.validate()?;
+    if let Some(run) = &query.run {
+        run.validate()?;
+    }
+    if let Some(ids) = &query.ids {
+        ids.iter()
+            .try_for_each(stonetread_core::ToolCallId::validate)?;
+    }
+    Ok(())
+}
+
+/// A question query: its thread, its tool call and every id of its list.
+pub(crate) fn questions_query(query: &QuestionQuery) -> Result<()> {
+    query.thread_id.validate()?;
+    if let Some(call) = &query.tool_call {
+        call.validate()?;
+    }
+    if let Some(ids) = &query.ids {
+        ids.iter()
+            .try_for_each(stonetread_core::QuestionId::validate)?;
+    }
+    Ok(())
+}
+
+/// A stop's target and the client tool timeout it may restart.
+pub(crate) fn target(target: &CancelTarget, client_tool_timeout: Duration) -> Result<()> {
+    match target {
+        CancelTarget::Run(target) => run(target)?,
+        CancelTarget::Thread(thread) => thread.validate()?,
+    }
+    duration("the client tool timeout", client_tool_timeout)
+}
+
+/// The runs a process renews, its name and the lease's length.
+pub(crate) fn renewals(owner: &str, runs: &[(RunRef, u32)], length: Duration) -> Result<()> {
+    lease(owner, length)?;
+    runs.iter().try_for_each(|(target, _)| run(target))
+}
+
+/// A duration the store adds to its clock.
+pub(crate) fn duration(what: &str, duration: Duration) -> Result<()> {
+    check_duration(what, duration)
+}
+
+/// A lease: its owner and length.
+pub(crate) fn lease(owner: &str, length: Duration) -> Result<()> {
+    check_lease_owner(owner)?;
+    check_duration("a lease", length)
+}
+
+/// A message: its ids, its content, its calls, and its JSON parts.
+pub(crate) fn message(message: &Message) -> Result<()> {
+    message.id.validate()?;
+    if let Some(author) = &message.author {
+        author.validate()?;
+    }
+    if let Some(call) = &message.tool_call_id {
+        call.validate()?;
+    }
+    if let Some(agent) = &message.for_agent {
+        agent.validate()?;
+    }
+    if let Some(question) = &message.question_id {
+        question.validate()?;
+    }
+    check_payload_text("a message's content", &message.content)?;
+    for call in &message.tool_calls {
+        call.id.validate()?;
+        check_stored_tool_name(&call.name)?;
+        check_payload_text("a tool call's arguments", &call.arguments)?;
+        if let Some(account) = &call.account {
+            check_account(account)?;
+        }
+    }
+    // The JSON parts, each a payload of its own; the content is one already (above).
+    if let Some(activity) = &message.activity {
+        check_json("an activity", &Value::Object(activity.content.clone()))?;
+    }
+    check_json(
+        "a message's metadata",
+        &Value::Object(message.metadata.clone()),
+    )
+}
+
+fn messages(messages: &[Message]) -> Result<()> {
+    messages.iter().try_for_each(message)
+}
+
+/// Events to append: each type and payload.
+pub(crate) fn events(events: &[EventDraft]) -> Result<()> {
+    for event in events {
+        check_event_type(&event.event_type)?;
+        check_json("an event's payload", &event.payload)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn new_run(request: &NewRun) -> Result<()> {
+    request.thread_id.validate()?;
+    request.run_id.validate()?;
+    request.agent.validate()?;
+    if let Some(author) = &request.requested_by {
+        author.validate()?;
+    }
+    if let Some(after) = &request.starts_after {
+        after.validate()?;
+    }
+    messages(&request.messages)?;
+    // A client tool is offered to the model, so its name follows the model's rule; a call the
+    // model wrote is stored whatever it named (`check_stored_tool_name`, the column's bound),
+    // and the engine tells the model the tool does not exist.
+    for tool in request.request.client_tools.iter().flatten() {
+        check_tool_name(&tool.name)?;
+    }
+    check_json(
+        "a run's request",
+        &as_json("a run's request", &request.request)?,
+    )
+}
+
+fn answer(answer: &Answer) -> Result<()> {
+    answer.question_id.validate()?;
+    if let AnswerKind::Reply(value) = &answer.kind {
+        check_json("an answer", value)?;
+    }
+    Ok(())
+}
+
+fn tool_result(result: &ClientToolResult) -> Result<()> {
+    result.tool_call_id.validate()?;
+    if let Some(id) = &result.message_id {
+        id.validate()?;
+    }
+    check_payload_text("a tool call's result", &result.content)
+}
+
+pub(crate) fn input(input: &ThreadInput) -> Result<()> {
+    input.thread_id.validate()?;
+    if let Some(by) = &input.by {
+        by.validate()?;
+    }
+    input.answers.iter().try_for_each(answer)?;
+    input.tool_results.iter().try_for_each(tool_result)?;
+    messages(&input.messages)?;
+    // The screen's client tools become a queued run's (C1, C3): the same rules as a request's.
+    if let Some(tools) = &input.client_tools {
+        for tool in tools {
+            check_tool_name(&tool.name)?;
+        }
+        check_json("the client tools", &as_json("the client tools", tools)?)?;
+    }
+    duration("the client tool timeout", input.client_tool_timeout)
+}
+
+pub(crate) fn start(start: &RunStartWrite) -> Result<()> {
+    lease(&start.lease_owner, start.lease_duration)?;
+    events(&start.run_started)
+}
+
+pub(crate) fn preparation(preparation: &RunPreparation) -> Result<()> {
+    check_model_name(&preparation.model)?;
+    check_json(
+        "an agent snapshot",
+        &as_json("an agent snapshot", &preparation.agent_snapshot)?,
+    )?;
+    messages(&preparation.hidden_messages)
+}
+
+pub(crate) fn model_call_start(call: &ModelCallStart) -> Result<()> {
+    check_provider_name(&call.provider)?;
+    check_model_name(&call.model)
+}
+
+pub(crate) fn model_call_finish(finish: Option<&ModelCallFinish>) -> Result<()> {
+    match finish.and_then(|finish| finish.detail.as_ref()) {
+        Some(detail) => check_json("a model call's detail", detail),
+        None => Ok(()),
+    }
+}
+
+fn new_call(call: &NewToolCall) -> Result<()> {
+    call.tool_call_id.validate()?;
+    check_stored_tool_name(&call.name)?;
+    check_payload_text("a tool call's arguments", &call.arguments)
+}
+
+pub(crate) fn step(step: &StepWrite) -> Result<()> {
+    messages(&step.messages)?;
+    step.tool_calls.iter().try_for_each(new_call)?;
+    events(&step.events)?;
+    model_call_finish(step.model_call.as_ref())
+}
+
+pub(crate) fn starts(starts: &[ToolCallStart]) -> Result<()> {
+    for start in starts {
+        start.tool_call_id.validate()?;
+        if let Some(account) = &start.account {
+            check_account(account)?;
+        }
+    }
+    Ok(())
+}
+
+fn update(update: &ToolCallUpdate) -> Result<()> {
+    update.tool_call_id.validate()?;
+    if let Some(account) = &update.account {
+        check_account(account)?;
+    }
+    if let Some(error) = &update.error {
+        check_error_text(error)?;
+    }
+    match &update.result {
+        Some(result) => message(result),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn updates(updates: &[ToolCallUpdate]) -> Result<()> {
+    updates.iter().try_for_each(update)
+}
+
+fn question(question: &NewQuestion) -> Result<()> {
+    question.question_id.validate()?;
+    if let Some(call) = &question.tool_call_id {
+        call.validate()?;
+    }
+    if let Some(expires_in) = question.expires_in {
+        duration("a question's expiry", expires_in)?;
+    }
+    check_json("a question", &as_json("a question", &question.body)?)
+}
+
+pub(crate) fn post(post: &PostQuestion) -> Result<()> {
+    question(&post.question)?;
+    message(&post.card)?;
+    if let Some(result) = &post.result {
+        update(result)?;
+    }
+    events(&post.events)
+}
+
+pub(crate) fn batches(batches: &[EventBatch]) -> Result<()> {
+    for batch in batches {
+        run(&batch.run)?;
+        events(&batch.events)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn compaction(compaction: &NewCompaction) -> Result<()> {
+    compaction.agent.validate()?;
+    check_payload_text("a summary", &compaction.summary)?;
+    check_json("a summary's detail", &compaction.detail)?;
+    model_call_finish(compaction.model_call.as_ref())
+}
+
+pub(crate) fn finish(finish: &RunFinish) -> Result<()> {
+    if let Some(error) = &finish.error {
+        check_error_text(error.message())?;
+    }
+    events(&finish.events)?;
+    messages(&finish.messages)?;
+    updates(&finish.tool_call_updates)?;
+    finish.questions.iter().try_for_each(question)?;
+    if let Some((request, response)) = &finish.summary {
+        check_payload_text("a run summary's request", request)?;
+        check_payload_text("a run summary's response", response)?;
+    }
+    model_call_finish(finish.model_call.as_ref())?;
+    if let Some(state) = &finish.state {
+        check_json("a thread's state", state)?;
+    }
+    for (id, content) in &finish.activities {
+        id.validate()?;
+        check_json("an activity", &Value::Object(content.clone()))?;
+    }
+    finish
+        .observers
+        .iter()
+        .try_for_each(|name| observer(name))?;
+    duration("the observer hold", finish.observer_hold)?;
+    duration("the client tool timeout", finish.client_tool_timeout)
+}
+
+pub(crate) fn observer(name: &str) -> Result<()> {
+    check_observer_name(name)
+}
+
+pub(crate) fn observer_failure(name: &str, error: &str, retry_in: Option<Duration>) -> Result<()> {
+    observer(name)?;
+    check_error_text(error)?;
+    match retry_in {
+        Some(retry_in) => duration("an observer's retry", retry_in),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn lookup(lookup: &GrantLookup) -> Result<()> {
+    lookup.agent.validate()?;
+    lookup.thread_id.validate()?;
+    if let Some(author) = &lookup.requested_by {
+        author.validate()?;
+    }
+    if let Some(account) = &lookup.account {
+        check_account(account)?;
+    }
+    stonetread_core::limits::check_grant_key(&lookup.key)
+}
+
+/// A3: what each kind of question takes. An approval or a retry takes `Approve` or `Reject`; an
+/// input (a gate's input, a blocking `ask_user`) takes `Reply` or `Reject`. Anything else is
+/// `INVALID_ARGUMENT`, before anything is stored.
+pub(crate) fn answer_fits(kind: QuestionKind, answer: &Answer) -> Result<()> {
+    // A client tool question takes a result, not an answer (A8, checked before this).
+    let fits = !matches!(
+        (kind, &answer.kind),
+        (
+            QuestionKind::Approval | QuestionKind::Retry,
+            AnswerKind::Reply(_)
+        ) | (QuestionKind::Input, AnswerKind::Approve)
+    );
+    if fits {
+        Ok(())
+    } else {
+        let given = match &answer.kind {
+            AnswerKind::Approve => "an approval",
+            AnswerKind::Reject { .. } => "a refusal",
+            AnswerKind::Reply(_) => "a reply",
+        };
+        Err(Error::invalid_argument(format!(
+            "question `{}` is {} question and takes no {given}",
+            answer.question_id,
+            match kind {
+                QuestionKind::Approval => "an approval",
+                QuestionKind::Retry => "a retry",
+                QuestionKind::Input => "an input",
+                QuestionKind::ClientTool => "a client tool",
+            }
+        )))
+    }
+}

@@ -1,6 +1,12 @@
 -- StoneTread storage schema, draft 6 (2026-11-15). MySQL 8.4 or later (developed on 9.7),
 -- InnoDB, utf8mb4.
 --
+-- Character sets. Nothing takes the database's default: every table says `utf8mb4` with
+-- `utf8mb4_0900_bin`, and every text column says its own. Text that is compared (an account,
+-- a lease owner, a model) is `utf8mb4_0900_bin`, which is NO PAD: compared byte for byte,
+-- `'acme '` is not `'acme'`. Keys and ids are `ascii` with `ascii_bin`, which pads; the store
+-- refuses an id with a space (`INVALID_ID`) before any statement, so padding never decides.
+--
 -- Draft 4 applied the decisions agreed on 2026-11-15 (docs/design/decisions.md, E to M): the
 -- names from the naming review (docs/design/naming.md), questions that do not wait and input
 -- read between steps (docs/design/mid-run-input.md), and a run that starts after another.
@@ -33,11 +39,11 @@
 --     st_events. A `*_seq` column that points at another row, or bounds a range, is a message
 --     sequence number unless `event` is in its name. A name that starts with `last_`
 --     includes that number.
---   * Every transaction that writes for a run starts by raising `st_runs.write_seq`, on the
---     condition that `attempt` and `write_seq` still have the values the writer expects. If
---     no row changes, the writer has lost the run or has already written this batch, and
---     stops.
---   * Locks are taken in the order run row, then thread row.
+--   * Every transaction that writes for a run starts, once it holds the thread row, by
+--     raising `st_runs.write_seq`, on the condition that `attempt` and `write_seq` still have
+--     the values the writer expects. If no row changes, the writer has lost the run or has
+--     already written this batch, and stops.
+--   * Locks are taken in the order thread row, then run rows.
 --   * Time is UTC_TIMESTAMP(6), in column defaults and in every statement. NOW() and
 --     CURRENT_TIMESTAMP follow the session's time zone and are not used.
 --
@@ -85,7 +91,7 @@ CREATE TABLE st_threads (
   UNIQUE KEY uq_threads_key (thread_key),
   -- Threads with events old enough to prune.
   KEY ix_threads_oldest_event (oldest_event_at)
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- One agent working on one request in one thread. `run_key` is the AG-UI runId.
 CREATE TABLE st_runs (
@@ -116,7 +122,7 @@ CREATE TABLE st_runs (
   -- carries another on inherits it. Tools act for the person who asked for the run that
   -- made the call.
   requested_by        VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
-  model               VARCHAR(128) NULL,
+  model               VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
   -- What was asked for, kept so that any process can start the run or carry it on: the
   -- tools the client offers and settings given for this run alone.
   request             JSON NOT NULL,
@@ -141,15 +147,22 @@ CREATE TABLE st_runs (
   last_event_seq      BIGINT UNSIGNED NULL,
   -- Totals when the run finished: steps and tokens.
   token_usage         JSON NULL,
-  error_code          VARCHAR(64) NULL,
-  error_message       TEXT NULL,
+  error_code          VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+  error_message       TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
   -- Who is running it. The process named in `lease_owner` holds the run until
   -- `lease_until` and keeps moving that forward. Once it has passed, any process may take
   -- the run, and taking it raises `attempt`. Past a limit the run is failed instead of
   -- taken.
-  lease_owner         VARCHAR(128) NULL,
+  lease_owner         VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
   attempt             INT UNSIGNED NOT NULL DEFAULT 0,
   lease_until         DATETIME(6) NULL,
+  -- The takeovers that followed a failure (a lease that lapsed, or one let go after a
+  -- failure); the limit is on this, not on `attempt`, so a run handed along by deploys does
+  -- not fail. Reset when the run starts.
+  failed_attempts     INT UNSIGNED NOT NULL DEFAULT 0,
+  -- The owner let go on purpose (a shutdown, a hand-back): the takeover that follows does
+  -- not count in `failed_attempts`. Cleared by that takeover and by a start.
+  lease_handed_over   TINYINT(1) NOT NULL DEFAULT 0,
   -- Raised by every transaction that writes for the run (see the rules at the top). With
   -- `attempt` it is what a writer has to match; it is not a statistic.
   write_seq           INT UNSIGNED NOT NULL DEFAULT 0,
@@ -176,8 +189,13 @@ CREATE TABLE st_runs (
   UNIQUE KEY uq_runs_one_queued (queued_thread_id, agent_key, requested_by),
   -- An agent's runs in given threads: the run summaries an application hands to a later run.
   KEY ix_runs_agent (agent_key, thread_id, id),
-  -- Runs that wait, oldest first, and runs whose lease has passed.
+  -- Runs that wait, oldest first (a queued run has no lease), and runs whose lease has passed.
   KEY ix_runs_status (status, lease_until, id),
+  -- An agent's run summaries, newest first, without reading its whole history.
+  KEY ix_runs_summaries (agent_key, status, finished_at, id),
+  -- A thread's runs in the order they were made, read without a sort (a run row carries its
+  -- request and agent snapshot, too large for a sort buffer).
+  KEY ix_runs_thread (thread_id, id),
   KEY ix_runs_continues (continues_run_id),
   KEY ix_runs_starts_after (starts_after_run_id),
   KEY ix_runs_merged_into (merged_into_run_id),
@@ -185,7 +203,7 @@ CREATE TABLE st_runs (
   CONSTRAINT fk_runs_continues FOREIGN KEY (continues_run_id) REFERENCES st_runs (id) ON DELETE SET NULL,
   CONSTRAINT fk_runs_starts_after FOREIGN KEY (starts_after_run_id) REFERENCES st_runs (id) ON DELETE SET NULL,
   CONSTRAINT fk_runs_merged_into FOREIGN KEY (merged_into_run_id) REFERENCES st_runs (id) ON DELETE SET NULL
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- The transcript. A row is one message, and a row is never rewritten, except an activity's
 -- content when a run finishes. Text that is still streaming exists only as events until
@@ -211,8 +229,8 @@ CREATE TABLE st_messages (
   -- The one agent that reads it, by its key; '' is every agent in the thread.
   for_agent_key VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
   -- The message itself: the speaker's name, text or content parts, the ids of the tool
-  -- calls it made, the call a tool message answers, an activity's type and content, the
-  -- subagent, metadata (with the question it answers, if it is an answer), and whether it
+  -- calls it made, the call a tool message answers, an activity's type and content,
+  -- metadata (with the question it answers, if it is an answer), and whether it
   -- is incomplete.
   body          JSON NOT NULL,
   created_at    DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
@@ -221,7 +239,7 @@ CREATE TABLE st_messages (
   KEY ix_messages_run (run_id),
   CONSTRAINT fk_messages_thread FOREIGN KEY (thread_id) REFERENCES st_threads (id) ON DELETE CASCADE,
   CONSTRAINT fk_messages_run FOREIGN KEY (run_id) REFERENCES st_runs (id) ON DELETE SET NULL
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- The tool calls an assistant message made, in order. A call's state changes on its own,
 -- so it is a row here and not part of the message's body.
@@ -235,10 +253,10 @@ CREATE TABLE st_tool_calls (
   tool_call_key VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   -- The run that made the call. The tool acts for the person who asked for that run.
   run_id        BIGINT UNSIGNED NOT NULL,
-  name          VARCHAR(128) NOT NULL,
+  name          VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
   -- Exactly what the model produced. Usually JSON, but a model can get it wrong, and it
   -- has to go back to the model unchanged.
-  arguments     MEDIUMTEXT NOT NULL,
+  arguments     MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
   -- Where it runs: in the server process, in the client (a browser tool), or on a
   -- toolset's server (an MCP tool; its name is `toolset__tool`).
   runs_on       ENUM('server', 'client', 'toolset') NOT NULL DEFAULT 'server',
@@ -246,7 +264,7 @@ CREATE TABLE st_tool_calls (
   -- the call is gated, shown in the question, and compared with the toolset's label just
   -- before an approved call runs: if they differ, the call is not sent. Compared byte for
   -- byte.
-  account       VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+  account       VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
   -- 'awaiting_approval' and 'awaiting_client' have a pending row in st_questions.
   -- 'approved': the answer came and the call has not run yet; the agent's next run starts
   -- with it. 'rejected': a person said no. 'denied': a gate refused, either when the call
@@ -273,7 +291,7 @@ CREATE TABLE st_tool_calls (
   grant_id      BIGINT UNSIGNED NULL,
   -- The tool message that holds the result (st_messages.seq).
   result_seq    BIGINT UNSIGNED NULL,
-  error         TEXT NULL,
+  error         TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
   created_at    DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
   started_at    DATETIME(6) NULL,
   finished_at   DATETIME(6) NULL,
@@ -285,7 +303,7 @@ CREATE TABLE st_tool_calls (
   CONSTRAINT fk_tool_calls_message FOREIGN KEY (thread_id, message_seq)
     REFERENCES st_messages (thread_id, seq) ON DELETE CASCADE,
   CONSTRAINT fk_tool_calls_run FOREIGN KEY (run_id) REFERENCES st_runs (id) ON DELETE CASCADE
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- Something asked of the outside: a person's approval, a person's answer, or the result of
 -- a tool the client runs. Only some of these are AG-UI interrupts (see `kind`), so the
@@ -346,6 +364,9 @@ CREATE TABLE st_questions (
   -- What is pending in a thread, and for which agent.
   KEY ix_questions_pending (thread_id, status, agent_key),
   KEY ix_questions_run (run_id),
+  -- A thread's questions in the order they were made, read without a sort (a body can be
+  -- large).
+  KEY ix_questions_thread (thread_id, id),
   -- The questions of one tool call.
   KEY ix_questions_tool_call (thread_id, tool_call_key),
   -- Pending rows past their expiry.
@@ -355,7 +376,7 @@ CREATE TABLE st_questions (
   CONSTRAINT fk_questions_thread FOREIGN KEY (thread_id) REFERENCES st_threads (id) ON DELETE CASCADE,
   CONSTRAINT fk_questions_run FOREIGN KEY (run_id) REFERENCES st_runs (id) ON DELETE CASCADE,
   CONSTRAINT fk_questions_read_by FOREIGN KEY (read_by_run_id) REFERENCES st_runs (id) ON DELETE SET NULL
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- A remembered approval: a person answered "keep allowing this", in this thread or
 -- everywhere, so a later call that matches is not asked again. A gate that asks offers
@@ -380,7 +401,7 @@ CREATE TABLE st_grants (
   -- a key with an argument in it ("github.push:acme/site") covers less.
   grant_key     VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   -- The account the call uses (st_tool_calls.account); '' for a call without one.
-  account       VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+  account       VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '',
   -- Whose requests it covers: the person who asked for the run that asked. When the asking
   -- code offered "anyone who asks", `any_requester` is 1 and this is ''. The two never
   -- disagree (ck_grants_requester), so '' here always means "anyone" and never "nobody": a
@@ -415,7 +436,7 @@ CREATE TABLE st_grants (
   CONSTRAINT fk_grants_question FOREIGN KEY (question_id) REFERENCES st_questions (id) ON DELETE SET NULL,
   CONSTRAINT ck_grants_requester CHECK ((any_requester = 1 AND requested_by = '')
                                         OR (any_requester = 0 AND requested_by <> ''))
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- What was sent, as AG-UI events, in the order every client received it. A row is one
 -- event. An event is stored before it is sent, so every process sends the same events
@@ -440,7 +461,7 @@ CREATE TABLE st_events (
   created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
   PRIMARY KEY (thread_id, seq),
   CONSTRAINT fk_events_thread FOREIGN KEY (thread_id) REFERENCES st_threads (id) ON DELETE CASCADE
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- A summary that stands in for the start of a thread, up to and including `through_seq`,
 -- when one agent's model reads it. It is made from the thread as that agent's model reads
@@ -450,7 +471,7 @@ CREATE TABLE st_compactions (
   thread_id   BIGINT UNSIGNED NOT NULL,
   agent_key   VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   through_seq BIGINT UNSIGNED NOT NULL,
-  summary     MEDIUMTEXT NOT NULL,
+  summary     MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
   -- How it was made: strategy, model, tokens before and after.
   detail      JSON NULL,
   run_id      BIGINT UNSIGNED NULL,
@@ -459,7 +480,7 @@ CREATE TABLE st_compactions (
   UNIQUE KEY uq_compactions_through (thread_id, agent_key, through_seq),
   CONSTRAINT fk_compactions_thread FOREIGN KEY (thread_id) REFERENCES st_threads (id) ON DELETE CASCADE,
   CONSTRAINT fk_compactions_run FOREIGN KEY (run_id) REFERENCES st_runs (id) ON DELETE SET NULL
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- One request to a model. The row is written when the request starts, so a response that
 -- is cut off still leaves a record; its usage is then an estimate.
@@ -473,8 +494,8 @@ CREATE TABLE st_model_calls (
   -- For a step: the thread messages the request was built from, up to this seq. It is the
   -- run's `input_through_seq` at that moment, kept because that one moves.
   input_through_seq BIGINT UNSIGNED NULL,
-  provider          VARCHAR(64) NOT NULL,
-  model             VARCHAR(128) NOT NULL,
+  provider          VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+  model             VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
   -- The two numbers that are summed in reports. Everything the provider reported is in
   -- `token_usage`.
   input_tokens      INT UNSIGNED NOT NULL DEFAULT 0,
@@ -487,10 +508,10 @@ CREATE TABLE st_model_calls (
   created_at        DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
   finished_at       DATETIME(6) NULL,
   PRIMARY KEY (id),
-  KEY ix_model_calls_run (run_id, step),
+  KEY ix_model_calls_run (run_id, id),
   KEY ix_model_calls_model (model, created_at),
   CONSTRAINT fk_model_calls_run FOREIGN KEY (run_id) REFERENCES st_runs (id) ON DELETE CASCADE
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 -- Finished runs that an application's observer has not been told about yet: one row for
 -- each run and observer. This is an outbox, not a list of who observes what. The rows are
@@ -505,11 +526,11 @@ CREATE TABLE st_observer_outbox (
   -- the next one.
   next_attempt_at DATETIME(6) NOT NULL,
   attempt         INT UNSIGNED NOT NULL DEFAULT 0,
-  last_error      TEXT NULL,
+  last_error      TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
   -- Set when the tries ran out. The row stays for someone to look at.
   abandoned_at    DATETIME(6) NULL,
   created_at      DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
   PRIMARY KEY (run_id, observer),
   KEY ix_observer_outbox_due (abandoned_at, next_attempt_at),
   CONSTRAINT fk_observer_outbox_run FOREIGN KEY (run_id) REFERENCES st_runs (id) ON DELETE CASCADE
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;

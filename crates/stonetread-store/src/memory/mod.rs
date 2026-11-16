@@ -1,0 +1,610 @@
+//! `MemoryStore`: the store in the process's memory.
+//!
+//! It keeps the contract of [`Store`] as a store on `migrations/0001_init.sql` would, refusing
+//! what that schema's unique keys and checks refuse. One lock guards the whole state and every
+//! method holds it from start to end, so every method is atomic. A method that can fail
+//! half-way works on a copy of the one thread it touches (see `state`) and keeps the copy only
+//! when it succeeds. There are no background tasks.
+
+mod grants;
+mod input;
+mod own;
+mod reads;
+mod request;
+mod rules;
+mod state;
+mod stop;
+mod sweeps;
+mod writes;
+
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
+use stonetread_core::{
+    AgentKey, Author, CancelOutcome, CancelTarget, ClockOffset, CompactionRecord, EventBatch,
+    EventDraft, EventPlan, EventRange, ExpiredQuestion, Fence, Fenced, Grant, GrantId, GrantLookup,
+    GrantQuery, InputOutcome, LeaseState, MessageQuery, ModelCallFinish, ModelCallRecord,
+    ModelCallStart, NewCompaction, NewGrant, NewRun, ObserverRow, PostQuestion, PostedQuestion,
+    Prepared, PruneOutcome, QuestionId, QuestionQuery, QuestionRecord, Release, RunFinish,
+    RunFinished, RunPreparation, RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite,
+    RunSummary, RunSummaryQuery, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store,
+    StoreFuture, StoredConversation, StoredEvent, StoredMessage, ThreadActivity, ThreadHead,
+    ThreadId, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart,
+    ToolCallStarted, ToolCallUpdate,
+};
+
+use self::state::World;
+
+/// The store in memory, for tests and small demos. A clone is a second handle on the same
+/// state, as a second process is on one database.
+#[derive(Clone, Default)]
+pub struct MemoryStore {
+    state: Arc<Mutex<World>>,
+    clock: ClockOffset,
+}
+
+impl fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryStore")
+            .field("clock", &self.clock)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MemoryStore {
+    /// An empty store on the system's clock.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An empty store whose clock is the system's UTC time plus `clock` (T2). Give the same
+    /// offset to every handle that should share time.
+    #[must_use]
+    pub fn with_clock(clock: ClockOffset) -> Self {
+        Self {
+            state: Arc::default(),
+            clock,
+        }
+    }
+
+    /// The store's clock, to the microsecond as the schema keeps time (T1, T2).
+    fn clock_now(&self) -> DateTime<Utc> {
+        Utc::now()
+            .checked_add_signed(TimeDelta::microseconds(self.clock.micros()))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .trunc_subsecs(6)
+    }
+
+    /// Runs `f` under the lock, at the store's time read under it, so times follow the order
+    /// in which methods take effect.
+    fn with<T>(&self, f: impl FnOnce(&mut World, DateTime<Utc>) -> T) -> T {
+        let mut world = self.world();
+        let now = self.clock_now();
+        f(&mut world, now)
+    }
+
+    fn world(&self) -> MutexGuard<'_, World> {
+        // A method changes the state only after everything it does has succeeded (it works on
+        // a copy, or makes changes that cannot fail), so a panic inside one leaves the state
+        // whole and the lock can be taken again.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Store for MemoryStore {
+    fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
+        Box::pin(async move { Ok(self.clock_now()) })
+    }
+
+    fn request_run<'a>(
+        &'a self,
+        request: NewRun,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, RunRequested> {
+        Box::pin(async move {
+            crate::checks::new_run(&request)?;
+            self.with(|world, now| request::request_run(world, now, request, plan))
+        })
+    }
+
+    fn record_input<'a>(
+        &'a self,
+        input: ThreadInput,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, InputOutcome> {
+        Box::pin(async move {
+            crate::checks::input(&input)?;
+            self.with(|world, now| input::record_input(world, now, input, plan))
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        target: CancelTarget,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
+        Box::pin(async move {
+            crate::checks::target(&target, client_tool_timeout)?;
+            self.with(|world, now| stop::cancel(world, now, &target, client_tool_timeout, plan))
+        })
+    }
+
+    fn cancel_requests<'a>(&'a self, runs: &'a [RunRef]) -> StoreFuture<'a, Vec<RunRef>> {
+        Box::pin(async move {
+            crate::checks::runs(runs)?;
+            Ok(self.with(|world, _| reads::cancel_requests(world, runs)))
+        })
+    }
+
+    fn expire_question<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        question_id: &'a QuestionId,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<ExpiredQuestion>> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            question_id.validate()?;
+            crate::checks::duration("the client tool timeout", client_tool_timeout)?;
+            self.with(|world, now| {
+                stop::expire_question(
+                    world,
+                    now,
+                    thread_id,
+                    question_id,
+                    client_tool_timeout,
+                    plan,
+                )
+            })
+        })
+    }
+
+    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
+        Box::pin(
+            async move { self.with(|world, now| sweeps::queue_continuations(world, now, limit)) },
+        )
+    }
+
+    fn start_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        start: RunStartWrite,
+    ) -> StoreFuture<'a, StartOutcome> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::start(&start)?;
+            self.with(|world, now| own::start_run(world, now, run, start))
+        })
+    }
+
+    fn take_over<'a>(
+        &'a self,
+        run: &'a RunRef,
+        lease_owner: &'a str,
+        lease_duration: Duration,
+    ) -> StoreFuture<'a, Option<RunRecord>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::lease(lease_owner, lease_duration)?;
+            self.with(|world, now| own::take_over(world, now, run, lease_owner, lease_duration))
+        })
+    }
+
+    fn renew_leases<'a>(
+        &'a self,
+        lease_owner: &'a str,
+        runs: &'a [(RunRef, u32)],
+        lease_duration: Duration,
+    ) -> StoreFuture<'a, Vec<LeaseState>> {
+        Box::pin(async move {
+            crate::checks::renewals(lease_owner, runs, lease_duration)?;
+            Ok(self.with(|world, now| {
+                own::renew_leases(world, now, lease_owner, runs, lease_duration)
+            }))
+        })
+    }
+
+    fn release_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        lease_owner: &'a str,
+        attempt: u32,
+        how: Release,
+    ) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            stonetread_core::limits::check_lease_owner(lease_owner)?;
+            self.with(|world, now| own::release_run(world, now, run, lease_owner, attempt, how));
+            Ok(())
+        })
+    }
+
+    fn prepare_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        preparation: RunPreparation,
+    ) -> StoreFuture<'a, Fenced<Prepared>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::preparation(&preparation)?;
+            self.with(|world, now| writes::prepare_run(world, now, run, fence, preparation))
+        })
+    }
+
+    fn begin_step<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        step: StepStart,
+    ) -> StoreFuture<'a, Fenced<StepInput>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::model_call_start(&step.model_call)?;
+            self.with(|world, now| writes::begin_step(world, now, run, fence, &step))
+        })
+    }
+
+    fn write_step<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        step: StepWrite,
+    ) -> StoreFuture<'a, Fenced<StepWritten>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::step(&step)?;
+            self.with(|world, now| writes::write_step(world, now, run, fence, step))
+        })
+    }
+
+    fn start_tool_calls<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        calls: Vec<ToolCallStart>,
+    ) -> StoreFuture<'a, Fenced<Vec<ToolCallStarted>>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::starts(&calls)?;
+            self.with(|world, now| writes::start_tool_calls(world, now, run, fence, calls))
+        })
+    }
+
+    fn update_tool_calls<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        updates: Vec<ToolCallUpdate>,
+        events: Vec<EventDraft>,
+    ) -> StoreFuture<'a, Fenced<Vec<bool>>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::updates(&updates)?;
+            crate::checks::events(&events)?;
+            self.with(|world, now| {
+                writes::update_tool_calls(world, now, run, fence, updates, events)
+            })
+        })
+    }
+
+    fn post_question<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        post: PostQuestion,
+    ) -> StoreFuture<'a, Fenced<PostedQuestion>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::post(&post)?;
+            self.with(|world, now| writes::post_question(world, now, run, fence, post))
+        })
+    }
+
+    fn flush_events(&self, batches: Vec<EventBatch>) -> StoreFuture<'_, Vec<Fenced<EventRange>>> {
+        Box::pin(async move {
+            crate::checks::batches(&batches)?;
+            self.with(|world, now| writes::flush_events(world, now, batches))
+        })
+    }
+
+    fn save_compaction<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        compaction: NewCompaction,
+    ) -> StoreFuture<'a, Fenced<()>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::compaction(&compaction)?;
+            self.with(|world, now| writes::save_compaction(world, now, run, fence, compaction))
+        })
+    }
+
+    fn start_model_call<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        call: ModelCallStart,
+    ) -> StoreFuture<'a, Fenced<u64>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::model_call_start(&call)?;
+            self.with(|world, now| writes::start_model_call(world, now, run, fence, &call))
+        })
+    }
+
+    fn finish_model_call<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        finish: ModelCallFinish,
+    ) -> StoreFuture<'a, Fenced<()>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::model_call_finish(Some(&finish))?;
+            self.with(|world, now| writes::finish_model_call_of(world, now, run, fence, finish))
+        })
+    }
+
+    fn finish_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        finish: RunFinish,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Fenced<RunFinished>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::finish(&finish)?;
+            self.with(|world, now| writes::finish_run(world, now, run, fence, finish, plan))
+        })
+    }
+
+    fn startable_runs(&self, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
+        Box::pin(async move { Ok(self.with(|world, _| sweeps::startable_runs(world, limit))) })
+    }
+
+    fn expired_leases(&self, grace: Duration, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
+        Box::pin(async move {
+            crate::checks::duration("the grace", grace)?;
+            Ok(self.with(|world, now| sweeps::expired_leases(world, now, grace, limit)))
+        })
+    }
+
+    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ThreadId, QuestionId)>> {
+        Box::pin(
+            async move { Ok(self.with(|world, now| sweeps::expired_questions(world, now, limit))) },
+        )
+    }
+
+    fn threads_to_prune(&self, older_than: Duration, limit: u32) -> StoreFuture<'_, Vec<ThreadId>> {
+        Box::pin(async move {
+            crate::checks::duration("the age of an event to prune", older_than)?;
+            Ok(self.with(|world, now| sweeps::threads_to_prune(world, now, older_than, limit)))
+        })
+    }
+
+    fn prune_events<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        older_than: Duration,
+        max_rows: u32,
+    ) -> StoreFuture<'a, PruneOutcome> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            crate::checks::duration("the age of an event to prune", older_than)?;
+            Ok(self.with(|world, now| {
+                sweeps::prune_events(world, now, thread_id, older_than, max_rows)
+            }))
+        })
+    }
+
+    fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
+        Box::pin(
+            async move { Ok(self.with(|world, now| sweeps::due_observers(world, now, limit))) },
+        )
+    }
+
+    fn claim_observer<'a>(
+        &'a self,
+        run: &'a RunRef,
+        observer: &'a str,
+        hold_for: Duration,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::observer(observer)?;
+            crate::checks::duration("an observer's hold", hold_for)?;
+            Ok(self.with(|world, now| sweeps::claim_observer(world, now, run, observer, hold_for)))
+        })
+    }
+
+    fn observer_delivered<'a>(&'a self, run: &'a RunRef, observer: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::observer(observer)?;
+            self.with(|world, _| sweeps::observer_delivered(world, run, observer));
+            Ok(())
+        })
+    }
+
+    fn observer_failed<'a>(
+        &'a self,
+        run: &'a RunRef,
+        observer: &'a str,
+        error: &'a str,
+        retry_in: Option<Duration>,
+    ) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::observer_failure(observer, error, retry_in)?;
+            self.with(|world, now| {
+                sweeps::observer_failed(world, now, run, observer, error, retry_in);
+            });
+            Ok(())
+        })
+    }
+
+    fn undelivered_observers(&self) -> StoreFuture<'_, u64> {
+        Box::pin(async move { Ok(self.with(|world, _| sweeps::undelivered_observers(world))) })
+    }
+
+    fn find_grant<'a>(&'a self, lookup: &'a GrantLookup) -> StoreFuture<'a, Option<Grant>> {
+        Box::pin(async move {
+            crate::checks::lookup(lookup)?;
+            Ok(self.with(|world, now| grants::find_grant(world, now, lookup)))
+        })
+    }
+
+    fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
+        Box::pin(async move { Ok(self.with(|world, _| grants::grants(world, query))) })
+    }
+
+    fn put_grant(&self, grant: NewGrant) -> StoreFuture<'_, Grant> {
+        Box::pin(async move { self.with(|world, now| grants::put_grant(world, now, &grant)) })
+    }
+
+    fn revoke_grant<'a>(&'a self, grant_id: GrantId, by: &'a Author) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            by.validate()?;
+            Ok(self.with(|world, now| grants::revoke_grant(world, now, grant_id, by)))
+        })
+    }
+
+    fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            Ok(self.with(|world, _| reads::thread(world, thread_id)))
+        })
+    }
+
+    fn conversation<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, StoredConversation> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            self.with(|world, _| reads::conversation(world, thread_id))
+        })
+    }
+
+    fn thread_heads<'a>(&'a self, thread_ids: &'a [ThreadId]) -> StoreFuture<'a, Vec<ThreadHead>> {
+        Box::pin(async move {
+            crate::checks::threads(thread_ids)?;
+            Ok(self.with(|world, _| reads::thread_heads(world, thread_ids)))
+        })
+    }
+
+    fn thread_activity<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ThreadActivity> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            Ok(self.with(|world, _| sweeps::thread_activity(world, thread_id)))
+        })
+    }
+
+    fn archive_thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            self.with(|world, now| stop::archive_thread(world, now, thread_id))
+        })
+    }
+
+    fn delete_thread<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            self.with(|world, now| stop::delete_thread(world, now, thread_id, plan))
+        })
+    }
+
+    fn purge_thread<'a>(&'a self, thread_id: &'a ThreadId, max_rows: u32) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            self.with(|world, _| stop::purge_thread(world, thread_id, max_rows))
+        })
+    }
+
+    fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            Ok(self.with(|world, _| reads::run(world, run)))
+        })
+    }
+
+    fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
+        Box::pin(async move {
+            query.thread_id.validate()?;
+            Ok(self.with(|world, _| reads::runs(world, query)))
+        })
+    }
+
+    fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
+        Box::pin(async move {
+            query.thread_id.validate()?;
+            Ok(self.with(|world, _| reads::messages(world, query)))
+        })
+    }
+
+    fn tool_calls<'a>(&'a self, query: &'a ToolCallQuery) -> StoreFuture<'a, Vec<ToolCallRecord>> {
+        Box::pin(async move {
+            crate::checks::calls_query(query)?;
+            Ok(self.with(|world, _| reads::tool_calls(world, query)))
+        })
+    }
+
+    fn questions<'a>(&'a self, query: &'a QuestionQuery) -> StoreFuture<'a, Vec<QuestionRecord>> {
+        Box::pin(async move {
+            crate::checks::questions_query(query)?;
+            Ok(self.with(|world, _| reads::questions(world, query)))
+        })
+    }
+
+    fn latest_compaction<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        agent: &'a AgentKey,
+    ) -> StoreFuture<'a, Option<CompactionRecord>> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            agent.validate()?;
+            Ok(self.with(|world, _| reads::latest_compaction(world, thread_id, agent)))
+        })
+    }
+
+    fn model_calls<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Vec<ModelCallRecord>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            Ok(self.with(|world, _| reads::model_calls(world, run)))
+        })
+    }
+
+    fn events<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        after_seq: u64,
+        through_seq: Option<u64>,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<StoredEvent>> {
+        Box::pin(async move {
+            thread_id.validate()?;
+            Ok(
+                self.with(|world, _| {
+                    reads::events(world, thread_id, after_seq, through_seq, limit)
+                }),
+            )
+        })
+    }
+
+    fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>> {
+        Box::pin(async move {
+            crate::checks::summaries(query)?;
+            Ok(self.with(|world, _| reads::run_summaries(world, query)))
+        })
+    }
+}

@@ -100,7 +100,7 @@ SELECT '8a finish was fenced and stored (want 1, succeeded, 2 observers)' AS chk
 -- 9. Starting the next waiting run: status, lease and RUN_STARTED together.
 SET @r3 = (SELECT id FROM st_runs WHERE thread_id = @t1 AND run_key = 'r-3');
 START TRANSACTION;
-UPDATE st_runs SET status = 'running', lease_owner = 'pod-2', attempt = attempt + 1, write_seq = write_seq + 1,
+UPDATE st_runs SET status = 'running', lease_owner = 'pod-2', attempt = attempt + 1,
        lease_until = UTC_TIMESTAMP(6) + INTERVAL 15 SECOND, started_at = UTC_TIMESTAMP(6)
  WHERE id = @r3 AND status = 'queued'
    AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.thread_id = @t1 AND q.status = 'pending' AND q.blocking = 1 AND q.agent_key = 'instance:bb');
@@ -139,7 +139,7 @@ UPDATE st_threads SET last_message_seq = LAST_INSERT_ID(last_message_seq + 1) WH
 SET @a = LAST_INSERT_ID();
 INSERT INTO st_messages (thread_id, seq, message_key, role, author, body)
 VALUES (@t2, @a, 'u-9', 'user', 'user:1', '{"content":"스테이징부터","metadata":{"stonetread":{"questionId":"tc-9:q1"}}}');
-UPDATE st_questions SET status = 'answered', answer = '"스테이징부터"', answered_by = 'user:1', answered_at = UTC_TIMESTAMP(6), answer_message_seq = @a
+UPDATE st_questions SET status = 'answered', answer = '{"kind":{"reply":"스테이징부터"}}', answered_by = 'user:1', answered_at = UTC_TIMESTAMP(6), answer_message_seq = @a
  WHERE thread_id = @t2 AND question_key = 'tc-9:q1' AND status = 'pending';
 SELECT '12b answered (want 1)' AS chk, ROW_COUNT() AS rows_changed;
 SELECT '12c answers no run has read (want tc-9:q1)' AS chk, GROUP_CONCAT(question_key) AS unread
@@ -488,3 +488,30 @@ COMMIT;
 SELECT '28b three old events pruned, two kept, the marker moved (want 3, 2, 1)' AS chk, @upto AS pruned_through,
        (SELECT COUNT(*) FROM st_events WHERE thread_id = @t4) AS events_left,
        (SELECT oldest_event_at > UTC_TIMESTAMP(6) - INTERVAL 1 HOUR FROM st_threads WHERE id = @t4) AS marker_is_recent;
+
+-- 29. A takeover counts as a failed attempt unless the lease was handed over, and uses the
+--     mark up; a start clears both. The engine's limit is on failed_attempts, not attempt.
+INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request) VALUES
+  (@t5, 'h-1', 'instance:hh', 'user:kim', 'queued', '{}');
+SET @h1 = LAST_INSERT_ID();
+UPDATE st_runs SET status = 'running', lease_owner = 'pod-1', attempt = attempt + 1,
+       failed_attempts = 0, lease_handed_over = 0,
+       lease_until = UTC_TIMESTAMP(6) + INTERVAL 15 SECOND, started_at = UTC_TIMESTAMP(6)
+ WHERE id = @h1 AND status = 'queued';
+-- pod-1 hands the run over at shutdown; pod-2 takes it over at once.
+UPDATE st_runs SET lease_until = UTC_TIMESTAMP(6), lease_handed_over = 1
+ WHERE id = @h1 AND status = 'running' AND lease_owner = 'pod-1' AND attempt = 1;
+UPDATE st_runs SET attempt = attempt + 1,
+       failed_attempts = failed_attempts + 1 - lease_handed_over, lease_handed_over = 0,
+       lease_owner = 'pod-2', lease_until = UTC_TIMESTAMP(6) + INTERVAL 15 SECOND
+ WHERE id = @h1 AND status = 'running' AND lease_until <= UTC_TIMESTAMP(6);
+SELECT '29a a handed-over run taken over (want 2, 0, 0)' AS chk, attempt, failed_attempts, lease_handed_over
+  FROM st_runs WHERE id = @h1;
+-- pod-2's lease lapses; pod-3 takes the run over.
+UPDATE st_runs SET lease_until = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = @h1;
+UPDATE st_runs SET attempt = attempt + 1,
+       failed_attempts = failed_attempts + 1 - lease_handed_over, lease_handed_over = 0,
+       lease_owner = 'pod-3', lease_until = UTC_TIMESTAMP(6) + INTERVAL 15 SECOND
+ WHERE id = @h1 AND status = 'running' AND lease_until <= UTC_TIMESTAMP(6);
+SELECT '29b a lapsed lease taken over (want 3, 1, 0)' AS chk, attempt, failed_attempts, lease_handed_over
+  FROM st_runs WHERE id = @h1;

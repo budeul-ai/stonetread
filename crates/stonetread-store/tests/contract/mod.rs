@@ -1,0 +1,444 @@
+//! The contract suite: every statement of the `Store` trait (T1 to D1, `stonetread-core`'s
+//! `store.rs`) as tests written once against `dyn Store`, and the reads and sweeps that have no
+//! statement of their own (`reads`).
+//!
+//! A store runs the suite through a [`Harness`] and the [`contract_tests!`] macro:
+//!
+//! ```ignore
+//! #[macro_use]
+//! mod contract;
+//!
+//! async fn harness() -> Option<contract::Harness> { .. }
+//!
+//! contract_tests!(crate::harness);
+//! ```
+//!
+//! The constructor is async and makes a fresh, empty store for each test: for a database, one
+//! empty database per test, since thread ids are fixed strings (`t-1`), the sweeps and counts
+//! look across threads, and some tests compute ids that must not exist. Its cleanup belongs in
+//! [`Harness::cleaned_up_by`], whose `Drop` also runs when the test panics. Returning `None`
+//! skips the test (it should say why on stderr). Each test is named for its statement, and
+//! the doc comment of every test that covers one of `schema_checks.sql`'s 28 groups names the
+//! group.
+
+pub mod build;
+pub mod concurrent;
+pub mod fence;
+pub mod fenced;
+pub mod grants;
+pub mod input;
+pub mod isolation;
+pub mod limits;
+pub mod outbox_prune_delete;
+pub mod ownership;
+pub mod reads;
+pub mod requests;
+pub mod run_writes;
+pub mod stop;
+pub mod time_and_keys;
+
+use std::any::Any;
+use std::sync::Arc;
+use std::time::Duration;
+
+use stonetread_core::{ClockOffset, Store};
+
+/// One store to run the suite on, and its time.
+pub struct Harness {
+    /// The store, as the first process.
+    pub store: Arc<dyn Store>,
+    /// The offset every handle of this harness adds to its clock.
+    pub clock: ClockOffset,
+    /// A second handle on the same database: another process (brief 3.3, "A second
+    /// process"), sharing `clock`.
+    pub second: Arc<dyn Store>,
+    /// Kept until the harness is dropped, after the stores: a store's cleanup (a MySQL test
+    /// drops its database), which runs even when the test fails. Held only for its `Drop`.
+    #[allow(dead_code)]
+    cleanup: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl Harness {
+    /// A harness on `store`; `second` is another handle on the same database, sharing `clock`.
+    pub fn new(store: Arc<dyn Store>, clock: ClockOffset, second: Arc<dyn Store>) -> Self {
+        Self {
+            store,
+            clock,
+            second,
+            cleanup: None,
+        }
+    }
+
+    /// Keeps `cleanup` until the harness is dropped; its `Drop` cleans up after the test.
+    // The memory harness has nothing to clean up.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn cleaned_up_by(mut self, cleanup: impl Any + Send + Sync) -> Self {
+        self.cleanup = Some(Box::new(cleanup));
+        self
+    }
+
+    /// Lets time pass for every handle of this harness.
+    pub fn advance(&self, by: Duration) {
+        self.clock.advance(by);
+    }
+}
+
+/// Expands every test of the suite into a `#[tokio::test]` that runs it on the store the
+/// constructor makes. The constructor is a path from the crate root, such as
+/// `crate::harness`, to an `async fn() -> Option<Harness>`.
+macro_rules! contract_tests {
+    ($harness:path) => {
+        contract_tests! { @expand $harness;
+            time_and_keys: [
+                t1_now_is_utc,
+                t1_every_time_written_is_the_stores_clock,
+                t2_advancing_the_offset_moves_the_clock_of_every_handle,
+                t2_absolute_times_are_computed_from_the_durations_given,
+                k1_the_first_request_makes_the_thread,
+                k1_the_first_input_makes_the_thread,
+                k1_an_unknown_thread_is_none,
+                k1_stopping_or_closing_an_unknown_thread_is_thread_not_found,
+                k2_a_run_id_may_be_used_again_in_another_thread,
+                k3_message_seqs_count_from_one_without_gaps,
+                k3_event_seqs_count_from_one_without_gaps,
+                k4_a_message_id_already_in_the_thread_is_not_stored_again,
+                k4_the_same_id_may_be_stored_once_for_each_agent,
+                k5_an_archived_thread_refuses_requests_and_input,
+                k5_an_archived_thread_starts_no_run,
+                k5_a_deleted_thread_refuses_requests_and_input,
+            ],
+            requests: [
+                r1_a_request_stores_its_messages_and_a_queued_run,
+                r2_asking_again_with_an_existing_run_id_returns_that_run_and_stores_nothing,
+                r3_a_second_request_of_the_same_agent_and_requester_is_absorbed,
+                r3_absorbed_skills_are_added_without_duplicates,
+                r3_absorbed_client_tools_replace_the_queued_runs_only_when_given,
+                r3_an_absorbed_starts_after_replaces_the_queued_runs,
+                r3_an_absorbed_request_without_starts_after_keeps_the_queued_runs,
+                r3_an_absorbed_starts_after_is_dropped_when_the_queued_run_carries_a_step_on,
+                r3_requests_by_different_people_queue_separately,
+                r3_nobody_is_a_requester_like_any_other,
+                r4_an_absorbed_request_with_a_given_run_id_leaves_a_merged_row,
+                r4_an_absorbed_request_without_a_given_run_id_leaves_no_row,
+                r5_starts_after_an_unknown_run_is_run_not_found_and_stores_nothing,
+                r6_stored_messages_are_told_through_the_plan,
+                r6_the_plan_is_not_called_when_nothing_visible_was_stored,
+                r6_news_goes_inside_the_run_in_progress_and_wraps_otherwise,
+                r3_a_run_never_waits_for_itself,
+                r5_starts_after_a_merged_run_waits_for_the_run_it_merged_into,
+            ],
+            ownership: [
+                o1_start_run_makes_the_run_running_with_its_lease_and_run_started,
+                o1_a_run_that_is_not_queued_does_not_start,
+                o2_a_second_run_does_not_start_in_a_busy_thread,
+                o2_a_busy_thread_refuses_a_start_from_another_process,
+                o3_a_run_does_not_start_while_its_agent_waits_for_an_answer,
+                o3_a_pending_client_tool_call_holds_the_agent_back,
+                o3_another_agents_run_starts_meanwhile,
+                o3_a_question_that_does_not_wait_holds_nothing_back,
+                o4_a_run_waits_while_the_run_it_follows_is_queued,
+                o4_a_run_waits_while_the_run_it_follows_is_running,
+                o4_a_run_waits_while_the_run_it_follows_ended_on_a_pending_question,
+                o4_a_run_waits_while_the_run_it_follows_has_a_client_tool_call_open,
+                o4_a_run_starts_once_the_run_it_follows_has_ended,
+                o4_a_run_starts_once_the_question_is_closed_and_nothing_carries_on,
+                start_run_answers_with_the_first_check_that_holds,
+                o3_an_agent_that_waits_answers_before_the_run_it_follows,
+                o5_a_run_that_carries_a_step_on_waits_for_nothing,
+                o6_take_over_waits_for_the_lease_to_pass,
+                o6_take_over_raises_attempt_and_keeps_write_seq,
+                o6_of_two_processes_that_take_over_one_gets_the_run,
+                o6_only_a_running_run_is_taken_over,
+                o7_renew_moves_the_lease_where_owner_and_attempt_match,
+                o7_a_run_that_does_not_match_is_lost,
+                o7_renew_reports_a_requested_stop,
+                o7_renew_does_not_touch_write_seq,
+                o8_a_released_run_can_be_taken_over_at_once,
+                o8_a_release_by_another_owner_changes_nothing,
+                o6_a_takeover_after_a_lapsed_lease_is_a_failed_attempt,
+                o8_a_hand_over_is_no_failed_attempt_and_a_release_after_failure_is,
+                o6_a_hand_over_counts_for_one_takeover_only,
+                o1_a_start_counts_no_failed_attempt,
+                o9_startable_runs_lists_only_runs_that_could_start,
+                o9_carrying_runs_come_first_then_oldest_first,
+            ],
+            fence: [
+                w1_a_write_with_the_current_fence_is_applied_and_raises_write_seq,
+                w1_every_fenced_write_raises_write_seq_by_one,
+                w2_the_same_write_again_is_already_applied_and_writes_nothing,
+                w2_a_repeated_step_stores_its_messages_once,
+                w2_a_finish_written_again_is_already_applied,
+                w3_after_a_takeover_the_old_fence_is_lost_and_the_new_one_writes,
+                w3_a_finished_run_gives_lost,
+                w1_a_flushed_payload_comes_back_unchanged,
+                w4_any_other_mismatch_is_out_of_step,
+                w5_methods_without_a_fence_never_change_write_seq,
+                w5_queued_rows_and_a_cancelled_run_keep_their_write_seq,
+                w6_each_batch_is_judged_on_its_own,
+                w7_a_write_for_a_purged_run_is_lost,
+                w7_starting_taking_over_or_stopping_an_unknown_run_is_run_not_found,
+                w6_a_batch_without_events_refuses_the_whole_call,
+            ],
+            run_writes: [
+                p1_prepare_run_stores_the_snapshot_model_and_first_boundary,
+                p1_hidden_messages_are_hidden_and_for_the_runs_agent_only,
+                p1_prepare_run_reads_the_agents_unread_answers,
+                p1_answers_asked_for_another_requester_are_not_read,
+                p1_another_agents_answers_are_not_read,
+                b2_another_agents_answer_is_no_input,
+                f3_a_finish_queues_no_reader_for_another_agents_answer,
+                b1_every_step_stores_its_model_call_with_the_boundary_after_the_call,
+                b2_without_input_the_boundary_stays,
+                b2_an_answer_to_a_posted_question_is_read_at_the_next_step,
+                b2_a_queued_run_of_the_same_requester_is_merged,
+                b2_runs_that_waited_for_the_merged_run_wait_for_the_running_one,
+                b2_nothing_is_merged_unless_asked,
+                b2_a_queued_run_with_starts_after_is_not_merged,
+                b2_a_queued_run_with_picked_skills_is_not_merged,
+                b3_a_queued_run_of_another_requester_or_agent_is_never_merged,
+                b3_after_a_merge_the_same_person_can_queue_again,
+                s1_write_step_stores_messages_calls_events_and_usage,
+                s1_a_step_that_fails_stores_nothing,
+                s2_a_pending_call_starts_when_a_gate_let_it_through,
+                s2_an_approved_call_starts_once,
+                s2_a_call_in_another_status_is_left_alone,
+                s3_a_call_let_through_by_a_live_grant_starts_and_records_it,
+                s3_a_revoked_or_expired_grant_is_gone,
+                s4_a_call_is_run_again_once,
+                s5_a_call_changes_only_from_an_expected_status,
+                s5_a_result_is_stored_once,
+                s5_a_result_with_an_id_the_thread_has_is_refused,
+                s5_a_call_a_gate_refused_is_denied_without_a_question,
+                s5_a_call_of_an_earlier_run_can_be_updated,
+                s6_the_account_is_written_once,
+                s7_allowed_by_is_written_once,
+                q1_post_question_stores_the_question_its_card_and_events,
+                q1_asking_again_with_the_same_id_writes_the_question_once,
+                q1_the_asked_result_is_written_with_the_question,
+                m1_one_summary_per_thread_agent_and_range,
+                m1_two_agents_may_summarize_the_same_range,
+                m2_start_model_call_stores_a_row_without_a_boundary,
+                m3_finishing_a_model_call_writes_its_usage,
+                m1_a_summary_saved_again_still_finishes_its_model_call,
+                f1_a_failed_runs_error_is_kept,
+                f1_finish_writes_everything_and_frees_the_thread,
+                f1_the_terminal_plan_sees_the_runs_new_interrupts,
+                f1_an_interrupted_finish_of_a_run_asked_to_stop_is_written_cancelled,
+                f1_any_other_finish_of_a_run_asked_to_stop_is_written_as_given,
+                f1_a_finish_that_fails_writes_nothing,
+                f2_a_blocking_question_moves_its_call_to_wait,
+                f2_a_second_question_with_the_same_id_fails_the_finish,
+                f3_an_unread_answer_gets_a_run_that_reads_it,
+                f4_a_merged_run_gets_no_outbox_rows,
+                f5_a_client_tool_question_gets_its_clock_when_no_interrupt_is_pending,
+                f5_a_new_interrupt_stops_the_client_tool_clock,
+                s1_tool_calls_without_their_assistant_message_are_invalid,
+                s1_tool_calls_on_an_assistant_message_already_stored_are_invalid,
+                s2_an_unknown_call_fails_the_whole_start,
+                q1_a_posted_question_never_blocks,
+                f1_a_finish_must_end_the_run,
+            ],
+            input: [
+                a1_a_call_that_fails_stores_nothing,
+                a3_an_input_question_takes_no_approval,
+                a3_an_approval_or_a_retry_takes_no_reply,
+                c1_c3_x2_the_requesters_name_is_carried_on,
+                a1_a_failed_call_leaves_no_grant_and_no_event,
+                a2_an_answer_is_taken_only_while_its_question_is_pending,
+                a2_with_skip_a_closed_question_is_listed_and_the_rest_goes_on,
+                a2_with_fail_a_closed_question_fails_the_call,
+                a3_an_approval_approves_or_rejects_its_call,
+                a3_a_retry_approves_or_goes_back_to_unknown,
+                a3_an_input_reply_approves_and_a_reject_rejects,
+                a3_the_question_keeps_the_answer_who_gave_it_and_when,
+                a4_remembering_what_was_not_offered_is_refused,
+                a5_an_approval_that_remembers_writes_the_grant_with_it,
+                a5_a_remembered_approval_expires_when_the_offer_says,
+                a5_remembering_again_renews_the_live_grant,
+                a5_an_offer_for_anyone_remembered_always_holds_everywhere,
+                a6_a_client_tool_result_answers_the_call_and_is_stored,
+                a6_a_result_records_who_gave_it,
+                a6_a_result_for_a_call_that_has_one_is_ignored,
+                a6_a_result_for_an_unknown_call_is_refused,
+                a7_a_message_naming_a_posted_question_answers_it,
+                a7_a_message_naming_another_question_is_ordinary,
+                a8_an_answer_to_a_question_that_did_not_wait_is_invalid,
+                a9_answering_the_last_interrupt_starts_the_client_tool_clock,
+                a10_the_plan_is_called_once_with_everything_the_call_did,
+                c1_an_answer_picks_the_queued_run_of_the_agent_and_requester,
+                c1_without_one_a_new_run_carries_the_step_on,
+                c1_a_picked_run_keeps_its_request_as_it_is,
+                c3_x2_a_run_the_store_makes_is_given_no_client_tools,
+                c1_the_screens_client_tools_go_to_the_run_that_carries_on,
+                c3_the_screens_client_tools_go_to_a_queued_reader_only,
+                c1_a_client_tool_result_picks_the_carrying_run,
+                c2_runs_that_waited_for_the_asking_run_wait_for_the_picked_one,
+                c3_the_asking_run_reads_an_answer_while_it_runs,
+                c3_else_the_agents_running_run_of_that_requester_reads_it,
+                c3_else_its_queued_run_for_that_requester_reads_it,
+                c3_else_a_new_run_and_never_one_of_another_requester,
+                x1_cancelling_the_carrier_stops_the_step_it_carries_on,
+                x1_cancelling_the_asking_run_stops_its_carrier,
+                c4_a_stopped_thread_is_owed_nothing,
+                c4_a_cancelled_reader_is_not_replaced,
+                c4_a_carrier_that_ended_is_not_replaced,
+                c1_a_queued_reader_picked_as_a_carrier_continues_the_step,
+                p1_a_reader_picked_as_a_carrier_still_reads_its_answer,
+                x1_stopping_a_reader_that_carries_a_step_stops_the_step,
+                c4_a_rejected_step_whose_carrier_was_stopped_is_owed_nothing,
+                c4_an_expired_step_whose_carrier_was_stopped_is_owed_nothing,
+                c4_nothing_is_owed_while_the_agent_waits_or_a_run_carries_on,
+                a4_an_offer_without_a_key_offers_nothing,
+                a5_remembering_without_who_answered_is_invalid,
+                a6_a_result_is_stored_under_the_screens_message_id,
+                a6_a_message_id_already_in_the_thread_is_refused,
+                a6_a_result_for_a_call_that_no_longer_waits_is_ignored,
+                a7_who_answered_is_the_author_or_the_sender,
+                a8_an_answer_to_a_client_tool_question_is_invalid,
+            ],
+            stop: [
+                x1_cancelling_a_running_run_asks_its_owner_to_stop,
+                x1_cancelling_a_queued_run_cancels_it,
+                x1_a_finished_run_keeps_its_status_and_its_questions_are_cancelled,
+                x1_an_approved_call_never_runs_after_a_stop,
+                x1_cancelling_a_thread_stops_every_run,
+                x1_cancelling_an_absorbed_request_cancels_the_run_that_absorbed_it,
+                x1_cancelling_a_merged_run_stops_the_run_it_was_merged_into,
+                x2_only_a_pending_question_past_its_time_expires,
+                x2_an_expired_question_expires_its_call_and_picks_the_carrying_run,
+                x2_a_question_that_does_not_gate_its_call_queues_no_run,
+                x2_the_call_of_a_question_that_does_not_wait_is_left_alone,
+                x2_a_call_waiting_on_its_retry_is_left_alone_by_a_question_that_does_not_wait,
+                x3_news_while_a_run_is_in_progress_carries_its_id,
+                x3_closed_questions_are_told_through_the_plan,
+                x3_expiring_the_last_interrupt_starts_the_client_tool_clock,
+                x3_a_stop_that_closes_the_last_interrupt_starts_the_client_tool_clock,
+                x4_cancel_requests_lists_running_runs_asked_to_stop,
+                x4_an_empty_list_of_runs_or_threads_reads_nothing,
+                x1_a_cancel_cancels_the_call_of_each_question_it_closes,
+            ],
+            grants: [
+                g1_a_grant_matches_its_agent_key_account_requester_and_thread,
+                g1_the_account_is_compared_byte_for_byte,
+                g1_a_run_nobody_asked_for_matches_only_a_grant_for_anyone,
+                g1_a_grant_for_every_thread_and_anyone_matches_elsewhere,
+                g1_no_account_and_an_empty_account_are_the_same,
+                g1_an_expired_grant_no_longer_matches,
+                g2_the_narrower_grant_wins,
+                g3_one_live_row_per_five_things_renewed_not_duplicated,
+                g3_a_revoked_row_does_not_stand_in_the_way,
+                g4_a_grant_must_say_whose_and_where,
+                g1_an_account_with_a_trailing_space_is_another_account,
+                g4_a_grant_names_a_thread_that_is_there_and_not_deleted,
+                g4_a_bad_key_account_or_id_is_refused,
+                g5_a_revoked_grant_stays_and_no_longer_matches,
+                g6_purging_removes_the_threads_grants_and_unlinks_the_others,
+            ],
+            outbox_prune_delete: [
+                v1_due_observers_lists_rows_whose_time_has_come,
+                v1_an_abandoned_row_is_never_due,
+                v2_observers_untried_while_a_row_was_never_tried,
+                v3_of_two_processes_one_claims_a_due_row,
+                v3_a_delivered_row_is_removed,
+                v3_a_failed_row_is_tried_again_later_or_abandoned,
+                e1_old_events_are_pruned_from_the_oldest_up,
+                e1_the_run_in_progress_keeps_its_events,
+                e1_a_run_started_without_events_keeps_its_events,
+                e1_pruning_stops_at_max_rows_and_says_there_is_more,
+                e1_when_nothing_is_left_the_next_event_sets_the_oldest_time,
+                e2_threads_to_prune_finds_threads_by_their_oldest_event,
+                e2_a_thread_with_nothing_to_prune_is_no_candidate,
+                d1_delete_marks_and_stops_the_thread_and_keeps_its_row,
+                d1_deleting_a_deleted_thread_changes_nothing,
+                d1_after_purging_nothing_is_left_but_the_row,
+                d1_purging_a_live_thread_is_refused,
+                d1_delete_clears_the_state_and_purge_the_running_run,
+                e1_pruning_an_unknown_thread_removes_nothing,
+            ],
+            reads: [
+                rd1_messages_come_in_seq_order_by_their_filters,
+                rd2_tool_calls_come_in_message_and_ordinal_order_by_their_filters,
+                rd10_an_empty_id_list_reads_no_call_and_no_question,
+                rd3_questions_come_in_the_order_they_were_made,
+                rd3_runs_come_in_the_order_they_were_made,
+                reads_run_summaries_without_a_thread_list_read_every_thread,
+                reads_run_summaries_with_a_thread_list_read_only_those_threads,
+                reads_run_summaries_with_an_empty_thread_list_read_nothing,
+                reads_run_summaries_newest_first,
+                rd8_conversation_reads_what_a_joining_screen_needs,
+                rd4_thread_heads_leave_unknown_threads_out,
+                rd5_revoking_what_is_not_live_is_false,
+                rd6_the_latest_compaction_has_the_highest_through_seq,
+                sweeps_list_runs_whose_lease_passed_more_than_grace_ago,
+                rd7_messages_of_the_roles_asked_for,
+                rd1_a_toolset_call_reads_back_with_its_toolset,
+            ],
+            isolation: [
+                isolation_answers_results_and_expiries_stay_in_their_thread,
+                isolation_call_writes_and_observers_stay_in_their_thread,
+                isolation_leases_stay_in_their_thread,
+                isolation_b2_never_merges_a_run_of_another_thread,
+                isolation_e1_and_d1_touch_one_thread_only,
+            ],
+            fenced: [
+                w2_w4_every_fenced_method_checks_the_fence,
+                w3_w7_every_fenced_method_loses_an_old_or_purged_fence,
+                w3_an_old_owners_finish_after_the_new_owner_finished_is_lost,
+            ],
+            limits: [
+                limits_json_nested_deeper_than_a_hundred_is_refused,
+                limits_ids_out_of_the_rule_are_invalid_ids,
+                limits_names_beyond_their_column_are_refused,
+                limits_a_duration_beyond_a_thousand_years_is_refused,
+                limits_a_payload_over_sixteen_mebibytes_is_refused_alike,
+                limits_a_flush_of_no_batch_is_empty,
+                limits_values_at_each_limit_are_stored,
+                limits_an_id_and_an_account_at_their_limit_are_stored,
+                limits_values_one_beyond_each_limit_are_refused,
+                limits_a_payload_at_the_limit_is_stored,
+                limits_a_client_tool_the_model_could_not_be_offered_is_refused,
+                limits_a_model_call_to_a_name_no_tool_has_is_stored,
+            ],
+            ;
+            concurrent: [
+                r3_two_requests_of_one_person_make_one_queued_run,
+                o2_of_two_starts_in_one_thread_exactly_one_runs,
+                o6_of_two_take_overs_exactly_one_gets_the_run,
+                v3_of_two_claims_of_a_due_row_one_gets_it,
+                a2_of_two_answers_one_is_taken_and_the_call_starts_once,
+                g3_two_grants_of_the_same_five_things_make_one_live_row,
+                k3_a_reader_never_sees_a_gap,
+                rd8_a_conversation_is_read_at_one_moment,
+            ],
+        }
+    };
+    (@expand $harness:path; $( $module:ident: [ $( $test:ident ),* $(,)? ], )*;
+        concurrent: [ $( $race:ident ),* $(,)? ], ) => {
+        $(
+            mod $module {
+                $(
+                    #[tokio::test]
+                    async fn $test() {
+                        let Some(harness) = $harness().await else {
+                            return;
+                        };
+                        crate::contract::$module::$test(&harness).await;
+                    }
+                )*
+            }
+        )*
+        // The races run on several threads, so the two handles really meet.
+        mod concurrent {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+                async fn $race() {
+                    let Some(harness) = $harness().await else {
+                        return;
+                    };
+                    crate::contract::concurrent::$race(&harness).await;
+                }
+            )*
+        }
+    };
+}

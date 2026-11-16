@@ -1,13 +1,28 @@
-//! StoneTread's storage layer.
+//! StoneTread's store: the implementations of [`stonetread_core::Store`].
 //!
-//! Two implementations of [`stonetread_core::store::Store`]:
+//! - [`MemoryStore`] keeps everything in the process: for tests and small demos.
+//! - `MysqlStore` (feature `mysql`, on by default) keeps it in MySQL 9.7, on the schema in
+//!   `migrations/`.
 //!
-//! - [`MemoryStore`] keeps everything in the process. For tests and examples.
-//! - `MysqlStore` (feature `mysql`, on by default) keeps it in `MySQL`. Its schema is in
-//!   `migrations/`, and `docs/data-model.md` explains it.
+//! Both keep the contract written on the trait (statements T1 to D1), which the suite in
+//! `tests/contract/` checks against each store.
 //!
-//! Both follow the same rules, which `tests/contract.rs` checks against each.
+//! Feature `testing` (off by default; implies `mysql`) adds [`testing`]: a fresh MySQL
+//! database for one test, for the tests of every crate that runs against MySQL.
 
-pub mod memory;
+// `testing` names this crate as other crates do, so that this crate's own tests can compile the
+// same file (`tests/` include it by path: a test cannot turn on its own crate's feature).
+extern crate self as stonetread_store;
+
+mod checks;
+mod finish;
+mod memory;
+#[cfg(feature = "mysql")]
+mod mysql;
+#[cfg(any(feature = "testing", all(test, feature = "mysql")))]
+pub mod testing;
 
 pub use memory::MemoryStore;
+#[cfg(feature = "mysql")]
+pub use mysql::MysqlStore;
+pub use stonetread_core::ClockOffset;
