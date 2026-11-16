@@ -195,11 +195,10 @@ if (withAssistant(thread)) {
 **Rust**
 
 ```rust
-let open_page = agui::Tool::new(
-    "open_page",
-    "앱의 화면을 연다",
-    json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-);
+let open_page = agui::Tool::builder("open_page")
+    .description("앱의 화면을 연다")
+    .parameters(json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}))
+    .build();
 
 let run = runtime
     .run(RunRequest::new(&thread, "instance:nodeul")

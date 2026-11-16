@@ -110,7 +110,7 @@ StoneTread의 가운데에는 실행부가 있다. run을 돌리고, run을 위�
 | --- | --- |
 | `RunQueue` | run을 줄에 세우고, thread마다 한 번에 하나씩 시작한다. 시작할 수 있는 run, 담당 기한이 지난 run, 답은 왔는데 이어 갈 run이 없는 agent, 답은 왔는데 읽을 run이 없는 기다리지 않는 질문을 주기적으로 찾는다. 같은 주기에 만료 시각이 지난 질문을 닫고, 24시간이 지난 이벤트를 지운다. 사람의 메시지와 그 이벤트를 요청의 트랜잭션에서 쓴다. run 밖의 소식이라 thread 행에서 도는 run을 읽어, 그 run 안이나 감싸는 run으로 쓴다 |
 | `Lease` | 맡은 run의 담당 기한을 뒤로 미루고, 자기 시계로 기한을 지킨다. 종료할 때 도는 run마다 다음 단계가 저장되기를 `shutdown_timeout`만큼 기다린 뒤 담당을 내려놓는다 |
-| `RunWriter` | 자기 pod가 맡은 run을 위한 모든 쓰기를 맡는다. run 밖의 소식은 쓰지 않는다. 쓰기 주기, 도구의 결과, 도구가 남기는 질문이 모두 이것 하나를 차례로 지난다. 쓰기마다 run 행의 `attempt`와 쓰기 번호(`write_seq`)를 확인하고, 고쳐진 행이 없으면 run 행을 읽어 run을 잃었는지, 이미 쓴 묶음인지 가른다. run의 시작과 끝을 각각 `RUN_STARTED`, `RUN_FINISHED`와 한 트랜잭션으로 쓰고, 그 사이의 이벤트를 쓰기 주기마다 묶어 쓴다. 단계마다 읽는 경계를 올리는 것과 줄 선 run을 합치는 것도 한 트랜잭션이다 |
+| `RunWriter` | 자기 pod가 맡은 run을 위한 모든 쓰기를 맡는다. run 밖의 소식은 쓰지 않는다. 쓰기 주기, 도구의 결과, 도구가 남기는 질문이 모두 이것 하나를 차례로 지난다. 쓰기마다 run 행의 `attempt`와 쓰기 번호(`write_seq`)를 확인하고, 고쳐진 행이 없으면 run 행을 읽어 run을 잃었는지, 이미 쓴 묶음인지 가른다. run의 시작과 끝을 각각 `RUN_STARTED`, `RUN_FINISHED`와 한 트랜잭션으로 쓰고, 그 사이의 이벤트를 쓰기 주기마다 묶어 쓴다. 쓰기 전에 한 메시지의 잇단 조각을 이벤트 하나로 이어 붙인다(64 KiB까지). 단계마다 읽는 경계를 올리는 것과 줄 선 run을 합치는 것도 한 트랜잭션이다 |
 | `OutputThrottle` | 글자가 나가는 속도를 맞춘다. 쓰기 주기마다 쓸 글자 수를 정한다 |
 | `ObserverDispatcher` | 끝난 run을 앱의 `RunObserver`에 적어도 한 번 알린다 |
 
@@ -179,7 +179,7 @@ run 하나가 무엇을 하는가.
 
 | | 부분 | 컴포넌트 | 하는 일 |
 | --- | --- | --- | --- |
-| 1 | 앱 | | AG-UI 요청을 `Runtime::receive`에 넘기고, 답할 agent를 골라 `Runtime::run`을 부른다 |
+| 1 | 앱 | | AG-UI 요청을 `Runtime::receive`에 넘기고, 답할 agent를 골라 `Runtime::run`을 부른다. agent가 하나면 `Runtime::respond` 한 번이다 |
 | 2 | 출력부 | `agui` | 요청에서 새 메시지를 읽어 낸다 |
 | 3 | 실행부 | `RunQueue` | 메시지를 저장하고, 다른 화면이 볼 수 있게 요청의 트랜잭션에서 기록에 쓴다. thread 행을 잡고 도는 run을 읽어, 있으면 그 run 안의 `CUSTOM`으로, 없으면 감싸는 run으로 쓴다 |
 | 4 | 실행부 | `RunQueue` | run을 줄에 세운다. thread에 도는 run이 없으면 run을 맡아 시작한다. `RUN_STARTED`가 이때 쓰인다 |
@@ -187,7 +187,7 @@ run 하나가 무엇을 하는가.
 | 6 | 실행부 | `RunLoop`, `ContextBuilder` | 단계를 시작한다. 자기에게 온 새 입력이 있으면 읽는 경계를 올리고, thread의 기록으로 모델 요청을 만든다 |
 | 7 | 모델 제공자 | `ModelProvider` | 모델을 부른다. 답이 조각으로 온다 |
 | 8 | 실행부 | `RunLoop`, `OutputThrottle` | 조각을 내부 이벤트로 만들고, `EventTranslator`로 내보낼 이벤트로 바꾸고, 속도를 맞춘다 |
-| 9 | 실행부 | `RunWriter` | 쓰기 주기마다 묶어 `Store`에 쓴다. 순번이 이때 정해진다 |
+| 9 | 실행부 | `RunWriter` | 한 메시지의 잇단 조각을 이어 붙이고, 쓰기 주기마다 묶어 `Store`에 쓴다. 순번이 이때 정해진다 |
 | 10 | 출력부 | `EventTailer`, `Subscriptions` | 기록을 읽어 구독자에게 보낸다 |
 | 11 | 실행부 | `ToolExecutor` | 모델이 부른 도구를 실행하고 결과를 저장한다. 6으로 돌아간다 |
 | 12 | 실행부 | `RunWriter`, `RunQueue` | 답이 끝나면 run을 끝낸다. `RUN_FINISHED`, run 요약, 알릴 목록이 한 트랜잭션이다. 읽히지 않은 질문의 답이 있으면 그 agent의 run을 줄 세운다. 줄 선 다음 run을 시작한다 |

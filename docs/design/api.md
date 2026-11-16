@@ -45,7 +45,7 @@ Rust API가 Python으로 자연스럽게 이어지려면 Rust의 공개 API가 �
 | --- | --- |
 | `stonetread::prelude` | 예제가 쓰는 이름 전부. id는 `ThreadId`와 함께 `RunId`, `AgentKey`, `MessageId`, `QuestionId`, `ToolCallId`도 있어서 handler와 observer가 그것만으로 쓴다. `Result`, `Error`, `json!`은 없다(glob으로 가져오면 표준의 이름을 가린다) |
 | `stonetread::agui` | `Input`, `InputLimit`, `decode`, `sse`, `Sse`, `frame`(프레임 하나를 `Sse` 응답이 쓰는 그대로의 SSE 글로), `last_event_id`, `Event`, `Message`(AG-UI의 메시지 타입), `RunAgentInput`, `Tool`, `ThreadSnapshot`. 기능 `testing`이면 `StreamCheck`도 |
-| `stonetread::model` | core의 모델 타입(`ModelRequest`, `ModelStream`, `ModelError`, `ModelEvent`, `ChatMessage` 같은 것). 모델 제공자를 직접 만드는 앱도 `stonetread` 하나면 된다 |
+| `stonetread::model` | core의 모델 타입(`ModelRequest`, `ModelStream`, `ModelError`, `ModelEvent`, `ChatMessage`, `FrameworkMessage` 같은 것). 모델 제공자를 직접 만드는 앱도 `stonetread` 하나면 된다 |
 | `stonetread::sentences` | 실행부가 모델에게 하는 말 가운데 앱의 코드도 되풀이해야 할 것. 지금은 `PERMISSION_NOT_CHECKED`("권한을 확인하지 못했다") 하나다. Python 바인딩도 실패한 gate에 같은 말을 쓴다 |
 | `stonetread::chrono` | crate `chrono`를 다시 내보낸 것. `FinishedRun::{started_at, finished_at}` 같은 시각이 `chrono`의 타입이다 |
 | `stonetread::tools`, `stonetread::testing`, `stonetread::mcp` | 들어 있는 도구, 시험용, MCP toolset(기능 `mcp`) |
@@ -186,6 +186,7 @@ let runtime = Runtime::builder().store(store) /* .. */ .build().await?;
 | 멈춘다 | `cancel(&RunRef)`, `cancel_thread(&thread)`. run의 id는 thread 안에서만 하나라서 thread와 짝인 `RunRef`를 받는다. `RunHandle::run_ref()`가 준다. 아직 아무도 쓰지 않은 thread의 `cancel_thread`는 `Ok(())`다 |
 | thread를 구독한다 | `subscribe(&thread, Subscribe) -> Subscription` |
 | 같은 것을 SSE로 싣는다 | `agui::sse(subscription)` (axum 응답) |
+| agent 하나가 요청 하나에 답하게 하고 그 스트림을 받는다 | `respond(&thread, agent, &request, &by, after) -> Subscription` |
 | 사람이 보는 대화를 읽는다 | `snapshot(&thread) -> ThreadSnapshot` |
 | 저장된 메시지를 숨은 것까지 모두 읽는다 | `stored_messages(&thread) -> Vec<StoredMessage>` |
 | thread의 마지막 이벤트 순번 | `last_event_seq(&thread) -> u64` |
@@ -227,6 +228,7 @@ let runtime = Runtime::builder().store(store) /* .. */ .build().await?;
 모두 `async`다. Rust는 `stonetread::Result<T>`를 돌려주고, Python은 예외를 던진다.
 
 - Python 바인딩은 2026-11-16부터 멈춰 있다. 아래의 일부는 아직 코드에 없다([지금 어디까지 왔나](../status.md#구현)).
+  Python에는 `respond`가 아직 없다. agent 하나인 서버도 `receive`, `run`, `sse`를 부른다.
 - Python의 `subscribe()`, `sse()`, `watch()`는 부를 때 연다. 여는 오류(`THREAD_DELETED`, `SHUT_DOWN` 같은 것)는
   스트리밍 응답이 시작하기 전에 나므로, handler가 410이나 503으로 답할 수 있다.
 - Python에서 저장소, 모델 제공자, `Runtime`은 fork한 뒤의 자식에서 만든다. fork 앞에 만든 것을 자식이 처음 쓰면 자식에서
@@ -285,7 +287,7 @@ let runtime = Runtime::builder().store(store) /* .. */ .build().await?;
 - `shutdown()`(또는 버린 `Runtime`)이나 thread의 지우기가 닫은 구독은 `stonetread.closing` 프레임으로 끝난다
   (`{"reason": "shutdown" | "thread_deleted", "lastEventSeq": ..}`, [출력부](output.md#시작하는-방법)).
 - 보관한 thread는 run도, 메시지도, 답도 받지 않는다(`THREAD_ARCHIVED`). `run()`, `append`, `answer`,
-  `submit_tool_results`, `receive`가 모두 그렇다. 보관은 아무것도 멈추지 않는다: 이미 도는 run은 끝까지 가고, 보관한
+  `submit_tool_results`, `receive`, `respond`가 모두 그렇다. 보관은 아무것도 멈추지 않는다: 이미 도는 run은 끝까지 가고, 보관한
   thread에 답을 쓸 수 있다. 그 뒤로 그 thread는 run, 메시지, 답을 받지 않는다. 지우기는 멈춘다: 그 thread의 run을
   멈추고, 구독을 `stonetread.closing`(`thread_deleted`)으로 끝내고, 그 뒤의 읽기는 `THREAD_DELETED`다(서버라면 410).
   지운 thread는 내용이 지워지고 행만 남아, 그 키를 다시 쓰지 못한다.
@@ -348,7 +350,34 @@ interrupt를 싣는 `RUN_FINISHED`로 끝나는 run 하나다. 따라잡기 run�
 | `skipped_answers` | 더는 열려 있지 않은 질문을 가리켜서 건너뛴 `resume`의 항목 |
 
 run 요청은 클라이언트가 가진 위치(`after`)를 함께 받는다. 응답 스트림은 그 다음부터 시작하고, 위치가
-없으면 `join`으로 시작한다. 서버의 run 요청 처리는 이렇게 된다.
+없으면 `join`으로 시작한다. agent 하나가 답하는 서버의 run 요청 처리는 부름 하나다.
+
+**Rust**
+
+```rust
+let events = app.runtime.respond(&thread, "assistant", &request, &me.author(), q.after).await?;
+Ok(agui::sse(events))
+```
+
+- **agent는 언제나 이름으로 준다.** run이 시작할 때 그 키의 고정 agent를, 없으면 resolver를 찾는다. 맞는 agent가 없는
+  것은 이 부름의 오류가 아니다: 그 run이 `AGENT_NOT_FOUND`로 실패하고 스트림에 그 `RUN_ERROR`가 실린다. 키의 모양이
+  틀렸으면 아무것도 저장하기 전에 `INVALID_ID`다.
+- **run은 요청이 사람의 새 메시지를 가져왔을 때만 시작한다.** 답과 클라이언트 도구의 결과는 `receive`가 줄 세운 run이
+  이어 가고, 두 번 보낸 요청에는 한 번 답한다. 그런 요청도 스트림은 받는다.
+- **run은 화면이 그 요청에 내놓은 도구를 받는다.** 빈 목록도 그렇다.
+- **스트림은 thread가 한가해지면 끝난다.**
+- 요청을 저장하는 것과 run을 시작하는 것은 쓰기 둘이다. 그 사이에 프로세스가 끝나거나 저장소가 실패하면 메시지는
+  저장되고 그것에 답하는 run은 없다. `respond`는 그 오류를 돌려준다(프로세스가 끝났으면 아무것도 돌려주지 못한다). 같은
+  요청을 다시 보내도 새 메시지가 없으므로 run을 시작하지 않는다. 사람이 다시 쓰면 그 thread의 다음 run이 그 메시지를
+  읽는다. 답하지 않은 메시지를 남기면 안 되는 앱은 `receive`와 `run`을 직접 부르고, 실패하면 `run`을 다시
+  부른다. `respond`는 스스로 다시 하지 않는다.
+
+`respond`는 agent 하나가 요청 하나에 답하게 한다. 메시지 하나에 agent 여럿이 답하거나, 앱이 메시지를 보고 agent를
+고르거나, run 사이에 차례(`starts_after`)가 있어야 하면 서버가 `receive`, `run`, `subscribe`를 직접 부른다(아래). 화면의
+도구 가운데 일부만 넘기거나, run에 스킬이나 run id를 고르거나, 스트림이 필요 없을 때(`POST /messages`)도 그렇다.
+`Received`(건너뛴 답, 이어 가는 run의 handle)를 쓰는 handler도 두 단계를 쓴다.
+
+agent가 여럿이면 이렇게 된다.
 
 **Rust**
 
@@ -378,7 +407,8 @@ return sse(runtime.sse(thread, after=after, until_idle=True))   # after가 없�
 ```
 
 run이 도는 중에 화면이 보내는 메시지와 답은 SSE를 돌려주지 않는 `POST /threads/{id}/messages`로 받는다.
-`receive`와 `run`을 부르는 것은 같다.
+`receive`와 `run`을 부르는 것은 같다. agent 하나인 서버도 이것은 `receive`와 `run`으로 쓴다(`received.messages`가
+비어 있지 않을 때만 run). `respond`는 언제나 스트림을 돌려주기 때문이다.
 [도는 run에 온 입력과 기다리지 않는 질문](mid-run-input.md#일하는-중에-화면이-보내는-방법)에 있다.
 
 `append`, `answer`, `submit_tool_results`, `last_event_seq`는 AG-UI 요청을 받지 않는 앱을 위해 그대로
@@ -416,8 +446,8 @@ future다: Unix에서는 SIGTERM이나 SIGINT(Ctrl-C), 그 밖에서는 Ctrl-C�
 
 | 때 | 되는 것 |
 | --- | --- |
-| `shutdown()`이 도는 동안 | 요청(`run`, `receive`, `append`)은 저장하지만 시작하지 않는다. 다른 프로세스나, 다시 뜬 이 프로세스가 이어 간다. 답과 중지는 그대로 된다. 열려 있던 구독은 `stonetread.closing`으로 끝나고, 새 구독과 watch는 `SHUT_DOWN`이다. 끝내기가 끝날 때 아직 기다리던 `wait()`는 `SHUT_DOWN`을 돌려준다 |
-| `shutdown()`이 돌아온 뒤 | 실행부가 있어야 하는 부름은 모두 `SHUT_DOWN`이다: `run`, `receive`, `append`, `answer`, `submit_tool_results`, `cancel`, `cancel_thread`, `grant`, `revoke_grant`, `archive_thread`, `delete_thread`, `subscribe`, `watch`. 저장소를 읽는 것은 그대로 된다: `snapshot`, `stored_messages`, `last_event_seq`, `run_summaries`, `grants`, `run_handle`, `RunHandle::current_status`. `wait()`는 run이 끝나지 않은 동안 `SHUT_DOWN`을 주고, run이 다른 곳에서 끝났으면 그 결과를 준다. 버린 `Runtime`의 handle도 같다 |
+| `shutdown()`이 도는 동안 | 요청(`run`, `receive`, `append`)은 저장하지만 시작하지 않는다. `respond`는 요청을 저장하고 그 run을 줄 세운 뒤 `SHUT_DOWN`을 돌려준다. 다른 프로세스나, 다시 뜬 이 프로세스가 이어 간다. 답과 중지는 그대로 된다. 열려 있던 구독은 `stonetread.closing`으로 끝나고, 새 구독과 watch는 끝내기가 시작된 때부터 `SHUT_DOWN`이다. 끝내기가 끝날 때 아직 기다리던 `wait()`는 `SHUT_DOWN`을 돌려준다 |
+| `shutdown()`이 돌아온 뒤 | 실행부가 있어야 하는 부름은 모두 `SHUT_DOWN`이다: `run`, `receive`, `respond`, `append`, `answer`, `submit_tool_results`, `cancel`, `cancel_thread`, `grant`, `revoke_grant`, `archive_thread`, `delete_thread`, `subscribe`, `watch`. 저장소를 읽는 것은 그대로 된다: `snapshot`, `stored_messages`, `last_event_seq`, `run_summaries`, `grants`, `run_handle`, `RunHandle::current_status`. `wait()`는 run이 끝나지 않은 동안 `SHUT_DOWN`을 주고, run이 다른 곳에서 끝났으면 그 결과를 준다. 버린 `Runtime`의 handle도 같다 |
 
 **`Runtime`을 버리면.** `shutdown()` 없이 마지막 복제본을 버리면 그 실행부가 멈춘다. 새 run은 시작하지 않고, 도는
 run은 멈춰서 바로 다른 프로세스에 넘긴다. 기다리지 않고 할 수 있는 데까지만 하며, 도는 run이 있었으면 경고를 남긴다.
@@ -467,7 +497,7 @@ let agent = Agent::builder("assistant")        // AgentKey. 앱이 정한다
 - **`build()`가 받지 않는 것.** 키가 맞지 않으면 `INVALID_ID`다. 모델이 비었거나, `max_steps`가 0이거나, 도구나
   스킬이나 toolset 둘이 같은 이름이거나, 서버 도구가 예약된 이름(`read_skill`, `read_skill_file`)이거나, 서버 도구의
   이름이 모델이 받는 도구 이름이 아니거나(1~64자의 `A-Z`, `a-z`, `0-9`, `_`, `-`이고 첫 글자는 영문자나 `_`다), 서버 도구의 입력 schema가 object schema
-  (`"type": "object"`)가 아니거나, toolset의 이름이 규칙에 맞지 않거나(글자, 숫자, `_`, `-`로 쓰고 첫 글자는 영문자나 `_`이며, `__`를 담지 않고, `_`로 끝나지 않고, 61자까지다), `Skill::lazy`를
+  (`"type": "object"`)가 아니거나, toolset의 이름이 규칙에 맞지 않거나(글자, 숫자, `_`, `-`로 쓰고 첫 글자는 영문자나 `_`이며, `__`를 담지 않고, `_`로 끝나지 않고, 61자까지다), `.loader(..)`로 만든 스킬을
   미리 싣거나, 스킬이나 압축 정책이 규칙에 맞지 않으면 `INVALID_ARGUMENT`다.
 - **`.tool(..)`과 `.tools([..])`** 는 `Tool`도, `#[tool]`이 만든 것도 받는다. `.toolset(..)`은 toolset을 값으로나
   `Arc<dyn Toolset>`으로 받는다(agent는 toolset을 값이나 `Arc`로 쥔다). `.context_source(..)`는
@@ -550,7 +580,7 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
 | 만료 | `Gate::approval(..).expires_in(d)`, `Gate::input(..).expires_in(d)`, `Question::new(..).expires_in(d)`. 주지 않으면 `Runtime`의 `question_timeout` |
 | 기다리지 않고 묻는다 | `cx.post_question(Question::new("...").choices([...])).await?`. 질문을 남기고 바로 돌아온다. 돌려받는 것의 `id`가 질문의 id다 |
 | 도구가 읽는 것 | `cx.thread_id()`, `cx.run_id()`, `cx.agent()`, `cx.requested_by()`, `cx.approved_by()`, `cx.tool_call_id()`, `cx.data::<T>()`(등록하지 않은 타입이면 그 타입을 말하며 panic한다. `cx.try_data::<T>()`는 `None`), `cx.input()`(도구의 gate가 `Gate::input`으로 물었을 때 사람의 답. 그 밖에는 `None`) |
-| 진행을 알린다 | `cx.emit(ToolEvent::State(..))`, `ToolEvent::Activity { .. }`, `ToolEvent::ActivityPatch { .. }`, `ToolEvent::Custom { .. }`. 공유 상태, activity 메시지와 그 patch, custom 이벤트다. run의 이벤트(시작, 끝 같은 것)는 보낼 수 없다 |
+| 진행을 알린다 | `cx.emit(ToolEvent::State(..))`, `ToolEvent::Activity { .. }`, `ToolEvent::ActivityPatch { .. }`, `ToolEvent::Custom { .. }`. 공유 상태, activity 메시지와 그 patch, custom 이벤트다. run의 이벤트(시작, 끝 같은 것)는 보낼 수 없다. custom 이벤트의 이름은 `stonetread.`로 시작할 수 없다: 그것은 StoneTread의 것이라, 그런 이벤트는 화면에 보내지도 저장하지도 않고 호출마다 WARN 한 줄(thread, run, 호출, 이름)을 남긴다([출력부](output.md#표준-클라이언트가-스트림에-요구하는-것)) |
 | 멈춤을 본다 | `cx.is_cancelled()`, `cx.cancelled().await`(run을 멈추는 중이면 끝난다). 멈춘 도구는 `Err(ToolError::stopped("..."))`로 알린다. 알리지 않고 끝나지 않은 도구의 호출은 `unknown`이 된다 |
 | 실패 | `Err(ToolError::new("..."))`. 일이 일어났는지 알 수 없으면(보낸 뒤에 시간 한도가 지났다 같은) `Err(ToolError::unknown("..."))`: 그 호출은 결과를 모르는 호출의 규칙을 따른다. 준 까닭은 모델이 읽는 글과 `retry` 질문의 글 끝에 " The tool said: {reason}"으로 붙고, 호출의 `error`에 저장된다. `idempotent`인 도구는 다시 실행하고, 승인된 것은 다시 실행할지 묻고, 그 밖에는 모델이 "결과를 모른다"를 읽는다. panic하는 도구도 그 호출이 실패한다: 모델은 "Error: the tool failed unexpectedly, and it is not known whether it had any effect."를 읽고 run은 계속된다. 호출은 `failed`로 남고 다시 실행할지 묻지 않으며, 프로세스는 run, 도구, 호출을 대는 `WARN` 줄 하나를 남긴다. run의 본문이 panic하는 것은 따로 된 경우다(`max_attempts`) |
 | 들어 있는 도구 | `stonetread::tools::ask_user()`. 모델이 부를 때 `wait`를 고른다. `.always_wait()`, `.never_wait()`로 고정한다. `wait` 없이 부르면 기다린다. 입력 schema는 `question`(문자열), `choices`(문자열의 배열, 없어도 된다), `wait`(참거짓, 없어도 된다. 고정했으면 schema에 없다)다 |
@@ -569,10 +599,13 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
 | 실패 | 예외를 던진다 |
 | 들어 있는 도구 | `stonetread.tools.ask_user()`. 모델이 부를 때 `wait`를 고른다. `ask_user(wait=True)`나 `ask_user(wait=False)`로 고정한다. `wait` 없이 부르면 기다린다 |
 
-매크로 없이도 만들 수 있다: `Tool::function(name, description, schema, f)`. 이름은 모델이 받는 도구 이름이어야
+매크로 없이도 만들 수 있다: `Tool::builder(name).description(text).input_schema(schema).function(f)`. 설명을 주지
+않으면 빈 글이고, schema를 주지 않으면 인자가 없는 도구(`{"type": "object", "properties": {}}`)다. `.function(f)`가
+빌더를 끝내고, `.gate(..)`, `.approval()`, `.idempotent()`는 그것이 돌려준 `Tool`에 붙인다. 이름은 모델이 받는 도구 이름이어야
 하고(1~64자의 `A-Z`, `a-z`, `0-9`, `_`, `-`이고 첫 글자는 영문자나 `_`다), schema는 object schema(`"type": "object"`)여야 한다. 아니면 `Agent::build()`가
 `INVALID_ARGUMENT`다. `#[tool(approval)]`의 질문 글은 도구의
 설명의 첫 문단에서 끝의 마침표를 뺀 것, ": ", 인자의 값들을 ", "로 이은 것이고, 200자에서 자른다. 값은 인자의 차례다.
+설명 없이 만든 도구에 `.approval()`을 주면 "Run {name}?"으로 묻는다(toolset 도구의 기본 gate와 같은 글이다).
 
 **Python의 hook이 도는 곳.** Python 바인딩은 2026-11-16부터 멈춰 있다. 아래의 일부는 아직 코드에 없다([지금 어디까지 왔나](../status.md#구현)). `async def` hook은 앱의 event loop에서 돌고, 그냥 `def` hook은 바인딩이 따로 두는 크기가
 정해진 daemon thread의 pool에서 돈다(event loop의 기본 executor가 아니다). 도구, resolver, `ContextSource`, observer,
@@ -633,13 +666,13 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
   `null`이나 `{}`를 인자로 받는다.
 - **타입은 경로의 마지막 이름으로 읽는다.** 그래서 앱의 타입을 `Value`, `String`, `Vec`, `Option`이라고 부르면 그
   타입으로 읽힌다. 그런 이름을 쓰지 않는다.
-- **그 밖의 타입은 컴파일 오류다.** 그 타입을 말하고 `Tool::function`을 가리킨다. `&str`과 다른 참조, `char`,
+- **그 밖의 타입은 컴파일 오류다.** 그 타입을 말하고 `Tool::builder`를 가리킨다. `&str`과 다른 참조, `char`,
   `i128`, tuple, 배열, map, `Box<T>`, 날짜와 시각, 앱의 struct와 enum, 타입 별칭(`type Email = String;`)이 그렇다.
   - **struct**(모델이 채우는 객체): 필드가 이 표의 타입이면 필드를 인자로 하나씩 쓴다. 안에 객체가 있거나 객체의
-    목록이면 `Tool::function`으로 schema를 손으로 쓰고 본문에서 deserialize한다.
+    목록이면 `Tool::builder`로 schema를 손으로 쓰고 본문에서 deserialize한다.
   - **enum**(값 가운데 고르기): `String` 인자로 받고, 값들을 문서 주석에 적고 본문에서 확인한다. 모르는 값이면
     `ToolError::new("priority is one of low, normal, high")`를 돌려주면 모델이 읽고 고친다. schema에 목록이 있어야
-    하면(`{"type": "string", "enum": [..]}`) `Tool::function`을 쓴다.
+    하면(`{"type": "string", "enum": [..]}`) `Tool::builder`를 쓴다.
   - `serde_json::Value` 인자를 본문에서 deserialize하는 것은 권하지 않는다. 모델은 문서 주석 밖의 모양을 모른다.
 - **Python의 `@tool`은 이 표의 타입에 더해** `str`, `int`, `bool`의 `Literal[...]`(`enum` schema), `dict`
   (`{"type": "object"}`), pydantic v2 모델(그 모델의 schema. 부르기 전에 인자를 확인한다)을 받는다.
@@ -659,7 +692,7 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
 가고 run은 계속된다. 도구의 gate는 인자만 보는 동기 함수다. 도구의 gate 다음에 앱의 gate(`Runtime`의
 `.gate(f)`)가 불리고, 더 엄한 쪽이 이긴다. 승인된 호출은 실행 직전에 gate 둘을 저장된 인자로 다시 부르고, 그때
 통과하는 것은 거절뿐이다. `cx.approved_by()`는 승인으로 실행되면 답한 사람, 기억한 승인으로 실행되면 그 승인을 준
-사람이고, gate가 열었으면 없다. 자세한 것은 [권한](#권한)에 있다.
+사람이고(결과를 모르는 호출을 다른 run이 스스로 다시 실행할 때도 그렇다), gate가 열었으면 없다. 자세한 것은 [권한](#권한)에 있다.
 
 **기다리는 질문과 기다리지 않는 질문.** 기다리는 질문(`wait=true`, `Gate::input`, 승인, `retry`)이면 run은
 interrupt로 끝나고, 그 agent의 줄 선 run은 답이 올 때까지 시작하지 않는다. 기다리지 않는 질문
@@ -689,11 +722,11 @@ interrupt로 끝나고, 그 agent의 줄 선 run은 답이 올 때까지 시작�
 let agent = Agent::builder("assistant")
     .model("qwen3.7-plus")
     .skill(Skill::from_dir("skills/meeting-notes")?)        // SKILL.md와 딸린 파일을 읽고 확인한다
-    .skill(Skill::new("tone", "답하는 말투", "존댓말로 짧게 답한다.").preload())   // 지침에 미리 싣는다
-    .skill(Skill::lazy("release", "릴리스를 내는 방법", move || {   // 본문은 읽을 때 가져온다
+    .skill(Skill::builder("tone").description("답하는 말투").body("존댓말로 짧게 답한다.").build().preload())   // 지침에 미리 싣는다
+    .skill(Skill::builder("release").description("릴리스를 내는 방법").loader(move || {   // 본문은 읽을 때 가져온다
         let db = db.clone();
         async move { db.skill_body("release").await }
-    }))
+    }).build())
     .build()?;
 
 // 사람이 스킬을 골랐을 때. 그 run의 지침에 본문이 든다.
@@ -719,17 +752,19 @@ await runtime.run(thread, "assistant", skills=["meeting-notes"])
 
 - **`Skill::from_dir(path)`**(Python `Skill.from_dir`)는 `SKILL.md`와 딸린 글 파일을 읽고 확인한다. 맞지
   않으면 그 스킬 전체를 거절한다. 머리말은 모르는 열쇠까지 `front_matter()`로 읽는다.
-- **`Skill::new(name, description, body)`**(Python `Skill(name, description, body)`)는 코드로 만든 스킬이다.
+- **`Skill::builder(name).description(text).body(text).build()`**(Python `Skill(name, description, body)`)는 코드로
+  만든 스킬이다. 설명을 주지 않으면 `build()`는 되지만 `Agent::build()`가 그 스킬을 거절한다(`INVALID_ARGUMENT`). 본문이
+  비었거나 공백뿐이고 `.loader(..)`도 없는 스킬도 그렇다("skill `x` needs a body").
   `.preload()`(Python `preload=True`)를 주면 본문이 지침에 미리 실린다. 미리 실린 스킬은 본문이 이미
   지침에 있으므로 목록에 다시 싣지 않는다.
-- **`Skill::lazy(name, description, loader)`**(Python `Skill(name, description, load=...)`)는 본문을 읽을 때
-  `loader`로 가져온다. 앱의 저장소에 둔 스킬에 쓴다. 딸린 파일이 없어서 `read_skill`의 `files`는 비어 있다.
-  `loader`는 부를 때마다 새 future를 돌려주는 함수다. 잡은 값은 `async move` 안으로 clone해 넣는다(위의 예).
+- **`Skill::builder(name).description(text).loader(f).build()`**(Python `Skill(name, description, load=...)`)는
+  본문을 읽을 때 `f`로 가져온다. 앱의 저장소에 둔 스킬에 쓴다. 딸린 파일이 없어서 `read_skill`의 `files`는 비어 있다.
+  `.body(..)`와 `.loader(..)` 가운데 나중에 준 것이 이긴다. `f`는 부를 때마다 새 future를 돌려주는 함수다. 잡은 값은 `async move` 안으로 clone해 넣는다(위의 예).
 - **agent에는 `.skill(..)`나 `.skills([..])`**(Python `skills=[..]`)로 붙인다. 한 agent에 같은 이름의 스킬이
   둘이면 오류다. 스킬의 이름은 `name()`(Python `.name`)으로 읽는다.
 - **사람이 고른 스킬**은 `RunRequest::new(..).skill(name)`(Python `run(.., skills=[..])`)으로 준다. 그 스킬의
   본문이 그 run의 지침에 들어간다. 그 agent가 가진 스킬만 되고, 메시지는 바뀌지 않는다. 없는 스킬을 고르면
-  그 run은 시작할 때 `SKILL_NOT_FOUND`로 실패한다. 고른 `Skill::lazy`의 본문을 가져오지 못해도 같다. 스킬의 목록은
+  그 run은 시작할 때 `SKILL_NOT_FOUND`로 실패한다. 고른 스킬이 `.loader(..)`로 만든 것이고 그 본문을 가져오지 못해도 같다. 스킬의 목록은
   agent를 조립해야 나오므로 `run()`을 부를 때에는 확인할 수 없다.
 - **모델이 받는 도구는 둘이다.** `read_skill(name)`은 JSON 객체 `{"name", "body", "files", "fingerprint"}`를
   돌려준다. 본문, 읽을 수 있는 글 파일의 목록, 읽은 판의 지문이다. run이 시작한 뒤에 그 스킬이 바뀌었으면
@@ -1092,6 +1127,7 @@ handle = await runtime.answer(thread, [reply], by=me.author)   # 안 되면 Answ
 | 질문 없이 넣는다 | `grant(NewGrant::new(agent, key).account(..).requested_by(author)` 또는 `.any_requester()`, `.thread(&thread)` 또는 `.every_thread()`, `.granted_by(&me)`, 있어도 없어도 되는 `.expires_in(d)`) `-> Grant` | `grant(agent, key, account=…, requested_by=…` 또는 `any_requester=True`, `thread=…` 또는 `every_thread=True`, `granted_by=me`, `expires_in=…) -> Grant` |
 | 거둔다 | `revoke_grant(grant.id, &me)` | `revoke_grant(grant.id, by=me)` |
 | 도구가 승인한 사람을 읽는다 | `cx.approved_by() -> Option<&Author>` | `ctx.approved_by` |
+| 화면이나 앱이 누가 호출을 열었는지 읽는다 | 결과의 `metadata.stonetread.allowedBy`, `approvedBy`. Rust에서는 저장된 tool 메시지의 `allowed_by`, `approved_by` | 결과의 `metadata`(바인딩에는 아직 필드가 없다) |
 
 `NewGrant`는 누구의 일에 맞는지(`.requested_by(author)` 또는 `.any_requester()`)와 어디서 맞는지(`.thread(&thread)`
 또는 `.every_thread()`)를 반드시 말한다. 하나라도 빠지면 오류다. 기억의 키는 id와 같은 규칙(공백 없는 인쇄할 수 있는
@@ -1170,7 +1206,12 @@ async for frame in runtime.subscribe(thread, after=seq, until_idle=True):
 - **이름은 메시지와 함께 간다.** 다른 참여자의 메시지는 말한 사람의 이름을 단 user 역할의
   메시지로 모델에게 간다. 참여자의 이름을 따로 모아 두는 표(`participants`)는 없다.
 - **메시지의 내용은 글이다.** 첫 구현에는 그림 같은 내용 조각이 없다. assistant 메시지의 `tool_calls`는 `ToolCall`
-  전체를 담는다.
+  전체를 담는다. tool 메시지는 그 호출이 어떻게 허용됐는지(`allowed_by`)와 누가 승인했는지(`approved_by`)도 가질 수
+  있다. 그 둘은 실행하고 돌아온 호출의 결과에만 있다: 성공했든 실패했든, 도구가 스스로 멈췄다고 했든
+  ("Stopped: ..", 상태 `cancelled`) 그렇다. 돌아오지 않은 결과 대신 프레임워크가 쓴 결과(결과를 모른다는 문장)에는
+  둘 다 없고, 거절(gate의 것도 사람의 것도), 만료, `ask_user`, 클라이언트 도구의 결과(화면의 것이다)에도 없다. 글은
+  도구의 결과 그대로다. 두 필드는 엔진의 것이다: 앱이 `append`하거나, run의 요청에 싣거나, `receive`로 보내는
+  메시지에 하나라도 있으면 `INVALID_ARGUMENT`다.
 - **run의 id는 앱이 정할 수 있다.** 이미 있는 id로 `run()`을 부르면 그 run의 handle을 돌려주고
   아무것도 시작하지 않는다.
 - **줄 선 run이 요청을 받아들인다.** 그 thread에 같은 agent의 run이 같은 사람이 시킨 것으로 이미 줄 서 있으면,
@@ -1312,6 +1353,28 @@ qwen_cloud(models={"qwen3.7-plus": ModelSpec(context_window=131_072, output_spee
 **제공자는 자기 `ModelSpec`을 스스로 적용한다.** spec의 모델 설정에서 시작해 요청이 준 것(agent의 `.params(..)`)으로
 덮고, spec이 thinking을 언제나 켜거나 언제나 끄는 모델에는 thinking을 보내지 않는다. 엔진은 agent의 설정을 보낼 뿐
 spec과 합치지 않는다. 직접 만든 제공자도 그렇게 한다.
+
+**프레임워크가 스스로 쓴 메시지에는 그 표시가 있다.** 요청의 user 메시지와 tool 메시지는 `framework`를 가질 수 있다:
+그 메시지가 프레임워크가 쓴 것 가운데 어느 것인지다(`FrameworkMessage`). `message.framework()`나
+`message.is_from_framework()`로 읽는다. `ChatMessage::user(..)`와 `ChatMessage::tool(..)`은 표시가 없는 메시지를 만든다.
+
+| 종류 | 무엇에 붙는가 |
+| --- | --- |
+| `HiddenMessage` | 그 agent에게 전하는 숨은 메시지. `ContextSource`가 준 것이고, `RecentRuns`의 run 요약도 그렇다. user 메시지 |
+| `CompactionSummary` | 압축 앞의 대화를 대신하는 요약. user 메시지 |
+| `CompactionInput` | 압축 요청 자체의 user 메시지: 요약하는 모델에게 써 준 대화 |
+| `StandInResult` | 결과가 없는 호출을 대신하는 결과. tool 메시지 |
+| `Continue` | 요청이 agent 자신의 글로 끝나게 될 때 붙이는 이어 가라는 짧은 글. user 메시지 |
+
+- 모델이 읽는 글은 표시가 있든 없든 같다. 숨은 메시지와 압축 요약 앞의 머리 글도 그대로다.
+- 직렬화하면 열쇠 `framework`이고 값은 `hidden_message`, `compaction_summary`, `compaction_input`, `stand_in_result`,
+  `continue`다. 표시가 있을 때만 있다. 그 열쇠는 어느 모델 API의 것도 아니다: 제공자는 자기 API에 보낼 메시지를
+  스스로 쓰고 그 열쇠를 뺀다. 들어 있는 제공자도 그렇게 하므로 보내는 바이트는 표시가 생기기 전과 같다.
+- 표시가 없는 것: system 메시지, 사람의 메시지(압축 뒤에 남긴 것도), 다른 agent의 답, thread의 보이는 system과
+  developer 메시지(앱이 쓴 것이다), 저장된 도구의 결과. 저장된 결과는 프레임워크가 쓴 문장(gate의 거절, 승인의 만료,
+  "There is no tool named ..", 감싼 도구의 오류)이어도 그 호출의 결과이므로 표시가 없다. 표시는 결과가 없을 때 넣는
+  대신하는 결과에만 붙는다.
+- 표시는 요청을 만들 때마다 저장된 기록에서 정한다. 그래서 인계 뒤에 다시 만든 요청도 같은 표시를 가진다.
 
 **제공자의 실패는 `ModelError`다**(`stonetread::model`). `Api`(제공자가 오류로 답했다. HTTP 상태, 제공자의 코드와
 글, 요청 id), `Transport`(닿지 못했거나 연결이 끊겼다), `Protocol`(읽지 못하는 답), `UnknownModel`(그 모델을 맡는
@@ -1573,7 +1636,7 @@ Rust는 `stonetread::Error`와 `error.code()`, Python은 `StoneTreadError`의 �
 - 이미 닫혔거나 없는 질문을 가리키는 답 메시지가 요청에 오면 보통 메시지로 저장한다. `resume`의 항목이 닫힌 질문을
   가리키면 그 항목만 건너뛰고(`received.skipped_answers`) 나머지를 처리한다. 요청은 실패하지 않는다.
 - toolset의 오류 넷(`TOOLSET_*`)은 그 도구 호출의 오류로 적힌다.
-- `ANSWER_NOT_ALLOWED`와 `REMEMBER_NOT_OFFERED`는 `answer()`나 `receive`가 돌려주는 오류이고, 그 답은 받지 않는다.
+- `ANSWER_NOT_ALLOWED`와 `REMEMBER_NOT_OFFERED`는 `answer()`나 `receive`, `respond`가 돌려주는 오류이고, 그 답은 받지 않는다.
   둘 다 그 요청의 것은 메시지까지 아무것도 저장되지 않는다. HTTP 서버라면 앞의 것을 403으로, 뒤의 것을 400으로
   바꾼다.
 - gate가 거절한 호출은 오류 코드가 없다. tool call의 상태가 `denied`이고, 이유가 그 호출의 결과로 모델에게 간다.

@@ -6,7 +6,7 @@
 규칙마다 그것이 적힌 설계 문서의 절을 가리킨다. 지금 어디까지 확인했는지는 [지금 어디까지 왔나](status.md)에
 있다.
 
-**어디까지 했나(2026-11-16, `main`의 `74236db`).** 0단계부터 8단계까지 끝났다. 9단계(Python 바인딩)는 사용자가
+**어디까지 했나(2026-11-17, `main`의 `2e3f022`).** 0단계부터 8단계까지 끝났고, 2026-11-16에 사용자가 정한 여섯 가지도 구현했다. 9단계(Python 바인딩)는 사용자가
 2026-11-16에 멈췄고, 10단계(Agent Navigator 서버)는 시작하지 않았다. 단계가 끝난 뒤에 검토 셋(단순하게 하기, 승인을
 이어 가는 논리의 구조, 성능)과 dogfooding을 했다. 수는 [status.md](status.md#구현)에 있다. 스키마는 `crates/stonetread-store/migrations/0001_init.sql`(6차 초안)이고 그 검사는
 `crates/stonetread-store/tests/schema_checks.sql`(29묶음)이다.
@@ -280,7 +280,9 @@ runtime 둘로 통과한다.
 - 모델에게 주는 문장은 엔진의 영어 상수다. 설계는 무엇을 알리는지만 정한다([모델이 듣는 말](design/runtime.md#모델이-듣는-말)).
 - `Compaction::auto()`의 토큰 세기는 UTF-8 바이트의 3분의 1에 고정된 덧셈을 더한 것이다
   ([압축과 run 요약](design/runtime.md#압축과-run-요약-contextpolicy)).
-- 결정 12는 제안대로 만든다: 사람이 승인해서 실행한 호출의 결과는 `{"approved": true, "result": ..}`다.
+- 결정 12: 실행하고 돌아온 호출의 결과는 누가 열었든 도구의 출력 그대로다. 누가 열었는지와 누가 승인했는지는 tool
+  메시지와 그 이벤트의 `allowed_by`, `approved_by`(wire의 `metadata.stonetread.allowedBy`, `approvedBy`)에 싣는다.
+  4단계는 처음에 `{"approved": true, "result": ..}`로 만들었고, 2026-11-16의 결정으로 바꿨다.
 
 ### 5. ag-ui-rust의 최종판에 견주어 다시 보기
 
@@ -472,7 +474,7 @@ runtime 둘로 통과한다.
 ## 5. 구현을 시작할 때 사용자와 정할 것
 
 - **branch와 commit.** 정했다: 2026-11-16부터 일은 branch `implement-framework`(draft PR #1)에 push해 CI가 돌게 했고,
-  사용자가 말해 `main`에 올렸다(`74236db`).
+  사용자가 말해 `main`에 올렸다(`2e3f022`).
 - **결정 15.** 서버의 저장소와 그 crate의 이름, 서버를 언제 시작할지([결정 기록](design/decisions.md#결정이-필요한-것)).
 - **ag-ui-rust의 작업이 언제 끝날지.** 정했다: `main`의 `138a1e0`을 쓰고, 낸 판이 그것을 담으면 그 판으로 돌아간다.
 - **0단계의 시험 crate.** 정했다: 시험 crate 셋을 그 단계까지 빌드에서 뺐다.

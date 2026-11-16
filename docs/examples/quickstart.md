@@ -141,10 +141,50 @@ async for frame in frames:
 - 글자가 나오는 속도는 따로 정하지 않으면 모델이 주는 대로다. [운영](operations.md)에서
   정한다.
 
+## 화면의 요청에 답하기
+
+화면(AG-UI 클라이언트)이 보낸 요청에 답하는 HTTP 엔드포인트 하나다. 위의 `runtime`을 axum에 붙인다.
+
+**Rust**
+
+```rust
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::post;
+use stonetread::agui;
+
+/// 화면이 보낸 AG-UI 요청을 받고, assistant가 답하게 하고, 이어지는 이벤트를 SSE로 준다.
+async fn run(
+    State(runtime): State<Runtime>,
+    Path(thread): Path<ThreadId>,
+    agui::Input(request): agui::Input,
+) -> Result<agui::Sse, (StatusCode, String)> {
+    let me = Author::user("1"); // 실제 앱은 로그인한 사람을 확인해서 넣는다
+    match runtime.respond(&thread, "assistant", &request, &me, None).await {
+        Ok(events) => Ok(agui::sse(events)),
+        // 오류를 HTTP 상태로 가르는 표는 "HTTP 서버에 붙이기"에 있다. 여기서는 모두 500이다.
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+let router = Router::new()
+    .route("/threads/{thread}/runs", post(run))
+    .with_state(runtime.clone());
+let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+axum::serve(listener, router).await?;
+```
+
+- `respond`는 요청을 저장하고, 사람의 새 메시지가 있으면 assistant의 run을 시작하고, thread가 한가해질 때까지의
+  이벤트를 준다. `agui::sse`가 그것을 SSE 응답으로 싣는다. Python에는 아직 없다.
+- 오류를 HTTP 상태로 가르는 표와 나머지 엔드포인트(thread에 붙기, 대화 읽기, 멈추기)는
+  [HTTP 서버에 붙이기](server.md)에 있다.
+
 ## 이 예제가 설계에 요구하는 것
 
 - `Runtime` 하나가 저장소, 모델 제공자, agent, 뒤에서 도는 일을 모두 갖는다. 앱이 들고 있는 것은
   이것 하나다.
+- agent 하나가 화면의 요청 하나에 답하는 것은 부름 하나다(`respond`).
 - 같은 이름의 것이 두 언어에 있다: `Agent`, `Runtime`, `Message`, `tool`, `run`, `subscribe`.
   Python의 키워드 인자는 Rust 빌더의 메서드와 이름이 같다. 여러 번 부르는 단수 메서드는 복수 키워드
   인자가 된다(`.tool`과 `tools=`).

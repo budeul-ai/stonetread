@@ -362,7 +362,7 @@ toolset은 계정 하나로 붙는다. 그 계정이 누구의 것인지를 tool
 
 | 알고 싶은 것 | 어디에 있나 |
 | --- | --- |
-| 어떻게 허용됐는가 | `st_tool_calls.allowed_by`: `gate`(gate가 열었다. gate를 지난 클라이언트 도구 호출과 기다리는 `ask_user`도), `approval`(사람이 승인했다), `grant`(기억한 승인) |
+| 어떻게 허용됐는가 | `st_tool_calls.allowed_by`: `gate`(gate가 열었다. gate를 지난 클라이언트 도구 호출과 기다리는 `ask_user`도), `approval`(사람이 승인했다), `grant`(기억한 승인). wire에서는 실행하고 돌아온 호출의 결과가 `metadata.stonetread.allowedBy`로 같은 값을 싣는다(`ask_user`와 클라이언트 도구의 결과에는 없다) |
 | 어느 기억한 승인인가 | `st_tool_calls.grant_id` |
 | 누가 승인했는가, 언제, 무엇이라 답했는가 | `st_questions.answered_by`, `answered_at`, `answer` |
 | 누가 기억하게 했고 누가 거뒀는가 | `st_grants.granted_by`, `question_id`, `revoked_by`, `revoked_at` |
@@ -371,7 +371,8 @@ toolset은 계정 하나로 붙는다. 그 계정이 누구의 것인지를 tool
 | gate가 거절했는가, 사람이 거절했는가 | `st_tool_calls.status`: `denied`(gate), `rejected`(사람). 이유는 `error` |
 
 도구는 실행될 때 누가 승인했는지를 읽는다: `cx.approved_by()`. 승인으로 왔으면 답한 사람이고, 기억한
-승인으로 왔으면 그 승인을 준 사람이고, gate가 열었으면 없다.
+승인으로 왔으면 그 승인을 준 사람이고, gate가 열었으면 없다. 화면은 같은 사람을 그 결과의
+`metadata.stonetread.approvedBy`로 읽는다.
 
 ### 모델이 듣는 말
 
@@ -381,8 +382,11 @@ toolset은 계정 하나로 붙는다. 그 계정이 누구의 것인지를 tool
   시도하지 말라는 것. 둘은 다른 문장이다.
 - **승인이 만료됐을 때.** 승인이 만료되어 실행하지 않았다는 것. gate가 물은 입력이 만료됐으면 입력이 제때 오지 않아
   실행하지 않았다는 것.
-- **사람이 승인해서 실행했을 때.** 결과는 `{"approved": true, "result": ..}`이고, 실패했으면 `"result"` 대신
-  `"error"`다([결정 12](decisions.md)). gate나 기억한 승인으로 연 호출은 도구의 결과 그대로다.
+- **실행한 호출.** 누가 열었든(사람의 승인, 기억한 승인, gate) 모델은 도구의 결과 그대로를 읽는다
+  ([결정 12](decisions.md)). 화면은 누가 열었는지를 그 결과의 `metadata.stonetread`(`allowedBy`, `approvedBy`)에서
+  읽는다. 그 둘은 실행하고 돌아온 호출의 결과에만 있다: 성공했든 실패했든, 도구가 스스로 멈췄다고 했든
+  ("Stopped: ..", 상태 `cancelled`) 그렇다. 돌아오지 않은 결과 대신 프레임워크가 쓴 결과(결과를 모른다는 문장)에는
+  둘 다 없고, 거절(gate의 것도 사람의 것도), 만료, `ask_user`, 클라이언트 도구의 결과(화면의 것이다)에도 없다.
 - **결과를 모를 때.** 결과를 알 수 없다는 것. 사람이 다시 실행하지 않기로 했으면 다시 실행하지 않았다는 것.
 - **묻는 것은 시스템이다.** 승인을 거칠 수 있는 도구가 있는 agent의 지침 끝에 한 줄을 붙인다: 승인이 필요한
   일은 도구를 그냥 부르면 되고, 사람에게는 시스템이 묻는다. 말로 먼저 허락을 구하면 사람이 두 번 답하게

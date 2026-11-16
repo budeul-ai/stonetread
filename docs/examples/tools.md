@@ -390,7 +390,11 @@ async def plan_release(ctx: ToolContext, version: str) -> str:
 - `Gate`는 도구를 실행하기 전에, 인자를 보고 판단한다. 그래서 `transfer_gate`는 인자 타입을 받는다. 판단은
   셋이다: 연다, 묻는다, 거절한다. 묻는 gate는 기억을 내놓을 수 있다.
 - 승인한 사람은 도구가 읽을 수 있어야 한다(`cx.approved_by()`). 호출이 어떻게 허용됐는지는 tool call의
-  `allowed_by`(`gate`, `approval`, `grant`)에, 누가 답했는지는 질문의 `answered_by`에 남는다.
+  `allowed_by`(`gate`, `approval`, `grant`)에, 누가 답했는지는 질문의 `answered_by`에 남는다. 화면에 나가는 결과에도
+  둘이 실린다: `TOOL_CALL_RESULT`와 저장된 tool 메시지의 `metadata.stonetread.allowedBy`와 `approvedBy`(`approval`과
+  `grant`일 때만. 저장소가 id만 두므로 지금은 `{"id"}`다)다. 실행하고 돌아온 호출의 결과에만 있고("Stopped: .."도),
+  결과를 모른다는 문장, 거절, 만료, `ask_user`와 클라이언트 도구의 결과에는 없다. 결과의 내용은 언제나 도구가 낸
+  그대로이고, 화면은 내용을 풀지 않고 이것을 읽는다. 둘은 엔진이 적는 것이라 앱이 메시지에 넣으면 `INVALID_ARGUMENT`다.
 - 이어 가기는 따로 된 run이 아니다. 답은 승인에 적히고, 그 agent의 다음 run이 답이 온 도구 호출부터
   실행한다. 그 run은 같은 thread의 줄에 서고, 어느 pod에서든 시작할 수 있다. 승인된 호출은 언제나
   그 호출을 한 run을 시킨 사람의 권한으로 실행되므로, 이어 가는 run의 요청이 무엇이든 권한이 바뀌지 않는다.

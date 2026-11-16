@@ -69,7 +69,8 @@ thread를 구독한다. 어느 pod에 붙어도 같은 이벤트를 같은 순�
   그래서 길이 둘이어도 이벤트를 건너뛰거나 순서가 바뀌지 않는다.
 - **지연.** run이 도는 thread에서 같은 pod는 한 쓰기 주기, 다른 pod는 두 쓰기 주기 안이다. 100ms라면
   0.1~0.2초다. run이 없는 thread의 소식은 다른 pod에서 1초쯤 늦을 수 있다.
-- **저장하는 단위와 보내는 단위가 같다.** 한 행이 이벤트 하나다.
+- **저장하는 단위와 보내는 단위가 같다.** 한 행이 이벤트 하나다. 이벤트 하나가 모델의 조각 하나는 아니다: 실행부가
+  한 메시지의 잇단 조각을 이어 붙여 쓴다([실행부](runtime.md#이벤트-쓰기와-속도)).
 - **이벤트는 쓰인 지 24시간 뒤에 지운다. 도는 run의 이벤트는 지우지 않는다([결정 J](decisions.md)).** 감싸는 run의 이벤트도 같다. 대화 내역은 메시지에 남는다.
   어디까지 지웠는지는 `last_pruned_event_seq`에 있다.
 
@@ -94,9 +95,18 @@ thread를 구독한다. 어느 pod에 붙어도 같은 이벤트를 같은 순�
 | CopilotKit은 run의 스트림이 **끝난 뒤에야** 클라이언트 도구를 실행한다 | run 요청의 응답은 thread가 화면을 기다리게 되면 끝난다 |
 
 StoneTread가 `metadata`에 싣는 것은 모두 `metadata.stonetread` 아래에 있다: `author`, `messageSeq`,
-`incomplete`, `questionId`. `metadata`, custom 이벤트의 이름, activity의 종류는 앱도 쓰는 열린 자리라서
+`incomplete`, `questionId`, `allowedBy`, `approvedBy`. 뒤의 둘은 그 호출이 어떻게 허용됐는지(`approval`, `grant`,
+`gate`)와 누가 승인했는지이고, tool 메시지에만 실린다. 그것도 실행하고 돌아온 호출의 결과에만 있다: 성공했든
+실패했든, 도구가 스스로 멈췄다고 했든("Stopped: ..", 상태 `cancelled`) 그렇다. 돌아오지 않은 결과 대신
+프레임워크가 쓴 결과(결과를 모른다는 문장)에는 둘 다 없고, 거절(gate의 것도 사람의 것도), 만료, `ask_user`,
+클라이언트 도구의 결과(화면의 것이다)에도 없다. 살아 있는 `TOOL_CALL_RESULT`와 스냅숏의 tool 메시지에 같게
+실린다. `approvedBy`는 `approval`과 `grant`와 함께만 있고 지금은 `{"id"}`다: 두 저장소가 답한 사람과 기억한
+승인을 준 사람의 id만 두므로 이름이 따라오지 않는다(모양은 이름을 둘 수 있다). 앱이 보내는 메시지에는 이 둘을
+둘 수 없다. `metadata`, custom 이벤트의 이름, activity의 종류는 앱도 쓰는 열린 자리라서
 StoneTread의 것은 그 열쇠 아래에 두거나 `stonetread.`를 붙인다(`stonetread.message`, `stonetread.interrupts`,
-`stonetread.question`). AG-UI도 자기 몫을 `ag-ui` 열쇠 하나 아래에 둔다. 메시지가 가진 앱의 `metadata` 열쇠는 그대로
+`stonetread.question`). 그래서 도구가 보내는 custom 이벤트(`ToolEvent::Custom`)의 이름이 `stonetread.`로 시작하면
+화면에 보내지도 저장하지도 않고, 호출마다 WARN 한 줄(thread, run, 호출, 이름)을 남긴다. AG-UI도 자기 몫을
+`ag-ui` 열쇠 하나 아래에 둔다. 메시지가 가진 앱의 `metadata` 열쇠는 그대로
 두고 `"stonetread"`만 StoneTread의 것이다. tool call의 시작에는 StoneTread의 `metadata`를 싣지 않는다. 클라이언트가
 그것을 메시지가 아니고 호출에 붙이기 때문이다.
 
@@ -215,8 +225,8 @@ run 요청의 응답도 구독이다. 클라이언트가 보낸 위치(`after`)�
   받은 뒤에 끝나지만, 다른 프로세스의 화면은 마지막 이벤트 없이 닫힘을 받을 수 있다: 지우기가 그 프로세스의 tailer가
   읽기 전에 그것들을 지우기 때문이다. thread를 일부러 지우는 것이라 이것은 고칠 결함이 아니고 지우기의 한계다. 다시 붙으면
   `THREAD_DELETED`다. `watch`는 지운 thread에 `deleted`가 참인 `ThreadUpdated`를 한 번 내고 그 thread를 뺀 뒤 다른
-  thread를 계속 본다. `shutdown`은 그 프로세스의 구독을 모두 `stonetread.closing`으로 끝내고, 끝내는 동안과 끝낸 뒤에
-  만드는 구독은 `SHUT_DOWN`이다(서버는 503).
+  thread를 계속 본다. `shutdown`은 그 프로세스의 구독을 모두 `stonetread.closing`으로 끝내고, 끝내기가 시작된 때부터(끝내는 동안과
+  끝낸 뒤) 만드는 구독과 watch는 `SHUT_DOWN`이다(서버는 503).
 - **닫는 까닭을 알린다(`stonetread.closing`).** 한가해져서나 run이 끝나서가 아닌 까닭으로 닫는 스트림은 끝나기 전에
   그렇다고 말한다: `CUSTOM` `stonetread.closing` 하나이고 값은
   `{"reason": "shutdown" | "thread_deleted", "lastEventSeq": <위치>}`다.
@@ -490,7 +500,8 @@ class ThreadAgent extends HttpAgent {
    끼운다.
 10. **승인 카드는 질문에 실린 것을 그린다.** 도구, 인자, 계정과 계정의 주인을 보여 주고, 기억할 수 있는
     질문이면 "이 thread에서 계속"과 "항상" 단추를 더 그린다. 고른 것은 `resume`의 `remember`에 싣는다
-    ([승인 질문이 싣는 것](#승인-질문이-싣는-것)).
+    ([승인 질문이 싣는 것](#승인-질문이-싣는-것)). 결과 카드에 "누가 승인했다"를 그리려면 tool 메시지의
+    `metadata.stonetread.allowedBy`와 `approvedBy`를 읽는다. 결과의 글을 풀어 읽지 않는다.
 11. **스트림이 끝나면 까닭을 본다.** `CUSTOM` `stonetread.closing`의 `reason`이 `shutdown`이면 그 `lastEventSeq`로
     다시 붙고(`Last-Event-ID`), `thread_deleted`면 멈춘다. 죽는 프로세스는 아무 말도 하지 않으므로, 지켜보던 스트림이
     어떻게든 끝나거나 run 요청의 스트림이 run 도중에 끝나도 다시 붙는다.

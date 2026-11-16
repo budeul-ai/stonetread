@@ -70,7 +70,7 @@ description: 회의록을 쓰는 방법. 회의가 끝난 뒤 정리해 달라�
 ## agent에 스킬을 붙이기
 
 `AgentResolver`가 run마다 스킬의 목록을 만든다. Agent의 기본 스킬은 디렉터리에서 읽고(`Skill::from_dir`),
-인스턴스가 더한 스킬은 앱의 DB에서 읽는다(`Skill::lazy`, 본문은 모델이 읽을 때 가져온다). 언제나 지켜야
+인스턴스가 더한 스킬은 앱의 DB에서 읽는다(`.loader(..)`로 만든 스킬, 본문은 모델이 읽을 때 가져온다). 언제나 지켜야
 하는 짧은 규칙 하나는 지침에 미리 싣는다(`.preload()`).
 
 **Rust**
@@ -81,7 +81,7 @@ use stonetread::prelude::*;
 
 /// 이 workspace에서 언제나 지킬 것. 짧아서 지침에 미리 싣는다.
 fn house_rules() -> Skill {
-    Skill::new("house-rules", "이 workspace에서 지킬 것", "사람의 연락처와 계좌 번호는 적지 않는다.").preload()
+    Skill::builder("house-rules").description("이 workspace에서 지킬 것").body("사람의 연락처와 계좌 번호는 적지 않는다.").build().preload()
 }
 
 impl Instances {
@@ -98,10 +98,10 @@ impl Instances {
         // 기본 스킬과 이름이 같으면 인스턴스의 것이 이긴다.
         for row in self.db.instance_skills(&inst.id).await? {
             let (db, id) = (self.db.clone(), row.id.clone());
-            let skill = Skill::lazy(&row.name, &row.description, move || {
+            let skill = Skill::builder(&row.name).description(&row.description).loader(move || {
                 let (db, id) = (db.clone(), id.clone());
                 async move { db.skill_body(id).await }
-            });
+            }).build();
             by_name.insert(row.name, skill);
         }
 
@@ -175,7 +175,7 @@ class Instances:
   인스턴스의 것을 고른다. 누가 스킬을 더하고 고칠 수 있는지도 앱의 일이다.
 - **resolver는 run이 시작할 때 불린다.** 그래서 지영이 스킬을 고치면 다음 run부터 새 목록이다. run은
   시작할 때의 목록과 스킬마다의 지문을 agent 스냅숏에 적는다. 본문은 적지 않는다.
-- **`Skill::lazy`는 본문만 늦게 가져온다.** 이름과 설명은 목록에 싣기 위해 처음부터 있어야 한다. DB에서
+- **`.loader(..)`로 만든 스킬은 본문만 늦게 가져온다.** 이름과 설명은 목록에 싣기 위해 처음부터 있어야 한다. DB에서
   온 스킬에는 딸린 파일이 없어서, 읽으면 파일 목록이 비어 있다.
 - [앱의 기억 정책](memory.md)의 `Instances`에 이 두 줄이 더해진 모양이다.
 
@@ -233,7 +233,7 @@ agent의 지침이 스킬의 내용보다 앞선다. 스킬을 읽은 뒤에도 
 | 같은 run에서 `read_skill_file({"name": "meeting-notes", "path": "references/template.md"})` | "또 찾지 못했다. 다른 이름이나 경로를 더 찾지 말고, 찾지 못했다고 사람에게 알려라." |
 
 같은 run에서 두 번째로 못 찾으면(스킬이든 파일이든 합쳐서 센다) 그만 찾으라고 답한다. 모델이 없는 파일을 되풀이해 찾지 않게 하려는
-것이다. 앱의 DB가 답이 없어 `Skill::lazy`의 본문을 못 가져와도 같은 모양이다.
+것이다. 앱의 DB가 답이 없어 `.loader(..)`로 만든 스킬의 본문을 못 가져와도 같은 모양이다.
 
 ## 사람이 스킬을 고를 때
 
@@ -692,7 +692,7 @@ async fn model_reads_a_skill() -> anyhow::Result<()> {
     let model = ScriptedProvider::new()
         .then_call("read_skill", json!({"name": "meeting-notes"}))
         .then_text("회의록을 정리했습니다");
-    let skill = Skill::new("meeting-notes", "회의록을 쓰는 방법", "결정, 할 일, 다음 회의 셋으로 나눠 쓴다.");
+    let skill = Skill::builder("meeting-notes").description("회의록을 쓰는 방법").body("결정, 할 일, 다음 회의 셋으로 나눠 쓴다.").build();
     let runtime = Runtime::builder()
         .store(MemoryStore::new())
         .model_provider(model.clone())

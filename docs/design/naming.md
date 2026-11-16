@@ -28,7 +28,7 @@ API 문서, 설계 문서, 예제 8개, 그리고 AG-UI 1.0.2의 타입 정의�
 | 7 | `st_runs.writes` | `write_seq`, "쓰기 번호" | 복수 명사라 통계로 읽힌다. 실제로는 기대한 값과 맞아야만 쓸 수 있는 확인용 번호다. `attempt`와 짝이다 |
 | 8 | `st_runs.worker`, `.worker("pod-1")` | `lease_owner`, `.worker_name(..)` | agent를 다루는 프레임워크에서 `agent_key` 옆의 `worker`는 "일하는 agent"로 읽힌다. `lease_until`과 짝이 된다 |
 | 9 | `st_threads.message_seq`, `event_seq`, `event_floor`, `Runtime::head()` | `last_message_seq`, `last_event_seq`, `last_pruned_event_seq`, `Runtime::last_event_seq()` | `message_seq`가 `st_threads`에서는 카운터이고 `st_tool_calls`에서는 메시지 하나를 가리킨다. floor는 "남아 있는 가장 낮은 값"으로 읽히는데 여기서는 "여기까지 지웠다"라서 하나 차이로 틀린다. head는 앞인지 뒤인지 갈린다 |
-| 10 | `CUSTOM` 이벤트의 이름 `message`. `metadata.author`, `seq`, `truncated`. 제안의 `metadata.answerTo`와 activity 종류 `question` | `stonetread.message`. `metadata.stonetread` 아래의 `author`, `messageSeq`, `incomplete`, `questionId`. activity 종류 `stonetread.question` | custom 이벤트의 이름, activity의 종류, `metadata`는 앱도 쓰는 열린 자리다. AG-UI도 자기 몫을 `ag-ui` 열쇠 하나 아래에 둔다. `seq`는 메시지 순번인데 웹이 `?after=`로 보내는 것은 이벤트 순번이라 섞이기 쉽다. `truncated`는 길이로 자른 것으로 읽힌다. `answerTo`는 무엇의 id인지 말하지 않는다. AG-UI는 답하는 쪽에 답하는 대상의 id를 그 이름으로 싣는다(`toolCallId`, `interruptId`) |
+| 10 | `CUSTOM` 이벤트의 이름 `message`. `metadata.author`, `seq`, `truncated`. 제안의 `metadata.answerTo`와 activity 종류 `question` | `stonetread.message`. `metadata.stonetread` 아래의 `author`, `messageSeq`, `incomplete`, `questionId`, `allowedBy`, `approvedBy`. activity 종류 `stonetread.question` | custom 이벤트의 이름, activity의 종류, `metadata`는 앱도 쓰는 열린 자리다. AG-UI도 자기 몫을 `ag-ui` 열쇠 하나 아래에 둔다. `seq`는 메시지 순번인데 웹이 `?after=`로 보내는 것은 이벤트 순번이라 섞이기 쉽다. `truncated`는 길이로 자른 것으로 읽힌다. `answerTo`는 무엇의 id인지 말하지 않는다. AG-UI는 답하는 쪽에 답하는 대상의 id를 그 이름으로 싣는다(`toolCallId`, `interruptId`) |
 | 11 | `RunRequest::after(run)`, Python `after_run=` | 두 언어 모두 `starts_after` | `after`가 `Subscribe::after(seq)`, `?after=`와 겹치고, `after_run`은 `before_run` hook의 짝처럼 보인다. 두 언어의 이름이 다른 것도 규칙 밖이다 |
 | 12 | run 요약의 `{"request", "answer"}`, `Digest::cut(400, 800)` | `{"request", "response"}`, `SummaryPolicy::cut().request_chars(400).response_chars(800)` | "답(answer)"이 사람이 질문에 한 답과 agent가 쓴 답 두 방향에 쓰인다. "묻고 답한다"는 ask와 answer, "시키고 응답한다"는 request와 response로 가른다 |
 
@@ -113,6 +113,7 @@ API 문서, 설계 문서, 예제 8개, 그리고 AG-UI 1.0.2의 타입 정의�
 | `grants`, `grant`, `revoke_grant`, 타입 `Grant`, `GrantQuery`, `NewGrant` | 기억한 승인을 읽고, 넣고, 거둔다 |
 | `st_grants`와 그 컬럼 `grant_key`, `granted_by`, `question_id`, `expires_at`, `revoked_at`, `revoked_by`, `thread_scope`, `live`, 키 `uq_grants_live` | 기억한 승인의 행. `grant_key`는 묻는 코드가 고른 키(API의 `Grant.key`)다. [id와 key의 규칙](#적어-둘-규칙)에 든다 |
 | `st_tool_calls.allowed_by`(`gate`, `approval`, `grant`), `grant_id`, `account` | 호출이 어떻게 허용됐는지, 어느 기억한 승인인지, 어느 계정인지 |
+| wire의 `metadata.stonetread.allowedBy`와 `approvedBy`, Rust의 `Message::allowed_by`와 `approved_by` | 실행한 호출의 결과가 싣는 것: 그 호출이 어떻게 허용됐는지와 누가 승인했는지. 앞의 것은 위의 컬럼과 같은 값이고, 뒤의 것은 `cx.approved_by()`와 같은 사람이다 |
 | tool call의 상태 `denied` | gate가 거절했다. 사람이 거절한 것은 `rejected`다 |
 | `ANSWER_NOT_ALLOWED`, `REMEMBER_NOT_OFFERED`, `TOOLSET_ACCOUNT_CHANGED` | 새 오류 코드. Python은 `AnswerNotAllowedError`, `RememberNotOfferedError`, `ToolsetAccountChangedError` |
 
@@ -197,6 +198,7 @@ API 문서, 설계 문서, 예제 8개, 그리고 AG-UI 1.0.2의 타입 정의�
 | `agui::InputLimit` | `agui::Input`의 본문 한도. 기본은 16 MiB이고 route가 `InputLimit::mib(n)`로 바꾼다 |
 | `agui::frame` | 구독의 프레임 하나를 SSE의 글로 만드는 함수 |
 | `agui::Message` | AG-UI의 메시지. 클라이언트가 가진 것이고 `stonetread::Message`가 아니다 |
+| `Runtime::respond` | agent 하나가 AG-UI 요청 하나에 답하게 하고 그 스트림을 준다. 이 프레임워크의 짝말(agent는 요청을 받고 응답을 준다, 표의 12번)을 따르고, `receive`, `run`, `answer`처럼 동사 하나다. `receive_and_run`은 하는 일 셋 가운데 둘만 말하고, `run_stream`은 `run`에 스트림이 붙은 것으로 읽혀 AG-UI 요청과 `resume`을 읽는다는 것을 감춘다. `serve`, `handle`, `run_request`는 이미 있는 이름(`axum::serve`, `RunHandle`, `RunRequest`)과 섞인다 |
 | `stonetread::sentences`, `PERMISSION_NOT_CHECKED` | 엔진이 모델에게 주는 글 가운데 공개된 것. `PERMISSION_NOT_CHECKED`는 gate가 실패한 호출의 거절 이유다 |
 | `stonetread::model` | 모델 제공자를 쓰고 만드는 데 드는 타입(모델 요청, 응답 조각, 제공자 목록). core의 `model`을 다시 내놓는다 |
 | `ScriptedProvider`의 `script`, `requests_for` | 모델 하나의 따로 된 대본과, 그 모델이 받은 요청 |
@@ -281,7 +283,7 @@ API 문서, 설계 문서, 예제 8개, 그리고 AG-UI 1.0.2의 타입 정의�
 표 전체를 제안대로 바꾸기로 했다. 따로 확인을 구했던 셋도 제안대로다.
 
 - **wire의 이름(표의 10번).** `metadata.stonetread` 아래의 `author`, `messageSeq`, `incomplete`,
-  `questionId`, 이벤트 이름 `stonetread.message`, activity 종류 `stonetread.question`. 6단계에서 이벤트 이름
+  `questionId`(2026-11-16에 `allowedBy`, `approvedBy`가 더해졌다), 이벤트 이름 `stonetread.message`, activity 종류 `stonetread.question`. 6단계에서 이벤트 이름
   `stonetread.interrupts`가 더해졌다. 웹이 지금
   `metadata.author`를 읽고 있어서(`nodeul-web/src/lib/messages.ts`), 서버가 새 이름을 내보내기 시작할 때
   웹을 함께 바꾼다. 아직 바꾸지 않았다.

@@ -364,7 +364,7 @@ messages
 - **숨은 메시지는 그 run이 답할 메시지 뒤에 온다.** run이 시작할 때 thread의 끝에 붙으므로, 지영의
   메시지(#40)보다 순번이 늦다.
 - 모델에게는 user 역할로 가되, 사람이 한 말이 아니라 프레임워크가 전하는 것이라고 표시된다. 그 안의
-  글은 `RecentRuns`가 만들고, 위는 한 예다. 지영의 이름은 `receive`가 받은 글쓴이(`Author`)에서, AA의 이름은 agent에서 온다.
+  글은 `RecentRuns`가 만들고, 위는 한 예다. 지영의 이름은 `receive`가 받은 글쓴이(`Author`)에서, AA의 이름은 agent에서 온다. 그 메시지에는 표시(`framework`가 `hidden_message`)도 붙어 있어서, 모델 제공자는 앞의 글을 맞춰 보지 않고 그것을 안다.
 - **사람의 화면에는 없다.** `snapshot`에는 #41이 없다. `stored_messages`에는 있고, `visible`이 거짓,
   `for_agent`가 AA다. AA가 무엇을 알고 답했는지는 여기서 본다.
 - **틈이 없다.** run 요약은 run 종료와 함께 저장되고, B의 run은 시작할 때 저장된 것을 읽는다. 반대로

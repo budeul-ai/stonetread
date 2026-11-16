@@ -337,7 +337,9 @@ async def send_mail(ctx: ToolContext, to: str, subject: str, body: str) -> str:
 모델의 답은 조각이 몰려서 온다. 그대로 내보내면 화면이 덜컥거린다. `OutputSpeed`는 쓰기 주기마다 내보낼 글자
 수를 정한다. 초당 40자에 쓰기 주기가 100ms면 4자씩이다. 모델이 더 빨리 써서 밀린 글자가 `max_lag`보다
 오래 걸리게 되면 따라잡도록 빨라진다. 순서는 바뀌지 않는다. 답 뒤에 온 tool call은 답이 다 나간 뒤에
-나간다.
+나간다. 속도를 정하지 않았으면 한 쓰기 주기 안에 온 것이 메시지마다 내용 이벤트 하나로 나간다. 엔진이 같은 메시지의
+이어진 조각을 저장하기 전에 이어 붙이기 때문이다(하나가 64 KiB를 넘지 않을 만큼). 속도를 맞추는 길은 이어 붙이기로
+바뀌지 않는다.
 
 속도는 이 순서로 찾고, 먼저 찾은 것을 쓴다.
 
@@ -445,7 +447,8 @@ Agent(
 ## 오래된 이벤트
 
 **끝난 run의 이벤트는 24시간 뒤에 지운다**([결정 J](../design/decisions.md)). `st_events`는 내보낸 AG-UI
-이벤트를 한 행에 하나씩 쌓고, 같은 글의 메시지보다 스무 배쯤 크다. 지워도 대화 내역은 메시지에 남는다.
+이벤트를 한 행에 하나씩 쌓고, 같은 글의 메시지보다 스무 배쯤 크다(모델의 조각마다 이벤트였던 2026-11-15에 잰 것이고,
+조각을 잇게 된 뒤로는 다시 재지 않았다). 지워도 대화 내역은 메시지에 남는다.
 
 지우는 방법은 이렇다. 지우는 쪽은 thread 행을 먼저 잡고, 도는 run의 이벤트는 지우지 않고, 조금씩 나눠 지운다. 지운 위치는 `st_threads.last_pruned_event_seq`에 적고([저장부](../design/storage.md)), 지운
 범위를 가리키는 `after`는 `join`으로 바뀐다([출력부](../design/output.md#시작하는-방법)).
@@ -481,6 +484,7 @@ run에 관해 프레임워크가 남기는 줄이다.
 | warn | `run lease lost; stopping its body` | thread, run, attempt, 까닭. 다른 프로세스가 지운 thread의 run도 이것이다 |
 | info | `the run's thread was deleted; stopping its body` | thread, run, attempt. 이 프로세스가 run이 있는 thread를 지웠을 때 |
 | warn | 도구가 패닉했다 | thread, run, 도구, 호출. 호출은 `failed`이고 일어난 일은 모르며, 다시 실행할지 묻지 않는다 |
+| warn | ``a tool's custom event uses StoneTread's own prefix `stonetread.`; it is not passed on`` | thread, run, 호출, 이름. 호출마다 한 번. 도구의 custom 이벤트 이름이 `stonetread.`로 시작해서, 그 이벤트는 저장하지도 화면에 보내지도 않았다 |
 | error | observer를 그만두었다 | observer, run, 시도 횟수, 마지막 오류 |
 
 Python 바인딩은 logger `logging.getLogger("stonetread")`에 남긴다.

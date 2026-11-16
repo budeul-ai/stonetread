@@ -25,8 +25,8 @@ impl Db {
         let members = self.thread_members(thread).await?;
         let live: Vec<&Instance> = members.instances.iter().filter(|i| i.is_active()).collect();
 
-        // 사람 1명과 인스턴스 1개뿐이면 호명 없이 답한다.
-        if members.users.len() == 1 && members.instances.len() == 1 {
+        // 사람 1명과 인스턴스 1개뿐이면 호명 없이 답한다. 새 메시지가 없으면(같은 요청이 다시 왔다) 아무도 답하지 않는다.
+        if members.users.len() == 1 && members.instances.len() == 1 && !messages.is_empty() {
             return Ok(live.iter().map(|i| i.key()).collect());
         }
 

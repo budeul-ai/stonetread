@@ -4,6 +4,7 @@
 > 일부는 아직 코드에 없다. 무엇을 돌려 보았는지는 [상태](../status.md)에 있다.
 
 AG-UI 엔드포인트 다섯 개와 run 하나의 상태를 읽는 엔드포인트를 axum과 FastAPI로 만든다. Agent Navigator 서버의 모양이다.
+agent가 하나뿐인 서버는 요청을 `Runtime::respond` 한 번으로 받는다([agent가 하나인 서버](#agent가-하나인-서버)).
 
 StoneTread는 HTTP 서버를 갖지 않는다. 앱이 자기 서버(axum, FastAPI)에 엔드포인트를 만들고, 그
 안에서 `Runtime`을 부른다. 인증과 "이 사람이 이 대화를 볼 수 있는가"는 앱의 일이다.
@@ -19,7 +20,120 @@ StoneTread는 HTTP 서버를 갖지 않는다. 앱이 자기 서버(axum, FastAP
 | `POST /threads/{id}/stop` | 도는 run과 줄 선 run을 멈춘다 | 중지 버튼 |
 | `GET /threads/{id}/runs/{run_id}` | run 하나의 지금 상태(`"running"`, `"succeeded"` 같은 문자열). 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run이면 404 | run id만 가진 화면이나 일 |
 
-## 서버
+## agent가 하나인 서버
+
+agent 하나가 모든 요청에 답하는 서버는 `/runs`를 `Runtime::respond` 한 번으로 받는다. Python에는 아직 `respond`가
+없다(Python 바인딩이 멈춰 있다).
+
+**Rust**
+
+```rust
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::Router;
+use stonetread::agui;
+use stonetread::prelude::*;
+
+#[derive(Clone)]
+struct App {
+    runtime: Runtime, // 값싸게 복제되는 핸들이다
+    db: Db,
+}
+
+#[derive(serde::Deserialize)]
+struct After {
+    after: Option<u64>, // 클라이언트가 적용한 마지막 순번
+}
+
+/// 요청을 받고, assistant의 run을 시작하고, 이어지는 이벤트를 준다.
+async fn run(
+    State(app): State<App>,
+    me: User,
+    Path(thread): Path<ThreadId>,
+    Query(q): Query<After>,
+    agui::Input(request): agui::Input,
+) -> Result<agui::Sse, ApiError> {
+    app.db.require_member(&thread, &me).await?;
+    let events = app.runtime.respond(&thread, "assistant", &request, &me.author(), q.after).await?;
+    Ok(agui::sse(events))
+}
+
+/// run이 도는 중에 온 메시지와 답을 받는다. 스트림을 주지 않으므로 respond가 아니라 둘을 부른다.
+async fn post_message(
+    State(app): State<App>,
+    me: User,
+    Path(thread): Path<ThreadId>,
+    agui::Input(request): agui::Input,
+) -> Result<StatusCode, ApiError> {
+    app.db.require_member(&thread, &me).await?;
+    let received = app.runtime.receive(&thread, &request, &me.author()).await?;
+    if !received.messages.is_empty() {
+        app.runtime
+            .run(RunRequest::new(&thread, "assistant")
+                .client_tools(received.client_tools)
+                .requested_by(me.author()))
+            .await?;
+    }
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let db = Db::connect(&std::env::var("DATABASE_URL")?).await?;
+    let store = MysqlStore::connect(&std::env::var("DATABASE_URL")?).await?;
+    store.migrate().await?;
+    let agent = Agent::builder("assistant")
+        .model("qwen3.7-plus")
+        .instructions("너는 짧고 정확하게 답하는 조수다.")
+        .build()?;
+    let runtime = Runtime::builder()
+        .store(store)
+        .model_provider(qwen_cloud()?)
+        .agent(agent)
+        .build()
+        .await?;
+
+    // events, history, stop, run_status는 agent를 고르지 않으므로 아래 서버의 것을 그대로 붙인다.
+    let router = Router::new()
+        .route("/threads/{thread}/runs", post(run))
+        .route("/threads/{thread}/messages", post(post_message))
+        .with_state(App { runtime: runtime.clone(), db });
+
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            runtime.shutdown().await;
+        })
+        .await?;
+    Ok(())
+}
+```
+
+- **`respond`는 세 부름이다.** 요청을 `receive`처럼 저장하고, 요청에 사람의 새 메시지가 있으면 그 agent의 run을
+  시작하고, thread가 한가해질 때까지의 이벤트를 준다. run은 화면이 이 요청에 내놓은 도구를 받는다(빈 목록이면 없다).
+  `after`가 없으면 스트림은 `join`으로 시작한다.
+- **agent는 언제나 이름으로 준다.** 프레임워크는 agent를 고르지 않는다. 그 이름의 agent가 없으면 부름은 성공하고,
+  run이 `AGENT_NOT_FOUND`로 실패해 스트림에 `RUN_ERROR`가 나온다. 이름이 id의 규칙에 맞지 않으면 아무것도 저장하기
+  전에 `INVALID_ID`다.
+- **새 메시지가 없는 요청은 run을 시작하지 않는다.** 답이나 클라이언트 도구의 결과만 실은 요청은 `receive`가 줄
+  세운 run이 이어 가고, 두 번 온 같은 요청에는 한 번만 답한다. 스트림은 그래도 받는다.
+- **오류는 `?` 하나다.** `ApiError`의 `From`이 [표](#오류를-http-상태로)대로 상태를 고른다. 답할 수 없는 사람의 답은
+  403이고, 아무것도 저장되지 않는다.
+- **저장과 시작은 두 번의 쓰기다.** 그 사이에 프로세스가 끝나거나 저장소가 실패하면 `respond`는 오류를 돌려주고(끝난
+  프로세스는 아무것도 돌려주지 못한다), 메시지는 저장되고, 그 메시지에 답하는 run은 없다. 같은 요청을 다시 보내도 새
+  메시지가 없어 run을 시작하지 않는다. 그 메시지는 사람이 다시 쓸 때 thread의 다음 run이 읽는다. 메시지를 답 없이 두면
+  안 되는 앱은 `receive`와 `run`을 직접 부르고, `run`이 실패하면 다시 부른다.
+- **둘을 직접 부를 때.** `respond`는 agent 하나가 요청 하나에 답하게 한다. 메시지 하나에 agent 여럿이 답하거나, 앱이
+  메시지를 보고 agent를 고르거나, run 사이에 순서가 필요하면(`starts_after`), 아래의 서버처럼 `receive`, `run`,
+  `subscribe`를 직접 부른다. 화면의 도구 가운데 일부만 넘기거나, run에 스킬이나 run id를 정하거나, 스트림이 없을
+  때(`POST /messages`, 위의 `post_message`)도 그렇다.
+- 나머지 엔드포인트(`events`, `history`, `stop`, `run_status`)는 agent를 고르지 않으므로 아래 서버의 것과 같다.
+
+## agent가 여럿인 서버
+
+메시지를 보고 누가 답할지를 앱이 고르는 서버다. Agent Navigator가 이렇다.
 
 **Rust**
 
@@ -386,6 +500,9 @@ async def run_status(thread: str, run_id: str, me: User = Depends(current_user))
 `after`가 없으면 응답은 `join`으로 시작한다. 지금 상태 전체를 먼저 받고 그 뒤를 받는다. 화면이 이미
 가진 것을 다시 받으면 글자가 두 번 붙으므로, 위치를 아는 화면은 언제나 보낸다.
 
+agent가 하나인 서버에서는 1부터 5까지가 `respond` 안에서 일어난다. 3번의 agent는 handler가 준 이름이고, 사람의 새
+메시지가 있을 때만 run이 생긴다.
+
 요청에 질문의 답이나 클라이언트 도구의 결과가 있었다면, `receive`가 그것도 저장하고 그 도구를 부른
 agent의 run을 줄에 세운다. 답은 저장하기 전에 확인한다. 답한 사람(`by`)이 그 질문에 답할 수 없으면(기본은 물은
 run을 시킨 사람, toolset 계정의 주인이 있으면 그 주인) 요청의 것은 새 메시지까지 아무것도 저장되지 않고
@@ -436,12 +553,12 @@ run을 시킨 사람, toolset 계정의 주인이 있으면 그 주인) 요청�
 | 코드 | 어디서 | 상태 |
 | --- | --- | --- |
 | `INVALID_ID`, `INVALID_ARGUMENT` | 모든 부름 | 400 |
-| `REMEMBER_NOT_OFFERED` | `receive`, `answer` | 400 |
-| `ANSWER_NOT_ALLOWED` | `receive`, `answer` | 403 |
+| `REMEMBER_NOT_OFFERED` | `receive`, `respond`, `answer` | 400 |
+| `ANSWER_NOT_ALLOWED` | `receive`, `respond`, `answer` | 403 |
 | `THREAD_NOT_FOUND`, `RUN_NOT_FOUND` | `cancel`, `run_handle`, run handle에서 읽기 | 404 |
 | `QUESTION_NOT_PENDING` | `answer` | 409 |
-| `THREAD_ARCHIVED` | `run`, `receive`, `append`, `answer` | 409 |
-| `THREAD_DELETED` | `run`, `receive`, `subscribe`, `snapshot` | 410 |
+| `THREAD_ARCHIVED` | `run`, `receive`, `respond`, `append`, `answer` | 409 |
+| `THREAD_DELETED` | `run`, `receive`, `respond`, `subscribe`, `snapshot` | 410 |
 | `SHUT_DOWN` | 이 프로세스가 `shutdown()`을 마친 뒤, 실행부가 필요한 모든 부름 | 503 |
 | 그 밖 | | 500 |
 
@@ -481,7 +598,8 @@ Python은 위의 `STATUS`와 `StoneTreadError`의 처리기 하나로 같은 표
 
 - **받는 것은 `/runs`와 같다.** 요청의 모양도 `RunAgentInput`이고(본문은 같은 `agui::Input`으로 읽는다) `receive`와 `run`을 부르는 것도 같다.
   다른 것은 SSE를 돌려주지 않는다는 것뿐이다. 그 화면에는 이미 열린 스트림(자기가 시작한 run의 응답이나
-  thread 구독)이 있어서, 보낸 메시지와 그 뒤의 일은 그 스트림으로 온다.
+  thread 구독)이 있어서, 보낸 메시지와 그 뒤의 일은 그 스트림으로 온다. agent가 하나인 서버의 `/messages`도
+  `respond`가 아니라 `receive`와, 새 메시지가 있을 때의 `run`이다(위의 `post_message`).
 - **`received.answers`와 `received.messages`.** 메시지의 `metadata.stonetread.questionId`에 질문의 id가
   실려 있으면 `receive`가 그것을 답으로 읽는다. 답은 프레임워크가 물은 agent에게 전하므로 앱이 할 일이
   없다(`answers`). 나머지는 보통 메시지이고, 누가 답할지는 앱이 고른다(`messages`).
@@ -527,7 +645,7 @@ class ThreadAgent extends HttpAgent {
   한다. 셋이 한 요청에 함께 올 수 있어서(CopilotKit은 승인의 답과 클라이언트 도구의 결과를 한 요청에
   보낸다) 따로 처리하면 하나를 놓친다. 그래서 요청을 통째로 받는 `receive` 하나로 둔다.
 - **누가 답할지는 앱이 정한다.** 프레임워크는 호명 규칙을 모른다. `receive`는 저장만 하고 run을
-  고르지 않는다.
+  고르지 않는다. agent가 하나여도 handler가 그 이름을 준다. `respond`도 고르지 않는다.
 - **질문에 답해도 되는 사람은 프레임워크가 본다.** 화면의 승인 카드에서 온 답(`resume`)과 앱의 답
   엔드포인트에서 온 답(`answer()`)이 같은 확인을 지난다. 안 되는 답이 든 요청은 통째로 받지 않으므로, 핸들러는
   `ANSWER_NOT_ALLOWED`를 403으로, `REMEMBER_NOT_OFFERED`를 400으로 바꾸기만 한다. 규칙을 바꾸려면 `Runtime`에 `may_answer`를 준다.

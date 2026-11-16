@@ -50,6 +50,7 @@ StoneTread는 agent 플랫폼 서비스를 만드는 프레임워크다. Rust로
 | | [이름 검토 보고서 (원문)](reference/naming-review-report.md) | 이름에 대한 지적 18건과 용어 표 |
 | | 스킬 분석 보고서 (원문): [Google ADK 2](reference/skills-adk-report.md), [hcx-adk](reference/skills-hcx-adk-report.md), [OpenBot](reference/skills-openbot-report.md) | 세 곳이 스킬을 어떻게 설계했는지. 영어 |
 | | 권한 분석 보고서 (원문): [hcx-adk](reference/permissions-hcx-adk-report.md), [OpenBot](reference/permissions-openbot-report.md), [Google ADK 2](reference/permissions-adk-report.md) | 세 곳이 승인과 권한을 어떻게 설계했는지, 그리고 hcx-adk의 의도. 영어 |
+| | [A2UI와 질문, 승인](reference/a2ui-questions.md) | 질문과 승인을 A2UI로 그릴 수 있는지의 분석(2026-11-16). 구현한 것은 없고, 정할 것은 사용자의 것이다 |
 
 ## 용어
 

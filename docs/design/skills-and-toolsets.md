@@ -96,7 +96,8 @@ meeting-notes/
 읽을 때 확인하는 것이다. 맞지 않으면 일부만 받지 않고 그 스킬 전체를 거절한다.
 
 - `name`은 소문자, 숫자, 하이픈으로 64자까지이고 디렉터리 이름과 같다. `description`은 비어 있지 않고
-  1,024자까지다.
+  1,024자까지다. 본문도 비어 있지 않아야 한다: 머리말만 있는 `SKILL.md`는 받지 않는다("skill `x` needs a body").
+  코드로 만든 스킬도 본문이 비었거나 공백뿐이고 `.loader(..)`가 없으면 `Agent::build()`가 거절한다.
 - 머리말의 모르는 열쇠는 받아 둔다(`front_matter()`로 머리말 전체를 읽는다). 다른 실행기용으로 쓴 스킬도 읽을 수
   있어야 한다. `allowed-tools`,
   `license`, `compatibility`는 읽어 두기만 하고 쓰지 않는다. 호출을 물을지, 거절할지는 코드인 gate(도구의,
@@ -107,7 +108,7 @@ meeting-notes/
 - `Skill::from_dir`은 로컬 디렉터리를 `std::fs`로 읽는다. `stonetread-core`가 하는 파일 읽기는 이것 하나다.
   규칙에 맞지 않으면 어느 규칙인지를 말하며 그 스킬 전체를 받지 않는다(`INVALID_ARGUMENT`).
 - **지문**은 본문, 그리고 경로 순서대로 파일마다 경로, NUL, 글, NUL을 이어 그 위에 낸 SHA-256을 소문자 16진수로
-  쓴 것이다. `Skill::lazy`의 지문은 그것이 가져온 본문의 지문이고, 아직 가져오지 않았으면 agent 스냅숏에 지문이
+  쓴 것이다. `.loader(..)`로 만든 스킬의 지문은 그것이 가져온 본문의 지문이고, 아직 가져오지 않았으면 agent 스냅숏에 지문이
   없다.
 - 디렉터리에서 읽을 때 symlink를 따라가지 않고, 파일이 그 스킬의 디렉터리 안에 있는지 확인한다. hcx-adk의
   확인을 딸린 파일에도 적용한다.
@@ -135,7 +136,7 @@ meeting-notes/
   저장되지 않으므로, 같은 thread의 다른 agent는 보지 않는다.
 - **본문은 도구로 읽는다.** `read_skill(name)`이 JSON 객체 `{"name", "body", "files", "fingerprint"}`를
   돌려준다. 본문, 읽을 수 있는 글 파일의 목록, 읽은 판의 지문이다. `name`은 그 agent가 가진 스킬 이름만
-  받는다. `Skill::lazy`로 만든 스킬에는 딸린 파일이 없어서 `files`가 비어 있다.
+  받는다. `.loader(..)`로 만든 스킬에는 딸린 파일이 없어서 `files`가 비어 있다.
 - **딸린 파일도 도구로 읽는다.** `read_skill_file(name, path)`가 글 파일 하나의 글을 그대로 돌려준다. 경로는 스킬을
   읽을 때 만들어 둔 목록에서 찾는다. 모델이 준 경로로 파일시스템을 읽지 않으므로 디렉터리 밖으로 나갈 길이
   없다. 글이 아닌 파일은 목록에 없고 읽을 수 없다. 읽는 크기에 한도가 있다.
@@ -148,7 +149,7 @@ meeting-notes/
   다시 싣지 않는다.
 - **사람이 고를 수 있다.** 앱이 run을 시작하면서 스킬의 이름을 주면, 그 스킬의 본문이 그 run의 지침에
   들어간다. 화면의 `/이름` 같은 것이 이것을 쓴다. 그 agent가 가진 스킬만 되고, 메시지는 바뀌지 않는다.
-  없는 스킬을 고르면 그 run은 시작할 때 `SKILL_NOT_FOUND`로 실패한다. 고른 스킬이 `Skill::lazy`이고 그 본문을
+  없는 스킬을 고르면 그 run은 시작할 때 `SKILL_NOT_FOUND`로 실패한다. 고른 스킬이 `.loader(..)`로 만든 것이고 그 본문을
   가져오지 못해도 같다. 스킬의 목록은 agent를 조립해야 나오므로 `run()`을 부를 때에는 확인할 수 없다.
 - **읽은 것이 기록이다.** "이 스킬이 켜져 있다"는 상태는 두지 않는다. `read_skill`의 결과가 보통의 도구
   결과로 thread에 저장되고, 거기에 읽은 판의 지문이 있다. 그래서 어느 run이 어느 판을 읽고 답했는지가
@@ -175,11 +176,11 @@ meeting-notes/
 let agent = Agent::builder("assistant")
     .model("qwen3.7-plus")
     .skill(Skill::from_dir("skills/meeting-notes")?)              // SKILL.md와 딸린 파일을 읽고 확인한다
-    .skill(Skill::new("tone", "답하는 말투", "존댓말로 짧게 답한다.").preload())   // 지침에 미리 싣는다
-    .skill(Skill::lazy("release", "릴리스를 내는 방법", move || {                     // 본문은 읽을 때 가져온다
+    .skill(Skill::builder("tone").description("답하는 말투").body("존댓말로 짧게 답한다.").build().preload())   // 지침에 미리 싣는다
+    .skill(Skill::builder("release").description("릴리스를 내는 방법").loader(move || {   // 본문은 읽을 때 가져온다
         let db = db.clone();
         async move { db.skill_body("release").await }
-    }))
+    }).build())
     .build()?;
 
 // 사람이 스킬을 골랐을 때. 그 run의 지침에 본문이 든다.
@@ -215,7 +216,7 @@ Agent Navigator의 `AgentResolver`는 Agent의 기본 스킬과 인스턴스가 
 | --- | --- | --- |
 | 스크립트 실행 | ADK | sandbox가 설계 밖이다. 넣게 되면 인자를 구조로 받고 격리된 실행기에서만 한다 |
 | 스킬이 도구를 켜기, 켜고 끄는 상태와 수명 | ADK | 대화 도중에 도구 목록이 바뀐다. ADK에서도 실험 기능이고 기본은 꺼져 있다 |
-| 원격 registry에서 스킬 찾기 | ADK | 모델이 고른 원격 스킬이 검토 없이 들어온다. 앱의 저장소에서 가져오는 것은 `Skill::lazy`로 된다 |
+| 원격 registry에서 스킬 찾기 | ADK | 모델이 고른 원격 스킬이 검토 없이 들어온다. 앱의 저장소에서 가져오는 것은 `.loader(..)`로 만든 스킬로 된다 |
 | agent가 스킬을 쓰거나 대화에서 배우기 | OpenBot | 믿을 수 없는 글이 다음 run의 지침이 되는 길이다. 넣게 되면 사람이 전문을 보고 확인하는 단계를 둔다 |
 | 스킬로 그 run의 도구를 고르기 | OpenBot | 스킬에 뜻이 하나 더 생기고 run마다 모델 호출이 하나 더 든다. 도구를 줄이는 것은 따로 다룬다 |
 | 스킬을 쓸 때마다 권한 묻기 | hcx-adk | 쓰이지 않았다. 막을 곳은 도구 호출이다 |
@@ -601,7 +602,7 @@ toolset도 `.toolset(..)`로 하나씩 붙여도 되고 `.toolsets([..])`로 한
 
 | 곳 | 생기는 것 |
 | --- | --- |
-| API | `Skill`(`from_dir`, `new`, `lazy`, `preload`), agent의 `.skill`과 `.toolset`. trait `Toolset`과 `McpToolset`, 인증 정보 resolver가 받는 `CredentialRequest`. 들어 있는 도구 `read_skill`, `read_skill_file`. `RunRequest`의 `.skill(name)`. `McpToolset`의 `.account(..)`, `.account_owner(..)`, `.header(..)`, `.tool_list_ttl(..)`. 오류 코드 `SKILL_NOT_FOUND`, `TOOLSET_UNAUTHORIZED`, `TOOLSET_UNAVAILABLE`, `TOOLSET_TOOL_CHANGED`, `TOOLSET_ACCOUNT_CHANGED`, `TOOL_NAME_CONFLICT` |
+| API | `Skill`(`from_dir`, `builder`, `preload`), agent의 `.skill`과 `.toolset`. trait `Toolset`과 `McpToolset`, 인증 정보 resolver가 받는 `CredentialRequest`. 들어 있는 도구 `read_skill`, `read_skill_file`. `RunRequest`의 `.skill(name)`. `McpToolset`의 `.account(..)`, `.account_owner(..)`, `.header(..)`, `.tool_list_ttl(..)`. 오류 코드 `SKILL_NOT_FOUND`, `TOOLSET_UNAUTHORIZED`, `TOOLSET_UNAVAILABLE`, `TOOLSET_TOOL_CHANGED`, `TOOLSET_ACCOUNT_CHANGED`, `TOOL_NAME_CONFLICT` |
 | 실행부 | `ContextBuilder`가 스킬 목록을 지침 끝에 붙인다. agent를 조립할 때 toolset의 도구 목록을 읽어 도구에 더한다. `ToolExecutor`가 toolset 도구를 gate, 인증 정보, 호출 순서로 실행하고, 승인된 호출은 실행 직전에 도구, schema, 계정, gate를 차례로 다시 본다 |
 | agent 스냅숏 | 스킬의 이름, 설명, 내용의 지문. 미리 싣는 스킬의 본문. toolset의 이름, 그 도구들의 이름과 schema, 서버와 맺은 MCP 판. secret은 없다 |
 | 저장부 | toolset을 위한 새 테이블은 없다. `st_tool_calls.runs_on`에 `toolset`이 는다. 어디서 실행됐는지가 서버, 클라이언트, toolset 셋이 된다. 계정의 이름표는 `st_tool_calls.account`에 적힌다. 기억한 승인(`st_grants`)은 권한의 테이블이고 toolset 도구에도 쓰인다. 세션 id는 저장하지 않는다 |

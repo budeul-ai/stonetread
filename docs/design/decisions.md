@@ -5,11 +5,12 @@
 
 ## 합의된 것
 
-12를 빼면 모두 2026-11-15에 정해졌다. 12는 2026-11-16에 제안대로 정해졌다. 숫자로 된 것은 1차 제안에 받은 답이고, 번호는 1차 제안의 결정
+12와 S를 빼면 모두 2026-11-15에 정해졌다. 12는 2026-11-16에 제안대로 정해졌고 같은 날 사용자가 바꿨다. S는
+2026-11-16에 사용자가 정했다. 숫자로 된 것은 1차 제안에 받은 답이고, 번호는 1차 제안의 결정
 번호다. A~D는 그 답을 반영한 2차 제안에서 생긴 결정이고, 같은 날 제안대로 합의됐다. E~M은 설계 검토,
 기다리지 않는 질문, 이름 검토에서 생긴 결정이고 아래 [두 번째 표](#e부터-m까지)에 있다. 그 뒤의
 [N과 O](#n과-o-스킬과-toolset)는 스킬과 toolset, [Q](#q-권한)는 권한, [R](#r-toolset)은 toolset의 이름과 MCP 범위의
-결정이다.
+결정이다. [S](#s-구현-뒤에-정한-것)는 구현 뒤의 검토와 dogfooding이 남긴 것을 정한 것이다.
 
 | 결정 | 답 | 설계에서 바뀌는 것 |
 | --- | --- | --- |
@@ -18,7 +19,7 @@
 | 3. 다음 run에 전달하는 방법 | 숨은 메시지 | 프레임워크가 숨은 메시지를 저장하고 한 번만 넣는다 |
 | 5. thread 구독 | 방향 유지. "표준 `HttpAgent`가 아니게 되는 것이 치명적인가"에는 아니라고 답한다 | 웹은 `HttpAgent`를 상속해 `connect()` 하나를 더한다 |
 | 9. 서버 여러 대 | pod가 여럿이고, 한 pod가 죽으면 다른 pod가 이어서 한다. 진행 중이던 일의 일부는 잃어도 된다 | 순번과 방송이 pod의 메모리에서 DB로 간다. run마다 맡은 pod와 담당 기한(lease)을 둔다 |
-| 12. 승인된 도구의 결과 모양 | 사람이 승인해서 실행된 호출의 결과는 `{"approved": true, "result": ..}`이고, 실행이 실패했으면 `"result"` 대신 `"error"`다. gate나 기억한 승인이 연 호출은 도구의 결과 그대로다. 웹은 결과가 `{"approved": true}`이면 승인으로 그린다. 1차에서 열려 있다가 2026-11-16에 제안대로 정해졌다 | 바뀌는 것은 없다. 4단계가 이 모양으로 만들었다. [실행부](runtime.md#agent-loop-run-하나가-무엇을-하는가) |
+| 12. 승인된 도구의 결과 모양 | 결과의 모양은 하나다. 실행하고 돌아온 호출의 결과는 누가 열었든(사람의 승인, 기억한 승인, gate) 도구의 출력 그대로이고, 실행하지 않았거나 결과가 오지 않았으면 프레임워크의 정해진 문장이다. 감싸는 모양은 없다. 실패한 호출도 승인됐는지와 상관없이 실패의 글만 읽는다. 누가 열었는지(`allowedBy`: `approval`, `grant`, `gate`)와 누가 승인했는지(`approvedBy`)는 실행하고 돌아온 호출(성공, 실패, 도구가 스스로 멈췄다고 한 것)의 결과에만, `TOOL_CALL_RESULT`와 저장된 tool 메시지의 `metadata.stonetread`에 실리고(결과를 모른다는 문장, 거절, 만료, `ask_user`, 클라이언트 도구의 결과에는 없다), tool call의 기록(`allowed_by`, `grant_id`)에도 그대로 있다. 모델은 글만 읽는다. 1차에서 열려 있다가 2026-11-16에 제안대로 정해졌고(`{"approved": true, "result": ..}`), 같은 날 dogfooding(D14) 뒤에 사용자가 하나의 모양으로 바꿨다 | 승인된 호출의 결과가 같은 도구의 다른 호출과 같은 글이 되고, agent의 `tool_result_limit` 안에 든다. 웹은 승인을 결과의 글이 아니라 metadata로 그린다. 그 전에 저장된 결과는 옛 글 그대로 두고 옮기지 않는다(배포된 것이 없다). [실행부](runtime.md#agent-loop-run-하나가-무엇을-하는가), [출력부](output.md#표준-클라이언트가-스트림에-요구하는-것) |
 | 13. Python 바인딩의 범위 | Python 함수로 도구를 정의하는 데까지. ADK처럼 Python으로 앱을 만들 수 있어야 한다 | Python에서 구현하는 확장점은 넷(도구, agent 조립, run 전, run 후). 모델 제공자와 저장소는 Rust로만. 표면은 [Rust와 Python API](api.md)에 있다 |
 | 14. crate 나누기 | 나눈 채로 둔다. 지금은 6개다: `stonetread-core`, `stonetread-model-provider`, `stonetread-store`, `stonetread-agui`, `stonetread-engine`, 그리고 앱이 쓰는 `stonetread`. Python 바인딩(`stonetread-py`)과 MCP 구현(`stonetread-mcp`, O1)이 더 생긴다. `#[tool]`을 위한 proc-macro crate `stonetread-macros`도 생긴다(Rust는 proc macro를 따로 된 crate에 둬야 한다). 앱은 `stonetread`가 다시 내보낸 것을 쓴다. 한 workspace 안에서 crate마다 `Cargo.toml`을 두고, 하나로 합쳐 feature로 나누지 않는다. 1차에서 열려 있다가 같은 날 사용자가 정했다 | crate의 이름은 M에서 정해졌다. [전체 구조](overview.md#crate) |
 | A. 1번과 3번 답을 합쳐 읽은 방식 | 읽은 대로다. 프레임워크는 통로 둘(지침, 숨은 메시지)과 끝난 run의 요약을 준다. 무엇을 어느 통로로 보낼지와 어느 thread까지 볼지는 앱의 정책이다 | 메모리 문서와 그 도구는 앱(Agent Navigator)으로 간다. [기억과 context](memory.md) |
@@ -59,7 +60,7 @@ B~D를 정할 때 본 선택지와 이유다.
 M에서 따로 남은 것이 하나 있다. wire의 이름(`metadata.stonetread` 아래의 `author`, `messageSeq`,
 `incomplete`, `questionId`, 이벤트 이름 `stonetread.message`)은 웹도 함께 바뀌어야 한다. 웹은 지금
 `metadata.author`를 읽는다(`nodeul-web/src/lib/messages.ts`). 서버가 새 이름을 내보내기 시작할 때 웹을
-함께 바꾼다.
+함께 바꾼다. 12가 더한 `allowedBy`와 `approvedBy`도 웹이 읽기 시작해야 한다.
 
 이 결정들이 어디서 나왔는가.
 
@@ -129,6 +130,19 @@ M에서 따로 남은 것이 하나 있다. wire의 이름(`metadata.stonetread`
 
 구현 전의 마지막 검토(2026-11-15)에서 고친 것은 [설계 검토](review.md#4-구현-전의-마지막-검토)에 적었다. 새 결정은
 없고 결정의 수도 그대로다. J의 글만 그 검토에 맞춰 고쳤다.
+
+### S: 구현 뒤에 정한 것
+
+2026-11-16에 사용자가 정했다("작업 완료하자"). 구현 뒤의 성능 검토(F6)와 dogfooding(D25, D29)이 남긴 것, agent 하나인
+서버의 지름길, `max_steps`의 마무리 차례다. 같은 날 바뀐 12는 위의 표에 있다.
+
+| 결정 | 정한 것 |
+| --- | --- |
+| S1. 모델의 조각을 이어 붙여 쓴다 | 저장하기 전에 한 메시지(생각은 그 생각 메시지, 도구 인자는 그 호출)의 잇단 조각을 이벤트 하나로 이어 붙인다. 다른 이벤트, 구조가 바뀌는 쓰기, 글쓴이가 바뀌는 것, 쓰기 주기가 그 run의 묶음을 가져가는 것이 이어 붙이기를 끝낸다. 이은 글은 64 KiB까지이고, 조각 하나는 자르지 않는다. 순서를 바꾸거나 버리는 것은 없다. 언제나 켜져 있고 설정은 없다. 속도를 맞추는 길(`OutputSpeed`)은 그대로다. [실행부](runtime.md#이벤트-쓰기와-속도) |
+| S2. 프레임워크가 쓴 메시지의 표시 | 프레임워크가 요청에 스스로 넣는 메시지는 메시지 자체에 그 종류를 적는다: user와 tool 메시지의 `framework`(`FrameworkMessage`의 숨은 메시지, 압축 요약, 압축 요청의 대화, 대신하는 결과, 이어 가라는 글). 모델이 읽는 글은 그대로이고 머리 글도 남는다. run 요약은 숨은 메시지와 같은 종류다. 저장된 도구의 결과는 프레임워크가 쓴 문장이어도 그 호출의 결과이므로 표시가 없다. 직렬화한 요청에는 그 열쇠가 남고, 제공자는 그것을 모델 API에 보내지 않는다. [API](api.md#모델) |
+| S3. 글 여럿을 잇달아 받는 생성자 대신 빌더 | 빌더는 이름과 설명(한 가지를 말하는 글 같은 문자열 둘)이 나란히 있던 생성자를 대신한다: 둘을 바꿔 써도 컴파일되고, 모델이 읽는 것이 소리 없이 바뀌기 때문이다. `ToolSpec`, `ToolsetTool`, `Skill`, `Tool`은 `builder(name)`로 시작하고 설명과 schema나 본문을 이름 붙은 메서드로 준다(`ToolSpec::builder(n).description(d).parameters(s).build()`, `ToolsetTool::builder(n).description(d).input_schema(s).build()`, `Skill::builder(n).description(d).body(b).build()`와 `.loader(f)`, `Tool::builder(n).description(d).input_schema(s).function(f)`). 설명을 빼면 빈 글이고 schema를 빼면 인자가 없는 도구다. 확인하는 곳은 그대로다(설명이 빈 스킬은 `Agent::build()`가 거절한다). 옛 생성자 다섯(`ToolSpec`과 `ToolsetTool`의 `new`, `Skill`의 `new`와 `lazy`, `Tool`의 `function`)은 없앴다. 일부러 차례로 받는 채 두는 것은 넷이다. 바꿔 쓰면 드러나거나 바꿔 쓸 까닭이 없는 것이다: 이름표와 값의 짝(`Instruction::new(source, text)`, `SummaryOutput::new(request, response)`, `McpToolset::http(name, url)`, `.header(name, value)`, `.client_info(name, version)`), 모델이나 서버가 보낸 것을 그대로 옮기는 wire 기록(`ToolCallRequest::new(id, name, arguments)`, `ToolCall::new(id, name, arguments)`, `ChatMessage::tool(id, content)`), 바꿔 쓰면 첫 호출에서 주소가 아니어서 크게 실패하는 `OpenAiCompatible::new(name, base_url, api_key)`, 바꿔 쓰면 그것을 쓰는 시험이 실패하는 시험 도우미(`Reply::call_raw(name, arguments)`, `ScriptedToolset::tool(name, description)`). [API](api.md#도구) |
+| S4. agent 하나인 서버의 지름길 | `Runtime::respond(&thread, agent, &request, &by, after) -> Subscription`을 더한다. `receive`처럼 요청을 저장하고, 사람의 새 메시지가 왔을 때만 그 agent의 run을 시작하고, thread가 한가해지면 끝나는 스트림을 준다. agent는 언제나 이름으로 주고, run은 화면이 그 요청에 내놓은 도구를 받는다. 저장과 시작은 쓰기 둘이고 그 틈은 받아들였다(손으로 쓴 두 단계도 같다). 두 단계(`receive`, `run`, `subscribe`)는 그대로 둔다: agent 여럿, 메시지마다 고르는 agent, run의 차례, 도구 거르기, 스킬, 스트림 없는 `POST /messages`가 그것을 쓴다. Python에는 아직 없다. [API](api.md#ag-ui-요청-받기) |
+| S5. `max_steps`의 마무리 차례 | 지금은 두지 않는다. `max_steps`에 닿은 run은 지금처럼 `TOO_MANY_STEPS`로 실패한다. 코드는 바뀌지 않는다 |
 
 ## 결정이 필요한 것
 
