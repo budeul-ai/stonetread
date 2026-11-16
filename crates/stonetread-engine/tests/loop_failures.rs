@@ -1195,9 +1195,11 @@ async fn the_output_speed_is_the_runs_then_the_agents_then_the_models_then_the_e
             request = request.output_speed(speed);
         }
         let handle = h.a().engine.run(request).await.unwrap();
-        for _ in 0..50 {
-            h.a().tick_flush().await;
-        }
+        h.a()
+            .flush_until("the run to end", || async {
+                h.run(&handle.run_ref()).await.status.is_finished()
+            })
+            .await;
         handle.wait().await.unwrap();
         assert_eq!(
             h.run(&handle.run_ref())
@@ -1255,15 +1257,14 @@ async fn text_out(h: &Harness, t: &stonetread_core::ThreadId) -> String {
         .collect()
 }
 
-/// Write cycles until some of the paced text is in the log.
+/// Write cycles until some of the paced text is in the log: by time, not by a count of cycles,
+/// which could all come before the model's text reached the writer.
 async fn until_some_text(h: &Harness, t: &stonetread_core::ThreadId) {
-    for _ in 0..200 {
-        h.a().tick_flush().await;
-        if !text_out(h, t).await.is_empty() {
-            return;
-        }
-    }
-    panic!("no text came out");
+    h.a()
+        .flush_until("some text to come out", || async {
+            !text_out(h, t).await.is_empty()
+        })
+        .await;
 }
 
 #[tokio::test]

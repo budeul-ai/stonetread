@@ -1034,9 +1034,11 @@ async fn d34_the_throttle_paces_the_text_without_the_mark() {
         .run(ask(&t, "a").message(Message::user("안녕").author(alice())))
         .await
         .unwrap();
-    for _ in 0..50 {
-        h.a().tick_flush().await;
-    }
+    h.a()
+        .flush_until("the run to end", || async {
+            h.run(&run.run_ref()).await.status.is_finished()
+        })
+        .await;
     run.wait().await.unwrap();
     let (stored, streamed) = agent_texts(&h, &t).await;
     assert_eq!(stored, ["hello there"]);

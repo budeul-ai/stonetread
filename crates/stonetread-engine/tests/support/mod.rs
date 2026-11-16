@@ -56,6 +56,47 @@ impl Pod {
     pub fn kill(&self) {
         self.control.kill();
     }
+
+    /// Sweeps until `done` holds; fails the test after [`PATIENCE`]. For a sweep whose work is
+    /// there only once the engine has done what follows something the test saw: a body that
+    /// returned is let go, a finished run frees its place, after the test sees its end. One sweep
+    /// can come before that, and nothing sweeps again (the timing audit of 2026-11-16).
+    pub async fn sweep_until<F, Fut>(&self, what: &str, done: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        tick_until(what, || self.tick_sweep(), done).await;
+    }
+
+    /// Write cycles until `done` holds; fails the test after [`PATIENCE`]. For paced text whose
+    /// arrival in the writer the test cannot see: a fixed number of cycles can all come before it.
+    pub async fn flush_until<F, Fut>(&self, what: &str, done: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        tick_until(what, || self.tick_flush(), done).await;
+    }
+}
+
+/// Ticks, then looks, until `done` holds; fails the test after [`PATIENCE`].
+async fn tick_until<T, TFut, F, Fut>(what: &str, mut tick: T, mut done: F)
+where
+    T: FnMut() -> TFut,
+    TFut: Future<Output = ()>,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        tick().await;
+        if done().await {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out ticking until {what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }
 
 /// A change to an engine's settings.

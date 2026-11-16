@@ -22,6 +22,12 @@ async fn held(h: &Harness, pod: usize, t: &ThreadId, agent: &str) -> (RunHandle,
     let hold = Hold::new();
     h.body.script(agent, vec![Act::Hold(hold.clone())]);
     let handle = h.pods[pod].engine.run(ask(t, agent)).await.unwrap();
+    if handle.status == RunStatus::Queued {
+        // The place of a run that just ended there is freed after its finish is in the store.
+        h.pods[pod]
+            .sweep_until("the held run to start", || async { hold.was_entered() })
+            .await;
+    }
     hold.entered().await;
     (handle, hold)
 }

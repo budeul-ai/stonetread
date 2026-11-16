@@ -220,7 +220,15 @@ async fn a_step_message_is_written_only_after_its_text_is_out() {
             .any(|entry| entry.act == "hold" && entry.outcome == "released")
     })
     .await;
-    for _ in 0..9 {
+    // The release is logged before the body emits the text: cycle until its first piece is out
+    // (the first of ten cycles), rather than count cycles that may come before it.
+    h.a()
+        .flush_until("the text's first piece", || async {
+            assert_eq!(h.a().store.count("write_step"), 0);
+            !deltas(&h.events(&t).await).is_empty()
+        })
+        .await;
+    for _ in 0..8 {
         h.a().tick_flush().await;
         assert_eq!(h.a().store.count("write_step"), 0);
     }

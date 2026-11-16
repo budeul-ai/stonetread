@@ -63,6 +63,9 @@ pub enum Act {
     Hold(Hold),
     /// Waits for the hold only, whatever else happens (a model response being received).
     Work(Hold),
+    /// Goes on at once; once the run is told to release (a shutdown has begun and closed its
+    /// queue), something is at the hold.
+    Told(Hold),
     Drained,
     Room,
     /// Ends `Lost` when not enough of the lease is left to start work.
@@ -538,6 +541,13 @@ async fn perform(
                     return Ok(Some(RunEnd::Lost));
                 }
             }
+        }
+        Act::Told(hold) => {
+            let signals = signals.clone();
+            tokio::spawn(async move {
+                signals.released().await;
+                hold.wait().await;
+            });
         }
         Act::Work(hold) => {
             log.log(record, "work", "waiting");

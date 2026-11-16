@@ -139,8 +139,8 @@ async fn shutdown_gives_up_on_a_body_after_the_timeout_and_still_releases() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_that_shuts_down_starts_no_run() {
     let h = Harness::memory(2).await;
-    let (_busy, work) = working(&h, &thread("t0")).await;
-    let shutting = shutting_down(&h).await;
+    let (_busy, work, told) = working(&h, &thread("t0")).await;
+    let shutting = shutting_down(&h, &told).await;
     // During the shutdown: stored, not started here.
     let t2 = thread("t2");
     let handle = h.a().engine.run(ask(&t2, "a")).await.unwrap();
@@ -203,20 +203,22 @@ async fn shutdown_waits_for_an_observer_in_flight() {
 
 /// A run of `w` on A whose body works until `work` is released, whatever else happens: it holds
 /// a shutdown up to its timeout.
-async fn working(h: &Harness, t: &ThreadId) -> (RunHandle, Hold) {
-    let work = Hold::new();
-    h.body.script("w", vec![Act::Work(work.clone())]);
+/// The third hold has something at it once the run is told to release.
+async fn working(h: &Harness, t: &ThreadId) -> (RunHandle, Hold, Hold) {
+    let (work, told) = (Hold::new(), Hold::new());
+    h.body
+        .script("w", vec![Act::Told(told.clone()), Act::Work(work.clone())]);
     let run = h.a().engine.run(ask(t, "w")).await.unwrap();
     work.entered().await;
-    (run, work)
+    (run, work, told)
 }
 
-/// A's shutdown, begun (its queue closed) and not yet returned.
-async fn shutting_down(h: &Harness) -> tokio::task::JoinHandle<()> {
+/// A's shutdown, begun (its queue closed) and not yet returned. `told`: the hold of a run of
+/// [`working`], which the shutdown tells to release right after it closes the queue.
+async fn shutting_down(h: &Harness, told: &Hold) -> tokio::task::JoinHandle<()> {
     let engine = h.a().engine.clone();
     let shutting = tokio::spawn(async move { engine.shutdown().await });
-    // The shutdown closes the queue first; give its task the turn.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    told.entered().await;
     shutting
 }
 
@@ -311,7 +313,7 @@ async fn current_status_reads_the_store() {
         .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
         .memory()
         .await;
-    let (busy, work) = working(&h, &thread("t0")).await;
+    let (busy, work, _) = working(&h, &thread("t0")).await;
     let t = thread("t");
     let hold = Hold::new();
     h.body.script(
@@ -331,8 +333,10 @@ async fn current_status_reads_the_store() {
     assert_eq!(queued.status, RunStatus::Queued);
     work.release();
     h.wait_status(&busy.run_ref(), RunStatus::Succeeded).await;
-    h.a().tick_sweep().await;
-    hold.entered().await;
+    // busy's place is freed after its finish is in the store: sweep until the queued run starts.
+    h.a()
+        .sweep_until("the queued run to start", || async { hold.was_entered() })
+        .await;
     assert_eq!(queued.current_status().await.unwrap(), RunStatus::Running);
     let merged = h
         .a()
@@ -376,8 +380,8 @@ async fn calls_during_shutdown_still_store() {
     h.wait_status(&asking.run_ref(), RunStatus::Interrupted)
         .await;
     h.wait_ended(&asking.run_ref(), 1).await;
-    let (_busy, work) = working(&h, &thread("t0")).await;
-    let shutting = shutting_down(&h).await;
+    let (_busy, work, told) = working(&h, &thread("t0")).await;
+    let shutting = shutting_down(&h, &told).await;
     let t = thread("t");
     let starts = h.a().store.count("start_run");
     let requested = h.a().engine.run(ask(&t, "a")).await.unwrap();
@@ -439,7 +443,13 @@ async fn a_wait_in_flight_ends_with_shut_down() {
     h.wait_status(&done.run_ref(), RunStatus::Succeeded).await;
     let hold = Hold::new();
     h.body.script("h", vec![Act::Hold(hold.clone())]);
-    let _busy = h.a().engine.run(ask(&thread("t0"), "h")).await.unwrap();
+    let busy = h.a().engine.run(ask(&thread("t0"), "h")).await.unwrap();
+    if busy.status == RunStatus::Queued {
+        // `done`'s place is freed after its finish is in the store.
+        h.a()
+            .sweep_until("the busy run to start", || async { hold.was_entered() })
+            .await;
+    }
     hold.entered().await;
     let queued = h.a().engine.run(ask(&thread("t"), "a")).await.unwrap();
     assert_eq!(queued.status, RunStatus::Queued);

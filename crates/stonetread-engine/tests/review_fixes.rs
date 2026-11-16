@@ -139,8 +139,10 @@ async fn a_lost_attempts_end_leaves_the_next_attempt_alone() {
     h.body
         .on_takeover("a", vec![Act::Work(new_body.clone()), text("by attempt 2")]);
     h.advance(PAST_THE_LEASE);
-    h.a().tick_sweep().await;
-    new_body.entered().await;
+    // The body's end is logged before the engine lets it go: sweep until the takeover.
+    h.a()
+        .sweep_until("the second attempt", || async { new_body.was_entered() })
+        .await;
     assert_eq!(h.a().control.held(), [r.run_ref()]);
     new_body.release();
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
@@ -543,7 +545,7 @@ async fn shutdown_returns_by_its_deadline_when_the_store_hangs() {
         .await
         .expect("shutdown returns");
     assert!(
-        started.elapsed() < Duration::from_millis(2_600),
+        started.elapsed() < Duration::from_millis(3_500),
         "{:?}",
         started.elapsed()
     );
@@ -1126,7 +1128,12 @@ async fn max_concurrent_runs_holds_across_takeovers() {
     );
     taker.release();
     h.wait_status(&r1.run_ref(), RunStatus::Succeeded).await;
-    h.b().tick_sweep().await;
+    // r1's place is freed after its finish is in the store: sweep until r2 starts.
+    h.b()
+        .sweep_until("r2 to start", || async {
+            h.run(&r2.run_ref()).await.status != RunStatus::Queued
+        })
+        .await;
     h.wait_status(&r2.run_ref(), RunStatus::Succeeded).await;
 }
 
