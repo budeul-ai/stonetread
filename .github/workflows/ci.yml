@@ -37,10 +37,7 @@ jobs:
             --innodb-redo-log-capacity=1G
       - run: cargo fmt --all --check
       - run: taplo fmt --check
-      # The build script of stonetread-py (pyo3) needs a Python 3.11 or newer.
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
+      # `cargo lint` and `cargo t` leave stonetread-py out (.cargo/config.toml).
       - run: cargo lint
       - name: Wait for MySQL
         run: |
@@ -60,7 +57,12 @@ jobs:
       - run: cargo deny check
 
   # The Python bindings: built with maturin, tested on the oldest and the newest Python.
+  # Switched off: the bindings are paused (2026-11-16) until the Rust API is settled, see
+  # crates/stonetread-py/README.md. To bring the job back, remove the `if` line and take
+  # stonetread-py back into the aliases of .cargo/config.toml (its build script needs
+  # actions/setup-python in the rust job).
   python:
+    if: false
     runs-on: ubuntu-latest
     strategy:
       matrix:
