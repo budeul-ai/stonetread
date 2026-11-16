@@ -6,7 +6,7 @@
 규칙마다 그것이 적힌 설계 문서의 절을 가리킨다. 지금 어디까지 확인했는지는 [지금 어디까지 왔나](status.md)에
 있다.
 
-**어디까지 했나(2026-11-16, `main`의 `ad64ea0`).** 0단계부터 8단계까지 끝났다. 9단계(Python 바인딩)는 사용자가
+**어디까지 했나(2026-11-16, `main`의 `74236db`).** 0단계부터 8단계까지 끝났다. 9단계(Python 바인딩)는 사용자가
 2026-11-16에 멈췄고, 10단계(Agent Navigator 서버)는 시작하지 않았다. 단계가 끝난 뒤에 검토 셋(단순하게 하기, 승인을
 이어 가는 논리의 구조, 성능)과 dogfooding을 했다. 수는 [status.md](status.md#구현)에 있다. 스키마는 `crates/stonetread-store/migrations/0001_init.sql`(6차 초안)이고 그 검사는
 `crates/stonetread-store/tests/schema_checks.sql`(29묶음)이다.
@@ -472,7 +472,7 @@ runtime 둘로 통과한다.
 ## 5. 구현을 시작할 때 사용자와 정할 것
 
 - **branch와 commit.** 정했다: 2026-11-16부터 일은 branch `implement-framework`(draft PR #1)에 push해 CI가 돌게 했고,
-  사용자가 말해 `main`에 올렸다(`ad64ea0`).
+  사용자가 말해 `main`에 올렸다(`74236db`).
 - **결정 15.** 서버의 저장소와 그 crate의 이름, 서버를 언제 시작할지([결정 기록](design/decisions.md#결정이-필요한-것)).
 - **ag-ui-rust의 작업이 언제 끝날지.** 정했다: `main`의 `138a1e0`을 쓰고, 낸 판이 그것을 담으면 그 판으로 돌아간다.
 - **0단계의 시험 crate.** 정했다: 시험 crate 셋을 그 단계까지 빌드에서 뺐다.

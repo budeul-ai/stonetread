@@ -210,6 +210,10 @@ for q in snapshot["pendingQuestions"]:  # Rust의 GET /threads/{id}와 같은 ca
         await runtime.answer(thread, [Answer.reject(q["id"], reason="이미 보냈다")], by="user:1")
 ```
 
+- **거절의 까닭은 모델에게 간다.** 위의 거절이면 모델은 "The result of this call is unknown: it was started, but no
+  result came back. A person chose not to run it again: 이미 보냈다."를 읽는다. 까닭이 없거나 빈칸뿐이면 끝이
+  "… A person chose not to run it again, so it was not run again."이다. 도구가 `ToolError::unknown(..)`으로 까닭을
+  주었으면 그 뒤에 " The tool said: …"가 붙는다.
 - 이 질문은 기억을 내놓지 않고, 기억한 승인이 답하지 않는다. `push`를 "항상"으로 승인해 두었어도 묻는다.
 - 제때 답이 없으면 승인이 만료됐을 때와 같다. 질문과 호출이 `expired`가 되고, 모델은 결과를 모르고 다시 실행할지
   아무도 답하지 않아 다시 실행하지 않았다는 것을 받으며, 그 agent의 run이 이어 간다. 다시 실행한 뒤에도 결과를
