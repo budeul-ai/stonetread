@@ -96,6 +96,7 @@ impl QuestionStatus {
 /// (`cx.post_question(Question::new("..").choices([..]))`, api.md "기다리지 않고 묻는다").
 /// Built with its methods; the fields read back what was given.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Question {
     /// The question's text.
     pub message: String,
@@ -249,6 +250,7 @@ pub enum AnswerKind {
 /// A person's answer to a blocking question. An approval or a retry question takes `Approve`
 /// or `Reject`; an input question takes `Reply` or `Reject` (A3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Answer {
     /// The question it answers.
     pub question_id: QuestionId,
@@ -406,6 +408,7 @@ impl Answer {
 
 /// A client tool's result handed in without a browser (api.md "메시지, run, 구독").
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ClientToolResult {
     /// The call it is the result of.
     pub tool_call_id: ToolCallId,

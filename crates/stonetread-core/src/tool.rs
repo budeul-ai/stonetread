@@ -182,6 +182,7 @@ impl AllowedBy {
 /// A tool call as the application sees it: the app gate's argument, an item of
 /// `RunResult::client_tool_calls`, and an assistant message's `tool_calls` (api.md "권한").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolCall {
     /// The call's id.
     pub id: ToolCallId,
@@ -258,6 +259,7 @@ impl ToolCall {
 
 /// What a tool call came back with: the text the model reads.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ToolOutput {
     /// The text the model reads, and a person sees on the tool's card.
     pub content: String,
@@ -680,6 +682,7 @@ pub struct ToolContext {
 
 /// What a [`ToolContext`] holds. Built by the engine, and by tests.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ToolContextParts {
     /// The thread.
     pub thread_id: ThreadId,

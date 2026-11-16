@@ -63,6 +63,7 @@ pub struct Grant {
 /// A remembered approval put in without a question (a settings screen). It must say whose
 /// requests it covers and where. Built with its methods; the fields read back what was given.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct NewGrant {
     /// The agent it holds for.
     pub agent: AgentKey,
@@ -193,6 +194,7 @@ impl NewGrant {
 /// Which remembered approvals to read (a settings screen). Live ones only, unless
 /// [`include_revoked`](Self::include_revoked).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct GrantQuery {
     /// Those this person gave. `None`: anyone's.
     pub granted_by: Option<Author>,

@@ -65,6 +65,7 @@ impl Role {
 
 /// What an activity message shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Activity {
     /// The activity's type, such as `plan` or `stonetread.question`. A client draws the types
     /// it knows.

@@ -186,6 +186,7 @@ pub enum WireOutcome {
 
 /// An event already translated for the wire, not yet stored.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct EventDraft {
     /// The wire event's type, such as `TEXT_MESSAGE_CONTENT` (SQL `event_type`).
     pub event_type: String,

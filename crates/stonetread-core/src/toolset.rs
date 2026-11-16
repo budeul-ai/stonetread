@@ -92,6 +92,7 @@ impl ToolsetTool {
 /// What the server says about a tool (MCP's hints). Not trusted: a value for the gate
 /// function to look at.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolAnnotations {
     /// `readOnlyHint`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +146,7 @@ impl ToolAnnotations {
 
 /// The tools of a toolset as read for one run.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ToolsetListing {
     /// The tools, already narrowed to the ones the application chose.
     pub tools: Vec<ToolsetTool>,
@@ -193,6 +195,7 @@ pub struct ToolsetCall {
 
 /// What a sent call came back with.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ToolsetOutput {
     /// Text as it is, structured content as JSON; already cut to the size limit, saying so.
     pub content: String,

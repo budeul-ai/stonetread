@@ -318,6 +318,7 @@ pub struct CompactionInput {
 
 /// A custom compaction's decision to compact.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompactionOutput {
     /// The last message (seq) the summary stands for; one of `CompactionInput::messages`.
     pub through_seq: u64,
@@ -359,6 +360,7 @@ pub struct SummaryInput {
 
 /// A run summary's two texts.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SummaryOutput {
     /// What the run was asked.
     pub request: String,

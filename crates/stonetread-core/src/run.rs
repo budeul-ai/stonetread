@@ -71,6 +71,7 @@ impl RunStatus {
 
 /// What `Runtime::run` is given. Built with its methods; the fields read back what was given.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RunRequest {
     /// The thread.
     pub thread_id: ThreadId,
@@ -290,6 +291,7 @@ pub struct RunSummary {
 
 /// Which run summaries to find: of one agent, in some threads.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct RunSummaryQuery {
     /// Of this agent's runs. `None`: any.
     pub agent: Option<AgentKey>,

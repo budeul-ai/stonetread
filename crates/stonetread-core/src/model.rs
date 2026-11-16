@@ -181,6 +181,7 @@ impl ChatMessage {
 
 /// A tool call a model made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolCallRequest {
     /// The call's id.
     pub id: String,
@@ -208,6 +209,7 @@ impl ToolCallRequest {
 
 /// What a model is told about a tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolSpec {
     /// The name the model calls it by.
     pub name: String,
@@ -234,6 +236,7 @@ impl ToolSpec {
 
 /// Settings for one request. `None` leaves a setting to the model's default.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelParams {
     /// Sampling temperature.
     pub temperature: Option<f32>,
@@ -338,6 +341,7 @@ pub enum FinishReason {
 
 /// Tokens one request used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Usage {
     /// Input tokens.
     pub input_tokens: u64,
@@ -483,6 +487,7 @@ pub enum Thinking {
 /// start from `params` and the request's own override them, and `thinking` is not sent for a
 /// model that always or never thinks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelSpec {
     /// How many tokens fit in one request, input and output together.
     pub context_window: u32,
@@ -729,17 +734,15 @@ mod tests {
 
     #[test]
     fn a_request_gives_its_instructions_and_the_other_messages() {
-        let request = ModelRequest {
-            model: "qwen3.7-plus".into(),
-            messages: vec![
+        let request = ModelRequest::new(
+            "qwen3.7-plus",
+            [
                 ChatMessage::system("너는 조수다."),
                 ChatMessage::system("짧게 답한다."),
                 ChatMessage::user("안녕"),
                 ChatMessage::assistant("안녕하세요"),
             ],
-            tools: Vec::new(),
-            params: ModelParams::default(),
-        };
+        );
         assert_eq!(request.instructions(), "너는 조수다.\n\n짧게 답한다.");
         assert_eq!(
             request.messages(),
@@ -748,10 +751,7 @@ mod tests {
                 ChatMessage::assistant("안녕하세요")
             ]
         );
-        let bare = ModelRequest {
-            messages: vec![ChatMessage::user("안녕")],
-            ..request
-        };
+        let bare = ModelRequest::new("qwen3.7-plus", [ChatMessage::user("안녕")]);
         assert_eq!(bare.instructions(), "");
         assert_eq!(bare.messages().len(), 1);
     }

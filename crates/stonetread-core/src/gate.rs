@@ -32,6 +32,7 @@ pub enum Gate {
 
 /// What a person is asked.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Ask {
     /// The question, for a person to read.
     pub message: String,
@@ -54,6 +55,7 @@ pub struct Ask {
 
 /// What an approval offers to remember (api.md "승인을 기억하기").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RememberOffer {
     /// The grant key. Tools that give the same key share one consent.
     pub key: String,

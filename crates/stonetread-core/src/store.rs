@@ -256,6 +256,10 @@ pub struct RunRecord {
     /// How many times it was taken over after its owner failed: after a lapsed lease or an
     /// `AfterFailure` release (O6). The engine compares this with its `max_attempts`.
     pub failed_attempts: u32,
+    /// `st_runs.lease_handed_over` as stored: the owner let the run go on purpose; a takeover
+    /// of it is not a failed attempt, and any process may take it at its next sweep. Set by
+    /// `release_run(.., Release::HandOver)` (O8), cleared by `take_over` (O6) and `start_run`.
+    pub lease_handed_over: bool,
     /// Until when its owner holds it.
     pub lease_until: Option<DateTime<Utc>>,
     /// Raised by every write for the run.
@@ -581,6 +585,7 @@ pub enum ClosedQuestions {
 
 /// What arrived from outside a run (`record_input`).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ThreadInput {
     /// The thread; made if it does not exist (K1).
     pub thread_id: ThreadId,
@@ -1100,6 +1105,7 @@ pub struct PruneOutcome {
 
 /// Which messages to read.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct MessageQuery {
     /// The thread.
     pub thread_id: ThreadId,
@@ -1179,6 +1185,7 @@ impl MessageQuery {
 
 /// Which tool calls to read.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ToolCallQuery {
     /// The thread.
     pub thread_id: ThreadId,
@@ -1256,6 +1263,7 @@ impl ToolCallQuery {
 
 /// Which questions to read.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct QuestionQuery {
     /// The thread.
     pub thread_id: ThreadId,
@@ -1330,6 +1338,7 @@ impl QuestionQuery {
 
 /// Which runs to read.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct RunQuery {
     /// The thread.
     pub thread_id: ThreadId,
@@ -2952,6 +2961,7 @@ mod tests {
             lease_owner: Some("pod-1".into()),
             attempt: 2,
             failed_attempts: 1,
+            lease_handed_over: false,
             lease_until: Some(now),
             write_seq: 5,
             cancel_requested_at: None,

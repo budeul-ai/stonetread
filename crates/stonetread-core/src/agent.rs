@@ -29,6 +29,7 @@ const DEFAULT_MAX_STEPS: u32 = 20;
 /// One layer of instructions. Layers go from the most general to the most specific, and the
 /// model is told where each comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Instruction {
     /// Where the layer comes from, such as `agent`, `instance` or `project`.
     pub source: String,
@@ -555,6 +556,7 @@ pub trait AgentResolver: Send + Sync + 'static {
 
 /// What a context source adds to a run as it starts.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ContextAddition {
     /// Layers of instructions, after the agent's.
     pub instructions: Vec<Instruction>,
