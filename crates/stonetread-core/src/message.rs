@@ -155,6 +155,17 @@ impl Message {
         Self::new(Role::User, content.into())
     }
 
+    /// A system prompt, as a message (role `system`).
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new(Role::System, content.into())
+    }
+
+    /// Something the application tells the model, apart from the system prompt (role
+    /// `developer`).
+    pub fn developer(content: impl Into<String>) -> Self {
+        Self::new(Role::Developer, content.into())
+    }
+
     /// Something an agent said.
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new(Role::Assistant, content.into())
@@ -199,6 +210,59 @@ impl Message {
     #[must_use]
     pub fn author(mut self, author: impl Into<Author>) -> Self {
         self.author = Some(author.into());
+        self
+    }
+
+    /// An assistant message's tool calls, in order; added to those given before.
+    #[must_use]
+    pub fn tool_calls<I>(mut self, calls: I) -> Self
+    where
+        I: IntoIterator<Item = ToolCall>,
+    {
+        self.tool_calls.extend(calls);
+        self
+    }
+
+    /// Whether a model reads it.
+    #[must_use]
+    pub fn in_context(mut self, yes: bool) -> Self {
+        self.in_context = yes;
+        self
+    }
+
+    /// Whether a person sees it.
+    #[must_use]
+    pub fn visible(mut self, yes: bool) -> Self {
+        self.visible = yes;
+        self
+    }
+
+    /// Only this agent reads it.
+    #[must_use]
+    pub fn for_agent(mut self, agent: impl Into<AgentKey>) -> Self {
+        self.for_agent = Some(agent.into());
+        self
+    }
+
+    /// It was cut short; a model never reads it.
+    #[must_use]
+    pub fn incomplete(mut self, yes: bool) -> Self {
+        self.incomplete = yes;
+        self
+    }
+
+    /// This person's message answers that question, one that did not wait.
+    #[must_use]
+    pub fn question_id(mut self, question_id: impl Into<QuestionId>) -> Self {
+        self.question_id = Some(question_id.into());
+        self
+    }
+
+    /// One entry of the application's own metadata. A second one with the same key replaces
+    /// the first.
+    #[must_use]
+    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
+        self.metadata.insert(key.into(), value.into());
         self
     }
 
@@ -337,5 +401,47 @@ mod tests {
                 content,
             }
         );
+    }
+
+    #[test]
+    fn a_message_built_with_setters_equals_the_literal() {
+        let call = ToolCall::new("c-1", "search", "{}");
+        let mut metadata = JsonObject::new();
+        metadata.insert("source".into(), serde_json::json!("crm"));
+        let built = Message::assistant("찾아볼게요")
+            .id("m-1")
+            .tool_calls([call.clone()])
+            .in_context(false)
+            .visible(false)
+            .for_agent("assistant")
+            .incomplete(true)
+            .question_id("q-1")
+            .metadata("source", "crm");
+        assert_eq!(
+            built,
+            Message {
+                id: MessageId::from("m-1"),
+                role: Role::Assistant,
+                author: None,
+                content: "찾아볼게요".into(),
+                tool_calls: vec![call],
+                tool_call_id: None,
+                activity: None,
+                in_context: false,
+                visible: false,
+                for_agent: Some(AgentKey::from("assistant")),
+                incomplete: true,
+                question_id: Some(QuestionId::from("q-1")),
+                metadata,
+            }
+        );
+    }
+
+    #[test]
+    fn every_role_a_person_or_application_writes_has_a_constructor() {
+        assert_eq!(Message::system("규칙").role, Role::System);
+        assert_eq!(Message::developer("메모").role, Role::Developer);
+        let system = Message::system("규칙");
+        assert!(system.in_context && system.visible);
     }
 }

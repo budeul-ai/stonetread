@@ -342,7 +342,18 @@ impl From<ContextError> for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
     message: String,
-    stopped: bool,
+    kind: ToolErrorKind,
+}
+
+/// How a tool call ended without a result: exactly one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolErrorKind {
+    /// It failed; the model reads the message.
+    Failed,
+    /// It stopped because the run was being stopped.
+    Stopped,
+    /// It cannot tell whether its work happened.
+    Unknown,
 }
 
 impl ToolError {
@@ -350,7 +361,7 @@ impl ToolError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            stopped: false,
+            kind: ToolErrorKind::Failed,
         }
     }
 
@@ -365,7 +376,17 @@ impl ToolError {
     pub fn stopped(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            stopped: true,
+            kind: ToolErrorKind::Stopped,
+        }
+    }
+
+    /// The tool cannot tell whether its work happened (for example its task was cancelled
+    /// from outside); the engine records the call `unknown` and applies the unknown rules (a
+    /// retry, a retry question, or the model reads that the result is unknown).
+    pub fn unknown(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ToolErrorKind::Unknown,
         }
     }
 
@@ -375,10 +396,18 @@ impl ToolError {
         &self.message
     }
 
-    /// Whether the tool said it stopped because the run was being stopped.
+    /// Whether the tool said it stopped because the run was being stopped. Never together
+    /// with [`is_unknown`](Self::is_unknown).
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.stopped
+        self.kind == ToolErrorKind::Stopped
+    }
+
+    /// Whether the tool said it cannot tell whether its work happened
+    /// ([`ToolError::unknown`]). Never together with [`is_stopped`](Self::is_stopped).
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        self.kind == ToolErrorKind::Unknown
     }
 }
 
@@ -828,6 +857,18 @@ mod tests {
     fn a_stopped_tool_error_says_so() {
         assert!(ToolError::stopped("stopped before sending").is_stopped());
         assert!(!ToolError::new("the mail server refused").is_stopped());
+    }
+
+    #[test]
+    fn an_unknown_tool_error_is_neither_stopped_nor_plain() {
+        let unknown = ToolError::unknown("the task was cancelled from outside");
+        assert!(unknown.is_unknown() && !unknown.is_stopped());
+        assert_eq!(unknown.message(), "the task was cancelled from outside");
+        let stopped = ToolError::stopped("stopped before sending");
+        assert!(stopped.is_stopped() && !stopped.is_unknown());
+        for plain in [ToolError::new("refused"), ToolError::from_error("refused")] {
+            assert!(!plain.is_stopped() && !plain.is_unknown());
+        }
     }
 
     #[test]

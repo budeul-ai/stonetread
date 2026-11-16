@@ -204,6 +204,52 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
+    /// A call to the tool `name` with the arguments exactly as the model wrote them, run in the
+    /// server process; no toolset, no account. For a test of a gate function, among others.
+    pub fn new(
+        id: impl Into<ToolCallId>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+            runs_on: RunsOn::Server,
+            toolset: None,
+            account: None,
+            account_owner: None,
+        }
+    }
+
+    /// Where it runs.
+    #[must_use]
+    pub fn runs_on(mut self, runs_on: RunsOn) -> Self {
+        self.runs_on = runs_on;
+        self
+    }
+
+    /// A toolset tool's toolset.
+    #[must_use]
+    pub fn toolset(mut self, toolset: impl Into<String>) -> Self {
+        self.toolset = Some(toolset.into());
+        self
+    }
+
+    /// The label of the toolset account the call uses.
+    #[must_use]
+    pub fn account(mut self, account: impl Into<String>) -> Self {
+        self.account = Some(account.into());
+        self
+    }
+
+    /// The account's owner.
+    #[must_use]
+    pub fn account_owner(mut self, owner: impl Into<Author>) -> Self {
+        self.account_owner = Some(owner.into());
+        self
+    }
+
     /// The arguments parsed as JSON.
     pub fn arguments_json(&self) -> std::result::Result<Value, serde_json::Error> {
         serde_json::from_str(&self.arguments)
@@ -1208,5 +1254,26 @@ mod tests {
                 content: "3 results".into(),
             }
         );
+    }
+
+    #[test]
+    fn a_tool_call_built_with_setters_equals_the_literal() {
+        assert_eq!(
+            ToolCall::new("c-1", "github__create_issue", "{}")
+                .runs_on(RunsOn::Toolset)
+                .toolset("github")
+                .account("work")
+                .account_owner(Author::user("1")),
+            ToolCall {
+                id: ToolCallId::from("c-1"),
+                name: "github__create_issue".into(),
+                arguments: "{}".into(),
+                runs_on: RunsOn::Toolset,
+                toolset: Some("github".into()),
+                account: Some("work".into()),
+                account_owner: Some(Author::user("1")),
+            }
+        );
+        assert_eq!(ToolCall::new("c-1", "search", "{}").runs_on, RunsOn::Server);
     }
 }

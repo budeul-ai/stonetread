@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::policy::OutputSpeed;
 
-/// One request to a chat model.
-#[derive(Debug, Clone, PartialEq)]
+/// One request to a chat model. It serializes, so a recorder or a custom provider can keep or
+/// send it as JSON.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelRequest {
     /// The model's name as its provider knows it.
     pub model: String,
@@ -60,6 +61,36 @@ pub enum ChatMessage {
 }
 
 impl ModelRequest {
+    /// A request to `model` with these messages: no tools offered, no settings of its own.
+    pub fn new<I>(model: impl Into<String>, messages: I) -> Self
+    where
+        I: IntoIterator<Item = ChatMessage>,
+    {
+        Self {
+            model: model.into(),
+            messages: messages.into_iter().collect(),
+            tools: Vec::new(),
+            params: ModelParams::default(),
+        }
+    }
+
+    /// The tools the model may call; added to those given before.
+    #[must_use]
+    pub fn tools<I>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = ToolSpec>,
+    {
+        self.tools.extend(tools);
+        self
+    }
+
+    /// Settings for this request.
+    #[must_use]
+    pub fn params(mut self, params: ModelParams) -> Self {
+        self.params = params;
+        self
+    }
+
     /// The instructions: the text of the system messages at the start, joined by a blank line
     /// (api.md 테스트용 `request.instructions()`).
     #[must_use]
@@ -816,5 +847,30 @@ mod tests {
                 arguments: "{}".into(),
             }
         );
+    }
+
+    #[test]
+    fn a_model_request_built_with_setters_equals_the_literal_and_serializes() {
+        let tool = ToolSpec::new("search", "Search.", serde_json::json!({ "type": "object" }));
+        let request = ModelRequest::new("qwen3.7-plus", [ChatMessage::user("안녕")])
+            .tools([tool.clone()])
+            .params(ModelParams::new().temperature(0.5));
+        assert_eq!(
+            request,
+            ModelRequest {
+                model: "qwen3.7-plus".into(),
+                messages: vec![ChatMessage::user("안녕")],
+                tools: vec![tool],
+                params: ModelParams::new().temperature(0.5),
+            }
+        );
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["model"], "qwen3.7-plus");
+        assert_eq!(
+            json["messages"][0],
+            serde_json::json!({ "role": "user", "content": "안녕" })
+        );
+        assert_eq!(json["tools"][0]["name"], "search");
+        assert_eq!(json["params"]["temperature"], 0.5);
     }
 }
