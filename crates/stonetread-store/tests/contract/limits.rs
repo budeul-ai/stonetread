@@ -30,10 +30,7 @@ fn nested(depth: usize) -> Value {
 /// deep is stored.
 pub async fn limits_json_nested_deeper_than_a_hundred_is_refused(h: &Harness) {
     let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
-    let event = |depth| EventDraft {
-        event_type: "STATE_SNAPSHOT".into(),
-        payload: json!({ "snapshot": nested(depth) }),
-    };
+    let event = |depth| EventDraft::new("STATE_SNAPSHOT", json!({ "snapshot": nested(depth) }));
     let before = events(h, "t-1").await.len();
     let refused = h
         .store
@@ -191,10 +188,10 @@ pub async fn limits_a_payload_over_sixteen_mebibytes_is_refused_alike(h: &Harnes
         .flush_events(vec![EventBatch {
             run: writer.run.clone(),
             fence: writer.fence,
-            events: vec![EventDraft {
-                event_type: "TEXT_MESSAGE_CONTENT".into(),
-                payload: json!({ "delta": over }),
-            }],
+            events: vec![EventDraft::new(
+                "TEXT_MESSAGE_CONTENT",
+                json!({ "delta": over }),
+            )],
         }])
         .await
         .unwrap_err();
@@ -217,10 +214,10 @@ pub async fn limits_a_payload_over_sixteen_mebibytes_is_refused_alike(h: &Harnes
     writer
         .flush(
             &*h.store,
-            vec![EventDraft {
-                event_type: "TEXT_MESSAGE_CONTENT".into(),
-                payload: json!({ "delta": large }),
-            }],
+            vec![EventDraft::new(
+                "TEXT_MESSAGE_CONTENT",
+                json!({ "delta": large }),
+            )],
         )
         .await;
     let stored = messages(h, "t-1").await;
@@ -302,10 +299,7 @@ pub async fn limits_values_at_each_limit_are_stored(h: &Harness) {
     // A tool name of 128 characters, an event type of 48 bytes.
     let mut calls = step_with_calls("a-1", &["call-1"], RunsOn::Server);
     calls.tool_calls[0].name = "도".repeat(MAX_TOOL_NAME_LEN);
-    calls.events = vec![EventDraft {
-        event_type: "E".repeat(MAX_EVENT_TYPE_LEN),
-        payload: json!({}),
-    }];
+    calls.events = vec![EventDraft::new("E".repeat(MAX_EVENT_TYPE_LEN), json!({}))];
     writer.write_step(&*h.store, calls).await;
     let call = super::build::call_of(h, "t-1", "call-1").await;
     assert_eq!(call.name, "도".repeat(MAX_TOOL_NAME_LEN));
@@ -372,10 +366,10 @@ pub async fn limits_values_one_beyond_each_limit_are_refused(h: &Harness) {
         .flush_events(vec![EventBatch {
             run: writer.run.clone(),
             fence: writer.fence,
-            events: vec![EventDraft {
-                event_type: "E".repeat(MAX_EVENT_TYPE_LEN + 1),
-                payload: json!({}),
-            }],
+            events: vec![EventDraft::new(
+                "E".repeat(MAX_EVENT_TYPE_LEN + 1),
+                json!({}),
+            )],
         }])
         .await
         .unwrap_err();
@@ -436,13 +430,7 @@ pub async fn limits_a_payload_at_the_limit_is_stored(h: &Harness) {
     let payload = json!({ "d": "y".repeat(MAX_PAYLOAD_BYTES - 8) });
     assert_eq!(payload.to_string().len(), MAX_PAYLOAD_BYTES);
     writer
-        .flush(
-            &*h.store,
-            vec![EventDraft {
-                event_type: "CUSTOM".into(),
-                payload: payload.clone(),
-            }],
-        )
+        .flush(&*h.store, vec![EventDraft::new("CUSTOM", payload.clone())])
         .await;
 
     assert_eq!(messages(h, "t-1").await[0].content.len(), MAX_PAYLOAD_BYTES);

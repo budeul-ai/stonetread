@@ -235,10 +235,7 @@ pub async fn w1_a_flushed_payload_comes_back_unchanged(h: &Harness) {
         odd: [odd, 0, null, true, 1.5],
         "nested": { "x": odd },
     });
-    let draft = stonetread_core::EventDraft {
-        event_type: "TEXT_MESSAGE_CONTENT".into(),
-        payload: payload.clone(),
-    };
+    let draft = stonetread_core::EventDraft::new("TEXT_MESSAGE_CONTENT", payload.clone());
     let range = writer.flush(&*h.store, vec![draft]).await;
 
     let back = h

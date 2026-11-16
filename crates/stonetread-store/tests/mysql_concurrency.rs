@@ -988,10 +988,7 @@ async fn an_empty_scope_list_sends_no_statement() {
         .tool_calls(&contract::build::calls_query("t-1", &[]))
         .await
         .unwrap();
-    let no_ids = stonetread_core::QuestionQuery {
-        ids: Some(Vec::new()),
-        ..stonetread_core::QuestionQuery::new("t-1")
-    };
+    let no_ids = stonetread_core::QuestionQuery::new("t-1").ids(Vec::<&str>::new());
     let questions = db.harness.store.questions(&no_ids).await.unwrap();
     drop(counting);
 
@@ -1261,6 +1258,43 @@ async fn w6_a_write_cycle_that_fails_writes_nothing() {
 /// Counts the log events whose target starts with `target`. sqlx reports each statement it
 /// sends to the server, once, as a `sqlx::query` event; the store logs each transaction it
 /// runs again.
+/// M4: no `Debug` of the store and no error text shows any part of a connection URL's
+/// credentials: not a store's, and not those of a URL that is refused (a wrong password with
+/// an `@` in it, as given and percent-encoded, and a URL that does not parse).
+#[tokio::test]
+async fn no_store_text_shows_the_urls_credentials() {
+    let Some(db) = database().await else { return };
+    // `mysql://user:password@host:port/database`: the credentials are what comes before the
+    // last `@` of the authority.
+    let (scheme, rest) = db.url.split_once("://").unwrap();
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let at = rest[..authority_end].rfind('@').unwrap();
+    let (credentials, place) = (&rest[..at], &rest[at + 1..]);
+    let (user, password) = credentials.split_once(':').unwrap();
+    let store = MysqlStore::connect(&db.url).await.unwrap();
+    let shown = format!("{store:?}");
+    assert!(
+        !shown.contains(password) && !shown.contains(place),
+        "{shown}"
+    );
+
+    let secret = "s3cr@t-pa55";
+    let host = place.split('/').next().unwrap();
+    for url in [
+        format!("{scheme}://{user}:{secret}@{place}"),
+        format!("{scheme}://{user}:s3cr%40t-pa55@{place}"),
+        format!("{scheme}://{user}:{secret}@{host}:no-port/x"),
+    ] {
+        let refused = MysqlStore::connect(&url).await.unwrap_err();
+        for text in [refused.to_string(), format!("{refused:?}")] {
+            assert!(
+                !text.contains("s3cr") && !text.contains("pa55") && !text.contains(password),
+                "{url}: {text}"
+            );
+        }
+    }
+}
+
 /// Every event's fields, as text, whatever its target and level.
 struct Capture {
     seen: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1317,10 +1351,10 @@ async fn logged_while_slow(
     let flush = store.flush_events(vec![EventBatch {
         run: writer.run.clone(),
         fence,
-        events: vec![EventDraft {
-            event_type: "TEXT_MESSAGE_CONTENT".into(),
-            payload: serde_json::json!({ "type": "TEXT_MESSAGE_CONTENT", "delta": secret }),
-        }],
+        events: vec![EventDraft::new(
+            "TEXT_MESSAGE_CONTENT",
+            serde_json::json!({ "type": "TEXT_MESSAGE_CONTENT", "delta": secret }),
+        )],
     }]);
     let release = async {
         tokio::time::sleep(Duration::from_millis(1300)).await;

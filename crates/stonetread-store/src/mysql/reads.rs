@@ -100,10 +100,7 @@ async fn conversation_in(
         )
         .into());
     }
-    let visible = MessageQuery {
-        visible_only: true,
-        ..MessageQuery::new(thread_id.clone())
-    };
+    let visible = MessageQuery::new(thread_id.clone()).visible_only();
     let messages = messages_on(conn, thread, &visible).await?;
     let sql = format!(
         "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_thread) \

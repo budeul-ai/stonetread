@@ -671,10 +671,7 @@ impl Tx {
         outcome: &mut CancelOutcome,
         news: &mut Vec<ThreadNews>,
     ) -> Res<()> {
-        let run_ref = RunRef {
-            thread_id: self.thread.key.clone(),
-            run_id: run.run.run_id.clone(),
-        };
+        let run_ref = RunRef::new(self.thread.key.clone(), run.run.run_id.clone());
         match run.run.status {
             RunStatus::Running => {
                 sqlx::query(

@@ -52,10 +52,7 @@ pub(super) async fn startable_runs(store: &MysqlStore, limit: u32) -> Res<Vec<Ru
         .await?;
     Ok(found
         .into_iter()
-        .map(|(thread_id, run_id, _, _)| RunRef {
-            thread_id: thread_id.into(),
-            run_id: run_id.into(),
-        })
+        .map(|(thread_id, run_id, _, _)| RunRef::new(thread_id, run_id))
         .collect())
 }
 
@@ -77,10 +74,7 @@ pub(super) async fn expired_leases(
     .await?;
     Ok(found
         .into_iter()
-        .map(|(thread_id, run_id)| RunRef {
-            thread_id: thread_id.into(),
-            run_id: run_id.into(),
-        })
+        .map(|(thread_id, run_id)| RunRef::new(thread_id, run_id))
         .collect())
 }
 
@@ -225,10 +219,7 @@ pub(super) async fn due_observers(store: &MysqlStore, limit: u32) -> Res<Vec<Obs
     Ok(found
         .into_iter()
         .map(|(thread_id, run_id, observer, attempt)| ObserverRow {
-            run: RunRef {
-                thread_id: thread_id.into(),
-                run_id: run_id.into(),
-            },
+            run: RunRef::new(thread_id, run_id),
             observer,
             attempt,
         })

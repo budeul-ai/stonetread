@@ -176,10 +176,7 @@ pub(super) fn due_observers(world: &World, now: DateTime<Utc>, limit: u32) -> Ve
                 found.push((
                     row.next_attempt_at,
                     ObserverRow {
-                        run: RunRef {
-                            thread_id: thread_id.clone(),
-                            run_id: row.run_id.clone(),
-                        },
+                        run: RunRef::new(thread_id.clone(), row.run_id.clone()),
                         observer: row.observer.clone(),
                         attempt: row.attempt,
                     },

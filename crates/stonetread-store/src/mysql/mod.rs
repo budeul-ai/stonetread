@@ -176,7 +176,9 @@ impl MysqlStore {
     /// payloads (the write cycle writes them into its script as hex literals): with sqlx's
     /// defaults, every statement goes to the `sqlx::query` target at `DEBUG` and one that
     /// takes over a second at `WARN`, text and all. The options are sqlx's own, so an
-    /// application may change them further (a TLS mode, say).
+    /// application may change them further (a TLS mode, say); their `Debug` is sqlx's too and
+    /// shows the password, so they are not for a log. The store's own `Debug` and its errors
+    /// show no part of the URL.
     ///
     /// # Errors
     ///

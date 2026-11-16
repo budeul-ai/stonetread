@@ -44,10 +44,7 @@ pub fn thread(id: &str) -> ThreadId {
 
 /// A run, by thread and run id.
 pub fn run_ref(thread: &str, run: &str) -> RunRef {
-    RunRef {
-        thread_id: thread.into(),
-        run_id: run.into(),
-    }
+    RunRef::new(thread, run)
 }
 
 /// A request for a run with an application run id and no messages.
@@ -71,10 +68,7 @@ pub fn said(id: &str, text: &str) -> Message {
 
 /// A recognisable event of this type.
 pub fn draft(event_type: &str) -> EventDraft {
-    EventDraft {
-        event_type: event_type.into(),
-        payload: json!({ "type": event_type }),
-    }
+    EventDraft::new(event_type, json!({ "type": event_type }))
 }
 
 /// What `start_run` writes for `lease_owner`.
@@ -368,10 +362,11 @@ pub fn approval(call: &str) -> NewQuestion {
 /// The approval of a call, offering to remember it under `key`.
 pub fn approval_remembering(call: &str, key: &str, any_requester: bool) -> NewQuestion {
     let mut asked = approval(call);
-    asked.body.remember = Some(RememberOffer {
-        key: key.into(),
-        any_requester,
-        expires_in: None,
+    let offer = RememberOffer::new(key);
+    asked.body.remember = Some(if any_requester {
+        offer.any_requester()
+    } else {
+        offer
     });
     asked.body.account = Some("team@example.com".into());
     asked
@@ -420,20 +415,15 @@ pub fn posted(call: &str, n: u32) -> PostQuestion {
 
 /// Input from `by` with nothing in it yet; closed questions are skipped.
 pub fn input(thread: &str, by: &str) -> ThreadInput {
-    ThreadInput {
-        by: Some(Author::new(by)),
-        closed: ClosedQuestions::Skip,
-        client_tool_timeout: CLIENT_TOOL_TIMEOUT,
-        ..ThreadInput::new(thread)
-    }
+    ThreadInput::new(thread)
+        .by(Author::new(by))
+        .closed(ClosedQuestions::Skip)
+        .client_tool_timeout(CLIENT_TOOL_TIMEOUT)
 }
 
 /// Input that answers.
 pub fn answering(thread: &str, by: &str, answers: Vec<Answer>) -> ThreadInput {
-    ThreadInput {
-        answers,
-        ..input(thread, by)
-    }
+    input(thread, by).answers(answers)
 }
 
 /// Starting a call a gate let through.
@@ -589,10 +579,7 @@ pub async fn run(h: &Harness, thread: &str, run: &str) -> RunRecord {
 
 /// A question as it is.
 pub async fn question_of(h: &Harness, thread: &str, id: &str) -> QuestionRecord {
-    let query = QuestionQuery {
-        ids: Some(vec![id.into()]),
-        ..QuestionQuery::new(thread)
-    };
+    let query = QuestionQuery::new(thread).ids([id]);
     let mut found = h.store.questions(&query).await.unwrap();
     assert_eq!(found.len(), 1, "question {id}");
     found.remove(0)
@@ -617,10 +604,7 @@ pub async fn call_of(h: &Harness, thread: &str, id: &str) -> ToolCallRecord {
 
 /// These tool calls of a thread (an empty list reads none).
 pub fn calls_query(thread: &str, ids: &[&str]) -> ToolCallQuery {
-    ToolCallQuery {
-        ids: Some(ids.iter().map(|id| (*id).into()).collect()),
-        ..ToolCallQuery::new(thread)
-    }
+    ToolCallQuery::new(thread).ids(ids.iter().copied())
 }
 
 /// Every message of a thread.

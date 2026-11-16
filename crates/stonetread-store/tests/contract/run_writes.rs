@@ -326,11 +326,7 @@ pub async fn b3_after_a_merge_the_same_person_can_queue_again(h: &Harness) {
 pub async fn s1_write_step_stores_messages_calls_events_and_usage(h: &Harness) {
     let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
     let model_call_id = writer.begin_step(&*h.store, 1, false).await.model_call_id;
-    let usage = Usage {
-        input_tokens: 21,
-        output_tokens: 5,
-        ..Usage::default()
-    };
+    let usage = Usage::new(21, 5);
     let mut step = step_with_calls("a-1", &["call-1", "call-2"], RunsOn::Server);
     step.messages
         .insert(0, Message::reasoning("생각").id("think-1"));
@@ -903,11 +899,7 @@ pub async fn m3_finishing_a_model_call_writes_its_usage(h: &Harness) {
         writer.fence = writer.fence.next();
         started.push(id);
     }
-    let usage = Usage {
-        input_tokens: 300,
-        output_tokens: 40,
-        ..Usage::default()
-    };
+    let usage = Usage::new(300, 40);
     let finish_of = |id| ModelCallFinish {
         id,
         usage,
@@ -965,11 +957,7 @@ pub async fn m1_a_summary_saved_again_still_finishes_its_model_call(h: &Harness)
         .applied()
         .unwrap();
     writer.fence = writer.fence.next();
-    let usage = Usage {
-        input_tokens: 300,
-        output_tokens: 40,
-        ..Usage::default()
-    };
+    let usage = Usage::new(300, 40);
     let again = NewCompaction {
         model_call: Some(ModelCallFinish {
             id,
@@ -1024,11 +1012,7 @@ pub async fn f1_finish_writes_everything_and_frees_the_thread(h: &Harness) {
     card_content.insert("status".into(), json!("expired"));
     let mut cut = Message::assistant("쓰다 만").id("a-2");
     cut.incomplete = true;
-    let usage = Usage {
-        input_tokens: 21,
-        output_tokens: 5,
-        ..Usage::default()
-    };
+    let usage = Usage::new(21, 5);
     let done = stonetread_core::RunFinish {
         events: vec![draft("TEXT_MESSAGE_END")],
         messages: vec![cut],

@@ -1433,10 +1433,8 @@ pub async fn a5_remembering_without_who_answered_is_invalid(h: &Harness) {
 pub async fn a6_a_result_is_stored_under_the_screens_message_id(h: &Harness) {
     ended_on(h, "t-1", "r-1", Some(KIM), "call-1", client_tool("call-1")).await;
     let mut sent = input("t-1", KIM);
-    sent.tool_results.push(ClientToolResult {
-        message_id: Some("tool-msg-1".into()),
-        ..ClientToolResult::new("call-1", "맑음")
-    });
+    sent.tool_results
+        .push(ClientToolResult::new("call-1", "맑음").message_id("tool-msg-1"));
     h.store.record_input(sent, &quiet).await.unwrap();
 
     let answer = question_of(h, "t-1", "call-1").await.answer.unwrap();
@@ -1469,10 +1467,8 @@ pub async fn a6_a_message_id_already_in_the_thread_is_refused(h: &Harness) {
     let before = messages(h, "t-1").await.len();
     let mut sent = input("t-1", KIM);
     sent.messages.push(said("m-2", "결과 보냅니다"));
-    sent.tool_results.push(ClientToolResult {
-        message_id: Some("tool-msg-1".into()),
-        ..ClientToolResult::new("call-1", "맑음")
-    });
+    sent.tool_results
+        .push(ClientToolResult::new("call-1", "맑음").message_id("tool-msg-1"));
     let refused = h.store.record_input(sent, &quiet).await.unwrap_err();
 
     assert_eq!(refused.code(), ErrorCode::InvalidArgument);

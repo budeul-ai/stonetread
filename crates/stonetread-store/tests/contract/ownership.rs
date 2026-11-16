@@ -611,10 +611,7 @@ pub async fn o9_carrying_runs_come_first_then_oldest_first(h: &Harness) {
         )
         .await
         .unwrap();
-    let carrier = RunRef {
-        thread_id: thread("t-3"),
-        run_id: outcome.continued[0].run_id.clone(),
-    };
+    let carrier = RunRef::new(thread("t-3"), outcome.continued[0].run_id.clone());
 
     let listed = h.store.startable_runs(10).await.unwrap();
     assert_eq!(

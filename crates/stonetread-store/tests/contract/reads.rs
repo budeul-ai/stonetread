@@ -54,26 +54,13 @@ pub async fn rd1_messages_come_in_seq_order_by_their_filters(h: &Harness) {
         .map(|message| message.id.to_string())
         .collect();
     assert_eq!(ids, ["m-z", "m-a", "h-1", "a-1"]);
-    let range = MessageQuery {
-        after_seq: 1,
-        through_seq: Some(3),
-        ..all_messages("t-1")
-    };
+    let range = all_messages("t-1").after_seq(1).through_seq(3);
     assert_eq!(read(range).await, [2, 3]);
-    let of_run = MessageQuery {
-        run: Some("r-1".into()),
-        ..all_messages("t-1")
-    };
+    let of_run = all_messages("t-1").run("r-1");
     assert_eq!(read(of_run).await, [3, 4]);
-    let visible = MessageQuery {
-        visible_only: true,
-        ..all_messages("t-1")
-    };
+    let visible = all_messages("t-1").visible_only();
     assert_eq!(read(visible).await, [1, 2, 4]);
-    let limited = MessageQuery {
-        limit: Some(2),
-        ..all_messages("t-1")
-    };
+    let limited = all_messages("t-1").limit(2);
     assert_eq!(read(limited).await, [1, 2]);
     let assistant = h
         .store
@@ -137,25 +124,13 @@ pub async fn rd2_tool_calls_come_in_message_and_ordinal_order_by_their_filters(h
         ids(calls_query("t-1", &["call-2", "call-3"])).await,
         ["call-2", "call-3"]
     );
-    let of_run = stonetread_core::ToolCallQuery {
-        run: Some("r-2".into()),
-        ..stonetread_core::ToolCallQuery::new("t-1")
-    };
+    let of_run = stonetread_core::ToolCallQuery::new("t-1").run("r-2");
     assert_eq!(ids(of_run).await, ["call-3"]);
-    let of_agent = stonetread_core::ToolCallQuery {
-        agent: Some(AGENT.into()),
-        ..stonetread_core::ToolCallQuery::new("t-1")
-    };
+    let of_agent = stonetread_core::ToolCallQuery::new("t-1").agent(AGENT);
     assert_eq!(ids(of_agent).await, ["call-9", "call-1", "call-2"]);
-    let pending = stonetread_core::ToolCallQuery {
-        statuses: vec![ToolCallStatus::Pending],
-        ..stonetread_core::ToolCallQuery::new("t-1")
-    };
+    let pending = stonetread_core::ToolCallQuery::new("t-1").statuses([ToolCallStatus::Pending]);
     assert_eq!(ids(pending).await, ["call-2", "call-3"]);
-    let without_result = stonetread_core::ToolCallQuery {
-        without_result: true,
-        ..stonetread_core::ToolCallQuery::new("t-1")
-    };
+    let without_result = stonetread_core::ToolCallQuery::new("t-1").without_result();
     assert_eq!(ids(without_result).await, ["call-2", "call-3"]);
 }
 
@@ -184,33 +159,23 @@ pub async fn rd10_an_empty_id_list_reads_no_call_and_no_question(h: &Harness) {
         ["call-2"]
     );
     none(&calls(calls_query("t-1", &[])).await);
-    let no_pending = stonetread_core::ToolCallQuery {
-        ids: Some(Vec::new()),
-        agent: Some(AGENT.into()),
-        statuses: vec![ToolCallStatus::Pending],
-        ..any_call
-    };
+    let no_pending = any_call
+        .ids(Vec::<&str>::new())
+        .agent(AGENT)
+        .statuses([ToolCallStatus::Pending]);
     none(&calls(no_pending).await);
 
     let any_question = QuestionQuery::new("t-1");
     assert_eq!(any_question.ids, None);
     assert_eq!(asked(any_question.clone()).await, ["call-1"]);
-    let by_id = QuestionQuery {
-        ids: Some(vec!["call-1".into(), "call-9".into()]),
-        ..any_question.clone()
-    };
+    let by_id = any_question.clone().ids(["call-1", "call-9"]);
     assert_eq!(asked(by_id).await, ["call-1"]);
-    let no_ids = QuestionQuery {
-        ids: Some(Vec::new()),
-        ..any_question.clone()
-    };
+    let no_ids = any_question.clone().ids(Vec::<&str>::new());
     none(&asked(no_ids).await);
-    let no_pending_of_agent = QuestionQuery {
-        ids: Some(Vec::new()),
-        status: Some(QuestionStatus::Pending),
-        agent: Some(AGENT.into()),
-        ..any_question
-    };
+    let no_pending_of_agent = any_question
+        .ids(Vec::<&str>::new())
+        .status(QuestionStatus::Pending)
+        .agent(AGENT);
     none(&asked(no_pending_of_agent).await);
 }
 
@@ -223,14 +188,7 @@ pub async fn rd3_questions_come_in_the_order_they_were_made(h: &Harness) {
     writer
         .finish(&*h.store, ending_on(vec![approval("call-1")]))
         .await;
-    let all = || QuestionQuery {
-        thread_id: thread("t-1"),
-        ids: None,
-        status: None,
-        agent: None,
-        tool_call: None,
-        blocking: None,
-    };
+    let all = || QuestionQuery::new("t-1");
     let ids = async |query| -> Vec<String> {
         h.store
             .questions(&query)
@@ -242,31 +200,15 @@ pub async fn rd3_questions_come_in_the_order_they_were_made(h: &Harness) {
     };
 
     assert_eq!(ids(all()).await, ["call-2:q1", "call-1"]);
-    let blocking = QuestionQuery {
-        blocking: Some(true),
-        ..all()
-    };
+    let blocking = all().blocking(true);
     assert_eq!(ids(blocking).await, ["call-1"]);
-    let of_call = QuestionQuery {
-        tool_call: Some("call-2".into()),
-        ..all()
-    };
+    let of_call = all().tool_call("call-2");
     assert_eq!(ids(of_call).await, ["call-2:q1"]);
-    let pending_of_agent = QuestionQuery {
-        status: Some(QuestionStatus::Pending),
-        agent: Some(AGENT.into()),
-        ..all()
-    };
+    let pending_of_agent = all().status(QuestionStatus::Pending).agent(AGENT);
     assert_eq!(ids(pending_of_agent).await, ["call-2:q1", "call-1"]);
-    let other_agent = QuestionQuery {
-        agent: Some(OTHER_AGENT.into()),
-        ..all()
-    };
+    let other_agent = all().agent(OTHER_AGENT);
     none(&ids(other_agent).await);
-    let by_id = QuestionQuery {
-        ids: Some(vec!["call-1".into()]),
-        ..all()
-    };
+    let by_id = all().ids(["call-1"]);
     assert_eq!(ids(by_id).await, ["call-1"]);
 }
 
@@ -285,24 +227,12 @@ pub async fn rd3_runs_come_in_the_order_they_were_made(h: &Harness) {
             .map(|run| run.run_id.to_string())
             .collect()
     };
-    let all = || RunQuery {
-        thread_id: thread("t-1"),
-        agent: None,
-        statuses: Vec::new(),
-        limit: None,
-    };
+    let all = || RunQuery::new("t-1");
 
     assert_eq!(ids(all()).await, ["r-3", "r-1", "r-2"]);
-    let of_agent = RunQuery {
-        agent: Some(AGENT.into()),
-        ..all()
-    };
+    let of_agent = all().agent(AGENT);
     assert_eq!(ids(of_agent).await, ["r-3", "r-2"]);
-    let queued = RunQuery {
-        statuses: vec![RunStatus::Queued],
-        limit: Some(1),
-        ..all()
-    };
+    let queued = all().statuses([RunStatus::Queued]).limit(1);
     assert_eq!(ids(queued).await, ["r-1"]);
 }
 
@@ -361,16 +291,10 @@ pub async fn reads_run_summaries_with_an_empty_thread_list_read_nothing(h: &Harn
     assert_eq!(of_agent.threads, Some(Vec::new()));
     let read = h.store.run_summaries(&of_agent).await.unwrap();
     assert_eq!(summary_threads(&read), Vec::<&str>::new());
-    let any_agent = RunSummaryQuery {
-        threads: Some(Vec::new()),
-        ..RunSummaryQuery::new()
-    };
+    let any_agent = RunSummaryQuery::new().threads(Vec::<ThreadId>::new());
     let read = h.store.run_summaries(&any_agent).await.unwrap();
     assert_eq!(summary_threads(&read), Vec::<&str>::new());
-    let limited = RunSummaryQuery {
-        limit: Some(10),
-        ..of_agent
-    };
+    let limited = of_agent.limit(10);
     let read = h.store.run_summaries(&limited).await.unwrap();
     assert_eq!(summary_threads(&read), Vec::<&str>::new());
 }
@@ -448,10 +372,7 @@ pub async fn rd8_conversation_reads_what_a_joining_screen_needs(h: &Harness) {
         Some(read.thread),
         h.store.thread(&thread("t-1")).await.unwrap()
     );
-    let visible = MessageQuery {
-        visible_only: true,
-        ..all_messages("t-1")
-    };
+    let visible = all_messages("t-1").visible_only();
     assert_eq!(read.messages, h.store.messages(&visible).await.unwrap());
     assert!(
         read.messages
@@ -643,10 +564,7 @@ pub async fn rd7_messages_of_the_roles_asked_for(h: &Harness) {
     sent.messages.push(said("m-2", "둘"));
     h.store.record_input(sent, &quiet).await.unwrap();
     let of = async |roles: Vec<Role>| -> Vec<String> {
-        let query = MessageQuery {
-            roles,
-            ..MessageQuery::new("t-1")
-        };
+        let query = MessageQuery::new("t-1").roles(roles);
         h.store
             .messages(&query)
             .await

@@ -30,10 +30,7 @@ pub(super) fn conversation(world: &World, thread_id: &ThreadId) -> Result<Stored
             format!("thread `{thread_id}` is deleted"),
         ));
     }
-    let visible = MessageQuery {
-        visible_only: true,
-        ..MessageQuery::new(thread_id.clone())
-    };
+    let visible = MessageQuery::new(thread_id.clone()).visible_only();
     Ok(StoredConversation {
         thread: state.rows.thread.clone(),
         messages: messages(world, &visible),

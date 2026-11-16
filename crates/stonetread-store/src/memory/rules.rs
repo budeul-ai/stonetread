@@ -211,10 +211,7 @@ pub(super) fn cancel_run(
     let Some(run) = tx.rows.run_mut(run_id) else {
         return;
     };
-    let run_ref = RunRef {
-        thread_id,
-        run_id: run_id.clone(),
-    };
+    let run_ref = RunRef::new(thread_id, run_id.clone());
     match run.status {
         RunStatus::Running => {
             if run.cancel_requested_at.is_none() {
