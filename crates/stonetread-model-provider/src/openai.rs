@@ -92,22 +92,21 @@ impl OpenAiCompatible {
         // doc); a model that always or never thinks is not told whether to.
         let spec = self.models.get(&request.model);
         let base = spec.map(|spec| &spec.params);
-        let params = ModelParams {
-            temperature: request
-                .params
-                .temperature
-                .or(base.and_then(|p| p.temperature)),
-            top_p: request.params.top_p.or(base.and_then(|p| p.top_p)),
-            max_tokens: request
-                .params
-                .max_tokens
-                .or(base.and_then(|p| p.max_tokens)),
-            thinking: match spec.map(|spec| spec.thinking) {
-                Some(Thinking::Always | Thinking::Never) => None,
-                _ => request.params.thinking.or(base.and_then(|p| p.thinking)),
-            },
-            extra: base.map_or_default(|p| p.extra.clone()),
+        let mut params = ModelParams::new();
+        params.temperature = request
+            .params
+            .temperature
+            .or(base.and_then(|p| p.temperature));
+        params.top_p = request.params.top_p.or(base.and_then(|p| p.top_p));
+        params.max_tokens = request
+            .params
+            .max_tokens
+            .or(base.and_then(|p| p.max_tokens));
+        params.thinking = match spec.map(|spec| spec.thinking) {
+            Some(Thinking::Always | Thinking::Never) => None,
+            _ => request.params.thinking.or(base.and_then(|p| p.thinking)),
         };
+        params.extra = base.map_or_default(|p| p.extra.clone());
         // Extra settings go in first, so a setting this crate names always wins.
         let mut body: Map<String, Value> = params.extra;
         body.extend(request.params.extra.clone());
@@ -446,18 +445,21 @@ impl ChunkReader {
             }
         }
         if let Some(usage) = chunk.usage {
-            events.push(ModelEvent::Usage(Usage {
-                input_tokens: usage.prompt_tokens,
-                output_tokens: usage.completion_tokens,
-                reasoning_tokens: usage
-                    .completion_tokens_details
-                    .unwrap_or_default()
-                    .reasoning_tokens,
-                cached_tokens: usage
-                    .prompt_tokens_details
-                    .unwrap_or_default()
-                    .cached_tokens,
-            }));
+            events.push(ModelEvent::Usage(
+                Usage::new(usage.prompt_tokens, usage.completion_tokens)
+                    .reasoning_tokens(
+                        usage
+                            .completion_tokens_details
+                            .unwrap_or_default()
+                            .reasoning_tokens,
+                    )
+                    .cached_tokens(
+                        usage
+                            .prompt_tokens_details
+                            .unwrap_or_default()
+                            .cached_tokens,
+                    ),
+            ));
         }
         Ok(events)
     }
@@ -549,12 +551,7 @@ mod tests {
             [
                 ModelEvent::Reasoning("생각".into()),
                 ModelEvent::Text("서울".into()),
-                ModelEvent::Usage(Usage {
-                    input_tokens: 21,
-                    output_tokens: 9,
-                    reasoning_tokens: 7,
-                    cached_tokens: 4,
-                }),
+                ModelEvent::Usage(Usage::new(21, 9).reasoning_tokens(7).cached_tokens(4)),
             ]
         );
         assert_eq!(reader.finish, Some(FinishReason::Stop));
@@ -656,36 +653,36 @@ mod tests {
         let provider = OpenAiCompatible::new("qwen", "https://example.test/v1/", "key")
             .unwrap()
             .thinking_field("enable_thinking");
-        let mut extra = Map::new();
-        extra.insert("seed".into(), json!(7));
-        extra.insert("model".into(), json!("ignored"));
-        let body = provider.body(&ModelRequest {
-            model: "qwen3.7-plus".into(),
-            messages: vec![
-                ChatMessage::system("be brief"),
-                ChatMessage::user("서울 날씨"),
-                ChatMessage::Assistant {
-                    content: String::new(),
-                    tool_calls: vec![ToolCallRequest {
-                        id: "call_a".into(),
-                        name: "get_weather".into(),
-                        arguments: "{\"city\":\"서울\"}".into(),
-                    }],
-                },
-                ChatMessage::tool("call_a", "맑음"),
-            ],
-            tools: vec![ToolSpec::new(
+        let body = provider.body(
+            &ModelRequest::new(
+                "qwen3.7-plus",
+                [
+                    ChatMessage::system("be brief"),
+                    ChatMessage::user("서울 날씨"),
+                    ChatMessage::Assistant {
+                        content: String::new(),
+                        tool_calls: vec![ToolCallRequest::new(
+                            "call_a",
+                            "get_weather",
+                            "{\"city\":\"서울\"}",
+                        )],
+                    },
+                    ChatMessage::tool("call_a", "맑음"),
+                ],
+            )
+            .tools([ToolSpec::new(
                 "get_weather",
                 "weather",
                 json!({ "type": "object" }),
-            )],
-            params: ModelParams {
-                temperature: Some(0.5),
-                thinking: Some(false),
-                extra,
-                ..ModelParams::default()
-            },
-        });
+            )])
+            .params(
+                ModelParams::new()
+                    .temperature(0.5)
+                    .thinking(false)
+                    .extra("seed", 7)
+                    .extra("model", "ignored"),
+            ),
+        );
         assert_eq!(
             body,
             json!({
@@ -720,27 +717,22 @@ mod tests {
 
     #[test]
     fn a_request_starts_from_the_model_s_spec() {
-        let mut extra = Map::new();
-        extra.insert("seed".into(), json!(7));
         let provider = OpenAiCompatible::new("qwen", "https://example.test", "key")
             .unwrap()
             .thinking_field("enable_thinking")
             .model(
                 "qwen3.7-plus",
-                ModelSpec::new().params(ModelParams {
-                    temperature: Some(0.25),
-                    max_tokens: Some(512),
-                    thinking: Some(true),
-                    extra,
-                    ..ModelParams::default()
-                }),
+                ModelSpec::new().params(
+                    ModelParams::new()
+                        .temperature(0.25)
+                        .max_tokens(512)
+                        .thinking(true)
+                        .extra("seed", 7),
+                ),
             )
             .model("qwen3-thinker", ModelSpec::new().thinking(Thinking::Always));
-        let request = |model: &str, params: ModelParams| ModelRequest {
-            model: model.into(),
-            messages: vec![ChatMessage::user("안녕")],
-            tools: Vec::new(),
-            params,
+        let request = |model: &str, params: ModelParams| {
+            ModelRequest::new(model, [ChatMessage::user("안녕")]).params(params)
         };
 
         let body = provider.body(&request("qwen3.7-plus", ModelParams::default()));
@@ -751,11 +743,7 @@ mod tests {
 
         let body = provider.body(&request(
             "qwen3.7-plus",
-            ModelParams {
-                temperature: Some(0.5),
-                thinking: Some(false),
-                ..ModelParams::default()
-            },
+            ModelParams::new().temperature(0.5).thinking(false),
         ));
         assert_eq!(body["temperature"], json!(0.5));
         assert_eq!(body["max_tokens"], json!(512));
@@ -763,10 +751,7 @@ mod tests {
 
         let body = provider.body(&request(
             "qwen3-thinker",
-            ModelParams {
-                thinking: Some(false),
-                ..ModelParams::default()
-            },
+            ModelParams::new().thinking(false),
         ));
         assert!(body.get("enable_thinking").is_none());
 

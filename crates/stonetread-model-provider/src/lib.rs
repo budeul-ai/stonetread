@@ -10,12 +10,10 @@
 //!
 //! let qwen = stonetread_model_provider::qwen_cloud()?;
 //! let mut response = qwen
-//!     .stream(ModelRequest {
-//!         model: "qwen3.7-plus".into(),
-//!         messages: vec![ChatMessage::user("대한민국의 수도는?")],
-//!         tools: Vec::new(),
-//!         params: ModelParams { thinking: Some(false), ..ModelParams::default() },
-//!     })
+//!     .stream(
+//!         ModelRequest::new("qwen3.7-plus", [ChatMessage::user("대한민국의 수도는?")])
+//!             .params(ModelParams::new().thinking(false)),
+//!     )
 //!     .await?;
 //! while let Some(event) = response.next().await {
 //!     if let ModelEvent::Text(piece) = event? {

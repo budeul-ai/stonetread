@@ -28,23 +28,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let qwen = stonetread_model_provider::qwen_cloud()?;
     let started = Instant::now();
     let mut response = qwen
-        .stream(ModelRequest {
-            model: model.clone(),
-            messages: vec![ChatMessage::user(question)],
-            tools: vec![ToolSpec::new(
-                "get_weather",
-                "Get the current weather for a city.",
-                json!({
-                    "type": "object",
-                    "properties": { "city": { "type": "string" } },
-                    "required": ["city"],
-                }),
-            )],
-            params: ModelParams {
-                thinking: Some(thinking),
-                ..ModelParams::default()
-            },
-        })
+        .stream(
+            ModelRequest::new(model.clone(), [ChatMessage::user(question)])
+                .tools([ToolSpec::new(
+                    "get_weather",
+                    "Get the current weather for a city.",
+                    json!({
+                        "type": "object",
+                        "properties": { "city": { "type": "string" } },
+                        "required": ["city"],
+                    }),
+                )])
+                .params(ModelParams::new().thinking(thinking)),
+        )
         .await?;
 
     println!("{model} (thinking: {thinking})");

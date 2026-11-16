@@ -478,12 +478,10 @@ impl Reply {
         if !self.without_usage {
             let rough = |chars: usize| u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX);
             let input: usize = request.messages.iter().map(ChatMessage::text_len).sum();
-            events.push(ModelEvent::Usage(self.usage.unwrap_or(Usage {
-                input_tokens: rough(input).max(1),
-                output_tokens: rough(output_chars).max(1),
-                reasoning_tokens: 0,
-                cached_tokens: 0,
-            })));
+            events.push(ModelEvent::Usage(self.usage.unwrap_or(Usage::new(
+                rough(input).max(1),
+                rough(output_chars).max(1),
+            ))));
         }
         events.push(ModelEvent::Finish(if calls > 0 {
             FinishReason::ToolCalls
@@ -578,17 +576,14 @@ impl Pause {
 mod tests {
     use futures::StreamExt;
     use serde_json::json;
-    use stonetread_core::model::ModelParams;
 
     use super::*;
 
     fn request(model: &str) -> ModelRequest {
-        ModelRequest {
-            model: model.into(),
-            messages: vec![ChatMessage::system("be brief"), ChatMessage::user("hi")],
-            tools: Vec::new(),
-            params: ModelParams::default(),
-        }
+        ModelRequest::new(
+            model,
+            [ChatMessage::system("be brief"), ChatMessage::user("hi")],
+        )
     }
 
     async fn events(
