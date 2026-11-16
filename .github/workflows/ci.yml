@@ -36,6 +36,8 @@ jobs:
             --max-connections=1000 \
             --innodb-redo-log-capacity=1G
       - run: cargo fmt --all --check
+      # The example app is a workspace of its own, so the commands above and below do not see it.
+      - run: cargo fmt --manifest-path examples/deskhand/Cargo.toml --check
       - run: taplo fmt --check
       # `cargo lint` and `cargo t` leave stonetread-py out (.cargo/config.toml).
       - run: cargo lint
@@ -59,7 +61,14 @@ jobs:
         env:
           STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
           STONETREAD_REQUIRE_MYSQL: "1"
+      # nextest does not run the examples in doc comments.
+      - run: cargo test --doc --workspace --exclude stonetread-py --all-features
       - run: cargo deny check
+      # The example app compiles against the framework as it is. Its tests are run by hand
+      # (they start servers and a database of their own).
+      - run: cargo clippy --manifest-path examples/deskhand/Cargo.toml --all-targets -- -D warnings
+        env:
+          CARGO_TARGET_DIR: target
 
   # The Python bindings: built with maturin, tested on the oldest and the newest Python.
   # Switched off: the bindings are paused (2026-11-16) until the Rust API is settled, see
