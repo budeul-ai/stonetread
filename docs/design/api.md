@@ -30,6 +30,11 @@ Rust API가 Python으로 자연스럽게 이어지려면 Rust의 공개 API가 �
 - **id는 두 언어에서 모두 `thread_id`, `run_id`로 부른다.** `id` 하나만 쓰지 않는다. Python에서
   `id`는 내장 함수를 가린다.
 
+**앱이 만드는 값은 생성자와 builder로 만든다.** `ModelParams`, `ToolAnnotations`, `Ask`, `RememberOffer`, `RunRef`,
+조회(`RunSummaryQuery`, `GrantQuery` 같은 것), `ThreadInput`, `ContextPolicy`, 그리고 앱의 `ContextSource`, `Toolset`,
+압축, 요약이 돌려주는 값이 그렇다. 필드는 읽을 수 있게 공개되어 있고, 나중에 필드가 더해져도 앱이 깨지지 않는다.
+저장소가 돌려주는 기록은 읽기만 한다.
+
 **crate `stonetread`의 기능.** `mysql`이 기본이다(`MysqlStore`). `mcp`(`stonetread::mcp`)와 `testing`(시험에서 시간을
 옮기고 프로세스를 죽여 보기)은 켜서 쓴다. `#[tool]`은 proc-macro crate `stonetread-macros`에 있고 `stonetread`가 다시
 내보낸다. axum은 출력부와 함께 늘 들어 있어서 따로 된 기능이 없다(`agui::sse`, `agui::Input`).
@@ -457,8 +462,8 @@ let agent = Agent::builder("assistant")        // AgentKey. 앱이 정한다
 
 - **기본값.** `max_steps`는 20이다. `.context_policy(..)`를 주지 않으면 `Runtime`의 기본값을 쓰고, 그것도 주지
   않으면 `ContextPolicy::default()`다: `Compaction::auto()`(0.8에서, 최근 20개를 두고, agent의 모델로 압축 요약)와
-  `SummaryPolicy::cut()`(요청 400자, 응답 800자). `.params(ModelParams { .. })`로 그 agent의 모델 설정(temperature,
-  thinking, 최대 토큰)을 준다. 모델마다의 기본은 `ModelSpec`에 있다([모델](#모델)).
+  `SummaryPolicy::cut()`(요청 400자, 응답 800자). `.params(ModelParams::new().temperature(0.2))`로 그 agent의 모델 설정을 준다(`.top_p`,
+  `.max_tokens`, `.thinking(bool)`도 있다). 모델마다의 기본은 `ModelSpec`에 있다([모델](#모델)).
 - **`build()`가 받지 않는 것.** 키가 맞지 않으면 `INVALID_ID`다. 모델이 비었거나, `max_steps`가 0이거나, 도구나
   스킬이나 toolset 둘이 같은 이름이거나, 서버 도구가 예약된 이름(`read_skill`, `read_skill_file`)이거나, 서버 도구의
   이름이 모델이 받는 도구 이름이 아니거나(1~64자의 `A-Z`, `a-z`, `0-9`, `_`, `-`이고 첫 글자는 영문자나 `_`다), 서버 도구의 입력 schema가 object schema
@@ -1320,7 +1325,7 @@ pub trait ContextSource: Send + Sync + 'static {
     /// run이 시작할 때. 더할 지침과 숨은 메시지를 돌려준다.
     fn before_run<'a>(&'a self, start: &'a RunStart) -> BoxFuture<'a, Result<ContextAddition, ContextError>>;
 }
-// ContextAddition { instructions: Vec<Instruction>, messages: Vec<Message> }
+// ContextAddition::new().instructions(..).messages(..)
 
 pub trait RunObserver: Send + Sync + 'static {
     /// run이 끝난 뒤. 적어도 한 번 불린다.

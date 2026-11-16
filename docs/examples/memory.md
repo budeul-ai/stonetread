@@ -412,9 +412,8 @@ impl ContextSource for Notices {
                 .map(|n| {
                     Message::user(format!("프로젝트 공지 ({}): {}", n.posted_at, n.body))
                         .id(format!("notice-{}", n.id))
-                })
-                .collect();
-            Ok(ContextAddition { instructions: vec![], messages })
+                });
+            Ok(ContextAddition::new().messages(messages))
         })
     }
 }

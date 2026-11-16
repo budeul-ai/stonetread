@@ -28,7 +28,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use stonetread::RunRef;
 use stonetread::agui::{self, RunAgentInput};
 use stonetread::prelude::*;
 
@@ -158,7 +157,7 @@ async fn run_status(
 ) -> Result<Json<RunStatus>, ApiError> {
     app.db.require_member(&thread, &me).await?;
     // 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run은 RUN_NOT_FOUND(404)다.
-    let handle = app.runtime.run_handle(&RunRef { thread_id: thread, run_id: run }).await?;
+    let handle = app.runtime.run_handle(&RunRef::new(thread, run)).await?;
     // status는 handle을 만들 때 읽은 것이다. 끝나기를 기다리는 handler는 handle.wait()를 쓴다.
     Ok(Json(handle.status))
 }
