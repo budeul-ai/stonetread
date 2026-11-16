@@ -262,8 +262,11 @@ impl RuntimeBuilder {
         self
     }
 
-    /// How many times a run may be taken on before it fails with `TOO_MANY_ATTEMPTS`.
-    /// Default 5.
+    /// How many failed attempts a run may have before it fails with `TOO_MANY_ATTEMPTS` (and a
+    /// `RUN_ERROR` goes out). Default 5; at least 1. Only failures count: a lease that lapsed
+    /// (the process holding the run died or froze) and a body that panicked. A run handed over
+    /// gracefully, by `shutdown()` or a dropped Runtime, is not counted (api.md, the table of
+    /// settings).
     pub fn max_attempts(mut self, n: u32) -> Self {
         self.settings.max_attempts = n;
         self

@@ -6,8 +6,8 @@
 //! | K2 | 243–261 | `skills_block_2(app, thread, request, me)` |
 //! | K3 | 300–339 | `tests/app/memory.rs` |
 //! | K4 | 422–438 | `tests/app/memory.rs` |
-//! | K5 | 508–549 | `tests/example_server.rs`, `mod answer_endpoint` |
-//! | K6 | 633–716 | `mod tests_of_the_page` |
+//! | K5 | 509–550 | `tests/example_server.rs`, `mod answer_endpoint` |
+//! | K6 | 634–717 | `mod tests_of_the_page` |
 //!
 //! K1, K3 and K4 share one module with examples/memory.md's `Instances`: their `impl Instances`
 //! blocks read its private field and call each other's private methods.
@@ -57,7 +57,7 @@ async fn skills_block_2(app: &app::App, thread: ThreadId, request: RunAgentInput
     Ok(())
 }
 
-// ---- K6, lines 633–716 ----
+// ---- K6, lines 634–717 ----
 
 #[rustfmt::skip]
 mod tests_of_the_page {

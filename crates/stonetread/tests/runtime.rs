@@ -475,10 +475,7 @@ async fn call_status(
     call: &stonetread::ToolCallId,
 ) -> stonetread::ToolCallStatus {
     store
-        .tool_calls(&stonetread::store::ToolCallQuery {
-            ids: Some(vec![call.clone()]),
-            ..stonetread::store::ToolCallQuery::new(thread)
-        })
+        .tool_calls(&stonetread::store::ToolCallQuery::new(thread).ids([call.clone()]))
         .await
         .unwrap()[0]
         .status
@@ -820,10 +817,7 @@ async fn cancelling_the_carrier_stops_the_step() -> stonetread::Result<()> {
         .expect("the posted card");
     assert_eq!(card.status, stonetread::QuestionStatus::Cancelled);
     let queued = store
-        .runs(&stonetread::store::RunQuery {
-            statuses: vec![RunStatus::Queued],
-            ..stonetread::store::RunQuery::new(&thread)
-        })
+        .runs(&stonetread::store::RunQuery::new(&thread).statuses([RunStatus::Queued]))
         .await?;
     assert!(queued.is_empty(), "{queued:?}");
 
@@ -1358,10 +1352,7 @@ async fn run_handle_of_an_unknown_run_is_run_not_found() -> stonetread::Result<(
         .agent(scripted_agent("assistant", vec![]))
         .build()
         .await?;
-    let unknown_thread = RunRef {
-        thread_id: ThreadId::generate(),
-        run_id: RunId::generate(),
-    };
+    let unknown_thread = RunRef::new(ThreadId::generate(), RunId::generate());
     let (code, _) = code_of(runtime.run_handle(&unknown_thread).await);
     assert_eq!(code, ErrorCode::RunNotFound);
 
@@ -1371,10 +1362,7 @@ async fn run_handle_of_an_unknown_run_is_run_not_found() -> stonetread::Result<(
         .await?
         .wait()
         .await?;
-    let unknown_run = RunRef {
-        thread_id: thread,
-        run_id: RunId::generate(),
-    };
+    let unknown_run = RunRef::new(thread, RunId::generate());
     let (code, _) = code_of(runtime.run_handle(&unknown_run).await);
     assert_eq!(code, ErrorCode::RunNotFound);
     runtime.shutdown().await;
@@ -1935,8 +1923,7 @@ async fn the_tool_result_limit_cuts_what_the_model_reads() -> stonetread::Result
     let told = provider.requests()[1]
         .messages()
         .last()
-        .map(|message| message.text().to_owned())
-        .unwrap_or_default();
+        .map_or_else(String::new, |message| message.text().to_owned());
     assert!(told.starts_with("가가가"), "{told}");
     assert!(told.len() < 2 * 1024, "{} bytes", told.len());
     runtime.shutdown().await;

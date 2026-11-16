@@ -1,7 +1,7 @@
 //! examples/server.md as tests (phase 7 brief 3.3, 3.4), with the handler of
 //! examples/client-tools.md (lines 53–91), the answer endpoint of
-//! examples/skills-and-toolsets.md (lines 508–549), and the shutdown of examples/operations.md
-//! (lines 178–185).
+//! examples/skills-and-toolsets.md (lines 509–550), and the shutdown of examples/operations.md
+//! (lines 180–187).
 //!
 //! - S1 (lines 24–209) sits at the root verbatim. Its `main` is not run: it needs MySQL, Qwen
 //!   Cloud and port 8080. `start` below makes the same server: the page's gate (lines 177–185)
@@ -276,7 +276,7 @@ mod client_tools {
     }
 }
 
-// ---- K5, examples/skills-and-toolsets.md lines 508–549 ----
+// ---- K5, examples/skills-and-toolsets.md lines 509–550 ----
 
 #[rustfmt::skip]
 mod answer_endpoint {
@@ -331,7 +331,7 @@ mod answer_endpoint {
     // .route("/threads/{thread}/questions/{question}/answer", post(answer))
 }
 
-// ---- O2, examples/operations.md lines 178–185: the server's shutdown, as a helper ----
+// ---- O2, examples/operations.md lines 180–187: the server's shutdown, as a helper ----
 
 #[rustfmt::skip]
 async fn operations_block_2(
@@ -515,7 +515,7 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         app::listen_for_sigterm();
-        // The page's shutdown pattern (server.md lines 199–207; operations.md lines 178–185), as
+        // The page's shutdown pattern (server.md lines 199–207; operations.md lines 180–187), as
         // written: `app::stop_server` sends this process the SIGTERM it waits for.
         let task = tokio::spawn(operations_block_2(listener, router, runtime.clone()));
         Self {

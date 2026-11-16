@@ -1,4 +1,4 @@
-//! examples/operations.md's `send_mail` (lines 286–293), verbatim, in its own module: the
+//! examples/operations.md's `send_mail` (lines 293–300), verbatim, in its own module: the
 //! name is taken by examples/tools.md's.
 
 // Added: what the page's block names and shows elsewhere.

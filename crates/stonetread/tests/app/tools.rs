@@ -1,6 +1,6 @@
 //! The application's tools: examples/tools.md's first block (lines 20–71; its four tools are
 //! `pub`, as examples/testing.md imports them from the application), its `plan_release` block
-//! (lines 321–328), and the tools `build` and `deploy` of
+//! (lines 336–343), and the tools `build` and `deploy` of
 //! examples/testing.md "기다리지 않는 질문".
 
 // Added: the application's own types, which the page assumes.
@@ -61,7 +61,7 @@ fn push_gate(args: &PushArgs, _cx: &ToolContext) -> Gate {
     Gate::approval(format!("{}에 push할까요?", args.repo)).remember(format!("github.push:{}", args.repo))
 }
 
-// ---- examples/tools.md lines 321–328 ----
+// ---- examples/tools.md lines 336–343 ----
 
 /// 릴리스를 준비한다.
 #[tool]

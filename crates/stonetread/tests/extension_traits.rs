@@ -355,15 +355,11 @@ impl Toolset for Echoes {
         _start: &'a RunStart,
     ) -> BoxFuture<'a, Result<ToolsetListing, ToolsetCallError>> {
         Box::pin(async {
-            Ok(ToolsetListing {
-                tools: vec![ToolsetTool::new(
-                    "echo",
-                    "Echoes.",
-                    json!({ "type": "object" }),
-                )],
-                revision: None,
-                stale: false,
-            })
+            Ok(ToolsetListing::new([ToolsetTool::new(
+                "echo",
+                "Echoes.",
+                json!({ "type": "object" }),
+            )]))
         })
     }
 
@@ -376,12 +372,7 @@ impl Toolset for Echoes {
         call: ToolsetCall,
         _cx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolsetOutput, ToolsetCallError>> {
-        Box::pin(async move {
-            Ok(ToolsetOutput {
-                content: format!("echo: {}", call.arguments),
-                is_error: false,
-            })
-        })
+        Box::pin(async move { Ok(ToolsetOutput::new(format!("echo: {}", call.arguments))) })
     }
 }
 
@@ -418,13 +409,13 @@ struct FirstWords;
 
 impl CustomSummary for FirstWords {
     fn summarize(&self, input: &SummaryInput) -> Option<SummaryOutput> {
-        Some(SummaryOutput {
-            request: input
+        Some(SummaryOutput::new(
+            input
                 .request
                 .first()
                 .map_or_else(String::new, |m| m.text().to_owned()),
-            response: input.response.chars().take(4).collect(),
-        })
+            input.response.chars().take(4).collect::<String>(),
+        ))
     }
 }
 
@@ -499,10 +490,8 @@ impl ContextSource for Briefing {
         _start: &'a RunStart,
     ) -> BoxFuture<'a, Result<ContextAddition, ContextError>> {
         Box::pin(async {
-            Ok(ContextAddition {
-                instructions: vec![Instruction::new("briefing", "오늘은 휴일이다.")],
-                messages: vec![],
-            })
+            Ok(ContextAddition::new()
+                .instructions([Instruction::new("briefing", "오늘은 휴일이다.")]))
         })
     }
 }

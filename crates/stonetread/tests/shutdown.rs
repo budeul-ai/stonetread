@@ -300,7 +300,8 @@ async fn a_drop_after_shutdown_logs_nothing() -> stonetread::Result<()> {
 // ---- SHUT_DOWN (review Q3) ----
 
 /// Phase 2: a request is stored and queued, not started here; another process, or this one
-/// after a restart, carries it on. The run in progress finishes its step and is let go.
+/// after a restart, carries it on. The run in progress finishes its step; it was the last, so
+/// the run is finished here.
 #[tokio::test]
 async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread::Result<()> {
     let held = Pause::new();
@@ -351,10 +352,10 @@ async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread
 
     held.release();
     within("the shutdown", stopping).await.unwrap();
-    // The run in progress finished its step and was let go for another process to finish.
+    // The run in progress finished its step, which was its last: the leaving process finishes
+    // it (dogfooding S7/S10, the lead's ruling) rather than handing it over.
     let record = MemoryStore::run(&store, &working.run_ref()).await?.unwrap();
-    assert_eq!(record.status, RunStatus::Running);
-    assert!(record.lease_until.unwrap() <= store.now().await?, "let go");
+    assert_eq!(record.status, RunStatus::Succeeded);
     let written: Vec<String> = runtime
         .stored_messages(&working.thread_id)
         .await?
@@ -362,7 +363,7 @@ async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread
         .map(|m| m.text().to_owned())
         .collect();
     assert_eq!(written, ["하나", "하던 일"], "its step was written");
-    assert_eq!(code_of(working.wait().await), ErrorCode::ShutDown);
+    assert_eq!(working.wait().await?.text(), "하던 일");
     assert_eq!(
         later.current_status().await?,
         RunStatus::Queued,

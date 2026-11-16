@@ -140,19 +140,11 @@ impl Toolset for ScriptedToolset {
         &'a self,
         _start: &'a RunStart,
     ) -> BoxFuture<'a, std::result::Result<ToolsetListing, ToolsetCallError>> {
-        let tools = self
-            .tools
-            .iter()
-            .map(|tool| {
-                tool.clone()
-                    .idempotent(self.idempotent.contains(tool.name()))
-            })
-            .collect();
-        Box::pin(futures::future::ready(Ok(ToolsetListing {
-            tools,
-            revision: None,
-            stale: false,
-        })))
+        let tools = self.tools.iter().map(|tool| {
+            tool.clone()
+                .idempotent(self.idempotent.contains(tool.name()))
+        });
+        Box::pin(futures::future::ready(Ok(ToolsetListing::new(tools))))
     }
 
     fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> Gate {
@@ -170,10 +162,9 @@ impl Toolset for ScriptedToolset {
     ) -> BoxFuture<'a, std::result::Result<ToolsetOutput, ToolsetCallError>> {
         let listed = self.tools.iter().any(|tool| tool.name() == call.tool);
         let result = if listed {
-            Ok(ToolsetOutput {
-                content: self.results.get(&call.tool).cloned().unwrap_or_default(),
-                is_error: false,
-            })
+            Ok(ToolsetOutput::new(
+                self.results.get(&call.tool).cloned().unwrap_or_default(),
+            ))
         } else {
             // As a server that says the tool is gone (api.md `TOOLSET_TOOL_CHANGED`).
             Err(ToolsetCallError::ToolChanged(format!(
