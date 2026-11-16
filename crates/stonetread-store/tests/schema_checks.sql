@@ -142,9 +142,14 @@ VALUES (@t2, @a, 'u-9', 'user', 'user:1', '{"content":"스테이징부터","meta
 UPDATE st_questions SET status = 'answered', answer = '{"kind":{"reply":"스테이징부터"}}', answered_by = 'user:1', answered_at = UTC_TIMESTAMP(6), answer_message_seq = @a
  WHERE thread_id = @t2 AND question_key = 'tc-9:q1' AND status = 'pending';
 SELECT '12b answered (want 1)' AS chk, ROW_COUNT() AS rows_changed;
+-- The read a step makes (`unread_answers`): the thread's answers to the agent that no run has
+-- read, by the thread's own index, never across threads.
 SELECT '12c answers no run has read (want tc-9:q1)' AS chk, GROUP_CONCAT(question_key) AS unread
-  FROM st_questions WHERE blocking = 0 AND status = 'answered' AND read_by_run_id IS NULL;
-EXPLAIN SELECT question_key FROM st_questions WHERE blocking = 0 AND status = 'answered' AND read_by_run_id IS NULL;
+  FROM st_questions WHERE thread_id = @t2 AND agent_key = 'instance:dd' AND blocking = 0
+  AND status = 'answered' AND read_by_run_id IS NULL;
+EXPLAIN SELECT question_key FROM st_questions FORCE INDEX (ix_questions_thread)
+  WHERE thread_id = @t2 AND agent_key = 'instance:dd' AND blocking = 0 AND status = 'answered'
+  AND read_by_run_id IS NULL ORDER BY id;
 START TRANSACTION;
 UPDATE st_runs SET write_seq = write_seq + 1,
        input_through_seq = (SELECT last_message_seq FROM st_threads WHERE id = @t2)
