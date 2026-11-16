@@ -1,1 +1,327 @@
 //! StoneTread: a Rust agent platform framework.
+//!
+//! An application holds one [`Runtime`]: the store, the model providers, the agents, and the
+//! work in the background. It starts runs, answers questions, and streams each thread's events
+//! to its screens as AG-UI.
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use stonetread::prelude::*;
+//!
+//! /// 도시의 지금 날씨를 알려 준다.
+//! #[tool]
+//! async fn weather(city: String) -> ToolResult<String> {
+//!     Ok(format!("{city}: 맑음, 12도"))
+//! }
+//!
+//! # async fn example() -> anyhow::Result<()> {
+//! let agent = Agent::builder("assistant")
+//!     .model("qwen3.7-plus")
+//!     .instructions("짧게 답한다.")
+//!     .tool(weather)
+//!     .build()?;
+//! let runtime = Runtime::builder()
+//!     .store(MemoryStore::new())
+//!     .model_provider(qwen_cloud()?)
+//!     .agent(agent)
+//!     .flush_interval(Duration::from_millis(100))
+//!     .build()
+//!     .await?;
+//! let thread = ThreadId::generate();
+//! let run = runtime
+//!     .run(RunRequest::new(&thread, "assistant").message(Message::user("서울 날씨는?").author("user:1")))
+//!     .await?;
+//! println!("{}", run.wait().await?.text());
+//! runtime.shutdown().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Features: `mysql` (on by default: `MysqlStore`), `mcp` (`stonetread::mcp`), and `testing`
+//! (moving time and killing a process in tests: `RuntimeBuilder::clock`, `Runtime::test_control`).
+
+// So that `#[tool]`'s `::stonetread::..` paths work inside this crate's own tests and docs.
+extern crate self as stonetread;
+
+mod builder;
+mod hooks;
+mod observer;
+mod runtime;
+mod signal;
+
+pub mod agui;
+#[cfg(feature = "mcp")]
+pub mod mcp;
+pub mod prelude;
+pub mod testing;
+
+/// The framework's own tools (api.md "들어 있는 도구"): `stonetread::tools::ask_user()`.
+pub mod tools {
+    pub use stonetread_core::tools::{AskUser, ask_user};
+}
+
+/// What a model provider is made of: implement [`ModelProvider`] with these (`ModelRequest`,
+/// `ModelStream`, `ModelEvent`, `ModelError`, `ChatMessage`, ..).
+pub use stonetread_core::model;
+
+/// What a store is made of: implement [`Store`] with these (records, queries, writes and
+/// their outcomes; `MemoryStore` and `MysqlStore` implement it).
+pub use stonetread_core::store;
+
+/// The events a store keeps and the output part translates: what [`Store`]'s methods take
+/// (`EventPlan`, `EventDraft`, `StoredEvent`, ..).
+pub use stonetread_core::event;
+
+/// The limits a store can hold and the name rules, as checks and constants: `check_tool_name`,
+/// `is_model_tool_name`, `MAX_DURATION`, .. An application checks a value before it reaches the
+/// builder or the store; the Python binding uses the same rules.
+pub use stonetread_core::limits;
+
+/// The date and time types the framework's records carry (`FinishedRun::finished_at` is a
+/// `chrono::DateTime<chrono::Utc>`), at the version the framework uses.
+pub use chrono;
+
+/// The sentences the engine tells a model that an application's own code may need to repeat:
+/// [`PERMISSION_NOT_CHECKED`](sentences::PERMISSION_NOT_CHECKED), the reason a gate that could
+/// not judge refuses with.
+pub mod sentences {
+    pub use stonetread_engine::sentences::*;
+}
+
+pub use builder::RuntimeBuilder;
+pub use hooks::{GateOutput, MayAnswerOutput};
+pub use observer::RunObserver;
+pub use runtime::Runtime;
+pub use signal::shutdown_signal;
+
+pub use stonetread_agui::{Frame, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch};
+// The types the extension traits (`Store`, `Toolset`, `CustomSummary`, ..) and a tool's test
+// name (review F4).
+pub use stonetread_core::{
+    Activity, AgentSnapshot, AllowedBy, AnswerKind, Ask, BuiltinContextSource, CompactionInput,
+    CompactionOutput, CustomCompactionPolicy, CustomSummaryPolicy, DataMap, GrantLookup,
+    QuestionBody, RunsOn, SkillContent, SkillFile, SkillSnapshot, StoredRunRequest, SummaryInput,
+    SummaryOutput, ToolAnnotations, ToolCallStatus, ToolHost, ToolOutput, ToolsetCall,
+    ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetSnapshot,
+};
+pub use stonetread_core::{
+    Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult, ClockOffset,
+    Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource, CustomCompaction,
+    CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, FinishedRun, Gate, GateError,
+    Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool, Message, MessageId, ModelParams,
+    ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion,
+    PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember,
+    RememberOffer, ResolveError, Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart,
+    RunStatus, RunSummary, RunSummaryQuery, Skill, Store, StoredMessage, Subscribe, SubscribeStart,
+    SummaryPolicy, Thinking, ThreadId, Tool, ToolCall, ToolCallId, ToolContext, ToolContextParts,
+    ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool, Usage,
+};
+pub use stonetread_engine::{Received, RunHandle};
+pub use stonetread_macros::tool;
+pub use stonetread_model_provider::{OpenAiCompatible, qwen_cloud};
+pub use stonetread_store::MemoryStore;
+#[cfg(feature = "mysql")]
+pub use stonetread_store::MysqlStore;
+
+/// What `#[tool]`'s expansion names. Not part of the API.
+#[doc(hidden)]
+pub mod __private {
+    pub use serde;
+    pub use serde_json;
+
+    /// The types a `#[tool]` may return in `ToolResult<T>` (review F7: one error, at the return
+    /// type, that says what is allowed).
+    #[diagnostic::on_unimplemented(
+        message = "a #[tool] returns `ToolResult<T>`, where T is `String`, `&'static str`, `serde_json::Value` or `ToolOutput`, not `{Self}`",
+        label = "not a tool's result"
+    )]
+    pub trait ToolReturn {
+        /// What the model reads.
+        fn into_output(self) -> crate::ToolOutput;
+    }
+
+    impl ToolReturn for String {
+        fn into_output(self) -> crate::ToolOutput {
+            self.into()
+        }
+    }
+
+    impl ToolReturn for &'static str {
+        fn into_output(self) -> crate::ToolOutput {
+            self.into()
+        }
+    }
+
+    impl ToolReturn for serde_json::Value {
+        fn into_output(self) -> crate::ToolOutput {
+            self.into()
+        }
+    }
+
+    impl ToolReturn for crate::ToolOutput {
+        fn into_output(self) -> crate::ToolOutput {
+            self
+        }
+    }
+
+    /// A call's arguments as the generated struct reads them: `null` is no arguments (review
+    /// F12).
+    #[must_use]
+    pub fn arguments(value: &serde_json::Value) -> serde_json::Value {
+        if value.is_null() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            value.clone()
+        }
+    }
+
+    /// Refuses, before the arguments are read into the tool's struct, a property the tool does
+    /// not take (review F8) and an integer outside its type's range (review F11), naming the
+    /// argument, so the model can correct the call. `takes` are the tool's parameters, and
+    /// `integers` the integer ones with their type (through `Option` and `Vec`). Anything else
+    /// that does not fit is left to the struct's reading.
+    ///
+    /// # Errors
+    ///
+    /// The first argument that does not fit, in the message the model reads.
+    pub fn check_arguments(
+        tool: &str,
+        arguments: &serde_json::Value,
+        takes: &[&str],
+        integers: &[(&str, &str)],
+    ) -> Result<(), crate::ToolError> {
+        let Some(object) = arguments.as_object() else {
+            return Ok(());
+        };
+        if let Some(unknown) = object.keys().find(|key| !takes.contains(&key.as_str())) {
+            let what = if takes.is_empty() {
+                "this tool takes no arguments".to_owned()
+            } else {
+                let names: Vec<String> = takes.iter().map(|name| format!("`{name}`")).collect();
+                format!("this tool takes {}", names.join(", "))
+            };
+            return Err(crate::ToolError::new(format!(
+                "the arguments do not fit the tool `{tool}`: unknown argument `{unknown}`; {what}"
+            )));
+        }
+        for (name, ty) in integers {
+            let Some(value) = object.get(*name) else {
+                continue;
+            };
+            let (min, max) = bounds(ty);
+            if let Some(found) = out_of_range(value, min, max) {
+                let is = if value.is_array() {
+                    "holds integers"
+                } else {
+                    "is an integer"
+                };
+                return Err(crate::ToolError::new(format!(
+                    "the arguments do not fit the tool `{tool}`: `{name}` {is} from {min} to {max}, not {found}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The range of an integer type, by its name.
+    fn bounds(ty: &str) -> (i128, i128) {
+        match ty {
+            "i8" => (i8::MIN.into(), i8::MAX.into()),
+            "i16" => (i16::MIN.into(), i16::MAX.into()),
+            "i32" => (i32::MIN.into(), i32::MAX.into()),
+            "i64" => (i64::MIN.into(), i64::MAX.into()),
+            "isize" => (
+                i128::try_from(isize::MIN).unwrap_or(i128::MIN),
+                i128::try_from(isize::MAX).unwrap_or(i128::MAX),
+            ),
+            "u8" => (0, u8::MAX.into()),
+            "u16" => (0, u16::MAX.into()),
+            "u32" => (0, u32::MAX.into()),
+            "u64" => (0, u64::MAX.into()),
+            "usize" => (0, i128::try_from(usize::MAX).unwrap_or(i128::MAX)),
+            _ => (i128::MIN, i128::MAX),
+        }
+    }
+
+    /// The first whole number in `value` (a number, or arrays of them) outside `min..=max`, as
+    /// JSON wrote it. A number with a fraction, or too large for 64 bits, is the struct's
+    /// reading to refuse ("invalid type: floating point").
+    fn out_of_range(value: &serde_json::Value, min: i128, max: i128) -> Option<String> {
+        match value {
+            serde_json::Value::Number(number) => {
+                let whole = number
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| number.as_u64().map(i128::from))?;
+                (!(min..=max).contains(&whole)).then(|| number.to_string())
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().find_map(|item| out_of_range(item, min, max))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The return types `#[tool]` refuses (review F7; brief 2.9): each is one error, at the return
+/// type, saying what a tool returns ("a #[tool] returns `ToolResult<T>`, where T is `String`,
+/// `&'static str`, `serde_json::Value` or `ToolOutput`; fail with `Err(ToolError::new(..))`").
+///
+/// `ToolResult<()>`:
+///
+/// ```compile_fail
+/// use stonetread::prelude::*;
+/// /// Does nothing.
+/// #[tool]
+/// async fn unit(query: String) -> ToolResult<()> { let _ = query; Ok(()) }
+/// ```
+///
+/// Another crate's `Result`:
+///
+/// ```compile_fail
+/// use stonetread::prelude::*;
+/// /// Searches.
+/// #[tool]
+/// async fn search(query: String) -> anyhow::Result<String> { Ok(query) }
+/// ```
+///
+/// A plain value:
+///
+/// ```compile_fail
+/// use stonetread::prelude::*;
+/// /// Searches.
+/// #[tool]
+/// async fn search(query: String) -> String { query }
+/// ```
+///
+/// No return type:
+///
+/// ```compile_fail
+/// use stonetread::prelude::*;
+/// /// Does nothing.
+/// #[tool]
+/// async fn nothing() {}
+/// ```
+///
+/// The four it takes:
+///
+/// ```
+/// use stonetread::prelude::*;
+/// /// Text.
+/// #[tool]
+/// async fn text(query: String) -> ToolResult<String> { Ok(query) }
+/// /// A static text.
+/// #[tool]
+/// async fn fixed() -> ToolResult<&'static str> { Ok("ok") }
+/// /// JSON.
+/// #[tool]
+/// async fn value(query: String) -> ToolResult<serde_json::Value> { Ok(serde_json::json!({ "q": query })) }
+/// /// The whole output.
+/// #[tool]
+/// async fn output(query: String) -> Result<stonetread::ToolOutput, ToolError> {
+///     Ok(stonetread::ToolOutput::from(query))
+/// }
+/// let _ = (text(), fixed(), value(), output());
+/// ```
+#[cfg(doctest)]
+pub struct ToolReturnTypes;

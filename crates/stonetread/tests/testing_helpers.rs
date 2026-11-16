@@ -1,0 +1,285 @@
+//! `stonetread::testing` (phase 7 brief 2.8, 3.5): `ScriptedToolset`, `tool_context`,
+//! `run_start`, `observers_delivered`.
+//!
+//! Lint allowances for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty` (the pages
+//! write `assert!(x.is_empty())`, and so do these tests).
+
+#![allow(clippy::unwrap_used, clippy::assert_is_empty)]
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use stonetread::prelude::*;
+use stonetread::testing::{
+    ScriptedProvider, ScriptedToolset, observers_delivered, run_start, tool_context,
+};
+use stonetread::{Toolset, ToolsetTool};
+use support::{builder, within};
+use tokio::sync::Notify;
+
+fn notion() -> ScriptedToolset {
+    ScriptedToolset::new("notion")
+        .tool("create_page", "Notion에 페이지를 만든다")
+        .returns(
+            "create_page",
+            json!({ "url": "https://notion.example/p/1" }),
+        )
+}
+
+fn with_toolset(toolset: &ScriptedToolset) -> Agent {
+    Agent::builder("assistant")
+        .model("scripted")
+        .toolset(toolset.clone())
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn scripted_toolset_lists_its_tools_and_records_calls() -> stonetread::Result<()> {
+    let notion = notion().gate(|_tool, _cx| Gate::Open);
+    let listing = notion
+        .list_tools(&run_start("assistant", &ThreadId::generate()))
+        .await
+        .unwrap();
+    assert_eq!(listing.tools.len(), 1);
+    assert_eq!(listing.tools[0].name(), "create_page");
+    assert_eq!(
+        listing.tools[0].input_schema(),
+        &json!({ "type": "object" })
+    );
+    assert!(!listing.stale);
+
+    let provider = ScriptedProvider::new()
+        .then_call("notion__create_page", json!({ "title": "회의록" }))
+        .then_text("만들었습니다");
+    let runtime = builder(&MemoryStore::new(), &provider)
+        .agent(with_toolset(&notion))
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    let result = runtime
+        .run(
+            RunRequest::new(&thread, "assistant")
+                .message(Message::user("페이지 만들어 줘").author("user:1")),
+        )
+        .await?
+        .wait()
+        .await?;
+    assert_eq!(result.text(), "만들었습니다");
+
+    let calls = notion.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool, "create_page");
+    assert_eq!(calls[0].arguments, json!({ "title": "회의록" }));
+    // The result as compact JSON reached the model.
+    assert!(
+        provider.requests()[1]
+            .messages()
+            .iter()
+            .any(|m| m.text().contains(r#"{"url":"https://notion.example/p/1"}"#))
+    );
+
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn scripted_toolset_without_a_gate_asks_every_call() -> stonetread::Result<()> {
+    let notion = notion();
+    let provider = ScriptedProvider::new().then_call("notion__create_page", json!({}));
+    let runtime = builder(&MemoryStore::new(), &provider)
+        .agent(with_toolset(&notion))
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    let result = runtime
+        .run(
+            RunRequest::new(&thread, "assistant")
+                .message(Message::user("페이지 만들어 줘").author("user:1")),
+        )
+        .await?
+        .wait()
+        .await?;
+    let Outcome::Interrupted(asks) = &result.outcome else {
+        panic!("the toolset call asks: {:?}", result.outcome);
+    };
+    assert_eq!(asks[0].message, "Run notion__create_page?");
+    assert!(notion.calls().is_empty());
+
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn scripted_toolset_owner_alone_may_approve() -> stonetread::Result<()> {
+    let notion = notion()
+        .account("jiyoung@example.com")
+        .account_owner(Author::user("jiyoung"));
+    let provider = ScriptedProvider::new()
+        .then_call("notion__create_page", json!({}))
+        .then_text("만들었습니다");
+    let runtime = builder(&MemoryStore::new(), &provider)
+        .agent(with_toolset(&notion))
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    let result = runtime
+        .run(
+            RunRequest::new(&thread, "assistant")
+                .message(Message::user("페이지 만들어 줘").author("user:1")),
+        )
+        .await?
+        .wait()
+        .await?;
+    let Outcome::Interrupted(asks) = &result.outcome else {
+        panic!("the toolset call asks: {:?}", result.outcome);
+    };
+
+    // The requester is not the account's owner.
+    let refused = runtime
+        .answer(&thread, [Answer::approve(&asks[0].id)], &Author::user("1"))
+        .await;
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
+    let result = runtime
+        .answer(
+            &thread,
+            [Answer::approve(&asks[0].id)],
+            &Author::user("jiyoung"),
+        )
+        .await?
+        .wait()
+        .await?;
+    assert_eq!(result.text(), "만들었습니다");
+    assert_eq!(notion.calls().len(), 1);
+
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_context_builds_a_context_with_data_and_who_asked() {
+    let cx = tool_context("assistant")
+        .thread("t-1")
+        .run("r-1")
+        .tool_call("c-1")
+        .requested_by("user:1")
+        .approved_by(Author::user("2"))
+        .input(json!({ "env": "staging" }))
+        .data(7_u32)
+        .data(String::from("first"))
+        .data(String::from("second"))
+        .build();
+    assert_eq!(cx.thread_id(), "t-1");
+    assert_eq!(cx.run_id(), "r-1");
+    assert_eq!(cx.tool_call_id(), "c-1");
+    assert_eq!(cx.agent(), "assistant");
+    assert_eq!(cx.requested_by().map(Author::id), Some("user:1"));
+    assert_eq!(cx.approved_by().map(Author::id), Some("user:2"));
+    assert_eq!(cx.input(), Some(&json!({ "env": "staging" })));
+    assert_eq!(*cx.data::<u32>(), 7);
+    assert_eq!(
+        cx.data::<String>(),
+        "second",
+        "a second value of a type replaces the first"
+    );
+    assert!(!cx.is_cancelled());
+    assert!(
+        cx.post_question(Question::new("물어도 될까요?"))
+            .await
+            .is_err()
+    );
+
+    // The defaults: new ids, nobody, nothing.
+    let plain = tool_context("assistant").build();
+    assert!(plain.requested_by().is_none() && plain.approved_by().is_none());
+    assert!(plain.input().is_none() && plain.try_data::<u32>().is_none());
+    assert_ne!(
+        plain.thread_id(),
+        tool_context("assistant").build().thread_id()
+    );
+}
+
+#[test]
+fn run_start_has_attempt_one_and_nobody_who_asked() {
+    let thread = ThreadId::generate();
+    let start = run_start("instance:aa", &thread);
+    assert_eq!(start.thread_id(), &thread);
+    assert_eq!(start.agent(), "instance:aa");
+    assert_eq!(start.attempt(), 1);
+    assert!(start.requested_by().is_none());
+    assert_ne!(start.run_id(), run_start("instance:aa", &thread).run_id());
+}
+
+/// Waits inside its call until the test lets it go.
+#[derive(Clone, Default)]
+struct Held {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl RunObserver for Held {
+    fn run_finished<'a>(
+        &'a self,
+        _runtime: &'a Runtime,
+        _run: &'a FinishedRun,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn observers_delivered_waits_for_a_held_observer() -> stonetread::Result<()> {
+    let provider = ScriptedProvider::new().then_text("끝");
+    let held = Held::default();
+    let runtime = builder(&MemoryStore::new(), &provider)
+        .agent(Agent::builder("assistant").model("scripted").build()?)
+        .observer("held", held.clone())
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    runtime
+        .run(RunRequest::new(&thread, "assistant").message(Message::user("해 줘").author("user:1")))
+        .await?
+        .wait()
+        .await?;
+    within("the observer to be called", held.entered.notified()).await;
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), observers_delivered(&runtime))
+            .await
+            .is_err(),
+        "the held observer is not delivered yet"
+    );
+    held.release.notify_one();
+    within("the observers", observers_delivered(&runtime)).await?;
+
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
+}
+
+/// The toolset's gate reaches a call of a scripted toolset (keeps `ToolsetTool` in use).
+#[test]
+fn scripted_toolset_gate_reads_the_tool() {
+    let notion = notion().gate(|tool: &ToolsetTool, _cx| {
+        if tool.name() == "create_page" {
+            Gate::Open
+        } else {
+            Gate::deny("no")
+        }
+    });
+    let cx = tool_context("assistant").build();
+    let tool = ToolsetTool::new("create_page", "", json!({}));
+    // The builder's `gate(f)` shadows the trait's `gate(tool, cx)` (usability note).
+    assert_eq!(Toolset::gate(&notion, &tool, &cx), Gate::Open);
+}

@@ -1,0 +1,460 @@
+//! `RuntimeBuilder`: every setting of api.md "`Runtime`", its default, and `build()` (phase 7
+//! brief 2.1).
+
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use stonetread_agui::{EventTailer, Subscriptions, TailerSettings, Translator, Waking};
+#[cfg(feature = "testing")]
+use stonetread_core::ClockOffset;
+use stonetread_core::limits::{
+    check_duration, check_lease_owner, check_observer_name, check_provider_name,
+};
+use stonetread_core::{
+    Agent, AgentResolver, Answer, AppGateFn, Author, ContextPolicy, DataMap, Error, GateError,
+    MayAnswerFn, ModelProvider, OutputSpeed, PendingQuestion, Result, Store, ToolCall, ToolContext,
+};
+use stonetread_engine::{Engine, EngineSettings};
+
+use crate::hooks::{GateOutput, MayAnswerOutput};
+use crate::observer::{ObserverAdapter, RunObserver, RuntimeCell};
+use crate::runtime::{Inner, Runtime};
+
+/// What a [`Runtime`] is made from (api.md "`Runtime`"). Every setting has the default api.md
+/// gives; only the store is required, and the engine needs a model provider and an agent or
+/// a resolver.
+#[must_use]
+pub struct RuntimeBuilder {
+    store: Option<Arc<dyn Store>>,
+    providers: Vec<Arc<dyn ModelProvider>>,
+    agents: Vec<Agent>,
+    resolver: Option<Arc<dyn AgentResolver>>,
+    observers: Vec<(String, Arc<dyn RunObserver>)>,
+    data: DataMap,
+    gate: Option<Arc<AppGateFn>>,
+    may_answer: Option<Arc<MayAnswerFn>>,
+    policy: ContextPolicy,
+    speed: OutputSpeed,
+    settings: EngineSettings,
+    #[cfg(feature = "testing")]
+    clock: ClockOffset,
+    #[cfg(feature = "testing")]
+    manual: bool,
+}
+
+impl std::fmt::Debug for RuntimeBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeBuilder")
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RuntimeBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            store: None,
+            providers: Vec::new(),
+            agents: Vec::new(),
+            resolver: None,
+            observers: Vec::new(),
+            data: DataMap::new(),
+            gate: None,
+            may_answer: None,
+            policy: ContextPolicy::default(),
+            speed: OutputSpeed::Unlimited,
+            settings: EngineSettings::default(),
+            #[cfg(feature = "testing")]
+            clock: ClockOffset::new(),
+            #[cfg(feature = "testing")]
+            manual: false,
+        }
+    }
+
+    /// The store: `MysqlStore` in production, `MemoryStore` in tests. Required. A second call
+    /// replaces the first.
+    pub fn store(mut self, store: impl Store) -> Self {
+        self.store = Some(Arc::new(store));
+        self
+    }
+
+    /// A model provider. May be called several times; the first is the default (api.md "모델").
+    /// Two providers with one name are refused at `build()`.
+    pub fn model_provider(mut self, provider: impl ModelProvider + 'static) -> Self {
+        self.providers.push(Arc::new(provider));
+        self
+    }
+
+    /// A fixed agent, found by its key before the resolver is asked. May be called several
+    /// times.
+    pub fn agent(mut self, agent: Agent) -> Self {
+        self.agents.push(agent);
+        self
+    }
+
+    /// Puts an agent together for each run whose key has no fixed agent. A second call replaces
+    /// the first.
+    pub fn agent_resolver(mut self, resolver: impl AgentResolver) -> Self {
+        self.resolver = Some(Arc::new(resolver));
+        self
+    }
+
+    /// A named observer of finished runs. May be called several times; a name is 1 to 64
+    /// printable ASCII characters without spaces, and no two are the same.
+    pub fn observer(mut self, name: impl Into<String>, observer: impl RunObserver) -> Self {
+        self.observers.push((name.into(), Arc::new(observer)));
+        self
+    }
+
+    /// A value tools read with `cx.data::<T>()`. A second value of a type replaces the first.
+    pub fn data<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.data = std::mem::take(&mut self.data).with(value);
+        self
+    }
+
+    /// The application's gate: every tool call passes it, and it may only tighten. A second
+    /// call replaces the first. The
+    /// function's future returns a [`Gate`](stonetread_core::Gate) or a
+    /// `Result<Gate, impl Into<GateError>>`; a failure refuses the call (runtime.md "gate가
+    /// 실패하면 거절이다"). It gets the call and its context by value, so the future may keep
+    /// them. Three ways to write it:
+    ///
+    /// ```no_run
+    /// use std::future::ready;
+    /// use stonetread::prelude::*;
+    ///
+    /// // 3. an `async fn` item.
+    /// async fn app_gate(call: ToolCall, cx: ToolContext) -> Gate {
+    ///     match cx.requested_by() {
+    ///         Some(_) if call.name != "delete_everything" => Gate::Open,
+    ///         _ => Gate::deny("not for this run"),
+    ///     }
+    /// }
+    ///
+    /// # fn example() {
+    /// // 1. a sync closure: it decides at once and returns a ready future.
+    /// let first = Runtime::builder()
+    ///     .gate(|call, _cx| ready(if call.name == "send_mail" { Gate::approval("send?") } else { Gate::Open }));
+    /// // 2. a closure returning an `async move` block, which may await.
+    /// let second = Runtime::builder().gate(|_call, cx| async move {
+    ///     match cx.requested_by() {
+    ///         Some(_) => Gate::Open,
+    ///         None => Gate::deny("nobody asked for this run"),
+    ///     }
+    /// });
+    /// let third = Runtime::builder().gate(app_gate);
+    /// # }
+    /// ```
+    ///
+    /// An async closure (`async |call, cx| ..`) works too. State the gate reads (a database
+    /// handle) is cloned before the future: `move |call, cx| { let db = db.clone(); async move
+    /// { .. } }`.
+    pub fn gate<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(ToolCall, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: GateOutput,
+    {
+        // A gate that panics refuses the call, as one that fails does (runtime.md "gate가 실패하면
+        // 거절이다"), whether it panics when called or while its future runs.
+        let gate: Arc<AppGateFn> = Arc::new(move |call, cx| {
+            caught(|| f(call, cx), "the gate panicked", GateOutput::into_gate)
+        });
+        self.gate = Some(gate);
+        self
+    }
+
+    /// Who may answer a question, instead of the default rule (the asking run's requester, or
+    /// the account's owner). A second call replaces the first. The function's future returns a `bool` or a
+    /// `Result<bool, impl Into<GateError>>`; a failure is "may not". It also decides a client
+    /// tool result that arrives through `receive` with a person.
+    ///
+    /// It gets the question, the answer and who answers by value (core's hook lends them; the
+    /// builder clones them for each call), so the future may keep them. Three ways to write it:
+    ///
+    /// ```no_run
+    /// use std::future::ready;
+    /// use stonetread::prelude::*;
+    ///
+    /// // 3. an `async fn` item.
+    /// async fn may_answer(question: PendingQuestion, answer: Answer, by: Author) -> bool {
+    ///     match (&question.account_owner, answer.remember) {
+    ///         (Some(owner), _) => owner == &by,
+    ///         (None, Some(Remember::Always)) => false,
+    ///         (None, _) => question.requested_by.as_ref() == Some(&by),
+    ///     }
+    /// }
+    ///
+    /// # fn example() {
+    /// // 1. a sync closure: it decides at once and returns a ready future.
+    /// let first = Runtime::builder().may_answer(|_question, _answer, by| ready(by.id() == "user:2"));
+    /// // 2. a closure returning an `async move` block, which may await.
+    /// let second = Runtime::builder()
+    ///     .may_answer(|question, _answer, by| async move { question.requested_by.as_ref() == Some(&by) });
+    /// let third = Runtime::builder().may_answer(may_answer);
+    /// # }
+    /// ```
+    ///
+    /// An async closure (`async |question, answer, by| ..`) works too. State the function reads
+    /// is cloned before the future, as for [`gate`](Self::gate).
+    pub fn may_answer<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(PendingQuestion, Answer, Author) -> Fut + Send + Sync + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: MayAnswerOutput,
+    {
+        // Async closures and futures that keep their arguments: the hook's future is `'static`,
+        // and naming a `Send` future of an `AsyncFn` taking references is not possible on stable
+        // Rust (`async_fn_traits`, return type notation), so the arguments are passed owned.
+        // A `may_answer` that panics is "may not" (`ANSWER_NOT_ALLOWED`), as one that fails is
+        // (review F3; api.md "실패하면 안 된다로 본다").
+        let may_answer: Arc<MayAnswerFn> = Arc::new(move |question, answer, by| {
+            caught(
+                || f(question.clone(), answer.clone(), by.clone()),
+                "may_answer panicked",
+                MayAnswerOutput::into_allowed,
+            )
+        });
+        self.may_answer = Some(may_answer);
+        self
+    }
+
+    /// The context policy of an agent without its own. Default: `ContextPolicy::default()`. A
+    /// second call replaces the first.
+    pub fn context_policy(mut self, policy: ContextPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The output speed when neither the run, the agent nor the model gives one. Default:
+    /// unlimited. A second call replaces the first.
+    pub fn output_speed(mut self, speed: OutputSpeed) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    /// How long a lease lasts; it is renewed every third of it. Default 15 s.
+    pub fn lease_duration(mut self, d: Duration) -> Self {
+        self.settings.lease_duration = d;
+        self
+    }
+
+    /// The write cycle, and how often threads with a run are read for subscribers. Default
+    /// 100 ms.
+    pub fn flush_interval(mut self, d: Duration) -> Self {
+        self.settings.flush_interval = d;
+        self
+    }
+
+    /// The name written as the lease owner. Default: `worker-` and 12 hex digits of a UUID v7.
+    pub fn worker_name(mut self, name: impl Into<String>) -> Self {
+        self.settings.worker_name = name.into();
+        self
+    }
+
+    /// How many runs this process runs at once. Default 64.
+    pub fn max_concurrent_runs(mut self, n: u32) -> Self {
+        self.settings.max_concurrent_runs = n;
+        self
+    }
+
+    /// How many times a run may be taken on before it fails with `TOO_MANY_ATTEMPTS`.
+    /// Default 5.
+    pub fn max_attempts(mut self, n: u32) -> Self {
+        self.settings.max_attempts = n;
+        self
+    }
+
+    /// How long a client tool's result is waited for. Default 60 s.
+    pub fn client_tool_timeout(mut self, d: Duration) -> Self {
+        self.settings.client_tool_timeout = d;
+        self
+    }
+
+    /// How long `shutdown` waits for the runs to save their next step. Default 20 s.
+    pub fn shutdown_timeout(mut self, d: Duration) -> Self {
+        self.settings.shutdown_timeout = d;
+        self
+    }
+
+    /// When a question that does not say when it expires expires. Default: never.
+    pub fn question_timeout(mut self, d: Duration) -> Self {
+        self.settings.question_timeout = Some(d);
+        self
+    }
+
+    /// The clock offset the engine follows; give the store the same one
+    /// (`MemoryStore::with_clock(offset.clone())`) and `advance` it to let time pass.
+    #[cfg(feature = "testing")]
+    pub fn clock(mut self, clock: ClockOffset) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// No background loops: the test drives the write cycle, the lease, the sweep and the
+    /// tailer with [`Runtime::test_control`]. The tailer is manual too: a subscription's live
+    /// frames come only after `test_control().tick_tail()`.
+    #[cfg(feature = "testing")]
+    pub fn manual_ticks(mut self) -> Self {
+        self.manual = true;
+        self
+    }
+
+    /// Checks everything, starts the background work, and returns the Runtime.
+    /// `INVALID_ARGUMENT` names the setting that is wrong; nothing is left running then.
+    pub async fn build(self) -> Result<Runtime> {
+        // 1. The store, then the store's limits, before anything starts (core part C-4).
+        let Some(store) = self.store.clone() else {
+            return Err(Error::invalid_argument(
+                "a store is required: give the builder `.store(MysqlStore::connect(&url).await?)` or `.store(MemoryStore::new())`",
+            ));
+        };
+        self.check_limits()?;
+        let Self {
+            store: _,
+            providers,
+            agents,
+            resolver,
+            observers,
+            data,
+            gate,
+            may_answer,
+            policy,
+            speed,
+            settings,
+            #[cfg(feature = "testing")]
+            clock,
+            #[cfg(feature = "testing")]
+            manual,
+        } = self;
+
+        // 2. The tailer. Never a struct literal of `TailerSettings`: its `testing` field would
+        // break one as soon as the feature is unified on (phase 6 part 1 report, 3.3).
+        #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
+        let mut tailer_settings = TailerSettings::new(settings.flush_interval);
+        #[cfg(feature = "testing")]
+        {
+            tailer_settings.manual = manual;
+        }
+        let tailer = EventTailer::start(store.clone(), tailer_settings);
+
+        // 3. The engine writes through `Waking`, so this process's subscribers see its writes at
+        // once (output.md "같은 pod의 구독자는 방금 쓴 묶음을 바로 받는다").
+        let waking: Arc<dyn Store> = Arc::new(Waking::new(store.clone(), tailer.clone()));
+
+        // 4. The observers reach the Runtime through a cell filled at the end (brief 2.4).
+        let cell = RuntimeCell::new();
+
+        // 5. The engine.
+        let flush_interval = settings.flush_interval;
+        let mut engine = Engine::builder()
+            .store(waking)
+            .translator(Arc::new(Translator::new()))
+            .settings(settings)
+            .data(data)
+            .context_policy(policy)
+            .output_speed(speed);
+        #[cfg(feature = "testing")]
+        {
+            engine = engine.clock(clock);
+            if manual {
+                engine = engine.manual_ticks();
+            }
+        }
+        for provider in providers {
+            engine = engine.model_provider(provider);
+        }
+        for agent in agents {
+            engine = engine.agent(agent);
+        }
+        if let Some(resolver) = resolver {
+            engine = engine.agent_resolver(resolver);
+        }
+        for (name, observer) in observers {
+            engine = engine.observer(
+                name.clone(),
+                Arc::new(ObserverAdapter::new(name, observer, cell.clone())),
+            );
+        }
+        if let Some(gate) = gate {
+            engine = engine.gate(gate);
+        }
+        if let Some(may_answer) = may_answer {
+            engine = engine.may_answer(may_answer);
+        }
+        let engine = match engine.start().await {
+            Ok(engine) => engine,
+            Err(error) => {
+                tailer.close().await;
+                return Err(error);
+            }
+        };
+
+        // 6. The subscriptions read the raw store.
+        let subscriptions = Subscriptions::new(store.clone(), tailer.clone(), flush_interval);
+
+        // 7. The Runtime, and the observers' cell.
+        let inner = Arc::new(Inner::new(engine, store, subscriptions, tailer));
+        cell.set(&inner);
+        Ok(Runtime::from_inner(inner))
+    }
+
+    /// What the store could not hold later is refused here, naming the builder setting
+    /// (phase 7 brief 2.1; review of `MysqlStore` M-3 to M-6).
+    fn check_limits(&self) -> Result<()> {
+        let mut names = Vec::new();
+        for provider in &self.providers {
+            check_provider_name(provider.name())
+                .map_err(|error| setting("model_provider", &error))?;
+            // A model names its provider as `provider:model` (api.md "모델"): a second provider
+            // of one name could never be reached (review F13).
+            if names.contains(&provider.name()) {
+                return Err(Error::invalid_argument(format!(
+                    "model_provider: two model providers are named `{}`; give them different names",
+                    provider.name()
+                )));
+            }
+            names.push(provider.name());
+        }
+        check_lease_owner(&self.settings.worker_name)
+            .map_err(|error| setting("worker_name", &error))?;
+        for (name, _) in &self.observers {
+            check_observer_name(name).map_err(|error| setting("observer", &error))?;
+        }
+        check_duration("lease_duration", self.settings.lease_duration)?;
+        check_duration("client_tool_timeout", self.settings.client_tool_timeout)?;
+        if let Some(question_timeout) = self.settings.question_timeout {
+            check_duration("question_timeout", question_timeout)?;
+        }
+        Ok(())
+    }
+}
+
+/// The hook's future from `call`, its output turned into the engine's by `into`; a panic,
+/// when called or while the future runs, is the `GateError` `panicked`.
+fn caught<Fut, T>(
+    call: impl FnOnce() -> Fut,
+    panicked: &'static str,
+    into: fn(Fut::Output) -> std::result::Result<T, GateError>,
+) -> BoxFuture<'static, std::result::Result<T, GateError>>
+where
+    Fut: Future + Send + 'static,
+    T: Send + 'static,
+{
+    match std::panic::catch_unwind(AssertUnwindSafe(call)) {
+        Ok(future) => AssertUnwindSafe(future)
+            .catch_unwind()
+            .map(move |result| result.map_or_else(|_| Err(GateError::new(panicked)), into))
+            .boxed(),
+        Err(_) => futures::future::ready(Err(GateError::new(panicked))).boxed(),
+    }
+}
+
+/// The check's message, led by the builder setting it is about.
+fn setting(name: &str, error: &Error) -> Error {
+    Error::invalid_argument(format!("{name}: {}", error.message()))
+}

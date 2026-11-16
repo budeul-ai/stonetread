@@ -1,0 +1,190 @@
+//! `ScriptedToolset`: a toolset for tests (api.md "테스트용"; skills-and-toolsets.md "`Toolset`
+//! trait": "`McpToolset`(8단계)과 `ScriptedToolset`(7단계)이 구현한다").
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use stonetread_core::{
+    Author, Gate, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
+    ToolsetOutput, ToolsetTool,
+};
+
+type ToolsetGateFn = dyn Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync;
+
+/// A toolset for tests: fixed tools, fixed results, the calls it received. Takes the options
+/// `McpToolset` takes (`gate`, `idempotent`, `account`, `account_owner`); without a gate every
+/// call asks for approval. Cheap to clone: the clone given to an agent and the one the test
+/// keeps share the record of calls.
+#[derive(Clone)]
+pub struct ScriptedToolset {
+    name: String,
+    tools: Vec<ToolsetTool>,
+    results: HashMap<String, String>,
+    account: Option<String>,
+    account_owner: Option<Author>,
+    gate: Option<Arc<ToolsetGateFn>>,
+    idempotent: HashSet<String>,
+    calls: Arc<Mutex<Vec<ToolsetCall>>>,
+}
+
+impl std::fmt::Debug for ScriptedToolset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptedToolset")
+            .field("name", &self.name)
+            .field("tools", &self.tools.len())
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScriptedToolset {
+    /// A toolset with this name and no tools; its tools are offered as `{name}__{tool}`.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            tools: Vec::new(),
+            results: HashMap::new(),
+            account: None,
+            account_owner: None,
+            gate: None,
+            idempotent: HashSet::new(),
+            calls: Arc::default(),
+        }
+    }
+
+    /// A tool with this bare name; its input schema is `{"type": "object"}`.
+    #[must_use]
+    pub fn tool(mut self, name: impl Into<String>, description: impl Into<String>) -> Self {
+        self.tools.push(ToolsetTool::new(
+            name,
+            description,
+            json!({ "type": "object" }),
+        ));
+        self
+    }
+
+    /// What a call of the tool returns: a string as it is, anything else as compact JSON.
+    /// Without it the tool returns an empty text.
+    #[must_use]
+    pub fn returns(mut self, tool: impl Into<String>, result: Value) -> Self {
+        let text = match result {
+            Value::String(text) => text,
+            other => other.to_string(),
+        };
+        self.results.insert(tool.into(), text);
+        self
+    }
+
+    /// The label of the account the toolset acts on.
+    #[must_use]
+    pub fn account(mut self, label: impl Into<String>) -> Self {
+        self.account = Some(label.into());
+        self
+    }
+
+    /// The account's owner: without `may_answer`, only they may approve its calls.
+    #[must_use]
+    pub fn account_owner(mut self, owner: Author) -> Self {
+        self.account_owner = Some(owner);
+        self
+    }
+
+    /// The toolset's gate. Without it every call asks for approval, as an `McpToolset`'s does.
+    #[must_use]
+    pub fn gate(
+        mut self,
+        f: impl Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync + 'static,
+    ) -> Self {
+        self.gate = Some(Arc::new(f));
+        self
+    }
+
+    /// The tools that may be run again once on their own when their result is unknown.
+    #[must_use]
+    pub fn idempotent<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.idempotent.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// The calls received, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<ToolsetCall> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Toolset for ScriptedToolset {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
+    fn account_owner(&self) -> Option<&Author> {
+        self.account_owner.as_ref()
+    }
+
+    fn list_tools<'a>(
+        &'a self,
+        _start: &'a RunStart,
+    ) -> BoxFuture<'a, std::result::Result<ToolsetListing, ToolsetCallError>> {
+        let tools = self
+            .tools
+            .iter()
+            .map(|tool| {
+                tool.clone()
+                    .idempotent(self.idempotent.contains(tool.name()))
+            })
+            .collect();
+        Box::pin(futures::future::ready(Ok(ToolsetListing {
+            tools,
+            revision: None,
+            stale: false,
+        })))
+    }
+
+    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> Gate {
+        match &self.gate {
+            Some(gate) => gate(tool, cx),
+            // The trait's default, as `McpToolset` has it.
+            None => Gate::approval(format!("Run {}__{}?", self.name, tool.name())),
+        }
+    }
+
+    fn call<'a>(
+        &'a self,
+        call: ToolsetCall,
+        _cx: &'a ToolContext,
+    ) -> BoxFuture<'a, std::result::Result<ToolsetOutput, ToolsetCallError>> {
+        let listed = self.tools.iter().any(|tool| tool.name() == call.tool);
+        let result = if listed {
+            Ok(ToolsetOutput {
+                content: self.results.get(&call.tool).cloned().unwrap_or_default(),
+                is_error: false,
+            })
+        } else {
+            // As a server that says the tool is gone (api.md `TOOLSET_TOOL_CHANGED`).
+            Err(ToolsetCallError::ToolChanged(format!(
+                "the toolset `{}` has no tool `{}`",
+                self.name, call.tool
+            )))
+        };
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call);
+        Box::pin(futures::future::ready(result))
+    }
+}

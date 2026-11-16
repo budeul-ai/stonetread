@@ -8,7 +8,47 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["mysql"]
+# No `axum` feature: stonetread-agui always has axum through ag-ui's own `axum` feature, so
+# agui::sse, agui::Sse and agui::Input are always there.
+# MysqlStore.
+mysql = ["stonetread-store/mysql"]
+# stonetread::mcp (api.md "toolset": "앱은 stonetread의 mcp 기능을 켜서 쓴다").
+mcp = ["dep:stonetread-mcp"]
+# Tests that move time or kill a process: RuntimeBuilder::{clock, manual_ticks},
+# Runtime::test_control, agui::StreamCheck.
+testing = ["stonetread-engine/testing", "stonetread-agui/testing"]
+
 [dependencies]
+# Re-exported: the records' timestamps are chrono types.
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stonetread-agui.workspace = true
+stonetread-core.workspace = true
+stonetread-engine.workspace = true
+stonetread-macros.workspace = true
+stonetread-mcp = { workspace = true, optional = true }
+stonetread-model-provider.workspace = true
+stonetread-store = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["signal", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+stonetread = { path = ".", features = ["testing", "mcp"] }
+anyhow.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+serde = { workspace = true, features = ["derive"] }
+# The [Y] tests' databases (`testing::TestDatabase`), and the pool of
+# `a_runtime_builds_on_a_pool_made_from_pool_options`.
+sqlx.workspace = true
+stonetread-store = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+# tests/shutdown.rs reads what the engine logs (brief 2.10: exactly one warning on a drop).
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,19 @@
+//! What the example pages use after `use stonetread::prelude::*;` (phase 7 brief 2.6).
+//!
+//! Not here: `Result` and `Error`, which would shadow the standard ones under a glob (write
+//! `stonetread::Result`); `json!` (import `serde_json::json`); `stonetread::tools`,
+//! `stonetread::agui`, `stonetread::testing` and `stonetread::mcp`, which are named as modules.
+
+#[cfg(feature = "mysql")]
+pub use crate::MysqlStore;
+pub use crate::{
+    Agent, AgentKey, AgentResolver, Answer, Author, ClientToolResult, Compaction, ContextAddition,
+    ContextError, ContextPolicy, ContextSource, ErrorCode, FinishedRun, Gate, GateError, Grant,
+    GrantQuery, Instruction, Interrupt, MemoryStore, Message, MessageId, ModelSpec, NewGrant,
+    ObserverError, Outcome, OutputSpeed, PendingQuestion, Question, QuestionId, QuestionKind,
+    Received, RecentRuns, Remember, ResolveError, RunHandle, RunId, RunObserver, RunRef,
+    RunRequest, RunResult, RunStart, RunStatus, Runtime, Skill, StoredMessage, Subscribe,
+    Subscription, SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext,
+    ToolError, ToolEvent, ToolResult, qwen_cloud, shutdown_signal, tool,
+};
+pub use futures::future::BoxFuture;
