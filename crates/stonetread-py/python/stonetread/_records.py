@@ -1,0 +1,550 @@
+"""The plain data the runtime hands out and takes in (phase 9 brief 3.2).
+
+Records are frozen dataclasses, fields in the order of the brief's tables, so they can be built
+positionally as the example pages write them (`Instruction("project", "..")`,
+`ClientToolResult(call.id, "..")`). The runtime builds them when it hands data out, and reads
+their attributes when the application hands one in. An application may build any of them itself,
+for example a `PendingQuestion` to test its own `may_answer` function.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from ._errors import StoneTreadError
+    from ._native import RunHandle
+
+__all__ = [
+    "Activity",
+    "Author",
+    "Call",
+    "ChatMessage",
+    "ClientToolResult",
+    "ContextAddition",
+    "CredentialRequest",
+    "FinishedRun",
+    "Frame",
+    "Grant",
+    "Instruction",
+    "Message",
+    "PendingQuestion",
+    "PostedQuestion",
+    "Received",
+    "RememberOffer",
+    "Reply",
+    "RunRef",
+    "RunResult",
+    "RunStart",
+    "RunSummary",
+    "ScriptedRequest",
+    "StoredMessage",
+    "Text",
+    "ThreadUpdated",
+    "ToolCall",
+    "ToolCallRequest",
+    "ToolHints",
+    "ToolsetCall",
+    "ToolsetTool",
+    "Usage",
+]
+
+Role = Literal["system", "developer", "user", "assistant", "tool", "reasoning", "activity"]
+Outcome = Literal["succeeded", "interrupted", "cancelled", "failed"]
+QuestionKind = Literal["approval", "input", "client_tool", "retry"]
+RunsOn = Literal["server", "client", "toolset"]
+
+
+class Author(str):
+    """Who wrote something or asked for something: an id such as `"user:1"`, with an optional
+    display name. It is a `str` (the id), so it compares equal to its id, two authors are equal by
+    id, and it can be passed wherever a string goes."""
+
+    def __new__(cls, id: str, name: str | None = None) -> Author:
+        if not isinstance(id, str):
+            raise TypeError(f"an author's id is a str, not {type(id).__name__}")
+        if name is not None and not isinstance(name, str):
+            raise TypeError(f"an author's name is a str or None, not {type(name).__name__}")
+        self = super().__new__(cls, id)
+        # A `str` subclass cannot have slots of its own; the name sits in the instance's dict,
+        # written once here, and `__setattr__` refuses every later change.
+        self.__dict__["_name"] = name
+        return self
+
+    @property
+    def name(self) -> str | None:
+        """The display name, or `None`."""
+        name: str | None = self.__dict__["_name"]
+        return name
+
+    @property
+    def id(self) -> str:
+        """The id, as a plain `str`."""
+        return str.__str__(self)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("an Author cannot be changed")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("an Author cannot be changed")
+
+    def __repr__(self) -> str:
+        name = self.name
+        if name is None:
+            return f"Author({self.id!r})"
+        return f"Author({self.id!r}, name={name!r})"
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (Author, (self.id, self.name))
+
+
+@dataclass(frozen=True, slots=True)
+class Instruction:
+    """A layer of instructions: where it comes from (`"agent"`, `"project"`, ..) and its text."""
+
+    source: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Activity:
+    """What an activity message shows: its type and its content."""
+
+    kind: str
+    content: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """A tool call a model made. `arguments` is the JSON text as the model wrote it."""
+
+    id: str
+    name: str
+    arguments: str
+    runs_on: RunsOn = "server"
+    toolset: str | None = None
+    account: str | None = None
+    account_owner: Author | None = None
+
+    def arguments_json(self) -> Any:
+        """The arguments read as JSON. `ValueError` when the model wrote JSON that does not parse."""
+        return json.loads(self.arguments)
+
+
+@dataclass(frozen=True)
+class Message:
+    """A message of a thread. Build one with `Message.user(..)`, `.assistant(..)`, `.tool(..)`,
+    `.reasoning(..)` or `.activity(..)`: they use core's defaults and generate the id."""
+
+    id: str
+    role: Role
+    author: Author | None
+    content: str
+    tool_calls: list[ToolCall]
+    tool_call_id: str | None
+    activity: Activity | None
+    in_context: bool
+    visible: bool
+    for_agent: str | None
+    incomplete: bool
+    question_id: str | None
+    metadata: dict[str, Any]
+
+    @property
+    def text(self) -> str:
+        """The text (for a tool message, the result)."""
+        return self.content
+
+    @staticmethod
+    def user(content: str, *, author: str | None = None, id: str | None = None) -> Message:
+        """Something a person said. The id is generated unless given."""
+        from . import _native
+
+        return _native.message_user(content, author, id)
+
+    @staticmethod
+    def assistant(content: str, *, author: str | None = None, id: str | None = None) -> Message:
+        """Something an agent said."""
+        from . import _native
+
+        return _native.message_assistant(content, author, id)
+
+    @staticmethod
+    def tool(tool_call_id: str, content: str, *, id: str | None = None) -> Message:
+        """The result of a tool call."""
+        from . import _native
+
+        return _native.message_tool(tool_call_id, content, id)
+
+    @staticmethod
+    def reasoning(content: str, *, id: str | None = None) -> Message:
+        """A model's thinking, kept for a person to read."""
+        from . import _native
+
+        return _native.message_reasoning(content, id)
+
+
+def _activity_message(kind: str, content: Mapping[str, Any], *, id: str | None = None) -> Message:
+    """An activity message: what a tool shows a person while it works."""
+    from . import _native
+
+    return _native.message_activity(kind, dict(content), id)
+
+
+class _ClassFactory:
+    """`Message.activity(..)` on the class is the factory; `message.activity` on an instance is the
+    field (the instance's own value shadows this non-data descriptor)."""
+
+    def __init__(self, factory: Any) -> None:
+        self._factory = factory
+
+    def __get__(self, obj: object, cls: type | None = None) -> Any:
+        return self._factory
+
+
+setattr(Message, "activity", _ClassFactory(_activity_message))  # noqa: B010
+
+
+@dataclass(frozen=True)
+class StoredMessage(Message):
+    """A message as the store keeps it: with its sequence number, its run and when it was stored."""
+
+    seq: int
+    run_id: str | None
+    created_at: datetime.datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ContextAddition:
+    """What a context source adds to a run as it starts: instructions after the agent's, and
+    hidden messages."""
+
+    instructions: Sequence[Instruction] = ()
+    messages: Sequence[Message] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RunRef:
+    """A run, by its thread and id."""
+
+    thread_id: str
+    run_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class Usage:
+    """Tokens a run used."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cached_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RunSummary:
+    """A short record of what a run was asked and answered, for later runs to read."""
+
+    thread_id: str
+    run_id: str
+    agent: str
+    request: str
+    response: str
+    finished_at: datetime.datetime
+
+
+@dataclass(frozen=True, slots=True)
+class RememberOffer:
+    """What an approval question offers to remember: under which key, for which requesters, for
+    how long (seconds, or `None` for no end)."""
+
+    key: str
+    any_requester: bool = False
+    expires_in: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingQuestion:
+    """An open question of a thread: an approval, an input, a client tool call or a retry
+    question. An application may build one to test its own `may_answer` function."""
+
+    id: str
+    kind: QuestionKind
+    blocking: bool
+    gates_call: bool
+    agent: str
+    run_id: str
+    requested_by: Author | None = None
+    message: str = ""
+    choices: Sequence[str] = ()
+    response_schema: Any = None
+    tool: str | None = None
+    arguments: str | None = None
+    tool_call_id: str | None = None
+    toolset: str | None = None
+    account: str | None = None
+    account_owner: Author | None = None
+    remember: RememberOffer | None = None
+    expires_at: datetime.datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunResult:
+    """How a run ended. `outcome` is the kind of ending; `interrupts` the blocking questions it
+    waits on (`"interrupted"`); `error` why it failed (`"failed"`), as an exception instance that
+    is not raised."""
+
+    outcome: Outcome
+    interrupts: list[PendingQuestion]
+    error: StoneTreadError | None
+    text: str
+    messages: list[Message]
+    usage: Usage
+    client_tool_calls: list[ToolCall]
+    pending_questions: list[PendingQuestion]
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedRun:
+    """A finished run, as an observer gets it."""
+
+    run_id: str
+    thread_id: str
+    agent: str
+    requested_by: Author | None
+    outcome: Outcome
+    interrupts: list[PendingQuestion]
+    error: StoneTreadError | None
+    run_summary: RunSummary | None
+    usage: Usage
+    started_at: datetime.datetime
+    finished_at: datetime.datetime
+    text: str
+    messages: list[Message]
+
+
+@dataclass(frozen=True, slots=True)
+class RunStart:
+    """What a resolver and a context source are told about the run that is starting."""
+
+    thread_id: str
+    run_id: str
+    agent: str
+    requested_by: Author | None
+    attempt: int
+
+
+@dataclass(frozen=True, slots=True)
+class Received:
+    """What `receive` took from an AG-UI request: the person's new messages (which agent answers
+    them is the application's choice), the answers, the client's tools as dicts, the runs that
+    carry on, and the answers to questions that were closed already."""
+
+    messages: list[Message]
+    answers: list[Message]
+    client_tools: list[dict[str, Any]]
+    continued: list[RunHandle]
+    skipped_answers: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class Frame:
+    """One event of a subscription. `event` is the AG-UI event as a dict with its camelCase keys;
+    `seq` the position the subscriber has applied everything up to once it has applied this one."""
+
+    seq: int | None
+    event: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadUpdated:
+    """A watched thread's last event sequence number rose."""
+
+    thread_id: str
+    last_event_seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class Grant:
+    """A remembered approval."""
+
+    id: int
+    agent: str
+    key: str
+    account: str | None
+    requested_by: Author | None
+    any_requester: bool
+    thread: str | None
+    granted_by: Author
+    question_id: str | None
+    created_at: datetime.datetime
+    expires_at: datetime.datetime | None
+    revoked_at: datetime.datetime | None
+    revoked_by: Author | None
+
+
+@dataclass(frozen=True, slots=True)
+class PostedQuestion:
+    """A question a tool left without waiting; its answer arrives later as a message."""
+
+    id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ClientToolResult:
+    """The result of a client tool call. `content` is any JSON value; a string is kept as it is."""
+
+    tool_call_id: str
+    content: Any
+    message_id: str | None = None
+
+
+# ---- stonetread.mcp ----
+
+
+@dataclass(frozen=True, slots=True)
+class ToolHints:
+    """What an MCP server says about a tool (its annotations); each `None` when it says nothing."""
+
+    read_only: bool | None = None
+    destructive: bool | None = None
+    idempotent: bool | None = None
+    open_world: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolsetTool:
+    """A tool of a toolset, as its gate sees it. `name` is the bare name, without the prefix."""
+
+    name: str
+    description: str
+    input_schema: Mapping[str, Any]
+    hints: ToolHints = field(default_factory=ToolHints)
+    is_idempotent: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialRequest:
+    """What a toolset's `credentials` function is asked for: the token for a listing
+    (`purpose="list_tools"`) or for a call of `tool` (`purpose="call"`). `refused` is true when the
+    server refused the token given a moment ago: give a refreshed one."""
+
+    agent: str
+    requested_by: Author | None
+    purpose: Literal["list_tools", "call"]
+    tool: str | None
+    refused: bool
+
+
+# ---- stonetread.testing ----
+
+
+@dataclass(frozen=True, slots=True)
+class Text:
+    """A scripted reply's text."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Call:
+    """A scripted tool call: the tool's name and its arguments (a dict, or a `str` written as it
+    is, for a test that needs JSON that does not parse). `allow_unoffered=True`: the call names a
+    tool its request may not offer, on purpose; `assert_done()` does not count it."""
+
+    name: str
+    arguments: Mapping[str, Any] | str = field(default_factory=dict)
+    allow_unoffered: bool = False
+
+
+class Reply:
+    """One scripted model response made of several parts: `Reply(Call(..), Text(..))`, with
+    optional reasoning streamed before them and text cut into pieces of `in_pieces` characters.
+    `allow_unoffered=True`: a call of it names a tool its request may not offer, on purpose."""
+
+    __slots__ = ("allow_unoffered", "in_pieces", "parts", "reasoning")
+    parts: tuple[Text | Call, ...]
+    reasoning: str | None
+    in_pieces: int | None
+    allow_unoffered: bool
+
+    def __init__(
+        self,
+        *parts: Text | Call,
+        reasoning: str | None = None,
+        in_pieces: int | None = None,
+        allow_unoffered: bool = False,
+    ) -> None:
+        object.__setattr__(self, "parts", parts)
+        object.__setattr__(self, "reasoning", reasoning)
+        object.__setattr__(self, "in_pieces", in_pieces)
+        object.__setattr__(self, "allow_unoffered", allow_unoffered)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("a Reply cannot be changed")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("a Reply cannot be changed")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Reply):
+            return NotImplemented
+        return (self.parts, self.reasoning, self.in_pieces, self.allow_unoffered) == (
+            other.parts,
+            other.reasoning,
+            other.in_pieces,
+            other.allow_unoffered,
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.parts, self.reasoning, self.in_pieces, self.allow_unoffered))
+
+    def __repr__(self) -> str:
+        args = [repr(part) for part in self.parts]
+        if self.reasoning is not None:
+            args.append(f"reasoning={self.reasoning!r}")
+        if self.in_pieces is not None:
+            args.append(f"in_pieces={self.in_pieces!r}")
+        if self.allow_unoffered:
+            args.append("allow_unoffered=True")
+        return f"Reply({', '.join(args)})"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCallRequest:
+    """A tool call as a model request carries it."""
+
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChatMessage:
+    """A message as the model was sent it."""
+
+    role: Literal["system", "user", "assistant", "tool"]
+    text: str
+    tool_call_id: str | None = None
+    tool_calls: Sequence[ToolCallRequest] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptedRequest:
+    """One model request as the scripted provider received it."""
+
+    instructions: str
+    messages: list[ChatMessage]
+    tool_names: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolsetCall:
+    """A call a `ScriptedToolset` received: the bare tool name and the arguments."""
+
+    tool: str
+    arguments: dict[str, Any]

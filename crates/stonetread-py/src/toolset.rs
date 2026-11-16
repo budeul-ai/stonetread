@@ -1,0 +1,239 @@
+//! Toolsets (phase 9 brief 3.10, 3.12): `McpToolset` (`stonetread.mcp`) and the
+//! `ScriptedToolset` of `stonetread.testing`.
+
+use std::sync::Arc;
+
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+use stonetread::mcp::McpToolset;
+use stonetread::testing::ScriptedToolset;
+use stonetread::{Toolset, ToolsetTool};
+
+use crate::bridge::{Hook, type_name};
+use crate::convert::{self, Record};
+use crate::errors;
+use crate::hooks;
+use crate::tool::{sync_gate, toolset_gate};
+
+/// `ToolsetTool`, with its hints (`ToolHints`).
+pub(crate) fn toolset_tool_to_py<'py>(
+    py: Python<'py>,
+    tool: &ToolsetTool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let hints = tool.hints();
+    let hints = Record::new(py)
+        .set("read_only", hints.read_only)?
+        .set("destructive", hints.destructive)?
+        .set("idempotent", hints.idempotent)?
+        .set("open_world", hints.open_world)?
+        .build("ToolHints")?;
+    Record::new(py)
+        .set("name", tool.name())?
+        .set("description", tool.description())?
+        .set("input_schema", convert::to_py(py, tool.input_schema())?)?
+        .set("hints", hints)?
+        .set("is_idempotent", tool.is_idempotent())?
+        .build("ToolsetTool")
+}
+
+fn dict<'py>(obj: Option<&Bound<'py, PyAny>>, what: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
+    match obj.filter(|obj| !obj.is_none()) {
+        None => Ok(None),
+        Some(obj) => obj
+            .cast::<PyDict>()
+            .map(|d| Some(d.clone()))
+            .map_err(|_| PyTypeError::new_err(format!("{what} is a dict, not {}", type_name(obj)))),
+    }
+}
+
+/// The tools of an MCP server reached over Streamable HTTP, as an agent's toolset. Its tools are
+/// offered as `{name}__{tool}`. Without `gate`, every call asks for approval.
+#[pyclass(frozen, module = "stonetread", name = "McpToolset")]
+pub(crate) struct PyMcpToolset {
+    pub(crate) toolset: Arc<McpToolset>,
+}
+
+#[pymethods]
+impl PyMcpToolset {
+    /// `credentials(request) -> str | None` gives the bearer token for each listing and call
+    /// (`async def`, or a plain `def` run in a worker thread). `gate(tool, ctx) -> Gate` is a plain
+    /// `def` called at once before each call; it must not wait on anything. Durations are seconds
+    /// or a `timedelta`.
+    #[new]
+    #[pyo3(signature = (
+        name, url, *, credentials=None, account=None, account_owner=None, tools=None, gate=None,
+        idempotent=None, timeout=None, headers=None, tool_list_ttl=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        name: String,
+        url: String,
+        credentials: Option<&Bound<'_, PyAny>>,
+        account: Option<String>,
+        account_owner: Option<&Bound<'_, PyAny>>,
+        tools: Option<&Bound<'_, PyAny>>,
+        gate: Option<&Bound<'_, PyAny>>,
+        idempotent: Option<&Bound<'_, PyAny>>,
+        timeout: Option<&Bound<'_, PyAny>>,
+        headers: Option<&Bound<'_, PyAny>>,
+        tool_list_ttl: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let _tokio = pyo3_async_runtimes::tokio::get_runtime().enter();
+        let mut builder = McpToolset::http(name, url);
+        if let Some(credentials) = credentials.filter(|c| !c.is_none()) {
+            if !credentials.is_callable() {
+                return Err(PyTypeError::new_err(format!(
+                    "credentials is a function (request) -> str | None, not {}",
+                    type_name(credentials)
+                )));
+            }
+            builder = builder.credentials(hooks::credentials(Hook::new(credentials)?));
+        }
+        if let Some(account) = account {
+            builder = builder.account(account);
+        }
+        if let Some(owner) = convert::opt_author(account_owner, "account_owner")? {
+            builder = builder.account_owner(owner);
+        }
+        if let Some(tools) = tools.filter(|t| !t.is_none()) {
+            builder = builder.tools(convert::strings(tools, "tools")?);
+        }
+        if let Some(gate) = gate.filter(|g| !g.is_none()) {
+            builder = builder.gate(toolset_gate(Arc::new(sync_gate(gate, "gate")?)));
+        }
+        if let Some(names) = idempotent.filter(|i| !i.is_none()) {
+            builder = builder.idempotent(convert::strings(names, "idempotent")?);
+        }
+        if let Some(d) = convert::opt_duration(timeout, "timeout")? {
+            builder = builder.timeout(d);
+        }
+        if let Some(headers) = dict(headers, "headers")? {
+            for (key, value) in headers.iter() {
+                builder = builder.header(
+                    convert::name(&key, "a header name")?,
+                    convert::name(&value, "a header value")?,
+                );
+            }
+        }
+        if let Some(d) = convert::opt_duration(tool_list_ttl, "tool_list_ttl")? {
+            builder = builder.tool_list_ttl(d);
+        }
+        let toolset = builder.build().map_err(|error| errors::to_py(py, &error))?;
+        Ok(Self {
+            toolset: Arc::new(toolset),
+        })
+    }
+
+    /// The toolset's name: the prefix of its tools.
+    #[getter]
+    fn name(&self) -> &str {
+        self.toolset.name()
+    }
+
+    /// The label of the account it acts on, or `None`.
+    #[getter]
+    fn account(&self) -> Option<&str> {
+        self.toolset.account()
+    }
+
+    /// The account's owner (only they may approve its calls by default), or `None`.
+    #[getter]
+    fn account_owner<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::opt_author_to_py(py, self.toolset.account_owner())
+    }
+
+    fn __repr__(&self) -> String {
+        format!("McpToolset({:?})", self.toolset.name())
+    }
+}
+
+/// A toolset for tests: fixed tools, fixed results, the calls it received. Without `gate`,
+/// every call asks for approval, as an `McpToolset`'s does.
+#[pyclass(frozen, module = "stonetread", name = "ScriptedToolset")]
+pub(crate) struct PyScriptedToolset {
+    pub(crate) toolset: ScriptedToolset,
+}
+
+#[pymethods]
+impl PyScriptedToolset {
+    /// `tools` maps each bare tool name to its description; `results` maps a tool to what its
+    /// calls return (a `str` as it is, anything else as JSON).
+    #[new]
+    #[pyo3(signature = (name, *, tools, results=None, account=None, account_owner=None, gate=None, idempotent=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        tools: &Bound<'_, PyAny>,
+        results: Option<&Bound<'_, PyAny>>,
+        account: Option<String>,
+        account_owner: Option<&Bound<'_, PyAny>>,
+        gate: Option<&Bound<'_, PyAny>>,
+        idempotent: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let mut toolset = ScriptedToolset::new(name);
+        let Some(tools) = dict(Some(tools), "tools")? else {
+            return Err(PyTypeError::new_err(
+                "tools is a dict of tool name to description",
+            ));
+        };
+        for (tool, description) in tools.iter() {
+            toolset = toolset.tool(
+                convert::name(&tool, "a tool name")?,
+                convert::name(&description, "a tool's description")?,
+            );
+        }
+        if let Some(results) = dict(results, "results")? {
+            for (tool, value) in results.iter() {
+                let tool = convert::name(&tool, "a tool name")?;
+                let value = convert::to_json(&value, &format!("results[{tool:?}]"))?;
+                toolset = toolset.returns(tool, value);
+            }
+        }
+        if let Some(account) = account {
+            toolset = toolset.account(account);
+        }
+        if let Some(owner) = convert::opt_author(account_owner, "account_owner")? {
+            toolset = toolset.account_owner(owner);
+        }
+        if let Some(gate) = gate.filter(|g| !g.is_none()) {
+            toolset = toolset.gate(toolset_gate(Arc::new(sync_gate(gate, "gate")?)));
+        }
+        if let Some(names) = idempotent.filter(|i| !i.is_none()) {
+            toolset = toolset.idempotent(convert::strings(names, "idempotent")?);
+        }
+        Ok(Self { toolset })
+    }
+
+    /// The toolset's name.
+    #[getter]
+    fn name(&self) -> &str {
+        self.toolset.name()
+    }
+
+    /// The calls received, in order (`ToolsetCall`: the bare tool name and the arguments).
+    #[getter]
+    fn calls<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for call in self.toolset.calls() {
+            list.append(
+                Record::new(py)
+                    .set("tool", call.tool.as_str())?
+                    .set("arguments", convert::to_py(py, &call.arguments)?)?
+                    .build("ToolsetCall")?,
+            )?;
+        }
+        Ok(list)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ScriptedToolset({:?})", self.toolset.name())
+    }
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyMcpToolset>()?;
+    m.add_class::<PyScriptedToolset>()?;
+    Ok(())
+}

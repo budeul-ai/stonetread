@@ -1,0 +1,32 @@
+[package]
+name = "stonetread-py"
+description = "StoneTread's Python bindings: the extension module stonetread._native."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+# The module's name is `_native` (#[pymodule(name = "_native")]); maturin places it in the package.
+crate-type = ["cdylib"]
+# No Rust tests: the binding is tested from Python (phase 9 brief, section 5). With these off,
+# `cargo t` builds nothing for this crate, so it needs no libpython to link against.
+test = false
+doctest = false
+
+[dependencies]
+futures.workspace = true
+pyo3.workspace = true
+pyo3-async-runtimes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# mysql is the facade's default feature.
+stonetread = { workspace = true, features = ["mcp"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

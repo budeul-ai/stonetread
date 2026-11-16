@@ -1,0 +1,40 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "stonetread"
+version = "0.1.0"
+description = "StoneTread: an agent platform framework (Python bindings)."
+requires-python = ">=3.11"
+# The package imports nothing outside the standard library.
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "maturin==1.16.*",
+  "pytest>=9.2,<10",
+  "pytest-asyncio>=1.5,<2",
+  "mypy>=2.4,<3",
+  "fastapi>=0.162,<0.170",  # examples/server.md
+  "httpx>=0.28,<0.29",
+  "uvicorn>=0.54,<0.60",
+  "pymysql>=1.2,<2",        # creates and drops the MySQL tests' databases
+  "pydantic>=2.14,<3",      # the @tool model tests; the package never imports it
+]
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "python"
+module-name = "stonetread._native"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]                                                   # the pages import `app.*`
+asyncio_mode = "strict"                                                  # the pages mark their tests @pytest.mark.asyncio
+asyncio_default_fixture_loop_scope = "function"
+markers = ["mysql: needs STONETREAD_TEST_MYSQL_URL; skipped without it"]
+
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true

@@ -1,0 +1,995 @@
+# The parity inventory (phase 9 brief 5.8): which Rust scenarios have a Python twin, which are
+# Rust only and why, which Python tests have no Rust twin and why. tests/test_parity.py checks it;
+# `python -m support.parity --write` (from tests/) brings it up to date.
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_quickstart.py::test_quickstart_runs_with_a_scripted_model"
+rust = "crates/stonetread/tests/example_quickstart.rs::quickstart_runs_with_a_scripted_model"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_quickstart.py::test_the_streamed_frames_of_the_page_print_text_and_the_tool"
+rust = "crates/stonetread/tests/example_quickstart.rs::the_streamed_frames_of_the_page_print_text_and_the_tool"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_quickstart.py::test_a_subscription_from_the_beginning_ends_when_the_thread_is_idle"
+rust = "crates/stonetread/tests/example_quickstart.rs::a_subscription_from_the_beginning_ends_when_the_thread_is_idle"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_quickstart.py::test_the_tool_name_description_and_schema_come_from_the_function"
+rust = "crates/stonetread/tests/example_quickstart.rs::the_tool_name_description_and_schema_come_from_the_function"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_search_reads_the_apps_state_from_the_context"
+rust = "crates/stonetread/tests/example_tools.rs::search_reads_the_apps_state_from_the_context"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_send_mail_asks_with_its_description_and_argument_values"
+rust = "crates/stonetread/tests/example_tools.rs::send_mail_asks_with_its_description_and_argument_values"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_a_transfer_up_to_100000_runs_without_asking"
+rust = "crates/stonetread/tests/example_tools.rs::a_transfer_up_to_100000_runs_without_asking"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_a_transfer_above_100000_asks"
+rust = "crates/stonetread/tests/example_tools.rs::a_transfer_above_100000_asks"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_a_transfer_above_10000000_is_refused_without_asking"
+rust = "crates/stonetread/tests/example_tools.rs::a_transfer_above_10000000_is_refused_without_asking"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_an_approved_transfer_reads_who_approved_it"
+rust = "crates/stonetread/tests/example_tools.rs::an_approved_transfer_reads_who_approved_it"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_push_offers_remember_keyed_by_the_repo"
+rust = "crates/stonetread/tests/example_tools.rs::push_offers_remember_keyed_by_the_repo"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_push_to_main_is_refused_even_with_a_remembered_approval"
+rust = "crates/stonetread/tests/example_tools.rs::push_to_main_is_refused_even_with_a_remembered_approval"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_the_approval_flow_of_the_page"
+rust = "crates/stonetread/tests/example_tools.rs::the_approval_flow_of_the_page"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_answering_twice_is_question_not_pending"
+rust = "crates/stonetread/tests/example_tools.rs::answering_twice_is_question_not_pending"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_remember_on_send_mail_is_remember_not_offered"
+rust = "crates/stonetread/tests/example_tools.rs::remember_on_send_mail_is_remember_not_offered"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_ask_user_waits_when_the_model_says_so"
+rust = "crates/stonetread/tests/example_tools.rs::ask_user_waits_when_the_model_says_so"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_ask_user_without_waiting_goes_on"
+rust = "crates/stonetread/tests/example_tools.rs::ask_user_without_waiting_goes_on"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_ask_user_answered_with_a_reply_reaches_the_model"
+rust = "crates/stonetread/tests/example_tools.rs::ask_user_answered_with_a_reply_reaches_the_model"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_tools.py::test_plan_release_posts_a_question_and_the_run_goes_on"
+rust = "crates/stonetread/tests/example_tools.rs::plan_release_posts_a_question_and_the_run_goes_on"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_post_runs_streams_the_new_message_and_the_run_until_idle"
+rust = "crates/stonetread/tests/example_server.rs::post_runs_streams_the_new_message_and_the_run_until_idle"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_post_runs_with_after_starts_after_that_event"
+rust = "crates/stonetread/tests/example_server.rs::post_runs_with_after_starts_after_that_event"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_get_events_joins_and_sees_another_screens_run"
+rust = "crates/stonetread/tests/example_server.rs::get_events_joins_and_sees_another_screens_run"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_post_messages_returns_202_and_the_open_stream_carries_the_rest"
+rust = "crates/stonetread/tests/example_server.rs::post_messages_returns_202_and_the_open_stream_carries_the_rest"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_a_resume_answer_by_someone_who_may_not_is_403_and_stores_nothing"
+rust = "crates/stonetread/tests/example_server.rs::a_resume_answer_by_someone_who_may_not_is_403_and_stores_nothing"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_remember_on_a_question_that_offered_none_is_400"
+rust = "crates/stonetread/tests/example_server.rs::remember_on_a_question_that_offered_none_is_400"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_a_resume_answer_and_a_new_message_in_one_request_are_both_kept"
+rust = "crates/stonetread/tests/example_server.rs::a_resume_answer_and_a_new_message_in_one_request_are_both_kept"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_a_closed_question_in_resume_is_skipped_and_the_rest_kept"
+rust = "crates/stonetread/tests/example_server.rs::a_closed_question_in_resume_is_skipped_and_the_rest_kept"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_get_thread_returns_the_snapshot_as_json"
+rust = "crates/stonetread/tests/example_server.rs::get_thread_returns_the_snapshot_as_json"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_post_stop_cancels_the_running_and_queued_runs"
+rust = "crates/stonetread/tests/example_server.rs::post_stop_cancels_the_running_and_queued_runs"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_the_app_gate_refuses_a_call_asked_by_a_non_member"
+rust = "crates/stonetread/tests/example_server.rs::the_app_gate_refuses_a_call_asked_by_a_non_member"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_a_reconnect_with_last_event_id_starts_after_it"
+rust = "crates/stonetread/tests/example_server.rs::a_reconnect_with_last_event_id_starts_after_it"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_shutdown_ends_open_sse_responses_before_the_server_stops"
+rust = "crates/stonetread/tests/example_server.rs::shutdown_ends_open_sse_responses_before_the_server_stops"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_only_the_account_owner_may_answer_through_the_endpoint"
+rust = "crates/stonetread/tests/example_server.rs::only_the_account_owner_may_answer_through_the_endpoint"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_post_runs_reads_a_body_plain_serde_refuses"
+rust = "crates/stonetread/tests/example_server.rs::post_runs_reads_a_body_plain_serde_refuses"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_shut_down_is_503"
+rust = "crates/stonetread/tests/example_server.rs::shut_down_is_503"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_the_resolver_stacks_the_layers_in_order"
+rust = "crates/stonetread/tests/example_memory.rs::the_resolver_stacks_the_layers_in_order"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_a_paused_instance_is_not_found_at_run_start"
+rust = "crates/stonetread/tests/example_memory.rs::a_paused_instance_is_not_found_at_run_start"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_what_a_heard_reaches_b_as_a_hidden_message"
+rust = "crates/stonetread/tests/example_memory.rs::what_a_heard_reaches_b_as_a_hidden_message"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_recent_runs_does_not_give_the_same_summary_twice"
+rust = "crates/stonetread/tests/example_memory.rs::recent_runs_does_not_give_the_same_summary_twice"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_the_memory_tools_read_and_write_the_projects_memory"
+rust = "crates/stonetread/tests/example_memory.rs::the_memory_tools_read_and_write_the_projects_memory"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_feed_writes_once_per_run"
+rust = "crates/stonetread/tests/example_memory.rs::feed_writes_once_per_run"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_a_run_with_summary_off_is_not_fed"
+rust = "crates/stonetread/tests/example_memory.rs::a_run_with_summary_off_is_not_fed"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_notices_are_given_once_per_agent"
+rust = "crates/stonetread/tests/example_memory.rs::notices_are_given_once_per_agent"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_the_fragments_of_the_page_build"
+rust = "crates/stonetread/tests/example_multi_agent.rs::the_fragments_of_the_page_build"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_one_message_calling_two_agents_runs_them_in_turn_in_one_stream"
+rust = "crates/stonetread/tests/example_multi_agent.rs::one_message_calling_two_agents_runs_them_in_turn_in_one_stream"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_the_second_agent_reads_the_firsts_answer_as_a_named_user_message"
+rust = "crates/stonetread/tests/example_multi_agent.rs::the_second_agent_reads_the_firsts_answer_as_a_named_user_message"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_a_running_agent_merges_the_same_persons_message"
+rust = "crates/stonetread/tests/example_multi_agent.rs::a_running_agent_merges_the_same_persons_message"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_another_persons_request_waits_its_turn"
+rust = "crates/stonetread/tests/example_multi_agent.rs::another_persons_request_waits_its_turn"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_handoff_starts_the_called_instance_once_even_if_told_twice"
+rust = "crates/stonetread/tests/example_multi_agent.rs::handoff_starts_the_called_instance_once_even_if_told_twice"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_the_run_request_stream_includes_the_run_a_handoff_started"
+rust = "crates/stonetread/tests/example_multi_agent.rs::the_run_request_stream_includes_the_run_a_handoff_started"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_starts_after_lets_the_summary_wait_for_the_search_and_its_approval"
+rust = "crates/stonetread/tests/example_multi_agent.rs::starts_after_lets_the_summary_wait_for_the_search_and_its_approval"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_cancel_thread_stops_running_and_queued_runs"
+rust = "crates/stonetread/tests/example_multi_agent.rs::cancel_thread_stops_running_and_queued_runs"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_a_message_without_a_run_reaches_another_screen_in_a_wrapping_run"
+rust = "crates/stonetread/tests/example_multi_agent.rs::a_message_without_a_run_reaches_another_screen_in_a_wrapping_run"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_multi_agent.py::test_a_message_during_a_run_reaches_another_screen_as_custom_stonetread_message"
+rust = "crates/stonetread/tests/example_multi_agent.rs::a_message_during_a_run_reaches_another_screen_as_custom_stonetread_message"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_client_tools.py::test_the_browserless_flow_of_the_page"
+rust = "crates/stonetread/tests/example_client_tools.rs::the_browserless_flow_of_the_page"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_client_tools.py::test_the_run_request_stream_ends_when_the_thread_waits_for_the_client"
+rust = "crates/stonetread/tests/example_client_tools.rs::the_run_request_stream_ends_when_the_thread_waits_for_the_client"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_client_tools.py::test_a_tool_message_in_the_next_request_carries_the_run_on"
+rust = "crates/stonetread/tests/example_client_tools.rs::a_tool_message_in_the_next_request_carries_the_run_on"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_client_tools.py::test_a_second_result_for_one_call_is_ignored"
+rust = "crates/stonetread/tests/example_client_tools.rs::a_second_result_for_one_call_is_ignored"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_client_tools.py::test_a_result_for_an_unknown_call_is_tool_call_not_found"
+rust = "crates/stonetread/tests/example_client_tools.rs::a_result_for_an_unknown_call_is_tool_call_not_found"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_client_tools.py::test_an_approval_and_a_client_tool_in_one_step_carry_on_in_one_run"
+rust = "crates/stonetread/tests/example_client_tools.rs::an_approval_and_a_client_tool_in_one_step_carry_on_in_one_run"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_client_tools.py::test_cancel_closes_a_waiting_client_tool_call"
+rust = "crates/stonetread/tests/example_client_tools.rs::cancel_closes_a_waiting_client_tool_call"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_client_tools.py::test_the_client_tools_handler_keeps_only_the_screen_tools"
+rust = "crates/stonetread/tests/example_server.rs::the_client_tools_handler_keeps_only_the_screen_tools"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_operations.py::test_the_settings_of_the_page_build_on_memory"
+rust = "crates/stonetread/tests/example_operations.rs::the_settings_of_the_page_build_on_memory"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_operations.py::test_settings_out_of_range_are_invalid_argument"
+rust = "crates/stonetread/tests/example_operations.rs::settings_out_of_range_are_invalid_argument"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_operations.py::test_shutdown_ends_subscriptions_first_then_releases_runs"
+rust = "crates/stonetread/tests/example_operations.rs::shutdown_ends_subscriptions_first_then_releases_runs"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_operations.py::test_shutdown_twice_is_fine"
+rust = "crates/stonetread/tests/example_operations.rs::shutdown_twice_is_fine"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_operations.py::test_the_store_is_chosen_at_run_time"
+rust = "crates/stonetread/tests/example_operations.rs::the_store_is_chosen_at_run_time"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_each_agent_reads_its_own_script"
+rust = "crates/stonetread/tests/example_testing.rs::each_agent_reads_its_own_script"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_send_mail_waits_for_approval"
+rust = "crates/stonetread/tests/example_testing.rs::send_mail_waits_for_approval"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_gate_refuses_without_asking"
+rust = "crates/stonetread/tests/example_testing.rs::gate_refuses_without_asking"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_only_the_requester_may_approve"
+rust = "crates/stonetread/tests/example_testing.rs::only_the_requester_may_approve"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_remembered_approval_skips_the_second_question"
+rust = "crates/stonetread/tests/example_testing.rs::remembered_approval_skips_the_second_question"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_reads_the_answer_at_the_next_step"
+rust = "crates/stonetread/tests/example_testing.rs::reads_the_answer_at_the_next_step"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_send_mail_says_whom_it_sent_to"
+rust = "crates/stonetread/tests/example_testing.rs::send_mail_says_whom_it_sent_to"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_instance_knows_in_b_what_it_heard_in_a"
+rust = "crates/stonetread/tests/example_testing.rs::instance_knows_in_b_what_it_heard_in_a"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_paused_instance_is_not_found"
+rust = "crates/stonetread/tests/example_testing.rs::paused_instance_is_not_found"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_feed_writes_once_when_called_twice"
+rust = "crates/stonetread/tests/example_testing.rs::feed_writes_once_when_called_twice"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_the_scripted_model_of_the_page_is_made"
+rust = "crates/stonetread/tests/example_testing.rs::the_scripted_model_of_the_page_is_made"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_a_scripted_provider_out_of_script_fails_with_model_failed"
+rust = "crates/stonetread/tests/example_testing.rs::a_scripted_provider_out_of_script_fails_with_model_failed"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_run_start_builds_a_run_start_for_a_resolver"
+rust = "crates/stonetread/tests/example_testing.rs::run_start_builds_a_run_start_for_a_resolver"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_toolset_tool_waits_for_approval"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::toolset_tool_waits_for_approval"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_model_reads_a_skill"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::model_reads_a_skill"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_skills_from_a_directory_a_lazy_loader_and_a_preloaded_rule_reach_the_agent"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::skills_from_a_directory_a_lazy_loader_and_a_preloaded_rule_reach_the_agent"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_a_picked_skill_puts_its_body_in_that_runs_instructions"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::a_picked_skill_puts_its_body_in_that_runs_instructions"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_a_picked_skill_the_agent_lacks_fails_the_run_with_skill_not_found"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::a_picked_skill_the_agent_lacks_fails_the_run_with_skill_not_found"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_read_skill_file_reads_a_listed_file"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::read_skill_file_reads_a_listed_file"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_a_second_miss_says_stop_looking"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::a_second_miss_says_stop_looking"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_a_preloaded_skill_is_in_the_first_request_and_not_in_the_list"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::a_preloaded_skill_is_in_the_first_request_and_not_in_the_list"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_the_mcp_toolsets_of_the_page_build"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::the_mcp_toolsets_of_the_page_build"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_runtime_without_a_store_is_invalid_argument"
+rust = "crates/stonetread/tests/runtime.rs::a_runtime_without_a_store_is_invalid_argument"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_receive_reads_the_request_and_hands_it_to_the_engine"
+rust = "crates/stonetread/tests/runtime.rs::receive_reads_the_request_and_hands_it_to_the_engine"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_cancel_takes_the_run_ref_of_a_handle"
+rust = "crates/stonetread/tests/runtime.rs::cancel_takes_the_run_ref_of_a_handle"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_last_event_seq_of_an_unknown_thread_is_zero"
+rust = "crates/stonetread/tests/runtime.rs::last_event_seq_of_an_unknown_thread_is_zero"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_stored_messages_include_hidden_ones"
+rust = "crates/stonetread/tests/runtime.rs::stored_messages_include_hidden_ones"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_watch_yields_each_thread_that_moved"
+rust = "crates/stonetread/tests/runtime.rs::watch_yields_each_thread_that_moved"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_run_summaries_finds_by_agent_and_threads"
+rust = "crates/stonetread/tests/runtime.rs::run_summaries_finds_by_agent_and_threads"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_grant_and_revoke_grant_round_trip"
+rust = "crates/stonetread/tests/runtime.rs::grant_and_revoke_grant_round_trip"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_two_providers_with_one_name_are_invalid_argument"
+rust = "crates/stonetread/tests/runtime.rs::two_providers_with_one_name_are_invalid_argument"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_cancel_thread_of_an_unknown_thread_is_ok"
+rust = "crates/stonetread/tests/runtime.rs::cancel_thread_of_an_unknown_thread_is_ok"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_second_shutdown_waits_for_the_first"
+rust = "crates/stonetread/tests/runtime.rs::a_second_shutdown_waits_for_the_first"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_an_empty_watch_stays_open_until_shutdown"
+rust = "crates/stonetread/tests/runtime.rs::an_empty_watch_stays_open_until_shutdown"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_grant_for_an_unknown_thread_is_thread_not_found_and_for_a_deleted_one_thread_deleted"
+rust = "crates/stonetread/tests/runtime.rs::a_grant_for_an_unknown_thread_is_thread_not_found_and_for_a_deleted_one_thread_deleted"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_after_shutdown_each_call_that_needs_the_engine_is_shut_down"
+rust = "crates/stonetread/tests/shutdown.rs::after_shutdown_each_call_that_needs_the_engine_is_shut_down"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_wait_in_flight_returns_shut_down"
+rust = "crates/stonetread/tests/shutdown.rs::a_wait_in_flight_returns_shut_down"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_current_status_reads_the_store"
+rust = "crates/stonetread/tests/runtime.rs::current_status_reads_the_store"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_receive_refuses_a_client_tool_result_the_app_does_not_allow"
+rust = "crates/stonetread/tests/runtime.rs::receive_refuses_a_client_tool_result_the_app_does_not_allow"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_submit_tool_results_is_not_checked_by_may_answer"
+rust = "crates/stonetread/tests/runtime.rs::submit_tool_results_is_not_checked_by_may_answer"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_after_shutdown_the_store_reads_still_work"
+rust = "crates/stonetread/tests/shutdown.rs::after_shutdown_the_store_reads_still_work"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_wait_after_shutdown_gives_a_finished_runs_result"
+rust = "crates/stonetread/tests/shutdown.rs::a_wait_after_shutdown_gives_a_finished_runs_result"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_current_status_works_after_shutdown"
+rust = "crates/stonetread/tests/shutdown.rs::current_status_works_after_shutdown"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_drop_after_shutdown_logs_nothing"
+rust = "crates/stonetread/tests/shutdown.rs::a_drop_after_shutdown_logs_nothing"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_run_handle_of_an_unknown_run_is_run_not_found"
+rust = "crates/stonetread/tests/runtime.rs::run_handle_of_an_unknown_run_is_run_not_found"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_run_handle_status_is_the_status_at_the_read"
+rust = "crates/stonetread/tests/runtime.rs::run_handle_status_is_the_status_at_the_read"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_handle_made_on_another_runtime_waits_to_the_result"
+rust = "crates/stonetread/tests/runtime.rs::a_handle_made_on_another_runtime_waits_to_the_result"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_run_handle_works_after_shutdown"
+rust = "crates/stonetread/tests/runtime.rs::run_handle_works_after_shutdown"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_run_summaries_with_an_empty_thread_list_reads_nothing"
+rust = "crates/stonetread/tests/runtime.rs::run_summaries_with_an_empty_thread_list_reads_nothing"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_recent_runs_of_no_thread_pass_nothing_on"
+rust = "crates/stonetread/tests/runtime.rs::recent_runs_of_no_thread_pass_nothing_on"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_run_given_no_client_tools_inherits_the_asking_runs"
+rust = "crates/stonetread/tests/runtime.rs::a_run_given_no_client_tools_inherits_the_asking_runs"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_returning_a_plain_gate_is_taken"
+rust = "crates/stonetread/tests/hooks.rs::a_gate_returning_a_plain_gate_is_taken"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_that_fails_refuses_the_call_and_the_run_goes_on"
+rust = "crates/stonetread/tests/hooks.rs::a_gate_that_fails_refuses_the_call_and_the_run_goes_on"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_hooks.py::test_may_answer_returning_a_bool_is_taken"
+rust = "crates/stonetread/tests/hooks.rs::may_answer_returning_a_bool_is_taken"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_hooks.py::test_may_answer_that_fails_is_a_refusal"
+rust = "crates/stonetread/tests/hooks.rs::may_answer_that_fails_is_a_refusal"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_that_never_returns_does_not_hold_a_stop"
+rust = "crates/stonetread/tests/hooks.rs::a_gate_that_never_returns_does_not_hold_a_stop"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_an_observer_gets_the_runtime_and_can_start_a_run"
+rust = "crates/stonetread/tests/observer.rs::an_observer_gets_the_runtime_and_can_start_a_run"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_an_observer_error_is_retried_by_the_engine"
+rust = "crates/stonetread/tests/observer.rs::an_observer_error_is_retried_by_the_engine"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_observers_delivered_fails_naming_an_observer_that_failed"
+rust = "crates/stonetread/tests/observer.rs::observers_delivered_fails_naming_an_observer_that_failed"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_observers_delivered_returns_at_once_after_shutdown"
+rust = "crates/stonetread/tests/observer.rs::observers_delivered_returns_at_once_after_shutdown"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_observers_delivered_after_shutdown_with_nothing_left_is_ok"
+rust = "crates/stonetread/tests/observer.rs::observers_delivered_after_shutdown_with_nothing_left_is_ok"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_tool_without_ctx_takes_its_arguments"
+rust = "crates/stonetread/tests/tool_macro.rs::a_tool_without_cx_takes_its_arguments"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_optional_arguments_are_not_required"
+rust = "crates/stonetread/tests/tool_macro.rs::optional_arguments_are_not_required"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_required_follows_the_parameter_order"
+rust = "crates/stonetread/tests/tool_macro.rs::required_follows_the_parameter_order"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_the_description_is_the_docstring"
+rust = "crates/stonetread/tests/tool_macro.rs::the_description_is_the_doc_comment"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_approval_makes_every_call_ask_with_the_values_in_order"
+rust = "crates/stonetread/tests/tool_macro.rs::approval_makes_every_call_ask_with_the_values_in_order"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_approval_and_gate_together_take_the_stricter"
+rust = "crates/stonetread/tests/tool_macro.rs::approval_and_gate_together_take_the_stricter"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_idempotent_marks_the_tool"
+rust = "crates/stonetread/tests/tool_macro.rs::idempotent_marks_the_tool"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_gate_sees_the_arguments"
+rust = "crates/stonetread/tests/tool_macro.rs::a_gate_sees_the_typed_arguments"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_arguments_that_do_not_fit_fail_the_call_with_a_message"
+rust = "crates/stonetread/tests/tool_macro.rs::arguments_that_do_not_fit_fail_the_call_with_a_message"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_arguments_that_do_not_fit_open_the_gate_and_run_nothing"
+rust = "crates/stonetread/tests/tool_macro.rs::arguments_that_do_not_fit_open_the_gate_and_run_nothing"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_each_supported_type_has_its_schema"
+rust = "crates/stonetread/tests/tool_macro.rs::each_supported_type_has_its_schema"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_unknown_arguments_are_refused_with_the_names_the_tool_takes"
+rust = "crates/stonetread/tests/tool_macro.rs::unknown_arguments_are_refused_with_the_names_the_tool_takes"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_the_approval_question_uses_the_first_paragraph"
+rust = "crates/stonetread/tests/tool_macro.rs::the_approval_question_uses_the_first_paragraph"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_tool_without_parameters_takes_null_and_an_empty_object"
+rust = "crates/stonetread/tests/tool_macro.rs::a_tool_without_parameters_takes_null_and_an_empty_object"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_scripted_toolset_lists_its_tools_and_records_calls"
+rust = "crates/stonetread/tests/testing_helpers.rs::scripted_toolset_lists_its_tools_and_records_calls"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_scripted_toolset_without_a_gate_asks_every_call"
+rust = "crates/stonetread/tests/testing_helpers.rs::scripted_toolset_without_a_gate_asks_every_call"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_scripted_toolset_owner_alone_may_approve"
+rust = "crates/stonetread/tests/testing_helpers.rs::scripted_toolset_owner_alone_may_approve"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_scripted_toolset_gate_reads_the_tool"
+rust = "crates/stonetread/tests/testing_helpers.rs::scripted_toolset_gate_reads_the_tool"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_tool_context_builds_a_context_with_data_and_who_asked"
+rust = "crates/stonetread/tests/testing_helpers.rs::tool_context_builds_a_context_with_data_and_who_asked"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_run_start_has_attempt_one_and_nobody_who_asked"
+rust = "crates/stonetread/tests/testing_helpers.rs::run_start_has_attempt_one_and_nobody_who_asked"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_observers_delivered_waits_for_a_held_observer"
+rust = "crates/stonetread/tests/testing_helpers.rs::observers_delivered_waits_for_a_held_observer"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_mysql.py::test_a_subscriber_on_another_runtime_gets_the_same_events"
+rust = "crates/stonetread/tests/example_server.rs::a_screen_on_another_pod_gets_the_events"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_mysql.py::test_the_settings_of_the_page_build_on_mysql"
+rust = "crates/stonetread/tests/example_operations.rs::the_settings_of_the_page_build_on_mysql"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_mysql.py::test_a_runtime_on_a_database_without_the_schema_says_to_migrate"
+rust = "crates/stonetread/tests/runtime.rs::a_runtime_on_a_database_without_the_schema_says_to_migrate"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_client_tools.rs::the_client_tool_clock_does_not_run_while_an_interrupt_is_open"
+why = "moves the clock (feature testing)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_client_tools.rs::a_client_tool_call_expires_after_client_tool_timeout"
+why = "moves the clock (feature testing)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_operations.rs::a_dead_pods_run_is_taken_over_by_the_other_runtime"
+why = "kills a runtime (feature testing)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_operations.rs::a_dead_pods_run_is_taken_over_by_the_other_runtime_on_mysql"
+why = "kills a runtime (feature testing)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_operations.rs::an_unknown_send_mail_asks_whether_to_run_again"
+why = "kills a runtime (feature testing)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_operations.rs::an_idempotent_send_mail_is_run_again_after_a_takeover"
+why = "kills a runtime (feature testing)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_operations.rs::the_speed_is_found_in_run_agent_model_runtime_order"
+why = "reads the run's agent snapshot from the store"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_operations.rs::a_policy_of_the_page_is_kept_in_the_agent_snapshot"
+why = "reads the stored agent snapshot"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_operations.rs::an_after_position_that_was_pruned_becomes_join"
+why = "prunes events with the store's own method"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_server.rs::post_runs_takes_a_long_threads_request"
+why = "the 1 MiB body limit is agui::Input's (axum)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_server.rs::the_error_table_of_the_page_maps_each_code"
+why = "the Python server page has no error table (reported); test_shut_down_is_503 checks the one row it needs"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_testing.rs::a_message_sent_while_the_model_answers_waits_for_the_next_run"
+why = "needs a model reply paused mid-answer (Pause is Rust only, 7.34)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_tools.rs::an_unanswered_transfer_approval_expires_after_an_hour"
+why = "moves the clock (feature testing)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/example_tools.rs::a_retry_question_is_answered_no_and_the_call_stays_unknown"
+why = "kills a runtime (feature testing); tools.md block 2 is type-checked only"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::a_gate_written_as_an_async_closure_is_taken"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::a_gate_with_the_applications_state_clones_it_before_its_future"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::a_gate_written_as_an_async_fn_item_is_taken"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::a_gate_that_decides_at_once_returns_a_ready_future"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::a_gate_returning_a_result_is_taken"
+why = "a Rust return type"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::may_answer_written_as_an_async_closure_is_taken"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::may_answer_written_as_an_async_fn_item_is_taken"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::may_answer_that_decides_at_once_returns_a_ready_future"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::may_answer_returning_a_result_is_taken"
+why = "a Rust return type"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::may_answer_with_the_applications_state_clones_it_before_its_future"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::a_gate_that_panics_when_called_refuses_the_call_and_the_run_goes_on"
+why = "a Rust panic; a Python hook raises (test_hooks.py's failing-gate twin)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::may_answer_that_panics_in_its_future_is_a_refusal"
+why = "a Rust panic; a Python hook raises (test_hooks.py's failing may_answer twin)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/hooks.rs::may_answer_that_panics_when_called_is_a_refusal"
+why = "a Rust panic; a Python hook raises (test_hooks.py's failing may_answer twin)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/observer.rs::an_observer_row_left_by_another_process_is_delivered_after_build"
+why = "needs an observer row another process left"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/observer.rs::an_observer_that_answers_at_once_returns_a_ready_future"
+why = "a Rust closure form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/observer.rs::observers_delivered_names_an_observer_that_panicked"
+why = "a Rust panic"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::an_observer_name_used_twice_is_invalid_argument"
+why = "a Python mapping cannot hold a name twice"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::the_builder_refuses_what_the_store_could_not_hold"
+why = "the facade builder's own checks of names the Python surface passes unchanged"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::the_default_worker_name_is_worker_and_twelve_hex_digits"
+why = "reads a lease owner from the store"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::cancel_of_a_merged_runs_handle_stops_the_run_it_merged_into"
+why = "needs a paused model reply (Pause is Rust only, 7.34)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::cancelling_the_carrier_stops_the_step"
+why = "needs a paused model reply (Pause is Rust only, 7.34)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::a_runtime_builds_on_a_pool_made_from_pool_options"
+why = "MysqlStore::pool_options is Rust only"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::agui_frame_writes_a_frame_as_the_sse_response_does"
+why = "agui::frame is the Rust API that sse() uses"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::a_model_provider_is_written_with_stonetread_alone"
+why = "implementing ModelProvider is Rust only (brief 3.14)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::a_runtime_builds_on_an_arc_dyn_store"
+why = "an Arc<dyn Store>"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::a_second_store_replaces_the_first"
+why = "a builder method called twice; Python's store= is one keyword"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::run_handle_of_a_merged_run_follows_it"
+why = "needs a run merged at its next step, which a paused model reply makes (Pause is Rust only, 7.34)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::an_empty_client_tool_list_offers_none"
+why = "its Python twin is the second case of test_runtime.py::test_a_run_given_no_client_tools_inherits_the_asking_runs (given=an empty list)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::a_carrier_only_narrows_the_asking_runs_client_tools"
+why = "needs a model reply paused mid-answer (Pause is Rust only, 7.34)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::shutdown_signal_waits_without_a_signal"
+why = "the Rust shutdown_signal helper; Python has handle_signals (test_signals.py)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::shutdown_signal_completes_on_sigterm"
+why = "the Rust shutdown_signal helper; Python has handle_signals (test_signals.py)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::a_dropped_runtime_takes_no_more_runs"
+why = "dropping the last Rust clone; the Python twin is test_bridge.py::test_a_runtime_collected_without_shutdown_stops_its_engine_and_warns"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::dropping_a_runtime_while_a_run_works_hands_it_over"
+why = "moves the clock (feature testing); the Python twin of the drop is test_bridge.py::test_a_runtime_collected_without_shutdown_stops_its_engine_and_warns"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::dropping_a_clone_keeps_the_runtime"
+why = "a Rust clone; a Python Runtime is one object"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::while_shutting_down_a_request_is_stored_and_not_started"
+why = "needs a shutdown held open by a paused model reply (Pause is Rust only, 7.34)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::while_shutting_down_answers_and_stops_work"
+why = "needs a shutdown held open by a paused model reply (Pause is Rust only, 7.34)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::a_tools_array_of_two_macro_tools_compiles"
+why = "a Rust compile rule"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::a_public_tool_is_usable_from_another_module"
+why = "a Rust visibility rule"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::integer_arguments_out_of_range_are_refused"
+why = "Rust integer types"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::each_integer_type_has_its_bounds_in_the_schema"
+why = "Rust integer types"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::a_float_that_overflows_is_refused"
+why = "Rust float types"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::a_non_literal_doc_comment_is_taken"
+why = "a Rust attribute form"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_example_operations.py::test_the_policies_of_the_fragments_build"
+why = "the Rust compiler checks the page's fragments 5 and 6; Python builds them at run time"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_start_twice_and_a_second_start_after_shutdown_are_runtime_errors"
+why = "Python's lifecycle (brief 2.10): start() and shutdown() are the Python class's"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_single_item_where_a_list_goes_says_so"
+why = "a Python misuse the Rust types refuse at compile time"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_answers_given_as_one_answer_say_to_write_a_list"
+why = "a Python misuse the Rust types refuse at compile time"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_after_and_beginning_together_are_a_type_error"
+why = "a Python keyword conflict; Rust's Subscribe has one start"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_tool_emits_progress_the_subscribers_see"
+why = "the Python ToolContext.emit and ToolEvent (brief 3.5); the facade has no twin of its own"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_gate_input_is_read_by_the_tool_as_ctx_input"
+why = "the Python Gate.input and ctx.input (brief 3.5); the facade has no twin of its own"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_returning_something_else_refuses_the_call"
+why = "a Rust gate cannot return a wrong type (ruling 7.31)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_an_unsupported_hint_is_a_type_error_pointing_to_tool_function"
+why = "the macro refuses these at compile time; @tool at decoration"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_tool_without_a_docstring_is_a_type_error"
+why = "the macro refuses it at compile time; @tool at decoration"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_parameter_without_a_hint_is_a_type_error"
+why = "a Rust parameter always has a type"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_method_is_a_type_error"
+why = "the macro refuses `self` at compile time; @tool at decoration"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_plain_def_tool_runs_in_a_worker_thread"
+why = "ruling 7.9: a plain def runs in a worker thread"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_an_async_gate_is_a_type_error"
+why = "a Rust tool gate is a plain Fn by its type"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_default_value_applies_when_the_model_leaves_the_argument_out"
+why = "Python defaults; Rust writes Option<T>"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_parameter_with_a_default_is_not_required_whatever_its_type"
+why = "Python defaults; Rust writes Option<T>"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_true_is_not_an_int_and_an_int_is_a_float"
+why = "serde's rules, checked by @tool itself in Python"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_literal_becomes_an_enum_with_its_type"
+why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_value_outside_the_literal_fails_the_call"
+why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_dict_parameter_is_an_object"
+why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_pydantic_model_is_validated_and_given_as_the_model"
+why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_nested_model_definitions_are_hoisted_to_the_root"
+why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_model_validation_error_reads_one_line_per_error_without_urls"
+why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_an_exception_without_errors_falls_back_to_its_text"
+why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_the_decorators_own_argument_errors_use_the_same_lines"
+why = "@tool's own argument lines (serde writes the Rust ones)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_the_original_function_is_kept_as_fn"
+why = "ruling 7.29: tool.fn"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_calling_the_tool_object_says_how_to_call_it"
+why = "ruling 7.29: a Tool is not callable"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_tool_function_takes_a_hand_written_schema_with_gate_and_approval"
+why = "Tool.function with Python callables (brief 3.5)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_a_tool_context_has_no_host_so_post_question_is_a_tool_error"
+why = "the Python form of a context without a host"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_a_per_model_script_reaches_only_its_agent"
+why = "the Python scripted provider (brief 3.12)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_a_reply_queued_after_start_is_the_next_one_taken"
+why = "the Python scripted provider (brief 3.12)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_remaining_counts_every_script"
+why = "the Python scripted provider (brief 3.12)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_overdrawn_counts_requests_that_found_their_script_empty"
+why = "the Python scripted provider (brief 3.12)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_a_call_with_str_arguments_must_be_its_replys_only_part"
+why = "the Python script items (brief 3.12)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_assert_done_lists_left_over_replies_empty_scripts_and_unoffered_tools"
+why = "assert_done's Python form: AssertionError with core's text (brief 3.12)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_assert_done_names_an_empty_script_and_a_tool_that_was_not_offered"
+why = "assert_done's Python form: AssertionError with core's text (brief 3.12)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_a_call_of_a_tool_the_request_did_not_offer_fails_assert_done_unless_allowed"
+why = "assert_done's Python form and allow_unoffered="
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_mysql.py::test_quickstart_runs_on_mysql"
+why = "brief 5.6: the quickstart on MySQL"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_mysql.py::test_migrate_applies_the_schema_and_a_second_call_applies_nothing"
+why = "brief 5.6: MysqlStore.migrate() in Python"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_mysql.py::test_migrate_after_start_changes_nothing_and_the_runtime_goes_on"
+why = "brief 5.6: MysqlStore.migrate() in Python"

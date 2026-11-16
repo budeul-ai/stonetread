@@ -1,0 +1,665 @@
+"""The twins of the facade's `runtime.rs` (brief 5.4)."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+from typing import Any
+
+import pytest
+
+from stonetread import (
+    Agent,
+    Answer,
+    AnswerNotAllowedError,
+    ClientToolResult,
+    Gate,
+    InvalidArgumentError,
+    InvalidIdError,
+    MemoryStore,
+    Message,
+    RecentRuns,
+    RunNotFoundError,
+    RunRef,
+    Runtime,
+    ShutDownError,
+    ThreadDeletedError,
+    ThreadNotFoundError,
+    ThreadUpdated,
+    ToolContext,
+    ToolEvent,
+    tool,
+)
+from stonetread.testing import Call, Reply, ScriptedProvider, Text
+
+from app.testing import Hold
+
+
+def make(model: ScriptedProvider, *agents: Agent, **settings: Any) -> Runtime:
+    return Runtime(
+        store=MemoryStore(),
+        model_providers=[model],
+        agents=list(agents) or [Agent("assistant", model="scripted")],
+        flush_interval=0.001,
+        **settings,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_without_a_store_is_invalid_argument() -> None:
+    runtime = Runtime(model_providers=[ScriptedProvider()], agents=[Agent("a", model="scripted")])
+    with pytest.raises(InvalidArgumentError, match="a store is required"):
+        await runtime.start()
+    with pytest.raises(RuntimeError, match="not started"):
+        await runtime.snapshot("t-1")
+
+
+@pytest.mark.asyncio
+async def test_receive_reads_the_request_and_hands_it_to_the_engine() -> None:
+    @tool(approval=True)
+    async def send() -> str:
+        """보낸다."""
+        return "sent"
+
+    pick_date = {"name": "pick_date", "description": "Picks a date.", "parameters": {"type": "object"}}
+    model = ScriptedProvider([Reply(Call("send", {}), Call("pick_date", {})), Text("보냈고 화요일로 했습니다")])
+    async with make(model, Agent("assistant", model="scripted", tools=[send])) as rt:
+        first = await (
+            await rt.run("t-1", "assistant", messages=[Message.user("보내고 날짜도 골라 줘", author="user:1")], client_tools=[pick_date])
+        ).wait()
+        assert first.outcome == "interrupted"
+        call = first.client_tool_calls[0].id
+        # One request: the approval in `resume`, the client tool's result, a new message, and the
+        # screen's tools; the request as a dict this time.
+        body = {
+            "threadId": "t-1", "runId": "client-run", "state": {}, "context": [], "forwardedProps": {},
+            "messages": [
+                {"id": "res-1", "role": "tool", "toolCallId": call, "content": "화요일"},
+                {"id": "u-new", "role": "user", "content": "고마워"},
+            ],
+            "resume": [{"interruptId": first.interrupts[0].id, "status": "resolved", "payload": {"approved": True}}],
+            "tools": [pick_date],
+        }
+        received = await rt.receive("t-1", body, by="user:1")
+        assert [m.id for m in received.messages] == ["u-new"]
+        assert received.messages[0].author == "user:1"
+        assert [t["name"] for t in received.client_tools] == ["pick_date"]
+        assert received.skipped_answers == []
+        assert len(received.continued) == 1
+        result = await received.continued[0].wait()
+        assert result.outcome == "succeeded"
+        assert result.text == "보냈고 화요일로 했습니다"
+        # Both calls carried on: the approved one ran, the client's result reached the model.
+        told = [m.text for m in model.requests[1].messages if m.role == "tool"]
+        assert told == ['{"approved":true,"result":"sent"}', "화요일"]
+    assert model.remaining == 0
+    assert model.overdrawn == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_takes_the_run_ref_of_a_handle() -> None:
+    hold = Hold()
+
+    @tool
+    async def held() -> str:
+        """붙잡힌다."""
+        await hold.wait()
+        return "풀렸다"
+
+    model = ScriptedProvider([Call("held", {})])
+    async with make(model, Agent("assistant", model="scripted", tools=[held])) as rt:
+        run = await rt.run("t-1", "assistant", messages=[Message.user("안녕", author="user:1")])
+        await hold.entered()
+        assert run.run_ref == RunRef("t-1", run.run_id)
+        await rt.cancel(run.run_ref)  # a RunRef, as a server that keeps only the ids has it
+        hold.release()
+        result = await asyncio.wait_for(run.wait(), 5)
+        assert result.outcome == "cancelled"
+    assert model.remaining == 0
+    assert model.overdrawn == 0
+
+
+@pytest.mark.asyncio
+async def test_last_event_seq_of_an_unknown_thread_is_zero() -> None:
+    async with make(ScriptedProvider()) as rt:
+        assert await rt.last_event_seq("never-used") == 0
+        with pytest.raises(InvalidIdError):
+            await rt.last_event_seq("has space")
+
+
+@pytest.mark.asyncio
+async def test_stored_messages_include_hidden_ones() -> None:
+    async with make(ScriptedProvider()) as rt:
+        hidden = dataclasses.replace(Message.user("숨은 맥락"), visible=False, for_agent="assistant")
+        await rt.append("t-1", [Message.user("보이는 글", author="user:1"), hidden])
+        stored = await rt.stored_messages("t-1")
+        assert len(stored) == 2
+        assert any(not m.visible and m.text == "숨은 맥락" and m.for_agent == "assistant" for m in stored)
+        snapshot = await rt.snapshot("t-1")
+        assert [m["content"] for m in snapshot["messages"]] == ["보이는 글"]
+        json.dumps(snapshot)  # a dict a server returns as JSON as it is
+
+
+@pytest.mark.asyncio
+async def test_watch_yields_each_thread_that_moved() -> None:
+    async with make(ScriptedProvider()) as rt:
+        watch = rt.watch(["t-a", "t-b", "t-a"])
+        updates: asyncio.Queue[ThreadUpdated] = asyncio.Queue()
+
+        async def follow() -> None:
+            async for update in watch:
+                await updates.put(update)
+
+        follower = asyncio.create_task(follow())
+        await asyncio.sleep(0.05)  # the watch is opened by its first read
+        await rt.append("t-a", [Message.user("가", author="user:1")])
+        update = await asyncio.wait_for(updates.get(), 5)
+        assert (update.thread_id, update.last_event_seq) == ("t-a", await rt.last_event_seq("t-a"))
+        await rt.append("t-b", [Message.user("나", author="user:1")])
+        update = await asyncio.wait_for(updates.get(), 5)
+        assert (update.thread_id, update.last_event_seq) == ("t-b", await rt.last_event_seq("t-b"))
+    await asyncio.wait_for(follower, 5)  # it ends at shutdown
+
+
+@pytest.mark.asyncio
+async def test_run_summaries_finds_by_agent_and_threads() -> None:
+    model = ScriptedProvider()
+    model.script("writer", [Text("하나"), Text("둘")]).script("reader", [Text("셋")])
+    agents = [Agent("writer", model="scripted:writer"), Agent("reader", model="scripted:reader")]
+    async with make(model, *agents) as rt:
+        for thread, agent in [("t1", "writer"), ("t2", "writer"), ("t2", "reader")]:
+            await (await rt.run(thread, agent, messages=[Message.user("해 줘", author="user:1")])).wait()
+        writer = await rt.run_summaries(agent="writer")
+        assert len(writer) == 2 and all(s.agent == "writer" for s in writer)
+        in_t2 = await rt.run_summaries(threads=["t2"])
+        assert len(in_t2) == 2 and all(s.thread_id == "t2" for s in in_t2)
+        both = await rt.run_summaries(agent="reader", threads=["t2"])
+        assert [s.response for s in both] == ["셋"]
+    assert model.remaining == 0
+    assert model.overdrawn == 0
+
+
+@pytest.mark.asyncio
+async def test_grant_and_revoke_grant_round_trip() -> None:
+    async with make(ScriptedProvider()) as rt:
+        await rt.append("t-1", [Message.user("안녕", author="user:1")])
+        grant = await rt.grant(
+            "assistant", "github.push:acme/site", requested_by="user:1", thread="t-1", granted_by="user:1", expires_in=3600
+        )
+        assert grant.expires_at is not None
+        assert 3590 <= (grant.expires_at - grant.created_at).total_seconds() <= 3600
+        listed = await rt.grants(granted_by="user:1")
+        assert [(g.id, g.expires_at) for g in listed] == [(grant.id, grant.expires_at)]
+        await rt.revoke_grant(grant.id, by="user:1")
+        assert await rt.grants(granted_by="user:1") == []
+        revoked = await rt.grants(granted_by="user:1", include_revoked=True)
+        assert revoked[0].revoked_by == "user:1"
+        await rt.revoke_grant(grant.id, by="user:1")  # a revoked one is fine
+
+
+# ---- Python only: the lifecycle (brief 2.10) ----
+
+
+@pytest.mark.asyncio
+async def test_start_twice_and_a_second_start_after_shutdown_are_runtime_errors() -> None:
+    rt = make(ScriptedProvider())
+    await rt.start()
+    with pytest.raises(RuntimeError, match="started already"):
+        await rt.start()
+    await rt.shutdown()
+    await rt.shutdown()  # twice is fine
+    with pytest.raises(RuntimeError, match="cannot start again"):
+        await rt.start()
+    with pytest.raises(ShutDownError):
+        await rt.run("t-1", "assistant")
+
+
+def test_a_single_item_where_a_list_goes_says_so() -> None:
+    with pytest.raises(TypeError, match=r"agents is a list of Agent, not Agent: write \[Agent\(..\)\]"):
+        Runtime(store=MemoryStore(), agents=Agent("a", model="scripted"))  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_answers_given_as_one_answer_say_to_write_a_list() -> None:
+    async with make(ScriptedProvider()) as rt:
+        with pytest.raises(TypeError, match=r"answers is a list: write \[Answer.approve\(..\)\]"):
+            await rt.answer("t-1", Answer.approve("q"), by="user:1")  # type: ignore[arg-type]
+
+
+# ---- twins of the facade's tests added in its second pass ----
+
+
+@pytest.mark.asyncio
+async def test_two_providers_with_one_name_are_invalid_argument() -> None:
+    rt = Runtime(store=MemoryStore(), model_providers=[ScriptedProvider(), ScriptedProvider()], agents=[Agent("a", model="scripted")])
+    with pytest.raises(InvalidArgumentError, match="scripted"):
+        await rt.start()
+
+
+@pytest.mark.asyncio
+async def test_cancel_thread_of_an_unknown_thread_is_ok() -> None:
+    async with make(ScriptedProvider()) as rt:
+        await rt.cancel_thread("never-used")
+
+
+@pytest.mark.asyncio
+async def test_a_second_shutdown_waits_for_the_first() -> None:
+    rt = make(ScriptedProvider())
+    await rt.start()
+    await asyncio.wait_for(asyncio.gather(rt.shutdown(), rt.shutdown()), 5)
+    with pytest.raises(ShutDownError):
+        await rt.run("t-1", "assistant")
+
+
+@pytest.mark.asyncio
+async def test_an_empty_watch_stays_open_until_shutdown() -> None:
+    rt = make(ScriptedProvider())
+    await rt.start()
+    seen: list[ThreadUpdated] = []
+
+    async def follow() -> None:
+        async for update in rt.watch([]):
+            seen.append(update)
+
+    follower = asyncio.create_task(follow())
+    await asyncio.sleep(0.05)
+    assert not follower.done()
+    await rt.shutdown()
+    await asyncio.wait_for(follower, 5)
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_a_grant_for_an_unknown_thread_is_thread_not_found_and_for_a_deleted_one_thread_deleted() -> None:
+    async with make(ScriptedProvider()) as rt:
+        async def grant(thread: str) -> Any:
+            return await rt.grant("assistant", "k", requested_by="user:1", thread=thread, granted_by="user:1")
+
+        with pytest.raises(ThreadNotFoundError):
+            await grant("unknown")
+        await rt.append("archived", [Message.user("가", author="user:1")])
+        await rt.archive_thread("archived")
+        await grant("archived")
+        await rt.append("deleted", [Message.user("나", author="user:1")])
+        await rt.delete_thread("deleted")
+        with pytest.raises(ThreadDeletedError):
+            await grant("deleted")
+
+
+@pytest.mark.asyncio
+async def test_after_shutdown_each_call_that_needs_the_engine_is_shut_down() -> None:
+    rt = make(ScriptedProvider())
+    await rt.start()
+    await rt.append("t-1", [Message.user("안녕", author="user:1")])
+    await rt.shutdown()
+    with pytest.raises(ShutDownError) as caught:
+        await rt.run("t-1", "assistant", messages=[Message.user("또", author="user:1")])
+    assert caught.value.code == "SHUT_DOWN"
+    with pytest.raises(ShutDownError):
+        await rt.cancel_thread("t-1")
+    # Reads still answer.
+    assert len((await rt.snapshot("t-1"))["messages"]) == 1
+    assert len(await rt.stored_messages("t-1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_wait_in_flight_returns_shut_down() -> None:
+    hold = Hold()  # never released
+
+    @tool
+    async def held() -> str:
+        """붙잡힌다."""
+        await hold.wait()
+        return "never"
+
+    model = ScriptedProvider([Call("held", {})])
+    rt = make(model, Agent("assistant", model="scripted", tools=[held]), shutdown_timeout=0.05)
+    await rt.start()
+    run = await rt.run("t-1", "assistant", messages=[Message.user("안녕", author="user:1")])
+    await hold.entered()
+    waiting = asyncio.create_task(run.wait())
+    await rt.shutdown()
+    with pytest.raises(ShutDownError):
+        await asyncio.wait_for(waiting, 5)
+    assert model.remaining == 0
+
+
+@pytest.mark.asyncio
+async def test_current_status_reads_the_store() -> None:
+    hold = Hold()
+
+    @tool
+    async def held() -> str:
+        """붙잡힌다."""
+        await hold.wait()
+        return "풀렸다"
+
+    model = ScriptedProvider()
+    model.script("first", [Call("held", {}), Text("첫째")]).script("other", [Text("둘째")])
+    agents = [Agent("assistant", model="scripted:first", tools=[held]), Agent("other", model="scripted:other")]
+    async with make(model, *agents) as rt:
+        running = await rt.run("t-1", "assistant", messages=[Message.user("하나", author="user:1")])
+        await hold.entered()
+        queued = await rt.run("t-1", "other", messages=[Message.user("둘", author="user:1")])
+        assert queued.status == "queued"
+        assert await running.current_status() == "running"
+        assert await queued.current_status() == "queued"
+        hold.release()
+        await queued.wait()
+        assert queued.status == "queued"  # the field does not move
+        assert await queued.current_status() == "succeeded"
+        assert await running.current_status() == "succeeded"
+    model.assert_done()
+
+
+def client_tool(name: str) -> dict[str, Any]:
+    return {"name": name, "description": "Picks a date.", "parameters": {"type": "object"}}
+
+
+async def client_call_open(rt: Runtime) -> tuple[str, int]:
+    """A run that waits for its client tool `pick_date`; returns the call's id and the number of
+    stored messages."""
+    result = await (
+        await rt.run("t-1", "assistant", messages=[Message.user("날짜 골라 줘", author="user:1")], client_tools=[client_tool("pick_date")])
+    ).wait()
+    return result.client_tool_calls[0].id, len(await rt.stored_messages("t-1"))
+
+
+@pytest.mark.asyncio
+async def test_receive_refuses_a_client_tool_result_the_app_does_not_allow() -> None:
+    model = ScriptedProvider([Call("pick_date", {})])
+    async with make(model, may_answer=lambda question, answer, by: by == "user:1") as rt:
+        call, before = await client_call_open(rt)
+        body = {
+            "threadId": "t-1", "runId": "client-run", "state": {}, "context": [], "forwardedProps": {}, "tools": [],
+            "messages": [{"id": "res-1", "role": "tool", "toolCallId": call, "content": "화요일"}],
+        }
+        with pytest.raises(AnswerNotAllowedError):
+            await rt.receive("t-1", body, by="user:2")
+        assert len(await rt.stored_messages("t-1")) == before
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_submit_tool_results_is_not_checked_by_may_answer() -> None:
+    model = ScriptedProvider([Call("pick_date", {}), Text("화요일로 했습니다")])
+    async with make(model, may_answer=lambda question, answer, by: False) as rt:
+        call, _ = await client_call_open(rt)
+        handles = await rt.submit_tool_results("t-1", [ClientToolResult(call, "화요일")])
+        assert len(handles) == 1
+        assert (await handles[0].wait()).text == "화요일로 했습니다"
+    model.assert_done()
+
+
+# ---- Python only: the tool context in a run, and the stream arguments ----
+
+
+@pytest.mark.asyncio
+async def test_after_and_beginning_together_are_a_type_error() -> None:
+    async with make(ScriptedProvider()) as rt:
+        with pytest.raises(TypeError, match="after= or beginning=True, not both"):
+            rt.subscribe("t-1", after=3, beginning=True)
+        with pytest.raises(InvalidIdError):
+            rt.subscribe("has space")  # the id is checked at the call
+
+
+@pytest.mark.asyncio
+async def test_a_tool_emits_progress_the_subscribers_see() -> None:
+    @tool
+    def progress(ctx: ToolContext) -> str:
+        """진행을 알린다."""
+        ctx.emit(ToolEvent.state({"step": 1}))  # a def tool may emit from its worker thread
+        ctx.emit(ToolEvent.custom("deploy.progress", {"done": 50}))
+        return "ok"
+
+    model = ScriptedProvider([Call("progress", {}), Text("끝")])
+    async with make(model, Agent("assistant", model="scripted", tools=[progress])) as rt:
+        frames = rt.subscribe("t-1", beginning=True, until_idle=True)
+        await (await rt.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])).wait()
+        events = [f.event async for f in frames]
+    assert {"type": "STATE_SNAPSHOT", "snapshot": {"step": 1}}.items() <= next(e for e in events if e["type"] == "STATE_SNAPSHOT").items()
+    custom = next(e for e in events if e["type"] == "CUSTOM")
+    assert (custom["name"], custom["value"]) == ("deploy.progress", {"done": 50})
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_a_gate_input_is_read_by_the_tool_as_ctx_input() -> None:
+    def ask_env(args: dict[str, Any], ctx: ToolContext) -> Gate:
+        return Gate.input("어디에 배포할까요?", {"type": "object", "properties": {"env": {"type": "string"}}})
+
+    seen: list[Any] = []
+
+    @tool(gate=ask_env)
+    async def deploy(ctx: ToolContext) -> str:
+        """배포한다."""
+        seen.append(ctx.input)
+        return f"{ctx.input['env']}에 배포했다"
+
+    model = ScriptedProvider([Call("deploy", {}), Text("배포했습니다")])
+    async with make(model, Agent("assistant", model="scripted", tools=[deploy])) as rt:
+        asked = await (await rt.run("t-1", "assistant", messages=[Message.user("배포해 줘", author="user:1")])).wait()
+        question = asked.interrupts[0]
+        assert (question.kind, question.message) == ("input", "어디에 배포할까요?")
+        assert question.response_schema == {"type": "object", "properties": {"env": {"type": "string"}}}
+        result = await (await rt.answer("t-1", [Answer.reply(question.id, {"env": "staging"})], by="user:1")).wait()
+    assert result.text == "배포했습니다"
+    assert seen == [{"env": "staging"}]
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_after_shutdown_the_store_reads_still_work() -> None:
+    model = ScriptedProvider([Text("끝")])
+    rt = make(model)
+    await rt.start()
+    await (await rt.run("t-1", "assistant", messages=[Message.user("안녕", author="user:1")])).wait()
+    await rt.shutdown()
+    assert len((await rt.snapshot("t-1"))["messages"]) == 2
+    assert len(await rt.stored_messages("t-1")) == 2
+    assert await rt.last_event_seq("t-1") > 0
+    assert len(await rt.run_summaries(threads=["t-1"])) == 1
+    assert await rt.grants() == []
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_a_wait_after_shutdown_gives_a_finished_runs_result() -> None:
+    hold = Hold()  # never released
+
+    @tool
+    async def held() -> str:
+        """붙잡힌다."""
+        await hold.wait()
+        return "never"
+
+    model = ScriptedProvider()
+    model.script("done", [Text("끝났다")]).script("held", [Call("held", {})])
+    agents = [Agent("done", model="scripted:done"), Agent("held", model="scripted:held", tools=[held])]
+    rt = make(model, *agents, shutdown_timeout=0.05)
+    await rt.start()
+    finished = await rt.run("t-1", "done", messages=[Message.user("하나", author="user:1")])
+    await finished.wait()
+    unfinished = await rt.run("t-2", "held", messages=[Message.user("둘", author="user:1")])
+    await hold.entered()
+    await rt.shutdown()
+    assert (await finished.wait()).text == "끝났다"
+    with pytest.raises(ShutDownError):
+        await asyncio.wait_for(unfinished.wait(), 5)
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_current_status_works_after_shutdown() -> None:
+    model = ScriptedProvider([Text("끝")])
+    rt = make(model)
+    await rt.start()
+    run = await rt.run("t-1", "assistant", messages=[Message.user("안녕", author="user:1")])
+    await run.wait()
+    await rt.shutdown()
+    assert await run.current_status() == "succeeded"
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_a_drop_after_shutdown_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    import gc
+    import logging
+
+    model = ScriptedProvider([Text("끝")])
+    rt = make(model)
+    await rt.start()
+    await (await rt.run("t-1", "assistant", messages=[Message.user("안녕", author="user:1")])).wait()
+    await rt.shutdown()
+    caplog.set_level(logging.DEBUG)
+    del rt
+    gc.collect()
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+    model.assert_done()
+
+
+# ---- run_handle, scopes and client tools (the facade's later tests) ----
+
+
+@pytest.mark.asyncio
+async def test_run_handle_of_an_unknown_run_is_run_not_found() -> None:
+    model = ScriptedProvider([Text("끝")])
+    async with make(model) as rt:
+        with pytest.raises(RunNotFoundError):
+            await rt.run_handle("never-used", "r-1")
+        await (await rt.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])).wait()
+        with pytest.raises(RunNotFoundError):
+            await rt.run_handle("t-1", "r-unknown")
+    model.assert_done()
+
+
+def held_tool(hold: Hold) -> Any:
+    @tool
+    async def held() -> str:
+        """붙잡힌다."""
+        await hold.wait()
+        return "풀렸다"
+
+    return held
+
+
+@pytest.mark.asyncio
+async def test_run_handle_status_is_the_status_at_the_read() -> None:
+    hold = Hold()
+    model = ScriptedProvider()
+    model.script("first", [Call("held", {}), Text("하나")]).script("other", [Text("둘")])
+    agents = [Agent("assistant", model="scripted:first", tools=[held_tool(hold)]), Agent("other", model="scripted:other")]
+    async with make(model, *agents) as rt:
+        first = await rt.run("t-1", "assistant", messages=[Message.user("하나", author="user:1")])
+        await hold.entered()
+        queued = await rt.run("t-1", "other", messages=[Message.user("둘", author="user:1")])
+        read = await rt.run_handle("t-1", queued.run_id)
+        assert read.status == "queued"
+        hold.release()
+        await first.wait()
+        await read.wait()
+        assert read.status == "queued"  # the field does not move
+        assert await read.current_status() == "succeeded"
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_a_handle_made_on_another_runtime_waits_to_the_result() -> None:
+    hold = Hold()
+    store = MemoryStore()
+    model_a, model_b = ScriptedProvider([Call("held", {}), Text("A가 끝냈다")]), ScriptedProvider()
+    a = Runtime(store=store, model_providers=[model_a], agents=[Agent("assistant", model="scripted", tools=[held_tool(hold)])], flush_interval=0.001)
+    b = Runtime(store=store, model_providers=[model_b], agents=[Agent("assistant", model="scripted")], flush_interval=0.001)
+    async with a, b:
+        run = await a.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])
+        await hold.entered()
+        on_b = await b.run_handle("t-1", run.run_id)
+        assert on_b.status == "running"
+        assert on_b.run_ref == run.run_ref
+        hold.release()
+        assert (await asyncio.wait_for(on_b.wait(), 5)).text == "A가 끝냈다"
+    model_a.assert_done()
+    model_b.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_run_handle_works_after_shutdown() -> None:
+    model = ScriptedProvider([Text("끝")])
+    rt = make(model)
+    await rt.start()
+    run = await rt.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])
+    await run.wait()
+    await rt.shutdown()
+    read = await rt.run_handle("t-1", run.run_id)
+    assert (read.status, (await read.wait()).text) == ("succeeded", "끝")
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_run_summaries_with_an_empty_thread_list_reads_nothing() -> None:
+    model = ScriptedProvider([Text("끝")])
+    async with make(model) as rt:
+        await (await rt.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])).wait()
+        assert len(await rt.run_summaries()) == 1  # no list: any thread
+        assert await rt.run_summaries(threads=[]) == []  # a scope never widens when it is empty
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_recent_runs_of_no_thread_pass_nothing_on() -> None:
+    model = ScriptedProvider()
+    model.script("unscoped", [Text("비밀을 들었다"), Text("새 일")]).script("scoped", [Text("비밀을 들었다"), Text("새 일")])
+    agents = [
+        Agent("unscoped", model="scripted:unscoped", context_sources=[RecentRuns(threads=[])]),
+        Agent("scoped", model="scripted:scoped", context_sources=[RecentRuns(threads=["t-a"])]),
+    ]
+    async with make(model, *agents) as rt:
+        for key in ("unscoped", "scoped"):
+            await (await rt.run("t-a", key, messages=[Message.user("다른 고객의 주문 번호는 7731이다", author="user:1")])).wait()
+        for key in ("unscoped", "scoped"):
+            await (await rt.run("t-b", key, messages=[Message.user("새 일을 하자", author="user:1")])).wait()
+
+    def told(agent: str) -> str:
+        return "\n".join(m.text for m in model.requests_for(agent)[1].messages)
+
+    assert "7731" not in told("unscoped")  # the empty list passed nothing on
+    assert "7731" in told("scoped")
+    model.assert_done()
+
+
+async def asked_with_a_client_tool(rt: Runtime) -> Any:
+    """A run offered the client tool `pick_date` that stops on the approval of `deploy`."""
+    pick_date = {"name": "pick_date", "description": "Picks a date.", "parameters": {"type": "object"}}
+    asked = await (
+        await rt.run("t-1", "assistant", messages=[Message.user("배포해 줘", author="user:1")], client_tools=[pick_date])
+    ).wait()
+    assert asked.outcome == "interrupted"
+    return asked.interrupts[0]
+
+
+def deploying() -> tuple[ScriptedProvider, Agent]:
+    @tool(approval=True)
+    async def deploy() -> str:
+        """배포한다."""
+        return "배포했다"
+
+    return ScriptedProvider([Call("deploy", {}), Text("배포했다")]), Agent("assistant", model="scripted", tools=[deploy])
+
+
+@pytest.mark.parametrize("given", ["left out", "an empty list"])
+@pytest.mark.asyncio
+async def test_a_run_given_no_client_tools_inherits_the_asking_runs(given: str) -> None:
+    # Also the facade's an_empty_client_tool_list_offers_none, as the second case.
+    model, agent = deploying()
+    async with make(model, agent) as rt:
+        question = await asked_with_a_client_tool(rt)
+        settings: dict[str, Any] = {} if given == "left out" else {"client_tools": []}
+        carrier = await rt.run("t-1", "assistant", messages=[Message.user("이어서", author="user:1")], **settings)
+        assert carrier.status == "queued"
+        await rt.answer("t-1", [Answer.approve(question.id)], by="user:1")
+        assert (await asyncio.wait_for(carrier.wait(), 5)).text == "배포했다"
+    names = model.requests[1].tool_names
+    assert "deploy" in names  # the agent's own tool is still offered
+    assert ("pick_date" in names) == (given == "left out")
+    model.assert_done()
