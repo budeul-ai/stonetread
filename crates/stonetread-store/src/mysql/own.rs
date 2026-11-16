@@ -9,7 +9,7 @@ use stonetread_core::{
 };
 
 use super::rows::{self, RUN_COLUMNS};
-use super::tx::{Tx, clock, later, micros};
+use super::tx::{Tx, clock, later, micros, padded};
 use super::{MysqlStore, Res};
 
 pub(super) async fn start_run(
@@ -224,42 +224,64 @@ async fn renew_in(
     lease_duration: Duration,
 ) -> Res<Vec<LeaseState>> {
     let now = clock(conn, store.clock.micros()).await?;
-    // Run rows in one order (thread, then key) whoever renews: two renewals of the same runs
-    // never wait for each other in a cycle. The answers keep the order asked.
-    let mut order: Vec<usize> = (0..runs.len()).collect();
-    order.sort_by(|&a, &b| {
-        (threads[a], runs[a].0.run_id.as_str()).cmp(&(threads[b], runs[b].0.run_id.as_str()))
-    });
+    // F9 of the performance review: one UPDATE and one SELECT for all the runs. The UPDATE
+    // locks its rows in the order of `uq_runs_key` (thread, then key) whoever renews, so two
+    // renewals of the same runs never wait for each other in a cycle; the SELECT reads, under
+    // the same condition, the rows it renewed. The answers keep the order asked.
+    let held: Vec<(u64, &str, u32)> = runs
+        .iter()
+        .zip(threads)
+        .filter_map(|((run, attempt), thread)| Some(((*thread)?, run.run_id.as_str(), *attempt)))
+        .collect();
     let mut states = vec![LeaseState::Lost; runs.len()];
-    for i in order {
-        let (run, attempt) = &runs[i];
-        let Some(thread_row) = threads[i] else {
+    if held.is_empty() {
+        return Ok(states);
+    }
+    let held = padded(held);
+    let condition = renewal_condition(held.len());
+    let mut update = sqlx::query(AssertSqlSafe(format!(
+        "UPDATE st_runs SET lease_until = ? WHERE {condition}"
+    )))
+    .bind(later(now, lease_duration))
+    .bind(lease_owner);
+    for (thread, run_key, attempt) in &held {
+        update = update.bind(thread).bind(*run_key).bind(attempt);
+    }
+    update.execute(&mut **conn).await?;
+    let mut renewed = sqlx::query_as::<_, (u64, String, u32, bool)>(AssertSqlSafe(format!(
+        "SELECT thread_id, run_key, attempt, cancel_requested_at IS NOT NULL FROM st_runs \
+         WHERE {condition}"
+    )))
+    .bind(lease_owner);
+    for (thread, run_key, attempt) in &held {
+        renewed = renewed.bind(thread).bind(*run_key).bind(attempt);
+    }
+    let renewed: std::collections::HashMap<(u64, String, u32), bool> = renewed
+        .fetch_all(&mut **conn)
+        .await?
+        .into_iter()
+        .map(|(thread, run_key, attempt, cancel)| ((thread, run_key, attempt), cancel))
+        .collect();
+    for (i, (run, attempt)) in runs.iter().enumerate() {
+        let Some(thread) = threads[i] else {
             continue;
         };
-        let done = sqlx::query(
-            "UPDATE st_runs SET lease_until = ? WHERE thread_id = ? AND run_key = ? \
-             AND status = 'running' AND lease_owner = ? AND attempt = ?",
-        )
-        .bind(later(now, lease_duration))
-        .bind(thread_row)
-        .bind(run.run_id.as_str())
-        .bind(lease_owner)
-        .bind(attempt)
-        .execute(&mut **conn)
-        .await?;
-        if done.rows_affected() == 0 {
-            continue;
+        if let Some(cancel_requested) = renewed.get(&(thread, run.run_id.to_string(), *attempt)) {
+            states[i] = LeaseState::Renewed {
+                cancel_requested: *cancel_requested,
+            };
         }
-        let cancel_requested: bool = sqlx::query_scalar(
-            "SELECT cancel_requested_at IS NOT NULL FROM st_runs WHERE thread_id = ? AND run_key = ?",
-        )
-        .bind(thread_row)
-        .bind(run.run_id.as_str())
-        .fetch_one(&mut **conn)
-        .await?;
-        states[i] = LeaseState::Renewed { cancel_requested };
     }
     Ok(states)
+}
+
+/// The runs a renewal holds: running, by this owner, and one of `n` (thread row, key, attempt)
+/// triples (bound after the owner).
+fn renewal_condition(n: usize) -> String {
+    let triples = vec!["(?, ?, ?)"; n].join(", ");
+    format!(
+        "status = 'running' AND lease_owner = ? AND (thread_id, run_key, attempt) IN ({triples})"
+    )
 }
 
 /// O8.
@@ -289,4 +311,50 @@ pub(super) async fn release_run(
     .execute(&store.pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::renewal_condition;
+    use crate::testing::TestDatabase;
+    use sqlx::{Executor, Row};
+
+    /// F9: a renewal's one UPDATE reads (and locks) its runs by `uq_runs_key`, in that index's
+    /// order, never by a scan of the table.
+    #[tokio::test]
+    async fn a_renewal_reads_its_runs_by_the_run_key() {
+        let Some(database) = TestDatabase::create("st_unit").await else {
+            return;
+        };
+        let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
+        pool.execute(
+            "SET SESSION cte_max_recursion_depth = 1000; \
+             INSERT INTO st_threads (thread_key, created_at) \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) \
+             SELECT CONCAT('t-', LPAD(i, 3, '0')), UTC_TIMESTAMP(6) FROM n; \
+             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             lease_owner, attempt, created_at) SELECT t.id, 'r-1', 'a', 'user:kim', 'running', \
+             '{}', 'pod-1', 1, UTC_TIMESTAMP(6) FROM st_threads t; \
+             ANALYZE TABLE st_threads, st_runs",
+        )
+        .await
+        .unwrap();
+        let condition = renewal_condition(4);
+        let mut plan = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN FORMAT=TRADITIONAL UPDATE st_runs SET lease_until = ? WHERE {condition}"
+        )))
+        .bind(chrono::Utc::now())
+        .bind("pod-1");
+        for thread in [3_u64, 5, 7, 9] {
+            plan = plan.bind(thread).bind("r-1").bind(1_u32);
+        }
+        let plan = plan.fetch_one(&pool).await.unwrap();
+        let access: String = plan.try_get("type").unwrap();
+        let key: Option<String> = plan.try_get("key").unwrap();
+        assert_eq!(
+            (access.as_str(), key.as_deref()),
+            ("range", Some("uq_runs_key"))
+        );
+        pool.close().await;
+    }
 }

@@ -322,7 +322,6 @@ pub async fn w5_methods_without_a_fence_never_change_write_seq(h: &Harness) {
         .await
         .unwrap();
     assert!(expired.is_some());
-    h.store.queue_continuations(10).await.unwrap();
     h.store
         .prune_events(&thread("t-1"), Duration::from_secs(0), 100)
         .await

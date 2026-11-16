@@ -236,6 +236,60 @@ pub async fn rd3_runs_come_in_the_order_they_were_made(h: &Harness) {
     assert_eq!(ids(queued).await, ["r-1"]);
 }
 
+/// RD3: `created_before` keeps the runs made strictly before its time, and with
+/// `highest_input_first` the rows come by `input_through_seq` from the highest, not in made
+/// order: a run made first that started later (after more messages) comes first, and `limit`
+/// takes the first of that order. Without the flag the order is still made order.
+pub async fn rd3_runs_by_the_highest_input_first_made_before_a_time(h: &Harness) {
+    super::build::queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    h.advance(Duration::from_secs(1));
+    super::build::queued(h, "t-1", "r-2", AGENT, Some(LEE)).await;
+    let mut second = super::build::start(h, "t-1", "r-2").await;
+    second.prepare(&*h.store, Vec::new()).await;
+    second.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    let mut sent = input("t-1", KIM);
+    sent.messages.push(said("m-1", "하나 더"));
+    h.store.record_input(sent, &quiet).await.unwrap();
+    let mut first = super::build::start(h, "t-1", "r-1").await;
+    first.prepare(&*h.store, Vec::new()).await;
+    first.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    h.advance(Duration::from_secs(1));
+    let third = super::build::queued(h, "t-1", "r-3", AGENT, Some(KIM)).await;
+    let ids = async |query: RunQuery| -> Vec<String> {
+        let found = h.store.runs(&query).await.unwrap();
+        found.iter().map(|run| run.run_id.to_string()).collect()
+    };
+    let r1 = super::build::run(h, "t-1", "r-1").await;
+    let r2 = super::build::run(h, "t-1", "r-2").await;
+    assert!(r1.created_at < r2.created_at);
+    assert!(r1.input_through_seq > r2.input_through_seq);
+
+    let before_third = RunQuery::new("t-1")
+        .agent(AGENT)
+        .created_before(third.created_at);
+    assert_eq!(ids(before_third.clone()).await, ["r-1", "r-2"]);
+    assert_eq!(
+        ids(before_third.clone().highest_input_first()).await,
+        ["r-1", "r-2"]
+    );
+    assert_eq!(
+        ids(before_third.clone().highest_input_first().limit(1)).await,
+        ["r-1"]
+    );
+    assert_eq!(
+        ids(RunQuery::new("t-1").created_before(r2.created_at)).await,
+        ["r-1"]
+    );
+    none(&ids(RunQuery::new("t-1").created_before(r1.created_at)).await);
+    // Equal inputs, the newer made first: r-2 started before any message and r-3 is queued,
+    // so both have read nothing.
+    assert_eq!((r2.input_through_seq, third.input_through_seq), (0, 0));
+    assert_eq!(
+        ids(RunQuery::new("t-1").highest_input_first()).await,
+        ["r-1", "r-3", "r-2"]
+    );
+}
+
 /// Two threads of `AGENT` with a summary each (`t-1`, then `t-2`), and one of `OTHER_AGENT`.
 async fn three_summaries(h: &Harness) {
     for (thread_id, agent) in [("t-1", AGENT), ("t-2", AGENT), ("t-3", OTHER_AGENT)] {

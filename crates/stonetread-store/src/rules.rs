@@ -108,37 +108,6 @@ pub(crate) fn requested_run_missing() -> Error {
     Error::store("the requested run went missing")
 }
 
-// ---- the continuation sweep (C4) ----
-
-/// C4: whether a call without a result, with this latest blocking question, leaves its step
-/// owed a run: approved or rejected after an answer, expired when the question gates the call
-/// (storage.md 만료), or unknown after a declined retry.
-pub(crate) fn step_owed(status: ToolCallStatus, question: &QuestionRecord) -> bool {
-    match status {
-        ToolCallStatus::Approved | ToolCallStatus::Rejected => {
-            question.status == QuestionStatus::Answered
-        }
-        ToolCallStatus::Expired => {
-            question.status == QuestionStatus::Expired && question.gates_call
-        }
-        // A retry that was declined: its stored answer is a `Reject`.
-        ToolCallStatus::Unknown => {
-            question.kind == QuestionKind::Retry
-                && question.status == QuestionStatus::Answered
-                && declined(question)
-        }
-        _ => false,
-    }
-}
-
-/// Whether a question's stored answer is a `Reject` (C4's declined retry).
-fn declined(question: &QuestionRecord) -> bool {
-    question.answer.clone().is_some_and(|stored| {
-        Answer::from_stored(question.question_id.clone(), stored)
-            .is_ok_and(|answer| matches!(answer.kind, AnswerKind::Reject { .. }))
-    })
-}
-
 // ---- record_input (A1 to A10, C1 to C3) ----
 
 /// What the answers, results and messages of one `record_input` did, gathered as they are
@@ -173,7 +142,7 @@ pub(crate) struct Answering<R> {
     pub approves: bool,
     /// A refusal's reason, for a call it rejects.
     pub reason: Option<String>,
-    /// The approval to remember (A5): only an approving answer to an approval.
+    /// The approval to remember (A5): only an `Approve` to an approval that offers a key.
     pub remembers: Option<Remember>,
 }
 
@@ -211,15 +180,21 @@ pub(crate) fn judge_answer<R>(
         )));
     }
     crate::checks::answer_fits(question.kind, answer)?;
-    // A4.
-    if answer.remember.is_some() && offer(&question).is_none() {
-        return Err(Error::new(
-            ErrorCode::RememberNotOffered,
-            format!(
-                "question `{}` offered nothing to remember",
-                answer.question_id
-            ),
-        ));
+    // A4: `remember` is taken only on an `Approve` to an approval that offers a key.
+    if answer.remember.is_some() {
+        let refused = if offer(&question).is_none() {
+            Some("offered nothing to remember")
+        } else if question.kind != QuestionKind::Approval || !answer.approves() {
+            Some("is remembered only by approving it")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            return Err(Error::new(
+                ErrorCode::RememberNotOffered,
+                format!("question `{}` {why}", answer.question_id),
+            ));
+        }
     }
     let approves = match question.kind {
         QuestionKind::Input => !matches!(answer.kind, AnswerKind::Reject { .. }),
@@ -229,10 +204,8 @@ pub(crate) fn judge_answer<R>(
         AnswerKind::Reject { reason } => Some(reason.clone()),
         _ => None,
     };
-    // A5: remembering is taken only with an approving answer to an approval.
-    let remembers = answer
-        .remember
-        .filter(|_| approves && question.kind == QuestionKind::Approval);
+    // A5: what A4 let through is remembered.
+    let remembers = answer.remember;
     Ok(Some(Answering {
         row,
         question,

@@ -164,12 +164,6 @@ impl Store for MemoryStore {
         })
     }
 
-    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
-        Box::pin(
-            async move { self.with(|world, now| sweeps::queue_continuations(world, now, limit)) },
-        )
-    }
-
     fn start_run<'a>(
         &'a self,
         run: &'a RunRef,

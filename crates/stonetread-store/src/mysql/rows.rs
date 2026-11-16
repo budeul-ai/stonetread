@@ -54,6 +54,25 @@ pub(super) const THREAD_COLUMNS: &str = "t.id, t.thread_key, t.last_message_seq,
      (SELECT rr.run_key FROM st_runs rr WHERE rr.id = t.running_run_id) AS running_run_key, \
      t.state, t.archived_at, t.deleted_at, t.created_at";
 
+/// What a thread's head needs (`thread_heads`, read every 100 ms for each followed running
+/// thread): no state, which can be large and which the head does not carry (F12 of the
+/// performance review).
+pub(super) const HEAD_COLUMNS: &str = "t.thread_key, t.last_event_seq, t.last_pruned_event_seq, \
+     (SELECT rr.run_key FROM st_runs rr WHERE rr.id = t.running_run_id) AS running_run_key, \
+     t.deleted_at";
+
+pub(super) fn thread_head(row: &MySqlRow) -> Res<stonetread_core::ThreadHead> {
+    Ok(stonetread_core::ThreadHead {
+        thread_id: row.try_get::<String, _>("thread_key")?.into(),
+        last_event_seq: row.try_get("last_event_seq")?,
+        last_pruned_event_seq: row.try_get("last_pruned_event_seq")?,
+        running_run: row
+            .try_get::<Option<String>, _>("running_run_key")?
+            .map(Into::into),
+        deleted_at: row.try_get("deleted_at")?,
+    })
+}
+
 pub(super) fn thread_record(row: &MySqlRow) -> Res<ThreadRecord> {
     Ok(ThreadRecord {
         thread_id: row.try_get::<String, _>("thread_key")?.into(),
@@ -81,6 +100,22 @@ pub(super) const RUN_COLUMNS: &str = "r.id, t.thread_key, r.run_key, r.agent_key
      r.last_event_seq, r.token_usage, r.error_code, r.error_message, r.lease_owner, r.attempt, \
      r.failed_attempts, r.lease_handed_over, r.lease_until, r.write_seq, r.cancel_requested_at, r.created_at, r.started_at, \
      r.finished_at";
+
+/// [`RUN_COLUMNS`] without what the fenced writes never read (F7 of the performance review):
+/// the request, the agent snapshot, the summary and the totals come back empty (`{}` and
+/// NULL), so a write's check does not carry the run's largest values (a snapshot is kilobytes)
+/// on every write. A row read this way is for the write check only: anything that reads or
+/// returns a run's request or snapshot reads it with [`RUN_COLUMNS`].
+pub(super) const LEAN_RUN_COLUMNS: &str = "r.id, t.thread_key, r.run_key, r.agent_key, r.status, \
+     r.requested_by, \
+     (SELECT c.run_key FROM st_runs c WHERE c.id = r.continues_run_id) AS continues_key, \
+     (SELECT s.run_key FROM st_runs s WHERE s.id = r.starts_after_run_id) AS starts_after_key, \
+     (SELECT m.run_key FROM st_runs m WHERE m.id = r.merged_into_run_id) AS merged_into_key, \
+     r.model, CAST('{}' AS JSON) AS request, CAST(NULL AS JSON) AS agent_snapshot, \
+     r.input_through_seq, CAST(NULL AS JSON) AS summary, r.first_event_seq, \
+     r.last_event_seq, CAST(NULL AS JSON) AS token_usage, r.error_code, r.error_message, \
+     r.lease_owner, r.attempt, r.failed_attempts, r.lease_handed_over, r.lease_until, \
+     r.write_seq, r.cancel_requested_at, r.created_at, r.started_at, r.finished_at";
 
 /// A run row: its BIGINT id and the record.
 pub(super) struct RunRow {
@@ -327,4 +362,45 @@ pub(super) fn model_call(row: &MySqlRow, run_id: &stonetread_core::RunId) -> Res
         created_at: row.try_get("created_at")?,
         finished_at: row.try_get("finished_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LEAN_RUN_COLUMNS, RUN_COLUMNS};
+
+    /// The column names of a list, in order: what `run_row` reads by name.
+    fn names(columns: &str) -> Vec<String> {
+        columns
+            .split(',')
+            .map(|column| {
+                let column = column.trim();
+                let last = column.rsplit(' ').next().unwrap_or(column);
+                last.rsplit('.').next().unwrap_or(last).to_owned()
+            })
+            .collect()
+    }
+
+    /// F12: a thread's head is read without the thread's state.
+    #[test]
+    fn a_thread_head_reads_no_state() {
+        assert!(!super::HEAD_COLUMNS.contains("state"));
+        assert!(super::THREAD_COLUMNS.contains("t.state"));
+    }
+
+    /// F7: the write check's row carries no request, snapshot, summary or totals, and names
+    /// the same columns as the full row, so one parser reads both.
+    #[test]
+    fn the_write_check_reads_a_lean_run_row() {
+        for heavy in [
+            "r.request",
+            "r.agent_snapshot",
+            "r.summary",
+            "r.token_usage",
+        ] {
+            let has = |columns: &str| columns.split(',').any(|column| column.trim() == heavy);
+            assert!(!has(LEAN_RUN_COLUMNS), "{heavy}");
+            assert!(has(RUN_COLUMNS), "{heavy}");
+        }
+        assert_eq!(names(LEAN_RUN_COLUMNS), names(RUN_COLUMNS));
+    }
 }

@@ -87,7 +87,9 @@ pub(super) fn runs(world: &World, query: &RunQuery) -> Vec<RunRecord> {
     let Some(thread) = world.threads.get(&query.thread_id) else {
         return Vec::new();
     };
-    thread
+    // Made order (the rows are kept in it), or by `input_through_seq` from the highest, the
+    // newer made first among equals; `limit` after the order (RD3).
+    let mut found: Vec<&RunRecord> = thread
         .rows
         .runs
         .iter()
@@ -95,7 +97,17 @@ pub(super) fn runs(world: &World, query: &RunQuery) -> Vec<RunRecord> {
         .filter(|run| {
             query.agent.as_ref().is_none_or(|agent| run.agent == *agent)
                 && (query.statuses.is_empty() || query.statuses.contains(&run.status))
+                && query
+                    .created_before
+                    .is_none_or(|before| run.created_at < before)
         })
+        .collect();
+    if query.highest_input_first {
+        found.reverse();
+        found.sort_by_key(|run| std::cmp::Reverse(run.input_through_seq));
+    }
+    found
+        .into_iter()
         .take(limit(query.limit))
         .cloned()
         .collect()

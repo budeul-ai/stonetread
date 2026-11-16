@@ -4,7 +4,7 @@
 use serde_json::Value;
 use sqlx::types::Json;
 use stonetread_core::{
-    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, InputOutcome, Message,
+    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, InputOutcome,
     QuestionRecord, QuestionStatus, Remember, RunStatus, ThreadInput, ThreadNews, ToolCallStatus,
 };
 
@@ -37,8 +37,10 @@ async fn record_in(tx: &mut Tx, input: ThreadInput, plan: EventPlan<'_>) -> Res<
         take_tool_result(tx, result, by, &mut taken).await?;
     }
     let mut shown = Vec::new();
-    for message in input.messages {
-        take_message(tx, message, by, &mut taken, &mut shown).await?;
+    // K3, K4: the input's messages in one lookup and one insert; A7 then, one by one, in order
+    // (storing a message changes no question).
+    for stored in tx.store_messages(input.messages, None).await? {
+        take_message(tx, stored, by, &mut taken, &mut shown).await?;
     }
     if !shown.is_empty() {
         taken.news.push(ThreadNews::Messages { messages: shown });
@@ -296,16 +298,16 @@ async fn take_tool_result(
     Ok(())
 }
 
-/// A7 and C3 for one message: it answers a pending question that did not wait, or it is an
-/// ordinary message.
+/// A7 and C3 for one message the input stored: it answers a pending question that did not
+/// wait, or it is an ordinary message.
 async fn take_message(
     tx: &mut Tx,
-    message: Message,
+    stored: stonetread_core::StoredMessage,
     by: Option<&Author>,
     taken: &mut Taken,
     shown: &mut Vec<stonetread_core::StoredMessage>,
 ) -> Res<()> {
-    let answers = match &message.question_id {
+    let answers = match &stored.message.question_id {
         Some(question_id) => tx
             .question(question_id.as_str())
             .await?
@@ -313,9 +315,6 @@ async fn take_message(
                 !question.blocking && question.status == QuestionStatus::Pending
             }),
         None => None,
-    };
-    let Some(stored) = tx.store_message(message, None).await? else {
-        return Ok(());
     };
     let Some((question_row, question)) = answers else {
         if stored.visible {

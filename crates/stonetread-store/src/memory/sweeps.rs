@@ -5,13 +5,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use stonetread_core::{
-    ObserverRow, PruneOutcome, QuestionId, QuestionRecord, QuestionStatus, Result, RunId,
-    RunRecord, RunRef, RunStatus, ThreadActivity, ThreadId, ToolCallRecord,
+    ObserverRow, PruneOutcome, QuestionId, QuestionStatus, RunRef, RunStatus, ThreadActivity,
+    ThreadId,
 };
 
-use super::rules::{pick_carrier, pick_reader};
-use super::state::{ThreadRows, World, earlier, later};
-use crate::rules::step_owed;
+use super::state::{World, earlier, later};
 
 /// O9: candidates only; `start_run` checks again.
 pub(super) fn startable_runs(world: &World, limit: u32) -> Vec<RunRef> {
@@ -283,143 +281,6 @@ pub(super) fn thread_activity(world: &World, thread_id: &ThreadId) -> ThreadActi
             .iter()
             .any(|row| row.attempt == 0 && row.abandoned_at.is_none()),
     }
-}
-
-/// C4: makes or picks the runs that carry on, one write each, at most `limit`.
-pub(super) fn queue_continuations(
-    world: &mut World,
-    now: DateTime<Utc>,
-    limit: u32,
-) -> Result<Vec<RunRecord>> {
-    let thread_ids: Vec<ThreadId> = world
-        .threads
-        .iter()
-        .filter(|(_, thread)| !thread.rows.is_closed())
-        .map(|(thread_id, _)| thread_id.clone())
-        .collect();
-    let mut made = Vec::new();
-    for thread_id in thread_ids {
-        while made.len() < to_usize(limit) {
-            let Some(owed) = world
-                .threads
-                .get(&thread_id)
-                .and_then(|thread| owed(&thread.rows))
-            else {
-                break;
-            };
-            let run = world.transact(&thread_id, now, |tx| {
-                let picked = match &owed {
-                    Owed::Carrier(asking) => pick_carrier(tx, asking),
-                    Owed::Reader(asking) => pick_reader(tx, asking, None),
-                };
-                Ok(picked.and_then(|run_id| tx.rows.run(&run_id).cloned()))
-            })?;
-            let Some(run) = run else {
-                break;
-            };
-            made.push(run);
-        }
-    }
-    Ok(made)
-}
-
-/// A run owed and not there.
-enum Owed {
-    /// C1 for this asking run.
-    Carrier(RunId),
-    /// C3 for this asking run.
-    Reader(RunId),
-}
-
-/// The first run a thread is owed (C4), if any.
-fn owed(rows: &ThreadRows) -> Option<Owed> {
-    owed_carrier(rows)
-        .map(Owed::Carrier)
-        .or_else(|| owed_reader(rows).map(Owed::Reader))
-}
-
-/// The latest blocking question about `call`: the one its stopped step waited on.
-fn latest_blocking<'r>(rows: &'r ThreadRows, call: &ToolCallRecord) -> Option<&'r QuestionRecord> {
-    rows.questions
-        .iter()
-        .rev()
-        .map(|row| &row.question)
-        .find(|question| {
-            question.blocking && question.tool_call_id.as_ref() == Some(&call.tool_call_id)
-        })
-}
-
-/// Whether `asking` has a stopped step of its own that is owed (C1: a queued run that only
-/// continues a run without one takes the asking run as its `continues`).
-pub(super) fn has_owed_step(rows: &ThreadRows, asking: &RunId) -> bool {
-    rows.tool_calls
-        .iter()
-        .filter(|call| call.result_seq.is_none())
-        .any(|call| {
-            latest_blocking(rows, call).is_some_and(|question| {
-                question.run_id == *asking && step_owed(call.status, question)
-            })
-        })
-}
-
-/// A stopped step whose question was answered (or expired, for one that gates its call), whose
-/// agent has no pending blocking question, and that no run carries on: no run in any status
-/// continues the asking run, and the agent's queued run for that requester carries nothing on
-/// yet. Every way to owe a step makes or picks its carrier at once, and C1 points the picked
-/// run at the step, so through the trait this finds nothing: it is the safety net of
-/// storage.md "주기적으로 찾는 것".
-fn owed_carrier(rows: &ThreadRows) -> Option<RunId> {
-    rows.tool_calls
-        .iter()
-        .filter(|call| call.result_seq.is_none())
-        .find_map(|call| {
-            let question = latest_blocking(rows, call)?;
-            if !step_owed(call.status, question) || rows.agent_waits(&question.agent) {
-                return None;
-            }
-            let asking = rows.run(&question.run_id)?;
-            // At most one carrier from the sweep: a carrier that was cancelled, failed or
-            // finished without the results is not replaced.
-            let carried = rows
-                .runs
-                .iter()
-                .any(|row| row.run.continues.as_ref() == Some(&asking.run_id));
-            let queued_carries = rows
-                .queued_run_of(&asking.agent, asking.requested_by.as_ref())
-                .is_some_and(|queued| queued.continues.is_some());
-            (!carried && !queued_carries).then(|| asking.run_id.clone())
-        })
-}
-
-/// An answer to a question that did not wait, that nobody read, whose asking run is over, and
-/// whose agent has had no run for that requester since the answer was given: none queued or
-/// running, and none that finished at or after `answered_at` (C3, C4).
-fn owed_reader(rows: &ThreadRows) -> Option<RunId> {
-    rows.questions
-        .iter()
-        .map(|row| &row.question)
-        .filter(|question| {
-            !question.blocking
-                && question.status == QuestionStatus::Answered
-                && question.read_by.is_none()
-        })
-        .find_map(|question| {
-            let asking = rows.run(&question.run_id)?;
-            if asking.status == RunStatus::Running {
-                return None;
-            }
-            let has_reader = rows.runs.iter().map(|row| &row.run).any(|run| {
-                let since_answered = matches!(run.status, RunStatus::Queued | RunStatus::Running)
-                    || matches!(
-                        (run.finished_at, question.answered_at),
-                        (Some(finished), Some(answered)) if finished >= answered
-                    );
-                since_answered
-                    && run.agent == asking.agent
-                    && run.requested_by == asking.requested_by
-            });
-            (!has_reader).then(|| asking.run_id.clone())
-        })
 }
 
 fn to_usize(n: u32) -> usize {

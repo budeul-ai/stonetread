@@ -565,6 +565,83 @@ pub async fn s4_a_call_is_run_again_once(h: &Harness) {
     assert_eq!((call.status, call.retries), (Unknown, 1));
 }
 
+/// S4: a retry start clears the call's error (this attempt gives its own); a refused retry
+/// start (`RetryUsed`, `GrantGone`, a wrong status) leaves the error as it was.
+pub async fn s4_a_retry_start_clears_the_calls_error(h: &Harness) {
+    let mut writer = with_call(h).await;
+    writer.call(&*h.store, "a-2", &["call-2", "call-3"]).await;
+    writer
+        .start_calls(&*h.store, vec![by_gate("call-1"), by_gate("call-2")])
+        .await;
+    let lost = |call: &str, why: &str| ToolCallUpdate {
+        result: None,
+        error: Some(why.to_owned()),
+        ..result(call, &[Running], Unknown)
+    };
+    writer
+        .update_calls(
+            &*h.store,
+            vec![lost("call-1", "응답이 없었다"), lost("call-2", "끊겼다")],
+        )
+        .await;
+    let error_of = async |call: &str| call_of(h, "t-1", call).await.error;
+    let again = |call: &str| ToolCallStart {
+        retry: true,
+        ..by_gate(call)
+    };
+
+    assert_eq!(
+        writer.start_calls(&*h.store, vec![again("call-1")]).await,
+        vec![ToolCallStarted::Started]
+    );
+    assert_eq!(error_of("call-1").await, None);
+    writer
+        .update_calls(&*h.store, vec![lost("call-1", "또 응답이 없었다")])
+        .await;
+    assert_eq!(
+        writer.start_calls(&*h.store, vec![again("call-1")]).await,
+        vec![ToolCallStarted::RetryUsed]
+    );
+    assert_eq!(
+        error_of("call-1").await.as_deref(),
+        Some("또 응답이 없었다")
+    );
+
+    let revoked = h
+        .store
+        .put_grant(
+            NewGrant::new(AGENT, "mail.send")
+                .requested_by(KIM)
+                .thread(&thread("t-1"))
+                .granted_by(KIM),
+        )
+        .await
+        .unwrap();
+    assert!(h.store.revoke_grant(revoked.id, &KIM.into()).await.unwrap());
+    let by_a_revoked_grant = ToolCallStart {
+        retry: true,
+        ..by_grant("call-2", revoked.id)
+    };
+    assert_eq!(
+        writer
+            .start_calls(&*h.store, vec![by_a_revoked_grant])
+            .await,
+        vec![ToolCallStarted::GrantGone]
+    );
+    assert_eq!(error_of("call-2").await.as_deref(), Some("끊겼다"));
+
+    let failed = ToolCallUpdate {
+        error: Some("실패".into()),
+        ..result("call-3", &[Pending], ToolCallStatus::Failed)
+    };
+    writer.update_calls(&*h.store, vec![failed]).await;
+    assert_eq!(
+        writer.start_calls(&*h.store, vec![again("call-3")]).await,
+        vec![ToolCallStarted::WrongStatus(ToolCallStatus::Failed)]
+    );
+    assert_eq!(error_of("call-3").await.as_deref(), Some("실패"));
+}
+
 /// S5: a call changes only from a status it was expected to be in.
 pub async fn s5_a_call_changes_only_from_an_expected_status(h: &Harness) {
     let mut writer = with_call(h).await;
@@ -1188,7 +1265,6 @@ pub async fn f1_an_interrupted_finish_of_a_run_asked_to_stop_is_written_cancelle
             .iter()
             .any(|e| e.event_type == "TEXT_MESSAGE_END")
     );
-    none(&h.store.queue_continuations(10).await.unwrap());
 }
 
 /// F1: any other finish of a run asked to stop is written as given: `Succeeded` keeps its

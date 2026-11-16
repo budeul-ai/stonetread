@@ -9,7 +9,6 @@ use stonetread_core::{
 };
 
 use super::state::{Tx, later, message_key};
-use super::sweeps::has_owed_step;
 
 /// A new queued run that carries the asking run on: its agent, requester and request, with
 /// `continues` (C1, C3).
@@ -41,18 +40,9 @@ pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Option<RunId> {
         .queued_run_of(&asking.agent, asking.requested_by.as_ref())
         .map(|run| run.run_id.clone());
     let picked = if let Some(queued) = queued {
-        // C1: the picked run continues the asking run, unless it already continues a run whose
-        // own step is still owed (O3 keeps two such steps of one agent from arising).
-        let keeps = tx
-            .rows
-            .run(&queued)?
-            .continues
-            .as_ref()
-            .is_some_and(|continued| has_owed_step(&tx.rows, continued));
+        // C1: the picked run continues the asking run.
         let run = tx.rows.run_mut(&queued)?;
-        if !keeps {
-            run.continues = Some(asking.run_id.clone());
-        }
+        run.continues = Some(asking.run_id.clone());
         // storage.md "다른 run 뒤에 시작하는 run": the carrying run waits for nothing (O5).
         run.starts_after = None;
         queued

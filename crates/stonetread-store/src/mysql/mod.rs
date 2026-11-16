@@ -137,6 +137,12 @@ fn store_failed(error: sqlx::Error) -> Error {
     Error::store(format!("MySQL: {error}")).with_source(error)
 }
 
+/// The prepared statements each connection of [`MysqlStore::connect_options`] keeps (sqlx's
+/// statement cache): the store's texts in steady use, lists sent at power-of-two lengths
+/// (F5 of the performance review), and room to spare. A process holds at most
+/// `pool size × STATEMENT_CACHE` on the server.
+const STATEMENT_CACHE: usize = 128;
+
 /// The store on MySQL. A clone is a second handle on the same pool.
 #[derive(Clone)]
 pub struct MysqlStore {
@@ -175,7 +181,11 @@ impl MysqlStore {
     /// its whole text, and the store's statements carry people's messages, answers and event
     /// payloads (the write cycle writes them into its script as hex literals): with sqlx's
     /// defaults, every statement goes to the `sqlx::query` target at `DEBUG` and one that
-    /// takes over a second at `WARN`, text and all. The options are sqlx's own, so an
+    /// takes over a second at `WARN`, text and all. Each connection keeps at most 128
+    /// prepared statements on the server, so a process holds at most `pool size × 128` of
+    /// them (2,048 with the store's pool of 16); the server's `max_prepared_stmt_count`
+    /// (16,382 by default) bounds them across all its clients. The
+    /// options are sqlx's own, so an
     /// application may change them further (a TLS mode, say); their `Debug` is sqlx's too and
     /// shows the password, so they are not for a log. The store's own `Debug` and its errors
     /// show no part of the URL.
@@ -189,6 +199,7 @@ impl MysqlStore {
             .map_err(|error| Error::store(format!("MySQL URL: {error}")))?;
         Ok(options
             .timezone(Some("+00:00".to_owned()))
+            .statement_cache_capacity(STATEMENT_CACHE)
             .disable_statement_logging())
     }
 
@@ -198,7 +209,8 @@ impl MysqlStore {
     /// for each other; `conversation` takes its own `REPEATABLE READ` snapshot), a 2 s lock
     /// wait (a write cycle never waits long on a row; a wait that ends is tried again, up to
     /// 6 s), and strict mode (a value that does not fit is refused, never cut). No ping before
-    /// each use (one round trip per write cycle stays one); connections are renewed after 10
+    /// each use (one round trip per write cycle stays one; sqlx still pings a connection when
+    /// it goes back to the pool, off the caller's path); connections are renewed after 10
     /// minutes idle and 30 minutes of life. What sqlx logs is set on the connect options, not
     /// here: connect the pool with [`connect_options`](Self::connect_options)
     /// (`MysqlStore::pool_options().max_connections(32).connect_with(MysqlStore::connect_options(url)?)`),
@@ -463,10 +475,6 @@ impl Store for MysqlStore {
             })
             .await
         })
-    }
-
-    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
-        Box::pin(async move { sweeps::queue_continuations(self, limit).await })
     }
 
     fn start_run<'a>(

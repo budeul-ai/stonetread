@@ -12,16 +12,18 @@ use stonetread_core::{
 };
 
 use super::rows::{
-    self, CALL_COLUMNS, COMPACTION_COLUMNS, EVENT_COLUMNS, MESSAGE_COLUMNS, MODEL_CALL_COLUMNS,
-    QUESTION_COLUMNS, RUN_COLUMNS, THREAD_COLUMNS,
+    self, CALL_COLUMNS, COMPACTION_COLUMNS, EVENT_COLUMNS, HEAD_COLUMNS, MESSAGE_COLUMNS,
+    MODEL_CALL_COLUMNS, QUESTION_COLUMNS, RUN_COLUMNS, THREAD_COLUMNS,
 };
-use super::tx::marks;
+use super::tx::{marks, padded, padded_len};
 use super::{MysqlStore, Res};
 
 /// Binds for a query built from a filter: everything is bound as text or a number.
+#[derive(Clone)]
 enum Bind {
     Text(String),
     Number(u64),
+    Time(chrono::DateTime<chrono::Utc>),
 }
 
 fn query_with(
@@ -33,6 +35,7 @@ fn query_with(
         query = match bind {
             Bind::Text(text) => query.bind(text.clone()),
             Bind::Number(number) => query.bind(*number),
+            Bind::Time(time) => query.bind(*time),
         };
     }
     query
@@ -67,15 +70,24 @@ pub(super) async fn conversation(
         let mut conn = pool.acquire().await?;
         // The store's writes run at `READ COMMITTED`; this read needs one snapshot for all its
         // parts, taken before the first of them.
-        sqlx::raw_sql(
+        let opened = sqlx::raw_sql(
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; \
              START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
         )
         .execute(&mut *conn)
-        .await?;
+        .await;
+        if let Err(error) = opened {
+            // The snapshot may have begun before the error, and sqlx does not know of it: the
+            // connection is closed, not given back with it open.
+            conn.close_on_drop();
+            return Err(error.into());
+        }
         let result = conversation_in(&mut conn, thread, &thread_id).await;
         let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        sqlx::raw_sql(end).execute(&mut *conn).await?;
+        if let Err(error) = sqlx::raw_sql(end).execute(&mut *conn).await {
+            conn.close_on_drop();
+            return result.and(Err(error.into()));
+        }
         result
     })
     .await
@@ -127,29 +139,24 @@ pub(super) async fn thread_heads(
         return Ok(Vec::new());
     }
     let sql = format!(
-        "SELECT {THREAD_COLUMNS} FROM st_threads t WHERE t.thread_key IN ({})",
+        "SELECT {HEAD_COLUMNS} FROM st_threads t WHERE t.thread_key IN ({})",
         marks(thread_ids.len())
     );
-    let binds: Vec<Bind> = thread_ids
-        .iter()
-        .map(|id| Bind::Text(id.to_string()))
-        .collect();
+    let binds: Vec<Bind> = padded(
+        thread_ids
+            .iter()
+            .map(|id| Bind::Text(id.to_string()))
+            .collect(),
+    );
     let found = query_with(sql, &binds).fetch_all(&store.pool).await?;
     let mut by_key = HashMap::new();
     for row in &found {
-        let record = rows::thread_record(row)?;
-        by_key.insert(record.thread_id.clone(), record);
+        let head = rows::thread_head(row)?;
+        by_key.insert(head.thread_id.clone(), head);
     }
     Ok(thread_ids
         .iter()
-        .filter_map(|thread_id| by_key.get(thread_id))
-        .map(|record| ThreadHead {
-            thread_id: record.thread_id.clone(),
-            last_event_seq: record.last_event_seq,
-            last_pruned_event_seq: record.last_pruned_event_seq,
-            running_run: record.running_run.clone(),
-            deleted_at: record.deleted_at,
-        })
+        .filter_map(|thread_id| by_key.remove(thread_id))
         .collect())
 }
 
@@ -176,13 +183,13 @@ pub(super) async fn cancel_requests(store: &MysqlStore, runs: &[RunRef]) -> Res<
     if runs.is_empty() {
         return Ok(Vec::new());
     }
-    let pairs = vec!["(?, ?)"; runs.len()].join(", ");
+    let pairs = vec!["(?, ?)"; padded_len(runs.len())].join(", ");
     let sql = format!(
         "SELECT t.thread_key, r.run_key FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
          WHERE (t.thread_key, r.run_key) IN ({pairs}) AND r.status = 'running' \
          AND r.cancel_requested_at IS NOT NULL"
     );
-    let binds: Vec<Bind> = runs
+    let binds: Vec<Bind> = padded(runs.to_vec())
         .iter()
         .flat_map(|run| {
             [
@@ -209,9 +216,19 @@ pub(super) async fn cancel_requests(store: &MysqlStore, runs: &[RunRef]) -> Res<
 }
 
 /// RD3: in the order they were made.
+/// RD3: in the order they were made (the index's order: one statement), or with
+/// `highest_input_first` by `input_through_seq` from the highest (ties: the newer made first);
+/// `created_before` strictly; `limit` after the order. That order is found on the ids alone,
+/// then the rows are read by id: a run row (with its request and snapshot) is too large to
+/// sort.
 pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRecord>> {
+    let columns = if query.highest_input_first {
+        "r.id"
+    } else {
+        RUN_COLUMNS
+    };
     let mut sql = format!(
-        "SELECT {RUN_COLUMNS} FROM st_runs r FORCE INDEX (ix_runs_thread) JOIN st_threads t ON t.id = r.thread_id \
+        "SELECT {columns} FROM st_runs r FORCE INDEX (ix_runs_thread) JOIN st_threads t ON t.id = r.thread_id \
          WHERE t.thread_key = ?"
     );
     let mut binds = vec![Bind::Text(query.thread_id.to_string())];
@@ -221,23 +238,53 @@ pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRec
     }
     if !query.statuses.is_empty() {
         let _ = write!(sql, " AND r.status IN ({})", marks(query.statuses.len()));
-        binds.extend(
+        binds.extend(padded(
             query
                 .statuses
                 .iter()
-                .map(|status| Bind::Text(status.as_str().to_owned())),
-        );
+                .map(|status| Bind::Text(status.as_str().to_owned()))
+                .collect(),
+        ));
     }
-    sql.push_str(" ORDER BY r.id");
+    if let Some(before) = query.created_before {
+        sql.push_str(" AND r.created_at < ?");
+        binds.push(Bind::Time(before));
+    }
+    sql.push_str(if query.highest_input_first {
+        " ORDER BY r.input_through_seq DESC, r.id DESC"
+    } else {
+        " ORDER BY r.id"
+    });
     if let Some(limit) = query.limit {
         sql.push_str(" LIMIT ?");
         binds.push(Bind::Number(u64::from(limit)));
     }
     let found = query_with(sql, &binds).fetch_all(&store.pool).await?;
-    found
+    if !query.highest_input_first {
+        return found
+            .iter()
+            .map(|row| rows::run_row(row).map(|row| row.run))
+            .collect();
+    }
+    let ids: Vec<u64> = found
         .iter()
-        .map(|row| rows::run_row(row).map(|row| row.run))
-        .collect()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
+         WHERE r.id IN ({})",
+        marks(ids.len())
+    );
+    let binds: Vec<Bind> = padded(ids.iter().map(|id| Bind::Number(*id)).collect());
+    let mut by_id = HashMap::new();
+    for row in &query_with(sql, &binds).fetch_all(&store.pool).await? {
+        let found = rows::run_row(row)?;
+        by_id.insert(found.id, found.run);
+    }
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
 }
 
 /// RD1, RD7: in `seq` order, with an assistant message's tool calls filled back in from their
@@ -251,40 +298,64 @@ pub(super) async fn messages(store: &MysqlStore, query: &MessageQuery) -> Res<Ve
 }
 
 /// [`messages`] on one connection, for the thread with row id `thread`.
-async fn messages_on(
-    conn: &mut MySqlConnection,
-    thread: u64,
-    query: &MessageQuery,
-) -> Res<Vec<StoredMessage>> {
-    let mut sql = format!(
-        "SELECT {MESSAGE_COLUMNS} FROM st_messages m FORCE INDEX (PRIMARY) WHERE m.thread_id = ? AND m.seq > ?"
-    );
-    let mut binds = vec![Bind::Number(thread), Bind::Number(query.after_seq)];
+/// The statement of a message read and its parameters. A thread's messages are read in `seq`
+/// order by the primary key; a run's by `ix_messages_run` (F4 of the performance review),
+/// whose entries carry the primary key `(thread_id, seq)`, so they come in `seq` order too
+/// and only the run's rows are read, however long the thread.
+fn messages_statement(thread: u64, query: &MessageQuery) -> (String, Vec<Bind>) {
+    let (mut sql, mut binds) = match &query.run {
+        Some(run) => (
+            format!(
+                "SELECT {MESSAGE_COLUMNS} FROM st_messages m FORCE INDEX (ix_messages_run) \
+                 WHERE m.run_id = (SELECT mr.id FROM st_runs mr WHERE mr.thread_id = ? AND mr.run_key = ?) \
+                 AND m.thread_id = ? AND m.seq > ?"
+            ),
+            vec![
+                Bind::Number(thread),
+                Bind::Text(run.to_string()),
+                Bind::Number(thread),
+                Bind::Number(query.after_seq),
+            ],
+        ),
+        None => (
+            format!(
+                "SELECT {MESSAGE_COLUMNS} FROM st_messages m FORCE INDEX (PRIMARY) \
+                 WHERE m.thread_id = ? AND m.seq > ?"
+            ),
+            vec![Bind::Number(thread), Bind::Number(query.after_seq)],
+        ),
+    };
     if let Some(through) = query.through_seq {
         sql.push_str(" AND m.seq <= ?");
         binds.push(Bind::Number(through));
-    }
-    if let Some(run) = &query.run {
-        sql.push_str(" AND m.run_id = (SELECT mr.id FROM st_runs mr WHERE mr.thread_id = m.thread_id AND mr.run_key = ?)");
-        binds.push(Bind::Text(run.to_string()));
     }
     if query.visible_only {
         sql.push_str(" AND m.visible = 1");
     }
     if !query.roles.is_empty() {
         let _ = write!(sql, " AND m.role IN ({})", marks(query.roles.len()));
-        binds.extend(
+        binds.extend(padded(
             query
                 .roles
                 .iter()
-                .map(|role| Bind::Text(role.as_str().to_owned())),
-        );
+                .map(|role| Bind::Text(role.as_str().to_owned()))
+                .collect(),
+        ));
     }
     sql.push_str(" ORDER BY m.seq");
     if let Some(limit) = query.limit {
         sql.push_str(" LIMIT ?");
         binds.push(Bind::Number(u64::from(limit)));
     }
+    (sql, binds)
+}
+
+async fn messages_on(
+    conn: &mut MySqlConnection,
+    thread: u64,
+    query: &MessageQuery,
+) -> Res<Vec<StoredMessage>> {
+    let (sql, binds) = messages_statement(thread, query);
     let found = query_with(sql, &binds).fetch_all(&mut *conn).await?;
     let mut messages: Vec<StoredMessage> =
         found.iter().map(rows::stored_message).collect::<Res<_>>()?;
@@ -302,7 +373,9 @@ async fn messages_on(
         marks(assistant.len())
     );
     let mut binds = vec![Bind::Number(thread)];
-    binds.extend(assistant.iter().map(|seq| Bind::Number(*seq)));
+    binds.extend(padded(
+        assistant.iter().map(|seq| Bind::Number(*seq)).collect(),
+    ));
     let found = query_with(sql, &binds).fetch_all(&mut *conn).await?;
     let mut calls: HashMap<u64, Vec<ToolCall>> = HashMap::new();
     for row in &found {
@@ -338,14 +411,36 @@ pub(super) async fn tool_calls(
     if query.ids.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
+    let (sql, binds) = calls_statement(query);
+    let found = query_with(sql, &binds).fetch_all(&store.pool).await?;
+    let mut calls: Vec<ToolCallRecord> = found.iter().map(rows::tool_call).collect::<Res<_>>()?;
+    // RD2. Calls asked for by id are read by the unique key, unsorted (a call's arguments can
+    // be large; MySQL would sort the rows themselves), and put in order here.
+    if query.ids.is_some() {
+        calls.sort_by_key(|call| (call.message_seq, call.ordinal));
+    }
+    Ok(calls)
+}
+
+/// The statement of a tool call read and its parameters (F10 of the performance review): the
+/// calls of a thread in `(message_seq, ordinal)` order by the primary key; calls asked for by
+/// id by `uq_tool_calls_key`, one row each, in no order.
+fn calls_statement(query: &ToolCallQuery) -> (String, Vec<Bind>) {
+    let index = if query.ids.is_some() {
+        "uq_tool_calls_key"
+    } else {
+        "PRIMARY"
+    };
     let mut sql = format!(
-        "SELECT {CALL_COLUMNS} FROM st_tool_calls c FORCE INDEX (PRIMARY) JOIN st_threads t ON t.id = c.thread_id \
-         WHERE t.thread_key = ?"
+        "SELECT {CALL_COLUMNS} FROM st_tool_calls c FORCE INDEX ({index}) \
+         JOIN st_threads t ON t.id = c.thread_id WHERE t.thread_key = ?"
     );
     let mut binds = vec![Bind::Text(query.thread_id.to_string())];
     if let Some(ids) = &query.ids {
         let _ = write!(sql, " AND c.tool_call_key IN ({})", marks(ids.len()));
-        binds.extend(ids.iter().map(|id| Bind::Text(id.to_string())));
+        binds.extend(padded(
+            ids.iter().map(|id| Bind::Text(id.to_string())).collect(),
+        ));
     }
     if let Some(run) = &query.run {
         sql.push_str(" AND c.run_id = (SELECT cr.id FROM st_runs cr WHERE cr.thread_id = c.thread_id AND cr.run_key = ?)");
@@ -359,19 +454,21 @@ pub(super) async fn tool_calls(
     }
     if !query.statuses.is_empty() {
         let _ = write!(sql, " AND c.status IN ({})", marks(query.statuses.len()));
-        binds.extend(
+        binds.extend(padded(
             query
                 .statuses
                 .iter()
-                .map(|status| Bind::Text(status.as_str().to_owned())),
-        );
+                .map(|status| Bind::Text(status.as_str().to_owned()))
+                .collect(),
+        ));
     }
     if query.without_result {
         sql.push_str(" AND c.result_seq IS NULL");
     }
-    sql.push_str(" ORDER BY c.message_seq, c.ordinal");
-    let found = query_with(sql, &binds).fetch_all(&store.pool).await?;
-    found.iter().map(rows::tool_call).collect()
+    if query.ids.is_none() {
+        sql.push_str(" ORDER BY c.message_seq, c.ordinal");
+    }
+    (sql, binds)
 }
 
 /// RD3: in the order they were made.
@@ -390,7 +487,9 @@ pub(super) async fn questions(
     let mut binds = vec![Bind::Text(query.thread_id.to_string())];
     if let Some(ids) = &query.ids {
         let _ = write!(sql, " AND q.question_key IN ({})", marks(ids.len()));
-        binds.extend(ids.iter().map(|id| Bind::Text(id.to_string())));
+        binds.extend(padded(
+            ids.iter().map(|id| Bind::Text(id.to_string())).collect(),
+        ));
     }
     if let Some(status) = query.status {
         sql.push_str(" AND q.status = ?");
@@ -497,7 +596,12 @@ pub(super) async fn run_summaries(
     }
     if let Some(threads) = &query.threads {
         let _ = write!(sql, " AND t.thread_key IN ({})", marks(threads.len()));
-        binds.extend(threads.iter().map(|id| Bind::Text(id.to_string())));
+        binds.extend(padded(
+            threads
+                .iter()
+                .map(|id| Bind::Text(id.to_string()))
+                .collect(),
+        ));
     }
     sql.push_str(" ORDER BY r.finished_at DESC, r.id DESC");
     if let Some(limit) = query.limit {
@@ -518,7 +622,7 @@ pub(super) async fn run_summaries(
          WHERE r.id IN ({})",
         marks(ids.len())
     );
-    let binds: Vec<Bind> = ids.iter().map(|id| Bind::Number(*id)).collect();
+    let binds: Vec<Bind> = padded(ids.iter().map(|id| Bind::Number(*id)).collect());
     let mut by_id = HashMap::new();
     for row in &query_with(sql, &binds).fetch_all(&store.pool).await? {
         let found = rows::run_row(row)?;
@@ -528,4 +632,116 @@ pub(super) async fn run_summaries(
         .iter()
         .filter_map(|id| by_id.remove(id).and_then(|run| run.summary))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{calls_statement, messages_statement, query_with};
+    use crate::testing::TestDatabase;
+    use sqlx::{Executor, Row};
+    use stonetread_core::{MessageQuery, ToolCallQuery};
+
+    /// F4: a run's messages are read by `ix_messages_run`, in its order (no sort), whatever the
+    /// thread's length; a thread's by the primary key.
+    #[tokio::test]
+    async fn a_runs_messages_are_read_by_the_run_index() {
+        let Some(database) = TestDatabase::create("st_unit").await else {
+            return;
+        };
+        let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
+        pool.execute(
+            "SET SESSION cte_max_recursion_depth = 5000; \
+             INSERT INTO st_threads (thread_key, created_at) VALUES ('t-1', UTC_TIMESTAMP(6)); \
+             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             created_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+             SELECT 1, CONCAT('r-', i), 'a', 'user:kim', 'succeeded', '{}', UTC_TIMESTAMP(6) FROM n; \
+             INSERT INTO st_messages (thread_id, seq, message_key, run_id, role, body, created_at) \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
+             SELECT 1, i, CONCAT('m-', i), 1 + (i % 100), 'assistant', '{}', UTC_TIMESTAMP(6) FROM n; \
+             ANALYZE TABLE st_threads, st_runs, st_messages",
+        )
+        .await
+        .unwrap();
+        let explain = async |query: MessageQuery| {
+            let (sql, binds) = messages_statement(1, &query);
+            let plans = query_with(format!("EXPLAIN FORMAT=TRADITIONAL {sql}"), &binds)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            let main = plans
+                .iter()
+                .find(|plan| plan.try_get::<String, _>("table").ok().as_deref() == Some("m"))
+                .unwrap();
+            (
+                main.try_get::<Option<String>, _>("key").unwrap(),
+                main.try_get::<Option<String>, _>("Extra")
+                    .unwrap()
+                    .unwrap_or_default(),
+            )
+        };
+        let (key, extra) = explain(MessageQuery::new("t-1").run("r-7")).await;
+        assert_eq!(key.as_deref(), Some("ix_messages_run"), "{extra}");
+        assert!(!extra.contains("filesort"), "{extra}");
+        let (key, extra) =
+            explain(MessageQuery::new("t-1").run("r-7").after_seq(10).limit(5)).await;
+        assert_eq!(key.as_deref(), Some("ix_messages_run"), "{extra}");
+        assert!(!extra.contains("filesort"), "{extra}");
+        let (key, extra) = explain(MessageQuery::new("t-1")).await;
+        assert_eq!(key.as_deref(), Some("PRIMARY"), "{extra}");
+        assert!(!extra.contains("filesort"), "{extra}");
+        pool.close().await;
+    }
+
+    /// F10: tool calls asked for by id are read by `uq_tool_calls_key`, one row each, and not
+    /// sorted; a thread's calls by the primary key, in its order.
+    #[tokio::test]
+    async fn calls_by_id_are_read_by_the_unique_key() {
+        let Some(database) = TestDatabase::create("st_unit").await else {
+            return;
+        };
+        let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
+        pool.execute(
+            "SET SESSION cte_max_recursion_depth = 5000; \
+             INSERT INTO st_threads (thread_key, created_at) VALUES ('t-1', UTC_TIMESTAMP(6)); \
+             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             created_at) VALUES (1, 'r-1', 'a', 'user:kim', 'succeeded', '{}', UTC_TIMESTAMP(6)); \
+             INSERT INTO st_messages (thread_id, seq, message_key, run_id, role, body, created_at) \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600) \
+             SELECT 1, i, CONCAT('m-', i), 1, 'assistant', '{}', UTC_TIMESTAMP(6) FROM n; \
+             INSERT INTO st_tool_calls (thread_id, message_seq, ordinal, tool_call_key, run_id, \
+             name, arguments) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+             WHERE i < 600) SELECT 1, i, 0, CONCAT('call-', i), 1, 'files_read', '{}' FROM n; \
+             ANALYZE TABLE st_threads, st_runs, st_messages, st_tool_calls",
+        )
+        .await
+        .unwrap();
+        let explain = async |query: ToolCallQuery| {
+            let (sql, binds) = calls_statement(&query);
+            let plan = query_with(format!("EXPLAIN FORMAT=TRADITIONAL {sql}"), &binds)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|plan| plan.try_get::<String, _>("table").ok().as_deref() == Some("c"))
+                .unwrap();
+            (
+                plan.try_get::<Option<String>, _>("key").unwrap(),
+                plan.try_get::<Option<u64>, _>("rows")
+                    .unwrap()
+                    .unwrap_or(u64::MAX),
+                plan.try_get::<Option<String>, _>("Extra")
+                    .unwrap()
+                    .unwrap_or_default(),
+            )
+        };
+        let (key, rows, extra) =
+            explain(ToolCallQuery::new("t-1").ids(["call-7", "call-300"])).await;
+        assert_eq!(key.as_deref(), Some("uq_tool_calls_key"), "{extra}");
+        assert!(rows <= 4, "{rows} rows: {extra}");
+        assert!(!extra.contains("filesort"), "{extra}");
+        let (key, _, extra) = explain(ToolCallQuery::new("t-1")).await;
+        assert_eq!(key.as_deref(), Some("PRIMARY"), "{extra}");
+        assert!(!extra.contains("filesort"), "{extra}");
+        pool.close().await;
+    }
 }

@@ -69,7 +69,9 @@ async fn checked(
             judge(found, fence, finishing).unwrap_or(Miss::OutOfStep)
         ));
     }
-    let Some(found) = tx.run(&run.run_id).await? else {
+    // F7: the fenced writes read the run's ids, keys, agent, requester, attempt, status and
+    // sequence marks, never its request or snapshot.
+    let Some(found) = tx.run_lean(&run.run_id).await? else {
         let _ = tx.finish(Ok(())).await;
         return Ok(Err(Miss::Lost));
     };
@@ -116,14 +118,21 @@ pub(super) async fn prepare_run(
     };
     let result: Res<_> = async {
         // P1: hidden messages are not shown and are read by this run's agent only.
-        let mut hidden_stored = Vec::new();
-        for mut message in preparation.hidden_messages {
-            message.visible = false;
-            message.for_agent = Some(record.run.agent.clone());
-            if let Some(stored) = tx.store_message(message, Some(&record)).await? {
-                hidden_stored.push(stored.message.id);
-            }
-        }
+        let hidden = preparation
+            .hidden_messages
+            .into_iter()
+            .map(|mut message| {
+                message.visible = false;
+                message.for_agent = Some(record.run.agent.clone());
+                message
+            })
+            .collect();
+        let hidden_stored: Vec<_> = tx
+            .store_messages(hidden, Some(&record))
+            .await?
+            .into_iter()
+            .map(|stored| stored.message.id)
+            .collect();
         let answers = unread_answers(&mut tx, &record).await?;
         mark_read(&mut tx, &answers, &record).await?;
         let input_through_seq = tx.thread.last_message_seq;
@@ -294,18 +303,12 @@ pub(super) async fn write_step(
                 .into());
             }
         }
-        let mut message_seqs = Vec::new();
-        for message in step.messages {
-            let existing = tx.message_seq(&message).await?;
-            match existing {
-                Some(seq) => message_seqs.push(seq),
-                None => {
-                    if let Some(stored) = tx.store_message(message, Some(&record)).await? {
-                        message_seqs.push(stored.seq);
-                    }
-                }
-            }
-        }
+        let message_seqs: Vec<u64> = tx
+            .keep_messages(step.messages, Some(&record))
+            .await?
+            .iter()
+            .map(super::tx::Kept::seq)
+            .collect();
         if let Some(assistant) = assistant
             && !step.tool_calls.is_empty()
         {
@@ -405,8 +408,8 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart) -> Res<ToolCallStarted> {
     }
     let mut sql = String::from(
         "UPDATE st_tool_calls SET status = 'running', allowed_by = ?, grant_id = ?, \
-         started_at = ?, retries = IF(?, 1, retries), account = COALESCE(account, ?) \
-         WHERE thread_id = ? AND tool_call_key = ? AND status = ?",
+         started_at = ?, retries = IF(?, 1, retries), error = IF(?, NULL, error), \
+         account = COALESCE(account, ?) WHERE thread_id = ? AND tool_call_key = ? AND status = ?",
     );
     let by_grant = start.allowed_by == AllowedBy::Grant;
     if by_grant {
@@ -416,6 +419,8 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart) -> Res<ToolCallStarted> {
         .bind(start.allowed_by.as_str())
         .bind(start.grant_id.map(|grant| grant.0))
         .bind(tx.now)
+        .bind(start.retry)
+        // S4: a retry starts with no error: this attempt gives its own.
         .bind(start.retry)
         .bind(start.account)
         .bind(tx.thread.id)
@@ -881,6 +886,7 @@ async fn add_questions(
         let mut update = sqlx::query(AssertSqlSafe(sql))
             .bind(later(tx.now, client_tool_timeout))
             .bind(tx.thread.id);
+        let new_client_tools = super::tx::padded(new_client_tools);
         for key in &new_client_tools {
             update = update.bind(key.as_str());
         }
@@ -1111,8 +1117,11 @@ async fn flush_on(
         Ok(rows) => rows,
         Err(error) => {
             // After a lock wait timeout the transaction is still open; after a deadlock InnoDB
-            // rolled it back already. Either way nothing of it stays.
-            let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+            // rolled it back already. Either way nothing of it stays: a connection whose
+            // rollback fails is closed, not given back with the script's transaction open.
+            if sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.is_err() {
+                conn.close_on_drop();
+            }
             return Err(error);
         }
     };

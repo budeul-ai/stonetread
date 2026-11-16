@@ -347,6 +347,8 @@ fn start_call(
     call.started_at = Some(now);
     if start.retry {
         call.retries = 1;
+        // S4: a retry starts with no error: this attempt gives its own.
+        call.error = None;
     }
     if call.account.is_none() {
         call.account = start.account;

@@ -412,6 +412,48 @@ pub async fn a4_remembering_what_was_not_offered_is_refused(h: &Harness) {
     none(&h.store.grants(&GrantQuery::new()).await.unwrap());
 }
 
+/// A4: an answer other than an `Approve` to an approval that offers a key cannot remember: a
+/// rejection of an approval that offers one, and an approval of a retry question, are
+/// `REMEMBER_NOT_OFFERED`, and nothing is stored.
+pub async fn a4_remembering_on_anything_but_an_approving_answer_is_refused(h: &Harness) {
+    ended_on_remembering(h, false).await;
+    let rejecting = Answer::reject("call-1").remember(Remember::Thread);
+    let refused = h
+        .store
+        .record_input(answering("t-1", KIM, vec![rejecting]), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RememberNotOffered);
+    assert_eq!(
+        question_of(h, "t-1", "call-1").await.status,
+        QuestionStatus::Pending
+    );
+    assert_eq!(
+        call_of(h, "t-1", "call-1").await.status,
+        ToolCallStatus::AwaitingApproval
+    );
+
+    let mut writer = running(h, "t-2", "r-1", AGENT, Some(KIM)).await;
+    writer.call(&*h.store, "a-1", &["call-1"]).await;
+    let mut asked = retry("call-1");
+    asked.body.remember = approval_remembering("call-1", "mail.send", false)
+        .body
+        .remember;
+    writer.finish(&*h.store, ending_on(vec![asked])).await;
+    let approving_a_retry = Answer::approve("call-1:retry").remember(Remember::Thread);
+    let refused = h
+        .store
+        .record_input(answering("t-2", KIM, vec![approving_a_retry]), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RememberNotOffered);
+    assert_eq!(
+        question_of(h, "t-2", "call-1:retry").await.status,
+        QuestionStatus::Pending
+    );
+    none(&h.store.grants(&GrantQuery::new()).await.unwrap());
+}
+
 /// A run that made call-1 on the account team@example.com and ended on its approval, which
 /// offers to remember `mail.send`.
 async fn ended_on_remembering(h: &Harness, any_requester: bool) {
@@ -1140,7 +1182,7 @@ pub async fn c3_else_a_new_run_and_never_one_of_another_requester(h: &Harness) {
 }
 
 /// X1: cancelling the run that carries a stopped step on stops the step: the approved call is
-/// cancelled, it never starts, and the sweep owes nothing (C4).
+/// cancelled, and it never starts.
 pub async fn x1_cancelling_the_carrier_stops_the_step_it_carries_on(h: &Harness) {
     ended_on(h, "t-1", "r-1", Some(KIM), "call-1", approval("call-1")).await;
     let outcome = approve(h, "call-1").await;
@@ -1160,7 +1202,6 @@ pub async fn x1_cancelling_the_carrier_stops_the_step_it_carries_on(h: &Harness)
         call_of(h, "t-1", "call-1").await.status,
         ToolCallStatus::Cancelled
     );
-    none(&h.store.queue_continuations(10).await.unwrap());
     let mut next = running(h, "t-1", "r-2", AGENT, Some(KIM)).await;
     assert_eq!(
         next.start_calls(&*h.store, vec![by_approval("call-1")])
@@ -1192,11 +1233,10 @@ pub async fn x1_cancelling_the_asking_run_stops_its_carrier(h: &Harness) {
         call_of(h, "t-1", "call-1").await.status,
         ToolCallStatus::Cancelled
     );
-    none(&h.store.queue_continuations(10).await.unwrap());
 }
 
-/// C4: after `cancel(Thread)`, a rejected call left without a result is owed nothing.
-pub async fn c4_a_stopped_thread_is_owed_nothing(h: &Harness) {
+/// X1: `cancel(Thread)` leaves a rejected call without a result as it is: rejected.
+pub async fn x1_a_stopped_thread_leaves_a_rejected_call_rejected(h: &Harness) {
     ended_on(h, "t-1", "r-1", Some(KIM), "call-1", approval("call-1")).await;
     h.store
         .record_input(
@@ -1215,34 +1255,6 @@ pub async fn c4_a_stopped_thread_is_owed_nothing(h: &Harness) {
         .unwrap();
 
     assert_eq!(call_of(h, "t-1", "call-1").await.status, Rejected);
-    none(&h.store.queue_continuations(10).await.unwrap());
-}
-
-/// C4: a run that read nothing because it was cancelled is not replaced (no run after a stop).
-pub async fn c4_a_cancelled_reader_is_not_replaced(h: &Harness) {
-    posted_and_finished(h, "t-1", "r-1", Some(KIM), "call-1").await;
-    let outcome = answer_posted(h).await;
-    h.store
-        .cancel(
-            CancelTarget::Run(outcome.continued[0].run_ref()),
-            CLIENT_TOOL_TIMEOUT,
-            &quiet,
-        )
-        .await
-        .unwrap();
-
-    none(&h.store.queue_continuations(10).await.unwrap());
-}
-
-/// C4: a step whose carrier ended without writing its results is not given another carrier.
-pub async fn c4_a_carrier_that_ended_is_not_replaced(h: &Harness) {
-    ended_on(h, "t-1", "r-1", Some(KIM), "call-1", approval("call-1")).await;
-    let carrier = approve(h, "call-1").await.continued[0].run_id.clone();
-    let mut writer = start(h, "t-1", carrier.as_str()).await;
-    writer.finish(&*h.store, finish(RunStatus::Failed)).await;
-
-    assert_eq!(call_of(h, "t-1", "call-1").await.status, Approved);
-    none(&h.store.queue_continuations(10).await.unwrap());
 }
 
 /// C1: the agent's queued run that only reads an answer (its `continues` has no owed step) is
@@ -1271,8 +1283,7 @@ pub async fn p1_a_reader_picked_as_a_carrier_still_reads_its_answer(h: &Harness)
     );
 }
 
-/// X1, C4: stopping that run stops the step it picked up: an approved call is cancelled, a
-/// rejected one is owed nothing, and the sweep makes no run.
+/// X1: stopping that run stops the step it picked up: an approved call is cancelled.
 pub async fn x1_stopping_a_reader_that_carries_a_step_stops_the_step(h: &Harness) {
     let picked = picked_up_by_a_reader(h, Answer::approve("call-2")).await;
     h.store
@@ -1288,11 +1299,11 @@ pub async fn x1_stopping_a_reader_that_carries_a_step_stops_the_step(h: &Harness
         call_of(h, "t-1", "call-2").await.status,
         ToolCallStatus::Cancelled
     );
-    none(&h.store.queue_continuations(10).await.unwrap());
 }
 
-/// C4: a rejected call whose carrier (a reader it picked up) was stopped is owed nothing.
-pub async fn c4_a_rejected_step_whose_carrier_was_stopped_is_owed_nothing(h: &Harness) {
+/// X1: stopping the carrier of a rejected call (a reader it picked up) leaves the call
+/// rejected.
+pub async fn x1_stopping_the_carrier_of_a_rejected_call_leaves_it_rejected(h: &Harness) {
     let picked = picked_up_by_a_reader(h, Answer::reject("call-2")).await;
     h.store
         .cancel(
@@ -1304,12 +1315,11 @@ pub async fn c4_a_rejected_step_whose_carrier_was_stopped_is_owed_nothing(h: &Ha
         .unwrap();
 
     assert_eq!(call_of(h, "t-1", "call-2").await.status, Rejected);
-    none(&h.store.queue_continuations(10).await.unwrap());
 }
 
-/// C1, X2, C4: an expired approval picks the queued reader as its carrier too; after that run
-/// is stopped the expired step is owed nothing.
-pub async fn c4_an_expired_step_whose_carrier_was_stopped_is_owed_nothing(h: &Harness) {
+/// C1, X2, X1: an expired approval picks the queued reader as its carrier too; stopping that
+/// run leaves the call expired.
+pub async fn x2_an_expired_approval_is_carried_by_the_queued_reader(h: &Harness) {
     posted_and_finished(h, "t-1", "r-1", Some(KIM), "call-1").await;
     let minute = Duration::from_secs(60);
     let expiring = stonetread_core::NewQuestion {
@@ -1346,53 +1356,6 @@ pub async fn c4_an_expired_step_whose_carrier_was_stopped_is_owed_nothing(h: &Ha
         call_of(h, "t-1", "call-2").await.status,
         ToolCallStatus::Expired
     );
-    none(&h.store.queue_continuations(10).await.unwrap());
-}
-
-/// C4: nothing is owed while the agent still waits for an answer, while a run carries the
-/// step on, or for an expired client tool call (storage.md 만료).
-pub async fn c4_nothing_is_owed_while_the_agent_waits_or_a_run_carries_on(h: &Harness) {
-    ended_on_two(h, approval("call-1"), approval("call-2")).await;
-    let outcome = approve(h, "call-1").await;
-    h.store
-        .cancel(
-            CancelTarget::Run(outcome.continued[0].run_ref()),
-            CLIENT_TOOL_TIMEOUT,
-            &quiet,
-        )
-        .await
-        .unwrap();
-    let mut writer = running(h, "t-2", "r-1", AGENT, Some(KIM)).await;
-    writer.call(&*h.store, "a-1", &["call-1"]).await;
-    writer
-        .finish(&*h.store, ending_on(vec![approval("call-1")]))
-        .await;
-    let answered = h
-        .store
-        .record_input(
-            answering("t-2", KIM, vec![Answer::approve("call-1")]),
-            &quiet,
-        )
-        .await
-        .unwrap();
-    // The carrying run is running: it carries the step on, so nothing more is owed.
-    start(h, "t-2", answered.continued[0].run_id.as_str()).await;
-    ended_on(h, "t-3", "r-1", Some(KIM), "call-1", client_tool("call-1")).await;
-    h.advance(CLIENT_TOOL_TIMEOUT + Duration::from_secs(1));
-    let expired = h
-        .store
-        .expire_question(
-            &thread("t-3"),
-            &"call-1".into(),
-            CLIENT_TOOL_TIMEOUT,
-            &quiet,
-        )
-        .await
-        .unwrap();
-    assert!(expired.is_some());
-
-    none(&h.store.queue_continuations(10).await.unwrap());
-    assert_eq!(super::build::runs(h, "t-3").await.len(), 1);
 }
 
 /// A4: an offer whose key is empty offers nothing.

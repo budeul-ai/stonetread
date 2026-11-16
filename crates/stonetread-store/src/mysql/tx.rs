@@ -7,6 +7,7 @@
 //! read until it commits (storage.md "순번은 트랜잭션 안에서 DB가 준다", review.md 4 item 1), and
 //! no two transactions wait for each other's locks in a cycle: thread row, then run rows.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use stonetread_core::{
     ThreadMoment, ThreadNews, ToolCallUpdate,
 };
 
-use super::rows::{self, QUESTION_COLUMNS, RUN_COLUMNS, RunRow};
+use super::rows::{self, LEAN_RUN_COLUMNS, QUESTION_COLUMNS, RUN_COLUMNS, RunRow};
 use super::{Failure, MysqlStore, Res};
 
 /// `d` in microseconds, for `INTERVAL ? MICROSECOND`.
@@ -44,17 +45,70 @@ pub(super) fn earlier(now: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
-/// `?, ?, ?` for `n` values.
-pub(super) fn marks(n: usize) -> String {
-    let mut out = String::new();
-    for i in 0..n {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push('?');
-    }
-    out
+/// The length a list of `n` values is sent as: the next power of two (none stays none), so a
+/// list makes a few statement texts and not one per length (F5 of the performance review: the
+/// server keeps a prepared statement per text and connection).
+pub(super) fn padded_len(n: usize) -> usize {
+    if n == 0 { 0 } else { n.next_power_of_two() }
 }
+
+/// `?, ?, ?` for a list of `n` values, padded ([`padded_len`]); bind [`padded`] values to it.
+pub(super) fn marks(n: usize) -> String {
+    vec!["?"; padded_len(n)].join(", ")
+}
+
+/// A list's values padded to [`padded_len`] by repeating the last: in an `IN` list the same
+/// value twice matches what it matches once.
+pub(super) fn padded<T: Clone>(mut values: Vec<T>) -> Vec<T> {
+    if let Some(last) = values.last().cloned() {
+        values.resize(padded_len(values.len()), last);
+    }
+    values
+}
+
+/// The thread's questions that match `condition` (on `q`), in the order they were made, by
+/// `ix_questions_thread` (a body can be large: no sort).
+fn questions_where(condition: &str) -> String {
+    format!(
+        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_thread) \
+         JOIN st_threads t ON t.id = q.thread_id WHERE q.thread_id = ? AND ({condition}) \
+         ORDER BY q.id"
+    )
+}
+
+/// X1: the calls a stop cancels, those that wait (awaiting approval or the client, or
+/// approved), of the run (`c.run_id = ?`) or named by its closed blocking questions
+/// (`their` keys): the thread's row id, the run's row id, the keys. It reads by
+/// `ix_tool_calls_status` (`status`, `thread_id`): the few waiting calls of the thread.
+fn waiting_calls(their: usize) -> String {
+    let mut condition = String::from("c.run_id = ?");
+    if their > 0 {
+        let _ = write!(condition, " OR c.tool_call_key IN ({})", marks(their));
+    }
+    format!(
+        "SELECT c.tool_call_key FROM st_tool_calls c WHERE c.thread_id = ? AND c.status IN \
+         ('awaiting_approval', 'awaiting_client', 'approved') AND ({condition}) \
+         ORDER BY c.message_seq, c.ordinal"
+    )
+}
+
+/// One question by its key (`uq_questions_key`): the thread's row id, the key.
+fn question_by_key() -> String {
+    format!(
+        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (uq_questions_key) \
+         JOIN st_threads t ON t.id = q.thread_id WHERE q.thread_id = ? AND q.question_key = ?"
+    )
+}
+
+/// The thread's open interrupts, counted by `ix_questions_pending` (F10).
+const INTERRUPT_COUNT: &str = "SELECT COUNT(*) FROM st_questions FORCE INDEX (ix_questions_pending) \
+     WHERE thread_id = ? AND status = 'pending' AND blocking = 1 \
+     AND kind IN ('approval', 'input', 'retry')";
+
+/// Whether the agent waits on a pending blocking question in the thread, by
+/// `ix_questions_pending` (F10).
+const AGENT_WAITS: &str = "SELECT EXISTS (SELECT 1 FROM st_questions FORCE INDEX (ix_questions_pending) \
+     WHERE thread_id = ? AND status = 'pending' AND agent_key = ? AND blocking = 1)";
 
 /// The thread row as a transaction holds it.
 pub(super) struct ThreadRow {
@@ -227,6 +281,21 @@ impl Tx {
     // ---- runs ----
 
     /// A run of this thread by its key, its row held.
+    /// The run's row as the write check needs it ([`LEAN_RUN_COLUMNS`]: no request, snapshot,
+    /// summary or totals).
+    pub(super) async fn run_lean(&mut self, run_id: &RunId) -> Res<Option<RunRow>> {
+        let sql = format!(
+            "SELECT {LEAN_RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
+             WHERE r.thread_id = ? AND r.run_key = ?"
+        );
+        let found = sqlx::query(AssertSqlSafe(sql))
+            .bind(self.thread.id)
+            .bind(run_id.as_str())
+            .fetch_optional(&mut *self.conn)
+            .await?;
+        found.as_ref().map(rows::run_row).transpose()
+    }
+
     pub(super) async fn run(&mut self, run_id: &RunId) -> Res<Option<RunRow>> {
         let sql = format!(
             "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
@@ -264,6 +333,29 @@ impl Tx {
             query = query.bind(*bind);
         }
         let found = query.fetch_all(&mut *self.conn).await?;
+        found.iter().map(rows::run_row).collect()
+    }
+
+    /// X1 for `cancel(Thread)`: the thread's runs a stop can change, in the order they were
+    /// made: running or queued, or with a pending question, or with a call that waits
+    /// (awaiting approval or the client, or approved). [`cancel_run`](Self::cancel_run) writes
+    /// nothing for any other run, and stopping one run never makes another stoppable, so this
+    /// is the same stop as over every run (F8 of the performance review), as lean rows
+    /// (`cancel_run` reads the id, the key and the status).
+    pub(super) async fn stoppable_runs(&mut self) -> Res<Vec<RunRow>> {
+        let sql = format!(
+            "SELECT {LEAN_RUN_COLUMNS} FROM st_runs r FORCE INDEX (ix_runs_thread) \
+             JOIN st_threads t ON t.id = r.thread_id WHERE r.thread_id = ? AND ( \
+             r.status IN ('running', 'queued') \
+             OR EXISTS (SELECT 1 FROM st_questions q WHERE q.run_id = r.id AND q.status = 'pending') \
+             OR EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.run_id = r.id \
+               AND c.status IN ('awaiting_approval', 'awaiting_client', 'approved'))) \
+             ORDER BY r.id"
+        );
+        let found = sqlx::query(AssertSqlSafe(sql))
+            .bind(self.thread.id)
+            .fetch_all(&mut *self.conn)
+            .await?;
         found.iter().map(rows::run_row).collect()
     }
 
@@ -314,61 +406,126 @@ impl Tx {
         messages: Vec<Message>,
         run: Option<&RunRow>,
     ) -> Res<Vec<StoredMessage>> {
-        let mut stored = Vec::new();
-        for message in messages {
-            if let Some(kept) = self.store_message(message, run).await? {
-                stored.push(kept);
-            }
-        }
-        Ok(stored)
+        Ok(self
+            .keep_messages(messages, run)
+            .await?
+            .into_iter()
+            .filter_map(Kept::stored)
+            .collect())
     }
 
     /// One message, unless its key is already in the thread.
     pub(super) async fn store_message(
         &mut self,
-        mut message: Message,
+        message: Message,
         run: Option<&RunRow>,
     ) -> Res<Option<StoredMessage>> {
-        if self.message_seq(&message).await?.is_some() {
-            return Ok(None);
+        Ok(self
+            .keep_messages(vec![message], run)
+            .await?
+            .pop()
+            .and_then(Kept::stored))
+    }
+
+    /// K3, K4 for a batch: each message is stored with the next sequence number unless its key
+    /// (with `for_agent`) is already in the thread, or earlier in the batch. One lookup for
+    /// all the keys, one insert per [`MESSAGE_BUDGET`] of the new ones and one counter update,
+    /// whatever the batch's length: the statements' texts do not depend on it (each list is
+    /// one JSON parameter).
+    pub(super) async fn keep_messages(
+        &mut self,
+        messages: Vec<Message>,
+        run: Option<&RunRow>,
+    ) -> Res<Vec<Kept>> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
         }
-        message.tool_calls.clear();
-        let seq = self.thread.last_message_seq + 1;
-        let for_agent = message
-            .for_agent
-            .as_ref()
-            .map_or("", |agent| agent.as_str())
-            .to_owned();
-        sqlx::query(
-            "INSERT INTO st_messages (thread_id, seq, message_key, run_id, role, author, \
-             in_context, visible, for_agent_key, body, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        let key = |message: &Message| {
+            let agent = message
+                .for_agent
+                .as_ref()
+                .map_or("", |agent| agent.as_str());
+            (agent.to_owned(), message.id.as_str().to_owned())
+        };
+        let keys: Vec<(String, String)> = messages.iter().map(key).collect();
+        let found: Vec<(String, String, u64)> = sqlx::query_as(
+            "SELECT STRAIGHT_JOIN m.for_agent_key, m.message_key, m.seq \
+             FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
+               agent VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[0]' ERROR ON ERROR, \
+               mkey VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[1]' ERROR ON ERROR \
+             )) AS k \
+             JOIN st_messages m FORCE INDEX (uq_messages_key) \
+               ON m.thread_id = ? AND m.for_agent_key = k.agent AND m.message_key = k.mkey",
         )
+        .bind(Json(&keys))
         .bind(self.thread.id)
-        .bind(seq)
-        .bind(message.id.as_str())
-        .bind(run.map(|run| run.id))
-        .bind(message.role.as_str())
-        .bind(message.author.as_ref().map(|author| author.id().to_owned()))
-        .bind(message.in_context)
-        .bind(message.visible)
-        .bind(for_agent)
-        .bind(Json(&message))
-        .bind(self.now)
-        .execute(&mut *self.conn)
+        .fetch_all(&mut *self.conn)
         .await?;
+        let mut had: HashMap<(String, String), u64> = found
+            .into_iter()
+            .map(|(agent, key, seq)| ((agent, key), seq))
+            .collect();
+        let mut kept = Vec::with_capacity(messages.len());
+        let mut rows = Vec::new();
+        let mut seq = self.thread.last_message_seq;
+        for (mut message, key) in messages.into_iter().zip(keys) {
+            if let Some(seq) = had.get(&key) {
+                kept.push(Kept::Had(*seq));
+                continue;
+            }
+            seq += 1;
+            had.insert(key, seq);
+            message.tool_calls.clear();
+            rows.push(serde_json::json!({
+                "seq": seq,
+                "key": message.id.as_str(),
+                "role": message.role.as_str(),
+                "author": message.author.as_ref().map(stonetread_core::Author::id),
+                "in_context": message.in_context,
+                "visible": message.visible,
+                "agent": message.for_agent.as_ref().map_or("", |agent| agent.as_str()),
+                "body": &message,
+            }));
+            kept.push(Kept::Stored(Box::new(StoredMessage {
+                seq,
+                run_id: run.map(|run| run.run.run_id.clone()),
+                created_at: self.now,
+                message,
+            })));
+        }
+        if rows.is_empty() {
+            return Ok(kept);
+        }
+        for chunk in budgeted(rows) {
+            sqlx::query(
+                "INSERT INTO st_messages (thread_id, seq, message_key, run_id, role, author, \
+                 in_context, visible, for_agent_key, body, created_at) \
+                 SELECT ?, j.seq, j.mkey, ?, j.role, j.author, j.in_context, j.visible, j.agent, \
+                 j.body, ? FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
+                   seq BIGINT UNSIGNED PATH '$.seq' ERROR ON ERROR, \
+                   mkey VARCHAR(128) CHARACTER SET ascii PATH '$.key' ERROR ON ERROR, \
+                   role VARCHAR(16) CHARACTER SET ascii PATH '$.role' ERROR ON ERROR, \
+                   author VARCHAR(128) CHARACTER SET ascii PATH '$.author' ERROR ON ERROR, \
+                   in_context BOOLEAN PATH '$.in_context' ERROR ON ERROR, \
+                   visible BOOLEAN PATH '$.visible' ERROR ON ERROR, \
+                   agent VARCHAR(128) CHARACTER SET ascii PATH '$.agent' ERROR ON ERROR, \
+                   body JSON PATH '$.body' ERROR ON ERROR \
+                 )) AS j",
+            )
+            .bind(self.thread.id)
+            .bind(run.map(|run| run.id))
+            .bind(self.now)
+            .bind(Json(&chunk))
+            .execute(&mut *self.conn)
+            .await?;
+        }
         sqlx::query("UPDATE st_threads SET last_message_seq = ? WHERE id = ?")
             .bind(seq)
             .bind(self.thread.id)
             .execute(&mut *self.conn)
             .await?;
         self.thread.last_message_seq = seq;
-        Ok(Some(StoredMessage {
-            seq,
-            run_id: run.map(|run| run.run.run_id.clone()),
-            created_at: self.now,
-            message,
-        }))
+        Ok(kept)
     }
 
     /// The sequence number of the message with this message's key (`uq_messages_key`).
@@ -399,28 +556,36 @@ impl Tx {
             return Ok(None);
         }
         let first_seq = self.thread.last_event_seq + 1;
-        let mut sql = String::from(
-            "INSERT INTO st_events (thread_id, seq, run_id, event_type, payload, created_at) VALUES ",
-        );
-        for i in 0..drafts.len() {
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str("(?, ?, ?, ?, ?, ?)");
-        }
-        let mut query = sqlx::query(AssertSqlSafe(sql));
         let mut seq = first_seq;
+        let mut rows = Vec::with_capacity(drafts.len());
         for draft in &drafts {
-            query = query
-                .bind(self.thread.id)
-                .bind(seq)
-                .bind(run_id)
-                .bind(draft.event_type.as_str())
-                .bind(Json(&draft.payload))
-                .bind(self.now);
+            rows.push(serde_json::json!({
+                "seq": seq,
+                "type": draft.event_type,
+                "payload": draft.payload,
+            }));
             seq += 1;
         }
-        query.execute(&mut *self.conn).await?;
+        // One statement text whatever the number of events (F5): the rows are one JSON
+        // parameter. A JSON `null` comes out of `JSON_TABLE` as SQL NULL; it is stored as the
+        // JSON `null` it was.
+        for chunk in budgeted(rows) {
+            sqlx::query(
+                "INSERT INTO st_events (thread_id, seq, run_id, event_type, payload, created_at) \
+                 SELECT ?, j.seq, ?, j.event_type, COALESCE(j.payload, CAST('null' AS JSON)), ? \
+                 FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
+                   seq BIGINT UNSIGNED PATH '$.seq' ERROR ON ERROR, \
+                   event_type VARCHAR(48) CHARACTER SET ascii PATH '$.type' ERROR ON ERROR, \
+                   payload JSON PATH '$.payload' ERROR ON ERROR \
+                 )) AS j",
+            )
+            .bind(self.thread.id)
+            .bind(run_id)
+            .bind(self.now)
+            .bind(Json(&chunk))
+            .execute(&mut *self.conn)
+            .await?;
+        }
         let last_seq = seq - 1;
         sqlx::query(
             "UPDATE st_threads SET last_event_seq = ?, \
@@ -475,11 +640,7 @@ impl Tx {
         condition: &str,
         binds: &[&str],
     ) -> Res<Vec<(u64, QuestionRecord)>> {
-        let sql = format!(
-            "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_thread) JOIN st_threads t ON t.id = q.thread_id \
-             WHERE q.thread_id = ? AND ({condition}) ORDER BY q.id"
-        );
-        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(self.thread.id);
+        let mut query = sqlx::query(AssertSqlSafe(questions_where(condition))).bind(self.thread.id);
         for bind in binds {
             query = query.bind(*bind);
         }
@@ -490,14 +651,20 @@ impl Tx {
             .collect()
     }
 
+    /// The question with this key, by `uq_questions_key` (F10 of the performance review).
     pub(super) async fn question(
         &mut self,
         question_id: &str,
     ) -> Res<Option<(u64, QuestionRecord)>> {
-        Ok(self
-            .questions_where("q.question_key = ?", &[question_id])
-            .await?
-            .pop())
+        let found = sqlx::query(AssertSqlSafe(question_by_key()))
+            .bind(self.thread.id)
+            .bind(question_id)
+            .fetch_optional(&mut *self.conn)
+            .await?;
+        found
+            .as_ref()
+            .map(|row| Ok((row.try_get::<u64, _>("id")?, rows::question(row)?)))
+            .transpose()
     }
 
     /// Pending blocking approvals, inputs and retries: the thread's open interrupts.
@@ -514,26 +681,20 @@ impl Tx {
     }
 
     pub(super) async fn interrupt_count(&mut self) -> Res<u64> {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM st_questions WHERE thread_id = ? AND status = 'pending' \
-             AND blocking = 1 AND kind IN ('approval', 'input', 'retry')",
-        )
-        .bind(self.thread.id)
-        .fetch_one(&mut *self.conn)
-        .await?;
+        let count: i64 = sqlx::query_scalar(INTERRUPT_COUNT)
+            .bind(self.thread.id)
+            .fetch_one(&mut *self.conn)
+            .await?;
         Ok(u64::try_from(count).unwrap_or_default())
     }
 
     /// The agent has a pending blocking question in the thread (O3).
     pub(super) async fn agent_waits(&mut self, agent: &AgentKey) -> Res<bool> {
-        let waits: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM st_questions WHERE thread_id = ? AND status = 'pending' \
-             AND blocking = 1 AND agent_key = ?)",
-        )
-        .bind(self.thread.id)
-        .bind(agent.as_str())
-        .fetch_one(&mut *self.conn)
-        .await?;
+        let waits: bool = sqlx::query_scalar(AGENT_WAITS)
+            .bind(self.thread.id)
+            .bind(agent.as_str())
+            .fetch_one(&mut *self.conn)
+            .await?;
         Ok(waits)
     }
 
@@ -569,18 +730,11 @@ impl Tx {
         let requester = rows::author_column(asking.run.requested_by.as_ref());
         let picked = if let Some(queued) = self.queued_run_of(&asking.run.agent, &requester).await?
         {
-            // C1: the picked run continues the asking run, unless it already continues a run
-            // whose own step is still owed (O3 keeps two such steps of one agent from arising).
-            let keeps = match &queued.run.continues {
-                Some(continued) => super::sweeps::has_owed_step(self, continued).await?,
-                None => false,
-            };
-            // storage.md "다른 run 뒤에 시작하는 run": the carrying run waits for nothing (O5).
+            // C1: the picked run continues the asking run; the carrying run waits for nothing
+            // (storage.md "다른 run 뒤에 시작하는 run", O5).
             sqlx::query(
-                "UPDATE st_runs SET continues_run_id = IF(?, continues_run_id, ?), \
-                 starts_after_run_id = NULL WHERE id = ?",
+                "UPDATE st_runs SET continues_run_id = ?, starts_after_run_id = NULL WHERE id = ?",
             )
-            .bind(keeps)
             .bind(asking.id)
             .bind(queued.id)
             .execute(&mut *self.conn)
@@ -722,22 +876,11 @@ impl Tx {
                 their_calls.push(call.to_string());
             }
         }
-        let mut condition = String::from("c.run_id = ?");
-        if !their_calls.is_empty() {
-            let _ = write!(
-                condition,
-                " OR c.tool_call_key IN ({})",
-                marks(their_calls.len())
-            );
-        }
-        let sql = format!(
-            "SELECT c.tool_call_key FROM st_tool_calls c WHERE c.thread_id = ? AND c.status IN \
-             ('awaiting_approval', 'awaiting_client', 'approved') AND ({condition}) \
-             ORDER BY c.message_seq, c.ordinal"
-        );
+        let sql = waiting_calls(their_calls.len());
         let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
             .bind(self.thread.id)
             .bind(run.id);
+        let their_calls = padded(their_calls);
         for call in &their_calls {
             query = query.bind(call.as_str());
         }
@@ -860,8 +1003,210 @@ impl From<Error> for Failure {
     }
 }
 
+/// What became of one message of a batch (K4): stored now, or already in the thread (or earlier
+/// in the batch) under this sequence number.
+pub(super) enum Kept {
+    Stored(Box<StoredMessage>),
+    Had(u64),
+}
+
+impl Kept {
+    pub(super) fn stored(self) -> Option<StoredMessage> {
+        match self {
+            Self::Stored(stored) => Some(*stored),
+            Self::Had(_) => None,
+        }
+    }
+
+    pub(super) fn seq(&self) -> u64 {
+        match self {
+            Self::Stored(stored) => stored.seq,
+            Self::Had(seq) => *seq,
+        }
+    }
+}
+
+/// The most JSON one insert of messages carries: far under the server's 64 MB packet (a
+/// message is at most 16 MiB, so an insert holds at least one).
+const MESSAGE_BUDGET: usize = 16 * 1024 * 1024;
+
+/// Rows cut into inserts of at most [`MESSAGE_BUDGET`] of JSON each; a row larger than the
+/// budget is an insert of its own.
+fn budgeted(rows: Vec<serde_json::Value>) -> Vec<Vec<serde_json::Value>> {
+    let mut chunks = Vec::new();
+    let mut chunk = Vec::new();
+    let mut size = 0;
+    for row in rows {
+        let len = row.to_string().len();
+        if !chunk.is_empty() && size + len > MESSAGE_BUDGET {
+            chunks.push(std::mem::take(&mut chunk));
+            size = 0;
+        }
+        size += len;
+        chunk.push(row);
+    }
+    chunks.push(chunk);
+    chunks
+}
+
 #[cfg(test)]
 mod tests {
+    /// The status indexes serve the statements that read by status. A stop's read of the
+    /// waiting calls goes by `ix_tool_calls_status`, which is why that index stays; the reads
+    /// of questions by status, blocking or reader (unread answers, open interrupts) go by
+    /// thread-first indexes, so nothing wanted the dropped `ix_questions_unread`.
+    #[tokio::test]
+    async fn the_status_reads_use_the_indexes_that_serve_them() {
+        use sqlx::{Executor, Row};
+        let Some(database) = crate::testing::TestDatabase::create("st_unit").await else {
+            return;
+        };
+        let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
+        pool.execute(
+            "SET SESSION cte_max_recursion_depth = 100000; \
+             INSERT INTO st_threads (thread_key, created_at) WITH RECURSIVE n(i) AS \
+             (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+             SELECT CONCAT('t-', i), UTC_TIMESTAMP(6) FROM n; \
+             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             created_at) SELECT t.id, CONCAT('r-', k.k), 'a', 'user:kim', 'succeeded', '{}', \
+             UTC_TIMESTAMP(6) FROM st_threads t JOIN (SELECT 1 k UNION SELECT 2 UNION SELECT 3 \
+             UNION SELECT 4) k; \
+             INSERT INTO st_messages (thread_id, seq, message_key, run_id, role, body, created_at) \
+             SELECT r.thread_id, (r.id - 1) % 4 * 20 + m.m, CONCAT('m-', r.id, '-', m.m), r.id, \
+             'assistant', '{}', UTC_TIMESTAMP(6) FROM st_runs r JOIN (WITH RECURSIVE n(m) AS \
+             (SELECT 1 UNION ALL SELECT m + 1 FROM n WHERE m < 20) SELECT m FROM n) m; \
+             INSERT INTO st_tool_calls (thread_id, message_seq, ordinal, tool_call_key, run_id, \
+             name, arguments, status) SELECT thread_id, seq, 0, CONCAT('call-', seq), run_id, \
+             'x', '{}', IF(seq % 37 = 0, 'awaiting_approval', 'succeeded') FROM st_messages; \
+             INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, status, \
+             blocking, body) SELECT CONCAT('q-', seq), thread_id, run_id, 'a', 'approval', \
+             IF(seq % 41 = 0, 'pending', 'answered'), seq % 2, '{}' FROM st_messages; \
+             ANALYZE TABLE st_threads, st_runs, st_messages, st_tool_calls, st_questions",
+        )
+        .await
+        .unwrap();
+        let key_of = async |sql: String, binds: &[&str], table: &str| {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN FORMAT=TRADITIONAL {sql}"
+            )));
+            for bind in binds {
+                query = query.bind(*bind);
+            }
+            query
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|plan| plan.try_get::<String, _>("table").ok().as_deref() == Some(table))
+                .and_then(|plan| plan.try_get::<Option<String>, _>("key").unwrap())
+        };
+        assert_eq!(
+            key_of(
+                super::waiting_calls(2),
+                &["7", "25", "call-3", "call-4"],
+                "c"
+            )
+            .await
+            .as_deref(),
+            Some("ix_tool_calls_status")
+        );
+        let unread = "q.agent_key = ? AND q.blocking = 0 AND q.status = 'answered' \
+             AND q.read_by_run_id IS NULL";
+        let open = "q.status = 'pending' AND q.blocking = 1 \
+             AND q.kind IN ('approval', 'input', 'retry')";
+        for condition in [unread, open] {
+            let binds: &[&str] = if condition == unread {
+                &["7", "a"]
+            } else {
+                &["7"]
+            };
+            assert_eq!(
+                key_of(super::questions_where(condition), binds, "q")
+                    .await
+                    .as_deref(),
+                Some("ix_questions_thread"),
+                "{condition}"
+            );
+        }
+        pool.close().await;
+    }
+
+    /// F10: a question by its key is read by `uq_questions_key`, one row; the pending counts
+    /// by `ix_questions_pending`, not by the thread's whole list.
+    #[tokio::test]
+    async fn question_lookups_read_by_their_keys() {
+        use sqlx::{Executor, Row};
+        let Some(database) = crate::testing::TestDatabase::create("st_unit").await else {
+            return;
+        };
+        let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
+        pool.execute(
+            "SET SESSION cte_max_recursion_depth = 5000; \
+             INSERT INTO st_threads (thread_key, created_at) VALUES ('t-1', UTC_TIMESTAMP(6)); \
+             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             created_at) VALUES (1, 'r-1', 'a', 'user:kim', 'succeeded', '{}', UTC_TIMESTAMP(6)); \
+             INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, status, \
+             blocking, body) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+             WHERE i < 400) SELECT CONCAT('q-', i), 1, 1, 'a', 'approval', \
+             IF(i % 50 = 0, 'pending', 'answered'), 1, '{}' FROM n; \
+             ANALYZE TABLE st_threads, st_runs, st_questions",
+        )
+        .await
+        .unwrap();
+        let explain = async |sql: &str, binds: &[&str]| {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN FORMAT=TRADITIONAL {sql}"
+            )));
+            for bind in binds {
+                query = query.bind(*bind);
+            }
+            query
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|plan| {
+                    plan.try_get::<Option<String>, _>("table")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|table| table == "q" || table == "st_questions")
+                })
+                .map(|plan| plan.try_get::<Option<String>, _>("key").unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            explain(&super::question_by_key(), &["1", "q-7"]).await,
+            [Some("uq_questions_key".to_owned())]
+        );
+        assert_eq!(
+            explain(super::INTERRUPT_COUNT, &["1"]).await,
+            [Some("ix_questions_pending".to_owned())]
+        );
+        assert_eq!(
+            explain(super::AGENT_WAITS, &["1", "a"]).await,
+            [Some("ix_questions_pending".to_owned())]
+        );
+        pool.close().await;
+    }
+
+    /// F5: a list of any length is sent at a power-of-two length, its last value repeated,
+    /// so lists make a few statement texts; an empty list stays empty.
+    #[test]
+    fn lists_are_sent_padded_to_powers_of_two() {
+        use super::{marks, padded};
+        assert_eq!(marks(0), "");
+        assert_eq!(marks(1), "?");
+        assert_eq!(marks(3), "?, ?, ?, ?");
+        assert_eq!(marks(3), marks(4));
+        assert_eq!(marks(5), marks(8));
+        assert_ne!(marks(8), marks(9));
+        assert_eq!(padded(vec![1, 2, 3]), [1, 2, 3, 3]);
+        assert_eq!(padded(vec![1, 2, 3, 4, 5]), [1, 2, 3, 4, 5, 5, 5, 5]);
+        assert_eq!(padded(Vec::<u8>::new()), Vec::<u8>::new());
+        let texts: std::collections::HashSet<String> = (1..=1000).map(marks).collect();
+        assert_eq!(texts.len(), 11);
+    }
+
     use sqlx::{Executor, MySqlConnection};
 
     use crate::testing::TestDatabase;

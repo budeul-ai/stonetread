@@ -27,8 +27,8 @@ use contract::build::{
     AGENT, CLIENT_TOOL_TIMEOUT, KIM, LEASE, LEE, POD_1, POD_2, Writer, answering, by_approval,
     call_of, draft, ended_on, finish, input, new_run, quiet, run, run_ref, running, said, start_by,
 };
-use sqlx::Executor;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+use sqlx::{Executor, Row};
 use stonetread_core::{
     Answer, CancelTarget, ErrorCode, EventBatch, EventDraft, Fenced, LeaseState, NewGrant,
     RequestOutcome, RunStatus, RunSummaryQuery, RunsOn, StartOutcome, Store, ThreadId,
@@ -617,36 +617,95 @@ async fn a_mixed_workload_on_one_thread_meets_no_deadlock() {
     );
 }
 
-/// Transactions open and locks held on the test database, by any session but `holder`'s own
-/// query.
-async fn open_on(holder: &sqlx::MySqlPool) -> (i64, i64) {
-    let open: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM information_schema.innodb_trx t \
-         JOIN performance_schema.threads p ON p.processlist_id = t.trx_mysql_thread_id \
-         WHERE p.processlist_db = DATABASE()",
-    )
-    .fetch_one(holder)
-    .await
-    .unwrap();
+/// The sessions of the test database, other than the asking one, with a transaction open.
+/// Read from `performance_schema` (no column of it holds a statement's text): not from
+/// `information_schema.innodb_trx`, which converts every session's statement to utf8mb3 and
+/// fails (3854) on one with binary parameters, another test's or another client's.
+const OPEN_HERE: &str = "FROM performance_schema.events_transactions_current e \
+     JOIN performance_schema.threads p ON p.thread_id = e.thread_id \
+     WHERE e.state = 'ACTIVE' AND p.processlist_db = DATABASE() \
+     AND p.processlist_id <> CONNECTION_ID()";
+
+/// Transactions open and locks held on the test database, by any session but the asking one;
+/// `Err` with the reason when the server could not say.
+async fn open_on(holder: &sqlx::MySqlPool) -> Result<(i64, i64), String> {
+    let open: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {OPEN_HERE}")))
+        .fetch_one(holder)
+        .await
+        .map_err(|error| error.to_string())?;
     let locks: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM performance_schema.data_locks WHERE object_schema = DATABASE()",
     )
     .fetch_one(holder)
     .await
-    .unwrap();
-    (open, locks)
+    .map_err(|error| error.to_string())?;
+    Ok((open, locks))
 }
 
 /// Waits, at most `bound`, until no transaction is open and no lock is held on the test
-/// database; the last count when the bound runs out.
+/// database; the last count when the bound runs out (`(-1, -1)` if the server never said).
+/// What is still open is written on stderr then; a diagnostic that fails says so beside it,
+/// and never fails the test itself.
 async fn settled(holder: &sqlx::MySqlPool, bound: Duration) -> (i64, i64) {
     let began = std::time::Instant::now();
+    let mut last;
     loop {
-        let found = open_on(holder).await;
-        if found == (0, 0) || began.elapsed() >= bound {
-            return found;
+        last = open_on(holder).await;
+        if last == Ok((0, 0)) {
+            return (0, 0);
+        }
+        if began.elapsed() >= bound {
+            eprintln!(
+                "still open after {bound:?} ({last:?}): {}",
+                open_transactions(holder).await
+            );
+            return last.unwrap_or((-1, -1));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What the open transactions on the test database are, for a failure message, one line each:
+/// the session, the transaction's state, access mode, isolation and autocommit, its locks, and
+/// the session's command, state and seconds in it. No statement text.
+async fn open_transactions(holder: &sqlx::MySqlPool) -> String {
+    let found: Result<Vec<sqlx::mysql::MySqlRow>, _> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT CAST(p.processlist_id AS SIGNED) AS session, CAST(e.state AS CHAR) AS state, \
+         CAST(e.access_mode AS CHAR) AS access, e.isolation_level AS isolation, \
+         CAST(e.autocommit AS CHAR) AS autocommit, \
+         (SELECT COUNT(*) FROM performance_schema.data_locks l WHERE l.thread_id = e.thread_id) \
+         AS locks, p.processlist_command AS command, p.processlist_state AS session_state, \
+         CAST(p.processlist_time AS SIGNED) AS seconds {OPEN_HERE}"
+    )))
+    .fetch_all(holder)
+    .await;
+    match found {
+        Ok(rows) => rows
+            .iter()
+            .map(|row| {
+                let text = |name: &str| {
+                    row.try_get::<Option<String>, _>(name)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                };
+                let number = |name: &str| row.try_get::<i64, _>(name).unwrap_or(-1);
+                format!(
+                    "session {} {} {} {} autocommit {} locks {} command {} state {} for {} s",
+                    number("session"),
+                    text("state"),
+                    text("access"),
+                    text("isolation"),
+                    text("autocommit"),
+                    number("locks"),
+                    text("command"),
+                    text("session_state"),
+                    number("seconds"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Err(error) => format!("the diagnostic failed: {error}"),
     }
 }
 
@@ -658,20 +717,19 @@ const SETTLE: Duration = Duration::from_secs(30);
 async fn waiting(holder: &sqlx::MySqlPool, n: i64) {
     let began = std::time::Instant::now();
     loop {
-        let waits: i64 = sqlx::query_scalar(
+        let waits: Result<i64, _> = sqlx::query_scalar(
             "SELECT COUNT(*) FROM performance_schema.data_lock_waits w \
              JOIN performance_schema.data_locks l ON l.engine_lock_id = w.requesting_engine_lock_id \
              WHERE l.object_schema = DATABASE()",
         )
         .fetch_one(holder)
-        .await
-        .unwrap();
-        if waits >= n {
+        .await;
+        if waits.as_ref().is_ok_and(|waits| *waits >= n) {
             return;
         }
         assert!(
             began.elapsed() < SETTLE,
-            "{waits} lock waits seen, {n} expected"
+            "{waits:?} lock waits seen, {n} expected"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -880,54 +938,6 @@ async fn first_requests_for_new_threads_never_deadlock() {
 }
 
 // ---- what only MySQL can show ----
-
-/// S-5, C4: a sweep that makes nothing costs a bounded number of statements, however many
-/// threads once kept a call without a result: 200 threads whose rejected call's carrier was
-/// cancelled are owed nothing, and the sweep does not visit them.
-#[tokio::test]
-async fn a_sweep_that_makes_nothing_sends_one_statement() {
-    let Some(db) = database().await else { return };
-    for i in 0..200 {
-        let thread = format!("t-{i}");
-        ended_on(
-            &db.harness,
-            &thread,
-            "r-1",
-            Some(KIM),
-            "call-1",
-            contract::build::approval("call-1"),
-        )
-        .await;
-        let answered = db
-            .harness
-            .store
-            .record_input(
-                answering(&thread, KIM, vec![Answer::reject("call-1")]),
-                &quiet,
-            )
-            .await
-            .unwrap();
-        db.harness
-            .store
-            .cancel(
-                CancelTarget::Run(answered.continued[0].run_ref()),
-                CLIENT_TOOL_TIMEOUT,
-                &quiet,
-            )
-            .await
-            .unwrap();
-    }
-    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
-        target: "sqlx::query",
-        seen: sent.clone(),
-    }));
-    let made = db.harness.store.queue_continuations(10).await.unwrap();
-    drop(counting);
-
-    assert!(made.is_empty(), "{made:?}");
-    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
-}
 
 /// D1b: a request stored before client tools could be "not given" kept an empty list by
 /// leaving the key out; such a row reads back as not given (`None`), so its run inherits, as
@@ -1373,6 +1383,133 @@ async fn logged_while_slow(
     seen.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
+}
+
+/// F2 (performance review): `record_input` stores a request's messages in a fixed number of
+/// statements, however many there are and however many the thread already has: the standard
+/// client sends the whole history every time, and the thread row is held meanwhile. The
+/// same input of 10 and of 200 messages (all but the last already stored) sends as many
+/// statements, and a repeated input stores nothing again (K4).
+#[tokio::test]
+async fn record_input_stores_a_history_in_a_fixed_number_of_statements() {
+    let Some(db) = database().await else { return };
+    let history = |thread: &str, n: usize| {
+        let mut sent = input(thread, KIM);
+        sent.messages = (1..=n)
+            .map(|i| said(&format!("m-{i}"), &format!("{i}번째")))
+            .collect();
+        sent
+    };
+    let statements = async |sent| {
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+            target: "sqlx::query",
+            seen: seen.clone(),
+        }));
+        let outcome = db.harness.store.record_input(sent, &quiet).await.unwrap();
+        drop(counting);
+        (seen.load(std::sync::atomic::Ordering::SeqCst), outcome)
+    };
+    let mut counts = Vec::new();
+    for (thread, n) in [("t-short", 10), ("t-long", 200)] {
+        db.harness
+            .store
+            .record_input(history(thread, n - 1), &quiet)
+            .await
+            .unwrap();
+        let (sent, outcome) = statements(history(thread, n)).await;
+        assert_eq!(outcome.messages.len(), 1, "{thread}");
+        assert_eq!(outcome.last_message_seq, u64::try_from(n).unwrap());
+        counts.push(sent);
+        let (_, again) = statements(history(thread, n)).await;
+        assert!(again.messages.is_empty(), "{thread}");
+    }
+    eprintln!("record_input statements for 10 and 200 messages: {counts:?}");
+    assert_eq!(counts[0], counts[1], "{counts:?}");
+}
+
+/// F9 (performance review): renewing the leases of a process sends the same few statements
+/// whether it holds 2 runs or 16, and still renews exactly the runs it holds.
+#[tokio::test]
+async fn a_renewal_sends_a_fixed_number_of_statements() {
+    let Some(db) = database().await else { return };
+    let mut held = Vec::new();
+    for i in 0..16 {
+        let writer = running(&db.harness, &format!("t-{i}"), "r-1", AGENT, Some(KIM)).await;
+        held.push((writer.run.clone(), writer.fence.attempt));
+    }
+    let count = async |runs: &[(stonetread_core::RunRef, u32)]| {
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+            target: "sqlx::query",
+            seen: seen.clone(),
+        }));
+        let states = db
+            .harness
+            .store
+            .renew_leases(POD_1, runs, LEASE)
+            .await
+            .unwrap();
+        drop(counting);
+        (seen.load(std::sync::atomic::Ordering::SeqCst), states)
+    };
+    let (few, states) = count(&held[..2]).await;
+    assert!(
+        states
+            .iter()
+            .all(|state| matches!(state, LeaseState::Renewed { .. }))
+    );
+    let mut with_a_stranger = held.clone();
+    with_a_stranger.push((run_ref("t-0", "r-9"), 1));
+    with_a_stranger.push((held[1].0.clone(), held[1].1 + 1));
+    let (many, states) = count(&with_a_stranger).await;
+    eprintln!("renew_leases statements for 2 and 18 runs: {few}, {many}");
+    assert_eq!(few, many);
+    assert!(
+        states[..16]
+            .iter()
+            .all(|state| matches!(state, LeaseState::Renewed { .. }))
+    );
+    assert_eq!(states[16..], [LeaseState::Lost, LeaseState::Lost]);
+}
+
+/// F8 (performance review): stopping a thread costs what can be stopped, not the thread's
+/// history: a thread with 20 finished runs and one running sends as many statements as one
+/// with 2 finished runs and one running, and the running run is asked to stop in both.
+#[tokio::test]
+async fn stopping_a_thread_costs_what_can_be_stopped() {
+    let Some(db) = database().await else { return };
+    let mut counts = Vec::new();
+    for (thread, finished) in [("t-short", 2), ("t-long", 20)] {
+        for i in 0..finished {
+            let mut writer =
+                running(&db.harness, thread, &format!("r-{i}"), AGENT, Some(KIM)).await;
+            writer
+                .finish(&*db.harness.store, finish(RunStatus::Succeeded))
+                .await;
+        }
+        running(&db.harness, thread, "r-live", AGENT, Some(KIM)).await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+            target: "sqlx::query",
+            seen: seen.clone(),
+        }));
+        let stopped = db
+            .harness
+            .store
+            .cancel(
+                CancelTarget::Thread(thread.into()),
+                CLIENT_TOOL_TIMEOUT,
+                &quiet,
+            )
+            .await
+            .unwrap();
+        drop(counting);
+        assert_eq!(stopped.requested, [run_ref(thread, "r-live")]);
+        counts.push(seen.load(std::sync::atomic::Ordering::SeqCst));
+    }
+    eprintln!("cancel(Thread) statements with 2 and 20 finished runs: {counts:?}");
+    assert_eq!(counts[0], counts[1], "{counts:?}");
 }
 
 /// D9: the pool `MysqlStore::connect` makes logs no statement text, slow statements included:

@@ -298,7 +298,8 @@ CREATE TABLE st_tool_calls (
   PRIMARY KEY (thread_id, message_seq, ordinal),
   UNIQUE KEY uq_tool_calls_key (thread_id, tool_call_key),
   KEY ix_tool_calls_run (run_id),
-  -- Calls that are approved and waiting for a run.
+  -- A thread's calls that wait (awaiting approval or the client, or approved): what a stop
+  -- cancels (X1), found without reading the thread's other calls.
   KEY ix_tool_calls_status (status, thread_id),
   CONSTRAINT fk_tool_calls_message FOREIGN KEY (thread_id, message_seq)
     REFERENCES st_messages (thread_id, seq) ON DELETE CASCADE,
@@ -371,8 +372,6 @@ CREATE TABLE st_questions (
   KEY ix_questions_tool_call (thread_id, tool_call_key),
   -- Pending rows past their expiry.
   KEY ix_questions_expiry (status, expires_at),
-  -- Answers to questions that did not wait and that no run has read.
-  KEY ix_questions_unread (blocking, status, read_by_run_id),
   CONSTRAINT fk_questions_thread FOREIGN KEY (thread_id) REFERENCES st_threads (id) ON DELETE CASCADE,
   CONSTRAINT fk_questions_run FOREIGN KEY (run_id) REFERENCES st_runs (id) ON DELETE CASCADE,
   CONSTRAINT fk_questions_read_by FOREIGN KEY (read_by_run_id) REFERENCES st_runs (id) ON DELETE SET NULL

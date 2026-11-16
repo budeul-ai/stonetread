@@ -52,7 +52,7 @@ async fn cancel_in(
             }
         }
         CancelTarget::Thread(_) => {
-            for run in tx.runs_where("1 = 1", &[]).await? {
+            for run in tx.stoppable_runs().await? {
                 tx.cancel_run(&run, &mut outcome, &mut news).await?;
             }
         }
