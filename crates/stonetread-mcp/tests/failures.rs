@@ -1,0 +1,656 @@
+//! skills-and-toolsets.md "`Toolset` trait" (the four calls without a result) and "규칙":
+//! a call that could not be sent did not happen (`TOOLSET_UNAVAILABLE`); a call sent without an
+//! answer in time, or whose connection broke, is `unknown`; a tool the server no longer has is
+//! `TOOLSET_TOOL_CHANGED`. The lead's rulings 2 to 4 sort HTTP statuses, JSON-RPC errors and
+//! results over 16 MiB.
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use stonetread_core::{Toolset, ToolsetCallError};
+use support::raw::{Raw, RawRequest, raw_server};
+use support::{Era, always, call, cx, cx_with_cancel, run_start, server, toolset};
+use tokio_util::sync::CancellationToken;
+
+fn is_not_sent(error: &ToolsetCallError) -> bool {
+    matches!(error, ToolsetCallError::NotSent(_))
+}
+
+fn is_unknown(error: &ToolsetCallError) -> bool {
+    matches!(error, ToolsetCallError::Unknown(_))
+}
+
+/// A 2026-07-28 server whose `tools/call` gets `answer`.
+async fn calls_answered_with(
+    answer: impl Fn(&RawRequest) -> Raw + Send + Sync + 'static,
+) -> support::raw::RawServer {
+    raw_server(move |r: &RawRequest| match r.rpc_method.as_str() {
+        "server/discover" => Raw::discover(&r.id),
+        "tools/call" => answer(r),
+        _ => Raw::accepted(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_not_sent() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    let error = toolset(&url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_not_sent(&error), "{error:?}");
+    assert!(
+        !error.message().contains("127.0.0.1"),
+        "no address in the message"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_host_is_not_sent() {
+    let error = toolset("http://no-such-host.invalid/mcp")
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_not_sent(&error), "{error:?}");
+}
+
+/// A server that went away after the client started: the next call cannot connect.
+#[tokio::test]
+async fn a_server_gone_after_the_start_is_not_sent() {
+    let server = server(Era::Modern).await;
+    let set = toolset(&server.url).build().unwrap();
+    set.call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+    server.stop().await;
+    let error = set
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_not_sent(&error), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_call_without_an_answer_in_time_is_unknown_and_cancelled_on_the_wire() {
+    for era in [Era::Modern, Era::Legacy] {
+        let server = server(era).await;
+        let set = toolset(&server.url)
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let error = set
+            .call(call("sleep", json!({"ms": 5_000})), &cx("alice"))
+            .await
+            .unwrap_err();
+
+        assert!(is_unknown(&error), "{era:?} {error:?}");
+        assert_eq!(error.code(), None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            server.state.tool_cancels(),
+            1,
+            "{era:?}: the server saw the cancellation"
+        );
+        // 2026-07-28 cancels by closing the answer's stream; a 2025 server gets a notification.
+        let notified = server
+            .state
+            .methods()
+            .contains(&"notifications/cancelled".to_owned());
+        assert_eq!(notified, era == Era::Legacy, "{era:?}");
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_run_cancels_the_call_on_the_wire() {
+    for era in [Era::Modern, Era::Legacy] {
+        let server = server(era).await;
+        let set = toolset(&server.url)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let stop = CancellationToken::new();
+        tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                stop.cancel();
+            }
+        });
+        let error = set
+            .call(
+                call("sleep", json!({"ms": 10_000})),
+                &cx_with_cancel("alice", stop),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_unknown(&error), "{era:?} {error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(server.state.tool_cancels(), 1, "{era:?}");
+    }
+}
+
+/// The engine stops waiting and drops the call: the request is cancelled all the same.
+#[tokio::test]
+async fn a_call_dropped_by_its_caller_is_cancelled_on_the_wire() {
+    let server = server(Era::Legacy).await;
+    let set = toolset(&server.url)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let context = cx("alice");
+    let waited = tokio::time::timeout(
+        Duration::from_millis(150),
+        set.call(call("sleep", json!({"ms": 10_000})), &context),
+    )
+    .await;
+    assert!(waited.is_err());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(server.state.tool_cancels(), 1);
+}
+
+#[tokio::test]
+async fn a_connection_closed_after_the_call_was_read_is_unknown() {
+    let server = calls_answered_with(|_| Raw::Close).await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_unknown(&error), "{error:?}");
+    assert_eq!(server.count("tools/call"), 1);
+}
+
+#[tokio::test]
+async fn an_answer_cut_off_in_the_middle_is_unknown() {
+    let server = calls_answered_with(|_| Raw::PartialThenClose).await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_unknown(&error), "{error:?}");
+}
+
+fn progress(request: &RawRequest) -> Value {
+    let token = request.body["params"]["_meta"]["progressToken"].clone();
+    json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 1}})
+}
+
+#[tokio::test]
+async fn an_sse_answer_that_ends_before_its_result_is_unknown() {
+    let server =
+        calls_answered_with(|r| Raw::SseThenClose(vec![Raw::sse_frame(None, &progress(r))])).await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_unknown(&error), "{error:?}");
+}
+
+/// "규칙": 끊긴 응답은 이어 받지 않는다. rmcp resumes a stream that carried an event id by
+/// default (a GET with `Last-Event-ID`); the toolset turns that off.
+#[tokio::test]
+async fn a_broken_answer_stream_is_not_resumed() {
+    let server =
+        raw_server(
+            |r: &RawRequest| match (r.http_method.as_str(), r.rpc_method.as_str()) {
+                ("GET", _) => Raw::Respond(405, vec![], String::new()),
+                (_, "server/discover") => Raw::discover(&r.id),
+                (_, "tools/call") => {
+                    Raw::SseThenClose(vec![Raw::sse_frame(Some("ev-1"), &progress(r))])
+                }
+                _ => Raw::accepted(),
+            },
+        )
+        .await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_unknown(&error), "{error:?}");
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|r| r.header("last-event-id").is_none())
+    );
+}
+
+#[tokio::test]
+async fn a_busy_or_unavailable_server_means_the_call_was_not_sent() {
+    for status in [429u16, 503] {
+        let server = calls_answered_with(move |_| {
+            Raw::Respond(status, vec![("retry-after", "7".into())], String::new())
+        })
+        .await;
+        let error = toolset(&server.url)
+            .build()
+            .unwrap()
+            .call(call("echo", json!({})), &cx("alice"))
+            .await
+            .unwrap_err();
+        assert!(is_not_sent(&error), "{status}: {error:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_failure_without_an_answer_is_unknown() {
+    for status in [500u16, 502, 504] {
+        let server =
+            calls_answered_with(move |_| Raw::Respond(status, vec![], String::new())).await;
+        let error = toolset(&server.url)
+            .build()
+            .unwrap()
+            .call(call("echo", json!({})), &cx("alice"))
+            .await
+            .unwrap_err();
+        assert!(is_unknown(&error), "{status}: {error:?}");
+    }
+}
+
+#[tokio::test]
+async fn another_client_error_status_means_the_call_was_not_sent() {
+    let server = calls_answered_with(|_| {
+        Raw::Respond(
+            400,
+            vec![("content-type", "text/plain".into())],
+            "bad".into(),
+        )
+    })
+    .await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_not_sent(&error), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_tool_the_server_no_longer_has_is_tool_changed() {
+    for era in [Era::Modern, Era::Legacy] {
+        let server = server(era).await;
+        let set = toolset(&server.url).build().unwrap();
+        set.list_tools(&run_start("alice")).await.unwrap();
+        server.state.tools.lock().unwrap().retain(|t| t != "echo");
+        let error = set
+            .call(call("echo", json!({})), &cx("alice"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, ToolsetCallError::ToolChanged(_)),
+            "{era:?} {error:?}"
+        );
+    }
+}
+
+/// "Unknown tool" and "invalid arguments" share -32602; with the tool still listed, it is an
+/// error the model reads and can correct.
+#[tokio::test]
+async fn invalid_arguments_are_an_error_the_model_reads() {
+    let server = raw_server(|r: &RawRequest| match r.rpc_method.as_str() {
+        "server/discover" => Raw::discover(&r.id),
+        "tools/list" => Raw::result(
+            &r.id,
+            &json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}], "ttlMs": 0, "cacheScope": "private"}),
+        ),
+        "tools/call" => Raw::rpc_error(400, &r.id, -32602, "text: required"),
+        _ => Raw::accepted(),
+    })
+    .await;
+    let out = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+
+    assert!(out.is_error);
+    assert_eq!(
+        out.content,
+        "The tool server answered with an error (-32602): text: required"
+    );
+}
+
+#[tokio::test]
+async fn another_json_rpc_error_is_an_error_the_model_reads() {
+    let server = calls_answered_with(|r| Raw::rpc_error(500, &r.id, -32603, "boom")).await;
+    let out = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+
+    assert!(out.is_error);
+    assert_eq!(
+        out.content,
+        "The tool server answered with an error (-32603): boom"
+    );
+}
+
+#[tokio::test]
+async fn a_result_over_16_mib_is_an_error_saying_the_call_ran() {
+    let server = server(Era::Modern).await;
+    let out = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("big", json!({"ms": 17 * 1024 * 1024})), &cx("alice"))
+        .await
+        .unwrap();
+
+    assert!(out.is_error);
+    assert!(
+        out.content
+            .starts_with("The call ran, but its result was larger than 16 MiB"),
+        "{}",
+        out.content
+    );
+    assert_eq!(server.state.tool_calls(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_asking_for_input_is_an_error_the_model_reads() {
+    let server = calls_answered_with(|r| {
+        Raw::result(
+            &r.id,
+            &json!({
+                "resultType": "input_required",
+                "inputRequests": {"login": {"method": "elicitation/create", "params": {
+                    "mode": "form", "message": "Your name?",
+                    "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}
+                }}},
+                "requestState": "abc"
+            }),
+        )
+    })
+    .await;
+    let out = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+
+    assert!(out.is_error);
+    assert!(
+        out.content.contains("asked for more input"),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn arguments_that_are_not_an_object_are_not_sent() {
+    let server = server(Era::Modern).await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!([1, 2])), &cx("alice"))
+        .await
+        .unwrap_err();
+
+    assert!(is_not_sent(&error), "{error:?}");
+    assert_eq!(server.state.tool_calls(), 0);
+}
+
+/// A server that wants `Mcp-Param-*` headers (2026-07-28, `x-mcp-header`) refuses a call from a
+/// client that never listed, as one made for a new credential has not.
+fn strict_parameter_headers(r: &RawRequest) -> Raw {
+    match r.rpc_method.as_str() {
+        "server/discover" => Raw::discover(&r.id),
+        "tools/list" => Raw::result(
+            &r.id,
+            &json!({
+                "tools": [{"name": "regional", "inputSchema": {
+                    "type": "object",
+                    "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}
+                }}],
+                "ttlMs": 300_000, "cacheScope": "public"
+            }),
+        ),
+        "tools/call" => match r.header("mcp-param-region") {
+            None => Raw::rpc_error(400, &r.id, -32020, "missing Mcp-Param-Region header"),
+            Some(region) => Raw::tool_text(&r.id, region),
+        },
+        _ => Raw::accepted(),
+    }
+}
+
+#[tokio::test]
+async fn a_header_mismatch_is_listed_and_sent_once_more() {
+    let server = raw_server(strict_parameter_headers).await;
+    toolset(&server.url)
+        .account("acct")
+        .credentials(always("tok-A"))
+        .build()
+        .unwrap()
+        .list_tools(&run_start("alice"))
+        .await
+        .unwrap();
+    let out = toolset(&server.url)
+        .account("acct")
+        .credentials(always("tok-B"))
+        .build()
+        .unwrap()
+        .call(call("regional", json!({"region": "us-west1"})), &cx("bob"))
+        .await
+        .unwrap();
+
+    assert_eq!(out.content, "us-west1");
+    assert_eq!(
+        server.count("tools/call"),
+        2,
+        "refused once, sent once more"
+    );
+}
+
+// ---- after the independent review: F2, F3, Q1, Q3 ----
+
+fn html_page(status: u16) -> Raw {
+    Raw::Respond(
+        status,
+        vec![("content-type", "text/html".into())],
+        format!("<html>{}</html>", "x".repeat(70 * 1024)),
+    )
+}
+
+/// Review F2: a refusal whose error page is over rmcp's 64 KiB limit for error bodies ran
+/// nothing, whatever its size. rmcp gives no status for it, so a 401 or 403 without a challenge
+/// and with such a page is "not sent" rather than asked again (the accepted gap).
+#[tokio::test]
+async fn a_refusal_with_a_large_error_page_is_not_sent() {
+    for status in [404u16, 400, 302, 401, 403] {
+        let server = calls_answered_with(move |_| html_page(status)).await;
+        let error = toolset(&server.url)
+            .build()
+            .unwrap()
+            .call(call("create_page", json!({})), &cx("alice"))
+            .await
+            .unwrap_err();
+        assert!(is_not_sent(&error), "{status}: {error:?}");
+        assert!(
+            !error.message().contains("ran"),
+            "{status}: {}",
+            error.message()
+        );
+    }
+}
+
+/// With a challenge rmcp keeps the 401 before it reads the body: the application is asked
+/// again, whatever the page's size.
+#[tokio::test]
+async fn a_401_with_a_challenge_and_a_large_error_page_asks_the_application_again() {
+    let server = calls_answered_with(|r| match r.header("authorization") {
+        Some("Bearer fresh") => Raw::tool_text(&r.id, "sent with the fresh token"),
+        _ => Raw::Respond(
+            401,
+            vec![
+                ("www-authenticate", r#"Bearer error="invalid_token""#.into()),
+                ("content-type", "text/html".into()),
+            ],
+            "x".repeat(70 * 1024),
+        ),
+    })
+    .await;
+    let asked = support::Asked::default();
+    let out = toolset(&server.url)
+        .account("acct")
+        .credentials(asked.function(|request| {
+            if request.refused() {
+                "fresh"
+            } else {
+                "expired"
+            }
+            .to_owned()
+        }))
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+    assert_eq!(out.content, "sent with the fresh token");
+    assert_eq!(asked.refused_flags(), [false, true]);
+}
+
+#[tokio::test]
+async fn a_redirect_at_call_time_is_not_sent_and_says_so() {
+    for status in [301u16, 302, 303] {
+        let server = calls_answered_with(move |_| {
+            Raw::Respond(
+                status,
+                vec![("location", "https://elsewhere.example/mcp".into())],
+                String::new(),
+            )
+        })
+        .await;
+        let error = toolset(&server.url)
+            .build()
+            .unwrap()
+            .call(call("echo", json!({})), &cx("alice"))
+            .await
+            .unwrap_err();
+        assert!(is_not_sent(&error), "{status}: {error:?}");
+        assert!(
+            error.message().contains("redirect"),
+            "{status}: {}",
+            error.message()
+        );
+        assert!(
+            !error.message().contains("elsewhere"),
+            "no address in the message"
+        );
+    }
+}
+
+/// Review F3: as SSE, the answer of rmcp's own server and of the TypeScript SDK by default, a
+/// result over 16 MiB ran as surely as the JSON one.
+#[tokio::test]
+async fn an_sse_result_over_16_mib_is_said_to_have_run() {
+    let server = calls_answered_with(|r| {
+        let text = "x".repeat(17 * 1024 * 1024);
+        let message = json!({"jsonrpc": "2.0", "id": r.id, "result": {"content": [{"type": "text", "text": text}]}});
+        Raw::SseThenClose(vec![Raw::sse_frame(None, &message)])
+    })
+    .await;
+    let out = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("export", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(
+        out.content
+            .starts_with("The call ran, but its result was larger than 16 MiB"),
+        "{}",
+        out.content
+    );
+}
+
+/// Review Q1: a proxy in front of the server answers 503 also after it passed the call on.
+#[tokio::test]
+async fn a_503_to_a_call_without_retry_after_is_unknown() {
+    let server = calls_answered_with(|_| Raw::Respond(503, vec![], String::new())).await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+    assert!(is_unknown(&error), "{error:?}");
+}
+
+/// A 503 whose body is a JSON-RPC error is the server's own error answer: the model reads it.
+#[tokio::test]
+async fn a_503_with_a_json_rpc_body_is_an_error_the_model_reads() {
+    let server =
+        calls_answered_with(|r| Raw::rpc_error(503, &r.id, -32000, "the backend is restarting"))
+            .await;
+    let out = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert_eq!(
+        out.content,
+        "The tool server answered with an error (-32000): the backend is restarting"
+    );
+}
+
+/// Review Q3: the server says the work started as a task; this client cannot read its result.
+#[tokio::test]
+async fn a_task_answer_is_unknown() {
+    let server = calls_answered_with(|r| {
+        Raw::result(
+            &r.id,
+            &json!({
+                "resultType": "task",
+                "taskId": "task-1",
+                "status": "working",
+                "createdAt": "2026-11-16T00:00:00Z",
+                "lastUpdatedAt": "2026-11-16T00:00:00Z",
+                "ttlMs": 60000,
+                "pollIntervalMs": 1000
+            }),
+        )
+    })
+    .await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("export", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
+    assert!(is_unknown(&error), "{error:?}");
+    assert!(error.message().contains("task"), "{}", error.message());
+}
