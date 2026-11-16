@@ -1,0 +1,950 @@
+//! `Engine`: the run lifecycle of one process, with its builder and the methods the facade's
+//! `Runtime` and the output part call (api.md "`Runtime`"; overview.md "뒤에서 도는 일").
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use stonetread_core::{
+    Agent, AgentResolver, Answer, AppGateFn, Author, CancelOutcome, CancelTarget, ClientToolResult,
+    ClockOffset, ClosedQuestions, ContextPolicy, DataMap, Error, EventTranslator, Grant, GrantId,
+    GrantQuery, MayAnswerFn, Message, ModelProvider, ModelRegistry, NewGrant, OutputSpeed, Result,
+    Role, RunFinishedHandler, RunRef, RunRequest, RunStatus, Store, ThreadId,
+};
+use tokio::sync::{OnceCell, mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
+
+use crate::body::RunBody;
+use crate::clock::{Freeze, LocalClock};
+use crate::handle::RunHandle;
+use crate::input::{Incoming, Received};
+use crate::lease::{Health, Lease};
+use crate::observers::ObserverDispatcher;
+use crate::questions::{OutsideInput, Questions};
+use crate::queue::{self, RunQueue};
+use crate::run_loop::{LoopParts, RunLoop};
+use crate::settings::{
+    EngineSettings, PURGE_ROWS, SHUTDOWN_MARGIN, SHUTDOWN_TOOL_WAIT, check_observer_name,
+};
+use crate::writer::{Command, Jobs, RunWriter};
+
+/// The engine of one process: it starts, owns, writes and finishes runs. Cheap to clone;
+/// clones share everything. The facade's `Runtime` holds one.
+#[derive(Clone)]
+pub struct Engine {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("worker_name", &self.inner.settings.worker_name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What every part of the engine shares.
+pub(crate) struct Inner {
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) translator: Arc<dyn EventTranslator>,
+    pub(crate) settings: Arc<EngineSettings>,
+    pub(crate) clock: LocalClock,
+    pub(crate) body: Arc<dyn RunBody>,
+    pub(crate) questions: Questions,
+    pub(crate) observers: ObserverDispatcher,
+    pub(crate) lease: Arc<Lease>,
+    pub(crate) health: Arc<Health>,
+    pub(crate) freeze: Freeze,
+    pub(crate) writer: mpsc::UnboundedSender<Command>,
+    /// The writer's jobs and cycle calls, for shutdown to wait for and stop.
+    pub(crate) jobs: Jobs,
+    /// Held by a sweep; shutdown takes it to stop the sweep between two actions (review E3).
+    pub(crate) sweeping: tokio::sync::Mutex<()>,
+    pub(crate) queue: RunQueue,
+    /// Raised whenever a run finished, was lost, let go or cancelled here; `RunHandle::wait`
+    /// watches it besides reading the store.
+    pub(crate) changed: watch::Sender<u64>,
+    /// The writer's task and the background loops.
+    pub(crate) background: Mutex<Vec<AbortHandle>>,
+    pub(crate) shut_down: OnceCell<()>,
+    /// `shutdown()` returned (or `shutdown_now()` ran): every call answers `SHUT_DOWN` (review
+    /// Q3, 7A.90).
+    pub(crate) done: std::sync::atomic::AtomicBool,
+}
+
+impl Inner {
+    /// `SHUT_DOWN` once the engine has shut down (review Q3, 7A.90).
+    pub(crate) fn open(&self) -> Result<()> {
+        if self.done.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::shut_down());
+        }
+        Ok(())
+    }
+
+    /// Marks the engine shut down and wakes every waiting handle, which then answers `SHUT_DOWN`.
+    fn mark_done(&self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify();
+    }
+
+    pub(crate) fn notify(&self) {
+        self.changed
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    pub(crate) fn abort_background(&self) {
+        for task in self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
+
+    /// One write cycle, as if `flush_interval` had passed; returns when it is over.
+    pub(crate) async fn cycle(&self) {
+        let (done, over) = oneshot::channel();
+        if self
+            .writer
+            .send(Command::Cycle(self.settings.flush_interval, Some(done)))
+            .is_ok()
+        {
+            let _ = over.await;
+        }
+    }
+}
+
+/// How long a stop waits for a running tool before its call is recorded `unknown` (7A.35).
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// Builds an [`Engine`]. `store` and `translator` are required; without a `body`, the agent
+/// loop runs the runs, and needs a model provider and an agent or a resolver.
+#[must_use]
+pub struct EngineBuilder {
+    store: Option<Arc<dyn Store>>,
+    clock: ClockOffset,
+    translator: Option<Arc<dyn EventTranslator>>,
+    observers: Vec<(String, Arc<dyn RunFinishedHandler>)>,
+    may_answer: Option<Arc<MayAnswerFn>>,
+    settings: EngineSettings,
+    body: Option<Arc<dyn RunBody>>,
+    manual: bool,
+    providers: Vec<Arc<dyn ModelProvider>>,
+    agents: Vec<Agent>,
+    resolver: Option<Arc<dyn AgentResolver>>,
+    gate: Option<Arc<AppGateFn>>,
+    data: DataMap,
+    policy: ContextPolicy,
+    speed: OutputSpeed,
+    cancel_grace: Duration,
+}
+
+impl EngineBuilder {
+    /// The store. Required.
+    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// The store's clock offset (zero in production). The engine's own clock follows it.
+    pub fn clock(mut self, clock: ClockOffset) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The translator of the output part. Required.
+    pub fn translator(mut self, translator: Arc<dyn EventTranslator>) -> Self {
+        self.translator = Some(translator);
+        self
+    }
+
+    /// A named observer (api.md `.observer(name, ..)`). A name is 1 to 64 printable ASCII
+    /// characters without spaces, and no two are the same; `start` checks.
+    pub fn observer(
+        mut self,
+        name: impl Into<String>,
+        handler: Arc<dyn RunFinishedHandler>,
+    ) -> Self {
+        self.observers.push((name.into(), handler));
+        self
+    }
+
+    /// Who may answer (api.md `.may_answer(f)`). Without it, the default rule.
+    pub fn may_answer(mut self, f: Arc<MayAnswerFn>) -> Self {
+        self.may_answer = Some(f);
+        self
+    }
+
+    /// The settings; `start` checks them.
+    pub fn settings(mut self, settings: EngineSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// What a run does once this process owns it. Required.
+    pub fn body(mut self, body: Arc<dyn RunBody>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Background loops off: the test drives the write cycle, the lease and the sweep.
+    #[cfg(feature = "testing")]
+    pub fn manual_ticks(mut self) -> Self {
+        self.manual = true;
+        self
+    }
+
+    /// A model provider. May be called several times; the first is the default (api.md "모델").
+    pub fn model_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
+        self.providers.push(provider);
+        self
+    }
+
+    /// A fixed agent, found by its key; used before the resolver (7A.1). Two with one key:
+    /// `start` refuses with `INVALID_ARGUMENT`.
+    pub fn agent(mut self, agent: Agent) -> Self {
+        self.agents.push(agent);
+        self
+    }
+
+    /// Puts an agent together for each run whose key has no fixed agent.
+    pub fn agent_resolver(mut self, resolver: Arc<dyn AgentResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// The application's gate (api.md `.gate(f)`).
+    pub fn gate(mut self, gate: Arc<AppGateFn>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// What tools read with `cx.data::<T>()`.
+    pub fn data(mut self, data: DataMap) -> Self {
+        self.data = data;
+        self
+    }
+
+    /// The context policy of an agent without its own. Default: `ContextPolicy::default()`.
+    pub fn context_policy(mut self, policy: ContextPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The output speed when neither the run, the agent nor the model gives one. Default:
+    /// unlimited.
+    pub fn output_speed(mut self, speed: OutputSpeed) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    /// How long a stop waits for a running tool (2 s), shortened for tests.
+    #[cfg(feature = "testing")]
+    pub fn cancel_grace(mut self, grace: Duration) -> Self {
+        self.cancel_grace = grace;
+        self
+    }
+
+    /// The agent loop, when no body was given (brief 2.1; 7A.48).
+    fn agent_loop(
+        providers: Vec<Arc<dyn ModelProvider>>,
+        agents: Vec<Agent>,
+        resolver: Option<Arc<dyn AgentResolver>>,
+        parts: (
+            Option<Arc<AppGateFn>>,
+            DataMap,
+            ContextPolicy,
+            OutputSpeed,
+            Duration,
+        ),
+    ) -> Result<Arc<dyn RunBody>> {
+        let (gate, data, policy, speed, cancel_grace) = parts;
+        if providers.is_empty() {
+            return Err(Error::invalid_argument(
+                "the agent loop needs a model provider",
+            ));
+        }
+        if agents.is_empty() && resolver.is_none() {
+            return Err(Error::invalid_argument(
+                "the agent loop needs an agent or an agent resolver",
+            ));
+        }
+        policy.compaction.validate()?;
+        policy.run_summary.validate()?;
+        speed.validate()?;
+        let mut fixed = HashMap::new();
+        for agent in agents {
+            let key = agent.key().clone();
+            if fixed.insert(key.clone(), agent).is_some() {
+                return Err(Error::invalid_argument(format!(
+                    "two agents have the key `{key}`"
+                )));
+            }
+        }
+        for provider in &providers {
+            // The provider's name is stored with every model call (2.12).
+            stonetread_core::limits::check_provider_name(provider.name())?;
+        }
+        let models = providers
+            .into_iter()
+            .fold(ModelRegistry::new(), ModelRegistry::provider);
+        Ok(Arc::new(RunLoop {
+            parts: Arc::new(LoopParts {
+                models,
+                agents: fixed,
+                resolver,
+                gate,
+                data,
+                policy,
+                speed,
+                cancel_grace,
+            }),
+        }))
+    }
+
+    /// Checks everything and starts the background tasks. `INVALID_ARGUMENT` names what is
+    /// wrong.
+    // Async in the brief's signature: phase 4's assembly of the agent loop awaits here.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn start(self) -> Result<Engine> {
+        let Self {
+            store,
+            clock,
+            translator,
+            observers,
+            may_answer,
+            settings,
+            body,
+            manual,
+            providers,
+            agents,
+            resolver,
+            gate,
+            data,
+            policy,
+            speed,
+            cancel_grace,
+        } = self;
+        let store = store.ok_or_else(|| Error::invalid_argument("an engine needs a store"))?;
+        let translator =
+            translator.ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
+        let body = match body {
+            Some(body) => body,
+            None => Self::agent_loop(
+                providers,
+                agents,
+                resolver,
+                (gate, data, policy, speed, cancel_grace),
+            )?,
+        };
+        settings.validate()?;
+        check_observers(observers.iter().map(|(name, _)| name.as_str()))?;
+
+        let settings = Arc::new(settings);
+        let clock = LocalClock::new(clock);
+        let freeze = Freeze::default();
+        let health = Arc::new(Health::new(clock.clone()));
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+        let lease = Arc::new(Lease::new(
+            store.clone(),
+            &settings,
+            clock.clone(),
+            health.clone(),
+            freeze.clone(),
+            writer_tx.clone(),
+        ));
+        let jobs = Jobs::new(
+            store.clone(),
+            translator.clone(),
+            health.clone(),
+            freeze.clone(),
+        );
+        let writer = RunWriter::new(jobs.clone(), lease.clone(), settings.flush_interval);
+        let inner = Arc::new(Inner {
+            questions: Questions::new(
+                store.clone(),
+                translator.clone(),
+                may_answer,
+                settings.client_tool_timeout,
+            ),
+            observers: ObserverDispatcher::new(
+                store.clone(),
+                observers,
+                health.clone(),
+                freeze.clone(),
+                clock.clone(),
+            ),
+            jobs,
+            sweeping: tokio::sync::Mutex::new(()),
+            queue: RunQueue::new(settings.max_concurrent_runs),
+            store,
+            translator,
+            settings,
+            clock,
+            body,
+            lease,
+            health,
+            freeze,
+            writer: writer_tx,
+            changed: watch::Sender::new(0),
+            background: Mutex::new(Vec::new()),
+            shut_down: OnceCell::new(),
+            done: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let mut background = vec![tokio::spawn(writer.run(writer_rx, !manual)).abort_handle()];
+        if !manual {
+            background.push(tokio::spawn(lease_loop(inner.clone())).abort_handle());
+            background.push(tokio::spawn(sweep_loop(inner.clone())).abort_handle());
+        }
+        *inner
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = background;
+        Ok(Engine { inner })
+    }
+}
+
+/// Every observer has a valid name, and no two have the same.
+fn check_observers<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for name in names {
+        check_observer_name(name)?;
+        if seen.contains(&name) {
+            return Err(Error::invalid_argument(format!(
+                "two observers are named `{name}`"
+            )));
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
+/// Renewals every third of the lease, and a look for stop requests every write cycle, on a
+/// task of their own so a slow write cycle does not delay them (storage.md "쓰기 주기": "담당
+/// 기한은 다른 연결에서 뒤로 미룬다").
+async fn lease_loop(inner: Arc<Inner>) {
+    let mut renew = tokio::time::interval(inner.settings.renew_every());
+    let mut cancels = tokio::time::interval(inner.settings.flush_interval);
+    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    cancels.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = renew.tick() => inner.lease.renew_now().await,
+            _ = cancels.tick() => inner.lease.check_cancels().await,
+        }
+    }
+}
+
+/// The sweep and the observer round, every `sweep_interval`.
+async fn sweep_loop(inner: Arc<Inner>) {
+    let mut interval = tokio::time::interval(inner.settings.sweep_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        // Shutdown holds this while it stops the sweep at a safe point (review E3).
+        let _sweeping = inner.sweeping.lock().await;
+        if inner.queue.is_closed() {
+            return;
+        }
+        queue::sweep(&inner).await;
+        // The deliveries run on their own; the next sweep does not wait for them.
+        drop(inner.observers.round().await);
+    }
+}
+
+impl Engine {
+    /// A builder with the default settings.
+    pub fn builder() -> EngineBuilder {
+        EngineBuilder {
+            store: None,
+            clock: ClockOffset::new(),
+            translator: None,
+            observers: Vec::new(),
+            may_answer: None,
+            settings: EngineSettings::default(),
+            body: None,
+            manual: false,
+            providers: Vec::new(),
+            agents: Vec::new(),
+            resolver: None,
+            gate: None,
+            data: DataMap::new(),
+            policy: ContextPolicy::default(),
+            speed: OutputSpeed::Unlimited,
+            cancel_grace: CANCEL_GRACE,
+        }
+    }
+
+    /// The name written as `lease_owner` (api.md `worker_name`).
+    #[must_use]
+    pub fn worker_name(&self) -> &str {
+        &self.inner.settings.worker_name
+    }
+
+    /// The store, for the reads the facade and the output part make. Writing goes through the
+    /// engine's methods only (overview.md "쓰는 것은 실행부 하나다").
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn Store> {
+        &self.inner.store
+    }
+
+    /// The engine's settings.
+    #[must_use]
+    pub fn settings(&self) -> &EngineSettings {
+        &self.inner.settings
+    }
+
+    /// api.md `run`: stores the request (or lets the queued run of the same agent and
+    /// requester take it) and starts the run here when it can start now. Returns at once.
+    pub async fn run(&self, request: RunRequest) -> Result<RunHandle> {
+        self.inner.open()?;
+        queue::request(&self.inner, request).await
+    }
+
+    /// The engine side of api.md `receive`: stores what the output part read from one AG-UI
+    /// request, all or nothing. Every message is stored with `by` as its author.
+    ///
+    /// The application's `may_answer` is awaited here, in the caller's call and outside any
+    /// run: a slow one makes this call slow and holds no run (phase 3's 7A.88).
+    pub async fn receive(
+        &self,
+        thread_id: &ThreadId,
+        incoming: Incoming,
+        by: &Author,
+    ) -> Result<Received> {
+        self.inner.open()?;
+        thread_id.validate()?;
+        by.validate()?;
+        let Incoming {
+            answers,
+            tool_results,
+            mut messages,
+            client_tools,
+        } = incoming;
+        for message in &mut messages {
+            if message.role != Role::User {
+                return Err(Error::invalid_argument(format!(
+                    "message `{}` is not a person's message: receive reads user messages only",
+                    message.id
+                )));
+            }
+            message.author = Some(by.clone());
+        }
+        validate_messages(&messages)?;
+        validate_answers(&answers)?;
+        validate_results(&tool_results)?;
+        let outcome = self
+            .inner
+            .questions
+            .record(OutsideInput {
+                thread_id: thread_id.clone(),
+                by: Some(by.clone()),
+                answers,
+                tool_results,
+                messages,
+                closed: ClosedQuestions::Skip,
+                client_tools: Some(client_tools.clone()),
+            })
+            .await?;
+        let continued = queue::start_continued(&self.inner, outcome.continued).await;
+        Ok(Received {
+            messages: outcome.messages.into_iter().map(|m| m.message).collect(),
+            answers: outcome
+                .answer_messages
+                .into_iter()
+                .map(|m| m.message)
+                .collect(),
+            client_tools,
+            continued,
+            skipped_answers: outcome.skipped,
+        })
+    }
+
+    /// api.md `append`: messages without a run. A message that answers a question that does
+    /// not wait must have an author. Returns the thread's last message seq.
+    pub async fn append(&self, thread_id: &ThreadId, messages: Vec<Message>) -> Result<u64> {
+        self.inner.open()?;
+        thread_id.validate()?;
+        validate_messages(&messages)?;
+        if let Some(message) = messages
+            .iter()
+            .find(|message| message.question_id.is_some() && message.author.is_none())
+        {
+            return Err(Error::invalid_argument(format!(
+                "message `{}` answers a question and has no author: the one who answers is its author",
+                message.id
+            )));
+        }
+        let outcome = self
+            .inner
+            .questions
+            .record(OutsideInput {
+                thread_id: thread_id.clone(),
+                by: None,
+                answers: Vec::new(),
+                tool_results: Vec::new(),
+                messages,
+                closed: ClosedQuestions::Skip,
+                client_tools: None,
+            })
+            .await?;
+        queue::start_continued(&self.inner, outcome.continued).await;
+        Ok(outcome.last_message_seq)
+    }
+
+    /// api.md `answer`. Returns the handle of the run that carries on (or reads) the first
+    /// answer.
+    ///
+    /// The application's `may_answer` is awaited here, in the caller's call and outside any
+    /// run: a slow one makes this call slow and holds no run (phase 3's 7A.88).
+    pub async fn answer(
+        &self,
+        thread_id: &ThreadId,
+        answers: Vec<Answer>,
+        by: &Author,
+    ) -> Result<RunHandle> {
+        self.inner.open()?;
+        thread_id.validate()?;
+        by.validate()?;
+        validate_answers(&answers)?;
+        let Some(first) = answers.first().map(|answer| answer.question_id.clone()) else {
+            return Err(Error::invalid_argument("answer was given no answer"));
+        };
+        let asked = self
+            .inner
+            .store
+            .questions(&stonetread_core::QuestionQuery {
+                ids: Some(vec![first.clone()]),
+                ..stonetread_core::QuestionQuery::new(thread_id)
+            })
+            .await?
+            .into_iter()
+            .next();
+        let outcome = self
+            .inner
+            .questions
+            .record(OutsideInput {
+                thread_id: thread_id.clone(),
+                by: Some(by.clone()),
+                answers,
+                tool_results: Vec::new(),
+                messages: Vec::new(),
+                closed: ClosedQuestions::Fail,
+                client_tools: None,
+            })
+            .await?;
+        let handles = queue::start_continued(&self.inner, outcome.continued).await;
+        // The run that carries the first answer on (brief 7A.31).
+        match pick_carrying(&self.inner, asked.as_ref(), &handles).await {
+            Some(handle) => Ok(handle),
+            None => Err(Error::question_not_pending(&first)),
+        }
+    }
+
+    /// api.md `submit_tool_results`. One handle per run that carries on.
+    pub async fn submit_tool_results(
+        &self,
+        thread_id: &ThreadId,
+        results: Vec<ClientToolResult>,
+    ) -> Result<Vec<RunHandle>> {
+        self.inner.open()?;
+        thread_id.validate()?;
+        validate_results(&results)?;
+        let outcome = self
+            .inner
+            .questions
+            .record(OutsideInput {
+                thread_id: thread_id.clone(),
+                by: None,
+                answers: Vec::new(),
+                tool_results: results,
+                messages: Vec::new(),
+                closed: ClosedQuestions::Skip,
+                client_tools: None,
+            })
+            .await?;
+        Ok(queue::start_continued(&self.inner, outcome.continued).await)
+    }
+
+    /// api.md `cancel(&run)`: one `Store::cancel`, with no read before it. The store follows a
+    /// merged run to the run it was merged into (brief 7A.40) and applies the stop to that run,
+    /// to the run it continues and to every run that continues it (core X1).
+    pub async fn cancel(&self, run: &RunRef) -> Result<()> {
+        self.inner.open()?;
+        run.thread_id.validate()?;
+        run.run_id.validate()?;
+        let outcome = self
+            .inner
+            .questions
+            .cancel(CancelTarget::Run(run.clone()))
+            .await?;
+        self.stopped(&outcome);
+        Ok(())
+    }
+
+    /// api.md `cancel_thread`: every run of the thread. A thread that does not exist yet is
+    /// `Ok(())`: there is nothing to stop.
+    pub async fn cancel_thread(&self, thread_id: &ThreadId) -> Result<()> {
+        self.inner.open()?;
+        thread_id.validate()?;
+        let outcome = match self
+            .inner
+            .questions
+            .cancel(CancelTarget::Thread(thread_id.clone()))
+            .await
+        {
+            Ok(outcome) => outcome,
+            // A thread that does not exist yet has nothing to stop (review A7/Q4, 7A.89).
+            Err(error) if error.code() == stonetread_core::ErrorCode::ThreadNotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        self.stopped(&outcome);
+        Ok(())
+    }
+
+    /// A stop received here is told to the runs this process holds at once (runtime.md "중지":
+    /// "run을 돌리는 pod가 받은 중지는 바로 알린다"); other owners see it within a write cycle. The
+    /// runs asked to stop may be others than the one named (a carrier, a merging run).
+    fn stopped(&self, outcome: &CancelOutcome) {
+        for run in &outcome.requested {
+            if let Some(signals) = self.inner.lease.signals(run) {
+                signals.fire_cancel();
+            }
+        }
+        if !outcome.cancelled.is_empty() {
+            self.inner.notify();
+        }
+    }
+
+    /// A handle on a run this process may never have seen (phase 3 2.2, 7A.92): one read of its
+    /// row. Its `status` is the status at that read; `wait()` and `current_status()` are the
+    /// usual ones. An unknown thread or run, or a purged thread, is `RUN_NOT_FOUND`. A read: it
+    /// works after shutdown too.
+    pub async fn run_handle(&self, run: &RunRef) -> Result<RunHandle> {
+        run.thread_id.validate()?;
+        run.run_id.validate()?;
+        match self.inner.store.run(run).await? {
+            Some(record) => Ok(RunHandle::new(&self.inner, &record)),
+            None => Err(Error::run_not_found(&run.thread_id, &run.run_id)),
+        }
+    }
+
+    /// The remembered approvals that match (api.md `grants`).
+    pub async fn grants(&self, query: &GrantQuery) -> Result<Vec<Grant>> {
+        if let Some(author) = &query.granted_by {
+            author.validate()?;
+        }
+        if let Some(agent) = &query.agent {
+            agent.validate()?;
+        }
+        if let Some(thread) = &query.thread {
+            thread.validate()?;
+        }
+        self.inner.store.grants(query).await
+    }
+
+    /// Puts in a remembered approval without a question (api.md `grant`). An unknown thread is
+    /// `THREAD_NOT_FOUND`, a deleted one `THREAD_DELETED`; an archived one is allowed.
+    pub async fn grant(&self, grant: NewGrant) -> Result<Grant> {
+        self.inner.open()?;
+        grant.validate()?;
+        self.inner.store.put_grant(grant).await
+    }
+
+    /// Revokes a remembered approval. Revoking one that is revoked or unknown is `Ok` (brief
+    /// 7A.41).
+    pub async fn revoke_grant(&self, grant_id: GrantId, by: &Author) -> Result<()> {
+        self.inner.open()?;
+        by.validate()?;
+        self.inner
+            .store
+            .revoke_grant(grant_id, by)
+            .await
+            .map(|_| ())
+    }
+
+    /// api.md `archive_thread`: no run starts in it any more.
+    pub async fn archive_thread(&self, thread_id: &ThreadId) -> Result<()> {
+        self.inner.open()?;
+        thread_id.validate()?;
+        self.inner.store.archive_thread(thread_id).await
+    }
+
+    /// api.md `delete_thread`: marks the thread and stops it, then purges its contents in
+    /// chunks until nothing is left. Called again on a deleted thread, it purges what is left
+    /// (storage.md "보관과 삭제"). The purge starts only once the mark succeeded: on a thread
+    /// that is not deleted it would be refused.
+    pub async fn delete_thread(&self, thread_id: &ThreadId) -> Result<()> {
+        self.inner.open()?;
+        thread_id.validate()?;
+        let outcome = self.inner.questions.delete_thread(thread_id).await?;
+        self.stopped(&outcome);
+        while self.inner.store.purge_thread(thread_id, PURGE_ROWS).await? {}
+        Ok(())
+    }
+
+    /// For `stonetread::testing::observers_delivered`: returns once no observer row is left
+    /// undelivered (abandoned rows do not count). Looks every write cycle.
+    pub async fn observers_delivered(&self) -> Result<()> {
+        // After shutdown nothing is delivered here any more: nothing to wait for.
+        if self.inner.open().is_err() {
+            return Ok(());
+        }
+        while self.inner.store.undelivered_observers().await? > 0 {
+            tokio::time::sleep(self.inner.settings.flush_interval).await;
+        }
+        Ok(())
+    }
+
+    /// runtime.md "배포할 때": starts nothing more, lets every run finish the step it is in until
+    /// `shutdown_timeout`, aborts what did not, writes one last cycle, lets go of every run,
+    /// waits for the observers in flight until the same deadline, and stops. Idempotent.
+    pub async fn shutdown(&self) {
+        let inner = &self.inner;
+        inner
+            .shut_down
+            .get_or_init(|| async {
+                // One deadline for everything (the phase 3 brief's 3.7 "shutdown"; review E3, E4).
+                let now = tokio::time::Instant::now();
+                let deadline = now
+                    .checked_add(inner.settings.shutdown_timeout)
+                    .unwrap_or(now + Duration::from_hours(24));
+                // 1. No start or takeover begins; the sweep stops between two actions.
+                inner.queue.close();
+                let sweeping = inner.sweeping.lock().await;
+                // 2. Every held run, and any held from now on, is told to release.
+                inner.lease.release_signal_all();
+                // 3. The bodies and the deliveries in flight, until the deadline.
+                if !inner.queue.wait_bodies(deadline).await {
+                    tracing::warn!("shutdown_timeout passed; the runs still working are stopped");
+                }
+                inner.observers.wait(deadline).await;
+                // 4. At the deadline: text out, tools told, deliveries stopped; the bodies get
+                // `SHUTDOWN_TOOL_WAIT` to write what their tools said, then are stopped.
+                let _ = inner.writer.send(Command::HurryAll);
+                inner.lease.deadline_all();
+                inner.observers.abort_all();
+                let _ = inner.queue.wait_bodies(deadline + SHUTDOWN_TOOL_WAIT).await;
+                inner.queue.abort_bodies();
+                // 5. Until the deadline plus the margin: the finishes and drains, the write
+                // jobs, one last cycle, the releases.
+                let last = deadline + SHUTDOWN_MARGIN;
+                inner.queue.wait_supervisors(last).await;
+                inner.jobs.wait(last).await;
+                let _ = tokio::time::timeout_at(last, inner.cycle()).await;
+                let _ = tokio::time::timeout_at(last, inner.lease.release_all()).await;
+                // 6. What still runs stops here, whatever the store does.
+                inner.queue.abort_supervisors();
+                inner.jobs.abort();
+                inner.abort_background();
+                drop(sweeping);
+                // 7. Every call answers SHUT_DOWN from now on, and every waiting handle too.
+                inner.mark_done();
+            })
+            .await;
+    }
+
+    /// The facade's `Drop` of its last `Runtime` (review F1, 7A.91): at once and without
+    /// waiting, nothing starts and nothing is taken over; every body here is stopped with its
+    /// tools; each run held here is let go (`HandOver`) by a task on the current tokio runtime,
+    /// when there is one, which this call does not wait for; then every call answers `SHUT_DOWN`.
+    /// The writes in flight are cut, so another process takes the runs over from what the store
+    /// has. Idempotent; nothing to do after `shutdown()`.
+    pub fn shutdown_now(&self) {
+        let inner = &self.inner;
+        if inner.open().is_err() {
+            return;
+        }
+        inner.queue.close();
+        inner.abort_background();
+        let held = inner.lease.runs().len();
+        inner.queue.abort_bodies();
+        inner.queue.abort_supervisors();
+        inner.observers.abort_all();
+        inner.jobs.abort();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let releasing = inner.clone();
+            runtime.spawn(async move { releasing.lease.release_all().await });
+        }
+        if held > 0 {
+            tracing::warn!(
+                runs = held,
+                "the engine was dropped without shutdown(); its runs are let go and will be taken over"
+            );
+        }
+        inner.mark_done();
+    }
+}
+
+/// The handle of the run that carries on the first answer: of the asking agent, for its asking
+/// run's requester; else the first run that carries on.
+async fn pick_carrying(
+    inner: &Arc<Inner>,
+    asked: Option<&stonetread_core::QuestionRecord>,
+    handles: &[RunHandle],
+) -> Option<RunHandle> {
+    let question = asked?;
+    for handle in handles {
+        if let Ok(Some(record)) = inner.store.run(&handle.run_ref()).await
+            && record.agent == question.agent
+            && record.requested_by == question.body.requested_by
+        {
+            return Some(handle.clone());
+        }
+    }
+    if let Some(first) = handles.first() {
+        return Some(first.clone());
+    }
+    // Nothing was queued: the asking run itself reads the answer (core C3).
+    let asking = RunRef {
+        thread_id: question.thread_id.clone(),
+        run_id: question.run_id.clone(),
+    };
+    match inner.store.run(&asking).await {
+        Ok(Some(record)) if record.status == RunStatus::Running => {
+            Some(RunHandle::new(inner, &record))
+        }
+        _ => None,
+    }
+}
+
+/// The ids and authors of messages (`INVALID_ID`).
+pub(crate) fn validate_messages(messages: &[Message]) -> Result<()> {
+    for message in messages {
+        message.id.validate()?;
+        if let Some(author) = &message.author {
+            author.validate()?;
+        }
+        if let Some(question) = &message.question_id {
+            question.validate()?;
+        }
+        if let Some(call) = &message.tool_call_id {
+            call.validate()?;
+        }
+        if let Some(agent) = &message.for_agent {
+            agent.validate()?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_answers(answers: &[Answer]) -> Result<()> {
+    answers
+        .iter()
+        .try_for_each(|answer| answer.question_id.validate())
+}
+
+fn validate_results(results: &[ClientToolResult]) -> Result<()> {
+    for result in results {
+        result.tool_call_id.validate()?;
+        if let Some(message) = &result.message_id {
+            message.validate()?;
+        }
+    }
+    Ok(())
+}

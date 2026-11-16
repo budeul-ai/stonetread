@@ -1,0 +1,218 @@
+//! `RunHandle`, and building a `RunResult` and a `FinishedRun` from the store (api.md "메시지,
+//! run, 구독"; runtime.md "연결과 따로 산다").
+
+use std::fmt;
+use std::sync::Arc;
+
+use stonetread_core::{
+    Error, ErrorCode, FinishedRun, Message, MessageQuery, Outcome, QuestionQuery, QuestionRecord,
+    QuestionStatus, Result, RunId, RunRecord, RunRef, RunResult, RunStatus, RunsOn, Store,
+    ThreadId, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus, split_toolset_tool,
+};
+
+use crate::engine::Inner;
+use crate::plans::failed_without_error;
+use crate::settings::WAIT_POLL_MAX;
+
+/// A run that exists. The run goes on whether or not this is kept.
+#[derive(Clone)]
+pub struct RunHandle {
+    /// The thread.
+    pub thread_id: ThreadId,
+    /// The run.
+    pub run_id: RunId,
+    /// The status when the handle was made.
+    pub status: RunStatus,
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for RunHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunHandle")
+            .field("thread_id", &self.thread_id)
+            .field("run_id", &self.run_id)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RunHandle {
+    pub(crate) fn new(inner: &Arc<Inner>, record: &RunRecord) -> Self {
+        Self {
+            thread_id: record.thread_id.clone(),
+            run_id: record.run_id.clone(),
+            status: record.status,
+            inner: inner.clone(),
+        }
+    }
+
+    /// The run, by its thread and id.
+    #[must_use]
+    pub fn run_ref(&self) -> RunRef {
+        RunRef {
+            thread_id: self.thread_id.clone(),
+            run_id: self.run_id.clone(),
+        }
+    }
+
+    /// The run's status as the store has it now: `Merged` for a run another took (`wait`
+    /// follows it), `RUN_NOT_FOUND` when its thread was purged. A read: it works after the engine
+    /// shut down (review F19, 7A.90).
+    pub async fn current_status(&self) -> Result<RunStatus> {
+        let run = self.run_ref();
+        match self.inner.store.run(&run).await? {
+            Some(record) => Ok(record.status),
+            None => Err(Error::run_not_found(&run.thread_id, &run.run_id)),
+        }
+    }
+
+    /// Waits for the run to end and returns its result. A merged run is followed to the run
+    /// that merged it, and that run's result is returned (runtime.md "합쳐진 run의 handle이면
+    /// 합친 run이 끝나기를 기다린다"). Does not wait for observers. The run may finish on
+    /// another process: besides this engine's own notice, the store is read again from every
+    /// write cycle up to every second.
+    pub async fn wait(&self) -> Result<RunResult> {
+        let store = self.inner.store.clone();
+        let mut changed = self.inner.changed.subscribe();
+        let mut poll = self.inner.settings.flush_interval;
+        let mut current = self.run_ref();
+        loop {
+            changed.mark_unchanged();
+            match store.run(&current).await {
+                Ok(Some(record)) => {
+                    if record.status == RunStatus::Merged
+                        && let Some(into) = record.merged_into.clone()
+                    {
+                        current.run_id = into;
+                        continue;
+                    }
+                    if record.status.is_finished() {
+                        return run_result(&*store, &record).await;
+                    }
+                    // A run not finished when the engine has shut down is not waited for here
+                    // (review Q3, 7A.90): another process carries it on.
+                    self.inner.open()?;
+                }
+                Ok(None) => return Err(Error::run_not_found(&current.thread_id, &current.run_id)),
+                // A store that fails for a while does not end the wait (runtime.md "담당을 잃은
+                // run의 handle은 저장소를 보며 계속 기다린다").
+                Err(error) if error.code() == ErrorCode::StoreFailed => {
+                    self.inner.open()?;
+                    tracing::warn!(%error, "a waiting handle could not read its run");
+                }
+                Err(error) => return Err(error),
+            }
+            let _ = tokio::time::timeout(poll, changed.changed()).await;
+            poll = (poll * 2).min(WAIT_POLL_MAX);
+        }
+    }
+}
+
+/// The result of a finished run, as the store has it.
+pub(crate) async fn run_result(store: &dyn Store, record: &RunRecord) -> Result<RunResult> {
+    let pending = pending_questions(store, record).await?;
+    let messages = run_messages(store, record).await?;
+    let calls = store
+        .tool_calls(&ToolCallQuery {
+            run: Some(record.run_id.clone()),
+            statuses: vec![ToolCallStatus::AwaitingClient],
+            ..ToolCallQuery::new(&record.thread_id)
+        })
+        .await?;
+    Ok(RunResult {
+        outcome: outcome(record, &pending),
+        messages,
+        usage: record.totals.map_or_default(|totals| totals.usage),
+        client_tool_calls: calls.iter().map(tool_call).collect(),
+        pending_questions: pending.iter().map(QuestionRecord::to_pending).collect(),
+    })
+}
+
+/// What an observer is given about a finished run.
+pub(crate) async fn finished_run(store: &dyn Store, record: &RunRecord) -> Result<FinishedRun> {
+    let pending = if record.status == RunStatus::Interrupted {
+        pending_questions(store, record).await?
+    } else {
+        Vec::new()
+    };
+    let messages = run_messages(store, record).await?;
+    let started_at = record.started_at.unwrap_or(record.created_at);
+    Ok(FinishedRun::new(
+        record.run_id.clone(),
+        record.thread_id.clone(),
+        record.agent.clone(),
+        crate::plans::requester(record),
+        outcome(record, &pending),
+        record.summary.clone(),
+        record.totals.map_or_default(|totals| totals.usage),
+        started_at,
+        record.finished_at.unwrap_or(started_at),
+        messages,
+    ))
+}
+
+/// Every pending question the run asked, blocking or not. `QuestionQuery` has no run filter:
+/// the agent's are read and the run's kept.
+async fn pending_questions(store: &dyn Store, record: &RunRecord) -> Result<Vec<QuestionRecord>> {
+    Ok(store
+        .questions(&QuestionQuery {
+            agent: Some(record.agent.clone()),
+            status: Some(QuestionStatus::Pending),
+            ..QuestionQuery::new(&record.thread_id)
+        })
+        .await?
+        .into_iter()
+        .filter(|question| question.run_id == record.run_id)
+        .collect())
+}
+
+async fn run_messages(store: &dyn Store, record: &RunRecord) -> Result<Vec<Message>> {
+    Ok(store
+        .messages(&MessageQuery {
+            run: Some(record.run_id.clone()),
+            ..MessageQuery::new(&record.thread_id)
+        })
+        .await?
+        .into_iter()
+        .map(|stored| stored.message)
+        .collect())
+}
+
+/// How the run ended, from its status: an interrupted run carries its blocking approvals,
+/// inputs and retries that are still pending.
+fn outcome(record: &RunRecord, pending: &[QuestionRecord]) -> Outcome {
+    match record.status {
+        RunStatus::Interrupted => Outcome::Interrupted(
+            pending
+                .iter()
+                .filter(|question| question.is_interrupt())
+                .map(QuestionRecord::to_pending)
+                .collect(),
+        ),
+        RunStatus::Cancelled => Outcome::Cancelled,
+        RunStatus::Failed => Outcome::Failed(
+            record
+                .error
+                .clone()
+                .unwrap_or_else(|| Error::internal(failed_without_error())),
+        ),
+        RunStatus::Succeeded | RunStatus::Queued | RunStatus::Running | RunStatus::Merged => {
+            Outcome::Succeeded
+        }
+    }
+}
+
+fn tool_call(record: &ToolCallRecord) -> ToolCall {
+    let toolset = (record.runs_on == RunsOn::Toolset)
+        .then(|| split_toolset_tool(&record.name).map(|(toolset, _)| toolset.to_owned()))
+        .flatten();
+    ToolCall {
+        id: record.tool_call_id.clone(),
+        name: record.name.clone(),
+        arguments: record.arguments.clone(),
+        runs_on: record.runs_on,
+        toolset,
+        account: record.account.clone(),
+        account_owner: None,
+    }
+}

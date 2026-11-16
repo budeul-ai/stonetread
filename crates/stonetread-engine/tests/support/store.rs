@@ -1,0 +1,872 @@
+//! `TestStore`: a `Store` that forwards to another, records every call (the brief's
+//! `RecordingStore`) and can be told to fail or hold the next call of a method (its
+//! `FaultyStore`). One per engine, so a fault hits one process only.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use stonetread_core::*;
+
+use super::hold::Hold;
+
+/// What to do to a call.
+#[derive(Clone)]
+pub enum Fault {
+    /// Fail before the call reaches the store.
+    Before,
+    /// Make the call, then report `STORE_FAILED` (a lost reply).
+    AfterCommit,
+    /// Hold the call until the hold is released, then make it.
+    Hold(Hold),
+    /// Hold the call until released, make it, then report `STORE_FAILED` (a lost reply).
+    HoldThenLose(Hold),
+    /// Refuse the call with this code, as a store refuses a write it finds wrong.
+    Refuse(ErrorCode),
+}
+
+/// One recorded call.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub method: &'static str,
+    /// The run a run's method names; for `flush_events`, every batch's run with its fence.
+    pub runs: Vec<(RunRef, Option<Fence>)>,
+    pub roles: Vec<Role>,
+    pub ok: bool,
+    pub started: Instant,
+    pub ended: Instant,
+    /// For `finish_run`: how many events it was given.
+    pub events: usize,
+}
+
+#[derive(Default)]
+struct Faults {
+    next: HashMap<&'static str, VecDeque<Fault>>,
+    always: HashMap<&'static str, Fault>,
+    /// A fault met after this many calls have passed.
+    later: HashMap<&'static str, (usize, Fault)>,
+}
+
+pub struct TestStore {
+    inner: Arc<dyn Store>,
+    calls: Mutex<Vec<Call>>,
+    inputs: Mutex<Vec<InputOutcome>>,
+    faults: Mutex<Faults>,
+    in_flight: Mutex<HashMap<RunRef, usize>>,
+    overlaps: Mutex<Vec<RunRef>>,
+    /// Answered questions read back with an answer that is not an answer's stored form.
+    corrupt_answers: Mutex<bool>,
+    /// How every `release_run` let go, in order.
+    releases: Mutex<Vec<Release>>,
+    /// The error text of every `observer_failed`, in order.
+    observer_errors: Mutex<Vec<String>>,
+    /// Of every `post_question`: whether it carried a call's result, and its card's id.
+    posts: Mutex<Vec<(bool, stonetread_core::MessageId)>>,
+}
+
+/// Any method, for `fail_next`.
+pub const ANY: &str = "*";
+
+impl TestStore {
+    pub fn new(inner: Arc<dyn Store>) -> Self {
+        Self {
+            inner,
+            calls: Mutex::new(Vec::new()),
+            inputs: Mutex::new(Vec::new()),
+            faults: Mutex::new(Faults::default()),
+            in_flight: Mutex::new(HashMap::new()),
+            overlaps: Mutex::new(Vec::new()),
+            corrupt_answers: Mutex::new(false),
+            releases: Mutex::new(Vec::new()),
+            observer_errors: Mutex::new(Vec::new()),
+            posts: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// How every `release_run` let go, in order.
+    /// Of every `post_question`: whether it carried a call's result, and its card's id.
+    pub fn posts(&self) -> Vec<(bool, stonetread_core::MessageId)> {
+        self.posts.lock().unwrap().clone()
+    }
+
+    pub fn observer_errors(&self) -> Vec<String> {
+        self.observer_errors.lock().unwrap().clone()
+    }
+
+    pub fn releases(&self) -> Vec<Release> {
+        self.releases.lock().unwrap().clone()
+    }
+
+    /// From now on, answered questions read back with an answer no `Answer::from_stored` reads.
+    pub fn corrupt_answers(&self) {
+        *self.corrupt_answers.lock().unwrap() = true;
+    }
+
+    /// The next call of `method` (or of any method, with [`ANY`]) meets `fault`.
+    pub fn fault_next(&self, method: &'static str, fault: Fault) {
+        self.faults
+            .lock()
+            .unwrap()
+            .next
+            .entry(method)
+            .or_default()
+            .push_back(fault);
+    }
+
+    /// The call of `method` after `pass` calls have gone through meets `fault`.
+    pub fn fault_later(&self, method: &'static str, pass: usize, fault: Fault) {
+        self.faults
+            .lock()
+            .unwrap()
+            .later
+            .insert(method, (pass, fault));
+    }
+
+    /// What every `record_input` that succeeded returned, in order.
+    pub fn inputs(&self) -> Vec<InputOutcome> {
+        self.inputs.lock().unwrap().clone()
+    }
+
+    /// Every call of `method` meets `fault` until [`heal`](Self::heal).
+    pub fn fault_always(&self, method: &'static str, fault: Fault) {
+        self.faults.lock().unwrap().always.insert(method, fault);
+    }
+
+    pub fn heal(&self) {
+        let mut faults = self.faults.lock().unwrap();
+        faults.next.clear();
+        faults.always.clear();
+        faults.later.clear();
+    }
+
+    /// Holds the next call of `method` and returns the hold.
+    pub fn hold_next(&self, method: &'static str) -> Hold {
+        let hold = Hold::new();
+        self.fault_next(method, Fault::Hold(hold.clone()));
+        hold
+    }
+
+    fn take_fault(&self, method: &'static str) -> Option<Fault> {
+        let mut faults = self.faults.lock().unwrap();
+        if let Some(fault) = faults.always.get(method) {
+            return Some(fault.clone());
+        }
+        if let Some((pass, _)) = faults.later.get_mut(method) {
+            if *pass == 0 {
+                return faults.later.remove(method).map(|(_, fault)| fault);
+            }
+            *pass -= 1;
+        }
+        for key in [method, ANY] {
+            if let Some(fault) = faults.next.get_mut(key).and_then(VecDeque::pop_front) {
+                return Some(fault);
+            }
+        }
+        None
+    }
+
+    pub fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub fn calls_of(&self, method: &str) -> Vec<Call> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.method == method)
+            .collect()
+    }
+
+    pub fn count(&self, method: &str) -> usize {
+        self.calls_of(method).len()
+    }
+
+    pub fn forget(&self) {
+        self.calls.lock().unwrap().clear();
+    }
+
+    /// The fences of every fenced call made for `run`, in order.
+    pub fn fences(&self, run: &RunRef) -> Vec<(&'static str, Fence)> {
+        self.calls()
+            .into_iter()
+            .flat_map(|call| {
+                call.runs
+                    .iter()
+                    .filter(|(called, fence)| called == run && fence.is_some())
+                    .map(|(_, fence)| (call.method, fence.unwrap()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The runs that had two calls in flight at once.
+    pub fn overlaps(&self) -> Vec<RunRef> {
+        self.overlaps.lock().unwrap().clone()
+    }
+
+    async fn call<T>(
+        &self,
+        method: &'static str,
+        runs: Vec<(RunRef, Option<Fence>)>,
+        roles: Vec<Role>,
+        events: usize,
+        future: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let started = Instant::now();
+        let fault = self.take_fault(method);
+        {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            for (run, fence) in &runs {
+                if fence.is_none() {
+                    continue;
+                }
+                let count = in_flight.entry(run.clone()).or_default();
+                if *count > 0 {
+                    self.overlaps.lock().unwrap().push(run.clone());
+                }
+                *count += 1;
+            }
+        }
+        let result = match fault {
+            Some(Fault::Before) => Err(Error::store(format!("{method}: failed before the store"))),
+            Some(Fault::Refuse(code)) => {
+                Err(Error::new(code, format!("{method}: refused by the test")))
+            }
+            Some(Fault::AfterCommit) => future
+                .await
+                .and_then(|_| Err(Error::store(format!("{method}: the reply was lost")))),
+            Some(Fault::Hold(hold)) => {
+                hold.wait().await;
+                future.await
+            }
+            Some(Fault::HoldThenLose(hold)) => {
+                hold.wait().await;
+                future
+                    .await
+                    .and_then(|_| Err(Error::store(format!("{method}: the reply was lost"))))
+            }
+            None => future.await,
+        };
+        {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            for (run, fence) in &runs {
+                if fence.is_some()
+                    && let Some(count) = in_flight.get_mut(run)
+                {
+                    *count -= 1;
+                }
+            }
+        }
+        self.calls.lock().unwrap().push(Call {
+            method,
+            runs,
+            roles,
+            ok: result.is_ok(),
+            started,
+            ended: Instant::now(),
+            events,
+        });
+        result
+    }
+}
+
+fn of(run: &RunRef) -> Vec<(RunRef, Option<Fence>)> {
+    vec![(run.clone(), None)]
+}
+
+fn fenced(run: &RunRef, fence: Fence) -> Vec<(RunRef, Option<Fence>)> {
+    vec![(run.clone(), Some(fence))]
+}
+
+impl Store for TestStore {
+    fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
+        Box::pin(self.call("now", vec![], vec![], 0, self.inner.now()))
+    }
+    fn request_run<'a>(
+        &'a self,
+        request: NewRun,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, RunRequested> {
+        Box::pin(self.call(
+            "request_run",
+            vec![],
+            vec![],
+            0,
+            self.inner.request_run(request, plan),
+        ))
+    }
+    fn record_input<'a>(
+        &'a self,
+        input: ThreadInput,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, InputOutcome> {
+        Box::pin(async move {
+            let outcome = self
+                .call(
+                    "record_input",
+                    vec![],
+                    vec![],
+                    0,
+                    self.inner.record_input(input, plan),
+                )
+                .await;
+            if let Ok(outcome) = &outcome {
+                self.inputs.lock().unwrap().push(outcome.clone());
+            }
+            outcome
+        })
+    }
+    fn cancel<'a>(
+        &'a self,
+        target: CancelTarget,
+        timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
+        Box::pin(self.call(
+            "cancel",
+            vec![],
+            vec![],
+            0,
+            self.inner.cancel(target, timeout, plan),
+        ))
+    }
+    fn cancel_requests<'a>(&'a self, runs: &'a [RunRef]) -> StoreFuture<'a, Vec<RunRef>> {
+        Box::pin(self.call(
+            "cancel_requests",
+            vec![],
+            vec![],
+            0,
+            self.inner.cancel_requests(runs),
+        ))
+    }
+    fn expire_question<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        question_id: &'a QuestionId,
+        timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<ExpiredQuestion>> {
+        Box::pin(
+            self.call(
+                "expire_question",
+                vec![],
+                vec![],
+                0,
+                self.inner
+                    .expire_question(thread_id, question_id, timeout, plan),
+            ),
+        )
+    }
+    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
+        Box::pin(self.call(
+            "queue_continuations",
+            vec![],
+            vec![],
+            0,
+            self.inner.queue_continuations(limit),
+        ))
+    }
+    fn start_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        start: RunStartWrite,
+    ) -> StoreFuture<'a, StartOutcome> {
+        Box::pin(self.call(
+            "start_run",
+            of(run),
+            vec![],
+            0,
+            self.inner.start_run(run, start),
+        ))
+    }
+    fn take_over<'a>(
+        &'a self,
+        run: &'a RunRef,
+        owner: &'a str,
+        d: Duration,
+    ) -> StoreFuture<'a, Option<RunRecord>> {
+        Box::pin(self.call(
+            "take_over",
+            of(run),
+            vec![],
+            0,
+            self.inner.take_over(run, owner, d),
+        ))
+    }
+    fn renew_leases<'a>(
+        &'a self,
+        owner: &'a str,
+        runs: &'a [(RunRef, u32)],
+        d: Duration,
+    ) -> StoreFuture<'a, Vec<LeaseState>> {
+        let named = runs.iter().map(|(run, _)| (run.clone(), None)).collect();
+        Box::pin(self.call(
+            "renew_leases",
+            named,
+            vec![],
+            0,
+            self.inner.renew_leases(owner, runs, d),
+        ))
+    }
+    fn release_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        owner: &'a str,
+        attempt: u32,
+        how: Release,
+    ) -> StoreFuture<'a, ()> {
+        self.releases.lock().unwrap().push(how);
+        Box::pin(self.call(
+            "release_run",
+            of(run),
+            vec![],
+            0,
+            self.inner.release_run(run, owner, attempt, how),
+        ))
+    }
+    fn prepare_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        preparation: RunPreparation,
+    ) -> StoreFuture<'a, Fenced<Prepared>> {
+        Box::pin(self.call(
+            "prepare_run",
+            fenced(run, fence),
+            vec![],
+            0,
+            self.inner.prepare_run(run, fence, preparation),
+        ))
+    }
+    fn begin_step<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        step: StepStart,
+    ) -> StoreFuture<'a, Fenced<StepInput>> {
+        Box::pin(self.call(
+            "begin_step",
+            fenced(run, fence),
+            vec![],
+            0,
+            self.inner.begin_step(run, fence, step),
+        ))
+    }
+    fn write_step<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        step: StepWrite,
+    ) -> StoreFuture<'a, Fenced<StepWritten>> {
+        let events = step.events.len();
+        Box::pin(self.call(
+            "write_step",
+            fenced(run, fence),
+            vec![],
+            events,
+            self.inner.write_step(run, fence, step),
+        ))
+    }
+    fn start_tool_calls<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        calls: Vec<ToolCallStart>,
+    ) -> StoreFuture<'a, Fenced<Vec<ToolCallStarted>>> {
+        Box::pin(self.call(
+            "start_tool_calls",
+            fenced(run, fence),
+            vec![],
+            0,
+            self.inner.start_tool_calls(run, fence, calls),
+        ))
+    }
+    fn update_tool_calls<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        updates: Vec<ToolCallUpdate>,
+        events: Vec<EventDraft>,
+    ) -> StoreFuture<'a, Fenced<Vec<bool>>> {
+        let count = events.len();
+        Box::pin(self.call(
+            "update_tool_calls",
+            fenced(run, fence),
+            vec![],
+            count,
+            self.inner.update_tool_calls(run, fence, updates, events),
+        ))
+    }
+    fn post_question<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        post: PostQuestion,
+    ) -> StoreFuture<'a, Fenced<PostedQuestion>> {
+        self.posts
+            .lock()
+            .unwrap()
+            .push((post.result.is_some(), post.card.id.clone()));
+        Box::pin(self.call(
+            "post_question",
+            fenced(run, fence),
+            vec![],
+            0,
+            self.inner.post_question(run, fence, post),
+        ))
+    }
+    fn flush_events(&self, batches: Vec<EventBatch>) -> StoreFuture<'_, Vec<Fenced<EventRange>>> {
+        let runs = batches
+            .iter()
+            .map(|batch| (batch.run.clone(), Some(batch.fence)))
+            .collect();
+        let events = batches.iter().map(|batch| batch.events.len()).sum();
+        Box::pin(self.call(
+            "flush_events",
+            runs,
+            vec![],
+            events,
+            self.inner.flush_events(batches),
+        ))
+    }
+    fn save_compaction<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        compaction: NewCompaction,
+    ) -> StoreFuture<'a, Fenced<()>> {
+        Box::pin(self.call(
+            "save_compaction",
+            fenced(run, fence),
+            vec![],
+            0,
+            self.inner.save_compaction(run, fence, compaction),
+        ))
+    }
+    fn start_model_call<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        call: ModelCallStart,
+    ) -> StoreFuture<'a, Fenced<u64>> {
+        Box::pin(self.call(
+            "start_model_call",
+            fenced(run, fence),
+            vec![],
+            0,
+            self.inner.start_model_call(run, fence, call),
+        ))
+    }
+    fn finish_model_call<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        finish: ModelCallFinish,
+    ) -> StoreFuture<'a, Fenced<()>> {
+        Box::pin(self.call(
+            "finish_model_call",
+            fenced(run, fence),
+            vec![],
+            0,
+            self.inner.finish_model_call(run, fence, finish),
+        ))
+    }
+    fn finish_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        finish: RunFinish,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Fenced<RunFinished>> {
+        let events = finish.events.len();
+        Box::pin(self.call(
+            "finish_run",
+            fenced(run, fence),
+            vec![],
+            events,
+            self.inner.finish_run(run, fence, finish, plan),
+        ))
+    }
+    fn startable_runs(&self, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
+        Box::pin(self.call(
+            "startable_runs",
+            vec![],
+            vec![],
+            0,
+            self.inner.startable_runs(limit),
+        ))
+    }
+    fn expired_leases(&self, grace: Duration, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
+        Box::pin(self.call(
+            "expired_leases",
+            vec![],
+            vec![],
+            0,
+            self.inner.expired_leases(grace, limit),
+        ))
+    }
+    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ThreadId, QuestionId)>> {
+        Box::pin(self.call(
+            "expired_questions",
+            vec![],
+            vec![],
+            0,
+            self.inner.expired_questions(limit),
+        ))
+    }
+    fn threads_to_prune(&self, older_than: Duration, limit: u32) -> StoreFuture<'_, Vec<ThreadId>> {
+        Box::pin(self.call(
+            "threads_to_prune",
+            vec![],
+            vec![],
+            0,
+            self.inner.threads_to_prune(older_than, limit),
+        ))
+    }
+    fn prune_events<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        older_than: Duration,
+        max_rows: u32,
+    ) -> StoreFuture<'a, PruneOutcome> {
+        Box::pin(self.call(
+            "prune_events",
+            vec![],
+            vec![],
+            0,
+            self.inner.prune_events(thread_id, older_than, max_rows),
+        ))
+    }
+    fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
+        Box::pin(self.call(
+            "due_observers",
+            vec![],
+            vec![],
+            0,
+            self.inner.due_observers(limit),
+        ))
+    }
+    fn claim_observer<'a>(
+        &'a self,
+        run: &'a RunRef,
+        observer: &'a str,
+        hold_for: Duration,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(self.call(
+            "claim_observer",
+            of(run),
+            vec![],
+            0,
+            self.inner.claim_observer(run, observer, hold_for),
+        ))
+    }
+    fn observer_delivered<'a>(&'a self, run: &'a RunRef, observer: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(self.call(
+            "observer_delivered",
+            of(run),
+            vec![],
+            0,
+            self.inner.observer_delivered(run, observer),
+        ))
+    }
+    fn observer_failed<'a>(
+        &'a self,
+        run: &'a RunRef,
+        observer: &'a str,
+        error: &'a str,
+        retry_in: Option<Duration>,
+    ) -> StoreFuture<'a, ()> {
+        self.observer_errors.lock().unwrap().push(error.to_owned());
+        Box::pin(self.call(
+            "observer_failed",
+            of(run),
+            vec![],
+            0,
+            self.inner.observer_failed(run, observer, error, retry_in),
+        ))
+    }
+    fn undelivered_observers(&self) -> StoreFuture<'_, u64> {
+        Box::pin(self.call(
+            "undelivered_observers",
+            vec![],
+            vec![],
+            0,
+            self.inner.undelivered_observers(),
+        ))
+    }
+    fn find_grant<'a>(&'a self, lookup: &'a GrantLookup) -> StoreFuture<'a, Option<Grant>> {
+        Box::pin(self.call(
+            "find_grant",
+            vec![],
+            vec![],
+            0,
+            self.inner.find_grant(lookup),
+        ))
+    }
+    fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
+        Box::pin(self.call("grants", vec![], vec![], 0, self.inner.grants(query)))
+    }
+    fn put_grant(&self, grant: NewGrant) -> StoreFuture<'_, Grant> {
+        Box::pin(self.call("put_grant", vec![], vec![], 0, self.inner.put_grant(grant)))
+    }
+    fn revoke_grant<'a>(&'a self, grant_id: GrantId, by: &'a Author) -> StoreFuture<'a, bool> {
+        Box::pin(self.call(
+            "revoke_grant",
+            vec![],
+            vec![],
+            0,
+            self.inner.revoke_grant(grant_id, by),
+        ))
+    }
+    fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>> {
+        Box::pin(self.call("thread", vec![], vec![], 0, self.inner.thread(thread_id)))
+    }
+    fn thread_heads<'a>(&'a self, thread_ids: &'a [ThreadId]) -> StoreFuture<'a, Vec<ThreadHead>> {
+        Box::pin(self.call(
+            "thread_heads",
+            vec![],
+            vec![],
+            0,
+            self.inner.thread_heads(thread_ids),
+        ))
+    }
+    fn conversation<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+    ) -> StoreFuture<'a, stonetread_core::StoredConversation> {
+        Box::pin(self.call(
+            "conversation",
+            vec![],
+            vec![],
+            0,
+            self.inner.conversation(thread_id),
+        ))
+    }
+    fn thread_activity<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ThreadActivity> {
+        Box::pin(self.call(
+            "thread_activity",
+            vec![],
+            vec![],
+            0,
+            self.inner.thread_activity(thread_id),
+        ))
+    }
+    fn archive_thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ()> {
+        Box::pin(self.call(
+            "archive_thread",
+            vec![],
+            vec![],
+            0,
+            self.inner.archive_thread(thread_id),
+        ))
+    }
+    fn delete_thread<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
+        Box::pin(self.call(
+            "delete_thread",
+            vec![],
+            vec![],
+            0,
+            self.inner.delete_thread(thread_id, plan),
+        ))
+    }
+    fn purge_thread<'a>(&'a self, thread_id: &'a ThreadId, max_rows: u32) -> StoreFuture<'a, bool> {
+        Box::pin(self.call(
+            "purge_thread",
+            vec![],
+            vec![],
+            0,
+            self.inner.purge_thread(thread_id, max_rows),
+        ))
+    }
+    fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>> {
+        Box::pin(self.call("run", of(run), vec![], 0, self.inner.run(run)))
+    }
+    fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
+        Box::pin(self.call("runs", vec![], vec![], 0, self.inner.runs(query)))
+    }
+    fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
+        Box::pin(self.call(
+            "messages",
+            vec![],
+            query.roles.clone(),
+            0,
+            self.inner.messages(query),
+        ))
+    }
+    fn tool_calls<'a>(&'a self, query: &'a ToolCallQuery) -> StoreFuture<'a, Vec<ToolCallRecord>> {
+        Box::pin(self.call(
+            "tool_calls",
+            vec![],
+            vec![],
+            0,
+            self.inner.tool_calls(query),
+        ))
+    }
+    fn questions<'a>(&'a self, query: &'a QuestionQuery) -> StoreFuture<'a, Vec<QuestionRecord>> {
+        let corrupt = *self.corrupt_answers.lock().unwrap();
+        Box::pin(async move {
+            let mut questions = self
+                .call("questions", vec![], vec![], 0, self.inner.questions(query))
+                .await?;
+            if corrupt {
+                for question in &mut questions {
+                    if question.answer.is_some() {
+                        question.answer = Some(serde_json::json!({"not": "an answer"}));
+                    }
+                }
+            }
+            Ok(questions)
+        })
+    }
+    fn latest_compaction<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        agent: &'a AgentKey,
+    ) -> StoreFuture<'a, Option<CompactionRecord>> {
+        Box::pin(self.call(
+            "latest_compaction",
+            vec![],
+            vec![],
+            0,
+            self.inner.latest_compaction(thread_id, agent),
+        ))
+    }
+    fn model_calls<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Vec<ModelCallRecord>> {
+        Box::pin(self.call(
+            "model_calls",
+            of(run),
+            vec![],
+            0,
+            self.inner.model_calls(run),
+        ))
+    }
+    fn events<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        after_seq: u64,
+        through_seq: Option<u64>,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<StoredEvent>> {
+        Box::pin(self.call(
+            "events",
+            vec![],
+            vec![],
+            0,
+            self.inner.events(thread_id, after_seq, through_seq, limit),
+        ))
+    }
+    fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>> {
+        Box::pin(self.call(
+            "run_summaries",
+            vec![],
+            vec![],
+            0,
+            self.inner.run_summaries(query),
+        ))
+    }
+}

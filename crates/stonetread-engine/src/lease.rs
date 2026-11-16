@@ -1,0 +1,266 @@
+//! `Lease`: renews the leases of the runs this process owns, looks for stop requests every
+//! write cycle, and lets go of the runs at shutdown (runtime.md "담당과 인계", "중지"; overview.md
+//! "뒤에서 도는 일": "담당 기한 미루기, 중지 요청 보기 | `Lease` | 5초, 쓰기 주기").
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use stonetread_core::{ErrorCode, LeaseState, Release, RunRef, Store};
+use tokio::sync::mpsc;
+
+use crate::body::RunSignals;
+use crate::clock::{Freeze, LocalClock};
+use crate::settings::EngineSettings;
+use crate::writer::Command;
+
+/// One run this process holds.
+struct Held {
+    attempt: u32,
+    signals: RunSignals,
+}
+
+pub(crate) struct Lease {
+    store: Arc<dyn Store>,
+    /// This engine's `worker_name`, as `lease_owner` records it.
+    owner: String,
+    duration: Duration,
+    clock: LocalClock,
+    health: Arc<Health>,
+    freeze: Freeze,
+    writer: mpsc::UnboundedSender<Command>,
+    held: Mutex<HashMap<RunRef, Held>>,
+    /// Shutdown fired the release signals: a run held after that is told at once (E3).
+    releasing: AtomicBool,
+}
+
+impl Lease {
+    pub(crate) fn new(
+        store: Arc<dyn Store>,
+        settings: &EngineSettings,
+        clock: LocalClock,
+        health: Arc<Health>,
+        freeze: Freeze,
+        writer: mpsc::UnboundedSender<Command>,
+    ) -> Self {
+        Self {
+            store,
+            owner: settings.worker_name.clone(),
+            duration: settings.lease_duration,
+            clock,
+            health,
+            freeze,
+            writer,
+            held: Mutex::new(HashMap::new()),
+            releasing: AtomicBool::new(false),
+        }
+    }
+
+    fn held(&self) -> MutexGuard<'_, HashMap<RunRef, Held>> {
+        // Nothing panics while the lock is held.
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// After `start_run` or `take_over`. During shutdown the run is told to release at once.
+    pub(crate) fn hold(&self, run: RunRef, attempt: u32, signals: RunSignals) {
+        if self.releasing.load(Ordering::SeqCst) {
+            signals.fire_release();
+        }
+        self.held().insert(run, Held { attempt, signals });
+    }
+
+    /// After a finish, a loss or a release: the attempt is renewed no more. Acts only when the
+    /// held attempt is `attempt` (review E1).
+    pub(crate) fn drop_run(&self, run: &RunRef, attempt: u32) {
+        let mut held = self.held();
+        if held.get(run).is_some_and(|entry| entry.attempt == attempt) {
+            held.remove(run);
+        }
+    }
+
+    /// Whether this process holds the run (a run it holds is never taken over by it).
+    pub(crate) fn holds(&self, run: &RunRef) -> bool {
+        self.held().contains_key(run)
+    }
+
+    /// The runs held now.
+    pub(crate) fn runs(&self) -> Vec<RunRef> {
+        self.held().keys().cloned().collect()
+    }
+
+    /// The signals of a held run.
+    pub(crate) fn signals(&self, run: &RunRef) -> Option<RunSignals> {
+        self.held().get(run).map(|held| held.signals.clone())
+    }
+
+    /// Signals every held run, and every run held from now on, that the engine shuts down.
+    pub(crate) fn release_signal_all(&self) {
+        self.releasing.store(true, Ordering::SeqCst);
+        for held in self.held().values() {
+            held.signals.fire_release();
+        }
+    }
+
+    /// The shutdown deadline: every held run's tools are told to stop.
+    pub(crate) fn deadline_all(&self) {
+        for held in self.held().values() {
+            held.signals.fire_deadline();
+        }
+    }
+
+    /// One renewal of every held run (runtime.md "담당 기한을 뒤로 미룬다"). The local time
+    /// the call started is what the runs' own reckoning counts from.
+    pub(crate) async fn renew_now(&self) {
+        let runs: Vec<(RunRef, u32)> = self
+            .held()
+            .iter()
+            .map(|(run, held)| (run.clone(), held.attempt))
+            .collect();
+        if runs.is_empty() {
+            return;
+        }
+        self.freeze.pass().await;
+        let started = self.clock.now();
+        match self.health.record(
+            self.store
+                .renew_leases(&self.owner, &runs, self.duration)
+                .await,
+        ) {
+            Ok(states) => {
+                for ((run, attempt), state) in runs.iter().zip(states) {
+                    self.settle(run, *attempt, state, started);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "the leases could not be renewed"),
+        }
+    }
+
+    fn settle(&self, run: &RunRef, attempt: u32, state: LeaseState, started: Instant) {
+        let mut held = self.held();
+        let Some(entry) = held.get(run).filter(|entry| entry.attempt == attempt) else {
+            return;
+        };
+        match state {
+            LeaseState::Renewed { cancel_requested } => {
+                entry.signals.renewed(started);
+                if cancel_requested {
+                    entry.signals.fire_cancel();
+                }
+            }
+            LeaseState::Lost => {
+                // Someone else holds the run now: it stops here and its writes end.
+                entry.signals.fire_lost();
+                held.remove(run);
+                let _ = self.writer.send(Command::Close((run.clone(), attempt)));
+            }
+        }
+    }
+
+    /// One look for stop requests made on another process (runtime.md "중지": "run을 돌리는
+    /// pod가 다음 쓰기 주기에 본다"; core X4).
+    pub(crate) async fn check_cancels(&self) {
+        let runs = self.runs();
+        if runs.is_empty() {
+            return;
+        }
+        self.freeze.pass().await;
+        match self.health.record(self.store.cancel_requests(&runs).await) {
+            Ok(requested) => {
+                let held = self.held();
+                for run in requested {
+                    if let Some(entry) = held.get(&run) {
+                        entry.signals.fire_cancel();
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "stop requests could not be read"),
+        }
+    }
+
+    /// Lets go of one attempt of a run so another process can take it over at once (core O8).
+    /// `how` says whether the takeover that follows counts as a failure (O6). Releases also an
+    /// attempt this engine no longer holds in `held` (a start or takeover that landed during
+    /// shutdown); never one that is not `attempt`.
+    pub(crate) async fn release(&self, run: &RunRef, attempt: u32, how: Release) {
+        self.drop_run(run, attempt);
+        self.release_attempt(run, attempt, how).await;
+    }
+
+    /// Lets go of every held run (runtime.md "담당을 내려놓을 때는 `lease_until`을 지금으로 당겨
+    /// 놓는다").
+    pub(crate) async fn release_all(&self) {
+        let runs: Vec<(RunRef, u32)> = self
+            .held()
+            .drain()
+            .map(|(run, held)| (run, held.attempt))
+            .collect();
+        for (run, attempt) in runs {
+            self.release_attempt(&run, attempt, Release::HandOver).await;
+        }
+    }
+
+    async fn release_attempt(&self, run: &RunRef, attempt: u32, how: Release) {
+        self.freeze.pass().await;
+        if let Err(error) = self
+            .health
+            .record(self.store.release_run(run, &self.owner, attempt, how).await)
+        {
+            tracing::warn!(%error, run = %run.run_id, "the run could not be released; its lease will lapse");
+        }
+    }
+}
+
+/// Whether this process's store calls have been working (runtime.md "남의 run은 조심해서
+/// 인계받는다": "DB 호출이 담당 기한의 길이만큼 끊김 없이 성공했어야 하고(프로세스가 시작한 때부터도
+/// 센다)").
+pub(crate) struct Health {
+    clock: LocalClock,
+    /// The local time of the first success after the last failure (or of the start); `None`
+    /// right after a failure.
+    since: Mutex<Option<Instant>>,
+}
+
+impl Health {
+    pub(crate) fn new(clock: LocalClock) -> Self {
+        let now = clock.now();
+        Self {
+            clock,
+            since: Mutex::new(Some(now)),
+        }
+    }
+
+    fn since(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.since.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn ok(&self) {
+        let mut since = self.since();
+        if since.is_none() {
+            *since = Some(self.clock.now());
+        }
+    }
+
+    pub(crate) fn failed(&self) {
+        *self.since() = None;
+    }
+
+    /// Whether every store call for at least `span` has worked.
+    pub(crate) fn healthy_for(&self, span: Duration) -> bool {
+        self.since()
+            .is_some_and(|since| self.clock.now().saturating_duration_since(since) >= span)
+    }
+
+    /// Records what a store call came back with, and passes it on. Only `STORE_FAILED` is a
+    /// failed database call; a refusal is the database answering (review E6, E12).
+    pub(crate) fn record<T>(
+        &self,
+        result: stonetread_core::Result<T>,
+    ) -> stonetread_core::Result<T> {
+        match &result {
+            Err(error) if error.code() == ErrorCode::StoreFailed => self.failed(),
+            _ => self.ok(),
+        }
+        result
+    }
+}

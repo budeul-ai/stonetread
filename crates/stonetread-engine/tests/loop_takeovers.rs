@@ -1,0 +1,406 @@
+//! Group 4.16: takeovers through the agent loop (two or three engines on one store).
+
+#![allow(
+    clippy::many_single_char_names,
+    clippy::unwrap_used,
+    clippy::missing_panics_doc
+)]
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::json;
+use stonetread_core::{
+    AllowedBy, Answer, Author, ModelCallPurpose, ModelSpec, QuestionId, QuestionKind,
+    ToolCallStatus,
+};
+use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
+use support::tools::{counting, held, send_mail};
+use support::*;
+
+const PAST_THE_LEASE: Duration = Duration::from_secs(17);
+
+fn minsu() -> Author {
+    person("minsu")
+}
+
+async fn take_over(h: &Harness, from: usize, to: usize) {
+    h.pods[from].kill();
+    h.advance(PAST_THE_LEASE);
+    h.pods[to].tick_sweep().await;
+}
+
+crate::both!(a_takeover_during_a_model_response_asks_the_model_again);
+async fn a_takeover_during_a_model_response_asks_the_model_again(backend: Backend) {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::text("잘린 답")
+                .in_pieces(2)
+                .pause_after(1, pause.clone()),
+        )
+        .then_text("다시 한 답");
+    let Some(h) = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(agent("a").build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let run = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(said("minsu", "말해 줘")))
+        .await
+        .unwrap();
+    pause.entered().await;
+    h.a().tick_flush().await;
+    take_over(&h, 0, 1).await;
+    let result = run.wait().await.unwrap();
+    assert_eq!(result.text(), "다시 한 답");
+    let messages = h.messages(&t).await;
+    assert!(
+        messages
+            .iter()
+            .any(|stored| stored.message.incomplete && stored.message.content == "잘린")
+    );
+    let requests = model.requests();
+    assert_eq!(
+        requests[1].request, requests[0].request,
+        "the cut-short text is not read"
+    );
+    pause.release();
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_takeover_between_a_step_and_its_tools_gates_them_again() {
+    let (mail, sent) = send_mail();
+    let model = ScriptedProvider::new()
+        .then_call("send_mail", json!({"to": "t", "subject": "s", "body": "b"}));
+    let h = Harness::agents(
+        2,
+        Parts::new(&model).agent(agent("a").tool(mail).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let start = h.a().store.hold_next("finish_run");
+    let run = h
+        .a()
+        .engine
+        .run(ask(&t, "a").requested_by(minsu()))
+        .await
+        .unwrap();
+    start.entered().await;
+    take_over(&h, 0, 1).await;
+    let result = run.wait().await.unwrap();
+    let asks = interrupts(&result);
+    let call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert_eq!(asks[0].id, QuestionId::for_call(&call.tool_call_id));
+    assert_eq!(sent.get(), 0);
+    start.release();
+    assert_eq!(model.remaining(), 0);
+}
+
+crate::both!(a_takeover_during_a_tool_makes_the_call_unknown);
+async fn a_takeover_during_a_tool_makes_the_call_unknown(backend: Backend) {
+    let hold = support::Hold::new();
+    let (tool, count) = held("t", &hold);
+    let model = ScriptedProvider::new()
+        .then_call("t", json!({}))
+        .then_text("모릅니다");
+    let Some(h) = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    hold.entered().await;
+    take_over(&h, 0, 1).await;
+    hold.release();
+    run.wait().await.unwrap();
+    let call = calls_named(&h, &t, "t").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Unknown);
+    assert!(results(&model.requests()[1]).iter().any(|(_, content)| content.starts_with("The result of this call is unknown: it was started, but no result came back. It may")));
+    assert_eq!(count.get(), 1);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_takeover_keeps_the_results_already_written() {
+    let hold = support::Hold::new();
+    let (slow, _) = held("slow", &hold);
+    let (quick, _) = counting("quick");
+    let model = ScriptedProvider::new()
+        .then(Reply::call("quick", json!({})).and_call("slow", json!({})))
+        .then_text("done");
+    let h = Harness::agents(
+        2,
+        Parts::new(&model).agent(agent("a").tool(quick).tool(slow).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    hold.entered().await;
+    support::wait_until("the quick result", || {
+        let h = &h;
+        let t = t.clone();
+        async move { calls_named(h, &t, "quick").await[0].status == ToolCallStatus::Succeeded }
+    })
+    .await;
+    take_over(&h, 0, 1).await;
+    hold.release();
+    run.wait().await.unwrap();
+    assert_eq!(
+        calls_named(&h, &t, "quick").await[0].status,
+        ToolCallStatus::Succeeded
+    );
+    assert_eq!(
+        calls_named(&h, &t, "slow").await[0].status,
+        ToolCallStatus::Unknown
+    );
+    let contents: Vec<String> = results(&model.requests()[1])
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect();
+    assert_eq!(contents[0], "ok");
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_takeover_during_a_compaction_finishes_both_rows() {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .spec(ModelSpec::new().context_window(50))
+        .then(Reply::text("S").pause_after(0, pause.clone()))
+        .then_text("S2")
+        .then_text("done");
+    let h = Harness::agents(2, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    let messages: Vec<_> = (1..=30).map(|i| said("minsu", &format!("m{i}"))).collect();
+    h.a().engine.append(&t, messages).await.unwrap();
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    pause.entered().await;
+    take_over(&h, 0, 1).await;
+    run.wait().await.unwrap();
+    let calls = h.base.model_calls(&run.run_ref()).await.unwrap();
+    assert!(
+        calls.iter().all(|call| call.finished_at.is_some()),
+        "{calls:?}"
+    );
+    let compactions: Vec<_> = calls
+        .iter()
+        .filter(|call| call.purpose == ModelCallPurpose::Compaction)
+        .collect();
+    assert_eq!(
+        compactions.len(),
+        2,
+        "a new row for the compaction asked again"
+    );
+    assert!(compactions[0].usage_estimated);
+    assert_eq!(
+        h.base
+            .latest_compaction(&t, &"a".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .summary,
+        "S2"
+    );
+    pause.release();
+    assert_eq!(model.remaining(), 0);
+}
+
+crate::both!(an_answer_on_one_engine_is_carried_on_by_the_other);
+async fn an_answer_on_one_engine_is_carried_on_by_the_other(backend: Backend) {
+    let (mail, sent) = send_mail();
+    let model = ScriptedProvider::new()
+        .then_call("send_mail", json!({"to": "t", "subject": "s", "body": "b"}))
+        .then_text("보냈습니다");
+    let Some(h) = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(agent("a").tool(mail).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(ask(&t, "a").requested_by(minsu()))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let carrier = h
+        .b()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    carrier.wait().await.unwrap();
+    assert_eq!(
+        h.b().store.count("start_run"),
+        1,
+        "pod-b started the carrying run"
+    );
+    assert_eq!(sent.get(), 1);
+    assert_eq!(
+        calls_named(&h, &t, "send_mail").await[0].allowed_by,
+        Some(AllowedBy::Approval)
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+crate::both!(a_takeover_while_carrying_on_before_the_approved_call_started_runs_it);
+async fn a_takeover_while_carrying_on_before_the_approved_call_started_runs_it(backend: Backend) {
+    let (mail, sent) = send_mail();
+    let model = ScriptedProvider::new()
+        .then_call("send_mail", json!({"to": "t", "subject": "s", "body": "b"}))
+        .then_text("보냈습니다");
+    let Some(h) = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(agent("a").tool(mail).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(ask(&t, "a").requested_by(minsu()))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let start = h.a().store.hold_next("start_tool_calls");
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    start.entered().await;
+    take_over(&h, 0, 1).await;
+    carrier.wait().await.unwrap();
+    assert_eq!(sent.get(), 1, "one run of the tool");
+    start.release();
+    assert_eq!(model.remaining(), 0);
+}
+
+crate::both!(a_takeover_after_the_approved_call_started_asks_whether_to_run_again);
+async fn a_takeover_after_the_approved_call_started_asks_whether_to_run_again(backend: Backend) {
+    let hold = support::Hold::new();
+    let (tool, count) = held("t", &hold);
+    let model = ScriptedProvider::new().then_call("t", json!({}));
+    let Some(h) = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(agent("a").tool(tool.approval()).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(ask(&t, "a").requested_by(minsu()))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    hold.entered().await;
+    take_over(&h, 0, 1).await;
+    hold.release();
+    let retry = interrupts(&carrier.wait().await.unwrap()).remove(0);
+    assert_eq!(retry.kind, QuestionKind::Retry);
+    assert_eq!(
+        calls_named(&h, &t, "t").await[0].status,
+        ToolCallStatus::AwaitingApproval
+    );
+    assert_eq!(count.get(), 1);
+    assert_eq!(model.remaining(), 0);
+}
+
+crate::both!(a_retry_question_asked_on_one_engine_is_answered_and_run_on_the_other);
+async fn a_retry_question_asked_on_one_engine_is_answered_and_run_on_the_other(backend: Backend) {
+    let hold = support::Hold::new();
+    let (tool, count) = held("t", &hold);
+    let model = ScriptedProvider::new()
+        .then_call("t", json!({}))
+        .then_text("다시 했습니다");
+    let Some(h) = Harness::agents_on(
+        backend,
+        3,
+        Parts::new(&model).agent(agent("a").tool(tool.approval()).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(ask(&t, "a").requested_by(minsu()))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    hold.entered().await;
+    take_over(&h, 0, 1).await;
+    hold.release();
+    let retry = interrupts(&carrier.wait().await.unwrap()).remove(0);
+    let next = h.pods[2]
+        .engine
+        .answer(&t, vec![Answer::approve(retry.id.clone())], &minsu())
+        .await
+        .unwrap();
+    next.wait().await.unwrap();
+    let call = calls_named(&h, &t, "t").await.remove(0);
+    assert_eq!((call.retries, call.status), (1, ToolCallStatus::Succeeded));
+    assert_eq!(count.get(), 2);
+    assert_eq!(
+        h.pods[2].store.count("start_run"),
+        1,
+        "pod-c started the carrying run"
+    );
+    assert_eq!(model.remaining(), 0);
+}

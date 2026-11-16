@@ -1,6 +1,6 @@
 [package]
 name = "stonetread-engine"
-description = "StoneTread's runtime layer: the agent loop, runs, context and tools."
+description = "StoneTread's run lifecycle: queueing, ownership, writes, pacing, observers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,20 +8,30 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# TestControl and manual ticks, for this crate's tests and for stonetread::testing (phase 7).
+testing = []
+
 [dependencies]
 chrono.workspace = true
 futures.workspace = true
+json-patch.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 stonetread-core.workspace = true
-stonetread-agui.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
+unicode-segmentation.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-stonetread-store = { workspace = true, default-features = false }
-tokio = { workspace = true, features = ["test-util"] }
+stonetread-engine = { path = ".", features = ["testing"] }
+stonetread-model-provider.workspace = true
+stonetread-store = { workspace = true, default-features = false, features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+# A test reads the warnings the engine logs (the listing's left-out tools).
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

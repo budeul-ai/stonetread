@@ -1,0 +1,556 @@
+//! Group 4.14: compaction and the run summary (the token count's unit tests are in
+//! `src/context.rs` and `src/compactor.rs`).
+
+#![allow(
+    clippy::many_single_char_names,
+    clippy::unwrap_used,
+    clippy::missing_panics_doc
+)]
+
+mod support;
+
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use serde_json::json;
+use stonetread_core::{
+    Answer, Compaction, ContextPolicy, Message, ModelCallPurpose, ModelError, ModelProvider,
+    ModelRequest, ModelSpec, ModelStream, Outcome, RunStatus, SummaryPolicy, ThreadId,
+};
+use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
+use support::tools::{held, send_mail};
+use support::*;
+
+fn small_window() -> ModelSpec {
+    ModelSpec::new().context_window(50)
+}
+
+fn policy(compaction: Compaction, run_summary: SummaryPolicy) -> ContextPolicy {
+    ContextPolicy::new()
+        .compaction(compaction)
+        .run_summary(run_summary)
+}
+
+async fn thread_of(h: &Harness, t: &ThreadId, n: usize) {
+    let messages: Vec<Message> = (1..=n).map(|i| said("minsu", &format!("m{i}"))).collect();
+    h.a().engine.append(t, messages).await.unwrap();
+}
+
+async fn run(h: &Harness, request: stonetread_core::RunRequest) -> stonetread_core::RunResult {
+    h.a()
+        .engine
+        .run(request)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+}
+
+async fn compaction_rows(
+    h: &Harness,
+    run: &stonetread_core::RunRef,
+) -> Vec<stonetread_core::ModelCallRecord> {
+    h.base
+        .model_calls(run)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|call| call.purpose == ModelCallPurpose::Compaction)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_over_the_trigger_is_compacted_before_it_is_sent() {
+    let model = ScriptedProvider::new()
+        .spec(ModelSpec::new().context_window(2_000))
+        .then_text("앞부분 요약")
+        .then_text("done");
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    let long: Vec<Message> = (1..=30)
+        .map(|i| said("minsu", &format!("{i}: {}", "가".repeat(100))))
+        .collect();
+    h.a().engine.append(&t, long).await.unwrap();
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    handle.wait().await.unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]
+            .instructions()
+            .starts_with("Summarize the conversation")
+    );
+    assert_empty(&requests[0].tool_names());
+    assert_eq!(requests[0].request.params.thinking, Some(false));
+    assert_eq!(
+        texts(&requests[1])[0],
+        "The conversation before this point, summarized:\n앞부분 요약"
+    );
+    assert_eq!(texts(&requests[1]).len(), 21, "the summary and the 20 kept");
+    let calls = h.base.model_calls(&handle.run_ref()).await.unwrap();
+    assert_eq!(calls[0].purpose, ModelCallPurpose::Step);
+    assert_eq!(calls[1].purpose, ModelCallPurpose::Compaction);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn the_cut_never_falls_inside_a_call_and_its_results() {
+    let hold = support::Hold::new();
+    let (work, _) = held("work", &hold);
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then_call("work", json!({}))
+        .then_text("S")
+        .then_text("done");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .tool(work)
+                .context_policy(policy(
+                    Compaction::auto().keep_recent(1),
+                    SummaryPolicy::cut(),
+                ))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    thread_of(&h, &t, 4).await;
+    let handle = h
+        .a()
+        .engine
+        .run(ask(&t, "a").requested_by(person("minsu")))
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .message(said("minsu", "m6"))
+                .requested_by(person("minsu")),
+        )
+        .await
+        .unwrap();
+    hold.release();
+    handle.wait().await.unwrap();
+    let compaction = h
+        .base
+        .latest_compaction(&t, &"a".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        compaction.through_seq, 4,
+        "before the block of seq 5 and its result"
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn keep_recent_messages_stay_as_they_are() {
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then_text("S")
+        .then_text("done");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .context_policy(policy(
+                    Compaction::auto().keep_recent(3),
+                    SummaryPolicy::cut(),
+                ))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    thread_of(&h, &t, 10).await;
+    run(&h, ask(&t, "a")).await;
+    assert_eq!(
+        texts(&model.requests()[1]),
+        [
+            "The conversation before this point, summarized:\nS",
+            "[user:minsu] m8",
+            "[user:minsu] m9",
+            "[user:minsu] m10"
+        ]
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn compaction_is_per_agent() {
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .script("a", [Reply::text("Sa"), Reply::text("a")])
+        .script("b", [Reply::text("Sb"), Reply::text("b")]);
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .agent(agent_own("a").build().unwrap())
+            .agent(agent_own("b").build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    thread_of(&h, &t, 30).await;
+    run(&h, ask(&t, "a")).await;
+    run(&h, ask(&t, "b")).await;
+    let a = h
+        .base
+        .latest_compaction(&t, &"a".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let b = h
+        .base
+        .latest_compaction(&t, &"b".into())
+        .await
+        .unwrap()
+        .unwrap();
+    // One row per agent; b also reads a's answer, so its cut is one message later.
+    assert_eq!((a.summary.as_str(), b.summary.as_str()), ("Sa", "Sb"));
+    assert_eq!(b.through_seq, a.through_seq + 1);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_compactions_model_call_row_is_written_before_its_request() {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then(Reply::text("S").pause_after(0, pause.clone()))
+        .then_text("done");
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    thread_of(&h, &t, 30).await;
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    pause.entered().await;
+    assert_eq!(h.a().store.count("start_model_call"), 1);
+    pause.release();
+    handle.wait().await.unwrap();
+    let rows = compaction_rows(&h, &handle.run_ref()).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].finished_at.is_some());
+    assert!(!rows[0].usage_estimated);
+    assert!(rows[0].usage.input_tokens > 0);
+    assert_eq!(
+        h.a().store.count("finish_model_call"),
+        0,
+        "finished with the summary"
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_compaction_leaves_the_thread_as_it_is() {
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then(Reply::text("부분 요약").fails_after(1, model_down()))
+        .then_text("done");
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    thread_of(&h, &t, 30).await;
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    assert_eq!(handle.wait().await.unwrap().outcome, Outcome::Succeeded);
+    assert!(
+        h.base
+            .latest_compaction(&t, &"a".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(texts(&model.requests()[1]).len(), 30, "the full request");
+    let rows = compaction_rows(&h, &handle.run_ref()).await;
+    assert!(rows[0].finished_at.is_some() && rows[0].usage_estimated);
+    assert_eq!(h.a().store.count("finish_model_call"), 1);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_stop_during_a_compaction_finishes_its_row_with_an_estimate() {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then(Reply::text("S").pause_after(0, pause.clone()));
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    thread_of(&h, &t, 30).await;
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    pause.entered().await;
+    h.a().engine.cancel(&handle.run_ref()).await.unwrap();
+    assert_eq!(handle.wait().await.unwrap().outcome, Outcome::Cancelled);
+    let rows = compaction_rows(&h, &handle.run_ref()).await;
+    assert!(rows[0].finished_at.is_some() && rows[0].usage_estimated);
+    assert_eq!(model.requests().len(), 1, "no step request after the stop");
+    pause.release();
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn compaction_off_never_compacts() {
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then_text("done");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .context_policy(policy(Compaction::Off, SummaryPolicy::cut()))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    thread_of(&h, &t, 30).await;
+    run(&h, ask(&t, "a")).await;
+    assert_eq!(model.requests().len(), 1);
+    assert!(
+        h.base
+            .latest_compaction(&t, &"a".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+/// A scripted provider under another name.
+struct Named(&'static str, ScriptedProvider);
+
+impl ModelProvider for Named {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
+        self.1.stream(request)
+    }
+
+    fn model_spec(&self, model: &str) -> Option<ModelSpec> {
+        self.1.model_spec(model)
+    }
+}
+
+#[tokio::test]
+async fn the_summary_model_writes_the_compaction() {
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then_text("done");
+    let other = ScriptedProvider::new().then_text("다른 모델의 요약");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .provider(Arc::new(Named("other", other.clone())))
+            .agent(
+                agent("a")
+                    .context_policy(policy(
+                        Compaction::auto().summary_model("other"),
+                        SummaryPolicy::cut(),
+                    ))
+                    .build()
+                    .unwrap(),
+            ),
+    )
+    .await;
+    let t = thread("t");
+    thread_of(&h, &t, 30).await;
+    run(&h, ask(&t, "a")).await;
+    assert_eq!(other.requests().len(), 1);
+    assert_eq!(
+        h.base
+            .latest_compaction(&t, &"a".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .summary,
+        "다른 모델의 요약"
+    );
+    assert_eq!((model.remaining(), other.remaining()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_succeeded_run_leaves_its_summary_cut_to_the_policy() {
+    let model = ScriptedProvider::new().then_text("123456789");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .context_policy(policy(
+                    Compaction::auto(),
+                    SummaryPolicy::cut().request_chars(5).response_chars(4),
+                ))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    let handle = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(said("minsu", "abcdefghij")))
+        .await
+        .unwrap();
+    handle.wait().await.unwrap();
+    let summary = h.run(&handle.run_ref()).await.summary.unwrap();
+    assert_eq!(summary.request, "…fghij");
+    assert_eq!(summary.response, "1234…");
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn failed_interrupted_and_cancelled_runs_leave_no_summary() {
+    let pause = Pause::new();
+    let (mail, _) = send_mail();
+    let model = ScriptedProvider::new()
+        .then(Reply::fails(model_down()))
+        .then_call("send_mail", json!({"to": "t", "subject": "s", "body": "b"}))
+        .then(Reply::text("x").pause_after(0, pause.clone()));
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(mail).build().unwrap()),
+    )
+    .await;
+    let mut ended = Vec::new();
+    for (i, name) in ["failed", "interrupted", "cancelled"].iter().enumerate() {
+        let t = thread(name);
+        let handle = h
+            .a()
+            .engine
+            .run(ask(&t, "a").message(said("minsu", "hi")))
+            .await
+            .unwrap();
+        if i == 2 {
+            pause.entered().await;
+            h.a().engine.cancel(&handle.run_ref()).await.unwrap();
+        }
+        handle.wait().await.unwrap();
+        ended.push(h.run(&handle.run_ref()).await);
+    }
+    let statuses: Vec<RunStatus> = ended.iter().map(|run| run.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            RunStatus::Failed,
+            RunStatus::Interrupted,
+            RunStatus::Cancelled
+        ]
+    );
+    assert!(ended.iter().all(|run| run.summary.is_none()));
+    pause.release();
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn summary_off_leaves_none() {
+    let model = ScriptedProvider::new().then_text("ok");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .context_policy(policy(Compaction::auto(), SummaryPolicy::Off))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    let handle = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(said("minsu", "hi")))
+        .await
+        .unwrap();
+    handle.wait().await.unwrap();
+    assert!(h.run(&handle.run_ref()).await.summary.is_none());
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_run_that_carried_on_an_approval_summarizes_the_first_request_and_the_last_answer() {
+    let (mail, _) = send_mail();
+    let model = ScriptedProvider::new()
+        .then_call(
+            "send_mail",
+            json!({"to": "team@example.com", "subject": "회의 취소", "body": "b"}),
+        )
+        .then_text("보냈습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(mail).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let minsu = person("minsu");
+    let first = run(
+        &h,
+        ask(&t, "a")
+            .message(Message::user("팀에 회의 취소 메일 보내 줘").author(minsu.clone()))
+            .requested_by(minsu.clone()),
+    )
+    .await;
+    let carrier = h
+        .a()
+        .engine
+        .answer(
+            &t,
+            vec![Answer::approve(interrupts(&first)[0].id.clone())],
+            &minsu,
+        )
+        .await
+        .unwrap();
+    carrier.wait().await.unwrap();
+    let summary = h.run(&carrier.run_ref()).await.summary.unwrap();
+    assert_eq!(summary.request, "팀에 회의 취소 메일 보내 줘");
+    assert_eq!(summary.response, "보냈습니다");
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn the_request_is_every_persons_message_the_run_read() {
+    let hold = support::Hold::new();
+    let (work, _) = held("work", &hold);
+    let model = ScriptedProvider::new()
+        .then_call("work", json!({}))
+        .then_text("done");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(work).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let handle = h
+        .a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .message(said("minsu", "m1"))
+                .requested_by(person("minsu")),
+        )
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .message(said("minsu", "m2"))
+                .requested_by(person("minsu")),
+        )
+        .await
+        .unwrap();
+    hold.release();
+    handle.wait().await.unwrap();
+    assert_eq!(
+        h.run(&handle.run_ref()).await.summary.unwrap().request,
+        "m1\nm2"
+    );
+    assert_eq!(model.remaining(), 0);
+}

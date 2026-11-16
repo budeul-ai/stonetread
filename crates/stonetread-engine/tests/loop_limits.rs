@@ -1,0 +1,545 @@
+//! Group 4.18 of the phase 4 brief: core's limits in the agent loop (2.12). The loop never sends
+//! the store a value beyond a limit.
+
+#![allow(
+    clippy::many_single_char_names,
+    clippy::unwrap_used,
+    clippy::missing_panics_doc
+)]
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use stonetread_core::limits::{MAX_DURATION, MAX_PAYLOAD_BYTES};
+use stonetread_core::{
+    Answer, Compaction, CompactionOutput, ContextPolicy, ErrorCode, Gate, ModelError,
+    ModelProvider, ModelRequest, ModelSpec, ModelStream, Question, Remember, SummaryPolicy, Tool,
+    ToolCallStatus, ToolError, ToolEvent,
+};
+use stonetread_engine::Engine;
+use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
+use support::policies::{Compacts, FakeCompaction};
+use support::tools::{counting, schema, stateful};
+use support::toolset::{TestToolset, toolset_tool};
+use support::*;
+
+/// A scripted provider under another name.
+struct Named(String, ScriptedProvider);
+
+impl ModelProvider for Named {
+    fn name(&self) -> &str {
+        &self.0
+    }
+    fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
+        self.1.stream(request)
+    }
+    fn model_spec(&self, model: &str) -> Option<ModelSpec> {
+        self.1.model_spec(model)
+    }
+}
+
+async fn ran(h: &Harness, request: stonetread_core::RunRequest) -> stonetread_core::RunResult {
+    h.a()
+        .engine
+        .run(request)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+}
+
+fn one(model: &ScriptedProvider, agent: stonetread_core::Agent) -> Parts {
+    Parts::new(model).agent(agent)
+}
+
+/// `n` levels of arrays around a number.
+fn nested(n: usize) -> Value {
+    (0..n).fold(json!(1), |inner, _| Value::Array(vec![inner]))
+}
+
+#[tokio::test]
+async fn a_provider_name_beyond_its_limit_is_refused_at_build() {
+    let model = ScriptedProvider::new();
+    let long = Arc::new(Named("p".repeat(65), model.clone()));
+    let built = Parts::new(&model)
+        .agent(agent("a").build().unwrap())
+        .provider(long)
+        .apply(Engine::builder())
+        .store(Arc::new(stonetread_store::MemoryStore::new()))
+        .translator(Arc::new(TestTranslator::default()))
+        .manual_ticks()
+        .start()
+        .await;
+    assert_eq!(built.err().unwrap().code(), ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn a_canonical_model_name_too_long_fails_the_run_at_assembly() {
+    let model = ScriptedProvider::new();
+    let provider = "p".repeat(64);
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .provider(Arc::new(Named(provider.clone(), model.clone())))
+            .agent(
+                // Core's builder takes up to 128 characters; the provider's name alone (64)
+                // resolves to `{provider}:{provider}`, 129 (`ModelRegistry::resolve`).
+                stonetread_core::Agent::builder("a")
+                    .model(provider.clone())
+                    .build()
+                    .unwrap(),
+            ),
+    )
+    .await;
+    let t = thread("t");
+    let error = failure(&ran(&h, ask(&t, "a")).await);
+    assert_eq!(error.code(), ErrorCode::AgentSetupFailed);
+    assert!(model.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_toolset_tool_whose_full_name_does_not_fit_is_left_out() {
+    let set = TestToolset::new(
+        "t",
+        vec![
+            toolset_tool(&"x".repeat(130), &[]),
+            toolset_tool("short", &[]),
+        ],
+    );
+    let model = ScriptedProvider::new().then_text("ok");
+    let h = Harness::agents(1, one(&model, agent("a").toolset(set).build().unwrap())).await;
+    let t = thread("t");
+    let result = ran(&h, ask(&t, "a")).await;
+    assert_eq!(result.outcome, stonetread_core::Outcome::Succeeded);
+    assert_eq!(model.requests()[0].tool_names(), ["t__short"]);
+    let run = h.runs(&t).await.remove(0);
+    let listed: Vec<_> = run.agent_snapshot.unwrap().toolsets[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert_eq!(listed, ["short"]);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn an_account_label_too_long_fails_at_assembly_and_refuses_later() {
+    let long = "a".repeat(256);
+    // At the start: the run cannot be set up.
+    let set = TestToolset::new("n", vec![toolset_tool("w", &[])]).account(&long);
+    let model = ScriptedProvider::new();
+    let h = Harness::agents(1, one(&model, agent("a").toolset(set).build().unwrap())).await;
+    let t = thread("t");
+    let error = failure(&ran(&h, ask(&t, "a")).await);
+    assert_eq!(error.code(), ErrorCode::AgentSetupFailed);
+    assert!(error.message().contains("`n`"), "{}", error.message());
+
+    // Grown past the limit between assembly and the gate: the call is refused.
+    let pause = Pause::new();
+    let set = TestToolset::new("n", vec![toolset_tool("w", &[])]).account("ok@acme");
+    let model = ScriptedProvider::new()
+        .then(Reply::call("n__w", json!({})).pause_after(0, pause.clone()))
+        .then_text("안 됐네요");
+    let h = Harness::agents(
+        1,
+        one(&model, agent("a").toolset(set.clone()).build().unwrap()),
+    )
+    .await;
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    pause.entered().await;
+    set.set_account(Some(&long));
+    pause.release();
+    run.wait().await.unwrap();
+    let call = calls_named(&h, &t, "n__w").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!(
+        call.error.as_deref(),
+        Some(stonetread_engine::sentences::PERMISSION_NOT_CHECKED)
+    );
+    assert_empty(&set.calls());
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn an_expiry_beyond_the_maximum_is_taken_as_the_maximum() {
+    let asking = counting("ask").0.gate(|_args, _cx| {
+        Gate::approval("해도 될까요?")
+            .remember("ask:all")
+            .remember_expires_in(Duration::MAX)
+            .expires_in(Duration::MAX)
+    });
+    let posting = Tool::function("post", "Posts.", schema(&[]), |cx, _args| async move {
+        cx.post_question(Question::new("또?").expires_in(Duration::MAX))
+            .await?;
+        Ok::<_, ToolError>("posted")
+    });
+    let model = ScriptedProvider::new()
+        .then_call("post", json!({}))
+        .then_call("ask", json!({}))
+        .then_text("했습니다");
+    let h = Harness::agents(
+        1,
+        one(
+            &model,
+            agent("a").tool(asking).tool(posting).build().unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    let before = h.base.now().await.unwrap();
+    let asks = interrupts(&ran(&h, ask(&t, "a").requested_by(person("minsu"))).await);
+    let questions = h.questions(&t).await;
+    assert_eq!(questions.len(), 2);
+    let max = chrono::Duration::from_std(MAX_DURATION).unwrap();
+    for question in &questions {
+        let expires = question.expires_at.expect("an expiry");
+        assert!(expires >= before + max, "{expires}");
+    }
+    h.a()
+        .engine
+        .answer(
+            &t,
+            vec![Answer::approve(asks[0].id.clone()).remember(Remember::Thread)],
+            &person("minsu"),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let grants = h
+        .a()
+        .engine
+        .grants(&stonetread_core::GrantQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    assert!(grants[0].expires_at.unwrap() >= before + max);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_tool_result_too_long_is_cut_with_a_marker() {
+    let big = "다".repeat(1024 * 1024);
+    let long = big.clone();
+    let tool = Tool::function("big", "Big.", schema(&[]), move |_cx, _args| {
+        let long = long.clone();
+        async move { Ok::<_, ToolError>(long) }
+    });
+    let model = ScriptedProvider::new()
+        .then_call("big", json!({}))
+        .then_text("길군요");
+    let h = Harness::agents(1, one(&model, agent("a").tool(tool).build().unwrap())).await;
+    let t = thread("t");
+    ran(&h, ask(&t, "a")).await;
+    let call = calls_named(&h, &t, "big").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Succeeded);
+    let stored = h
+        .messages(&t)
+        .await
+        .into_iter()
+        .find(|message| Some(message.seq) == call.result_seq)
+        .unwrap()
+        .message
+        .content;
+    assert!(stored.len() <= 1024 * 1024);
+    assert!(
+        stored.ends_with("bytes are kept.]")
+            && stored.contains(&format!("[Cut: the result was {} bytes;", big.len())),
+        "{}",
+        &stored[stored.len() - 100..]
+    );
+    let read = results(&model.requests()[1]).remove(0).1;
+    assert_eq!(read, stored);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn arguments_nested_too_deep_are_an_invalid_arguments_result() {
+    let (tool, count) = counting("deep");
+    let model = ScriptedProvider::new()
+        .then_call("deep", json!({ "a": nested(101) }))
+        .then_text("다시 할게요");
+    let h = Harness::agents(1, one(&model, agent("a").tool(tool).build().unwrap())).await;
+    let t = thread("t");
+    let result = ran(&h, ask(&t, "a")).await;
+    assert_eq!(result.outcome, stonetread_core::Outcome::Succeeded);
+    let call = calls_named(&h, &t, "deep").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Failed);
+    assert_eq!(call.arguments, "{}");
+    assert_eq!(count.get(), 0);
+    assert_eq!(
+        results(&model.requests()[1]).remove(0).1,
+        "The arguments are not valid JSON (nested deeper than 100 levels). Call the tool again \
+         with valid JSON arguments."
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_model_answer_beyond_the_payload_limit_fails_the_run() {
+    let model = ScriptedProvider::new()
+        .then(Reply::text("가".repeat(17 * 1024 * 1024 / 3)).in_pieces(1024 * 1024));
+    let h = Harness::agents(1, one(&model, agent("a").build().unwrap())).await;
+    let t = thread("t");
+    let error = failure(&ran(&h, ask(&t, "a")).await);
+    assert_eq!(error.code(), ErrorCode::ModelFailed);
+    assert_eq!(error.message(), "the model's answer is larger than 16 MiB");
+    let stored = h.messages(&t).await.pop().unwrap();
+    assert!(stored.message.incomplete);
+    assert!(stored.message.content.len() <= MAX_PAYLOAD_BYTES);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_state_too_deep_is_not_applied() {
+    let tool = stateful(
+        "work",
+        vec![
+            ToolEvent::State(json!({ "deep": nested(101) })),
+            ToolEvent::State(json!({ "step": 2 })),
+        ],
+    );
+    let model = ScriptedProvider::new()
+        .then_call("work", json!({}))
+        .then_text("done");
+    let h = Harness::agents(1, one(&model, agent("a").tool(tool).build().unwrap())).await;
+    let t = thread("t");
+    ran(&h, ask(&t, "a")).await;
+    let states = payloads(&h.events(&t).await, "STATE_PATCH");
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert_eq!(
+        h.base.thread(&t).await.unwrap().unwrap().state,
+        Some(json!({ "step": 2 }))
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_posted_question_too_large_is_a_tool_error() {
+    let tool = Tool::function("post", "Posts.", schema(&[]), |cx, _args| async move {
+        let posted = cx
+            .post_question(Question::new("?".repeat(17 * 1024 * 1024)))
+            .await;
+        match posted {
+            Ok(_) => Ok::<_, ToolError>("posted".to_owned()),
+            Err(error) => Ok(format!("refused: {}", error.message())),
+        }
+    });
+    let model = ScriptedProvider::new()
+        .then_call("post", json!({}))
+        .then_text("못 물었네요");
+    let h = Harness::agents(1, one(&model, agent("a").tool(tool).build().unwrap())).await;
+    let t = thread("t");
+    ran(&h, ask(&t, "a")).await;
+    assert_empty(&h.questions(&t).await);
+    assert_eq!(
+        results(&model.requests()[1]).remove(0).1,
+        "refused: the question is larger than the store can hold"
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_compaction_summary_too_large_is_skipped() {
+    let trim = FakeCompaction::new([Compacts::At(CompactionOutput {
+        through_seq: 4,
+        summary: "S".repeat(17 * 1024 * 1024),
+    })]);
+    let model = ScriptedProvider::new()
+        .spec(ModelSpec::new().context_window(8_000))
+        .then_text("done");
+    let h = Harness::agents(
+        1,
+        one(
+            &model,
+            agent("a")
+                .context_policy(
+                    ContextPolicy::new()
+                        .compaction(Compaction::custom("trim", trim.clone()))
+                        .run_summary(SummaryPolicy::cut()),
+                )
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    let messages: Vec<_> = (1..=8).map(|i| said("minsu", &format!("m{i}"))).collect();
+    h.a().engine.append(&t, messages).await.unwrap();
+    let result = ran(&h, ask(&t, "a")).await;
+    assert_eq!(result.outcome, stonetread_core::Outcome::Succeeded);
+    assert_eq!(trim.inputs().len(), 1);
+    assert!(
+        h.base
+            .latest_compaction(&t, &"a".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+// ---- the review of the MCP toolset (F5, F6): what a toolset's listing may put into a run ----
+
+/// The tool names a run offers the model, and how the run ended, for a toolset `ext` listing
+/// these tools besides `fine` (whose call the model makes).
+async fn offered_with(
+    tools: Vec<stonetread_core::ToolsetTool>,
+) -> (Vec<String>, stonetread_core::Outcome, ScriptedProvider) {
+    let mut listed = tools;
+    listed.push(toolset_tool("fine", &[]));
+    let ext = TestToolset::new("ext", listed).gate(|_tool, _cx| Gate::Open);
+    let model = ScriptedProvider::new()
+        .then_call("ext__fine", json!({}))
+        .then_text("끝났습니다");
+    let h = Harness::agents(1, one(&model, agent("a").toolset(ext).build().unwrap())).await;
+    let t = thread("t");
+    let outcome = ran(&h, ask(&t, "a")).await.outcome;
+    let offered = model.requests()[0]
+        .tool_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    (offered, outcome, model)
+}
+
+fn bare(name: &str, schema: Value) -> stonetread_core::ToolsetTool {
+    stonetread_core::ToolsetTool::new(name, "A tool.", schema)
+}
+
+#[tokio::test]
+async fn a_toolset_tool_whose_name_a_model_cannot_take_is_left_out() {
+    let (offered, outcome, model) = offered_with(vec![
+        bare("files.read", json!({"type": "object"})),
+        bare("search pages", json!({"type": "object"})),
+        bare(&"l".repeat(70), json!({"type": "object"})),
+        bare("fine_name", json!({"type": "object"})),
+    ])
+    .await;
+    assert_eq!(offered, ["ext__fine_name", "ext__fine"]);
+    assert_eq!(
+        outcome,
+        stonetread_core::Outcome::Succeeded,
+        "the run goes on with the others"
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_toolset_tool_whose_schema_is_not_an_object_schema_is_left_out() {
+    let (offered, outcome, _) = offered_with(vec![
+        bare("stringly", json!({"type": "string"})),
+        bare("untyped", json!({"properties": {}})),
+    ])
+    .await;
+    assert_eq!(offered, ["ext__fine"]);
+    assert_eq!(outcome, stonetread_core::Outcome::Succeeded);
+}
+
+#[tokio::test]
+async fn a_toolset_tool_whose_schema_is_too_deep_or_too_large_is_left_out() {
+    let deep = json!({"type": "object", "properties": {"a": nested(40)}});
+    let large = json!({"type": "object", "description": "x".repeat(70 * 1024)});
+    let at_the_limit = json!({"type": "object", "properties": {"a": nested(30)}});
+    let (offered, outcome, _) = offered_with(vec![
+        bare("deep", deep),
+        bare("large", large),
+        bare("just_fits", at_the_limit),
+    ])
+    .await;
+    assert_eq!(offered, ["ext__just_fits", "ext__fine"]);
+    assert_eq!(outcome, stonetread_core::Outcome::Succeeded);
+}
+
+#[tokio::test]
+async fn a_long_toolset_tool_description_is_cut_with_a_marker() {
+    let chatty = stonetread_core::ToolsetTool::new(
+        "chatty",
+        "가".repeat(1024 * 1024),
+        json!({"type": "object"}),
+    );
+    let (_, outcome, model) = offered_with(vec![chatty]).await;
+    assert_eq!(outcome, stonetread_core::Outcome::Succeeded);
+    let spec = model.requests()[0]
+        .request
+        .tools
+        .iter()
+        .find(|spec| spec.name == "ext__chatty")
+        .cloned()
+        .unwrap();
+    assert!(spec.description.len() <= stonetread_core::limits::MAX_TOOLSET_DESCRIPTION_BYTES);
+    assert!(
+        spec.description.ends_with(&format!(
+            " [Cut: the description was {} bytes.]",
+            3 * 1024 * 1024
+        )),
+        "{}",
+        &spec.description[spec.description.len() - 60..]
+    );
+    assert!(spec.description.starts_with("가가가"));
+}
+
+/// What the engine logs, while the guard lives (a current-thread test: the engine's tasks run on
+/// this thread and log to it).
+fn capture() -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    #[derive(Clone)]
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Sink(log.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test]
+async fn a_left_out_tool_is_warned_once_per_listing_and_tool() {
+    let (log, _guard) = capture();
+    let (offered, _, _) = offered_with(vec![
+        bare("files.read", json!({"type": "object"})),
+        bare("stringly", json!({"type": "string"})),
+    ])
+    .await;
+    assert_eq!(offered, ["ext__fine"]);
+    let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("a toolset tool is left out of the run"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{text}");
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("toolset=\"ext\"") || line.contains("toolset=ext")),
+        "{text}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("files.read") && line.contains("full name"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("stringly") && line.contains("object schema"))
+    );
+}

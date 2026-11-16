@@ -1,0 +1,245 @@
+//! The engine's settings and the constants that are not settings (runtime.md "담당과 인계",
+//! "이벤트 쓰기와 속도", "끝난 run 알리기"; storage.md "이벤트 지우기", "보관과 삭제").
+
+use std::time::Duration;
+
+use stonetread_core::{Error, Result};
+
+/// How long a store call may wait before its retries, in order (runtime.md "다시 하기": "같은
+/// 쓰기 번호로 세 번까지 다시 한다").
+pub(crate) const WRITE_RETRY_WAITS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(800),
+];
+
+/// How far past its lease a run must be before it is taken over (runtime.md "인계의 여유(1초)").
+pub(crate) const TAKEOVER_GRACE: Duration = Duration::from_secs(1);
+
+/// How long the finishing process keeps an observer row to itself (runtime.md "끝난 run 알리기":
+/// 30초).
+pub(crate) const OBSERVER_HOLD: Duration = Duration::from_secs(30);
+
+/// After this many failed deliveries an observer row is abandoned (runtime.md: "여덟 번 실패하면").
+pub(crate) const OBSERVER_MAX_FAILURES: u32 = 8;
+
+/// The longest wait between two deliveries of one observer row (runtime.md: "300초까지").
+pub(crate) const OBSERVER_MAX_RETRY: Duration = Duration::from_secs(300);
+
+/// Events older than this are pruned (storage.md "이벤트 지우기": 24시간).
+pub(crate) const PRUNE_AGE: Duration = Duration::from_hours(24);
+
+/// Rows removed by one `prune_events` call (storage.md: "한 번에 1,000행").
+pub(crate) const PRUNE_ROWS: u32 = 1_000;
+
+/// `prune_events` calls for one thread in one sweep (storage.md: "thread 하나에 열 번").
+pub(crate) const PRUNE_CALLS_PER_THREAD: u32 = 10;
+
+/// Threads pruned in one sweep (storage.md: "점검 한 번에 thread 스무 개까지").
+pub(crate) const PRUNE_THREADS: u32 = 20;
+
+/// The most rows one find of the sweep asks for.
+pub(crate) const SWEEP_LIMIT: u32 = 50;
+
+/// Events read in one page when a run is taken over.
+pub(crate) const EVENT_PAGE: u32 = 1_000;
+
+/// The most events of one run that may wait to be written (runtime.md "아직 쓰지 않은 이벤트의
+/// 한도": 10,000개).
+pub(crate) const MAX_UNWRITTEN: usize = 10_000;
+
+/// Rows removed by one `purge_thread` call (storage.md "보관과 삭제": "한 번에 1,000행씩").
+pub(crate) const PURGE_ROWS: u32 = 1_000;
+
+/// Write jobs that may try a store call at once (the phase 3 brief's 2.5, 7A.63); the cycle call,
+/// the lease and the sweep are outside this pool.
+pub(crate) const WRITE_JOBS: usize = 8;
+
+/// At the shutdown deadline, after the tools' cancel: how long the bodies get to end before they
+/// are aborted, so a tool that stops cleanly is written `cancelled` by its body; inside
+/// [`SHUTDOWN_MARGIN`] (7A.66, phase 4's 7A.89).
+pub(crate) const SHUTDOWN_TOOL_WAIT: Duration = Duration::from_millis(500);
+
+/// After the shutdown deadline: the time left for the finishes, the last cycle and the releases
+/// (7A.66).
+pub(crate) const SHUTDOWN_MARGIN: Duration = Duration::from_secs(2);
+
+/// The longest a lease, a write cycle, a sweep interval or a shutdown may be (review E11).
+const MAX_SHORT_DURATION: Duration = Duration::from_hours(24);
+
+/// The longest a client tool or a question may be waited for (review E11).
+const MAX_LONG_DURATION: Duration = Duration::from_hours(366 * 24);
+
+/// The longest wait between two looks of `RunHandle::wait` at the store.
+pub(crate) const WAIT_POLL_MAX: Duration = Duration::from_secs(1);
+
+/// A late write cycle lets out at most this many cycles' worth of text (carried over from the
+/// trial's output hub).
+pub(crate) const MAX_CYCLES_A_TICK: u32 = 4;
+
+/// The longest worker name and observer name (storage.md "이름의 규칙").
+const MAX_WORKER_NAME: usize = 128;
+
+/// How the engine of one process runs (api.md "`Runtime`"). Each field has the default api.md
+/// gives; `sweep_interval` is the engine's own (runtime.md "주기적으로 찾는다").
+#[derive(Debug, Clone)]
+pub struct EngineSettings {
+    /// The name written as `lease_owner`. Default: `worker-` and 12 hex digits of a UUID v7.
+    pub worker_name: String,
+    /// How long a lease lasts; it is renewed every third of it. Default 15 s.
+    pub lease_duration: Duration,
+    /// The write cycle. Default 100 ms.
+    pub flush_interval: Duration,
+    /// How many runs this process runs at once. Default 64.
+    pub max_concurrent_runs: u32,
+    /// How many times a run may be taken on before it fails. Default 5.
+    pub max_attempts: u32,
+    /// How long `shutdown` waits for the runs. Default 20 s.
+    pub shutdown_timeout: Duration,
+    /// How long a client tool's result is waited for. Default 60 s.
+    pub client_tool_timeout: Duration,
+    /// When a question that does not say when it expires expires. Default: never.
+    pub question_timeout: Option<Duration>,
+    /// How often the sweep and the observer round run. Default 2 s.
+    pub sweep_interval: Duration,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            worker_name: default_worker_name(),
+            lease_duration: Duration::from_secs(15),
+            flush_interval: Duration::from_millis(100),
+            max_concurrent_runs: 64,
+            max_attempts: 5,
+            shutdown_timeout: Duration::from_secs(20),
+            client_tool_timeout: Duration::from_mins(1),
+            question_timeout: None,
+            sweep_interval: Duration::from_secs(2),
+        }
+    }
+}
+
+/// `worker-` and the last 12 hex digits of a UUID v7 (the random part, so two processes started
+/// in the same millisecond differ).
+fn default_worker_name() -> String {
+    let uuid = uuid::Uuid::now_v7().simple().to_string();
+    format!("worker-{}", &uuid[uuid.len() - 12..])
+}
+
+impl EngineSettings {
+    /// Checks the rules of api.md "`Runtime`": `worker_name` is 1 to 128 graphic ASCII
+    /// characters, every duration is above zero, a lease is at least three write cycles, and
+    /// `max_concurrent_runs` and `max_attempts` are at least 1. `lease_duration`,
+    /// `flush_interval`, `sweep_interval` and `shutdown_timeout` are at most 24 hours,
+    /// `client_tool_timeout` and `question_timeout` at most 366 days (review E11).
+    /// `INVALID_ARGUMENT` otherwise.
+    pub fn validate(&self) -> Result<()> {
+        check_name("worker_name", &self.worker_name, MAX_WORKER_NAME)?;
+        stonetread_core::limits::check_lease_owner(&self.worker_name)?;
+        let mut durations = vec![
+            ("lease_duration", self.lease_duration, MAX_SHORT_DURATION),
+            ("flush_interval", self.flush_interval, MAX_SHORT_DURATION),
+            (
+                "shutdown_timeout",
+                self.shutdown_timeout,
+                MAX_SHORT_DURATION,
+            ),
+            ("sweep_interval", self.sweep_interval, MAX_SHORT_DURATION),
+            (
+                "client_tool_timeout",
+                self.client_tool_timeout,
+                MAX_LONG_DURATION,
+            ),
+        ];
+        if let Some(question_timeout) = self.question_timeout {
+            durations.push(("question_timeout", question_timeout, MAX_LONG_DURATION));
+        }
+        for (name, duration, max) in durations {
+            stonetread_core::limits::check_duration(name, duration)?;
+            if duration.is_zero() {
+                return Err(Error::invalid_argument(format!(
+                    "{name} must be longer than zero"
+                )));
+            }
+            if duration > max {
+                return Err(Error::invalid_argument(format!(
+                    "{name} ({duration:?}) must be at most {max:?}"
+                )));
+            }
+        }
+        if self.lease_duration < self.flush_interval * 3 {
+            return Err(Error::invalid_argument(format!(
+                "lease_duration ({:?}) must be at least three times flush_interval ({:?})",
+                self.lease_duration, self.flush_interval
+            )));
+        }
+        if self.max_concurrent_runs == 0 {
+            return Err(Error::invalid_argument(
+                "max_concurrent_runs must be at least 1",
+            ));
+        }
+        if self.max_attempts == 0 {
+            return Err(Error::invalid_argument("max_attempts must be at least 1"));
+        }
+        Ok(())
+    }
+
+    /// How often a lease is renewed: a third of it (runtime.md "5초마다").
+    pub(crate) fn renew_every(&self) -> Duration {
+        self.lease_duration / 3
+    }
+
+    /// A run starts a model request or a tool only with at least this much lease left
+    /// (runtime.md "run을 맡은 쪽도 자기 기한을 본다": "기한을 미루는 간격").
+    pub(crate) fn lease_margin(&self) -> Duration {
+        self.renew_every()
+    }
+
+    /// The uninterrupted span of successful store calls before this process takes a run over
+    /// (runtime.md "남의 run은 조심해서 인계받는다").
+    pub(crate) fn healthy_for(&self) -> Duration {
+        self.lease_duration
+    }
+}
+
+/// An observer's name: core's rule, 1 to 64 graphic ASCII characters (runtime.md "끝난 run
+/// 알리기"; 2.13).
+pub(crate) fn check_observer_name(name: &str) -> Result<()> {
+    stonetread_core::limits::check_observer_name(name)
+}
+
+/// A name kept in an ASCII key column, where a padded comparison would make "feed" and
+/// "feed " the same: 1 to `max` graphic ASCII characters, no spaces.
+fn check_name(what: &str, value: &str, max: usize) -> Result<()> {
+    let fits = !value.is_empty() && value.len() <= max;
+    if fits && value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        Ok(())
+    } else {
+        Err(Error::invalid_argument(format!(
+            "{what} must be 1 to {max} printable ASCII characters without spaces, not `{value}`"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_worker_name_is_worker_and_twelve_hex_digits() {
+        let name = EngineSettings::default().worker_name;
+        let digits = name.strip_prefix("worker-").unwrap();
+        assert_eq!(digits.len(), 12);
+        assert!(digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        EngineSettings::default().validate().unwrap();
+    }
+
+    #[test]
+    fn the_lease_is_renewed_every_third_of_it() {
+        let settings = EngineSettings::default();
+        assert_eq!(settings.renew_every(), Duration::from_secs(5));
+        assert_eq!(settings.lease_margin(), Duration::from_secs(5));
+        assert_eq!(settings.healthy_for(), Duration::from_secs(15));
+    }
+}

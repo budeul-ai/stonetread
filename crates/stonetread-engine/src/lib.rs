@@ -1,29 +1,51 @@
-//! StoneTread's runtime layer.
+//! StoneTread's run lifecycle: the engine at the centre (overview.md "전체 구조").
 //!
-//! A [`Runtime`] starts runs. A run is one agent answering one request in one thread: it
-//! reads the thread as the agent sees it, asks the model, runs the tools the model calls,
-//! and repeats until the model answers. What it produces goes out through the output
-//! layer, and what it leaves behind goes into the storage layer.
+//! It decides who runs when and where: it queues runs and starts them one at a time per thread
+//! ([`Engine::run`]), holds a lease on each run it owns and gives up a run that is not its own
+//! any more, writes everything a run produces through one writer per process with the store's
+//! write check, lets text out at the run's speed, finishes runs with their terminal event,
+//! tells the observers, takes over runs whose owner died, and sweeps for what is owed
+//! (runtime.md "run lifecycle"). What a run does once it is owned here is a [`RunBody`]: the
+//! agent loop, or a test's stand-in.
 //!
-//! Three things shape it:
-//!
-//! - **A run is not tied to a connection.** [`Runtime::run`] returns as soon as the run
-//!   exists; the run goes on in its own task and ends when its work ends or
-//!   [`Runtime::cancel`] is called.
-//! - **One agent, many threads.** An agent runs in any number of threads at once, and
-//!   once at a time in each. Runs in flight do not see one another. When a run finishes,
-//!   it leaves a digest in its scope's journal in the same transaction, and the agent's
-//!   next run in any other thread of the scope starts with it.
-//! - **A run that needs a person ends.** A tool whose gate asks for approval or input
-//!   ends the run on an interrupt. Nothing waits in memory; the answer starts a new run
-//!   that continues from what the store holds.
+//! The engine writes; the output part and the facade read through [`Engine::store`].
 
+mod assemble;
+mod body;
+mod clock;
+mod compactor;
 mod context;
-mod digest;
-mod run;
-mod runtime;
-pub mod tools;
+mod engine;
+mod gates;
+mod handle;
+mod input;
+mod lease;
+mod limits;
+mod observers;
+mod plans;
+mod questions;
+mod queue;
+mod recheck;
+mod run_loop;
+pub mod sentences;
+mod settings;
+mod skills;
+mod summarizer;
+mod takeover;
+#[cfg(feature = "testing")]
+mod testing;
+mod throttle;
+mod tool_host;
+mod tools;
+mod writer;
 
-pub use context::Names;
-pub use run::RunResult;
-pub use runtime::{Input, RunHandle, RunRequest, Runtime, RuntimeConfig};
+pub use body::{
+    OutputSoFar, OwnedRun, Ownership, RunBody, RunEnd, RunLost, RunSignals, StoreReads,
+};
+pub use engine::{Engine, EngineBuilder};
+pub use handle::RunHandle;
+pub use input::{Incoming, Received};
+pub use settings::EngineSettings;
+#[cfg(feature = "testing")]
+pub use testing::TestControl;
+pub use writer::RunPort;

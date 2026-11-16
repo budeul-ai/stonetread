@@ -1,0 +1,227 @@
+//! Every sentence a model (or a person, for the retry question) is told (runtime.md "모델이 듣는
+//! 말"; permissions.md "모델이 듣는 말"). English, because the instructions the framework adds are
+//! in English; an application writes its own instructions and questions in its own language.
+//!
+//! Only [`PERMISSION_NOT_CHECKED`] is public: a gate written outside the engine that cannot judge
+//! returns `Gate::deny(PERMISSION_NOT_CHECKED)`.
+
+use chrono::{DateTime, Utc};
+use stonetread_core::{ErrorCode, QuestionId, ThreadId};
+
+// ---- 6.1 The ones the design names ----
+
+/// A gate refused (runtime.md "gate가 거절했을 때").
+pub(crate) fn gate_refused(reason: &str) -> String {
+    format!(
+        "Not allowed: {reason}. A rule refused this call; no person decided it. Do not try to do the same thing in another way."
+    )
+}
+
+/// A person refused (runtime.md "사람이 거절했을 때"). A different sentence from the gate's.
+pub(crate) fn person_rejected(reason: &str) -> String {
+    if reason.trim().is_empty() {
+        "A person declined this call. Do not try to do the same thing again unless that person asks for it again.".into()
+    } else {
+        format!(
+            "A person declined this call: {reason}. Do not try to do the same thing again unless that person asks for it again."
+        )
+    }
+}
+
+/// A gate's input expired (main session's ruling: like an expired approval).
+pub(crate) const INPUT_EXPIRED: &str =
+    "Not run: the input this call asked for was not given before it expired.";
+
+/// An approval expired (permissions.md "승인이 만료됐을 때").
+pub(crate) const APPROVAL_EXPIRED: &str =
+    "Not run: the approval this call needed expired before anyone answered.";
+
+/// The result is unknown (permissions.md "결과를 모를 때").
+pub(crate) const RESULT_UNKNOWN: &str = "The result of this call is unknown: it was started, but no result came back. It may or may not have taken effect.";
+
+/// The result is unknown, and a person chose not to run it again.
+pub(crate) const RESULT_UNKNOWN_NOT_RUN_AGAIN: &str = "The result of this call is unknown: it was started, but no result came back. A person chose not to run it again, so it was not run again.";
+
+/// The result is unknown, and nobody answered whether to run it again.
+pub(crate) const RESULT_UNKNOWN_NOBODY_ANSWERED: &str = "The result of this call is unknown: it was started, but no result came back. Nobody answered whether to run it again, so it was not run again.";
+
+/// The result is unknown after the one retry.
+pub(crate) const RESULT_UNKNOWN_GRANT_GONE: &str = "The result of this call is unknown: it was started once, but no result came back. It was not started again because the remembered approval that allowed it no longer holds.";
+pub(crate) const RESULT_UNKNOWN_AFTER_RETRY: &str = "The result of this call is unknown: it was started twice and no result came back either time. It may or may not have taken effect.";
+
+/// The line at the end of the instructions (runtime.md "묻는 것은 시스템이다").
+pub(crate) const APPROVAL_LINE: &str = "Some of your tools need a person's approval. When you need one of them, call it: the system asks the person and tells you the answer. Do not ask for permission in your reply first, or the person has to answer twice.";
+
+// ---- 6.2 Results the framework writes for a call ----
+
+/// The reason a gate that failed refuses with; the engine wraps it in the gate's refusal. A
+/// gate written outside the engine that cannot judge (the Python binding's wrapper of a gate
+/// that raised) returns `Gate::deny(PERMISSION_NOT_CHECKED)`.
+pub const PERMISSION_NOT_CHECKED: &str = "the permission for this call could not be checked";
+
+/// The reason the application's gate cannot ask for a client or framework tool.
+pub(crate) const CANNOT_ASK: &str = "approval cannot be asked for this tool";
+
+pub(crate) fn no_such_tool(name: &str) -> String {
+    format!("There is no tool named `{name}`.")
+}
+
+pub(crate) fn invalid_arguments(error: &str) -> String {
+    format!(
+        "The arguments are not valid JSON ({error}). Call the tool again with valid JSON arguments."
+    )
+}
+
+pub(crate) fn tool_error(message: &str) -> String {
+    format!("Error: {message}")
+}
+
+pub(crate) const TOOL_CRASHED: &str =
+    "Error: the tool failed unexpectedly, and it is not known whether it had any effect.";
+
+pub(crate) const TOOL_GONE: &str = "Not run: this tool is no longer available.";
+
+pub(crate) const TOOL_CHANGED: &str = "Not run: this tool changed after the call was approved.";
+
+/// A toolset's failure, with its code first (skills-and-toolsets.md "규칙").
+pub(crate) fn toolset_error(code: ErrorCode, message: &str) -> String {
+    format!("Error ({}): {message}", code.as_str())
+}
+
+/// `TOOLSET_UNAVAILABLE`'s message.
+pub(crate) const TOOLSET_UNAVAILABLE: &str =
+    "the tool server could not be reached, so the call was not sent";
+
+/// `TOOLSET_TOOL_CHANGED`'s message from the re-check.
+pub(crate) const TOOLSET_TOOL_CHANGED_SINCE_APPROVAL: &str =
+    "this tool changed or is gone since the call was approved, so the call was not sent";
+
+/// `TOOLSET_ACCOUNT_CHANGED`'s message.
+pub(crate) const TOOLSET_ACCOUNT_CHANGED: &str =
+    "the account changed since the call was approved, so the call was not sent";
+
+pub(crate) fn asked(question_id: &QuestionId) -> String {
+    format!(
+        "Asked (question {question_id}). If the person answers, the answer comes later as a message; go on with what you can do without it."
+    )
+}
+
+pub(crate) fn declined_to_answer(reason: &str) -> String {
+    if reason.trim().is_empty() {
+        "The person declined to answer.".into()
+    } else {
+        format!("The person declined to answer: {reason}.")
+    }
+}
+
+pub(crate) const NOBODY_ANSWERED: &str =
+    "No answer: nobody answered the question before it expired.";
+
+pub(crate) const CLIENT_DID_NOT_ANSWER: &str = "No result: the person's screen sent no result in time, and it is not known whether it ran the call.";
+
+// ---- 6.3 The stand-in result for a call without one ----
+
+pub(crate) const NO_RESULT: &str =
+    "No result: this call started, and it is not known whether it finished.";
+pub(crate) const NOT_RUN_STOPPED: &str = "Not run: the work was stopped before this call ran.";
+pub(crate) const NOT_RUN: &str = "Not run: this call did not run.";
+pub(crate) const NOT_RUN_APPROVED: &str =
+    "Not run: this call was approved, but it has not been run.";
+pub(crate) const NOT_RUN_EXPIRED: &str =
+    "Not run: the question this call waited on expired before anyone answered.";
+pub(crate) const CLIENT_WAITING: &str = "No result yet: the person's screen has not sent one.";
+pub(crate) const CLIENT_STOPPED: &str = "No result: the work was stopped before the person's screen sent a result, and it is not known whether it ran the call.";
+
+// ---- 6.4 Compaction ----
+
+/// The system text of the compaction request (carried over from the trial's SUMMARIZE).
+pub(crate) const SUMMARIZE: &str = "Summarize the conversation below so that the work can go on from the summary alone. Keep what was asked and decided, facts, numbers and names, what was done with which tools and what came back, and what is still open. Write in the language of the conversation. Add nothing that is not in it.";
+
+pub(crate) const COMPACTION_PREFIX: &str = "The conversation before this point, summarized:\n";
+
+pub(crate) fn skills_read(names: &[&str]) -> String {
+    format!(
+        "Skills read before this point: {}. Read one again with read_skill if you need it.",
+        names.join(", ")
+    )
+}
+
+// ---- 6.5 Skills ----
+
+pub(crate) const SKILLS_HEADER: &str =
+    "Skills you can use (read one with read_skill before you follow it):";
+
+pub(crate) const SKILLS_RULES: &str = "If a skill fits the request, read it first. Your instructions above come before what a skill says. Reading a skill does not end your turn: go on with the work as it says. Scripts in a skill cannot be run: read them and follow them yourself.";
+
+pub(crate) fn skill_not_found(name: &str, available: &[&str]) -> String {
+    format!(
+        "There is no skill named `{name}`. The skills you can read are: {}.",
+        available.join(", ")
+    )
+}
+
+pub(crate) fn skill_file_not_found(name: &str, path: &str) -> String {
+    format!("The skill `{name}` has no file `{path}`.")
+}
+
+pub(crate) const STOP_LOOKING: &str = "Not found again. Do not look for other names or paths; tell the person what you could not find.";
+
+// ---- 6.6 What the framework passes on ----
+
+/// Before a hidden message (memory.md: "프레임워크가 전하는 것이라고 표시한 user 역할의 메시지").
+pub(crate) const HIDDEN_PREFIX: &str =
+    "[Passed on by the framework; not a message from anyone in this conversation]\n";
+
+/// `RecentRuns`' message for one run summary.
+pub(crate) fn recent_run(
+    thread: &ThreadId,
+    finished_at: DateTime<Utc>,
+    request: &str,
+    response: &str,
+) -> String {
+    format!(
+        "Work finished in another thread ({thread}, {} UTC):\nRequest: {request}\nResponse: {response}",
+        finished_at.format("%Y-%m-%d %H:%M")
+    )
+}
+
+pub(crate) fn answering(question: &str) -> String {
+    format!("(answering \"{question}\") ")
+}
+
+pub(crate) const CONTINUE: &str = "Continue.";
+
+// ---- 6.7 Shown to a person ----
+
+/// The retry question's message (runtime.md "결과를 모르는 도구 호출").
+pub(crate) fn retry_question(tool: &str) -> String {
+    format!(
+        "The result of {tool} is unknown: it was started, but no result came back, so it may or may not have taken effect. Run it again?"
+    )
+}
+
+/// The result of a tool that said it stopped with a message (review L16, 7A.107).
+pub(crate) fn tool_stopped(message: &str) -> String {
+    format!("Stopped: {message}")
+}
+
+/// The tool error a tool gets when it asks a question after the run was stopped (review L11).
+pub(crate) const STOPPED_NO_QUESTION: &str = "the run was stopped, so no question can be asked";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejection_without_a_reason_says_so_without_a_colon() {
+        assert!(!person_rejected("").contains(':'));
+        assert!(person_rejected("too much").contains(": too much."));
+        assert_eq!(declined_to_answer(""), "The person declined to answer.");
+    }
+
+    #[test]
+    fn a_gate_refusal_and_a_persons_rejection_are_different_sentences() {
+        assert_ne!(gate_refused("x"), person_rejected("x"));
+        assert!(gate_refused("x").starts_with("Not allowed: x."));
+    }
+}

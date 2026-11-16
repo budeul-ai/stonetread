@@ -1,0 +1,842 @@
+//! Brief 5e, first half (group 4.8): the re-check before an approved call runs, and several
+//! calls of one step. r1 ends interrupted on an approval; r2 carries it on.
+
+#![allow(
+    clippy::many_single_char_names,
+    clippy::unwrap_used,
+    clippy::missing_panics_doc
+)]
+
+mod support;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use futures::FutureExt;
+use serde_json::json;
+use stonetread_core::{
+    Agent, AllowedBy, Answer, AppGateFn, Author, ErrorCode, Gate, Outcome, PendingQuestion,
+    ResolveError, RunStatus, ThreadId, Tool, ToolCallStatus, ToolError, tools::ask_user,
+};
+use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
+use support::tools::{Counter, reading_cx, schema, send_mail, transfer};
+use support::toolset::{TestToolset, toolset_tool};
+use support::*;
+
+fn minsu() -> Author {
+    person("minsu")
+}
+
+fn mail_call() -> Reply {
+    Reply::call(
+        "send_mail",
+        json!({"to": "team@example.com", "subject": "회의 취소", "body": "내일 회의는 취소합니다."}),
+    )
+}
+
+/// r1 for minsu ends interrupted; returns its questions.
+async fn interrupted(h: &Harness, t: &ThreadId, agent: &str) -> Vec<PendingQuestion> {
+    let result = h
+        .a()
+        .engine
+        .run(
+            ask(t, agent)
+                .message(Message::user("부탁해").author(minsu()))
+                .requested_by(minsu()),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    interrupts(&result)
+}
+
+use stonetread_core::Message;
+
+/// Answers with `answers` as `by` and waits for the carrying run.
+async fn carried(
+    h: &Harness,
+    t: &ThreadId,
+    answers: Vec<Answer>,
+    by: &Author,
+) -> stonetread_core::RunResult {
+    h.a()
+        .engine
+        .answer(t, answers, by)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+}
+
+fn result_of(model: &ScriptedProvider, index: usize, call: &stonetread_core::ToolCallId) -> String {
+    results(&model.requests()[index])
+        .into_iter()
+        .find(|(id, _)| id == call.as_str())
+        .map_or_else(|| panic!("no result for {call}"), |(_, content)| content)
+}
+
+#[tokio::test]
+async fn e1_an_approved_call_runs_after_the_four_checks() {
+    let (mail, sent) = send_mail();
+    let model = ScriptedProvider::new()
+        .then(mail_call())
+        .then_text("보냈습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(mail).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    carried(&h, &t, vec![Answer::approve(asks[0].id.clone())], &minsu()).await;
+    assert_eq!(sent.get(), 1);
+    let call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert_eq!(call.allowed_by, Some(AllowedBy::Approval));
+    assert_eq!(call.status, ToolCallStatus::Succeeded);
+    assert_eq!(
+        result_of(&model, 1, &call.tool_call_id),
+        json!({"approved": true, "result": "team@example.com에게 보냈다"}).to_string()
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+async fn refused_after_change(first: Agent, then: Agent) -> (Harness, ThreadId, ScriptedProvider) {
+    let model = ScriptedProvider::new()
+        .then(mail_call())
+        .then_text("못 보냈습니다");
+    let resolver = TestResolver::with(vec![first]);
+    let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    resolver.set(vec![then]);
+    carried(&h, &t, vec![Answer::approve(asks[0].id.clone())], &minsu()).await;
+    (h, t, model)
+}
+
+#[tokio::test]
+async fn e2_a_server_tool_no_longer_attached_is_refused() {
+    let (mail, sent) = send_mail();
+    let (h, t, model) = refused_after_change(
+        agent("a").tool(mail).build().unwrap(),
+        agent("a").build().unwrap(),
+    )
+    .await;
+    let call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!(
+        result_of(&model, 1, &call.tool_call_id),
+        "Not run: this tool is no longer available."
+    );
+    assert_eq!(sent.get(), 0);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e5_a_server_tools_changed_schema_is_refused() {
+    let (mail, sent) = send_mail();
+    let changed = Tool::function(
+        "send_mail",
+        "메일을 보낸다.",
+        schema(&["to", "subject", "body", "cc"]),
+        |_cx, _args| async move { Ok::<_, ToolError>("sent") },
+    )
+    .approval();
+    let (h, t, model) = refused_after_change(
+        agent("a").tool(mail).build().unwrap(),
+        agent("a").tool(changed).build().unwrap(),
+    )
+    .await;
+    let call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!(
+        result_of(&model, 1, &call.tool_call_id),
+        "Not run: this tool changed after the call was approved."
+    );
+    assert_eq!(sent.get(), 0);
+    assert_eq!(model.remaining(), 0);
+}
+
+fn notion() -> TestToolset {
+    TestToolset::new("notion", vec![toolset_tool("create_page", &["title"])])
+        .account("jiyoung@acme")
+        .owner(person("jiyoung"))
+}
+
+fn page_call() -> Reply {
+    Reply::call("notion__create_page", json!({"title": "회의록"}))
+}
+
+/// r1 asks for a toolset call (owner jiyoung), `change` runs, jiyoung approves, r2 carries it.
+async fn toolset_after(
+    toolset: &TestToolset,
+    resolver_then: Option<Agent>,
+    change: impl FnOnce(&TestToolset),
+) -> (Harness, ThreadId, ScriptedProvider) {
+    let model = ScriptedProvider::new()
+        .then(page_call())
+        .then_text("결과를 읽었습니다");
+    let resolver = TestResolver::with(vec![agent("a").toolset(toolset.clone()).build().unwrap()]);
+    let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    change(toolset);
+    if let Some(agent) = resolver_then {
+        resolver.set(vec![agent]);
+    }
+    carried(
+        &h,
+        &t,
+        vec![Answer::approve(asks[0].id.clone())],
+        &person("jiyoung"),
+    )
+    .await;
+    (h, t, model)
+}
+
+fn toolset_refusal(code: &str, message: &str) -> String {
+    format!("Error ({code}): {message}")
+}
+
+const CHANGED: &str =
+    "this tool changed or is gone since the call was approved, so the call was not sent";
+
+async fn assert_page_call(
+    h: &Harness,
+    t: &ThreadId,
+    model: &ScriptedProvider,
+    status: ToolCallStatus,
+    content: &str,
+) {
+    let call = calls_named(h, t, "notion__create_page").await.remove(0);
+    assert_eq!(call.status, status);
+    assert_eq!(result_of(model, 1, &call.tool_call_id), content);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e3_a_toolset_tool_no_longer_attached_is_toolset_tool_changed() {
+    let removed = notion();
+    let (h, t, model) =
+        toolset_after(&removed, None, |toolset| toolset.remove_tool("create_page")).await;
+    assert_page_call(
+        &h,
+        &t,
+        &model,
+        ToolCallStatus::Denied,
+        &toolset_refusal("TOOLSET_TOOL_CHANGED", CHANGED),
+    )
+    .await;
+    assert_empty(&removed.calls());
+    let gone = notion();
+    let (h, t, model) = toolset_after(&gone, Some(agent("a").build().unwrap()), |_| {}).await;
+    assert_page_call(
+        &h,
+        &t,
+        &model,
+        ToolCallStatus::Denied,
+        &toolset_refusal("TOOLSET_TOOL_CHANGED", CHANGED),
+    )
+    .await;
+    assert_empty(&gone.calls());
+}
+
+#[tokio::test]
+async fn e4_a_toolset_tools_changed_schema_is_toolset_tool_changed() {
+    let toolset = notion();
+    let (h, t, model) = toolset_after(&toolset, None, |toolset| {
+        toolset.set_schema("create_page", &schema(&["title", "parent"]));
+    })
+    .await;
+    assert_page_call(
+        &h,
+        &t,
+        &model,
+        ToolCallStatus::Denied,
+        &toolset_refusal("TOOLSET_TOOL_CHANGED", CHANGED),
+    )
+    .await;
+    assert_empty(&toolset.calls());
+}
+
+#[tokio::test]
+async fn e9_a_changed_account_is_toolset_account_changed() {
+    let toolset = notion();
+    let (h, t, model) = toolset_after(&toolset, None, |toolset| {
+        toolset.set_account(Some("other@x"));
+    })
+    .await;
+    assert_page_call(
+        &h,
+        &t,
+        &model,
+        ToolCallStatus::Denied,
+        &toolset_refusal(
+            "TOOLSET_ACCOUNT_CHANGED",
+            "the account changed since the call was approved, so the call was not sent",
+        ),
+    )
+    .await;
+    assert_empty(&toolset.calls());
+}
+
+#[tokio::test]
+async fn e10_a_toolset_that_cannot_be_listed_now_is_toolset_unavailable() {
+    let toolset = notion();
+    let (h, t, model) = toolset_after(&toolset, None, |toolset| toolset.fail_listing(true)).await;
+    assert_page_call(
+        &h,
+        &t,
+        &model,
+        ToolCallStatus::Failed,
+        &toolset_refusal(
+            "TOOLSET_UNAVAILABLE",
+            "the tool server could not be reached, so the call was not sent",
+        ),
+    )
+    .await;
+    assert_empty(&toolset.calls());
+}
+
+#[tokio::test]
+async fn e11_the_checks_go_tool_schema_account_gate() {
+    let toolset = notion().gate(|_tool, cx| {
+        if cx.approved_by().is_some() {
+            Gate::deny("now refused")
+        } else {
+            Gate::approval("만들까요?")
+        }
+    });
+    let (h, t, model) = toolset_after(&toolset, None, |toolset| {
+        toolset.set_schema("create_page", &schema(&["title", "parent"]));
+        toolset.set_account(Some("other@x"));
+    })
+    .await;
+    assert_page_call(
+        &h,
+        &t,
+        &model,
+        ToolCallStatus::Denied,
+        &toolset_refusal("TOOLSET_TOOL_CHANGED", CHANGED),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn e12_the_schema_compared_is_the_asking_runs() {
+    let toolset = notion();
+    let (h, t, model) = toolset_after(&toolset, None, |toolset| {
+        toolset.set_schema("create_page", &schema(&["title", "parent"]));
+        toolset.set_schema("create_page", &schema(&["title"]));
+    })
+    .await;
+    let call = calls_named(&h, &t, "notion__create_page").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Succeeded);
+    assert_eq!(toolset.calls().len(), 1);
+    assert_eq!(model.remaining(), 0);
+}
+
+/// An app gate that refuses once `refuse` is set, recording the `approved_by` it saw.
+fn switchable_gate(
+    refuse: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<Option<Author>>>>,
+) -> Arc<AppGateFn> {
+    Arc::new(move |_call, cx| {
+        seen.lock().unwrap().push(cx.approved_by().cloned());
+        let decided = if refuse.load(Ordering::SeqCst) {
+            Ok(Gate::deny("민수의 권한이 없어졌다"))
+        } else {
+            Ok(Gate::Open)
+        };
+        futures::future::ready(decided).boxed()
+    })
+}
+
+#[tokio::test]
+async fn e6_a_gate_that_now_refuses_refuses() {
+    let (mail, sent) = send_mail();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let seen = Arc::default();
+    let model = ScriptedProvider::new()
+        .then(mail_call())
+        .then_text("못 보냈습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .agent(agent("a").tool(mail).build().unwrap())
+            .async_gate(switchable_gate(refuse.clone(), seen)),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    refuse.store(true, Ordering::SeqCst);
+    carried(&h, &t, vec![Answer::approve(asks[0].id.clone())], &minsu()).await;
+    let call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!(
+        result_of(&model, 1, &call.tool_call_id),
+        "Not allowed: 민수의 권한이 없어졌다. A rule refused this call; no person decided it. Do not try to do the same thing in another way."
+    );
+    assert_eq!(sent.get(), 0);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e7_the_app_gate_sees_who_approved() {
+    let (mail, sent) = send_mail();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let seen: Arc<Mutex<Vec<Option<Author>>>> = Arc::default();
+    let model = ScriptedProvider::new()
+        .then(mail_call())
+        .then_text("못 보냈습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .agent(agent("a").tool(mail).build().unwrap())
+            .async_gate(switchable_gate(refuse.clone(), seen.clone())),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    refuse.store(true, Ordering::SeqCst);
+    carried(&h, &t, vec![Answer::approve(asks[0].id.clone())], &minsu()).await;
+    assert_eq!(*seen.lock().unwrap(), [None, Some(minsu())]);
+    assert_eq!(sent.get(), 0);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e8_a_gate_that_asks_again_raises_no_second_question() {
+    let (mail, sent) = send_mail();
+    let model = ScriptedProvider::new()
+        .then(mail_call())
+        .then_text("보냈습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(mail).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    carried(&h, &t, vec![Answer::approve(asks[0].id.clone())], &minsu()).await;
+    assert_eq!(sent.get(), 1);
+    assert_eq!(h.questions(&t).await.len(), 1);
+    assert_eq!(model.remaining(), 0);
+}
+
+fn input_tool() -> (Tool, Arc<Mutex<Vec<support::tools::Seen>>>) {
+    let (tool, seen) = reading_cx("deploy", schema(&[]));
+    let tool = tool.gate(|_args, _cx| Gate::input("어느 저장소?", json!({"type": "object"})));
+    (tool, seen)
+}
+
+#[tokio::test]
+async fn e13_an_input_gates_answer_reaches_the_tool() {
+    let (tool, seen) = input_tool();
+    let model = ScriptedProvider::new()
+        .then_call("deploy", json!({}))
+        .then_text("배포했습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    carried(
+        &h,
+        &t,
+        vec![Answer::reply(asks[0].id.clone(), json!({"repo": "x"}))],
+        &minsu(),
+    )
+    .await;
+    assert_eq!(seen.lock().unwrap()[0].input, Some(json!({"repo": "x"})));
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e13b_the_carrying_run_reads_the_answer_as_it_was_given() {
+    let (tool, seen) = input_tool();
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::call("deploy", json!({}))
+                .and_call("ask_user", json!({"question": "형식?", "wait": true})),
+        )
+        .then_text("읽었습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(tool).tool(ask_user()).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    let looks_like_a_refusal = json!({"approved": false, "note": "x"});
+    let answers: Vec<Answer> = asks
+        .iter()
+        .map(|asked| {
+            if asked.tool.as_deref() == Some("ask_user") {
+                Answer::reply(asked.id.clone(), json!("{\"a\": 1}"))
+            } else {
+                Answer::reply(asked.id.clone(), looks_like_a_refusal.clone())
+            }
+        })
+        .collect();
+    carried(&h, &t, answers, &minsu()).await;
+    assert_eq!(seen.lock().unwrap()[0].input, Some(looks_like_a_refusal));
+    let call = calls_named(&h, &t, "ask_user").await.remove(0);
+    assert_eq!(result_of(&model, 1, &call.tool_call_id), "{\"a\": 1}");
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e14_the_tool_reads_who_approved() {
+    let (tool, seen) = reading_cx("push", schema(&["repo", "mode"]));
+    let tool = tool.gate(|args, _cx| match args["mode"].as_str() {
+        Some("ask") => Gate::approval("push?"),
+        Some("grant") => Gate::approval("push?").remember("push:g"),
+        _ => Gate::Open,
+    });
+    let model = ScriptedProvider::new()
+        .then_call("push", json!({"repo": "r", "mode": "ask"}))
+        .then_text("1")
+        .then_call("push", json!({"repo": "r", "mode": "grant"}))
+        .then_text("2")
+        .then_call("push", json!({"repo": "r", "mode": "open"}))
+        .then_text("3");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    carried(&h, &t, vec![Answer::approve(asks[0].id.clone())], &minsu()).await;
+    h.a()
+        .engine
+        .grant(
+            stonetread_core::NewGrant::new("a", "push:g")
+                .requested_by(minsu())
+                .every_thread()
+                .granted_by(person("jiyoung")),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        h.a()
+            .engine
+            .run(ask(&t, "a").requested_by(minsu()))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+    }
+    let approved: Vec<Option<Author>> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|seen| seen.approved_by.clone())
+        .collect();
+    assert_eq!(approved, [Some(minsu()), Some(person("jiyoung")), None]);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e15_a_stop_between_answer_and_run_runs_nothing() {
+    let (mail, sent) = send_mail();
+    let model = ScriptedProvider::new().then(mail_call());
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(mail).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    let start = h.a().store.hold_next("start_run");
+    let answering = {
+        let engine = h.a().engine.clone();
+        let t = t.clone();
+        let id = asks[0].id.clone();
+        tokio::spawn(async move { engine.answer(&t, vec![Answer::approve(id)], &minsu()).await })
+    };
+    start.entered().await;
+    h.a().engine.cancel_thread(&t).await.unwrap();
+    start.release();
+    answering.await.unwrap().unwrap();
+    h.a().tick_sweep().await;
+    let call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Cancelled);
+    assert_eq!(sent.get(), 0);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e15b_stopping_the_asking_run_stops_its_carrier_before_the_call_runs() {
+    let (mail, sent) = send_mail();
+    let held_gate = support::Hold::new();
+    let calls = Arc::new(Mutex::new(0usize));
+    let gate: Arc<AppGateFn> = {
+        let held_gate = held_gate.clone();
+        Arc::new(move |_call, _cx| {
+            let n = {
+                let mut calls = calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            let held_gate = held_gate.clone();
+            async move {
+                if n == 2 {
+                    held_gate.wait().await;
+                }
+                Ok(Gate::Open)
+            }
+            .boxed()
+        })
+    };
+    let model = ScriptedProvider::new().then(mail_call());
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .agent(agent("a").tool(mail).build().unwrap())
+            .async_gate(gate),
+    )
+    .await;
+    let t = thread("t");
+    let r1 = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(Message::user("보내 줘").author(minsu())))
+        .await
+        .unwrap();
+    let asks = interrupts(&r1.wait().await.unwrap());
+    let r2 = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    held_gate.entered().await;
+    h.a().engine.cancel(&r1.run_ref()).await.unwrap();
+    held_gate.release();
+    let result = r2.wait().await.unwrap();
+    assert_eq!(result.outcome, Outcome::Cancelled);
+    assert_eq!(
+        calls_named(&h, &t, "send_mail").await[0].status,
+        ToolCallStatus::Cancelled
+    );
+    assert_eq!(sent.get(), 0);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e15c_a_carrier_that_fails_is_not_replaced_and_its_call_never_runs() {
+    let (mail, sent) = send_mail();
+    let (money, moved) = transfer();
+    let model = ScriptedProvider::new()
+        .then(mail_call().and_call("transfer", json!({"to": "kim", "amount": 500_000})))
+        .then_text("다시 물어볼게요");
+    let resolver = TestResolver::with(vec![agent("a").tool(mail).tool(money).build().unwrap()]);
+    let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    let (mail_ask, money_ask) = if asks[0].tool.as_deref() == Some("send_mail") {
+        (&asks[0], &asks[1])
+    } else {
+        (&asks[1], &asks[0])
+    };
+    h.a()
+        .engine
+        .answer(
+            &t,
+            vec![Answer::reject(money_ask.id.clone()).reason("no")],
+            &minsu(),
+        )
+        .await
+        .unwrap();
+    resolver.fail_once(ResolveError::new("db down"));
+    let r2 = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(mail_ask.id.clone())], &minsu())
+        .await
+        .unwrap();
+    let failed = r2.wait().await.unwrap();
+    assert_eq!(failure(&failed).code(), ErrorCode::AgentSetupFailed);
+    h.a().tick_sweep().await;
+    assert_eq!(h.runs(&t).await.len(), 2, "no carrier after r2");
+    h.a()
+        .engine
+        .run(ask(&t, "a").message(Message::user("어떻게 됐어?").author(minsu())))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let mail_call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert_eq!(mail_call.status, ToolCallStatus::Approved);
+    assert_eq!(sent.get(), 0);
+    assert_eq!(moved.get(), 0);
+    assert_eq!(
+        result_of(&model, 1, &mail_call.tool_call_id),
+        "Not run: this call was approved, but it has not been run."
+    );
+    let money_call = calls_named(&h, &t, "transfer").await.remove(0);
+    assert_eq!(
+        result_of(&model, 1, &money_call.tool_call_id),
+        "A person declined this call: no. Do not try to do the same thing again unless that person asks for it again."
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e17_two_approvals_in_one_step_are_both_approved_and_run_by_one_carrying_run() {
+    let (mail, sent) = send_mail();
+    let (money, moved) = transfer();
+    let model = ScriptedProvider::new()
+        .then(mail_call().and_call("transfer", json!({"to": "kim", "amount": 500_000})))
+        .then_text("둘 다 했습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(mail).tool(money).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    assert_eq!(asks.len(), 2);
+    let r2 = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    h.a().tick_sweep().await;
+    assert_eq!(h.run(&r2.run_ref()).await.status, RunStatus::Queued);
+    let again = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[1].id.clone())], &minsu())
+        .await
+        .unwrap();
+    assert_eq!(again.run_ref().run_id, r2.run_ref().run_id);
+    r2.wait().await.unwrap();
+    assert_eq!((sent.get(), moved.get()), (1, 1));
+    let request = &model.requests()[1];
+    let calls = {
+        let mut calls = calls_named(&h, &t, "send_mail").await;
+        calls.extend(calls_named(&h, &t, "transfer").await);
+        calls.sort_by_key(|call| call.ordinal);
+        calls
+    };
+    let order: Vec<String> = results(request).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(
+        order,
+        calls
+            .iter()
+            .map(|call| call.tool_call_id.to_string())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.allowed_by == Some(AllowedBy::Approval))
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e17b_one_approved_and_one_rejected_in_one_step() {
+    let (mail, sent) = send_mail();
+    let (money, moved) = transfer();
+    let model = ScriptedProvider::new()
+        .then(mail_call().and_call("transfer", json!({"to": "kim", "amount": 500_000})))
+        .then_text("메일만 보냈습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(mail).tool(money).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    let answers = asks
+        .iter()
+        .map(|asked| {
+            if asked.tool.as_deref() == Some("send_mail") {
+                Answer::approve(asked.id.clone())
+            } else {
+                Answer::reject(asked.id.clone()).reason("too much")
+            }
+        })
+        .collect();
+    carried(&h, &t, answers, &minsu()).await;
+    assert_eq!((sent.get(), moved.get()), (1, 0));
+    let money_call = calls_named(&h, &t, "transfer").await.remove(0);
+    assert_eq!(money_call.status, ToolCallStatus::Rejected);
+    assert_eq!(
+        result_of(&model, 1, &money_call.tool_call_id),
+        "A person declined this call: too much. Do not try to do the same thing again unless that person asks for it again."
+    );
+    assert_eq!(results(&model.requests()[1]).len(), 2);
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn e18_an_open_call_and_an_asking_call_in_one_step() {
+    let (search, searched): (Tool, Counter) = support::tools::counting("search");
+    let (mail, sent) = send_mail();
+    let model = ScriptedProvider::new()
+        .then(Reply::call("search", json!({})).and_call(
+            "send_mail",
+            json!({"to": "team@example.com", "subject": "s", "body": "b"}),
+        ))
+        .then_text("보냈습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(search).tool(mail).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupted(&h, &t, "a").await;
+    assert_eq!(asks.len(), 1);
+    let r1 = h.runs(&t).await.remove(0).run_id;
+    let search_call = calls_named(&h, &t, "search").await.remove(0);
+    assert_eq!(search_call.allowed_by, Some(AllowedBy::Gate));
+    let result_run = h
+        .messages(&t)
+        .await
+        .into_iter()
+        .find(|stored| Some(stored.seq) == search_call.result_seq)
+        .unwrap()
+        .run_id;
+    assert_eq!(result_run, Some(r1.clone()));
+    let r2 = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    r2.wait().await.unwrap();
+    assert_eq!((searched.get(), sent.get()), (1, 1));
+    let mail_call = calls_named(&h, &t, "send_mail").await.remove(0);
+    let mail_result_run = h
+        .messages(&t)
+        .await
+        .into_iter()
+        .find(|stored| Some(stored.seq) == mail_call.result_seq)
+        .unwrap()
+        .run_id;
+    assert_eq!(mail_result_run, Some(r2.run_ref().run_id));
+    let order: Vec<String> = results(&model.requests()[1])
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        order,
+        [
+            search_call.tool_call_id.to_string(),
+            mail_call.tool_call_id.to_string()
+        ]
+    );
+    assert_eq!(model.remaining(), 0);
+}

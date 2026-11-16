@@ -1,0 +1,251 @@
+//! The engine's `ToolHost` (brief 2.9): what a running tool's `cx.post_question` and `cx.emit`
+//! reach. One per execution of a call, so the `q{n}` counter restarts when the call runs again.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use serde_json::Value;
+use stonetread_core::{
+    AgentKey, Author, JsonObject, PostQuestion, PostedQuestion, Question, QuestionStatus, RunEvent,
+    RunId, ToolContext, ToolError, ToolEvent, ToolHost, ToolResult,
+};
+
+use crate::questions;
+use crate::run_loop::{ActivitySoFar, Shared};
+use crate::writer::RunPort;
+
+/// A JSON Patch applied to an activity's content; `None` when it does not apply or the result
+/// is not an object.
+pub(crate) fn apply_patch(content: &JsonObject, patch: &[Value]) -> Option<JsonObject> {
+    let operations: json_patch::Patch =
+        serde_json::from_value(Value::Array(patch.to_vec())).ok()?;
+    let mut document = Value::Object(content.clone());
+    json_patch::patch(&mut document, &operations.0).ok()?;
+    match document {
+        Value::Object(object) => Some(object),
+        _ => None,
+    }
+}
+
+/// One execution of one call.
+pub(crate) struct Host {
+    pub(crate) port: RunPort,
+    pub(crate) shared: Arc<Mutex<Shared>>,
+    pub(crate) author: Author,
+    pub(crate) agent: AgentKey,
+    pub(crate) run: RunId,
+    pub(crate) requested_by: Option<Author>,
+    pub(crate) question_timeout: Option<Duration>,
+    pub(crate) posted: AtomicU32,
+    /// The run's signals: after a stop no question is asked (review L11, 7A.101).
+    pub(crate) signals: crate::body::RunSignals,
+    /// To find a question a call run again posted before (review L8, 7A.99).
+    pub(crate) store: crate::body::StoreReads,
+    pub(crate) thread: stonetread_core::ThreadId,
+}
+
+impl Host {
+    fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Whether the store can hold `value` as `what`; when it cannot, the event is neither applied
+/// nor emitted, and the first such event of the run is logged (2.12, 7A.85).
+fn fits(shared: &mut Shared, what: &str, value: &Value) -> bool {
+    match stonetread_core::limits::check_json(what, value) {
+        Ok(()) => true,
+        Err(error) => {
+            if !shared.warned_too_large {
+                shared.warned_too_large = true;
+                tracing::warn!(%error, "a tool's {what} is too large for the store; it is left out");
+            }
+            false
+        }
+    }
+}
+
+impl ToolHost for Host {
+    fn post_question<'a>(
+        &'a self,
+        cx: &'a ToolContext,
+        question: Question,
+    ) -> BoxFuture<'a, ToolResult<PostedQuestion>> {
+        async move {
+            if self.signals.is_cancelled() {
+                return Err(ToolError::new(crate::sentences::STOPPED_NO_QUESTION));
+            }
+            let n = self.posted.fetch_add(1, Ordering::SeqCst) + 1;
+            // A call run again asks the same questions: one posted before is given back as it
+            // is, and nothing is written or sent (review L8, 7A.99).
+            let id = stonetread_core::QuestionId::posted(cx.tool_call_id(), n);
+            let query = stonetread_core::QuestionQuery {
+                ids: Some(vec![id.clone()]),
+                ..stonetread_core::QuestionQuery::new(&self.thread)
+            };
+            match self.store.questions(&query).await {
+                Ok(found) if !found.is_empty() => return Ok(PostedQuestion { id }),
+                Ok(_) => {}
+                Err(error) => {
+                    self.posted.fetch_sub(1, Ordering::SeqCst);
+                    return Err(ToolError::new(format!(
+                        "the question could not be posted: {error}"
+                    )));
+                }
+            }
+            let new = questions::posted(
+                cx.tool_call_id(),
+                n,
+                &question,
+                self.requested_by.as_ref(),
+                self.question_timeout,
+            );
+            // A body the store cannot hold is the tool's error, and takes no number (7A.85).
+            let body = serde_json::to_value(&new.body).unwrap_or(Value::Null);
+            if stonetread_core::limits::check_json("question", &body).is_err() {
+                self.posted.fetch_sub(1, Ordering::SeqCst);
+                return Err(ToolError::new(
+                    "the question is larger than the store can hold",
+                ));
+            }
+            let card = questions::card(&new.question_id, &self.author);
+            let event = RunEvent::QuestionCard {
+                question: Box::new(questions::as_pending(&new, &self.agent, &self.run)),
+                status: QuestionStatus::Pending,
+            };
+            self.port
+                .post_question(
+                    PostQuestion {
+                        question: new,
+                        card,
+                        result: None,
+                        events: Vec::new(),
+                    },
+                    vec![event],
+                )
+                .await
+                .map_err(|_| ToolError::new("the run can no longer write on this process"))
+        }
+        .boxed()
+    }
+
+    fn emit(&self, _cx: &ToolContext, event: ToolEvent) {
+        match event {
+            ToolEvent::State(state) => {
+                let mut shared = self.shared();
+                if !fits(&mut shared, "state", &state) {
+                    return;
+                }
+                let previous = shared.state.replace(state.clone());
+                shared.state_changed = true;
+                // Emitted under the lock, so two tools' changes go out in the order they were made.
+                self.port.emit(RunEvent::State { state, previous });
+            }
+            ToolEvent::Activity {
+                message,
+                kind,
+                content,
+            } => {
+                let mut shared = self.shared();
+                if !fits(&mut shared, "activity", &Value::Object(content.clone())) {
+                    return;
+                }
+                let made_here = shared
+                    .activities
+                    .get(&message)
+                    .is_none_or(|entry| entry.made_here);
+                shared.activities.insert(
+                    message.clone(),
+                    ActivitySoFar {
+                        kind: kind.clone(),
+                        content: Some(content.clone()),
+                        pending_patches: Vec::new(),
+                        made_here,
+                    },
+                );
+                self.port.emit(RunEvent::Activity {
+                    message,
+                    kind,
+                    content,
+                });
+            }
+            ToolEvent::ActivityPatch {
+                message,
+                kind,
+                patch,
+            } => {
+                let mut shared = self.shared();
+                let entry =
+                    shared
+                        .activities
+                        .entry(message.clone())
+                        .or_insert_with(|| ActivitySoFar {
+                            kind: kind.clone(),
+                            content: None,
+                            pending_patches: Vec::new(),
+                            made_here: false,
+                        });
+                match &entry.content {
+                    Some(content) => match apply_patch(content, &patch) {
+                        Some(patched) => {
+                            let as_json = Value::Object(patched);
+                            match stonetread_core::limits::check_json("activity", &as_json) {
+                                Ok(()) => {
+                                    if let Value::Object(patched) = as_json {
+                                        entry.content = Some(patched);
+                                    }
+                                }
+                                Err(error) => {
+                                    let warn = !shared.warned_too_large;
+                                    shared.warned_too_large = true;
+                                    if warn {
+                                        tracing::warn!(%error, "a tool's activity is too large for the store; it is left out");
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        None => {
+                            tracing::warn!(message = %message, "an activity patch does not apply; it is dropped");
+                        }
+                    },
+                    // An activity an earlier run made: applied to its stored content at the finish.
+                    None => entry.pending_patches.push(patch.clone()),
+                }
+                self.port.emit(RunEvent::ActivityPatch {
+                    message,
+                    kind,
+                    patch,
+                });
+            }
+            ToolEvent::Custom { name, value } => {
+                self.port.emit(RunEvent::Custom { name, value });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_patch_changes_an_activity_and_a_bad_one_does_not_apply() {
+        let content = json!({"done": 1}).as_object().unwrap().clone();
+        let patched = apply_patch(
+            &content,
+            &[json!({"op": "replace", "path": "/done", "value": 2})],
+        );
+        assert_eq!(patched, json!({"done": 2}).as_object().cloned());
+        assert_eq!(
+            apply_patch(&content, &[json!({"op": "remove", "path": "/missing"})]),
+            None
+        );
+        assert_eq!(apply_patch(&content, &[json!("not an operation")]), None);
+    }
+}
