@@ -1,5 +1,8 @@
 # 앱의 기억 정책
 
+> Python 바인딩은 2026-11-16에 멈췄다. 이 쪽의 Python 코드와 글은 그날까지의 구현과 결정을 적은 것이고, 그 가운데
+> 일부는 아직 코드에 없다. 무엇을 돌려 보았는지는 [상태](../status.md)에 있다.
+
 Agent Navigator가 agent 조립, run 전, run 후의 자리에 프로젝트의 기억을 만든다. thread A에서 들은 것을 thread B에서 아는 과정을 따라간다.
 
 프레임워크가 아는 기억의 단위는 thread다. run은 자기 thread만 읽는다. 그보다 넓은 기억은 앱이
@@ -79,7 +82,7 @@ from stonetread import Agent, AgentNotFoundError, Instruction, RecentRuns, RunSt
 class Instances:
     """Agent Navigator의 인스턴스를 run마다 agent로 조립한다."""
 
-    def __init__(self, db):
+    def __init__(self, db: Db) -> None:
         self.db = db
 
     async def resolve(self, start: RunStart) -> Agent:
@@ -189,6 +192,8 @@ async def memory_write(ctx: ToolContext, path: str, body: str, summary: str) -> 
     return f"{path}를 {rev}판으로 저장했다"
 ```
 
+- 저장소의 핸들은 `data`로 받는다(Python `ctx.data["db"]`). 도구는 요청의 context가 아니라 `start()`를 부른 곳의
+  context에서 돌기 때문에, 요청마다 둔 context 변수는 도구에 닿지 않는다([도구 만들기](tools.md)).
 - 메모리는 사람의 것이기도 하다. User 멤버가 화면에서 고친 것도 같은 테이블의 새 판이다(규칙 6).
 - `memory_write`는 내용이 같으면 새 판을 만들지 않아서 다시 실행해도 결과가 같다. 그래서
   `idempotent`를 붙였다. 도구를 실행하던 pod가 죽으면 인계받은 pod가 다시 실행한다.
@@ -260,7 +265,7 @@ from stonetread import FinishedRun, Runtime
 class Feed:
     """끝난 run을 시킨 사람의 피드에 "작업 완료"로 올린다."""
 
-    def __init__(self, db):
+    def __init__(self, db: Db) -> None:
         self.db = db
 
     async def run_finished(self, runtime: Runtime, run: FinishedRun) -> None:

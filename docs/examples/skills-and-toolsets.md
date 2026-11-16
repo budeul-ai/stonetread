@@ -1,5 +1,8 @@
 # 스킬과 toolset
 
+> Python 바인딩은 2026-11-16에 멈췄다. 이 쪽의 Python 코드와 글은 그날까지의 구현과 결정을 적은 것이고, 그 가운데
+> 일부는 아직 코드에 없다. 무엇을 돌려 보았는지는 [상태](../status.md)에 있다.
+
 인스턴스가 일하는 방법(스킬)을 필요할 때 읽고, 소유자가 연결한 외부 계정(Agent Navigator의 커넥터)으로 만든 toolset으로 밖의 도구를 부른다. Agent Navigator의 회의 도우미로 따라간다.
 
 설계는 [스킬과 toolset](../design/skills-and-toolsets.md)에 있다. 여기서는 Agent Navigator에서 그것을 어떻게
@@ -476,9 +479,10 @@ def github(db, conn) -> McpToolset:
   `build()`가 받지 않는다. `.tools([])`는 아무 도구도 내놓지 않는다.
 - **클라이언트와 목록은 인증 정보마다다.** 프로세스 안에서 나눠 쓰고, 인증 정보의 지문으로 가른다. 한 시간마다
   새로 받는 토큰이면 한 시간마다 서버에 새로 붙고 목록을 새로 읽는다. 10분 동안 쓰지 않은 클라이언트는 버린다.
-- **클라이언트의 이름.** 붙을 때 서버에 주는 이름과 판(MCP `clientInfo`)은 Rust의 `.client_info(name, version)`으로
-  준다. 주지 않으면 `mcp-client`와 `0`이라서, 앱이 밝히지 않는 한 남의 서버는 앱이 어느 프레임워크 위에 있는지
-  모른다. 빈 이름은 `build()`가 받지 않는다. 이름과 판이 다른 toolset끼리는 클라이언트와 목록을 나누지 않는다.
+- **클라이언트의 이름.** 붙을 때 서버에 주는 이름과 판(MCP `clientInfo`)은 `.client_info(name, version)`(Python
+  `client_info=(name, version)`)으로 준다. 주지 않으면 `mcp-client`와 `0`이라서, 앱이 밝히지 않는 한 남의 서버는 앱이
+  어느 프레임워크 위에 있는지 모른다. 빈 이름은 `build()`가 받지 않는다. 이름과 판이 다른 toolset끼리는 클라이언트와
+  목록을 나누지 않는다.
 - **호출에 대한 503.** `Retry-After`가 없으면 결과를 모르는 것(`unknown`)이다. 서버 앞의 프록시는 요청을 넘긴 뒤에도
   503으로 답하기 때문이다. `Retry-After`가 있으면 보내지 않은 것이다. 429는 언제나 보내지 않은 것이다.
 - **로그.** toolset의 로그는 target `stonetread_mcp`로 남는다. 앱의 tracing 설정에서 이 target을 고른다.

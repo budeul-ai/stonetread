@@ -1,5 +1,8 @@
 # HTTP 서버에 붙이기
 
+> Python 바인딩은 2026-11-16에 멈췄다. 이 쪽의 Python 코드와 글은 그날까지의 구현과 결정을 적은 것이고, 그 가운데
+> 일부는 아직 코드에 없다. 무엇을 돌려 보았는지는 [상태](../status.md)에 있다.
+
 AG-UI 엔드포인트 다섯 개와 run 하나의 상태를 읽는 엔드포인트를 axum과 FastAPI로 만든다. Agent Navigator 서버의 모양이다.
 
 StoneTread는 HTTP 서버를 갖지 않는다. 앱이 자기 서버(axum, FastAPI)에 엔드포인트를 만들고, 그
@@ -213,10 +216,11 @@ async fn main() -> anyhow::Result<()> {
 
 ```python
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from stonetread import (
     SSE_HEADERS,
     AnswerNotAllowedError,
@@ -224,15 +228,16 @@ from stonetread import (
     InvalidArgumentError,
     InvalidIdError,
     MysqlStore,
+    Received,
     RememberNotOfferedError,
-    RunNotFoundError,
     Runtime,
+    StoneTreadError,
     qwen_cloud,
 )
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     db = await Db.connect(os.environ["DATABASE_URL"])
 
     async def app_gate(call, ctx):
@@ -259,13 +264,24 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# 아래 "오류를 HTTP 상태로"의 표. Rust의 ApiError가 하는 일이다. 표에 없는 코드는 서버의 잘못이라 500이다.
+STATUS = {"INVALID_ID": 400, "INVALID_ARGUMENT": 400, "REMEMBER_NOT_OFFERED": 400,
+          "ANSWER_NOT_ALLOWED": 403, "THREAD_NOT_FOUND": 404, "RUN_NOT_FOUND": 404,
+          "QUESTION_NOT_PENDING": 409, "THREAD_ARCHIVED": 409, "THREAD_DELETED": 410,
+          "SHUT_DOWN": 503}
 
-def sse(chunks) -> StreamingResponse:
+
+@app.exception_handler(StoneTreadError)
+async def stonetread_error(request: Request, error: StoneTreadError) -> JSONResponse:
+    return JSONResponse({"code": error.code, "message": error.message}, status_code=STATUS.get(error.code, 500))
+
+
+def sse(chunks: AsyncIterator[bytes]) -> StreamingResponse:
     # Rust의 응답과 같은 헤더(cache-control, x-accel-buffering)다. 프록시가 스트림을 모아 두지 않게 한다.
     return StreamingResponse(chunks, media_type="text/event-stream", headers=SSE_HEADERS)
 
 
-async def receive(runtime, thread: str, request: Request, me: User):
+async def receive(runtime: Runtime, thread: str, request: Request, me: User) -> Received:
     """답할 수 없는 답이나 기억을 내놓지 않은 질문에 기억하게 한 답이 있으면 아무것도 저장되지 않는다."""
     # 본문을 바이트로 넘긴다. request: dict로 받으면 FastAPI가 JSON Content-Type이 없는 본문에
     # handler를 부르기도 전에 422로 답한다. Rust의 agui::Input처럼 그런 본문도 읽는다.
@@ -276,8 +292,9 @@ async def receive(runtime, thread: str, request: Request, me: User):
         raise HTTPException(403, "이 질문에 답할 수 없습니다")
     except RememberNotOfferedError:
         raise HTTPException(400, "이 질문은 기억하게 답할 수 없습니다")
-    except (InvalidIdError, InvalidArgumentError):
-        raise HTTPException(400, "AG-UI 요청이 아닙니다")  # 읽지 못하는 본문이나 틀린 id. Rust의 agui::Input도 400이다
+    except (InvalidIdError, InvalidArgumentError) as e:
+        # 읽지 못하는 본문이나 틀린 id. Rust의 agui::Input도 400이다. 까닭을 함께 돌려준다
+        raise HTTPException(400, f"AG-UI 요청이 아닙니다: {e}")
 
 
 @app.post("/threads/{thread}/runs")
@@ -347,13 +364,8 @@ async def stop(thread: str, me: User = Depends(current_user)):
 async def run_status(thread: str, run_id: str, me: User = Depends(current_user)):
     """run 하나의 지금 상태. run id만 가진 쪽(다시 연 페이지, 다른 pod의 일)이 읽는다."""
     await app.state.db.require_member(thread, me)
-    try:
-        # 이 프로세스가 시작하지 않은 run도 store에서 읽는다
-        handle = await app.state.runtime.run_handle(thread, run_id)
-    except RunNotFoundError:
-        raise HTTPException(404, "그런 run이 없습니다")
-    except InvalidIdError:
-        raise HTTPException(400, "id가 틀렸습니다")
+    # 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run의 RunNotFoundError는 위의 처리기가 404로 바꾼다
+    handle = await app.state.runtime.run_handle(thread, run_id)
     return handle.status  # "running" 같은 문자열. 끝나기를 기다리려면 await handle.wait()
 ```
 
@@ -433,6 +445,16 @@ run을 시킨 사람, toolset 계정의 주인이 있으면 그 주인) 요청�
 | `THREAD_DELETED` | `run`, `receive`, `subscribe`, `snapshot` | 410 |
 | `SHUT_DOWN` | 이 프로세스가 `shutdown()`을 마친 뒤, 실행부가 필요한 모든 부름 | 503 |
 | 그 밖 | | 500 |
+
+Python은 위의 `STATUS`와 `StoneTreadError`의 처리기 하나로 같은 표를 쓴다. 예외마다 `code`가 있다. handler가 직접
+잡는 것(`receive`의 403과 400)은 그 handler의 글로 답한다. 스트림을 여는 데 실패한 것(`THREAD_DELETED`,
+`SHUT_DOWN`)도 `runtime.sse(..)`를 부를 때 일어나서, 응답이 시작되기 전에 이 처리기가 410과 503으로 바꾼다.
+
+앱의 hook(resolver, `ContextSource`, 스킬을 가져오는 함수, 인증 정보 함수, gate, `may_answer`, observer)이 실패하면
+화면이 읽는 글은 정해져 있다. 자기 글을 밖으로 싣는 것은 `StoneTreadError`와 `ToolError`뿐이다. Python에서 그 밖의
+예외는 `"<hook> failed with <ClassName> (details in the server log, ref <8 hex>)"`가 된다(run의 `RUN_ERROR` 같은 데서).
+예외의 글과 traceback은 같은 ref로 서버의 로그에 있다([운영](operations.md#로그)). 도구는 다르다. 도구가 던진 것은
+모델이 읽는다([도구 만들기](tools.md)).
 
 아무도 쓴 적이 없는 thread의 `cancel_thread`는 멈출 것이 없으니 `Ok(())`이고, 그 thread의 `snapshot`과
 `subscribe`는 빈 thread를 준다. 그래서 화면을 처음 연 사람이 중지를 눌러도 404가 되지 않는다. `SHUT_DOWN`은

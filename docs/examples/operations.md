@@ -1,5 +1,8 @@
 # 운영: pod, 속도, 압축
 
+> Python 바인딩은 2026-11-16에 멈췄다. 이 쪽의 Python 코드와 글은 그날까지의 구현과 결정을 적은 것이고, 그 가운데
+> 일부는 아직 코드에 없다. 무엇을 돌려 보았는지는 [상태](../status.md)에 있다.
+
 서버 pod 여러 대를 DB 하나에 붙인다. 내릴 때와 죽었을 때 일어나는 일, idempotent 도구, 글자가 나오는 속도, 압축과 run 요약의 정책.
 
 Agent Navigator 서버는 pod 여러 대로 돈다. pod는 모두 같은 일을 하고, 서로를 모른다. 만나는 곳은
@@ -19,7 +22,8 @@ Agent Navigator 서버는 pod 여러 대로 돈다. pod는 모두 같은 일을 
 | `max_attempts` | 5 | 한 run을 시작하고 인계받는 횟수의 한도. 넘으면 `TOO_MANY_ATTEMPTS`로 실패하고 `RUN_ERROR`가 나간다 |
 | `shutdown_timeout` | 20초 | `shutdown`이 도는 run마다 다음 단계가 저장되기를 기다리는 시간. 실행 중인 도구도 여기에 든다 |
 | `client_tool_timeout` | 60초 | 화면이 클라이언트 도구의 결과를 보내기를 기다리는 시간. 지나면 화면이 제때 결과를 보내지 않았다(실행됐는지는 모른다)는 결과가 된다. 그 agent의 다음 run이 적는다 |
-| `handle_signals` (Python) | 켬 | `SIGTERM`을 받으면 바로 `shutdown`을 시작한다. uvicorn 아래에서 필요하다 |
+| `observer_retry_for` | 24시간(기본) | 실패하는 observer를 run이 끝난 때부터 다시 부르는 기간. 지나면 그만두고 ERROR 로그 한 줄을 남긴다 |
+| `handle_signals` (Python) | 켬 | `SIGTERM`이나 `SIGINT`를 받으면 바로 `shutdown`을 시작하고, 마친 뒤 신호대로 끝난다. 서버가 자기 처리기를 두었든 아니든 같다 |
 
 **Rust**
 
@@ -106,8 +110,9 @@ runtime = Runtime(
   다른 pod에서 두 번 안이다.
 - 앱의 코드는 pod의 메모리에 둔 상태에 기대면 안 된다. resolver, `ContextSource`, observer는 어느
   pod에서든 불린다. observer는 run을 끝낸 pod가 맡아 부르고, 그 pod가 죽으면 맡은 시간이 지난 뒤 다른
-  pod가 부른다. 계속 실패하는 observer는 기다림을 늘려 가며(1초, 2초, 4초, ...) 다시 부르고, 8번째 실패(2분쯤)에서
-  그만둔다. 그 행에 `abandoned_at`이 적히고, 아무도 다시 부르지 않는다.
+  pod가 부른다. 계속 실패하는 observer는 기다림을 늘려 가며(1초, 2초, 4초, … 많아야 5분 간격) run이 끝난 때부터
+  24시간(`observer_retry_for`) 다시 부르고, 그 뒤에 그만둔다. ERROR 로그 한 줄(observer, run, 시도 횟수, 마지막
+  오류)이 남고 그 행에 `abandoned_at`이 적힌다. 맡은 시간(30초)을 넘겨 돌아오지 않는 부름도 실패한 시도로 센다.
 - `max_concurrent_runs`는 pod마다의 한도다. 줄 선 run을 시작하거나 담당 기한이 지난 run을 인계받는 것도 이 안에서다.
   agent마다의 동시 실행 한도는 첫 구현에 넣지 않는다([설계 검토](../design/review.md)).
 - 스키마는 `migrate`가 올린다(`MysqlStore::connect`는 올리지 않는다). 여러 pod가 함께 뜨며 부르면 잠금을 잡은
@@ -206,7 +211,17 @@ async with Runtime(
   한가해질 때까지, `/events`의 스트림은 화면이 떠날 때까지 열려 있다. `shutdown`이 이 pod의 구독을 끝내므로, HTTP 서버가 멈추기 전에
   부르면 기다릴 것이 없어진다. [HTTP 서버에 붙이기](server.md)도 이 순서다. Rust는
   `with_graceful_shutdown` 안에서 부르고, Python은 `handle_signals=True`가 신호를 받는 즉시 시작한다.
-  `handle_signals`는 그다음에 원래의 처리기를 부르므로 uvicorn도 평소처럼 멈춘다.
+  `handle_signals`는 그다음에 원래의 처리기를 부르므로 uvicorn도 평소처럼 멈춘다. 서버 없이 `asyncio.run`으로 도는
+  프로그램에서도 `shutdown`을 마친 뒤 신호대로 끝난다.
+- **fork한 뒤에 만든다(Python).** 저장소, 모델 제공자, `Runtime`은 일할 프로세스 안에서 만든다. 한 프로세스에서
+  stonetread의 runtime이 한 번 시작하면(처음 만든 저장소, 제공자, `Runtime`에서. import할 때가 아니다), 그 프로세스가
+  fork한 자식에서는 stonetread를 쓰는 것이 모두 `RuntimeError`다. 부모가 만든 것이든 자식이 새로 만든 것이든 같다:
+  "stonetread: the framework's runtime was started before this process was forked; create stores, providers and
+  Runtimes after the fork, for example in the worker's startup, and do not preload them". 그래서 fork 앞에 import하는
+  것은 괜찮고, 부모는 아무것도 만들지 않는다. gunicorn의 `--preload`나 fork로 시작하는 multiprocessing에서 그렇다.
+  uvicorn worker를 쓰는 gunicorn은 worker 안에서(lifespan에서) 만들면 되고 `--preload`하지 않는다.
+- **막힌 `def` 도구는 프로세스를 붙잡지 않는다(Python).** 그 스레드가 daemon이라서 돌아오지 않는 `def` 도구가 있어도
+  프로세스는 끝난다. 그 호출은 `unknown`이다.
 - **`shutdown`이 하는 일.** 먼저 이 pod의 구독을 끝낸다. 새 run을 시작하지 않는다. 도는 run마다 다음
   단계가 저장되기를 `shutdown_timeout`만큼 기다린다. 받던 모델 응답이 끝나 답이 저장되거나, 실행 중인
   도구가 끝나 결과가 저장되는 것이 한 단계다. 그다음 담당을 내려놓는다. 그래서 배포할 때 메일 보내기 같은 도구가
@@ -216,7 +231,8 @@ async with Runtime(
   끝나면, 내려가는 pod가 run을 끝내고 나간다. 모델에 다시 물어야 하는 run만 넘긴다.
 - **넘긴 run은 3초쯤 안에 다른 pod가 가져간다.** 내려놓은 run은 1초의 여유 뒤 다른 pod의 첫 확인에서 인계된다. 그 뒤
   run이 다시 움직이기까지는 그 pod가 agent를 다시 조립하는 시간(resolver, `ContextSource`, toolset의 목록, MCP 서버에
-  붙는 일)이다. 뜬 지 담당 기한(15초)이 안 된 pod는 아무것도 인계받지 않는다.
+  붙는 일)이다. 뜬 지 담당 기한(15초)이 안 된 pod는 담당 기한이 지난 run은 인계받지 않지만, 내려놓은 run은 가져간다.
+  그래서 차례로 배포해도 넘긴 run이 멈춰 있지 않는다.
 - Kubernetes의 유예 시간(기본 30초)은 `shutdown_timeout`보다 길어야 한다. 짧으면 기다리는 도중에 pod가
   죽는다.
 - **`shutdown()` 없이 `Runtime`을 버리면** 그 실행부가 멈춘다. 설정을 다시 읽느라 `Runtime`을 새로 만드는
@@ -236,7 +252,7 @@ pod 2가 갑자기 죽었다. 그때 thread t1에서는 AA가 답을 쓰고 있�
    시계로만 비교한다.
 2. pod 1이 담당 기한이 지난 두 run을 보고 인계받는다. 자기 DB 호출이 담당 기한의 길이만큼 끊김 없이
    성공한 pod만, 기한이 여유 있게 지난 run만 인계받는다. run의 `attempt`가 오른다. 인계받은 pod는 info 로그
-   한 줄 `run taken over`를 남긴다(thread, run, attempt, 앞의 담당 pod, `lease lapsed`나 `handed over`). 되살아난 pod 2는
+   `run taken over`를 남긴다([로그](#로그)). 되살아난 pod 2는
    쓰기마다 `attempt`와 쓰기 번호가 맞지 않아 아무것도 쓰지 못하고, 도구나 모델을 부르기 전에 자기
    담당 기한이 지난 것을 보고 멈춘다.
 3. pod 1이 run에 남은 agent 스냅숏에서 지침, 모델, 정책을 꺼낸다. resolver는 도구의 코드를 얻으려고만
@@ -447,6 +463,29 @@ Agent(
 
 저장소가 받는 값의 한계(id, 이름, 글과 JSON의 크기)는 [저장부](../design/storage.md#값의-한계)에 있다. 그것을 넘는 값은
 잘리지 않고 `INVALID_ARGUMENT`(id면 `INVALID_ID`)다.
+
+## 로그
+
+run에 관해 프레임워크가 남기는 줄이다.
+
+| 수준 | 줄 | 실린 것 |
+| --- | --- | --- |
+| info | `run taken over` | thread, run, attempt, 앞의 담당 pod, `lease lapsed`나 `handed over` |
+| warn | `run lease lost; stopping its body` | thread, run, attempt, 까닭 |
+| warn | 도구가 패닉했다 | thread, run, 도구, 호출. 호출은 `failed`이고 일어난 일은 모르며, 다시 실행할지 묻지 않는다 |
+| error | observer를 그만두었다 | observer, run, 시도 횟수, 마지막 오류 |
+
+Python 바인딩은 logger `logging.getLogger("stonetread")`에 남긴다.
+
+| 수준 | 줄 | 실린 것 |
+| --- | --- | --- |
+| warning | `<hook> failed with <ClassName> (ref <ref>): <text>` | traceback. `ref`는 화면의 글이 보여 주는 것과 같다([HTTP 서버에 붙이기](server.md#오류를-http-상태로)) |
+| error | hook이 `SystemExit`나 `KeyboardInterrupt`를 던졌다 | traceback. 그 hook의 실패이고 프로세스의 것이 아니다 |
+| warning | `stonetread: all 32 threads for plain def hooks are busy; a hook waits (a blocking tool without a timeout?)` | 많아야 1분에 한 번 |
+| warning | 끝낼 때 아직 도는 그냥 `def` hook | 그 hook과 돈 시간 |
+
+thread의 run을 상태, attempt, 담당 pod와 함께 보려면 저장소를 읽는다. Rust는 `Store::runs`에
+`stonetread::store::RunQuery::new(thread)`를 준다(`status`, `attempt`, `lease_owner`).
 
 ## 이 예제가 설계에 요구하는 것
 

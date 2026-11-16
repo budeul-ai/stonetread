@@ -1,5 +1,8 @@
 # 여러 agent가 있는 thread
 
+> Python 바인딩은 2026-11-16에 멈췄다. 이 쪽의 Python 코드와 글은 그날까지의 구현과 결정을 적은 것이고, 그 가운데
+> 일부는 아직 코드에 없다. 무엇을 돌려 보았는지는 [상태](../status.md)에 있다.
+
 누가 답할지는 앱이 정한다. 한 thread의 run은 하나씩 돌고, 뒤의 agent가 앞의 답을 읽는다. 다시 부르기, 인스턴스끼리 넘기기, 멈추기.
 
 Agent Navigator의 thread에는 사람 여럿과 인스턴스 여럿이 있다. 프레임워크의 run은 agent 하나의
@@ -273,7 +276,7 @@ from stonetread import FinishedRun, Runtime
 class Handoff:
     """인스턴스의 답이 다른 인스턴스를 부르면 그 인스턴스의 run을 시작한다."""
 
-    def __init__(self, db):
+    def __init__(self, db: Db) -> None:
         self.db = db
 
     async def run_finished(self, runtime: Runtime, run: FinishedRun) -> None:

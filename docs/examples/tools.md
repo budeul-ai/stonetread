@@ -1,5 +1,8 @@
 # 도구와 승인
 
+> Python 바인딩은 2026-11-16에 멈췄다. 이 쪽의 Python 코드와 글은 그날까지의 구현과 결정을 적은 것이고, 그 가운데
+> 일부는 아직 코드에 없다. 무엇을 돌려 보았는지는 [상태](../status.md)에 있다.
+
 도구를 정의하고, 사람의 승인이 필요한 도구에서 run을 멈췄다가 이어 간다.
 
 도구는 모델이 부르는 함수다. 세 가지가 있다.
@@ -75,6 +78,7 @@ fn push_gate(args: &PushArgs, _cx: &ToolContext) -> Gate {
 
 ```python
 from datetime import timedelta
+from typing import Any
 
 from stonetread import Gate, ToolContext, tool
 
@@ -93,7 +97,7 @@ async def send_mail(ctx: ToolContext, to: str, subject: str, body: str) -> str:
     return f"{to}에게 보냈다"
 
 
-def transfer_gate(args: dict, ctx: ToolContext) -> Gate:
+def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> Gate:
     if args["amount"] > 10_000_000:
         return Gate.deny("한 번에 1,000만 원을 넘게 보낼 수 없다")   # 묻지 않고 거절한다
     if args["amount"] > 100_000:
@@ -109,7 +113,7 @@ async def transfer(ctx: ToolContext, to: str, amount: int) -> str:
     return f"{amount}원을 보냈다"
 
 
-def push_gate(args: dict, ctx: ToolContext) -> Gate:
+def push_gate(args: dict[str, Any], ctx: ToolContext) -> Gate:
     if args["branch"] == "main":
         return Gate.deny("main에는 직접 push하지 않는다")
     # 기억을 내놓는다. 저장소를 키에 넣어서, "계속"이라고 하면 같은 저장소의 push만 다시 묻지 않는다.
@@ -149,8 +153,25 @@ async def push(ctx: ToolContext, repo: str, branch: str) -> str:
 - **`ToolContext`** 에서 도구는 thread, run, agent, 시킨 사람(`requested_by`), 승인한 사람(`approved_by`), 이
   호출의 id(`tool_call_id`), 앱의 상태를 읽는다. 첫 인자로 받아도 되고 빼도 된다.
 - 도구가 실패하면 그 오류가 도구의 결과로 모델에게 간다. run은 계속된다.
+- **일이 일어났는지 모르는 실패는 `ToolError::unknown(..)`이다.** 요청을 보낸 뒤에 시간 한도가 지난 것처럼 도구 스스로
+  결과를 모르면 그냥 오류가 아니라 이것을 돌려준다. 그 호출은 [결과를 모를 때](#결과를-모를-때)의 규칙을 따른다:
+  `idempotent`면 다시 실행하고, 승인된 것이면 다시 실행할지 묻고, 그 밖에는 모델이 "결과를 모른다"를 읽는다.
 - **Rust의 도구가 패닉하면** 그 호출이 실패하고, 모델은 "Error: the tool failed unexpectedly, and it is not known
   whether it had any effect."를 읽는다. 무엇이 일어났는지 모르기 때문이다. run은 계속된다.
+- **Python 도구가 던진 것은 모델이 읽고 저장된다.** `TypeName: message`가 그 호출의 결과가 된다. 모델이 그것을 보고
+  고치기 때문이다. 그래서 비밀이나 개인 정보를 예외의 글에 넣지 않는다.
+- **멈출 때(Python).** run이 멈추면 `async def` 도구에 곧바로 `CancelledError`를 넣지 않는다. `ctx.cancelled()`를 보는
+  도구는 자기 결과로 깔끔하게 끝난다. 보지 않는 도구는 유예 시간 뒤에 취소되고 결과를 모르는 것(`unknown`)으로
+  적힌다. 아무 `await`에서나 끊긴 코루틴은 일을 이미 했을 수 있기 때문이다. 그냥 `def` 도구는 끊을 수 없고, 멈춤은
+  `ctx.is_cancelled`로만 본다.
+- **도구가 도는 context(Python).** hook은 `start()`를 부른 곳의 context에서 돌고, 요청의 context에서는 돌지 않는다.
+  요청마다 둔 context 변수(`contextvars`)는 도구에 닿지 않으므로, 도구가 필요한 것은 `ToolContext`(시킨 사람, thread)와
+  `Runtime`의 `data`에서 얻는다. `start()`는 요청 안이 아니라 앱이 뜰 때 부른다.
+- **막힐 수 있는 `def` 도구에는 시간 한도를 둔다(Python).** 그냥 `def` hook은 stonetread가 따로 두는 daemon thread
+  32개의 묶음에서 돈다. event loop의 기본 executor가 아니므로, 막힌 도구가 앱의 `run_in_executor` 일을 굶기지도
+  프로세스가 끝나는 것을 막지도 않는다. 32개가 모두 차면 hook이 기다리고 WARNING 하나가 남는다. 돌아오지 않는 도구는
+  그 스레드를 돌아올 때까지 잡고 있다(run을 멈추면 호출은 `unknown`이 된다). 그래서 네트워크나 파일처럼 막힐 수 있는
+  일에는 시간 한도를 준다(`requests.get(url, timeout=10)`).
 
 ## 결과를 모를 때
 

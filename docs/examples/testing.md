@@ -1,5 +1,8 @@
 # 앱 테스트하기
 
+> Python 바인딩은 2026-11-16에 멈췄다. 이 쪽의 Python 코드와 글은 그날까지의 구현과 결정을 적은 것이고, 그 가운데
+> 일부는 아직 코드에 없다. 무엇을 돌려 보았는지는 [상태](../status.md)에 있다.
+
 네트워크와 데이터베이스 없이 앱을 테스트한다. MemoryStore와 정해 둔 대로 답하는 모델로 승인, 권한, 기다리지 않는 질문, agent 조립, observer를 테스트한다.
 
 앱의 테스트에는 두 가지를 바꿔 끼운다. 저장소는 `MemoryStore`, 모델은 `ScriptedProvider`다. 둘 다
@@ -59,6 +62,9 @@ requests = model.requests                     # 지금까지 받은 모델 요�
 - **Python에서 실패한 hook과 도구의 로그.** 도구, resolver, observer 같은 hook이 예외를 내면 바인딩이
   `logging.getLogger("stonetread")`로 WARNING과 traceback을 남긴다. 도구를 일부러 실패시키는 테스트는 pytest의
   `caplog`로 그 로그를 읽거나, 그 logger의 level을 올려 조용히 한다(`logging.getLogger("stonetread").setLevel(logging.ERROR)`).
+- **기다림에는 끝을 둔다.** 시작할 수 없는 run(열린 승인 뒤에 줄 선 run 같은 것)의 `wait()`는 끝없이 기다린다.
+  테스트가 틀렸을 때 멈춰 있지 않고 실패하도록 Rust는 `tokio::time::timeout`, Python은
+  `asyncio.wait_for(run.wait(), 5)`로 감싼다.
 
 ### agent가 여럿이면 대본도 모델마다
 

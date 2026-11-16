@@ -78,6 +78,7 @@ let runtime = Runtime::builder()
     .max_attempts(5)                                // run을 맡은 쪽이 실패해도 되는 횟수. 닿으면 실패로 끝낸다
     .client_tool_timeout(Duration::from_secs(60))   // 클라이언트 도구의 결과를 기다리는 시간
     .question_timeout(Duration::from_secs(24 * 60 * 60))  // 만료를 주지 않은 질문의 만료 시간. 주지 않으면 만료되지 않는다
+    .observer_retry_for(Duration::from_secs(24 * 60 * 60))  // 실패하는 observer를 다시 부르는 기간
     .shutdown_timeout(Duration::from_secs(20))      // shutdown이 run마다 다음 단계의 저장을 기다리는 시간(실행 중인 도구 포함)
     .build()                                        // 저장소가 없으면 INVALID_ARGUMENT
     .await?;
@@ -106,8 +107,9 @@ runtime = Runtime(
     max_attempts=5,                              # run을 맡은 쪽이 실패해도 되는 횟수. 닿으면 실패로 끝낸다
     client_tool_timeout=60.0,                    # 클라이언트 도구의 결과를 기다리는 시간
     question_timeout=86400.0,                    # 만료를 주지 않은 질문의 만료 시간. 주지 않으면 만료되지 않는다
+    observer_retry_for=86400.0,                  # 실패하는 observer를 다시 부르는 기간
     shutdown_timeout=20.0,                       # shutdown이 run마다 다음 단계의 저장을 기다리는 시간(실행 중인 도구 포함)
-    handle_signals=True,                         # SIGTERM, SIGINT를 받으면 바로 끝내기를 시작한다
+    handle_signals=True,                         # SIGTERM, SIGINT를 받으면 깨끗이 끝낸다. 서버가 처리기를 두었든 아니든
 )
 await runtime.start()                            # 또는 async with Runtime(...) as runtime:
 ```
@@ -124,13 +126,14 @@ await runtime.start()                            # 또는 async with Runtime(...
 | `shutdown_timeout` | 20초 | `shutdown`이 run마다 다음 단계의 저장을 기다리는 시간. 실행 중인 도구도 여기에 든다. 기한이 되면 글을 서둘러 내보내고, 도구에 멈추라고 알리고, run의 본문에 500ms까지 준다(깨끗이 멈춘 도구의 호출은 `cancelled`로 적는다). 그다음 본문을 도구와 함께 끊고, 마지막 쓰기 주기를 한 번 쓰고, run마다 담당을 넘긴다(실패로 세지 않는다). 저장소가 어떻든 기한에 2초를 더한 때까지 모두 끝나고, `shutdown`이 돌아온 뒤에는 어떤 본문도 시작하지 않는다. 도구는 기한에야 듣는다. Kubernetes의 유예 시간(기본 30초)보다 짧아야 한다([운영](../examples/operations.md)) |
 | `client_tool_timeout` | 60초 | 클라이언트 도구의 결과를 기다리는 시간. 지나면 호출이 `expired`가 되고, 화면이 제때 결과를 보내지 않았다(실행됐는지는 모른다)는 결과가 그 호출의 것이 된다. 결과는 그 agent의 다음 run이 적고, 만료가 run을 줄 세우지는 않는다. 이 시계는 thread에 열린 interrupt(기다리는 승인, 입력, `retry`)가 없는 동안에만 간다. interrupt가 생기면 멈추고(`expires_at`이 비워진다), 마지막 interrupt가 닫히면 처음부터 다시 간다. 표준 클라이언트는 interrupt에 모두 답하기 전에는 아무것도 보내지 않기 때문이다 |
 | `question_timeout` | 없다 | 질문을 묻는 코드가 `.expires_in(d)`를 주지 않았을 때 쓰는 만료 시간. 주지 않으면 질문은 만료되지 않는다 |
+| `observer_retry_for` | 24시간 | 실패하는 observer를 run이 끝난 때부터 다시 부르는 기간. 간격은 1, 2, 4, .. 초이고 5분을 넘지 않는다. 지나면 그만두고 `ERROR` 줄 하나를 남긴다 |
 
 `build()`는 설정이 이 규칙에 맞지 않으면 `INVALID_ARGUMENT`로 무엇이 틀렸는지 말한다: `worker_name`은 id의 규칙(공백
 없는 인쇄할 수 있는 ASCII 1~128자)을 따르고, 시간은 모두 0보다 길고, `lease_duration`은 `flush_interval`의 세 배 이상, `max_concurrent_runs`와
 `max_attempts`는 1 이상이다. 모델 제공자가 하나는 있어야 하고, 고정한 agent나 resolver 가운데 하나도 있어야 한다.
 저장소가 담을 수 있는 한도도 여기서 본다. 모델 제공자의 이름은 64자까지, observer의 이름은 공백 없는 인쇄할 수 있는
 ASCII 1~64바이트, `worker_name`은 128자까지다. `lease_duration`, `flush_interval`, `shutdown_timeout`(그리고 엔진의
-`sweep_interval`)은 24시간까지, `client_tool_timeout`과 `question_timeout`은 366일까지다. 어긋나면 그 설정을 말하는
+`sweep_interval`)은 24시간까지, `client_tool_timeout`, `question_timeout`, `observer_retry_for`는 366일까지다. 어긋나면 그 설정을 말하는
 `INVALID_ARGUMENT`다. 같은 이름의 모델 제공자를 둘 등록해도 `build()`가 `INVALID_ARGUMENT`다.
 
 값 하나를 받는 설정(`.store`, `.gate`, `.may_answer`, `.agent_resolver`)은 builder가 늘 그렇듯 앞의 부름을 바꾼다.
@@ -217,6 +220,13 @@ let runtime = Runtime::builder().store(store) /* .. */ .build().await?;
 | 끝낸다 | `shutdown()` |
 
 모두 `async`다. Rust는 `stonetread::Result<T>`를 돌려주고, Python은 예외를 던진다.
+
+- Python 바인딩은 2026-11-16부터 멈춰 있다. 아래의 일부는 아직 코드에 없다([지금 어디까지 왔나](../status.md#구현)).
+- Python의 `subscribe()`, `sse()`, `watch()`는 부를 때 연다. 여는 오류(`THREAD_DELETED`, `SHUT_DOWN` 같은 것)는
+  스트리밍 응답이 시작하기 전에 나므로, handler가 410이나 503으로 답할 수 있다.
+- Python에서 저장소, 모델 제공자, `Runtime`은 fork한 뒤의 자식에서 만든다. fork 앞에 만든 것을 자식이 처음 쓰면 자식에서
+  만들라고 말하는 오류가 난다. 그래서 gunicorn의 uvicorn worker는 worker 안에서 만들면 되고, 그것들을 `--preload`하지
+  않는다.
 
 - `answer()`는 답을 읽을 run의 handle을 돌려준다. 기다리는 질문이면 그 agent의 줄 선 run 가운데 물은
   run과 시킨 사람이 같은 것이고, 없으면 만든다. 기다리지 않는 질문의 답은 그 agent의 run 가운데 시킨 사람이
@@ -411,10 +421,11 @@ run은 멈춰서 바로 다른 프로세스에 넘긴다. 기다리지 않고 �
 
 **Python**
 
-uvicorn은 열린 연결이 닫힌 뒤에야 lifespan을 나간다. 그래서 `async with Runtime(...)`을 나가는
+Python 바인딩은 2026-11-16부터 멈춰 있다. 아래의 일부는 아직 코드에 없다([지금 어디까지 왔나](../status.md#구현)). uvicorn은 열린 연결이 닫힌 뒤에야 lifespan을 나간다. 그래서 `async with Runtime(...)`을 나가는
 것으로는 SSE 응답을 끝내기에 늦다. Python의 `Runtime`은 `handle_signals=True`를 받는다. SIGTERM이나
-SIGINT를 받으면 바로 끝내기를 시작하고(구독을 끝내고, 그다음 남은 일을 마친다), 그 뒤에 원래의
-처리기가 돌게 한다.
+SIGINT를 받으면 서버가 자기 처리기를 두었든 아니든 깨끗이 끝낸다: 바로 끝내기를 시작하고(구독을 끝내고, 그다음 남은
+일을 마친다), 그 뒤에 원래의 처리기가 돌게 한다. 그냥 `asyncio.run`으로 도는 프로그램이면 `shutdown()`을 마친 뒤
+신호가 그랬을 대로 프로세스를 끝낸다.
 
 ```python
 @asynccontextmanager
@@ -535,7 +546,7 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
 | 도구가 읽는 것 | `cx.thread_id()`, `cx.run_id()`, `cx.agent()`, `cx.requested_by()`, `cx.approved_by()`, `cx.tool_call_id()`, `cx.data::<T>()`(등록하지 않은 타입이면 그 타입을 말하며 panic한다. `cx.try_data::<T>()`는 `None`), `cx.input()`(도구의 gate가 `Gate::input`으로 물었을 때 사람의 답. 그 밖에는 `None`) |
 | 진행을 알린다 | `cx.emit(ToolEvent::State(..))`, `ToolEvent::Activity { .. }`, `ToolEvent::ActivityPatch { .. }`, `ToolEvent::Custom { .. }`. 공유 상태, activity 메시지와 그 patch, custom 이벤트다. run의 이벤트(시작, 끝 같은 것)는 보낼 수 없다 |
 | 멈춤을 본다 | `cx.is_cancelled()`, `cx.cancelled().await`(run을 멈추는 중이면 끝난다). 멈춘 도구는 `Err(ToolError::stopped("..."))`로 알린다. 알리지 않고 끝나지 않은 도구의 호출은 `unknown`이 된다 |
-| 실패 | `Err(ToolError::new("..."))`. panic하는 도구도 그 호출이 실패한다: 모델은 "Error: the tool failed unexpectedly, and it is not known whether it had any effect."를 읽고 run은 계속된다. run의 본문이 panic하는 것은 따로 된 경우다(`max_attempts`) |
+| 실패 | `Err(ToolError::new("..."))`. 일이 일어났는지 알 수 없으면(보낸 뒤에 시간 한도가 지났다 같은) `Err(ToolError::unknown("..."))`: 그 호출은 결과를 모르는 호출의 규칙을 따른다. `idempotent`인 도구는 다시 실행하고, 승인된 것은 다시 실행할지 묻고, 그 밖에는 모델이 "결과를 모른다"를 읽는다. panic하는 도구도 그 호출이 실패한다: 모델은 "Error: the tool failed unexpectedly, and it is not known whether it had any effect."를 읽고 run은 계속된다. 호출은 `failed`로 남고 다시 실행할지 묻지 않으며, 프로세스는 run, 도구, 호출을 대는 `WARN` 줄 하나를 남긴다. run의 본문이 panic하는 것은 따로 된 경우다(`max_attempts`) |
 | 들어 있는 도구 | `stonetread::tools::ask_user()`. 모델이 부를 때 `wait`를 고른다. `.always_wait()`, `.never_wait()`로 고정한다. `wait` 없이 부르면 기다린다. 입력 schema는 `question`(문자열), `choices`(문자열의 배열, 없어도 된다), `wait`(참거짓, 없어도 된다. 고정했으면 schema에 없다)다 |
 
 **Python**
@@ -557,11 +568,30 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
 `INVALID_ARGUMENT`다. `#[tool(approval)]`의 질문 글은 도구의
 설명의 첫 문단에서 끝의 마침표를 뺀 것, ": ", 인자의 값들을 ", "로 이은 것이고, 200자에서 자른다. 값은 인자의 차례다.
 
-**Python의 hook이 도는 곳.** `async def` hook은 앱의 event loop에서 돌고, 그냥 `def` hook은 worker thread에서 돈다
-(`asyncio.to_thread`처럼). 도구, resolver, `ContextSource`, observer, `may_answer`, 앱의 gate, 스킬을 가져오는 함수,
-인증 정보 함수가 모두 그렇다. `def` 도구는 끊을 수 없고 `ctx.is_cancelled`로 멈춤을 본다. `await ctx.cancelled()`와
-`ctx.post_question`은 `async def` 도구의 것이다. 도구의 gate와 toolset의 gate는 바로 불리므로 인자만 보는 순수한
-함수여야 한다.
+**Python의 hook이 도는 곳.** Python 바인딩은 2026-11-16부터 멈춰 있다. 아래의 일부는 아직 코드에 없다([지금 어디까지 왔나](../status.md#구현)). `async def` hook은 앱의 event loop에서 돌고, 그냥 `def` hook은 바인딩이 따로 두는 크기가
+정해진 daemon thread의 pool에서 돈다(event loop의 기본 executor가 아니다). 도구, resolver, `ContextSource`, observer,
+`may_answer`, 앱의 gate, 스킬을 가져오는 함수, 인증 정보 함수가 모두 그렇다. 도구의 gate와 toolset의 gate는 바로
+불리므로 인자만 보는 순수한 함수여야 하고, 도구의 gate는 기본값이 채워진 인자를 받는다(함수가 받을 그대로).
+
+- **돌아오지 않는 `def` 도구.** `def` 도구는 끊을 수 없고 `ctx.is_cancelled`로 멈춤을 본다. 돌아오지 않는 도구는 앱의
+  다른 `run_in_executor` 일을 굶기지도 프로세스가 끝나는 것을 막지도 않고, pool이 차면 `WARN`이 남는다. 중지는 그래도
+  run을 끝내고(그 호출은 `unknown`이다), 그 thread는 함수가 돌아올 때까지 잃는다. 막히는 도구에는 시간 한도를 둔다.
+- **`async def` 도구의 중지.** `await ctx.cancelled()`와 `ctx.post_question`은 `async def` 도구의 것이다. 중지는
+  `async def` 도구에 `CancelledError`를 바로 넣지 않는다: `ctx.cancelled()`를 보는 도구는 자기 결과로 깨끗이 끝나고,
+  보지 않는 도구는 유예 뒤에 끊기고 `unknown`으로 적힌다. 아무 `await`에서나 끊긴 coroutine은 일을 했을 수 있기
+  때문이다. 실행부가 일으키지 않은 `CancelledError`도 확실한 실패가 아니라 `unknown`이다.
+- **hook이 도는 문맥.** hook은 `start()`를 부른 문맥에서 돈다. 요청의 문맥이 아니다. 그래서 요청마다의 context
+  변수는 도구에 닿지 않고, `start()`는 앱이 시작할 때 부른다. 도구가 필요한 것은 `ToolContext`와 `Runtime`의 `data`로
+  준다.
+- **밖으로 나가는 글.** 도구가 던진 것(`TypeName: message`)은 모델이 읽고 저장된다. 모델은 그것을 보고 고치기
+  때문이다. 그러니 비밀을 담아 던지지 않는다. run을 준비하거나 run을 위해 정하는 hook(resolver, `ContextSource`, 스킬을
+  가져오는 함수, 인증 정보 함수, gate, `may_answer`, observer)에서는 프레임워크의 예외 클래스만 그 글을 wire와 모델에
+  싣는다. 그 밖의 예외는 그 클래스의 이름을 단 정해진 글이 되고, 그 글과 traceback은 로그로 간다. hook 안에서 던진
+  `SystemExit`와 `KeyboardInterrupt`도 그 hook의 실패이고(traceback과 함께 `ERROR`), 프로세스의 것이 아니다.
+- **도구 결과의 바꿈.** Python 개발자가 바라는 대로 바꾼다: `datetime`과 `date`는 ISO 글, `Decimal`과 `UUID`는 글,
+  `set`, `frozenset`, `tuple`은 list, dataclass는 그 dict, pydantic 모델은 `model_dump(mode="json")`, `Enum`은 그 값이다.
+  그래도 바꿀 수 없는 값은 실행된 호출을 실패로 만들지 않는다: 모델은 도구가 돌았지만 결과를 읽을 수 없었다는 것을
+  그 타입의 이름과 함께 읽는다.
 
 **`#[tool]`이 만드는 것.**
 
@@ -606,7 +636,9 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
     하면(`{"type": "string", "enum": [..]}`) `Tool::function`을 쓴다.
   - `serde_json::Value` 인자를 본문에서 deserialize하는 것은 권하지 않는다. 모델은 문서 주석 밖의 모양을 모른다.
 - **Python의 `@tool`은 이 표의 타입에 더해** `str`, `int`, `bool`의 `Literal[...]`(`enum` schema), `dict`
-  (`{"type": "object"}`), pydantic v2 모델(그 모델의 schema. 부르기 전에 인자를 확인한다)을 받는다. Rust에는 아직 그것에
+  (`{"type": "object"}`), pydantic v2 모델(그 모델의 schema. 부르기 전에 인자를 확인한다)을 받는다.
+  `Annotated[T, "글"]`은 그 인자의 설명이 되어 schema에 실린다(말없이 버리지 않는다. Python 바인딩이 2026-11-16부터
+  멈춰 있어 이것은 아직 코드에 없을 수 있다). Rust에는 아직 그것에
   맞는 것이 없다.
 - **`#[tool(gate = f)]`의 함수는 인자의 struct를 받는다**(`fn transfer_gate(args: &TransferArgs, cx: &ToolContext) ->
   Gate`). 인자가 그 struct로 읽히지 않으면 gate는 연다. 그 호출은 본문에 닿기 전에 인자의 오류로 실패하므로 도구의
@@ -1310,8 +1342,7 @@ async def run_finished(runtime: Runtime, run: FinishedRun) -> None: ...       # 
 `RunObserver`는 `Runtime`을 인자로 받는다. 그래서 crate `stonetread`에 있다. core에는 실행부가 부르는
 `RunFinishedHandler`가 있고, `Runtime`이 앱의 `RunObserver`를 그것으로 감싼다. 끝난 run을 보고 다음 run을 시작할 때 쓰고, observer가
 `Runtime`을 따로 붙잡아 둘 필요가 없다. observer에는 이름이 있고, 끝난 run은 observer마다 따로
-알린다. 계속 실패하는 observer는 기다림을 늘려 가며 다시 부르고, 여덟 번째에 그만둔다(2분쯤). 그 행에
-`abandoned_at`을 적고, 아무도 다시 부르지 않는다. 합쳐진 run은 따로 알리지 않고, 합친 run이 끝날 때 한 번만 알린다. `FinishedRun`의
+알린다. 계속 실패하는 observer는 1, 2, 4, .. 초로 늘려 가되 5분을 넘지 않는 간격으로 다시 부르고, run이 끝난 때부터 기본 24시간 동안 그렇게 한다(`observer_retry_for(d)`, Python `observer_retry_for=`). 그 뒤에는 그만두고 observer, run, 시도한 횟수, 마지막 오류를 대는 `ERROR` 줄 하나를 남긴다. 그 행에 `abandoned_at`을 적고, 아무도 다시 부르지 않는다. 30초 쥐는 시간을 넘겨 멈춘 알림도 실패한 시도로 센다. 합쳐진 run은 따로 알리지 않고, 합친 run이 끝날 때 한 번만 알린다. `FinishedRun`의
 `text()`(Python `text`)는 끝난 응답 전체이고, `messages()`(Python `messages`)는 그 run이 thread에 더한
 메시지다.
 
