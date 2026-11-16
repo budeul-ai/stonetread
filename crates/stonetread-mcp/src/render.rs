@@ -44,10 +44,7 @@ pub(crate) fn render(result: &CallToolResult, limit: usize) -> ToolsetOutput {
             "[{left_out} part(s) of the result were left out: pictures, sound and binary data are not passed on.]"
         ));
     }
-    ToolsetOutput {
-        content: cut(parts.join("\n"), limit),
-        is_error: result.is_error == Some(true),
-    }
+    ToolsetOutput::new(cut(parts.join("\n"), limit)).is_error(result.is_error == Some(true))
 }
 
 /// Cuts `text` to at most `limit` bytes at a character boundary and says so.

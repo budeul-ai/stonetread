@@ -37,10 +37,7 @@ async fn only_the_chosen_tools_are_offered_in_the_servers_order() {
     assert_eq!(echo.input_schema()["type"], "object");
     assert_eq!(
         echo.hints(),
-        &ToolAnnotations {
-            read_only: Some(true),
-            ..ToolAnnotations::default()
-        },
+        &ToolAnnotations::new().read_only(true),
         "the server's hints are passed on, not trusted"
     );
 }

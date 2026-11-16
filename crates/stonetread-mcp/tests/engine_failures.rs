@@ -272,7 +272,8 @@ async fn an_idempotent_call_whose_result_is_unknown_is_sent_once_more() {
 }
 
 /// The retry of an idempotent call passes the re-checks first: a gate that refuses now stops it
-/// before anything is sent again.
+/// before anything is sent again. The call stays `unknown`, and the model reads why it was not
+/// sent again (dogfooding D7, 7A.120).
 #[tokio::test]
 async fn an_idempotent_retry_is_not_sent_when_the_gate_refuses_now() {
     let server = answering(|_, _| status(502)).await;
@@ -303,10 +304,10 @@ async fn an_idempotent_retry_is_not_sent_when_the_gate_refuses_now() {
     pods.run_to_end(&t, "minsu").await;
 
     let call = pods.call_of(&t, "ext__echo").await;
-    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
     assert_eq!(
         result_in(&pods.request(1), &call.tool_call_id),
-        "Not allowed: the quota for today is used up. A rule refused this call; no person decided it. Do not try to do the same thing in another way."
+        "The result of this call is unknown: an earlier attempt was sent, but no result came back. It was not sent again because a rule refuses it now: the quota for today is used up."
     );
     assert_eq!(server.count("tools/call"), 1, "not sent again");
     pods.assert_script_used();

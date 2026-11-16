@@ -737,14 +737,9 @@ impl McpToolset {
             );
         }
         self.warn_of_names_not_offered(&chosen);
-        ToolsetListing {
-            tools: chosen
-                .into_iter()
-                .map(|tool| self.toolset_tool(tool))
-                .collect(),
-            revision: Some(entry.revision.clone()),
-            stale,
-        }
+        ToolsetListing::new(chosen.into_iter().map(|tool| self.toolset_tool(tool)))
+            .revision(entry.revision.clone())
+            .stale(stale)
     }
 
     /// One warning per listing for the names in `.tools([..])` the server does not list and
@@ -778,11 +773,14 @@ impl McpToolset {
     }
 
     fn toolset_tool(&self, tool: &Tool) -> ToolsetTool {
-        let hints = tool.annotations.as_ref().map(|hints| ToolAnnotations {
-            read_only: hints.read_only_hint,
-            destructive: hints.destructive_hint,
-            idempotent: hints.idempotent_hint,
-            open_world: hints.open_world_hint,
+        // A hint the server did not give stays unset.
+        let hints = tool.annotations.as_ref().map(|hints| {
+            let mut passed_on = ToolAnnotations::new();
+            passed_on.read_only = hints.read_only_hint;
+            passed_on.destructive = hints.destructive_hint;
+            passed_on.idempotent = hints.idempotent_hint;
+            passed_on.open_world = hints.open_world_hint;
+            passed_on
         });
         ToolsetTool::new(
             tool.name.to_string(),
@@ -905,10 +903,10 @@ impl McpToolset {
                 }
                 // Ruling 4: the call ran, and its result cannot be read.
                 Answer::TooLarge => {
-                    return Ok(ToolsetOutput {
-                        content: "The call ran, but its result was larger than 16 MiB and could not be read.".into(),
-                        is_error: true,
-                    });
+                    return Ok(ToolsetOutput::new(
+                        "The call ran, but its result was larger than 16 MiB and could not be read.",
+                    )
+                    .is_error(true));
                 }
                 // The server refused before running anything: a client that never listed did
                 // not mirror the parameters marked `x-mcp-header`. List through it and send once
@@ -997,13 +995,11 @@ fn call_request(tool: &str, arguments: Option<Map<String, Value>>) -> ClientRequ
 }
 
 fn rpc_error_output(error: &ErrorData) -> ToolsetOutput {
-    ToolsetOutput {
-        content: format!(
-            "The tool server answered with an error ({}): {}",
-            error.code.0, error.message
-        ),
-        is_error: true,
-    }
+    ToolsetOutput::new(format!(
+        "The tool server answered with an error ({}): {}",
+        error.code.0, error.message
+    ))
+    .is_error(true)
 }
 
 /// Answers the client does not support. It declares no capabilities, so a server should send
@@ -1015,10 +1011,7 @@ fn not_a_result(answer: &ServerResult) -> ToolsetOutput {
         }
         _ => "The tool server gave an answer that is not a tool result.",
     };
-    ToolsetOutput {
-        content: content.into(),
-        is_error: true,
-    }
+    ToolsetOutput::new(content).is_error(true)
 }
 
 impl Toolset for McpToolset {

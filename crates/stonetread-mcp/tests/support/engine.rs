@@ -35,17 +35,11 @@ impl EventTranslator for Plain {
     fn run_event(&self, _run: &RunScope<'_>, event: &RunEvent) -> Vec<EventDraft> {
         let payload = serde_json::to_value(event).unwrap();
         let event_type = payload["type"].as_str().unwrap_or("event").to_uppercase();
-        vec![EventDraft {
-            event_type,
-            payload,
-        }]
+        vec![EventDraft::new(event_type, payload)]
     }
 
     fn news(&self, at: &ThreadMoment) -> Vec<EventDraft> {
-        let draft = |event_type: &str, payload: Value| EventDraft {
-            event_type: event_type.to_owned(),
-            payload,
-        };
+        let draft = |event_type: &str, payload: Value| EventDraft::new(event_type, payload);
         match &at.running_run {
             Some(run) => vec![draft("CUSTOM", json!({"type": "custom", "run": run}))],
             None => vec![
