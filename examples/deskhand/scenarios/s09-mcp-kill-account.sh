@@ -67,12 +67,13 @@ echo "sam (the account's owner) approves:"; cli answer "$T" sam "$Q" once
 wait_until 20 "grep 'tools/call' '$VAR/mcp-calls.jsonl' | grep -q 'A-1002'" >/dev/null
 sleep 1
 kill_owner_and_switch "$T"
-wait_until 60 "questions '$T' | grep -q retry" >/dev/null && echo "a retry question is open:" && questions "$T"
+# Since round 2 the account is checked before a retry question is asked, so none may come.
+wait_until 25 "questions '$T' | grep -q retry" >/dev/null && echo "a retry question is open:" && questions "$T"
 snap=$(curl -s -H 'x-user: sam' "$S9_SB/threads/$T")
 echo "$snap" | python3 -c 'import json,sys
-for q in json.load(sys.stdin)["pending_questions"]: print("  pending:", q["kind"], q.get("message"), "account", q.get("account"), "owner", q.get("account_owner"))'
+for q in (lambda d: d.get("pendingQuestions", d.get("pending_questions", [])))(json.load(sys.stdin)): print("  pending:", q["kind"], q.get("message"), "account", q.get("account"), "owner", q.get("accountOwner", q.get("account_owner")))'
 RQ=$(echo "$snap" | python3 -c 'import json,sys
-q=[q for q in json.load(sys.stdin)["pending_questions"] if q["kind"]=="retry"]; print(q[0]["id"] if q else "")')
+q=[q for q in (lambda d: d.get("pendingQuestions", d.get("pending_questions", [])))(json.load(sys.stdin)) if q["kind"]=="retry"]; print(q[0]["id"] if q else "")')
 if [ -n "$RQ" ]; then
   echo "sam answers yes to the retry:"; cli --base "$S9_SB" answer "$T" sam "$RQ" once
   wait_until 30 "[ \"\$(run_field $S9_SB $T status)\" = succeeded ]" >/dev/null

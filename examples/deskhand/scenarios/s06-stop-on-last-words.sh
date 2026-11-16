@@ -25,7 +25,7 @@ echo "-- text the screen got: $(grep -o 'TEXT_MESSAGE_CONTENT msg=[^ ]* .*' "$VA
 echo "-- runs"; jruns "$A" "$T"
 echo "-- calls"; calls "$T"
 echo "-- questions"; questions "$T"
-open=$(curl -s -H 'x-user: alice' "$A/threads/$T" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["pending_questions"]))')
+open=$(curl -s -H 'x-user: alice' "$A/threads/$T" | python3 -c 'import json,sys;print(len((lambda d: d.get("pendingQuestions", d.get("pending_questions", [])))(json.load(sys.stdin))))')
 echo "open questions after the stop: $open"
 [ "$open" = 0 ] || { echo "UNEXPECTED: an approval is still open after the stop"; fail=1; }
 curl -s "$A/threads/$T/stored" | python3 -c '
@@ -50,7 +50,9 @@ cli send "$T" alice "@ops
 say 0 I checked order A-1001 and the chipped mug qualifies for a refund, so I am now going to refund five dollars for you. || refund_order {\"order_id\":\"A-1001\",\"amount_cents\":500,\"reason\":\"chipped\"}
 text Done." >"$VAR/s6-c.out" &
 sender=$!
-wait_until 20 "calls '$T' | grep -q refund_order" >/dev/null && echo "the call is stored: $(calls "$T")"
+# Stop when the screen has the first words: the model's answer (text and call) is complete by
+# then, the rest of the words are still being paced out.
+wait_until 20 "grep -q TEXT_MESSAGE_CONTENT '$VAR/s6-c.out'" >/dev/null && echo "the screen has the first words; the calls in the store: $(calls "$T")"
 cli stop "$T" alice
 echo "stopped; the questions at the stop were:"; questions "$T"
 wait $sender
@@ -59,7 +61,7 @@ echo "-- text the screen got: $(grep -o 'TEXT_MESSAGE_CONTENT msg=[^ ]* .*' "$VA
 echo "-- runs"; jruns "$A" "$T"
 echo "-- calls"; calls "$T"
 echo "-- questions"; questions "$T"
-open=$(curl -s -H 'x-user: alice' "$A/threads/$T" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["pending_questions"]))')
+open=$(curl -s -H 'x-user: alice' "$A/threads/$T" | python3 -c 'import json,sys;print(len((lambda d: d.get("pendingQuestions", d.get("pending_questions", [])))(json.load(sys.stdin))))')
 echo "open questions after the stop: $open"
 [ "$open" = 0 ] || { echo "UNEXPECTED: an approval is still open after the stop"; fail=1; }
 # D6: the stream must not end on an interrupt for a question the stop has closed.

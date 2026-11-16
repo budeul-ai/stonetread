@@ -57,7 +57,9 @@ print("dropped screen + reconnect == full answer:", same, "| twice:", joined.cou
 seqs_full={s for s,_ in full if s}; seqs_second={s for s,_ in second if s}
 common=seqs_full & seqs_second
 print(f"second screen: {len(seqs_second)} text frames, {len(common)} with the same seq as the first screen's")
-sys.exit(0 if same and seqs_second == seqs_full else 3)
+# The second screen may join after the first words (they come to it in a catch-up frame
+# without a seq): every seq it got must be the first screen's.
+sys.exit(0 if same and seqs_second and seqs_second <= seqs_full else 3)
 PY
 [ $? = 0 ] || fail=1
 leak_check || fail=1

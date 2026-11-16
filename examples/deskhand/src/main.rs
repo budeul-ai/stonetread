@@ -103,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         .shutdown_timeout(Duration::from_secs(a.shutdown_secs))
         .client_tool_timeout(Duration::from_secs(env_or("DESKHAND_CLIENT_TOOL_SECS", 120)))
         .max_attempts(env_or("DESKHAND_MAX_ATTEMPTS", 5))
+        .observer_retry_for(Duration::from_secs(env_or("DESKHAND_OBSERVER_RETRY_SECS", 24 * 60 * 60)))
         .output_speed(speed)
         // WORKAROUND(D26): operations.md builds ContextPolicy as a struct literal; the type is
         // #[non_exhaustive] now (with a third field), so only its builder methods compile.

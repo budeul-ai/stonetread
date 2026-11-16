@@ -16,6 +16,7 @@ flag handoff_off 1
 fail=0
 T=$(new_thread s11)
 before=$(cat "$VAR"/model-requests-desk-*.jsonl 2>/dev/null | wc -l | tr -d ' ')
+if [ -z "${S11_ONLY_LIMIT:-}" ]; then
 say "a 30-step run (thread $T)"
 cli --name Alice send "$T" alice "@ops The code word for this job is TEAPOT-42; keep it in mind. Then call lookup_order exactly 30 times, ONE call per step, never two at once, cycling through A-1001, A-1002, B-2001, C-3001 in that order. After the 30th call, reply with only: the code word, and how many of the 30 results had status processing." >"$VAR/s11-a.out"
 grep -c 'TOOL_CALL_START' "$VAR/s11-a.out" | sed 's/^/tool calls on the screen: /'
@@ -53,6 +54,7 @@ if last:
     for m in last["messages"][:3]:
         print("  ", m["role"], repr(m["content"][:200]))
 PY
+fi   # S11_ONLY_LIMIT
 say "the step limit: max_steps 3"
 flag ops_max_steps 3
 T2=$(new_thread s11-limit)
@@ -64,7 +66,12 @@ curl -s -H 'x-user: alice' "$A/threads/$T2" | python3 -c '
 import json,sys
 for m in json.load(sys.stdin)["messages"]:
     print("  ", m["role"], repr((m.get("content") or "")[:120]), [c["function"]["name"] for c in m.get("toolCalls",[])] if m.get("toolCalls") else "")'
-grep -q 'TOO_MANY_STEPS' "$VAR/s11-c.out" || { echo "no TOO_MANY_STEPS on the screen"; fail=1; }
+calls_made=$(grep -c 'TOOL_CALL_START' "$VAR/s11-c.out")
+if [ "$calls_made" -ge 3 ]; then
+  grep -q 'TOO_MANY_STEPS' "$VAR/s11-c.out" || { echo "3 steps used and no TOO_MANY_STEPS on the screen"; fail=1; }
+else
+  echo "the model stopped after $calls_made call(s) on its own: the limit was not reached this time (not a failure)"
+fi
 unflag ops_max_steps; unflag handoff_off
 leak_check || fail=1
 stop_all

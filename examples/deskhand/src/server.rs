@@ -184,8 +184,9 @@ async fn events(
         Some(seq) => Subscribe::after(seq),
         None => Subscribe::join(),
     };
-    // WORKAROUND(D2): server.md's events handler ends at idle, so a screen that opens an idle
-    // thread gets one catch-up run and is cut off from runs other people start later.
+    // `follow=1` keeps the subscription open, as server.md's events handler now does (D2, fixed
+    // in round 2). Without it the stream ends when the thread is idle, which the scenario scripts
+    // use to read "everything so far" and stop.
     let at = if q.follow == Some(1) { at } else { at.until_idle() };
     Ok(agui::sse(app.runtime.subscribe(&thread, at).await?))
 }

@@ -126,20 +126,25 @@ async fn d6b_stop_from_the_other_process_while_the_last_words_go_out() -> anyhow
     let t = ThreadId::generate();
     let mut frames = two.subscribe(&t, Subscribe::beginning().until_idle()).await?;
     one.run(RunRequest::new(&t, "ops").message(Message::user("refund A-1").author("user:alice"))).await?;
-    for _ in 0..400 {
-        if !two.snapshot(&t).await?.pending_questions.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    two.cancel_thread(&t).await?;
-    let stopped_at = std::time::Instant::now();
+    // The scripted answer is complete at once; the screen gets it at 20 chars/s. Stop (from the
+    // other process) when the screen has the first words: the last ones are still to go out.
+    let mut pieces = 0;
+    let mut stopped_at = None;
     let mut finished = None;
     while let Some(frame) = frames.next().await {
-        if let Event::RunFinished(e) = &frame?.event
-            && !e.run_id.to_string().starts_with("news ")
-        {
-            finished = Some((serde_json::to_value(e)?, stopped_at.elapsed()));
+        match &frame?.event {
+            Event::TextMessageContent(_) => {
+                pieces += 1;
+                if pieces == 2 && stopped_at.is_none() {
+                    two.cancel_thread(&t).await?;
+                    stopped_at = Some(std::time::Instant::now());
+                }
+            }
+            Event::RunFinished(e) if !e.run_id.to_string().starts_with("news ") => {
+                let after = stopped_at.map(|s| s.elapsed()).unwrap_or_default();
+                finished = Some((serde_json::to_value(e)?, after));
+            }
+            _ => {}
         }
     }
     let (finished, after) = finished.expect("the run finishes");
@@ -256,7 +261,10 @@ mod d7 {
         let told = model.requests()[1].messages().last().map(|m| m.text().to_owned()).unwrap_or_default();
         println!("outcome {:?}; sends to the server: {sent:?}; the model read: {told}", result.outcome);
         assert_eq!(sent[0], "track_parcel on acme-east", "the first send reached the server");
-        assert!(!told.contains("was not sent"), "the model is told the call was not sent, but it was: {told}");
+        assert!(
+            told.contains("unknown") && !told.contains("so the call was not sent"),
+            "the model must keep knowing that the first send's result is unknown: {told}"
+        );
         two.shutdown().await;
         Ok(())
     }
@@ -297,8 +305,9 @@ mod d10 {
     }
 
     /// D10. An approval is answered; the run that carries it on fails at start
-    /// (AGENT_SETUP_FAILED). Once the agent works again, its next run neither runs the approved
-    /// call nor tells the model or the person: the call stays `approved` for ever.
+    /// (AGENT_SETUP_FAILED). Round 1: the call stayed `approved` for ever and the model read only
+    /// "Not run: this call was approved, but it has not been run.". Ruled: the call is closed as
+    /// not run and the model is told why; no later run executes it.
     #[tokio::test]
     async fn d10_approved_call_after_a_failed_setup() -> anyhow::Result<()> {
         let model = ScriptedProvider::new().then_call("refund", json!({"order_id": "A-1"})).then_text("What now?");
@@ -329,10 +338,14 @@ mod d10 {
             .await?;
         let told = model.requests().last().map(|r| r.messages().iter().map(|m| m.text().to_owned()).collect::<Vec<_>>()).unwrap_or_default();
         println!("next run: {:?}; refunds run: {}; the model's last request: {told:?}", next.outcome, REFUNDS.load(Ordering::SeqCst));
-        // What a person who approved expects: once the agent works again, the approved call runs
-        // (after the usual check before running). Today the model reads "Not run: this call was
-        // approved, but it has not been run." and the call stays `approved` in the store.
-        assert_eq!(REFUNDS.load(Ordering::SeqCst), 1, "the approved refund never ran; the model was told: {told:?}");
+        // Ruled (round 1): when the run that carries an approved call fails before the call starts,
+        // the call is closed as not run, the model and the screen are told why, and no later run
+        // executes it.
+        assert_eq!(REFUNDS.load(Ordering::SeqCst), 0, "a later, unrelated run executed the approved call");
+        assert!(
+            told.iter().any(|m| m.starts_with("Not run: this call was approved, but") && m.contains("AGENT_SETUP_FAILED")),
+            "the model was not told why the approved call did not run: {told:?}"
+        );
         runtime.shutdown().await;
         Ok(())
     }
@@ -363,4 +376,89 @@ async fn d28_default_tool_result_limit_is_128_kib() -> anyhow::Result<()> {
     assert!(read <= 128 * 1024 + 200, "the model read {read} bytes");
     runtime.shutdown().await;
     Ok(())
+}
+
+/// Round 2: `ToolError::unknown` (a tool that cannot tell whether its work happened) follows the
+/// rules of a call whose result is unknown (api.md "실패").
+mod r2_unknown {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use serde_json::json;
+    use stonetread::prelude::*;
+    use stonetread::testing::ScriptedProvider;
+
+    static PINGS: AtomicUsize = AtomicUsize::new(0);
+    static WIRES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Charges a card.
+    #[tool]
+    async fn charge() -> ToolResult<String> {
+        Err(ToolError::unknown("the payment service timed out after accepting the request"))
+    }
+
+    /// Pings the warehouse.
+    #[tool(idempotent)]
+    async fn ping() -> ToolResult<String> {
+        if PINGS.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ToolError::unknown("the connection dropped before the answer"));
+        }
+        Ok("pong".into())
+    }
+
+    /// Wires money; asks first.
+    #[tool(approval)]
+    async fn wire() -> ToolResult<String> {
+        WIRES.fetch_add(1, Ordering::SeqCst);
+        Err(ToolError::unknown("the bank did not answer in time"))
+    }
+
+    async fn runtime(model: &ScriptedProvider) -> anyhow::Result<Runtime> {
+        Ok(Runtime::builder()
+            .store(MemoryStore::new())
+            .model_provider(model.clone())
+            .agent(Agent::builder("ops").model("scripted").tools([charge(), ping(), wire()]).build()?)
+            .flush_interval(Duration::from_millis(1))
+            .build()
+            .await?)
+    }
+
+    #[tokio::test]
+    async fn r2_tool_error_unknown_follows_the_unknown_rules() -> anyhow::Result<()> {
+        // A gate-opened, non-idempotent call: the model reads that the result is unknown.
+        let model = ScriptedProvider::new().then_call("charge", json!({})).then_text("unknown, noted");
+        let rt = runtime(&model).await?;
+        let t = ThreadId::generate();
+        rt.run(RunRequest::new(&t, "ops").message(Message::user("charge").author("user:a"))).await?.wait().await?;
+        let read = model.requests()[1].messages().last().map(|m| m.text().to_owned()).unwrap_or_default();
+        println!("charge: the model read {read:?}");
+        assert!(read.to_lowercase().contains("unknown"), "{read}");
+        rt.shutdown().await;
+
+        // An idempotent call: run once more; the model reads the second result.
+        let model = ScriptedProvider::new().then_call("ping", json!({})).then_text("pong, noted");
+        let rt = runtime(&model).await?;
+        let t = ThreadId::generate();
+        rt.run(RunRequest::new(&t, "ops").message(Message::user("ping").author("user:a"))).await?.wait().await?;
+        let read = model.requests()[1].messages().last().map(|m| m.text().to_owned()).unwrap_or_default();
+        println!("ping: ran {} times, the model read {read:?}", PINGS.load(Ordering::SeqCst));
+        assert_eq!(PINGS.load(Ordering::SeqCst), 2);
+        assert_eq!(read, "pong");
+        rt.shutdown().await;
+
+        // An approved call: a retry question to the person who approved.
+        let model = ScriptedProvider::new().then_call("wire", json!({})).then_text("asked");
+        let rt = runtime(&model).await?;
+        let t = ThreadId::generate();
+        let a = Author::user("a");
+        let result = rt.run(RunRequest::new(&t, "ops").message(Message::user("wire").author(a.clone()))).await?.wait().await?;
+        let Outcome::Interrupted(asks) = &result.outcome else { panic!("{:?}", result.outcome) };
+        let carried = rt.answer(&t, [Answer::approve(&asks[0].id)], &a).await?.wait().await?;
+        let open = rt.snapshot(&t).await?.pending_questions;
+        println!("wire: ran {} times; outcome {:?}; open: {:?}", WIRES.load(Ordering::SeqCst), carried.outcome, open.iter().map(|q| (q.kind, q.message.clone())).collect::<Vec<_>>());
+        assert_eq!(WIRES.load(Ordering::SeqCst), 1);
+        assert!(open.iter().any(|q| q.kind == QuestionKind::Retry), "no retry question: {open:?}");
+        rt.shutdown().await;
+        Ok(())
+    }
 }

@@ -112,7 +112,8 @@ text Done.
 그 밖의 설정은 환경 변수다: `DESKHAND_CONTEXT_WINDOW`(기본 131072), `DESKHAND_KEEP_RECENT`(20),
 `DESKHAND_LEASE_SECS`(15), `DESKHAND_SHUTDOWN_SECS`(20), `DESKHAND_CHARS_PER_SEC`(0이면 받는 대로),
 `DESKHAND_MAX_TOKENS`(600), `DESKHAND_MAX_ATTEMPTS`(5), `DESKHAND_CLIENT_TOOL_SECS`(120),
-`DESKHAND_STORE_URL`(프레임워크의 저장소만 다른 주소로, S8의 프록시).
+`DESKHAND_STORE_URL`(프레임워크의 저장소만 다른 주소로, S8의 프록시), `DESKHAND_OBSERVER_RETRY_SECS`(실패하는
+observer를 다시 부르는 기간, 기본 24시간).
 
 ### 화면 대신 CLI
 
@@ -184,6 +185,9 @@ S1, S11, S16의 e는 실제 모델을 쓰고 나머지는 `--scripted`다.
 | S14 `s14-archive-delete` | run이 도는 thread를 보관하고 지운다 |
 | S15 `s15-failures` | 늘 실패하는 observer, panic하는 도구, 돌아오지 않는 gate와 중지 |
 | S16 `s16-own` | SIGTERM 여섯 번과 `max_attempts`, 모델 실패, 답과 새 메시지를 한 요청에, 일하는 중의 합치기, thread를 건너는 run 요약(실제 모델) |
+| S17 `s17-approval-carriers-fail` | (2차) 승인한 호출을 이어 갈 run이 모두 시작 전에 실패한다. 호출은 `failed`, 모델과 화면이 까닭을 받는다 |
+| S18 `s18-handover-young-old` | (2차) SIGTERM으로 넘긴 run을 막 뜬 프로세스와 오래 뜬 프로세스가 각각 얼마 만에 가져가는가 |
+| S19 `s19-observer-gives-up` | (2차) 늘 실패하는 observer를 `observer_retry_for`(20초) 뒤에 그만두고 ERROR 한 줄을 남긴다 |
 
 `var/`에 서버의 로그, 모델 요청의 기록(`model-requests-<worker>.jsonl`), MCP 서버의 기록, 시나리오의 출력이
 남는다.
@@ -194,10 +198,11 @@ S1, S11, S16의 e는 실제 모델을 쓰고 나머지는 `--scripted`다.
 
 - D1: `RecentRuns::in_threads(vec![])`가 모든 thread의 run 요약을 주던 문제. 2026-11-16 09:18에 고쳐져서
   우회를 뺐다(`tests/findings.rs`의 `d1_`가 통과한다).
-- D2(`src/server.rs`): `/events`에 `?follow=1`(열어 둔 구독).
+- D2(`src/server.rs`): `/events`에 `?follow=1`(열어 둔 구독). 2차에서 server.md의 `/events`가 열어 두는 쪽으로
+  바뀌었다. 이 앱은 시나리오가 "지금까지의 것"을 읽고 끝나도록 `follow` 없이는 한가해질 때 끝낸다.
 - D3(`src/bin/deskhand-cli.rs`): run 도중에 깨끗하게 끝난 스트림(내려가는 pod)을 끊긴 것으로 보고 다시 붙는다.
 - D26(`src/main.rs`): `ContextPolicy`에 필드가 늘어서(`tool_result_limit`) 운영 페이지처럼 두 필드만 적은
   literal은 컴파일되지 않는다. `..ContextPolicy::default()`를 붙였다.
 
-프레임워크의 열린 문제는 `tests/findings.rs`의 실패하는 테스트(`d6b_`, `d7_`, `d10_`)와, 그것 때문에
-`FAIL`로 끝나는 시나리오 S4, S6, S9다.
+1차의 열린 문제(D6, D7, D10, D28)는 2차(`bbe0c67`)에서 모두 고쳐져서 `tests/findings.rs`의 테스트가 모두
+통과하고 시나리오 S4, S6, S9도 통과한다. `d6b_`, `d7_`, `d10_`는 고친 동작에 맞춰 고쳐 썼다.

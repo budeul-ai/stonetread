@@ -27,7 +27,7 @@ echo "question $Q"
 say "a. sam approves through the screen's resume: must be 403"
 cli resume "$T" sam "$Q" thread | tee "$VAR/s2-a2.out" | head -3
 grep -q 'HTTP 403' "$VAR/s2-a2.out" || { echo "sam's approval was not refused"; fail=1; }
-pending=$(curl -s -H 'x-user: sam' "$A/threads/$T" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["pending_questions"]))')
+pending=$(curl -s -H 'x-user: sam' "$A/threads/$T" | python3 -c 'import json,sys;print(len((lambda d: d.get("pendingQuestions", d.get("pending_questions", [])))(json.load(sys.stdin))))')
 echo "pending questions after the refused answer: $pending; refunds so far: $(effects "$T" | grep -c refund)"
 [ "$pending" = 1 ] || fail=1
 
