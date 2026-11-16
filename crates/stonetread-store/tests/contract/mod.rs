@@ -159,6 +159,7 @@ macro_rules! contract_tests {
                 o6_a_takeover_after_a_lapsed_lease_is_a_failed_attempt,
                 o8_a_hand_over_is_no_failed_attempt_and_a_release_after_failure_is,
                 o6_a_hand_over_counts_for_one_takeover_only,
+                o8_a_runs_record_shows_its_handed_over_mark,
                 o1_a_start_counts_no_failed_attempt,
                 o9_startable_runs_lists_only_runs_that_could_start,
                 o9_carrying_runs_come_first_then_oldest_first,

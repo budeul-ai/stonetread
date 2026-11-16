@@ -562,6 +562,45 @@ pub async fn o6_a_hand_over_counts_for_one_takeover_only(h: &Harness) {
     assert_eq!((lapsed.attempt, lapsed.failed_attempts), (3, 1));
 }
 
+/// O6, O8 (D23): every record of a run shows the handed-over mark as stored: set by a
+/// `HandOver` release; not by a release after failure or by a lease that lapses; cleared by
+/// the takeover that follows (whose record shows it cleared).
+pub async fn o8_a_runs_record_shows_its_handed_over_mark(h: &Harness) {
+    let mark = async || {
+        let one = run(h, "t-1", "r-1").await.lease_handed_over;
+        let listed = h
+            .store
+            .runs(&stonetread_core::RunQuery::new("t-1"))
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].lease_handed_over, one);
+        one
+    };
+    running_lease(h).await;
+    assert!(!mark().await);
+
+    h.store
+        .release_run(&run_ref("t-1", "r-1"), POD_1, 1, Release::HandOver)
+        .await
+        .unwrap();
+    assert!(mark().await);
+    assert!(!taken_by(h, POD_2).await.lease_handed_over);
+    assert!(!mark().await);
+
+    h.store
+        .release_run(&run_ref("t-1", "r-1"), POD_2, 2, Release::AfterFailure)
+        .await
+        .unwrap();
+    assert!(!mark().await);
+    assert!(!taken_by(h, POD_1).await.lease_handed_over);
+
+    h.advance(LEASE + Duration::from_secs(1));
+    assert!(!mark().await);
+    assert!(!taken_by(h, POD_2).await.lease_handed_over);
+    assert!(!mark().await);
+}
+
 /// O1: a run starts with no failed attempt. (A run that was taken over never becomes queued
 /// again, so the reset `start_run` makes is seen only as this.)
 pub async fn o1_a_start_counts_no_failed_attempt(h: &Harness) {

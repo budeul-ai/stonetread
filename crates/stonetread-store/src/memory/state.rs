@@ -126,9 +126,6 @@ pub(super) struct ThreadRows {
 pub(super) struct RunRow {
     pub order: u64,
     pub run: RunRecord,
-    /// `st_runs.lease_handed_over`: the owner let go on purpose (O8), so the next takeover is
-    /// not a failed attempt (O6).
-    pub handed_over: bool,
 }
 
 #[derive(Clone)]
@@ -646,11 +643,7 @@ impl Tx<'_> {
 
     pub fn add_run(&mut self, run: RunRecord) {
         let order = self.next_order();
-        self.rows.runs.push(RunRow {
-            order,
-            run,
-            handed_over: false,
-        });
+        self.rows.runs.push(RunRow { order, run });
     }
 
     pub fn add_question(&mut self, question: QuestionRecord) {

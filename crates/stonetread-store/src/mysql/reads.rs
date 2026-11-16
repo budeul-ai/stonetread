@@ -307,17 +307,19 @@ async fn messages_on(
     let mut calls: HashMap<u64, Vec<ToolCall>> = HashMap::new();
     for row in &found {
         let call = rows::tool_call(row)?;
-        calls.entry(call.message_seq).or_default().push(ToolCall {
-            toolset: (call.runs_on == RunsOn::Toolset)
-                .then(|| split_toolset_tool(&call.name).map(|(toolset, _)| toolset.to_owned()))
-                .flatten(),
-            id: call.tool_call_id,
-            name: call.name,
-            arguments: call.arguments,
-            runs_on: call.runs_on,
-            account: call.account,
-            account_owner: None,
-        });
+        // A toolset tool is named `toolset__tool`; the row keeps the name only.
+        let toolset = (call.runs_on == RunsOn::Toolset)
+            .then(|| split_toolset_tool(&call.name).map(|(toolset, _)| toolset.to_owned()))
+            .flatten();
+        let mut made =
+            ToolCall::new(call.tool_call_id, call.name, call.arguments).runs_on(call.runs_on);
+        if let Some(toolset) = toolset {
+            made = made.toolset(toolset);
+        }
+        if let Some(account) = call.account {
+            made = made.account(account);
+        }
+        calls.entry(call.message_seq).or_default().push(made);
     }
     for message in &mut messages {
         if let Some(made) = calls.remove(&message.seq) {

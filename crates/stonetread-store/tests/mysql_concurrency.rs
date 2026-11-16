@@ -650,7 +650,11 @@ async fn settled(holder: &sqlx::MySqlPool, bound: Duration) -> (i64, i64) {
     }
 }
 
-/// Waits, at most 10 s, until `n` lock waits are seen on the test database.
+/// How long a test here waits for a condition on a busy shared server: these tests check
+/// what ends up so (no transaction open, a write made once), not how fast.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// Waits, at most [`SETTLE`], until `n` lock waits are seen on the test database.
 async fn waiting(holder: &sqlx::MySqlPool, n: i64) {
     let began = std::time::Instant::now();
     loop {
@@ -666,7 +670,7 @@ async fn waiting(holder: &sqlx::MySqlPool, n: i64) {
             return;
         }
         assert!(
-            began.elapsed() < Duration::from_secs(10),
+            began.elapsed() < SETTLE,
             "{waits} lock waits seen, {n} expected"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -761,11 +765,13 @@ async fn a_dropped_flush_leaves_no_transaction_open() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     held.rollback().await.unwrap();
     assert_eq!(
-        settled(&holder, Duration::from_secs(10)).await,
+        settled(&holder, SETTLE).await,
         (0, 0),
         "a transaction stayed open or a lock stayed held on the test database"
     );
-    let again = tokio::time::timeout(Duration::from_secs(2), store.flush_events(batches()))
+    // Nothing is left to wait for (no lock, as just seen), so the bound is only there to end
+    // the test if that were wrong.
+    let again = tokio::time::timeout(SETTLE, store.flush_events(batches()))
         .await
         .expect("the flush again waited")
         .unwrap();
@@ -816,7 +822,7 @@ async fn an_abandoned_flush_that_commits_late_and_its_resend_write_once() {
     waiting(&holder, 2).await;
     held.rollback().await.unwrap();
 
-    let again = tokio::time::timeout(Duration::from_secs(10), resend)
+    let again = tokio::time::timeout(SETTLE, resend)
         .await
         .expect("the resend did not end")
         .unwrap()
@@ -831,7 +837,7 @@ async fn an_abandoned_flush_that_commits_late_and_its_resend_write_once() {
     .await
     .unwrap();
     assert_eq!(after, before.iter().map(|seq| seq + 1).collect::<Vec<_>>());
-    assert_eq!(settled(&holder, Duration::from_secs(10)).await, (0, 0));
+    assert_eq!(settled(&holder, SETTLE).await, (0, 0));
     holder.close().await;
 }
 

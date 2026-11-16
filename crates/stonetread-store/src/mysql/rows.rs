@@ -79,7 +79,7 @@ pub(super) const RUN_COLUMNS: &str = "r.id, t.thread_key, r.run_key, r.agent_key
      (SELECT m.run_key FROM st_runs m WHERE m.id = r.merged_into_run_id) AS merged_into_key, \
      r.model, r.request, r.agent_snapshot, r.input_through_seq, r.summary, r.first_event_seq, \
      r.last_event_seq, r.token_usage, r.error_code, r.error_message, r.lease_owner, r.attempt, \
-     r.failed_attempts, r.lease_until, r.write_seq, r.cancel_requested_at, r.created_at, r.started_at, \
+     r.failed_attempts, r.lease_handed_over, r.lease_until, r.write_seq, r.cancel_requested_at, r.created_at, r.started_at, \
      r.finished_at";
 
 /// A run row: its BIGINT id and the record.
@@ -144,6 +144,7 @@ pub(super) fn run_row(row: &MySqlRow) -> Res<RunRow> {
         lease_owner: row.try_get("lease_owner")?,
         attempt: row.try_get("attempt")?,
         failed_attempts: row.try_get("failed_attempts")?,
+        lease_handed_over: row.try_get::<bool, _>("lease_handed_over")?,
         lease_until: row.try_get("lease_until")?,
         write_seq: row.try_get("write_seq")?,
         cancel_requested_at: row.try_get("cancel_requested_at")?,

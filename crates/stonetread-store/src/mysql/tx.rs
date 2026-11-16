@@ -610,6 +610,8 @@ impl Tx {
             run_id: RunId::generate(),
             status: RunStatus::Queued,
             finished_at: None,
+            // A new run carries no handed-over mark (the insert does not write the column).
+            lease_handed_over: false,
             request: stonetread_core::StoredRunRequest {
                 client_tools: None,
                 ..asking.run.request.clone()

@@ -141,18 +141,22 @@ pub(super) fn messages(world: &World, query: &MessageQuery) -> Vec<StoredMessage
 fn calls_by_message(thread: &ThreadState) -> HashMap<u64, Vec<ToolCall>> {
     let mut calls: HashMap<u64, Vec<ToolCall>> = HashMap::new();
     for call in &thread.rows.tool_calls {
-        calls.entry(call.message_seq).or_default().push(ToolCall {
-            id: call.tool_call_id.clone(),
-            name: call.name.clone(),
-            arguments: call.arguments.clone(),
-            runs_on: call.runs_on,
-            // A toolset tool is named `toolset__tool`; the row keeps the name only.
-            toolset: (call.runs_on == RunsOn::Toolset)
-                .then(|| split_toolset_tool(&call.name).map(|(toolset, _)| toolset.to_owned()))
-                .flatten(),
-            account: call.account.clone(),
-            account_owner: None,
-        });
+        let mut made = ToolCall::new(
+            call.tool_call_id.clone(),
+            call.name.clone(),
+            call.arguments.clone(),
+        )
+        .runs_on(call.runs_on);
+        // A toolset tool is named `toolset__tool`; the row keeps the name only.
+        if call.runs_on == RunsOn::Toolset
+            && let Some((toolset, _)) = split_toolset_tool(&call.name)
+        {
+            made = made.toolset(toolset);
+        }
+        if let Some(account) = &call.account {
+            made = made.account(account.clone());
+        }
+        calls.entry(call.message_seq).or_default().push(made);
     }
     calls
 }

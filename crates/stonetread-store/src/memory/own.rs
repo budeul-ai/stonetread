@@ -33,8 +33,8 @@ pub(super) fn start_run(
             return Err(Error::run_not_found(&run.thread_id, &run.run_id));
         };
         // O1: a fresh start counts no failed attempt and carries no handed-over mark.
-        row.handed_over = false;
         let record = &mut row.run;
+        record.lease_handed_over = false;
         record.failed_attempts = 0;
         record.status = RunStatus::Running;
         record.lease_owner = Some(start.lease_owner);
@@ -73,10 +73,10 @@ pub(super) fn take_over(
     }
     // A lease that lapsed, or was let go after a failure, is a failed attempt; one handed over
     // is not. The mark is used up either way.
-    if !row.handed_over {
+    if !row.run.lease_handed_over {
         row.run.failed_attempts = row.run.failed_attempts.saturating_add(1);
     }
-    row.handed_over = false;
+    row.run.lease_handed_over = false;
     let record = &mut row.run;
     record.attempt += 1;
     record.lease_owner = Some(lease_owner.to_owned());
@@ -118,7 +118,7 @@ pub(super) fn release_run(
         && holds(&row.run, lease_owner, attempt)
     {
         row.run.lease_until = Some(now);
-        row.handed_over = how == Release::HandOver;
+        row.run.lease_handed_over = how == Release::HandOver;
     }
 }
 

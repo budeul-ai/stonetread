@@ -194,7 +194,7 @@ impl MysqlStore {
 
     /// The options of the store's own pool, for an application that makes the pool itself (a
     /// size of its own, say) and gives it to [`from_pool`](Self::from_pool). Each connection
-    /// gets [`SESSION`] when it opens: `READ COMMITTED` (no gap locks, so threads never wait
+    /// gets its session settings when it opens: `READ COMMITTED` (no gap locks, so threads never wait
     /// for each other; `conversation` takes its own `REPEATABLE READ` snapshot), a 2 s lock
     /// wait (a write cycle never waits long on a row; a wait that ends is tried again, up to
     /// 6 s), and strict mode (a value that does not fit is refused, never cut). No ping before

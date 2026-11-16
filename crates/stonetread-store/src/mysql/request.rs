@@ -171,6 +171,7 @@ pub(super) fn placeholder(tx: &Tx) -> RunRecord {
         lease_owner: None,
         attempt: 0,
         failed_attempts: 0,
+        lease_handed_over: false,
         lease_until: None,
         write_seq: 0,
         cancel_requested_at: None,
