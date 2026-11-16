@@ -1346,7 +1346,12 @@ pub struct RunQuery {
     pub agent: Option<AgentKey>,
     /// In these statuses. Empty: any status (an attribute filter inside the thread).
     pub statuses: Vec<RunStatus>,
-    /// At most this many.
+    /// Only runs whose `created_at` is strictly before this time.
+    pub created_before: Option<DateTime<Utc>>,
+    /// Ordered by `input_through_seq`, highest first (ties: the newer made first), instead of
+    /// the order they were made (RD3).
+    pub highest_input_first: bool,
+    /// At most this many, after the order.
     pub limit: Option<u32>,
 }
 
@@ -1357,6 +1362,8 @@ impl RunQuery {
             thread_id: thread_id.into(),
             agent: None,
             statuses: Vec::new(),
+            created_before: None,
+            highest_input_first: false,
             limit: None,
         }
     }
@@ -1378,7 +1385,22 @@ impl RunQuery {
         self
     }
 
-    /// At most this many.
+    /// Only runs made strictly before this time.
+    #[must_use]
+    pub fn created_before(mut self, time: DateTime<Utc>) -> Self {
+        self.created_before = Some(time);
+        self
+    }
+
+    /// Ordered by `input_through_seq`, highest first (ties: the newer made first). With
+    /// `.limit(1)`, the run that read the furthest into the thread.
+    #[must_use]
+    pub fn highest_input_first(mut self) -> Self {
+        self.highest_input_first = true;
+        self
+    }
+
+    /// At most this many, after the order.
     #[must_use]
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);
@@ -1456,7 +1478,7 @@ impl ClockOffset {
 ///   `finish_run`.
 /// - **W4.** Any other mismatch is `OutOfStep` and changes nothing.
 /// - **W5.** A method without a fence (`request_run`, `record_input`, `cancel`,
-///   `expire_question`, `queue_continuations`, `prune_events`, the grant and observer methods)
+///   `expire_question`, `prune_events`, the grant and observer methods)
 ///   never changes a run's `write_seq`.
 /// - **W7.** A fenced write for a run whose row is gone (its thread was purged) is `Lost`.
 ///   `start_run`, `take_over` and `cancel(Run)` of an unknown run: `RUN_NOT_FOUND`; for
@@ -1565,12 +1587,9 @@ pub trait Store: Send + Sync + 'static {
     ///   is the asking run's; if there is none, a new queued run with `continues` = the asking
     ///   run, the asking run's requester and request (the requester's display name,
     ///   `StoredRunRequest::requested_by_name`, comes with it) with `client_tools: None`: the
-    ///   engine resolves them when the run starts. The picked run gets `continues` (if it had
-    ///   none) and loses `starts_after`. When the picked run's `continues` names a run that has
-    ///   no owed step of its own (the queued run was made only to read an answer, C3), its
-    ///   `continues` becomes the asking run; a queued run that already continues a stopped
-    ///   step still owed keeps it (O3 keeps two such steps of one agent and requester from
-    ///   existing at once). A run that was already queued keeps its own request as it is.
+    ///   engine resolves them when the run starts. The picked run's `continues` becomes the
+    ///   asking run, and it loses `starts_after`. A run that was already queued keeps its own
+    ///   request as it is.
     ///   When `ThreadInput::client_tools` is `Some`, each queued run this call picks or makes
     ///   to carry a step on or to read an answer (a queued run in `continued`) stores it as its
     ///   client tools, replacing what it had (an empty list included); with `None`, the rule
@@ -1583,6 +1602,9 @@ pub trait Store: Send + Sync + 'static {
     ///   `requested_by_name` included, and `client_tools: None`; `ThreadInput::client_tools`
     ///   applies to a queued reader as in C1 (a running one is not changed). A run for another
     ///   requester never reads it.
+    /// - **C4.** The run that carries a stopped step on, or reads an answer, is picked or made
+    ///   in the transaction that leaves it owed: this one (C1, C3), `expire_question` (X2), or
+    ///   `finish_run` (F3). There is no sweep that makes one later.
     /// - Also K1, K4, K5.
     fn record_input<'a>(
         &'a self,
@@ -1648,33 +1670,6 @@ pub trait Store: Send + Sync + 'static {
         client_tool_timeout: Duration,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, Option<ExpiredQuestion>>;
-
-    /// Makes the run that carries on wherever one is owed and none exists (storage.md
-    /// "주기적으로 찾는 것": the two "owed a run" finds, as one write per run made).
-    ///
-    /// - **C4.** `queue_continuations` applies C1 and C3 where a run is owed and none exists:
-    ///   - A stopped step is owed a run: an agent with no pending blocking question that has
-    ///     calls without a result in `approved`, `rejected`, `unknown` after a declined retry
-    ///     (a call in `unknown` whose latest blocking question is a `retry` whose stored answer
-    ///     is a `Reject`), or `expired` when the call's question `gates_call` (an approval or a
-    ///     retry). With Q the asking run, it is owed only while no run in any status has
-    ///     `continues` = Q, and the agent's queued run for Q's requester does not already carry
-    ///     another step on; then C1 is applied (that queued run is picked, or a new one made,
-    ///     with `client_tools: None`).
-    ///     The sweep gives an asking run at most one carrier: a carrier that was cancelled,
-    ///     failed or finished without writing the results is not replaced, and the agent's
-    ///     next run reads those calls as calls without a result. `rejected`, `expired` and
-    ///     declined-retry calls that a stop left without a result stay as they are. An expired
-    ///     client tool call and an expired waiting `ask_user` are owed nothing: the agent's
-    ///     next run reads them.
-    ///   - An answered non-blocking question nobody read, whose asking run is over, is owed a
-    ///     run only while, since the answer was given, the agent has had no run for the asking
-    ///     run's requester: none queued or running now, and none whose `finished_at` is at or
-    ///     after the question's `answered_at`; then C3 is applied (a new run stores
-    ///     `client_tools: None`).
-    ///   - Archived and deleted threads are skipped: no run starts there.
-    /// - Also W5.
-    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>>;
 
     // ---- ownership ----
 
@@ -1823,8 +1818,11 @@ pub trait Store: Send + Sync + 'static {
     ///   `TOOL_CALL_NOT_FOUND` and changes nothing.
     /// - **S3.** With `AllowedBy::Grant` the same statement requires the grant to be live (not
     ///   revoked, not expired); otherwise `GrantGone` and the call is left alone.
-    /// - **S4.** With `retry`, `retries` goes from 0 to 1 in the same statement; a call whose
-    ///   `retries` is already 1 is `RetryUsed` and is left alone.
+    /// - **S4.** With `retry`, `retries` goes from 0 to 1 in the same statement and the call's
+    ///   `error` is cleared (`unknown` or `approved` to `running`), so a retry that succeeds
+    ///   does not keep an earlier attempt's reason. A retry start that is refused (`RetryUsed`
+    ///   when `retries` is already 1, `GrantGone`, a status it cannot start from) changes
+    ///   nothing, the call's `error` included.
     /// - **S6.** `account` is written by the first write that carries it and never changed
     ///   after.
     ///
@@ -2164,7 +2162,10 @@ pub trait Store: Send + Sync + 'static {
 
     /// A thread's runs that match the query.
     ///
-    /// - **RD3.** `runs` returns rows in the order they were made.
+    /// - **RD3.** `runs` returns rows in the order they were made; with
+    ///   `highest_input_first`, by `input_through_seq` from the highest (ties: the newer made
+    ///   first). `created_before` keeps the runs made strictly before its time. `limit` takes
+    ///   the first rows of that order.
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>>;
 
     /// A thread's messages that match the query.
@@ -2776,6 +2777,19 @@ mod tests {
             QuestionQuery::new("t-1").ids(Vec::<QuestionId>::new()).ids,
             Some(Vec::new())
         );
+        let before = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let latest = RunQuery::new("t-1")
+            .created_before(before)
+            .highest_input_first()
+            .limit(1);
+        assert_eq!(
+            (
+                latest.created_before,
+                latest.highest_input_first,
+                latest.limit
+            ),
+            (Some(before), true, Some(1))
+        );
         assert_eq!(
             RunQuery::new("t-1")
                 .agent("assistant")
@@ -2785,6 +2799,8 @@ mod tests {
                 thread_id: ThreadId::from("t-1"),
                 agent: Some(AgentKey::from("assistant")),
                 statuses: vec![RunStatus::Queued],
+                created_before: None,
+                highest_input_first: false,
                 limit: Some(5),
             }
         );

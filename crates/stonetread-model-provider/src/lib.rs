@@ -31,6 +31,6 @@ mod sse;
 pub use openai::{OpenAiCompatible, qwen_cloud};
 
 /// The environment variable that holds the Qwen Cloud key.
-pub const QWEN_API_KEY: &str = "QWEN_API_KEY";
+pub(crate) const QWEN_API_KEY: &str = "QWEN_API_KEY";
 /// The environment variable that holds the Qwen Cloud base URL.
-pub const QWEN_BASE_URL: &str = "QWEN_BASE_URL";
+pub(crate) const QWEN_BASE_URL: &str = "QWEN_BASE_URL";
