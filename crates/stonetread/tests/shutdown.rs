@@ -657,7 +657,7 @@ async fn open_streams_say_closing_on_shutdown() -> stonetread::Result<()> {
             .wait()
             .await?;
         let mut between = runtime.subscribe(&idle, Subscribe::join()).await?;
-        drained(&mut between).await;
+        let mut between_seen = drained(&mut between).await;
 
         let busy = ThreadId::generate();
         runtime
@@ -665,8 +665,8 @@ async fn open_streams_say_closing_on_shutdown() -> stonetread::Result<()> {
             .await?;
         within("the model", held.entered()).await;
         let mut inside = runtime.subscribe(&busy, Subscribe::join()).await?;
-        drained(&mut inside).await;
-        let positions = (
+        let mut inside_seen = drained(&mut inside).await;
+        let heads = (
             runtime.last_event_seq(&idle).await?,
             runtime.last_event_seq(&busy).await?,
         );
@@ -676,25 +676,34 @@ async fn open_streams_say_closing_on_shutdown() -> stonetread::Result<()> {
         } else {
             runtime.shutdown().await;
         }
-        for (name, stream, position) in [
-            ("between runs", &mut between, positions.0),
-            ("inside a run", &mut inside, positions.1),
+        for (name, stream, seen, head) in [
+            ("between runs", &mut between, &mut between_seen, heads.0),
+            ("inside a run", &mut inside, &mut inside_seen, heads.1),
         ] {
-            let rest = within("the stream to end", async {
-                let mut rest = Vec::new();
+            within("the stream to end", async {
                 while let Some(frame) = stream.next().await {
                     match frame {
-                        Ok(frame) => rest.push(frame),
+                        Ok(frame) => seen.push(frame),
                         Err(error) => panic!("{name}: {error}"),
                     }
                 }
-                rest
             })
             .await;
-            let closing =
-                closing_of(&rest).unwrap_or_else(|| panic!("{name}: no closing in {rest:?}"));
+            // The position the closing carries is the stream's own: the last id it gave before
+            // it (a catch-up's last frame carries its position). Read from the frames, so a
+            // stream still behind the store when the shutdown came is no false failure.
+            let at = seen
+                .iter()
+                .position(|frame| closing_of(std::slice::from_ref(frame)).is_some())
+                .unwrap_or_else(|| panic!("{name}: no closing in {seen:?}"));
+            let position = seen[..at]
+                .iter()
+                .filter_map(|frame| frame.seq)
+                .max()
+                .unwrap_or_else(|| panic!("{name}: no position before the closing"));
+            assert!(position <= head, "{name}: {position} > {head}");
             assert_eq!(
-                closing,
+                closing_of(&seen[at..]).unwrap(),
                 json!({ "reason": "shutdown", "lastEventSeq": position }),
                 "{name} (dropped: {dropped})"
             );

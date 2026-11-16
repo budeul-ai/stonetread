@@ -298,11 +298,12 @@ async fn tick_tail_delivers_the_live_frames_under_manual_ticks() -> stonetread::
         .append(&thread, [Message::user("가").author("user:1")])
         .await?;
     let mut frames = runtime.subscribe(&thread, Subscribe::join()).await?;
-    // The catch-up reads the store itself; then the stream waits.
-    while let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(50), frames.next()).await
-    {
-        frame?;
-    }
+    // The catch-up reads the store itself; its last frame carries the position (the first frame
+    // with an id). Waiting for it, not for a pause in the frames, holds on a slow machine too.
+    within("the catch-up", async {
+        while frames.next().await.unwrap().unwrap().seq.is_none() {}
+    })
+    .await;
     let before = runtime.last_event_seq(&thread).await?;
 
     runtime

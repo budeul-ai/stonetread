@@ -587,9 +587,17 @@ async fn open_frames(
     stop: impl Fn(&[SseFrame]) -> bool + Send + 'static,
 ) -> Vec<SseFrame> {
     assert_eq!(response.status(), 200, "{response:?}");
-    let mut reader = SseReader::new(response);
+    open_frames_from(SseReader::new(response), Vec::new(), stop).await
+}
+
+/// `open_frames` on a reader that has already given `frames`.
+async fn open_frames_from(
+    mut reader: SseReader,
+    frames: Vec<SseFrame>,
+    stop: impl Fn(&[SseFrame]) -> bool + Send + 'static,
+) -> Vec<SseFrame> {
     let frames = within("the frames on the open stream", async move {
-        let mut frames = Vec::new();
+        let mut frames = frames;
         while !stop(&frames) {
             frames.push(
                 reader
@@ -606,6 +614,18 @@ async fn open_frames(
         check.observe(event).unwrap();
     }
     frames
+}
+
+/// The first frame of an SSE response, and the reader for the rest. A subscription's first frame
+/// comes once its start position is taken: a test that needs a screen to be in place before the
+/// run goes on waits for it.
+async fn first_frame(response: reqwest::Response) -> (SseReader, SseFrame) {
+    assert_eq!(response.status(), 200, "{response:?}");
+    let mut reader = SseReader::new(response);
+    let first = within("the stream's first frame", reader.next())
+        .await
+        .expect("the stream ended before its first frame");
+    (reader, first)
 }
 
 /// Stops when `n` stored runs have finished: a `RUN_FINISHED` of a stored run, not of the
@@ -649,14 +669,9 @@ fn types(frames: &[SseFrame]) -> Vec<String> {
     frames.iter().map(|(_, event)| type_of(event)).collect()
 }
 
+/// The assistants' text as the screen shows it (live, or from a catch-up's snapshot).
 fn text_of(frames: &[SseFrame]) -> String {
-    frames
-        .iter()
-        .filter_map(|(_, event)| match event {
-            Event::TextMessageContent(content) => Some(content.delta.as_str()),
-            _ => None,
-        })
-        .collect()
+    support::sse::shown_text(frames.iter().map(|(_, event)| event))
 }
 
 #[tokio::test]
@@ -1358,23 +1373,25 @@ async fn shutdown_ends_open_sse_responses_before_the_server_stops() {
 
     let stopped_at = tokio::time::Instant::now();
     let stopping = tokio::spawn(app::stop_server(vec![server.task.abort_handle()]));
-    // The open responses end first, while the run is still held.
-    tokio::time::timeout(Duration::from_secs(1), async {
+    // The open responses end first, while the run is still held (its model never goes on).
+    within("the open /events response to end", async {
         while watching.next().await.is_some() {}
     })
-    .await
-    .expect("the open /events response ends within a second");
+    .await;
     let response = running.await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(1), SseReader::new(response).all())
-        .await
-        .expect("the open /runs response ends within a second");
+    within(
+        "the open /runs response to end",
+        SseReader::new(response).all(),
+    )
+    .await;
     within("the server to stop", server.task)
         .await
         .unwrap()
         .unwrap();
     within("the stop's signals", stopping).await.unwrap();
+    // `shutdown_timeout` is 100 ms here: far sooner than the 20 s default would let it.
     assert!(
-        stopped_at.elapsed() < Duration::from_secs(4),
+        stopped_at.elapsed() < Duration::from_secs(10),
         "{:?}",
         stopped_at.elapsed()
     );
@@ -1535,20 +1552,33 @@ async fn a_screen_on_another_pod_gets_the_events() {
     )
     .await;
 
-    // A screen on pod A starts the run; a screen on pod B joins while it runs.
-    let on_a = tokio::spawn(
-        a.post(
+    // A screen on pod A starts the run; a screen on pod B joins while it runs. The page's
+    // handler subscribes after it starts the run, so each screen's first frame is waited for
+    // (its join has taken its position) before the model goes on: then every event stored
+    // after that position reaches the screen with its id. On a slow machine A's join could
+    // otherwise come after the model's text, inside A's catch-up (CI on main, 7743d85).
+    let on_a = a
+        .post(
             "/threads/t1/runs",
             "user:1",
             &body("t1", json!([user_message("u1", "안녕")]), json!([])),
         )
-        .send(),
-    );
+        .send()
+        .await
+        .unwrap();
+    let (reader_a, first_on_a) = first_frame(on_a).await;
     within("the model on A", pause.entered()).await;
     let on_b = b.get("/threads/t1/events", "user:1").send().await.unwrap();
+    let (reader_b, first_on_b) = first_frame(on_b).await;
     pause.release();
-    let seen_on_b = open_frames(on_b, finished(1)).await;
-    let seen_on_a = frames(on_a.await.unwrap().unwrap()).await;
+    let seen_on_b = open_frames_from(reader_b, vec![first_on_b], finished(1)).await;
+    let mut seen_on_a = vec![first_on_a];
+    seen_on_a.extend(within("A's stream to end", reader_a.all()).await);
+    let mut check = StreamCheck::new(&[]);
+    for (_, event) in &seen_on_a {
+        check.observe(event).unwrap();
+    }
+    check.finish(false).unwrap();
 
     // B's stream starts with a `join` catch-up: frames without an id, the last one carrying the
     // position it brings the screen to. Every stored event after it is A's with the same id.
@@ -1677,12 +1707,20 @@ async fn the_events_stream_stays_open_while_idle() {
         .send()
         .await
         .unwrap();
-    let watching = tokio::spawn(open_frames(watching, finished(1)));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    if watching.is_finished() {
-        let ended = watching.await;
-        panic!("the stream of an idle thread ended: {ended:?}");
+    // The join's catch-up first, to its last frame (the first with an id): with `until_idle`
+    // the stream would end right after it. Then it stays open.
+    let (mut reader, first) = first_frame(watching).await;
+    let mut caught_up = vec![first];
+    while caught_up.last().unwrap().0.is_none() {
+        caught_up.push(within("the catch-up", reader.next()).await.unwrap());
     }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), reader.next())
+            .await
+            .is_err(),
+        "the stream of an idle thread ended or moved"
+    );
+    let watching = tokio::spawn(open_frames_from(reader, caught_up, finished(1)));
     frames(
         server
             .post(

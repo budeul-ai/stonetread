@@ -73,3 +73,54 @@ pub fn type_of(event: &Event) -> String {
         .expect("an event has a type")
         .to_owned()
 }
+
+/// What a screen shows of the assistants' text after these events: each assistant message's
+/// text, in order, whether it came live (`TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT`) or inside
+/// a catch-up's `MESSAGES_SNAPSHOT`. A screen whose subscription starts after the text was
+/// stored (the page's handlers start the run first and subscribe after; on a slow machine the
+/// run can be done by then) gets it the second way, so a test reads the text as the screen has
+/// it, not only from the live deltas.
+pub fn shown_text<'a>(events: impl IntoIterator<Item = &'a Event>) -> String {
+    // (message id, role, text)
+    let mut messages: Vec<(String, String, String)> = Vec::new();
+    for event in events {
+        let value = serde_json::to_value(event).expect("an event serializes");
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+        match value["type"].as_str() {
+            Some("MESSAGES_SNAPSHOT") => {
+                messages = value["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|message| {
+                        (
+                            text(&message["id"]),
+                            text(&message["role"]),
+                            text(&message["content"]),
+                        )
+                    })
+                    .collect();
+            }
+            Some("TEXT_MESSAGE_START") => {
+                let id = text(&value["messageId"]);
+                if !messages.iter().any(|(known, _, _)| *known == id) {
+                    messages.push((id, text(&value["role"]), String::new()));
+                }
+            }
+            Some("TEXT_MESSAGE_CONTENT") => {
+                let id = text(&value["messageId"]);
+                let delta = text(&value["delta"]);
+                match messages.iter_mut().find(|(known, _, _)| *known == id) {
+                    Some((_, _, shown)) => shown.push_str(&delta),
+                    None => messages.push((id, "assistant".to_owned(), delta)),
+                }
+            }
+            _ => {}
+        }
+    }
+    messages
+        .into_iter()
+        .filter(|(_, role, _)| role == "assistant")
+        .map(|(_, _, shown)| shown)
+        .collect()
+}

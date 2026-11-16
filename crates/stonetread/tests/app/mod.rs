@@ -37,7 +37,7 @@ pub use web::{ApiError, User, listen_for_sigterm, stop_server};
 
 use stonetread::Runtime;
 
-/// What helpers that take `app` read (examples/multi-agent.md line 348, skills-and-toolsets.md
+/// What helpers that take `app` read (examples/multi-agent.md line 352, skills-and-toolsets.md
 /// line 247).
 #[derive(Clone)]
 pub struct App {

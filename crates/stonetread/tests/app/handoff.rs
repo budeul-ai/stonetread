@@ -1,5 +1,5 @@
-//! examples/multi-agent.md's `Handoff` (lines 210–254), verbatim. The rest of that block
-//! (lines 256–267, statements) is `multi_agent_block_4_main` in `tests/example_multi_agent.rs`
+//! examples/multi-agent.md's `Handoff` (lines 214–258), verbatim. The rest of that block
+//! (lines 260–271, statements) is `multi_agent_block_4_main` in `tests/example_multi_agent.rs`
 //! (7.L4).
 
 // Added: the application's own type, which the page assumes.

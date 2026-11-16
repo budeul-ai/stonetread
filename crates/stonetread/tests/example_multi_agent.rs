@@ -3,10 +3,10 @@
 //! | block | lines | placed |
 //! | --- | --- | --- |
 //! | MA1 | 22–42 | `tests/app/db.rs`, verbatim |
-//! | MA2 | 100–107 | `multi_agent_block_2(start, inst)`, each expression as `let _ = ..;` (a fragment) |
-//! | MA3 | 142–158 | `multi_agent_block_3(runtime, thread)` |
-//! | MA4 | 210–267 | lines 210–254 in `tests/app/handoff.rs`; lines 256–267 `multi_agent_block_4_main(url, db)`, not run (MySQL, Qwen; 7.L4) |
-//! | MA5 | 347–349 | `multi_agent_block_5(app, thread, me)` |
+//! | MA2 | 104–111 | `multi_agent_block_2(start, inst)`, each expression as `let _ = ..;` (a fragment) |
+//! | MA3 | 146–162 | `multi_agent_block_3(runtime, thread)` |
+//! | MA4 | 214–271 | lines 214–258 in `tests/app/handoff.rs`; lines 260–271 `multi_agent_block_4_main(url, db)`, not run (MySQL, Qwen; 7.L4) |
+//! | MA5 | 351–353 | `multi_agent_block_5(app, thread, me)` |
 //!
 //! Lint allowances for the page's code: `unused_variables` (MA3's `more`, MA4's `runtime`, on
 //! their helpers), `dead_code` (MA4's statements are not run); for the tests:
@@ -31,7 +31,7 @@ use support::{runs, wait_until, within};
 
 use app::{Db, Feed, Handoff, Instance, Instances};
 
-// ---- MA2, lines 100–107 ----
+// ---- MA2, lines 104–111 ----
 
 #[rustfmt::skip]
 fn multi_agent_block_2(start: &RunStart, inst: &Instance) {
@@ -46,7 +46,7 @@ fn multi_agent_block_2(start: &RunStart, inst: &Instance) {
         ; // changed: the fragment ends here (7.L3)
 }
 
-// ---- MA3, lines 142–158 ----
+// ---- MA3, lines 146–162 ----
 
 #[rustfmt::skip]
 #[allow(unused_variables)]
@@ -71,7 +71,7 @@ async fn multi_agent_block_3(runtime: &Runtime, thread: ThreadId) -> stonetread:
     Ok(())
 }
 
-// ---- MA4, lines 256–267: the statements of the block (7.L4); not run ----
+// ---- MA4, lines 260–271: the statements of the block (7.L4); not run ----
 
 #[rustfmt::skip]
 #[allow(unused_variables)] // the block ends with `let runtime = ..;`
@@ -91,7 +91,7 @@ async fn multi_agent_block_4_main(url: String, db: Db) -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---- MA5, lines 347–349 ----
+// ---- MA5, lines 351–353 ----
 
 #[rustfmt::skip]
 async fn multi_agent_block_5(app: &app::App, thread: ThreadId, me: &app::User) -> stonetread::Result<()> {
@@ -151,7 +151,7 @@ impl RunObserver for Seen {
     }
 }
 
-/// The page's Runtime on memory (MA4's lines 259–267, with `MemoryStore` and the scripted model),
+/// The page's Runtime on memory (MA4's lines 263–271, with `MemoryStore` and the scripted model),
 /// with `Seen` besides.
 async fn runtime(db: &Db, model: &ScriptedProvider, seen: &Seen) -> Runtime {
     runtime_on(&MemoryStore::new(), db, model, seen).await
@@ -211,14 +211,9 @@ fn end(model: &ScriptedProvider) {
     model.assert_done();
 }
 
+/// The assistants' text as the screen shows it (live, or from a catch-up's snapshot).
 fn texts(events: &[Event]) -> String {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            Event::TextMessageContent(content) => Some(content.delta.as_str()),
-            _ => None,
-        })
-        .collect()
+    support::sse::shown_text(events)
 }
 
 async fn until_idle(runtime: &Runtime) -> stonetread::Subscription {
