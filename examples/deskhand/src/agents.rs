@@ -93,12 +93,8 @@ impl Desk {
         let mut agent = Agent::builder(start.agent().clone())
             .name(name)
             .model(self.config.model.replace("{agent}", key))
-            .params(ModelParams {
-                max_tokens: Some(self.config.max_tokens),
-                // Thinking costs tokens of someone's plan; the help desk does not need it.
-                thinking: Some(false),
-                ..ModelParams::default()
-            })
+            // Thinking costs tokens of someone's plan; the help desk does not need it.
+            .params(ModelParams::new().max_tokens(self.config.max_tokens).thinking(false))
             .instruction(Instruction::new("shop", SHOP_RULES))
             .instruction(Instruction::new("role", format!("{role}\nYour agent id is {key}.")))
             .max_steps(max_steps)
@@ -193,7 +189,7 @@ impl ContextSource for Notices {
                     vec![Message::user(format!("Shop notice for {}: {text}", start.agent())).id(id)]
                 })
                 .unwrap_or_default();
-            Ok(ContextAddition { instructions: vec![], messages })
+            Ok(ContextAddition::new().messages(messages))
         })
     }
 }

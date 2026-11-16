@@ -180,11 +180,9 @@ mod d7 {
         }
         fn list_tools<'a>(&'a self, _start: &'a RunStart) -> BoxFuture<'a, Result<ToolsetListing, ToolsetCallError>> {
             Box::pin(async move {
-                Ok(ToolsetListing {
-                    tools: vec![ToolsetTool::new("track_parcel", "Where a parcel is.", json!({"type": "object"})).idempotent(true)],
-                    revision: None,
-                    stale: false,
-                })
+                Ok(ToolsetListing::new(vec![
+                    ToolsetTool::new("track_parcel", "Where a parcel is.", json!({"type": "object"})).idempotent(true),
+                ]))
             })
         }
         fn call<'a>(&'a self, call: ToolsetCall, _cx: &'a ToolContext) -> BoxFuture<'a, Result<ToolsetOutput, ToolsetCallError>> {
@@ -197,7 +195,7 @@ mod d7 {
                 if first {
                     std::future::pending::<()>().await;
                 }
-                Ok(ToolsetOutput { content: format!("tracked on {}", self.account), is_error: false })
+                Ok(ToolsetOutput::new(format!("tracked on {}", self.account)))
             })
         }
         fn gate(&self, _tool: &ToolsetTool, _cx: &ToolContext) -> Gate {

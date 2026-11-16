@@ -178,12 +178,11 @@ pub async fn run_diagnostics() -> ToolResult<String> {
 /// The client tool the screen runs: shows the customer the order's shipping address and lets
 /// them confirm or correct it. The server only describes it.
 pub fn confirm_address_tool() -> stonetread::agui::Tool {
-    stonetread::agui::Tool {
-        name: "confirm_address".into(),
-        description: "Shows the customer the shipping address of an order on their screen and asks them to \
-                      confirm or correct it. Returns what they answered."
-            .into(),
-        parameters: serde_json::json!({
+    stonetread::agui::Tool::new(
+        "confirm_address",
+        "Shows the customer the shipping address of an order on their screen and asks them to confirm or \
+         correct it. Returns what they answered.",
+        serde_json::json!({
             "type": "object",
             "properties": {
                 "order_id": {"type": "string"},
@@ -191,5 +190,5 @@ pub fn confirm_address_tool() -> stonetread::agui::Tool {
             },
             "required": ["order_id", "address"]
         }),
-    }
+    )
 }
