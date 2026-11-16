@@ -544,15 +544,7 @@ impl RunWriter {
             slot.busy = true;
             let fence = slot.fence;
             let author = slot.author.clone();
-            let signals = slot.signals.clone();
-            self.spawn_job(
-                key.clone(),
-                (fence, author, signals),
-                *write,
-                drafts,
-                reply,
-                tag,
-            );
+            self.spawn_job(key.clone(), (fence, author), *write, drafts, reply, tag);
             return true;
         }
     }
@@ -560,7 +552,7 @@ impl RunWriter {
     fn spawn_job(
         &mut self,
         key: Key,
-        (fence, author, signals): (Fence, Author, RunSignals),
+        (fence, author): (Fence, Author),
         write: Write,
         drafts: Vec<EventDraft>,
         reply: Reply<Written>,
@@ -576,7 +568,7 @@ impl RunWriter {
         let finishing = matches!(write, Write::Finish(_));
         self.jobs.tracker.spawn(async move {
             let outcome = tokio::select! {
-                outcome = make(&jobs, &key, (fence, &author, &signals), write, drafts) => outcome,
+                outcome = make(&jobs, &key, (fence, &author), write, drafts) => outcome,
                 () = jobs.stop.cancelled() => Outcome::Failed(Error::store("the engine shut down")),
             };
             let _ = done.send(Done::Job {
@@ -905,44 +897,17 @@ impl RunWriter {
     }
 }
 
-/// An `Interrupted` finish written after a stop: `Cancelled`, its questions not created, the
-/// calls they were for `cancelled` (the phase 3 brief's 3.7 "finish").
-fn cancel_interrupted(finish: &mut RunFinish) {
-    finish.status = RunStatus::Cancelled;
-    finish.error = None;
-    finish.summary = None;
-    let mut calls = Vec::new();
-    for question in finish.questions.drain(..) {
-        if let Some(call) = question.tool_call_id
-            && !calls.contains(&call)
-        {
-            calls.push(call);
-        }
-    }
-    for call in calls {
-        finish.tool_call_updates.push(ToolCallUpdate {
-            tool_call_id: call,
-            expect: vec![ToolCallStatus::Pending, ToolCallStatus::Unknown],
-            status: ToolCallStatus::Cancelled,
-            account: None,
-            error: None,
-            result: None,
-            allowed_by: None,
-        });
-    }
-}
-
 /// One write job: the fenced call with its retries, and what to read again after
 /// `AlreadyApplied` (rule 4).
 async fn make(
     jobs: &Jobs,
     key: &Key,
-    (fence, author, signals): (Fence, &Author, &RunSignals),
+    (fence, author): (Fence, &Author),
     write: Write,
     drafts: Vec<EventDraft>,
 ) -> Outcome {
     let run = &key.0;
-    let made = match call(jobs, run, (fence, author, signals), write, drafts).await {
+    let made = match call(jobs, run, (fence, author), write, drafts).await {
         Ok(made) => made,
         Err(error) if error.code() == ErrorCode::StoreFailed => return Outcome::Failed(error),
         Err(error) => return Outcome::Refused(error),
@@ -961,32 +926,23 @@ async fn make(
     }
 }
 
-/// `finish_run`, with the terminal event of the status it is written with.
+/// `finish_run`, with the terminal event of the status the store writes: a stop asked before
+/// the finishing transaction makes the store write an `Interrupted` finish `Cancelled` (core F1,
+/// 7B.G10), and the plan follows `moment.finished_status`.
 async fn finish_run(
     jobs: &Jobs,
     run: &RunRef,
-    (fence, author, signals): (Fence, &Author, &RunSignals),
+    (fence, author): (Fence, &Author),
     finish: RunFinish,
 ) -> Result<Made> {
-    let input = (
-        finish,
-        jobs.translator.clone(),
-        author.clone(),
-        signals.clone(),
-    );
+    let input = (finish, jobs.translator.clone(), author.clone());
     let fenced = fenced(
         jobs,
         run,
         fence,
         input,
-        |store, run, fence, (mut finish, translator, author, signals)| {
+        |store, run, fence, (finish, translator, author)| {
             Box::pin(async move {
-                // Looked at as the finish is written, after any wait for the pool or a freeze:
-                // a stop that came while the finish waited makes an `Interrupted` finish
-                // `Cancelled` (review E2, 7A.64).
-                if finish.status == RunStatus::Interrupted && signals.is_cancelled() {
-                    cancel_interrupted(&mut finish);
-                }
                 let plan = plans::terminal(
                     translator,
                     run.thread_id.clone(),
@@ -1010,7 +966,7 @@ async fn finish_run(
 async fn call(
     jobs: &Jobs,
     run: &RunRef,
-    (fence, author, signals): (Fence, &Author, &RunSignals),
+    (fence, author): (Fence, &Author),
     write: Write,
     mut events: Vec<EventDraft>,
 ) -> Result<Made> {
@@ -1087,7 +1043,7 @@ async fn call(
         Write::Finish(mut finish) => {
             events.append(&mut finish.events);
             finish.events = events;
-            return finish_run(jobs, run, (fence, author, signals), finish).await;
+            return finish_run(jobs, run, (fence, author), finish).await;
         }
         plain => return call_plain(jobs, run, fence, plain).await,
     })

@@ -493,7 +493,7 @@ async fn finish_run(
     if finish.status == RunStatus::Cancelled || signals.is_cancelled() {
         // runtime.md "중지": "아직 나가지 않은 글을 바로 내보내고". A stop that comes while the
         // finish waits hurries it too (the signal's hook), and an `Interrupted` finish is then
-        // written as `Cancelled` by the writer (review E2).
+        // written as `Cancelled` by the store, in the finishing transaction (core F1, 7B.G10).
         port.hurry();
     }
     complete_finish(inner, &mut finish);
@@ -565,61 +565,26 @@ async fn owed_closings(
     let Some(asking) = record.continues.clone() else {
         return Ok(Vec::new());
     };
-    let calls = inner
-        .store
-        .tool_calls(
-            &ToolCallQuery::new(&run.thread_id)
-                .agent(record.agent.clone())
-                .statuses([ToolCallStatus::Approved])
-                .without_result(),
-        )
-        .await?;
+    let found = crate::carrying::waiting(
+        &*inner.store,
+        &run.thread_id,
+        &record.agent,
+        &[ToolCallStatus::Approved],
+    )
+    .await?;
     let author = plans::run_author(&record);
     let mut closings = Vec::new();
-    for call in calls {
-        let questions = inner
-            .store
-            .questions(
-                &stonetread_core::QuestionQuery::new(&run.thread_id)
-                    .tool_call(call.tool_call_id.clone()),
-            )
-            .await?;
-        let Some(question) = questions
-            .iter()
-            .filter(|question| question.status == stonetread_core::QuestionStatus::Answered)
-            .max_by_key(|question| question.answered_at)
+    for waiting in found {
+        let crate::carrying::Next::Close {
+            from,
+            to: status,
+            content,
+            error,
+        } = crate::carrying::after_failed_carrier(&waiting, &asking, code)?
         else {
             continue;
         };
-        if question.run_id != asking {
-            continue;
-        }
-        let (status, content, error) = if crate::tools::is_waiting_ask_user(question) {
-            // Its answer is its result, as the carrier would have written it; nothing runs.
-            let answer = crate::tools::stored_answer(question)
-                .map_err(|_| Error::internal("an answer that does not read back"))?;
-            let content = match answer.kind {
-                stonetread_core::AnswerKind::Reply(serde_json::Value::String(text)) => text,
-                stonetread_core::AnswerKind::Reply(value) => value.to_string(),
-                _ => String::new(),
-            };
-            (ToolCallStatus::Succeeded, content, None)
-        } else if call.started_at.is_some() {
-            // An approved retry of a call that had started once.
-            let why = format!("the run that was to do it failed before it started ({code})");
-            let sent = call.runs_on == stonetread_core::RunsOn::Toolset;
-            (
-                ToolCallStatus::Unknown,
-                crate::sentences::unknown_not_again(sent, &why),
-                None,
-            )
-        } else {
-            (
-                ToolCallStatus::Failed,
-                crate::sentences::approved_not_run(code),
-                Some(code.as_str().to_owned()),
-            )
-        };
+        let call = waiting.call;
         let message = stonetread_core::Message::tool(call.tool_call_id.clone(), content.clone())
             .id(stonetread_core::MessageId::generate())
             .author(author.clone());
@@ -631,7 +596,7 @@ async fn owed_closings(
         closings.push((
             ToolCallUpdate {
                 tool_call_id: call.tool_call_id,
-                expect: vec![ToolCallStatus::Approved],
+                expect: vec![from],
                 status,
                 account: None,
                 error,
@@ -941,16 +906,16 @@ async fn too_many_attempts(
 
 // ---- the sweep ----
 
-/// One sweep (storage.md "주기적으로 찾는 것"): startable runs; takeovers, only when healthy;
-/// runs owed; expired questions; pruning. Each find takes at most `SWEEP_LIMIT`, and the starts
-/// at most the free places.
+/// One sweep (storage.md "주기적으로 찾는 것"): startable runs; takeovers (a lapsed lease only
+/// when healthy); expired questions; pruning. Each find takes at most `SWEEP_LIMIT`, and the
+/// starts at most the free places. Every carrier and reader is made by the transaction that
+/// leaves its step owed (core C1, C3, X2, F3), so no sweep looks for runs owed.
 pub(crate) async fn sweep(inner: &Arc<Inner>) {
     if inner.queue.is_killed() {
         return;
     }
     sweep_startable(inner).await;
     sweep_takeovers(inner).await;
-    sweep_continuations(inner).await;
     sweep_expiry(inner).await;
     sweep_pruning(inner).await;
 }
@@ -998,19 +963,6 @@ async fn sweep_takeovers(inner: &Arc<Inner>) {
             }
         }
         Err(error) => tracing::warn!(%error, "expired leases could not be found"),
-    }
-}
-
-async fn sweep_continuations(inner: &Arc<Inner>) {
-    inner.freeze.pass().await;
-    let made = inner
-        .health
-        .record(inner.store.queue_continuations(SWEEP_LIMIT).await);
-    match made {
-        Ok(runs) => {
-            start_continued(inner, runs).await;
-        }
-        Err(error) => tracing::warn!(%error, "runs owed could not be queued"),
     }
 }
 

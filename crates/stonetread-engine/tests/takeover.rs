@@ -47,13 +47,15 @@ async fn a1_the_owner_renews_its_lease(backend: Backend) {
     let r = started(&h, 0, &t, "a", vec![Act::Hold(hold.clone())], &hold).await;
     let before = h.run(&r.run_ref()).await;
     h.advance(Duration::from_secs(6));
+    // The renewal's lease is a lease from its own moment, which lies between these two reads.
+    let earliest = h.base.now().await.unwrap();
     h.a().tick_lease().await;
-    let now = h.base.now().await.unwrap();
+    let latest = h.base.now().await.unwrap();
     let after = h.run(&r.run_ref()).await;
     let lease_until = after.lease_until.unwrap();
     assert!(lease_until > before.lease_until.unwrap() + Duration::from_secs(5));
-    assert!(lease_until <= now + Duration::from_secs(15));
-    assert!(lease_until >= now + Duration::from_secs(14));
+    assert!(lease_until >= earliest + Duration::from_secs(15));
+    assert!(lease_until <= latest + Duration::from_secs(15));
     assert_eq!(after.attempt, before.attempt);
     assert_eq!(after.write_seq, before.write_seq);
     hold.release();
@@ -216,13 +218,18 @@ async fn a6_an_engine_takes_nothing_over_until_it_has_been_healthy_for_a_lease()
     // A sweep whose calls answer starts the healthy span again; it is not a lease long yet.
     h.b().tick_sweep().await;
     assert_eq!(h.b().store.count("take_over"), 0);
+    // The taker's body is held, so the run is still B's when it is read.
+    let b_hold = Hold::new();
+    h.body.on_takeover("a", vec![Act::Hold(b_hold.clone())]);
     h.advance(Duration::from_secs(15));
     h.b().tick_sweep().await;
+    b_hold.entered().await;
     let record = h.run(&r.run_ref()).await;
     assert_eq!(
         (record.attempt, record.lease_owner.as_deref()),
         (2, Some("pod-b"))
     );
+    b_hold.release();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -232,7 +239,11 @@ async fn a7_a_lease_passed_by_less_than_the_grace_is_not_taken() {
     let hold = Hold::new();
     let r = started(&h, 0, &t, "a", vec![Act::Hold(hold.clone())], &hold).await;
     h.a().kill();
-    h.advance(Duration::from_millis(15_500));
+    // Half a second past the lease's end, counted from a read just before the sweep rather than
+    // from the start (the takeover probe's finding 5).
+    let lease_until = h.run(&r.run_ref()).await.lease_until.unwrap();
+    let now = h.base.now().await.unwrap();
+    h.advance((lease_until - now).to_std().unwrap() + Duration::from_millis(500));
     h.b().tick_sweep().await;
     assert_eq!(h.run(&r.run_ref()).await.attempt, 1);
     h.advance(Duration::from_secs(1));
@@ -1163,4 +1174,47 @@ async fn a_young_engine_takes_a_handed_over_run_at_its_next_sweep() {
     assert_eq!(lines.len(), 2, "{text}");
     assert!(lines[0].contains(handed.run_id.as_str()) && lines[0].contains("handed over"));
     assert!(lines[1].contains(lapsed.run_id.as_str()) && lines[1].contains("lease lapsed"));
+}
+
+// ---- the takeover probe's finding 1: a renewal in flight and a release ----
+
+/// A's renewal has read the runs it holds and is on its way to the store when A hands its run
+/// over. The renewal does not land after the release, so the handed-over lease stays ended and B
+/// takes the run at its next sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_in_flight_does_not_undo_a_hand_over() {
+    let h = Harness::memory(2).await;
+    h.advance(Duration::from_secs(16));
+    let t = thread("t");
+    let hold = Hold::new();
+    let r = started(&h, 0, &t, "a", vec![Act::Hold(hold.clone())], &hold).await;
+    let gate = h.a().store.hold_next("renew_leases");
+    let a = h.a().control.clone();
+    let renewing = tokio::spawn(async move { a.tick_lease().await });
+    gate.entered().await;
+    let engine = h.a().engine.clone();
+    let shutting = tokio::spawn(async move { engine.shutdown().await });
+    // Without a lock the release reaches the store while the renewal waits; with one, the
+    // release waits for the renewal and this gives up after a second.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while h.a().store.count("release_run") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    gate.release();
+    renewing.await.unwrap();
+    shutting.await.unwrap();
+    assert_eq!(h.a().store.releases(), [stonetread_core::Release::HandOver]);
+    let record = h.run(&r.run_ref()).await;
+    assert!(record.lease_handed_over);
+    assert!(
+        record.lease_until.unwrap() <= h.base.now().await.unwrap(),
+        "the released lease was renewed"
+    );
+    h.body.on_takeover("a", vec![end(RunStatus::Succeeded)]);
+    h.advance(Duration::from_secs(2));
+    h.b().tick_sweep().await;
+    assert_eq!(h.b().store.count("take_over"), 1);
+    h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
 }

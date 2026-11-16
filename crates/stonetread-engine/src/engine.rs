@@ -14,7 +14,7 @@ use stonetread_core::{
 use tokio::sync::{OnceCell, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
-use crate::body::RunBody;
+use crate::body::{RunBody, RunSignals};
 use crate::clock::{Freeze, LocalClock};
 use crate::handle::RunHandle;
 use crate::input::{Incoming, Received};
@@ -291,6 +291,19 @@ impl EngineBuilder {
         let models = providers
             .into_iter()
             .fold(ModelRegistry::new(), ModelRegistry::provider);
+        // A fixed agent's model spec is checked here, so a bad one is refused at build and not
+        // at the first run. A model that does not resolve keeps failing its runs at their start.
+        for (key, agent) in &fixed {
+            if let Ok(resolved) = models.resolve(agent.model()) {
+                resolved.spec.validate().map_err(|error| {
+                    Error::invalid_argument(format!(
+                        "the model `{}` of agent `{key}`: {}",
+                        agent.model(),
+                        error.message()
+                    ))
+                })?;
+            }
+        }
         Ok(Arc::new(RunLoop {
             parts: Arc::new(LoopParts {
                 models,
@@ -765,7 +778,29 @@ impl Engine {
     pub async fn delete_thread(&self, thread_id: &ThreadId) -> Result<()> {
         self.inner.open()?;
         thread_id.validate()?;
-        let outcome = self.inner.questions.delete_thread(thread_id).await?;
+        // The runs held here in the thread lose their writes to the delete: they say so (D30).
+        // Marked before the mark is stored, so no write fenced out by it is told otherwise.
+        let held: Vec<RunSignals> = self
+            .inner
+            .lease
+            .runs()
+            .iter()
+            .filter(|run| &run.thread_id == thread_id)
+            .filter_map(|run| self.inner.lease.signals(run))
+            .collect();
+        let mark = |deleted| {
+            for signals in &held {
+                signals.mark_thread_deleted(deleted);
+            }
+        };
+        mark(true);
+        let outcome = match self.inner.questions.delete_thread(thread_id).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                mark(false);
+                return Err(error);
+            }
+        };
         self.stopped(&outcome);
         while self.inner.store.purge_thread(thread_id, PURGE_ROWS).await? {}
         Ok(())

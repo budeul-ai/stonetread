@@ -125,3 +125,53 @@ async fn a_client_tool_result_too_long_is_cut_before_it_is_stored() {
         )
     );
 }
+
+/// A fixed agent's model spec that breaks its rule (here an output speed below zero) is refused
+/// with `INVALID_ARGUMENT` when the engine is built, not at the first run.
+#[tokio::test]
+async fn a_bad_model_spec_is_refused_at_build() {
+    use stonetread_core::{ModelSpec, OutputSpeed};
+    use stonetread_model_provider::scripted::ScriptedProvider;
+    let build = |speed: f64| {
+        let model = ScriptedProvider::new()
+            .spec(ModelSpec::new().output_speed(OutputSpeed::chars_per_sec(speed)));
+        Engine::builder()
+            .store(Arc::new(MemoryStore::new()))
+            .translator(Arc::new(TestTranslator::default()))
+            .model_provider(Arc::new(model))
+            .agent(agent("a").build().unwrap())
+            .manual_ticks()
+            .start()
+    };
+    let refused = build(-1.0).await.err().unwrap();
+    assert_eq!(refused.code(), ErrorCode::InvalidArgument, "{refused}");
+    assert!(refused.message().contains("agent `a`"), "{refused}");
+    let engine = build(20.0).await.unwrap();
+    engine.shutdown().await;
+}
+
+/// A resolver's agent is first seen at its run's start: a model spec that breaks its rule fails
+/// that run with `AGENT_SETUP_FAILED`, the message naming what is wrong.
+#[tokio::test]
+async fn a_bad_model_spec_of_a_resolved_agent_fails_its_run() {
+    use stonetread_core::{ModelSpec, OutputSpeed};
+    use stonetread_model_provider::scripted::ScriptedProvider;
+    let model = ScriptedProvider::new()
+        .spec(ModelSpec::new().output_speed(OutputSpeed::chars_per_sec(-1.0)));
+    let resolver = TestResolver::with(vec![agent("a").build().unwrap()]);
+    let h = Harness::agents(1, Parts::new(&model).resolver(resolver)).await;
+    let t = thread("t");
+    let result = h
+        .a()
+        .engine
+        .run(ask(&t, "a"))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let error = failure(&result);
+    assert_eq!(error.code(), ErrorCode::AgentSetupFailed, "{error}");
+    assert!(error.message().contains("output speed"), "{error}");
+    assert!(model.requests().is_empty(), "the model is not asked");
+}

@@ -49,7 +49,9 @@ impl Refusal {
     }
 }
 
-fn refuse(
+/// A refusal of the re-check: as the model reads it for a call that never started (`content`),
+/// and why it is not run again for one that did (`why`, `code`).
+pub(crate) fn refuse(
     status: ToolCallStatus,
     content: String,
     why: impl Into<String>,

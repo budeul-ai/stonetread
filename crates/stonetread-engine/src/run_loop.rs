@@ -380,11 +380,17 @@ pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Ex
         .iter()
         .filter_map(|stored| stored.message.question_id.clone())
         .collect();
+    // A call without a result is stood in for from its two blocking questions (the lead's U1).
     question_ids.extend(
         calls
             .values()
-            .filter(|call| call.status == ToolCallStatus::Unknown && call.result_seq.is_none())
-            .map(|call| QuestionId::retry_of(&call.tool_call_id)),
+            .filter(|call| call.result_seq.is_none())
+            .flat_map(|call| {
+                [
+                    QuestionId::for_call(&call.tool_call_id),
+                    QuestionId::retry_of(&call.tool_call_id),
+                ]
+            }),
     );
     let questions = if question_ids.is_empty() {
         HashMap::new()

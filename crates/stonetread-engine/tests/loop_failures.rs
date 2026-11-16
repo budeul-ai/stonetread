@@ -179,6 +179,47 @@ async fn a_panicking_tool_is_its_result() {
     assert_eq!(model.remaining(), 0);
 }
 
+crate::both!(deleting_a_thread_with_a_run_in_it_says_the_thread_was_deleted);
+/// D30: a thread deleted while a run is in it. The process that deletes it says, at INFO, that
+/// the run's thread was deleted, and logs no lost lease for the run.
+async fn deleting_a_thread_with_a_run_in_it_says_the_thread_was_deleted(backend: Backend) {
+    let (log, _guard) = capture();
+    let hold = support::Hold::new();
+    let (tool, _) = held("t", &hold);
+    let model = ScriptedProvider::new().then_call("t", json!({}));
+    let parts = one_agent(&model, agent("a").tool(tool).build().unwrap());
+    let Some(h) = Harness::agents_on(backend, 1, parts).await else {
+        return;
+    };
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    hold.entered().await;
+    h.a().engine.delete_thread(&t).await.unwrap();
+    hold.release();
+    let about_the_run = |text: String| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.contains(run.run_id.as_str()))
+            .filter(|line| line.contains("run lease lost") || line.contains("thread was deleted"))
+            .map(str::to_owned)
+            .collect()
+    };
+    wait_until("the run's end is logged", || {
+        let found = !about_the_run(logged(&log)).is_empty();
+        async move { found }
+    })
+    .await;
+    let lines = about_the_run(logged(&log));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for part in [
+        "INFO",
+        "the run's thread was deleted; stopping its body",
+        "thread=t",
+        "attempt=1",
+    ] {
+        assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+    }
+}
+
 /// Dogfooding D15 (7A.124): one WARN line naming the thread, the run, the tool and the call; the
 /// call `failed` with `TOOL_CRASHED`; no retry question; the run goes on.
 #[tokio::test]
@@ -1883,6 +1924,47 @@ async fn a_stuck_gate_at_the_re_check_cannot_hold_a_stop() {
         ToolCallStatus::Cancelled
     );
     assert_eq!(count.get(), 0, "nothing ran");
+    assert_eq!(model.remaining(), 0);
+}
+
+/// Step 0 of the continuation plan (E10): a stop during the re-check of a call whose result is
+/// unknown. The call is told "the result is unknown", and the run ends `cancelled`.
+#[tokio::test]
+async fn a_stop_during_the_re_check_of_an_unknown_call_ends_it_unknown() {
+    let (work, gate_hold) = (support::Hold::new(), support::Hold::new());
+    let (tool, count) = held("work", &work);
+    let model = ScriptedProvider::new().then_call("work", json!({}));
+    let h = Harness::agents(
+        2,
+        Parts::new(&model)
+            .agent(agent("a").tool(tool.idempotent()).build().unwrap())
+            .async_gate(stuck_gate(1, &gate_hold)),
+    )
+    .await;
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    work.entered().await;
+    h.a().kill();
+    work.release();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    // b found the call unknown and re-checks it before it runs it once more; the gate waits.
+    gate_hold.entered().await;
+    h.b().engine.cancel(&run.run_ref()).await.unwrap();
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Cancelled);
+    let call = calls_named(&h, &t, "work").await.remove(0);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(count.get(), 1, "not run again");
+    let told: Vec<String> = payloads(&h.events(&t).await, "TOOL_RESULT")
+        .into_iter()
+        .map(|payload| payload["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "The result of this call is unknown: it was started, but no result came back. It may or may not have taken effect."
+        ]
+    );
     assert_eq!(model.remaining(), 0);
 }
 

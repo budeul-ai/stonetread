@@ -574,6 +574,7 @@ pub(crate) fn client_tool(
 /// `requested_by` is the requester of the run that made the call.
 pub(crate) fn retry(
     call: &CallShown<'_>,
+    said: Option<&str>,
     requested_by: Option<&Author>,
     question_timeout: Option<Duration>,
 ) -> stonetread_core::NewQuestion {
@@ -584,7 +585,7 @@ pub(crate) fn retry(
         gates_call: true,
         tool_call_id: Some(call.id.clone()),
         body: stonetread_core::QuestionBody {
-            message: crate::sentences::retry_question(call.tool),
+            message: crate::sentences::retry_question(call.tool, said),
             tool: Some(call.tool.to_owned()),
             arguments: Some(call.arguments.to_owned()),
             requested_by: requested_by.cloned(),

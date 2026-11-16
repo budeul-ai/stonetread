@@ -1036,7 +1036,7 @@ async fn a_tool_error_unknown_follows_the_unknown_rules() {
     assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
     assert_eq!(
         result_of(&model, 1, &call),
-        "The result of this call is unknown: it was started, but no result came back. It may or may not have taken effect."
+        format!("{UNKNOWN} The tool said: the server timed out")
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_empty(&h.questions(&t).await);
@@ -1092,5 +1092,307 @@ async fn a_tool_error_unknown_follows_the_unknown_rules() {
     assert_eq!((call.status, call.retries), (ToolCallStatus::Succeeded, 1));
     assert_eq!(result_of(&model, 1, &call), "done");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(model.remaining(), 0);
+}
+
+/// D31: what a tool says with `ToolError::unknown` follows the fixed sentence the model reads, is
+/// the call's `error`, and follows the retry question.
+#[tokio::test]
+async fn d31_what_a_tool_says_of_an_unknown_result_reaches_the_model_and_the_person() {
+    let said = " The tool said: the server timed out";
+    let request = |t: &ThreadId| {
+        ask(t, "a")
+            .message(stonetread_core::Message::user("해 줘").author(minsu()))
+            .requested_by(minsu())
+    };
+
+    // Told unknown in the run that made it.
+    let (tool, _) = unsure();
+    let model = ScriptedProvider::new()
+        .then_call("u", json!({}))
+        .then_text("모릅니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent_own("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let run = h.a().engine.run(request(&t)).await.unwrap();
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!(call.error.as_deref(), Some("the server timed out"));
+    assert_eq!(result_of(&model, 1, &call), format!("{UNKNOWN}{said}"));
+
+    // Asked about, then declined: the question and the result both say it.
+    let (tool, _) = unsure();
+    let model = ScriptedProvider::new()
+        .then_call("u", json!({}))
+        .then_text("그만두겠습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent_own("a").tool(tool.approval()).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(request(&t))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    let retry = interrupts(&carrier.wait().await.unwrap());
+    assert_eq!(
+        retry[0].message,
+        format!(
+            "The result of u is unknown: it was started, but no result came back, so it may or may not have taken effect. Run it again?{said}"
+        )
+    );
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!(call.error.as_deref(), Some("the server timed out"));
+    h.a()
+        .engine
+        .answer(&t, vec![Answer::reject(retry[0].id.clone())], &minsu())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Unknown);
+    assert_eq!(
+        result_of(&model, 1, &call),
+        format!("{NOT_RUN_AGAIN}{said}")
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+/// D31, the lead's ruling (a): a retry that succeeds has no error, whether it started again by
+/// itself (idempotent, from `unknown`) or after a person said yes (from `approved`); the reason
+/// the first attempt gave no longer describes the call (store S4).
+#[tokio::test]
+async fn d31_a_retry_that_succeeds_has_no_error() {
+    let request = |t: &ThreadId| {
+        ask(t, "a")
+            .message(stonetread_core::Message::user("해 줘").author(minsu()))
+            .requested_by(minsu())
+    };
+
+    // Idempotent: started again at once.
+    let (tool, _) = unsure();
+    let model = ScriptedProvider::new()
+        .then_call("u", json!({}))
+        .then_text("했습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent_own("a").tool(tool.idempotent()).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let run = h.a().engine.run(request(&t)).await.unwrap();
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!(
+        (call.status, call.retries, call.error),
+        (ToolCallStatus::Succeeded, 1, None)
+    );
+
+    // Approved, then asked whether to run it again, and run again.
+    let (tool, _) = unsure();
+    let model = ScriptedProvider::new()
+        .then_call("u", json!({}))
+        .then_text("했습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent_own("a").tool(tool.approval()).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(request(&t))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    let retry = interrupts(&carrier.wait().await.unwrap());
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!(call.error.as_deref(), Some("the server timed out"));
+    let again = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(retry[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    assert_eq!(again.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = calls_named(&h, &t, "u").await.remove(0);
+    assert_eq!(
+        (call.status, call.retries, call.error.as_deref()),
+        (ToolCallStatus::Succeeded, 1, None)
+    );
+    assert_eq!(
+        result_of(&model, 1, &call),
+        r#"{"approved":true,"result":"done"}"#
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+// ---- step 0 of the continuation plan: arms nothing ran ----
+
+/// D11: an approved retry of a call that already started, refused by the re-check, goes back to
+/// `unknown`, and the model reads why it was not run again.
+#[tokio::test]
+async fn an_approved_retry_refused_by_the_re_check_stays_unknown_and_says_why() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let hold = support::Hold::new();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let now = refuse.clone();
+    let (tool, count) = held("t", &hold);
+    let tool = tool.gate(move |_args, _cx| {
+        if now.load(Ordering::SeqCst) {
+            Gate::deny("no longer")
+        } else {
+            Gate::approval("t?")
+        }
+    });
+    let model = ScriptedProvider::new().script(
+        "a",
+        [Reply::call("t", json!({})), Reply::text("못 했습니다")],
+    );
+    let h = Harness::agents(
+        2,
+        Parts::new(&model).agent(agent_own("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asking = h
+        .a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .message(stonetread_core::Message::user("해 줘").author(minsu()))
+                .requested_by(minsu()),
+        )
+        .await
+        .unwrap();
+    let asks = interrupts(&asking.wait().await.unwrap());
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a().kill();
+    hold.release();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    let retry = interrupts(&carrier.wait().await.unwrap());
+    assert_eq!(retry[0].kind, QuestionKind::Retry);
+    refuse.store(true, Ordering::SeqCst);
+    let again = h
+        .b()
+        .engine
+        .answer(&t, vec![Answer::approve(retry[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    assert_eq!(again.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = call_t(&h, &t).await;
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(count.get(), 1, "not run again");
+    assert_eq!(
+        result_of(&model, 1, &call),
+        "The result of this call is unknown: an earlier attempt was started, but no result came back. It was not run again because a rule refuses it now: no longer."
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+/// E9 as it can happen: two engines find the same unknown idempotent call. The first holds it in
+/// the re-check while its lease lapses; the second takes the run over and runs the call once
+/// more; the first one's start is then fenced out, so the call never runs a third time (the
+/// store answers `Lost` before it would say `RetryUsed`).
+#[tokio::test]
+async fn two_engines_on_one_unknown_idempotent_call_run_it_once_more() {
+    use futures::FutureExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (work, gate_hold) = (support::Hold::new(), support::Hold::new());
+    let (tool, count) = held("t", &work);
+    let gates = Arc::new(AtomicUsize::new(0));
+    let seen = gates.clone();
+    let waiting = gate_hold.clone();
+    // The second gate call (b's re-check) waits for `gate_hold`; the others open at once.
+    let gate: Arc<stonetread_core::AppGateFn> = Arc::new(move |_call, _cx| {
+        let second = seen.fetch_add(1, Ordering::SeqCst) == 1;
+        let waiting = waiting.clone();
+        async move {
+            if second {
+                waiting.wait().await;
+            }
+            Ok(Gate::Open)
+        }
+        .boxed()
+    });
+    let model =
+        ScriptedProvider::new().script("a", [Reply::call("t", json!({})), Reply::text("했습니다")]);
+    let h = Harness::agents(
+        3,
+        Parts::new(&model)
+            .agent(agent_own("a").tool(tool.idempotent()).build().unwrap())
+            .async_gate(gate),
+    )
+    .await;
+    let t = thread("t");
+    let run = h
+        .a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .message(stonetread_core::Message::user("해 줘").author(minsu()))
+                .requested_by(minsu()),
+        )
+        .await
+        .unwrap();
+    work.entered().await;
+    h.a().kill();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    gate_hold.entered().await;
+    // b sits in the re-check while its lease lapses; c takes the run over.
+    h.advance(PAST_THE_LEASE);
+    h.pods[2].tick_sweep().await;
+    work.release();
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    gate_hold.release();
+    h.b().tick_lease().await;
+    let call = call_t(&h, &t).await;
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Succeeded, 1));
+    assert_eq!(count.get(), 2, "the first run, and c's one more");
+    assert_eq!(
+        gates.load(Ordering::SeqCst),
+        3,
+        "a's gate, b's and c's re-checks"
+    );
     assert_eq!(model.remaining(), 0);
 }

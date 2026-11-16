@@ -51,7 +51,7 @@ impl TestControl {
         self.inner.lease.check_cancels().await;
     }
 
-    /// One sweep (startable runs, takeovers, runs owed, expiry, pruning) and one observer
+    /// One sweep (startable runs, takeovers, expiry, pruning) and one observer
     /// round, whose deliveries it waits for.
     pub async fn tick_sweep(&self) {
         if self.inner.queue.is_killed() {
@@ -76,7 +76,9 @@ impl TestControl {
     }
 
     /// The process freezes: no store call of the writer, the lease or the sweep starts until
-    /// [`resume`](Self::resume).
+    /// [`resume`](Self::resume). Starting a run waits too: an `Engine::run` (or `answer`,
+    /// `receive`, ..) made while suspended returns only after `resume`, since its start is such
+    /// a store call.
     pub fn suspend(&self) {
         self.inner.freeze.set(true);
     }

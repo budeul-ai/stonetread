@@ -12,6 +12,7 @@
 
 mod assemble;
 mod body;
+mod carrying;
 mod clock;
 mod compactor;
 mod context;

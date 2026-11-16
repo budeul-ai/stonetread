@@ -709,6 +709,15 @@ pub(crate) async fn assemble(parts: Arc<LoopParts>, owned: OwnedRun) -> Result<L
             .models
             .resolve(agent.model())
             .map_err(|error| Exit::Failed(Error::new(ErrorCode::ModelFailed, error.to_string())))?;
+        // A fixed agent's spec was checked when the engine was built; a resolver's agent is
+        // first seen here (the lead's ruling on the simplification review).
+        model.spec.validate().map_err(|error| {
+            setup_failed(format!(
+                "the model `{}` of agent `{key}`: {}",
+                agent.model(),
+                error.message()
+            ))
+        })?;
         let store = owned.store.clone();
         let (extra, hidden) =
             hooked(&owned.signals, call_sources(&store, &agent, &start)).await??;

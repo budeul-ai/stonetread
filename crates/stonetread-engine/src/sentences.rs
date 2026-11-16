@@ -39,6 +39,16 @@ pub(crate) const APPROVAL_EXPIRED: &str =
 /// The result is unknown (permissions.md "결과를 모를 때").
 pub(crate) const RESULT_UNKNOWN: &str = "The result of this call is unknown: it was started, but no result came back. It may or may not have taken effect.";
 
+/// A fixed sentence about a call whose result is unknown, followed by what the tool said when it
+/// could not tell whether its work happened (`ToolError::unknown`; dogfooding D31). Nothing is
+/// added when it said nothing.
+pub(crate) fn tool_said(sentence: &str, said: Option<&str>) -> String {
+    match said.map(str::trim).filter(|said| !said.is_empty()) {
+        Some(said) => format!("{sentence} The tool said: {said}"),
+        None => sentence.to_owned(),
+    }
+}
+
 /// The result is unknown, and a person chose not to run it again.
 pub(crate) const RESULT_UNKNOWN_NOT_RUN_AGAIN: &str = "The result of this call is unknown: it was started, but no result came back. A person chose not to run it again, so it was not run again.";
 
@@ -72,6 +82,10 @@ pub(crate) fn unknown_not_again(sent: bool, why: &str) -> String {
 pub(crate) const RESULT_UNKNOWN_GRANT_GONE: &str = "The result of this call is unknown: it was started once, but no result came back. It was not started again because the remembered approval that allowed it no longer holds.";
 /// The result is unknown after the one retry.
 pub(crate) const RESULT_UNKNOWN_AFTER_RETRY: &str = "The result of this call is unknown: it was started twice and no result came back either time. It may or may not have taken effect.";
+
+/// The line in the instructions when the request has a message the framework prefixed with its
+/// writer's name in brackets (dogfooding D32).
+pub(crate) const NAME_PREFIX_LINE: &str = "The name in brackets at the start of a message from a person or another agent, such as \"[Alice] \", was added by the system to show who wrote it; do not write such a name at the start of your own replies.";
 
 /// The line at the end of the instructions (runtime.md "묻는 것은 시스템이다").
 pub(crate) const APPROVAL_LINE: &str = "Some of your tools need a person's approval. When you need one of them, call it: the system asks the person and tells you the answer. Do not ask for permission in your reply first, or the person has to answer twice.";
@@ -151,8 +165,6 @@ pub(crate) const NOT_RUN_STOPPED: &str = "Not run: the work was stopped before t
 pub(crate) const NOT_RUN: &str = "Not run: this call did not run.";
 pub(crate) const NOT_RUN_APPROVED: &str =
     "Not run: this call was approved, but it has not been run.";
-pub(crate) const NOT_RUN_EXPIRED: &str =
-    "Not run: the question this call waited on expired before anyone answered.";
 pub(crate) const CLIENT_WAITING: &str = "No result yet: the person's screen has not sent one.";
 pub(crate) const CLIENT_STOPPED: &str = "No result: the work was stopped before the person's screen sent a result, and it is not known whether it ran the call.";
 
@@ -217,10 +229,14 @@ pub(crate) const CONTINUE: &str = "Continue.";
 
 // ---- 6.7 Shown to a person ----
 
-/// The retry question's message (runtime.md "결과를 모르는 도구 호출").
-pub(crate) fn retry_question(tool: &str) -> String {
-    format!(
-        "The result of {tool} is unknown: it was started, but no result came back, so it may or may not have taken effect. Run it again?"
+/// The retry question's message (runtime.md "결과를 모르는 도구 호출"), with what the tool said
+/// when it could not tell (dogfooding D31).
+pub(crate) fn retry_question(tool: &str, said: Option<&str>) -> String {
+    tool_said(
+        &format!(
+            "The result of {tool} is unknown: it was started, but no result came back, so it may or may not have taken effect. Run it again?"
+        ),
+        said,
     )
 }
 

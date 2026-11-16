@@ -58,7 +58,7 @@ pub struct TestStore {
     overlaps: Mutex<Vec<RunRef>>,
     /// Answered questions read back with an answer that is not an answer's stored form.
     corrupt_answers: Mutex<bool>,
-    /// How every `release_run` let go, in order.
+    /// How every `release_run` that has come back let go, in order.
     releases: Mutex<Vec<Release>>,
     /// The error text of every `observer_failed`, in order.
     observer_errors: Mutex<Vec<String>>,
@@ -94,7 +94,7 @@ impl TestStore {
         self.observer_errors.lock().unwrap().clone()
     }
 
-    /// How every `release_run` let go, in order.
+    /// How every `release_run` that has come back let go, in order.
     pub fn releases(&self) -> Vec<Release> {
         self.releases.lock().unwrap().clone()
     }
@@ -358,15 +358,6 @@ impl Store for TestStore {
             ),
         )
     }
-    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
-        Box::pin(self.call(
-            "queue_continuations",
-            vec![],
-            vec![],
-            0,
-            self.inner.queue_continuations(limit),
-        ))
-    }
     fn start_run<'a>(
         &'a self,
         run: &'a RunRef,
@@ -416,14 +407,21 @@ impl Store for TestStore {
         attempt: u32,
         how: Release,
     ) -> StoreFuture<'a, ()> {
-        self.releases.lock().unwrap().push(how);
-        Box::pin(self.call(
-            "release_run",
-            of(run),
-            vec![],
-            0,
-            self.inner.release_run(run, owner, attempt, how),
-        ))
+        // Recorded once the call has come back, so a wait on `releases()` ends only after the
+        // store applied (or refused) it (the takeover probe).
+        Box::pin(async move {
+            let result = self
+                .call(
+                    "release_run",
+                    of(run),
+                    vec![],
+                    0,
+                    self.inner.release_run(run, owner, attempt, how),
+                )
+                .await;
+            self.releases.lock().unwrap().push(how);
+            result
+        })
     }
     fn prepare_run<'a>(
         &'a self,

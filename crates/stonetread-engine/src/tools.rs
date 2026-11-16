@@ -10,25 +10,24 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
 use stonetread_core::{
-    AllowedBy, Answer, AnswerKind, Ask, Author, Error, Gate, GateError, GrantId, GrantLookup,
-    Message, MessageId, PostQuestion, Question, QuestionId, QuestionKind, QuestionQuery,
-    QuestionRecord, QuestionStatus, RunEvent, RunId, RunRecord, RunsOn, ToolCall, ToolCallId,
-    ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate,
-    ToolContext, ToolContextParts, ToolHost, ToolsetCall, ToolsetCallError, split_toolset_tool,
+    AllowedBy, Ask, Author, Gate, GateError, GrantId, GrantLookup, Message, MessageId,
+    PostQuestion, Question, QuestionId, QuestionKind, QuestionQuery, QuestionStatus, RunEvent,
+    RunId, RunRecord, RunsOn, ToolCall, ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStart,
+    ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolContext, ToolContextParts, ToolHost,
+    ToolsetCall, ToolsetCallError, split_toolset_tool,
 };
 
 use crate::assemble::CallKind;
 use crate::body::Ownership;
+use crate::carrying::{self, Approval, Next, Waiting};
 use crate::gates::{Decision, combine};
 use crate::limits;
 use crate::questions::{self, CallShown};
-use crate::recheck::{self, Recheck};
+use crate::recheck;
 use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
-    APPROVAL_EXPIRED, CLIENT_DID_NOT_ANSWER, INPUT_EXPIRED, NOBODY_ANSWERED,
     PERMISSION_NOT_CHECKED, RESULT_UNKNOWN, RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_GRANT_GONE,
-    RESULT_UNKNOWN_NOBODY_ANSWERED, RESULT_UNKNOWN_NOT_RUN_AGAIN, TOOL_CRASHED, asked,
-    declined_to_answer, gate_refused, invalid_arguments, no_such_tool, person_rejected, tool_error,
+    TOOL_CRASHED, asked, gate_refused, invalid_arguments, no_such_tool, tool_error, tool_said,
     tool_stopped, toolset_error,
 };
 use crate::skills::SkillShelf;
@@ -104,6 +103,9 @@ pub(crate) struct Exec {
     pub(crate) toolset: Option<String>,
     /// For a grant start: the question to ask when the grant is gone (`input`, the ask).
     pub(crate) ask: Option<(bool, Ask)>,
+    /// What the tool said when it could not tell whether an earlier start took effect: it
+    /// follows every sentence written about the call while its result stays unknown (D31).
+    pub(crate) said: Option<String>,
 }
 
 impl Exec {
@@ -148,6 +150,7 @@ impl Exec {
             owner,
             toolset,
             ask: None,
+            said: None,
         }
     }
 
@@ -167,6 +170,7 @@ impl Exec {
         exec.allowed_by = call.allowed_by.unwrap_or(AllowedBy::Gate);
         exec.grant_id = call.grant_id;
         exec.retries = call.retries;
+        exec.said = carrying::said(call).map(str::to_owned);
         // The account the call was made on, which the re-check compares with today's (Q3).
         if call.runs_on == RunsOn::Toolset {
             exec.account.clone_from(&call.account);
@@ -330,6 +334,30 @@ impl Batch {
         self.events.push(event);
     }
 
+    /// A call that fails before it starts: `pending` to `failed`; the model reads `content`.
+    fn fail(&mut self, live: &Live, call: &ToolCallId, content: String) {
+        self.result(
+            live,
+            call,
+            (ToolCallStatus::Pending, ToolCallStatus::Failed),
+            content.clone(),
+            Some(content),
+            None,
+        );
+    }
+
+    /// A call whose result is unknown and stays so; the model reads `content`.
+    fn unknown(&mut self, live: &Live, call: &ToolCallId, content: String, error: Option<String>) {
+        self.result(
+            live,
+            call,
+            (ToolCallStatus::Unknown, ToolCallStatus::Unknown),
+            content,
+            error,
+            None,
+        );
+    }
+
     fn change(&mut self, change: ToolCallUpdate) {
         self.updates.push(change);
     }
@@ -368,7 +396,7 @@ fn outcome(live: &Live) -> StepOutcome {
 // The brief's steps 1 to 8, in order, in one place.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<StepOutcome, Exit> {
-    use ToolCallStatus::{Denied, Failed, Pending};
+    use ToolCallStatus::{Denied, Pending};
     let requested_by = live.owned.record.requested_by.clone();
     let timeout = live.question_timeout();
     let mut batch = Batch::default();
@@ -380,14 +408,7 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
         // Arguments the store could not hold were stored as `{}`: the call fails (7A.83).
         if let Some(why) = call.too_big {
             let content = invalid_arguments(why);
-            batch.result(
-                live,
-                &call.key,
-                (Pending, Failed),
-                content.clone(),
-                Some(content),
-                None,
-            );
+            batch.fail(live, &call.key, content);
             continue;
         }
         // Step 1: the arguments (no gate for invalid JSON, 7A.24), then the name (7A.25).
@@ -395,42 +416,21 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
             Ok(args) => args,
             Err(error) => {
                 let content = invalid_arguments(&error);
-                batch.result(
-                    live,
-                    &call.key,
-                    (Pending, Failed),
-                    content.clone(),
-                    Some(content),
-                    None,
-                );
+                batch.fail(live, &call.key, content);
                 continue;
             }
         };
         let kind = live.table.kind(&call.name);
         if matches!(kind, CallKind::Missing) {
             let content = no_such_tool(&call.name);
-            batch.result(
-                live,
-                &call.key,
-                (Pending, Failed),
-                content.clone(),
-                Some(content),
-                None,
-            );
+            batch.fail(live, &call.key, content);
             continue;
         }
         let wait = match &kind {
             CallKind::AskUser { wait } => {
                 if !args["question"].is_string() {
                     let content = tool_error("ask_user needs a `question`");
-                    batch.result(
-                        live,
-                        &call.key,
-                        (Pending, Failed),
-                        content.clone(),
-                        Some(content),
-                        None,
-                    );
+                    batch.fail(live, &call.key, content);
                     continue;
                 }
                 // A call without `wait` waits (7A.26).
@@ -591,12 +591,18 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
                     live.finish_questions.push(question);
                 }
             }
+            // Only a retry the engine did not count reaches this: its own reads never start a
+            // call that was retried once, and a second engine that raced it is fenced out
+            // before the store would say so. The contract allows the answer (S4), so it is
+            // handled.
             ToolCallStarted::RetryUsed if exec.retry => {
-                retry_not_started(live, &mut batch, &exec, RESULT_UNKNOWN_AFTER_RETRY);
+                let content = tool_said(RESULT_UNKNOWN_AFTER_RETRY, exec.said.as_deref());
+                batch.unknown(live, &exec.key, content, None);
             }
             ToolCallStarted::GrantGone if exec.retry => {
                 // Started once, not again: the remembered approval is gone (review L6, 7A.97).
-                retry_not_started(live, &mut batch, &exec, RESULT_UNKNOWN_GRANT_GONE);
+                let content = tool_said(RESULT_UNKNOWN_GRANT_GONE, exec.said.as_deref());
+                batch.unknown(live, &exec.key, content, None);
             }
             ToolCallStarted::WrongStatus(ToolCallStatus::Unknown) if exec.retry => {
                 // A read-back cannot tell `RetryUsed` from `GrantGone`: the row can (7A.97).
@@ -604,11 +610,17 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
                     ToolCallQuery::new(&live.owned.record.thread_id).ids(vec![exec.key.clone()]);
                 let row = read(|| live.store().tool_calls(&query)).await?;
                 let content = match row.first() {
+                    // As `RetryUsed` above: only a retry the engine did not count.
                     Some(call) if call.retries >= 1 => RESULT_UNKNOWN_AFTER_RETRY,
                     _ if exec.allowed_by == AllowedBy::Grant => RESULT_UNKNOWN_GRANT_GONE,
                     _ => RESULT_UNKNOWN,
                 };
-                retry_not_started(live, &mut batch, &exec, content);
+                batch.unknown(
+                    live,
+                    &exec.key,
+                    tool_said(content, exec.said.as_deref()),
+                    None,
+                );
             }
             // Someone else moved the call: a stop, another run.
             _ => {}
@@ -616,18 +628,6 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
     }
     batch.write(live).await?;
     Ok(run)
-}
-
-/// A retry that did not start: the call stays `unknown`, with this result.
-fn retry_not_started(live: &Live, batch: &mut Batch, exec: &Exec, content: &str) {
-    batch.result(
-        live,
-        &exec.key,
-        (ToolCallStatus::Unknown, ToolCallStatus::Unknown),
-        content.to_owned(),
-        None,
-        None,
-    );
 }
 
 /// Runs started calls side by side until each has a result, applying the unknown rules to
@@ -727,7 +727,8 @@ enum Ran {
     },
     /// The tool said it stopped, with what it said (review L16, 7A.107).
     Stopped(String),
-    Unknown,
+    /// Its result is unknown, with what the tool said when it could not tell (D31).
+    Unknown(Option<String>),
 }
 
 fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
@@ -761,7 +762,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                     // and the unknown rules at once, as for a toolset's (7A.126).
                     Err(error) if error.is_unknown() => {
                         tracing::warn!(message = %error.message(), "a tool's result is unknown");
-                        Ran::Unknown
+                        Ran::Unknown(Some(error.message().to_owned()))
                     }
                     Err(error) => Ran::Content {
                         succeeded: false,
@@ -784,7 +785,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                     },
                     Err(ToolsetCallError::Unknown(message)) => {
                         tracing::warn!(%message, "a toolset call has no answer; its result is unknown");
-                        Ran::Unknown
+                        Ran::Unknown(None)
                     }
                     Err(error) => Ran::Content {
                         succeeded: false,
@@ -956,24 +957,21 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
                 }
                 batch.write(live).await
             }
-            Ran::Unknown => {
+            Ran::Unknown(said) => {
                 let mut batch = Batch::default();
-                batch.change(update(
-                    &exec.key,
-                    ToolCallStatus::Running,
-                    ToolCallStatus::Unknown,
-                ));
+                // What the tool said is the call's `error` (D31).
+                batch.change(ToolCallUpdate {
+                    error: said.clone(),
+                    ..update(&exec.key, ToolCallStatus::Running, ToolCallStatus::Unknown)
+                });
                 match batch.write(live).await {
                     Ok(()) if !signals.is_cancelled() => {
                         let this_run = live.owned.record.clone();
-                        match unknown_rules(
-                            live,
-                            exec,
-                            (Some(exec.allowed_by), exec.retries),
-                            Some(&this_run),
-                        )
-                        .await
-                        {
+                        let exec = Exec {
+                            said,
+                            ..exec.clone()
+                        };
+                        match unknown_rules(live, &exec, Some(&this_run)).await {
                             Ok(next) => {
                                 again.extend(next);
                                 Ok(())
@@ -1010,134 +1008,71 @@ impl Drop for Tasks {
     }
 }
 
-/// The unknown rules for a call that is `unknown` and has no result (brief 2.6). `Some`: the
-/// call was started again and is to run.
+/// The unknown rules for a call that is `unknown` and has no result (brief 2.6), decided by
+/// `carrying`'s functions. `made`: the run that made the call. What the tool said follows each
+/// sentence written here (D31). `Some`: the call was started again and is to run.
 async fn unknown_rules(
     live: &mut Live,
     exec: &Exec,
-    (allowed_by, retries): (Option<AllowedBy>, u8),
     made: Option<&RunRecord>,
 ) -> Result<Option<Exec>, Exit> {
-    let unknown = (ToolCallStatus::Unknown, ToolCallStatus::Unknown);
+    let said = exec.said.as_deref();
     let mut batch = Batch::default();
     // A stop is final for the calls it left behind: never run again, never asked about (review
     // L3, question 1; 7A.92).
     let stopped = made.is_some_and(|run| {
         run.status == stonetread_core::RunStatus::Cancelled || run.cancel_requested_at.is_some()
     });
-    let told = if stopped {
-        Some(RESULT_UNKNOWN)
-    } else if retries >= 1 {
-        Some(RESULT_UNKNOWN_AFTER_RETRY)
-    } else {
-        None
-    };
-    if let Some(content) = told {
-        batch.result(live, &exec.key, unknown, content.to_owned(), None, None);
+    let idempotent = exec.kind.is_idempotent();
+    if let Some(content) =
+        carrying::unknown_is_final(stopped, exec.retries, idempotent, exec.allowed_by)
+    {
+        batch.unknown(live, &exec.key, tool_said(content, said), None);
         batch.write(live).await?;
         return Ok(None);
     }
-    let asked = matches!(allowed_by, Some(AllowedBy::Approval | AllowedBy::Grant));
-    if !exec.kind.is_idempotent() && !asked {
-        // A call a gate opened, not idempotent: never run again.
-        batch.result(
-            live,
-            &exec.key,
-            unknown,
-            RESULT_UNKNOWN.to_owned(),
-            None,
-            None,
-        );
-        batch.write(live).await?;
-        return Ok(None);
-    }
-    let allowed_by = allowed_by.unwrap_or(AllowedBy::Gate);
     // The four re-checks first, wherever the retry happens (review L1, 7A.90), and before a
-    // retry question is asked: a call that could not be run again is not asked about
-    // (dogfooding D7, 7A.120).
+    // retry question is asked (dogfooding D7, 7A.120).
     let made_by = made.and_then(|run| run.agent_snapshot.as_ref());
     let checked = match recheck::recheck(live, exec, made_by).await {
         Ok(checked) => checked,
         Err(Exit::Cancelled) => {
             // A stop during the re-check is final for the call (7A.92, 7A.115).
-            batch.result(
-                live,
-                &exec.key,
-                unknown,
-                RESULT_UNKNOWN.to_owned(),
-                None,
-                None,
-            );
+            batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
             batch.write(live).await?;
             return Err(Exit::Cancelled);
         }
         Err(exit) => return Err(exit),
     };
-    match checked {
-        Recheck::Refuse(refusal) => {
-            // It started once: it stays `unknown`, and the model reads why it is not run again
-            // (7A.120); `retries` stays 0, since nothing started again.
-            let (content, error) = refusal.of_started(exec.runs_on == RunsOn::Toolset);
-            batch.result(live, &exec.key, unknown, content, error, None);
+    let sent = exec.runs_on == RunsOn::Toolset;
+    match carrying::retry_after(checked, idempotent, exec.allowed_by, sent) {
+        carrying::Retry::Told(content, error) => {
+            // `retries` stays 0: nothing started again.
+            batch.unknown(live, &exec.key, tool_said(&content, said), error);
             batch.write(live).await?;
-            return Ok(None);
+            Ok(None)
         }
-        // No person ever approved a call a gate opened: it is not run again.
-        Recheck::Asks if allowed_by == AllowedBy::Gate => {
-            batch.result(
-                live,
-                &exec.key,
-                unknown,
-                RESULT_UNKNOWN.to_owned(),
-                None,
-                None,
+        carrying::Retry::Ask => {
+            // Approved or allowed by a grant, and it may be run again: a person is asked (2.8).
+            let question = questions::retry(
+                &exec.shown(),
+                said,
+                exec.requested_by.as_ref(),
+                live.question_timeout(),
             );
-            batch.write(live).await?;
-            return Ok(None);
+            live.finish_questions.push(question);
+            Ok(None)
         }
-        Recheck::Asks | Recheck::Pass => {}
+        carrying::Retry::Again => {
+            let again = Exec {
+                retry: true,
+                retries: 1,
+                ..exec.clone()
+            };
+            let mut started = start_all(live, vec![again]).await?;
+            Ok(started.pop())
+        }
     }
-    if !exec.kind.is_idempotent() {
-        // Approved or allowed by a grant, and it may be run again: a person is asked (2.8).
-        let question = questions::retry(
-            &exec.shown(),
-            exec.requested_by.as_ref(),
-            live.question_timeout(),
-        );
-        live.finish_questions.push(question);
-        return Ok(None);
-    }
-    let again = Exec {
-        allowed_by,
-        retry: true,
-        retries: 1,
-        ..exec.clone()
-    };
-    let mut started = start_all(live, vec![again]).await?;
-    Ok(started.pop())
-}
-
-/// The answer as it was given (core row 3); one that does not read back fails the run (7A.66).
-pub(crate) fn stored_answer(question: &QuestionRecord) -> Result<Answer, Exit> {
-    let stored = question.answer.clone().unwrap_or(Value::Null);
-    Answer::from_stored(question.question_id.clone(), stored).map_err(|error| {
-        Exit::Failed(Error::internal(format!(
-            "the stored answer of question `{}` does not read back: {error}",
-            question.question_id
-        )))
-    })
-}
-
-/// The latest blocking question of the call in this status.
-fn latest(questions: &[QuestionRecord], status: QuestionStatus) -> Option<&QuestionRecord> {
-    questions
-        .iter()
-        .filter(|question| question.blocking && question.status == status)
-        .max_by_key(|question| (question.created_at, question.kind == QuestionKind::Retry))
-}
-
-pub(crate) fn is_waiting_ask_user(question: &QuestionRecord) -> bool {
-    question.kind == QuestionKind::Input && !question.gates_call
 }
 
 /// The requester of the run that made a call, read once per run.
@@ -1162,22 +1097,16 @@ async fn asking_run<'a>(
 // The brief's table of statuses, one arm each.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
-    use ToolCallStatus::{Approved, Expired, Pending, Rejected, Running, Succeeded, Unknown};
-    let thread = live.owned.record.thread_id.clone();
-    let query = ToolCallQuery::new(&thread)
-        .agent(live.key().clone())
-        .statuses([Pending, Running, Approved, Rejected, Expired, Unknown])
-        .without_result();
-    let mut calls = read(|| live.store().tool_calls(&query)).await?;
-    calls.sort_by_key(|call| (call.message_seq, call.ordinal));
     let takeover = matches!(live.owned.ownership, Ownership::TakenOver(_));
-    let this_run = live.owned.record.run_id.clone();
-    // A running call at a takeover was started by this run: one run of a thread runs at a time.
-    calls.retain(|call| match call.status {
-        Pending => takeover && call.run_id == this_run,
-        Running => takeover,
-        _ => true,
-    });
+    let calls = read(|| {
+        crate::carrying::waiting_for(
+            live.store().inner(),
+            &live.owned.record,
+            live.key(),
+            takeover,
+        )
+    })
+    .await?;
     if calls.is_empty() {
         return Ok(CarriedOn {
             outcome: StepOutcome::Next,
@@ -1190,121 +1119,58 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
     let mut unknown = Vec::new();
     let mut pending = Vec::new();
     let mut any = false;
-    for call in calls {
-        let query = QuestionQuery::new(&thread).tool_call(call.tool_call_id.clone());
-        let questions = read(|| live.store().questions(&query)).await?;
-        let id = &call.tool_call_id;
-        match call.status {
-            Pending => {
+    for waiting in calls {
+        let id = waiting.call.tool_call_id.clone();
+        match crate::carrying::next(&waiting, &live.owned.record).map_err(Exit::Failed)? {
+            Next::Leave => continue,
+            Next::Close {
+                from,
+                to,
+                content,
+                error,
+            } => {
+                batch.result(live, &id, (from, to), content, error, None);
+            }
+            Next::Gate => {
+                let call = &waiting.call;
                 pending.push(StoredCall {
-                    key: call.tool_call_id.clone(),
+                    key: id,
                     name: call.name.clone(),
                     arguments: call.arguments.clone(),
                     runs_on: call.runs_on,
                     toolset: None,
                     too_big: None,
                 });
-                any = true;
             }
-            Running => {
-                batch.change(update(id, Running, Unknown));
-                unknown.push((call, questions));
-                any = true;
-            }
-            Approved => {
-                let Some(question) = latest(&questions, QuestionStatus::Answered) else {
-                    continue;
-                };
-                let answer = stored_answer(question)?;
-                if is_waiting_ask_user(question) {
-                    // 7A.28: the answer is the result; nothing runs.
-                    let content = match answer.kind {
-                        AnswerKind::Reply(Value::String(text)) => text,
-                        AnswerKind::Reply(value) => value.to_string(),
-                        _ => String::new(),
-                    };
-                    batch.result(live, id, (Approved, Succeeded), content, None, None);
-                    any = true;
-                } else if live.owned.record.continues.as_ref() == Some(&question.run_id) {
-                    // 7A.62: only the carrier runs an approved call.
-                    approved.push((call.clone(), question.clone(), answer));
-                    any = true;
+            Next::Start(approval) => approved.push((waiting, approval)),
+            Next::Unknown { was_running } => {
+                if was_running {
+                    batch.change(update(
+                        &id,
+                        ToolCallStatus::Running,
+                        ToolCallStatus::Unknown,
+                    ));
                 }
+                unknown.push(waiting);
             }
-            Rejected => {
-                let Some(question) = latest(&questions, QuestionStatus::Answered) else {
-                    continue;
-                };
-                let reason = match stored_answer(question)?.kind {
-                    AnswerKind::Reject { reason } => reason,
-                    _ => String::new(),
-                };
-                let content = if is_waiting_ask_user(question) {
-                    declined_to_answer(&reason)
-                } else {
-                    person_rejected(&reason)
-                };
-                batch.result(live, id, (Rejected, Rejected), content, None, None);
-                any = true;
-            }
-            Expired => {
-                let content = match latest(&questions, QuestionStatus::Expired) {
-                    Some(question) => match question.kind {
-                        QuestionKind::Approval => APPROVAL_EXPIRED,
-                        QuestionKind::Input if question.gates_call => INPUT_EXPIRED,
-                        QuestionKind::Input => NOBODY_ANSWERED,
-                        QuestionKind::Retry => RESULT_UNKNOWN_NOBODY_ANSWERED,
-                        QuestionKind::ClientTool => CLIENT_DID_NOT_ANSWER,
-                    },
-                    None if call.runs_on == RunsOn::Client => CLIENT_DID_NOT_ANSWER,
-                    None => APPROVAL_EXPIRED,
-                };
-                batch.result(live, id, (Expired, Expired), content.to_owned(), None, None);
-                any = true;
-            }
-            Unknown => {
-                let retry = QuestionId::retry_of(id);
-                match questions
-                    .iter()
-                    .find(|question| question.question_id == retry)
-                {
-                    Some(question) if question.status == QuestionStatus::Answered => {
-                        if !stored_answer(question)?.approves() {
-                            batch.result(
-                                live,
-                                id,
-                                (Unknown, Unknown),
-                                RESULT_UNKNOWN_NOT_RUN_AGAIN.to_owned(),
-                                None,
-                                None,
-                            );
-                            any = true;
-                        }
-                    }
-                    // A retry question that is open, stopped or expired: the call has moved on.
-                    Some(_) => {}
-                    None => {
-                        unknown.push((call, questions));
-                        any = true;
-                    }
-                }
-            }
-            _ => {}
         }
+        any = true;
     }
     batch.write(live).await?;
     carry_approved(live, &mut runs, approved).await?;
     // The unknown rules, for this run's calls cut off by the takeover and for any found later.
     let mut again = Vec::new();
-    for (call, questions) in unknown {
+    for waiting in unknown {
+        let call = &waiting.call;
         let made = asking_run(live, &mut runs, &call.run_id).await?.cloned();
         let requested_by = made.as_ref().and_then(crate::plans::requester);
-        let mut exec = Exec::of_record(live, &call, requested_by);
-        exec.approved_by = latest(&questions, QuestionStatus::Answered)
-            .and_then(|question| question.answered_by.clone());
-        if let Some(next) =
-            unknown_rules(live, &exec, (call.allowed_by, call.retries), made.as_ref()).await?
-        {
+        let mut exec = Exec::of_record(live, call, requested_by);
+        exec.approved_by = waiting.answered_by();
+        if call.status == ToolCallStatus::Running {
+            // A call found `running` at a takeover said nothing.
+            exec.said = None;
+        }
+        if let Some(next) = unknown_rules(live, &exec, made.as_ref()).await? {
             again.push(next);
         }
     }
@@ -1322,14 +1188,14 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
 async fn carry_approved(
     live: &mut Live,
     runs: &mut HashMap<RunId, Option<RunRecord>>,
-    approved: Vec<(ToolCallRecord, QuestionRecord, Answer)>,
+    approved: Vec<(Waiting, Approval)>,
 ) -> Result<(), Exit> {
     if approved.is_empty() {
         return Ok(());
     }
     let mut refusals = Batch::default();
     let mut to_start = Vec::new();
-    for (call, question, answer) in approved {
+    for (Waiting { call, .. }, approval) in approved {
         let asking = asking_run(live, runs, &call.run_id).await?.cloned();
         let mut exec = Exec::of_record(
             live,
@@ -1337,39 +1203,22 @@ async fn carry_approved(
             asking.as_ref().and_then(crate::plans::requester),
         );
         exec.allowed_by = AllowedBy::Approval;
-        exec.approved_by.clone_from(&question.answered_by);
-        exec.retry = question.kind == QuestionKind::Retry;
+        exec.approved_by = approval.by;
+        exec.retry = approval.retry;
         if exec.retry {
             exec.retries = 1;
         }
-        if question.kind == QuestionKind::Input
-            && let AnswerKind::Reply(value) = answer.kind
-        {
-            exec.input = Some(value);
-        }
+        exec.input = approval.input;
         let snapshot = asking.as_ref().and_then(|run| run.agent_snapshot.as_ref());
-        match recheck::recheck(live, &exec, snapshot).await? {
-            // A person approved it: a gate that asks now raises no second question.
-            Recheck::Pass | Recheck::Asks => to_start.push(exec),
-            // An approved retry of a call that already started goes back to `unknown`
-            // (dogfooding D7, 7A.120).
-            Recheck::Refuse(refusal) if call.started_at.is_some() => {
-                let (content, error) = refusal.of_started(exec.runs_on == RunsOn::Toolset);
-                refusals.result(
-                    live,
-                    &call.tool_call_id,
-                    (ToolCallStatus::Approved, ToolCallStatus::Unknown),
-                    content,
-                    error,
-                    None,
-                );
-            }
-            Recheck::Refuse(refusal) => refusals.result(
+        let found = recheck::recheck(live, &exec, snapshot).await?;
+        match carrying::approved_refused(found, &call) {
+            None => to_start.push(exec),
+            Some((status, content, error)) => refusals.result(
                 live,
                 &call.tool_call_id,
-                (ToolCallStatus::Approved, refusal.status),
-                refusal.content,
-                Some(refusal.error),
+                (ToolCallStatus::Approved, status),
+                content,
+                error,
                 None,
             ),
         }

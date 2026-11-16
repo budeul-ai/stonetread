@@ -239,6 +239,7 @@ impl Harness {
     }
 
     async fn start(setup: Setup, clock: ClockOffset, database: Option<TestDatabase>) -> Self {
+        install_capture();
         let base: Arc<dyn Store> = match &database {
             Some(database) => Arc::new(database.store()),
             None => Arc::new(MemoryStore::with_clock(clock.clone())),
@@ -450,6 +451,17 @@ where
 /// whenever another test of the same process (plain `cargo test`) has met the same log
 /// statement first, since tracing caches whether a statement is wanted.
 pub fn capture() -> (Arc<std::sync::Mutex<Vec<u8>>>, Captured) {
+    install_capture();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    SINK.with(|sink| *sink.borrow_mut() = Some(log.clone()));
+    (log, Captured)
+}
+
+/// Installs the one subscriber, once per process. `Harness::start` calls it too, before any
+/// engine logs: a log statement first met while the subscriber is being installed is cached as
+/// unwanted for the whole process, and a later capture would miss its lines (the takeover
+/// probe's finding 4).
+pub fn install_capture() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
@@ -460,9 +472,6 @@ pub fn capture() -> (Arc<std::sync::Mutex<Vec<u8>>>, Captured) {
         // installed then, and the capture sees nothing.
         let _ = tracing::subscriber::set_global_default(subscriber);
     });
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    SINK.with(|sink| *sink.borrow_mut() = Some(log.clone()));
-    (log, Captured)
 }
 
 thread_local! {

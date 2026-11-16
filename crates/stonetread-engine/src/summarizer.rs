@@ -119,19 +119,23 @@ async fn what_it_was(live: &Live) -> Result<(Vec<StoredMessage>, String), Exit> 
         first_created = first_created.min(earlier.created_at);
         next = earlier.continues;
     }
-    let query = RunQuery::new(thread).agent(live.key().clone()).statuses([
-        RunStatus::Succeeded,
-        RunStatus::Failed,
-        RunStatus::Cancelled,
-        RunStatus::Interrupted,
-    ]);
+    // The highest boundary of the agent's finished runs made before the chain: one row
+    // (every run of the chain was made at or after `first_created`, so none of it is read).
+    let query = RunQuery::new(thread)
+        .agent(live.key().clone())
+        .statuses([
+            RunStatus::Succeeded,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+            RunStatus::Interrupted,
+        ])
+        .created_before(first_created)
+        .highest_input_first()
+        .limit(1);
     let prev = read(|| live.store().runs(&query))
         .await?
-        .iter()
-        .filter(|run| !chain.contains(&run.run_id) && run.created_at < first_created)
-        .map(|run| run.input_through_seq)
-        .max()
-        .unwrap_or(0);
+        .first()
+        .map_or(0, |run| run.input_through_seq);
     let query = MessageQuery::new(thread)
         .after_seq(prev)
         .through_seq(live.boundary)

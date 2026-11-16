@@ -638,6 +638,141 @@ async fn a_retry_whose_grant_is_gone_is_told_it_ran_once() {
     assert_eq!(model.remaining(), 0);
 }
 
+/// D31, the lead's ruling (b): a tool allowed by a grant says it cannot tell whether its work
+/// happened; the grant is revoked before it says so. Its retry, which the store refuses because
+/// the grant is gone, ends with what the tool said, as every other unknown sentence does; also
+/// when the reply of that start is lost and the row is read back.
+#[tokio::test]
+async fn a_retry_whose_grant_is_gone_ends_with_what_the_tool_said() {
+    grant_gone_after_the_tool_said(false).await;
+    grant_gone_after_the_tool_said(true).await;
+}
+
+async fn grant_gone_after_the_tool_said(lost_reply: bool) {
+    let hold = Hold::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (waits, seen) = (hold.clone(), calls.clone());
+    let tool = Tool::function("t", "The t tool.", schema(&[]), move |_cx, _args| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let hold = waits.clone();
+        async move {
+            hold.wait().await;
+            Err::<String, _>(ToolError::unknown("the server timed out"))
+        }
+    })
+    .gate(|_args, _cx| Gate::approval("t?").remember("t:key"))
+    .idempotent();
+    let model = ScriptedProvider::new()
+        .then_call("t", json!({}))
+        .then_text("한 번 했습니다");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let grant = h
+        .a()
+        .engine
+        .grant(
+            NewGrant::new("a", "t:key")
+                .requested_by(kim())
+                .every_thread()
+                .granted_by(kim()),
+        )
+        .await
+        .unwrap();
+    let run = h.a().engine.run(ask_kim(&t, "a")).await.unwrap();
+    hold.entered().await;
+    h.a().engine.revoke_grant(grant.id, &kim()).await.unwrap();
+    if lost_reply {
+        h.a()
+            .store
+            .fault_next("start_tool_calls", Fault::AfterCommit);
+    }
+    hold.release();
+    run.wait().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let call = calls_named(&h, &t, "t").await.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Unknown);
+    assert_eq!(
+        told(&model, &call),
+        format!("{GRANT_GONE} The tool said: the server timed out")
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+/// Step 0 of the continuation plan (E9's read-back arm): the same retry, whose grant is gone,
+/// with the reply of its start lost: the call's row tells the read-back what the store said.
+#[tokio::test]
+async fn a_lost_reply_on_a_retry_whose_grant_is_gone_reads_the_row() {
+    let hold = Hold::new();
+    let (tool, count) = held("t", &hold);
+    let tool = tool
+        .gate(|_args, _cx| Gate::approval("t?").remember("t:key"))
+        .idempotent();
+    let model = ScriptedProvider::new()
+        .then_call("t", json!({}))
+        .then_text("한 번 했습니다");
+    let h = Harness::agents(
+        2,
+        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let grant = h
+        .a()
+        .engine
+        .grant(
+            NewGrant::new("a", "t:key")
+                .requested_by(kim())
+                .every_thread()
+                .granted_by(kim()),
+        )
+        .await
+        .unwrap();
+    let run = h.a().engine.run(ask_kim(&t, "a")).await.unwrap();
+    hold.entered().await;
+    h.a().kill();
+    hold.release();
+    h.b().engine.revoke_grant(grant.id, &kim()).await.unwrap();
+    h.b()
+        .store
+        .fault_next("start_tool_calls", Fault::AfterCommit);
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    run.wait().await.unwrap();
+    assert_eq!(count.get(), 1);
+    let call = calls_named(&h, &t, "t").await.remove(0);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(told(&model, &call), GRANT_GONE);
+    assert_eq!(model.remaining(), 0);
+}
+
+/// Step 0 of the continuation plan (the early return of `carry_on`): a run whose answer is
+/// stored last, whose owner dies before its finish and whose stop is asked meanwhile: the taker
+/// finds nothing waiting and ends it as the stored answer says, without asking the model again.
+#[tokio::test]
+async fn a_taken_over_stopped_run_with_nothing_waiting_ends_on_its_stored_answer() {
+    let model = ScriptedProvider::new().then_text("끝났습니다");
+    let h = Harness::agents(2, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    let finishing = h.a().store.hold_next("finish_run");
+    let run = h.a().engine.run(ask_kim(&t, "a")).await.unwrap();
+    finishing.entered().await;
+    h.a().kill();
+    h.b().engine.cancel(&run.run_ref()).await.unwrap();
+    finishing.release();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    let result = run.wait().await.unwrap();
+    let record = h.run(&run.run_ref()).await;
+    assert_eq!(record.attempt, 2, "taken over");
+    assert_eq!(result.outcome, Outcome::Succeeded, "{result:?}");
+    assert_eq!(model.requests().len(), 1, "the model is not asked again");
+    assert_eq!(model.remaining(), 0);
+}
+
 // ---- L7 ----
 
 #[tokio::test]

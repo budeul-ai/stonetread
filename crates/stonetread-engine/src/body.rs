@@ -5,8 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "testing")]
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
@@ -15,9 +13,6 @@ use stonetread_core::{
     RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage, ThreadId, ThreadRecord,
     ToolCallId, ToolCallQuery, ToolCallRecord,
 };
-// What only the lifecycle tests' scripted body reads.
-#[cfg(feature = "testing")]
-use stonetread_core::{GrantQuery, StoredConversation, StoredEvent};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -76,10 +71,9 @@ impl StoreReads {
         Self { store }
     }
 
-    #[cfg(feature = "testing")]
-    /// The store's clock.
-    pub fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
-        self.store.now()
+    /// The store itself, for the engine's own reads.
+    pub(crate) fn inner(&self) -> &dyn Store {
+        &*self.store
     }
 
     /// A thread's row.
@@ -118,18 +112,6 @@ impl StoreReads {
         self.store.questions(query)
     }
 
-    #[cfg(feature = "testing")]
-    /// Events with `after_seq < seq <= through_seq` (or to the end), in order, at most `limit`.
-    pub fn events<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        after_seq: u64,
-        through_seq: Option<u64>,
-        limit: u32,
-    ) -> StoreFuture<'a, Vec<StoredEvent>> {
-        self.store.events(thread_id, after_seq, through_seq, limit)
-    }
-
     /// The latest compaction summary of the agent in the thread.
     pub fn latest_compaction<'a>(
         &'a self,
@@ -155,21 +137,6 @@ impl StoreReads {
     /// The live remembered approval that matches, if any.
     pub fn find_grant<'a>(&'a self, lookup: &'a GrantLookup) -> StoreFuture<'a, Option<Grant>> {
         self.store.find_grant(lookup)
-    }
-
-    #[cfg(feature = "testing")]
-    /// Remembered approvals that match the query.
-    pub fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
-        self.store.grants(query)
-    }
-
-    #[cfg(feature = "testing")]
-    /// A thread's row, visible messages and open questions, read at one moment.
-    pub fn conversation<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-    ) -> StoreFuture<'a, StoredConversation> {
-        self.store.conversation(thread_id)
     }
 }
 
@@ -259,6 +226,8 @@ pub struct RunSignals {
     /// Whether the loss of this attempt has been logged (once, by whoever sees it first;
     /// dogfooding D4, 7A.100).
     lost_told: Arc<AtomicBool>,
+    /// This process is deleting the run's thread: its loss is the delete's doing (D30).
+    thread_deleted: Arc<AtomicBool>,
 }
 
 /// This process's own reckoning of one run's lease (runtime.md "run을 맡은 쪽도 자기 기한을
@@ -287,6 +256,7 @@ impl RunSignals {
             }),
             refused: Arc::new(Mutex::new(None)),
             lost_told: Arc::new(AtomicBool::new(false)),
+            thread_deleted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -390,9 +360,26 @@ impl RunSignals {
         self.tools.cancel();
     }
 
-    /// The one WARN line of a lost attempt, unless it was logged already.
+    /// Marks (or, when the delete failed, unmarks) the attempt's thread as being deleted by this
+    /// process (D30).
+    pub(crate) fn mark_thread_deleted(&self, deleted: bool) {
+        self.thread_deleted.store(deleted, Ordering::SeqCst);
+    }
+
+    /// The one WARN line of a lost attempt, unless it was logged already. An attempt this process
+    /// lost by deleting its thread is a normal end: one INFO line says so (D30).
     pub(crate) fn tell_lost(&self, run: &RunRef, attempt: u32, why: &str) {
-        if !self.lost_told.swap(true, Ordering::SeqCst) {
+        if self.lost_told.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.thread_deleted.load(Ordering::SeqCst) {
+            tracing::info!(
+                thread = %run.thread_id,
+                run = %run.run_id,
+                attempt,
+                "the run's thread was deleted; stopping its body"
+            );
+        } else {
             tracing::warn!(
                 thread = %run.thread_id,
                 run = %run.run_id,

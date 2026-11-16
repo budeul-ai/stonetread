@@ -541,6 +541,62 @@ async fn a_re_pointed_reader_takes_the_new_asking_runs_client_tools() {
     assert_eq!(model.remaining(), 0);
 }
 
+/// Step 0 of the continuation plan (`pick_carrying`): `answer()` with two answers, the first to
+/// a question of agent `a` that does not wait and the second to agent `b`'s approval. The handle
+/// is that of the run that reads the first answer.
+#[tokio::test]
+async fn answer_with_two_answers_returns_the_run_that_carries_the_first() {
+    let (mail, _) = send_mail();
+    let model = ScriptedProvider::new()
+        .script(
+            "a",
+            [
+                Reply::call("ask_user", json!({"question": "어느 쪽?", "wait": false})),
+                Reply::text("물어 두었습니다"),
+                Reply::text("왼쪽으로 하겠습니다"),
+            ],
+        )
+        .script("b", [mail_call(), Reply::text("보냈습니다")]);
+    let (h, t, id, asking) = asked_and_ended(
+        &model,
+        vec![asking_agent(), agent_own("b").tool(mail).build().unwrap()],
+    )
+    .await;
+    let mailing = h
+        .a()
+        .engine
+        .run(
+            ask(&t, "b")
+                .message(said("minsu", "메일 보내 줘"))
+                .requested_by(person("minsu")),
+        )
+        .await
+        .unwrap();
+    let asks = interrupts(&mailing.wait().await.unwrap());
+    let handle = h
+        .a()
+        .engine
+        .answer(
+            &t,
+            vec![
+                Answer::reply(id, json!("왼쪽")),
+                Answer::approve(asks[0].id.clone()),
+            ],
+            &person("minsu"),
+        )
+        .await
+        .unwrap();
+    let reader = h.run(&handle.run_ref()).await;
+    assert_eq!(reader.agent.as_str(), "a");
+    assert_eq!(reader.continues, Some(asking.run_ref().run_id));
+    handle.wait().await.unwrap();
+    wait_until("both runs to end", || async {
+        h.runs(&t).await.iter().all(|run| run.status.is_finished())
+    })
+    .await;
+    assert_eq!(model.remaining(), 0);
+}
+
 #[tokio::test]
 async fn another_persons_run_never_reads_the_answer() {
     let hold = support::Hold::new();

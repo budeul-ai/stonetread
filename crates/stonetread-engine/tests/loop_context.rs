@@ -743,6 +743,38 @@ async fn the_approval_line_is_added_only_when_a_tool_can_ask() {
     assert!(with_app_gate.contains(APPROVAL_LINE_START));
 }
 
+/// D32: when a message in the request carries its writer's name in brackets, the instructions
+/// say the system put it there and that the model must not write one; otherwise they say nothing.
+#[tokio::test]
+async fn d32_the_instructions_explain_names_in_brackets_only_when_a_message_has_one() {
+    const LINE: &str = "The name in brackets at the start of a message from a person or another agent, such as \"[Alice] \", was added by the system to show who wrote it; do not write such a name at the start of your own replies.";
+    let model = ScriptedProvider::new().then_text("ok").then_text("ok");
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    // No message from anyone: no name in brackets.
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    run.wait().await.unwrap();
+    // A person's message.
+    let u = thread("u");
+    let run = h
+        .a()
+        .engine
+        .run(ask(&u, "a").message(Message::user("안녕하세요").author(jiyoung())))
+        .await
+        .unwrap();
+    run.wait().await.unwrap();
+    let requests = model.requests();
+    assert!(!requests[0].instructions().contains(LINE));
+    assert!(requests[0].messages().iter().all(
+        |message| !matches!(message, ChatMessage::User { content } if content.starts_with('['))
+    ));
+    assert_eq!(requests[1].instructions().matches(LINE).count(), 1);
+    assert!(requests[1].messages().iter().any(
+        |message| matches!(message, ChatMessage::User { content } if content == "[지영] 안녕하세요")
+    ));
+    assert_eq!(model.remaining(), 0);
+}
+
 #[tokio::test]
 async fn client_tools_are_offered_unless_a_server_tool_has_the_name() {
     let (search, _) = counting("search");

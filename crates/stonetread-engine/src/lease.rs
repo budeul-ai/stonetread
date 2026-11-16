@@ -33,6 +33,11 @@ pub(crate) struct Lease {
     held: Mutex<HashMap<RunRef, Held>>,
     /// Shutdown fired the release signals: a run held after that is told at once (E3).
     releasing: AtomicBool,
+    /// Held by a renewal from the moment it reads the runs until its answer is settled, and by a
+    /// release while it takes the run out of `held`: a release waits for a renewal in flight,
+    /// which would otherwise land after it and lengthen the released lease by a whole lease, and
+    /// the next renewal no longer names the run (the takeover probe's finding 1).
+    renewing: tokio::sync::Mutex<()>,
 }
 
 impl Lease {
@@ -54,6 +59,7 @@ impl Lease {
             writer,
             held: Mutex::new(HashMap::new()),
             releasing: AtomicBool::new(false),
+            renewing: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -112,6 +118,7 @@ impl Lease {
     /// One renewal of every held run (runtime.md "담당 기한을 뒤로 미룬다"). The local time
     /// the call started is what the runs' own reckoning counts from.
     pub(crate) async fn renew_now(&self) {
+        let _renewing = self.renewing.lock().await;
         let runs: Vec<(RunRef, u32)> = self
             .held()
             .iter()
@@ -185,18 +192,23 @@ impl Lease {
     /// attempt this engine no longer holds in `held` (a start or takeover that landed during
     /// shutdown); never one that is not `attempt`.
     pub(crate) async fn release(&self, run: &RunRef, attempt: u32, how: Release) {
-        self.drop_run(run, attempt);
+        {
+            let _renewing = self.renewing.lock().await;
+            self.drop_run(run, attempt);
+        }
         self.release_attempt(run, attempt, how).await;
     }
 
     /// Lets go of every held run (runtime.md "담당을 내려놓을 때는 `lease_until`을 지금으로 당겨
     /// 놓는다").
     pub(crate) async fn release_all(&self) {
-        let runs: Vec<(RunRef, u32)> = self
-            .held()
-            .drain()
-            .map(|(run, held)| (run, held.attempt))
-            .collect();
+        let runs: Vec<(RunRef, u32)> = {
+            let _renewing = self.renewing.lock().await;
+            self.held()
+                .drain()
+                .map(|(run, held)| (run, held.attempt))
+                .collect()
+        };
         for (run, attempt) in runs {
             self.release_attempt(&run, attempt, Release::HandOver).await;
         }
