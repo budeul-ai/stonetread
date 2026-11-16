@@ -1,314 +1,1212 @@
-//! Tools: what an agent can do besides write.
+//! Tools: what an agent can do besides write (api.md "도구"; examples/tools.md).
 //!
-//! A tool runs in one of two places. A server tool implements [`Tool`] and runs in the
-//! runtime. A client tool is only a [`ToolSpec`] that a client sent with its request: when
-//! the model calls it, the run ends and the client runs it.
-//!
-//! Whether a call needs a person first is decided by the tool's [`gate`](Tool::gate), in
-//! code, from the arguments. Neither the model nor an agent's instructions can change it.
+//! A tool runs in one of three places ([`RunsOn`]). A server tool is a [`Tool`]: a function,
+//! with a gate that decides from the arguments whether a person comes first. A client tool is
+//! only a `ToolSpec` the client sent; a toolset tool comes from a `Toolset`. Every call, from
+//! wherever, is a [`ToolCall`] once the model made it.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
-use serde::Serialize;
+use futures::future::{BoxFuture, FutureExt};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::JsonObject;
-use crate::event::RunEvent;
-use crate::id::{AgentKey, Author, RunId, ScopeKey, SubagentId, ThreadId, ToolCallId};
+use crate::error::{ToolError, ToolResult};
+use crate::gate::Gate;
+use crate::id::{AgentKey, Author, MessageId, RunId, ThreadId, ToolCallId};
 use crate::model::ToolSpec;
-use crate::store::Store;
+use crate::question::{PostedQuestion, Question};
 
-/// What stands between a model's call and the tool running.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Gate {
-    /// Nothing. The tool runs.
-    Open,
-    /// A person has to approve. Approved, the tool runs; refused, it does not, and the
-    /// model is told so.
-    Approval(Ask),
-    /// A person has to answer, and the answer is the result. The tool itself never runs.
-    Input(Ask),
+/// Where a call runs, as SQL's `st_tool_calls.runs_on` spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunsOn {
+    /// In the server process.
+    Server,
+    /// In the client (a browser tool).
+    Client,
+    /// On a toolset's server.
+    Toolset,
 }
 
-/// What a person is asked.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Ask {
-    /// The question, for a person to read.
-    pub message: String,
-    /// A JSON Schema for the answer. An approval has one already.
-    pub response_schema: Option<JsonObject>,
-    /// More for the client to show, such as what exactly will be sent and where.
-    pub metadata: JsonObject,
-}
-
-impl Ask {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            ..Self::default()
+impl RunsOn {
+    /// The SQL spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Client => "client",
+            Self::Toolset => "toolset",
         }
     }
 
+    /// The value spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
-    pub fn detail(mut self, detail: impl Into<String>) -> Self {
-        self.metadata
-            .insert("detail".into(), Value::String(detail.into()));
-        self
-    }
-
-    #[must_use]
-    pub fn response_schema(mut self, schema: JsonObject) -> Self {
-        self.response_schema = Some(schema);
-        self
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "server" => Self::Server,
+            "client" => Self::Client,
+            "toolset" => Self::Toolset,
+            _ => return None,
+        })
     }
 }
 
-/// What a tool call came back with.
+/// Where a call stands, as SQL's `st_tool_calls.status` spells it (storage.md "tool call이
+/// 어떻게 허용됐는가").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallStatus {
+    /// Made by the model; not let through yet.
+    Pending,
+    /// A person is asked (an approval, a gate's input, a blocking `ask_user`, a retry).
+    AwaitingApproval,
+    /// The client runs it; its result has not come.
+    AwaitingClient,
+    /// Answered; the agent's next run starts with it.
+    Approved,
+    /// Running.
+    Running,
+    /// Ran and returned a result.
+    Succeeded,
+    /// Ran and failed.
+    Failed,
+    /// A person said no.
+    Rejected,
+    /// A gate refused; nobody was asked.
+    Denied,
+    /// The run or the thread was stopped before it ran.
+    Cancelled,
+    /// Its question was not answered in time.
+    Expired,
+    /// The process stopped while it ran: whether it took effect is not known.
+    Unknown,
+}
+
+impl ToolCallStatus {
+    /// The SQL spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::AwaitingClient => "awaiting_client",
+            Self::Approved => "approved",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Rejected => "rejected",
+            Self::Denied => "denied",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The status spelled as [`as_str`](Self::as_str) spells it, or `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "pending" => Self::Pending,
+            "awaiting_approval" => Self::AwaitingApproval,
+            "awaiting_client" => Self::AwaitingClient,
+            "approved" => Self::Approved,
+            "running" => Self::Running,
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "rejected" => Self::Rejected,
+            "denied" => Self::Denied,
+            "cancelled" => Self::Cancelled,
+            "expired" => Self::Expired,
+            "unknown" => Self::Unknown,
+            _ => return None,
+        })
+    }
+
+    /// Whether nothing more happens to the call: succeeded, failed, rejected, denied,
+    /// cancelled or expired.
+    #[must_use]
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded
+                | Self::Failed
+                | Self::Rejected
+                | Self::Denied
+                | Self::Cancelled
+                | Self::Expired
+        )
+    }
+}
+
+/// How a call came to run, as SQL's `st_tool_calls.allowed_by` spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowedBy {
+    /// The gates let it through.
+    Gate,
+    /// A person approved it.
+    Approval,
+    /// A remembered approval matched.
+    Grant,
+}
+
+impl AllowedBy {
+    /// The SQL spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Approval => "approval",
+            Self::Grant => "grant",
+        }
+    }
+
+    /// The value spelled as [`as_str`](Self::as_str) spells it, or `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "gate" => Self::Gate,
+            "approval" => Self::Approval,
+            "grant" => Self::Grant,
+            _ => return None,
+        })
+    }
+}
+
+/// A tool call as the application sees it: the app gate's argument, an item of
+/// `RunResult::client_tool_calls`, and an assistant message's `tool_calls` (api.md "권한").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// The call's id.
+    pub id: ToolCallId,
+    /// The tool's name. A toolset tool: `toolset__tool`.
+    pub name: String,
+    /// Exactly what the model wrote. Usually JSON; a model can get it wrong, and it goes back
+    /// to the model unchanged.
+    pub arguments: String,
+    /// Where it runs.
+    pub runs_on: RunsOn,
+    /// A toolset tool's toolset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolset: Option<String>,
+    /// The label of the toolset account the call uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The account's owner. Known when the call is gated; `None` when read back from the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_owner: Option<Author>,
+}
+
+impl ToolCall {
+    /// The arguments parsed as JSON.
+    pub fn arguments_json(&self) -> std::result::Result<Value, serde_json::Error> {
+        serde_json::from_str(&self.arguments)
+    }
+}
+
+/// What a tool call came back with: the text the model reads.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolOutput {
-    /// What the model reads, and what a person sees on the tool's card.
+    /// The text the model reads, and a person sees on the tool's card.
     pub content: String,
-    /// The thread's shared state after the call, when the tool changed it.
-    pub state: Option<Value>,
 }
 
 impl ToolOutput {
-    pub fn text(content: impl Into<String>) -> Self {
+    /// A result as text: what the model reads, and a person sees on the tool's card.
+    pub fn new(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
-            state: None,
         }
     }
 
-    /// A result that is data: serialized as JSON for the model to read.
-    pub fn json(value: &impl Serialize) -> Result<Self, ToolError> {
+    /// A result that is data, written as compact JSON for the model to read.
+    pub fn json(value: &impl Serialize) -> ToolResult<Self> {
         serde_json::to_string(value)
-            .map(Self::text)
-            .map_err(|error| ToolError(format!("the result could not be written as JSON: {error}")))
-    }
-
-    #[must_use]
-    pub fn with_state(mut self, state: Value) -> Self {
-        self.state = Some(state);
-        self
+            .map(|content| Self { content })
+            .map_err(|error| {
+                ToolError::new(format!("the result could not be written as JSON: {error}"))
+            })
     }
 }
 
 impl From<String> for ToolOutput {
     fn from(content: String) -> Self {
-        Self::text(content)
+        Self { content }
     }
 }
 
 impl From<&str> for ToolOutput {
     fn from(content: &str) -> Self {
-        Self::text(content)
-    }
-}
-
-/// A tool call failed. The message is given to the model as the call's result, so it can
-/// try something else; write it for the model to read.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct ToolError(pub String);
-
-impl ToolError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-}
-
-/// What a tool knows about the call it is serving.
-#[derive(Clone)]
-pub struct ToolContext {
-    pub thread: ThreadId,
-    pub run: RunId,
-    pub scope: ScopeKey,
-    /// The agent that made the call.
-    pub agent: AgentKey,
-    /// Who asked for the work in the first place. A tool that acts for someone, such as a
-    /// connector, checks its permission against this, not against the agent.
-    pub initiator: Option<Author>,
-    pub call: ToolCallId,
-    pub subagent: Option<SubagentId>,
-    /// Trips when the run is stopped. A tool that waits on something should wait on this too.
-    pub cancel: CancellationToken,
-    /// The storage layer, for tools that read or write a scope's memory.
-    pub store: Arc<dyn Store>,
-    emit: Arc<dyn Fn(RunEvent) + Send + Sync>,
-}
-
-impl ToolContext {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        thread: ThreadId,
-        run: RunId,
-        scope: ScopeKey,
-        agent: AgentKey,
-        initiator: Option<Author>,
-        call: ToolCallId,
-        subagent: Option<SubagentId>,
-        cancel: CancellationToken,
-        store: Arc<dyn Store>,
-        emit: Arc<dyn Fn(RunEvent) + Send + Sync>,
-    ) -> Self {
         Self {
-            thread,
-            run,
-            scope,
-            agent,
-            initiator,
-            call,
-            subagent,
-            cancel,
-            store,
-            emit,
+            content: content.to_owned(),
         }
     }
-
-    /// Sends something to the clients watching the thread while the tool works: progress
-    /// as an activity, a change to the shared state, or an application's own event.
-    pub fn emit(&self, event: RunEvent) {
-        (self.emit)(event);
-    }
 }
 
-impl std::fmt::Debug for ToolContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolContext")
-            .field("thread", &self.thread)
-            .field("run", &self.run)
-            .field("scope", &self.scope)
-            .field("agent", &self.agent)
-            .field("initiator", &self.initiator)
-            .field("call", &self.call)
-            .finish_non_exhaustive()
+impl From<Value> for ToolOutput {
+    /// A string value as it is; anything else as compact JSON.
+    fn from(value: Value) -> Self {
+        let content = match value {
+            Value::String(text) => text,
+            other => other.to_string(),
+        };
+        Self { content }
     }
-}
-
-/// A tool that runs in the runtime.
-pub trait Tool: Send + Sync {
-    /// What the model is told about the tool.
-    fn spec(&self) -> ToolSpec;
-
-    /// A label for people, such as "웹 검색". Shown on the tool's card in place of its name.
-    fn title(&self) -> Option<String> {
-        None
-    }
-
-    /// What stands between this call and the tool running.
-    fn gate(&self, _arguments: &Value, _ctx: &ToolContext) -> Gate {
-        Gate::Open
-    }
-
-    /// Runs the tool. `arguments` is what the model wrote, parsed.
-    fn call<'a>(
-        &'a self,
-        arguments: Value,
-        ctx: &'a ToolContext,
-    ) -> BoxFuture<'a, Result<ToolOutput, ToolError>>;
 }
 
 type CallFn =
-    dyn Fn(Value, ToolContext) -> BoxFuture<'static, Result<ToolOutput, ToolError>> + Send + Sync;
+    dyn Fn(ToolContext, Value) -> BoxFuture<'static, ToolResult<ToolOutput>> + Send + Sync;
 type GateFn = dyn Fn(&Value, &ToolContext) -> Gate + Send + Sync;
 
-/// A tool made from a function.
-///
-/// ```
-/// use serde_json::json;
-/// use stonetread_core::tool::{Ask, FnTool, Gate, ToolOutput};
-///
-/// let send = FnTool::new(
-///     "send_email",
-///     "Send an email.",
-///     json!({ "type": "object", "properties": { "to": { "type": "string" } }, "required": ["to"] }),
-///     |arguments, _ctx| async move { Ok(ToolOutput::text(format!("sent to {}", arguments["to"]))) },
-/// )
-/// .title("외부 전송")
-/// .gate(|arguments, _ctx| Gate::Approval(Ask::new(format!("{}에게 메일을 보냅니다.", arguments["to"]))));
-/// ```
+/// How long the message of an `approval()` tool's question may be, in characters (the
+/// brief's 7A.6).
+const APPROVAL_MESSAGE_CHARS: usize = 200;
+
 #[derive(Clone)]
-pub struct FnTool {
-    spec: ToolSpec,
-    call: Arc<CallFn>,
-    gate: Option<Arc<GateFn>>,
-    title: Option<String>,
+enum ToolKind {
+    Function(Arc<CallFn>),
+    /// The built-in `ask_user`; the engine carries it out. `None`: the model picks `wait`.
+    AskUser {
+        wait: Option<bool>,
+    },
 }
 
-impl FnTool {
-    pub fn new<F, Fut>(
+#[derive(Clone)]
+struct ToolInner {
+    name: String,
+    description: String,
+    input_schema: Value,
+    kind: ToolKind,
+    gate: Option<Arc<GateFn>>,
+    /// `approval()`: kept apart from `gate`, so the two can be used together.
+    approval: Option<Arc<GateFn>>,
+    idempotent: bool,
+}
+
+/// A tool the server runs. Cheap to clone.
+#[derive(Clone)]
+pub struct Tool {
+    inner: Arc<ToolInner>,
+}
+
+impl Tool {
+    /// A tool made from a function, without the macro (api.md):
+    /// `Tool::function(name, description, schema, f)`.
+    pub fn function<F, Fut, T>(
         name: impl Into<String>,
         description: impl Into<String>,
-        parameters: Value,
-        call: F,
+        input_schema: Value,
+        f: F,
     ) -> Self
     where
-        F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
+        F: Fn(ToolContext, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ToolResult<T>> + Send + 'static,
+        T: Into<ToolOutput>,
     {
+        let call: Arc<CallFn> = Arc::new(move |cx, arguments| {
+            f(cx, arguments)
+                .map(|result| result.map(Into::into))
+                .boxed()
+        });
+        Self::new(
+            name.into(),
+            description.into(),
+            input_schema,
+            ToolKind::Function(call),
+        )
+    }
+
+    fn new(name: String, description: String, input_schema: Value, kind: ToolKind) -> Self {
         Self {
-            spec: ToolSpec::new(name, description, parameters),
-            call: Arc::new(move |arguments, ctx| Box::pin(call(arguments, ctx))),
-            gate: None,
-            title: None,
+            inner: Arc::new(ToolInner {
+                name,
+                description,
+                input_schema,
+                kind,
+                gate: None,
+                approval: None,
+                idempotent: false,
+            }),
         }
     }
 
-    /// Decides, from a call's arguments, whether a person comes first.
+    /// `#[tool(gate = f)]`: decides from the arguments whether a person comes first.
+    /// Synchronous, and does no I/O. With [`approval`](Self::approval) as well, the stricter
+    /// of the two wins, whichever was given first.
     #[must_use]
     pub fn gate(
         mut self,
-        gate: impl Fn(&Value, &ToolContext) -> Gate + Send + Sync + 'static,
+        f: impl Fn(&Value, &ToolContext) -> Gate + Send + Sync + 'static,
     ) -> Self {
-        self.gate = Some(Arc::new(gate));
+        Arc::make_mut(&mut self.inner).gate = Some(Arc::new(f));
         self
     }
 
-    /// Every call needs approval, asked with `message`.
+    /// `#[tool(approval)]`: every call asks. The question's message is the description's first
+    /// paragraph (up to the first blank line, its lines joined by spaces) without its final
+    /// period, then ": ", then the argument values joined by ", ", cut to 200 characters. With
+    /// [`gate`](Self::gate) as well, the stricter of the two wins (api.md: the two can be used
+    /// together).
     #[must_use]
-    pub fn needs_approval(self, message: impl Into<String>) -> Self {
-        let message = message.into();
-        self.gate(move |_, _| Gate::Approval(Ask::new(message.clone())))
-    }
-
-    #[must_use]
-    pub fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
+    pub fn approval(mut self) -> Self {
+        let paragraph = first_paragraph(&self.inner.description);
+        let lead = paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned();
+        let order = required_order(&self.inner.input_schema);
+        let approval: Arc<GateFn> = Arc::new(move |arguments, _cx| {
+            Gate::approval(approval_message(&lead, &order, arguments))
+        });
+        Arc::make_mut(&mut self.inner).approval = Some(approval);
         self
     }
-}
 
-impl Tool for FnTool {
-    fn spec(&self) -> ToolSpec {
-        self.spec.clone()
+    /// `#[tool(idempotent)]`: may be run again once on its own when its result is unknown.
+    #[must_use]
+    pub fn idempotent(mut self) -> Self {
+        Arc::make_mut(&mut self.inner).idempotent = true;
+        self
     }
 
-    fn title(&self) -> Option<String> {
-        self.title.clone()
+    /// The name the model calls it by.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.inner.name
     }
 
-    fn gate(&self, arguments: &Value, ctx: &ToolContext) -> Gate {
-        self.gate
+    /// What the model is told it does.
+    #[must_use]
+    pub fn description(&self) -> &str {
+        &self.inner.description
+    }
+
+    /// A JSON Schema for the arguments.
+    #[must_use]
+    pub fn input_schema(&self) -> &Value {
+        &self.inner.input_schema
+    }
+
+    /// Whether it may be run again once when its result is unknown.
+    #[must_use]
+    pub fn is_idempotent(&self) -> bool {
+        self.inner.idempotent
+    }
+
+    /// Whether the tool has its own gate (`gate(f)`, `approval()`, or both): a call may ask a
+    /// person.
+    #[must_use]
+    pub fn has_gate(&self) -> bool {
+        self.inner.gate.is_some() || self.inner.approval.is_some()
+    }
+
+    /// What a model is told about it.
+    #[must_use]
+    pub fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            self.inner.name.clone(),
+            self.inner.description.clone(),
+            self.inner.input_schema.clone(),
+        )
+    }
+
+    /// The tool's own gate for these arguments. `Gate::Open` for a tool without one. With
+    /// both `gate` and `approval`, the stricter answer wins: a refusal, then an input, then an
+    /// approval, then open; on a tie the `gate` function's answer is kept.
+    #[must_use]
+    pub fn check(&self, arguments: &Value, cx: &ToolContext) -> Gate {
+        let from_gate = self
+            .inner
+            .gate
             .as_ref()
-            .map_or(Gate::Open, |gate| gate(arguments, ctx))
+            .map_or(Gate::Open, |gate| gate(arguments, cx));
+        match &self.inner.approval {
+            Some(approval) => {
+                let asked = approval(arguments, cx);
+                if strictness(&asked) > strictness(&from_gate) {
+                    asked
+                } else {
+                    from_gate
+                }
+            }
+            None => from_gate,
+        }
     }
 
-    fn call<'a>(
-        &'a self,
+    /// Runs the tool. Calling it on the built-in `ask_user` is an error: the engine carries
+    /// that tool out itself.
+    pub fn call(
+        &self,
+        cx: ToolContext,
         arguments: Value,
-        ctx: &'a ToolContext,
-    ) -> BoxFuture<'a, Result<ToolOutput, ToolError>> {
-        (self.call)(arguments, ctx.clone())
+    ) -> BoxFuture<'static, ToolResult<ToolOutput>> {
+        match &self.inner.kind {
+            ToolKind::Function(call) => call(cx, arguments),
+            ToolKind::AskUser { .. } => futures::future::ready(Err(ToolError::new(
+                "`ask_user` is carried out by the engine and cannot be called as a function",
+            )))
+            .boxed(),
+        }
+    }
+
+    /// `Some(wait)` when this is the built-in `ask_user`: `None` = the model picks, `Some(b)` =
+    /// fixed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ask_user_wait(&self) -> Option<Option<bool>> {
+        match self.inner.kind {
+            ToolKind::AskUser { wait } => Some(wait),
+            ToolKind::Function(_) => None,
+        }
     }
 }
 
-impl std::fmt::Debug for FnTool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FnTool")
-            .field("name", &self.spec.name)
+impl fmt::Debug for Tool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tool")
+            .field("name", &self.inner.name)
             .finish_non_exhaustive()
+    }
+}
+
+/// The first paragraph of a description: its lines up to the first blank one, each trimmed and
+/// joined by a space. A doc comment's later paragraphs are for the model, not for the question.
+fn first_paragraph(description: &str) -> String {
+    description
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How strict a gate's answer is, for combining a tool's `gate` with its `approval`.
+fn strictness(gate: &Gate) -> u8 {
+    match gate {
+        Gate::Open => 0,
+        Gate::Approval(_) => 1,
+        Gate::Input(_) => 2,
+        Gate::Deny(_) => 3,
+    }
+}
+
+/// The names in the schema's `required` list, in order: the order an `approval()` message
+/// shows the values in. The parsed arguments are a map sorted by key, so the order the model
+/// wrote them in is gone; the schema's list is the order the tool declared.
+fn required_order(schema: &Value) -> Vec<String> {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map_or_default(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+fn approval_message(lead: &str, order: &[String], arguments: &Value) -> String {
+    let shown = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let values: Vec<String> = match arguments {
+        Value::Object(map) => {
+            let declared = order.iter().filter_map(|name| map.get(name));
+            let others = map
+                .iter()
+                .filter(|(name, _)| !order.contains(name))
+                .map(|(_, value)| value);
+            declared.chain(others).map(shown).collect()
+        }
+        Value::Null => Vec::new(),
+        other => vec![shown(other)],
+    };
+    let message = if values.is_empty() {
+        lead.to_owned()
+    } else {
+        format!("{lead}: {}", values.join(", "))
+    };
+    message.chars().take(APPROVAL_MESSAGE_CHARS).collect()
+}
+
+/// Lets `.tool(x)` and `.tools([x, y])` take what `#[tool]` generates as well as a [`Tool`].
+pub trait IntoTool {
+    /// The tool.
+    fn into_tool(self) -> Tool;
+}
+
+impl IntoTool for Tool {
+    fn into_tool(self) -> Tool {
+        self
+    }
+}
+
+impl<F: Fn() -> Tool> IntoTool for F {
+    fn into_tool(self) -> Tool {
+        self()
+    }
+}
+
+/// Reserved: only an agent with skills gets tools with these names, and a client tool or a
+/// toolset tool with one of them refuses the run (api.md "스킬").
+pub const RESERVED_TOOL_NAMES: [&str; 2] = ["read_skill", "read_skill_file"];
+
+/// The framework's own tools (api.md "들어 있는 도구").
+pub mod tools {
+    use serde_json::{Value, json};
+
+    use super::{IntoTool, Tool, ToolKind};
+
+    /// The built-in tool with which a model asks a person. The model picks `wait` unless it
+    /// is fixed with [`always_wait`](AskUser::always_wait) or
+    /// [`never_wait`](AskUser::never_wait).
+    #[must_use]
+    pub fn ask_user() -> AskUser {
+        AskUser { wait: None }
+    }
+
+    /// The `ask_user` tool, before it is given to an agent.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AskUser {
+        wait: Option<bool>,
+    }
+
+    impl AskUser {
+        /// Every question waits for its answer: the run ends on it.
+        #[must_use]
+        pub fn always_wait(mut self) -> Self {
+            self.wait = Some(true);
+            self
+        }
+
+        /// No question waits: the run goes on and reads the answer later.
+        #[must_use]
+        pub fn never_wait(mut self) -> Self {
+            self.wait = Some(false);
+            self
+        }
+    }
+
+    impl IntoTool for AskUser {
+        fn into_tool(self) -> Tool {
+            let mut properties = json!({
+                "question": { "type": "string", "description": "The question, for the person to read." },
+                "choices": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Answers the person can pick from.",
+                },
+            });
+            if self.wait.is_none() {
+                properties["wait"] = json!({
+                    "type": "boolean",
+                    "description": "true: stop and wait for the answer. false: go on; the answer arrives later.",
+                });
+            }
+            let schema: Value = json!({
+                "type": "object",
+                "properties": properties,
+                "required": ["question"],
+            });
+            // The wording a model is told is the engine's (phase 4); this is a plain placeholder.
+            Tool::new(
+                "ask_user".into(),
+                "Ask the person a question.".into(),
+                schema,
+                ToolKind::AskUser { wait: self.wait },
+            )
+        }
+    }
+}
+
+/// What a tool, a gate and a toolset's credential function read about the call. Cheap to
+/// clone.
+#[derive(Clone)]
+pub struct ToolContext {
+    parts: Arc<ToolContextParts>,
+}
+
+/// What a [`ToolContext`] holds. Built by the engine, and by tests.
+#[derive(Clone)]
+pub struct ToolContextParts {
+    /// The thread.
+    pub thread_id: ThreadId,
+    /// The run that runs the call.
+    pub run_id: RunId,
+    /// The agent that made the call.
+    pub agent: AgentKey,
+    /// Who asked for the run that made the call.
+    pub requested_by: Option<Author>,
+    /// The answerer, or who gave the remembered approval. `None` when a gate opened it.
+    pub approved_by: Option<Author>,
+    /// The call.
+    pub tool_call_id: ToolCallId,
+    /// The person's answer, when the tool's gate asked with `Gate::input`.
+    pub input: Option<Value>,
+    /// The application's state put into the Runtime with `.data(value)`.
+    pub data: DataMap,
+    /// Trips when the run is being stopped.
+    pub cancel: CancellationToken,
+    /// What the engine does for a running tool. `None` in a gate check and in tests.
+    pub host: Option<Arc<dyn ToolHost>>,
+}
+
+impl ToolContextParts {
+    /// Parts for a call of `agent` in a run, with nobody who asked or approved, no input, no
+    /// data, a token that is not cancelled, and no host.
+    #[must_use]
+    pub fn new(
+        thread_id: ThreadId,
+        run_id: RunId,
+        agent: AgentKey,
+        tool_call_id: ToolCallId,
+    ) -> Self {
+        Self {
+            thread_id,
+            run_id,
+            agent,
+            requested_by: None,
+            approved_by: None,
+            tool_call_id,
+            input: None,
+            data: DataMap::new(),
+            cancel: CancellationToken::new(),
+            host: None,
+        }
+    }
+}
+
+impl fmt::Debug for ToolContextParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolContextParts")
+            .field("thread_id", &self.thread_id)
+            .field("run_id", &self.run_id)
+            .field("agent", &self.agent)
+            .field("tool_call_id", &self.tool_call_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ToolContext {
+    /// A context from its parts.
+    #[must_use]
+    pub fn new(parts: ToolContextParts) -> Self {
+        Self {
+            parts: Arc::new(parts),
+        }
+    }
+
+    /// The thread.
+    #[must_use]
+    pub fn thread_id(&self) -> &ThreadId {
+        &self.parts.thread_id
+    }
+
+    /// The run that runs the call.
+    #[must_use]
+    pub fn run_id(&self) -> &RunId {
+        &self.parts.run_id
+    }
+
+    /// The agent that made the call.
+    #[must_use]
+    pub fn agent(&self) -> &AgentKey {
+        &self.parts.agent
+    }
+
+    /// Who asked for the run that made the call. A tool that acts for someone checks its
+    /// permission against this.
+    #[must_use]
+    pub fn requested_by(&self) -> Option<&Author> {
+        self.parts.requested_by.as_ref()
+    }
+
+    /// The person who approved the call, or who gave the remembered approval that let it
+    /// through. `None` when a gate opened it.
+    #[must_use]
+    pub fn approved_by(&self) -> Option<&Author> {
+        self.parts.approved_by.as_ref()
+    }
+
+    /// The call.
+    #[must_use]
+    pub fn tool_call_id(&self) -> &ToolCallId {
+        &self.parts.tool_call_id
+    }
+
+    /// The person's answer when the tool's gate asked with `Gate::input`.
+    #[must_use]
+    pub fn input(&self) -> Option<&Value> {
+        self.parts.input.as_ref()
+    }
+
+    /// The application's state of type `T`, put into the Runtime with `.data(value)`.
+    ///
+    /// # Panics
+    ///
+    /// When no value of type `T` was put in; the message names the type. [`try_data`]
+    /// does not panic.
+    ///
+    /// [`try_data`]: Self::try_data
+    #[must_use]
+    pub fn data<T: Send + Sync + 'static>(&self) -> &T {
+        // A missing value is a mistake in the application's setup, found on the first call;
+        // api.md has `cx.data::<T>()` return the value itself.
+        self.try_data::<T>().unwrap_or_else(|| {
+            panic!(
+                "no value of type `{}` was given to the Runtime with `.data(..)`",
+                std::any::type_name::<T>()
+            )
+        })
+    }
+
+    /// The application's state of type `T`, or `None` when none was put in.
+    #[must_use]
+    pub fn try_data<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.parts.data.get::<T>()
+    }
+
+    /// Leaves a question and returns at once; the run goes on (api.md "기다리지 않고 묻는다").
+    /// An error without a host (in a gate check, or in a test that built the context).
+    pub fn post_question(&self, question: Question) -> BoxFuture<'_, ToolResult<PostedQuestion>> {
+        match &self.parts.host {
+            Some(host) => host.post_question(self, question),
+            None => futures::future::ready(Err(ToolError::new(
+                "this tool context cannot post questions: it has no host",
+            )))
+            .boxed(),
+        }
+    }
+
+    /// Whether the run is being stopped.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.parts.cancel.is_cancelled()
+    }
+
+    /// Resolves when the run is being stopped. A tool that waits on something should wait on
+    /// this too.
+    pub fn cancelled(&self) -> BoxFuture<'_, ()> {
+        self.parts.cancel.cancelled().boxed()
+    }
+
+    /// Sends progress to the clients watching the thread while the tool works. Ignored
+    /// without a host.
+    pub fn emit(&self, event: ToolEvent) {
+        if let Some(host) = &self.parts.host {
+            host.emit(self, event);
+        }
+    }
+}
+
+impl fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("thread_id", &self.parts.thread_id)
+            .field("run_id", &self.parts.run_id)
+            .field("agent", &self.parts.agent)
+            .field("tool_call_id", &self.parts.tool_call_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Progress a tool may send while it works: an activity, the thread's shared state, or the
+/// application's own event (requirement O1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolEvent {
+    /// The thread's shared state, whole.
+    State(Value),
+    /// An activity message appears or is replaced.
+    Activity {
+        /// The activity message.
+        message: MessageId,
+        /// Its type.
+        kind: String,
+        /// What it shows.
+        content: JsonObject,
+    },
+    /// An activity message changes by a JSON Patch on its content.
+    ActivityPatch {
+        /// The activity message.
+        message: MessageId,
+        /// Its type.
+        kind: String,
+        /// The JSON Patch (RFC 6902).
+        patch: Vec<Value>,
+    },
+    /// The application's own event.
+    Custom {
+        /// Its name.
+        name: String,
+        /// Its value.
+        value: Value,
+    },
+}
+
+/// What the engine does for a running tool.
+pub trait ToolHost: Send + Sync + 'static {
+    /// Stores a question that does not wait, with its card, and returns its id.
+    fn post_question<'a>(
+        &'a self,
+        cx: &'a ToolContext,
+        question: Question,
+    ) -> BoxFuture<'a, ToolResult<PostedQuestion>>;
+
+    /// Sends a tool's progress to the clients watching the thread.
+    fn emit(&self, cx: &ToolContext, event: ToolEvent);
+}
+
+/// Values by type, shared by every tool call of a Runtime. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct DataMap {
+    values: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+}
+
+impl DataMap {
+    /// An empty map.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a value. A second value of the same type replaces the first.
+    #[must_use]
+    pub fn with<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        Arc::make_mut(&mut self.values).insert(TypeId::of::<T>(), Arc::new(value));
+        self
+    }
+
+    /// The value of type `T`, if there is one.
+    #[must_use]
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.values
+            .get(&TypeId::of::<T>())
+            .and_then(|value| value.as_ref().downcast_ref::<T>())
+    }
+}
+
+impl fmt::Debug for DataMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataMap")
+            .field("values", &self.values.len())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::agent::Agent;
+
+    fn context(data: DataMap) -> ToolContext {
+        ToolContext::new(ToolContextParts {
+            requested_by: Some(Author::user("1")),
+            data,
+            ..ToolContextParts::new(
+                "t-1".into(),
+                "r-1".into(),
+                "assistant".into(),
+                "call-1".into(),
+            )
+        })
+    }
+
+    fn send_mail() -> Tool {
+        Tool::function(
+            "send_mail",
+            "메일을 보낸다.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "body": { "type": "string" },
+                },
+                "required": ["to", "subject", "body"],
+            }),
+            |_cx, arguments| async move {
+                Ok::<_, ToolError>(format!(
+                    "{}에게 보냈다",
+                    arguments["to"].as_str().unwrap_or("")
+                ))
+            },
+        )
+        .approval()
+    }
+
+    fn search() -> Tool {
+        Tool::function(
+            "search",
+            "Search.",
+            json!({ "type": "object" }),
+            |_cx, _arguments| async { Ok::<_, ToolError>("found") },
+        )
+    }
+
+    struct Docs {
+        name: &'static str,
+    }
+
+    #[test]
+    fn a_function_tool_runs_and_returns_its_output() {
+        let tool = send_mail();
+        let output = futures::executor::block_on(
+            tool.call(context(DataMap::new()), json!({ "to": "team@example.com" })),
+        )
+        .unwrap();
+        assert_eq!(output.content, "team@example.com에게 보냈다");
+        assert_eq!(tool.name(), "send_mail");
+        assert_eq!(tool.spec().name, "send_mail");
+    }
+
+    #[test]
+    fn a_tool_without_a_gate_is_open() {
+        assert_eq!(
+            search().check(&json!({}), &context(DataMap::new())),
+            Gate::Open
+        );
+    }
+
+    #[test]
+    fn a_gate_sees_the_arguments() {
+        let transfer = Tool::function(
+            "transfer",
+            "Send money.",
+            json!({ "type": "object" }),
+            |_cx, _arguments| async { Ok::<_, ToolError>("sent") },
+        )
+        .gate(|arguments, _cx| match arguments["amount"].as_u64() {
+            Some(amount) if amount > 10_000_000 => Gate::deny("too much"),
+            Some(amount) if amount > 100_000 => Gate::approval(format!("{amount}원을 보낼까요?")),
+            _ => Gate::Open,
+        });
+        let cx = context(DataMap::new());
+        assert_eq!(transfer.check(&json!({ "amount": 5 }), &cx), Gate::Open);
+        assert_eq!(
+            transfer.check(&json!({ "amount": 200_000 }), &cx),
+            Gate::approval("200000원을 보낼까요?")
+        );
+        assert_eq!(
+            transfer.check(&json!({ "amount": 20_000_000 }), &cx),
+            Gate::deny("too much")
+        );
+    }
+
+    #[test]
+    fn an_approval_tool_asks_with_its_description_and_argument_values() {
+        let gate = send_mail().check(
+            &json!({ "to": "team@example.com", "subject": "취소", "body": "내일 회의는 없다", "cc": 3 }),
+            &context(DataMap::new()),
+        );
+        assert_eq!(
+            gate,
+            Gate::approval("메일을 보낸다: team@example.com, 취소, 내일 회의는 없다, 3")
+        );
+        let Gate::Approval(ask) = send_mail().check(
+            &json!({ "to": "x".repeat(300), "subject": "", "body": "" }),
+            &context(DataMap::new()),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(ask.message.chars().count(), 200);
+    }
+
+    #[test]
+    fn approval_and_a_gate_together_give_the_stricter_in_either_order() {
+        let gated = |tool: Tool| {
+            tool.gate(|arguments, _cx| match arguments["to"].as_str() {
+                Some("ceo@example.com") => Gate::deny("not to the CEO"),
+                Some("") => Gate::input("to whom?", json!({ "type": "string" })),
+                _ => Gate::Open,
+            })
+        };
+        let cx = context(DataMap::new());
+        for tool in [
+            gated(send_mail()),
+            gated(send_mail().gate(|_, _| Gate::Open)).approval(),
+        ] {
+            let asked = tool.check(
+                &json!({ "to": "team@example.com", "subject": "s", "body": "b" }),
+                &cx,
+            );
+            assert!(matches!(asked, Gate::Approval(_)), "{asked:?}");
+            assert_eq!(
+                tool.check(&json!({ "to": "ceo@example.com" }), &cx),
+                Gate::deny("not to the CEO")
+            );
+            assert!(matches!(
+                tool.check(&json!({ "to": "" }), &cx),
+                Gate::Input(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_tool_has_a_gate_when_it_was_given_one_or_approval() {
+        assert!(!search().has_gate());
+        assert!(search().gate(|_, _| Gate::Open).has_gate());
+        assert!(search().approval().has_gate());
+        assert!(search().gate(|_, _| Gate::Open).approval().has_gate());
+    }
+
+    #[test]
+    fn an_approval_tool_asks_with_the_first_paragraph_of_its_description() {
+        let tool = Tool::function(
+            "send_mail",
+            "메일을 보낸다.\n같은 tool call로는 한 번만 나간다.\n\n받는 사람은 팀 주소여야 한다.\n\n   \n본문은 짧게 쓴다.",
+            json!({ "type": "object", "required": ["to"] }),
+            |_cx, _arguments| async { Ok::<_, ToolError>("sent") },
+        )
+        .approval();
+        assert_eq!(
+            tool.check(
+                &json!({ "to": "team@example.com" }),
+                &context(DataMap::new())
+            ),
+            Gate::approval("메일을 보낸다. 같은 tool call로는 한 번만 나간다: team@example.com")
+        );
+    }
+
+    #[test]
+    fn idempotent_is_off_unless_declared() {
+        assert!(!search().is_idempotent());
+        assert!(search().idempotent().is_idempotent());
+    }
+
+    #[test]
+    fn a_tool_and_a_function_item_both_go_into_tools() {
+        let agent = Agent::builder("assistant")
+            .model("qwen3.7-plus")
+            .tool(Tool::function(
+                "lookup",
+                "Look up.",
+                json!({ "type": "object" }),
+                |_cx, _a| async { Ok::<_, ToolError>("x") },
+            ))
+            .tools([send_mail, search])
+            .build()
+            .unwrap();
+        let names: Vec<&str> = agent.tools().iter().map(Tool::name).collect();
+        assert_eq!(names, ["lookup", "send_mail", "search"]);
+    }
+
+    #[test]
+    fn data_is_found_by_type() {
+        let cx = context(
+            DataMap::new()
+                .with(Docs { name: "first" })
+                .with(Docs { name: "second" })
+                .with(7_u32),
+        );
+        assert_eq!(cx.data::<Docs>().name, "second");
+        assert_eq!(*cx.data::<u32>(), 7);
+    }
+
+    #[test]
+    fn missing_data_is_none_from_try_data() {
+        let cx = context(DataMap::new());
+        assert!(cx.try_data::<Docs>().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "Docs")]
+    fn missing_data_panics_from_data_naming_the_type() {
+        let cx = context(DataMap::new());
+        let _ = cx.data::<Docs>();
+    }
+
+    #[test]
+    fn post_question_without_a_host_is_an_error() {
+        let cx = context(DataMap::new());
+        let result = futures::executor::block_on(cx.post_question(Question::new("어느 날?")));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn ask_user_offers_wait_unless_it_is_fixed() {
+        let free = tools::ask_user().into_tool();
+        assert_eq!(free.name(), "ask_user");
+        assert_eq!(free.ask_user_wait(), Some(None));
+        assert!(free.input_schema()["properties"].get("wait").is_some());
+        assert!(free.input_schema()["properties"].get("question").is_some());
+        assert!(free.input_schema()["properties"].get("choices").is_some());
+
+        let waits = tools::ask_user().always_wait().into_tool();
+        assert_eq!(waits.ask_user_wait(), Some(Some(true)));
+        assert!(waits.input_schema()["properties"].get("wait").is_none());
+        assert_eq!(
+            tools::ask_user().never_wait().into_tool().ask_user_wait(),
+            Some(Some(false))
+        );
+        assert_eq!(search().ask_user_wait(), None);
+
+        let called = futures::executor::block_on(free.call(context(DataMap::new()), json!({})));
+        assert!(called.is_err());
+    }
+
+    #[test]
+    fn tool_context_debug_does_not_print_data() {
+        let cx = context(DataMap::new().with(Docs {
+            name: "secret-value",
+        }));
+        let printed = format!("{cx:?}");
+        assert!(printed.contains("call-1"));
+        assert!(!printed.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_string_value_output_is_not_quoted() {
+        assert_eq!(ToolOutput::from(json!("맑음")).content, "맑음");
+        assert_eq!(ToolOutput::from(json!({ "a": 1 })).content, r#"{"a":1}"#);
+        assert_eq!(
+            ToolOutput::json(&json!({ "a": 1 })).unwrap().content,
+            r#"{"a":1}"#
+        );
+    }
+
+    #[test]
+    fn a_tool_sees_whether_the_run_is_being_stopped() {
+        let cx = context(DataMap::new());
+        assert!(!cx.is_cancelled());
+        cx.parts.cancel.cancel();
+        assert!(cx.is_cancelled());
+        futures::executor::block_on(cx.cancelled());
+    }
+
+    #[test]
+    fn a_tool_call_parses_its_arguments_on_request() {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "search".into(),
+            arguments: r#"{"query": "봄"}"#.into(),
+            runs_on: RunsOn::Server,
+            toolset: None,
+            account: None,
+            account_owner: None,
+        };
+        assert_eq!(call.arguments_json().unwrap(), json!({ "query": "봄" }));
+        let broken = ToolCall {
+            arguments: "{not json".into(),
+            ..call
+        };
+        assert!(broken.arguments_json().is_err());
+    }
+
+    #[test]
+    fn a_tool_output_built_with_new_equals_the_literal() {
+        assert_eq!(
+            ToolOutput::new("3 results"),
+            ToolOutput {
+                content: "3 results".into(),
+            }
+        );
     }
 }

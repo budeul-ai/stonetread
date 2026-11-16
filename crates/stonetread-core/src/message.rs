@@ -1,33 +1,39 @@
 //! The transcript: what was said in a thread, and by whom.
 //!
-//! A message here is richer than what a model reads. It says who wrote it, holds
-//! reasoning and activity that a person sees and a model does not, and can be addressed
-//! to one agent only. The context builder reduces it to a model's four roles, and the
-//! output layer turns it into an AG-UI message.
+//! A message here is richer than what a model reads. It says who wrote it, holds reasoning
+//! and activity that a person sees and a model does not, and can be meant for one agent
+//! only. The engine reduces it to a model's roles, and the output part turns it into an
+//! AG-UI message (storage.md "컬럼과 JSON" `st_messages`).
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::JsonObject;
-use crate::id::{AgentKey, Author, MessageId, SubagentId, ToolCallId};
+use crate::id::{AgentKey, Author, MessageId, QuestionId, RunId, ToolCallId};
+use crate::tool::ToolCall;
 
+/// Who a message is from, as SQL's `st_messages.role` spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    /// The system prompt.
     System,
-    /// Something the application or the runtime tells the model, apart from the system
-    /// prompt. Context delivered from the scope journal is a developer message.
+    /// Something the application or the runtime tells the model, apart from the system prompt.
     Developer,
+    /// A person.
     User,
+    /// An agent.
     Assistant,
     /// The result of a tool call.
     Tool,
     /// A model's thinking. Shown to people; never sent back to a model.
     Reasoning,
-    /// Structured progress, such as a plan that is ticked off. Shown to people.
+    /// Structured progress, such as a plan that is ticked off, or a question card.
     Activity,
 }
 
 impl Role {
+    /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -41,6 +47,7 @@ impl Role {
         }
     }
 
+    /// The role spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
@@ -56,60 +63,66 @@ impl Role {
     }
 }
 
-/// A tool call an assistant message made.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: ToolCallId,
-    pub name: String,
-    /// Exactly what the model wrote. Usually JSON; a model can get it wrong, and it goes
-    /// back to the model unchanged.
-    pub arguments: String,
-    /// A label for people, such as "웹 검색". On the wire: `metadata.title`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-}
-
 /// What an activity message shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Activity {
-    /// The activity's type, such as `plan`. A client draws the types it knows.
+    /// The activity's type, such as `plan` or `stonetread.question`. A client draws the types
+    /// it knows.
     pub kind: String,
+    /// What it shows.
     pub content: JsonObject,
 }
 
-/// One message in a thread.
+impl Activity {
+    /// An activity of this type (such as `plan`) showing this content.
+    pub fn new(kind: impl Into<String>, content: JsonObject) -> Self {
+        Self {
+            kind: kind.into(),
+            content,
+        }
+    }
+}
+
+/// One message in a thread. Fields are public; the constructors fill in the defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
+    /// Unique in the thread for each agent it is meant for (storage.md "키").
     pub id: MessageId,
+    /// Who it is from.
     pub role: Role,
-    /// Who wrote it. An agent's messages carry the agent's author name.
+    /// Who wrote it. The display name travels in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<Author>,
     /// The text. For a tool message, the result.
     #[serde(default)]
     pub content: String,
-    /// The tool calls an assistant message made, in order.
+    /// An assistant message's tool calls, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
-    /// For a tool message: the call it answers.
+    /// A tool message: the call it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<ToolCallId>,
-    /// For an activity message: what it shows.
+    /// An activity message: what it shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<Activity>,
-    /// The helper that produced it, when an agent handed part of its run to one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagent: Option<SubagentId>,
     /// Whether a model reads it.
     #[serde(default = "yes")]
     pub in_context: bool,
     /// Whether a person sees it.
     #[serde(default = "yes")]
     pub visible: bool,
-    /// When set, only this agent reads it. Otherwise every agent in the thread does.
+    /// When set, only this agent reads it (SQL `for_agent_key`; '' is everyone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audience: Option<AgentKey>,
-    /// Anything else to keep with the message. Sent to clients as part of `metadata`.
+    pub for_agent: Option<AgentKey>,
+    /// It was cut short (its run was stopped or taken over). A model never reads it. On the
+    /// wire: `metadata.stonetread.incomplete`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// This person's message answers that question, one that did not wait. On the wire:
+    /// `metadata.stonetread.questionId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<QuestionId>,
+    /// The application's own.
     #[serde(default, skip_serializing_if = "JsonObject::is_empty")]
     pub metadata: JsonObject,
 }
@@ -119,108 +132,210 @@ fn yes() -> bool {
 }
 
 impl Message {
-    fn new(id: MessageId, role: Role, content: String) -> Self {
+    fn new(role: Role, content: String) -> Self {
         Self {
-            id,
+            id: MessageId::generate(),
             role,
             author: None,
             content,
             tool_calls: Vec::new(),
             tool_call_id: None,
             activity: None,
-            subagent: None,
             in_context: true,
             visible: true,
-            audience: None,
+            for_agent: None,
+            incomplete: false,
+            question_id: None,
             metadata: JsonObject::new(),
         }
     }
 
-    /// Something a person said.
-    pub fn user(id: impl Into<MessageId>, content: impl Into<String>) -> Self {
-        Self::new(id.into(), Role::User, content.into())
+    /// Something a person said. The id is generated; `.id(..)` sets it.
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new(Role::User, content.into())
     }
 
-    /// Something an agent said, with the tool calls it made.
-    pub fn assistant(
-        id: impl Into<MessageId>,
-        content: impl Into<String>,
-        tool_calls: Vec<ToolCall>,
-    ) -> Self {
-        Self {
-            tool_calls,
-            ..Self::new(id.into(), Role::Assistant, content.into())
-        }
+    /// Something an agent said.
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new(Role::Assistant, content.into())
     }
 
     /// The result of a tool call.
-    pub fn tool(
-        id: impl Into<MessageId>,
-        tool_call_id: impl Into<ToolCallId>,
-        content: impl Into<String>,
-    ) -> Self {
+    pub fn tool(tool_call_id: impl Into<ToolCallId>, content: impl Into<String>) -> Self {
         Self {
             tool_call_id: Some(tool_call_id.into()),
-            ..Self::new(id.into(), Role::Tool, content.into())
+            ..Self::new(Role::Tool, content.into())
         }
     }
 
     /// A model's thinking: shown, and not read back.
-    pub fn reasoning(id: impl Into<MessageId>, content: impl Into<String>) -> Self {
+    pub fn reasoning(content: impl Into<String>) -> Self {
         Self {
             in_context: false,
-            ..Self::new(id.into(), Role::Reasoning, content.into())
+            ..Self::new(Role::Reasoning, content.into())
         }
     }
 
     /// Structured progress: shown, and not read back.
-    pub fn activity(
-        id: impl Into<MessageId>,
-        kind: impl Into<String>,
-        content: JsonObject,
-    ) -> Self {
+    pub fn activity(kind: impl Into<String>, content: JsonObject) -> Self {
         Self {
             activity: Some(Activity {
                 kind: kind.into(),
                 content,
             }),
             in_context: false,
-            ..Self::new(id.into(), Role::Activity, String::new())
+            ..Self::new(Role::Activity, String::new())
         }
     }
 
-    /// Context the runtime gives one agent: read by that agent, and not shown.
-    pub fn context(
-        id: impl Into<MessageId>,
-        audience: AgentKey,
-        content: impl Into<String>,
-    ) -> Self {
-        Self {
-            visible: false,
-            audience: Some(audience),
-            ..Self::new(id.into(), Role::Developer, content.into())
-        }
-    }
-
+    /// Sets the id.
     #[must_use]
-    pub fn by(mut self, author: impl Into<Author>) -> Self {
+    pub fn id(mut self, id: impl Into<MessageId>) -> Self {
+        self.id = id.into();
+        self
+    }
+
+    /// Sets who wrote it.
+    #[must_use]
+    pub fn author(mut self, author: impl Into<Author>) -> Self {
         self.author = Some(author.into());
         self
     }
 
+    /// The text.
     #[must_use]
-    pub fn in_subagent(mut self, subagent: Option<SubagentId>) -> Self {
-        self.subagent = subagent;
-        self
+    pub fn text(&self) -> &str {
+        &self.content
     }
 
-    /// Whether `agent` reads this message when it builds a model request.
+    /// Whether `agent` reads it when a model request is built: it is in context, it is not
+    /// incomplete, and it is for everyone or for that agent.
     #[must_use]
     pub fn is_read_by(&self, agent: &AgentKey) -> bool {
         self.in_context
-            && self
-                .audience
-                .as_ref()
-                .is_none_or(|audience| audience == agent)
+            && !self.incomplete
+            && self.for_agent.as_ref().is_none_or(|only| only == agent)
+    }
+}
+
+/// A message with its place in the thread (api.md `stored_messages`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMessage {
+    /// The message sequence number: 1 for the thread's first, then counting up without gaps.
+    pub seq: u64,
+    /// The run that produced it. `None` for what arrived from outside a run.
+    pub run_id: Option<RunId>,
+    /// When it was stored, by the store's clock.
+    pub created_at: DateTime<Utc>,
+    /// The message.
+    pub message: Message,
+}
+
+impl std::ops::Deref for StoredMessage {
+    type Target = Message;
+
+    fn deref(&self) -> &Message {
+        &self.message
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_user_message_gets_a_generated_id() {
+        let first = Message::user("안녕");
+        let second = Message::user("안녕");
+        first.id.validate().unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(Message::user("안녕").id("m-1").id, "m-1");
+        assert_eq!(first.role, Role::User);
+        assert!(first.in_context && first.visible && !first.incomplete);
+    }
+
+    #[test]
+    fn author_accepts_a_string_or_an_author() {
+        let me = Author::new("user:1").name("민수");
+        let named = Message::user("...").author(me.clone());
+        assert_eq!(named.author.as_ref().unwrap().display_name(), Some("민수"));
+        let bare = Message::user("...").author("user:1");
+        assert_eq!(bare.author.as_ref().unwrap().display_name(), None);
+        assert_eq!(bare.author, Some(me.clone()));
+        let borrowed = Message::user("...").author(&me);
+        assert_eq!(borrowed.author, Some(me));
+    }
+
+    #[test]
+    fn reasoning_and_activity_are_not_read_by_models() {
+        let agent = AgentKey::from("assistant");
+        assert!(!Message::reasoning("생각").is_read_by(&agent));
+        assert!(!Message::activity("plan", JsonObject::new()).is_read_by(&agent));
+        assert!(Message::assistant("답").is_read_by(&agent));
+        assert!(Message::tool("call-1", "결과").is_read_by(&agent));
+    }
+
+    #[test]
+    fn a_message_for_one_agent_is_read_only_by_it() {
+        let mut message = Message::user("숨은 맥락");
+        message.for_agent = Some(AgentKey::from("researcher"));
+        message.visible = false;
+        assert!(message.is_read_by(&AgentKey::from("researcher")));
+        assert!(!message.is_read_by(&AgentKey::from("assistant")));
+    }
+
+    #[test]
+    fn an_incomplete_message_is_not_read() {
+        let mut message = Message::assistant("쓰다 만");
+        message.incomplete = true;
+        assert!(!message.is_read_by(&AgentKey::from("assistant")));
+    }
+
+    #[test]
+    fn a_stored_message_reads_like_a_message() {
+        let stored = StoredMessage {
+            seq: 3,
+            run_id: None,
+            created_at: Utc::now(),
+            message: Message::user("안녕"),
+        };
+        assert!(stored.visible);
+        assert_eq!(stored.text(), "안녕");
+        assert_eq!(stored.role, Role::User);
+    }
+
+    #[test]
+    fn a_message_round_trips_through_json() {
+        let mut message = Message::user("답입니다")
+            .id("m-1")
+            .author(Author::new("user:1").name("민수"));
+        message.question_id = Some(QuestionId::from("call-1:q1"));
+        message.for_agent = Some(AgentKey::from("assistant"));
+        message.incomplete = true;
+        message
+            .metadata
+            .insert("source".into(), serde_json::json!("mobile"));
+        let json = serde_json::to_value(&message).unwrap();
+        let back: Message = serde_json::from_value(json).unwrap();
+        assert_eq!(back, message);
+        assert_eq!(back.author.unwrap().display_name(), Some("민수"));
+
+        let plain = Message::tool("call-1", "결과");
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("incomplete").is_none());
+        assert_eq!(serde_json::from_value::<Message>(json).unwrap(), plain);
+    }
+
+    #[test]
+    fn an_activity_built_with_new_equals_the_literal() {
+        let mut content = JsonObject::new();
+        content.insert("steps".into(), serde_json::json!([]));
+        assert_eq!(
+            Activity::new("plan", content.clone()),
+            Activity {
+                kind: "plan".into(),
+                content,
+            }
+        );
     }
 }

@@ -1,32 +1,43 @@
-//! The agent: who answers, with what instructions, model and tools.
+//! The agent, and the places where the application joins in (api.md "agent", "앱이 끼어드는
+//! 자리"; memory.md; overview.md "앱이 채우는 자리").
 //!
-//! An agent is put together in code when a run starts, not registered ahead of time. An
-//! application whose agents are data (Agent Navigator: an Agent package plus an instance's
-//! own settings) builds one from that data for each run, so a change to the data shows
-//! in the next run. What a run actually used is kept with the run.
+//! An agent is put together in code, either once (`Runtime::builder().agent(..)`) or for each
+//! run by an [`AgentResolver`]. What a run actually used is kept with the run as an
+//! [`AgentSnapshot`].
 
+use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 
+use futures::future::{BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
-use crate::error::Error;
-use crate::id::{AgentKey, Author};
-use crate::model::ModelParams;
-use crate::streaming::StreamingConfig;
-use crate::tool::Tool;
+use crate::error::{ContextError, Error, ObserverError, ResolveError, Result};
+use crate::id::{AgentKey, Author, RunId, ThreadId};
+use crate::limits::{check_model_name, check_tool_name};
+use crate::message::Message;
+use crate::model::{ModelParams, ToolSpec};
+use crate::policy::{ContextPolicy, OutputSpeed};
+use crate::run::FinishedRun;
+use crate::skill::{Skill, SkillSnapshot};
+use crate::tool::{IntoTool, RESERVED_TOOL_NAMES, Tool};
+use crate::toolset::{Toolset, ToolsetTool, check_toolset_name};
 
-/// One layer of instructions. An agent's instructions are layers from the most general to
-/// the most specific, and a later layer wins where two disagree.
+/// How many steps a run may take unless the agent says otherwise (api.md's example).
+const DEFAULT_MAX_STEPS: u32 = 20;
+
+/// One layer of instructions. Layers go from the most general to the most specific, and the
+/// model is told where each comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instruction {
-    /// Where the layer comes from, such as `agent`, `instance` or `project`. The model is
-    /// told, so it can say which rule it followed.
+    /// Where the layer comes from, such as `agent`, `instance` or `project`.
     pub source: String,
+    /// The text.
     pub text: String,
 }
 
 impl Instruction {
+    /// A layer from `source`.
     pub fn new(source: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             source: source.into(),
@@ -35,238 +46,1143 @@ impl Instruction {
     }
 }
 
-/// Which of a scope's journal entries a run is given when it starts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JournalRead {
-    /// What this agent itself did in the scope's other threads.
-    #[default]
-    Own,
-    /// What any agent did in the scope's other threads.
-    Scope,
-    /// Nothing.
-    None,
-}
-
-/// How a run's context is put together and kept small.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextPolicy {
-    pub journal: JournalRead,
-    /// The most journal entries one run is given. Older ones are left out.
-    pub journal_max_entries: usize,
-    /// Whether a finished run leaves a digest in the journal: what it was asked and what
-    /// it answered, each cut to `digest_max_chars`.
-    pub digest: bool,
-    pub digest_max_chars: usize,
-    /// Compact when a request would fill this much of the model's context window. 0 to 1.
-    pub compact_at: f32,
-    /// How many of the latest messages compaction leaves as they are.
-    pub keep_recent: usize,
-}
-
-impl Default for ContextPolicy {
-    fn default() -> Self {
-        Self {
-            journal: JournalRead::default(),
-            journal_max_entries: 20,
-            digest: true,
-            digest_max_chars: 600,
-            compact_at: 0.75,
-            keep_recent: 8,
-        }
-    }
-}
-
-/// Bounds on one run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Limits {
-    /// The most model requests in one run. A run that reaches it fails with
-    /// `max_steps_exceeded` rather than loop.
-    pub max_steps: u32,
-    /// The most tool calls that run at the same time.
-    pub max_parallel_tools: usize,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            max_steps: 24,
-            max_parallel_tools: 8,
-        }
-    }
-}
-
-/// An agent, ready to run.
+/// An agent, ready to run. Built with [`Agent::builder`].
 #[derive(Clone)]
 pub struct Agent {
-    /// Which agent this is. One agent runs once at a time in a thread.
-    pub key: AgentKey,
-    /// What it is called. Other participants are told this name, and it is how the agent
-    /// knows itself in a thread with several agents.
-    pub name: String,
-    /// How its messages are signed. On the wire: `metadata.author`.
-    pub author: Author,
-    pub instructions: Vec<Instruction>,
-    /// The model, as the model registry names it.
-    pub model: String,
-    pub params: ModelParams,
-    pub tools: Vec<Arc<dyn Tool>>,
-    /// How its output is paced. `None` takes the model's setting, then the runtime's.
-    pub streaming: Option<StreamingConfig>,
-    pub context: ContextPolicy,
-    pub limits: Limits,
+    key: AgentKey,
+    name: Option<String>,
+    model: String,
+    params: ModelParams,
+    instructions: Vec<Instruction>,
+    tools: Vec<Tool>,
+    skills: Vec<Skill>,
+    toolsets: Vec<Arc<dyn Toolset>>,
+    context_sources: Vec<Arc<dyn ContextSource>>,
+    policy: Option<ContextPolicy>,
+    speed: Option<OutputSpeed>,
+    max_steps: u32,
+    read_messages_while_running: bool,
 }
 
 impl Agent {
-    /// Starts an agent. `key` is also its name and how it signs, until those are set.
-    pub fn builder(key: impl Into<AgentKey>, model: impl Into<String>) -> AgentBuilder {
-        let key = key.into();
-        AgentBuilder(Agent {
-            name: key.as_str().to_owned(),
-            author: Author::new(key.as_str()),
-            key,
-            instructions: Vec::new(),
-            model: model.into(),
-            params: ModelParams::default(),
-            tools: Vec::new(),
-            streaming: None,
-            context: ContextPolicy::default(),
-            limits: Limits::default(),
-        })
+    /// Starts an agent with the key the application gives it.
+    pub fn builder(key: impl Into<AgentKey>) -> AgentBuilder {
+        AgentBuilder {
+            agent: Self {
+                key: key.into(),
+                name: None,
+                model: String::new(),
+                params: ModelParams::default(),
+                instructions: Vec::new(),
+                tools: Vec::new(),
+                skills: Vec::new(),
+                toolsets: Vec::new(),
+                context_sources: Vec::new(),
+                policy: None,
+                speed: None,
+                max_steps: DEFAULT_MAX_STEPS,
+                read_messages_while_running: true,
+            },
+        }
     }
 
-    /// The agent as data, to keep with a run: everything but the tools' code.
+    /// The key.
     #[must_use]
-    pub fn snapshot(&self) -> Value {
-        json!({
-            "key": self.key,
-            "name": self.name,
-            "author": self.author,
-            "instructions": self.instructions,
-            "model": self.model,
-            "params": self.params,
-            "tools": self.tools.iter().map(|tool| tool.spec().name).collect::<Vec<_>>(),
-            "streaming": self.streaming,
-            "context": self.context,
-            "limits": self.limits,
-        })
+    pub fn key(&self) -> &AgentKey {
+        &self.key
+    }
+
+    /// The display name; the key until `.name(..)` is given.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or(self.key.as_str())
+    }
+
+    /// The model, as the model providers name it.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The model settings.
+    #[must_use]
+    pub fn params(&self) -> &ModelParams {
+        &self.params
+    }
+
+    /// The layers of instructions, in order.
+    #[must_use]
+    pub fn instructions(&self) -> &[Instruction] {
+        &self.instructions
+    }
+
+    /// The server tools.
+    #[must_use]
+    pub fn tools(&self) -> &[Tool] {
+        &self.tools
+    }
+
+    /// The skills.
+    #[must_use]
+    pub fn skills(&self) -> &[Skill] {
+        &self.skills
+    }
+
+    /// The toolsets.
+    #[must_use]
+    pub fn toolsets(&self) -> &[Arc<dyn Toolset>] {
+        &self.toolsets
+    }
+
+    /// The context sources, in order.
+    #[must_use]
+    pub fn context_sources(&self) -> &[Arc<dyn ContextSource>] {
+        &self.context_sources
+    }
+
+    /// The agent's context policy. `None`: the Runtime's default.
+    #[must_use]
+    pub fn context_policy(&self) -> Option<&ContextPolicy> {
+        self.policy.as_ref()
+    }
+
+    /// The agent's output speed. `None`: the model's, then the Runtime's.
+    #[must_use]
+    pub fn output_speed(&self) -> Option<OutputSpeed> {
+        self.speed
+    }
+
+    /// The most steps a run takes.
+    #[must_use]
+    pub fn max_steps(&self) -> u32 {
+        self.max_steps
+    }
+
+    /// Whether a run reads, at its next step, messages the same person sent while it worked.
+    #[must_use]
+    pub fn read_messages_while_running(&self) -> bool {
+        self.read_messages_while_running
     }
 }
 
-impl std::fmt::Debug for Agent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Agent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Agent")
             .field("key", &self.key)
-            .field("name", &self.name)
+            .field("name", &self.name())
             .field("model", &self.model)
             .field(
                 "tools",
-                &self
-                    .tools
-                    .iter()
-                    .map(|tool| tool.spec().name)
-                    .collect::<Vec<_>>(),
+                &self.tools.iter().map(Tool::name).collect::<Vec<_>>(),
+            )
+            .field(
+                "skills",
+                &self.skills.iter().map(Skill::name).collect::<Vec<_>>(),
+            )
+            .field(
+                "toolsets",
+                &self.toolsets.iter().map(Toolset::name).collect::<Vec<_>>(),
             )
             .finish_non_exhaustive()
     }
 }
 
-/// Builds an [`Agent`]. [`build`](Self::build) checks it.
-#[derive(Debug, Clone)]
-pub struct AgentBuilder(Agent);
+/// Builds an [`Agent`]; [`build`](Self::build) checks it.
+#[derive(Clone)]
+pub struct AgentBuilder {
+    agent: Agent,
+}
 
 impl AgentBuilder {
+    /// The display name, put on the agent's messages.
     #[must_use]
     pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.0.name = name.into();
+        self.agent.name = Some(name.into());
         self
     }
 
+    /// The model, as the model providers name it (`qwen3.7-plus`, `qwen:qwen3.7-plus`).
     #[must_use]
-    pub fn author(mut self, author: impl Into<Author>) -> Self {
-        self.0.author = author.into();
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.agent.model = model.into();
         self
     }
 
-    /// Adds a layer of instructions. Layers added later win over earlier ones.
-    #[must_use]
-    pub fn instruction(mut self, source: impl Into<String>, text: impl Into<String>) -> Self {
-        let text = text.into();
-        if !text.trim().is_empty() {
-            self.0.instructions.push(Instruction::new(source, text));
-        }
-        self
-    }
-
+    /// Model settings: temperature, thinking, the most output tokens.
     #[must_use]
     pub fn params(mut self, params: ModelParams) -> Self {
-        self.0.params = params;
+        self.agent.params = params;
         self
     }
 
-    /// Whether the model thinks before it answers.
+    /// Adds a layer with source `agent`. Called again, the layers stack. Empty text adds
+    /// nothing.
     #[must_use]
-    pub fn thinking(mut self, thinking: bool) -> Self {
-        self.0.params.thinking = Some(thinking);
+    pub fn instructions(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.agent
+                .instructions
+                .push(Instruction::new("agent", text));
+        }
         self
     }
 
+    /// Adds a layer with its own source.
     #[must_use]
-    pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
-        self.0.tools.push(Arc::new(tool));
+    pub fn instruction(mut self, layer: Instruction) -> Self {
+        self.agent.instructions.push(layer);
         self
     }
 
+    /// Adds a server tool: a [`Tool`], or what `#[tool]` generates.
     #[must_use]
-    pub fn tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
-        self.0.tools.extend(tools);
+    pub fn tool(mut self, tool: impl IntoTool) -> Self {
+        self.agent.tools.push(tool.into_tool());
         self
     }
 
+    /// Adds server tools.
     #[must_use]
-    pub fn streaming(mut self, streaming: StreamingConfig) -> Self {
-        self.0.streaming = Some(streaming);
+    pub fn tools<I, T>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: IntoTool,
+    {
+        self.agent
+            .tools
+            .extend(tools.into_iter().map(IntoTool::into_tool));
         self
     }
 
+    /// Adds a skill.
     #[must_use]
-    pub fn context(mut self, context: ContextPolicy) -> Self {
-        self.0.context = context;
+    pub fn skill(mut self, skill: Skill) -> Self {
+        self.agent.skills.push(skill);
         self
     }
 
+    /// Adds skills.
     #[must_use]
-    pub fn limits(mut self, limits: Limits) -> Self {
-        self.0.limits = limits;
+    pub fn skills<I>(mut self, skills: I) -> Self
+    where
+        I: IntoIterator<Item = Skill>,
+    {
+        self.agent.skills.extend(skills);
         self
     }
 
-    pub fn build(self) -> Result<Agent, Error> {
-        let agent = self.0;
+    /// Adds a toolset.
+    #[must_use]
+    pub fn toolset(mut self, toolset: impl Toolset) -> Self {
+        self.agent.toolsets.push(Arc::new(toolset));
+        self
+    }
+
+    /// Adds toolsets.
+    #[must_use]
+    pub fn toolsets<I, T>(mut self, toolsets: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Toolset,
+    {
+        self.agent.toolsets.extend(
+            toolsets
+                .into_iter()
+                .map(|toolset| Arc::new(toolset) as Arc<dyn Toolset>),
+        );
+        self
+    }
+
+    /// Adds a context source; sources are asked in the order they were added.
+    #[must_use]
+    pub fn context_source(mut self, source: impl ContextSource) -> Self {
+        self.agent.context_sources.push(Arc::new(source));
+        self
+    }
+
+    /// The agent's context policy, over the Runtime's.
+    #[must_use]
+    pub fn context_policy(mut self, policy: ContextPolicy) -> Self {
+        self.agent.policy = Some(policy);
+        self
+    }
+
+    /// The agent's output speed, over the model's and the Runtime's.
+    #[must_use]
+    pub fn output_speed(mut self, speed: OutputSpeed) -> Self {
+        self.agent.speed = Some(speed);
+        self
+    }
+
+    /// The most steps a run takes. Default 20.
+    #[must_use]
+    pub fn max_steps(mut self, steps: u32) -> Self {
+        self.agent.max_steps = steps;
+        self
+    }
+
+    /// Whether a run reads, at its next step, messages the same person sent while it worked.
+    /// Default true.
+    #[must_use]
+    pub fn read_messages_while_running(mut self, yes: bool) -> Self {
+        self.agent.read_messages_while_running = yes;
+        self
+    }
+
+    /// Checks the agent. `INVALID_ID` for a bad key; `INVALID_ARGUMENT` when the model is
+    /// empty, `max_steps` is 0, two tools, two skills or two toolsets share a name, a server
+    /// tool is named like a reserved tool or has a name a model cannot take
+    /// (`limits::check_tool_name`) or an input schema that is not an object schema, a toolset's
+    /// name breaks `check_toolset_name`, a lazy skill is preloaded, or a skill or the compaction
+    /// policy breaks its rules.
+    pub fn build(self) -> Result<Agent> {
+        let agent = self.agent;
         agent.key.validate()?;
-        agent.author.validate()?;
         if agent.model.trim().is_empty() {
-            return Err(Error::Invalid("an agent needs a model".into()));
+            return Err(Error::invalid_argument(format!(
+                "agent `{}` needs a model",
+                agent.key
+            )));
         }
-        if agent.limits.max_steps == 0 || agent.limits.max_parallel_tools == 0 {
-            return Err(Error::Invalid(
-                "an agent's limits must be at least 1".into(),
-            ));
+        check_model_name(&agent.model)?;
+        if agent.max_steps == 0 {
+            return Err(Error::invalid_argument(format!(
+                "agent `{}` must be allowed at least one step",
+                agent.key
+            )));
         }
-        if !(0.1..=1.0).contains(&agent.context.compact_at) {
-            return Err(Error::Invalid(
-                "`compact_at` must be between 0.1 and 1".into(),
-            ));
-        }
-        let mut names = std::collections::HashSet::new();
+        let mut tool_names = HashSet::new();
         for tool in &agent.tools {
-            let name = tool.spec().name;
-            if !names.insert(name.clone()) {
-                return Err(Error::Invalid(format!(
-                    "the agent has two tools named `{name}`"
+            check_tool_name(tool.name())?;
+            // Model APIs take only an object schema for a function's parameters; one tool with
+            // another would fail every request of the agent (review of stonetread-mcp, F6).
+            if tool
+                .input_schema()
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                != Some("object")
+            {
+                return Err(Error::invalid_argument(format!(
+                    "tool `{}` needs an object schema for its input (`\"type\": \"object\"`)",
+                    tool.name()
+                )));
+            }
+            if RESERVED_TOOL_NAMES.contains(&tool.name()) {
+                return Err(Error::invalid_argument(format!(
+                    "`{}` is reserved for skills and cannot be a tool's name",
+                    tool.name()
+                )));
+            }
+            if !tool_names.insert(tool.name()) {
+                return Err(Error::invalid_argument(format!(
+                    "agent `{}` has two tools named `{}`",
+                    agent.key,
+                    tool.name()
                 )));
             }
         }
+        let mut skill_names = HashSet::new();
+        for skill in &agent.skills {
+            skill.validate()?;
+            if skill.is_preloaded() && skill.is_lazy() {
+                return Err(Error::invalid_argument(format!(
+                    "skill `{}` is lazy and cannot be preloaded",
+                    skill.name()
+                )));
+            }
+            if !skill_names.insert(skill.name()) {
+                return Err(Error::invalid_argument(format!(
+                    "agent `{}` has two skills named `{}`",
+                    agent.key,
+                    skill.name()
+                )));
+            }
+        }
+        let mut toolset_names = HashSet::new();
+        for toolset in &agent.toolsets {
+            let name = toolset.name();
+            check_toolset_name(name)?;
+            if !toolset_names.insert(name) {
+                return Err(Error::invalid_argument(format!(
+                    "agent `{}` has two toolsets named `{name}`",
+                    agent.key
+                )));
+            }
+        }
+        if let Some(policy) = &agent.policy {
+            policy.validate()?;
+        }
+        if let Some(speed) = &agent.speed {
+            speed.validate()?;
+        }
         Ok(agent)
+    }
+}
+
+impl fmt::Debug for AgentBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentBuilder")
+            .field("agent", &self.agent)
+            .finish()
+    }
+}
+
+/// What a run's row keeps of the agent it started with (`st_runs.agent_snapshot`). A process
+/// that takes the run over uses this for everything but the tools' code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentSnapshot {
+    /// The key.
+    pub key: AgentKey,
+    /// The display name.
+    pub name: String,
+    /// The model, as the run resolved it.
+    pub model: String,
+    /// The model settings.
+    pub params: ModelParams,
+    /// The agent's layers, then what context sources added.
+    pub instructions: Vec<Instruction>,
+    /// The server tools: name, description, schema.
+    pub tools: Vec<ToolSpec>,
+    /// The run's client tools as the engine resolved them at the start: the request's when it
+    /// gave some (an empty list: none), else those of the run it continues. A run that
+    /// continues this one and is given none reads them from here.
+    #[serde(default)]
+    pub client_tools: Vec<ToolSpec>,
+    /// The skills, with their fingerprints.
+    pub skills: Vec<SkillSnapshot>,
+    /// The bodies of preloaded skills; the source is the skill's name.
+    pub preloaded_skill_bodies: Vec<Instruction>,
+    /// The bodies of the skills the person picked for this run.
+    pub picked_skill_bodies: Vec<Instruction>,
+    /// The toolsets, with their tools fixed for the run.
+    pub toolsets: Vec<ToolsetSnapshot>,
+    /// The policy in force: the agent's or the Runtime's.
+    pub context_policy: ContextPolicy,
+    /// The speed in force: the run's, the agent's, the model's or the Runtime's.
+    pub output_speed: OutputSpeed,
+    /// The most steps.
+    pub max_steps: u32,
+    /// Whether the run reads messages that arrive while it works.
+    pub read_messages_while_running: bool,
+}
+
+/// What an agent snapshot keeps of a toolset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolsetSnapshot {
+    /// The toolset's name.
+    pub name: String,
+    /// The label of its account.
+    pub account: Option<String>,
+    /// The MCP revision agreed with the server.
+    pub revision: Option<String>,
+    /// The tools, with their names and schemas fixed for the run.
+    pub tools: Vec<ToolsetTool>,
+    /// The list could not be read; the run started without the toolset.
+    pub unavailable: bool,
+}
+
+/// What a resolver and a context source are told about the run that is starting.
+#[derive(Debug, Clone)]
+pub struct RunStart {
+    thread_id: ThreadId,
+    run_id: RunId,
+    agent: AgentKey,
+    requested_by: Option<Author>,
+    attempt: u32,
+}
+
+impl RunStart {
+    /// Built by the engine, and by `stonetread::testing::run_start`.
+    #[must_use]
+    pub fn new(
+        thread_id: ThreadId,
+        run_id: RunId,
+        agent: AgentKey,
+        requested_by: Option<Author>,
+        attempt: u32,
+    ) -> Self {
+        Self {
+            thread_id,
+            run_id,
+            agent,
+            requested_by,
+            attempt,
+        }
+    }
+
+    /// The thread.
+    #[must_use]
+    pub fn thread_id(&self) -> &ThreadId {
+        &self.thread_id
+    }
+
+    /// The run.
+    #[must_use]
+    pub fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+
+    /// The agent asked for.
+    #[must_use]
+    pub fn agent(&self) -> &AgentKey {
+        &self.agent
+    }
+
+    /// Who asked for the run.
+    #[must_use]
+    pub fn requested_by(&self) -> Option<&Author> {
+        self.requested_by.as_ref()
+    }
+
+    /// How many times the run has been taken on, this time included: 1 when it starts, more
+    /// when another process took it over.
+    #[must_use]
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+}
+
+/// Puts an agent together for each run. Called when a run starts, and when another process
+/// takes a run over (then only for the tools' code).
+pub trait AgentResolver: Send + Sync + 'static {
+    /// The agent for this run.
+    fn resolve<'a>(
+        &'a self,
+        start: &'a RunStart,
+    ) -> BoxFuture<'a, std::result::Result<Agent, ResolveError>>;
+}
+
+/// What a context source adds to a run as it starts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContextAddition {
+    /// Layers of instructions, after the agent's.
+    pub instructions: Vec<Instruction>,
+    /// Messages only this agent reads; a person does not see them. A message whose id is
+    /// already stored for the agent is not stored again.
+    pub messages: Vec<Message>,
+}
+
+impl ContextAddition {
+    /// Nothing to add.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Layers of instructions, after the agent's; added to those given before.
+    #[must_use]
+    pub fn instructions<I>(mut self, instructions: I) -> Self
+    where
+        I: IntoIterator<Item = Instruction>,
+    {
+        self.instructions.extend(instructions);
+        self
+    }
+
+    /// Messages only this agent reads; added to those given before.
+    #[must_use]
+    pub fn messages<I>(mut self, messages: I) -> Self
+    where
+        I: IntoIterator<Item = Message>,
+    {
+        self.messages.extend(messages);
+        self
+    }
+}
+
+/// Adds instructions and hidden messages to a run when it starts.
+pub trait ContextSource: Send + Sync + 'static {
+    /// When a run starts. Returns the instructions and hidden messages to add.
+    fn before_run<'a>(
+        &'a self,
+        start: &'a RunStart,
+    ) -> BoxFuture<'a, std::result::Result<ContextAddition, ContextError>>;
+
+    /// `Some` for a source the framework itself carries out, because it needs the store.
+    /// Sealed: outside this crate the token cannot be named, so an application's source cannot
+    /// claim to be built in (and so have its `before_run` skipped). Read it with
+    /// `<dyn ContextSource>::builtin`.
+    #[doc(hidden)]
+    fn sealed_builtin(&self, _token: sealed::Token) -> Option<BuiltinContextSource> {
+        None
+    }
+}
+
+/// What seals [`ContextSource::sealed_builtin`].
+mod sealed {
+    /// Only this crate can name it.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Token;
+}
+
+impl dyn ContextSource {
+    /// `Some` for a source the framework itself carries out, because it needs the store
+    /// ([`RecentRuns`]).
+    #[must_use]
+    pub fn builtin(&self) -> Option<BuiltinContextSource> {
+        self.sealed_builtin(sealed::Token)
+    }
+}
+
+impl<T: ContextSource + ?Sized> ContextSource for Arc<T> {
+    fn before_run<'a>(
+        &'a self,
+        start: &'a RunStart,
+    ) -> BoxFuture<'a, std::result::Result<ContextAddition, ContextError>> {
+        (**self).before_run(start)
+    }
+
+    fn sealed_builtin(&self, token: sealed::Token) -> Option<BuiltinContextSource> {
+        (**self).sealed_builtin(token)
+    }
+}
+
+impl<T: ContextSource + ?Sized> ContextSource for Box<T> {
+    fn before_run<'a>(
+        &'a self,
+        start: &'a RunStart,
+    ) -> BoxFuture<'a, std::result::Result<ContextAddition, ContextError>> {
+        (**self).before_run(start)
+    }
+
+    fn sealed_builtin(&self, token: sealed::Token) -> Option<BuiltinContextSource> {
+        (**self).sealed_builtin(token)
+    }
+}
+
+/// How many run summaries [`RecentRuns`] gives at once unless told otherwise.
+const DEFAULT_RECENT_RUNS: u32 = 20;
+
+/// The run summaries of the same agent's finished runs in other threads that this thread has
+/// not been given yet, as hidden messages (memory.md). Only the threads given are read: an
+/// empty list gives nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentRuns {
+    threads: Vec<ThreadId>,
+    limit: u32,
+}
+
+impl RecentRuns {
+    /// The summaries of runs in these threads, at most 20 at once; no thread, no summary.
+    /// Thread ids may be given as strings.
+    pub fn in_threads<I>(threads: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<ThreadId>,
+    {
+        Self {
+            threads: threads.into_iter().map(Into::into).collect(),
+            limit: DEFAULT_RECENT_RUNS,
+        }
+    }
+
+    /// How many summaries are given at once.
+    #[must_use]
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = limit;
+        self
+    }
+}
+
+impl ContextSource for RecentRuns {
+    /// Adds nothing itself: the engine reads the summaries from the store.
+    fn before_run<'a>(
+        &'a self,
+        _start: &'a RunStart,
+    ) -> BoxFuture<'a, std::result::Result<ContextAddition, ContextError>> {
+        futures::future::ready(Ok(ContextAddition::default())).boxed()
+    }
+
+    fn sealed_builtin(&self, _token: sealed::Token) -> Option<BuiltinContextSource> {
+        Some(BuiltinContextSource::RecentRuns {
+            threads: self.threads.clone(),
+            limit: self.limit,
+        })
+    }
+}
+
+/// A context source the engine carries out itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuiltinContextSource {
+    /// [`RecentRuns`].
+    RecentRuns {
+        /// The threads whose runs are summarized: these only, and none when it is empty.
+        threads: Vec<ThreadId>,
+        /// The most summaries at once.
+        limit: u32,
+    },
+}
+
+/// What the engine's observer dispatcher calls for a finished run. The application's
+/// `RunObserver` (which also receives the `Runtime`) is defined in the facade crate and
+/// wrapped in one of these.
+pub trait RunFinishedHandler: Send + Sync + 'static {
+    /// After the run finished. Called at least once.
+    fn run_finished<'a>(
+        &'a self,
+        run: &'a FinishedRun,
+    ) -> BoxFuture<'a, std::result::Result<(), ObserverError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::error::{ErrorCode, ToolError};
+    use crate::policy::{Compaction, SummaryPolicy};
+    use crate::tool::ToolContext;
+    use crate::toolset::{ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput};
+
+    fn named(name: &str) -> Tool {
+        Tool::function(
+            name,
+            "A tool.",
+            json!({ "type": "object" }),
+            |_cx, _arguments| async { Ok::<_, ToolError>("done") },
+        )
+    }
+
+    fn assistant() -> AgentBuilder {
+        Agent::builder("assistant").model("qwen3.7-plus")
+    }
+
+    struct Named(&'static str);
+
+    impl Toolset for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn list_tools<'a>(
+            &'a self,
+            _start: &'a RunStart,
+        ) -> BoxFuture<'a, std::result::Result<ToolsetListing, ToolsetCallError>> {
+            futures::future::ready(Ok(ToolsetListing {
+                tools: Vec::new(),
+                revision: None,
+                stale: false,
+            }))
+            .boxed()
+        }
+
+        fn call<'a>(
+            &'a self,
+            _call: ToolsetCall,
+            _cx: &'a ToolContext,
+        ) -> BoxFuture<'a, std::result::Result<ToolsetOutput, ToolsetCallError>> {
+            futures::future::ready(Err(ToolsetCallError::NotSent("no server".into()))).boxed()
+        }
+    }
+
+    fn refused(builder: AgentBuilder) -> ErrorCode {
+        builder.build().unwrap_err().code()
+    }
+
+    #[test]
+    fn builder_defaults() {
+        let agent = assistant().build().unwrap();
+        assert_eq!(agent.key(), &AgentKey::from("assistant"));
+        assert_eq!(agent.name(), "assistant");
+        assert_eq!(agent.model(), "qwen3.7-plus");
+        assert_eq!(agent.max_steps(), 20);
+        assert!(agent.read_messages_while_running());
+        assert_eq!(agent.context_policy(), None);
+        assert_eq!(agent.output_speed(), None);
+        assert_eq!(agent.instructions(), []);
+        assert_eq!(assistant().name("조수").build().unwrap().name(), "조수");
+    }
+
+    #[test]
+    fn an_agent_needs_a_model() {
+        assert_eq!(
+            refused(Agent::builder("assistant")),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            refused(Agent::builder("assistant").model("  ")),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn a_bad_key_is_invalid_id() {
+        assert_eq!(
+            refused(Agent::builder("조수").model("qwen3.7-plus")),
+            ErrorCode::InvalidId
+        );
+    }
+
+    #[test]
+    fn max_steps_must_be_at_least_one() {
+        assert_eq!(
+            refused(assistant().max_steps(0)),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(assistant().max_steps(3).build().unwrap().max_steps(), 3);
+    }
+
+    #[test]
+    fn instructions_stack_in_the_order_given() {
+        let agent = assistant()
+            .instructions("너는 조수다.")
+            .instruction(Instruction::new("project", "이 프로젝트는 봄 행사다."))
+            .instructions("짧게 답한다.")
+            .build()
+            .unwrap();
+        assert_eq!(
+            agent.instructions(),
+            [
+                Instruction::new("agent", "너는 조수다."),
+                Instruction::new("project", "이 프로젝트는 봄 행사다."),
+                Instruction::new("agent", "짧게 답한다."),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_instructions_add_no_layer() {
+        let agent = assistant()
+            .instructions("")
+            .instructions(" \n")
+            .build()
+            .unwrap();
+        assert_eq!(agent.instructions(), []);
+    }
+
+    #[test]
+    fn two_tools_with_one_name_are_refused() {
+        assert_eq!(
+            refused(assistant().tool(named("search")).tool(named("search"))),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn two_skills_with_one_name_are_refused() {
+        assert_eq!(
+            refused(
+                assistant()
+                    .skill(Skill::new("tone", "말투", "존댓말"))
+                    .skills([Skill::new("tone", "말투", "반말")])
+            ),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn two_toolsets_with_one_name_are_refused() {
+        assert_eq!(
+            refused(
+                assistant()
+                    .toolset(Named("notion"))
+                    .toolsets([Named("notion")])
+            ),
+            ErrorCode::InvalidArgument
+        );
+        let agent = assistant()
+            .toolsets([Named("notion"), Named("github")])
+            .build()
+            .unwrap();
+        assert_eq!(agent.toolsets().len(), 2);
+    }
+
+    #[test]
+    fn a_toolset_name_with_two_underscores_is_refused() {
+        assert_eq!(
+            refused(assistant().toolset(Named("my__notion"))),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            refused(assistant().toolset(Named(""))),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            refused(assistant().toolset(Named("gh_"))),
+            ErrorCode::InvalidArgument
+        );
+        assistant().toolset(Named("my_notion")).build().unwrap();
+        assistant().toolset(Named("_notion")).build().unwrap();
+    }
+
+    #[test]
+    fn a_tool_whose_input_is_not_an_object_schema_is_refused() {
+        for schema in [json!({}), json!({ "type": "string" }), json!(true)] {
+            let tool = Tool::function("lookup", "Look up.", schema.clone(), |_cx, _a| async {
+                Ok::<_, ToolError>("x")
+            });
+            assert_eq!(
+                refused(assistant().tool(tool)),
+                ErrorCode::InvalidArgument,
+                "{schema}"
+            );
+        }
+        assistant().tool(named("lookup")).build().unwrap();
+        assistant()
+            .tool(crate::tool::tools::ask_user())
+            .build()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_tool_name_a_model_cannot_take_is_refused() {
+        for name in ["files.read", "search pages", "1search"] {
+            assert_eq!(
+                refused(assistant().tool(named(name))),
+                ErrorCode::InvalidArgument,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_beyond_the_store_s_limits_are_refused_at_build() {
+        assert_eq!(
+            refused(Agent::builder("assistant").model("m".repeat(129))),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            refused(assistant().tool(named(&"t".repeat(129)))),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            refused(assistant().toolset(Named(Box::leak("n".repeat(126).into_boxed_str())))),
+            ErrorCode::InvalidArgument
+        );
+        let policy =
+            ContextPolicy::new().compaction(Compaction::auto().summary_model("s".repeat(129)));
+        assert_eq!(
+            refused(assistant().context_policy(policy)),
+            ErrorCode::InvalidArgument
+        );
+        Agent::builder("assistant")
+            .model("m".repeat(128))
+            .tool(named(&"t".repeat(64)))
+            .build()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_tool_named_like_a_reserved_tool_is_refused() {
+        for name in RESERVED_TOOL_NAMES {
+            assert_eq!(
+                refused(assistant().tool(named(name))),
+                ErrorCode::InvalidArgument
+            );
+        }
+    }
+
+    #[test]
+    fn a_preloaded_lazy_skill_is_refused() {
+        let lazy = Skill::lazy("release", "릴리스", || async {
+            Ok::<_, std::io::Error>(String::new())
+        });
+        assert_eq!(
+            refused(assistant().skill(lazy.clone().preload())),
+            ErrorCode::InvalidArgument
+        );
+        assistant().skill(lazy).build().unwrap();
+        assistant()
+            .skill(Skill::new("tone", "말투", "존댓말").preload())
+            .build()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_skill_that_breaks_its_rules_is_refused() {
+        assert_eq!(
+            refused(assistant().skill(Skill::new("Tone", "말투", "존댓말"))),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn a_compaction_policy_that_breaks_its_rules_is_refused() {
+        let policy = ContextPolicy::new().compaction(Compaction::auto().trigger_at(1.5));
+        assert_eq!(
+            refused(assistant().context_policy(policy)),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn a_tool_result_limit_outside_1_kib_to_1_mib_is_refused() {
+        assert_eq!(
+            refused(assistant().context_policy(ContextPolicy::default().tool_result_limit(512))),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            refused(
+                assistant().context_policy(ContextPolicy::default().tool_result_limit(2 << 20))
+            ),
+            ErrorCode::InvalidArgument
+        );
+        let agent = assistant()
+            .context_policy(ContextPolicy::default().tool_result_limit(4096))
+            .build()
+            .unwrap();
+        assert_eq!(
+            agent
+                .context_policy()
+                .map(|policy| policy.tool_result_limit),
+            Some(4096)
+        );
+    }
+
+    #[test]
+    fn a_summary_policy_that_breaks_its_rules_is_refused() {
+        struct Brief;
+        impl crate::policy::CustomSummary for Brief {
+            fn summarize(
+                &self,
+                _input: &crate::policy::SummaryInput,
+            ) -> Option<crate::policy::SummaryOutput> {
+                None
+            }
+        }
+        let policy = ContextPolicy::new().run_summary(SummaryPolicy::custom("has space", Brief));
+        assert_eq!(
+            refused(assistant().context_policy(policy)),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn an_output_speed_that_breaks_its_rules_is_refused() {
+        assert_eq!(
+            refused(assistant().output_speed(OutputSpeed::chars_per_sec(0))),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn recent_runs_is_a_builtin_source_and_adds_nothing_itself() {
+        let source = RecentRuns::in_threads(["t-1", "t-2"]);
+        assert_eq!(
+            (&source as &dyn ContextSource).builtin(),
+            Some(BuiltinContextSource::RecentRuns {
+                threads: vec!["t-1".into(), "t-2".into()],
+                limit: 20,
+            })
+        );
+        let start = RunStart::new("t-3".into(), "r-1".into(), "assistant".into(), None, 1);
+        let addition = futures::executor::block_on(source.limit(5).before_run(&start)).unwrap();
+        assert_eq!(addition, ContextAddition::default());
+        let agent = assistant()
+            .context_source(RecentRuns::in_threads([ThreadId::from("t-1")]).limit(5))
+            .build()
+            .unwrap();
+        assert_eq!(
+            agent.context_sources()[0].builtin(),
+            Some(BuiltinContextSource::RecentRuns {
+                threads: vec!["t-1".into()],
+                limit: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn an_application_source_is_not_built_in_and_wrappers_keep_what_they_wrap() {
+        struct Notices;
+        impl ContextSource for Notices {
+            fn before_run<'a>(
+                &'a self,
+                _start: &'a RunStart,
+            ) -> BoxFuture<'a, std::result::Result<ContextAddition, ContextError>> {
+                futures::future::ready(Ok(ContextAddition::default())).boxed()
+            }
+        }
+        let shared: Arc<dyn ContextSource> = Arc::new(Notices);
+        let recent: Arc<dyn ContextSource> = Arc::new(RecentRuns::in_threads(["t-1"]));
+        let boxed: Box<dyn ContextSource> = Box::new(RecentRuns::in_threads(["t-2"]));
+        let agent = assistant()
+            .context_source(shared)
+            .context_source(recent)
+            .context_source(boxed)
+            .build()
+            .unwrap();
+        let sources = agent.context_sources();
+        assert_eq!(sources[0].builtin(), None);
+        assert!(sources[1].builtin().is_some());
+        assert!(sources[2].builtin().is_some());
+    }
+
+    #[test]
+    fn a_toolset_can_be_given_as_a_shared_or_boxed_trait_object() {
+        let toolsets: Vec<Arc<dyn Toolset>> =
+            vec![Arc::new(Named("notion")), Arc::new(Named("github"))];
+        let boxed: Box<dyn Toolset> = Box::new(Named("slack"));
+        let agent = assistant()
+            .toolsets(toolsets)
+            .toolset(boxed)
+            .build()
+            .unwrap();
+        let names: Vec<&str> = agent.toolsets().iter().map(Toolset::name).collect();
+        assert_eq!(names, ["notion", "github", "slack"]);
+    }
+
+    #[test]
+    fn an_agent_snapshot_round_trips_through_json() {
+        let snapshot = AgentSnapshot {
+            key: "assistant".into(),
+            name: "조수".into(),
+            model: "qwen3.7-plus".into(),
+            params: ModelParams {
+                temperature: Some(0.5),
+                thinking: Some(false),
+                ..ModelParams::default()
+            },
+            instructions: vec![Instruction::new("agent", "너는 조수다.")],
+            tools: vec![named("search").spec()],
+            client_tools: vec![ToolSpec::new(
+                "open_project",
+                "Open a project.",
+                json!({ "type": "object" }),
+            )],
+            skills: vec![SkillSnapshot {
+                name: "tone".into(),
+                description: "말투".into(),
+                fingerprint: Some("ab".repeat(32)),
+                preloaded: true,
+            }],
+            preloaded_skill_bodies: vec![Instruction::new("tone", "존댓말")],
+            picked_skill_bodies: Vec::new(),
+            toolsets: vec![ToolsetSnapshot {
+                name: "notion".into(),
+                account: Some("jiyoung@example.com".into()),
+                revision: Some("2026-07-28".into()),
+                tools: vec![ToolsetTool::new(
+                    "search",
+                    "Search.",
+                    json!({ "type": "object" }),
+                )],
+                unavailable: false,
+            }],
+            context_policy: ContextPolicy::default(),
+            output_speed: OutputSpeed::chars_per_sec(40),
+            max_steps: 20,
+            read_messages_while_running: true,
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AgentSnapshot>(json).unwrap(),
+            snapshot
+        );
+    }
+
+    #[test]
+    fn a_context_addition_built_with_setters_equals_the_literal() {
+        let instruction = Instruction::new("memory", "이 사람은 존댓말을 쓴다.");
+        let message = Message::user("지난주 회의 요약");
+        assert_eq!(
+            ContextAddition::new()
+                .instructions([instruction.clone()])
+                .messages([message.clone()]),
+            ContextAddition {
+                instructions: vec![instruction],
+                messages: vec![message],
+            }
+        );
     }
 }

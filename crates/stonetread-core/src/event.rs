@@ -1,130 +1,162 @@
-//! What a run produces, as the runtime says it.
+//! What a run produces, before it is put on the wire, and the events as they are stored
+//! (overview.md "crate"; output.md; decisions.md 4).
 //!
-//! The runtime does not know the wire protocol. It emits these, and the output layer
-//! turns each into AG-UI events, gives it a place in the thread's order, and sends it to
-//! every client watching. Each variant has a counterpart in AG-UI, so nothing is lost on
-//! the way out.
+//! The engine does not know AG-UI. It produces [`RunEvent`]s; an [`EventTranslator`] (the
+//! output part) turns each into wire events, which the store keeps in order. Something that
+//! happens outside a run is [`ThreadNews`], translated inside the store's transaction by an
+//! [`EventPlan`].
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::JsonObject;
-use crate::id::{InterruptId, MessageId, RunId, SubagentId, ToolCallId};
-use crate::message::Message;
-use crate::model::Usage;
+use crate::error::ErrorCode;
+use crate::id::{Author, MessageId, RunId, ThreadId, ToolCallId};
+use crate::message::StoredMessage;
+use crate::question::{Interrupt, PendingQuestion, QuestionStatus};
+use crate::run::RunStatus;
 
-/// One thing that happened in a thread.
+/// One thing that happened in a run, as the engine says it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunEvent {
-    /// A run began. `parent` is the run it resumes or continues, if any.
+    /// A run began. `continues` is the run whose stopped step it carries on.
     RunStarted {
-        parent: Option<RunId>,
+        /// The run whose stopped step this one carries on.
+        continues: Option<RunId>,
     },
     /// A run ended without failing.
     RunFinished {
-        outcome: Outcome,
-        usage: Usage,
+        /// How, as the wire says it.
+        outcome: WireOutcome,
     },
     /// A run could not finish.
     RunFailed {
-        code: String,
+        /// The error's code.
+        code: ErrorCode,
+        /// The error's message.
         message: String,
-        usage: Usage,
     },
-
-    /// A named phase of the run began or ended. Shown beside "working".
+    /// A named phase of the run began. Shown beside "working".
     StepStarted {
+        /// The phase.
         name: String,
     },
+    /// A named phase of the run ended.
     StepFinished {
+        /// The phase.
         name: String,
     },
-
-    /// The answer: a message opens, text arrives in pieces, the message closes.
+    /// An answer opens.
     TextStarted {
+        /// The assistant message.
         message: MessageId,
     },
+    /// A piece of an answer.
     TextDelta {
+        /// The assistant message.
         message: MessageId,
+        /// The piece.
         delta: String,
     },
+    /// An answer closes.
     TextFinished {
+        /// The assistant message.
         message: MessageId,
+        /// The message was closed before its text was whole: a stop, a takeover, or a model
+        /// failure (a model error, or a stream that ended without its finish).
+        incomplete: bool,
     },
-
-    /// The model's thinking, in the same three parts.
+    /// The model's thinking opens.
     ReasoningStarted {
+        /// The reasoning message.
         message: MessageId,
     },
+    /// A piece of the model's thinking.
     ReasoningDelta {
+        /// The reasoning message.
         message: MessageId,
+        /// The piece.
         delta: String,
     },
+    /// The model's thinking closes.
     ReasoningFinished {
+        /// The reasoning message.
         message: MessageId,
+        /// The message was closed before its text was whole: a stop, a takeover, or a model
+        /// failure (a model error, or a stream that ended without its finish).
+        incomplete: bool,
     },
-
-    /// A tool call opens, its arguments arrive in pieces, the call closes. `parent` is
-    /// the assistant message the call belongs to.
+    /// A tool call opens.
     ToolCallStarted {
+        /// The call.
         call: ToolCallId,
+        /// The tool's name.
         name: String,
+        /// The assistant message the call belongs to.
         parent: Option<MessageId>,
-        title: Option<String>,
     },
+    /// A piece of a tool call's arguments.
     ToolCallArgs {
+        /// The call.
         call: ToolCallId,
+        /// The piece.
         delta: String,
     },
+    /// A tool call closes.
     ToolCallFinished {
+        /// The call.
         call: ToolCallId,
     },
     /// What a tool call came back with. It can come after other calls have started.
     ToolResult {
+        /// The tool message.
         message: MessageId,
+        /// The call.
         call: ToolCallId,
+        /// The result.
         content: String,
     },
-
-    /// The thread's shared state, whole. The output layer sends the difference.
+    /// The thread's shared state changed. It carries the whole new value and the whole value
+    /// before it, so a translator that keeps nothing can send the difference (`STATE_DELTA`)
+    /// or the whole (`STATE_SNAPSHOT`).
     State {
+        /// The state now.
         state: Value,
+        /// The state before this change. `None`: there was none.
+        previous: Option<Value>,
     },
-
-    /// An activity message appears, or is replaced.
+    /// An activity message appears or is replaced.
     Activity {
+        /// The activity message.
         message: MessageId,
+        /// Its type.
         kind: String,
+        /// What it shows.
         content: JsonObject,
     },
-    /// An activity message changes. `patch` is a JSON Patch (RFC 6902) on its content.
+    /// An activity message changes by a JSON Patch (RFC 6902) on its content.
     ActivityPatch {
+        /// The activity message.
         message: MessageId,
+        /// Its type.
         kind: String,
+        /// The patch.
         patch: Vec<Value>,
     },
-
-    /// A helper the agent started for part of the work begins or ends. What the helper
-    /// produces is emitted with its id.
-    SubagentStarted {
-        subagent: SubagentId,
-        name: String,
-        description: Option<String>,
+    /// A question that does not wait appears or changes (output.md "질문 카드").
+    QuestionCard {
+        /// The question. Boxed, so that every other event stays small.
+        question: Box<PendingQuestion>,
+        /// Its status now.
+        status: QuestionStatus,
     },
-    SubagentFinished {
-        subagent: SubagentId,
-    },
-
-    /// A whole message that arrived outside a run: what a person wrote.
-    Message {
-        message: Message,
-    },
-
     /// Anything else an application wants its clients to hear.
     Custom {
+        /// Its name.
         name: String,
+        /// Its value.
         value: Value,
     },
 }
@@ -137,84 +169,270 @@ impl RunEvent {
     }
 }
 
-/// How a run that did not fail ended.
+/// How a run that did not fail ended, as the wire says it (output.md: three outcomes only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Outcome {
-    /// The agent is done.
+pub enum WireOutcome {
+    /// Done. A run that called a client tool ends this way too.
     Success,
-    /// The agent called tools that the client runs. The client answers with their
-    /// results, which starts the next run.
-    PendingToolCalls { calls: Vec<ToolCallId> },
-    /// The agent asked a person something and cannot go on without the answer.
-    Interrupt { interrupts: Vec<Interrupt> },
-    /// The run was stopped.
+    /// It ended on blocking questions.
+    Interrupt {
+        /// The open blocking approvals, inputs and retries of the thread.
+        interrupts: Vec<Interrupt>,
+    },
+    /// It was stopped.
     Cancelled,
 }
 
-/// A question a run left for a person: an approval, or anything it cannot decide alone.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Interrupt {
-    pub id: InterruptId,
-    /// What kind of question it is. `tool_call` is an approval of that call; `input` asks
-    /// the person for something only they can give.
-    pub reason: String,
-    /// The tool call that is waiting on the answer.
-    pub tool_call: Option<ToolCallId>,
-    /// The question, for a person to read.
-    pub message: Option<String>,
-    /// A JSON Schema the answer's payload follows.
-    pub response_schema: Option<JsonObject>,
-    #[serde(default, skip_serializing_if = "JsonObject::is_empty")]
-    pub metadata: JsonObject,
-    pub expires_at: Option<DateTime<Utc>>,
+/// An event already translated for the wire, not yet stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventDraft {
+    /// The wire event's type, such as `TEXT_MESSAGE_CONTENT` (SQL `event_type`).
+    pub event_type: String,
+    /// The event as it is sent.
+    pub payload: Value,
 }
 
-/// Reasons StoneTread itself gives an interrupt.
-pub mod reason {
-    /// The tool call needs a person's approval before it runs.
-    pub const TOOL_CALL: &str = "tool_call";
-    /// The agent asked a person a question; the answer is the tool call's result.
-    pub const INPUT: &str = "input";
-}
-
-/// A person's answer to an [`Interrupt`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Answer {
-    pub interrupt: InterruptId,
-    pub status: AnswerStatus,
-    /// The answer. For an approval: `{"approved": true}` or `{"approved": false}`.
-    pub payload: Option<Value>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnswerStatus {
-    /// The person answered. A refusal is an answer too.
-    Resolved,
-    /// The question can no longer be answered, and is closed.
-    Cancelled,
-}
-
-impl Answer {
-    /// An approval, or a refusal.
-    pub fn approval(interrupt: impl Into<InterruptId>, approved: bool) -> Self {
+impl EventDraft {
+    /// A wire event by its type (such as `TEXT_MESSAGE_CONTENT`) and the payload as it is sent.
+    pub fn new(event_type: impl Into<String>, payload: Value) -> Self {
         Self {
-            interrupt: interrupt.into(),
-            status: AnswerStatus::Resolved,
-            payload: Some(serde_json::json!({ "approved": approved })),
+            event_type: event_type.into(),
+            payload,
         }
     }
+}
 
-    /// Whether this answer approves: it is resolved and says `approved: true`.
-    #[must_use]
-    pub fn approves(&self) -> bool {
-        self.status == AnswerStatus::Resolved
-            && self
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.get("approved"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+/// A stored event (`st_events`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEvent {
+    /// The event sequence number in the thread.
+    pub seq: u64,
+    /// The run it belongs to. `None`: an event of a wrapping run.
+    pub run_id: Option<RunId>,
+    /// The wire event's type.
+    pub event_type: String,
+    /// The event as it is sent.
+    pub payload: Value,
+    /// When it was stored, by the store's clock.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Something that happened outside the caller's own run and that the thread's subscribers
+/// must see (output.md "run이 아닌 소식").
+// Made a few at a time, inside a store's transaction: their size does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ThreadNews {
+    /// A person's messages were stored (the visible ones).
+    Messages {
+        /// The messages.
+        messages: Vec<StoredMessage>,
+    },
+    /// A question was answered.
+    Answered {
+        /// The question as it was when it was answered.
+        question: PendingQuestion,
+        /// The person's message that carries the answer to a question that did not wait.
+        answer_message: Option<StoredMessage>,
+    },
+    /// A client tool's result was stored.
+    ClientToolResult {
+        /// The call.
+        call: ToolCallId,
+        /// The tool message.
+        message: StoredMessage,
+    },
+    /// A question was closed without an answer.
+    Closed {
+        /// The question.
+        question: PendingQuestion,
+        /// Expired or cancelled.
+        status: QuestionStatus,
+    },
+}
+
+/// What the store read under the thread row's lock, handed to an [`EventPlan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadMoment {
+    /// The thread.
+    pub thread_id: ThreadId,
+    /// The run in progress (`st_threads.running_run_id`).
+    pub running_run: Option<RunId>,
+    /// Blocking approval, input and retry questions still pending in the thread after this
+    /// transaction's own changes: what a `RUN_FINISHED` written now has to carry again.
+    pub open_interrupts: Vec<Interrupt>,
+    /// What this transaction did, for a writer of news.
+    pub news: Vec<ThreadNews>,
+    /// The status `finish_run` writes, for the terminal event; differs from the finish's own
+    /// only in F1's rewrite of a stopped `Interrupted` finish. `Some` only in `finish_run`'s
+    /// plan; `None` in every other plan.
+    pub finished_status: Option<RunStatus>,
+}
+
+/// Called by the store to get the events to append. It runs inside the store's transaction
+/// while the thread's row is locked, so it must be quick and must not call the store or wait
+/// on anything: a slow plan holds every writer of that thread. It may be called once per try
+/// of the transaction (a store retries after a deadlock or a lock wait) and its result is used
+/// at most once, so it must be a pure function of the moment it is given.
+pub type EventPlan<'a> = &'a (dyn Fn(&ThreadMoment) -> Vec<EventDraft> + Send + Sync);
+
+/// The run an internal event belongs to, as a translator is told it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunScope<'a> {
+    /// The thread.
+    pub thread_id: &'a ThreadId,
+    /// The run.
+    pub run_id: &'a RunId,
+    /// The run's agent as its messages are signed: its key and display name.
+    pub author: &'a Author,
+}
+
+/// What a run's stored deltas apply to, for [`EventTranslator::read_back`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReadBackBase {
+    /// The thread's shared state as the last finished run left it.
+    pub state: Option<Value>,
+    /// The stored content of the thread's activity messages.
+    pub activities: Vec<(MessageId, JsonObject)>,
+}
+
+/// Turns internal events into wire events. Implemented by the output part; the engine calls
+/// it and stores what comes back.
+pub trait EventTranslator: Send + Sync + 'static {
+    /// One internal event of a run, as zero or more wire events. The run's author goes on the
+    /// events that open a message (`metadata.stonetread.author`).
+    fn run_event(&self, run: &RunScope<'_>, event: &RunEvent) -> Vec<EventDraft>;
+
+    /// News written outside the caller's own run: `CUSTOM` events inside `at.running_run`, or
+    /// a wrapping run (`RUN_STARTED` .. `RUN_FINISHED` carrying `at.open_interrupts`) when
+    /// there is none.
+    fn news(&self, at: &ThreadMoment) -> Vec<EventDraft>;
+
+    /// The internal events a run's own stored events stand for, in order: what a process that
+    /// takes the run over reads back to rebuild its output (runtime.md "담당과 인계"; output.md
+    /// "pod가 run을 인계받았을 때"). Deltas of the shared state and of activities are folded into
+    /// whole values (`State`, `Activity`), applied to `base`: the thread's state and its
+    /// activities as they were stored before the run. Text, reasoning and tool call events come
+    /// back one by one, so the caller can tell which messages and calls were left open and how
+    /// much text went out. Events it does not know are left out.
+    fn read_back(&self, events: &[StoredEvent], base: &ReadBackBase) -> Vec<RunEvent>;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn finished_and_failed_end_a_run() {
+        assert!(
+            RunEvent::RunFinished {
+                outcome: WireOutcome::Success
+            }
+            .is_terminal()
+        );
+        assert!(
+            RunEvent::RunFailed {
+                code: ErrorCode::ModelFailed,
+                message: "the model provider failed".into(),
+            }
+            .is_terminal()
+        );
+        assert!(
+            !RunEvent::TextDelta {
+                message: "m-1".into(),
+                delta: "안녕".into(),
+            }
+            .is_terminal()
+        );
+    }
+
+    #[test]
+    fn a_closing_event_says_whether_its_message_was_cut_short() {
+        let json = serde_json::to_value(RunEvent::TextFinished {
+            message: "m-1".into(),
+            incomplete: true,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            json!({ "type": "text_finished", "message": "m-1", "incomplete": true })
+        );
+    }
+
+    #[test]
+    fn a_read_back_base_starts_empty() {
+        assert_eq!(
+            ReadBackBase::default(),
+            ReadBackBase {
+                state: None,
+                activities: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_event_round_trips_through_json() {
+        for event in [
+            RunEvent::RunStarted {
+                continues: Some("r-0".into()),
+            },
+            RunEvent::RunFinished {
+                outcome: WireOutcome::Cancelled,
+            },
+            RunEvent::RunFinished {
+                outcome: WireOutcome::Interrupt {
+                    interrupts: Vec::new(),
+                },
+            },
+            RunEvent::RunFailed {
+                code: ErrorCode::TooManySteps,
+                message: "the run took 20 steps".into(),
+            },
+            RunEvent::ToolCallStarted {
+                call: "call-1".into(),
+                name: "search".into(),
+                parent: Some("m-1".into()),
+            },
+            RunEvent::State {
+                state: json!({ "step": 2 }),
+                previous: Some(json!({ "step": 1 })),
+            },
+            RunEvent::TextFinished {
+                message: "m-1".into(),
+                incomplete: true,
+            },
+            RunEvent::ReasoningFinished {
+                message: "m-0".into(),
+                incomplete: false,
+            },
+            RunEvent::Custom {
+                name: "progress".into(),
+                value: json!(0.5),
+            },
+        ] {
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(serde_json::from_value::<RunEvent>(json).unwrap(), event);
+        }
+        let json = serde_json::to_value(RunEvent::RunFailed {
+            code: ErrorCode::TooManySteps,
+            message: String::new(),
+        })
+        .unwrap();
+        assert_eq!(json["type"], "run_failed");
+        assert_eq!(json["code"], "TOO_MANY_STEPS");
+    }
+
+    #[test]
+    fn an_event_draft_built_with_new_equals_the_literal() {
+        assert_eq!(
+            EventDraft::new("CUSTOM", json!({ "name": "x" })),
+            EventDraft {
+                event_type: "CUSTOM".into(),
+                payload: json!({ "name": "x" }),
+            }
+        );
     }
 }

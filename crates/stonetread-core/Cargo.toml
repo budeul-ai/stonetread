@@ -1,6 +1,6 @@
 [package]
 name = "stonetread-core"
-description = "StoneTread's shared vocabulary: identifiers, messages, the agent definition, and the ports the three layers meet at."
+description = "StoneTread's shared vocabulary: identifiers, messages, the agent definition, and the traits the engine meets the store, the output part and the model providers at."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,11 @@ chrono.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
+yaml-rust2.workspace = true
 
 [lints]
 workspace = true

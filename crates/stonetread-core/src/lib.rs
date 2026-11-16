@@ -1,43 +1,121 @@
 //! StoneTread's shared vocabulary.
 //!
-//! StoneTread has three layers. The runtime runs an agent. The output layer streams what
-//! the agent produces to every client watching. The storage layer keeps the conversation
-//! and what was learned from it. This crate is what the three agree on:
+//! The engine is at the centre (overview.md "전체 구조"). It runs agents; around it sit the
+//! store, which keeps the conversation and the runs, the output part, which puts what a run
+//! produces on the wire, and the model providers. This crate is what they all agree on: the
+//! identifiers, the messages, the agent and its tools, and the traits the parts meet at
+//! ([`Store`], [`EventTranslator`], [`ModelProvider`], [`Toolset`], and the application's
+//! [`AgentResolver`], [`ContextSource`] and [`RunFinishedHandler`]).
 //!
-//! - [`id`]: identifiers, all strings the outside world may have chosen.
-//! - [`message`]: the transcript.
-//! - [`event`]: what a run produces, before it is put on the wire.
-//! - [`agent`] and [`tool`]: who answers, and what it can do.
-//! - [`model`]: talking to a model provider.
-//! - [`streaming`]: how fast text reaches a client.
-//! - [`store`]: the storage port.
+//! It does no network or database I/O and knows no wire protocol. The one exception is
+//! [`Skill::from_dir`], which reads a skill's local files.
 //!
-//! It holds no I/O and knows no wire protocol.
+//! ```
+//! use serde_json::json;
+//! use stonetread_core::{Agent, Gate, Tool, ToolError};
+//!
+//! let weather = Tool::function(
+//!     "weather",
+//!     "Tells the weather in a city.",
+//!     json!({
+//!         "type": "object",
+//!         "properties": { "city": { "type": "string" } },
+//!         "required": ["city"],
+//!     }),
+//!     |_cx, arguments| async move {
+//!         let city = arguments["city"].as_str().unwrap_or("Seoul").to_owned();
+//!         Ok::<_, ToolError>(format!("It is sunny in {city}."))
+//!     },
+//! )
+//! .gate(|arguments, _cx| match arguments["city"].as_str() {
+//!     Some(_) => Gate::Open,
+//!     None => Gate::deny("a city is needed"),
+//! });
+//!
+//! let agent = Agent::builder("assistant")
+//!     .name("Assistant")
+//!     .model("qwen3.7-plus")
+//!     .instructions("Answer briefly.")
+//!     .tool(weather)
+//!     .build()?;
+//! assert_eq!(agent.tools()[0].name(), "weather");
+//! # Ok::<(), stonetread_core::Error>(())
+//! ```
 
 pub mod agent;
 pub mod error;
 pub mod event;
+pub mod gate;
+pub mod grant;
 pub mod id;
+pub mod limits;
 pub mod message;
 pub mod model;
+pub mod policy;
+pub mod question;
+pub mod run;
+pub mod skill;
 pub mod store;
-pub mod streaming;
 pub mod tool;
+pub mod toolset;
 
 /// A JSON object.
 pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 
-pub use agent::{Agent, AgentBuilder, ContextPolicy, Instruction, JournalRead, Limits};
-pub use error::{Error, StoreError};
-pub use event::{Answer, AnswerStatus, Interrupt, Outcome, RunEvent};
+pub use agent::{
+    Agent, AgentBuilder, AgentResolver, AgentSnapshot, BuiltinContextSource, ContextAddition,
+    ContextSource, Instruction, RecentRuns, RunFinishedHandler, RunStart, ToolsetSnapshot,
+};
+pub use error::{
+    ContextError, Error, ErrorCode, GateError, ObserverError, ResolveError, Result, ToolError,
+    ToolResult,
+};
+pub use event::{
+    EventDraft, EventPlan, EventTranslator, ReadBackBase, RunEvent, RunScope, StoredEvent,
+    ThreadMoment, ThreadNews, WireOutcome,
+};
+pub use gate::{AppGateFn, Ask, Gate, MayAnswerFn, Remember, RememberOffer};
+pub use grant::{Grant, GrantLookup, GrantQuery, NewGrant, check_grant_key};
 pub use id::{
-    AgentKey, Author, InterruptId, MessageId, RunId, ScopeKey, SubagentId, ThreadId, ToolCallId,
+    AgentKey, Author, GrantId, MAX_ID_LEN, MessageId, QuestionId, RunId, ThreadId, ToolCallId,
 };
-pub use message::{Activity, Message, Role, ToolCall};
+pub use limits::MAX_ACCOUNT_LEN;
+pub use message::{Activity, Message, Role, StoredMessage};
 pub use model::{
-    ChatMessage, FinishReason, ModelError, ModelEvent, ModelInfo, ModelParams, ModelProvider,
-    ModelRegistry, ModelRequest, ModelStream, Thinking, ToolCallRequest, ToolSpec, Usage,
+    ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelProvider, ModelRegistry,
+    ModelRequest, ModelSpec, ModelStream, ResolvedModel, Thinking, ToolCallRequest, ToolSpec,
+    Usage,
 };
-pub use store::Store;
-pub use streaming::{Pace, StreamingConfig};
-pub use tool::{Ask, FnTool, Gate, Tool, ToolContext, ToolError, ToolOutput};
+pub use policy::{
+    Compaction, CompactionInput, CompactionOutput, ContextPolicy, CustomCompaction,
+    CustomCompactionPolicy, CustomSummary, CustomSummaryPolicy, DEFAULT_TOOL_RESULT_LIMIT,
+    OutputSpeed, SummaryInput, SummaryOutput, SummaryPolicy,
+};
+pub use question::{
+    Answer, AnswerKind, ClientToolResult, Interrupt, PendingQuestion, PostedQuestion, Question,
+    QuestionBody, QuestionKind, QuestionStatus,
+};
+pub use run::{
+    FinishedRun, Outcome, RunRequest, RunResult, RunStatus, RunSummary, RunSummaryQuery,
+    StoredRunRequest, Subscribe, SubscribeStart,
+};
+pub use skill::{Skill, SkillContent, SkillFile, SkillSnapshot};
+pub use store::{
+    CancelOutcome, CancelTarget, ClockOffset, ClosedQuestions, CompactionRecord, EventBatch,
+    EventRange, ExpiredQuestion, Fence, Fenced, InputOutcome, LeaseState, MessageQuery,
+    ModelCallFinish, ModelCallPurpose, ModelCallRecord, ModelCallStart, NewCompaction, NewQuestion,
+    NewRun, NewToolCall, NotStartable, ObserverRow, PostQuestion, Prepared, PruneOutcome,
+    QuestionQuery, QuestionRecord, Release, RequestOutcome, RunFinish, RunFinished, RunPreparation,
+    RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite, RunTotals, StartOutcome, StepInput,
+    StepStart, StepWrite, StepWritten, Store, StoreFuture, StoredConversation, ThreadActivity,
+    ThreadHead, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart,
+    ToolCallStarted, ToolCallUpdate,
+};
+pub use tool::{
+    AllowedBy, DataMap, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolCall, ToolCallStatus,
+    ToolContext, ToolContextParts, ToolEvent, ToolHost, ToolOutput, tools,
+};
+pub use toolset::{
+    ToolAnnotations, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,
+    ToolsetTool, check_toolset_name, split_toolset_tool,
+};

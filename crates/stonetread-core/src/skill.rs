@@ -1,0 +1,894 @@
+//! Skills: Markdown that says how to do a kind of work, in the Agent Skills format
+//! (`SKILL.md`), attached to an agent (skills-and-toolsets.md "스킬"; api.md "스킬").
+//!
+//! The model sees only the list in its instructions and reads a body and its files with two
+//! tools when it needs them. A skill made from a directory is read and checked once, when it
+//! is made; a lazy skill fetches its body each time it is read.
+
+use std::fmt;
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::{Component, Path};
+use std::sync::Arc;
+
+use futures::future::{BoxFuture, FutureExt};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use yaml_rust2::{Yaml, YamlLoader};
+
+use crate::JsonObject;
+use crate::error::{Error, Result};
+
+/// The most bytes of a skill's body (skills-and-toolsets.md "스킬이란", hcx-adk's value).
+const MAX_BODY_BYTES: usize = 256 * 1024;
+/// The most bytes of one of a skill's files.
+const MAX_FILE_BYTES: usize = 256 * 1024;
+/// The longest skill name, in characters.
+const MAX_NAME_CHARS: usize = 64;
+/// The longest description, in characters.
+const MAX_DESCRIPTION_CHARS: usize = 1024;
+
+type LoaderFn = dyn Fn() -> BoxFuture<'static, std::result::Result<String, String>> + Send + Sync;
+
+/// A skill: a name, a description, a body and possibly files. Cheap to clone.
+#[derive(Clone)]
+pub struct Skill {
+    name: String,
+    description: String,
+    source: Source,
+    preload: bool,
+    /// The front matter's keys other than `name` and `description`, kept and not acted on.
+    front_matter: Arc<JsonObject>,
+}
+
+#[derive(Clone)]
+enum Source {
+    /// Made in code or read from a directory: the content is known.
+    Read(Arc<ReadContent>),
+    /// The body is fetched when it is read.
+    Lazy(Arc<LoaderFn>),
+}
+
+struct ReadContent {
+    body: String,
+    /// Sorted by path.
+    files: Vec<SkillFile>,
+    fingerprint: String,
+}
+
+impl Skill {
+    /// A skill made in code. It has no files.
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        let body = body.into();
+        let fingerprint = fingerprint(&body, &[]);
+        Self {
+            name: name.into(),
+            description: description.into(),
+            source: Source::Read(Arc::new(ReadContent {
+                body,
+                files: Vec::new(),
+                fingerprint,
+            })),
+            preload: false,
+            front_matter: Arc::default(),
+        }
+    }
+
+    /// Reads and checks `SKILL.md` and the text files under the directory. Anything that
+    /// breaks a rule refuses the whole skill (`INVALID_ARGUMENT`, the message says which).
+    ///
+    /// Links are not followed and are not listed, nor is a file or directory whose name
+    /// starts with `.`. A file that is not valid UTF-8 is not text and is not listed. Files under `scripts/` are listed like any text file and never run.
+    pub fn from_dir(path: impl AsRef<Path>) -> Result<Self> {
+        let root = path.as_ref();
+        let refuse = |rule: String| {
+            Error::invalid_argument(format!(
+                "the skill at `{}` is refused: {rule}",
+                root.display()
+            ))
+        };
+        let canonical_root = std::fs::canonicalize(root)
+            .map_err(|error| refuse(format!("its directory cannot be read: {error}")))?;
+        if !canonical_root.is_dir() {
+            return Err(refuse("it is not a directory".into()));
+        }
+        let dir_name = root
+            .file_name()
+            .or_else(|| canonical_root.file_name())
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| refuse("its directory has no name".into()))?
+            .to_owned();
+
+        let skill_md = root.join("SKILL.md");
+        match std::fs::symlink_metadata(&skill_md) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(refuse("`SKILL.md` must be a file, not a link".into())),
+            Err(_) => return Err(refuse("it has no `SKILL.md`".into())),
+        }
+        let text = std::fs::read_to_string(&skill_md)
+            .map_err(|error| refuse(format!("`SKILL.md` cannot be read as text: {error}")))?;
+        let SkillMd {
+            name,
+            description,
+            body,
+            front_matter,
+        } = read_skill_md(&text).map_err(refuse)?;
+        if name != dir_name {
+            return Err(refuse(format!(
+                "its name `{name}` is not the name of its directory, `{dir_name}`"
+            )));
+        }
+
+        let mut files = Vec::new();
+        collect_files(root, &canonical_root, root, &mut files).map_err(refuse)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let fingerprint = fingerprint(&body, &files);
+        let skill = Self {
+            name,
+            description,
+            source: Source::Read(Arc::new(ReadContent {
+                body,
+                files,
+                fingerprint,
+            })),
+            preload: false,
+            front_matter: Arc::new(front_matter),
+        };
+        skill
+            .validate()
+            .map_err(|error| refuse(error.message().to_owned()))?;
+        Ok(skill)
+    }
+
+    /// A skill whose body is fetched by `loader` when it is read, from the application's own
+    /// store. It has no files.
+    pub fn lazy<F, Fut, E>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        loader: F,
+    ) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<String, E>> + Send + 'static,
+        E: fmt::Display,
+    {
+        let loader: Arc<LoaderFn> = Arc::new(move || {
+            loader()
+                .map(|loaded| loaded.map_err(|error| error.to_string()))
+                .boxed()
+        });
+        Self {
+            name: name.into(),
+            description: description.into(),
+            source: Source::Lazy(loader),
+            preload: false,
+            front_matter: Arc::default(),
+        }
+    }
+
+    /// The body goes into the instructions and the skill leaves the list. Not on a lazy skill:
+    /// `Agent::build()` refuses that.
+    #[must_use]
+    pub fn preload(mut self) -> Self {
+        self.preload = true;
+        self
+    }
+
+    /// The name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The description: what the model reads in the list.
+    #[must_use]
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The front matter's other keys (`license`, `allowed-tools`, `compatibility`, ..), as JSON:
+    /// kept and not acted on (skills-and-toolsets.md "스킬이란"). Empty for a skill made in code
+    /// or a lazy one.
+    #[must_use]
+    pub fn front_matter(&self) -> &JsonObject {
+        &self.front_matter
+    }
+
+    /// Whether the body goes into the instructions.
+    #[must_use]
+    pub fn is_preloaded(&self) -> bool {
+        self.preload
+    }
+
+    /// Whether the body is fetched when it is read.
+    pub(crate) fn is_lazy(&self) -> bool {
+        matches!(self.source, Source::Lazy(_))
+    }
+
+    /// The fingerprint of the content as it was read. `None` for a lazy skill, whose
+    /// fingerprint is known only once [`load`](Self::load) fetched the body.
+    #[must_use]
+    pub fn fingerprint(&self) -> Option<&str> {
+        match &self.source {
+            Source::Read(content) => Some(&content.fingerprint),
+            Source::Lazy(_) => None,
+        }
+    }
+
+    /// The body, the paths of the readable text files, and the fingerprint of this version.
+    /// The error is a message for the model to read.
+    pub fn load(&self) -> BoxFuture<'_, std::result::Result<SkillContent, String>> {
+        match &self.source {
+            Source::Read(content) => futures::future::ready(Ok(SkillContent {
+                body: content.body.clone(),
+                files: content.files.iter().map(|file| file.path.clone()).collect(),
+                fingerprint: content.fingerprint.clone(),
+            }))
+            .boxed(),
+            Source::Lazy(loader) => {
+                let loading = loader();
+                async move {
+                    let body = loading.await?;
+                    if body.len() > MAX_BODY_BYTES {
+                        return Err(format!("the skill's body is over {MAX_BODY_BYTES} bytes"));
+                    }
+                    let fingerprint = fingerprint(&body, &[]);
+                    Ok(SkillContent {
+                        body,
+                        files: Vec::new(),
+                        fingerprint,
+                    })
+                }
+                .boxed()
+            }
+        }
+    }
+
+    /// One text file by a path listed in [`SkillContent::files`]. Looked up in the list made
+    /// when the skill was read: a model's path never reaches the file system.
+    #[must_use]
+    pub fn file(&self, path: &str) -> Option<&SkillFile> {
+        match &self.source {
+            Source::Read(content) => content
+                .files
+                .binary_search_by(|file| file.path.as_str().cmp(path))
+                .ok()
+                .map(|index| &content.files[index]),
+            Source::Lazy(_) => None,
+        }
+    }
+
+    /// Checks the name (lowercase ASCII letters, digits and hyphens, 1 to 64), the description
+    /// (not empty, at most 1,024 characters) and a known body (at most 256 KiB).
+    /// `INVALID_ARGUMENT` otherwise.
+    pub fn validate(&self) -> Result<()> {
+        let name_fits = !self.name.is_empty() && self.name.chars().count() <= MAX_NAME_CHARS;
+        let name_chars = self
+            .name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !(name_fits && name_chars) {
+            return Err(Error::invalid_argument(format!(
+                "skill name `{}` must be 1 to 64 lowercase letters, digits and hyphens",
+                self.name
+            )));
+        }
+        if self.description.trim().is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "skill `{}` needs a description",
+                self.name
+            )));
+        }
+        if self.description.chars().count() > MAX_DESCRIPTION_CHARS {
+            return Err(Error::invalid_argument(format!(
+                "the description of skill `{}` is over {MAX_DESCRIPTION_CHARS} characters",
+                self.name
+            )));
+        }
+        if let Source::Read(content) = &self.source
+            && content.body.len() > MAX_BODY_BYTES
+        {
+            return Err(Error::invalid_argument(format!(
+                "the body of skill `{}` is over {MAX_BODY_BYTES} bytes",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Skill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Skill")
+            .field("name", &self.name)
+            .field("lazy", &self.is_lazy())
+            .field("preload", &self.preload)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One readable text file of a skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillFile {
+    /// The path inside the skill's directory, with `/` between parts
+    /// (`references/format.md`).
+    pub path: String,
+    /// The text.
+    pub text: String,
+}
+
+/// What `read_skill` returns: the body, the readable text files, and the fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillContent {
+    /// The instructions.
+    pub body: String,
+    /// The paths of the readable text files, in order.
+    pub files: Vec<String>,
+    /// Lowercase hex SHA-256 over the body and the files.
+    pub fingerprint: String,
+}
+
+/// What a run's agent snapshot keeps of a skill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSnapshot {
+    /// The name.
+    pub name: String,
+    /// The description.
+    pub description: String,
+    /// The fingerprint when the run started. `None`: a lazy skill not loaded yet.
+    pub fingerprint: Option<String>,
+    /// Whether its body was in the instructions.
+    pub preloaded: bool,
+}
+
+/// Lowercase hex SHA-256 over the body, then for each file in path order its path, a NUL,
+/// its text and a NUL. The same on every pod.
+fn fingerprint(body: &str, files: &[SkillFile]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(body.as_bytes());
+    for file in files {
+        hasher.update(file.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(file.text.as_bytes());
+        hasher.update([0]);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            // Writing to a String cannot fail.
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// What a `SKILL.md` holds.
+struct SkillMd {
+    name: String,
+    description: String,
+    body: String,
+    /// Keys other than `name` and `description` (`allowed-tools`, `license`,
+    /// `compatibility` among them): kept, not acted on.
+    front_matter: JsonObject,
+}
+
+/// Reads a `SKILL.md`: front matter between `---` lines, then the body.
+fn read_skill_md(text: &str) -> std::result::Result<SkillMd, String> {
+    let (front, body) = split_front_matter(text)
+        .ok_or_else(|| "`SKILL.md` must start with front matter between `---` lines".to_owned())?;
+    let docs = YamlLoader::load_from_str(front)
+        .map_err(|error| format!("its front matter is not YAML: {error}"))?;
+    let front = docs
+        .first()
+        .filter(|doc| doc.as_hash().is_some())
+        .ok_or_else(|| "its front matter must be a mapping".to_owned())?;
+    let field = |key: &str| match &front[key] {
+        Yaml::String(value) => Ok(value.clone()),
+        Yaml::BadValue => Err(format!("its front matter has no `{key}`")),
+        _ => Err(format!("`{key}` in its front matter must be a string")),
+    };
+    let name = field("name")?;
+    let description = field("description")?;
+    let body = body.trim_start_matches(['\r', '\n']);
+    if body.len() > MAX_BODY_BYTES {
+        return Err(format!("its body is over {MAX_BODY_BYTES} bytes"));
+    }
+    let mut front_matter = JsonObject::new();
+    if let Some(hash) = front.as_hash() {
+        for (key, value) in hash {
+            let Some(key) = yaml_key(key) else { continue };
+            if key != "name" && key != "description" {
+                front_matter.insert(key, yaml_to_json(value));
+            }
+        }
+    }
+    Ok(SkillMd {
+        name,
+        description,
+        body: body.to_owned(),
+        front_matter,
+    })
+}
+
+/// A mapping key as a JSON key: a scalar's text. `None` for a key that is a list or a mapping.
+fn yaml_key(key: &Yaml) -> Option<String> {
+    match key {
+        Yaml::String(text) | Yaml::Real(text) => Some(text.clone()),
+        Yaml::Integer(number) => Some(number.to_string()),
+        Yaml::Boolean(flag) => Some(flag.to_string()),
+        Yaml::Null => Some("null".to_owned()),
+        _ => None,
+    }
+}
+
+/// A YAML value as JSON. A real number JSON cannot hold (`.inf`, `.nan`) stays text; an alias
+/// is null.
+fn yaml_to_json(value: &Yaml) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Yaml::String(text) => Value::String(text.clone()),
+        Yaml::Integer(number) => Value::from(*number),
+        Yaml::Real(text) => text
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(|| Value::String(text.clone()), Value::Number),
+        Yaml::Boolean(flag) => Value::Bool(*flag),
+        Yaml::Array(items) => Value::Array(items.iter().map(yaml_to_json).collect()),
+        Yaml::Hash(hash) => Value::Object(
+            hash.iter()
+                .filter_map(|(key, value)| Some((yaml_key(key)?, yaml_to_json(value))))
+                .collect(),
+        ),
+        Yaml::Null | Yaml::Alias(_) | Yaml::BadValue => Value::Null,
+    }
+}
+
+/// Splits `---\n<yaml>---\n<body>`. `None` when the text does not start with front matter.
+fn split_front_matter(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let rest = text.strip_prefix("---")?;
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))?;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return Some((&rest[..offset], &rest[offset + line.len()..]));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Adds the readable text files under `dir` to `files`. Links are not followed; a file must
+/// lie inside the skill's directory (skills-and-toolsets.md "스킬이란").
+fn collect_files(
+    root: &Path,
+    canonical_root: &Path,
+    dir: &Path,
+    files: &mut Vec<SkillFile>,
+) -> std::result::Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| format!("`{}` cannot be read: {error}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("`{}` cannot be read: {error}", dir.display()))?;
+        // Hidden files and directories (`.git`, `.DS_Store`) are not walked and not listed.
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        // `file_type` of a directory entry does not follow a link.
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("`{}` cannot be read: {error}", path.display()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_files(root, canonical_root, &path, files)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(relative) = relative_path(root, &path) else {
+            continue;
+        };
+        if relative == "SKILL.md" {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|error| format!("`{relative}` cannot be read: {error}"))?;
+        if !canonical.starts_with(canonical_root) {
+            return Err(format!("`{relative}` lies outside the skill's directory"));
+        }
+        if let Some(text) = read_text_file(&path, &relative)? {
+            files.push(SkillFile {
+                path: relative,
+                text,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The path under the skill's directory with `/` between parts, or `None` when a part is not
+/// valid UTF-8 (such a file cannot be named in a listing).
+fn relative_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// The file's text, or `None` when it is not valid UTF-8 and so not a text file. A text file
+/// over the size limit refuses the skill. At most one byte more than the limit is read, so a
+/// large file that is not text is skipped without being read whole.
+fn read_text_file(path: &Path, relative: &str) -> std::result::Result<Option<String>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("`{relative}` cannot be read: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("`{relative}` cannot be read: {error}"))?;
+    let too_large = bytes.len() > MAX_FILE_BYTES;
+    match String::from_utf8(bytes) {
+        Ok(_) if too_large => Err(format!("`{relative}` is over {MAX_FILE_BYTES} bytes")),
+        Ok(text) => Ok(Some(text)),
+        // Cut in the middle of a character: text that goes on past the limit.
+        Err(error) if too_large && error.utf8_error().error_len().is_none() => {
+            Err(format!("`{relative}` is over {MAX_FILE_BYTES} bytes"))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::error::ErrorCode;
+
+    use super::*;
+
+    /// A directory under the system's temporary directory, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("stonetread-skill-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn skill(&self, name: &str, skill_md: &str) -> PathBuf {
+            let dir = self.0.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), skill_md).unwrap();
+            dir
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MEETING_NOTES: &str = "---\nname: meeting-notes\ndescription: How to write up a meeting.\n---\n\n# Meeting notes\n\nWrite who came first.\n";
+
+    fn write(dir: &Path, path: &str, contents: &[u8]) {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn load(skill: &Skill) -> SkillContent {
+        futures::executor::block_on(skill.load()).unwrap()
+    }
+
+    #[test]
+    fn from_dir_reads_skill_md_and_its_text_files() {
+        let temp = TempDir::new();
+        let dir = temp.skill("meeting-notes", MEETING_NOTES);
+        write(&dir, "references/format.md", b"# Format\n");
+        write(&dir, "scripts/tidy.py", b"print('tidy')\n");
+        write(&dir, "assets/template.txt", "회의록".as_bytes());
+
+        let skill = Skill::from_dir(&dir).unwrap();
+        assert_eq!(skill.name(), "meeting-notes");
+        assert_eq!(skill.description(), "How to write up a meeting.");
+        let content = load(&skill);
+        assert_eq!(content.body, "# Meeting notes\n\nWrite who came first.\n");
+        assert_eq!(
+            content.files,
+            [
+                "assets/template.txt",
+                "references/format.md",
+                "scripts/tidy.py"
+            ]
+        );
+        assert_eq!(
+            skill.file("references/format.md").unwrap().text,
+            "# Format\n"
+        );
+        assert_eq!(content.fingerprint.len(), 64);
+        assert_eq!(skill.fingerprint(), Some(content.fingerprint.as_str()));
+    }
+
+    #[test]
+    fn the_name_must_match_the_directory() {
+        let temp = TempDir::new();
+        let dir = temp.skill("notes", MEETING_NOTES);
+        let error = Skill::from_dir(&dir).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(error.message().contains("not the name of its directory"));
+    }
+
+    #[test]
+    fn a_name_is_lowercase_letters_digits_and_hyphens_up_to_64() {
+        for good in ["tone", "meeting-notes", "v2", &"a".repeat(64)] {
+            Skill::new(good, "d", "b").validate().unwrap();
+        }
+        for bad in ["", "Tone", "meeting_notes", "회의", "a b", &"a".repeat(65)] {
+            let error = Skill::new(bad, "d", "b").validate().unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_description_is_required_and_at_most_1024_characters() {
+        assert!(Skill::new("tone", "", "b").validate().is_err());
+        assert!(Skill::new("tone", "  ", "b").validate().is_err());
+        Skill::new("tone", "말".repeat(1024), "b")
+            .validate()
+            .unwrap();
+        assert!(
+            Skill::new("tone", "말".repeat(1025), "b")
+                .validate()
+                .is_err()
+        );
+
+        let temp = TempDir::new();
+        let dir = temp.skill("tone", "---\nname: tone\n---\nbody\n");
+        assert!(
+            Skill::from_dir(&dir)
+                .unwrap_err()
+                .message()
+                .contains("description")
+        );
+    }
+
+    #[test]
+    fn a_body_over_256_kib_is_refused() {
+        let body = "x".repeat(MAX_BODY_BYTES + 1);
+        assert!(Skill::new("tone", "d", body.clone()).validate().is_err());
+        Skill::new("tone", "d", "x".repeat(MAX_BODY_BYTES))
+            .validate()
+            .unwrap();
+
+        let temp = TempDir::new();
+        let dir = temp.skill(
+            "tone",
+            &format!("---\nname: tone\ndescription: d\n---\n{body}"),
+        );
+        assert_eq!(
+            Skill::from_dir(&dir).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn a_text_file_over_256_kib_is_refused() {
+        let temp = TempDir::new();
+        let dir = temp.skill("meeting-notes", MEETING_NOTES);
+        write(
+            &dir,
+            "references/big.md",
+            "x".repeat(MAX_FILE_BYTES + 1).as_bytes(),
+        );
+        let error = Skill::from_dir(&dir).unwrap_err();
+        assert!(error.message().contains("references/big.md"));
+    }
+
+    #[test]
+    fn unknown_front_matter_keys_are_accepted() {
+        let temp = TempDir::new();
+        let dir = temp.skill(
+            "release",
+            "---\nname: release\ndescription: How to ship a release.\nlicense: MIT\nallowed-tools: Bash(git:*)\ncompatibility: claude-code\nmetadata:\n  owner: platform\n---\nShip it.\n",
+        );
+        let skill = Skill::from_dir(&dir).unwrap();
+        assert_eq!(load(&skill).body, "Ship it.\n");
+        assert_eq!(
+            serde_json::Value::Object(skill.front_matter().clone()),
+            serde_json::json!({
+                "license": "MIT",
+                "allowed-tools": "Bash(git:*)",
+                "compatibility": "claude-code",
+                "metadata": { "owner": "platform" },
+            })
+        );
+        assert!(Skill::new("tone", "d", "b").front_matter().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_not_followed() {
+        let temp = TempDir::new();
+        let outside = temp.0.join("secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        let dir = temp.skill("meeting-notes", MEETING_NOTES);
+        std::os::unix::fs::symlink(&outside, dir.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&temp.0, dir.join("up")).unwrap();
+
+        let skill = Skill::from_dir(&dir).unwrap();
+        assert_eq!(load(&skill).files, Vec::<String>::new());
+        assert!(skill.file("link.txt").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_md_that_is_a_link_is_refused() {
+        let temp = TempDir::new();
+        let real = temp.0.join("real.md");
+        std::fs::write(&real, MEETING_NOTES).unwrap();
+        let dir = temp.0.join("meeting-notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("SKILL.md")).unwrap();
+        assert!(Skill::from_dir(&dir).is_err());
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_not_listed() {
+        let temp = TempDir::new();
+        let dir = temp.skill("meeting-notes", MEETING_NOTES);
+        write(
+            &dir,
+            "assets/logo.png",
+            &[0x89, b'P', b'N', b'G', 0xff, 0xfe, 0x00],
+        );
+        let mut large = vec![0xff_u8; MAX_FILE_BYTES + 10];
+        large[0] = b'x';
+        write(&dir, "assets/large.bin", &large);
+        write(&dir, "notes.md", b"text");
+        let skill = Skill::from_dir(&dir).unwrap();
+        assert_eq!(load(&skill).files, ["notes.md"]);
+    }
+
+    #[test]
+    fn a_file_or_directory_whose_name_starts_with_a_dot_is_skipped() {
+        let temp = TempDir::new();
+        let dir = temp.skill("meeting-notes", MEETING_NOTES);
+        write(&dir, ".DS_Store", b"text");
+        write(&dir, ".git/config", b"[core]\n");
+        write(&dir, "references/.draft.md", b"draft");
+        write(&dir, "references/format.md", b"# Format\n");
+        let skill = Skill::from_dir(&dir).unwrap();
+        assert_eq!(load(&skill).files, ["references/format.md"]);
+        assert!(skill.file(".git/config").is_none());
+    }
+
+    #[test]
+    fn a_file_is_found_only_by_a_listed_path() {
+        let temp = TempDir::new();
+        let dir = temp.skill("meeting-notes", MEETING_NOTES);
+        write(&dir, "references/format.md", b"# Format\n");
+        let skill = Skill::from_dir(&dir).unwrap();
+        assert!(skill.file("references/format.md").is_some());
+        assert!(
+            skill
+                .file("../meeting-notes/references/format.md")
+                .is_none()
+        );
+        assert!(skill.file("./references/format.md").is_none());
+        assert!(skill.file("SKILL.md").is_none());
+        let absolute = dir.join("references/format.md");
+        assert!(skill.file(absolute.to_str().unwrap()).is_none());
+        assert!(skill.file("../x").is_none());
+    }
+
+    #[test]
+    fn the_fingerprint_is_stable_and_changes_with_the_content() {
+        let temp = TempDir::new();
+        let dir = temp.skill("meeting-notes", MEETING_NOTES);
+        write(&dir, "references/format.md", b"# Format\n");
+        let first = load(&Skill::from_dir(&dir).unwrap()).fingerprint;
+        let again = load(&Skill::from_dir(&dir).unwrap()).fingerprint;
+        assert_eq!(first, again);
+
+        write(&dir, "references/format.md", b"# Format, changed\n");
+        let changed = load(&Skill::from_dir(&dir).unwrap()).fingerprint;
+        assert_ne!(first, changed);
+
+        let code = Skill::new("tone", "d", "body");
+        assert_eq!(
+            load(&code).fingerprint,
+            load(&Skill::new("other", "e", "body")).fingerprint
+        );
+        assert_ne!(
+            load(&code).fingerprint,
+            load(&Skill::new("tone", "d", "body!")).fingerprint
+        );
+        assert!(
+            load(&code)
+                .fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_is_sha256_over_the_body_then_each_path_and_text() {
+        // printf 'body' | shasum -a 256
+        assert_eq!(
+            load(&Skill::new("tone", "d", "body")).fingerprint,
+            "230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5"
+        );
+        // printf 'bodyref.md\0text\0' | shasum -a 256
+        let temp = TempDir::new();
+        let dir = temp.skill("notes", "---\nname: notes\ndescription: d\n---\nbody");
+        write(&dir, "ref.md", b"text");
+        assert_eq!(
+            load(&Skill::from_dir(&dir).unwrap()).fingerprint,
+            "1af9a6c8352dca886eaf334745ff924ca2b8bc2874e3c623600d6c8a3a79846c"
+        );
+    }
+
+    #[test]
+    fn a_lazy_skill_loads_its_body_and_has_no_files() {
+        let skill = Skill::lazy("release", "How to ship a release.", || async {
+            Ok::<_, std::io::Error>("Ship it.".to_owned())
+        });
+        assert_eq!(skill.fingerprint(), None);
+        let content = load(&skill);
+        assert_eq!(content.body, "Ship it.");
+        assert_eq!(content.files, Vec::<String>::new());
+        assert_eq!(
+            content.fingerprint,
+            load(&Skill::new("x", "y", "Ship it.")).fingerprint
+        );
+        assert!(skill.file("anything").is_none());
+    }
+
+    #[test]
+    fn a_lazy_skill_whose_loader_fails_reports_the_message() {
+        let skill = Skill::lazy("release", "How to ship a release.", || async {
+            Err::<String, _>("the skill store did not answer")
+        });
+        let error = futures::executor::block_on(skill.load()).unwrap_err();
+        assert_eq!(error, "the skill store did not answer");
+    }
+
+    #[test]
+    fn a_skill_md_without_front_matter_is_refused() {
+        let temp = TempDir::new();
+        let dir = temp.skill("tone", "# Tone\n");
+        assert!(
+            Skill::from_dir(&dir)
+                .unwrap_err()
+                .message()
+                .contains("front matter")
+        );
+        let missing = temp.0.join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        assert!(
+            Skill::from_dir(&missing)
+                .unwrap_err()
+                .message()
+                .contains("SKILL.md")
+        );
+    }
+}
