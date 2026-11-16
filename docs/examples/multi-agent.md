@@ -2,10 +2,6 @@
 
 누가 답할지는 앱이 정한다. 한 thread의 run은 하나씩 돌고, 뒤의 agent가 앞의 답을 읽는다. 다시 부르기, 인스턴스끼리 넘기기, 멈추기.
 
-> **설계 스케치**
->
-> 아직 구현되지 않은 API다. 이름과 모양을 정하려고 쓴 예제다.
-
 Agent Navigator의 thread에는 사람 여럿과 인스턴스 여럿이 있다. 프레임워크의 run은 agent 하나의
 실행이다. 누가 답할지, 다음에 누구를 부를지는 앱이 정하고, 프레임워크는 한 thread의 run을 하나씩
 돌린다([결정 B](../design/decisions.md)).
@@ -32,7 +28,7 @@ impl Db {
         }
 
         // 그 밖에는 @이름으로 불린 인스턴스만, 메시지에 나온 순서대로.
-        let text = messages.iter().map(|m| m.text()).collect::<Vec<_>>().join("\n");
+        let text = messages.iter().map(Message::text).collect::<Vec<_>>().join("\n");
         let mut called: Vec<(usize, AgentKey)> = live
             .iter()
             .filter_map(|i| text.find(&format!("@{}", i.name)).map(|at| (at, i.key())))
@@ -100,7 +96,7 @@ messages
 ```rust
 // 사람의 이름은 글쓴이에 있다. 서버의 me.author()가 이것을 만든다.
 let jiyoung = Author::new("user:jiyoung").name("지영");
-Message::user("@검색봇 @정리봇 지난주 회의록 찾아서 세 줄로 정리해 줘").author(jiyoung)
+Message::user("@검색봇 @정리봇 지난주 회의록 찾아서 세 줄로 정리해 줘").author(jiyoung);
 
 // agent의 이름은 Instances::assemble에서 준다. 이 agent가 쓴 메시지에 붙는다.
 Agent::builder(start.agent().clone())   // "instance:search"
@@ -119,6 +115,7 @@ Message.user("@검색봇 @정리봇 지난주 회의록 찾아서 세 줄로 정
 return Agent(
     start.agent,        # "instance:search"
     name=inst.name,     # "검색봇"
+    model="qwen3.7-plus",   # 모델이 없으면 Agent(..)가 받지 않는다
     # ... 지침, 도구
 )
 ```
@@ -253,9 +250,11 @@ impl RunObserver for Handoff {
     }
 }
 
-// main에서
+// main에서. connect는 스키마를 올리지 않는다. migrate는 아직 올리지 않은 것만 올린다.
+let store = MysqlStore::connect(&url).await?;
+store.migrate().await?;
 let runtime = Runtime::builder()
-    .store(MysqlStore::connect(&url).await?)
+    .store(store)
     .model_provider(qwen_cloud()?)
     .agent_resolver(Instances::new(db.clone()))
     .observer("feed", Feed::new(db.clone()))
@@ -294,9 +293,11 @@ class Handoff:
             )
 
 
-# lifespan에서
+# lifespan에서. MysqlStore는 스키마를 올리지 않는다. migrate는 아직 올리지 않은 것만 올린다.
+store = MysqlStore(url)
+await store.migrate()
 async with Runtime(
-    store=MysqlStore(url),
+    store=store,
     model_providers=[qwen_cloud()],
     agent_resolver=Instances(db),
     observers={"feed": Feed(db), "handoff": Handoff(db)},
@@ -376,7 +377,7 @@ await runtime.run(thread, "instance:summary", requested_by=me.author, starts_aft
 
 | 멈출 때의 상태 | 일어나는 일 | 화면 |
 | --- | --- | --- |
-| 도는 run | 다음 쓰기 주기에 멈춘다. 쓰다 만 글은 화면에 나간 데까지 `metadata.stonetread.incomplete`를 달아 저장하고, 다 저장됐는데 덜 나간 글은 남은 부분을 한 번에 보낸 뒤 닫는다. 멈출 수 없는 도구의 호출은 `unknown`이 된다 | 쓰다 만 답은 나간 데까지 남는다. 결과 없는 도구 카드는 "중단됨", run은 `cancelled`로 끝난다 |
+| 도는 run | 다음 쓰기 주기에 멈춘다. 아직 나가기를 기다리던 글은 바로 내보내고, 쓰다 만 메시지는 그대로 `metadata.stonetread.incomplete`를 달아 저장한 뒤 닫는다. 도는 도구가 2초 안에 멈추지 않으면 그 호출은 `unknown`이 된다 | 쓰다 만 답은 받은 데까지 한 번에 나가고 그대로 남는다. 결과 없는 도구 카드는 "중단됨", run은 `cancelled`로 끝난다 |
 | 줄 선 run | 시작하지 않고 `cancelled`가 된다 | 시작한 적이 없어 보이던 것이 없다 |
 | observer | `Cancelled`를 받는다. `Handoff`는 넘기지 않는다 | |
 

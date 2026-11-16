@@ -2,10 +2,6 @@
 
 인스턴스가 일하는 방법(스킬)을 필요할 때 읽고, 소유자가 연결한 외부 계정(Agent Navigator의 커넥터)으로 만든 toolset으로 밖의 도구를 부른다. Agent Navigator의 회의 도우미로 따라간다.
 
-> **설계 스케치**
->
-> 아직 구현되지 않은 API다. 이름과 모양을 정하려고 쓴 예제다.
-
 설계는 [스킬과 toolset](../design/skills-and-toolsets.md)에 있다. 여기서는 Agent Navigator에서 그것을 어떻게
 쓰는지를 따라간다. 등장하는 것은 이렇다.
 
@@ -99,7 +95,10 @@ impl Instances {
         // 기본 스킬과 이름이 같으면 인스턴스의 것이 이긴다.
         for row in self.db.instance_skills(&inst.id).await? {
             let (db, id) = (self.db.clone(), row.id.clone());
-            let skill = Skill::lazy(&row.name, &row.description, move || db.skill_body(id.clone()));
+            let skill = Skill::lazy(&row.name, &row.description, move || {
+                let (db, id) = (db.clone(), id.clone());
+                async move { db.skill_body(id).await }
+            });
             by_name.insert(row.name, skill);
         }
 
@@ -112,10 +111,11 @@ impl Instances {
     }
 }
 
-// Instances::assemble 안에서. 지침, 모델, 메모리 도구는 앱의 기억 정책 페이지와 같다.
+// Instances::assemble 안에서. inst와 base(설치된 Agent의 기본값)는 앱의 기억 정책 페이지와 같다.
 Ok(Agent::builder(start.agent().clone())
     .name(&inst.name)
-    // ...
+    .model(inst.model.as_deref().unwrap_or(&base.model)) // 모델이 없으면 build()가 받지 않는다
+    // ... 지침과 메모리 도구는 앱의 기억 정책 페이지와 같다
     .skills(self.skills(&inst).await?)
     .toolsets(self.toolsets(&inst).await?)   // 아래 "toolset"
     .build()?)
@@ -156,10 +156,12 @@ class Instances:
 
     async def resolve(self, start: RunStart) -> Agent:
         inst = await self.db.active_instance(start.agent)
-        # ... 지침, 모델, 메모리 도구는 앱의 기억 정책 페이지와 같다.
+        base = await self.db.agent(inst.agent_id)  # 설치된 Agent의 기본값
+        # ... 지침과 메모리 도구는 앱의 기억 정책 페이지와 같다.
         return Agent(
             start.agent,
             name=inst.name,
+            model=inst.model or base.model,  # 모델이 없으면 Agent(..)가 받지 않는다
             skills=await self.skills(inst),
             toolsets=await self.toolsets(inst),   # 아래 "toolset"
         )
@@ -315,9 +317,10 @@ impl Instances {
                     .account(&conn.account) // 질문과 tool call에 실리고, 실행 직전에 다시 견준다
                     .account_owner(Author::new(&conn.owner)) // "user:jiyoung". 승인은 기본으로 이 사람이 한다
                     // 토큰은 앱이 갖고 있다. 이 agent(인스턴스)에 연결된 계정의 것을 호출마다 준다.
-                    .credentials(move |cx| {
+                    .credentials(move |req| {
                         let tokens = tokens.clone();
-                        async move { tokens.bearer_for(cx.agent(), "notion").await }
+                        // Result<Option<String>, ToolError>을 돌려준다. None이면 토큰 없이 보낸다
+                        async move { tokens.bearer_for(req.agent(), "notion").await }
                     })
                     .tools(["search", "fetch", "create_page"]) // 이 셋만 모델에 보인다
                     .gate(move |tool, _cx| match tool.name() {
@@ -348,9 +351,9 @@ NOTION_MCP = "https://mcp.notion.example/mcp"
 def notion(db, conn) -> McpToolset:
     """커넥터 하나(인스턴스에 연결된 소유자의 Notion 계정)로 만든 toolset."""
 
-    async def credentials(ctx):
+    async def credentials(req):
         # 토큰은 앱이 갖고 있다. 이 agent(인스턴스)에 연결된 계정의 것을 호출마다 준다.
-        return await db.tokens().bearer_for(ctx.agent, "notion")
+        return await db.tokens().bearer_for(req.agent, "notion")
 
     def gate(tool, ctx):
         if tool.name in ("search", "fetch"):
@@ -379,19 +382,26 @@ class Instances:
 - **gate를 주지 않으면 모든 호출이 승인을 거친다.** 여기서는 앱이 읽기 둘을 풀었다. toolset 도구를 여는 것은
   toolset의 gate뿐이다. 앱이 `Runtime`에 준 gate는 조이기만 한다. Notion 서버가 도구에 "읽기 전용" 표시를 붙여도
   그것으로 풀리지 않는다. 서버가 하는 말이라 믿을 수 없어서, gate 함수가 참고할 값으로만 넘어온다.
+- **`.credentials(f)`를 주면 `.account(label)`도 준다.** 없으면 `build()`가 받지 않는다(`INVALID_ARGUMENT`).
+  이름표가 그 호출이 누구의 계정으로 도는지를 말하고, 승인되었거나 결과를 모르는 호출을 다시 실행하기 전에 견주는
+  것도 그것이다. 고정 헤더만 쓰는 toolset에는 없어도 된다. 이 페이지의 toolset은 커넥터마다 계정을 이름표로 준다.
 - **토큰은 프레임워크에 남지 않는다.** agent 스냅숏에도, 이벤트에도, 로그에도 없다. 계정을 연결하는 화면,
-  OAuth, 토큰의 저장과 갱신은 앱의 것이다. 서버가 401을 주면 `credentials`를 한 번 더 부르고, 그래도 안
-  되면 그 호출은 `TOOLSET_UNAUTHORIZED` 오류가 도구 결과로 간다.
+  OAuth, 토큰의 저장과 갱신은 앱의 것이다. 서버가 401을 주면 `credentials`를 한 번 더 부르고(`req.refused()`가
+  참이다), 그래도 안 되면 그 호출은 `TOOLSET_UNAUTHORIZED` 오류가 도구 결과로 간다. 403이면 다시 묻지 않고 바로
+  그 오류다.
 - **도구 목록은 run이 시작할 때 정해진다.** 노트봇을 조립할 때 서버의 목록을 읽고, 고른 셋의 이름과 schema를
   agent 스냅숏에 적는다. run 도중에 서버의 도구가 바뀌어도 그 run은 시작할 때의 것을 쓴다. 호출 중에 서버가 그
   도구가 없다고 하면 그 호출은 `TOOLSET_TOOL_CHANGED`다.
 - **목록과 세션은 토큰마다 따로다.** 목록의 캐시와 옛 판의 세션은 서버의 주소, 고정 헤더, 계정의 이름표, 인증
   정보의 지문으로 가른다. 지문은 메모리에만 있다. 지영의 토큰과 다른 사람의 토큰은 목록도 세션도 나누지 않는다.
-  서버가 죽어 있을 때 쓰는 "마지막으로 읽은 목록"은 pod마다의 메모리라서, 노트봇이 이 toolset을 받는지는 어느
-  pod가 run을 시작하느냐에 따라 다를 수 있다.
-- **이름.** toolset의 이름(`notion`)에는 `__`를 쓸 수 없다. `notion__search` 같은 전체 이름이 서버 도구나 클라이언트
+  서버가 죽어 있을 때 쓰는 "마지막으로 읽은 목록"도 인증 정보마다이고 pod마다의 메모리라서, 노트봇이 이 toolset을
+  받는지는 어느 pod가 run을 시작하느냐에 따라 다를 수 있다. 그 목록은 서버가 답하지 않았을 때(붙지 못했다, 시간이
+  지났다, 429, 5xx)만 쓴다. 서버가 거절했거나(두 번째로 물은 뒤의 401, 403) 앱의 인증 정보 함수가 실패했거나 아무것도
+  주지 않았으면 쓰지 않는다.
+- **이름.** toolset의 이름(`notion`)은 영문자, 숫자, `_`, `-`로 61자까지이고 첫 글자는 영문자나 `_`다. `__`를 쓸 수
+  없고, `_`로 끝나도 안 된다. `notion__search` 같은 전체 이름이 서버 도구나 클라이언트
   도구의 이름과 같으면 그 run은 시작할 때 `TOOL_NAME_CONFLICT`로 실패한다.
-- `credentials`와 `gate`는 누가 시켰는지(`cx.requested_by()`)도 받는다. 이 toolset에서만 시킨 사람에 따라
+- `credentials`와 `gate`는 누가 시켰는지(`req.requested_by()`, `cx.requested_by()`)도 받는다. 이 toolset에서만 시킨 사람에 따라
   거절하고 싶으면 gate가 `Gate::deny(reason)`을 돌려준다. 모든 도구에 지킬 규칙(thread의 참여자인지 같은 것)은
   앱의 gate에 둔다([HTTP 서버에 붙이기](server.md)).
 - **목록을 얼마나 두는가.** 2026-07-28 판의 서버는 목록의 유효 시간(`ttlMs`)과 계정마다 다른지(`cacheScope`)를
@@ -417,9 +427,9 @@ fn github(db: &Db, conn: &ConnectorRow) -> Result<McpToolset, ResolveError> {
         .account(&conn.account) // "jiyoung"
         .account_owner(Author::new(&conn.owner))
         // 개인 액세스 토큰을 bearer 토큰으로 싣는다. 비밀은 credentials로만 준다.
-        .credentials(move |cx| {
+        .credentials(move |req| {
             let tokens = tokens.clone();
-            async move { tokens.bearer_for(cx.agent(), "github").await }
+            async move { tokens.bearer_for(req.agent(), "github").await }
         })
         .header("X-MCP-Toolsets", "repos,issues") // 이 두 묶음의 도구만 받는다
         .header("X-MCP-Readonly", "true")         // 읽기만 하는 도구
@@ -435,9 +445,9 @@ GITHUB_MCP = "https://api.githubcopilot.com/mcp/"
 
 
 def github(db, conn) -> McpToolset:
-    async def credentials(ctx):
+    async def credentials(req):
         # 개인 액세스 토큰을 bearer 토큰으로 싣는다. 비밀은 credentials로만 준다.
-        return await db.tokens().bearer_for(ctx.agent, "github")
+        return await db.tokens().bearer_for(req.agent, "github")
 
     return McpToolset(
         "github", GITHUB_MCP,
@@ -452,6 +462,26 @@ def github(db, conn) -> McpToolset:
 - `X-MCP-Readonly`는 서버가 읽기 도구만 내놓게 하는 요청이다. 그것을 믿고 gate를 연 것은 앱의 판단이다. 서버가
   붙인 도구 표시와 같이, 서버가 지키는지는 프레임워크가 알 수 없다.
 - 헤더에는 비밀을 두지 않는다. 비밀은 `credentials`로만 준다.
+
+### 알아 둘 것
+
+- **모델이 받지 못하는 도구는 빠진다.** 전체 이름(`notion__search` 같은 것)이 이름의 규칙(1~64자의 영문자, 숫자, `_`, `-`이고 첫 글자는 영문자나 `_`)에
+  맞지 않거나, 입력 schema가 객체의 schema(`"type": "object"`)가 아니거나, 32단계보다 깊거나, JSON으로 64 KiB를 넘는
+  도구는 그 run에 내놓지 않는다. 로그에 toolset, 도구, 까닭을 말하는 경고 하나가 남는다. 64개를 넘어 잘린 도구도
+  로그에만 보인다. 설명이 16 KiB를 넘으면 글자의 경계에서 자르고 표시를 붙인다.
+- **목록 하나의 한도.** 목록 하나는 도구 1000개, 도구 정의 8 MiB(JSON으로), 100쪽까지 읽는다. 넘으면 그 목록은 읽지
+  못한 것이다(`TOOLSET_UNAVAILABLE`). 보내지 못한 것이고, 마지막으로 읽은 목록을 쓰지 않는다.
+- **`.timeout(d)`이 묶는 것.** 호출 하나, 목록의 쪽 하나, 서버에 붙는 일 전체, 그리고 앱의 인증 정보 함수다. 그
+  함수가 시간 안에 토큰을 주지 않으면 그 목록 읽기나 호출은 보내지 않은 것이다. `.timeout(Duration::ZERO)`는
+  `build()`가 받지 않는다. `.tools([])`는 아무 도구도 내놓지 않는다.
+- **클라이언트와 목록은 인증 정보마다다.** 프로세스 안에서 나눠 쓰고, 인증 정보의 지문으로 가른다. 한 시간마다
+  새로 받는 토큰이면 한 시간마다 서버에 새로 붙고 목록을 새로 읽는다. 10분 동안 쓰지 않은 클라이언트는 버린다.
+- **클라이언트의 이름.** 붙을 때 서버에 주는 이름과 판(MCP `clientInfo`)은 Rust의 `.client_info(name, version)`으로
+  준다. 주지 않으면 `mcp-client`와 `0`이라서, 앱이 밝히지 않는 한 남의 서버는 앱이 어느 프레임워크 위에 있는지
+  모른다. 빈 이름은 `build()`가 받지 않는다. 이름과 판이 다른 toolset끼리는 클라이언트와 목록을 나누지 않는다.
+- **호출에 대한 503.** `Retry-After`가 없으면 결과를 모르는 것(`unknown`)이다. 서버 앞의 프록시는 요청을 넘긴 뒤에도
+  503으로 답하기 때문이다. `Retry-After`가 있으면 보내지 않은 것이다. 429는 언제나 보내지 않은 것이다.
+- **로그.** toolset의 로그는 target `stonetread_mcp`로 남는다. 앱의 tracing 설정에서 이 target을 고른다.
 
 ## 누가 승인하는가
 
@@ -635,18 +665,19 @@ async fn toolset_tool_waits_for_approval() -> anyhow::Result<()> {
         panic!("승인에서 멈춰야 한다: {:?}", result.outcome);
     };
     assert_eq!(asks[0].toolset.as_deref(), Some("notion"));
-    assert!(notion.calls().is_empty());
+    assert_eq!(notion.calls().len(), 0);
 
     // 2. 시킨 사람(민수)이 승인하려 하면 받지 않는다. 계정의 주인이 아니다. 아무것도 저장되지 않는다.
     let refused = runtime.answer(&thread, [Answer::approve(&asks[0].id)], &Author::user("minsu")).await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
-    assert!(notion.calls().is_empty());
+    assert_eq!(notion.calls().len(), 0);
 
     // 3. 계정의 주인(지영)이 승인하면 이어 가는 run이 toolset을 부르고 답한다.
     let resumed = runtime.answer(&thread, [Answer::approve(&asks[0].id)], &Author::user("jiyoung")).await?;
     let result = resumed.wait().await?;
     assert_eq!(result.text(), "페이지를 만들었습니다");
     assert_eq!(notion.calls().len(), 1);
+    model.assert_done(); // 남은 답도, 모자란 답도, 내놓지 않은 도구를 부른 답도 없다
 
     runtime.shutdown().await;
     Ok(())
@@ -678,6 +709,7 @@ async fn model_reads_a_skill() -> anyhow::Result<()> {
     assert!(requests[0].instructions().contains("meeting-notes"));
     assert!(!requests[0].instructions().contains("다음 회의 셋으로"));
     assert!(requests[1].messages().iter().any(|m| m.text().contains("다음 회의 셋으로")));
+    model.assert_done();
 
     runtime.shutdown().await;
     Ok(())
@@ -730,6 +762,7 @@ async def test_toolset_tool_waits_for_approval():
         result = await resumed.wait()
         assert result.text == "페이지를 만들었습니다"
         assert len(notion.calls) == 1
+        model.assert_done()  # 남은 답도, 모자란 답도, 내놓지 않은 도구를 부른 답도 없다
 
 
 @pytest.mark.asyncio
@@ -750,6 +783,7 @@ async def test_model_reads_a_skill():
         assert "meeting-notes" in first.instructions
         assert "다음 회의 셋으로" not in first.instructions
         assert any("다음 회의 셋으로" in m.text for m in second.messages)
+        model.assert_done()
 ```
 
 - 첫 테스트는 [도구와 승인](tools.md)의 승인과 같은 길을 toolset 도구로 탄다. 다른 것은 질문에 toolset과 계정이
@@ -758,6 +792,9 @@ async def test_model_reads_a_skill():
   승인이 두 번째 질문을 건너뛰는 것은 [앱 테스트하기](testing.md)에서 본다.
 - 둘째 테스트는 "본문은 미리 싣지 않는다"를 모델 요청으로 확인한다. `.preload()`를 붙이면 첫 요청의
   지침에 본문이 들어 있어야 한다.
+- 두 테스트 모두 `model.assert_done()`으로 끝난다. 정해 둔 답을 모두 썼고, 대본이 빈 채로 온 요청이 없고, 대본의
+  호출이 요청이 내놓은 도구만 불렀다는 것이다(`notion__create_page`, `read_skill`). 규칙은
+  [앱 테스트하기](testing.md#정해-둔-대로-답하는-모델)에 있다.
 
 ## 이 예제가 정한 것
 

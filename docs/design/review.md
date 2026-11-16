@@ -247,7 +247,8 @@
 - 예제 가운데 `quickstart.md`, `memory.md`, `testing.md`는 읽지 않았고, 나머지는 답, 승인, 멈추기, 인계, toolset의
   부분만 읽었다.
 - `design/naming.md`, `README.md`, `reference/` 아래의 문서.
-- Python 표면 자체, 그리고 출력부의 따라잡기 이벤트를 ag-ui-rust와 견주는 것.
+- Python 표면 자체, 그리고 출력부의 따라잡기 이벤트를 ag-ui-rust와 견주는 것. 뒤의 것은 2026-11-16에 했다:
+  출력부와 인계를 ag-ui-rust `138a1e0`에 견주었다([출력부](output.md#ag-ui-rust에서-쓰는-것)).
 - `schema_checks.sql`은 읽기만 하고 다시 돌리지 않았다.
 - 표준 클라이언트와 CopilotKit은 이번에 시험하지 않았다. 10번과 12번은 문서가 그 클라이언트에 대해 적은 것에
   기댄다.

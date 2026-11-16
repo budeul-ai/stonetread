@@ -1,23 +1,20 @@
 # HTTP 서버에 붙이기
 
-AG-UI 엔드포인트 다섯 개를 axum과 FastAPI로 만든다. Agent Navigator 서버의 모양이다.
-
-> **설계 스케치**
->
-> 아직 구현되지 않은 API다. 이름과 모양을 정하려고 쓴 예제다.
+AG-UI 엔드포인트 다섯 개와 run 하나의 상태를 읽는 엔드포인트를 axum과 FastAPI로 만든다. Agent Navigator 서버의 모양이다.
 
 StoneTread는 HTTP 서버를 갖지 않는다. 앱이 자기 서버(axum, FastAPI)에 엔드포인트를 만들고, 그
 안에서 `Runtime`을 부른다. 인증과 "이 사람이 이 대화를 볼 수 있는가"는 앱의 일이다.
 
-필요한 엔드포인트는 다섯이다.
+필요한 엔드포인트는 다섯이다. 여섯째는 run id만 가진 쪽(다시 연 페이지, 다른 pod의 일)을 위한 것이다.
 
 | 엔드포인트 | 하는 일 | 웹에서 |
 | --- | --- | --- |
 | `POST /threads/{id}/runs` | 메시지를 받고 run을 시작한다. 클라이언트가 가진 위치 다음의 이벤트를 SSE로 준다. 답할 수 없는 사람의 답이 들어 있으면 403, 기억을 내놓지 않은 질문에 기억하게 답했으면 400 | `agent.runAgent()` |
 | `POST /threads/{id}/messages` | run이 도는 중에 온 메시지와 질문의 답을 받고 run을 줄 세운다. SSE 없이 202를 돌려준다. 답할 수 없는 사람의 답이 들어 있으면 403, 기억을 내놓지 않은 질문에 기억하게 답했으면 400 | run이 도는 중에 보낼 때 |
-| `GET /threads/{id}/events` | thread에 붙는다. 놓친 것과 도는 run을 SSE로 준다 | `agent.connectAgent()` |
-| `GET /threads/{id}` | 지금까지의 메시지, 열린 질문, 공유 상태 | 화면을 처음 열 때 |
+| `GET /threads/{id}/events` | thread에 붙는다. 놓친 것과 도는 run을 SSE로 주고, 그 뒤에 다른 화면이 시작한 run도 준다. 화면이 떠나거나 서버가 닫는다고 알릴 때(`stonetread.closing`)까지 열려 있다 | `agent.connectAgent()` |
+| `GET /threads/{id}` | 지금까지의 메시지, 열린 질문, 공유 상태. JSON의 키는 camelCase다(`threadId`, `messages`, `pendingQuestions`, `state`) | 화면을 처음 열 때 |
 | `POST /threads/{id}/stop` | 도는 run과 줄 선 run을 멈춘다 | 중지 버튼 |
+| `GET /threads/{id}/runs/{run_id}` | run 하나의 지금 상태(`"running"`, `"succeeded"` 같은 문자열). 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run이면 404 | run id만 가진 화면이나 일 |
 
 ## 서버
 
@@ -25,9 +22,10 @@ StoneTread는 HTTP 서버를 갖지 않는다. 앱이 자기 서버(axum, FastAP
 
 ```rust
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use stonetread::RunRef;
 use stonetread::agui::{self, RunAgentInput};
 use stonetread::prelude::*;
 
@@ -42,8 +40,8 @@ struct After {
     after: Option<u64>, // 클라이언트가 적용한 마지막 순번
 }
 
-/// 요청을 받는다. 답할 수 없는 사람의 답이 들어 있으면 ANSWER_NOT_ALLOWED, 기억을 내놓지 않은 질문에
-/// "계속"이나 "항상"으로 답했으면 REMEMBER_NOT_OFFERED가 오고, 요청의 것은 메시지까지 아무것도 저장되지 않는다.
+/// 요청을 받는다. 답할 수 없는 사람의 답이 들어 있으면 `ANSWER_NOT_ALLOWED`, 기억을 내놓지 않은 질문에
+/// "계속"이나 "항상"으로 답했으면 `REMEMBER_NOT_OFFERED`가 오고, 요청의 것은 메시지까지 아무것도 저장되지 않는다.
 /// 승인은 기본으로 물은 run을 시킨 사람이나 toolset 계정의 주인이 한다.
 async fn receive(app: &App, thread: &ThreadId, request: &RunAgentInput, me: &User) -> Result<Received, ApiError> {
     match app.runtime.receive(thread, request, &me.author()).await {
@@ -59,12 +57,14 @@ async fn receive(app: &App, thread: &ThreadId, request: &RunAgentInput, me: &Use
 }
 
 /// 메시지를 받고, 답할 agent의 run을 시작하고, 이어지는 이벤트를 준다.
+/// 본문은 `agui::Input`으로 읽는다. 그냥 serde인 `Json`은 클라이언트가 보내는 본문 가운데
+/// 라이브러리가 받는 것(`forwardedProps: null`이 적힌 것, `Content-Type`이 없는 것)을 받지 않는다.
 async fn run(
     State(app): State<App>,
     me: User,
     Path(thread): Path<ThreadId>,
     Query(q): Query<After>,
-    Json(request): Json<RunAgentInput>,
+    agui::Input(request): agui::Input,
 ) -> Result<agui::Sse, ApiError> {
     app.db.require_member(&thread, &me).await?;
 
@@ -96,7 +96,7 @@ async fn post_message(
     State(app): State<App>,
     me: User,
     Path(thread): Path<ThreadId>,
-    Json(request): Json<RunAgentInput>,
+    agui::Input(request): agui::Input,
 ) -> Result<StatusCode, ApiError> {
     app.db.require_member(&thread, &me).await?;
     let received = receive(&app, &thread, &request, &me).await?;
@@ -119,13 +119,16 @@ async fn events(
     me: User,
     Path(thread): Path<ThreadId>,
     Query(q): Query<After>,
+    headers: HeaderMap,
 ) -> Result<agui::Sse, ApiError> {
     app.db.require_member(&thread, &me).await?;
-    let at = match q.after {
+    // ?after=가 없으면, 브라우저의 EventSource가 다시 붙을 때 싣는 Last-Event-ID를 위치로 읽는다.
+    let at = match q.after.or_else(|| agui::last_event_id(&headers)) {
         Some(seq) => Subscribe::after(seq), // 끊겼다 돌아왔다
         None => Subscribe::join(),          // 처음 붙는다
     };
-    Ok(agui::sse(app.runtime.subscribe(&thread, at.until_idle()).await?))
+    // until_idle을 붙이지 않는다. 열어 두어야 다른 화면이 나중에 시작한 run도 받는다.
+    Ok(agui::sse(app.runtime.subscribe(&thread, at).await?))
 }
 
 /// 화면을 처음 열 때 읽는 것.
@@ -144,12 +147,28 @@ async fn stop(State(app): State<App>, me: User, Path(thread): Path<ThreadId>) ->
     Ok(())
 }
 
+/// run 하나의 지금 상태. run id만 가진 쪽(다시 연 페이지, 다른 pod의 일)이 읽는다.
+async fn run_status(
+    State(app): State<App>,
+    me: User,
+    Path((thread, run)): Path<(ThreadId, RunId)>,
+) -> Result<Json<RunStatus>, ApiError> {
+    app.db.require_member(&thread, &me).await?;
+    // 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run은 RUN_NOT_FOUND(404)다.
+    let handle = app.runtime.run_handle(&RunRef { thread_id: thread, run_id: run }).await?;
+    // status는 handle을 만들 때 읽은 것이다. 끝나기를 기다리는 handler는 handle.wait()를 쓴다.
+    Ok(Json(handle.status))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let db = Db::connect(&std::env::var("DATABASE_URL")?).await?;
     let gate_db = db.clone();
+    // connect는 스키마를 올리지 않는다. migrate는 아직 올리지 않은 것만 올린다.
+    let store = MysqlStore::connect(&std::env::var("DATABASE_URL")?).await?;
+    store.migrate().await?;
     let runtime = Runtime::builder()
-        .store(MysqlStore::connect(&std::env::var("DATABASE_URL")?).await?)
+        .store(store)
         .model_provider(qwen_cloud()?)
         .agent_resolver(Instances::new(db.clone())) // 앱이 run마다 agent를 조립한다
         .observer("feed", Feed::new(db.clone()))    // observer는 이름으로 등록한다
@@ -170,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
     let router = Router::new()
         .route("/threads/{thread}", get(history))
         .route("/threads/{thread}/runs", post(run))
+        .route("/threads/{thread}/runs/{run}", get(run_status))
         .route("/threads/{thread}/messages", post(post_message))
         .route("/threads/{thread}/events", get(events))
         .route("/threads/{thread}/stop", post(stop))
@@ -178,9 +198,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
+            // prelude의 stonetread::shutdown_signal(). SIGTERM이나 Ctrl-C가 오면 끝난다. 앱이 따로 쓰지 않는다.
             shutdown_signal().await;
-            // HTTP 서버가 멈추기 전에 부른다. 돌리던 run을 내려놓고(다른 pod가 바로 가져간다),
-            // 이 pod의 구독을 끝내서 열린 SSE 응답이 닫힌다.
+            // HTTP 서버가 멈추기 전에 부른다. 이 pod의 구독을 먼저 끝내서 열린 SSE 응답을 닫고,
+            // 돌리던 run을 내려놓는다(다른 pod가 바로 가져간다).
             runtime.shutdown().await;
         })
         .await?;
@@ -194,9 +215,20 @@ async fn main() -> anyhow::Result<()> {
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from stonetread import AnswerNotAllowedError, Gate, MysqlStore, RememberNotOfferedError, Runtime, qwen_cloud
+from stonetread import (
+    SSE_HEADERS,
+    AnswerNotAllowedError,
+    Gate,
+    InvalidArgumentError,
+    InvalidIdError,
+    MysqlStore,
+    RememberNotOfferedError,
+    RunNotFoundError,
+    Runtime,
+    qwen_cloud,
+)
 
 
 @asynccontextmanager
@@ -210,8 +242,10 @@ async def lifespan(app: FastAPI):
             return Gate.deny("이 thread의 참여자가 시킨 일이 아니다")
         return Gate.open()
 
+    store = MysqlStore(os.environ["DATABASE_URL"])
+    await store.migrate()  # 아직 올리지 않은 스키마만 올린다. 이미 올라가 있으면 아무것도 하지 않는다
     async with Runtime(
-        store=MysqlStore(os.environ["DATABASE_URL"]),
+        store=store,
         model_providers=[qwen_cloud()],
         agent_resolver=Instances(db),  # 앱이 run마다 agent를 조립한다
         observers={"feed": Feed(db)},  # observer는 이름으로 등록한다
@@ -227,21 +261,27 @@ app = FastAPI(lifespan=lifespan)
 
 
 def sse(chunks) -> StreamingResponse:
-    return StreamingResponse(chunks, media_type="text/event-stream")
+    # Rust의 응답과 같은 헤더(cache-control, x-accel-buffering)다. 프록시가 스트림을 모아 두지 않게 한다.
+    return StreamingResponse(chunks, media_type="text/event-stream", headers=SSE_HEADERS)
 
 
-async def receive(runtime, thread: str, request: dict, me: User):
+async def receive(runtime, thread: str, request: Request, me: User):
     """답할 수 없는 답이나 기억을 내놓지 않은 질문에 기억하게 한 답이 있으면 아무것도 저장되지 않는다."""
+    # 본문을 바이트로 넘긴다. request: dict로 받으면 FastAPI가 JSON Content-Type이 없는 본문에
+    # handler를 부르기도 전에 422로 답한다. Rust의 agui::Input처럼 그런 본문도 읽는다.
+    body = await request.body()
     try:
-        return await runtime.receive(thread, request, by=me.author)  # 확인한 사람. id와 이름
+        return await runtime.receive(thread, body, by=me.author)  # 확인한 사람. id와 이름
     except AnswerNotAllowedError:
         raise HTTPException(403, "이 질문에 답할 수 없습니다")
     except RememberNotOfferedError:
         raise HTTPException(400, "이 질문은 기억하게 답할 수 없습니다")
+    except (InvalidIdError, InvalidArgumentError):
+        raise HTTPException(400, "AG-UI 요청이 아닙니다")  # 읽지 못하는 본문이나 틀린 id. Rust의 agui::Input도 400이다
 
 
 @app.post("/threads/{thread}/runs")
-async def run(thread: str, request: dict, after: int | None = None, me: User = Depends(current_user)):
+async def run(thread: str, request: Request, after: int | None = None, me: User = Depends(current_user)):
     """메시지를 받고, 답할 agent의 run을 시작하고, 이어지는 이벤트를 준다."""
     db, runtime = app.state.db, app.state.runtime
     await db.require_member(thread, me)
@@ -260,7 +300,7 @@ async def run(thread: str, request: dict, after: int | None = None, me: User = D
 
 
 @app.post("/threads/{thread}/messages", status_code=202)
-async def post_message(thread: str, request: dict, me: User = Depends(current_user)):
+async def post_message(thread: str, request: Request, me: User = Depends(current_user)):
     """run이 도는 중에 사람이 보낸 메시지와 질문의 답을 받는다. SSE는 없다."""
     db, runtime = app.state.db, app.state.runtime
     await db.require_member(thread, me)
@@ -274,23 +314,47 @@ async def post_message(thread: str, request: dict, me: User = Depends(current_us
 
 
 @app.get("/threads/{thread}/events")
-async def events(thread: str, after: int | None = None, me: User = Depends(current_user)):
+async def events(
+    thread: str,
+    after: int | None = None,
+    last_event_id: str | None = Header(None),  # Last-Event-ID 헤더
+    me: User = Depends(current_user),
+):
     """thread에 붙는다. 다른 화면이 시작한 run도 여기로 온다."""
     await app.state.db.require_member(thread, me)
-    return sse(app.state.runtime.sse(thread, after=after, until_idle=True))
+    # ?after=가 없으면, 브라우저의 EventSource가 다시 붙을 때 싣는 Last-Event-ID를 위치로 읽는다.
+    value = (last_event_id or "").strip()
+    if after is None and value.isascii() and value.isdigit():
+        after = int(value)
+    # until_idle을 주지 않는다. 열어 두어야 다른 화면이 나중에 시작한 run도 받는다.
+    return sse(app.state.runtime.sse(thread, after=after))
 
 
 @app.get("/threads/{thread}")
 async def history(thread: str, me: User = Depends(current_user)):
     """화면을 처음 열 때 읽는 것."""
     await app.state.db.require_member(thread, me)
-    return await app.state.runtime.snapshot(thread)  # AG-UI 모양의 dict
+    return await app.state.runtime.snapshot(thread)  # Rust의 응답과 같은 camelCase JSON의 dict. 그대로 돌려준다
 
 
 @app.post("/threads/{thread}/stop")
 async def stop(thread: str, me: User = Depends(current_user)):
     await app.state.db.require_member(thread, me)
     await app.state.runtime.cancel_thread(thread)
+
+
+@app.get("/threads/{thread}/runs/{run_id}")
+async def run_status(thread: str, run_id: str, me: User = Depends(current_user)):
+    """run 하나의 지금 상태. run id만 가진 쪽(다시 연 페이지, 다른 pod의 일)이 읽는다."""
+    await app.state.db.require_member(thread, me)
+    try:
+        # 이 프로세스가 시작하지 않은 run도 store에서 읽는다
+        handle = await app.state.runtime.run_handle(thread, run_id)
+    except RunNotFoundError:
+        raise HTTPException(404, "그런 run이 없습니다")
+    except InvalidIdError:
+        raise HTTPException(400, "id가 틀렸습니다")
+    return handle.status  # "running" 같은 문자열. 끝나기를 기다리려면 await handle.wait()
 ```
 
 ## 한 요청이 지나가는 길
@@ -321,6 +385,68 @@ run을 시킨 사람, toolset 계정의 주인이 있으면 그 주인) 요청�
 
 같은 thread를 연 다른 화면은 `GET /threads/t1/events`로 같은 이벤트를 같은 순번으로 받는다.
 
+### 요청의 본문
+
+`/runs`와 `/messages`의 본문은 AG-UI의 `RunAgentInput`이다. `threadId`, `runId`, `messages`가 있어야 한다. 표준
+클라이언트는 셋을 언제나 보내고, 서버는 앞의 둘을 보지 않는다(thread는 경로의 것이고, 응답의 run은 서버의 id를
+갖는다). `forwardedProps`와 `state`가 `null`이면 없는 것으로 읽는다. `agui::Input`은 본문을 16 MiB까지 읽는다. 그보다 큰 본문을 받을 route는
+`.layer(Extension(agui::InputLimit::mib(n)))`로 한도를 바꾼다. 한도를 넘는 본문에는 413으로 답한다.
+
+응답의 `runId` 가운데 둘은 선 위에만 있고 빈칸을 품는다. 감싸는 run의 `news <uuid>`와 따라잡기의
+`catch-up <thread> <위치>`다. 둘 다 StoneTread가 저장하는 run이 아니다([출력부](../design/output.md#run이-아닌-소식)).
+화면이 `runId`를 URL이나 로그의 키에 넣는다면 인코딩한다.
+
+화면의 승인 카드에서 온 답은 `resume`에 실려 온다. 열린 interrupt 하나에 항목 하나다.
+
+```json
+{
+  "threadId": "t-1",
+  "runId": "r-7",
+  "messages": [],
+  "resume": [
+    {"interruptId": "<question id>", "status": "resolved", "payload": {"approved": true, "remember": "thread"}}
+  ]
+}
+```
+
+- `interruptId`는 질문의 id다(`PendingQuestion`의 `id`).
+- `"status": "cancelled"`인 항목은 건너뛴다. 아무것에도 답하지 않고, 질문은 열린 채다.
+- 승인은 `{"approved": true}`다. 기억하게 내놓은 질문이면 `"remember": "thread"`나 `"always"`를 더할 수 있다.
+  `{"approved": false}`는 거절이고 `"reason"`을 함께 실을 수 있다. `resolved`인데 `payload`가 없으면 승인을 거절한
+  것이다.
+- 표준 클라이언트는 열린 interrupt마다 항목을 하나씩 보낸다. 두 agent의 승인이 열려 있을 때 하나에 답하면 다른
+  하나는 `cancelled`로 온다. 그래서 `cancelled`를 거절로 읽지 않는다.
+
+## 오류를 HTTP 상태로
+
+`Runtime`의 부름이 돌려주는 오류 가운데 요청을 보낸 쪽의 잘못인 것과, 이 예제의 `ApiError`가 바꾸는 HTTP
+상태다. 나머지는 서버의 잘못이라 500이다.
+
+| 코드 | 어디서 | 상태 |
+| --- | --- | --- |
+| `INVALID_ID`, `INVALID_ARGUMENT` | 모든 부름 | 400 |
+| `REMEMBER_NOT_OFFERED` | `receive`, `answer` | 400 |
+| `ANSWER_NOT_ALLOWED` | `receive`, `answer` | 403 |
+| `THREAD_NOT_FOUND`, `RUN_NOT_FOUND` | `cancel`, `run_handle`, run handle에서 읽기 | 404 |
+| `QUESTION_NOT_PENDING` | `answer` | 409 |
+| `THREAD_ARCHIVED` | `run`, `receive`, `append`, `answer` | 409 |
+| `THREAD_DELETED` | `run`, `receive`, `subscribe`, `snapshot` | 410 |
+| `SHUT_DOWN` | 이 프로세스가 `shutdown()`을 마친 뒤, 실행부가 필요한 모든 부름 | 503 |
+| 그 밖 | | 500 |
+
+아무도 쓴 적이 없는 thread의 `cancel_thread`는 멈출 것이 없으니 `Ok(())`이고, 그 thread의 `snapshot`과
+`subscribe`는 빈 thread를 준다. 그래서 화면을 처음 연 사람이 중지를 눌러도 404가 되지 않는다. `SHUT_DOWN`은
+배포로 내려가는 pod의 것이다. 503을 받은 클라이언트는 다른 pod로 다시 보낸다([운영](operations.md#내릴-때)).
+
+### 스트림이 닫힐 때
+
+- **서버가 내려갈 때.** `shutdown()`이 이 pod의 구독을 끝내면, 열린 SSE 응답은 `CUSTOM` `stonetread.closing`
+  (`{"reason": "shutdown", "lastEventSeq": <위치>}`)을 보내고 끝난다. 화면은 `Last-Event-ID`로 다시 붙고, 다른 pod가
+  답한다. 내려가는 동안 새로 연 `/events`나 `/runs`의 스트림은 503이다(`SHUT_DOWN`).
+- **thread를 지웠을 때.** 그 thread의 스트림은 `"reason": "thread_deleted"`로 끝난다. 다시 붙으면 410이다.
+- **말없이 끊길 때.** 죽은 pod는 아무것도 보내지 못한다. 그래서 `/events`의 스트림이 끝나거나, run 요청의 스트림이
+  run 안에서 끝나면 화면은 다시 붙는다.
+
 ## 일하는 중에 보내기
 
 검색봇이 도는 중에 사람이 "작년 것도"라고 더 쓰거나, agent가 기다리지 않고 물은 질문에 답할 때다.
@@ -330,7 +456,7 @@ run을 시킨 사람, toolset 계정의 주인이 있으면 그 주인) 요청�
 중에 false가 된다. 실제 클라이언트로 확인했다
 ([도는 run에 온 입력과 기다리지 않는 질문](../design/mid-run-input.md#일하는-중에-화면이-보내는-방법)).
 
-- **받는 것은 `/runs`와 같다.** 요청의 모양도 `RunAgentInput`이고 `receive`와 `run`을 부르는 것도 같다.
+- **받는 것은 `/runs`와 같다.** 요청의 모양도 `RunAgentInput`이고(본문은 같은 `agui::Input`으로 읽는다) `receive`와 `run`을 부르는 것도 같다.
   다른 것은 SSE를 돌려주지 않는다는 것뿐이다. 그 화면에는 이미 열린 스트림(자기가 시작한 run의 응답이나
   thread 구독)이 있어서, 보낸 메시지와 그 뒤의 일은 그 스트림으로 온다.
 - **`received.answers`와 `received.messages`.** 메시지의 `metadata.stonetread.questionId`에 질문의 id가
@@ -395,6 +521,9 @@ class ThreadAgent extends HttpAgent {
   서버가 기다릴 것이 없어진다. axum에서는 `with_graceful_shutdown` 안에서 부른다. uvicorn은 열린
   연결이 닫힌 뒤에야 lifespan을 나가므로, Python에서는 `handle_signals=True`가 신호를 받는 즉시
   `shutdown`을 시작하고 그다음 원래의 신호 처리기를 부른다.
+- **run은 id로 다시 잡는다.** 다시 연 페이지나 다른 pod는 run을 시작할 때 받은 handle을 갖지 않는다.
+  `run_handle`은 store를 한 번 읽어, 어느 프로세스가 시작한 run이든 handle을 준다. `current_status()`와 `wait()`도
+  그 handle로 쓴다. 읽기만 하므로 `shutdown()` 뒤에도 된다(`wait()`는 그때 끝난 run의 결과만 주고, 아니면 `SHUT_DOWN`이다).
 - **`Runtime`은 값싸게 복제되는 핸들이어야 한다.** 요청마다 핸들러에 넘겨진다.
 - **Python 앱의 HTTP 서버는 앱이 고른다.** StoneTread는 서버를 띄우지 않고 SSE 바이트를 내는
   `runtime.sse(...)`만 준다([결정 E](../design/decisions.md)).

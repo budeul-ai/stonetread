@@ -182,13 +182,18 @@ toolset 도구, 클라이언트 도구, Python으로 쓴 도구, 프레임워크
 - **앱의 gate는 I/O를 해도 된다.** 참여자인지, 이 agent를 쓸 수 있는지를 DB에서 본다. 그래서 비동기다.
   도구의 gate는 인자만 보는 동기 함수다. 호출마다 불리므로 앱이 필요하면 캐시한다.
 - **gate가 실패하면 거절이다.** 앱의 gate가 오류를 내면 그 호출은 "권한을 확인하지 못했다"로 거절되고
-  run은 계속된다. 예외로 run을 끝내지 않는다.
+  run은 계속된다. 예외로 run을 끝내지 않는다. 그 글은 `stonetread::sentences::PERMISSION_NOT_CHECKED`이고, 예외를 낸
+  Python의 gate도 같은 글로 거절된다. gate가 내놓은 기억의 키가 id의 규칙에 맞지 않는 것도 gate의
+  실패다. 어느 gate가 주었든, 그 질문이 실제로 물을 것이든 아니든, 처음 볼 때든 다시 볼 때든 같은 거절이다.
+- **도구의 `approval()`과 `gate(f)`를 함께 쓰면** 더 엄한 쪽이다(거절, 입력, 승인, 연다의 차례). 부른 차례는
+  상관없다.
 - **입력을 받는 질문은 승인을 겸한다.** 도구의 gate가 `Gate::input`으로 묻고 앱의 gate도 물으면 질문은
   도구의 것 하나다. 사람이 그 호출에 답했다는 것이 동의다. 그래서 그 질문은 `gates_call`이고, 답할 수 있는
   사람은 승인과 같다(Q4).
 - **클라이언트 도구와 프레임워크의 도구에는 거절만 한다.** 앱의 gate는 클라이언트 도구 호출과 프레임워크의
   도구(`ask_user`, `read_skill`, `read_skill_file`)에는 거절만 할 수 있다. "묻는다"고 답하면 그 호출은 "이 도구에는
-  승인을 물을 수 없다"로 거절된다.
+  승인을 물을 수 없다"로 거절된다. 기다리는 `ask_user`가 사람에게 묻는 것은 그 도구가 하는 일이지 gate의 결정이
+  아니다. gate를 지난 클라이언트 도구 호출과 기다리는 `ask_user`는 `allowed_by = gate`로 적힌다.
 - **이 함수 하나가 hcx-adk의 세 층을 대신한다.** capability(이 agent는 메일을 보내지 못한다), host
   authorization(이 사람은 이 일을 시킬 수 없다), permission policy의 Deny가 모두 여기서 나온다.
 
@@ -199,16 +204,24 @@ toolset 도구, 클라이언트 도구, Python으로 쓴 도구, 프레임워크
 - **실행하는 것은 저장된 호출이다.** 답이 오면 `st_tool_calls`의 인자를 그대로 실행한다. 모델이 다시
   만들지 않는다. 질문과 tool call은 하나씩 묶여 있고, 답은 먼저 온 하나만 받고, `approved`에서 `running`으로
   가는 것은 질문마다 한 번이다.
-- **실행 직전에 넷을 다시 본다.** 승인된 호출을 이어 가는 run이 실행하기 전에 본다.
+- **실행 직전에 넷을 다시 본다.** 호출의 첫 시작이 아닌 시작마다 이 차례로 본다: 승인된 호출을 이어 가는 run이
+  실행할 때, 그리고 결과를 모르는 호출을 다시 실행할 때마다다(`idempotent`인 것도, 인계 뒤의 같은 run에서든 나중
+  run에서든). 싸고 로컬인 것이 먼저이고, I/O를 할 수 있는 gate가 마지막이다.
 
-| 다시 보는 것 | 아니면 |
-| --- | --- |
-| 도구가 지금도 그 agent에 붙어 있는가 | 거절: "도구가 더는 없다". toolset 도구면 `TOOLSET_TOOL_CHANGED` |
-| 그 도구의 입력 schema가 물은 run의 agent 스냅숏에 있던 것과 같은가 | 거절: `TOOLSET_TOOL_CHANGED`. 호출을 보내지 않는다 |
-| gate가 지금은 거절하는가. 저장된 인자로 gate 둘을 다시 부른다 | 거절: gate가 준 이유 |
-| toolset의 계정이 질문에 보여 준 계정과 같은가 | 거절: `TOOLSET_ACCOUNT_CHANGED`. 아무것도 보내지 않는다 |
+| 차례 | 다시 보는 것 | 아니면 |
+| --- | --- | --- |
+| 1 | 도구가 지금도 그 agent에 붙어 있는가 | 서버 도구면 거절: "이 도구는 더 없다". toolset 도구면 `TOOLSET_TOOL_CHANGED`. 그 run이 그 toolset의 목록을 읽지 못했으면 `TOOLSET_UNAVAILABLE`이고 호출은 `failed`다 |
+| 2 | 그 도구의 입력 schema가 그 호출을 만든 run의 agent 스냅숏에 있던 것과 같은가 | 서버 도구면 거절: "승인한 뒤에 도구가 바뀌었다". toolset 도구면 `TOOLSET_TOOL_CHANGED`. 호출을 보내지 않는다 |
+| 3 | toolset의 계정이 질문에 보여 준 계정과 같은가 | 거절: `TOOLSET_ACCOUNT_CHANGED`. 아무것도 보내지 않는다 |
+| 4 | gate가 지금은 거절하는가. 저장된 인자로 gate 둘을 다시 부른다 | 거절: gate가 준 이유 |
 
-- **다시 볼 때 묻지는 않는다.** gate가 다시 "묻는다"고 해도 이미 승인된 호출이다. 통과하는 것은 거절뿐이다.
+다시 볼 때의 거절은 `denied`이고 이유는 `error`에 있다. `TOOLSET_UNAVAILABLE`만 `failed`다. 도구는 이름과 입력
+schema만 견준다. 설명, 제목, 출력 schema, 서버가 붙인 표시는 견주지 않는다: 질문은 이름과 저장된 인자를 보여 주고,
+표시는 믿지 않는다.
+
+- **다시 볼 때 묻지는 않는다.** gate가 다시 "묻는다"고 해도, 사람이 승인한 호출과 기억한 승인이 연 호출은 그대로
+  지난다(기억한 승인이 연 것은 그 승인으로). 막는 것은 거절뿐이다. gate가 연 호출은 사람이 승인한 적이 없으므로,
+  다시 실행하려는데 gate가 이제 "묻는다"고 하면 다시 실행하지 않고 모델은 "결과를 모른다"를 읽는다.
 - 앱의 gate는 이때 누가 승인했는지를 볼 수 있다(`cx.approved_by()`). 승인한 사람이 그사이에 권한을 잃었으면
   거절할 수 있다.
 
@@ -253,11 +266,16 @@ Q4 전에는 프레임워크가 정하지 않고 앱의 엔드포인트가 정�
 - **답할 사람이 답하지 않으면** 질문은 다른 질문처럼 만료로 닫히거나, run이나 thread를 중지할 때 닫힌다.
   만료는 묻는 코드가 정한다: `Gate::approval(..).expires_in(d)`, `Gate::input(..).expires_in(d)`,
   `Question::new(..).expires_in(d)`(Python `expires_in=`). 주지 않으면 `Runtime`의 `question_timeout`이고, 그것도 기본은
-  없다. 답할 수 있는 사람이 한 명으로 좁아지므로 승인에는 만료를 주는 것이 좋다. 승인이나 `retry`가 만료되면
-  질문과 호출이 `expired`가 되고, 모델이 그것을 받으며(승인이면 승인이 만료되어 실행하지 않았다는 것), 거절 뒤와
-  같이 그 agent의 run이 줄에 서서 이어 간다.
-- **클라이언트 도구의 결과는 이 확인을 지나지 않는다.** 결과는 화면에서 일어난 일을 알리는 글이고, 누구의
-  권한도 쓰지 않는다. thread의 참여자가 쓰는 메시지와 같은 무게다. 먼저 온 것만 받는 규칙을 그대로 둔다.
+  없다. 답할 수 있는 사람이 한 명으로 좁아지므로 승인에는 만료를 주는 것이 좋다. 답이 호출을 실행시키는 질문(승인,
+  gate가 물은 입력, 다시 실행할지 묻는 질문)이 만료되면 질문과 호출이 `expired`가 되고, 모델이 그것을 받으며(승인이면
+  승인이 만료되어 실행하지 않았다는 것, 입력이면 입력이 제때 오지 않아 실행하지 않았다는 것, 다시 실행할지 묻는
+  질문이면 결과를 모르고 다시 실행할지 아무도 답하지 않아 다시 실행하지 않았다는 것), 거절 뒤와 같이 그
+  agent의 run이 줄에 서서 이어 간다.
+- **클라이언트 도구의 결과는 기본으로 막지 않는다.** 결과는 화면에서 일어난 일을 알리는 글이고, 누구의 권한도
+  쓰지 않는다. thread의 참여자가 쓰는 메시지와 같은 무게라서 앱이 들여보낸 사람이면 누구나 보낼 수 있다. 앱이
+  `may_answer`를 주었으면 사람이 `receive`로 보낸 결과도 답처럼 본다(클라이언트 도구의 질문과
+  `Answer::reply(question_id, 결과의 글)`). 안 되면 요청이 `ANSWER_NOT_ALLOWED`로 실패하고 아무것도 저장하지 않는다.
+  사람이 없는 `submit_tool_results`(앱 자신의 부름)는 보지 않는다. 먼저 온 것만 받는 규칙은 그대로다.
 
 ### 승인을 기억한다 (Q5)
 
@@ -265,7 +283,8 @@ toolset 도구는 기본이 승인이다. 기억이 없으면 같은 것을 매�
 
 **답은 넷이다.** 거절, 한 번, 이 thread에서 계속, 항상. 뒤의 둘은 **묻는 코드가 내놓았을 때만** 고를 수
 있다. gate가 `Gate::approval(..).remember(key)`로 물으면 질문에 "기억할 수 있다"가 실리고, 화면이 단추를
-더 그린다. 내놓지 않은 질문에 "항상"으로 답하면 받지 않는다(`REMEMBER_NOT_OFFERED`).
+더 그린다. 내놓지 않은 질문에 "항상"으로 답하면 받지 않는다(`REMEMBER_NOT_OFFERED`). 거절에 기억을 붙여도,
+승인이 아닌 질문에 붙여도 같다. 승인이 아닌 gate에 `.remember(key)`를 붙이면 아무 일도 하지 않는다.
 
 **기억한 승인은 행 하나다**(`st_grants`). 무엇에 맞는지가 다섯 가지로 정해진다.
 
@@ -278,7 +297,7 @@ toolset 도구는 기본이 승인이다. 기억이 없으면 같은 것을 매�
 | 어디서 | 이 thread, 또는 모든 thread | 답한 사람 |
 
 - **키는 코드가 고른다.** 도구 여럿이 같은 키를 주면 한 번의 동의가 그 도구들을 덮는다. hcx-adk의 group이
-  하던 일이다. 인자를 키에 넣으면("이 저장소에 push") 범위가 좁아진다. 도구의 뜻이 바뀌어 다시 묻고 싶으면
+  하던 일이다. 키는 id와 같은 규칙(공백 없는 인쇄할 수 있는 ASCII 1~128자)이고, 계정은 255자까지다. 인자를 키에 넣으면("이 저장소에 push") 범위가 좁아진다. 도구의 뜻이 바뀌어 다시 묻고 싶으면
   키를 바꾼다.
 - **agent의 지침에는 묶지 않는다.** 프롬프트를 고쳐도 "항상 허용"은 남는다. hcx-adk의 grant가 약해진
   자리다.
@@ -303,7 +322,7 @@ toolset 도구는 기본이 승인이다. 기억이 없으면 같은 것을 매�
 - **설정 화면.** 앱은 기억한 승인을 읽고(`grants`), 거두고(`revoke_grant`), 질문 없이 미리 넣을 수
   있다(`grant`). 미리 넣는 것은 hcx-adk의 group이 하던 "설정 화면에서 동의"다. 미리 넣을 때는 누구의 일에
   맞는지(`.requested_by(author)` 또는 `.any_requester()`)와 어디서 맞는지(`.thread(&thread)` 또는 `.every_thread()`)를
-  반드시 말한다. 빠지면 오류다. 만료 시각은 `.expires_at(t)`로 준다.
+  반드시 말한다. 빠지면 오류다. 수명은 `.expires_in(d)`로 준다. 저장소는 `expires_at = 지금 + expires_in`을 적는다.
 - **열려 있던 다른 질문은 그대로다.** 기억한 승인이 생겨도 이미 열린 질문을 대신 닫지 않는다. 사람이 보지
   않은 호출이 실행되지 않게 한다.
 
@@ -324,7 +343,9 @@ toolset 도구는 기본이 승인이다. 기억이 없으면 같은 것을 매�
 
 toolset은 계정 하나로 붙는다. 그 계정이 누구의 것인지를 toolset에 적을 수 있게 한다.
 
-- **`.account(label)`** 은 비밀이 아닌 이름표이고 질문에 실린다.
+- **`.account(label)`** 은 비밀이 아닌 이름표이고 질문에 실린다. 다시 볼 때 견주는 것이 이 이름표라서,
+  `.credentials(f)`로 호출마다 인증 정보를 받는 toolset에는 이름표가 있어야 한다. 없으면 `McpToolset::build()`가
+  `INVALID_ARGUMENT`다. 고정 헤더만 쓰는 toolset에는 없어도 된다.
 - **`.account_owner(author)`** 는 그 계정의 주인이다. 질문에 함께 실리고, 승인의 기본 답하는
   사람이 된다(Q4). 화면은 "지영님의 승인을 기다린다"를 그릴 수 있고, 앱은 누구의 피드에 올릴지 안다.
 - **계정은 tool call에 적힌다**(`st_tool_calls.account`). 호출이 gate를 지날 때 적으므로 gate가 연 호출에도
@@ -341,7 +362,7 @@ toolset은 계정 하나로 붙는다. 그 계정이 누구의 것인지를 tool
 
 | 알고 싶은 것 | 어디에 있나 |
 | --- | --- |
-| 어떻게 허용됐는가 | `st_tool_calls.allowed_by`: `gate`(gate가 열었다), `approval`(사람이 승인했다), `grant`(기억한 승인) |
+| 어떻게 허용됐는가 | `st_tool_calls.allowed_by`: `gate`(gate가 열었다. gate를 지난 클라이언트 도구 호출과 기다리는 `ask_user`도), `approval`(사람이 승인했다), `grant`(기억한 승인) |
 | 어느 기억한 승인인가 | `st_tool_calls.grant_id` |
 | 누가 승인했는가, 언제, 무엇이라 답했는가 | `st_questions.answered_by`, `answered_at`, `answer` |
 | 누가 기억하게 했고 누가 거뒀는가 | `st_grants.granted_by`, `question_id`, `revoked_by`, `revoked_at` |
@@ -358,11 +379,18 @@ toolset은 계정 하나로 붙는다. 그 계정이 누구의 것인지를 tool
   방법으로 하려 하지 말라는 것.
 - **사람이 거절했을 때.** 사람이 거절했다는 것과 이유. 사람이 다시 말하기 전에는 같은 뜻의 일을 다시
   시도하지 말라는 것. 둘은 다른 문장이다.
-- **승인이 만료됐을 때.** 승인이 만료되어 실행하지 않았다는 것.
+- **승인이 만료됐을 때.** 승인이 만료되어 실행하지 않았다는 것. gate가 물은 입력이 만료됐으면 입력이 제때 오지 않아
+  실행하지 않았다는 것.
+- **사람이 승인해서 실행했을 때.** 결과는 `{"approved": true, "result": ..}`이고, 실패했으면 `"result"` 대신
+  `"error"`다([결정 12](decisions.md)). gate나 기억한 승인으로 연 호출은 도구의 결과 그대로다.
 - **결과를 모를 때.** 결과를 알 수 없다는 것. 사람이 다시 실행하지 않기로 했으면 다시 실행하지 않았다는 것.
 - **묻는 것은 시스템이다.** 승인을 거칠 수 있는 도구가 있는 agent의 지침 끝에 한 줄을 붙인다: 승인이 필요한
   일은 도구를 그냥 부르면 되고, 사람에게는 시스템이 묻는다. 말로 먼저 허락을 구하면 사람이 두 번 답하게
-  된다. OpenBot이 0.3.3에서 고친 것이다.
+  된다. OpenBot이 0.3.3에서 고친 것이다. "승인을 거칠 수 있는 도구가 있다"는 서버 도구 가운데 gate나
+  `approval()`이 있는 것이 있거나, toolset 도구가 하나라도 붙어 있거나, 앱의 gate가 있다는 뜻이다.
+
+모델에게 가는 글은 엔진의 영어 상수이고, 이 문서는 무엇을 알리는지만 정한다
+([실행부](runtime.md#모델이-듣는-말)).
 
 ## 네 가지 경우
 
@@ -388,7 +416,7 @@ toolset은 계정 하나로 붙는다. 그 계정이 누구의 것인지를 tool
      +-- 민수가 카드를 누른다 --> may_answer: 주인이 아니다 --> ANSWER_NOT_ALLOWED
      +-- 지영이 "이 thread에서 계속"으로 승인한다 --> 답과 기억한 승인을 함께 쓴다
      v
-   노트봇의 다음 run: 다시 본다(도구, gate, 계정) --> 지영의 토큰으로 실행 --> 민수에게 답한다
+   노트봇의 다음 run: 다시 본다(도구, schema, 계정, gate) --> 지영의 토큰으로 실행 --> 민수에게 답한다
          tool call: allowed_by = approval, account = jiyoung@example.com
          도구가 읽는 cx.approved_by() = 지영, cx.requested_by() = 민수
 ```
@@ -454,7 +482,7 @@ let runtime = Runtime::builder()
     })
     // 주지 않으면 기본 규칙이다: 계정의 주인, 없으면 시킨 사람.
     .may_answer(|question: &PendingQuestion, answer: &Answer, by: &Author| {
-        let allowed = match (&question.account_owner, answer.remember()) {
+        let allowed = match (&question.account_owner, answer.remember) {
             (Some(owner), _) => owner == by,                    // 남의 계정을 쓰는 일은 주인만
             (None, Some(Remember::Always)) => false,            // 주인 없는 "항상"은 받지 않는다
             (None, _) => question.requested_by.as_ref() == Some(by),
@@ -565,19 +593,19 @@ thread 화면에서 답하면 `resume`에 `{"approved": true, "remember": "threa
 | 하는 일 | Rust | Python |
 | --- | --- | --- |
 | 기억한 승인을 읽는다 | `grants(GrantQuery::new().granted_by(&me)) -> Vec<Grant>` | `grants(granted_by=me) -> list[Grant]` |
-| 질문 없이 넣는다 | `grant(NewGrant::new(agent, key).account(..).requested_by(author)` 또는 `.any_requester()`, `.thread(&thread)` 또는 `.every_thread()`, `.granted_by(&me)`, 있어도 없어도 되는 `.expires_at(t)`) `-> Grant` | `grant(agent, key, account=…, requested_by=…` 또는 `any_requester=True`, `thread=…` 또는 `every_thread=True`, `granted_by=me`, `expires_at=…) -> Grant` |
+| 질문 없이 넣는다 | `grant(NewGrant::new(agent, key).account(..).requested_by(author)` 또는 `.any_requester()`, `.thread(&thread)` 또는 `.every_thread()`, `.granted_by(&me)`, 있어도 없어도 되는 `.expires_in(d)`) `-> Grant` | `grant(agent, key, account=…, requested_by=…` 또는 `any_requester=True`, `thread=…` 또는 `every_thread=True`, `granted_by=me`, `expires_in=…`(초나 `timedelta`)) `-> Grant` |
 | 거둔다 | `revoke_grant(grant.id, &me)` | `revoke_grant(grant.id, by=me)` |
 | 도구가 승인한 사람을 읽는다 | `cx.approved_by() -> Option<&Author>` | `ctx.approved_by` |
 
 `Grant`의 필드는 `id`, `agent`, `key`, `account`, `requested_by`, `any_requester`, `thread`, `granted_by`,
-`question_id`, `created_at`, `expires_at`, `revoked_at`이다.
+`question_id`, `created_at`, `expires_at`, `revoked_at`, `revoked_by`이다.
 
 **새 오류**
 
 | 코드 | 뜻 |
 | --- | --- |
 | `ANSWER_NOT_ALLOWED` | 이 사람은 이 질문에 답할 수 없다. 아무것도 저장되지 않았다 |
-| `REMEMBER_NOT_OFFERED` | 기억하게 내놓지 않은 질문에 "계속"이나 "항상"으로 답했다 |
+| `REMEMBER_NOT_OFFERED` | 기억하게 내놓지 않은 질문에 "계속"이나 "항상"으로 답했다. 거절에 기억을 붙이거나, 승인이 아닌 질문에 붙여도 이것이다 |
 | `TOOLSET_ACCOUNT_CHANGED` | 승인한 뒤에 toolset의 계정이 바뀌었다. 호출은 보내지 않았다 |
 
 ## 저장소에 바뀌는 것
@@ -644,9 +672,9 @@ SELECT id FROM st_grants
 
 ### 확인한 것
 
-2026-11-15에 MySQL 9.7.4의 빈 DB에 스키마 6차 초안을 올리고 `crates/stonetread-store/tests/schema_checks.sql`의
-스물여덟 묶음을 돌렸다. 권한의 규칙은 17번부터 23번까지와 25번, 26번이다. 실패해야 하는 문장은 모두 실패했고, 나머지는 모두
-원하는 대로 나왔다.
+MySQL 9.7.4의 빈 DB에 스키마 6차 초안을 올리고 `crates/stonetread-store/tests/schema_checks.sql`의
+스물아홉 묶음을 돌린다. 권한의 규칙은 17번부터 23번까지와 25번, 26번이다. 실패해야 하는 문장은 모두 실패하고, 나머지는 모두
+원하는 대로 나온다.
 
 | | 확인한 것 | 결과 |
 | --- | --- | --- |
@@ -660,11 +688,13 @@ SELECT id FROM st_grants
 | 25 | "누가 시키든"은 따로 된 컬럼이다. 빈 시킨 사람은 언제나 그것과 함께 가고(어기면 3819), 시킨 사람이 없는 run에는 "누가 시키든"인 행만 맞는다 | 원하는 대로 |
 | 26 | 결과를 모르는 호출: 한 번의 다시 실행을 호출에 세고, "다시 실행할까"는 키와 종류가 따로 있으며, 호출마다 하나뿐이다 | 원하는 대로 |
 
+gate, `may_answer`, 다시 보기는 `stonetread-engine`에 구현되어 있고 그 시험이 본다: gate와 더 엄한 쪽이 이기는 규칙,
+기억한 승인, 승인된 호출을 실행하기 전과 다시 실행할 때마다의 네 가지 다시 보기, 기본 규칙과 `may_answer`로 정하는
+누가 답할 수 있는가. facade의 시험이 예제 페이지를 그대로 돌려 보고, MCP toolset의 시험이 엔진을 거쳐 계정이나
+schema가 바뀐 호출이 아무것도 보내기 전에 거절되는 것을 본다.
+
 ### 확인하지 못한 것
 
-- gate, `may_answer`, 다시 보기는 설계다. 엔진이 아직 없어 돌려 보지 않았다.
-- 표준 AG-UI 클라이언트가 `resume`에 `remember`를 실어 보내는지는 확인하지 않았다. `resume`의 값은 앱이
-  정하는 JSON이라 실릴 것으로 본다. 구현할 때 `conformance/agui-client`에 물음 하나를 더한다.
 - 답할 수 없는 사람의 화면에도 interrupt가 열려 보인다. 표준 클라이언트는 열린 interrupt가 있으면 새
   메시지를 막는다([출력부](output.md)). 그 사람의 화면이 카드를 어떻게 그리고 입력을 어떻게 둘지는 웹에서
   정해야 한다. 질문에 실린 계정의 주인과 시킨 사람으로 그릴 수 있다.
@@ -678,8 +708,8 @@ SELECT id FROM st_grants
 | --- | --- |
 | Q1. 거절하는 gate | `Gate::deny(reason)`을 넣는다. 실행하지 않고, 묻지 않고, 이유가 모델에게 간다 |
 | Q2. 앱의 gate | Runtime에 함수 하나. 모든 도구 호출이 지나가고, 조이기만 한다. I/O를 해도 된다. 실패하면 거절이다 |
-| Q3. 실행 직전에 다시 보기 | 승인된 호출을 실행하기 전에 도구, gate, 계정을 다시 본다. 마지막 검토 뒤로는 도구의 입력 schema도 본다(넷). 통과하는 것은 거절뿐이고 다시 묻지 않는다. 승인 질문은 도구와 인자를 보여 준다 |
-| Q4. 누가 답할 수 있는가 | 기본은 계정의 주인, 없으면 시킨 사람, 둘 다 없으면 아무도. 앱이 `may_answer`로 바꾼다. `receive`의 `resume`과 `answer()`가 같은 확인을 지난다 |
+| Q3. 실행 직전에 다시 보기 | 승인된 호출을 실행하기 전에, 그리고 결과를 모르는 호출을 다시 실행하기 전에 도구, gate, 계정을 다시 본다. 마지막 검토 뒤로는 도구의 입력 schema도 본다(넷. 도구, schema, 계정, gate의 차례). 통과하는 것은 거절뿐이고 다시 묻지 않는다. 승인 질문은 도구와 인자를 보여 준다 |
+| Q4. 누가 답할 수 있는가 | 기본은 계정의 주인, 없으면 시킨 사람, 둘 다 없으면 아무도. 앱이 `may_answer`로 바꾼다. `receive`의 `resume`과 `answer()`, 그리고 사람이 `receive`로 보낸 클라이언트 도구의 결과가 같은 확인을 지난다 |
 | Q5. 승인을 기억하기 | 한 번, 이 thread에서 계속, 항상. 묻는 코드가 내놓을 때만 고를 수 있다. agent, 키, 계정, 시킨 사람, 어디서로 맞춘다. 거절을 넘지 못한다. 첫 구현에 넣는다 |
 | Q6. 계정 | toolset에 계정의 주인을 적는다(`.account_owner`). 계정을 tool call에 적고, 실행 직전에 같은지 본다 |
 | Q7. 기록 | tool call에 `allowed_by`, `grant_id`, `account`, 상태 `denied`. 도구는 `cx.approved_by()`를 읽는다. 감사 테이블은 두지 않는다 |

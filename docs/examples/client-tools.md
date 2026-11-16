@@ -2,10 +2,6 @@
 
 브라우저가 실행하는 도구. 웹이 요청에 실어 보내고, 모델이 부르면 run이 끝나고, 브라우저가 실행한 결과로 다음 run이 이어 간다.
 
-> **설계 스케치**
->
-> 아직 구현되지 않은 API다. 이름과 모양을 정하려고 쓴 예제다.
-
 클라이언트 도구는 사용자의 화면이 실행하는 도구다. Agent Navigator에서는 nodeul이 화면을 움직이는 데
 쓴다. 서버에는 이 도구의 실행 코드가 없다. 서버는 도구의 이름과 설명을 모델에게 보여 주고, 모델이
 부르면 화면이 실행할 때까지 기다린다.
@@ -39,7 +35,8 @@
 run이 3에서 끝나기 때문에 화면이 도구를 실행하는 동안 서버에 붙잡혀 있는 것이 없다. 승인과 같다.
 결과가 올 때까지 nodeul의 다음 run은 줄에서 기다린다. 다른 agent의 run은 먼저 돈다. 열린 승인과 같은
 규칙이다([결정 H](../design/decisions.md)). `client_tool_timeout`(기본 60초)이 지나도 결과가 없으면 그
-호출은 `expired`가 되고, 결과는 "화면이 답하지 않았다"이며, 넘어간다. 이 시계는 thread에 열린 interrupt(기다리는
+호출은 `expired`가 된다. 만료가 run을 새로 줄 세우지는 않는다. 줄에서 기다리던 nodeul의 run이 있으면 그 run이,
+없으면 nodeul의 다음 run이 그 호출의 결과로 화면이 제때 결과를 보내지 않았다(실행됐는지는 모른다)는 것을 적고 읽는다. 이 시계는 thread에 열린 interrupt(기다리는
 승인, 입력, `retry`)가 없는 동안에만 간다. 표준 클라이언트는 interrupt에 모두 답하기 전에는 아무것도 보내지 않기
 때문이다. 그래서 그 질문의 만료 시각은 처음에 비어 있고, 열린 interrupt가 없으면 질문을 만들 때, 있으면 마지막
 interrupt를 닫는 답이 정한다. 시계가 가는 중에 기다리는 interrupt가 생기면 시계가 멈추고(`expires_at`이 다시
@@ -61,7 +58,7 @@ async fn run(
     me: User,
     Path(thread): Path<ThreadId>,
     Query(q): Query<After>,
-    Json(request): Json<RunAgentInput>,
+    agui::Input(request): agui::Input, // 본문은 HTTP 서버에 붙이기처럼 agui::Input으로 읽는다
 ) -> Result<agui::Sse, ApiError> {
     app.db.require_member(&thread, &me).await?;
 
@@ -101,13 +98,14 @@ SCREEN_TOOLS = {"open_page", "show_message"}  # 브라우저가 실행하는 도
 
 
 @app.post("/threads/{thread}/runs")
-async def run(thread: str, request: dict, after: int | None = None, me: User = Depends(current_user)):
+async def run(thread: str, request: Request, after: int | None = None, me: User = Depends(current_user)):
     db, runtime = app.state.db, app.state.runtime
     await db.require_member(thread, me)
 
     # 질문의 답, 브라우저가 실행한 도구의 결과, 새 메시지를 함께 받는다.
     # 결과가 있으면 그 도구를 부른 agent의 run이 줄에 선다(received.continued).
-    received = await receive(runtime, thread, request, me)  # 403이나 400이면 아무것도 저장되지 않는다
+    # receive는 HTTP 서버에 붙이기의 것이다. 본문을 바이트로 읽어 넘긴다. 403이나 400이면 아무것도 저장되지 않는다
+    received = await receive(runtime, thread, request, me)
 
     # 화면을 움직이는 도구는 nodeul과 둘이 하는 thread에만 준다(규칙 10).
     client_tools = []
@@ -125,12 +123,24 @@ async def run(thread: str, request: dict, after: int | None = None, me: User = D
   thread의 run이나, 요청을 손으로 만든 사람이 도구를 끼워 넣지 못한다.
 - **결과는 사람이 쓴 말만큼만 믿는다.** 도구의 결과는 브라우저가 보낸 글이다. 모델에게는 결과로
   가지만, 서버가 확인한 사실이 아니다.
-- **이어 가는 run은 물려받는다.** 줄 선 run이 없어 새로 생기면, 도구를 부른 run의 클라이언트 도구와
-  시킨 사람(`requested_by`)을 그대로 가져가고, 자기가 이어 가는 run으로 그 run을 적는다. 같은 사람이 시킨 run이 이미 줄
-  서 있었다면 그
-  run은 자기 요청을 지키고, 클라이언트 도구가 없을 때만 도구를 부른 run의 것을 받는다. 어느 쪽이든
-  이어 가는 run에 `open_page`가 있어서, 결과를 넘기는 요청에서 앱이 다시 고를 것이 없다. 승인 뒤에
-  이어 가는 run도 같다.
+- **이어 가는 run이 받는 것.** 줄 선 run이 없어 새로 생기면, 그 run은 도구를 부른 run의 시킨 사람(`requested_by`)을
+  가져가고, 자기가 이어 가는 run으로 그 run을 적는다. 클라이언트 도구는 도구를 부른 run이 내놓은 것 안에서만 정해진다.
+  결과나 답을 실은 `/runs` 요청이 만든 run은 그 가운데 그 요청의 `tools`가 아직 대는 것만 받는다(정의는 도구를 부른
+  run의 것이다). 도구를 부른 run이 `[a, b]`를 내놓았고 요청이 `[b, c]`를 대면 `b`이고, `tools: []`이면 하나도 없다.
+  `answer()`, `append`, `submit_tool_results`나 주기적인 점검이 만든 run은 목록을 받지 않으므로 그것을 모두 지킨다. 같은
+  사람이 시킨 run이 이미 줄 서 있다가 이어 가는 run이 되거나 그런 run에 `run()`이나 `/runs` 요청이 합쳐질 때도, 그
+  목록은 좁히기만 한다. 도구를 부른 run이 내놓지 않은 도구는 어떤 길로도 더해지지 않는다. 이미 도는 run의 클라이언트
+  도구는 바뀌지 않는다. 이 예제에서는 이어 가는 run에 `open_page`가 그대로 있어서, 결과를 넘기는 요청에서 앱이 다시
+  고를 것이 없다. 승인 뒤에 이어 가는 run도 같다.
+- **그래서 `run()`에서 거르는 것으로 충분하다.** 이어 가는 run은 도구를 부른 run의 것을 넘지 못하므로, handler가
+  `run()`에 클라이언트 도구를 넘기지 않은 thread에서는 그 일을 이어 가는 어떤 run도 클라이언트 도구를 받지 않는다. 답과
+  함께 화면이 무엇을 보내든 그렇다. 앱이 `receive` 앞에서 요청의 `tools`를 따로 지울 필요가 없다(규칙 10).
+- **빈 목록은 "없다"이다.** 받은 클라이언트 도구는 비어 있어도 그 run의 것이다. 빈 목록이면 클라이언트 도구를
+  하나도 내놓지 않고, 물려받지도 않는다. 그래서 위의 handler가 nodeul과 둘이 하는 thread가 아닐 때 넘기는
+  `Vec::new()`(Python `client_tools = []`)는 "이 thread에는 화면의 도구가 없다"는 뜻이다(규칙 10). 목록을 아예
+  받지 않은 것(`.client_tools(..)`를 부르지 않은 `RunRequest`, Python `client_tools=None`이나 뺀 것)은 다르다. 그 run이
+  멈춘 단계를 이어 가면 물은 run의 클라이언트 도구를 모두 지키고, 이어 가는 것이 없으면 클라이언트 도구가 없다.
+  목록을 받은 run은 아무것도 이어 가지 않으면 그 목록을 그대로 쓰고, 이어 가면 위처럼 그 목록으로 좁힌다.
 - **결과와 새 메시지가 함께 와도 된다.** 사람이 도구가 도는 사이에 쓴 메시지는 `received.messages`에,
   결과로 줄에 선 run은 `received.continued`에 있다. 하나도 버리지 않는다.
 - **`receive`는 기다리던 호출의 결과만 받는다.** 클라이언트가 함께 보낸 나머지 메시지(서버가 쓴
@@ -248,17 +258,21 @@ print(result.text)   # "봄 행사 프로젝트를 열었습니다."
   승인이 열려 있는 동안에는 `open_page`의 시계가 가지 않는다. 승인에 답한 뒤부터 간다.
 - **화면의 요청으로 시작하지 않은 run.** 클라이언트 도구는 `run()`에 넘긴 run만 받고, 그 run을 이어
   가는 run이 물려받는다. 앱은 화면의 요청에서 받은 `received.client_tools`만 걸러서 넘긴다. observer가 다른
-  agent를 불러 시작한 run에는 넘기지 않으므로, 실행할 화면이 없는 호출이 생기지 않는다.
+  agent를 불러 시작한 run에는 넘기지 않는다. 그런 run은 멈춘 단계를 이어 가는 run이 되었을 때만 물은 run의 것을
+  물려받고, 이어 가는 것이 없으면 클라이언트 도구가 없다. 그래서 실행할 화면이 없는 호출이 생기지 않는다.
 - **결과가 두 번 올 때.** 화면 둘이 같은 호출을 실행하면 결과가 둘이다. 먼저 온 것이 이기고 뒤의 것은
   버린다. 오류가 아니다. thread에 없는 호출을 가리키는 결과는 `TOOL_CALL_NOT_FOUND` 오류다.
 - **결과가 오지 않을 때.** 브라우저가 닫혔다면 nodeul의 다음 run은 결과를 기다리며 줄에 남고, 다른
   agent의 run은 먼저 돈다. `client_tool_timeout`이 지나면 pod들이 몇 초마다 도는
-  점검(`RunQueue`)에서 그 호출을 찾아, 호출을 `expired`로 두고 결과를 "화면이 답하지 않았다"로 적으며 thread가
-  넘어간다. 그 뒤에 온 결과는 버린다.
+  점검(`RunQueue`)에서 그 호출을 찾아 `expired`로 둔다. 결과는 그때 적지 않고 run도 줄 세우지 않는다. 기다리던
+  nodeul의 run이 시작하거나 nodeul의 다음 run이 오면 그 run이 화면이 제때 결과를 보내지 않았다(실행됐는지는
+  모른다)는 결과를 적는다. 만료된 뒤에 온 결과는 버린다.
 - **멈출 때.** `cancel(run)`이나 `cancel_thread`는 결과를 기다리던 호출(`awaiting_client`)을 `cancelled`로 두고
   그 질문을 닫는다. 결과 없는 호출을 남기고 `succeeded`로 끝난 run도 `cancel(run)`할 수 있고, run의 상태는 그대로다.
 - **이름이 겹칠 때.** 웹이 서버 도구와 같은 이름의 클라이언트 도구를 보내면 서버 도구를 쓴다. 이
   예제는 앱이 이름으로 걸러서 겹칠 일이 없다.
+- **이름의 규칙.** 클라이언트 도구의 이름도 서버 도구와 같다: 1~64자의 영문자, 숫자, `_`, `-`이고 첫 글자는 영문자나 `_`다. 맞지 않는 이름이
+  든 `client_tools`를 넘기면 `run()`이 받지 않는다(`INVALID_ARGUMENT`). `open_page`, `show_message`는 맞는다.
 
 AG-UI 1.0에는 다른 길도 있다. run을 `success`가 아니라 `reason: "tool_call"`인 interrupt로 끝내고,
 화면이 도구 결과로 그 interrupt에 답하는 것이다. CopilotKit 1.88은 이 모양을 "화면이 실행할 도구를

@@ -2,10 +2,6 @@
 
 Agent Navigator가 agent 조립, run 전, run 후의 자리에 프로젝트의 기억을 만든다. thread A에서 들은 것을 thread B에서 아는 과정을 따라간다.
 
-> **설계 스케치**
->
-> 아직 구현되지 않은 API다. 이름과 모양을 정하려고 쓴 예제다.
-
 프레임워크가 아는 기억의 단위는 thread다. run은 자기 thread만 읽는다. 그보다 넓은 기억은 앱이
 정책으로 만든다([기억과 context](../design/memory.md)). Agent Navigator의 정책은 넷이다.
 
@@ -126,7 +122,12 @@ class Instances:
   곳에만 있다. workspace 층은 앱이 쓰는 머리말이다: 어느 workspace의 어느 프로젝트에서 일하는지,
   층이 부딪치면 프로젝트, 인스턴스, Agent 순으로 따른다는 것.
 - **`RecentRuns`가 볼 thread는 앱이 고른다.** 같은 프로젝트의 thread만 주므로 프로젝트 사이에 기억이
-  새지 않는다(규칙 3). "같은 agent"는 같은 키이고, 여기서는 같은 인스턴스다.
+  새지 않는다(규칙 3). "같은 agent"는 같은 키이고, 여기서는 같은 인스턴스다. 빈 목록은 아무것도 더하지 않는다.
+  프로젝트에 다른 thread가 없어 `others`가 비면 숨은 메시지가 없고, 모든 thread로 넓어지지 않는다.
+- **`run_summaries`를 직접 읽는 앱은 범위를 스스로 준다.** `RunSummaryQuery`에 `.threads(..)`를 주지 않으면
+  저장소의 모든 thread에서 찾는다. 다른 사람의 요청과 응답까지 읽으므로, 앱이 그 사람이 볼 수 있는 thread로
+  좁힌다. `.threads(..)`에 빈 목록을 주면 아무것도 읽지 않는다. Python은 `run_summaries(threads=None)`(또는 빼면)이
+  모든 thread이고 `threads=[]`는 아무것도 읽지 않는다.
 - **`limit`** 이 있어서 새 thread의 첫 run이 그 인스턴스가 프로젝트에서 끝낸 run들의 run 요약을 모두
   받지 않는다. 최근 20개까지다.
 - 같은 resolver가 인스턴스의 스킬과 toolset도 붙인다. [스킬과 toolset](skills-and-toolsets.md)에 있다.
@@ -219,7 +220,7 @@ impl Feed {
             return Ok(());
         }
         // 사람이 시키지 않은 run과, run 요약을 끈 agent의 run은 올리지 않는다.
-        let (Some(to), Some(summary)) = (&run.requested_by, &run.summary) else {
+        let (Some(to), Some(summary)) = (&run.requested_by, &run.run_summary) else {
             return Ok(());
         };
         // feed_items의 기본 키가 run_id다. 두 번째 INSERT IGNORE는 아무것도 하지 않는다.
@@ -267,7 +268,7 @@ class Feed:
         if run.outcome != "succeeded":
             return
         # 사람이 시키지 않은 run과, run 요약을 끈 agent의 run은 올리지 않는다.
-        if run.requested_by is None or run.summary is None:
+        if run.requested_by is None or run.run_summary is None:
             return
         # feed_items의 기본 키가 run_id다. 두 번째 INSERT IGNORE는 아무것도 하지 않는다.
         await self.db.execute(
@@ -275,13 +276,18 @@ class Feed:
             " (run_id, to_ref, kind, thread_id, by_ref, request, response, at)"
             " VALUES (%s, %s, 'answer', %s, %s, %s, %s, %s)",
             (run.run_id, run.requested_by, run.thread_id, run.agent,
-             run.summary.request, run.summary.response, run.finished_at),
+             run.run_summary.request, run.run_summary.response, run.finished_at),
         )
 ```
 
 - 피드 항목의 글은 run 요약이다. 다른 thread에 전하는 run 요약과 같은 것을 한 번 만들어 두 곳에 쓴다.
 - `summary`는 요청(`request`)과 응답(`response`)을 따로 갖는다. 성공한 run에만 있고, run 요약을 끈
-  agent(`SummaryPolicy::Off`)의 run에는 없다. 질문을 거친 일이면 처음의 요청과 마지막 응답으로 만든다.
+  agent(`SummaryPolicy::Off`)의 run에는 없다. 요청은 그 agent의 앞 run이 끝난 자리 뒤에 온 사람의 보이는
+  메시지들이고, 길면 끝을 남기고 자른다. 응답은 그 run의 마지막 답이고, 길면 앞을 남기고 자른다. 그래서 질문을
+  거친 일이면 처음의 요청과 마지막 응답이 된다.
+- `run.finished_at`(`started_at`도)은 `chrono`의 `DateTime<Utc>`다. 앱의 `FeedItem.at`처럼 그 값을 담는 타입은
+  `use stonetread::chrono::{DateTime, Utc};`로 프레임워크와 같은 판을 쓴다. 앱이 `chrono`를 따로 두면 그 판이
+  프레임워크의 것과 맞아야 한다.
 - observer는 `Runtime`도 함께 받는다. 다음 run을 시작할 때 쓰는 것이고, `Feed`는 쓰지 않는다.
 - concept.md는 "보고 있던 것은 피드에 올리지 않는다"고 정했다. 그러려면 그 사람이 thread를 보고
   있었는지 알아야 한다(O8). 프레임워크가 구독자를 적어 `viewers(thread)`로 알려 주기로 했지만, 첫

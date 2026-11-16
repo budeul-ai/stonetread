@@ -5,7 +5,7 @@
 이 쪽은 구현을 맡는 세션과 그 세션이 지시서를 써서 맡기는 구현자가 보고 일하는 곳이다. 설계를 다시 적지 않는다.
 규칙마다 그것이 적힌 설계 문서의 절을 가리킨다. 지금 어디까지 확인했는지는 [지금 어디까지 왔나](status.md)에
 있다. 스키마는 `crates/stonetread-store/migrations/0001_init.sql`(6차 초안)이고 그 검사는
-`crates/stonetread-store/tests/schema_checks.sql`(28묶음)이다.
+`crates/stonetread-store/tests/schema_checks.sql`(29묶음)이다.
 
 ## 1. 일하는 방식
 
@@ -21,7 +21,7 @@
   인계, 쓰기 확인, 답의 트랜잭션, run 밖의 소식, 승인된 호출을 실행 직전에 다시 보기. 같은 곳이 논리 오류로 두 번
   돌아오면 메인 세션이 직접 구현한다.
 - **crate 하나씩.** 구현자는 서로 다른 crate에서만 동시에 일한다. 이 작업 공간에서는 git worktree를 쓰지 않는다.
-- **시험이 계약이다.** 저장부는 두 저장소보다 먼저 쓰는 계약 시험과 SQL 검사 28묶음이다. 실행부는 메모리 저장소와
+- **시험이 계약이다.** 저장부는 두 저장소보다 먼저 쓰는 계약 시험과 SQL 검사 29묶음이다. 실행부는 메모리 저장소와
   정해 둔 응답을 내는 모델(`ScriptedProvider`)로 도는 시나리오다. `docs/examples/`의 쪽마다 통합 시험이 된다.
   `conformance/agui-client/`의 AG-UI 클라이언트 탐침은 출력부가 바뀔 때마다 다시 돌린다.
 - **단계는 늘 같은 방식으로 끝난다.** 그 단계의 시험이 메인 세션이 돌렸을 때 통과한다. [status.md](status.md)를
@@ -49,7 +49,7 @@
    |
  4 agent loop
    |
- 5 ag-ui-rust 최종판 검토 (그 라이브러리를 기다린다. 그동안 8과 9의 일부를 한다)
+ 5 ag-ui-rust 최종판 검토 (2026-11-16에 138a1e0에 견주어 끝냈다)
    |
  6 출력부
    |
@@ -60,11 +60,12 @@
  10 Agent Navigator 서버 (결정 15가 먼저)
 ```
 
-5가 ag-ui-rust를 기다리는 동안 8과 9의 일부를 먼저 할 수 있다. 저장부와 실행부는 5를 기다리지 않는다.
+5가 ag-ui-rust를 기다리는 동안 8과 9의 일부를 먼저 할 수 있다. 저장부와 실행부는 5를 기다리지 않는다. 5는
+2026-11-16에 끝났다.
 
 | 단계 | 만드는 것 | 기대는 것 | 끝나는 때 |
 | --- | --- | --- | --- |
-| 0. 준비 | 빌드되는 작업 공간, 녹색 CI, MySQL과 모델 키 | 없다 | 작업 공간이 빌드되고 CI가 녹색이며, 빈 데이터베이스에서 SQL 검사 28묶음이 통과한다 |
+| 0. 준비 | 빌드되는 작업 공간, 녹색 CI, MySQL과 모델 키 | 없다 | 작업 공간이 빌드되고 CI가 녹색이며, 빈 데이터베이스에서 SQL 검사 29묶음이 통과한다 |
 | 1. `stonetread-core` | 공통의 타입과 trait. `Store`와 `Toolset`의 메서드 | 0 | core의 시험이 통과하고, 다른 crate가 core의 trait으로 만날 수 있다 |
 | 2. 저장부 | 계약 시험, `MemoryStore`, `MysqlStore` | 1 | 계약 시험이 두 저장소에서 통과하고, 두 연결의 경우가 MySQL에서 통과한다 |
 | 3. run lifecycle | `RunQueue`, `Lease`, `RunWriter`, `OutputThrottle`, `ObserverDispatcher` | 2 | 한 데이터베이스에 붙은 runtime 둘의 시나리오가 통과한다 |
@@ -80,10 +81,11 @@
 
 **만드는 것.**
 
-- 작업 공간이 빌드되고 CI(`.github/workflows/ci.yml`)가 지금 있는 것에 대해 녹색이다. 컴파일되지 않는 시험
-  crate 둘(`stonetread-engine`의 오류 5건, crate에 연결되지 않은 MySQL 저장소)은 컴파일되게 고치거나, 그 단계가
-  올 때까지 빌드에서 뺀다. 어느 쪽인지는 시작할 때 사용자와 정한다(아래 5절).
-- MySQL은 `compose.yaml`로 띄운다. 스키마를 확인한 판은 9.7.4다.
+- 작업 공간이 빌드되고 CI(`.github/workflows/ci.yml`)가 지금 있는 것에 대해 녹색이다. 시험 crate 셋
+  (`stonetread-store`, `stonetread-agui`, `stonetread-engine`)은 그 단계가 올 때까지 빌드에서 뺐다(루트
+  `Cargo.toml`의 `exclude`). 빌드에 남은 것은 core, `stonetread-model-provider`, crate `stonetread`다.
+- MySQL은 `compose.yaml`로 띄운다. 이미지는 스키마를 확인한 판 `mysql:9.7.4`로 고정했다.
+  `scripts/schema-checks.sh`가 빈 데이터베이스에서 검사 29묶음을 돌린다.
 - 모델 키는 환경 변수 `QWEN_API_KEY`, `QWEN_BASE_URL`에서 읽는다([실행부](design/runtime.md#모델-제공자)).
   저장소에 적지 않는다.
 - 시험 코드의 이름은 그 코드를 살리거나 다시 쓰는 단계에서 설계의 이름으로 바꾼다. 그전에는 바꾸지 않는다.
@@ -93,12 +95,10 @@
 **시험.** `cargo build`, `cargo test`, CI. 빈 데이터베이스 `st_check`에 마이그레이션을 올리고
 `schema_checks.sql`을 `mysql --force`로 돌린다([저장부](design/storage.md#확인한-것)).
 
-**끝나는 때.** 위의 셋이 메인 세션이 돌렸을 때 통과한다.
+**끝나는 때.** 위의 셋이 메인 세션이 돌렸을 때 통과한다. 0단계는 끝났다.
 
-**지시서를 쓸 때 정한다.**
-
-- `compose.yaml`이 이미지 `mysql:9.7`을 쓴다. 9.7.4로 고정할지.
-- CI에 SQL 검사와 MySQL을 쓰는 시험을 넣을지, 넣는다면 어떻게 띄울지.
+**정한 것.** MySQL의 이미지는 `mysql:9.7.4`로 고정했다. CI에는 저장부의 시험이 MySQL을 필요로 하는 2단계에서
+MySQL을 넣는다.
 
 ### 1. `stonetread-core`
 
@@ -111,7 +111,7 @@
 | `Gate`(연다, 묻는다, 입력, 거절, 기억), `ToolCall`, `PendingQuestion`, `QuestionKind`, `Answer`, `Remember`, `Grant` | [API: 권한](design/api.md#권한), [실행부: gate와 승인](design/runtime.md#gate와-승인) |
 | 정책 값 `ContextPolicy`, `OutputSpeed` | [API: 정책](design/api.md#정책), [실행부: 압축과 run 요약](design/runtime.md#압축과-run-요약-contextpolicy) |
 | 부분 사이의 trait `Store`, `ModelProvider`, `EventTranslator` | [전체 구조: 부분 사이의 trait](design/overview.md#crate) |
-| 앱이 구현하는 trait `AgentResolver`, `ContextSource`, `RunObserver`, `Toolset` | [API: 앱이 끼어드는 자리](design/api.md#앱이-끼어드는-자리), [API: toolset](design/api.md#toolset), [기억과 context](design/memory.md) |
+| 앱이 구현하는 trait `AgentResolver`, `ContextSource`, `Toolset`, 그리고 실행부가 끝난 run을 알리는 `RunFinishedHandler`. 앱의 `RunObserver`는 `Runtime`을 받으므로 crate `stonetread`(7단계)에 있다 | [API: 앱이 끼어드는 자리](design/api.md#앱이-끼어드는-자리), [API: toolset](design/api.md#toolset), [기억과 context](design/memory.md) |
 | 오류와 `ErrorCode` | [API: 오류](design/api.md#오류) |
 
 **살리는 것과 다시 쓰는 것.** 살린다: 시험 코드의 id, 메시지, 이벤트, 모델, 도구. 뺀다: scope, 저널, 메모리에
@@ -121,16 +121,17 @@
 **이 단계의 지시서에서 정한다.**
 
 - `Store`의 메서드. [한 트랜잭션에 드는 것](design/storage.md#한-트랜잭션에-드는-것)의 줄이 메서드가 된다.
-- `Toolset` trait의 메서드([status.md](status.md#구현할-때-정하는-것)). 8단계에서 `rmcp`에 붙여 보고 맞지 않으면
-  설계 문서를 먼저 고친다.
+- `Toolset` trait의 메서드. 정했고 [스킬과 toolset](design/skills-and-toolsets.md#toolset-trait)에 적었다. 8단계에서
+  `rmcp`에 붙여 보고 맞지 않으면 설계 문서를 먼저 고친다.
 
-**시험.** id의 규칙(인쇄할 수 있는 ASCII 128자까지, 벗어나면 `INVALID_ID`, [저장부](design/storage.md#이름의-규칙)),
+**시험.** id의 규칙(공백 없는 인쇄할 수 있는 ASCII 1~128자, 벗어나면 `INVALID_ID`, [저장부](design/storage.md#이름의-규칙)),
 오류 코드가 [API: 오류](design/api.md#오류)의 표와 같은 것, 정책 값의 기본(`OutputSpeed::Unlimited` 등,
 [run lifecycle](design/runtime.md#이벤트-쓰기와-속도)). 그 밖의 경우는 지시서를 쓸 때 정한다.
 
-**끝나는 때.** core의 시험이 통과하고, 저장부와 실행부가 core의 trait만으로 서로를 부를 수 있다.
+**끝나는 때.** core의 시험이 통과하고, 저장부와 실행부가 core의 trait만으로 서로를 부를 수 있다. 1단계는 끝났다.
+시험 166개가 통과하고, 독립 검토가 찾은 34건은 모두 정했다(2026-11-16).
 
-**닫는 것.** `Toolset` trait의 메서드(구현할 때 정하는 것).
+**닫는 것.** `Toolset` trait의 메서드(구현할 때 정하는 것). 닫았다.
 
 **위험.** `Store`의 메서드가 트랜잭션의 단위와 어긋나면 2단계와 3단계가 그것을 메우려고 트랜잭션을 나누게 된다.
 메서드 하나가 표의 한 줄이어야 한다.
@@ -154,19 +155,19 @@
   [잠그는 순서와 다시 하기](design/storage.md#잠그는-순서와-다시-하기), [쓰기 주기](design/storage.md#쓰기-주기),
   [키](design/storage.md#키), [모델 호출과 압축](design/storage.md#모델-호출과-압축), [observer](design/storage.md#observer),
   [보관과 삭제](design/storage.md#보관과-삭제), [이벤트 지우기](design/storage.md#이벤트-지우기).
-- [확인한 것](design/storage.md#확인한-것)의 28묶음. 각 묶음이 계약 시험 하나 이상이 된다: 1 UTC, 2 thread에 도는
+- [확인한 것](design/storage.md#확인한-것)의 29묶음. 각 묶음이 계약 시험 하나 이상이 된다: 1 UTC, 2 thread에 도는
   run 하나, 3 줄 선 run은 thread와 agent와 시킨 사람마다 하나, 4 run의 키, 5 쓰기 확인, 6 agent마다의 숨은 메시지,
   7 한 번만 답하기, 8 끝내는 트랜잭션, 9 다음 run의 시작, 10 agent마다의 압축, 11 때가 된 observer 행, 12 기다리지
   않는 질문, 13 합쳐진 run, 14 다른 run 뒤에 시작하는 run, 15 모델 호출이 읽은 범위, 16 지운 thread, 17 gate가
   거절한 호출, 18 답과 기억한 승인과 호출 상태의 한 트랜잭션, 19 기억한 승인이 맞추는 것, 20 살아 있는 행 하나,
   21 모든 thread와 누가 시키든, 22 기억한 승인으로 허용된 호출, 23 thread와 함께 지워지는 기억한 승인, 24 thread
   행이 말하는 도는 run, 25 "누가 시키든"의 컬럼, 26 결과를 모르는 호출, 27 이어 가는 run은 기다리지 않는다,
-  28 thread로 찾는 이벤트 지우기.
+  28 thread로 찾는 이벤트 지우기, 29 넘긴 담당은 실패로 세지 않는다.
 - 두 연결이 필요한 경우(MySQL): thread에 도는 run 하나, thread와 agent와 시킨 사람마다 줄 선 run 하나, 쓰기 확인,
   run 밖의 소식, 답의 트랜잭션, 기억한 승인의 조회와 `running`으로 두는 쓰기.
 
-**끝나는 때.** 계약 시험이 `MemoryStore`와 `MysqlStore`에서 통과하고, SQL 검사 28묶음이 빈 데이터베이스에서
-통과하고(실패해야 할 문장 10개), 두 연결의 경우가 MySQL에서 통과한다.
+**끝나는 때.** 계약 시험이 `MemoryStore`와 `MysqlStore`에서 통과하고, SQL 검사 29묶음이 빈 데이터베이스에서
+통과하고(실패해야 할 문장 10개), 두 연결의 경우가 MySQL에서 통과한다. 2단계는 하고 있다.
 
 **위험.**
 
@@ -183,6 +184,8 @@
 
 **만드는 것.** `RunQueue`, `Lease`, `RunWriter`, `OutputThrottle`, `ObserverDispatcher`
 ([전체 구조](design/overview.md#실행부-run-lifecycle), [실행부](design/runtime.md#run-lifecycle-누가-언제-도는가)).
+그리고 `Questions`의 run 밖의 반이다: 답과 그 확인, 클라이언트 도구의 결과, 사람의 메시지, 만료, 중지. 이 단계의
+소식과 중지의 시험이 답을 필요로 하고, 이 반은 agent loop에 기대지 않는다. run 안의 반은 4단계다.
 
 **살리는 것과 다시 쓰는 것.** 다시 쓴다: 실행부. 시험 코드에는 저널 전달과 메모리 도구가 들어 있고 담당과 인계가
 없다. 살린다: 시험 코드의 출력 속도 조절(pacer). 그 코드는 지금 `stonetread-agui`에 있고, 설계는
@@ -201,7 +204,7 @@
   차례로 지난다([쓰기 확인](design/storage.md#쓰기-확인)).
 - run 밖의 소식: 사람의 메시지는 `RunQueue`가, 답과 만료와 중지로 닫힌 질문은 `Questions`가 쓴다. 도는 run이
   있으면 그 안에, 없으면 감싸는 run으로([출력부: run이 아닌 소식](design/output.md#run이-아닌-소식)). `Questions`의
-  쪽은 4단계에서 마저 시험한다.
+  run 안의 반과 권한의 경우들은 4단계에서 시험한다.
 - 중지와 그것이 닫는 것: 열린 기다리는 질문, `awaiting_approval`, `awaiting_client`, `approved`인 호출. 질문으로 끝난
   run의 중지([run lifecycle](design/runtime.md#run-lifecycle-누가-언제-도는가)).
 - 종료: `shutdown_timeout`(기본 20초) 안에서 받고 있는 모델 응답과 실행 중인 도구를 기다리고, 담당을 내려놓는다.
@@ -216,10 +219,11 @@
 **위험.** 시계. 담당 기한은 DB의 시계로만 잰다. 시험에서 기한이 지나기를 기다리는 시간을 줄이는 방법이
 필요하다.
 
-**지시서를 쓸 때 정한다.**
+**지시서에서 정했다.** 3단계의 지시서는 정해졌고, 거기서 정한 것은 설계 문서에 적었다.
 
-- `OutputThrottle`을 어느 crate에 둘지(시험 코드는 `stonetread-agui`에 있다).
-- 시험에서 담당 기한(기본 15초)과 주기를 줄이는 방법.
+- `OutputThrottle`은 실행부(`stonetread-engine`)에 둔다.
+- 시험의 시계: 엔진의 시계는 `Instant`에 저장소의 `ClockOffset`을 더한 것이라, 시험 하나가 저장소의 시계와 엔진의
+  셈을 함께 옮긴다. 이 crate의 시험은 손으로 주기를 돌리는 것이 기본이다([담당과 인계](design/runtime.md#담당과-인계)).
 
 ### 4. 실행부: agent loop
 
@@ -246,11 +250,13 @@
   ([누가 답할 수 있는가](design/runtime.md#누가-답할-수-있는가)).
 - 기억한 승인: 다섯 가지 맞추기, 시킨 사람이 없는 run, `.remember_expires_in(d)`, 거두기가 바로 앞에 커밋된 경우
   ([기억한 승인](design/runtime.md#기억한-승인)).
-- 실행 직전의 다시 보기 넷: 도구, 입력 schema, gate, 계정. 다시 묻지 않기
+- 실행 직전의 다시 보기 넷: 도구, 입력 schema, 계정, gate의 차례. 다시 묻지 않기
   ([실행 직전에 다시 본다](design/runtime.md#실행-직전에-다시-본다)).
 - 결과를 모르는 호출과 `retry` 질문: `retries`, `idempotent`, `allowed_by`에 따른 길, 상태의 길, 거절과 만료
   ([결과를 모르는 호출](design/storage.md#결과를-모르는-호출)).
-- 만료: 승인과 `retry`의 만료가 호출을 `expired`로 두고 모델에게 알리고 run을 이어 가게 하기, `question_timeout`.
+- 만료: 승인, gate가 물은 입력, `retry`의 만료가 호출을 `expired`로 두고 모델에게 알리고 run을 이어 가게 하기,
+  `question_timeout`.
+  클라이언트 도구 호출과 기다리는 `ask_user`의 만료는 run을 줄 세우지 않고 그 agent의 다음 run이 읽는다.
 - 클라이언트 도구와 그 시계: 열린 interrupt가 없을 때만 간다, interrupt가 생기면 멈추고 다시 처음부터
   ([실행부](design/runtime.md#agent-loop-run-하나가-무엇을-하는가)).
 - 모델이 듣는 말: gate의 거절과 사람의 거절은 다른 문장, 지침 끝의 한 줄([모델이 듣는 말](design/runtime.md#모델이-듣는-말)).
@@ -260,37 +266,64 @@
 **끝나는 때.** 위의 시나리오가 통과하고, 인계를 지나는 시나리오(답이 온 호출, 결과를 모르는 호출)가 3단계의
 runtime 둘로 통과한다.
 
-**닫는 것.** "gate, `may_answer`, 다시 보기는 설계다. 엔진이 아직 없어 돌려 보지 않았다"
-([권한: 확인하지 못한 것](design/permissions.md#확인하지-못한-것)).
+**닫는 것.** 권한의 "확인하지 못한 것"에 있던 "gate, `may_answer`, 다시 보기는 설계다. 엔진이 아직 없어 돌려 보지
+않았다". 엔진의 시험으로 닫혔다([권한: 확인한 것](design/permissions.md#확인한-것)).
 
 **위험.** 다시 보기와 기억한 승인의 경주. 두 pod, 거두기, 만료가 겹치는 경우는 메인 세션이 시험을 먼저 적는다(1절).
 
-**지시서를 쓸 때 정한다.**
+**지시서에서 정했다.** 4단계의 지시서는 정해졌고, 거기서 정한 것은 설계 문서에 적었다.
 
-- 모델에게 주는 문장의 글(거절, 만료, 결과를 모름, 지침 끝의 한 줄). 설계는 무엇을 알리는지만 정했다.
-- `Compaction::auto()`가 쓰는 토큰 세기.
+- 모델에게 주는 문장은 엔진의 영어 상수다. 설계는 무엇을 알리는지만 정한다([모델이 듣는 말](design/runtime.md#모델이-듣는-말)).
+- `Compaction::auto()`의 토큰 세기는 UTF-8 바이트의 3분의 1에 고정된 덧셈을 더한 것이다
+  ([압축과 run 요약](design/runtime.md#압축과-run-요약-contextpolicy)).
+- 결정 12는 제안대로 만든다: 사람이 승인해서 실행한 호출의 결과는 `{"approved": true, "result": ..}`다.
 
 ### 5. ag-ui-rust의 최종판에 견주어 다시 보기
 
 **만드는 것은 없다.** 출력부와 인계를 다 만든 라이브러리가 주는 것과 견주고, 라이브러리가 대신하는 곳은 설계
 문서를 고친다. 볼 것은 셋이다: 붙는 클라이언트의 따라잡기 이벤트, 다른 pod가 이어 가는 run을 두 번째
-`RUN_STARTED` 없이 검증하기, HTTP 응답에 묶이지 않는 run([출력부](design/output.md#웹이-할-일)).
+`RUN_STARTED` 없이 검증하기, HTTP 응답에 묶이지 않는 run([출력부](design/output.md#ag-ui-rust에서-쓰는-것)).
 
-**기대는 것.** ag-ui-rust의 작업이 끝나는 것. 저장부와 실행부는 이것을 기다리지 않는다. 기다리는 동안 8단계와
-9단계의 일부를 먼저 한다. 그때까지 설계는 `ag-ui = "=0.5.0-alpha.3"`을 기준으로 두고, 릴리스되지 않은 것에
-기대지 않는다.
+**끝났다(2026-11-16).** ag-ui-rust `main`의 `138a1e0`에 견주었다. 정한 것이다.
+
+- 그 커밋을 git revision으로 고정해 쓴다. 낸 판이 그 커밋을 담으면 그 판으로 돌아간다.
+- 쓰는 것: 타입과 값, 도는 run의 따라잡기(`RunProgress`, `Prelude`), 대화를 채우는 클라이언트 `Applier`, 시험의
+  `EventVerifier`와 클라이언트 `Verifier`, 운영의 `verify`를 켠 `RunProgress`, 요청의 `decode_with_warnings`. 쓰지
+  않는 것: `Runner`, `into_parts`, `continue_run`, 형이 있는 emitter, transformer, 라이브러리의 SSE 응답.
+- 결정 4는 제안대로다.
+- 구독의 새 규칙: 도는 run이 없는 `join`은 저장된 것에서 만들고 열린 interrupt를 질문에서 읽는다. `join`의 대화는
+  도는 run의 이벤트로 채우고, 대화를 먼저 읽은 뒤 위치를 정한다. 다른 agent의 기다리는 질문이 열려 있으면 따라잡기 run을
+  먼저 보낸다. `after(n)`은 n이 든 run의 `RUN_STARTED`가 지워졌으면 `join`이 되고, n이 run의 끝이면 따라잡기가 없다.
+  `beginning`은 지운 범위 뒤의 첫 `RUN_STARTED`부터다. 따라잡기 run의 id는 thread와 위치에서 정해진다.
+- 운영의 확인은 알리기만 한다. 인계의 닫는 차례는 그 라이브러리의 것이다.
+- core에 둘이 더해진다: `run_event`가 `RunScope`(run의 글쓴이)를, `read_back`이 `ReadBackBase`(차이의 바탕)를
+  받는다. Part B의 이름 바꾸기와 함께 하고, 3단계의 인계 코드가 그것을 쓴다.
 
 **끝나는 때.** 고친 설계 문서를 사용자가 보았다.
 
-**닫는 것.** status.md의 "남은 일"(ag-ui-rust의 최종판에 맞춰 다시 보기).
+**닫는 것.** status.md의 "남은 일"(ag-ui-rust의 최종판에 맞춰 다시 보기). 닫았다.
 
 ### 6. 출력부(`stonetread-agui`)
+
+**먼저 core에.** `EventTranslator::run_event`가 run의 글쓴이를 받고(`RunScope`), `read_back`이 차이의 바탕을
+받는다(`ReadBackBase`). 둘 다 3단계의 인계에 닿으므로 그 코드가 굳기 전에 한다.
 
 **만드는 것.** 요청 읽기(`receive`), 번역(`EventTranslator`), `EventTailer`, `ThreadProjection`(따라잡기 이벤트),
 `Subscriptions`, SSE([전체 구조: 출력부](design/overview.md#출력부), [출력부](design/output.md)).
 
+- 시험 코드의 번역을 새 core의 `EventTranslator`(`run_event`, `news`, `read_back`)로 옮긴다: `metadata.stonetread`,
+  `QuestionCard`, 앞의 값이 있는 `State`는 차이로.
+- `receive`의 decode는 `decode_with_warnings`로 하고, 경고는 `tracing`으로 보낸다.
+- 지켜보는 thread마다 `ThreadProjection` 하나: `RunProgress`(저장된 대화로 먼저 채우고 `verify`를 켠다)와
+  `Applier`(저장된 activity와 thread의 공유 상태로 시작한다)에 도는 run의 이벤트를 순번대로 준다. 시작하는 방법마다의
+  따라잡기를 [구독](design/output.md#시작하는-방법)의 규칙대로 만든다. 확인은 알리기만 한다.
+- SSE는 시험 코드의 `sse.rs`(`id:`가 순번이다)에서 가져오고, Hub는 계획대로 다시 쓴다.
+- Cargo: 의존 한 줄(git revision `138a1e0`), `stonetread-agui`의 기능(`server`, `sse`, `verify`, `client`, `axum`),
+  `deny.toml`의 git 허용과 revision 요구.
+
 **살리는 것과 다시 쓰는 것.** 살린다: 시험 코드의 AG-UI 변환과 SSE. 다시 쓴다: Hub. 순번을 메모리에서 주는
-구조다([시험 구현의 상태](status.md#시험-구현의-상태)). 5단계의 결과에 따라 바뀔 수 있다.
+구조다([시험 구현의 상태](status.md#시험-구현의-상태)). 시험 코드는 `138a1e0`에서도 그대로 통과한다. 바뀌는 것은
+라이브러리가 아니고 새 core다.
 
 **시험.**
 
@@ -302,12 +335,17 @@ runtime 둘로 통과한다.
   화면([pod가 run을 인계받았을 때](design/output.md#pod가-run을-인계받았을-때)).
 - `conformance/agui-client/`의 탐침(q01~q15)을 실제 출력에 대해 돌린다. `resume`에 `remember`를 싣는지 보는 탐침을
   하나 더한다([출력부](design/output.md#승인-질문이-싣는-것)).
+- 따라잡기의 시작마다 하나씩: 구독자의 스트림을 Rust 검증기 둘로 보고, 처음부터 지켜본 화면이 가진 것과 견준다.
+  thread의 기록 전체를 검증기 하나로 본다.
+- Rust가 만든 스트림을 표준 클라이언트에 다시 넣는 탐침을 `conformance/agui-client`에 더한다(따라잡기의 모양,
+  `RUN_STARTED`를 넘는 interrupt).
 
 **끝나는 때.** 위의 시험과 탐침이 메인 세션이 돌렸을 때 통과한다.
 
 **닫는 것.** 표준 클라이언트가 `resume`에 `remember`를 실어 보내는지([권한](design/permissions.md#확인하지-못한-것)).
 
-**지시서를 쓸 때 정한다.** 5단계에서 라이브러리의 무엇을 쓰기로 했는지에 따라 정한다.
+**지시서를 쓸 때 정한다.** 5단계에서 정한 것 밖의 것. 대화를 채우는 것은 `Applier`이고, `Applier`가 나타내지 못하는
+경우가 나오면 알린다. 따라잡기 run의 id의 정확한 모양은 지시서가 준다.
 
 ### 7. `Runtime`과 `stonetread::testing`
 
@@ -342,19 +380,23 @@ runtime 둘로 통과한다.
 **시험.** `rmcp`로 프로세스 안에 띄운 MCP 서버를 두 판으로 돌린다.
 
 **끝나는 때.** 위의 시험이 통과하고, 엔진을 거치는 시나리오(승인, 다시 보기의 schema, 결과를 모르는 호출)가 4단계
-뒤에 통과한다.
+뒤에 통과한다. crate는 만들었고, 두 판의 서버에 대해 그것만으로 시험 83개가 통과한다(2026-11-16). 엔진을 거치는
+시나리오가 남았다.
 
 **닫는 것.** "구현할 때 정하는 것" 가운데 `rmcp`의 셋: 호출마다 토큰을 주는 방법, "보내지 못했다"와 "보낸 뒤에
 실패했다"를 가르는 것과 호출마다의 시간 한도, 요청 헤더를 싣는 방법
 ([스킬과 toolset](design/skills-and-toolsets.md#구현할-때-정하는-것)). 1단계에서 정한 `Toolset`의 메서드를 여기서
-다시 본다. 실제 MCP 서버에 붙여 보지 않은 것.
+다시 본다. 실제 MCP 서버에 붙여 보지 않은 것. 앞의 넷은 닫았다([`rmcp` 위에서](design/skills-and-toolsets.md#rmcp-위에서)).
+실제 MCP 서버는 아직 열려 있다.
 
-**위험.** `rmcp`가 토큰을 전송의 설정에 고정한다. 호출마다 다른 토큰을 주는 길이 없으면 설계 문서를 먼저 고친다.
+**위험.** `rmcp`가 토큰을 전송의 설정에 고정한다. 토큰마다 클라이언트를 하나 두는 것으로 풀었고, 설계의 열쇠가
+원래 그것을 바랐으므로 설계 문서는 바뀌지 않았다.
 
 **지시서를 쓸 때 정한다.**
 
-- 실제 서비스(Notion, GitHub, Slack)에 붙여 볼지와 그 계정.
-- 규격의 취소, 진행 알림, 페이지 나누기, tasks 확장 가운데 첫 구현이 따라야 할 것. 아직 읽지 않았다.
+- 실제 서비스(Notion, GitHub, Slack)에 붙여 볼지와 그 계정. 아직 정하지 않았다.
+- 규격의 취소, 진행 알림, 페이지 나누기, tasks 확장 가운데 첫 구현이 따라야 할 것. 정했다: 취소와 페이지 나누기는
+  따르고, 진행 알림, tasks 확장, `input_required`, 구독은 따르지 않는다.
 
 ### 9. Python 바인딩(`stonetread-py`)
 
@@ -388,18 +430,18 @@ runtime 둘로 통과한다.
 
 | 항목 | 어디에 적혀 있나 | 닫는 단계 | 무엇으로 보이나 |
 | --- | --- | --- | --- |
-| `Toolset` trait의 메서드 | [status.md](status.md#구현할-때-정하는-것), [스킬과 toolset](design/skills-and-toolsets.md#구현할-때-정하는-것) | 1(정한다), 8(다시 본다) | core의 trait, `McpToolset`이 그것을 구현하는 것 |
-| `rmcp`로 호출마다 토큰을 주는 방법 | 같은 곳 | 8 | 프로세스 안의 MCP 서버에 토큰 둘로 호출하는 시험 |
-| `rmcp`의 오류가 "보내지 못했다"와 "보낸 뒤에 실패했다"를 가르는지, 호출마다의 시간 한도 | 같은 곳 | 8 | 연결이 안 되는 서버와 답하지 않는 서버에 대한 시험 |
-| `rmcp`로 요청 헤더를 싣는 방법 | 같은 곳 | 8 | 서버가 받은 헤더를 보는 시험 |
-| ag-ui-rust의 최종판에 맞춰 출력부와 인계를 다시 보기 | [status.md](status.md) | 5 | 고친 설계 문서 |
+| `Toolset` trait의 메서드 | [status.md](status.md#구현할-때-정하는-것), [스킬과 toolset](design/skills-and-toolsets.md#구현할-때-정하는-것) | 1(정한다), 8(다시 본다). 닫았다 | core의 trait, `McpToolset`이 그것을 구현하는 것 |
+| `rmcp`로 호출마다 토큰을 주는 방법 | 같은 곳 | 8. 닫았다 | 프로세스 안의 MCP 서버에 토큰 둘로 호출하는 시험 |
+| `rmcp`의 오류가 "보내지 못했다"와 "보낸 뒤에 실패했다"를 가르는지, 호출마다의 시간 한도 | 같은 곳 | 8. 닫았다 | 연결이 안 되는 서버와 답하지 않는 서버에 대한 시험 |
+| `rmcp`로 요청 헤더를 싣는 방법 | 같은 곳 | 8. 닫았다 | 서버가 받은 헤더를 보는 시험 |
+| ag-ui-rust의 최종판에 맞춰 출력부와 인계를 다시 보기 | [status.md](status.md) | 5. 닫았다 | 고친 설계 문서 |
 | gate, `may_answer`, 다시 보기는 설계이고 돌려 보지 않았다 | [권한](design/permissions.md#확인하지-못한-것) | 4 | agent loop의 시나리오 |
 | 표준 클라이언트가 `resume`에 `remember`를 실어 보내는지 | [권한](design/permissions.md#확인하지-못한-것), [출력부](design/output.md#승인-질문이-싣는-것) | 6 | `conformance/agui-client`에 더하는 탐침 |
 | 답할 수 없는 사람의 화면이 카드와 입력을 어떻게 둘지 | [권한](design/permissions.md#확인하지-못한-것) | 10 | 웹의 결정과 화면. 프레임워크가 정할 일이 아니다 |
 | OpenBot의 승인 서버는 공개되어 있지 않다 | [권한](design/permissions.md#확인하지-못한-것) | 열린 채 남는다 | 남의 코드를 읽은 방법에 대한 적음이라 닫을 일이 없다 |
 | 실제 MCP 서버에 붙여 보지 않았다 | [스킬과 toolset](design/skills-and-toolsets.md#확인한-것과-못-한-것) | 8 | 프로세스 안의 서버를 두 판으로. 실제 서비스는 지시서를 쓸 때 정한다 |
 | GitHub과 Slack의 서버가 2026-07-28 판을 말하는지 | 같은 곳 | 8, 실제 서비스에 붙일 때만 | 실제 서비스에 붙여 본 판. 계정이 없으면 열린 채 남는다. R2로 말하지 않아도 된다 |
-| 규격의 취소, 진행 알림, 페이지 나누기, tasks 확장 문서를 읽지 않았다 | 같은 곳 | 8(지시서를 쓰기 전에 읽는다) | 읽은 것과 첫 구현이 따를 것을 설계 문서에 적은 것 |
+| 규격의 취소, 진행 알림, 페이지 나누기, tasks 확장 문서를 읽지 않았다 | 같은 곳 | 8(지시서를 쓰기 전에 읽는다). 닫았다. tasks 확장의 본문은 읽지 않았다 | 읽은 것과 첫 구현이 따를 것을 설계 문서에 적은 것 |
 | Qwen이 도구 schema 수십 개를 받을 때의 한도와 비용 | 같은 곳 | 열린 채 남는다. 잴 단계가 정해지지 않았다 | 실제 모델에 대한 측정. 키가 필요하다 |
 | CopilotKit이 activity 메시지를 질문 카드로 그리는 것 | [도는 run에 온 입력](design/mid-run-input.md#확인한-것과-못-한-것) | 10 | 웹의 화면 |
 | CopilotKit의 입력창이 run이 도는 중에 보내기를 막는지, 막는다면 푸는 방법 | 같은 곳 | 10 | 웹의 화면 |
@@ -425,8 +467,7 @@ runtime 둘로 통과한다.
 - **branch와 commit.** 1절의 제안(단계마다 branch 하나, 시험이 통과하면 commit, 사용자가 말하면 merge)을 그대로
   할지.
 - **결정 15.** 서버의 저장소와 그 crate의 이름, 서버를 언제 시작할지([결정 기록](design/decisions.md#결정이-필요한-것)).
-- **ag-ui-rust의 작업이 언제 끝날지.** 5단계와 6단계가 이것을 기다린다.
-- **0단계의 시험 crate.** 컴파일되지 않는 `stonetread-engine`과 MySQL 저장소를 컴파일되게 고칠지, 그 단계까지
-  빌드에서 뺄지.
+- **ag-ui-rust의 작업이 언제 끝날지.** 정했다: `main`의 `138a1e0`을 쓰고, 낸 판이 그것을 담으면 그 판으로 돌아간다.
+- **0단계의 시험 crate.** 정했다: 시험 crate 셋을 그 단계까지 빌드에서 뺐다.
 
 이 쪽에 없는 것: 걸리는 시간의 어림, 사람을 나누는 계획, 프레임워크와 서버의 첫 엔드포인트 밖의 제품.

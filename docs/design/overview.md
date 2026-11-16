@@ -42,7 +42,8 @@ StoneTread의 가운데에는 실행부가 있다. run을 돌리고, run을 위�
 
 화살표는 부르는 방향이고, 화살표 옆의 이름은 그때 쓰는 trait이다. 점선(`:`)은 읽기만 한다는 뜻이다.
 출력부는 저장부를 읽기만 하고, 쓰는 것은 실행부뿐이다. 오른쪽 위의 화살표는 실행부가 앱이 구현해 넣은
-것(`AgentResolver`, `ContextSource`, `RunObserver`, `Tool`)을 부르는 것이다. 앱의 gate(`.gate(f)`)와 답하는
+것(`AgentResolver`, `ContextSource`, `RunObserver`, `Tool`)을 부르는 것이다. 앱의 `RunObserver`는 `Runtime`을
+인자로 받으므로 crate `stonetread`에 있고, 실행부는 core의 `RunFinishedHandler`로 그것을 부른다. 앱의 gate(`.gate(f)`)와 답하는
 사람의 규칙(`.may_answer(f)`)은 trait이 아니고 `Runtime`을 만들 때 주는 함수다. 실행부가 gate는 도구
 호출마다, `may_answer`는 답을 저장하기 전에 부른다.
 
@@ -73,13 +74,14 @@ StoneTread의 가운데에는 실행부가 있다. run을 돌리고, run을 위�
 
 | crate | 맡는 것 | 모르는 것 |
 | --- | --- | --- |
-| `stonetread-core` | 모든 부분이 함께 쓰는 어휘: id, `Message`, 내부 이벤트 `RunEvent`, `Agent`와 `Tool`의 정의, 정책 값(`ContextPolicy`, `OutputSpeed`), 부분 사이의 trait | I/O, 프로토콜, DB |
-| `stonetread-engine` | 실행부. run lifecycle과 agent loop | AG-UI, SQL |
+| `stonetread-core` | 모든 부분이 함께 쓰는 어휘: id, `Message`, 내부 이벤트 `RunEvent`, `Agent`와 `Tool`의 정의, 스킬, 정책 값(`ContextPolicy`, `OutputSpeed`), 부분 사이의 trait | 네트워크와 DB의 I/O, 프로토콜. 파일을 읽는 것은 `Skill::from_dir`이 로컬 디렉터리를 읽는 것 하나뿐이다 |
+| `stonetread-engine` | 실행부. run lifecycle과 agent loop. 타입 `Engine` 하나와 그 builder이고, `Runtime`이 그것을 감싼다. `RunHandle`, `Received`, `Incoming`도 여기 있고 `stonetread`가 다시 내보낸다 | AG-UI, SQL |
 | `stonetread-agui` | 출력부. AG-UI와 맞닿는 것 전부, 그리고 구독 | 모델, 도구 |
 | `stonetread-store` | 저장부. `Store` trait의 구현 둘과 스키마 | agent, 모델, AG-UI |
 | `stonetread-model-provider` | 모델 제공자. 모델 요청 하나를 조각의 스트림으로 돌려준다 | 대화, 저장 |
 | `stonetread-mcp` | MCP toolset(`McpToolset`). `rmcp`를 쓴다. 앱은 `stonetread`의 `mcp` 기능을 켜서 쓴다 | run, 저장 |
-| `stonetread` | Rust 표면. `Runtime`, `#[tool]`, 공개 타입 | |
+| `stonetread` | Rust 표면. `Runtime`, `#[tool]`, 공개 타입. 기능 `mysql`이 기본이고 `mcp`와 `testing`은 켜서 쓴다 | |
+| `stonetread-macros` | `#[tool]` 매크로. proc macro는 따로 된 crate에 있어야 한다. `stonetread`가 다시 내보낸다 | run, 저장 |
 | `stonetread-py` | Python 표면. PyO3 바인딩과 Python 패키지 | |
 
 **부분끼리는 서로를 직접 부르지 않는다.** `stonetread-core`의 trait으로만 만나고, 조립은 `Runtime`이
@@ -89,8 +91,9 @@ StoneTread의 가운데에는 실행부가 있다. run을 돌리고, run을 위�
 | --- | --- | --- |
 | `Store` | 저장부 | 실행부가 쓰고 읽는다. 출력부는 읽기만 한다 |
 | `ModelProvider` | 모델 제공자 | 실행부 |
-| `EventTranslator` | 출력부 | 실행부. 내부 이벤트를 내보낼 이벤트로 바꿀 때 부른다 |
-| `AgentResolver`, `ContextSource`, `RunObserver`, `Tool` | 앱 | 실행부 |
+| `EventTranslator` | 출력부 | 실행부. 내부 이벤트를 내보낼 이벤트로 바꿀 때 부른다(`run_event`). 그때 그 run의 thread, run, agent(메시지에 서명하는 글쓴이)를 함께 준다(`RunScope`). 그래서 메시지와 tool call을 여는 이벤트에 `metadata.stonetread.author`를 싣는다. 인계받은 run은 저장된 이벤트를 거꾸로 내부 이벤트로 읽어(`read_back`) 어디까지 나갔는지와 공유 상태를 안다. 그때 차이가 적용될 바탕(thread의 공유 상태, 저장된 activity의 내용)을 함께 준다(`ReadBackBase`) |
+| `AgentResolver`, `ContextSource`, `Tool`, `Toolset` | 앱 | 실행부 |
+| `RunFinishedHandler` | crate `stonetread`. 앱의 `RunObserver`를 감싼다 | 실행부(`ObserverDispatcher`) |
 
 그래서 실행부는 AG-UI를 모른다. 내부 이벤트를 `EventTranslator`에 넘겨 받은 것을 저장할 뿐이고,
 그것이 AG-UI 이벤트라는 것은 출력부만 안다([결정 4](decisions.md)). 저장소를 MySQL에서
@@ -111,6 +114,10 @@ StoneTread의 가운데에는 실행부가 있다. run을 돌리고, run을 위�
 | `OutputThrottle` | 글자가 나가는 속도를 맞춘다. 쓰기 주기마다 쓸 글자 수를 정한다 |
 | `ObserverDispatcher` | 끝난 run을 앱의 `RunObserver`에 적어도 한 번 알린다 |
 
+`Questions`(아래 agent loop)의 run 밖의 반은 run lifecycle과 함께 만든다: 답과 그 확인, 클라이언트 도구의 결과,
+사람의 메시지, 만료, 중지. 이 반은 agent loop에 기대지 않는다. run 안의 반(질문을 남기기, 승인된 호출을 이어 가기)은
+agent loop와 함께다.
+
 ### 실행부: agent loop
 
 run 하나가 무엇을 하는가.
@@ -120,7 +127,7 @@ run 하나가 무엇을 하는가.
 | `RunLoop` | run 하나를 돌린다. agent 조립, context 구성, 모델 호출, 메시지 저장, 도구 실행을 답이 나올 때까지 단계마다 반복한다. 단계를 시작하기 전에 자기에게 온 새 입력(기다리지 않는 질문의 답, 같은 사람이 더 보낸 메시지의 run)을 읽는다. 인계받은 run은 저장된 것에서 어디까지 왔는지 계산해 거기서 잇는다 |
 | `ContextBuilder` | thread의 기록을 agent 한 명의 눈으로 본 모델 요청으로 만든다. 남의 말을 user 역할로 바꾸고, 도구를 부른 답과 그 결과를 한 덩어리로 묶고, 압축 요약과 숨은 메시지를 끼운다. 스킬 목록을 지침 끝에 붙인다 |
 | `Compactor`, `RunSummarizer` | `ContextPolicy`를 실행한다. 긴 대화의 앞부분을 압축 요약으로 대신하고, 끝난 run의 run 요약을 만든다 |
-| `ToolExecutor` | 도구를 실행한다. 실행 전 판단(도구나 toolset의 gate, 그다음 앱의 gate. 더 엄한 쪽이 이긴다), 묻기 전에 기억한 승인 찾기, 승인된 호출을 실행 직전에 다시 보기(도구, 입력 schema, gate, 계정), 함께 불린 도구의 병렬 실행, 상태와 어떻게 허용됐는지(`allowed_by`)의 기록, 결과를 모르는 호출의 처리(다시 실행은 한 번이고 `retries`에 센다). toolset 도구는 gate, 인증 정보, 호출 순서로 실행하고, 실행 직전에 계정이 질문에 보여 준 것과 같은지 본다 |
+| `ToolExecutor` | 도구를 실행한다. 실행 전 판단(도구나 toolset의 gate, 그다음 앱의 gate. 더 엄한 쪽이 이긴다), 묻기 전에 기억한 승인 찾기, 승인된 호출을 실행 직전에 다시 보기(도구, 입력 schema, 계정, gate의 차례), 함께 불린 도구의 병렬 실행, 상태와 어떻게 허용됐는지(`allowed_by`)의 기록, 결과를 모르는 호출의 처리(다시 실행은 한 번이고 `retries`에 센다). toolset 도구는 gate, 인증 정보, 호출 순서로 실행하고, 실행 직전에 계정이 질문에 보여 준 것과 같은지 본다 |
 | `Questions` | 질문(승인, 입력, 클라이언트 도구 호출, 결과를 모르는 호출을 다시 실행할지, 기다리지 않는 질문)을 남긴다. 답이 tool call을 실행시키는 질문인지(`gates_call`)를 적는다. 질문의 답, 만료, 중지로 닫힌 질문의 이벤트를 쓴다. run 밖의 소식이라 thread 행에서 도는 run을 읽어, 그 run 안이나 감싸는 run으로 쓴다. 승인 질문에는 도구, 저장된 인자, agent, 시킨 사람, toolset과 계정, 계정의 주인, 기억하게 내놓았는지가 실린다. 답은 답해도 되는 사람의 것만 받고(`may_answer`), 기억하라는 답이면 기억한 승인을 답과 한 트랜잭션으로 쓴다. 기다리는 질문이면 run을 끝내고, 답이 온 도구 호출은 그 agent의 다음 run이 먼저 실행한다. 기다리지 않는 질문이면 run은 계속하고, 답은 물은 run과 시킨 사람이 같은 run(물은 run, 그 사람의 도는 run이나 줄 선 run, 없으면 새 run)이 읽는다 |
 
 ### 출력부
@@ -129,9 +136,9 @@ run 하나가 무엇을 하는가.
 
 | 컴포넌트 | 하는 일 |
 | --- | --- |
-| `agui` | AG-UI를 아는 유일한 곳이다. 들어오는 것: 요청에서 새 메시지, 질문의 답, 클라이언트 도구의 결과를 읽는다(`receive`). 나가는 것: 내부 이벤트를 AG-UI 이벤트로 바꾸고(`EventTranslator`), 대화 스냅숏과 따라잡기 이벤트(`catch_up`)와 감싸는 run과 질문 카드를 만들고, SSE로 싣는다 |
+| `agui` | AG-UI를 아는 유일한 곳이다. 들어오는 것: 요청에서 새 메시지, 질문의 답, 클라이언트 도구의 결과를 읽는다(`receive`). decode는 ag-ui-rust의 호환 경계(`decode_with_warnings`)가 하고, 무엇이 새 메시지이고 답인지는 StoneTread가 가른다. 나가는 것: 내부 이벤트를 AG-UI 이벤트로 바꾸고(`EventTranslator`), 대화 스냅숏과 따라잡기 이벤트(`catch_up`)와 감싸는 run과 질문 카드를 만들고, SSE로 싣는다 |
 | `EventTailer` | 저장된 이벤트 기록을 따라 읽는다. 같은 pod가 방금 쓴 것은 지름길로 받는다 |
-| `ThreadProjection` | 이벤트 기록을 접어 "지금 무엇이 열려 있는가"를 계산한다. 따라잡기 이벤트와 대화 스냅숏의 재료다 |
+| `ThreadProjection` | 지켜보는 thread마다 하나다. 도는 run의 이벤트를 ag-ui-rust의 `RunProgress`(무엇이 열려 있는가)와 클라이언트 `Applier`(나갔지만 저장되지 않은 것, activity, 공유 상태)로 접는다. 따라잡기 이벤트와 대화 스냅숏은 그 둘과 저장된 것에서 만든다. `verify`를 켠 `RunProgress`가 운영의 확인을 겸하고, 어긋나면 알리기만 한다 |
 | `Subscriptions` | 구독을 만든다. 시작하는 방법 셋과 따라잡기 이벤트, 끝나는 방법 둘. 구독자마다 위치를 두고 바로 다음 순번만 보낸다 |
 
 ### 저장부
@@ -162,7 +169,8 @@ run 하나가 무엇을 하는가.
 | 이벤트 기록 | 실행부 | 출력부. 실행부는 run을 인계받을 때 읽는다 |
 | 끝난 run을 알릴 목록 | 실행부 | 실행부 |
 
-출력부는 DB에 아무것도 쓰지 않는다. 그래서 구독을 맡는 pod가 죽어도 저장된 것은 달라지지 않고,
+출력부는 DB에 아무것도 쓰지 않는다. 같은 pod의 쓰기를 알아채려고 저장소를 감싸지만(`Waking`), 쓰는 것은
+실행부다. 그래서 구독을 맡는 pod가 죽어도 저장된 것은 달라지지 않고,
 클라이언트는 다른 pod에 붙어 같은 기록을 받는다.
 
 ## 요청 하나가 지나가는 길
@@ -201,9 +209,9 @@ run마다 다음 단계가 저장되기를 `shutdown_timeout`만큼 기다린 �
 | --- | --- | --- |
 | 이벤트 묶어 쓰기 | `RunWriter` | 쓰기 주기 (기본 100ms) |
 | 담당 기한 미루기, 중지 요청 보기 | `Lease` | 5초, 쓰기 주기 |
-| 시작할 수 있는 run, 담당 기한이 지난 run, 이어 갈 run이 없는 agent, 읽을 run이 없는 질문의 답 찾기 | `RunQueue` | 몇 초 |
-| 만료 시각이 지난 질문 닫기, 24시간이 지난 이벤트 지우기 | `RunQueue` | 몇 초 |
-| 알리지 못한 끝난 run 다시 알리기 | `ObserverDispatcher` | 몇 초 |
+| 시작할 수 있는 run, 담당 기한이 지난 run, 이어 갈 run이 없는 agent, 읽을 run이 없는 질문의 답 찾기 | `RunQueue` | 2초(`sweep_interval`) |
+| 만료 시각이 지난 질문 닫기, 24시간이 지난 이벤트 지우기 | `RunQueue` | 2초(`sweep_interval`) |
+| 알리지 못한 끝난 run 다시 알리기 | `ObserverDispatcher` | 2초(`sweep_interval`) |
 | 이벤트 기록 따라 읽기 | `EventTailer` | run이 도는 thread는 쓰기 주기, 나머지는 1초 |
 
 ## 앱이 채우는 자리
@@ -239,7 +247,7 @@ toolset의 설계는 [스킬과 toolset](skills-and-toolsets.md)에 있다.
 | --- | --- | --- |
 | Google ADK 2.x (`adk-python` main, 2.14.1) | 원본을 지우지 않고 덧씌우는 압축, "멈춤은 tool call id, 재개는 그 결과"라는 한 가지 모델, 요청을 만들 때 이력을 고치는 것, 다른 agent의 말을 user 역할로 넣는 것 | run이 연결 하나에 묶인 제너레이터인 것, 타임스탬프를 순서 키로 쓰는 것, 동시 실행에서 진 쪽을 실패시키는 것, 이벤트를 다시 훑어 run 상태를 알아내는 것 |
 | hcx-adk (이전 시도, 2.7만 줄) | 코드로 조립하는 agent와 run에 남기는 agent 스냅숏, 프로토콜을 모르는 내부 이벤트, `#[tool]` 매크로, 설정마다 한도와 검증 | Store 하나에 실행 Runtime 하나(전역 mutex), JSON blob 테이블과 코드에 박힌 DDL, AG-UI에 있는 기능을 custom 이벤트로 다시 만든 것, Python을 보지 않고 정한 Rust API |
-| ag-ui-rust (`ag-ui` 0.5.0-alpha.3) | 프로토콜 타입, 순서 검증기, 상태 diff, AG-UI 이벤트를 SSE로 싣는 코드 | `Runner`와 `RunContext`로 run을 돌리는 것. alpha.3에서는 run이 HTTP 응답에 묶이고, 핸들이 `metadata`를 못 붙이며 task 사이에 못 넘긴다. 설계는 고정해 둔 alpha.3을 두고 썼다. ag-ui-rust는 지금 늘어나는 중이고(#63이 `main`의 `1274ba5`에 들어갔고 더 진행 중이다. 낸 판은 없다), 그 일이 끝나면 출력부와 run 인계를 마지막 판에 견주어 출력부를 구현하기 전에 다시 검토한다([출력부](output.md#웹이-할-일)) |
+| ag-ui-rust (`main`의 `138a1e0`, git revision으로 고정) | 프로토콜 타입과 값, 도는 run의 따라잡기(`RunProgress`, `Prelude`), 대화를 채우는 클라이언트 `Applier`, 검증기(시험의 `EventVerifier`와 클라이언트 `Verifier`, 운영의 `verify`를 켠 `RunProgress`), 요청의 decode(`decode_with_warnings`), 맞는 곳의 SSE frame | `Runner`, `into_parts`, `continue_run`으로 run을 돌리는 것, 형이 있는 emitter, transformer, 라이브러리의 SSE 응답(`id:`를 쓰지 않는다). 2026-11-16에 출력부와 인계를 이 커밋에 견주어 다시 보았다([출력부](output.md#ag-ui-rust에서-쓰는-것)) |
 
 ADK에는 run 목록도, 여러 구독자도, 서버 사이의 인계도 없다. 이 요구사항들(O2, O9, R5, R12)은
 참고할 구현이 없고 직접 풀어야 한다.

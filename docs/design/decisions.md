@@ -1,11 +1,11 @@
 # 결정 기록
 
 합의된 결정과 아직 열려 있는 결정. 열린 결정마다 선택지와 제안을 적었다. 지금 열려 있는 것은 1차에서 남은
-기술적인 선택 다섯 개다(4, 10, 11, 12, 15).
+기술적인 선택 넷이다(4, 10, 11, 15).
 
 ## 합의된 것
 
-모두 2026-11-15에 정해졌다. 숫자로 된 것은 1차 제안에 받은 답이고, 번호는 1차 제안의 결정
+12를 빼면 모두 2026-11-15에 정해졌다. 12는 2026-11-16에 제안대로 정해졌다. 숫자로 된 것은 1차 제안에 받은 답이고, 번호는 1차 제안의 결정
 번호다. A~D는 그 답을 반영한 2차 제안에서 생긴 결정이고, 같은 날 제안대로 합의됐다. E~M은 설계 검토,
 기다리지 않는 질문, 이름 검토에서 생긴 결정이고 아래 [두 번째 표](#e부터-m까지)에 있다. 그 뒤의
 [N과 O](#n과-o-스킬과-toolset)는 스킬과 toolset, [Q](#q-권한)는 권한, [R](#r-toolset)은 toolset의 이름과 MCP 범위의
@@ -18,8 +18,9 @@
 | 3. 다음 run에 전달하는 방법 | 숨은 메시지 | 프레임워크가 숨은 메시지를 저장하고 한 번만 넣는다 |
 | 5. thread 구독 | 방향 유지. "표준 `HttpAgent`가 아니게 되는 것이 치명적인가"에는 아니라고 답한다 | 웹은 `HttpAgent`를 상속해 `connect()` 하나를 더한다 |
 | 9. 서버 여러 대 | pod가 여럿이고, 한 pod가 죽으면 다른 pod가 이어서 한다. 진행 중이던 일의 일부는 잃어도 된다 | 순번과 방송이 pod의 메모리에서 DB로 간다. run마다 맡은 pod와 담당 기한(lease)을 둔다 |
+| 12. 승인된 도구의 결과 모양 | 사람이 승인해서 실행된 호출의 결과는 `{"approved": true, "result": ..}`이고, 실행이 실패했으면 `"result"` 대신 `"error"`다. gate나 기억한 승인이 연 호출은 도구의 결과 그대로다. 웹은 결과가 `{"approved": true}`이면 승인으로 그린다. 1차에서 열려 있다가 2026-11-16에 제안대로 정해졌다 | 바뀌는 것은 없다. 4단계가 이 모양으로 만들었다. [실행부](runtime.md#agent-loop-run-하나가-무엇을-하는가) |
 | 13. Python 바인딩의 범위 | Python 함수로 도구를 정의하는 데까지. ADK처럼 Python으로 앱을 만들 수 있어야 한다 | Python에서 구현하는 확장점은 넷(도구, agent 조립, run 전, run 후). 모델 제공자와 저장소는 Rust로만. 표면은 [Rust와 Python API](api.md)에 있다 |
-| 14. crate 나누기 | 나눈 채로 둔다. 지금은 6개다: `stonetread-core`, `stonetread-model-provider`, `stonetread-store`, `stonetread-agui`, `stonetread-engine`, 그리고 앱이 쓰는 `stonetread`. Python 바인딩(`stonetread-py`)과 MCP 구현(`stonetread-mcp`, O1)이 더 생긴다. 한 workspace 안에서 crate마다 `Cargo.toml`을 두고, 하나로 합쳐 feature로 나누지 않는다. 1차에서 열려 있다가 같은 날 사용자가 정했다 | crate의 이름은 M에서 정해졌다. [전체 구조](overview.md#crate) |
+| 14. crate 나누기 | 나눈 채로 둔다. 지금은 6개다: `stonetread-core`, `stonetread-model-provider`, `stonetread-store`, `stonetread-agui`, `stonetread-engine`, 그리고 앱이 쓰는 `stonetread`. Python 바인딩(`stonetread-py`)과 MCP 구현(`stonetread-mcp`, O1)이 더 생긴다. `#[tool]`을 위한 proc-macro crate `stonetread-macros`도 생긴다(Rust는 proc macro를 따로 된 crate에 둬야 한다). 앱은 `stonetread`가 다시 내보낸 것을 쓴다. 한 workspace 안에서 crate마다 `Cargo.toml`을 두고, 하나로 합쳐 feature로 나누지 않는다. 1차에서 열려 있다가 같은 날 사용자가 정했다 | crate의 이름은 M에서 정해졌다. [전체 구조](overview.md#crate) |
 | A. 1번과 3번 답을 합쳐 읽은 방식 | 읽은 대로다. 프레임워크는 통로 둘(지침, 숨은 메시지)과 끝난 run의 요약을 준다. 무엇을 어느 통로로 보낼지와 어느 thread까지 볼지는 앱의 정책이다 | 메모리 문서와 그 도구는 앱(Agent Navigator)으로 간다. [기억과 context](memory.md) |
 | B. 한 thread에서 run은 한 번에 하나 | (가) thread에 하나, 나머지는 줄을 선다 | 다른 agent의 run도 줄을 선다. 1차의 결정 6과 7을 대신한다. [실행부](runtime.md) |
 | C. pod 사이에 이벤트를 전하는 방법 | (가) 모든 pod가 DB의 기록을 따라 읽는다. 버스는 지금 두지 않는다 | 1차의 결정 8(이벤트를 모두 남긴다)도 함께 정해졌다. [출력부](output.md) |
@@ -100,8 +101,8 @@ M에서 따로 남은 것이 하나 있다. wire의 이름(`metadata.stonetread`
 | --- | --- |
 | Q1. 거절하는 gate | `Gate::deny(reason)`을 넣는다. 실행하지 않고, 묻지 않고, 이유가 모델에게 간다 |
 | Q2. 앱의 gate | Runtime에 함수 하나. 모든 도구 호출이 지나가고, 조이기만 한다. I/O를 해도 된다. 실패하면 거절이다 |
-| Q3. 실행 직전에 다시 보기 | 승인된 호출을 실행하기 전에 도구, gate, 계정을 다시 본다. 마지막 검토 뒤로는 도구의 입력 schema도 본다(넷). 통과하는 것은 거절뿐이고 다시 묻지 않는다. 승인 질문은 도구와 인자를 보여 준다 |
-| Q4. 누가 답할 수 있는가 | 기본은 계정의 주인, 없으면 시킨 사람, 둘 다 없으면 아무도. 앱이 `may_answer`로 바꾼다. `receive`의 `resume`과 `answer()`가 같은 확인을 지난다 |
+| Q3. 실행 직전에 다시 보기 | 승인된 호출을 실행하기 전에, 그리고 결과를 모르는 호출을 다시 실행하기 전에 도구, gate, 계정을 다시 본다. 마지막 검토 뒤로는 도구의 입력 schema도 본다(넷. 도구, schema, 계정, gate의 차례). 통과하는 것은 거절뿐이고 다시 묻지 않는다. 승인 질문은 도구와 인자를 보여 준다 |
+| Q4. 누가 답할 수 있는가 | 기본은 계정의 주인, 없으면 시킨 사람, 둘 다 없으면 아무도. 앱이 `may_answer`로 바꾼다. `receive`의 `resume`과 `answer()`, 그리고 사람이 `receive`로 보낸 클라이언트 도구의 결과가 같은 확인을 지난다 |
 | Q5. 승인을 기억하기 | 한 번, 이 thread에서 계속, 항상. 묻는 코드가 내놓을 때만 고를 수 있다. agent, 키, 계정, 시킨 사람, 어디서로 맞춘다. 거절을 넘지 못한다. 첫 구현에 넣는다 |
 | Q6. 계정 | toolset에 계정의 주인을 적는다(`.account_owner`). 계정을 tool call에 적고, 실행 직전에 같은지 본다 |
 | Q7. 기록 | tool call에 `allowed_by`, `grant_id`, `account`, 상태 `denied`. 도구는 `cx.approved_by()`를 읽는다. 감사 테이블은 두지 않는다 |
@@ -137,13 +138,15 @@ M에서 따로 남은 것이 하나 있다. wire의 이름(`metadata.stonetread`
 
 - **4. 실행부가 AG-UI를 직접 쓸 것인가.** (가) 내부 이벤트를 두고 출력부가 바꾼다 (나) 실행부가
   AG-UI 이벤트를 바로 낸다. 제안은 (가). 프로토콜이 바뀌어도 한 곳만 고친다. 타입이 두 벌이
-  되는 것이 비용이다. 설계는 (가)로 쓰여 있다(`EventTranslator`).
+  되는 것이 비용이다. 설계는 (가)로 쓰여 있다(`EventTranslator`). 2026-11-16에 ag-ui-rust `138a1e0`에 견주어 다시
+  보았고 제안은 그대로다. 라이브러리가 서버에 주는 것(따라잡기, 검증기)은 어디서 왔든 이벤트 값을 받고, 실행부가
+  라이브러리로 이벤트를 내기를 바라지 않는다. (나)가 코드를 줄일 곳은 인계 하나인데, 고치기에 필요한 것의 반만
+  주고 잘못된 기록에서 멈춘다. alpha.3 뒤의 wire 변경은 (가)가 crate 하나에 가둔다. 저장소에는 AG-UI payload를
+  두고 그것을 그대로 보낸다([출력부](output.md#ag-ui-rust에서-쓰는-것)).
 - **10. 키.** (가) `BIGINT` 대리 키와 문자열 외부 키 (나) UUID를 `BINARY(16)`으로. 제안은 (가).
-  AG-UI의 id는 클라이언트와 모델 제공자가 정하는 임의의 문자열이라서다. 외부 키는 ASCII 128자로
-  제한했다.
+  AG-UI의 id는 클라이언트와 모델 제공자가 정하는 임의의 문자열이라서다. 외부 키는 공백 없는 인쇄할 수 있는
+  ASCII 128자로 제한했다.
 - **11. MySQL 버전.** 9.7 LTS(9.7.4)를 골랐다. innovation 릴리스(26.10)도 있다.
-- **12. 승인된 도구의 결과 모양.** 웹은 결과가 `{"approved": true}`이면 승인으로 그린다. 실제
-  도구 결과를 함께 실으려고 `{"approved": true, "result": "..."}`로 했다. 웹과 맞춰야 한다.
 - **15. 서버 저장소.** 로컬 `~/github/nodeul/nodeul`의 crate 이름이 아직 `nodeul-core`,
   `nodeul-server`이고 GitHub의 `nodeul-ai/agent-navigator`는 비어 있다. 이름을 바꿀지, 서버를
   언제 시작할지.

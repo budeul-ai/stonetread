@@ -160,7 +160,61 @@ API 문서, 설계 문서, 예제 8개, 그리고 AG-UI 1.0.2의 타입 정의�
 | `.expires_in(d)`, Python `expires_in=` | 질문의 만료. `Gate::approval(..)`, `Gate::input(..)`, `Question::new(..)`가 받는다 |
 | `.remember_expires_in(d)`, Python `remember_expires_in=` | 기억한 승인의 수명. `.remember(key)` 뒤에 붙인다 |
 | `Runtime`의 설정 `question_timeout` | 묻는 코드가 만료를 주지 않았을 때의 만료. 기본은 없다 |
-| `NewGrant`의 `.requested_by(author)`, `.any_requester()`, `.thread(&thread)`, `.every_thread()`, `.expires_at(t)` | 질문 없이 넣는 기억한 승인이 누구의 일에, 어디서, 언제까지 맞는지. 앞의 둘 가운데 하나와 그다음 둘 가운데 하나는 반드시 준다 |
+| `NewGrant`의 `.requested_by(author)`, `.any_requester()`, `.thread(&thread)`, `.every_thread()`, `.expires_in(d)` | 질문 없이 넣는 기억한 승인이 누구의 일에, 어디서, 얼마 동안 맞는지. 앞의 둘 가운데 하나와 그다음 둘 가운데 하나는 반드시 준다 |
+
+## 구현하며 생긴 이름
+
+구현 단계의 지시서와 검토가 정한 이름이다. 2026-11-16.
+
+| 이름 | 뜻 |
+| --- | --- |
+| `INVALID_ARGUMENT`, Rust `InvalidArgument`, Python `InvalidArgumentError` | 만드는 쪽(builder, `NewGrant`, `Skill::from_dir`)이 받지 않는 값 |
+| `AGENT_SETUP_FAILED`, Rust `AgentSetupFailed`, Python `AgentSetupFailedError` | agent를 조립하지 못했다: resolver가 "찾지 못했다" 밖의 이유로 실패했거나 `ContextSource`가 실패했다. `AGENT_NOT_FOUND`는 "찾지 못했다"에만 쓴다 |
+| `Grant.revoked_by` | 기억한 승인을 거둔 사람 |
+| `RunFinishedHandler` | 실행부가 끝난 run을 알리는 core의 trait. 앱의 `RunObserver`는 crate `stonetread`에 있고 이것으로 감싸인다 |
+| `Interrupt` | `PendingQuestion`과 같은 타입. `Outcome::Interrupted`가 싣는다 |
+| `QuestionId::for_call`, `QuestionId::retry_of`, `QuestionId::posted` | tool call에서 질문의 키를 만든다: 호출의 키, `:retry`, `:q<n>` |
+| `ClockOffset` | 저장소의 시계에 더하는 값. 운영에서는 0이고 시험이 움직인다 |
+| `CustomCompaction`, `CustomSummary` | 앱이 만드는 압축과 run 요약의 trait. 정책 값은 `Compaction::custom(name, code)`, `SummaryPolicy::custom(name, code)`이고 그 타입은 `CustomCompactionPolicy`, `CustomSummaryPolicy`다 |
+| `CredentialRequest` | `McpToolset`의 `.credentials(f)`가 받는 것. 무엇을 위한 인증 정보인지(도구 목록, 도구 호출)와, 바로 앞의 것이 거절됐는지를 말한다 |
+| `CredentialPurpose::ListTools`, `CredentialPurpose::Call { tool }` | `CredentialRequest::purpose()`의 값. 목록을 읽는 것과 도구 하나를 부르는 것 |
+| `Engine` | `stonetread-engine`의 타입 하나. 실행부 전체이고 `Runtime`이 감싼다 |
+| `EventTranslator::read_back` | 저장된 이벤트를 거꾸로 내부 이벤트로 읽는 것. 인계받은 pod가 어디까지 나갔는지와 공유 상태를 알 때 쓴다 |
+| `ReadBackBase` | `read_back`이 받는 차이의 바탕: thread의 공유 상태와 저장된 activity의 내용 |
+| `RunScope` | `EventTranslator::run_event`가 받는 run의 범위: thread, run, 그 run의 agent(메시지에 서명하는 글쓴이) |
+| `CUSTOM` `stonetread.interrupts` | 도는 run 안에서 기다리는 질문이 답을 받거나 닫혔을 때 보내는 custom 이벤트. 값은 `{"interrupts": [..]}`, 열린 interrupt 전부다. wire의 이름이라 `stonetread.message`와 같이 `stonetread.`를 붙인다 |
+| `stonetread-macros` | `#[tool]`을 위한 proc-macro crate. `stonetread`가 다시 내보낸다 |
+| `check_toolset_name` | toolset 이름의 규칙(글자, 숫자, `_`, `-`로 쓰고 첫 글자는 영문자나 `_`, `__`가 없고, `_`로 끝나지 않고, 61자까지)을 보는 core의 함수. `Agent::build()`와 `McpToolset::build()`가 쓴다 |
+| `is_model_tool_name`, `check_tool_name`, `MAX_MODEL_TOOL_NAME_LEN` | 모델이 받는 도구 이름의 규칙(1~64자의 `A-Z`, `a-z`, `0-9`, `_`, `-`, 첫 글자는 영문자나 `_`). 앱의 도구, 클라이언트 도구, toolset 도구의 전체 이름에 건다 |
+| `check_stored_tool_name`, `MAX_TOOL_NAME_LEN` | 저장소가 담는 호출의 이름(모델이 쓴 그대로)의 한계, 128자 |
+| `MAX_TOOLSET_SCHEMA_BYTES`, `MAX_TOOLSET_SCHEMA_DEPTH`, `MAX_TOOLSET_DESCRIPTION_BYTES` | toolset의 목록이 run에 넣을 수 있는 것: 입력 schema는 JSON으로 64 KiB와 32단계, 설명은 16 KiB. 엔진이 목록을 읽을 때 본다 |
+| `CUSTOM` `stonetread.closing` | 스트림이 닫히는 까닭(`reason`: `shutdown`이나 `thread_deleted`)과 그 위치(`lastEventSeq`). 한가해져서나 run이 끝나서가 아닌 까닭으로 닫는 스트림이 끝나기 전에 보낸다 |
+| `ThreadUpdated::deleted` | 지운 thread에 한 번 참으로 오는 표시. `watch`는 그 뒤 그 thread를 뺀다 |
+| `McpToolset`의 `.client_info(name, version)` | 붙을 때 서버에 주는 클라이언트의 이름과 판(MCP `clientInfo`). 기본은 `mcp-client`와 `0`이고, 클라이언트와 목록을 가르는 열쇠에 든다 |
+| `Reply`, `Pause`, `ScriptedRequest` | `ScriptedProvider`의 응답 하나, 응답이 멈춰 기다리는 곳, 받은 요청 하나 |
+| `Store::conversation`, `StoredConversation` | 붙는 화면이 읽는 thread를 한 순간에 읽는 것: thread 행, 보이는 메시지, 열린 질문과 기다리지 않는 질문 |
+| `ThreadHead::deleted_at` | 따라 읽는 thread의 머리에 실리는 지운 시각. 열린 구독은 이것을 보고 깨끗이 끝난다 |
+| `agui::InputLimit` | `agui::Input`의 본문 한도. 기본은 16 MiB이고 route가 `InputLimit::mib(n)`로 바꾼다 |
+| `agui::frame` | 구독의 프레임 하나를 SSE의 글로 만드는 함수 |
+| `agui::Message` | AG-UI의 메시지. 클라이언트가 가진 것이고 `stonetread::Message`가 아니다 |
+| `stonetread::sentences`, `PERMISSION_NOT_CHECKED` | 엔진이 모델에게 주는 글 가운데 공개된 것. `PERMISSION_NOT_CHECKED`는 gate가 실패한 호출의 거절 이유다 |
+| `stonetread::model` | 모델 제공자를 쓰고 만드는 데 드는 타입(모델 요청, 응답 조각, 제공자 목록). core의 `model`을 다시 내놓는다 |
+| `ScriptedProvider`의 `script`, `requests_for` | 모델 하나의 따로 된 대본과, 그 모델이 받은 요청 |
+| `ScriptedProvider`의 `queue`, `queue_for` | engine을 만든 뒤에 대본에 응답을 더하는 것. 기본 대본과 모델 하나의 대본 |
+| `ScriptedProvider`의 `remaining`, `overdrawn` | 아직 쓰지 않은 응답의 수와, 대본이 비어 있어 실패한 요청의 수. 시험은 둘 다 0으로 끝난다 |
+| `ClientToolResult::message_id` | 클라이언트 도구의 결과를 저장할 tool 메시지의 id. AG-UI 요청에서 온 결과는 그 메시지의 id를 쓴다 |
+| `stonetread_core::limits`, `check_*` | 저장소의 컬럼이 받는 값의 한계와 그것을 보는 함수들(`check_id`, `check_account`, `check_json` 같은 것) |
+| `MysqlStore::migrate`, `MysqlStore::pool_options`, `MysqlStore::from_pool` | 스키마를 올리는 것, 저장소의 세션 설정이 든 pool 설정, 앱이 만든 pool로 저장소를 만드는 것 |
+| `failed_attempts`, `lease_handed_over` | `st_runs`의 컬럼. 맡은 쪽이 실패한 뒤에 인계받은 횟수와, 맡은 쪽이 일부러 넘겼다는 표시 |
+| `Release` (`HandOver`, `AfterFailure`) | 담당을 내려놓는 까닭. 넘기는 것은 다음 인계를 실패로 세지 않고, 실패한 뒤에 내려놓는 것은 센다 |
+| `INTERNAL`, Rust `Internal`, Python `InternalError` | 프레임워크가 있어서는 안 되는 상태를 만났다. StoneTread나 저장소 구현의 버그이고 앱은 알리기만 한다 |
+| `requested_by_name` | run 요청에 든 시킨 사람의 보이는 이름. id는 run 행의 `requested_by`다 |
+| `SHUT_DOWN`, Rust `ShutDown`, Python `ShutDownError` | `shutdown()`이 돌아온 `Runtime`에 실행부가 있어야 하는 부름을 했다. 서버는 503으로 바꾼다 |
+| `OBSERVER_FAILED`, Rust `ObserverFailed`, Python `ObserverFailedError` | 시험의 `observers_delivered`가 돌려주는 것: observer에 알리기가 실패했고, 글에 그 observer와 마지막 오류가 있다 |
+| `RunHandle::current_status` | run의 지금 상태를 저장소에서 기다리지 않고 읽는다. `handle.status`는 handle을 만들 때의 상태다 |
+| `stonetread::shutdown_signal` | 프로세스에 멈추라는 요청(SIGTERM, Ctrl-C)이 오면 끝나는 future. prelude에 있다 |
+| `ScriptedProvider::assert_done` | 정해 둔 응답으로 도는 시험의 끝. 남은 응답, 모자란 응답, 내놓지 않은 도구를 부른 호출이 있으면 실패한다 |
+| `ToolOutput` | 도구의 결과. `.call(..)`이 `ToolResult<ToolOutput>`을 돌려주고, 글은 `.content`다 |
 
 ## 한국어 용어
 
@@ -227,7 +281,8 @@ API 문서, 설계 문서, 예제 8개, 그리고 AG-UI 1.0.2의 타입 정의�
 표 전체를 제안대로 바꾸기로 했다. 따로 확인을 구했던 셋도 제안대로다.
 
 - **wire의 이름(표의 10번).** `metadata.stonetread` 아래의 `author`, `messageSeq`, `incomplete`,
-  `questionId`, 이벤트 이름 `stonetread.message`, activity 종류 `stonetread.question`. 웹이 지금
+  `questionId`, 이벤트 이름 `stonetread.message`, activity 종류 `stonetread.question`. 6단계에서 이벤트 이름
+  `stonetread.interrupts`가 더해졌다. 웹이 지금
   `metadata.author`를 읽고 있어서(`nodeul-web/src/lib/messages.ts`), 서버가 새 이름을 내보내기 시작할 때
   웹을 함께 바꾼다. 아직 바꾸지 않았다.
 - **crate 이름 둘.** `stonetread-engine`과 `stonetread-agui`. 폴더와 `Cargo.toml`을 바꿨다.
@@ -294,5 +349,7 @@ API 문서, 설계 문서, 예제 8개, 그리고 AG-UI 1.0.2의 타입 정의�
   `append()`가 돌려주는 수가 어느 순번인지 문서에 없다.
 - `Store` trait의 메서드 이름은 문서에 없어서 보지 않았다.
 - 시험 삼아 쓴 코드(`crates/` 아래)는 검토하지 않았다.
-- StoneTread의 step과 AG-UI의 `STEP_STARTED`가 같은 것인지 적힌 곳이 없다.
+- StoneTread의 step과 AG-UI의 `STEP_STARTED`가 같은 것인지 적힌 곳이 없다. 4단계의 지시서에서 정했다: 단계마다
+  STEP 이벤트를 내지 않고, 압축만 `STEP_STARTED`와 `STEP_FINISHED`로 감싼다
+  ([출력부](output.md#표준-클라이언트가-스트림에-요구하는-것)).
 - 다른 프레임워크의 낱말은 기억에 기댔다.

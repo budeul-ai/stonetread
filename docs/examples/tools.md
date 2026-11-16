@@ -2,10 +2,6 @@
 
 도구를 정의하고, 사람의 승인이 필요한 도구에서 run을 멈췄다가 이어 간다.
 
-> **설계 스케치**
->
-> 아직 구현되지 않은 API다. 이름과 모양을 정하려고 쓴 예제다.
-
 도구는 모델이 부르는 함수다. 세 가지가 있다.
 
 | 종류 | 어디서 도는가 | 예 |
@@ -26,7 +22,7 @@ use stonetread::prelude::*;
 
 /// 프로젝트 문서에서 찾는다.
 #[tool(idempotent)]
-async fn search(cx: &ToolContext, query: String, limit: Option<u32>) -> ToolResult<String> {
+pub async fn search(cx: &ToolContext, query: String, limit: Option<u32>) -> ToolResult<String> {
     let docs = cx.data::<Docs>();                // Runtime에 넣어 둔 앱의 상태
     let hits = docs.search(cx.thread_id(), &query, limit.unwrap_or(5)).await?;
     Ok(hits.join("\n"))
@@ -34,14 +30,14 @@ async fn search(cx: &ToolContext, query: String, limit: Option<u32>) -> ToolResu
 
 /// 메일을 보낸다.
 #[tool(approval)]
-async fn send_mail(cx: &ToolContext, to: String, subject: String, body: String) -> ToolResult<String> {
+pub async fn send_mail(cx: &ToolContext, to: String, subject: String, body: String) -> ToolResult<String> {
     cx.data::<Mailer>().send(cx.requested_by(), &to, &subject, &body).await?;
     Ok(format!("{to}에게 보냈다"))
 }
 
 /// 돈을 보낸다. 10만 원이 넘으면 승인을 받고, 1,000만 원이 넘으면 보내지 않는다.
 #[tool(gate = transfer_gate)]
-async fn transfer(cx: &ToolContext, to: String, amount: u64) -> ToolResult<String> {
+pub async fn transfer(cx: &ToolContext, to: String, amount: u64) -> ToolResult<String> {
     // 승인을 거쳐 실행되면 승인한 사람이 있다. gate가 열었으면 None이다.
     let approver = cx.approved_by();
     cx.data::<Bank>().transfer(&to, amount, approver).await?;
@@ -53,7 +49,7 @@ fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> Gate {
         Gate::deny("한 번에 1,000만 원을 넘게 보낼 수 없다") // 묻지 않고 거절한다
     } else if args.amount > 100_000 {
         Gate::approval(format!("{}에게 {}원을 보낼까요?", args.to, args.amount))
-            .expires_in(Duration::from_secs(60 * 60)) // 한 시간 안에 답이 없으면 보내지 않는다
+            .expires_in(Duration::from_hours(1)) // 한 시간 안에 답이 없으면 보내지 않는다
     } else {
         Gate::Open
     }
@@ -61,7 +57,7 @@ fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> Gate {
 
 /// 저장소에 push한다.
 #[tool(gate = push_gate)]
-async fn push(cx: &ToolContext, repo: String, branch: String) -> ToolResult<String> {
+pub async fn push(cx: &ToolContext, repo: String, branch: String) -> ToolResult<String> {
     cx.data::<Git>().push(&repo, &branch).await?;
     Ok(format!("{repo}에 {branch}를 push했다"))
 }
@@ -78,6 +74,8 @@ fn push_gate(args: &PushArgs, _cx: &ToolContext) -> Gate {
 **Python**
 
 ```python
+from datetime import timedelta
+
 from stonetread import Gate, ToolContext, tool
 
 
@@ -99,7 +97,7 @@ def transfer_gate(args: dict, ctx: ToolContext) -> Gate:
     if args["amount"] > 10_000_000:
         return Gate.deny("한 번에 1,000만 원을 넘게 보낼 수 없다")   # 묻지 않고 거절한다
     if args["amount"] > 100_000:
-        return Gate.approval(f"{args['to']}에게 {args['amount']}원을 보낼까요?", expires_in=3600)   # 한 시간
+        return Gate.approval(f"{args['to']}에게 {args['amount']}원을 보낼까요?", expires_in=timedelta(hours=1))
     return Gate.open()
 
 
@@ -137,13 +135,22 @@ async def push(ctx: ToolContext, repo: str, branch: str) -> str:
   하거나 거절할 수만 있다([HTTP 서버에 붙이기](server.md)).
 - **`cx.approved_by()`**(Python `ctx.approved_by`)는 실행되는 호출을 승인한 사람이다. 승인으로 왔으면 답한 사람,
   기억한 승인으로 왔으면 그 승인을 준 사람이고, gate가 열었으면 없다. 시킨 사람은 `cx.requested_by()`다.
+- **도구의 이름은 모델이 받을 수 있어야 한다.** `#[tool]`의 이름은 함수의 이름이다(Python은 함수의 `__name__`).
+  모델이 보는 이름은 1~64자의 영문자, 숫자, `_`, `-`이고 첫 글자는 영문자나 `_`다. 모델 제공자가 받는 이름이 그렇다. 맞지 않는 이름의 도구는 agent를
+  만들 때 받지 않는다(`INVALID_ARGUMENT`). toolset의 도구는 `toolset이름__도구이름` 전체가 이 규칙을 따른다.
+- **기본값이 있는 인자.** Python의 `search(.., limit: int = 5)`처럼 기본값이 있는 인자는 모델이 빼도, `null`로
+  보내도 그 기본값을 받는다. Rust는 `limit: Option<u32>`로 받고 본문에서 `limit.unwrap_or(5)`로 정한다.
+- **`#[tool]`은 함수의 공개 범위를 그대로 둔다.** 다른 모듈이나 테스트에서 도구를 쓰려면 `pub`으로 쓴다.
+  [앱 테스트하기](testing.md)가 이 넷을 앱에서 가져다 쓴다(`use app::{push, send_mail, transfer, ..}`).
 - **`idempotent`** 는 "다시 실행해도 된다"는 선언이다. 아래 [결과를 모를 때](#결과를-모를-때)에 규칙이 있다.
-- **만료는 묻는 코드가 정한다.** `transfer_gate`는 승인에 한 시간을 준다(`.expires_in(d)`, Python `expires_in=`).
+- **만료는 묻는 코드가 정한다.** `transfer_gate`는 승인에 한 시간을 준다(`.expires_in(d)`, Python `expires_in=`에 초나 `timedelta`).
   그 안에 답이 없으면 질문과 호출이 `expired`가 되고, 모델은 승인이 만료되어 보내지 않았다는 결과를 받으며, 거절
   뒤와 같이 그 agent의 run이 이어 간다. 주지 않으면 `Runtime`의 `question_timeout`이고, 그것도 기본은 없다.
 - **`ToolContext`** 에서 도구는 thread, run, agent, 시킨 사람(`requested_by`), 승인한 사람(`approved_by`), 이
   호출의 id(`tool_call_id`), 앱의 상태를 읽는다. 첫 인자로 받아도 되고 빼도 된다.
 - 도구가 실패하면 그 오류가 도구의 결과로 모델에게 간다. run은 계속된다.
+- **Rust의 도구가 패닉하면** 그 호출이 실패하고, 모델은 "Error: the tool failed unexpectedly, and it is not known
+  whether it had any effect."를 읽는다. 무엇이 일어났는지 모르기 때문이다. run은 계속된다.
 
 ## 결과를 모를 때
 
@@ -175,7 +182,7 @@ for q in snapshot.pending_questions.iter().filter(|q| q.kind == QuestionKind::Re
 
 ```python
 snapshot = await runtime.snapshot(thread)
-for q in snapshot["pending_questions"]:
+for q in snapshot["pendingQuestions"]:  # Rust의 GET /threads/{id}와 같은 camelCase JSON의 dict
     if q["kind"] == "retry":
         # 은행을 보고 이미 나갔으면 다시 보내지 않는다.
         await runtime.answer(thread, [Answer.reject(q["id"], reason="이미 보냈다")], by="user:1")

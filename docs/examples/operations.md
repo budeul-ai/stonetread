@@ -2,10 +2,6 @@
 
 서버 pod 여러 대를 DB 하나에 붙인다. 내릴 때와 죽었을 때 일어나는 일, idempotent 도구, 글자가 나오는 속도, 압축과 run 요약의 정책.
 
-> **설계 스케치**
->
-> 아직 구현되지 않은 API다. 이름과 모양을 정하려고 쓴 예제다.
-
 Agent Navigator 서버는 pod 여러 대로 돈다. pod는 모두 같은 일을 하고, 서로를 모른다. 만나는 곳은
 데이터베이스 하나다. 순번, 어느 pod가 어느 run을 맡았는지, 이벤트 기록이 모두 거기 있다([전체 구조](../design/overview.md)).
 
@@ -22,7 +18,7 @@ Agent Navigator 서버는 pod 여러 대로 돈다. pod는 모두 같은 일을 
 | `max_concurrent_runs` | 200 | 이 pod가 한 번에 돌리는 run의 수. 인계 때 한 pod에 몰리지 않게 한다. 기본은 64이고, 이 예제는 큰 pod라 200을 준다 |
 | `max_attempts` | 5 | 한 run을 시작하고 인계받는 횟수의 한도. 넘으면 `TOO_MANY_ATTEMPTS`로 실패하고 `RUN_ERROR`가 나간다 |
 | `shutdown_timeout` | 20초 | `shutdown`이 도는 run마다 다음 단계가 저장되기를 기다리는 시간. 실행 중인 도구도 여기에 든다 |
-| `client_tool_timeout` | 60초 | 화면이 클라이언트 도구의 결과를 보내기를 기다리는 시간. 지나면 "화면이 답하지 않았다"가 결과가 된다 |
+| `client_tool_timeout` | 60초 | 화면이 클라이언트 도구의 결과를 보내기를 기다리는 시간. 지나면 화면이 제때 결과를 보내지 않았다(실행됐는지는 모른다)는 결과가 된다. 그 agent의 다음 run이 적는다 |
 | `handle_signals` (Python) | 켬 | `SIGTERM`을 받으면 바로 `shutdown`을 시작한다. uvicorn 아래에서 필요하다 |
 
 **Rust**
@@ -32,9 +28,11 @@ use std::time::Duration;
 use stonetread::prelude::*;
 
 let url = std::env::var("DATABASE_URL")?;
+// 모든 pod가 같은 데이터베이스를 쓴다. connect는 스키마를 올리지 않는다. 배포할 때 migrate가 올린다.
+let store = MysqlStore::connect(&url).await?;
+store.migrate().await?; // 아직 올리지 않은 것만 올린다. 여러 pod가 함께 불러도 차례로 돈다
 let runtime = Runtime::builder()
-    // 모든 pod가 같은 데이터베이스를 쓴다.
-    .store(MysqlStore::connect(&url).await?)
+    .store(store)
     // run을 맡은 pod로 적히는 이름. Kubernetes라면 pod 이름을 준다.
     .worker_name(std::env::var("POD_NAME").unwrap_or_else(|_| "local".into()))
     .lease_duration(Duration::from_secs(15))
@@ -50,10 +48,11 @@ let runtime = Runtime::builder()
             .model("qwen3.6-flash", ModelSpec::new().context_window(131_072)),
     )
     .output_speed(OutputSpeed::Unlimited)
-    .context_policy(ContextPolicy {
-        compaction: Compaction::auto().trigger_at(0.8).keep_recent(20).summary_model("qwen3.6-flash"),
-        run_summary: SummaryPolicy::cut().request_chars(400).response_chars(800),
-    })
+    .context_policy(
+        ContextPolicy::new()
+            .compaction(Compaction::auto().trigger_at(0.8).keep_recent(20).summary_model("qwen3.6-flash"))
+            .run_summary(SummaryPolicy::cut().request_chars(400).response_chars(800)),
+    )
     .agent_resolver(Instances::new(db.clone()))
     .observer("feed", Feed::new(db.clone()))
     .data(db.clone())
@@ -68,9 +67,11 @@ import os
 
 from stonetread import Compaction, ContextPolicy, ModelSpec, MysqlStore, OutputSpeed, Runtime, SummaryPolicy, qwen_cloud
 
+# 모든 pod가 같은 데이터베이스를 쓴다. MysqlStore는 스키마를 올리지 않는다. 배포할 때 migrate가 올린다.
+store = MysqlStore(os.environ["DATABASE_URL"])
+await store.migrate()  # 아직 올리지 않은 것만 올린다. 여러 pod가 함께 불러도 차례로 돈다
 runtime = Runtime(
-    # 모든 pod가 같은 데이터베이스를 쓴다.
-    store=MysqlStore(os.environ["DATABASE_URL"]),
+    store=store,
     # run을 맡은 pod로 적히는 이름. Kubernetes라면 pod 이름을 준다.
     worker_name=os.environ.get("POD_NAME", "local"),
     lease_duration=15.0,
@@ -105,10 +106,66 @@ runtime = Runtime(
   다른 pod에서 두 번 안이다.
 - 앱의 코드는 pod의 메모리에 둔 상태에 기대면 안 된다. resolver, `ContextSource`, observer는 어느
   pod에서든 불린다. observer는 run을 끝낸 pod가 맡아 부르고, 그 pod가 죽으면 맡은 시간이 지난 뒤 다른
-  pod가 부른다.
+  pod가 부른다. 계속 실패하는 observer는 기다림을 늘려 가며(1초, 2초, 4초, ...) 다시 부르고, 8번째 실패(2분쯤)에서
+  그만둔다. 그 행에 `abandoned_at`이 적히고, 아무도 다시 부르지 않는다.
 - `max_concurrent_runs`는 pod마다의 한도다. 줄 선 run을 시작하거나 담당 기한이 지난 run을 인계받는 것도 이 안에서다.
   agent마다의 동시 실행 한도는 첫 구현에 넣지 않는다([설계 검토](../design/review.md)).
-- 여러 pod가 함께 뜨면 잠금을 잡은 pod 하나가 스키마를 올리고, 나머지는 기다린다.
+- 스키마는 `migrate`가 올린다(`MysqlStore::connect`는 올리지 않는다). 여러 pod가 함께 뜨며 부르면 잠금을 잡은
+  pod 하나가 올리고, 나머지는 기다린다. 이미 올라가 있으면 아무것도 하지 않는다.
+- **연결 풀.** `MysqlStore::connect`는 연결을 16개까지 연다. 실행부는 프로세스마다 11개까지 쓴다(쓰기 일
+  여덟과 그 밖의 셋). 저장소의 세션은 `READ COMMITTED`로 쓰고 잠금을 2초까지 기다린다. 풀을 직접 만들려면(크기를
+  달리할 때) `MysqlStore::pool_options()`로 만들어 `MysqlStore::from_pool(pool).await?`에 준다. 세션이 strict가
+  아닌 풀은 받지 않는다(`INVALID_ARGUMENT`). Python의 `MysqlStore(url)`은 자기 풀을 만든다.
+- **SQL 문은 로그에 남지 않는다.** 저장소의 문에는 사람의 메시지와 답, 이벤트가 들어 있다. sqlx는 그대로 두면 모든 문을
+  `sqlx::query` target의 debug로, 1초를 넘는 문을 warn으로 글째 남긴다. 저장소가 만드는 풀은 둘 다 끈다. 풀을 직접
+  만들면 같은 설정으로 붙는다:
+  `MysqlStore::pool_options().max_connections(32).connect_with(MysqlStore::connect_options(&url)?).await?`.
+  `connect_options`를 쓰지 않는 풀이라면 sqlx의 `log_statements`를 끄고 `log_slow_statements`를 debug 아래로 둔다.
+- **MCP 서버의 TLS.** `McpToolset`은 `https://` 서버에 시스템의 CA 인증서로 붙는다. 작은 컨테이너 이미지에는
+  `ca-certificates`를 넣는다. 없으면 `https://` 서버의 목록 읽기와 호출이 그 까닭을 말하며 보내지 않은 것이 된다. 같은
+  말("TLS could not be set up, so https:// tool servers cannot be reached: the system's CA certificates could not be
+  loaded; ...")이 target `stonetread_mcp`의 error 로그에 한 번 남는다. `http://` 서버는 그대로 된다.
+
+### 저장소를 실행할 때 고른다
+
+개발하는 컴퓨터에서는 메모리에, 배포한 pod에서는 MySQL에 두려면 저장소를 실행할 때 고른다. `Arc<dyn Store>`도
+저장소이므로 `.store(..)`가 그대로 받는다.
+
+**Rust**
+
+```rust
+use std::sync::Arc;
+use stonetread::prelude::*;
+use stonetread::Store;
+
+// DATABASE_URL이 있으면 MySQL, 없으면 메모리. 메모리의 것은 프로세스가 끝나면 없어진다.
+let store: Arc<dyn Store> = match std::env::var("DATABASE_URL") {
+    Ok(url) => {
+        let store = MysqlStore::connect(&url).await?;
+        store.migrate().await?;
+        Arc::new(store)
+    }
+    Err(_) => Arc::new(MemoryStore::new()),
+};
+let runtime = Runtime::builder().store(store) /* 나머지 설정은 위와 같다 */;
+```
+
+**Python**
+
+```python
+import os
+
+from stonetread import MemoryStore, MysqlStore
+
+# DATABASE_URL이 있으면 MySQL, 없으면 메모리. 메모리의 것은 프로세스가 끝나면 없어진다.
+url = os.environ.get("DATABASE_URL")
+store: MysqlStore | MemoryStore
+if url:
+    store = MysqlStore(url)
+    await store.migrate()
+else:
+    store = MemoryStore()
+```
 
 ## 내릴 때
 
@@ -120,7 +177,7 @@ runtime = Runtime(
 ```rust
 axum::serve(listener, router)
     .with_graceful_shutdown(async move {
-        shutdown_signal().await; // SIGTERM
+        stonetread::shutdown_signal().await; // SIGTERM(Kubernetes가 보낸다)이나 Ctrl-C가 오면 끝난다
         // HTTP 서버가 멈추기 전에 부른다. 이 pod의 구독이 끝나서 HTTP 서버가 기다릴 스트림이
         // 없어진다. 끊긴 화면은 after로 다른 pod에 다시 붙는다.
         runtime.shutdown().await;
@@ -134,8 +191,10 @@ axum::serve(listener, router)
 # FastAPI의 lifespan 안에서.
 # uvicorn은 열린 연결이 닫힌 뒤에야 lifespan을 나간다. async with Runtime(...)을 나갈 때 부르는
 # shutdown으로는 열린 SSE 응답을 끝내기에 늦다. 그래서 Runtime이 신호를 직접 받는다.
+store = MysqlStore(os.environ["DATABASE_URL"])
+await store.migrate()  # 위의 설정과 같다
 async with Runtime(
-    store=MysqlStore(os.environ["DATABASE_URL"]),
+    store=store,
     # ...
     handle_signals=True,  # SIGTERM, SIGINT: 구독을 끝내고 run을 내려놓은 뒤 원래의 처리기를 부른다
 ) as runtime:
@@ -143,8 +202,8 @@ async with Runtime(
     yield
 ```
 
-- **순서가 중요하다.** HTTP 서버는 열린 SSE 스트림이 끝나기를 기다리고, 스트림은 thread가
-  한가해질 때까지 열려 있다. `shutdown`이 이 pod의 구독을 끝내므로, HTTP 서버가 멈추기 전에
+- **순서가 중요하다.** HTTP 서버는 열린 SSE 스트림이 끝나기를 기다린다. run 요청의 스트림은 thread가
+  한가해질 때까지, `/events`의 스트림은 화면이 떠날 때까지 열려 있다. `shutdown`이 이 pod의 구독을 끝내므로, HTTP 서버가 멈추기 전에
   부르면 기다릴 것이 없어진다. [HTTP 서버에 붙이기](server.md)도 이 순서다. Rust는
   `with_graceful_shutdown` 안에서 부르고, Python은 `handle_signals=True`가 신호를 받는 즉시 시작한다.
   `handle_signals`는 그다음에 원래의 처리기를 부르므로 uvicorn도 평소처럼 멈춘다.
@@ -153,8 +212,20 @@ async with Runtime(
   도구가 끝나 결과가 저장되는 것이 한 단계다. 그다음 담당을 내려놓는다. 그래서 배포할 때 메일 보내기 같은 도구가
   "결과를 모른다"가 되지 않는다. `shutdown_timeout` 안에 다음 단계에 닿지 못한 run만 아래의 "죽었을
   때"와 같다.
+- **마지막 단계는 내려가는 pod가 끝낸다.** 답을 쓰는 단계나 승인, 클라이언트 도구에서 멈추는 단계처럼 그 단계로 run이
+  끝나면, 내려가는 pod가 run을 끝내고 나간다. 모델에 다시 물어야 하는 run만 넘긴다.
+- **넘긴 run은 3초쯤 안에 다른 pod가 가져간다.** 내려놓은 run은 1초의 여유 뒤 다른 pod의 첫 확인에서 인계된다. 그 뒤
+  run이 다시 움직이기까지는 그 pod가 agent를 다시 조립하는 시간(resolver, `ContextSource`, toolset의 목록, MCP 서버에
+  붙는 일)이다. 뜬 지 담당 기한(15초)이 안 된 pod는 아무것도 인계받지 않는다.
 - Kubernetes의 유예 시간(기본 30초)은 `shutdown_timeout`보다 길어야 한다. 짧으면 기다리는 도중에 pod가
   죽는다.
+- **`shutdown()` 없이 `Runtime`을 버리면** 그 실행부가 멈춘다. 설정을 다시 읽느라 `Runtime`을 새로 만드는
+  프로세스나 테스트의 도우미가 그렇다. 새 run을 시작하지 않고, 돌던 run은 기다리지 않고 바로 넘기며(다른 pod가
+  인계받는다), 경고를 남긴다. 다음 단계가 저장되기를 기다리려면 `shutdown()`을 부른다.
+- **`shutdown()`이 끝난 뒤의 부름은 `SHUT_DOWN`이다.** 실행부가 필요한 부름이 모두 그렇고, 그때 기다리던
+  `wait()`도 걸려 있지 않고 `SHUT_DOWN`을 돌려준다. 그 pod의 서버는 503으로 답하고, 부하 분산기가 클라이언트를
+  다른 pod로 보낸다([HTTP 서버에 붙이기](server.md#오류를-http-상태로)). 내려가는 도중에 온 요청은 저장되고(다른
+  pod나 다시 뜬 이 pod가 이어 간다), 답과 중지도 받는다.
 
 ## pod가 죽었을 때
 
@@ -164,7 +235,8 @@ pod 2가 갑자기 죽었다. 그때 thread t1에서는 AA가 답을 쓰고 있�
 1. pod 2가 담당 기한을 뒤로 미루지 못한다. 15초가 지나면 두 run의 담당 기한이 지난다. 시각은 DB의
    시계로만 비교한다.
 2. pod 1이 담당 기한이 지난 두 run을 보고 인계받는다. 자기 DB 호출이 담당 기한의 길이만큼 끊김 없이
-   성공한 pod만, 기한이 여유 있게 지난 run만 인계받는다. run의 `attempt`가 오른다. 되살아난 pod 2는
+   성공한 pod만, 기한이 여유 있게 지난 run만 인계받는다. run의 `attempt`가 오른다. 인계받은 pod는 info 로그
+   한 줄 `run taken over`를 남긴다(thread, run, attempt, 앞의 담당 pod, `lease lapsed`나 `handed over`). 되살아난 pod 2는
    쓰기마다 `attempt`와 쓰기 번호가 맞지 않아 아무것도 쓰지 못하고, 도구나 모델을 부르기 전에 자기
    담당 기한이 지난 것을 보고 멈춘다.
 3. pod 1이 run에 남은 agent 스냅숏에서 지침, 모델, 정책을 꺼낸다. resolver는 도구의 코드를 얻으려고만
@@ -255,10 +327,9 @@ async def send_mail(ctx: ToolContext, to: str, subject: str, body: str) -> str:
 **Rust**
 
 ```rust
-// agent: Instances가 nodeul을 조립할 때. 화면에서 읽히는 속도로 쓴다.
+// agent: Instances가 nodeul을 조립할 때(나머지 설정은 줄였다). 화면에서 읽히는 속도로 쓴다.
 Agent::builder(start.agent().clone())
-    .output_speed(OutputSpeed::chars_per_sec(40).max_lag(Duration::from_secs(2)))
-    // ...
+    .output_speed(OutputSpeed::chars_per_sec(40).max_lag(Duration::from_secs(2)));
 
 // run: 위젯의 버튼이 시작한 run. 사람이 글자가 나오는 것을 지켜보지 않는다.
 RunRequest::new(&thread, "instance:nodeul").output_speed(OutputSpeed::Unlimited)
@@ -270,6 +341,7 @@ RunRequest::new(&thread, "instance:nodeul").output_speed(OutputSpeed::Unlimited)
 # agent: Instances가 nodeul을 조립할 때. 화면에서 읽히는 속도로 쓴다.
 Agent(
     start.agent,
+    model="qwen3.7-plus",   # 모델이 없으면 Agent(..)가 받지 않는다
     output_speed=OutputSpeed.chars_per_sec(40, max_lag=2.0),
     # ...
 )
@@ -307,16 +379,23 @@ await runtime.run(thread, "instance:nodeul", output_speed=OutputSpeed.unlimited(
 - **run 요약**은 끝난 run 하나가 무엇이었는지를 적은 것이다. 모델을 부르지 않고 요청 400자, 응답
   800자로 자른다. 성공한 run에만 쓰고, 질문을 거친 일이면 처음의 요청과 마지막 응답으로 만든다. run을 끝내는
   트랜잭션에 함께 저장된다. `RecentRuns`와 피드가 이것을 쓴다. `SummaryPolicy::Off`면 둘 다 받을 것이 없다.
+- **도구 결과의 한도.** 모델이 읽는 도구 결과 하나는 agent의 `tool_result_limit`에서 자른다. 기본은 128 KiB이고 1 KiB에서
+  1 MiB까지 정한다(`ContextPolicy::new().tool_result_limit(bytes)`, Python `ContextPolicy(.., tool_result_limit=..)`).
+  자른 결과의 끝에는 표시가 붙고, 온전한 결과는 저장소에도 화면에도 남지 않는다. 결과 하나가 1 MiB면 그 thread의 뒤의
+  요청마다 들어가서 이 예제의 131,072 토큰 창을 넘친다.
+- agent가 준 `ContextPolicy`는 Runtime의 것을 통째로 갈음한다. `ContextPolicy::new()`에서 시작하므로 정하지 않은 값은
+  Runtime의 것이 아니라 기본값이다.
 
 **Rust**
 
 ```rust
 // 대화가 짧고 답이 긴 agent. 압축은 끄고, 다른 thread에 전할 응답은 짧게 자른다.
 Agent::builder(start.agent().clone())
-    .context_policy(ContextPolicy {
-        compaction: Compaction::Off,
-        run_summary: SummaryPolicy::cut().request_chars(200).response_chars(300),
-    })
+    .context_policy(
+        ContextPolicy::new()
+            .compaction(Compaction::Off)
+            .run_summary(SummaryPolicy::cut().request_chars(200).response_chars(300)),
+    )
     // ...
 ```
 
@@ -326,19 +405,48 @@ Agent::builder(start.agent().clone())
 # 대화가 짧고 답이 긴 agent. 압축은 끄고, 다른 thread에 전할 응답은 짧게 자른다.
 Agent(
     start.agent,
+    model="qwen3.7-plus",
     context_policy=ContextPolicy(compaction=Compaction.off(), run_summary=SummaryPolicy.cut(request_chars=200, response_chars=300)),
     # ...
 )
 ```
+
+## thread를 보관하거나 지울 때
+
+- **보관(`archive_thread`)은 아무것도 멈추지 않는다.** 이미 도는 run은 끝까지 돌고, 그 답을 보관한 thread에 쓸 수 있다.
+  그 뒤로 그 thread는 run, 메시지, 답을 받지 않는다(`THREAD_ARCHIVED`, 서버는 409).
+- **지우기(`delete_thread`)는 멈춘다.** 그 thread의 run을 멈추고, 열린 구독은 `stonetread.closing`
+  (`"reason": "thread_deleted"`)을 보내고 끝난다. 그 뒤의 읽기는 `THREAD_DELETED`다(서버는 410). 지운 thread의 id는 다시
+  쓸 수 없다.
 
 ## 오래된 이벤트
 
 **끝난 run의 이벤트는 24시간 뒤에 지운다**([결정 J](../design/decisions.md)). `st_events`는 내보낸 AG-UI
 이벤트를 한 행에 하나씩 쌓고, 같은 글의 메시지보다 스무 배쯤 크다. 지워도 대화 내역은 메시지에 남는다.
 
-지우는 방법은 이렇다. 지우는 쪽은 thread 행을 먼저 잡고, 가장 새 이벤트와 도는 run의 이벤트는 지우지
-않고, 조금씩 나눠 지운다. 지운 위치는 `st_threads.last_pruned_event_seq`에 적고([저장부](../design/storage.md)), 지운
+지우는 방법은 이렇다. 지우는 쪽은 thread 행을 먼저 잡고, 도는 run의 이벤트는 지우지 않고, 조금씩 나눠 지운다. 지운 위치는 `st_threads.last_pruned_event_seq`에 적고([저장부](../design/storage.md)), 지운
 범위를 가리키는 `after`는 `join`으로 바뀐다([출력부](../design/output.md#시작하는-방법)).
+
+## 넘으면 잘리거나 빠지는 것
+
+앱을 쓰다 만나는 한도다. 넘어도 run이 실패하지 않고 잘리거나 빠지는 것이 많아서, 무엇이 보이는지를 함께 적는다.
+
+| 넘는 것 | 일어나는 일 | 보이는 것 |
+| --- | --- | --- |
+| 도구의 결과가 agent의 `tool_result_limit`(기본 128 KiB, 많아야 1 MiB)를 넘는다 | 글자의 경계에서 자른다. 호출의 상태는 도구가 말한 대로다. 온전한 결과는 어디에도 남지 않는다 | 모델이 결과 끝에서 "[Cut: the result was {n} bytes; only the first {kept} bytes are kept.]"를 읽는다 |
+| toolset 도구의 전체 이름 `{toolset}__{tool}`이 이름의 규칙(1~64자의 영문자, 숫자, `_`, `-`이고 첫 글자는 영문자나 `_`)에 맞지 않거나, 입력 schema가 객체의 schema가 아니거나 32단계보다 깊거나 64 KiB를 넘는다 | 그 run에 그 도구를 내놓지 않는다 | run마다 경고 하나(toolset, 도구, 까닭). 모델은 그 도구를 모른다 |
+| toolset 도구의 설명이 16 KiB를 넘는다 | 글자의 경계에서 자른다 | 설명이 " [Cut: the description was {n} bytes.]"로 끝난다 |
+| MCP 목록 하나가 도구 1000개, 정의 8 MiB, 100쪽을 넘는다 | 그 목록을 읽지 못한 것으로 본다. 마지막으로 읽은 목록도 쓰지 않는다 | 그 toolset 없이 run이 시작한다. 경고 하나 |
+| toolset이 도구를 64개보다 많이 준다 | 서버가 준 차례로 앞의 64개를 쓴다 | toolset의 경고 |
+| toolset이 한 도구를 두 번 준다 | 앞의 것을 쓴다 | 경고 하나 |
+| toolset 계정의 이름표가 255자를 넘는다 | run이 시작할 때 실패한다 | `AGENT_SETUP_FAILED`(그 toolset의 이름이 글에 있다) |
+| `expires_in`이 최대값(1,000년)을 넘는다 | 최대값으로 본다. 사실상 만료되지 않는다 | 경고 하나 |
+| 모델의 답이 16 MiB에 닿는다 | 받은 데까지를 쓰다 만 메시지로 닫고 run이 실패한다 | `MODEL_FAILED` |
+| 도구의 인자가 100단계보다 깊게 들어 있다 | 그 호출은 실행하지 않고 `failed`다 | 모델이 인자가 틀렸다는 결과를 읽는다 |
+| 오류의 글이 64 KiB를 넘는다 | 자른다 | 글의 끝이 "…"다 |
+
+저장소가 받는 값의 한계(id, 이름, 글과 JSON의 크기)는 [저장부](../design/storage.md#값의-한계)에 있다. 그것을 넘는 값은
+잘리지 않고 `INVALID_ARGUMENT`(id면 `INVALID_ID`)다.
 
 ## 이 예제가 설계에 요구하는 것
 

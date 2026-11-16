@@ -2,10 +2,6 @@
 
 agent 하나와 도구 하나로 질문에 답한다. Rust와 Python.
 
-> **설계 스케치**
->
-> 아직 구현되지 않은 API다. 이름과 모양을 정하려고 쓴 예제다.
-
 agent 하나가 도구 하나를 써서 질문에 답한다. 저장소는 메모리에 두고, 모델은 Qwen Cloud를 쓴다.
 키는 환경 변수 `QWEN_API_KEY`와 `QWEN_BASE_URL`에서 읽는다.
 
@@ -125,7 +121,7 @@ frames = runtime.subscribe(thread, beginning=True, until_idle=True)
 await runtime.run(thread, "assistant", messages=[Message.user("서울 날씨 어때?")])
 
 async for frame in frames:
-    event = frame.event  # AG-UI 이벤트 dict. frame.seq는 순번이다.
+    event = frame.event  # AG-UI 이벤트 dict. frame.seq는 순번이고, 따라잡기 이벤트에는 없다(None).
     match event["type"]:
         case "TEXT_MESSAGE_CONTENT":
             print(event["delta"], end="", flush=True)
