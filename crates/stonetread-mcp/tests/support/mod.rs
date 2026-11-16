@@ -33,9 +33,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Value, json};
 
-use stonetread_core::{
-    Author, DataMap, RunStart, ToolContext, ToolContextParts, ToolError, ToolsetCall,
-};
+use stonetread_core::{Author, RunStart, ToolContext, ToolContextParts, ToolError, ToolsetCall};
 use stonetread_mcp::{CredentialRequest, McpToolset, McpToolsetBuilder};
 use tokio_util::sync::CancellationToken;
 
@@ -455,18 +453,15 @@ pub fn cx(who: &str) -> ToolContext {
 }
 
 pub fn cx_with_cancel(who: &str, cancel: CancellationToken) -> ToolContext {
-    ToolContext::new(ToolContextParts {
-        thread_id: "t-1".into(),
-        run_id: "r-1".into(),
-        agent: "assistant".into(),
-        requested_by: Some(Author::user(who)),
-        approved_by: None,
-        tool_call_id: "call-1".into(),
-        input: None,
-        data: DataMap::new(),
-        cancel,
-        host: None,
-    })
+    let mut parts = ToolContextParts::new(
+        "t-1".into(),
+        "r-1".into(),
+        "assistant".into(),
+        "call-1".into(),
+    );
+    parts.requested_by = Some(Author::user(who));
+    parts.cancel = cancel;
+    ToolContext::new(parts)
 }
 
 pub fn call(tool: &str, arguments: Value) -> ToolsetCall {
