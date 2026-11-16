@@ -96,30 +96,14 @@ async fn shutting_down(runtime: &Runtime) {
 
 // ---- shutdown_signal (review A8) ----
 
+// `shutdown_signal_completes_on_sigterm` is in tests/sigterm.rs, a test binary of its own: it
+// sends SIGTERM to its process, which would end this test's wait under plain `cargo test`,
+// where the tests of a file share one process.
+
 #[tokio::test]
 async fn shutdown_signal_waits_without_a_signal() {
     let waited = tokio::time::timeout(Duration::from_millis(100), shutdown_signal()).await;
     assert!(waited.is_err(), "it completed without a signal");
-}
-
-/// The brief says `nix::sys::signal::raise`; `kill` sends the same SIGTERM to this process
-/// without a new dependency.
-#[cfg(unix)]
-#[tokio::test]
-async fn shutdown_signal_completes_on_sigterm() {
-    let mut signal = Box::pin(shutdown_signal());
-    // Polled once, it listens; until a signal comes it does not complete.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut signal)
-            .await
-            .is_err()
-    );
-    let sent = std::process::Command::new("kill")
-        .args(["-TERM", &std::process::id().to_string()])
-        .status()
-        .expect("kill can be run");
-    assert!(sent.success());
-    within("the signal", signal).await;
 }
 
 // ---- the Drop of the last Runtime (review F1/Q6) ----

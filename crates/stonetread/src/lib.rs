@@ -108,13 +108,13 @@ pub use stonetread_core::{
     Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult, ClockOffset,
     Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource, CustomCompaction,
     CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, FinishedRun, Gate, GateError,
-    Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool, Message, MessageId, ModelParams,
-    ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion,
-    PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember,
-    RememberOffer, ResolveError, Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart,
-    RunStatus, RunSummary, RunSummaryQuery, Skill, Store, StoredMessage, Subscribe, SubscribeStart,
-    SummaryPolicy, Thinking, ThreadId, Tool, ToolCall, ToolCallId, ToolContext, ToolContextParts,
-    ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool, Usage,
+    Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoStore, IntoTool, Message, MessageId,
+    ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed,
+    PendingQuestion, PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus,
+    RecentRuns, Remember, RememberOffer, ResolveError, Result, Role, RunId, RunRef, RunRequest,
+    RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, Store, StoredMessage,
+    Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadId, Tool, ToolCall, ToolCallId,
+    ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool, Usage,
 };
 pub use stonetread_engine::{Received, RunHandle};
 pub use stonetread_macros::tool;

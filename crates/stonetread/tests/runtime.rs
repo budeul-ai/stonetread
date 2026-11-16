@@ -1072,6 +1072,8 @@ fn every_name_of_the_api_is_at_its_path() {
     assert!(types.iter().all(|name| !name.is_empty()));
     // The functions, and the macro (used throughout tests/tool_macro.rs).
     let _ = (qwen_cloud, ask_user, check_tool_name, is_model_tool_name);
+    // What `RuntimeBuilder::store` takes: a store, `Arc<S>` or `Arc<dyn Store>` (review-simplify 2.1).
+    let _ = <MemoryStore as stonetread::IntoStore>::into_store;
     // A tool that cannot tell whether its work happened (core's `ToolError::unknown`).
     assert_eq!(ToolError::unknown("cut off").message(), "cut off");
     // The tool result limit (dogfooding S12): the default at the root, the bounds in `limits`.

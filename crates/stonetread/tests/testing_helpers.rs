@@ -283,3 +283,40 @@ fn scripted_toolset_gate_reads_the_tool() {
     // The builder's `gate(f)` shadows the trait's `gate(tool, cx)` (usability note).
     assert_eq!(Toolset::gate(&notion, &tool, &cx), Gate::Open);
 }
+
+/// `TestControl::tick_tail` (api.md "테스트용"; `RuntimeBuilder::manual_ticks`): with manual ticks
+/// the tailer polls only when told, so a subscription's live frames wait for the tick.
+#[tokio::test]
+async fn tick_tail_delivers_the_live_frames_under_manual_ticks() -> stonetread::Result<()> {
+    let runtime = builder(&MemoryStore::new(), &ScriptedProvider::new())
+        .agent(support::scripted_agent("assistant", vec![]))
+        .manual_ticks()
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    runtime
+        .append(&thread, [Message::user("가").author("user:1")])
+        .await?;
+    let mut frames = runtime.subscribe(&thread, Subscribe::join()).await?;
+    // The catch-up reads the store itself; then the stream waits.
+    while let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(50), frames.next()).await
+    {
+        frame?;
+    }
+    let before = runtime.last_event_seq(&thread).await?;
+
+    runtime
+        .append(&thread, [Message::user("나").author("user:1")])
+        .await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), frames.next())
+            .await
+            .is_err(),
+        "a live frame came before the tailer was ticked"
+    );
+    runtime.test_control().tick_tail().await;
+    let frame = within("the live frame", frames.next()).await.unwrap()?;
+    assert!(frame.seq.is_some_and(|seq| seq > before), "{frame:?}");
+    runtime.shutdown().await;
+    Ok(())
+}

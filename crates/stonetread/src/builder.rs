@@ -16,7 +16,8 @@ use stonetread_core::limits::{
 };
 use stonetread_core::{
     Agent, AgentResolver, Answer, AppGateFn, Author, ContextPolicy, DataMap, Error, GateError,
-    MayAnswerFn, ModelProvider, OutputSpeed, PendingQuestion, Result, Store, ToolCall, ToolContext,
+    IntoStore, MayAnswerFn, ModelProvider, OutputSpeed, PendingQuestion, Result, Store, ToolCall,
+    ToolContext,
 };
 use stonetread_engine::{Engine, EngineSettings};
 
@@ -75,10 +76,11 @@ impl RuntimeBuilder {
         }
     }
 
-    /// The store: `MysqlStore` in production, `MemoryStore` in tests. Required. A second call
-    /// replaces the first.
-    pub fn store(mut self, store: impl Store) -> Self {
-        self.store = Some(Arc::new(store));
+    /// The store: `MysqlStore` in production, `MemoryStore` in tests, or a shared one
+    /// (`Arc<S>`, `Arc<dyn Store>`) when the application chooses it at run time. Required. A
+    /// second call replaces the first.
+    pub fn store(mut self, store: impl IntoStore) -> Self {
+        self.store = Some(store.into_store());
         self
     }
 
