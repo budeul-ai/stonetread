@@ -532,10 +532,11 @@ async fn a_retry_question_is_answered_no_and_the_call_stays_unknown() -> stonetr
     Ok(())
 }
 
-/// What the model is told when a person chose not to run an unknown call again (the engine's
-/// sentence is not public).
+/// What the model is told when a person chose not to run an unknown call again, with the
+/// reason the page's answer gives (`.reason("이미 보냈다")`; dogfooding D33). The engine's
+/// sentence is not public.
 fn not_run_again_sentence() -> &'static str {
-    "A person chose not to run it again, so it was not run again."
+    "A person chose not to run it again: 이미 보냈다."
 }
 
 #[tokio::test]
