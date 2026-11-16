@@ -1,29 +1,81 @@
-//! StoneTread's output layer.
+//! StoneTread's output part: protocol and delivery (overview.md "출력부"; output.md).
 //!
-//! What a run produces reaches clients through here, as [AG-UI] events:
+//! This is the only part that knows AG-UI. It reads an AG-UI request for `receive`
+//! ([`decode`], [`Input`], [`read_request`]), turns the engine's internal events into AG-UI
+//! events and back ([`Translator`]), and delivers every thread's stored event log to the
+//! subscribers of this process ([`EventTailer`], [`Subscriptions`], [`sse`]). It writes
+//! nothing to the database: the engine writes, and this part reads what was written.
 //!
-//! - [`Hub`] gives every thread one ordered stream. A run publishes to it through a
-//!   [`RunEmitter`]; any number of clients [`subscribe`](Hub::subscribe) to it and see the
-//!   same events in the same order, whoever started the run.
-//! - A client that opens a thread takes a [`snapshot`](Hub::snapshot) and subscribes from
-//!   it. One that lost its connection subscribes from the last event it applied. Either
-//!   way it is given what it missed, then the live stream.
-//! - Text is let out at a steady pace ([`StreamingConfig`]), set per model and per agent.
-//! - [`agui`] is the only place that knows the wire protocol, and [`sse`] frames events
-//!   for HTTP.
-//!
-//! The runtime does not depend on a connection: a run goes on when its clients leave, and
-//! is stopped by asking the runtime, not by closing a stream.
-//!
-//! [AG-UI]: https://docs.ag-ui.com
-//! [`StreamingConfig`]: stonetread_core::streaming::StreamingConfig
+//! - **One log per thread.** Events are delivered in the order the store numbered them; a
+//!   subscriber gets event `n + 1` only after event `n` (output.md "보내는 규칙은 하나다").
+//! - **Catch-up events.** A subscriber that starts in the middle of a thread is first sent
+//!   what brings it to where the thread is, built from what is stored, the same on every
+//!   process (output.md "시작하는 방법").
+//! - **The same process sees its own writes at once.** [`Waking`] wraps the store the engine
+//!   writes through and wakes the tailer after each write.
 
-pub mod agui;
-mod hub;
-mod pacer;
-pub mod sse;
+mod projection;
+mod request;
+mod snapshot;
+mod sse;
+mod subscribe;
+mod tail;
+mod translate;
+mod wire;
 
-pub use hub::{Cursor, Hub, HubConfig, RunEmitter, RunOutput, Sequenced, Subscription, ThreadSnapshot};
+#[cfg(feature = "testing")]
+mod check;
 
-/// The AG-UI types, as the version of the SDK this crate was built with defines them.
-pub use ag_ui;
+use std::time::Duration;
+
+pub use request::{Input, InputLimit, ReadRequest, decode, read_request};
+pub use snapshot::{ThreadSnapshot, snapshot};
+pub use sse::{Sse, frame, last_event_id, sse};
+pub use subscribe::{Frame, Subscription, Subscriptions, ThreadUpdated, ThreadWatch};
+pub use tail::{EventTailer, TailerSettings, Waking};
+pub use translate::Translator;
+
+#[cfg(feature = "testing")]
+pub use check::StreamCheck;
+
+/// The AG-UI event a subscription yields (api.md: `frame.event (agui::Event)`).
+pub use ag_ui::Event;
+/// The AG-UI message `StreamCheck::new` is seeded with: the conversation a client holds.
+pub use ag_ui::Message;
+/// The AG-UI request body `receive` reads (examples/server.md).
+pub use ag_ui::RunAgentInput;
+/// A tool the screen offers: core's `ToolSpec` (api.md: "그 항목 `stonetread::agui::Tool`은 core의
+/// `ToolSpec`과 같은 타입이다").
+pub type Tool = stonetread_core::ToolSpec;
+
+/// How often a followed thread with no run in progress is polled (overview.md "뒤에서 도는 일").
+pub(crate) const IDLE_POLL: Duration = Duration::from_secs(1);
+
+/// How many recent events the tailer keeps for each followed thread.
+pub(crate) const RECENT: usize = 1_000;
+
+/// How many events one read asks for.
+pub(crate) const PAGE: u32 = 1_000;
+
+/// How many pages one poll cycle reads for a thread before leaving the rest to the next cycle.
+pub(crate) const PAGES_PER_CYCLE: usize = 10;
+
+/// How many moved threads the tailer reads at once (review F3).
+pub(crate) const TAIL_CONCURRENCY: usize = 16;
+
+/// How long a gap above the pruned point is waited out before it is reported (review F8).
+pub(crate) const GAP_WAIT: Duration = Duration::from_secs(2);
+
+/// `Input`'s body limit when the route sets no `InputLimit` (review F5): 16 MiB.
+pub(crate) const INPUT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// A keep-alive comment after this much silence on an SSE response.
+pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// The waits before each retry of a subscription's failed read (output.md "구독": 50, 200,
+/// 800 ms).
+pub(crate) const READ_RETRIES: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(800),
+];

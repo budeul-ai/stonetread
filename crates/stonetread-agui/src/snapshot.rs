@@ -1,0 +1,207 @@
+//! The conversation snapshot (api.md `snapshot(&thread)`: "사람이 보는 대화다. 아직 답이 없는
+//! 질문(`pending_questions`)도 들어 있다").
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+use serde::ser::SerializeMap;
+use stonetread_core::{
+    Author, Error, ErrorCode, PendingQuestion, QuestionId, QuestionRecord, QuestionStatus, Result,
+    Store, StoredConversation, StoredMessage, ThreadId,
+};
+
+use crate::wire;
+
+/// The conversation a person sees, as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadSnapshot {
+    /// The thread.
+    pub thread_id: ThreadId,
+    /// Every visible message in order; a card's activity content is made from its question.
+    pub messages: Vec<StoredMessage>,
+    /// Every pending question of the thread, blocking or not.
+    pub pending_questions: Vec<PendingQuestion>,
+    /// The thread's shared state as the last finished run left it.
+    pub state: Option<serde_json::Value>,
+}
+
+/// `{"threadId", "messages": [AG-UI messages with their messageSeq], "pendingQuestions": [..],
+/// "state"?}`: camelCase throughout, like the AG-UI messages inside it (dogfooding N6, brief 2.8,
+/// 6.47). Each pending question through a camelCase view; core's own serde form is unchanged.
+impl Serialize for ThreadSnapshot {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let messages: Vec<ag_ui::Message> = self
+            .messages
+            .iter()
+            .filter_map(|message| wire::message(message, Some(message.seq)))
+            .collect();
+        let pending: Vec<serde_json::Value> =
+            self.pending_questions.iter().map(pending_view).collect();
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("threadId", &self.thread_id)?;
+        map.serialize_entry("messages", &messages)?;
+        map.serialize_entry("pendingQuestions", &pending)?;
+        if let Some(state) = &self.state {
+            map.serialize_entry("state", state)?;
+        }
+        map.end()
+    }
+}
+
+/// A pending question with camelCase keys; optional keys left out when empty, never `null`.
+/// `kind` keeps core's values (`"approval"`, `"client_tool"`, ..): values, not keys.
+fn pending_view(question: &PendingQuestion) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let mut view = serde_json::Map::new();
+    view.insert("id".into(), json!(question.id.as_str()));
+    view.insert(
+        "kind".into(),
+        serde_json::to_value(question.kind).unwrap_or(Value::Null),
+    );
+    view.insert("blocking".into(), json!(question.blocking));
+    view.insert("gatesCall".into(), json!(question.gates_call));
+    view.insert("agent".into(), json!(question.agent.as_str()));
+    view.insert("runId".into(), json!(question.run_id.as_str()));
+    if let Some(by) = &question.requested_by {
+        view.insert("requestedBy".into(), wire::person(by));
+    }
+    view.insert("message".into(), json!(question.message));
+    view.insert("choices".into(), json!(question.choices));
+    if let Some(schema) = &question.response_schema {
+        view.insert("responseSchema".into(), schema.clone());
+    }
+    if let Some(tool) = &question.tool {
+        view.insert("tool".into(), json!(tool));
+    }
+    if let Some(arguments) = &question.arguments {
+        view.insert("arguments".into(), json!(arguments));
+    }
+    if let Some(call) = &question.tool_call_id {
+        view.insert("toolCallId".into(), json!(call.as_str()));
+    }
+    if let Some(toolset) = &question.toolset {
+        view.insert("toolset".into(), json!(toolset));
+    }
+    if let Some(account) = &question.account {
+        view.insert("account".into(), json!(account));
+    }
+    if let Some(owner) = &question.account_owner {
+        view.insert("accountOwner".into(), wire::person(owner));
+    }
+    if let Some(remember) = &question.remember {
+        let mut offer = serde_json::Map::new();
+        offer.insert("key".into(), json!(remember.key));
+        offer.insert("anyRequester".into(), json!(remember.any_requester));
+        // As core's serde form gives the duration (milliseconds).
+        if let Some(expires_in) = remember.expires_in {
+            offer.insert(
+                "expiresIn".into(),
+                json!(u64::try_from(expires_in.as_millis()).unwrap_or(u64::MAX)),
+            );
+        }
+        view.insert("remember".into(), Value::Object(offer));
+    }
+    if let Some(at) = question.expires_at {
+        view.insert("expiresAt".into(), json!(wire::time(at)));
+    }
+    Value::Object(view)
+}
+
+/// The thread's conversation as stored: visible messages, cards made from their questions, the
+/// pending questions, the state, all read at one moment (one `conversation` read; review F11).
+/// Stored rows only: what a run in progress sent and has not stored is not in it (the `join`
+/// catch-up completes that; brief 6.25). A deleted thread is `THREAD_DELETED`; an unknown one is
+/// empty.
+pub async fn snapshot(store: &dyn Store, thread_id: &ThreadId) -> Result<ThreadSnapshot> {
+    thread_id.validate()?;
+    let Some(read) = conversation(store, thread_id).await? else {
+        return Ok(ThreadSnapshot {
+            thread_id: thread_id.clone(),
+            messages: Vec::new(),
+            pending_questions: Vec::new(),
+            state: None,
+        });
+    };
+    let pending_questions = read
+        .questions
+        .iter()
+        .filter(|question| question.status == QuestionStatus::Pending)
+        .map(QuestionRecord::to_pending)
+        .collect();
+    Ok(ThreadSnapshot {
+        thread_id: thread_id.clone(),
+        messages: read.messages,
+        pending_questions,
+        state: read.thread.state,
+    })
+}
+
+/// `THREAD_DELETED` for a thread a subscriber or a snapshot names (output.md "구독").
+pub(crate) fn deleted(thread_id: &ThreadId) -> Error {
+    Error::new(
+        ErrorCode::ThreadDeleted,
+        format!("thread `{thread_id}` is deleted"),
+    )
+}
+
+/// The thread as a screen that joins reads it, at one moment (core RD8; the lead's ruling A):
+/// the thread row, the visible messages with every card's content made from its question
+/// (whatever its status: a card shows answered and expired too; output.md "질문 카드"), and the
+/// pending questions and those that do not wait. `None` for an unknown thread; a deleted one is
+/// `THREAD_DELETED`.
+pub(crate) async fn conversation(
+    store: &dyn Store,
+    thread_id: &ThreadId,
+) -> Result<Option<StoredConversation>> {
+    let mut read = match store.conversation(thread_id).await {
+        Ok(read) => read,
+        Err(error) if error.code() == ErrorCode::ThreadNotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if read.thread.deleted_at.is_some() {
+        return Err(deleted(thread_id));
+    }
+    let questions: HashMap<&QuestionId, &QuestionRecord> = read
+        .questions
+        .iter()
+        .map(|question| (&question.question_id, question))
+        .collect();
+    // Who answered a card: the answering message's author, with the name it carries, as the live
+    // card change says it (`news`); the question row keeps the id only. Else the row's.
+    let authors: HashMap<u64, Author> = read
+        .messages
+        .iter()
+        .filter_map(|stored| Some((stored.seq, stored.message.author.clone()?)))
+        .collect();
+    for stored in &mut read.messages {
+        // A message the store kept as an ordinary one goes out without `questionId` (review
+        // F9): only the question it answered points back at it.
+        if let Some(named) = &stored.message.question_id {
+            let answered = questions
+                .get(named)
+                .is_some_and(|question| question.answer_message_seq == Some(stored.seq));
+            if !answered {
+                stored.message.question_id = None;
+            }
+        }
+        let Some(id) = wire::card_question(stored) else {
+            continue;
+        };
+        let Some(question) = questions.get(&id) else {
+            tracing::warn!(thread = %thread_id, message = %stored.message.id, question = %id, "a card's question is not stored; the card is sent as stored");
+            continue;
+        };
+        if let Some(activity) = stored.message.activity.as_mut() {
+            let answered_by = question
+                .answer_message_seq
+                .and_then(|seq| authors.get(&seq))
+                .or(question.answered_by.as_ref());
+            activity.content =
+                wire::card_content(&question.to_pending(), question.status, answered_by);
+        }
+    }
+    Ok(Some(read))
+}

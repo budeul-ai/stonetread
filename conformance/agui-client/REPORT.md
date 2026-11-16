@@ -336,6 +336,28 @@ A second `runAgent()` during a run **[run 15b]**: the first response sends `RUN_
 
 ---
 
+## 16. `remember` in `resume`
+
+Stock `HttpAgent` against a real SSE response on 127.0.0.1 (`q16-resume-remember.mjs`, 2026-11-16, `@ag-ui/client` 1.0.2). The first response ends with an approval interrupt `call-1`; the agent then answers it.
+
+- By hand **[run 16a, 16b]**: `runAgent({resume: [{interruptId: "call-1", status: "resolved", payload: {approved: true, remember: "thread"}}]})`. The server receives `resume=[{"interruptId":"call-1","status":"resolved","payload":{"approved":true,"remember":"thread"}}]`: `payload.remember` arrives as `"thread"`. The next `RUN_FINISHED` (success) clears `pendingInterrupts`.
+- Through `buildResumeArray` **[run 16c, 16d]** (CopilotKit 1.88 imports the same helper from `@ag-ui/client`): `buildResumeArray(pendingInterrupts, {"call-1": {status: "resolved", payload: {approved: true, remember: "thread"}}})` gives the same entry, and the server receives it unchanged.
+
+**Conclusion.** The answer's `remember` reaches the server both ways; nothing on the client strips or validates it.
+
+## 17. Against StoneTread's real output (`real/`, `rust-replay.mjs`)
+
+Run on 2026-11-16 with `@ag-ui/client` 1.0.2 and `@copilotkit/core` 1.88.0 against `crates/stonetread-agui/examples/probe_server.rs` (two engines, the scripted model, the output part as the facade will assemble it). Every probe of `real/` passes (`sh run-real.sh`, outputs `out/real-rNN.txt`), and the 99 streams the Rust tests of groups A, B and F exported replay through the real client with the same messages, state and pending interrupts as the Rust client (`sh run-replay.sh`, `out/rust-replay.txt`). What the stock client accepts without a warning: `RUN_STARTED` with `protocolVersion: "1.0"`, a wrapping run's `RUN_STARTED.input` with empty `tools` and `context` (r04), the catch-up run before a running run's prelude (r13: the joining screen holds the waiting agent's interrupt at once), `RUN_FINISHED` of a cancelled run carrying interrupts, the `id:` of a catch-up's last frame repeating the position the screen sent (r02).
+
+Two things the web's agent class has to do, found here:
+
+1. **`CUSTOM stonetread.message` must go through a subscriber.** A message added with `addMessage()` while a stream is open is lost: the client applies each event to its own copy of the message list and writes that back (r05, r12, first attempt). `thread-agent.mjs` returns `{messages: [...messages, value]}` from `onCustomEvent`, which the client keeps. Likewise a person's message sent to `/messages` during a run is not added locally first; the open stream brings it back, once.
+2. **A frontend tool's `parameters` must be a Standard Schema** in `CopilotKitCore.addTool` (a JSON Schema object fails the run with `Cannot read properties of undefined (reading 'vendor')`); without `parameters` the handler gets the call's arguments as an object (r07).
+
+One finding about the output part, fixed: a card answered while a screen watched showed `answeredBy: {id, name}` (from the answering message's author), and the same card in a later join's snapshot showed `{id}` only (the question row keeps the id): two screens held different cards (r12). The snapshot now takes `answeredBy` from the answering message's author too (engine test `d6`).
+
+---
+
 ## Surprising
 
 1. **A snapshot does not reorder.** Held ids keep their position and new ids go to the end (1m, 3b, 3c). A snapshot that inserts an older message gives the wrong order unless the client starts empty.

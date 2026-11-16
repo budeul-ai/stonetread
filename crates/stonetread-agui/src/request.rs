@@ -1,0 +1,319 @@
+//! Reading an AG-UI request for `receive` (api.md "AG-UI 요청 받기"; output.md "들어오는 것").
+//!
+//! Decoding is the library's compatibility boundary; which parts of the request are answers,
+//! client tool results and people's messages is StoneTread's (phase 5 review §8 item 1).
+
+use std::collections::{HashMap, HashSet};
+
+use ag_ui::{ResumeStatus, RunAgentInput};
+use axum::extract::{FromRequest, Request};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
+use serde_json::Value;
+use stonetread_core::{
+    Answer, ClientToolResult, Error, ErrorCode, JsonObject, Message, MessageId, QuestionId,
+    QuestionKind, QuestionQuery, Result, Store, ThreadId, ToolCallId, ToolCallQuery,
+    ToolCallStatus, ToolSpec,
+};
+
+use crate::INPUT_LIMIT;
+use crate::wire::STONETREAD;
+
+/// A run request body as an AG-UI request: `ag_ui::axum::extract::decode_with_warnings`, each
+/// warning logged at `debug` with the thread id when there is one. An empty or malformed body:
+/// `INVALID_ARGUMENT` with the library's message. A top-level `"state": null` is read as no state
+/// (dogfooding N2), like the library's `forwardedProps: null`: the key is removed before
+/// decoding, with a `debug` line. The state is not read anyway (brief 2.4 rule 5).
+pub fn decode(body: &[u8]) -> Result<RunAgentInput> {
+    let cleaned = without_null_state(body);
+    let body = cleaned.as_deref().unwrap_or(body);
+    match ag_ui::axum::extract::decode_with_warnings(body) {
+        Ok((input, warnings)) => {
+            for warning in warnings {
+                tracing::debug!(thread = %input.thread_id.as_str(), %warning, "the AG-UI request was read with a warning");
+            }
+            Ok(input)
+        }
+        Err(error) => Err(Error::invalid_argument(error.to_string())),
+    }
+}
+
+/// The body without its top-level `"state": null`, when it has one; `None` otherwise (the body
+/// is decoded as it is, and a malformed one fails there with the library's message).
+fn without_null_state(body: &[u8]) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object_mut()?;
+    if !object.get("state").is_some_and(serde_json::Value::is_null) {
+        return None;
+    }
+    object.remove("state");
+    let thread = object
+        .get("threadId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    tracing::debug!(%thread, "the AG-UI request's `state: null` is read as no state");
+    serde_json::to_vec(&value).ok()
+}
+
+/// The same as an axum extractor for an application's handler: reads the body whatever its
+/// `Content-Type` (the library's `AgUiInput` refuses one without it), answers 400 with the
+/// message when [`decode`] fails. It has its own body limit, not axum's 2 MB `DefaultBodyLimit`:
+/// the standard client sends the whole message list on every run request, server tool results
+/// included, so a long thread's request is large. The limit is the [`InputLimit`] in the
+/// request's extensions, else 16 MiB; a larger body is 413.
+#[derive(Debug, Clone)]
+pub struct Input(pub RunAgentInput);
+
+/// The body limit of [`Input`] for the routes it is set on (review F5):
+/// `router.layer(Extension(agui::InputLimit::mib(64)))`. Default 16 MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputLimit(pub usize);
+
+impl InputLimit {
+    /// A limit of `n` MiB.
+    #[must_use]
+    pub const fn mib(n: usize) -> Self {
+        Self(n * 1024 * 1024)
+    }
+}
+
+impl Default for InputLimit {
+    fn default() -> Self {
+        Self(INPUT_LIMIT)
+    }
+}
+
+impl<S: Send + Sync> FromRequest<S> for Input {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, _state: &S) -> std::result::Result<Self, Response> {
+        let limit = request
+            .extensions()
+            .get::<InputLimit>()
+            .copied()
+            .unwrap_or_default()
+            .0;
+        let too_large = || {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("the request body is larger than {limit} bytes"),
+            )
+                .into_response()
+        };
+        let declared = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|length| length.to_str().ok())
+            .and_then(|length| length.parse::<usize>().ok());
+        if declared.is_some_and(|length| length > limit) {
+            return Err(too_large());
+        }
+        let mut chunks = request.into_body().into_data_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("the request body could not be read: {error}"),
+                )
+                    .into_response()
+            })?;
+            if body.len() + chunk.len() > limit {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        decode(&body)
+            .map(Input)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.message().to_owned()).into_response())
+    }
+}
+
+/// What one AG-UI request carries, read for `receive` (api.md "AG-UI 요청 받기"). The facade
+/// turns it into the engine's `Incoming` field by field (phase 3 2.4).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReadRequest {
+    /// From `resume`.
+    pub answers: Vec<Answer>,
+    /// From tool messages that answer a client tool call of the thread.
+    pub tool_results: Vec<ClientToolResult>,
+    /// Every person's message of the request, role `user`; a message with `question_id`
+    /// answers that question. The store stores only those not in the thread already (core K4).
+    pub messages: Vec<Message>,
+    /// `request.tools` (api.md: `received.client_tools` holds what the screen offered). AG-UI
+    /// always sends `tools`, so this is the screen's whole offer: a run started for the request
+    /// takes it with `RunRequest::client_tools(..)` even when it is empty, and then offers no
+    /// client tool (ruling D1b).
+    pub client_tools: Vec<ToolSpec>,
+}
+
+/// Reads one request. Reads the store (the questions `resume` names, the tool calls tool
+/// messages name) and writes nothing. The request's own `threadId` and `runId` are not looked
+/// at: the thread is the caller's (brief 6.1).
+pub async fn read_request(
+    store: &dyn Store,
+    thread_id: &ThreadId,
+    request: &RunAgentInput,
+) -> Result<ReadRequest> {
+    Ok(ReadRequest {
+        answers: answers(store, thread_id, request).await?,
+        tool_results: tool_results(store, thread_id, request).await?,
+        messages: people(request)?,
+        client_tools: request
+            .tools
+            .iter()
+            .map(|tool| {
+                ToolSpec::new(
+                    tool.name.clone(),
+                    tool.description.clone(),
+                    tool.parameters.clone(),
+                )
+            })
+            .collect(),
+    })
+}
+
+/// Every `user` message, in order (api.md: "요청의 user 메시지를 모두 넘기고, 무엇이 새것인지는
+/// 저장소가 id로 가른다").
+fn people(request: &RunAgentInput) -> Result<Vec<Message>> {
+    let mut people = Vec::new();
+    for message in &request.messages {
+        let ag_ui::Message::User(user) = message else {
+            continue;
+        };
+        // Content parts: their text joined by `\n`; a message with no text is left out
+        // (api.md: "글이 없는 메시지는 빠지고, 그림 같은 내용 조각은 버린다").
+        let text = user.content.to_text();
+        if text.is_empty() {
+            continue;
+        }
+        let id = MessageId::parse(user.id.as_str())?;
+        let mut metadata: JsonObject = user.metadata.clone().unwrap_or_default();
+        // What comes back in `metadata.stonetread` is not trusted except `questionId` (review.md
+        // 1): the engine signs the message with the request's sender.
+        let question_id = metadata.remove(STONETREAD).and_then(|marks| {
+            marks
+                .get("questionId")
+                .and_then(Value::as_str)
+                .map(QuestionId::from)
+        });
+        let mut person = Message::user(text).id(id);
+        person.question_id = question_id;
+        person.metadata = metadata;
+        people.push(person);
+    }
+    Ok(people)
+}
+
+/// The tool messages that answer a client tool call of the thread that waits for one; every
+/// other tool message (a server tool's result echoed back, a client call already answered, an
+/// unknown call) is left out without an error (brief 6.4).
+async fn tool_results(
+    store: &dyn Store,
+    thread_id: &ThreadId,
+    request: &RunAgentInput,
+) -> Result<Vec<ClientToolResult>> {
+    let tools: Vec<&ag_ui::ToolMessage> = request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ag_ui::Message::Tool(tool) => Some(tool),
+            _ => None,
+        })
+        .collect();
+    if tools.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One small read of the calls that wait for a client, not one by every tool message the
+    // client holds (review F17).
+    let query = ToolCallQuery {
+        statuses: vec![ToolCallStatus::AwaitingClient],
+        ..ToolCallQuery::new(thread_id)
+    };
+    let waiting: HashSet<ToolCallId> = store
+        .tool_calls(&query)
+        .await?
+        .into_iter()
+        .map(|call| call.tool_call_id)
+        .collect();
+    let mut results = Vec::new();
+    for tool in tools {
+        if !waiting.contains(tool.tool_call_id.as_str()) {
+            continue;
+        }
+        // The screen holds the tool message under its own id; the store keeps it there (core
+        // A6; brief 7.G1).
+        let id = MessageId::parse(tool.id.as_str())?;
+        results.push(
+            ClientToolResult::new(tool.tool_call_id.as_str(), tool.content.to_text())
+                .message_id(id),
+        );
+    }
+    Ok(results)
+}
+
+/// The answers of `resume`, in order. Whether a question is open, whether `by` may answer and
+/// whether remembering was offered is the engine's to check (phase 3 2.8).
+async fn answers(
+    store: &dyn Store,
+    thread_id: &ThreadId,
+    request: &RunAgentInput,
+) -> Result<Vec<Answer>> {
+    let Some(resume) = request.resume.as_ref().filter(|resume| !resume.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let query = QuestionQuery {
+        ids: Some(
+            resume
+                .iter()
+                .map(|entry| QuestionId::from(entry.interrupt_id.as_str()))
+                .collect(),
+        ),
+        ..QuestionQuery::new(thread_id)
+    };
+    let kinds: HashMap<QuestionId, QuestionKind> = store
+        .questions(&query)
+        .await?
+        .into_iter()
+        .map(|question| (question.question_id, question.kind))
+        .collect();
+    let mut answers = Vec::new();
+    for entry in resume {
+        let id = QuestionId::from(entry.interrupt_id.as_str());
+        let answer = match (entry.status, kinds.get(&id)) {
+            // Skipped: it answers nothing and the question stays open. The standard client sends
+            // one entry per open interrupt, so another agent's approval comes back `cancelled`
+            // when a person answers one of two (review Q2). A refusal is `{"approved": false}`.
+            (ResumeStatus::Cancelled, _) => continue,
+            // An id that names no question of the thread: the engine skips it as a closed one
+            // (phase 3 7A.34).
+            (ResumeStatus::Resolved, None) => Answer::reject(id),
+            (ResumeStatus::Resolved, Some(&kind)) => {
+                let payload = entry.payload.clone().unwrap_or(Value::Null);
+                if matches!(kind, QuestionKind::Approval | QuestionKind::Retry) {
+                    check_remember(&id, &payload)?;
+                }
+                Answer::from_json(id, kind, payload)
+            }
+        };
+        answers.push(answer);
+    }
+    Ok(answers)
+}
+
+/// A `remember` that is present must be `"thread"` or `"always"`: anything else would silently
+/// approve once, changing what the person answered (brief 6.5; output.md "들어오는 것").
+fn check_remember(question: &QuestionId, payload: &Value) -> Result<()> {
+    match payload.get("remember") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(scope)) if scope == "thread" || scope == "always" => Ok(()),
+        Some(other) => Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "the answer to question `{question}` asks to remember {other}: `remember` is \"thread\" or \"always\""
+            ),
+        )),
+    }
+}

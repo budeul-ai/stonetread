@@ -21,6 +21,22 @@ sh run-all.sh            # writes the raw output of every probe to out/
 node q01-join.mjs        # or one at a time
 ```
 
+### Against StoneTread's real output
+
+- `sh run-replay.sh` runs `stonetread-agui`'s tests with `STONETREAD_EXPORT_STREAMS=out/rust-streams`
+  (the tests of groups A, B and F write every stream they check there), then feeds each case to the
+  real client (`rust-replay.mjs`) and compares what it holds with what the Rust client held: the
+  messages, the state, the pending interrupts. Output: `out/rust-replay.txt`; non-zero exit on a
+  difference.
+- `sh run-real.sh` builds and starts `crates/stonetread-agui/examples/probe_server.rs` (two engines, the
+  scripted model, the output part), runs every `real/rNN-*.mjs` against it with the standard
+  TypeScript client (`thread-agent.mjs` is the web's agent class of output.md "웹이 할 일", reduced to
+  what the probes need), writes `out/real-rNN.txt`, and stops the server. A probe exits non-zero on a
+  failed check. One probe alone: start the server (`cargo run -p stonetread-agui --example
+  probe_server`), then `STONETREAD_PROBE_URL=http://127.0.0.1:<port> node real/r01-join-mid-run.mjs`.
+
+Both need a Rust toolchain; `CARGO_TARGET_DIR` is honoured.
+
 Nothing in the web checkout is modified.
 
 ## What the design relies on
