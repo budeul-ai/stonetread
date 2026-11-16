@@ -155,7 +155,8 @@ async def push(ctx: ToolContext, repo: str, branch: str) -> str:
 - 도구가 실패하면 그 오류가 도구의 결과로 모델에게 간다. run은 계속된다.
 - **일이 일어났는지 모르는 실패는 `ToolError::unknown(..)`이다.** 요청을 보낸 뒤에 시간 한도가 지난 것처럼 도구 스스로
   결과를 모르면 그냥 오류가 아니라 이것을 돌려준다. 그 호출은 [결과를 모를 때](#결과를-모를-때)의 규칙을 따른다:
-  `idempotent`면 다시 실행하고, 승인된 것이면 다시 실행할지 묻고, 그 밖에는 모델이 "결과를 모른다"를 읽는다.
+  `idempotent`면 다시 실행하고, 승인된 것이면 다시 실행할지 묻고, 그 밖에는 모델이 "결과를 모른다"를 읽는다. 준
+  까닭은 모델이 읽는 글과 다시 실행할지 묻는 질문의 글 끝에 " The tool said: {reason}"으로 붙고, 호출의 `error`에 저장된다.
 - **Rust의 도구가 패닉하면** 그 호출이 실패하고, 모델은 "Error: the tool failed unexpectedly, and it is not known
   whether it had any effect."를 읽는다. 무엇이 일어났는지 모르기 때문이다. run은 계속된다.
 - **Python 도구가 던진 것은 모델이 읽고 저장된다.** `TypeName: message`가 그 호출의 결과가 된다. 모델이 그것을 보고

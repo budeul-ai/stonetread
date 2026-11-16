@@ -344,7 +344,7 @@ interrupt를 싣는 `RUN_FINISHED`로 끝나는 run 하나다. 따라잡기 run�
 | `messages` | 저장한 새 사람 메시지 가운데 질문의 답이 아닌 것. 글쓴이와 그 이름은 `by`에서 온다. 누가 답할지는 앱이 정한다 |
 | `answers` | 기다리지 않는 질문의 답으로 읽은 메시지. 물은 agent에게 프레임워크가 이미 전했다 |
 | `client_tools` | 화면이 내놓은 도구. 빈 목록이어도 그 요청의 것이다: 넘기면 그 run은 클라이언트 도구가 없다 |
-| `continued` | 이 요청이 질문에 답했거나 클라이언트 도구의 결과를 실어 와서 줄에 세운 run의 handle. 둘이 한 요청에 함께 올 수 있다. 물은 run의 단계를 이어 가는 run은 좁히기만 한다: 물은 run의 클라이언트 도구 가운데 이 요청의 `tools`가 아직 이름을 대는 것만 물은 run의 정의 그대로 남기고(`tools: []`이면 하나도 없다), 물은 run이 내놓지 않은 도구는 받지 않는다. 물은 run이 `[a, b]`를 내놓았고 요청이 `[b, c]`를 대면 `b`다. 목록을 받지 않은 이어 가는 run(`answer()`, `append`, `submit_tool_results`, 주기적인 찾기)은 물은 run의 것을 모두 둔다. 이미 도는 run은 바뀌지 않는다 |
+| `continued` | 이 요청이 질문에 답했거나 클라이언트 도구의 결과를 실어 와서 줄에 세운 run의 handle. 둘이 한 요청에 함께 올 수 있다. 물은 run의 단계를 이어 가는 run은 좁히기만 한다: 물은 run의 클라이언트 도구 가운데 이 요청의 `tools`가 아직 이름을 대는 것만 물은 run의 정의 그대로 남기고(`tools: []`이면 하나도 없다), 물은 run이 내놓지 않은 도구는 받지 않는다. 물은 run이 `[a, b]`를 내놓았고 요청이 `[b, c]`를 대면 `b`다. 목록을 받지 않은 이어 가는 run(`answer()`, `append`, `submit_tool_results`, 만료)은 물은 run의 것을 모두 둔다. 이미 도는 run은 바뀌지 않는다 |
 | `skipped_answers` | 더는 열려 있지 않은 질문을 가리켜서 건너뛴 `resume`의 항목 |
 
 run 요청은 클라이언트가 가진 위치(`after`)를 함께 받는다. 응답 스트림은 그 다음부터 시작하고, 위치가
@@ -552,7 +552,7 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
 | 도구가 읽는 것 | `cx.thread_id()`, `cx.run_id()`, `cx.agent()`, `cx.requested_by()`, `cx.approved_by()`, `cx.tool_call_id()`, `cx.data::<T>()`(등록하지 않은 타입이면 그 타입을 말하며 panic한다. `cx.try_data::<T>()`는 `None`), `cx.input()`(도구의 gate가 `Gate::input`으로 물었을 때 사람의 답. 그 밖에는 `None`) |
 | 진행을 알린다 | `cx.emit(ToolEvent::State(..))`, `ToolEvent::Activity { .. }`, `ToolEvent::ActivityPatch { .. }`, `ToolEvent::Custom { .. }`. 공유 상태, activity 메시지와 그 patch, custom 이벤트다. run의 이벤트(시작, 끝 같은 것)는 보낼 수 없다 |
 | 멈춤을 본다 | `cx.is_cancelled()`, `cx.cancelled().await`(run을 멈추는 중이면 끝난다). 멈춘 도구는 `Err(ToolError::stopped("..."))`로 알린다. 알리지 않고 끝나지 않은 도구의 호출은 `unknown`이 된다 |
-| 실패 | `Err(ToolError::new("..."))`. 일이 일어났는지 알 수 없으면(보낸 뒤에 시간 한도가 지났다 같은) `Err(ToolError::unknown("..."))`: 그 호출은 결과를 모르는 호출의 규칙을 따른다. `idempotent`인 도구는 다시 실행하고, 승인된 것은 다시 실행할지 묻고, 그 밖에는 모델이 "결과를 모른다"를 읽는다. panic하는 도구도 그 호출이 실패한다: 모델은 "Error: the tool failed unexpectedly, and it is not known whether it had any effect."를 읽고 run은 계속된다. 호출은 `failed`로 남고 다시 실행할지 묻지 않으며, 프로세스는 run, 도구, 호출을 대는 `WARN` 줄 하나를 남긴다. run의 본문이 panic하는 것은 따로 된 경우다(`max_attempts`) |
+| 실패 | `Err(ToolError::new("..."))`. 일이 일어났는지 알 수 없으면(보낸 뒤에 시간 한도가 지났다 같은) `Err(ToolError::unknown("..."))`: 그 호출은 결과를 모르는 호출의 규칙을 따른다. 준 까닭은 모델이 읽는 글과 `retry` 질문의 글 끝에 " The tool said: {reason}"으로 붙고, 호출의 `error`에 저장된다. `idempotent`인 도구는 다시 실행하고, 승인된 것은 다시 실행할지 묻고, 그 밖에는 모델이 "결과를 모른다"를 읽는다. panic하는 도구도 그 호출이 실패한다: 모델은 "Error: the tool failed unexpectedly, and it is not known whether it had any effect."를 읽고 run은 계속된다. 호출은 `failed`로 남고 다시 실행할지 묻지 않으며, 프로세스는 run, 도구, 호출을 대는 `WARN` 줄 하나를 남긴다. run의 본문이 panic하는 것은 따로 된 경우다(`max_attempts`) |
 | 들어 있는 도구 | `stonetread::tools::ask_user()`. 모델이 부를 때 `wait`를 고른다. `.always_wait()`, `.never_wait()`로 고정한다. `wait` 없이 부르면 기다린다. 입력 schema는 `question`(문자열), `choices`(문자열의 배열, 없어도 된다), `wait`(참거짓, 없어도 된다. 고정했으면 schema에 없다)다 |
 
 **Python**
@@ -1267,7 +1267,9 @@ OutputSpeed::Unlimited          OutputSpeed::chars_per_sec(40).max_lag(Duration:
   뒤의 요청마다 실리면, 이 문서들이 쓰는 131k의 context window를 넘친다.
 - **앱이 만드는 압축과 run 요약**(Rust만). `Compaction::custom(name, code)`의 code는 trait `CustomCompaction`을
   구현한다(비동기, `ContextError`를 돌려준다). `SummaryPolicy::custom(name, code)`의 code는 trait `CustomSummary`를
-  구현한다(동기, 모델을 부르지 않는다). 이름은 공백 없는 인쇄할 수 있는 ASCII 1~64자이고, 아니면 `INVALID_ARGUMENT`다. 값은
+  구현한다(동기). 앱이 자기 hook(앱의 압축이나 run 요약) 안에서 부른 모델은 프레임워크가 적지 않는다: 그 run의 모델
+  호출에도 사용량에도 들지 않는다. 모델 호출을 적는 것은 단계와 들어 있는 압축(`Compaction::auto()`)뿐이다. 들어 있는
+  run 요약(`SummaryPolicy::cut()`)은 모델을 부르지 않고 글을 자른다. 이름은 공백 없는 인쇄할 수 있는 ASCII 1~64자이고, 아니면 `INVALID_ARGUMENT`다. 값은
   agent 스냅숏에 방식과 이름으로만 남는다(`{"mode": "custom", "name": "trim"}`). 코드는 run을 인계받을 때 다시 조립한
   agent에서 같은 종류와 같은 이름의 정책을 찾아 가져온다. 없으면 경고를 남기고 압축은 그 run의 나머지 동안 하지
   않으며, run 요약은 `SummaryPolicy::cut()`의 기본값(400, 800)으로 만든다. 동작은

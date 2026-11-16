@@ -211,7 +211,9 @@ run 요청의 응답도 구독이다. 클라이언트가 보낸 위치(`after`)�
   - 따라잡기 안의 읽지 못하는 이벤트는 세고 기록을 남긴 뒤 그것 없이 보낸다. 저장된 이벤트 하나를 읽지 못해도(판이
     섞인 배포 중에) thread에 붙을 수 있다.
 - **지운 thread**를 구독하거나 스냅숏을 읽으면 `THREAD_DELETED`다. 없는 thread는 비어 있고, 보관한 thread는 읽을 수
-  있다. 열린 구독은 그 thread가 지워지면 지우기 앞의 이벤트를 보낸 뒤 `stonetread.closing`으로 끝나고, 다시 붙으면
+  있다. 열린 구독은 그 thread가 지워지면 `stonetread.closing`으로 끝난다. 지우는 프로세스의 구독은 지우기 앞의 이벤트를 다
+  받은 뒤에 끝나지만, 다른 프로세스의 화면은 마지막 이벤트 없이 닫힘을 받을 수 있다: 지우기가 그 프로세스의 tailer가
+  읽기 전에 그것들을 지우기 때문이다. thread를 일부러 지우는 것이라 이것은 고칠 결함이 아니고 지우기의 한계다. 다시 붙으면
   `THREAD_DELETED`다. `watch`는 지운 thread에 `deleted`가 참인 `ThreadUpdated`를 한 번 내고 그 thread를 뺀 뒤 다른
   thread를 계속 본다. `shutdown`은 그 프로세스의 구독을 모두 `stonetread.closing`으로 끝내고, 끝내는 동안과 끝낸 뒤에
   만드는 구독은 `SHUT_DOWN`이다(서버는 503).

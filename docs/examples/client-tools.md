@@ -130,7 +130,7 @@ async def run(thread: str, request: Request, after: int | None = None, me: User 
   가져가고, 자기가 이어 가는 run으로 그 run을 적는다. 클라이언트 도구는 도구를 부른 run이 내놓은 것 안에서만 정해진다.
   결과나 답을 실은 `/runs` 요청이 만든 run은 그 가운데 그 요청의 `tools`가 아직 대는 것만 받는다(정의는 도구를 부른
   run의 것이다). 도구를 부른 run이 `[a, b]`를 내놓았고 요청이 `[b, c]`를 대면 `b`이고, `tools: []`이면 하나도 없다.
-  `answer()`, `append`, `submit_tool_results`나 주기적인 점검이 만든 run은 목록을 받지 않으므로 그것을 모두 지킨다. 같은
+  `answer()`, `append`, `submit_tool_results`나 만료가 고르거나 만든 run은 목록을 받지 않으므로 그것을 모두 지킨다. 같은
   사람이 시킨 run이 이미 줄 서 있다가 이어 가는 run이 되거나 그런 run에 `run()`이나 `/runs` 요청이 합쳐질 때도, 그
   목록은 좁히기만 한다. 도구를 부른 run이 내놓지 않은 도구는 어떤 길로도 더해지지 않는다. 이미 도는 run의 클라이언트
   도구는 바뀌지 않는다. 이 예제에서는 이어 가는 run에 `open_page`가 그대로 있어서, 결과를 넘기는 요청에서 앱이 다시

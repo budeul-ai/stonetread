@@ -4,7 +4,11 @@
 
 이 쪽은 구현을 맡는 세션과 그 세션이 지시서를 써서 맡기는 구현자가 보고 일하는 곳이다. 설계를 다시 적지 않는다.
 규칙마다 그것이 적힌 설계 문서의 절을 가리킨다. 지금 어디까지 확인했는지는 [지금 어디까지 왔나](status.md)에
-있다. 스키마는 `crates/stonetread-store/migrations/0001_init.sql`(6차 초안)이고 그 검사는
+있다.
+
+**어디까지 했나(2026-11-16, `main`의 `ad64ea0`).** 0단계부터 8단계까지 끝났다. 9단계(Python 바인딩)는 사용자가
+2026-11-16에 멈췄고, 10단계(Agent Navigator 서버)는 시작하지 않았다. 단계가 끝난 뒤에 검토 셋(단순하게 하기, 승인을
+이어 가는 논리의 구조, 성능)과 dogfooding을 했다. 수는 [status.md](status.md#구현)에 있다. 스키마는 `crates/stonetread-store/migrations/0001_init.sql`(6차 초안)이고 그 검사는
 `crates/stonetread-store/tests/schema_checks.sql`(29묶음)이다.
 
 ## 1. 일하는 방식
@@ -63,19 +67,19 @@
 5가 ag-ui-rust를 기다리는 동안 8과 9의 일부를 먼저 할 수 있다. 저장부와 실행부는 5를 기다리지 않는다. 5는
 2026-11-16에 끝났다.
 
-| 단계 | 만드는 것 | 기대는 것 | 끝나는 때 |
-| --- | --- | --- | --- |
-| 0. 준비 | 빌드되는 작업 공간, 녹색 CI, MySQL과 모델 키 | 없다 | 작업 공간이 빌드되고 CI가 녹색이며, 빈 데이터베이스에서 SQL 검사 29묶음이 통과한다 |
-| 1. `stonetread-core` | 공통의 타입과 trait. `Store`와 `Toolset`의 메서드 | 0 | core의 시험이 통과하고, 다른 crate가 core의 trait으로 만날 수 있다 |
-| 2. 저장부 | 계약 시험, `MemoryStore`, `MysqlStore` | 1 | 계약 시험이 두 저장소에서 통과하고, 두 연결의 경우가 MySQL에서 통과한다 |
-| 3. run lifecycle | `RunQueue`, `Lease`, `RunWriter`, `OutputThrottle`, `ObserverDispatcher` | 2 | 한 데이터베이스에 붙은 runtime 둘의 시나리오가 통과한다 |
-| 4. agent loop | `RunLoop`, `ContextBuilder`, `Compactor`, `RunSummarizer`, `ToolExecutor`, `Questions` | 3 | 정해 둔 모델로 도는 시나리오가 통과한다 |
-| 5. ag-ui-rust 최종판 검토 | 만드는 것은 없다. 출력부와 인계를 최종판과 견주고 설계 문서를 고친다 | 4, ag-ui-rust의 작업이 끝나는 것 | 고친 설계 문서를 사용자가 보았다 |
-| 6. 출력부 | `agui`, `EventTailer`, `ThreadProjection`, `Subscriptions`, SSE | 4, 5 | 출력부의 시험과 클라이언트 탐침이 실제 출력에 대해 통과한다 |
-| 7. `Runtime`과 `stonetread::testing` | crate `stonetread`, 시험용 도구들, 예제의 통합 시험 | 6 | 예제 쪽마다의 통합 시험이 통과한다 |
-| 8. `stonetread-mcp` | `McpToolset` | 1. 엔진을 거치는 시험은 4 | 두 판의 MCP 서버를 프로세스 안에 띄운 시험이 통과한다 |
-| 9. Python 바인딩 | `stonetread-py` | 7 | 같은 시나리오가 두 API로 통과한다(pytest) |
-| 10. Agent Navigator 서버 | 서버의 첫 엔드포인트, 웹의 wire 이름 | 7, 결정 15 | 지시서를 쓸 때 정한다 |
+| 단계 | 만드는 것 | 기대는 것 | 끝나는 때 | 상태 |
+| --- | --- | --- | --- | --- |
+| 0. 준비 | 빌드되는 작업 공간, 녹색 CI, MySQL과 모델 키 | 없다 | 작업 공간이 빌드되고 CI가 녹색이며, 빈 데이터베이스에서 SQL 검사 29묶음이 통과한다 | 끝났다 |
+| 1. `stonetread-core` | 공통의 타입과 trait. `Store`와 `Toolset`의 메서드 | 0 | core의 시험이 통과하고, 다른 crate가 core의 trait으로 만날 수 있다 | 끝났다 |
+| 2. 저장부 | 계약 시험, `MemoryStore`, `MysqlStore` | 1 | 계약 시험이 두 저장소에서 통과하고, 두 연결의 경우가 MySQL에서 통과한다 | 끝났다 |
+| 3. run lifecycle | `RunQueue`, `Lease`, `RunWriter`, `OutputThrottle`, `ObserverDispatcher` | 2 | 한 데이터베이스에 붙은 runtime 둘의 시나리오가 통과한다 | 끝났다 |
+| 4. agent loop | `RunLoop`, `ContextBuilder`, `Compactor`, `RunSummarizer`, `ToolExecutor`, `Questions` | 3 | 정해 둔 모델로 도는 시나리오가 통과한다 | 끝났다 |
+| 5. ag-ui-rust 최종판 검토 | 만드는 것은 없다. 출력부와 인계를 최종판과 견주고 설계 문서를 고친다 | 4, ag-ui-rust의 작업이 끝나는 것 | 고친 설계 문서를 사용자가 보았다 | 끝났다 |
+| 6. 출력부 | `agui`, `EventTailer`, `ThreadProjection`, `Subscriptions`, SSE | 4, 5 | 출력부의 시험과 클라이언트 탐침이 실제 출력에 대해 통과한다 | 끝났다 |
+| 7. `Runtime`과 `stonetread::testing` | crate `stonetread`, 시험용 도구들, 예제의 통합 시험 | 6 | 예제 쪽마다의 통합 시험이 통과한다 | 끝났다 |
+| 8. `stonetread-mcp` | `McpToolset` | 1. 엔진을 거치는 시험은 4 | 두 판의 MCP 서버를 프로세스 안에 띄운 시험이 통과한다 | 끝났다 |
+| 9. Python 바인딩 | `stonetread-py` | 7 | 같은 시나리오가 두 API로 통과한다(pytest) | 2026-11-16부터 멈춰 있다 |
+| 10. Agent Navigator 서버 | 서버의 첫 엔드포인트, 웹의 wire 이름 | 7, 결정 15 | 지시서를 쓸 때 정한다 | 시작하지 않았다 |
 
 ### 0. 준비
 
@@ -400,6 +404,9 @@ runtime 둘로 통과한다.
 
 ### 9. Python 바인딩(`stonetread-py`)
 
+**2026-11-16부터 멈춰 있다.** 사용자가 Rust API에 힘을 모으려고 멈췄다. 있는 것과 남은 목록은
+[status.md](status.md#python-바인딩)와 `crates/stonetread-py/README.md`에 있다.
+
 **만드는 것.** 도구, `AgentResolver`, `ContextSource`, `RunObserver`, 앱의 gate와 `may_answer`를 Python 함수로
 쓰는 바인딩([API: Python에서 구현할 수 있는 것](design/api.md#python에서-구현할-수-있는-것)). maturin으로 빌드한다
 (`Cargo.toml`).
@@ -435,11 +442,11 @@ runtime 둘로 통과한다.
 | `rmcp`의 오류가 "보내지 못했다"와 "보낸 뒤에 실패했다"를 가르는지, 호출마다의 시간 한도 | 같은 곳 | 8. 닫았다 | 연결이 안 되는 서버와 답하지 않는 서버에 대한 시험 |
 | `rmcp`로 요청 헤더를 싣는 방법 | 같은 곳 | 8. 닫았다 | 서버가 받은 헤더를 보는 시험 |
 | ag-ui-rust의 최종판에 맞춰 출력부와 인계를 다시 보기 | [status.md](status.md) | 5. 닫았다 | 고친 설계 문서 |
-| gate, `may_answer`, 다시 보기는 설계이고 돌려 보지 않았다 | [권한](design/permissions.md#확인하지-못한-것) | 4 | agent loop의 시나리오 |
-| 표준 클라이언트가 `resume`에 `remember`를 실어 보내는지 | [권한](design/permissions.md#확인하지-못한-것), [출력부](design/output.md#승인-질문이-싣는-것) | 6 | `conformance/agui-client`에 더하는 탐침 |
+| gate, `may_answer`, 다시 보기는 설계이고 돌려 보지 않았다 | [권한](design/permissions.md#확인한-것) | 4. 닫았다 | 엔진의 시험, 예제 쪽의 시험, 엔진을 거치는 MCP의 시험 |
+| 표준 클라이언트가 `resume`에 `remember`를 실어 보내는지 | [출력부](design/output.md#승인-질문이-싣는-것) | 6. 닫았다 | `conformance/agui-client`의 탐침 `q16`: 그대로 온다 |
 | 답할 수 없는 사람의 화면이 카드와 입력을 어떻게 둘지 | [권한](design/permissions.md#확인하지-못한-것) | 10 | 웹의 결정과 화면. 프레임워크가 정할 일이 아니다 |
 | OpenBot의 승인 서버는 공개되어 있지 않다 | [권한](design/permissions.md#확인하지-못한-것) | 열린 채 남는다 | 남의 코드를 읽은 방법에 대한 적음이라 닫을 일이 없다 |
-| 실제 MCP 서버에 붙여 보지 않았다 | [스킬과 toolset](design/skills-and-toolsets.md#확인한-것과-못-한-것) | 8 | 프로세스 안의 서버를 두 판으로. 실제 서비스는 지시서를 쓸 때 정한다 |
+| 실제 MCP 서버에 붙여 보지 않았다 | [스킬과 toolset](design/skills-and-toolsets.md#확인한-것과-못-한-것) | 8은 프로세스 안의 서버를 두 판으로만 닫았다. 실제 서비스는 열린 채 남는다 | 실제 서비스에 붙여 본 것. 계정이 필요하다 |
 | GitHub과 Slack의 서버가 2026-07-28 판을 말하는지 | 같은 곳 | 8, 실제 서비스에 붙일 때만 | 실제 서비스에 붙여 본 판. 계정이 없으면 열린 채 남는다. R2로 말하지 않아도 된다 |
 | 규격의 취소, 진행 알림, 페이지 나누기, tasks 확장 문서를 읽지 않았다 | 같은 곳 | 8(지시서를 쓰기 전에 읽는다). 닫았다. tasks 확장의 본문은 읽지 않았다 | 읽은 것과 첫 구현이 따를 것을 설계 문서에 적은 것 |
 | Qwen이 도구 schema 수십 개를 받을 때의 한도와 비용 | 같은 곳 | 열린 채 남는다. 잴 단계가 정해지지 않았다 | 실제 모델에 대한 측정. 키가 필요하다 |
@@ -464,8 +471,8 @@ runtime 둘로 통과한다.
 
 ## 5. 구현을 시작할 때 사용자와 정할 것
 
-- **branch와 commit.** 1절의 제안(단계마다 branch 하나, 시험이 통과하면 commit, 사용자가 말하면 merge)을 그대로
-  할지.
+- **branch와 commit.** 정했다: 2026-11-16부터 일은 branch `implement-framework`(draft PR #1)에 push해 CI가 돌게 했고,
+  사용자가 말해 `main`에 올렸다(`ad64ea0`).
 - **결정 15.** 서버의 저장소와 그 crate의 이름, 서버를 언제 시작할지([결정 기록](design/decisions.md#결정이-필요한-것)).
 - **ag-ui-rust의 작업이 언제 끝날지.** 정했다: `main`의 `138a1e0`을 쓰고, 낸 판이 그것을 담으면 그 판으로 돌아간다.
 - **0단계의 시험 crate.** 정했다: 시험 crate 셋을 그 단계까지 빌드에서 뺐다.

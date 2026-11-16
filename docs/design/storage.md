@@ -129,7 +129,8 @@ MySQL 스키마의 테이블 10개, 컬럼과 JSON을 나누는 규칙, 저장�
 | 단계 | assistant 메시지, 그 tool call들, 그 이벤트들. tool call을 실행 중으로 표시하는 것은 도구가 시작하기 전의 따로 된 트랜잭션이다. `allowed_by = grant`로 표시할 때는 같은 문장에서 그 기억한 승인이 아직 살아 있는지 본다. 결과를 모르던 호출을 다시 실행할 때는 같은 문장에서 `retries`를 0에서 1로 올린다. 도구의 결과, 그 상태, 그 이벤트들이 한 트랜잭션이다. `ask_user(wait=false)`는 질문 행, "물었다"는 도구 결과, 질문 카드가 한 트랜잭션이다. 도구 안의 `cx.post_question`은 물을 때 질문 행과 카드가 한 트랜잭션이고, 도구의 결과는 도구가 돌아올 때 쓴다 |
 | 쓰기 주기 | 지난 쓰기 주기 뒤에 생긴 이벤트들 |
 | 끝 | 남은 이벤트, `RUN_FINISHED`, `last_event_seq`, 상태, run 요약, 새 질문, thread의 공유 상태, activity의 내용, observer의 행, thread 행의 `running_run_id`를 비우기. 그 agent에게 답은 왔는데 읽은 run이 없는 질문이 있으면 그 답을 읽을 run을 줄 세운다(아래 "답"의 규칙). run이 `succeeded`일 때만이다. `failed`, `cancelled`, `interrupted`로 끝나면 아무것도 줄 세우지 않는다(`interrupted` 뒤에는 이어 가는 run이, 다른 둘 뒤에는 그 agent의 다음 run이 읽는다) |
-| 답 | `receive` 하나의 기다리는 질문의 답, 클라이언트 도구의 결과, 사람의 메시지(기다리지 않는 질문의 답을 포함한다)를 한 트랜잭션에 쓴다. 전부 쓰거나 하나도 쓰지 않는다. `answer()`, `submit_tool_results`, `Runtime::append`도 이 트랜잭션이다. 물은 run의 행을 잠그고, 질문에 답을 적는다. 적는 답은 받은 그대로 다시 읽히는 모양이다(답의 종류와 값). AG-UI `resume`의 값을 읽는 것은 받을 때 한 번뿐이다. 답마다 이 순서로 본다: 질문이 열려 있는가, 답해도 되는 사람인가(`may_answer`), 기억하게 내놓았는가. 안 되는 사람이거나 내놓지 않은 기억이면 아무것도 쓰지 않는다. 답은 상태만 바꾼다: 승인이면 그 호출을 `approved`로, 거절이면 `rejected`로, 다시 실행할지 묻는 질문의 거절이면 `unknown`으로 되돌리고, gate가 물은 입력과 기다리는 `ask_user`의 답이면 `approved`로 바꾼다. 도구의 결과(거절, 만료, 다시 실행하지 않음, 기다리는 `ask_user`의 답)는 이어 가는 run이 쓴다. 예외는 클라이언트 도구의 결과로, 질문을 `answered`로, 호출을 `awaiting_client`에서 `succeeded`로 바꾸고 결과를 tool 메시지로 바로 쓴다. 그 tool 메시지의 id는 결과가 준 것(AG-UI 요청에서 온 tool 메시지의 id)이고, 없으면 저장소가 만든다. 그 thread에 이미 있는 id면 다시 쓰지 않는다. 결과로 읽는 것은 그 thread에서 지금 결과를 기다리는(`awaiting_client`) 클라이언트 도구 호출을 가리키는 tool 메시지뿐이고, 출력부가 요청을 읽을 때 가른다. 더는 기다리지 않는 호출의 결과는 `ignored_tool_results`에 적고 아무것도 저장하지 않는다. tool 메시지의 id가 그 thread의 다른 메시지의 것이면 `INVALID_ARGUMENT`이고 아무것도 저장하지 않는다. 클라이언트 도구의 질문에는 답으로 `Answer::reply(id, null)`을 적는다. 결과 자체는 tool 메시지와 호출의 행에 있고, 클 수 있어서 질문에 옮겨 적지 않는다. 사람이 `receive`로 보낸 결과는 답처럼 `may_answer`를 지난다. `submit_tool_results`로 온 것은 지나지 않는다. thread에 없는 호출을 가리키면 `TOOL_CALL_NOT_FOUND`이고 아무것도 쓰지 않는다. 기억하라는 답이면 기억한 승인(`st_grants`)도 쓴다. 그 행의 시킨 사람은 물은 run을 시킨 사람이고, 묻는 코드가 "누가 시키든"을 내놓았으면 `any_requester = 1`과 `''`이다. 기다리지 않는 질문이면 답한 사람의 메시지와 카드의 바뀐 상태도 함께 쓴다. 그 질문에는 `Answer::reply(id, 메시지의 글)`을 적고, 답한 사람은 메시지의 글쓴이이고 없으면 요청의 `by`다. 종류마다 받는 답이 있다: 승인과 다시 실행할지 묻는 질문은 `approve`나 `reject`, 입력을 묻는 질문(gate가 물은 입력, 기다리는 `ask_user`)은 `reply`나 `reject`다. 그 밖은 `INVALID_ARGUMENT`이고 아무것도 저장하지 않는다. 바뀐 카드와 답은 "run 밖의 소식"의 규칙으로 이벤트를 쓴다. 이 답으로 thread의 마지막 열린 interrupt가 닫히면, 결과를 기다리는 클라이언트 도구 호출의 `expires_at`을 그때 적는다. 답을 읽을 run은 이렇게 정한다. 기다리는 질문이면 이어 가는 run은 그 agent의 줄 선 run 가운데 시킨 사람이 물은 run의 것과 같은 run이고, 없으면 하나를 만든다(`continues_run_id`를 적는다). 이어 가는 run은 아무것도 기다리지 않는다: 그 run의 `starts_after_run_id`를 비운다. 물은 run을 기다리던 run은 이어 가는 run을 기다리게 옮긴다. 기다리지 않는 질문이면 시킨 사람이 물은 run의 것과 같은 run만 읽는다: 물은 run이 아직 돌고 있으면 그 run, 아니면 그 agent의 도는 run이 그 사람의 것이면 그 run, 아니면 그 사람의 줄 선 run, 그것도 없으면 물은 run을 이어 가는 새 run이다. 다른 사람이 시킨 run은 읽지 않는다([결정 I](decisions.md)) |
+| 답 | `receive` 하나의 기다리는 질문의 답, 클라이언트 도구의 결과, 사람의 메시지(기다리지 않는 질문의 답을 포함한다)를 한 트랜잭션에 쓴다. 전부 쓰거나 하나도 쓰지 않는다. `answer()`, `submit_tool_results`, `Runtime::append`도 이 트랜잭션이다. 물은 run의 행을 잠그고, 질문에 답을 적는다. 적는 답은 받은 그대로 다시 읽히는 모양이다(답의 종류와 값). AG-UI `resume`의 값을 읽는 것은 받을 때 한 번뿐이다. 답마다 이 순서로 본다: 질문이 열려 있는가, 답해도 되는 사람인가(`may_answer`), 기억하게 내놓았는가. 안 되는 사람이거나 내놓지 않은 기억이면 아무것도 쓰지 않는다. 거절에 붙인 기억도 내놓지 않은 기억과 같다
+(`REMEMBER_NOT_OFFERED`): 엔진만이 아니라 저장소도 그것을 받지 않는다. 답은 상태만 바꾼다: 승인이면 그 호출을 `approved`로, 거절이면 `rejected`로, 다시 실행할지 묻는 질문의 거절이면 `unknown`으로 되돌리고, gate가 물은 입력과 기다리는 `ask_user`의 답이면 `approved`로 바꾼다. 도구의 결과(거절, 만료, 다시 실행하지 않음, 기다리는 `ask_user`의 답)는 이어 가는 run이 쓴다. 예외는 클라이언트 도구의 결과로, 질문을 `answered`로, 호출을 `awaiting_client`에서 `succeeded`로 바꾸고 결과를 tool 메시지로 바로 쓴다. 그 tool 메시지의 id는 결과가 준 것(AG-UI 요청에서 온 tool 메시지의 id)이고, 없으면 저장소가 만든다. 그 thread에 이미 있는 id면 다시 쓰지 않는다. 결과로 읽는 것은 그 thread에서 지금 결과를 기다리는(`awaiting_client`) 클라이언트 도구 호출을 가리키는 tool 메시지뿐이고, 출력부가 요청을 읽을 때 가른다. 더는 기다리지 않는 호출의 결과는 `ignored_tool_results`에 적고 아무것도 저장하지 않는다. tool 메시지의 id가 그 thread의 다른 메시지의 것이면 `INVALID_ARGUMENT`이고 아무것도 저장하지 않는다. 클라이언트 도구의 질문에는 답으로 `Answer::reply(id, null)`을 적는다. 결과 자체는 tool 메시지와 호출의 행에 있고, 클 수 있어서 질문에 옮겨 적지 않는다. 사람이 `receive`로 보낸 결과는 답처럼 `may_answer`를 지난다. `submit_tool_results`로 온 것은 지나지 않는다. thread에 없는 호출을 가리키면 `TOOL_CALL_NOT_FOUND`이고 아무것도 쓰지 않는다. 기억하라는 답이면 기억한 승인(`st_grants`)도 쓴다. 그 행의 시킨 사람은 물은 run을 시킨 사람이고, 묻는 코드가 "누가 시키든"을 내놓았으면 `any_requester = 1`과 `''`이다. 기다리지 않는 질문이면 답한 사람의 메시지와 카드의 바뀐 상태도 함께 쓴다. 그 질문에는 `Answer::reply(id, 메시지의 글)`을 적고, 답한 사람은 메시지의 글쓴이이고 없으면 요청의 `by`다. 종류마다 받는 답이 있다: 승인과 다시 실행할지 묻는 질문은 `approve`나 `reject`, 입력을 묻는 질문(gate가 물은 입력, 기다리는 `ask_user`)은 `reply`나 `reject`다. 그 밖은 `INVALID_ARGUMENT`이고 아무것도 저장하지 않는다. 바뀐 카드와 답은 "run 밖의 소식"의 규칙으로 이벤트를 쓴다. 이 답으로 thread의 마지막 열린 interrupt가 닫히면, 결과를 기다리는 클라이언트 도구 호출의 `expires_at`을 그때 적는다. 답을 읽을 run은 이렇게 정한다. 기다리는 질문이면 이어 가는 run은 그 agent의 줄 선 run 가운데 시킨 사람이 물은 run의 것과 같은 run이고, 없으면 하나를 만든다(`continues_run_id`를 적는다). 이어 가는 run은 아무것도 기다리지 않는다: 그 run의 `starts_after_run_id`를 비운다. 물은 run을 기다리던 run은 이어 가는 run을 기다리게 옮긴다. 기다리지 않는 질문이면 시킨 사람이 물은 run의 것과 같은 run만 읽는다: 물은 run이 아직 돌고 있으면 그 run, 아니면 그 agent의 도는 run이 그 사람의 것이면 그 run, 아니면 그 사람의 줄 선 run, 그것도 없으면 물은 run을 이어 가는 새 run이다. 다른 사람이 시킨 run은 읽지 않는다([결정 I](decisions.md)) |
 | run 밖의 소식 | 사람의 메시지는 `RunQueue`가 요청의 트랜잭션에서, 질문의 답과 만료와 중지로 닫힌 질문은 `Questions`가 쓴다(`RunWriter`는 쓰지 않는다). 쓸 이벤트는 잠금 아래에서 읽은 것(도는 run, 아직 열린 interrupt)에 달려 있고, 저장소는 AG-UI를 모른다. 그래서 저장소는 그 트랜잭션 안에서 읽은 것을 부르는 쪽이 준 순수한 함수에 넘겨 이벤트를 받는다. 그 함수는 아무것도 기다리지 않고, 메서드가 보이는 것을 저장했을 때만 불린다. 교착이나 잠금 대기(1213, 1205) 뒤에 트랜잭션을 다시 하는 저장소는 시도마다 그 함수를 다시 부르고 결과 하나만 쓴다. 그래서 그 함수는 받은 순간의 순수한 함수여야 한다. 출력부의 함수가 그렇다. 감싸는 run의 새 UUID만 예외인데, 쓰이는 결과 하나만 기록되므로 해가 없다. 이렇게 자기 run 밖의 일을 이벤트로 쓰는 쪽은 thread 행을 잡고 그 잠금 아래에서 `running_run_id`를 읽는다. 도는 run이 있으면 그 run 안의 `CUSTOM` 이벤트를 쓰고, 없으면 자기의 감싸는 run(`RUN_STARTED`, `RUN_FINISHED`, `run_id`는 NULL)을 쓴다. 기다리는 질문에 답했을 때 감싸는 run의 `RUN_FINISHED`는 아직 열린 interrupt를 싣는다(남아 있으면 outcome `interrupt`, 없으면 성공). run 행과 `write_seq`는 건드리지 않는다 |
 | 중지 | 도는 run과 줄 선 run을 멈추고, 열린 기다리는 질문을 `cancelled`로 닫고, `awaiting_approval`, `awaiting_client`, `approved`인 호출을 `cancelled`로 바꾼다. 승인된 호출은 중지 뒤에 실행되지 않는다. 질문으로 끝난 run(`interrupted`, 또는 클라이언트 도구 호출이 열린 채 `succeeded`)도 `cancel(run)`으로 이렇게 닫을 수 있고, 그 run의 상태는 그대로다. 열린 기다리지 않는 질문도 닫는다. 이 중지로 thread의 마지막 열린 interrupt가 닫히면 결과를 기다리는 클라이언트 도구 호출의 시계가 처음부터 다시 간다. 합쳐진 run을 멈추면 그 run을 합친 run을 멈춘다(`merged_into`를 끝까지 따라간다). 시작하기 전에 멈춘 줄 선 run에는 observer 행을 쓰지 않는다. 중지는 그 단계에 닿는다: 그 run, 그 run이 이어 가는 run, 그 run을 이어 가는 run 모두다. 닫는 기다리는 질문마다 그 호출을 `cancelled`로 둔다. 어느 run이 만든 호출이든 같다. 끝내기가 글을 기다리는 동안 온 중지는 `Interrupted`인 끝내기를 `Cancelled`로 바꾼다: 그 질문들은 만들지 않고, 기다렸을 호출은 `cancelled`가 된다. `Succeeded`나 `Failed`인 끝내기는 그대로다. 한 쓰기 주기 안에 다른 엔진에서 요청한 중지는 끝내기 뒤의 두 번째 `cancel`이 닫는다. 그 run은 `interrupted`로 남고 열린 것은 없다 |
 | 만료 | 만료 시각이 지난 열린 질문을 `expired`로 바꾼다. 그 질문을 기다리던 호출(`awaiting_approval`, `awaiting_client`)만 `expired`가 된다. 기다리지 않는 질문의 호출은 그대로다. run을 줄 세우는 것은 답이 tool call을 실행시키는 질문(`gates_call`)일 때뿐이다. 클라이언트 도구 호출과 기다리는 `ask_user`가 만료되면 run을 줄 세우지 않고, 그 agent의 다음 run이 그것을 읽는다. 답이 tool call을 실행시키는 질문(승인, gate가 물은 입력, 다시 실행할지 묻는 질문)이면 모델에게 알리고(승인이면 승인이 만료되어 실행하지 않았다는 것, gate가 물은 입력이면 입력이 제때 오지 않아 실행하지 않았다는 것, 다시 실행할지 묻는 질문이면 결과를 알 수 없고 다시 실행할지 아무도 답하지 않아 다시 실행하지 않았다는 것), 그 agent의 run을 줄 세워 이어 가게 한다. 클라이언트 도구 호출이면 그 호출도 `expired`다. 이벤트는 "run 밖의 소식"의 규칙으로 쓴다 |
@@ -181,7 +182,8 @@ run이 바꾸었을 때만 쓴다. 공유 상태의 이벤트는 앞의 값 전�
 - 질문 카드의 내용은 저장하지 않는다. 카드의 메시지 행은 어느 질문인지만 갖고, 질문과 선택지와 상태는
   이 테이블에서 읽어 만든다. 그래서 답이 오거나 만료되어 카드가 바뀌어도 메시지 행은 다시 쓰지 않는다.
 - 기다리지 않는 질문의 답은 사람의 메시지다(`answer_message_seq`). 그 답을 읽은 run을 `read_by_run_id`에
-  적는다. 답은 왔는데 읽은 run이 없는 행은 색인(`ix_questions_unread`)으로 찾는다.
+  적는다. 답은 왔는데 읽은 run이 없는 행을 보는 것은 run을 끝내는 트랜잭션과 단계의 시작이고, 둘 다 그 thread의
+  질문을 읽으므로 따로 된 색인을 두지 않는다.
 - 한 tool call의 질문들(승인과 다시 실행할지 묻는 질문, 도구가 남긴 질문들)은 `ix_questions_tool_call`
   (`thread_id, tool_call_key`)로 찾는다.
 - 승인 질문의 `body`에는 화면이 그릴 것이 든다: 도구, 저장된 인자, agent, 시킨 사람, toolset과 계정, 계정의
@@ -340,28 +342,15 @@ run이 합쳐지면, 같은 트랜잭션에서 `starts_after_run_id`를 그 run�
 
 - 시작할 수 있는 줄 선 run
 - 담당 기한이 지난 run
-- 질문에 모두 답이 왔는데 줄 선 run이 없는 agent. 기다리지 않는 질문의 답을 읽은 run이 없는 경우도 든다.
-  `expired`인 호출 때문에 이어 가는 run을 줄 세우는 것은 그 호출의 질문이 `gates_call`(승인, gate가 물은 입력,
-  다시 실행할지 묻는 질문)일 때뿐이다.
-  만료된 클라이언트 도구 호출과 만료된 기다리는 `ask_user`는 아무것도 줄 세우지 않고, 그 agent의 다음 run이 읽는다
 - 때가 된 observer 행(`next_attempt_at`이 지난 것)
 - 만료 시각이 지난 `st_questions`의 열린 행 모두(위 표의 "만료"). 클라이언트 도구 호출은 시계가 가기 시작한
   뒤 `client_tool_timeout`이 지나면 만료된다
 - 지울 이벤트가 있는 thread(`oldest_event_at`이 24시간보다 오래된 것, `ix_threads_oldest_event`)
 
-찾기에는 한도가 있다.
+지우기의 후보는 지울 것이 있는 thread뿐이다. 가장 오래된 이벤트가 모두 도는 run의 것인 thread는 후보가 아니다.
 
-- 찾기의 후보 조회는 빚진 이어 가기의 조건을 모두 걸고 `LIMIT`이 있다. 아무것도 만들지 않는 찾기는 문장 하나로
-  끝난다. 열린 호출이 있었던 thread마다 트랜잭션 하나가 들지 않는다.
-- 지우기의 후보는 지울 것이 있는 thread뿐이다. 가장 오래된 이벤트가 모두 도는 run의 것인 thread는 후보가 아니다.
-- 멈춘 단계는 그것을 이어 가는 run이 상태가 무엇이든 하나도 없을 때만 이어 가는 run을 빚진다. 그래서 멈추거나
-  실패하거나 결과를 쓰지 않고 끝난 이어 가는 run을 새로 만들지 않는다. 그 호출들은 그 agent의 다음 run이 결과
-  없는 호출을 대신하는 결과로 읽는다.
-- 답은 왔는데 아무도 읽지 않은 기다리지 않는 질문은, 답이 온 뒤로 그 agent에게 그 시킨 사람의 run이 없을 때만 읽는
-  run을 빚진다.
-- `failed`, `cancelled`, `interrupted`로 끝난 run은 읽는 run을 줄 세우지 않는다. `succeeded`만 그렇다.
-
-실행부를 거치면 이 찾기는 안전망이다. 이어 가는 run과 읽는 run은 모두 답의 트랜잭션이 만든다.
+이어 가는 run을 만드는 찾기는 없다. 이어 가는 run은 답이나 만료의 트랜잭션이 고르거나 만들고, 읽히지 않은 답을 남기고 끝나는 run이 그 답을 읽을 run을 줄 세운다. 아무도 시작하지 않은 줄 선 이어 가는 run은 시작할 수 있는 run을 찾는 데서 찾는다. 멈추거나 실패하거나 결과를 쓰지 않고 끝난 이어 가는 run 대신
+새로 만드는 것은 없다. 그 호출들은 그 agent의 다음 run이 결과 없는 호출을 대신하는 결과로 읽는다.
 
 맡는 것은 `max_concurrent_runs`까지다. thread가 한가한지(도는 run이 없다, 지금 시작할 수 있는 줄 선 run이 없다,
 끝난 run의 observer를 모두 한 번씩 불러 보았다)는 저장소가 한 번의 읽기로 답한다([출력부](output.md#끝나는-방법)). 남의 run은 자기 DB 호출이 담당 기한의 길이만큼 끊김 없이
@@ -593,8 +582,8 @@ thread는 지우지 않고 보관한다(S7). 보관은 thread에 표시하는 �
 10. **압축은 agent마다다.** 두 agent가 같은 범위를 요약할 수 있고, 한 agent가 같은 범위를 두 번
     요약하지는 못한다.
 11. **때가 된 observer 행.** `next_attempt_at`이 지난 행을 찾는다.
-12. **기다리지 않는 질문.** 키는 tool call의 키에서 온다(`tc-9:q1`). 그 agent의 run을 붙잡지 않는다. 답은 한 번만 받는다. 읽은 run이 없는 답을
-    색인으로 찾는다(`EXPLAIN`이 `ix_questions_unread`를 쓴다). 도는 run이 쓰기 확인, 읽는 범위 올리기,
+12. **기다리지 않는 질문.** 키는 tool call의 키에서 온다(`tc-9:q1`). 그 agent의 run을 붙잡지 않는다. 답은 한 번만 받는다. 한 agent에게 온, 아무 run도 읽지 않은 답을
+    단계가 읽듯 그 thread 안에서만 찾는다(`EXPLAIN`이 `ix_questions_thread`를 쓴다). 도는 run이 쓰기 확인, 읽는 범위 올리기,
     읽었다는 표시를 한 트랜잭션으로 하면 읽히지 않은 답이 없어진다.
 13. **합쳐진 run.** 같은 agent와 같은 사람의 줄 선 run이 `merged`가 되고, 다른 사람의 run은 줄에 남는다.
     같은 사람이 다시 줄을 설 수 있다.

@@ -464,7 +464,9 @@ Python은 위의 `STATUS`와 `StoneTreadError`의 처리기 하나로 같은 표
 - **서버가 내려갈 때.** `shutdown()`이 이 pod의 구독을 끝내면, 열린 SSE 응답은 `CUSTOM` `stonetread.closing`
   (`{"reason": "shutdown", "lastEventSeq": <위치>}`)을 보내고 끝난다. 화면은 `Last-Event-ID`로 다시 붙고, 다른 pod가
   답한다. 내려가는 동안 새로 연 `/events`나 `/runs`의 스트림은 503이다(`SHUT_DOWN`).
-- **thread를 지웠을 때.** 그 thread의 스트림은 `"reason": "thread_deleted"`로 끝난다. 다시 붙으면 410이다.
+- **thread를 지웠을 때.** 그 thread의 스트림은 `"reason": "thread_deleted"`로 끝난다. 다시 붙으면 410이다. 지운 pod에
+  붙은 화면은 지우기 앞의 이벤트를 먼저 받는다. 다른 pod에 붙은 화면은 마지막 이벤트 없이 닫기만 받을 수 있다. 그
+  pod가 따라 읽기 전에 지우기가 이벤트를 지우기 때문이고, 지우기의 한계다.
 - **말없이 끊길 때.** 죽은 pod는 아무것도 보내지 못한다. 그래서 `/events`의 스트림이 끝나거나, run 요청의 스트림이
   run 안에서 끝나면 화면은 다시 붙는다.
 

@@ -439,7 +439,8 @@ Agent(
   그 뒤로 그 thread는 run, 메시지, 답을 받지 않는다(`THREAD_ARCHIVED`, 서버는 409).
 - **지우기(`delete_thread`)는 멈춘다.** 그 thread의 run을 멈추고, 열린 구독은 `stonetread.closing`
   (`"reason": "thread_deleted"`)을 보내고 끝난다. 그 뒤의 읽기는 `THREAD_DELETED`다(서버는 410). 지운 thread의 id는 다시
-  쓸 수 없다.
+  쓸 수 없다. 지운 pod의 구독은 지우기 앞의 이벤트를 먼저 받지만, 다른 pod의 구독은 마지막 이벤트 없이 닫기만 받을 수
+  있다(그 pod가 따라 읽기 전에 이벤트가 지워진다).
 
 ## 오래된 이벤트
 
