@@ -369,6 +369,40 @@ async fn e27_a_declined_retry_leaves_it_unknown_and_says_so() {
     assert_eq!(k.model.remaining(), 0);
 }
 
+/// D33: a retry question declined with a reason: the model reads the reason, as for a refused
+/// approval.
+#[tokio::test]
+async fn d33_a_retry_declined_with_a_reason_says_the_reason() {
+    let k = killed_while_running(
+        Allowed::Approval,
+        false,
+        2,
+        vec![Reply::text("보냈다고 전하겠습니다")],
+    )
+    .await;
+    let asks = interrupts(&k.run.wait().await.unwrap());
+    k.h.b()
+        .engine
+        .answer(
+            &k.t,
+            vec![Answer::reject(asks[0].id.clone()).reason("I checked: it went out")],
+            &minsu(),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let call = call_t(&k.h, &k.t).await;
+    assert_eq!(call.status, ToolCallStatus::Unknown);
+    assert_eq!(
+        result_of(&k.model, 1, &call),
+        "The result of this call is unknown: it was started, but no result came back. A person chose not to run it again: I checked: it went out."
+    );
+    assert_eq!(k.count.get(), 1);
+    assert_eq!(k.model.remaining(), 0);
+}
+
 /// A toolset call opened by its gate whose call ends with `outcome`.
 async fn toolset_call_ends(
     outcome: Result<ToolsetOutput, ToolsetCallError>,

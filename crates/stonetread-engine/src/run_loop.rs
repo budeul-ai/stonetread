@@ -296,13 +296,13 @@ async fn step(live: &mut Live) -> Result<Option<RunStatus>, Exit> {
     live.boundary = boundary;
     let model_call_id = input.model_call_id;
     let mut window = read_window(live, boundary).await?;
-    let mut request = request_of(live, &window);
+    let (mut request, mut marks) = request_of(live, &window);
     if compactor::maybe_compact(live, &window, &request).await? {
         window = read_window(live, boundary).await?;
-        request = request_of(live, &window);
+        (request, marks) = request_of(live, &window);
     }
     may_start(live)?;
-    let response = stream(live, request, model_call_id).await?;
+    let response = stream(live, request, marks, model_call_id).await?;
     let calls = write_response(live, response, model_call_id).await?;
     // An answer without tool calls ends the run, also during a shutdown: the leaving process
     // finishes it rather than handing it over (dogfooding S7, 7A.122).
@@ -431,7 +431,8 @@ pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Ex
     })
 }
 
-pub(crate) fn request_of(live: &Live, window: &Window) -> ModelRequest {
+/// The step's request, with the name marks it put on others' messages (D34).
+pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<String>) {
     build_request(&ContextInput {
         snapshot: &live.snapshot,
         agent: live.key(),
@@ -480,9 +481,40 @@ struct Open {
     by_index: HashMap<u32, usize>,
     /// Pieces of arguments that came before their call's start, by index.
     early: HashMap<u32, String>,
+    /// The marks the request put on others' messages ("[name] "): the framework's own, which it
+    /// drops from the start of the agent's text (dogfooding D34). Emptied once the text's start
+    /// is decided.
+    marks: Vec<String>,
+    /// The text's first characters, held back while they can still be a mark.
+    held: String,
 }
 
 impl Open {
+    /// What of a text piece goes out now (D34). While the text's first characters can still be
+    /// a mark they are held back; a mark followed by more text is dropped; anything else goes
+    /// out as it came. `None`: held.
+    fn unmarked(&mut self, piece: String) -> Option<String> {
+        if self.marks.is_empty() {
+            return Some(piece);
+        }
+        self.held.push_str(&piece);
+        let held = self.held.as_str();
+        let found = self
+            .marks
+            .iter()
+            .find(|mark| held.len() > mark.len() && held.starts_with(mark.as_str()))
+            .map(String::len);
+        if found.is_none() && self.marks.iter().any(|mark| mark.starts_with(held)) {
+            return None;
+        }
+        self.marks.clear();
+        let mut held = std::mem::take(&mut self.held);
+        Some(match found {
+            Some(length) => held.split_off(length),
+            None => held,
+        })
+    }
+
     fn close_reasoning(&mut self, live: &Live, incomplete: bool) {
         if self.in_reasoning
             && let Some((id, _)) = self.reasoning.last()
@@ -497,6 +529,17 @@ impl Open {
 
     fn close_text(&mut self, live: &Live, incomplete: bool) {
         if self.in_text {
+            // What was held back as a possible mark is the whole text: it goes out as it came
+            // (D34). It is shorter than a mark, so it is far below the payload limit.
+            self.marks.clear();
+            let held = std::mem::take(&mut self.held);
+            if !held.is_empty() {
+                self.text.push_str(&held);
+                live.owned.port.emit(RunEvent::TextDelta {
+                    message: self.text_id.clone(),
+                    delta: held,
+                });
+            }
             live.owned.port.emit(RunEvent::TextFinished {
                 message: self.text_id.clone(),
                 incomplete,
@@ -528,6 +571,7 @@ impl Open {
 async fn stream(
     live: &mut Live,
     request: ModelRequest,
+    marks: Vec<String>,
     model_call_id: u64,
 ) -> Result<Response, Exit> {
     let signals = live.owned.signals.clone();
@@ -542,6 +586,8 @@ async fn stream(
         current_call: None,
         by_index: HashMap::new(),
         early: HashMap::new(),
+        marks,
+        held: String::new(),
     };
     let provider = live.model.provider.clone();
     let started = tokio::select! {
@@ -626,6 +672,9 @@ async fn stream(
                     open.in_text = true;
                     open.text_started = true;
                 }
+                let Some(piece) = open.unmarked(piece) else {
+                    continue;
+                };
                 let over = limits::overflow(open.text.len(), &piece).map(str::to_owned);
                 let piece = over.clone().unwrap_or(piece);
                 open.text.push_str(&piece);

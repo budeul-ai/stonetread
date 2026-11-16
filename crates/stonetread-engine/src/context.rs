@@ -39,22 +39,29 @@ pub(crate) struct ContextInput<'a> {
     pub(crate) params: ModelParams,
 }
 
-/// The model request of one step.
-pub(crate) fn build_request(input: &ContextInput<'_>) -> ModelRequest {
+/// The model request of one step, with the marks it put on others' messages: each "[name] "
+/// once, which the agent's own text must not begin with (D32, D34).
+pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<String>) {
     // The system message goes first; it is written last, once it is known whether any message
     // carries a name in brackets (D32).
     let mut messages = vec![ChatMessage::system(String::new())];
-    let mut named = false;
+    let mut marks: Vec<String> = Vec::new();
+    let mut mark = |message: &Message| {
+        let mark = format!("[{}] ", name_of(message));
+        if !marks.contains(&mark) {
+            marks.push(mark.clone());
+        }
+        mark
+    };
     if let Some(compaction) = input.compaction {
         messages.push(ChatMessage::user(format!(
             "{COMPACTION_PREFIX}{}",
             compaction.summary
         )));
         if let Some(kept) = input.kept {
-            named = true;
             messages.push(ChatMessage::user(format!(
-                "[{}] {}{}",
-                name_of(&kept.message),
+                "{}{}{}",
+                mark(&kept.message),
                 answering_prefix(input, kept),
                 kept.message.content
             )));
@@ -109,19 +116,17 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> ModelRequest {
             }
             Role::Assistant => {
                 if !message.content.is_empty() {
-                    named = true;
                     messages.push(ChatMessage::user(format!(
-                        "[{}] {}",
-                        name_of(message),
+                        "{}{}",
+                        mark(message),
                         message.content
                     )));
                 }
             }
             Role::User => {
-                named = true;
                 messages.push(ChatMessage::user(format!(
-                    "[{}] {}{}",
-                    name_of(message),
+                    "{}{}{}",
+                    mark(message),
                     answering_prefix(input, stored),
                     message.content
                 )));
@@ -136,10 +141,11 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> ModelRequest {
     {
         messages.push(ChatMessage::user(CONTINUE));
     }
-    messages[0] = ChatMessage::system(system_text(input, named));
-    ModelRequest::new(input.model, messages)
+    messages[0] = ChatMessage::system(system_text(input, !marks.is_empty()));
+    let request = ModelRequest::new(input.model, messages)
         .tools(input.tools.iter().cloned())
-        .params(input.params.clone())
+        .params(input.params.clone());
+    (request, marks)
 }
 
 /// The system message: the layers, preloaded and picked skills, the skill list, the line about

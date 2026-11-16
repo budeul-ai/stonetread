@@ -49,8 +49,17 @@ pub(crate) fn tool_said(sentence: &str, said: Option<&str>) -> String {
     }
 }
 
-/// The result is unknown, and a person chose not to run it again.
-pub(crate) const RESULT_UNKNOWN_NOT_RUN_AGAIN: &str = "The result of this call is unknown: it was started, but no result came back. A person chose not to run it again, so it was not run again.";
+/// The result is unknown, and a person chose not to run it again, with their reason when they
+/// gave one (dogfooding D33, as for a refused approval).
+pub(crate) fn unknown_not_run_again(reason: &str) -> String {
+    if reason.trim().is_empty() {
+        "The result of this call is unknown: it was started, but no result came back. A person chose not to run it again, so it was not run again.".into()
+    } else {
+        format!(
+            "The result of this call is unknown: it was started, but no result came back. A person chose not to run it again: {reason}."
+        )
+    }
+}
 
 /// The result is unknown, and nobody answered whether to run it again.
 pub(crate) const RESULT_UNKNOWN_NOBODY_ANSWERED: &str = "The result of this call is unknown: it was started, but no result came back. Nobody answered whether to run it again, so it was not run again.";

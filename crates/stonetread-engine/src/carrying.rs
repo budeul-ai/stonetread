@@ -16,8 +16,8 @@ use crate::recheck::Recheck;
 use crate::sentences::{
     APPROVAL_EXPIRED, CLIENT_DID_NOT_ANSWER, CLIENT_STOPPED, CLIENT_WAITING, INPUT_EXPIRED,
     NO_RESULT, NOBODY_ANSWERED, NOT_RUN, NOT_RUN_APPROVED, NOT_RUN_STOPPED, RESULT_UNKNOWN,
-    RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_NOBODY_ANSWERED, RESULT_UNKNOWN_NOT_RUN_AGAIN,
-    approved_not_run, declined_to_answer, person_rejected, tool_said, unknown_not_again,
+    RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_NOBODY_ANSWERED, approved_not_run,
+    declined_to_answer, person_rejected, tool_said, unknown_not_again, unknown_not_run_again,
 };
 
 /// What an answer, an expiry or a lost result left: the statuses any run of the agent carries on.
@@ -201,17 +201,16 @@ pub(crate) fn next(waiting: &Waiting, run: &RunRecord) -> Result<Next> {
         },
         Unknown => match &waiting.retry {
             Some(question) if question.status == QuestionStatus::Answered => {
-                if retry_declined(question)? {
-                    Next::Close {
+                match declined_retry(question)? {
+                    Some(sentence) => Next::Close {
                         from: Unknown,
                         to: Unknown,
-                        content: tool_said(RESULT_UNKNOWN_NOT_RUN_AGAIN, said(call)),
+                        content: tool_said(&sentence, said(call)),
                         error: None,
-                    }
-                } else {
+                    },
                     // An approved retry with the call still `unknown`: a crash between two
                     // writes; the stand-in covers it.
-                    Next::Leave
+                    None => Next::Leave,
                 }
             }
             // A retry question that is open, stopped or expired: the call has moved on.
@@ -282,9 +281,13 @@ fn rejected_sentence(question: &QuestionRecord) -> Result<String> {
     })
 }
 
-/// Whether a retry question was answered "no".
-fn retry_declined(question: &QuestionRecord) -> Result<bool> {
-    Ok(!stored_answer(question)?.approves())
+/// What the model reads of a retry question answered "no", with the person's reason (D33);
+/// `None`: it was answered "yes".
+fn declined_retry(question: &QuestionRecord) -> Result<Option<String>> {
+    Ok(match stored_answer(question)?.kind {
+        AnswerKind::Reject { reason } => Some(unknown_not_run_again(&reason)),
+        _ => None,
+    })
 }
 
 /// What the model reads for a call without a result (brief 6.3; 7A.61, 7A.63): the first row
@@ -318,19 +321,18 @@ pub(crate) fn stand_in(
         .retry
         .as_ref()
         .filter(|question| question.status == QuestionStatus::Answered)
-        .is_some_and(|question| retry_declined(question).unwrap_or(false));
+        .and_then(|question| declined_retry(question).ok().flatten());
     if call.started_at.is_some() {
         let sentence = match call.status {
-            Unknown if call.retries >= 1 => RESULT_UNKNOWN_AFTER_RETRY,
-            Unknown if declined => RESULT_UNKNOWN_NOT_RUN_AGAIN,
-            Unknown => RESULT_UNKNOWN,
+            Unknown if call.retries >= 1 => RESULT_UNKNOWN_AFTER_RETRY.to_owned(),
+            Unknown => declined.unwrap_or_else(|| RESULT_UNKNOWN.to_owned()),
             Expired if waiting.latest(QuestionStatus::Expired).is_some() => {
-                expired_sentence(&waiting)
+                expired_sentence(&waiting).to_owned()
             }
-            Expired => RESULT_UNKNOWN_NOBODY_ANSWERED,
+            Expired => RESULT_UNKNOWN_NOBODY_ANSWERED.to_owned(),
             _ => return NO_RESULT.to_owned(),
         };
-        return tool_said(sentence, said(call));
+        return tool_said(&sentence, said(call));
     }
     match call.status {
         Cancelled => NOT_RUN_STOPPED.to_owned(),
@@ -802,7 +804,22 @@ mod tests {
                     Some(question(Retry, true, Answered, retry_answer(false))),
                 ),
                 &other,
-                close(Unknown, Unknown, RESULT_UNKNOWN_NOT_RUN_AGAIN),
+                close(Unknown, Unknown, &unknown_not_run_again("")),
+            ),
+            (
+                "unknown, a retry declined with a reason (D33)",
+                waiting(
+                    Unknown,
+                    None,
+                    Some(question(
+                        Retry,
+                        true,
+                        Answered,
+                        Some(Answer::reject(QuestionId::retry_of(&id())).reason("it went out")),
+                    )),
+                ),
+                &other,
+                close(Unknown, Unknown, &unknown_not_run_again("it went out")),
             ),
             (
                 "unknown, a retry approved (a crash between two writes)",
@@ -1042,6 +1059,12 @@ mod tests {
             })
         };
         let declined = keyed(vec![question(Retry, true, Answered, retry_answer(false))]);
+        let declined_with_reason = keyed(vec![question(
+            Retry,
+            true,
+            Answered,
+            Some(Answer::reject(QuestionId::retry_of(&id())).reason("it went out")),
+        )]);
         let approved_retry = keyed(vec![question(Retry, true, Answered, retry_answer(true))]);
         let rejected_approval = keyed(vec![question(
             Approve,
@@ -1107,7 +1130,13 @@ mod tests {
                 "S5",
                 bare(Server, Unknown, true, 0),
                 &declined,
-                RESULT_UNKNOWN_NOT_RUN_AGAIN.into(),
+                unknown_not_run_again(""),
+            ),
+            (
+                "S5, with a reason (D33)",
+                bare(Server, Unknown, true, 0),
+                &declined_with_reason,
+                unknown_not_run_again("it went out"),
             ),
             (
                 "S6",

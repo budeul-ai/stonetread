@@ -213,7 +213,7 @@ fn summary_text(live: &Live, window: &Window, through: u64) -> String {
         calls: window.calls.clone(),
         questions: window.questions.clone(),
     };
-    let mut messages = request_of(live, &part).messages;
+    let mut messages = request_of(live, &part).0.messages;
     messages.remove(0);
     if matches!(messages.last(), Some(ChatMessage::User { content }) if content == CONTINUE) {
         messages.pop();

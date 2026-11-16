@@ -851,3 +851,204 @@ async fn agent_messages_are_signed_with_the_key_and_the_display_name() {
     );
     assert_eq!(model.remaining(), 0);
 }
+
+// ---- dogfooding D34: the framework drops its own name mark from the agent's text ----
+
+fn alice() -> Author {
+    Author::user("alice").name("Alice")
+}
+
+/// What the agent's text messages of a thread are, as stored, and as their deltas went out.
+async fn agent_texts(h: &Harness, t: &ThreadId) -> (Vec<String>, String) {
+    let stored = h
+        .messages(t)
+        .await
+        .into_iter()
+        .filter(|stored| stored.message.role == stonetread_core::Role::Assistant)
+        .map(|stored| stored.message.content)
+        .collect();
+    let streamed = payloads(&h.events(t).await, "TEXT_DELTA")
+        .iter()
+        .map(|payload| payload["delta"].as_str().unwrap().to_owned())
+        .collect();
+    (stored, streamed)
+}
+
+/// D34: when the agent's text begins with `[`, a name this request used as a prefix, and `] `,
+/// that prefix is dropped from what is stored and what is streamed, however the model splits it;
+/// any other text is untouched, and so is a message that is only the prefix.
+#[tokio::test]
+async fn d34_the_agents_text_loses_a_name_mark_the_framework_put_on_the_request() {
+    let cases: Vec<(&str, Reply, &str)> = vec![
+        (
+            "split across three deltas",
+            Reply::text("[").and_text("Al").and_text("ice] hi"),
+            "hi",
+        ),
+        ("whole", Reply::text("[Alice] hi"), "hi"),
+        (
+            "a character at a time",
+            Reply::text("[Alice] hi").in_pieces(1),
+            "hi",
+        ),
+        (
+            "split right after the prefix",
+            Reply::text("[Alice] ").and_text("hi"),
+            "hi",
+        ),
+        (
+            "the prefix without its space, then the end",
+            Reply::text("[Alice]"),
+            "[Alice]",
+        ),
+        ("only the prefix", Reply::text("[Alice] "), "[Alice] "),
+        ("another bracket", Reply::text("[1] cite"), "[1] cite"),
+        ("a checkbox", Reply::text("[x] done"), "[x] done"),
+        (
+            "a name not in the request",
+            Reply::text("[Bob] hi"),
+            "[Bob] hi",
+        ),
+        (
+            "a name not in the request, split",
+            Reply::text("[Al").and_text("an] hi"),
+            "[Alan] hi",
+        ),
+        (
+            "not at the start",
+            Reply::text("I said [Alice] hi"),
+            "I said [Alice] hi",
+        ),
+    ];
+    let mut model = ScriptedProvider::new();
+    for (_, reply, _) in &cases {
+        model = model.then(reply.clone());
+    }
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    for (index, (case, _, expected)) in cases.iter().enumerate() {
+        let t = thread(&format!("t{index}"));
+        let run = h
+            .a()
+            .engine
+            .run(ask(&t, "a").message(Message::user("안녕").author(alice())))
+            .await
+            .unwrap();
+        run.wait().await.unwrap();
+        let (stored, streamed) = agent_texts(&h, &t).await;
+        assert_eq!(stored, [*expected], "{case}: stored");
+        assert_eq!(streamed, *expected, "{case}: streamed");
+    }
+    assert_eq!(model.remaining(), 0);
+}
+
+/// D34: every text message of the run loses the mark, not only the first.
+#[tokio::test]
+async fn d34_every_text_message_of_the_run_loses_the_mark() {
+    let (count, _) = counting("count");
+    let model = ScriptedProvider::new()
+        .then(Reply::text("[Alice] looking").and_call("count", json!({})))
+        .then(Reply::text("[Ali").and_text("ce] done"));
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(count).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let run = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(Message::user("세어 줘").author(alice())))
+        .await
+        .unwrap();
+    run.wait().await.unwrap();
+    let (stored, streamed) = agent_texts(&h, &t).await;
+    assert_eq!(stored, ["looking", "done"]);
+    assert_eq!(streamed, "lookingdone");
+    // The next request reads the agent's own text without the mark.
+    let second = &model.requests()[1];
+    assert!(second.messages().iter().any(|message| matches!(
+        message,
+        ChatMessage::Assistant { content, .. } if content == "looking"
+    )));
+    assert_eq!(model.remaining(), 0);
+}
+
+/// D34: the text that went out before a takeover, as the writer wrote it and the taker reads it
+/// back from the store (the incomplete message), has no mark; nor has the taker's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d34_the_text_read_back_at_a_takeover_has_no_mark() {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::text("[Alice] hello wor")
+                .and_text("ld")
+                .pause_after(1, pause.clone()),
+        )
+        .then_text("[Alice] done");
+    let h = Harness::agents(2, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    let run = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(Message::user("인사해 줘").author(alice())))
+        .await
+        .unwrap();
+    pause.entered().await;
+    h.a().tick_flush().await;
+    h.a().kill();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    h.wait_status(&run.run_ref(), stonetread_core::RunStatus::Succeeded)
+        .await;
+    pause.release();
+    let messages: Vec<_> = h
+        .messages(&t)
+        .await
+        .into_iter()
+        .filter(|stored| stored.message.role == stonetread_core::Role::Assistant)
+        .map(|stored| (stored.message.content, stored.message.incomplete))
+        .collect();
+    assert_eq!(
+        messages,
+        [("hello wor".to_owned(), true), ("done".to_owned(), false)]
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+/// D34: with the throttle pacing the text, what it lets out has no mark.
+#[tokio::test]
+async fn d34_the_throttle_paces_the_text_without_the_mark() {
+    let model =
+        ScriptedProvider::new().then(Reply::text("[").and_text("Al").and_text("ice] hello there"));
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .agent(agent("a").build().unwrap())
+            .speed(stonetread_core::OutputSpeed::chars_per_sec(1000)),
+    )
+    .await;
+    let t = thread("t");
+    let run = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(Message::user("안녕").author(alice())))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        h.a().tick_flush().await;
+    }
+    run.wait().await.unwrap();
+    let (stored, streamed) = agent_texts(&h, &t).await;
+    assert_eq!(stored, ["hello there"]);
+    assert_eq!(streamed, "hello there");
+    assert_eq!(
+        h.run(&run.run_ref())
+            .await
+            .agent_snapshot
+            .unwrap()
+            .output_speed,
+        stonetread_core::OutputSpeed::chars_per_sec(1000),
+        "the throttle paced it"
+    );
+    assert_eq!(model.remaining(), 0);
+}
