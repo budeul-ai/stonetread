@@ -4,49 +4,18 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use stonetread_core::{
-    Answer, AnswerKind, Author, ClientToolResult, ClosedQuestions, Error, ErrorCode, EventPlan,
-    InputOutcome, QuestionKind, QuestionRecord, QuestionStatus, Remember, Result, RunId, RunStatus,
-    ThreadInput, ThreadNews, ToolCallStatus,
+    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, InputOutcome,
+    QuestionKind, QuestionRecord, QuestionStatus, Remember, Result, RunStatus, ThreadInput,
+    ThreadNews, ToolCallStatus,
 };
 
 use super::request::refuse_closed;
-use super::rules::{pick_carrier, pick_reader, restart_client_tool_clock, tool_message};
+use super::rules::{pick_carrier, pick_reader, restart_client_tool_clock};
 use super::state::{GrantPut, Tx, World, id_only, later, message_key};
-
-/// What the answers, results and messages of one call did, gathered as they are taken.
-struct Taken {
-    outcome: InputOutcome,
-    news: Vec<ThreadNews>,
-    answer_news: Vec<ThreadNews>,
-    continued: Vec<RunId>,
-}
-
-impl Taken {
-    fn new() -> Self {
-        Self {
-            outcome: InputOutcome {
-                messages: Vec::new(),
-                answer_messages: Vec::new(),
-                answered: Vec::new(),
-                skipped: Vec::new(),
-                ignored_tool_results: Vec::new(),
-                continued: Vec::new(),
-                last_message_seq: 0,
-            },
-            news: Vec::new(),
-            answer_news: Vec::new(),
-            continued: Vec::new(),
-        }
-    }
-
-    fn continue_with(&mut self, run_id: Option<RunId>) {
-        if let Some(run_id) = run_id
-            && !self.continued.contains(&run_id)
-        {
-            self.continued.push(run_id);
-        }
-    }
-}
+use crate::rules::{
+    Answering, Taken, answered_call, judge_answer, remembered, result_answer, result_id_taken,
+    result_message, takes_result, unknown_call,
+};
 
 pub(super) fn record_input(
     world: &mut World,
@@ -57,7 +26,7 @@ pub(super) fn record_input(
     refuse_closed(world, &input.thread_id)?;
     world.transact(&input.thread_id, now, |tx| {
         let interrupts_before = tx.rows.interrupt_count();
-        let mut taken = Taken::new();
+        let mut taken = Taken::default();
         let by = input.by.as_ref();
         for answer in &input.answers {
             take_answer(tx, answer, by, input.closed, &mut taken)?;
@@ -149,58 +118,21 @@ fn take_answer(
     taken: &mut Taken,
 ) -> Result<()> {
     let now = tx.now;
-    let question = tx.rows.question(&answer.question_id).cloned();
-    let pending = question
-        .as_ref()
-        .filter(|question| question.status == QuestionStatus::Pending);
-    if let Some(question) = &question
-        && !question.blocking
-    {
-        // A8: the engine turns an answer to a question that did not wait into a message.
-        return Err(Error::invalid_argument(format!(
-            "question `{}` does not wait: it is answered by a message",
-            answer.question_id
-        )));
-    }
-    let Some(question) = pending else {
-        return match closed {
-            ClosedQuestions::Skip => {
-                taken.outcome.skipped.push(answer.question_id.clone());
-                Ok(())
-            }
-            ClosedQuestions::Fail => Err(Error::question_not_pending(&answer.question_id)),
-        };
-    };
-    if question.kind == QuestionKind::ClientTool {
-        // A8: its result comes as a `ClientToolResult`.
-        return Err(Error::invalid_argument(format!(
-            "question `{}` waits for a client tool's result, not an answer",
-            answer.question_id
-        )));
-    }
-    crate::checks::answer_fits(question.kind, answer)?;
-    // A4. An offer without a key offers nothing (`Ask::offer`).
-    let offer = question
-        .body
-        .remember
-        .as_ref()
-        .filter(|offer| !offer.key.is_empty());
-    if answer.remember.is_some() && offer.is_none() {
-        return Err(Error::new(
-            ErrorCode::RememberNotOffered,
-            format!(
-                "question `{}` offered nothing to remember",
-                answer.question_id
-            ),
-        ));
-    }
-    let approves = match question.kind {
-        QuestionKind::Input => !matches!(answer.kind, AnswerKind::Reject { .. }),
-        _ => answer.approves(),
-    };
-    let reason = match &answer.kind {
-        AnswerKind::Reject { reason } => Some(reason.clone()),
-        _ => None,
+    let found = tx
+        .rows
+        .question(&answer.question_id)
+        .cloned()
+        .map(|question| ((), question));
+    let Some(Answering {
+        row: (),
+        question,
+        approves,
+        reason,
+        remembers,
+    }) = judge_answer(found, answer, closed)?
+    else {
+        taken.outcome.skipped.push(answer.question_id.clone());
+        return Ok(());
     };
     if let Some(stored) = tx.rows.question_mut(&answer.question_id) {
         stored.status = QuestionStatus::Answered;
@@ -215,23 +147,15 @@ fn take_answer(
     {
         account.clone_from(&call.account);
         if call.status == ToolCallStatus::AwaitingApproval {
-            if approves {
-                call.status = ToolCallStatus::Approved;
-            } else if question.kind == QuestionKind::Retry {
-                call.status = ToolCallStatus::Unknown;
-            } else {
-                call.status = ToolCallStatus::Rejected;
+            call.status = answered_call(question.kind, approves);
+            if call.status == ToolCallStatus::Rejected {
                 call.error = reason;
                 call.finished_at = Some(now);
             }
         }
     }
-    // A5: remembering is taken only with an approving answer to an approval.
-    if let (Some(scope), true) = (
-        answer.remember,
-        approves && question.kind == QuestionKind::Approval,
-    ) {
-        remember(tx, question, scope, by, account)?;
+    if let Some(scope) = remembers {
+        remember(tx, &question, scope, by, account)?;
     }
     taken.news.push(ThreadNews::Answered {
         question: question.to_pending(),
@@ -253,45 +177,30 @@ fn remember(
     by: Option<&Author>,
     account: Option<String>,
 ) -> Result<()> {
-    let Some(offer) = question
-        .body
-        .remember
-        .as_ref()
-        .filter(|offer| !offer.key.is_empty())
-    else {
+    let Some(grant) = remembered(question, by)? else {
         return Ok(());
     };
-    let Some(granted_by) = by else {
-        return Err(Error::invalid_argument(
-            "an answer that remembers an approval must say who gave it",
-        ));
-    };
-    let requested_by = if offer.any_requester {
-        None
-    } else {
-        let asking = tx.rows.run(&question.run_id);
-        let Some(requester) = asking.and_then(|run| run.requested_by.clone()) else {
-            // `ck_grants_requester`: a row for nobody in particular must be for anyone.
-            return Err(Error::store(format!(
-                "question `{}`: a run nobody asked for cannot remember an approval for its requester",
-                question.question_id
-            )));
-        };
-        Some(requester)
-    };
+    let asking = tx
+        .rows
+        .run(&question.run_id)
+        .and_then(|run| run.requested_by.clone());
+    let requested_by = grant.requested_by(question, asking)?;
     let thread_id = tx.thread_id();
     tx.put_grant(GrantPut {
         agent: question.agent.clone(),
-        key: offer.key.clone(),
+        key: grant.offer.key.clone(),
         account: account.unwrap_or_default(),
         requested_by,
         thread: match scope {
             Remember::Thread => Some(thread_id.clone()),
             Remember::Always => None,
         },
-        granted_by: id_only(granted_by),
+        granted_by: id_only(grant.granted_by),
         question: Some((thread_id, question.question_id.clone())),
-        expires_at: offer.expires_in.map(|expires_in| later(tx.now, expires_in)),
+        expires_at: grant
+            .offer
+            .expires_in
+            .map(|expires_in| later(tx.now, expires_in)),
     });
     Ok(())
 }
@@ -311,31 +220,15 @@ fn take_tool_result(
         .find(|call| call.tool_call_id == result.tool_call_id)
         .cloned()
     else {
-        return Err(Error::new(
-            ErrorCode::ToolCallNotFound,
-            format!(
-                "tool call `{}` is not in thread `{}`",
-                result.tool_call_id,
-                tx.thread_id()
-            ),
-        ));
+        return Err(unknown_call(&result.tool_call_id, &tx.thread_id()));
     };
-    // A6: a call that has its result, or no longer waits for the client, takes nothing.
-    if call.result_seq.is_some() || call.status != ToolCallStatus::AwaitingClient {
+    if !takes_result(call.result_seq, call.status) {
         taken.outcome.ignored_tool_results.push(result.tool_call_id);
         return Ok(());
     }
-    // A6: the screen's id for the tool message when it gave one; no author, no run.
-    let mut tool = tool_message(&call.tool_call_id, result.content);
-    if let Some(message_id) = result.message_id {
-        tool.id = message_id;
-    }
-    // A6: an id the thread already has is refused, unlike K4.
+    let tool = result_message(result);
     if tx.seq_of(&message_key(&tool)).is_some() {
-        return Err(Error::invalid_argument(format!(
-            "the result of `{}` has id `{}`, which the thread already has",
-            call.tool_call_id, tool.id
-        )));
+        return Err(result_id_taken(&call.tool_call_id, &tool));
     }
     let Some(message) = tx.store_message(tool, None) else {
         return Err(Error::store("the tool message was not stored"));
@@ -353,9 +246,7 @@ fn take_tool_result(
             && question.status == QuestionStatus::Pending
         {
             question.status = QuestionStatus::Answered;
-            // A6: the result is in the tool message and the call row, not in the question.
-            question.answer =
-                Some(Answer::reply(question.question_id.clone(), Value::Null).to_stored());
+            question.answer = Some(result_answer(question));
             question.answered_by = by.map(id_only);
             question.answered_at = Some(now);
             asking.clone_from(&question.run_id);

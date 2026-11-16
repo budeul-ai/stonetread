@@ -10,7 +10,7 @@ use stonetread_core::{
     StepWritten, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate,
 };
 
-use super::rules::{judge, pick_reader, update_call};
+use super::rules::{pick_reader, update_call};
 use super::state::{OutboxRow, Tx, World, later, message_key};
 
 /// Runs `write` in one transaction if the fence matches, after raising `write_seq`.
@@ -38,8 +38,9 @@ fn fenced_as<T>(
         .threads
         .get(&run.thread_id)
         .and_then(|thread| thread.rows.run(&run.run_id));
-    if let Some(miss) = judge(found, fence, finishing) {
-        return Ok(miss);
+    let found = found.map(|run| (run.attempt, run.write_seq, run.status));
+    if let Some(miss) = crate::rules::judge(found, fence, finishing) {
+        return Ok(miss.fenced());
     }
     world.transact(&run.thread_id, now, |tx| {
         let Some(record) = tx.rows.run_mut(&run.run_id) else {
@@ -433,8 +434,12 @@ pub(super) fn flush_events(
             let Some(thread) = world.threads.get_mut(&batch.run.thread_id) else {
                 return Fenced::Lost;
             };
-            if let Some(miss) = judge(thread.rows.run(&batch.run.run_id), batch.fence, false) {
-                return miss;
+            let found = thread
+                .rows
+                .run(&batch.run.run_id)
+                .map(|run| (run.attempt, run.write_seq, run.status));
+            if let Some(miss) = crate::rules::judge(found, batch.fence, false) {
+                return miss.fenced();
             }
             // Always a range: batches without events were refused above.
             let Some(range) = thread.append_events(now, Some(&batch.run.run_id), batch.events)

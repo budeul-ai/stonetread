@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use stonetread_core::{
-    Answer, AnswerKind, ObserverRow, PruneOutcome, QuestionId, QuestionKind, QuestionRecord,
-    QuestionStatus, Result, RunId, RunRecord, RunRef, RunStatus, ThreadActivity, ThreadId,
-    ToolCallRecord, ToolCallStatus,
+    ObserverRow, PruneOutcome, QuestionId, QuestionRecord, QuestionStatus, Result, RunId,
+    RunRecord, RunRef, RunStatus, ThreadActivity, ThreadId, ToolCallRecord,
 };
 
 use super::rules::{pick_carrier, pick_reader};
 use super::state::{ThreadRows, World, earlier, later};
+use crate::rules::step_owed;
 
 /// O9: candidates only; `start_run` checks again.
 pub(super) fn startable_runs(world: &World, limit: u32) -> Vec<RunRef> {
@@ -349,27 +349,6 @@ fn latest_blocking<'r>(rows: &'r ThreadRows, call: &ToolCallRecord) -> Option<&'
         })
 }
 
-/// C4: whether a call without a result, with this latest blocking question, leaves its step
-/// owed a run: approved or rejected after an answer, expired when the question gates the call
-/// (storage.md 만료), or unknown after a declined retry.
-pub(super) fn step_owed(status: ToolCallStatus, question: &QuestionRecord) -> bool {
-    match status {
-        ToolCallStatus::Approved | ToolCallStatus::Rejected => {
-            question.status == QuestionStatus::Answered
-        }
-        ToolCallStatus::Expired => {
-            question.status == QuestionStatus::Expired && question.gates_call
-        }
-        // A retry that was declined: its stored answer is a `Reject`.
-        ToolCallStatus::Unknown => {
-            question.kind == QuestionKind::Retry
-                && question.status == QuestionStatus::Answered
-                && declined(question)
-        }
-        _ => false,
-    }
-}
-
 /// Whether `asking` has a stopped step of its own that is owed (C1: a queued run that only
 /// continues a run without one takes the asking run as its `continues`).
 pub(super) fn has_owed_step(rows: &ThreadRows, asking: &RunId) -> bool {
@@ -441,14 +420,6 @@ fn owed_reader(rows: &ThreadRows) -> Option<RunId> {
             });
             (!has_reader).then(|| asking.run_id.clone())
         })
-}
-
-/// Whether a question's stored answer is a `Reject` (C4's declined retry).
-fn declined(question: &QuestionRecord) -> bool {
-    question.answer.clone().is_some_and(|stored| {
-        Answer::from_stored(question.question_id.clone(), stored)
-            .is_ok_and(|answer| matches!(answer.kind, AnswerKind::Reject { .. }))
-    })
 }
 
 fn to_usize(n: u32) -> usize {

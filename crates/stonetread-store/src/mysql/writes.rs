@@ -23,49 +23,7 @@ use stonetread_core::{
 use super::rows::{self, RunRow};
 use super::tx::{Tx, later};
 use super::{MysqlStore, Res};
-
-/// Why a fenced write did not happen.
-#[derive(Clone, Copy)]
-enum Miss {
-    AlreadyApplied,
-    Lost,
-    OutOfStep,
-}
-
-impl Miss {
-    fn fenced<T>(self) -> Fenced<T> {
-        match self {
-            Self::AlreadyApplied => Fenced::AlreadyApplied,
-            Self::Lost => Fenced::Lost,
-            Self::OutOfStep => Fenced::OutOfStep,
-        }
-    }
-}
-
-/// W1 to W4, W7 on the run row as it is: its attempt, `write_seq` and status. `finishing`:
-/// the write is `finish_run`, whose reply may be lost after the run is no longer running (W2).
-fn judge(found: Option<(u32, u32, String)>, fence: Fence, finishing: bool) -> Miss {
-    let Some((attempt, write_seq, status)) = found else {
-        return Miss::Lost;
-    };
-    if attempt != fence.attempt {
-        return Miss::Lost;
-    }
-    let written_before = fence.write_seq.checked_add(1) == Some(write_seq);
-    if status != RunStatus::Running.as_str() {
-        let finished = RunStatus::parse(&status).is_some_and(RunStatus::is_finished);
-        return if finishing && finished && written_before {
-            Miss::AlreadyApplied
-        } else {
-            Miss::Lost
-        };
-    }
-    if written_before {
-        Miss::AlreadyApplied
-    } else {
-        Miss::OutOfStep
-    }
-}
+use crate::rules::{Miss, judge};
 
 const WRITE_CHECK: &str = "UPDATE st_runs SET write_seq = write_seq + 1 WHERE thread_id = ? \
      AND run_key = ? AND attempt = ? AND write_seq = ? AND status = 'running'";
@@ -104,7 +62,12 @@ async fn checked(
         .await;
         // The check changed nothing, but the thread row and its search are held: let go.
         tx.abandon().await?;
-        return Ok(Err(judge(found?, fence, finishing)));
+        let found = found?.and_then(|(attempt, write_seq, status)| {
+            Some((attempt, write_seq, RunStatus::parse(&status)?))
+        });
+        return Ok(Err(
+            judge(found, fence, finishing).unwrap_or(Miss::OutOfStep)
+        ));
     }
     let Some(found) = tx.run(&run.run_id).await? else {
         let _ = tx.finish(Ok(())).await;
@@ -984,7 +947,9 @@ pub(super) async fn flush_events(
                                 last_seq: last,
                             })
                         }
-                        Flushed::Missed(row) => judge(row, batch.fence, false).fenced(),
+                        Flushed::Missed(row) => judge(row, batch.fence, false)
+                            .unwrap_or(Miss::OutOfStep)
+                            .fenced(),
                     })
                     .collect());
             }
@@ -1002,7 +967,7 @@ enum Flushed {
     /// Written; the last event's sequence number.
     Applied(u64),
     /// Not written; the run row as it is.
-    Missed(Option<(u32, u32, String)>),
+    Missed(Option<(u32, u32, RunStatus)>),
 }
 
 /// The most text one round trip of a write cycle sends (M-1): far under the server's 64 MB
@@ -1175,11 +1140,11 @@ async fn flush_on(
     Ok(out)
 }
 
-fn parse_row(found: &str) -> Option<(u32, u32, String)> {
+fn parse_row(found: &str) -> Option<(u32, u32, RunStatus)> {
     let mut parts = found.splitn(3, ',');
     Some((
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
-        parts.next()?.to_owned(),
+        RunStatus::parse(parts.next()?)?,
     ))
 }

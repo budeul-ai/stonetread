@@ -4,32 +4,16 @@
 use serde_json::Value;
 use sqlx::types::Json;
 use stonetread_core::{
-    Answer, AnswerKind, Author, ClientToolResult, ClosedQuestions, Error, ErrorCode, EventPlan,
-    InputOutcome, Message, QuestionKind, QuestionRecord, QuestionStatus, Remember, RunId,
-    RunStatus, ThreadInput, ThreadNews, ToolCallStatus,
+    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, InputOutcome, Message,
+    QuestionRecord, QuestionStatus, Remember, RunStatus, ThreadInput, ThreadNews, ToolCallStatus,
 };
 
 use super::tx::{Tx, later};
 use super::{MysqlStore, Res};
-
-/// What the answers, results and messages of one call did, gathered as they are taken.
-#[derive(Default)]
-struct Taken {
-    outcome: InputOutcome,
-    news: Vec<ThreadNews>,
-    answer_news: Vec<ThreadNews>,
-    continued: Vec<RunId>,
-}
-
-impl Taken {
-    fn continue_with(&mut self, run_id: Option<RunId>) {
-        if let Some(run_id) = run_id
-            && !self.continued.contains(&run_id)
-        {
-            self.continued.push(run_id);
-        }
-    }
-}
+use crate::rules::{
+    Answering, Taken, answered_call, judge_answer, remembered, result_answer, result_id_taken,
+    result_message, takes_result, unknown_call,
+};
 
 pub(super) async fn record_input(
     store: &MysqlStore,
@@ -103,59 +87,16 @@ async fn take_answer(
     taken: &mut Taken,
 ) -> Res<()> {
     let found = tx.question(answer.question_id.as_str()).await?;
-    if let Some((_, question)) = &found
-        && !question.blocking
-    {
-        // A8: the engine turns an answer to a question that did not wait into a message.
-        return Err(Error::invalid_argument(format!(
-            "question `{}` does not wait: it is answered by a message",
-            answer.question_id
-        ))
-        .into());
-    }
-    let Some((question_row, question)) =
-        found.filter(|(_, question)| question.status == QuestionStatus::Pending)
+    let Some(Answering {
+        row: question_row,
+        question,
+        approves,
+        reason,
+        remembers,
+    }) = judge_answer(found, answer, closed)?
     else {
-        return match closed {
-            ClosedQuestions::Skip => {
-                taken.outcome.skipped.push(answer.question_id.clone());
-                Ok(())
-            }
-            ClosedQuestions::Fail => Err(Error::question_not_pending(&answer.question_id).into()),
-        };
-    };
-    if question.kind == QuestionKind::ClientTool {
-        // A8: its result comes as a `ClientToolResult`.
-        return Err(Error::invalid_argument(format!(
-            "question `{}` waits for a client tool's result, not an answer",
-            answer.question_id
-        ))
-        .into());
-    }
-    crate::checks::answer_fits(question.kind, answer)?;
-    // A4. An offer without a key offers nothing.
-    let offered = question
-        .body
-        .remember
-        .as_ref()
-        .is_some_and(|offer| !offer.key.is_empty());
-    if answer.remember.is_some() && !offered {
-        return Err(Error::new(
-            ErrorCode::RememberNotOffered,
-            format!(
-                "question `{}` offered nothing to remember",
-                answer.question_id
-            ),
-        )
-        .into());
-    }
-    let approves = match question.kind {
-        QuestionKind::Input => !matches!(answer.kind, AnswerKind::Reject { .. }),
-        _ => answer.approves(),
-    };
-    let reason = match &answer.kind {
-        AnswerKind::Reject { reason } => Some(reason.clone()),
-        _ => None,
+        taken.outcome.skipped.push(answer.question_id.clone());
+        return Ok(());
     };
     sqlx::query(
         "UPDATE st_questions SET status = 'answered', answer = ?, answered_by = ?, \
@@ -169,11 +110,7 @@ async fn take_answer(
     .await?;
     // A3: an answer only moves the call; the run that carries on writes its result.
     let account = move_call(tx, &question, approves, reason).await?;
-    // A5: remembering is taken only with an approving answer to an approval.
-    if let (Some(scope), true) = (
-        answer.remember,
-        approves && question.kind == QuestionKind::Approval,
-    ) {
+    if let Some(scope) = remembers {
         remember(tx, question_row, &question, scope, by, account).await?;
     }
     taken.news.push(ThreadNews::Answered {
@@ -214,13 +151,9 @@ async fn move_call(
     if status != ToolCallStatus::AwaitingApproval.as_str() {
         return Ok(account);
     }
-    let (status, error, finished) = if approves {
-        (ToolCallStatus::Approved, None, false)
-    } else if question.kind == QuestionKind::Retry {
-        (ToolCallStatus::Unknown, None, false)
-    } else {
-        (ToolCallStatus::Rejected, reason, true)
-    };
+    let status = answered_call(question.kind, approves);
+    let finished = status == ToolCallStatus::Rejected;
+    let error = reason.filter(|_| finished);
     sqlx::query(
         "UPDATE st_tool_calls SET status = ?, error = COALESCE(?, error), \
          finished_at = IF(?, ?, finished_at) WHERE thread_id = ? AND tool_call_key = ?",
@@ -251,34 +184,19 @@ async fn remember(
     by: Option<&Author>,
     account: Option<String>,
 ) -> Res<()> {
-    let Some(offer) = question
-        .body
-        .remember
-        .as_ref()
-        .filter(|offer| !offer.key.is_empty())
-    else {
+    let Some(grant) = remembered(question, by)? else {
         return Ok(());
     };
-    let Some(granted_by) = by else {
-        return Err(Error::invalid_argument(
-            "an answer that remembers an approval must say who gave it",
-        )
-        .into());
-    };
-    let requested_by = if offer.any_requester {
-        String::new()
+    let asking = if grant.for_requester {
+        tx.run(&question.run_id)
+            .await?
+            .and_then(|run| run.run.requested_by)
     } else {
-        let asking = tx.run(&question.run_id).await?;
-        let Some(requester) = asking.and_then(|run| run.run.requested_by) else {
-            // `ck_grants_requester`: a row for nobody in particular must be for anyone.
-            return Err(Error::store(format!(
-                "question `{}`: a run nobody asked for cannot remember an approval for its requester",
-                question.question_id
-            ))
-            .into());
-        };
-        requester.id().to_owned()
+        None
     };
+    let requested_by = grant
+        .requested_by(question, asking)?
+        .map_or_else(String::new, |requester| requester.id().to_owned());
     let thread = match scope {
         Remember::Thread => Some(tx.thread.id),
         Remember::Always => None,
@@ -288,13 +206,16 @@ async fn remember(
         tx.now,
         super::grants::GrantPut {
             agent: question.agent.as_str(),
-            key: &offer.key,
+            key: &grant.offer.key,
             account: account.as_deref().unwrap_or_default(),
             requested_by: &requested_by,
             thread,
-            granted_by: granted_by.id(),
+            granted_by: grant.granted_by.id(),
             question: Some(question_row),
-            expires_at: offer.expires_in.map(|expires_in| later(tx.now, expires_in)),
+            expires_at: grant
+                .offer
+                .expires_in
+                .map(|expires_in| later(tx.now, expires_in)),
         },
     )
     .await?;
@@ -317,32 +238,16 @@ async fn take_tool_result(
     .fetch_optional(&mut *tx.conn)
     .await?;
     let Some((status, result_seq, call_run)) = found else {
-        return Err(Error::new(
-            ErrorCode::ToolCallNotFound,
-            format!(
-                "tool call `{}` is not in thread `{}`",
-                result.tool_call_id, tx.thread.key
-            ),
-        )
-        .into());
+        return Err(unknown_call(&result.tool_call_id, &tx.thread.key).into());
     };
-    // A6: a call that has its result, or no longer waits for the client, takes nothing.
-    if result_seq.is_some() || status != ToolCallStatus::AwaitingClient.as_str() {
+    if !ToolCallStatus::parse(&status).is_some_and(|status| takes_result(result_seq, status)) {
         taken.outcome.ignored_tool_results.push(result.tool_call_id);
         return Ok(());
     }
-    // A6: the screen's id for the tool message when it gave one; no author, no run.
-    let mut tool = Message::tool(result.tool_call_id.clone(), result.content);
-    if let Some(message_id) = result.message_id {
-        tool.id = message_id;
-    }
-    // A6: an id the thread already has is refused, unlike K4.
+    let call = result.tool_call_id.clone();
+    let tool = result_message(result);
     if tx.message_seq(&tool).await?.is_some() {
-        return Err(Error::invalid_argument(format!(
-            "the result of `{}` has id `{}`, which the thread already has",
-            result.tool_call_id, tool.id
-        ))
-        .into());
+        return Err(result_id_taken(&call, &tool).into());
     }
     let Some(message) = tx.store_message(tool, None).await? else {
         return Err(Error::store("the tool message was not stored").into());
@@ -355,11 +260,11 @@ async fn take_tool_result(
     .bind(seq)
     .bind(tx.now)
     .bind(tx.thread.id)
-    .bind(result.tool_call_id.as_str())
+    .bind(call.as_str())
     .execute(&mut *tx.conn)
     .await?;
     let mut asking = call_run;
-    let call_key = result.tool_call_id.to_string();
+    let call_key = call.to_string();
     let questions = tx
         .questions_where(
             "q.tool_call_key = ? AND q.kind = 'client_tool' AND q.status = 'pending'",
@@ -367,14 +272,11 @@ async fn take_tool_result(
         )
         .await?;
     for (id, question) in questions {
-        // A6: the result is in the tool message and the call row, not in the question.
         sqlx::query(
             "UPDATE st_questions SET status = 'answered', answer = ?, answered_by = ?, \
              answered_at = ? WHERE id = ?",
         )
-        .bind(Json(
-            Answer::reply(question.question_id.clone(), Value::Null).to_stored(),
-        ))
+        .bind(Json(result_answer(&question)))
         .bind(by.map(|by| by.id().to_owned()))
         .bind(tx.now)
         .bind(id)
@@ -385,10 +287,9 @@ async fn take_tool_result(
         }
         taken.outcome.answered.push(question.question_id);
     }
-    taken.news.push(ThreadNews::ClientToolResult {
-        call: result.tool_call_id,
-        message,
-    });
+    taken
+        .news
+        .push(ThreadNews::ClientToolResult { call, message });
     // C1: a client tool result is carried on like an answer to a blocking question.
     let carrier = tx.pick_carrier(asking).await?;
     taken.continue_with(carrier);

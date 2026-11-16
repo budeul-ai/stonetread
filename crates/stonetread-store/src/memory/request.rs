@@ -6,8 +6,8 @@ use stonetread_core::{
     ThreadNews,
 };
 
-use super::rules::queued_run;
 use super::state::{Tx, World, id_only};
+use crate::rules::queued_run;
 
 /// K5: an archived thread takes no request and no input; a deleted one neither.
 pub(super) fn refuse_closed(world: &World, thread_id: &ThreadId) -> Result<()> {
@@ -86,11 +86,12 @@ pub(super) fn request_run(
             if request.run_id_given {
                 // R4: the application's run id stays, pointing at the run that took it.
                 let mut merged = queued_run(
-                    tx,
+                    tx.thread_id(),
                     request.run_id,
                     request.agent,
                     requested_by,
                     request.request,
+                    now,
                 );
                 merged.status = RunStatus::Merged;
                 merged.merged_into = Some(queued.clone());
@@ -100,11 +101,12 @@ pub(super) fn request_run(
             (RequestOutcome::Absorbed, queued)
         } else {
             let mut run = queued_run(
-                tx,
+                tx.thread_id(),
                 request.run_id,
                 request.agent,
                 requested_by,
                 request.request,
+                now,
             );
             run.starts_after = starts_after;
             let run_id = run.run_id.clone();
@@ -117,7 +119,7 @@ pub(super) fn request_run(
             tx.tell(plan, vec![ThreadNews::Messages { messages: shown }]);
         }
         let Some(run) = tx.rows.run(&run_id).cloned() else {
-            return Err(Error::store("the requested run went missing"));
+            return Err(crate::rules::requested_run_missing());
         };
         Ok(RunRequested {
             how,

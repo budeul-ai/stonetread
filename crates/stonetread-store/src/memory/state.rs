@@ -53,9 +53,9 @@ pub(super) fn id_only(author: &Author) -> Author {
 /// The whole store.
 #[derive(Default)]
 pub(super) struct World {
-    pub threads: BTreeMap<ThreadId, ThreadState>,
-    pub grants: Vec<GrantRow>,
-    pub counters: Counters,
+    pub(super) threads: BTreeMap<ThreadId, ThreadState>,
+    pub(super) grants: Vec<GrantRow>,
+    pub(super) counters: Counters,
 }
 
 /// The numbers MySQL's `AUTO_INCREMENT` columns hand out.
@@ -69,19 +69,19 @@ pub(super) struct Counters {
 impl Counters {
     /// The order in which runs and questions were made across threads (`st_runs.id`,
     /// `st_questions.id`), for "oldest first".
-    pub fn next_order(&mut self) -> u64 {
+    pub(super) fn next_order(&mut self) -> u64 {
         self.order += 1;
         self.order
     }
 
     /// `st_model_calls.id`.
-    pub fn next_model_call(&mut self) -> u64 {
+    pub(super) fn next_model_call(&mut self) -> u64 {
         self.model_call += 1;
         self.model_call
     }
 
     /// `st_grants.id`.
-    pub fn next_grant(&mut self) -> u64 {
+    pub(super) fn next_grant(&mut self) -> u64 {
         self.grant += 1;
         self.grant
     }
@@ -89,13 +89,13 @@ impl Counters {
 
 /// One thread: its rows and its logs.
 pub(super) struct ThreadState {
-    pub rows: ThreadRows,
-    pub log: ThreadLog,
+    pub(super) rows: ThreadRows,
+    pub(super) log: ThreadLog,
 }
 
 impl ThreadState {
     /// Appends events straight to the log, for a write that cannot fail once it has started.
-    pub fn append_events(
+    pub(super) fn append_events(
         &mut self,
         now: DateTime<Utc>,
         run_id: Option<&RunId>,
@@ -114,49 +114,49 @@ impl ThreadState {
 /// A thread's rows, which a transaction copies.
 #[derive(Clone)]
 pub(super) struct ThreadRows {
-    pub thread: ThreadRecord,
-    pub runs: Vec<RunRow>,
-    pub tool_calls: Vec<ToolCallRecord>,
-    pub questions: Vec<QuestionRow>,
-    pub compactions: Vec<CompactionRecord>,
-    pub outbox: Vec<OutboxRow>,
+    pub(super) thread: ThreadRecord,
+    pub(super) runs: Vec<RunRow>,
+    pub(super) tool_calls: Vec<ToolCallRecord>,
+    pub(super) questions: Vec<QuestionRow>,
+    pub(super) compactions: Vec<CompactionRecord>,
+    pub(super) outbox: Vec<OutboxRow>,
 }
 
 #[derive(Clone)]
 pub(super) struct RunRow {
-    pub order: u64,
-    pub run: RunRecord,
+    pub(super) order: u64,
+    pub(super) run: RunRecord,
 }
 
 #[derive(Clone)]
 pub(super) struct QuestionRow {
-    pub order: u64,
-    pub question: QuestionRecord,
+    pub(super) order: u64,
+    pub(super) question: QuestionRecord,
 }
 
 /// A row of `st_observer_outbox`.
 #[derive(Clone)]
 pub(super) struct OutboxRow {
-    pub run_id: RunId,
-    pub observer: String,
-    pub next_attempt_at: DateTime<Utc>,
-    pub attempt: u32,
-    pub last_error: Option<String>,
-    pub abandoned_at: Option<DateTime<Utc>>,
+    pub(super) run_id: RunId,
+    pub(super) observer: String,
+    pub(super) next_attempt_at: DateTime<Utc>,
+    pub(super) attempt: u32,
+    pub(super) last_error: Option<String>,
+    pub(super) abandoned_at: Option<DateTime<Utc>>,
 }
 
 /// A thread's logs, in sequence order, and its model call rows (one per step: kept out of the
 /// part a transaction copies, M-11). Pruned events and purged rows are gone from them.
 #[derive(Default)]
 pub(super) struct ThreadLog {
-    pub messages: Vec<StoredMessage>,
-    pub message_keys: HashMap<MessageKey, u64>,
-    pub events: Vec<StoredEvent>,
-    pub model_calls: Vec<ModelCallRecord>,
+    pub(super) messages: Vec<StoredMessage>,
+    pub(super) message_keys: HashMap<MessageKey, u64>,
+    pub(super) events: Vec<StoredEvent>,
+    pub(super) model_calls: Vec<ModelCallRecord>,
 }
 
 impl ThreadLog {
-    pub fn message(&self, seq: u64) -> Option<&StoredMessage> {
+    pub(super) fn message(&self, seq: u64) -> Option<&StoredMessage> {
         let at = self.messages.partition_point(|message| message.seq < seq);
         self.messages.get(at).filter(|message| message.seq == seq)
     }
@@ -172,14 +172,14 @@ impl ThreadLog {
 /// A row of `st_grants`.
 #[derive(Clone)]
 pub(super) struct GrantRow {
-    pub grant: Grant,
+    pub(super) grant: Grant,
     /// The thread of `grant.question_id`, so that purging that thread can clear it (G6).
-    pub question_thread: Option<ThreadId>,
+    pub(super) question_thread: Option<ThreadId>,
 }
 
 impl GrantRow {
     /// Not revoked and not expired at `now`.
-    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+    pub(super) fn is_live(&self, now: DateTime<Utc>) -> bool {
         self.grant.revoked_at.is_none() && self.grant.expires_at.is_none_or(|at| at > now)
     }
 }
@@ -187,22 +187,22 @@ impl GrantRow {
 /// A remembered approval to write: a new row, or the renewal of the live row for the same
 /// five things (G3).
 pub(super) struct GrantPut {
-    pub agent: AgentKey,
-    pub key: String,
+    pub(super) agent: AgentKey,
+    pub(super) key: String,
     /// '' for a call without an account.
-    pub account: String,
+    pub(super) account: String,
     /// `None`: anyone who asks (`any_requester`).
-    pub requested_by: Option<Author>,
-    pub thread: Option<ThreadId>,
-    pub granted_by: Author,
-    pub question: Option<(ThreadId, QuestionId)>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub(super) requested_by: Option<Author>,
+    pub(super) thread: Option<ThreadId>,
+    pub(super) granted_by: Author,
+    pub(super) question: Option<(ThreadId, QuestionId)>,
+    pub(super) expires_at: Option<DateTime<Utc>>,
 }
 
 impl World {
     /// Runs `f` on a copy of one thread and keeps what it did only if it succeeds. A thread
     /// that does not exist starts empty and is made by the commit (K1).
-    pub fn transact<T>(
+    pub(super) fn transact<T>(
         &mut self,
         thread_id: &ThreadId,
         now: DateTime<Utc>,
@@ -277,7 +277,7 @@ impl World {
     }
 
     /// Writes a remembered approval, or renews the live row for the same five things (G3).
-    pub fn put_grant(&mut self, now: DateTime<Utc>, put: GrantPut) -> Grant {
+    pub(super) fn put_grant(&mut self, now: DateTime<Utc>, put: GrantPut) -> Grant {
         let requester = put.requested_by.as_ref().map(Author::id);
         let same = self.grants.iter_mut().find(|row| {
             let grant = &row.grant;
@@ -341,39 +341,39 @@ impl ThreadRows {
         }
     }
 
-    pub fn run(&self, run_id: &RunId) -> Option<&RunRecord> {
+    pub(super) fn run(&self, run_id: &RunId) -> Option<&RunRecord> {
         self.runs
             .iter()
             .map(|row| &row.run)
             .find(|run| run.run_id == *run_id)
     }
 
-    pub fn run_row_mut(&mut self, run_id: &RunId) -> Option<&mut RunRow> {
+    pub(super) fn run_row_mut(&mut self, run_id: &RunId) -> Option<&mut RunRow> {
         self.runs.iter_mut().find(|row| row.run.run_id == *run_id)
     }
 
-    pub fn run_mut(&mut self, run_id: &RunId) -> Option<&mut RunRecord> {
+    pub(super) fn run_mut(&mut self, run_id: &RunId) -> Option<&mut RunRecord> {
         self.runs
             .iter_mut()
             .map(|row| &mut row.run)
             .find(|run| run.run_id == *run_id)
     }
 
-    pub fn question(&self, question_id: &QuestionId) -> Option<&QuestionRecord> {
+    pub(super) fn question(&self, question_id: &QuestionId) -> Option<&QuestionRecord> {
         self.questions
             .iter()
             .map(|row| &row.question)
             .find(|question| question.question_id == *question_id)
     }
 
-    pub fn question_mut(&mut self, question_id: &QuestionId) -> Option<&mut QuestionRecord> {
+    pub(super) fn question_mut(&mut self, question_id: &QuestionId) -> Option<&mut QuestionRecord> {
         self.questions
             .iter_mut()
             .map(|row| &mut row.question)
             .find(|question| question.question_id == *question_id)
     }
 
-    pub fn call_mut(
+    pub(super) fn call_mut(
         &mut self,
         call_id: &stonetread_core::ToolCallId,
     ) -> Option<&mut ToolCallRecord> {
@@ -383,7 +383,7 @@ impl ThreadRows {
     }
 
     /// Archived or deleted: no run starts (K5).
-    pub fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.thread.archived_at.is_some() || self.thread.deleted_at.is_some()
     }
 
@@ -395,33 +395,33 @@ impl ThreadRows {
     }
 
     /// The agent has a pending blocking question in the thread (O3).
-    pub fn agent_waits(&self, agent: &AgentKey) -> bool {
+    pub(super) fn agent_waits(&self, agent: &AgentKey) -> bool {
         self.pending()
             .any(|question| question.blocking && question.agent == *agent)
     }
 
     /// The run asked a blocking question that is still pending: it has not ended (O4).
-    pub fn run_waits(&self, run_id: &RunId) -> bool {
+    pub(super) fn run_waits(&self, run_id: &RunId) -> bool {
         self.pending()
             .any(|question| question.blocking && question.run_id == *run_id)
     }
 
     /// Pending blocking approvals, inputs and retries: the thread's open interrupts.
-    pub fn open_interrupts(&self) -> Vec<Interrupt> {
+    pub(super) fn open_interrupts(&self) -> Vec<Interrupt> {
         self.pending()
             .filter(|question| question.is_interrupt())
             .map(QuestionRecord::to_pending)
             .collect()
     }
 
-    pub fn interrupt_count(&self) -> usize {
+    pub(super) fn interrupt_count(&self) -> usize {
         self.pending()
             .filter(|question| question.is_interrupt())
             .count()
     }
 
     /// Why a run cannot start now, or `None` if it can (O2, O3, O4, K5).
-    pub fn why_not_startable(&self, run: &RunRecord) -> Option<NotStartable> {
+    pub(super) fn why_not_startable(&self, run: &RunRecord) -> Option<NotStartable> {
         if run.status != RunStatus::Queued {
             return Some(NotStartable::NotQueued);
         }
@@ -444,7 +444,7 @@ impl ThreadRows {
     }
 
     /// The queued run of this agent and requester (`uq_runs_one_queued`).
-    pub fn queued_run_of(
+    pub(super) fn queued_run_of(
         &self,
         agent: &AgentKey,
         requester: Option<&Author>,
@@ -457,7 +457,7 @@ impl ThreadRows {
     }
 
     /// The pending client tool questions.
-    pub fn pending_client_tools_mut(&mut self) -> impl Iterator<Item = &mut QuestionRecord> {
+    pub(super) fn pending_client_tools_mut(&mut self) -> impl Iterator<Item = &mut QuestionRecord> {
         self.questions
             .iter_mut()
             .map(|row| &mut row.question)
@@ -470,8 +470,8 @@ impl ThreadRows {
 
 /// One method's work on one thread.
 pub(super) struct Tx<'w> {
-    pub now: DateTime<Utc>,
-    pub rows: ThreadRows,
+    pub(super) now: DateTime<Utc>,
+    pub(super) rows: ThreadRows,
     log: &'w ThreadLog,
     grants: &'w [GrantRow],
     counters: &'w mut Counters,
@@ -514,13 +514,13 @@ impl Tx<'_> {
     }
 
     /// A new model call row (M2, B1).
-    pub fn add_model_call(&mut self, record: ModelCallRecord) {
+    pub(super) fn add_model_call(&mut self, record: ModelCallRecord) {
         self.new_model_calls.push(record);
     }
 
     /// M3: finishes row `finish.id` if it is a row of `run_id`; another run's row, or none, is
     /// left alone.
-    pub fn finish_model_call(&mut self, run_id: &RunId, finish: ModelCallFinish) {
+    pub(super) fn finish_model_call(&mut self, run_id: &RunId, finish: ModelCallFinish) {
         let now = self.now;
         if let Some(call) = self
             .new_model_calls
@@ -538,21 +538,21 @@ impl Tx<'_> {
         }
     }
 
-    pub fn thread_id(&self) -> ThreadId {
+    pub(super) fn thread_id(&self) -> ThreadId {
         self.rows.thread.thread_id.clone()
     }
 
-    pub fn next_order(&mut self) -> u64 {
+    pub(super) fn next_order(&mut self) -> u64 {
         self.counters.next_order()
     }
 
-    pub fn next_model_call(&mut self) -> u64 {
+    pub(super) fn next_model_call(&mut self) -> u64 {
         self.counters.next_model_call()
     }
 
     /// The sequence number of the message with this key, stored before or in this
     /// transaction.
-    pub fn seq_of(&self, key: &MessageKey) -> Option<u64> {
+    pub(super) fn seq_of(&self, key: &MessageKey) -> Option<u64> {
         self.new_keys
             .get(key)
             .or_else(|| self.log.message_keys.get(key))
@@ -562,7 +562,7 @@ impl Tx<'_> {
     /// Stores a message with the next sequence number, unless its key is already in the
     /// thread (K3, K4). The tool calls an assistant message made are rows of their own and are
     /// filled back in when it is read.
-    pub fn store_message(
+    pub(super) fn store_message(
         &mut self,
         mut message: Message,
         run_id: Option<&RunId>,
@@ -586,7 +586,7 @@ impl Tx<'_> {
 
     /// Replaces an activity message's content (the one rewrite storage.md allows, when a run
     /// finishes). An id that names no activity message changes nothing.
-    pub fn update_activity(&mut self, message_id: &MessageId, content: JsonObject) {
+    pub(super) fn update_activity(&mut self, message_id: &MessageId, content: JsonObject) {
         let Some(seq) = self.seq_of(&(String::new(), message_id.clone())) else {
             return;
         };
@@ -608,7 +608,7 @@ impl Tx<'_> {
     }
 
     /// Appends events with the next sequence numbers (K3).
-    pub fn append_events(
+    pub(super) fn append_events(
         &mut self,
         run_id: Option<&RunId>,
         drafts: Vec<EventDraft>,
@@ -626,7 +626,7 @@ impl Tx<'_> {
     /// appends the events it returns inside the run in progress or, when there is none, as a
     /// wrapping run with no run id (storage.md "run 밖의 소식"; R6, A10, X3). Nothing to tell:
     /// the plan is not called.
-    pub fn tell(&mut self, plan: EventPlan<'_>, news: Vec<ThreadNews>) {
+    pub(super) fn tell(&mut self, plan: EventPlan<'_>, news: Vec<ThreadNews>) {
         if news.is_empty() {
             return;
         }
@@ -641,25 +641,25 @@ impl Tx<'_> {
         self.append_events(moment.running_run.as_ref(), drafts);
     }
 
-    pub fn add_run(&mut self, run: RunRecord) {
+    pub(super) fn add_run(&mut self, run: RunRecord) {
         let order = self.next_order();
         self.rows.runs.push(RunRow { order, run });
     }
 
-    pub fn add_question(&mut self, question: QuestionRecord) {
+    pub(super) fn add_question(&mut self, question: QuestionRecord) {
         let order = self.next_order();
         self.rows.questions.push(QuestionRow { order, question });
     }
 
     /// The remembered approval exists, is not revoked and has not expired (S3).
-    pub fn grant_is_live(&self, grant_id: GrantId) -> bool {
+    pub(super) fn grant_is_live(&self, grant_id: GrantId) -> bool {
         self.grants
             .iter()
             .any(|row| row.grant.id == grant_id && row.is_live(self.now))
     }
 
     /// Writes a remembered approval when the transaction commits (A5).
-    pub fn put_grant(&mut self, put: GrantPut) {
+    pub(super) fn put_grant(&mut self, put: GrantPut) {
         self.grant_puts.push(put);
     }
 }

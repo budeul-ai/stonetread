@@ -59,15 +59,14 @@ async fn request_in(tx: &mut Tx, request: NewRun, plan: EventPlan<'_>) -> Res<Ru
         }
         (RequestOutcome::Absorbed, queued.run.run_id)
     } else {
-        let run = RunRecord {
-            run_id: request.run_id,
-            agent: request.agent,
-            status: RunStatus::Queued,
-            requested_by: request.requested_by,
-            request: request.request,
-            finished_at: None,
-            ..placeholder(tx)
-        };
+        let run = crate::rules::queued_run(
+            tx.thread.key.clone(),
+            request.run_id,
+            request.agent,
+            request.requested_by,
+            request.request,
+            tx.now,
+        );
         let links = RunLinks {
             starts_after: starts_after.as_ref().map(|row| row.id),
             ..RunLinks::default()
@@ -82,7 +81,7 @@ async fn request_in(tx: &mut Tx, request: NewRun, plan: EventPlan<'_>) -> Res<Ru
             .await?;
     }
     let Some(run) = tx.run(&run_id).await? else {
-        return Err(Error::store("the requested run went missing").into());
+        return Err(crate::rules::requested_run_missing().into());
     };
     let last_message_seq = tx.thread.last_message_seq;
     Ok(RunRequested {
@@ -146,37 +145,4 @@ async fn waited_for(tx: &mut Tx, named: &RunId) -> Res<RunRow> {
         }
     }
     Ok(run)
-}
-
-/// The fields of a new queued run that no request sets.
-pub(super) fn placeholder(tx: &Tx) -> RunRecord {
-    RunRecord {
-        thread_id: tx.thread.key.clone(),
-        run_id: RunId::generate(),
-        agent: "".into(),
-        status: RunStatus::Queued,
-        requested_by: None,
-        continues: None,
-        starts_after: None,
-        merged_into: None,
-        model: None,
-        request: StoredRunRequest::default(),
-        agent_snapshot: None,
-        input_through_seq: 0,
-        summary: None,
-        first_event_seq: None,
-        last_event_seq: None,
-        totals: None,
-        error: None,
-        lease_owner: None,
-        attempt: 0,
-        failed_attempts: 0,
-        lease_handed_over: false,
-        lease_until: None,
-        write_seq: 0,
-        cancel_requested_at: None,
-        created_at: tx.now,
-        started_at: None,
-        finished_at: None,
-    }
 }

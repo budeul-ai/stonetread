@@ -243,12 +243,13 @@ pub async fn limits_values_at_each_limit_are_stored(h: &Harness) {
         MAX_DURATION, MAX_ERROR_TEXT_LEN, MAX_EVENT_TYPE_LEN, MAX_LEASE_OWNER_LEN,
         MAX_MODEL_NAME_LEN, MAX_OBSERVER_NAME_LEN, MAX_PROVIDER_NAME_LEN, MAX_TOOL_NAME_LEN,
     };
-    // A lease owner of 128 characters, for a lease of 1,000 years.
+    // A lease owner of 128 printable ASCII characters (a `worker_name`), for a lease of 1,000
+    // years.
     h.store
         .request_run(new_run("t-1", "r-1", AGENT, Some(KIM)), &quiet)
         .await
         .unwrap();
-    let owner = "소".repeat(MAX_LEASE_OWNER_LEN);
+    let owner = "w".repeat(MAX_LEASE_OWNER_LEN - 1) + "~";
     let start = stonetread_core::RunStartWrite {
         lease_owner: owner.clone(),
         lease_duration: MAX_DURATION,
@@ -498,4 +499,57 @@ pub async fn limits_a_model_call_to_a_name_no_tool_has_is_stored(h: &Harness) {
     assert_eq!(call.name, "files.read");
     let read = messages(h, "t-1").await;
     assert_eq!(read[0].tool_calls[0].name, "files.read");
+}
+
+/// A lease owner (a process's `worker_name`) is 1 to 128 bytes of printable ASCII without
+/// spaces: an empty one, one with a space, a non-ASCII one and one of 129 bytes are
+/// `INVALID_ARGUMENT` before any row is touched, when a run starts, is taken over or has its
+/// lease renewed.
+pub async fn limits_a_lease_owner_is_printable_ascii_without_spaces(h: &Harness) {
+    use stonetread_core::limits::MAX_LEASE_OWNER_LEN;
+    let refused_owners = [
+        String::new(),
+        "pod 1".to_owned(),
+        "포드-1".to_owned(),
+        "w".repeat(MAX_LEASE_OWNER_LEN + 1),
+    ];
+    h.store
+        .request_run(new_run("t-1", "r-1", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    for owner in &refused_owners {
+        let start = stonetread_core::RunStartWrite {
+            lease_owner: owner.clone(),
+            ..super::build::start_by(super::build::POD_1)
+        };
+        let refused = h
+            .store
+            .start_run(&run_ref("t-1", "r-1"), start)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::InvalidArgument, "{owner:?}");
+    }
+    let queued = super::build::run(h, "t-1", "r-1").await;
+    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!((queued.attempt, queued.lease_owner), (0, None));
+    super::build::none(&events(h, "t-1").await);
+
+    let writer = running(h, "t-2", "r-1", AGENT, Some(KIM)).await;
+    let before = super::build::run(h, "t-2", "r-1").await;
+    h.advance(LEASE + Duration::from_secs(1));
+    for owner in &refused_owners {
+        let refused = h
+            .store
+            .take_over(&writer.run, owner, LEASE)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::InvalidArgument, "{owner:?}");
+        let refused = h
+            .store
+            .renew_leases(owner, &[(writer.run.clone(), writer.fence.attempt)], LEASE)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::InvalidArgument, "{owner:?}");
+    }
+    assert_eq!(super::build::run(h, "t-2", "r-1").await, before);
 }

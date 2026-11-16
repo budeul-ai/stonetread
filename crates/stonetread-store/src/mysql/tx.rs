@@ -58,13 +58,13 @@ pub(super) fn marks(n: usize) -> String {
 
 /// The thread row as a transaction holds it.
 pub(super) struct ThreadRow {
-    pub id: u64,
-    pub key: ThreadId,
-    pub last_message_seq: u64,
-    pub last_event_seq: u64,
-    pub running_run_id: Option<u64>,
-    pub archived: bool,
-    pub deleted: bool,
+    pub(super) id: u64,
+    pub(super) key: ThreadId,
+    pub(super) last_message_seq: u64,
+    pub(super) last_event_seq: u64,
+    pub(super) running_run_id: Option<u64>,
+    pub(super) archived: bool,
+    pub(super) deleted: bool,
 }
 
 /// One method's transaction on one thread.
@@ -74,10 +74,10 @@ pub(super) struct ThreadRow {
 /// its locks stay held until then, and every other writer of the thread waits (in 2b this made
 /// twenty tests time out, and `DROP DATABASE` wait on their metadata locks).
 pub(super) struct Tx {
-    pub conn: Transaction<'static, MySql>,
+    pub(super) conn: Transaction<'static, MySql>,
     /// The store's clock, read once when the transaction began.
-    pub now: DateTime<Utc>,
-    pub thread: ThreadRow,
+    pub(super) now: DateTime<Utc>,
+    pub(super) thread: ThreadRow,
 }
 
 fn thread_row(row: &MySqlRow) -> Res<ThreadRow> {
@@ -114,13 +114,13 @@ pub(super) async fn clock(
 impl Tx {
     /// Begins a transaction that holds the thread's row, or `None` when the thread does not
     /// exist.
-    pub async fn thread(store: &MysqlStore, thread_id: &ThreadId) -> Res<Option<Self>> {
+    pub(super) async fn thread(store: &MysqlStore, thread_id: &ThreadId) -> Res<Option<Self>> {
         let conn = store.pool.begin().await?;
         Self::thread_in(store, conn, thread_id).await
     }
 
     /// As [`thread`](Self::thread), in a transaction that has taken no lock yet.
-    pub async fn thread_in(
+    pub(super) async fn thread_in(
         store: &MysqlStore,
         mut conn: Transaction<'static, MySql>,
         thread_id: &ThreadId,
@@ -144,7 +144,7 @@ impl Tx {
 
     /// As [`thread`](Self::thread), making the thread when it does not exist (K1). The new row
     /// is part of the transaction: if the method fails, there is no thread.
-    pub async fn thread_or_new(store: &MysqlStore, thread_id: &ThreadId) -> Res<Self> {
+    pub(super) async fn thread_or_new(store: &MysqlStore, thread_id: &ThreadId) -> Res<Self> {
         let mut conn = store.pool.begin().await?;
         let mut found = sqlx::query(LOCK_THREAD)
             .bind(thread_id.as_str())
@@ -181,7 +181,7 @@ impl Tx {
     }
 
     /// Rolls the transaction back: it wrote nothing that should stay, but holds locks.
-    pub async fn abandon(self) -> Res<()> {
+    pub(super) async fn abandon(self) -> Res<()> {
         self.conn.rollback().await?;
         Ok(())
     }
@@ -189,7 +189,7 @@ impl Tx {
     /// Ends the transaction: committed when `result` is a success, rolled back otherwise. A
     /// transaction is never left to its drop, which would keep its locks until the pool's
     /// clean-up runs.
-    pub async fn finish<T>(self, result: Res<T>) -> Res<T> {
+    pub(super) async fn finish<T>(self, result: Res<T>) -> Res<T> {
         match result {
             Ok(value) => {
                 self.conn.commit().await?;
@@ -203,7 +203,7 @@ impl Tx {
     }
 
     /// K5: an archived thread takes no request and no input; a deleted one neither.
-    pub fn refuse_closed(&self) -> Res<()> {
+    pub(super) fn refuse_closed(&self) -> Res<()> {
         if self.thread.deleted {
             return Err(Error::new(
                 stonetread_core::ErrorCode::ThreadDeleted,
@@ -227,7 +227,7 @@ impl Tx {
     // ---- runs ----
 
     /// A run of this thread by its key, its row held.
-    pub async fn run(&mut self, run_id: &RunId) -> Res<Option<RunRow>> {
+    pub(super) async fn run(&mut self, run_id: &RunId) -> Res<Option<RunRow>> {
         let sql = format!(
             "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
              WHERE r.thread_id = ? AND r.run_key = ?"
@@ -241,7 +241,7 @@ impl Tx {
     }
 
     /// A run of this thread by its row id.
-    pub async fn run_by_id(&mut self, id: u64) -> Res<Option<RunRow>> {
+    pub(super) async fn run_by_id(&mut self, id: u64) -> Res<Option<RunRow>> {
         let sql = format!(
             "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
              WHERE r.id = ?"
@@ -254,7 +254,7 @@ impl Tx {
     }
 
     /// The runs of this thread that match `condition` (on `r`), in the order they were made.
-    pub async fn runs_where(&mut self, condition: &str, binds: &[&str]) -> Res<Vec<RunRow>> {
+    pub(super) async fn runs_where(&mut self, condition: &str, binds: &[&str]) -> Res<Vec<RunRow>> {
         let sql = format!(
             "SELECT {RUN_COLUMNS} FROM st_runs r FORCE INDEX (ix_runs_thread) JOIN st_threads t ON t.id = r.thread_id \
              WHERE r.thread_id = ? AND ({condition}) ORDER BY r.id"
@@ -268,7 +268,7 @@ impl Tx {
     }
 
     /// The queued run of this agent and requester (`uq_runs_one_queued`).
-    pub async fn queued_run_of(
+    pub(super) async fn queued_run_of(
         &mut self,
         agent: &AgentKey,
         requested_by: &str,
@@ -282,7 +282,7 @@ impl Tx {
         Ok(found.pop())
     }
 
-    pub async fn insert_run(&mut self, run: &RunRecord, ids: RunLinks) -> Res<u64> {
+    pub(super) async fn insert_run(&mut self, run: &RunRecord, ids: RunLinks) -> Res<u64> {
         let done = sqlx::query(
             "INSERT INTO st_runs (thread_id, run_key, agent_key, continues_run_id, \
              starts_after_run_id, status, merged_into_run_id, requested_by, request, created_at, \
@@ -309,7 +309,7 @@ impl Tx {
     /// Stores messages with the next sequence numbers, skipping those whose key is already in
     /// the thread (K3, K4). An assistant message's tool calls are rows of their own; they are
     /// filled back in when it is read. Gives what was stored, in order.
-    pub async fn store_messages(
+    pub(super) async fn store_messages(
         &mut self,
         messages: Vec<Message>,
         run: Option<&RunRow>,
@@ -324,7 +324,7 @@ impl Tx {
     }
 
     /// One message, unless its key is already in the thread.
-    pub async fn store_message(
+    pub(super) async fn store_message(
         &mut self,
         mut message: Message,
         run: Option<&RunRow>,
@@ -372,7 +372,7 @@ impl Tx {
     }
 
     /// The sequence number of the message with this message's key (`uq_messages_key`).
-    pub async fn message_seq(&mut self, message: &Message) -> Res<Option<u64>> {
+    pub(super) async fn message_seq(&mut self, message: &Message) -> Res<Option<u64>> {
         let for_agent = message
             .for_agent
             .as_ref()
@@ -390,7 +390,7 @@ impl Tx {
 
     /// Appends events with the next sequence numbers (K3); the first event after a prune sets
     /// `oldest_event_at` again.
-    pub async fn append_events(
+    pub(super) async fn append_events(
         &mut self,
         run_id: Option<u64>,
         drafts: Vec<EventDraft>,
@@ -439,7 +439,7 @@ impl Tx {
     }
 
     /// The key of the run in progress.
-    pub async fn running_run_key(&mut self) -> Res<Option<RunId>> {
+    pub(super) async fn running_run_key(&mut self) -> Res<Option<RunId>> {
         match self.thread.running_run_id {
             Some(id) => Ok(self.run_by_id(id).await?.map(|row| row.run.run_id)),
             None => Ok(None),
@@ -449,7 +449,7 @@ impl Tx {
     /// Hands what this transaction did to the caller's plan, under the thread's lock, and
     /// appends its events inside the run in progress or as a wrapping run with no run id
     /// (storage.md "run 밖의 소식"; R6, A10, X3). Nothing to tell: the plan is not called.
-    pub async fn tell(&mut self, plan: EventPlan<'_>, news: Vec<ThreadNews>) -> Res<()> {
+    pub(super) async fn tell(&mut self, plan: EventPlan<'_>, news: Vec<ThreadNews>) -> Res<()> {
         if news.is_empty() {
             return Ok(());
         }
@@ -470,7 +470,7 @@ impl Tx {
 
     /// The questions of this thread that match `condition` (on `q`), held, in the order they
     /// were made.
-    pub async fn questions_where(
+    pub(super) async fn questions_where(
         &mut self,
         condition: &str,
         binds: &[&str],
@@ -490,7 +490,10 @@ impl Tx {
             .collect()
     }
 
-    pub async fn question(&mut self, question_id: &str) -> Res<Option<(u64, QuestionRecord)>> {
+    pub(super) async fn question(
+        &mut self,
+        question_id: &str,
+    ) -> Res<Option<(u64, QuestionRecord)>> {
         Ok(self
             .questions_where("q.question_key = ?", &[question_id])
             .await?
@@ -498,7 +501,7 @@ impl Tx {
     }
 
     /// Pending blocking approvals, inputs and retries: the thread's open interrupts.
-    pub async fn open_interrupts(&mut self) -> Res<Vec<Interrupt>> {
+    pub(super) async fn open_interrupts(&mut self) -> Res<Vec<Interrupt>> {
         Ok(self
             .questions_where(
                 "q.status = 'pending' AND q.blocking = 1 AND q.kind IN ('approval', 'input', 'retry')",
@@ -510,7 +513,7 @@ impl Tx {
             .collect())
     }
 
-    pub async fn interrupt_count(&mut self) -> Res<u64> {
+    pub(super) async fn interrupt_count(&mut self) -> Res<u64> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM st_questions WHERE thread_id = ? AND status = 'pending' \
              AND blocking = 1 AND kind IN ('approval', 'input', 'retry')",
@@ -522,7 +525,7 @@ impl Tx {
     }
 
     /// The agent has a pending blocking question in the thread (O3).
-    pub async fn agent_waits(&mut self, agent: &AgentKey) -> Res<bool> {
+    pub(super) async fn agent_waits(&mut self, agent: &AgentKey) -> Res<bool> {
         let waits: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM st_questions WHERE thread_id = ? AND status = 'pending' \
              AND blocking = 1 AND agent_key = ?)",
@@ -536,7 +539,7 @@ impl Tx {
 
     /// F5: the transaction that closes the thread's last pending interrupt starts the clock of
     /// its pending client tool questions again.
-    pub async fn restart_client_tool_clock(
+    pub(super) async fn restart_client_tool_clock(
         &mut self,
         interrupts_before: u64,
         timeout: Duration,
@@ -559,7 +562,7 @@ impl Tx {
 
     /// C1, C2: picks the run that carries the asking run's stopped step on, and moves to it the
     /// runs that were to start after the asking run. `None` only if the asking run is gone.
-    pub async fn pick_carrier(&mut self, asking_id: u64) -> Res<Option<RunId>> {
+    pub(super) async fn pick_carrier(&mut self, asking_id: u64) -> Res<Option<RunId>> {
         let Some(asking) = self.run_by_id(asking_id).await? else {
             return Ok(None);
         };
@@ -632,7 +635,7 @@ impl Tx {
     /// still runs; else the agent's running run of the asking run's requester; else its queued
     /// run for that requester; else a new queued run that carries the asking run on.
     /// `finishing`: a run whose finish is being written reads nothing more.
-    pub async fn pick_reader(
+    pub(super) async fn pick_reader(
         &mut self,
         asking_id: u64,
         finishing: Option<u64>,
@@ -667,7 +670,7 @@ impl Tx {
     /// other keeps its status; its pending questions are cancelled, and so are its calls and the
     /// calls of the blocking questions it closes that wait for a person or the client, or were
     /// approved.
-    pub async fn cancel_run(
+    pub(super) async fn cancel_run(
         &mut self,
         run: &RunRow,
         outcome: &mut CancelOutcome,
@@ -758,7 +761,10 @@ impl Tx {
 
     /// F1: the calls a stopped finish's dropped questions named, those that wait (`pending`
     /// or `unknown`), become `cancelled`.
-    pub async fn cancel_waiting_calls(&mut self, calls: &[stonetread_core::ToolCallId]) -> Res<()> {
+    pub(super) async fn cancel_waiting_calls(
+        &mut self,
+        calls: &[stonetread_core::ToolCallId],
+    ) -> Res<()> {
         for call in calls {
             sqlx::query(
                 "UPDATE st_tool_calls SET status = 'cancelled', finished_at = ? \
@@ -774,7 +780,11 @@ impl Tx {
     }
 
     /// S5, S6, S7 for one update, written by the run `writer`. Whether the call was changed.
-    pub async fn update_call(&mut self, writer: &RunRow, update: ToolCallUpdate) -> Res<bool> {
+    pub(super) async fn update_call(
+        &mut self,
+        writer: &RunRow,
+        update: ToolCallUpdate,
+    ) -> Res<bool> {
         let current: Option<(String, Option<u64>)> = sqlx::query_as(
             "SELECT status, result_seq FROM st_tool_calls WHERE thread_id = ? AND tool_call_key = ?",
         )
@@ -833,9 +843,9 @@ impl Tx {
 /// The BIGINT ids a new run row points at.
 #[derive(Default, Clone, Copy)]
 pub(super) struct RunLinks {
-    pub continues: Option<u64>,
-    pub starts_after: Option<u64>,
-    pub merged_into: Option<u64>,
+    pub(super) continues: Option<u64>,
+    pub(super) starts_after: Option<u64>,
+    pub(super) merged_into: Option<u64>,
 }
 
 impl From<sqlx::Error> for Failure {

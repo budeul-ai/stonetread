@@ -4,91 +4,20 @@
 use std::time::Duration;
 
 use stonetread_core::{
-    AgentKey, Author, CancelOutcome, Error, Fence, Fenced, Message, QuestionStatus, Result, RunId,
-    RunRecord, RunRef, RunStatus, StoredRunRequest, ThreadNews, ToolCallStatus, ToolCallUpdate,
+    CancelOutcome, Error, QuestionStatus, Result, RunId, RunRecord, RunRef, RunStatus,
+    StoredRunRequest, ThreadNews, ToolCallStatus, ToolCallUpdate,
 };
 
 use super::state::{Tx, later, message_key};
 use super::sweeps::has_owed_step;
-
-/// Why a fenced write did not happen (storage.md "쓰기 확인"; W1 to W4, W7), or `None` when it
-/// matches. `finishing`: the write is `finish_run`, whose reply may be lost after the run is no
-/// longer running (W2).
-pub(super) fn judge<T>(
-    run: Option<&RunRecord>,
-    fence: Fence,
-    finishing: bool,
-) -> Option<Fenced<T>> {
-    let Some(run) = run else {
-        return Some(Fenced::Lost);
-    };
-    if run.attempt != fence.attempt {
-        return Some(Fenced::Lost);
-    }
-    let written_before = fence.write_seq.checked_add(1) == Some(run.write_seq);
-    if run.status != RunStatus::Running {
-        let finished_by_this = finishing && run.status.is_finished() && written_before;
-        return Some(if finished_by_this {
-            Fenced::AlreadyApplied
-        } else {
-            Fenced::Lost
-        });
-    }
-    if run.write_seq == fence.write_seq {
-        None
-    } else if written_before {
-        Some(Fenced::AlreadyApplied)
-    } else {
-        Some(Fenced::OutOfStep)
-    }
-}
-
-/// A queued run that nobody has started.
-pub(super) fn queued_run(
-    tx: &Tx<'_>,
-    run_id: RunId,
-    agent: AgentKey,
-    requested_by: Option<Author>,
-    request: StoredRunRequest,
-) -> RunRecord {
-    RunRecord {
-        thread_id: tx.thread_id(),
-        run_id,
-        agent,
-        status: RunStatus::Queued,
-        requested_by,
-        continues: None,
-        starts_after: None,
-        merged_into: None,
-        model: None,
-        request,
-        agent_snapshot: None,
-        input_through_seq: 0,
-        summary: None,
-        first_event_seq: None,
-        last_event_seq: None,
-        totals: None,
-        error: None,
-        lease_owner: None,
-        attempt: 0,
-        failed_attempts: 0,
-        lease_handed_over: false,
-        lease_until: None,
-        write_seq: 0,
-        cancel_requested_at: None,
-        created_at: tx.now,
-        started_at: None,
-        finished_at: None,
-    }
-}
 
 /// A new queued run that carries the asking run on: its agent, requester and request, with
 /// `continues` (C1, C3).
 fn carrying_run(tx: &Tx<'_>, asking: &RunRecord) -> RunRecord {
     RunRecord {
         continues: Some(asking.run_id.clone()),
-        ..queued_run(
-            tx,
+        ..crate::rules::queued_run(
+            tx.thread_id(),
             RunId::generate(),
             asking.agent.clone(),
             asking.requested_by.clone(),
@@ -98,6 +27,7 @@ fn carrying_run(tx: &Tx<'_>, asking: &RunRecord) -> RunRecord {
                 client_tools: None,
                 ..asking.request.clone()
             },
+            tx.now,
         )
     }
 }
@@ -306,9 +236,4 @@ pub(super) fn update_call(tx: &mut Tx<'_>, writer: &RunId, update: ToolCallUpdat
         call.result_seq = Some(stored.seq);
     }
     Ok(true)
-}
-
-/// A tool message holding a client tool's result.
-pub(super) fn tool_message(call: &stonetread_core::ToolCallId, content: String) -> Message {
-    Message::tool(call.clone(), content)
 }

@@ -400,6 +400,7 @@ macro_rules! contract_tests {
                 limits_a_payload_at_the_limit_is_stored,
                 limits_a_client_tool_the_model_could_not_be_offered_is_refused,
                 limits_a_model_call_to_a_name_no_tool_has_is_stored,
+                limits_a_lease_owner_is_printable_ascii_without_spaces,
             ],
             ;
             concurrent: [
