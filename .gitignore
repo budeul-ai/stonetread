@@ -7,3 +7,11 @@
 .idea/
 .vscode/*
 !.vscode/extensions.json
+.venv/
+__pycache__/
+# Python: the extension module that `maturin develop` puts next to the package, and tool caches.
+*.so
+*.pyd
+.pytest_cache/
+.mypy_cache/
+node_modules/

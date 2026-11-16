@@ -1,0 +1,7 @@
+# A test that runs longer than 120 s is killed and counted as failed, so a store that never
+# answers "done" fails the suite instead of hanging it.
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+# Under load (the MySQL tests run beside the others) a test's runtime threads can take longer
+# than the default 100 ms to let go of their handles after the test has passed.
+leak-timeout = "2s"

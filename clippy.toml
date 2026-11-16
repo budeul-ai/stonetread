@@ -1,2 +1,5 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+
+# Product and protocol names that are not code and take no backticks in documentation.
+doc-valid-idents = ["StoneTread", "AG-UI", "MySQL", "OpenAI", "DashScope", ".."]

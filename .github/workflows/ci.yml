@@ -22,8 +22,84 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,cargo-deny,taplo
+      # A service container cannot be given server options, so the server is started here,
+      # with the options of compose.yaml.
+      - name: Start MySQL
+        run: |
+          docker run -d --name stonetread-mysql -p 127.0.0.1:3316:3306 \
+            -e MYSQL_ROOT_PASSWORD=stonetread-root \
+            docker.io/library/mysql:9.7.4 \
+            --character-set-server=utf8mb4 \
+            --collation-server=utf8mb4_0900_ai_ci \
+            --default-time-zone=+00:00 \
+            --sql-mode=STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY \
+            --max-connections=1000 \
+            --innodb-redo-log-capacity=1G
       - run: cargo fmt --all --check
       - run: taplo fmt --check
+      # The build script of stonetread-py (pyo3) needs a Python 3.11 or newer.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - run: cargo lint
+      - name: Wait for MySQL
+        run: |
+          for _ in $(seq 60); do
+            docker exec stonetread-mysql mysql -uroot -pstonetread-root -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          docker logs stonetread-mysql
+          exit 1
+      - run: scripts/schema-checks.sh
+        env:
+          MYSQL: docker exec -i stonetread-mysql mysql -uroot -pstonetread-root
       - run: cargo t
+        env:
+          STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
+          STONETREAD_REQUIRE_MYSQL: "1"
       - run: cargo deny check
+
+  # The Python bindings: built with maturin, tested on the oldest and the newest Python.
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
+    defaults:
+      run:
+        working-directory: crates/stonetread-py
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Start MySQL
+        run: |
+          docker run -d --name stonetread-mysql -p 127.0.0.1:3316:3306 \
+            -e MYSQL_ROOT_PASSWORD=stonetread-root \
+            docker.io/library/mysql:9.7.4 \
+            --character-set-server=utf8mb4 \
+            --collation-server=utf8mb4_0900_ai_ci \
+            --default-time-zone=+00:00 \
+            --sql-mode=STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY \
+            --max-connections=1000 \
+            --innodb-redo-log-capacity=1G
+      - run: uv sync --locked --no-install-project
+      - run: uv run --no-sync maturin develop
+      - name: Wait for MySQL
+        run: |
+          for _ in $(seq 60); do
+            docker exec stonetread-mysql mysql -uroot -pstonetread-root -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          docker logs stonetread-mysql
+          exit 1
+      - run: uv run --no-sync pytest
+        env:
+          STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
+          STONETREAD_REQUIRE_MYSQL: "1"
+      - run: uv run --no-sync mypy --strict python
+      - run: uv run --no-sync mypy tests
+      - run: uv run --no-sync python -m mypy.stubtest stonetread._native

@@ -8,7 +8,8 @@ name: stonetread
 
 services:
   mysql:
-    image: docker.io/library/mysql:9.7
+    # The schema was checked on this exact version (docs/design/storage.md).
+    image: docker.io/library/mysql:9.7.4
     container_name: stonetread-mysql
     environment:
       MYSQL_DATABASE: stonetread
@@ -22,6 +23,12 @@ services:
       - --default-time-zone=+00:00
       # Strict mode is the default; say so, because the schema relies on it.
       - --sql-mode=STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY
+      # The test suites open a pool per test and several suites may run at once; the default
+      # of 151 runs out ("Too many connections").
+      - --max-connections=1000
+      # The default redo log (100 MB) fills up under several test suites at once and every
+      # write then waits for the checkpointer.
+      - --innodb-redo-log-capacity=1G
     ports:
       - "127.0.0.1:${STONETREAD_MYSQL_PORT:-3316}:3306"
     volumes:
