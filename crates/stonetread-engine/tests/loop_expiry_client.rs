@@ -606,32 +606,6 @@ async fn a_queued_run_not_given_client_tools_takes_the_asking_runs() {
     }
 }
 
-/// What the engine logs, while the guard lives (a current-thread test: the engine's tasks run on
-/// this thread and log to it).
-fn capture() -> (
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    tracing::subscriber::DefaultGuard,
-) {
-    #[derive(Clone)]
-    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Sink(log.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || sink.clone())
-        .with_ansi(false)
-        .finish();
-    (log, tracing::subscriber::set_default(subscriber))
-}
-
 /// The asking run offered `open_page` and `close_page` and ended on its `open_page` call; the
 /// run that carries it on was given `close_page` with another description, and `copy_page`.
 /// It offers `close_page` only, as the asking run defined it, and says nothing of the rest.
@@ -721,7 +695,6 @@ async fn a_carriers_list_only_narrows_the_asking_runs_tools() {
 }
 
 #[tokio::test]
-#[ignore = "until the stores give `ThreadInput::client_tools` to the runs they pick or make (C1, C3)"]
 async fn a_carriers_list_only_narrows_the_asking_runs_tools_through_receive() {
     narrows(true).await;
 }
@@ -931,7 +904,6 @@ async fn an_absorbed_request_with_client_tools_replaces_the_queued_runs() {
 }
 
 #[tokio::test]
-#[ignore = "until the stores give `ThreadInput::client_tools` to the runs they pick or make (C1, C3)"]
 async fn an_answer_received_with_no_client_tools_carries_on_with_none() {
     let (money, moved) = transfer();
     let model = ScriptedProvider::new()

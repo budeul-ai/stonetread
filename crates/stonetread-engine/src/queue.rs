@@ -446,7 +446,12 @@ async fn ended(
             inner.queue.unreserve();
             inner.notify();
         }
-        Ok(RunEnd::Lost) => lost(inner, key),
+        Ok(RunEnd::Lost) => {
+            // A body that gives up for its own lease (`may_start_work`) says so here; a loss the
+            // writer or the lease found was logged when it fired (7A.100).
+            signals.tell_lost(&key.0, key.1, "the lease ran out on this process");
+            lost(inner, key);
+        }
         Err(error) if error.is_panic() => {
             // runtime.md "run을 돌리던 코드가 panic하면 그 run의 담당을 바로 내려놓는다".
             tracing::error!(run = %key.0.run_id, "a run's body panicked; its run is let go");
@@ -539,15 +544,11 @@ async fn after_finish(inner: &Arc<Inner>, key: &Key, finished: RunFinished) {
     let run = key.0.clone();
     inner.lease.drop_run(&run, key.1);
     inner.queue.unreserve();
-    let stopped = match finished.run.status {
-        // A stop that crossed engines (asked elsewhere after this engine's last look): applied
-        // once more, it closes the questions the finish just opened (7A.64, G7).
-        RunStatus::Interrupted => finished.run.cancel_requested_at.is_some(),
-        // A question a tool posted during the stop's grace is closed by it (7A.86, review L11);
-        // with nothing left open it writes nothing.
-        RunStatus::Cancelled => true,
-        _ => false,
-    };
+    // The status the store wrote, which is `Cancelled` also when a stop that crossed engines
+    // reached the finish's own transaction (core F1, 7B.G10). After a cancelled finish the stop
+    // is applied once more: a question a tool posted during the stop's grace is closed by it
+    // (7A.86, review L11); with nothing left open it writes nothing.
+    let stopped = finished.run.status == RunStatus::Cancelled;
     if stopped && let Err(error) = inner.questions.cancel(CancelTarget::Run(run.clone())).await {
         tracing::warn!(%error, run = %run.run_id, "a stop could not be applied again after the finish");
     }

@@ -1,6 +1,7 @@
 //! The boundary between the run lifecycle and what a run does: [`RunBody`] and what it is
 //! handed. Phase 4's agent loop implements it; the lifecycle's tests give a scripted stand-in.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -247,6 +248,9 @@ pub struct RunSignals {
     /// A write the store refused with a code other than `STORE_FAILED`: the lifecycle ends the
     /// run as failed with `INTERNAL` once the body has stopped.
     refused: Arc<Mutex<Option<Error>>>,
+    /// Whether the loss of this attempt has been logged (once, by whoever sees it first;
+    /// dogfooding D4, 7A.100).
+    lost_told: Arc<AtomicBool>,
 }
 
 /// This process's own reckoning of one run's lease (runtime.md "run을 맡은 쪽도 자기 기한을
@@ -274,6 +278,7 @@ impl RunSignals {
                 renewed_at: Mutex::new(renewed_at),
             }),
             refused: Arc::new(Mutex::new(None)),
+            lost_told: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -368,9 +373,25 @@ impl RunSignals {
         self.release.cancel();
     }
 
-    pub(crate) fn fire_lost(&self) {
+    /// The attempt is not this process's any more: its body and tools are told, and one WARN line
+    /// says why (the phase 3 brief's 2.5 rule 5; dogfooding D4, 7A.100).
+    pub(crate) fn fire_lost(&self, run: &RunRef, attempt: u32, why: &str) {
+        self.tell_lost(run, attempt, why);
         self.lost.cancel();
         self.tools.cancel();
+    }
+
+    /// The one WARN line of a lost attempt, unless it was logged already.
+    pub(crate) fn tell_lost(&self, run: &RunRef, attempt: u32, why: &str) {
+        if !self.lost_told.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                thread = %run.thread_id,
+                run = %run.run_id,
+                attempt,
+                why,
+                "run lease lost; stopping its body"
+            );
+        }
     }
 
     /// The shutdown deadline passed: the tools are told to stop.
@@ -427,7 +448,11 @@ mod tests {
         assert!(!signals.may_start_work(), "4 s left");
         signals.renewed(clock.now());
         assert!(signals.may_start_work());
-        signals.fire_lost();
+        let run = RunRef {
+            thread_id: "t".into(),
+            run_id: "r".into(),
+        };
+        signals.fire_lost(&run, 1, "a test");
         assert!(!signals.may_start_work());
     }
 }

@@ -271,8 +271,9 @@ impl EngineBuilder {
                 "the agent loop needs an agent or an agent resolver",
             ));
         }
-        policy.compaction.validate()?;
-        policy.run_summary.validate()?;
+        // The compaction, the run summary and the tool result limit of the engine-wide policy
+        // (an agent's own is checked by `Agent::build`; dogfooding S12, 7A.123).
+        policy.validate()?;
         speed.validate()?;
         let mut fixed = HashMap::new();
         for agent in agents {

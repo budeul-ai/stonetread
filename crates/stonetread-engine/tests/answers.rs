@@ -134,7 +134,6 @@ async fn an_answer_makes_a_carrying_run_when_none_is_queued() {
 /// `receive` gives the screen's client tools to the run it carries on, an empty list included;
 /// `answer()` gives none, and its run inherits at its start (D1b, 7A.93).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "until the stores give `ThreadInput::client_tools` to the runs they pick or make (C1, C3)"]
 async fn a_receive_gives_its_client_tools_to_the_run_it_carries_on() {
     for by_receive in [true, false] {
         let h = Harness::memory(1).await;

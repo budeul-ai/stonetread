@@ -464,14 +464,17 @@ async fn an_idempotent_toolset_call_unknown_in_the_run_is_sent_once_more() {
 async fn an_idempotent_toolset_retry_in_the_run_is_refused_when_the_gate_refuses_now() {
     let (h, t, model, docs) = unknown_in_run(true).await;
     let call = calls_named(&h, &t, "docs__search").await.remove(0);
-    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
     assert_eq!(docs.calls().len(), 1, "not sent again");
     let told = results(&model.requests()[1])
         .into_iter()
         .find(|(id, _)| id == call.tool_call_id.as_str())
         .unwrap()
         .1;
-    assert!(told.starts_with("Not allowed: no longer."), "{told}");
+    assert_eq!(
+        told,
+        "The result of this call is unknown: an earlier attempt was sent, but no result came back. It was not sent again because a rule refuses it now: no longer."
+    );
     assert_eq!(model.remaining(), 0);
 }
 
@@ -802,5 +805,179 @@ async fn e34_retries_rises_once_whichever_engine_finds_it() {
     assert_eq!(count.get(), 2, "one retry");
     let record = h.run(&run.run_ref()).await;
     assert_eq!((record.status, record.attempt), (RunStatus::Succeeded, 3));
+    assert_eq!(model.remaining(), 0);
+}
+
+// ---- dogfooding D7: a call that was sent is never told "not sent" ----
+
+const SENT_NOT_AGAIN: &str = "The result of this call is unknown: an earlier attempt was sent, but no result came back. It was not sent again because the account changed since then.";
+
+/// The toolset `n` on kim's account: `w` is idempotent and its gate opens; `a` asks approval.
+/// Both calls wait at `hold`.
+fn on_kims_account(hold: &support::Hold) -> TestToolset {
+    let n = TestToolset::new(
+        "n",
+        vec![
+            toolset_tool("w", &[]).idempotent(true),
+            toolset_tool("a", &[]),
+        ],
+    )
+    .account("kim@example.com")
+    .gate(|tool, _cx| {
+        if tool.name() == "a" {
+            Gate::approval("보낼까요?")
+        } else {
+            Gate::Open
+        }
+    });
+    n.hold("w", hold);
+    n.hold("a", hold);
+    n
+}
+
+/// The call `name` after the owner died while it was out and the toolset came back on another
+/// account: what it says and what the model read.
+async fn sent_then_switched(backend: Backend, name: &str) -> Option<()> {
+    let hold = support::Hold::new();
+    let n = on_kims_account(&hold);
+    let model = ScriptedProvider::new()
+        .then_call(name, json!({}))
+        .then_text("보내지 않았습니다");
+    let h = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(agent("a").toolset(n.clone()).build().unwrap()),
+    )
+    .await?;
+    let t = thread("t");
+    let mut run = h
+        .a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .message(stonetread_core::Message::user("해 줘").author(minsu()))
+                .requested_by(minsu()),
+        )
+        .await
+        .unwrap();
+    if name == "n__a" {
+        let asks = interrupts(&run.wait().await.unwrap());
+        run = h
+            .a()
+            .engine
+            .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+            .await
+            .unwrap();
+    }
+    hold.entered().await;
+    h.a().kill();
+    n.set_account(Some("minsu@example.com"));
+    hold.release();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = calls_named(&h, &t, name).await.remove(0);
+    assert_eq!(
+        (call.status, call.retries, call.error.as_deref()),
+        (ToolCallStatus::Unknown, 0, Some("TOOLSET_ACCOUNT_CHANGED")),
+        "{name}"
+    );
+    assert_eq!(n.calls().len(), 1, "{name}: not sent again");
+    let last = model.requests().pop().unwrap();
+    let told = results(&last)
+        .into_iter()
+        .find(|(id, _)| id == call.tool_call_id.as_str())
+        .unwrap()
+        .1;
+    assert_eq!(told, SENT_NOT_AGAIN, "{name}");
+    assert!(
+        h.questions(&t)
+            .await
+            .iter()
+            .all(|question| question.kind != QuestionKind::Retry),
+        "{name}: not asked about"
+    );
+    assert_eq!(model.remaining(), 0);
+    Some(())
+}
+
+crate::both!(a_sent_call_refused_at_its_retry_stays_unknown_and_says_so);
+/// Dogfooding D7 (7A.120): an idempotent toolset call a gate opened, and an approved one.
+async fn a_sent_call_refused_at_its_retry_stays_unknown_and_says_so(backend: Backend) {
+    if sent_then_switched(backend, "n__w").await.is_none() {
+        return;
+    }
+    sent_then_switched(backend, "n__a").await.unwrap();
+}
+
+/// Dogfooding D7 (7A.120): an approved server tool left `unknown` whose gate now refuses is not
+/// asked about; the model reads why it was not run again, and the run goes on.
+#[tokio::test]
+async fn the_re_checks_run_before_the_retry_question() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let hold = support::Hold::new();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let now = refuse.clone();
+    let (tool, count) = held("t", &hold);
+    let tool = tool.gate(move |_args, _cx| {
+        if now.load(Ordering::SeqCst) {
+            Gate::deny("no longer")
+        } else {
+            Gate::approval("t?")
+        }
+    });
+    let model = ScriptedProvider::new().script(
+        "a",
+        [Reply::call("t", json!({})), Reply::text("못 했습니다")],
+    );
+    let h = Harness::agents(
+        2,
+        Parts::new(&model).agent(agent_own("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asking = h
+        .a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .message(stonetread_core::Message::user("해 줘").author(minsu()))
+                .requested_by(minsu()),
+        )
+        .await
+        .unwrap();
+    let asks = interrupts(&asking.wait().await.unwrap());
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a().kill();
+    refuse.store(true, Ordering::SeqCst);
+    hold.release();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    assert_eq!(
+        carrier.wait().await.unwrap().outcome,
+        Outcome::Succeeded,
+        "the run goes on"
+    );
+    let call = call_t(&h, &t).await;
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(count.get(), 1, "not run again");
+    assert_eq!(
+        result_of(&model, 1, &call),
+        "The result of this call is unknown: an earlier attempt was started, but no result came back. It was not run again because a rule refuses it now: no longer."
+    );
+    assert!(
+        h.questions(&t)
+            .await
+            .iter()
+            .all(|question| question.kind != QuestionKind::Retry)
+    );
     assert_eq!(model.remaining(), 0);
 }

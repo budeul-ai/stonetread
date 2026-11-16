@@ -853,7 +853,8 @@ impl RunWriter {
     /// The attempt is not this process's any more (rule 5).
     fn lose(&mut self, key: &Key) {
         if let Some(slot) = self.slots.get(key) {
-            slot.signals.fire_lost();
+            slot.signals
+                .fire_lost(&key.0, key.1, "a write was fenced out");
         }
         self.lease.drop_run(&key.0, key.1);
         self.close(key);

@@ -10,11 +10,13 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::limits;
+use std::collections::HashMap;
+
 use stonetread_core::{
     Answer, AnswerKind, Author, CancelOutcome, CancelTarget, ClientToolResult, ClosedQuestions,
-    Error, ErrorCode, EventTranslator, ExpiredQuestion, InputOutcome, MayAnswerFn, Message,
-    QuestionId, QuestionKind, QuestionQuery, QuestionRecord, QuestionStatus, Result, Store,
-    ThreadId, ThreadInput, ThreadMoment, ToolSpec,
+    DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, EventTranslator, ExpiredQuestion, InputOutcome,
+    MayAnswerFn, Message, QuestionId, QuestionKind, QuestionQuery, QuestionRecord, QuestionStatus,
+    Result, RunId, RunRef, Store, ThreadId, ThreadInput, ThreadMoment, ToolSpec,
 };
 
 pub(crate) struct Questions {
@@ -116,14 +118,44 @@ impl Questions {
             }
         }
 
-        // A client's result is cut as a server tool's is (2.13, 7A.82).
-        let tool_results = tool_results
-            .into_iter()
-            .map(|mut result| {
-                result.content = limits::tool_result(result.content);
-                result
-            })
-            .collect();
+        // A client's result is cut as a server tool's is (2.13, 7A.82), at the limit of the agent
+        // whose run made the call: one read of that run (dogfooding S12, 7A.123).
+        let mut by_run: HashMap<RunId, usize> = HashMap::new();
+        let mut cut = Vec::with_capacity(tool_results.len());
+        for mut result in tool_results {
+            let id = QuestionId::for_call(&result.tool_call_id);
+            let made_by = questions
+                .iter()
+                .find(|question| question.question_id == id)
+                .map(|question| question.run_id.clone());
+            let limit = match made_by {
+                Some(run_id) => {
+                    if let Some(limit) = by_run.get(&run_id) {
+                        *limit
+                    } else {
+                        let run = RunRef {
+                            thread_id: thread_id.clone(),
+                            run_id: run_id.clone(),
+                        };
+                        let limit = self
+                            .store
+                            .run(&run)
+                            .await?
+                            .and_then(|record| record.agent_snapshot)
+                            .map_or(DEFAULT_TOOL_RESULT_LIMIT, |snapshot| {
+                                snapshot.context_policy.tool_result_limit
+                            });
+                        by_run.insert(run_id, limit);
+                        limit
+                    }
+                }
+                // A result for a call that does not wait: the store ignores it.
+                None => DEFAULT_TOOL_RESULT_LIMIT,
+            };
+            result.content = limits::tool_result(result.content, limit);
+            cut.push(result);
+        }
+        let tool_results = cut;
         // Every field set: `ThreadInput::new`'s 60 s clock is not the engine's (brief 2.2).
         let input = ThreadInput {
             thread_id,

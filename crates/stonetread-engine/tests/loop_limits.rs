@@ -485,32 +485,6 @@ async fn a_long_toolset_tool_description_is_cut_with_a_marker() {
     assert!(spec.description.starts_with("가가가"));
 }
 
-/// What the engine logs, while the guard lives (a current-thread test: the engine's tasks run on
-/// this thread and log to it).
-fn capture() -> (
-    Arc<std::sync::Mutex<Vec<u8>>>,
-    tracing::subscriber::DefaultGuard,
-) {
-    #[derive(Clone)]
-    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Sink(log.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || sink.clone())
-        .with_ansi(false)
-        .finish();
-    (log, tracing::subscriber::set_default(subscriber))
-}
-
 #[tokio::test]
 async fn a_left_out_tool_is_warned_once_per_listing_and_tool() {
     let (log, _guard) = capture();
@@ -542,4 +516,60 @@ async fn a_left_out_tool_is_warned_once_per_listing_and_tool() {
             .iter()
             .any(|line| line.contains("stringly") && line.contains("object schema"))
     );
+}
+
+// ---- dogfooding S12: the tool result limit is the agent's ----
+
+/// A 300 KiB result: cut at the default 128 KiB, and kept whole under an agent's 1 MiB (7A.123).
+#[tokio::test]
+async fn a_tool_result_is_cut_at_the_agents_limit() {
+    let big = "x".repeat(300 * 1024);
+    for (policy, kept_whole) in [
+        (None, false),
+        (Some(ContextPolicy::new().tool_result_limit(1 << 20)), true),
+    ] {
+        let model = ScriptedProvider::new()
+            .then_call("big", json!({}))
+            .then_text("받았습니다");
+        let mut built = agent("a").tool(support::tools::answering("big", &big));
+        if let Some(policy) = policy {
+            built = built.context_policy(policy);
+        }
+        let h = Harness::agents(1, Parts::new(&model).agent(built.build().unwrap())).await;
+        let t = thread("t");
+        h.a()
+            .engine
+            .run(ask(&t, "a"))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let stored = h
+            .messages(&t)
+            .await
+            .into_iter()
+            .find(|m| m.message.role == stonetread_core::Role::Tool)
+            .unwrap()
+            .message
+            .content;
+        let read = results(&model.requests()[1]).remove(0).1;
+        assert_eq!(read, stored, "the model reads what is stored");
+        if kept_whole {
+            assert_eq!(stored, big);
+        } else {
+            assert!(stored.len() <= 128 * 1024, "{}", stored.len());
+            assert!(big.starts_with(stored.rsplit_once('\n').unwrap().0));
+            assert!(stored.ends_with("bytes are kept.]"), "the marker");
+        }
+        assert_eq!(model.remaining(), 0);
+    }
+    // Outside 1 KiB to 1 MiB, the agent is refused when it is built.
+    for limit in [512, 2 << 20] {
+        let refused = agent("a")
+            .context_policy(ContextPolicy::new().tool_result_limit(limit))
+            .build()
+            .unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::InvalidArgument, "{limit}");
+    }
 }

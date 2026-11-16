@@ -46,6 +46,21 @@ pub(crate) const RESULT_UNKNOWN_NOT_RUN_AGAIN: &str = "The result of this call i
 pub(crate) const RESULT_UNKNOWN_NOBODY_ANSWERED: &str = "The result of this call is unknown: it was started, but no result came back. Nobody answered whether to run it again, so it was not run again.";
 
 /// The result is unknown after the one retry.
+/// A call that already started (or was sent) and that the re-check refuses to run again
+/// (dogfooding D7, 7A.120): it stays `unknown`, and the model reads why it was not run again.
+/// `sent` for a toolset's call, else "started".
+pub(crate) fn unknown_not_again(sent: bool, why: &str) -> String {
+    let (did, again) = if sent {
+        ("sent", "sent")
+    } else {
+        ("started", "run")
+    };
+    format!(
+        "The result of this call is unknown: an earlier attempt was {did}, but no result came \
+         back. It was not {again} again because {why}."
+    )
+}
+
 pub(crate) const RESULT_UNKNOWN_GRANT_GONE: &str = "The result of this call is unknown: it was started once, but no result came back. It was not started again because the remembered approval that allowed it no longer holds.";
 pub(crate) const RESULT_UNKNOWN_AFTER_RETRY: &str = "The result of this call is unknown: it was started twice and no result came back either time. It may or may not have taken effect.";
 

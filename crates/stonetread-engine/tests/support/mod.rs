@@ -442,6 +442,37 @@ where
     }
 }
 
+/// What the engine logs, while the guard lives, as text. In a current-thread test the engine's
+/// tasks run on the test's thread and log to it.
+pub fn capture() -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    #[derive(Clone)]
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Sink(log.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+/// The captured log as text.
+pub fn logged(log: &std::sync::Mutex<Vec<u8>>) -> String {
+    String::from_utf8(log.lock().unwrap().clone()).unwrap()
+}
+
 // ---- data ----
 
 pub fn thread(id: &str) -> ThreadId {

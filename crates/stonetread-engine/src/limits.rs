@@ -5,11 +5,9 @@
 use std::time::Duration;
 
 use stonetread_core::Error;
-use stonetread_core::limits::{MAX_DURATION, MAX_ERROR_TEXT_LEN};
-
-/// The longest tool result the engine keeps, in bytes, the marker included (7A.82): far below the
-/// store's 16 MiB, and already more than a model can use in one result.
-pub(crate) const MAX_TOOL_RESULT_BYTES: usize = 1024 * 1024;
+use stonetread_core::limits::{
+    MAX_DURATION, MAX_ERROR_TEXT_LEN, MAX_TOOL_RESULT_BYTES, MIN_TOOL_RESULT_BYTES,
+};
 
 /// What ends an error text that was cut.
 const ELLIPSIS: &str = "…";
@@ -56,10 +54,13 @@ pub(crate) fn error(error: Error) -> Error {
     Error::new(error.code(), error_text(error.message()))
 }
 
-/// A tool result cut so that it and the marker fit in [`MAX_TOOL_RESULT_BYTES`] (7A.82). The
-/// marker tells the model that more existed.
-pub(crate) fn tool_result(text: String) -> String {
-    if text.len() <= MAX_TOOL_RESULT_BYTES {
+/// A tool result cut so that it and the marker fit in `limit` bytes: the agent's
+/// `ContextPolicy::tool_result_limit` from the run's snapshot (dogfooding S12, 7A.123), held
+/// between core's 1 KiB and 1 MiB whatever a stored snapshot says (7A.82). The marker tells the
+/// model that more existed; the full result is kept nowhere.
+pub(crate) fn tool_result(text: String, limit: usize) -> String {
+    let limit = limit.clamp(MIN_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_BYTES);
+    if text.len() <= limit {
         return text;
     }
     let total = text.len();
@@ -67,7 +68,7 @@ pub(crate) fn tool_result(text: String) -> String {
     let marker = |kept: usize| {
         format!("\n[Cut: the result was {total} bytes; only the first {kept} bytes are kept.]")
     };
-    let room = MAX_TOOL_RESULT_BYTES - marker(MAX_TOOL_RESULT_BYTES).len();
+    let room = limit - marker(limit).len();
     let kept = prefix(&text, room);
     let mut cut = kept.to_owned();
     cut.push_str(&marker(kept.len()));
@@ -115,7 +116,7 @@ mod tests {
     #[test]
     fn a_tool_result_is_cut_with_its_marker_inside_the_limit() {
         let text = "나".repeat(1_000_000);
-        let cut = tool_result(text.clone());
+        let cut = tool_result(text.clone(), MAX_TOOL_RESULT_BYTES);
         assert!(cut.len() <= MAX_TOOL_RESULT_BYTES);
         let (kept, marker) = cut.rsplit_once('\n').unwrap();
         assert!(text.starts_with(kept));
@@ -126,6 +127,11 @@ mod tests {
                 kept.len()
             )
         );
-        assert_eq!(tool_result("ok".to_owned()), "ok");
+        assert_eq!(tool_result("ok".to_owned(), MAX_TOOL_RESULT_BYTES), "ok");
+        // An agent's own limit, held between 1 KiB and 1 MiB.
+        let cut = tool_result(text.clone(), 4096);
+        assert!(cut.len() <= 4096 && cut.len() > 4000, "{}", cut.len());
+        assert!(tool_result(text.clone(), 10).len() <= MIN_TOOL_RESULT_BYTES);
+        assert!(tool_result(text, usize::MAX).len() <= MAX_TOOL_RESULT_BYTES);
     }
 }

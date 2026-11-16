@@ -106,12 +106,16 @@ async fn an_idempotent_retry_is_re_checked_and_not_sent_on_another_account() {
     h.b().tick_sweep().await;
     run.wait().await.unwrap();
     let call = calls_named(&h, &t, "n__w").await.remove(0);
-    assert_eq!(call.status, ToolCallStatus::Denied);
+    // Its first send went out: it stays unknown and is not sent again (dogfooding D7, 7A.120).
+    assert_eq!(
+        (call.status, call.retries, call.error.as_deref()),
+        (ToolCallStatus::Unknown, 0, Some("TOOLSET_ACCOUNT_CHANGED"))
+    );
     assert_eq!(call.account.as_deref(), Some("kim@example.com"));
     assert_eq!(notion.calls().len(), 1, "nothing sent again");
     assert_eq!(
         told(&model, &call),
-        "Error (TOOLSET_ACCOUNT_CHANGED): the account changed since the call was approved, so the call was not sent"
+        "The result of this call is unknown: an earlier attempt was sent, but no result came back. It was not sent again because the account changed since then."
     );
     assert_eq!(model.remaining(), 0);
 }
@@ -145,9 +149,12 @@ async fn an_idempotent_retry_is_refused_when_a_gate_refuses_now() {
     hold.release();
     run.wait().await.unwrap();
     let call = calls_named(&h, &t, "t").await.remove(0);
-    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
     assert_eq!(count.get(), 1, "not run again");
-    assert!(told(&model, &call).starts_with("Not allowed: no longer."));
+    assert_eq!(
+        told(&model, &call),
+        "The result of this call is unknown: an earlier attempt was started, but no result came back. It was not run again because a rule refuses it now: no longer."
+    );
     assert_eq!(model.remaining(), 0);
 }
 
@@ -179,11 +186,11 @@ async fn an_idempotent_retry_is_refused_when_the_schema_changed() {
     hold.release();
     run.wait().await.unwrap();
     let call = calls_named(&h, &t, "t").await.remove(0);
-    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!(call.status, ToolCallStatus::Unknown);
     assert_eq!(count.get(), 1);
     assert_eq!(
         told(&model, &call),
-        "Not run: this tool changed after the call was approved."
+        "The result of this call is unknown: an earlier attempt was started, but no result came back. It was not run again because the tool changed since then."
     );
     assert_eq!(model.remaining(), 0);
 
@@ -216,7 +223,7 @@ async fn an_idempotent_retry_is_refused_when_the_schema_changed() {
         .await
         .unwrap();
     let call = calls_named(&h, &t, "t").await.remove(0);
-    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!(call.status, ToolCallStatus::Unknown);
     assert_eq!(count.get(), 1);
     assert_eq!(model.remaining(), 0);
 }

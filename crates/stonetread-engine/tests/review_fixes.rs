@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use stonetread_core::{
     AllowedBy, ErrorCode, MessageId, ModelCallFinish, ModelCallPurpose, ModelCallStart,
-    NewCompaction, OutputSpeed, QuestionId, QuestionStatus, RunEvent, RunStatus, ThreadId,
-    ToolCallId, ToolCallStart, ToolCallStatus, Usage,
+    NewCompaction, OutputSpeed, RunEvent, RunStatus, ThreadId, ToolCallId, ToolCallStart,
+    ToolCallStatus, Usage,
 };
 use stonetread_engine::{EngineSettings, RunHandle};
 use support::*;
@@ -277,12 +277,16 @@ async fn a_stop_from_another_engine_just_before_the_finish_closes_what_it_opened
     finishing.entered().await;
     h.b().engine.cancel(&r.run_ref()).await.unwrap();
     finishing.release();
-    h.wait_status(&r.run_ref(), RunStatus::Interrupted).await;
-    wait_until("the approval to be closed", || async {
-        h.question(&t, &QuestionId::for_call(&c1)).await.status == QuestionStatus::Cancelled
-    })
-    .await;
+    // The store sees the stop in the finish's own transaction and writes the run cancelled
+    // (core F1, 7B.G10): no question is stored, and no interrupt names one.
+    h.wait_status(&r.run_ref(), RunStatus::Cancelled).await;
+    assert_empty(&h.questions(&t).await);
     assert_eq!(h.call(&t, &c1).await.status, ToolCallStatus::Cancelled);
+    let finished = payloads(&h.events(&t).await, "RUN_FINISHED");
+    assert_eq!(
+        finished.last().unwrap()["outcome"],
+        serde_json::json!({ "type": "cancelled" })
+    );
     h.body.script("a", vec![text("next")]);
     let next = h.a().engine.run(ask(&t, "a")).await.unwrap();
     h.wait_status(&next.run_ref(), RunStatus::Succeeded).await;

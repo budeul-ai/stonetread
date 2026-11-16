@@ -893,10 +893,21 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
         let exec = &execs[index];
         let ran = match joined {
             Ok(ran) => ran,
-            Err(error) if error.is_panic() => Ran::Content {
-                succeeded: false,
-                content: TOOL_CRASHED.to_owned(),
-            },
+            Err(error) if error.is_panic() => {
+                // The effect is unknown, and the model is told so; no retry question (dogfooding
+                // D15, 7A.124).
+                tracing::warn!(
+                    thread = %live.owned.record.thread_id,
+                    run = %live.owned.record.run_id,
+                    tool = %exec.name,
+                    call = %exec.key,
+                    "a tool panicked; its call failed"
+                );
+                Ran::Content {
+                    succeeded: false,
+                    content: TOOL_CRASHED.to_owned(),
+                }
+            }
             Err(_) => continue,
         };
         let written = match ran {
@@ -912,7 +923,14 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
                     live,
                     &exec.key,
                     (ToolCallStatus::Running, status),
-                    shaped(exec, succeeded, limits::tool_result(content)),
+                    shaped(
+                        exec,
+                        succeeded,
+                        limits::tool_result(
+                            content,
+                            live.snapshot.context_policy.tool_result_limit,
+                        ),
+                    ),
                     error,
                     None,
                 );
@@ -1021,76 +1039,9 @@ async fn unknown_rules(
         batch.write(live).await?;
         return Ok(None);
     }
-    if exec.kind.is_idempotent() {
-        let allowed_by = allowed_by.unwrap_or(AllowedBy::Gate);
-        // The four re-checks first, wherever the retry happens (review L1, 7A.90).
-        let made_by = made.and_then(|run| run.agent_snapshot.as_ref());
-        let checked = match recheck::recheck(live, exec, made_by).await {
-            Ok(checked) => checked,
-            Err(Exit::Cancelled) => {
-                // A stop during the re-check is final for the call (7A.92, 7A.115).
-                batch.result(
-                    live,
-                    &exec.key,
-                    unknown,
-                    RESULT_UNKNOWN.to_owned(),
-                    None,
-                    None,
-                );
-                batch.write(live).await?;
-                return Err(Exit::Cancelled);
-            }
-            Err(exit) => return Err(exit),
-        };
-        match checked {
-            Recheck::Refuse {
-                status,
-                content,
-                error,
-            } => {
-                batch.result(
-                    live,
-                    &exec.key,
-                    (ToolCallStatus::Unknown, status),
-                    content,
-                    Some(error),
-                    None,
-                );
-                batch.write(live).await?;
-                return Ok(None);
-            }
-            // No person ever approved a call a gate opened: it is not run again.
-            Recheck::Asks if allowed_by == AllowedBy::Gate => {
-                batch.result(
-                    live,
-                    &exec.key,
-                    unknown,
-                    RESULT_UNKNOWN.to_owned(),
-                    None,
-                    None,
-                );
-                batch.write(live).await?;
-                return Ok(None);
-            }
-            Recheck::Asks | Recheck::Pass => {}
-        }
-        let again = Exec {
-            allowed_by,
-            retry: true,
-            retries: 1,
-            ..exec.clone()
-        };
-        let mut started = start_all(live, vec![again]).await?;
-        return Ok(started.pop());
-    }
-    if let Some(AllowedBy::Approval | AllowedBy::Grant) = allowed_by {
-        let question = questions::retry(
-            &exec.shown(),
-            exec.requested_by.as_ref(),
-            live.question_timeout(),
-        );
-        live.finish_questions.push(question);
-    } else {
+    let asked = matches!(allowed_by, Some(AllowedBy::Approval | AllowedBy::Grant));
+    if !exec.kind.is_idempotent() && !asked {
+        // A call a gate opened, not idempotent: never run again.
         batch.result(
             live,
             &exec.key,
@@ -1100,8 +1051,72 @@ async fn unknown_rules(
             None,
         );
         batch.write(live).await?;
+        return Ok(None);
     }
-    Ok(None)
+    let allowed_by = allowed_by.unwrap_or(AllowedBy::Gate);
+    // The four re-checks first, wherever the retry happens (review L1, 7A.90), and before a
+    // retry question is asked: a call that could not be run again is not asked about
+    // (dogfooding D7, 7A.120).
+    let made_by = made.and_then(|run| run.agent_snapshot.as_ref());
+    let checked = match recheck::recheck(live, exec, made_by).await {
+        Ok(checked) => checked,
+        Err(Exit::Cancelled) => {
+            // A stop during the re-check is final for the call (7A.92, 7A.115).
+            batch.result(
+                live,
+                &exec.key,
+                unknown,
+                RESULT_UNKNOWN.to_owned(),
+                None,
+                None,
+            );
+            batch.write(live).await?;
+            return Err(Exit::Cancelled);
+        }
+        Err(exit) => return Err(exit),
+    };
+    match checked {
+        Recheck::Refuse(refusal) => {
+            // It started once: it stays `unknown`, and the model reads why it is not run again
+            // (7A.120); `retries` stays 0, since nothing started again.
+            let (content, error) = refusal.of_started(exec.runs_on == RunsOn::Toolset);
+            batch.result(live, &exec.key, unknown, content, error, None);
+            batch.write(live).await?;
+            return Ok(None);
+        }
+        // No person ever approved a call a gate opened: it is not run again.
+        Recheck::Asks if allowed_by == AllowedBy::Gate => {
+            batch.result(
+                live,
+                &exec.key,
+                unknown,
+                RESULT_UNKNOWN.to_owned(),
+                None,
+                None,
+            );
+            batch.write(live).await?;
+            return Ok(None);
+        }
+        Recheck::Asks | Recheck::Pass => {}
+    }
+    if !exec.kind.is_idempotent() {
+        // Approved or allowed by a grant, and it may be run again: a person is asked (2.8).
+        let question = questions::retry(
+            &exec.shown(),
+            exec.requested_by.as_ref(),
+            live.question_timeout(),
+        );
+        live.finish_questions.push(question);
+        return Ok(None);
+    }
+    let again = Exec {
+        allowed_by,
+        retry: true,
+        retries: 1,
+        ..exec.clone()
+    };
+    let mut started = start_all(live, vec![again]).await?;
+    Ok(started.pop())
 }
 
 /// The answer as it was given (core row 3); one that does not read back fails the run (7A.66).
@@ -1343,16 +1358,25 @@ async fn carry_approved(
         match recheck::recheck(live, &exec, snapshot).await? {
             // A person approved it: a gate that asks now raises no second question.
             Recheck::Pass | Recheck::Asks => to_start.push(exec),
-            Recheck::Refuse {
-                status,
-                content,
-                error,
-            } => refusals.result(
+            // An approved retry of a call that already started goes back to `unknown`
+            // (dogfooding D7, 7A.120).
+            Recheck::Refuse(refusal) if call.started_at.is_some() => {
+                let (content, error) = refusal.of_started(exec.runs_on == RunsOn::Toolset);
+                refusals.result(
+                    live,
+                    &call.tool_call_id,
+                    (ToolCallStatus::Approved, ToolCallStatus::Unknown),
+                    content,
+                    error,
+                    None,
+                );
+            }
+            Recheck::Refuse(refusal) => refusals.result(
                 live,
                 &call.tool_call_id,
-                (ToolCallStatus::Approved, status),
-                content,
-                Some(error),
+                (ToolCallStatus::Approved, refusal.status),
+                refusal.content,
+                Some(refusal.error),
                 None,
             ),
         }

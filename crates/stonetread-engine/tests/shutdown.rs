@@ -595,3 +595,103 @@ async fn run_handle_works_after_shutdown() {
         "a finished run is read after shutdown too"
     );
 }
+
+// ---- dogfooding D4, S7: a takeover says why, and a hand-over is taken at once ----
+
+/// The `run taken over` lines logged so far.
+fn takeover_lines(log: &std::sync::Mutex<Vec<u8>>) -> Vec<String> {
+    logged(log)
+        .lines()
+        .filter(|line| line.contains("run taken over"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_takeover_is_logged_with_why() {
+    let (log, _guard) = capture();
+    let t = thread("t");
+    // A lapsed lease.
+    let h = Harness::memory(2).await;
+    let hold = Hold::new();
+    h.body.script("a", vec![Act::Hold(hold.clone())]);
+    let lapsed = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    hold.entered().await;
+    h.a().kill();
+    h.advance(Duration::from_secs(17));
+    h.body.on_takeover("a", vec![end(RunStatus::Succeeded)]);
+    h.b().tick_sweep().await;
+    h.wait_status(&lapsed.run_ref(), RunStatus::Succeeded).await;
+    // A run handed over at a shutdown.
+    let h = Harness::memory(2).await;
+    let work = Hold::new();
+    let handed = stepping(&h, &t, &work).await;
+    age(&h).await;
+    let engine = h.a().engine.clone();
+    let shutdown = tokio::spawn(async move { engine.shutdown().await });
+    work.release();
+    shutdown.await.unwrap();
+    h.advance(Duration::from_secs(2));
+    h.body.on_takeover("a", vec![end(RunStatus::Succeeded)]);
+    h.b().tick_sweep().await;
+    h.wait_status(&handed.run_ref(), RunStatus::Succeeded).await;
+
+    let lines = takeover_lines(&log);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    for (line, run, why) in [
+        (&lines[0], &lapsed, "lease lapsed"),
+        (&lines[1], &handed, "handed over"),
+    ] {
+        for part in [
+            "INFO",
+            "thread=t",
+            run.run_id.as_str(),
+            "attempt=2",
+            "pod-a",
+            why,
+        ] {
+            assert!(line.contains(part), "{part:?} in {line}");
+        }
+    }
+}
+
+/// Dogfooding S7 (7A.96): a run handed over at a shutdown is taken within the takeover grace
+/// (1 s) and one sweep (2 s), with a second to spare.
+#[tokio::test]
+async fn a_handed_over_run_is_taken_within_grace_and_one_sweep() {
+    let Some(h) = Setup::new(2)
+        .auto()
+        .settings(|settings| {
+            settings.sweep_interval = Duration::from_secs(2);
+            // The taker must have been healthy for a lease's length (here 3 s) first.
+            settings.lease_duration = Duration::from_secs(3);
+        })
+        .on(Backend::Mysql)
+        .await
+    else {
+        return;
+    };
+    let (log, _guard) = capture();
+    let t = thread("t");
+    let work = Hold::new();
+    let run = stepping(&h, &t, &work).await;
+    // The health window passes in real time with the background loops on.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let engine = h.a().engine.clone();
+    let shutdown = tokio::spawn(async move { engine.shutdown().await });
+    work.release();
+    shutdown.await.unwrap();
+    let released = std::time::Instant::now();
+    h.body.on_takeover("a", vec![end(RunStatus::Succeeded)]);
+    wait_until("B's takeover", || async {
+        !takeover_lines(&log).is_empty()
+    })
+    .await;
+    let after = released.elapsed();
+    assert!(
+        after <= Duration::from_secs(4),
+        "taken over {after:?} after the release"
+    );
+    assert!(takeover_lines(&log)[0].contains("handed over"));
+    h.wait_status(&run.run_ref(), RunStatus::Succeeded).await;
+}

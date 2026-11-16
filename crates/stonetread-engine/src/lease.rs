@@ -150,7 +150,9 @@ impl Lease {
             }
             LeaseState::Lost => {
                 // Someone else holds the run now: it stops here and its writes end.
-                entry.signals.fire_lost();
+                entry
+                    .signals
+                    .fire_lost(run, attempt, "the renewal found another owner");
                 held.remove(run);
                 let _ = self.writer.send(Command::Close((run.clone(), attempt)));
             }
