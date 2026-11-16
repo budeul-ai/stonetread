@@ -521,10 +521,7 @@ async fn grants(
     Path(thread): Path<String>,
 ) -> Result<Json<serde_json::Value>, Failed> {
     let thread = ThreadId::from(thread.as_str());
-    let query = stonetread_core::GrantQuery {
-        thread: Some(thread),
-        ..stonetread_core::GrantQuery::new()
-    };
+    let query = stonetread_core::GrantQuery::new().thread(&thread);
     let grants = app.pod().engine.grants(&query).await?;
     let shown: Vec<serde_json::Value> = grants
         .iter()

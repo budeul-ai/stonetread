@@ -651,15 +651,8 @@ pub fn calling(
     runs_on: stonetread_core::RunsOn,
 ) -> (Message, NewToolCall) {
     let mut message = Message::assistant(text).id(id);
-    message.tool_calls = vec![stonetread_core::ToolCall {
-        id: call.into(),
-        name: name.into(),
-        arguments: arguments.into(),
-        runs_on,
-        toolset: None,
-        account: None,
-        account_owner: None,
-    }];
+    message.tool_calls =
+        vec![stonetread_core::ToolCall::new(call, name, arguments).runs_on(runs_on)];
     let new = NewToolCall {
         tool_call_id: call.into(),
         name: name.into(),
