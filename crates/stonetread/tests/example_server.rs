@@ -1,11 +1,11 @@
 //! examples/server.md as tests (phase 7 brief 3.3, 3.4), with the handler of
-//! examples/client-tools.md (lines 53–91), the answer endpoint of
-//! examples/skills-and-toolsets.md (lines 509–550), and the shutdown of examples/operations.md
-//! (lines 180–187).
+//! examples/client-tools.md (lines 56–94), the answer endpoint of
+//! examples/skills-and-toolsets.md (lines 512–553), and the shutdown of examples/operations.md
+//! (lines 183–190).
 //!
-//! - S1 (lines 24–209) sits at the root verbatim. Its `main` is not run: it needs MySQL, Qwen
-//!   Cloud and port 8080. `start` below makes the same server: the page's gate (lines 177–185)
-//!   and route table (lines 189–196) are repeated from `main`, which cannot be called.
+//! - S1 (lines 27–211) sits at the root verbatim. Its `main` is not run: it needs MySQL, Qwen
+//!   Cloud and port 8080. `start` below makes the same server: the page's gate (lines 179–187)
+//!   and route table (lines 191–198) are repeated from `main`, which cannot be called.
 //! - The page names the application's types without importing them: the `use app::{..}` line
 //!   below is added.
 //!
@@ -25,13 +25,12 @@ mod support;
 // Added: the application's types, which the page assumes.
 use app::{ApiError, Db, Feed, Instances, User};
 
-// ---- S1, examples/server.md lines 24–209 ----
+// ---- S1, examples/server.md lines 27–211 ----
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use stonetread::RunRef;
 use stonetread::agui::{self, RunAgentInput};
 use stonetread::prelude::*;
 
@@ -170,7 +169,7 @@ async fn run_status(
 ) -> Result<Json<RunStatus>, ApiError> {
     app.db.require_member(&thread, &me).await?;
     // 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run은 RUN_NOT_FOUND(404)다.
-    let handle = app.runtime.run_handle(&RunRef { thread_id: thread, run_id: run }).await?;
+    let handle = app.runtime.run_handle(&RunRef::new(thread, run)).await?;
     // status는 handle을 만들 때 읽은 것이다. 끝나기를 기다리는 handler는 handle.wait()를 쓴다.
     Ok(Json(handle.status))
 }
@@ -224,7 +223,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---- C1, examples/client-tools.md lines 53–91 ----
+// ---- C1, examples/client-tools.md lines 56–94 ----
 
 #[rustfmt::skip]
 mod client_tools {
@@ -276,7 +275,7 @@ mod client_tools {
     }
 }
 
-// ---- K5, examples/skills-and-toolsets.md lines 509–550 ----
+// ---- K5, examples/skills-and-toolsets.md lines 512–553 ----
 
 #[rustfmt::skip]
 mod answer_endpoint {
@@ -331,7 +330,7 @@ mod answer_endpoint {
     // .route("/threads/{thread}/questions/{question}/answer", post(answer))
 }
 
-// ---- O2, examples/operations.md lines 180–187: the server's shutdown, as a helper ----
+// ---- O2, examples/operations.md lines 183–190: the server's shutdown, as a helper ----
 
 #[rustfmt::skip]
 async fn operations_block_2(
@@ -412,7 +411,7 @@ fn the_notion() -> ScriptedToolset {
         .account_owner(Author::user("2"))
 }
 
-/// The Runtime of the page's `main` (lines 170–187) on `store` and `model`: the resolver, the
+/// The Runtime of the page's `main` (lines 172–189) on `store` and `model`: the resolver, the
 /// feed, the data and the application's gate, repeated here since `main` cannot be called.
 /// Besides the instances, two fixed agents the tests need: `mailer` (tools.md's `send_mail`,
 /// model script `m`) and `notes` (the Notion toolset, script `n`).
@@ -462,7 +461,7 @@ async fn the_runtime(
         .unwrap()
 }
 
-/// The page's route table (lines 189–196), with the other pages' handlers and a route whose
+/// The page's route table (lines 191–198), with the other pages' handlers and a route whose
 /// `Input` limit is 1 MiB.
 fn the_router(runtime: &Runtime, db: &Db) -> Router {
     Router::new()
@@ -515,7 +514,7 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         app::listen_for_sigterm();
-        // The page's shutdown pattern (server.md lines 199–207; operations.md lines 180–187), as
+        // The page's shutdown pattern (server.md lines 201–209; operations.md lines 183–190), as
         // written: `app::stop_server` sends this process the SIGTERM it waits for.
         let task = tokio::spawn(operations_block_2(listener, router, runtime.clone()));
         Self {

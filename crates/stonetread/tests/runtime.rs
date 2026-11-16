@@ -406,7 +406,50 @@ async fn watch_yields_each_thread_that_moved() -> stonetread::Result<()> {
     let update = within("b's update", watch.next()).await.unwrap()?;
     assert_eq!(update.thread_id, b);
     assert_eq!(update.last_event_seq, runtime.last_event_seq(&b).await?);
+    assert!(!update.deleted);
 
+    runtime.shutdown().await;
+    Ok(())
+}
+
+/// A watched thread that is deleted gives one update with `deleted: true`; the watch then
+/// drops it and goes on with the others (dogfooding D3/S14, phase 6 2.7).
+#[tokio::test]
+async fn a_deleted_thread_is_told_once_and_dropped_from_the_watch() -> stonetread::Result<()> {
+    let runtime = builder(&MemoryStore::new(), &ScriptedProvider::new())
+        .agent(scripted_agent("assistant", vec![]))
+        .build()
+        .await?;
+    let (gone, kept) = (ThreadId::generate(), ThreadId::generate());
+    for thread in [&gone, &kept] {
+        runtime
+            .append(thread, [Message::user("가").author("user:1")])
+            .await?;
+    }
+    let mut watch = runtime.watch([gone.clone(), kept.clone()]).await?;
+
+    runtime.delete_thread(&gone).await?;
+    let update = within("the deleted thread's update", watch.next())
+        .await
+        .unwrap()?;
+    assert_eq!(update.thread_id, gone);
+    assert!(update.deleted, "{update:?}");
+
+    // Dropped: the next update is the other thread's.
+    runtime
+        .append(&kept, [Message::user("나").author("user:1")])
+        .await?;
+    let update = within("the kept thread's update", watch.next())
+        .await
+        .unwrap()?;
+    assert_eq!(update.thread_id, kept);
+    assert!(!update.deleted);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), watch.next())
+            .await
+            .is_err(),
+        "nothing more about the deleted thread"
+    );
     runtime.shutdown().await;
     Ok(())
 }
@@ -1029,6 +1072,8 @@ fn every_name_of_the_api_is_at_its_path() {
     assert!(types.iter().all(|name| !name.is_empty()));
     // The functions, and the macro (used throughout tests/tool_macro.rs).
     let _ = (qwen_cloud, ask_user, check_tool_name, is_model_tool_name);
+    // A tool that cannot tell whether its work happened (core's `ToolError::unknown`).
+    assert_eq!(ToolError::unknown("cut off").message(), "cut off");
     // The tool result limit (dogfooding S12): the default at the root, the bounds in `limits`.
     let limits = [
         stonetread::DEFAULT_TOOL_RESULT_LIMIT,
@@ -1892,7 +1937,6 @@ async fn a_carrier_made_through_receive_only_narrows_the_asking_runs_client_tool
 /// Dogfooding S12: `ContextPolicy::tool_result_limit(bytes)` reaches the run: a longer tool
 /// result is cut before the model reads it. A limit outside 1 KiB to 1 MiB is refused.
 #[tokio::test]
-#[ignore = "waits for impl-engine to apply ContextPolicy::tool_result_limit (phase 4 7A.123): today the model reads all 15000 bytes"]
 async fn the_tool_result_limit_cuts_what_the_model_reads() -> stonetread::Result<()> {
     let long = Tool::function(
         "long",
@@ -1937,4 +1981,25 @@ async fn the_tool_result_limit_cuts_what_the_model_reads() -> stonetread::Result
     );
     assert_eq!(code, ErrorCode::InvalidArgument);
     Ok(())
+}
+
+/// Dogfooding D8: `observer_retry_for` is more than zero and at most 366 days; the engine
+/// refuses anything else at `build()`, naming the setting.
+#[tokio::test]
+async fn observer_retry_for_out_of_range_is_invalid_argument() {
+    let with = |d: Duration| {
+        builder(&MemoryStore::new(), &ScriptedProvider::new())
+            .agent(scripted_agent("assistant", vec![]))
+            .observer_retry_for(d)
+            .build()
+    };
+    let days = |n: u64| Duration::from_hours(24 * n);
+    for d in [Duration::ZERO, days(366) + Duration::from_secs(1)] {
+        let (code, message) = code_of(with(d).await);
+        assert_eq!(code, ErrorCode::InvalidArgument, "{d:?}: {message}");
+        assert!(message.contains("observer_retry_for"), "{message}");
+    }
+    for d in [Duration::from_secs(1), days(366)] {
+        with(d).await.unwrap().shutdown().await;
+    }
 }

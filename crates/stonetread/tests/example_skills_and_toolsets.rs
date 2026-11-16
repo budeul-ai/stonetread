@@ -2,12 +2,12 @@
 //!
 //! | block | lines | placed |
 //! | --- | --- | --- |
-//! | K1 | 76–121 | lines 76–112 in `tests/app/memory.rs`; lines 114–121 there as `Instances::skills_block_1(start, inst, base)` (7.L7) |
-//! | K2 | 243–261 | `skills_block_2(app, thread, request, me)` |
-//! | K3 | 300–339 | `tests/app/memory.rs` |
-//! | K4 | 422–438 | `tests/app/memory.rs` |
-//! | K5 | 509–550 | `tests/example_server.rs`, `mod answer_endpoint` |
-//! | K6 | 634–717 | `mod tests_of_the_page` |
+//! | K1 | 79–124 | lines 79–115 in `tests/app/memory.rs`; lines 117–124 there as `Instances::skills_block_1(start, inst, base)` (7.L7) |
+//! | K2 | 246–264 | `skills_block_2(app, thread, request, me)` |
+//! | K3 | 303–342 | `tests/app/memory.rs` |
+//! | K4 | 425–441 | `tests/app/memory.rs` |
+//! | K5 | 512–553 | `tests/example_server.rs`, `mod answer_endpoint` |
+//! | K6 | 637–720 | `mod tests_of_the_page` |
 //!
 //! K1, K3 and K4 share one module with examples/memory.md's `Instances`: their `impl Instances`
 //! blocks read its private field and call each other's private methods.
@@ -31,7 +31,7 @@ use support::request_text;
 
 use app::{ConnectorRow, Db, Instance, Instances, SkillRow, User};
 
-// ---- K2, lines 243–261 ----
+// ---- K2, lines 246–264 ----
 
 #[rustfmt::skip]
 async fn skills_block_2(app: &app::App, thread: ThreadId, request: RunAgentInput, me: &User) -> Result<(), app::ApiError> {
@@ -57,7 +57,7 @@ async fn skills_block_2(app: &app::App, thread: ThreadId, request: RunAgentInput
     Ok(())
 }
 
-// ---- K6, lines 634–717 ----
+// ---- K6, lines 637–720 ----
 
 #[rustfmt::skip]
 mod tests_of_the_page {
@@ -179,7 +179,7 @@ async fn notes_bot() -> (Db, Instance) {
     (db, inst)
 }
 
-/// 노트봇 with K1's skills, built as an application would complete line 118's `// ...`.
+/// 노트봇 with K1's skills, built as an application would complete line 121's `// ...`.
 async fn notes_agent(db: &Db, inst: &Instance) -> Agent {
     let skills = Instances::new(db.clone()).skills_of(inst).await.unwrap();
     Agent::builder(inst.key())
@@ -225,7 +225,7 @@ async fn skills_from_a_directory_a_lazy_loader_and_a_preloaded_rule_reach_the_ag
         "one list, by name"
     );
 
-    // Lines 114–121 give the model from `base`: the agent builds.
+    // Lines 117–124 give the model from `base`: the agent builds.
     let start = stonetread::testing::run_start("instance:notes", &ThreadId::from("t-n"));
     let base = db.agent(&inst.agent_id).await.unwrap();
     let agent = Instances::new(db.clone())

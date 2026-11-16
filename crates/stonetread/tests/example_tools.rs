@@ -2,11 +2,11 @@
 //!
 //! | block | lines | placed |
 //! | --- | --- | --- |
-//! | T1 | 20–71 | `tests/app/tools.rs`, verbatim |
-//! | T2 | 189–193 | `tools_block_2(runtime, thread)` |
-//! | T3 | 221–240 | `tools_block_3(runtime, thread)` |
-//! | T4 | 310–316 | `tools_block_4(runtime, thread, ask, me)`, `use serde_json::json;` added |
-//! | T5 | 336–343 | `tests/app/tools.rs` |
+//! | T1 | 23–74 | `tests/app/tools.rs`, verbatim |
+//! | T2 | 195–199 | `tools_block_2(runtime, thread)` |
+//! | T3 | 227–246 | `tools_block_3(runtime, thread)` |
+//! | T4 | 316–322 | `tools_block_4(runtime, thread, ask, me)`, `use serde_json::json;` added |
+//! | T5 | 342–349 | `tests/app/tools.rs` |
 //!
 //! Lint allowances for the page's code: `unused_variables` (T4's `agent`).
 //!
@@ -27,7 +27,7 @@ use stonetread::testing::ScriptedProvider;
 use stonetread::{ClockOffset, NewGrant};
 use support::{calls, questions, request_text, wait_idle, wait_until, within};
 
-// ---- T2, lines 189–193 ----
+// ---- T2, lines 195–199 ----
 
 #[rustfmt::skip]
 async fn tools_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread::Result<()> {
@@ -39,7 +39,7 @@ async fn tools_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread::Resul
     Ok(())
 }
 
-// ---- T3, lines 221–240 ----
+// ---- T3, lines 227–246 ----
 
 #[rustfmt::skip]
 async fn tools_block_3(runtime: &Runtime, thread: ThreadId) -> stonetread::Result<()> {
@@ -66,7 +66,7 @@ async fn tools_block_3(runtime: &Runtime, thread: ThreadId) -> stonetread::Resul
     Ok(())
 }
 
-// ---- T4, lines 310–316 ----
+// ---- T4, lines 316–322 ----
 
 #[rustfmt::skip]
 #[allow(unused_variables)]

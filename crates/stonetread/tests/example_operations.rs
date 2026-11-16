@@ -2,12 +2,12 @@
 //!
 //! | block | lines | placed |
 //! | --- | --- | --- |
-//! | O1 | 28–61 | `operations_block_1(db)`, not run (MySQL, Qwen); the tests run lines 35–61 on a store they give, with line 46 replaced |
-//! | O1b | 139–152 | `operations_block_store_choice()`, the store chosen at run time (memory without `DATABASE_URL`) |
-//! | O2 | 180–187 | `tests/example_server.rs`, the server's shutdown |
-//! | O3 | 293–300 | `tests/app/operations.rs` |
-//! | O4 | 337–342 | `operations_block_4(start, thread)`, each expression as `let _ = ..;` (a fragment) |
-//! | O5 | 399–406 | `operations_block_5(start)`, `let _ = ..;` (a fragment) |
+//! | O1 | 31–64 | `operations_block_1(db)`, not run (MySQL, Qwen); the tests run lines 38–64 on a store they give, with line 49 replaced |
+//! | O1b | 142–155 | `operations_block_store_choice()`, the store chosen at run time (memory without `DATABASE_URL`) |
+//! | O2 | 183–190 | `tests/example_server.rs`, the server's shutdown |
+//! | O3 | 302–309 | `tests/app/operations.rs` |
+//! | O4 | 346–351 | `operations_block_4(start, thread)`, each expression as `let _ = ..;` (a fragment) |
+//! | O5 | 408–415 | `operations_block_5(start)`, `let _ = ..;` (a fragment) |
 //!
 //! Lint allowances for the page's code: `dead_code` (O1 is not run).
 //!
@@ -32,7 +32,7 @@ use support::{calls, questions, runs, wait_until, within};
 
 use app::{Db, Feed, Instances};
 
-// ---- O1, lines 28–61; not run ----
+// ---- O1, lines 31–64; not run ----
 
 #[rustfmt::skip]
 #[allow(unused_variables)]
@@ -74,7 +74,7 @@ async fn operations_block_1(db: Db) -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---- O1b, lines 139–152: the store chosen at run time ----
+// ---- O1b, lines 142–155: the store chosen at run time ----
 
 #[rustfmt::skip]
 #[allow(unused_variables)]
@@ -103,7 +103,7 @@ async fn the_store_is_chosen_at_run_time() {
     }
 }
 
-// ---- O4, lines 337–342 ----
+// ---- O4, lines 346–351 ----
 
 #[rustfmt::skip]
 #[allow(clippy::needless_pass_by_value)] // the page writes `&thread` of a `ThreadId`
@@ -116,7 +116,7 @@ fn operations_block_4(start: &RunStart, thread: ThreadId) {
     let _ = RunRequest::new(&thread, "instance:nodeul").output_speed(OutputSpeed::Unlimited); // changed: `let _ =` and `;` (a fragment, 7.L5)
 }
 
-// ---- O5, lines 399–406 ----
+// ---- O5, lines 408–415 ----
 
 #[rustfmt::skip]
 fn operations_block_5(start: &RunStart) {
@@ -133,10 +133,10 @@ fn operations_block_5(start: &RunStart) {
 
 // ---- O1 as the tests run it ----
 
-/// O1's lines 35–61 on `store`, with line 46 (`qwen_cloud()?`) replaced by an OpenAI-compatible
+/// O1's lines 38–64 on `store`, with line 49 (`qwen_cloud()?`) replaced by an OpenAI-compatible
 /// provider at an address nothing listens on (only built, never asked: `ScriptedProvider` has
-/// no `.model(name, spec)`, which lines 48–49 call). Lines 31–34 are the caller's: the store is
-/// given, and line 36 reads it as written.
+/// no `.model(name, spec)`, which lines 51–52 call). Lines 34–37 are the caller's: the store is
+/// given, and line 39 reads it as written.
 #[rustfmt::skip]
 async fn the_settings_of_the_page(store: impl Store, db: Db) -> anyhow::Result<Runtime> {
     let runtime = Runtime::builder()
@@ -150,7 +150,7 @@ async fn the_settings_of_the_page(store: impl Store, db: Db) -> anyhow::Result<R
         .shutdown_timeout(Duration::from_secs(20))
         .client_tool_timeout(Duration::from_secs(60))
         .model_provider(
-            OpenAiCompatible::new("qwen", "http://127.0.0.1:9/v1", "not-a-key")? // changed: line 46
+            OpenAiCompatible::new("qwen", "http://127.0.0.1:9/v1", "not-a-key")? // changed: line 49
                 // Qwen Cloud는 context window를 알려 주지 않는다. 압축 시점을 정하려면 넣어야 한다.
                 .model("qwen3.7-plus", ModelSpec::new().context_window(131_072).output_speed(OutputSpeed::chars_per_sec(60)))
                 .model("qwen3.6-flash", ModelSpec::new().context_window(131_072)),
@@ -182,7 +182,7 @@ async fn the_settings_of_the_page_build_on_mysql() -> anyhow::Result<()> {
     let Some(database) = stonetread_store::testing::TestDatabase::create("st_facade").await else {
         return Ok(());
     };
-    // Lines 31–34 with the test database's URL: connect, then migrate (a database that has the
+    // Lines 34–37 with the test database's URL: connect, then migrate (a database that has the
     // schema already gets nothing).
     let url = database.url();
     let store = MysqlStore::connect(&url).await?;
@@ -529,7 +529,7 @@ async fn an_idempotent_send_mail_is_run_again_after_a_takeover() -> stonetread::
 }
 
 /// The scripted model with a spec for one model name: 60 characters a second for
-/// `qwen3.7-plus`, nothing for the others (the page's lines 48–49).
+/// `qwen3.7-plus`, nothing for the others (the page's lines 51–52).
 #[derive(Clone)]
 struct Specs(ScriptedProvider);
 

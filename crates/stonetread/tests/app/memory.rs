@@ -1,15 +1,15 @@
 //! The application's agent assembly and memory policy: examples/memory.md's four blocks
-//! (lines 23–70, 143–162, 206–251, 394–418) and examples/skills-and-toolsets.md's `Instances`
-//! blocks (lines 76–121, 300–339, 422–438), verbatim, in one module.
+//! (lines 26–73, 146–165, 211–256, 399–422) and examples/skills-and-toolsets.md's `Instances`
+//! blocks (lines 79–124, 303–342, 425–441), verbatim, in one module.
 //!
 //! One module, not the brief's three files (`memory.rs`, `skills.rs`, `toolsets.rs`): the
-//! pages' `impl Instances` blocks read the private field `self.db`, and lines 114–121 call the
+//! pages' `impl Instances` blocks read the private field `self.db`, and lines 117–124 call the
 //! private methods `skills` and `toolsets`; Rust allows that only within one module.
 
 // Added: the application's own types, which the pages assume.
 use super::{ConnectorRow, Db, FeedItem, FeedKind, Instance, ProjectId};
 
-// ---- examples/memory.md lines 23–70 ----
+// ---- examples/memory.md lines 26–73 ----
 
 
 use stonetread::prelude::*;
@@ -61,7 +61,7 @@ impl AgentResolver for Instances {
     }
 }
 
-// ---- examples/memory.md lines 143–162 ----
+// ---- examples/memory.md lines 146–165 ----
 
 /// 프로젝트 메모리의 문서 하나를 읽는다. path는 MEMORY.md 색인에 있는 이름이다.
 #[tool(idempotent)]
@@ -84,7 +84,7 @@ async fn memory_write(cx: &ToolContext, path: String, body: String, summary: Str
     Ok(format!("{path}를 {rev}판으로 저장했다"))
 }
 
-// ---- examples/memory.md lines 206–251 ----
+// ---- examples/memory.md lines 211–256 ----
 
 /// 끝난 run을 시킨 사람의 피드에 "작업 완료"로 올린다.
 #[derive(Clone)]
@@ -133,7 +133,7 @@ impl RunObserver for Feed {
     }
 }
 
-// ---- examples/memory.md lines 394–418 ----
+// ---- examples/memory.md lines 399–422 ----
 
 /// 프로젝트의 최근 공지를 숨은 메시지로 준다.
 pub struct Notices {
@@ -151,9 +151,8 @@ impl ContextSource for Notices {
                 .map(|n| {
                     Message::user(format!("프로젝트 공지 ({}): {}", n.posted_at, n.body))
                         .id(format!("notice-{}", n.id))
-                })
-                .collect();
-            Ok(ContextAddition { instructions: vec![], messages })
+                });
+            Ok(ContextAddition::new().messages(messages))
         })
     }
 }
@@ -162,12 +161,12 @@ impl ContextSource for Notices {
 // .context_source(Notices { db: self.db.clone(), project: project.id.clone() })
 
 /// `Notices` for the tests: its fields are private and the page builds it inside
-/// `Instances::assemble` (line 418, a comment).
+/// `Instances::assemble` (line 422, a comment).
 pub fn notices(db: Db, project: ProjectId) -> Notices {
     Notices { db, project }
 }
 
-// ---- examples/skills-and-toolsets.md lines 76–112 ----
+// ---- examples/skills-and-toolsets.md lines 79–115 ----
 
 use std::collections::BTreeMap;
 use stonetread::prelude::*;
@@ -207,7 +206,7 @@ impl Instances {
     }
 }
 
-// ---- examples/skills-and-toolsets.md lines 114–121 ----
+// ---- examples/skills-and-toolsets.md lines 117–124 ----
 // They cannot stand at item level (7.L7): the body of a method taking what they name.
 
 impl Instances {
@@ -224,7 +223,7 @@ impl Instances {
     }
 }
 
-// ---- examples/skills-and-toolsets.md lines 300–339 ----
+// ---- examples/skills-and-toolsets.md lines 303–342 ----
 
 use std::time::Duration;
 use stonetread::mcp::McpToolset;
@@ -267,7 +266,7 @@ impl Instances {
     }
 }
 
-// ---- examples/skills-and-toolsets.md lines 422–438 ----
+// ---- examples/skills-and-toolsets.md lines 425–441 ----
 
 const GITHUB_MCP: &str = "https://api.githubcopilot.com/mcp/";
 

@@ -548,7 +548,7 @@ impl Db {
     }
 
     /// A skill's body, read when the model reads the skill (examples/skills-and-toolsets.md
-    /// lines 97–101; `Db: Clone`, so the loader clones it into its `async move` block).
+    /// lines 100–104; `Db: Clone`, so the loader clones it into its `async move` block).
     pub async fn skill_body(&self, id: String) -> Result<String, DbError> {
         self.with(|state| state.skill_bodies.get(&id).cloned())
             .ok_or(DbError::NotFound(format!("skill {id}")))
@@ -563,7 +563,7 @@ impl Db {
     }
 }
 
-// ---- examples/multi-agent.md lines 19–39, verbatim ----
+// ---- examples/multi-agent.md lines 22–42, verbatim ----
 
 #[rustfmt::skip] // added: the page's lines stay as written
 impl Db {

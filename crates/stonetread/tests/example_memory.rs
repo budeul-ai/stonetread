@@ -1,4 +1,4 @@
-//! examples/memory.md as tests (phase 7 brief 3.4). Its four blocks (lines 23–70, 143–162,
+//! examples/memory.md as tests (phase 7 brief 3.4). Its four blocks (lines 26–73, 146–165,
 //! 206–251, 394–418) are compiled as written in `tests/app/memory.rs`; these tests run them.
 //!
 //! Lint allowances for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty` (the pages

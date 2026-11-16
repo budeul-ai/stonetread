@@ -1,9 +1,9 @@
 //! examples/quickstart.md as tests (phase 7 brief 3.4).
 //!
-//! - Q1 (lines 13–46) sits at the root verbatim; its `main` needs Qwen Cloud and is not run.
-//!   `quickstart_runs_with_a_scripted_model` runs lines 23–44 with line 31 (`qwen_cloud()?`)
+//! - Q1 (lines 16–49) sits at the root verbatim; its `main` needs Qwen Cloud and is not run.
+//!   `quickstart_runs_with_a_scripted_model` runs lines 26–47 with line 34 (`qwen_cloud()?`)
 //!   replaced by a `ScriptedProvider`.
-//! - Q2 (lines 99–114) is the body of `quickstart_block_2(runtime, thread)`, its `use` inside.
+//! - Q2 (lines 102–117) is the body of `quickstart_block_2(runtime, thread)`, its `use` inside.
 //!
 //! Lint allowances for the page's code: `dead_code` (Q1's `main` is not called by the test
 //! harness).
@@ -18,7 +18,7 @@ mod support;
 use serde_json::json;
 use support::within;
 
-// ---- Q1, lines 13–46, verbatim ----
+// ---- Q1, lines 16–49, verbatim ----
 
 use stonetread::prelude::*;
 
@@ -57,7 +57,7 @@ async fn main() -> stonetread::Result<()> {
     Ok(())
 }
 
-// ---- Q2, lines 99–114 ----
+// ---- Q2, lines 102–117 ----
 
 #[rustfmt::skip]
 async fn quickstart_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread::Result<()> {
@@ -89,7 +89,7 @@ fn scripted() -> stonetread::testing::ScriptedProvider {
         .then_text("서울은 맑고 12도입니다.")
 }
 
-/// Q1's agent and Runtime (lines 23–34) with the scripted model in place of Qwen Cloud.
+/// Q1's agent and Runtime (lines 26–37) with the scripted model in place of Qwen Cloud.
 async fn quickstart_runtime(
     provider: &stonetread::testing::ScriptedProvider,
 ) -> stonetread::Result<Runtime> {
@@ -101,7 +101,7 @@ async fn quickstart_runtime(
 
     let runtime = Runtime::builder()
         .store(MemoryStore::new())
-        // Line 31 changed: `qwen_cloud()?` → the scripted model, the only provider, so
+        // Line 34 changed: `qwen_cloud()?` → the scripted model, the only provider, so
         // "qwen3.7-plus" resolves to it (api.md "모델 이름으로 제공자를 찾는 순서").
         .model_provider(provider.clone())
         .agent(agent)
@@ -113,7 +113,7 @@ async fn quickstart_runtime(
 #[tokio::test]
 async fn quickstart_runs_with_a_scripted_model() -> stonetread::Result<()> {
     let provider = scripted();
-    // Lines 23–44, line 31 replaced (in `quickstart_runtime`).
+    // Lines 26–47, line 34 replaced (in `quickstart_runtime`).
     let runtime = quickstart_runtime(&provider).await?;
 
     let thread = ThreadId::generate();

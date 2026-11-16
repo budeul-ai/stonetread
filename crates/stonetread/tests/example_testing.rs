@@ -3,14 +3,14 @@
 //!
 //! | block | lines | module |
 //! | --- | --- | --- |
-//! | X1 | 17–27 | `scripted_model`, the body of `testing_block_1()` |
-//! | X1b | 75–112 | `scripts` (one script per model) |
-//! | X2 | 159–220 | `approval` |
-//! | X3 | 305–424 | `permissions` |
-//! | X4 | 538–592 | `mid_run` |
-//! | X4b | 663–702 | `pause_while_answering` |
-//! | X4c | 718–736 | `tool_directly`, `use super::app;` and `use app::{send_mail, Mailer};` added |
-//! | X5, X6 | 773–856, 951–1006 | `assembly` (X6 uses X5's helpers and imports) |
+//! | X1 | 20–30 | `scripted_model`, the body of `testing_block_1()` |
+//! | X1b | 78–115 | `scripts` (one script per model) |
+//! | X2 | 162–223 | `approval` |
+//! | X3 | 308–427 | `permissions` |
+//! | X4 | 541–595 | `mid_run` |
+//! | X4b | 666–705 | `pause_while_answering` |
+//! | X4c | 721–739 | `tool_directly`, `use super::app;` and `use app::{send_mail, Mailer};` added |
+//! | X5, X6 | 776–859, 954–1009 | `assembly` (X6 uses X5's helpers and imports) |
 //!
 //! Added around the blocks: `use super::app;` in each module that names the application, the
 //! wrappers. The page's scripted tests end with `model.assert_done()` themselves.
@@ -30,7 +30,7 @@
 
 mod app;
 
-// ---- X1, lines 17–27 ----
+// ---- X1, lines 20–30 ----
 
 #[rustfmt::skip]
 mod scripted_model {
@@ -57,7 +57,7 @@ mod scripted_model {
     }
 }
 
-// ---- X2, lines 159–220 ----
+// ---- X2, lines 162–223 ----
 
 #[rustfmt::skip]
 mod approval {
@@ -127,7 +127,7 @@ mod approval {
     }
 }
 
-// ---- X3, lines 305–424 ----
+// ---- X3, lines 308–427 ----
 
 #[rustfmt::skip]
 mod permissions {
@@ -255,7 +255,7 @@ mod permissions {
     }
 }
 
-// ---- X4, lines 538–592 ----
+// ---- X4, lines 541–595 ----
 
 #[rustfmt::skip]
 mod mid_run {
@@ -467,7 +467,7 @@ mod assembly {
     }
 }
 
-// ---- X1b, lines 75–112: one script per model ----
+// ---- X1b, lines 78–115: one script per model ----
 
 #[rustfmt::skip]
 mod scripts {
@@ -511,7 +511,7 @@ mod scripts {
     }
 }
 
-// ---- X4b, lines 663–702: a message while the model answers ----
+// ---- X4b, lines 666–705: a message while the model answers ----
 
 #[rustfmt::skip]
 mod pause_while_answering {
@@ -557,7 +557,7 @@ mod pause_while_answering {
     }
 }
 
-// ---- X4c, lines 718–736: a tool called directly ----
+// ---- X4c, lines 721–739: a tool called directly ----
 
 #[rustfmt::skip]
 mod tool_directly {

@@ -284,6 +284,16 @@ impl RuntimeBuilder {
         self
     }
 
+    /// How long a failing observer is retried (dogfooding D8). A delivery that fails is tried
+    /// again after 1, 2, 4, .. seconds, at most 5 minutes apart; a failed attempt for a run
+    /// that finished longer ago than this gives the observer up for that run, with one `ERROR`
+    /// line. Default 24 h; more than zero and at most 366 days (`INVALID_ARGUMENT` at
+    /// `build()` otherwise).
+    pub fn observer_retry_for(mut self, d: Duration) -> Self {
+        self.settings.observer_retry_for = d;
+        self
+    }
+
     /// When a question that does not say when it expires expires. Default: never.
     pub fn question_timeout(mut self, d: Duration) -> Self {
         self.settings.question_timeout = Some(d);
@@ -430,6 +440,7 @@ impl RuntimeBuilder {
         }
         check_duration("lease_duration", self.settings.lease_duration)?;
         check_duration("client_tool_timeout", self.settings.client_tool_timeout)?;
+        check_duration("observer_retry_for", self.settings.observer_retry_for)?;
         if let Some(question_timeout) = self.settings.question_timeout {
             check_duration("question_timeout", question_timeout)?;
         }
