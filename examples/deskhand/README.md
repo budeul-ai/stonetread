@@ -160,6 +160,8 @@ cargo nextest run          # 또는 cargo test
 
 `tests/desk.rs`는 testing.md의 방식이다: `ScriptedProvider`, `MemoryStore`, 서버와 같은
 `deskhand::desk_builder`. `tests/findings.rs`의 실패하는 테스트는 프레임워크의 열린 문제다.
+`tests/round3.rs`는 승인을 이어 가는 길을 두 `Runtime`(한 `MemoryStore`)으로 두드린다: 만료, 답과 호출 사이의
+`kill`, 호출 도중의 `kill`과 `retry` 질문(승인, 거절), 답과 겹친 중지(20번), 한 단계의 승인 둘, 늦은 클라이언트 도구 결과.
 
 ## 시나리오
 
@@ -188,6 +190,9 @@ S1, S11, S16의 e는 실제 모델을 쓰고 나머지는 `--scripted`다.
 | S17 `s17-approval-carriers-fail` | (2차) 승인한 호출을 이어 갈 run이 모두 시작 전에 실패한다. 호출은 `failed`, 모델과 화면이 까닭을 받는다 |
 | S18 `s18-handover-young-old` | (2차) SIGTERM으로 넘긴 run을 막 뜬 프로세스와 오래 뜬 프로세스가 각각 얼마 만에 가져가는가 |
 | S19 `s19-observer-gives-up` | (2차) 늘 실패하는 observer를 `observer_retry_for`(20초) 뒤에 그만두고 ERROR 한 줄을 남긴다 |
+| S20 `s20-sigterm-many` | (3차) 한 run 안에서 SIGTERM으로 열 번 넘기고, 넘길 때마다 다른 프로세스가 가져가는 시간을 잰다 |
+| S21 `s21-long-thread` | (3차) 끝난 run이 100개인 긴 thread: 메시지 목록 전체를 실은 요청, 그 thread의 중지, thread 30개를 한꺼번에. 시간을 잰다(`perf_long_thread.py`). `PERF_BIN`, `PERF_DB`로 다른 빌드를 다른 데이터베이스에서 돌려 견준다 |
+| S22 `s22-answer-then-die` | (3차) 답을 받은 프로세스를 답한 직후에 `kill -9`해도 다른 프로세스가 호출을 한 번 실행한다. 답 도중에 끊긴 화면이 다른 프로세스에 `Last-Event-ID`로 다시 붙는다 |
 
 `var/`에 서버의 로그, 모델 요청의 기록(`model-requests-<worker>.jsonl`), MCP 서버의 기록, 시나리오의 출력이
 남는다.
