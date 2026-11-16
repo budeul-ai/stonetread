@@ -854,7 +854,12 @@ pub async fn c1_an_answer_picks_the_queued_run_of_the_agent_and_requester(h: &Ha
 /// the run starts). Check group 27 (the carrying run waits for nothing).
 pub async fn c1_without_one_a_new_run_carries_the_step_on(h: &Harness) {
     let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
-    request.request.client_tools = Some(vec![ToolSpec::new("location", "Where am I?", json!({}))]);
+    request.request.client_tools = Some(vec![
+        ToolSpec::builder("location")
+            .description("Where am I?")
+            .parameters(json!({}))
+            .build(),
+    ]);
     request.request.skills = vec!["deploy".into()];
     h.store.request_run(request, &quiet).await.unwrap();
     let mut writer = start(h, "t-1", "r-1").await;
@@ -896,7 +901,12 @@ pub async fn c1_without_one_a_new_run_carries_the_step_on(h: &Harness) {
 /// C1: a run that was already queued keeps its own request as it is: its client tools not
 /// given, given and empty, or given, whatever the asking run offered.
 pub async fn c1_a_picked_run_keeps_its_request_as_it_is(h: &Harness) {
-    let tool = |name: &str| ToolSpec::new(name, "a client tool", json!({}));
+    let tool = |name: &str| {
+        ToolSpec::builder(name)
+            .description("a client tool")
+            .parameters(json!({}))
+            .build()
+    };
     let cases = [
         ("t-1", None),
         ("t-2", Some(Vec::new())),
@@ -938,8 +948,12 @@ pub async fn c1_a_picked_run_keeps_its_request_as_it_is(h: &Harness) {
 pub async fn c3_x2_a_run_the_store_makes_is_given_no_client_tools(h: &Harness) {
     let offering = |thread_id: &str| {
         let mut asking = new_run(thread_id, "r-1", AGENT, Some(KIM));
-        asking.request.client_tools =
-            Some(vec![ToolSpec::new("location", "Where am I?", json!({}))]);
+        asking.request.client_tools = Some(vec![
+            ToolSpec::builder("location")
+                .description("Where am I?")
+                .parameters(json!({}))
+                .build(),
+        ]);
         asking.request.skills = vec!["deploy".into()];
         asking
     };
@@ -1011,7 +1025,12 @@ pub async fn c3_x2_a_run_the_store_makes_is_given_no_client_tools(h: &Harness) {
 /// carrier given `Some([])` offers none, a picked queued run that had `[a]` now has `[b]`.
 /// Not given (`None`), a new carrier stores `None`, as before.
 pub async fn c1_the_screens_client_tools_go_to_the_run_that_carries_on(h: &Harness) {
-    let tool = |name: &str| ToolSpec::new(name, "a client tool", json!({}));
+    let tool = |name: &str| {
+        ToolSpec::builder(name)
+            .description("a client tool")
+            .parameters(json!({}))
+            .build()
+    };
     let offering = |thread_id: &str, run_id: &str, tools: Vec<ToolSpec>| {
         let mut request = new_run(thread_id, run_id, AGENT, Some(KIM));
         request.request.client_tools = Some(tools);
@@ -1059,7 +1078,12 @@ pub async fn c1_the_screens_client_tools_go_to_the_run_that_carries_on(h: &Harne
 /// C3: the screen's client tools, when given, go to a queued run that reads an answer (a new
 /// one here), not to a running run that reads it.
 pub async fn c3_the_screens_client_tools_go_to_a_queued_reader_only(h: &Harness) {
-    let tool = |name: &str| ToolSpec::new(name, "a client tool", json!({}));
+    let tool = |name: &str| {
+        ToolSpec::builder(name)
+            .description("a client tool")
+            .parameters(json!({}))
+            .build()
+    };
     let answer = async |thread_id: &str| {
         let mut sent = input(thread_id, KIM);
         sent.messages.push(answer_message("m-a", "call-1:q1", "네"));

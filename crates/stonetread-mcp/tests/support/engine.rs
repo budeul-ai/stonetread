@@ -230,6 +230,7 @@ pub fn result_in(request: &ScriptedRequest, call: &ToolCallId) -> String {
             ChatMessage::Tool {
                 tool_call_id,
                 content,
+                ..
             } if tool_call_id == call.as_str() => Some(content.clone()),
             _ => None,
         })

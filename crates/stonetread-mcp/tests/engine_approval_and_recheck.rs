@@ -76,7 +76,7 @@ async fn an_approved_call_runs_and_its_question_shows_the_account() {
     assert_eq!(call.account.as_deref(), Some("jiyoung@example.com"));
     assert_eq!(
         result_in(&pods.request(1), &call.tool_call_id),
-        json!({"approved": true, "result": "hi\n{\"echo\":{\"text\":\"hi\"}}"}).to_string()
+        "hi\n{\"echo\":{\"text\":\"hi\"}}"
     );
     pods.assert_script_used();
 }

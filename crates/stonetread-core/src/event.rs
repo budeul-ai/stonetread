@@ -16,6 +16,7 @@ use crate::id::{Author, MessageId, RunId, ThreadId, ToolCallId};
 use crate::message::StoredMessage;
 use crate::question::{Interrupt, PendingQuestion, QuestionStatus};
 use crate::run::RunStatus;
+use crate::tool::AllowedBy;
 
 /// One thing that happened in a run, as the engine says it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +118,12 @@ pub enum RunEvent {
         call: ToolCallId,
         /// The result.
         content: String,
+        /// How the call came to run, on the result of a call that ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_by: Option<AllowedBy>,
+        /// Who approved it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_by: Option<Author>,
     },
     /// The thread's shared state changed. It carries the whole new value and the whole value
     /// before it, so a translator that keeps nothing can send the difference (`STATE_DELTA`)
@@ -381,10 +388,33 @@ mod tests {
                 name: "progress".into(),
                 value: json!(0.5),
             },
+            RunEvent::ToolResult {
+                message: "m-2".into(),
+                call: "call-1".into(),
+                content: "sent".into(),
+                allowed_by: Some(AllowedBy::Approval),
+                approved_by: Some(Author::user("1")),
+            },
+            RunEvent::ToolResult {
+                message: "m-3".into(),
+                call: "call-2".into(),
+                content: "Not run.".into(),
+                allowed_by: None,
+                approved_by: None,
+            },
         ] {
             let json = serde_json::to_value(&event).unwrap();
             assert_eq!(serde_json::from_value::<RunEvent>(json).unwrap(), event);
         }
+        let plain = serde_json::to_value(RunEvent::ToolResult {
+            message: "m-3".into(),
+            call: "call-2".into(),
+            content: "Not run.".into(),
+            allowed_by: None,
+            approved_by: None,
+        })
+        .unwrap();
+        assert!(plain.get("allowed_by").is_none() && plain.get("approved_by").is_none());
         let json = serde_json::to_value(RunEvent::RunFailed {
             code: ErrorCode::TooManySteps,
             message: String::new(),

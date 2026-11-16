@@ -283,7 +283,7 @@ fn read_response(response: reqwest::Response) -> ModelStream {
 fn wire_message(message: &ChatMessage) -> Value {
     match message {
         ChatMessage::System { content } => json!({ "role": "system", "content": content }),
-        ChatMessage::User { content } => json!({ "role": "user", "content": content }),
+        ChatMessage::User { content, .. } => json!({ "role": "user", "content": content }),
         ChatMessage::Assistant {
             content,
             tool_calls,
@@ -308,6 +308,7 @@ fn wire_message(message: &ChatMessage) -> Value {
         ChatMessage::Tool {
             tool_call_id,
             content,
+            ..
         } => {
             json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content })
         }
@@ -670,11 +671,10 @@ mod tests {
                     ChatMessage::tool("call_a", "맑음"),
                 ],
             )
-            .tools([ToolSpec::new(
-                "get_weather",
-                "weather",
-                json!({ "type": "object" }),
-            )])
+            .tools([ToolSpec::builder("get_weather")
+                .description("weather")
+                .parameters(json!({ "type": "object" }))
+                .build()])
             .params(
                 ModelParams::new()
                     .temperature(0.5)
@@ -863,5 +863,57 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_mark_does_not_change_the_request_body() {
+        use stonetread_core::model::FrameworkMessage;
+
+        let provider = OpenAiCompatible::new("qwen", "https://example.test/v1/", "key").unwrap();
+        let marked = ModelRequest::new(
+            "qwen3.7-plus",
+            [
+                ChatMessage::system("be brief"),
+                ChatMessage::User {
+                    content: "[Passed on by the framework] note".into(),
+                    framework: Some(FrameworkMessage::HiddenMessage),
+                },
+                ChatMessage::Assistant {
+                    content: String::new(),
+                    tool_calls: vec![ToolCallRequest::new("call_a", "get_weather", "{}")],
+                },
+                ChatMessage::Tool {
+                    tool_call_id: "call_a".into(),
+                    content: "Not run.".into(),
+                    framework: Some(FrameworkMessage::StandInResult),
+                },
+                ChatMessage::User {
+                    content: "Continue.".into(),
+                    framework: Some(FrameworkMessage::Continue),
+                },
+            ],
+        );
+        let plain = ModelRequest::new(
+            "qwen3.7-plus",
+            [
+                ChatMessage::system("be brief"),
+                ChatMessage::user("[Passed on by the framework] note"),
+                ChatMessage::Assistant {
+                    content: String::new(),
+                    tool_calls: vec![ToolCallRequest::new("call_a", "get_weather", "{}")],
+                },
+                ChatMessage::tool("call_a", "Not run."),
+                ChatMessage::user("Continue."),
+            ],
+        );
+        let (marked_body, plain_body) = (provider.body(&marked), provider.body(&plain));
+        assert_eq!(marked_body, plain_body);
+        assert_eq!(
+            serde_json::to_vec(&marked_body).unwrap(),
+            serde_json::to_vec(&plain_body).unwrap()
+        );
+        for message in marked_body["messages"].as_array().unwrap() {
+            assert!(message.get("framework").is_none(), "{message}");
+        }
     }
 }

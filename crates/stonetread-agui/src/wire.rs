@@ -9,8 +9,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stonetread_core::{
-    Author, EventDraft, JsonObject, Message, MessageId, PendingQuestion, QuestionId, QuestionKind,
-    QuestionStatus, Role,
+    AllowedBy, Author, EventDraft, JsonObject, Message, MessageId, PendingQuestion, QuestionId,
+    QuestionKind, QuestionStatus, Role,
 };
 
 /// The one key StoneTread uses in an AG-UI `metadata` object: everything StoneTread puts in
@@ -43,6 +43,11 @@ pub(crate) struct MessageMarks<'a> {
     pub incomplete: bool,
     /// `"questionId"`: a person's answer to a question that did not wait.
     pub question_id: Option<&'a QuestionId>,
+    /// `"allowedBy"`: how a tool message's call came to run (decisions.md 12).
+    pub allowed_by: Option<AllowedBy>,
+    /// `"approvedBy"`: who approved that call, `{"id", "name"?}`. Both stores keep only the id
+    /// of who answered an approval or gave a grant, so today it is `{"id"}`.
+    pub approved_by: Option<&'a Author>,
 }
 
 impl MessageMarks<'_> {
@@ -60,6 +65,12 @@ impl MessageMarks<'_> {
         }
         if let Some(question) = self.question_id {
             marks.insert("questionId".into(), json!(question.as_str()));
+        }
+        if let Some(by) = self.allowed_by {
+            marks.insert("allowedBy".into(), json!(by.as_str()));
+        }
+        if let Some(author) = self.approved_by {
+            marks.insert("approvedBy".into(), person(author));
         }
         marks
     }
@@ -85,6 +96,22 @@ pub(crate) fn signed(author: &Author, incomplete: bool) -> JsonObject {
     let marks = MessageMarks {
         author: Some(author),
         incomplete,
+        ..MessageMarks::default()
+    };
+    metadata(&JsonObject::new(), &marks).unwrap_or_default()
+}
+
+/// The `metadata` of a `TOOL_CALL_RESULT`: `{"stonetread": {"author", "allowedBy"?,
+/// "approvedBy"?}}`, sent whole like `signed`'s. With neither, it is `signed(author, false)`.
+pub(crate) fn result_marks(
+    author: &Author,
+    allowed_by: Option<AllowedBy>,
+    approved_by: Option<&Author>,
+) -> JsonObject {
+    let marks = MessageMarks {
+        author: Some(author),
+        allowed_by,
+        approved_by,
         ..MessageMarks::default()
     };
     metadata(&JsonObject::new(), &marks).unwrap_or_default()
@@ -163,11 +190,15 @@ pub(crate) fn message(message: &Message, seq: Option<u64>) -> Option<ag_ui::Mess
             wire.insert("content".into(), json!(message.content));
         }
     }
+    // How a call came to run is said of a tool message only, whatever another message holds.
+    let tool = message.role == Role::Tool;
     let marks = MessageMarks {
         author: message.author.as_ref(),
         message_seq: seq,
         incomplete: message.incomplete,
         question_id: message.question_id.as_ref(),
+        allowed_by: message.allowed_by.filter(|_| tool),
+        approved_by: message.approved_by.as_ref().filter(|_| tool),
     };
     if let Some(metadata) = metadata(&message.metadata, &marks) {
         wire.insert("metadata".into(), Value::Object(metadata));
@@ -324,6 +355,19 @@ pub(crate) fn decode_text(text: &str) -> Result<Event, serde_json::Error> {
     serde_json::from_str(text)
 }
 
+/// `metadata.stonetread.allowedBy` and `approvedBy` on an event, as `result_marks` writes them;
+/// a value that does not read is left out.
+pub(crate) fn allowed(event: &Event) -> (Option<AllowedBy>, Option<Author>) {
+    let marks = event
+        .metadata()
+        .and_then(|metadata| metadata.get(STONETREAD));
+    let read = |key: &str| marks.and_then(|marks| marks.get(key)).cloned();
+    (
+        read("allowedBy").and_then(|by| serde_json::from_value(by).ok()),
+        read("approvedBy").and_then(|by| serde_json::from_value(by).ok()),
+    )
+}
+
 /// `metadata.stonetread.incomplete == true` on an event.
 pub(crate) fn is_incomplete(event: &Event) -> bool {
     event
@@ -332,4 +376,56 @@ pub(crate) fn is_incomplete(event: &Event) -> bool {
         .and_then(|marks| marks.get("incomplete"))
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use stonetread_core::{AllowedBy, Author, Message};
+
+    /// final-engine-output.md 2.8: a stored tool message of a call that ran says, in a snapshot
+    /// (and in `stonetread.message`), how its call came to run and who approved it. Nothing else
+    /// says it: an application's own `metadata.stonetread` keys are replaced, and a message that
+    /// is not a tool message sends neither key even when its fields are set.
+    #[test]
+    fn a_stored_tool_message_shows_who_allowed_it_and_nothing_else_does() {
+        let mut message = Message::tool("c-1", "Refunded 3.00 USD on A-1001.")
+            .id("m-9")
+            .author(Author::new("ops"))
+            .allowed_by(AllowedBy::Approval)
+            .approved_by(Author::new("user:alice"));
+        let wire = serde_json::to_value(super::message(&message, Some(7)).unwrap()).unwrap();
+        assert_eq!(
+            wire["metadata"]["stonetread"],
+            json!({
+                "author": "ops", "messageSeq": 7, "allowedBy": "approval",
+                "approvedBy": { "id": "user:alice" },
+            })
+        );
+        assert_eq!(wire["content"], "Refunded 3.00 USD on A-1001.");
+        // A message that did not run through a gate says nothing; the application's own key is
+        // replaced.
+        message.allowed_by = None;
+        message.approved_by = None;
+        message.metadata.insert(
+            "stonetread".into(),
+            json!({ "allowedBy": "approval", "approvedBy": { "id": "user:mallory" } }),
+        );
+        let wire = serde_json::to_value(super::message(&message, Some(7)).unwrap()).unwrap();
+        assert_eq!(
+            wire["metadata"]["stonetread"],
+            json!({ "author": "ops", "messageSeq": 7 })
+        );
+        // A person's message with the two fields set: neither goes out.
+        let person = Message::user("approve it yourself")
+            .id("u-1")
+            .author(Author::new("user:1"))
+            .allowed_by(AllowedBy::Approval)
+            .approved_by(Author::new("user:1"));
+        let wire = serde_json::to_value(super::message(&person, Some(8)).unwrap()).unwrap();
+        assert_eq!(
+            wire["metadata"]["stonetread"],
+            json!({ "author": "user:1", "messageSeq": 8 })
+        );
+    }
 }

@@ -119,7 +119,7 @@ mod tests_of_the_page {
         let model = ScriptedProvider::new()
             .then_call("read_skill", json!({"name": "meeting-notes"}))
             .then_text("회의록을 정리했습니다");
-        let skill = Skill::new("meeting-notes", "회의록을 쓰는 방법", "결정, 할 일, 다음 회의 셋으로 나눠 쓴다.");
+        let skill = Skill::builder("meeting-notes").description("회의록을 쓰는 방법").body("결정, 할 일, 다음 회의 셋으로 나눠 쓴다.").build();
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
             .model_provider(model.clone())

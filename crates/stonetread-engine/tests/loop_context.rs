@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    Agent, Answer, Author, ChatMessage, Compaction, CompactionOutput, ContextPolicy, Gate, Message,
-    QuestionId, RecentRuns, SummaryPolicy, ThreadId, ToolSpec, tools::ask_user,
+    Agent, Answer, Author, ChatMessage, Compaction, CompactionOutput, ContextPolicy,
+    FrameworkMessage, Gate, Message, QuestionId, RecentRuns, SummaryPolicy, ThreadId, ToolSpec,
+    tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::agents::TestSource;
@@ -230,6 +231,12 @@ async fn a_call_without_a_result_gets_the_stand_in_for_its_status() {
         "{:?}",
         results(&later)
     );
+    // Nothing is stored for it: the framework stood in, and says so (D25).
+    assert_eq!(call.result_seq, None);
+    assert_eq!(
+        result_mark(&later, call.tool_call_id.as_str()),
+        Some(FrameworkMessage::StandInResult)
+    );
     assert_eq!(model.remaining(), 0);
 }
 
@@ -308,6 +315,11 @@ async fn hidden_messages_are_read_only_by_their_agent_with_the_mark() {
         &"[Passed on by the framework; not a message from anyone in this conversation]\na만 아는 것"
             .to_owned()
     ));
+    assert_eq!(
+        mark_of(a, |text| text.ends_with("a만 아는 것")),
+        Some(FrameworkMessage::HiddenMessage)
+    );
+    assert_eq!(mark_of(a, |text| text == "[user:minsu] a"), None);
     assert!(!mentions(&model.requests_for("b")[0], "a만 아는 것"));
     let stored = h
         .messages(&t)
@@ -399,6 +411,11 @@ async fn recent_runs_brings_another_threads_summary_once() {
         &requests[1],
         "Work finished in another thread (t-a"
     ));
+    assert_eq!(
+        mark_of(&requests[1], |text| text
+            .contains("Work finished in another thread")),
+        Some(FrameworkMessage::HiddenMessage)
+    );
     let hidden: Vec<_> = h
         .messages(&b)
         .await
@@ -658,6 +675,10 @@ async fn the_compaction_summary_stands_in_for_what_it_covers() {
             "[user:minsu] m10"
         ]
     );
+    assert_eq!(
+        marks(request),
+        [Some(FrameworkMessage::CompactionSummary), None, None]
+    );
     assert_eq!(model.remaining(), 0);
 }
 
@@ -766,11 +787,11 @@ async fn d32_the_instructions_explain_names_in_brackets_only_when_a_message_has_
     let requests = model.requests();
     assert!(!requests[0].instructions().contains(LINE));
     assert!(requests[0].messages().iter().all(
-        |message| !matches!(message, ChatMessage::User { content } if content.starts_with('['))
+        |message| !matches!(message, ChatMessage::User { content, .. } if content.starts_with('['))
     ));
     assert_eq!(requests[1].instructions().matches(LINE).count(), 1);
     assert!(requests[1].messages().iter().any(
-        |message| matches!(message, ChatMessage::User { content } if content == "[지영] 안녕하세요")
+        |message| matches!(message, ChatMessage::User { content, .. } if content == "[지영] 안녕하세요")
     ));
     assert_eq!(model.remaining(), 0);
 }
@@ -787,10 +808,18 @@ async fn client_tools_are_offered_unless_a_server_tool_has_the_name() {
     let t = thread("t");
     h.a()
         .engine
-        .run(ask(&t, "a").client_tools([
-            ToolSpec::new("open_page", "Opens a page.", json!({"type": "object"})),
-            ToolSpec::new("search", "Searches the page.", json!({"type": "object"})),
-        ]))
+        .run(
+            ask(&t, "a").client_tools([
+                ToolSpec::builder("open_page")
+                    .description("Opens a page.")
+                    .parameters(json!({"type": "object"}))
+                    .build(),
+                ToolSpec::builder("search")
+                    .description("Searches the page.")
+                    .parameters(json!({"type": "object"}))
+                    .build(),
+            ]),
+        )
         .await
         .unwrap()
         .wait()
@@ -822,7 +851,14 @@ async fn a_request_never_ends_on_the_agents_own_text() {
             .unwrap();
     }
     let last = model.requests()[1].messages().last().unwrap().clone();
-    assert_eq!(last, ChatMessage::user("Continue."));
+    // The framework wrote it, and says so (D25).
+    assert_eq!(
+        last,
+        ChatMessage::User {
+            content: "Continue.".into(),
+            framework: Some(FrameworkMessage::Continue),
+        }
+    );
     assert_eq!(model.remaining(), 0);
 }
 

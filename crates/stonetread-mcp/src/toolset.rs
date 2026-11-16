@@ -782,13 +782,12 @@ impl McpToolset {
             passed_on.open_world = hints.open_world_hint;
             passed_on
         });
-        ToolsetTool::new(
-            tool.name.to_string(),
-            tool.description.as_deref().unwrap_or_default(),
-            Value::Object((*tool.input_schema).clone()),
-        )
-        .annotations(hints.unwrap_or_default())
-        .idempotent(self.idempotent.contains(tool.name.as_ref()))
+        ToolsetTool::builder(tool.name.to_string())
+            .description(tool.description.as_deref().unwrap_or_default())
+            .input_schema(Value::Object((*tool.input_schema).clone()))
+            .build()
+            .annotations(hints.unwrap_or_default())
+            .idempotent(self.idempotent.contains(tool.name.as_ref()))
     }
 
     async fn list(

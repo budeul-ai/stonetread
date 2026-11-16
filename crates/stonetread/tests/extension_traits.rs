@@ -350,11 +350,10 @@ impl Toolset for Echoes {
         _start: &'a RunStart,
     ) -> BoxFuture<'a, Result<ToolsetListing, ToolsetCallError>> {
         Box::pin(async {
-            Ok(ToolsetListing::new([ToolsetTool::new(
-                "echo",
-                "Echoes.",
-                json!({ "type": "object" }),
-            )]))
+            Ok(ToolsetListing::new([ToolsetTool::builder("echo")
+                .description("Echoes.")
+                .input_schema(json!({ "type": "object" }))
+                .build()]))
         })
     }
 
@@ -524,12 +523,10 @@ struct Clock;
 
 impl IntoTool for Clock {
     fn into_tool(self) -> Tool {
-        Tool::function(
-            "clock",
-            "Tells the time.",
-            json!({ "type": "object" }),
-            |_cx, _| async { Ok::<_, ToolError>("정오") },
-        )
+        Tool::builder("clock")
+            .description("Tells the time.")
+            .input_schema(json!({ "type": "object" }))
+            .function(|_cx, _| async { Ok::<_, ToolError>("정오") })
     }
 }
 

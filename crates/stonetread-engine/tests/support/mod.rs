@@ -742,6 +742,46 @@ pub fn texts(request: &stonetread_model_provider::scripted::ScriptedRequest) -> 
         .collect()
 }
 
+/// The framework's mark on each message after the system messages (D25).
+pub fn marks(
+    request: &stonetread_model_provider::scripted::ScriptedRequest,
+) -> Vec<Option<stonetread_core::FrameworkMessage>> {
+    request
+        .messages()
+        .iter()
+        .map(stonetread_core::ChatMessage::framework)
+        .collect()
+}
+
+/// The mark of the one message of the request whose text `found` picks; fails the test when no
+/// message does.
+pub fn mark_of(
+    request: &stonetread_model_provider::scripted::ScriptedRequest,
+    found: impl Fn(&str) -> bool,
+) -> Option<stonetread_core::FrameworkMessage> {
+    request
+        .messages()
+        .iter()
+        .find(|message| found(message.text()))
+        .unwrap_or_else(|| panic!("no such message in {:?}", texts(request)))
+        .framework()
+}
+
+/// The mark of the `Tool` message that answers `call` (D25).
+pub fn result_mark(
+    request: &stonetread_model_provider::scripted::ScriptedRequest,
+    call: &str,
+) -> Option<stonetread_core::FrameworkMessage> {
+    request
+        .messages()
+        .iter()
+        .find(|message| {
+            matches!(message, stonetread_core::ChatMessage::Tool { tool_call_id, .. } if tool_call_id == call)
+        })
+        .unwrap_or_else(|| panic!("no result for {call}"))
+        .framework()
+}
+
 /// Whether some message of the request contains `needle`.
 pub fn mentions(
     request: &stonetread_model_provider::scripted::ScriptedRequest,
@@ -764,6 +804,7 @@ pub fn results(
             stonetread_core::ChatMessage::Tool {
                 tool_call_id,
                 content,
+                ..
             } => Some((tool_call_id.clone(), content.clone())),
             _ => None,
         })

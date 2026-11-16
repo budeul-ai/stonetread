@@ -38,11 +38,10 @@ pub struct TestToolset {
 
 /// A tool of a toolset with an object schema of these string properties.
 pub fn toolset_tool(name: &str, properties: &[&str]) -> ToolsetTool {
-    ToolsetTool::new(
-        name,
-        format!("The {name} tool."),
-        super::tools::schema(properties),
-    )
+    ToolsetTool::builder(name)
+        .description(format!("The {name} tool."))
+        .input_schema(super::tools::schema(properties))
+        .build()
 }
 
 impl TestToolset {
@@ -119,7 +118,10 @@ impl TestToolset {
         let mut state = self.state();
         for listed in &mut state.tools {
             if listed.name() == tool {
-                *listed = ToolsetTool::new(tool, listed.description(), schema.clone());
+                *listed = ToolsetTool::builder(tool)
+                    .description(listed.description())
+                    .input_schema(schema.clone())
+                    .build();
             }
         }
     }

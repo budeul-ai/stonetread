@@ -83,6 +83,16 @@ async fn a_request_over_the_trigger_is_compacted_before_it_is_sent() {
     );
     assert_empty(&requests[0].tool_names());
     assert_eq!(requests[0].request.params.thinking, Some(false));
+    // The conversation written out for the summary is the framework's own message (D25).
+    assert_eq!(
+        requests[0].request.messages[0].framework(),
+        None,
+        "the system message"
+    );
+    assert_eq!(
+        marks(&requests[0]),
+        [Some(stonetread_core::FrameworkMessage::CompactionInput)]
+    );
     assert_eq!(
         texts(&requests[1])[0],
         "The conversation before this point, summarized:\n앞부분 요약"
@@ -92,6 +102,77 @@ async fn a_request_over_the_trigger_is_compacted_before_it_is_sent() {
     assert_eq!(calls[0].purpose, ModelCallPurpose::Step);
     assert_eq!(calls[1].purpose, ModelCallPurpose::Compaction);
     assert_eq!(model.remaining(), 0);
+}
+
+/// D25, place 6: when what is summarized ends on the agent's own answer, the summary request
+/// leaves the framework's "continue" message out; it is found by its mark, not its text.
+#[tokio::test]
+async fn the_summary_request_leaves_the_continue_message_out() {
+    let model = ScriptedProvider::new()
+        .spec(ModelSpec::new().context_window(2_000))
+        .then_text("앞부분 요약")
+        .then_text("done");
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    let line = |i: usize| format!("{i}: {}", "가".repeat(100));
+    let mut long: Vec<Message> = (1..=9).map(|i| said("minsu", &line(i))).collect();
+    long.push(Message::assistant(line(10)).author(stonetread_core::Author::new("a")));
+    long.extend((11..=30).map(|i| said("minsu", &line(i))));
+    h.a().engine.append(&t, long).await.unwrap();
+    h.a()
+        .engine
+        .run(ask(&t, "a"))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let requests = model.requests();
+    let summarized = requests[0].messages()[0].text().to_owned();
+    let last = summarized.rsplit("\n\n").next().unwrap();
+    assert!(
+        last.starts_with("assistant: 10: "),
+        "what is summarized ends on the agent's own answer: {last}"
+    );
+    assert!(!summarized.contains("user: Continue."), "{summarized}");
+    assert_eq!(model.remaining(), 0);
+}
+
+/// The case that tells the mark from the text (the review of 2026-11-17, item 5): an
+/// application's own message whose text is exactly "Continue." is part of the conversation, so
+/// the summary input keeps it, as the last thing it holds.
+#[tokio::test]
+async fn an_applications_continue_message_stays_in_the_summary_input() {
+    for own in [
+        Message::system("Continue."),
+        Message::developer("Continue."),
+    ] {
+        let model = ScriptedProvider::new()
+            .spec(ModelSpec::new().context_window(2_000))
+            .then_text("앞부분 요약")
+            .then_text("done");
+        let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+        let t = thread("t");
+        let line = |i: usize| format!("{i}: {}", "가".repeat(100));
+        let mut long: Vec<Message> = (1..=9).map(|i| said("minsu", &line(i))).collect();
+        long.push(own);
+        long.extend((11..=30).map(|i| said("minsu", &line(i))));
+        h.a().engine.append(&t, long).await.unwrap();
+        h.a()
+            .engine
+            .run(ask(&t, "a"))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let summarized = model.requests()[0].messages()[0].text().to_owned();
+        assert!(
+            summarized.ends_with("user: Continue."),
+            "the application's message is kept: {summarized}"
+        );
+        assert_eq!(model.remaining(), 0);
+    }
 }
 
 #[tokio::test]

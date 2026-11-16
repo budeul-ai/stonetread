@@ -686,6 +686,57 @@ pub async fn s5_a_result_is_stored_once(h: &Harness) {
     assert_eq!(tool_messages[0].tool_call_id, Some("call-1".into()));
 }
 
+/// S5: how a call came to run, on its result's tool message (`allowed_by`, `approved_by`),
+/// reads back as written, from `messages()` and from `conversation()`; a result without them
+/// reads back with both `None`.
+pub async fn s5_a_results_allowed_by_and_approved_by_read_back(h: &Harness) {
+    let mut writer = with_call(h).await;
+    writer.call(&*h.store, "a-2", &["call-2"]).await;
+    let approver = stonetread_core::Author::new("user:1").name("민수");
+    let mut by_approval = result("call-1", &[Pending], Succeeded);
+    by_approval.result = Some(
+        Message::tool("call-1", "보냈다")
+            .id("result-call-1")
+            .allowed_by(AllowedBy::Approval)
+            .approved_by(approver.clone()),
+    );
+    let plain = result("call-2", &[Pending], Succeeded);
+    writer
+        .update_calls(&*h.store, vec![by_approval, plain])
+        .await;
+
+    // `Author`'s `==` compares ids only: the display name is compared on its own.
+    let read = |messages: Vec<stonetread_core::StoredMessage>| {
+        let of = |id: &str| {
+            messages
+                .iter()
+                .find(|message| message.id == id)
+                .map(|message| {
+                    (
+                        message.allowed_by,
+                        message.approved_by.as_ref().map(|author| {
+                            (
+                                author.id().to_owned(),
+                                author.display_name().map(str::to_owned),
+                            )
+                        }),
+                    )
+                })
+        };
+        (of("result-call-1"), of("result-call-2"))
+    };
+    let expected = (
+        Some((
+            Some(AllowedBy::Approval),
+            Some((approver.id().to_owned(), Some("민수".to_owned()))),
+        )),
+        Some((None, None)),
+    );
+    assert_eq!(read(messages(h, "t-1").await), expected);
+    let conversation = h.store.conversation(&thread("t-1")).await.unwrap();
+    assert_eq!(read(conversation.messages), expected);
+}
+
 /// S5: a result whose message id the thread already has, for a call without a result, is
 /// `INVALID_ARGUMENT` (unlike K4), and nothing is written: a call never becomes final without
 /// its result.

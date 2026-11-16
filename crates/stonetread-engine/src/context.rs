@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use stonetread_core::{
-    AgentKey, AgentSnapshot, ChatMessage, CompactionRecord, Message, ModelParams, ModelRequest,
-    QuestionId, QuestionRecord, Role, StoredMessage, ToolCallId, ToolCallRecord, ToolCallRequest,
-    ToolSpec,
+    AgentKey, AgentSnapshot, ChatMessage, CompactionRecord, FrameworkMessage, Message, ModelParams,
+    ModelRequest, QuestionId, QuestionRecord, Role, StoredMessage, ToolCallId, ToolCallRecord,
+    ToolCallRequest, ToolSpec,
 };
 
 use crate::sentences::{
@@ -54,10 +54,10 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
         mark
     };
     if let Some(compaction) = input.compaction {
-        messages.push(ChatMessage::user(format!(
-            "{COMPACTION_PREFIX}{}",
-            compaction.summary
-        )));
+        messages.push(framework_message(
+            FrameworkMessage::CompactionSummary,
+            format!("{COMPACTION_PREFIX}{}", compaction.summary),
+        ));
         if let Some(kept) = input.kept {
             messages.push(ChatMessage::user(format!(
                 "{}{}{}",
@@ -74,10 +74,10 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
         }
         if !message.visible {
             // Hidden messages for this agent (memory.md).
-            messages.push(ChatMessage::user(format!(
-                "{HIDDEN_PREFIX}{}",
-                message.content
-            )));
+            messages.push(framework_message(
+                FrameworkMessage::HiddenMessage,
+                format!("{HIDDEN_PREFIX}{}", message.content),
+            ));
             continue;
         }
         let own = message
@@ -108,10 +108,7 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
                 // The block: one result per call, right after it, in call order (runtime.md:
                 // "결과는 바로 뒤에 오고, 사이에 저장된 것은 덩어리 뒤로 옮기며").
                 for call in &message.tool_calls {
-                    messages.push(ChatMessage::tool(
-                        call.id.to_string(),
-                        result_of(input, &call.id),
-                    ));
+                    messages.push(result_message(input, &call.id));
                 }
             }
             Role::Assistant => {
@@ -139,7 +136,10 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
     // A request never ends on the agent's own answer (carried over from the trial, 7A.19).
     if matches!(messages.last(), Some(ChatMessage::Assistant { tool_calls, .. }) if tool_calls.is_empty())
     {
-        messages.push(ChatMessage::user(CONTINUE));
+        messages.push(framework_message(
+            FrameworkMessage::Continue,
+            CONTINUE.to_owned(),
+        ));
     }
     messages[0] = ChatMessage::system(system_text(input, !marks.is_empty()));
     let request = ModelRequest::new(input.model, messages)
@@ -220,15 +220,30 @@ fn answering_prefix(input: &ContextInput<'_>, stored: &StoredMessage) -> String 
         .map_or_else(String::new, |question| answering(&question.body.message))
 }
 
-/// The call's stored result, or the stand-in of brief 6.3.
-fn result_of(input: &ContextInput<'_>, call: &ToolCallId) -> String {
+/// The call's stored result, or the stand-in of brief 6.3 marked as one (D25). A sentence the
+/// framework stored as the call's result is its result, and is not marked.
+fn result_message(input: &ContextInput<'_>, call: &ToolCallId) -> ChatMessage {
+    let stand_in = |content: String| ChatMessage::Tool {
+        tool_call_id: call.to_string(),
+        content,
+        framework: Some(FrameworkMessage::StandInResult),
+    };
     let Some(record) = input.calls.get(call) else {
-        return NOT_RUN.to_owned();
+        return stand_in(NOT_RUN.to_owned());
     };
     if let Some(result) = record.result_seq.and_then(|seq| input.results.get(&seq)) {
-        return result.message.content.clone();
+        return ChatMessage::tool(call.to_string(), result.message.content.clone());
     }
-    crate::carrying::stand_in(record, input.questions)
+    stand_in(crate::carrying::stand_in(record, input.questions))
+}
+
+/// A user-role message the framework writes itself, marked as which one (D25). The text is
+/// what the model reads, with or without the mark.
+pub(crate) fn framework_message(kind: FrameworkMessage, content: String) -> ChatMessage {
+    ChatMessage::User {
+        content,
+        framework: Some(kind),
+    }
 }
 
 /// The token count of a request (brief 2.5; 7A.21): a third of the UTF-8 bytes, rounded up, per
@@ -267,12 +282,44 @@ mod tests {
                 },
             ],
         )
-        .tools([ToolSpec::new("t", "d", serde_json::json!({}))]);
+        .tools([ToolSpec::builder("t")
+            .description("d")
+            .parameters(serde_json::json!({}))
+            .build()]);
         let spec = serde_json::to_string(&request.tools[0]).unwrap().len();
         // 3 + (4 + 2) + (4 + 1 + 3 + 2) + ceil(spec / 3)
         assert_eq!(
             token_count(&request),
             19 + u64::try_from(spec.div_ceil(3)).unwrap()
         );
+    }
+
+    /// D25: the mark is not text the model reads, so the token count does not see it.
+    #[test]
+    fn the_token_count_does_not_see_the_mark() {
+        let request = |marked: bool| {
+            let mark = |kind| marked.then_some(kind);
+            ModelRequest::new(
+                "m",
+                [
+                    ChatMessage::system("abc"),
+                    ChatMessage::User {
+                        content: "Continue.".into(),
+                        framework: mark(FrameworkMessage::Continue),
+                    },
+                    ChatMessage::User {
+                        content: "숨은 것".into(),
+                        framework: mark(FrameworkMessage::HiddenMessage),
+                    },
+                    ChatMessage::Tool {
+                        tool_call_id: "c".into(),
+                        content: "Not run".into(),
+                        framework: mark(FrameworkMessage::StandInResult),
+                    },
+                ],
+            )
+        };
+        assert_ne!(request(true), request(false));
+        assert_eq!(token_count(&request(true)), token_count(&request(false)));
     }
 }

@@ -105,15 +105,13 @@ impl AgentResolver for Resolver {
 
 /// `send_mail`, which needs an approval that may be remembered.
 fn send_mail() -> Tool {
-    Tool::function(
-        "send_mail",
-        "Sends a mail.",
-        json!({ "type": "object", "properties": { "to": { "type": "string" } }, "required": ["to"] }),
-        |_cx, args| async move {
+    Tool::builder("send_mail")
+        .description("Sends a mail.")
+        .input_schema(json!({ "type": "object", "properties": { "to": { "type": "string" } }, "required": ["to"] }))
+        .function(|_cx, args| async move {
             Ok::<_, ToolError>(format!("sent to {}", args["to"].as_str().unwrap_or("?")))
-        },
-    )
-    .gate(|_args, _cx| stonetread_core::Gate::approval("Send this mail?").remember("mail.send"))
+        })
+        .gate(|_args, _cx| stonetread_core::Gate::approval("Send this mail?").remember("mail.send"))
 }
 
 impl App {

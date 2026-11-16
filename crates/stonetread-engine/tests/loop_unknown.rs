@@ -32,7 +32,7 @@ fn minsu() -> Author {
 }
 
 /// How the held tool `t` comes to run.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Allowed {
     Gate,
     Approval,
@@ -167,13 +167,33 @@ async fn e20_a_call_running_at_a_takeover_becomes_unknown(backend: Backend) {
 
 #[tokio::test]
 async fn e21_an_idempotent_call_is_run_again_once_whoever_allowed_it() {
-    for allowed in [Allowed::Gate, Allowed::Approval] {
+    for allowed in [Allowed::Gate, Allowed::Approval, Allowed::Grant] {
         let k = killed_while_running(allowed, true, 2, vec![Reply::text("다시 했습니다")]).await;
         let result = k.run.wait().await.unwrap();
         assert_eq!(result.outcome, Outcome::Succeeded);
         let call = call_t(&k.h, &k.t).await;
         assert_eq!((call.retries, call.status), (1, ToolCallStatus::Succeeded));
         assert_eq!(k.count.get(), 2);
+        // Run again by the taker, it reads who let it through as the first run did, and its
+        // result says so (the review of 2026-11-17, item 1).
+        let approver = (allowed != Allowed::Gate).then(|| minsu().id().to_owned());
+        assert_eq!(
+            k.count.approvers(),
+            [approver.clone(), approver.clone()],
+            "what the tool read as cx.approved_by()"
+        );
+        let result =
+            k.h.messages(&k.t)
+                .await
+                .into_iter()
+                .find(|stored| stored.message.tool_call_id.as_ref() == Some(&call.tool_call_id))
+                .unwrap()
+                .message;
+        assert_eq!(
+            result.approved_by.as_ref().map(|by| by.id().to_owned()),
+            approver,
+            "{allowed:?}"
+        );
         assert!(
             k.h.questions(&k.t)
                 .await
@@ -337,9 +357,18 @@ async fn e26_an_approved_retry_runs_once_more_after_the_re_check(backend: Backen
     assert_eq!(call_after.retries, 1);
     assert_eq!(call_after.status, ToolCallStatus::Succeeded);
     assert_eq!(k.count.get(), 2);
+    assert_eq!(result_of(&k.model, 1, &call), "done");
+    // Who let it through is on the stored message: the person who answered the retry (D14).
+    let result =
+        k.h.messages(&k.t)
+            .await
+            .into_iter()
+            .find(|stored| stored.message.tool_call_id.as_ref() == Some(&call.tool_call_id))
+            .unwrap();
+    assert_eq!(result.message.allowed_by, Some(AllowedBy::Approval));
     assert_eq!(
-        result_of(&k.model, 1, &call),
-        json!({"approved": true, "result": "done"}).to_string()
+        result.message.approved_by.as_ref().map(Author::id),
+        Some(minsu().id())
     );
     assert_eq!(k.model.remaining(), 0);
 }
@@ -1024,11 +1053,10 @@ fn unsure() -> (Tool, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = std::sync::Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
-    let tool = Tool::function(
-        "u",
-        "The u tool.",
-        support::tools::schema(&[]),
-        move |_cx, _args| {
+    let tool = Tool::builder("u")
+        .description("The u tool.")
+        .input_schema(support::tools::schema(&[]))
+        .function(move |_cx, _args| {
             let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
             async move {
                 if first {
@@ -1037,8 +1065,7 @@ fn unsure() -> (Tool, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
                     Ok("done".to_owned())
                 }
             }
-        },
-    );
+        });
     (tool, calls)
 }
 
@@ -1282,10 +1309,7 @@ async fn d31_a_retry_that_succeeds_has_no_error() {
         (call.status, call.retries, call.error.as_deref()),
         (ToolCallStatus::Succeeded, 1, None)
     );
-    assert_eq!(
-        result_of(&model, 1, &call),
-        r#"{"approved":true,"result":"done"}"#
-    );
+    assert_eq!(result_of(&model, 1, &call), "done");
     assert_eq!(model.remaining(), 0);
 }
 
@@ -1429,4 +1453,120 @@ async fn two_engines_on_one_unknown_idempotent_call_run_it_once_more() {
         "a's gate, b's and c's re-checks"
     );
     assert_eq!(model.remaining(), 0);
+}
+
+// ---- the review of 2026-11-17, item 2: which results say who let the call through ----
+
+/// The stored result of the thread's call of `t`.
+async fn stored_result_of_t(h: &Harness, t: &ThreadId) -> stonetread_core::Message {
+    let call = call_t(h, t).await;
+    h.messages(t)
+        .await
+        .into_iter()
+        .find(|stored| stored.message.tool_call_id.as_ref() == Some(&call.tool_call_id))
+        .unwrap()
+        .message
+}
+
+/// A tool that says it stopped ran and came back: its result says who let it through, on the
+/// stored message and on the event.
+#[tokio::test]
+async fn a_tool_that_says_it_stopped_says_who_let_it_through() {
+    let hold = support::Hold::new();
+    let (tool, _) = held("t", &hold);
+    let model = ScriptedProvider::new().then_call("t", json!({}));
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(tool.approval()).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(ask(&t, "a").requested_by(minsu()))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a().engine.cancel(&carrier.run_ref()).await.unwrap();
+    assert_eq!(carrier.wait().await.unwrap().outcome, Outcome::Cancelled);
+    assert_eq!(call_t(&h, &t).await.status, ToolCallStatus::Cancelled);
+    let result = stored_result_of_t(&h, &t).await;
+    assert_eq!(result.content, "Stopped: stopped");
+    assert_eq!(result.allowed_by, Some(AllowedBy::Approval));
+    assert_eq!(
+        result.approved_by.as_ref().map(Author::id),
+        Some(minsu().id())
+    );
+    let events = payloads(&h.events(&t).await, "TOOL_RESULT");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["allowed_by"], "approval");
+    assert_eq!(events[0]["approved_by"]["id"], minsu().id());
+}
+
+/// No result came back: the sentences the framework writes for a call whose result is unknown
+/// say nothing about who let it through, whether a stop's finish writes it (a stubborn tool) or
+/// the unknown rules do (a takeover of a call a gate opened).
+#[tokio::test]
+async fn an_unknown_result_says_nothing_about_who_let_the_call_through() {
+    // A stop's finish, for a call a person approved.
+    let hold = support::Hold::new();
+    let (tool, _) = stubborn("t", &hold);
+    let model = ScriptedProvider::new().then_call("t", json!({}));
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .agent(agent("a").tool(tool.approval()).build().unwrap())
+            .grace(Duration::from_millis(20)),
+    )
+    .await;
+    let t = thread("t");
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .run(ask(&t, "a").requested_by(minsu()))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    let carrier = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a().engine.cancel(&carrier.run_ref()).await.unwrap();
+    assert_eq!(carrier.wait().await.unwrap().outcome, Outcome::Cancelled);
+    hold.release();
+    assert_eq!(call_t(&h, &t).await.allowed_by, Some(AllowedBy::Approval));
+    let result = stored_result_of_t(&h, &t).await;
+    assert_eq!(result.content, UNKNOWN);
+    assert_eq!((result.allowed_by, result.approved_by), (None, None));
+
+    // The unknown rules, at a takeover.
+    let k = killed_while_running(Allowed::Gate, false, 2, vec![Reply::text("모릅니다")]).await;
+    k.run.wait().await.unwrap();
+    let result = stored_result_of_t(&k.h, &k.t).await;
+    assert_eq!(result.content, UNKNOWN);
+    assert_eq!((result.allowed_by, result.approved_by), (None, None));
+    for payload in payloads(&k.h.events(&k.t).await, "TOOL_RESULT") {
+        let object = payload.as_object().unwrap();
+        assert!(
+            !object.contains_key("allowed_by") && !object.contains_key("approved_by"),
+            "{payload}"
+        );
+    }
 }

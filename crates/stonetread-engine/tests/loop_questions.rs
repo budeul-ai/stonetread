@@ -272,11 +272,10 @@ async fn asked_and_ended(
             ask(&t, "a")
                 .message(said("minsu", "준비해 줘"))
                 .requested_by(person("minsu"))
-                .client_tools([ToolSpec::new(
-                    "open_page",
-                    "Opens.",
-                    json!({"type": "object"}),
-                )]),
+                .client_tools([ToolSpec::builder("open_page")
+                    .description("Opens.")
+                    .parameters(json!({"type": "object"}))
+                    .build()]),
         )
         .await
         .unwrap();
@@ -498,11 +497,10 @@ async fn a_re_pointed_reader_takes_the_new_asking_runs_client_tools() {
             ask(&t, "a")
                 .message(said("minsu", "메일 보내 줘"))
                 .requested_by(person("minsu"))
-                .client_tools([ToolSpec::new(
-                    "close_page",
-                    "Closes.",
-                    json!({"type": "object"}),
-                )]),
+                .client_tools([ToolSpec::builder("close_page")
+                    .description("Closes.")
+                    .parameters(json!({"type": "object"}))
+                    .build()]),
         )
         .await
         .unwrap();

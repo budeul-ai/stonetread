@@ -28,18 +28,17 @@ pub struct ToolsetTool {
 }
 
 impl ToolsetTool {
-    /// A tool by its bare name (without the toolset's prefix).
-    pub fn new(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        input_schema: Value,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            description: description.into(),
-            input_schema,
-            annotations: ToolAnnotations::default(),
-            idempotent: false,
+    /// Starts a tool as its server describes it, by its bare name (without the toolset's
+    /// prefix).
+    pub fn builder(name: impl Into<String>) -> ToolsetToolBuilder {
+        ToolsetToolBuilder {
+            tool: Self {
+                name: name.into(),
+                description: String::new(),
+                input_schema: crate::model::no_arguments_schema(),
+                annotations: ToolAnnotations::default(),
+                idempotent: false,
+            },
         }
     }
 
@@ -86,6 +85,42 @@ impl ToolsetTool {
     #[must_use]
     pub fn is_idempotent(&self) -> bool {
         self.idempotent
+    }
+}
+
+/// The question an approval asks when it has nothing more to say: "Run {name}?". The toolset
+/// default's message, and a server tool's whose description is empty.
+pub(crate) fn run_question(name: &str) -> String {
+    format!("Run {name}?")
+}
+
+/// Builds a [`ToolsetTool`]. Without `.description(..)` the description is empty; without
+/// `.input_schema(..)` the tool takes no arguments (`{"type": "object", "properties": {}}`).
+#[derive(Debug, Clone)]
+pub struct ToolsetToolBuilder {
+    tool: ToolsetTool,
+}
+
+impl ToolsetToolBuilder {
+    /// The server's description.
+    #[must_use]
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.tool.description = text.into();
+        self
+    }
+
+    /// A JSON Schema for the arguments.
+    #[must_use]
+    pub fn input_schema(mut self, schema: Value) -> Self {
+        self.tool.input_schema = schema;
+        self
+    }
+
+    /// The tool, with no hints and not idempotent. `.annotations(..)` and `.idempotent(..)`
+    /// on the value set those. Nothing is checked here.
+    #[must_use]
+    pub fn build(self) -> ToolsetTool {
+        self.tool
     }
 }
 
@@ -333,7 +368,7 @@ pub trait Toolset: Send + Sync + 'static {
     /// The toolset's own gate. The default asks for approval on every call, with the message
     /// "Run {toolset}__{tool}?".
     fn gate(&self, tool: &ToolsetTool, _cx: &ToolContext) -> Gate {
-        Gate::approval(format!("Run {}__{}?", self.name(), tool.name()))
+        Gate::approval(run_question(&format!("{}__{}", self.name(), tool.name())))
     }
 
     /// Sends one call. Asking the application for credentials, the retry after a 401, the
@@ -398,7 +433,12 @@ mod tests {
             _start: &'a RunStart,
         ) -> BoxFuture<'a, std::result::Result<ToolsetListing, ToolsetCallError>> {
             futures::future::ready(Ok(ToolsetListing {
-                tools: vec![ToolsetTool::new("search", "Search pages.", json!({}))],
+                tools: vec![
+                    ToolsetTool::builder("search")
+                        .description("Search pages.")
+                        .input_schema(json!({}))
+                        .build(),
+                ],
                 revision: None,
                 stale: false,
             }))
@@ -425,7 +465,10 @@ mod tests {
 
     #[test]
     fn the_default_gate_asks_for_approval() {
-        let tool = ToolsetTool::new("create_page", "Create a page.", json!({}));
+        let tool = ToolsetTool::builder("create_page")
+            .description("Create a page.")
+            .input_schema(json!({}))
+            .build();
         assert_eq!(
             Notion.gate(&tool, &context()),
             Gate::approval("Run notion__create_page?")
@@ -507,7 +550,10 @@ mod tests {
 
     #[test]
     fn a_toolset_tool_keeps_its_hints_and_idempotence() {
-        let tool = ToolsetTool::new("search", "Search.", json!({}))
+        let tool = ToolsetTool::builder("search")
+            .description("Search.")
+            .input_schema(json!({}))
+            .build()
             .annotations(ToolAnnotations {
                 read_only: Some(true),
                 ..ToolAnnotations::default()
@@ -535,7 +581,10 @@ mod tests {
                 open_world: Some(false),
             }
         );
-        let tool = ToolsetTool::new("search", "Search.", json!({ "type": "object" }));
+        let tool = ToolsetTool::builder("search")
+            .description("Search.")
+            .input_schema(json!({ "type": "object" }))
+            .build();
         assert_eq!(
             ToolsetListing::new([tool.clone()])
                 .revision("2025-06-18")
@@ -553,5 +602,30 @@ mod tests {
                 is_error: true,
             }
         );
+    }
+
+    #[test]
+    fn a_toolset_tool_builder_fills_the_defaults() {
+        let tool = ToolsetTool::builder("search").build();
+        assert_eq!(tool.name(), "search");
+        assert_eq!(tool.description(), "");
+        assert_eq!(
+            tool.input_schema(),
+            &json!({ "type": "object", "properties": {} })
+        );
+        assert_eq!(tool.hints(), &ToolAnnotations::default());
+        assert!(!tool.is_idempotent());
+    }
+
+    #[test]
+    fn a_toolset_tool_built_with_setters_reads_back() {
+        let schema = json!({ "type": "object", "properties": { "q": { "type": "string" } } });
+        let tool = ToolsetTool::builder("search")
+            .description("Search the wiki.")
+            .input_schema(schema.clone())
+            .build();
+        assert_eq!(tool.name(), "search");
+        assert_eq!(tool.description(), "Search the wiki.");
+        assert_eq!(tool.input_schema(), &schema);
     }
 }

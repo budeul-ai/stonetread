@@ -4,13 +4,13 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use serde_json::{Value, json};
+use serde_json::Value;
 use stonetread_core::{
-    AllowedBy, Ask, Author, Gate, GateError, GrantId, GrantLookup, Message, MessageId,
+    AllowedBy, Ask, Author, Gate, GateError, GrantId, GrantLookup, GrantQuery, Message, MessageId,
     PostQuestion, Question, QuestionId, QuestionKind, QuestionQuery, QuestionStatus, RunEvent,
     RunId, RunRecord, RunsOn, ToolCall, ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStart,
     ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolContext, ToolContextParts, ToolHost,
@@ -311,6 +311,8 @@ fn result_message(live: &Live, call: &ToolCallId, content: String) -> (Message, 
         message: message.id.clone(),
         call: call.clone(),
         content,
+        allowed_by: None,
+        approved_by: None,
     };
     (message, event)
 }
@@ -330,6 +332,43 @@ impl Batch {
         change.result = Some(message);
         change.error = error;
         change.account = account;
+        self.updates.push(change);
+        self.events.push(event);
+    }
+
+    /// The result of a call that ran and came back (succeeded, failed, or said it stopped): the
+    /// tool's own output, never wrapped, with how the call came to run and who approved it, on
+    /// the message and on the event alike (decisions.md 12, dogfooding D14). `running` to
+    /// `status`.
+    fn ran(
+        &mut self,
+        live: &Live,
+        exec: &Exec,
+        status: ToolCallStatus,
+        content: String,
+        error: Option<String>,
+    ) {
+        let approved_by = match exec.allowed_by {
+            AllowedBy::Approval | AllowedBy::Grant => exec.approved_by.clone(),
+            AllowedBy::Gate => None,
+        };
+        let mut message = Message::tool(exec.key.clone(), content.clone())
+            .id(MessageId::generate())
+            .author(live.author.clone())
+            .allowed_by(exec.allowed_by);
+        if let Some(by) = &approved_by {
+            message = message.approved_by(by.clone());
+        }
+        let event = RunEvent::ToolResult {
+            message: message.id.clone(),
+            call: exec.key.clone(),
+            content,
+            allowed_by: Some(exec.allowed_by),
+            approved_by,
+        };
+        let mut change = update(&exec.key, ToolCallStatus::Running, status);
+        change.result = Some(message);
+        change.error = error;
         self.updates.push(change);
         self.events.push(event);
     }
@@ -745,6 +784,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         signals: live.owned.signals.clone(),
         store: live.owned.store.clone(),
         thread: live.owned.record.thread_id.clone(),
+        told_reserved: AtomicBool::new(false),
     });
     let cx = tool_context(live, exec, exec.approved_by.clone(), Some(host));
     let args = exec.args.clone();
@@ -830,15 +870,6 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
     }
 }
 
-/// The result an approved call that ran is read with (7A.27).
-fn shaped(exec: &Exec, succeeded: bool, content: String) -> String {
-    if exec.allowed_by != AllowedBy::Approval {
-        return content;
-    }
-    let key = if succeeded { "result" } else { "error" };
-    json!({ "approved": true, key: content }).to_string()
-}
-
 /// Runs calls side by side, each in its own task, writing each result as it comes (brief 2.6
 /// step 6). Returns the calls the unknown rules started again.
 // One select over the tasks, the stop's grace and the loss; then the outcome table.
@@ -918,20 +949,12 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
                 };
                 let mut batch = Batch::default();
                 let error = (!succeeded).then(|| content.clone());
-                batch.result(
+                batch.ran(
                     live,
-                    &exec.key,
-                    (ToolCallStatus::Running, status),
-                    shaped(
-                        exec,
-                        succeeded,
-                        limits::tool_result(
-                            content,
-                            live.snapshot.context_policy.tool_result_limit,
-                        ),
-                    ),
+                    exec,
+                    status,
+                    limits::tool_result(content, live.snapshot.context_policy.tool_result_limit),
                     error,
-                    None,
                 );
                 batch.write(live).await
             }
@@ -945,14 +968,15 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
                         ToolCallStatus::Cancelled,
                     ));
                 } else {
-                    // What the tool said reaches the model (review L16, 7A.107).
-                    batch.result(
+                    // What the tool said reaches the model (review L16, 7A.107). It ran and
+                    // came back, so its result says who let it through (the review of
+                    // 2026-11-17, item 2).
+                    batch.ran(
                         live,
-                        &exec.key,
-                        (ToolCallStatus::Running, ToolCallStatus::Cancelled),
+                        exec,
+                        ToolCallStatus::Cancelled,
                         tool_stopped(&message),
                         Some(message),
-                        None,
                     );
                 }
                 batch.write(live).await
@@ -1075,6 +1099,26 @@ async fn unknown_rules(
     }
 }
 
+/// Who gave the grant that let a call through: read by the grant's id among the agent's grants,
+/// revoked ones too (it let the first start through). `None` for a call no grant let through.
+async fn granted_by(
+    live: &Live,
+    allowed_by: AllowedBy,
+    grant: Option<GrantId>,
+) -> Result<Option<Author>, Exit> {
+    let Some(grant) = grant.filter(|_| allowed_by == AllowedBy::Grant) else {
+        return Ok(None);
+    };
+    let query = GrantQuery::new()
+        .agent(live.key().clone())
+        .include_revoked();
+    let grants = read(|| live.store().inner().grants(&query)).await?;
+    Ok(grants
+        .into_iter()
+        .find(|found| found.id == grant)
+        .map(|found| found.granted_by))
+}
+
 /// The requester of the run that made a call, read once per run.
 async fn asking_run<'a>(
     live: &Live,
@@ -1166,6 +1210,11 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
         let requested_by = made.as_ref().and_then(crate::plans::requester);
         let mut exec = Exec::of_record(live, call, requested_by);
         exec.approved_by = waiting.answered_by();
+        if exec.approved_by.is_none() {
+            // A call a grant let through, run again by this run: who gave the grant approved
+            // it, as for its first start (the review of 2026-11-17).
+            exec.approved_by = granted_by(live, exec.allowed_by, call.grant_id).await?;
+        }
         if call.status == ToolCallStatus::Running {
             // A call found `running` at a takeover said nothing.
             exec.said = None;

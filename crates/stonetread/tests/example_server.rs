@@ -3,11 +3,14 @@
 //! examples/skills-and-toolsets.md (lines 512–553), and the shutdown of examples/operations.md
 //! (lines 189–196).
 //!
-//! - S1 (lines 27–211) sits at the root verbatim. Its `main` is not run: it needs MySQL, Qwen
-//!   Cloud and port 8080. `start` below makes the same server: the page's gate (lines 179–187)
-//!   and route table (lines 191–198) are repeated from `main`, which cannot be called.
+//! - S0 (lines 31–111), the one-agent server, is `mod one_agent` verbatim (its `App`, `After`,
+//!   `run` and `main` are its own). Its `main` is not run; `one_agent::router` repeats its route
+//!   table (lines 98–101), and the test server mounts it under `/one`.
+//! - S1 (lines 141–325) sits at the root verbatim. Its `main` is not run: it needs MySQL, Qwen
+//!   Cloud and port 8080. `start` below makes the same server: the page's gate (lines 293–301)
+//!   and route table (lines 305–312) are repeated from `main`, which cannot be called.
 //! - The page names the application's types without importing them: the `use app::{..}` line
-//!   below is added.
+//!   below, and `use super::{ApiError, Db, User};` in `one_agent`, are added.
 //!
 //! Lint allowances for the page's code: `dead_code` (`main`), `clippy::items_after_statements`;
 //! for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty`.
@@ -25,7 +28,7 @@ mod support;
 // Added: the application's types, which the page assumes.
 use app::{ApiError, Db, Feed, Instances, User};
 
-// ---- S1, examples/server.md lines 27–211 ----
+// ---- S1, examples/server.md lines 141–325 ----
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -223,6 +226,105 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---- S0, examples/server.md lines 31–111: the one-agent server ----
+
+#[rustfmt::skip]
+mod one_agent {
+    // Added: the application's types, which the page assumes.
+    use super::{ApiError, Db, User};
+
+    use axum::extract::{Path, Query, State};
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+    use stonetread::agui;
+    use stonetread::prelude::*;
+
+    #[derive(Clone)]
+    struct App {
+        runtime: Runtime, // 값싸게 복제되는 핸들이다
+        db: Db,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct After {
+        after: Option<u64>, // 클라이언트가 적용한 마지막 순번
+    }
+
+    /// 요청을 받고, assistant의 run을 시작하고, 이어지는 이벤트를 준다.
+    async fn run(
+        State(app): State<App>,
+        me: User,
+        Path(thread): Path<ThreadId>,
+        Query(q): Query<After>,
+        agui::Input(request): agui::Input,
+    ) -> Result<agui::Sse, ApiError> {
+        app.db.require_member(&thread, &me).await?;
+        let events = app.runtime.respond(&thread, "assistant", &request, &me.author(), q.after).await?;
+        Ok(agui::sse(events))
+    }
+
+    /// run이 도는 중에 온 메시지와 답을 받는다. 스트림을 주지 않으므로 respond가 아니라 둘을 부른다.
+    async fn post_message(
+        State(app): State<App>,
+        me: User,
+        Path(thread): Path<ThreadId>,
+        agui::Input(request): agui::Input,
+    ) -> Result<StatusCode, ApiError> {
+        app.db.require_member(&thread, &me).await?;
+        let received = app.runtime.receive(&thread, &request, &me.author()).await?;
+        if !received.messages.is_empty() {
+            app.runtime
+                .run(RunRequest::new(&thread, "assistant")
+                    .client_tools(received.client_tools)
+                    .requested_by(me.author()))
+                .await?;
+        }
+        Ok(StatusCode::ACCEPTED)
+    }
+
+    #[tokio::main]
+    async fn main() -> anyhow::Result<()> {
+        let db = Db::connect(&std::env::var("DATABASE_URL")?).await?;
+        let store = MysqlStore::connect(&std::env::var("DATABASE_URL")?).await?;
+        store.migrate().await?;
+        let agent = Agent::builder("assistant")
+            .model("qwen3.7-plus")
+            .instructions("너는 짧고 정확하게 답하는 조수다.")
+            .build()?;
+        let runtime = Runtime::builder()
+            .store(store)
+            .model_provider(qwen_cloud()?)
+            .agent(agent)
+            .build()
+            .await?;
+
+        // events, history, stop, run_status는 agent를 고르지 않으므로 아래 서버의 것을 그대로 붙인다.
+        let router = Router::new()
+            .route("/threads/{thread}/runs", post(run))
+            .route("/threads/{thread}/messages", post(post_message))
+            .with_state(App { runtime: runtime.clone(), db });
+
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                runtime.shutdown().await;
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The page's route table of `main` (lines 98–101), which cannot be called (MySQL, Qwen
+    /// Cloud, port 8080), for the test server.
+    pub(super) fn router(runtime: &Runtime, db: &Db) -> Router {
+        Router::new()
+            .route("/threads/{thread}/runs", post(run))
+            .route("/threads/{thread}/messages", post(post_message))
+            .with_state(App { runtime: runtime.clone(), db: db.clone() })
+    }
+}
+
 // ---- C1, examples/client-tools.md lines 56–94 ----
 
 #[rustfmt::skip]
@@ -411,7 +513,7 @@ fn the_notion() -> ScriptedToolset {
         .account_owner(Author::user("2"))
 }
 
-/// The Runtime of the page's `main` (lines 172–189) on `store` and `model`: the resolver, the
+/// The Runtime of the page's `main` (lines 286–303) on `store` and `model`: the resolver, the
 /// feed, the data and the application's gate, repeated here since `main` cannot be called.
 /// Besides the instances, two fixed agents the tests need: `mailer` (tools.md's `send_mail`,
 /// model script `m`) and `notes` (the Notion toolset, script `n`).
@@ -441,6 +543,14 @@ async fn the_runtime(
                 .build()
                 .unwrap(),
         )
+        // S0's one agent, scripted as `one`; `deploy` asks for approval.
+        .agent(
+            Agent::builder("assistant")
+                .model("scripted:one")
+                .tool(support::approval_tool("deploy"))
+                .build()
+                .unwrap(),
+        )
         .agent_resolver(Instances::new(db.clone()))
         .observer("feed", Feed::new(db.clone()))
         .data(db.clone())
@@ -461,7 +571,7 @@ async fn the_runtime(
         .unwrap()
 }
 
-/// The page's route table (lines 191–198), with the other pages' handlers and a route whose
+/// The page's route table (lines 305–312), with the other pages' handlers and a route whose
 /// `Input` limit is 1 MiB.
 fn the_router(runtime: &Runtime, db: &Db) -> Router {
     Router::new()
@@ -484,6 +594,8 @@ fn the_router(runtime: &Runtime, db: &Db) -> Router {
             runtime: runtime.clone(),
             db: db.clone(),
         })
+        // The one-agent server of S0, under a path of its own: its state is its own `App`.
+        .nest("/one", one_agent::router(runtime, db))
 }
 
 impl Server {
@@ -514,7 +626,7 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         app::listen_for_sigterm();
-        // The page's shutdown pattern (server.md lines 201–209; operations.md lines 189–196), as
+        // The page's shutdown pattern (server.md lines 315–323; operations.md lines 189–196), as
         // written: `app::stop_server` sends this process the SIGTERM it waits for.
         let task = tokio::spawn(operations_block_2(listener, router, runtime.clone()));
         Self {
@@ -694,6 +806,42 @@ async fn post_runs_streams_the_new_message_and_the_run_until_idle() {
     assert!(types.iter().any(|t| t == "RUN_STARTED"));
     assert_eq!(types.last().map(String::as_str), Some("RUN_FINISHED"));
     assert!(text_of(&frames).contains("안녕하세요, 민수 님."));
+    server.stop().await;
+}
+
+/// multi-agent.md's `responders`, with the page's run handler (the lead's ruling on
+/// final-shortcut.md section 8): in a thread of one person and one instance, the same request
+/// sent again brings no new message and starts no run. It still gets a stream.
+#[tokio::test]
+async fn the_same_request_sent_twice_is_answered_once() {
+    let _turn = support::server_turn().await;
+    let server = Server::start(ScriptedProvider::new().then_text("안녕하세요, 민수 님.")).await;
+    let request = body("t1", json!([user_message("u1", "안녕")]), json!([]));
+    let first = frames(
+        server
+            .post("/threads/t1/runs", "user:1", &request)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(text_of(&first).contains("안녕하세요, 민수 님."));
+    let again = frames(
+        server
+            .post("/threads/t1/runs", "user:1", &request)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(!again.is_empty());
+    assert_eq!(
+        support::runs(&server.store, &ThreadId::from("t1"))
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(server.model.requests().len(), 1, "answered once");
     server.stop().await;
 }
 
@@ -1735,5 +1883,164 @@ async fn the_events_stream_stays_open_while_idle() {
     .await;
     let seen = within("the watching screen", watching).await.unwrap();
     assert!(text_of(&seen).contains("나중의 답"), "{:?}", types(&seen));
+    server.stop().await;
+}
+
+// ---- S0: the one-agent server, under /one ----
+
+/// The page's one-agent handler end to end: one message, no `after`, an SSE response that ends
+/// when the thread is idle, with the scripted answer.
+#[tokio::test]
+async fn the_one_agent_handler_streams_the_run_as_sse() {
+    let _turn = support::server_turn().await;
+    let server = Server::start(
+        ScriptedProvider::new().script("one", [Reply::text("하나뿐인 agent가 답한다")]),
+    )
+    .await;
+    let response = server
+        .post(
+            "/one/threads/t1/runs",
+            "user:1",
+            &body("t1", json!([user_message("u1", "안녕")]), json!([])),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-type"].to_str().unwrap(),
+        "text/event-stream"
+    );
+    let frames = frames(response).await;
+    assert_eq!(
+        types(&frames).last().map(String::as_str),
+        Some("RUN_FINISHED")
+    );
+    assert_eq!(text_of(&frames), "하나뿐인 agent가 답한다");
+    server.stop().await;
+}
+
+/// With `?after=` the stream starts after that event: every frame has an id above it, and the
+/// stream is a valid continuation of what the client held.
+#[tokio::test]
+async fn the_one_agent_handler_with_after_starts_after_that_event() {
+    let _turn = support::server_turn().await;
+    let server = Server::start(
+        ScriptedProvider::new().script("one", [Reply::text("첫 답"), Reply::text("둘째 답")]),
+    )
+    .await;
+    let first = server
+        .post(
+            "/one/threads/t1/runs",
+            "user:1",
+            &body("t1", json!([user_message("u1", "하나")]), json!([])),
+        )
+        .send()
+        .await
+        .unwrap();
+    let first = frames(first).await;
+    let last_id = first.iter().filter_map(|(id, _)| *id).max().unwrap();
+    let history = held_messages(&server, "t1").await;
+
+    let second = server
+        .post(
+            &format!("/one/threads/t1/runs?after={last_id}"),
+            "user:1",
+            &body(
+                "t1",
+                json!([user_message("u1", "하나"), user_message("u2", "둘")]),
+                json!([]),
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    let second = within("the second response", SseReader::new(second).all()).await;
+    let mut check = StreamCheck::new(&history);
+    for (_, event) in &second {
+        check.observe(event).unwrap();
+    }
+    check.finish(false).unwrap();
+    assert!(
+        second
+            .iter()
+            .all(|(id, _)| id.is_some_and(|id| id > last_id)),
+        "{second:?}"
+    );
+    assert_eq!(type_of(&second[0].1), "RUN_STARTED");
+    assert_eq!(text_of(&second), "둘째 답");
+    server.stop().await;
+}
+
+/// An answer by a member who did not ask: 403 through `?` and `ApiError`'s `From` alone (the
+/// page's handler has no helper), and nothing of the request is stored.
+#[tokio::test]
+async fn the_one_agent_handler_answers_403_to_an_answer_that_is_not_allowed() {
+    let _turn = support::server_turn().await;
+    let server =
+        Server::start(ScriptedProvider::new().script("one", [Reply::call("deploy", json!({}))]))
+            .await;
+    let asked = server
+        .post(
+            "/one/threads/t2/runs",
+            "user:1",
+            &body("t2", json!([user_message("u1", "배포해")]), json!([])),
+        )
+        .send()
+        .await
+        .unwrap();
+    frames(asked).await;
+    let t2 = ThreadId::from("t2");
+    let pending = server
+        .runtime
+        .snapshot(&t2)
+        .await
+        .unwrap()
+        .pending_questions;
+    assert_eq!(pending.len(), 1);
+    let before = server.runtime.last_event_seq(&t2).await.unwrap();
+
+    // user:2 is a member of t2 but did not ask.
+    let refused = server
+        .post(
+            "/one/threads/t2/runs",
+            "user:2",
+            &body(
+                "t2",
+                json!([user_message("u1", "배포해"), user_message("u2", "내가 승인한다")]),
+                json!([{ "interruptId": pending[0].id.as_str(), "status": "resolved", "payload": { "approved": true } }]),
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    assert_eq!(server.runtime.last_event_seq(&t2).await.unwrap(), before);
+    assert_eq!(support::runs(&server.store, &t2).await.len(), 1);
+    server.stop().await;
+}
+
+/// The block's `post_message`: 202 with no stream, and the run it starts answers.
+#[tokio::test]
+async fn the_one_agent_messages_handler_stores_and_starts_a_run() {
+    let _turn = support::server_turn().await;
+    let server =
+        Server::start(ScriptedProvider::new().script("one", [Reply::text("받았습니다")])).await;
+    let accepted = server
+        .post(
+            "/one/threads/t1/messages",
+            "user:1",
+            &body("t1", json!([user_message("u1", "안녕")]), json!([])),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), 202);
+    let t1 = ThreadId::from("t1");
+    support::wait_idle(&server.store, &t1).await;
+    let runs = support::runs(&server.store, &t1).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].agent.as_str(), "assistant");
+    assert_eq!(runs[0].status, RunStatus::Succeeded);
     server.stop().await;
 }

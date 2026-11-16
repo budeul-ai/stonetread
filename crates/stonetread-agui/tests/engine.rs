@@ -66,11 +66,10 @@ async fn interrupted(run: &RunHandle) -> Vec<PendingQuestion> {
 
 /// A client tool the screen offers.
 fn page() -> ToolSpec {
-    ToolSpec::new(
-        "open_page",
-        "Opens a page of the app.",
-        json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
-    )
+    ToolSpec::builder("open_page")
+        .description("Opens a page of the app.")
+        .parameters(json!({ "type": "object", "properties": { "path": { "type": "string" } } }))
+        .build()
 }
 
 /// Every frame of a new subscription from the beginning up to the thread's head.
@@ -230,11 +229,7 @@ async fn a12_a_run_request_stream_ends_when_the_thread_waits_for_the_client() {
         .run(
             RunRequest::new(&t, "x")
                 .message(said("u1", "open it"))
-                .client_tools([ToolSpec::new(
-                    "open_page",
-                    "Opens a page of the app.",
-                    json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
-                )]),
+                .client_tools([page()]),
         )
         .await
         .unwrap();
@@ -426,6 +421,15 @@ async fn c13_a_client_tool_result_keeps_the_screens_message_id_through_the_engin
         .position(|m| matches!(m, ag_ui::Message::Assistant(a) if a.tool_calls.iter().flatten().any(|c| c.id.as_str() == call.as_str())))
         .unwrap();
     assert!(ids.iter().position(|id| *id == "tm-1").unwrap() > asked);
+    // The screen's own result says nothing about who let the call through (final-engine-output.md
+    // 2.8): a client tool's result is the screen's own, and carries no `allowedBy`.
+    let screen_result = tool_message_of(&shown, call.as_str());
+    assert!(
+        screen_result["metadata"]["stonetread"]
+            .get("allowedBy")
+            .is_none(),
+        "{screen_result}"
+    );
     e.finish().await;
 }
 
@@ -1897,6 +1901,7 @@ async fn d1b_the_carrier_offers_no_client_tool(asked_with: Vec<ToolSpec>, offere
             stonetread_core::ChatMessage::Tool {
                 tool_call_id,
                 content,
+                ..
             } if tool_call_id.as_str() == opened.tool_call_id.as_str() => Some(content.clone()),
             _ => None,
         })
@@ -2004,3 +2009,223 @@ async fn d30_a_delete_seen_from_the_other_process_says_closing(backend: Backend)
 }
 
 on_both_stores!(d30_a_delete_seen_from_the_other_process_says_closing);
+
+// ---- decision F6: a model's deltas are one stored event per message per write cycle ----
+
+/// F6 [M][Y] (final-engine-output.md 1.8): a reply of 200 multi-byte characters in pieces of
+/// one; after one write cycle the watcher has one content frame for the 80 so far; a join and an
+/// `after(n)` at that frame, then the rest: the text each holds equals the stored message, and the
+/// watcher got one content frame per batch.
+async fn a_live_watcher_a_join_and_a_reconnect_hold_the_same_text(backend: Backend) {
+    let text: String = "가나다라마바사아자차카타파하🙂"
+        .chars()
+        .cycle()
+        .take(200)
+        .collect();
+    let pause = Pause::new();
+    let model = Model::new();
+    model.then_for(
+        "x",
+        Reply::text(text.clone())
+            .in_pieces(1)
+            .pause_after(80, pause.clone()),
+    );
+    let Some(e) = Setup::new(1, &model)
+        .agent(agent("x"))
+        .manual()
+        .on(backend)
+        .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let mut watcher = e
+        .a()
+        .subscriptions
+        .subscribe(&t, Subscribe::beginning())
+        .await
+        .unwrap();
+    let run = e
+        .a()
+        .engine
+        .run(RunRequest::new(&t, "x").message(said("u1", "write")))
+        .await
+        .unwrap();
+    pause.entered().await;
+    e.a().tick().await;
+    let mut a_frames = until(&mut watcher, e.head(&t).await).await;
+    let contents = |frames: &[stonetread_agui::Frame]| -> Vec<(u64, String)> {
+        frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                ag_ui::Event::TextMessageContent(content) => {
+                    Some((frame.seq.unwrap_or(0), content.delta.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let first = contents(&a_frames);
+    assert_eq!(first.len(), 1, "one content frame for the first batch");
+    let so_far: String = text.chars().take(80).collect();
+    assert_eq!(first[0].1, so_far);
+    let at = first[0].0;
+    let mut joiner = e
+        .a()
+        .subscriptions
+        .subscribe(&t, Subscribe::join())
+        .await
+        .unwrap();
+    let mut reconnect = e
+        .a()
+        .subscriptions
+        .subscribe(&t, Subscribe::after(at))
+        .await
+        .unwrap();
+    let a_at_n: Vec<stonetread_agui::Frame> = a_frames
+        .iter()
+        .take_while(|frame| frame.seq.is_none_or(|seq| seq <= at))
+        .cloned()
+        .collect();
+    pause.release();
+    assert_eq!(wait(&run).await.outcome, Outcome::Succeeded);
+    let head = e.head(&t).await;
+    a_frames.extend(until(&mut watcher, head).await);
+    let b_frames = until(&mut joiner, head).await;
+    let c_frames = until(&mut reconnect, head).await;
+    let stored = e.conversation(&t).await;
+    let answer = stored
+        .iter()
+        .find_map(|message| match message {
+            ag_ui::Message::Assistant(assistant) => assistant.content.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(answer, text);
+    let text_of = |frames: &[stonetread_agui::Frame]| -> String {
+        client(&[], &events(frames))
+            .messages()
+            .iter()
+            .find_map(|message| match message {
+                ag_ui::Message::Assistant(assistant) => assistant.content.clone(),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(text_of(&a_frames), text, "the watcher");
+    assert_eq!(text_of(&b_frames), text, "the joiner");
+    let mut reconnected = a_at_n.clone();
+    reconnected.extend(c_frames.iter().cloned());
+    assert_eq!(text_of(&reconnected), text, "the reconnect");
+    // One content frame per batch: the cycle at the pause, then the finish's.
+    assert_eq!(contents(&a_frames).len(), 2, "{:?}", types(&a_frames));
+    check(&[], &events(&a_frames), false);
+    holds_the_store(&e, &t, &[], &a_frames).await;
+    holds_the_store(&e, &t, &[], &b_frames).await;
+    e.finish().await;
+}
+
+on_both_stores!(a_live_watcher_a_join_and_a_reconnect_hold_the_same_text);
+
+// ---- decisions.md 12 (dogfooding D14): who let a call through, on its result ----
+
+/// The tool message of `call` in a list of AG-UI messages, as JSON.
+fn tool_message_of(messages: &[ag_ui::Message], call: &str) -> Value {
+    messages
+        .iter()
+        .map(|message| serde_json::to_value(message).unwrap())
+        .find(|message| message["role"] == "tool" && message["toolCallId"] == call)
+        .unwrap_or_else(|| panic!("no tool message for {call}"))
+}
+
+/// final-engine-output.md 2.8 [M][Y]: a call a person approved; a watcher's `TOOL_CALL_RESULT`
+/// is the tool's own output with `allowedBy` and `approvedBy`, the screen's client holds them on
+/// the tool message, and a join's snapshot says the same.
+async fn the_live_result_and_the_snapshot_say_the_same_about_who_allowed_it(backend: Backend) {
+    let (mail, sent) = approval_tool("send_mail");
+    let model = Model::new();
+    model
+        .then_for("x", Reply::call("send_mail", json!({ "to": "kim" })))
+        .then_for("x", Reply::text("Sent."));
+    let Some(e) = Setup::new(1, &model)
+        .agent(agent_with("x").tool(mail).build().unwrap())
+        .on(backend)
+        .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let mut watcher = e
+        .a()
+        .subscriptions
+        .subscribe(&t, Subscribe::beginning())
+        .await
+        .unwrap();
+    let asking = e
+        .a()
+        .engine
+        .run(
+            RunRequest::new(&t, "x")
+                .message(said("u1", "mail kim"))
+                .requested_by(minsu()),
+        )
+        .await
+        .unwrap();
+    let asks = interrupted(&asking).await;
+    let carrier = e
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(asks[0].id.clone())], &minsu())
+        .await
+        .unwrap();
+    wait(&carrier).await;
+    assert_eq!(sent.get(), 1);
+    let frames = until(&mut watcher, e.head(&t).await).await;
+    let result = frames
+        .iter()
+        .map(|frame| as_json(&frame.event))
+        .find(|event| event["type"] == "TOOL_CALL_RESULT")
+        .unwrap();
+    let call = result["toolCallId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        result["content"], "sent",
+        "the tool's own output, not a wrapper"
+    );
+    let marks = &result["metadata"]["stonetread"];
+    assert_eq!(marks["allowedBy"], "approval", "{result}");
+    assert_eq!(marks["approvedBy"]["id"], "user:1", "{result}");
+    let held = tool_message_of(client(&[], &events(&frames)).messages(), &call);
+    assert_eq!(
+        held["metadata"]["stonetread"]["allowedBy"], "approval",
+        "{held}"
+    );
+    assert_eq!(
+        held["metadata"]["stonetread"]["approvedBy"],
+        marks["approvedBy"]
+    );
+    let mut joiner = e
+        .a()
+        .subscriptions
+        .subscribe(&t, Subscribe::join())
+        .await
+        .unwrap();
+    let caught_up = until(&mut joiner, e.head(&t).await).await;
+    let ag_ui::Event::MessagesSnapshot(snapshot) = &caught_up[1].event else {
+        panic!("{:?}", types(&caught_up))
+    };
+    let in_snapshot = tool_message_of(&snapshot.messages, &call);
+    assert_eq!(in_snapshot["content"], "sent");
+    assert_eq!(
+        in_snapshot["metadata"]["stonetread"]["allowedBy"],
+        "approval"
+    );
+    assert_eq!(
+        in_snapshot["metadata"]["stonetread"]["approvedBy"],
+        marks["approvedBy"]
+    );
+    check(&[], &events(&frames), false);
+    holds_the_store(&e, &t, &[], &frames).await;
+    e.finish().await;
+}
+
+on_both_stores!(the_live_result_and_the_snapshot_say_the_same_about_who_allowed_it);

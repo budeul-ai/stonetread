@@ -25,6 +25,8 @@ pub enum Fault {
     HoldThenLose(Hold),
     /// Refuse the call with this code, as a store refuses a write it finds wrong.
     Refuse(ErrorCode),
+    /// Hold the call until released, then refuse it with this code without making it.
+    HoldThenRefuse(Hold, ErrorCode),
 }
 
 /// One recorded call.
@@ -239,6 +241,10 @@ impl TestStore {
             Some(Fault::Hold(hold)) => {
                 hold.wait().await;
                 future.await
+            }
+            Some(Fault::HoldThenRefuse(hold, code)) => {
+                hold.wait().await;
+                Err(Error::new(code, format!("{method}: refused by the test")))
             }
             Some(Fault::HoldThenLose(hold)) => {
                 hold.wait().await;

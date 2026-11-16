@@ -270,11 +270,12 @@ pub fn snapshot(agent: &str) -> AgentSnapshot {
         params: ModelParams::default(),
         instructions: Vec::new(),
         tools: Vec::new(),
-        client_tools: vec![stonetread_core::ToolSpec::new(
-            "location",
-            "Where am I?",
-            serde_json::json!({ "type": "object" }),
-        )],
+        client_tools: vec![
+            stonetread_core::ToolSpec::builder("location")
+                .description("Where am I?")
+                .parameters(serde_json::json!({ "type": "object" }))
+                .build(),
+        ],
         skills: Vec::new(),
         preloaded_skill_bodies: Vec::new(),
         picked_skill_bodies: Vec::new(),

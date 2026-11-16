@@ -931,7 +931,8 @@ async fn pick_carrying(
     }
 }
 
-/// The ids and authors of messages (`INVALID_ID`).
+/// The ids and authors of messages (`INVALID_ID`), and that none sets what only the engine
+/// writes (`INVALID_ARGUMENT`).
 pub(crate) fn validate_messages(messages: &[Message]) -> Result<()> {
     for message in messages {
         message.id.validate()?;
@@ -946,6 +947,22 @@ pub(crate) fn validate_messages(messages: &[Message]) -> Result<()> {
         }
         if let Some(agent) = &message.for_agent {
             agent.validate()?;
+        }
+        // How a call came to run is the engine's to write, on the result of a call that ran
+        // (decisions.md 12; the review of 2026-11-17, item 3).
+        let set: Vec<&str> = [
+            message.allowed_by.is_some().then_some("allowed_by"),
+            message.approved_by.is_some().then_some("approved_by"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !set.is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "message `{}` sets `{}`: only the engine writes how a call came to run, on the result of a call that ran",
+                message.id,
+                set.join("` and `")
+            )));
         }
     }
     Ok(())

@@ -210,6 +210,7 @@ macro_rules! contract_tests {
                 s4_a_retry_start_clears_the_calls_error,
                 s5_a_call_changes_only_from_an_expected_status,
                 s5_a_result_is_stored_once,
+                s5_a_results_allowed_by_and_approved_by_read_back,
                 s5_a_result_with_an_id_the_thread_has_is_refused,
                 s5_a_call_a_gate_refused_is_denied_without_a_question,
                 s5_a_call_of_an_earlier_run_can_be_updated,

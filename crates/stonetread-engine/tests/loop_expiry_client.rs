@@ -270,11 +270,7 @@ async fn an_expired_waiting_ask_user_is_read_by_the_agents_next_run() {
 }
 
 fn open_page() -> ToolSpec {
-    ToolSpec::new(
-        "open_page",
-        "앱의 화면을 연다",
-        json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-    )
+    ToolSpec::builder("open_page").description("앱의 화면을 연다").parameters(json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]})).build()
 }
 
 fn page_call() -> Reply {
@@ -531,11 +527,10 @@ fn kept_client_tools(record: &stonetread_core::RunRecord) -> Vec<String> {
 }
 
 fn close_page() -> ToolSpec {
-    ToolSpec::new(
-        "close_page",
-        "앱의 화면을 닫는다",
-        json!({"type": "object"}),
-    )
+    ToolSpec::builder("close_page")
+        .description("앱의 화면을 닫는다")
+        .parameters(json!({"type": "object"}))
+        .build()
 }
 
 fn transfer_call() -> Reply {
@@ -627,12 +622,14 @@ async fn narrows(through_receive: bool) {
     )
     .await;
     let given = vec![
-        ToolSpec::new("close_page", "다른 설명", json!({"type": "object"})),
-        ToolSpec::new(
-            "copy_page",
-            "앱의 화면을 복사한다",
-            json!({"type": "object"}),
-        ),
+        ToolSpec::builder("close_page")
+            .description("다른 설명")
+            .parameters(json!({"type": "object"}))
+            .build(),
+        ToolSpec::builder("copy_page")
+            .description("앱의 화면을 복사한다")
+            .parameters(json!({"type": "object"}))
+            .build(),
     ];
     let opened = ClientToolResult::new(result.client_tool_calls[0].id.clone(), "ok");
     let carrier = if through_receive {
@@ -727,11 +724,10 @@ async fn a_carrier_whose_asking_run_offered_none_offers_none() {
             ask(&t, "a")
                 .message(mine("그리고"))
                 .requested_by(minsu())
-                .client_tools([ToolSpec::new(
-                    "copy_page",
-                    "앱의 화면을 복사한다",
-                    json!({"type": "object"}),
-                )]),
+                .client_tools([ToolSpec::builder("copy_page")
+                    .description("앱의 화면을 복사한다")
+                    .parameters(json!({"type": "object"}))
+                    .build()]),
         )
         .await
         .unwrap();
@@ -1070,11 +1066,10 @@ async fn a_client_tool_named_like_a_toolset_tool_fails_the_run() {
         &h,
         &t,
         "a",
-        ask(&t, "a").client_tools([ToolSpec::new(
-            "notion__search",
-            "s",
-            json!({"type": "object"}),
-        )]),
+        ask(&t, "a").client_tools([ToolSpec::builder("notion__search")
+            .description("s")
+            .parameters(json!({"type": "object"}))
+            .build()]),
     )
     .await;
     assert_eq!(failure(&result).code(), ErrorCode::ToolNameConflict);
@@ -1085,13 +1080,11 @@ async fn a_client_tool_named_like_a_toolset_tool_fails_the_run() {
 
 #[tokio::test]
 async fn a_gate_refusal_and_a_persons_rejection_are_different_sentences() {
-    let refusing = Tool::function(
-        "refusing",
-        "Refused.",
-        schema(&[]),
-        |_cx, _args| async move { Ok::<_, ToolError>("never") },
-    )
-    .gate(|_args, _cx| Gate::deny("규칙"));
+    let refusing = Tool::builder("refusing")
+        .description("Refused.")
+        .input_schema(schema(&[]))
+        .function(|_cx, _args| async move { Ok::<_, ToolError>("never") })
+        .gate(|_args, _cx| Gate::deny("규칙"));
     let (mail, _) = send_mail();
     let model = ScriptedProvider::new()
         .then(
@@ -1190,7 +1183,7 @@ async fn the_approval_line_ends_the_instructions() {
 }
 
 #[tokio::test]
-async fn an_approved_call_that_ran_is_read_as_approved_with_its_result() {
+async fn an_approved_call_that_ran_is_read_as_its_plain_result() {
     let (mail, _) = send_mail();
     let model = ScriptedProvider::new()
         .then(mail_call())
@@ -1213,7 +1206,7 @@ async fn an_approved_call_that_ran_is_read_as_approved_with_its_result() {
     let call = calls_named(&h, &t, "send_mail").await.remove(0);
     assert_eq!(
         result_for(&model.requests()[1], &call.tool_call_id),
-        r#"{"approved":true,"result":"t@x에게 보냈다"}"#
+        "t@x에게 보냈다"
     );
     assert_eq!(model.remaining(), 0);
 }

@@ -647,3 +647,59 @@ async fn the_framework_makes_its_own_tool_call_keys() {
     assert_eq!(count.get(), 2);
     assert_eq!(model.remaining(), 0);
 }
+
+/// F6: a model's pieces of one step are stored as one event per message (or tool call).
+#[tokio::test]
+async fn a_models_pieces_of_one_step_are_one_event_each() {
+    let (count, _) = counting("count");
+    let said_text = "안녕하세요, 세어 볼게요 👍";
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::text(said_text)
+                .reasoning("먼저 생각한다")
+                .and_call("count", json!({"n": 1}))
+                .in_pieces(1),
+        )
+        .then_text("끝");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(count).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let result = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(said("minsu", "세어 줘")))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, Outcome::Succeeded);
+    let answer = h
+        .messages(&t)
+        .await
+        .into_iter()
+        .find(|stored| {
+            stored.message.role == Role::Assistant && !stored.message.tool_calls.is_empty()
+        })
+        .unwrap();
+    let call = answer.message.tool_calls[0].id.to_string();
+    let events = h.events(&t).await;
+    let of = |kind: &str, key: &str, id: &str| -> Vec<String> {
+        payloads(&events, kind)
+            .into_iter()
+            .filter(|payload| payload[key] == id)
+            .map(|payload| payload["delta"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        of("TEXT_DELTA", "message", answer.message.id.as_str()),
+        [said_text]
+    );
+    assert_eq!(answer.message.content, said_text);
+    assert_eq!(payloads(&events, "REASONING_DELTA").len(), 1);
+    assert_eq!(of("TOOL_CALL_ARGS", "call", &call), [r#"{"n":1}"#]);
+    assert_eq!(model.remaining(), 0);
+}

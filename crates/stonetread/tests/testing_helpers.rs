@@ -279,7 +279,9 @@ fn scripted_toolset_gate_reads_the_tool() {
         }
     });
     let cx = tool_context("assistant").build();
-    let tool = ToolsetTool::new("create_page", "", json!({}));
+    let tool = ToolsetTool::builder("create_page")
+        .input_schema(json!({}))
+        .build();
     // The builder's `gate(f)` shadows the trait's `gate(tool, cx)` (usability note).
     assert_eq!(Toolset::gate(&notion, &tool, &cx), Gate::Open);
 }

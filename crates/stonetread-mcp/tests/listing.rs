@@ -220,7 +220,9 @@ async fn without_any_list_read_before_the_listing_fails_as_not_sent() {
 #[test]
 fn without_a_gate_every_call_asks_for_approval() {
     let set = toolset("http://127.0.0.1:1/mcp").build().unwrap();
-    let tool = ToolsetTool::new("create_page", "", json!({}));
+    let tool = ToolsetTool::builder("create_page")
+        .input_schema(json!({}))
+        .build();
 
     assert_eq!(
         set.gate(&tool, &cx("alice")),
@@ -238,8 +240,12 @@ fn the_applications_gate_decides() {
         .build()
         .unwrap();
 
-    let search = ToolsetTool::new("search", "", json!({}));
-    let write = ToolsetTool::new("create_page", "", json!({}));
+    let search = ToolsetTool::builder("search")
+        .input_schema(json!({}))
+        .build();
+    let write = ToolsetTool::builder("create_page")
+        .input_schema(json!({}))
+        .build();
     assert_eq!(set.gate(&search, &cx("alice")), Gate::Open);
     assert_eq!(
         set.gate(&write, &cx("alice")),

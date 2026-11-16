@@ -28,6 +28,12 @@ c.check("the server stored a grant for this thread", stored.length === 1 && stor
 c.check("A's pending interrupts are cleared", a.pendingInterrupts.length === 0, JSON.stringify(a.pendingInterrupts));
 await until("B's interrupts are cleared", () => b.pendingInterrupts.length === 0);
 c.check("x said it sent", a.messages.some((m) => m.role === "assistant" && m.content === "Sent."), JSON.stringify(a.messages.map((m) => m.content)));
+// decisions.md 12: the result is the tool's own output; who let it through is in its metadata.
+const result = a.messages.find((m) => m.role === "tool");
+c.check("A's tool message is the tool's own output", result?.content === "sent to kim", JSON.stringify(result));
+c.check("it says it ran by an approval, and who approved", result?.metadata?.stonetread?.allowedBy === "approval" && result?.metadata?.stonetread?.approvedBy?.id === a.user, JSON.stringify(result?.metadata));
+const storedResult = (await snapshot(threadId)).messages.find((m) => m.role === "tool");
+c.check("the snapshot's tool message says the same", storedResult?.metadata?.stonetread?.allowedBy === "approval" && storedResult?.metadata?.stonetread?.approvedBy?.id === a.user, JSON.stringify(storedResult?.metadata));
 await until("B holds the answer", () => b.messages.some((m) => m.content === "Sent."));
 const conversation = digest((await snapshot(threadId)).messages);
 c.check("B holds the server's conversation", same(digest(b.messages), conversation), JSON.stringify(digest(b.messages)));

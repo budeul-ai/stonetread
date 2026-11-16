@@ -278,11 +278,10 @@ async fn e13_client_tools_are_read_as_tool_specs(backend: Backend) {
     let read = read(&log, &input).await.unwrap();
     assert_eq!(
         read.client_tools,
-        [ToolSpec::new(
-            "pick_date",
-            "Pick a date",
-            json!({ "type": "object" })
-        )]
+        [ToolSpec::builder("pick_date")
+            .description("Pick a date")
+            .parameters(json!({ "type": "object" }))
+            .build()]
     );
 }
 

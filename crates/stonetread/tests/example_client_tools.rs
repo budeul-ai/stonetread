@@ -1,9 +1,9 @@
 //! examples/client-tools.md as tests (phase 7 brief 3.4). The page's handler (C1, lines
-//! 57–95) is in `tests/example_server.rs`, served by the test server.
+//! 56–94) is in `tests/example_server.rs`, served by the test server.
 //!
 //! | block | lines | placed |
 //! | --- | --- | --- |
-//! | C2 | 198–222 | `client_tools_block_2(runtime, thread)`, `use serde_json::json; use stonetread::agui;` added |
+//! | C2 | 198–221 | `client_tools_block_2(runtime, thread)`, `use serde_json::json; use stonetread::agui;` added |
 //!
 //! Lint allowances for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty` (the pages
 //! write `assert!(x.is_empty())`, and so do these tests).
@@ -21,18 +21,17 @@ use stonetread::testing::{Reply, ScriptedProvider};
 use stonetread::{ClockOffset, ToolCallId};
 use support::{approval_tool, calls, client_tool, request, request_text, runs, wait_idle, within};
 
-// ---- C2, lines 198–222 ----
+// ---- C2, lines 198–221 ----
 
 #[rustfmt::skip]
 async fn client_tools_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread::Result<()> {
     use serde_json::json;
     use stonetread::agui;
 
-    let open_page = agui::Tool::new(
-        "open_page",
-        "앱의 화면을 연다",
-        json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-    );
+    let open_page = agui::Tool::builder("open_page")
+        .description("앱의 화면을 연다")
+        .parameters(json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}))
+        .build();
 
     let run = runtime
         .run(RunRequest::new(&thread, "instance:nodeul")

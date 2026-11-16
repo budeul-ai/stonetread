@@ -485,7 +485,10 @@ mod tests {
             .run_id(format!("run-{}", 1))
             .message(Message::user("안녕").author("user:1"))
             .messages([Message::user("하나 더")])
-            .client_tools([ToolSpec::new("open_project", "Open a project.", json!({}))])
+            .client_tools([ToolSpec::builder("open_project")
+                .description("Open a project.")
+                .parameters(json!({}))
+                .build()])
             .starts_after("run-0")
             .requested_by(Author::user("1"))
             .output_speed(OutputSpeed::chars_per_sec(60))
@@ -535,11 +538,12 @@ mod tests {
             ),
             (
                 StoredRunRequest {
-                    client_tools: Some(vec![ToolSpec::new(
-                        "open_project",
-                        "Open a project.",
-                        json!({ "type": "object" }),
-                    )]),
+                    client_tools: Some(vec![
+                        ToolSpec::builder("open_project")
+                            .description("Open a project.")
+                            .parameters(json!({ "type": "object" }))
+                            .build(),
+                    ]),
                     ..StoredRunRequest::default()
                 },
                 json!({ "client_tools": [{
@@ -584,11 +588,12 @@ mod tests {
     #[test]
     fn a_stored_run_request_round_trips_through_json_in_its_stored_shape() {
         let request = StoredRunRequest {
-            client_tools: Some(vec![ToolSpec::new(
-                "open_project",
-                "Open a project.",
-                json!({ "type": "object" }),
-            )]),
+            client_tools: Some(vec![
+                ToolSpec::builder("open_project")
+                    .description("Open a project.")
+                    .parameters(json!({ "type": "object" }))
+                    .build(),
+            ]),
             skills: vec!["tone".into()],
             output_speed: Some(OutputSpeed::chars_per_sec(40)),
             requested_by_name: None,

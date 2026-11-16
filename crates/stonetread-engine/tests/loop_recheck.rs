@@ -98,7 +98,8 @@ async fn e1_an_approved_call_runs_after_the_four_checks() {
     assert_eq!(call.status, ToolCallStatus::Succeeded);
     assert_eq!(
         result_of(&model, 1, &call.tool_call_id),
-        json!({"approved": true, "result": "team@example.com에게 보냈다"}).to_string()
+        "team@example.com에게 보냈다",
+        "the tool's own output (decision 12, D14)"
     );
     assert_eq!(model.remaining(), 0);
 }
@@ -137,13 +138,11 @@ async fn e2_a_server_tool_no_longer_attached_is_refused() {
 #[tokio::test]
 async fn e5_a_server_tools_changed_schema_is_refused() {
     let (mail, sent) = send_mail();
-    let changed = Tool::function(
-        "send_mail",
-        "메일을 보낸다.",
-        schema(&["to", "subject", "body", "cc"]),
-        |_cx, _args| async move { Ok::<_, ToolError>("sent") },
-    )
-    .approval();
+    let changed = Tool::builder("send_mail")
+        .description("메일을 보낸다.")
+        .input_schema(schema(&["to", "subject", "body", "cc"]))
+        .function(|_cx, _args| async move { Ok::<_, ToolError>("sent") })
+        .approval();
     let (h, t, model) = refused_after_change(
         agent("a").tool(mail).build().unwrap(),
         agent("a").tool(changed).build().unwrap(),

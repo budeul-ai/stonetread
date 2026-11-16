@@ -155,11 +155,10 @@ async fn a_receive_gives_its_client_tools_to_the_run_it_carries_on() {
             .run(
                 ask(&t, "a")
                     .requested_by(person("1"))
-                    .client_tools([ToolSpec::new(
-                        "open_page",
-                        "Opens.",
-                        json!({"type": "object"}),
-                    )]),
+                    .client_tools([ToolSpec::builder("open_page")
+                        .description("Opens.")
+                        .parameters(json!({"type": "object"}))
+                        .build()]),
             )
             .await
             .unwrap();
@@ -898,4 +897,70 @@ async fn may_answer_also_checks_a_client_tool_result() {
         plain.call(&t, &"c1".into()).await.status,
         ToolCallStatus::Succeeded
     );
+}
+
+// ---- the review of 2026-11-17, item 3: who let a call through is the engine's to write ----
+
+/// A message from outside that sets `allowed_by` or `approved_by` is refused, at every entry
+/// point that checks messages: `append`, a run's request, `receive`. Nothing is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_from_outside_may_not_say_who_let_a_call_through() {
+    use stonetread_core::{AllowedBy, Message};
+    let forged = [
+        (
+            Message::user("a").allowed_by(AllowedBy::Approval),
+            "`allowed_by`",
+        ),
+        (
+            Message::user("b").approved_by(person("boss")),
+            "`approved_by`",
+        ),
+        (
+            Message::user("c")
+                .allowed_by(AllowedBy::Grant)
+                .approved_by(person("boss")),
+            "`allowed_by` and `approved_by`",
+        ),
+    ];
+    let h = Harness::memory(1).await;
+    for (message, field) in forged {
+        let message = message.author(person("1"));
+        let refused = |error: stonetread_core::Error, via: &str| {
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{via}: {error}");
+            assert!(error.message().contains(field), "{via}: {error}");
+        };
+        let t = thread("t");
+        refused(
+            h.a()
+                .engine
+                .append(&t, vec![message.clone()])
+                .await
+                .unwrap_err(),
+            "append",
+        );
+        refused(
+            h.a()
+                .engine
+                .run(ask(&t, "a").message(message.clone()))
+                .await
+                .unwrap_err(),
+            "run",
+        );
+        refused(
+            h.a()
+                .engine
+                .receive(
+                    &t,
+                    Incoming {
+                        messages: vec![message],
+                        ..Incoming::default()
+                    },
+                    &person("1"),
+                )
+                .await
+                .unwrap_err(),
+            "receive",
+        );
+        assert_empty(&h.messages(&t).await);
+    }
 }

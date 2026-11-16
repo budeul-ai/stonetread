@@ -173,7 +173,7 @@ use stonetread::prelude::*;
 
 /// 이 workspace에서 언제나 지킬 것. 짧아서 지침에 미리 싣는다.
 fn house_rules() -> Skill {
-    Skill::new("house-rules", "이 workspace에서 지킬 것", "사람의 연락처와 계좌 번호는 적지 않는다.").preload()
+    Skill::builder("house-rules").description("이 workspace에서 지킬 것").body("사람의 연락처와 계좌 번호는 적지 않는다.").build().preload()
 }
 
 impl Instances {
@@ -190,10 +190,10 @@ impl Instances {
         // 기본 스킬과 이름이 같으면 인스턴스의 것이 이긴다.
         for row in self.db.instance_skills(&inst.id).await? {
             let (db, id) = (self.db.clone(), row.id.clone());
-            let skill = Skill::lazy(&row.name, &row.description, move || {
+            let skill = Skill::builder(&row.name).description(&row.description).loader(move || {
                 let (db, id) = (db.clone(), id.clone());
                 async move { db.skill_body(id).await }
-            });
+            }).build();
             by_name.insert(row.name, skill);
         }
 

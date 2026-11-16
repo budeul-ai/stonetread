@@ -45,6 +45,10 @@ pub(crate) const EVENT_PAGE: u32 = 1_000;
 /// 한도": 10,000개).
 pub(crate) const MAX_UNWRITTEN: usize = 10_000;
 
+/// The most text one merged content delta holds, in bytes (F6). JSON escaping adds at most six
+/// bytes a byte, so its payload stays far below core's `MAX_PAYLOAD_BYTES`.
+pub(crate) const MAX_MERGED_DELTA_BYTES: usize = 64 * 1024;
+
 /// Rows removed by one `purge_thread` call (storage.md "보관과 삭제": "한 번에 1,000행씩").
 pub(crate) const PURGE_ROWS: u32 = 1_000;
 

@@ -417,6 +417,8 @@ impl Log {
                 message: message.into(),
                 call: call.into(),
                 content: content.into(),
+                allowed_by: None,
+                approved_by: None,
             }],
         );
         let result = self

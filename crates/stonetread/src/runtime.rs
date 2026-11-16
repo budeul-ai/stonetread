@@ -10,9 +10,9 @@ use stonetread_agui::{
     EventTailer, RunAgentInput, Subscription, Subscriptions, ThreadSnapshot, ThreadWatch,
 };
 use stonetread_core::{
-    Answer, Author, ClientToolResult, Error, ErrorCode, Grant, GrantId, GrantQuery, Message,
-    MessageQuery, NewGrant, Result, RunRef, RunRequest, RunSummary, RunSummaryQuery, Store,
-    StoredMessage, Subscribe, ThreadId,
+    AgentKey, Answer, Author, ClientToolResult, Error, ErrorCode, Grant, GrantId, GrantQuery,
+    Message, MessageQuery, NewGrant, Result, RunRef, RunRequest, RunSummary, RunSummaryQuery,
+    Store, StoredMessage, Subscribe, ThreadId,
 };
 use stonetread_engine::{Engine, Incoming, Received, RunHandle};
 use tokio::sync::OnceCell;
@@ -224,11 +224,88 @@ impl Runtime {
     ///
     /// # Errors
     ///
-    /// `SHUT_DOWN` after `shutdown()` has returned; while it runs, a new subscription ends at
-    /// once (brief 2.10).
+    /// `SHUT_DOWN` once `shutdown()` has begun: while it runs (its first step closes the
+    /// subscriptions) and after it returned.
     pub async fn subscribe(&self, thread_id: &ThreadId, at: Subscribe) -> Result<Subscription> {
         self.open()?;
         self.inner.subscriptions.subscribe(thread_id, at).await
+    }
+
+    /// One agent answers one AG-UI request: stores the request as [`receive`](Self::receive)
+    /// does, starts a run of `agent` when the request brought a new message of the person, and
+    /// returns the thread's events for the response. `agui::sse(events)` puts them on an SSE
+    /// response; plain code reads them with `next().await`.
+    ///
+    /// It is these calls and nothing else:
+    ///
+    /// ```text
+    /// let received = runtime.receive(thread_id, request, by).await?;
+    /// if !received.messages.is_empty() {
+    ///     runtime.run(RunRequest::new(thread_id, agent)
+    ///         .client_tools(received.client_tools)
+    ///         .requested_by(by.clone())).await?;
+    /// }
+    /// runtime.subscribe(thread_id, start.until_idle()).await   // start: after(n), or join
+    /// ```
+    ///
+    /// - `thread_id` is the caller's. The request's own `threadId` is not read.
+    /// - `agent` is always named. It is found when the run starts: a fixed agent with that key,
+    ///   else the resolver. A key that names no agent is not an error of this call: the run fails
+    ///   with `AGENT_NOT_FOUND` and the stream carries its `RUN_ERROR`.
+    /// - `by` is the person the application has checked. They are the author of the new
+    ///   messages, the one who answers the questions in `resume`, and the one the run is
+    ///   requested by.
+    /// - `after` is the last event sequence number the client has applied: the stream starts
+    ///   after it. `None` starts with a `join`, the whole state first. `Some(0)` is everything
+    ///   from the thread's first event (a `join` when those events were pruned). The stream ends
+    ///   when the thread is idle.
+    /// - The run takes the tools the screen offers in the request, an empty list included.
+    /// - A request that brings no new message starts no run. Answers and client tool results are
+    ///   carried on by the runs `receive` queued, and a request sent twice is answered once. Such
+    ///   a request still gets a stream.
+    /// - While a run is in progress the request is stored and its run waits its turn, or is
+    ///   merged into the same person's running run of the same agent. The stream then covers the
+    ///   running run too.
+    /// - Storing the request and starting the run are two writes. If the process ends, or the
+    ///   store fails, between them, `respond` returns the error (or nothing at all), the message
+    ///   is stored, and no run answers it. The same request sent again brings no new message and
+    ///   starts no run; the next run in the thread, when the person writes again, reads the
+    ///   message. An application that must not leave a message unanswered calls `receive` and
+    ///   `run` itself, and calls `run` again when it fails.
+    ///
+    /// For several agents, an agent chosen per message, an order between runs (`starts_after`),
+    /// a filter on the screen's tools, picked skills, a run id of your own, or no stream, call
+    /// `receive`, `run` and `subscribe` yourself.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ID` for a malformed `agent` key, before anything is stored. Then what `receive`
+    /// returns, with nothing of the request stored: among them `ANSWER_NOT_ALLOWED` and
+    /// `REMEMBER_NOT_OFFERED`. Then what `run` and `subscribe` return (`SHUT_DOWN`,
+    /// `THREAD_DELETED`, `STORE_FAILED`), with the request stored: a run that was queued goes on.
+    pub async fn respond(
+        &self,
+        thread_id: &ThreadId,
+        agent: impl Into<AgentKey>,
+        request: &RunAgentInput,
+        by: &Author,
+        after: Option<u64>,
+    ) -> Result<Subscription> {
+        let agent = agent.into();
+        // Before anything is stored: `run` would refuse the key after `receive` had stored the
+        // request.
+        agent.validate()?;
+        let received = self.receive(thread_id, request, by).await?;
+        if !received.messages.is_empty() {
+            self.run(
+                RunRequest::new(thread_id, agent)
+                    .client_tools(received.client_tools)
+                    .requested_by(by.clone()),
+            )
+            .await?;
+        }
+        let at = after.map_or_else(Subscribe::join, Subscribe::after);
+        self.subscribe(thread_id, at.until_idle()).await
     }
 
     /// The conversation as people see it, with the questions still open and the shared
@@ -260,7 +337,8 @@ impl Runtime {
     }
 
     /// One `ThreadUpdated` each time one of the threads' last event sequence number rises. It
-    /// ends only at `shutdown` or when dropped. `SHUT_DOWN` after `shutdown()` has returned.
+    /// ends only at `shutdown` or when dropped. `SHUT_DOWN` once `shutdown()` has begun: while
+    /// it runs and after it returned.
     pub async fn watch<I, T>(&self, threads: I) -> Result<ThreadWatch>
     where
         I: IntoIterator<Item = T>,

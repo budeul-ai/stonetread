@@ -701,3 +701,210 @@ async fn e16_a_revoke_and_a_start_race() {
     // A round whose call asks leaves its second reply: which rounds do is the race.
     h.overdrawn_ok();
 }
+
+// ---- decision 12, dogfooding D14: one result shape, whoever let the call through ----
+
+/// What `send` gives: multi-byte text, and text that looks like JSON.
+const SAID: &str = r#"{"sent": "김"} 보냄 ✓"#;
+
+/// `send`: its gate opens for `{"how": "gate"}`, refuses for `{"how": "deny"}`, and otherwise
+/// asks with an offer to remember. It gives `SAID`, or fails with it.
+fn send(fails: bool) -> stonetread_core::Tool {
+    stonetread_core::Tool::builder("send")
+        .description("The send tool.")
+        .input_schema(schema(&["how"]))
+        .function(move |_cx, _args| async move {
+            if fails {
+                Err::<String, _>(stonetread_core::ToolError::new(SAID))
+            } else {
+                Ok(SAID.to_owned())
+            }
+        })
+        .gate(|args, _cx| match args["how"].as_str() {
+            Some("gate") => Gate::Open,
+            Some("deny") => Gate::deny("not now"),
+            _ => Gate::approval("보낼까요?").remember("send:key"),
+        })
+}
+
+fn send_as(how: &str) -> Reply {
+    Reply::call("send", json!({ "how": how }))
+}
+
+/// One thread where `send` runs three ways: its gate opens; a person approves it and remembers
+/// it for the thread; the grant lets it through.
+async fn three_ways(fails: bool) -> (Harness, ThreadId, ScriptedProvider) {
+    let model = ScriptedProvider::new()
+        .then(send_as("gate"))
+        .then(send_as("ask"))
+        .then(send_as("ask"))
+        .then_text("끝");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(send(fails)).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let me = minsu();
+    let asks = interrupts(&run_as(&h, &t, "a", Some(&me)).await);
+    let result = h
+        .a()
+        .engine
+        .answer(
+            &t,
+            vec![Answer::approve(asks[0].id.clone()).remember(Remember::Thread)],
+            &me,
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, Outcome::Succeeded);
+    (h, t, model)
+}
+
+/// The stored tool message of a call.
+async fn stored_result(
+    h: &Harness,
+    t: &ThreadId,
+    call: &stonetread_core::ToolCallRecord,
+) -> stonetread_core::Message {
+    h.messages(t)
+        .await
+        .into_iter()
+        .find(|stored| stored.message.tool_call_id.as_ref() == Some(&call.tool_call_id))
+        .unwrap()
+        .message
+}
+
+/// D14: whoever let the call through, its result is the tool's own output, byte for byte, in
+/// the stored message and in what the model reads next; how it came to run is beside it.
+#[tokio::test]
+async fn one_tool_gives_the_same_bytes_through_approval_grant_and_gate() {
+    use AllowedBy::{Approval, Gate as ByGate, Grant};
+    for fails in [false, true] {
+        let (h, t, model) = three_ways(fails).await;
+        let calls = calls_named(&h, &t, "send").await;
+        assert_eq!(
+            calls.iter().map(|call| call.allowed_by).collect::<Vec<_>>(),
+            [Some(ByGate), Some(Approval), Some(Grant)],
+            "fails: {fails}"
+        );
+        let mut contents = Vec::new();
+        for (index, (call, (allowed, by))) in calls
+            .iter()
+            .zip([
+                (ByGate, None),
+                (Approval, Some(minsu())),
+                (Grant, Some(minsu())),
+            ])
+            .enumerate()
+        {
+            let message = stored_result(&h, &t, call).await;
+            assert_eq!(message.allowed_by, Some(allowed), "fails: {fails}");
+            assert_eq!(
+                message.approved_by.as_ref().map(Author::id),
+                by.as_ref().map(Author::id),
+                "fails: {fails}"
+            );
+            let read = results(&model.requests()[index + 1])
+                .into_iter()
+                .find(|(id, _)| id == call.tool_call_id.as_str())
+                .unwrap()
+                .1;
+            assert_eq!(read, message.content, "the model reads what is stored");
+            contents.push(message.content);
+        }
+        if fails {
+            assert!(contents[0].contains(SAID), "{}", contents[0]);
+        } else {
+            assert_eq!(contents[0], SAID);
+        }
+        assert!(
+            contents.iter().all(|content| content == &contents[0]),
+            "fails: {fails}: {contents:?}"
+        );
+        assert_eq!(model.remaining(), 0);
+    }
+}
+
+/// D14: the result event of a call that ran says how it came to run and who approved it; the
+/// results the framework writes for a call that did not run say neither.
+#[tokio::test]
+async fn a_result_event_says_who_let_the_call_through() {
+    let (h, t, _model) = three_ways(false).await;
+    let said: Vec<(serde_json::Value, serde_json::Value)> =
+        payloads(&h.events(&t).await, "TOOL_RESULT")
+            .into_iter()
+            .map(|payload| {
+                (
+                    payload["allowed_by"].clone(),
+                    payload["approved_by"]["id"].clone(),
+                )
+            })
+            .collect();
+    let minsu_id = json!(minsu().id());
+    assert_eq!(
+        said,
+        [
+            (json!("gate"), serde_json::Value::Null),
+            (json!("approval"), minsu_id.clone()),
+            (json!("grant"), minsu_id),
+        ]
+    );
+
+    // Refused by its gate, declined, expired: fixed sentences, with neither key.
+    let model = ScriptedProvider::new()
+        .then(send_as("deny"))
+        .then(send_as("ask"))
+        .then(send_as("ask"))
+        .then_text("끝");
+    let h = Setup::new(1)
+        .settings(|settings| settings.question_timeout = Some(Duration::from_secs(600)))
+        .agents(Parts::new(&model).agent(agent("a").tool(send(false)).build().unwrap()))
+        .memory()
+        .await;
+    let t = thread("t");
+    let me = minsu();
+    let asks = interrupts(&run_as(&h, &t, "a", Some(&me)).await);
+    let asks = interrupts(
+        &h.a()
+            .engine
+            .answer(&t, vec![Answer::reject(asks[0].id.clone())], &me)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(asks.len(), 1);
+    h.advance(Duration::from_secs(601));
+    h.a()
+        .sweep_until("the expired call's result", || async {
+            calls_named(&h, &t, "send").await[2].result_seq.is_some()
+        })
+        .await;
+    let calls = calls_named(&h, &t, "send").await;
+    assert_eq!(
+        calls.iter().map(|call| call.status).collect::<Vec<_>>(),
+        [
+            ToolCallStatus::Denied,
+            ToolCallStatus::Rejected,
+            ToolCallStatus::Expired
+        ]
+    );
+    let events = payloads(&h.events(&t).await, "TOOL_RESULT");
+    assert_eq!(events.len(), 3);
+    for payload in events {
+        let object = payload.as_object().unwrap();
+        assert!(
+            !object.contains_key("allowed_by") && !object.contains_key("approved_by"),
+            "{payload}"
+        );
+    }
+    for call in &calls {
+        let message = stored_result(&h, &t, call).await;
+        assert_eq!((message.allowed_by, message.approved_by), (None, None));
+    }
+}

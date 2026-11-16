@@ -4,6 +4,9 @@
 //!   `quickstart_runs_with_a_scripted_model` runs lines 26–47 with line 34 (`qwen_cloud()?`)
 //!   replaced by a `ScriptedProvider`.
 //! - Q2 (lines 102–117) is the body of `quickstart_block_2(runtime, thread)`, its `use` inside.
+//! - Q3 (lines 151–175) is in `mod screen`: its `run` handler as written, its statements in
+//!   `quickstart_block_3(runtime, listener)` with line 174 (`bind`) replaced by a free port.
+//!   `use stonetread::prelude::*;` is added, as Q1 imports it.
 //!
 //! Lint allowances for the page's code: `dead_code` (Q1's `main` is not called by the test
 //! harness).
@@ -78,6 +81,43 @@ async fn quickstart_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread::
         }
     }
     Ok(())
+}
+
+// ---- Q3, lines 151–175 ----
+
+#[rustfmt::skip]
+mod screen {
+    use stonetread::prelude::*; // added: the page's first block imports it
+
+    use axum::Router;
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use stonetread::agui;
+
+    /// 화면이 보낸 AG-UI 요청을 받고, assistant가 답하게 하고, 이어지는 이벤트를 SSE로 준다.
+    async fn run(
+        State(runtime): State<Runtime>,
+        Path(thread): Path<ThreadId>,
+        agui::Input(request): agui::Input,
+    ) -> Result<agui::Sse, (StatusCode, String)> {
+        let me = Author::user("1"); // 실제 앱은 로그인한 사람을 확인해서 넣는다
+        match runtime.respond(&thread, "assistant", &request, &me, None).await {
+            Ok(events) => Ok(agui::sse(events)),
+            // 오류를 HTTP 상태로 가르는 표는 "HTTP 서버에 붙이기"에 있다. 여기서는 모두 500이다.
+            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        }
+    }
+
+    /// The block's statements (lines 171–175) on the listener the test gives.
+    pub async fn quickstart_block_3(runtime: Runtime, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+        let router = Router::new()
+            .route("/threads/{thread}/runs", post(run))
+            .with_state(runtime.clone());
+        // changed: line 174, `let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;`, is the parameter (a free port)
+        axum::serve(listener, router).await?;
+        Ok(())
+    }
 }
 
 // ---- tests ----
@@ -223,4 +263,43 @@ fn the_tool_name_description_and_schema_come_from_the_function() {
             "additionalProperties": false
         })
     );
+}
+
+/// Q3: the page's handler, served on a free port with the scripted model, answers an AG-UI
+/// request as the standard client sends it.
+#[tokio::test]
+async fn the_quickstart_server_answers_an_ag_ui_request() -> stonetread::Result<()> {
+    let provider = scripted();
+    let runtime = quickstart_runtime(&provider).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(screen::quickstart_block_3(runtime.clone(), listener));
+
+    let body = json!({
+        "threadId": "t-1", "runId": "client-run", "state": {},
+        "messages": [{ "id": "u1", "role": "user", "content": "서울 날씨 어때?" }],
+        "tools": [], "context": [], "forwardedProps": {},
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{base}/threads/t-1/runs"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let frames = within("the response", support::sse::SseReader::new(response).all()).await;
+    assert_eq!(
+        support::sse::shown_text(frames.iter().map(|(_, event)| event)),
+        "서울은 맑고 12도입니다."
+    );
+    assert!(matches!(
+        frames.last().map(|(_, event)| event),
+        Some(stonetread::agui::Event::RunFinished(_))
+    ));
+
+    server.abort();
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
 }

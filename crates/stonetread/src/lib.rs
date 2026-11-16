@@ -112,9 +112,10 @@ pub use stonetread_core::{
     ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed,
     PendingQuestion, PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus,
     RecentRuns, Remember, RememberOffer, ResolveError, Result, Role, RunId, RunRef, RunRequest,
-    RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, Store, StoredMessage,
-    Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadId, Tool, ToolCall, ToolCallId,
-    ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool, Usage,
+    RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder, Store,
+    StoredMessage, Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadId, Tool, ToolBuilder,
+    ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset,
+    ToolsetTool, ToolsetToolBuilder, Usage,
 };
 pub use stonetread_engine::{Received, RunHandle};
 pub use stonetread_macros::tool;

@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::policy::OutputSpeed;
 
-/// One request to a chat model. It serializes, so a recorder or a custom provider can keep or
-/// send it as JSON.
+/// One request to a chat model. It serializes, so a recorder can keep it as JSON. A message's
+/// `framework` key is the framework's own and is not part of any model API: a provider writes
+/// the messages for its API itself and leaves it out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelRequest {
     /// The model's name as its provider knows it.
@@ -38,10 +39,14 @@ pub enum ChatMessage {
         /// The text.
         content: String,
     },
-    /// A person, or another participant.
+    /// A person, or another participant; or the framework itself, when `framework` is set.
     User {
         /// The text.
         content: String,
+        /// Which of the framework's own messages this is. `None`: someone in the conversation
+        /// wrote it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        framework: Option<FrameworkMessage>,
     },
     /// The model's own earlier answer.
     Assistant {
@@ -57,7 +62,33 @@ pub enum ChatMessage {
         tool_call_id: String,
         /// The result.
         content: String,
+        /// Set when the framework wrote this result in place of a missing one. `None`: the
+        /// result the thread's record holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        framework: Option<FrameworkMessage>,
     },
+}
+
+/// Which of the framework's own messages a [`ChatMessage`] is. The framework writes these into
+/// a request itself; nobody in the conversation wrote them. The text the model reads is the
+/// same with or without the mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FrameworkMessage {
+    /// A hidden message passed on to this agent: what a context source gave for the run, a
+    /// run summary from `RecentRuns` among them. On a user message.
+    HiddenMessage,
+    /// The summary that stands for the conversation before a compaction. On a user message.
+    CompactionSummary,
+    /// The conversation written out for the model that summarizes it: the user message of a
+    /// compaction's own request.
+    CompactionInput,
+    /// A result that stands in for a tool call's missing one. On a tool message.
+    StandInResult,
+    /// The short message that tells the model to go on, added when a request would end on the
+    /// agent's own answer. On a user message.
+    Continue,
 }
 
 impl ModelRequest {
@@ -128,6 +159,7 @@ impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
         Self::User {
             content: content.into(),
+            framework: None,
         }
     }
 
@@ -144,7 +176,24 @@ impl ChatMessage {
         Self::Tool {
             tool_call_id: tool_call_id.into(),
             content: content.into(),
+            framework: None,
         }
+    }
+
+    /// Which of the framework's own messages this is, or `None` when the framework did not
+    /// write it.
+    #[must_use]
+    pub fn framework(&self) -> Option<FrameworkMessage> {
+        match self {
+            Self::User { framework, .. } | Self::Tool { framework, .. } => *framework,
+            Self::System { .. } | Self::Assistant { .. } => None,
+        }
+    }
+
+    /// Whether the framework wrote this message itself, rather than anyone in the conversation.
+    #[must_use]
+    pub fn is_from_framework(&self) -> bool {
+        self.framework().is_some()
     }
 
     /// The text of the message.
@@ -152,7 +201,7 @@ impl ChatMessage {
     pub fn text(&self) -> &str {
         match self {
             Self::System { content }
-            | Self::User { content }
+            | Self::User { content, .. }
             | Self::Assistant { content, .. }
             | Self::Tool { content, .. } => content,
         }
@@ -162,7 +211,7 @@ impl ChatMessage {
     #[must_use]
     pub fn text_len(&self) -> usize {
         match self {
-            Self::System { content } | Self::User { content } | Self::Tool { content, .. } => {
+            Self::System { content } | Self::User { content, .. } | Self::Tool { content, .. } => {
                 content.len()
             }
             Self::Assistant {
@@ -220,18 +269,50 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
-    /// A tool's description for a model.
-    pub fn new(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        parameters: serde_json::Value,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            description: description.into(),
-            parameters,
+    /// Starts what a model is told about a tool, by the name the model calls it by.
+    pub fn builder(name: impl Into<String>) -> ToolSpecBuilder {
+        ToolSpecBuilder {
+            spec: Self {
+                name: name.into(),
+                description: String::new(),
+                parameters: no_arguments_schema(),
+            },
         }
     }
+}
+
+/// Builds a [`ToolSpec`]. Without `.description(..)` the description is empty; without
+/// `.parameters(..)` the tool takes no arguments (`{"type": "object", "properties": {}}`).
+#[derive(Debug, Clone)]
+pub struct ToolSpecBuilder {
+    spec: ToolSpec,
+}
+
+impl ToolSpecBuilder {
+    /// What the tool does, as the model reads it.
+    #[must_use]
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.spec.description = text.into();
+        self
+    }
+
+    /// A JSON Schema for the arguments.
+    #[must_use]
+    pub fn parameters(mut self, schema: serde_json::Value) -> Self {
+        self.spec.parameters = schema;
+        self
+    }
+
+    /// The description for a model. Nothing is checked here.
+    #[must_use]
+    pub fn build(self) -> ToolSpec {
+        self.spec
+    }
+}
+
+/// The schema of a tool that takes no arguments: `{"type": "object", "properties": {}}`.
+pub(crate) fn no_arguments_schema() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
 }
 
 /// Settings for one request. `None` leaves a setting to the model's default.
@@ -851,7 +932,10 @@ mod tests {
 
     #[test]
     fn a_model_request_built_with_setters_equals_the_literal_and_serializes() {
-        let tool = ToolSpec::new("search", "Search.", serde_json::json!({ "type": "object" }));
+        let tool = ToolSpec::builder("search")
+            .description("Search.")
+            .parameters(serde_json::json!({ "type": "object" }))
+            .build();
         let request = ModelRequest::new("qwen3.7-plus", [ChatMessage::user("안녕")])
             .tools([tool.clone()])
             .params(ModelParams::new().temperature(0.5));
@@ -872,5 +956,140 @@ mod tests {
         );
         assert_eq!(json["tools"][0]["name"], "search");
         assert_eq!(json["params"]["temperature"], 0.5);
+    }
+
+    #[test]
+    fn a_tool_spec_builder_fills_the_defaults() {
+        let spec = ToolSpec::builder("search").build();
+        assert_eq!(spec.name, "search");
+        assert_eq!(spec.description, "");
+        assert_eq!(
+            spec.parameters,
+            serde_json::json!({ "type": "object", "properties": {} })
+        );
+    }
+
+    #[test]
+    fn a_tool_spec_built_with_setters_equals_the_literal() {
+        let schema =
+            serde_json::json!({ "type": "object", "properties": { "q": { "type": "string" } } });
+        let spec = ToolSpec::builder("search")
+            .description("Search.")
+            .parameters(schema.clone())
+            .build();
+        assert_eq!(
+            spec,
+            ToolSpec {
+                name: "search".into(),
+                description: "Search.".into(),
+                parameters: schema.clone(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&spec).unwrap(),
+            serde_json::json!({ "name": "search", "description": "Search.", "parameters": schema })
+        );
+    }
+
+    fn marked_user(text: &str, kind: FrameworkMessage) -> ChatMessage {
+        ChatMessage::User {
+            content: text.into(),
+            framework: Some(kind),
+        }
+    }
+
+    fn marked_tool(id: &str, text: &str, kind: FrameworkMessage) -> ChatMessage {
+        ChatMessage::Tool {
+            tool_call_id: id.into(),
+            content: text.into(),
+            framework: Some(kind),
+        }
+    }
+
+    #[test]
+    fn a_message_from_a_constructor_is_not_from_the_framework() {
+        for message in [
+            ChatMessage::user("안녕"),
+            ChatMessage::system("규칙"),
+            ChatMessage::assistant("네"),
+            ChatMessage::tool("c1", "ok"),
+        ] {
+            assert_eq!(message.framework(), None, "{message:?}");
+            assert!(!message.is_from_framework(), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn a_marked_message_says_which_of_the_frameworks_messages_it_is() {
+        let user = marked_user("Continue.", FrameworkMessage::Continue);
+        assert_eq!(user.framework(), Some(FrameworkMessage::Continue));
+        assert!(user.is_from_framework());
+        let plain = ChatMessage::user("Continue.");
+        assert_eq!(
+            (user.text(), user.text_len()),
+            (plain.text(), plain.text_len())
+        );
+
+        let tool = marked_tool("c1", "Not run.", FrameworkMessage::StandInResult);
+        assert_eq!(tool.framework(), Some(FrameworkMessage::StandInResult));
+        assert!(tool.is_from_framework());
+        let plain = ChatMessage::tool("c1", "Not run.");
+        assert_eq!(
+            (tool.text(), tool.text_len()),
+            (plain.text(), plain.text_len())
+        );
+    }
+
+    #[test]
+    fn a_marked_message_does_not_equal_the_unmarked_one() {
+        assert_ne!(
+            ChatMessage::user("Continue."),
+            marked_user("Continue.", FrameworkMessage::Continue)
+        );
+    }
+
+    #[test]
+    fn the_mark_is_serialized_only_when_it_is_set() {
+        use serde_json::json;
+
+        assert_eq!(
+            serde_json::to_value(ChatMessage::user("안녕")).unwrap(),
+            json!({ "role": "user", "content": "안녕" })
+        );
+        assert_eq!(
+            serde_json::to_value(ChatMessage::tool("c1", "ok")).unwrap(),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "ok" })
+        );
+        assert_eq!(
+            serde_json::to_value(marked_user("Continue.", FrameworkMessage::Continue)).unwrap(),
+            json!({ "role": "user", "content": "Continue.", "framework": "continue" })
+        );
+        assert_eq!(
+            serde_json::to_value(marked_tool(
+                "c1",
+                "Not run.",
+                FrameworkMessage::StandInResult
+            ))
+            .unwrap()["framework"],
+            "stand_in_result"
+        );
+        for (kind, spelled) in [
+            (FrameworkMessage::HiddenMessage, "hidden_message"),
+            (FrameworkMessage::CompactionSummary, "compaction_summary"),
+            (FrameworkMessage::CompactionInput, "compaction_input"),
+            (FrameworkMessage::StandInResult, "stand_in_result"),
+            (FrameworkMessage::Continue, "continue"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), spelled);
+            let message = marked_user("x", kind);
+            let json = serde_json::to_value(&message).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ChatMessage>(json).unwrap(),
+                message
+            );
+        }
+        let read: ChatMessage =
+            serde_json::from_value(json!({ "role": "user", "content": "안녕" })).unwrap();
+        assert_eq!(read.framework(), None);
     }
 }

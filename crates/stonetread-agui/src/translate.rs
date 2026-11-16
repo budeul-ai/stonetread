@@ -163,15 +163,20 @@ fn run_events(run: &RunScope<'_>, event: &RunEvent) -> Vec<Event> {
             vec![Event::tool_call_args(call.as_str(), delta.as_str())]
         }
         RunEvent::ToolCallFinished { call } => vec![Event::tool_call_end(call.as_str())],
+        // How the call came to run and who approved it go in the metadata, never in the content
+        // (decisions.md 12): the content is the tool's own output.
         RunEvent::ToolResult {
             message,
             call,
             content,
+            allowed_by,
+            approved_by,
         } => {
             let mut result =
                 ToolCallResultEvent::new(message.as_str(), call.as_str(), content.as_str());
             result.role = Some(ToolResultRole::Tool);
-            vec![Event::from(result).with_metadata(wire::signed(author, false))]
+            let marks = wire::result_marks(author, *allowed_by, approved_by.as_ref());
+            vec![Event::from(result).with_metadata(marks)]
         }
         RunEvent::State { state, previous } => state_events(state, previous.as_ref()),
         RunEvent::Activity {
@@ -406,11 +411,16 @@ fn read_back(events: &[StoredEvent], base: &ReadBackBase) -> Vec<RunEvent> {
             Event::ToolCallEnd(e) => out.push(RunEvent::ToolCallFinished {
                 call: e.tool_call_id.as_str().into(),
             }),
-            Event::ToolCallResult(e) => out.push(RunEvent::ToolResult {
-                message: e.message_id.as_str().into(),
-                call: e.tool_call_id.as_str().into(),
-                content: e.content.to_text(),
-            }),
+            Event::ToolCallResult(e) => {
+                let (allowed_by, approved_by) = wire::allowed(&event);
+                out.push(RunEvent::ToolResult {
+                    message: e.message_id.as_str().into(),
+                    call: e.tool_call_id.as_str().into(),
+                    content: e.content.to_text(),
+                    allowed_by,
+                    approved_by,
+                });
+            }
             Event::StateSnapshot(_) | Event::StateDelta(_) => {
                 if let Err(error) = fold.apply(&event) {
                     tracing::warn!(seq = stored.seq, %error, "a stored state change does not apply; it is left out");

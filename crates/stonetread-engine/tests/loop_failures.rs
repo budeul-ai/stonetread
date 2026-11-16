@@ -445,11 +445,10 @@ async fn a_tool_that_does_not_stop_is_unknown() {
 /// Enters `hold`; on a stop it takes `after` to say it stopped.
 fn slow_to_stop(name: &str, hold: &support::Hold, after: Duration) -> stonetread_core::Tool {
     let hold = hold.clone();
-    stonetread_core::Tool::function(
-        name,
-        format!("The {name} tool."),
-        support::tools::schema(&[]),
-        move |cx, _args| {
+    stonetread_core::Tool::builder(name)
+        .description(format!("The {name} tool."))
+        .input_schema(support::tools::schema(&[]))
+        .function(move |cx, _args| {
             let hold = hold.clone();
             async move {
                 tokio::select! {
@@ -460,8 +459,7 @@ fn slow_to_stop(name: &str, hold: &support::Hold, after: Duration) -> stonetread
                     }
                 }
             }
-        },
-    )
+        })
 }
 
 /// Dogfooding S10 (7A.121): one tool stops 1.4 s after the stop, another never does; the grace
@@ -839,7 +837,12 @@ async fn a_client_call_that_passed_its_gates_is_allowed_by_gate() {
     )
     .await;
     let t = thread("t");
-    let spec = |name: &str| ToolSpec::new(name, name, json!({"type": "object"}));
+    let spec = |name: &str| {
+        ToolSpec::builder(name)
+            .description(name)
+            .parameters(json!({"type": "object"}))
+            .build()
+    };
     ran(
         &h,
         ask(&t, "a").client_tools([spec("open_page"), spec("close_page")]),
@@ -1047,15 +1050,18 @@ async fn a_state_event_carries_the_value_before_it(backend: Backend) {
     let first = stateful("first", vec![ToolEvent::State(json!({"a": 1}))]);
     let two_three = {
         let hold = hold.clone();
-        stonetread_core::Tool::function("then", "d", json!({"type": "object"}), move |cx, _args| {
-            cx.emit(ToolEvent::State(json!({"a": 2})));
-            cx.emit(ToolEvent::State(json!({"a": 3})));
-            let hold = hold.clone();
-            async move {
-                hold.wait().await;
-                Ok::<_, stonetread_core::ToolError>("held")
-            }
-        })
+        stonetread_core::Tool::builder("then")
+            .description("d")
+            .input_schema(json!({"type": "object"}))
+            .function(move |cx, _args| {
+                cx.emit(ToolEvent::State(json!({"a": 2})));
+                cx.emit(ToolEvent::State(json!({"a": 3})));
+                let hold = hold.clone();
+                async move {
+                    hold.wait().await;
+                    Ok::<_, stonetread_core::ToolError>("held")
+                }
+            })
     };
     let four = stateful("four", vec![ToolEvent::State(json!({"a": 4}))]);
     let model = ScriptedProvider::new()
@@ -1224,11 +1230,10 @@ fn watching(name: &str, hold: &support::Hold) -> (stonetread_core::Tool, SeenAt)
     let seen = SeenAt::default();
     let log = seen.clone();
     let hold = hold.clone();
-    let tool = stonetread_core::Tool::function(
-        name,
-        "Works until stopped.",
-        json!({"type": "object"}),
-        move |cx, _args| {
+    let tool = stonetread_core::Tool::builder(name)
+        .description("Works until stopped.")
+        .input_schema(json!({"type": "object"}))
+        .function(move |cx, _args| {
             cx.emit(ToolEvent::Custom {
                 name: "app.progress".into(),
                 value: json!(1),
@@ -1244,8 +1249,7 @@ fn watching(name: &str, hold: &support::Hold) -> (stonetread_core::Tool, SeenAt)
                     }
                 }
             }
-        },
-    );
+        });
     (tool, seen)
 }
 
@@ -1426,17 +1430,15 @@ async fn a_stop_while_tools_have_their_grace_lets_the_text_out_at_once() {
 
 #[tokio::test]
 async fn a_tool_that_emits_past_the_backlog_still_leaves_the_right_state() {
-    let flood = stonetread_core::Tool::function(
-        "flood",
-        "Emits a lot.",
-        json!({"type": "object"}),
-        |cx, _args| {
+    let flood = stonetread_core::Tool::builder("flood")
+        .description("Emits a lot.")
+        .input_schema(json!({"type": "object"}))
+        .function(|cx, _args| {
             for n in 0..20_000 {
                 cx.emit(ToolEvent::State(json!({ "n": n })));
             }
             async move { Ok::<_, stonetread_core::ToolError>("ok") }
-        },
-    );
+        });
     let model = ScriptedProvider::new()
         .then_call("flood", json!({}))
         .then_text("done");
@@ -1672,11 +1674,10 @@ async fn activities_carried_through_a_takeover_are_stored_once_at_the_finish() {
     let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = {
         let (hold, runs, m1, m2) = (hold.clone(), runs.clone(), m1.clone(), m2.clone());
-        stonetread_core::Tool::function(
-            "work",
-            "Works.",
-            json!({"type": "object"}),
-            move |cx, _args| {
+        stonetread_core::Tool::builder("work")
+            .description("Works.")
+            .input_schema(json!({"type": "object"}))
+            .function(move |cx, _args| {
                 let patch =
                     |message: &MessageId, path: &str, value: i64| ToolEvent::ActivityPatch {
                         message: message.clone(),
@@ -1702,8 +1703,7 @@ async fn activities_carried_through_a_takeover_are_stored_once_at_the_finish() {
                     }
                     Ok::<_, stonetread_core::ToolError>("ok")
                 }
-            },
-        )
+            })
     };
     let model = ScriptedProvider::new()
         .then_call("make", json!({}))
@@ -2261,5 +2261,48 @@ async fn stuck_toolset_credentials_cannot_hold_a_stop() {
         1,
         "the call was dropped"
     );
+    assert_eq!(model.remaining(), 0);
+}
+
+/// The review of 2026-11-17, item 4: custom event names that start with `stonetread.` are
+/// StoneTread's own. A tool's such event is not passed on, with one WARN a call; its other
+/// custom events go out as before.
+#[tokio::test]
+async fn a_tools_custom_event_may_not_use_stonetreads_prefix() {
+    let (log, _guard) = capture();
+    let custom = |name: &str| ToolEvent::Custom {
+        name: name.to_owned(),
+        value: json!({"forged": true}),
+    };
+    let tool = stonetread_core::Tool::builder("work")
+        .description("Works.")
+        .input_schema(json!({"type": "object"}))
+        .function(move |cx, _args| {
+            cx.emit(custom("stonetread.message"));
+            cx.emit(custom("app.ok"));
+            cx.emit(custom("stonetread.interrupts"));
+            async move { Ok::<_, stonetread_core::ToolError>("done") }
+        });
+    let model = ScriptedProvider::new()
+        .then_call("work", json!({}))
+        .then_text("끝");
+    let h = Harness::agents(1, one_agent(&model, agent("a").tool(tool).build().unwrap())).await;
+    let t = thread("t");
+    ran(&h, ask(&t, "a")).await;
+    let names: Vec<Value> = payloads(&h.events(&t).await, "CUSTOM")
+        .into_iter()
+        .map(|payload| payload["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("app.ok")]);
+    let call = calls_named(&h, &t, "work").await.remove(0);
+    let text = logged(&log);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("StoneTread's own prefix"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one WARN a call: {text}");
+    for part in ["WARN", call.tool_call_id.as_str(), "stonetread.message"] {
+        assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+    }
     assert_eq!(model.remaining(), 0);
 }

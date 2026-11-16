@@ -14,9 +14,9 @@ use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use stonetread_agui::Translator;
 use stonetread_core::{
-    Author, EventDraft, EventTranslator, JsonObject, Message, PendingQuestion, QuestionKind,
-    QuestionStatus, ReadBackBase, RememberOffer, RunEvent, RunScope, StoredEvent, StoredMessage,
-    ThreadId, ThreadMoment, ThreadNews, WireOutcome,
+    AllowedBy, Author, EventDraft, EventTranslator, JsonObject, Message, PendingQuestion,
+    QuestionKind, QuestionStatus, ReadBackBase, RememberOffer, RunEvent, RunScope, StoredEvent,
+    StoredMessage, ThreadId, ThreadMoment, ThreadNews, WireOutcome,
 };
 
 fn object(value: Value) -> JsonObject {
@@ -431,12 +431,86 @@ fn i_tool_result_is_tool_call_result_with_role_tool_and_the_author() {
             message: "res-1".into(),
             call: "c-1".into(),
             content: "3 results".into(),
+            allowed_by: None,
+            approved_by: None,
         }),
         [json!({
             "type": "TOOL_CALL_RESULT", "messageId": "res-1", "toolCallId": "c-1", "content": "3 results",
             "role": "tool", "metadata": signed(),
         })]
     );
+}
+
+/// The three ways a call comes to run, as the engine says them on its result (decisions.md 12).
+fn three_results() -> [RunEvent; 3] {
+    let result = |id: &str, by: AllowedBy, approver: Option<Author>| RunEvent::ToolResult {
+        message: format!("res-{id}").as_str().into(),
+        call: format!("c-{id}").as_str().into(),
+        content: r#"{"sent": "김"}"#.into(),
+        allowed_by: Some(by),
+        approved_by: approver,
+    };
+    [
+        result("gate", AllowedBy::Gate, None),
+        result("approval", AllowedBy::Approval, Some(Author::new("user:1"))),
+        result(
+            "grant",
+            AllowedBy::Grant,
+            Some(Author::new("user:2").name("Jiyoung")),
+        ),
+    ]
+}
+
+#[test]
+fn i_a_tool_result_of_a_call_that_ran_says_allowed_by_and_approved_by() {
+    let [gate, approval, grant] = three_results();
+    let marks = |event: RunEvent| run(event)[0]["metadata"].clone();
+    assert_eq!(
+        marks(gate),
+        json!({ "stonetread": { "author": "assistant", "allowedBy": "gate" } })
+    );
+    assert_eq!(
+        marks(approval),
+        json!({ "stonetread": {
+            "author": "assistant", "allowedBy": "approval", "approvedBy": { "id": "user:1" },
+        } })
+    );
+    assert_eq!(
+        marks(grant),
+        json!({ "stonetread": {
+            "author": "assistant", "allowedBy": "grant",
+            "approvedBy": { "id": "user:2", "name": "Jiyoung" },
+        } })
+    );
+    // The content is the tool's own output, whoever let the call through.
+    for event in three_results() {
+        assert_eq!(run(event)[0]["content"], r#"{"sent": "김"}"#);
+    }
+}
+
+#[test]
+fn read_back_gives_a_tool_result_who_allowed_it_again() {
+    let stored: Vec<StoredEvent> = three_results()
+        .into_iter()
+        .zip(1..)
+        .map(|(event, seq)| stored_event(seq, run(event).remove(0)))
+        .collect();
+    let read = Translator::new().read_back(&stored, &ReadBackBase::default());
+    assert_eq!(read, three_results());
+    // `Author`'s `==` compares ids only: the names, read back too, are compared on their own.
+    let names = |events: &[RunEvent]| -> Vec<Option<String>> {
+        events
+            .iter()
+            .map(|event| match event {
+                RunEvent::ToolResult { approved_by, .. } => approved_by
+                    .as_ref()
+                    .and_then(Author::display_name)
+                    .map(str::to_owned),
+                other => panic!("not a tool result: {other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(names(&read), [None, None, Some("Jiyoung".to_owned())]);
 }
 
 #[test]
@@ -843,6 +917,8 @@ fn i_every_draft_decodes_to_the_event_that_made_it() {
             message: "res-1".into(),
             call: "c-1".into(),
             content: "ok".into(),
+            allowed_by: None,
+            approved_by: None,
         },
         RunEvent::State {
             state: json!({ "a": 2, "b": "x".repeat(50) }),
@@ -967,6 +1043,8 @@ fn f4_read_back_gives_the_takeover_what_went_out() {
             message: "res-1".into(),
             call: "c1".into(),
             content: "3 results".into(),
+            allowed_by: None,
+            approved_by: None,
         },
         // A delta on the thread's state, as the translator writes one (the change is small).
         RunEvent::State {
@@ -1074,6 +1152,8 @@ fn f4_read_back_gives_the_takeover_what_went_out() {
             message: "res-1".into(),
             call: "c1".into(),
             content: "3 results".into(),
+            allowed_by: None,
+            approved_by: None,
         },
         RunEvent::State {
             state: json!({ "a": 2, "b": "x".repeat(40) }),
@@ -1195,6 +1275,8 @@ fn one_of_every_run_event() -> Vec<RunEvent> {
             message: "tr1".into(),
             call: "c1".into(),
             content: "ok".into(),
+            allowed_by: None,
+            approved_by: None,
         },
         RunEvent::State {
             state: json!({ "n": 1 }),

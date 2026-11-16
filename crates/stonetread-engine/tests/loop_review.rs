@@ -161,12 +161,10 @@ async fn an_idempotent_retry_is_refused_when_a_gate_refuses_now() {
 #[tokio::test]
 async fn an_idempotent_retry_is_refused_when_the_schema_changed() {
     let changed = |schema: Value| {
-        let tool = Tool::function(
-            "t",
-            "The t tool, changed.",
-            schema,
-            |_cx, _args| async move { Ok::<_, ToolError>("done") },
-        );
+        let tool = Tool::builder("t")
+            .description("The t tool, changed.")
+            .input_schema(schema)
+            .function(|_cx, _args| async move { Ok::<_, ToolError>("done") });
         agent("a").tool(tool.idempotent()).build().unwrap()
     };
     // After a takeover: the re-resolved tool's schema is not the one the call was made for.
@@ -551,6 +549,14 @@ async fn keep_recent_zero_still_keeps_the_newest_person_message() {
     assert!(texts[0].contains("the summary"), "{texts:?}");
     assert!(texts[1].starts_with("[user:kim] m8 "), "{texts:?}");
     assert_eq!(texts.len(), 2, "nothing older: {texts:?}");
+    // A person wrote the message kept after the summary: it has no mark (D25).
+    assert_eq!(
+        marks(&request),
+        [
+            Some(stonetread_core::FrameworkMessage::CompactionSummary),
+            None
+        ]
+    );
     assert_eq!(model.remaining(), 0);
 }
 
@@ -563,15 +569,18 @@ async fn tool_tasks_end_with_their_body() {
     let tool = {
         let hold = hold.clone();
         let effects = effects.clone();
-        Tool::function("t", "The t tool.", schema(&[]), move |_cx, _args| {
-            let hold = hold.clone();
-            let effects = effects.clone();
-            async move {
-                hold.wait().await;
-                effects.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, ToolError>("done")
-            }
-        })
+        Tool::builder("t")
+            .description("The t tool.")
+            .input_schema(schema(&[]))
+            .function(move |_cx, _args| {
+                let hold = hold.clone();
+                let effects = effects.clone();
+                async move {
+                    hold.wait().await;
+                    effects.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, ToolError>("done")
+                }
+            })
     };
     let model = ScriptedProvider::new().then_call("t", json!({}));
     let h = Setup::new(1)
@@ -652,16 +661,19 @@ async fn grant_gone_after_the_tool_said(lost_reply: bool) {
     let hold = Hold::new();
     let calls = Arc::new(AtomicUsize::new(0));
     let (waits, seen) = (hold.clone(), calls.clone());
-    let tool = Tool::function("t", "The t tool.", schema(&[]), move |_cx, _args| {
-        seen.fetch_add(1, Ordering::SeqCst);
-        let hold = waits.clone();
-        async move {
-            hold.wait().await;
-            Err::<String, _>(ToolError::unknown("the server timed out"))
-        }
-    })
-    .gate(|_args, _cx| Gate::approval("t?").remember("t:key"))
-    .idempotent();
+    let tool = Tool::builder("t")
+        .description("The t tool.")
+        .input_schema(schema(&[]))
+        .function(move |_cx, _args| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let hold = waits.clone();
+            async move {
+                hold.wait().await;
+                Err::<String, _>(ToolError::unknown("the server timed out"))
+            }
+        })
+        .gate(|_args, _cx| Gate::approval("t?").remember("t:key"))
+        .idempotent();
     let model = ScriptedProvider::new()
         .then_call("t", json!({}))
         .then_text("한 번 했습니다");
@@ -1010,19 +1022,22 @@ async fn a_question_posted_after_a_stop_is_refused_and_one_slipped_in_is_closed(
     let tool = {
         let hold = hold.clone();
         let refused = refused.clone();
-        Tool::function("t", "The t tool.", schema(&[]), move |cx, _args| {
-            let hold = hold.clone();
-            let refused = refused.clone();
-            async move {
-                hold.wait().await;
-                // Before this engine has seen the stop asked elsewhere: it slips in.
-                cx.post_question(Question::new("still there?")).await?;
-                cx.cancelled().await;
-                let after = cx.post_question(Question::new("and now?")).await;
-                *refused.lock().unwrap() = after.err().map(|error| error.message().to_owned());
-                Err::<String, _>(ToolError::stopped(""))
-            }
-        })
+        Tool::builder("t")
+            .description("The t tool.")
+            .input_schema(schema(&[]))
+            .function(move |cx, _args| {
+                let hold = hold.clone();
+                let refused = refused.clone();
+                async move {
+                    hold.wait().await;
+                    // Before this engine has seen the stop asked elsewhere: it slips in.
+                    cx.post_question(Question::new("still there?")).await?;
+                    cx.cancelled().await;
+                    let after = cx.post_question(Question::new("and now?")).await;
+                    *refused.lock().unwrap() = after.err().map(|error| error.message().to_owned());
+                    Err::<String, _>(ToolError::stopped(""))
+                }
+            })
     };
     let model = ScriptedProvider::new().then_call("t", json!({}));
     let h = Harness::agents(
@@ -1175,14 +1190,17 @@ async fn a_carried_calls_question_names_the_calls_requester() {
     let hold = Hold::new();
     let tool = {
         let hold = hold.clone();
-        Tool::function("plan", "Plans.", schema(&[]), move |cx, _args| {
-            let hold = hold.clone();
-            async move {
-                hold.wait().await;
-                cx.post_question(Question::new("어느 쪽?")).await?;
-                Ok::<_, ToolError>("posted")
-            }
-        })
+        Tool::builder("plan")
+            .description("Plans.")
+            .input_schema(schema(&[]))
+            .function(move |cx, _args| {
+                let hold = hold.clone();
+                async move {
+                    hold.wait().await;
+                    cx.post_question(Question::new("어느 쪽?")).await?;
+                    Ok::<_, ToolError>("posted")
+                }
+            })
     };
     let model = ScriptedProvider::new()
         .then_call("plan", json!({}))
@@ -1226,9 +1244,10 @@ async fn a_carried_calls_question_names_the_calls_requester() {
 
 #[tokio::test]
 async fn a_tools_stop_message_reaches_the_model() {
-    let tool = Tool::function("w", "Writes.", schema(&[]), |_cx, _args| async move {
-        Err::<String, _>(ToolError::stopped("half written"))
-    });
+    let tool = Tool::builder("w")
+        .description("Writes.")
+        .input_schema(schema(&[]))
+        .function(|_cx, _args| async move { Err::<String, _>(ToolError::stopped("half written")) });
     let model = ScriptedProvider::new()
         .then_call("w", json!({}))
         .then_text("반만 썼네요");
@@ -1262,19 +1281,22 @@ async fn a_read_error_in_the_finish_keeps_the_rest_of_the_finish() {
     let patching = {
         let hold = hold.clone();
         let m = m.clone();
-        Tool::function("patch", "Patches.", schema(&[]), move |cx, _args| {
-            cx.emit(ToolEvent::State(json!({"step": 2})));
-            cx.emit(ToolEvent::ActivityPatch {
-                message: m.clone(),
-                kind: "progress".into(),
-                patch: vec![json!({"op": "replace", "path": "/done", "value": 1})],
-            });
-            let hold = hold.clone();
-            async move {
-                hold.wait().await;
-                Ok::<_, ToolError>("never")
-            }
-        })
+        Tool::builder("patch")
+            .description("Patches.")
+            .input_schema(schema(&[]))
+            .function(move |cx, _args| {
+                cx.emit(ToolEvent::State(json!({"step": 2})));
+                cx.emit(ToolEvent::ActivityPatch {
+                    message: m.clone(),
+                    kind: "progress".into(),
+                    patch: vec![json!({"op": "replace", "path": "/done", "value": 1})],
+                });
+                let hold = hold.clone();
+                async move {
+                    hold.wait().await;
+                    Ok::<_, ToolError>("never")
+                }
+            })
     };
     let model = ScriptedProvider::new()
         .then_call("make", json!({}))
@@ -1424,8 +1446,28 @@ async fn empty_answers_reasoning_only_answers_and_many_calls() {
     assert_eq!(model.remaining(), 0);
 }
 
+/// D14: an approved call that failed reads as any failed call of the tool does: its error text,
+/// with no wrapper.
 #[tokio::test]
-async fn an_approved_call_that_failed_reads_approved_with_its_error() {
+async fn an_approved_call_that_failed_reads_its_error_as_any_failed_call() {
+    // The same tool, opened by its gate.
+    let model = ScriptedProvider::new()
+        .then_call("send", json!({}))
+        .then_text("실패했네요");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .tool(support::tools::failing("send", "the server refused"))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    ran(&h, ask_kim(&t, "a")).await;
+    let gated = told(&model, &calls_named(&h, &t, "send").await.remove(0));
+
     let tool = support::tools::failing("send", "the server refused").approval();
     let model = ScriptedProvider::new()
         .then_call("send", json!({}))
@@ -1447,14 +1489,13 @@ async fn an_approved_call_that_failed_reads_approved_with_its_error() {
         .unwrap();
     let call = calls_named(&h, &t, "send").await.remove(0);
     assert_eq!(call.status, ToolCallStatus::Failed);
-    let read: Value = serde_json::from_str(&told(&model, &call)).unwrap();
-    assert_eq!(read["approved"], true);
+    let read = told(&model, &call);
     assert!(
-        read["error"]
-            .as_str()
-            .unwrap()
-            .contains("the server refused")
+        serde_json::from_str::<Value>(&read).map_or(true, |value| value.get("approved").is_none()),
+        "{read}"
     );
+    assert_eq!(read, gated);
+    assert!(read.contains("the server refused"), "{read}");
     assert_eq!(model.remaining(), 0);
 }
 

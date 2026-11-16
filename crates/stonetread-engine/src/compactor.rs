@@ -9,14 +9,14 @@ use std::sync::Arc;
 use futures::{FutureExt, StreamExt};
 use serde_json::json;
 use stonetread_core::{
-    ChatMessage, CompactionInput, CustomCompaction, ModelCallFinish, ModelCallPurpose,
-    ModelCallStart, ModelEvent, ModelParams, ModelRequest, NewCompaction, ResolvedModel, Role,
-    RunEvent, StoredMessage, ToolCallStatus, Usage,
+    ChatMessage, CompactionInput, CustomCompaction, FrameworkMessage, ModelCallFinish,
+    ModelCallPurpose, ModelCallStart, ModelEvent, ModelParams, ModelRequest, NewCompaction,
+    ResolvedModel, Role, RunEvent, StoredMessage, ToolCallStatus, Usage,
 };
 
 use crate::context::token_count;
 use crate::run_loop::{CompactionMode, Exit, Live, Window, request_of};
-use crate::sentences::{CONTINUE, SUMMARIZE, skills_read};
+use crate::sentences::{SUMMARIZE, skills_read};
 use crate::skills::READ_SKILL;
 
 /// Characters of each message the summary request shows (carried over).
@@ -215,14 +215,15 @@ fn summary_text(live: &Live, window: &Window, through: u64) -> String {
     };
     let mut messages = request_of(live, &part).0.messages;
     messages.remove(0);
-    if matches!(messages.last(), Some(ChatMessage::User { content }) if content == CONTINUE) {
+    // The framework's own "continue" message is not part of the conversation (D25).
+    if messages.last().and_then(ChatMessage::framework) == Some(FrameworkMessage::Continue) {
         messages.pop();
     }
     messages
         .iter()
         .map(|message| match message {
             ChatMessage::System { content } => format!("system: {}", clip(content, CLIP_CHARS)),
-            ChatMessage::User { content } => format!("user: {}", clip(content, CLIP_CHARS)),
+            ChatMessage::User { content, .. } => format!("user: {}", clip(content, CLIP_CHARS)),
             ChatMessage::Assistant {
                 content,
                 tool_calls,
@@ -359,7 +360,10 @@ async fn auto(
         model.model.clone(),
         [
             ChatMessage::system(SUMMARIZE),
-            ChatMessage::user(summary_text(live, window, through)),
+            crate::context::framework_message(
+                FrameworkMessage::CompactionInput,
+                summary_text(live, window, through),
+            ),
         ],
     )
     .params(ModelParams::new().thinking(false));

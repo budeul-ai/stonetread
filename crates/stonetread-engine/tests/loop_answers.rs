@@ -844,7 +844,10 @@ async fn d21_a_blocking_answer_is_carried_on_by_the_same_persons_queued_run() {
             ask(&t, "a")
                 .message(Message::user("그리고").author(minsu()))
                 .requested_by(minsu())
-                .client_tools([ToolSpec::new("open_page", "o", json!({"type": "object"}))]),
+                .client_tools([ToolSpec::builder("open_page")
+                    .description("o")
+                    .parameters(json!({"type": "object"}))
+                    .build()]),
         )
         .await
         .unwrap();

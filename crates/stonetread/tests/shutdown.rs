@@ -27,12 +27,10 @@ fn user(text: &str) -> Message {
 }
 
 fn noop() -> Tool {
-    Tool::function(
-        "noop",
-        "Does nothing.",
-        json!({ "type": "object" }),
-        |_cx, _| async move { Ok::<_, ToolError>("ok") },
-    )
+    Tool::builder("noop")
+        .description("Does nothing.")
+        .input_schema(json!({ "type": "object" }))
+        .function(|_cx, _| async move { Ok::<_, ToolError>("ok") })
 }
 
 /// What is logged at `warn` and above while it is held. A `#[tokio::test]` runs every task on

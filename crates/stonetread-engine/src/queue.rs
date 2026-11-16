@@ -592,6 +592,8 @@ async fn owed_closings(
             message: message.id.clone(),
             call: call.tool_call_id.clone(),
             content,
+            allowed_by: None,
+            approved_by: None,
         };
         closings.push((
             ToolCallUpdate {

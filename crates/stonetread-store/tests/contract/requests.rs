@@ -99,7 +99,12 @@ pub async fn r3_absorbed_skills_are_added_without_duplicates(h: &Harness) {
 /// R3: an absorbed request whose client tools are given replaces the queued run's, an empty
 /// list included (the latest screen's offer wins); one that gives none leaves them.
 pub async fn r3_absorbed_client_tools_replace_the_queued_runs_only_when_given(h: &Harness) {
-    let tool = |name: &str| stonetread_core::ToolSpec::new(name, "a client tool", json!({}));
+    let tool = |name: &str| {
+        stonetread_core::ToolSpec::builder(name)
+            .description("a client tool")
+            .parameters(json!({}))
+            .build()
+    };
     let absorb = async |run_id: &str, tools: Option<Vec<stonetread_core::ToolSpec>>| {
         let mut request = new_run("t-1", run_id, AGENT, Some(KIM));
         request.request.client_tools = tools;

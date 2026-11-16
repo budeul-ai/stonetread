@@ -58,11 +58,12 @@ impl ScriptedToolset {
     /// A tool with this bare name; its input schema is `{"type": "object"}`.
     #[must_use]
     pub fn tool(mut self, name: impl Into<String>, description: impl Into<String>) -> Self {
-        self.tools.push(ToolsetTool::new(
-            name,
-            description,
-            json!({ "type": "object" }),
-        ));
+        self.tools.push(
+            ToolsetTool::builder(name)
+                .description(description)
+                .input_schema(json!({ "type": "object" }))
+                .build(),
+        );
         self
     }
 

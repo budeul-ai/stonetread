@@ -1101,7 +1101,15 @@ async fn emit_on_a_full_backlog_drops_counts_and_logs_once() {
     }
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
     let pieces = deltas(&h.events(&t).await);
-    assert_eq!(pieces.len(), 1 + 10_000, "the extra events were dropped");
+    // The backlog counts as before: the 50 extra pieces were dropped, the rest are joined (F6).
+    assert_eq!(
+        pieces.concat(),
+        format!(
+            "first{}",
+            (0..10_000).map(|n| n.to_string()).collect::<String>()
+        ),
+        "the extra events were dropped"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1244,11 +1252,10 @@ async fn a_tool_that_stops_within_the_shutdown_wait_is_recorded_cancelled() {
     // `late`: the tool says it stopped this long after its cancel; `None`: it never does.
     let tool = |late: Option<Duration>, release: &Hold| {
         let release = release.clone();
-        stonetread_core::Tool::function(
-            "work",
-            "Works.",
-            json!({"type": "object"}),
-            move |cx, _| {
+        stonetread_core::Tool::builder("work")
+            .description("Works.")
+            .input_schema(json!({"type": "object"}))
+            .function(move |cx, _| {
                 let release = release.clone();
                 async move {
                     if let Some(late) = late {
@@ -1259,8 +1266,7 @@ async fn a_tool_that_stops_within_the_shutdown_wait_is_recorded_cancelled() {
                     release.wait().await;
                     Ok("done".to_owned())
                 }
-            },
-        )
+            })
     };
     for late in [Some(Duration::from_millis(100)), None] {
         let release = Hold::new();

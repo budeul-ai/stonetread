@@ -173,11 +173,14 @@ async fn an_expiry_beyond_the_maximum_is_taken_as_the_maximum() {
             .remember_expires_in(Duration::MAX)
             .expires_in(Duration::MAX)
     });
-    let posting = Tool::function("post", "Posts.", schema(&[]), |cx, _args| async move {
-        cx.post_question(Question::new("또?").expires_in(Duration::MAX))
-            .await?;
-        Ok::<_, ToolError>("posted")
-    });
+    let posting = Tool::builder("post")
+        .description("Posts.")
+        .input_schema(schema(&[]))
+        .function(|cx, _args| async move {
+            cx.post_question(Question::new("또?").expires_in(Duration::MAX))
+                .await?;
+            Ok::<_, ToolError>("posted")
+        });
     let model = ScriptedProvider::new()
         .then_call("post", json!({}))
         .then_call("ask", json!({}))
@@ -227,10 +230,13 @@ async fn an_expiry_beyond_the_maximum_is_taken_as_the_maximum() {
 async fn a_tool_result_too_long_is_cut_with_a_marker() {
     let big = "다".repeat(1024 * 1024);
     let long = big.clone();
-    let tool = Tool::function("big", "Big.", schema(&[]), move |_cx, _args| {
-        let long = long.clone();
-        async move { Ok::<_, ToolError>(long) }
-    });
+    let tool = Tool::builder("big")
+        .description("Big.")
+        .input_schema(schema(&[]))
+        .function(move |_cx, _args| {
+            let long = long.clone();
+            async move { Ok::<_, ToolError>(long) }
+        });
     let model = ScriptedProvider::new()
         .then_call("big", json!({}))
         .then_text("길군요");
@@ -322,15 +328,18 @@ async fn a_state_too_deep_is_not_applied() {
 
 #[tokio::test]
 async fn a_posted_question_too_large_is_a_tool_error() {
-    let tool = Tool::function("post", "Posts.", schema(&[]), |cx, _args| async move {
-        let posted = cx
-            .post_question(Question::new("?".repeat(17 * 1024 * 1024)))
-            .await;
-        match posted {
-            Ok(_) => Ok::<_, ToolError>("posted".to_owned()),
-            Err(error) => Ok(format!("refused: {}", error.message())),
-        }
-    });
+    let tool = Tool::builder("post")
+        .description("Posts.")
+        .input_schema(schema(&[]))
+        .function(|cx, _args| async move {
+            let posted = cx
+                .post_question(Question::new("?".repeat(17 * 1024 * 1024)))
+                .await;
+            match posted {
+                Ok(_) => Ok::<_, ToolError>("posted".to_owned()),
+                Err(error) => Ok(format!("refused: {}", error.message())),
+            }
+        });
     let model = ScriptedProvider::new()
         .then_call("post", json!({}))
         .then_text("못 물었네요");
@@ -410,7 +419,10 @@ async fn offered_with(
 }
 
 fn bare(name: &str, schema: Value) -> stonetread_core::ToolsetTool {
-    stonetread_core::ToolsetTool::new(name, "A tool.", schema)
+    stonetread_core::ToolsetTool::builder(name)
+        .description("A tool.")
+        .input_schema(schema)
+        .build()
 }
 
 #[tokio::test]
@@ -459,11 +471,10 @@ async fn a_toolset_tool_whose_schema_is_too_deep_or_too_large_is_left_out() {
 
 #[tokio::test]
 async fn a_long_toolset_tool_description_is_cut_with_a_marker() {
-    let chatty = stonetread_core::ToolsetTool::new(
-        "chatty",
-        "가".repeat(1024 * 1024),
-        json!({"type": "object"}),
-    );
+    let chatty = stonetread_core::ToolsetTool::builder("chatty")
+        .description("가".repeat(1024 * 1024))
+        .input_schema(json!({"type": "object"}))
+        .build();
     let (_, outcome, model) = offered_with(vec![chatty]).await;
     assert_eq!(outcome, stonetread_core::Outcome::Succeeded);
     let spec = model.requests()[0]
@@ -572,4 +583,62 @@ async fn a_tool_result_is_cut_at_the_agents_limit() {
             .unwrap_err();
         assert_eq!(refused.code(), ErrorCode::InvalidArgument, "{limit}");
     }
+}
+
+/// D14: an approved call's result is cut to the agent's limit exactly as any other: it is the
+/// tool's own output, with no wrapper added after the cut.
+#[tokio::test]
+async fn an_approved_calls_result_is_cut_to_the_agents_limit_like_any_other() {
+    let big = "가".repeat(4 * 1024 / 3 + 1);
+    let mut stored = Vec::new();
+    for approved in [false, true] {
+        let mut tool = support::tools::answering("big", &big);
+        if approved {
+            tool = tool.approval();
+        }
+        let model = ScriptedProvider::new()
+            .then_call("big", json!({}))
+            .then_text("받았습니다");
+        let built = agent("a")
+            .tool(tool)
+            .context_policy(ContextPolicy::new().tool_result_limit(1024));
+        let h = Harness::agents(1, Parts::new(&model).agent(built.build().unwrap())).await;
+        let t = thread("t");
+        let me = person("minsu");
+        let result = h
+            .a()
+            .engine
+            .run(ask(&t, "a").requested_by(me.clone()))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        if approved {
+            let asks = interrupts(&result);
+            h.a()
+                .engine
+                .answer(
+                    &t,
+                    vec![stonetread_core::Answer::approve(asks[0].id.clone())],
+                    &me,
+                )
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+        }
+        let message = h
+            .messages(&t)
+            .await
+            .into_iter()
+            .find(|m| m.message.role == stonetread_core::Role::Tool)
+            .unwrap()
+            .message;
+        assert!(message.content.len() <= 1024, "{}", message.content.len());
+        stored.push(message.content);
+        assert_eq!(model.remaining(), 0);
+    }
+    assert_eq!(stored[0], stored[1], "the same bytes, approved or not");
 }

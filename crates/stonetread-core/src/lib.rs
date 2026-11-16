@@ -14,23 +14,21 @@
 //! use serde_json::json;
 //! use stonetread_core::{Agent, Gate, Tool, ToolError};
 //!
-//! let weather = Tool::function(
-//!     "weather",
-//!     "Tells the weather in a city.",
-//!     json!({
+//! let weather = Tool::builder("weather")
+//!     .description("Tells the weather in a city.")
+//!     .input_schema(json!({
 //!         "type": "object",
 //!         "properties": { "city": { "type": "string" } },
 //!         "required": ["city"],
-//!     }),
-//!     |_cx, arguments| async move {
+//!     }))
+//!     .function(|_cx, arguments| async move {
 //!         let city = arguments["city"].as_str().unwrap_or("Seoul").to_owned();
 //!         Ok::<_, ToolError>(format!("It is sunny in {city}."))
-//!     },
-//! )
-//! .gate(|arguments, _cx| match arguments["city"].as_str() {
-//!     Some(_) => Gate::Open,
-//!     None => Gate::deny("a city is needed"),
-//! });
+//!     })
+//!     .gate(|arguments, _cx| match arguments["city"].as_str() {
+//!         Some(_) => Gate::Open,
+//!         None => Gate::deny("a city is needed"),
+//!     });
 //!
 //! let agent = Agent::builder("assistant")
 //!     .name("Assistant")
@@ -82,9 +80,9 @@ pub use id::{
 pub use limits::MAX_ACCOUNT_LEN;
 pub use message::{Activity, Message, Role, StoredMessage};
 pub use model::{
-    ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelProvider, ModelRegistry,
-    ModelRequest, ModelSpec, ModelStream, ResolvedModel, Thinking, ToolCallRequest, ToolSpec,
-    Usage,
+    ChatMessage, FinishReason, FrameworkMessage, ModelError, ModelEvent, ModelParams,
+    ModelProvider, ModelRegistry, ModelRequest, ModelSpec, ModelStream, ResolvedModel, Thinking,
+    ToolCallRequest, ToolSpec, ToolSpecBuilder, Usage,
 };
 pub use policy::{
     Compaction, CompactionInput, CompactionOutput, ContextPolicy, CustomCompaction,
@@ -99,7 +97,7 @@ pub use run::{
     FinishedRun, Outcome, RunRequest, RunResult, RunStatus, RunSummary, RunSummaryQuery,
     StoredRunRequest, Subscribe, SubscribeStart,
 };
-pub use skill::{Skill, SkillContent, SkillFile, SkillSnapshot};
+pub use skill::{Skill, SkillBuilder, SkillContent, SkillFile, SkillSnapshot};
 pub use store::{
     CancelOutcome, CancelTarget, ClockOffset, ClosedQuestions, CompactionRecord, EventBatch,
     EventRange, ExpiredQuestion, Fence, Fenced, InputOutcome, IntoStore, LeaseState, MessageQuery,
@@ -112,10 +110,10 @@ pub use store::{
     ToolCallStarted, ToolCallUpdate,
 };
 pub use tool::{
-    AllowedBy, DataMap, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolCall, ToolCallStatus,
-    ToolContext, ToolContextParts, ToolEvent, ToolHost, ToolOutput, tools,
+    AllowedBy, DataMap, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolBuilder, ToolCall,
+    ToolCallStatus, ToolContext, ToolContextParts, ToolEvent, ToolHost, ToolOutput, tools,
 };
 pub use toolset::{
     ToolAnnotations, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,
-    ToolsetTool, check_toolset_name, split_toolset_tool,
+    ToolsetTool, ToolsetToolBuilder, check_toolset_name, split_toolset_tool,
 };

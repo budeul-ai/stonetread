@@ -356,6 +356,8 @@ Two things the web's agent class has to do, found here:
 
 A stream closed for a reason (the dogfooding ruling D3/S14; r14, r15): the stock client takes `CUSTOM stonetread.closing` inside a run and a response that then ends without `RUN_FINISHED` with no error, keeping the half-written text; between runs the closing run (`RUN_STARTED{catch-up ..}`, the `CUSTOM`, `RUN_FINISHED` restating the open interrupts) keeps its `pendingInterrupts`. `thread-agent.mjs` reconnects from `lastEventSeq` after `shutdown` (another engine serves and has taken the run over) and stops after `thread_deleted`; a reconnect to a deleted thread is 410.
 
+The result of a call that ran is the tool's own output, and it carries how the call came to run and who approved it in `metadata.stonetread` (`allowedBy`: `approval`, `grant` or `gate`; `approvedBy`: `{"id", "name"?}` with `approval` and `grant`), live on `TOOL_CALL_RESULT` and on the tool message in a snapshot alike; the stock client keeps it on the tool message (r06, 2026-11-16).
+
 One finding about the output part, fixed: a card answered while a screen watched showed `answeredBy: {id, name}` (from the answering message's author), and the same card in a later join's snapshot showed `{id}` only (the question row keeps the id): two screens held different cards (r12). The snapshot now takes `answeredBy` from the answering message's author too (engine test `d6`).
 
 ---

@@ -1,7 +1,7 @@
 //! The engine's `ToolHost` (brief 2.9): what a running tool's `cx.post_question` and `cx.emit`
 //! reach. One per execution of a call, so the `q{n}` counter restarts when the call runs again.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -31,6 +31,9 @@ pub(crate) fn apply_patch(content: &JsonObject, patch: &[Value]) -> Option<JsonO
 }
 
 /// One execution of one call.
+/// The prefix of StoneTread's own custom event names, which no tool may use.
+const RESERVED_PREFIX: &str = "stonetread.";
+
 pub(crate) struct Host {
     pub(crate) port: RunPort,
     pub(crate) shared: Arc<Mutex<Shared>>,
@@ -45,11 +48,32 @@ pub(crate) struct Host {
     /// To find a question a call run again posted before (review L8, 7A.99).
     pub(crate) store: crate::body::StoreReads,
     pub(crate) thread: stonetread_core::ThreadId,
+    /// A custom event with StoneTread's own prefix was dropped and logged: logged once a call.
+    pub(crate) told_reserved: AtomicBool,
 }
 
 impl Host {
     fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A tool's custom event. Names that start with `stonetread.` are StoneTread's own
+    /// (output.md "metadata"): a tool's would read as the framework's to a screen, so it is not
+    /// passed on, with one WARN a call (the review of 2026-11-17, item 4).
+    fn custom(&self, cx: &ToolContext, name: String, value: serde_json::Value) {
+        if name.starts_with(RESERVED_PREFIX) {
+            if !self.told_reserved.swap(true, Ordering::SeqCst) {
+                tracing::warn!(
+                    thread = %self.thread,
+                    run = %self.run,
+                    call = %cx.tool_call_id(),
+                    name,
+                    "a tool's custom event uses StoneTread's own prefix `stonetread.`; it is not passed on"
+                );
+            }
+            return;
+        }
+        self.port.emit(RunEvent::Custom { name, value });
     }
 }
 
@@ -129,7 +153,7 @@ impl ToolHost for Host {
         .boxed()
     }
 
-    fn emit(&self, _cx: &ToolContext, event: ToolEvent) {
+    fn emit(&self, cx: &ToolContext, event: ToolEvent) {
         match event {
             ToolEvent::State(state) => {
                 let mut shared = self.shared();
@@ -218,9 +242,7 @@ impl ToolHost for Host {
                     patch,
                 });
             }
-            ToolEvent::Custom { name, value } => {
-                self.port.emit(RunEvent::Custom { name, value });
-            }
+            ToolEvent::Custom { name, value } => self.custom(cx, name, value),
         }
     }
 }

@@ -165,11 +165,10 @@ pub async fn read_request(
             .tools
             .iter()
             .map(|tool| {
-                ToolSpec::new(
-                    tool.name.clone(),
-                    tool.description.clone(),
-                    tool.parameters.clone(),
-                )
+                ToolSpec::builder(tool.name.clone())
+                    .description(tool.description.clone())
+                    .parameters(tool.parameters.clone())
+                    .build()
             })
             .collect(),
     })

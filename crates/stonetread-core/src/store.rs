@@ -2811,7 +2811,10 @@ mod tests {
         let answer = Answer::approve("q-1");
         let result = ClientToolResult::new("c-1", "done");
         let message = Message::user("고마워요");
-        let tool = ToolSpec::new("open_project", "Open a project.", serde_json::json!({}));
+        let tool = ToolSpec::builder("open_project")
+            .description("Open a project.")
+            .parameters(serde_json::json!({}))
+            .build();
         assert_eq!(
             ThreadInput::new("t-1")
                 .by(Author::user("1"))

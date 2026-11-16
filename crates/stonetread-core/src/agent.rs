@@ -738,12 +738,10 @@ mod tests {
     use crate::toolset::{ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput};
 
     fn named(name: &str) -> Tool {
-        Tool::function(
-            name,
-            "A tool.",
-            json!({ "type": "object" }),
-            |_cx, _arguments| async { Ok::<_, ToolError>("done") },
-        )
+        Tool::builder(name)
+            .description("A tool.")
+            .input_schema(json!({ "type": "object" }))
+            .function(|_cx, _arguments| async { Ok::<_, ToolError>("done") })
     }
 
     fn assistant() -> AgentBuilder {
@@ -866,8 +864,16 @@ mod tests {
         assert_eq!(
             refused(
                 assistant()
-                    .skill(Skill::new("tone", "말투", "존댓말"))
-                    .skills([Skill::new("tone", "말투", "반말")])
+                    .skill(
+                        Skill::builder("tone")
+                            .description("말투")
+                            .body("존댓말")
+                            .build()
+                    )
+                    .skills([Skill::builder("tone")
+                        .description("말투")
+                        .body("반말")
+                        .build()])
             ),
             ErrorCode::InvalidArgument
         );
@@ -911,9 +917,10 @@ mod tests {
     #[test]
     fn a_tool_whose_input_is_not_an_object_schema_is_refused() {
         for schema in [json!({}), json!({ "type": "string" }), json!(true)] {
-            let tool = Tool::function("lookup", "Look up.", schema.clone(), |_cx, _a| async {
-                Ok::<_, ToolError>("x")
-            });
+            let tool = Tool::builder("lookup")
+                .description("Look up.")
+                .input_schema(schema.clone())
+                .function(|_cx, _a| async { Ok::<_, ToolError>("x") });
             assert_eq!(
                 refused(assistant().tool(tool)),
                 ErrorCode::InvalidArgument,
@@ -977,16 +984,23 @@ mod tests {
 
     #[test]
     fn a_preloaded_lazy_skill_is_refused() {
-        let lazy = Skill::lazy("release", "릴리스", || async {
-            Ok::<_, std::io::Error>(String::new())
-        });
+        let lazy = Skill::builder("release")
+            .description("릴리스")
+            .loader(|| async { Ok::<_, std::io::Error>(String::new()) })
+            .build();
         assert_eq!(
             refused(assistant().skill(lazy.clone().preload())),
             ErrorCode::InvalidArgument
         );
         assistant().skill(lazy).build().unwrap();
         assistant()
-            .skill(Skill::new("tone", "말투", "존댓말").preload())
+            .skill(
+                Skill::builder("tone")
+                    .description("말투")
+                    .body("존댓말")
+                    .build()
+                    .preload(),
+            )
             .build()
             .unwrap();
     }
@@ -994,7 +1008,14 @@ mod tests {
     #[test]
     fn a_skill_that_breaks_its_rules_is_refused() {
         assert_eq!(
-            refused(assistant().skill(Skill::new("Tone", "말투", "존댓말"))),
+            refused(
+                assistant().skill(
+                    Skill::builder("Tone")
+                        .description("말투")
+                        .body("존댓말")
+                        .build()
+                )
+            ),
             ErrorCode::InvalidArgument
         );
     }
@@ -1136,11 +1157,12 @@ mod tests {
             },
             instructions: vec![Instruction::new("agent", "너는 조수다.")],
             tools: vec![named("search").spec()],
-            client_tools: vec![ToolSpec::new(
-                "open_project",
-                "Open a project.",
-                json!({ "type": "object" }),
-            )],
+            client_tools: vec![
+                ToolSpec::builder("open_project")
+                    .description("Open a project.")
+                    .parameters(json!({ "type": "object" }))
+                    .build(),
+            ],
             skills: vec![SkillSnapshot {
                 name: "tone".into(),
                 description: "말투".into(),
@@ -1153,11 +1175,12 @@ mod tests {
                 name: "notion".into(),
                 account: Some("jiyoung@example.com".into()),
                 revision: Some("2026-07-28".into()),
-                tools: vec![ToolsetTool::new(
-                    "search",
-                    "Search.",
-                    json!({ "type": "object" }),
-                )],
+                tools: vec![
+                    ToolsetTool::builder("search")
+                        .description("Search.")
+                        .input_schema(json!({ "type": "object" }))
+                        .build(),
+                ],
                 unavailable: false,
             }],
             context_policy: ContextPolicy::default(),
@@ -1185,5 +1208,13 @@ mod tests {
                 messages: vec![message],
             }
         );
+    }
+
+    #[test]
+    fn a_tool_built_with_the_defaults_is_accepted_by_an_agent() {
+        let tool =
+            Tool::builder("ping").function(|_cx, _arguments| async { Ok::<_, ToolError>("pong") });
+        let agent = assistant().tool(tool).build().unwrap();
+        assert_eq!(agent.tools()[0].name(), "ping");
     }
 }

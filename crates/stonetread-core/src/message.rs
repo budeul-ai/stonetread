@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::JsonObject;
 use crate::id::{AgentKey, Author, MessageId, QuestionId, RunId, ToolCallId};
-use crate::tool::ToolCall;
+use crate::tool::{AllowedBy, ToolCall};
 
 /// Who a message is from, as SQL's `st_messages.role` spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -123,6 +123,20 @@ pub struct Message {
     /// `metadata.stonetread.questionId`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_id: Option<QuestionId>,
+    /// A tool message: how its call came to run. Set by the engine on the result of a call
+    /// that ran and came back (succeeded, failed, or stopped by itself); a message from an
+    /// application with this field set is refused (`INVALID_ARGUMENT`), and a result the
+    /// framework wrote in place of one that did not come back carries none. On the wire:
+    /// `metadata.stonetread.allowedBy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_by: Option<AllowedBy>,
+    /// A tool message: who approved the call: the person who answered, or who gave the
+    /// remembered approval. Set by the engine on the result of a call that ran and came back
+    /// (succeeded, failed, or stopped by itself); a message from an application with this field
+    /// set is refused (`INVALID_ARGUMENT`), and a result the framework wrote in place of one
+    /// that did not come back carries none. On the wire: `metadata.stonetread.approvedBy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<Author>,
     /// The application's own.
     #[serde(default, skip_serializing_if = "JsonObject::is_empty")]
     pub metadata: JsonObject,
@@ -147,6 +161,8 @@ impl Message {
             for_agent: None,
             incomplete: false,
             question_id: None,
+            allowed_by: None,
+            approved_by: None,
             metadata: JsonObject::new(),
         }
     }
@@ -256,6 +272,20 @@ impl Message {
     #[must_use]
     pub fn question_id(mut self, question_id: impl Into<QuestionId>) -> Self {
         self.question_id = Some(question_id.into());
+        self
+    }
+
+    /// A tool message: how its call came to run.
+    #[must_use]
+    pub fn allowed_by(mut self, by: AllowedBy) -> Self {
+        self.allowed_by = Some(by);
+        self
+    }
+
+    /// A tool message: who approved the call.
+    #[must_use]
+    pub fn approved_by(mut self, author: impl Into<Author>) -> Self {
+        self.approved_by = Some(author.into());
         self
     }
 
@@ -433,6 +463,8 @@ mod tests {
                 for_agent: Some(AgentKey::from("assistant")),
                 incomplete: true,
                 question_id: Some(QuestionId::from("q-1")),
+                allowed_by: None,
+                approved_by: None,
                 metadata,
             }
         );
@@ -444,5 +476,23 @@ mod tests {
         assert_eq!(Message::developer("메모").role, Role::Developer);
         let system = Message::system("규칙");
         assert!(system.in_context && system.visible);
+    }
+
+    #[test]
+    fn a_tool_message_says_how_its_call_came_to_run() {
+        let marked = Message::tool("c-1", "sent")
+            .id("m-1")
+            .allowed_by(AllowedBy::Approval)
+            .approved_by("user:1");
+        let json = serde_json::to_value(&marked).unwrap();
+        assert_eq!(json["allowed_by"], "approval");
+        assert_eq!(json["approved_by"], serde_json::json!({ "id": "user:1" }));
+        assert_eq!(serde_json::from_value::<Message>(json).unwrap(), marked);
+
+        let plain = Message::tool("c-1", "sent").id("m-1");
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("allowed_by").is_none() && json.get("approved_by").is_none());
+        let back: Message = serde_json::from_value(json).unwrap();
+        assert_eq!((back.allowed_by, back.approved_by), (None, None));
     }
 }

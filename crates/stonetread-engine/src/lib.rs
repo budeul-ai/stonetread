@@ -22,6 +22,7 @@ mod handle;
 mod input;
 mod lease;
 mod limits;
+mod merge;
 mod observers;
 mod plans;
 mod questions;

@@ -12,8 +12,7 @@ use syn::{
 };
 
 /// Where a developer goes when a type is not one `#[tool]` describes.
-const FUNCTION_HINT: &str =
-    "write the tool with `Tool::function(name, description, schema, f)` and its schema by hand";
+const FUNCTION_HINT: &str = "write the tool with `Tool::builder(name).description(text).input_schema(schema).function(f)` and its schema by hand";
 
 /// The options of `#[tool(..)]`.
 #[derive(Default)]
@@ -212,31 +211,31 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         #vis fn #name() -> ::stonetread::Tool {
             #body
 
-            ::stonetread::Tool::function(
-                #tool_name,
-                #description,
-                ::stonetread::__private::serde_json::json!({
+            ::stonetread::Tool::builder(#tool_name)
+                .description(#description)
+                .input_schema(::stonetread::__private::serde_json::json!({
                     "type": "object",
                     "properties": { #(#properties),* },
                     "required": [ #(#required),* ],
                     "additionalProperties": false
-                }),
-                |#cx: ::stonetread::ToolContext,
-                 #arguments: ::stonetread::__private::serde_json::Value| async move {
-                    // A tool without parameters may be called with `null` (review F12).
-                    let #arguments = ::stonetread::__private::arguments(&#arguments);
-                    ::stonetread::__private::check_arguments(
-                        #tool_name,
-                        &#arguments,
-                        &[#(#takes),*],
-                        &[#(#integers),*],
-                    )?;
-                    let #args: #args_name = ::stonetread::__private::serde_json::from_value(#arguments)
-                    .map_err(|#error| ::stonetread::ToolError::new(::std::format!(#misfit, #error)))?;
-                    #(#finite)*
-                    #body_name(#passed_cx #(#passed),*).await #into_output
-                },
-            )
+                }))
+                .function(
+                    |#cx: ::stonetread::ToolContext,
+                     #arguments: ::stonetread::__private::serde_json::Value| async move {
+                        // A tool without parameters may be called with `null` (review F12).
+                        let #arguments = ::stonetread::__private::arguments(&#arguments);
+                        ::stonetread::__private::check_arguments(
+                            #tool_name,
+                            &#arguments,
+                            &[#(#takes),*],
+                            &[#(#integers),*],
+                        )?;
+                        let #args: #args_name = ::stonetread::__private::serde_json::from_value(#arguments)
+                        .map_err(|#error| ::stonetread::ToolError::new(::std::format!(#misfit, #error)))?;
+                        #(#finite)*
+                        #body_name(#passed_cx #(#passed),*).await #into_output
+                    },
+                )
             #gate
             #approval
             #idempotent
@@ -817,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn a_type_outside_the_table_is_refused_with_its_name_and_tool_function() {
+    fn a_type_outside_the_table_is_refused_with_its_name_and_tool_builder() {
         for (ty, name) in [
             (quote!(char), "`char`"),
             (quote!(i128), "`i128`"),
@@ -845,7 +844,7 @@ mod tests {
                 },
             );
             assert!(error.contains(name), "{ty}: {error}");
-            assert!(error.contains("Tool::function"), "{ty}: {error}");
+            assert!(error.contains("Tool::builder"), "{ty}: {error}");
         }
     }
 
@@ -873,6 +872,15 @@ mod tests {
         assert!(!out.contains(". approval ()"), "{out}");
         assert!(!out.contains(". idempotent ()"), "{out}");
         assert!(!out.contains(". gate"), "{out}");
+        // D29: the builder, not the positional constructor.
+        assert!(
+            out.contains(":: stonetread :: Tool :: builder (\"transfer\")"),
+            "{out}"
+        );
+        assert!(out.contains(". description (\"돈을 보낸다.\")"), "{out}");
+        assert!(out.contains(". input_schema ("), "{out}");
+        assert!(out.contains(". function ("), "{out}");
+        assert!(!out.contains("Tool :: function"), "{out}");
     }
 
     #[test]

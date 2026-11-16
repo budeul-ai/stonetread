@@ -21,18 +21,16 @@ use support::{approval_tool, builder, scripted_agent, within};
 /// A tool without a gate of its own that counts its runs.
 fn counted(runs: &Arc<AtomicUsize>) -> Tool {
     let runs = runs.clone();
-    Tool::function(
-        "send",
-        "보낸다.",
-        json!({ "type": "object" }),
-        move |_cx, _| {
+    Tool::builder("send")
+        .description("보낸다.")
+        .input_schema(json!({ "type": "object" }))
+        .function(move |_cx, _| {
             let runs = runs.clone();
             async move {
                 runs.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, ToolError>("sent")
             }
-        },
-    )
+        })
 }
 
 /// The model calls `send`, then answers; what the model was told about the call.

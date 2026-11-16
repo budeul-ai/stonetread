@@ -343,15 +343,35 @@ pub struct Tool {
     inner: Arc<ToolInner>,
 }
 
-impl Tool {
-    /// A tool made from a function, without the macro (api.md):
-    /// `Tool::function(name, description, schema, f)`.
-    pub fn function<F, Fut, T>(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        input_schema: Value,
-        f: F,
-    ) -> Self
+/// Builds a [`Tool`]; [`function`](Self::function) ends it. Without `.description(..)` the
+/// description is empty; without `.input_schema(..)` the tool takes no arguments
+/// (`{"type": "object", "properties": {}}`).
+#[derive(Debug, Clone)]
+pub struct ToolBuilder {
+    name: String,
+    description: String,
+    input_schema: Value,
+}
+
+impl ToolBuilder {
+    /// What the model is told the tool does.
+    #[must_use]
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.description = text.into();
+        self
+    }
+
+    /// A JSON Schema for the arguments. It must be an object schema; `Agent::build()` checks.
+    #[must_use]
+    pub fn input_schema(mut self, schema: Value) -> Self {
+        self.input_schema = schema;
+        self
+    }
+
+    /// The function the tool runs. This ends the builder: `.gate(..)`, `.approval()` and
+    /// `.idempotent()` are on the [`Tool`] it returns.
+    #[must_use]
+    pub fn function<F, Fut, T>(self, f: F) -> Tool
     where
         F: Fn(ToolContext, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ToolResult<T>> + Send + 'static,
@@ -362,12 +382,24 @@ impl Tool {
                 .map(|result| result.map(Into::into))
                 .boxed()
         });
-        Self::new(
-            name.into(),
-            description.into(),
-            input_schema,
+        Tool::new(
+            self.name,
+            self.description,
+            self.input_schema,
             ToolKind::Function(call),
         )
+    }
+}
+
+impl Tool {
+    /// Starts a tool made from a function, without the macro, by the name the model calls it
+    /// by (api.md).
+    pub fn builder(name: impl Into<String>) -> ToolBuilder {
+        ToolBuilder {
+            name: name.into(),
+            description: String::new(),
+            input_schema: crate::model::no_arguments_schema(),
+        }
     }
 
     fn new(name: String, description: String, input_schema: Value, kind: ToolKind) -> Self {
@@ -398,17 +430,23 @@ impl Tool {
 
     /// `#[tool(approval)]`: every call asks. The question's message is the description's first
     /// paragraph (up to the first blank line, its lines joined by spaces) without its final
-    /// period, then ": ", then the argument values joined by ", ", cut to 200 characters. With
-    /// [`gate`](Self::gate) as well, the stricter of the two wins (api.md: the two can be used
-    /// together).
+    /// period, then ": ", then the argument values joined by ", ", cut to 200 characters. A
+    /// tool whose description is empty asks "Run {name}?", as a toolset's default gate does.
+    /// With [`gate`](Self::gate) as well, the stricter of the two wins (api.md: the two can be
+    /// used together).
     #[must_use]
     pub fn approval(mut self) -> Self {
         let paragraph = first_paragraph(&self.inner.description);
-        let lead = paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned();
-        let order = required_order(&self.inner.input_schema);
-        let approval: Arc<GateFn> = Arc::new(move |arguments, _cx| {
-            Gate::approval(approval_message(&lead, &order, arguments))
-        });
+        let approval: Arc<GateFn> = if paragraph.is_empty() {
+            let question = crate::toolset::run_question(&self.inner.name);
+            Arc::new(move |_arguments, _cx| Gate::approval(question.clone()))
+        } else {
+            let lead = paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned();
+            let order = required_order(&self.inner.input_schema);
+            Arc::new(move |arguments, _cx| {
+                Gate::approval(approval_message(&lead, &order, arguments))
+            })
+        };
         Arc::make_mut(&mut self.inner).approval = Some(approval);
         self
     }
@@ -454,11 +492,10 @@ impl Tool {
     /// What a model is told about it.
     #[must_use]
     pub fn spec(&self) -> ToolSpec {
-        ToolSpec::new(
-            self.inner.name.clone(),
-            self.inner.description.clone(),
-            self.inner.input_schema.clone(),
-        )
+        ToolSpec::builder(self.inner.name.clone())
+            .description(self.inner.description.clone())
+            .parameters(self.inner.input_schema.clone())
+            .build()
     }
 
     /// The tool's own gate for these arguments. `Gate::Open` for a tool without one. With
@@ -969,10 +1006,9 @@ mod tests {
     }
 
     fn send_mail() -> Tool {
-        Tool::function(
-            "send_mail",
-            "메일을 보낸다.",
-            json!({
+        Tool::builder("send_mail")
+            .description("메일을 보낸다.")
+            .input_schema(json!({
                 "type": "object",
                 "properties": {
                     "to": { "type": "string" },
@@ -980,24 +1016,21 @@ mod tests {
                     "body": { "type": "string" },
                 },
                 "required": ["to", "subject", "body"],
-            }),
-            |_cx, arguments| async move {
+            }))
+            .function(|_cx, arguments| async move {
                 Ok::<_, ToolError>(format!(
                     "{}에게 보냈다",
                     arguments["to"].as_str().unwrap_or("")
                 ))
-            },
-        )
-        .approval()
+            })
+            .approval()
     }
 
     fn search() -> Tool {
-        Tool::function(
-            "search",
-            "Search.",
-            json!({ "type": "object" }),
-            |_cx, _arguments| async { Ok::<_, ToolError>("found") },
-        )
+        Tool::builder("search")
+            .description("Search.")
+            .input_schema(json!({ "type": "object" }))
+            .function(|_cx, _arguments| async { Ok::<_, ToolError>("found") })
     }
 
     struct Docs {
@@ -1026,17 +1059,17 @@ mod tests {
 
     #[test]
     fn a_gate_sees_the_arguments() {
-        let transfer = Tool::function(
-            "transfer",
-            "Send money.",
-            json!({ "type": "object" }),
-            |_cx, _arguments| async { Ok::<_, ToolError>("sent") },
-        )
-        .gate(|arguments, _cx| match arguments["amount"].as_u64() {
-            Some(amount) if amount > 10_000_000 => Gate::deny("too much"),
-            Some(amount) if amount > 100_000 => Gate::approval(format!("{amount}원을 보낼까요?")),
-            _ => Gate::Open,
-        });
+        let transfer = Tool::builder("transfer")
+            .description("Send money.")
+            .input_schema(json!({ "type": "object" }))
+            .function(|_cx, _arguments| async { Ok::<_, ToolError>("sent") })
+            .gate(|arguments, _cx| match arguments["amount"].as_u64() {
+                Some(amount) if amount > 10_000_000 => Gate::deny("too much"),
+                Some(amount) if amount > 100_000 => {
+                    Gate::approval(format!("{amount}원을 보낼까요?"))
+                }
+                _ => Gate::Open,
+            });
         let cx = context(DataMap::new());
         assert_eq!(transfer.check(&json!({ "amount": 5 }), &cx), Gate::Open);
         assert_eq!(
@@ -1108,12 +1141,7 @@ mod tests {
 
     #[test]
     fn an_approval_tool_asks_with_the_first_paragraph_of_its_description() {
-        let tool = Tool::function(
-            "send_mail",
-            "메일을 보낸다.\n같은 tool call로는 한 번만 나간다.\n\n받는 사람은 팀 주소여야 한다.\n\n   \n본문은 짧게 쓴다.",
-            json!({ "type": "object", "required": ["to"] }),
-            |_cx, _arguments| async { Ok::<_, ToolError>("sent") },
-        )
+        let tool = Tool::builder("send_mail").description("메일을 보낸다.\n같은 tool call로는 한 번만 나간다.\n\n받는 사람은 팀 주소여야 한다.\n\n   \n본문은 짧게 쓴다.").input_schema(json!({ "type": "object", "required": ["to"] })).function(|_cx, _arguments| async { Ok::<_, ToolError>("sent") })
         .approval();
         assert_eq!(
             tool.check(
@@ -1134,12 +1162,12 @@ mod tests {
     fn a_tool_and_a_function_item_both_go_into_tools() {
         let agent = Agent::builder("assistant")
             .model("qwen3.7-plus")
-            .tool(Tool::function(
-                "lookup",
-                "Look up.",
-                json!({ "type": "object" }),
-                |_cx, _a| async { Ok::<_, ToolError>("x") },
-            ))
+            .tool(
+                Tool::builder("lookup")
+                    .description("Look up.")
+                    .input_schema(json!({ "type": "object" }))
+                    .function(|_cx, _a| async { Ok::<_, ToolError>("x") }),
+            )
             .tools([send_mail, search])
             .build()
             .unwrap();
@@ -1278,5 +1306,29 @@ mod tests {
             }
         );
         assert_eq!(ToolCall::new("c-1", "search", "{}").runs_on, RunsOn::Server);
+    }
+
+    #[test]
+    fn a_tool_builder_fills_the_defaults() {
+        let tool =
+            Tool::builder("ping").function(|_cx, _arguments| async { Ok::<_, ToolError>("pong") });
+        assert_eq!(tool.name(), "ping");
+        assert_eq!(tool.description(), "");
+        let schema = json!({ "type": "object", "properties": {} });
+        assert_eq!(tool.input_schema(), &schema);
+        let spec = tool.spec();
+        assert_eq!((spec.description.as_str(), &spec.parameters), ("", &schema));
+        let output =
+            futures::executor::block_on(tool.call(context(DataMap::new()), json!({}))).unwrap();
+        assert_eq!(output.content, "pong");
+    }
+
+    #[test]
+    fn an_approval_tool_without_a_description_asks_to_run_it_by_name() {
+        let tool = Tool::builder("wipe")
+            .function(|_cx, _arguments| async { Ok::<_, ToolError>("done") })
+            .approval();
+        let gate = tool.check(&json!({ "path": "/tmp" }), &context(DataMap::new()));
+        assert_eq!(gate, Gate::approval("Run wipe?"));
     }
 }

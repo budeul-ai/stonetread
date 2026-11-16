@@ -161,11 +161,12 @@ pub(crate) fn build_table(
             };
             kinds.insert(full.clone(), kind);
             runs_on.insert(full.clone(), (RunsOn::Toolset, Some(listing.name.clone())));
-            offered.push(ToolSpec::new(
-                full,
-                tool.description(),
-                tool.input_schema().clone(),
-            ));
+            offered.push(
+                ToolSpec::builder(full)
+                    .description(tool.description())
+                    .parameters(tool.input_schema().clone())
+                    .build(),
+            );
         }
         listings.insert(listing.name.clone(), listing.clone());
     }
@@ -574,7 +575,10 @@ fn with_description_cut(tool: stonetread_core::ToolsetTool) -> stonetread_core::
         end -= 1;
     }
     let cut = format!("{}{marker}", &description[..end]);
-    stonetread_core::ToolsetTool::new(tool.name(), cut, tool.input_schema().clone())
+    stonetread_core::ToolsetTool::builder(tool.name())
+        .description(cut)
+        .input_schema(tool.input_schema().clone())
+        .build()
         .annotations(*tool.hints())
         .idempotent(tool.is_idempotent())
 }

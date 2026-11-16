@@ -467,16 +467,16 @@ impl Counter {
 pub fn approval_tool(name: &str) -> (stonetread_core::Tool, Counter) {
     let counter = Counter::default();
     let seen = counter.clone();
-    let tool = stonetread_core::Tool::function(
-        name,
-        format!("The {name} tool."),
-        serde_json::json!({ "type": "object", "properties": { "to": { "type": "string" } } }),
-        move |_cx, _args| {
+    let tool = stonetread_core::Tool::builder(name)
+        .description(format!("The {name} tool."))
+        .input_schema(
+            serde_json::json!({ "type": "object", "properties": { "to": { "type": "string" } } }),
+        )
+        .function(move |_cx, _args| {
             seen.0.fetch_add(1, Ordering::SeqCst);
             async move { Ok::<_, stonetread_core::ToolError>("sent") }
-        },
-    )
-    .approval();
+        })
+        .approval();
     (tool, counter)
 }
 
@@ -490,16 +490,13 @@ pub fn gated_tool(
 ) -> (stonetread_core::Tool, Counter) {
     let counter = Counter::default();
     let seen = counter.clone();
-    let tool = stonetread_core::Tool::function(
-        name,
-        format!("The {name} tool."),
-        serde_json::json!({ "type": "object", "properties": {} }),
-        move |_cx, _args| {
+    let tool = stonetread_core::Tool::builder(name)
+        .description(format!("The {name} tool."))
+        .function(move |_cx, _args| {
             seen.0.fetch_add(1, Ordering::SeqCst);
             async move { Ok::<_, stonetread_core::ToolError>("done") }
-        },
-    )
-    .gate(gate);
+        })
+        .gate(gate);
     (tool, counter)
 }
 
@@ -508,11 +505,9 @@ pub fn held_tool(name: &str, hold: &Hold, idempotent: bool) -> (stonetread_core:
     let counter = Counter::default();
     let seen = counter.clone();
     let hold = hold.clone();
-    let mut tool = stonetread_core::Tool::function(
-        name,
-        format!("The {name} tool."),
-        serde_json::json!({ "type": "object", "properties": {} }),
-        move |cx, _args| {
+    let mut tool = stonetread_core::Tool::builder(name)
+        .description(format!("The {name} tool."))
+        .function(move |cx, _args| {
             seen.0.fetch_add(1, Ordering::SeqCst);
             let hold = hold.clone();
             async move {
@@ -521,8 +516,7 @@ pub fn held_tool(name: &str, hold: &Hold, idempotent: bool) -> (stonetread_core:
                     () = cx.cancelled() => Err(stonetread_core::ToolError::stopped("stopped")),
                 }
             }
-        },
-    );
+        });
     if idempotent {
         tool = tool.idempotent();
     }
@@ -554,11 +548,10 @@ impl stonetread_core::Toolset for Mailbox {
     {
         Box::pin(async {
             Ok(stonetread_core::ToolsetListing::new(vec![
-                stonetread_core::ToolsetTool::new(
-                    "send",
-                    "Sends a mail.",
-                    serde_json::json!({ "type": "object", "properties": { "to": { "type": "string" } } }),
-                ),
+                stonetread_core::ToolsetTool::builder("send")
+                    .description("Sends a mail.")
+                    .input_schema(serde_json::json!({ "type": "object", "properties": { "to": { "type": "string" } } }))
+                    .build(),
             ]))
         })
     }

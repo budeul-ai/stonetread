@@ -185,7 +185,7 @@ fn jiyoung() -> Author {
     Author::new("user:jiyoung").name("지영")
 }
 
-/// What the server's run handler does with one person's message (server.md lines 76–85).
+/// What the server's run handler does with one person's message (server.md lines 190–199).
 async fn message(runtime: &Runtime, db: &Db, text: &str, by: &Author) -> Vec<RunHandle> {
     runtime
         .append(&thread(), [Message::user(text).author(by)])

@@ -6,8 +6,8 @@
 //! | O1b | 148–161 | `operations_block_store_choice()`, the store chosen at run time (memory without `DATABASE_URL`) |
 //! | O2 | 189–196 | `tests/example_server.rs`, the server's shutdown |
 //! | O3 | 308–315 | `tests/app/operations.rs` |
-//! | O4 | 352–357 | `operations_block_4(start, thread)`, each expression as `let _ = ..;` (a fragment) |
-//! | O5 | 414–421 | `operations_block_5(start)`, `let _ = ..;` (a fragment) |
+//! | O4 | 354–359 | `operations_block_4(start, thread)`, each expression as `let _ = ..;` (a fragment) |
+//! | O5 | 416–423 | `operations_block_5(start)`, `let _ = ..;` (a fragment) |
 //!
 //! Lint allowances for the page's code: `dead_code` (O1 is not run).
 //!
@@ -103,7 +103,7 @@ async fn the_store_is_chosen_at_run_time() {
     }
 }
 
-// ---- O4, lines 352–357 ----
+// ---- O4, lines 354–359 ----
 
 #[rustfmt::skip]
 #[allow(clippy::needless_pass_by_value)] // the page writes `&thread` of a `ThreadId`
@@ -116,7 +116,7 @@ fn operations_block_4(start: &RunStart, thread: ThreadId) {
     let _ = RunRequest::new(&thread, "instance:nodeul").output_speed(OutputSpeed::Unlimited); // changed: `let _ =` and `;` (a fragment, 7.L5)
 }
 
-// ---- O5, lines 414–421 ----
+// ---- O5, lines 416–423 ----
 
 #[rustfmt::skip]
 fn operations_block_5(start: &RunStart) {
@@ -231,15 +231,13 @@ async fn settings_out_of_range_are_invalid_argument() {
 
 /// A tool that waits at the hold.
 fn held_tool() -> Tool {
-    Tool::function(
-        "wait",
-        "Waits.",
-        json!({ "type": "object" }),
-        |cx, _| async move {
+    Tool::builder("wait")
+        .description("Waits.")
+        .input_schema(json!({ "type": "object" }))
+        .function(|cx, _| async move {
             cx.data::<app::Hold>().wait().await;
             Ok::<_, ToolError>("done")
-        },
-    )
+        })
 }
 
 #[tokio::test]

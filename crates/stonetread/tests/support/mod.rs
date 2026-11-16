@@ -32,22 +32,19 @@ pub fn builder(store: &MemoryStore, provider: &ScriptedProvider) -> RuntimeBuild
 
 /// A tool that asks for approval on every call and returns "done".
 pub fn approval_tool(name: &str) -> stonetread::Tool {
-    stonetread::Tool::function(
-        name,
-        "Does something that needs approval.",
-        json!({ "type": "object" }),
-        |_cx, _arguments| async move { Ok::<_, stonetread::ToolError>("done") },
-    )
-    .approval()
+    stonetread::Tool::builder(name)
+        .description("Does something that needs approval.")
+        .input_schema(json!({ "type": "object" }))
+        .function(|_cx, _arguments| async move { Ok::<_, stonetread::ToolError>("done") })
+        .approval()
 }
 
 /// A tool the screen offers.
 pub fn client_tool(name: &str) -> stonetread::agui::Tool {
-    stonetread::agui::Tool::new(
-        name,
-        "Picks something on the screen.",
-        json!({ "type": "object" }),
-    )
+    stonetread::agui::Tool::builder(name)
+        .description("Picks something on the screen.")
+        .parameters(json!({ "type": "object" }))
+        .build()
 }
 
 /// An AG-UI request body for `thread` with these messages, `resume` entries and tools,

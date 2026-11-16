@@ -30,15 +30,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut response = qwen
         .stream(
             ModelRequest::new(model.clone(), [ChatMessage::user(question)])
-                .tools([ToolSpec::new(
-                    "get_weather",
-                    "Get the current weather for a city.",
-                    json!({
+                .tools([ToolSpec::builder("get_weather")
+                    .description("Get the current weather for a city.")
+                    .parameters(json!({
                         "type": "object",
                         "properties": { "city": { "type": "string" } },
                         "required": ["city"],
-                    }),
-                )])
+                    }))
+                    .build()])
                 .params(ModelParams::new().thinking(thinking)),
         )
         .await?;

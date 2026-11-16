@@ -15,27 +15,19 @@ pub(crate) const READ_SKILL_FILE: &str = "read_skill_file";
 /// What the model is told about the two tools.
 pub(crate) fn specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec::new(
-            READ_SKILL,
-            "Read a skill: its instructions, and the paths of its files you can read with read_skill_file.",
-            json!({
+        ToolSpec::builder(READ_SKILL).description("Read a skill: its instructions, and the paths of its files you can read with read_skill_file.").parameters(json!({
                 "type": "object",
                 "properties": { "name": { "type": "string", "description": "The skill's name." } },
                 "required": ["name"],
-            }),
-        ),
-        ToolSpec::new(
-            READ_SKILL_FILE,
-            "Read one file of a skill, by a path read_skill listed.",
-            json!({
+            })).build(),
+        ToolSpec::builder(READ_SKILL_FILE).description("Read one file of a skill, by a path read_skill listed.").parameters(json!({
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "The skill's name." },
                     "path": { "type": "string", "description": "The file's path, as read_skill listed it." },
                 },
                 "required": ["name", "path"],
-            }),
-        ),
+            })).build(),
     ]
 }
 

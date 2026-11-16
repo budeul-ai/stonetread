@@ -19,7 +19,8 @@ use stonetread::model::{ModelError, ModelRequest, ModelStream};
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{
-    ClockOffset, ModelProvider, RunRef, RunSummaryQuery, RuntimeBuilder, Store, ThreadUpdated,
+    AllowedBy, ClockOffset, ModelProvider, Role, RunRef, RunSummaryQuery, RuntimeBuilder, Store,
+    ThreadUpdated,
 };
 use support::{approval_tool, builder, client_tool, request, scripted_agent, wait_until, within};
 
@@ -713,12 +714,10 @@ async fn a_grant_for_an_unknown_thread_is_thread_not_found_and_for_a_deleted_one
 
 /// A tool that returns at once.
 fn noop() -> Tool {
-    Tool::function(
-        "noop",
-        "Does nothing.",
-        json!({ "type": "object" }),
-        |_cx, _| async move { Ok::<_, ToolError>("ok") },
-    )
+    Tool::builder("noop")
+        .description("Does nothing.")
+        .input_schema(json!({ "type": "object" }))
+        .function(|_cx, _| async move { Ok::<_, ToolError>("ok") })
 }
 
 #[tokio::test]
@@ -770,19 +769,17 @@ async fn cancelling_the_carrier_stops_the_step() -> stonetread::Result<()> {
     let sends = Arc::new(AtomicUsize::new(0));
     let send = {
         let sends = sends.clone();
-        Tool::function(
-            "send",
-            "보낸다.",
-            json!({ "type": "object" }),
-            move |_cx, _| {
+        Tool::builder("send")
+            .description("보낸다.")
+            .input_schema(json!({ "type": "object" }))
+            .function(move |_cx, _| {
                 let sends = sends.clone();
                 async move {
                     sends.fetch_add(1, Ordering::SeqCst);
                     Ok::<_, ToolError>("sent")
                 }
-            },
-        )
-        .approval()
+            })
+            .approval()
     };
     let provider = ScriptedProvider::new()
         .script(
@@ -1766,11 +1763,10 @@ async fn an_empty_client_tool_list_offers_none() -> stonetread::Result<()> {
 
 /// A client tool of the screen, described as `whose` defines it.
 fn screen_tool(name: &str, whose: &str) -> stonetread::agui::Tool {
-    stonetread::agui::Tool::new(
-        name,
-        format!("{whose}'s {name}"),
-        json!({ "type": "object" }),
-    )
+    stonetread::agui::Tool::builder(name)
+        .description(format!("{whose}'s {name}"))
+        .parameters(json!({ "type": "object" }))
+        .build()
 }
 
 /// The client tools the model was offered in request `index` (the agent's own `deploy` left
@@ -1940,12 +1936,10 @@ async fn a_carrier_made_through_receive_only_narrows_the_asking_runs_client_tool
 /// result is cut before the model reads it. A limit outside 1 KiB to 1 MiB is refused.
 #[tokio::test]
 async fn the_tool_result_limit_cuts_what_the_model_reads() -> stonetread::Result<()> {
-    let long = Tool::function(
-        "long",
-        "Returns a long text.",
-        json!({ "type": "object" }),
-        |_cx, _| async move { Ok::<_, ToolError>("가".repeat(5_000)) },
-    );
+    let long = Tool::builder("long")
+        .description("Returns a long text.")
+        .input_schema(json!({ "type": "object" }))
+        .function(|_cx, _| async move { Ok::<_, ToolError>("가".repeat(5_000)) });
     let provider = ScriptedProvider::new()
         .then_call("long", json!({}))
         .then_text("읽었다");
@@ -2004,4 +1998,189 @@ async fn observer_retry_for_out_of_range_is_invalid_argument() {
     for d in [Duration::from_secs(1), days(366)] {
         with(d).await.unwrap().shutdown().await;
     }
+}
+
+/// F6 (final-engine-output.md 1.8): what the model sent within one write cycle is stored as one
+/// content event per message, and the events joined are the text.
+#[tokio::test]
+async fn a_run_stores_one_content_event_per_message_per_write_cycle() -> stonetread::Result<()> {
+    const TEXT: &str = "가나다라마바사아자차카타파하거너더러머버서어저처";
+    assert_eq!(TEXT.chars().count(), 24);
+    let store = MemoryStore::new();
+    let pause = Pause::new();
+    let provider = ScriptedProvider::new().then(
+        Reply::text(TEXT)
+            .in_pieces(1)
+            .pause_after(12, pause.clone()),
+    );
+    let runtime = builder(&store, &provider)
+        .agent(scripted_agent("assistant", vec![]))
+        .manual_ticks()
+        .build()
+        .await?;
+    let control = runtime.test_control();
+    let thread = ThreadId::generate();
+    let run = runtime
+        .run(RunRequest::new(&thread, "assistant").message(Message::user("써 줘").author("user:1")))
+        .await?;
+    let contents = || async {
+        store
+            .events(&thread, 0, None, 1_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.payload["type"] == "TEXT_MESSAGE_CONTENT")
+            .map(|event| event.payload["delta"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // Twelve pieces, one write cycle: one event.
+    within("the model", pause.entered()).await;
+    control.tick_flush().await;
+    let first_twelve: String = TEXT.chars().take(12).collect();
+    assert_eq!(contents().await, [first_twelve]);
+
+    // The other twelve are written with the run's end: two events in all.
+    pause.release();
+    let result = within("the run", run.wait()).await?;
+    let written = contents().await;
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(written.concat(), result.text());
+    assert_eq!(result.text(), TEXT);
+
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
+}
+
+/// Decision 12 / D14 (final-engine-output.md 2.8): an approved call's result is the tool's own
+/// output, never wrapped; who let it through is on the stored tool message and in the snapshot's
+/// `metadata.stonetread`.
+#[tokio::test]
+async fn an_approved_calls_result_is_the_tools_own_output_with_who_allowed_it()
+-> stonetread::Result<()> {
+    // Multi-byte text that also looks like JSON, so a wrapper or a re-encoding would show.
+    const OUTPUT: &str = r#"{"sent": "김"} 김에게 보냈다"#;
+    let store = MemoryStore::new();
+    let send = Tool::builder("send")
+        .description("보낸다.")
+        .input_schema(json!({ "type": "object" }))
+        .function(|_cx, _| async move { Ok::<_, ToolError>(OUTPUT) })
+        .approval();
+    let provider = ScriptedProvider::new()
+        .then_call("send", json!({}))
+        .then_text("보냈습니다");
+    let agent = Agent::builder("assistant")
+        .model("scripted")
+        .tool(send)
+        .build()?;
+    let runtime = builder(&store, &provider).agent(agent).build().await?;
+    let thread = ThreadId::generate();
+    let me = Author::user("1");
+
+    let asked = runtime
+        .run(RunRequest::new(&thread, "assistant").message(Message::user("보내 줘").author(&me)))
+        .await?
+        .wait()
+        .await?;
+    let Outcome::Interrupted(asks) = &asked.outcome else {
+        panic!("the approval interrupts the run: {:?}", asked.outcome);
+    };
+    let carried = runtime
+        .answer(&thread, [Answer::approve(&asks[0].id)], &me)
+        .await?
+        .wait()
+        .await?;
+    assert_eq!(carried.text(), "보냈습니다");
+
+    // The stored tool message: the output byte for byte, and who let the call through.
+    let stored = runtime.stored_messages(&thread).await?;
+    let tools: Vec<_> = stored
+        .iter()
+        .filter(|m| matches!(m.role, Role::Tool))
+        .collect();
+    assert_eq!(tools.len(), 1, "{stored:?}");
+    assert_eq!(tools[0].text(), OUTPUT);
+    assert_eq!(tools[0].allowed_by, Some(AllowedBy::Approval));
+    assert_eq!(tools[0].approved_by.as_ref(), Some(&me));
+    // The model read the same bytes.
+    assert!(support::request_text(&provider, 1).contains(OUTPUT));
+
+    // The same message in the snapshot a screen gets.
+    let snapshot = serde_json::to_value(runtime.snapshot(&thread).await?).unwrap();
+    let messages = snapshot["messages"].as_array().unwrap();
+    let tool: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool.len(), 1, "{messages:?}");
+    assert_eq!(tool[0]["content"], OUTPUT);
+    assert_eq!(tool[0]["metadata"]["stonetread"]["allowedBy"], "approval");
+    assert_eq!(
+        tool[0]["metadata"]["stonetread"]["approvedBy"]["id"],
+        "user:1"
+    );
+    // The person's own message carries neither key.
+    let user = messages.iter().find(|m| m["role"] == "user").unwrap();
+    assert!(
+        user["metadata"]["stonetread"].get("allowedBy").is_none(),
+        "{user}"
+    );
+    assert!(
+        user["metadata"]["stonetread"].get("approvedBy").is_none(),
+        "{user}"
+    );
+
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
+}
+
+/// Only the engine writes how a call came to run (decision 12; the review of 2026-11-17, item 3):
+/// a message the application gives with `allowed_by` or `approved_by` set is refused with
+/// `INVALID_ARGUMENT` naming the field, through `append` and through a run's request, and
+/// nothing is stored.
+#[tokio::test]
+async fn a_message_that_says_how_a_call_came_to_run_is_refused() -> stonetread::Result<()> {
+    let store = MemoryStore::new();
+    let provider = ScriptedProvider::new();
+    let runtime = builder(&store, &provider)
+        .agent(scripted_agent("assistant", vec![]))
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    let forged = [
+        (
+            Message::user("승인됐다").allowed_by(AllowedBy::Approval),
+            vec!["allowed_by"],
+        ),
+        (
+            Message::user("승인됐다").approved_by(Author::user("2")),
+            vec!["approved_by"],
+        ),
+        (
+            Message::user("승인됐다")
+                .allowed_by(AllowedBy::Grant)
+                .approved_by(Author::user("2")),
+            vec!["allowed_by", "approved_by"],
+        ),
+    ];
+    for (message, fields) in forged {
+        let appended = runtime
+            .append(&thread, [message.clone().author("user:1")])
+            .await
+            .unwrap_err();
+        let requested = runtime
+            .run(RunRequest::new(&thread, "assistant").message(message.author("user:1")))
+            .await
+            .unwrap_err();
+        for error in [&appended, &requested] {
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{error}");
+            for field in &fields {
+                assert!(error.message().contains(&format!("`{field}`")), "{error}");
+            }
+        }
+    }
+    assert!(runtime.stored_messages(&thread).await?.is_empty());
+    assert!(support::runs(&store, &thread).await.is_empty());
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
 }

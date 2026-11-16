@@ -70,10 +70,11 @@ async fn a_structural_write_carries_the_events_emitted_before_it() {
     assert_eq!(h.a().store.count("flush_events"), 0);
     let writes = h.a().store.calls_of("write_step");
     assert_eq!(writes.len(), 1);
-    // The open message's start and its two deltas, then the new message's three events.
-    assert_eq!(writes[0].events, 6);
+    // The open message's start and its two deltas joined (F6), then the new message's three
+    // events.
+    assert_eq!(writes[0].events, 5);
     let events = h.events(&t).await;
-    assert_eq!(deltas(&events), ["a", "b", "x"]);
+    assert_eq!(deltas(&events), ["ab", "x"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -363,13 +364,11 @@ async fn a_slow_store_makes_the_run_wait_and_loses_nothing() {
     let events = h.events(&t).await;
     assert_gapless(&events);
     let pieces = deltas(&events);
-    assert_eq!(pieces.len(), 10_011);
+    // Nothing is lost; the pieces that waited together are joined (F6).
     assert_eq!(pieces[0], "first");
-    assert!(
-        pieces[1..]
-            .iter()
-            .enumerate()
-            .all(|(n, piece)| piece == &n.to_string())
+    assert_eq!(
+        pieces[1..].concat(),
+        (0..10_010).map(|n| n.to_string()).collect::<String>()
     );
 }
 
@@ -431,4 +430,352 @@ async fn a_cycle_writes_only_the_runs_with_events() {
     assert_eq!(flushes[0].runs[0].0, x.run_ref());
     x_hold.release();
     y_hold.release();
+}
+
+// ---- F6: a model's pieces are joined before they are stored ----
+
+fn text_delta(message: &str, delta: &str) -> RunEvent {
+    RunEvent::TextDelta {
+        message: message.into(),
+        delta: delta.to_owned(),
+    }
+}
+
+/// The content events of the log, with what each holds: (type, id, text).
+fn contents(events: &[stonetread_core::StoredEvent]) -> Vec<(String, String, String)> {
+    events
+        .iter()
+        .filter_map(|event| {
+            let payload = &event.payload;
+            let (id, text) = match event.event_type.as_str() {
+                "TEXT_DELTA" | "REASONING_DELTA" => (&payload["message"], &payload["delta"]),
+                "TOOL_CALL_ARGS" => (&payload["call"], &payload["delta"]),
+                "CUSTOM" => (&payload["name"], &payload["name"]),
+                _ => return None,
+            };
+            Some((
+                event.event_type.clone(),
+                id.as_str().unwrap().to_owned(),
+                text.as_str().unwrap().to_owned(),
+            ))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_deltas_of_one_cycle_are_one_event_per_message() {
+    let h = Harness::memory(1).await;
+    let t = thread("t");
+    let (first, second) = (Hold::new(), Hold::new());
+    let pieces: Vec<String> = (0..80).map(|n| format!("가{n}")).collect();
+    let mut opening = vec![RunEvent::TextStarted {
+        message: "m".into(),
+    }];
+    opening.extend(pieces[..50].iter().map(|piece| text_delta("m", piece)));
+    let more = pieces[50..]
+        .iter()
+        .map(|piece| text_delta("m", piece))
+        .collect();
+    started(
+        &h,
+        &t,
+        vec![
+            Act::Emit(opening),
+            Act::Hold(first.clone()),
+            Act::Emit(more),
+            Act::Hold(second.clone()),
+        ],
+        &first,
+    )
+    .await;
+    h.a().tick_flush().await;
+    let events = h.events(&t).await;
+    assert_eq!(deltas(&events), [pieces[..50].concat()]);
+    assert_gapless(&events);
+    first.release();
+    second.entered().await;
+    h.a().tick_flush().await;
+    let events = h.events(&t).await;
+    assert_eq!(
+        deltas(&events),
+        [pieces[..50].concat(), pieces[50..].concat()]
+    );
+    assert_gapless(&events);
+    second.release();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_event_between_two_deltas_ends_the_merge() {
+    let h = Harness::memory(1).await;
+    let t = thread("t");
+    let hold = Hold::new();
+    let reasoning = |delta: &str| RunEvent::ReasoningDelta {
+        message: "r".into(),
+        delta: delta.to_owned(),
+    };
+    let args = |delta: &str| RunEvent::ToolCallArgs {
+        call: "c1".into(),
+        delta: delta.to_owned(),
+    };
+    let events = vec![
+        text_delta("m", "a"),
+        text_delta("m", "b"),
+        RunEvent::Custom {
+            name: "between".into(),
+            value: serde_json::Value::Null,
+        },
+        text_delta("m", "c"),
+        reasoning("x"),
+        reasoning("y"),
+        args("{"),
+        args("}"),
+        text_delta("m2", "d"),
+    ];
+    started(
+        &h,
+        &t,
+        vec![Act::Emit(events), Act::Hold(hold.clone())],
+        &hold,
+    )
+    .await;
+    h.a().tick_flush().await;
+    let stored: Vec<(String, String, String)> = contents(&h.events(&t).await);
+    let expected: Vec<(String, String, String)> = [
+        ("TEXT_DELTA", "m", "ab"),
+        ("CUSTOM", "between", "between"),
+        ("TEXT_DELTA", "m", "c"),
+        ("REASONING_DELTA", "r", "xy"),
+        ("TOOL_CALL_ARGS", "c1", "{}"),
+        ("TEXT_DELTA", "m2", "d"),
+    ]
+    .iter()
+    .map(|(kind, id, text)| ((*kind).to_owned(), (*id).to_owned(), (*text).to_owned()))
+    .collect();
+    assert_eq!(stored, expected);
+    hold.release();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_delta_stops_at_64_kib() {
+    let h = Harness::memory(1).await;
+    let (t1, t2) = (thread("t1"), thread("t2"));
+    let piece = "x".repeat(30 * 1024);
+    let (h1, h2) = (Hold::new(), Hold::new());
+    started(
+        &h,
+        &t1,
+        vec![
+            Act::Emit((0..5).map(|_| text_delta("m", &piece)).collect()),
+            Act::Hold(h1.clone()),
+        ],
+        &h1,
+    )
+    .await;
+    let long = "y".repeat(100 * 1024);
+    started(
+        &h,
+        &t2,
+        vec![
+            Act::Emit(vec![text_delta("m", &long)]),
+            Act::Hold(h2.clone()),
+        ],
+        &h2,
+    )
+    .await;
+    h.a().tick_flush().await;
+    let joined = deltas(&h.events(&t1).await);
+    let sizes: Vec<usize> = joined.iter().map(String::len).collect();
+    assert_eq!(sizes, [60 * 1024, 60 * 1024, 30 * 1024]);
+    assert_eq!(joined.concat(), piece.repeat(5));
+    assert_eq!(
+        deltas(&h.events(&t2).await),
+        [long],
+        "one delta is never cut"
+    );
+    h1.release();
+    h2.release();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deltas_let_out_while_a_write_of_the_run_is_in_flight_join_in_the_next_batch() {
+    let h = Harness::memory(1).await;
+    let t = thread("t");
+    let store_hold = h.a().store.hold_next("flush_events");
+    let (in_flight, between, after) = (Hold::new(), Hold::new(), Hold::new());
+    let draining = act(|ctx| async move {
+        let port = ctx.port.clone();
+        tokio::spawn(async move { port.drained().await });
+        Ok("draining".into())
+    });
+    started(
+        &h,
+        &t,
+        vec![
+            Act::Emit(vec![
+                RunEvent::TextStarted {
+                    message: "m".into(),
+                },
+                text_delta("m", "d1"),
+            ]),
+            draining,
+            Act::Hold(in_flight.clone()),
+            Act::Emit(vec![text_delta("m", "d2")]),
+            Act::Hold(between.clone()),
+            Act::Emit(vec![text_delta("m", "d3")]),
+            Act::Hold(after.clone()),
+        ],
+        &in_flight,
+    )
+    .await;
+    // d1 is on its way in drained()'s write, which is held: the run is busy.
+    store_hold.entered().await;
+    in_flight.release();
+    between.entered().await;
+    h.a().tick_flush().await;
+    between.release();
+    after.entered().await;
+    h.a().tick_flush().await;
+    store_hold.release();
+    wait_until("drained()'s write to come back", || async {
+        h.a().store.count("flush_events") == 1
+    })
+    .await;
+    h.a()
+        .flush_until("the next batch", || async {
+            deltas(&h.events(&t).await).len() == 2
+        })
+        .await;
+    assert_eq!(deltas(&h.events(&t).await), ["d1", "d2d3"]);
+    after.release();
+}
+
+// ---- the review of 2026-11-17, item 6: more of the merge ----
+
+/// An author change is a barrier: the piece open before it is written under the author it was
+/// emitted under, and the pieces after it are another event, under the new author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_author_change_ends_the_merge_and_each_part_keeps_its_author() {
+    let h = Harness::memory(1).await;
+    let t = thread("t");
+    let hold = Hold::new();
+    started(
+        &h,
+        &t,
+        vec![
+            Act::Emit(vec![
+                RunEvent::TextStarted {
+                    message: "m".into(),
+                },
+                text_delta("m", "a"),
+                text_delta("m", "b"),
+            ]),
+            Act::Author(stonetread_core::Author::new("a").name("New name")),
+            Act::Emit(vec![text_delta("m", "c"), text_delta("m", "d")]),
+            Act::Hold(hold.clone()),
+        ],
+        &hold,
+    )
+    .await;
+    h.a().tick_flush().await;
+    let written: Vec<(String, serde_json::Value)> = payloads(&h.events(&t).await, "TEXT_DELTA")
+        .into_iter()
+        .map(|payload| {
+            (
+                payload["delta"].as_str().unwrap().to_owned(),
+                payload["author"]["name"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(written[0].0, "ab");
+    assert_eq!(written[1].0, "cd");
+    assert_ne!(written[0].1, written[1].1, "each under its own author");
+    assert_eq!(written[1].1, serde_json::json!("New name"));
+    hold.release();
+}
+
+/// A piece open when the run's batch is refused is dropped with the rest of what was not
+/// written; the run ends failed with `INTERNAL`, as for any refused write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_piece_open_when_the_runs_batch_is_refused_is_dropped_with_it() {
+    let h = Harness::memory(1).await;
+    let t = thread("t");
+    let (first, second) = (Hold::new(), Hold::new());
+    let r = started(
+        &h,
+        &t,
+        vec![
+            Act::Emit(vec![
+                RunEvent::TextStarted {
+                    message: "m".into(),
+                },
+                text_delta("m", "d1"),
+            ]),
+            Act::Hold(first.clone()),
+            Act::Emit(vec![text_delta("m", "d2")]),
+            Act::Hold(second.clone()),
+            end(RunStatus::Succeeded),
+        ],
+        &first,
+    )
+    .await;
+    // The cycle's call fails; the run's batch is tried again on its own, held, then refused.
+    let retried = Hold::new();
+    h.a().store.fault_next("flush_events", Fault::Before);
+    h.a().store.fault_next(
+        "flush_events",
+        Fault::HoldThenRefuse(retried.clone(), stonetread_core::ErrorCode::InvalidArgument),
+    );
+    // The tick waits for the batch it started, the retry included: on its own task.
+    let cycle = {
+        let control = h.a().control.clone();
+        tokio::spawn(async move { control.tick_flush().await })
+    };
+    retried.entered().await;
+    // While the run's batch is in flight, d2 comes out of the throttle and stays open.
+    first.release();
+    second.entered().await;
+    h.a().tick_flush().await;
+    retried.release();
+    cycle.await.unwrap();
+    h.wait_status(&r.run_ref(), RunStatus::Failed).await;
+    let record = h.run(&r.run_ref()).await;
+    assert_eq!(
+        record.error.unwrap().code(),
+        stonetread_core::ErrorCode::Internal
+    );
+    assert_empty(&deltas(&h.events(&t).await));
+    second.release();
+}
+
+/// With a speed set, the throttle lets out a paced piece per message each tick, and pieces let
+/// out at one tick join; a barrier between two pieces splits them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_a_speed_set_a_barrier_still_splits_the_pieces() {
+    let h = Harness::memory(1).await;
+    let t = thread("t");
+    let hold = Hold::new();
+    started(
+        &h,
+        &t,
+        vec![
+            slow(1_000),
+            Act::Emit(vec![
+                RunEvent::TextStarted {
+                    message: "m".into(),
+                },
+                text_delta("m", "ab"),
+                text_delta("m", "cd"),
+            ]),
+            Act::Author(stonetread_core::Author::new("a").name("Then")),
+            Act::Emit(vec![text_delta("m", "ef"), text_delta("m", "gh")]),
+            Act::Hold(hold.clone()),
+        ],
+        &hold,
+    )
+    .await;
+    // 1,000 characters a second is 100 a cycle: everything comes out at the first tick.
+    h.a().tick_flush().await;
+    assert_eq!(deltas(&h.events(&t).await), ["abcd", "efgh"]);
+    hold.release();
 }

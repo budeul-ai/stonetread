@@ -90,12 +90,10 @@ async fn a_toolset_tool_with_a_server_tools_name_fails_the_run_with_tool_name_co
     let url = server.url.clone();
     let model = ScriptedProvider::new();
     let pods = Pods::start(1, &model, move || {
-        let same_name = Tool::function(
-            "ext__echo",
-            "A server tool that takes the toolset tool's name.",
-            json!({"type": "object"}),
-            |_cx, _arguments| async { Ok::<_, ToolError>("x") },
-        );
+        let same_name = Tool::builder("ext__echo")
+            .description("A server tool that takes the toolset tool's name.")
+            .input_schema(json!({"type": "object"}))
+            .function(|_cx, _arguments| async { Ok::<_, ToolError>("x") });
         stonetread_core::Agent::builder("a")
             .model("scripted")
             .tool(same_name)
@@ -381,11 +379,9 @@ async fn an_approved_call_for_a_server_that_went_down_is_not_sent() {
 
     let call = pods.call_of(&t, "ext__echo").await;
     assert_eq!(call.status, ToolCallStatus::Failed);
-    // An approved call's outcome is wrapped for the model (phase 4, 7A.27).
     assert_eq!(
         result_in(&pods.request(1), &call.tool_call_id),
-        json!({"approved": true, "error": "Error (TOOLSET_UNAVAILABLE): could not connect to the tool server"})
-            .to_string()
+        "Error (TOOLSET_UNAVAILABLE): could not connect to the tool server"
     );
     assert_eq!(stopping.tool_calls(), 0);
     pods.assert_script_used();

@@ -20,11 +20,10 @@ use support::*;
 const PAST_THE_LEASE: Duration = Duration::from_secs(17);
 
 fn notes() -> Skill {
-    Skill::new(
-        "meeting-notes",
-        "회의록을 쓰는 방법",
-        "결정, 할 일, 다음 회의 셋으로 나눠 쓴다.",
-    )
+    Skill::builder("meeting-notes")
+        .description("회의록을 쓰는 방법")
+        .body("결정, 할 일, 다음 회의 셋으로 나눠 쓴다.")
+        .build()
 }
 
 async fn one_run(
@@ -215,7 +214,7 @@ async fn a_skill_changed_since_the_start_says_so() {
         .then_text("ok");
     let resolver = TestResolver::with(vec![
         agent("a")
-            .skill(Skill::new("notes", "d", "v1"))
+            .skill(Skill::builder("notes").description("d").body("v1").build())
             .build()
             .unwrap(),
     ]);
@@ -225,7 +224,7 @@ async fn a_skill_changed_since_the_start_says_so() {
     pause.entered().await;
     resolver.set(vec![
         agent("a")
-            .skill(Skill::new("notes", "d", "v2"))
+            .skill(Skill::builder("notes").description("d").body("v2").build())
             .build()
             .unwrap(),
     ]);
@@ -275,9 +274,10 @@ async fn the_second_miss_tells_the_model_to_stop() {
 
 #[tokio::test]
 async fn a_lazy_skill_whose_loader_fails_reads_as_not_found() {
-    let lazy = Skill::lazy("remote", "멀리 있는 스킬", || async {
-        Err::<String, _>("unreachable")
-    });
+    let lazy = Skill::builder("remote")
+        .description("멀리 있는 스킬")
+        .loader(|| async { Err::<String, _>("unreachable") })
+        .build();
     let model = ScriptedProvider::new()
         .then_call("read_skill", json!({"name": "remote"}))
         .then_text("못 읽었습니다");
@@ -319,11 +319,10 @@ async fn a_reserved_name_on_a_client_or_toolset_tool_fails_the_run() {
     let result = one_run(
         &h,
         &t,
-        ask(&t, "a").client_tools([ToolSpec::new(
-            "read_skill",
-            "mine",
-            json!({"type": "object"}),
-        )]),
+        ask(&t, "a").client_tools([ToolSpec::builder("read_skill")
+            .description("mine")
+            .parameters(json!({"type": "object"}))
+            .build()]),
     )
     .await;
     assert_eq!(failure(&result).code(), ErrorCode::ToolNameConflict);
@@ -340,16 +339,23 @@ async fn a_reserved_name_on_a_client_or_toolset_tool_fails_the_run() {
 
 #[tokio::test]
 async fn the_snapshot_keeps_names_and_fingerprints_not_bodies() {
-    let lazy = Skill::lazy("remote", "멀리 있는 스킬", || async {
-        Ok::<_, String>("lazy body".to_owned())
-    });
+    let lazy = Skill::builder("remote")
+        .description("멀리 있는 스킬")
+        .loader(|| async { Ok::<_, String>("lazy body".to_owned()) })
+        .build();
     let model = ScriptedProvider::new().then_text("ok");
     let h = Harness::agents(
         1,
         Parts::new(&model).agent(
             agent("a")
                 .skill(notes())
-                .skill(Skill::new("style", "문체", "짧게 쓴다").preload())
+                .skill(
+                    Skill::builder("style")
+                        .description("문체")
+                        .body("짧게 쓴다")
+                        .build()
+                        .preload(),
+                )
                 .skill(lazy)
                 .build()
                 .unwrap(),

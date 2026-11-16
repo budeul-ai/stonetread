@@ -57,24 +57,12 @@ struct ReadContent {
 }
 
 impl Skill {
-    /// A skill made in code. It has no files.
-    pub fn new(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        body: impl Into<String>,
-    ) -> Self {
-        let body = body.into();
-        let fingerprint = fingerprint(&body, &[]);
-        Self {
+    /// Starts a skill made in code, by its name. It has no files.
+    pub fn builder(name: impl Into<String>) -> SkillBuilder {
+        SkillBuilder {
             name: name.into(),
-            description: description.into(),
-            source: Source::Read(Arc::new(ReadContent {
-                body,
-                files: Vec::new(),
-                fingerprint,
-            })),
-            preload: false,
-            front_matter: Arc::default(),
+            description: String::new(),
+            body: BuilderBody::Known(String::new()),
         }
     }
 
@@ -142,32 +130,6 @@ impl Skill {
             .validate()
             .map_err(|error| refuse(error.message().to_owned()))?;
         Ok(skill)
-    }
-
-    /// A skill whose body is fetched by `loader` when it is read, from the application's own
-    /// store. It has no files.
-    pub fn lazy<F, Fut, E>(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        loader: F,
-    ) -> Self
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = std::result::Result<String, E>> + Send + 'static,
-        E: fmt::Display,
-    {
-        let loader: Arc<LoaderFn> = Arc::new(move || {
-            loader()
-                .map(|loaded| loaded.map_err(|error| error.to_string()))
-                .boxed()
-        });
-        Self {
-            name: name.into(),
-            description: description.into(),
-            source: Source::Lazy(loader),
-            preload: false,
-            front_matter: Arc::default(),
-        }
     }
 
     /// The body goes into the instructions and the skill leaves the list. Not on a lazy skill:
@@ -289,15 +251,103 @@ impl Skill {
                 self.name
             )));
         }
-        if let Source::Read(content) = &self.source
-            && content.body.len() > MAX_BODY_BYTES
-        {
-            return Err(Error::invalid_argument(format!(
-                "the body of skill `{}` is over {MAX_BODY_BYTES} bytes",
-                self.name
-            )));
+        if let Source::Read(content) = &self.source {
+            if content.body.trim().is_empty() {
+                return Err(Error::invalid_argument(format!(
+                    "skill `{}` needs a body",
+                    self.name
+                )));
+            }
+            if content.body.len() > MAX_BODY_BYTES {
+                return Err(Error::invalid_argument(format!(
+                    "the body of skill `{}` is over {MAX_BODY_BYTES} bytes",
+                    self.name
+                )));
+            }
         }
         Ok(())
+    }
+}
+
+/// Builds a [`Skill`] made in code. Without `.description(..)` the description is empty, and
+/// without `.body(..)` or `.loader(..)` the body is empty; `Agent::build()` refuses either.
+#[derive(Clone)]
+pub struct SkillBuilder {
+    name: String,
+    description: String,
+    body: BuilderBody,
+}
+
+/// The body a [`SkillBuilder`] was given: known now, or fetched when it is read.
+#[derive(Clone)]
+enum BuilderBody {
+    Known(String),
+    Loader(Arc<LoaderFn>),
+}
+
+impl SkillBuilder {
+    /// What the model reads in the list of skills.
+    #[must_use]
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.description = text.into();
+        self
+    }
+
+    /// The instructions, known now. Replaces a loader given before.
+    #[must_use]
+    pub fn body(mut self, text: impl Into<String>) -> Self {
+        self.body = BuilderBody::Known(text.into());
+        self
+    }
+
+    /// The instructions are fetched by `loader` each time the skill is read, from the
+    /// application's own store. Replaces a body given before.
+    #[must_use]
+    pub fn loader<F, Fut, E>(mut self, loader: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<String, E>> + Send + 'static,
+        E: fmt::Display,
+    {
+        let loader: Arc<LoaderFn> = Arc::new(move || {
+            loader()
+                .map(|loaded| loaded.map_err(|error| error.to_string()))
+                .boxed()
+        });
+        self.body = BuilderBody::Loader(loader);
+        self
+    }
+
+    /// The skill. Nothing is checked here: `Agent::build()` checks it with [`Skill::validate`].
+    #[must_use]
+    pub fn build(self) -> Skill {
+        let source = match self.body {
+            BuilderBody::Known(body) => {
+                let fingerprint = fingerprint(&body, &[]);
+                Source::Read(Arc::new(ReadContent {
+                    body,
+                    files: Vec::new(),
+                    fingerprint,
+                }))
+            }
+            BuilderBody::Loader(loader) => Source::Lazy(loader),
+        };
+        Skill {
+            name: self.name,
+            description: self.description,
+            source,
+            preload: false,
+            front_matter: Arc::default(),
+        }
+    }
+}
+
+impl fmt::Debug for SkillBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SkillBuilder")
+            .field("name", &self.name)
+            .field("lazy", &matches!(self.body, BuilderBody::Loader(_)))
+            .finish_non_exhaustive()
     }
 }
 
@@ -640,23 +690,46 @@ mod tests {
     #[test]
     fn a_name_is_lowercase_letters_digits_and_hyphens_up_to_64() {
         for good in ["tone", "meeting-notes", "v2", &"a".repeat(64)] {
-            Skill::new(good, "d", "b").validate().unwrap();
+            Skill::builder(good)
+                .description("d")
+                .body("b")
+                .build()
+                .validate()
+                .unwrap();
         }
         for bad in ["", "Tone", "meeting_notes", "회의", "a b", &"a".repeat(65)] {
-            let error = Skill::new(bad, "d", "b").validate().unwrap_err();
+            let error = Skill::builder(bad)
+                .description("d")
+                .body("b")
+                .build()
+                .validate()
+                .unwrap_err();
             assert_eq!(error.code(), ErrorCode::InvalidArgument, "{bad:?}");
         }
     }
 
     #[test]
     fn a_description_is_required_and_at_most_1024_characters() {
-        assert!(Skill::new("tone", "", "b").validate().is_err());
-        assert!(Skill::new("tone", "  ", "b").validate().is_err());
-        Skill::new("tone", "말".repeat(1024), "b")
+        assert!(Skill::builder("tone").body("b").build().validate().is_err());
+        assert!(
+            Skill::builder("tone")
+                .description("  ")
+                .body("b")
+                .build()
+                .validate()
+                .is_err()
+        );
+        Skill::builder("tone")
+            .description("말".repeat(1024))
+            .body("b")
+            .build()
             .validate()
             .unwrap();
         assert!(
-            Skill::new("tone", "말".repeat(1025), "b")
+            Skill::builder("tone")
+                .description("말".repeat(1025))
+                .body("b")
+                .build()
                 .validate()
                 .is_err()
         );
@@ -674,8 +747,18 @@ mod tests {
     #[test]
     fn a_body_over_256_kib_is_refused() {
         let body = "x".repeat(MAX_BODY_BYTES + 1);
-        assert!(Skill::new("tone", "d", body.clone()).validate().is_err());
-        Skill::new("tone", "d", "x".repeat(MAX_BODY_BYTES))
+        assert!(
+            Skill::builder("tone")
+                .description("d")
+                .body(body.clone())
+                .build()
+                .validate()
+                .is_err()
+        );
+        Skill::builder("tone")
+            .description("d")
+            .body("x".repeat(MAX_BODY_BYTES))
+            .build()
             .validate()
             .unwrap();
 
@@ -721,7 +804,14 @@ mod tests {
                 "metadata": { "owner": "platform" },
             })
         );
-        assert!(Skill::new("tone", "d", "b").front_matter().is_empty());
+        assert!(
+            Skill::builder("tone")
+                .description("d")
+                .body("b")
+                .build()
+                .front_matter()
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]
@@ -813,14 +903,26 @@ mod tests {
         let changed = load(&Skill::from_dir(&dir).unwrap()).fingerprint;
         assert_ne!(first, changed);
 
-        let code = Skill::new("tone", "d", "body");
+        let code = Skill::builder("tone").description("d").body("body").build();
         assert_eq!(
             load(&code).fingerprint,
-            load(&Skill::new("other", "e", "body")).fingerprint
+            load(
+                &Skill::builder("other")
+                    .description("e")
+                    .body("body")
+                    .build()
+            )
+            .fingerprint
         );
         assert_ne!(
             load(&code).fingerprint,
-            load(&Skill::new("tone", "d", "body!")).fingerprint
+            load(
+                &Skill::builder("tone")
+                    .description("d")
+                    .body("body!")
+                    .build()
+            )
+            .fingerprint
         );
         assert!(
             load(&code)
@@ -834,7 +936,7 @@ mod tests {
     fn the_fingerprint_is_sha256_over_the_body_then_each_path_and_text() {
         // printf 'body' | shasum -a 256
         assert_eq!(
-            load(&Skill::new("tone", "d", "body")).fingerprint,
+            load(&Skill::builder("tone").description("d").body("body").build()).fingerprint,
             "230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5"
         );
         // printf 'bodyref.md\0text\0' | shasum -a 256
@@ -849,25 +951,33 @@ mod tests {
 
     #[test]
     fn a_lazy_skill_loads_its_body_and_has_no_files() {
-        let skill = Skill::lazy("release", "How to ship a release.", || async {
-            Ok::<_, std::io::Error>("Ship it.".to_owned())
-        });
+        let skill = Skill::builder("release")
+            .description("How to ship a release.")
+            .loader(|| async { Ok::<_, std::io::Error>("Ship it.".to_owned()) })
+            .build();
         assert_eq!(skill.fingerprint(), None);
         let content = load(&skill);
         assert_eq!(content.body, "Ship it.");
         assert_eq!(content.files, Vec::<String>::new());
         assert_eq!(
             content.fingerprint,
-            load(&Skill::new("x", "y", "Ship it.")).fingerprint
+            load(
+                &Skill::builder("x")
+                    .description("y")
+                    .body("Ship it.")
+                    .build()
+            )
+            .fingerprint
         );
         assert!(skill.file("anything").is_none());
     }
 
     #[test]
     fn a_lazy_skill_whose_loader_fails_reports_the_message() {
-        let skill = Skill::lazy("release", "How to ship a release.", || async {
-            Err::<String, _>("the skill store did not answer")
-        });
+        let skill = Skill::builder("release")
+            .description("How to ship a release.")
+            .loader(|| async { Err::<String, _>("the skill store did not answer") })
+            .build();
         let error = futures::executor::block_on(skill.load()).unwrap_err();
         assert_eq!(error, "the skill store did not answer");
     }
@@ -890,5 +1000,88 @@ mod tests {
                 .message()
                 .contains("SKILL.md")
         );
+    }
+
+    #[test]
+    fn a_skill_builder_fills_the_defaults() {
+        let skill = Skill::builder("tone").build();
+        assert_eq!(skill.name(), "tone");
+        assert_eq!(skill.description(), "");
+        let content = load(&skill);
+        assert_eq!(content.body, "");
+        assert_eq!(content.files, Vec::<String>::new());
+        assert!(skill.fingerprint().is_some());
+        assert!(!skill.is_lazy());
+        assert!(!skill.is_preloaded());
+    }
+
+    #[test]
+    fn a_skill_without_a_description_is_refused_when_validated() {
+        assert_eq!(
+            Skill::builder("tone")
+                .build()
+                .validate()
+                .unwrap_err()
+                .code(),
+            crate::error::ErrorCode::InvalidArgument
+        );
+        Skill::builder("tone")
+            .description("d")
+            .body("존댓말로 답한다.")
+            .build()
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_skill_without_a_body_is_refused_when_validated() {
+        for body in ["", "  \n\t "] {
+            let error = Skill::builder("tone")
+                .description("d")
+                .body(body)
+                .build()
+                .validate()
+                .unwrap_err();
+            assert_eq!(error.code(), crate::error::ErrorCode::InvalidArgument);
+            assert!(
+                error.message().contains("needs a body"),
+                "{}",
+                error.message()
+            );
+        }
+        // A lazy skill's body is not known until it is read, so it is not checked here.
+        Skill::builder("release")
+            .description("d")
+            .loader(|| async { Ok::<_, std::io::Error>(String::new()) })
+            .build()
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn the_last_of_body_and_loader_wins() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let loader_wins = Skill::builder("release")
+            .description("d")
+            .body("a")
+            .loader(|| async { Ok::<_, std::io::Error>("from the loader".to_owned()) })
+            .build();
+        assert_eq!(loader_wins.fingerprint(), None);
+        assert_eq!(load(&loader_wins).body, "from the loader");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let body_wins = Skill::builder("release")
+            .description("d")
+            .loader(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<_, std::io::Error>("from the loader".to_owned()) }
+            })
+            .body("a")
+            .build();
+        assert!(body_wins.fingerprint().is_some());
+        assert_eq!(load(&body_wins).body, "a");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

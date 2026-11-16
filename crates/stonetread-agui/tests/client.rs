@@ -515,6 +515,8 @@ async fn a9_extra_data_is_only_in_metadata_and_never_null(backend: Backend) {
             message: "res-1".into(),
             call: "c1".into(),
             content: "ok".into(),
+            allowed_by: None,
+            approved_by: None,
         },
         RunEvent::State {
             state: json!({ "a": 1 }),

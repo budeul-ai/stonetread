@@ -69,6 +69,12 @@ async fn a_refused_call_runs_nothing_asks_nobody_and_the_run_goes_on() {
         call.tool_call_id.to_string(),
         refused("한 번에 1,000만 원을 넘게 보낼 수 없다")
     )));
+    // A sentence the framework stored as the call's result is its result, not a stand-in
+    // (D25, the lead's ruling 3).
+    assert_eq!(
+        result_mark(&model.requests()[1], call.tool_call_id.as_str()),
+        None
+    );
     assert_eq!(model.remaining(), 0);
 }
 
@@ -156,7 +162,12 @@ async fn every_kind_of_call_passes_the_app_gate() {
                     .tool(server)
                     .tool(ask_user())
                     .toolset(notion())
-                    .skill(Skill::new("notes", "회의록을 쓰는 법", "본문"))
+                    .skill(
+                        Skill::builder("notes")
+                            .description("회의록을 쓰는 법")
+                            .body("본문")
+                            .build(),
+                    )
                     .build()
                     .unwrap(),
             )
@@ -169,11 +180,10 @@ async fn every_kind_of_call_passes_the_app_gate() {
         .run(
             ask(&t, "a")
                 .requested_by(person("minsu"))
-                .client_tools([ToolSpec::new(
-                    "open_page",
-                    "Opens.",
-                    json!({"type": "object"}),
-                )]),
+                .client_tools([ToolSpec::builder("open_page")
+                    .description("Opens.")
+                    .parameters(json!({"type": "object"}))
+                    .build()]),
         )
         .await
         .unwrap()
@@ -285,13 +295,11 @@ async fn an_app_gate_question_offering_remember_is_looked_up_in_grants() {
 
 #[tokio::test]
 async fn a_gate_that_offers_an_invalid_key_refuses_the_call() {
-    let spaced = stonetread_core::Tool::function(
-        "spaced",
-        "Asks with a bad key.",
-        schema(&[]),
-        |_cx, _args| async move { Ok::<_, stonetread_core::ToolError>("ran") },
-    )
-    .gate(|_args, _cx| Gate::approval("ok?").remember("has space"));
+    let spaced = stonetread_core::Tool::builder("spaced")
+        .description("Asks with a bad key.")
+        .input_schema(schema(&[]))
+        .function(|_cx, _args| async move { Ok::<_, stonetread_core::ToolError>("ran") })
+        .gate(|_args, _cx| Gate::approval("ok?").remember("has space"));
     let (long, _) = counting("long");
     let model = ScriptedProvider::new()
         .then(Reply::call("spaced", json!({})).and_call("long", json!({})))
@@ -329,18 +337,16 @@ async fn a_gate_that_offers_an_invalid_key_refuses_the_call() {
 #[tokio::test]
 async fn a_tools_approval_and_its_gate_give_the_stricter() {
     let tool = || {
-        stonetread_core::Tool::function(
-            "mixed",
-            "Does a thing.",
-            schema(&["mode"]),
-            |_cx, _args| async move { Ok::<_, stonetread_core::ToolError>("ran") },
-        )
-        .approval()
-        .gate(|args, _cx| match args["mode"].as_str() {
-            Some("input") => Gate::input("어느 쪽?", json!({"type": "string"})),
-            Some("deny") => Gate::deny("안 된다"),
-            _ => Gate::Open,
-        })
+        stonetread_core::Tool::builder("mixed")
+            .description("Does a thing.")
+            .input_schema(schema(&["mode"]))
+            .function(|_cx, _args| async move { Ok::<_, stonetread_core::ToolError>("ran") })
+            .approval()
+            .gate(|args, _cx| match args["mode"].as_str() {
+                Some("input") => Gate::input("어느 쪽?", json!({"type": "string"})),
+                Some("deny") => Gate::deny("안 된다"),
+                _ => Gate::Open,
+            })
     };
     let model = ScriptedProvider::new()
         .then_call("mixed", json!({"mode": "open"}))

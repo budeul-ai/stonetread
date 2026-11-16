@@ -9,7 +9,10 @@
 //! well, and cycles never overlap. A run with a call in flight is *busy*: the cycle leaves it out,
 //! its throttle still ticks into its `pending`, its later writes wait in its own `writes`, and its
 //! next write starts as soon as the call comes back. So the only order the writer keeps is per
-//! run (the phase 3 brief's 2.5, rules 1 to 9).
+//! run (the phase 3 brief's 2.5, rules 1 to 9). What a run's throttle lets out is translated in
+//! order, except that consecutive content deltas of one message (or one tool call's arguments)
+//! are joined first, up to 64 KiB of text: the joined delta stays open until something else of
+//! the run comes out, a barrier comes out, or a cycle takes the run's batch (F6).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -32,6 +35,7 @@ use crate::body::{RunLost, RunSignals};
 use crate::clock::Freeze;
 use crate::lease::{Health, Lease};
 use crate::limits;
+use crate::merge::DeltaMerge;
 use crate::plans;
 use crate::settings::{MAX_CYCLES_A_TICK, MAX_UNWRITTEN, WRITE_JOBS, WRITE_RETRY_WAITS};
 use crate::throttle::{Out, OutputThrottle};
@@ -141,11 +145,25 @@ struct Slot {
     busy: bool,
     /// Events `emit` dropped on a full backlog (rule 6).
     dropped: u64,
+    /// The content delta let out last, joined with the next pieces of the same (F6).
+    merge: DeltaMerge,
 }
 
 impl Slot {
     fn unwritten(&self) -> usize {
-        self.throttle.backlog() + self.pending.len()
+        self.throttle.backlog() + self.pending.len() + usize::from(self.merge.is_open())
+    }
+
+    /// Translates one event of the run with the slot's author and queues its drafts.
+    fn translate(&mut self, translator: &dyn EventTranslator, key: &Key, event: &RunEvent) {
+        let scope = RunScope {
+            thread_id: &key.0.thread_id,
+            run_id: &key.0.run_id,
+            author: &self.author,
+        };
+        for draft in translator.run_event(&scope, event) {
+            self.pending.push_back(Pending::Draft(draft));
+        }
     }
 
     fn has_drafts(&self) -> bool {
@@ -375,6 +393,7 @@ impl RunWriter {
                         refused: false,
                         busy: false,
                         dropped: 0,
+                        merge: DeltaMerge::default(),
                     },
                 );
             }
@@ -474,23 +493,25 @@ impl RunWriter {
         for out in outs {
             match out {
                 Out::Event(event) => {
-                    let scope = RunScope {
-                        thread_id: &key.0.thread_id,
-                        run_id: &key.0.run_id,
-                        author: &slot.author,
-                    };
-                    for draft in self.jobs.translator.run_event(&scope, &event) {
-                        slot.pending.push_back(Pending::Draft(draft));
+                    for event in slot.merge.push(event).into_iter().flatten() {
+                        slot.translate(&*self.jobs.translator, key, &event);
                     }
                 }
-                Out::Barrier(token) => match slot.writes.remove(&token) {
-                    Some(Action::Author(author)) => slot.author = author,
-                    Some(action @ Action::Write(..)) => {
-                        slot.writes.insert(token, action);
-                        slot.pending.push_back(Pending::Barrier(token));
+                Out::Barrier(token) => {
+                    // A barrier ends a merge: what was joined is written before the write, and
+                    // under the author it was emitted under.
+                    if let Some(event) = slot.merge.take() {
+                        slot.translate(&*self.jobs.translator, key, &event);
                     }
-                    None => {}
-                },
+                    match slot.writes.remove(&token) {
+                        Some(Action::Author(author)) => slot.author = author,
+                        Some(action @ Action::Write(..)) => {
+                            slot.writes.insert(token, action);
+                            slot.pending.push_back(Pending::Barrier(token));
+                        }
+                        None => {}
+                    }
+                }
             }
         }
     }
@@ -616,7 +637,14 @@ impl RunWriter {
             let Some(slot) = self.slots.get_mut(&key) else {
                 continue;
             };
-            if slot.busy || slot.refused || !slot.has_drafts() {
+            if slot.busy || slot.refused {
+                continue;
+            }
+            // The batch is taken: a merge ends here.
+            if let Some(event) = slot.merge.take() {
+                slot.translate(&*self.jobs.translator, &key, &event);
+            }
+            if !slot.has_drafts() {
                 continue;
             }
             let events = slot.take_drafts_ahead();
@@ -867,6 +895,7 @@ impl RunWriter {
         tracing::error!(%error, run = %key.0.run_id, "a write for the run was refused; the run ends failed");
         slot.refused = true;
         slot.pending.clear();
+        slot.merge = DeltaMerge::default();
         slot.throttle = OutputThrottle::new(OutputSpeed::Unlimited);
         for action in slot.writes.drain().map(|(_, action)| action) {
             if let Action::Write(_, reply) = action {

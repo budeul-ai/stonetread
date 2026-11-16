@@ -493,6 +493,8 @@ async fn perform(
                         message,
                         call,
                         content,
+                        allowed_by: None,
+                        approved_by: None,
                     }],
                 )
                 .await

@@ -452,11 +452,12 @@ pub async fn limits_a_client_tool_the_model_could_not_be_offered_is_refused(h: &
     {
         let thread = format!("t-{i}");
         let mut request = new_run(&thread, "r-1", AGENT, Some(KIM));
-        request.request.client_tools = Some(vec![stonetread_core::ToolSpec::new(
-            name.clone(),
-            "a client tool",
-            json!({}),
-        )]);
+        request.request.client_tools = Some(vec![
+            stonetread_core::ToolSpec::builder(name.clone())
+                .description("a client tool")
+                .parameters(json!({}))
+                .build(),
+        ]);
         let refused = h.store.request_run(request, &quiet).await.unwrap_err();
         assert_eq!(refused.code(), ErrorCode::InvalidArgument, "{name}");
         assert!(
@@ -468,19 +469,21 @@ pub async fn limits_a_client_tool_the_model_could_not_be_offered_is_refused(h: &
         );
     }
     let mut request = new_run("t-9", "r-1", AGENT, Some(KIM));
-    request.request.client_tools = Some(vec![stonetread_core::ToolSpec::new(
-        "t".repeat(MAX_MODEL_TOOL_NAME_LEN),
-        "a client tool",
-        json!({}),
-    )]);
+    request.request.client_tools = Some(vec![
+        stonetread_core::ToolSpec::builder("t".repeat(MAX_MODEL_TOOL_NAME_LEN))
+            .description("a client tool")
+            .parameters(json!({}))
+            .build(),
+    ]);
     h.store.request_run(request, &quiet).await.unwrap();
     // The screen's client tools on an input become a queued run's (C1, C3): the same rule.
     let mut sent = super::build::input("t-8", KIM);
-    sent.client_tools = Some(vec![stonetread_core::ToolSpec::new(
-        "files.read",
-        "a client tool",
-        json!({}),
-    )]);
+    sent.client_tools = Some(vec![
+        stonetread_core::ToolSpec::builder("files.read")
+            .description("a client tool")
+            .parameters(json!({}))
+            .build(),
+    ]);
     let refused = h.store.record_input(sent, &quiet).await.unwrap_err();
     assert_eq!(refused.code(), ErrorCode::InvalidArgument);
     assert!(h.store.thread(&"t-8".into()).await.unwrap().is_none());
