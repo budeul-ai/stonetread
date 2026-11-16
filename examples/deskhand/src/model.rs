@@ -1,0 +1,278 @@
+//! Model providers of the app: a recorder around any provider (so a scenario can read the
+//! exact text a model was sent), and a deterministic "directive" model for `--scripted` runs.
+//!
+//! The directive model keeps no state: it reads what to do from the conversation itself, so
+//! two processes (and a process that took a run over) answer the same request the same way.
+//! A person's message holds a script:
+//!
+//! ```text
+//! #script ops
+//! call add_order_note {"order_id": "A-1001", "note": "x", "delay_secs": 20}
+//! text Done.
+//! ```
+//!
+//! Step `n` of the script is answered when the agent has given `n` answers since the message
+//! (each assistant message is one answer). Lines: `call NAME JSON`, `calls NAME JSON && NAME
+//! JSON`, `text TEXT`, `slowtext MS TEXT` (one word every MS ms), `say MS TEXT || NAME JSON`
+//! (slow text, then a call, in one response), `fail TEXT`, `repeat N call NAME JSON`.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::stream::{self, StreamExt};
+use stonetread::model::{
+    ChatMessage, FinishReason, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelSpec, ModelStream,
+};
+
+/// Wraps a provider and appends every request it is sent to a JSON-lines file.
+pub struct Recorder<P> {
+    inner: P,
+    path: PathBuf,
+    worker: String,
+    lock: Arc<Mutex<()>>,
+}
+
+impl<P: ModelProvider> Recorder<P> {
+    pub fn new(inner: P, path: PathBuf, worker: impl Into<String>) -> Self {
+        Self { inner, path, worker: worker.into(), lock: Arc::new(Mutex::new(())) }
+    }
+
+    fn record(&self, request: &ModelRequest) {
+        let messages: Vec<serde_json::Value> = request
+            .messages
+            .iter()
+            .map(|m| match m {
+                ChatMessage::System { content } => serde_json::json!({"role": "system", "content": content}),
+                ChatMessage::User { content } => serde_json::json!({"role": "user", "content": content}),
+                ChatMessage::Assistant { content, tool_calls } => serde_json::json!({
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": tool_calls.iter().map(|c| serde_json::json!({
+                        "id": c.id, "name": c.name, "arguments": c.arguments
+                    })).collect::<Vec<_>>(),
+                }),
+                ChatMessage::Tool { tool_call_id, content } => {
+                    serde_json::json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})
+                }
+            })
+            .collect();
+        let line = serde_json::json!({
+            "worker": self.worker,
+            "at": stonetread::chrono::Utc::now().to_rfc3339(),
+            "model": request.model,
+            "tools": request.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            "max_tokens": request.params.max_tokens,
+            "messages": messages,
+        });
+        let _guard = self.lock.lock();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+impl<P: ModelProvider> ModelProvider for Recorder<P> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ModelStream, ModelError>> + Send + '_>> {
+        self.record(&request);
+        self.inner.stream(request)
+    }
+
+    fn model_spec(&self, model: &str) -> Option<ModelSpec> {
+        self.inner.model_spec(model)
+    }
+}
+
+/// The deterministic model of `--scripted` mode. Named `qwen` so the same agents (model
+/// `qwen3.6-flash`) run on it unchanged.
+pub struct DirectiveModel {
+    name: String,
+    spec: ModelSpec,
+}
+
+impl DirectiveModel {
+    pub fn new(name: impl Into<String>, spec: ModelSpec) -> Self {
+        Self { name: name.into(), spec }
+    }
+}
+
+enum Step {
+    Calls(Vec<(String, String)>),
+    Text(String),
+    SlowText(u64, String),
+    /// Slow text, then tool calls in the same response (an answer that ends on a call).
+    SlowTextThenCalls(u64, String, Vec<(String, String)>),
+    Fail(String),
+}
+
+fn parse_steps(script: &str) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (head, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match head {
+            "call" => steps.push(Step::Calls(vec![split_call(rest)])),
+            "calls" => steps.push(Step::Calls(rest.split("&&").map(|c| split_call(c.trim())).collect())),
+            "text" => steps.push(Step::Text(rest.to_owned())),
+            "slowtext" => {
+                let (ms, text) = rest.split_once(' ').unwrap_or(("100", rest));
+                steps.push(Step::SlowText(ms.parse().unwrap_or(100), text.to_owned()));
+            }
+            "fail" => steps.push(Step::Fail(rest.to_owned())),
+            "say" => {
+                // say MS TEXT || NAME JSON
+                let (ms, rest) = rest.split_once(' ').unwrap_or(("100", rest));
+                let (text, call) = rest.split_once("||").unwrap_or((rest, ""));
+                let calls = if call.trim().is_empty() { vec![] } else { vec![split_call(call.trim())] };
+                steps.push(Step::SlowTextThenCalls(ms.parse().unwrap_or(100), text.trim().to_owned(), calls));
+            }
+            "repeat" => {
+                let (n, call) = rest.split_once(' ').unwrap_or(("1", rest));
+                let call = call.strip_prefix("call ").unwrap_or(call);
+                for _ in 0..n.parse::<usize>().unwrap_or(1) {
+                    steps.push(Step::Calls(vec![split_call(call)]));
+                }
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+fn split_call(s: &str) -> (String, String) {
+    let (name, args) = s.split_once(' ').unwrap_or((s, "{}"));
+    (name.to_owned(), args.trim().to_owned())
+}
+
+/// Which agent the request is for: the agent's instructions say "Your agent id is X.".
+fn agent_of(request: &ModelRequest) -> Option<String> {
+    let text = request.instructions();
+    let at = text.find("Your agent id is ")?;
+    let rest = &text[at + "Your agent id is ".len()..];
+    Some(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect())
+}
+
+fn plan(request: &ModelRequest) -> Step {
+    let messages = request.messages();
+    // A summary request (compaction) offers no tools: just write a summary.
+    if request.tools.is_empty() {
+        return Step::Text("Summary (scripted): earlier the customer and the help desk talked about orders.".into());
+    }
+    let me = agent_of(request);
+    // The latest message with a script for this agent (or for anyone).
+    let found = messages.iter().enumerate().rev().find_map(|(i, m)| {
+        let ChatMessage::User { content } = m else { return None };
+        // Hidden messages the framework passes on (run summaries of other threads) quote
+        // other scripts; they are not instructions for this run.
+        if content.starts_with("[Passed on by the framework") {
+            return None;
+        }
+        let at = content.find("#script")?;
+        let script = &content[at + "#script".len()..];
+        let (first, body) = script.split_once('\n').unwrap_or((script, ""));
+        let target = first.trim();
+        if !target.is_empty() && me.as_deref().is_some_and(|me| me != target) {
+            return None;
+        }
+        Some((i, body.to_owned()))
+    });
+    match found {
+        Some((i, body)) => {
+            let answered = messages[i + 1..].iter().filter(|m| matches!(m, ChatMessage::Assistant { .. })).count();
+            let mut steps = parse_steps(&body);
+            if answered < steps.len() {
+                steps.swap_remove(answered)
+            } else {
+                Step::Text(format!("(scripted) the script has {} steps and all are done.", steps.len()))
+            }
+        }
+        None => match messages.last() {
+            Some(ChatMessage::Tool { content, .. }) => {
+                let head: String = content.chars().take(200).collect();
+                Step::Text(format!("(scripted) The tool said: {head}"))
+            }
+            Some(m) => {
+                let head: String = m.text().chars().take(80).collect();
+                Step::Text(format!("(scripted) I read: {head}"))
+            }
+            None => Step::Text("(scripted) hello".into()),
+        },
+    }
+}
+
+impl ModelProvider for DirectiveModel {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ModelStream, ModelError>> + Send + '_>> {
+        let step = plan(&request);
+        Box::pin(async move {
+            let events: ModelStream = match step {
+                Step::Fail(text) => return Err(ModelError::Other(text)),
+                Step::Text(text) => {
+                    // A few pieces, so streaming is visible.
+                    let mut evs: Vec<Result<ModelEvent, ModelError>> = Vec::new();
+                    for piece in text.split_inclusive(' ') {
+                        evs.push(Ok(ModelEvent::Text(piece.to_owned())));
+                    }
+                    evs.push(Ok(ModelEvent::Finish(FinishReason::Stop)));
+                    Box::pin(stream::iter(evs))
+                }
+                Step::SlowText(ms, text) => {
+                    let pieces: Vec<String> = text.split_inclusive(' ').map(str::to_owned).collect();
+                    let s = stream::iter(pieces)
+                        .then(move |p| async move {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            Ok(ModelEvent::Text(p))
+                        })
+                        .chain(stream::iter([Ok(ModelEvent::Finish(FinishReason::Stop))]));
+                    Box::pin(s)
+                }
+                Step::SlowTextThenCalls(ms, text, calls) => {
+                    let pieces: Vec<String> = text.split_inclusive(' ').map(str::to_owned).collect();
+                    let mut tail: Vec<Result<ModelEvent, ModelError>> = Vec::new();
+                    for (i, (name, args)) in calls.iter().cloned().enumerate() {
+                        let index = u32::try_from(i).unwrap_or(0);
+                        tail.push(Ok(ModelEvent::ToolCallStart { index, id: format!("call_{i}"), name }));
+                        tail.push(Ok(ModelEvent::ToolCallArgs { index, delta: args }));
+                    }
+                    let finish = if calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls };
+                    tail.push(Ok(ModelEvent::Finish(finish)));
+                    let s = stream::iter(pieces)
+                        .then(move |p| async move {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            Ok(ModelEvent::Text(p))
+                        })
+                        .chain(stream::iter(tail));
+                    Box::pin(s)
+                }
+                Step::Calls(calls) => {
+                    let mut evs: Vec<Result<ModelEvent, ModelError>> = Vec::new();
+                    for (i, (name, args)) in calls.into_iter().enumerate() {
+                        let index = u32::try_from(i).unwrap_or(0);
+                        evs.push(Ok(ModelEvent::ToolCallStart { index, id: format!("call_{i}"), name }));
+                        evs.push(Ok(ModelEvent::ToolCallArgs { index, delta: args }));
+                    }
+                    evs.push(Ok(ModelEvent::Finish(FinishReason::ToolCalls)));
+                    Box::pin(stream::iter(evs))
+                }
+            };
+            Ok(events)
+        })
+    }
+
+    fn model_spec(&self, _model: &str) -> Option<ModelSpec> {
+        Some(self.spec.clone())
+    }
+}
