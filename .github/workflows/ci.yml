@@ -54,7 +54,8 @@ jobs:
       - run: scripts/schema-checks.sh
         env:
           MYSQL: docker exec -i stonetread-mysql mysql -uroot -pstonetread-root
-      - run: cargo t
+      # Every test runs even after a failure, so one run shows everything that fails here.
+      - run: cargo t --no-fail-fast
         env:
           STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
           STONETREAD_REQUIRE_MYSQL: "1"
