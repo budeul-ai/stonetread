@@ -1,6 +1,6 @@
 //! A provider for any service that speaks the `OpenAI` chat completions API with streaming.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -8,8 +8,8 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use stonetread_core::model::{
-    ChatMessage, FinishReason, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelStream,
-    Usage,
+    ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelProvider, ModelRequest,
+    ModelSpec, ModelStream, Thinking, Usage,
 };
 
 use crate::sse::DataLines;
@@ -37,6 +37,7 @@ pub struct OpenAiCompatible {
     http: reqwest::Client,
     max_retries: u32,
     thinking_field: Option<String>,
+    models: HashMap<String, ModelSpec>,
 }
 
 impl OpenAiCompatible {
@@ -59,6 +60,7 @@ impl OpenAiCompatible {
             http,
             max_retries: 2,
             thinking_field: None,
+            models: HashMap::new(),
         })
     }
 
@@ -77,9 +79,38 @@ impl OpenAiCompatible {
         self
     }
 
+    /// Describes a model this provider serves: its context window, its speed, its settings
+    /// (api.md "모델": `qwen_cloud()?.model("qwen3.7-plus", ModelSpec::new()..)`).
+    #[must_use]
+    pub fn model(mut self, name: impl Into<String>, spec: ModelSpec) -> Self {
+        self.models.insert(name.into(), spec);
+        self
+    }
+
     fn body(&self, request: &ModelRequest) -> Value {
+        // The model's own spec comes first and the request's settings override it (ModelSpec's
+        // doc); a model that always or never thinks is not told whether to.
+        let spec = self.models.get(&request.model);
+        let base = spec.map(|spec| &spec.params);
+        let params = ModelParams {
+            temperature: request
+                .params
+                .temperature
+                .or(base.and_then(|p| p.temperature)),
+            top_p: request.params.top_p.or(base.and_then(|p| p.top_p)),
+            max_tokens: request
+                .params
+                .max_tokens
+                .or(base.and_then(|p| p.max_tokens)),
+            thinking: match spec.map(|spec| spec.thinking) {
+                Some(Thinking::Always | Thinking::Never) => None,
+                _ => request.params.thinking.or(base.and_then(|p| p.thinking)),
+            },
+            extra: base.map_or_default(|p| p.extra.clone()),
+        };
         // Extra settings go in first, so a setting this crate names always wins.
-        let mut body: Map<String, Value> = request.params.extra.clone();
+        let mut body: Map<String, Value> = params.extra;
+        body.extend(request.params.extra.clone());
         body.insert("model".into(), json!(request.model));
         body.insert(
             "messages".into(),
@@ -104,16 +135,16 @@ impl OpenAiCompatible {
                 .collect();
             body.insert("tools".into(), Value::Array(tools));
         }
-        if let Some(temperature) = request.params.temperature {
+        if let Some(temperature) = params.temperature {
             body.insert("temperature".into(), json!(temperature));
         }
-        if let Some(top_p) = request.params.top_p {
+        if let Some(top_p) = params.top_p {
             body.insert("top_p".into(), json!(top_p));
         }
-        if let Some(max_tokens) = request.params.max_tokens {
+        if let Some(max_tokens) = params.max_tokens {
             body.insert("max_tokens".into(), json!(max_tokens));
         }
-        if let (Some(field), Some(thinking)) = (&self.thinking_field, request.params.thinking) {
+        if let (Some(field), Some(thinking)) = (&self.thinking_field, params.thinking) {
             body.insert(field.clone(), json!(thinking));
         }
         Value::Object(body)
@@ -185,6 +216,10 @@ impl ModelProvider for OpenAiCompatible {
             let response = self.send(&self.body(&request)).await?;
             Ok(read_response(response))
         })
+    }
+
+    fn model_spec(&self, model: &str) -> Option<ModelSpec> {
+        self.models.get(model).cloned()
     }
 }
 
@@ -681,5 +716,71 @@ mod tests {
     fn debug_output_leaves_the_key_out() {
         let provider = OpenAiCompatible::new("qwen", "https://example.test", "sk-secret").unwrap();
         assert!(!format!("{provider:?}").contains("sk-secret"));
+    }
+
+    #[test]
+    fn a_request_starts_from_the_model_s_spec() {
+        let mut extra = Map::new();
+        extra.insert("seed".into(), json!(7));
+        let provider = OpenAiCompatible::new("qwen", "https://example.test", "key")
+            .unwrap()
+            .thinking_field("enable_thinking")
+            .model(
+                "qwen3.7-plus",
+                ModelSpec::new().params(ModelParams {
+                    temperature: Some(0.25),
+                    max_tokens: Some(512),
+                    thinking: Some(true),
+                    extra,
+                    ..ModelParams::default()
+                }),
+            )
+            .model("qwen3-thinker", ModelSpec::new().thinking(Thinking::Always));
+        let request = |model: &str, params: ModelParams| ModelRequest {
+            model: model.into(),
+            messages: vec![ChatMessage::user("안녕")],
+            tools: Vec::new(),
+            params,
+        };
+
+        let body = provider.body(&request("qwen3.7-plus", ModelParams::default()));
+        assert_eq!(body["temperature"], json!(0.25));
+        assert_eq!(body["max_tokens"], json!(512));
+        assert_eq!(body["enable_thinking"], json!(true));
+        assert_eq!(body["seed"], json!(7));
+
+        let body = provider.body(&request(
+            "qwen3.7-plus",
+            ModelParams {
+                temperature: Some(0.5),
+                thinking: Some(false),
+                ..ModelParams::default()
+            },
+        ));
+        assert_eq!(body["temperature"], json!(0.5));
+        assert_eq!(body["max_tokens"], json!(512));
+        assert_eq!(body["enable_thinking"], json!(false));
+
+        let body = provider.body(&request(
+            "qwen3-thinker",
+            ModelParams {
+                thinking: Some(false),
+                ..ModelParams::default()
+            },
+        ));
+        assert!(body.get("enable_thinking").is_none());
+
+        let body = provider.body(&request("unknown-model", ModelParams::default()));
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn a_model_described_with_model_comes_back_from_model_spec() {
+        let spec = ModelSpec::new().context_window(131_072);
+        let provider = OpenAiCompatible::new("qwen", "https://example.test", "sk-secret")
+            .unwrap()
+            .model("qwen3.7-plus", spec.clone());
+        assert_eq!(provider.model_spec("qwen3.7-plus"), Some(spec));
+        assert_eq!(provider.model_spec("qwen3.6-flash"), None);
     }
 }

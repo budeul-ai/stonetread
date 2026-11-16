@@ -45,7 +45,7 @@ mod tests {
     #[test]
     fn joins_a_line_split_across_reads() {
         let mut lines = DataLines::default();
-        assert!(lines.push(b"data: {\"a\":").is_empty());
+        assert_eq!(lines.push(b"data: {\"a\":"), Vec::<String>::new());
         assert_eq!(lines.push(b"1}\n\ndata: [DONE]\n"), ["{\"a\":1}", "[DONE]"]);
     }
 
@@ -53,7 +53,7 @@ mod tests {
     fn joins_a_character_split_across_reads() {
         let text = "data: 서울\n".as_bytes();
         let mut lines = DataLines::default();
-        assert!(lines.push(&text[..8]).is_empty());
+        assert_eq!(lines.push(&text[..8]), Vec::<String>::new());
         assert_eq!(lines.push(&text[8..]), ["서울"]);
     }
 
@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn gives_back_a_last_line_without_a_newline() {
         let mut lines = DataLines::default();
-        assert!(lines.push(b"data: tail").is_empty());
+        assert_eq!(lines.push(b"data: tail"), Vec::<String>::new());
         assert_eq!(lines.finish().as_deref(), Some("tail"));
         assert_eq!(lines.finish(), None);
     }

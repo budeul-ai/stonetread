@@ -27,6 +27,7 @@
 //! ```
 
 mod openai;
+pub mod scripted;
 mod sse;
 
 pub use openai::{OpenAiCompatible, qwen_cloud};
