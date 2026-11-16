@@ -85,11 +85,6 @@ impl Store for Counted {
         self.inner.expire_question(thread_id, question_id, client_tool_timeout, plan)
     }
 
-    fn queue_continuations(&self, limit: u32) -> StoreFuture<'_, Vec<RunRecord>> {
-        self.count();
-        self.inner.queue_continuations(limit)
-    }
-
     fn start_run<'a>(&'a self, run: &'a RunRef, start: RunStartWrite,) -> StoreFuture<'a, StartOutcome> {
         self.count();
         self.inner.start_run(run, start)

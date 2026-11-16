@@ -62,8 +62,9 @@ impl TestControl {
         self.tailer.close().await;
     }
 
-    /// The process freezes: no store call of the writer, the lease or the sweep starts until
-    /// [`resume`](Self::resume).
+    /// The process freezes: no store call of the writer, the lease, the sweep or the start of a
+    /// run begins until [`resume`](Self::resume). A `Runtime::run` made while frozen waits too,
+    /// since it starts the run here.
     pub fn suspend(&self) {
         self.engine.suspend();
     }

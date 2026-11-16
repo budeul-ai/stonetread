@@ -14,9 +14,9 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{
-    ScriptedProvider, ScriptedToolset, observers_delivered, run_start, tool_context,
+    Pause, Reply, ScriptedProvider, ScriptedToolset, observers_delivered, run_start, tool_context,
 };
-use stonetread::{Toolset, ToolsetTool};
+use stonetread::{ClockOffset, Store, Toolset, ToolsetTool};
 use support::{builder, within};
 use tokio::sync::Notify;
 
@@ -318,5 +318,116 @@ async fn tick_tail_delivers_the_live_frames_under_manual_ticks() -> stonetread::
     let frame = within("the live frame", frames.next()).await.unwrap()?;
     assert!(frame.seq.is_some_and(|seq| seq > before), "{frame:?}");
     runtime.shutdown().await;
+    Ok(())
+}
+
+/// `ScriptedToolset::idempotent`: the tools named are listed as idempotent (they may be run again
+/// once on their own when their result is unknown); the others are not.
+#[tokio::test]
+async fn scripted_toolset_marks_the_idempotent_tools() {
+    let toolset = ScriptedToolset::new("notion")
+        .tool("search", "Searches.")
+        .tool("create_page", "Creates a page.")
+        .idempotent(["search"]);
+    let listing = toolset
+        .list_tools(&run_start("assistant", &ThreadId::generate()))
+        .await
+        .unwrap();
+    let marks: Vec<(&str, bool)> = listing
+        .tools
+        .iter()
+        .map(|tool| (tool.name(), tool.is_idempotent()))
+        .collect();
+    assert_eq!(marks, [("search", true), ("create_page", false)]);
+}
+
+/// `TestControl::tick_lease` under manual ticks: a held run's lease is renewed only by the
+/// tick, from the clock's now then.
+#[tokio::test]
+async fn tick_lease_renews_the_lease_of_a_held_run() -> stonetread::Result<()> {
+    let clock = ClockOffset::new();
+    let store = MemoryStore::with_clock(clock.clone());
+    let held = Pause::new();
+    let provider =
+        ScriptedProvider::new().then(Reply::text("오래 걸린다").pause_after(0, held.clone()));
+    let runtime = builder(&store, &provider)
+        .agent(support::scripted_agent("assistant", vec![]))
+        .clock(clock.clone())
+        .manual_ticks()
+        .build()
+        .await?;
+    let run = runtime
+        .run(
+            RunRequest::new(&ThreadId::generate(), "assistant")
+                .message(Message::user("해 줘").author("user:1")),
+        )
+        .await?;
+    within("the model", held.entered()).await;
+    let lease = || async {
+        store
+            .run(&run.run_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .lease_until
+    };
+    let before = lease().await.expect("a held run has a lease");
+
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(lease().await, Some(before), "no renewal without the tick");
+    runtime.test_control().tick_lease().await;
+    let after = lease().await.unwrap();
+    assert!(
+        after >= before + chrono::Duration::seconds(5),
+        "renewed from the later now: {before} -> {after}"
+    );
+
+    held.release();
+    within("the run", run.wait()).await?;
+    runtime.shutdown().await;
+    provider.assert_done();
+    Ok(())
+}
+
+/// `TestControl::suspend` and `resume`: a frozen process makes no store call, so its run does
+/// not finish (the model's answer is not stored); once the process goes on, it does.
+#[tokio::test]
+async fn a_suspended_runtime_writes_nothing_until_it_is_resumed() -> stonetread::Result<()> {
+    let held = Pause::new();
+    let provider = ScriptedProvider::new().then(Reply::text("끝났다").pause_after(0, held.clone()));
+    let runtime = builder(&MemoryStore::new(), &provider)
+        .agent(support::scripted_agent("assistant", vec![]))
+        .manual_ticks()
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    let run = runtime
+        .run(RunRequest::new(&thread, "assistant").message(Message::user("해 줘").author("user:1")))
+        .await?;
+    within("the model", held.entered()).await;
+
+    let control = runtime.test_control();
+    control.suspend();
+    held.release();
+    let waiting = tokio::spawn(async move { run.wait().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the run finished while the process was frozen"
+    );
+    let texts = |messages: Vec<StoredMessage>| -> Vec<String> {
+        messages.iter().map(|m| m.text().to_owned()).collect()
+    };
+    assert_eq!(texts(runtime.stored_messages(&thread).await?), ["해 줘"]);
+
+    control.resume();
+    let result = within("the run after resume", waiting).await.unwrap()?;
+    assert_eq!(result.text(), "끝났다");
+    assert_eq!(
+        texts(runtime.stored_messages(&thread).await?),
+        ["해 줘", "끝났다"]
+    );
+    runtime.shutdown().await;
+    provider.assert_done();
     Ok(())
 }

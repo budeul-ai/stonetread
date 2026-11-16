@@ -3,11 +3,11 @@
 //! | block | lines | placed |
 //! | --- | --- | --- |
 //! | O1 | 31–64 | `operations_block_1(db)`, not run (MySQL, Qwen); the tests run lines 38–64 on a store they give, with line 49 replaced |
-//! | O1b | 142–155 | `operations_block_store_choice()`, the store chosen at run time (memory without `DATABASE_URL`) |
-//! | O2 | 183–190 | `tests/example_server.rs`, the server's shutdown |
-//! | O3 | 302–309 | `tests/app/operations.rs` |
-//! | O4 | 346–351 | `operations_block_4(start, thread)`, each expression as `let _ = ..;` (a fragment) |
-//! | O5 | 408–415 | `operations_block_5(start)`, `let _ = ..;` (a fragment) |
+//! | O1b | 148–161 | `operations_block_store_choice()`, the store chosen at run time (memory without `DATABASE_URL`) |
+//! | O2 | 189–196 | `tests/example_server.rs`, the server's shutdown |
+//! | O3 | 308–315 | `tests/app/operations.rs` |
+//! | O4 | 352–357 | `operations_block_4(start, thread)`, each expression as `let _ = ..;` (a fragment) |
+//! | O5 | 414–421 | `operations_block_5(start)`, `let _ = ..;` (a fragment) |
 //!
 //! Lint allowances for the page's code: `dead_code` (O1 is not run).
 //!
@@ -74,7 +74,7 @@ async fn operations_block_1(db: Db) -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---- O1b, lines 142–155: the store chosen at run time ----
+// ---- O1b, lines 148–161: the store chosen at run time ----
 
 #[rustfmt::skip]
 #[allow(unused_variables)]
@@ -103,7 +103,7 @@ async fn the_store_is_chosen_at_run_time() {
     }
 }
 
-// ---- O4, lines 346–351 ----
+// ---- O4, lines 352–357 ----
 
 #[rustfmt::skip]
 #[allow(clippy::needless_pass_by_value)] // the page writes `&thread` of a `ThreadId`
@@ -116,7 +116,7 @@ fn operations_block_4(start: &RunStart, thread: ThreadId) {
     let _ = RunRequest::new(&thread, "instance:nodeul").output_speed(OutputSpeed::Unlimited); // changed: `let _ =` and `;` (a fragment, 7.L5)
 }
 
-// ---- O5, lines 408–415 ----
+// ---- O5, lines 414–421 ----
 
 #[rustfmt::skip]
 fn operations_block_5(start: &RunStart) {
