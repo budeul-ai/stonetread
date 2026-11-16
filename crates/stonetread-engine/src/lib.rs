@@ -5,8 +5,8 @@
 //! any more, writes everything a run produces through one writer per process with the store's
 //! write check, lets text out at the run's speed, finishes runs with their terminal event,
 //! tells the observers, takes over runs whose owner died, and sweeps for what is owed
-//! (runtime.md "run lifecycle"). What a run does once it is owned here is a [`RunBody`]: the
-//! agent loop, or a test's stand-in.
+//! (runtime.md "run lifecycle"). What a run does once it is owned here is the agent loop (the
+//! `testing` feature lets the lifecycle's tests put a scripted body in its place).
 //!
 //! The engine writes; the output part and the facade read through [`Engine::store`].
 
@@ -39,6 +39,9 @@ mod tool_host;
 mod tools;
 mod writer;
 
+// The body seam: what the lifecycle tests drive a scripted body through. The agent loop is the
+// only body an application gets.
+#[cfg(feature = "testing")]
 pub use body::{
     OutputSoFar, OwnedRun, Ownership, RunBody, RunEnd, RunLost, RunSignals, StoreReads,
 };
@@ -48,4 +51,5 @@ pub use input::{Incoming, Received};
 pub use settings::EngineSettings;
 #[cfg(feature = "testing")]
 pub use testing::TestControl;
+#[cfg(feature = "testing")]
 pub use writer::RunPort;

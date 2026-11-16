@@ -1431,12 +1431,14 @@ impl RunPort {
         Self { key, commands }
     }
 
+    #[cfg(feature = "testing")]
     /// The run.
     #[must_use]
     pub fn run_ref(&self) -> &RunRef {
         &self.key.0
     }
 
+    #[cfg(feature = "testing")]
     /// The attempt this port writes for.
     #[must_use]
     pub fn attempt(&self) -> u32 {

@@ -497,7 +497,15 @@ async fn b12_a_lost_reply_on_finish_is_already_applied(backend: Backend) {
     assert_eq!(finished.len(), 1);
     next_hold.release();
     h.a().engine.observers_delivered().await.unwrap();
-    assert_eq!(h.observer.count(), 1);
+    // Told of `a` once, its finish's lost reply notwithstanding; `b` may have finished and been
+    // told of too by now.
+    let told_of_a = h
+        .observer
+        .calls()
+        .iter()
+        .filter(|call| call.run_id == r.run_id)
+        .count();
+    assert_eq!(told_of_a, 1);
 }
 
 /// The run ended failed with `INTERNAL`, and its `RUN_FAILED` says so; it was never taken over.

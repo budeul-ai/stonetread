@@ -293,12 +293,12 @@ fn update(call: &ToolCallId, expect: ToolCallStatus, status: ToolCallStatus) -> 
     }
 }
 
-/// A tool message for a call's result, with a key of its own (review M-6).
 /// The result a stopped run's finish gives a call it leaves `unknown` (review L3, 7A.92).
 pub(crate) fn unknown_result(live: &Live, call: &ToolCallId) -> (Message, RunEvent) {
     result_message(live, call, RESULT_UNKNOWN.to_owned())
 }
 
+/// A tool message for a call's result, with a key of its own (review M-6).
 fn result_message(live: &Live, call: &ToolCallId, content: String) -> (Message, RunEvent) {
     let message = Message::tool(call.clone(), content.clone())
         .id(MessageId::generate())

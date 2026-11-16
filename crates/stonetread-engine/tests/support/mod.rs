@@ -442,30 +442,59 @@ where
     }
 }
 
-/// What the engine logs, while the guard lives, as text. In a current-thread test the engine's
-/// tasks run on the test's thread and log to it.
-pub fn capture() -> (
-    Arc<std::sync::Mutex<Vec<u8>>>,
-    tracing::subscriber::DefaultGuard,
-) {
-    #[derive(Clone)]
-    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
+/// What the engine logs on this thread, while the guard lives, as text. In a current-thread
+/// test the engine's tasks run on the test's thread and log to it.
+///
+/// One subscriber for the whole process writes each line to the sink of the thread that logs
+/// it, if that thread has one. A subscriber of one thread's own (`set_default`) misses lines
+/// whenever another test of the same process (plain `cargo test`) has met the same log
+/// statement first, since tracing caches whether a statement is wanted.
+pub fn capture() -> (Arc<std::sync::Mutex<Vec<u8>>>, Captured) {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| ThreadSink)
+            .with_ansi(false)
+            .finish();
+        // A subscriber another part of the process set first keeps working; this one is not
+        // installed then, and the capture sees nothing.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Sink(log.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || sink.clone())
-        .with_ansi(false)
-        .finish();
-    (log, tracing::subscriber::set_default(subscriber))
+    SINK.with(|sink| *sink.borrow_mut() = Some(log.clone()));
+    (log, Captured)
+}
+
+thread_local! {
+    /// Where this thread's log lines go while a capture lives.
+    static SINK: std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<u8>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Writes a log line to the sink of the thread that logs it; without one, nowhere.
+struct ThreadSink;
+
+impl std::io::Write for ThreadSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        SINK.with(|sink| {
+            if let Some(log) = &*sink.borrow() {
+                log.lock().unwrap().extend_from_slice(bytes);
+            }
+        });
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Ends this thread's capture when dropped.
+pub struct Captured;
+
+impl Drop for Captured {
+    fn drop(&mut self) {
+        SINK.with(|sink| *sink.borrow_mut() = None);
+    }
 }
 
 /// The captured log as text.

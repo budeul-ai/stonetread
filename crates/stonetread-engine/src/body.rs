@@ -5,15 +5,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "testing")]
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
-    AgentKey, CompactionRecord, Error, Grant, GrantLookup, GrantQuery, JsonObject, MessageId,
-    MessageQuery, ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish, RunQuery, RunRecord,
-    RunRef, RunSummary, RunSummaryQuery, Store, StoreFuture, StoredConversation, StoredEvent,
-    StoredMessage, ThreadId, ThreadRecord, ToolCallId, ToolCallQuery, ToolCallRecord,
+    AgentKey, CompactionRecord, Error, Grant, GrantLookup, JsonObject, MessageId, MessageQuery,
+    ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish, RunQuery, RunRecord, RunRef,
+    RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage, ThreadId, ThreadRecord,
+    ToolCallId, ToolCallQuery, ToolCallRecord,
 };
+// What only the lifecycle tests' scripted body reads.
+#[cfg(feature = "testing")]
+use stonetread_core::{GrantQuery, StoredConversation, StoredEvent};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -72,6 +76,7 @@ impl StoreReads {
         Self { store }
     }
 
+    #[cfg(feature = "testing")]
     /// The store's clock.
     pub fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
         self.store.now()
@@ -113,6 +118,7 @@ impl StoreReads {
         self.store.questions(query)
     }
 
+    #[cfg(feature = "testing")]
     /// Events with `after_seq < seq <= through_seq` (or to the end), in order, at most `limit`.
     pub fn events<'a>(
         &'a self,
@@ -151,11 +157,13 @@ impl StoreReads {
         self.store.find_grant(lookup)
     }
 
+    #[cfg(feature = "testing")]
     /// Remembered approvals that match the query.
     pub fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
         self.store.grants(query)
     }
 
+    #[cfg(feature = "testing")]
     /// A thread's row, visible messages and open questions, read at one moment.
     pub fn conversation<'a>(
         &'a self,
@@ -314,6 +322,7 @@ impl RunSignals {
         self.release.is_cancelled()
     }
 
+    #[cfg(feature = "testing")]
     /// Resolves when the engine starts to shut down.
     pub async fn released(&self) {
         self.release.cancelled().await;

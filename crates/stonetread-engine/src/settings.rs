@@ -74,9 +74,6 @@ pub(crate) const WAIT_POLL_MAX: Duration = Duration::from_secs(1);
 /// trial's output hub).
 pub(crate) const MAX_CYCLES_A_TICK: u32 = 4;
 
-/// The longest worker name and observer name (storage.md "이름의 규칙").
-const MAX_WORKER_NAME: usize = 128;
-
 /// How the engine of one process runs (api.md "`Runtime`"). Each field has the default api.md
 /// gives; `sweep_interval` is the engine's own (runtime.md "주기적으로 찾는다").
 #[derive(Debug, Clone)]
@@ -138,7 +135,6 @@ impl EngineSettings {
     /// E11, 7A.99).
     /// `INVALID_ARGUMENT` otherwise.
     pub fn validate(&self) -> Result<()> {
-        check_name("worker_name", &self.worker_name, MAX_WORKER_NAME)?;
         stonetread_core::limits::check_lease_owner(&self.worker_name)?;
         let mut durations = vec![
             ("lease_duration", self.lease_duration, MAX_SHORT_DURATION),
@@ -208,25 +204,6 @@ impl EngineSettings {
     /// (runtime.md "남의 run은 조심해서 인계받는다").
     pub(crate) fn healthy_for(&self) -> Duration {
         self.lease_duration
-    }
-}
-
-/// An observer's name: core's rule, 1 to 64 graphic ASCII characters (runtime.md "끝난 run
-/// 알리기"; 2.13).
-pub(crate) fn check_observer_name(name: &str) -> Result<()> {
-    stonetread_core::limits::check_observer_name(name)
-}
-
-/// A name kept in an ASCII key column, where a padded comparison would make "feed" and
-/// "feed " the same: 1 to `max` graphic ASCII characters, no spaces.
-fn check_name(what: &str, value: &str, max: usize) -> Result<()> {
-    let fits = !value.is_empty() && value.len() <= max;
-    if fits && value.bytes().all(|byte| byte.is_ascii_graphic()) {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument(format!(
-            "{what} must be 1 to {max} printable ASCII characters without spaces, not `{value}`"
-        )))
     }
 }
 

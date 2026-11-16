@@ -44,6 +44,21 @@ pub(crate) struct OutsideInput {
     pub(crate) client_tools: Option<Vec<ToolSpec>>,
 }
 
+impl OutsideInput {
+    /// Nothing yet, from nobody: no answers, results, messages or client tools.
+    pub(crate) fn new(thread_id: &ThreadId, closed: ClosedQuestions) -> Self {
+        Self {
+            thread_id: thread_id.clone(),
+            by: None,
+            answers: Vec::new(),
+            tool_results: Vec::new(),
+            messages: Vec::new(),
+            closed,
+            client_tools: None,
+        }
+    }
+}
+
 /// One answer to check for who may give it and what it may remember.
 struct Check<'q> {
     question: &'q QuestionRecord,

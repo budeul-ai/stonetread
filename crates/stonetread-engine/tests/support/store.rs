@@ -85,7 +85,6 @@ impl TestStore {
         }
     }
 
-    /// How every `release_run` let go, in order.
     /// Of every `post_question`: whether it carried a call's result, and its card's id.
     pub fn posts(&self) -> Vec<(bool, stonetread_core::MessageId)> {
         self.posts.lock().unwrap().clone()
@@ -95,6 +94,7 @@ impl TestStore {
         self.observer_errors.lock().unwrap().clone()
     }
 
+    /// How every `release_run` let go, in order.
     pub fn releases(&self) -> Vec<Release> {
         self.releases.lock().unwrap().clone()
     }

@@ -23,9 +23,7 @@ use crate::observers::ObserverDispatcher;
 use crate::questions::{OutsideInput, Questions};
 use crate::queue::{self, RunQueue};
 use crate::run_loop::{LoopParts, RunLoop};
-use crate::settings::{
-    EngineSettings, PURGE_ROWS, SHUTDOWN_MARGIN, SHUTDOWN_TOOL_WAIT, check_observer_name,
-};
+use crate::settings::{EngineSettings, PURGE_ROWS, SHUTDOWN_MARGIN, SHUTDOWN_TOOL_WAIT};
 use crate::writer::{Command, Jobs, RunWriter};
 
 /// The engine of one process: it starts, owns, writes and finishes runs. Cheap to clone;
@@ -183,7 +181,9 @@ impl EngineBuilder {
         self
     }
 
-    /// What a run does once this process owns it. Required.
+    /// What a run does once this process owns it, in place of the agent loop (the lifecycle
+    /// tests' scripted body).
+    #[cfg(feature = "testing")]
     pub fn body(mut self, body: Arc<dyn RunBody>) -> Self {
         self.body = Some(body);
         self
@@ -307,7 +307,6 @@ impl EngineBuilder {
 
     /// Checks everything and starts the background tasks. `INVALID_ARGUMENT` names what is
     /// wrong.
-    // Async in the brief's signature: phase 4's assembly of the agent loop awaits here.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn start(self) -> Result<Engine> {
         let Self {
@@ -413,7 +412,7 @@ impl EngineBuilder {
 fn check_observers<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
     let mut seen: Vec<&str> = Vec::new();
     for name in names {
-        check_observer_name(name)?;
+        stonetread_core::limits::check_observer_name(name)?;
         if seen.contains(&name) {
             return Err(Error::invalid_argument(format!(
                 "two observers are named `{name}`"
@@ -542,13 +541,12 @@ impl Engine {
             .inner
             .questions
             .record(OutsideInput {
-                thread_id: thread_id.clone(),
                 by: Some(by.clone()),
                 answers,
                 tool_results,
                 messages,
-                closed: ClosedQuestions::Skip,
                 client_tools: Some(client_tools.clone()),
+                ..OutsideInput::new(thread_id, ClosedQuestions::Skip)
             })
             .await?;
         let continued = queue::start_continued(&self.inner, outcome.continued).await;
@@ -584,13 +582,8 @@ impl Engine {
             .inner
             .questions
             .record(OutsideInput {
-                thread_id: thread_id.clone(),
-                by: None,
-                answers: Vec::new(),
-                tool_results: Vec::new(),
                 messages,
-                closed: ClosedQuestions::Skip,
-                client_tools: None,
+                ..OutsideInput::new(thread_id, ClosedQuestions::Skip)
             })
             .await?;
         queue::start_continued(&self.inner, outcome.continued).await;
@@ -626,13 +619,9 @@ impl Engine {
             .inner
             .questions
             .record(OutsideInput {
-                thread_id: thread_id.clone(),
                 by: Some(by.clone()),
                 answers,
-                tool_results: Vec::new(),
-                messages: Vec::new(),
-                closed: ClosedQuestions::Fail,
-                client_tools: None,
+                ..OutsideInput::new(thread_id, ClosedQuestions::Fail)
             })
             .await?;
         let handles = queue::start_continued(&self.inner, outcome.continued).await;
@@ -656,13 +645,8 @@ impl Engine {
             .inner
             .questions
             .record(OutsideInput {
-                thread_id: thread_id.clone(),
-                by: None,
-                answers: Vec::new(),
                 tool_results: results,
-                messages: Vec::new(),
-                closed: ClosedQuestions::Skip,
-                client_tools: None,
+                ..OutsideInput::new(thread_id, ClosedQuestions::Skip)
             })
             .await?;
         Ok(queue::start_continued(&self.inner, outcome.continued).await)

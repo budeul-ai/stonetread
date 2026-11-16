@@ -45,7 +45,6 @@ pub(crate) const RESULT_UNKNOWN_NOT_RUN_AGAIN: &str = "The result of this call i
 /// The result is unknown, and nobody answered whether to run it again.
 pub(crate) const RESULT_UNKNOWN_NOBODY_ANSWERED: &str = "The result of this call is unknown: it was started, but no result came back. Nobody answered whether to run it again, so it was not run again.";
 
-/// The result is unknown after the one retry.
 /// An approved call that never ran because the run that was to carry it out failed before it
 /// started (dogfooding D10, the phase 3 brief's 7A.97); `code` is that run's error code.
 pub(crate) fn approved_not_run(code: stonetread_core::ErrorCode) -> String {
@@ -71,6 +70,7 @@ pub(crate) fn unknown_not_again(sent: bool, why: &str) -> String {
 }
 
 pub(crate) const RESULT_UNKNOWN_GRANT_GONE: &str = "The result of this call is unknown: it was started once, but no result came back. It was not started again because the remembered approval that allowed it no longer holds.";
+/// The result is unknown after the one retry.
 pub(crate) const RESULT_UNKNOWN_AFTER_RETRY: &str = "The result of this call is unknown: it was started twice and no result came back either time. It may or may not have taken effect.";
 
 /// The line at the end of the instructions (runtime.md "묻는 것은 시스템이다").
