@@ -203,7 +203,7 @@ API 문서, 설계 문서, 예제 8개, 그리고 AG-UI 1.0.2의 타입 정의�
 | `ScriptedProvider`의 `queue`, `queue_for` | engine을 만든 뒤에 대본에 응답을 더하는 것. 기본 대본과 모델 하나의 대본 |
 | `ScriptedProvider`의 `remaining`, `overdrawn` | 아직 쓰지 않은 응답의 수와, 대본이 비어 있어 실패한 요청의 수. 시험은 둘 다 0으로 끝난다 |
 | `ClientToolResult::message_id` | 클라이언트 도구의 결과를 저장할 tool 메시지의 id. AG-UI 요청에서 온 결과는 그 메시지의 id를 쓴다 |
-| `stonetread_core::limits`, `check_*` | 저장소의 컬럼이 받는 값의 한계와 그것을 보는 함수들(`check_id`, `check_account`, `check_json` 같은 것) |
+| `stonetread_core::limits`, `check_*` | 저장소의 컬럼이 받는 값의 한계와 그것을 보는 함수들(`check_account`, `check_json` 같은 것). id는 id 타입의 `validate()`가 본다 |
 | `MysqlStore::migrate`, `MysqlStore::pool_options`, `MysqlStore::from_pool` | 스키마를 올리는 것, 저장소의 세션 설정이 든 pool 설정, 앱이 만든 pool로 저장소를 만드는 것 |
 | `failed_attempts`, `lease_handed_over` | `st_runs`의 컬럼. 맡은 쪽이 실패한 뒤에 인계받은 횟수와, 맡은 쪽이 일부러 넘겼다는 표시 |
 | `Release` (`HandOver`, `AfterFailure`) | 담당을 내려놓는 까닭. 넘기는 것은 다음 인계를 실패로 세지 않고, 실패한 뒤에 내려놓는 것은 센다 |

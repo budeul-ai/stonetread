@@ -154,8 +154,8 @@ ASCII 1~64바이트, `worker_name`은 128자까지다. `lease_duration`, `flush_
 만드는 앱은 연결 설정에 같은 것을 둔다: 문장의 로그는 끄고, 느린 문장은 많아야 `debug`로(sqlx의 `log_statements`와
 `log_slow_statements`).
 
-**저장소는 실행할 때 고를 수 있다.** `.store(..)`는 어느 `Store`든 받고, `Arc<dyn Store>`도 받는다(core가
-`Arc<S>`에도 `Store`를 구현한다). 그래서 앱은 `DATABASE_URL`이 있으면 MySQL을, 없으면 메모리를 쓸 수 있다.
+**저장소는 실행할 때 고를 수 있다.** `.store(..)`는 `IntoStore`인 것을 받는다: 저장소 그 자체, 그것의 `Arc`, 그리고
+`Arc<dyn Store>`다. 저장소의 `Arc`가 그 자체로 `Store`인 것은 아니다. 그래서 앱은 `DATABASE_URL`이 있으면 MySQL을, 없으면 메모리를 쓸 수 있다.
 
 ```rust
 use std::sync::Arc;
@@ -469,8 +469,9 @@ let agent = Agent::builder("assistant")        // AgentKey. 앱이 정한다
   이름이 모델이 받는 도구 이름이 아니거나(1~64자의 `A-Z`, `a-z`, `0-9`, `_`, `-`이고 첫 글자는 영문자나 `_`다), 서버 도구의 입력 schema가 object schema
   (`"type": "object"`)가 아니거나, toolset의 이름이 규칙에 맞지 않거나(글자, 숫자, `_`, `-`로 쓰고 첫 글자는 영문자나 `_`이며, `__`를 담지 않고, `_`로 끝나지 않고, 61자까지다), `Skill::lazy`를
   미리 싣거나, 스킬이나 압축 정책이 규칙에 맞지 않으면 `INVALID_ARGUMENT`다.
-- **`.tool(..)`과 `.tools([..])`** 는 `Tool`도, `#[tool]`이 만든 것도 받는다. `.toolset(..)`과 `.context_source(..)`는
-  `Arc<dyn Toolset>`, `Arc<dyn ContextSource>`(그리고 `Box`)도 받는다.
+- **`.tool(..)`과 `.tools([..])`** 는 `Tool`도, `#[tool]`이 만든 것도 받는다. `.toolset(..)`은 toolset을 값으로나
+  `Arc<dyn Toolset>`으로 받는다(agent는 toolset을 값이나 `Arc`로 쥔다). `.context_source(..)`는
+  `Arc<dyn ContextSource>`와 `Box<dyn ContextSource>`도 받는다.
 - **속도**(`.output_speed(..)`, `RunRequest::output_speed(..)`, `ModelSpec::output_speed(..)`)는 유한하고 0보다 커야
   한다. 아니면 `INVALID_ARGUMENT`다.
 - **agent가 쓴 메시지의 글쓴이**는 agent의 키를 id로, 표시 이름을 이름으로 한 `Author`다.

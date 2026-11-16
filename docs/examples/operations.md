@@ -126,6 +126,12 @@ runtime = Runtime(
   만들면 같은 설정으로 붙는다:
   `MysqlStore::pool_options().max_connections(32).connect_with(MysqlStore::connect_options(&url)?).await?`.
   `connect_options`를 쓰지 않는 풀이라면 sqlx의 `log_statements`를 끄고 `log_slow_statements`를 debug 아래로 둔다.
+- **MySQL의 `max_prepared_stmt_count`.** 저장소가 여는 연결 하나는 서버에 준비된 문(prepared statement)을 128개까지
+  둔다(`connect_options`가 sqlx의 문 캐시를 128로 두고, `MysqlStore::connect`도 그것을 쓴다). 그래서 프로세스 하나는
+  많아야 풀의 크기 × 128개를 쥔다: 기본 풀 16개면 2,048개이고, `pool_options()`로 더 큰 풀을 만들면 더 많다. 서버의
+  `max_prepared_stmt_count`(기본 16,382)가 모든 클라이언트의 것을 합쳐 막으므로, 기본값이면 저장소를 쓰는 프로세스
+  8개쯤이 들어간다. 운영하는 쪽은 그 값을 프로세스 수 × 풀의 크기 × 128에 서버를 쓰는 다른 것을 더한 것보다 크게
+  둔다. 한도에 닿으면 문이 MySQL 오류 1461로 실패하고 저장소는 `STORE_FAILED`를 낸다.
 - **MCP 서버의 TLS.** `McpToolset`은 `https://` 서버에 시스템의 CA 인증서로 붙는다. 작은 컨테이너 이미지에는
   `ca-certificates`를 넣는다. 없으면 `https://` 서버의 목록 읽기와 호출이 그 까닭을 말하며 보내지 않은 것이 된다. 같은
   말("TLS could not be set up, so https:// tool servers cannot be reached: the system's CA certificates could not be
@@ -133,8 +139,8 @@ runtime = Runtime(
 
 ### 저장소를 실행할 때 고른다
 
-개발하는 컴퓨터에서는 메모리에, 배포한 pod에서는 MySQL에 두려면 저장소를 실행할 때 고른다. `Arc<dyn Store>`도
-저장소이므로 `.store(..)`가 그대로 받는다.
+개발하는 컴퓨터에서는 메모리에, 배포한 pod에서는 MySQL에 두려면 저장소를 실행할 때 고른다. `.store(..)`는 저장소
+그 자체도, `Arc<dyn Store>`도 받는다(`IntoStore`).
 
 **Rust**
 
@@ -471,7 +477,8 @@ run에 관해 프레임워크가 남기는 줄이다.
 | 수준 | 줄 | 실린 것 |
 | --- | --- | --- |
 | info | `run taken over` | thread, run, attempt, 앞의 담당 pod, `lease lapsed`나 `handed over` |
-| warn | `run lease lost; stopping its body` | thread, run, attempt, 까닭 |
+| warn | `run lease lost; stopping its body` | thread, run, attempt, 까닭. 다른 프로세스가 지운 thread의 run도 이것이다 |
+| info | `the run's thread was deleted; stopping its body` | thread, run, attempt. 이 프로세스가 run이 있는 thread를 지웠을 때 |
 | warn | 도구가 패닉했다 | thread, run, 도구, 호출. 호출은 `failed`이고 일어난 일은 모르며, 다시 실행할지 묻지 않는다 |
 | error | observer를 그만두었다 | observer, run, 시도 횟수, 마지막 오류 |
 

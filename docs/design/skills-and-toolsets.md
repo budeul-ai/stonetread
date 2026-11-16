@@ -244,7 +244,7 @@ trait(`Toolset`)을 둔다.
 ### `Toolset` trait
 
 `McpToolset`(8단계)과 `ScriptedToolset`(7단계)이 구현한다. 8단계에서 `rmcp`에 붙여 보았고 메서드는 그대로다.
-`Arc<T>`와 `Box<T>`도 `Toolset`이므로 `Arc<dyn Toolset>`을 그대로 붙일 수 있다.
+`Arc<T>`도 `Toolset`이므로 `Arc<dyn Toolset>`을 그대로 붙일 수 있다. agent는 toolset을 값으로나 `Arc`로 쥔다.
 
 | 메서드 | 하는 일 |
 | --- | --- |
