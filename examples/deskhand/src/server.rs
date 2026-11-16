@@ -47,9 +47,19 @@ impl<S: Send + Sync> FromRequestParts<S> for User {
             .get("x-user")
             .and_then(|v| v.to_str().ok())
             .filter(|v| !v.is_empty())
-            .ok_or(ApiError::Status(StatusCode::UNAUTHORIZED, "send X-User".into()))?;
-        let name = parts.headers.get("x-user-name").and_then(|v| v.to_str().ok()).map(str::to_owned);
-        Ok(User { id: id.to_owned(), name })
+            .ok_or(ApiError::Status(
+                StatusCode::UNAUTHORIZED,
+                "send X-User".into(),
+            ))?;
+        let name = parts
+            .headers
+            .get("x-user-name")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok(User {
+            id: id.to_owned(),
+            name,
+        })
     }
 }
 
@@ -75,9 +85,13 @@ impl From<sqlx::Error> for ApiError {
 /// The table of the server page "오류를 HTTP 상태로".
 pub fn status_of(code: ErrorCode) -> StatusCode {
     match code {
-        ErrorCode::InvalidId | ErrorCode::InvalidArgument | ErrorCode::RememberNotOffered => StatusCode::BAD_REQUEST,
+        ErrorCode::InvalidId | ErrorCode::InvalidArgument | ErrorCode::RememberNotOffered => {
+            StatusCode::BAD_REQUEST
+        }
         ErrorCode::AnswerNotAllowed => StatusCode::FORBIDDEN,
-        ErrorCode::ThreadNotFound | ErrorCode::RunNotFound | ErrorCode::ToolCallNotFound => StatusCode::NOT_FOUND,
+        ErrorCode::ThreadNotFound | ErrorCode::RunNotFound | ErrorCode::ToolCallNotFound => {
+            StatusCode::NOT_FOUND
+        }
         ErrorCode::QuestionNotPending | ErrorCode::ThreadArchived => StatusCode::CONFLICT,
         ErrorCode::ThreadDeleted => StatusCode::GONE,
         ErrorCode::ShutDown => StatusCode::SERVICE_UNAVAILABLE,
@@ -89,8 +103,14 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, body) = match self {
             ApiError::Status(s, m) => (s, serde_json::json!({"error": m})),
-            ApiError::St(e) => (status_of(e.code()), serde_json::json!({"error": e.message(), "code": e.code().as_str()})),
-            ApiError::Other(m) => (StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": m})),
+            ApiError::St(e) => (
+                status_of(e.code()),
+                serde_json::json!({"error": e.message(), "code": e.code().as_str()}),
+            ),
+            ApiError::Other(m) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": m}),
+            ),
         };
         (status, Json(body)).into_response()
     }
@@ -107,9 +127,15 @@ pub struct After {
 /// Who answers the person's new messages: the agents called with `@support` or `@ops`, in the
 /// order they are called; nobody called means support.
 pub fn responders(messages: &[Message]) -> Vec<&'static str> {
-    let text = messages.iter().map(Message::text).collect::<Vec<_>>().join("\n");
-    let mut called: Vec<(usize, &'static str)> =
-        [("@support", "support"), ("@ops", "ops")].into_iter().filter_map(|(m, a)| text.find(m).map(|at| (at, a))).collect();
+    let text = messages
+        .iter()
+        .map(Message::text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut called: Vec<(usize, &'static str)> = [("@support", "support"), ("@ops", "ops")]
+        .into_iter()
+        .filter_map(|(m, a)| text.find(m).map(|at| (at, a)))
+        .collect();
     called.sort_by_key(|(at, _)| *at);
     if called.is_empty() && !messages.is_empty() {
         return vec!["support"];
@@ -118,16 +144,27 @@ pub fn responders(messages: &[Message]) -> Vec<&'static str> {
 }
 
 async fn join(app: &App, thread: &ThreadId, me: &User) -> Result<(), ApiError> {
-    app.shop.add_member(thread.as_str(), &format!("user:{}", me.id)).await?;
+    app.shop
+        .add_member(thread.as_str(), &format!("user:{}", me.id))
+        .await?;
     Ok(())
 }
 
 /// Stores the request whole and starts the runs for the new messages.
-async fn take(app: &App, thread: &ThreadId, request: &agui::RunAgentInput, me: &User) -> Result<(), ApiError> {
+async fn take(
+    app: &App,
+    thread: &ThreadId,
+    request: &agui::RunAgentInput,
+    me: &User,
+) -> Result<(), ApiError> {
     join(app, thread, me).await?;
     let received = app.runtime.receive(thread, request, &me.author()).await?;
-    let screen_tools: Vec<agui::Tool> =
-        received.client_tools.iter().filter(|t| SCREEN_TOOLS.contains(&t.name.as_str())).cloned().collect();
+    let screen_tools: Vec<agui::Tool> = received
+        .client_tools
+        .iter()
+        .filter(|t| SCREEN_TOOLS.contains(&t.name.as_str()))
+        .cloned()
+        .collect();
     let mut first: Option<RunId> = None;
     for agent in responders(&received.messages) {
         let mut req = RunRequest::new(thread, agent).requested_by(me.author());
@@ -159,7 +196,9 @@ async fn run(
         Some(seq) => Subscribe::after(seq),
         None => Subscribe::join(),
     };
-    Ok(agui::sse(app.runtime.subscribe(&thread, at.until_idle()).await?))
+    Ok(agui::sse(
+        app.runtime.subscribe(&thread, at.until_idle()).await?,
+    ))
 }
 
 async fn post_message(
@@ -187,16 +226,28 @@ async fn events(
     // `follow=1` keeps the subscription open, as server.md's events handler now does (D2, fixed
     // in round 2). Without it the stream ends when the thread is idle, which the scenario scripts
     // use to read "everything so far" and stop.
-    let at = if q.follow == Some(1) { at } else { at.until_idle() };
+    let at = if q.follow == Some(1) {
+        at
+    } else {
+        at.until_idle()
+    };
     Ok(agui::sse(app.runtime.subscribe(&thread, at).await?))
 }
 
-async fn history(State(app): State<App>, me: User, Path(thread): Path<ThreadId>) -> Result<Json<agui::ThreadSnapshot>, ApiError> {
+async fn history(
+    State(app): State<App>,
+    me: User,
+    Path(thread): Path<ThreadId>,
+) -> Result<Json<agui::ThreadSnapshot>, ApiError> {
     join(&app, &thread, &me).await?;
     Ok(Json(app.runtime.snapshot(&thread).await?))
 }
 
-async fn stop(State(app): State<App>, me: User, Path(thread): Path<ThreadId>) -> Result<StatusCode, ApiError> {
+async fn stop(
+    State(app): State<App>,
+    me: User,
+    Path(thread): Path<ThreadId>,
+) -> Result<StatusCode, ApiError> {
     join(&app, &thread, &me).await?;
     app.runtime.cancel_thread(&thread).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -232,11 +283,16 @@ async fn answer(
         Choice::Reject => Answer::reject(question.as_str()).reason(body.reason.unwrap_or_default()),
     };
     let handle = app.runtime.answer(&thread, [a], &me.author()).await?;
-    Ok(Json(serde_json::json!({"run_id": handle.run_id.to_string(), "status": format!("{:?}", handle.status)})))
+    Ok(Json(
+        serde_json::json!({"run_id": handle.run_id.to_string(), "status": format!("{:?}", handle.status)}),
+    ))
 }
 
 /// Every stored message, hidden ones too (what an agent knew).
-async fn stored(State(app): State<App>, Path(thread): Path<ThreadId>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn stored(
+    State(app): State<App>,
+    Path(thread): Path<ThreadId>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let messages = app.runtime.stored_messages(&thread).await?;
     let out: Vec<serde_json::Value> = messages
         .iter()
@@ -260,46 +316,74 @@ async fn stored(State(app): State<App>, Path(thread): Path<ThreadId>) -> Result<
     Ok(Json(serde_json::Value::Array(out)))
 }
 
-async fn archive(State(app): State<App>, Path(thread): Path<ThreadId>) -> Result<StatusCode, ApiError> {
+async fn archive(
+    State(app): State<App>,
+    Path(thread): Path<ThreadId>,
+) -> Result<StatusCode, ApiError> {
     app.runtime.archive_thread(&thread).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn remove(State(app): State<App>, Path(thread): Path<ThreadId>) -> Result<StatusCode, ApiError> {
+async fn remove(
+    State(app): State<App>,
+    Path(thread): Path<ThreadId>,
+) -> Result<StatusCode, ApiError> {
     app.runtime.delete_thread(&thread).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn set_flag(State(app): State<App>, Path(name): Path<String>, body: String) -> Result<StatusCode, ApiError> {
+async fn set_flag(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    body: String,
+) -> Result<StatusCode, ApiError> {
     app.shop.set_flag(&name, Some(body.trim())).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn clear_flag(State(app): State<App>, Path(name): Path<String>) -> Result<StatusCode, ApiError> {
+async fn clear_flag(
+    State(app): State<App>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
     app.shop.set_flag(&name, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn effects(State(app): State<App>) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(serde_json::to_value(app.shop.effects().await?).unwrap_or_default()))
+    Ok(Json(
+        serde_json::to_value(app.shop.effects().await?).unwrap_or_default(),
+    ))
 }
 
-async fn feed(State(app): State<App>, Path(user): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(serde_json::to_value(app.shop.feed_for(&user).await?).unwrap_or_default()))
+async fn feed(
+    State(app): State<App>,
+    Path(user): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(
+        serde_json::to_value(app.shop.feed_for(&user).await?).unwrap_or_default(),
+    ))
 }
 
 async fn whoami(State(app): State<App>) -> Json<serde_json::Value> {
     Json(serde_json::json!({"worker": app.worker}))
 }
 
-async fn last_seq(State(app): State<App>, Path(thread): Path<ThreadId>) -> Result<Json<u64>, ApiError> {
+async fn last_seq(
+    State(app): State<App>,
+    Path(thread): Path<ThreadId>,
+) -> Result<Json<u64>, ApiError> {
     Ok(Json(app.runtime.last_event_seq(&thread).await?))
 }
 
 /// The framework's rows of one thread, read from the same database (scenario tooling only).
-async fn admin_runs(State(app): State<App>, Path(thread): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn admin_runs(
+    State(app): State<App>,
+    Path(thread): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     use sqlx::Row;
-    let Shop::Mysql(pool) = &app.shop else { return Ok(Json(serde_json::json!([]))) };
+    let Shop::Mysql(pool) = &app.shop else {
+        return Ok(Json(serde_json::json!([])));
+    };
     let rows = sqlx::query(
         "SELECT r.run_key, r.agent_key, CAST(r.status AS CHAR), r.attempt, r.failed_attempts, r.lease_owner, \
          r.error_code, r.error_message, CAST(r.finished_at AS CHAR) FROM st_runs r JOIN st_threads t ON r.thread_id = t.id \
@@ -329,7 +413,10 @@ pub fn router(app: App) -> Router {
         .route("/threads/{thread}/messages", post(post_message))
         .route("/threads/{thread}/events", get(events))
         .route("/threads/{thread}/stop", post(stop))
-        .route("/threads/{thread}/questions/{question}/answer", post(answer))
+        .route(
+            "/threads/{thread}/questions/{question}/answer",
+            post(answer),
+        )
         .route("/threads/{thread}/stored", get(stored))
         .route("/threads/{thread}/archive", post(archive))
         .route("/threads/{thread}/last-seq", get(last_seq))

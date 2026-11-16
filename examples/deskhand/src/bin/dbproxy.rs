@@ -29,7 +29,10 @@ struct Ctl {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 async fn hold(ctl: &Ctl) {
@@ -52,7 +55,11 @@ async fn hold(ctl: &Ctl) {
     }
 }
 
-async fn pipe(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, ctl: Arc<Ctl>) {
+async fn pipe(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    ctl: Arc<Ctl>,
+) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match from.read(&mut buf).await {
@@ -74,7 +81,8 @@ struct Ms {
 }
 
 async fn stall(State(ctl): State<Arc<Ctl>>, Query(q): Query<Ms>) -> &'static str {
-    ctl.stall_until_ms.store(now_ms() + q.ms.unwrap_or(5000), Ordering::Relaxed);
+    ctl.stall_until_ms
+        .store(now_ms() + q.ms.unwrap_or(5000), Ordering::Relaxed);
     "stalled\n"
 }
 
@@ -101,8 +109,11 @@ async fn stats(State(ctl): State<Arc<Ctl>>) -> Json<serde_json::Value> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let (mut listen, mut to, mut control) =
-        ("127.0.0.1:18090".to_owned(), "127.0.0.1:3316".to_owned(), "127.0.0.1:18091".to_owned());
+    let (mut listen, mut to, mut control) = (
+        "127.0.0.1:18090".to_owned(),
+        "127.0.0.1:3316".to_owned(),
+        "127.0.0.1:18091".to_owned(),
+    );
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -130,7 +141,9 @@ async fn main() -> anyhow::Result<()> {
         let ctl = ctl.clone();
         let to = to.clone();
         tokio::spawn(async move {
-            let Ok(server) = TcpStream::connect(&to).await else { return };
+            let Ok(server) = TcpStream::connect(&to).await else {
+                return;
+            };
             ctl.connections.fetch_add(1, Ordering::Relaxed);
             let _ = client.set_nodelay(true);
             let _ = server.set_nodelay(true);

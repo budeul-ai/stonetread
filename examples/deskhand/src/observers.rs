@@ -33,7 +33,11 @@ impl Feed {
 }
 
 impl RunObserver for Feed {
-    fn run_finished<'a>(&'a self, _runtime: &'a Runtime, run: &'a FinishedRun) -> BoxFuture<'a, Result<(), ObserverError>> {
+    fn run_finished<'a>(
+        &'a self,
+        _runtime: &'a Runtime,
+        run: &'a FinishedRun,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
         Box::pin(self.write(run))
     }
 }
@@ -45,13 +49,20 @@ pub struct Audit {
 }
 
 impl RunObserver for Audit {
-    fn run_finished<'a>(&'a self, _runtime: &'a Runtime, run: &'a FinishedRun) -> BoxFuture<'a, Result<(), ObserverError>> {
+    fn run_finished<'a>(
+        &'a self,
+        _runtime: &'a Runtime,
+        run: &'a FinishedRun,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
         Box::pin(async move {
             if self.shop.flag_on("audit_ok").await {
                 tracing::info!(run = %run.run_id, "audit: recorded");
                 return Ok(());
             }
-            Err(ObserverError::new(format!("the audit service refused run {} (HTTP 503)", run.run_id)))
+            Err(ObserverError::new(format!(
+                "the audit service refused run {} (HTTP 503)",
+                run.run_id
+            )))
         })
     }
 }
@@ -70,17 +81,25 @@ impl Handoff {
         if self.shop.flag_on("handoff_off").await || !run.text().contains("@ops") {
             return Ok(());
         }
-        let mut request = RunRequest::new(&run.thread_id, "ops").run_id(format!("{}-ops", run.run_id));
+        let mut request =
+            RunRequest::new(&run.thread_id, "ops").run_id(format!("{}-ops", run.run_id));
         if let Some(who) = &run.requested_by {
             request = request.requested_by(who.clone());
         }
-        runtime.run(request).await.map_err(ObserverError::from_error)?;
+        runtime
+            .run(request)
+            .await
+            .map_err(ObserverError::from_error)?;
         Ok(())
     }
 }
 
 impl RunObserver for Handoff {
-    fn run_finished<'a>(&'a self, runtime: &'a Runtime, run: &'a FinishedRun) -> BoxFuture<'a, Result<(), ObserverError>> {
+    fn run_finished<'a>(
+        &'a self,
+        runtime: &'a Runtime,
+        run: &'a FinishedRun,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
         Box::pin(self.pass(runtime, run))
     }
 }
@@ -89,14 +108,25 @@ impl RunObserver for Handoff {
 /// a carrier write, the account's owner; a client tool's result, the person who asked for the
 /// run; any other approval, the requester (the default rule); questions that run nothing,
 /// anyone the app let in.
-pub async fn may_answer(shop: Shop, question: PendingQuestion, _answer: Answer, by: Author) -> bool {
+pub async fn may_answer(
+    shop: Shop,
+    question: PendingQuestion,
+    _answer: Answer,
+    by: Author,
+) -> bool {
     if question.tool.as_deref() == Some("refund_order") {
         let order_id = question
             .arguments
             .as_deref()
             .and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok())
-            .and_then(|v| v.get("order_id").and_then(|o| o.as_str()).map(str::to_owned));
-        let Some(order_id) = order_id else { return false };
+            .and_then(|v| {
+                v.get("order_id")
+                    .and_then(|o| o.as_str())
+                    .map(str::to_owned)
+            });
+        let Some(order_id) = order_id else {
+            return false;
+        };
         return match shop.order(&order_id).await {
             Ok(Some(order)) => order.owner == by.id(),
             _ => false,

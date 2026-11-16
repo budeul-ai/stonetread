@@ -47,7 +47,14 @@ fn opts() -> Opts {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--base" => o.bases = it.next().unwrap_or_default().split(',').map(str::to_owned).collect(),
+            "--base" => {
+                o.bases = it
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::to_owned)
+                    .collect()
+            }
             "--after" => o.after = it.next().and_then(|v| v.parse().ok()),
             "--tools" => o.tools = true,
             "--raw" => o.raw = true,
@@ -62,7 +69,10 @@ fn opts() -> Opts {
 }
 
 fn new_id(prefix: &str) -> String {
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     format!("{prefix}-{n:x}")
 }
 
@@ -92,7 +102,11 @@ fn body(thread: &str, messages: Vec<Value>, tools: bool, resume: Option<Value>) 
 
 fn short(s: &str, n: usize) -> String {
     let t: String = s.chars().take(n).collect();
-    if t.len() < s.len() { format!("{t}...(+{} bytes)", s.len() - t.len()) } else { t }
+    if t.len() < s.len() {
+        format!("{t}...(+{} bytes)", s.len() - t.len())
+    } else {
+        t
+    }
 }
 
 /// One event as a line a person can read.
@@ -102,24 +116,64 @@ fn describe(e: &Value) -> String {
         "RUN_STARTED" => format!("run={}", e["runId"].as_str().unwrap_or("")),
         "RUN_FINISHED" => {
             let outcome = &e["outcome"];
-            let mut s = format!("run={} outcome={}", e["runId"].as_str().unwrap_or(""), outcome["type"].as_str().unwrap_or("success"));
-            if let Some(list) = outcome["interrupts"].as_array().or_else(|| e["interrupts"].as_array()) {
+            let mut s = format!(
+                "run={} outcome={}",
+                e["runId"].as_str().unwrap_or(""),
+                outcome["type"].as_str().unwrap_or("success")
+            );
+            if let Some(list) = outcome["interrupts"]
+                .as_array()
+                .or_else(|| e["interrupts"].as_array())
+            {
                 for i in list {
-                    s.push_str(&format!(" | interrupt id={} reason={} message={:?}", i["id"].as_str().unwrap_or(""), i["reason"].as_str().unwrap_or(""), i["message"].as_str().unwrap_or("")));
+                    s.push_str(&format!(
+                        " | interrupt id={} reason={} message={:?}",
+                        i["id"].as_str().unwrap_or(""),
+                        i["reason"].as_str().unwrap_or(""),
+                        i["message"].as_str().unwrap_or("")
+                    ));
                 }
             }
             s
         }
-        "RUN_ERROR" => format!("code={} message={:?}", e["code"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or("")),
-        "TEXT_MESSAGE_START" => format!("msg={} role={}", e["messageId"].as_str().unwrap_or(""), e["role"].as_str().unwrap_or("")),
-        "TEXT_MESSAGE_CONTENT" => format!("msg={} {:?}", e["messageId"].as_str().unwrap_or(""), e["delta"].as_str().unwrap_or("")),
+        "RUN_ERROR" => format!(
+            "code={} message={:?}",
+            e["code"].as_str().unwrap_or(""),
+            e["message"].as_str().unwrap_or("")
+        ),
+        "TEXT_MESSAGE_START" => format!(
+            "msg={} role={}",
+            e["messageId"].as_str().unwrap_or(""),
+            e["role"].as_str().unwrap_or("")
+        ),
+        "TEXT_MESSAGE_CONTENT" => format!(
+            "msg={} {:?}",
+            e["messageId"].as_str().unwrap_or(""),
+            e["delta"].as_str().unwrap_or("")
+        ),
         "TEXT_MESSAGE_END" => format!("msg={}", e["messageId"].as_str().unwrap_or("")),
-        "TOOL_CALL_START" => format!("call={} name={}", e["toolCallId"].as_str().unwrap_or(""), e["toolCallName"].as_str().unwrap_or("")),
-        "TOOL_CALL_ARGS" => format!("call={} {}", e["toolCallId"].as_str().unwrap_or(""), e["delta"].as_str().unwrap_or("")),
+        "TOOL_CALL_START" => format!(
+            "call={} name={}",
+            e["toolCallId"].as_str().unwrap_or(""),
+            e["toolCallName"].as_str().unwrap_or("")
+        ),
+        "TOOL_CALL_ARGS" => format!(
+            "call={} {}",
+            e["toolCallId"].as_str().unwrap_or(""),
+            e["delta"].as_str().unwrap_or("")
+        ),
         "TOOL_CALL_END" => format!("call={}", e["toolCallId"].as_str().unwrap_or("")),
-        "TOOL_CALL_RESULT" => format!("call={} {:?}", e["toolCallId"].as_str().unwrap_or(""), short(e["content"].as_str().unwrap_or(""), 200)),
+        "TOOL_CALL_RESULT" => format!(
+            "call={} {:?}",
+            e["toolCallId"].as_str().unwrap_or(""),
+            short(e["content"].as_str().unwrap_or(""), 200)
+        ),
         "MESSAGES_SNAPSHOT" => format!("messages={}", e["messages"].as_array().map_or(0, Vec::len)),
-        "CUSTOM" => format!("name={} value={}", e["name"].as_str().unwrap_or(""), short(&e["value"].to_string(), 300)),
+        "CUSTOM" => format!(
+            "name={} value={}",
+            e["name"].as_str().unwrap_or(""),
+            short(&e["value"].to_string(), 300)
+        ),
         _ => short(&e.to_string(), 300),
     };
     if let Some(m) = e.get("metadata").filter(|m| !m.is_null()) {
@@ -164,7 +218,9 @@ async fn read_sse(resp: reqwest::Response, last: &mut Option<u64>, raw: bool, t0
                             match serde_json::from_str::<Value>(&data) {
                                 Ok(e) => {
                                     match e["type"].as_str() {
-                                        Some("RUN_STARTED") => open_run = e["runId"].as_str().map(str::to_owned),
+                                        Some("RUN_STARTED") => {
+                                            open_run = e["runId"].as_str().map(str::to_owned)
+                                        }
                                         Some("RUN_FINISHED" | "RUN_ERROR") => open_run = None,
                                         _ => {}
                                     }
@@ -211,7 +267,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(n) = &o.name {
         headers.insert("x-user-name", reqwest::header::HeaderValue::from_str(n)?);
     }
-    let http = reqwest::Client::builder().default_headers(headers).build()?;
+    let http = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()?;
     let t0 = Instant::now();
     let base = o.bases[0].clone();
     let rest = &o.rest;
@@ -224,14 +282,27 @@ async fn main() -> anyhow::Result<()> {
     let sse_post = |url: String, b: Value| {
         let http = http.clone();
         let user = user.clone();
-        async move { http.post(url).header("x-user", user).header("accept", "text/event-stream").json(&b).send().await }
+        async move {
+            http.post(url)
+                .header("x-user", user)
+                .header("accept", "text/event-stream")
+                .json(&b)
+                .send()
+                .await
+        }
     };
 
     let resp = match cmd {
         "send" => {
             let text = rest[3..].join(" ");
             let msg = json!({"id": new_id("msg"), "role": "user", "content": text});
-            Some(sse_post(format!("{base}/threads/{thread}/runs{}", at(o.after)), body(&thread, vec![msg], o.tools, None)).await?)
+            Some(
+                sse_post(
+                    format!("{base}/threads/{thread}/runs{}", at(o.after)),
+                    body(&thread, vec![msg], o.tools, None),
+                )
+                .await?,
+            )
         }
         "resume" => {
             let q = rest.get(3).cloned().unwrap_or_default();
@@ -242,25 +313,46 @@ async fn main() -> anyhow::Result<()> {
                 _ => json!({"approved": false, "reason": o.reason.clone().unwrap_or_default()}),
             };
             let resume = json!([{"interruptId": q, "status": "resolved", "payload": payload}]);
-            Some(sse_post(format!("{base}/threads/{thread}/runs{}", at(o.after)), body(&thread, vec![], false, Some(resume))).await?)
+            Some(
+                sse_post(
+                    format!("{base}/threads/{thread}/runs{}", at(o.after)),
+                    body(&thread, vec![], false, Some(resume)),
+                )
+                .await?,
+            )
         }
         "result" => {
             let call = rest.get(3).cloned().unwrap_or_default();
             let text = rest[4..].join(" ");
             let msg = json!({"id": new_id("toolmsg"), "role": "tool", "toolCallId": call, "content": text});
-            Some(sse_post(format!("{base}/threads/{thread}/runs{}", at(o.after)), body(&thread, vec![msg], true, None)).await?)
+            Some(
+                sse_post(
+                    format!("{base}/threads/{thread}/runs{}", at(o.after)),
+                    body(&thread, vec![msg], true, None),
+                )
+                .await?,
+            )
         }
         "watch" => Some(
-            http.get(format!("{base}/threads/{thread}/events{}{}", at(o.after), follow_q(o.follow, o.after.is_some())))
-                .header("x-user", &user)
-                .header("accept", "text/event-stream")
-                .send()
-                .await?,
+            http.get(format!(
+                "{base}/threads/{thread}/events{}{}",
+                at(o.after),
+                follow_q(o.follow, o.after.is_some())
+            ))
+            .header("x-user", &user)
+            .header("accept", "text/event-stream")
+            .send()
+            .await?,
         ),
         "post" => {
             let text = rest[3..].join(" ");
             let msg = json!({"id": new_id("msg"), "role": "user", "content": text});
-            let r = http.post(format!("{base}/threads/{thread}/messages")).header("x-user", &user).json(&body(&thread, vec![msg], o.tools, None)).send().await?;
+            let r = http
+                .post(format!("{base}/threads/{thread}/messages"))
+                .header("x-user", &user)
+                .json(&body(&thread, vec![msg], o.tools, None))
+                .send()
+                .await?;
             println!("HTTP {} {}", r.status(), r.text().await.unwrap_or_default());
             None
         }
@@ -277,13 +369,21 @@ async fn main() -> anyhow::Result<()> {
             None
         }
         "history" => {
-            let r = http.get(format!("{base}/threads/{thread}")).header("x-user", &user).send().await?;
+            let r = http
+                .get(format!("{base}/threads/{thread}"))
+                .header("x-user", &user)
+                .send()
+                .await?;
             println!("HTTP {}", r.status());
             println!("{}", r.text().await.unwrap_or_default());
             None
         }
         "stop" => {
-            let r = http.post(format!("{base}/threads/{thread}/stop")).header("x-user", &user).send().await?;
+            let r = http
+                .post(format!("{base}/threads/{thread}/stop"))
+                .header("x-user", &user)
+                .send()
+                .await?;
             println!("HTTP {} {}", r.status(), r.text().await.unwrap_or_default());
             None
         }
@@ -305,16 +405,32 @@ async fn main() -> anyhow::Result<()> {
         };
         match end {
             End::Clean => {
-                println!("END last_seq={} reason=clean +{}ms", last.map_or(-1, |s| s as i64), t0.elapsed().as_millis());
+                println!(
+                    "END last_seq={} reason=clean +{}ms",
+                    last.map_or(-1, |s| s as i64),
+                    t0.elapsed().as_millis()
+                );
                 return Ok(());
             }
             End::CutInsideRun | End::Broken(_) => {
                 match end_text {
-                    Some(e) => println!("BROKEN {e} last_seq={} +{}ms", last.map_or(-1, |s| s as i64), t0.elapsed().as_millis()),
-                    None => println!("CUT the stream ended cleanly inside a run last_seq={} +{}ms", last.map_or(-1, |s| s as i64), t0.elapsed().as_millis()),
+                    Some(e) => println!(
+                        "BROKEN {e} last_seq={} +{}ms",
+                        last.map_or(-1, |s| s as i64),
+                        t0.elapsed().as_millis()
+                    ),
+                    None => println!(
+                        "CUT the stream ended cleanly inside a run last_seq={} +{}ms",
+                        last.map_or(-1, |s| s as i64),
+                        t0.elapsed().as_millis()
+                    ),
                 }
                 if tries >= o.reconnect {
-                    println!("END last_seq={} reason=broken +{}ms", last.map_or(-1, |s| s as i64), t0.elapsed().as_millis());
+                    println!(
+                        "END last_seq={} reason=broken +{}ms",
+                        last.map_or(-1, |s| s as i64),
+                        t0.elapsed().as_millis()
+                    );
                     return Ok(());
                 }
             }
@@ -324,11 +440,20 @@ async fn main() -> anyhow::Result<()> {
             tries += 1;
             let b = &o.bases[(tries as usize) % o.bases.len()];
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let mut req = http.get(format!("{b}/threads/{thread}/events{}", follow_q(o.follow, false))).header("x-user", &user);
+            let mut req = http
+                .get(format!(
+                    "{b}/threads/{thread}/events{}",
+                    follow_q(o.follow, false)
+                ))
+                .header("x-user", &user);
             if let Some(s) = last {
                 req = req.header("last-event-id", s.to_string());
             }
-            println!("RECONNECT to {b} last-event-id={} +{}ms", last.map_or(-1, |s| s as i64), t0.elapsed().as_millis());
+            println!(
+                "RECONNECT to {b} last-event-id={} +{}ms",
+                last.map_or(-1, |s| s as i64),
+                t0.elapsed().as_millis()
+            );
             match req.send().await {
                 Ok(r) => {
                     resp = r;
@@ -337,7 +462,10 @@ async fn main() -> anyhow::Result<()> {
                 Err(e) => {
                     println!("RECONNECT failed: {e}");
                     if tries >= o.reconnect + 5 {
-                        println!("END last_seq={} reason=gave-up", last.map_or(-1, |s| s as i64));
+                        println!(
+                            "END last_seq={} reason=gave-up",
+                            last.map_or(-1, |s| s as i64)
+                        );
                         return Ok(());
                     }
                 }

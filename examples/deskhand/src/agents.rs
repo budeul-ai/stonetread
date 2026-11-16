@@ -67,7 +67,9 @@ impl Desk {
         };
         // A switch for S4: this agent's setup fails.
         if self.shop.flag_on(&format!("{key}_broken")).await {
-            return Err(ResolveError::new(format!("the configuration of {key} could not be read (switch {key}_broken)")));
+            return Err(ResolveError::new(format!(
+                "the configuration of {key} could not be read (switch {key}_broken)"
+            )));
         }
         let max_steps = self
             .shop
@@ -94,11 +96,20 @@ impl Desk {
             .name(name)
             .model(self.config.model.replace("{agent}", key))
             // Thinking costs tokens of someone's plan; the help desk does not need it.
-            .params(ModelParams::new().max_tokens(self.config.max_tokens).thinking(false))
+            .params(
+                ModelParams::new()
+                    .max_tokens(self.config.max_tokens)
+                    .thinking(false),
+            )
             .instruction(Instruction::new("shop", SHOP_RULES))
-            .instruction(Instruction::new("role", format!("{role}\nYour agent id is {key}.")))
+            .instruction(Instruction::new(
+                "role",
+                format!("{role}\nYour agent id is {key}."),
+            ))
             .max_steps(max_steps)
-            .context_source(Notices { shop: self.shop.clone() })
+            .context_source(Notices {
+                shop: self.shop.clone(),
+            })
             .tool(tools::lookup_order)
             .tool(tools::check_warehouse)
             .tool(stonetread::tools::ask_user())
@@ -128,14 +139,13 @@ impl Desk {
     /// model asks for it; the shipping FAQ is a skill directory.
     fn skills(&self) -> Result<Vec<Skill>, ResolveError> {
         let policy = self.config.skills_dir.join("refund-policy.md");
-        let lazy = Skill::lazy(
-            "refund-policy",
-            "The shop's refund rules: who gets a refund, how much, and when. Read it before promising a refund.",
-            move || {
+        let lazy = Skill::builder("refund-policy")
+            .description("The shop's refund rules: who gets a refund, how much, and when. Read it before promising a refund.")
+            .loader(move || {
                 let policy = policy.clone();
                 async move { tokio::fs::read_to_string(policy).await }
-            },
-        );
+            })
+            .build();
         let faq = Skill::from_dir(self.config.skills_dir.join("shipping-faq"))?;
         Ok(vec![lazy, faq])
     }
@@ -143,8 +153,20 @@ impl Desk {
     /// The carrier's MCP server, on the account the help desk has switched to (app flag
     /// `carrier_account`). The account's owner approves the writes.
     async fn carrier(&self, url: &str) -> Result<McpToolset, ResolveError> {
-        let account = self.shop.flag("carrier_account").await.ok().flatten().unwrap_or_else(|| "acme-east".into());
-        let owner = self.shop.flag("carrier_owner").await.ok().flatten().unwrap_or_else(|| "user:sam".into());
+        let account = self
+            .shop
+            .flag("carrier_account")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "acme-east".into());
+        let owner = self
+            .shop
+            .flag("carrier_owner")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "user:sam".into());
         let token_account = account.clone();
         let label = account.clone();
         Ok(McpToolset::http("carrier", url)
@@ -156,7 +178,8 @@ impl Desk {
             })
             .gate(move |tool, _cx| match tool.name() {
                 "track_parcel" => Gate::Open,
-                _ => Gate::approval(format!("Book a carrier pickup on account {label}?")).remember("carrier.write"),
+                _ => Gate::approval(format!("Book a carrier pickup on account {label}?"))
+                    .remember("carrier.write"),
             })
             .idempotent(["track_parcel"])
             .timeout(Duration::from_secs(40))
@@ -176,12 +199,21 @@ pub struct Notices {
 }
 
 impl ContextSource for Notices {
-    fn before_run<'a>(&'a self, start: &'a RunStart) -> BoxFuture<'a, Result<ContextAddition, ContextError>> {
+    fn before_run<'a>(
+        &'a self,
+        start: &'a RunStart,
+    ) -> BoxFuture<'a, Result<ContextAddition, ContextError>> {
         Box::pin(async move {
             if self.shop.flag_on("notices_broken").await {
-                return Err(ContextError::new("the notices service is down (switch notices_broken)"));
+                return Err(ContextError::new(
+                    "the notices service is down (switch notices_broken)",
+                ));
             }
-            let notice = self.shop.flag("notice").await.map_err(ContextError::from_error)?;
+            let notice = self
+                .shop
+                .flag("notice")
+                .await
+                .map_err(ContextError::from_error)?;
             let messages = notice
                 .map(|text| {
                     // The same id is given once per agent and thread, so returning it every time is fine.

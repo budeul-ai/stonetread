@@ -39,6 +39,17 @@ grants=$(calls "$T" | awk -F'\t' '$2=="refund_order"{print $5}' | tr '\n' ' ')
 echo "allowed_by of the two refunds: $grants"
 [ "$grants" = "approval grant " ] || { echo "UNEXPECTED: the second refund should run on the remembered approval"; fail=1; }
 effects "$T"
+# One result shape (D14): what the model reads of each refund is the tool's own output, whether
+# a person's approval or the remembered one let it run, never a JSON wrapper.
+for call in $(calls "$T" | awk -F'\t' '$2=="refund_order"{print $1}' | head -2); do
+  w=$(effects "$T" | awk -F'\t' -v c="$call" '$3==c{print $2}')
+  seen=$(model_saw_tool "$w" "$call")
+  echo "the model on $w read for $call: $seen"
+  case "$seen" in
+    Refunded*) ;;
+    *) echo "UNEXPECTED: the result is not the tool's own output"; fail=1 ;;
+  esac
+done
 
 say "c. a refusal"
 cli send "$T" sam "@ops

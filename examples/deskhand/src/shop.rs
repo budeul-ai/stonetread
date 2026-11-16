@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use sqlx::Row;
+use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 /// One order of the shop.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -71,10 +71,38 @@ fn seed() -> Vec<Order> {
         address: address.into(),
     };
     vec![
-        o("A-1001", "user:alice", "2 ceramic mugs", 2400, "shipped", "12 Elm Street, Springfield"),
-        o("A-1002", "user:alice", "1 teapot, 1 tea towel", 3900, "processing", "12 Elm Street, Springfield"),
-        o("B-2001", "user:bob", "1 desk lamp", 5600, "delivered", "8 Oak Avenue, Shelbyville"),
-        o("C-3001", "user:carol", "3 notebooks", 1500, "processing", "77 Pine Road, Ogdenville"),
+        o(
+            "A-1001",
+            "user:alice",
+            "2 ceramic mugs",
+            2400,
+            "shipped",
+            "12 Elm Street, Springfield",
+        ),
+        o(
+            "A-1002",
+            "user:alice",
+            "1 teapot, 1 tea towel",
+            3900,
+            "processing",
+            "12 Elm Street, Springfield",
+        ),
+        o(
+            "B-2001",
+            "user:bob",
+            "1 desk lamp",
+            5600,
+            "delivered",
+            "8 Oak Avenue, Shelbyville",
+        ),
+        o(
+            "C-3001",
+            "user:carol",
+            "3 notebooks",
+            1500,
+            "processing",
+            "77 Pine Road, Ogdenville",
+        ),
     ]
 }
 
@@ -90,7 +118,10 @@ impl Shop {
 
     /// The shop on MySQL: creates its tables when they are missing and seeds the orders.
     pub async fn connect(url: &str) -> ShopResult<Shop> {
-        let pool = MySqlPoolOptions::new().max_connections(3).connect(url).await?;
+        let pool = MySqlPoolOptions::new()
+            .max_connections(3)
+            .connect(url)
+            .await?;
         for ddl in [
             "CREATE TABLE IF NOT EXISTS app_orders (order_id VARCHAR(32) PRIMARY KEY, owner VARCHAR(64) NOT NULL, \
              items TEXT NOT NULL, total_cents BIGINT NOT NULL, status VARCHAR(32) NOT NULL, address TEXT NOT NULL)",
@@ -146,9 +177,14 @@ impl Shop {
 
     pub async fn orders_of(&self, owner: &str) -> ShopResult<Vec<Order>> {
         match self {
-            Shop::Memory(m) => {
-                Ok(m.lock().expect("shop lock").orders.values().filter(|o| o.owner == owner).cloned().collect())
-            }
+            Shop::Memory(m) => Ok(m
+                .lock()
+                .expect("shop lock")
+                .orders
+                .values()
+                .filter(|o| o.owner == owner)
+                .cloned()
+                .collect()),
             Shop::Mysql(pool) => {
                 let rows = sqlx::query(
                     "SELECT order_id, owner, items, total_cents, status, address FROM app_orders WHERE owner = ? ORDER BY order_id",
@@ -249,7 +285,11 @@ impl Shop {
     pub async fn insert_feed_once(&self, item: FeedItem) -> ShopResult<()> {
         match self {
             Shop::Memory(m) => {
-                m.lock().expect("shop lock").feed.entry((item.thread_id.clone(), item.run_id.clone())).or_insert(item);
+                m.lock()
+                    .expect("shop lock")
+                    .feed
+                    .entry((item.thread_id.clone(), item.run_id.clone()))
+                    .or_insert(item);
                 Ok(())
             }
             Shop::Mysql(pool) => {
@@ -271,9 +311,14 @@ impl Shop {
 
     pub async fn feed_for(&self, to: &str) -> ShopResult<Vec<FeedItem>> {
         match self {
-            Shop::Memory(m) => {
-                Ok(m.lock().expect("shop lock").feed.values().filter(|f| f.to == to).cloned().collect())
-            }
+            Shop::Memory(m) => Ok(m
+                .lock()
+                .expect("shop lock")
+                .feed
+                .values()
+                .filter(|f| f.to == to)
+                .cloned()
+                .collect()),
             Shop::Mysql(pool) => {
                 let rows = sqlx::query(
                     "SELECT thread_id, run_id, to_ref, agent, request, response FROM app_feed WHERE to_ref = ? ORDER BY at",
@@ -301,7 +346,10 @@ impl Shop {
         match self {
             Shop::Memory(m) => Ok(m.lock().expect("shop lock").flags.get(name).cloned()),
             Shop::Mysql(pool) => {
-                let row = sqlx::query("SELECT value FROM app_flags WHERE name = ?").bind(name).fetch_optional(pool).await?;
+                let row = sqlx::query("SELECT value FROM app_flags WHERE name = ?")
+                    .bind(name)
+                    .fetch_optional(pool)
+                    .await?;
                 Ok(row.map(|r| r.get(0)))
             }
         }
@@ -326,7 +374,12 @@ impl Shop {
                             .execute(pool)
                             .await?
                     }
-                    None => sqlx::query("DELETE FROM app_flags WHERE name = ?").bind(name).execute(pool).await?,
+                    None => {
+                        sqlx::query("DELETE FROM app_flags WHERE name = ?")
+                            .bind(name)
+                            .execute(pool)
+                            .await?
+                    }
                 };
                 Ok(())
             }
@@ -340,7 +393,10 @@ impl Shop {
     pub async fn add_member(&self, thread: &str, user: &str) -> ShopResult<()> {
         match self {
             Shop::Memory(m) => {
-                m.lock().expect("shop lock").members.insert((thread.into(), user.into()));
+                m.lock()
+                    .expect("shop lock")
+                    .members
+                    .insert((thread.into(), user.into()));
                 Ok(())
             }
             Shop::Mysql(pool) => {
@@ -356,14 +412,20 @@ impl Shop {
 
     pub async fn is_member(&self, thread: &str, user: &str) -> bool {
         match self {
-            Shop::Memory(m) => m.lock().expect("shop lock").members.contains(&(thread.to_owned(), user.to_owned())),
-            Shop::Mysql(pool) => sqlx::query("SELECT 1 FROM app_members WHERE thread_id = ? AND user_id = ?")
-                .bind(thread)
-                .bind(user)
-                .fetch_optional(pool)
-                .await
-                .map(|r| r.is_some())
-                .unwrap_or(false),
+            Shop::Memory(m) => m
+                .lock()
+                .expect("shop lock")
+                .members
+                .contains(&(thread.to_owned(), user.to_owned())),
+            Shop::Mysql(pool) => {
+                sqlx::query("SELECT 1 FROM app_members WHERE thread_id = ? AND user_id = ?")
+                    .bind(thread)
+                    .bind(user)
+                    .fetch_optional(pool)
+                    .await
+                    .map(|r| r.is_some())
+                    .unwrap_or(false)
+            }
         }
     }
 
@@ -379,10 +441,12 @@ impl Shop {
                 .map(|(t, _)| t.clone())
                 .collect()),
             Shop::Mysql(pool) => {
-                let rows = sqlx::query("SELECT thread_id FROM app_members WHERE user_id = ? ORDER BY thread_id")
-                    .bind(user)
-                    .fetch_all(pool)
-                    .await?;
+                let rows = sqlx::query(
+                    "SELECT thread_id FROM app_members WHERE user_id = ? ORDER BY thread_id",
+                )
+                .bind(user)
+                .fetch_all(pool)
+                .await?;
                 Ok(rows.into_iter().map(|r| r.get(0)).collect())
             }
         }

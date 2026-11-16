@@ -50,10 +50,19 @@ fn quick_gate(args: &QuickPayArgs, _cx: &ToolContext) -> Gate {
 }
 
 fn agent() -> Agent {
-    Agent::builder("ops").model("scripted").tools([pay(), ship(), quick_pay()]).build().expect("agent")
+    Agent::builder("ops")
+        .model("scripted")
+        .tools([pay(), ship(), quick_pay()])
+        .build()
+        .expect("agent")
 }
 
-async fn process(store: &MemoryStore, model: &ScriptedProvider, ran: &Ran, name: &str) -> anyhow::Result<Runtime> {
+async fn process(
+    store: &MemoryStore,
+    model: &ScriptedProvider,
+    ran: &Ran,
+    name: &str,
+) -> anyhow::Result<Runtime> {
     Ok(Runtime::builder()
         .store(store.clone())
         .model_provider(model.clone())
@@ -80,11 +89,30 @@ async fn requests(model: &ScriptedProvider, n: usize, limit: Duration) -> bool {
 }
 
 fn last_tool_text(model: &ScriptedProvider) -> String {
-    model.requests().last().and_then(|r| r.messages().iter().rev().find(|m| matches!(m, stonetread::model::ChatMessage::Tool { .. })).map(|m| m.text().to_owned())).unwrap_or_default()
+    model
+        .requests()
+        .last()
+        .and_then(|r| {
+            r.messages()
+                .iter()
+                .rev()
+                .find(|m| matches!(m, stonetread::model::ChatMessage::Tool { .. }))
+                .map(|m| m.text().to_owned())
+        })
+        .unwrap_or_default()
 }
 
-async fn ask(rt: &Runtime, t: &ThreadId, who: &Author, text: &str) -> anyhow::Result<Vec<PendingQuestion>> {
-    let result = rt.run(RunRequest::new(t, "ops").message(Message::user(text).author(who.clone()))).await?.wait().await?;
+async fn ask(
+    rt: &Runtime,
+    t: &ThreadId,
+    who: &Author,
+    text: &str,
+) -> anyhow::Result<Vec<PendingQuestion>> {
+    let result = rt
+        .run(RunRequest::new(t, "ops").message(Message::user(text).author(who.clone())))
+        .await?
+        .wait()
+        .await?;
     match result.outcome {
         Outcome::Interrupted(asks) => Ok(asks),
         other => anyhow::bail!("expected a question, got {other:?}"),
@@ -94,12 +122,17 @@ async fn ask(rt: &Runtime, t: &ThreadId, who: &Author, text: &str) -> anyhow::Re
 /// An approval that nobody answers expires; the model is told and the agent's work goes on.
 #[tokio::test]
 async fn r3_an_expired_approval_is_told_and_not_run() -> anyhow::Result<()> {
-    let model = ScriptedProvider::new().then_call("quick_pay", json!({"order_id": "A-1"})).then_text("it expired");
+    let model = ScriptedProvider::new()
+        .then_call("quick_pay", json!({"order_id": "A-1"}))
+        .then_text("it expired");
     let (store, ran) = (MemoryStore::new(), Ran::default());
     let rt = process(&store, &model, &ran, "one").await?;
     let t = ThreadId::generate();
     ask(&rt, &t, &Author::user("a"), "pay A-1").await?;
-    assert!(requests(&model, 2, Duration::from_secs(15)).await, "nothing carried the expired call on");
+    assert!(
+        requests(&model, 2, Duration::from_secs(15)).await,
+        "nothing carried the expired call on"
+    );
     let told = last_tool_text(&model);
     println!("expired: the model read {told:?}");
     assert_eq!(ran.pay.load(Ordering::SeqCst), 0);
@@ -113,10 +146,15 @@ async fn r3_an_expired_approval_is_told_and_not_run() -> anyhow::Result<()> {
 /// approved call out, once.
 #[tokio::test]
 async fn r3_kill_between_the_answer_and_the_call() -> anyhow::Result<()> {
-    let model = ScriptedProvider::new().then_call("pay", json!({"order_id": "A-1"})).then_text("paid");
+    let model = ScriptedProvider::new()
+        .then_call("pay", json!({"order_id": "A-1"}))
+        .then_text("paid");
     let (store, ran) = (MemoryStore::new(), Ran::default());
     ran.hang_first.store(1, Ordering::SeqCst); // the bank answers at once here
-    let (one, two) = (process(&store, &model, &ran, "one").await?, process(&store, &model, &ran, "two").await?);
+    let (one, two) = (
+        process(&store, &model, &ran, "one").await?,
+        process(&store, &model, &ran, "two").await?,
+    );
     let t = ThreadId::generate();
     let a = Author::user("a");
     let asks = ask(&one, &t, &a, "pay A-1").await?;
@@ -124,8 +162,17 @@ async fn r3_kill_between_the_answer_and_the_call() -> anyhow::Result<()> {
     let carrier = one.answer(&t, [Answer::approve(&asks[0].id)], &a).await?;
     one.test_control().kill().await;
     let result = tokio::time::timeout(Duration::from_secs(20), carrier.wait()).await??;
-    println!("kill after answer: {:?} after {:?}; pay ran {} time(s)", result.outcome, started.elapsed(), ran.pay.load(Ordering::SeqCst));
-    assert!(matches!(result.outcome, Outcome::Succeeded), "{:?}", result.outcome);
+    println!(
+        "kill after answer: {:?} after {:?}; pay ran {} time(s)",
+        result.outcome,
+        started.elapsed(),
+        ran.pay.load(Ordering::SeqCst)
+    );
+    assert!(
+        matches!(result.outcome, Outcome::Succeeded),
+        "{:?}",
+        result.outcome
+    );
     assert_eq!(ran.pay.load(Ordering::SeqCst), 1);
     two.shutdown().await;
     Ok(())
@@ -136,9 +183,14 @@ async fn r3_kill_between_the_answer_and_the_call() -> anyhow::Result<()> {
 #[tokio::test]
 async fn r3_kill_mid_call_then_the_retry_question() -> anyhow::Result<()> {
     for approve_retry in [true, false] {
-        let model = ScriptedProvider::new().then_call("pay", json!({"order_id": "A-1"})).then_text("done");
+        let model = ScriptedProvider::new()
+            .then_call("pay", json!({"order_id": "A-1"}))
+            .then_text("done");
         let (store, ran) = (MemoryStore::new(), Ran::default());
-        let (one, two) = (process(&store, &model, &ran, "one").await?, process(&store, &model, &ran, "two").await?);
+        let (one, two) = (
+            process(&store, &model, &ran, "one").await?,
+            process(&store, &model, &ran, "two").await?,
+        );
         let t = ThreadId::generate();
         let a = Author::user("a");
         let asks = ask(&one, &t, &a, "pay A-1").await?;
@@ -152,20 +204,46 @@ async fn r3_kill_mid_call_then_the_retry_question() -> anyhow::Result<()> {
         let mut retry = None;
         let start = Instant::now();
         while retry.is_none() && start.elapsed() < Duration::from_secs(15) {
-            retry = two.snapshot(&t).await?.pending_questions.into_iter().find(|q| q.kind == QuestionKind::Retry);
+            retry = two
+                .snapshot(&t)
+                .await?
+                .pending_questions
+                .into_iter()
+                .find(|q| q.kind == QuestionKind::Retry);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let retry = retry.expect("a retry question after the takeover");
-        println!("retry question after {:?}: {:?}", start.elapsed(), retry.message);
-        let answer = if approve_retry { Answer::approve(&retry.id) } else { Answer::reject(&retry.id).reason("I checked: it went out") };
+        println!(
+            "retry question after {:?}: {:?}",
+            start.elapsed(),
+            retry.message
+        );
+        let answer = if approve_retry {
+            Answer::approve(&retry.id)
+        } else {
+            Answer::reject(&retry.id).reason("I checked: it went out")
+        };
         let carrier = two.answer(&t, [answer], &a).await?;
         let result = tokio::time::timeout(Duration::from_secs(20), carrier.wait()).await??;
         let told = last_tool_text(&model);
-        println!("retry {}: {:?}; pay ran {} time(s); the model read {told:?}", if approve_retry { "approved" } else { "declined" }, result.outcome, ran.pay.load(Ordering::SeqCst));
-        assert!(matches!(result.outcome, Outcome::Succeeded), "{:?}", result.outcome);
+        println!(
+            "retry {}: {:?}; pay ran {} time(s); the model read {told:?}",
+            if approve_retry {
+                "approved"
+            } else {
+                "declined"
+            },
+            result.outcome,
+            ran.pay.load(Ordering::SeqCst)
+        );
+        assert!(
+            matches!(result.outcome, Outcome::Succeeded),
+            "{:?}",
+            result.outcome
+        );
         if approve_retry {
             assert_eq!(ran.pay.load(Ordering::SeqCst), 2);
-            assert!(told.contains("paid A-1"), "{told}"); // the approved-call shape of decision 12 (D14)
+            assert_eq!(told, "paid A-1");
         } else {
             assert_eq!(ran.pay.load(Ordering::SeqCst), 1);
             assert!(told.to_lowercase().contains("unknown"), "{told}");
@@ -181,7 +259,10 @@ async fn r3_kill_mid_call_then_the_retry_question() -> anyhow::Result<()> {
 async fn r3_two_approvals_in_one_step() -> anyhow::Result<()> {
     for together in [true, false] {
         let model = ScriptedProvider::new()
-            .then(Reply::call("pay", json!({"order_id": "A-1"})).and_call("ship", json!({"order_id": "A-1"})))
+            .then(
+                Reply::call("pay", json!({"order_id": "A-1"}))
+                    .and_call("ship", json!({"order_id": "A-1"})),
+            )
             .then_text("done");
         let (store, ran) = (MemoryStore::new(), Ran::default());
         ran.hang_first.store(1, Ordering::SeqCst);
@@ -191,12 +272,24 @@ async fn r3_two_approvals_in_one_step() -> anyhow::Result<()> {
         let asks = ask(&rt, &t, &a, "pay and ship A-1").await?;
         assert_eq!(asks.len(), 2, "{asks:?}");
         let result = if together {
-            rt.answer(&t, [Answer::approve(&asks[0].id), Answer::approve(&asks[1].id)], &a).await?.wait().await?
+            rt.answer(
+                &t,
+                [Answer::approve(&asks[0].id), Answer::approve(&asks[1].id)],
+                &a,
+            )
+            .await?
+            .wait()
+            .await?
         } else {
             let first = rt.answer(&t, [Answer::approve(&asks[0].id)], &a).await?;
             let mid = rt.snapshot(&t).await?.pending_questions.len();
-            let second = rt.answer(&t, [Answer::reject(&asks[1].id).reason("not yet")], &a).await?;
-            println!("one by one: after the first answer {mid} question(s) open; handles {} and {}", first.run_id, second.run_id);
+            let second = rt
+                .answer(&t, [Answer::reject(&asks[1].id).reason("not yet")], &a)
+                .await?;
+            println!(
+                "one by one: after the first answer {mid} question(s) open; handles {} and {}",
+                first.run_id, second.run_id
+            );
             second.wait().await?
         };
         println!(
@@ -207,10 +300,18 @@ async fn r3_two_approvals_in_one_step() -> anyhow::Result<()> {
             ran.ship.load(Ordering::SeqCst),
             model.requests().len()
         );
-        assert!(matches!(result.outcome, Outcome::Succeeded), "{:?}", result.outcome);
+        assert!(
+            matches!(result.outcome, Outcome::Succeeded),
+            "{:?}",
+            result.outcome
+        );
         assert_eq!(ran.pay.load(Ordering::SeqCst), 1);
         assert_eq!(ran.ship.load(Ordering::SeqCst), usize::from(together));
-        assert_eq!(model.requests().len(), 2, "the model was asked again before both were decided");
+        assert_eq!(
+            model.requests().len(),
+            2,
+            "the model was asked again before both were decided"
+        );
         model.assert_done();
         rt.shutdown().await;
     }
@@ -223,14 +324,23 @@ async fn r3_two_approvals_in_one_step() -> anyhow::Result<()> {
 async fn r3_a_stop_racing_an_answer() -> anyhow::Result<()> {
     let mut ran_count = [0usize; 2];
     for round in 0..20 {
-        let model = ScriptedProvider::new().then_call("pay", json!({"order_id": "A-1"})).then_text("paid").then_text("later");
+        let model = ScriptedProvider::new()
+            .then_call("pay", json!({"order_id": "A-1"}))
+            .then_text("paid")
+            .then_text("later");
         let (store, ran) = (MemoryStore::new(), Ran::default());
         ran.hang_first.store(1, Ordering::SeqCst);
-        let (one, two) = (process(&store, &model, &ran, "one").await?, process(&store, &model, &ran, "two").await?);
+        let (one, two) = (
+            process(&store, &model, &ran, "one").await?,
+            process(&store, &model, &ran, "two").await?,
+        );
         let t = ThreadId::generate();
         let a = Author::user("a");
         let asks = ask(&one, &t, &a, "pay A-1").await?;
-        let (answered, stopped) = tokio::join!(one.answer(&t, [Answer::approve(&asks[0].id)], &a), two.cancel_thread(&t));
+        let (answered, stopped) = tokio::join!(
+            one.answer(&t, [Answer::approve(&asks[0].id)], &a),
+            two.cancel_thread(&t)
+        );
         stopped?;
         if let Ok(h) = &answered {
             let _ = tokio::time::timeout(Duration::from_secs(10), h.wait()).await;
@@ -238,16 +348,31 @@ async fn r3_a_stop_racing_an_answer() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let after = ran.pay.load(Ordering::SeqCst);
         assert!(after <= 1, "round {round}: ran {after} times");
-        assert!(two.snapshot(&t).await?.pending_questions.is_empty(), "round {round}: a question stayed open");
+        assert!(
+            two.snapshot(&t).await?.pending_questions.is_empty(),
+            "round {round}: a question stayed open"
+        );
         // A later run of the agent does not run a call that did not run.
-        let follow = two.run(RunRequest::new(&t, "ops").message(Message::user("anything else?").author(a.clone()))).await?;
+        let follow = two
+            .run(
+                RunRequest::new(&t, "ops")
+                    .message(Message::user("anything else?").author(a.clone())),
+            )
+            .await?;
         let _ = tokio::time::timeout(Duration::from_secs(10), follow.wait()).await;
-        assert_eq!(ran.pay.load(Ordering::SeqCst), after, "round {round}: a later run executed the call");
+        assert_eq!(
+            ran.pay.load(Ordering::SeqCst),
+            after,
+            "round {round}: a later run executed the call"
+        );
         ran_count[after] += 1;
         one.shutdown().await;
         two.shutdown().await;
     }
-    println!("stop racing an answer, 20 rounds: the call ran in {} and did not in {}", ran_count[1], ran_count[0]);
+    println!(
+        "stop racing an answer, 20 rounds: the call ran in {} and did not in {}",
+        ran_count[1], ran_count[0]
+    );
     Ok(())
 }
 
@@ -255,13 +380,23 @@ async fn r3_a_stop_racing_an_answer() -> anyhow::Result<()> {
 #[tokio::test]
 async fn r3_client_tool_result_on_time_and_late() -> anyhow::Result<()> {
     for late in [false, true] {
-        let model = ScriptedProvider::new().then_call("pick_date", json!({})).then_text("noted").then_text("noted again");
+        let model = ScriptedProvider::new()
+            .then_call("pick_date", json!({}))
+            .then_text("noted")
+            .then_text("noted again");
         let (store, ran) = (MemoryStore::new(), Ran::default());
         let rt = process(&store, &model, &ran, "one").await?;
         let t = ThreadId::generate();
-        let tool = stonetread::agui::Tool::new("pick_date", "Lets the person pick a delivery date.", json!({"type": "object"}));
+        let tool = stonetread::agui::Tool::builder("pick_date")
+            .description("Lets the person pick a delivery date.")
+            .parameters(json!({"type": "object"}))
+            .build();
         let result = rt
-            .run(RunRequest::new(&t, "ops").message(Message::user("when?").author("user:a")).client_tools(vec![tool]))
+            .run(
+                RunRequest::new(&t, "ops")
+                    .message(Message::user("when?").author("user:a"))
+                    .client_tools(vec![tool]),
+            )
             .await?
             .wait()
             .await?;
@@ -269,16 +404,24 @@ async fn r3_client_tool_result_on_time_and_late() -> anyhow::Result<()> {
         if late {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
-        let next = rt.submit_tool_results(&t, vec![ClientToolResult::new(&call.id, "Tuesday")]).await?;
+        let next = rt
+            .submit_tool_results(&t, vec![ClientToolResult::new(&call.id, "Tuesday")])
+            .await?;
         if late {
             println!("late result: {} run(s) carried it on", next.len());
             // The next run of the agent reads what became of the call.
-            rt.run(RunRequest::new(&t, "ops").message(Message::user("so?").author("user:a"))).await?.wait().await?;
+            rt.run(RunRequest::new(&t, "ops").message(Message::user("so?").author("user:a")))
+                .await?
+                .wait()
+                .await?;
         } else {
             next[0].wait().await?;
         }
         let told = last_tool_text(&model);
-        println!("client tool {}: the model read {told:?}", if late { "late" } else { "on time" });
+        println!(
+            "client tool {}: the model read {told:?}",
+            if late { "late" } else { "on time" }
+        );
         if late {
             assert!(!told.contains("Tuesday"), "a late result was used: {told}");
         } else {

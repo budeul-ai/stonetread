@@ -11,9 +11,14 @@ use stonetread::testing::ScriptedProvider;
 /// has no other thread for this person passes an empty list, and must get nothing.
 #[tokio::test]
 async fn d1_recent_runs_with_no_threads_gives_nothing() -> anyhow::Result<()> {
-    let model = ScriptedProvider::new().then_text("Noted: the secret code is 4711.").then_text("Hello.");
+    let model = ScriptedProvider::new()
+        .then_text("Noted: the secret code is 4711.")
+        .then_text("Hello.");
     let agent = |threads: Vec<ThreadId>| {
-        Agent::builder("aa").model("scripted").context_source(RecentRuns::in_threads(threads).limit(5)).build()
+        Agent::builder("aa")
+            .model("scripted")
+            .context_source(RecentRuns::in_threads(threads).limit(5))
+            .build()
     };
     // The same agent key in two threads of two different customers; the second one's app
     // found no other thread of that customer.
@@ -27,7 +32,10 @@ async fn d1_recent_runs_with_no_threads_gives_nothing() -> anyhow::Result<()> {
         .await?;
     let (a, b) = (ThreadId::generate(), ThreadId::generate());
     runtime
-        .run(RunRequest::new(&a, "aa").message(Message::user("my secret code is 4711").author("user:alice")))
+        .run(
+            RunRequest::new(&a, "aa")
+                .message(Message::user("my secret code is 4711").author("user:alice")),
+        )
         .await?
         .wait()
         .await?;
@@ -36,7 +44,11 @@ async fn d1_recent_runs_with_no_threads_gives_nothing() -> anyhow::Result<()> {
         .await?
         .wait()
         .await?;
-    let seen: Vec<String> = model.requests()[1].messages().iter().map(|m| m.text().to_owned()).collect();
+    let seen: Vec<String> = model.requests()[1]
+        .messages()
+        .iter()
+        .map(|m| m.text().to_owned())
+        .collect();
     assert!(
         !seen.iter().any(|t| t.contains("4711")),
         "bob's run was given alice's thread although the app named no thread: {seen:#?}"
@@ -61,18 +73,28 @@ async fn d6_stop_while_the_last_words_go_out_before_an_approval() -> anyhow::Res
     use stonetread::agui::Event;
     use stonetread::testing::Reply;
     let words = "I checked the order and it qualifies for a refund, so I am now going to refund it for you.";
-    let model = ScriptedProvider::new().then(Reply::text(words).and_call("give_refund", serde_json::json!({"order_id": "A-1"})));
+    let model = ScriptedProvider::new()
+        .then(Reply::text(words).and_call("give_refund", serde_json::json!({"order_id": "A-1"})));
     let runtime = Runtime::builder()
         .store(MemoryStore::new())
         .model_provider(model.clone())
-        .agent(Agent::builder("ops").model("scripted").tool(give_refund).build()?)
+        .agent(
+            Agent::builder("ops")
+                .model("scripted")
+                .tool(give_refund)
+                .build()?,
+        )
         .output_speed(OutputSpeed::chars_per_sec(20))
         .flush_interval(Duration::from_millis(10))
         .build()
         .await?;
     let t = ThreadId::generate();
-    let mut frames = runtime.subscribe(&t, Subscribe::beginning().until_idle()).await?;
-    runtime.run(RunRequest::new(&t, "ops").message(Message::user("refund A-1").author("user:alice"))).await?;
+    let mut frames = runtime
+        .subscribe(&t, Subscribe::beginning().until_idle())
+        .await?;
+    runtime
+        .run(RunRequest::new(&t, "ops").message(Message::user("refund A-1").author("user:alice")))
+        .await?;
     // The model's answer is complete (the question is open) while the words still go out.
     for _ in 0..200 {
         if !runtime.snapshot(&t).await?.pending_questions.is_empty() {
@@ -110,13 +132,20 @@ async fn d6b_stop_from_the_other_process_while_the_last_words_go_out() -> anyhow
     use stonetread::agui::Event;
     use stonetread::testing::Reply;
     let words = "I checked the order and it qualifies for a refund, so I am now going to refund it for you.";
-    let model = ScriptedProvider::new().then(Reply::text(words).and_call("give_refund", serde_json::json!({"order_id": "A-1"})));
+    let model = ScriptedProvider::new()
+        .then(Reply::text(words).and_call("give_refund", serde_json::json!({"order_id": "A-1"})));
     let store = MemoryStore::new();
     let build = |name: &str| {
         Runtime::builder()
             .store(store.clone())
             .model_provider(model.clone())
-            .agent(Agent::builder("ops").model("scripted").tool(give_refund).build().expect("agent"))
+            .agent(
+                Agent::builder("ops")
+                    .model("scripted")
+                    .tool(give_refund)
+                    .build()
+                    .expect("agent"),
+            )
             .output_speed(OutputSpeed::chars_per_sec(20))
             .flush_interval(Duration::from_millis(10))
             .worker_name(name)
@@ -124,8 +153,11 @@ async fn d6b_stop_from_the_other_process_while_the_last_words_go_out() -> anyhow
     };
     let (one, two) = (build("one").await?, build("two").await?);
     let t = ThreadId::generate();
-    let mut frames = two.subscribe(&t, Subscribe::beginning().until_idle()).await?;
-    one.run(RunRequest::new(&t, "ops").message(Message::user("refund A-1").author("user:alice"))).await?;
+    let mut frames = two
+        .subscribe(&t, Subscribe::beginning().until_idle())
+        .await?;
+    one.run(RunRequest::new(&t, "ops").message(Message::user("refund A-1").author("user:alice")))
+        .await?;
     // The scripted answer is complete at once; the screen gets it at 20 chars/s. Stop (from the
     // other process) when the screen has the first words: the last ones are still to go out.
     let mut pieces = 0;
@@ -183,14 +215,25 @@ mod d7 {
         fn account(&self) -> Option<&str> {
             Some(&self.account)
         }
-        fn list_tools<'a>(&'a self, _start: &'a RunStart) -> BoxFuture<'a, Result<ToolsetListing, ToolsetCallError>> {
+        fn list_tools<'a>(
+            &'a self,
+            _start: &'a RunStart,
+        ) -> BoxFuture<'a, Result<ToolsetListing, ToolsetCallError>> {
             Box::pin(async move {
                 Ok(ToolsetListing::new(vec![
-                    ToolsetTool::new("track_parcel", "Where a parcel is.", json!({"type": "object"})).idempotent(true),
+                    ToolsetTool::builder("track_parcel")
+                        .description("Where a parcel is.")
+                        .input_schema(json!({"type": "object"}))
+                        .build()
+                        .idempotent(true),
                 ]))
             })
         }
-        fn call<'a>(&'a self, call: ToolsetCall, _cx: &'a ToolContext) -> BoxFuture<'a, Result<ToolsetOutput, ToolsetCallError>> {
+        fn call<'a>(
+            &'a self,
+            call: ToolsetCall,
+            _cx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<ToolsetOutput, ToolsetCallError>> {
             Box::pin(async move {
                 let first = {
                     let mut log = self.log.lock().expect("log");
@@ -215,12 +258,18 @@ mod d7 {
     }
 
     impl AgentResolver for Resolver {
-        fn resolve<'a>(&'a self, start: &'a RunStart) -> BoxFuture<'a, Result<Agent, ResolveError>> {
+        fn resolve<'a>(
+            &'a self,
+            start: &'a RunStart,
+        ) -> BoxFuture<'a, Result<Agent, ResolveError>> {
             Box::pin(async move {
                 let account = self.account.lock().expect("account").clone();
                 Ok(Agent::builder(start.agent().clone())
                     .model("scripted")
-                    .toolset(Carrier { account, log: self.log.clone() })
+                    .toolset(Carrier {
+                        account,
+                        log: self.log.clone(),
+                    })
                     .build()?)
             })
         }
@@ -232,9 +281,14 @@ mod d7 {
     /// call "was not sent".
     #[tokio::test]
     async fn d7_unknown_toolset_call_after_an_account_change() -> anyhow::Result<()> {
-        let model = ScriptedProvider::new().then_call("carrier__track_parcel", json!({})).then_text("done");
+        let model = ScriptedProvider::new()
+            .then_call("carrier__track_parcel", json!({}))
+            .then_text("done");
         let store = MemoryStore::new();
-        let resolver = Resolver { account: Arc::new(Mutex::new("acme-east".into())), log: Arc::new(Mutex::new(Vec::new())) };
+        let resolver = Resolver {
+            account: Arc::new(Mutex::new("acme-east".into())),
+            log: Arc::new(Mutex::new(Vec::new())),
+        };
         let build = |name: &str| {
             Runtime::builder()
                 .store(store.clone())
@@ -247,7 +301,9 @@ mod d7 {
         };
         let (one, two) = (build("one").await?, build("two").await?);
         let t = ThreadId::generate();
-        let run = one.run(RunRequest::new(&t, "ops").message(Message::user("track it").author("user:sam"))).await?;
+        let run = one
+            .run(RunRequest::new(&t, "ops").message(Message::user("track it").author("user:sam")))
+            .await?;
         for _ in 0..200 {
             if !resolver.log.lock().expect("log").is_empty() {
                 break;
@@ -258,9 +314,19 @@ mod d7 {
         *resolver.account.lock().expect("account") = "acme-west".into();
         let result = tokio::time::timeout(Duration::from_secs(20), run.wait()).await??;
         let sent = resolver.log.lock().expect("log").clone();
-        let told = model.requests()[1].messages().last().map(|m| m.text().to_owned()).unwrap_or_default();
-        println!("outcome {:?}; sends to the server: {sent:?}; the model read: {told}", result.outcome);
-        assert_eq!(sent[0], "track_parcel on acme-east", "the first send reached the server");
+        let told = model.requests()[1]
+            .messages()
+            .last()
+            .map(|m| m.text().to_owned())
+            .unwrap_or_default();
+        println!(
+            "outcome {:?}; sends to the server: {sent:?}; the model read: {told}",
+            result.outcome
+        );
+        assert_eq!(
+            sent[0], "track_parcel on acme-east",
+            "the first send reached the server"
+        );
         assert!(
             told.contains("unknown") && !told.contains("so the call was not sent"),
             "the model must keep knowing that the first send's result is unknown: {told}"
@@ -294,12 +360,20 @@ mod d10 {
     }
 
     impl AgentResolver for Flaky {
-        fn resolve<'a>(&'a self, start: &'a RunStart) -> BoxFuture<'a, Result<Agent, ResolveError>> {
+        fn resolve<'a>(
+            &'a self,
+            start: &'a RunStart,
+        ) -> BoxFuture<'a, Result<Agent, ResolveError>> {
             Box::pin(async move {
                 if self.broken.load(Ordering::SeqCst) {
-                    return Err(ResolveError::new("the agent's configuration could not be read"));
+                    return Err(ResolveError::new(
+                        "the agent's configuration could not be read",
+                    ));
                 }
-                Ok(Agent::builder(start.agent().clone()).model("scripted").tool(refund).build()?)
+                Ok(Agent::builder(start.agent().clone())
+                    .model("scripted")
+                    .tool(refund)
+                    .build()?)
             })
         }
     }
@@ -310,40 +384,78 @@ mod d10 {
     /// not run and the model is told why; no later run executes it.
     #[tokio::test]
     async fn d10_approved_call_after_a_failed_setup() -> anyhow::Result<()> {
-        let model = ScriptedProvider::new().then_call("refund", json!({"order_id": "A-1"})).then_text("What now?");
+        let model = ScriptedProvider::new()
+            .then_call("refund", json!({"order_id": "A-1"}))
+            .then_text("What now?");
         let broken = Arc::new(AtomicBool::new(false));
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
             .model_provider(model.clone())
-            .agent_resolver(Flaky { broken: broken.clone() })
+            .agent_resolver(Flaky {
+                broken: broken.clone(),
+            })
             .flush_interval(Duration::from_millis(1))
             .build()
             .await?;
         let t = ThreadId::generate();
         let alice = Author::user("alice");
         let result = runtime
-            .run(RunRequest::new(&t, "ops").message(Message::user("refund A-1").author(alice.clone())))
+            .run(
+                RunRequest::new(&t, "ops")
+                    .message(Message::user("refund A-1").author(alice.clone())),
+            )
             .await?
             .wait()
             .await?;
-        let Outcome::Interrupted(asks) = &result.outcome else { panic!("{:?}", result.outcome) };
+        let Outcome::Interrupted(asks) = &result.outcome else {
+            panic!("{:?}", result.outcome)
+        };
         broken.store(true, Ordering::SeqCst);
-        let carried = runtime.answer(&t, [Answer::approve(&asks[0].id)], &alice).await?.wait().await?;
-        println!("the run that carries the approval on: {:?}", carried.outcome);
+        let carried = runtime
+            .answer(&t, [Answer::approve(&asks[0].id)], &alice)
+            .await?
+            .wait()
+            .await?;
+        println!(
+            "the run that carries the approval on: {:?}",
+            carried.outcome
+        );
         broken.store(false, Ordering::SeqCst);
         let next = runtime
-            .run(RunRequest::new(&t, "ops").message(Message::user("are you there?").author(alice.clone())))
+            .run(
+                RunRequest::new(&t, "ops")
+                    .message(Message::user("are you there?").author(alice.clone())),
+            )
             .await?
             .wait()
             .await?;
-        let told = model.requests().last().map(|r| r.messages().iter().map(|m| m.text().to_owned()).collect::<Vec<_>>()).unwrap_or_default();
-        println!("next run: {:?}; refunds run: {}; the model's last request: {told:?}", next.outcome, REFUNDS.load(Ordering::SeqCst));
+        let told = model
+            .requests()
+            .last()
+            .map(|r| {
+                r.messages()
+                    .iter()
+                    .map(|m| m.text().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        println!(
+            "next run: {:?}; refunds run: {}; the model's last request: {told:?}",
+            next.outcome,
+            REFUNDS.load(Ordering::SeqCst)
+        );
         // Ruled (round 1): when the run that carries an approved call fails before the call starts,
         // the call is closed as not run, the model and the screen are told why, and no later run
         // executes it.
-        assert_eq!(REFUNDS.load(Ordering::SeqCst), 0, "a later, unrelated run executed the approved call");
+        assert_eq!(
+            REFUNDS.load(Ordering::SeqCst),
+            0,
+            "a later, unrelated run executed the approved call"
+        );
         assert!(
-            told.iter().any(|m| m.starts_with("Not run: this call was approved, but") && m.contains("AGENT_SETUP_FAILED")),
+            told.iter()
+                .any(|m| m.starts_with("Not run: this call was approved, but")
+                    && m.contains("AGENT_SETUP_FAILED")),
             "the model was not told why the approved call did not run: {told:?}"
         );
         runtime.shutdown().await;
@@ -361,17 +473,32 @@ async fn big_text() -> ToolResult<String> {
 /// default (rustdoc of `ContextPolicy::new`: "a tool result limit of 128 KiB").
 #[tokio::test]
 async fn d28_default_tool_result_limit_is_128_kib() -> anyhow::Result<()> {
-    let model = ScriptedProvider::new().then_call("big_text", serde_json::json!({})).then_text("ok");
+    let model = ScriptedProvider::new()
+        .then_call("big_text", serde_json::json!({}))
+        .then_text("ok");
     let runtime = Runtime::builder()
         .store(MemoryStore::new())
         .model_provider(model.clone())
-        .agent(Agent::builder("ops").model("scripted").tool(big_text).build()?)
+        .agent(
+            Agent::builder("ops")
+                .model("scripted")
+                .tool(big_text)
+                .build()?,
+        )
         .flush_interval(Duration::from_millis(1))
         .build()
         .await?;
     let t = ThreadId::generate();
-    runtime.run(RunRequest::new(&t, "ops").message(Message::user("go").author("user:a"))).await?.wait().await?;
-    let read = model.requests()[1].messages().last().map(|m| m.text().len()).unwrap_or(0);
+    runtime
+        .run(RunRequest::new(&t, "ops").message(Message::user("go").author("user:a")))
+        .await?
+        .wait()
+        .await?;
+    let read = model.requests()[1]
+        .messages()
+        .last()
+        .map(|m| m.text().len())
+        .unwrap_or(0);
     println!("the model read {read} bytes of a 307200-byte result");
     assert!(read <= 128 * 1024 + 200, "the model read {read} bytes");
     runtime.shutdown().await;
@@ -394,14 +521,18 @@ mod r2_unknown {
     /// Charges a card.
     #[tool]
     async fn charge() -> ToolResult<String> {
-        Err(ToolError::unknown("the payment service timed out after accepting the request"))
+        Err(ToolError::unknown(
+            "the payment service timed out after accepting the request",
+        ))
     }
 
     /// Pings the warehouse.
     #[tool(idempotent)]
     async fn ping() -> ToolResult<String> {
         if PINGS.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(ToolError::unknown("the connection dropped before the answer"));
+            return Err(ToolError::unknown(
+                "the connection dropped before the answer",
+            ));
         }
         Ok("pong".into())
     }
@@ -417,7 +548,12 @@ mod r2_unknown {
         Ok(Runtime::builder()
             .store(MemoryStore::new())
             .model_provider(model.clone())
-            .agent(Agent::builder("ops").model("scripted").tools([charge(), ping(), wire()]).build()?)
+            .agent(
+                Agent::builder("ops")
+                    .model("scripted")
+                    .tools([charge(), ping(), wire()])
+                    .build()?,
+            )
             .flush_interval(Duration::from_millis(1))
             .build()
             .await?)
@@ -426,38 +562,81 @@ mod r2_unknown {
     #[tokio::test]
     async fn r2_tool_error_unknown_follows_the_unknown_rules() -> anyhow::Result<()> {
         // A gate-opened, non-idempotent call: the model reads that the result is unknown.
-        let model = ScriptedProvider::new().then_call("charge", json!({})).then_text("unknown, noted");
+        let model = ScriptedProvider::new()
+            .then_call("charge", json!({}))
+            .then_text("unknown, noted");
         let rt = runtime(&model).await?;
         let t = ThreadId::generate();
-        rt.run(RunRequest::new(&t, "ops").message(Message::user("charge").author("user:a"))).await?.wait().await?;
-        let read = model.requests()[1].messages().last().map(|m| m.text().to_owned()).unwrap_or_default();
+        rt.run(RunRequest::new(&t, "ops").message(Message::user("charge").author("user:a")))
+            .await?
+            .wait()
+            .await?;
+        let read = model.requests()[1]
+            .messages()
+            .last()
+            .map(|m| m.text().to_owned())
+            .unwrap_or_default();
         println!("charge: the model read {read:?}");
         assert!(read.to_lowercase().contains("unknown"), "{read}");
         rt.shutdown().await;
 
         // An idempotent call: run once more; the model reads the second result.
-        let model = ScriptedProvider::new().then_call("ping", json!({})).then_text("pong, noted");
+        let model = ScriptedProvider::new()
+            .then_call("ping", json!({}))
+            .then_text("pong, noted");
         let rt = runtime(&model).await?;
         let t = ThreadId::generate();
-        rt.run(RunRequest::new(&t, "ops").message(Message::user("ping").author("user:a"))).await?.wait().await?;
-        let read = model.requests()[1].messages().last().map(|m| m.text().to_owned()).unwrap_or_default();
-        println!("ping: ran {} times, the model read {read:?}", PINGS.load(Ordering::SeqCst));
+        rt.run(RunRequest::new(&t, "ops").message(Message::user("ping").author("user:a")))
+            .await?
+            .wait()
+            .await?;
+        let read = model.requests()[1]
+            .messages()
+            .last()
+            .map(|m| m.text().to_owned())
+            .unwrap_or_default();
+        println!(
+            "ping: ran {} times, the model read {read:?}",
+            PINGS.load(Ordering::SeqCst)
+        );
         assert_eq!(PINGS.load(Ordering::SeqCst), 2);
         assert_eq!(read, "pong");
         rt.shutdown().await;
 
         // An approved call: a retry question to the person who approved.
-        let model = ScriptedProvider::new().then_call("wire", json!({})).then_text("asked");
+        let model = ScriptedProvider::new()
+            .then_call("wire", json!({}))
+            .then_text("asked");
         let rt = runtime(&model).await?;
         let t = ThreadId::generate();
         let a = Author::user("a");
-        let result = rt.run(RunRequest::new(&t, "ops").message(Message::user("wire").author(a.clone()))).await?.wait().await?;
-        let Outcome::Interrupted(asks) = &result.outcome else { panic!("{:?}", result.outcome) };
-        let carried = rt.answer(&t, [Answer::approve(&asks[0].id)], &a).await?.wait().await?;
+        let result = rt
+            .run(RunRequest::new(&t, "ops").message(Message::user("wire").author(a.clone())))
+            .await?
+            .wait()
+            .await?;
+        let Outcome::Interrupted(asks) = &result.outcome else {
+            panic!("{:?}", result.outcome)
+        };
+        let carried = rt
+            .answer(&t, [Answer::approve(&asks[0].id)], &a)
+            .await?
+            .wait()
+            .await?;
         let open = rt.snapshot(&t).await?.pending_questions;
-        println!("wire: ran {} times; outcome {:?}; open: {:?}", WIRES.load(Ordering::SeqCst), carried.outcome, open.iter().map(|q| (q.kind, q.message.clone())).collect::<Vec<_>>());
+        println!(
+            "wire: ran {} times; outcome {:?}; open: {:?}",
+            WIRES.load(Ordering::SeqCst),
+            carried.outcome,
+            open.iter()
+                .map(|q| (q.kind, q.message.clone()))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(WIRES.load(Ordering::SeqCst), 1);
-        assert!(open.iter().any(|q| q.kind == QuestionKind::Retry), "no retry question: {open:?}");
+        assert!(
+            open.iter().any(|q| q.kind == QuestionKind::Retry),
+            "no retry question: {open:?}"
+        );
         rt.shutdown().await;
         Ok(())
     }

@@ -80,7 +80,11 @@ fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Respo
 async fn mcp(State(srv): State<Srv>, headers: HeaderMap, Json(msg): Json<Value>) -> Response {
     let method = msg["method"].as_str().unwrap_or("").to_owned();
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let version = headers.get("mcp-protocol-version").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let version = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
     let account = account_of(&headers);
     let at = stonetread::chrono::Utc::now().to_rfc3339();
     srv.log(json!({
@@ -88,11 +92,21 @@ async fn mcp(State(srv): State<Srv>, headers: HeaderMap, Json(msg): Json<Value>)
         "params": msg.get("params").cloned().unwrap_or(Value::Null),
     }));
     let Some(account) = account else {
-        return (StatusCode::UNAUTHORIZED, [("www-authenticate", "Bearer")], "unknown or missing token").into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", "Bearer")],
+            "unknown or missing token",
+        )
+            .into_response();
     };
     // A request that names a version this server does not speak (the 2026-07-28 revision).
     if !version.is_empty() && !VERSIONS.contains(&version.as_str()) && method != "initialize" {
-        return rpc_error(&id, -32022, "Unsupported protocol version", Some(json!({"supported": VERSIONS, "requested": version})));
+        return rpc_error(
+            &id,
+            -32022,
+            "Unsupported protocol version",
+            Some(json!({"supported": VERSIONS, "requested": version})),
+        );
     }
     if msg.get("id").is_none() {
         // A notification (notifications/initialized, notifications/cancelled).
@@ -101,12 +115,19 @@ async fn mcp(State(srv): State<Srv>, headers: HeaderMap, Json(msg): Json<Value>)
     match method.as_str() {
         "initialize" => {
             let asked = msg["params"]["protocolVersion"].as_str().unwrap_or("");
-            let v = if VERSIONS.contains(&asked) { asked } else { VERSIONS[0] };
-            rpc_result(&id, json!({
-                "protocolVersion": v,
-                "capabilities": {"tools": {"listChanged": false}},
-                "serverInfo": {"name": "acme-parcel", "version": "0.1.0"}
-            }))
+            let v = if VERSIONS.contains(&asked) {
+                asked
+            } else {
+                VERSIONS[0]
+            };
+            rpc_result(
+                &id,
+                json!({
+                    "protocolVersion": v,
+                    "capabilities": {"tools": {"listChanged": false}},
+                    "serverInfo": {"name": "acme-parcel", "version": "0.1.0"}
+                }),
+            )
         }
         "ping" => rpc_result(&id, json!({})),
         "tools/list" => rpc_result(&id, json!({"tools": tools()})),
@@ -119,7 +140,9 @@ async fn mcp(State(srv): State<Srv>, headers: HeaderMap, Json(msg): Json<Value>)
                 tokio::time::sleep(Duration::from_secs(delay)).await;
             }
             let text = match name {
-                "track_parcel" => format!("Parcel of {order}: at the Springfield depot, out for delivery tomorrow (account {account})."),
+                "track_parcel" => format!(
+                    "Parcel of {order}: at the Springfield depot, out for delivery tomorrow (account {account})."
+                ),
                 "book_pickup" => format!(
                     "Pickup booked for {order} on {} (account {account}, booking BK-{}).",
                     args["date"].as_str().unwrap_or("?"),
@@ -128,7 +151,10 @@ async fn mcp(State(srv): State<Srv>, headers: HeaderMap, Json(msg): Json<Value>)
                 _ => return rpc_error(&id, -32602, &format!("Unknown tool: {name}"), None),
             };
             srv.log(json!({"at": stonetread::chrono::Utc::now().to_rfc3339(), "done": name, "order": order, "account": account}));
-            rpc_result(&id, json!({"content": [{"type": "text", "text": text}], "isError": false}))
+            rpc_result(
+                &id,
+                json!({"content": [{"type": "text", "text": text}], "isError": false}),
+            )
         }
         _ => rpc_error(&id, -32601, &format!("Method not found: {method}"), None),
     }
@@ -146,10 +172,20 @@ async fn main() -> anyhow::Result<()> {
             _ => {}
         }
     }
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
-    let srv = Srv { log: Arc::new(std::sync::Mutex::new(file)) };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)?;
+    let srv = Srv {
+        log: Arc::new(std::sync::Mutex::new(file)),
+    };
     let app = Router::new()
-        .route("/mcp", post(mcp).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::OK }))
+        .route(
+            "/mcp",
+            post(mcp)
+                .get(|| async { StatusCode::METHOD_NOT_ALLOWED })
+                .delete(|| async { StatusCode::OK }),
+        )
         .with_state(srv);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     eprintln!("deskhand-mcp listening on {port}");

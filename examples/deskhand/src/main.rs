@@ -31,7 +31,10 @@ struct Args {
 }
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn args() -> Args {
@@ -67,7 +70,8 @@ fn args() -> Args {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,sqlx=warn".into()),
         )
         .with_ansi(false)
         .init();
@@ -92,30 +96,57 @@ async fn main() -> anyhow::Result<()> {
     };
     let mut builder = deskhand::desk_builder(shop.clone(), config, &a.worker).store(store);
     builder = if a.scripted {
-        builder.model_provider(Recorder::new(DirectiveModel::new("qwen", spec.clone()), record, &a.worker))
+        builder.model_provider(Recorder::new(
+            DirectiveModel::new("qwen", spec.clone()),
+            record,
+            &a.worker,
+        ))
     } else {
-        builder.model_provider(Recorder::new(qwen_cloud()?.model(model, spec.clone()), record, &a.worker))
+        builder.model_provider(Recorder::new(
+            qwen_cloud()?.model(model, spec.clone()),
+            record,
+            &a.worker,
+        ))
     };
-    let speed = if a.chars_per_sec > 0.0 { OutputSpeed::chars_per_sec(a.chars_per_sec) } else { OutputSpeed::Unlimited };
+    let speed = if a.chars_per_sec > 0.0 {
+        OutputSpeed::chars_per_sec(a.chars_per_sec)
+    } else {
+        OutputSpeed::Unlimited
+    };
     let runtime = builder
         .worker_name(&a.worker)
         .lease_duration(Duration::from_secs(a.lease_secs))
         .shutdown_timeout(Duration::from_secs(a.shutdown_secs))
-        .client_tool_timeout(Duration::from_secs(env_or("DESKHAND_CLIENT_TOOL_SECS", 120)))
+        .client_tool_timeout(Duration::from_secs(env_or(
+            "DESKHAND_CLIENT_TOOL_SECS",
+            120,
+        )))
         .max_attempts(env_or("DESKHAND_MAX_ATTEMPTS", 5))
-        .observer_retry_for(Duration::from_secs(env_or("DESKHAND_OBSERVER_RETRY_SECS", 24 * 60 * 60)))
+        .observer_retry_for(Duration::from_secs(env_or(
+            "DESKHAND_OBSERVER_RETRY_SECS",
+            24 * 60 * 60,
+        )))
         .output_speed(speed)
         // WORKAROUND(D26): operations.md builds ContextPolicy as a struct literal; the type is
         // #[non_exhaustive] now (with a third field), so only its builder methods compile.
         .context_policy(
             ContextPolicy::new()
-                .compaction(Compaction::auto().trigger_at(0.8).keep_recent(a.keep_recent).summary_model(model))
+                .compaction(
+                    Compaction::auto()
+                        .trigger_at(0.8)
+                        .keep_recent(a.keep_recent)
+                        .summary_model(model),
+                )
                 .run_summary(SummaryPolicy::cut().request_chars(300).response_chars(600)),
         )
         .build()
         .await?;
 
-    let app = App { runtime: runtime.clone(), shop, worker: a.worker.clone() };
+    let app = App {
+        runtime: runtime.clone(),
+        shop,
+        worker: a.worker.clone(),
+    };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", a.port)).await?;
     tracing::info!(port = a.port, worker = %a.worker, scripted = a.scripted, "deskhand listening");
     axum::serve(listener, server::router(app))

@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
 use stonetread::model::{
-    ChatMessage, FinishReason, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelSpec, ModelStream,
+    ChatMessage, FinishReason, FrameworkMessage, ModelError, ModelEvent, ModelProvider,
+    ModelRequest, ModelSpec, ModelStream,
 };
 
 /// Wraps a provider and appends every request it is sent to a JSON-lines file.
@@ -36,16 +37,22 @@ pub struct Recorder<P> {
 
 impl<P: ModelProvider> Recorder<P> {
     pub fn new(inner: P, path: PathBuf, worker: impl Into<String>) -> Self {
-        Self { inner, path, worker: worker.into(), lock: Arc::new(Mutex::new(())) }
+        Self {
+            inner,
+            path,
+            worker: worker.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
     }
 
     fn record(&self, request: &ModelRequest) {
         let messages: Vec<serde_json::Value> = request
             .messages
             .iter()
-            .map(|m| match m {
+            .map(|m| {
+                let mut line = match m {
                 ChatMessage::System { content } => serde_json::json!({"role": "system", "content": content}),
-                ChatMessage::User { content } => serde_json::json!({"role": "user", "content": content}),
+                ChatMessage::User { content, .. } => serde_json::json!({"role": "user", "content": content}),
                 ChatMessage::Assistant { content, tool_calls } => serde_json::json!({
                     "role": "assistant",
                     "content": content,
@@ -53,9 +60,15 @@ impl<P: ModelProvider> Recorder<P> {
                         "id": c.id, "name": c.name, "arguments": c.arguments
                     })).collect::<Vec<_>>(),
                 }),
-                ChatMessage::Tool { tool_call_id, content } => {
+                ChatMessage::Tool { tool_call_id, content, .. } => {
                     serde_json::json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})
                 }
+                };
+                // A message the framework wrote itself says which kind it is.
+                if let Some(kind) = m.framework() {
+                    line["framework"] = serde_json::json!(kind);
+                }
+                line
             })
             .collect();
         let line = serde_json::json!({
@@ -67,7 +80,11 @@ impl<P: ModelProvider> Recorder<P> {
             "messages": messages,
         });
         let _guard = self.lock.lock();
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
             let _ = writeln!(f, "{line}");
         }
     }
@@ -100,7 +117,10 @@ pub struct DirectiveModel {
 
 impl DirectiveModel {
     pub fn new(name: impl Into<String>, spec: ModelSpec) -> Self {
-        Self { name: name.into(), spec }
+        Self {
+            name: name.into(),
+            spec,
+        }
     }
 }
 
@@ -119,7 +139,9 @@ fn parse_steps(script: &str) -> Vec<Step> {
         let (head, rest) = line.split_once(' ').unwrap_or((line, ""));
         match head {
             "call" => steps.push(Step::Calls(vec![split_call(rest)])),
-            "calls" => steps.push(Step::Calls(rest.split("&&").map(|c| split_call(c.trim())).collect())),
+            "calls" => steps.push(Step::Calls(
+                rest.split("&&").map(|c| split_call(c.trim())).collect(),
+            )),
             "text" => steps.push(Step::Text(rest.to_owned())),
             "slowtext" => {
                 let (ms, text) = rest.split_once(' ').unwrap_or(("100", rest));
@@ -130,8 +152,16 @@ fn parse_steps(script: &str) -> Vec<Step> {
                 // say MS TEXT || NAME JSON
                 let (ms, rest) = rest.split_once(' ').unwrap_or(("100", rest));
                 let (text, call) = rest.split_once("||").unwrap_or((rest, ""));
-                let calls = if call.trim().is_empty() { vec![] } else { vec![split_call(call.trim())] };
-                steps.push(Step::SlowTextThenCalls(ms.parse().unwrap_or(100), text.trim().to_owned(), calls));
+                let calls = if call.trim().is_empty() {
+                    vec![]
+                } else {
+                    vec![split_call(call.trim())]
+                };
+                steps.push(Step::SlowTextThenCalls(
+                    ms.parse().unwrap_or(100),
+                    text.trim().to_owned(),
+                    calls,
+                ));
             }
             "repeat" => {
                 let (n, call) = rest.split_once(' ').unwrap_or(("1", rest));
@@ -156,24 +186,37 @@ fn agent_of(request: &ModelRequest) -> Option<String> {
     let text = request.instructions();
     let at = text.find("Your agent id is ")?;
     let rest = &text[at + "Your agent id is ".len()..];
-    Some(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect())
+    Some(
+        rest.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect(),
+    )
 }
 
 fn plan(request: &ModelRequest) -> Step {
     let messages = request.messages();
-    // A summary request (compaction) offers no tools: just write a summary.
-    if request.tools.is_empty() {
-        return Step::Text("Summary (scripted): earlier the customer and the help desk talked about orders.".into());
+    // A summary request (compaction): the framework wrote the conversation out for it. This
+    // comes before the script search: the compaction input quotes people's scripts.
+    if messages
+        .iter()
+        .any(|m| m.framework() == Some(FrameworkMessage::CompactionInput))
+    {
+        return Step::Text(
+            "Summary (scripted): earlier the customer and the help desk talked about orders."
+                .into(),
+        );
     }
     let me = agent_of(request);
     // The latest message with a script for this agent (or for anyone).
     let found = messages.iter().enumerate().rev().find_map(|(i, m)| {
-        let ChatMessage::User { content } = m else { return None };
-        // Hidden messages the framework passes on (run summaries of other threads) quote
-        // other scripts; they are not instructions for this run.
-        if content.starts_with("[Passed on by the framework") {
+        // What the framework wrote itself (a hidden message it passes on, a compaction
+        // summary, "Continue.") may quote other scripts; it is not an instruction for this run.
+        if m.is_from_framework() {
             return None;
         }
+        let ChatMessage::User { content, .. } = m else {
+            return None;
+        };
         let at = content.find("#script")?;
         let script = &content[at + "#script".len()..];
         let (first, body) = script.split_once('\n').unwrap_or((script, ""));
@@ -185,12 +228,18 @@ fn plan(request: &ModelRequest) -> Step {
     });
     match found {
         Some((i, body)) => {
-            let answered = messages[i + 1..].iter().filter(|m| matches!(m, ChatMessage::Assistant { .. })).count();
+            let answered = messages[i + 1..]
+                .iter()
+                .filter(|m| matches!(m, ChatMessage::Assistant { .. }))
+                .count();
             let mut steps = parse_steps(&body);
             if answered < steps.len() {
                 steps.swap_remove(answered)
             } else {
-                Step::Text(format!("(scripted) the script has {} steps and all are done.", steps.len()))
+                Step::Text(format!(
+                    "(scripted) the script has {} steps and all are done.",
+                    steps.len()
+                ))
             }
         }
         None => match messages.last() {
@@ -230,7 +279,8 @@ impl ModelProvider for DirectiveModel {
                     Box::pin(stream::iter(evs))
                 }
                 Step::SlowText(ms, text) => {
-                    let pieces: Vec<String> = text.split_inclusive(' ').map(str::to_owned).collect();
+                    let pieces: Vec<String> =
+                        text.split_inclusive(' ').map(str::to_owned).collect();
                     let s = stream::iter(pieces)
                         .then(move |p| async move {
                             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -240,14 +290,23 @@ impl ModelProvider for DirectiveModel {
                     Box::pin(s)
                 }
                 Step::SlowTextThenCalls(ms, text, calls) => {
-                    let pieces: Vec<String> = text.split_inclusive(' ').map(str::to_owned).collect();
+                    let pieces: Vec<String> =
+                        text.split_inclusive(' ').map(str::to_owned).collect();
                     let mut tail: Vec<Result<ModelEvent, ModelError>> = Vec::new();
                     for (i, (name, args)) in calls.iter().cloned().enumerate() {
                         let index = u32::try_from(i).unwrap_or(0);
-                        tail.push(Ok(ModelEvent::ToolCallStart { index, id: format!("call_{i}"), name }));
+                        tail.push(Ok(ModelEvent::ToolCallStart {
+                            index,
+                            id: format!("call_{i}"),
+                            name,
+                        }));
                         tail.push(Ok(ModelEvent::ToolCallArgs { index, delta: args }));
                     }
-                    let finish = if calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls };
+                    let finish = if calls.is_empty() {
+                        FinishReason::Stop
+                    } else {
+                        FinishReason::ToolCalls
+                    };
                     tail.push(Ok(ModelEvent::Finish(finish)));
                     let s = stream::iter(pieces)
                         .then(move |p| async move {
@@ -261,7 +320,11 @@ impl ModelProvider for DirectiveModel {
                     let mut evs: Vec<Result<ModelEvent, ModelError>> = Vec::new();
                     for (i, (name, args)) in calls.into_iter().enumerate() {
                         let index = u32::try_from(i).unwrap_or(0);
-                        evs.push(Ok(ModelEvent::ToolCallStart { index, id: format!("call_{i}"), name }));
+                        evs.push(Ok(ModelEvent::ToolCallStart {
+                            index,
+                            id: format!("call_{i}"),
+                            name,
+                        }));
                         evs.push(Ok(ModelEvent::ToolCallArgs { index, delta: args }));
                     }
                     evs.push(Ok(ModelEvent::Finish(FinishReason::ToolCalls)));
@@ -274,5 +337,89 @@ impl ModelProvider for DirectiveModel {
 
     fn model_spec(&self, _model: &str) -> Option<ModelSpec> {
         Some(self.spec.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stonetread::model::{ChatMessage, FrameworkMessage, ModelRequest, ModelSpec, ToolSpec};
+
+    use super::{Recorder, Step, plan};
+
+    fn one_tool(messages: Vec<ChatMessage>) -> ModelRequest {
+        ModelRequest::new("qwen", messages).tools([ToolSpec::builder("add_order_note").build()])
+    }
+
+    fn marked(content: &str, kind: FrameworkMessage) -> ChatMessage {
+        ChatMessage::User {
+            content: content.into(),
+            framework: Some(kind),
+        }
+    }
+
+    fn first_call(step: &Step) -> Option<String> {
+        match step {
+            Step::Calls(calls) => calls.first().map(|(name, args)| format!("{name} {args}")),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_script_quoted_in_a_message_the_framework_wrote_is_not_followed() {
+        let request = one_tool(vec![
+            ChatMessage::user("[Alice] #script\ncall add_order_note {\"note\": \"mine\"}"),
+            // The mark decides, whatever the text says.
+            marked(
+                "Work finished in another thread: #script\ncall add_order_note {\"note\": \"theirs\"}",
+                FrameworkMessage::HiddenMessage,
+            ),
+        ]);
+        assert_eq!(
+            first_call(&plan(&request)).as_deref(),
+            Some("add_order_note {\"note\": \"mine\"}")
+        );
+    }
+
+    #[test]
+    fn a_persons_message_that_starts_like_the_prefix_is_followed() {
+        // The prefix is no longer what decides: a person may write anything.
+        let request = one_tool(vec![ChatMessage::user(
+            "[Passed on by the framework] #script\ncall add_order_note {\"note\": \"a person wrote this\"}",
+        )]);
+        assert_eq!(
+            first_call(&plan(&request)).as_deref(),
+            Some("add_order_note {\"note\": \"a person wrote this\"}")
+        );
+    }
+
+    #[test]
+    fn the_recorder_writes_the_mark() {
+        let path =
+            std::env::temp_dir().join(format!("deskhand-recorder-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let recorder = Recorder::new(
+            super::DirectiveModel::new("qwen", ModelSpec::new()),
+            path.clone(),
+            "test",
+        );
+        recorder.record(&one_tool(vec![
+            ChatMessage::system("instructions"),
+            ChatMessage::user("[Alice] hello"),
+            marked(
+                "Work finished in another thread ...",
+                FrameworkMessage::HiddenMessage,
+            ),
+            ChatMessage::tool("c-1", "ok"),
+        ]));
+        let line: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&path).expect("the record").trim())
+                .expect("one JSON line");
+        let _ = std::fs::remove_file(&path);
+        let messages = line["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2]["framework"], "hidden_message");
+        for i in [0, 1, 3] {
+            assert!(messages[i].get("framework").is_none(), "{}", messages[i]);
+        }
     }
 }
