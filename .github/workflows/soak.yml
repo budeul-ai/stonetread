@@ -1,0 +1,51 @@
+name: Soak
+
+# The test step of CI, several times side by side on the hosted runners, started by hand
+# (`gh workflow run soak.yml`). A test that depends on timing passes on a fast machine and
+# fails now and then on the two slow cores of a runner; one run of CI shows at most one such
+# test, this shows how many there are.
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # The server options of compose.yaml, as in ci.yml.
+      - name: Start MySQL
+        run: |
+          docker run -d --name stonetread-mysql -p 127.0.0.1:3316:3306 \
+            -e MYSQL_ROOT_PASSWORD=stonetread-root \
+            docker.io/library/mysql:9.7.4 \
+            --character-set-server=utf8mb4 \
+            --collation-server=utf8mb4_0900_ai_ci \
+            --default-time-zone=+00:00 \
+            --sql-mode=STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY \
+            --max-connections=1000 \
+            --innodb-redo-log-capacity=1G
+      - run: cargo nextest run --workspace --exclude stonetread-py --no-run
+      - name: Wait for MySQL
+        run: |
+          for _ in $(seq 60); do
+            docker exec stonetread-mysql mysql -uroot -pstonetread-root -h127.0.0.1 -e 'SELECT 1' >/dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          docker logs stonetread-mysql
+          exit 1
+      - run: cargo t --no-fail-fast
+        env:
+          STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
+          STONETREAD_REQUIRE_MYSQL: "1"
