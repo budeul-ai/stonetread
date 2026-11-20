@@ -56,6 +56,13 @@ jobs:
       - run: scripts/schema-checks.sh
         env:
           MYSQL: docker exec -i stonetread-mysql mysql -uroot -pstonetread-root
+      # exports.rs asks rustdoc to build the facade alone in CARGO_TARGET_TMPDIR/exports-doc.
+      # Compile its dependencies before nextest starts the test's 120-second clock.
+      - name: Prepare the isolated rustdoc tree for the public API check
+        run: cargo doc --locked --offline -p stonetread --no-deps --all-features --target-dir target/tmp/exports-doc
+        env:
+          STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
+          STONETREAD_REQUIRE_MYSQL: "1"
       # Every test runs even after a failure, so one run shows everything that fails here.
       - run: cargo t --no-fail-fast
         env:
