@@ -22,7 +22,7 @@ cli --name Alice send "$T" alice "@ops The code word for this job is TEAPOT-42; 
 grep -c 'TOOL_CALL_START' "$VAR/s11-a.out" | sed 's/^/tool calls on the screen: /'
 grep -E 'RUN_FINISHED|RUN_ERROR' "$VAR/s11-a.out"
 echo "final answer: $(grep -o 'TEXT_MESSAGE_CONTENT msg=[^ ]* .*' "$VAR/s11-a.out" | sed 's/.*msg=[^ ]* //' | tr -d '"\n' | tail -c 400)"
-echo "-- compactions:"; sql "SELECT c.agent_key, c.through_seq, LENGTH(c.summary), LEFT(REPLACE(c.summary, '\n', ' '), 300) FROM st_compactions c JOIN st_threads t ON c.thread_id=t.id WHERE t.thread_key='$T'"
+echo "-- compactions:"; sql "SELECT c.agent_key, c.through_seq, LENGTH(c.summary), LEFT(REPLACE(c.summary, '\n', ' '), 300) FROM st_compactions c JOIN st_threads t ON c.scope_id=t.id WHERE t.thread_key='$T'"
 sql "SHOW COLUMNS FROM st_compactions" | cut -f1 | tr '\n' ' '; echo
 jruns "$A" "$T"
 after=$(cat "$VAR"/model-requests-desk-*.jsonl | wc -l | tr -d ' ')

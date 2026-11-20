@@ -1,16 +1,15 @@
-"""`@tool` (brief 3.5): the twins of the facade's `tool_macro.rs`, and the Python-only rules (the
-hints the macro has no counterpart for, ruling 7.26; the worker thread of a `def` tool, 7.9)."""
+"""`@tool`: the twins of the facade's `tool_macro.rs`, and the Python-only rules (the
+hints the macro has no counterpart for; the worker thread of a `def` tool, 7.9)."""
 
 from __future__ import annotations
 
-import sys
 import threading
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, TypedDict
 
 import pytest
 
-from stonetread import Agent, Answer, Gate, MemoryStore, Message, Runtime, Tool, ToolContext, ToolError, tool
+from stonetread import Agent, Answer, GateDecision, MemoryStore, Message, Runtime, Tool, ToolContext, ToolError, tool
 from stonetread.testing import Call, ScriptedProvider, Text, tool_context
 
 
@@ -33,10 +32,10 @@ async def send_mail(ctx: ToolContext, to: str, subject: str, body: str) -> str:
     return "sent"
 
 
-def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> Gate:
+def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
     if args["amount"] > 10_000_000:
-        return Gate.deny("너무 많다")
-    return Gate.open()
+        return GateDecision.deny("너무 많다")
+    return GateDecision.open()
 
 
 @tool(approval=True, gate=transfer_gate)
@@ -133,6 +132,14 @@ async def test_approval_and_gate_together_take_the_stricter() -> None:
     assert told is not None and "너무 많다" in told
 
 
+def test_gate_decisions_display_the_public_result_type() -> None:
+    assert GateDecision.__name__ == "GateDecision"
+    assert repr(GateDecision.open()) == "GateDecision.open()"
+    assert repr(GateDecision.approval("send?", remember="mail")) == 'GateDecision.approval("send?", remember="mail")'
+    assert repr(GateDecision.input("date?", {"type": "string"})) == 'GateDecision.input("date?", ..)'
+    assert repr(GateDecision.deny("closed")) == 'GateDecision.deny("closed")'
+
+
 def test_idempotent_marks_the_tool() -> None:
     assert memory_read.is_idempotent
     assert not memory_write.is_idempotent
@@ -142,11 +149,11 @@ def test_idempotent_marks_the_tool() -> None:
 async def test_a_gate_sees_the_arguments() -> None:
     seen: list[dict[str, Any]] = []
 
-    def gate(args: dict[str, Any], ctx: ToolContext) -> Gate:
+    def gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
         seen.append(args)
         if args["amount"] > 100_000:
-            return Gate.approval(f"{args['to']}에게 {args['amount']}원?")
-        return Gate.open()
+            return GateDecision.approval(f"{args['to']}에게 {args['amount']}원?")
+        return GateDecision.open()
 
     @tool(gate=gate)
     async def gated(to: str, amount: int) -> str:
@@ -166,12 +173,12 @@ async def test_arguments_that_do_not_fit_fail_the_call_with_a_message() -> None:
 
 
 @pytest.mark.asyncio
-async def test_arguments_that_do_not_fit_open_the_gate_and_run_nothing() -> None:
+async def test_arguments_that_do_not_fit_are_refused_before_the_gate() -> None:
     gated: list[Any] = []
 
-    def never(args: dict[str, Any], ctx: ToolContext) -> Gate:
+    def never(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
         gated.append(args)
-        return Gate.deny("never")
+        return GateDecision.deny("never")
 
     @tool(gate=never)
     async def gate_only(ctx: ToolContext, amount: int) -> str:
@@ -179,9 +186,9 @@ async def test_arguments_that_do_not_fit_open_the_gate_and_run_nothing() -> None
         ctx.data["calls"].append(amount)
         return str(amount)
 
-    # The gate is not asked: the misfit opens it, and the call then fails before the function.
+    # The gate is not asked and invalid arguments cannot reach the function.
     kind, _ = await decide(gate_only, {"amount": "a lot"})
-    assert kind == "open"
+    assert kind == "deny"
     assert gated == []
     calls, ctx = counted()
     with pytest.raises(ToolError) as caught:
@@ -293,8 +300,8 @@ async def test_a_plain_def_tool_runs_in_a_worker_thread() -> None:
 
 
 def test_an_async_gate_is_a_type_error() -> None:
-    async def slow_gate(args: dict[str, Any], ctx: ToolContext) -> Gate:
-        return Gate.open()
+    async def slow_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+        return GateDecision.open()
 
     async def f(city: str) -> str:
         """하나."""
@@ -407,6 +414,9 @@ async def test_a_pydantic_model_is_validated_and_given_as_the_model() -> None:
     assert isinstance(received[0], Person)
 
 
+type Tree = list[Tree] | int
+
+
 @pytest.mark.asyncio
 async def test_a_model_that_refers_to_itself_is_read_and_a_recursive_alias_is_refused() -> None:
     pydantic = pytest.importorskip("pydantic")
@@ -425,14 +435,10 @@ async def test_a_model_that_refers_to_itself_is_read_and_a_recursive_alias_is_re
     tree = {"name": "a", "children": [{"name": "b", "children": [{"name": "c"}]}]}
     assert await count.call(tool_context("assistant"), {"tree": tree}) == "3"
 
-    if sys.version_info < (3, 12):
-        return  # the `type` statement is 3.12's
-    namespace: dict[str, Any] = {}
-    exec("type Tree = list[Tree] | int", namespace)  # noqa: S102 - 3.12 syntax in a 3.11 file
     with pytest.raises(TypeError, match="has the type Tree, which @tool does not read"):
 
         @tool
-        async def walk(tree: namespace["Tree"]) -> str:  # type: ignore[valid-type,name-defined]
+        async def walk(tree: Tree) -> str:
             """걷는다."""
             return "x"
 
@@ -607,5 +613,5 @@ async def test_tool_function_takes_a_hand_written_schema_with_gate_and_approval(
         Tool.function("x", "y", schema, send, gate=lambda_async)  # type: ignore[arg-type]
 
 
-async def lambda_async(args: Any, ctx: ToolContext) -> Gate:
-    return Gate.open()
+async def lambda_async(args: Any, ctx: ToolContext) -> GateDecision:
+    return GateDecision.open()

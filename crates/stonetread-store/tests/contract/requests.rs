@@ -270,6 +270,22 @@ pub async fn r5_starts_after_an_unknown_run_is_run_not_found_and_stores_nothing(
     let refused = h.store.request_run(request, &quiet).await.unwrap_err();
     assert_eq!(refused.code(), ErrorCode::RunNotFound);
     assert_eq!(h.store.thread(&thread("t-1")).await.unwrap(), None);
+    assert_eq!(
+        h.store
+            .conversation(&thread("t-1"))
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::ThreadNotFound
+    );
+    // Another process can create the same key after the rollback. The first process
+    // must read that committed row, including the messages stored by the other process.
+    let mut retry = new_run("t-1", "r-1", AGENT, Some(KIM));
+    retry.messages.push(said("m-new", "다시 시작"));
+    h.second.request_run(retry, &quiet).await.unwrap();
+    let read = h.store.conversation(&thread("t-1")).await.unwrap();
+    assert_eq!(read.messages.len(), 1);
+    assert_eq!(read.messages[0].id, "m-new");
 
     queued(h, "t-2", "r-1", AGENT, Some(KIM)).await;
     let mut request = new_run("t-2", "r-2", AGENT, Some(LEE));
@@ -293,7 +309,7 @@ pub async fn r6_stored_messages_are_told_through_the_plan(h: &Harness) {
     h.store.request_run(request, &plan).await.unwrap();
 
     let moment = recorder.moment();
-    assert_eq!(moment.thread_id, thread("t-1"));
+    assert_eq!(moment.scope, thread("t-1"));
     assert_eq!(moment.running_run, None);
     assert_eq!(moment.finished_status, None);
     let [ThreadNews::Messages { messages: told }] = moment.news.as_slice() else {
@@ -392,4 +408,159 @@ pub async fn r5_starts_after_a_merged_run_waits_for_the_run_it_merged_into(h: &H
     h.store.request_run(follows, &quiet).await.unwrap();
 
     assert_eq!(run(h, "t-1", "w-1").await.starts_after, Some("r-0".into()));
+}
+
+/// Rollback after input insertion, and replay on another worker after a successful commit.
+pub async fn atomic_response_reservation(h: &Harness) {
+    let input = |id: &str| {
+        stonetread_core::ThreadInput::new("t-1")
+            .by(KIM)
+            .messages([said(id, id)])
+            .client_tools([])
+    };
+    let recorder = Recorder::default();
+    let plan = recorder.news();
+    let first = h
+        .store
+        .record_response(input("m1"), AGENT.into(), "reserved".into(), &plan)
+        .await
+        .unwrap();
+    assert_eq!(first.response_run.unwrap().status, RunStatus::Queued);
+    let before = events(h, "t-1").await;
+    // An injected candidate-id collision fails the reservation after the new message and its
+    // events have been written inside the transaction.
+    let err = h
+        .store
+        .record_response(input("m2"), AGENT.into(), "reserved".into(), &plan)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Internal);
+    assert_eq!(messages(h, "t-1").await.len(), 1);
+    assert_eq!(events(h, "t-1").await, before);
+    let replay = h
+        .second
+        .record_response(input("m1"), AGENT.into(), "retry".into(), &plan)
+        .await
+        .unwrap();
+    assert!(replay.response_run.is_none());
+    assert_eq!(events(h, "t-1").await, before);
+    let (a, b) = tokio::join!(
+        h.store
+            .record_response(input("m2"), AGENT.into(), "two".into(), &plan),
+        h.second
+            .record_response(input("m2"), OTHER_AGENT.into(), "three".into(), &plan)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a.response_run.is_some(), b.response_run.is_some());
+    assert_eq!(messages(h, "t-1").await.len(), 2);
+}
+
+/// A failure reserving the ordinary reply must roll back even the grant and carrier for an approval.
+pub async fn atomic_mixed_response_rolls_back_approval(h: &Harness) {
+    use super::build::{approval_remembering, call_of, question_of, runs};
+    use stonetread_core::{GrantQuery, Remember};
+    ended_on(
+        h,
+        "mixed",
+        "asking",
+        Some(KIM),
+        "call",
+        approval_remembering("call", "mail.send", false),
+    )
+    .await;
+    let input = answering(
+        "mixed",
+        KIM,
+        vec![Answer::approve("call").remember(Remember::Thread)],
+    )
+    .client_tools([])
+    .messages([said("ordinary", "also respond")]);
+    let before = (
+        messages(h, "mixed").await,
+        events(h, "mixed").await,
+        question_of(h, "mixed", "call").await,
+        call_of(h, "mixed", "call").await,
+    );
+    let err = h
+        .store
+        .record_response(
+            input.clone(),
+            OTHER_AGENT.into(),
+            "asking".into(),
+            &Recorder::default().news(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Internal);
+    assert_eq!(
+        (
+            messages(h, "mixed").await,
+            events(h, "mixed").await,
+            question_of(h, "mixed", "call").await,
+            call_of(h, "mixed", "call").await
+        ),
+        before
+    );
+    none(&h.store.grants(&GrantQuery::new()).await.unwrap());
+    assert_eq!(runs(h, "mixed").await.len(), 1);
+    let accepted = h
+        .second
+        .record_response(input, OTHER_AGENT.into(), "fresh".into(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(accepted.input.continued.len(), 1);
+    assert_eq!(accepted.response_run.unwrap().agent, OTHER_AGENT);
+    assert_eq!(h.store.grants(&GrantQuery::new()).await.unwrap().len(), 1);
+}
+
+/// Absorption is an all-or-nothing edit of the queue and its accompanying input.
+pub async fn absorbed_dependency_must_leave_the_queue_acyclic(h: &Harness) {
+    queued(h, "t-1", "a", AGENT, Some(KIM)).await;
+    let mut dependent = new_run("t-1", "b", OTHER_AGENT, Some(KIM));
+    dependent.starts_after = Some("a".into());
+    h.store.request_run(dependent, &quiet).await.unwrap();
+    let mut update = new_run("t-1", "c", AGENT, Some(KIM));
+    update.starts_after = Some("b".into());
+    update.messages.push(said("new", "atomic"));
+    let error = h.second.request_run(update, &quiet).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    none(&messages(h, "t-1").await);
+    assert_eq!(run(h, "t-1", "a").await.starts_after, None);
+    assert_eq!(run(h, "t-1", "b").await.starts_after, Some("a".into()));
+}
+
+pub async fn tracked_question_message_retries_preserve_the_original_answer(h: &Harness) {
+    use super::build::{answer_message, input, posted_and_finished};
+    use stonetread_core::ResponseSubmission;
+    posted_and_finished(h, "reply-proof", "r", Some(KIM), "ask").await;
+    let submission = |text: &str| {
+        let mut req = input("reply-proof", KIM).client_tools([]);
+        req.messages.push(answer_message("reply", "ask:q1", text));
+        req.submission = Some(ResponseSubmission {
+            user_ids: vec!["reply".into()],
+            question_replies: vec![("reply".into(), "ask:q1".into(), text.into())],
+            ..ResponseSubmission::default()
+        });
+        req
+    };
+    let initial = h
+        .store
+        .record_response(submission("morning"), AGENT.into(), "first".into(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(initial.input.answer_messages.len(), 1);
+    for id in ["first", "again"] {
+        let duplicate = h
+            .second
+            .record_response(submission("morning"), AGENT.into(), id.into(), &quiet)
+            .await
+            .unwrap();
+        assert_eq!(duplicate.request_runs, initial.request_runs);
+        let bad = h
+            .second
+            .record_response(submission("evening"), AGENT.into(), id.into(), &quiet)
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code(), ErrorCode::InvalidArgument);
+    }
 }

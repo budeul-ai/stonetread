@@ -1,10 +1,14 @@
-# The parity inventory (phase 9 brief 5.8): which Rust scenarios have a Python twin, which are
+# The parity inventory: which Rust scenarios have a Python twin, which are
 # Rust only and why, which Python tests have no Rust twin and why. tests/test_parity.py checks it;
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_example_quickstart.py::test_quickstart_runs_with_a_scripted_model"
 rust = "crates/stonetread/tests/example_quickstart.rs::quickstart_runs_with_a_scripted_model"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_quickstart.py::test_the_quickstart_server_answers_an_ag_ui_request"
+rust = "crates/stonetread/tests/example_quickstart.rs::the_quickstart_server_answers_an_ag_ui_request"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_example_quickstart.py::test_the_streamed_frames_of_the_page_print_text_and_the_tool"
@@ -149,6 +153,22 @@ rust = "crates/stonetread/tests/example_server.rs::post_runs_reads_a_body_plain_
 [[pair]]
 python = "crates/stonetread-py/tests/test_example_server.py::test_shut_down_is_503"
 rust = "crates/stonetread/tests/example_server.rs::shut_down_is_503"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_the_one_agent_handler_streams_the_run_as_sse"
+rust = "crates/stonetread/tests/example_server.rs::the_one_agent_handler_streams_the_run_as_sse"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_the_one_agent_handler_with_after_starts_after_that_event"
+rust = "crates/stonetread/tests/example_server.rs::the_one_agent_handler_with_after_starts_after_that_event"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_the_one_agent_handler_answers_403_to_an_answer_that_is_not_allowed"
+rust = "crates/stonetread/tests/example_server.rs::the_one_agent_handler_answers_403_to_an_answer_that_is_not_allowed"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_the_one_agent_messages_handler_stores_and_starts_a_run"
+rust = "crates/stonetread/tests/example_server.rs::the_one_agent_messages_handler_stores_and_starts_a_run"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_example_memory.py::test_the_resolver_stacks_the_layers_in_order"
@@ -329,6 +349,10 @@ rust = "crates/stonetread/tests/example_testing.rs::a_scripted_provider_out_of_s
 [[pair]]
 python = "crates/stonetread-py/tests/test_example_testing.py::test_run_start_builds_a_run_start_for_a_resolver"
 rust = "crates/stonetread/tests/example_testing.rs::run_start_builds_a_run_start_for_a_resolver"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_a_message_sent_while_the_model_answers_waits_for_the_next_run"
+rust = "crates/stonetread/tests/example_testing.rs::a_message_sent_while_the_model_answers_waits_for_the_next_run"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_toolset_tool_waits_for_approval"
@@ -520,7 +544,7 @@ rust = "crates/stonetread/tests/observer.rs::observers_delivered_returns_at_once
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_observer.py::test_observers_delivered_after_shutdown_with_nothing_left_is_ok"
-rust = "crates/stonetread/tests/observer.rs::observers_delivered_after_shutdown_with_nothing_left_is_ok"
+rust = "crates/stonetread/tests/observer.rs::a_ready_observer_is_delivered_once_and_stays_delivered_after_shutdown"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_tool_without_ctx_takes_its_arguments"
@@ -557,10 +581,6 @@ rust = "crates/stonetread/tests/tool_macro.rs::a_gate_sees_the_typed_arguments"
 [[pair]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_arguments_that_do_not_fit_fail_the_call_with_a_message"
 rust = "crates/stonetread/tests/tool_macro.rs::arguments_that_do_not_fit_fail_the_call_with_a_message"
-
-[[pair]]
-python = "crates/stonetread-py/tests/test_tool_decorator.py::test_arguments_that_do_not_fit_open_the_gate_and_run_nothing"
-rust = "crates/stonetread/tests/tool_macro.rs::arguments_that_do_not_fit_open_the_gate_and_run_nothing"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_each_supported_type_has_its_schema"
@@ -618,6 +638,14 @@ rust = "crates/stonetread/tests/example_operations.rs::the_settings_of_the_page_
 python = "crates/stonetread-py/tests/test_mysql.py::test_a_runtime_on_a_database_without_the_schema_says_to_migrate"
 rust = "crates/stonetread/tests/runtime.rs::a_runtime_on_a_database_without_the_schema_says_to_migrate"
 
+[[pair]]
+python = "crates/stonetread-py/tests/test_streams.py::test_cancelled_watch_read_precedes_one_final_deletion"
+rust = "crates/stonetread/tests/runtime.rs::a_deleted_thread_is_told_once_and_dropped_from_the_watch"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_respond.py::test_respond_replay_reads_the_same_committed_response"
+rust = "crates/stonetread/tests/respond.rs::a_request_with_nothing_new_starts_no_run_and_still_gets_a_stream"
+
 [[rust_only]]
 rust = "crates/stonetread/tests/example_client_tools.rs::the_client_tool_clock_does_not_run_while_an_interrupt_is_open"
 why = "moves the clock (feature testing)"
@@ -655,16 +683,16 @@ rust = "crates/stonetread/tests/example_operations.rs::an_after_position_that_wa
 why = "prunes events with the store's own method"
 
 [[rust_only]]
+rust = "crates/stonetread/tests/example_server.rs::the_same_request_sent_twice_is_answered_once"
+why = "Replays the same request through the multi-agent HTTP route and counts routed runs; the Python replay test calls the single-agent Runtime.respond API directly."
+
+[[rust_only]]
 rust = "crates/stonetread/tests/example_server.rs::post_runs_takes_a_long_threads_request"
 why = "the 1 MiB body limit is agui::Input's (axum)"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/example_server.rs::the_error_table_of_the_page_maps_each_code"
-why = "the Python server page has no error table (reported); test_shut_down_is_503 checks the one row it needs"
-
-[[rust_only]]
-rust = "crates/stonetread/tests/example_testing.rs::a_message_sent_while_the_model_answers_waits_for_the_next_run"
-why = "needs a model reply paused mid-answer (Pause is Rust only, 7.34)"
+why = "the FastAPI suite checks selected status mappings through real endpoints"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/example_tools.rs::an_unanswered_transfer_approval_expires_after_an_hour"
@@ -672,7 +700,7 @@ why = "moves the clock (feature testing)"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/example_tools.rs::a_retry_question_is_answered_no_and_the_call_stays_unknown"
-why = "kills a runtime (feature testing); tools.md block 2 is type-checked only"
+why = "exercises the Rust runtime kill hook during an in-flight transfer"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/hooks.rs::a_gate_written_as_an_async_closure_is_taken"
@@ -731,10 +759,6 @@ rust = "crates/stonetread/tests/observer.rs::an_observer_row_left_by_another_pro
 why = "needs an observer row another process left"
 
 [[rust_only]]
-rust = "crates/stonetread/tests/observer.rs::an_observer_that_answers_at_once_returns_a_ready_future"
-why = "a Rust closure form"
-
-[[rust_only]]
 rust = "crates/stonetread/tests/observer.rs::observers_delivered_names_an_observer_that_panicked"
 why = "a Rust panic"
 
@@ -752,11 +776,11 @@ why = "reads a lease owner from the store"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/runtime.rs::cancel_of_a_merged_runs_handle_stops_the_run_it_merged_into"
-why = "needs a paused model reply (Pause is Rust only, 7.34)"
+why = "Waits for the stored merged state and cancels the active run through the merged request handle; the Python merge example does not cancel."
 
 [[rust_only]]
 rust = "crates/stonetread/tests/runtime.rs::cancelling_the_carrier_stops_the_step"
-why = "needs a paused model reply (Pause is Rust only, 7.34)"
+why = "Cancels a queued approval continuation while another agent holds the thread and checks that the tool never executes."
 
 [[rust_only]]
 rust = "crates/stonetread/tests/runtime.rs::a_runtime_builds_on_a_pool_made_from_pool_options"
@@ -780,7 +804,7 @@ why = "a builder method called twice; Python's store= is one keyword"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/runtime.rs::run_handle_of_a_merged_run_follows_it"
-why = "needs a run merged at its next step, which a paused model reply makes (Pause is Rust only, 7.34)"
+why = "Checks that a handle loaded by the merged request ID follows the original run to its result."
 
 [[rust_only]]
 rust = "crates/stonetread/tests/runtime.rs::an_empty_client_tool_list_offers_none"
@@ -788,7 +812,7 @@ why = "its Python twin is the second case of test_runtime.py::test_a_run_given_n
 
 [[rust_only]]
 rust = "crates/stonetread/tests/runtime.rs::a_carrier_only_narrows_the_asking_runs_client_tools"
-why = "needs a model reply paused mid-answer (Pause is Rust only, 7.34)"
+why = "Checks that the approval continuation uses the intersection of its offered tools and the original list, with the original tool definitions."
 
 [[rust_only]]
 rust = "crates/stonetread/tests/runtime.rs::a_carrier_made_through_receive_only_narrows_the_asking_runs_client_tools"
@@ -799,11 +823,23 @@ rust = "crates/stonetread/tests/runtime.rs::the_tool_result_limit_cuts_what_the_
 why = "waits: ContextPolicy(tool_result_limit=) (S12) comes after sync point 1, with its twin a_long_tool_result_reaches_the_model_cut_to_the_limit"
 
 [[rust_only]]
-rust = "crates/stonetread/tests/shutdown.rs::shutdown_signal_waits_without_a_signal"
-why = "the Rust shutdown_signal helper; Python has handle_signals (test_signals.py)"
+rust = "crates/stonetread/tests/runtime.rs::observer_retry_for_out_of_range_is_invalid_argument"
+why = "Checks both endpoints and both invalid sides of the observer retry duration range; the Python suite passes a valid duration but does not test these bounds."
 
 [[rust_only]]
-rust = "crates/stonetread/tests/shutdown.rs::shutdown_signal_completes_on_sigterm"
+rust = "crates/stonetread/tests/runtime.rs::a_run_stores_one_content_event_per_message_per_write_cycle"
+why = "Uses Rust manual flush ticks and direct store event reads to count persistent writes per cycle."
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::an_approved_calls_result_is_the_tools_own_output_with_who_allowed_it"
+why = "Checks exact output and approval attribution across the model, the stored message, and the AG-UI snapshot; the Python receive test checks the model and stored message only."
+
+[[rust_only]]
+rust = "crates/stonetread/tests/runtime.rs::a_message_that_says_how_a_call_came_to_run_is_refused"
+why = "Checks rejection and lack of persistence when append or run is given application-authored approval attribution; there is no matching Python regression test."
+
+[[rust_only]]
+rust = "crates/stonetread/tests/shutdown.rs::shutdown_signal_waits_without_a_signal"
 why = "the Rust shutdown_signal helper; Python has handle_signals (test_signals.py)"
 
 [[rust_only]]
@@ -820,15 +856,39 @@ why = "a Rust clone; a Python Runtime is one object"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/shutdown.rs::while_shutting_down_a_request_is_stored_and_not_started"
-why = "needs a shutdown held open by a paused model reply (Pause is Rust only, 7.34)"
+why = "Checks run admission and append during the shutdown window with a paused run, then verifies queued work persists without starting."
 
 [[rust_only]]
 rust = "crates/stonetread/tests/shutdown.rs::while_shutting_down_answers_and_stops_work"
-why = "needs a shutdown held open by a paused model reply (Pause is Rust only, 7.34)"
+why = "Checks approval and cancellation calls during the shutdown window and reads the corresponding stored question and run states."
 
 [[rust_only]]
 rust = "crates/stonetread/tests/shutdown.rs::open_streams_say_closing_on_shutdown"
 why = "waits: the stonetread.closing tests of brief 2.11 (D3) come after sync point 1"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/sigterm.rs::shutdown_signal_completes_on_sigterm"
+why = "the Rust shutdown_signal helper; Python has handle_signals (test_signals.py)"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/testing_helpers.rs::tick_tail_delivers_the_live_frames_under_manual_ticks"
+why = "Uses Rust manual tail ticks to prove a live frame waits for the next explicit poll."
+
+[[rust_only]]
+rust = "crates/stonetread/tests/testing_helpers.rs::scripted_toolset_marks_the_idempotent_tools"
+why = "Reads the Rust toolset listing directly and compares marked and unmarked entries; the Python gate test checks the flag on a marked entry only."
+
+[[rust_only]]
+rust = "crates/stonetread/tests/testing_helpers.rs::tick_lease_renews_the_lease_of_a_held_run"
+why = "Advances the Rust test clock and reads the stored lease before and after an explicit lease tick."
+
+[[rust_only]]
+rust = "crates/stonetread/tests/testing_helpers.rs::a_suspended_runtime_writes_nothing_until_it_is_resumed"
+why = "Uses Rust TestControl suspension and resumption to prevent all runtime store writes while the scripted reply completes."
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::arguments_that_do_not_fit_open_the_gate_and_run_nothing"
+why = "the Rust macro reports typed argument failures in the tool executor"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/tool_macro.rs::a_tools_array_of_two_macro_tools_compiles"
@@ -855,8 +915,20 @@ rust = "crates/stonetread/tests/tool_macro.rs::a_non_literal_doc_comment_is_take
 why = "a Rust attribute form"
 
 [[python_only]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_zero_cursor_replays_the_first_event"
+why = "checks FastAPI query precedence and Last-Event-ID parsing for zero"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_example_server.py::test_events_reports_a_deleted_thread_before_streaming"
+why = "checks that the Python stream is opened before ASGI response headers"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_example_memory.py::test_feed_keeps_the_same_run_id_in_different_threads"
+why = "The Python feed example keys entries by thread and run when two users choose the same run ID."
+
+[[python_only]]
 python = "crates/stonetread-py/tests/test_example_operations.py::test_the_policies_of_the_fragments_build"
-why = "the Rust compiler checks the page's fragments 5 and 6; Python builds them at run time"
+why = "checks the Python agent's output speed and context policy after construction"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_start_twice_and_a_second_start_after_shutdown_are_runtime_errors"
@@ -880,11 +952,19 @@ why = "the Python ToolContext.emit and ToolEvent (brief 3.5); the facade has no 
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_a_gate_input_is_read_by_the_tool_as_ctx_input"
-why = "the Python Gate.input and ctx.input (brief 3.5); the facade has no twin of its own"
+why = "the Python GateDecision.input and ctx.input (brief 3.5); the facade has no twin of its own"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_returning_something_else_refuses_the_call"
 why = "a Rust gate cannot return a wrong type (ruling 7.31)"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_gate_decisions_display_the_public_result_type"
+why = "the Python class name and repr are part of the binding's public API"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_arguments_that_do_not_fit_are_refused_before_the_gate"
+why = "Python validation must refuse before a stateful validator could return different arguments to the body"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_an_unsupported_hint_is_a_type_error_pointing_to_tool_function"
@@ -940,7 +1020,7 @@ why = "the Rust macro has no Literal, dict or model parameter yet (brief 8.G18)"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_model_that_refers_to_itself_is_read_and_a_recursive_alias_is_refused"
-why = "Python's own hints (P1): a pydantic model that refers to itself, and a 3.12 type alias that does; the macro reads Rust types"
+why = "Python's own hints (P1): a pydantic model that refers to itself, and a recursive type alias; the macro reads Rust types"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_nested_model_definitions_are_hoisted_to_the_root"

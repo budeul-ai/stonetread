@@ -21,7 +21,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-# In-process MCP servers of both revisions for the tests.
+# In-process MCP 2026-07-28 servers for the tests.
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 # Whole runs through the engine (tests/through_the_engine*.rs).
 stonetread-engine = { workspace = true, features = ["testing"] }

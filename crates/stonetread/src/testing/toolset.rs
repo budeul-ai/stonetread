@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::{
-    Author, Gate, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
-    ToolsetOutput, ToolsetTool,
+    Author, GateDecision, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError,
+    ToolsetListing, ToolsetOutput, ToolsetTool,
 };
 
-type ToolsetGateFn = dyn Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync;
+type ToolsetGateFn = dyn Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync;
 
 /// A toolset for tests: fixed tools, fixed results, the calls it received. Takes the options
 /// `McpToolset` takes (`gate`, `idempotent`, `account`, `account_owner`); without a gate every
@@ -97,7 +97,7 @@ impl ScriptedToolset {
     #[must_use]
     pub fn gate(
         mut self,
-        f: impl Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync + 'static,
+        f: impl Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync + 'static,
     ) -> Self {
         self.gate = Some(Arc::new(f));
         self
@@ -148,11 +148,11 @@ impl Toolset for ScriptedToolset {
         Box::pin(futures::future::ready(Ok(ToolsetListing::new(tools))))
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> Gate {
+    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> GateDecision {
         match &self.gate {
             Some(gate) => gate(tool, cx),
             // The trait's default, as `McpToolset` has it.
-            None => Gate::approval(format!("Run {}__{}?", self.name, tool.name())),
+            None => GateDecision::approval(format!("Run {}__{}?", self.name, tool.name())),
         }
     }
 

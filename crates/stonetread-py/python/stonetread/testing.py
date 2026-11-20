@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from . import _native
-from ._native import ScriptedProvider, ScriptedToolset, ToolContext
+from ._native import Pause, ScriptedProvider, ScriptedToolset, ToolContext
 from ._records import (
     Call,
     ChatMessage,
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Call",
     "ChatMessage",
+    "Pause",
     "Reply",
     "ScriptedProvider",
     "ScriptedRequest",

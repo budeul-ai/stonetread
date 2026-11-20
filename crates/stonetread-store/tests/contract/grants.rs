@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use chrono::TimeDelta;
 use stonetread_core::{
     Answer, Author, ErrorCode, Grant, GrantLookup, GrantQuery, NewGrant, Remember, ThreadId,
     ToolCallStatus, ToolCallUpdate,
 };
+use time::Duration as TimeDelta;
 
 use super::Harness;
 use super::build::{
@@ -25,21 +25,21 @@ async fn threads(h: &Harness) {
     queued(h, "t-4", "r-1", AGENT, Some(KIM)).await;
 }
 
-fn narrow(thread_id: &ThreadId) -> NewGrant {
+fn narrow(thread: &ThreadId) -> NewGrant {
     NewGrant::new(NOTE, "notion.write")
         .account(ACCOUNT)
         .requested_by(MINSU)
-        .thread(thread_id)
+        .thread(thread)
         .granted_by("user:jiyoung")
 }
 
-fn lookup(account: Option<&str>, requested_by: Option<&str>, thread_id: &str) -> GrantLookup {
+fn lookup(account: Option<&str>, requested_by: Option<&str>, scope: &str) -> GrantLookup {
     GrantLookup {
         agent: NOTE.into(),
         key: "notion.write".into(),
         account: account.map(Into::into),
         requested_by: requested_by.map(Author::new),
-        thread_id: thread_id.into(),
+        scope: scope.into(),
     }
 }
 
@@ -51,7 +51,11 @@ async fn find(h: &Harness, lookup: GrantLookup) -> Option<Grant> {
 /// different does not match. Check group 19 (what a grant matches).
 pub async fn g1_a_grant_matches_its_agent_key_account_requester_and_thread(h: &Harness) {
     threads(h).await;
-    let granted = h.store.put_grant(narrow(&thread("t-3"))).await.unwrap();
+    let granted = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap();
 
     assert_eq!(
         find(h, lookup(Some(ACCOUNT), Some(MINSU), "t-3")).await,
@@ -75,12 +79,23 @@ pub async fn g1_a_grant_matches_its_agent_key_account_requester_and_thread(h: &H
     let mut other_key = lookup(Some(ACCOUNT), Some(MINSU), "t-3");
     other_key.key = "notion.delete".into();
     assert_eq!(find(h, other_key).await, None);
+    assert_eq!(
+        h.store
+            .grants(&GrantQuery::new().thread(&ThreadId::from("t-3 ")))
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidId
+    );
 }
 
 /// G1: the account is compared byte for byte. Check group 19 (what a grant matches).
 pub async fn g1_the_account_is_compared_byte_for_byte(h: &Harness) {
     threads(h).await;
-    h.store.put_grant(narrow(&thread("t-3"))).await.unwrap();
+    h.store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap();
     assert_eq!(
         find(h, lookup(Some("Jiyoung@example.com"), Some(MINSU), "t-3")).await,
         None
@@ -93,14 +108,14 @@ pub async fn g1_a_run_nobody_asked_for_matches_only_a_grant_for_anyone(h: &Harne
     threads(h).await;
     let for_minsu = NewGrant::new(NOTE, "notion.write")
         .requested_by(MINSU)
-        .thread(&thread("t-4"))
+        .thread(&ThreadId::from("t-4"))
         .granted_by("user:jiyoung");
     h.store.put_grant(for_minsu).await.unwrap();
     assert_eq!(find(h, lookup(None, None, "t-4")).await, None);
     assert!(find(h, lookup(None, Some(MINSU), "t-4")).await.is_some());
     let for_anyone = NewGrant::new(NOTE, "notion.write")
         .any_requester()
-        .thread(&thread("t-4"))
+        .thread(&ThreadId::from("t-4"))
         .granted_by("user:jiyoung");
     h.store.put_grant(for_anyone).await.unwrap();
 
@@ -134,7 +149,7 @@ pub async fn g1_no_account_and_an_empty_account_are_the_same(h: &Harness) {
     let base = || {
         NewGrant::new(NOTE, "calendar.write")
             .requested_by(MINSU)
-            .thread(&thread("t-3"))
+            .thread(&ThreadId::from("t-3"))
             .granted_by("user:jiyoung")
     };
     let first = h.store.put_grant(base().account("")).await.unwrap();
@@ -156,7 +171,7 @@ pub async fn g1_no_account_and_an_empty_account_are_the_same(h: &Harness) {
 pub async fn g1_an_expired_grant_no_longer_matches(h: &Harness) {
     threads(h).await;
     h.store
-        .put_grant(narrow(&thread("t-3")).expires_in(Duration::from_secs(60)))
+        .put_grant(narrow(&ThreadId::from("t-3")).expires_in(Duration::from_secs(60)))
         .await
         .unwrap();
     assert!(
@@ -192,10 +207,14 @@ pub async fn g2_the_narrower_grant_wins(h: &Harness) {
         .unwrap();
     let here_for_anyone = h
         .store
-        .put_grant(base().any_requester().thread(&thread("t-3")))
+        .put_grant(base().any_requester().thread(&ThreadId::from("t-3")))
         .await
         .unwrap();
-    let here_for_minsu = h.store.put_grant(narrow(&thread("t-3"))).await.unwrap();
+    let here_for_minsu = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap();
 
     assert_eq!(
         find(h, lookup(Some(ACCOUNT), Some(MINSU), "t-3")).await,
@@ -219,9 +238,13 @@ pub async fn g2_the_narrower_grant_wins(h: &Harness) {
 /// thread; putting it again renews that row. Check group 20 (one live row).
 pub async fn g3_one_live_row_per_five_things_renewed_not_duplicated(h: &Harness) {
     threads(h).await;
-    let first = h.store.put_grant(narrow(&thread("t-3"))).await.unwrap();
+    let first = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap();
     let month = Duration::from_hours(30 * 24);
-    let again = narrow(&thread("t-3"))
+    let again = narrow(&ThreadId::from("t-3"))
         .granted_by("user:admin")
         .expires_in(month);
     let before = h.store.now().await.unwrap();
@@ -250,12 +273,20 @@ pub async fn g3_one_live_row_per_five_things_renewed_not_duplicated(h: &Harness)
 /// G3: a revoked row does not stand in the way of a new one. Check group 21 (revoked).
 pub async fn g3_a_revoked_row_does_not_stand_in_the_way(h: &Harness) {
     threads(h).await;
-    let first = h.store.put_grant(narrow(&thread("t-3"))).await.unwrap();
+    let first = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap();
     h.store
         .revoke_grant(first.id, &"user:jiyoung".into())
         .await
         .unwrap();
-    let second = h.store.put_grant(narrow(&thread("t-3"))).await.unwrap();
+    let second = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap();
 
     assert_ne!(second.id, first.id);
     let all = h
@@ -275,7 +306,7 @@ pub async fn g3_a_revoked_row_does_not_stand_in_the_way(h: &Harness) {
 pub async fn g4_a_grant_must_say_whose_and_where(h: &Harness) {
     threads(h).await;
     let base = || NewGrant::new(NOTE, "notion.write").granted_by("user:jiyoung");
-    let t3 = thread("t-3");
+    let t3 = ThreadId::from("t-3");
     for refused in [
         base().thread(&t3),
         base().requested_by(MINSU),
@@ -328,15 +359,30 @@ pub async fn g1_an_account_with_a_trailing_space_is_another_account(h: &Harness)
 /// `THREAD_DELETED`; an archived thread takes one.
 pub async fn g4_a_grant_names_a_thread_that_is_there_and_not_deleted(h: &Harness) {
     threads(h).await;
-    let unknown = h.store.put_grant(narrow(&thread("t-9"))).await.unwrap_err();
+    let unknown = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-9")))
+        .await
+        .unwrap_err();
     assert_eq!(unknown.code(), ErrorCode::ThreadNotFound);
     h.store.archive_thread(&thread("t-4")).await.unwrap();
-    h.store.put_grant(narrow(&thread("t-4"))).await.unwrap();
+    h.store
+        .put_grant(narrow(&ThreadId::from("t-4")))
+        .await
+        .unwrap();
     h.store.delete_thread(&thread("t-3"), &quiet).await.unwrap();
-    let deleted = h.store.put_grant(narrow(&thread("t-3"))).await.unwrap_err();
+    let deleted = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap_err();
     assert_eq!(deleted.code(), ErrorCode::ThreadDeleted);
     purge_all(h, "t-3", 100).await;
-    let purged = h.store.put_grant(narrow(&thread("t-3"))).await.unwrap_err();
+    let purged = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap_err();
     assert_eq!(purged.code(), ErrorCode::ThreadDeleted);
 
     let kept = h.store.grants(&GrantQuery::new()).await.unwrap();
@@ -383,7 +429,11 @@ pub async fn g4_a_bad_key_account_or_id_is_refused(h: &Harness) {
 /// (revoked).
 pub async fn g5_a_revoked_grant_stays_and_no_longer_matches(h: &Harness) {
     threads(h).await;
-    let granted = h.store.put_grant(narrow(&thread("t-3"))).await.unwrap();
+    let granted = h
+        .store
+        .put_grant(narrow(&ThreadId::from("t-3")))
+        .await
+        .unwrap();
     assert!(
         h.store
             .revoke_grant(granted.id, &"user:jiyoung".into())
@@ -461,4 +511,55 @@ pub async fn g6_purging_removes_the_threads_grants_and_unlinks_the_others(h: &Ha
     assert_eq!(left[0].thread, None);
     assert_eq!(left[0].key, "notion.write");
     assert_eq!(left[0].question_id, None);
+}
+
+pub async fn history_retention_preserves_live_grants_and_observer_cost_history(h: &Harness) {
+    use stonetread_core::{ModelCallFinish, RunStatus};
+    let grant = |key: &str| {
+        NewGrant::new(AGENT, key)
+            .requested_by(KIM)
+            .granted_by(KIM)
+            .every_thread()
+    };
+    h.store.put_grant(grant("active")).await.unwrap();
+    let old = h.store.put_grant(grant("revoked")).await.unwrap();
+    h.store
+        .revoke_grant(old.id, &Author::new(KIM))
+        .await
+        .unwrap();
+    let mut writer = running(h, "record", "r", AGENT, Some(KIM)).await;
+    let input = writer.begin_step(&*h.store, 1, false).await;
+    let mut finish = super::build::finish(RunStatus::Succeeded);
+    finish.model_call = Some(ModelCallFinish {
+        id: input.model_call_id,
+        usage: stonetread_core::Usage::default(),
+        usage_estimated: false,
+        detail: None,
+    });
+    finish.observers.push("pending".into());
+    writer.finish(&*h.store, finish).await;
+    let cutoff = h.store.now().await.unwrap() + TimeDelta::DAY;
+    assert_eq!(
+        h.store.prune_history(None, Some(cutoff), 5).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        h.store.prune_history(Some(cutoff), None, 1).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        h.store.prune_history(Some(cutoff), None, 10).await.unwrap(),
+        0
+    );
+    assert_eq!(h.store.model_calls(&writer.run).await.unwrap().len(), 1);
+    h.store
+        .observer_delivered(&writer.run, "pending")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.store.prune_history(None, Some(cutoff), 1).await.unwrap(),
+        1
+    );
+    none(&h.store.model_calls(&writer.run).await.unwrap());
+    assert!(h.store.run(&writer.run).await.unwrap().is_some());
 }

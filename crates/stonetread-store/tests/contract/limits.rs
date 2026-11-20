@@ -26,6 +26,27 @@ fn nested(depth: usize) -> Value {
     value
 }
 
+pub async fn metadata_depth_includes_the_final_message_wrapper(h: &Harness) {
+    let mut accepted = new_run("depth", "accepted", AGENT, Some(KIM));
+    accepted
+        .messages
+        .push(said("ok", "depth 100").metadata("v", nested(98)));
+    h.store.request_run(accepted, &quiet).await.unwrap();
+    let mut refused = new_run("depth", "refused", AGENT, Some(KIM));
+    refused
+        .messages
+        .push(said("too-deep", "depth 101").metadata("v", nested(99)));
+    assert_eq!(
+        h.store
+            .request_run(refused, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(messages(h, "depth").await.len(), 1);
+}
+
 /// M-3: JSON nested deeper than 100 is `INVALID_ARGUMENT` in a flush and in a step, and 100
 /// deep is stored.
 pub async fn limits_json_nested_deeper_than_a_hundred_is_refused(h: &Harness) {

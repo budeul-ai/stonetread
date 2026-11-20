@@ -8,7 +8,6 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Row};
@@ -19,14 +18,23 @@ use stonetread_core::{
     RunRef, RunStatus, StepInput, StepStart, StepWrite, StepWritten, ThreadMoment, ToolCallStart,
     ToolCallStarted, ToolCallStatus, ToolCallUpdate,
 };
+use time::UtcDateTime;
 
 use super::rows::{self, RunRow};
 use super::tx::{Tx, later};
 use super::{MysqlStore, Res};
 use crate::rules::{Miss, judge};
 
-const WRITE_CHECK: &str = "UPDATE st_runs SET write_seq = write_seq + 1 WHERE thread_id = ? \
+const WRITE_CHECK: &str = "UPDATE st_runs SET write_seq = write_seq + 1 WHERE scope_id = ? \
      AND run_key = ? AND attempt = ? AND write_seq = ? AND status = 'running'";
+
+fn unique_key_error(error: sqlx::Error, kind: &str, id: &str) -> super::Failure {
+    if super::number(&error) == Some(1062) {
+        Error::invalid_argument(format!("{kind} `{id}` is already in the thread")).into()
+    } else {
+        error.into()
+    }
+}
 
 /// The thread row, then the write check; `Err(miss)` when the write does not happen. The same
 /// number of statements as the check first: the lock, the clock, the check, the run row.
@@ -37,11 +45,11 @@ async fn checked(
     finishing: bool,
 ) -> Res<std::result::Result<(Tx, RunRow), Miss>> {
     // W7: a run whose thread does not exist is lost.
-    let Some(mut tx) = Tx::thread(store, &run.thread_id).await? else {
+    let Some(mut tx) = Tx::scope(store, &run.scope).await? else {
         return Ok(Err(Miss::Lost));
     };
     let done = sqlx::query(WRITE_CHECK)
-        .bind(tx.thread.id)
+        .bind(tx.scope.id)
         .bind(run.run_id.as_str())
         .bind(fence.attempt)
         .bind(fence.write_seq)
@@ -54,9 +62,9 @@ async fn checked(
     if done.rows_affected() == 0 {
         // W7: a run whose row was purged is lost, as is any other miss the row explains.
         let found: std::result::Result<Option<(u32, u32, String)>, sqlx::Error> = sqlx::query_as(
-            "SELECT attempt, write_seq, status FROM st_runs WHERE thread_id = ? AND run_key = ?",
+            "SELECT attempt, write_seq, status FROM st_runs WHERE scope_id = ? AND run_key = ?",
         )
-        .bind(tx.thread.id)
+        .bind(tx.scope.id)
         .bind(run.run_id.as_str())
         .fetch_optional(&mut *tx.conn)
         .await;
@@ -82,17 +90,18 @@ async fn checked(
 /// whose asking run had this run's requester: the input P1 and B2 read.
 async fn unread_answers(tx: &mut Tx, run: &RunRow) -> Res<Vec<(u64, QuestionId)>> {
     let requester = rows::author_column(run.run.requested_by.as_ref());
-    Ok(tx
-        .questions_where(
-            "q.agent_key = ? AND q.blocking = 0 AND q.status = 'answered' \
-             AND q.read_by_run_id IS NULL AND EXISTS (SELECT 1 FROM st_runs a \
-             WHERE a.id = q.run_id AND a.requested_by = ?)",
-            &[run.run.agent.as_str(), &requester],
-        )
-        .await?
-        .into_iter()
-        .map(|(id, question)| (id, question.question_id))
-        .collect())
+    let rows: Vec<(u64, String)> = sqlx::query_as(
+        "SELECT q.id,q.question_key FROM st_questions q FORCE INDEX (ix_questions_unread)
+         JOIN st_runs original ON original.id=q.run_id
+         WHERE q.scope_id=? AND q.agent_key=? AND q.status='answered' AND q.blocking=0
+           AND q.read_by_run_id IS NULL AND original.requested_by=? ORDER BY q.id",
+    )
+    .bind(tx.scope.id)
+    .bind(run.run.agent.as_str())
+    .bind(requester)
+    .fetch_all(&mut *tx.conn)
+    .await?;
+    Ok(rows.into_iter().map(|(id, key)| (id, key.into())).collect())
 }
 
 async fn mark_read(tx: &mut Tx, answers: &[(u64, QuestionId)], reader: &RunRow) -> Res<()> {
@@ -135,7 +144,7 @@ pub(super) async fn prepare_run(
             .collect();
         let answers = unread_answers(&mut tx, &record).await?;
         mark_read(&mut tx, &answers, &record).await?;
-        let input_through_seq = tx.thread.last_message_seq;
+        let input_through_seq = tx.scope.last_message_seq;
         sqlx::query(
             "UPDATE st_runs SET model = ?, agent_snapshot = ?, input_through_seq = ? WHERE id = ?",
         )
@@ -186,7 +195,7 @@ pub(super) async fn begin_step(
         };
         let mut input_through_seq = record.run.input_through_seq;
         if !answers.is_empty() || merge.is_some() {
-            input_through_seq = tx.thread.last_message_seq;
+            input_through_seq = tx.scope.last_message_seq;
             mark_read(&mut tx, &answers, &record).await?;
             if let Some(merged) = &merge {
                 sqlx::query(
@@ -194,16 +203,16 @@ pub(super) async fn begin_step(
                      WHERE id = ?",
                 )
                 .bind(record.id)
-                .bind(tx.now)
+                .bind(time::OffsetDateTime::from(tx.now))
                 .bind(merged.id)
                 .execute(&mut *tx.conn)
                 .await?;
                 sqlx::query(
-                    "UPDATE st_runs SET starts_after_run_id = ? WHERE thread_id = ? \
+                    "UPDATE st_runs SET starts_after_run_id = ? WHERE scope_id = ? \
                      AND starts_after_run_id = ? AND status = 'queued'",
                 )
                 .bind(record.id)
-                .bind(tx.thread.id)
+                .bind(tx.scope.id)
                 .bind(merged.id)
                 .execute(&mut *tx.conn)
                 .await?;
@@ -245,7 +254,7 @@ async fn add_model_call(
     .bind(input_through_seq)
     .bind(&start.provider)
     .bind(&start.model)
-    .bind(tx.now)
+    .bind(time::OffsetDateTime::from(tx.now))
     .execute(&mut *tx.conn)
     .await?;
     Ok(done.last_insert_id())
@@ -262,7 +271,7 @@ async fn finish_call(tx: &mut Tx, run: &RunRow, finish: ModelCallFinish) -> Res<
     .bind(Json(&finish.usage))
     .bind(finish.usage_estimated)
     .bind(finish.detail.map(Json))
-    .bind(tx.now)
+    .bind(time::OffsetDateTime::from(tx.now))
     .bind(finish.id)
     .bind(run.id)
     .execute(&mut *tx.conn)
@@ -318,13 +327,13 @@ pub(super) async fn write_step(
             for (at, call) in step.tool_calls.into_iter().enumerate() {
                 let ordinal = u16::try_from(at)
                     .map_err(|_| Error::invalid_argument("an assistant message made too many tool calls"))?;
-                // `uq_tool_calls_key` refuses a key the thread has: the step fails (STORE_FAILED).
+                // `uq_tool_calls_key` refuses a key the thread has: the step is refused atomically.
                 sqlx::query(
-                    "INSERT INTO st_tool_calls (thread_id, message_seq, ordinal, tool_call_key, run_id, \
+                    "INSERT INTO st_tool_calls (scope_id, message_seq, ordinal, tool_call_key, run_id, \
                      name, arguments, runs_on, status, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
                 )
-                .bind(tx.thread.id)
+                .bind(tx.scope.id)
                 .bind(message_seq)
                 .bind(ordinal)
                 .bind(call.tool_call_id.as_str())
@@ -332,9 +341,9 @@ pub(super) async fn write_step(
                 .bind(&call.name)
                 .bind(&call.arguments)
                 .bind(call.runs_on.as_str())
-                .bind(tx.now)
+                .bind(time::OffsetDateTime::from(tx.now))
                 .execute(&mut *tx.conn)
-                .await?;
+                .await.map_err(|error| unique_key_error(error, "tool call", call.tool_call_id.as_str()))?;
             }
         }
         let events = tx.append_events(Some(record.id), step.events).await?;
@@ -376,9 +385,9 @@ pub(super) async fn start_tool_calls(
 /// "기억한 승인으로 실행할 때").
 async fn start_call(tx: &mut Tx, start: ToolCallStart) -> Res<ToolCallStarted> {
     let found: Option<(String, u8)> = sqlx::query_as(
-        "SELECT status, retries FROM st_tool_calls WHERE thread_id = ? AND tool_call_key = ?",
+        "SELECT status, retries FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
     )
-    .bind(tx.thread.id)
+    .bind(tx.scope.id)
     .bind(start.tool_call_id.as_str())
     .fetch_optional(&mut *tx.conn)
     .await?;
@@ -409,7 +418,7 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart) -> Res<ToolCallStarted> {
     let mut sql = String::from(
         "UPDATE st_tool_calls SET status = 'running', allowed_by = ?, grant_id = ?, \
          started_at = ?, retries = IF(?, 1, retries), error = IF(?, NULL, error), \
-         account = COALESCE(account, ?) WHERE thread_id = ? AND tool_call_key = ? AND status = ?",
+         account = COALESCE(account, ?) WHERE scope_id = ? AND tool_call_key = ? AND status = ?",
     );
     let by_grant = start.allowed_by == AllowedBy::Grant;
     if by_grant {
@@ -418,18 +427,18 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart) -> Res<ToolCallStarted> {
     let mut update = sqlx::query(AssertSqlSafe(sql))
         .bind(start.allowed_by.as_str())
         .bind(start.grant_id.map(|grant| grant.0))
-        .bind(tx.now)
+        .bind(time::OffsetDateTime::from(tx.now))
         .bind(start.retry)
         // S4: a retry starts with no error: this attempt gives its own.
         .bind(start.retry)
         .bind(start.account)
-        .bind(tx.thread.id)
+        .bind(tx.scope.id)
         .bind(start.tool_call_id.as_str())
         .bind(current.as_str());
     if by_grant {
         update = update
             .bind(start.grant_id.map(|grant| grant.0))
-            .bind(tx.now);
+            .bind(time::OffsetDateTime::from(tx.now));
     }
     let done = update.execute(&mut *tx.conn).await?;
     Ok(if done.rows_affected() == 1 {
@@ -467,15 +476,15 @@ async fn insert_question(
     run: &RunRow,
     new: NewQuestion,
     blocking: bool,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<UtcDateTime>,
 ) -> Res<()> {
     sqlx::query(
-        "INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, blocking, \
+        "INSERT INTO st_questions (question_key, scope_id, run_id, agent_key, kind, blocking, \
          gates_call, tool_call_key, body, status, expires_at, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
     )
     .bind(new.question_id.as_str())
-    .bind(tx.thread.id)
+    .bind(tx.scope.id)
     .bind(run.id)
     .bind(run.run.agent.as_str())
     .bind(new.kind.as_str())
@@ -487,10 +496,11 @@ async fn insert_question(
             .map(|call| call.as_str().to_owned()),
     )
     .bind(Json(&new.body))
-    .bind(expires_at)
-    .bind(tx.now)
+    .bind(expires_at.map(time::OffsetDateTime::from))
+    .bind(time::OffsetDateTime::from(tx.now))
     .execute(&mut *tx.conn)
-    .await?;
+    .await
+    .map_err(|error| unique_key_error(error, "question", new.question_id.as_str()))?;
     Ok(())
 }
 
@@ -539,30 +549,26 @@ pub(super) async fn save_compaction(
     let result: Res<_> = async {
         // M1, `uq_compactions_through`: the same thread, agent and range again does not write
         // the summary again.
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM st_compactions WHERE thread_id = ? AND agent_key = ? \
-             AND through_seq = ?)",
+        // Rebuilding an invalidated legacy compaction at the same cut replaces it once.
+        // A valid compaction remains immutable.
+        sqlx::query(
+            "INSERT INTO st_compactions (scope_id, agent_key, through_seq, summary, detail, run_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?) AS incoming
+             ON DUPLICATE KEY UPDATE
+             summary = IF(context_usable,st_compactions.summary,incoming.summary),
+             detail = IF(context_usable,st_compactions.detail,incoming.detail),
+             run_id = IF(context_usable,st_compactions.run_id,incoming.run_id),
+             created_at = IF(context_usable,st_compactions.created_at,incoming.created_at), context_usable = TRUE",
         )
-        .bind(tx.thread.id)
+        .bind(tx.scope.id)
         .bind(compaction.agent.as_str())
         .bind(compaction.through_seq)
-        .fetch_one(&mut *tx.conn)
+        .bind(&compaction.summary)
+        .bind(Json(&compaction.detail))
+        .bind(record.id)
+        .bind(time::OffsetDateTime::from(tx.now))
+        .execute(&mut *tx.conn)
         .await?;
-        if !exists {
-            sqlx::query(
-                "INSERT INTO st_compactions (thread_id, agent_key, through_seq, summary, detail, \
-                 run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(tx.thread.id)
-            .bind(compaction.agent.as_str())
-            .bind(compaction.through_seq)
-            .bind(&compaction.summary)
-            .bind(Json(&compaction.detail))
-            .bind(record.id)
-            .bind(tx.now)
-            .execute(&mut *tx.conn)
-            .await?;
-        }
         // Its model call row is finished even when the summary was there already (M3).
         if let Some(finish) = compaction.model_call {
             finish_call(&mut tx, &record, finish).await?;
@@ -618,16 +624,6 @@ pub(super) async fn finish_run(
     finish: RunFinish,
     plan: EventPlan<'_>,
 ) -> Res<Fenced<RunFinished>> {
-    if !matches!(
-        finish.status,
-        RunStatus::Succeeded | RunStatus::Interrupted | RunStatus::Failed | RunStatus::Cancelled
-    ) {
-        return Err(Error::invalid_argument(format!(
-            "a run finishes succeeded, interrupted, failed or cancelled, not {}",
-            finish.status.as_str()
-        ))
-        .into());
-    }
     let (mut tx, record) = match checked(store, run, fence, true).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
@@ -668,14 +664,14 @@ pub(super) async fn finish_run(
         };
         // F1: the plan sees this run still in progress, and this run's new interrupts.
         let moment = ThreadMoment {
-            thread_id: tx.thread.key.clone(),
+            scope: tx.scope.key.clone(),
             running_run: tx.running_run_key().await?,
             open_interrupts: tx.open_interrupts().await?,
             news: Vec::new(),
             finished_status: Some(finish.status),
         };
         let terminal = tx.append_events(Some(record.id), plan(&moment)).await?;
-        let last_event_seq = tx.thread.last_event_seq;
+        let last_event_seq = tx.scope.last_event_seq;
         let first_event_seq = record
             .run
             .first_event_seq
@@ -736,17 +732,19 @@ async fn close_run(
     .bind(finish.error.map(|error| error.message().to_owned()))
     .bind(summary.map(Json))
     .bind(Json(finish.totals))
-    .bind(tx.now)
-    .bind(tx.thread.last_event_seq)
+    .bind(time::OffsetDateTime::from(tx.now))
+    .bind(tx.scope.last_event_seq)
     .bind(first_event_seq)
     .bind(record.id)
     .execute(&mut *tx.conn)
     .await?;
-    sqlx::query("UPDATE st_threads SET running_run_id = NULL WHERE id = ? AND running_run_id = ?")
-        .bind(tx.thread.id)
-        .bind(record.id)
-        .execute(&mut *tx.conn)
-        .await?;
+    sqlx::query(
+        "UPDATE st_execution_scopes SET running_run_id = NULL WHERE id = ? AND running_run_id = ?",
+    )
+    .bind(tx.scope.id)
+    .bind(record.id)
+    .execute(&mut *tx.conn)
+    .await?;
     Ok(())
 }
 
@@ -768,9 +766,9 @@ async fn write_contents(
     observer_hold: Duration,
 ) -> Res<()> {
     if let Some(state) = state {
-        sqlx::query("UPDATE st_threads SET state = ? WHERE id = ?")
+        sqlx::query("UPDATE st_execution_scopes SET state = ? WHERE id = ? AND deleted_at IS NULL")
             .bind(Json(state))
-            .bind(tx.thread.id)
+            .bind(tx.scope.id)
             .execute(&mut *tx.conn)
             .await?;
     }
@@ -778,11 +776,11 @@ async fn write_contents(
         // The one rewrite of a message row storage.md allows.
         sqlx::query(
             "UPDATE st_messages SET body = JSON_SET(body, '$.activity.content', CAST(? AS JSON)) \
-             WHERE thread_id = ? AND for_agent_key = '' AND message_key = ? AND role = 'activity' \
+             WHERE scope_id = ? AND for_agent_key = '' AND message_key = ? AND role = 'activity' \
              AND JSON_CONTAINS_PATH(body, 'one', '$.activity')",
         )
         .bind(Value::Object(content.clone()).to_string())
-        .bind(tx.thread.id)
+        .bind(tx.scope.id)
         .bind(message_id.as_str())
         .execute(&mut *tx.conn)
         .await?;
@@ -796,8 +794,8 @@ async fn write_contents(
         )
         .bind(record.id)
         .bind(observer)
-        .bind(next_attempt_at)
-        .bind(tx.now)
+        .bind(time::OffsetDateTime::from(next_attempt_at))
+        .bind(time::OffsetDateTime::from(tx.now))
         .execute(&mut *tx.conn)
         .await?;
     }
@@ -838,7 +836,7 @@ async fn add_questions(
     for new in questions {
         if tx.question(new.question_id.as_str()).await?.is_some() {
             // `uq_questions_key`: the whole finish fails.
-            return Err(Error::store(format!(
+            return Err(Error::invalid_argument(format!(
                 "question `{}` is already in the thread",
                 new.question_id
             ))
@@ -853,11 +851,11 @@ async fn add_questions(
                 "awaiting_approval"
             };
             sqlx::query(
-                "UPDATE st_tool_calls SET status = ? WHERE thread_id = ? AND tool_call_key = ? \
+                "UPDATE st_tool_calls SET status = ? WHERE scope_id = ? AND tool_call_key = ? \
                  AND status IN ('pending', 'unknown')",
             )
             .bind(waits)
-            .bind(tx.thread.id)
+            .bind(tx.scope.id)
             .bind(call.as_str())
             .execute(&mut *tx.conn)
             .await?;
@@ -872,21 +870,24 @@ async fn add_questions(
     // F5: the client tool clock runs only while the thread has no pending interrupt.
     if tx.interrupt_count().await? > 0 {
         sqlx::query(
-            "UPDATE st_questions SET expires_at = NULL WHERE thread_id = ? AND status = 'pending' \
+            "UPDATE st_questions SET expires_at = NULL WHERE scope_id = ? AND status = 'pending' \
              AND kind = 'client_tool'",
         )
-        .bind(tx.thread.id)
+        .bind(tx.scope.id)
         .execute(&mut *tx.conn)
         .await?;
     } else if !new_client_tools.is_empty() {
         let sql = format!(
-            "UPDATE st_questions SET expires_at = ? WHERE thread_id = ? AND question_key IN ({})",
-            super::tx::marks(new_client_tools.len())
+            "UPDATE st_questions SET expires_at = ? WHERE scope_id = ? AND question_key IN ({})",
+            super::tx::text_members(new_client_tools.len())
         );
         let mut update = sqlx::query(AssertSqlSafe(sql))
-            .bind(later(tx.now, client_tool_timeout))
-            .bind(tx.thread.id);
-        let new_client_tools = super::tx::padded(new_client_tools);
+            .bind(time::OffsetDateTime::from(later(
+                tx.now,
+                client_tool_timeout,
+            )))
+            .bind(tx.scope.id);
+        let new_client_tools = super::tx::text_parameters(new_client_tools);
         for key in &new_client_tools {
             update = update.bind(key.as_str());
         }
@@ -927,15 +928,7 @@ pub(super) async fn flush_events(
             empty.run.run_id
         )));
     }
-    let mut threads = Vec::new();
-    for batch in &batches {
-        match store.thread_row_id(&batch.run.thread_id).await {
-            Ok(id) => threads.push(id),
-            Err(super::Failure::Db(error)) => return Err(store.failed(error).await),
-            Err(super::Failure::Contract(error)) => return Err(error),
-        }
-    }
-    let scripts = flush_scripts(flush_statements(&batches, &threads, store.clock.micros()));
+    let scripts = flush_scripts(flush_statements(&batches, store.clock.micros()));
     let began = std::time::Instant::now();
     let mut tried = 0;
     loop {
@@ -987,7 +980,7 @@ const SCRIPT_BUDGET: usize = 16 * 1024 * 1024;
 /// transaction, and two cycles take their thread rows in one order. A batch's events go in as
 /// few multi-row inserts as the size budget allows. The variables keep each batch's index, so
 /// the last `SELECT` answers in the order the batches came.
-fn flush_statements(batches: &[EventBatch], threads: &[Option<u64>], offset: i64) -> Vec<String> {
+fn flush_statements(batches: &[EventBatch], offset: i64) -> Vec<String> {
     let now = format!("(UTC_TIMESTAMP(6) + INTERVAL {offset} MICROSECOND)");
     // `READ COMMITTED` for this transaction, whatever pool the connection came from (an
     // application's may be at `REPEATABLE READ`), at no cost: it is part of the round trip.
@@ -996,18 +989,20 @@ fn flush_statements(batches: &[EventBatch], threads: &[Option<u64>], offset: i64
         "START TRANSACTION".to_owned(),
     ];
     let mut order: Vec<usize> = (0..batches.len()).collect();
-    order.sort_by_key(|&i| (threads[i], i));
+    order.sort_by_key(|&i| (batches[i].run.scope.storage_key(), i));
     for i in order {
         let batch = &batches[i];
         // A thread that does not exist: no row can match, and the batch is lost (W7).
-        let thread = threads[i].unwrap_or(0);
+        let thread = format!("@thread{i}");
+        let scope_key = literal(&batch.run.scope.storage_key(), "ascii");
         let run_key = literal(batch.run.run_id.as_str(), "ascii");
         let n = batch.events.len();
         // The thread row first (`INTO` a variable: no result set), then the write check.
         statements.extend([
-            format!("SELECT id FROM st_threads WHERE id = {thread} FOR UPDATE INTO @thread{i}"),
+            format!("SET @thread{i} = NULL"),
+            format!("SELECT id FROM st_execution_scopes WHERE scope_key = {scope_key} FOR UPDATE INTO @thread{i}"),
             format!(
-                "UPDATE st_runs SET write_seq = write_seq + 1 WHERE thread_id = {thread} \
+                "UPDATE st_runs SET write_seq = write_seq + 1 WHERE scope_id = {thread} \
                  AND run_key = {run_key} AND attempt = {attempt} AND write_seq = {write_seq} \
                  AND status = 'running'",
                 attempt = batch.fence.attempt,
@@ -1015,15 +1010,15 @@ fn flush_statements(batches: &[EventBatch], threads: &[Option<u64>], offset: i64
             ),
             format!("SET @ok{i} = ROW_COUNT()"),
             format!(
-                "SET @run{i} = (SELECT id FROM st_runs WHERE thread_id = {thread} \
+                "SET @run{i} = (SELECT id FROM st_runs WHERE scope_id = {thread} \
                  AND run_key = {run_key})"
             ),
             format!(
                 "SET @row{i} = (SELECT CONCAT(attempt, ',', write_seq, ',', status) \
-                 FROM st_runs WHERE thread_id = {thread} AND run_key = {run_key})"
+                 FROM st_runs WHERE scope_id = {thread} AND run_key = {run_key})"
             ),
             format!(
-                "UPDATE st_threads SET last_event_seq = LAST_INSERT_ID(last_event_seq + {n}), \
+                "UPDATE st_execution_scopes SET last_event_seq = LAST_INSERT_ID(last_event_seq + {n}), \
                  oldest_event_at = COALESCE(oldest_event_at, {now}) \
                  WHERE id = {thread} AND @ok{i} = 1"
             ),
@@ -1031,7 +1026,7 @@ fn flush_statements(batches: &[EventBatch], threads: &[Option<u64>], offset: i64
         ]);
         // One insert of many rows (a row constructor each), cut where the budget says.
         let head = format!(
-            "INSERT INTO st_events (thread_id, seq, run_id, event_type, payload, created_at) \
+            "INSERT INTO st_events (scope_id, seq, run_id, event_type, payload, created_at) \
              SELECT {thread}, @last{i} - v.back, @run{i}, v.event_type, \
              CAST(v.payload AS JSON), {now} FROM (VALUES "
         );
@@ -1119,7 +1114,9 @@ async fn flush_on(
             // After a lock wait timeout the transaction is still open; after a deadlock InnoDB
             // rolled it back already. Either way nothing of it stays: a connection whose
             // rollback fails is closed, not given back with the script's transaction open.
-            if sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.is_err() {
+            if sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.is_err()
+                || super::read_only(&error)
+            {
                 conn.close_on_drop();
             }
             return Err(error);

@@ -1,6 +1,5 @@
-//! The ending (phase 7 brief 2.10): `shutdown_signal()` (review A8), the `Drop` of the last
-//! Runtime (review F1/Q6), and the three phases of a Runtime as `SHUT_DOWN` sees them (review
-//! Q3): running; shutting down (`shutdown()` called, not returned); shut down.
+//! The ending: `shutdown_signal()`, the `Drop` of the last
+//! Runtime, and the three phases of a Runtime as `SHUT_DOWN` sees them: running; shutting down (`shutdown()` called, not returned); shut down.
 //!
 //! Lint allowances for the tests: `clippy::unwrap_used`.
 
@@ -92,7 +91,7 @@ async fn shutting_down(runtime: &Runtime) {
     .await;
 }
 
-// ---- shutdown_signal (review A8) ----
+// ---- shutdown_signal ----
 
 // `shutdown_signal_completes_on_sigterm` is in tests/sigterm.rs, a test binary of its own: it
 // sends SIGTERM to its process, which would end this test's wait under plain `cargo test`,
@@ -104,7 +103,7 @@ async fn shutdown_signal_waits_without_a_signal() {
     assert!(waited.is_err(), "it completed without a signal");
 }
 
-// ---- the Drop of the last Runtime (review F1/Q6) ----
+// ---- the Drop of the last Runtime ----
 
 /// The reviewer's probe (`review-probes/tests/zombie.rs`): a Runtime dropped without
 /// `shutdown()` takes no more runs. `new` works one run at a time; while it is busy, a queued
@@ -131,11 +130,11 @@ async fn a_dropped_runtime_takes_no_more_runs() -> stonetread::Result<()> {
         .build()
         .await?;
     let first = new
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("하나")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("하나")))
         .await?;
     within("the model", held.entered()).await;
     let second = new
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("둘")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("둘")))
         .await?;
     // A Runtime that still worked would take the queued run now; `new` is busy.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -248,7 +247,7 @@ async fn dropping_a_clone_keeps_the_runtime() -> stonetread::Result<()> {
         .await?;
     drop(runtime.clone());
     let result = runtime
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("있니")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("있니")))
         .await?
         .wait()
         .await?;
@@ -266,7 +265,7 @@ async fn a_drop_after_shutdown_logs_nothing() -> stonetread::Result<()> {
         .build()
         .await?;
     runtime
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("해 줘")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("해 줘")))
         .await?
         .wait()
         .await?;
@@ -279,9 +278,9 @@ async fn a_drop_after_shutdown_logs_nothing() -> stonetread::Result<()> {
     Ok(())
 }
 
-// ---- SHUT_DOWN (review Q3) ----
+// ---- SHUT_DOWN ----
 
-/// Phase 2: a request is stored and queued, not started here; another process, or this one
+/// During shutdown, new requests queue for another process or for this process
 /// after a restart, carries it on. The run in progress finishes its step; it was the last, so
 /// the run is finished here.
 #[tokio::test]
@@ -295,7 +294,7 @@ async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread
         .build()
         .await?;
     let working = runtime
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("하나")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("하나")))
         .await?;
     within("the model", held.entered()).await;
     let stopping = {
@@ -303,7 +302,7 @@ async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread
         tokio::spawn(async move { runtime.shutdown().await })
     };
     shutting_down(&runtime).await;
-    // A new subscription or watch is `SHUT_DOWN` already (dogfooding D3; phase 6 2.7).
+    // A new subscription or watch is `SHUT_DOWN` already.
     let other = ThreadId::generate();
     assert_eq!(
         code_of(runtime.subscribe(&other, Subscribe::join()).await),
@@ -335,11 +334,11 @@ async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread
     held.release();
     within("the shutdown", stopping).await.unwrap();
     // The run in progress finished its step, which was its last: the leaving process finishes
-    // it (dogfooding S7/S10, the lead's ruling) rather than handing it over.
+    // it rather than handing it over.
     let record = MemoryStore::run(&store, &working.run_ref()).await?.unwrap();
     assert_eq!(record.status, RunStatus::Succeeded);
     let written: Vec<String> = runtime
-        .stored_messages(&working.thread_id)
+        .stored_messages(working.conversation_id().unwrap())
         .await?
         .iter()
         .map(|m| m.text().to_owned())
@@ -363,7 +362,7 @@ async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread
     Ok(())
 }
 
-/// Phase 2: answers are stored, and stops work (a stop ends the run that holds the shutdown).
+/// During shutdown, answers are stored and stops can end the run holding the shutdown.
 #[tokio::test]
 async fn while_shutting_down_answers_and_stops_work() -> stonetread::Result<()> {
     let store = MemoryStore::new();
@@ -413,8 +412,7 @@ async fn while_shutting_down_answers_and_stops_work() -> stonetread::Result<()> 
     Ok(())
 }
 
-/// Phase 3: every call that needs the engine answers `SHUT_DOWN`, one case per row of the
-/// brief's table.
+/// After shutdown, calls requiring the engine return `SHUT_DOWN`.
 #[tokio::test]
 async fn after_shutdown_each_call_that_needs_the_engine_is_shut_down() -> stonetread::Result<()> {
     let provider = ScriptedProvider::new().then_text("끝");
@@ -505,7 +503,7 @@ async fn after_shutdown_each_call_that_needs_the_engine_is_shut_down() -> stonet
     Ok(())
 }
 
-/// Phase 3: the store reads still work: they read the store, not the engine.
+/// After shutdown, callers can still read the store.
 #[tokio::test]
 async fn after_shutdown_the_store_reads_still_work() -> stonetread::Result<()> {
     let provider = ScriptedProvider::new().then_text("끝");
@@ -545,7 +543,7 @@ async fn a_wait_in_flight_returns_shut_down() -> stonetread::Result<()> {
         .build()
         .await?;
     let run = runtime
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("해 줘")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("해 줘")))
         .await?;
     within("the model", held.entered()).await;
     let waiting = tokio::spawn(async move { run.wait().await });
@@ -573,14 +571,14 @@ async fn a_wait_after_shutdown_gives_a_finished_runs_result() -> stonetread::Res
         .build()
         .await?;
     let finished = runtime
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("하나")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("하나")))
         .await?;
     wait_until("the first run to finish", || async {
         finished.current_status().await.unwrap() == RunStatus::Succeeded
     })
     .await;
     let unfinished = runtime
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("둘")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("둘")))
         .await?;
     within("the model", held.entered()).await;
     runtime.shutdown().await;
@@ -599,7 +597,7 @@ async fn current_status_works_after_shutdown() -> stonetread::Result<()> {
         .build()
         .await?;
     let run = runtime
-        .run(RunRequest::new(&ThreadId::generate(), "assistant").message(user("해 줘")))
+        .run(RunRequest::new(ThreadId::generate(), "assistant").message(user("해 줘")))
         .await?;
     run.wait().await?;
     runtime.shutdown().await;
@@ -608,7 +606,7 @@ async fn current_status_works_after_shutdown() -> stonetread::Result<()> {
     Ok(())
 }
 
-// ---- dogfooding D3/S14: open streams say why they close ----
+// ---- open streams say why they close ----
 
 /// Reads frames until none comes for 50 ms (the stream is waiting), and returns them.
 async fn drained(subscription: &mut Subscription) -> Vec<Frame> {

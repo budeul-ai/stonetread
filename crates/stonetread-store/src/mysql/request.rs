@@ -15,21 +15,55 @@ pub(super) async fn request_run(
     request: NewRun,
     plan: EventPlan<'_>,
 ) -> Res<RunRequested> {
-    let mut tx = Tx::thread_or_new(store, &request.thread_id).await?;
+    let mut tx = Tx::scope_or_new(store, &request.scope).await?;
     let result = request_in(&mut tx, request, plan).await;
     tx.finish(result).await
 }
 
-async fn request_in(tx: &mut Tx, request: NewRun, plan: EventPlan<'_>) -> Res<RunRequested> {
+pub(super) async fn request_in(
+    tx: &mut Tx,
+    request: NewRun,
+    plan: EventPlan<'_>,
+) -> Res<RunRequested> {
     tx.refuse_closed()?;
+    // This transaction holds the scope lock even on the first admission. Workers can
+    // therefore compare and persist the original input without racing an initial insert.
+    let admission = request
+        .scope
+        .standalone_root()
+        .map(|_| crate::rules::standalone_admission(&request))
+        .transpose()?;
     // R2: asking again with a run id the thread has attaches to that run.
     if let Some(existing) = tx.run(&request.run_id).await? {
+        if let Some(admission) = admission {
+            let stored: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT standalone_admission FROM st_execution_scopes WHERE id = ?",
+            )
+            .bind(tx.scope.id)
+            .fetch_one(&mut *tx.conn)
+            .await?;
+            let stored = stored
+                .map(|bytes| {
+                    bytes
+                        .try_into()
+                        .map_err(|_| Error::store("invalid standalone admission digest"))
+                })
+                .transpose()?;
+            crate::rules::check_standalone_replay(&request, admission, stored)?;
+        }
         return Ok(RunRequested {
             how: RequestOutcome::Existing,
             run: existing.run,
             stored: Vec::new(),
-            last_message_seq: tx.thread.last_message_seq,
+            last_message_seq: tx.scope.last_message_seq,
         });
+    }
+    if let Some(admission) = admission {
+        sqlx::query("UPDATE st_execution_scopes SET standalone_admission = ? WHERE id = ?")
+            .bind(admission.as_slice())
+            .bind(tx.scope.id)
+            .execute(&mut *tx.conn)
+            .await?;
     }
     // R5.
     let starts_after = match &request.starts_after {
@@ -60,7 +94,7 @@ async fn request_in(tx: &mut Tx, request: NewRun, plan: EventPlan<'_>) -> Res<Ru
         (RequestOutcome::Absorbed, queued.run.run_id)
     } else {
         let run = crate::rules::queued_run(
-            tx.thread.key.clone(),
+            tx.scope.key.clone(),
             request.run_id,
             request.agent,
             request.requested_by,
@@ -83,7 +117,7 @@ async fn request_in(tx: &mut Tx, request: NewRun, plan: EventPlan<'_>) -> Res<Ru
     let Some(run) = tx.run(&run_id).await? else {
         return Err(crate::rules::requested_run_missing().into());
     };
-    let last_message_seq = tx.thread.last_message_seq;
+    let last_message_seq = tx.scope.last_message_seq;
     Ok(RunRequested {
         how,
         run: run.run,
@@ -111,9 +145,26 @@ async fn absorb(
     if let Some(tools) = &request.client_tools {
         kept.client_tools = Some(tools.clone());
     }
-    let after = starts_after
-        .filter(|after| queued.run.continues.is_none() && after.id != queued.id)
-        .map(|after| after.id);
+    let dependency =
+        starts_after.filter(|after| queued.run.continues.is_none() && after.id != queued.id);
+    if let Some(after) = dependency {
+        let mut seen = std::collections::HashSet::from([queued.run.run_id.clone()]);
+        crate::rules::check_dependency(&mut seen, &after.run.run_id)?;
+        let mut next = after
+            .run
+            .starts_after
+            .clone()
+            .filter(|_| after.run.status == RunStatus::Queued);
+        while let Some(id) = next {
+            crate::rules::check_dependency(&mut seen, &id)?;
+            next = tx
+                .run_lean(&id)
+                .await?
+                .filter(|row| row.run.status == RunStatus::Queued)
+                .and_then(|row| row.run.starts_after);
+        }
+    }
+    let after = dependency.map(|after| after.id);
     sqlx::query(
         "UPDATE st_runs SET request = ?, starts_after_run_id = COALESCE(?, starts_after_run_id) \
          WHERE id = ?",
@@ -130,19 +181,15 @@ async fn absorb(
 /// absorbed it, followed to its end.
 async fn waited_for(tx: &mut Tx, named: &RunId) -> Res<RunRow> {
     let Some(mut run) = tx.run(named).await? else {
-        return Err(Error::run_not_found(&tx.thread.key, named).into());
+        return Err(Error::run_not_found(&tx.scope.key, named).into());
     };
-    // A merged run points at a run made before it, so the chain ends; the bound only guards
-    // against a cycle that no write makes.
-    for _ in 0..64 {
-        let next = match (&run.run.status, &run.run.merged_into) {
-            (RunStatus::Merged, Some(into)) => tx.run(into).await?,
-            _ => None,
-        };
-        match next {
-            Some(next) => run = next,
-            None => break,
-        }
+    let mut seen = std::collections::HashSet::new();
+    while let (RunStatus::Merged, Some(into)) = (&run.run.status, &run.run.merged_into) {
+        crate::rules::check_dependency(&mut seen, &run.run.run_id)?;
+        run = tx
+            .run(into)
+            .await?
+            .ok_or_else(|| Error::run_not_found(&tx.scope.key, into))?;
     }
     Ok(run)
 }

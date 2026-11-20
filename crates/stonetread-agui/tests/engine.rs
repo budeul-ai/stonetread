@@ -1,6 +1,5 @@
-//! Part 2 of phase 6: the groups' rows that need the engine (brief 3.2 to 3.8, 3.13), on logs the
-//! engine writes: phase 3's lifecycle with phase 4's agent loop and a `ScriptedProvider`. Every
-//! test ends with `Engines::finish` (the script used up, never overdrawn, no failed check).
+//! Runs AG-UI scenarios against the real engine with a scripted model.
+//! `Engines::finish` checks that the script was used as expected and that the streams verified.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 mod support;
@@ -10,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde_json::{Value, json};
 use stonetread_core::{
-    Agent, AgentBuilder, Answer, AppGateFn, Author, ErrorCode, Gate, MayAnswerFn, Message, Outcome,
-    PendingQuestion, QuestionQuery, QuestionStatus, RunRequest, RunStatus, Subscribe, ThreadId,
-    ToolCallQuery, ToolCallStatus, ToolSpec, tools::ask_user,
+    Agent, AgentBuilder, Answer, AppGateFn, Author, ErrorCode, ExecutionScope, GateDecision,
+    MayAnswerFn, Message, Outcome, PendingQuestion, QuestionQuery, QuestionStatus, RunRequest,
+    RunStatus, Subscribe, ToolCallQuery, ToolCallStatus, ToolSpec, tools::ask_user,
 };
 use stonetread_engine::RunHandle;
 use stonetread_model_provider::scripted::{Pause, Reply};
@@ -22,8 +21,8 @@ use support::engines::{
 };
 use support::{Backend, check, client, digest, events, json as as_json, to_end, types, until};
 
-fn thread(id: &str) -> ThreadId {
-    ThreadId::from(id)
+fn thread(id: &str) -> ExecutionScope {
+    ExecutionScope::from(id)
 }
 
 /// A person's message.
@@ -73,7 +72,7 @@ fn page() -> ToolSpec {
 }
 
 /// Every frame of a new subscription from the beginning up to the thread's head.
-async fn whole(e: &Engines, pod: usize, t: &ThreadId) -> Vec<stonetread_agui::Frame> {
+async fn whole(e: &Engines, pod: usize, t: &ExecutionScope) -> Vec<stonetread_agui::Frame> {
     let mut subscription = e.pods[pod]
         .subscriptions
         .subscribe(t, Subscribe::beginning())
@@ -129,7 +128,7 @@ fn cards(frames: &[stonetread_agui::Frame]) -> Vec<Value> {
 /// What the store holds equals what a screen holds after `frames`, seeded with `before`.
 async fn holds_the_store(
     e: &Engines,
-    t: &ThreadId,
+    t: &ExecutionScope,
     before: &[ag_ui::Message],
     frames: &[stonetread_agui::Frame],
 ) {
@@ -421,8 +420,7 @@ async fn c13_a_client_tool_result_keeps_the_screens_message_id_through_the_engin
         .position(|m| matches!(m, ag_ui::Message::Assistant(a) if a.tool_calls.iter().flatten().any(|c| c.id.as_str() == call.as_str())))
         .unwrap();
     assert!(ids.iter().position(|id| *id == "tm-1").unwrap() > asked);
-    // The screen's own result says nothing about who let the call through (final-engine-output.md
-    // 2.8): a client tool's result is the screen's own, and carries no `allowedBy`.
+    // The screen's own result carries no `allowedBy`.
     let screen_result = tool_message_of(&shown, call.as_str());
     assert!(
         screen_result["metadata"]["stonetread"]
@@ -451,7 +449,7 @@ fn holding_second_check(tool: &'static str, hold: &Hold) -> Arc<AppGateFn> {
             if n == 2 {
                 hold.wait().await;
             }
-            Ok(Gate::Open)
+            Ok(GateDecision::Open)
         }
         .boxed()
     })
@@ -528,7 +526,7 @@ on_both_stores!(c2_a_persons_message_during_a_run_is_custom_stonetread_message);
 // ---- group D ----
 
 /// The interrupts on the last `RUN_FINISHED` of a `join().until_idle()` stream on pod 0.
-async fn open_on_the_wire(e: &Engines, t: &ThreadId) -> Vec<Value> {
+async fn open_on_the_wire(e: &Engines, t: &ExecutionScope) -> Vec<Value> {
     let mut stream = e
         .a()
         .subscriptions
@@ -614,7 +612,8 @@ async fn d1_an_approval_interrupt_carries_what_is_approved() {
 async fn d2_a_retry_interrupt_offers_no_remember() {
     let hold = Hold::new();
     let (tool, ran) = held_tool("transfer", &hold, false);
-    let tool = tool.gate(|_args, _cx| Gate::approval("Transfer?").remember("bank.transfer"));
+    let tool =
+        tool.gate(|_args, _cx| GateDecision::approval("Transfer?").remember("bank.transfer"));
     let model = Model::new();
     model.then_for("x", Reply::call("transfer", json!({})));
     let e = Setup::new(2, &model)
@@ -662,7 +661,7 @@ async fn d3_an_input_interrupt_carries_its_schema_and_choices() {
     let schema = json!({ "type": "object", "properties": { "env": { "type": "string" } } });
     let wanted = schema.clone();
     let (deploy, _) = gated_tool("deploy", move |_args, _cx| {
-        Gate::input("Which environment?", wanted.clone())
+        GateDecision::input("Which environment?", wanted.clone())
     });
     let model = Model::new();
     model
@@ -711,7 +710,7 @@ async fn d3_an_input_interrupt_carries_its_schema_and_choices() {
 #[tokio::test]
 async fn d4_expires_at_is_rfc3339_utc() {
     let (tool, _) = gated_tool("transfer", |_args, _cx| {
-        Gate::approval("Transfer?").expires_in(std::time::Duration::from_hours(1))
+        GateDecision::approval("Transfer?").expires_in(std::time::Duration::from_hours(1))
     });
     let model = Model::new();
     model.then_for("x", Reply::call("transfer", json!({})));
@@ -730,7 +729,7 @@ async fn d4_expires_at_is_rfc3339_utc() {
     let shown = open_on_the_wire(&e, &t).await;
     let expires = shown[0]["expiresAt"].as_str().unwrap();
     assert!(expires.ends_with('Z'), "{expires}");
-    chrono::DateTime::parse_from_rfc3339(expires).unwrap();
+    time::OffsetDateTime::parse(expires, &time::format_description::well_known::Rfc3339).unwrap();
     e.finish().await;
 }
 
@@ -741,7 +740,7 @@ async fn asks_a_card(
     pods: usize,
     backend: Backend,
     then: Option<Reply>,
-) -> Option<(Engines, ThreadId, String)> {
+) -> Option<(Engines, ExecutionScope, String)> {
     model
         .then_for(
             "x",
@@ -827,7 +826,12 @@ async fn d5_a_card_is_an_activity_message_with_the_question() {
 }
 
 /// The person answers the card through a request: a message naming it.
-async fn answer_the_card(e: &Engines, pod: usize, t: &ThreadId, question: &str) -> Vec<RunHandle> {
+async fn answer_the_card(
+    e: &Engines,
+    pod: usize,
+    t: &ExecutionScope,
+    question: &str,
+) -> Vec<RunHandle> {
     let request = body(
         t,
         json!([{
@@ -921,7 +925,7 @@ on_both_stores!(d7_an_answer_on_one_screen_closes_the_card_on_another_at_once);
 // ---- group R, part 2 ----
 
 /// x and y each wait for an approval of their own call.
-async fn two_approvals(e: &Engines, t: &ThreadId) -> (PendingQuestion, PendingQuestion) {
+async fn two_approvals(e: &Engines, t: &ExecutionScope) -> (PendingQuestion, PendingQuestion) {
     let x = e
         .a()
         .engine
@@ -1037,7 +1041,7 @@ fn route(e: &Engines) -> axum::Router {
                 let engine = engine.clone();
                 let subscriptions = subscriptions.clone();
                 async move {
-                    let thread = ThreadId::from(thread.as_str());
+                    let thread = ExecutionScope::from(thread.as_str());
                     let read =
                         stonetread_agui::read_request(engine.store().as_ref(), &thread, &request)
                             .await
@@ -1257,7 +1261,7 @@ async fn rv27_a_client_tool_result_from_someone_who_may_not_answer_is_refused() 
 // ---- what the engine's review changed, as screens see it ----
 
 /// A stop while the finish waits for the paced text: the run's approval is never asked; on the
-/// wire the rest of the text, then `RUN_FINISHED{cancelled}` with no interrupt (phase 3 E2).
+/// wire the rest of the text, then `RUN_FINISHED{cancelled}` with no interrupt.
 #[tokio::test]
 async fn a_stop_while_the_finish_waits_shows_cancelled_and_no_question() {
     let (mail, sent) = approval_tool("send_mail");
@@ -1445,7 +1449,7 @@ async fn too_many_attempts_is_run_error_after_one_run_started() {
 
 // ---- group F ----
 
-/// The closing events in the library's order (rulings item 7).
+/// The closing events in the library's order.
 const CLOSING: [&str; 5] = [
     "TEXT_MESSAGE_END",
     "TOOL_CALL_END",
@@ -1478,8 +1482,13 @@ fn cut_after_the_text(pause: &Pause) -> Reply {
 async fn taken_over(
     backend: Backend,
     cut: fn(&Pause) -> Reply,
-) -> Option<(Engines, ThreadId, RunHandle, Vec<stonetread_agui::Frame>)> {
-    let (search, _) = gated_tool("search", |_args, _cx| Gate::Open);
+) -> Option<(
+    Engines,
+    ExecutionScope,
+    RunHandle,
+    Vec<stonetread_agui::Frame>,
+)> {
+    let (search, _) = gated_tool("search", |_args, _cx| GateDecision::Open);
     let pause = Pause::new();
     let model = Model::new();
     model
@@ -1585,7 +1594,7 @@ async fn f1_a_subscriber_sees_a_takeover_close_what_was_open_and_go_on(backend: 
     assert_eq!(last["type"], "RUN_FINISHED");
     check(&[], &events(&frames), false);
     // The store holds the same, but for the call that was open in the step never stored: it
-    // stays on a watching screen until it joins again (review Q4, a known limit).
+    // stays on a watching screen until it joins again.
     let mut watched = digest(screen.messages());
     let cut_id = text_end["messageId"].as_str().unwrap();
     let with_call = watched.get(cut_id).cloned().unwrap();
@@ -1625,7 +1634,7 @@ async fn f2_a_join_after_a_takeover_shows_the_incomplete_message() {
     e.finish().await;
 }
 
-/// f1, the takeover's known limit (review Q4): a message whose `END` went out before the kill
+/// f1, the takeover's known limit: a message whose `END` went out before the kill
 /// (its text was whole on the wire) but whose step was never stored is stored `incomplete` by
 /// the taker; a watcher keeps it without `incomplete`, a later join shows it.
 #[tokio::test]
@@ -1928,7 +1937,7 @@ async fn d1b_a_request_cannot_add_a_client_tool_the_asking_run_did_not_offer() {
     d1b_the_carrier_offers_no_client_tool(Vec::new(), offered).await;
 }
 
-// ---- dogfooding D30: a delete seen from the other process ----
+// ---- a delete seen from the other process ----
 
 /// D30 [M][Y]: pod A writes to a thread and deletes it before pod B's tailer has read the new
 /// events (they are purged). B's screen gets `stonetread.closing` with reason
@@ -2012,7 +2021,7 @@ on_both_stores!(d30_a_delete_seen_from_the_other_process_says_closing);
 
 // ---- decision F6: a model's deltas are one stored event per message per write cycle ----
 
-/// F6 [M][Y] (final-engine-output.md 1.8): a reply of 200 multi-byte characters in pieces of
+/// On both stores, a reply of 200 multi-byte characters in pieces of
 /// one; after one write cycle the watcher has one content frame for the 80 so far; a join and an
 /// `after(n)` at that frame, then the rest: the text each holds equals the stored message, and the
 /// watcher got one content frame per batch.
@@ -2127,7 +2136,7 @@ async fn a_live_watcher_a_join_and_a_reconnect_hold_the_same_text(backend: Backe
 
 on_both_stores!(a_live_watcher_a_join_and_a_reconnect_hold_the_same_text);
 
-// ---- decisions.md 12 (dogfooding D14): who let a call through, on its result ----
+// ---- decisions.md 12: who let a call through, on its result ----
 
 /// The tool message of `call` in a list of AG-UI messages, as JSON.
 fn tool_message_of(messages: &[ag_ui::Message], call: &str) -> Value {
@@ -2138,7 +2147,7 @@ fn tool_message_of(messages: &[ag_ui::Message], call: &str) -> Value {
         .unwrap_or_else(|| panic!("no tool message for {call}"))
 }
 
-/// final-engine-output.md 2.8 [M][Y]: a call a person approved; a watcher's `TOOL_CALL_RESULT`
+/// On both stores, a call a person approved; a watcher's `TOOL_CALL_RESULT`
 /// is the tool's own output with `allowedBy` and `approvedBy`, the screen's client holds them on
 /// the tool message, and a join's snapshot says the same.
 async fn the_live_result_and_the_snapshot_say_the_same_about_who_allowed_it(backend: Backend) {

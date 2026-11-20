@@ -1,4 +1,4 @@
-"""The tests that need MySQL (brief 5.6), marked `mysql`: skipped without
+"""The tests that need MySQL, marked `mysql`: skipped without
 `STONETREAD_TEST_MYSQL_URL`. Each gets a fresh database of its own (`mysql_url`, conftest.py)."""
 
 from __future__ import annotations

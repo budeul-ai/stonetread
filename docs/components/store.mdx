@@ -1,0 +1,118 @@
+---
+title: Store
+sidebar_label: Store
+description: Store 선택, MySQL 초기화, 대화 이력과 run 요약 조회, 완료 알림 전달
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# Store
+
+`Store`에는 메시지, run 상태, 질문과 답, 도구 호출 결과, 화면에 전달할 이벤트가 저장된다. 앱은 실행 환경에 맞는 Store 구현을 Runtime에 전달한다.
+
+| Store | 언제 선택하는가 | 기록의 수명 |
+| --- | --- | --- |
+| `MemoryStore` | 짧은 데모, 결정적으로 재현할 테스트 | 같은 프로세스에서 같은 MemoryStore 인스턴스를 사용하는 동안 |
+| `MysqlStore` | 서버 재시작 후 작업 복구, 여러 워커의 담당 인계 | 같은 데이터베이스에 연결한 워커가 커밋된 기록을 공유 |
+
+## MySQL 스키마 준비하기
+
+이 예제는 MySQL 8.4 이상에서 스키마를 적용한 뒤 `handbook-store` 대화에 `schema-check` 메시지를 저장하고 다시 읽는다. `STONETREAD_HANDBOOK_MYSQL_URL`은 예제 전용의 빈 데이터베이스를 가리키도록 설정한다. 해당 DB에 테이블을 만들고 메시지를 쓰므로 기존 앱과 분리한 서버나 스키마를 사용한다. Rust의 기본 `mysql` 기능이 필요하다.
+
+<details>
+<summary>Docker 또는 Podman으로 예제 전용 MySQL 시작하기</summary>
+
+저장소 루트의 터미널에서 실행한다. Podman 환경에서는 아래 세 명령의 `docker`를 `podman`으로 바꾼다. 루프백 주소의 33306 포트를 열고 새 컨테이너의 `stonetread_handbook` DB에만 예제 계정 권한을 준다.
+
+```bash
+demo_db=$(docker run --detach --rm \
+  --publish 127.0.0.1:33306:3306 \
+  --env MYSQL_RANDOM_ROOT_PASSWORD=yes \
+  --env MYSQL_DATABASE=stonetread_handbook \
+  --env MYSQL_USER=handbook --env MYSQL_PASSWORD=handbook-demo docker.io/library/mysql:8.4)
+export STONETREAD_HANDBOOK_MYSQL_URL='mysql://handbook:handbook-demo@127.0.0.1:33306/stonetread_handbook'
+```
+
+아래 명령이 `1`을 반환하면 같은 터미널에서 선택한 언어의 전체 코드를 실행한다. 컨테이너가 초기화 중이면 잠시 뒤 접속을 다시 확인한다.
+
+```bash
+docker exec --env MYSQL_PWD=handbook-demo "$demo_db" \
+  mysql --protocol=TCP -h127.0.0.1 -uhandbook -N -e 'SELECT 1' stonetread_handbook
+```
+
+실습을 마치고 `docker stop "$demo_db"`를 실행하면 이 컨테이너와 임시 데이터가 삭제된다.
+
+</details>
+
+실행 결과는 `스키마 준비를 확인했습니다.`다. 두 언어 모두 같은 메시지 ID를 사용해 예제 DB에서 다시 실행할 수 있다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let url = std::env::var("STONETREAD_HANDBOOK_MYSQL_URL")
+    .map_err(|_| "예제 전용 데이터베이스의 STONETREAD_HANDBOOK_MYSQL_URL을 설정하세요.")?;
+let store = MysqlStore::connect(&url).await?;
+store.migrate().await?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/store-mysql.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+url = os.environ["STONETREAD_HANDBOOK_MYSQL_URL"]
+store = MysqlStore(url)
+await store.migrate()
+```
+
+[전체 코드](../../examples/handbook/python/store-mysql.py)
+
+</TabItem>
+</Tabs>
+
+Rust의 `connect`는 풀을 연결한다. Python의 생성자는 URL을 받으며 첫 `migrate()` 또는 Runtime 시작 시 연결한다. 두 언어 모두 스키마 적용을 명시적으로 요청한다. 테스트에서는 `MemoryStore::new()` 또는 `MemoryStore()`를 Runtime에 바로 전달한다. [Agent 등록 예제](./agents.mdx)
+
+## 저장된 요약으로 결정 사항 목록 만들기
+
+회의록 화면에서 사용자에게 열람 권한이 있는 회의의 결정만 표시한다. 예제는 MemoryStore에서 서로 다른 회의 두 개를 마친 뒤, `writer`가 `meeting-42`에서 마친 run의 요약만 조회한다. 출력은 `배포 결정은? → 금요일 배포`다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let query = RunSummaryQuery::new()
+    .agent("writer")
+    .threads(["meeting-42"])
+    .limit(5);
+let summaries = runtime.run_summaries(query).await?;
+assert_eq!(summaries.len(), 1);
+for item in summaries {
+    println!("{} → {}", item.request, item.response);
+}
+```
+
+[전체 코드](../../examples/handbook/src/bin/store-summaries.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+summaries = await runtime.run_summaries(agent="writer", threads=["meeting-42"], limit=5)
+assert len(summaries) == 1
+for item in summaries:
+    print(f"{item.request} → {item.response}")
+```
+
+[전체 코드](../../examples/handbook/python/store-summaries.py)
+
+</TabItem>
+</Tabs>
+
+요약 조회는 이름 있는 대화에서 요약을 남긴 성공 run만 반환한다. `threads`를 생략하면 모든 대화가 범위에 들며, 빈 목록을 주면 결과도 비어 있다. 화면에 대화를 복원할 때는 `snapshot`을 사용한다. `stored_messages`는 숨은 context까지 포함한 저장 기록을 조사할 때 사용한다.
+
+## 완료한 실행을 앱에 알리기
+
+run 종료를 커밋할 때 Store는 등록된 RunObserver마다 전달 행을 만든다. 앱은 이 알림을 받아 피드나 업무 테이블에 결과를 기록할 수 있다. 등록 방법, 같은 run ID가 여러 대화에 있을 때의 유일 키, 테스트에서 전달까지 기다리는 방법은 [RunObserver](./observers.mdx)에 있다.

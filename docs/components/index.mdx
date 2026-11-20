@@ -1,0 +1,37 @@
+---
+title: Components
+slug: /components
+---
+
+대화에 메시지를 보내거나 백그라운드 작업을 시작할 때는 `Runtime`에서 출발한다. `Agent`에서 모델을 선택하고, `gate`에서 반환하는 `GateDecision`으로 실행 조건을 정한다. `Store`에는 실행 기록이 남는다. 예제에서 선택한 Rust 또는 Python 탭은 다른 가이드에서도 유지된다.
+
+각 탭의 **핵심 로직**에는 해당 기능을 쓰는 부분이 보인다. **전체 코드**를 펼치면 실행 명령과 복사할 프로그램이 나온다. 새 프로젝트를 만들려면 [빠른 시작](../examples/quickstart.md)의 설치 명령을 사용한다.
+
+## Runtime, Agent, Store
+
+| 컴포넌트 | 여기서 할 수 있는 일 |
+| --- | --- |
+| [Runtime & Run](./runtime.mdx) | 대화에서 실행을 시작하고 결과를 기다린다. 대화 없는 작업은 run ID로 다시 연다. |
+| [Thread & Message](./messages.mdx) | 같은 메시지를 재전송하고 화면에 보이는 대화와 저장 이력을 조회한다. |
+| [Agent & AgentResolver](./agents.mdx) | 고정 agent를 등록하거나 실행 요청에 맞는 agent를 조립한다. |
+| [ModelProvider](./model-provider.mdx) | 모델 서버를 연결하고 모델별 문맥 창과 요청 매개변수를 설정한다. |
+| [ContextSource & ContextPolicy](./context.mdx) | 기본 지침과 실행별 참고 자료를 모델 입력에 추가하고 긴 대화의 압축 방식을 정한다. |
+| [Store](./store.mdx) | 메모리와 MySQL 중 저장소를 고르고 완료된 대화의 요약을 조회한다. |
+| [RunObserver](./observers.mdx) | run이 끝났을 때 앱의 피드를 갱신하고, 알림 재전달 시 중복 기록을 방지한다. |
+
+## Tool, Permission, Skill
+
+| 컴포넌트 | 여기서 할 수 있는 일 |
+| --- | --- |
+| [Tool & ToolContext](./tools.mdx) | 함수를 모델이 호출할 도구로 등록하고 호출 인자, 요청자와 결과를 처리한다. |
+| [Permission](./permissions.mdx) | 도구를 실행할 조건과 승인할 사람을 정하고, 답을 받아 실행을 이어간다. |
+| [Skill & SkillToolset](./skills.mdx) | 작업 지침을 등록하고 스킬을 읽은 뒤에만 해당 도구를 공개한다. |
+| [McpToolset](./mcp.mdx) | 원격 서버의 도구를 연결하고 계정별 인증과 승인을 설정한다. |
+
+## AG-UI, Testing
+
+| 컴포넌트 | 여기서 할 수 있는 일 |
+| --- | --- |
+| [AG-UI & SSE](./streaming.mdx) | 사용자 입력을 접수하고 SSE로 전달한다. 끊어진 화면은 마지막 커서에서 다시 구독한다. |
+| [Client Tools](./client-tools.mdx) | 브라우저가 제공하는 도구를 모델에 알리고 실행 결과를 서버에 돌려준다. |
+| [Testing](./testing.mdx) | 대본을 사용해 모델 호출·승인·재개를 자동화하고 예상한 도구가 호출됐는지 확인한다. |

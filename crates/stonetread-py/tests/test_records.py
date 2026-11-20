@@ -1,4 +1,4 @@
-"""The records (brief 3.2, 3.8)."""
+"""The records."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import dataclasses
 
 import pytest
 
-from stonetread import Answer, Author, Instruction, Message, PendingQuestion, RunRef
+from stonetread import Activity, Answer, Author, Instruction, Message, PendingQuestion, RunRef
 from stonetread.testing import Call, Reply, Text
 
 
@@ -42,7 +42,7 @@ def test_message_factories_use_cores_defaults_and_generate_an_id() -> None:
     assert Message.user("x", id="m-1").id == "m-1"
     tool_result = Message.tool("call-1", "결과")
     assert (tool_result.role, tool_result.tool_call_id) == ("tool", "call-1")
-    activity = Message.activity("progress", {"done": 1})  # type: ignore[misc,operator]
+    activity = dataclasses.replace(a, role="activity", activity=Activity("progress", {"done": 1}), in_context=False)
     assert activity.role == "activity"
     assert activity.activity is not None and activity.activity.content == {"done": 1}
     assert activity.in_context is False

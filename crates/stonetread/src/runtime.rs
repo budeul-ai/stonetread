@@ -1,5 +1,4 @@
-//! `Runtime`: every method of api.md "`Runtime`" (phase 7 brief 2.2). It assembles the parts
-//! and adds nothing to what they do (overview.md "조립은 `Runtime`이 한다").
+//! Public facade for agent execution, conversation input, and event subscriptions.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,10 +36,10 @@ pub(crate) struct Inner {
     store: Arc<dyn Store>,
     subscriptions: Subscriptions,
     tailer: EventTailer,
-    /// The one shutdown of this Runtime: a second call waits for the first (brief 2.2).
+    /// The one shutdown of this Runtime: a second call waits for the first.
     shut_down: OnceCell<()>,
     /// Each observer whose last delivery here failed, with its error: what
-    /// `testing::observers_delivered` reports (review F5).
+    /// `testing::observers_delivered` reports.
     observer_failures: Mutex<BTreeMap<String, String>>,
 }
 
@@ -78,21 +77,27 @@ impl Inner {
     }
 }
 
-/// The last `Runtime` is dropped (review F1, brief 2.10): the subscriptions end; the engine stops
+/// The last `Runtime` is dropped: the subscriptions end; the engine stops
 /// at once without waiting (`Engine::shutdown_now`: nothing more starts or is taken over, the
 /// bodies stop, the runs held here are let go for another process); the tailer is told to stop.
 /// `shutdown()` stays the way to end gracefully; after it this does nothing.
-impl Drop for Inner {
-    fn drop(&mut self) {
+impl Inner {
+    fn shutdown_now(&self) {
         if self.shut_down.initialized() {
             return;
         }
         self.subscriptions.close();
-        // The engine logs the one warning when runs were held here (brief 2.10).
+        // The engine logs the one warning when runs were held here.
         self.engine.shutdown_now();
         // `close()` cancels the tailer's token before its first await; its task then ends by
         // itself. Polled once, never awaited: a drop does not block.
         let _ = self.tailer.close().now_or_never();
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shutdown_now();
     }
 }
 
@@ -105,6 +110,12 @@ impl fmt::Debug for Runtime {
 }
 
 impl Runtime {
+    /// End work immediately when the application's execution environment disappears.
+    #[doc(hidden)]
+    pub fn shutdown_now(&self) {
+        self.inner.shutdown_now();
+    }
+
     /// A builder with every setting at its default (api.md "`Runtime`").
     pub fn builder() -> RuntimeBuilder {
         RuntimeBuilder::new()
@@ -112,6 +123,20 @@ impl Runtime {
 
     pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
         Self { inner }
+    }
+
+    /// Whether this worker can execute runs and deliver their events.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.inner.engine.is_ready() && self.inner.tailer.is_ready()
+    }
+
+    /// This process's readiness, queue and write counters, and the shared observer backlog.
+    pub async fn worker_status(&self) -> Result<crate::WorkerStatus> {
+        let mut status = self.inner.engine.worker_status().await?;
+        status.ready &= self.inner.tailer.is_ready();
+        status.tail_read_retries = self.inner.tailer.read_retries();
+        Ok(status)
     }
 
     /// Takes one AG-UI request whole (api.md "AG-UI 요청 받기"): stores the answers of
@@ -123,7 +148,7 @@ impl Runtime {
     /// The request's `tools` are what the screen offers now (`received.client_tools`). A run it
     /// carries on only narrows the client tools of the run it continues: it offers those of that
     /// run's tools the screen still offers, with that run's definitions, and none when the
-    /// request's `tools` is empty (the dogfooding ruling D1b). A run started for the new
+    /// request's `tools` is empty. A run started for the new
     /// messages takes `received.client_tools` as given with `RunRequest::client_tools(..)`, an
     /// empty list included; left out, a run inherits the client tools of the run it continues.
     pub async fn receive(
@@ -132,17 +157,36 @@ impl Runtime {
         request: &RunAgentInput,
         by: &Author,
     ) -> Result<Received> {
+        self.inner
+            .engine
+            .receive(
+                &crate::ExecutionScope::from(thread_id),
+                self.read_input(thread_id, request, by).await?,
+                by,
+            )
+            .await
+    }
+
+    async fn read_input(
+        &self,
+        thread_id: &ThreadId,
+        request: &RunAgentInput,
+        by: &Author,
+    ) -> Result<Incoming> {
         thread_id.validate()?;
         by.validate()?;
-        let read =
-            stonetread_agui::read_request(self.inner.store.as_ref(), thread_id, request).await?;
-        let incoming = Incoming {
+        let read = stonetread_agui::read_request(
+            self.inner.store.as_ref(),
+            &crate::ExecutionScope::from(thread_id),
+            request,
+        )
+        .await?;
+        Ok(Incoming {
             answers: read.answers,
             tool_results: read.tool_results,
             messages: read.messages,
             client_tools: read.client_tools,
-        };
-        self.inner.engine.receive(thread_id, incoming, by).await
+        })
     }
 
     /// Starts a run, or queues it behind the thread's running run, or merges it into the same
@@ -159,9 +203,10 @@ impl Runtime {
         thread_id: &ThreadId,
         messages: impl IntoIterator<Item = Message>,
     ) -> Result<u64> {
+        let scope = crate::ExecutionScope::from(thread_id);
         self.inner
             .engine
-            .append(thread_id, messages.into_iter().collect())
+            .append(&scope, messages.into_iter().collect())
             .await
     }
 
@@ -174,9 +219,24 @@ impl Runtime {
         answers: impl IntoIterator<Item = Answer>,
         by: &Author,
     ) -> Result<RunHandle> {
+        let scope = crate::ExecutionScope::from(thread_id);
         self.inner
             .engine
-            .answer(thread_id, answers.into_iter().collect(), by)
+            .answer(&scope, answers.into_iter().collect(), by)
+            .await
+    }
+
+    /// Answers questions from this exact run, including an independent operation.
+    /// The returned continuation remains in the same execution scope.
+    pub async fn answer_run(
+        &self,
+        run: &RunRef,
+        answers: impl IntoIterator<Item = Answer>,
+        by: &Author,
+    ) -> Result<RunHandle> {
+        self.inner
+            .engine
+            .answer_run(run, answers.into_iter().collect(), by)
             .await
     }
 
@@ -187,9 +247,10 @@ impl Runtime {
         thread_id: &ThreadId,
         results: impl IntoIterator<Item = ClientToolResult>,
     ) -> Result<Vec<RunHandle>> {
+        let scope = crate::ExecutionScope::from(thread_id);
         self.inner
             .engine
-            .submit_tool_results(thread_id, results.into_iter().collect())
+            .submit_tool_results(&scope, results.into_iter().collect())
             .await
     }
 
@@ -216,7 +277,8 @@ impl Runtime {
     /// Stops every running and queued run of the thread. A thread nobody wrote in yet is fine:
     /// there is nothing to stop.
     pub async fn cancel_thread(&self, thread_id: &ThreadId) -> Result<()> {
-        self.inner.engine.cancel_thread(thread_id).await
+        let scope = crate::ExecutionScope::from(thread_id);
+        self.inner.engine.cancel_thread(&scope).await
     }
 
     /// The thread's events from `at`, in order; `agui::sse(subscription)` puts them on an SSE
@@ -224,11 +286,55 @@ impl Runtime {
     ///
     /// # Errors
     ///
+    /// Applies opt-in retention to older inactive grants and completed model call details.
+    /// Each missing cutoff preserves that kind of row. Returns the number removed
+    /// up to `max_rows`. A grant's audit references, an unsettled scope, and run/event
+    /// identities needed for replay are preserved.
+    ///
+    /// # Errors
+    /// Fails for a zero batch size, a closed runtime, or a store error.
+    pub async fn prune_history(
+        &self,
+        inactive_grants_before: Option<time::UtcDateTime>,
+        completed_model_calls_before: Option<time::UtcDateTime>,
+        max_rows: u32,
+    ) -> Result<u32> {
+        self.open()?;
+        self.inner
+            .store
+            .prune_history(
+                inactive_grants_before,
+                completed_model_calls_before,
+                max_rows,
+            )
+            .await
+    }
+
+    /// Removes one batch of content from a settled standalone operation older than the
+    /// cutoff. A true result asks for another batch. False includes an active or recent
+    /// operation, a missing root, or completed cleanup. The root ID stays reserved.
+    ///
+    /// # Errors
+    /// Fails for an invalid ID, a zero batch size, a closed runtime or a store error.
+    pub async fn purge_standalone(
+        &self,
+        root: &crate::RunId,
+        finished_before: time::UtcDateTime,
+        max_rows: u32,
+    ) -> Result<bool> {
+        self.open()?;
+        self.inner
+            .store
+            .purge_standalone(root, finished_before, max_rows)
+            .await
+    }
+
     /// `SHUT_DOWN` once `shutdown()` has begun: while it runs (its first step closes the
     /// subscriptions) and after it returned.
     pub async fn subscribe(&self, thread_id: &ThreadId, at: Subscribe) -> Result<Subscription> {
+        let scope = crate::ExecutionScope::from(thread_id);
         self.open()?;
-        self.inner.subscriptions.subscribe(thread_id, at).await
+        self.inner.subscriptions.subscribe(&scope, at).await
     }
 
     /// One agent answers one AG-UI request: stores the request as [`receive`](Self::receive)
@@ -236,19 +342,12 @@ impl Runtime {
     /// returns the thread's events for the response. `agui::sse(events)` puts them on an SSE
     /// response; plain code reads them with `next().await`.
     ///
-    /// It is these calls and nothing else:
+    /// Input and the reservation for newly accepted ordinary messages commit together.
+    /// The worker starts committed work and opens the subscription afterwards.
     ///
-    /// ```text
-    /// let received = runtime.receive(thread_id, request, by).await?;
-    /// if !received.messages.is_empty() {
-    ///     runtime.run(RunRequest::new(thread_id, agent)
-    ///         .client_tools(received.client_tools)
-    ///         .requested_by(by.clone())).await?;
-    /// }
-    /// runtime.subscribe(thread_id, start.until_idle()).await   // start: after(n), or join
-    /// ```
-    ///
-    /// - `thread_id` is the caller's. The request's own `threadId` is not read.
+    /// - An AG-UI 1.0 request without a cursor uses [`respond_run`](Self::respond_run).
+    ///   Its thread must match the route. A cursor or an unversioned request selects
+    ///   [`respond_thread`](Self::respond_thread) with the conversation semantics below.
     /// - `agent` is always named. It is found when the run starts: a fixed agent with that key,
     ///   else the resolver. A key that names no agent is not an error of this call: the run fails
     ///   with `AGENT_NOT_FOUND` and the stream carries its `RUN_ERROR`.
@@ -266,12 +365,8 @@ impl Runtime {
     /// - While a run is in progress the request is stored and its run waits its turn, or is
     ///   merged into the same person's running run of the same agent. The stream then covers the
     ///   running run too.
-    /// - Storing the request and starting the run are two writes. If the process ends, or the
-    ///   store fails, between them, `respond` returns the error (or nothing at all), the message
-    ///   is stored, and no run answers it. The same request sent again brings no new message and
-    ///   starts no run; the next run in the thread, when the person writes again, reads the
-    ///   message. An application that must not leave a message unanswered calls `receive` and
-    ///   `run` itself, and calls `run` again when it fails.
+    /// - If the process stops after commit, a worker sharing the store can start the queued
+    ///   work. A retry carrying the same message IDs does not reserve it twice.
     ///
     /// For several agents, an agent chosen per message, an order between runs (`starts_after`),
     /// a filter on the screen's tools, picked skills, a run id of your own, or no stream, call
@@ -281,8 +376,8 @@ impl Runtime {
     ///
     /// `INVALID_ID` for a malformed `agent` key, before anything is stored. Then what `receive`
     /// returns, with nothing of the request stored: among them `ANSWER_NOT_ALLOWED` and
-    /// `REMEMBER_NOT_OFFERED`. Then what `run` and `subscribe` return (`SHUT_DOWN`,
-    /// `THREAD_DELETED`, `STORE_FAILED`), with the request stored: a run that was queued goes on.
+    /// `REMEMBER_NOT_OFFERED`. A lost commit reply or failure to open the stream can return an
+    /// error after commit. Replay with the same message IDs in that case.
     pub async fn respond(
         &self,
         thread_id: &ThreadId,
@@ -291,19 +386,93 @@ impl Runtime {
         by: &Author,
         after: Option<u64>,
     ) -> Result<Subscription> {
-        let agent = agent.into();
-        // Before anything is stored: `run` would refuse the key after `receive` had stored the
-        // request.
-        agent.validate()?;
-        let received = self.receive(thread_id, request, by).await?;
-        if !received.messages.is_empty() {
-            self.run(
-                RunRequest::new(thread_id, agent)
-                    .client_tools(received.client_tools)
-                    .requested_by(by.clone()),
-            )
-            .await?;
+        if request.protocol_version.as_deref() == Some("1.0") && after.is_none() {
+            return self.respond_run(thread_id, agent, request, by).await;
         }
+        self.respond_thread(thread_id, agent, request, by, after)
+            .await
+    }
+
+    /// Submit a request and stream its own run outcome under the request's wire ID.
+    /// Retries attach to previously committed work. Use subscribe for a conversation cursor.
+    pub async fn respond_run(
+        &self,
+        thread_id: &ThreadId,
+        agent: impl Into<AgentKey>,
+        request: &RunAgentInput,
+        by: &Author,
+    ) -> Result<Subscription> {
+        if request.thread_id.as_str() != thread_id.as_str() {
+            return Err(crate::Error::invalid_argument(
+                "request threadId differs from the route",
+            ));
+        }
+        let id = crate::RunId::parse(request.run_id.as_str())?;
+        let agent = agent.into();
+        agent.validate()?;
+        let scope = crate::ExecutionScope::from(thread_id);
+        let input = self.read_input(thread_id, request, by).await?;
+        let last_tool = match request.messages.last() {
+            Some(crate::agui::Message::Tool(result)) => {
+                Some(crate::ToolCallId::parse(result.tool_call_id.as_str())?)
+            }
+            _ => None,
+        };
+        let submission = stonetread_core::ResponseSubmission {
+            user_ids: input
+                .messages
+                .iter()
+                .map(|message| message.id.clone())
+                .collect(),
+            question_replies: input
+                .messages
+                .iter()
+                .filter_map(|m| {
+                    m.question_id
+                        .as_ref()
+                        .map(|q| (m.id.clone(), q.clone(), m.content.clone()))
+                })
+                .collect(),
+            answers: input.answers.clone(),
+            tools: request
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    crate::agui::Message::Tool(tool) => Some((
+                        crate::ToolCallId::from(tool.tool_call_id.as_str()),
+                        serde_json::json!([tool.id.as_str(), tool.content]),
+                    )),
+                    _ => None,
+                })
+                .collect(),
+            last_tool,
+        };
+        let targets = self
+            .inner
+            .engine
+            .record_agent_response(&scope, agent, input, by, Some((id.clone(), submission)))
+            .await?;
+        self.inner
+            .subscriptions
+            .response(thread_id, id, targets, request.messages.clone())
+    }
+
+    /// Submit input and follow the entire conversation through idle using its durable cursor.
+    pub async fn respond_thread(
+        &self,
+        thread_id: &ThreadId,
+        agent: impl Into<AgentKey>,
+        request: &RunAgentInput,
+        by: &Author,
+        after: Option<u64>,
+    ) -> Result<Subscription> {
+        let agent = agent.into();
+        agent.validate()?;
+        let incoming = self.read_input(thread_id, request, by).await?;
+        self.inner
+            .engine
+            .respond(&crate::ExecutionScope::from(thread_id), agent, incoming, by)
+            .await?;
         let at = after.map_or_else(Subscribe::join, Subscribe::after);
         self.subscribe(thread_id, at.until_idle()).await
     }
@@ -312,26 +481,29 @@ impl Runtime {
     /// state. Serializes to the AG-UI shape.
     pub async fn snapshot(&self, thread_id: &ThreadId) -> Result<ThreadSnapshot> {
         thread_id.validate()?;
-        stonetread_agui::snapshot(self.inner.store.as_ref(), thread_id).await
+        let scope = crate::ExecutionScope::from(thread_id);
+
+        stonetread_agui::snapshot(self.inner.store.as_ref(), &scope).await
     }
 
     /// Every stored message of the thread, hidden ones too, each with its `seq`, `visible` and
     /// `for_agent`.
     pub async fn stored_messages(&self, thread_id: &ThreadId) -> Result<Vec<StoredMessage>> {
         thread_id.validate()?;
-        self.inner
-            .store
-            .messages(&MessageQuery::new(thread_id))
-            .await
+        let scope = crate::ExecutionScope::from(thread_id);
+
+        self.inner.store.messages(&MessageQuery::new(scope)).await
     }
 
     /// The thread's last event sequence number; 0 for a thread that does not exist.
     pub async fn last_event_seq(&self, thread_id: &ThreadId) -> Result<u64> {
         thread_id.validate()?;
+        let scope = crate::ExecutionScope::from(thread_id);
+
         Ok(self
             .inner
             .store
-            .thread(thread_id)
+            .thread(&scope)
             .await?
             .map_or(0, |thread| thread.last_event_seq))
     }
@@ -347,18 +519,18 @@ impl Runtime {
         self.open()?;
         self.inner
             .subscriptions
-            .watch(threads.into_iter().map(Into::into).collect())
+            .watch(
+                threads
+                    .into_iter()
+                    .map(|t| crate::ExecutionScope::from(t.into()))
+                    .collect(),
+            )
             .await
     }
 
-    /// The run summaries that match.
+    /// The named conversation summaries that match.
     pub async fn run_summaries(&self, query: RunSummaryQuery) -> Result<Vec<RunSummary>> {
-        if let Some(agent) = &query.agent {
-            agent.validate()?;
-        }
-        for thread_id in query.threads.iter().flatten() {
-            thread_id.validate()?;
-        }
+        query.validate()?;
         self.inner.store.run_summaries(&query).await
     }
 
@@ -380,17 +552,19 @@ impl Runtime {
 
     /// Archives the thread: no run, message or answer is taken any more (`THREAD_ARCHIVED`).
     pub async fn archive_thread(&self, thread_id: &ThreadId) -> Result<()> {
-        self.inner.engine.archive_thread(thread_id).await
+        let scope = crate::ExecutionScope::from(thread_id);
+        self.inner.engine.archive_thread(&scope).await
     }
 
     /// Deletes the thread: marks it and stops it, then removes its contents. Its id cannot be
     /// used again (`THREAD_DELETED`).
     pub async fn delete_thread(&self, thread_id: &ThreadId) -> Result<()> {
-        self.inner.engine.delete_thread(thread_id).await
+        let scope = crate::ExecutionScope::from(thread_id);
+        self.inner.engine.delete_thread(&scope).await
     }
 
     /// `SHUT_DOWN` once `shutdown()` has returned: the rule of the engine's calls, for the
-    /// facade's own (`subscribe`, `watch`; brief 2.10).
+    /// facade's own (`subscribe`, `watch`).
     fn open(&self) -> Result<()> {
         if self.inner.shut_down.initialized() {
             Err(Error::shut_down())
@@ -428,7 +602,7 @@ impl Runtime {
         )
     }
 
-    /// For `stonetread::testing::observers_delivered` (brief 2.8, review F5; the lead's ruling):
+    /// For `stonetread::testing::observers_delivered`:
     /// the engine's `observers_delivered` (no observer row left undelivered), raced with the
     /// failures this Runtime's observers met. While rows are left and an observer's last
     /// delivery failed, it fails at once with `OBSERVER_FAILED`, naming the observer and its

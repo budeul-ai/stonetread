@@ -64,23 +64,30 @@ jobs:
       # nextest does not run the examples in doc comments.
       - run: cargo test --doc --workspace --exclude stonetread-py --all-features
       - run: cargo deny check
-      # The example app compiles against the framework as it is. Its tests are run by hand
-      # (they start servers and a database of their own).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts --prefix crates/stonetread-agui/tests/js
+      - run: sh crates/stonetread-agui/tests/js/run-real.sh
+      - run: sh crates/stonetread-agui/tests/js/run-replay.sh
+        env:
+          STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
+          STONETREAD_REQUIRE_MYSQL: "1"
+      - run: cargo test --locked --manifest-path examples/deskhand/Cargo.toml
+        env:
+          CARGO_TARGET_DIR: target
       - run: cargo clippy --manifest-path examples/deskhand/Cargo.toml --all-targets -- -D warnings
         env:
           CARGO_TARGET_DIR: target
 
-  # The Python bindings: built with maturin, tested on the oldest and the newest Python.
-  # Switched off: the bindings are paused (2026-11-16) until the Rust API is settled, see
-  # crates/stonetread-py/README.md. To bring the job back, remove the `if` line and take
-  # stonetread-py back into the aliases of .cargo/config.toml (its build script needs
-  # actions/setup-python in the rust job).
   python:
-    if: false
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.11", "3.14"]
+        python: ["3.14", "3.14t", "3.15", "3.15t"]
+    env:
+      PYTHON_REQUEST: ${{ matrix.python }}
     defaults:
       run:
         working-directory: crates/stonetread-py
@@ -88,9 +95,12 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-${{ matrix.python }}
       - uses: astral-sh/setup-uv@v10.3.3
         with:
-          python-version: ${{ matrix.python }}
+          version: "0.13.9"
+      - run: uv python install "$PYTHON_REQUEST"
       - name: Start MySQL
         run: |
           docker run -d --name stonetread-mysql -p 127.0.0.1:3316:3306 \
@@ -102,8 +112,31 @@ jobs:
             --sql-mode=STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ONLY_FULL_GROUP_BY \
             --max-connections=1000 \
             --innodb-redo-log-capacity=1G
-      - run: uv sync --locked --no-install-project
-      - run: uv run --no-sync maturin develop
+      - run: uv sync --locked --no-install-project --managed-python --python "$PYTHON_REQUEST"
+      - run: PYO3_PYTHON="$PWD/.venv/bin/python" cargo clippy --locked -p stonetread-py --all-targets --all-features -- -D warnings
+      - name: Build and install the wheel
+        run: |
+          .venv/bin/maturin build --locked --profile dev --interpreter .venv/bin/python --out "$RUNNER_TEMP/wheels"
+          uv pip install --python .venv/bin/python --no-deps "$RUNNER_TEMP"/wheels/*.whl
+      - name: Check the installed extension and default GIL state
+        run: |
+          .venv/bin/python -I - "$PYTHON_REQUEST" "$RUNNER_TEMP/wheels" <<'PY'
+          import sys
+          import sysconfig
+          from pathlib import Path
+
+          requested, wheel_dir = sys.argv[1:]
+          free_threaded = requested.endswith("t")
+          wheel, = Path(wheel_dir).glob("*.whl")
+          abi = {"3.14": "cp314-abi3", "3.14t": "cp314-cp314t", "3.15": "cp315-abi3.abi3t", "3.15t": "cp315-abi3.abi3t"}[requested]
+          assert f"-{abi}-" in wheel.name, wheel.name
+          assert sys.version_info[:2] == tuple(map(int, requested.rstrip("t").split(".")))
+          assert bool(sysconfig.get_config_var("Py_GIL_DISABLED")) == free_threaded
+          assert sys._is_gil_enabled() == (not free_threaded)
+          from stonetread import _native
+          assert Path(_native.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          assert sys._is_gil_enabled() == (not free_threaded)
+          PY
       - name: Wait for MySQL
         run: |
           for _ in $(seq 60); do
@@ -112,10 +145,25 @@ jobs:
           done
           docker logs stonetread-mysql
           exit 1
-      - run: uv run --no-sync pytest
+      - name: Run the wheel's tests in the interpreter's default GIL mode
+        run: |
+          .venv/bin/python - <<'PY'
+          import sys
+          import sysconfig
+          import pytest
+
+          result = pytest.main()
+          assert sys._is_gil_enabled() == (not sysconfig.get_config_var("Py_GIL_DISABLED"))
+          raise SystemExit(result)
+          PY
         env:
           STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
           STONETREAD_REQUIRE_MYSQL: "1"
-      - run: uv run --no-sync mypy --strict python
-      - run: uv run --no-sync mypy tests
-      - run: uv run --no-sync python -m mypy.stubtest stonetread._native
+      # pytest's test_stubs.py also runs strict mypy on the package and stubtest on the wheel.
+      - run: .venv/bin/python -m mypy tests
+      - name: Run the room-booking application tests against the installed wheel
+        if: matrix.python == '3.14'
+        run: |
+          uv export --project ../../examples/room-booking --frozen --no-emit-project --no-emit-package stonetread --format requirements.txt > "$RUNNER_TEMP/room-booking-requirements.txt"
+          uv pip install --python .venv/bin/python -r "$RUNNER_TEMP/room-booking-requirements.txt"
+          .venv/bin/python -m pytest ../../examples/room-booking/test_app.py

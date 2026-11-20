@@ -1,5 +1,4 @@
-//! Rust errors as Python exceptions, and Python exceptions as the text a hook's error carries
-//! (phase 9 brief 2.7, 2.8).
+//! Rust errors as Python exceptions, and Python exceptions as the text a hook's error carries.
 
 use std::future::Future;
 
@@ -12,6 +11,7 @@ use stonetread::{Error, ToolError};
 static FROM_CODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static AWAITED: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static TOOL_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static TOOL_UNKNOWN: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static TOOL_STOPPED: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 /// The `StoneTreadError` subclass instance for a Rust error (`_errors.from_code`), not raised:
@@ -36,16 +36,18 @@ pub(crate) fn to_py(py: Python<'_>, error: &Error) -> PyErr {
 }
 
 /// `InvalidArgumentError(message)`: a value the runtime refuses, found by the binding (an
-/// unknown enum string, a negative number of seconds; brief 2.8).
+/// unknown enum string, a negative number of seconds).
 pub(crate) fn invalid_argument(py: Python<'_>, message: impl Into<String>) -> PyErr {
     to_py(py, &Error::invalid_argument(message))
 }
 
 /// `ToolError(message)`, or `ToolStopped(message)` for a tool that was stopped: what a direct
-/// `await tool.call(..)` raises (brief 3.5).
+/// `await tool.call(..)` raises.
 pub(crate) fn tool_error_to_py(py: Python<'_>, error: &ToolError) -> PyErr {
     let class = if error.is_stopped() {
         TOOL_STOPPED.import(py, "stonetread._errors", "ToolStopped")
+    } else if error.is_unknown() {
+        TOOL_UNKNOWN.import(py, "stonetread._errors", "ToolOutcomeUnknown")
     } else {
         TOOL_ERROR.import(py, "stonetread._errors", "ToolError")
     };
@@ -62,6 +64,12 @@ pub(crate) fn is_tool_error(py: Python<'_>, error: &PyErr) -> bool {
         .is_ok_and(|class| error.is_instance(py, class))
 }
 
+pub(crate) fn is_tool_unknown(py: Python<'_>, error: &PyErr) -> bool {
+    TOOL_UNKNOWN
+        .import(py, "stonetread._errors", "ToolOutcomeUnknown")
+        .is_ok_and(|class| error.is_instance(py, class))
+}
+
 /// Whether a Python exception is a `ToolStopped`.
 pub(crate) fn is_tool_stopped(py: Python<'_>, error: &PyErr) -> bool {
     TOOL_STOPPED
@@ -69,7 +77,7 @@ pub(crate) fn is_tool_stopped(py: Python<'_>, error: &PyErr) -> bool {
         .is_ok_and(|class| error.is_instance(py, class))
 }
 
-/// The text of a Python exception as a hook's error carries it (brief 2.7): `str(e)` for a
+/// The text of a Python exception as a hook's error carries it: `str(e)` for a
 /// `ToolError`, which is written for the model; otherwise `TypeName: message`, or the type name
 /// alone when the message is empty.
 pub(crate) fn describe(py: Python<'_>, error: &PyErr) -> String {
@@ -89,8 +97,35 @@ pub(crate) fn describe(py: Python<'_>, error: &PyErr) -> String {
     }
 }
 
+/// A policy hook may deliberately raise a framework error. Unexpected exception text
+/// stays in the application's traceback log, away from durable state and model requests.
+pub(crate) fn policy_error(py: Python<'_>, error: &PyErr) -> String {
+    static FRAMEWORK: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    if error.is_instance_of::<PyRuntimeError>(py)
+        && let Some(cause) = error.cause(py)
+        && (cause.is_instance_of::<pyo3::exceptions::PySystemExit>(py)
+            || cause.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py))
+    {
+        return format!(
+            "{} raised in the hook",
+            crate::bridge::type_name(cause.value(py).as_any())
+        );
+    }
+    if is_tool_error(py, error)
+        || FRAMEWORK
+            .import(py, "stonetread._errors", "StoneTreadError")
+            .is_ok_and(|class| error.is_instance(py, class))
+    {
+        return describe(py, error);
+    }
+    format!(
+        "{} raised in the hook",
+        crate::bridge::type_name(error.value(py).as_any())
+    )
+}
+
 /// What a native awaitable can fail with; it becomes a Python exception when the result is
-/// handed to the loop, with the GIL held (brief 2.2).
+/// handed to the loop, with the GIL held.
 pub(crate) enum Failure {
     /// A facade error: the class of its code.
     Facade(Error),
@@ -113,7 +148,7 @@ impl From<PyErr> for Failure {
 }
 
 impl Failure {
-    /// A `RuntimeError` for a lifecycle mistake (brief 2.8).
+    /// A `RuntimeError` for a lifecycle mistake.
     pub(crate) fn runtime_error(message: impl Into<String>) -> Self {
         Self::Python(PyRuntimeError::new_err(message.into()))
     }
@@ -144,7 +179,7 @@ pub(crate) fn settle<T>(
 }
 
 /// An `asyncio.Future` of the running loop that resolves to `fut`'s value, converted by
-/// `convert` (brief 2.2). Cancelling it drops `fut`.
+/// `convert`. Cancelling it drops `fut`.
 pub(crate) fn awaitable<T, F>(
     py: Python<'_>,
     fut: F,

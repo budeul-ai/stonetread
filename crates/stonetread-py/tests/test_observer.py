@@ -1,4 +1,4 @@
-"""The twins of the facade's `observer.rs` (brief 5.4)."""
+"""The twins of the facade's `observer.rs`."""
 
 from __future__ import annotations
 
@@ -86,7 +86,8 @@ async def test_observers_delivered_fails_naming_an_observer_that_failed() -> Non
         with pytest.raises(ObserverFailedError) as caught:
             await asyncio.wait_for(observers_delivered(rt), 5)
     assert "`feed`" in caught.value.message
-    assert "ConnectionError: the feed is down" in caught.value.message
+    assert "ConnectionError raised in the hook" in caught.value.message
+    assert "the feed is down" not in caught.value.message
     model.assert_done()
 
 

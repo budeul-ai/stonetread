@@ -1,4 +1,4 @@
-//! The test translator (brief 4.1): one draft per event, the event's serde form with the
+//! The test translator: one draft per event, the event's serde form with the
 //! scope's author, `State` written as a patch of the top-level keys that changed, and news as a
 //! `CUSTOM` inside the running run or a wrapping run.
 

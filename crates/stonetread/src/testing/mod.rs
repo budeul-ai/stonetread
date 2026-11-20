@@ -24,7 +24,7 @@ use crate::Runtime;
 /// "테스트용").
 #[must_use]
 pub fn run_start(agent: impl Into<AgentKey>, thread: &ThreadId) -> RunStart {
-    RunStart::new(thread.clone(), RunId::generate(), agent.into(), None, 1)
+    RunStart::new(thread.into(), RunId::generate(), agent.into(), None, 1)
 }
 
 /// Waits until no observer row is left undelivered (rows given up on do not count). After
@@ -50,7 +50,7 @@ pub async fn observers_delivered(runtime: &Runtime) -> Result<()> {
 pub fn tool_context(agent: impl Into<AgentKey>) -> TestToolContext {
     TestToolContext {
         parts: ToolContextParts::new(
-            ThreadId::generate(),
+            ThreadId::generate().into(),
             RunId::generate(),
             agent.into(),
             ToolCallId::generate(),
@@ -68,7 +68,7 @@ pub struct TestToolContext {
 impl TestToolContext {
     /// The thread the call is in.
     pub fn thread(mut self, thread: impl Into<ThreadId>) -> Self {
-        self.parts.thread_id = thread.into();
+        self.parts.scope = crate::ExecutionScope::from(thread.into());
         self
     }
 
@@ -96,7 +96,7 @@ impl TestToolContext {
         self
     }
 
-    /// The person's answer to the tool's `Gate::input` (`cx.input()`).
+    /// The person's answer to the tool's `GateDecision::input` (`cx.input()`).
     pub fn input(mut self, value: serde_json::Value) -> Self {
         self.parts.input = Some(value);
         self

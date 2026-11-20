@@ -1,7 +1,7 @@
-"""How the engine's tokio tasks call the application's Python hooks (phase 9 brief 2.3, 2.5).
+"""How the engine’s Tokio tasks call the application’s Python hooks.
 
 One rule for every hook: an `async def` hook runs on the event loop; a plain `def` hook runs in a
-worker thread of the loop's default executor, as `asyncio.to_thread` runs it. Every call runs in
+worker thread of the binding's daemon pool. Every call runs in
 its own copy of the context taken at `Runtime.start()`.
 """
 
@@ -11,12 +11,85 @@ import asyncio
 import contextvars
 import inspect
 import logging
+import queue
+import threading
+import time
+from concurrent.futures import Executor, Future
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol, TypeVar
 
 from ._errors import StoneTreadError, ToolError
 
 log = logging.getLogger("stonetread")
+
+
+T = TypeVar("T")
+
+
+class _DaemonExecutor(Executor):
+    """Fixed-capacity workers independent of asyncio and interpreter shutdown joins."""
+
+    def __init__(self) -> None:
+        self._jobs: queue.SimpleQueue[Future[Any]] = queue.SimpleQueue()
+        self._work: dict[Future[Any], Callable[[], Any]] = {}
+        self._lock = threading.Lock()
+        self._workers = 0
+        self._busy = 0
+        self._last_warning = float("-inf")
+
+    def submit[**P, R](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
+        future: Future[R] = Future()
+        warn = False
+        with self._lock:
+            self._work[future] = lambda: fn(*args, **kwargs)
+            if self._busy + len(self._work) > self._workers:
+                if self._workers < 32:
+                    worker = threading.Thread(target=self._worker, daemon=True, name="stonetread-hook",
+                                              context=contextvars.Context())
+                    worker.start()
+                    self._workers += 1
+                elif (now := time.monotonic()) - self._last_warning >= 60:
+                    self._last_warning = now
+                    warn = True
+            self._jobs.put(future)
+        if warn:
+            log.warning("all 32 StoneTread hook workers are busy; synchronous hooks are queued")
+        future.add_done_callback(self._forget_cancelled)
+        return future
+
+    def _forget_cancelled(self, future: Future[Any]) -> None:
+        if future.cancelled():
+            with self._lock:
+                self._work.pop(future, None)
+
+    def _worker(self) -> None:
+        while True:
+            self._run(self._jobs.get())
+
+    def _run(self, future: Future[Any]) -> None:
+        with self._lock:
+            call = self._work.pop(future, None)
+            if call is None or not future.set_running_or_notify_cancel():
+                return
+            self._busy += 1
+        try:
+            future.set_result(call())
+        except BaseException as error:
+            future.set_exception(error)
+        finally:
+            with self._lock:
+                self._busy -= 1
+
+
+_workers = _DaemonExecutor()
+
+
+def invoke_gate(f: Callable[..., T], args: tuple[Any, ...]) -> T:
+    try:
+        return f(*args)
+    except (SystemExit, KeyboardInterrupt) as error:
+        log.error("%s raised %s", hook_name(f), type(error).__name__, exc_info=True)
+        raise RuntimeError(f"{type(error).__name__} raised in the hook") from error
 
 
 def is_async(f: object) -> bool:
@@ -72,17 +145,32 @@ def log_wrong_result(f: object, message: str) -> None:
     log.warning("%s: %s", hook_name(f), message)
 
 
-async def invoke(f: Callable[..., Any], is_async: bool, args: tuple[Any, ...]) -> Any:
-    """An async hook runs here, on the loop; a plain one in the loop's default executor. What a
+class _Delivery(Protocol):
+    def __call__(self, task: asyncio.Task[Any], /) -> object: ...
+    def cancelled(self) -> bool: ...
+
+
+async def invoke(f: Callable[..., Any], is_async: bool, args: tuple[Any, ...], done: _Delivery) -> Any:
+    """An async hook runs here, on the loop; a plain one in the binding's daemon pool. What a
     plain hook returns, if awaitable, is awaited here, on the loop."""
+    def call() -> Any:
+        if done.cancelled():
+            raise asyncio.CancelledError
+        return f(*args)
+
     try:
         if is_async:
-            result = f(*args)
+            result = call()
         else:
-            result = await asyncio.to_thread(f, *args)
+            result = await asyncio.get_running_loop().run_in_executor(
+                _workers, contextvars.copy_context().run, call
+            )
         if inspect.isawaitable(result):
             result = await result
         return result
+    except (SystemExit, KeyboardInterrupt) as error:
+        log.error("%s raised %s", hook_name(f), type(error).__name__, exc_info=True)
+        raise RuntimeError(f"{type(error).__name__} raised in the hook") from error
     except asyncio.CancelledError:
         raise
     except BaseException as error:
@@ -96,7 +184,7 @@ def schedule(
     f: Callable[..., Any],
     is_async: bool,
     args: tuple[Any, ...],
-    done: Callable[[asyncio.Task[Any]], object],
+    done: _Delivery,
 ) -> Callable[[], None]:
     """Starts `invoke(f, is_async, args)` as a task of `loop`, in a copy of `context`, and calls
     `done(task)` when it ends. Thread safe. Returns a thread-safe function that cancels the task.
@@ -104,11 +192,13 @@ def schedule(
     holder: list[asyncio.Task[Any]] = []
 
     def start() -> None:
-        task = loop.create_task(invoke(f, is_async, args), context=context.copy())
+        if done.cancelled():
+            return
+        task = loop.create_task(invoke(f, is_async, args, done), context=context.copy())
         task.add_done_callback(done)
         holder.append(task)
 
-    loop.call_soon_threadsafe(start, context=context)
+    loop.call_soon_threadsafe(start, context=context.copy())
 
     def cancel_now() -> None:
         if holder:

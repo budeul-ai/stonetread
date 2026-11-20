@@ -1,4 +1,5 @@
 [package]
+build = "../../scripts/mysql-test-cfg.rs"
 name = "stonetread-store"
 description = "StoneTread's store: threads, runs, messages, questions and events, in memory or in MySQL."
 version.workspace = true
@@ -16,10 +17,11 @@ mysql = ["dep:sqlx", "dep:tokio", "dep:tracing"]
 testing = ["mysql"]
 
 [dependencies]
-chrono.workspace = true
+time.workspace = true
 # The limits' size and depth checks serialize the values the stores take.
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 # `migrate`: the embedded migration is applied with sqlx's migrator.
 sqlx = { workspace = true, optional = true, features = ["migrate"] }
 stonetread-core.workspace = true

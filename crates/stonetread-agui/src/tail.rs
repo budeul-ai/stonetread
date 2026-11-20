@@ -1,5 +1,5 @@
-//! `EventTailer`, the production check per watched thread, and `Waking` (output.md "이벤트 기록";
-//! overview.md "뒤에서 도는 일"; decisions.md C; phase 5 review §2; rulings item 4).
+//! `EventTailer` follows the shared event log and checks each watched conversation's stream.
+//! `Waking` notifies local subscribers after a store write commits.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,21 +8,11 @@ use std::time::Duration;
 
 use ag_ui::Event;
 use ag_ui::server::{RunProgress, VerificationError};
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use stonetread_core::{
-    AgentKey, Author, CancelOutcome, CancelTarget, CompactionRecord, EventBatch, EventPlan,
-    EventRange, ExpiredQuestion, Fence, Fenced, Grant, GrantId, GrantLookup, GrantQuery,
-    InputOutcome, LeaseState, MessageQuery, ModelCallFinish, ModelCallRecord, ModelCallStart,
-    NewCompaction, NewGrant, NewRun, ObserverRow, PostQuestion, PostedQuestion, Prepared,
-    PruneOutcome, QuestionId, QuestionQuery, QuestionRecord, Release, Result, RunFinish,
-    RunFinished, RunId, RunPreparation, RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite,
-    RunSummary, RunSummaryQuery, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store,
-    StoreFuture, StoredConversation, StoredEvent, StoredMessage, ThreadActivity, ThreadHead,
-    ThreadId, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart,
-    ToolCallStarted, ToolCallUpdate,
+    ExecutionScope, MessageQuery, Result, RunId, Store, StoredEvent, ThreadHead,
 };
 use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
@@ -80,17 +70,17 @@ pub(crate) struct Head {
     pub last_pruned_event_seq: u64,
     /// The run in progress.
     pub running_run: Option<RunId>,
-    /// The thread is deleted (review Q5).
+    /// The thread is deleted.
     pub deleted: bool,
-    /// The tailer has been held at a gap above the pruned point for `GAP_WAIT` (review F8).
+    /// The tailer has been held at a gap above the pruned point for `GAP_WAIT`.
     pub stuck: bool,
-    /// The idle probe (review F14): the cycle that judged the thread, and whether it was idle with
+    /// The idle probe: the cycle that judged the thread, and whether it was idle with
     /// every event up to `last_event_seq` read. Judged only while someone waits for it.
     pub idle: Option<(u64, bool)>,
 }
 
 /// One event of the log as the tailer keeps it: the stored payload once, as the compact text that
-/// SSE sends (the performance review F3). The text keeps every field as stored, which a decoded
+/// SSE sends. The text keeps every field as stored, which a decoded
 /// event would not (g11), and is the smallest form; a subscriber decodes the frames it yields.
 #[derive(Debug)]
 pub(crate) struct Logged {
@@ -106,7 +96,7 @@ const ENTRY_OVERHEAD: usize = std::mem::size_of::<Logged>()
 impl Logged {
     /// A stored event as kept, and decoded once for the reader that needs it now (the check, a
     /// catch-up). An event that does not decode is logged here.
-    pub(crate) fn read(thread_id: &ThreadId, stored: &StoredEvent) -> (Self, Option<Event>) {
+    pub(crate) fn read(thread_id: &ExecutionScope, stored: &StoredEvent) -> (Self, Option<Event>) {
         let event = match wire::decode(&stored.payload) {
             Ok(event) => Some(event),
             Err(error) => {
@@ -132,7 +122,7 @@ impl Logged {
 }
 
 /// A followed thread's recent events: one unbroken run of sequence numbers, bounded by
-/// `RECENT` events and by `RECENT_BYTES` (the performance review F3).
+/// `RECENT` events and by `RECENT_BYTES`.
 #[derive(Debug, Default)]
 pub(crate) struct Recent {
     events: VecDeque<Arc<Logged>>,
@@ -165,8 +155,8 @@ impl Recent {
     }
 }
 
-/// The production check of one followed thread (rulings item 4; brief 6.20): a `RunProgress`
-/// with `verify`, seeded with the thread's visible messages when it starts checking (review F4),
+/// The production check of one followed thread: a `RunProgress`
+/// with `verify`, seeded with the thread's visible messages when it starts checking,
 /// observing every event from that `RUN_STARTED` on. After a refusal it waits for the next
 /// `RUN_STARTED` and starts again from a new read of the messages. Nothing is held while it waits.
 enum Check {
@@ -213,7 +203,7 @@ impl Check {
 struct Followed {
     followers: usize,
     /// The followers that read events (subscriptions); a thread followed only by watches needs
-    /// only its head: no events read, no check, no seed (review F7).
+    /// only its head: no events read, no check, no seed.
     readers: usize,
     head: watch::Sender<Head>,
     /// The last event read into `recent` (the head at follow time before the first read).
@@ -221,12 +211,13 @@ struct Followed {
     recent: Recent,
     woken: bool,
     last_polled: Option<Instant>,
+    retry: Option<(Instant, Duration)>,
     check: Check,
     /// Since when the tailer has been held at a gap above the pruned point, and whether it was
     /// reported.
     gap: Option<(Instant, bool)>,
     /// The thread was deleted and the events after `known` were purged before the tailer read
-    /// them: what it read is all there is (dogfooding D30). It is not read again.
+    /// them: what it read is all there is. It is not read again.
     gone: bool,
     /// How many subscriptions wait for the idle probe.
     idle_waiters: usize,
@@ -235,9 +226,10 @@ struct Followed {
 struct Inner {
     store: Arc<dyn Store>,
     settings: TailerSettings,
-    threads: Mutex<HashMap<ThreadId, Followed>>,
+    threads: Mutex<HashMap<ExecutionScope, Followed>>,
     wake: Notify,
     failures: AtomicU64,
+    read_retries: AtomicU64,
     closed: CancellationToken,
     /// Cycles started, for the idle probe's verdicts.
     cycles: AtomicU64,
@@ -245,12 +237,12 @@ struct Inner {
 }
 
 impl Inner {
-    fn threads(&self) -> MutexGuard<'_, HashMap<ThreadId, Followed>> {
+    fn threads(&self) -> MutexGuard<'_, HashMap<ExecutionScope, Followed>> {
         // Nothing under this lock can leave the map half changed: a panic in it leaves it whole.
         self.threads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn report(&self, thread_id: &ThreadId, seq: u64, error: &VerificationError) {
+    fn report(&self, thread_id: &ExecutionScope, seq: u64, error: &VerificationError) {
         self.failures.fetch_add(1, Ordering::Relaxed);
         tracing::error!(
             thread = %thread_id,
@@ -288,20 +280,42 @@ impl EventTailer {
             threads: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             failures: AtomicU64::new(0),
+            read_retries: AtomicU64::new(0),
             closed: CancellationToken::new(),
             cycles: AtomicU64::new(0),
             task: Mutex::new(None),
         });
         if !manual {
-            let task = tokio::spawn(poll_loop(Arc::clone(&inner)));
+            let background = Arc::clone(&inner);
+            let task = tokio::spawn(async move {
+                let result = std::panic::AssertUnwindSafe(poll_loop(background.clone()))
+                    .catch_unwind()
+                    .await;
+                if result.is_err() || !background.closed.is_cancelled() {
+                    tracing::error!("the event tailer stopped unexpectedly");
+                    background.closed.cancel();
+                }
+            });
             *inner.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         }
         Self { inner }
     }
 
+    /// Failed event reads scheduled for a later poll, across followed conversations.
+    #[must_use]
+    pub fn read_retries(&self) -> u64 {
+        self.inner.read_retries.load(Ordering::Relaxed)
+    }
+
+    /// Whether this tailer can still deliver events.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        !self.inner.closed.is_cancelled()
+    }
+
     /// This process just wrote events of the thread: poll it at once (output.md "같은 pod의
     /// 구독자는 방금 쓴 묶음을 바로 받는다").
-    pub fn wake(&self, thread_id: &ThreadId) {
+    pub fn wake(&self, thread_id: &ExecutionScope) {
         let followed = {
             let mut threads = self.inner.threads();
             threads
@@ -315,7 +329,7 @@ impl EventTailer {
     }
 
     /// How many events the production check (and the check of each catch-up) has refused since
-    /// start (rulings item 4: "a counter"). For tests: each refusal is logged at `error` with the
+    /// start. For tests: each refusal is logged at `error` with the
     /// thread, the seq and the rule, which is what production reads.
     #[cfg(feature = "testing")]
     #[must_use]
@@ -323,8 +337,8 @@ impl EventTailer {
         self.inner.failures.load(Ordering::Relaxed)
     }
 
-    /// Stops the loop and waits for its task to end; a poll in flight is dropped, not finished
-    /// (review F13). Every subscription and watch on it sees the tailer closed.
+    /// Stops the loop and waits for its task to end. Cancels an in-flight poll and notifies
+    /// subscribers and watches that the tailer closed.
     /// `Subscriptions::close` does not stop the tailer: the facade calls both, subscriptions
     /// first.
     pub async fn close(&self) {
@@ -359,8 +373,13 @@ impl EventTailer {
     }
 
     /// A catch-up whose making was refused somewhere: reported like a refusal of the production
-    /// check, once per catch-up (brief 2.5 "Checked once when built").
-    pub(crate) fn report_catch_up(&self, thread_id: &ThreadId, position: u64, refusals: &[String]) {
+    /// check, once per catch-up.
+    pub(crate) fn report_catch_up(
+        &self,
+        thread_id: &ExecutionScope,
+        position: u64,
+        refusals: &[String],
+    ) {
         self.inner.failures.fetch_add(1, Ordering::Relaxed);
         tracing::error!(
             thread = %thread_id,
@@ -376,8 +395,12 @@ impl EventTailer {
     }
 
     /// Starts following a thread, or adds a follower to it. Reads the thread's head, and nothing
-    /// else (review F7). `reads_events`: a subscription; a watch only needs the head.
-    pub(crate) async fn follow(&self, thread_id: &ThreadId, reads_events: bool) -> Result<Follow> {
+    /// else. `reads_events`: a subscription; a watch only needs the head.
+    pub(crate) async fn follow(
+        &self,
+        thread_id: &ExecutionScope,
+        reads_events: bool,
+    ) -> Result<Follow> {
         if let Some(follow) = self.join_followed(thread_id, reads_events) {
             return Ok(follow);
         }
@@ -407,6 +430,7 @@ impl EventTailer {
                 recent: Recent::default(),
                 woken: false,
                 last_polled: None,
+                retry: None,
                 check: Check::Waiting,
                 gap: None,
                 gone: false,
@@ -416,7 +440,7 @@ impl EventTailer {
         Ok(self.follow_handle(thread_id, receiver, reads_events))
     }
 
-    fn join_followed(&self, thread_id: &ThreadId, reads_events: bool) -> Option<Follow> {
+    fn join_followed(&self, thread_id: &ExecutionScope, reads_events: bool) -> Option<Follow> {
         let mut threads = self.inner.threads();
         let followed = threads.get_mut(thread_id)?;
         followed.followers += 1;
@@ -426,7 +450,7 @@ impl EventTailer {
 
     fn follow_handle(
         &self,
-        thread_id: &ThreadId,
+        thread_id: &ExecutionScope,
         head: watch::Receiver<Head>,
         reads_events: bool,
     ) -> Follow {
@@ -439,7 +463,7 @@ impl EventTailer {
         }
     }
 
-    fn unfollow(&self, thread_id: &ThreadId, idle_waiter: bool, reader: bool) {
+    fn unfollow(&self, thread_id: &ExecutionScope, idle_waiter: bool, reader: bool) {
         let mut threads = self.inner.threads();
         if let Some(followed) = threads.get_mut(thread_id) {
             if idle_waiter {
@@ -469,7 +493,7 @@ fn head_of(head: ThreadHead) -> Head {
 }
 
 /// The thread's visible messages as AG-UI messages, for the check's seed.
-async fn seed(store: &dyn Store, thread_id: &ThreadId) -> Result<Vec<ag_ui::Message>> {
+async fn seed(store: &dyn Store, thread_id: &ExecutionScope) -> Result<Vec<ag_ui::Message>> {
     let query = MessageQuery::new(thread_id).visible_only();
     Ok(store
         .messages(&query)
@@ -480,16 +504,15 @@ async fn seed(store: &dyn Store, thread_id: &ThreadId) -> Result<Vec<ag_ui::Mess
 }
 
 /// A read in flight in the loop: its thread, and the read's task.
-type InFlight = BoxFuture<'static, (ThreadId, std::result::Result<Read, JoinError>)>;
+type InFlight = BoxFuture<'static, (ExecutionScope, std::result::Result<Read, JoinError>)>;
 
 /// The background loop: a cycle every `flush_interval` or on a wake; the moved threads' reads run
 /// as their own tasks, at most `TAIL_CONCURRENCY` at once, the others queued and started as reads
 /// complete; each is taken in as soon as it completes. A thread whose read is queued or in flight
-/// is not planned again until it completes, and one slow read delays only its own thread (review
-/// F3).
+/// is not planned again until it completes, and one slow read delays only its own thread.
 async fn poll_loop(inner: Arc<Inner>) {
     let mut reads: FuturesUnordered<InFlight> = FuturesUnordered::new();
-    let mut busy: HashMap<ThreadId, AbortHandle> = HashMap::new();
+    let mut busy: HashMap<ExecutionScope, AbortHandle> = HashMap::new();
     let mut queued: VecDeque<Job> = VecDeque::new();
     let mut next_cycle = Instant::now() + inner.settings.flush_interval;
     loop {
@@ -520,7 +543,7 @@ async fn poll_loop(inner: Arc<Inner>) {
             () = tokio::time::sleep_until(next_cycle) => {}
             () = inner.wake.notified() => {}
         }
-        let mut in_flight: HashSet<ThreadId> = busy.keys().cloned().collect();
+        let mut in_flight: HashSet<ExecutionScope> = busy.keys().cloned().collect();
         in_flight.extend(queued.iter().map(|job| job.thread_id.clone()));
         let jobs = tokio::select! {
             () = inner.closed.cancelled() => break,
@@ -529,7 +552,7 @@ async fn poll_loop(inner: Arc<Inner>) {
         next_cycle = Instant::now() + inner.settings.flush_interval;
         queued.extend(jobs);
     }
-    // Reads in flight are dropped, not finished (review F13).
+    // Reads in flight are dropped, not finished.
     for task in busy.values() {
         task.abort();
     }
@@ -537,7 +560,7 @@ async fn poll_loop(inner: Arc<Inner>) {
 
 /// What a cycle decided to read for one thread.
 struct Job {
-    thread_id: ThreadId,
+    thread_id: ExecutionScope,
     /// The last event already read.
     known: u64,
     /// The thread's head in the store.
@@ -547,7 +570,7 @@ struct Job {
 }
 
 struct Due {
-    thread_id: ThreadId,
+    thread_id: ExecutionScope,
     known: u64,
     seed_needed: bool,
     probe: bool,
@@ -556,17 +579,21 @@ struct Due {
 }
 
 /// One cycle's planning: the due threads' heads in one read, after the idle probe of the threads
-/// whose subscribers wait for it (review F14). A thread that did not move is published at once;
+/// whose subscribers wait for it. A thread that did not move is published at once;
 /// the moved ones are returned to be read (output.md "자기에게 붙은 구독자가 보는 thread들의 순번을 한
 /// 번의 조회로 확인하고, 움직인 thread의 새 이벤트만 읽는다").
-async fn plan(inner: &Inner, in_flight: &HashSet<ThreadId>) -> Vec<Job> {
+async fn plan(inner: &Inner, in_flight: &HashSet<ExecutionScope>) -> Vec<Job> {
     let cycle = inner.cycles.fetch_add(1, Ordering::SeqCst) + 1;
     let now = Instant::now();
     let due: Vec<Due> = {
         let mut threads = inner.threads();
         threads
             .iter_mut()
-            .filter(|(thread_id, followed)| !in_flight.contains(*thread_id) && !followed.gone)
+            .filter(|(thread_id, followed)| {
+                !in_flight.contains(*thread_id)
+                    && !followed.gone
+                    && followed.retry.is_none_or(|(at, _)| now >= at)
+            })
             .filter_map(|(thread_id, followed)| {
                 let head = followed.head.borrow();
                 let probe =
@@ -597,7 +624,7 @@ async fn plan(inner: &Inner, in_flight: &HashSet<ThreadId>) -> Vec<Job> {
     // The idle probe comes before the heads: a write between the two moves the head, so an idle
     // verdict with an unchanged head means nothing was written since the probe.
     let probes = probe_idle(inner, &due).await;
-    let ids: Vec<ThreadId> = due.iter().map(|due| due.thread_id.clone()).collect();
+    let ids: Vec<ExecutionScope> = due.iter().map(|due| due.thread_id.clone()).collect();
     let heads = match inner.store.thread_heads(&ids).await {
         Ok(heads) => heads,
         Err(error) => {
@@ -611,9 +638,9 @@ async fn plan(inner: &Inner, in_flight: &HashSet<ThreadId>) -> Vec<Job> {
             return Vec::new();
         }
     };
-    let mut heads: HashMap<ThreadId, Head> = heads
+    let mut heads: HashMap<ExecutionScope, Head> = heads
         .into_iter()
-        .map(|head| (head.thread_id.clone(), head_of(head)))
+        .map(|head| (head.scope.clone(), head_of(head)))
         .collect();
     let mut jobs = Vec::new();
     let mut threads = inner.threads();
@@ -632,7 +659,7 @@ async fn plan(inner: &Inner, in_flight: &HashSet<ThreadId>) -> Vec<Job> {
         } else if let Some(followed) = threads.get_mut(&due.thread_id) {
             followed.last_polled = Some(now);
             if followed.readers == 0 && head.last_event_seq > followed.known {
-                // Only watches follow it: the head is all they need (review F7).
+                // Only watches follow it: the head is all they need.
                 followed.known = head.last_event_seq;
                 followed.recent.clear();
                 followed.check = Check::Waiting;
@@ -644,9 +671,9 @@ async fn plan(inner: &Inner, in_flight: &HashSet<ThreadId>) -> Vec<Job> {
 }
 
 /// The idle verdict of each due thread whose subscribers wait for one: one `thread_activity`
-/// read per thread, at most `TAIL_CONCURRENCY` at once (review F14).
-async fn probe_idle(inner: &Inner, due: &[Due]) -> HashMap<ThreadId, bool> {
-    let probing: Vec<ThreadId> = due
+/// read per thread, at most `TAIL_CONCURRENCY` at once.
+async fn probe_idle(inner: &Inner, due: &[Due]) -> HashMap<ExecutionScope, bool> {
+    let probing: Vec<ExecutionScope> = due
         .iter()
         .filter(|due| due.probe)
         .map(|due| due.thread_id.clone())
@@ -673,20 +700,26 @@ async fn probe_idle(inner: &Inner, due: &[Due]) -> HashMap<ThreadId, bool> {
         .await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    Complete,
+    MorePages,
+    Failed,
+}
+
 /// What one job read: each event as kept, and decoded once for the check.
 struct Read {
     job: Job,
     events: Vec<(Arc<Logged>, Option<Event>)>,
-    /// Every page up to the head was read.
-    complete: bool,
+    state: ReadState,
     seed: Option<Vec<ag_ui::Message>>,
 }
 
 async fn read_job(store: Arc<dyn Store>, mut job: Job) -> Read {
-    let (events, complete) = read_new(store.as_ref(), &job).await;
-    if complete && !job.head.deleted && holed(&job, &events) {
+    let (events, state) = read_new(store.as_ref(), &job).await;
+    if state == ReadState::Complete && !job.head.deleted && holed(&job, &events) {
         // Events missing below the head are a hole only when the thread is still there: another
-        // process may have deleted it and purged them since its head was read (dogfooding D30).
+        // process may have deleted it and purged them since its head was read.
         match store
             .thread_heads(std::slice::from_ref(&job.thread_id))
             .await
@@ -717,7 +750,7 @@ async fn read_job(store: Arc<dyn Store>, mut job: Job) -> Read {
     Read {
         job,
         events,
-        complete,
+        state,
         seed,
     }
 }
@@ -740,37 +773,48 @@ fn holed(job: &Job, events: &[(Arc<Logged>, Option<Event>)]) -> bool {
 
 /// The events after `job.known` up to the head, at most `PAGES_PER_CYCLE` pages; `false` when
 /// some are left for the next cycle.
-async fn read_new(store: &dyn Store, job: &Job) -> (Vec<(Arc<Logged>, Option<Event>)>, bool) {
+async fn read_new(store: &dyn Store, job: &Job) -> (Vec<(Arc<Logged>, Option<Event>)>, ReadState) {
     let mut read = Vec::new();
     let mut after = job.known;
+    let mut remaining = crate::PAGE_BYTES;
     for _ in 0..PAGES_PER_CYCLE {
         match store
-            .events(&job.thread_id, after, Some(job.head.last_event_seq), PAGE)
+            .event_page(
+                &job.thread_id,
+                after,
+                Some(job.head.last_event_seq),
+                PAGE,
+                remaining,
+            )
             .await
         {
             Ok(events) => {
-                let full = events.len() >= PAGE as usize;
+                let empty = events.is_empty();
                 for event in events {
                     after = event.seq;
                     let (logged, event) = Logged::read(&job.thread_id, &event);
+                    remaining = remaining.saturating_sub(logged.text.len());
                     read.push((Arc::new(logged), event));
                 }
-                if !full || after >= job.head.last_event_seq {
-                    return (read, true);
+                if empty || after >= job.head.last_event_seq {
+                    return (read, ReadState::Complete);
+                }
+                if remaining == 0 {
+                    break;
                 }
             }
             Err(error) => {
                 tracing::warn!(thread = %job.thread_id, %error, "the tailer could not read the thread's events; it tries again next cycle");
-                return (read, false);
+                return (read, ReadState::Failed);
             }
         }
     }
-    (read, false)
+    (read, ReadState::MorePages)
 }
 
 /// Adds what a read brought to the thread's recent events and its check, then publishes the
 /// new head. A gap above the pruned point stops it: `known` does not move past a hole that is not
-/// pruning (review F8).
+/// pruning.
 fn take_in(inner: &Inner, read: Read) {
     let now = Instant::now();
     let thread_id = &read.job.thread_id;
@@ -779,6 +823,17 @@ fn take_in(inner: &Inner, read: Read) {
         return;
     };
     followed.last_polled = Some(now);
+    followed.retry = if read.state == ReadState::Failed {
+        inner.read_retries.fetch_add(1, Ordering::Relaxed);
+        let delay = followed
+            .retry
+            .map_or(Duration::from_millis(50), |(_, delay)| {
+                (delay * 2).min(Duration::from_secs(2))
+            });
+        Some((now + delay, delay))
+    } else {
+        None
+    };
     let pruned = read.job.head.last_pruned_event_seq;
     let mut gap = None;
     for (logged, event) in read.events {
@@ -802,11 +857,11 @@ fn take_in(inner: &Inner, read: Read) {
         followed.recent.push(logged);
     }
     let unread = read.job.head.last_event_seq > followed.known;
-    if read.job.head.deleted && read.complete && (gap.is_some() || unread) {
-        // Deleted, and the rest purged: not a hole (dogfooding D30).
+    if read.job.head.deleted && read.state == ReadState::Complete && (gap.is_some() || unread) {
+        // Deleted, and the rest purged: not a hole.
         gap = None;
         followed.gone = true;
-    } else if gap.is_none() && read.complete && unread {
+    } else if gap.is_none() && read.state == ReadState::Complete && unread {
         if pruned >= read.job.head.last_event_seq {
             // Everything up to the head is pruned: nothing is left to read.
             followed.recent.clear();
@@ -832,9 +887,9 @@ fn take_in(inner: &Inner, read: Read) {
         }
         None => followed.gap = None,
     }
-    if !read.complete {
+    if read.state != ReadState::Complete {
         followed.woken = true;
-        if gap.is_none() {
+        if gap.is_none() && read.state == ReadState::MorePages {
             inner.wake.notify_one();
         }
     }
@@ -871,7 +926,7 @@ fn publish(followed: &mut Followed, store: &Head) {
 /// A subscription's (or a watch's) hold on one thread; dropping the last one stops following
 /// the thread.
 pub(crate) struct Follow {
-    thread_id: ThreadId,
+    thread_id: ExecutionScope,
     head: watch::Receiver<Head>,
     tailer: EventTailer,
     /// The cycle count when this follower began to wait for the idle probe.
@@ -898,7 +953,7 @@ impl Follow {
         }
     }
 
-    /// Asks the tailer to judge the thread idle every cycle from now on (review F14); returns the
+    /// Asks the tailer to judge the thread idle every cycle from now on; returns the
     /// cycle count when this follower began to wait: only a verdict of a later cycle counts.
     pub(crate) fn want_idle(&mut self) -> u64 {
         if let Some(since) = self.idle_since {
@@ -936,7 +991,7 @@ impl Follow {
             .tailer
             .inner
             .store
-            .events(&self.thread_id, after, None, limit)
+            .event_page(&self.thread_id, after, None, limit, crate::PAGE_BYTES)
             .await?;
         Ok(events
             .into_iter()
@@ -955,417 +1010,6 @@ impl Drop for Follow {
     }
 }
 
-/// Forwards every `Store` method to the store it wraps, unchanged; after a call that appended
-/// events returns `Ok`, wakes the tailer for that thread. Writes nothing of its own (overview.md
-/// "출력부는 DB에 아무것도 쓰지 않는다"; brief 6.19). The facade gives it to the engine.
-#[derive(Clone)]
-pub struct Waking {
-    inner: Arc<dyn Store>,
-    tailer: EventTailer,
-}
-
-impl std::fmt::Debug for Waking {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Waking").finish_non_exhaustive()
-    }
-}
-
-impl Waking {
-    /// Wraps `inner`; its writes wake `tailer`.
-    #[must_use]
-    pub fn new(inner: Arc<dyn Store>, tailer: EventTailer) -> Self {
-        Self { inner, tailer }
-    }
-
-    fn woke<T>(&self, thread_id: &ThreadId, result: Result<T>) -> Result<T> {
-        if result.is_ok() {
-            self.tailer.wake(thread_id);
-        }
-        result
-    }
-}
-
-impl Store for Waking {
-    fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
-        self.inner.now()
-    }
-
-    fn request_run<'a>(
-        &'a self,
-        request: NewRun,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, RunRequested> {
-        let thread_id = request.thread_id.clone();
-        Box::pin(async move {
-            let result = self.inner.request_run(request, plan).await;
-            self.woke(&thread_id, result)
-        })
-    }
-
-    fn record_input<'a>(
-        &'a self,
-        input: ThreadInput,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, InputOutcome> {
-        let thread_id = input.thread_id.clone();
-        Box::pin(async move {
-            let result = self.inner.record_input(input, plan).await;
-            self.woke(&thread_id, result)
-        })
-    }
-
-    fn cancel<'a>(
-        &'a self,
-        target: CancelTarget,
-        client_tool_timeout: Duration,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, CancelOutcome> {
-        let thread_id = match &target {
-            CancelTarget::Run(run) => run.thread_id.clone(),
-            CancelTarget::Thread(thread_id) => thread_id.clone(),
-        };
-        Box::pin(async move {
-            let result = self.inner.cancel(target, client_tool_timeout, plan).await;
-            self.woke(&thread_id, result)
-        })
-    }
-
-    fn cancel_requests<'a>(&'a self, runs: &'a [RunRef]) -> StoreFuture<'a, Vec<RunRef>> {
-        self.inner.cancel_requests(runs)
-    }
-
-    fn expire_question<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        question_id: &'a QuestionId,
-        client_tool_timeout: Duration,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, Option<ExpiredQuestion>> {
-        Box::pin(async move {
-            let result = self
-                .inner
-                .expire_question(thread_id, question_id, client_tool_timeout, plan)
-                .await;
-            self.woke(thread_id, result)
-        })
-    }
-
-    fn start_run<'a>(
-        &'a self,
-        run: &'a RunRef,
-        start: RunStartWrite,
-    ) -> StoreFuture<'a, StartOutcome> {
-        Box::pin(async move {
-            let result = self.inner.start_run(run, start).await;
-            self.woke(&run.thread_id, result)
-        })
-    }
-
-    fn take_over<'a>(
-        &'a self,
-        run: &'a RunRef,
-        lease_owner: &'a str,
-        lease_duration: Duration,
-    ) -> StoreFuture<'a, Option<RunRecord>> {
-        self.inner.take_over(run, lease_owner, lease_duration)
-    }
-
-    fn renew_leases<'a>(
-        &'a self,
-        lease_owner: &'a str,
-        runs: &'a [(RunRef, u32)],
-        lease_duration: Duration,
-    ) -> StoreFuture<'a, Vec<LeaseState>> {
-        self.inner.renew_leases(lease_owner, runs, lease_duration)
-    }
-
-    fn release_run<'a>(
-        &'a self,
-        run: &'a RunRef,
-        lease_owner: &'a str,
-        attempt: u32,
-        how: Release,
-    ) -> StoreFuture<'a, ()> {
-        self.inner.release_run(run, lease_owner, attempt, how)
-    }
-
-    fn prepare_run<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        preparation: RunPreparation,
-    ) -> StoreFuture<'a, Fenced<Prepared>> {
-        self.inner.prepare_run(run, fence, preparation)
-    }
-
-    fn begin_step<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        step: StepStart,
-    ) -> StoreFuture<'a, Fenced<StepInput>> {
-        self.inner.begin_step(run, fence, step)
-    }
-
-    fn write_step<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        step: StepWrite,
-    ) -> StoreFuture<'a, Fenced<StepWritten>> {
-        Box::pin(async move {
-            let result = self.inner.write_step(run, fence, step).await;
-            self.woke(&run.thread_id, result)
-        })
-    }
-
-    fn start_tool_calls<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        calls: Vec<ToolCallStart>,
-    ) -> StoreFuture<'a, Fenced<Vec<ToolCallStarted>>> {
-        self.inner.start_tool_calls(run, fence, calls)
-    }
-
-    fn update_tool_calls<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        updates: Vec<ToolCallUpdate>,
-        events: Vec<stonetread_core::EventDraft>,
-    ) -> StoreFuture<'a, Fenced<Vec<bool>>> {
-        Box::pin(async move {
-            let result = self
-                .inner
-                .update_tool_calls(run, fence, updates, events)
-                .await;
-            self.woke(&run.thread_id, result)
-        })
-    }
-
-    fn post_question<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        post: PostQuestion,
-    ) -> StoreFuture<'a, Fenced<PostedQuestion>> {
-        Box::pin(async move {
-            let result = self.inner.post_question(run, fence, post).await;
-            self.woke(&run.thread_id, result)
-        })
-    }
-
-    fn flush_events(&self, batches: Vec<EventBatch>) -> StoreFuture<'_, Vec<Fenced<EventRange>>> {
-        let threads: Vec<ThreadId> = batches
-            .iter()
-            .map(|batch| batch.run.thread_id.clone())
-            .collect();
-        Box::pin(async move {
-            let result = self.inner.flush_events(batches).await;
-            if result.is_ok() {
-                for thread_id in &threads {
-                    self.tailer.wake(thread_id);
-                }
-            }
-            result
-        })
-    }
-
-    fn save_compaction<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        compaction: NewCompaction,
-    ) -> StoreFuture<'a, Fenced<()>> {
-        self.inner.save_compaction(run, fence, compaction)
-    }
-
-    fn start_model_call<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        call: ModelCallStart,
-    ) -> StoreFuture<'a, Fenced<u64>> {
-        self.inner.start_model_call(run, fence, call)
-    }
-
-    fn finish_model_call<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        finish: ModelCallFinish,
-    ) -> StoreFuture<'a, Fenced<()>> {
-        self.inner.finish_model_call(run, fence, finish)
-    }
-
-    fn finish_run<'a>(
-        &'a self,
-        run: &'a RunRef,
-        fence: Fence,
-        finish: RunFinish,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, Fenced<RunFinished>> {
-        Box::pin(async move {
-            let result = self.inner.finish_run(run, fence, finish, plan).await;
-            self.woke(&run.thread_id, result)
-        })
-    }
-
-    fn startable_runs(&self, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
-        self.inner.startable_runs(limit)
-    }
-
-    fn expired_leases(&self, grace: Duration, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
-        self.inner.expired_leases(grace, limit)
-    }
-
-    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ThreadId, QuestionId)>> {
-        self.inner.expired_questions(limit)
-    }
-
-    fn threads_to_prune(&self, older_than: Duration, limit: u32) -> StoreFuture<'_, Vec<ThreadId>> {
-        self.inner.threads_to_prune(older_than, limit)
-    }
-
-    fn prune_events<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        older_than: Duration,
-        max_rows: u32,
-    ) -> StoreFuture<'a, PruneOutcome> {
-        self.inner.prune_events(thread_id, older_than, max_rows)
-    }
-
-    fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
-        self.inner.due_observers(limit)
-    }
-
-    fn claim_observer<'a>(
-        &'a self,
-        run: &'a RunRef,
-        observer: &'a str,
-        hold_for: Duration,
-    ) -> StoreFuture<'a, bool> {
-        self.inner.claim_observer(run, observer, hold_for)
-    }
-
-    fn observer_delivered<'a>(&'a self, run: &'a RunRef, observer: &'a str) -> StoreFuture<'a, ()> {
-        self.inner.observer_delivered(run, observer)
-    }
-
-    fn observer_failed<'a>(
-        &'a self,
-        run: &'a RunRef,
-        observer: &'a str,
-        error: &'a str,
-        retry_in: Option<Duration>,
-    ) -> StoreFuture<'a, ()> {
-        self.inner.observer_failed(run, observer, error, retry_in)
-    }
-
-    fn undelivered_observers(&self) -> StoreFuture<'_, u64> {
-        self.inner.undelivered_observers()
-    }
-
-    fn find_grant<'a>(&'a self, lookup: &'a GrantLookup) -> StoreFuture<'a, Option<Grant>> {
-        self.inner.find_grant(lookup)
-    }
-
-    fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
-        self.inner.grants(query)
-    }
-
-    fn put_grant(&self, grant: NewGrant) -> StoreFuture<'_, Grant> {
-        self.inner.put_grant(grant)
-    }
-
-    fn revoke_grant<'a>(&'a self, grant_id: GrantId, by: &'a Author) -> StoreFuture<'a, bool> {
-        self.inner.revoke_grant(grant_id, by)
-    }
-
-    fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>> {
-        self.inner.thread(thread_id)
-    }
-
-    fn thread_heads<'a>(&'a self, thread_ids: &'a [ThreadId]) -> StoreFuture<'a, Vec<ThreadHead>> {
-        self.inner.thread_heads(thread_ids)
-    }
-
-    fn thread_activity<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ThreadActivity> {
-        self.inner.thread_activity(thread_id)
-    }
-
-    fn archive_thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ()> {
-        self.inner.archive_thread(thread_id)
-    }
-
-    fn delete_thread<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        plan: EventPlan<'a>,
-    ) -> StoreFuture<'a, CancelOutcome> {
-        Box::pin(async move {
-            let result = self.inner.delete_thread(thread_id, plan).await;
-            self.woke(thread_id, result)
-        })
-    }
-
-    fn purge_thread<'a>(&'a self, thread_id: &'a ThreadId, max_rows: u32) -> StoreFuture<'a, bool> {
-        self.inner.purge_thread(thread_id, max_rows)
-    }
-
-    fn conversation<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, StoredConversation> {
-        self.inner.conversation(thread_id)
-    }
-
-    fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>> {
-        self.inner.run(run)
-    }
-
-    fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
-        self.inner.runs(query)
-    }
-
-    fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
-        self.inner.messages(query)
-    }
-
-    fn tool_calls<'a>(&'a self, query: &'a ToolCallQuery) -> StoreFuture<'a, Vec<ToolCallRecord>> {
-        self.inner.tool_calls(query)
-    }
-
-    fn questions<'a>(&'a self, query: &'a QuestionQuery) -> StoreFuture<'a, Vec<QuestionRecord>> {
-        self.inner.questions(query)
-    }
-
-    fn latest_compaction<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        agent: &'a AgentKey,
-    ) -> StoreFuture<'a, Option<CompactionRecord>> {
-        self.inner.latest_compaction(thread_id, agent)
-    }
-
-    fn model_calls<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Vec<ModelCallRecord>> {
-        self.inner.model_calls(run)
-    }
-
-    fn events<'a>(
-        &'a self,
-        thread_id: &'a ThreadId,
-        after_seq: u64,
-        through_seq: Option<u64>,
-        limit: u32,
-    ) -> StoreFuture<'a, Vec<StoredEvent>> {
-        self.inner.events(thread_id, after_seq, through_seq, limit)
-    }
-
-    fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>> {
-        self.inner.run_summaries(query)
-    }
-}
-
 #[cfg(all(test, feature = "testing"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1374,7 +1018,7 @@ mod tests {
 
     use serde_json::json;
     use stonetread_core::{
-        EventDraft, Message, Store, Subscribe, ThreadId, ThreadInput, ThreadMoment,
+        EventDraft, ExecutionScope, Message, Store, Subscribe, ThreadInput, ThreadMoment,
     };
     use stonetread_store::MemoryStore;
 
@@ -1383,7 +1027,13 @@ mod tests {
 
     /// Writes `count` `CUSTOM` events of `bytes` value characters each, in one wrapping run, with
     /// a person's message `id`.
-    async fn write(store: &dyn Store, thread: &ThreadId, id: &str, count: usize, bytes: usize) {
+    async fn write(
+        store: &dyn Store,
+        thread: &ExecutionScope,
+        id: &str,
+        count: usize,
+        bytes: usize,
+    ) {
         let value = "x".repeat(bytes);
         let run = format!("news {id}");
         let thread_id = thread.to_string();
@@ -1411,7 +1061,7 @@ mod tests {
     }
 
     /// The recent events of a followed thread: how many, how many bytes, and their seqs.
-    fn kept(tailer: &EventTailer, thread: &ThreadId) -> (usize, usize, Vec<u64>) {
+    fn kept(tailer: &EventTailer, thread: &ExecutionScope) -> (usize, usize, Vec<u64>) {
         let threads = tailer.inner.threads();
         let recent = &threads.get(thread).unwrap().recent;
         let seqs: Vec<u64> = recent.iter().map(|logged| logged.seq).collect();
@@ -1423,13 +1073,37 @@ mod tests {
         (seqs.len(), bytes, seqs)
     }
 
-    /// The performance review F3: a followed thread keeps at most `RECENT` events and
+    #[tokio::test]
+    async fn reconnect_inside_a_wrapping_run_longer_than_one_page() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let thread = ExecutionScope::from("t-1");
+        let count = crate::PAGE + 2;
+        write(store.as_ref(), &thread, "u1", count as usize, 1).await;
+        let interval = Duration::from_millis(5);
+        let mut settings = TailerSettings::new(interval);
+        settings.manual = true;
+        let tailer = EventTailer::start(Arc::clone(&store), settings);
+        let subscriptions = Subscriptions::new(store, tailer, interval);
+        let cursor = u64::from(count);
+        let mut stream = subscriptions
+            .subscribe(&thread, Subscribe::after(cursor))
+            .await
+            .unwrap();
+        let reopened = stream.next().await.unwrap().unwrap();
+        assert_eq!(reopened.seq, Some(cursor));
+        assert!(matches!(reopened.event, ag_ui::Event::RunStarted(_)));
+        let next = stream.next().await.unwrap().unwrap();
+        assert_eq!(next.seq, Some(cursor + 1));
+        assert!(matches!(next.event, ag_ui::Event::Custom(_)));
+    }
+
+    /// A followed thread keeps at most `RECENT` events and
     /// `RECENT_BYTES` bytes of them, the newest, as one unbroken run; a subscriber still gets
     /// every event, the older ones read from the store.
     #[tokio::test]
     async fn the_recent_events_are_bounded_by_bytes_and_by_count() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let thread = ThreadId::from("t-1");
+        let thread = ExecutionScope::from("t-1");
         let mut settings = TailerSettings::new(Duration::from_millis(5));
         settings.manual = true;
         let tailer = EventTailer::start(Arc::clone(&store), settings);

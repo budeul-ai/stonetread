@@ -131,7 +131,7 @@ impl OutputThrottle {
                 .push_back(Entry::Ready(delta_event(kind, message, delta)));
         }
         let chars = delta.graphemes(true).count();
-        let due = self.now + max_lag;
+        let due = self.now.saturating_add(max_lag);
         self.due(kind).push_back(Batch { chars, due });
         // More of the message that is already waiting at the back joins it.
         if let Some(Entry::Paced {
@@ -253,7 +253,7 @@ impl OutputThrottle {
             let (kind, chars_per_sec) = (*kind, *chars_per_sec);
             if !earned {
                 self.credit += self.rate(kind, chars_per_sec, elapsed) * elapsed.as_secs_f64();
-                self.now += elapsed;
+                self.now = self.now.saturating_add(elapsed);
                 earned = true;
             }
             // Credit is small and never negative.

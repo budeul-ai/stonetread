@@ -1,4 +1,4 @@
-//! examples/tools.md as tests (phase 7 brief 3.4).
+//! examples/tools.md as tests.
 //!
 //! | block | lines | placed |
 //! | --- | --- | --- |
@@ -533,7 +533,7 @@ async fn a_retry_question_is_answered_no_and_the_call_stays_unknown() -> stonetr
 }
 
 /// What the model is told when a person chose not to run an unknown call again, with the
-/// reason the page's answer gives (`.reason("이미 보냈다")`; dogfooding D33). The engine's
+/// reason the page's answer gives (`.reason("이미 보냈다")`). The engine's
 /// sentence is not public.
 fn not_run_again_sentence() -> &'static str {
     "A person chose not to run it again: 이미 보냈다."

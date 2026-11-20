@@ -35,8 +35,8 @@ for line in open(path):
             sys.exit()
 PY
 done
-echo "store: $(sql "SELECT LENGTH(m.body) FROM st_messages m JOIN st_threads t ON m.thread_id=t.id WHERE t.thread_key='$T' AND m.role='tool'") bytes in st_messages.body"
-echo "store: $(sql "SELECT COUNT(*), MAX(LENGTH(e.payload)) FROM st_events e JOIN st_threads t ON e.thread_id=t.id WHERE t.thread_key='$T'" 2>/dev/null) (events, largest payload)"
+echo "store: $(sql "SELECT LENGTH(m.body) FROM st_messages m JOIN st_threads t ON m.scope_id=t.id WHERE t.thread_key='$T' AND m.role='tool'") bytes in st_messages.body"
+echo "store: $(sql "SELECT COUNT(*), MAX(LENGTH(e.payload)) FROM st_events e JOIN st_threads t ON e.scope_id=t.id WHERE t.thread_key='$T'" 2>/dev/null) (events, largest payload)"
 snap=$(curl -s -H 'x-user: alice' "$A/threads/$T" | wc -c | tr -d ' ')
 echo "snapshot GET /threads/{id}: $snap bytes"
 grep -q '\[Cut: the result was' "$VAR"/model-requests-desk-*.jsonl || { echo "the model was not told the result was cut"; fail=1; }

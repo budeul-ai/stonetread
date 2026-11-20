@@ -1,20 +1,22 @@
 //! Stopping, expiry, archiving and deleting: storage.md's rows 중지 and 만료, and "보관과 삭제".
 
 use std::time::Duration;
+use stonetread_core::RunId;
+use time::UtcDateTime;
 
 use stonetread_core::{
-    CancelOutcome, CancelTarget, Error, EventPlan, ExpiredQuestion, QuestionId, QuestionKind,
-    QuestionStatus, RunStatus, ThreadId, ThreadNews,
+    CancelOutcome, CancelTarget, Error, EventPlan, ExecutionScope, ExpiredQuestion, QuestionId,
+    QuestionKind, QuestionStatus, RunStatus, ThreadNews,
 };
 
 use super::rows::RunRow;
 use super::tx::Tx;
 use super::{MysqlStore, Res};
 
-async fn known(store: &MysqlStore, thread_id: &ThreadId) -> Res<Tx> {
-    match Tx::thread(store, thread_id).await? {
+async fn known(store: &MysqlStore, scope: &ExecutionScope) -> Res<Tx> {
+    match Tx::scope(store, scope).await? {
         Some(tx) => Ok(tx),
-        None => Err(Error::thread_not_found(thread_id).into()),
+        None => Err(Error::thread_not_found(scope).into()),
     }
 }
 
@@ -24,11 +26,18 @@ pub(super) async fn cancel(
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
 ) -> Res<CancelOutcome> {
-    let thread_id = match &target {
-        CancelTarget::Run(run) => run.thread_id.clone(),
-        CancelTarget::Thread(thread_id) => thread_id.clone(),
+    let scope = match &target {
+        CancelTarget::Run(run) => run.scope.clone(),
+        CancelTarget::Thread(scope) => scope.clone(),
     };
-    let mut tx = known(store, &thread_id).await?;
+    let Some(mut tx) = Tx::scope(store, &scope).await? else {
+        if let CancelTarget::Run(run) = &target
+            && scope.standalone_root().is_some()
+        {
+            return Err(Error::run_not_found(&scope, &run.run_id).into());
+        }
+        return Err(Error::thread_not_found(&scope).into());
+    };
     let result = cancel_in(&mut tx, &target, client_tool_timeout, plan).await;
     tx.finish(result).await
 }
@@ -43,15 +52,15 @@ async fn cancel_in(
     let mut outcome = CancelOutcome::default();
     let mut news = Vec::new();
     match target {
-        CancelTarget::Run(run) => {
+        CancelTarget::Run(run) if !run.is_standalone_root() => {
             let Some(found) = tx.run(&run.run_id).await? else {
-                return Err(Error::run_not_found(&run.thread_id, &run.run_id).into());
+                return Err(Error::run_not_found(&run.scope, &run.run_id).into());
             };
             for stopped in stopped_with(tx, found).await? {
                 tx.cancel_run(&stopped, &mut outcome, &mut news).await?;
             }
         }
-        CancelTarget::Thread(_) => {
+        CancelTarget::Run(_) | CancelTarget::Thread(_) => {
             for run in tx.stoppable_runs().await? {
                 tx.cancel_run(&run, &mut outcome, &mut news).await?;
             }
@@ -98,12 +107,12 @@ async fn stopped_with(tx: &mut Tx, found: RunRow) -> Res<Vec<RunRow>> {
 
 pub(super) async fn expire_question(
     store: &MysqlStore,
-    thread_id: &ThreadId,
+    scope: &ExecutionScope,
     question_id: &QuestionId,
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
 ) -> Res<Option<ExpiredQuestion>> {
-    let mut tx = known(store, thread_id).await?;
+    let mut tx = known(store, scope).await?;
     let result = expire_in(&mut tx, question_id, client_tool_timeout, plan).await;
     tx.finish(result).await
 }
@@ -143,11 +152,11 @@ async fn expire_in(
             "awaiting_approval"
         };
         sqlx::query(
-            "UPDATE st_tool_calls SET status = 'expired', finished_at = ? WHERE thread_id = ? \
+            "UPDATE st_tool_calls SET status = 'expired', finished_at = ? WHERE scope_id = ? \
              AND tool_call_key = ? AND status = ?",
         )
-        .bind(now)
-        .bind(tx.thread.id)
+        .bind(time::OffsetDateTime::from(now))
+        .bind(tx.scope.id)
         .bind(call.as_str())
         .bind(waits_on)
         .execute(&mut *tx.conn)
@@ -177,25 +186,32 @@ async fn expire_in(
     }))
 }
 
-pub(super) async fn archive_thread(store: &MysqlStore, thread_id: &ThreadId) -> Res<()> {
-    let mut tx = known(store, thread_id).await?;
-    let result =
-        sqlx::query("UPDATE st_threads SET archived_at = COALESCE(archived_at, ?) WHERE id = ?")
-            .bind(tx.now)
-            .bind(tx.thread.id)
-            .execute(&mut *tx.conn)
-            .await
-            .map(|_| ())
-            .map_err(Into::into);
+pub(super) async fn archive_thread(store: &MysqlStore, scope: &ExecutionScope) -> Res<()> {
+    if scope.standalone_root().is_some() {
+        return Err(Error::thread_not_found(scope).into());
+    }
+    let mut tx = known(store, scope).await?;
+    let result = sqlx::query(
+        "UPDATE st_execution_scopes SET archived_at = COALESCE(archived_at, ?) WHERE id = ?",
+    )
+    .bind(time::OffsetDateTime::from(tx.now))
+    .bind(tx.scope.id)
+    .execute(&mut *tx.conn)
+    .await
+    .map(|_| ())
+    .map_err(Into::into);
     tx.finish(result).await
 }
 
 pub(super) async fn delete_thread(
     store: &MysqlStore,
-    thread_id: &ThreadId,
+    scope: &ExecutionScope,
     plan: EventPlan<'_>,
 ) -> Res<CancelOutcome> {
-    let mut tx = known(store, thread_id).await?;
+    if scope.standalone_root().is_some() {
+        return Err(Error::thread_not_found(scope).into());
+    }
+    let mut tx = known(store, scope).await?;
     let result = delete_in(&mut tx, plan).await;
     tx.finish(result).await
 }
@@ -203,16 +219,16 @@ pub(super) async fn delete_thread(
 async fn delete_in(tx: &mut Tx, plan: EventPlan<'_>) -> Res<CancelOutcome> {
     let mut outcome = CancelOutcome::default();
     // D1: deleting a deleted thread changes nothing, so the caller can go on purging.
-    if tx.thread.deleted {
+    if tx.scope.deleted {
         return Ok(outcome);
     }
-    sqlx::query("UPDATE st_threads SET deleted_at = ?, state = NULL WHERE id = ?")
-        .bind(tx.now)
-        .bind(tx.thread.id)
+    sqlx::query("UPDATE st_execution_scopes SET deleted_at = ?, state = NULL WHERE id = ?")
+        .bind(time::OffsetDateTime::from(tx.now))
+        .bind(tx.scope.id)
         .execute(&mut *tx.conn)
         .await?;
     let mut news = Vec::new();
-    for run in tx.runs_where("1 = 1", &[]).await? {
+    for run in tx.stoppable_runs().await? {
         tx.cancel_run(&run, &mut outcome, &mut news).await?;
     }
     tx.tell(plan, news).await?;
@@ -221,16 +237,17 @@ async fn delete_in(tx: &mut Tx, plan: EventPlan<'_>) -> Res<CancelOutcome> {
 
 /// D1, G6: removes up to `max_rows` rows of a deleted thread's contents, in the order the
 /// statement gives; true while some are left. The thread row stays.
-/// D1's deletes keyed by the thread, each by an index that starts with `thread_id` (or the
+/// D1's deletes keyed by the thread, each by an index that starts with `scope` (or the
 /// primary key), in the order D1 removes them; the first two come before the rows of runs.
-pub(super) const PURGE_BY_THREAD: [&str; 7] = [
-    "DELETE FROM st_events WHERE thread_id = ? ORDER BY seq LIMIT ?",
-    "DELETE FROM st_tool_calls WHERE thread_id = ? ORDER BY message_seq, ordinal LIMIT ?",
-    "DELETE FROM st_compactions WHERE thread_id = ? ORDER BY agent_key, through_seq LIMIT ?",
-    "DELETE FROM st_questions WHERE thread_id = ? ORDER BY question_key LIMIT ?",
-    "DELETE FROM st_messages WHERE thread_id = ? ORDER BY seq LIMIT ?",
-    "DELETE FROM st_runs WHERE thread_id = ? ORDER BY run_key LIMIT ?",
-    "DELETE FROM st_grants WHERE thread_id = ? ORDER BY id LIMIT ?",
+pub(super) const PURGE_BY_THREAD: [&str; 8] = [
+    "DELETE FROM st_events WHERE scope_id = ? ORDER BY seq LIMIT ?",
+    "DELETE FROM st_tool_calls WHERE scope_id = ? ORDER BY message_seq, ordinal LIMIT ?",
+    "DELETE FROM st_response_receipts WHERE scope_id = ? ORDER BY receipt_key LIMIT ?",
+    "DELETE FROM st_compactions WHERE scope_id = ? ORDER BY agent_key, through_seq LIMIT ?",
+    "DELETE FROM st_questions WHERE scope_id = ? ORDER BY question_key LIMIT ?",
+    "DELETE FROM st_messages WHERE scope_id = ? ORDER BY seq LIMIT ?",
+    "DELETE FROM st_runs WHERE scope_id = ? ORDER BY run_key LIMIT ?",
+    "DELETE FROM st_grants WHERE scope_id = ? ORDER BY id LIMIT ?",
 ];
 
 /// D1's deletes of what one run owns, by the index that starts with `run_id`.
@@ -241,7 +258,7 @@ pub(super) const PURGE_BY_RUN: [&str; 2] = [
 
 /// The thread's run ids, by `uq_runs_key`.
 pub(super) const RUNS_OF_THREAD: &str =
-    "SELECT id FROM st_runs WHERE thread_id = ? ORDER BY run_key";
+    "SELECT id FROM st_runs FORCE INDEX (uq_runs_key) WHERE scope_id = ? ORDER BY run_key LIMIT ?";
 
 /// One delete of up to the budget left; the budget goes down by what it removed.
 async fn purge_some(tx: &mut Tx, statement: &'static str, key: u64, budget: &mut u64) -> Res<()> {
@@ -259,25 +276,60 @@ async fn purge_some(tx: &mut Tx, statement: &'static str, key: u64, budget: &mut
 
 pub(super) async fn purge_thread(
     store: &MysqlStore,
-    thread_id: &ThreadId,
+    scope: &ExecutionScope,
     max_rows: u32,
 ) -> Res<bool> {
-    let Some(mut tx) = Tx::thread(store, thread_id).await? else {
+    if scope.standalone_root().is_some() {
+        return Ok(false);
+    }
+    let Some(mut tx) = Tx::scope(store, scope).await? else {
         return Ok(false);
     };
     let result = purge_in(&mut tx, max_rows).await;
     tx.finish(result).await
 }
 
+pub(super) async fn purge_standalone(
+    store: &MysqlStore,
+    root: &RunId,
+    cutoff: UtcDateTime,
+    max_rows: u32,
+) -> Res<bool> {
+    let scope = ExecutionScope::standalone(root);
+    let Some(mut tx) = Tx::scope(store, &scope).await? else {
+        return Ok(false);
+    };
+    if !tx.scope.deleted {
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM st_runs WHERE scope_id=? AND (finished_at IS NULL OR finished_at >= ?))
+             OR EXISTS(SELECT 1 FROM st_questions WHERE scope_id=? AND status='pending')
+             OR EXISTS(SELECT 1 FROM st_tool_calls WHERE scope_id=? AND result_seq IS NULL
+                    AND status NOT IN ('succeeded','failed','rejected','denied','cancelled','expired'))
+             OR EXISTS(SELECT 1 FROM st_runs r JOIN st_observer_outbox o ON o.run_id=r.id WHERE r.scope_id=? AND o.abandoned_at IS NULL)"
+        ).bind(tx.scope.id).bind(time::OffsetDateTime::from(cutoff)).bind(tx.scope.id).bind(tx.scope.id).bind(tx.scope.id).fetch_one(&mut *tx.conn).await?;
+        if held {
+            return tx.finish(Ok(false)).await;
+        }
+        sqlx::query("UPDATE st_execution_scopes SET deleted_at=?, state=NULL WHERE id=?")
+            .bind(time::OffsetDateTime::from(tx.now))
+            .bind(tx.scope.id)
+            .execute(&mut *tx.conn)
+            .await?;
+        tx.scope.deleted = true;
+    }
+    let result = purge_in(&mut tx, max_rows).await;
+    tx.finish(result).await
+}
+
 async fn purge_in(tx: &mut Tx, max_rows: u32) -> Res<bool> {
-    if !tx.thread.deleted {
+    if !tx.scope.deleted {
         return Err(Error::invalid_argument(format!(
             "thread `{}` is not deleted: its contents are not purged",
-            tx.thread.key
+            tx.scope.key
         ))
         .into());
     }
-    let id = tx.thread.id;
+    let id = tx.scope.id;
     let mut budget = u64::from(max_rows);
     // Children first, so no row goes by a cascade without being counted. A grant for every
     // thread that named a question of this thread loses it by `fk_grants_question`.
@@ -288,6 +340,7 @@ async fn purge_in(tx: &mut Tx, max_rows: u32) -> Res<bool> {
     // `run_id IN (SELECT ..)` would scan, and lock, every thread's rows (B-2).
     let runs: Vec<u64> = sqlx::query_scalar(RUNS_OF_THREAD)
         .bind(id)
+        .bind(budget)
         .fetch_all(&mut *tx.conn)
         .await?;
     for run in runs {
@@ -300,20 +353,22 @@ async fn purge_in(tx: &mut Tx, max_rows: u32) -> Res<bool> {
     }
     // The column has no foreign key: it is cleared with the run.
     sqlx::query(
-        "UPDATE st_threads SET running_run_id = NULL WHERE id = ? AND running_run_id IS NOT NULL \
+        "UPDATE st_execution_scopes SET running_run_id = NULL WHERE id = ? AND running_run_id IS NOT NULL \
          AND NOT EXISTS (SELECT 1 FROM st_runs r WHERE r.id = running_run_id)",
     )
     .bind(id)
     .execute(&mut *tx.conn)
     .await?;
     let left: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM st_events WHERE thread_id = ?) \
-         OR EXISTS (SELECT 1 FROM st_messages WHERE thread_id = ?) \
-         OR EXISTS (SELECT 1 FROM st_runs WHERE thread_id = ?) \
-         OR EXISTS (SELECT 1 FROM st_questions WHERE thread_id = ?) \
-         OR EXISTS (SELECT 1 FROM st_compactions WHERE thread_id = ?) \
-         OR EXISTS (SELECT 1 FROM st_grants WHERE thread_id = ?)",
+        "SELECT EXISTS (SELECT 1 FROM st_events WHERE scope_id = ?) \
+         OR EXISTS (SELECT 1 FROM st_messages WHERE scope_id = ?) \
+         OR EXISTS (SELECT 1 FROM st_runs WHERE scope_id = ?) \
+         OR EXISTS (SELECT 1 FROM st_questions WHERE scope_id = ?) \
+         OR EXISTS (SELECT 1 FROM st_compactions WHERE scope_id = ?) \
+         OR EXISTS (SELECT 1 FROM st_response_receipts WHERE scope_id = ?) \
+         OR EXISTS (SELECT 1 FROM st_grants WHERE scope_id = ?)",
     )
+    .bind(id)
     .bind(id)
     .bind(id)
     .bind(id)
@@ -325,6 +380,53 @@ async fn purge_in(tx: &mut Tx, max_rows: u32) -> Res<bool> {
     Ok(left)
 }
 
+pub(super) async fn prune_history(
+    store: &MysqlStore,
+    grants: Option<UtcDateTime>,
+    models: Option<UtcDateTime>,
+    max_rows: u32,
+) -> Res<u32> {
+    let mut tx = store.pool.begin().await?;
+    let mut remaining = u64::from(max_rows);
+    if let Some(cutoff) = grants {
+        let now = super::tx::clock(&mut tx, store.clock.micros()).await?;
+        let removed = sqlx::query(
+            "DELETE FROM st_grants g WHERE
+            ((g.expires_at < ? AND g.expires_at <= ?) OR (g.revoked_at < ? AND g.revoked_at <= ?))
+            AND g.question_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.grant_id=g.id)
+            ORDER BY g.id LIMIT ?",
+        )
+        .bind(time::OffsetDateTime::from(cutoff))
+        .bind(time::OffsetDateTime::from(now))
+        .bind(time::OffsetDateTime::from(cutoff))
+        .bind(time::OffsetDateTime::from(now))
+        .bind(remaining)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        remaining -= removed;
+    }
+    if let Some(cutoff) = models
+        && remaining > 0
+    {
+        let cutoff = time::OffsetDateTime::from(cutoff);
+        let removed=sqlx::query("DELETE FROM st_model_calls m WHERE m.finished_at < ? AND EXISTS (
+            SELECT 1 FROM st_runs r WHERE r.id=m.run_id AND r.finished_at < ?
+            AND NOT EXISTS (SELECT 1 FROM st_runs a WHERE a.scope_id=r.scope_id AND a.finished_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id=r.scope_id AND q.status='pending')
+            AND NOT EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.scope_id=r.scope_id AND c.result_seq IS NULL
+                  AND c.status NOT IN ('succeeded','failed','rejected','denied','cancelled','expired'))
+            AND NOT EXISTS (SELECT 1 FROM st_runs a JOIN st_observer_outbox o ON o.run_id=a.id
+                 WHERE a.scope_id=r.scope_id AND o.abandoned_at IS NULL))
+            ORDER BY m.finished_at, m.id LIMIT ?").bind(cutoff).bind(cutoff).bind(remaining)
+            .execute(&mut *tx).await?.rows_affected();
+        remaining -= removed;
+    }
+    tx.commit().await?;
+    Ok(max_rows - u32::try_from(remaining).unwrap_or(max_rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PURGE_BY_RUN, PURGE_BY_THREAD, RUNS_OF_THREAD};
@@ -333,7 +435,12 @@ mod tests {
 
     /// B-2: every statement of a purge reads its rows by an index that starts with the thread
     /// or the run, so it never scans (nor locks) another thread's rows.
+    #[cfg_attr(
+        not(stonetread_test_mysql),
+        ignore = "requires STONETREAD_TEST_MYSQL_URL"
+    )]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Checks each DELETE and its lock scope in the same populated database.
     async fn every_purge_statement_reads_by_an_index() {
         let Some(database) = TestDatabase::create("st_unit").await else {
             return;
@@ -341,18 +448,18 @@ mod tests {
         let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
         pool.execute(
             "SET SESSION cte_max_recursion_depth = 1000; \
-             INSERT INTO st_threads (thread_key, created_at) \
+             INSERT INTO st_execution_scopes (scope_key, created_at) \
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
              SELECT CONCAT('t-', LPAD(i, 3, '0')), UTC_TIMESTAMP(6) FROM n; \
-             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             INSERT INTO st_runs (scope_id, run_key, agent_key, requested_by, status, request, \
              created_at) SELECT t.id, CONCAT('r-', k.k), 'a', 'user:kim', 'succeeded', '{}', \
-             UTC_TIMESTAMP(6) FROM st_threads t JOIN (SELECT 1 k UNION SELECT 2 UNION SELECT 3) k; \
+             UTC_TIMESTAMP(6) FROM st_execution_scopes t JOIN (SELECT 1 k UNION SELECT 2 UNION SELECT 3) k; \
              INSERT INTO st_model_calls (run_id, attempt, step, provider, model, created_at) \
              SELECT r.id, 1, s.s, 'qwen', 'm', UTC_TIMESTAMP(6) FROM st_runs r \
              JOIN (SELECT 1 s UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5) s; \
              INSERT INTO st_observer_outbox (run_id, observer, next_attempt_at, created_at) \
              SELECT id, 'feed', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6) FROM st_runs; \
-             ANALYZE TABLE st_threads, st_runs, st_model_calls, st_observer_outbox",
+             ANALYZE TABLE st_execution_scopes, st_runs, st_model_calls, st_observer_outbox",
         )
         .await
         .unwrap();
@@ -378,6 +485,7 @@ mod tests {
             "EXPLAIN FORMAT=TRADITIONAL {RUNS_OF_THREAD}"
         )))
         .bind(5_u64)
+        .bind(100_u64)
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -398,6 +506,7 @@ mod tests {
         }
         let runs: Vec<u64> = sqlx::query_scalar(RUNS_OF_THREAD)
             .bind(5_u64)
+            .bind(100_u64)
             .fetch_all(&mut *purge)
             .await
             .unwrap();
@@ -418,7 +527,7 @@ mod tests {
             .await
             .unwrap();
         let run: u64 =
-            sqlx::query_scalar("SELECT id FROM st_runs WHERE thread_id = 6 AND run_key = 'r-1'")
+            sqlx::query_scalar("SELECT id FROM st_runs WHERE scope_id = 6 AND run_key = 'r-1'")
                 .fetch_one(&mut *writer)
                 .await
                 .unwrap();

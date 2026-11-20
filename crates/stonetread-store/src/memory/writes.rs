@@ -1,7 +1,6 @@
 //! Writes for a run. Every one starts with the write check (storage.md "쓰기 확인"; W1 to W4,
 //! W7): it happens only for the run's current writer, and raises `write_seq` by one.
 
-use chrono::{DateTime, Utc};
 use stonetread_core::{
     AllowedBy, CompactionRecord, Error, EventBatch, EventPlan, EventRange, Fence, Fenced,
     ModelCallFinish, ModelCallRecord, ModelCallStart, NewCompaction, PostQuestion, PostedQuestion,
@@ -9,6 +8,7 @@ use stonetread_core::{
     RunPreparation, RunRecord, RunRef, RunStatus, RunSummary, StepInput, StepStart, StepWrite,
     StepWritten, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate,
 };
+use time::UtcDateTime;
 
 use super::rules::{pick_reader, update_call};
 use super::state::{OutboxRow, Tx, World, later, message_key};
@@ -16,7 +16,7 @@ use super::state::{OutboxRow, Tx, World, later, message_key};
 /// Runs `write` in one transaction if the fence matches, after raising `write_seq`.
 fn fenced<T>(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     write: impl FnOnce(&mut Tx<'_>, RunRecord) -> Result<T>,
@@ -27,7 +27,7 @@ fn fenced<T>(
 /// `fenced`, saying whether the write is `finish_run` (W2).
 fn fenced_as<T>(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     finishing: bool,
@@ -35,14 +35,14 @@ fn fenced_as<T>(
 ) -> Result<Fenced<T>> {
     // W7: a run whose thread was purged is gone.
     let found = world
-        .threads
-        .get(&run.thread_id)
+        .scopes
+        .get(&run.scope)
         .and_then(|thread| thread.rows.run(&run.run_id));
     let found = found.map(|run| (run.attempt, run.write_seq, run.status));
     if let Some(miss) = crate::rules::judge(found, fence, finishing) {
         return Ok(miss.fenced());
     }
-    world.transact(&run.thread_id, now, |tx| {
+    world.transact(&run.scope, now, |tx| {
         let Some(record) = tx.rows.run_mut(&run.run_id) else {
             return Ok(Fenced::Lost);
         };
@@ -83,7 +83,7 @@ fn mark_read(tx: &mut Tx<'_>, answers: &[stonetread_core::QuestionId], reader: &
 
 pub(super) fn prepare_run(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     preparation: RunPreparation,
@@ -94,13 +94,13 @@ pub(super) fn prepare_run(
         for mut message in preparation.hidden_messages {
             message.visible = false;
             message.for_agent = Some(record.agent.clone());
-            if let Some(stored) = tx.store_message(message, Some(&record.run_id)) {
+            if let Some(stored) = tx.store_message(message, Some(&record.run_id))? {
                 hidden_stored.push(stored.message.id);
             }
         }
         let answers_read = unread_answers(tx, &record);
         mark_read(tx, &answers_read, &record);
-        let input_through_seq = tx.rows.thread.last_message_seq;
+        let input_through_seq = tx.rows.last_message_seq;
         if let Some(stored) = tx.rows.run_mut(&record.run_id) {
             stored.model = Some(preparation.model);
             stored.agent_snapshot = Some(preparation.agent_snapshot);
@@ -116,7 +116,7 @@ pub(super) fn prepare_run(
 
 pub(super) fn begin_step(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     step: &StepStart,
@@ -143,7 +143,7 @@ pub(super) fn begin_step(
             .map(|queued| queued.run_id.clone());
         let mut input_through_seq = record.input_through_seq;
         if !answers_read.is_empty() || merge.is_some() {
-            input_through_seq = tx.rows.thread.last_message_seq;
+            input_through_seq = tx.rows.last_message_seq;
             mark_read(tx, &answers_read, &record);
             if let Some(merged) = &merge {
                 for row in &mut tx.rows.runs {
@@ -206,7 +206,7 @@ fn finish_model_call(tx: &mut Tx<'_>, run: &RunRecord, finish: ModelCallFinish) 
 
 pub(super) fn write_step(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     step: StepWrite,
@@ -230,7 +230,7 @@ pub(super) fn write_step(
         let mut message_seqs = Vec::new();
         for message in step.messages {
             let key = message_key(&message);
-            match tx.store_message(message, Some(&record.run_id)) {
+            match tx.store_message(message, Some(&record.run_id))? {
                 Some(stored) => message_seqs.push(stored.seq),
                 None => message_seqs.extend(tx.seq_of(&key)),
             }
@@ -250,7 +250,7 @@ pub(super) fn write_step(
                     .any(|other| other.tool_call_id == call.tool_call_id)
                 {
                     // `uq_tool_calls_key`.
-                    return Err(Error::store(format!(
+                    return Err(Error::invalid_argument(format!(
                         "tool call `{}` is already in the thread",
                         call.tool_call_id
                     )));
@@ -259,7 +259,7 @@ pub(super) fn write_step(
                     Error::invalid_argument("an assistant message made too many tool calls")
                 })?;
                 tx.rows.tool_calls.push(ToolCallRecord {
-                    thread_id: tx.thread_id(),
+                    scope: tx.scope(),
                     tool_call_id: call.tool_call_id,
                     run_id: record.run_id.clone(),
                     message_seq,
@@ -293,7 +293,7 @@ pub(super) fn write_step(
 
 pub(super) fn start_tool_calls(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     calls: Vec<ToolCallStart>,
@@ -319,7 +319,7 @@ fn start_call(
     call: &mut ToolCallRecord,
     start: ToolCallStart,
     grant_live: bool,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
 ) -> ToolCallStarted {
     let from_status = if start.retry {
         matches!(
@@ -358,7 +358,7 @@ fn start_call(
 
 pub(super) fn update_tool_calls(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     updates: Vec<ToolCallUpdate>,
@@ -376,7 +376,7 @@ pub(super) fn update_tool_calls(
 
 pub(super) fn post_question(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     post: PostQuestion,
@@ -386,7 +386,7 @@ pub(super) fn post_question(
         // Q1: a question id once per thread; asking again in the same order writes nothing.
         if tx.rows.question(&new.question_id).is_none() {
             tx.add_question(QuestionRecord {
-                thread_id: tx.thread_id(),
+                scope: tx.scope(),
                 question_id: new.question_id.clone(),
                 run_id: record.run_id.clone(),
                 agent: record.agent.clone(),
@@ -404,7 +404,7 @@ pub(super) fn post_question(
                 expires_at: new.expires_in.map(|expires_in| later(now, expires_in)),
                 created_at: now,
             });
-            tx.store_message(post.card, Some(&record.run_id));
+            tx.store_message(post.card, Some(&record.run_id))?;
         }
         if let Some(result) = post.result {
             update_call(tx, &record.run_id, result)?;
@@ -420,7 +420,7 @@ pub(super) fn post_question(
 /// each is written in place as it is judged; the whole call holds the store's lock.
 pub(super) fn flush_events(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     batches: Vec<EventBatch>,
 ) -> Result<Vec<Fenced<EventRange>>> {
     // W6: the writer never sends a batch without events; one refuses the whole call.
@@ -433,7 +433,7 @@ pub(super) fn flush_events(
     let results = batches
         .into_iter()
         .map(|batch| {
-            let Some(thread) = world.threads.get_mut(&batch.run.thread_id) else {
+            let Some(thread) = world.scopes.get_mut(&batch.run.scope) else {
                 return Fenced::Lost;
             };
             let found = thread
@@ -459,7 +459,7 @@ pub(super) fn flush_events(
 
 pub(super) fn save_compaction(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     compaction: NewCompaction,
@@ -490,7 +490,7 @@ pub(super) fn save_compaction(
 /// M2: a model call row for a request that is not a step's.
 pub(super) fn start_model_call(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     call: &ModelCallStart,
@@ -503,7 +503,7 @@ pub(super) fn start_model_call(
 /// M3.
 pub(super) fn finish_model_call_of(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     finish: ModelCallFinish,
@@ -516,31 +516,19 @@ pub(super) fn finish_model_call_of(
 
 pub(super) fn finish_run(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     fence: Fence,
     finish: RunFinish,
     plan: EventPlan<'_>,
 ) -> Result<Fenced<RunFinished>> {
     fenced_as(world, now, run, fence, true, |tx, record| {
-        if !matches!(
-            finish.status,
-            RunStatus::Succeeded
-                | RunStatus::Interrupted
-                | RunStatus::Failed
-                | RunStatus::Cancelled
-        ) {
-            return Err(Error::invalid_argument(format!(
-                "a run finishes succeeded, interrupted, failed or cancelled, not {}",
-                finish.status.as_str()
-            )));
-        }
         let mut finish = finish;
         let dropped = crate::finish::stopped(&mut finish, record.cancel_requested_at.is_some());
         let run_id = record.run_id.clone();
         let first_written = tx.append_events(Some(&run_id), finish.events);
         for message in finish.messages {
-            tx.store_message(message, Some(&run_id));
+            tx.store_message(message, Some(&run_id))?;
         }
         for update in finish.tool_call_updates {
             update_call(tx, &run_id, update)?;
@@ -559,8 +547,13 @@ pub(super) fn finish_run(
             }
         }
         add_questions(tx, &record, finish.questions, finish.client_tool_timeout)?;
-        if let Some(state) = finish.state {
-            tx.rows.thread.state = Some(state);
+        if tx
+            .rows
+            .conversation
+            .as_ref()
+            .is_none_or(|thread| thread.deleted_at.is_none())
+        {
+            tx.rows.state = finish.state.or_else(|| tx.rows.state.take());
         }
         for (message_id, content) in finish.activities {
             tx.update_activity(&message_id, content);
@@ -577,16 +570,16 @@ pub(super) fn finish_run(
         };
         // F1: the plan sees this run still in progress, and this run's new interrupts.
         let moment = stonetread_core::ThreadMoment {
-            thread_id: tx.thread_id(),
-            running_run: tx.rows.thread.running_run.clone(),
+            scope: tx.scope(),
+            running_run: tx.rows.running_run.clone(),
             open_interrupts: tx.rows.open_interrupts(),
             news: Vec::new(),
             finished_status: Some(finish.status),
         };
         let terminal = tx.append_events(Some(&run_id), plan(&moment));
-        let last_event_seq = tx.rows.thread.last_event_seq;
-        if tx.rows.thread.running_run.as_ref() == Some(&run_id) {
-            tx.rows.thread.running_run = None;
+        let last_event_seq = tx.rows.last_event_seq;
+        if tx.rows.running_run.as_ref() == Some(&run_id) {
+            tx.rows.running_run = None;
         }
         let Some(stored) = tx.rows.run_mut(&run_id) else {
             return Err(Error::store("the finishing run went missing"));
@@ -596,7 +589,7 @@ pub(super) fn finish_run(
             .error
             .map(|error| Error::new(error.code(), error.message()));
         stored.summary = finish.summary.map(|(request, response)| RunSummary {
-            thread_id: record.thread_id.clone(),
+            scope: record.scope.clone(),
             run_id: run_id.clone(),
             agent: record.agent.clone(),
             request,
@@ -698,7 +691,7 @@ fn add_questions(
     for new in questions {
         if tx.rows.question(&new.question_id).is_some() {
             // `uq_questions_key`: the whole finish fails.
-            return Err(Error::store(format!(
+            return Err(Error::invalid_argument(format!(
                 "question `{}` is already in the thread",
                 new.question_id
             )));
@@ -723,7 +716,7 @@ fn add_questions(
             new_client_tools.push(new.question_id.clone());
         }
         tx.add_question(QuestionRecord {
-            thread_id: tx.thread_id(),
+            scope: tx.scope(),
             question_id: new.question_id,
             run_id: run.run_id.clone(),
             agent: run.agent.clone(),

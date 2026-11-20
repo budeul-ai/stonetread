@@ -1,11 +1,11 @@
 //! Runs: what is asked for, how a run ends, and how a thread is followed (api.md "메시지, run,
 //! 구독"; runtime.md "run lifecycle").
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::UtcDateTime;
 
 use crate::error::Error;
-use crate::id::{AgentKey, Author, RunId, ThreadId};
+use crate::id::{AgentKey, Author, ExecutionScope, RunId, ThreadId};
 use crate::message::{Message, Role};
 use crate::model::{ToolSpec, Usage};
 use crate::policy::OutputSpeed;
@@ -74,7 +74,7 @@ impl RunStatus {
 #[non_exhaustive]
 pub struct RunRequest {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The agent.
     pub agent: AgentKey,
     /// The run id the application chose, if it did.
@@ -95,12 +95,13 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
-    /// A run of `agent` in the thread.
-    pub fn new(thread_id: &ThreadId, agent: impl Into<AgentKey>) -> Self {
+    /// A run of `agent` in a named conversation or an independent root scope.
+    pub fn new(scope: impl Into<ExecutionScope>, agent: impl Into<AgentKey>) -> Self {
+        let scope = scope.into();
         Self {
-            thread_id: thread_id.clone(),
+            run_id: scope.standalone_root().cloned(),
+            scope,
             agent: agent.into(),
-            run_id: None,
             messages: Vec::new(),
             client_tools: None,
             starts_after: None,
@@ -110,11 +111,22 @@ impl RunRequest {
         }
     }
 
+    /// Starts an independent operation with its own private history. Supply `run_id` to
+    /// retry an admission after a lost response. Without it, each request starts a new run.
+    pub fn threadless(agent: impl Into<AgentKey>) -> Self {
+        let root = RunId::generate();
+        Self::new(ExecutionScope::standalone(&root), agent)
+    }
+
     /// The run's id, chosen by the application. Asking again with an id that exists returns
     /// that run.
     #[must_use]
     pub fn run_id(mut self, run_id: impl Into<RunId>) -> Self {
-        self.run_id = Some(run_id.into());
+        let run_id = run_id.into();
+        if self.scope.standalone_root().is_some() {
+            self.scope = ExecutionScope::standalone(&run_id);
+        }
+        self.run_id = Some(run_id);
         self
     }
 
@@ -178,11 +190,34 @@ impl RunRequest {
         self
     }
 
+    /// Picks skills in order. Repeated names are loaded once.
+    #[must_use]
+    pub fn skills<T: Into<String>>(self, names: impl IntoIterator<Item = T>) -> Self {
+        names.into_iter().fold(self, Self::skill)
+    }
+
     /// Checks what the request names: the ids (`INVALID_ID`), and (`INVALID_ARGUMENT`) the
     /// speed (as `OutputSpeed::validate`), each message's content (`limits::check_payload_text`)
     /// and each client tool's name (`limits::check_tool_name`).
     pub fn validate(&self) -> crate::error::Result<()> {
-        self.thread_id.validate()?;
+        self.scope.validate()?;
+        if let Some(root) = self.scope.standalone_root() {
+            if self.run_id.as_ref() != Some(root) {
+                return Err(crate::Error::invalid_argument(
+                    "a standalone request must use its root run ID",
+                ));
+            }
+            if self.starts_after.is_some()
+                || self
+                    .client_tools
+                    .as_ref()
+                    .is_some_and(|tools| !tools.is_empty())
+            {
+                return Err(crate::Error::invalid_argument(
+                    "a standalone request cannot use starts_after or client tools",
+                ));
+            }
+        }
         self.agent.validate()?;
         if let Some(run_id) = &self.run_id {
             run_id.validate()?;
@@ -275,8 +310,8 @@ fn last_answer(messages: &[Message]) -> String {
 /// (`st_runs.summary`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSummary {
-    /// The thread.
-    pub thread_id: ThreadId,
+    /// The execution scope, including standalone runs reported to observers.
+    pub scope: ExecutionScope,
     /// The run.
     pub run_id: RunId,
     /// The agent.
@@ -286,25 +321,25 @@ pub struct RunSummary {
     /// What it answered.
     pub response: String,
     /// When it finished.
-    pub finished_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub finished_at: UtcDateTime,
 }
 
-/// Which run summaries to find: of one agent, in some threads.
+/// Which conversation summaries to find.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct RunSummaryQuery {
     /// Of this agent's runs. `None`: any.
     pub agent: Option<AgentKey>,
-    /// Of runs in these threads. `None` (as `new()` makes it): runs of any thread.
-    /// `Some(list)`: only runs of these threads, and an empty list matches nothing: a list
-    /// given as a scope never widens when it is empty.
+    /// Of runs in these named conversations. `None` matches any conversation.
+    /// An empty list matches nothing.
     pub threads: Option<Vec<ThreadId>>,
     /// At most this many. `None`: no limit.
     pub limit: Option<u32>,
 }
 
 impl RunSummaryQuery {
-    /// Every summary.
+    /// Every conversation summary.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -337,6 +372,17 @@ impl RunSummaryQuery {
         self.limit = Some(limit);
         self
     }
+
+    /// Checks the agent and conversation identifiers supplied by the query.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        if let Some(agent) = &self.agent {
+            agent.validate()?;
+        }
+        self.threads
+            .iter()
+            .flatten()
+            .try_for_each(ThreadId::validate)
+    }
 }
 
 /// What an observer is given (api.md "앱이 끼어드는 자리").
@@ -345,7 +391,7 @@ pub struct FinishedRun {
     /// The run.
     pub run_id: RunId,
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The agent.
     pub agent: AgentKey,
     /// Who asked for it.
@@ -357,9 +403,9 @@ pub struct FinishedRun {
     /// The tokens it used.
     pub usage: Usage,
     /// When it started.
-    pub started_at: DateTime<Utc>,
+    pub started_at: UtcDateTime,
     /// When it finished.
-    pub finished_at: DateTime<Utc>,
+    pub finished_at: UtcDateTime,
     messages: Vec<Message>,
 }
 
@@ -369,19 +415,19 @@ impl FinishedRun {
     #[must_use]
     pub fn new(
         run_id: RunId,
-        thread_id: ThreadId,
+        scope: ExecutionScope,
         agent: AgentKey,
         requested_by: Option<Author>,
         outcome: Outcome,
         run_summary: Option<RunSummary>,
         usage: Usage,
-        started_at: DateTime<Utc>,
-        finished_at: DateTime<Utc>,
+        started_at: UtcDateTime,
+        finished_at: UtcDateTime,
         messages: Vec<Message>,
     ) -> Self {
         Self {
             run_id,
-            thread_id,
+            scope,
             agent,
             requested_by,
             outcome,
@@ -480,7 +526,7 @@ mod tests {
 
     #[test]
     fn a_run_request_collects_what_it_is_given() {
-        let thread = ThreadId::from("t-1");
+        let thread = ExecutionScope::from("t-1");
         let request = RunRequest::new(&thread, "assistant")
             .run_id(format!("run-{}", 1))
             .message(Message::user("안녕").author("user:1"))
@@ -495,7 +541,7 @@ mod tests {
             .skill("meeting-notes")
             .skill("meeting-notes")
             .skill("tone");
-        assert_eq!(request.thread_id, thread);
+        assert_eq!(request.scope, thread);
         assert_eq!(request.agent, AgentKey::from("assistant"));
         assert_eq!(request.run_id, Some(RunId::from("run-1")));
         assert_eq!(request.messages.len(), 2);
@@ -519,7 +565,7 @@ mod tests {
 
     #[test]
     fn empty_client_tools_given_offer_none_and_not_given_inherits() {
-        let thread = ThreadId::from("t-1");
+        let thread = ExecutionScope::from("t-1");
         assert_eq!(RunRequest::new(&thread, "assistant").client_tools, None);
         assert_eq!(
             RunRequest::new(&thread, "assistant")
@@ -563,7 +609,7 @@ mod tests {
 
     #[test]
     fn a_run_request_checks_its_ids_and_its_speed() {
-        let thread = ThreadId::from("t-1");
+        let thread = ExecutionScope::from("t-1");
         RunRequest::new(&thread, "assistant")
             .output_speed(OutputSpeed::chars_per_sec(40))
             .validate()
@@ -577,7 +623,7 @@ mod tests {
             crate::error::ErrorCode::InvalidArgument
         );
         assert_eq!(
-            RunRequest::new(&ThreadId::from("t 1"), "assistant")
+            RunRequest::new(ExecutionScope::from("t 1"), "assistant")
                 .validate()
                 .unwrap_err()
                 .code(),
@@ -649,11 +695,9 @@ mod tests {
 
     #[test]
     fn a_run_summary_round_trips_through_json_in_its_stored_shape() {
-        let finished_at = DateTime::parse_from_rfc3339("2026-11-16T09:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let finished_at = time::macros::utc_datetime!(2026-11-16 09:00);
         let summary = RunSummary {
-            thread_id: "t-1".into(),
+            scope: "t-1".into(),
             run_id: "r-1".into(),
             agent: "assistant".into(),
             request: "회의를 취소해 줘".into(),
@@ -664,7 +708,7 @@ mod tests {
         assert_eq!(
             json,
             json!({
-                "thread_id": "t-1",
+                "scope": {"conversation": "t-1"},
                 "run_id": "r-1",
                 "agent": "assistant",
                 "request": "회의를 취소해 줘",
@@ -713,7 +757,7 @@ mod tests {
 
     #[test]
     fn a_finished_run_reads_like_a_result() {
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let run = FinishedRun::new(
             "r-1".into(),
             "t-1".into(),

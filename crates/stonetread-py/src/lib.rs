@@ -1,4 +1,4 @@
-//! StoneTread's Python bindings: the extension module `stonetread._native` (phase 9 brief).
+//! StoneTread's Python bindings: the extension module `stonetread._native`.
 //!
 //! The pure Python package `stonetread` (`python/stonetread/`) wraps it: the `Runtime` class,
 //! the `@tool` decorator, the records and the exceptions are Python; everything that holds Rust
@@ -24,7 +24,7 @@ mod toolset;
 
 use pyo3::prelude::*;
 
-/// Every error code of core, in order (the tests check each has its class, brief 3.13).
+/// Every error code of core, in order (the tests check each has its class).
 #[pyfunction]
 fn error_codes() -> Vec<&'static str> {
     stonetread::ErrorCode::ALL
@@ -34,8 +34,7 @@ fn error_codes() -> Vec<&'static str> {
 }
 
 /// The stderr log of the engine's `tracing` output, filtered by `STONETREAD_LOG` (an `EnvFilter`
-/// directive; default `warn`; `off` turns it off), unless a global subscriber is set already
-/// (brief 2.12).
+/// directive; default `warn`; `off` turns it off), unless a global subscriber is set already.
 fn install_log() {
     use tracing_subscriber::EnvFilter;
     let (filter, bad) = match std::env::var("STONETREAD_LOG") {
@@ -55,9 +54,9 @@ fn install_log() {
     }
 }
 
-#[pymodule(name = "_native", gil_used = true)]
+#[pymodule(name = "_native", gil_used = false)]
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    rt::init()?;
+    m.add_function(wrap_pyfunction!(rt::check_process, m)?)?;
     install_log();
 
     m.add_function(wrap_pyfunction!(error_codes, m)?)?;

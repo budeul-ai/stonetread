@@ -1,18 +1,18 @@
-"""examples/multi-agent.md lines 49-63, as written. Added: the imports and the `thread_members`
-the block assumes (it is `app.db.Db`'s)."""
+"""Select active respondents for a thread using membership and message mentions."""
 
 # ruff: noqa
 from __future__ import annotations
 
 from typing import Any
 
-from stonetread import Message  # added: the name the block uses
+from stonetread import Message
 
 
-# ---- examples/multi-agent.md block 1 (lines 45-59) ----
 class Db:
     async def responders(self, thread: str, messages: list[Message]) -> list[str]:
         """사람의 새 메시지에 답할 인스턴스를, 불린 순서대로 고른다."""
+        if not messages:
+            return []
         members = await self.thread_members(thread)
         live = [i for i in members.instances if i.active]
 
@@ -25,7 +25,6 @@ class Db:
         called = [i for i in live if f"@{i.name}" in text]
         called.sort(key=lambda i: text.index(f"@{i.name}"))
         return [i.key for i in called]
-# ---- end of examples/multi-agent.md block 1 ----
 
-    async def thread_members(self, thread: str) -> Any:  # added: defined by app.db.Db
+    async def thread_members(self, thread: str) -> Any:
         raise NotImplementedError

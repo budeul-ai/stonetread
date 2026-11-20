@@ -1,6 +1,5 @@
 //! skills-and-toolsets.md "규칙": the tool list is read when a run starts, kept for the server's
-//! `ttlMs` (per account when `cacheScope` is private) or for `.tool_list_ttl(d)` per account
-//! when the server says nothing; only the chosen tools; the last list when the server is down.
+//! `ttlMs` (per account when `cacheScope` is private), chosen tools and the last list when the server is down.
 //! Also the toolset's gate and its account ("기본은 승인이다", "누가 승인하는가").
 
 // Helpers outside `#[test]` functions unwrap as the tests do: a failure is a broken test.
@@ -12,8 +11,10 @@ use std::time::Duration;
 
 use rmcp::model::CacheScope;
 use serde_json::json;
-use stonetread_core::{Author, Gate, ToolAnnotations, Toolset, ToolsetCallError, ToolsetTool};
-use support::{Era, always, cx, run_start, server, toolset};
+use stonetread_core::{
+    Author, GateDecision, ToolAnnotations, Toolset, ToolsetCallError, ToolsetTool,
+};
+use support::{always, cx, run_start, server, toolset};
 
 fn names(listing: &stonetread_core::ToolsetListing) -> Vec<&str> {
     listing.tools.iter().map(ToolsetTool::name).collect()
@@ -21,7 +22,7 @@ fn names(listing: &stonetread_core::ToolsetListing) -> Vec<&str> {
 
 #[tokio::test]
 async fn only_the_chosen_tools_are_offered_in_the_servers_order() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let set = toolset(&server.url)
         .tools(["whoami", "echo"])
         .idempotent(["echo"])
@@ -44,7 +45,7 @@ async fn only_the_chosen_tools_are_offered_in_the_servers_order() {
 
 #[tokio::test]
 async fn without_a_choice_at_most_64_tools_are_offered() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     *server.state.tools.lock().unwrap() = (0..70).map(|i| format!("tool{i:02}")).collect();
     let listing = toolset(&server.url)
         .build()
@@ -60,28 +61,24 @@ async fn without_a_choice_at_most_64_tools_are_offered() {
 
 #[tokio::test]
 async fn every_page_of_the_list_is_read() {
-    for era in [Era::Modern, Era::Legacy] {
-        let server = server(era).await;
-        *server.state.page_size.lock().unwrap() = Some(2);
-        let listing = toolset(&server.url)
-            .build()
-            .unwrap()
-            .list_tools(&run_start("alice"))
-            .await
-            .unwrap();
+    let server = server().await;
+    *server.state.page_size.lock().unwrap() = Some(2);
+    let listing = toolset(&server.url)
+        .build()
+        .unwrap()
+        .list_tools(&run_start("alice"))
+        .await
+        .unwrap();
 
-        assert_eq!(listing.tools.len(), 5, "{era:?}");
-        assert_eq!(server.state.list_calls(), 3, "{era:?}");
-    }
+    assert_eq!(listing.tools.len(), 5);
+    assert_eq!(server.state.list_calls(), 3);
 }
 
 #[tokio::test]
-async fn a_list_without_hints_is_read_again_only_after_its_lifetime() {
-    let server = server(Era::Legacy).await;
-    let set = toolset(&server.url)
-        .tool_list_ttl(Duration::from_millis(300))
-        .build()
-        .unwrap();
+async fn a_private_list_is_read_again_only_after_its_lifetime() {
+    let server = server().await;
+    *server.state.list_ttl_ms.lock().unwrap() = Some(300);
+    let set = toolset(&server.url).build().unwrap();
     set.list_tools(&run_start("alice")).await.unwrap();
     set.list_tools(&run_start("alice")).await.unwrap();
     assert_eq!(server.state.list_calls(), 1);
@@ -91,10 +88,29 @@ async fn a_list_without_hints_is_read_again_only_after_its_lifetime() {
     assert_eq!(server.state.list_calls(), 2);
 }
 
+#[tokio::test]
+async fn a_page_without_required_cache_hints_is_refused() {
+    use support::raw::{Raw, raw_server};
+
+    let server = raw_server(|request| match request.rpc_method.as_str() {
+        "server/discover" => Raw::discover(&request.id),
+        "tools/list" => Raw::result(&request.id, &json!({"tools": [], "ttlMs": 0})),
+        _ => Raw::accepted(),
+    })
+    .await;
+    let set = toolset(&server.url).build().unwrap();
+    let error = set.list_tools(&run_start("alice")).await.unwrap_err();
+    assert!(
+        matches!(&error, ToolsetCallError::NotSent(message) if message.contains("cache hints")),
+        "{error:?}"
+    );
+}
+
 /// The resolver builds a new toolset for every run; the list is the process's.
 #[tokio::test]
 async fn the_toolset_built_for_the_next_run_uses_the_same_list() {
-    let server = server(Era::Legacy).await;
+    let server = server().await;
+    *server.state.list_ttl_ms.lock().unwrap() = Some(60_000);
     for _ in 0..3 {
         toolset(&server.url)
             .build()
@@ -108,25 +124,9 @@ async fn the_toolset_built_for_the_next_run_uses_the_same_list() {
 }
 
 #[tokio::test]
-async fn a_list_without_hints_is_kept_per_credential() {
-    let server = server(Era::Legacy).await;
-    for token in ["tok-A", "tok-B", "tok-A"] {
-        toolset(&server.url)
-            .account("acct")
-            .credentials(always(token))
-            .build()
-            .unwrap()
-            .list_tools(&run_start("alice"))
-            .await
-            .unwrap();
-    }
-
-    assert_eq!(server.state.list_calls(), 2);
-}
-
-#[tokio::test]
-async fn a_list_without_hints_is_kept_per_account_label() {
-    let server = server(Era::Legacy).await;
+async fn a_private_list_is_kept_per_account_label() {
+    let server = server().await;
+    *server.state.list_ttl_ms.lock().unwrap() = Some(60_000);
     for account in ["jiyoung@example.com", "minsu@example.com"] {
         toolset(&server.url)
             .account(account)
@@ -140,10 +140,10 @@ async fn a_list_without_hints_is_kept_per_account_label() {
     assert_eq!(server.state.list_calls(), 2);
 }
 
-/// Ruling 5: `ttlMs: 0` (what an rmcp server sends when it sets nothing) is followed.
+/// `ttlMs: 0` (what an rmcp server sends when it sets nothing) is followed.
 #[tokio::test]
 async fn a_list_with_a_lifetime_of_zero_is_read_every_time() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let set = toolset(&server.url).build().unwrap();
     for _ in 0..3 {
         set.list_tools(&run_start("alice")).await.unwrap();
@@ -154,7 +154,7 @@ async fn a_list_with_a_lifetime_of_zero_is_read_every_time() {
 
 #[tokio::test]
 async fn a_public_list_is_shared_by_every_credential() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     *server.state.list_ttl_ms.lock().unwrap() = Some(60_000);
     *server.state.list_cache_scope.lock().unwrap() = Some(CacheScope::Public);
     for token in ["tok-A", "tok-B", "tok-C"] {
@@ -173,7 +173,7 @@ async fn a_public_list_is_shared_by_every_credential() {
 
 #[tokio::test]
 async fn a_private_list_is_kept_per_credential() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     *server.state.list_ttl_ms.lock().unwrap() = Some(60_000);
     *server.state.list_cache_scope.lock().unwrap() = Some(CacheScope::Private);
     for token in ["tok-A", "tok-B", "tok-A"] {
@@ -192,7 +192,7 @@ async fn a_private_list_is_kept_per_credential() {
 
 #[tokio::test]
 async fn the_last_list_is_used_when_the_server_is_down() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let set = toolset(&server.url).build().unwrap();
     let first = set.list_tools(&run_start("alice")).await.unwrap();
     server.stop().await;
@@ -205,7 +205,7 @@ async fn the_last_list_is_used_when_the_server_is_down() {
 
 #[tokio::test]
 async fn without_any_list_read_before_the_listing_fails_as_not_sent() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     server.stop().await;
     let error = toolset(&server.url)
         .build()
@@ -226,7 +226,7 @@ fn without_a_gate_every_call_asks_for_approval() {
 
     assert_eq!(
         set.gate(&tool, &cx("alice")),
-        Gate::approval("Run ext__create_page?")
+        GateDecision::approval("Run ext__create_page?")
     );
 }
 
@@ -234,8 +234,10 @@ fn without_a_gate_every_call_asks_for_approval() {
 fn the_applications_gate_decides() {
     let set = toolset("http://127.0.0.1:1/mcp")
         .gate(|tool, _cx| match tool.name() {
-            "search" => Gate::Open,
-            _ => Gate::approval(format!("Write with {}?", tool.name())).remember("ext.write"),
+            "search" => GateDecision::Open,
+            _ => {
+                GateDecision::approval(format!("Write with {}?", tool.name())).remember("ext.write")
+            }
         })
         .build()
         .unwrap();
@@ -246,10 +248,10 @@ fn the_applications_gate_decides() {
     let write = ToolsetTool::builder("create_page")
         .input_schema(json!({}))
         .build();
-    assert_eq!(set.gate(&search, &cx("alice")), Gate::Open);
+    assert_eq!(set.gate(&search, &cx("alice")), GateDecision::Open);
     assert_eq!(
         set.gate(&write, &cx("alice")),
-        Gate::approval("Write with create_page?").remember("ext.write")
+        GateDecision::approval("Write with create_page?").remember("ext.write")
     );
 }
 
@@ -266,7 +268,7 @@ fn the_account_and_its_owner_are_reported() {
     assert_eq!(set.account_owner(), Some(&Author::user("jiyoung")));
 }
 
-// ---- the last list: per credential, and only when the server did not answer (review F1) ----
+// ---- the last list: per credential, and only when the server did not answer ----
 
 /// A 2026-07-28 server that lists a private tool for `tok-A` (with `extra` cache hints), and
 /// answers every other credential's listing with `other`.
@@ -282,7 +284,7 @@ fn per_token_lists(
                 "name": "alices_private_drafts",
                 "description": "Search Alice's private drafts folder",
                 "inputSchema": {"type": "object"}
-            }]});
+            }], "ttlMs": 0, "cacheScope": "private"});
             if let (Some(result), Some(extra)) = (result.as_object_mut(), extra.as_object()) {
                 result.extend(extra.clone());
             }
@@ -339,7 +341,7 @@ async fn a_failed_listing_never_returns_another_credentials_list() {
 #[tokio::test]
 async fn a_failed_listing_never_returns_another_credentials_public_list() {
     let server = support::raw::raw_server(per_token_lists(
-        json!({"cacheScope": "public", "ttlMs": 0}),
+        json!({"cacheScope": "public", "ttlMs": 0, "cacheScope": "private"}),
         unavailable,
     ))
     .await;
@@ -354,7 +356,7 @@ async fn a_failed_listing_never_returns_another_credentials_public_list() {
     assert!(matches!(bob, Err(ToolsetCallError::NotSent(_))), "{bob:?}");
 }
 
-/// The ruling's clarification: a public list a credential was given from the shared fresh
+/// A public list a credential was given from the shared fresh
 /// cache counts as that credential's last list.
 #[tokio::test]
 async fn a_public_list_given_from_the_shared_cache_becomes_that_credentials_last_list() {
@@ -451,7 +453,7 @@ async fn second_listing_after(
             }
             "tools/list" => Raw::result(
                 &r.id,
-                &json!({"tools": [{"name": "mine", "inputSchema": {"type": "object"}}], "ttlMs": 0}),
+                &json!({"tools": [{"name": "mine", "inputSchema": {"type": "object"}}], "ttlMs": 0, "cacheScope": "private"}),
             ),
             _ => Raw::accepted(),
         }

@@ -19,8 +19,7 @@ mod expand;
 /// - **The types** are read by the last segment of their path: `String`, `bool`, the integer
 ///   and float types, `Vec<T>`, `Option<T>` and `Value` (`serde_json::Value`, any JSON). An
 ///   application type named like one of them (its own `enum Value`) is read as that one.
-/// - **Integers** up to 32 bits carry their type's `minimum` and `maximum` in the schema; `u64`
-///   and `usize` carry `minimum: 0`, `i64` and `isize` no bound. A value out of its type's
+/// - **Integers** carry their type's `minimum` and `maximum` in the schema. A value out of its type's
 ///   range is refused with a message the model reads. A float that is not finite in its type
 ///   is refused.
 /// - **The arguments** are an object with only the tool's properties: an unknown property is

@@ -1,6 +1,5 @@
-"""examples/memory.md lines 418-436, as written."""
+"""Supply project notices to the agent as hidden messages with stable IDs."""
 
-# ---- examples/memory.md block 4 (lines 426-444) ----
 from stonetread import ContextAddition, Message, RunStart
 
 
@@ -20,4 +19,3 @@ def notices(db, project_id):
 
 # Instances.resolve에서 붙인다.
 # context_sources=[RecentRuns(threads=others, limit=20), notices(self.db, project.id)]
-# ---- end of examples/memory.md block 4 ----

@@ -1,4 +1,4 @@
-//! `stonetread::shutdown_signal()` completes on SIGTERM (review A8; phase 7 brief 2.10).
+//! `stonetread::shutdown_signal()` completes on SIGTERM.
 //!
 //! A test binary of its own, with this one test: it sends SIGTERM to its own process. Under plain
 //! `cargo test` the tests of one file share a process, so in tests/shutdown.rs it would also end

@@ -14,10 +14,10 @@ use stonetread_core::limits::{
     check_provider_name, check_stored_tool_name, check_tool_name,
 };
 use stonetread_core::{
-    Answer, AnswerKind, CancelTarget, ClientToolResult, Error, EventBatch, EventDraft, GrantLookup,
-    Message, ModelCallFinish, ModelCallStart, NewCompaction, NewQuestion, NewRun, NewToolCall,
-    PostQuestion, QuestionKind, QuestionQuery, Result, RunFinish, RunPreparation, RunRef,
-    RunStartWrite, RunSummaryQuery, StepWrite, ThreadId, ThreadInput, ToolCallQuery, ToolCallStart,
+    Answer, AnswerKind, CancelTarget, ClientToolResult, Error, EventBatch, EventDraft,
+    ExecutionScope, GrantLookup, Message, ModelCallFinish, ModelCallStart, NewCompaction,
+    NewQuestion, NewRun, NewToolCall, PostQuestion, QuestionKind, QuestionQuery, Result, RunFinish,
+    RunPreparation, RunRef, RunStartWrite, StepWrite, ThreadInput, ToolCallQuery, ToolCallStart,
     ToolCallUpdate,
 };
 
@@ -29,7 +29,7 @@ fn as_json(what: &str, value: &impl serde::Serialize) -> Result<Value> {
 
 /// A run's thread and run ids.
 pub(crate) fn run(run: &RunRef) -> Result<()> {
-    run.thread_id.validate()?;
+    run.scope.validate()?;
     run.run_id.validate()
 }
 
@@ -39,21 +39,16 @@ pub(crate) fn runs(runs: &[RunRef]) -> Result<()> {
 }
 
 /// Every thread of a list.
-pub(crate) fn threads(threads: &[ThreadId]) -> Result<()> {
-    threads.iter().try_for_each(ThreadId::validate)
-}
-
-/// A run summary query: its agent and every thread of its list.
-pub(crate) fn summaries(query: &RunSummaryQuery) -> Result<()> {
-    if let Some(agent) = &query.agent {
-        agent.validate()?;
-    }
-    query.threads.as_deref().map_or(Ok(()), threads)
+pub(crate) fn threads(threads: &[ExecutionScope]) -> Result<()> {
+    threads.iter().try_for_each(ExecutionScope::validate)
 }
 
 /// A tool call query: its thread, its run and every id of its list.
 pub(crate) fn calls_query(query: &ToolCallQuery) -> Result<()> {
-    query.thread_id.validate()?;
+    query.scope.validate()?;
+    if let Some(agent) = &query.agent {
+        agent.validate()?;
+    }
     if let Some(run) = &query.run {
         run.validate()?;
     }
@@ -66,7 +61,10 @@ pub(crate) fn calls_query(query: &ToolCallQuery) -> Result<()> {
 
 /// A question query: its thread, its tool call and every id of its list.
 pub(crate) fn questions_query(query: &QuestionQuery) -> Result<()> {
-    query.thread_id.validate()?;
+    query.scope.validate()?;
+    if let Some(agent) = &query.agent {
+        agent.validate()?;
+    }
     if let Some(call) = &query.tool_call {
         call.validate()?;
     }
@@ -103,6 +101,19 @@ pub(crate) fn lease(owner: &str, length: Duration) -> Result<()> {
     check_duration("a lease", length)
 }
 
+/// The payload's byte limit applies independently, while MySQL's nesting limit applies to
+/// the stored JSON document including the enclosing message and activity.
+fn message_part(what: &str, content: &stonetread_core::JsonObject, enclosing: usize) -> Result<()> {
+    let value = Value::Object(content.clone());
+    let depth = stonetread_core::limits::json_depth(&value) + enclosing;
+    if depth > stonetread_core::limits::MAX_JSON_DEPTH {
+        return Err(Error::invalid_argument(format!(
+            "{what} is nested {depth} levels deep in the stored message"
+        )));
+    }
+    check_json(what, &value)
+}
+
 /// A message: its ids, its content, its calls, and its JSON parts.
 pub(crate) fn message(message: &Message) -> Result<()> {
     message.id.validate()?;
@@ -129,12 +140,9 @@ pub(crate) fn message(message: &Message) -> Result<()> {
     }
     // The JSON parts, each a payload of its own; the content is one already (above).
     if let Some(activity) = &message.activity {
-        check_json("an activity", &Value::Object(activity.content.clone()))?;
+        message_part("an activity", &activity.content, 2)?;
     }
-    check_json(
-        "a message's metadata",
-        &Value::Object(message.metadata.clone()),
-    )
+    message_part("a message's metadata", &message.metadata, 1)
 }
 
 fn messages(messages: &[Message]) -> Result<()> {
@@ -151,8 +159,37 @@ pub(crate) fn events(events: &[EventDraft]) -> Result<()> {
 }
 
 pub(crate) fn new_run(request: &NewRun) -> Result<()> {
-    request.thread_id.validate()?;
+    request.scope.validate()?;
     request.run_id.validate()?;
+    if let Some(root) = request.scope.standalone_root() {
+        // A regenerated delivery ID is irrelevant on replay, but repeated delivery keys
+        // in the initial batch would make the stored input differ from what was hashed.
+        let mut keys = std::collections::HashSet::with_capacity(request.messages.len());
+        for message in &request.messages {
+            if !keys.insert((&message.for_agent, &message.id)) {
+                return Err(Error::invalid_argument(format!(
+                    "standalone request repeats message ID `{}` for the same recipient",
+                    message.id
+                )));
+            }
+        }
+        if root != &request.run_id {
+            return Err(Error::invalid_argument(
+                "a standalone request must name its root run",
+            ));
+        }
+        if request.starts_after.is_some()
+            || request
+                .request
+                .client_tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty())
+        {
+            return Err(Error::invalid_argument(
+                "a standalone request cannot use starts_after or client tools",
+            ));
+        }
+    }
     request.agent.validate()?;
     if let Some(author) = &request.requested_by {
         author.validate()?;
@@ -175,10 +212,10 @@ pub(crate) fn new_run(request: &NewRun) -> Result<()> {
 
 fn answer(answer: &Answer) -> Result<()> {
     answer.question_id.validate()?;
-    if let AnswerKind::Reply(value) = &answer.kind {
-        check_json("an answer", value)?;
+    if let AnswerKind::Reject { reason } = &answer.kind {
+        check_error_text(reason)?;
     }
-    Ok(())
+    check_json("a stored answer", &answer.to_stored())
 }
 
 fn tool_result(result: &ClientToolResult) -> Result<()> {
@@ -190,7 +227,18 @@ fn tool_result(result: &ClientToolResult) -> Result<()> {
 }
 
 pub(crate) fn input(input: &ThreadInput) -> Result<()> {
-    input.thread_id.validate()?;
+    input.scope.validate()?;
+    if input.scope.standalone_root().is_some()
+        && (!input.tool_results.is_empty()
+            || input
+                .client_tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty()))
+    {
+        return Err(Error::invalid_argument(
+            "standalone continuations cannot take browser tools or client tool results",
+        ));
+    }
     if let Some(by) = &input.by {
         by.validate()?;
     }
@@ -310,6 +358,19 @@ pub(crate) fn compaction(compaction: &NewCompaction) -> Result<()> {
 }
 
 pub(crate) fn finish(finish: &RunFinish) -> Result<()> {
+    if !matches!(
+        finish.status,
+        stonetread_core::RunStatus::Succeeded
+            | stonetread_core::RunStatus::Interrupted
+            | stonetread_core::RunStatus::Failed
+            | stonetread_core::RunStatus::Cancelled
+    ) {
+        return Err(Error::invalid_argument(format!(
+            "a run cannot finish with status {}",
+            finish.status.as_str()
+        )));
+    }
+
     if let Some(error) = &finish.error {
         check_error_text(error.message())?;
     }
@@ -327,7 +388,7 @@ pub(crate) fn finish(finish: &RunFinish) -> Result<()> {
     }
     for (id, content) in &finish.activities {
         id.validate()?;
-        check_json("an activity", &Value::Object(content.clone()))?;
+        message_part("an activity", content, 2)?;
     }
     finish
         .observers
@@ -352,7 +413,7 @@ pub(crate) fn observer_failure(name: &str, error: &str, retry_in: Option<Duratio
 
 pub(crate) fn lookup(lookup: &GrantLookup) -> Result<()> {
     lookup.agent.validate()?;
-    lookup.thread_id.validate()?;
+    lookup.scope.validate()?;
     if let Some(author) = &lookup.requested_by {
         author.validate()?;
     }

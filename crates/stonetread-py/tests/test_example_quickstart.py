@@ -1,10 +1,4 @@
-"""examples/quickstart.md: both Python blocks, placed as written, and the page's claims.
-
-Block 1 is at module level, in two parts: its last line, `asyncio.run(main())`, would run at
-import, so it is under an added `if __name__ == "__main__":` (brief 5.3 rule 3). The tests run `main()`
-with the name `qwen_cloud` bound to a scripted model (the page needs a live model; brief 5.3
-rule 4); no line of `main` changes.
-"""
+"""Exercise a scripted model that calls a weather tool and streams its answer."""
 
 import pytest
 
@@ -12,52 +6,53 @@ import stonetread
 from stonetread import Frame, Runtime
 from stonetread.testing import Call, ScriptedProvider, Text
 
-# ---- examples/quickstart.md block 1, part (lines 52-80) ----
 import asyncio
-from stonetread import Agent, MemoryStore, Message, Runtime, qwen_cloud, tool
+
+from stonetread import Agent, MemoryStore, Message, Runtime, tool
+from stonetread.testing import Call, ScriptedProvider, Text
 
 
 @tool
 async def weather(city: str) -> str:
-    """도시의 지금 날씨를 알려 준다."""
+    """예제 도시의 날씨를 반환한다."""
     return f"{city}: 맑음, 12도"
 
 
 async def main() -> None:
+    provider = ScriptedProvider([
+        Call("weather", {"city": "서울"}),
+        Text("서울은 맑고 12도입니다."),
+    ])
     agent = Agent(
         "assistant",
-        model="qwen3.7-plus",
-        instructions="너는 짧고 정확하게 답하는 조수다.",
+        model="scripted",
         tools=[weather],
     )
 
     async with Runtime(
         store=MemoryStore(),
-        model_providers=[qwen_cloud()],
+        model_providers=[provider],
         agents=[agent],
     ) as runtime:
         thread = "thread-1"
-        run = await runtime.run(thread, "assistant", messages=[Message.user("서울 날씨 어때?")])
+        run = await runtime.run(thread, agent=agent.key, messages=[Message.user("서울 날씨 어때?")])
 
         result = await run.wait()
         print(result.text)
 
-# ---- end of examples/quickstart.md block 1 ----
+    provider.assert_done()
 
 
-if __name__ == "__main__":  # added: the page's last line would run at import (brief 5.3 rule 3)
-    # ---- examples/quickstart.md block 1, part (lines 82-82) ----
+if __name__ == "__main__":
     asyncio.run(main())
-    # ---- end of examples/quickstart.md block 1 ----
 
 
 async def quickstart_block_2(runtime: Runtime, thread: str) -> None:
-    # ---- examples/quickstart.md block 2 (lines 120-131) ----
-    frames = runtime.subscribe(thread, beginning=True, until_idle=True)
+    frames = await runtime.subscribe(thread, beginning=True, until_idle=True).open()
     await runtime.run(thread, "assistant", messages=[Message.user("서울 날씨 어때?")])
 
     async for frame in frames:
-        event = frame.event  # AG-UI 이벤트 dict. frame.seq는 순번이고, 따라잡기 이벤트에는 없다(None).
+        event = frame.event
         match event["type"]:
             case "TEXT_MESSAGE_CONTENT":
                 print(event["delta"], end="", flush=True)
@@ -65,44 +60,56 @@ async def quickstart_block_2(runtime: Runtime, thread: str) -> None:
                 print(f"\n[도구: {event['toolCallName']}]")
             case "RUN_FINISHED":
                 print()
-    # ---- end of examples/quickstart.md block 2 ----
+
+
+from fastapi.responses import StreamingResponse
+from stonetread import Runtime, SSE_HEADERS
+
+
+async def sse_reply(runtime: Runtime, thread: str, body: bytes, user: str) -> StreamingResponse:
+    events = await runtime.respond(thread, "assistant", body, by=user)
+    return StreamingResponse(events.as_sse(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 ANSWER = "서울은 맑고 12도입니다."
 
 
 def scripted() -> ScriptedProvider:
-    """The model of the page's run: it calls `weather`, then answers."""
+    """Call the weather tool, then return the scripted forecast."""
     return ScriptedProvider([Call("weather", {"city": "서울"}), Text(ANSWER)])
 
 
 def quickstart_runtime(model: ScriptedProvider) -> Runtime:
-    """The Runtime of `main()`, with the scripted model in place of `qwen_cloud()` (the only
-    provider, so "qwen3.7-plus" resolves to it)."""
+    """Create a memory-backed Runtime with the assistant and its weather tool."""
     agent = Agent(
         "assistant",
-        model="qwen3.7-plus",
-        instructions="너는 짧고 정확하게 답하는 조수다.",
+        model="scripted",
         tools=[weather],
     )
     return Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001)
 
 
 @pytest.mark.asyncio
-async def test_quickstart_runs_with_a_scripted_model(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    model = scripted()
-    monkeypatch.setitem(globals(), "qwen_cloud", lambda: model)
-
+async def test_quickstart_runs_with_a_scripted_model(capsys: pytest.CaptureFixture[str]) -> None:
     await main()
-
     assert capsys.readouterr().out == ANSWER + "\n"
-    requests = model.requests
-    assert len(requests) == 2
-    assert any("서울: 맑음, 12도" in m.text for m in requests[1].messages)
-    assert model.remaining == 0
-    assert model.overdrawn == 0
+
+
+@pytest.mark.asyncio
+async def test_the_quickstart_server_answers_an_ag_ui_request() -> None:
+    import json
+
+    body = json.dumps({
+        "threadId": "http", "runId": "request", "state": {}, "tools": [], "context": [],
+        "forwardedProps": {}, "messages": [{"role": "user", "id": "m1", "content": "서울 날씨 어때?"}],
+    }).encode()
+    provider = scripted()
+    async with quickstart_runtime(provider) as runtime:
+        response = await sse_reply(runtime, "http", body, "user:1")
+        chunks = [chunk async for chunk in response.body_iterator]
+    assert response.media_type == "text/event-stream"
+    assert any(isinstance(chunk, bytes) and b"RUN_FINISHED" in chunk for chunk in chunks)
+    provider.assert_done()
 
 
 @pytest.mark.asyncio
@@ -144,7 +151,7 @@ async def test_a_subscription_from_the_beginning_ends_when_the_thread_is_idle() 
 def test_the_tool_name_description_and_schema_come_from_the_function() -> None:
     assert isinstance(weather, stonetread.Tool)
     assert weather.name == "weather"
-    assert weather.description == "도시의 지금 날씨를 알려 준다."
+    assert weather.description == "예제 도시의 날씨를 반환한다."
     assert weather.input_schema == {
         "type": "object",
         "properties": {"city": {"type": "string"}},

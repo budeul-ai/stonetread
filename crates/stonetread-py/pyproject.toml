@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "stonetread"
 version = "0.1.0"
 description = "StoneTread: an agent platform framework (Python bindings)."
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 # The package imports nothing outside the standard library.
 dependencies = []
 
@@ -24,6 +24,7 @@ dev = [
 ]
 
 [tool.maturin]
+exclude = ["**/__pycache__/**", "**/*.pyc"]
 manifest-path = "Cargo.toml"
 python-source = "python"
 module-name = "stonetread._native"
@@ -36,5 +37,5 @@ asyncio_default_fixture_loop_scope = "function"
 markers = ["mysql: needs STONETREAD_TEST_MYSQL_URL; skipped without it"]
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.14"
 check_untyped_defs = true

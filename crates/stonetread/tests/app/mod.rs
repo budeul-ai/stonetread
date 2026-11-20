@@ -1,4 +1,4 @@
-//! The application the example pages assume (phase 7 brief 3.2): `Db`, `User`, `ApiError`,
+//! The application the example pages assume: `Db`, `User`, `ApiError`,
 //! the fake services, and the pages' own application code, verbatim.
 //!
 //! Each test file that needs it declares `mod app;`; not every file uses every item.

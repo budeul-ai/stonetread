@@ -1,6 +1,4 @@
-//! Group 4.14: the independent review of phase 3 (`reports/review-engine-p3.md`): the
-//! reviewer's r1 to r14 under the suite's names, and the "rules without a real test" that need
-//! no agent loop.
+//! Regression tests for lifecycle, scheduling, writes, and recovery.
 
 #![allow(
     clippy::many_single_char_names,
@@ -13,8 +11,8 @@ mod support;
 use std::time::{Duration, Instant};
 
 use stonetread_core::{
-    AllowedBy, ErrorCode, MessageId, ModelCallFinish, ModelCallPurpose, ModelCallStart,
-    NewCompaction, OutputSpeed, RunEvent, RunStatus, ThreadId, ToolCallId, ToolCallStart,
+    AllowedBy, ErrorCode, ExecutionScope, MessageId, ModelCallFinish, ModelCallPurpose,
+    ModelCallStart, NewCompaction, OutputSpeed, RunEvent, RunStatus, ToolCallId, ToolCallStart,
     ToolCallStatus, Usage,
 };
 use stonetread_engine::{EngineSettings, RunHandle};
@@ -34,7 +32,13 @@ fn deltas(events: &[stonetread_core::StoredEvent]) -> Vec<String> {
 }
 
 /// A run of `a` on engine `i` that waits at `hold`.
-async fn held_on(h: &Harness, i: usize, t: &ThreadId, script: Vec<Act>, hold: &Hold) -> RunHandle {
+async fn held_on(
+    h: &Harness,
+    i: usize,
+    t: &ExecutionScope,
+    script: Vec<Act>,
+    hold: &Hold,
+) -> RunHandle {
     h.body.script("a", script);
     let r = h.pods[i].engine.run(ask(t, "a")).await.unwrap();
     hold.entered().await;
@@ -183,7 +187,7 @@ async fn no_takeover_while_a_body_of_the_run_still_runs_here() {
 // ---- E2, G7 ----
 
 /// A run that writes a call, then lets 40 characters out at 40 a second and ends with `end`.
-async fn finishing_behind_text(h: &Harness, t: &ThreadId, end: Act) -> RunHandle {
+async fn finishing_behind_text(h: &Harness, t: &ExecutionScope, end: Act) -> RunHandle {
     let speaking = Hold::new();
     h.body.script(
         "a",
@@ -294,14 +298,14 @@ async fn a_stop_from_another_engine_just_before_the_finish_closes_what_it_opened
     h.wait_status(&next.run_ref(), RunStatus::Succeeded).await;
 }
 
-// ---- dogfooding D6 ----
+// ---- Client tool result delivery ----
 
 crate::both!(
     a_stop_while_the_last_words_are_paced_ends_the_run_cancelled,
     threads
 );
 /// A's body ends `Interrupted` on an approval behind 40 characters paced at 20 a second; B
-/// stops the run while the text goes out (7A.94).
+/// stops the run while the text goes out.
 async fn a_stop_while_the_last_words_are_paced_ends_the_run_cancelled(backend: Backend) {
     let Some(h) = Harness::on(backend, 2).await else {
         return;
@@ -860,7 +864,7 @@ async fn a_hung_observer_is_a_failed_attempt_and_is_given_up_in_time() {
         }
         hold.entered().await;
     }
-    // The fourth hangs past the 2 minutes since the run finished: given up (D8, 7A.99).
+    // The fourth hangs past the 2 minutes since the run finished: given up (D8).
     h.advance(Duration::from_secs(31));
     h.a().tick_sweep().await;
     h.advance(Duration::from_secs(400));
@@ -1054,8 +1058,9 @@ async fn a_stop_while_the_run_is_being_started_or_taken_over() {
     h.wait_status(&r.run_ref(), RunStatus::Cancelled).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn emit_on_a_full_backlog_drops_counts_and_logs_once() {
+    let (log, _capture) = capture();
     let h = Harness::memory(1).await;
     let t = thread("t");
     let hold = Hold::new();
@@ -1089,7 +1094,12 @@ async fn emit_on_a_full_backlog_drops_counts_and_logs_once() {
     };
     store_hold.entered().await;
     hold.release();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let limit_warning = "the run's unwritten events are at their limit";
+    wait_until("the writer to reach its backlog limit", || async {
+        logged(&log).contains(limit_warning)
+    })
+    .await;
+    assert_eq!(logged(&log).matches(limit_warning).count(), 1);
     assert!(
         h.body.log.entries().iter().all(|entry| entry.act != "do"),
         "room() waits"
@@ -1242,7 +1252,7 @@ async fn read_backs_after_a_lost_reply_for_every_fenced_method() {
     }
 }
 
-// ---- 7A.66 (phase 4's 7A.89) ----
+// ---- Tool cancellation during shutdown ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_that_stops_within_the_shutdown_wait_is_recorded_cancelled() {
@@ -1321,7 +1331,7 @@ async fn a_tool_that_stops_within_the_shutdown_wait_is_recorded_cancelled() {
     }
 }
 
-// ---- 7A.87: the requester's display name ----
+// ---- Requester display names ----
 
 crate::both!(a_runs_requester_keeps_its_name, threads);
 async fn a_runs_requester_keeps_its_name(backend: Backend) {

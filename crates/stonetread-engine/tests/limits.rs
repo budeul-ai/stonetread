@@ -1,5 +1,5 @@
-//! Group 4.15 of the phase 3 brief: core's limits (2.13). The engine cuts what it can cut and
-//! never sends the store a value the store would refuse.
+//! Checks that the engine truncates oversized values where possible and sends the store only
+//! values it can accept.
 
 #![allow(
     clippy::many_single_char_names,
@@ -25,7 +25,7 @@ fn builder() -> EngineBuilder {
         .manual_ticks()
 }
 
-/// Cut as 7A.81 says: within the limit, valid UTF-8 (a `String`), ending with "…".
+/// Truncates to within the limit, valid UTF-8 (a `String`), ending with "…".
 fn assert_cut(text: &str) {
     assert!(text.len() <= MAX_ERROR_TEXT_LEN, "{} bytes", text.len());
     assert!(text.ends_with('…'));

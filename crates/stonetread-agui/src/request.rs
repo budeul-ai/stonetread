@@ -1,7 +1,7 @@
-//! Reading an AG-UI request for `receive` (api.md "AG-UI 요청 받기"; output.md "들어오는 것").
+//! Decodes AG-UI requests and classifies user messages, answers, and client tool results.
 //!
-//! Decoding is the library's compatibility boundary; which parts of the request are answers,
-//! client tool results and people's messages is StoneTread's (phase 5 review §8 item 1).
+//! The AG-UI library decodes the request. StoneTread checks the stored question and tool-call
+//! state before handing input to the engine.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,8 +12,8 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::Value;
 use stonetread_core::{
-    Answer, ClientToolResult, Error, ErrorCode, JsonObject, Message, MessageId, QuestionId,
-    QuestionKind, QuestionQuery, Result, Store, ThreadId, ToolCallId, ToolCallQuery,
+    Answer, ClientToolResult, Error, ErrorCode, ExecutionScope, JsonObject, Message, MessageId,
+    QuestionId, QuestionKind, QuestionQuery, Result, Store, ToolCallId, ToolCallQuery,
     ToolCallStatus, ToolSpec,
 };
 
@@ -22,9 +22,8 @@ use crate::wire::STONETREAD;
 
 /// A run request body as an AG-UI request: `ag_ui::axum::extract::decode_with_warnings`, each
 /// warning logged at `debug` with the thread id when there is one. An empty or malformed body:
-/// `INVALID_ARGUMENT` with the library's message. A top-level `"state": null` is read as no state
-/// (dogfooding N2), like the library's `forwardedProps: null`: the key is removed before
-/// decoding, with a `debug` line. The state is not read anyway (brief 2.4 rule 5).
+/// `INVALID_ARGUMENT` with the library's message. A top-level `"state": null` is removed
+/// before decoding, treating it as an absent state.
 pub fn decode(body: &[u8]) -> Result<RunAgentInput> {
     let cleaned = without_null_state(body);
     let body = cleaned.as_deref().unwrap_or(body);
@@ -66,7 +65,7 @@ fn without_null_state(body: &[u8]) -> Option<Vec<u8>> {
 #[derive(Debug, Clone)]
 pub struct Input(pub RunAgentInput);
 
-/// The body limit of [`Input`] for the routes it is set on (review F5):
+/// The body limit of [`Input`] for the routes it is set on:
 /// `router.layer(Extension(agui::InputLimit::mib(64)))`. Default 16 MiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputLimit(pub usize);
@@ -132,7 +131,7 @@ impl<S: Send + Sync> FromRequest<S> for Input {
 }
 
 /// What one AG-UI request carries, read for `receive` (api.md "AG-UI 요청 받기"). The facade
-/// turns it into the engine's `Incoming` field by field (phase 3 2.4).
+/// turns it into the engine's `Incoming` field by field.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReadRequest {
     /// From `resume`.
@@ -145,18 +144,19 @@ pub struct ReadRequest {
     /// `request.tools` (api.md: `received.client_tools` holds what the screen offered). AG-UI
     /// always sends `tools`, so this is the screen's whole offer: a run started for the request
     /// takes it with `RunRequest::client_tools(..)` even when it is empty, and then offers no
-    /// client tool (ruling D1b).
+    /// client tool.
     pub client_tools: Vec<ToolSpec>,
 }
 
 /// Reads one request. Reads the store (the questions `resume` names, the tool calls tool
 /// messages name) and writes nothing. The request's own `threadId` and `runId` are not looked
-/// at: the thread is the caller's (brief 6.1).
+/// at: the thread is the caller's.
 pub async fn read_request(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
     request: &RunAgentInput,
 ) -> Result<ReadRequest> {
+    thread_id.validate_conversation()?;
     Ok(ReadRequest {
         answers: answers(store, thread_id, request).await?,
         tool_results: tool_results(store, thread_id, request).await?,
@@ -190,8 +190,8 @@ fn people(request: &RunAgentInput) -> Result<Vec<Message>> {
         }
         let id = MessageId::parse(user.id.as_str())?;
         let mut metadata: JsonObject = user.metadata.clone().unwrap_or_default();
-        // What comes back in `metadata.stonetread` is not trusted except `questionId` (review.md
-        // 1): the engine signs the message with the request's sender.
+        // Inbound StoneTread metadata may identify a question. The engine sets the author
+        // using the authenticated sender supplied by the application.
         let question_id = metadata.remove(STONETREAD).and_then(|marks| {
             marks
                 .get("questionId")
@@ -208,10 +208,10 @@ fn people(request: &RunAgentInput) -> Result<Vec<Message>> {
 
 /// The tool messages that answer a client tool call of the thread that waits for one; every
 /// other tool message (a server tool's result echoed back, a client call already answered, an
-/// unknown call) is left out without an error (brief 6.4).
+/// unknown call) is left out without an error.
 async fn tool_results(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
     request: &RunAgentInput,
 ) -> Result<Vec<ClientToolResult>> {
     let tools: Vec<&ag_ui::ToolMessage> = request
@@ -226,7 +226,7 @@ async fn tool_results(
         return Ok(Vec::new());
     }
     // One small read of the calls that wait for a client, not one by every tool message the
-    // client holds (review F17).
+    // client holds.
     let query = ToolCallQuery::new(thread_id).statuses([ToolCallStatus::AwaitingClient]);
     let waiting: HashSet<ToolCallId> = store
         .tool_calls(&query)
@@ -240,7 +240,7 @@ async fn tool_results(
             continue;
         }
         // The screen holds the tool message under its own id; the store keeps it there (core
-        // A6; brief 7.G1).
+        // A6).
         let id = MessageId::parse(tool.id.as_str())?;
         results.push(
             ClientToolResult::new(tool.tool_call_id.as_str(), tool.content.to_text())
@@ -250,11 +250,11 @@ async fn tool_results(
     Ok(results)
 }
 
-/// The answers of `resume`, in order. Whether a question is open, whether `by` may answer and
-/// whether remembering was offered is the engine's to check (phase 3 2.8).
+/// Reads `resume` answers in order. The engine validates question state, who may answer,
+/// and whether remembering the approval was offered.
 async fn answers(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
     request: &RunAgentInput,
 ) -> Result<Vec<Answer>> {
     let Some(resume) = request.resume.as_ref().filter(|resume| !resume.is_empty()) else {
@@ -277,10 +277,9 @@ async fn answers(
         let answer = match (entry.status, kinds.get(&id)) {
             // Skipped: it answers nothing and the question stays open. The standard client sends
             // one entry per open interrupt, so another agent's approval comes back `cancelled`
-            // when a person answers one of two (review Q2). A refusal is `{"approved": false}`.
+            // when a person answers one of two. A refusal is `{"approved": false}`.
             (ResumeStatus::Cancelled, _) => continue,
-            // An id that names no question of the thread: the engine skips it as a closed one
-            // (phase 3 7A.34).
+            // The engine treats an unknown question ID like a question that already closed.
             (ResumeStatus::Resolved, None) => Answer::reject(id),
             (ResumeStatus::Resolved, Some(&kind)) => {
                 let payload = entry.payload.clone().unwrap_or(Value::Null);
@@ -296,7 +295,7 @@ async fn answers(
 }
 
 /// A `remember` that is present must be `"thread"` or `"always"`: anything else would silently
-/// approve once, changing what the person answered (brief 6.5; output.md "들어오는 것").
+/// approve once, changing what the person answered (output.md "들어오는 것").
 fn check_remember(question: &QuestionId, payload: &Value) -> Result<()> {
     match payload.get("remember") {
         None | Some(Value::Null) => Ok(()),

@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ContextError, Error, Result};
-use crate::id::{AgentKey, RunId, ThreadId};
+use crate::id::{AgentKey, ExecutionScope, RunId};
 use crate::message::StoredMessage;
 
 /// The longest name of a custom policy, in bytes.
@@ -22,11 +22,6 @@ const MAX_CUSTOM_NAME_LEN: usize = 64;
 
 /// The tool result limit an agent has when it sets none, in bytes: 128 KiB.
 pub const DEFAULT_TOOL_RESULT_LIMIT: usize = 128 * 1024;
-
-/// For serde: a snapshot written before the limit existed reads back with the default.
-fn default_tool_result_limit() -> usize {
-    DEFAULT_TOOL_RESULT_LIMIT
-}
 
 /// How a run's context is put together and kept small.
 ///
@@ -45,7 +40,6 @@ pub struct ContextPolicy {
     /// ([`MIN_TOOL_RESULT_BYTES`](crate::limits::MIN_TOOL_RESULT_BYTES)) to 1 MiB
     /// ([`MAX_TOOL_RESULT_BYTES`](crate::limits::MAX_TOOL_RESULT_BYTES)); the default is
     /// [`DEFAULT_TOOL_RESULT_LIMIT`] (128 KiB).
-    #[serde(default = "default_tool_result_limit")]
     pub tool_result_limit: usize,
 }
 
@@ -267,8 +261,7 @@ impl SummaryPolicy {
     }
 }
 
-/// A custom policy's name: 1 to 64 printable ASCII characters, like an id (the phase 4
-/// brief's 7A.53). The agent snapshot keeps it.
+/// A custom policy's name: 1 to 64 printable ASCII characters, like an id. The agent snapshot keeps it.
 fn check_custom_name(kind: &str, name: &str) -> Result<()> {
     let fits = !name.is_empty() && name.len() <= MAX_CUSTOM_NAME_LEN;
     if fits && name.bytes().all(|byte| byte.is_ascii_graphic()) {
@@ -297,7 +290,7 @@ pub trait CustomCompaction: Send + Sync + 'static {
 #[derive(Debug, Clone)]
 pub struct CompactionInput {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The run.
     pub run_id: RunId,
     /// The agent whose reading of the thread is compacted.
@@ -347,7 +340,7 @@ pub trait CustomSummary: Send + Sync + 'static {
 #[derive(Debug, Clone)]
 pub struct SummaryInput {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The run.
     pub run_id: RunId,
     /// The agent.
@@ -543,7 +536,8 @@ impl OutputSpeed {
     }
 
     /// `INVALID_ARGUMENT` for a rate that is not a finite number above zero: text would
-    /// never come out, or the throttle would divide by it.
+    /// never come out, or the throttle would divide by it. The lag must fit the persisted
+    /// unsigned millisecond representation.
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::CharsPerSec { chars_per_sec, .. }
@@ -553,6 +547,9 @@ impl OutputSpeed {
                     "an output speed must be a finite number of characters a second above zero, not {chars_per_sec}"
                 )))
             }
+            Self::CharsPerSec { max_lag, .. } if *max_lag > Duration::from_millis(u64::MAX) => Err(
+                Error::invalid_argument("the output lag is too long to store in milliseconds"),
+            ),
             _ => Ok(()),
         }
     }
@@ -747,7 +744,7 @@ mod tests {
         assert_eq!(summary, SummaryPolicy::custom("brief", Brief));
         let code = summary_policy(summary);
         let input = SummaryInput {
-            thread_id: "t-1".into(),
+            scope: "t-1".into(),
             run_id: "r-1".into(),
             agent: "assistant".into(),
             request: Vec::new(),
@@ -782,6 +779,22 @@ mod tests {
                 chars_per_sec: 40.0,
                 max_lag: Duration::from_secs(2),
             }
+        );
+    }
+
+    #[test]
+    fn paced_output_requires_a_representable_lag() {
+        assert!(
+            OutputSpeed::chars_per_sec(1)
+                .max_lag(Duration::MAX)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            OutputSpeed::chars_per_sec(1)
+                .max_lag(Duration::from_millis(u64::MAX))
+                .validate()
+                .is_ok()
         );
     }
 
@@ -838,18 +851,6 @@ mod tests {
                 crate::error::ErrorCode::InvalidArgument
             );
         }
-    }
-
-    #[test]
-    fn a_policy_stored_without_a_tool_result_limit_reads_back_with_the_default() {
-        let json = json!({
-            "compaction": { "mode": "off" },
-            "run_summary": { "mode": "off" },
-        });
-        let policy: ContextPolicy = serde_json::from_value(json).unwrap();
-        assert_eq!(policy.tool_result_limit, DEFAULT_TOOL_RESULT_LIMIT);
-        let json = serde_json::to_value(policy.tool_result_limit(4096)).unwrap();
-        assert_eq!(json["tool_result_limit"], 4096);
     }
 
     #[test]

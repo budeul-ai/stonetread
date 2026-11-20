@@ -1,0 +1,87 @@
+---
+title: "ContextSource & ContextPolicy"
+sidebar_label: "ContextSource & ContextPolicy"
+description: 모델에 보낼 지침, 다른 대화에서 가져올 요약, 긴 대화의 압축 정책
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# ContextSource & ContextPolicy
+
+`Instruction`에 회의록의 공통 작성 양식을 둔다. `ContextSource`는 지난 회의의 결정 사항처럼 실행 시점에 필요한 자료를 모델 입력에 추가한다. 긴 회의에서 오래된 대화를 언제 압축하고, 완료한 run의 요청과 응답을 얼마나 요약할지는 `ContextPolicy`로 정한다.
+
+## 이전 회의의 결정 사항 가져오기
+
+회의록 작성자에게 공통 양식과 이전 회의 열람 범위를 함께 지정한다. `writer`가 `meeting-41`에서 예산을 확정한 뒤 `meeting-42`에서 지난 결론을 묻는다. 전체 코드는 두 번째 모델 요청을 확인하고, `writer`에게만 보이는 저장 메시지에서 이전 회의의 요청과 응답을 출력한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let writer = Agent::builder("writer")
+    .model("scripted")
+    .instruction(Instruction::new(
+        "team",
+        "결정, 담당자, 마감일 순서로 적는다.",
+    ))
+    .context_source(RecentRuns::in_threads(["meeting-41"]).limit(3))
+    .build()?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/context-recent.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+writer = Agent(
+    "writer",
+    model="scripted",
+    instructions=[Instruction("team", "결정, 담당자, 마감일 순서로 적는다.")],
+    context_sources=[RecentRuns(threads=["meeting-41"], limit=3)],
+)
+```
+
+[전체 코드](../../examples/handbook/python/context-recent.py)
+
+</TabItem>
+</Tabs>
+
+`Instruction`의 첫 값은 출처, 둘째 값은 내용이다. 여러 층을 주면 등록 순서대로 system 메시지에 들어간다. `RecentRuns`는 허용 목록에서 현재 thread를 제외하고 최신 요약을 고른다. 대상 Agent가 읽을 숨은 메시지로 저장하며 화면의 대화 이력에서는 숨긴다. 같은 thread에서 같은 Agent에게 같은 요약을 두 번 추가하지 않는다. 목록이 비었거나 독립 작업이면 이 소스가 추가하는 메시지도 없다.
+
+앱 DB의 공지를 넣으려면 `ContextSource`가 `ContextAddition`을 반환하게 한다. 공지를 지침으로 넣으면 이번 run에 적용되고, 안정된 메시지 ID로 넣으면 이 Agent가 나중에도 읽는 대화 기록이 된다. 워커가 이미 준비된 run을 인계받으면 저장된 AgentSnapshot과 메시지로 재개한다. [사용자 정의 소스 구현](../examples/memory.md#직접-만드는-contextsource)
+
+## 긴 회의와 완료된 작업의 요약 설정하기
+
+모델 창의 75%에 닿으면 최근 메시지 12개를 남기고 오래된 부분을 압축한다. 완료된 run은 요청의 끝 200자와 응답의 앞 500자를 보존하며, 잘린 쪽에는 `…`가 붙는다. 전체 코드는 256토큰의 작은 모델 창과 안건 15개로 압축을 일으킨다. 압축용 호출과 답변용 호출을 합해 두 번이고, 화면에서는 안건 15개와 마지막 요청·답변을 모두 볼 수 있다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let policy = ContextPolicy::new()
+    .compaction(Compaction::auto().trigger_at(0.75).keep_recent(12))
+    .run_summary(SummaryPolicy::cut().request_chars(200).response_chars(500));
+```
+
+[전체 코드](../../examples/handbook/src/bin/context-policy.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+policy = ContextPolicy(
+    compaction=Compaction.auto(trigger_at=0.75, keep_recent=12),
+    run_summary=SummaryPolicy.cut(request_chars=200, response_chars=500),
+)
+```
+
+[전체 코드](../../examples/handbook/python/context-policy.py)
+
+</TabItem>
+</Tabs>
+
+자동 압축은 ModelProvider에 등록한 `ModelSpec.context_window`를 기준으로 계산한다. 모델 사양이 없을 때는 32,000토큰을 기본 창 크기로 가정한다. Engine은 조건이 맞으면 요약용 모델을 호출해 오래된 구간을 요약하고, 다음 요청에서 그 요약과 최근 메시지를 사용한다. 원래 대화 기록은 그대로 조회할 수 있다. 완료된 run의 기본 요약은 별도 모델 호출 없이 요청의 끝과 응답의 앞을 보존한다.
+
+Agent에 정책을 지정하면 해당 `ContextPolicy` 전체를 사용한다. 지정하지 않은 Agent는 Runtime의 정책을 따른다. [압축 경계와 요약 생성 규칙](../design/runtime.md#압축과-run-요약-contextpolicy)

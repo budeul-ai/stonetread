@@ -1,0 +1,303 @@
+"""The eager subscription and the handoff from a native read to its Python waiter."""
+
+from __future__ import annotations
+
+import asyncio
+import weakref
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from stonetread import (
+    Agent,
+    Frame,
+    MemoryStore,
+    Message,
+    Runtime,
+    ShutDownError,
+    Stream,
+    ThreadDeletedError,
+    ThreadUpdated,
+    last_event_id,
+)
+from stonetread import _invoke
+from stonetread.testing import ScriptedProvider, Text
+
+from support import sse
+
+
+class Delivery:
+    """Pause one native outcome after Rust has finished, before asyncio resolves its future."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, matches: Callable[[Any], bool]) -> None:
+        self.arrived = asyncio.Event()
+        self._delivery: tuple[asyncio.Future[Any], bool, Any] | None = None
+        self._settle = _invoke._settle
+
+        def pause(future: asyncio.Future[Any], ok: bool, value: Any) -> None:
+            if not self.arrived.is_set() and matches(value):
+                self._delivery = (future, ok, value)
+                self.arrived.set()
+            else:
+                self._settle(future, ok, value)
+
+        monkeypatch.setattr(_invoke, "_settle", pause)
+
+    def send(self) -> Any:
+        delivery, self._delivery = self._delivery, None
+        assert delivery is not None
+        self._settle(*delivery)
+        return delivery[2]
+
+
+def runtime(model: ScriptedProvider | None = None) -> Runtime:
+    return Runtime(
+        store=MemoryStore(),
+        model_providers=[model if model is not None else ScriptedProvider()],
+        agents=[Agent("assistant", model="scripted")],
+        flush_interval=0.001,
+        handle_signals=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_eager_open_is_shared_by_open_waiters_and_first_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with runtime() as rt, asyncio.timeout(5):
+        opening = Delivery(monkeypatch, lambda value: value is None)
+        stream = rt.subscribe("thread")
+        await opening.arrived.wait()  # Nobody has yet called open() or anext().
+        cancelled = asyncio.create_task(stream.open())
+        opened = asyncio.create_task(stream.open())
+        first = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        assert not opened.done() and not first.done()
+        with pytest.raises(RuntimeError, match="already has a reader"):
+            await anext(stream)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        opening.send()
+        assert await opened is stream
+        assert (await first).event["type"] == "RUN_STARTED"
+        assert await stream.open() is stream
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_close_releases_a_stream_before_registration_is_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with runtime() as rt, asyncio.timeout(5):
+        opening = Delivery(monkeypatch, lambda value: value is None)
+        stream = rt.watch(["thread"])
+        await opening.arrived.wait()
+        waiter = asyncio.create_task(stream.open())
+        await asyncio.sleep(0)
+        await asyncio.gather(stream.aclose(), stream.aclose())
+        opening.send()
+        with pytest.raises(RuntimeError, match="closed"):
+            await waiter
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_aclose_ends_an_active_watch_read() -> None:
+    async with runtime() as rt, asyncio.timeout(5):
+        watch = await rt.watch([]).open()
+        reader = asyncio.create_task(anext(watch))
+        await asyncio.sleep(0)
+        assert not reader.done()
+        await watch.aclose()
+        with pytest.raises(StopAsyncIteration):
+            await reader
+        with pytest.raises(StopAsyncIteration):
+            await anext(watch)
+
+
+@pytest.mark.asyncio
+async def test_dropping_an_eager_stream_does_not_leave_an_unhandled_open_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with runtime() as rt, asyncio.timeout(5):
+        await rt.append("thread", [Message.user("hello")])
+        await rt.delete_thread("thread")
+        loop = asyncio.get_running_loop()
+        errors: list[dict[str, Any]] = []
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: errors.append(context))
+        try:
+            opening = Delivery(monkeypatch, lambda value: isinstance(value, ThreadDeletedError))
+            stream = rt.sse("thread")
+            await opening.arrived.wait()
+            ref = weakref.ref(stream)
+            del stream
+            assert ref() is None
+            opening.send()
+            await asyncio.sleep(0)
+            assert errors == []
+        finally:
+            loop.set_exception_handler(previous)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wire", ["frames", "sse"])
+async def test_cancel_after_native_read_keeps_the_frame_and_shutdown_cursor(
+    monkeypatch: pytest.MonkeyPatch, wire: str,
+) -> None:
+    async with runtime(ScriptedProvider([Text("hello")])) as rt, asyncio.timeout(5):
+        stream: Stream[Frame] | Stream[bytes] = (
+            rt.subscribe("thread", beginning=True) if wire == "frames"
+            else rt.sse("thread", beginning=True)
+        )
+        await stream.open()
+        run = await rt.run("thread", "assistant")
+        await run.wait()
+
+        def frame(item: Frame | bytes) -> tuple[int | None, dict[str, Any]]:
+            if isinstance(item, Frame):
+                return item.seq, item.event
+            decoded = sse.events(item.decode())
+            assert len(decoded) == 1, "one native read must hand over exactly one SSE item"
+            return decoded[0]
+
+        delivery = Delivery(monkeypatch, lambda value: isinstance(value, (Frame, bytes)))
+        waiter = asyncio.create_task(anext(stream))
+        await delivery.arrived.wait()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await rt.shutdown()
+        delivered = delivery.send()
+        item = await stream.__anext__()
+        assert item == delivered
+        seq, started = frame(item)
+        assert started["type"] == "RUN_STARTED"
+        assert seq is not None and seq < await rt.last_event_seq("thread")
+        closing_seq, closing = frame(await stream.__anext__())
+        assert closing_seq == seq
+        assert closing["name"] == "stonetread.closing"
+        assert closing["value"] == {"reason": "shutdown", "lastEventSeq": seq}
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_catch_up_uses_the_registered_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with runtime() as rt, asyncio.timeout(5):
+        await rt.append("thread", [Message.user("before opening")])
+        before = await rt.last_event_seq("thread")
+        stream = await rt.subscribe("thread").open()
+        await rt.append("thread", [Message.user("after opening")])
+        assert await rt.last_event_seq("thread") > before
+
+        delivery = Delivery(monkeypatch, lambda value: isinstance(value, Frame))
+        waiter = asyncio.create_task(anext(stream))
+        await delivery.arrived.wait()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await rt.shutdown()
+        first = delivery.send()
+        assert first == await anext(stream)
+        assert first.event["type"] == "RUN_STARTED" and first.seq is None
+        closing = await anext(stream)
+        assert closing.seq == before
+        assert closing.event["name"] == "stonetread.closing"
+        assert closing.event["value"] == {"reason": "shutdown", "lastEventSeq": before}
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_deleted_frame_preserves_the_pending_item_and_last_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with runtime(ScriptedProvider([Text("hello")])) as rt, asyncio.timeout(5):
+        stream = await rt.subscribe("thread", beginning=True).open()
+        run = await rt.run("thread", "assistant")
+        await run.wait()
+        delivery = Delivery(monkeypatch, lambda value: isinstance(value, Frame))
+        waiter = asyncio.create_task(anext(stream))
+        await delivery.arrived.wait()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await rt.delete_thread("thread")
+        first = delivery.send()
+        assert await anext(stream) == first
+
+        last = first.seq
+        assert last is not None
+        closing = []
+        async for item in stream:
+            if item.event.get("name") == "stonetread.closing":
+                closing.append(item.event["value"])
+                assert item.seq is None or item.seq == last
+            elif item.seq is not None and not closing:
+                assert item.seq == last + 1
+                last = item.seq
+        assert closing == [{"reason": "thread_deleted", "lastEventSeq": last}]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_watch_read_precedes_one_final_deletion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with runtime() as rt, asyncio.timeout(5):
+        watch = await rt.watch(["one", "one", "two"]).open()
+        await rt.append("one", [Message.user("hello")])
+        delivery = Delivery(monkeypatch, lambda value: isinstance(value, ThreadUpdated))
+        waiter = asyncio.create_task(anext(watch))
+        await delivery.arrived.wait()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await rt.delete_thread("one")
+        delivered = delivery.send()
+        updated = await anext(watch)
+        assert updated == delivered and updated.thread_id == "one" and not updated.deleted
+        deleted = await anext(watch)
+        assert deleted.thread_id == "one" and deleted.deleted
+        assert deleted.last_event_seq >= updated.last_event_seq
+        await rt.append("two", [Message.user("hello again")])
+        assert (await anext(watch)).thread_id == "two"
+        await rt.shutdown()
+        with pytest.raises(ShutDownError):
+            await anext(watch)
+        with pytest.raises(StopAsyncIteration):
+            await anext(watch)
+
+
+@pytest.mark.asyncio
+async def test_sse_sends_a_keep_alive_comment_then_resumes_reading() -> None:
+    async with runtime() as rt, asyncio.timeout(25):
+        stream = await rt.sse("thread", beginning=True).open()
+        assert await anext(stream) == b": keep-alive\n\n"
+        await rt.append("thread", [Message.user("hello")])
+        assert sse.events((await anext(stream)).decode())[0][0] == 1
+        await stream.aclose()
+
+
+@pytest.mark.parametrize(("header", "expected"), [
+    (None, None),
+    ("", None),
+    ("\t 0 \t", 0),
+    (b"0017", 17),
+    ("18446744073709551615", 2**64 - 1),
+    ("18446744073709551616", None),
+    ("+1", None),
+    ("-1", None),
+    ("1 2", None),
+    ("\n1", None),
+    ("１", None),
+    ("\ud800", None),
+    (b"\xff", None),
+    ("0" * 5000 + "3", 3),
+    ("9" * 5000, None),
+])
+def test_last_event_id_matches_rust_header_rules(header: str | bytes | None, expected: int | None) -> None:
+    assert last_event_id(header) == expected

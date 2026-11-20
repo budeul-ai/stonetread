@@ -1,11 +1,12 @@
-//! `Agent`, `RecentRuns` and `Skill` (phase 9 brief 3.4, 3.9).
+//! `Agent`, `RecentRuns` and `Skill`.
 
 use std::path::PathBuf;
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
-use stonetread::{Agent, RecentRuns, Skill};
+use std::sync::Arc;
+use stonetread::{Agent, RecentRuns, Skill, SkillToolset, Toolset};
 
 use crate::bridge::{Hook, type_name};
 use crate::convert::{self, Record};
@@ -37,7 +38,10 @@ impl PyRecentRuns {
 impl PyRecentRuns {
     #[new]
     #[pyo3(signature = (threads, limit=None))]
-    fn new(threads: &Bound<'_, PyAny>, limit: Option<u32>) -> PyResult<Self> {
+    fn new(
+        threads: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = crate::convert::numeric)] limit: Option<u32>,
+    ) -> PyResult<Self> {
         Ok(Self {
             threads: convert::strings(threads, "threads")?,
             limit,
@@ -68,14 +72,17 @@ impl PySkill {
     #[pyo3(signature = (name, description, body=None, *, preload=false, load=None))]
     fn new(
         name: String,
-        description: String,
-        body: Option<String>,
+        #[pyo3(from_py_with = convert::text_arg)] description: String,
+        #[pyo3(from_py_with = convert::opt_string)] body: Option<String>,
         preload: bool,
         load: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let load = load.filter(|load| !load.is_none());
         let mut skill = match (body, load) {
-            (Some(body), None) => Skill::new(name, description, body),
+            (Some(body), None) => Skill::builder(name)
+                .description(description)
+                .body(body)
+                .build(),
             (None, Some(load)) => {
                 if !load.is_callable() {
                     return Err(PyTypeError::new_err(format!(
@@ -83,7 +90,10 @@ impl PySkill {
                         type_name(load)
                     )));
                 }
-                Skill::lazy(name, description, skill_loader(Hook::new(load)?))
+                Skill::builder(name)
+                    .description(description)
+                    .loader(skill_loader(Hook::new(load)?))
+                    .build()
             }
             (Some(_), Some(_)) => {
                 return Err(PyTypeError::new_err(
@@ -151,6 +161,75 @@ impl PySkill {
     }
 }
 
+/// Load SKILL.md packages directly beneath a directory in deterministic order.
+#[pyfunction]
+fn load_skills_from_dir(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<Vec<PySkill>> {
+    let path: PathBuf = py
+        .import("os")?
+        .call_method1("fspath", (path,))?
+        .extract()?;
+    let skills = py
+        .detach(|| stonetread::load_skills_from_dir(path))
+        .map_err(|error| errors::to_py(py, &error))?;
+    Ok(skills.into_iter().map(|skill| PySkill { skill }).collect())
+}
+
+fn remote_toolset(item: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Toolset>> {
+    if let Ok(toolset) = item.cast::<PyMcpToolset>() {
+        Ok(toolset.get().toolset.clone())
+    } else if let Ok(toolset) = item.cast::<PyScriptedToolset>() {
+        Ok(Arc::new(toolset.get().toolset.clone()))
+    } else {
+        Err(PyTypeError::new_err(format!(
+            "expected McpToolset or ScriptedToolset, got {}",
+            type_name(item)
+        )))
+    }
+}
+
+/// Tools made available to a run after the associated skill is activated.
+#[pyclass(frozen, module = "stonetread", name = "SkillToolset")]
+pub(crate) struct PySkillToolset {
+    binding: SkillToolset,
+}
+
+#[pymethods]
+impl PySkillToolset {
+    #[new]
+    #[pyo3(signature = (skill, *, tools=None, toolsets=None))]
+    fn new(
+        skill: &PySkill,
+        tools: Option<&Bound<'_, PyAny>>,
+        toolsets: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let mut binding = SkillToolset::new(skill.skill.clone());
+        for item in each(tools, "tools")? {
+            binding = binding.tool(tool::tool_from_py(&item)?);
+        }
+        for item in each(toolsets, "toolsets")? {
+            binding = binding.toolset(remote_toolset(&item)?);
+        }
+        Ok(Self { binding })
+    }
+
+    #[getter]
+    fn skill(&self) -> PySkill {
+        PySkill {
+            skill: self.binding.skill().clone(),
+        }
+    }
+
+    #[getter]
+    fn tools(&self) -> Vec<String> {
+        self.binding.tool_names().map(str::to_owned).collect()
+    }
+
+    #[getter]
+    fn toolsets(&self) -> Vec<String> {
+        self.binding.toolset_names().map(str::to_owned).collect()
+    }
+}
+
 /// An agent: its key, its model, its instructions, its tools.
 #[pyclass(frozen, module = "stonetread", name = "Agent")]
 pub(crate) struct PyAgent {
@@ -178,7 +257,7 @@ impl PyAgent {
     /// An agent, checked by core at once (`InvalidIdError`, `InvalidArgumentError`).
     #[new]
     #[pyo3(signature = (
-        key, *, name=None, model=None, params=None, instructions=None, tools=None, toolsets=None,
+        key, *, name=None, model, params=None, instructions=None, tools=None, toolsets=None,
         skills=None, context_sources=None, context_policy=None, output_speed=None, max_steps=None,
         read_messages_while_running=None
     ))]
@@ -186,8 +265,8 @@ impl PyAgent {
     fn new(
         py: Python<'_>,
         key: String,
-        name: Option<String>,
-        model: Option<String>,
+        #[pyo3(from_py_with = convert::opt_string)] name: Option<String>,
+        model: String,
         params: Option<&PyModelParams>,
         instructions: Option<&Bound<'_, PyAny>>,
         tools: Option<&Bound<'_, PyAny>>,
@@ -196,27 +275,24 @@ impl PyAgent {
         context_sources: Option<&Bound<'_, PyAny>>,
         context_policy: Option<&PyContextPolicy>,
         output_speed: Option<&PyOutputSpeed>,
-        max_steps: Option<u32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] max_steps: Option<u32>,
         read_messages_while_running: Option<bool>,
     ) -> PyResult<Self> {
-        let mut builder = Agent::builder(key);
+        let mut builder = Agent::builder(key).model(model);
         if let Some(name) = name {
             builder = builder.name(name);
-        }
-        if let Some(model) = model {
-            builder = builder.model(model);
         }
         if let Some(params) = params {
             builder = builder.params(params.value.clone());
         }
         match instructions.filter(|i| !i.is_none()) {
             Some(text) if text.is_instance_of::<PyString>() => {
-                builder = builder.instructions(text.extract::<String>()?);
+                builder = builder.instructions(convert::string(text, "instructions")?);
             }
             other => {
                 for item in each(other, "instructions")? {
                     if item.is_instance_of::<PyString>() {
-                        builder = builder.instructions(item.extract::<String>()?);
+                        builder = builder.instructions(convert::string(&item, "instructions")?);
                     } else {
                         builder = builder.instruction(convert::instruction_from_py(&item)?);
                     }
@@ -227,15 +303,10 @@ impl PyAgent {
             builder = builder.tool(tool::tool_from_py(&item)?);
         }
         for item in each(toolsets, "toolsets")? {
-            if let Ok(toolset) = item.cast::<PyMcpToolset>() {
-                builder = builder.toolset(toolset.get().toolset.clone());
-            } else if let Ok(toolset) = item.cast::<PyScriptedToolset>() {
-                builder = builder.toolset(toolset.get().toolset.clone());
+            if let Ok(binding) = item.cast::<PySkillToolset>() {
+                builder = builder.skill_toolset(binding.get().binding.clone());
             } else {
-                return Err(PyTypeError::new_err(format!(
-                    "toolsets= takes McpToolset and ScriptedToolset objects, not {}",
-                    type_name(&item)
-                )));
+                builder = builder.toolset(remote_toolset(&item)?);
             }
         }
         for item in each(skills, "skills")? {
@@ -342,6 +413,17 @@ impl PyAgent {
             .collect()
     }
 
+    /// The configured bindings. A run's visible tools depend on which skills it has activated.
+    #[getter]
+    fn skill_toolsets(&self) -> Vec<PySkillToolset> {
+        self.agent
+            .skill_toolsets()
+            .iter()
+            .cloned()
+            .map(|binding| PySkillToolset { binding })
+            .collect()
+    }
+
     /// Its own context policy, or `None` for the Runtime's.
     #[getter]
     fn context_policy(&self) -> Option<PyContextPolicy> {
@@ -383,5 +465,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAgent>()?;
     m.add_class::<PyRecentRuns>()?;
     m.add_class::<PySkill>()?;
+    m.add_class::<PySkillToolset>()?;
+    m.add_function(wrap_pyfunction!(load_skills_from_dir, m)?)?;
     Ok(())
 }

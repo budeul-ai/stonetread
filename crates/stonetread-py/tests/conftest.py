@@ -1,4 +1,4 @@
-"""Fixtures of the binding's tests (phase 9 brief 5.2, 5.6)."""
+"""Fixtures of the binding's tests."""
 
 from __future__ import annotations
 

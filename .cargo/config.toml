@@ -1,6 +1,4 @@
-# `stonetread-py` is left out of both: the Python bindings are paused (2026-11-16) until the
-# Rust API is settled, so a change to that API does not have to keep the binding compiling.
-# See crates/stonetread-py/README.md.
+# The Python CI job checks stonetread-py against each interpreter and runs pytest on its wheel.
 [alias]
 lint = "clippy --workspace --exclude stonetread-py --all-targets --all-features -- -D warnings"
 t = "nextest run --workspace --exclude stonetread-py"

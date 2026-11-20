@@ -2,24 +2,23 @@
 //! with their sequence numbers, telling news through the plan, the client tool clock, picking
 //! the run that carries on, stopping a run, changing a call.
 //!
-//! A transaction that writes for a thread takes the thread row (`FOR UPDATE`) before any other
-//! lock, as every writer of that thread's rows does, so what it reads of the thread stays as
-//! read until it commits (storage.md "순번은 트랜잭션 안에서 DB가 준다", review.md 4 item 1), and
-//! no two transactions wait for each other's locks in a cycle: thread row, then run rows.
+//! A transaction locks the execution scope (`FOR UPDATE`) before taking locks on runs in
+//! that scope. That order keeps the scope stable through commit and prevents a lock cycle
+//! between its writers.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use sqlx::mysql::MySqlRow;
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, MySql, Row, Transaction};
 use stonetread_core::{
-    AgentKey, CancelOutcome, Error, EventDraft, EventPlan, EventRange, Interrupt, Message,
-    QuestionRecord, QuestionStatus, RunId, RunRecord, RunRef, RunStatus, StoredMessage, ThreadId,
+    AgentKey, CancelOutcome, Error, EventDraft, EventPlan, EventRange, ExecutionScope, Interrupt,
+    Message, QuestionRecord, QuestionStatus, RunId, RunRecord, RunRef, RunStatus, StoredMessage,
     ThreadMoment, ThreadNews, ToolCallUpdate,
 };
+use time::UtcDateTime;
 
 use super::rows::{self, LEAN_RUN_COLUMNS, QUESTION_COLUMNS, RUN_COLUMNS, RunRow};
 use super::{Failure, MysqlStore, Res};
@@ -30,19 +29,19 @@ pub(super) fn micros(d: Duration) -> i64 {
 }
 
 /// `now + d`, or the end of time.
-pub(super) fn later(now: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
-    chrono::TimeDelta::from_std(d)
+pub(super) fn later(now: UtcDateTime, d: Duration) -> UtcDateTime {
+    time::Duration::try_from(d)
         .ok()
-        .and_then(|d| now.checked_add_signed(d))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+        .and_then(|d| now.checked_add(d))
+        .unwrap_or(UtcDateTime::MAX)
 }
 
 /// `now - d`, or the start of time.
-pub(super) fn earlier(now: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
-    chrono::TimeDelta::from_std(d)
+pub(super) fn earlier(now: UtcDateTime, d: Duration) -> UtcDateTime {
+    time::Duration::try_from(d)
         .ok()
-        .and_then(|d| now.checked_sub_signed(d))
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+        .and_then(|d| now.checked_sub(d))
+        .unwrap_or(UtcDateTime::MIN)
 }
 
 /// The length a list of `n` values is sent as: the next power of two (none stays none), so a
@@ -66,12 +65,32 @@ pub(super) fn padded<T: Clone>(mut values: Vec<T>) -> Vec<T> {
     values
 }
 
+/// Scalar lists in queries with additional fixed parameters stay well below MySQL's
+/// prepared statement limit. Larger lists use one JSON parameter and preserve set semantics.
+pub(super) const SMALL_SET: usize = 1024;
+
+pub(super) fn text_members(n: usize) -> String {
+    if n <= SMALL_SET {
+        marks(n)
+    } else {
+        "SELECT item FROM JSON_TABLE(?, '$[*]' COLUMNS (item VARCHAR(129) CHARACTER SET ascii COLLATE ascii_bin PATH '$' ERROR ON ERROR)) AS items".into()
+    }
+}
+
+pub(super) fn text_parameters(values: Vec<String>) -> Vec<String> {
+    if values.len() <= SMALL_SET {
+        padded(values)
+    } else {
+        vec![serde_json::Value::from(values).to_string()]
+    }
+}
+
 /// The thread's questions that match `condition` (on `q`), in the order they were made, by
-/// `ix_questions_thread` (a body can be large: no sort).
+/// `ix_questions_scope` (a body can be large: no sort).
 fn questions_where(condition: &str) -> String {
     format!(
-        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_thread) \
-         JOIN st_threads t ON t.id = q.thread_id WHERE q.thread_id = ? AND ({condition}) \
+        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_scope) \
+         JOIN st_execution_scopes t ON t.id = q.scope_id WHERE q.scope_id = ? AND ({condition}) \
          ORDER BY q.id"
     )
 }
@@ -79,14 +98,18 @@ fn questions_where(condition: &str) -> String {
 /// X1: the calls a stop cancels, those that wait (awaiting approval or the client, or
 /// approved), of the run (`c.run_id = ?`) or named by its closed blocking questions
 /// (`their` keys): the thread's row id, the run's row id, the keys. It reads by
-/// `ix_tool_calls_status` (`status`, `thread_id`): the few waiting calls of the thread.
+/// `ix_tool_calls_status` (`status`, `scope`): the few waiting calls of the thread.
 fn waiting_calls(their: usize) -> String {
     let mut condition = String::from("c.run_id = ?");
     if their > 0 {
-        let _ = write!(condition, " OR c.tool_call_key IN ({})", marks(their));
+        let _ = write!(
+            condition,
+            " OR c.tool_call_key IN ({})",
+            text_members(their)
+        );
     }
     format!(
-        "SELECT c.tool_call_key FROM st_tool_calls c WHERE c.thread_id = ? AND c.status IN \
+        "SELECT c.tool_call_key FROM st_tool_calls c WHERE c.scope_id = ? AND c.status IN \
          ('awaiting_approval', 'awaiting_client', 'approved') AND ({condition}) \
          ORDER BY c.message_seq, c.ordinal"
     )
@@ -96,24 +119,24 @@ fn waiting_calls(their: usize) -> String {
 fn question_by_key() -> String {
     format!(
         "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (uq_questions_key) \
-         JOIN st_threads t ON t.id = q.thread_id WHERE q.thread_id = ? AND q.question_key = ?"
+         JOIN st_execution_scopes t ON t.id = q.scope_id WHERE q.scope_id = ? AND q.question_key = ?"
     )
 }
 
 /// The thread's open interrupts, counted by `ix_questions_pending` (F10).
 const INTERRUPT_COUNT: &str = "SELECT COUNT(*) FROM st_questions FORCE INDEX (ix_questions_pending) \
-     WHERE thread_id = ? AND status = 'pending' AND blocking = 1 \
+     WHERE scope_id = ? AND status = 'pending' AND blocking = 1 \
      AND kind IN ('approval', 'input', 'retry')";
 
 /// Whether the agent waits on a pending blocking question in the thread, by
 /// `ix_questions_pending` (F10).
 const AGENT_WAITS: &str = "SELECT EXISTS (SELECT 1 FROM st_questions FORCE INDEX (ix_questions_pending) \
-     WHERE thread_id = ? AND status = 'pending' AND agent_key = ? AND blocking = 1)";
+     WHERE scope_id = ? AND status = 'pending' AND agent_key = ? AND blocking = 1)";
 
-/// The thread row as a transaction holds it.
-pub(super) struct ThreadRow {
+/// The execution scope locked by this transaction.
+pub(super) struct ScopeRow {
     pub(super) id: u64,
-    pub(super) key: ThreadId,
+    pub(super) key: ExecutionScope,
     pub(super) last_message_seq: u64,
     pub(super) last_event_seq: u64,
     pub(super) running_run_id: Option<u64>,
@@ -121,7 +144,7 @@ pub(super) struct ThreadRow {
     pub(super) deleted: bool,
 }
 
-/// One method's transaction on one thread.
+/// One method's transaction in a conversation or a standalone root's scope.
 ///
 /// It must be ended with [`finish`](Self::finish) or [`abandon`](Self::abandon), never dropped:
 /// a dropped sqlx `Transaction` only queues its `ROLLBACK` for the connection's next use, so
@@ -130,57 +153,54 @@ pub(super) struct ThreadRow {
 pub(super) struct Tx {
     pub(super) conn: Transaction<'static, MySql>,
     /// The store's clock, read once when the transaction began.
-    pub(super) now: DateTime<Utc>,
-    pub(super) thread: ThreadRow,
+    pub(super) now: UtcDateTime,
+    pub(super) scope: ScopeRow,
 }
 
-fn thread_row(row: &MySqlRow) -> Res<ThreadRow> {
-    Ok(ThreadRow {
+fn scope_row(row: &MySqlRow) -> Res<ScopeRow> {
+    Ok(ScopeRow {
         id: row.try_get("id")?,
-        key: row.try_get::<String, _>("thread_key")?.into(),
+        key: ExecutionScope::from_storage_key(row.try_get("scope_key")?),
         last_message_seq: row.try_get("last_message_seq")?,
         last_event_seq: row.try_get("last_event_seq")?,
         running_run_id: row.try_get("running_run_id")?,
         archived: row
-            .try_get::<Option<DateTime<Utc>>, _>("archived_at")?
+            .try_get::<Option<time::OffsetDateTime>, _>("archived_at")?
             .is_some(),
         deleted: row
-            .try_get::<Option<DateTime<Utc>>, _>("deleted_at")?
+            .try_get::<Option<time::OffsetDateTime>, _>("deleted_at")?
             .is_some(),
     })
 }
 
-const LOCK_THREAD: &str = "SELECT id, thread_key, last_message_seq, last_event_seq, running_run_id, \
-     archived_at, deleted_at FROM st_threads WHERE thread_key = ? FOR UPDATE";
+const LOCK_SCOPE: &str = "SELECT id, scope_key, last_message_seq, last_event_seq, running_run_id, \
+     archived_at, deleted_at FROM st_execution_scopes WHERE scope_key = ? FOR UPDATE";
 
 /// The store's clock read in a transaction: the database's UTC time plus the offset (T1, T2).
-pub(super) async fn clock(
-    conn: &mut Transaction<'static, MySql>,
-    offset: i64,
-) -> Res<DateTime<Utc>> {
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND")
-        .bind(offset)
-        .fetch_one(&mut **conn)
-        .await?;
-    Ok(now)
+pub(super) async fn clock(conn: &mut Transaction<'static, MySql>, offset: i64) -> Res<UtcDateTime> {
+    let now: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND")
+            .bind(offset)
+            .fetch_one(&mut **conn)
+            .await?;
+    Ok(now.into())
 }
 
 impl Tx {
-    /// Begins a transaction that holds the thread's row, or `None` when the thread does not
-    /// exist.
-    pub(super) async fn thread(store: &MysqlStore, thread_id: &ThreadId) -> Res<Option<Self>> {
+    /// Begins a transaction holding an existing execution scope, or returns `None`.
+    pub(super) async fn scope(store: &MysqlStore, scope: &ExecutionScope) -> Res<Option<Self>> {
         let conn = store.pool.begin().await?;
-        Self::thread_in(store, conn, thread_id).await
+        Self::scope_in(store, conn, scope).await
     }
 
-    /// As [`thread`](Self::thread), in a transaction that has taken no lock yet.
-    pub(super) async fn thread_in(
+    /// As [`scope`](Self::scope), in a transaction that has taken no lock yet.
+    pub(super) async fn scope_in(
         store: &MysqlStore,
         mut conn: Transaction<'static, MySql>,
-        thread_id: &ThreadId,
+        scope: &ExecutionScope,
     ) -> Res<Option<Self>> {
-        let found = sqlx::query(LOCK_THREAD)
-            .bind(thread_id.as_str())
+        let found = sqlx::query(LOCK_SCOPE)
+            .bind(scope.storage_key())
             .fetch_optional(&mut *conn)
             .await?;
         let Some(found) = found else {
@@ -188,20 +208,19 @@ impl Tx {
             conn.rollback().await?;
             return Ok(None);
         };
-        let thread = thread_row(&found)?;
+        let scope = scope_row(&found)?;
         // Read after the lock: every later plain read sees what the thread's last writer
         // committed.
         let now = clock(&mut conn, store.clock.micros()).await?;
-        store.remember_thread(&thread.key, thread.id);
-        Ok(Some(Self { conn, now, thread }))
+        Ok(Some(Self { conn, now, scope }))
     }
 
-    /// As [`thread`](Self::thread), making the thread when it does not exist (K1). The new row
-    /// is part of the transaction: if the method fails, there is no thread.
-    pub(super) async fn thread_or_new(store: &MysqlStore, thread_id: &ThreadId) -> Res<Self> {
+    /// Locks or creates the execution scope, adding a conversation row only for named
+    /// scopes (K1). Scope creation rolls back together with the requesting write.
+    pub(super) async fn scope_or_new(store: &MysqlStore, scope: &ExecutionScope) -> Res<Self> {
         let mut conn = store.pool.begin().await?;
-        let mut found = sqlx::query(LOCK_THREAD)
-            .bind(thread_id.as_str())
+        let mut found = sqlx::query(LOCK_SCOPE)
+            .bind(scope.storage_key())
             .fetch_optional(&mut *conn)
             .await?;
         if found.is_none() {
@@ -212,26 +231,39 @@ impl Tx {
             conn.rollback().await?;
             conn = store.pool.begin().await?;
             sqlx::query(
-                "INSERT INTO st_threads (thread_key, created_at) \
+                "INSERT INTO st_execution_scopes (scope_key, created_at) \
                  VALUES (?, UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND) \
                  ON DUPLICATE KEY UPDATE id = id",
             )
-            .bind(thread_id.as_str())
+            .bind(scope.storage_key())
             .bind(store.clock.micros())
             .execute(&mut *conn)
             .await?;
-            found = sqlx::query(LOCK_THREAD)
-                .bind(thread_id.as_str())
+            if let Some(thread) = scope.conversation_id() {
+                sqlx::query(
+                    "INSERT INTO st_threads (id, thread_key) \
+                     SELECT id, scope_key FROM st_execution_scopes WHERE scope_key = ? \
+                     ON DUPLICATE KEY UPDATE id = st_threads.id",
+                )
+                .bind(thread.as_str())
+                .execute(&mut *conn)
+                .await?;
+            }
+            found = sqlx::query(LOCK_SCOPE)
+                .bind(scope.storage_key())
                 .fetch_optional(&mut *conn)
                 .await?;
         }
         let Some(found) = found else {
-            return Err(Error::store(format!("thread `{thread_id}` could not be made")).into());
+            return Err(
+                Error::store(format!("execution scope `{scope}` could not be created")).into(),
+            );
         };
-        let thread = thread_row(&found)?;
+        let scope = scope_row(&found)?;
         let now = clock(&mut conn, store.clock.micros()).await?;
-        store.remember_thread(&thread.key, thread.id);
-        Ok(Self { conn, now, thread })
+        // A newly inserted row can still roll back. Readers cache its id only once they
+        // see a committed row, which may be created by another process after a rollback.
+        Ok(Self { conn, now, scope })
     }
 
     /// Rolls the transaction back: it wrote nothing that should stay, but holds locks.
@@ -258,19 +290,19 @@ impl Tx {
 
     /// K5: an archived thread takes no request and no input; a deleted one neither.
     pub(super) fn refuse_closed(&self) -> Res<()> {
-        if self.thread.deleted {
+        if self.scope.deleted {
             return Err(Error::new(
                 stonetread_core::ErrorCode::ThreadDeleted,
-                format!("thread `{}` is deleted", self.thread.key),
+                format!("thread `{}` is deleted", self.scope.key),
             )
             .into());
         }
-        if self.thread.archived {
+        if self.scope.archived {
             return Err(Error::new(
                 stonetread_core::ErrorCode::ThreadArchived,
                 format!(
                     "thread `{}` is archived: no run starts in it",
-                    self.thread.key
+                    self.scope.key
                 ),
             )
             .into());
@@ -285,11 +317,11 @@ impl Tx {
     /// summary or totals).
     pub(super) async fn run_lean(&mut self, run_id: &RunId) -> Res<Option<RunRow>> {
         let sql = format!(
-            "SELECT {LEAN_RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
-             WHERE r.thread_id = ? AND r.run_key = ?"
+            "SELECT {LEAN_RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
+             WHERE r.scope_id = ? AND r.run_key = ?"
         );
         let found = sqlx::query(AssertSqlSafe(sql))
-            .bind(self.thread.id)
+            .bind(self.scope.id)
             .bind(run_id.as_str())
             .fetch_optional(&mut *self.conn)
             .await?;
@@ -298,11 +330,11 @@ impl Tx {
 
     pub(super) async fn run(&mut self, run_id: &RunId) -> Res<Option<RunRow>> {
         let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
-             WHERE r.thread_id = ? AND r.run_key = ?"
+            "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
+             WHERE r.scope_id = ? AND r.run_key = ?"
         );
         let found = sqlx::query(AssertSqlSafe(sql))
-            .bind(self.thread.id)
+            .bind(self.scope.id)
             .bind(run_id.as_str())
             .fetch_optional(&mut *self.conn)
             .await?;
@@ -312,7 +344,7 @@ impl Tx {
     /// A run of this thread by its row id.
     pub(super) async fn run_by_id(&mut self, id: u64) -> Res<Option<RunRow>> {
         let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
+            "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
              WHERE r.id = ?"
         );
         let found = sqlx::query(AssertSqlSafe(sql))
@@ -325,10 +357,10 @@ impl Tx {
     /// The runs of this thread that match `condition` (on `r`), in the order they were made.
     pub(super) async fn runs_where(&mut self, condition: &str, binds: &[&str]) -> Res<Vec<RunRow>> {
         let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM st_runs r FORCE INDEX (ix_runs_thread) JOIN st_threads t ON t.id = r.thread_id \
-             WHERE r.thread_id = ? AND ({condition}) ORDER BY r.id"
+            "SELECT {RUN_COLUMNS} FROM st_runs r FORCE INDEX (ix_runs_scope) JOIN st_execution_scopes t ON t.id = r.scope_id \
+             WHERE r.scope_id = ? AND ({condition}) ORDER BY r.id"
         );
-        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(self.thread.id);
+        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(self.scope.id);
         for bind in binds {
             query = query.bind(*bind);
         }
@@ -344,8 +376,8 @@ impl Tx {
     /// (`cancel_run` reads the id, the key and the status).
     pub(super) async fn stoppable_runs(&mut self) -> Res<Vec<RunRow>> {
         let sql = format!(
-            "SELECT {LEAN_RUN_COLUMNS} FROM st_runs r FORCE INDEX (ix_runs_thread) \
-             JOIN st_threads t ON t.id = r.thread_id WHERE r.thread_id = ? AND ( \
+            "SELECT {LEAN_RUN_COLUMNS} FROM st_runs r FORCE INDEX (ix_runs_scope) \
+             JOIN st_execution_scopes t ON t.id = r.scope_id WHERE r.scope_id = ? AND ( \
              r.status IN ('running', 'queued') \
              OR EXISTS (SELECT 1 FROM st_questions q WHERE q.run_id = r.id AND q.status = 'pending') \
              OR EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.run_id = r.id \
@@ -353,7 +385,7 @@ impl Tx {
              ORDER BY r.id"
         );
         let found = sqlx::query(AssertSqlSafe(sql))
-            .bind(self.thread.id)
+            .bind(self.scope.id)
             .fetch_all(&mut *self.conn)
             .await?;
         found.iter().map(rows::run_row).collect()
@@ -376,11 +408,11 @@ impl Tx {
 
     pub(super) async fn insert_run(&mut self, run: &RunRecord, ids: RunLinks) -> Res<u64> {
         let done = sqlx::query(
-            "INSERT INTO st_runs (thread_id, run_key, agent_key, continues_run_id, \
+            "INSERT INTO st_runs (scope_id, run_key, agent_key, continues_run_id, \
              starts_after_run_id, status, merged_into_run_id, requested_by, request, created_at, \
              finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(self.thread.id)
+        .bind(self.scope.id)
         .bind(run.run_id.as_str())
         .bind(run.agent.as_str())
         .bind(ids.continues)
@@ -389,8 +421,8 @@ impl Tx {
         .bind(ids.merged_into)
         .bind(rows::author_column(run.requested_by.as_ref()))
         .bind(Json(&run.request))
-        .bind(self.now)
-        .bind(run.finished_at)
+        .bind(time::OffsetDateTime::from(self.now))
+        .bind(run.finished_at.map(time::OffsetDateTime::from))
         .execute(&mut *self.conn)
         .await?;
         Ok(done.last_insert_id())
@@ -448,33 +480,52 @@ impl Tx {
             (agent.to_owned(), message.id.as_str().to_owned())
         };
         let keys: Vec<(String, String)> = messages.iter().map(key).collect();
-        let found: Vec<(String, String, u64)> = sqlx::query_as(
-            "SELECT STRAIGHT_JOIN m.for_agent_key, m.message_key, m.seq \
+        let found: Vec<(String, String, u64, String, Option<u64>, bool)> = sqlx::query_as(
+            "SELECT STRAIGHT_JOIN m.for_agent_key, m.message_key, m.seq, m.role, m.run_id, m.visible \
              FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
                agent VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[0]' ERROR ON ERROR, \
                mkey VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[1]' ERROR ON ERROR \
              )) AS k \
              JOIN st_messages m FORCE INDEX (uq_messages_key) \
-               ON m.thread_id = ? AND m.for_agent_key = k.agent AND m.message_key = k.mkey",
+               ON m.scope_id = ? AND m.for_agent_key = k.agent AND m.message_key = k.mkey",
         )
         .bind(Json(&keys))
-        .bind(self.thread.id)
+        .bind(self.scope.id)
         .fetch_all(&mut *self.conn)
         .await?;
-        let mut had: HashMap<(String, String), u64> = found
+        let mut had: HashMap<_, _> = found
             .into_iter()
-            .map(|(agent, key, seq)| ((agent, key), seq))
+            .map(|(agent, key, seq, role, owner, visible)| {
+                ((agent, key), (seq, role, owner, visible))
+            })
             .collect();
         let mut kept = Vec::with_capacity(messages.len());
         let mut rows = Vec::new();
-        let mut seq = self.thread.last_message_seq;
+        let mut seq = self.scope.last_message_seq;
         for (mut message, key) in messages.into_iter().zip(keys) {
-            if let Some(seq) = had.get(&key) {
+            let owner = run.map(|row| row.id);
+            let existing = had.get(&key);
+            crate::rules::check_message_owner(
+                &message,
+                owner.is_some(),
+                existing.map(|(_, role, held_by, visible)| {
+                    (role.as_str(), *held_by == owner, !visible)
+                }),
+            )?;
+            if let Some((seq, ..)) = existing {
                 kept.push(Kept::Had(*seq));
                 continue;
             }
             seq += 1;
-            had.insert(key, seq);
+            had.insert(
+                key,
+                (
+                    seq,
+                    message.role.as_str().to_owned(),
+                    owner,
+                    message.visible,
+                ),
+            );
             message.tool_calls.clear();
             rows.push(serde_json::json!({
                 "seq": seq,
@@ -484,7 +535,7 @@ impl Tx {
                 "in_context": message.in_context,
                 "visible": message.visible,
                 "agent": message.for_agent.as_ref().map_or("", |agent| agent.as_str()),
-                "body": &message,
+                "body": serde_json::to_string(&message).map_err(|error| Error::invalid_argument(format!("invalid message JSON: {error}")))?,
             }));
             kept.push(Kept::Stored(Box::new(StoredMessage {
                 seq,
@@ -496,12 +547,28 @@ impl Tx {
         if rows.is_empty() {
             return Ok(kept);
         }
+        self.insert_message_rows(rows, run.map(|run| run.id))
+            .await?;
+        sqlx::query("UPDATE st_execution_scopes SET last_message_seq = ? WHERE id = ?")
+            .bind(seq)
+            .bind(self.scope.id)
+            .execute(&mut *self.conn)
+            .await?;
+        self.scope.last_message_seq = seq;
+        Ok(kept)
+    }
+
+    async fn insert_message_rows(
+        &mut self,
+        rows: Vec<serde_json::Value>,
+        run_id: Option<u64>,
+    ) -> Res<()> {
         for chunk in budgeted(rows) {
             sqlx::query(
-                "INSERT INTO st_messages (thread_id, seq, message_key, run_id, role, author, \
+                "INSERT INTO st_messages (scope_id, seq, message_key, run_id, role, author, \
                  in_context, visible, for_agent_key, body, created_at) \
                  SELECT ?, j.seq, j.mkey, ?, j.role, j.author, j.in_context, j.visible, j.agent, \
-                 j.body, ? FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
+                 CAST(j.body AS JSON), ? FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
                    seq BIGINT UNSIGNED PATH '$.seq' ERROR ON ERROR, \
                    mkey VARCHAR(128) CHARACTER SET ascii PATH '$.key' ERROR ON ERROR, \
                    role VARCHAR(16) CHARACTER SET ascii PATH '$.role' ERROR ON ERROR, \
@@ -509,23 +576,17 @@ impl Tx {
                    in_context BOOLEAN PATH '$.in_context' ERROR ON ERROR, \
                    visible BOOLEAN PATH '$.visible' ERROR ON ERROR, \
                    agent VARCHAR(128) CHARACTER SET ascii PATH '$.agent' ERROR ON ERROR, \
-                   body JSON PATH '$.body' ERROR ON ERROR \
+                   body LONGTEXT CHARACTER SET utf8mb4 PATH '$.body' ERROR ON ERROR \
                  )) AS j",
             )
-            .bind(self.thread.id)
-            .bind(run.map(|run| run.id))
-            .bind(self.now)
+            .bind(self.scope.id)
+            .bind(run_id)
+            .bind(time::OffsetDateTime::from(self.now))
             .bind(Json(&chunk))
             .execute(&mut *self.conn)
             .await?;
         }
-        sqlx::query("UPDATE st_threads SET last_message_seq = ? WHERE id = ?")
-            .bind(seq)
-            .bind(self.thread.id)
-            .execute(&mut *self.conn)
-            .await?;
-        self.thread.last_message_seq = seq;
-        Ok(kept)
+        Ok(())
     }
 
     /// The sequence number of the message with this message's key (`uq_messages_key`).
@@ -535,9 +596,9 @@ impl Tx {
             .as_ref()
             .map_or("", |agent| agent.as_str());
         let seq: Option<u64> = sqlx::query_scalar(
-            "SELECT seq FROM st_messages WHERE thread_id = ? AND for_agent_key = ? AND message_key = ?",
+            "SELECT seq FROM st_messages WHERE scope_id = ? AND for_agent_key = ? AND message_key = ?",
         )
-        .bind(self.thread.id)
+        .bind(self.scope.id)
         .bind(for_agent)
         .bind(message.id.as_str())
         .fetch_optional(&mut *self.conn)
@@ -555,14 +616,14 @@ impl Tx {
         if drafts.is_empty() {
             return Ok(None);
         }
-        let first_seq = self.thread.last_event_seq + 1;
+        let first_seq = self.scope.last_event_seq + 1;
         let mut seq = first_seq;
         let mut rows = Vec::with_capacity(drafts.len());
         for draft in &drafts {
             rows.push(serde_json::json!({
                 "seq": seq,
                 "type": draft.event_type,
-                "payload": draft.payload,
+                "payload": draft.payload.to_string(),
             }));
             seq += 1;
         }
@@ -571,32 +632,32 @@ impl Tx {
         // JSON `null` it was.
         for chunk in budgeted(rows) {
             sqlx::query(
-                "INSERT INTO st_events (thread_id, seq, run_id, event_type, payload, created_at) \
-                 SELECT ?, j.seq, ?, j.event_type, COALESCE(j.payload, CAST('null' AS JSON)), ? \
+                "INSERT INTO st_events (scope_id, seq, run_id, event_type, payload, created_at) \
+                 SELECT ?, j.seq, ?, j.event_type, CAST(j.payload AS JSON), ? \
                  FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
                    seq BIGINT UNSIGNED PATH '$.seq' ERROR ON ERROR, \
                    event_type VARCHAR(48) CHARACTER SET ascii PATH '$.type' ERROR ON ERROR, \
-                   payload JSON PATH '$.payload' ERROR ON ERROR \
+                   payload LONGTEXT CHARACTER SET utf8mb4 PATH '$.payload' ERROR ON ERROR \
                  )) AS j",
             )
-            .bind(self.thread.id)
+            .bind(self.scope.id)
             .bind(run_id)
-            .bind(self.now)
+            .bind(time::OffsetDateTime::from(self.now))
             .bind(Json(&chunk))
             .execute(&mut *self.conn)
             .await?;
         }
         let last_seq = seq - 1;
         sqlx::query(
-            "UPDATE st_threads SET last_event_seq = ?, \
+            "UPDATE st_execution_scopes SET last_event_seq = ?, \
              oldest_event_at = COALESCE(oldest_event_at, ?) WHERE id = ?",
         )
         .bind(last_seq)
-        .bind(self.now)
-        .bind(self.thread.id)
+        .bind(time::OffsetDateTime::from(self.now))
+        .bind(self.scope.id)
         .execute(&mut *self.conn)
         .await?;
-        self.thread.last_event_seq = last_seq;
+        self.scope.last_event_seq = last_seq;
         Ok(Some(EventRange {
             first_seq,
             last_seq,
@@ -605,7 +666,7 @@ impl Tx {
 
     /// The key of the run in progress.
     pub(super) async fn running_run_key(&mut self) -> Res<Option<RunId>> {
-        match self.thread.running_run_id {
+        match self.scope.running_run_id {
             Some(id) => Ok(self.run_by_id(id).await?.map(|row| row.run.run_id)),
             None => Ok(None),
         }
@@ -619,14 +680,14 @@ impl Tx {
             return Ok(());
         }
         let moment = ThreadMoment {
-            thread_id: self.thread.key.clone(),
+            scope: self.scope.key.clone(),
             running_run: self.running_run_key().await?,
             open_interrupts: self.open_interrupts().await?,
             news,
             finished_status: None,
         };
         let drafts = plan(&moment);
-        self.append_events(self.thread.running_run_id, drafts)
+        self.append_events(self.scope.running_run_id, drafts)
             .await?;
         Ok(())
     }
@@ -640,7 +701,7 @@ impl Tx {
         condition: &str,
         binds: &[&str],
     ) -> Res<Vec<(u64, QuestionRecord)>> {
-        let mut query = sqlx::query(AssertSqlSafe(questions_where(condition))).bind(self.thread.id);
+        let mut query = sqlx::query(AssertSqlSafe(questions_where(condition))).bind(self.scope.id);
         for bind in binds {
             query = query.bind(*bind);
         }
@@ -657,7 +718,7 @@ impl Tx {
         question_id: &str,
     ) -> Res<Option<(u64, QuestionRecord)>> {
         let found = sqlx::query(AssertSqlSafe(question_by_key()))
-            .bind(self.thread.id)
+            .bind(self.scope.id)
             .bind(question_id)
             .fetch_optional(&mut *self.conn)
             .await?;
@@ -682,7 +743,7 @@ impl Tx {
 
     pub(super) async fn interrupt_count(&mut self) -> Res<u64> {
         let count: i64 = sqlx::query_scalar(INTERRUPT_COUNT)
-            .bind(self.thread.id)
+            .bind(self.scope.id)
             .fetch_one(&mut *self.conn)
             .await?;
         Ok(u64::try_from(count).unwrap_or_default())
@@ -691,7 +752,7 @@ impl Tx {
     /// The agent has a pending blocking question in the thread (O3).
     pub(super) async fn agent_waits(&mut self, agent: &AgentKey) -> Res<bool> {
         let waits: bool = sqlx::query_scalar(AGENT_WAITS)
-            .bind(self.thread.id)
+            .bind(self.scope.id)
             .bind(agent.as_str())
             .fetch_one(&mut *self.conn)
             .await?;
@@ -709,11 +770,11 @@ impl Tx {
             return Ok(());
         }
         sqlx::query(
-            "UPDATE st_questions SET expires_at = ? WHERE thread_id = ? AND status = 'pending' \
+            "UPDATE st_questions SET expires_at = ? WHERE scope_id = ? AND status = 'pending' \
              AND kind = 'client_tool'",
         )
-        .bind(later(self.now, timeout))
-        .bind(self.thread.id)
+        .bind(time::OffsetDateTime::from(later(self.now, timeout)))
+        .bind(self.scope.id)
         .execute(&mut *self.conn)
         .await?;
         Ok(())
@@ -748,11 +809,11 @@ impl Tx {
             }
         };
         sqlx::query(
-            "UPDATE st_runs SET starts_after_run_id = ? WHERE thread_id = ? \
+            "UPDATE st_runs SET starts_after_run_id = ? WHERE scope_id = ? \
              AND starts_after_run_id = ? AND status = 'queued' AND id <> ?",
         )
         .bind(picked.id)
-        .bind(self.thread.id)
+        .bind(self.scope.id)
         .bind(asking.id)
         .bind(picked.id)
         .execute(&mut *self.conn)
@@ -830,14 +891,14 @@ impl Tx {
         outcome: &mut CancelOutcome,
         news: &mut Vec<ThreadNews>,
     ) -> Res<()> {
-        let run_ref = RunRef::new(self.thread.key.clone(), run.run.run_id.clone());
+        let run_ref = RunRef::new(self.scope.key.clone(), run.run.run_id.clone());
         match run.run.status {
             RunStatus::Running => {
                 sqlx::query(
                     "UPDATE st_runs SET cancel_requested_at = COALESCE(cancel_requested_at, ?) \
                      WHERE id = ?",
                 )
-                .bind(self.now)
+                .bind(time::OffsetDateTime::from(self.now))
                 .bind(run.id)
                 .execute(&mut *self.conn)
                 .await?;
@@ -847,7 +908,7 @@ impl Tx {
                 sqlx::query(
                     "UPDATE st_runs SET status = 'cancelled', finished_at = ? WHERE id = ?",
                 )
-                .bind(self.now)
+                .bind(time::OffsetDateTime::from(self.now))
                 .bind(run.id)
                 .execute(&mut *self.conn)
                 .await?;
@@ -878,9 +939,9 @@ impl Tx {
         }
         let sql = waiting_calls(their_calls.len());
         let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
-            .bind(self.thread.id)
+            .bind(self.scope.id)
             .bind(run.id);
-        let their_calls = padded(their_calls);
+        let their_calls = text_parameters(their_calls);
         for call in &their_calls {
             query = query.bind(call.as_str());
         }
@@ -888,10 +949,10 @@ impl Tx {
         for call in calls {
             sqlx::query(
                 "UPDATE st_tool_calls SET status = 'cancelled', finished_at = ? \
-                 WHERE thread_id = ? AND tool_call_key = ?",
+                 WHERE scope_id = ? AND tool_call_key = ?",
             )
-            .bind(self.now)
-            .bind(self.thread.id)
+            .bind(time::OffsetDateTime::from(self.now))
+            .bind(self.scope.id)
             .bind(call.as_str())
             .execute(&mut *self.conn)
             .await?;
@@ -911,10 +972,10 @@ impl Tx {
         for call in calls {
             sqlx::query(
                 "UPDATE st_tool_calls SET status = 'cancelled', finished_at = ? \
-                 WHERE thread_id = ? AND tool_call_key = ? AND status IN ('pending', 'unknown')",
+                 WHERE scope_id = ? AND tool_call_key = ? AND status IN ('pending', 'unknown')",
             )
-            .bind(self.now)
-            .bind(self.thread.id)
+            .bind(time::OffsetDateTime::from(self.now))
+            .bind(self.scope.id)
             .bind(call.as_str())
             .execute(&mut *self.conn)
             .await?;
@@ -929,9 +990,9 @@ impl Tx {
         update: ToolCallUpdate,
     ) -> Res<bool> {
         let current: Option<(String, Option<u64>)> = sqlx::query_as(
-            "SELECT status, result_seq FROM st_tool_calls WHERE thread_id = ? AND tool_call_key = ?",
+            "SELECT status, result_seq FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
         )
-        .bind(self.thread.id)
+        .bind(self.scope.id)
         .bind(update.tool_call_id.as_str())
         .fetch_optional(&mut *self.conn)
         .await?;
@@ -966,7 +1027,7 @@ impl Tx {
             "UPDATE st_tool_calls SET status = ?, error = COALESCE(?, error), \
              account = COALESCE(account, ?), allowed_by = COALESCE(allowed_by, ?), \
              result_seq = COALESCE(result_seq, ?), \
-             finished_at = IF(?, ?, finished_at) WHERE thread_id = ? AND tool_call_key = ?",
+             finished_at = IF(?, ?, finished_at) WHERE scope_id = ? AND tool_call_key = ?",
         )
         .bind(update.status.as_str())
         .bind(update.error)
@@ -974,8 +1035,8 @@ impl Tx {
         .bind(update.allowed_by.map(stonetread_core::AllowedBy::as_str))
         .bind(new_result)
         .bind(update.status.is_final())
-        .bind(self.now)
-        .bind(self.thread.id)
+        .bind(time::OffsetDateTime::from(self.now))
+        .bind(self.scope.id)
         .bind(update.tool_call_id.as_str())
         .execute(&mut *self.conn)
         .await?;
@@ -1055,6 +1116,10 @@ mod tests {
     /// waiting calls goes by `ix_tool_calls_status`, which is why that index stays; the reads
     /// of questions by status, blocking or reader (unread answers, open interrupts) go by
     /// thread-first indexes, so nothing wanted the dropped `ix_questions_unread`.
+    #[cfg_attr(
+        not(stonetread_test_mysql),
+        ignore = "requires STONETREAD_TEST_MYSQL_URL"
+    )]
     #[tokio::test]
     async fn the_status_reads_use_the_indexes_that_serve_them() {
         use sqlx::{Executor, Row};
@@ -1064,24 +1129,24 @@ mod tests {
         let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
         pool.execute(
             "SET SESSION cte_max_recursion_depth = 100000; \
-             INSERT INTO st_threads (thread_key, created_at) WITH RECURSIVE n(i) AS \
+             INSERT INTO st_execution_scopes (scope_key, created_at) WITH RECURSIVE n(i) AS \
              (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
              SELECT CONCAT('t-', i), UTC_TIMESTAMP(6) FROM n; \
-             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             INSERT INTO st_runs (scope_id, run_key, agent_key, requested_by, status, request, \
              created_at) SELECT t.id, CONCAT('r-', k.k), 'a', 'user:kim', 'succeeded', '{}', \
-             UTC_TIMESTAMP(6) FROM st_threads t JOIN (SELECT 1 k UNION SELECT 2 UNION SELECT 3 \
+             UTC_TIMESTAMP(6) FROM st_execution_scopes t JOIN (SELECT 1 k UNION SELECT 2 UNION SELECT 3 \
              UNION SELECT 4) k; \
-             INSERT INTO st_messages (thread_id, seq, message_key, run_id, role, body, created_at) \
-             SELECT r.thread_id, (r.id - 1) % 4 * 20 + m.m, CONCAT('m-', r.id, '-', m.m), r.id, \
+             INSERT INTO st_messages (scope_id, seq, message_key, run_id, role, body, created_at) \
+             SELECT r.scope_id, (r.id - 1) % 4 * 20 + m.m, CONCAT('m-', r.id, '-', m.m), r.id, \
              'assistant', '{}', UTC_TIMESTAMP(6) FROM st_runs r JOIN (WITH RECURSIVE n(m) AS \
              (SELECT 1 UNION ALL SELECT m + 1 FROM n WHERE m < 20) SELECT m FROM n) m; \
-             INSERT INTO st_tool_calls (thread_id, message_seq, ordinal, tool_call_key, run_id, \
-             name, arguments, status) SELECT thread_id, seq, 0, CONCAT('call-', seq), run_id, \
+             INSERT INTO st_tool_calls (scope_id, message_seq, ordinal, tool_call_key, run_id, \
+             name, arguments, status) SELECT scope_id, seq, 0, CONCAT('call-', seq), run_id, \
              'x', '{}', IF(seq % 37 = 0, 'awaiting_approval', 'succeeded') FROM st_messages; \
-             INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, status, \
-             blocking, body) SELECT CONCAT('q-', seq), thread_id, run_id, 'a', 'approval', \
+             INSERT INTO st_questions (question_key, scope_id, run_id, agent_key, kind, status, \
+             blocking, body) SELECT CONCAT('q-', seq), scope_id, run_id, 'a', 'approval', \
              IF(seq % 41 = 0, 'pending', 'answered'), seq % 2, '{}' FROM st_messages; \
-             ANALYZE TABLE st_threads, st_runs, st_messages, st_tool_calls, st_questions",
+             ANALYZE TABLE st_execution_scopes, st_runs, st_messages, st_tool_calls, st_questions",
         )
         .await
         .unwrap();
@@ -1124,7 +1189,7 @@ mod tests {
                 key_of(super::questions_where(condition), binds, "q")
                     .await
                     .as_deref(),
-                Some("ix_questions_thread"),
+                Some("ix_questions_scope"),
                 "{condition}"
             );
         }
@@ -1133,6 +1198,10 @@ mod tests {
 
     /// F10: a question by its key is read by `uq_questions_key`, one row; the pending counts
     /// by `ix_questions_pending`, not by the thread's whole list.
+    #[cfg_attr(
+        not(stonetread_test_mysql),
+        ignore = "requires STONETREAD_TEST_MYSQL_URL"
+    )]
     #[tokio::test]
     async fn question_lookups_read_by_their_keys() {
         use sqlx::{Executor, Row};
@@ -1142,14 +1211,14 @@ mod tests {
         let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
         pool.execute(
             "SET SESSION cte_max_recursion_depth = 5000; \
-             INSERT INTO st_threads (thread_key, created_at) VALUES ('t-1', UTC_TIMESTAMP(6)); \
-             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             INSERT INTO st_execution_scopes (scope_key, created_at) VALUES ('t-1', UTC_TIMESTAMP(6)); \
+             INSERT INTO st_runs (scope_id, run_key, agent_key, requested_by, status, request, \
              created_at) VALUES (1, 'r-1', 'a', 'user:kim', 'succeeded', '{}', UTC_TIMESTAMP(6)); \
-             INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, status, \
+             INSERT INTO st_questions (question_key, scope_id, run_id, agent_key, kind, status, \
              blocking, body) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
              WHERE i < 400) SELECT CONCAT('q-', i), 1, 1, 'a', 'approval', \
              IF(i % 50 = 0, 'pending', 'answered'), 1, '{}' FROM n; \
-             ANALYZE TABLE st_threads, st_runs, st_questions",
+             ANALYZE TABLE st_execution_scopes, st_runs, st_questions",
         )
         .await
         .unwrap();
@@ -1221,7 +1290,7 @@ mod tests {
             .await
             .unwrap();
         conn.execute("START TRANSACTION").await.unwrap();
-        sqlx::query("SELECT id FROM st_threads WHERE id = ? FOR UPDATE")
+        sqlx::query("SELECT id FROM st_execution_scopes WHERE id = ? FOR UPDATE")
             .bind(thread)
             .fetch_one(&mut conn)
             .await
@@ -1238,6 +1307,10 @@ mod tests {
     /// S-1: the review's three sequences, with the store's statements and session
     /// (`READ COMMITTED`, reads of child rows not locking): what one thread's open write holds
     /// never makes another thread's write wait, and two threads never deadlock.
+    #[cfg_attr(
+        not(stonetread_test_mysql),
+        ignore = "requires STONETREAD_TEST_MYSQL_URL"
+    )]
     #[tokio::test]
     async fn one_threads_write_never_waits_for_another_threads() {
         let Some(database) = TestDatabase::create("st_unit").await else {
@@ -1249,21 +1322,21 @@ mod tests {
         };
         run(
             &mut setup,
-            "INSERT INTO st_threads (thread_key, created_at) VALUES \
+            "INSERT INTO st_execution_scopes (scope_key, created_at) VALUES \
              ('t-1', UTC_TIMESTAMP(6)), ('t-2', UTC_TIMESTAMP(6)), ('t-3', UTC_TIMESTAMP(6)), \
              ('t-4', UTC_TIMESTAMP(6)), ('t-5', UTC_TIMESTAMP(6))",
         )
         .await;
         run(
             &mut setup,
-            "INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+            "INSERT INTO st_runs (scope_id, run_key, agent_key, requested_by, status, request, \
              created_at) SELECT id, 'r-1', 'agent', 'user:1', 'succeeded', '{}', \
-             UTC_TIMESTAMP(6) FROM st_threads",
+             UTC_TIMESTAMP(6) FROM st_execution_scopes",
         )
         .await;
         run(
             &mut setup,
-            "INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, \
+            "INSERT INTO st_questions (question_key, scope_id, run_id, agent_key, kind, \
              blocking, status, body, created_at) VALUES \
              ('k-1', 1, 1, 'agent', 'approval', 1, 'pending', '{}', UTC_TIMESTAMP(6)), \
              ('nb-4', 4, 4, 'agent', 'input', 0, 'answered', '{}', UTC_TIMESTAMP(6)), \
@@ -1272,7 +1345,7 @@ mod tests {
         .await;
         run(
             &mut setup,
-            "INSERT INTO st_events (thread_id, seq, event_type, payload, created_at) \
+            "INSERT INTO st_events (scope_id, seq, event_type, payload, created_at) \
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10) \
              SELECT t, i, 'CUSTOM', '{}', UTC_TIMESTAMP(6) FROM n \
              JOIN (SELECT 2 AS t UNION SELECT 3) threads",
@@ -1283,24 +1356,24 @@ mod tests {
         let mut first = holding(&database, 1).await;
         run(
             &mut first,
-            "SELECT q.id FROM st_questions q WHERE q.thread_id = 1 AND q.question_key = 'k-9'",
+            "SELECT q.id FROM st_questions q WHERE q.scope_id = 1 AND q.question_key = 'k-9'",
         )
         .await;
         let mut second = holding(&database, 2).await;
         run(
             &mut second,
-            "SELECT q.id FROM st_questions q WHERE q.thread_id = 2 AND q.question_key = 'k-5'",
+            "SELECT q.id FROM st_questions q WHERE q.scope_id = 2 AND q.question_key = 'k-5'",
         )
         .await;
         run(
             &mut second,
-            "INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, body, \
+            "INSERT INTO st_questions (question_key, scope_id, run_id, agent_key, kind, body, \
              created_at) VALUES ('k-5', 2, 2, 'agent', 'approval', '{}', UTC_TIMESTAMP(6))",
         )
         .await;
         run(
             &mut first,
-            "INSERT INTO st_questions (question_key, thread_id, run_id, agent_key, kind, body, \
+            "INSERT INTO st_questions (question_key, scope_id, run_id, agent_key, kind, body, \
              created_at) VALUES ('k-9', 1, 1, 'agent', 'approval', '{}', UTC_TIMESTAMP(6))",
         )
         .await;
@@ -1310,7 +1383,7 @@ mod tests {
         // 2. A step's read of unread answers in thread 4 against the same in thread 5.
         let unread = |thread: u64| {
             format!(
-                "SELECT q.id FROM st_questions q WHERE q.thread_id = {thread} \
+                "SELECT q.id FROM st_questions q WHERE q.scope_id = {thread} \
                  AND q.agent_key = 'agent' AND q.blocking = 0 AND q.status = 'answered' \
                  AND q.read_by_run_id IS NULL AND EXISTS (SELECT 1 FROM st_runs a \
                  WHERE a.id = q.run_id AND a.requested_by = 'user:1') ORDER BY q.id"
@@ -1322,7 +1395,7 @@ mod tests {
         run(&mut second, &unread(5)).await;
         run(
             &mut second,
-            "UPDATE st_questions SET read_by_run_id = 5 WHERE thread_id = 5 \
+            "UPDATE st_questions SET read_by_run_id = 5 WHERE scope_id = 5 \
              AND question_key = 'nb-5'",
         )
         .await;
@@ -1333,13 +1406,13 @@ mod tests {
         let mut first = holding(&database, 3).await;
         run(
             &mut first,
-            "DELETE FROM st_events WHERE thread_id = 3 AND seq > 0 AND seq <= 10",
+            "DELETE FROM st_events WHERE scope_id = 3 AND seq > 0 AND seq <= 10",
         )
         .await;
         let mut second = holding(&database, 2).await;
         run(
             &mut second,
-            "INSERT INTO st_events (thread_id, seq, event_type, payload, created_at) \
+            "INSERT INTO st_events (scope_id, seq, event_type, payload, created_at) \
              VALUES (2, 11, 'CUSTOM', '{}', UTC_TIMESTAMP(6))",
         )
         .await;

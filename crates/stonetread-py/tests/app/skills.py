@@ -1,11 +1,8 @@
-"""examples/skills-and-toolsets.md block 1, as written: the skills an instance gets. The class
-reads `self.db`, which the page assumes; `app/toolsets.py` has the same class's `toolsets`."""
+"""Resolve the skills supplied by an agent instance and its project."""
 
 # mypy: disable-error-code="attr-defined"
-# (added: the page's class reads `self.db`, which the page assumes and `self.toolsets` (block 3's))
 
 
-# ---- examples/skills-and-toolsets.md block 1 (lines 127-167) ----
 from functools import partial
 
 from stonetread import Agent, RunStart, Skill
@@ -47,4 +44,3 @@ class Instances:
             skills=await self.skills(inst),
             toolsets=await self.toolsets(inst),   # 아래 "toolset"
         )
-# ---- end of examples/skills-and-toolsets.md block 1 ----

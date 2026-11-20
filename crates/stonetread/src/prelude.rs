@@ -1,4 +1,4 @@
-//! What the example pages use after `use stonetread::prelude::*;` (phase 7 brief 2.6).
+//! Common APIs for building agents and running them from Rust applications.
 //!
 //! Not here: `Result` and `Error`, which would shadow the standard ones under a glob (write
 //! `stonetread::Result`); `json!` (import `serde_json::json`); `stonetread::tools`,
@@ -8,12 +8,13 @@
 pub use crate::MysqlStore;
 pub use crate::{
     Agent, AgentKey, AgentResolver, Answer, Author, ClientToolResult, Compaction, ContextAddition,
-    ContextError, ContextPolicy, ContextSource, ErrorCode, FinishedRun, Gate, GateError, Grant,
-    GrantQuery, Instruction, Interrupt, MemoryStore, Message, MessageId, ModelSpec, NewGrant,
-    ObserverError, Outcome, OutputSpeed, PendingQuestion, Question, QuestionId, QuestionKind,
-    Received, RecentRuns, Remember, ResolveError, RunHandle, RunId, RunObserver, RunRef,
-    RunRequest, RunResult, RunStart, RunStatus, Runtime, Skill, StoredMessage, Subscribe,
-    Subscription, SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext,
-    ToolError, ToolEvent, ToolResult, qwen_cloud, shutdown_signal, tool,
+    ContextError, ContextPolicy, ContextSource, ErrorCode, ExecutionScope, FinishedRun,
+    GateDecision, GateError, Grant, GrantQuery, Instruction, Interrupt, MemoryStore, Message,
+    MessageId, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion, Question,
+    QuestionId, QuestionKind, Received, RecentRuns, Remember, ResolveError, RunHandle, RunId,
+    RunObserver, RunRef, RunRequest, RunResult, RunStart, RunStatus, Runtime, Skill, SkillToolset,
+    StoredMessage, Subscribe, Subscription, SummaryPolicy, ThreadId, ThreadSnapshot, Tool,
+    ToolCall, ToolCallId, ToolContext, ToolError, ToolEvent, ToolResult, load_skills_from_dir,
+    qwen_cloud, shutdown_signal, tool,
 };
 pub use futures::future::BoxFuture;

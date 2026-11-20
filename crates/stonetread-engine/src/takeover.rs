@@ -7,14 +7,17 @@
 //! estimate; and writes the events that close what was left open, innermost first. It does
 //! not send `MESSAGES_SNAPSHOT`.
 
+use std::time::Duration;
+
 use serde_json::json;
 use stonetread_core::{
-    Author, EventTranslator, Message, MessageId, MessageQuery, ModelCallFinish, ModelCallPurpose,
-    ReadBackBase, Result, Role, RunEvent, RunRecord, Store, StoredEvent, ThreadId, ToolCallId,
-    Usage,
+    Author, EventTranslator, ExecutionScope, Message, MessageId, MessageQuery, ModelCallFinish,
+    ModelCallPurpose, ReadBackBase, Result, Role, RunEvent, RunRecord, Store, StoredEvent,
+    ToolCallId, Usage,
 };
 
 use crate::body::OutputSoFar;
+use crate::lease::within_store_deadline;
 use crate::settings::EVENT_PAGE;
 
 /// What the repair writes, and what the body is told.
@@ -50,20 +53,23 @@ pub(crate) async fn read(
     translator: &dyn EventTranslator,
     record: &RunRecord,
     author: &Author,
+    timeout: Duration,
 ) -> Result<Repair> {
     let run = record.run_ref();
     // 1 to 3: the run's events, read back on the base its deltas apply to, and folded.
-    let events = run_events(store, record).await?;
-    let base = read_base(store, &run.thread_id).await?;
+    let events = run_events(store, record, timeout).await?;
+    let base = read_base(store, &run.scope, timeout).await?;
     let (mut output, opened) = fold(translator.read_back(&events, &base));
 
     // 4. Compare with what is stored.
-    let stored: Vec<MessageId> = store
-        .messages(&MessageQuery::new(&run.thread_id).run(run.run_id.clone()))
-        .await?
-        .into_iter()
-        .map(|stored| stored.message.id)
-        .collect();
+    let stored: Vec<MessageId> = within_store_deadline(
+        timeout,
+        store.messages(&MessageQuery::new(&run.scope).run(run.run_id.clone())),
+    )
+    .await?
+    .into_iter()
+    .map(|stored| stored.message.id)
+    .collect();
     let mut messages = Vec::new();
     let (mut cut_text, mut cut_reasoning) = (0usize, 0usize);
     for opened in opened.iter().filter(|opened| !stored.contains(&opened.id)) {
@@ -92,8 +98,7 @@ pub(crate) async fn read(
 
     // Every model call row an earlier attempt left open: a step's, and a compaction's when the
     // owner died during one (storage.md "모델 호출과 압축").
-    let model_calls = store
-        .model_calls(&run)
+    let model_calls = within_store_deadline(timeout, store.model_calls(&run))
         .await?
         .into_iter()
         .filter(|call| call.finished_at.is_none() && call.attempt < record.attempt)
@@ -119,13 +124,19 @@ pub(crate) async fn read(
 
 /// The run's own events: while a run runs, every event of its thread from its first on is the
 /// run's (news inside it is a `CUSTOM` of it). Read in pages.
-async fn run_events(store: &dyn Store, record: &RunRecord) -> Result<Vec<StoredEvent>> {
+async fn run_events(
+    store: &dyn Store,
+    record: &RunRecord,
+    timeout: Duration,
+) -> Result<Vec<StoredEvent>> {
     let mut events = Vec::new();
     let mut after = record.first_event_seq.unwrap_or(1).saturating_sub(1);
     loop {
-        let page = store
-            .events(&record.thread_id, after, None, EVENT_PAGE)
-            .await?;
+        let page = within_store_deadline(
+            timeout,
+            store.events(&record.scope, after, None, EVENT_PAGE),
+        )
+        .await?;
         let full = page.len() >= EVENT_PAGE as usize;
         if let Some(last) = page.last() {
             after = last.seq;
@@ -141,30 +152,33 @@ async fn run_events(store: &dyn Store, record: &RunRecord) -> Result<Vec<StoredE
 }
 
 /// The base the run's deltas apply to: the thread's state as the last finished run left it,
-/// and the stored content of its activity messages, in one read (phase 5 ruling 5).
-async fn read_base(store: &dyn Store, thread_id: &ThreadId) -> Result<ReadBackBase> {
-    let state = store
-        .thread(thread_id)
-        .await?
-        .and_then(|thread| thread.state);
-    let activities = store
-        .messages(&MessageQuery::new(thread_id).roles([Role::Activity]))
-        .await?
-        .into_iter()
-        .filter_map(|stored| {
-            let id = stored.message.id.clone();
-            stored
-                .message
-                .activity
-                .map(|activity| (id, activity.content))
-        })
-        .collect();
+/// and the stored content of its activity messages, in one read.
+async fn read_base(
+    store: &dyn Store,
+    scope: &ExecutionScope,
+    timeout: Duration,
+) -> Result<ReadBackBase> {
+    let state = within_store_deadline(timeout, store.scope_state(scope)).await?;
+    let activities = within_store_deadline(
+        timeout,
+        store.messages(&MessageQuery::new(scope).roles([Role::Activity])),
+    )
+    .await?
+    .into_iter()
+    .filter_map(|stored| {
+        let id = stored.message.id.clone();
+        stored
+            .message
+            .activity
+            .map(|activity| (id, activity.content))
+    })
+    .collect();
     Ok(ReadBackBase { state, activities })
 }
 
 /// The events that close what was open, in the library's order for a continued run: the text,
-/// the tool calls, the reasoning, the steps (phase 5 ruling 7). Only what was open is closed,
-/// and a message closed here was cut short (brief 7A.50).
+/// the tool calls, the reasoning, the steps. Only what was open is closed,
+/// and a message closed here was cut short.
 fn closing(output: &OutputSoFar) -> Vec<RunEvent> {
     let mut closing = Vec::new();
     if let Some((message, _)) = &output.open_text {
@@ -189,7 +203,7 @@ fn closing(output: &OutputSoFar) -> Vec<RunEvent> {
 }
 
 /// The output of a step that went out before it was cut, as tokens: a third of the UTF-8
-/// bytes, rounded up (the token count of phase 4's 2.5). The input is not known here.
+/// bytes, rounded up. The input is not known here.
 fn estimate(text_bytes: usize, reasoning_bytes: usize) -> Usage {
     let tokens = |bytes: usize| u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX);
     let reasoning = tokens(reasoning_bytes);

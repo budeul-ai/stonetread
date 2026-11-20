@@ -463,10 +463,10 @@ impl Usage {
 
     /// Adds another request's usage to this one.
     pub fn add(&mut self, other: Usage) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.reasoning_tokens += other.reasoning_tokens;
-        self.cached_tokens += other.cached_tokens;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
     }
 }
 
@@ -507,7 +507,23 @@ impl ModelError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Api { status, .. } => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),
+            Self::Api { status, code, .. } => {
+                matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+                    || *status == 200
+                        && matches!(
+                            code.as_deref(),
+                            Some(
+                                "408"
+                                    | "429"
+                                    | "500"
+                                    | "502"
+                                    | "503"
+                                    | "504"
+                                    | "rate_limit_exceeded"
+                                    | "server_error"
+                            )
+                        )
+            }
             Self::Transport(_) => true,
             Self::Protocol(_) | Self::UnknownModel(_) | Self::Config(_) | Self::Other(_) => false,
         }

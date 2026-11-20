@@ -1,17 +1,11 @@
-"""examples/server.md block 1, as written: the FastAPI server. Added: the imports of the
-application's own names the block assumes (`Db`, `Instances`, `Feed`, `User`, `current_user`).
-
-The block's lifespan connects to MySQL and Qwen Cloud; the tests replace
-`app.router.lifespan_context` with one that repeats its lines on a `MemoryStore` and a scripted
-model (tests/test_example_server.py); every handler runs as written."""
+"""Multi-agent FastAPI routes for runs, incoming messages, events, and thread management."""
 
 # ruff: noqa
-from app.db import Db  # added
-from app.feed import Feed  # added
-from app.instances import Instances  # added
-from app.web import User, current_user  # added
+from app.db import Db
+from app.feed import Feed
+from app.instances import Instances
+from app.web import User, current_user
 
-# ---- examples/server.md block 1 (lines 215-366) ----
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -21,7 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from stonetread import (
     SSE_HEADERS,
     AnswerNotAllowedError,
-    Gate,
+    GateDecision,
     InvalidArgumentError,
     InvalidIdError,
     MysqlStore,
@@ -29,6 +23,7 @@ from stonetread import (
     RememberNotOfferedError,
     Runtime,
     StoneTreadError,
+    last_event_id,
     qwen_cloud,
 )
 
@@ -40,9 +35,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async def app_gate(call, ctx):
         # 앱의 gate. 모든 도구 호출이 지나간다. 묻게 하거나 거절할 수만 있고, 도구가 묻는 것을 열지 못한다.
         who = ctx.requested_by
-        if who is None or not await db.is_member(ctx.thread_id, who):
-            return Gate.deny("이 thread의 참여자가 시킨 일이 아니다")
-        return Gate.open()
+        if who is None or ctx.thread_id is None or not await db.is_member(ctx.thread_id, who):
+            return GateDecision.deny("이 thread의 참여자가 시킨 일이 아니다")
+        return GateDecision.open()
 
     store = MysqlStore(os.environ["DATABASE_URL"])
     await store.migrate()  # 아직 올리지 않은 스키마만 올린다. 이미 올라가 있으면 아무것도 하지 않는다
@@ -100,17 +95,19 @@ async def run(thread: str, request: Request, after: int | None = None, me: User 
     db, runtime = app.state.db, app.state.runtime
     await db.require_member(thread, me)
 
-    # 요청을 통째로 받는다. 질문의 답, 클라이언트 도구의 결과, 새 메시지를 저장하고,
-    # 답과 결과로 이어 갈 run은 줄에 세운다. 어느 agent가 답할지는 정하지 않는다.
-    received = await receive(runtime, thread, request, me)
-
-    # 사람의 새 메시지에 누가 답할지는 앱이 정한다.
-    for agent in await db.responders(thread, received.messages):
-        await runtime.run(thread, agent, client_tools=received.client_tools, requested_by=me.author)
-
-    # 클라이언트가 가진 위치에서 시작해, 이 요청이 일으킨 일이 끝날 때까지의 이벤트.
-    # after가 없으면 join으로 지금 상태 전체부터 준다. 연결이 끊겨도 run은 계속된다.
-    return sse(runtime.sse(thread, after=after, until_idle=True))
+    # 클라이언트가 가진 위치에서 구독한다. after가 없으면 요청을 받기 전의 상태부터 보낸다.
+    # until_idle은 응답이 이벤트를 읽기 시작할 때 적용된다.
+    stream = await runtime.sse(thread, after=after, until_idle=True).open()
+    try:
+        # 질문의 답, 클라이언트 도구의 결과, 새 메시지를 통째로 받고 이어 갈 run을 줄에 세운다.
+        received = await receive(runtime, thread, request, me)
+        # 사람의 새 메시지에 누가 답할지는 앱이 정한다.
+        for agent in await db.responders(thread, received.messages):
+            await runtime.run(thread, agent, client_tools=received.client_tools, requested_by=me.author)
+    except BaseException:
+        await stream.aclose()
+        raise
+    return sse(stream)
 
 
 @app.post("/threads/{thread}/messages", status_code=202)
@@ -131,17 +128,16 @@ async def post_message(thread: str, request: Request, me: User = Depends(current
 async def events(
     thread: str,
     after: int | None = None,
-    last_event_id: str | None = Header(None),  # Last-Event-ID 헤더
+    header_id: str | None = Header(None, alias="Last-Event-ID"),
     me: User = Depends(current_user),
 ):
     """thread에 붙는다. 다른 화면이 시작한 run도 여기로 온다."""
     await app.state.db.require_member(thread, me)
     # ?after=가 없으면, 브라우저의 EventSource가 다시 붙을 때 싣는 Last-Event-ID를 위치로 읽는다.
-    value = (last_event_id or "").strip()
-    if after is None and value.isascii() and value.isdigit():
-        after = int(value)
+    if after is None:
+        after = last_event_id(header_id)
     # until_idle을 주지 않는다. 열어 두어야 다른 화면이 나중에 시작한 run도 받는다.
-    return sse(app.state.runtime.sse(thread, after=after))
+    return sse(await app.state.runtime.sse(thread, after=after).open())
 
 
 @app.get("/threads/{thread}")
@@ -162,6 +158,5 @@ async def run_status(thread: str, run_id: str, me: User = Depends(current_user))
     """run 하나의 지금 상태. run id만 가진 쪽(다시 연 페이지, 다른 pod의 일)이 읽는다."""
     await app.state.db.require_member(thread, me)
     # 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run의 RunNotFoundError는 위의 처리기가 404로 바꾼다
-    handle = await app.state.runtime.run_handle(thread, run_id)
-    return handle.status  # "running" 같은 문자열. 끝나기를 기다리려면 await handle.wait()
-# ---- end of examples/server.md block 1 ----
+    run = await app.state.runtime.run_handle(thread, run_id)
+    return run.status  # "running" 같은 문자열. 끝나기를 기다리려면 await run.wait()

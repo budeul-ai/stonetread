@@ -16,8 +16,9 @@ use rmcp::service::{Peer, PeerRequestOptions};
 use rmcp::{ServiceError, model::CacheScope};
 use serde_json::{Map, Value};
 use stonetread_core::{
-    Author, Error, Gate, Result, RunStart, ToolAnnotations, ToolContext, ToolError, Toolset,
-    ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool, check_toolset_name,
+    Author, Error, GateDecision, Result, RunStart, ToolAnnotations, ToolContext, ToolError,
+    Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool,
+    check_toolset_name,
 };
 
 use crate::connect::{self, Conn, Target};
@@ -26,29 +27,23 @@ use crate::outcome::{Failure, Step, is_too_large, sort_transport};
 use crate::registry::{
     AccountKey, Chosen, ClientKey, FAILED_START_MEMORY, ListEntry, SlotState, registry,
 };
-use crate::render::{MAX_RESULT_BYTES, render};
-
-/// How long a list stays fresh when the server does not say (api.md "toolset",
-/// `.tool_list_ttl(d)`: 기본은 5분).
-const DEFAULT_TOOL_LIST_TTL: Duration = Duration::from_mins(5);
+use crate::render::{MAX_RESULT_BYTES, cut, render};
 
 /// How long one call waits when the application does not say. The design's examples use 30
 /// seconds and give no default.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The most tools offered without `.tools([..])` (ruling 7 of the phase 8 brief; "규칙",
-/// "고른 도구만": 개수에 한도를 둔다).
+/// The most tools offered without `.tools([..])`.
 const MAX_TOOLS: usize = 64;
 
 /// A server that keeps handing out cursors is not followed for ever.
 const MAX_LIST_PAGES: usize = 100;
 
-/// The most tools one listing reads, over all its pages (review F9). A server that lists more
+/// The most tools one listing reads, over all its pages. A server that lists more
 /// gives an unreadable list; the largest public servers list a few hundred.
 pub(crate) const MAX_LISTED_TOOLS: usize = 1000;
 
-/// The most bytes of tool definitions one listing reads, over all its pages, measured as JSON
-/// (review F9). rmcp bounds each page at 16 MiB; this bounds their sum.
+/// Limits the combined JSON size of the tool listing. rmcp bounds each page separately.
 pub(crate) const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 const UNREADABLE_LIST: &str = "the tool server's tool list could not be read";
@@ -66,7 +61,7 @@ const REFUSED_HEADERS: [&str; 8] = [
     "last-event-id",
 ];
 
-type GateFn = Arc<dyn Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync>;
+type GateFn = Arc<dyn Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync>;
 
 /// The tools of an MCP server, reached over Streamable HTTP, as an agent's toolset.
 ///
@@ -74,17 +69,14 @@ type GateFn = Arc<dyn Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync>;
 /// tool lists are shared by every `McpToolset` of the process.
 pub struct McpToolset {
     name: String,
-    url: String,
     headers: HashMap<HeaderName, HeaderValue>,
     account_key: AccountKey,
     account_owner: Option<Author>,
     credentials: Option<CredentialFn>,
-    tools: Option<Vec<String>>,
-    /// `tools` as the registry keys lists by.
+    /// Sorted, deduplicated tool names, also used as the registry key.
     chosen: Chosen,
     idempotent: HashSet<String>,
     gate: Option<GateFn>,
-    tool_list_ttl: Duration,
     timeout: Duration,
 }
 
@@ -99,7 +91,6 @@ pub struct McpToolsetBuilder {
     tools: Option<Vec<String>>,
     idempotent: HashSet<String>,
     gate: Option<GateFn>,
-    tool_list_ttl: Duration,
     timeout: Duration,
     client_info: Option<(String, String)>,
 }
@@ -118,7 +109,6 @@ impl McpToolset {
             tools: None,
             idempotent: HashSet::new(),
             gate: None,
-            tool_list_ttl: DEFAULT_TOOL_LIST_TTL,
             timeout: DEFAULT_TIMEOUT,
             client_info: None,
         }
@@ -191,21 +181,14 @@ impl McpToolsetBuilder {
     #[must_use]
     pub fn gate(
         mut self,
-        f: impl Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync + 'static,
+        f: impl Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync + 'static,
     ) -> Self {
         self.gate = Some(Arc::new(f));
         self
     }
 
-    /// How long a tool list stays fresh when the server does not say. 5 minutes by default.
-    #[must_use]
-    pub fn tool_list_ttl(mut self, d: Duration) -> Self {
-        self.tool_list_ttl = d;
-        self
-    }
-
     /// How long one call waits for its answer. It also bounds each call of the credential
-    /// function, the whole start of a connection (both attempts), and reading each page of the
+    /// function, the whole start of a connection, and reading each page of the
     /// tool list. 30 seconds by default; zero is refused.
     #[must_use]
     pub fn timeout(mut self, d: Duration) -> Self {
@@ -258,9 +241,9 @@ impl McpToolsetBuilder {
                 self.name
             )));
         }
-        // Review Q2: with a credential per call, the label is what says whose account the calls
+        // With a credential per call, the label is what says whose account the calls
         // run on; it is compared before an approved or unknown call runs again, and it keeps
-        // the lists and sessions of different accounts apart.
+        // the lists and connections of different accounts apart.
         if self.credentials.is_some() && self.account.is_none() {
             return Err(Error::invalid_argument(format!(
                 "toolset {}: a toolset with .credentials(f) needs .account(label): the label says \
@@ -281,7 +264,7 @@ impl McpToolsetBuilder {
         header_key.sort();
         Ok(McpToolset {
             account_key: AccountKey {
-                url: self.url.clone(),
+                url: self.url,
                 headers: header_key,
                 account: self.account,
                 client_info: self.client_info.unwrap_or_else(|| {
@@ -292,20 +275,16 @@ impl McpToolsetBuilder {
                 }),
             },
             name: self.name,
-            url: self.url,
             headers,
             account_owner: self.account_owner,
             credentials: self.credentials,
-            chosen: self.tools.as_ref().map(|names| {
-                let mut sorted = names.clone();
-                sorted.sort();
-                sorted.dedup();
-                Arc::new(sorted)
+            chosen: self.tools.map(|mut names| {
+                names.sort_unstable();
+                names.dedup();
+                Arc::new(names)
             }),
-            tools: self.tools,
             idempotent: self.idempotent,
             gate: self.gate,
-            tool_list_ttl: self.tool_list_ttl,
             timeout: self.timeout,
         })
     }
@@ -367,7 +346,7 @@ impl Drop for CancelOnDrop {
             Some(self.id.clone()),
             Some("the caller stopped waiting".into()),
         );
-        // 2026-07-28: rmcp closes the answer's stream; 2025: it posts notifications/cancelled.
+        // rmcp cancels the current request by closing the response stream.
         runtime.spawn(async move {
             let _ = peer.notify_cancelled(params).await;
         });
@@ -375,8 +354,8 @@ impl Drop for CancelOnDrop {
 }
 
 impl McpToolset {
-    fn default_gate(&self, tool: &ToolsetTool) -> Gate {
-        Gate::approval(format!("Run {}__{}?", self.name, tool.name()))
+    fn default_gate(&self, tool: &ToolsetTool) -> GateDecision {
+        GateDecision::approval(format!("Run {}__{}?", self.name, tool.name()))
     }
 
     async fn token(
@@ -386,7 +365,7 @@ impl McpToolset {
         let Some(credentials) = &self.credentials else {
             return Ok(None);
         };
-        // Review F4: the application's function is bounded by `.timeout(d)` like the rest.
+        // The application's function is bounded by `.timeout(d)` like the rest.
         let given = tokio::time::timeout(self.timeout, credentials(request.clone()))
             .await
             .map_err(|_| {
@@ -398,7 +377,7 @@ impl McpToolset {
                     error.message()
                 ))
             })?;
-        // Review F11: a token a header cannot carry fails before anything is sent, and says so.
+        // A token a header cannot carry fails before anything is sent, and says so.
         if let Some(token) = &given
             && HeaderValue::from_str(&format!("Bearer {token}")).is_err()
         {
@@ -415,25 +394,39 @@ impl McpToolset {
         token: Option<&str>,
     ) -> std::result::Result<(ClientKey, Arc<Conn>), Failure> {
         let key = registry().client_key(&self.account_key, token);
+        let began = tokio::time::Instant::now();
+        let timed_out = |_| {
+            Failure::NoAnswer(
+                "the tool server did not answer the start of the connection in time".into(),
+            )
+        };
         let slot = registry().slot(&key);
-        let mut slot = slot.lock().await;
+        let mut slot = tokio::time::timeout(self.timeout, slot.lock())
+            .await
+            .map_err(timed_out)?;
         match &*slot {
-            SlotState::Ready(conn) if !conn.service.is_closed() => return Ok((key, conn.clone())),
-            // Review F7: the start that just failed answers for those who queued behind it.
+            SlotState::Ready(conn) if !conn.posts.is_closed() && !conn.service.is_closed() => {
+                return Ok((key, conn.clone()));
+            }
+            // The start that just failed answers for those who queued behind it.
             SlotState::Failed { failure, at } if at.elapsed() < FAILED_START_MEMORY => {
                 return Err(failure.clone());
             }
             _ => {}
         }
-        let started = connect::start(&Target {
-            http: registry().http.for_url(&self.url)?,
-            url: &self.url,
+        let target = Target {
+            http: registry().http.for_url(&self.account_key.url)?,
+            url: &self.account_key.url,
             headers: &self.headers,
             token,
-            limit: self.timeout,
             client_info: &self.account_key.client_info,
-        })
-        .await;
+        };
+        // Queueing for a shared client and discovery use one budget.
+        let remaining = self.timeout.saturating_sub(began.elapsed());
+        let started = tokio::time::timeout(remaining, connect::start(&target))
+            .await
+            .map_err(timed_out)
+            .flatten();
         match started {
             Ok(conn) => {
                 let conn = Arc::new(conn);
@@ -459,7 +452,6 @@ impl McpToolset {
         refused: Option<&str>,
         message: String,
     ) -> std::result::Result<Option<String>, Failure> {
-        registry().forget_client(&registry().client_key(&self.account_key, refused));
         let fresh = self.token(&request.after_refusal()).await?;
         if fresh.as_deref() == refused {
             return Err(Failure::Unauthorized {
@@ -477,17 +469,43 @@ impl McpToolset {
         request: ClientRequest,
         cx: Option<&ToolContext>,
     ) -> std::result::Result<Answer, Failure> {
-        // Review F8: a stop that came while credentials were fetched or the client started
+        // A stop that came while credentials were fetched or the client started
         // sends nothing.
         if cx.is_some_and(ToolContext::is_cancelled) {
             return Err(stopped_before_sending());
         }
+        // Bound admission before enqueueing to rmcp, whose response timer cannot
+        // distinguish waiting for a POST slot from an unanswered in-flight POST.
+        let began = tokio::time::Instant::now();
+        let acquire = tokio::time::timeout(self.timeout, conn.posts.acquire());
+        let acquired = match cx {
+            Some(cx) => tokio::select! {
+                biased;
+                () = cx.cancelled() => return Err(stopped_before_sending()),
+                result = acquire => result,
+            },
+            None => acquire.await,
+        };
+        let _post = acquired
+            .map_err(|_| {
+                Failure::NotSent("the call timed out waiting for a tool server request slot".into())
+            })?
+            .map_err(|_| Failure::NotSent("the tool server connection is closed".into()))?;
+        let remaining = self.timeout.saturating_sub(began.elapsed());
+        if remaining.is_zero() {
+            return Err(Failure::NotSent(
+                "the call timed out before it was sent".into(),
+            ));
+        }
         let peer = conn.service.peer().clone();
         // This step fails only when the request never reached the client's worker.
         let handle = peer
-            .send_request_with_option(request, PeerRequestOptions::with_timeout(self.timeout))
+            .send_request_with_option(request, PeerRequestOptions::with_timeout(remaining))
             .await
             .map_err(|error| {
+                if matches!(error, ServiceError::TransportClosed) {
+                    conn.posts.close();
+                }
                 tracing::debug!(%error, toolset = %self.name, "MCP request not queued");
                 Failure::NotSent("the request to the tool server could not be made".into())
             })?;
@@ -515,25 +533,37 @@ impl McpToolset {
         guard.disarm();
         match response {
             Ok(result) => Ok(Answer::Result(Box::new(result))),
-            Err(ServiceError::McpError(error)) if error.message == REINIT_LOST_ANSWER => {
-                Err(Failure::Unknown(
-                    "the tool server's session was replaced while the call was out".into(),
-                ))
-            }
             Err(ServiceError::McpError(error)) => Ok(Answer::Rpc(error)),
             Err(ServiceError::Timeout { timeout }) => Err(Failure::Unknown(format!(
                 "the tool server did not answer within {} seconds",
                 timeout.as_secs_f32()
             ))),
             // An SSE answer whose event was over the limit: rmcp ends the stream as if it closed
-            // early, and the call ran (review F3).
+            // early, and the call ran.
             Err(ServiceError::TransportClosed) if conn.oversized.take(&id) => Ok(Answer::TooLarge),
             // After the send step: the answer was lost with its stream or its client.
-            Err(ServiceError::TransportClosed) => Err(Failure::Unknown(
-                "the connection to the tool server closed before its answer".into(),
-            )),
+            Err(ServiceError::TransportClosed) => {
+                conn.posts.close();
+                Err(Failure::Unknown(
+                    "the connection to the tool server closed before its answer".into(),
+                ))
+            }
             Err(ServiceError::TransportSend(error)) if is_too_large(&error) => Ok(Answer::TooLarge),
-            Err(ServiceError::TransportSend(error)) => Err(sort_transport(&error, step)),
+            Err(ServiceError::TransportSend(error)) => {
+                let failure = sort_transport(&error, step);
+                if matches!(
+                    failure,
+                    Failure::Unauthorized {
+                        ask_again: true,
+                        ..
+                    }
+                ) {
+                    // Retire precisely the connection which saw this refusal. A late
+                    // response from an old generation cannot evict its replacement.
+                    conn.posts.close();
+                }
+                Err(failure)
+            }
             Err(error) => {
                 tracing::debug!(%error, toolset = %self.name, "MCP request failed");
                 Err(Failure::Unknown(
@@ -543,12 +573,6 @@ impl McpToolset {
         }
     }
 }
-
-/// rmcp's own JSON-RPC error for an answer lost to a session re-initialization
-/// (rmcp 3.10.0, src/transport/streamable_http_client.rs:803-806). It is a -32603 that only
-/// its text tells from a server's.
-const REINIT_LOST_ANSWER: &str =
-    "streamable HTTP session was re-initialized before the response arrived";
 
 // ---- the tool list ------------------------------------------------------------------------------
 
@@ -562,8 +586,8 @@ struct Pages {
     bytes: usize,
     /// Whether the server listed the tool asked about.
     saw: bool,
-    /// The shortest `ttlMs` of all pages, when every page gave one.
-    ttl: Option<Duration>,
+    /// The shortest lifetime reported by any page.
+    server_limit: Duration,
     /// Every page said `cacheScope: public`.
     public: bool,
 }
@@ -581,16 +605,10 @@ impl McpToolset {
         let entry = ListEntry::new(
             pages.tools,
             pages.server_tools,
-            conn.revision.to_string(),
-            pages.ttl.unwrap_or(self.tool_list_ttl),
+            connect::PROTOCOL_VERSION.to_string(),
+            pages.server_limit,
         );
-        // Without hints, a list is kept per account and credential ("규칙": 언제나 계정마다).
-        registry().keep_list(
-            key,
-            &self.chosen,
-            &entry,
-            pages.public && pages.ttl.is_some(),
-        );
+        registry().keep_list(key, &self.chosen, &entry, pages.public);
         Ok((entry, pages.saw))
     }
 
@@ -614,10 +632,9 @@ impl McpToolset {
             server_tools: 0,
             bytes: 0,
             saw: false,
-            ttl: None,
+            server_limit: Duration::MAX,
             public: true,
         };
-        let mut every_page_gave_a_ttl = true;
         let mut cursor = None;
         for _ in 0..MAX_LIST_PAGES {
             let request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(
@@ -636,15 +653,14 @@ impl McpToolset {
                 }
                 Answer::TooLarge => return Err(Failure::NotSent(UNREADABLE_LIST.into())),
             };
-            match page.ttl_ms {
-                Some(ms) => {
-                    let ttl = Duration::from_millis(ms);
-                    pages.ttl = Some(pages.ttl.map_or(ttl, |shortest| shortest.min(ttl)));
-                }
-                None => every_page_gave_a_ttl = false,
-            }
-            pages.public &= page.cache_scope == Some(CacheScope::Public);
-            // Review F9: bounded in all, and only what can be offered is kept.
+            let (Some(ttl_ms), Some(cache_scope)) = (page.ttl_ms, page.cache_scope) else {
+                return Err(Failure::NotSent(
+                    "the tool server omitted required MCP cache hints from its tool list".into(),
+                ));
+            };
+            pages.server_limit = pages.server_limit.min(Duration::from_millis(ttl_ms));
+            pages.public &= cache_scope == CacheScope::Public;
+            // Bounded in all, and only what can be offered is kept.
             for tool in page.tools {
                 pages.server_tools += 1;
                 pages.bytes += json_size(&tool);
@@ -667,9 +683,6 @@ impl McpToolset {
             if let Some(next) = page.next_cursor {
                 cursor = Some(next);
             } else {
-                if !every_page_gave_a_ttl {
-                    pages.ttl = None;
-                }
                 return Ok(pages);
             }
         }
@@ -725,9 +738,8 @@ impl McpToolset {
     fn listing(&self, entry: &ListEntry, stale: bool) -> ToolsetListing {
         // The entry holds only what this toolset keeps: its `.tools([..])` the server lists,
         // or the first 64.
-        let chosen: Vec<&Tool> = entry.tools.iter().collect();
-        if self.tools.is_none() && entry.server_tools > MAX_TOOLS {
-            // Ruling 7: cut to the first 64 in the server's order and say so in the log;
+        if self.chosen.is_none() && entry.server_tools > MAX_TOOLS {
+            // Cut to the first 64 in the server's order and say so in the log;
             // `ToolsetListing` has no place to say it.
             tracing::warn!(
                 toolset = %self.name,
@@ -736,25 +748,23 @@ impl McpToolset {
                 "the server lists more tools than are offered without .tools([..]); the first are kept"
             );
         }
-        self.warn_of_names_not_offered(&chosen);
-        ToolsetListing::new(chosen.into_iter().map(|tool| self.toolset_tool(tool)))
+        self.warn_of_names_not_offered(&entry.tools);
+        ToolsetListing::new(entry.tools.iter().map(|tool| self.toolset_tool(tool)))
             .revision(entry.revision.clone())
             .stale(stale)
     }
 
     /// One warning per listing for the names in `.tools([..])` the server does not list and
     /// the names in `.idempotent([..])` that are not offered (review, usability).
-    fn warn_of_names_not_offered(&self, offered: &[&Tool]) {
+    fn warn_of_names_not_offered(&self, offered: &[Tool]) {
         let is_offered = |name: &str| offered.iter().any(|tool| tool.name == name);
-        let mut not_listed: Vec<&str> = self
-            .tools
+        let not_listed: Vec<&str> = self
+            .chosen
             .iter()
-            .flatten()
+            .flat_map(|names| names.iter())
             .map(String::as_str)
             .filter(|name| !is_offered(name))
             .collect();
-        not_listed.sort_unstable();
-        not_listed.dedup();
         let mut idempotent_not_offered: Vec<&str> = self
             .idempotent
             .iter()
@@ -803,7 +813,7 @@ impl McpToolset {
             (Ok(entry), _) => Ok(self.listing(&entry, false)),
             // "규칙", "서버가 답이 없어도 run은 시작한다": the last list this credential read,
             // only when the server gave no answer. A server that refused the credential did
-            // answer, and a credential the application could not give has no list (review F1).
+            // answer, and a credential the application could not give has no list.
             (Err(failure), Some(key)) if failure.server_did_not_answer() => {
                 match registry().last_list(&key, &self.chosen) {
                     Some(entry) => {
@@ -877,9 +887,9 @@ impl McpToolset {
                         .await?;
                     continue;
                 }
-                Ok((key, conn, Err(failure))) => {
+                Ok((_, conn, Err(failure))) => {
                     if conn.service.is_closed() {
-                        registry().forget_client(&key);
+                        conn.posts.close();
                     }
                     return Err(failure);
                 }
@@ -891,7 +901,7 @@ impl McpToolset {
                         ServerResult::CallToolResult(result) => {
                             Ok(render(&result, MAX_RESULT_BYTES))
                         }
-                        // Review Q3: the server says the work started, and this client cannot
+                        // The server says the work started, and this client cannot
                         // read its result: unknown, not failed.
                         ServerResult::CreateTaskResult(_) => Err(Failure::Unknown(
                             "the tool server started the work as a long-running task, whose result this client cannot read"
@@ -900,7 +910,7 @@ impl McpToolset {
                         other => Ok(not_a_result(&other)),
                     };
                 }
-                // Ruling 4: the call ran, and its result cannot be read.
+                // The call ran, and its result cannot be read.
                 Answer::TooLarge => {
                     return Ok(ToolsetOutput::new(
                         "The call ran, but its result was larger than 16 MiB and could not be read.",
@@ -921,7 +931,7 @@ impl McpToolset {
                 {
                     return self.gone_or_refused(&key, &conn, &call.tool, &error).await;
                 }
-                // Ruling 3: the server answered; the model reads the error.
+                // The server answered; the model reads the error.
                 Answer::Rpc(error) => return Ok(rpc_error_output(&error)),
             }
         }
@@ -974,7 +984,7 @@ fn stopped_before_sending() -> Failure {
     Failure::NotSent("the run was stopped before the call was sent".into())
 }
 
-/// `work`, unless the run is stopped first (review F8): then nothing was sent.
+/// `work`, unless the run is stopped first: then nothing was sent.
 async fn until_stopped<T>(
     cx: &ToolContext,
     work: impl Future<Output = std::result::Result<T, Failure>>,
@@ -994,11 +1004,11 @@ fn call_request(tool: &str, arguments: Option<Map<String, Value>>) -> ClientRequ
 }
 
 fn rpc_error_output(error: &ErrorData) -> ToolsetOutput {
-    ToolsetOutput::new(format!(
+    let content = format!(
         "The tool server answered with an error ({}): {}",
         error.code.0, error.message
-    ))
-    .is_error(true)
+    );
+    ToolsetOutput::new(cut(content, MAX_RESULT_BYTES)).is_error(true)
 }
 
 /// Answers the client does not support. It declares no capabilities, so a server should send
@@ -1033,7 +1043,7 @@ impl Toolset for McpToolset {
         Box::pin(self.list(start))
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> Gate {
+    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> GateDecision {
         match &self.gate {
             Some(gate) => gate(tool, cx),
             None => self.default_gate(tool),

@@ -7,13 +7,13 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread_core::{
     AgentKey, AgentSnapshot, Answer, Author, ClosedQuestions, ContextPolicy, EventBatch,
-    EventDraft, EventRange, Fence, Fenced, Message, MessageQuery, ModelCallPurpose, ModelCallStart,
-    ModelParams, NewQuestion, NewRun, NewToolCall, OutputSpeed, PostQuestion, PostedQuestion,
-    Prepared, QuestionBody, QuestionId, QuestionKind, QuestionQuery, QuestionRecord, RememberOffer,
-    RunFinish, RunFinished, RunPreparation, RunRecord, RunRef, RunStartWrite, RunStatus, RunsOn,
-    StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store, StoredEvent, StoredMessage,
-    StoredRunRequest, ThreadId, ThreadInput, ThreadMoment, ToolCallQuery, ToolCallRecord,
-    ToolCallStart, ToolCallStarted, ToolCallUpdate,
+    EventDraft, EventRange, ExecutionScope, Fence, Fenced, Message, MessageQuery, ModelCallPurpose,
+    ModelCallStart, ModelParams, NewQuestion, NewRun, NewToolCall, OutputSpeed, PostQuestion,
+    PostedQuestion, Prepared, QuestionBody, QuestionId, QuestionKind, QuestionQuery,
+    QuestionRecord, RememberOffer, RunFinish, RunFinished, RunPreparation, RunRecord, RunRef,
+    RunStartWrite, RunStatus, RunsOn, StartOutcome, StepInput, StepStart, StepWrite, StepWritten,
+    Store, StoredEvent, StoredMessage, StoredRunRequest, ThreadInput, ThreadMoment, ToolCallQuery,
+    ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
 };
 
 use super::Harness;
@@ -38,8 +38,8 @@ pub const KIM: &str = "user:kim";
 pub const LEE: &str = "user:lee";
 
 /// A thread id.
-pub fn thread(id: &str) -> ThreadId {
-    ThreadId::from(id)
+pub fn thread(id: &str) -> ExecutionScope {
+    ExecutionScope::from(id)
 }
 
 /// A run, by thread and run id.
@@ -50,7 +50,7 @@ pub fn run_ref(thread: &str, run: &str) -> RunRef {
 /// A request for a run with an application run id and no messages.
 pub fn new_run(thread: &str, run: &str, agent: &str, requester: Option<&str>) -> NewRun {
     NewRun {
-        thread_id: thread.into(),
+        scope: thread.into(),
         run_id: run.into(),
         run_id_given: true,
         agent: agent.into(),
@@ -645,9 +645,9 @@ pub async fn queued_runs(h: &Harness, thread: &str) -> Vec<RunRecord> {
 /// calls said that more was left. Fails the test after 1,000 calls instead of looping forever
 /// on a store that never says it is done.
 pub async fn purge_all(h: &Harness, thread: &str, max_rows: u32) -> u32 {
-    let thread_id = ThreadId::from(thread);
+    let scope = ExecutionScope::from(thread);
     for rounds in 0..1000 {
-        if !h.store.purge_thread(&thread_id, max_rows).await.unwrap() {
+        if !h.store.purge_thread(&scope, max_rows).await.unwrap() {
             return rounds;
         }
     }

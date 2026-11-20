@@ -1,0 +1,75 @@
+---
+title: ModelProvider
+sidebar_label: ModelProvider
+description: OpenAI 호환 서버를 등록하고 agent의 모델과 요청 옵션을 설정하는 방법
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# ModelProvider
+
+`ModelProvider`는 Runtime이 준비한 메시지와 도구 정의를 받아 모델 응답을 스트리밍하는 Rust 인터페이스다. `OpenAiCompatible`은 스트리밍을 지원하는 OpenAI Chat Completions 호환 서버에 연결한다.
+
+## 회의록 작성자에 모델 연결하기
+
+제공자 이름을 `office`로 등록하고 Agent의 모델을 `office:모델명`으로 지정한다. 전체 프로그램은 서버 주소를 `STONETREAD_MODEL_BASE_URL`, API 키를 `STONETREAD_MODEL_API_KEY`, 모델명을 `STONETREAD_MODEL_NAME`에서 읽는다. 주소에는 서버의 `/chat/completions` 앞부분까지 넣는다.
+
+로컬에서 먼저 실행하려면 저장소 루트의 터미널에서 `python3 examples/handbook/fixtures/chat-completions.py`를 실행해 둔다. 이 예제 서버는 정해진 답을 SSE로 전송한다. 두 번째 터미널에서 아래 세 값을 설정하고 선택한 언어의 전체 코드를 실행하면 `결정: 금요일 배포`가 출력된다.
+
+```bash
+export STONETREAD_MODEL_BASE_URL='http://127.0.0.1:18080/v1'
+export STONETREAD_MODEL_API_KEY='handbook-demo'
+export STONETREAD_MODEL_NAME='minutes-v1'
+```
+
+실제 모델을 사용하려면 세 값을 해당 서버의 주소·키·모델명으로 바꾼다. 이 경우 프로그램이 출력하는 문장은 서버의 답변에 따라 달라진다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let spec = ModelSpec::new()
+    .context_window(32_768)
+    .params(ModelParams::new().temperature(0.5).max_tokens(512));
+let provider = OpenAiCompatible::new("office", &base_url, &api_key)?.model(&model_name, spec);
+let writer = Agent::builder("writer")
+    .model(format!("office:{model_name}"))
+    .instructions("회의에서 결정한 사항만 정리한다.")
+    .params(ModelParams::new().temperature(0.25))
+    .build()?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/model-provider.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+spec = ModelSpec(
+    context_window=32_768,
+    params=ModelParams(temperature=0.5, max_tokens=512),
+)
+provider = OpenAiCompatible("office", base_url, api_key, models={model_name: spec})
+writer = Agent(
+    "writer",
+    model=f"office:{model_name}",
+    instructions="회의에서 결정한 사항만 정리한다.",
+    params=ModelParams(temperature=0.25),
+)
+```
+
+[전체 코드](../../examples/handbook/python/model-provider.py)
+
+</TabItem>
+</Tabs>
+
+실제 모델의 컨텍스트 창 크기에 맞게 `32_768`을 바꾼다. 예제 서버는 사용 후 첫 터미널에서 `Ctrl+C`로 종료할 수 있다. 같은 모델에 후속 질문을 보내는 방법은 [Runtime & Run](runtime.mdx)에 있다.
+
+## 모델 선택과 요청 옵션
+
+- **모델 이름.** `office:minutes-v1`은 `office`에 `minutes-v1`을 요청한다. 일반 모델 이름은 첫 번째 제공자에 보낸다. 모델 이름 전체가 등록된 제공자 이름과 같으면 그 제공자를 사용한다. `ScriptedProvider`에 `scripted`를 지정하는 방식이다.
+- **컨텍스트 창.** `ModelSpec.context_window`는 입력과 출력에 사용할 수 있는 토큰 수다. Runtime이 [자동 압축](context.mdx#긴-회의와-완료된-작업의-요약-설정하기) 여부를 계산할 때 사용한다.
+- **HTTP 요청 옵션.** `ModelParams`의 `temperature`, `top_p`, `max_tokens`를 지정하면 요청에 적용한다. agent에서 지정한 값이 모델 기본값보다 우선한다. 이 예시는 모델 서버에 `temperature: 0.25`와 `max_tokens: 512`를 보낸다.
+
+`qwen_cloud`는 `QWEN_API_KEY`와 선택 설정인 `QWEN_BASE_URL`을 읽어 이름이 `qwen`인 제공자를 만든다. 사양은 Rust에서 `qwen_cloud()?.model(모델명, spec)`, Python에서 `qwen_cloud(models={모델명: spec})`로 등록한다. AG-UI나 도구 흐름을 네트워크 없이 확인할 때는 `ScriptedProvider`에 정해 둔 모델 응답을 넣는다. [Testing](testing.mdx)

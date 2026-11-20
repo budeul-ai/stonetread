@@ -1,4 +1,4 @@
-"""The stubs match the native module, and the package type-checks strictly (brief 5.7)."""
+"""The stubs match the native module, and the package type-checks strictly."""
 
 from __future__ import annotations
 
@@ -23,3 +23,28 @@ def test_the_package_type_checks_strictly() -> None:
         cwd=CRATE, capture_output=True, text=True, timeout=300,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_callables_keep_their_signatures_and_invalid_hooks_are_rejected(tmp_path: Path) -> None:
+    program = tmp_path / "tool_types.py"
+    program.write_text(
+        "from typing import assert_type\n"
+        "from stonetread import Answer, Author, PendingQuestion, Runtime, tool\n"
+        "def may_answer(question: PendingQuestion, answer: Answer, by: Author) -> bool:\n"
+        "    return by.name is not None\n"
+        "Runtime(may_answer=may_answer)\n"
+        "from stonetread.tools import ask_user\n"
+        "@tool\n"
+        "def seats(count: int) -> str:\n"
+        "    '''Read the seat count.'''\n"
+        "    return str(count)\n"
+        "assert_type(seats.fn(2), str)\n"
+        "assert_type(ask_user().fn, None)\n"
+        "seats.fn('wrong')  # type: ignore[arg-type]\n"
+        "Runtime(observers={'feed': 42})  # type: ignore[dict-item]\n"
+    )
+    checked = subprocess.run(
+        [sys.executable, "-m", "mypy", "--strict", "--warn-unused-ignores", str(program)],
+        cwd=CRATE, capture_output=True, text=True, timeout=300,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr

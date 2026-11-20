@@ -1,4 +1,4 @@
-//! The stores (phase 9 brief 3.4): `MemoryStore()` and `MysqlStore(url)`.
+//! The stores: `MemoryStore()` and `MysqlStore(url)`.
 
 use std::sync::Arc;
 
@@ -18,11 +18,11 @@ pub(crate) struct PyMemoryStore {
 #[pymethods]
 impl PyMemoryStore {
     #[new]
-    fn new() -> Self {
-        let _tokio = crate::rt::handle().enter();
-        Self {
+    fn new() -> PyResult<Self> {
+        let _tokio = crate::rt::handle()?.enter();
+        Ok(Self {
             store: MemoryStore::new(),
-        }
+        })
     }
 
     #[allow(clippy::unused_self)] // a Python method
@@ -59,11 +59,12 @@ impl PyMysqlStore {
 #[pymethods]
 impl PyMysqlStore {
     #[new]
-    fn new(url: String) -> Self {
-        Self {
+    fn new(url: String) -> PyResult<Self> {
+        crate::rt::handle()?;
+        Ok(Self {
             url,
             connected: Arc::new(OnceCell::new()),
-        }
+        })
     }
 
     /// Applies the schema migrations not applied yet (connecting first if needed). Several
@@ -80,22 +81,9 @@ impl PyMysqlStore {
         )
     }
 
-    fn __repr__(&self) -> String {
-        format!("MysqlStore({:?})", redacted(&self.url))
-    }
-}
-
-/// The URL without its password, for a `repr` that may end up in a log.
-fn redacted(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return "...".to_owned();
-    };
-    match rest.split_once('@') {
-        Some((credentials, host)) => {
-            let user = credentials.split(':').next().unwrap_or_default();
-            format!("{scheme}://{user}:***@{host}")
-        }
-        None => url.to_owned(),
+    #[allow(clippy::unused_self)] // Python method.
+    fn __repr__(&self) -> &'static str {
+        "MysqlStore(...)"
     }
 }
 

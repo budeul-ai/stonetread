@@ -1,13 +1,13 @@
-//! The four checks before every start of a call that is not its first (brief 2.6 "The
-//! re-check"; runtime.md "실행 직전에 다시 본다"; permissions.md Q3; review L1, 7A.90): an approved
-//! call carried on, and every retry of a call whose result is unknown. In the order of 7A.32:
-//! still attached, the same input schema, the same account, no gate refuses now.
+//! Before resuming an approved call or retrying a call with an unknown result, confirm that
+//! its tool is still attached, its input schema and account still match, and no gate refuses.
 
-use stonetread_core::{AgentSnapshot, ErrorCode, RunsOn, ToolCallStatus, split_toolset_tool};
+use stonetread_core::{
+    AllowedBy, ErrorCode, GrantLookup, RunRecord, RunsOn, ToolCallStatus, split_toolset_tool,
+};
 
-use crate::assemble::CallKind;
+use crate::assemble::{CallKind, scope};
 use crate::gates::Decision;
-use crate::run_loop::{Exit, Live};
+use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
     TOOL_CHANGED, TOOL_GONE, TOOLSET_ACCOUNT_CHANGED, TOOLSET_TOOL_CHANGED_SINCE_APPROVAL,
     TOOLSET_UNAVAILABLE, gate_refused, toolset_error, unknown_not_again,
@@ -17,12 +17,14 @@ use crate::tools::{Exec, gate_call};
 /// What the re-check found.
 pub(crate) enum Recheck {
     Pass,
+    /// The grant no longer satisfies this call's current gate.
+    GrantGone,
     /// A gate asks now: a call a person approved, or a retry of a call a grant allowed, passes;
-    /// a retry of a call a gate opened is not run again (7A.90).
+    /// a retry of a call a gate opened is not run again.
     Asks,
     /// Refused as, for a call that never started: the status, the result the model reads, the
-    /// call's `error` (7A.39). For a call that already started, `why` and `code` say it instead
-    /// ([`Refusal::of_started`]; dogfooding D7, 7A.120).
+    /// call's `error`. For a call that already started, `why` and `code` say it instead
+    /// ([`Refusal::of_started`]).
     Refuse(Refusal),
 }
 
@@ -78,27 +80,45 @@ fn toolset_changed() -> Recheck {
     )
 }
 
-/// 7A.120's reasons, by the check that refused.
+/// Explains which check refused the call.
 const NOT_AS_IT_WAS: &str = "the tool server no longer offers this tool as it was";
 
 fn rule_refuses(reason: &str) -> String {
     format!("a rule refuses it now: {reason}")
 }
 
+fn scope_changed(live: &Live, exec: &Exec, asking: Option<&RunRecord>) -> bool {
+    let made_by = asking.and_then(|run| run.agent_snapshot.as_ref());
+    let set = exec.toolset.as_deref();
+    let original_scope = made_by.and_then(|snapshot| scope(&snapshot.skills, &exec.name, set));
+    let current_scope = scope(&live.snapshot.skills, &exec.name, set);
+    original_scope != current_scope
+        || current_scope.is_some_and(|name| {
+            asking.is_none_or(|run| {
+                run.run_id != live.owned.record.run_id
+                    && !live.snapshot.skills.iter().any(|skill| {
+                        skill.name == name && skill.inherited_from.as_ref() == Some(&run.run_id)
+                    })
+            })
+        })
+}
+
 /// The re-check of `exec` before a start that is not its first (an approved call carried on, a
-/// retry of a call whose result is unknown; review L1, 7A.90): `exec` carries the call's stored
+/// retry of a call whose result is unknown): `exec` carries the call's stored
 /// name, kind and account, and `made_by` is the snapshot of the run that made the call
-/// (question 7, 7A.93).
+/// (question 7).
 pub(crate) async fn recheck(
     live: &Live,
-    exec: &Exec,
-    made_by: Option<&AgentSnapshot>,
+    exec: &mut Exec,
+    asking: Option<&RunRecord>,
 ) -> Result<Recheck, Exit> {
+    let made_by = asking.and_then(|run| run.agent_snapshot.as_ref());
+    let changed_scope = scope_changed(live, exec, asking);
     if exec.runs_on == RunsOn::Toolset {
         let Some((toolset, tool)) = split_toolset_tool(&exec.name) else {
             return Ok(toolset_changed());
         };
-        // 1. Still attached (the lead's D7 ruling; 7A.33 for a toolset this run could not list).
+        // 1. Still attached.
         let Some(current) = live.table.toolset(toolset) else {
             return Ok(toolset_changed());
         };
@@ -116,6 +136,9 @@ pub(crate) async fn recheck(
         let Some(listed) = listing.tools.iter().find(|listed| listed.name() == tool) else {
             return Ok(toolset_changed());
         };
+        if changed_scope {
+            return Ok(toolset_changed());
+        }
         // 2. The same input schema as the asking run's.
         let asked = made_by
             .and_then(|snapshot| snapshot.toolsets.iter().find(|t| t.name == toolset))
@@ -124,7 +147,7 @@ pub(crate) async fn recheck(
         if asked != Some(listed.input_schema()) {
             return Ok(toolset_changed());
         }
-        // An account label the store cannot hold cannot be judged (2.12, 7A.80).
+        // An account label the store cannot hold cannot be judged.
         if current
             .account()
             .is_some_and(|label| stonetread_core::limits::check_account(label).is_err())
@@ -145,8 +168,21 @@ pub(crate) async fn recheck(
                 Some(ErrorCode::ToolsetAccountChanged),
             ));
         }
+        if !matches!(exec.kind, CallKind::Toolset { .. }) {
+            return Ok(toolset_changed());
+        }
     } else {
-        let CallKind::Server(tool) = &exec.kind else {
+        let current = match &exec.kind {
+            CallKind::Server(tool) => Some(tool.input_schema()),
+            CallKind::ReadSkill | CallKind::ReadSkillFile | CallKind::AskUser { .. } => live
+                .snapshot
+                .tools
+                .iter()
+                .find(|spec| spec.name == exec.name)
+                .map(|spec| &spec.parameters),
+            _ => None,
+        };
+        let Some(current) = current else {
             return Ok(refuse(
                 ToolCallStatus::Denied,
                 TOOL_GONE.to_owned(),
@@ -157,7 +193,7 @@ pub(crate) async fn recheck(
         let asked = made_by
             .and_then(|snapshot| snapshot.tools.iter().find(|spec| spec.name == exec.name))
             .map(|spec| &spec.parameters);
-        if asked != Some(tool.input_schema()) {
+        if changed_scope || asked != Some(current) {
             return Ok(refuse(
                 ToolCallStatus::Denied,
                 TOOL_CHANGED.to_owned(),
@@ -166,19 +202,77 @@ pub(crate) async fn recheck(
             ));
         }
     }
+    recheck_gate(live, exec).await
+}
+
+/// Re-evaluates both policies and their grant or the person's saved authorization.
+async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck, Exit> {
     // 4. No gate refuses now; a gate that asks raises no second question.
-    // The gates cannot hold a stop here either (review F2, 7A.115).
-    Ok(
-        match gate_call(live, exec, exec.approved_by.clone()).await? {
-            Decision::Deny(reason) => Recheck::Refuse(Refusal {
+    // The gates cannot hold a stop here either.
+    let decision = gate_call(live, exec, exec.approved_by.clone()).await?;
+    let outcome = match &decision {
+        Decision::Open => Recheck::Pass,
+        Decision::Ask { .. } => Recheck::Asks,
+        Decision::Deny(reason) => {
+            return Ok(Recheck::Refuse(Refusal {
                 status: ToolCallStatus::Denied,
-                content: gate_refused(&reason),
-                why: rule_refuses(&reason),
-                error: reason,
+                content: gate_refused(reason),
+                why: rule_refuses(reason),
+                error: reason.clone(),
                 code: None,
-            }),
-            Decision::Open => Recheck::Pass,
-            Decision::Ask { .. } => Recheck::Asks,
-        },
-    )
+            }));
+        }
+    };
+    if exec.allowed_by == AllowedBy::Grant
+        && let Decision::Ask { input, ask, joint } = &decision
+    {
+        // After takeover there is no in-memory proof for a grant. It can still authorize
+        // another attempt when the current offer resolves to the very same stored grant.
+        let Some(offer) = ask.offer().filter(|_| !input) else {
+            return Ok(Recheck::GrantGone);
+        };
+        let lookup = GrantLookup {
+            agent: live.key().clone(),
+            key: offer.key.clone(),
+            account: exec.account.clone(),
+            requested_by: exec.requested_by.clone(),
+            scope: live.owned.record.scope.clone(),
+        };
+        let grant = read(|| live.store().find_grant(&lookup)).await?;
+        if grant
+            .filter(|grant| crate::gates::grant_covers(*joint, offer, grant))
+            .map(|grant| grant.id)
+            != exec.grant_id
+        {
+            return Ok(Recheck::GrantGone);
+        }
+    }
+    Ok(if authorization_matches(exec, &decision) {
+        exec.authorization = exec.authorization_for(&decision);
+        outcome
+    } else {
+        let reason = "the tool's checked arguments or approval terms changed";
+        refuse(ToolCallStatus::Denied, gate_refused(reason), reason, None)
+    })
+}
+
+fn authorization_matches(exec: &Exec, decision: &Decision) -> bool {
+    if let Decision::Ask {
+        input: true, ask, ..
+    } = decision
+    {
+        let Some(value) = &exec.input else {
+            return false;
+        };
+        if let Some(schema) = &ask.response_schema
+            && stonetread_core::limits::check_schema_value(schema, value).is_err()
+        {
+            return false;
+        }
+    }
+    let checked = exec.authorization_for(decision);
+    let has_binding = exec.preparation.fingerprint().is_some();
+    let binding_is_required =
+        exec.authorization.is_some() || exec.allowed_by == AllowedBy::Approval;
+    (!binding_is_required || exec.authorization == checked) && (!has_binding || checked.is_some())
 }

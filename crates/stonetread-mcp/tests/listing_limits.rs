@@ -1,4 +1,4 @@
-//! What one listing may cost and what is kept of it (review F9), and the warnings about names
+//! What one listing may cost and what is kept of it, and the warnings about names
 //! the application chose (review, usability).
 
 // Helpers outside `#[test]` functions unwrap as the tests do: a failure is a broken test.
@@ -36,7 +36,7 @@ fn paged(
             let tools: Vec<Value> = (start..end)
                 .map(|i| tool(&format!("t-{i}"), &text))
                 .collect();
-            let mut result = json!({"tools": tools});
+            let mut result = json!({"tools": tools, "ttlMs": 0, "cacheScope": "private"});
             if end < count {
                 result["nextCursor"] = json!(end.to_string());
             }
@@ -167,7 +167,10 @@ async fn a_tool_that_moved_past_the_first_64_is_not_gone() {
                     order.reverse();
                 }
                 let tools: Vec<Value> = order.iter().map(|i| tool(&format!("t-{i}"), "")).collect();
-                Raw::result(&r.id, &json!({"tools": tools}))
+                Raw::result(
+                    &r.id,
+                    &json!({"tools": tools, "ttlMs": 0, "cacheScope": "private"}),
+                )
             }
             "tools/call" => {
                 reversed.store(true, Ordering::SeqCst);

@@ -1,4 +1,4 @@
-//! Group I (brief 3.10): the translator, one test per row of `run_event`'s and `news`'s tables,
+//! Group I: the translator, one test per row of `run_event`'s and `news`'s tables,
 //! each asserting the exact JSON; and `read_back` (f4, group F, needs no engine).
 #![allow(
     clippy::unwrap_used,
@@ -10,14 +10,14 @@ mod support;
 
 use std::time::Duration;
 
-use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use stonetread_agui::Translator;
 use stonetread_core::{
-    AllowedBy, Author, EventDraft, EventTranslator, JsonObject, Message, PendingQuestion,
-    QuestionKind, QuestionStatus, ReadBackBase, RememberOffer, RunEvent, RunScope, StoredEvent,
-    StoredMessage, ThreadId, ThreadMoment, ThreadNews, WireOutcome,
+    AllowedBy, Author, EventDraft, EventTranslator, ExecutionScope, JsonObject, Message,
+    PendingQuestion, QuestionKind, QuestionStatus, ReadBackBase, RememberOffer, RunEvent, RunScope,
+    StoredEvent, StoredMessage, ThreadMoment, ThreadNews, WireOutcome,
 };
+use time::UtcDateTime;
 
 fn object(value: Value) -> JsonObject {
     value.as_object().unwrap().clone()
@@ -26,11 +26,11 @@ fn object(value: Value) -> JsonObject {
 /// The JSON of what `run_event` gives for one event of run `r-1` in thread `t-1`, agent
 /// `assistant` named "Assistant".
 fn run(event: RunEvent) -> Vec<Value> {
-    let thread = ThreadId::from("t-1");
+    let thread = ExecutionScope::from("t-1");
     let run = "r-1".into();
     let author = Author::new("assistant").name("Assistant");
     let scope = RunScope {
-        thread_id: &thread,
+        scope: &thread,
         run_id: &run,
         author: &author,
     };
@@ -72,7 +72,7 @@ fn approval() -> PendingQuestion {
                 .any_requester()
                 .expires_in(Duration::from_hours(1)),
         ),
-        expires_at: Some(Utc.with_ymd_and_hms(2026, 11, 16, 10, 0, 0).unwrap()),
+        expires_at: Some(time::macros::utc_datetime!(2026-11-16 10:00)),
     }
 }
 
@@ -636,7 +636,7 @@ fn stored(seq: u64, message: Message) -> StoredMessage {
     StoredMessage {
         seq,
         run_id: None,
-        created_at: Utc::now(),
+        created_at: UtcDateTime::now(),
         message,
     }
 }
@@ -663,7 +663,7 @@ fn moment(
     news: Vec<ThreadNews>,
 ) -> ThreadMoment {
     ThreadMoment {
-        thread_id: "t-1".into(),
+        scope: "t-1".into(),
         running_run: running.map(Into::into),
         open_interrupts: open,
         news,
@@ -955,11 +955,11 @@ fn i_every_draft_decodes_to_the_event_that_made_it() {
             message: "no".into(),
         },
     ];
-    let thread = ThreadId::from("t-1");
+    let thread = ExecutionScope::from("t-1");
     let run_id = "r-1".into();
     let author = Author::new("assistant").name("Assistant");
     let scope = RunScope {
-        thread_id: &thread,
+        scope: &thread,
         run_id: &run_id,
         author: &author,
     };
@@ -984,18 +984,18 @@ fn stored_event(seq: u64, payload: Value) -> StoredEvent {
         run_id: Some("r-1".into()),
         event_type: payload["type"].as_str().unwrap_or("NOPE").to_owned(),
         payload,
-        created_at: Utc::now(),
+        created_at: UtcDateTime::now(),
     }
 }
 
 #[test]
 fn f4_read_back_gives_the_takeover_what_went_out() {
     let translator = Translator::new();
-    let thread = ThreadId::from("t-1");
+    let thread = ExecutionScope::from("t-1");
     let run_id = "r-1".into();
     let author = Author::new("assistant").name("Assistant");
     let scope = RunScope {
-        thread_id: &thread,
+        scope: &thread,
         run_id: &run_id,
         author: &author,
     };
@@ -1086,7 +1086,7 @@ fn f4_read_back_gives_the_takeover_what_went_out() {
         .map(|draft| draft.payload)
         .collect();
     let at = ThreadMoment {
-        thread_id: thread.clone(),
+        scope: thread.clone(),
         running_run: Some(run_id.clone()),
         open_interrupts: Vec::new(),
         news: vec![ThreadNews::Messages {
@@ -1382,11 +1382,11 @@ fn one_of_every_news() -> Vec<ThreadMoment> {
 #[test]
 fn i_every_event_type_the_translator_writes_fits_the_store() {
     let translator = Translator::new();
-    let thread = ThreadId::from("t-1");
+    let thread = ExecutionScope::from("t-1");
     let run = "r-1".into();
     let author = Author::new("assistant").name("Assistant");
     let scope = RunScope {
-        thread_id: &thread,
+        scope: &thread,
         run_id: &run,
         author: &author,
     };
@@ -1403,7 +1403,7 @@ fn i_every_event_type_the_translator_writes_fits_the_store() {
         .iter()
         .map(|draft| draft.event_type.as_str())
         .collect();
-    // The translator's tables (brief 2.3), each type once; catch-up events are never drafts.
+    // The translator's tables, each type once; catch-up events are never drafts.
     let listed: std::collections::BTreeSet<&str> = [
         "RUN_STARTED",
         "RUN_FINISHED",

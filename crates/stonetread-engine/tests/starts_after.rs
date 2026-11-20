@@ -1,7 +1,6 @@
 //! Group 4.3: `starts_after` (storage.md "다른 run 뒤에 시작하는 run").
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -10,11 +9,11 @@
 
 mod support;
 
-use stonetread_core::{ErrorCode, RunStatus, ThreadId, ToolCallId};
+use stonetread_core::{ErrorCode, ExecutionScope, RunStatus, ToolCallId};
 use stonetread_engine::RunHandle;
 use support::*;
 
-async fn held(h: &Harness, t: &ThreadId, agent: &str) -> (RunHandle, Hold) {
+async fn held(h: &Harness, t: &ExecutionScope, agent: &str) -> (RunHandle, Hold) {
     let hold = Hold::new();
     h.body.script(
         agent,
@@ -338,7 +337,7 @@ async fn two_runs_never_wait_for_each_other() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starts_after_naming_an_unknown_run_is_run_not_found() {
     let h = Harness::memory(1).await;
-    let t: ThreadId = thread("t");
+    let t: ExecutionScope = thread("t");
     let error = h
         .a()
         .engine

@@ -1,6 +1,6 @@
 //! In-process MCP servers for the tests, and small helpers.
 //!
-//! `server(Era)` is an rmcp Streamable HTTP server in one of three shapes, recording every HTTP
+//! `server()` is an MCP 2026-07-28 Streamable HTTP server recording every HTTP
 //! request it receives; `raw::raw_server` is a hand-written one for what an rmcp server does
 //! not do. Every server has its own address path, so the process-wide caches of the toolset
 //! never mix two tests.
@@ -23,12 +23,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use http::HeaderMap;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    DiscoverResult, ErrorCode, JsonObject, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+    Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Value, json};
@@ -48,19 +48,6 @@ pub fn next_path() -> String {
         std::process::id(),
         PATHS.fetch_add(1, Ordering::SeqCst)
     )
-}
-
-/// Which revisions the rmcp test server speaks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Era {
-    /// 2026-07-28 only: `server/discover`, no `initialize`, no session.
-    Modern,
-    /// A server older than 2026-07-28: it does not know `server/discover`, wants `initialize`
-    /// and hands out a session.
-    Legacy,
-    /// A current SDK limited to 2025-11-25: it answers discovery with "unsupported protocol
-    /// version" and its list, then wants `initialize` and a session.
-    LegacyTyped,
 }
 
 /// One HTTP request as the server saw it.
@@ -105,9 +92,6 @@ pub struct ServerState {
     pub forbidden_tokens: Mutex<HashSet<String>>,
     /// Answer 401 without the `WWW-Authenticate` challenge, as some proxies do.
     pub plain_401: Mutex<bool>,
-    /// Forget the session of the next request that carries one (a 2025 "session gone").
-    pub forget_next_session: Mutex<bool>,
-    gone_sessions: Mutex<HashSet<String>>,
 }
 
 impl ServerState {
@@ -145,7 +129,6 @@ impl ServerState {
 
 #[derive(Clone)]
 struct TestServer {
-    era: Era,
     state: Arc<ServerState>,
 }
 
@@ -180,29 +163,7 @@ impl ServerHandler for TestServer {
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        match self.era {
-            Era::Modern => Cow::Borrowed(&[ProtocolVersion::V_2026_07_28]),
-            Era::Legacy => Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS),
-            Era::LegacyTyped => Cow::Borrowed(&[ProtocolVersion::V_2025_11_25]),
-        }
-    }
-
-    fn discover(
-        &self,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<DiscoverResult, ErrorData>> + Send + '_ {
-        std::future::ready(match self.era {
-            // What a server older than 2026-07-28 answers.
-            Era::Legacy => Err(ErrorData::new(
-                ErrorCode::METHOD_NOT_FOUND,
-                "Method not found",
-                None,
-            )),
-            Era::Modern | Era::LegacyTyped => Ok(DiscoverResult::new(
-                self.supported_protocol_versions().into_owned(),
-                self.get_info().capabilities,
-            )),
-        })
+        Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
     }
 
     fn list_tools(
@@ -346,22 +307,6 @@ async fn gatekeeper(
         }
         return response;
     }
-    if let Some(session) = request
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-    {
-        let mut forget = state.forget_next_session.lock().unwrap();
-        if *forget && request.method() == http::Method::POST {
-            *forget = false;
-            state.gone_sessions.lock().unwrap().insert(session.clone());
-        }
-        drop(forget);
-        if state.gone_sessions.lock().unwrap().contains(&session) {
-            return (http::StatusCode::NOT_FOUND, "session not found").into_response();
-        }
-    }
     next.run(request).await
 }
 
@@ -389,30 +334,29 @@ impl Drop for Server {
 /// The tools a test server offers unless a test changes them.
 pub const TOOLS: [&str; 5] = ["echo", "fail", "sleep", "big", "whoami"];
 
-/// An rmcp server of `era` that answers every request as JSON.
-pub async fn server(era: Era) -> Server {
-    server_answering(era, true).await
+/// An rmcp server that answers every request as JSON.
+pub async fn server() -> Server {
+    server_answering(true).await
 }
 
 /// The same server answering as SSE, the default of rmcp's server and of the TypeScript SDK.
-pub async fn sse_server(era: Era) -> Server {
-    server_answering(era, false).await
+pub async fn sse_server() -> Server {
+    server_answering(false).await
 }
 
-async fn server_answering(era: Era, json: bool) -> Server {
+async fn server_answering(json: bool) -> Server {
     let state = Arc::new(ServerState::default());
     *state.tools.lock().unwrap() = TOOLS.iter().map(|t| (*t).to_owned()).collect();
     let ct = CancellationToken::new();
     let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(era != Era::Modern)
+        .with_legacy_session_mode(false)
         .with_json_response(json)
         .with_sse_keep_alive(None)
         .with_cancellation_token(ct.child_token());
     let handler = TestServer {
-        era,
         state: state.clone(),
     };
-    let service: StreamableHttpService<TestServer, LocalSessionManager> =
+    let service: StreamableHttpService<TestServer, NeverSessionManager> =
         StreamableHttpService::new(move || Ok(handler.clone()), Arc::default(), config);
     let path = format!("/mcp/{}", next_path());
     let router = axum::Router::new()

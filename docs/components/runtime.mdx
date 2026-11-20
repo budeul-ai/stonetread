@@ -1,0 +1,109 @@
+---
+title: "Runtime & Run"
+sidebar_label: "Runtime & Run"
+description: 대화를 이어가는 run과 독립 작업을 시작하고 같은 Store에서 결과를 다시 읽는 방법
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# Runtime & Run
+
+`Runtime`은 Store, ModelProvider, Agent를 연결하고 백그라운드에서 작업을 실행한다. 대화를 이어가려면 같은 **thread ID**를 사용한다. 한 요청의 진행 상태와 결과를 다시 찾으려면 **RunRef**를 보관한다.
+
+| 작업 | 실행 범위 | 다시 찾는 데 필요한 값 |
+| --- | --- | --- |
+| 같은 회의에서 후속 질문에 답하기 | 대화의 메시지와 실행 순서를 공유하는 thread | thread ID와 run ID |
+| 회의록 원문으로 독립 초안 만들기 | 제출한 원문과 그 작업의 후속 실행만 공유하는 독립 범위 | 최초 run ID. 승인 뒤에 이어진 run은 현재 run ID도 필요 |
+
+## 같은 대화에 메시지를 보내고 답 읽기
+
+회의를 시작할 때 `meeting-42`에 배포일을 알려 준 뒤, 같은 thread에서 배포일을 다시 묻는다. 전체 코드는 두 번째 모델 요청에 첫 메시지가 포함되는지 확인한다. 두 답은 `금요일 배포로 기록했습니다.`와 `배포일은 금요일입니다.`다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let thread = ThreadId::parse("meeting-42")?;
+for text in ["배포는 금요일이야.", "배포일이 언제였지?"] {
+    let message = Message::user(text).author("user:editor");
+    let run = runtime
+        .run(RunRequest::new(&thread, "writer").message(message))
+        .await?;
+    let result = run.wait().await?;
+    assert_eq!(result.outcome, Outcome::Succeeded);
+    println!("{}", result.text());
+}
+```
+
+[전체 코드](../../examples/handbook/src/bin/runtime-chat.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+for text in ["배포는 금요일이야.", "배포일이 언제였지?"]:
+    message = Message.user(text, author="user:editor")
+    run = await runtime.run("meeting-42", "writer", messages=[message])
+    result = await run.wait()
+    assert result.outcome == "succeeded", result.error
+    print(result.text)
+```
+
+[전체 코드](../../examples/handbook/python/runtime-chat.py)
+
+</TabItem>
+</Tabs>
+
+`run()`은 요청을 접수하면 `RunHandle`을 반환한다. handle을 놓거나 HTTP 연결을 끊어도 접수된 run은 계속된다. `wait()`가 돌려주는 `RunResult`의 `outcome`으로 성공·실패·중지·질문 대기를 구분한다. 성공 시 마지막 답은 Rust의 `result.text()`, Python의 `result.text`로 읽는다.
+
+한 thread에서는 한 번에 하나의 run이 실행된다. 같은 thread에 다른 Agent를 부르면 순서를 기다린다. 같은 요청자가 같은 Agent에 보낸 작업은 조건에 따라 앞선 run에 합쳐질 수 있다. 실행 중에 도착한 입력을 읽는 조건은 [여러 Agent가 있는 thread](../examples/multi-agent.md)에 있다.
+
+## 독립 작업에 키를 부여하고 다시 열기
+
+문서 버전 `minutes-42-v1`을 최초 run ID로 지정한다. 처음 받은 handle을 보관하지 않아도 이 키로 작업을 다시 열어 `minutes-42-v1 → 금요일에 배포합니다.`를 출력할 수 있다. 전체 코드는 동일한 요청을 한 번 더 제출하고 같은 run이 반환되는지도 확인한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let key = "minutes-42-v1";
+let request = RunRequest::threadless("writer")
+    .run_id(key)
+    .message(Message::user("회의 원문: 금요일에 배포한다."));
+runtime.run(request.clone()).await?;
+let reopened = runtime.run_handle(&RunRef::threadless(key)).await?;
+let result = reopened.wait().await?;
+assert_eq!(result.outcome, Outcome::Succeeded);
+println!("{key} → {}", result.text());
+```
+
+[전체 코드](../../examples/handbook/src/bin/runtime-standalone.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+key = "minutes-42-v1"
+source = [Message.user("회의 원문: 금요일에 배포한다.")]
+await runtime.run(agent="writer", threadless=True, run_id=key, messages=source)
+reopened = await runtime.run_handle(run_id=key)
+result = await reopened.wait()
+assert result.outcome == "succeeded", result.error
+print(f"{key} → {result.text}")
+```
+
+[전체 코드](../../examples/handbook/python/runtime-standalone.py)
+
+</TabItem>
+</Tabs>
+
+같은 키와 동일한 입력을 재접수하면 기존 run을 돌려준다. 같은 키에 원문이나 실행 옵션을 바꾸면 `INVALID_ARGUMENT`가 발생한다. 독립 작업에는 대화 이력, 대화 구독, Client Tool이 연결되지 않는다. 승인에 답하면 후속 run이 반환된다. 그 참조를 Rust의 `run.run_ref()`, Python의 `run.run_ref`로 얻어 보관한다. Store를 공유하는 워커는 최초 요청을 다시 보내지 않고 그 run에 접근할 수 있다. [Store](./store.mdx)
+
+## 워커 상태와 실행 한도
+
+Rust의 `runtime.is_ready()`와 Python의 `runtime.is_ready()`는 필수 실행 태스크와 이벤트 전달 루프가 새 작업을 처리할 수 있는지 알려 준다. `worker_status()`를 await하면 현재 맡은 run 수, 최근 큐 대기 시간, 인계 횟수, 가장 오래 진행 중인 쓰기의 시간, 쓰기 재시도·시간 초과 수, 미전달 observer 행 수, tail 읽기 재시도 수를 얻는다. readiness는 트래픽을 받을지 정할 때, 각 카운터는 원인을 진단할 때 사용한다.
+
+`store_write_timeout`은 개별 저장 요청의 마감이다. 짧은 DB 장애를 같은 쓰기로 재시도할 기간은 `store_retry_for`로 설정한다. `hook_timeout`, `tool_timeout`, `max_parallel_tools`로 앱 콜백과 도구 실행을 제한할 수 있다. 한 번의 승인·도구 왕복을 따라 전체 작업에 한도를 두려면 `operation_max_model_calls`, `operation_max_tokens`, `operation_timeout`을 설정한다. 토큰은 기록된 사용량을 기준으로 다음 모델 호출 시작 전에 검사하므로 마지막 응답은 한도를 넘을 수 있다. 사람이 승인하기까지 대기하는 시간은 활성 실행시간에서 제외한다. 한도 소진은 `BUDGET_EXCEEDED`로 전달된다.
+
+observer 이름을 바꿀 때는 구버전 워커의 전달을 마치고 Rust builder의 `retire_observer(name)` 또는 Python의 `retired_observers=[name]`으로 이전 이름을 명시적으로 퇴역시킨다. 배포 중 다른 워커가 계속 전달해야 할 이름은 등록 상태로 유지한다.

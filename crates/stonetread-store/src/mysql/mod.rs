@@ -1,19 +1,17 @@
 //! `MysqlStore`: the store on MySQL 9.7, on the schema in `migrations/0001_init.sql`.
 //!
-//! One method is one transaction. A method that writes for a thread takes the thread's row
-//! (`SELECT .. FOR UPDATE`) before any other lock, so the thread's writers take turns, and then
-//! the run rows it changes: thread row, then run rows, in every transaction, so no two wait for
-//! each other in a cycle. Methods that touch only run rows (`take_over`, `renew_leases`,
-//! `release_run`) take no thread row. A deadlock (1213) can still come from two inserters'
-//! gap locks, and a lock wait timeout (1205) from a slow holder: either makes the method run
-//! its transaction again, a bounded number of times, and is never reported as a lost run.
+//! Each conversation and each standalone operation has its own execution scope. A writer
+//! takes the scope row (`SELECT .. FOR UPDATE`) before the run rows it changes. Lease-only
+//! operations (`take_over`, `renew_leases`, `release_run`) lock only run rows. Two inserts
+//! can still deadlock on gap locks (1213), and a slow lock holder can cause a timeout (1205).
+//! The store retries those transactions a bounded number of times.
 //!
-//! Every time is the store's clock: `UTC_TIMESTAMP(6)` plus the [`ClockOffset`], read once
-//! per transaction after the thread row is held, or written into the statement as
-//! `UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND`; no column default is relied on.
+//! The transaction clock is `UTC_TIMESTAMP(6)` plus the [`ClockOffset`], read after the
+//! scope row is locked or evaluated in the SQL statement.
 
 mod grants;
 mod input;
+mod migrations;
 mod own;
 mod reads;
 mod request;
@@ -23,31 +21,25 @@ mod sweeps;
 mod tx;
 mod writes;
 
-use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
-use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
-use sqlx::{AssertSqlSafe, ConnectOptions, Executor, SqlSafeStr};
+use sqlx::{AssertSqlSafe, ConnectOptions, Executor};
 use stonetread_core::{
     AgentKey, Author, CancelOutcome, CancelTarget, ClockOffset, CompactionRecord, Error,
-    EventBatch, EventDraft, EventPlan, EventRange, ExpiredQuestion, Fence, Fenced, Grant, GrantId,
-    GrantLookup, GrantQuery, InputOutcome, LeaseState, MessageQuery, ModelCallFinish,
-    ModelCallRecord, ModelCallStart, NewCompaction, NewGrant, NewRun, ObserverRow, PostQuestion,
-    PostedQuestion, Prepared, PruneOutcome, QuestionId, QuestionQuery, QuestionRecord, Release,
-    Result, RunFinish, RunFinished, RunPreparation, RunQuery, RunRecord, RunRef, RunRequested,
-    RunStartWrite, RunSummary, RunSummaryQuery, StartOutcome, StepInput, StepStart, StepWrite,
-    StepWritten, Store, StoreFuture, StoredConversation, StoredEvent, StoredMessage,
-    ThreadActivity, ThreadHead, ThreadId, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord,
-    ToolCallStart, ToolCallStarted, ToolCallUpdate,
+    EventBatch, EventDraft, EventPlan, EventRange, ExecutionScope, ExpiredQuestion, Fence, Fenced,
+    Grant, GrantId, GrantLookup, GrantQuery, InputOutcome, LeaseState, MessageQuery,
+    ModelCallFinish, ModelCallRecord, ModelCallStart, NewCompaction, NewGrant, NewRun, ObserverRow,
+    PostQuestion, PostedQuestion, Prepared, PruneOutcome, QuestionId, QuestionQuery,
+    QuestionRecord, Release, ResponseRecorded, Result, RunFinish, RunFinished, RunId,
+    RunPreparation, RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite, RunSummary,
+    RunSummaryQuery, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store,
+    StoreFuture, StoredConversation, StoredEvent, StoredMessage, ThreadActivity, ThreadHead,
+    ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted,
+    ToolCallUpdate,
 };
-
-/// The schema, applied by [`MysqlStore::migrate`].
-const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
+use time::UtcDateTime;
 
 /// Where the applied migrations are recorded. The `st_` prefix keeps it beside the
 /// application's own tables (storage.md "앱의 테이블과 한 데이터베이스에 둘 수 있다").
@@ -68,9 +60,7 @@ const SESSION: &str = "SET SESSION transaction_isolation = 'READ-COMMITTED', \
 /// timeouts, whatever the tries left: then it is `STORE_FAILED`.
 const RETRY_FOR: Duration = Duration::from_secs(6);
 
-/// The version of the last migration this store embeds; a database whose `st_migrations`
-/// has less is told to `migrate`.
-const LATEST_MIGRATION: i64 = 1;
+const INITIAL_MIGRATION: i64 = 1;
 
 /// How many times a transaction is run when it meets a deadlock or a lock wait timeout.
 const TRIES: u32 = 5;
@@ -129,6 +119,12 @@ fn tell_retry(error: &sqlx::Error, tried: u32) {
 /// net for what reaches the server anyway.
 const NEVER_FITS: [u16; 8] = [1406, 1366, 1264, 3140, 3157, 1118, 1153, 3141];
 
+fn read_only(error: &sqlx::Error) -> bool {
+    number(error) == Some(1836)
+        || (number(error) == Some(1290)
+            && error.to_string().to_ascii_lowercase().contains("read-only"))
+}
+
 fn store_failed(error: sqlx::Error) -> Error {
     if number(&error).is_some_and(|number| NEVER_FITS.contains(&number)) {
         return Error::invalid_argument(format!("MySQL refused the value: {error}"))
@@ -148,8 +144,6 @@ const STATEMENT_CACHE: usize = 128;
 pub struct MysqlStore {
     pool: MySqlPool,
     clock: ClockOffset,
-    /// Thread row ids by key: a thread row is never removed, so an id never goes stale.
-    threads: Arc<Mutex<HashMap<ThreadId, u64>>>,
 }
 
 impl fmt::Debug for MysqlStore {
@@ -224,6 +218,14 @@ impl MysqlStore {
             .max_lifetime(Some(Duration::from_mins(30)))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
+                    let read_only: bool = sqlx::query_scalar("SELECT @@GLOBAL.read_only")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    if read_only {
+                        return Err(sqlx::Error::Protocol(
+                            "the configured MySQL primary is read-only".into(),
+                        ));
+                    }
                     conn.execute(SESSION).await?;
                     Ok(())
                 })
@@ -269,7 +271,6 @@ impl MysqlStore {
         Ok(Self {
             pool,
             clock: ClockOffset::new(),
-            threads: Arc::default(),
         })
     }
 
@@ -284,19 +285,7 @@ impl MysqlStore {
     /// Applies the embedded migrations that are not applied yet, with sqlx's migrator, which
     /// records them in `st_migrations`.
     pub async fn migrate(&self) -> Result<()> {
-        let migration = Migration::new(
-            LATEST_MIGRATION,
-            Cow::Borrowed("init"),
-            MigrationType::Simple,
-            AssertSqlSafe(MIGRATION_0001).into_sql_str(),
-            false,
-        );
-        let mut migrator = Migrator::with_migrations(vec![migration]);
-        migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
-        migrator
-            .run(&self.pool)
-            .await
-            .map_err(|error| Error::store(format!("migration: {error}")).with_source(error))
+        migrations::apply(&self.pool).await
     }
 
     /// The pool, for an application that shares it. The store leaves user variables and
@@ -306,66 +295,66 @@ impl MysqlStore {
         &self.pool
     }
 
-    fn remember_thread(&self, thread_id: &ThreadId, id: u64) {
-        self.threads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(thread_id.clone(), id);
+    /// Resolve the public key on the connection performing the operation. Numeric row IDs
+    /// can refer to a different scope after a restored database replaces a primary.
+    async fn scope_row_id(
+        conn: &mut sqlx::MySqlConnection,
+        scope: &ExecutionScope,
+    ) -> Res<Option<u64>> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM st_execution_scopes WHERE scope_key = ?")
+                .bind(scope.storage_key())
+                .fetch_optional(conn)
+                .await?,
+        )
     }
 
-    /// The thread's row id, from memory or read without a lock; `None` when it does not exist.
-    async fn thread_row_id(&self, thread_id: &ThreadId) -> Res<Option<u64>> {
-        let known = self
-            .threads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(thread_id)
-            .copied();
-        if known.is_some() {
-            return Ok(known);
-        }
-        let id: Option<u64> = sqlx::query_scalar("SELECT id FROM st_threads WHERE thread_key = ?")
-            .bind(thread_id.as_str())
-            .fetch_optional(&self.pool)
-            .await?;
-        if let Some(id) = id {
-            self.remember_thread(thread_id, id);
-        }
-        Ok(id)
-    }
-
-    /// Runs a method's transaction, again when it met a deadlock or a lock wait timeout.
-    /// A database error as the store's error. A missing table (1146) or column (1054) is
-    /// looked into, on this failure path only: when the schema is not applied, or older than
-    /// this store's migrations, the error says to call [`migrate`](Self::migrate).
+    /// A missing table in an uninitialized database tells the caller to run `migrate`.
     async fn failed(&self, error: sqlx::Error) -> Error {
-        if !matches!(number(&error), Some(1146 | 1054)) {
+        if read_only(&error) {
+            // A demoted server may still answer ping. Evict idle connections on this
+            // signal; the next operation resolves the configured primary endpoint again.
+            // A failed operation can have an uncertain commit and is not blindly replayed.
+            // The transaction drops its connection through sqlx's asynchronous return
+            // path. Waiting briefly for the first handle also works on a one-connection pool.
+            if let Ok(Ok(mut returned)) =
+                tokio::time::timeout(Duration::from_secs(1), self.pool.acquire()).await
+            {
+                returned.close_on_drop();
+            }
+            for _ in 0..self.pool.num_idle() {
+                let Some(mut connection) = self.pool.try_acquire() else {
+                    break;
+                };
+                connection.close_on_drop();
+            }
+        }
+        if number(&error) != Some(1146) {
             return store_failed(error);
         }
-        let applied: std::result::Result<Option<i64>, sqlx::Error> =
+        let initialized: std::result::Result<bool, sqlx::Error> =
             sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT MAX(version) FROM {MIGRATIONS_TABLE} WHERE success = 1"
+                "SELECT EXISTS (SELECT 1 FROM {MIGRATIONS_TABLE} WHERE version = ? AND success = 1)"
             )))
+            .bind(INITIAL_MIGRATION)
             .fetch_one(&self.pool)
             .await;
+        match initialized {
+            Ok(false) => {}
+            Err(ref migration_error) if number(migration_error) == Some(1146) => {}
+            _ => return store_failed(error),
+        }
         let what = error
             .as_database_error()
             .map_or_else(String::new, |found| found.message().to_owned());
-        let told = match applied {
-            Ok(Some(version)) if version >= LATEST_MIGRATION => return store_failed(error),
-            Ok(Some(version)) => format!(
-                "the StoneTread schema of this database is older than this store ({what}; \
-                 migration {version} of {LATEST_MIGRATION} applied): call `migrate()` on \
-                 the store before it is used"
-            ),
-            _ => format!(
-                "the StoneTread schema is not applied to this database ({what}): call \
-                 `migrate()` on the store once before the first use"
-            ),
-        };
-        Error::store(told).with_source(error)
+        Error::store(format!(
+            "the StoneTread schema is not applied to this database ({what}): call \
+             `migrate()` on the store once before the first use"
+        ))
+        .with_source(error)
     }
 
+    /// Retries a transaction when it met a deadlock or a lock wait timeout.
     async fn retry<'a, T>(&'a self, mut work: impl FnMut() -> Work<'a, T>) -> Result<T> {
         let began = std::time::Instant::now();
         let mut tried = 0;
@@ -385,16 +374,16 @@ impl MysqlStore {
 }
 
 impl Store for MysqlStore {
-    fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
+    fn now(&self) -> StoreFuture<'_, UtcDateTime> {
         Box::pin(async move {
             self.retry(|| {
                 Box::pin(async move {
-                    let now: DateTime<Utc> =
+                    let now: time::OffsetDateTime =
                         sqlx::query_scalar("SELECT UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND")
                             .bind(self.clock.micros())
                             .fetch_one(&self.pool)
                             .await?;
-                    Ok(now)
+                    Ok(now.into())
                 })
             })
             .await
@@ -422,6 +411,28 @@ impl Store for MysqlStore {
             crate::checks::input(&input)?;
             self.retry(|| Box::pin(input::record_input(self, input.clone(), plan)))
                 .await
+        })
+    }
+
+    fn record_response<'a>(
+        &'a self,
+        input: ThreadInput,
+        agent: AgentKey,
+        candidate_run_id: RunId,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, ResponseRecorded> {
+        Box::pin(async move {
+            crate::checks::input(&input)?;
+            let request = crate::rules::response_candidate(&input, agent, candidate_run_id)?;
+            self.retry(|| {
+                Box::pin(input::record_response(
+                    self,
+                    input.clone(),
+                    request.clone(),
+                    plan,
+                ))
+            })
+            .await
         })
     }
 
@@ -455,19 +466,19 @@ impl Store for MysqlStore {
 
     fn expire_question<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         question_id: &'a QuestionId,
         client_tool_timeout: Duration,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, Option<ExpiredQuestion>> {
         Box::pin(async move {
-            thread_id.validate()?;
+            scope.validate()?;
             question_id.validate()?;
             crate::checks::duration("the client tool timeout", client_tool_timeout)?;
             self.retry(|| {
                 Box::pin(stop::expire_question(
                     self,
-                    thread_id,
+                    scope,
                     question_id,
                     client_tool_timeout,
                     plan,
@@ -712,14 +723,18 @@ impl Store for MysqlStore {
         })
     }
 
-    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ThreadId, QuestionId)>> {
+    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ExecutionScope, QuestionId)>> {
         Box::pin(async move {
             self.retry(|| Box::pin(sweeps::expired_questions(self, limit)))
                 .await
         })
     }
 
-    fn threads_to_prune(&self, older_than: Duration, limit: u32) -> StoreFuture<'_, Vec<ThreadId>> {
+    fn threads_to_prune(
+        &self,
+        older_than: Duration,
+        limit: u32,
+    ) -> StoreFuture<'_, Vec<ExecutionScope>> {
         Box::pin(async move {
             crate::checks::duration("the age of an event to prune", older_than)?;
             self.retry(|| Box::pin(sweeps::threads_to_prune(self, older_than, limit)))
@@ -729,21 +744,38 @@ impl Store for MysqlStore {
 
     fn prune_events<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         older_than: Duration,
         max_rows: u32,
     ) -> StoreFuture<'a, PruneOutcome> {
         Box::pin(async move {
-            thread_id.validate()?;
+            scope.validate()?;
             crate::checks::duration("the age of an event to prune", older_than)?;
-            self.retry(|| Box::pin(sweeps::prune_events(self, thread_id, older_than, max_rows)))
+            self.retry(|| Box::pin(sweeps::prune_events(self, scope, older_than, max_rows)))
                 .await
         })
     }
 
     fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
         Box::pin(async move {
-            self.retry(|| Box::pin(sweeps::due_observers(self, limit)))
+            self.retry(|| Box::pin(sweeps::due_observers(self, None, limit)))
+                .await
+        })
+    }
+
+    fn due_observers_for<'a>(
+        &'a self,
+        names: &'a [String],
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<ObserverRow>> {
+        Box::pin(async move {
+            for name in names {
+                crate::checks::observer(name)?;
+            }
+            if names.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            self.retry(|| Box::pin(sweeps::due_observers(self, Some(names), limit)))
                 .await
         })
     }
@@ -807,7 +839,10 @@ impl Store for MysqlStore {
     }
 
     fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
-        Box::pin(async move { self.retry(|| Box::pin(grants::grants(self, query))).await })
+        Box::pin(async move {
+            query.validate()?;
+            self.retry(|| Box::pin(grants::grants(self, query))).await
+        })
     }
 
     fn put_grant(&self, grant: NewGrant) -> StoreFuture<'_, Grant> {
@@ -825,23 +860,49 @@ impl Store for MysqlStore {
         })
     }
 
-    fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>> {
+    fn thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, Option<ThreadRecord>> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.retry(|| Box::pin(reads::thread(self, thread_id)))
+            scope.validate()?;
+            self.retry(|| Box::pin(reads::thread(self, scope))).await
+        })
+    }
+
+    fn scope_state<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+    ) -> StoreFuture<'a, Option<serde_json::Value>> {
+        Box::pin(async move {
+            scope.validate()?;
+            self.retry(|| {
+                Box::pin(async {
+                    let state: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+                        "SELECT state FROM st_execution_scopes WHERE scope_key = ?",
+                    )
+                    .bind(scope.storage_key())
+                    .fetch_optional(&self.pool)
+                    .await?;
+                    Ok(state.flatten())
+                })
+            })
+            .await
+        })
+    }
+
+    fn conversation<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+    ) -> StoreFuture<'a, StoredConversation> {
+        Box::pin(async move {
+            scope.validate()?;
+            self.retry(|| Box::pin(reads::conversation(self, scope)))
                 .await
         })
     }
 
-    fn conversation<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, StoredConversation> {
-        Box::pin(async move {
-            thread_id.validate()?;
-            self.retry(|| Box::pin(reads::conversation(self, thread_id)))
-                .await
-        })
-    }
-
-    fn thread_heads<'a>(&'a self, thread_ids: &'a [ThreadId]) -> StoreFuture<'a, Vec<ThreadHead>> {
+    fn thread_heads<'a>(
+        &'a self,
+        thread_ids: &'a [ExecutionScope],
+    ) -> StoreFuture<'a, Vec<ThreadHead>> {
         Box::pin(async move {
             crate::checks::threads(thread_ids)?;
             self.retry(|| Box::pin(reads::thread_heads(self, thread_ids)))
@@ -849,38 +910,91 @@ impl Store for MysqlStore {
         })
     }
 
-    fn thread_activity<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ThreadActivity> {
+    fn thread_activity<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ThreadActivity> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.retry(|| Box::pin(sweeps::thread_activity(self, thread_id)))
+            scope.validate()?;
+            self.retry(|| Box::pin(sweeps::thread_activity(self, scope)))
                 .await
         })
     }
 
-    fn archive_thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ()> {
+    fn archive_thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.retry(|| Box::pin(stop::archive_thread(self, thread_id)))
+            scope.validate()?;
+            self.retry(|| Box::pin(stop::archive_thread(self, scope)))
                 .await
         })
     }
 
     fn delete_thread<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.retry(|| Box::pin(stop::delete_thread(self, thread_id, plan)))
+            scope.validate()?;
+            self.retry(|| Box::pin(stop::delete_thread(self, scope, plan)))
                 .await
         })
     }
 
-    fn purge_thread<'a>(&'a self, thread_id: &'a ThreadId, max_rows: u32) -> StoreFuture<'a, bool> {
+    fn prune_history(
+        &self,
+        inactive_grants_before: Option<time::UtcDateTime>,
+        completed_model_calls_before: Option<time::UtcDateTime>,
+        max_rows: u32,
+    ) -> StoreFuture<'_, u32> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.retry(|| Box::pin(stop::purge_thread(self, thread_id, max_rows)))
+            if max_rows == 0 {
+                return Err(stonetread_core::Error::invalid_argument(
+                    "history cleanup batch size must be positive",
+                ));
+            }
+            self.retry(|| {
+                Box::pin(stop::prune_history(
+                    self,
+                    inactive_grants_before,
+                    completed_model_calls_before,
+                    max_rows,
+                ))
+            })
+            .await
+        })
+    }
+
+    fn purge_standalone<'a>(
+        &'a self,
+        root: &'a RunId,
+        finished_before: UtcDateTime,
+        max_rows: u32,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            root.validate()?;
+            if max_rows == 0 {
+                return Err(Error::invalid_argument(
+                    "standalone purge batch size must be positive",
+                ));
+            }
+            self.retry(|| {
+                Box::pin(stop::purge_standalone(
+                    self,
+                    root,
+                    finished_before,
+                    max_rows,
+                ))
+            })
+            .await
+        })
+    }
+
+    fn purge_thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        max_rows: u32,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            scope.validate()?;
+            self.retry(|| Box::pin(stop::purge_thread(self, scope, max_rows)))
                 .await
         })
     }
@@ -894,14 +1008,20 @@ impl Store for MysqlStore {
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
         Box::pin(async move {
-            query.thread_id.validate()?;
+            query.scope.validate()?;
+            if let Some(id) = &query.agent {
+                id.validate()?;
+            }
             self.retry(|| Box::pin(reads::runs(self, query))).await
         })
     }
 
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
         Box::pin(async move {
-            query.thread_id.validate()?;
+            query.scope.validate()?;
+            if let Some(id) = &query.run {
+                id.validate()?;
+            }
             self.retry(|| Box::pin(reads::messages(self, query))).await
         })
     }
@@ -923,13 +1043,13 @@ impl Store for MysqlStore {
 
     fn latest_compaction<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         agent: &'a AgentKey,
     ) -> StoreFuture<'a, Option<CompactionRecord>> {
         Box::pin(async move {
-            thread_id.validate()?;
+            scope.validate()?;
             agent.validate()?;
-            self.retry(|| Box::pin(reads::latest_compaction(self, thread_id, agent)))
+            self.retry(|| Box::pin(reads::latest_compaction(self, scope, agent)))
                 .await
         })
     }
@@ -943,20 +1063,36 @@ impl Store for MysqlStore {
 
     fn events<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         after_seq: u64,
         through_seq: Option<u64>,
         limit: u32,
     ) -> StoreFuture<'a, Vec<StoredEvent>> {
         Box::pin(async move {
-            thread_id.validate()?;
+            scope.validate()?;
+            self.retry(|| Box::pin(reads::events(self, scope, after_seq, through_seq, limit)))
+                .await
+        })
+    }
+
+    fn event_page<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        after_seq: u64,
+        through_seq: Option<u64>,
+        limit: u32,
+        byte_limit: usize,
+    ) -> StoreFuture<'a, Vec<StoredEvent>> {
+        Box::pin(async move {
+            scope.validate()?;
             self.retry(|| {
-                Box::pin(reads::events(
+                Box::pin(reads::event_page(
                     self,
-                    thread_id,
+                    scope,
                     after_seq,
                     through_seq,
                     limit,
+                    byte_limit,
                 ))
             })
             .await
@@ -965,7 +1101,7 @@ impl Store for MysqlStore {
 
     fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>> {
         Box::pin(async move {
-            crate::checks::summaries(query)?;
+            query.validate()?;
             self.retry(|| Box::pin(reads::run_summaries(self, query)))
                 .await
         })

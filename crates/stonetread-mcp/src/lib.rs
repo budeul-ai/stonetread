@@ -1,15 +1,14 @@
 //! `McpToolset`: the tools of an MCP server, reached over Streamable HTTP, as a StoneTread
 //! toolset (api.md "toolset"; skills-and-toolsets.md "toolset", "규칙", "MCP에서 쓰는 것").
 //!
-//! It speaks MCP 2026-07-28 first and falls back to the 2025 revisions for a server that does
-//! not. The framework reads the tool list, fixes it for the run, passes every call through the
-//! gates, sends it and handles the failures; this crate is the sending and the failures. The
-//! application gives the credentials for every listing and every call; nothing is stored.
+//! Uses MCP 2026-07-28 over Streamable HTTP. The framework fixes the tool list for each run
+//! and passes calls through the gates before this crate sends them. The application supplies
+//! credentials for each listing and call.
 //!
 //! ```no_run
 //! use std::time::Duration;
 //!
-//! use stonetread_core::{Author, Gate};
+//! use stonetread_core::{Author, GateDecision};
 //! use stonetread_mcp::McpToolset;
 //!
 //! let notion = McpToolset::http("notion", "https://mcp.example.com/mcp")
@@ -22,8 +21,8 @@
 //!     .account_owner(Author::user("jiyoung"))
 //!     .tools(["search", "fetch", "create_page"])
 //!     .gate(|tool, _cx| match tool.name() {
-//!         "search" | "fetch" => Gate::Open,
-//!         _ => Gate::approval(format!("Run {} in Notion?", tool.name())).remember("notion.write"),
+//!         "search" | "fetch" => GateDecision::Open,
+//!         _ => GateDecision::approval(format!("Run {} in Notion?", tool.name())).remember("notion.write"),
 //!     })
 //!     .idempotent(["search", "fetch"])
 //!     .timeout(Duration::from_secs(30))
@@ -38,7 +37,7 @@
 //!   fingerprint that exists only in this process. A token refreshed every hour means a new
 //!   start and a new list read every hour. `.credentials(f)` needs `.account(label)`.
 //! - `.timeout(d)` bounds each call of the credential function, the whole start of a
-//!   connection (both attempts), each page of a listing, and each call.
+//!   connection, each page of a listing, and each call.
 //! - One listing reads at most 1000 tools and 8 MiB of tool definitions (as JSON), over at most
 //!   100 pages; beyond that the list is unreadable (`TOOLSET_UNAVAILABLE`). Only what the
 //!   toolset offers is kept: the tools of `.tools([..])` the server lists, or its first 64.

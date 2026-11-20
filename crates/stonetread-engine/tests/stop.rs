@@ -1,7 +1,6 @@
 //! Group 4.7: stop, and what it closes (runtime.md "중지").
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -12,13 +11,13 @@ mod support;
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Outcome, QuestionId, QuestionStatus, RunStatus, ThreadId, ToolCallId, ToolCallStart,
-    ToolCallStatus,
+    AllowedBy, ExecutionScope, Outcome, QuestionId, QuestionStatus, RunStatus, ToolCallId,
+    ToolCallStart, ToolCallStatus,
 };
 use stonetread_engine::RunHandle;
 use support::*;
 
-async fn held(h: &Harness, t: &ThreadId, agent: &str) -> (RunHandle, Hold) {
+async fn held(h: &Harness, t: &ExecutionScope, agent: &str) -> (RunHandle, Hold) {
     let hold = Hold::new();
     h.body.script(agent, vec![Act::Hold(hold.clone())]);
     let handle = h.a().engine.run(ask(t, agent)).await.unwrap();
@@ -27,7 +26,7 @@ async fn held(h: &Harness, t: &ThreadId, agent: &str) -> (RunHandle, Hold) {
 }
 
 /// `agent` for person 1 ends interrupted on an approval of call `id`.
-async fn interrupted(h: &Harness, t: &ThreadId, agent: &str, id: &str) -> RunHandle {
+async fn interrupted(h: &Harness, t: &ExecutionScope, agent: &str, id: &str) -> RunHandle {
     let call_id = ToolCallId::from(id);
     h.body.script(
         agent,
@@ -52,7 +51,7 @@ async fn interrupted(h: &Harness, t: &ThreadId, agent: &str, id: &str) -> RunHan
 }
 
 /// `agent` ends succeeded with a client tool call `id` open.
-async fn with_client_call(h: &Harness, t: &ThreadId, agent: &str, id: &str) -> RunHandle {
+async fn with_client_call(h: &Harness, t: &ExecutionScope, agent: &str, id: &str) -> RunHandle {
     let call_id = ToolCallId::from(id);
     h.body.script(
         agent,

@@ -1,4 +1,4 @@
-//! Group C (brief 3.4): news outside a run, each row of output.md "run이 아닌 소식" with and
+//! Group C: news outside a run, each row of output.md "run이 아닌 소식" with and
 //! without a run, written by hand through the store with the translator's plans. (c2 runs two
 //! pods on MySQL: part 2.)
 #![allow(clippy::unwrap_used)]
@@ -370,11 +370,10 @@ async fn c13_a_client_tool_result_keeps_the_screens_message_id(backend: Backend)
             .await
             .unwrap();
         if attempt == 1 {
-            // The call no longer waits for the client: the echoed tool message is left out
-            // (review F17), and the request stores nothing.
+            // The call no longer waits for the client. The request stores nothing.
             assert_eq!(read.tool_results, []);
             let before = log.head().await;
-            // As `receive` does: the request's tools, given even when empty (ruling D1b).
+            // As `receive` does: the request's tools, given even when empty.
             let input = ThreadInput::new("t-1")
                 .by("user:1")
                 .messages(read.messages)

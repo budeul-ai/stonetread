@@ -1,7 +1,6 @@
-//! Group 4.5 (brief 5b): the write check through `RunWriter`.
+//! Group 4.5: the write check through `RunWriter`.
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -14,7 +13,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use stonetread_core::{
-    Fence, ModelCallPurpose, ModelCallStart, RunFinish, RunStatus, StepStart, ThreadId,
+    ExecutionScope, Fence, ModelCallPurpose, ModelCallStart, RunFinish, RunStatus, StepStart,
     ThreadMoment, ToolCallId, ToolCallStatus, ToolCallUpdate,
 };
 use stonetread_engine::RunHandle;
@@ -22,7 +21,7 @@ use support::*;
 
 async fn started(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     agent: &str,
     script: Vec<Act>,
     hold: &Hold,
@@ -246,7 +245,7 @@ async fn b4_a_lost_reply_on_a_write_cycle_is_not_written_twice(backend: Backend)
         .collect();
     assert_eq!(batches, [(2, false), (1, true), (1, true)]);
     for r in [&r1, &r2] {
-        let events = h.events(&r.thread_id).await;
+        let events = h.events(&r.scope).await;
         assert_gapless(&events);
         let seqs: HashSet<_> = events.iter().map(|event| event.seq).collect();
         assert_eq!(seqs.len(), events.len());
@@ -523,7 +522,7 @@ async fn failed_internal(h: &Harness, r: &RunHandle) -> String {
     let error = record.error.clone().unwrap();
     assert_eq!(error.code(), stonetread_core::ErrorCode::Internal);
     assert_eq!(record.attempt, 1, "no takeover");
-    let failed = payloads(&h.events(&r.thread_id).await, "RUN_FAILED");
+    let failed = payloads(&h.events(&r.scope).await, "RUN_FAILED");
     assert_eq!(failed.last().unwrap()["code"], "INTERNAL");
     error.message().to_owned()
 }
@@ -579,7 +578,7 @@ async fn b14_a_refused_batch_fails_only_its_run() {
     let h = Harness::memory(1).await;
     let ([r1, r2], [h1, h2]) = two_emitting(&h).await;
     // The cycle's call, then one run's own batch, are refused; the other run's goes in. The
-    // two batches are made again side by side (review E5), so which one meets the second fault
+    // two batches are made again side by side, so which one meets the second fault
     // is not fixed.
     h.a().store.fault_next(
         "flush_events",
@@ -603,7 +602,7 @@ async fn b14_a_refused_batch_fails_only_its_run() {
         };
     failed_internal(&h, failed).await;
     assert_eq!(h.run(&going.run_ref()).await.status, RunStatus::Running);
-    let written = payloads(&h.events(&going.thread_id).await, "TEXT_DELTA");
+    let written = payloads(&h.events(&going.scope).await, "TEXT_DELTA");
     assert_eq!(written.len(), 1);
     going_hold.release();
     h.wait_status(&going.run_ref(), RunStatus::Succeeded).await;
@@ -662,4 +661,101 @@ async fn b17_a_failure_without_an_error_is_internal() {
     let r = h.a().engine.run(ask(&t, "a")).await.unwrap();
     let message = failed_internal(&h, &r).await;
     assert_eq!(message, "the run failed without saying why");
+}
+
+crate::both!(
+    a_timed_out_commit_reply_recovers_without_repeating_its_messages,
+    threads
+);
+async fn a_timed_out_commit_reply_recovers_without_repeating_its_messages(backend: Backend) {
+    let Some(h) = Setup::new(1)
+        .settings(|settings| settings.store_write_timeout = Duration::from_millis(200))
+        .on(backend)
+        .await
+    else {
+        return;
+    };
+    let t = thread("timed-out-after-commit");
+    h.a()
+        .store
+        .fault_next("write_step", Fault::HoldReply(Hold::new()));
+    h.body.script("a", vec![text("once"), text("next")]);
+    let r = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
+    let messages: Vec<_> = h
+        .messages(&t)
+        .await
+        .into_iter()
+        .map(|m| m.message.content)
+        .collect();
+    assert_eq!(messages, ["once", "next"]);
+    let status = h.a().engine.worker_status().await.unwrap();
+    assert!(status.ready);
+    assert_eq!((status.write_retries, status.write_timeouts), (1, 1));
+}
+
+crate::both!(
+    a_longer_retry_window_recovers_the_same_write_after_a_store_outage,
+    threads
+);
+async fn a_longer_retry_window_recovers_the_same_write_after_a_store_outage(backend: Backend) {
+    let Some(h) = Setup::new(1)
+        .settings(|settings| settings.store_retry_for = Some(Duration::from_secs(6)))
+        .on(backend)
+        .await
+    else {
+        return;
+    };
+    let t = thread("store-outage");
+    for _ in 0..4 {
+        h.a().store.fault_next("write_step", Fault::Before);
+    }
+    // When the store comes back the first successful commit loses its response as well.
+    h.a().store.fault_next("write_step", Fault::AfterCommit);
+    h.body.script("a", vec![text("saved once")]);
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    h.wait_status(&handle.run_ref(), RunStatus::Succeeded).await;
+    let attempts = h.a().store.calls_of("write_step");
+    assert_eq!(attempts.len(), 6);
+    assert!(attempts[4].started.duration_since(attempts[0].started) >= Duration::from_secs(1));
+    assert!(attempts.iter().all(|call| call.runs == attempts[0].runs));
+    let messages = h.messages(&t).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].message.content, "saved once");
+    let status = h.a().engine.worker_status().await.unwrap();
+    assert!(status.ready);
+    assert_eq!(status.write_retries, 5);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_commit_at_the_retry_deadline_stops_new_claims() {
+    let h = Setup::new(1)
+        .auto()
+        .settings(|settings| {
+            settings.store_write_timeout = Duration::from_millis(50);
+            settings.store_retry_for = Some(Duration::from_millis(100));
+        })
+        .memory()
+        .await;
+    h.a()
+        .store
+        .fault_always("write_step", Fault::HoldReply(Hold::new()));
+    let t = thread("timed-out-commit");
+    h.body.script("a", vec![text("one")]);
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    wait_until(
+        "the worker to exit readiness after its bounded retry",
+        || async { !h.a().engine.is_ready() },
+    )
+    .await;
+    assert_eq!(
+        handle.wait().await.unwrap_err().code(),
+        stonetread_core::ErrorCode::ShutDown
+    );
+    let messages = h.messages(&t).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].message.content, "one");
+    let status = h.a().engine.worker_status().await.unwrap();
+    assert!(status.write_timeouts >= 1);
+    assert!(status.write_retries <= 1);
 }

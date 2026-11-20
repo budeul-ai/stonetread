@@ -2,35 +2,35 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use stonetread_core::{
     Error, LeaseState, Release, Result, RunRecord, RunRef, RunStartWrite, RunStatus, StartOutcome,
 };
+use time::UtcDateTime;
 
 use super::state::{RunRow, World, later};
 
 pub(super) fn start_run(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     start: RunStartWrite,
 ) -> Result<StartOutcome> {
-    if !world.threads.contains_key(&run.thread_id) {
-        return Err(Error::run_not_found(&run.thread_id, &run.run_id));
+    if !world.scopes.contains_key(&run.scope) {
+        return Err(Error::run_not_found(&run.scope, &run.run_id));
     }
-    world.transact(&run.thread_id, now, |tx| {
+    world.transact(&run.scope, now, |tx| {
         let Some(record) = tx.rows.run(&run.run_id) else {
-            return Err(Error::run_not_found(&run.thread_id, &run.run_id));
+            return Err(Error::run_not_found(&run.scope, &run.run_id));
         };
         if let Some(why) = tx.rows.why_not_startable(record) {
             return Ok(StartOutcome::NotStartable(why));
         }
         // O1: where the run's events begin, whether the start writes one or not.
-        let first_event_seq = tx.rows.thread.last_event_seq + 1;
+        let first_event_seq = tx.rows.last_event_seq + 1;
         tx.append_events(Some(&run.run_id), start.run_started);
-        tx.rows.thread.running_run = Some(run.run_id.clone());
+        tx.rows.running_run = Some(run.run_id.clone());
         let Some(row) = tx.rows.run_row_mut(&run.run_id) else {
-            return Err(Error::run_not_found(&run.thread_id, &run.run_id));
+            return Err(Error::run_not_found(&run.scope, &run.run_id));
         };
         // O1: a fresh start counts no failed attempt and carries no handed-over mark.
         let record = &mut row.run;
@@ -50,8 +50,8 @@ pub(super) fn start_run(
 /// to one row, which cannot fail half-way.
 fn run_mut<'w>(world: &'w mut World, run: &RunRef) -> Option<&'w mut RunRow> {
     world
-        .threads
-        .get_mut(&run.thread_id)?
+        .scopes
+        .get_mut(&run.scope)?
         .rows
         .run_row_mut(&run.run_id)
 }
@@ -59,13 +59,13 @@ fn run_mut<'w>(world: &'w mut World, run: &RunRef) -> Option<&'w mut RunRow> {
 /// O6: only a running run whose lease has passed, by the store's clock.
 pub(super) fn take_over(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     lease_owner: &str,
     lease_duration: Duration,
 ) -> Result<Option<RunRecord>> {
     let Some(row) = run_mut(world, run) else {
-        return Err(Error::run_not_found(&run.thread_id, &run.run_id));
+        return Err(Error::run_not_found(&run.scope, &run.run_id));
     };
     let passed = row.run.lease_until.is_none_or(|until| until <= now);
     if row.run.status != RunStatus::Running || !passed {
@@ -87,7 +87,7 @@ pub(super) fn take_over(
 /// O7.
 pub(super) fn renew_leases(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     lease_owner: &str,
     runs: &[(RunRef, u32)],
     lease_duration: Duration,
@@ -108,7 +108,7 @@ pub(super) fn renew_leases(
 /// O8: the lease ends now; handed over, the next takeover is not a failed attempt.
 pub(super) fn release_run(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     lease_owner: &str,
     attempt: u32,

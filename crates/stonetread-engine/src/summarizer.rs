@@ -1,4 +1,4 @@
-//! `RunSummarizer` (brief 2.7, 2.11.4): what a run that succeeded was asked and answered, for
+//! `RunSummarizer`: what a run that succeeded was asked and answered, for
 //! later runs (runtime.md "압축과 run 요약"; memory.md "run 요약과 그것을 전하는 규칙").
 
 use std::collections::HashSet;
@@ -60,14 +60,14 @@ pub(crate) async fn summarize(live: &Live) -> Result<Option<(String, String)>, E
         SummaryMode::Custom { name, code } => {
             let (request, response) = what_it_was(live).await?;
             let input = SummaryInput {
-                thread_id: live.owned.record.thread_id.clone(),
+                scope: live.owned.record.scope.clone(),
                 run_id: live.owned.record.run_id.clone(),
                 agent: live.key().clone(),
                 request,
                 response,
             };
             // The application's code is synchronous: it runs on a blocking thread, raced like
-            // every hook (review F2, 7A.115). Cut by a stop or the shutdown deadline, the run
+            // every hook. Cut by a stop or the shutdown deadline, the run
             // keeps its finish and leaves no summary; its work was done before.
             let code = code.clone();
             let summarizing = tokio::task::spawn_blocking(move || {
@@ -85,7 +85,7 @@ pub(crate) async fn summarize(live: &Live) -> Result<Option<(String, String)>, E
                     return Ok(None);
                 }
             };
-            // Cut, as an error text is, rather than have the finish refused (7A.85).
+            // Cut, as an error text is, rather than have the finish refused.
             Ok(summary.map(|out| {
                 (
                     limits::payload_text(out.request),
@@ -96,10 +96,10 @@ pub(crate) async fn summarize(live: &Live) -> Result<Option<(String, String)>, E
     }
 }
 
-/// The person messages the run read, and its last complete answer (brief 2.7).
+/// The person messages the run read, and its last complete answer.
 async fn what_it_was(live: &Live) -> Result<(Vec<StoredMessage>, String), Exit> {
     let record = &live.owned.record;
-    let thread = &record.thread_id;
+    let thread = &record.scope;
     // The chain: this run and the runs it carries on.
     let mut chain = HashSet::from([record.run_id.clone()]);
     let mut first_created = record.created_at;
@@ -109,7 +109,7 @@ async fn what_it_was(live: &Live) -> Result<(Vec<StoredMessage>, String), Exit> 
             break;
         }
         let reference = RunRef {
-            thread_id: thread.clone(),
+            scope: thread.clone(),
             run_id: run_id.clone(),
         };
         let Some(earlier) = read(|| live.store().run(&reference)).await? else {
@@ -144,7 +144,7 @@ async fn what_it_was(live: &Live) -> Result<(Vec<StoredMessage>, String), Exit> 
     let request: Vec<StoredMessage> = read(|| live.store().messages(&query))
         .await?
         .into_iter()
-        .filter(|stored| stored.message.visible)
+        .filter(|stored| stored.message.is_read_by(live.key()))
         .collect();
     let query = MessageQuery::new(thread)
         .run(record.run_id.clone())
@@ -153,7 +153,7 @@ async fn what_it_was(live: &Live) -> Result<(Vec<StoredMessage>, String), Exit> 
         .await?
         .iter()
         .rev()
-        .find(|stored| !stored.message.incomplete)
+        .find(|stored| stored.message.is_read_by(live.key()))
         .map_or_default(|stored| stored.message.content.clone());
     Ok((request, response))
 }

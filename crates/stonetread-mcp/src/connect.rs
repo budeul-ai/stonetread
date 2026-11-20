@@ -12,7 +12,7 @@ use rmcp::model::{
     ClientCapabilities, ClientConfig, ClientJsonRpcMessage, Implementation, ProtocolVersion,
     RequestId,
 };
-use rmcp::service::{ClientCacheConfig, ClientInitializeError, RunningService};
+use rmcp::service::{ClientCacheConfig, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::NeverRetry;
 use rmcp::transport::streamable_http_client::{
@@ -23,16 +23,9 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 
 use crate::outcome::{Failure, sort_start};
 
-/// The revisions the design accepts: 2026-07-28 first, then the Streamable HTTP revisions of
-/// 2025 (skills-and-toolsets.md "MCP에서 쓰는 것", "판"). Newest first.
-pub(crate) const ACCEPTED_REVISIONS: [ProtocolVersion; 4] = [
-    ProtocolVersion::V_2026_07_28,
-    ProtocolVersion::V_2025_11_25,
-    ProtocolVersion::V_2025_06_18,
-    ProtocolVersion::V_2025_03_26,
-];
+pub(crate) const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V_2026_07_28;
 
-/// The requests whose SSE answer had an event over rmcp's 16 MiB limit (review F3). rmcp ends
+/// The requests whose SSE answer had an event over rmcp's 16 MiB limit. rmcp ends
 /// such a stream as if it had closed early; the call ran, and its result cannot be read.
 #[derive(Clone, Default)]
 pub(crate) struct Oversized(Arc<Mutex<HashSet<RequestId>>>);
@@ -54,11 +47,14 @@ impl Oversized {
     }
 }
 
-/// One started client: its own session on a 2025 server, none on a 2026-07-28 one.
+/// Maximum concurrent POSTs per connection, including list requests.
+const MAX_POSTS: usize = 16;
+
+/// One discovered client and the SSE responses it watches.
 pub(crate) struct Conn {
     pub(crate) service: RunningService<RoleClient, ClientConfig>,
-    pub(crate) revision: ProtocolVersion,
     pub(crate) oversized: Oversized,
+    pub(crate) posts: tokio::sync::Semaphore,
 }
 
 /// What a client is started with.
@@ -67,9 +63,6 @@ pub(crate) struct Target<'a> {
     pub(crate) url: &'a str,
     pub(crate) headers: &'a HashMap<HeaderName, HeaderValue>,
     pub(crate) token: Option<&'a str>,
-    /// The time limit of the whole start, both attempts together; the toolset's `.timeout(d)`
-    /// (review F7).
-    pub(crate) limit: Duration,
     /// The `clientInfo` name and version.
     pub(crate) client_info: &'a (String, String),
 }
@@ -78,9 +71,7 @@ impl Target<'_> {
     fn transport(&self, oversized: &Oversized) -> StreamableHttpClientTransport<Backend> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(self.url)
             .custom_headers(self.headers.clone())
-            // rmcp opens a new session when a 2025 server says the old one is gone and sends
-            // the request once more ("MCP에서 쓰는 것", "세션").
-            .reinit_on_expired_session(true);
+            .max_concurrent_requests(MAX_POSTS);
         if let Some(token) = self.token {
             config = config.auth_header(token);
         }
@@ -95,7 +86,7 @@ impl Target<'_> {
 }
 
 /// The `clientInfo` a toolset sends unless the application names itself: nothing that tells
-/// a third-party server which framework the application is built on (dogfooding ruling N7).
+/// a third-party server which framework the application is built on.
 pub(crate) const DEFAULT_CLIENT_NAME: &str = "mcp-client";
 /// The version sent with [`DEFAULT_CLIENT_NAME`].
 pub(crate) const DEFAULT_CLIENT_VERSION: &str = "0";
@@ -109,40 +100,16 @@ fn client_config(client_info: &(String, String)) -> ClientConfig {
     )
 }
 
-/// Starts a client: 2026-07-28 first, a 2025 handshake for a server that does not speak it.
+/// Opens a stateless MCP 2026-07-28 client using `server/discover`.
 pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
-    let auto = ClientLifecycleMode::Auto {
-        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    let lifecycle = ClientLifecycleMode::Discover {
+        preferred_versions: vec![PROTOCOL_VERSION],
     };
-    let deadline = tokio::time::Instant::now() + target.limit;
     let oversized = Oversized::default();
-    let first = tokio::time::timeout_at(
-        deadline,
-        client_config(target.client_info).serve_with_lifecycle(target.transport(&oversized), auto),
-    )
-    .await;
-    let service = match first {
-        Err(_) => return Err(start_timed_out()),
-        Ok(Ok(service)) => service,
-        // A server that knows 2026-07-28's discovery but speaks only 2025 revisions answers
-        // with "unsupported protocol version" and its list; rmcp's `Auto` stops there. Start
-        // again with `initialize` and the newest 2025 revision it named.
-        Ok(Err(ClientInitializeError::NoCompatibleProtocolVersion {
-            server_supported, ..
-        })) => start_with_initialize(target, &server_supported, deadline, &oversized).await?,
-        Ok(Err(error)) => return Err(sort_start(&error)),
-    };
-    let revision = service
-        .peer_info()
-        .map_or_default(|info| info.protocol_version.clone());
-    // rmcp takes whatever revision `initialize` names, 2024-11-05 (HTTP+SSE) included.
-    if !ACCEPTED_REVISIONS.contains(&revision) {
-        let _ = service.cancel().await;
-        return Err(Failure::NotSent(format!(
-            "the tool server speaks MCP {revision}, which is not supported"
-        )));
-    }
+    let service = client_config(target.client_info)
+        .serve_with_lifecycle(target.transport(&oversized), lifecycle)
+        .await
+        .map_err(|error| sort_start(&error))?;
     // The toolset keeps its own list cache; rmcp's would hand back stale lists silently.
     service
         .peer()
@@ -150,51 +117,12 @@ pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
         .await;
     Ok(Conn {
         service,
-        revision,
         oversized,
+        posts: tokio::sync::Semaphore::new(MAX_POSTS),
     })
 }
 
-async fn start_with_initialize(
-    target: &Target<'_>,
-    server_supported: &[ProtocolVersion],
-    deadline: tokio::time::Instant,
-    oversized: &Oversized,
-) -> Result<RunningService<RoleClient, ClientConfig>, Failure> {
-    let Some(version) = ACCEPTED_REVISIONS[1..]
-        .iter()
-        .find(|version| server_supported.contains(version))
-        .cloned()
-    else {
-        return Err(Failure::NotSent(
-            "the tool server speaks no MCP revision this client supports".into(),
-        ));
-    };
-    let mut config = client_config(target.client_info);
-    config.protocol_version = version;
-    let second = tokio::time::timeout_at(
-        deadline,
-        config.serve_with_lifecycle(target.transport(oversized), ClientLifecycleMode::Initialize),
-    )
-    .await;
-    match second {
-        Err(_) => Err(start_timed_out()),
-        Ok(Ok(service)) => Ok(service),
-        Ok(Err(error)) => Err(sort_start(&error)),
-    }
-}
-
-fn start_timed_out() -> Failure {
-    Failure::NoAnswer("the tool server did not answer the start of the connection in time".into())
-}
-
-/// rmcp's reqwest backend without the long-lived GET stream rmcp opens for every 2025 session.
-/// Tools need no messages the server starts itself, and with a client per token that stream
-/// would hold one connection per account per process. `ServerDoesNotSupportSse` makes rmcp
-/// skip it. A GET that resumes a broken answer is never made, because of `NeverRetry`.
-///
-/// It also watches every SSE answer for an event over rmcp's size limit, which rmcp itself
-/// reports only as a stream that closed early (review F3).
+/// Watches POST response streams for oversized events. The tools transport is stateless.
 #[derive(Clone)]
 pub(crate) struct Backend {
     http: reqwest::Client,
@@ -215,7 +143,7 @@ impl StreamableHttpClient for Backend {
         &self,
         uri: Arc<str>,
         message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
+        _session_id: Option<Arc<str>>,
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
@@ -225,7 +153,7 @@ impl StreamableHttpClient for Backend {
         };
         let answer = self
             .http
-            .post_message(uri, message, session_id, auth_header, custom_headers)
+            .post_message(uri, message, None, auth_header, custom_headers)
             .await?;
         Ok(match (answer, id) {
             (StreamableHttpPostResponse::Sse(stream, session), Some(id)) => {
@@ -243,16 +171,14 @@ impl StreamableHttpClient for Backend {
         })
     }
 
-    async fn delete_session(
+    fn delete_session(
         &self,
-        uri: Arc<str>,
-        session_id: Arc<str>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<(), StreamableHttpError<Self::Error>> {
-        self.http
-            .delete_session(uri, session_id, auth_header, custom_headers)
-            .await
+        _uri: Arc<str>,
+        _session_id: Arc<str>,
+        _auth_header: Option<String>,
+        _custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> impl Future<Output = Result<(), StreamableHttpError<Self::Error>>> {
+        std::future::ready(Ok(()))
     }
 
     fn get_stream(
@@ -277,7 +203,7 @@ impl StreamableHttpClient for Backend {
 pub(crate) struct Http {
     /// `None` only when not even a client without TLS could be built.
     client: Option<reqwest::Client>,
-    /// Set when TLS could not be set up: `https://` servers are not reached (review F10).
+    /// Set when TLS could not be set up: `https://` servers are not reached.
     tls_failed: bool,
 }
 
@@ -315,7 +241,7 @@ fn builder() -> reqwest::ClientBuilder {
 /// - Idle connections are closed before common server keep-alives end, so a pooled connection
 ///   the server has just closed (which would make a call "unknown") is rare.
 /// - Redirects are followed only to the same origin and only as 307/308, as rmcp's own default
-///   client does: anything else would replay the fixed headers and the session id to another
+///   client does: anything else would replay the fixed headers and credentials to another
 ///   host, or turn the POST into a GET.
 /// - TLS checks certificates with the system's CA certificates (reqwest's `rustls` feature is
 ///   rustls with `rustls-platform-verifier`). On Linux without them (a distroless or slim
@@ -356,7 +282,7 @@ fn shared_http(adjust: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> 
 
 const MAX_REDIRECTS: usize = 10;
 
-/// Why a redirect was not followed (review F11). It reaches the toolset as the source of
+/// Why a redirect was not followed. It reaches the toolset as the source of
 /// reqwest's redirect error; it carries no address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotFollowed {
@@ -443,7 +369,7 @@ mod tests {
         format!("http://{addr}/mcp")
     }
 
-    /// Review F10: the build fails where rustls-platform-verifier fails on Linux without CA
+    /// The build fails where rustls-platform-verifier fails on Linux without CA
     /// certificates (the TLS setup of `build()`); here a TLS option rustls refuses stands in.
     fn tls_setup_fails(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         builder.tls_danger_accept_invalid_hostnames(true)

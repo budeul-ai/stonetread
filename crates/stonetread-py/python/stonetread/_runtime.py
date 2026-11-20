@@ -1,31 +1,38 @@
-"""`Runtime`: the one object an application holds (phase 9 brief 2.10, 2.11, 3.3).
+"""Python runtime, run handles, and event subscriptions.
 
-Every method that does work is a coroutine, so `asyncio.create_task(runtime.run(..))` works.
-`subscribe`, `sse` and `watch` are plain methods that return async iterators.
+Run operations are coroutines, so `asyncio.create_task(runtime.run(..))` works.
+`subscribe`, `sse` and `watch` schedule registration and return async iterators.
 """
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import contextvars
 import logging
+import functools
 import signal
+import sys
 import threading
 import types
 import warnings
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from datetime import timedelta
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from datetime import datetime, timedelta
+from enum import StrEnum
 from types import FrameType, MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from . import _native
 from ._native import Answer, NativeRuntime, OutputSpeed, RunHandle
+from ._records import Author, ThreadSnapshot
 
 if TYPE_CHECKING:
     from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext
     from ._records import (
         ClientToolResult,
+        FinishedRun,
+        RunStart,
         Frame,
         Grant,
         Message,
@@ -35,11 +42,12 @@ if TYPE_CHECKING:
         RunSummary,
         StoredMessage,
         ThreadUpdated,
+        WorkerStatus,
         ToolCall,
     )
-    from ._native import Gate, OpenAiCompatible, ScriptedProvider
+    from ._native import GateDecision, OpenAiCompatible, ScriptedProvider
 
-__all__ = ["SSE_HEADERS", "Runtime"]
+__all__ = ["SSE_HEADERS", "Runtime", "Stream"]
 
 log = logging.getLogger("stonetread")
 
@@ -47,83 +55,182 @@ SSE_HEADERS: Mapping[str, str] = MappingProxyType(
     {"cache-control": "no-cache, no-store, no-transform", "x-accel-buffering": "no"}
 )
 """The headers the Rust SSE response sends besides the media type, for
-`StreamingResponse(runtime.sse(..), media_type="text/event-stream", headers=SSE_HEADERS)`: they keep
+`StreamingResponse(await runtime.sse(..).open(), media_type="text/event-stream", headers=SSE_HEADERS)`: they keep
 proxies from buffering the stream."""
 
 Seconds = int | float | timedelta
-Author = str
 
 _SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
+class _Lifecycle(StrEnum):
+    NEW = "new"
+    STARTING = "starting"
+    STARTED = "started"
+    CLOSING = "closing"
+    CLOSED = "shut down"
+
+
 class _Signals:
     """One SIGTERM/SIGINT handler per process, for every live Runtime that handles signals: it
-    begins each one's shutdown, then calls the handler that was there before (brief 2.10). The
+    begins each one's shutdown, then calls the handler that was there before. The
     first Runtime installs it; the last one's `shutdown()` puts back what was there."""
 
     def __init__(self) -> None:
         self.runtimes: weakref.WeakSet[Runtime] = weakref.WeakSet()
         self.previous: dict[int, Any] = {}
         self.installed = False
+        self.signalled = False
+        self.draining: asyncio.Task[None] | None = None
         self.handler = self._handler()
 
     def _handler(self) -> Callable[[int, FrameType | None], None]:
         def handler(signum: int, frame: FrameType | None) -> None:
-            for runtime in list(self.runtimes):
-                if runtime._native is not None:
-                    runtime._native._begin_shutdown()
-            previous = self.previous.get(signum, signal.SIG_DFL)
-            if callable(previous):
-                previous(signum, frame)
-            elif previous == signal.SIG_IGN:
-                return
-            elif signum == signal.SIGINT:
-                signal.default_int_handler(signum, frame)
-            else:
+            if self.signalled:
                 signal.signal(signum, signal.SIG_DFL)
                 signal.raise_signal(signum)
+                return
+            self.signalled = True
+            runtimes = list(self.runtimes)
+            previous = self.previous.get(signum, signal.SIG_DFL)
+            log.info("received %s; shutting down %d Runtime(s)", signal.Signals(signum).name, len(runtimes))
+            for runtime in runtimes:
+                if runtime._native is not None:
+                    runtime._native._begin_shutdown()
+            # asyncio.run installs its own SIGINT handler which cancels the main task.
+            # Give it the same ordering as Python's default KeyboardInterrupt handler.
+            runner_interrupt = isinstance(previous, functools.partial) and isinstance(
+                getattr(previous.func, "__self__", None), asyncio.Runner
+            )
+            redeliver = previous in (signal.SIG_DFL, signal.default_int_handler) or runner_interrupt
+
+            async def drain() -> None:
+                try:
+                    await asyncio.gather(*(runtime.shutdown() for runtime in runtimes))
+                finally:
+                    self.draining = None
+                    if redeliver:
+                        signal.raise_signal(signum)
+
+            def start_drain() -> None:
+                self.draining = asyncio.create_task(drain())
+
+            owner = next((rt._owner for rt in runtimes if rt._owner and rt._owner.is_running()), None)
+            if owner is not None:
+                owner.call_soon_threadsafe(start_drain)
+            else:
+                for runtime in runtimes:
+                    runtime._close()
+                self.restore_if_empty()
+                if redeliver:
+                    signal.raise_signal(signum)
+            if callable(previous) and not redeliver:
+                previous(signum, frame)
 
         return handler
 
     def add(self, runtime: Runtime) -> None:
+        self.runtimes.add(runtime)
         if not self.installed:
             for sig in _SIGNALS:
-                self.previous[sig] = signal.getsignal(sig)
+                previous = signal.getsignal(sig)
+                if previous == signal.SIG_IGN:
+                    continue
+                self.previous[sig] = previous
                 signal.signal(sig, self.handler)
             self.installed = True
-        self.runtimes.add(runtime)
 
     def remove(self, runtime: Runtime) -> None:
         self.runtimes.discard(runtime)
+        if threading.current_thread() is threading.main_thread():
+            self.restore_if_empty()
+        elif not self.runtimes:
+            # Only the main interpreter thread can restore a signal handler. It may no
+            # longer be running an asyncio loop (e.g. run_until_complete followed by close).
+            _request_signal_restore()
+
+    def restore_if_empty(self) -> None:
         if self.runtimes or not self.installed:
-            return
-        if threading.current_thread() is not threading.main_thread():
             return
         for sig, previous in self.previous.items():
             # Another handler there now (a server's): leave it.
             if signal.getsignal(sig) is self.handler:
+                # Runner installs its temporary interrupt handler only over the Python
+                # default. If its main task ended under our handler, Runner already left.
+                if isinstance(previous, functools.partial) and isinstance(
+                    getattr(previous.func, "__self__", None), asyncio.Runner
+                ):
+                    main_task = previous.keywords.get("main_task")
+                    if isinstance(main_task, asyncio.Task) and main_task.done():
+                        previous = signal.default_int_handler
                 signal.signal(sig, previous if previous is not None else signal.SIG_DFL)
         self.previous.clear()
         self.installed = False
+        self.signalled = False
 
     def replaced(self) -> bool:
         return self.installed and signal.getsignal(signal.SIGTERM) is not self.handler
 
 
 _HANDLERS = _Signals()
+_RESTORE_LOCK = threading.Lock()
+_EXITING = False
 
-# The Runtimes started and not shut down, for the exit (ruling P2).
+
+@functools.cache
+def _pending_restore() -> Callable[[], int]:
+    import ctypes
+
+    # CPython Stable ABI. The closure keeps the C callback alive while a pending
+    # call is queued. No callback data or borrowed interpreter pointers cross threads.
+    callback_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+
+    def restore(_: int | None) -> int:
+        _HANDLERS.restore_if_empty()
+        return 0
+
+    callback = callback_type(restore)
+    enqueue = ctypes.PYFUNCTYPE(ctypes.c_int, callback_type, ctypes.c_void_p)(
+        ("Py_AddPendingCall", ctypes.pythonapi)
+    )
+    return lambda: int(enqueue(callback, None))
+
+
+def _request_signal_restore() -> None:
+    with _RESTORE_LOCK:
+        if _EXITING or sys.is_finalizing():
+            return
+        queued = _pending_restore()() == 0
+    if not queued:
+        # CPython's pending-call queue was full. Retrying cannot hold up shutdown.
+        retry = threading.Timer(0.05, _request_signal_restore)
+        retry.daemon = True
+        retry.start()
+
+# The Runtimes started and not shut down, for the exit.
 _LIVE: weakref.WeakSet[Runtime] = weakref.WeakSet()
 
 
 def _before_exit() -> None:
-    """Runs before the interpreter is torn down (ruling P2): every Runtime still started stops
+    """Runs before the interpreter is torn down: every Runtime still started stops
     its engine at once (the engine logs one warning naming the runs it lets go), then the
     bindings' tokio runtime stops within a short bound, so that none of its threads enters Python
     while the interpreter finalizes."""
+    try:
+        _native._check_process()
+    except RuntimeError:
+        return
+    global _EXITING
+    with _RESTORE_LOCK:
+        _EXITING = True
     for runtime in list(_LIVE):
         runtime._close()
     _native._finalize()
+    if _pending_restore.cache_info().currsize:
+        # Admission is closed. Drain queued callbacks while their cached C function
+        # pointer and module globals are still alive.
+        import ctypes
+        ctypes.pythonapi.Py_MakePendingCalls()
 
 
 atexit.register(_before_exit)
@@ -135,6 +242,145 @@ def _list(value: object, what: str, item: str) -> None:
         raise TypeError(f"{what} is a list of {item}, not {type(value).__name__}: write [{item}(..)]")
 
 
+def _observe_failure[T](future: asyncio.Future[T]) -> None:
+    # The waiter can leave before the native operation completes. Awaiters still see the error.
+    if not future.cancelled():
+        future.exception()
+
+
+class Stream[_Item]:
+    """An async iterator with shared registration and explicit cleanup.
+
+    Await `open()` before sending response headers or starting work whose events you need to see.
+    Cancelling one read leaves its item available to the next read. Use `aclose()` to release
+    the subscription when you stop reading early.
+    """
+
+    def __init__(
+        self,
+        read: Callable[[], Awaitable[_Item]],
+        close: Callable[[], Awaitable[None]],
+        opening: asyncio.Future[None] | None = None,
+    ) -> None:
+        self._owner = asyncio.get_running_loop()
+        self._read: Callable[[], Awaitable[_Item]] | None = read
+        self._close_native: Callable[[], Awaitable[None]] | None = close
+        self._opening = opening
+        self._pending: asyncio.Future[_Item] | None = None
+        self._closing: asyncio.Future[None] | None = None
+        self._reading = False
+        self._started = False
+        self._closed = False
+        if opening is not None:
+            opening.add_done_callback(_observe_failure)
+
+    def _check_owner(self) -> None:
+        if asyncio.get_running_loop() is not self._owner:
+            raise RuntimeError("use the stream on its original event loop")
+
+    async def _wait_until_open(self) -> None:
+        if self._opening is not None:
+            await asyncio.shield(self._opening)
+            self._opening = None
+
+    async def open(self) -> Self:
+        """Wait for the subscription to be registered and return this stream."""
+        self._check_owner()
+        if self._closed:
+            raise RuntimeError("the stream is closed")
+        try:
+            await self._wait_until_open()
+        except StopAsyncIteration:
+            raise RuntimeError("the stream is closed") from None
+        if self._closed:
+            raise RuntimeError("the stream is closed")
+        return self
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> _Item:
+        self._check_owner()
+        read = self._read
+        if read is None:
+            raise StopAsyncIteration
+        if self._reading:
+            raise RuntimeError("the stream already has a reader")
+        self._reading = self._started = True
+        try:
+            await self._wait_until_open()
+            if self._closed:
+                raise StopAsyncIteration
+            if self._pending is None:
+                self._pending = asyncio.ensure_future(read())
+                self._pending.add_done_callback(_observe_failure)
+            item = await asyncio.shield(self._pending)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            self._pending = self._read = None
+            if self._closed:
+                raise StopAsyncIteration from None
+            raise
+        finally:
+            self._reading = False
+        self._pending = None
+        if self._closed:
+            raise StopAsyncIteration
+        return item
+
+    async def aclose(self) -> None:
+        """Release the subscription and end any pending read."""
+        self._check_owner()
+        if not self._closed:
+            self._closed = True
+            self._opening = None
+            self._read = None
+            self._pending = None
+            close, self._close_native = self._close_native, None
+            if close is not None:
+                self._closing = asyncio.ensure_future(close())
+                self._closing.add_done_callback(_observe_failure)
+        if self._closing is not None:
+            await asyncio.shield(self._closing)
+
+
+class ResponseStream(Stream["Frame"]):
+    """The open frame subscription returned by Runtime.respond."""
+
+    def __init__(self, native: _native.ResponseSubscription) -> None:
+        super().__init__(native.next_frame, native.close)
+        self._sse: Callable[[], Awaitable[bytes]] | None = native.next_sse
+
+    def as_sse(self) -> Stream[bytes]:
+        """Transfer this subscription to an SSE reader before the first frame is read."""
+        self._check_owner()
+        if self._started or self._closed or self._close_native is None or self._sse is None:
+            raise RuntimeError("choose SSE before reading or closing the response")
+        reader = Stream(self._sse, self._close_native)
+        self._read = self._sse = self._close_native = None
+        self._closed = True
+        return reader
+
+    async def __anext__(self) -> Frame:
+        self._check_owner()
+        self._sse = None
+        return await super().__anext__()
+
+    async def aclose(self) -> None:
+        self._check_owner()
+        self._sse = None
+        await super().aclose()
+
+
+class _Resolver(Protocol):
+    def resolve(self, start: RunStart, /) -> Agent | Awaitable[Agent]: ...
+
+
+class _Observer(Protocol):
+    def run_finished(self, runtime: Runtime, run: FinishedRun, /) -> None | Awaitable[None]: ...
+
+
 class Runtime:
     """The store, the model providers, the agents, and the work in the background (writing
     events, renewing leases, taking over abandoned runs).
@@ -143,12 +389,12 @@ class Runtime:
     `await runtime.shutdown()`. Every setting is keyword-only; one left out takes the framework's
     default. Durations are seconds (`int` or `float`) or a `datetime.timedelta`.
 
-    `observers=`, `gate=`, `may_answer=`, `agent_resolver=`: an `async def` runs on the event loop;
-    a plain `def` runs in a worker thread of the loop's default executor (`asyncio.to_thread`),
-    which has `min(32, os.cpu_count() + 4)` threads; set your own with
-    `loop.set_default_executor(..)` before `start()`. An observer that starts runs
-    (`await runtime.run(..)`) must be an `async def`. Every hook runs in a copy of the context
-    variables taken at `start()`.
+    Async hooks run on the event loop that started this Runtime. Regular functions use a
+    shared pool of up to 32 daemon threads. Each callback receives a fresh copy of the
+    context variables captured by this Runtime at startup. A tool's synchronous gate runs
+    immediately on the calling thread. An observer that awaits Runtime methods uses `async def`.
+    When a tool closure retains its Runtime, use `async with` or explicit shutdown to break
+    the reference cycle through the native Agent and its tools.
 
     `handle_signals=True` (the default): on the main thread, `start()` installs handlers for
     SIGTERM and SIGINT that begin the shutdown (open streams end, runs are handed over) and then
@@ -162,25 +408,37 @@ class Runtime:
         store: MemoryStore | MysqlStore | None = None,
         model_providers: Sequence[OpenAiCompatible | ScriptedProvider] = (),
         agents: Sequence[Agent] = (),
-        agent_resolver: object | None = None,
-        observers: Mapping[str, object] | None = None,
+        agent_resolver: Callable[[RunStart], Agent | Awaitable[Agent]] | _Resolver | None = None,
+        observers: Mapping[str, Callable[[Runtime, FinishedRun], None | Awaitable[None]] | _Observer] | None = None,
         data: Mapping[str, Any] | None = None,
-        gate: Callable[[ToolCall, ToolContext], Any] | None = None,
-        may_answer: Callable[[PendingQuestion, Answer, Author], Any] | None = None,
+        gate: Callable[[ToolCall, ToolContext], GateDecision | Awaitable[GateDecision]] | None = None,
+        may_answer: Callable[[PendingQuestion, Answer, Author], bool | Awaitable[bool]] | None = None,
         context_policy: ContextPolicy | None = None,
         output_speed: OutputSpeed | None = None,
         lease_duration: Seconds | None = None,
         flush_interval: Seconds | None = None,
         client_tool_timeout: Seconds | None = None,
         question_timeout: Seconds | None = None,
+        store_write_timeout: Seconds | None = None,
+        store_retry_for: Seconds | None = None,
+        hook_timeout: Seconds | None = None,
+        tool_timeout: Seconds | None = None,
+        max_parallel_tools: int | None = None,
+        operation_max_model_calls: int | None = None,
+        operation_max_tokens: int | None = None,
+        operation_timeout: Seconds | None = None,
+        retired_observers: Sequence[str] = (),
         shutdown_timeout: Seconds | None = None,
+        observer_retry_for: Seconds | None = None,
         worker_name: str | None = None,
         max_concurrent_runs: int | None = None,
         max_attempts: int | None = None,
         handle_signals: bool = True,
     ) -> None:
+        _native._check_process()
         _list(model_providers, "model_providers", "a provider")
         _list(agents, "agents", "Agent")
+        _list(retired_observers, "retired_observers", "an observer name")
         if observers is not None and not isinstance(observers, Mapping):
             raise TypeError(
                 "observers= is a dict of name to observer: observers={\"feed\": Feed(db)}"
@@ -205,14 +463,28 @@ class Runtime:
             "flush_interval": flush_interval,
             "client_tool_timeout": client_tool_timeout,
             "question_timeout": question_timeout,
+            "store_write_timeout": store_write_timeout,
+            "store_retry_for": store_retry_for,
+            "hook_timeout": hook_timeout,
+            "tool_timeout": tool_timeout,
+            "max_parallel_tools": max_parallel_tools,
+            "operation_max_model_calls": operation_max_model_calls,
+            "operation_max_tokens": operation_max_tokens,
+            "operation_timeout": operation_timeout,
+            "retired_observers": list(retired_observers),
             "shutdown_timeout": shutdown_timeout,
+            "observer_retry_for": observer_retry_for,
             "worker_name": worker_name,
             "max_concurrent_runs": max_concurrent_runs,
             "max_attempts": max_attempts,
         }
         self._handle_signals = handle_signals
         self._native: NativeRuntime | None = None
-        self._state = "new"
+        self._state = _Lifecycle.NEW
+        self._lifecycle = threading.Lock()
+        self._owner: asyncio.AbstractEventLoop | None = None
+        self._starting: asyncio.Future[NativeRuntime | None] | None = None
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._claim: int | None = None
         self._signals = False
         self._warned = False
@@ -223,67 +495,163 @@ class Runtime:
     async def start(self) -> None:
         """Builds the runtime and starts its background work. A setting the framework refuses is
         an `InvalidArgumentError` here; a store is required."""
-        if self._state != "new":
-            raise RuntimeError(
-                "the Runtime was started already" if self._state != "shut down"
-                else "a Runtime that was shut down cannot start again: make a new one"
-            )
-        self._state = "starting"
-        context = contextvars.copy_context()
+        _native._check_process()
+        owner = asyncio.get_running_loop()
+        started: asyncio.Future[NativeRuntime | None] = owner.create_future()
+        with self._lifecycle:
+            if self._state != _Lifecycle.NEW:
+                raise RuntimeError(
+                    "the Runtime was started already" if self._state != _Lifecycle.CLOSED
+                    else "a Runtime that was shut down cannot start again: make a new one"
+                )
+            self._state = _Lifecycle.STARTING
+            self._owner = owner
+            self._starting = started
+        claim = None
         try:
-            claim = _native._claim_home_loop(context)
+            weak = weakref.ref(self)
+            claim = _native._claim_home_loop(contextvars.copy_context(), weak)
+            self._claim = claim
+            native = await _native.start(self._config, weak, claim)
         except BaseException:
-            self._state = "new"
+            if claim is not None:
+                _native._release_home_loop(claim)
+            with self._lifecycle:
+                if self._state == _Lifecycle.STARTING:
+                    self._state = _Lifecycle.NEW
+                self._claim = None
+                self._owner = None
+                self._starting = None
+                self._shutdown_task = None
+            started.set_result(None)
             raise
-        try:
-            native = await _native.start(self._config, weakref.ref(self))
-        except BaseException:
-            _native._release_home_loop(claim)
-            self._state = "new"
-            raise
-        self._native = native
-        self._claim = claim
-        self._state = "started"
+        with self._lifecycle:
+            abandoned = self._state != _Lifecycle.STARTING or self._claim != claim
+            if not abandoned:
+                self._native = native
+                self._state = _Lifecycle.STARTED
+        if abandoned:
+            native._close_now()
+            started.set_result(None)
+            raise RuntimeError("the Runtime's event loop stopped during startup")
         _LIVE.add(self)
-        if self._handle_signals:
-            self._install_signals()
+        try:
+            if self._handle_signals:
+                self._install_signals()
+        except BaseException:
+            self._close()
+            started.set_result(None)
+            raise
+        else:
+            started.set_result(native)
+        finally:
+            self._starting = None
 
     async def shutdown(self) -> None:
-        """Ends this process's part: first its subscriptions, so open SSE responses end; then the
-        runs, which are handed over to another process; then the background work. Python tools
-        still run while it waits. Calling it again is fine."""
-        native = self._native
+        """End subscriptions, hand over runs, and stop background work. Concurrent calls
+        share one shutdown on the start loop, including calls from another running loop."""
+        _native._check_process()
+        with self._lifecycle:
+            owner = self._owner
+            generation = self._claim
+            if owner is None or self._state == _Lifecycle.CLOSED:
+                return
+        loop = asyncio.get_running_loop()
+        if owner is loop:
+            await self._shutdown_on_owner()
+        elif owner.is_running():
+            work = self._shutdown_on_owner()
+            try:
+                shutdown = asyncio.run_coroutine_threadsafe(work, owner)
+            except RuntimeError:
+                work.close()
+                if owner.is_running():
+                    raise
+                self._owner_lost(generation)
+                return
+            joined = asyncio.wrap_future(shutdown)
+            while not joined.done():
+                await asyncio.wait((joined,), timeout=0.25)
+                if not owner.is_running() and not joined.done():
+                    self._owner_lost(generation)
+                    return
+            await joined
+        else:
+            self._owner_lost(generation)
+
+    async def _shutdown_on_owner(self) -> None:
+        if self._state == _Lifecycle.CLOSED:
+            return
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(
+                self._finish_shutdown(self._starting, self._native)
+            )
+        await asyncio.shield(self._shutdown_task)
+
+    async def _finish_shutdown(
+        self, starting: asyncio.Future[NativeRuntime | None] | None, native: NativeRuntime | None
+    ) -> None:
+        if starting is not None:
+            native = await asyncio.shield(starting)
         if native is None:
             return
-        if self._handle_signals:
-            self._warn_if_replaced(stacklevel=3)
-        await native.shutdown()
-        self._restore_signals()
-        if self._claim is not None:
-            _native._release_home_loop(self._claim)
-            self._claim = None
-        self._state = "shut down"
-        _LIVE.discard(self)
+        try:
+            if self._handle_signals:
+                self._warn_if_replaced(stacklevel=3)
+            await native.shutdown()
+        except BaseException:
+            self._close()
+            raise
+        self._release_registration()
 
-    def _close(self) -> None:
-        """Stops the engine at once, without waiting for its runs (a Runtime collected or left
-        started at exit, brief 2.10, ruling P2)."""
-        if self._state != "started" or self._native is None:
-            return
-        self._state = "shut down"
-        _LIVE.discard(self)
-        self._native._close_now()
-        self._restore_signals()
-        if self._claim is not None:
-            _native._release_home_loop(self._claim)
-            self._claim = None
-
-    def __del__(self) -> None:
-        # A Runtime collected without shutdown() must not leave its engine running (brief 2.10).
-        # A constructor that raised leaves no attributes.
-        if getattr(self, "_state", None) != "started" or self._native is None:
+    def _release_registration(self) -> None:
+        with self._lifecycle:
+            claim, self._claim = self._claim, None
+        if claim is None:
             return
         try:
+            self._config.clear()
+            if self._native is not None:
+                self._native._release_callbacks()
+            self._restore_signals()
+        finally:
+            _native._release_home_loop(claim)
+            _LIVE.discard(self)
+            with self._lifecycle:
+                self._state = _Lifecycle.CLOSED
+                self._owner = None
+                self._starting = None
+                self._shutdown_task = None
+
+    def _owner_lost(self, generation: int | None) -> None:
+        with self._lifecycle:
+            if self._claim != generation or self._state not in (_Lifecycle.STARTING, _Lifecycle.STARTED):
+                return
+            self._state = _Lifecycle.CLOSING
+        log.error("the Runtime's event loop stopped; handing its runs over")
+        try:
+            if self._native is not None:
+                self._native._close_now()
+        finally:
+            self._release_registration()
+
+    def _close(self) -> None:
+        """Immediately release a collected Runtime or one whose owner loop stopped."""
+        native = self._native
+        if native is None or self._state != _Lifecycle.STARTED:
+            return
+        try:
+            native._close_now()
+        finally:
+            self._release_registration()
+
+    def __del__(self) -> None:
+        # A Runtime collected without shutdown() must not leave its engine running.
+        # A constructor that raised leaves no attributes.
+        if getattr(self, "_state", None) != _Lifecycle.STARTED or self._native is None:
+            return
+        try:
+            _native._check_process()
             log.warning(
                 "a Runtime was garbage-collected without shutdown(); its engine stops now "
                 "without waiting for its runs: call await runtime.shutdown()"
@@ -305,17 +673,20 @@ class Runtime:
         await self.shutdown()
 
     def _rt(self) -> NativeRuntime:
+        _native._check_process()
         native = self._native
         if native is None:
             raise RuntimeError(
                 "the Runtime is not started: await runtime.start(), or use "
                 "async with Runtime(..) as runtime:"
             )
+        if self._state == _Lifecycle.STARTED and asyncio.get_running_loop() is not self._owner:
+            raise RuntimeError("call the Runtime on the event loop that started it")
         # After shutdown the facade answers: reads still work, anything that would start work is
         # `ShutDownError`, as it is for a call that races the shutdown.
         return native
 
-    # ---- signals (brief 2.10) ----
+    # ---- signals ----
 
     def _install_signals(self) -> None:
         if threading.current_thread() is not threading.main_thread():
@@ -347,42 +718,85 @@ class Runtime:
             self._streams_checked = True
             self._warn_if_replaced(stacklevel=4)
 
-    # ---- methods (brief 3.3) ----
+    # ---- methods ----
 
-    async def receive(self, thread: str, request: Mapping[str, Any] | bytes | str, *, by: Author) -> Received:
+    async def respond(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str, after: int | None = None) -> ResponseStream:
+        """Atomically accept input and reserve work for new messages, then open the response stream."""
+        body = dict(request) if isinstance(request, Mapping) else request
+        native = await self._rt().respond(thread, agent, body, by, after)
+        return ResponseStream(native)
+
+    async def worker_status(self) -> WorkerStatus:
+        """Read ownership, write progress and the undelivered observer count."""
+        return await self._rt().worker_status()
+
+    def is_ready(self) -> bool:
+        """True while the worker can execute runs and deliver events."""
+        return self._state == _Lifecycle.STARTED and self._native is not None and self._native.is_ready()
+
+    async def respond_thread(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str, after: int | None = None) -> ResponseStream:
+        """Accept the request and stream the whole conversation through idle."""
+        body = dict(request) if isinstance(request, Mapping) else request
+        native = await self._rt().respond(thread, agent, body, by, after, True)
+        return ResponseStream(native)
+
+    async def prune_history(self, *, inactive_grants_before: datetime | None = None, completed_model_calls_before: datetime | None = None, max_rows: int = 1000) -> int:
+        """Remove up to max_rows unreferenced grants and settled model calls, returning their count."""
+        return await self._rt().prune_history(inactive_grants_before, completed_model_calls_before, max_rows)
+
+    async def purge_standalone(self, root: str, *, finished_before: datetime, max_rows: int = 1000) -> bool:
+        """Remove one batch from a completed standalone execution; True means more rows remain."""
+        return await self._rt().purge_standalone(root, finished_before, max_rows)
+
+    async def receive(self, thread: str, request: Mapping[str, Any] | bytes | str, *, by: str) -> Received:
         """Takes one AG-UI request whole: the answers of `resume`, client tool results and the
         person's new messages, with `by` as their author, all or nothing; queues the runs the
         answers and results carry on. `request` is the request as a dict, or the body as
         `bytes` or `str` (`await request.body()`, which also reads a body sent without a JSON
         `Content-Type`). Which agent answers the new messages is the application's choice
         (`received.messages`)."""
-        result: Received = await self._rt().receive(thread, request, by)
+        body = dict(request) if isinstance(request, Mapping) else request
+        result: Received = await self._rt().receive(thread, body, by)
         return result
 
     async def run(
         self,
-        thread: str,
-        agent: str,
+        thread: str | None = None,
+        agent: str | None = None,
         *,
+        threadless: bool = False,
         messages: Sequence[Message] = (),
         client_tools: Sequence[Mapping[str, Any]] | None = None,
-        requested_by: Author | None = None,
+        requested_by: str | None = None,
         run_id: str | None = None,
         starts_after: str | None = None,
         skills: Sequence[str] = (),
         output_speed: OutputSpeed | None = None,
     ) -> RunHandle:
-        """Starts a run, or queues it behind the thread's running run, or merges it into the same
-        person's running run of the same agent. Returns at once; the run goes on whether the
-        handle is kept or not. `client_tools` left out: the run takes the client tools of the run
-        it continues; a list, an empty one too, is what it offers."""
+        """Start a run in a conversation, or use `threadless=True` for an independent run.
+
+        A conversation run can queue or merge with an active run. An independent run reads
+        the supplied messages, agent instructions, and custom context sources. Independent runs
+        skip the built-in `RecentRuns` conversation history. Supply a stable `run_id` to retry
+        the same request or reconnect later. The handle can be dropped in either mode.
+        """
+        if agent is None:
+            raise TypeError("run() requires an agent")
+        if not isinstance(threadless, bool):
+            raise TypeError("threadless must be a bool")
+        if (thread is None) != threadless:
+            raise TypeError("run() requires exactly one of thread or threadless=True")
+        tool_specs = None
         if client_tools is not None:
             _list(client_tools, "client_tools", "dict")
+            tool_specs = [
+                dict(spec) if isinstance(spec, Mapping) else spec for spec in client_tools
+            ]
         handle: RunHandle = await self._rt().run(
             thread,
             agent,
             messages=messages,
-            client_tools=client_tools,
+            client_tools=tool_specs,
             requested_by=requested_by,
             run_id=run_id,
             starts_after=starts_after,
@@ -396,8 +810,9 @@ class Runtime:
         seq: int = await self._rt().append(thread, messages)
         return seq
 
-    async def answer(self, thread: str, answers: Sequence[Answer], *, by: Author) -> RunHandle:
-        """Answers questions as `by`. Returns the handle of the run that carries the first answer
+    async def answer(self, thread: str | RunHandle | RunRef, answers: Sequence[Answer], *, by: str) -> RunHandle:
+        """Answer questions in a conversation or on the run named by a handle or reference.
+        Returns the handle of the run that carries the first answer
         on. `QuestionNotPendingError` for a question that is closed or unknown,
         `AnswerNotAllowedError` when `by` may not answer it; then nothing is stored."""
         if isinstance(answers, Answer):
@@ -418,11 +833,17 @@ class Runtime:
         questions and its calls that wait."""
         await self._rt().cancel(run)
 
-    async def run_handle(self, thread: str, run_id: str) -> RunHandle:
-        """The handle of a run that exists, by its ids, also one another process started or that
-        has ended: `wait()` and `current_status()` work on it. `RunNotFoundError` when the thread
-        or the run is not there."""
-        handle: RunHandle = await self._rt().run_handle(thread, run_id)
+    async def run_handle(
+        self, thread: str | None = None, run_id: str | None = None, *, root_run_id: str | None = None
+    ) -> RunHandle:
+        """Read an existing run from this Runtime's store, including a completed run.
+
+        Pass `thread, run_id` for a conversation run and `run_id=...` for an independent run.
+        For an independent continuation, also pass its reference's `root_run_id`.
+        """
+        if run_id is None:
+            raise TypeError("run_handle() requires a run_id")
+        handle: RunHandle = await self._rt().run_handle(thread, run_id, root_run_id)
         return handle
 
     async def cancel_thread(self, thread: str) -> None:
@@ -436,16 +857,17 @@ class Runtime:
         after: int | None = None,
         beginning: bool = False,
         until_idle: bool = False,
-    ) -> AsyncIterator[Frame]:
+    ) -> Stream[Frame]:
         """The thread's events, as `Frame`s, from the current state (the default), from after the
-        event `after`, or from the beginning; `until_idle=True` ends it when the thread is idle.
-        Not awaited: iterate it with `async for`. Stopping or dropping it ends only this
-        subscriber."""
+        event `after`, or from the beginning. `until_idle=True` ends it when the thread is idle.
+        Registration starts at this call. Await `stream.open()` to wait for it, or use `async for`.
+        Closing or dropping the stream releases the subscription."""
         if after is not None and beginning:
             raise TypeError("subscribe() takes after= or beginning=True, not both")
         native = self._rt()
         self._check_streams()
-        return _items(native.subscribe(thread, after, beginning, until_idle))
+        source, opening = native.subscribe(thread, after, beginning, until_idle)
+        return Stream(source.next_frame, source.close, opening)
 
     def sse(
         self,
@@ -454,29 +876,29 @@ class Runtime:
         after: int | None = None,
         beginning: bool = False,
         until_idle: bool = False,
-    ) -> AsyncIterator[bytes]:
-        """The same events as SSE text, ready for a streaming response:
-        `StreamingResponse(runtime.sse(..), media_type="text/event-stream", headers=SSE_HEADERS)`.
-        A keep-alive comment is sent after 15 s of silence."""
+    ) -> Stream[bytes]:
+        """The same events as SSE bytes, with a keep-alive comment after 15 s of silence.
+        Await `runtime.sse(...).open()` to surface registration errors before sending headers."""
         if after is not None and beginning:
             raise TypeError("sse() takes after= or beginning=True, not both")
         native = self._rt()
         self._check_streams()
-        return _chunks(native.sse(thread, after, beginning, until_idle))
+        source, opening = native.subscribe(thread, after, beginning, until_idle)
+        return Stream(source.next_sse, source.close, opening)
 
-    def watch(self, threads: Sequence[str]) -> AsyncIterator[ThreadUpdated]:
-        """One `ThreadUpdated` each time one of the threads' last event sequence number rises. It
-        ends only at `shutdown()` or when dropped."""
+    def watch(self, threads: Sequence[str]) -> Stream[ThreadUpdated]:
+        """Watch each thread from its current head. A deletion is its final update.
+        The watch stays open until closed, dropped, or the runtime shuts down."""
         _list(threads, "threads", "str")
         native = self._rt()
         self._check_streams()
-        return _items(native.watch(threads))
+        source, opening = native.watch(threads)
+        return Stream(source.next_update, source.close, opening)
 
-    async def snapshot(self, thread: str) -> dict[str, Any]:
-        """The conversation as people see it, as a dict in the AG-UI shape: `"messages"` (AG-UI
-        message dicts), `"pending_questions"` (the questions still open), `"state"`."""
-        snapshot: dict[str, Any] = await self._rt().snapshot(thread)
-        return snapshot
+    async def snapshot(self, thread: str) -> ThreadSnapshot:
+        """The visible conversation with AG-UI keys `threadId`, `messages`, `pendingQuestions`
+        and optional `state`."""
+        return await self._rt().snapshot(thread)
 
     async def stored_messages(self, thread: str) -> list[StoredMessage]:
         """Every stored message of the thread, hidden ones too."""
@@ -503,7 +925,7 @@ class Runtime:
     async def grants(
         self,
         *,
-        granted_by: Author | None = None,
+        granted_by: str | None = None,
         agent: str | None = None,
         thread: str | None = None,
         include_revoked: bool = False,
@@ -519,9 +941,9 @@ class Runtime:
         agent: str,
         key: str,
         *,
-        granted_by: Author,
+        granted_by: str,
         account: str | None = None,
-        requested_by: Author | None = None,
+        requested_by: str | None = None,
         any_requester: bool = False,
         thread: str | None = None,
         every_thread: bool = False,
@@ -542,7 +964,7 @@ class Runtime:
         )
         return grant
 
-    async def revoke_grant(self, grant_id: int, *, by: Author) -> None:
+    async def revoke_grant(self, grant_id: int, *, by: str) -> None:
         """Revokes a remembered approval; one that is revoked or unknown is fine."""
         await self._rt().revoke_grant(grant_id, by)
 
@@ -556,16 +978,3 @@ class Runtime:
 
     def __repr__(self) -> str:
         return f"<stonetread.Runtime {self._state}>"
-
-
-async def _items(batches: AsyncIterator[list[Any]]) -> AsyncIterator[Any]:
-    """The items of a native iterator's batches, one by one."""
-    async for batch in batches:
-        for item in batch:
-            yield item
-
-
-async def _chunks(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-    """The SSE chunks of a native iterator; closing this drops it, and so the subscription."""
-    async for chunk in chunks:
-        yield chunk

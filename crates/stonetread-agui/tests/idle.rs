@@ -1,6 +1,5 @@
-//! Group B, the end (brief 3.3 b23..b29): `until_idle` on logs written by hand. The "has not
-//! ended yet" checks run on a manual tailer and assert after a number of ticks, not after a pause
-//! (brief section 3, "No timing-dependent asserts"); the others use the background loop.
+//! Checks `until_idle` against fixture logs. Tests that assert a stream is still open tick the
+//! tailer manually. The others use the background loop.
 #![allow(clippy::unwrap_used)]
 
 mod support;

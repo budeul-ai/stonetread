@@ -73,7 +73,7 @@ impl<P: ModelProvider> Recorder<P> {
             .collect();
         let line = serde_json::json!({
             "worker": self.worker,
-            "at": stonetread::chrono::Utc::now().to_rfc3339(),
+            "at": stonetread::time::UtcDateTime::now().format(&stonetread::time::format_description::well_known::Rfc3339).expect("formatting a UTC timestamp"),
             "model": request.model,
             "tools": request.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
             "max_tokens": request.params.max_tokens,

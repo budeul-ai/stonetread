@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde_json::json;
 use stonetread_core::{
-    Answer, AppGateFn, Author, ErrorCode, Gate, Outcome, RunsOn, ThreadId, Tool, ToolCall,
-    ToolCallStatus, ToolError,
+    Answer, AppGateFn, Author, ErrorCode, ExecutionScope, GateDecision, Outcome, RunsOn, Tool,
+    ToolCall, ToolCallStatus, ToolError,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::engine::{Pods, agent_with, interrupts, offered, result_in};
-use support::{Era, server, toolset};
+use support::{server, toolset};
 
 fn jiyoung() -> Author {
     Author::user("jiyoung")
@@ -32,8 +32,8 @@ fn minsu() -> Author {
     Author::user("minsu")
 }
 
-fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> Gate {
-    Gate::Open
+fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> GateDecision {
+    GateDecision::Open
 }
 
 fn echo_then(text: &str) -> ScriptedProvider {
@@ -44,7 +44,7 @@ fn echo_then(text: &str) -> ScriptedProvider {
 
 #[tokio::test]
 async fn the_model_sees_the_tools_by_full_name_and_the_snapshot_fixes_them_with_the_revision() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = ScriptedProvider::new().then_text("nothing to do");
     let pods = Pods::start(1, &model, move || {
@@ -56,7 +56,7 @@ async fn the_model_sees_the_tools_by_full_name_and_the_snapshot_fixes_them_with_
         )
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let run = pods.run(&t, "minsu").await;
     run.wait().await.unwrap();
 
@@ -86,7 +86,7 @@ async fn the_model_sees_the_tools_by_full_name_and_the_snapshot_fixes_them_with_
 
 #[tokio::test]
 async fn a_toolset_tool_with_a_server_tools_name_fails_the_run_with_tool_name_conflict() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = ScriptedProvider::new();
     let pods = Pods::start(1, &model, move || {
@@ -102,7 +102,7 @@ async fn a_toolset_tool_with_a_server_tools_name_fails_the_run_with_tool_name_co
             .unwrap()
     })
     .await;
-    let result = pods.run_to_end(&ThreadId::from("t"), "minsu").await;
+    let result = pods.run_to_end(&ExecutionScope::from("t"), "minsu").await;
 
     match result.outcome {
         Outcome::Failed(error) => assert_eq!(error.code(), ErrorCode::ToolNameConflict),
@@ -113,7 +113,7 @@ async fn a_toolset_tool_with_a_server_tools_name_fails_the_run_with_tool_name_co
 
 #[tokio::test]
 async fn a_toolset_that_cannot_be_listed_leaves_the_run_without_it_and_the_snapshot_says_so() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     server.stop().await;
     let url = server.url.clone();
     let model = ScriptedProvider::new().then_text("I have no tools");
@@ -121,7 +121,7 @@ async fn a_toolset_that_cannot_be_listed_leaves_the_run_without_it_and_the_snaps
         agent_with(toolset(&url).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let run = pods.run(&t, "minsu").await;
     let result = run.wait().await.unwrap();
 
@@ -137,7 +137,10 @@ async fn a_toolset_that_cannot_be_listed_leaves_the_run_without_it_and_the_snaps
     pods.assert_script_used();
 }
 
-fn app_gate(seen: Arc<Mutex<Vec<ToolCall>>>, decide: fn(&ToolCall) -> Gate) -> Arc<AppGateFn> {
+fn app_gate(
+    seen: Arc<Mutex<Vec<ToolCall>>>,
+    decide: fn(&ToolCall) -> GateDecision,
+) -> Arc<AppGateFn> {
     Arc::new(move |call: ToolCall, _cx| {
         let gate = decide(&call);
         seen.lock().unwrap().push(call);
@@ -149,7 +152,7 @@ fn app_gate(seen: Arc<Mutex<Vec<ToolCall>>>, decide: fn(&ToolCall) -> Gate) -> A
 /// is the application's, and it sees the call's toolset and account.
 #[tokio::test]
 async fn the_applications_gate_can_ask_for_a_call_the_toolsets_gate_opens() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let model = echo_then("done");
@@ -166,12 +169,12 @@ async fn the_applications_gate_can_ask_for_a_call_the_toolsets_gate_opens() {
             )
         },
         Some(app_gate(seen.clone(), |call| match call.runs_on {
-            RunsOn::Toolset => Gate::approval("The application asks first."),
-            _ => Gate::Open,
+            RunsOn::Toolset => GateDecision::approval("The application asks first."),
+            _ => GateDecision::Open,
         })),
     )
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let asked = interrupts(&pods.run_to_end(&t, "minsu").await);
 
     assert_eq!(asked[0].message, "The application asks first.");
@@ -192,7 +195,7 @@ async fn the_applications_gate_can_ask_for_a_call_the_toolsets_gate_opens() {
 
 #[tokio::test]
 async fn the_applications_gate_can_refuse_a_toolset_call_and_nothing_is_sent() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = echo_then("refused");
     let pods = Pods::start_with_gate(
@@ -200,11 +203,11 @@ async fn the_applications_gate_can_refuse_a_toolset_call_and_nothing_is_sent() {
         &model,
         move || agent_with(toolset(&url).gate(open).build().unwrap()),
         Some(app_gate(Arc::default(), |_| {
-            Gate::deny("toolsets are closed")
+            GateDecision::deny("toolsets are closed")
         })),
     )
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
 
     let call = pods.call_of(&t, "ext__echo").await;
@@ -221,7 +224,7 @@ async fn the_applications_gate_can_refuse_a_toolset_call_and_nothing_is_sent() {
 /// for the run may not, and nothing is sent until the owner does.
 #[tokio::test]
 async fn only_the_accounts_owner_may_approve_its_calls() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = echo_then("done");
     let pods = Pods::start(1, &model, move || {
@@ -234,7 +237,7 @@ async fn only_the_accounts_owner_may_approve_its_calls() {
         )
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let asked = interrupts(&pods.run_to_end(&t, "minsu").await);
 
     let Err(refused) = pods
@@ -260,7 +263,7 @@ async fn only_the_accounts_owner_may_approve_its_calls() {
 
 #[tokio::test]
 async fn a_call_its_gate_opened_still_records_the_account() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = echo_then("done");
     let pods = Pods::start(1, &model, move || {
@@ -273,7 +276,7 @@ async fn a_call_its_gate_opened_still_records_the_account() {
         )
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
 
     let call = pods.call_of(&t, "ext__echo").await;
@@ -285,9 +288,9 @@ async fn a_call_its_gate_opened_still_records_the_account() {
 /// An approved call, then something changes before it runs.
 async fn approved_then(
     server: &support::Server,
-    gate: Option<fn(&stonetread_core::ToolsetTool, &stonetread_core::ToolContext) -> Gate>,
+    gate: Option<fn(&stonetread_core::ToolsetTool, &stonetread_core::ToolContext) -> GateDecision>,
     change: impl FnOnce(),
-) -> (Pods, ThreadId) {
+) -> (Pods, ExecutionScope) {
     let url = server.url.clone();
     let model = echo_then("not sent");
     let pods = Pods::start(1, &model, move || {
@@ -298,7 +301,7 @@ async fn approved_then(
         agent_with(builder.build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let asked = interrupts(&pods.run_to_end(&t, "minsu").await);
     change();
     pods.a()
@@ -313,7 +316,7 @@ async fn approved_then(
 
 #[tokio::test]
 async fn an_approved_call_whose_tool_the_server_removed_is_not_sent() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let state = server.state.clone();
     let (pods, t) = approved_then(&server, None, move || {
         state.tools.lock().unwrap().retain(|name| name != "echo");
@@ -334,14 +337,17 @@ async fn an_approved_call_whose_tool_the_server_removed_is_not_sent() {
 /// gate again and its refusal stands.
 #[tokio::test]
 async fn an_approved_call_is_not_sent_when_its_gate_now_refuses() {
-    fn gate(_tool: &stonetread_core::ToolsetTool, cx: &stonetread_core::ToolContext) -> Gate {
+    fn gate(
+        _tool: &stonetread_core::ToolsetTool,
+        cx: &stonetread_core::ToolContext,
+    ) -> GateDecision {
         if cx.approved_by().is_some() {
-            Gate::deny("closed for the night")
+            GateDecision::deny("closed for the night")
         } else {
-            Gate::approval("Run it?")
+            GateDecision::approval("Run it?")
         }
     }
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let (pods, t) = approved_then(&server, Some(gate), || {}).await;
 
     let call = pods.call_of(&t, "ext__echo").await;
@@ -358,7 +364,7 @@ async fn an_approved_call_is_not_sent_when_its_gate_now_refuses() {
 /// last list it read (`stale`), so the re-check passes, and the call itself cannot be sent.
 #[tokio::test]
 async fn an_approved_call_for_a_server_that_went_down_is_not_sent() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let stopping = server.state.clone();
     let url = server.url.clone();
     let model = echo_then("the server is down");
@@ -366,7 +372,7 @@ async fn an_approved_call_for_a_server_that_went_down_is_not_sent() {
         agent_with(toolset(&url).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let asked = interrupts(&pods.run_to_end(&t, "minsu").await);
     server.stop().await;
     pods.a()
@@ -443,7 +449,7 @@ async fn a_taker_keeps_the_snapshots_tool_list_and_asks_for_credentials_again() 
         }
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let run = pods.run(&t, "minsu").await;
     wait_until("the call to reach the server", || {
         let sent = server.count("tools/call");

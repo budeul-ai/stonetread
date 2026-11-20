@@ -1,4 +1,4 @@
-"""The bridge between tokio and asyncio (brief 2.3 to 2.6, 5.5): where each kind of hook runs,
+"""The bridge between tokio and asyncio: where each kind of hook runs,
 context variables, cancellation both ways, the home loop."""
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from stonetread import (
     Answer,
     ContextAddition,
     FinishedRun,
-    Gate,
+    GateDecision,
     MemoryStore,
     Message,
     PendingQuestion,
@@ -115,21 +115,28 @@ async def test_a_hook_without_a_home_loop_says_to_start_a_runtime() -> None:
 
 @pytest.mark.asyncio
 async def test_dropping_the_rust_future_cancels_an_async_hook() -> None:
-    state = {"cancelled": False}
+    entered, cancelled = asyncio.Event(), asyncio.Event()
 
-    async def coro(_: int) -> None:
+    @tool
+    async def wait_for_stop() -> str:
+        """Wait until the caller cancels."""
+        entered.set()
         try:
-            await asyncio.sleep(5)
+            await asyncio.Future[None]()
         except asyncio.CancelledError:
-            state["cancelled"] = True
+            cancelled.set()
             raise
+        return "finished"
 
-    async with home():
-        assert await _native._call_soon(coro, 0, 0.05) == "timed-out"
-        await wait_until(lambda: state["cancelled"])
+    calling = asyncio.create_task(wait_for_stop.call(tool_context("a"), {}))
+    await asyncio.wait_for(entered.wait(), 5)
+    calling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await calling
+    await asyncio.wait_for(cancelled.wait(), 5)
 
 
-# ---- where each kind of hook runs (ruling 7.9) ----
+# ---- where each kind of hook runs ----
 
 
 @pytest.mark.asyncio
@@ -210,9 +217,9 @@ def _app_gate(record: Callable[[], None]) -> Any:
         """연다."""
         return "ok"
 
-    def gate(call: ToolCall, ctx: ToolContext) -> Gate:
+    def gate(call: ToolCall, ctx: ToolContext) -> GateDecision:
         record()
-        return Gate.open()
+        return GateDecision.open()
 
     return runtime(Call("gated", {}), Text("끝"), tools=[gated], gate=gate), ask
 
@@ -375,7 +382,7 @@ async def test_a_context_variable_a_hook_sets_does_not_reach_the_next_call() -> 
     assert seen == ["unset"]
 
 
-# ---- cancellation (brief 2.6) ----
+# ---- cancellation ----
 
 
 @pytest.mark.asyncio
@@ -475,7 +482,7 @@ async def test_a_tool_raising_tool_stopped_is_recorded_cancelled() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_tool_ending_in_cancelled_error_while_not_stopped_failed() -> None:
+async def test_external_tool_cancellation_records_an_unknown_outcome() -> None:
     @tool
     async def cancelled() -> str:
         """취소된다."""
@@ -483,7 +490,9 @@ async def test_a_tool_ending_in_cancelled_error_while_not_stopped_failed() -> No
 
     async with runtime(Call("cancelled", {}), Text("끝"), tools=[cancelled]) as (rt, model):
         await ask(rt)
-        assert tool_messages(model.requests[1].messages) == ["Error: the tool was cancelled"]
+        [message] = tool_messages(model.requests[1].messages)
+        assert "result of this call is unknown" in message
+        assert "cancelled by its event loop" in message
 
 
 @pytest.mark.asyncio
@@ -534,7 +543,7 @@ async def test_shutdown_ends_the_wait_for_a_def_tool_that_does_not_stop() -> Non
     await wait_until(lambda: finished == ["done"])
 
 
-# ---- the home loop (brief 2.4) ----
+# ---- the home loop ----
 
 
 @pytest.mark.asyncio
@@ -643,7 +652,7 @@ async def test_a_direct_tool_call_runs_on_the_callers_loop() -> None:
     assert seen["def"] != loop_thread
 
 
-# ---- a hook that never returns, and a Runtime collected without shutdown() (brief 2.6, 2.10) ----
+# ---- a hook that never returns, and a Runtime collected without shutdown() ----
 
 
 @pytest.mark.parametrize("where", ["application gate", "context source"])
@@ -728,11 +737,11 @@ async def test_a_runtime_in_a_cycle_through_a_hook_is_collected(caplog: pytest.L
 
     app = App()
 
-    async def gate(call: ToolCall, ctx: ToolContext) -> Gate:
+    async def gate(call: ToolCall, ctx: ToolContext) -> GateDecision:
         # The gate reaches the Runtime through the application (`app.runtime`): a cycle that
         # passes through the engine, which the collector sees through NativeRuntime.__traverse__.
         app.gated.append(call.name)
-        return Gate.open()
+        return GateDecision.open()
 
     hold = Hold()
     app.runtime, model, run = await held_runtime(hold, gate=gate)

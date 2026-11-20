@@ -1,4 +1,4 @@
-"""Stubs of the native module `stonetread._native` (phase 9 brief 5.7). The public names are
+"""Stubs of the native module `stonetread._native`. The public names are
 re-exported by `stonetread`, `stonetread.tools`, `stonetread.mcp` and `stonetread.testing`.
 
 Native methods that do work return an `asyncio.Future` of the running loop (`Awaitable[T]`);
@@ -6,14 +6,16 @@ those an application calls directly (`run.wait()`, `ctx.cancelled()`, `ctx.post_
 `tool.call(..)`, `store.migrate()`) return a coroutine, so `asyncio.create_task` takes them.
 """
 
+import asyncio
 import contextvars
 import datetime
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from typing import Any, ClassVar, Literal, final
+from typing import Any, ClassVar, Literal, Never, Protocol, final, overload
 
 from ._records import (
     Author,
+    ContextAddition,
     CredentialRequest,
     Frame,
     Grant,
@@ -27,7 +29,9 @@ from ._records import (
     RunSummary,
     ScriptedRequest,
     StoredMessage,
+    ThreadSnapshot,
     ThreadUpdated,
+    WorkerStatus,
     ToolsetCall,
     ToolsetTool,
 )
@@ -37,7 +41,7 @@ __all__ = [
     "Answer",
     "Compaction",
     "ContextPolicy",
-    "Gate",
+    "GateDecision",
     "McpToolset",
     "MemoryStore",
     "ModelParams",
@@ -48,24 +52,27 @@ __all__ = [
     "OutputSpeed",
     "RecentRuns",
     "RunHandle",
+    "Pause",
     "ScriptedProvider",
     "ScriptedToolset",
     "Skill",
-    "SseChunks",
-    "SubscriptionBatches",
+    "SkillToolset",
+    "load_skills_from_dir",
+    "ResponseSubscription",
     "SummaryPolicy",
     "Tool",
     "ToolContext",
     "ToolEvent",
-    "WatchBatches",
+    "WatchSubscription",
     "_call_soon",
     "_finalize",
     "_claim_home_loop",
+    "_check_process",
     "_live_runtimes",
     "_release_home_loop",
     "ask_user",
     "error_codes",
-    "message_activity",
+    "last_event_id",
     "message_assistant",
     "message_reasoning",
     "message_tool",
@@ -87,8 +94,9 @@ _AuthorLike = str | Author
 def error_codes() -> list[str]:
     """Every error code of core, in order."""
 
-def _claim_home_loop(context: contextvars.Context) -> int: ...
-def _release_home_loop(generation: int) -> None: ...
+def _check_process() -> None: ...
+def _claim_home_loop(context: contextvars.Context, runtime: Any = None) -> int: ...
+def _release_home_loop(claim: int) -> None: ...
 def _live_runtimes() -> int: ...
 def _call_soon(f: Callable[[Any], Any], arg: Any, timeout: float | None = None) -> Awaitable[str]: ...
 def _finalize() -> None: ...
@@ -99,7 +107,7 @@ def message_user(content: str, author: _AuthorLike | None = None, id: str | None
 def message_assistant(content: str, author: _AuthorLike | None = None, id: str | None = None) -> Message: ...
 def message_tool(tool_call_id: str, content: str, id: str | None = None) -> Message: ...
 def message_reasoning(content: str, id: str | None = None) -> Message: ...
-def message_activity(kind: str, content: Mapping[str, Any], id: str | None = None) -> Message: ...
+
 
 # ---- policies and model settings ----
 
@@ -149,7 +157,9 @@ class ContextPolicy:
     """What a run reads of its thread. A field left out takes the framework's default."""
 
     __hash__: ClassVar[None]  # type: ignore[assignment]
-    def __new__(cls, compaction: Compaction | None = None, run_summary: SummaryPolicy | None = None) -> ContextPolicy: ...
+    def __new__(cls, compaction: Compaction | None = None, run_summary: SummaryPolicy | None = None, *, tool_result_limit: int | None = None) -> ContextPolicy: ...
+    @property
+    def tool_result_limit(self) -> int: ...
     @property
     def compaction(self) -> Compaction: ...
     @property
@@ -261,6 +271,12 @@ def qwen_cloud(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAiCompat
 _ScriptItem = Any  # Text | Call | Reply (stonetread.testing)
 
 @final
+class Pause:
+    def __new__(cls) -> Pause: ...
+    def entered(self) -> Coroutine[Any, Any, None]: ...
+    def release(self) -> None: ...
+
+@final
 class ScriptedProvider:
     """A model that answers each request with the next reply of a script, for tests."""
 
@@ -283,6 +299,9 @@ class ScriptedProvider:
 
 # ---- agents, skills ----
 
+class _ContextSource(Protocol):
+    def before_run(self, start: RunStart, /) -> ContextAddition | None | Awaitable[ContextAddition | None]: ...
+
 @final
 class RecentRuns:
     """The summaries of finished runs in these threads, given to each run as hidden messages."""
@@ -300,7 +319,7 @@ class Skill:
         body: str | None = None,
         *,
         preload: bool = False,
-        load: Callable[[], Any] | None = None,
+        load: Callable[[], str | Awaitable[str]] | None = None,
     ) -> Skill: ...
     @staticmethod
     def from_dir(path: str | os.PathLike[str]) -> Skill:
@@ -317,6 +336,20 @@ class Skill:
     def fingerprint(self) -> str | None: ...
 
 @final
+class SkillToolset:
+    """Bind local tools and remote toolsets to the activation of one skill."""
+    def __new__(cls, skill: Skill, *, tools: Sequence[Tool] | None = None,
+                toolsets: Sequence[McpToolset | ScriptedToolset] | None = None) -> SkillToolset: ...
+    @property
+    def skill(self) -> Skill: ...
+    @property
+    def tools(self) -> list[str]: ...
+    @property
+    def toolsets(self) -> list[str]: ...
+
+def load_skills_from_dir(path: str | os.PathLike[str]) -> list[Skill]: ...
+
+@final
 class Agent:
     """An agent: its key, its model, its instructions, its tools. Checked when it is made."""
 
@@ -325,13 +358,13 @@ class Agent:
         key: str,
         *,
         name: str | None = None,
-        model: str | None = None,
+        model: str,
         params: ModelParams | None = None,
         instructions: str | Sequence[str | Instruction] | None = None,
         tools: Sequence[Tool] | None = None,
-        toolsets: Sequence[McpToolset | ScriptedToolset] | None = None,
+        toolsets: Sequence[McpToolset | ScriptedToolset | SkillToolset] | None = None,
         skills: Sequence[Skill] | None = None,
-        context_sources: Sequence[RecentRuns | Any] | None = None,
+        context_sources: Sequence[RecentRuns | _ContextSource | Callable[[RunStart], ContextAddition | None | Awaitable[ContextAddition | None]]] | None = None,
         context_policy: ContextPolicy | None = None,
         output_speed: OutputSpeed | None = None,
         max_steps: int | None = None,
@@ -354,6 +387,8 @@ class Agent:
     @property
     def toolsets(self) -> list[str]: ...
     @property
+    def skill_toolsets(self) -> list[SkillToolset]: ...
+    @property
     def context_policy(self) -> ContextPolicy | None: ...
     @property
     def output_speed(self) -> OutputSpeed | None: ...
@@ -365,12 +400,12 @@ class Agent:
 # ---- tools ----
 
 @final
-class Gate:
+class GateDecision:
     """What a gate decides about one tool call."""
 
     __hash__: ClassVar[None]  # type: ignore[assignment]
     @staticmethod
-    def open() -> Gate:
+    def open() -> GateDecision:
         """The call runs."""
     @staticmethod
     def approval(
@@ -380,13 +415,13 @@ class Gate:
         any_requester: bool = False,
         remember_expires_in: _Seconds | None = None,
         expires_in: _Seconds | None = None,
-    ) -> Gate:
+    ) -> GateDecision:
         """A person approves first; `remember` offers to remember the approval under that key."""
     @staticmethod
-    def input(message: str, schema: Mapping[str, Any], *, expires_in: _Seconds | None = None) -> Gate:
+    def input(message: str, schema: Mapping[str, Any], *, expires_in: _Seconds | None = None) -> GateDecision:
         """A person gives an input first, shaped by `schema`; the tool reads it as `ctx.input`."""
     @staticmethod
-    def deny(reason: str) -> Gate:
+    def deny(reason: str) -> GateDecision:
         """The call is refused without asking; the model reads the reason."""
     @property
     def kind(self) -> Literal["open", "approval", "input", "deny"]: ...
@@ -413,11 +448,13 @@ class ToolEvent:
 
 @final
 class ToolContext:
+    def _prepare_arguments(self, kwargs: dict[str, Any], fingerprint: str) -> None: ...
+    def _prepared_arguments(self) -> dict[str, Any] | None: ...
     """What a tool and a gate read about the call. A plain `def` tool may use everything but the
     two awaitable methods, which are for `async def` tools."""
 
     @property
-    def thread_id(self) -> str: ...
+    def thread_id(self) -> str | None: ...
     @property
     def run_id(self) -> str: ...
     @property
@@ -449,21 +486,32 @@ class ToolContext:
         """Sends progress to the screens watching the thread."""
 
 @final
-class Tool:
+class Tool[F = Callable[..., Any] | None]:
     """A tool the server runs, made with `@tool` or `Tool.function(..)`. Not callable."""
 
+    @classmethod
+    def __class_getitem__(cls, item: Any) -> Any: ...
+
     @staticmethod
-    def function(
+    @overload
+    def function[G: Callable[[ToolContext, Any], Any]](
+        name: str, description: str, schema: Mapping[str, Any], f: G, *,
+        gate: Callable[[Any, ToolContext], GateDecision] | None = None, approval: bool = False,
+        idempotent: bool = False, _fn: None = None,
+    ) -> Tool[G]: ...
+    @staticmethod
+    @overload
+    def function[G: Callable[..., Any]](
         name: str,
         description: str,
         schema: Mapping[str, Any],
         f: Callable[[ToolContext, Any], Any],
         *,
-        gate: Callable[[Any, ToolContext], Gate] | None = None,
+        gate: Callable[[Any, ToolContext], GateDecision] | None = None,
         approval: bool = False,
         idempotent: bool = False,
-        _fn: Callable[..., Any] | None = None,
-    ) -> Tool:
+        _fn: G,
+    ) -> Tool[G]:
         """A tool from a function `f(ctx, arguments: dict)` and a hand-written schema."""
     @property
     def name(self) -> str: ...
@@ -474,13 +522,13 @@ class Tool:
     @property
     def is_idempotent(self) -> bool: ...
     @property
-    def fn(self) -> Any:
+    def fn(self) -> F:
         """The function the tool was made from, for an application's own unit tests."""
     def call(self, ctx: ToolContext, arguments: Mapping[str, Any]) -> Coroutine[Any, Any, str]:
         """Runs the tool as the runtime does; a failure raises `ToolError`."""
-    def __call__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __call__(self, *args: Any, **kwargs: Any) -> Never: ...
 
-def ask_user(wait: bool | None = None) -> Tool:
+def ask_user(wait: bool | None = None) -> Tool[None]:
     """The built-in tool with which a model asks a person."""
 
 # ---- toolsets ----
@@ -494,15 +542,15 @@ class McpToolset:
         name: str,
         url: str,
         *,
-        credentials: Callable[[CredentialRequest], Any] | None = None,
+        credentials: Callable[[CredentialRequest], str | None | Awaitable[str | None]] | None = None,
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
         tools: Sequence[str] | None = None,
-        gate: Callable[[ToolsetTool, ToolContext], Gate] | None = None,
+        gate: Callable[[ToolsetTool, ToolContext], GateDecision] | None = None,
         idempotent: Sequence[str] | None = None,
         timeout: _Seconds | None = None,
         headers: Mapping[str, str] | None = None,
-        tool_list_ttl: _Seconds | None = None,
+        client_info: tuple[str, str] | None = None,
     ) -> McpToolset: ...
     @property
     def name(self) -> str: ...
@@ -523,7 +571,7 @@ class ScriptedToolset:
         results: Mapping[str, Any] | None = None,
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
-        gate: Callable[[ToolsetTool, ToolContext], Gate] | None = None,
+        gate: Callable[[ToolsetTool, ToolContext], GateDecision] | None = None,
         idempotent: Sequence[str] | None = None,
     ) -> ScriptedToolset: ...
     @property
@@ -563,7 +611,7 @@ class RunHandle:
     """A run that exists. The run goes on whether this is kept or not."""
 
     @property
-    def thread_id(self) -> str: ...
+    def thread_id(self) -> str | None: ...
     @property
     def run_id(self) -> str: ...
     @property
@@ -578,35 +626,26 @@ class RunHandle:
         """Waits for the run to end and returns its result."""
 
 @final
-class SubscriptionBatches:
-    def __aiter__(self) -> SubscriptionBatches: ...
-    def __anext__(self) -> Awaitable[list[Frame]]: ...
-
-@final
-class SseChunks:
-    def __aiter__(self) -> SseChunks: ...
-    def __anext__(self) -> Awaitable[bytes]: ...
-
-@final
-class WatchBatches:
-    def __aiter__(self) -> WatchBatches: ...
-    def __anext__(self) -> Awaitable[list[ThreadUpdated]]: ...
-
-@final
 class NativeRuntime:
     """The facade `Runtime` that `stonetread.Runtime` holds once started."""
 
     def _begin_shutdown(self) -> None: ...
+    def _release_callbacks(self) -> None: ...
     def _close_now(self) -> None: ...
     def shutdown(self) -> Awaitable[None]: ...
-    def receive(self, thread: str, request: Mapping[str, Any] | bytes | str, by: _AuthorLike) -> Awaitable[Received]: ...
+    def worker_status(self) -> Awaitable[WorkerStatus]: ...
+    def is_ready(self) -> bool: ...
+    def prune_history(self, inactive_grants_before: datetime.datetime | None, completed_model_calls_before: datetime.datetime | None, max_rows: int) -> Awaitable[int]: ...
+    def purge_standalone(self, root: str, finished_before: datetime.datetime, max_rows: int) -> Awaitable[bool]: ...
+    def respond(self, thread: str, agent: str, request: dict[str, Any] | bytes | str, by: _AuthorLike, after: int | None = None, thread_stream: bool = False) -> Awaitable[ResponseSubscription]: ...
+    def receive(self, thread: str, request: dict[str, Any] | bytes | str, by: _AuthorLike) -> Awaitable[Received]: ...
     def run(
         self,
-        thread: str,
+        thread: str | None,
         agent: str,
         *,
         messages: Sequence[Message],
-        client_tools: Sequence[Mapping[str, Any]] | None,
+        client_tools: Sequence[dict[str, Any]] | None,
         requested_by: _AuthorLike | None,
         run_id: str | None,
         starts_after: str | None,
@@ -614,15 +653,14 @@ class NativeRuntime:
         output_speed: OutputSpeed | None,
     ) -> Awaitable[RunHandle]: ...
     def append(self, thread: str, messages: Sequence[Message]) -> Awaitable[int]: ...
-    def answer(self, thread: str, answers: Sequence[Answer], by: _AuthorLike) -> Awaitable[RunHandle]: ...
+    def answer(self, thread: str | RunHandle | RunRef, answers: Sequence[Answer], by: _AuthorLike) -> Awaitable[RunHandle]: ...
     def submit_tool_results(self, thread: str, results: Sequence[Any]) -> Awaitable[list[RunHandle]]: ...
     def cancel(self, run: RunHandle | RunRef) -> Awaitable[None]: ...
-    def run_handle(self, thread: str, run_id: str) -> Awaitable[RunHandle]: ...
+    def run_handle(self, thread: str | None, run_id: str, root_run_id: str | None) -> Awaitable[RunHandle]: ...
     def cancel_thread(self, thread: str) -> Awaitable[None]: ...
-    def subscribe(self, thread: str, after: int | None, beginning: bool, until_idle: bool) -> SubscriptionBatches: ...
-    def sse(self, thread: str, after: int | None, beginning: bool, until_idle: bool) -> SseChunks: ...
-    def watch(self, threads: Sequence[str]) -> WatchBatches: ...
-    def snapshot(self, thread: str) -> Awaitable[dict[str, Any]]: ...
+    def subscribe(self, thread: str, after: int | None, beginning: bool, until_idle: bool) -> tuple[ResponseSubscription, asyncio.Future[None]]: ...
+    def watch(self, threads: Sequence[str]) -> tuple[WatchSubscription, asyncio.Future[None]]: ...
+    def snapshot(self, thread: str) -> Awaitable[ThreadSnapshot]: ...
     def stored_messages(self, thread: str) -> Awaitable[list[StoredMessage]]: ...
     def last_event_seq(self, thread: str) -> Awaitable[int]: ...
     def run_summaries(self, *, agent: str | None, threads: Sequence[str] | None, limit: int | None) -> Awaitable[list[RunSummary]]: ...
@@ -646,7 +684,7 @@ class NativeRuntime:
     def archive_thread(self, thread: str) -> Awaitable[None]: ...
     def delete_thread(self, thread: str) -> Awaitable[None]: ...
 
-def start(config: Mapping[str, Any], runtime: Any) -> Awaitable[NativeRuntime]: ...
+def start(config: Mapping[str, Any], runtime: Any, claim: int) -> Awaitable[NativeRuntime]: ...
 
 # ---- testing ----
 
@@ -663,3 +701,17 @@ def tool_context(
     input: Any = None,
     data: Mapping[str, Any] | None = None,
 ) -> ToolContext: ...
+
+
+@final
+class ResponseSubscription:
+    def next_frame(self) -> Awaitable[Frame]: ...
+    def next_sse(self) -> Awaitable[bytes]: ...
+    def close(self) -> Awaitable[None]: ...
+
+@final
+class WatchSubscription:
+    def next_update(self) -> Awaitable[ThreadUpdated]: ...
+    def close(self) -> Awaitable[None]: ...
+
+def last_event_id(header: str | bytes | None) -> int | None: ...

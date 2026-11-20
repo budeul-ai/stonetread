@@ -1,4 +1,4 @@
-//! Identity is `(ThreadId, X)`: the same run, call and question ids in two threads, and every
+//! Identity is `(ExecutionScope, X)`: the same run, call and question ids in two threads, and every
 //! keyed method used on one of them leaves the other alone.
 
 use std::time::Duration;

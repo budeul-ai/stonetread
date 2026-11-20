@@ -1,8 +1,7 @@
 //! True concurrency on MySQL: real tasks on separate pools, started together behind a barrier,
 //! each case repeated. The races every store must win (R3, O2, O6, V3, A2, G3, K3) are the
-//! shared suite's (`contract::concurrent`, run on MySQL by `contract_mysql.rs`); these are the
-//! rest of the brief's cases, numbered as there, and a mixed workload that meets no deadlock
-//! (13). Also what only MySQL can show: a session in another time zone (T1), a write cycle
+//! shared suite's (`contract::concurrent`, run on MySQL by `contract_mysql.rs`). This suite
+//! adds overlapping operations to exercise deadlock handling and MySQL-specific cases: a session in another time zone (T1), a write cycle
 //! that fails half-way (W6), lock wait timeouts retried (1205), and values that survive the
 //! write cycle's literals.
 //!
@@ -21,7 +20,6 @@ mod testing;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::TimeDelta;
 use contract::Harness;
 use contract::build::{
     AGENT, CLIENT_TOOL_TIMEOUT, KIM, LEASE, LEE, POD_1, POD_2, Writer, answering, by_approval,
@@ -30,12 +28,13 @@ use contract::build::{
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::{Executor, Row};
 use stonetread_core::{
-    Answer, CancelTarget, ErrorCode, EventBatch, EventDraft, Fenced, LeaseState, NewGrant,
-    RequestOutcome, RunStatus, RunSummaryQuery, RunsOn, StartOutcome, Store, ThreadId,
+    Answer, CancelTarget, ErrorCode, EventBatch, EventDraft, ExecutionScope, Fenced, LeaseState,
+    NewGrant, RequestOutcome, RunStatus, RunSummaryQuery, RunsOn, StartOutcome, Store, ThreadId,
     ThreadMoment, ToolCallStart, ToolCallStarted, ToolCallStatus,
 };
 use stonetread_store::{ClockOffset, MysqlStore};
 use testing::TestDatabase;
+use time::Duration as TimeDelta;
 use tokio::sync::Barrier;
 
 /// How many times each race is run.
@@ -104,7 +103,173 @@ fn news(moment: &ThreadMoment) -> Vec<EventDraft> {
     }
 }
 
+/// The longest public id fits in both namespaces, with independent rows and cancellation.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn standalone_rows_and_cancellation_are_disjoint_from_the_same_named_conversation() {
+    let Some(db) = database().await else { return };
+    let (writer, remote) = (db.store().await, db.store().await);
+    let root = "r".repeat(128);
+    let mut private = new_run(&root, &root, AGENT, Some(KIM));
+    private.scope = ExecutionScope::standalone(&private.run_id);
+    private.messages = vec![said("same-id", "private")];
+    let run = writer
+        .request_run(private.clone(), &quiet)
+        .await
+        .unwrap()
+        .run
+        .run_ref();
+    let rows: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM st_threads), (SELECT COUNT(*) FROM st_execution_scopes), \
+         (SELECT COUNT(*) FROM st_execution_scopes WHERE standalone_admission IS NOT NULL)",
+    )
+    .fetch_one(remote.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows, (0, 1, 1));
+
+    let mut named = new_run(&root, &root, AGENT, Some(KIM));
+    named.messages = vec![said("same-id", "conversation")];
+    let named = remote
+        .request_run(named, &quiet)
+        .await
+        .unwrap()
+        .run
+        .run_ref();
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM st_threads WHERE thread_key = ?), \
+         (SELECT COUNT(*) FROM st_execution_scopes)",
+    )
+    .bind(&root)
+    .fetch_one(writer.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows, (1, 2));
+    assert!(matches!(
+        writer.start_run(&run, start_by(POD_1)).await.unwrap(),
+        StartOutcome::Started(_)
+    ));
+    assert!(matches!(
+        remote.start_run(&named, start_by(POD_2)).await.unwrap(),
+        StartOutcome::Started(_)
+    ));
+    remote
+        .cancel(CancelTarget::Run(run.clone()), CLIENT_TOOL_TIMEOUT, &quiet)
+        .await
+        .unwrap();
+    let cancelled = writer.cancel_requests(&[named, run.clone()]).await.unwrap();
+    assert_eq!(cancelled, [run]);
+    private.messages = vec![said("different-delivery-id", "private")];
+    assert_eq!(
+        remote
+            .request_run(private.clone(), &quiet)
+            .await
+            .unwrap()
+            .how,
+        RequestOutcome::Existing
+    );
+    private.messages[0].content = "changed".into();
+    assert_eq!(
+        remote
+            .request_run(private, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+}
+
+/// An approval found by another process resumes in the original private scope. The
+/// continuation remains fenced, cancellable, and attachable after its worker changes.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn standalone_approval_continues_across_pools_without_a_thread() {
+    let Some(db) = database().await else { return };
+    let (a, b) = (db.store().await, db.store().await);
+    let mut initial = new_run("unused", "root", AGENT, Some(KIM));
+    initial.scope = ExecutionScope::standalone(&initial.run_id);
+    let root = a
+        .request_run(initial.clone(), &quiet)
+        .await
+        .unwrap()
+        .run
+        .run_ref();
+    let StartOutcome::Started(started) = a.start_run(&root, start_by(POD_1)).await.unwrap() else {
+        panic!("root did not start")
+    };
+    let mut writer = Writer::of(&started);
+    writer.call(&*a, "m-call", &["send"]).await;
+    writer
+        .finish(
+            &*a,
+            contract::build::ending_on(vec![contract::build::approval("send")]),
+        )
+        .await;
+
+    let mut answer = answering("unused", KIM, vec![Answer::approve("send")]);
+    answer.scope = root.scope.clone();
+    let continued = b.record_input(answer, &quiet).await.unwrap().continued;
+    assert_eq!(continued.len(), 1);
+    let child = continued[0].run_ref();
+    assert_eq!(child.scope, root.scope);
+    assert_eq!(continued[0].continues.as_ref(), Some(&root.run_id));
+    assert_eq!(
+        a.startable_runs(10).await.unwrap(),
+        std::slice::from_ref(&child)
+    );
+    let StartOutcome::Started(started) = b.start_run(&child, start_by(POD_2)).await.unwrap() else {
+        panic!("approval continuation did not start")
+    };
+    let mut writer = Writer::of(&started);
+    assert_eq!(
+        writer.start_calls(&*b, vec![by_approval("send")]).await,
+        [ToolCallStarted::Started]
+    );
+    b.release_run(
+        &child,
+        POD_2,
+        started.attempt,
+        stonetread_core::Release::HandOver,
+    )
+    .await
+    .unwrap();
+    let resumed = a.take_over(&child, POD_1, LEASE).await.unwrap().unwrap();
+    assert_eq!(resumed.scope, root.scope);
+    assert_eq!(resumed.attempt, started.attempt + 1);
+    b.cancel(CancelTarget::Run(root.clone()), CLIENT_TOOL_TIMEOUT, &quiet)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.cancel_requests(std::slice::from_ref(&child))
+            .await
+            .unwrap(),
+        [child]
+    );
+    Writer::of(&resumed)
+        .finish(&*a, finish(RunStatus::Cancelled))
+        .await;
+    assert_eq!(
+        b.request_run(initial, &quiet).await.unwrap().how,
+        RequestOutcome::Existing
+    );
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM st_threads), (SELECT COUNT(*) FROM st_execution_scopes), \
+         (SELECT COUNT(*) FROM st_runs), (SELECT COUNT(*) FROM st_questions WHERE status = 'answered')",
+    ).fetch_one(b.pool()).await.unwrap();
+    assert_eq!(counts, (0, 1, 2, 1));
+}
+
 /// 3. Two requests with the same run id: one run row; the second gets `Existing`.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_requests_with_one_run_id_make_one_run() {
     let Some(db) = database().await else { return };
@@ -135,6 +300,10 @@ async fn two_requests_with_one_run_id_make_one_run() {
 /// 5. The owner writes in a loop while another process takes the run over: every batch the
 /// old owner got `Applied` for is before the new owner's first event; afterwards the old fence
 /// only gets `Lost`; the thread's events have no gap.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_takeover_cuts_the_old_owner_off_cleanly() {
     let Some(db) = database().await else { return };
@@ -210,6 +379,10 @@ async fn a_takeover_cuts_the_old_owner_off_cleanly() {
 /// 6. News from outside a run while runs start, write and finish: no wrapping event lies inside
 /// a run's range, every in-run news event lies inside its run's, and news never moved a run's
 /// `write_seq` (W5).
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn news_lands_inside_the_run_in_progress_or_outside_every_run() {
     let Some(db) = database().await else { return };
@@ -287,6 +460,10 @@ async fn news_lands_inside_the_run_in_progress_or_outside_every_run() {
 
 /// 8. An answer and `cancel(Thread)` at once: the call ends cancelled whichever came first, and
 /// it does not start.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_racing_a_stop_leaves_the_call_cancelled() {
     let Some(db) = database().await else { return };
@@ -341,6 +518,10 @@ fn by_grant(call: &str, grant: stonetread_core::GrantId) -> ToolCallStart {
 /// 9. A revoke that has returned stops a start by that grant on another connection; started
 /// together, the start is either `Started` or `GrantGone`, and afterwards the grant lets
 /// nothing through.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoke_stops_every_later_start() {
     let Some(db) = database().await else { return };
@@ -397,6 +578,10 @@ async fn a_revoke_stops_every_later_start() {
 /// 10. A third connection holds the thread row; a store whose lock wait is 1 s gets 1205,
 /// tries again, and succeeds once the row is released; nothing is reported lost. One thread
 /// runs the test, so the store's own log of the second try can be watched.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_lock_wait_timeout_is_tried_again() {
     let Some(db) = database().await else { return };
@@ -421,7 +606,7 @@ async fn a_lock_wait_timeout_is_tried_again() {
     let writer = running(&db.harness, "t-1", "r-1", AGENT, Some(KIM)).await;
     let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
     let mut held = holder.begin().await.unwrap();
-    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-1' FOR UPDATE")
+    sqlx::query("SELECT id FROM st_execution_scopes WHERE scope_key = 't-1' FOR UPDATE")
         .fetch_one(&mut *held)
         .await
         .unwrap();
@@ -459,6 +644,10 @@ async fn a_lock_wait_timeout_is_tried_again() {
 /// rows only and writes take the thread row first, so the two never wait in a cycle (no
 /// deadlock is retried), and renewals never move `write_seq`. One thread runs the test, so
 /// the store's log of a deadlock retry is seen.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn renewals_and_writes_never_wait_in_a_cycle() {
     let Some(db) = database().await else { return };
@@ -533,6 +722,10 @@ async fn server_deadlocks(db: &Db) -> u64 {
 /// 13. One lock order (thread row, then run rows): a running run flushes and writes steps on
 /// one handle while people's messages, an answer, a cancel and an expiry arrive on another,
 /// and no transaction meets a deadlock (none is retried, and the server counts none).
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_mixed_workload_on_one_thread_meets_no_deadlock() {
     let Some(db) = database().await else { return };
@@ -800,13 +993,17 @@ async fn written(db: &Db) -> Vec<usize> {
 /// leaves no transaction open: the script still ends, with a rollback or a commit, no lock
 /// stays, and the same batches with the same fences are then written at once on the same
 /// pool, once in all.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_dropped_flush_leaves_no_transaction_open() {
     let Some(db) = database().await else { return };
     let (store, batches) = two_thread_flush(&db, 1).await;
     let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
     let mut held = holder.begin().await.unwrap();
-    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-2' FOR UPDATE")
+    sqlx::query("SELECT id FROM st_execution_scopes WHERE scope_key = 't-2' FOR UPDATE")
         .fetch_one(&mut *held)
         .await
         .unwrap();
@@ -849,19 +1046,23 @@ async fn a_dropped_flush_leaves_no_transaction_open() {
 /// commits late, after the writer sent the same batches again with the same fences, the
 /// events are written once: the scripts meet on the thread rows, one after the other, and the
 /// one that comes second finds the fences moved on and writes nothing (`AlreadyApplied`).
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn an_abandoned_flush_that_commits_late_and_its_resend_write_once() {
     let Some(db) = database().await else { return };
     let (store, batches) = two_thread_flush(&db, 20).await;
     let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
     let mut held = holder.begin().await.unwrap();
-    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-2' FOR UPDATE")
+    sqlx::query("SELECT id FROM st_execution_scopes WHERE scope_key = 't-2' FOR UPDATE")
         .fetch_one(&mut *held)
         .await
         .unwrap();
     let before: Vec<u64> = sqlx::query_scalar(
-        "SELECT r.write_seq FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
-         ORDER BY t.thread_key",
+        "SELECT r.write_seq FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
+         ORDER BY t.scope_key",
     )
     .fetch_all(&holder)
     .await
@@ -888,8 +1089,8 @@ async fn an_abandoned_flush_that_commits_late_and_its_resend_write_once() {
     assert_eq!(again, [Fenced::AlreadyApplied, Fenced::AlreadyApplied]);
     assert_eq!(written(&db).await, [1, 1]);
     let after: Vec<u64> = sqlx::query_scalar(
-        "SELECT r.write_seq FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
-         ORDER BY t.thread_key",
+        "SELECT r.write_seq FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
+         ORDER BY t.scope_key",
     )
     .fetch_all(&holder)
     .await
@@ -903,6 +1104,10 @@ async fn an_abandoned_flush_that_commits_late_and_its_resend_write_once() {
 /// gap of the key index) all succeed, and none meets a deadlock: a new thread is inserted
 /// first, so no gap lock is taken. One thread runs the test, so the store's log of a deadlock
 /// retry is seen; the requests still meet on the server through their own connections.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn first_requests_for_new_threads_never_deadlock() {
     let Some(db) = database().await else { return };
@@ -939,53 +1144,12 @@ async fn first_requests_for_new_threads_never_deadlock() {
 
 // ---- what only MySQL can show ----
 
-/// D1b: a request stored before client tools could be "not given" kept an empty list by
-/// leaving the key out; such a row reads back as not given (`None`), so its run inherits, as
-/// it did. A list stored empty on purpose (`Some(empty)`) reads back as given and empty.
-#[tokio::test]
-async fn a_stored_request_without_client_tools_reads_back_as_not_given() {
-    let Some(db) = database().await else { return };
-    let mut offering_none = new_run("t-1", "r-1", AGENT, Some(KIM));
-    offering_none.request.client_tools = Some(Vec::new());
-    db.harness
-        .store
-        .request_run(offering_none, &quiet)
-        .await
-        .unwrap();
-    db.harness
-        .store
-        .request_run(new_run("t-2", "r-1", AGENT, Some(KIM)), &quiet)
-        .await
-        .unwrap();
-    let admin = sqlx::MySqlPool::connect(&db.url).await.unwrap();
-    let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT CAST(r.request AS CHAR) FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
-         ORDER BY t.thread_key",
-    )
-    .fetch_all(&admin)
-    .await
-    .unwrap();
-    assert_eq!(stored, [r#"{"client_tools": []}"#, "{}"]);
-    // A row as the store wrote it before: skills, and no key for the empty client tools.
-    admin
-        .execute(
-            "UPDATE st_runs r JOIN st_threads t ON t.id = r.thread_id \
-             SET r.request = JSON_OBJECT('skills', JSON_ARRAY('deploy')) WHERE t.thread_key = 't-2'",
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        run(&db.harness, "t-1", "r-1").await.request.client_tools,
-        Some(Vec::new())
-    );
-    let old = run(&db.harness, "t-2", "r-1").await.request;
-    assert_eq!(old.client_tools, None);
-    assert_eq!(old.skills, ["deploy"]);
-}
-
 /// D1, RD10: an empty list of threads, tool calls or questions reads nothing and sends
 /// nothing to the database.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn an_empty_scope_list_sends_no_statement() {
     let Some(db) = database().await else { return };
@@ -1016,6 +1180,10 @@ async fn an_empty_scope_list_sends_no_statement() {
 
 /// S-4: the schema states every text column's character set, so a database whose default is
 /// `latin1` still stores Korean tool arguments, a Korean error and a Korean summary.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn the_schema_does_not_take_the_databases_character_set() {
     let Some(database) = TestDatabase::create_in_charset("st_race", "latin1").await else {
@@ -1079,41 +1247,15 @@ async fn running_on(store: &MysqlStore, thread: &str) -> Writer {
     Writer::of(&record)
 }
 
-/// A database without the schema, or with an older one, says what to do: call `migrate()`. The
-/// store does not apply the schema on its own (a deploy step), and a missing table is not
-/// retried.
+/// An uninitialized database tells the caller to run the explicit initial migration.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_missing_schema_says_to_call_migrate() {
     let Some(db) = database().await else { return };
     let admin = sqlx::MySqlPool::connect(&db.url).await.unwrap();
-    // An older schema: an earlier migration recorded, and a table of the current one missing.
-    admin
-        .execute("UPDATE st_migrations SET version = 0")
-        .await
-        .unwrap();
-    admin.execute("DROP TABLE st_grants").await.unwrap();
-    let refused = db
-        .harness
-        .store
-        .put_grant(
-            NewGrant::new(AGENT, "mail.send")
-                .requested_by(KIM)
-                .every_thread()
-                .granted_by(KIM),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code(), ErrorCode::StoreFailed);
-    assert!(
-        refused.message().contains("older than this store")
-            && refused
-                .message()
-                .contains("call `migrate()` on the store before it is used"),
-        "{}",
-        refused.message()
-    );
-
-    // No schema at all.
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()",
     )
@@ -1137,18 +1279,30 @@ async fn a_missing_schema_says_to_call_migrate() {
     assert_eq!(refused.code(), ErrorCode::StoreFailed);
     assert!(
         refused.message().contains("schema is not applied")
-            && refused.message().contains("st_threads")
+            && refused.message().contains("st_execution_scopes")
             && refused
                 .message()
                 .contains("call `migrate()` on the store once before the first use"),
         "{}",
         refused.message()
     );
+    db.database.store().migrate().await.unwrap();
+    let initialized = db
+        .harness
+        .store
+        .request_run(new_run("t-1", "r-1", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(initialized.how, RequestOutcome::Queued);
     admin.close().await;
 }
 
 /// S-7: the store does not take a pool whose sessions are not strict, where MySQL cuts a
 /// value that does not fit instead of refusing it.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_pool_that_is_not_strict_is_refused() {
     let Some(db) = database().await else { return };
@@ -1170,6 +1324,10 @@ async fn a_pool_that_is_not_strict_is_refused() {
 }
 
 /// T1: the store's times are UTC though the session's time zone is `+09:00`.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn t1_times_are_utc_whatever_the_sessions_zone() {
     let Some(db) = database().await else { return };
@@ -1210,6 +1368,10 @@ async fn t1_times_are_utc_whatever_the_sessions_zone() {
 /// W6, S-2: a write cycle whose second batch cannot get its thread row (held by another
 /// session past the store's retry time) fails as a whole, `STORE_FAILED`: nothing of the
 /// first batch, written before, stays. The store's sessions here wait 1 s for a lock.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn w6_a_write_cycle_that_fails_writes_nothing() {
     let Some(db) = database().await else { return };
@@ -1234,7 +1396,7 @@ async fn w6_a_write_cycle_that_fails_writes_nothing() {
         .with_clock(db.clock.clone());
     let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
     let mut held = holder.begin().await.unwrap();
-    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-2' FOR UPDATE")
+    sqlx::query("SELECT id FROM st_execution_scopes WHERE scope_key = 't-2' FOR UPDATE")
         .fetch_one(&mut *held)
         .await
         .unwrap();
@@ -1277,6 +1439,10 @@ async fn w6_a_write_cycle_that_fails_writes_nothing() {
 /// M4: no `Debug` of the store and no error text shows any part of a connection URL's
 /// credentials: not a store's, and not those of a URL that is refused (a wrong password with
 /// an `@` in it, as given and percent-encoded, and a URL that does not parse).
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn no_store_text_shows_the_urls_credentials() {
     let Some(db) = database().await else { return };
@@ -1357,7 +1523,7 @@ async fn logged_while_slow(
 ) -> Vec<String> {
     let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
     let mut held = holder.begin().await.unwrap();
-    sqlx::query("SELECT id FROM st_threads WHERE thread_key = 't-1' FOR UPDATE")
+    sqlx::query("SELECT id FROM st_execution_scopes WHERE scope_key = 't-1' FOR UPDATE")
         .fetch_one(&mut *held)
         .await
         .unwrap();
@@ -1390,6 +1556,10 @@ async fn logged_while_slow(
 /// client sends the whole history every time, and the thread row is held meanwhile. The
 /// same input of 10 and of 200 messages (all but the last already stored) sends as many
 /// statements, and a repeated input stores nothing again (K4).
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn record_input_stores_a_history_in_a_fixed_number_of_statements() {
     let Some(db) = database().await else { return };
@@ -1425,11 +1595,16 @@ async fn record_input_stores_a_history_in_a_fixed_number_of_statements() {
         assert!(again.messages.is_empty(), "{thread}");
     }
     eprintln!("record_input statements for 10 and 200 messages: {counts:?}");
+    assert!(counts[0] > 0, "SQL query counting must be active");
     assert_eq!(counts[0], counts[1], "{counts:?}");
 }
 
 /// F9 (performance review): renewing the leases of a process sends the same few statements
 /// whether it holds 2 runs or 16, and still renews exactly the runs it holds.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_renewal_sends_a_fixed_number_of_statements() {
     let Some(db) = database().await else { return };
@@ -1464,6 +1639,7 @@ async fn a_renewal_sends_a_fixed_number_of_statements() {
     with_a_stranger.push((held[1].0.clone(), held[1].1 + 1));
     let (many, states) = count(&with_a_stranger).await;
     eprintln!("renew_leases statements for 2 and 18 runs: {few}, {many}");
+    assert!(few > 0, "SQL query counting must be active");
     assert_eq!(few, many);
     assert!(
         states[..16]
@@ -1476,6 +1652,10 @@ async fn a_renewal_sends_a_fixed_number_of_statements() {
 /// F8 (performance review): stopping a thread costs what can be stopped, not the thread's
 /// history: a thread with 20 finished runs and one running sends as many statements as one
 /// with 2 finished runs and one running, and the running run is asked to stop in both.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn stopping_a_thread_costs_what_can_be_stopped() {
     let Some(db) = database().await else { return };
@@ -1509,6 +1689,7 @@ async fn stopping_a_thread_costs_what_can_be_stopped() {
         counts.push(seen.load(std::sync::atomic::Ordering::SeqCst));
     }
     eprintln!("cancel(Thread) statements with 2 and 20 finished runs: {counts:?}");
+    assert!(counts[0] > 0, "SQL query counting must be active");
     assert_eq!(counts[0], counts[1], "{counts:?}");
 }
 
@@ -1517,6 +1698,10 @@ async fn stopping_a_thread_costs_what_can_be_stopped() {
 /// nothing logged meanwhile holds that text, plain or in hex. The same flush on a pool with
 /// sqlx's default logging shows the text in a `WARN` slow statement, so the capture would see
 /// it.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_slow_statement_logs_no_payload_text() {
     let Some(db) = database().await else { return };
@@ -1583,6 +1768,10 @@ impl tracing::Subscriber for Count {
 /// `flush_events` for three runs in three threads is one round trip to the server, its commit
 /// included (storage.md "쓰기 주기"): one statement batch, and no ping before it, since the
 /// store's pool does not test a connection before each use (M-2).
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_write_cycle_is_one_round_trip() {
     let Some(db) = database().await else { return };

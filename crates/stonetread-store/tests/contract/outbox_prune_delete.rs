@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread_core::{
     Answer, ErrorCode, GrantQuery, NewCompaction, NewGrant, RunFinish, RunStatus, StartOutcome,
+    ThreadId,
 };
 
 use super::Harness;
@@ -41,6 +42,26 @@ pub async fn v1_due_observers_lists_rows_whose_time_has_come(h: &Harness) {
         due.iter()
             .all(|row| row.run == writer.run && row.attempt == 0)
     );
+    // The eligible row comes after "feed". A filter applied to the first page of
+    // all due rows would miss it.
+    h.store
+        .observer_failed(
+            &writer.run,
+            "memory",
+            "try later",
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+    h.advance(Duration::from_secs(2));
+    let rows = h
+        .store
+        .due_observers_for(&["memory".into(), "other".into()], 1)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].observer, "memory");
+    none(&h.store.due_observers_for(&[], 1).await.unwrap());
 }
 
 /// V1, V3: an abandoned row is never due again, and is not counted as undelivered.
@@ -171,20 +192,20 @@ pub async fn v3_a_failed_row_is_tried_again_later_or_abandoned(h: &Harness) {
 }
 
 /// A finished run's two events, then a wrapping run's two (a person's message after it).
-async fn old_events(h: &Harness, thread_id: &str) {
-    let mut writer = running(h, thread_id, "r-1", AGENT, Some(KIM)).await;
+async fn old_events(h: &Harness, scope: &str) {
+    let mut writer = running(h, scope, "r-1", AGENT, Some(KIM)).await;
     writer.finish(&*h.store, finish(RunStatus::Succeeded)).await;
     let recorder = Recorder::default();
     let plan = recorder.news();
-    let mut sent = input(thread_id, KIM);
+    let mut sent = input(scope, KIM);
     sent.messages.push(said("m-1", "고마워"));
     h.store.record_input(sent, &plan).await.unwrap();
 }
 
-async fn more_news(h: &Harness, thread_id: &str, id: &str) {
+async fn more_news(h: &Harness, scope: &str, id: &str) {
     let recorder = Recorder::default();
     let plan = recorder.news();
-    let mut sent = input(thread_id, KIM);
+    let mut sent = input(scope, KIM);
     sent.messages.push(said(id, "또"));
     h.store.record_input(sent, &plan).await.unwrap();
 }
@@ -216,7 +237,7 @@ pub async fn e1_old_events_are_pruned_from_the_oldest_up(h: &Harness) {
     let head = h.store.thread(&thread("t-1")).await.unwrap().unwrap();
     assert_eq!(head.last_pruned_event_seq, 4);
     assert!(head.oldest_event_at.unwrap() <= recent);
-    assert!(head.oldest_event_at.unwrap() > recent - chrono::TimeDelta::hours(1));
+    assert!(head.oldest_event_at.unwrap() > recent - time::Duration::hours(1));
 }
 
 /// E1: the events of the run in progress are never pruned, nor any after its first.
@@ -441,7 +462,7 @@ pub async fn d1_after_purging_nothing_is_left_but_the_row(h: &Harness) {
         .put_grant(
             NewGrant::new(AGENT, "mail.send")
                 .requested_by(KIM)
-                .thread(&thread("t-1"))
+                .thread(&ThreadId::from("t-1"))
                 .granted_by(KIM),
         )
         .await
@@ -482,7 +503,11 @@ pub async fn d1_after_purging_nothing_is_left_but_the_row(h: &Harness) {
     assert_eq!(h.store.undelivered_observers().await.unwrap(), 0);
     let grants = h
         .store
-        .grants(&GrantQuery::new().thread(&thread("t-1")).include_revoked())
+        .grants(
+            &GrantQuery::new()
+                .thread(&ThreadId::from("t-1"))
+                .include_revoked(),
+        )
         .await
         .unwrap();
     none(&grants);
@@ -514,11 +539,20 @@ pub async fn d1_delete_clears_the_state_and_purge_the_running_run(h: &Harness) {
         ..finish(RunStatus::Succeeded)
     };
     writer.finish(&*h.store, done).await;
-    running(h, "t-1", "r-2", AGENT, Some(KIM)).await;
+    let mut last = running(h, "t-1", "r-2", AGENT, Some(KIM)).await;
     h.store.delete_thread(&thread("t-1"), &quiet).await.unwrap();
     let head = h.store.thread(&thread("t-1")).await.unwrap().unwrap();
     assert_eq!(head.state, None);
     assert_eq!(head.running_run, Some("r-2".into()));
+    last.finish(
+        &*h.store,
+        RunFinish {
+            state: Some(json!({ "late": true })),
+            ..finish(RunStatus::Cancelled)
+        },
+    )
+    .await;
+    assert!(h.store.scope_state(&thread("t-1")).await.unwrap().is_none());
     super::build::purge_all(h, "t-1", 100).await;
 
     let head = h.store.thread(&thread("t-1")).await.unwrap().unwrap();

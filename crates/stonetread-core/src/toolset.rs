@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::agent::RunStart;
 use crate::error::{Error, ErrorCode, Result};
-use crate::gate::Gate;
+use crate::gate::GateDecision;
 use crate::id::Author;
 use crate::tool::ToolContext;
 
@@ -367,8 +367,8 @@ pub trait Toolset: Send + Sync + 'static {
 
     /// The toolset's own gate. The default asks for approval on every call, with the message
     /// "Run {toolset}__{tool}?".
-    fn gate(&self, tool: &ToolsetTool, _cx: &ToolContext) -> Gate {
-        Gate::approval(run_question(&format!("{}__{}", self.name(), tool.name())))
+    fn gate(&self, tool: &ToolsetTool, _cx: &ToolContext) -> GateDecision {
+        GateDecision::approval(run_question(&format!("{}__{}", self.name(), tool.name())))
     }
 
     /// Sends one call. Asking the application for credentials, the retry after a 401, the
@@ -400,7 +400,7 @@ impl<T: Toolset + ?Sized> Toolset for std::sync::Arc<T> {
         (**self).list_tools(start)
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> Gate {
+    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> GateDecision {
         (**self).gate(tool, cx)
     }
 
@@ -471,7 +471,7 @@ mod tests {
             .build();
         assert_eq!(
             Notion.gate(&tool, &context()),
-            Gate::approval("Run notion__create_page?")
+            GateDecision::approval("Run notion__create_page?")
         );
         assert_eq!(Notion.account(), None);
         assert_eq!(Notion.account_owner(), None);

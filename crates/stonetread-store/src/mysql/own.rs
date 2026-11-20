@@ -17,9 +17,9 @@ pub(super) async fn start_run(
     run: &RunRef,
     start: RunStartWrite,
 ) -> Res<StartOutcome> {
-    let not_found = || Error::run_not_found(&run.thread_id, &run.run_id);
+    let not_found = || Error::run_not_found(&run.scope, &run.run_id);
     // The thread row first: a queued run is written by no writer that holds a run row.
-    let Some(mut tx) = Tx::thread(store, &run.thread_id).await? else {
+    let Some(mut tx) = Tx::scope(store, &run.scope).await? else {
         return Err(not_found().into());
     };
     let result = start_in(&mut tx, run, start).await;
@@ -27,7 +27,7 @@ pub(super) async fn start_run(
 }
 
 async fn start_in(tx: &mut Tx, run: &RunRef, start: RunStartWrite) -> Res<StartOutcome> {
-    let not_found = || Error::run_not_found(&run.thread_id, &run.run_id);
+    let not_found = || Error::run_not_found(&run.scope, &run.run_id);
     let Some(found) = tx.run(&run.run_id).await? else {
         return Err(not_found().into());
     };
@@ -35,7 +35,7 @@ async fn start_in(tx: &mut Tx, run: &RunRef, start: RunStartWrite) -> Res<StartO
         return Ok(StartOutcome::NotStartable(why));
     }
     // O1: where the run's events begin, whether the start writes one or not.
-    let first_event_seq = tx.thread.last_event_seq + 1;
+    let first_event_seq = tx.scope.last_event_seq + 1;
     tx.append_events(Some(found.id), start.run_started).await?;
     sqlx::query(
         "UPDATE st_runs SET status = 'running', lease_owner = ?, attempt = attempt + 1, \
@@ -43,15 +43,18 @@ async fn start_in(tx: &mut Tx, run: &RunRef, start: RunStartWrite) -> Res<StartO
          lease_until = ?, started_at = ?, first_event_seq = ? WHERE id = ?",
     )
     .bind(&start.lease_owner)
-    .bind(later(tx.now, start.lease_duration))
-    .bind(tx.now)
+    .bind(time::OffsetDateTime::from(later(
+        tx.now,
+        start.lease_duration,
+    )))
+    .bind(time::OffsetDateTime::from(tx.now))
     .bind(first_event_seq)
     .bind(found.id)
     .execute(&mut *tx.conn)
     .await?;
-    sqlx::query("UPDATE st_threads SET running_run_id = ? WHERE id = ?")
+    sqlx::query("UPDATE st_execution_scopes SET running_run_id = ? WHERE id = ?")
         .bind(found.id)
-        .bind(tx.thread.id)
+        .bind(tx.scope.id)
         .execute(&mut *tx.conn)
         .await?;
     let Some(started) = tx.run(&run.run_id).await? else {
@@ -69,10 +72,10 @@ pub(super) async fn why_not_startable(
     if run.status != RunStatus::Queued {
         return Ok(Some(NotStartable::NotQueued));
     }
-    if tx.thread.archived || tx.thread.deleted {
+    if tx.scope.archived || tx.scope.deleted {
         return Ok(Some(NotStartable::ThreadClosed));
     }
-    if tx.thread.running_run_id.is_some() {
+    if tx.scope.running_run_id.is_some() {
         return Ok(Some(NotStartable::ThreadBusy));
     }
     if tx.agent_waits(&run.agent).await? {
@@ -92,15 +95,15 @@ pub(super) async fn why_not_startable(
 
 async fn record(
     conn: &mut sqlx::MySqlConnection,
-    thread_row: u64,
+    scope_row: u64,
     run: &RunRef,
 ) -> Res<Option<RunRecord>> {
     let sql = format!(
-        "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
-         WHERE r.thread_id = ? AND r.run_key = ?"
+        "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
+         WHERE r.scope_id = ? AND r.run_key = ?"
     );
     let found = sqlx::query(AssertSqlSafe(sql))
-        .bind(thread_row)
+        .bind(scope_row)
         .bind(run.run_id.as_str())
         .fetch_optional(&mut *conn)
         .await?;
@@ -118,17 +121,17 @@ pub(super) async fn take_over(
     lease_owner: &str,
     lease_duration: Duration,
 ) -> Res<Option<RunRecord>> {
-    let not_found = || Error::run_not_found(&run.thread_id, &run.run_id);
-    let Some(thread_row) = store.thread_row_id(&run.thread_id).await? else {
-        return Err(not_found().into());
-    };
+    let not_found = || Error::run_not_found(&run.scope, &run.run_id);
     // M-8: the change and the record it returns are one transaction (touching the run row
     // only), so a purge between them cannot make a takeover that happened look like none.
     let mut tx = store.pool.begin().await?;
+    let Some(scope_row) = MysqlStore::scope_row_id(&mut tx, &run.scope).await? else {
+        return Err(not_found().into());
+    };
     let result = take_over_in(
         &mut tx,
         store.clock.micros(),
-        thread_row,
+        scope_row,
         run,
         lease_owner,
         lease_duration,
@@ -154,7 +157,7 @@ pub(super) async fn take_over(
 async fn take_over_in(
     conn: &mut sqlx::MySqlConnection,
     offset: i64,
-    thread_row: u64,
+    scope_row: u64,
     run: &RunRef,
     lease_owner: &str,
     lease_duration: Duration,
@@ -164,18 +167,18 @@ async fn take_over_in(
          failed_attempts = failed_attempts + 1 - lease_handed_over, lease_handed_over = 0, \
          lease_owner = ?, \
          lease_until = UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND \
-         WHERE thread_id = ? AND run_key = ? AND status = 'running' \
+         WHERE scope_id = ? AND run_key = ? AND status = 'running' \
          AND (lease_until IS NULL OR lease_until <= UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND)",
     )
     .bind(lease_owner)
     .bind(offset.saturating_add(micros(lease_duration)))
-    .bind(thread_row)
+    .bind(scope_row)
     .bind(run.run_id.as_str())
     .bind(offset)
     .execute(&mut *conn)
     .await?;
     let took = done.rows_affected() == 1;
-    Ok(record(conn, thread_row, run)
+    Ok(record(conn, scope_row, run)
         .await?
         .map(|found| (found, took)))
 }
@@ -187,21 +190,28 @@ pub(super) async fn renew_leases(
     runs: &[(RunRef, u32)],
     lease_duration: Duration,
 ) -> Res<Vec<LeaseState>> {
-    // M-8: the thread ids first, outside the transaction: a cold cache's lookup takes a
-    // connection of its own, which a transaction must not wait for while it holds one.
-    let mut threads = Vec::with_capacity(runs.len());
-    for (run, _) in runs {
-        threads.push(store.thread_row_id(&run.thread_id).await?);
-    }
     let mut conn = store.pool.begin().await?;
-    let result = renew_in(
-        store,
-        &mut conn,
-        lease_owner,
-        runs,
-        &threads,
-        lease_duration,
-    )
+    let keys = runs
+        .iter()
+        .map(|(run, _)| run.scope.storage_key())
+        .collect::<Vec<_>>();
+    let scopes: Vec<(String,u64)> = sqlx::query_as(
+        "SELECT s.scope_key, s.id FROM st_execution_scopes s WHERE scope_key IN (
+         SELECT sk FROM JSON_TABLE(?, '$[*]' COLUMNS (sk VARCHAR(129) CHARACTER SET ascii COLLATE ascii_bin PATH '$')) AS keys_)"
+    ).bind(sqlx::types::Json(&keys)).fetch_all(&mut *conn).await?;
+    let scopes: std::collections::HashMap<_, _> = scopes.into_iter().collect();
+    let threads = keys
+        .iter()
+        .map(|key| scopes.get(key.as_ref()).copied())
+        .collect::<Vec<_>>();
+    let result = async {
+        let mut states = Vec::with_capacity(runs.len());
+        for (part, ids) in runs.chunks(4096).zip(threads.chunks(4096)) {
+            states
+                .extend(renew_in(store, &mut conn, lease_owner, part, ids, lease_duration).await?);
+        }
+        Ok(states)
+    }
     .await;
     match result {
         Ok(states) => {
@@ -242,14 +252,14 @@ async fn renew_in(
     let mut update = sqlx::query(AssertSqlSafe(format!(
         "UPDATE st_runs SET lease_until = ? WHERE {condition}"
     )))
-    .bind(later(now, lease_duration))
+    .bind(time::OffsetDateTime::from(later(now, lease_duration)))
     .bind(lease_owner);
     for (thread, run_key, attempt) in &held {
         update = update.bind(thread).bind(*run_key).bind(attempt);
     }
     update.execute(&mut **conn).await?;
     let mut renewed = sqlx::query_as::<_, (u64, String, u32, bool)>(AssertSqlSafe(format!(
-        "SELECT thread_id, run_key, attempt, cancel_requested_at IS NOT NULL FROM st_runs \
+        "SELECT scope_id, run_key, attempt, cancel_requested_at IS NOT NULL FROM st_runs \
          WHERE {condition}"
     )))
     .bind(lease_owner);
@@ -280,7 +290,7 @@ async fn renew_in(
 fn renewal_condition(n: usize) -> String {
     let triples = vec!["(?, ?, ?)"; n].join(", ");
     format!(
-        "status = 'running' AND lease_owner = ? AND (thread_id, run_key, attempt) IN ({triples})"
+        "status = 'running' AND lease_owner = ? AND (scope_id, run_key, attempt) IN ({triples})"
     )
 }
 
@@ -292,19 +302,16 @@ pub(super) async fn release_run(
     attempt: u32,
     how: Release,
 ) -> Res<()> {
-    let Some(thread_row) = store.thread_row_id(&run.thread_id).await? else {
-        return Ok(());
-    };
     // Handed over, the next takeover is not a failed attempt (O6).
     sqlx::query(
         "UPDATE st_runs SET lease_until = UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND, \
          lease_handed_over = ? \
-         WHERE thread_id = ? AND run_key = ? AND status = 'running' AND lease_owner = ? \
+         WHERE scope_id = (SELECT id FROM st_execution_scopes WHERE scope_key = ?) AND run_key = ? AND status = 'running' AND lease_owner = ? \
          AND attempt = ?",
     )
     .bind(store.clock.micros())
     .bind(how == Release::HandOver)
-    .bind(thread_row)
+    .bind(run.scope.storage_key())
     .bind(run.run_id.as_str())
     .bind(lease_owner)
     .bind(attempt)
@@ -321,6 +328,10 @@ mod tests {
 
     /// F9: a renewal's one UPDATE reads (and locks) its runs by `uq_runs_key`, in that index's
     /// order, never by a scan of the table.
+    #[cfg_attr(
+        not(stonetread_test_mysql),
+        ignore = "requires STONETREAD_TEST_MYSQL_URL"
+    )]
     #[tokio::test]
     async fn a_renewal_reads_its_runs_by_the_run_key() {
         let Some(database) = TestDatabase::create("st_unit").await else {
@@ -329,13 +340,13 @@ mod tests {
         let pool = sqlx::MySqlPool::connect(&database.url()).await.unwrap();
         pool.execute(
             "SET SESSION cte_max_recursion_depth = 1000; \
-             INSERT INTO st_threads (thread_key, created_at) \
+             INSERT INTO st_execution_scopes (scope_key, created_at) \
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) \
              SELECT CONCAT('t-', LPAD(i, 3, '0')), UTC_TIMESTAMP(6) FROM n; \
-             INSERT INTO st_runs (thread_id, run_key, agent_key, requested_by, status, request, \
+             INSERT INTO st_runs (scope_id, run_key, agent_key, requested_by, status, request, \
              lease_owner, attempt, created_at) SELECT t.id, 'r-1', 'a', 'user:kim', 'running', \
-             '{}', 'pod-1', 1, UTC_TIMESTAMP(6) FROM st_threads t; \
-             ANALYZE TABLE st_threads, st_runs",
+             '{}', 'pod-1', 1, UTC_TIMESTAMP(6) FROM st_execution_scopes t; \
+             ANALYZE TABLE st_execution_scopes, st_runs",
         )
         .await
         .unwrap();
@@ -343,7 +354,7 @@ mod tests {
         let mut plan = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN FORMAT=TRADITIONAL UPDATE st_runs SET lease_until = ? WHERE {condition}"
         )))
-        .bind(chrono::Utc::now())
+        .bind(time::OffsetDateTime::from(time::UtcDateTime::now()))
         .bind("pod-1");
         for thread in [3_u64, 5, 7, 9] {
             plan = plan.bind(thread).bind("r-1").bind(1_u32);

@@ -1,6 +1,4 @@
-//! Group 4.19: the review of the agent loop (`reports/review-loop-p4.md`, L1 to L19): the
-//! reviewer's R1 to R16 under the suite's names with the rulings' expectations, and a test for
-//! each rule the review found without one.
+//! Regression tests for agent-loop transitions, context, and tool execution.
 
 #![allow(
     clippy::many_single_char_names,
@@ -18,10 +16,10 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::{
-    Agent, Answer, Author, Compaction, ContextPolicy, ErrorCode, FinishReason, Gate, Message,
-    MessageId, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelSpec, ModelStream,
-    NewGrant, Outcome, Question, QuestionKind, QuestionStatus, RecentRuns, Role, RunStatus,
-    SummaryPolicy, Tool, ToolCallStatus, ToolError, ToolEvent, Usage, tools::ask_user,
+    Agent, Answer, Author, Compaction, ContextPolicy, ErrorCode, FinishReason, GateDecision,
+    Message, MessageId, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelSpec,
+    ModelStream, NewGrant, Outcome, Question, QuestionKind, QuestionStatus, RecentRuns, Role,
+    RunStatus, SummaryPolicy, Tool, ToolCallStatus, ToolError, ToolEvent, Usage, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::agents::TestResolver;
@@ -42,7 +40,7 @@ fn minsu() -> Author {
     person("minsu")
 }
 
-fn ask_kim(t: &stonetread_core::ThreadId, agent: &str) -> stonetread_core::RunRequest {
+fn ask_kim(t: &stonetread_core::ExecutionScope, agent: &str) -> stonetread_core::RunRequest {
     ask(t, agent)
         .message(Message::user("해 줘").author(kim()))
         .requested_by(kim())
@@ -86,7 +84,7 @@ async fn an_idempotent_retry_is_re_checked_and_not_sent_on_another_account() {
     let hold = Hold::new();
     let notion = TestToolset::new("n", vec![toolset_tool("w", &[]).idempotent(true)])
         .account("kim@example.com")
-        .gate(|_tool, _cx| Gate::Open);
+        .gate(|_tool, _cx| GateDecision::Open);
     notion.hold("w", &hold);
     let model = ScriptedProvider::new()
         .then_call("n__w", json!({}))
@@ -106,7 +104,7 @@ async fn an_idempotent_retry_is_re_checked_and_not_sent_on_another_account() {
     h.b().tick_sweep().await;
     run.wait().await.unwrap();
     let call = calls_named(&h, &t, "n__w").await.remove(0);
-    // Its first send went out: it stays unknown and is not sent again (dogfooding D7, 7A.120).
+    // Its first send went out: it stays unknown and is not sent again.
     assert_eq!(
         (call.status, call.retries, call.error.as_deref()),
         (ToolCallStatus::Unknown, 0, Some("TOOLSET_ACCOUNT_CHANGED"))
@@ -128,9 +126,9 @@ async fn an_idempotent_retry_is_refused_when_a_gate_refuses_now() {
     let now = refuse.clone();
     let tool = tool.idempotent().gate(move |_args, _cx| {
         if now.load(Ordering::SeqCst) {
-            Gate::deny("no longer")
+            GateDecision::deny("no longer")
         } else {
-            Gate::Open
+            GateDecision::Open
         }
     });
     let model = ScriptedProvider::new()
@@ -234,9 +232,9 @@ async fn a_gate_opened_call_is_not_retried_when_the_gate_now_asks() {
     let now = asks.clone();
     let tool = tool.idempotent().gate(move |_args, _cx| {
         if now.load(Ordering::SeqCst) {
-            Gate::approval("해도 될까요?")
+            GateDecision::approval("해도 될까요?")
         } else {
-            Gate::Open
+            GateDecision::Open
         }
     });
     let model = ScriptedProvider::new()
@@ -610,7 +608,7 @@ async fn a_retry_whose_grant_is_gone_is_told_it_ran_once() {
     let hold = Hold::new();
     let (tool, count) = held("t", &hold);
     let tool = tool
-        .gate(|_args, _cx| Gate::approval("t?").remember("t:key"))
+        .gate(|_args, _cx| GateDecision::approval("t?").remember("t:key"))
         .idempotent();
     let model = ScriptedProvider::new()
         .then_call("t", json!({}))
@@ -647,7 +645,7 @@ async fn a_retry_whose_grant_is_gone_is_told_it_ran_once() {
     assert_eq!(model.remaining(), 0);
 }
 
-/// D31, the lead's ruling (b): a tool allowed by a grant says it cannot tell whether its work
+/// A tool allowed by a grant reports that it cannot tell whether its work
 /// happened; the grant is revoked before it says so. Its retry, which the store refuses because
 /// the grant is gone, ends with what the tool said, as every other unknown sentence does; also
 /// when the reply of that start is lost and the row is read back.
@@ -672,7 +670,7 @@ async fn grant_gone_after_the_tool_said(lost_reply: bool) {
                 Err::<String, _>(ToolError::unknown("the server timed out"))
             }
         })
-        .gate(|_args, _cx| Gate::approval("t?").remember("t:key"))
+        .gate(|_args, _cx| GateDecision::approval("t?").remember("t:key"))
         .idempotent();
     let model = ScriptedProvider::new()
         .then_call("t", json!({}))
@@ -721,7 +719,7 @@ async fn a_lost_reply_on_a_retry_whose_grant_is_gone_reads_the_row() {
     let hold = Hold::new();
     let (tool, count) = held("t", &hold);
     let tool = tool
-        .gate(|_args, _cx| Gate::approval("t?").remember("t:key"))
+        .gate(|_args, _cx| GateDecision::approval("t?").remember("t:key"))
         .idempotent();
     let model = ScriptedProvider::new()
         .then_call("t", json!({}))
@@ -800,7 +798,10 @@ async fn recent_runs_leaves_out_this_thread() {
         1,
         Parts::new(&model).agent(
             agent("a")
-                .context_source(RecentRuns::in_threads([t.clone(), u.clone()]))
+                .context_source(RecentRuns::in_threads([
+                    t.conversation_id().unwrap(),
+                    u.conversation_id().unwrap(),
+                ]))
                 .build()
                 .unwrap(),
         ),
@@ -1075,7 +1076,7 @@ async fn a_question_posted_after_a_stop_is_refused_and_one_slipped_in_is_closed(
 async fn approve_on_an_input_question_is_invalid_argument() {
     let input = reading_cx("deploy", schema(&[]))
         .0
-        .gate(|_args, _cx| Gate::input("어디로?", json!({"type": "string"})));
+        .gate(|_args, _cx| GateDecision::input("어디로?", json!({"type": "string"})));
     for call in [
         Reply::call("ask_user", json!({"question": "언제?", "wait": true})),
         Reply::call("deploy", json!({})),
@@ -1114,7 +1115,7 @@ async fn approve_on_an_input_question_is_invalid_argument() {
 #[tokio::test]
 async fn a_toolset_listing_a_tool_twice_keeps_the_first() {
     let notion = TestToolset::new("n", vec![toolset_tool("w", &[]), toolset_tool("w", &["x"])])
-        .gate(|_tool, _cx| Gate::Open);
+        .gate(|_tool, _cx| GateDecision::Open);
     let model = ScriptedProvider::new().then_text("hi");
     let h = Harness::agents(
         1,
@@ -1358,6 +1359,16 @@ async fn no_call_is_left_running_without_having_started() {
     posting.entered().await;
     // Lost between the start of the calls and the question's post: the other call has started.
     wait_until("the counting call to run", || async { count.get() == 1 }).await;
+    let calls = h.calls(&t).await;
+    assert_eq!(calls.len(), 2);
+    let counting = calls.iter().find(|call| call.name == "count").unwrap();
+    assert!(counting.started_at.is_some());
+    assert!(
+        calls
+            .iter()
+            .filter(|call| call.status == ToolCallStatus::Running)
+            .all(|call| call.started_at.is_some())
+    );
     h.a().kill();
     h.overdrawn_ok();
 }
@@ -1624,7 +1635,7 @@ async fn the_run_fails_if_it_asks_the_model_once_too_often() {
     h.overdrawn_ok();
 }
 
-// ---- 7A.114: the requester's display name ----
+// ---- Requester display names ----
 
 crate::both!(an_interrupt_and_its_card_carry_the_requesters_name);
 async fn an_interrupt_and_its_card_carry_the_requesters_name(backend: Backend) {

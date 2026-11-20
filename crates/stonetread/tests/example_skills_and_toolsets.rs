@@ -1,4 +1,4 @@
-//! examples/skills-and-toolsets.md as tests (phase 7 brief 3.4).
+//! examples/skills-and-toolsets.md as tests.
 //!
 //! | block | lines | placed |
 //! | --- | --- | --- |
@@ -74,12 +74,12 @@ mod tests_of_the_page {
             .returns("create_page", json!({"url": "https://notion.example/p/1"}))
             .account("jiyoung@example.com")
             .account_owner(Author::user("jiyoung"));
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .then_call("notion__create_page", json!({"title": "11월 15일 회의록"}))
             .then_text("페이지를 만들었습니다");
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent(Agent::builder("notes").model("scripted").toolset(notion.clone()).build()?)
             .flush_interval(Duration::from_millis(1))
             .build()
@@ -108,7 +108,7 @@ mod tests_of_the_page {
         let result = resumed.wait().await?;
         assert_eq!(result.text(), "페이지를 만들었습니다");
         assert_eq!(notion.calls().len(), 1);
-        model.assert_done(); // 남은 답도, 모자란 답도, 내놓지 않은 도구를 부른 답도 없다
+        provider.assert_done(); // 남은 답도, 모자란 답도, 내놓지 않은 도구를 부른 답도 없다
 
         runtime.shutdown().await;
         Ok(())
@@ -116,31 +116,31 @@ mod tests_of_the_page {
 
     #[tokio::test]
     async fn model_reads_a_skill() -> anyhow::Result<()> {
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .then_call("read_skill", json!({"name": "meeting-notes"}))
             .then_text("회의록을 정리했습니다");
         let skill = Skill::builder("meeting-notes").description("회의록을 쓰는 방법").body("결정, 할 일, 다음 회의 셋으로 나눠 쓴다.").build();
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent(Agent::builder("notes").model("scripted").skill(skill).build()?)
             .flush_interval(Duration::from_millis(1))
             .build()
             .await?;
 
         runtime
-            .run(RunRequest::new(&ThreadId::generate(), "notes")
+            .run(RunRequest::new(ThreadId::generate(), "notes")
                 .message(Message::user("방금 회의 정리해 줘").author("user:minsu")))
             .await?
             .wait()
             .await?;
 
         // 첫 요청의 지침에는 목록만 있고, 본문은 도구 결과로 두 번째 요청에 온다.
-        let requests = model.requests();
+        let requests = provider.requests();
         assert!(requests[0].instructions().contains("meeting-notes"));
         assert!(!requests[0].instructions().contains("다음 회의 셋으로"));
         assert!(requests[1].messages().iter().any(|m| m.text().contains("다음 회의 셋으로")));
-        model.assert_done();
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -206,7 +206,7 @@ async fn ask(runtime: &Runtime, request: RunRequest) -> RunResult {
 }
 
 fn asked(text: &str) -> RunRequest {
-    RunRequest::new(&ThreadId::from("t-n"), "instance:notes")
+    RunRequest::new(ThreadId::from("t-n"), "instance:notes")
         .message(Message::user(text).author("user:minsu"))
 }
 

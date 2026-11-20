@@ -1,6 +1,5 @@
-//! Brief 5d: the answer's transaction as the engine drives it, with the questions the agent
-//! loop leaves. Paths: P1 `answer()`, P2 `receive` with the answer, P3 `receive` with a message
-//! carrying `question_id`, P4 `append` with such a message.
+//! Checks how answers to agent questions reach the same transaction through `answer()`,
+//! `receive()`, or `append()`.
 
 #![allow(
     clippy::many_single_char_names,
@@ -15,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Answer, AnswerKind, Author, ErrorCode, Gate, GrantQuery, MayAnswerFn, Message,
-    PendingQuestion, QuestionKind, QuestionStatus, Remember, ThreadId, ToolSpec, tools::ask_user,
+    AllowedBy, Answer, AnswerKind, Author, ErrorCode, ExecutionScope, GateDecision, GrantQuery,
+    MayAnswerFn, Message, PendingQuestion, QuestionKind, QuestionStatus, Remember, ToolSpec,
+    tools::ask_user,
 };
 use stonetread_engine::Incoming;
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
@@ -43,7 +43,7 @@ enum Path {
 /// Answers with one path; `Ok` when the answer was taken.
 async fn answer_by(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     path: Path,
     answer: Answer,
     by: &Author,
@@ -94,14 +94,14 @@ enum Asked {
 async fn asked(
     kind: Asked,
     may_answer: Option<Arc<MayAnswerFn>>,
-) -> (Harness, ThreadId, PendingQuestion, ScriptedProvider) {
+) -> (Harness, ExecutionScope, PendingQuestion, ScriptedProvider) {
     let notion = TestToolset::new("notion", vec![toolset_tool("create_page", &["title"])])
         .account("jiyoung@acme")
         .owner(jiyoung());
     let (mail, _) = send_mail();
     let input = reading_cx("deploy", schema(&[]))
         .0
-        .gate(|_args, _cx| Gate::input("어디로?", json!({"type": "string"})));
+        .gate(|_args, _cx| GateDecision::input("어디로?", json!({"type": "string"})));
     let reply = match kind {
         Asked::Own => Reply::call("notion__create_page", json!({"title": "x"})),
         Asked::Req | Asked::NoOne => {
@@ -338,7 +338,7 @@ async fn d8_a_failing_may_answer_refuses() {
 /// A push asked by minsu, offering to remember.
 async fn offered(
     may_answer: Option<Arc<MayAnswerFn>>,
-) -> (Harness, ThreadId, PendingQuestion, ScriptedProvider) {
+) -> (Harness, ExecutionScope, PendingQuestion, ScriptedProvider) {
     let (tool, _) = push();
     let model =
         ScriptedProvider::new().then_call("push", json!({"repo": "acme/site", "branch": "f"}));
@@ -669,7 +669,7 @@ async fn d18_remember_always_writes_a_grant_for_every_thread() {
     let notion = TestToolset::new("notion", vec![toolset_tool("create_page", &["title"])])
         .account("jiyoung@acme")
         .owner(jiyoung())
-        .gate(|_tool, _cx| Gate::approval("만들까요?").remember("notion.page"));
+        .gate(|_tool, _cx| GateDecision::approval("만들까요?").remember("notion.page"));
     let model = ScriptedProvider::new()
         .then_call("notion__create_page", json!({"title": "x"}))
         .then_text("ok");
@@ -720,9 +720,11 @@ async fn d18_remember_always_writes_a_grant_for_every_thread() {
 
 #[tokio::test]
 async fn d19_an_offer_to_anyone_writes_a_grant_for_anyone() {
-    let tool = push()
-        .0
-        .gate(|_args, _cx| Gate::approval("push?").remember("k").any_requester());
+    let tool = push().0.gate(|_args, _cx| {
+        GateDecision::approval("push?")
+            .remember("k")
+            .any_requester()
+    });
     let model = ScriptedProvider::new()
         .then_call("push", json!({"repo": "r", "branch": "f"}))
         .then_text("ok");
@@ -865,7 +867,7 @@ async fn d21_a_blocking_answer_is_carried_on_by_the_same_persons_queued_run() {
         "open_page",
         "kept as given"
     );
-    // A carrier offers only what the asking run offered: here nothing (D1b, 7A.119).
+    // A carrier offers only what the asking run offered: here nothing (D1b).
     assert_empty(&record.agent_snapshot.as_ref().unwrap().client_tools);
     assert!(record.continues.is_some());
     assert_eq!(record.starts_after, None);

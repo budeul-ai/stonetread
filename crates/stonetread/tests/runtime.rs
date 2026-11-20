@@ -1,4 +1,4 @@
-//! The Runtime's own rules (phase 7 brief 2.1, 2.2, 3.5): the builder's checks, and each method
+//! The Runtime's own rules: the builder's checks, and each method
 //! handing its work to the part that does it.
 //!
 //! Lint allowances for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty` (the pages
@@ -414,7 +414,7 @@ async fn watch_yields_each_thread_that_moved() -> stonetread::Result<()> {
 }
 
 /// A watched thread that is deleted gives one update with `deleted: true`; the watch then
-/// drops it and goes on with the others (dogfooding D3/S14, phase 6 2.7).
+/// drops it and goes on with the others.
 #[tokio::test]
 async fn a_deleted_thread_is_told_once_and_dropped_from_the_watch() -> stonetread::Result<()> {
     let runtime = builder(&MemoryStore::new(), &ScriptedProvider::new())
@@ -469,7 +469,7 @@ async fn an_empty_watch_stays_open_until_shutdown() -> stonetread::Result<()> {
         "an empty watch stays open"
     );
     runtime.shutdown().await;
-    // Closed by the shutdown: `SHUT_DOWN` once, then the end (dogfooding D3; phase 6 2.7).
+    // Closed by the shutdown: `SHUT_DOWN` once, then the end.
     let closed = within("the watch to close", watch.next()).await;
     assert!(
         matches!(&closed, Some(Err(error)) if error.code() == ErrorCode::ShutDown),
@@ -610,7 +610,11 @@ async fn run_summaries_finds_by_agent_and_threads() -> stonetread::Result<()> {
         .run_summaries(RunSummaryQuery::new().threads([t2.clone()]))
         .await?;
     assert_eq!(in_t2.len(), 2);
-    assert!(in_t2.iter().all(|summary| summary.thread_id == t2));
+    assert!(
+        in_t2
+            .iter()
+            .all(|summary| summary.scope.conversation_id() == Some(&t2))
+    );
     let both = runtime
         .run_summaries(RunSummaryQuery::new().agent("reader").threads([t2.clone()]))
         .await?;
@@ -650,7 +654,7 @@ async fn grant_and_revoke_grant_round_trip() -> stonetread::Result<()> {
         .await?;
     let now = store.now().await?;
     let left = grant.expires_at.expect("an expiry") - now;
-    assert!((3590..=3600).contains(&left.num_seconds()), "{left}");
+    assert!((3590..=3600).contains(&left.whole_seconds()), "{left}");
 
     let listed = runtime.grants(GrantQuery::new().granted_by(&me)).await?;
     assert_eq!(listed.len(), 1);
@@ -868,6 +872,10 @@ async fn cancelling_the_carrier_stops_the_step() -> stonetread::Result<()> {
 
 // ---- [Y] ----
 
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_runtime_builds_on_a_pool_made_from_pool_options() -> stonetread::Result<()> {
     let Some(database) = stonetread_store::testing::TestDatabase::create("st_facade").await else {
@@ -890,7 +898,7 @@ async fn a_runtime_builds_on_a_pool_made_from_pool_options() -> stonetread::Resu
         .await?;
     let result = runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("안녕").author("user:1")),
         )
         .await?
@@ -922,7 +930,7 @@ async fn a_runtime_builds_on_a_pool_made_from_pool_options() -> stonetread::Resu
     Ok(())
 }
 
-// ---- the paths of phase 7 brief 1.4 ----
+// ---- Request, response, and recovery paths ----
 
 #[test]
 #[allow(clippy::too_many_lines)] // one line per name of the table
@@ -941,17 +949,17 @@ fn every_name_of_the_api_is_at_its_path() {
     use stonetread::{
         Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult,
         ClockOffset, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
-        CustomCompaction, CustomSummary, Error, ErrorCode, FinishedRun, Frame, Gate, GateError,
-        GateOutput, Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool, MayAnswerOutput,
-        MemoryStore, Message, MessageId, ModelParams, ModelProvider, ModelSpec, MysqlStore,
-        NewGrant, ObserverError, OpenAiCompatible, Outcome, OutputSpeed, PendingQuestion,
-        PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, Received, RecentRuns,
-        Remember, RememberOffer, ResolveError, Role, RunHandle, RunId, RunObserver, RunRef,
-        RunRequest, RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Runtime,
-        RuntimeBuilder, Skill, Store, StoredMessage, Subscribe, SubscribeStart, Subscription,
-        SummaryPolicy, ThreadId, ThreadSnapshot, ThreadUpdated, ThreadWatch, Tool, ToolCall,
-        ToolCallId, ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset,
-        ToolsetTool, Usage, qwen_cloud, tool,
+        CustomCompaction, CustomSummary, Error, ErrorCode, FinishedRun, Frame, GateDecision,
+        GateError, GateOutput, Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool,
+        MayAnswerOutput, MemoryStore, Message, MessageId, ModelParams, ModelProvider, ModelSpec,
+        MysqlStore, NewGrant, ObserverError, OpenAiCompatible, Outcome, OutputSpeed,
+        PendingQuestion, PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus,
+        Received, RecentRuns, Remember, RememberOffer, ResolveError, Role, RunHandle, RunId,
+        RunObserver, RunRef, RunRequest, RunResult, RunStart, RunStatus, RunSummary,
+        RunSummaryQuery, Runtime, RuntimeBuilder, Skill, Store, StoredMessage, Subscribe,
+        SubscribeStart, Subscription, SummaryPolicy, ThreadId, ThreadSnapshot, ThreadUpdated,
+        ThreadWatch, Tool, ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolError,
+        ToolEvent, ToolResult, Toolset, ToolsetTool, Usage, qwen_cloud, tool,
     };
 
     fn named<T: ?Sized>() -> &'static str {
@@ -977,7 +985,7 @@ fn every_name_of_the_api_is_at_its_path() {
         named::<ErrorCode>(),
         named::<FinishedRun>(),
         named::<Frame>(),
-        named::<Gate>(),
+        named::<GateDecision>(),
         named::<GateError>(),
         named::<Grant>(),
         named::<GrantId>(),
@@ -1073,7 +1081,7 @@ fn every_name_of_the_api_is_at_its_path() {
     let _ = <MemoryStore as stonetread::IntoStore>::into_store;
     // A tool that cannot tell whether its work happened (core's `ToolError::unknown`).
     assert_eq!(ToolError::unknown("cut off").message(), "cut off");
-    // The tool result limit (dogfooding S12): the default at the root, the bounds in `limits`.
+    // The tool result limit: the default at the root, the bounds in `limits`.
     let limits = [
         stonetread::DEFAULT_TOOL_RESULT_LIMIT,
         MIN_TOOL_RESULT_BYTES,
@@ -1087,7 +1095,7 @@ fn every_name_of_the_api_is_at_its_path() {
     );
     // The two hook outputs, through what implements them.
     let _ = (
-        GateOutput::into_gate(Gate::Open),
+        GateOutput::into_gate(GateDecision::Open),
         MayAnswerOutput::into_allowed(true),
     );
     let _ = (agui::decode, agui::frame, agui::sse, agui::last_event_id);
@@ -1163,7 +1171,7 @@ async fn a_model_provider_is_written_with_stonetread_alone() -> stonetread::Resu
         .await?;
     let result = runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("안녕").author("user:1")),
         )
         .await?
@@ -1175,8 +1183,12 @@ async fn a_model_provider_is_written_with_stonetread_alone() -> stonetread::Resu
     Ok(())
 }
 
-/// The lead's ruling on Q4: applying the schema is a deploy step (`store.migrate().await?`);
+/// Applying the schema is a deploy step (`store.migrate().await?`);
 /// a store without it answers its first call with an error that says so.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_runtime_on_a_database_without_the_schema_says_to_migrate() -> stonetread::Result<()> {
     let Some(database) = stonetread_store::testing::TestDatabase::create("st_facade").await else {
@@ -1219,7 +1231,7 @@ async fn a_runtime_on_a_database_without_the_schema_says_to_migrate() -> stonetr
         .await?;
     let error = runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("안녕").author("user:1")),
         )
         .await
@@ -1229,7 +1241,7 @@ async fn a_runtime_on_a_database_without_the_schema_says_to_migrate() -> stonetr
     Ok(())
 }
 
-/// Review F13: a model names its provider as `provider:model`, so two providers of one name are
+/// A model names its provider as `provider:model`, so two providers of one name are
 /// refused.
 #[tokio::test]
 async fn two_providers_with_one_name_are_invalid_argument() {
@@ -1247,9 +1259,9 @@ async fn two_providers_with_one_name_are_invalid_argument() {
     );
 }
 
-// ---- the third pass (review F19, A2, A7, F13); the ending is in tests/shutdown.rs ----
+// ---- the third pass; the ending is in tests/shutdown.rs ----
 
-/// Review F19: `status` is the status when the handle was made; `current_status()` reads it now.
+/// `status` is the status when the handle was made; `current_status()` reads it now.
 #[tokio::test]
 async fn current_status_reads_the_store() -> stonetread::Result<()> {
     let held = Pause::new();
@@ -1283,8 +1295,12 @@ async fn current_status_reads_the_store() -> stonetread::Result<()> {
     Ok(())
 }
 
-/// Review A2: the store is chosen at run time, as an `Arc<dyn Store>`: MySQL when the test
+/// The store is chosen at run time, as an `Arc<dyn Store>`: MySQL when the test
 /// database is configured, else memory (the shape operations.md shows).
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_runtime_builds_on_an_arc_dyn_store() -> stonetread::Result<()> {
     let database = stonetread_store::testing::TestDatabase::create("st_facade").await;
@@ -1302,7 +1318,7 @@ async fn a_runtime_builds_on_an_arc_dyn_store() -> stonetread::Result<()> {
         .await?;
     let result = runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("골라").author("user:1")),
         )
         .await?
@@ -1314,7 +1330,7 @@ async fn a_runtime_builds_on_an_arc_dyn_store() -> stonetread::Result<()> {
     Ok(())
 }
 
-/// Review F13: a second `.store(..)` replaces the first, as builders do.
+/// A second `.store(..)` replaces the first, as builders do.
 #[tokio::test]
 async fn a_second_store_replaces_the_first() -> stonetread::Result<()> {
     let (first, second) = (MemoryStore::new(), MemoryStore::new());
@@ -1339,7 +1355,7 @@ async fn a_second_store_replaces_the_first() -> stonetread::Result<()> {
     Ok(())
 }
 
-/// Review A7: stopping a thread nobody wrote in yet is fine, as reading it is.
+/// Stopping a thread nobody wrote in yet is fine, as reading it is.
 #[tokio::test]
 async fn cancel_thread_of_an_unknown_thread_is_ok() -> stonetread::Result<()> {
     let runtime = builder(&MemoryStore::new(), &ScriptedProvider::new())
@@ -1351,7 +1367,7 @@ async fn cancel_thread_of_an_unknown_thread_is_ok() -> stonetread::Result<()> {
     Ok(())
 }
 
-// ---- Runtime::run_handle (the lead's ruling on the third pass's usability note) ----
+// ---- Reconnect to an existing run ----
 
 /// Runtimes A and B on one store: B makes a handle on A's run and waits to its result.
 #[tokio::test]
@@ -1371,7 +1387,7 @@ async fn a_handle_made_on_another_runtime_waits_to_the_result() -> stonetread::R
         .await?;
     let run = a
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("해 줘").author("user:1")),
         )
         .await?;
@@ -1471,14 +1487,14 @@ async fn run_handle_works_after_shutdown() -> stonetread::Result<()> {
         .await?;
     let finished = runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("하나").author("user:1")),
         )
         .await?;
     finished.wait().await?;
     let unfinished = runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("둘").author("user:1")),
         )
         .await?;
@@ -1532,7 +1548,7 @@ async fn run_handle_status_is_the_status_at_the_read() -> stonetread::Result<()>
     Ok(())
 }
 
-// ---- the dogfooding rulings (D1) ----
+// ---- Client tool availability ----
 
 /// D1: a list of threads given as a scope never widens when it is empty. Left out, every
 /// thread's summaries are read.
@@ -1625,7 +1641,7 @@ async fn recent_runs_of_no_thread_pass_nothing_on() -> stonetread::Result<()> {
     Ok(())
 }
 
-// ---- the dogfooding rulings (D1b): client tools given, even empty, against left out ----
+// ---- Explicit and omitted client tool lists ----
 
 /// Thread `thread`: `assistant`, given the screen's `pick_date`, asks for an approval and stops;
 /// then `other` holds the thread (its model paused at `held`), so a request made now queues.
@@ -1848,7 +1864,7 @@ async fn absorbed_carrier_offers(
     Ok(offered)
 }
 
-/// D1b as amended (phase 4 7A.119): a carrier only narrows the asking run's client tools. Of the
+/// D1b as amended: a carrier only narrows the asking run's client tools. Of the
 /// tools it is given, it keeps those the asking run had, with the asking run's definition; given
 /// an empty list, none; given nothing, the asking run's; an asking run with none gives none. A
 /// run that continues nothing offers its list as given (checked in `absorbed_carrier_offers`).
@@ -1882,7 +1898,7 @@ async fn a_carrier_only_narrows_the_asking_runs_client_tools() -> stonetread::Re
 }
 
 /// The same rule through `receive`: the request's `tools` (the screen's offer now) narrow the
-/// carrier its `resume` makes (phase 3 7A.93).
+/// carrier its `resume` makes.
 #[tokio::test]
 async fn a_carrier_made_through_receive_only_narrows_the_asking_runs_client_tools()
 -> stonetread::Result<()> {
@@ -1932,7 +1948,7 @@ async fn a_carrier_made_through_receive_only_narrows_the_asking_runs_client_tool
     Ok(())
 }
 
-/// Dogfooding S12: `ContextPolicy::tool_result_limit(bytes)` reaches the run: a longer tool
+/// `ContextPolicy::tool_result_limit(bytes)` reaches the run: a longer tool
 /// result is cut before the model reads it. A limit outside 1 KiB to 1 MiB is refused.
 #[tokio::test]
 async fn the_tool_result_limit_cuts_what_the_model_reads() -> stonetread::Result<()> {
@@ -1954,7 +1970,7 @@ async fn the_tool_result_limit_cuts_what_the_model_reads() -> stonetread::Result
         .await?;
     runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("읽어").author("user:1")),
         )
         .await?
@@ -1979,7 +1995,7 @@ async fn the_tool_result_limit_cuts_what_the_model_reads() -> stonetread::Result
     Ok(())
 }
 
-/// Dogfooding D8: `observer_retry_for` is more than zero and at most 366 days; the engine
+/// `observer_retry_for` is more than zero and at most 366 days; the engine
 /// refuses anything else at `build()`, naming the setting.
 #[tokio::test]
 async fn observer_retry_for_out_of_range_is_invalid_argument() {
@@ -2000,7 +2016,7 @@ async fn observer_retry_for_out_of_range_is_invalid_argument() {
     }
 }
 
-/// F6 (final-engine-output.md 1.8): what the model sent within one write cycle is stored as one
+/// What the model sent within one write cycle is stored as one
 /// content event per message, and the events joined are the text.
 #[tokio::test]
 async fn a_run_stores_one_content_event_per_message_per_write_cycle() -> stonetread::Result<()> {
@@ -2023,9 +2039,10 @@ async fn a_run_stores_one_content_event_per_message_per_write_cycle() -> stonetr
     let run = runtime
         .run(RunRequest::new(&thread, "assistant").message(Message::user("써 줘").author("user:1")))
         .await?;
+    let scope = ExecutionScope::from(&thread);
     let contents = || async {
         store
-            .events(&thread, 0, None, 1_000)
+            .events(&scope, 0, None, 1_000)
             .await
             .unwrap()
             .into_iter()
@@ -2053,7 +2070,7 @@ async fn a_run_stores_one_content_event_per_message_per_write_cycle() -> stonetr
     Ok(())
 }
 
-/// Decision 12 / D14 (final-engine-output.md 2.8): an approved call's result is the tool's own
+/// An approved call's result is the tool's own
 /// output, never wrapped; who let it through is on the stored tool message and in the snapshot's
 /// `metadata.stonetread`.
 #[tokio::test]
@@ -2133,7 +2150,7 @@ async fn an_approved_calls_result_is_the_tools_own_output_with_who_allowed_it()
     Ok(())
 }
 
-/// Only the engine writes how a call came to run (decision 12; the review of 2026-11-17, item 3):
+/// Only the engine writes how a call came to run:
 /// a message the application gives with `allowed_by` or `approved_by` set is refused with
 /// `INVALID_ARGUMENT` naming the field, through `append` and through a run's request, and
 /// nothing is stored.

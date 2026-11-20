@@ -246,8 +246,8 @@ mod d7 {
                 Ok(ToolsetOutput::new(format!("tracked on {}", self.account)))
             })
         }
-        fn gate(&self, _tool: &ToolsetTool, _cx: &ToolContext) -> Gate {
-            Gate::Open
+        fn gate(&self, _tool: &ToolsetTool, _cx: &ToolContext) -> GateDecision {
+            GateDecision::Open
         }
     }
 

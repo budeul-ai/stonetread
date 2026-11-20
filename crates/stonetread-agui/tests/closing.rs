@@ -1,4 +1,4 @@
-//! Group R from the dogfooding rulings (brief 3.13, rv28 to rv36): a subscription closed for a
+//! Exercises how subscriptions report that they closed for a
 //! reason says so (`stonetread.closing`, D3/S14), `SHUT_DOWN` after `close`, a watch's deleted
 //! thread, `"state": null` (N2), and the snapshot's camelCase JSON (N6).
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use stonetread_agui::Frame;
 use stonetread_core::{
-    Author, ErrorCode, RememberOffer, RunEvent, RunStatus, RunsOn, Subscribe, ThreadId,
+    Author, ErrorCode, ExecutionScope, RememberOffer, RunEvent, RunStatus, RunsOn, Subscribe,
 };
 use support::{
     Backend, Log, approval, call, calling, check, events, json as as_json, subscriptions, to_end,
@@ -76,14 +76,17 @@ async fn rv28_close_inside_a_run_says_closing_and_ends_without_run_finished(back
         .subscribe(&log.thread, Subscribe::beginning())
         .await
         .unwrap();
-    let before = until(&mut subscription, head).await;
+    // A stored frame is already buffered when shutdown starts. Reconnect must still
+    // start at the last frame this subscriber actually received.
+    let last_seen = head - 1;
+    let before = until(&mut subscription, last_seen).await;
     subscriptions.close();
     let rest = to_end(&mut subscription).await;
     assert_eq!(types(&rest), ["CUSTOM"]);
-    assert_eq!(rest[0].seq, Some(head));
+    assert_eq!(rest[0].seq, Some(last_seen));
     assert_eq!(
         closing_value(&rest[0]),
-        json!({ "reason": "shutdown", "lastEventSeq": head })
+        json!({ "reason": "shutdown", "lastEventSeq": last_seen })
     );
     let mut all = events(&before);
     all.extend(events(&rest));
@@ -236,8 +239,18 @@ async fn rv32_a_watch_reports_a_deleted_thread_once(backend: Backend) {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(update.thread_id, log.thread);
+    assert_eq!(Some(&update.thread_id), log.thread.conversation_id());
     assert!(update.deleted, "{update:?}");
+    // A new process starts watching after the deletion and never receives a change to
+    // that head. It still reports the tombstone immediately.
+    let (_fresh_tailer, fresh) = support::subscriptions(&log.store);
+    let mut late = fresh.watch(vec![log.thread.clone()]).await.unwrap();
+    let reported = futures::FutureExt::now_or_never(late.next())
+        .expect("an already deleted thread must not wait for another change")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reported, update);
+    assert!(futures::FutureExt::now_or_never(late.next()).is_none());
     log.delete().await;
     tailer.wake(&log.thread);
     tailer.tick().await;
@@ -254,7 +267,7 @@ async fn rv32_a_watch_reports_a_deleted_thread_once(backend: Backend) {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(update.thread_id, other.thread);
+    assert_eq!(Some(&update.thread_id), other.thread.conversation_id());
     assert!(!update.deleted);
 }
 
@@ -297,7 +310,7 @@ async fn rv33_the_closing_frame_has_the_position_as_its_sse_id(backend: Backend)
 }
 
 /// rv34: `next()` raced against a timer, many times, while `close()` lands: the closing comes
-/// once, in order (cancel safety, brief 2.7).
+/// once, in order (cancel safety).
 #[tokio::test]
 async fn rv34_a_dropped_pending_next_during_close_loses_no_closing() {
     for round in 0..40u64 {
@@ -420,9 +433,10 @@ async fn rv36_the_snapshot_json_is_camel_case(backend: Backend) {
         finish
     })
     .await;
-    let snapshot = stonetread_agui::snapshot(log.store.as_ref(), &ThreadId::from(support::THREAD))
-        .await
-        .unwrap();
+    let snapshot =
+        stonetread_agui::snapshot(log.store.as_ref(), &ExecutionScope::from(support::THREAD))
+            .await
+            .unwrap();
     let json = serde_json::to_value(&snapshot).unwrap();
     let top: Vec<&str> = json
         .as_object()
@@ -474,7 +488,7 @@ async fn rv36_the_snapshot_json_is_camel_case(backend: Backend) {
 
 /// rv37: `close()` before the first poll, for a `join` on a running thread and for an `after(n)`
 /// inside a run: the closing run with the start position, since the standard client refuses a
-/// response whose first event is not `RUN_STARTED` (brief 2.7 "In a catch-up being sent").
+/// response whose first event is not `RUN_STARTED`.
 async fn rv37_close_before_the_first_poll_sends_the_closing_run(backend: Backend) {
     let log = backend.log().await;
     streaming(&log).await;

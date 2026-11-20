@@ -1,6 +1,5 @@
-//! The real server the client probes run against (phase 6 brief 3.11 item 3): what the facade
-//! will assemble, by hand. Two engines (phase 3's lifecycle with phase 4's loop and a
-//! `ScriptedProvider`) on one `MemoryStore` and one clock, each with the store wrapped in
+//! The real server the client probes run against: what the facade
+//! will assemble, by hand. Two engines on one `MemoryStore` and one clock, each with the store wrapped in
 //! `Waking`, its own tailer and `Subscriptions`; this crate's `Translator`; axum on
 //! `127.0.0.1:<port>`.
 //!
@@ -27,7 +26,7 @@
 //!   close, so its streams say `stonetread.closing`); the other engine serves from then on and
 //!   takes its runs over; a new standby starts (r14).
 //! - `POST /control/delete/{id}` deletes the thread (r15); with `?from=other` the engine that does
-//!   not serve the screens deletes it (r16, dogfooding D30).
+//!   not serve the screens deletes it (r16).
 //!
 //! The person is the header `x-user` (default `user:1`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::missing_panics_doc)]
@@ -46,8 +45,8 @@ use futures::future::BoxFuture;
 use serde_json::json;
 use stonetread_agui::{EventTailer, Input, Subscriptions, TailerSettings, Translator, Waking};
 use stonetread_core::{
-    Agent, AgentResolver, Author, ClockOffset, Error, ResolveError, RunRequest, RunStart, Store,
-    Subscribe, ThreadId, Tool, ToolError, tools::ask_user,
+    Agent, AgentResolver, Author, ClockOffset, Error, ExecutionScope, ResolveError, RunRequest,
+    RunStart, Store, Subscribe, Tool, ToolError, tools::ask_user,
 };
 use stonetread_engine::{Engine, EngineSettings, Incoming, TestControl};
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
@@ -80,7 +79,7 @@ struct App {
     pods: Mutex<Vec<Arc<Pod>>>,
     /// The pod that serves requests now.
     current: AtomicUsize,
-    scenarios: Mutex<HashMap<ThreadId, Scenario>>,
+    scenarios: Mutex<HashMap<ExecutionScope, Scenario>>,
     made: AtomicUsize,
 }
 
@@ -91,7 +90,7 @@ struct Resolver;
 impl AgentResolver for Resolver {
     fn resolve<'a>(&'a self, start: &'a RunStart) -> BoxFuture<'a, Result<Agent, ResolveError>> {
         let key = start.agent().to_string();
-        let model = format!("scripted:{}/{key}", start.thread_id());
+        let model = format!("scripted:{}/{key}", start.scope());
         let agent = Agent::builder(key.as_str())
             .name(key.to_uppercase())
             .model(model)
@@ -111,7 +110,7 @@ fn send_mail() -> Tool {
         .function(|_cx, args| async move {
             Ok::<_, ToolError>(format!("sent to {}", args["to"].as_str().unwrap_or("?")))
         })
-        .gate(|_args, _cx| stonetread_core::Gate::approval("Send this mail?").remember("mail.send"))
+        .gate(|_args, _cx| stonetread_core::GateDecision::approval("Send this mail?").remember("mail.send"))
 }
 
 impl App {
@@ -160,9 +159,9 @@ impl App {
 
     /// The scenario's thread, with its replies queued.
     #[allow(clippy::too_many_lines)] // One arm per scenario.
-    fn make(&self, name: &str) -> Result<ThreadId, String> {
+    fn make(&self, name: &str) -> Result<ExecutionScope, String> {
         let n = self.made.fetch_add(1, Ordering::SeqCst);
-        let thread = ThreadId::from(format!("{name}-{n}").as_str());
+        let thread = ExecutionScope::from(format!("{name}-{n}").as_str());
         let script = |agent: &str, replies: Vec<Reply>| {
             let _ = self
                 .model
@@ -292,7 +291,7 @@ impl App {
         Ok(thread)
     }
 
-    fn responders(&self, thread: &ThreadId, runs: bool) -> Vec<&'static str> {
+    fn responders(&self, thread: &ExecutionScope, runs: bool) -> Vec<&'static str> {
         let mut scenarios = self.scenarios.lock().unwrap();
         let Some(scenario) = scenarios.get_mut(thread) else {
             return Vec::new();
@@ -308,7 +307,7 @@ impl App {
     /// `receive`, then the scenario's responders: what examples/server.md's routes do.
     async fn take(
         &self,
-        thread: &ThreadId,
+        thread: &ExecutionScope,
         body: &ag_ui::RunAgentInput,
         me: &Author,
         runs: bool,
@@ -379,7 +378,7 @@ fn after(query: &HashMap<String, String>) -> Option<u64> {
 
 async fn scenario(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
     match app.make(&name) {
-        Ok(thread) => Json(json!({ "threadId": thread.as_str() })).into_response(),
+        Ok(thread) => Json(json!({ "threadId": thread.conversation_id() })).into_response(),
         Err(message) => (StatusCode::NOT_FOUND, message).into_response(),
     }
 }
@@ -391,7 +390,7 @@ async fn runs(
     headers: HeaderMap,
     Input(body): Input,
 ) -> Result<stonetread_agui::Sse, Failed> {
-    let thread = ThreadId::from(thread.as_str());
+    let thread = ExecutionScope::from(thread.as_str());
     app.take(&thread, &body, &me(&headers), true).await?;
     let at = after(&query).map_or_else(Subscribe::join, Subscribe::after);
     let subscription = app
@@ -408,7 +407,7 @@ async fn messages(
     headers: HeaderMap,
     Input(body): Input,
 ) -> Result<StatusCode, Failed> {
-    let thread = ThreadId::from(thread.as_str());
+    let thread = ExecutionScope::from(thread.as_str());
     app.take(&thread, &body, &me(&headers), false).await?;
     Ok(StatusCode::ACCEPTED)
 }
@@ -419,7 +418,7 @@ async fn events(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<stonetread_agui::Sse, Failed> {
-    let thread = ThreadId::from(thread.as_str());
+    let thread = ExecutionScope::from(thread.as_str());
     let at = match after(&query).or_else(|| stonetread_agui::last_event_id(&headers)) {
         Some(seq) => Subscribe::after(seq),
         None => Subscribe::join(),
@@ -436,14 +435,14 @@ async fn history(
     State(app): State<Arc<App>>,
     Path(thread): Path<String>,
 ) -> Result<Json<stonetread_agui::ThreadSnapshot>, Failed> {
-    let thread = ThreadId::from(thread.as_str());
+    let thread = ExecutionScope::from(thread.as_str());
     Ok(Json(
         stonetread_agui::snapshot(app.store.as_ref(), &thread).await?,
     ))
 }
 
 async fn release(State(app): State<Arc<App>>, Path(thread): Path<String>) -> StatusCode {
-    let thread = ThreadId::from(thread.as_str());
+    let thread = ExecutionScope::from(thread.as_str());
     let next = app
         .scenarios
         .lock()
@@ -500,8 +499,8 @@ async fn delete(
     Path(thread): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<StatusCode, Failed> {
-    let thread = ThreadId::from(thread.as_str());
-    // `?from=other`: the engine that does not serve the screens deletes it (dogfooding D30).
+    let thread = ExecutionScope::from(thread.as_str());
+    // `?from=other`: the engine that does not serve the screens deletes it.
     let pod = if query.get("from").is_some_and(|from| from == "other") {
         let other = (app.current.load(Ordering::SeqCst) + 1) % 2;
         Arc::clone(&app.pods.lock().unwrap()[other])
@@ -514,7 +513,7 @@ async fn delete(
 
 async fn prune(State(app): State<Arc<App>>) -> Result<StatusCode, Failed> {
     app.clock.advance(Duration::from_hours(25));
-    let threads: Vec<ThreadId> = app.scenarios.lock().unwrap().keys().cloned().collect();
+    let threads: Vec<ExecutionScope> = app.scenarios.lock().unwrap().keys().cloned().collect();
     for thread in threads {
         app.store
             .prune_events(&thread, Duration::from_hours(24), 100_000)
@@ -527,7 +526,7 @@ async fn grants(
     State(app): State<Arc<App>>,
     Path(thread): Path<String>,
 ) -> Result<Json<serde_json::Value>, Failed> {
-    let thread = ThreadId::from(thread.as_str());
+    let thread = stonetread_core::ThreadId::from(thread);
     let query = stonetread_core::GrantQuery::new().thread(&thread);
     let grants = app.pod().engine.grants(&query).await?;
     let shown: Vec<serde_json::Value> = grants
@@ -537,7 +536,7 @@ async fn grants(
                 "key": grant.key,
                 "agent": grant.agent.as_str(),
                 "grantedBy": grant.granted_by.id(),
-                "thread": grant.thread.as_ref().map(ThreadId::as_str),
+                "thread": grant.thread.as_ref().and_then(ExecutionScope::conversation_id),
             })
         })
         .collect();

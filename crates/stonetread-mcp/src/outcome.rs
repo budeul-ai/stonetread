@@ -1,5 +1,4 @@
-//! Sorting what rmcp reports into the toolset's outcomes (skills-and-toolsets.md "`Toolset`
-//! trait", the table of calls without a result; the lead's rulings in the phase 8 brief).
+//! Classifies MCP refusals and transport failures as toolset outcomes.
 //!
 //! rmcp does not say whether a request went out. The rules here derive it: a connection that
 //! was never made, a start that failed, a refusal before anything ran are "not sent"; anything
@@ -21,7 +20,7 @@ pub(crate) enum Failure {
     NotSent(String),
     /// Not sent either, because the server did not answer: no connection, a start that timed
     /// out, 429, 503. `TOOLSET_UNAVAILABLE`. Only this and `Unknown` let a listing fall back on
-    /// the last list ("규칙", "서버가 답이 없어도 run은 시작한다"; review F1).
+    /// the last list ("규칙", "서버가 답이 없어도 run은 시작한다").
     NoAnswer(String),
     /// It may have reached the server, and no usable answer came. The call becomes `unknown`.
     Unknown(String),
@@ -64,8 +63,8 @@ fn http_error(error: &DynamicTransportError) -> Option<&StreamableHttpError<reqw
 pub(crate) const SUCCESS_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Whether a success answer was larger than rmcp's 16 MiB limit: the tool ran and its result
-/// cannot be read (ruling 4). A refusal whose body is over rmcp's 64 KiB limit for error bodies
-/// is not this (review F2).
+/// cannot be read. A refusal whose body is over rmcp's 64 KiB limit for error bodies
+/// is not this.
 pub(crate) fn is_too_large(error: &DynamicTransportError) -> bool {
     matches!(
         http_error(error),
@@ -95,18 +94,7 @@ pub(crate) fn sort_transport(error: &DynamicTransportError, step: Step) -> Failu
             message: REFUSED_403.into(),
             ask_again: false,
         },
-        // Only when rmcp's own reopen-and-send-again failed: the server never ran the request
-        // (skills-and-toolsets.md "MCP에서 쓰는 것", "세션").
-        StreamableHttpError::SessionExpired | StreamableHttpError::ReinitializationFailed(_) => {
-            Failure::NotSent(
-                "the tool server lost the session and a new one could not be opened".into(),
-            )
-        }
-        // rmcp: "the server may have processed the POST".
-        StreamableHttpError::SessionRecoveryTimeout => {
-            Failure::Unknown("the tool server's session was replaced while the call was out".into())
-        }
-        // Ruling 2: 429 says the server did not take the request. Review Q1: a 503 answer to a
+        // 429 says the server did not take the request. A 503 answer to a
         // call may come from a proxy that already passed the call on, so it is unknown unless
         // it says when to try again; at a listing or a start a 503 is a server that did not
         // answer. For 500, 502 and 504 a proxy may have passed it on or the server failed part
@@ -148,7 +136,7 @@ pub(crate) fn sort_transport(error: &DynamicTransportError, step: Step) -> Failu
             Failure::NotSent("the request to the tool server could not be made".into())
         }
         StreamableHttpError::UnexpectedServerResponse(text) => sort_status_text(text),
-        // Review F2: rmcp reads at most 64 KiB of a refusal (a 3xx or a 4xx without a usable
+        // Rmcp reads at most 64 KiB of a refusal (a 3xx or a 4xx without a usable
         // body; 429 and 5xx keep their status) and then gives no status. A refusal ran
         // nothing, so it is not sent. The gap rmcp leaves: a 401 or 403 without a challenge and
         // with a body over 64 KiB is not sent rather than asked again; the next call asks the
@@ -183,7 +171,7 @@ fn sort_status_text(text: &str) -> Failure {
             "the tool server refused the request (HTTP {status})"
         )),
         // A redirect the client does not follow: another origin, or not 307/308 (connect.rs).
-        // Nothing ran there (review F2, F11).
+        // Nothing ran there.
         Some(status) if (300..400).contains(&status) => Failure::NotSent(format!(
             "the tool server answered with a redirect (HTTP {status}) that is not followed; use the final address"
         )),
@@ -204,7 +192,9 @@ pub(crate) fn sort_start(error: &ClientInitializeError) -> Failure {
                 other => other,
             }
         }
-        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => sort_start(fallback),
+        ClientInitializeError::NoCompatibleProtocolVersion { .. } => {
+            Failure::NotSent("the tool server does not support MCP 2026-07-28".into())
+        }
         ClientInitializeError::ConnectionClosed(_) => {
             Failure::NoAnswer("the tool server did not complete the MCP start".into())
         }

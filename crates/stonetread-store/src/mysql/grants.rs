@@ -1,10 +1,10 @@
 //! Remembered approvals (storage.md "기억한 승인"; G1 to G5).
 
-use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, MySql, Transaction};
 use stonetread_core::{
-    Author, Error, ErrorCode, Grant, GrantId, GrantLookup, GrantQuery, NewGrant,
+    Author, Error, ErrorCode, ExecutionScope, Grant, GrantId, GrantLookup, GrantQuery, NewGrant,
 };
+use time::UtcDateTime;
 
 use super::rows::{self, GRANT_COLUMNS};
 use super::tx::{clock, later};
@@ -23,19 +23,19 @@ pub(super) struct GrantPut<'a> {
     pub granted_by: &'a str,
     /// The question's row id.
     pub question: Option<u64>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<UtcDateTime>,
 }
 
 /// G3: writes the row, or renews the live row for the same five things
 /// (`uq_grants_live`, `INSERT .. ON DUPLICATE KEY UPDATE`). Gives the row's id.
 pub(super) async fn upsert(
     conn: &mut Transaction<'static, MySql>,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     put: GrantPut<'_>,
 ) -> Res<u64> {
     let done = sqlx::query(
         "INSERT INTO st_grants (agent_key, grant_key, account, requested_by, any_requester, \
-         thread_id, granted_by, question_id, created_at, expires_at) \
+         scope_id, granted_by, question_id, created_at, expires_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS new \
          ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(st_grants.id), \
          granted_by = new.granted_by, expires_at = new.expires_at, question_id = new.question_id",
@@ -48,8 +48,8 @@ pub(super) async fn upsert(
     .bind(put.thread)
     .bind(put.granted_by)
     .bind(put.question)
-    .bind(now)
-    .bind(put.expires_at)
+    .bind(time::OffsetDateTime::from(now))
+    .bind(put.expires_at.map(time::OffsetDateTime::from))
     .execute(&mut **conn)
     .await?;
     Ok(done.last_insert_id())
@@ -57,20 +57,19 @@ pub(super) async fn upsert(
 
 /// G1, G2: the design's one lookup (storage.md "묻기 전에 하는 조회는 하나다").
 pub(super) async fn find_grant(store: &MysqlStore, lookup: &GrantLookup) -> Res<Option<Grant>> {
-    let thread = store.thread_row_id(&lookup.thread_id).await?.unwrap_or(0);
     let sql = format!(
         "SELECT {GRANT_COLUMNS} FROM st_grants g \
          WHERE g.agent_key = ? AND g.grant_key = ? AND g.account = ? \
-           AND g.requested_by IN (?, '') AND g.thread_scope IN (?, 0) AND g.live = 1 \
+           AND g.requested_by IN (?, '') AND g.grant_scope IN ((SELECT id FROM st_execution_scopes WHERE scope_key = ?), 0) AND g.live = 1 \
            AND (g.expires_at IS NULL OR g.expires_at > UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND) \
-         ORDER BY g.thread_scope DESC, g.requested_by DESC LIMIT 1"
+         ORDER BY g.grant_scope DESC, g.requested_by DESC LIMIT 1"
     );
     let found = sqlx::query(AssertSqlSafe(sql))
         .bind(lookup.agent.as_str())
         .bind(lookup.key.as_str())
         .bind(lookup.account.as_deref().unwrap_or_default())
         .bind(rows::author_column(lookup.requested_by.as_ref()))
-        .bind(thread)
+        .bind(lookup.scope.storage_key())
         .bind(store.clock.micros())
         .fetch_optional(&store.pool)
         .await?;
@@ -93,9 +92,11 @@ pub(super) async fn grants(store: &MysqlStore, query: &GrantQuery) -> Res<Vec<Gr
     }
     if let Some(thread) = &query.thread {
         condition.push_str(
-            " AND g.thread_id = (SELECT qt.id FROM st_threads qt WHERE qt.thread_key = ?)",
+            " AND g.scope_id = (SELECT qt.id FROM st_threads qt WHERE qt.thread_key = ?)",
         );
         binds.push(thread.to_string());
+    } else {
+        condition.push_str(" AND (g.scope_id IS NULL OR EXISTS (SELECT 1 FROM st_threads t WHERE t.id = g.scope_id))");
     }
     let sql = format!("SELECT {GRANT_COLUMNS} FROM st_grants g WHERE {condition} ORDER BY g.id");
     let mut select = sqlx::query(AssertSqlSafe(sql));
@@ -115,24 +116,24 @@ pub(super) async fn put_grant(store: &MysqlStore, grant: NewGrant) -> Res<Grant>
     let mut conn = store.pool.begin().await?;
     let result: Res<Grant> = async {
         let thread = match &grant.thread {
-            Some(thread_id) => {
+            Some(thread) => {
                 // G4: an unknown thread, or a deleted one; an archived thread may take a
                 // grant. The shared lock keeps a delete (which holds the row) out until this
                 // commits.
                 let found: Option<(u64, bool)> = sqlx::query_as(
-                    "SELECT id, deleted_at IS NOT NULL FROM st_threads WHERE thread_key = ? \
-                     FOR SHARE",
+                    "SELECT s.id, s.deleted_at IS NOT NULL FROM st_threads t \
+                     JOIN st_execution_scopes s ON s.id = t.id WHERE t.thread_key = ? FOR SHARE OF s",
                 )
-                .bind(thread_id.as_str())
+                .bind(thread.as_str())
                 .fetch_optional(&mut *conn)
                 .await?;
                 let Some((id, deleted)) = found else {
-                    return Err(Error::thread_not_found(thread_id).into());
+                    return Err(Error::thread_not_found(&ExecutionScope::from(thread)).into());
                 };
                 if deleted {
                     return Err(Error::new(
                         ErrorCode::ThreadDeleted,
-                        format!("thread `{thread_id}` is deleted"),
+                        format!("thread `{thread}` is deleted"),
                     )
                     .into());
                 }

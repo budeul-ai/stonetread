@@ -1,7 +1,6 @@
-//! Group 4.4 (brief 5a): ownership and takeover, the old owner's writes, `max_attempts`.
+//! Group 4.4: ownership and takeover, the old owner's writes, `max_attempts`.
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -14,8 +13,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    Author, ErrorCode, JsonObject, Message, ModelCallPurpose, ModelCallStart, Outcome, Role,
-    RunEvent, RunFinish, RunStatus, RunTotals, ThreadId, ToolCallStatus, Usage,
+    Author, ErrorCode, ExecutionScope, JsonObject, Message, ModelCallPurpose, ModelCallStart,
+    Outcome, Role, RunEvent, RunFinish, RunStatus, RunTotals, ToolCallStatus, Usage,
 };
 use stonetread_engine::RunHandle;
 use support::*;
@@ -26,7 +25,7 @@ const PAST_THE_LEASE: Duration = Duration::from_secs(17);
 async fn started(
     h: &Harness,
     pod: usize,
-    t: &ThreadId,
+    t: &ExecutionScope,
     agent: &str,
     script: Vec<Act>,
     hold: &Hold,
@@ -243,7 +242,7 @@ async fn a7_a_lease_passed_by_less_than_the_grace_is_not_taken() {
     // from the start (the takeover probe's finding 5).
     let lease_until = h.run(&r.run_ref()).await.lease_until.unwrap();
     let now = h.base.now().await.unwrap();
-    h.advance((lease_until - now).to_std().unwrap() + Duration::from_millis(500));
+    h.advance(Duration::try_from(lease_until - now).unwrap() + Duration::from_millis(500));
     h.b().tick_sweep().await;
     assert_eq!(h.run(&r.run_ref()).await.attempt, 1);
     h.advance(Duration::from_secs(1));
@@ -570,7 +569,7 @@ async fn a14_a_finished_message_without_its_step_is_stored_incomplete() {
 }
 
 /// An earlier run of agent `e` that ends with this finish.
-async fn earlier(h: &Harness, t: &ThreadId, finish: RunFinish) {
+async fn earlier(h: &Harness, t: &ExecutionScope, finish: RunFinish) {
     h.body.script("e", vec![Act::End(finish)]);
     let run = h.a().engine.run(ask(t, "e")).await.unwrap();
     h.wait_status(&run.run_ref(), RunStatus::Succeeded).await;
@@ -1041,7 +1040,7 @@ async fn a5_of_two_engines_that_take_over_at_once_one_wins() {
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
 }
 
-// ---- dogfooding D4: a lost run says so once ----
+// ---- a lost run says so once ----
 
 /// The `run lease lost` lines logged so far about `run`.
 fn lost_lines(log: &std::sync::Mutex<Vec<u8>>, run: &RunHandle) -> Vec<String> {
@@ -1053,7 +1052,7 @@ fn lost_lines(log: &std::sync::Mutex<Vec<u8>>, run: &RunHandle) -> Vec<String> {
 }
 
 /// The writer fences out a run; separately, a renewal finds another owner: one WARN line each,
-/// with the thread, the run, the attempt and why (7A.100).
+/// with the thread, the run, the attempt and why.
 #[tokio::test]
 async fn losing_a_run_logs_one_warning() {
     let (log, _guard) = capture();
@@ -1108,11 +1107,11 @@ async fn losing_a_run_logs_one_warning() {
     }
 }
 
-// ---- dogfooding D23: the health rule is for lapsed leases only ----
+// ---- the health rule is for lapsed leases only ----
 
 /// B is young (its healthy span starts again after a failed call); A shuts down holding `x`'s
 /// run, and C dies holding `y`'s. At B's next sweep it takes the handed-over run, and the lapsed
-/// one only once it has been healthy for a lease (7A.98).
+/// one only once it has been healthy for a lease.
 #[tokio::test]
 async fn a_young_engine_takes_a_handed_over_run_at_its_next_sweep() {
     let (log, _guard) = capture();
@@ -1217,4 +1216,38 @@ async fn a_renewal_in_flight_does_not_undo_a_hand_over() {
     h.b().tick_sweep().await;
     assert_eq!(h.b().store.count("take_over"), 1);
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
+}
+
+#[tokio::test]
+async fn unreadable_recovery_history_at_the_attempt_limit_terminates_without_running_tools() {
+    for fault in [Fault::Before, Fault::Hold(Hold::new())] {
+        let h = Setup::new(2)
+            .settings(|s| {
+                s.max_attempts = 1;
+                s.store_write_timeout = Duration::from_millis(200);
+            })
+            .memory()
+            .await;
+        let t = thread("unreadable");
+        let hold = Hold::new();
+        let run = started(
+            &h,
+            0,
+            &t,
+            "a",
+            vec![call("tool", "work", true), Act::Hold(hold.clone())],
+            &hold,
+        )
+        .await;
+        h.a().kill();
+        h.advance(PAST_THE_LEASE);
+        h.b().store.fault_always("events", fault);
+        h.b().tick_sweep().await;
+        let r = h.run(&run.run_ref()).await;
+        assert_eq!(r.status, RunStatus::Failed);
+        assert_eq!(r.error.unwrap().code(), ErrorCode::TooManyAttempts);
+        let calls = h.calls(&t).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].status, ToolCallStatus::Unknown);
+    }
 }

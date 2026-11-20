@@ -78,8 +78,8 @@ pub use stonetread_core::event;
 pub use stonetread_core::limits;
 
 /// The date and time types the framework's records carry (`FinishedRun::finished_at` is a
-/// `chrono::DateTime<chrono::Utc>`), at the version the framework uses.
-pub use chrono;
+/// `time::UtcDateTime`), at the version the framework uses.
+pub use time;
 
 /// The sentences the engine tells a model that an application's own code may need to repeat:
 /// [`PERMISSION_NOT_CHECKED`](sentences::PERMISSION_NOT_CHECKED), the reason a gate that could
@@ -93,10 +93,12 @@ pub use hooks::{GateOutput, MayAnswerOutput};
 pub use observer::RunObserver;
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
+pub use stonetread_engine::WorkerStatus;
 
 pub use stonetread_agui::{Frame, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch};
-// The types the extension traits (`Store`, `Toolset`, `CustomSummary`, ..) and a tool's test
-// name (review F4).
+// The types the extension traits (`Store`, `Toolset`, `CustomSummary`,..) and a tool's test
+// name.
+pub use stonetread_core::forward_store_methods;
 pub use stonetread_core::{
     Activity, AgentSnapshot, AllowedBy, AnswerKind, Ask, BuiltinContextSource, CompactionInput,
     CompactionOutput, CustomCompactionPolicy, CustomSummaryPolicy, DataMap, GrantLookup,
@@ -107,17 +109,17 @@ pub use stonetread_core::{
 pub use stonetread_core::{
     Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult, ClockOffset,
     Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource, CustomCompaction,
-    CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, FinishedRun, Gate, GateError,
-    Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoStore, IntoTool, Message, MessageId,
-    ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed,
-    PendingQuestion, PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus,
-    RecentRuns, Remember, RememberOffer, ResolveError, Result, Role, RunId, RunRef, RunRequest,
-    RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder, Store,
-    StoredMessage, Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadId, Tool, ToolBuilder,
-    ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset,
-    ToolsetTool, ToolsetToolBuilder, Usage,
+    CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, ExecutionScope, FinishedRun,
+    GateDecision, GateError, Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoStore,
+    IntoTool, Message, MessageId, ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError,
+    Outcome, OutputSpeed, PendingQuestion, PostedQuestion, Question, QuestionId, QuestionKind,
+    QuestionStatus, RecentRuns, Remember, RememberOffer, ResolveError, Result, Role, RunId, RunRef,
+    RunRequest, RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder,
+    SkillToolset, Store, StoredMessage, Subscribe, SubscribeStart, SummaryPolicy, Thinking,
+    ThreadId, Tool, ToolBuilder, ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolError,
+    ToolEvent, ToolResult, Toolset, ToolsetTool, ToolsetToolBuilder, Usage, load_skills_from_dir,
 };
-pub use stonetread_engine::{Received, RunHandle};
+pub use stonetread_engine::{Received, RunHandle, current_run_data};
 pub use stonetread_macros::tool;
 pub use stonetread_model_provider::{OpenAiCompatible, qwen_cloud};
 pub use stonetread_store::MemoryStore;
@@ -130,8 +132,7 @@ pub mod __private {
     pub use serde;
     pub use serde_json;
 
-    /// The types a `#[tool]` may return in `ToolResult<T>` (review F7: one error, at the return
-    /// type, that says what is allowed).
+    /// The types a `#[tool]` may return in `ToolResult<T>` (one error, at the return type, that says what is allowed).
     #[diagnostic::on_unimplemented(
         message = "a #[tool] returns `ToolResult<T>`, where T is `String`, `&'static str`, `serde_json::Value` or `ToolOutput`, not `{Self}`",
         label = "not a tool's result"
@@ -165,34 +166,25 @@ pub mod __private {
         }
     }
 
-    /// A call's arguments as the generated struct reads them: `null` is no arguments (review
-    /// F12).
-    #[must_use]
-    pub fn arguments(value: &serde_json::Value) -> serde_json::Value {
-        if value.is_null() {
-            serde_json::Value::Object(serde_json::Map::new())
-        } else {
-            value.clone()
-        }
-    }
-
-    /// Refuses, before the arguments are read into the tool's struct, a property the tool does
-    /// not take (review F8) and an integer outside its type's range (review F11), naming the
-    /// argument, so the model can correct the call. `takes` are the tool's parameters, and
-    /// `integers` the integer ones with their type (through `Option` and `Vec`). Anything else
-    /// that does not fit is left to the struct's reading.
-    ///
-    /// # Errors
-    ///
-    /// The first argument that does not fit, in the message the model reads.
-    pub fn check_arguments(
+    /// Reads named arguments for a macro tool and its gate. A null input represents an empty
+    /// object. Unknown properties and out-of-range integers get an error the model can act on.
+    pub fn parse_arguments<T: serde::de::DeserializeOwned>(
         tool: &str,
         arguments: &serde_json::Value,
         takes: &[&str],
         integers: &[(&str, &str)],
-    ) -> Result<(), crate::ToolError> {
+    ) -> Result<T, crate::ToolError> {
+        let empty;
+        let arguments = if arguments.is_null() {
+            empty = serde_json::Value::Object(serde_json::Map::new());
+            &empty
+        } else {
+            arguments
+        };
         let Some(object) = arguments.as_object() else {
-            return Ok(());
+            return Err(crate::ToolError::new(format!(
+                "the arguments do not fit the tool `{tool}`: expected an object with the tool's arguments"
+            )));
         };
         if let Some(unknown) = object.keys().find(|key| !takes.contains(&key.as_str())) {
             let what = if takes.is_empty() {
@@ -221,7 +213,11 @@ pub mod __private {
                 )));
             }
         }
-        Ok(())
+        T::deserialize(arguments).map_err(|error| {
+            crate::ToolError::new(format!(
+                "the arguments do not fit the tool `{tool}`: {error}"
+            ))
+        })
     }
 
     /// The range of an integer type, by its name.
@@ -264,7 +260,7 @@ pub mod __private {
     }
 }
 
-/// The return types `#[tool]` refuses (review F7; brief 2.9): each is one error, at the return
+/// The return types `#[tool]` refuses: each is one error, at the return
 /// type, saying what a tool returns ("a #[tool] returns `ToolResult<T>`, where T is `String`,
 /// `&'static str`, `serde_json::Value` or `ToolOutput`; fail with `Err(ToolError::new(..))`").
 ///
@@ -293,6 +289,27 @@ pub mod __private {
 /// /// Searches.
 /// #[tool]
 /// async fn search(query: String) -> String { query }
+/// ```
+///
+/// An argument whose Rust type has no generated input schema:
+///
+/// ```compile_fail
+/// use stonetread::prelude::*;
+/// /// Looks up a local path.
+/// #[tool]
+/// async fn lookup(path: std::path::PathBuf) -> ToolResult<String> {
+///     Ok(path.display().to_string())
+/// }
+/// ```
+///
+/// A gate must accept the generated argument record and the tool context:
+///
+/// ```compile_fail,E0308
+/// use stonetread::prelude::*;
+/// fn confirm(_name: &str, _cx: &ToolContext) -> GateDecision { GateDecision::Open }
+/// /// Sends a notification.
+/// #[tool(gate = confirm)]
+/// async fn notify(name: String) -> ToolResult<String> { Ok(name) }
 /// ```
 ///
 /// No return type:

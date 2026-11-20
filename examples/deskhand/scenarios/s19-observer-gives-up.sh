@@ -10,7 +10,7 @@ fail=0
 T=$(new_thread s19)
 t0=$(now)
 cli send "$T" mia "hello" >/dev/null
-row() { sql "SELECT o.attempt, IFNULL(o.abandoned_at,'-') FROM st_observer_outbox o JOIN st_runs r ON o.run_id=r.id JOIN st_threads t ON r.thread_id=t.id WHERE t.thread_key='$T' AND o.observer='audit'"; }
+row() { sql "SELECT o.attempt, IFNULL(o.abandoned_at,'-') FROM st_observer_outbox o JOIN st_runs r ON o.run_id=r.id JOIN st_threads t ON r.scope_id=t.id WHERE t.thread_key='$T' AND o.observer='audit'"; }
 echo "audit row at once: $(row)"
 took=$(wait_until 90 "row | awk -F'\t' '\$2!=\"-\"' | grep -q .")
 echo "given up ${took}s after the run (retry window 20 s): $(row)"

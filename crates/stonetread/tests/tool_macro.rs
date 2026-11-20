@@ -1,4 +1,4 @@
-//! `#[tool]` as an application uses it (phase 7 brief 2.9, 3.5): the tool it makes, called
+//! `#[tool]` as an application uses it: the tool it makes, called
 //! directly with `stonetread::testing::tool_context`.
 //!
 //! Lint allowances for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty` (the pages
@@ -51,13 +51,13 @@ async fn transfer(cx: &ToolContext, to: String, amount: u64) -> ToolResult<Strin
     Ok(format!("{to} {amount}"))
 }
 
-fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> Gate {
+fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> GateDecision {
     if args.amount > 10_000_000 {
-        Gate::deny("too much")
+        GateDecision::deny("too much")
     } else if args.amount > 100_000 {
-        Gate::approval(format!("{}에게 {}원?", args.to, args.amount))
+        GateDecision::approval(format!("{}에게 {}원?", args.to, args.amount))
     } else {
-        Gate::Open
+        GateDecision::Open
     }
 }
 
@@ -168,7 +168,9 @@ fn approval_makes_every_call_ask_with_the_values_in_order() {
     );
     assert_eq!(
         gate,
-        Gate::approval("메일을 보낸다: team@example.com, 회의 취소, 내일 회의는 취소합니다.")
+        GateDecision::approval(
+            "메일을 보낸다: team@example.com, 회의 취소, 내일 회의는 취소합니다."
+        )
     );
 }
 
@@ -179,23 +181,23 @@ fn approval_and_gate_together_take_the_stricter() {
     // The gate opens a small amount; approval asks anyway.
     assert!(matches!(
         tool.check(&json!({ "to": "민수", "amount": 1_000 }), &cx),
-        Gate::Approval(_)
+        GateDecision::Approval(_)
     ));
     // The gate refuses a large amount; the refusal wins over approval.
     assert!(matches!(
         tool.check(&json!({ "to": "민수", "amount": 20_000_000 }), &cx),
-        Gate::Deny(_)
+        GateDecision::Deny(_)
     ));
 }
 
-/// Review F17: `transfer`'s description has two paragraphs; the question is made from the
+/// `transfer`'s description has two paragraphs; the question is made from the
 /// first.
 #[test]
 fn the_approval_question_uses_the_first_paragraph() {
     let cx = tool_context("assistant").build();
     assert_eq!(
         transfer().check(&json!({ "to": "민수", "amount": 1_000 }), &cx),
-        Gate::approval("돈을 보낸다: 민수, 1000")
+        GateDecision::approval("돈을 보낸다: 민수, 1000")
     );
 }
 
@@ -212,11 +214,11 @@ fn a_gate_sees_the_typed_arguments() {
     async fn gated(to: String, amount: u64) -> ToolResult<String> {
         Ok(format!("{to} {amount}"))
     }
-    fn transfer_gate(args: &GatedArgs, _cx: &ToolContext) -> Gate {
+    fn transfer_gate(args: &GatedArgs, _cx: &ToolContext) -> GateDecision {
         if args.amount > 100_000 {
-            Gate::approval(format!("{}에게 {}원?", args.to, args.amount))
+            GateDecision::approval(format!("{}에게 {}원?", args.to, args.amount))
         } else {
-            Gate::Open
+            GateDecision::Open
         }
     }
 
@@ -224,11 +226,11 @@ fn a_gate_sees_the_typed_arguments() {
     let cx = tool_context("assistant").build();
     assert_eq!(
         tool.check(&json!({ "to": "민수", "amount": 200_000 }), &cx),
-        Gate::approval("민수에게 200000원?")
+        GateDecision::approval("민수에게 200000원?")
     );
     assert_eq!(
         tool.check(&json!({ "to": "민수", "amount": 1_000 }), &cx),
-        Gate::Open
+        GateDecision::Open
     );
 }
 
@@ -253,7 +255,10 @@ async fn arguments_that_do_not_fit_open_the_gate_and_run_nothing() {
     let (calls, cx) = counted();
     let misfit = json!({ "to": "민수", "amount": "a lot" });
     // Of the two gates only approval is left: the gate function did not judge.
-    assert!(matches!(tool.check(&misfit, &cx), Gate::Approval(_)));
+    assert!(matches!(
+        tool.check(&misfit, &cx),
+        GateDecision::Approval(_)
+    ));
     let error = tool.call(cx, misfit).await.unwrap_err();
     assert!(
         error
@@ -267,11 +272,19 @@ async fn arguments_that_do_not_fit_open_the_gate_and_run_nothing() {
     async fn gate_only(amount: u64) -> ToolResult<String> {
         Ok(amount.to_string())
     }
-    fn only_gate(_args: &GateOnlyArgs, _cx: &ToolContext) -> Gate {
-        Gate::deny("never")
+    fn only_gate(_args: &GateOnlyArgs, _cx: &ToolContext) -> GateDecision {
+        GateDecision::deny("never")
     }
     let cx = tool_context("assistant").build();
-    assert_eq!(gate_only().check(&json!({ "amount": -1 }), &cx), Gate::Open);
+    assert_eq!(
+        gate_only().check(&json!({ "amount": -1 }), &cx),
+        GateDecision::Open
+    );
+    // A sequence with the right values is still not the object the tool declares.
+    let positional = json!([100]);
+    assert_eq!(gate_only().check(&positional, &cx), GateDecision::Open);
+    let error = gate_only().call(cx, positional).await.unwrap_err();
+    assert!(error.message().contains("expected an object"));
 }
 
 #[test]
@@ -281,7 +294,7 @@ fn each_supported_type_has_its_schema() {
     let property = |name: &str| schema["properties"][name].clone();
     assert_eq!(property("text"), json!({ "type": "string" }));
     assert_eq!(property("flag"), json!({ "type": "boolean" }));
-    // Review F11: every integer type carries its bounds.
+    // Every integer type carries its bounds.
     assert_eq!(
         property("small"),
         json!({ "type": "integer", "minimum": -128, "maximum": 127 })
@@ -364,7 +377,7 @@ async fn a_public_tool_is_usable_from_another_module() {
     assert_eq!(output.content, "hello 지영");
 }
 
-// ---- the third pass (review F6, F8, F10, F11, F12) ----
+// ---- the third pass ----
 
 /// 방을 잡는다.
 #[tool]
@@ -490,6 +503,23 @@ fn each_integer_type_has_its_bounds_in_the_schema() {
 
 #[tokio::test]
 async fn a_float_that_overflows_is_refused() {
+    /// 기록할 값을 받는다.
+    #[tool(gate = measure_gate)]
+    async fn reading(value: f32) -> ToolResult<String> {
+        Ok(value.to_string())
+    }
+    fn measure_gate(_args: &ReadingArgs, _cx: &ToolContext) -> GateDecision {
+        GateDecision::deny("the gate was called")
+    }
+    let cx = tool_context("assistant").build();
+    assert_eq!(
+        reading().check(&json!({ "value": 1e40 }), &cx),
+        GateDecision::Open
+    );
+    assert_eq!(
+        reading().check(&json!({ "value": 1.0 }), &cx),
+        GateDecision::deny("the gate was called")
+    );
     let error = booked(json!({ "room": "A", "hours": 2, "floor": 3, "budget": 1e40 }))
         .await
         .unwrap_err();

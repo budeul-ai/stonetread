@@ -16,7 +16,7 @@ fn carrying_run(tx: &Tx<'_>, asking: &RunRecord) -> RunRecord {
     RunRecord {
         continues: Some(asking.run_id.clone()),
         ..crate::rules::queued_run(
-            tx.thread_id(),
+            tx.scope(),
             RunId::generate(),
             asking.agent.clone(),
             asking.requested_by.clone(),
@@ -128,11 +128,11 @@ pub(super) fn cancel_run(
     news: &mut Vec<ThreadNews>,
 ) {
     let now = tx.now;
-    let thread_id = tx.thread_id();
+    let scope = tx.scope();
     let Some(run) = tx.rows.run_mut(run_id) else {
         return;
     };
-    let run_ref = RunRef::new(thread_id, run_id.clone());
+    let run_ref = RunRef::new(scope, run_id.clone());
     match run.status {
         RunStatus::Running => {
             if run.cancel_requested_at.is_none() {
@@ -220,7 +220,7 @@ pub(super) fn update_call(tx: &mut Tx<'_>, writer: &RunId, update: ToolCallUpdat
     }
     let needs_result = call.result_seq.is_none();
     if let (Some(result), true) = (update.result, needs_result)
-        && let Some(stored) = tx.store_message(result, Some(writer))
+        && let Some(stored) = tx.store_message(result, Some(writer))?
         && let Some(call) = tx.rows.call_mut(&update.tool_call_id)
     {
         call.result_seq = Some(stored.seq);

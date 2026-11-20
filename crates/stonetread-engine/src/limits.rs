@@ -1,6 +1,4 @@
-//! What the engine does with a value beyond core's limits (`stonetread_core::limits`, part C-4;
-//! the phase 3 brief's 2.13, the phase 4 brief's 2.12): it cuts what it can cut and never sends
-//! the store a value the store would refuse.
+//! Applies the shared limits to engine output before passing records to the store.
 
 use std::time::Duration;
 
@@ -25,7 +23,7 @@ fn prefix(text: &str, max: usize) -> &str {
 }
 
 /// An error text cut to `MAX_ERROR_TEXT_LEN` bytes at a character boundary, ending with "…" when
-/// cut (7A.81): a finish, a call's update or an observer's row is never refused for its text.
+/// cut: a finish, a call's update or an observer's row is never refused for its text.
 pub(crate) fn error_text(text: &str) -> String {
     if text.len() <= MAX_ERROR_TEXT_LEN {
         return text.to_owned();
@@ -35,7 +33,7 @@ pub(crate) fn error_text(text: &str) -> String {
     cut
 }
 
-/// A text cut to `MAX_PAYLOAD_BYTES` the way an error text is cut (a custom summary, 7A.85).
+/// A text cut to `MAX_PAYLOAD_BYTES` the way an error text is cut (a custom summary).
 pub(crate) fn payload_text(text: String) -> String {
     use stonetread_core::limits::MAX_PAYLOAD_BYTES;
     if text.len() <= MAX_PAYLOAD_BYTES {
@@ -55,8 +53,8 @@ pub(crate) fn error(error: Error) -> Error {
 }
 
 /// A tool result cut so that it and the marker fit in `limit` bytes: the agent's
-/// `ContextPolicy::tool_result_limit` from the run's snapshot (dogfooding S12, 7A.123), held
-/// between core's 1 KiB and 1 MiB whatever a stored snapshot says (7A.82). The marker tells the
+/// `ContextPolicy::tool_result_limit` from the run's snapshot, held
+/// between core's 1 KiB and 1 MiB whatever a stored snapshot says. The marker tells the
 /// model that more existed; the full result is kept nowhere.
 pub(crate) fn tool_result(text: String, limit: usize) -> String {
     let limit = limit.clamp(MIN_TOOL_RESULT_BYTES, MAX_TOOL_RESULT_BYTES);
@@ -76,16 +74,16 @@ pub(crate) fn tool_result(text: String, limit: usize) -> String {
 }
 
 /// What of `piece` still fits after `so_far` bytes of one message: `None` when all of it does,
-/// else the longest prefix that does, cut at a character (2.12, 7A.84).
+/// else the longest prefix that does, cut at a character.
 pub(crate) fn overflow(so_far: usize, piece: &str) -> Option<&str> {
     let room = stonetread_core::limits::MAX_PAYLOAD_BYTES.saturating_sub(so_far);
     (piece.len() > room).then(|| prefix(piece, room))
 }
 
-/// The failure of a step whose text or reasoning reached the payload limit (7A.84).
+/// The failure of a step whose text or reasoning reached the payload limit.
 pub(crate) const ANSWER_TOO_LARGE: &str = "the model's answer is larger than 16 MiB";
 
-/// A duration a store adds to its clock, at most `MAX_DURATION` (7A.81 of phase 4): beyond it
+/// A duration a store adds to its clock, at most `MAX_DURATION`: beyond it
 /// means "never" in practice, so it is taken as the maximum, with a warning.
 pub(crate) fn duration(what: &str, duration: Duration) -> Duration {
     if duration > MAX_DURATION {

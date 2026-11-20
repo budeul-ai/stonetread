@@ -1,7 +1,6 @@
 //! Group 4.11: the write cycle and the speed (runtime.md "이벤트 쓰기와 속도").
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -12,11 +11,11 @@ mod support;
 
 use std::time::Duration;
 
-use stonetread_core::{OutputSpeed, RunEvent, RunStatus, ThreadId};
+use stonetread_core::{ExecutionScope, OutputSpeed, RunEvent, RunStatus};
 use stonetread_engine::RunHandle;
 use support::*;
 
-async fn started(h: &Harness, t: &ThreadId, script: Vec<Act>, hold: &Hold) -> RunHandle {
+async fn started(h: &Harness, t: &ExecutionScope, script: Vec<Act>, hold: &Hold) -> RunHandle {
     h.body.script("a", script);
     let handle = h.a().engine.run(ask(t, "a")).await.unwrap();
     hold.entered().await;
@@ -308,8 +307,7 @@ async fn a_slow_store_makes_the_run_wait_and_loses_nothing() {
     let h = Harness::memory(1).await;
     let t = thread("t");
     let hold = Hold::new();
-    // A body awaits room() between pieces, so it never reaches the limit where `emit` drops
-    // (the phase 3 brief's 2.5 rule 6).
+    // A body awaits room() between pieces, so it never reaches the limit where `emit` drops.
     let many = act(|ctx| async move {
         for piece in 0..10_010 {
             if piece % 100 == 0 {

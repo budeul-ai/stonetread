@@ -28,12 +28,14 @@ __all__ = [
     "ToolCallNotFoundError",
     "ToolError",
     "ToolNameConflictError",
+    "ToolOutcomeUnknown",
     "ToolStopped",
     "ToolsetAccountChangedError",
     "ToolsetToolChangedError",
     "ToolsetUnauthorizedError",
     "ToolsetUnavailableError",
     "TooManyAttemptsError",
+    "BudgetExceededError",
     "TooManyStepsError",
     "from_code",
 ]
@@ -67,7 +69,7 @@ class ThreadNotFoundError(StoneTreadError):
 
 
 class RunNotFoundError(StoneTreadError):
-    """The run does not exist in that thread."""
+    """The run does not exist at the requested address."""
 
     code = "RUN_NOT_FOUND"
 
@@ -119,6 +121,12 @@ class StoreFailedError(StoneTreadError):
     """The store could not be read or written, after the retries."""
 
     code = "STORE_FAILED"
+
+
+class BudgetExceededError(StoneTreadError):
+    """The operation exhausted its configured model, token or time budget."""
+
+    code = "BUDGET_EXCEEDED"
 
 
 class TooManyStepsError(StoneTreadError):
@@ -227,6 +235,7 @@ _BY_CODE: dict[str, type[StoneTreadError]] = {
         ModelFailedError,
         StoreFailedError,
         TooManyStepsError,
+        BudgetExceededError,
         TooManyAttemptsError,
         SkillNotFoundError,
         ToolsetUnauthorizedError,
@@ -248,19 +257,17 @@ ERROR_CLASSES: tuple[type[StoneTreadError], ...] = tuple(_BY_CODE.values())
 
 
 def from_code(code: str, message: str) -> StoneTreadError:
-    """The exception for an error code: its subclass, or a plain `StoneTreadError` carrying the
-    code when the code is one this package does not know."""
-    cls = _BY_CODE.get(code)
-    if cls is not None:
-        return cls(message)
-    error = StoneTreadError(message)
-    error.code = code
-    return error
+    """The Python exception for an error emitted by the bundled Rust runtime."""
+    return _BY_CODE[code](message)
 
 
 class ToolError(Exception):
     """What a tool raises on purpose: the message is what the model reads. Any other exception
     reaches the model as `TypeName: message`."""
+
+
+class ToolOutcomeUnknown(ToolError):
+    """The call may have taken effect before its result was lost."""
 
 
 class ToolStopped(ToolError):

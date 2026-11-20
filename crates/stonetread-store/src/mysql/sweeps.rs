@@ -5,8 +5,10 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
-use stonetread_core::{ObserverRow, PruneOutcome, QuestionId, RunRef, ThreadActivity, ThreadId};
+use stonetread_core::{
+    ExecutionScope, ObserverRow, PruneOutcome, QuestionId, RunRef, ThreadActivity,
+};
+use time::UtcDateTime;
 
 use sqlx::AssertSqlSafe;
 
@@ -16,7 +18,7 @@ use super::{MysqlStore, Res};
 /// The conditions of a queued run that could start now (O2, O3, O4, K5), on `r` and `t`.
 const STARTABLE: &str = "t.archived_at IS NULL AND t.deleted_at IS NULL \
    AND t.running_run_id IS NULL \
-   AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.thread_id = r.thread_id \
+   AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id = r.scope_id \
        AND q.status = 'pending' AND q.blocking = 1 AND q.agent_key = r.agent_key) \
    AND NOT EXISTS (SELECT 1 FROM st_runs o WHERE o.id = r.starts_after_run_id \
        AND (o.status IN ('queued', 'running') OR EXISTS (SELECT 1 FROM st_questions p \
@@ -28,14 +30,14 @@ const STARTABLE: &str = "t.archived_at IS NULL AND t.deleted_at IS NULL \
 /// limit instead of sorting them all (M-11).
 pub(super) async fn startable_runs(store: &MysqlStore, limit: u32) -> Res<Vec<RunRef>> {
     let sql = format!(
-        "(SELECT t.thread_key, r.run_key, 0 AS carries_last, r.id \
-           FROM st_runs r FORCE INDEX (ix_runs_status) JOIN st_threads t ON t.id = r.thread_id \
+        "(SELECT t.scope_key, r.run_key, 0 AS carries_last, r.id \
+           FROM st_runs r FORCE INDEX (ix_runs_status) JOIN st_execution_scopes t ON t.id = r.scope_id \
            WHERE r.status = 'queued' AND r.lease_until IS NULL \
              AND r.continues_run_id IS NOT NULL AND {STARTABLE} \
            ORDER BY r.id LIMIT ?) \
          UNION ALL \
-         (SELECT t.thread_key, r.run_key, 1 AS carries_last, r.id \
-           FROM st_runs r FORCE INDEX (ix_runs_status) JOIN st_threads t ON t.id = r.thread_id \
+         (SELECT t.scope_key, r.run_key, 1 AS carries_last, r.id \
+           FROM st_runs r FORCE INDEX (ix_runs_status) JOIN st_execution_scopes t ON t.id = r.scope_id \
            WHERE r.status = 'queued' AND r.lease_until IS NULL AND r.continues_run_id IS NULL \
              AND {STARTABLE} \
            ORDER BY r.id LIMIT ?) \
@@ -49,7 +51,7 @@ pub(super) async fn startable_runs(store: &MysqlStore, limit: u32) -> Res<Vec<Ru
         .await?;
     Ok(found
         .into_iter()
-        .map(|(thread_id, run_id, _, _)| RunRef::new(thread_id, run_id))
+        .map(|(scope, run_id, _, _)| RunRef::new(ExecutionScope::from_storage_key(scope), run_id))
         .collect())
 }
 
@@ -60,7 +62,7 @@ pub(super) async fn expired_leases(
     limit: u32,
 ) -> Res<Vec<RunRef>> {
     let found: Vec<(String, String)> = sqlx::query_as(
-        "SELECT t.thread_key, r.run_key FROM st_runs r JOIN st_threads t ON t.id = r.thread_id \
+        "SELECT t.scope_key, r.run_key FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
          WHERE r.status = 'running' \
            AND r.lease_until <= UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND \
          ORDER BY r.lease_until, r.id LIMIT ?",
@@ -71,7 +73,7 @@ pub(super) async fn expired_leases(
     .await?;
     Ok(found
         .into_iter()
-        .map(|(thread_id, run_id)| RunRef::new(thread_id, run_id))
+        .map(|(scope, run_id)| RunRef::new(ExecutionScope::from_storage_key(scope), run_id))
         .collect())
 }
 
@@ -79,10 +81,10 @@ pub(super) async fn expired_leases(
 pub(super) async fn expired_questions(
     store: &MysqlStore,
     limit: u32,
-) -> Res<Vec<(ThreadId, QuestionId)>> {
+) -> Res<Vec<(ExecutionScope, QuestionId)>> {
     let found: Vec<(String, String)> = sqlx::query_as(
-        "SELECT t.thread_key, q.question_key FROM st_questions q \
-         JOIN st_threads t ON t.id = q.thread_id \
+        "SELECT t.scope_key, q.question_key FROM st_questions q \
+         JOIN st_execution_scopes t ON t.id = q.scope_id \
          WHERE q.status = 'pending' AND q.expires_at <= UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND \
          ORDER BY q.expires_at, q.id LIMIT ?",
     )
@@ -92,21 +94,21 @@ pub(super) async fn expired_questions(
     .await?;
     Ok(found
         .into_iter()
-        .map(|(thread_id, question_id)| (thread_id.into(), question_id.into()))
+        .map(|(scope, question_id)| (ExecutionScope::from_storage_key(scope), question_id.into()))
         .collect())
 }
 
-/// E2: by `oldest_event_at` (`ix_threads_oldest_event`, `schema_checks.sql` group 28).
+/// E2: by `oldest_event_at` (`ix_scopes_oldest_event`, `schema_checks.sql` group 28).
 pub(super) async fn threads_to_prune(
     store: &MysqlStore,
     older_than: Duration,
     limit: u32,
-) -> Res<Vec<ThreadId>> {
+) -> Res<Vec<ExecutionScope>> {
     // S-6: `IS NOT NULL` makes it a range on the index, past the threads with no event left.
     // Question 4: the oldest event left must not be the run in progress's (`prune_events`
     // stops there), or twenty threads with long runs would fill every sweep.
     let found: Vec<String> = sqlx::query_scalar(
-        "SELECT t.thread_key FROM st_threads t \
+        "SELECT t.scope_key FROM st_execution_scopes t \
          WHERE t.oldest_event_at IS NOT NULL \
            AND t.oldest_event_at < UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND \
            AND (t.running_run_id IS NULL OR t.last_pruned_event_seq + 1 < \
@@ -117,18 +119,21 @@ pub(super) async fn threads_to_prune(
     .bind(limit)
     .fetch_all(&store.pool)
     .await?;
-    Ok(found.into_iter().map(Into::into).collect())
+    Ok(found
+        .into_iter()
+        .map(ExecutionScope::from_storage_key)
+        .collect())
 }
 
 /// E1: from the oldest event kept upward, the events older than `older_than`, never one of the
 /// run in progress or after it, at most `max_rows`.
 pub(super) async fn prune_events(
     store: &MysqlStore,
-    thread_id: &ThreadId,
+    scope: &ExecutionScope,
     older_than: Duration,
     max_rows: u32,
 ) -> Res<PruneOutcome> {
-    let Some(mut tx) = Tx::thread(store, thread_id).await? else {
+    let Some(mut tx) = Tx::scope(store, scope).await? else {
         // E1: an unknown thread removes nothing.
         return Ok(PruneOutcome {
             pruned_through: 0,
@@ -142,7 +147,7 @@ pub(super) async fn prune_events(
 
 async fn prune_in(tx: &mut Tx, older_than: Duration, max_rows: u32) -> Res<PruneOutcome> {
     let cutoff = earlier(tx.now, older_than);
-    let stop: Option<u64> = match tx.thread.running_run_id {
+    let stop: Option<u64> = match tx.scope.running_run_id {
         Some(id) => sqlx::query_scalar("SELECT first_event_seq FROM st_runs WHERE id = ?")
             .bind(id)
             .fetch_optional(&mut *tx.conn)
@@ -151,15 +156,15 @@ async fn prune_in(tx: &mut Tx, older_than: Duration, max_rows: u32) -> Res<Prune
         None => None,
     };
     let pruned: u64 =
-        sqlx::query_scalar("SELECT last_pruned_event_seq FROM st_threads WHERE id = ?")
-            .bind(tx.thread.id)
+        sqlx::query_scalar("SELECT last_pruned_event_seq FROM st_execution_scopes WHERE id = ?")
+            .bind(tx.scope.id)
             .fetch_one(&mut *tx.conn)
             .await?;
-    let candidates: Vec<(u64, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT seq, created_at FROM st_events WHERE thread_id = ? AND seq > ? AND seq < ? \
+    let candidates: Vec<(u64, time::OffsetDateTime)> = sqlx::query_as(
+        "SELECT seq, created_at FROM st_events WHERE scope_id = ? AND seq > ? AND seq < ? \
          ORDER BY seq LIMIT ?",
     )
-    .bind(tx.thread.id)
+    .bind(tx.scope.id)
     .bind(pruned)
     .bind(stop.unwrap_or(u64::MAX))
     .bind(u64::from(max_rows) + 1)
@@ -167,7 +172,7 @@ async fn prune_in(tx: &mut Tx, older_than: Duration, max_rows: u32) -> Res<Prune
     .await?;
     let old: Vec<u64> = candidates
         .iter()
-        .take_while(|(_, at)| *at < cutoff)
+        .take_while(|(_, at)| UtcDateTime::from(*at) < cutoff)
         .map(|(seq, _)| *seq)
         .collect();
     let removed = old
@@ -177,8 +182,8 @@ async fn prune_in(tx: &mut Tx, older_than: Duration, max_rows: u32) -> Res<Prune
     let mut pruned_through = pruned;
     if removed > 0 {
         pruned_through = old[removed - 1];
-        sqlx::query("DELETE FROM st_events WHERE thread_id = ? AND seq > ? AND seq <= ?")
-            .bind(tx.thread.id)
+        sqlx::query("DELETE FROM st_events WHERE scope_id = ? AND seq > ? AND seq <= ?")
+            .bind(tx.scope.id)
             .bind(pruned)
             .bind(pruned_through)
             .execute(&mut *tx.conn)
@@ -186,12 +191,12 @@ async fn prune_in(tx: &mut Tx, older_than: Duration, max_rows: u32) -> Res<Prune
     }
     // The oldest event left, or NULL; the next event written sets it again.
     sqlx::query(
-        "UPDATE st_threads SET last_pruned_event_seq = ?, oldest_event_at = (SELECT e.created_at \
-         FROM st_events e WHERE e.thread_id = ? ORDER BY e.seq LIMIT 1) WHERE id = ?",
+        "UPDATE st_execution_scopes SET last_pruned_event_seq = ?, oldest_event_at = (SELECT e.created_at \
+         FROM st_events e WHERE e.scope_id = ? ORDER BY e.seq LIMIT 1) WHERE id = ?",
     )
     .bind(pruned_through)
-    .bind(tx.thread.id)
-    .bind(tx.thread.id)
+    .bind(tx.scope.id)
+    .bind(tx.scope.id)
     .execute(&mut *tx.conn)
     .await?;
     Ok(PruneOutcome {
@@ -202,39 +207,39 @@ async fn prune_in(tx: &mut Tx, older_than: Duration, max_rows: u32) -> Res<Prune
 }
 
 /// V1 (`ix_observer_outbox_due`).
-pub(super) async fn due_observers(store: &MysqlStore, limit: u32) -> Res<Vec<ObserverRow>> {
-    let found: Vec<(String, String, String, u32)> = sqlx::query_as(
-        "SELECT t.thread_key, r.run_key, o.observer, o.attempt FROM st_observer_outbox o \
-         JOIN st_runs r ON r.id = o.run_id JOIN st_threads t ON t.id = r.thread_id \
+pub(super) async fn due_observers(
+    store: &MysqlStore,
+    names: Option<&[String]>,
+    limit: u32,
+) -> Res<Vec<ObserverRow>> {
+    let filter = names.map_or_else(String::new, |names| {
+        format!(
+            " AND o.observer IN ({})",
+            super::tx::text_members(names.len())
+        )
+    });
+    let sql = format!(
+        "SELECT t.scope_key, r.run_key, o.observer, o.attempt FROM st_observer_outbox o \
+         JOIN st_runs r ON r.id = o.run_id JOIN st_execution_scopes t ON t.id = r.scope_id \
          WHERE o.abandoned_at IS NULL AND o.next_attempt_at <= UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND \
-         ORDER BY o.next_attempt_at LIMIT ?",
-    )
-    .bind(store.clock.micros())
-    .bind(limit)
-    .fetch_all(&store.pool)
-    .await?;
+         {filter} ORDER BY o.next_attempt_at LIMIT ?"
+    );
+    let mut query = sqlx::query_as(AssertSqlSafe(sql)).bind(store.clock.micros());
+    if let Some(names) = names {
+        for name in super::tx::text_parameters(names.to_vec()) {
+            query = query.bind(name);
+        }
+    }
+    let found: Vec<(String, String, String, u32)> =
+        query.bind(limit).fetch_all(&store.pool).await?;
     Ok(found
         .into_iter()
-        .map(|(thread_id, run_id, observer, attempt)| ObserverRow {
-            run: RunRef::new(thread_id, run_id),
+        .map(|(scope, run_id, observer, attempt)| ObserverRow {
+            run: RunRef::new(ExecutionScope::from_storage_key(scope), run_id),
             observer,
             attempt,
         })
         .collect())
-}
-
-/// The run's row id.
-async fn run_row_id(store: &MysqlStore, run: &RunRef) -> Res<Option<u64>> {
-    let Some(thread) = store.thread_row_id(&run.thread_id).await? else {
-        return Ok(None);
-    };
-    let id: Option<u64> =
-        sqlx::query_scalar("SELECT id FROM st_runs WHERE thread_id = ? AND run_key = ?")
-            .bind(thread)
-            .bind(run.run_id.as_str())
-            .fetch_optional(&store.pool)
-            .await?;
-    Ok(id)
 }
 
 /// V3: one conditional statement, so of two processes one claims the row.
@@ -244,17 +249,14 @@ pub(super) async fn claim_observer(
     observer: &str,
     hold_for: Duration,
 ) -> Res<bool> {
-    let Some(run_id) = run_row_id(store, run).await? else {
-        return Ok(false);
-    };
     let offset = store.clock.micros();
     let done = sqlx::query(
         "UPDATE st_observer_outbox SET next_attempt_at = UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND \
-         WHERE run_id = ? AND observer = ? AND abandoned_at IS NULL \
+         WHERE run_id = (SELECT r.id FROM st_runs r JOIN st_execution_scopes s ON s.id=r.scope_id WHERE s.scope_key=? AND r.run_key=?) AND observer = ? AND abandoned_at IS NULL \
            AND next_attempt_at <= UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND",
     )
     .bind(offset.saturating_add(micros(hold_for)))
-    .bind(run_id)
+    .bind(run.scope.storage_key()).bind(run.run_id.as_str())
     .bind(observer)
     .bind(offset)
     .execute(&store.pool)
@@ -267,13 +269,11 @@ pub(super) async fn observer_delivered(
     run: &RunRef,
     observer: &str,
 ) -> Res<()> {
-    if let Some(run_id) = run_row_id(store, run).await? {
-        sqlx::query("DELETE FROM st_observer_outbox WHERE run_id = ? AND observer = ?")
-            .bind(run_id)
+    sqlx::query("DELETE FROM st_observer_outbox WHERE run_id = (SELECT r.id FROM st_runs r JOIN st_execution_scopes s ON s.id=r.scope_id WHERE s.scope_key=? AND r.run_key=?) AND observer = ?")
+            .bind(run.scope.storage_key()).bind(run.run_id.as_str())
             .bind(observer)
             .execute(&store.pool)
             .await?;
-    }
     Ok(())
 }
 
@@ -284,22 +284,19 @@ pub(super) async fn observer_failed(
     error: &str,
     retry_in: Option<Duration>,
 ) -> Res<()> {
-    let Some(run_id) = run_row_id(store, run).await? else {
-        return Ok(());
-    };
     let offset = store.clock.micros();
     sqlx::query(
         "UPDATE st_observer_outbox SET attempt = attempt + 1, last_error = ?, \
          next_attempt_at = IF(?, UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND, next_attempt_at), \
          abandoned_at = IF(?, abandoned_at, UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND) \
-         WHERE run_id = ? AND observer = ?",
+         WHERE run_id = (SELECT r.id FROM st_runs r JOIN st_execution_scopes s ON s.id=r.scope_id WHERE s.scope_key=? AND r.run_key=?) AND observer = ?",
     )
     .bind(error)
     .bind(retry_in.is_some())
     .bind(offset.saturating_add(retry_in.map_or(0, micros)))
     .bind(retry_in.is_some())
     .bind(offset)
-    .bind(run_id)
+    .bind(run.scope.storage_key()).bind(run.run_id.as_str())
     .bind(observer)
     .execute(&store.pool)
     .await?;
@@ -317,22 +314,22 @@ pub(super) async fn undelivered_observers(store: &MysqlStore) -> Res<u64> {
 /// The three conditions of an idle thread, in one read (V2 for the third).
 pub(super) async fn thread_activity(
     store: &MysqlStore,
-    thread_id: &ThreadId,
+    scope: &ExecutionScope,
 ) -> Res<ThreadActivity> {
     let found: Option<(bool, bool, bool)> = sqlx::query_as(
         "SELECT t.running_run_id IS NOT NULL, \
            t.archived_at IS NULL AND t.deleted_at IS NULL AND t.running_run_id IS NULL \
-           AND EXISTS (SELECT 1 FROM st_runs r WHERE r.thread_id = t.id AND r.status = 'queued' \
-             AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.thread_id = t.id \
+           AND EXISTS (SELECT 1 FROM st_runs r WHERE r.scope_id = t.id AND r.status = 'queued' \
+             AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id = t.id \
                  AND q.status = 'pending' AND q.blocking = 1 AND q.agent_key = r.agent_key) \
              AND NOT EXISTS (SELECT 1 FROM st_runs o WHERE o.id = r.starts_after_run_id \
                  AND (o.status IN ('queued', 'running') OR EXISTS (SELECT 1 FROM st_questions p \
                       WHERE p.run_id = o.id AND p.status = 'pending' AND p.blocking = 1)))), \
            EXISTS (SELECT 1 FROM st_observer_outbox o JOIN st_runs r ON r.id = o.run_id \
-             WHERE r.thread_id = t.id AND o.attempt = 0 AND o.abandoned_at IS NULL) \
-         FROM st_threads t WHERE t.thread_key = ?",
+             WHERE r.scope_id = t.id AND o.attempt = 0 AND o.abandoned_at IS NULL) \
+         FROM st_execution_scopes t WHERE t.scope_key = ?",
     )
-    .bind(thread_id.as_str())
+    .bind(scope.storage_key())
     .fetch_optional(&store.pool)
     .await?;
     let (running, startable, observers_untried) = found.unwrap_or_default();

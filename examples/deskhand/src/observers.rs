@@ -12,6 +12,9 @@ pub struct Feed {
 
 impl Feed {
     async fn write(&self, run: &FinishedRun) -> Result<(), ObserverError> {
+        let Some(thread) = run.scope.conversation_id() else {
+            return Ok(());
+        };
         if !matches!(run.outcome, Outcome::Succeeded) {
             return Ok(());
         }
@@ -20,7 +23,7 @@ impl Feed {
         };
         self.shop
             .insert_feed_once(FeedItem {
-                thread_id: run.thread_id.to_string(),
+                thread_id: thread.to_string(),
                 run_id: run.run_id.to_string(),
                 to: to.id().to_owned(),
                 agent: run.agent.to_string(),
@@ -75,14 +78,16 @@ pub struct Handoff {
 
 impl Handoff {
     async fn pass(&self, runtime: &Runtime, run: &FinishedRun) -> Result<(), ObserverError> {
+        let Some(thread) = run.scope.conversation_id() else {
+            return Ok(());
+        };
         if !matches!(run.outcome, Outcome::Succeeded) || run.agent.as_str() != "support" {
             return Ok(());
         }
         if self.shop.flag_on("handoff_off").await || !run.text().contains("@ops") {
             return Ok(());
         }
-        let mut request =
-            RunRequest::new(&run.thread_id, "ops").run_id(format!("{}-ops", run.run_id));
+        let mut request = RunRequest::new(thread, "ops").run_id(format!("{}-ops", run.run_id));
         if let Some(who) = &run.requested_by {
             request = request.requested_by(who.clone());
         }
@@ -145,14 +150,19 @@ pub async fn may_answer(
 }
 
 /// The application's gate: only work someone in the thread asked for may use tools.
-pub async fn app_gate(shop: Shop, _call: ToolCall, cx: ToolContext) -> Gate {
+pub async fn app_gate(shop: Shop, _call: ToolCall, cx: ToolContext) -> GateDecision {
     // S15: a gate whose backend hangs (the switch `gate_hang`).
     if shop.flag_on("gate_hang").await {
         std::future::pending::<()>().await;
     }
-    match cx.requested_by() {
-        Some(who) if shop.is_member(cx.thread_id().as_str(), who.id()).await => Gate::Open,
-        Some(_) => Gate::deny("the person who asked for this is not in the thread"),
-        None => Gate::deny("nobody asked for this run"),
+    match (cx.conversation_id(), cx.requested_by()) {
+        (Some(thread), Some(who)) if shop.is_member(thread.as_str(), who.id()).await => {
+            GateDecision::Open
+        }
+        (Some(_), Some(_)) => {
+            GateDecision::deny("the person who asked for this is not in the thread")
+        }
+        (Some(_), None) => GateDecision::deny("nobody asked for this run"),
+        (None, _) => GateDecision::deny("Deskhand tools require a conversation"),
     }
 }

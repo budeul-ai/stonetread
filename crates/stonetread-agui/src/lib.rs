@@ -21,6 +21,7 @@ mod sse;
 mod subscribe;
 mod tail;
 mod translate;
+mod waking;
 mod wire;
 
 #[cfg(feature = "testing")]
@@ -32,8 +33,9 @@ pub use request::{Input, InputLimit, ReadRequest, decode, read_request};
 pub use snapshot::{ThreadSnapshot, snapshot};
 pub use sse::{Sse, frame, last_event_id, sse};
 pub use subscribe::{Frame, Subscription, Subscriptions, ThreadUpdated, ThreadWatch};
-pub use tail::{EventTailer, TailerSettings, Waking};
+pub use tail::{EventTailer, TailerSettings};
 pub use translate::Translator;
+pub use waking::Waking;
 
 #[cfg(feature = "testing")]
 pub use check::StreamCheck;
@@ -54,24 +56,26 @@ pub(crate) const IDLE_POLL: Duration = Duration::from_secs(1);
 /// How many recent events the tailer keeps for each followed thread.
 pub(crate) const RECENT: usize = 1_000;
 
-/// How many bytes of recent events the tailer keeps for each followed thread at most (the
-/// performance review F3): a few large events (tool results, state snapshots) do not hold
+/// How many bytes of recent events the tailer keeps for each followed thread at most: a few large events (tool results, state snapshots) do not hold
 /// a thousand slots' worth. Older events are read from the store.
 pub(crate) const RECENT_BYTES: usize = 256 * 1024;
 
 /// How many events one read asks for.
 pub(crate) const PAGE: u32 = 1_000;
 
+/// Maximum payload per database page, allowing one larger first event.
+pub(crate) const PAGE_BYTES: usize = 1024 * 1024;
+
 /// How many pages one poll cycle reads for a thread before leaving the rest to the next cycle.
 pub(crate) const PAGES_PER_CYCLE: usize = 10;
 
-/// How many moved threads the tailer reads at once (review F3).
+/// How many moved threads the tailer reads at once.
 pub(crate) const TAIL_CONCURRENCY: usize = 16;
 
-/// How long a gap above the pruned point is waited out before it is reported (review F8).
+/// How long a gap above the pruned point is waited out before it is reported.
 pub(crate) const GAP_WAIT: Duration = Duration::from_secs(2);
 
-/// `Input`'s body limit when the route sets no `InputLimit` (review F5): 16 MiB.
+/// `Input`'s body limit when the route sets no `InputLimit`: 16 MiB.
 pub(crate) const INPUT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// A keep-alive comment after this much silence on an SSE response.

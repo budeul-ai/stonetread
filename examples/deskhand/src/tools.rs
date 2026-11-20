@@ -23,15 +23,23 @@ fn db_error(e: sqlx::Error) -> ToolError {
     ToolError::new(format!("the shop database failed: {e}"))
 }
 
-fn effect(cx: &ToolContext, kind: &str, order_id: &str, detail: impl Into<String>) -> Effect {
-    Effect {
-        thread_id: cx.thread_id().to_string(),
+fn effect(
+    cx: &ToolContext,
+    kind: &str,
+    order_id: &str,
+    detail: impl Into<String>,
+) -> ToolResult<Effect> {
+    let thread = cx
+        .conversation_id()
+        .ok_or_else(|| ToolError::new("Deskhand tools require a conversation"))?;
+    Ok(Effect {
+        thread_id: thread.to_string(),
         kind: kind.into(),
         order_id: order_id.into(),
         tool_call_id: cx.tool_call_id().to_string(),
         worker: worker(cx),
         detail: detail.into(),
-    }
+    })
 }
 
 /// Looks up one order of the shop by its id (for example A-1001): items, total, status and
@@ -74,7 +82,7 @@ pub async fn refund_order(
             "refund",
             &order_id,
             format!("{amount_cents} cents, approved by {approver}: {reason}"),
-        ),
+        )?,
         None,
     )
     .await
@@ -94,11 +102,13 @@ pub async fn refund_order(
 
 /// Asks before a refund, refuses a large one. "Remember for this thread" covers the refunds
 /// of one order.
-pub fn refund_gate(args: &RefundOrderArgs, _cx: &ToolContext) -> Gate {
+pub fn refund_gate(args: &RefundOrderArgs, _cx: &ToolContext) -> GateDecision {
     if args.amount_cents > 50_000 {
-        return Gate::deny("refunds above 500.00 USD are handled by finance, not by the help desk");
+        return GateDecision::deny(
+            "refunds above 500.00 USD are handled by finance, not by the help desk",
+        );
     }
-    Gate::approval(format!(
+    GateDecision::approval(format!(
         "Refund {}.{:02} USD on order {}? Reason: {}",
         args.amount_cents / 100,
         args.amount_cents % 100,
@@ -120,7 +130,7 @@ pub async fn add_order_note(
     // The effect happens first, then the tool is slow: a process killed during the sleep
     // has done the work but not reported it.
     shop(cx)
-        .record_effect(effect(cx, "note", &order_id, note.clone()), None)
+        .record_effect(effect(cx, "note", &order_id, note.clone())?, None)
         .await
         .map_err(db_error)?;
     tokio::time::sleep(Duration::from_secs(u64::from(delay_secs.unwrap_or(0)))).await;
@@ -135,9 +145,9 @@ pub async fn sync_inventory(
     order_id: String,
     delay_secs: Option<u32>,
 ) -> ToolResult<String> {
-    let key = format!("{}/{}", cx.thread_id(), cx.tool_call_id());
+    let key = format!("{}/{}", cx.scope(), cx.tool_call_id());
     let first = shop(cx)
-        .record_effect(effect(cx, "sync", &order_id, "reserved"), Some(key))
+        .record_effect(effect(cx, "sync", &order_id, "reserved")?, Some(key))
         .await
         .map_err(db_error)?;
     tokio::time::sleep(Duration::from_secs(u64::from(delay_secs.unwrap_or(0)))).await;
@@ -153,18 +163,21 @@ pub async fn sync_inventory(
 #[tool(idempotent)]
 pub async fn slow_report(cx: &ToolContext, seconds: u32) -> ToolResult<String> {
     shop(cx)
-        .record_effect(effect(cx, "report-start", "-", format!("{seconds}s")), None)
+        .record_effect(
+            effect(cx, "report-start", "-", format!("{seconds}s"))?,
+            None,
+        )
         .await
         .map_err(db_error)?;
     tokio::select! {
         () = tokio::time::sleep(Duration::from_secs(u64::from(seconds))) => {}
         () = cx.cancelled() => {
-            let _ = shop(cx).record_effect(effect(cx, "report-stopped", "-", ""), None).await;
+            let _ = shop(cx).record_effect(effect(cx, "report-stopped", "-", "")?, None).await;
             return Err(ToolError::stopped("the report was stopped before it was done"));
         }
     }
     shop(cx)
-        .record_effect(effect(cx, "report-done", "-", ""), None)
+        .record_effect(effect(cx, "report-done", "-", "")?, None)
         .await
         .map_err(db_error)?;
     Ok(format!(
@@ -177,13 +190,16 @@ pub async fn slow_report(cx: &ToolContext, seconds: u32) -> ToolResult<String> {
 #[tool]
 pub async fn slow_export(cx: &ToolContext, seconds: u32) -> ToolResult<String> {
     shop(cx)
-        .record_effect(effect(cx, "export-start", "-", format!("{seconds}s")), None)
+        .record_effect(
+            effect(cx, "export-start", "-", format!("{seconds}s"))?,
+            None,
+        )
         .await
         .map_err(db_error)?;
     // Deliberately deaf to cancellation.
     tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
     shop(cx)
-        .record_effect(effect(cx, "export-done", "-", ""), None)
+        .record_effect(effect(cx, "export-done", "-", "")?, None)
         .await
         .map_err(db_error)?;
     Ok(format!(

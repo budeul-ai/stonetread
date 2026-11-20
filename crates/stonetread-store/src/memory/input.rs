@@ -1,112 +1,129 @@
 //! `record_input`: storage.md's row 답, with the client tool results and people's messages of
 //! `receive`, all in one transaction (A1 to A10, C1 to C3).
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use stonetread_core::{
     Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, InputOutcome,
-    QuestionKind, QuestionRecord, QuestionStatus, Remember, Result, RunStatus, ThreadInput,
-    ThreadNews, ToolCallStatus,
+    QuestionKind, QuestionMessage, QuestionRecord, QuestionStatus, Remember, Result, RunStatus,
+    ThreadInput, ThreadNews, ToolCallStatus,
 };
+use time::UtcDateTime;
 
 use super::request::refuse_closed;
 use super::rules::{pick_carrier, pick_reader, restart_client_tool_clock};
 use super::state::{GrantPut, Tx, World, id_only, later, message_key};
 use crate::rules::{
-    Answering, Taken, answered_call, judge_answer, remembered, result_answer, result_id_taken,
-    result_message, takes_result, unknown_call,
+    Answering, Taken, answered_call, judge_answer, question_message, remembered, result_answer,
+    result_id_taken, result_message, takes_result, unknown_call,
 };
 
 pub(super) fn record_input(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     input: ThreadInput,
     plan: EventPlan<'_>,
 ) -> Result<InputOutcome> {
-    refuse_closed(world, &input.thread_id)?;
-    world.transact(&input.thread_id, now, |tx| {
-        let interrupts_before = tx.rows.interrupt_count();
-        let mut taken = Taken::default();
-        let by = input.by.as_ref();
-        for answer in &input.answers {
-            take_answer(tx, answer, by, input.closed, &mut taken)?;
-        }
-        for result in input.tool_results {
-            take_tool_result(tx, result, by, &mut taken)?;
-        }
-        let mut shown = Vec::new();
-        for message in input.messages {
-            // A7: a message that names a pending question that did not wait answers it.
-            let answers = message.question_id.clone().filter(|question_id| {
-                tx.rows.question(question_id).is_some_and(|question| {
+    refuse_closed(world, &input.scope)?;
+    let thread = input.scope.clone();
+    if let Some(root) = thread.standalone_root()
+        && !world.scopes.contains_key(&thread)
+    {
+        return Err(Error::run_not_found(&thread, root));
+    }
+    world.transact(&thread, now, |tx| record_in(tx, input, plan))
+}
+
+pub(super) fn record_in(
+    tx: &mut Tx<'_>,
+    input: ThreadInput,
+    plan: EventPlan<'_>,
+) -> Result<InputOutcome> {
+    let interrupts_before = tx.rows.interrupt_count();
+    let mut taken = Taken::default();
+    let by = input.by.as_ref();
+    for answer in &input.answers {
+        take_answer(tx, answer, by, input.closed, &mut taken)?;
+    }
+    for result in input.tool_results {
+        take_tool_result(tx, result, by, &mut taken)?;
+    }
+    let mut shown = Vec::new();
+    for message in input.messages {
+        // A7: a message that names a pending question that did not wait answers it.
+        let intent = question_message(&input.question_messages, &message);
+        let answers = message.question_id.clone().filter(|question_id| {
+            intent != Some(QuestionMessage::Ordinary)
+                && tx.rows.question(question_id).is_some_and(|question| {
                     !question.blocking && question.status == QuestionStatus::Pending
                 })
-            });
-            let Some(stored) = tx.store_message(message, None) else {
-                continue;
-            };
-            let Some(question_id) = answers else {
-                if stored.visible {
-                    shown.push(stored.clone());
-                }
-                taken.outcome.messages.push(stored);
-                continue;
-            };
-            let Some(question) = tx.rows.question_mut(&question_id) else {
-                continue;
-            };
-            let asked = question.to_pending();
-            question.status = QuestionStatus::Answered;
-            question.answer = Some(
-                Answer::reply(question_id.clone(), Value::String(stored.content.clone()))
-                    .to_stored(),
-            );
-            question.answered_by = stored.author.as_ref().or(by).map(id_only);
-            question.answered_at = Some(now);
-            question.answer_message_seq = Some(stored.seq);
-            let asking = question.run_id.clone();
-            taken.outcome.answered.push(question_id);
-            taken.outcome.answer_messages.push(stored.clone());
-            taken.answer_news.push(ThreadNews::Answered {
-                question: asked,
-                answer_message: Some(stored),
-            });
-            let reader = pick_reader(tx, &asking, None);
-            taken.continue_with(reader);
+        });
+        if intent == Some(QuestionMessage::Reply) && answers.is_none() {
+            taken.closed_reply(&message, input.closed)?;
+            continue;
         }
-        if !shown.is_empty() {
-            taken.news.push(ThreadNews::Messages { messages: shown });
-        }
-        let Taken {
-            mut outcome,
-            mut news,
-            answer_news,
-            continued,
-        } = taken;
-        news.extend(answer_news);
-        // C1, C3: the client tools the sender's screen offers now, when given, are those of
-        // each queued run this call picked or made (an empty list included); a running run is
-        // not changed.
-        if let Some(tools) = &input.client_tools {
-            for run_id in &continued {
-                if let Some(run) = tx.rows.run_mut(run_id)
-                    && run.status == RunStatus::Queued
-                {
-                    run.request.client_tools = Some(tools.clone());
-                }
+        let Some(stored) = tx.store_message(message, None)? else {
+            continue;
+        };
+        let Some(question_id) = answers else {
+            if stored.visible {
+                shown.push(stored.clone());
+            }
+            taken.outcome.messages.push(stored);
+            continue;
+        };
+        let Some(question) = tx.rows.question_mut(&question_id) else {
+            continue;
+        };
+        let asked = question.to_pending();
+        question.status = QuestionStatus::Answered;
+        question.answer = Some(
+            Answer::reply(question_id.clone(), Value::String(stored.content.clone())).to_stored(),
+        );
+        question.answered_by = stored.author.as_ref().or(by).map(id_only);
+        question.answered_at = Some(tx.now);
+        question.answer_message_seq = Some(stored.seq);
+        let asking = question.run_id.clone();
+        taken.outcome.answered.push(question_id);
+        taken.outcome.answer_messages.push(stored.clone());
+        taken.answer_news.push(ThreadNews::Answered {
+            question: asked,
+            answer_message: Some(stored),
+        });
+        let reader = pick_reader(tx, &asking, None);
+        taken.continue_with(reader);
+    }
+    if !shown.is_empty() {
+        taken.news.push(ThreadNews::Messages { messages: shown });
+    }
+    let Taken {
+        mut outcome,
+        mut news,
+        answer_news,
+        continued,
+    } = taken;
+    news.extend(answer_news);
+    // C1, C3: the client tools the sender's screen offers now, when given, are those of
+    // each queued run this call picked or made (an empty list included); a running run is
+    // not changed.
+    if let Some(tools) = &input.client_tools {
+        for run_id in &continued {
+            if let Some(run) = tx.rows.run_mut(run_id)
+                && run.status == RunStatus::Queued
+            {
+                run.request.client_tools = Some(tools.clone());
             }
         }
-        // A9, F5.
-        restart_client_tool_clock(tx, interrupts_before, input.client_tool_timeout);
-        // A10: once, after everything else.
-        tx.tell(plan, news);
-        outcome.continued = continued
-            .iter()
-            .filter_map(|run_id| tx.rows.run(run_id).cloned())
-            .collect();
-        outcome.last_message_seq = tx.rows.thread.last_message_seq;
-        Ok(outcome)
-    })
+    }
+    // A9, F5.
+    restart_client_tool_clock(tx, interrupts_before, input.client_tool_timeout);
+    // A10: once, after everything else.
+    tx.tell(plan, news);
+    outcome.continued = continued
+        .iter()
+        .filter_map(|run_id| tx.rows.run(run_id).cloned())
+        .collect();
+    outcome.last_message_seq = tx.rows.last_message_seq;
+    Ok(outcome)
 }
 
 /// A2 to A5 and C1 for one answer to a blocking question.
@@ -173,7 +190,7 @@ fn take_answer(
 fn remember(
     tx: &mut Tx<'_>,
     question: &QuestionRecord,
-    scope: Remember,
+    remember_scope: Remember,
     by: Option<&Author>,
     account: Option<String>,
 ) -> Result<()> {
@@ -185,18 +202,18 @@ fn remember(
         .run(&question.run_id)
         .and_then(|run| run.requested_by.clone());
     let requested_by = grant.requested_by(question, asking)?;
-    let thread_id = tx.thread_id();
+    let scope = tx.scope();
     tx.put_grant(GrantPut {
         agent: question.agent.clone(),
         key: grant.offer.key.clone(),
         account: account.unwrap_or_default(),
         requested_by,
-        thread: match scope {
-            Remember::Thread => Some(thread_id.clone()),
+        thread: match remember_scope {
+            Remember::Thread => Some(scope.clone()),
             Remember::Always => None,
         },
         granted_by: id_only(grant.granted_by),
-        question: Some((thread_id, question.question_id.clone())),
+        question: Some((scope, question.question_id.clone())),
         expires_at: grant
             .offer
             .expires_in
@@ -220,7 +237,7 @@ fn take_tool_result(
         .find(|call| call.tool_call_id == result.tool_call_id)
         .cloned()
     else {
-        return Err(unknown_call(&result.tool_call_id, &tx.thread_id()));
+        return Err(unknown_call(&result.tool_call_id, &tx.scope()));
     };
     if !takes_result(call.result_seq, call.status) {
         taken.outcome.ignored_tool_results.push(result.tool_call_id);
@@ -230,7 +247,7 @@ fn take_tool_result(
     if tx.seq_of(&message_key(&tool)).is_some() {
         return Err(result_id_taken(&call.tool_call_id, &tool));
     }
-    let Some(message) = tx.store_message(tool, None) else {
+    let Some(message) = tx.store_message(tool, None)? else {
         return Err(Error::store("the tool message was not stored"));
     };
     if let Some(stored) = tx.rows.call_mut(&call.tool_call_id) {

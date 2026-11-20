@@ -1,5 +1,4 @@
-//! Consecutive content deltas of one message are joined before they are stored (performance
-//! review F6; runtime.md "이벤트 쓰기와 속도"). Pure: the writer gives it what a run's throttle
+//! Consecutive content deltas of one message are joined before they are stored (runtime.md "이벤트 쓰기와 속도"). Pure: the writer gives it what a run's throttle
 //! lets out, in order, and translates what comes back.
 
 use stonetread_core::RunEvent;

@@ -1,7 +1,7 @@
 //! skills-and-toolsets.md "`Toolset` trait" (the four calls without a result) and "규칙":
 //! a call that could not be sent did not happen (`TOOLSET_UNAVAILABLE`); a call sent without an
 //! answer in time, or whose connection broke, is `unknown`; a tool the server no longer has is
-//! `TOOLSET_TOOL_CHANGED`. The lead's rulings 2 to 4 sort HTTP statuses, JSON-RPC errors and
+//! `TOOLSET_TOOL_CHANGED`. These tests check HTTP errors, JSON-RPC errors and
 //! results over 16 MiB.
 
 mod support;
@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use stonetread_core::{Toolset, ToolsetCallError};
 use support::raw::{Raw, RawRequest, raw_server};
-use support::{Era, always, call, cx, cx_with_cancel, run_start, server, toolset};
+use support::{always, call, cx, cx_with_cancel, run_start, server, toolset};
 use tokio_util::sync::CancellationToken;
 
 fn is_not_sent(error: &ToolsetCallError) -> bool {
@@ -32,6 +32,47 @@ async fn calls_answered_with(
         _ => Raw::accepted(),
     })
     .await
+}
+
+#[tokio::test]
+async fn cancellation_before_a_post_slot_frees_is_not_sent() {
+    let server = calls_answered_with(|_| Raw::Hang).await;
+    let set = std::sync::Arc::new(
+        toolset(&server.url)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap(),
+    );
+    let mut held = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let set = set.clone();
+        held.spawn(async move { set.call(call("echo", json!({})), &cx("alice")).await });
+    }
+    let count = || {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.rpc_method == "tools/call")
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while count() != 16 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sixteen calls reached the server");
+    let stop = CancellationToken::new();
+    let waiting = {
+        let set = set.clone();
+        let ctx = cx_with_cancel("alice", stop.clone());
+        tokio::spawn(async move { set.call(call("echo", json!({})), &ctx).await })
+    };
+    tokio::task::yield_now().await;
+    stop.cancel();
+    assert!(is_not_sent(&waiting.await.unwrap().unwrap_err()));
+    assert_eq!(count(), 16);
+    held.abort_all();
 }
 
 #[tokio::test]
@@ -68,7 +109,7 @@ async fn an_unknown_host_is_not_sent() {
 /// A server that went away after the client started: the next call cannot connect.
 #[tokio::test]
 async fn a_server_gone_after_the_start_is_not_sent() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let set = toolset(&server.url).build().unwrap();
     set.call(call("echo", json!({})), &cx("alice"))
         .await
@@ -84,68 +125,64 @@ async fn a_server_gone_after_the_start_is_not_sent() {
 
 #[tokio::test]
 async fn a_call_without_an_answer_in_time_is_unknown_and_cancelled_on_the_wire() {
-    for era in [Era::Modern, Era::Legacy] {
-        let server = server(era).await;
-        let set = toolset(&server.url)
-            .timeout(Duration::from_millis(200))
-            .build()
-            .unwrap();
-        let error = set
-            .call(call("sleep", json!({"ms": 5_000})), &cx("alice"))
-            .await
-            .unwrap_err();
+    let server = server().await;
+    let set = toolset(&server.url)
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let error = set
+        .call(call("sleep", json!({"ms": 5_000})), &cx("alice"))
+        .await
+        .unwrap_err();
 
-        assert!(is_unknown(&error), "{era:?} {error:?}");
-        assert_eq!(error.code(), None);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            server.state.tool_cancels(),
-            1,
-            "{era:?}: the server saw the cancellation"
-        );
-        // 2026-07-28 cancels by closing the answer's stream; a 2025 server gets a notification.
-        let notified = server
-            .state
-            .methods()
-            .contains(&"notifications/cancelled".to_owned());
-        assert_eq!(notified, era == Era::Legacy, "{era:?}");
-    }
+    assert!(is_unknown(&error), "{error:?}");
+    assert_eq!(error.code(), None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        server.state.tool_cancels(),
+        1,
+        "the server saw the cancellation"
+    );
+    // Closing the answer stream cancels the call.
+    let notified = server
+        .state
+        .methods()
+        .contains(&"notifications/cancelled".to_owned());
+    assert!(!notified);
 }
 
 #[tokio::test]
 async fn stopping_the_run_cancels_the_call_on_the_wire() {
-    for era in [Era::Modern, Era::Legacy] {
-        let server = server(era).await;
-        let set = toolset(&server.url)
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-        let stop = CancellationToken::new();
-        tokio::spawn({
-            let stop = stop.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                stop.cancel();
-            }
-        });
-        let error = set
-            .call(
-                call("sleep", json!({"ms": 10_000})),
-                &cx_with_cancel("alice", stop),
-            )
-            .await
-            .unwrap_err();
+    let server = server().await;
+    let set = toolset(&server.url)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let stop = CancellationToken::new();
+    tokio::spawn({
+        let stop = stop.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            stop.cancel();
+        }
+    });
+    let error = set
+        .call(
+            call("sleep", json!({"ms": 10_000})),
+            &cx_with_cancel("alice", stop),
+        )
+        .await
+        .unwrap_err();
 
-        assert!(is_unknown(&error), "{era:?} {error:?}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(server.state.tool_cancels(), 1, "{era:?}");
-    }
+    assert!(is_unknown(&error), "{error:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.state.tool_cancels(), 1);
 }
 
 /// The engine stops waiting and drops the call: the request is cancelled all the same.
 #[tokio::test]
 async fn a_call_dropped_by_its_caller_is_cancelled_on_the_wire() {
-    let server = server(Era::Legacy).await;
+    let server = server().await;
     let set = toolset(&server.url)
         .timeout(Duration::from_secs(30))
         .build()
@@ -294,21 +331,19 @@ async fn another_client_error_status_means_the_call_was_not_sent() {
 
 #[tokio::test]
 async fn a_tool_the_server_no_longer_has_is_tool_changed() {
-    for era in [Era::Modern, Era::Legacy] {
-        let server = server(era).await;
-        let set = toolset(&server.url).build().unwrap();
-        set.list_tools(&run_start("alice")).await.unwrap();
-        server.state.tools.lock().unwrap().retain(|t| t != "echo");
-        let error = set
-            .call(call("echo", json!({})), &cx("alice"))
-            .await
-            .unwrap_err();
+    let server = server().await;
+    let set = toolset(&server.url).build().unwrap();
+    set.list_tools(&run_start("alice")).await.unwrap();
+    server.state.tools.lock().unwrap().retain(|t| t != "echo");
+    let error = set
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap_err();
 
-        assert!(
-            matches!(error, ToolsetCallError::ToolChanged(_)),
-            "{era:?} {error:?}"
-        );
-    }
+    assert!(
+        matches!(error, ToolsetCallError::ToolChanged(_)),
+        "{error:?}"
+    );
 }
 
 /// "Unknown tool" and "invalid arguments" share -32602; with the tool still listed, it is an
@@ -357,8 +392,25 @@ async fn another_json_rpc_error_is_an_error_the_model_reads() {
 }
 
 #[tokio::test]
+async fn a_long_json_rpc_error_is_cut_like_other_tool_results() {
+    let server =
+        calls_answered_with(|r| Raw::rpc_error(200, &r.id, -32603, &"é".repeat(70_000))).await;
+    let out = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+    let (shown, notice) = out.content.split_once("\n[The result was cut:").unwrap();
+    assert!(out.is_error);
+    assert!(shown.starts_with("The tool server answered with an error (-32603): é"));
+    assert!((65_535..=65_536).contains(&shown.len()));
+    assert!(notice.ends_with(&format!("only the first {} are shown.]", shown.len())));
+}
+
+#[tokio::test]
 async fn a_result_over_16_mib_is_an_error_saying_the_call_ran() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let out = toolset(&server.url)
         .build()
         .unwrap()
@@ -409,7 +461,7 @@ async fn an_answer_asking_for_input_is_an_error_the_model_reads() {
 
 #[tokio::test]
 async fn arguments_that_are_not_an_object_are_not_sent() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let error = toolset(&server.url)
         .build()
         .unwrap()
@@ -482,7 +534,7 @@ fn html_page(status: u16) -> Raw {
     )
 }
 
-/// Review F2: a refusal whose error page is over rmcp's 64 KiB limit for error bodies ran
+/// A refusal whose error page is over rmcp's 64 KiB limit for error bodies ran
 /// nothing, whatever its size. rmcp gives no status for it, so a 401 or 403 without a challenge
 /// and with such a page is "not sent" rather than asked again (the accepted gap).
 #[tokio::test]
@@ -570,7 +622,7 @@ async fn a_redirect_at_call_time_is_not_sent_and_says_so() {
     }
 }
 
-/// Review F3: as SSE, the answer of rmcp's own server and of the TypeScript SDK by default, a
+/// As SSE, the answer of rmcp's own server and of the TypeScript SDK by default, a
 /// result over 16 MiB ran as surely as the JSON one.
 #[tokio::test]
 async fn an_sse_result_over_16_mib_is_said_to_have_run() {
@@ -595,7 +647,7 @@ async fn an_sse_result_over_16_mib_is_said_to_have_run() {
     );
 }
 
-/// Review Q1: a proxy in front of the server answers 503 also after it passed the call on.
+/// A proxy in front of the server answers 503 also after it passed the call on.
 #[tokio::test]
 async fn a_503_to_a_call_without_retry_after_is_unknown() {
     let server = calls_answered_with(|_| Raw::Respond(503, vec![], String::new())).await;
@@ -627,7 +679,7 @@ async fn a_503_with_a_json_rpc_body_is_an_error_the_model_reads() {
     );
 }
 
-/// Review Q3: the server says the work started as a task; this client cannot read its result.
+/// The server says the work started as a task; this client cannot read its result.
 #[tokio::test]
 async fn a_task_answer_is_unknown() {
     let server = calls_answered_with(|r| {

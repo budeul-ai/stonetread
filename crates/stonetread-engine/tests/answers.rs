@@ -1,8 +1,6 @@
-//! Group 4.12 (and brief 5d): answers, client tool results and their transaction as the
-//! lifecycle drives it. The full matrix of who may answer is phase 4's.
+//! Checks atomic handling of answers and client tool results through the engine lifecycle.
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -13,7 +11,7 @@ mod support;
 
 use serde_json::json;
 use stonetread_core::{
-    ClientToolResult, ErrorCode, QuestionId, QuestionStatus, RunStatus, ThreadId, ToolCallId,
+    ClientToolResult, ErrorCode, ExecutionScope, QuestionId, QuestionStatus, RunStatus, ToolCallId,
     ToolCallStatus, ToolSpec,
 };
 use stonetread_engine::{Incoming, RunHandle};
@@ -22,7 +20,7 @@ use support::*;
 /// `agent` for `requester` ends on these questions of its call `id`.
 async fn ends_on_questions(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     agent: &str,
     requester: &str,
     ids: &[&str],
@@ -45,7 +43,7 @@ async fn ends_on_questions(
 
 async fn interrupted(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     agent: &str,
     requester: &str,
     id: &str,
@@ -63,7 +61,7 @@ async fn interrupted(
     .await
 }
 
-async fn with_client_call(h: &Harness, t: &ThreadId, agent: &str, id: &str) -> RunHandle {
+async fn with_client_call(h: &Harness, t: &ExecutionScope, agent: &str, id: &str) -> RunHandle {
     let call_id = ToolCallId::from(id);
     ends_on_questions(
         h,
@@ -77,7 +75,7 @@ async fn with_client_call(h: &Harness, t: &ThreadId, agent: &str, id: &str) -> R
     .await
 }
 
-async fn held(h: &Harness, t: &ThreadId, agent: &str) -> (RunHandle, Hold) {
+async fn held(h: &Harness, t: &ExecutionScope, agent: &str) -> (RunHandle, Hold) {
     let hold = Hold::new();
     h.body.script(agent, vec![Act::Hold(hold.clone())]);
     let handle = h.a().engine.run(ask(t, agent)).await.unwrap();
@@ -132,7 +130,7 @@ async fn an_answer_makes_a_carrying_run_when_none_is_queued() {
 }
 
 /// `receive` gives the screen's client tools to the run it carries on, an empty list included;
-/// `answer()` gives none, and its run inherits at its start (D1b, 7A.93).
+/// `answer()` gives none, and its run inherits at its start (D1b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_receive_gives_its_client_tools_to_the_run_it_carries_on() {
     for by_receive in [true, false] {
@@ -472,11 +470,11 @@ async fn d2_a_question_closed_between_the_check_and_the_write_is_skipped() {
     interrupted(&h, &t, "a", "1", "c1").await;
     let store_hold = h.b().store.hold_next("record_input");
     let engine = h.b().engine.clone();
-    let thread_id = t.clone();
+    let scope = t.clone();
     let late = tokio::spawn(async move {
         engine
             .receive(
-                &thread_id,
+                &scope,
                 Incoming {
                     answers: vec![approve(&"c1".into())],
                     messages: vec![stonetread_core::Message::user("me too").id("m-late")],
@@ -517,10 +515,10 @@ async fn d3_the_same_race_with_answer_is_question_not_pending(backend: Backend) 
     interrupted(&h, &t, "a", "1", "c1").await;
     let store_hold = h.b().store.hold_next("record_input");
     let engine = h.b().engine.clone();
-    let thread_id = t.clone();
+    let scope = t.clone();
     let late = tokio::spawn(async move {
         engine
-            .answer(&thread_id, vec![approve(&"c1".into())], &person("1"))
+            .answer(&scope, vec![approve(&"c1".into())], &person("1"))
             .await
     });
     store_hold.entered().await;
@@ -703,6 +701,113 @@ async fn a_reply_to_a_question_that_does_not_wait_becomes_the_persons_message() 
         QuestionStatus::Answered
     );
     h.wait_status(&reader.run_ref(), RunStatus::Succeeded).await;
+}
+
+#[tokio::test]
+async fn a_nonblocking_reply_that_loses_a_race_obeys_the_callers_closed_question_rule() {
+    for receive in [false, true] {
+        let h = Harness::memory(2).await;
+        let t = thread("t");
+        let first = ToolCallId::from("first");
+        let next = ToolCallId::from("next");
+        let asked = QuestionId::posted(&first, 1);
+        let other = QuestionId::posted(&next, 1);
+        h.body.script(
+            "a",
+            vec![
+                call("first", "work", true),
+                Act::Post(posted(&first, Some(&person("1")))),
+                call("next", "work", true),
+                Act::Post(posted(&next, Some(&person("1")))),
+            ],
+        );
+        let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        h.wait_status(&run.run_ref(), RunStatus::Succeeded).await;
+
+        let pending_write = h.a().store.hold_next("record_input");
+        let engine = h.a().engine.clone();
+        let answers = vec![reply(&asked, json!("late")), reply(&other, json!("second"))];
+        let scope = t.clone();
+        let delayed = tokio::spawn(async move {
+            if receive {
+                engine
+                    .receive(
+                        &scope,
+                        Incoming {
+                            answers,
+                            ..Incoming::default()
+                        },
+                        &person("1"),
+                    )
+                    .await
+                    .map(|outcome| outcome.skipped_answers)
+            } else {
+                engine
+                    .answer(&scope, answers, &person("1"))
+                    .await
+                    .map(|_| Vec::new())
+            }
+        });
+        pending_write.entered().await;
+        h.b()
+            .engine
+            .answer(&t, vec![reply(&asked, json!("first"))], &person("1"))
+            .await
+            .unwrap();
+        pending_write.release();
+        let result = delayed.await.unwrap();
+        if receive {
+            assert_eq!(result.unwrap(), [asked]);
+            assert_eq!(
+                h.question(&t, &other).await.status,
+                QuestionStatus::Answered
+            );
+        } else {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::QuestionNotPending);
+            assert_eq!(h.question(&t, &other).await.status, QuestionStatus::Pending);
+        }
+        assert!(
+            h.messages(&t)
+                .await
+                .iter()
+                .all(|m| m.message.content != "late")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_message_classified_as_ordinary_keeps_its_link_when_the_question_opens() {
+    let h = Setup::new(2)
+        .may_answer(std::sync::Arc::new(|_, _, _| Box::pin(async { Ok(false) })))
+        .memory()
+        .await;
+    let t = thread("t");
+    let call_id = ToolCallId::from("c");
+    let asked = QuestionId::posted(&call_id, 1);
+    let mut message = said("1", "linked");
+    message.question_id = Some(asked.clone());
+
+    let pending_write = h.a().store.hold_next("record_input");
+    let engine = h.a().engine.clone();
+    let scope = t.clone();
+    let delayed = tokio::spawn(async move { engine.append(&scope, vec![message]).await });
+    pending_write.entered().await;
+    h.body.script(
+        "a",
+        vec![call("c", "work", true), Act::Post(posted(&call_id, None))],
+    );
+    let run = h.b().engine.run(ask(&t, "a")).await.unwrap();
+    h.wait_status(&run.run_ref(), RunStatus::Succeeded).await;
+    pending_write.release();
+    delayed.await.unwrap().unwrap();
+
+    assert_eq!(h.question(&t, &asked).await.status, QuestionStatus::Pending);
+    let messages = h.messages(&t).await;
+    let linked = messages
+        .iter()
+        .find(|m| m.message.content == "linked")
+        .unwrap();
+    assert_eq!(linked.message.question_id.as_ref(), Some(&asked));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

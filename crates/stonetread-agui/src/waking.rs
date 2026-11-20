@@ -1,0 +1,212 @@
+//! Notify the local event tailer after a store write commits.
+
+use std::sync::Arc;
+use std::time::Duration;
+use stonetread_core::{
+    AgentKey, CancelOutcome, CancelTarget, EventBatch, EventPlan, EventRange, ExecutionScope,
+    ExpiredQuestion, Fence, Fenced, InputOutcome, NewRun, PostQuestion, PostedQuestion, QuestionId,
+    ResponseRecorded, Result, RunFinish, RunFinished, RunId, RunRef, RunRequested, RunStartWrite,
+    StartOutcome, StepWrite, StepWritten, Store, StoreFuture, ThreadInput, ToolCallUpdate,
+};
+
+use crate::EventTailer;
+
+/// Forwards every `Store` method to the store it wraps, unchanged; after a call that appended
+/// events returns `Ok`, wakes the tailer for that thread. Writes nothing of its own (overview.md
+/// "출력부는 DB에 아무것도 쓰지 않는다"). The facade gives it to the engine.
+#[derive(Clone)]
+pub struct Waking {
+    inner: Arc<dyn Store>,
+    tailer: EventTailer,
+}
+
+impl std::fmt::Debug for Waking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waking").finish_non_exhaustive()
+    }
+}
+
+impl Waking {
+    /// Wraps `inner`; its writes wake `tailer`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn Store>, tailer: EventTailer) -> Self {
+        Self { inner, tailer }
+    }
+
+    fn woke<T>(&self, thread_id: &ExecutionScope, result: Result<T>) -> Result<T> {
+        if result.is_ok() {
+            self.tailer.wake(thread_id);
+        }
+        result
+    }
+}
+
+impl Store for Waking {
+    stonetread_core::forward_store_methods!((inner);
+        run_state, sweeps, observers, grants, thread_admin, reads, maintenance, event_pages
+    );
+
+    fn request_run<'a>(
+        &'a self,
+        request: NewRun,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, RunRequested> {
+        let thread_id = request.scope.clone();
+        Box::pin(async move {
+            let result = self.inner.request_run(request, plan).await;
+            self.woke(&thread_id, result)
+        })
+    }
+
+    fn record_input<'a>(
+        &'a self,
+        input: ThreadInput,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, InputOutcome> {
+        let thread_id = input.scope.clone();
+        Box::pin(async move {
+            let result = self.inner.record_input(input, plan).await;
+            self.woke(&thread_id, result)
+        })
+    }
+
+    fn record_response<'a>(
+        &'a self,
+        input: ThreadInput,
+        agent: AgentKey,
+        candidate_run_id: RunId,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, ResponseRecorded> {
+        let thread_id = input.scope.clone();
+        Box::pin(async move {
+            let result = self
+                .inner
+                .record_response(input, agent, candidate_run_id, plan)
+                .await;
+            self.woke(&thread_id, result)
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        target: CancelTarget,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
+        let thread_id = match &target {
+            CancelTarget::Run(run) => run.scope.clone(),
+            CancelTarget::Thread(thread_id) => thread_id.clone(),
+        };
+        Box::pin(async move {
+            let result = self.inner.cancel(target, client_tool_timeout, plan).await;
+            self.woke(&thread_id, result)
+        })
+    }
+
+    fn expire_question<'a>(
+        &'a self,
+        thread_id: &'a ExecutionScope,
+        question_id: &'a QuestionId,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<ExpiredQuestion>> {
+        Box::pin(async move {
+            let result = self
+                .inner
+                .expire_question(thread_id, question_id, client_tool_timeout, plan)
+                .await;
+            self.woke(thread_id, result)
+        })
+    }
+
+    fn start_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        start: RunStartWrite,
+    ) -> StoreFuture<'a, StartOutcome> {
+        Box::pin(async move {
+            let result = self.inner.start_run(run, start).await;
+            self.woke(&run.scope, result)
+        })
+    }
+
+    fn write_step<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        step: StepWrite,
+    ) -> StoreFuture<'a, Fenced<StepWritten>> {
+        Box::pin(async move {
+            let result = self.inner.write_step(run, fence, step).await;
+            self.woke(&run.scope, result)
+        })
+    }
+
+    fn update_tool_calls<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        updates: Vec<ToolCallUpdate>,
+        events: Vec<stonetread_core::EventDraft>,
+    ) -> StoreFuture<'a, Fenced<Vec<bool>>> {
+        Box::pin(async move {
+            let result = self
+                .inner
+                .update_tool_calls(run, fence, updates, events)
+                .await;
+            self.woke(&run.scope, result)
+        })
+    }
+
+    fn post_question<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        post: PostQuestion,
+    ) -> StoreFuture<'a, Fenced<PostedQuestion>> {
+        Box::pin(async move {
+            let result = self.inner.post_question(run, fence, post).await;
+            self.woke(&run.scope, result)
+        })
+    }
+
+    fn flush_events(&self, batches: Vec<EventBatch>) -> StoreFuture<'_, Vec<Fenced<EventRange>>> {
+        let threads: Vec<ExecutionScope> = batches
+            .iter()
+            .map(|batch| batch.run.scope.clone())
+            .collect();
+        Box::pin(async move {
+            let result = self.inner.flush_events(batches).await;
+            if result.is_ok() {
+                for thread_id in &threads {
+                    self.tailer.wake(thread_id);
+                }
+            }
+            result
+        })
+    }
+
+    fn finish_run<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        finish: RunFinish,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Fenced<RunFinished>> {
+        Box::pin(async move {
+            let result = self.inner.finish_run(run, fence, finish, plan).await;
+            self.woke(&run.scope, result)
+        })
+    }
+
+    fn delete_thread<'a>(
+        &'a self,
+        thread_id: &'a ExecutionScope,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
+        Box::pin(async move {
+            let result = self.inner.delete_thread(thread_id, plan).await;
+            self.woke(thread_id, result)
+        })
+    }
+}

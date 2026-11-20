@@ -13,7 +13,7 @@ use futures::future::{BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ContextError, Error, ObserverError, ResolveError, Result};
-use crate::id::{AgentKey, Author, RunId, ThreadId};
+use crate::id::{AgentKey, Author, ExecutionScope, RunId, ThreadId};
 use crate::limits::{check_model_name, check_tool_name};
 use crate::message::Message;
 use crate::model::{ModelParams, ToolSpec};
@@ -57,6 +57,7 @@ pub struct Agent {
     instructions: Vec<Instruction>,
     tools: Vec<Tool>,
     skills: Vec<Skill>,
+    skill_toolsets: Vec<SkillToolset>,
     toolsets: Vec<Arc<dyn Toolset>>,
     context_sources: Vec<Arc<dyn ContextSource>>,
     policy: Option<ContextPolicy>,
@@ -77,6 +78,7 @@ impl Agent {
                 instructions: Vec::new(),
                 tools: Vec::new(),
                 skills: Vec::new(),
+                skill_toolsets: Vec::new(),
                 toolsets: Vec::new(),
                 context_sources: Vec::new(),
                 policy: None,
@@ -127,6 +129,12 @@ impl Agent {
     #[must_use]
     pub fn skills(&self) -> &[Skill] {
         &self.skills
+    }
+
+    /// Skill-specific bindings, including the tools registered by each binding.
+    #[must_use]
+    pub fn skill_toolsets(&self) -> &[SkillToolset] {
+        &self.skill_toolsets
     }
 
     /// The toolsets.
@@ -185,6 +193,81 @@ impl fmt::Debug for Agent {
                 &self.toolsets.iter().map(Toolset::name).collect::<Vec<_>>(),
             )
             .finish_non_exhaustive()
+    }
+}
+
+/// An explicitly registered skill and the tools it exposes once active. The ordinary
+/// agent-wide tool and toolset name uniqueness rules also apply inside bindings.
+#[derive(Clone)]
+pub struct SkillToolset {
+    skill: Skill,
+    tools: Vec<Tool>,
+    toolsets: Vec<Arc<dyn Toolset>>,
+}
+
+impl SkillToolset {
+    /// Binds tools to this skill. Picking, preloading or successfully reading it activates them.
+    #[must_use]
+    pub fn new(skill: Skill) -> Self {
+        Self {
+            skill,
+            tools: Vec::new(),
+            toolsets: Vec::new(),
+        }
+    }
+
+    /// Adds a server tool.
+    #[must_use]
+    pub fn tool(mut self, tool: impl IntoTool) -> Self {
+        self.tools.push(tool.into_tool());
+        self
+    }
+
+    /// Adds server tools.
+    #[must_use]
+    pub fn tools<T: IntoTool>(mut self, tools: impl IntoIterator<Item = T>) -> Self {
+        self.tools
+            .extend(tools.into_iter().map(IntoTool::into_tool));
+        self
+    }
+
+    /// Adds a toolset whose listed tools share this skill's activation.
+    #[must_use]
+    pub fn toolset(mut self, toolset: impl Toolset) -> Self {
+        self.toolsets.push(Arc::new(toolset));
+        self
+    }
+
+    /// Adds toolsets.
+    #[must_use]
+    pub fn toolsets<T: Toolset>(self, toolsets: impl IntoIterator<Item = T>) -> Self {
+        toolsets.into_iter().fold(self, Self::toolset)
+    }
+
+    /// The skill that exposes these tools.
+    #[must_use]
+    pub fn skill(&self) -> &Skill {
+        &self.skill
+    }
+
+    /// The names of its local tools.
+    pub fn tool_names(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().map(Tool::name)
+    }
+
+    /// The names of its toolsets.
+    pub fn toolset_names(&self) -> impl Iterator<Item = &str> {
+        self.toolsets.iter().map(Toolset::name)
+    }
+}
+
+impl fmt::Debug for SkillToolset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SkillToolset")
+            .field("skill", &self.skill.name())
+            .field("tools", &self.tool_names().collect::<Vec<_>>())
+            .field("toolsets", &self.toolset_names().collect::<Vec<_>>())
+            .finish()
     }
 }
 
@@ -271,6 +354,22 @@ impl AgentBuilder {
     {
         self.agent.skills.extend(skills);
         self
+    }
+
+    /// Registers a skill and its scoped server tools and toolsets.
+    #[must_use]
+    pub fn skill_toolset(mut self, binding: SkillToolset) -> Self {
+        self.agent.skills.push(binding.skill.clone());
+        self.agent.tools.extend(binding.tools.iter().cloned());
+        self.agent.toolsets.extend(binding.toolsets.iter().cloned());
+        self.agent.skill_toolsets.push(binding);
+        self
+    }
+
+    /// Registers multiple skill-specific bindings.
+    #[must_use]
+    pub fn skill_toolsets(self, bindings: impl IntoIterator<Item = SkillToolset>) -> Self {
+        bindings.into_iter().fold(self, Self::skill_toolset)
     }
 
     /// Adds a toolset.
@@ -448,7 +547,6 @@ pub struct AgentSnapshot {
     /// The run's client tools as the engine resolved them at the start: the request's when it
     /// gave some (an empty list: none), else those of the run it continues. A run that
     /// continues this one and is given none reads them from here.
-    #[serde(default)]
     pub client_tools: Vec<ToolSpec>,
     /// The skills, with their fingerprints.
     pub skills: Vec<SkillSnapshot>,
@@ -486,7 +584,7 @@ pub struct ToolsetSnapshot {
 /// What a resolver and a context source are told about the run that is starting.
 #[derive(Debug, Clone)]
 pub struct RunStart {
-    thread_id: ThreadId,
+    scope: ExecutionScope,
     run_id: RunId,
     agent: AgentKey,
     requested_by: Option<Author>,
@@ -494,17 +592,29 @@ pub struct RunStart {
 }
 
 impl RunStart {
+    /// The conversation ID, or `None` for an independent execution.
+    #[must_use]
+    pub fn conversation_id(&self) -> Option<&crate::ThreadId> {
+        self.scope.conversation_id()
+    }
+
+    /// The root run of the independent operation, if any.
+    #[must_use]
+    pub fn standalone_root(&self) -> Option<&RunId> {
+        self.scope.standalone_root()
+    }
+
     /// Built by the engine, and by `stonetread::testing::run_start`.
     #[must_use]
     pub fn new(
-        thread_id: ThreadId,
+        scope: ExecutionScope,
         run_id: RunId,
         agent: AgentKey,
         requested_by: Option<Author>,
         attempt: u32,
     ) -> Self {
         Self {
-            thread_id,
+            scope,
             run_id,
             agent,
             requested_by,
@@ -512,10 +622,10 @@ impl RunStart {
         }
     }
 
-    /// The thread.
+    /// The named conversation or independent operation for this run.
     #[must_use]
-    pub fn thread_id(&self) -> &ThreadId {
-        &self.thread_id
+    pub fn scope(&self) -> &ExecutionScope {
+        &self.scope
     }
 
     /// The run.
@@ -656,9 +766,8 @@ impl<T: ContextSource + ?Sized> ContextSource for Box<T> {
 /// How many run summaries [`RecentRuns`] gives at once unless told otherwise.
 const DEFAULT_RECENT_RUNS: u32 = 20;
 
-/// The run summaries of the same agent's finished runs in other threads that this thread has
-/// not been given yet, as hidden messages (memory.md). Only the threads given are read: an
-/// empty list gives nothing.
+/// Summaries of the same agent's finished runs in other named conversations, as hidden
+/// messages (memory.md). An empty list gives nothing. Standalone runs skip this source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecentRuns {
     threads: Vec<ThreadId>,
@@ -894,6 +1003,32 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(agent.toolsets().len(), 2);
+    }
+
+    #[test]
+    fn skills_and_bindings_share_the_agents_unique_names() {
+        let skill = |name| {
+            Skill::builder(name)
+                .description("instructions")
+                .body("Read.")
+                .build()
+        };
+        let first = SkillToolset::new(skill("notes"))
+            .tool(named("find"))
+            .toolset(Named("kb"));
+        for agent in [
+            assistant()
+                .skill_toolset(first.clone())
+                .skill(skill("notes")),
+            assistant().skill_toolset(first.clone()).tool(named("find")),
+            assistant()
+                .skill_toolset(first.clone())
+                .toolset(Named("kb")),
+            assistant()
+                .skill_toolsets([first, SkillToolset::new(skill("other")).tool(named("find"))]),
+        ] {
+            assert_eq!(refused(agent), ErrorCode::InvalidArgument);
+        }
     }
 
     #[test]
@@ -1168,6 +1303,10 @@ mod tests {
                 description: "말투".into(),
                 fingerprint: Some("ab".repeat(32)),
                 preloaded: true,
+                tools: Vec::new(),
+                toolsets: Vec::new(),
+                active_from: None,
+                inherited_from: None,
             }],
             preloaded_skill_bodies: vec![Instruction::new("tone", "존댓말")],
             picked_skill_bodies: Vec::new(),

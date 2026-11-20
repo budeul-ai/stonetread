@@ -1,0 +1,63 @@
+# Python 바인딩
+
+StoneTread는 일반 CPython 3.14 이상과 free-threaded CPython 3.14t 이상을 지원한다. Python 앱은 도구와 정책을 정의하고, 실행·승인·재접속은 Rust `Runtime`에서 처리한다. 바인딩은 입력과 결과 변환, asyncio와 Tokio 사이의 취소, Python 콜백과 객체의 수명을 관리한다. [Python 공개 API와 예제](python-api.html) · [공통 API](api.md)
+
+## 입력과 결과
+
+- `@tool`은 검증한 인자와 기본값을 gate와 함수에 동일하게 전달한다. `Annotated[T, "설명"]`의 설명은 입력 schema에 들어간다. 도구가 정상 반환한 뒤 결과 직렬화에 실패하면 호출을 실행했다는 사실을 보존한다.
+- 실행한 서버 도구의 결과 본문은 도구가 반환한 값이다. `Message`와 `StoredMessage`에는 승인 출처 `allowed_by`, `approved_by`가 따로 있다. `ScriptedProvider`의 요청을 읽으면 프레임워크가 넣은 메시지의 종류를 `testing.ChatMessage.framework`에서 확인할 수 있다.
+- 시각은 UTC 시간대가 있는 `datetime`이다. 선택값이 없으면 `None`을 받으며, 대화 스냅숏의 AG-UI 키는 camelCase다. [UTC 시각과 정밀도](timestamps.md)
+
+## 구독과 재접속
+
+`subscribe()`, `sse()`, `watch()`는 구독 등록을 예약한다. ASGI 핸들러는 `await stream.open()`으로 등록을 끝낸 뒤 응답 헤더를 보낼 수 있다. 서버 예제는 삭제된 대화의 등록 오류(`THREAD_DELETED`)를 HTTP 410으로, 종료 중인 Runtime의 오류(`SHUT_DOWN`)를 503으로 반환한다. 커서가 이미 정리된 이벤트를 가리키면 서버는 현재 대화 상태로 다시 합류하는 프레임을 보낸다. 첫 읽기와 여러 `open()`은 같은 등록 작업을 기다린다. 소비를 끝내면 `aclose()`로 구독을 닫는다.
+
+```python
+@app.get("/threads/{thread}/events")
+async def events(thread: str, request: Request, after: int | None = None) -> StreamingResponse:
+    runtime: Runtime = request.app.state.runtime
+    cursor = after if after is not None else last_event_id(request.headers.get("Last-Event-ID"))
+    stream = await runtime.sse(thread, after=cursor).open()
+    return sse_response(stream)
+```
+
+[전체 코드](../../examples/handbook/python/streaming-server.py)
+
+단일 agent에 새 메시지를 보내는 `await runtime.respond(...)`는 이미 열린 구독을 반환한다. 반환된 스트림을 호출한 loop에서 읽거나 SSE로 변환하고 닫는다. [HTTP 서버에 붙이기](../examples/server.md) · [원자적 접수](atomic-respond.md)
+
+## 콜백과 수명
+
+- 비동기 콜백은 Runtime을 시작한 event loop에서 실행된다. 일반 `def` 콜백은 바인딩의 daemon worker에서 실행된다. 동기 tool 또는 toolset gate는 즉시 결과를 반환한다. 콜백은 `Runtime.start()`에서 복사해 둔 `ContextVar` 문맥에서 실행된다.
+- Runtime은 `async with Runtime(...)`이나 `await runtime.shutdown()`으로 종료한다. 종료 요청이 여럿이어도 하나의 정리 작업에 합류하며, 그 작업은 대기자의 취소와 독립적으로 진행된다. 정리가 끝나면 소유한 콜백과 앱 데이터 참조를 놓는다. 완료된 run의 결과는 종료 뒤에도 읽을 수 있다. 도구 클로저가 Runtime을 직접 참조하는 앱은 명시적으로 종료해 순환 참조를 해제한다.
+- 신호 처리를 켠 Runtime은 SIGTERM과 SIGINT에 종료를 시작한다. `uvicorn` 같은 ASGI 서버와 함께 쓰는 예제는 [HTTP 서버 가이드](../examples/server.md)에 있다. 프로세스를 fork하는 서버는 부모에서 StoneTread의 Tokio runtime을 처음 사용하기 전에 fork하고, 각 자식에서 Runtime을 시작한다. 초기화 이후 fork했다면 자식에서 실행을 시도할 때 `RuntimeError`가 발생한다.
+- free-threaded CPython에서는 동기 도구가 worker thread 여럿에서 실행될 수 있다. `ctx.data`로 공유하는 변경 가능한 앱 상태는 앱이 동시 접근을 조정한다. PyO3 모듈을 불러와도 기본 설정의 free-threaded CPython은 GIL을 켜지 않는다. [바인딩 모듈](../../crates/stonetread-py/src/lib.rs)
+
+## 개발 및 검증
+
+`crates/stonetread-py`에서 사용할 인터프리터를 지정한다. `--python 3.14t`는 free-threaded CPython을 선택한다. `--python 3.14`는 설치 환경에 따라 3.14t를 선택할 수도 있다. 일반 CPython을 지정하려면 `--python`에 일반 빌드의 `python3.14` 실행 파일의 절대 경로를 준다.
+
+```sh
+uv sync --locked --no-install-project --python 3.14t
+.venv/bin/maturin develop --locked
+.venv/bin/python -m pytest
+```
+
+MySQL 테스트에는 `STONETREAD_TEST_MYSQL_URL`을 지정한다. `STONETREAD_REQUIRE_MYSQL=1`을 함께 지정하면 연결 URL이 없는 경우 테스트가 실패한다. 배포 wheel은 `maturin build --locked --interpreter .venv/bin/python`으로 빌드한다. 일반 3.14는 `cp314-abi3`, 3.14t는 `cp314-cp314t`, 3.15와 3.15t는 `cp315-abi3.abi3t` wheel을 사용한다. [CI의 빌드와 설치 검증](../../.github/workflows/ci.yml)
+
+기본 GIL 설정은 `PYTHON_GIL` 환경 변수와 `-X gil` 옵션을 지정하지 않은 새 프로세스에서 검사한다. 전체 코드는 import 직전과 직후의 상태가 같은지 확인한다. 일반 빌드는 두 값이 모두 `True`, free-threaded 빌드는 둘 다 `False`다. 아래 예는 일반 빌드가 PATH의 `python3.14`인 환경에서 저장소 루트를 기준으로 두 빌드를 비교한다. 다른 셸이나 설치 위치에서 실행할 때도 원하는 인터프리터의 절대 경로를 직접 지정할 수 있다.
+
+```sh
+uv run --locked --project examples/handbook --python "$(command -v python3.14)" examples/handbook/python/python-gil.py
+uv run --locked --project examples/handbook --python 3.14t examples/handbook/python/python-gil.py
+```
+
+```python
+free_threaded = sysconfig.get_config_var("Py_GIL_DISABLED") == 1
+before = sys._is_gil_enabled()
+importlib.import_module("stonetread")
+after = sys._is_gil_enabled()
+```
+
+[전체 코드](../../examples/handbook/python/python-gil.py)
+
+승인된 Python 도구의 인자 지문은 Pydantic의 고정 오프셋 날짜·시간, URL, 경로, bytes, SecretStr·SecretBytes의 값 차이를 보존한다. 지원되지 않은 값은 실행을 거절하고 값 자체를 로그에 쓰지 않는다. Grant 레코드의 scope는 global, thread, standalone 중 하나이며 독립 범위의 식별자는 root_run_id다. 숫자 설정에는 bool을 전달할 수 없다. handle_signals가 켜져 있어도 프로세스가 이미 SIG_IGN으로 지정한 신호는 무시한다.

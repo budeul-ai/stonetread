@@ -2,17 +2,21 @@
 //! `Runtime` and the output part call (api.md "`Runtime`"; overview.md "뒤에서 도는 일").
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+
+use futures::FutureExt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use stonetread_core::{
-    Agent, AgentResolver, Answer, AppGateFn, Author, CancelOutcome, CancelTarget, ClientToolResult,
-    ClockOffset, ClosedQuestions, ContextPolicy, DataMap, Error, EventTranslator, Grant, GrantId,
-    GrantQuery, MayAnswerFn, Message, ModelProvider, ModelRegistry, NewGrant, OutputSpeed, Result,
-    Role, RunFinishedHandler, RunRef, RunRequest, RunStatus, Store, ThreadId,
+    Agent, AgentKey, AgentResolver, Answer, AppGateFn, Author, CancelOutcome, CancelTarget,
+    ClientToolResult, ClockOffset, ClosedQuestions, ContextPolicy, DataMap, Error, EventTranslator,
+    ExecutionScope, Grant, GrantId, GrantQuery, MayAnswerFn, Message, ModelProvider, ModelRegistry,
+    NewGrant, OutputSpeed, Result, Role, RunFinishedHandler, RunRef, RunRequest, RunStatus, Store,
 };
 use tokio::sync::{OnceCell, mpsc, oneshot, watch};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 use crate::body::{RunBody, RunSignals};
 use crate::clock::{Freeze, LocalClock};
@@ -47,7 +51,7 @@ pub(crate) struct Inner {
     pub(crate) translator: Arc<dyn EventTranslator>,
     pub(crate) settings: Arc<EngineSettings>,
     pub(crate) clock: LocalClock,
-    pub(crate) body: Arc<dyn RunBody>,
+    pub(crate) body: Mutex<Option<Arc<dyn RunBody>>>,
     pub(crate) questions: Questions,
     pub(crate) observers: ObserverDispatcher,
     pub(crate) lease: Arc<Lease>,
@@ -56,8 +60,10 @@ pub(crate) struct Inner {
     pub(crate) writer: mpsc::UnboundedSender<Command>,
     /// The writer's jobs and cycle calls, for shutdown to wait for and stop.
     pub(crate) jobs: Jobs,
-    /// Held by a sweep; shutdown takes it to stop the sweep between two actions (review E3).
-    pub(crate) sweeping: tokio::sync::Mutex<()>,
+    /// Held by a sweep; shutdown takes it to stop the sweep between two actions.
+    sweeping: tokio::sync::Mutex<()>,
+    /// Cuts short a sweep that has not reached a safe point by the shutdown deadline.
+    stop_sweep: CancellationToken,
     pub(crate) queue: RunQueue,
     /// Raised whenever a run finished, was lost, let go or cancelled here; `RunHandle::wait`
     /// watches it besides reading the store.
@@ -65,13 +71,12 @@ pub(crate) struct Inner {
     /// The writer's task and the background loops.
     pub(crate) background: Mutex<Vec<AbortHandle>>,
     pub(crate) shut_down: OnceCell<()>,
-    /// `shutdown()` returned (or `shutdown_now()` ran): every call answers `SHUT_DOWN` (review
-    /// Q3, 7A.90).
+    /// `shutdown()` returned (or `shutdown_now()` ran): every call answers `SHUT_DOWN`.
     pub(crate) done: std::sync::atomic::AtomicBool,
 }
 
 impl Inner {
-    /// `SHUT_DOWN` once the engine has shut down (review Q3, 7A.90).
+    /// `SHUT_DOWN` once the engine has shut down.
     pub(crate) fn open(&self) -> Result<()> {
         if self.done.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Error::shut_down());
@@ -82,6 +87,13 @@ impl Inner {
     /// Marks the engine shut down and wakes every waiting handle, which then answers `SHUT_DOWN`.
     fn mark_done(&self) {
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Finished handles retain the store, but no longer need agents or application data.
+        let body = self
+            .body
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(body);
         self.notify();
     }
 
@@ -114,7 +126,7 @@ impl Inner {
     }
 }
 
-/// How long a stop waits for a running tool before its call is recorded `unknown` (7A.35).
+/// How long a stop waits for a running tool before its call is recorded `unknown`.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// Builds an [`Engine`]. `store` and `translator` are required; without a `body`, the agent
@@ -202,7 +214,7 @@ impl EngineBuilder {
         self
     }
 
-    /// A fixed agent, found by its key; used before the resolver (7A.1). Two with one key:
+    /// A fixed agent, found by its key; used before the resolver. Two with one key:
     /// `start` refuses with `INVALID_ARGUMENT`.
     pub fn agent(mut self, agent: Agent) -> Self {
         self.agents.push(agent);
@@ -247,7 +259,7 @@ impl EngineBuilder {
         self
     }
 
-    /// The agent loop, when no body was given (brief 2.1; 7A.48).
+    /// The agent loop, when no body was given.
     fn agent_loop(
         providers: Vec<Arc<dyn ModelProvider>>,
         agents: Vec<Agent>,
@@ -272,7 +284,7 @@ impl EngineBuilder {
             ));
         }
         // The compaction, the run summary and the tool result limit of the engine-wide policy
-        // (an agent's own is checked by `Agent::build`; dogfooding S12, 7A.123).
+        // (an agent's own is checked by `Agent::build`).
         policy.validate()?;
         speed.validate()?;
         let mut fixed = HashMap::new();
@@ -353,7 +365,12 @@ impl EngineBuilder {
             )?,
         };
         settings.validate()?;
-        check_observers(observers.iter().map(|(name, _)| name.as_str()))?;
+        check_observers(
+            observers
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .chain(settings.retired_observers.iter().map(String::as_str)),
+        )?;
 
         let settings = Arc::new(settings);
         let clock = LocalClock::new(clock);
@@ -373,6 +390,7 @@ impl EngineBuilder {
             translator.clone(),
             health.clone(),
             freeze.clone(),
+            &settings,
         );
         let writer = RunWriter::new(jobs.clone(), lease.clone(), settings.flush_interval);
         let inner = Arc::new(Inner {
@@ -389,15 +407,17 @@ impl EngineBuilder {
                 freeze.clone(),
                 clock.clone(),
                 settings.observer_retry_for,
+                settings.retired_observers.clone(),
             ),
             jobs,
             sweeping: tokio::sync::Mutex::new(()),
+            stop_sweep: CancellationToken::new(),
             queue: RunQueue::new(settings.max_concurrent_runs),
             store,
             translator,
             settings,
             clock,
-            body,
+            body: Mutex::new(Some(body)),
             lease,
             health,
             freeze,
@@ -408,17 +428,64 @@ impl EngineBuilder {
             done: std::sync::atomic::AtomicBool::new(false),
         });
 
-        let mut background = vec![tokio::spawn(writer.run(writer_rx, !manual)).abort_handle()];
-        if !manual {
-            background.push(tokio::spawn(lease_loop(inner.clone())).abort_handle());
-            background.push(tokio::spawn(sweep_loop(inner.clone())).abort_handle());
-        }
-        *inner
-            .background
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = background;
+        start_workers(&inner, writer, writer_rx, manual);
         Ok(Engine { inner })
     }
+}
+
+fn start_workers(
+    inner: &Arc<Inner>,
+    writer: RunWriter,
+    writer_rx: mpsc::UnboundedReceiver<Command>,
+    manual: bool,
+) {
+    // Hold the list lock while registering: an immediate failure must stop every sibling.
+    let mut background = inner
+        .background
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    background.push(supervise(inner, "writer", writer.run(writer_rx, !manual)));
+    background.push(supervise(
+        inner,
+        "store writes",
+        inner.jobs.unresponsive.clone().cancelled_owned(),
+    ));
+    if !manual {
+        background.push(supervise(inner, "lease", lease_loop(inner.clone())));
+        background.push(supervise(inner, "sweep", sweep_loop(inner.clone())));
+    }
+}
+
+/// Losing an essential task invalidates this worker. Let the leases lapse so another worker
+/// resumes from durable writes, even when a store call's commit was unconfirmed.
+fn supervise(
+    inner: &Arc<Inner>,
+    name: &'static str,
+    task: impl Future<Output = ()> + Send + 'static,
+) -> AbortHandle {
+    let worker = Arc::downgrade(inner);
+    tokio::spawn(async move {
+        let panicked = AssertUnwindSafe(task).catch_unwind().await.is_err();
+        if let Some(inner) = worker.upgrade()
+            && !inner.queue.is_closed()
+        {
+            tracing::error!(
+                task = name,
+                panicked,
+                "an essential task exited; stopping this worker"
+            );
+            inner.queue.close();
+            inner.stop_sweep.cancel();
+            inner.jobs.abort();
+            inner.lease.deadline_all();
+            inner.queue.abort_bodies();
+            inner.queue.abort_supervisors();
+            inner.observers.abort_all();
+            inner.abort_background();
+            inner.mark_done();
+        }
+    })
+    .abort_handle()
 }
 
 /// Every observer has a valid name, and no two have the same.
@@ -458,15 +525,27 @@ async fn sweep_loop(inner: Arc<Inner>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        // Shutdown holds this while it stops the sweep at a safe point (review E3).
-        let _sweeping = inner.sweeping.lock().await;
         if inner.queue.is_closed() {
             return;
         }
-        queue::sweep(&inner).await;
         // The deliveries run on their own; the next sweep does not wait for them.
-        drop(inner.observers.round().await);
+        drop(Box::pin(sweep(&inner)).await);
     }
+}
+
+pub(crate) async fn sweep(inner: &Arc<Inner>) -> Vec<JoinHandle<()>> {
+    let _sweeping = inner.sweeping.lock().await;
+    if inner.queue.is_closed() {
+        return Vec::new();
+    }
+    inner
+        .stop_sweep
+        .run_until_cancelled(async {
+            Box::pin(queue::sweep(inner)).await;
+            inner.observers.round().await
+        })
+        .await
+        .unwrap_or_default()
 }
 
 impl Engine {
@@ -505,6 +584,35 @@ impl Engine {
         &self.inner.store
     }
 
+    /// Whether this process accepts new run ownership.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        !self.inner.queue.is_closed()
+    }
+
+    /// Reads this worker's counters and its store's undelivered observer count.
+    pub async fn worker_status(&self) -> Result<crate::WorkerStatus> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let inner = &self.inner;
+        let undelivered = tokio::time::timeout(
+            inner.settings.store_write_timeout,
+            inner.store.undelivered_observers(),
+        )
+        .await
+        .map_err(|_| Error::store("reading the observer backlog timed out"))??;
+        Ok(crate::WorkerStatus {
+            ready: self.is_ready(),
+            held_runs: inner.lease.runs().len(),
+            last_queue_wait_ms: inner.queue.last_queue_wait_ms.load(Relaxed),
+            takeovers: inner.queue.takeovers.load(Relaxed),
+            oldest_write_ms: inner.jobs.activity.oldest_ms(),
+            write_retries: inner.jobs.activity.retries.load(Relaxed),
+            write_timeouts: inner.jobs.activity.timeouts.load(Relaxed),
+            tail_read_retries: 0,
+            undelivered_observers: undelivered,
+        })
+    }
+
     /// The engine's settings.
     #[must_use]
     pub fn settings(&self) -> &EngineSettings {
@@ -522,15 +630,87 @@ impl Engine {
     /// request, all or nothing. Every message is stored with `by` as its author.
     ///
     /// The application's `may_answer` is awaited here, in the caller's call and outside any
-    /// run: a slow one makes this call slow and holds no run (phase 3's 7A.88).
+    /// run: a slow one makes this call slow and holds no run.
     pub async fn receive(
         &self,
-        thread_id: &ThreadId,
+        scope: &ExecutionScope,
         incoming: Incoming,
         by: &Author,
     ) -> Result<Received> {
         self.inner.open()?;
-        thread_id.validate()?;
+        let tools = incoming.client_tools.clone();
+        let input = Self::incoming_input(scope, incoming, by)?;
+        let outcome = self.inner.questions.record(input).await?;
+
+        let continued = queue::start_continued(&self.inner, outcome.continued).await;
+        Ok(Received {
+            messages: outcome.messages.into_iter().map(|m| m.message).collect(),
+            answers: outcome
+                .answer_messages
+                .into_iter()
+                .map(|m| m.message)
+                .collect(),
+            client_tools: tools,
+            continued,
+            skipped_answers: outcome.skipped,
+        })
+    }
+
+    /// Commit an AG-UI request together with the reservation for its ordinary messages.
+    pub async fn respond(
+        &self,
+        scope: &ExecutionScope,
+        agent: AgentKey,
+        incoming: Incoming,
+        by: &Author,
+    ) -> Result<()> {
+        self.record_agent_response(scope, agent, incoming, by, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Record a protocol POST and return the actual runs whose output answers it.
+    pub async fn record_agent_response(
+        &self,
+        scope: &ExecutionScope,
+        agent: AgentKey,
+        incoming: Incoming,
+        by: &Author,
+        request_id: Option<(stonetread_core::RunId, stonetread_core::ResponseSubmission)>,
+    ) -> Result<Vec<stonetread_core::RunId>> {
+        self.inner.open()?;
+        agent.validate()?;
+        let input = Self::incoming_input(scope, incoming, by)?;
+        let (mut input, _) = self.inner.questions.prepare(input).await?;
+        let candidate = if let Some((id, submission)) = request_id {
+            input.submission = Some(submission);
+            id
+        } else {
+            stonetread_core::RunId::generate()
+        };
+        candidate.validate()?;
+        let plan = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);
+        let recorded = self
+            .inner
+            .store
+            .record_response(input, agent, candidate, &plan)
+            .await?;
+        let mut runs = recorded.input.continued;
+        if let Some(response) = recorded.response_run
+            && !runs.iter().any(|run| run.run_id == response.run_id)
+        {
+            runs.push(response);
+        }
+        queue::start_continued(&self.inner, runs).await;
+        Ok(recorded.request_runs)
+    }
+
+    fn incoming_input(
+        scope: &ExecutionScope,
+        incoming: Incoming,
+        by: &Author,
+    ) -> Result<OutsideInput> {
+        scope.validate_conversation()?;
         by.validate()?;
         let Incoming {
             answers,
@@ -550,37 +730,21 @@ impl Engine {
         validate_messages(&messages)?;
         validate_answers(&answers)?;
         validate_results(&tool_results)?;
-        let outcome = self
-            .inner
-            .questions
-            .record(OutsideInput {
-                by: Some(by.clone()),
-                answers,
-                tool_results,
-                messages,
-                client_tools: Some(client_tools.clone()),
-                ..OutsideInput::new(thread_id, ClosedQuestions::Skip)
-            })
-            .await?;
-        let continued = queue::start_continued(&self.inner, outcome.continued).await;
-        Ok(Received {
-            messages: outcome.messages.into_iter().map(|m| m.message).collect(),
-            answers: outcome
-                .answer_messages
-                .into_iter()
-                .map(|m| m.message)
-                .collect(),
-            client_tools,
-            continued,
-            skipped_answers: outcome.skipped,
+        Ok(OutsideInput {
+            by: Some(by.clone()),
+            answers,
+            tool_results,
+            messages,
+            client_tools: Some(client_tools),
+            ..OutsideInput::new(scope, ClosedQuestions::Skip)
         })
     }
 
     /// api.md `append`: messages without a run. A message that answers a question that does
     /// not wait must have an author. Returns the thread's last message seq.
-    pub async fn append(&self, thread_id: &ThreadId, messages: Vec<Message>) -> Result<u64> {
+    pub async fn append(&self, scope: &ExecutionScope, messages: Vec<Message>) -> Result<u64> {
         self.inner.open()?;
-        thread_id.validate()?;
+        scope.validate_conversation()?;
         validate_messages(&messages)?;
         if let Some(message) = messages
             .iter()
@@ -596,7 +760,7 @@ impl Engine {
             .questions
             .record(OutsideInput {
                 messages,
-                ..OutsideInput::new(thread_id, ClosedQuestions::Skip)
+                ..OutsideInput::new(scope, ClosedQuestions::Skip)
             })
             .await?;
         queue::start_continued(&self.inner, outcome.continued).await;
@@ -607,15 +771,53 @@ impl Engine {
     /// answer.
     ///
     /// The application's `may_answer` is awaited here, in the caller's call and outside any
-    /// run: a slow one makes this call slow and holds no run (phase 3's 7A.88).
+    /// run: a slow one makes this call slow and holds no run.
     pub async fn answer(
         &self,
-        thread_id: &ThreadId,
+        scope: &ExecutionScope,
+        answers: Vec<Answer>,
+        by: &Author,
+    ) -> Result<RunHandle> {
+        scope.validate_conversation()?;
+        self.answer_in_scope(scope, answers, by).await
+    }
+
+    /// Answers pending questions belonging to this exact run. Approval continuations
+    /// stay in the original journal, with their own run IDs.
+    pub async fn answer_run(
+        &self,
+        run: &RunRef,
         answers: Vec<Answer>,
         by: &Author,
     ) -> Result<RunHandle> {
         self.inner.open()?;
-        thread_id.validate()?;
+        self.run_handle(run).await?;
+        validate_answers(&answers)?;
+        by.validate()?;
+        let ids: Vec<_> = answers.iter().map(|a| a.question_id.clone()).collect();
+        let questions = self
+            .inner
+            .store
+            .questions(&stonetread_core::QuestionQuery::new(&run.scope).ids(ids.clone()))
+            .await?;
+        let owned: std::collections::HashSet<_> = questions
+            .iter()
+            .filter(|q| q.run_id == run.run_id)
+            .map(|q| &q.question_id)
+            .collect();
+        if let Some(missing) = ids.iter().find(|id| !owned.contains(*id)) {
+            return Err(Error::question_not_pending(missing));
+        }
+        self.answer_in_scope(&run.scope, answers, by).await
+    }
+
+    async fn answer_in_scope(
+        &self,
+        scope: &ExecutionScope,
+        answers: Vec<Answer>,
+        by: &Author,
+    ) -> Result<RunHandle> {
+        self.inner.open()?;
         by.validate()?;
         validate_answers(&answers)?;
         let Some(first) = answers.first().map(|answer| answer.question_id.clone()) else {
@@ -624,7 +826,7 @@ impl Engine {
         let asked = self
             .inner
             .store
-            .questions(&stonetread_core::QuestionQuery::new(thread_id).ids(vec![first.clone()]))
+            .questions(&stonetread_core::QuestionQuery::new(scope).ids(vec![first.clone()]))
             .await?
             .into_iter()
             .next();
@@ -634,11 +836,11 @@ impl Engine {
             .record(OutsideInput {
                 by: Some(by.clone()),
                 answers,
-                ..OutsideInput::new(thread_id, ClosedQuestions::Fail)
+                ..OutsideInput::new(scope, ClosedQuestions::Fail)
             })
             .await?;
         let handles = queue::start_continued(&self.inner, outcome.continued).await;
-        // The run that carries the first answer on (brief 7A.31).
+        // The run that carries the first answer on.
         match pick_carrying(&self.inner, asked.as_ref(), &handles).await {
             Some(handle) => Ok(handle),
             None => Err(Error::question_not_pending(&first)),
@@ -648,29 +850,29 @@ impl Engine {
     /// api.md `submit_tool_results`. One handle per run that carries on.
     pub async fn submit_tool_results(
         &self,
-        thread_id: &ThreadId,
+        scope: &ExecutionScope,
         results: Vec<ClientToolResult>,
     ) -> Result<Vec<RunHandle>> {
         self.inner.open()?;
-        thread_id.validate()?;
+        scope.validate_conversation()?;
         validate_results(&results)?;
         let outcome = self
             .inner
             .questions
             .record(OutsideInput {
                 tool_results: results,
-                ..OutsideInput::new(thread_id, ClosedQuestions::Skip)
+                ..OutsideInput::new(scope, ClosedQuestions::Skip)
             })
             .await?;
         Ok(queue::start_continued(&self.inner, outcome.continued).await)
     }
 
     /// api.md `cancel(&run)`: one `Store::cancel`, with no read before it. The store follows a
-    /// merged run to the run it was merged into (brief 7A.40) and applies the stop to that run,
+    /// merged run to the run it was merged into and applies the stop to that run,
     /// to the run it continues and to every run that continues it (core X1).
     pub async fn cancel(&self, run: &RunRef) -> Result<()> {
         self.inner.open()?;
-        run.thread_id.validate()?;
+        run.scope.validate()?;
         run.run_id.validate()?;
         let outcome = self
             .inner
@@ -683,17 +885,17 @@ impl Engine {
 
     /// api.md `cancel_thread`: every run of the thread. A thread that does not exist yet is
     /// `Ok(())`: there is nothing to stop.
-    pub async fn cancel_thread(&self, thread_id: &ThreadId) -> Result<()> {
+    pub async fn cancel_thread(&self, scope: &ExecutionScope) -> Result<()> {
         self.inner.open()?;
-        thread_id.validate()?;
+        scope.validate_conversation()?;
         let outcome = match self
             .inner
             .questions
-            .cancel(CancelTarget::Thread(thread_id.clone()))
+            .cancel(CancelTarget::Thread(scope.clone()))
             .await
         {
             Ok(outcome) => outcome,
-            // A thread that does not exist yet has nothing to stop (review A7/Q4, 7A.89).
+            // A thread that does not exist yet has nothing to stop.
             Err(error) if error.code() == stonetread_core::ErrorCode::ThreadNotFound => {
                 return Ok(());
             }
@@ -717,30 +919,22 @@ impl Engine {
         }
     }
 
-    /// A handle on a run this process may never have seen (phase 3 2.2, 7A.92): one read of its
+    /// A handle on a run this process may never have seen: one read of its
     /// row. Its `status` is the status at that read; `wait()` and `current_status()` are the
     /// usual ones. An unknown thread or run, or a purged thread, is `RUN_NOT_FOUND`. A read: it
     /// works after shutdown too.
     pub async fn run_handle(&self, run: &RunRef) -> Result<RunHandle> {
-        run.thread_id.validate()?;
+        run.scope.validate()?;
         run.run_id.validate()?;
         match self.inner.store.run(run).await? {
             Some(record) => Ok(RunHandle::new(&self.inner, &record)),
-            None => Err(Error::run_not_found(&run.thread_id, &run.run_id)),
+            None => Err(Error::run_not_found(&run.scope, &run.run_id)),
         }
     }
 
     /// The remembered approvals that match (api.md `grants`).
     pub async fn grants(&self, query: &GrantQuery) -> Result<Vec<Grant>> {
-        if let Some(author) = &query.granted_by {
-            author.validate()?;
-        }
-        if let Some(agent) = &query.agent {
-            agent.validate()?;
-        }
-        if let Some(thread) = &query.thread {
-            thread.validate()?;
-        }
+        query.validate()?;
         self.inner.store.grants(query).await
     }
 
@@ -752,8 +946,7 @@ impl Engine {
         self.inner.store.put_grant(grant).await
     }
 
-    /// Revokes a remembered approval. Revoking one that is revoked or unknown is `Ok` (brief
-    /// 7A.41).
+    /// Revokes a remembered approval. Revoking one that is revoked or unknown is `Ok`.
     pub async fn revoke_grant(&self, grant_id: GrantId, by: &Author) -> Result<()> {
         self.inner.open()?;
         by.validate()?;
@@ -765,19 +958,19 @@ impl Engine {
     }
 
     /// api.md `archive_thread`: no run starts in it any more.
-    pub async fn archive_thread(&self, thread_id: &ThreadId) -> Result<()> {
+    pub async fn archive_thread(&self, scope: &ExecutionScope) -> Result<()> {
         self.inner.open()?;
-        thread_id.validate()?;
-        self.inner.store.archive_thread(thread_id).await
+        scope.validate_conversation()?;
+        self.inner.store.archive_thread(scope).await
     }
 
     /// api.md `delete_thread`: marks the thread and stops it, then purges its contents in
     /// chunks until nothing is left. Called again on a deleted thread, it purges what is left
     /// (storage.md "보관과 삭제"). The purge starts only once the mark succeeded: on a thread
     /// that is not deleted it would be refused.
-    pub async fn delete_thread(&self, thread_id: &ThreadId) -> Result<()> {
+    pub async fn delete_thread(&self, scope: &ExecutionScope) -> Result<()> {
         self.inner.open()?;
-        thread_id.validate()?;
+        scope.validate_conversation()?;
         // The runs held here in the thread lose their writes to the delete: they say so (D30).
         // Marked before the mark is stored, so no write fenced out by it is told otherwise.
         let held: Vec<RunSignals> = self
@@ -785,7 +978,7 @@ impl Engine {
             .lease
             .runs()
             .iter()
-            .filter(|run| &run.thread_id == thread_id)
+            .filter(|run| &run.scope == scope)
             .filter_map(|run| self.inner.lease.signals(run))
             .collect();
         let mark = |deleted| {
@@ -794,7 +987,7 @@ impl Engine {
             }
         };
         mark(true);
-        let outcome = match self.inner.questions.delete_thread(thread_id).await {
+        let outcome = match self.inner.questions.delete_thread(scope).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 mark(false);
@@ -802,7 +995,7 @@ impl Engine {
             }
         };
         self.stopped(&outcome);
-        while self.inner.store.purge_thread(thread_id, PURGE_ROWS).await? {}
+        while self.inner.store.purge_thread(scope, PURGE_ROWS).await? {}
         Ok(())
     }
 
@@ -827,18 +1020,22 @@ impl Engine {
         inner
             .shut_down
             .get_or_init(|| async {
-                // One deadline for everything (the phase 3 brief's 3.7 "shutdown"; review E3, E4).
+                // One deadline for everything.
                 let now = tokio::time::Instant::now();
                 let deadline = now
                     .checked_add(inner.settings.shutdown_timeout)
                     .unwrap_or(now + Duration::from_hours(24));
                 // 1. No start or takeover begins; the sweep stops between two actions.
                 inner.queue.close();
-                let sweeping = inner.sweeping.lock().await;
+                inner.observers.close();
                 // 2. Every held run, and any held from now on, is told to release.
                 inner.lease.release_signal_all();
+                let sweeping = tokio::time::timeout_at(deadline, inner.sweeping.lock()).await;
+                if sweeping.is_err() {
+                    inner.stop_sweep.cancel();
+                }
                 // 3. The bodies and the deliveries in flight, until the deadline.
-                if !inner.queue.wait_bodies(deadline).await {
+                if !inner.queue.wait_supervisors(deadline).await {
                     tracing::warn!("shutdown_timeout passed; the runs still working are stopped");
                 }
                 inner.observers.wait(deadline).await;
@@ -847,14 +1044,20 @@ impl Engine {
                 let _ = inner.writer.send(Command::HurryAll);
                 inner.lease.deadline_all();
                 inner.observers.abort_all();
-                let _ = inner.queue.wait_bodies(deadline + SHUTDOWN_TOOL_WAIT).await;
+                let interrupted_until = deadline + SHUTDOWN_TOOL_WAIT;
+                tokio::join!(
+                    inner.queue.wait_supervisors(interrupted_until),
+                    inner.observers.wait(interrupted_until)
+                );
                 inner.queue.abort_bodies();
                 // 5. Until the deadline plus the margin: the finishes and drains, the write
                 // jobs, one last cycle, the releases.
                 let last = deadline + SHUTDOWN_MARGIN;
-                inner.queue.wait_supervisors(last).await;
-                inner.jobs.wait(last).await;
-                let _ = tokio::time::timeout_at(last, inner.cycle()).await;
+                let drain_until = deadline + SHUTDOWN_MARGIN / 2;
+                inner.queue.wait_supervisors(drain_until).await;
+                inner.jobs.wait(drain_until).await;
+                let flush_until = last - SHUTDOWN_MARGIN / 4;
+                let _ = tokio::time::timeout_at(flush_until, inner.cycle()).await;
                 let _ = tokio::time::timeout_at(last, inner.lease.release_all()).await;
                 // 6. What still runs stops here, whatever the store does.
                 inner.queue.abort_supervisors();
@@ -867,7 +1070,7 @@ impl Engine {
             .await;
     }
 
-    /// The facade's `Drop` of its last `Runtime` (review F1, 7A.91): at once and without
+    /// The facade's `Drop` of its last `Runtime`: at once and without
     /// waiting, nothing starts and nothing is taken over; every body here is stopped with its
     /// tools; each run held here is let go (`HandOver`) by a task on the current tokio runtime,
     /// when there is one, which this call does not wait for; then every call answers `SHUT_DOWN`.
@@ -879,6 +1082,7 @@ impl Engine {
             return;
         }
         inner.queue.close();
+        inner.stop_sweep.cancel();
         inner.abort_background();
         let held = inner.lease.runs().len();
         inner.queue.abort_bodies();
@@ -920,7 +1124,7 @@ async fn pick_carrying(
     }
     // Nothing was queued: the asking run itself reads the answer (core C3).
     let asking = RunRef {
-        thread_id: question.thread_id.clone(),
+        scope: question.scope.clone(),
         run_id: question.run_id.clone(),
     };
     match inner.store.run(&asking).await {

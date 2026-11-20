@@ -128,17 +128,140 @@ macro_rules! generated_id {
             /// A new id that nobody has used: a UUID version 7, so ids made later sort later.
             #[must_use]
             pub fn generate() -> Self {
-                Self(uuid::Uuid::now_v7().to_string())
+                Self::from(uuid::Uuid::now_v7().to_string())
             }
         }
     };
 }
 
 id!(
-    /// A conversation. On the wire: the AG-UI `threadId`. In SQL: `thread_key`.
+    /// The public identifier of a named conversation.
     ThreadId,
     "thread"
 );
+
+/// The storage and execution scope of a run. Strings always designate named conversations.
+/// A standalone operation and its approval continuations share a private scope keyed by
+/// the root run ID. The two namespaces are disjoint even when their IDs have the same text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionScope {
+    /// A caller-supplied conversation ID.
+    Conversation(ThreadId),
+    /// A private journal identified by its first run.
+    Standalone(RunId),
+}
+
+impl ExecutionScope {
+    /// The private scope of an independent root run and its continuations.
+    #[must_use]
+    pub fn standalone(root: &RunId) -> Self {
+        Self::Standalone(root.clone())
+    }
+
+    /// The public conversation, if the run belongs to one.
+    #[must_use]
+    pub fn conversation_id(&self) -> Option<&ThreadId> {
+        match self {
+            Self::Conversation(id) => Some(id),
+            Self::Standalone(_) => None,
+        }
+    }
+
+    /// The root run ID of a private execution.
+    #[must_use]
+    pub fn standalone_root(&self) -> Option<&RunId> {
+        match self {
+            Self::Conversation(_) => None,
+            Self::Standalone(root_run_id) => Some(root_run_id),
+        }
+    }
+
+    /// Checks the identifier of either kind of scope.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Conversation(id) => id.validate(),
+            Self::Standalone(root_run_id) => root_run_id.validate(),
+        }
+    }
+
+    /// Checks an input to a conversation-only operation such as an AG-UI subscription.
+    pub fn validate_conversation(&self) -> Result<&ThreadId> {
+        let id = self.conversation_id().ok_or_else(|| {
+            Error::invalid_argument("this operation requires a conversation; the run is threadless")
+        })?;
+        id.validate()?;
+        Ok(id)
+    }
+
+    /// Stable, disjoint store index keys. A valid conversation cannot begin with a space.
+    /// Unchecked named inputs beginning with a space can never select a valid standalone row.
+    #[must_use]
+    pub fn storage_key(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Standalone(root_run_id) => format!(" {root_run_id}").into(),
+            Self::Conversation(id) if id.as_str().starts_with(' ') => format!(" {id}").into(),
+            Self::Conversation(id) => id.as_str().into(),
+        }
+    }
+
+    /// Restores the scope discriminator from a store index.
+    #[must_use]
+    pub fn from_storage_key(key: String) -> Self {
+        if let Some(id) = key.strip_prefix(' ') {
+            if id.starts_with(' ') {
+                Self::Conversation(ThreadId::from(id))
+            } else {
+                Self::Standalone(RunId::from(id))
+            }
+        } else {
+            Self::Conversation(ThreadId::from(key))
+        }
+    }
+}
+
+impl fmt::Display for ExecutionScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conversation(id) => f.write_str(id.as_str()),
+            Self::Standalone(root_run_id) => write!(f, "standalone run {root_run_id}"),
+        }
+    }
+}
+
+impl From<ThreadId> for ExecutionScope {
+    fn from(id: ThreadId) -> Self {
+        Self::Conversation(id)
+    }
+}
+
+impl From<&ThreadId> for ExecutionScope {
+    fn from(id: &ThreadId) -> Self {
+        Self::Conversation(id.clone())
+    }
+}
+
+impl From<String> for ExecutionScope {
+    fn from(id: String) -> Self {
+        Self::Conversation(ThreadId::from(id))
+    }
+}
+impl From<&str> for ExecutionScope {
+    fn from(id: &str) -> Self {
+        Self::Conversation(ThreadId::from(id))
+    }
+}
+impl From<&String> for ExecutionScope {
+    fn from(id: &String) -> Self {
+        Self::Conversation(ThreadId::from(id))
+    }
+}
+impl From<&ExecutionScope> for ExecutionScope {
+    fn from(id: &ExecutionScope) -> Self {
+        id.clone()
+    }
+}
+
 id!(
     /// One agent working on one request, unique within its thread. On the wire: the AG-UI
     /// `runId`. In SQL: `run_key`.
@@ -171,6 +294,20 @@ id!(
 generated_id!(ThreadId);
 generated_id!(RunId);
 generated_id!(MessageId);
+
+impl MessageId {
+    /// An ID for a public, engine-produced message. It may be sent before its row is committed.
+    #[must_use]
+    pub fn for_server() -> Self {
+        Self::from(format!("st-msg-{}", uuid::Uuid::now_v7()))
+    }
+
+    /// Public IDs used by the engine for newly streamed messages and question cards.
+    #[must_use]
+    pub fn is_server_reserved(&self) -> bool {
+        self.as_str().starts_with("st-msg-") || self.as_str().starts_with("card-")
+    }
+}
 generated_id!(ToolCallId);
 generated_id!(QuestionId);
 
@@ -372,6 +509,39 @@ mod tests {
         let second = RunId::generate();
         first.validate().unwrap();
         assert!(first < second);
+    }
+
+    #[test]
+    fn conversations_and_standalone_roots_have_disjoint_keys_and_serde_shapes() {
+        let id = "x".repeat(MAX_ID_LEN);
+        let named = ExecutionScope::from(ThreadId::parse(id.clone()).unwrap());
+        let private = ExecutionScope::standalone(&RunId::from(&id));
+        assert_ne!(named, private);
+        assert_ne!(named.storage_key(), private.storage_key());
+        for scope in [&private, &named] {
+            assert_eq!(
+                ExecutionScope::from_storage_key(scope.storage_key().into_owned()),
+                *scope
+            );
+            let json = serde_json::to_value(scope).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ExecutionScope>(json).unwrap(),
+                *scope
+            );
+        }
+        assert!(private.conversation_id().is_none());
+        assert!(private.validate_conversation().is_err());
+        let invalid = ExecutionScope::from(private.storage_key().into_owned());
+        assert!(invalid.validate().is_err());
+        assert_ne!(private.storage_key(), invalid.storage_key());
+        assert_eq!(
+            serde_json::to_value(named).unwrap(),
+            serde_json::json!({"conversation": id})
+        );
+        assert_eq!(
+            serde_json::to_value(private).unwrap(),
+            serde_json::json!({"standalone": id})
+        );
     }
 
     #[test]

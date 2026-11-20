@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use stonetread_core::{
-    AgentKey, Author, Error, ErrorCode, EventDraft, EventTranslator, RunEvent, RunId, RunRecord,
-    RunScope, RunStatus, ThreadId, ThreadMoment, WireOutcome,
+    AgentKey, Author, Error, ErrorCode, EventDraft, EventTranslator, ExecutionScope, RunEvent,
+    RunId, RunRecord, RunScope, RunStatus, ThreadMoment, WireOutcome,
 };
 
 /// A plan the store calls inside its transaction.
@@ -23,7 +23,7 @@ pub(crate) fn run_author(record: &RunRecord) -> Author {
 }
 
 /// The run's requester with the display name the run was requested with: the run row keeps the
-/// id, and the name travels in its stored request (phase 3's 7A.87, phase 4's 7A.114).
+/// id, and the name travels in its stored request.
 pub(crate) fn requester(record: &RunRecord) -> Option<Author> {
     record.requested_by.as_ref().map(|by| {
         let author = Author::new(by.id());
@@ -48,7 +48,7 @@ pub(crate) fn key_author(agent: &AgentKey) -> Author {
 pub(crate) fn run_started(translator: &dyn EventTranslator, record: &RunRecord) -> Vec<EventDraft> {
     let author = run_author(record);
     let scope = RunScope {
-        thread_id: &record.thread_id,
+        scope: &record.scope,
         run_id: &record.run_id,
         author: &author,
     };
@@ -62,12 +62,12 @@ pub(crate) fn run_started(translator: &dyn EventTranslator, record: &RunRecord) 
 
 /// The plan of `finish_run`: `RUN_FINISHED` carrying the thread's open interrupts whatever
 /// ended, `Success` or `Cancelled` only when none is open, and `RUN_ERROR` for a failure
-/// (output.md "표준 클라이언트가 스트림에 요구하는 것"; brief 7A.19). By the status the store
+/// (output.md "표준 클라이언트가 스트림에 요구하는 것"). By the status the store
 /// writes (`moment.finished_status`), which differs from `status` only when the store wrote a
 /// stopped `Interrupted` finish as `Cancelled` (core F1, 7B.G10).
 pub(crate) fn terminal(
     translator: Arc<dyn EventTranslator>,
-    thread_id: ThreadId,
+    scope: ExecutionScope,
     run_id: RunId,
     author: Author,
     status: RunStatus,
@@ -95,7 +95,7 @@ pub(crate) fn terminal(
             },
         };
         let scope = RunScope {
-            thread_id: &thread_id,
+            scope: &scope,
             run_id: &run_id,
             author: &author,
         };
@@ -150,7 +150,7 @@ mod tests {
     fn a_plan_called_twice_gives_the_same_drafts() {
         let echo = Arc::new(Echo::default());
         let moment = ThreadMoment {
-            thread_id: "t".into(),
+            scope: "t".into(),
             running_run: None,
             open_interrupts: Vec::new(),
             news: Vec::new(),
@@ -189,7 +189,7 @@ mod tests {
             None,
         );
         let mut moment = ThreadMoment {
-            thread_id: "t".into(),
+            scope: "t".into(),
             running_run: None,
             open_interrupts: Vec::new(),
             news: Vec::new(),

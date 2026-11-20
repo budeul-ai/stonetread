@@ -1,6 +1,5 @@
-//! The lost-reply read-backs of phase 3 (its 2.5 rule 4) with their phase 4 callers: each
-//! fenced write the agent loop makes commits and loses its reply once; the run goes on as if
-//! the reply had come, and nothing is written twice.
+//! The agent loop reads back writes after losing their replies. Each write commits once,
+//! and the run continues using the persisted result.
 
 #![allow(
     clippy::many_single_char_names,
@@ -12,8 +11,8 @@ mod support;
 
 use serde_json::json;
 use stonetread_core::{
-    Compaction, ContextPolicy, Message, ModelCallPurpose, ModelSpec, Outcome, Role, SummaryPolicy,
-    ThreadId, ToolCallStatus, tools::ask_user,
+    Compaction, ContextPolicy, ExecutionScope, Message, ModelCallPurpose, ModelSpec, Outcome, Role,
+    SummaryPolicy, ToolCallStatus, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::tools::counting;
@@ -23,7 +22,7 @@ async fn lost_once(
     method: &'static str,
     model: &ScriptedProvider,
     agent: stonetread_core::Agent,
-) -> (Harness, ThreadId, stonetread_core::RunResult) {
+) -> (Harness, ExecutionScope, stonetread_core::RunResult) {
     let h = Harness::agents(1, Parts::new(model).agent(agent)).await;
     let t = thread("t");
     h.a().store.fault_next(method, Fault::AfterCommit);
@@ -37,6 +36,36 @@ async fn lost_once(
         .await
         .unwrap();
     (h, t, result)
+}
+
+#[tokio::test]
+async fn a_lost_step_reply_needs_no_extra_message_read_to_continue() {
+    let model = ScriptedProvider::new().then_text("one").then_text("two");
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let mut reads = Vec::new();
+    for (name, lose_reply) in [("first", false), ("second", true)] {
+        if lose_reply {
+            h.a().store.fault_next("write_step", Fault::AfterCommit);
+        }
+        let before = h.a().store.count("messages");
+        let result = h
+            .a()
+            .engine
+            .run(ask(&thread(name), "a").message(said("minsu", "hello")))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Succeeded);
+        reads.push(h.a().store.count("messages") - before);
+    }
+    assert_eq!(
+        h.a().store.count("write_step"),
+        3,
+        "the lost reply was retried"
+    );
+    assert_eq!(reads[0], reads[1], "the retry re-read the run's messages");
 }
 
 #[tokio::test]
@@ -115,7 +144,7 @@ fn compacting() -> ContextPolicy {
 async fn long_thread(
     method: &'static str,
     model: &ScriptedProvider,
-) -> (Harness, ThreadId, stonetread_core::RunResult) {
+) -> (Harness, ExecutionScope, stonetread_core::RunResult) {
     let h = Harness::agents(
         1,
         Parts::new(model).agent(agent("a").context_policy(compacting()).build().unwrap()),

@@ -12,21 +12,24 @@ mod support;
 
 use rmcp::model::CacheScope;
 use serde_json::{Value, json};
-use stonetread_core::{Gate, RunRef, ThreadId, ToolCallStatus};
+use stonetread_core::{ExecutionScope, GateDecision, RunRef, ToolCallStatus};
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider, ScriptedRequest};
 use support::engine::{Pods, agent_with, offered, result_in};
 use support::raw::{Raw, RawRequest, raw_server};
-use support::{Era, server, toolset};
+use support::{server, toolset};
 
-fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> Gate {
-    Gate::Open
+fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> GateDecision {
+    GateDecision::Open
 }
 
 /// A server whose `tools/list` is `tools`, and one run that only reads what it is offered.
 async fn offered_by(tools: Value) -> (ScriptedRequest, Pods, RunRef) {
     let server = raw_server(move |r: &RawRequest| match r.rpc_method.as_str() {
         "server/discover" => Raw::discover(&r.id),
-        "tools/list" => Raw::result(&r.id, &json!({ "tools": tools })),
+        "tools/list" => Raw::result(
+            &r.id,
+            &json!({ "tools": tools, "ttlMs": 0, "cacheScope": "private" }),
+        ),
         _ => Raw::accepted(),
     })
     .await;
@@ -36,7 +39,7 @@ async fn offered_by(tools: Value) -> (ScriptedRequest, Pods, RunRef) {
         agent_with(toolset(&url).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let run = pods.run(&t, "minsu").await;
     run.wait().await.unwrap();
     pods.assert_script_used();
@@ -59,7 +62,7 @@ async fn a_server_with_more_than_64_tools_offers_the_first_64() {
 }
 
 /// The toolset passes the server's list on; the engine keeps the first of two tools with one
-/// name (phase 4, 7A.104).
+/// name.
 #[tokio::test]
 async fn a_tool_the_server_lists_twice_is_offered_once_as_first_listed() {
     let (request, _pods, _run) = offered_by(json!([
@@ -100,28 +103,26 @@ async fn a_tool_whose_full_name_is_over_64_characters_is_left_out() {
 
 #[tokio::test]
 async fn every_page_of_the_list_is_offered() {
-    for era in [Era::Modern, Era::Legacy] {
-        let server = server(era).await;
-        *server.state.page_size.lock().unwrap() = Some(2);
-        let url = server.url.clone();
-        let model = ScriptedProvider::new().then_text("nothing to do");
-        let pods = Pods::start(1, &model, move || {
-            agent_with(toolset(&url).build().unwrap())
-        })
-        .await;
-        pods.run_to_end(&ThreadId::from("t"), "minsu").await;
+    let server = server().await;
+    *server.state.page_size.lock().unwrap() = Some(2);
+    let url = server.url.clone();
+    let model = ScriptedProvider::new().then_text("nothing to do");
+    let pods = Pods::start(1, &model, move || {
+        agent_with(toolset(&url).build().unwrap())
+    })
+    .await;
+    pods.run_to_end(&ExecutionScope::from("t"), "minsu").await;
 
-        let names = offered(&pods.request(0), "ext");
-        assert_eq!(names.len(), support::TOOLS.len(), "{era:?}");
-        assert_eq!(server.state.list_calls(), 3, "{era:?}");
-        pods.assert_script_used();
-    }
+    let names = offered(&pods.request(0), "ext");
+    assert_eq!(names.len(), support::TOOLS.len());
+    assert_eq!(server.state.list_calls(), 3);
+    pods.assert_script_used();
 }
 
 /// `ttlMs: 0`: the next run reads the list again and is offered what the server has now.
 #[tokio::test]
 async fn a_list_the_server_changed_is_offered_at_the_next_run() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = ScriptedProvider::new()
         .then_text("first run")
@@ -130,7 +131,7 @@ async fn a_list_the_server_changed_is_offered_at_the_next_run() {
         agent_with(toolset(&url).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
     {
         let mut tools = server.state.tools.lock().unwrap();
@@ -151,7 +152,7 @@ async fn a_list_the_server_changed_is_offered_at_the_next_run() {
 /// `TOOLSET_TOOL_CHANGED`.
 #[tokio::test]
 async fn within_its_ttl_the_old_list_is_offered_and_a_removed_tool_is_tool_changed() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     *server.state.list_ttl_ms.lock().unwrap() = Some(60_000);
     *server.state.list_cache_scope.lock().unwrap() = Some(CacheScope::Public);
     let url = server.url.clone();
@@ -163,7 +164,7 @@ async fn within_its_ttl_the_old_list_is_offered_and_a_removed_tool_is_tool_chang
         agent_with(toolset(&url).gate(open).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
     server
         .state
@@ -183,12 +184,12 @@ async fn within_its_ttl_the_old_list_is_offered_and_a_removed_tool_is_tool_chang
     pods.assert_script_used();
 }
 
-/// The toolset cuts a result to 64 KiB (ruling 6) before it reaches the engine, whose own cut is
-/// at 1 MiB (phase 4, 7A.82): above both, the model reads the toolset's cut, not the engine's.
+/// The toolset cuts a result to 64 KiB before it reaches the engine, whose own cut is
+/// at 1 MiB: above both, the model reads the toolset's cut, not the engine's.
 #[tokio::test]
 async fn a_long_result_is_cut_by_the_toolset_to_64_kib_before_the_engines_1_mib() {
     for size in [100_000usize, 2 * 1024 * 1024] {
-        let server = server(Era::Modern).await;
+        let server = server().await;
         let url = server.url.clone();
         let model = ScriptedProvider::new()
             .then(Reply::call("ext__big", json!({"ms": size})))
@@ -197,7 +198,7 @@ async fn a_long_result_is_cut_by_the_toolset_to_64_kib_before_the_engines_1_mib(
             agent_with(toolset(&url).gate(open).build().unwrap())
         })
         .await;
-        let t = ThreadId::from("t");
+        let t = ExecutionScope::from("t");
         pods.run_to_end(&t, "minsu").await;
 
         let call = pods.call_of(&t, "ext__big").await;
@@ -218,11 +219,11 @@ async fn a_long_result_is_cut_by_the_toolset_to_64_kib_before_the_engines_1_mib(
     }
 }
 
-/// Ruling 4: the tool ran, its result could not be read; the model reads that, and the call is
+/// The tool ran, its result could not be read; the model reads that, and the call is
 /// `failed` (the toolset says `is_error`).
 #[tokio::test]
 async fn a_result_over_16_mib_is_read_as_a_failed_call_that_ran() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = ScriptedProvider::new()
         .then(Reply::call("ext__big", json!({"ms": 17 * 1024 * 1024})))
@@ -231,7 +232,7 @@ async fn a_result_over_16_mib_is_read_as_a_failed_call_that_ran() {
         agent_with(toolset(&url).gate(open).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
 
     let call = pods.call_of(&t, "ext__big").await;

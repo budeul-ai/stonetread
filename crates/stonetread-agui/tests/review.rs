@@ -1,4 +1,4 @@
-//! Group R (brief 3.13): from the review of part 1. Part 1's rows, on logs written by hand.
+//! Group R: from the review of part 1. Part 1's rows, on logs written by hand.
 //! (rv01..rv03 wait for the store's `conversation` read; rv24..rv27 are part 2.)
 #![allow(
     clippy::unwrap_used,
@@ -332,7 +332,7 @@ async fn rv03_a_snapshot_reads_state_and_messages_at_one_moment(backend: Backend
 #[tokio::test]
 async fn rv04_a_slow_read_of_one_thread_stalls_no_other() {
     // No duration in the asserts: thread a's read is held, and every other thread must be
-    // delivered while it is (brief section 3, "No timing-dependent asserts").
+    // delivered while it is.
     let log = Log::new();
     let probe = Probe::new(Arc::clone(&log.store));
     let probed: Arc<dyn Store> = probe.clone();
@@ -621,7 +621,7 @@ async fn rv09_the_check_is_seeded_when_it_starts(backend: Backend) {
     );
 }
 
-/// Review J2's log: an earlier run left the state {n: 0} and the activity plan-0; r1 wrote step
+/// Fixture: an earlier run left the state {n: 0} and the activity plan-0; r1 wrote step
 /// 1; a person spoke mid-run; step 2's reasoning and answer ended on the wire, its call is half
 /// way through, the step is not written.
 async fn closed_but_not_stored(log: &Log) -> support::Running {
@@ -1295,7 +1295,7 @@ async fn rv19_a_deleted_thread_ends_its_subscriptions(backend: Backend) {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(update.thread_id, other.thread);
+    assert_eq!(Some(&update.thread_id), other.thread.conversation_id());
 }
 
 #[tokio::test]
@@ -1417,7 +1417,7 @@ async fn rv22_a_catch_up_checks_that_it_has_every_event(backend: Backend) {
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::StoreFailed);
 
-    // An event that does not decode: a refusal, counted, the catch-up still sent.
+    // A corrupt catch-up must not advance the subscriber past data it did not receive.
     let log = backend.log().await;
     log.person("u1", "go", "user:1").await;
     let mut run = log.start("r1", "assistant").await;
@@ -1442,24 +1442,16 @@ async fn rv22_a_catch_up_checks_that_it_has_every_event(backend: Backend) {
         }],
     )
     .await;
-    let captured = support::capture_errors();
-    let (tailer, subscriptions) = support::subscriptions(&log.store);
-    let mut joiner = subscriptions
+    let (_tailer, subscriptions) = support::subscriptions(&log.store);
+    let error = subscriptions
         .subscribe(&log.thread, Subscribe::join())
         .await
-        .unwrap();
-    let frames = until(&mut joiner, log.head().await).await;
-    assert_eq!(
-        types(&frames)[0],
-        "RUN_STARTED",
-        "the catch-up is still sent"
-    );
-    assert_eq!(tailer.check_failures(), 1);
-    let named = format!("event {bad} does not decode");
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::StoreFailed);
     assert!(
-        captured.errors().iter().any(|line| line.contains(&named)),
-        "{:?}",
-        captured.errors()
+        error
+            .message()
+            .contains(&format!("event {bad} does not decode"))
     );
 }
 

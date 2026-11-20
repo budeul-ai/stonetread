@@ -3,49 +3,56 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use stonetread_core::{
-    CancelOutcome, CancelTarget, Error, EventPlan, ExpiredQuestion, QuestionId, QuestionKind,
-    QuestionStatus, Result, RunId, RunStatus, ThreadId, ThreadNews, ToolCallStatus,
+    CancelOutcome, CancelTarget, Error, EventPlan, ExecutionScope, ExpiredQuestion, QuestionId,
+    QuestionKind, QuestionStatus, Result, RunId, RunStatus, ThreadNews, ToolCallStatus,
 };
+use time::UtcDateTime;
 
 use super::rules::{cancel_run, pick_carrier, restart_client_tool_clock};
 use super::state::{Tx, World};
 
-fn known(world: &World, thread_id: &ThreadId) -> Result<()> {
-    if world.threads.contains_key(thread_id) {
+fn known(world: &World, scope: &ExecutionScope) -> Result<()> {
+    if world.scopes.contains_key(scope) {
         Ok(())
     } else {
-        Err(Error::thread_not_found(thread_id))
+        Err(Error::thread_not_found(scope))
     }
 }
 
 pub(super) fn cancel(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     target: &CancelTarget,
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
 ) -> Result<CancelOutcome> {
-    let thread_id = match target {
-        CancelTarget::Run(run) => run.thread_id.clone(),
-        CancelTarget::Thread(thread_id) => thread_id.clone(),
+    let scope = match target {
+        CancelTarget::Run(run) => run.scope.clone(),
+        CancelTarget::Thread(scope) => scope.clone(),
     };
-    known(world, &thread_id)?;
-    world.transact(&thread_id, now, |tx| {
+    if !world.scopes.contains_key(&scope) {
+        return Err(match target {
+            CancelTarget::Run(run) if scope.standalone_root().is_some() => {
+                Error::run_not_found(&scope, &run.run_id)
+            }
+            _ => Error::thread_not_found(&scope),
+        });
+    }
+    world.transact(&scope, now, |tx| {
         let interrupts_before = tx.rows.interrupt_count();
         let mut outcome = empty_outcome();
         let mut news = Vec::new();
         match target {
-            CancelTarget::Run(run) => {
+            CancelTarget::Run(run) if !run.is_standalone_root() => {
                 if tx.rows.run(&run.run_id).is_none() {
-                    return Err(Error::run_not_found(&run.thread_id, &run.run_id));
+                    return Err(Error::run_not_found(&run.scope, &run.run_id));
                 }
                 for run_id in stopped_with(tx, &run.run_id) {
                     cancel_run(tx, &run_id, &mut outcome, &mut news);
                 }
             }
-            CancelTarget::Thread(_) => {
+            CancelTarget::Run(_) | CancelTarget::Thread(_) => {
                 let runs: Vec<_> = tx
                     .rows
                     .runs
@@ -93,14 +100,14 @@ fn stopped_with(tx: &Tx<'_>, run_id: &RunId) -> Vec<RunId> {
 
 pub(super) fn expire_question(
     world: &mut World,
-    now: DateTime<Utc>,
-    thread_id: &ThreadId,
+    now: UtcDateTime,
+    scope: &ExecutionScope,
     question_id: &QuestionId,
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
 ) -> Result<Option<ExpiredQuestion>> {
-    known(world, thread_id)?;
-    world.transact(thread_id, now, |tx| {
+    known(world, scope)?;
+    world.transact(scope, now, |tx| {
         let interrupts_before = tx.rows.interrupt_count();
         // X2: only a pending question whose time has passed.
         let Some(question) = tx.rows.question_mut(question_id).filter(|question| {
@@ -150,33 +157,38 @@ pub(super) fn expire_question(
 
 pub(super) fn archive_thread(
     world: &mut World,
-    now: DateTime<Utc>,
-    thread_id: &ThreadId,
+    now: UtcDateTime,
+    scope: &ExecutionScope,
 ) -> Result<()> {
-    let Some(thread) = world.threads.get_mut(thread_id) else {
-        return Err(Error::thread_not_found(thread_id));
+    let Some(conversation) = world
+        .scopes
+        .get_mut(scope)
+        .and_then(|scope| scope.rows.conversation.as_mut())
+    else {
+        return Err(Error::thread_not_found(scope));
     };
-    if thread.rows.thread.archived_at.is_none() {
-        thread.rows.thread.archived_at = Some(now);
-    }
+    conversation.archived_at.get_or_insert(now);
     Ok(())
 }
 
 pub(super) fn delete_thread(
     world: &mut World,
-    now: DateTime<Utc>,
-    thread_id: &ThreadId,
+    now: UtcDateTime,
+    scope: &ExecutionScope,
     plan: EventPlan<'_>,
 ) -> Result<CancelOutcome> {
-    known(world, thread_id)?;
-    world.transact(thread_id, now, |tx| {
+    known(world, scope)?;
+    world.transact(scope, now, |tx| {
         let mut outcome = empty_outcome();
+        let Some(conversation) = tx.rows.conversation.as_mut() else {
+            return Err(Error::thread_not_found(scope));
+        };
         // D1: deleting a deleted thread changes nothing, so the caller can go on purging.
-        if tx.rows.thread.deleted_at.is_some() {
+        if conversation.deleted_at.is_some() {
             return Ok(outcome);
         }
-        tx.rows.thread.deleted_at = Some(now);
-        tx.rows.thread.state = None;
+        conversation.deleted_at = Some(now);
+        tx.rows.state = None;
         let mut news = Vec::new();
         let runs: Vec<_> = tx
             .rows
@@ -195,15 +207,63 @@ pub(super) fn delete_thread(
 /// Removes up to `max_rows` rows of a deleted thread's contents; true while some are left
 /// (D1, G6). The thread row stays, with its counters, so its key and its sequence numbers are
 /// never used again. An unknown thread has nothing left; a live one is refused.
-pub(super) fn purge_thread(world: &mut World, thread_id: &ThreadId, max_rows: u32) -> Result<bool> {
-    let Some(thread) = world.threads.get_mut(thread_id) else {
+pub(super) fn purge_thread(
+    world: &mut World,
+    scope: &ExecutionScope,
+    max_rows: u32,
+) -> Result<bool> {
+    let Some(thread) = world.scopes.get_mut(scope) else {
         return Ok(false);
     };
-    if thread.rows.thread.deleted_at.is_none() {
+    let Some(conversation) = &thread.rows.conversation else {
+        return Ok(false);
+    };
+    if conversation.deleted_at.is_none() {
         return Err(Error::invalid_argument(format!(
-            "thread `{thread_id}` is not deleted: its contents are not purged"
+            "thread `{scope}` is not deleted: its contents are not purged"
         )));
     }
+    Ok(purge_contents(world, scope, max_rows))
+}
+
+pub(super) fn purge_standalone(
+    world: &mut World,
+    root: &RunId,
+    cutoff: UtcDateTime,
+    max_rows: u32,
+) -> bool {
+    let scope = ExecutionScope::standalone(root);
+    let Some(data) = world.scopes.get_mut(&scope) else {
+        return false;
+    };
+    let rows = &mut data.rows;
+    if !rows.standalone_purged {
+        if rows
+            .runs
+            .iter()
+            .any(|row| row.run.finished_at.is_none_or(|at| at >= cutoff))
+            || rows
+                .questions
+                .iter()
+                .any(|row| row.question.status == QuestionStatus::Pending)
+            || rows
+                .tool_calls
+                .iter()
+                .any(|call| !call.status.is_final() && call.result_seq.is_none())
+            || rows.outbox.iter().any(|row| row.abandoned_at.is_none())
+        {
+            return false;
+        }
+        rows.standalone_purged = true;
+        rows.state = None;
+    }
+    purge_contents(world, &scope, max_rows)
+}
+
+fn purge_contents(world: &mut World, scope: &ExecutionScope, max_rows: u32) -> bool {
+    let Some(thread) = world.scopes.get_mut(scope) else {
+        return false;
+    };
     let mut budget = usize::try_from(max_rows).unwrap_or(usize::MAX);
     let mut take = |len: usize| {
         let n = len.min(budget);
@@ -212,6 +272,9 @@ pub(super) fn purge_thread(world: &mut World, thread_id: &ThreadId, max_rows: u3
     };
     let rows = &mut thread.rows;
     let log = &mut thread.log;
+    for _ in 0..take(rows.receipts.len()) {
+        std::sync::Arc::make_mut(&mut rows.receipts).pop_first();
+    }
     let n = take(log.events.len());
     log.events.drain(..n);
     let n = take(rows.tool_calls.len());
@@ -233,13 +296,13 @@ pub(super) fn purge_thread(world: &mut World, thread_id: &ThreadId, max_rows: u3
     log.message_keys.retain(|_, seq| !removed.contains(seq));
     let n = take(rows.runs.len());
     for row in rows.runs.drain(..n) {
-        if rows.thread.running_run.as_ref() == Some(&row.run.run_id) {
-            rows.thread.running_run = None;
+        if rows.running_run.as_ref() == Some(&row.run.run_id) {
+            rows.running_run = None;
         }
     }
     // G6: a grant for every thread stays and no longer names a question that is gone.
     for row in &mut world.grants {
-        if row.question_thread.as_ref() == Some(thread_id)
+        if row.question_thread.as_ref() == Some(scope)
             && row
                 .grant
                 .question_id
@@ -252,7 +315,7 @@ pub(super) fn purge_thread(world: &mut World, thread_id: &ThreadId, max_rows: u3
     }
     let mut kept = 0;
     world.grants.retain(|row| {
-        let of_thread = row.grant.thread.as_ref() == Some(thread_id);
+        let of_thread = row.grant.thread.as_ref() == Some(scope);
         if of_thread && budget > 0 {
             budget -= 1;
             false
@@ -261,11 +324,12 @@ pub(super) fn purge_thread(world: &mut World, thread_id: &ThreadId, max_rows: u3
             true
         }
     });
-    let Some(thread) = world.threads.get(thread_id) else {
-        return Ok(false);
+    let Some(thread) = world.scopes.get(scope) else {
+        return false;
     };
     let rows = &thread.rows;
-    let left = thread.log.events.len()
+    let left = rows.receipts.len()
+        + thread.log.events.len()
         + thread.log.messages.len()
         + rows.runs.len()
         + rows.tool_calls.len()
@@ -274,7 +338,7 @@ pub(super) fn purge_thread(world: &mut World, thread_id: &ThreadId, max_rows: u3
         + thread.log.model_calls.len()
         + rows.outbox.len()
         + kept;
-    Ok(left > 0)
+    left > 0
 }
 
 fn empty_outcome() -> CancelOutcome {
@@ -284,4 +348,82 @@ fn empty_outcome() -> CancelOutcome {
         closed_questions: Vec::new(),
         cancelled_calls: Vec::new(),
     }
+}
+
+pub(super) fn prune_history(
+    world: &mut World,
+    now: UtcDateTime,
+    grants: Option<UtcDateTime>,
+    models: Option<UtcDateTime>,
+    max_rows: u32,
+) -> u32 {
+    let mut remaining = max_rows;
+    if let Some(cutoff) = grants {
+        let referenced: HashSet<_> = world
+            .scopes
+            .values()
+            .flat_map(|scope| {
+                scope
+                    .rows
+                    .tool_calls
+                    .iter()
+                    .filter_map(|call| call.grant_id)
+            })
+            .collect();
+        world.grants.retain(|row| {
+            let old = [row.grant.revoked_at, row.grant.expires_at]
+                .into_iter()
+                .flatten()
+                .any(|at| at < cutoff && at <= now);
+            if remaining > 0
+                && old
+                && row.grant.question_id.is_none()
+                && !referenced.contains(&row.grant.id)
+            {
+                remaining -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if let Some(cutoff) = models {
+        for scope in world.scopes.values_mut() {
+            if remaining == 0 {
+                break;
+            }
+            let rows = &scope.rows;
+            if rows.runs.iter().any(|row| row.run.finished_at.is_none())
+                || rows
+                    .questions
+                    .iter()
+                    .any(|q| q.question.status == QuestionStatus::Pending)
+                || rows
+                    .tool_calls
+                    .iter()
+                    .any(|c| !c.status.is_final() && c.result_seq.is_none())
+                || rows.outbox.iter().any(|o| o.abandoned_at.is_none())
+            {
+                continue;
+            }
+            let old_runs: HashSet<_> = rows
+                .runs
+                .iter()
+                .filter(|row| row.run.finished_at.is_some_and(|at| at < cutoff))
+                .map(|row| &row.run.run_id)
+                .collect();
+            scope.log.model_calls.retain(|call| {
+                if remaining > 0
+                    && call.finished_at.is_some_and(|at| at < cutoff)
+                    && old_runs.contains(&call.run_id)
+                {
+                    remaining -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    max_rows - remaining
 }

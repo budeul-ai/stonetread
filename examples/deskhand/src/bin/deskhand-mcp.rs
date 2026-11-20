@@ -1,5 +1,5 @@
-//! A tiny MCP server for the carrier (Acme Parcel): Streamable HTTP, JSON responses, no
-//! sessions, MCP 2025-06-18. Each account has its own bearer token; every request is logged
+//! A tiny MCP 2026-07-28 Streamable HTTP server for the carrier (Acme Parcel). Each account
+//! has its own bearer token; every request is logged
 //! with the account it came with, so a scenario can see on whose account a call arrived.
 //!
 //! ```text
@@ -17,7 +17,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
-const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2025-11-25"];
+const VERSION: &str = "2026-07-28";
 
 #[derive(Clone)]
 struct Srv {
@@ -86,7 +86,9 @@ async fn mcp(State(srv): State<Srv>, headers: HeaderMap, Json(msg): Json<Value>)
         .unwrap_or("")
         .to_owned();
     let account = account_of(&headers);
-    let at = stonetread::chrono::Utc::now().to_rfc3339();
+    let at = stonetread::time::UtcDateTime::now()
+        .format(&stonetread::time::format_description::well_known::Rfc3339)
+        .expect("formatting a UTC timestamp");
     srv.log(json!({
         "at": at, "method": method, "account": account, "protocol_header": version,
         "params": msg.get("params").cloned().unwrap_or(Value::Null),
@@ -99,38 +101,34 @@ async fn mcp(State(srv): State<Srv>, headers: HeaderMap, Json(msg): Json<Value>)
         )
             .into_response();
     };
-    // A request that names a version this server does not speak (the 2026-07-28 revision).
-    if !version.is_empty() && !VERSIONS.contains(&version.as_str()) && method != "initialize" {
+    if version != VERSION {
         return rpc_error(
             &id,
             -32022,
             "Unsupported protocol version",
-            Some(json!({"supported": VERSIONS, "requested": version})),
+            Some(json!({"supported": [VERSION], "requested": version})),
         );
     }
     if msg.get("id").is_none() {
-        // A notification (notifications/initialized, notifications/cancelled).
         return StatusCode::ACCEPTED.into_response();
     }
     match method.as_str() {
-        "initialize" => {
-            let asked = msg["params"]["protocolVersion"].as_str().unwrap_or("");
-            let v = if VERSIONS.contains(&asked) {
-                asked
-            } else {
-                VERSIONS[0]
-            };
-            rpc_result(
-                &id,
-                json!({
-                    "protocolVersion": v,
-                    "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "acme-parcel", "version": "0.1.0"}
-                }),
-            )
-        }
-        "ping" => rpc_result(&id, json!({})),
-        "tools/list" => rpc_result(&id, json!({"tools": tools()})),
+        "server/discover" => rpc_result(
+            &id,
+            json!({
+                "resultType": "complete",
+                "supportedVersions": [VERSION],
+                "capabilities": {"tools": {}},
+                "ttlMs": 0,
+                "cacheScope": "private",
+                "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "acme-parcel", "version": "0.1.0"}}
+            }),
+        ),
+        "ping" => rpc_result(&id, json!({"resultType": "complete"})),
+        "tools/list" => rpc_result(
+            &id,
+            json!({"resultType": "complete", "tools": tools(), "ttlMs": 0, "cacheScope": "private"}),
+        ),
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = &msg["params"]["arguments"];
@@ -146,14 +144,17 @@ async fn mcp(State(srv): State<Srv>, headers: HeaderMap, Json(msg): Json<Value>)
                 "book_pickup" => format!(
                     "Pickup booked for {order} on {} (account {account}, booking BK-{}).",
                     args["date"].as_str().unwrap_or("?"),
-                    stonetread::chrono::Utc::now().timestamp_millis() % 100_000
+                    stonetread::time::UtcDateTime::now()
+                        .unix_timestamp_nanos()
+                        .div_euclid(1_000_000)
+                        % 100_000
                 ),
                 _ => return rpc_error(&id, -32602, &format!("Unknown tool: {name}"), None),
             };
-            srv.log(json!({"at": stonetread::chrono::Utc::now().to_rfc3339(), "done": name, "order": order, "account": account}));
+            srv.log(json!({"at": stonetread::time::UtcDateTime::now().format(&stonetread::time::format_description::well_known::Rfc3339).expect("formatting a UTC timestamp"), "done": name, "order": order, "account": account}));
             rpc_result(
                 &id,
-                json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                json!({"resultType": "complete", "content": [{"type": "text", "text": text}], "isError": false}),
             )
         }
         _ => rpc_error(&id, -32601, &format!("Method not found: {method}"), None),
@@ -179,14 +180,7 @@ async fn main() -> anyhow::Result<()> {
     let srv = Srv {
         log: Arc::new(std::sync::Mutex::new(file)),
     };
-    let app = Router::new()
-        .route(
-            "/mcp",
-            post(mcp)
-                .get(|| async { StatusCode::METHOD_NOT_ALLOWED })
-                .delete(|| async { StatusCode::OK }),
-        )
-        .with_state(srv);
+    let app = Router::new().route("/mcp", post(mcp)).with_state(srv);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     eprintln!("deskhand-mcp listening on {port}");
     axum::serve(listener, app).await?;

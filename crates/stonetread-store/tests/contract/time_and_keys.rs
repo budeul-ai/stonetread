@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use chrono::{TimeDelta, Utc};
 use stonetread_core::{
     CancelTarget, ErrorCode, Message, NotStartable, RequestOutcome, RunStatus, StartOutcome,
 };
+use time::{Duration as TimeDelta, UtcDateTime};
 
 use super::Harness;
 use super::build::{
@@ -20,7 +20,7 @@ pub async fn t1_now_is_utc(h: &Harness) {
     let now = h.store.now().await.unwrap();
     // Any zone error is at least 15 minutes; a database's clock may drift from this host's by
     // a few, so 10 minutes tells the two apart.
-    let off = (now - Utc::now()).abs();
+    let off = (now - UtcDateTime::now()).abs();
     assert!(off < TimeDelta::minutes(10), "now() is {off} away from UTC");
 }
 
@@ -43,7 +43,7 @@ pub async fn t1_every_time_written_is_the_stores_clock(h: &Harness) {
         before >= unmoved + TimeDelta::hours(1),
         "the offset moved the clock"
     );
-    let within = |at: chrono::DateTime<Utc>| {
+    let within = |at: UtcDateTime| {
         assert!(
             before <= at && at <= after,
             "{at} is not between {before} and {after}"
@@ -100,7 +100,7 @@ pub async fn k1_the_first_request_makes_the_thread(h: &Harness) {
     assert_eq!(h.store.thread(&thread("t-1")).await.unwrap(), None);
     queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
     let made = h.store.thread(&thread("t-1")).await.unwrap().unwrap();
-    assert_eq!(made.thread_id, thread("t-1"));
+    assert_eq!(made.scope, thread("t-1"));
     assert_eq!(made.running_run, None);
     assert_eq!(made.deleted_at, None);
 }

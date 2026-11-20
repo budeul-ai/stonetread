@@ -1,4 +1,4 @@
-//! Group H (brief 3.9), and a11: SSE frames, the response, `Last-Event-ID`.
+//! Group H, and a11: SSE frames, the response, `Last-Event-ID`.
 #![allow(clippy::unwrap_used)]
 
 mod support;
@@ -122,7 +122,7 @@ async fn h3_silence_sends_a_keep_alive_comment() {
 
 async fn serve(
     subscriptions: stonetread_agui::Subscriptions,
-    thread: stonetread_core::ThreadId,
+    thread: stonetread_core::ExecutionScope,
     until_idle: bool,
 ) -> String {
     let app = axum::Router::new().route(

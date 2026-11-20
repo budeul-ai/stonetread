@@ -6,8 +6,7 @@ use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
 use serde_json::Value;
 use stonetread_core::ToolsetOutput;
 
-/// The most text one result gives the model (ruling 6 of the phase 8 brief; no design page
-/// gives a number).
+/// The most bytes of output one result gives the model.
 pub(crate) const MAX_RESULT_BYTES: usize = 64 * 1024;
 
 /// Text blocks as they are; structured content as JSON, unless a text block already holds the

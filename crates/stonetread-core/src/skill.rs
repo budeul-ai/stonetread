@@ -56,6 +56,35 @@ struct ReadContent {
     fingerprint: String,
 }
 
+/// Loads immediate child directories containing `SKILL.md`, in directory-name order.
+/// Hides dot directories and skips symlinked children. A malformed skill fails the collection.
+pub fn load_skills_from_dir(path: impl AsRef<Path>) -> Result<Vec<Skill>> {
+    let root = path.as_ref();
+    let io = |error: std::io::Error| {
+        Error::invalid_argument(format!(
+            "cannot discover skills under `{}`: {error}",
+            root.display()
+        ))
+    };
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        if entry.file_name().as_encoded_bytes().starts_with(b".")
+            || !entry.file_type().map_err(io)?.is_dir()
+        {
+            continue;
+        }
+        let dir = entry.path();
+        match std::fs::symlink_metadata(dir.join("SKILL.md")) {
+            Ok(_) => paths.push(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
+        }
+    }
+    paths.sort();
+    paths.into_iter().map(Skill::from_dir).collect()
+}
+
 impl Skill {
     /// Starts a skill made in code, by its name. It has no files.
     pub fn builder(name: impl Into<String>) -> SkillBuilder {
@@ -378,7 +407,7 @@ pub struct SkillContent {
     pub body: String,
     /// The paths of the readable text files, in order.
     pub files: Vec<String>,
-    /// Lowercase hex SHA-256 over the body and the files.
+    /// A SHA-256 content fingerprint, version-tagged for file-backed skills.
     pub fingerprint: String,
 }
 
@@ -393,27 +422,52 @@ pub struct SkillSnapshot {
     pub fingerprint: Option<String>,
     /// Whether its body was in the instructions.
     pub preloaded: bool,
+    /// Server tools explicitly bound by the application.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// Toolset names explicitly bound by the application.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolsets: Vec<String>,
+    /// First thread sequence at which this binding was active when this run began.
+    /// Zero represents an explicit pick or preload. Successful reads in this run are durable tool results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_from: Option<u64>,
+    /// Run whose matching skill body and bound tool declarations authorized this continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<crate::RunId>,
 }
 
-/// Lowercase hex SHA-256 over the body, then for each file in path order its path, a NUL,
-/// its text and a NUL. The same on every pod.
+/// A plain body without NUL has one unambiguous legacy encoding. File-backed
+/// skills and NUL-containing bodies use length-delimited fields and a version tag.
 fn fingerprint(body: &str, files: &[SkillFile]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(body.as_bytes());
-    for file in files {
-        hasher.update(file.path.as_bytes());
-        hasher.update([0]);
-        hasher.update(file.text.as_bytes());
-        hasher.update([0]);
+    let plain = files.is_empty() && !body.contains('\0');
+    if plain {
+        hasher.update(body.as_bytes());
+    } else {
+        let mut field = |text: &str| {
+            hasher.update(
+                u64::try_from(text.len())
+                    .expect("a string length fits in u64")
+                    .to_be_bytes(),
+            );
+            hasher.update(text.as_bytes());
+        };
+        field(body);
+        for file in files {
+            field(&file.path);
+            field(&file.text);
+        }
     }
-    hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            // Writing to a String cannot fail.
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
+    let mut hex = if plain {
+        String::new()
+    } else {
+        "v2:".to_owned()
+    };
+    for byte in hasher.finalize() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// What a `SKILL.md` holds.
@@ -650,6 +704,26 @@ mod tests {
     }
 
     #[test]
+    fn collection_reads_only_immediate_skill_directories_in_name_order() {
+        let temp = TempDir::new();
+        for name in ["zulu", "alpha", ".hidden", "nested/child"] {
+            temp.skill(
+                name,
+                &format!("---\nname: {name}\ndescription: An example.\n---\nBody"),
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.0.join("alpha"), temp.0.join("linked")).unwrap();
+        let loaded = load_skills_from_dir(&temp.0).unwrap();
+        assert_eq!(
+            loaded.iter().map(Skill::name).collect::<Vec<_>>(),
+            ["alpha", "zulu"]
+        );
+        temp.skill("broken", "invalid");
+        assert!(load_skills_from_dir(&temp.0).is_err());
+    }
+
+    #[test]
     fn from_dir_reads_skill_md_and_its_text_files() {
         let temp = TempDir::new();
         let dir = temp.skill("meeting-notes", MEETING_NOTES);
@@ -674,7 +748,7 @@ mod tests {
             skill.file("references/format.md").unwrap().text,
             "# Format\n"
         );
-        assert_eq!(content.fingerprint.len(), 64);
+        assert_eq!(content.fingerprint.strip_prefix("v2:").unwrap().len(), 64);
         assert_eq!(skill.fingerprint(), Some(content.fingerprint.as_str()));
     }
 
@@ -939,13 +1013,13 @@ mod tests {
             load(&Skill::builder("tone").description("d").body("body").build()).fingerprint,
             "230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5"
         );
-        // printf 'bodyref.md\0text\0' | shasum -a 256
+        // Each path and text has its own fixed-width length; boundaries cannot move.
         let temp = TempDir::new();
         let dir = temp.skill("notes", "---\nname: notes\ndescription: d\n---\nbody");
         write(&dir, "ref.md", b"text");
         assert_eq!(
             load(&Skill::from_dir(&dir).unwrap()).fingerprint,
-            "1af9a6c8352dca886eaf334745ff924ca2b8bc2874e3c623600d6c8a3a79846c"
+            "v2:1724286673bb8b8254714e6c88cf2c40941e03437d2dcbe6e02638fb6b686fae"
         );
     }
 

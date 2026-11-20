@@ -1,4 +1,4 @@
-"""The parity inventory (brief 5.8): every Python test of the page and twin files is a twin of a
+"""The parity inventory: every Python test of the page and twin files is a twin of a
 Rust test or says why it has none, and every name in `parity.toml` exists, so the two suites stay
 together. `python -m support.parity --write` (from tests/) brings the inventory up to date."""
 

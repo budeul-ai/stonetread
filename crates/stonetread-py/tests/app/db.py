@@ -1,5 +1,4 @@
-"""The application's database, in memory and deterministic (the Python twin of phase 7's
-`tests/app/db.rs`). It inherits the page's `responders` block (`app.db_responders`)."""
+"""In-memory project, instance, membership, and feed records used by the application tests."""
 
 from __future__ import annotations
 
@@ -186,7 +185,7 @@ class Db(_Responders):
     async def add_connector(self, instance: str, row: ConnectorRow) -> None:
         self._state.connectors.setdefault(instance, []).append(row)
 
-    # ---- what the pages read ----
+    # Queries used by the test application.
 
     async def active_instance(self, key: str) -> Instance | None:
         for instance in self._state.instances:
@@ -227,11 +226,11 @@ class Db(_Responders):
         return 1
 
     async def execute(self, sql: str, params: tuple[Any, ...]) -> None:
-        """Understands the one statement of examples/memory.md's `Feed`."""
+        """Apply the feed observer's conditional insert to the in-memory database."""
         if not sql.startswith("INSERT IGNORE INTO feed_items"):
             raise NotImplementedError(sql)
         run_id, to_ref, thread_id, by_ref, request, response, at = params
-        if any(item.run_id == run_id for item in self._state.feed):
+        if any(item.thread_id == thread_id and item.run_id == run_id for item in self._state.feed):
             return
         self._state.feed.append(
             FeedItem(str(run_id), str(to_ref), "answer", str(thread_id), str(by_ref), request, response, at)

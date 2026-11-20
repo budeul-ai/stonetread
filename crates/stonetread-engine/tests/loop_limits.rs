@@ -1,5 +1,4 @@
-//! Group 4.18 of the phase 4 brief: core's limits in the agent loop (2.12). The loop never sends
-//! the store a value beyond a limit.
+//! Checks that the agent loop sends the store only values within the shared limits.
 
 #![allow(
     clippy::many_single_char_names,
@@ -16,7 +15,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::limits::{MAX_DURATION, MAX_PAYLOAD_BYTES};
 use stonetread_core::{
-    Answer, Compaction, CompactionOutput, ContextPolicy, ErrorCode, Gate, ModelError,
+    Answer, Compaction, CompactionOutput, ContextPolicy, ErrorCode, GateDecision, ModelError,
     ModelProvider, ModelRequest, ModelSpec, ModelStream, Question, Remember, SummaryPolicy, Tool,
     ToolCallStatus, ToolError, ToolEvent,
 };
@@ -168,7 +167,7 @@ async fn an_account_label_too_long_fails_at_assembly_and_refuses_later() {
 #[tokio::test]
 async fn an_expiry_beyond_the_maximum_is_taken_as_the_maximum() {
     let asking = counting("ask").0.gate(|_args, _cx| {
-        Gate::approval("해도 될까요?")
+        GateDecision::approval("해도 될까요?")
             .remember("ask:all")
             .remember_expires_in(Duration::MAX)
             .expires_in(Duration::MAX)
@@ -198,7 +197,7 @@ async fn an_expiry_beyond_the_maximum_is_taken_as_the_maximum() {
     let asks = interrupts(&ran(&h, ask(&t, "a").requested_by(person("minsu"))).await);
     let questions = h.questions(&t).await;
     assert_eq!(questions.len(), 2);
-    let max = chrono::Duration::from_std(MAX_DURATION).unwrap();
+    let max = time::Duration::try_from(MAX_DURATION).unwrap();
     for question in &questions {
         let expires = question.expires_at.expect("an expiry");
         assert!(expires >= before + max, "{expires}");
@@ -277,7 +276,7 @@ async fn arguments_nested_too_deep_are_an_invalid_arguments_result() {
     assert_eq!(result.outcome, stonetread_core::Outcome::Succeeded);
     let call = calls_named(&h, &t, "deep").await.remove(0);
     assert_eq!(call.status, ToolCallStatus::Failed);
-    assert_eq!(call.arguments, "{}");
+    assert!(serde_json::from_str::<Value>(&call.arguments).is_err());
     assert_eq!(count.get(), 0);
     assert_eq!(
         results(&model.requests()[1]).remove(0).1,
@@ -285,6 +284,122 @@ async fn arguments_nested_too_deep_are_an_invalid_arguments_result() {
          with valid JSON arguments."
     );
     assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_tool_timeout_remains_unknown_and_the_parallel_limit_bounds_actual_starts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let report = peak.clone();
+    let tool = Tool::builder("work").function(move |_, _| {
+        let active = active.clone();
+        let report = report.clone();
+        async move {
+            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+            report.fetch_max(count, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok::<_, ToolError>("done")
+        }
+    });
+    let hangs =
+        Tool::builder("hangs").function(|_, _| std::future::pending::<Result<String, ToolError>>());
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::call("work", json!({}))
+                .and_call("work", json!({}))
+                .and_call("hangs", json!({})),
+        )
+        .then_text("finished");
+    let h = Setup::new(1)
+        .settings(|s| {
+            s.max_parallel_tools = Some(1);
+            s.tool_timeout = Some(Duration::from_millis(100));
+        })
+        .agents(one(
+            &model,
+            agent("a").tool(tool).tool(hangs).build().unwrap(),
+        ))
+        .memory()
+        .await;
+    let t = thread("limited");
+    assert_eq!(
+        ran(&h, ask(&t, "a")).await.outcome,
+        stonetread_core::Outcome::Succeeded
+    );
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    let lost = calls_named(&h, &t, "hangs").await.remove(0);
+    assert_eq!(lost.status, ToolCallStatus::Unknown);
+    assert_eq!(lost.retries, 0);
+    model.assert_done();
+}
+
+#[tokio::test]
+async fn invalid_raw_tool_arguments_are_refused_before_either_gate_or_body() {
+    let (tool, executed) = counting("work");
+    let gated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = gated.clone();
+    let model = ScriptedProvider::new()
+        .then_call("work", json!(["not an object"]))
+        .then_text("fixed");
+    let h = Harness::agents(
+        1,
+        one(&model, agent("a").tool(tool).build().unwrap()).gate(move |_, _| {
+            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(GateDecision::Open)
+        }),
+    )
+    .await;
+    let t = thread("schema");
+    assert_eq!(
+        ran(&h, ask(&t, "a")).await.outcome,
+        stonetread_core::Outcome::Succeeded
+    );
+    assert_eq!(executed.get(), 0);
+    assert_eq!(gated.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(h.calls(&t).await[0].status, ToolCallStatus::Failed);
+}
+
+#[tokio::test]
+async fn oversized_tool_names_end_as_model_failures() {
+    let model =
+        ScriptedProvider::new().then(Reply::call("a".repeat(129), json!({})).allow_unoffered());
+    let h = Harness::agents(1, one(&model, agent("a").build().unwrap())).await;
+    let t = thread("name-limit");
+    assert_eq!(
+        failure(&ran(&h, ask(&t, "a")).await).code(),
+        ErrorCode::ModelFailed
+    );
+    assert_empty(&h.calls(&t).await);
+    model.assert_done();
+}
+
+#[tokio::test]
+async fn incomplete_provider_answers_keep_usage_without_executing_the_partial_call() {
+    use stonetread_core::{FinishReason, Usage};
+    for reason in [FinishReason::Length, FinishReason::ContentFilter] {
+        let (tool, count) = counting("work");
+        let model = ScriptedProvider::new().then(
+            Reply::text("partial")
+                .and_call("work", json!({}))
+                .usage(Usage::new(12, 7))
+                .finish_reason(reason),
+        );
+        let h = Harness::agents(1, one(&model, agent("a").tool(tool).build().unwrap())).await;
+        let t = thread("partial");
+        let result = ran(&h, ask(&t, "a")).await;
+        assert_eq!(failure(&result).code(), ErrorCode::ModelFailed);
+        assert_eq!(result.usage, Usage::new(12, 7));
+        assert_eq!(count.get(), 0);
+        assert!(
+            h.messages(&t)
+                .await
+                .iter()
+                .any(|m| m.message.content == "partial" && m.message.incomplete)
+        );
+        model.assert_done();
+    }
 }
 
 #[tokio::test]
@@ -403,7 +518,7 @@ async fn offered_with(
 ) -> (Vec<String>, stonetread_core::Outcome, ScriptedProvider) {
     let mut listed = tools;
     listed.push(toolset_tool("fine", &[]));
-    let ext = TestToolset::new("ext", listed).gate(|_tool, _cx| Gate::Open);
+    let ext = TestToolset::new("ext", listed).gate(|_tool, _cx| GateDecision::Open);
     let model = ScriptedProvider::new()
         .then_call("ext__fine", json!({}))
         .then_text("끝났습니다");
@@ -529,9 +644,9 @@ async fn a_left_out_tool_is_warned_once_per_listing_and_tool() {
     );
 }
 
-// ---- dogfooding S12: the tool result limit is the agent's ----
+// ---- the tool result limit is the agent's ----
 
-/// A 300 KiB result: cut at the default 128 KiB, and kept whole under an agent's 1 MiB (7A.123).
+/// A 300 KiB result: cut at the default 128 KiB, and kept whole under an agent's 1 MiB.
 #[tokio::test]
 async fn a_tool_result_is_cut_at_the_agents_limit() {
     let big = "x".repeat(300 * 1024);
@@ -641,4 +756,72 @@ async fn an_approved_calls_result_is_cut_to_the_agents_limit_like_any_other() {
         assert_eq!(model.remaining(), 0);
     }
     assert_eq!(stored[0], stored[1], "the same bytes, approved or not");
+}
+
+#[tokio::test]
+async fn an_approved_continuation_uses_the_operations_remaining_model_calls() {
+    let (tool, _) = counting("count");
+    let model = ScriptedProvider::new()
+        .then_call("count", json!({}))
+        .then_text("separate task");
+    let h = Setup::new(1)
+        .auto()
+        .agents(one(
+            &model,
+            agent("a").tool(tool.approval()).build().unwrap(),
+        ))
+        .settings(|settings| settings.operation_max_model_calls = Some(1))
+        .memory()
+        .await;
+    let t = thread("limits");
+    let me = person("requester");
+    let first = ran(
+        &h,
+        ask(&t, "a")
+            .message(said("requester", "start"))
+            .requested_by(me.clone()),
+    )
+    .await;
+    let question = &first.pending_questions[0];
+    let resumed = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(question.id.clone())], &me)
+        .await
+        .unwrap();
+    resumed.wait().await.unwrap();
+    assert_eq!(
+        h.run(&resumed.run_ref()).await.error.unwrap().code(),
+        ErrorCode::BudgetExceeded
+    );
+    let second = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(said("requester", "new work")))
+        .await
+        .unwrap();
+    second.wait().await.unwrap();
+    assert_eq!(
+        h.run(&second.run_ref()).await.status,
+        stonetread_core::RunStatus::Succeeded
+    );
+    assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn an_operation_time_budget_stops_a_paused_model() {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new().then(Reply::text("partial").pause_after(0, pause));
+    let h = Setup::new(1)
+        .auto()
+        .agents(one(&model, agent("a").build().unwrap()))
+        .settings(|settings| settings.operation_timeout = Some(Duration::from_millis(100)))
+        .memory()
+        .await;
+    let run = h.a().engine.run(ask(&thread("t"), "a")).await.unwrap();
+    run.wait().await.unwrap();
+    assert_eq!(
+        h.run(&run.run_ref()).await.error.unwrap().code(),
+        ErrorCode::BudgetExceeded
+    );
 }

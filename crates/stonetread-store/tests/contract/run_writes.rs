@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
-use chrono::TimeDelta;
 use serde_json::json;
 use stonetread_core::{
     AllowedBy, Answer, ErrorCode, Fenced, Message, ModelCallFinish, ModelCallPurpose,
     ModelCallStart, NewCompaction, NewGrant, QuestionKind, QuestionStatus, RunFinish, RunStatus,
-    RunTotals, RunsOn, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate, Usage,
+    RunTotals, RunsOn, ThreadId, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate,
+    Usage,
 };
+use time::Duration as TimeDelta;
 
 use super::Harness;
 use super::build::{
@@ -392,7 +393,7 @@ pub async fn s1_a_step_that_fails_stores_nothing(h: &Harness) {
         .await
         .unwrap_err();
 
-    assert_eq!(refused.code(), ErrorCode::StoreFailed);
+    assert_eq!(refused.code(), ErrorCode::InvalidArgument);
     assert_eq!(messages(h, "t-1").await.len(), messages_before);
     assert_eq!(events(h, "t-1").await.len(), events_before);
     assert_eq!(run(h, "t-1", "r-1").await.write_seq, writer.fence.write_seq);
@@ -478,7 +479,7 @@ pub async fn s3_a_call_let_through_by_a_live_grant_starts_and_records_it(h: &Har
         .put_grant(
             NewGrant::new(AGENT, "mail.send")
                 .requested_by(KIM)
-                .thread(&thread("t-1"))
+                .thread(&ThreadId::from("t-1"))
                 .granted_by(KIM),
         )
         .await
@@ -504,7 +505,7 @@ pub async fn s3_a_revoked_or_expired_grant_is_gone(h: &Harness) {
         .put_grant(
             NewGrant::new(AGENT, "mail.send")
                 .requested_by(KIM)
-                .thread(&thread("t-1"))
+                .thread(&ThreadId::from("t-1"))
                 .granted_by(KIM),
         )
         .await
@@ -612,7 +613,7 @@ pub async fn s4_a_retry_start_clears_the_calls_error(h: &Harness) {
         .put_grant(
             NewGrant::new(AGENT, "mail.send")
                 .requested_by(KIM)
-                .thread(&thread("t-1"))
+                .thread(&ThreadId::from("t-1"))
                 .granted_by(KIM),
         )
         .await
@@ -1322,8 +1323,8 @@ pub async fn f1_an_interrupted_finish_of_a_run_asked_to_stop_is_written_cancelle
 /// summary, `Failed` its error; and an `Interrupted` finish of a run nobody stopped keeps its
 /// questions.
 pub async fn f1_any_other_finish_of_a_run_asked_to_stop_is_written_as_given(h: &Harness) {
-    for (thread_id, status) in [("t-1", RunStatus::Succeeded), ("t-2", RunStatus::Failed)] {
-        let writer = running(h, thread_id, "r-1", AGENT, Some(KIM)).await;
+    for (scope, status) in [("t-1", RunStatus::Succeeded), ("t-2", RunStatus::Failed)] {
+        let writer = running(h, scope, "r-1", AGENT, Some(KIM)).await;
         h.store
             .cancel(
                 stonetread_core::CancelTarget::Run(writer.run.clone()),
@@ -1344,9 +1345,9 @@ pub async fn f1_any_other_finish_of_a_run_asked_to_stop_is_written_as_given(h: &
             .finish_run(&writer.run, writer.fence, done, &plan)
             .await
             .unwrap();
-        assert!(out.is_applied(), "{thread_id}");
+        assert!(out.is_applied(), "{scope}");
         assert_eq!(recorder.moment().finished_status, Some(status));
-        let stored = run(h, thread_id, "r-1").await;
+        let stored = run(h, scope, "r-1").await;
         assert_eq!(stored.status, status);
         assert_eq!(stored.summary.is_some(), status == RunStatus::Succeeded);
         assert_eq!(stored.error.is_some(), status == RunStatus::Failed);
@@ -1378,7 +1379,7 @@ pub async fn f1_a_finish_that_fails_writes_nothing(h: &Harness) {
         .await
         .unwrap_err();
 
-    assert_eq!(refused.code(), ErrorCode::StoreFailed);
+    assert_eq!(refused.code(), ErrorCode::InvalidArgument);
     assert_eq!(run(h, "t-1", "r-1").await, before);
     assert_eq!(events(h, "t-1").await.len(), events_before);
     none(&questions(h, "t-1").await);
@@ -1469,7 +1470,7 @@ pub async fn f2_a_second_question_with_the_same_id_fails_the_finish(h: &Harness)
         .await
         .unwrap_err();
 
-    assert_eq!(refused.code(), ErrorCode::StoreFailed);
+    assert_eq!(refused.code(), ErrorCode::InvalidArgument);
     assert_eq!(questions(h, "t-1").await.len(), 1);
 }
 
@@ -1521,7 +1522,7 @@ pub async fn f5_a_client_tool_question_gets_its_clock_when_no_interrupt_is_pendi
     ended_on(h, "t-1", "r-1", Some(KIM), "call-1", client_tool("call-1")).await;
     let after = h.store.now().await.unwrap();
     let expires_at = question_of(h, "t-1", "call-1").await.expires_at.unwrap();
-    let timeout = TimeDelta::from_std(CLIENT_TOOL_TIMEOUT).unwrap();
+    let timeout = TimeDelta::try_from(CLIENT_TOOL_TIMEOUT).unwrap();
     assert!(before + timeout <= expires_at && expires_at <= after + timeout);
 }
 
@@ -1657,4 +1658,49 @@ pub async fn f1_a_finish_must_end_the_run(h: &Harness) {
         (record.status, record.write_seq),
         (RunStatus::Running, writer.fence.write_seq)
     );
+}
+
+pub async fn public_message_ids_keep_their_source_and_run(h: &Harness) {
+    let mut writer = running(h, "owners", "writing", AGENT, Some(KIM)).await;
+    let mut first = input("owners", KIM);
+    first.messages.push(said("person", "keep"));
+    h.store.record_input(first, &quiet).await.unwrap();
+    let denied = h
+        .store
+        .write_step(
+            &writer.run,
+            writer.fence,
+            step_with_calls("person", &[], RunsOn::Server),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), ErrorCode::InvalidArgument);
+    assert_eq!(messages(h, "owners").await.len(), 1);
+    let mut reserved = input("owners", KIM);
+    reserved.messages.push(said("st-msg-first", "reserved"));
+    assert_eq!(
+        h.store
+            .record_input(reserved, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    writer
+        .write_step(
+            &*h.store,
+            step_with_calls("st-msg-first", &[], RunsOn::Server),
+        )
+        .await;
+    let mut again = input("owners", KIM);
+    again.messages.push(said("st-msg-first", "other source"));
+    assert_eq!(
+        h.store
+            .record_input(again, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(messages(h, "owners").await.len(), 2);
 }

@@ -1,4 +1,4 @@
-//! The policies and model settings (phase 9 brief 3.4): native classes over core's values,
+//! The policies and model settings: native classes over core's values,
 //! with `__repr__` and `__eq__` (core's `PartialEq`). Each is checked by core when it is made,
 //! so a value core refuses is an `InvalidArgumentError` at the line that wrote it.
 
@@ -39,8 +39,8 @@ impl PyCompaction {
     #[pyo3(signature = (*, trigger_at=None, keep_recent=None, summary_model=None))]
     fn auto(
         py: Python<'_>,
-        trigger_at: Option<f32>,
-        keep_recent: Option<u32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] trigger_at: Option<f32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] keep_recent: Option<u32>,
         summary_model: Option<String>,
     ) -> PyResult<Self> {
         let mut value = Compaction::auto();
@@ -142,8 +142,8 @@ impl PySummaryPolicy {
     #[pyo3(signature = (*, request_chars=None, response_chars=None))]
     fn cut(
         py: Python<'_>,
-        request_chars: Option<u32>,
-        response_chars: Option<u32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] request_chars: Option<u32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] response_chars: Option<u32>,
     ) -> PyResult<Self> {
         let mut value = SummaryPolicy::cut();
         if let Some(chars) = request_chars {
@@ -219,16 +219,30 @@ pub(crate) struct PyContextPolicy {
 #[pymethods]
 impl PyContextPolicy {
     #[new]
-    #[pyo3(signature = (compaction=None, run_summary=None))]
-    fn new(compaction: Option<&PyCompaction>, run_summary: Option<&PySummaryPolicy>) -> Self {
-        let mut value = ContextPolicy::default();
+    #[pyo3(signature = (compaction=None, run_summary=None, *, tool_result_limit=None))]
+    fn new(
+        py: Python<'_>,
+        compaction: Option<&PyCompaction>,
+        run_summary: Option<&PySummaryPolicy>,
+        #[pyo3(from_py_with = crate::convert::numeric)] tool_result_limit: Option<usize>,
+    ) -> PyResult<Self> {
+        let mut value = ContextPolicy::new();
         if let Some(compaction) = compaction {
-            value.compaction = compaction.value.clone();
+            value = value.compaction(compaction.value.clone());
         }
         if let Some(run_summary) = run_summary {
-            value.run_summary = run_summary.value.clone();
+            value = value.run_summary(run_summary.value.clone());
         }
-        Self { value }
+        if let Some(bytes) = tool_result_limit {
+            value = value.tool_result_limit(bytes);
+        }
+        checked(py, value.validate())?;
+        Ok(Self { value })
+    }
+
+    #[getter]
+    fn tool_result_limit(&self) -> usize {
+        self.value.tool_result_limit
     }
 
     /// The compaction policy.
@@ -249,9 +263,10 @@ impl PyContextPolicy {
 
     fn __repr__(&self) -> String {
         format!(
-            "ContextPolicy(compaction={}, run_summary={})",
+            "ContextPolicy(compaction={}, run_summary={}, tool_result_limit={})",
             self.compaction().__repr__(),
-            self.run_summary().__repr__()
+            self.run_summary().__repr__(),
+            self.tool_result_limit()
         )
     }
 }
@@ -282,7 +297,7 @@ impl PyOutputSpeed {
     #[pyo3(signature = (chars, *, max_lag=None))]
     fn chars_per_sec(
         py: Python<'_>,
-        chars: f64,
+        #[pyo3(from_py_with = crate::convert::numeric)] chars: f64,
         max_lag: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut value = OutputSpeed::chars_per_sec(chars);
@@ -349,9 +364,9 @@ impl PyModelParams {
     #[new]
     #[pyo3(signature = (*, temperature=None, top_p=None, max_tokens=None, thinking=None, extra=None))]
     fn new(
-        temperature: Option<f32>,
-        top_p: Option<f32>,
-        max_tokens: Option<u32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] temperature: Option<f32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] top_p: Option<f32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] max_tokens: Option<u32>,
         thinking: Option<bool>,
         extra: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
@@ -359,15 +374,13 @@ impl PyModelParams {
             Some(extra) if !extra.is_none() => convert::to_json_object(extra, "extra")?,
             _ => serde_json::Map::new(),
         };
-        Ok(Self {
-            value: ModelParams {
-                temperature,
-                top_p,
-                max_tokens,
-                thinking,
-                extra,
-            },
-        })
+        let mut value = ModelParams::new();
+        value.temperature = temperature;
+        value.top_p = top_p;
+        value.max_tokens = max_tokens;
+        value.thinking = thinking;
+        value.extra = extra;
+        Ok(Self { value })
     }
 
     #[getter]
@@ -446,7 +459,7 @@ impl PyModelSpec {
     #[pyo3(signature = (*, context_window=None, output_speed=None, thinking=None, params=None))]
     fn new(
         py: Python<'_>,
-        context_window: Option<u32>,
+        #[pyo3(from_py_with = crate::convert::numeric)] context_window: Option<u32>,
         output_speed: Option<&PyOutputSpeed>,
         thinking: Option<&str>,
         params: Option<&PyModelParams>,

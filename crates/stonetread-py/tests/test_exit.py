@@ -1,4 +1,4 @@
-"""The end of a program with runs in flight (ruling P2): no crash and no hang at interpreter exit.
+"""The end of a program with runs in flight: no crash and no hang at interpreter exit.
 
 The crash came about once in 25 to 50 programs, so each case runs 60 programs, 8 at a time.
 """

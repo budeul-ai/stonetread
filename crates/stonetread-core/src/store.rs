@@ -1,26 +1,25 @@
-//! The store: what the engine and the output part need kept, as one trait with its records
-//! (storage.md "트랜잭션과 규칙"; runtime.md "담당과 인계"; review.md 4).
+//! Shared storage contract for the engine and event output. The schema and transaction
+//! rules are described in `docs/design/storage.md`.
 //!
 //! `MemoryStore` and `MysqlStore` (crate `stonetread-store`) implement [`Store`] and keep the
 //! same contract. Each statement of the contract has an id (T1, R3, W2, ..) and is written on
-//! the method it governs; the contract tests of phase 2 cite them.
+//! the method it governs. The store contract tests exercise these rules.
 //!
 //! # Rules of the shape
 //!
 //! - One method is one transaction. A method that changes several things changes all of them
 //!   or none. No caller ever needs two store calls to be atomic together.
-//! - Identity is by the public ids: a thread by [`ThreadId`], a run by [`RunRef`] (a run id is
-//!   unique within its thread only), a tool call by `(ThreadId, ToolCallId)`, a question by
-//!   `(ThreadId, QuestionId)`. The BIGINT ids of the schema never leave a store.
+//! - [`ExecutionScope`] identifies either a named conversation or an independent operation.
+//!   [`RunRef`] identifies a run within its scope. Tool call and question IDs are also scoped.
+//!   The schema’s numeric IDs stay inside the store.
 //! - Deadlock (MySQL 1213) and lock wait timeout (1205) mean "do the transaction again": a
 //!   store retries them itself, a bounded number of times, and never reports them as a lost
-//!   run. Lock order inside a store: the thread row first, then run rows; a method that
-//!   touches only run rows takes no thread row. (One order everywhere: two orders deadlock by
-//!   construction.)
+//!   run. A transaction that needs both kinds of rows locks the scope row first, then the
+//!   run rows. A transaction that only needs run rows can lock them directly.
 //! - A store never calls application code and never does anything slow inside a transaction.
 //!   The one callback is [`EventPlan`], which is pure: it runs inside the transaction while
-//!   the thread's row is locked, so it must be quick and must not call the store or wait on
-//!   anything; a slow plan holds every writer of that thread.
+//!   the scope row is locked. The plan must finish quickly without calling the store or waiting
+//!   on any work.
 //! - Every failure is an [`Error`] with `STORE_FAILED` unless a contract
 //!   statement names another code.
 //! - A value beyond [`limits`](crate::limits) (an id, a name, a payload, a JSON nesting, a
@@ -34,21 +33,28 @@
 //! two clones of one `MemoryStore`. A lease is judged by the store's clock only, which is the
 //! database clock plus a shared [`ClockOffset`], so a test moves time instead of sleeping.
 
+mod queries;
+
+pub use queries::{MessageQuery, QuestionQuery, RunQuery, ToolCallQuery};
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use time::UtcDateTime;
 
 use crate::JsonObject;
 use crate::agent::AgentSnapshot;
 use crate::error::{Error, Result};
 use crate::event::{EventDraft, EventPlan, StoredEvent};
 use crate::grant::{Grant, GrantLookup, GrantQuery, NewGrant};
-use crate::id::{AgentKey, Author, GrantId, MessageId, QuestionId, RunId, ThreadId, ToolCallId};
-use crate::message::{Message, Role, StoredMessage};
+use crate::id::{
+    AgentKey, Author, ExecutionScope, GrantId, MessageId, QuestionId, RunId, ToolCallId,
+};
+use crate::message::{Message, StoredMessage};
 use crate::model::{ToolSpec, Usage};
 use crate::question::{
     Answer, ClientToolResult, PendingQuestion, PostedQuestion, QuestionBody, QuestionKind,
@@ -60,20 +66,43 @@ use crate::tool::{AllowedBy, RunsOn, ToolCallStatus};
 /// What a store method returns.
 pub type StoreFuture<'a, T> = BoxFuture<'a, Result<T>>;
 
-/// A run, by its thread and its id (a run id is unique within its thread only, K2).
+/// A run identified by its execution scope and ID. IDs are unique within a scope.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RunRef {
-    /// The thread.
-    pub thread_id: ThreadId,
+    /// The named conversation or independent operation that contains the run.
+    pub scope: ExecutionScope,
     /// The run.
     pub run_id: RunId,
 }
 
 impl RunRef {
-    /// The run `run_id` of the thread `thread_id`.
-    pub fn new(thread_id: impl Into<ThreadId>, run_id: impl Into<RunId>) -> Self {
+    /// Reconnects to an independent root run without a conversation ID.
+    pub fn threadless(run_id: impl Into<RunId>) -> Self {
+        let run_id = run_id.into();
+        Self::new(ExecutionScope::standalone(&run_id), run_id)
+    }
+
+    /// Reconnects to an approval continuation inside an independent operation.
+    pub fn standalone_child(root: impl Into<RunId>, run_id: impl Into<RunId>) -> Self {
+        Self::new(ExecutionScope::standalone(&root.into()), run_id)
+    }
+
+    /// Whether this run owns an independent journal, including all its approval continuations.
+    #[must_use]
+    pub fn is_standalone_root(&self) -> bool {
+        self.scope.standalone_root() == Some(&self.run_id)
+    }
+
+    /// The conversation, if this run has one.
+    #[must_use]
+    pub fn conversation_id(&self) -> Option<&crate::ThreadId> {
+        self.scope.conversation_id()
+    }
+
+    /// Identifies a run inside the given execution scope.
+    pub fn new(scope: impl Into<ExecutionScope>, run_id: impl Into<RunId>) -> Self {
         Self {
-            thread_id: thread_id.into(),
+            scope: scope.into(),
             run_id: run_id.into(),
         }
     }
@@ -107,6 +136,8 @@ pub enum Fenced<T> {
     /// Nothing matched, and the row shows this very batch was written before (the reply was
     /// lost): go on with `fence.next()`. The reply's value is lost with it; each method's doc
     /// says what the caller reads again (W2).
+    /// The store compares sequence counters, so a writer must serialize each run's
+    /// batches and retry the very same payload and fence after a lost commit response.
     AlreadyApplied,
     /// `attempt` or the status changed: the run is someone else's, or over. Stop.
     Lost,
@@ -151,7 +182,7 @@ const DEFAULT_CLIENT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadRecord {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The last message sequence number handed out.
     pub last_message_seq: u64,
     /// The last event sequence number handed out.
@@ -159,17 +190,17 @@ pub struct ThreadRecord {
     /// Events up to and including this one have been pruned.
     pub last_pruned_event_seq: u64,
     /// When the oldest event not pruned was written. `None` when there is none.
-    pub oldest_event_at: Option<DateTime<Utc>>,
+    pub oldest_event_at: Option<UtcDateTime>,
     /// The run in progress.
     pub running_run: Option<RunId>,
     /// The shared state as the last finished run left it.
     pub state: Option<serde_json::Value>,
     /// When it was archived.
-    pub archived_at: Option<DateTime<Utc>>,
+    pub archived_at: Option<UtcDateTime>,
     /// When it was deleted.
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<UtcDateTime>,
     /// When it was made.
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
 }
 
 /// A thread as a screen that joins reads it, at one moment (RD8).
@@ -187,7 +218,7 @@ pub struct StoredConversation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadHead {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The last event sequence number handed out.
     pub last_event_seq: u64,
     /// Events up to and including this one have been pruned.
@@ -195,7 +226,7 @@ pub struct ThreadHead {
     /// The run in progress.
     pub running_run: Option<RunId>,
     /// When it was deleted. A deleted thread's subscriptions end on the poll that sees it.
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<UtcDateTime>,
 }
 
 /// The three conditions of an idle thread, read at once (api.md "`until_idle`").
@@ -214,7 +245,7 @@ pub struct ThreadActivity {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The run.
     pub run_id: RunId,
     /// The agent.
@@ -261,17 +292,17 @@ pub struct RunRecord {
     /// `release_run(.., Release::HandOver)` (O8), cleared by `take_over` (O6) and `start_run`.
     pub lease_handed_over: bool,
     /// Until when its owner holds it.
-    pub lease_until: Option<DateTime<Utc>>,
+    pub lease_until: Option<UtcDateTime>,
     /// Raised by every write for the run.
     pub write_seq: u32,
     /// When a stop was asked for.
-    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub cancel_requested_at: Option<UtcDateTime>,
     /// When it was asked for.
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
     /// When it started.
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<UtcDateTime>,
     /// When it finished.
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<UtcDateTime>,
 }
 
 impl RunRecord {
@@ -279,7 +310,7 @@ impl RunRecord {
     #[must_use]
     pub fn run_ref(&self) -> RunRef {
         RunRef {
-            thread_id: self.thread_id.clone(),
+            scope: self.scope.clone(),
             run_id: self.run_id.clone(),
         }
     }
@@ -307,7 +338,7 @@ pub struct RunTotals {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCallRecord {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The call.
     pub tool_call_id: ToolCallId,
     /// The run that made the call.
@@ -337,18 +368,18 @@ pub struct ToolCallRecord {
     /// Why it did not succeed.
     pub error: Option<String>,
     /// When the model made it.
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
     /// When it started running.
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<UtcDateTime>,
     /// When it finished.
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<UtcDateTime>,
 }
 
 /// A question (`st_questions`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuestionRecord {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The question.
     pub question_id: QuestionId,
     /// The run that asked.
@@ -363,7 +394,7 @@ pub struct QuestionRecord {
     pub gates_call: bool,
     /// The tool call it belongs to.
     pub tool_call_id: Option<ToolCallId>,
-    /// What is sent to the client.
+    /// The persisted question details and its client-facing fields.
     pub body: QuestionBody,
     /// Where it stands.
     pub status: QuestionStatus,
@@ -373,15 +404,15 @@ pub struct QuestionRecord {
     /// Who answered.
     pub answered_by: Option<Author>,
     /// When.
-    pub answered_at: Option<DateTime<Utc>>,
+    pub answered_at: Option<UtcDateTime>,
     /// A question that did not wait: the person's message that carries the answer.
     pub answer_message_seq: Option<u64>,
     /// A question that did not wait: the run that read the answer.
     pub read_by: Option<RunId>,
     /// When it expires.
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<UtcDateTime>,
     /// When it was asked.
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
 }
 
 impl QuestionRecord {
@@ -436,7 +467,7 @@ pub struct CompactionRecord {
     /// The run that made it.
     pub run_id: Option<RunId>,
     /// When.
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
 }
 
 /// Why a model was called, as SQL's `st_model_calls.purpose` spells it.
@@ -500,9 +531,9 @@ pub struct ModelCallRecord {
     /// Timings, finish reason, the provider's request id, an error code.
     pub detail: Option<serde_json::Value>,
     /// When the request started.
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
     /// When it finished.
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<UtcDateTime>,
 }
 
 /// A row of the observer outbox that is due.
@@ -531,7 +562,7 @@ pub struct EventRange {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewRun {
     /// The thread; made if it does not exist (K1).
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The application's run id, or one the engine generated.
     pub run_id: RunId,
     /// The application chose `run_id`.
@@ -583,12 +614,39 @@ pub enum ClosedQuestions {
     Fail,
 }
 
+/// How to store a message when the engine has already checked the question it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionMessage {
+    /// An explicit reply to a non-blocking question. Apply `ThreadInput::closed` if it closed.
+    Reply,
+    /// An ordinary message. Preserve its link, even if a question with that ID has since opened.
+    Ordinary,
+}
+
+/// The submitted portions of a protocol POST before closed answers and history echoes
+/// are filtered out. The store compares accepted effects on durable request retries.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResponseSubmission {
+    /// Original user-message IDs (excluding synthetic reply messages).
+    pub user_ids: Vec<MessageId>,
+    /// User messages explicitly linked to questions, with the submitted answer text.
+    pub question_replies: Vec<(MessageId, QuestionId, String)>,
+    /// Explicit resume answers, including already settled questions.
+    pub answers: Vec<Answer>,
+    /// Echoed tool call IDs and original tool message identity and content.
+    pub tools: Vec<(ToolCallId, serde_json::Value)>,
+    /// Last input was a tool result. Older tools in history alone do not imply a retry.
+    pub last_tool: Option<ToolCallId>,
+}
+
 /// What arrived from outside a run (`record_input`).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ThreadInput {
+    /// Submitted material to correlate with its accepted work in `record_response`.
+    pub submission: Option<ResponseSubmission>,
     /// The thread; made if it does not exist (K1).
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// Who sent it. `None` only for client tool results alone.
     pub by: Option<Author>,
     /// Answers to blocking questions (approval, input, retry).
@@ -600,6 +658,10 @@ pub struct ThreadInput {
     pub messages: Vec<Message>,
     /// What happens to an answer to a closed question.
     pub closed: ClosedQuestions,
+    /// Explicit replies and messages already classified as ordinary by the caller, keyed by
+    /// the message identity `(for_agent, id)` (K4). For unmarked messages the store applies
+    /// A7 to the current question.
+    pub question_messages: BTreeMap<(Option<AgentKey>, MessageId), QuestionMessage>,
     /// For the client tool clock (F5).
     pub client_tool_timeout: Duration,
     /// The client tools the sender's screen offers now (an AG-UI request's `tools`); `None`
@@ -612,14 +674,16 @@ impl ThreadInput {
     /// Nothing yet, from nobody: no answers, results or messages; an answer to a closed
     /// question fails the call (`ClosedQuestions::Fail`); the client tool clock is 60 seconds;
     /// no client tools given (`None`).
-    pub fn new(thread_id: impl Into<ThreadId>) -> Self {
+    pub fn new(scope: impl Into<ExecutionScope>) -> Self {
         Self {
-            thread_id: thread_id.into(),
+            scope: scope.into(),
+            submission: None,
             by: None,
             answers: Vec::new(),
             tool_results: Vec::new(),
             messages: Vec::new(),
             closed: ClosedQuestions::Fail,
+            question_messages: BTreeMap::new(),
             client_tool_timeout: DEFAULT_CLIENT_TOOL_TIMEOUT,
             client_tools: None,
         }
@@ -662,6 +726,19 @@ impl ThreadInput {
         self
     }
 
+    /// Adds explicit replies rendered as user messages. Each must name its question.
+    #[must_use]
+    pub fn reply_messages(mut self, replies: impl IntoIterator<Item = Message>) -> Self {
+        for message in replies {
+            self.question_messages.insert(
+                (message.for_agent.clone(), message.id.clone()),
+                QuestionMessage::Reply,
+            );
+            self.messages.push(message);
+        }
+        self
+    }
+
     /// What happens to an answer to a closed question.
     #[must_use]
     pub fn closed(mut self, closed: ClosedQuestions) -> Self {
@@ -686,6 +763,17 @@ impl ThreadInput {
         self.client_tools.get_or_insert_with(Vec::new).extend(tools);
         self
     }
+}
+
+/// The committed input and the run responsible for newly accepted ordinary messages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponseRecorded {
+    /// Execution targets of a tracked request, including a replay of earlier input.
+    pub request_runs: Vec<RunId>,
+    /// The accepted input and the runs that carry on answered questions or tools.
+    pub input: InputOutcome,
+    /// The new or absorbing run. Absent when the input added no ordinary messages.
+    pub response_run: Option<RunRecord>,
 }
 
 /// What `record_input` did.
@@ -715,7 +803,7 @@ pub enum CancelTarget {
     /// One run.
     Run(RunRef),
     /// Every run of a thread.
-    Thread(ThreadId),
+    Thread(ExecutionScope),
 }
 
 /// What `cancel` did.
@@ -1098,316 +1186,6 @@ pub struct PruneOutcome {
     pub more: bool,
 }
 
-// ---- queries: filters inside one thread. `None` means any. A list of ids (`ids`) is a scope:
-// `Some(list)` reads only those, and an empty list matches nothing (a scope never widens when it
-// is empty). A list of attributes (`roles`, `statuses`) filters inside the thread: empty is any.
-// ----
-
-/// Which messages to read.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct MessageQuery {
-    /// The thread.
-    pub thread_id: ThreadId,
-    /// After this message sequence number.
-    pub after_seq: u64,
-    /// Up to and including this one.
-    pub through_seq: Option<u64>,
-    /// Made by this run.
-    pub run: Option<RunId>,
-    /// Of these roles (RD7). Empty: any role (an attribute filter inside the thread).
-    pub roles: Vec<Role>,
-    /// Only those a person sees.
-    pub visible_only: bool,
-    /// At most this many.
-    pub limit: Option<u32>,
-}
-
-impl MessageQuery {
-    /// Every message of the thread: no filter set.
-    pub fn new(thread_id: impl Into<ThreadId>) -> Self {
-        Self {
-            thread_id: thread_id.into(),
-            after_seq: 0,
-            through_seq: None,
-            run: None,
-            roles: Vec::new(),
-            visible_only: false,
-            limit: None,
-        }
-    }
-
-    /// After this message sequence number.
-    #[must_use]
-    pub fn after_seq(mut self, seq: u64) -> Self {
-        self.after_seq = seq;
-        self
-    }
-
-    /// Up to and including this message sequence number.
-    #[must_use]
-    pub fn through_seq(mut self, seq: u64) -> Self {
-        self.through_seq = Some(seq);
-        self
-    }
-
-    /// Made by this run.
-    #[must_use]
-    pub fn run(mut self, run_id: impl Into<RunId>) -> Self {
-        self.run = Some(run_id.into());
-        self
-    }
-
-    /// Of these roles, added to those given before. Empty: any role.
-    #[must_use]
-    pub fn roles<I>(mut self, roles: I) -> Self
-    where
-        I: IntoIterator<Item = Role>,
-    {
-        self.roles.extend(roles);
-        self
-    }
-
-    /// Only those a person sees.
-    #[must_use]
-    pub fn visible_only(mut self) -> Self {
-        self.visible_only = true;
-        self
-    }
-
-    /// At most this many.
-    #[must_use]
-    pub fn limit(mut self, limit: u32) -> Self {
-        self.limit = Some(limit);
-        self
-    }
-}
-
-/// Which tool calls to read.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct ToolCallQuery {
-    /// The thread.
-    pub thread_id: ThreadId,
-    /// These calls only (RD10). `None`: any call of the thread. `Some(list)`: these, and an
-    /// empty list matches nothing.
-    pub ids: Option<Vec<ToolCallId>>,
-    /// Made by this run.
-    pub run: Option<RunId>,
-    /// Made by this agent's runs.
-    pub agent: Option<AgentKey>,
-    /// In these statuses. Empty: any status (an attribute filter inside the thread).
-    pub statuses: Vec<ToolCallStatus>,
-    /// Only calls without a result.
-    pub without_result: bool,
-}
-
-impl ToolCallQuery {
-    /// Every tool call of the thread: no filter set.
-    pub fn new(thread_id: impl Into<ThreadId>) -> Self {
-        Self {
-            thread_id: thread_id.into(),
-            ids: None,
-            run: None,
-            agent: None,
-            statuses: Vec::new(),
-            without_result: false,
-        }
-    }
-
-    /// These calls only; an empty list matches nothing. Always sets `Some`, adding to ids
-    /// given before.
-    #[must_use]
-    pub fn ids<I, T>(mut self, ids: I) -> Self
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<ToolCallId>,
-    {
-        self.ids
-            .get_or_insert_with(Vec::new)
-            .extend(ids.into_iter().map(Into::into));
-        self
-    }
-
-    /// Made by this run.
-    #[must_use]
-    pub fn run(mut self, run_id: impl Into<RunId>) -> Self {
-        self.run = Some(run_id.into());
-        self
-    }
-
-    /// Made by this agent's runs.
-    #[must_use]
-    pub fn agent(mut self, agent: impl Into<AgentKey>) -> Self {
-        self.agent = Some(agent.into());
-        self
-    }
-
-    /// In these statuses, added to those given before. Empty: any status.
-    #[must_use]
-    pub fn statuses<I>(mut self, statuses: I) -> Self
-    where
-        I: IntoIterator<Item = ToolCallStatus>,
-    {
-        self.statuses.extend(statuses);
-        self
-    }
-
-    /// Only calls without a result.
-    #[must_use]
-    pub fn without_result(mut self) -> Self {
-        self.without_result = true;
-        self
-    }
-}
-
-/// Which questions to read.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct QuestionQuery {
-    /// The thread.
-    pub thread_id: ThreadId,
-    /// These questions only (RD10). `None`: any question of the thread. `Some(list)`: these,
-    /// and an empty list matches nothing.
-    pub ids: Option<Vec<QuestionId>>,
-    /// In this status.
-    pub status: Option<QuestionStatus>,
-    /// Asked by this agent.
-    pub agent: Option<AgentKey>,
-    /// Of this call.
-    pub tool_call: Option<ToolCallId>,
-    /// Blocking or not.
-    pub blocking: Option<bool>,
-}
-
-impl QuestionQuery {
-    /// Every question of the thread: no filter set.
-    pub fn new(thread_id: impl Into<ThreadId>) -> Self {
-        Self {
-            thread_id: thread_id.into(),
-            ids: None,
-            status: None,
-            agent: None,
-            tool_call: None,
-            blocking: None,
-        }
-    }
-
-    /// These questions only; an empty list matches nothing. Always sets `Some`, adding to ids
-    /// given before.
-    #[must_use]
-    pub fn ids<I, T>(mut self, ids: I) -> Self
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<QuestionId>,
-    {
-        self.ids
-            .get_or_insert_with(Vec::new)
-            .extend(ids.into_iter().map(Into::into));
-        self
-    }
-
-    /// In this status.
-    #[must_use]
-    pub fn status(mut self, status: QuestionStatus) -> Self {
-        self.status = Some(status);
-        self
-    }
-
-    /// Asked by this agent.
-    #[must_use]
-    pub fn agent(mut self, agent: impl Into<AgentKey>) -> Self {
-        self.agent = Some(agent.into());
-        self
-    }
-
-    /// Of this call.
-    #[must_use]
-    pub fn tool_call(mut self, tool_call_id: impl Into<ToolCallId>) -> Self {
-        self.tool_call = Some(tool_call_id.into());
-        self
-    }
-
-    /// Blocking or not.
-    #[must_use]
-    pub fn blocking(mut self, blocking: bool) -> Self {
-        self.blocking = Some(blocking);
-        self
-    }
-}
-
-/// Which runs to read.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct RunQuery {
-    /// The thread.
-    pub thread_id: ThreadId,
-    /// Of this agent.
-    pub agent: Option<AgentKey>,
-    /// In these statuses. Empty: any status (an attribute filter inside the thread).
-    pub statuses: Vec<RunStatus>,
-    /// Only runs whose `created_at` is strictly before this time.
-    pub created_before: Option<DateTime<Utc>>,
-    /// Ordered by `input_through_seq`, highest first (ties: the newer made first), instead of
-    /// the order they were made (RD3).
-    pub highest_input_first: bool,
-    /// At most this many, after the order.
-    pub limit: Option<u32>,
-}
-
-impl RunQuery {
-    /// Every run of the thread: no filter set.
-    pub fn new(thread_id: impl Into<ThreadId>) -> Self {
-        Self {
-            thread_id: thread_id.into(),
-            agent: None,
-            statuses: Vec::new(),
-            created_before: None,
-            highest_input_first: false,
-            limit: None,
-        }
-    }
-
-    /// Of this agent.
-    #[must_use]
-    pub fn agent(mut self, agent: impl Into<AgentKey>) -> Self {
-        self.agent = Some(agent.into());
-        self
-    }
-
-    /// In these statuses, added to those given before. Empty: any status.
-    #[must_use]
-    pub fn statuses<I>(mut self, statuses: I) -> Self
-    where
-        I: IntoIterator<Item = RunStatus>,
-    {
-        self.statuses.extend(statuses);
-        self
-    }
-
-    /// Only runs made strictly before this time.
-    #[must_use]
-    pub fn created_before(mut self, time: DateTime<Utc>) -> Self {
-        self.created_before = Some(time);
-        self
-    }
-
-    /// Ordered by `input_through_seq`, highest first (ties: the newer made first). With
-    /// `.limit(1)`, the run that read the furthest into the thread.
-    #[must_use]
-    pub fn highest_input_first(mut self) -> Self {
-        self.highest_input_first = true;
-        self
-    }
-
-    /// At most this many, after the order.
-    #[must_use]
-    pub fn limit(mut self, limit: u32) -> Self {
-        self.limit = Some(limit);
-        self
-    }
-}
-
 /// Added to the database clock by a store. Zero and never moved in production; a test moves
 /// it forward to let a lease, a question or an event age. Clone it into every store handle
 /// that should share the same time.
@@ -1463,6 +1241,12 @@ impl ClockOffset {
 ///   deleted one `THREAD_DELETED`. `record_input` on either is refused the same way.
 ///   `conversation` of a deleted thread: `THREAD_DELETED`.
 ///
+/// Every store supports both named conversations and standalone execution scopes. A standalone
+/// root run and its continuations share a private journal. The journal keeps messages, events,
+/// questions, calls, shared state, and the data needed for continuation and takeover. A standalone
+/// root ID and a conversation ID with the same text address different scopes. Standalone journals
+/// never create conversation rows or appear in conversation reads and summaries.
+///
 /// The write check, for every method that takes a [`Fence`]:
 ///
 /// - **W1.** The write happens only if the run is `running` and its `attempt` and `write_seq`
@@ -1472,7 +1256,9 @@ impl ClockOffset {
 ///   than the fence's. For `finish_run` the run is no longer `running` then: a finished run
 ///   whose `attempt` matches and whose `write_seq` is one more than the fence's is
 ///   `AlreadyApplied` (the finish was written and its reply lost). After `AlreadyApplied` the
-///   caller reads again what the method's doc says.
+///   caller reads again what the method's doc says. A writer serializes logical writes for
+///   each attempt. Retrying a sequence number must supply the identical operation and payload:
+///   the sequence check cannot establish payload equality.
 /// - **W3.** After a takeover the old owner's fence gets `Lost` and changes nothing; the new
 ///   owner's writes are `Applied`. A finished run gives `Lost`, except as W2 says for
 ///   `finish_run`.
@@ -1487,7 +1273,7 @@ pub trait Store: Send + Sync + 'static {
     // ---- clock ----
 
     /// The store's clock: the database's UTC time plus the store's [`ClockOffset`] (T1, T2).
-    fn now(&self) -> StoreFuture<'_, DateTime<Utc>>;
+    fn now(&self) -> StoreFuture<'_, UtcDateTime>;
 
     // ---- from outside a run: one transaction each, the thread row held, never fenced ----
 
@@ -1495,9 +1281,13 @@ pub trait Store: Send + Sync + 'static {
     /// the engine calling [`start_run`](Self::start_run) afterwards.
     ///
     /// - **R1.** A new request stores its messages and a `queued` run in one transaction.
-    /// - **R2.** A request whose `run_id` exists in the thread returns that run (`Existing`)
-    ///   and stores nothing, messages included.
-    /// - **R3.** A thread has at most one queued run per agent and requester. A second request
+    /// - **R2.** A request whose `run_id` exists in the conversation returns that run
+    ///   (`Existing`) and stores nothing, messages included. For a standalone root, the
+    ///   store records the immutable admission atomically with the initial run and its messages.
+    ///   A retry in the same scope returns the existing run only if the admission matches.
+    ///   Message delivery IDs do not affect that comparison. A changed admission is
+    ///   `INVALID_ARGUMENT`, with nothing stored.
+    /// - **R3.** A conversation has at most one queued run per agent and requester. A second request
     ///   for the same three is `Absorbed`: no new queued run; its picked skills are added to
     ///   the queued run's (no duplicates); its `starts_after`, when it has one, replaces the
     ///   queued run's, unless the queued run has `continues`, in which case it is dropped. A
@@ -1568,7 +1358,10 @@ pub trait Store: Send + Sync + 'static {
     ///   it: the question becomes `answered` with `answer_message_seq` and the stored answer
     ///   `Answer::reply(id, Value::String(text)).to_stored()`; who answered is the message's
     ///   author, or `ThreadInput::by` when it has none. Naming a closed, blocking or unknown
-    ///   question, it is stored as an ordinary message.
+    ///   question, it is stored as an ordinary message. A message classified as
+    ///   [`QuestionMessage::Ordinary`] keeps its link without answering a newly opened question.
+    ///   A [`QuestionMessage::Reply`] must have a `question_id` (`INVALID_ARGUMENT` otherwise).
+    ///   If its question is no longer pending, A2 applies inside the transaction.
     /// - **A8.** An `Answer` naming a non-blocking question: `INVALID_ARGUMENT` (the engine
     ///   turns such an answer into a message first). An `Answer` naming a `client_tool`
     ///   question: `INVALID_ARGUMENT` (its result comes as a `ClientToolResult`).
@@ -1611,6 +1404,16 @@ pub trait Store: Send + Sync + 'static {
         input: ThreadInput,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, InputOutcome>;
+
+    /// Atomically apply input and reserve a response only for newly stored ordinary messages.
+    /// Return the existing reservation for replayed messages and preserve its original agent.
+    fn record_response<'a>(
+        &'a self,
+        input: ThreadInput,
+        agent: AgentKey,
+        candidate_run_id: RunId,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, ResponseRecorded>;
 
     /// Storage.md's row 중지.
     ///
@@ -1665,7 +1468,7 @@ pub trait Store: Send + Sync + 'static {
     /// - Also K1, W5.
     fn expire_question<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         question_id: &'a QuestionId,
         client_tool_timeout: Duration,
         plan: EventPlan<'a>,
@@ -1999,12 +1802,16 @@ pub trait Store: Send + Sync + 'static {
     fn expired_leases(&self, grace: Duration, limit: u32) -> StoreFuture<'_, Vec<RunRef>>;
 
     /// Pending questions whose `expires_at` has passed (X2 checks again).
-    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ThreadId, QuestionId)>>;
+    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ExecutionScope, QuestionId)>>;
 
     /// Threads with events older than `older_than` to prune.
     ///
     /// - **E2.** `threads_to_prune` finds threads by `oldest_event_at`.
-    fn threads_to_prune(&self, older_than: Duration, limit: u32) -> StoreFuture<'_, Vec<ThreadId>>;
+    fn threads_to_prune(
+        &self,
+        older_than: Duration,
+        limit: u32,
+    ) -> StoreFuture<'_, Vec<ExecutionScope>>;
 
     /// Removes old events of one thread (storage.md "이벤트 지우기").
     ///
@@ -2017,7 +1824,7 @@ pub trait Store: Send + Sync + 'static {
     /// - Also W5.
     fn prune_events<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         older_than: Duration,
         max_rows: u32,
     ) -> StoreFuture<'a, PruneOutcome>;
@@ -2029,6 +1836,14 @@ pub trait Store: Send + Sync + 'static {
     /// - **V1.** `due_observers` lists rows whose `next_attempt_at` has come and that are not
     ///   abandoned.
     fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>>;
+
+    /// Due rows for the named observers, applying the filter before `limit`. An empty
+    /// list matches nothing.
+    fn due_observers_for<'a>(
+        &'a self,
+        names: &'a [String],
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<ObserverRow>>;
 
     /// Moves a due row's `next_attempt_at` to now + `hold_for`. False: it was not due (someone
     /// else has it).
@@ -2073,6 +1888,8 @@ pub trait Store: Send + Sync + 'static {
     fn find_grant<'a>(&'a self, lookup: &'a GrantLookup) -> StoreFuture<'a, Option<Grant>>;
 
     /// Remembered approvals for a settings screen.
+    /// The query must pass [`GrantQuery::validate`]. Private approvals in standalone
+    /// scopes remain available to [`find_grant`](Self::find_grant) within their scope.
     fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>>;
 
     /// Puts in a remembered approval without a question.
@@ -2100,8 +1917,15 @@ pub trait Store: Send + Sync + 'static {
 
     // ---- threads ----
 
-    /// A thread, or `None` (K1).
-    fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>>;
+    /// A named conversation, or `None` when it is unknown or the scope is standalone (K1).
+    fn thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, Option<ThreadRecord>>;
+
+    /// The last committed shared state in the conversation or private execution journal.
+    /// Returns `None` when the scope has no stored state or does not exist.
+    fn scope_state<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+    ) -> StoreFuture<'a, Option<serde_json::Value>>;
 
     /// The heads of several threads, in one read (the event tailer's poll).
     ///
@@ -2109,16 +1933,19 @@ pub trait Store: Send + Sync + 'static {
     ///   list gives nothing. A
     ///   deleted thread is returned with `deleted_at` set for as long as its row exists, also
     ///   after its contents are purged (D1 keeps the row).
-    fn thread_heads<'a>(&'a self, thread_ids: &'a [ThreadId]) -> StoreFuture<'a, Vec<ThreadHead>>;
+    fn thread_heads<'a>(
+        &'a self,
+        thread_ids: &'a [ExecutionScope],
+    ) -> StoreFuture<'a, Vec<ThreadHead>>;
 
     /// The three conditions of an idle thread.
     ///
     /// - **V2.** `thread_activity().observers_untried` is true while a finished run of the
     ///   thread has an outbox row with `attempt = 0` that is not abandoned.
-    fn thread_activity<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ThreadActivity>;
+    fn thread_activity<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ThreadActivity>;
 
     /// Archives the thread: no run starts in it (K5).
-    fn archive_thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ()>;
+    fn archive_thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ()>;
 
     /// Marks the thread deleted and stops it like `cancel(Thread)`. Its contents go with
     /// [`purge_thread`](Self::purge_thread).
@@ -2130,7 +1957,7 @@ pub trait Store: Send + Sync + 'static {
     ///   it succeeds and changes nothing, so the caller can go on with the purge.
     fn delete_thread<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome>;
 
@@ -2143,7 +1970,44 @@ pub trait Store: Send + Sync + 'static {
     ///   deleted: `INVALID_ARGUMENT`. An unknown thread: `false`.
     /// - **G6.** Purging a deleted thread removes its grants; a grant for every thread stays
     ///   and its `question_id` becomes none.
-    fn purge_thread<'a>(&'a self, thread_id: &'a ThreadId, max_rows: u32) -> StoreFuture<'a, bool>;
+    fn purge_thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        max_rows: u32,
+    ) -> StoreFuture<'a, bool>;
+
+    /// Explicit administrative retention. A missing cutoff preserves that kind of
+    /// history. Returns the number of rows removed. Live grants, referenced approvals
+    /// and model diagnostics from operations with unsettled work are protected.
+    fn prune_history(
+        &self,
+        _inactive_grants_before: Option<time::UtcDateTime>,
+        _completed_model_calls_before: Option<time::UtcDateTime>,
+        _max_rows: u32,
+    ) -> StoreFuture<'_, u32> {
+        Box::pin(async {
+            Err(crate::Error::invalid_argument(
+                "this store does not support history retention",
+            ))
+        })
+    }
+
+    /// Removes a batch of an old, settled standalone operation, including its child runs.
+    /// The root ID remains reserved. Returns true when another batch is needed. False
+    /// means that there is no eligible work (missing, too recent, active, or fully purged).
+    /// Custom stores may implement this optional retention operation.
+    fn purge_standalone<'a>(
+        &'a self,
+        _root: &'a RunId,
+        _finished_before: UtcDateTime,
+        _max_rows: u32,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async {
+            Err(crate::Error::invalid_argument(
+                "this store does not support standalone retention",
+            ))
+        })
+    }
 
     // ---- reads: plain reads of committed rows, outside a transaction ----
 
@@ -2155,7 +2019,8 @@ pub trait Store: Send + Sync + 'static {
     ///   `messages` returns them; and its questions that are pending, and those that do not
     ///   wait in any status. An unknown thread: `THREAD_NOT_FOUND` (K1); a deleted thread:
     ///   `THREAD_DELETED` (K5).
-    fn conversation<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, StoredConversation>;
+    fn conversation<'a>(&'a self, scope: &'a ExecutionScope)
+    -> StoreFuture<'a, StoredConversation>;
 
     /// A run, or `None`.
     fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>>;
@@ -2197,7 +2062,7 @@ pub trait Store: Send + Sync + 'static {
     /// - **RD6.** `latest_compaction` is the one with the highest `through_seq`.
     fn latest_compaction<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         agent: &'a AgentKey,
     ) -> StoreFuture<'a, Option<CompactionRecord>>;
 
@@ -2208,17 +2073,43 @@ pub trait Store: Send + Sync + 'static {
     /// `limit`.
     fn events<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         after_seq: u64,
         through_seq: Option<u64>,
         limit: u32,
     ) -> StoreFuture<'a, Vec<StoredEvent>>;
 
-    /// Newest first: the summaries of succeeded runs of the query's agent in its threads.
+    /// A contiguous prefix with a payload byte budget. One larger first event is allowed
+    /// so the cursor always advances. A short page can have a successor.
+    fn event_page<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        after_seq: u64,
+        through_seq: Option<u64>,
+        limit: u32,
+        byte_limit: usize,
+    ) -> StoreFuture<'a, Vec<StoredEvent>> {
+        Box::pin(async move {
+            let rows = self.events(scope, after_seq, through_seq, limit).await?;
+            let mut bytes = 0_usize;
+            Ok(rows
+                .into_iter()
+                .enumerate()
+                .take_while(|(i, row)| {
+                    bytes = bytes.saturating_add(row.payload.to_string().len());
+                    *i == 0 || bytes <= byte_limit
+                })
+                .map(|(_, row)| row)
+                .collect())
+        })
+    }
+
+    /// Newest first: the summaries of succeeded runs of the query's agent in named
+    /// conversations. The query must pass [`RunSummaryQuery::validate`].
     ///
-    /// - **RD9.** With `threads` `None`, `run_summaries` reads runs of any thread; with
-    ///   `Some(list)`, only runs of those threads, and an empty list matches nothing (a list
-    ///   given as a scope never widens when it is empty).
+    /// - **RD9.** With `threads` `None`, `run_summaries` reads runs of any conversation.
+    ///   With `Some(list)` it reads only runs of the named conversations in the list. An
+    ///   empty list matches nothing.
     fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>>;
 }
 
@@ -2481,12 +2372,12 @@ mod tests {
 
     #[test]
     fn a_query_made_with_new_filters_nothing() {
-        let thread = ThreadId::from("t-1");
+        let thread = ExecutionScope::from("t-1");
         let messages = MessageQuery::new(&thread);
         assert_eq!(
             messages,
             MessageQuery {
-                thread_id: thread.clone(),
+                scope: thread.clone(),
                 after_seq: 0,
                 through_seq: None,
                 run: None,
@@ -2511,14 +2402,14 @@ mod tests {
             (None, None, None, None)
         );
         let runs = RunQuery::new(&thread);
-        assert_eq!(runs.thread_id, thread);
+        assert_eq!(runs.scope, thread);
         assert!(runs.statuses.is_empty() && runs.agent.is_none() && runs.limit.is_none());
     }
 
     #[test]
     fn a_thread_input_and_a_finish_start_empty() {
         let input = ThreadInput::new("t-1");
-        assert_eq!(input.thread_id, ThreadId::from("t-1"));
+        assert_eq!(input.scope, ExecutionScope::from("t-1"));
         assert_eq!(input.by, None);
         assert!(
             input.answers.is_empty() && input.tool_results.is_empty() && input.messages.is_empty()
@@ -2567,7 +2458,7 @@ mod tests {
 
     fn question(kind: QuestionKind, blocking: bool) -> QuestionRecord {
         QuestionRecord {
-            thread_id: "t-1".into(),
+            scope: "t-1".into(),
             question_id: "call-1".into(),
             run_id: "r-1".into(),
             agent: "assistant".into(),
@@ -2586,6 +2477,7 @@ mod tests {
                 account: Some("team@example.com".into()),
                 account_owner: Some(Author::user("2")),
                 remember: None,
+                authorization_fingerprint: None,
             },
             status: QuestionStatus::Pending,
             answer: None,
@@ -2593,8 +2485,8 @@ mod tests {
             answered_at: None,
             answer_message_seq: None,
             read_by: None,
-            expires_at: Some(Utc::now()),
-            created_at: Utc::now(),
+            expires_at: Some(UtcDateTime::now()),
+            created_at: UtcDateTime::now(),
         }
     }
 
@@ -2634,9 +2526,9 @@ mod tests {
 
     #[test]
     fn a_run_record_gives_its_ref_and_fence() {
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let record = RunRecord {
-            thread_id: "t-1".into(),
+            scope: "t-1".into(),
             run_id: "r-1".into(),
             agent: "assistant".into(),
             status: RunStatus::Running,
@@ -2667,7 +2559,7 @@ mod tests {
         assert_eq!(
             record.run_ref(),
             RunRef {
-                thread_id: "t-1".into(),
+                scope: "t-1".into(),
                 run_id: "r-1".into(),
             }
         );
@@ -2711,7 +2603,7 @@ mod tests {
         assert_eq!(
             RunRef::new("t-1", "r-1"),
             RunRef {
-                thread_id: ThreadId::from("t-1"),
+                scope: ExecutionScope::from("t-1"),
                 run_id: RunId::from("r-1"),
             }
         );
@@ -2728,7 +2620,7 @@ mod tests {
                 .visible_only()
                 .limit(20),
             MessageQuery {
-                thread_id: ThreadId::from("t-1"),
+                scope: ExecutionScope::from("t-1"),
                 after_seq: 3,
                 through_seq: Some(9),
                 run: Some(RunId::from("r-1")),
@@ -2745,7 +2637,7 @@ mod tests {
                 .statuses([ToolCallStatus::Pending])
                 .without_result(),
             ToolCallQuery {
-                thread_id: ThreadId::from("t-1"),
+                scope: ExecutionScope::from("t-1"),
                 ids: Some(vec![ToolCallId::from("c-1")]),
                 run: Some(RunId::from("r-1")),
                 agent: Some(AgentKey::from("assistant")),
@@ -2765,7 +2657,7 @@ mod tests {
                 .tool_call("c-1")
                 .blocking(true),
             QuestionQuery {
-                thread_id: ThreadId::from("t-1"),
+                scope: ExecutionScope::from("t-1"),
                 ids: Some(vec![QuestionId::from("q-1")]),
                 status: Some(QuestionStatus::Pending),
                 agent: Some(AgentKey::from("assistant")),
@@ -2777,7 +2669,7 @@ mod tests {
             QuestionQuery::new("t-1").ids(Vec::<QuestionId>::new()).ids,
             Some(Vec::new())
         );
-        let before = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let before = UtcDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let latest = RunQuery::new("t-1")
             .created_before(before)
             .highest_input_first()
@@ -2796,7 +2688,7 @@ mod tests {
                 .statuses([RunStatus::Queued])
                 .limit(5),
             RunQuery {
-                thread_id: ThreadId::from("t-1"),
+                scope: ExecutionScope::from("t-1"),
                 agent: Some(AgentKey::from("assistant")),
                 statuses: vec![RunStatus::Queued],
                 created_before: None,
@@ -2825,11 +2717,13 @@ mod tests {
                 .client_tool_timeout(Duration::from_secs(30))
                 .client_tools([tool.clone()]),
             ThreadInput {
-                thread_id: ThreadId::from("t-1"),
+                submission: None,
+                scope: ExecutionScope::from("t-1"),
                 by: Some(Author::user("1")),
                 answers: vec![answer],
                 tool_results: vec![result],
                 messages: vec![message],
+                question_messages: BTreeMap::new(),
                 closed: ClosedQuestions::Skip,
                 client_tool_timeout: Duration::from_secs(30),
                 client_tools: Some(vec![tool]),

@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    Answer, Author, ClientToolResult, ErrorCode, Gate, Message, Outcome, QuestionId, QuestionKind,
-    QuestionStatus, RunStatus, ThreadId, Tool, ToolCallStatus, ToolError, ToolSpec,
+    Answer, Author, ClientToolResult, ErrorCode, ExecutionScope, GateDecision, Message, Outcome,
+    QuestionId, QuestionKind, QuestionStatus, RunStatus, Tool, ToolCallStatus, ToolError, ToolSpec,
     tools::ask_user,
 };
 use stonetread_engine::Incoming;
@@ -43,7 +43,7 @@ fn result_for(
 
 async fn ended(
     h: &Harness,
-    _thread: &ThreadId,
+    _thread: &ExecutionScope,
     _agent: &str,
     request: stonetread_core::RunRequest,
 ) -> stonetread_core::RunResult {
@@ -105,7 +105,8 @@ async fn an_expired_approval_tells_the_model_and_the_agent_carries_on() {
 async fn an_expired_gate_input_tells_the_model_and_the_agent_carries_on() {
     let (tool, ran) = counting("deploy");
     let tool = tool.gate(|_args, _cx| {
-        Gate::input("어느 저장소?", json!({"type": "string"})).expires_in(Duration::from_secs(3600))
+        GateDecision::input("어느 저장소?", json!({"type": "string"}))
+            .expires_in(Duration::from_secs(3600))
     });
     let model = ScriptedProvider::new()
         .then_call("deploy", json!({}))
@@ -192,7 +193,7 @@ async fn approval_with_timeout(
     question_timeout: Option<Duration>,
     reply: Reply,
     tool: Tool,
-) -> (Harness, ThreadId, QuestionId, ScriptedProvider) {
+) -> (Harness, ExecutionScope, QuestionId, ScriptedProvider) {
     let model = ScriptedProvider::new().then(reply);
     let h = Setup::new(1)
         .settings(move |settings| settings.question_timeout = question_timeout)
@@ -219,7 +220,7 @@ async fn question_timeout_is_the_expiry_when_the_code_gives_none() {
     let question = h.question(&t, &id).await;
     assert_eq!(
         question.expires_at.unwrap() - question.created_at,
-        chrono::Duration::seconds(300)
+        time::Duration::seconds(300)
     );
 }
 
@@ -413,8 +414,7 @@ async fn a_new_interrupt_stops_the_clock_and_the_last_one_closing_starts_it_agai
     let restarted = h.question(&t, &clock).await.expires_at.unwrap();
     let from_answer = restarted - answered_at;
     assert!(
-        from_answer >= chrono::Duration::seconds(59)
-            && from_answer <= chrono::Duration::seconds(61),
+        from_answer >= time::Duration::seconds(59) && from_answer <= time::Duration::seconds(61),
         "{from_answer:?}"
     );
     assert_eq!(model.remaining(), 0);
@@ -539,7 +539,7 @@ fn transfer_call() -> Reply {
 
 /// Minsu's run that offered `open_page` and ended `Interrupted` on a transfer's approval; the
 /// approval's id.
-async fn interrupted_with_page(h: &Harness, t: &ThreadId) -> QuestionId {
+async fn interrupted_with_page(h: &Harness, t: &ExecutionScope) -> QuestionId {
     let result = ended(
         h,
         t,
@@ -1084,7 +1084,7 @@ async fn a_gate_refusal_and_a_persons_rejection_are_different_sentences() {
         .description("Refused.")
         .input_schema(schema(&[]))
         .function(|_cx, _args| async move { Ok::<_, ToolError>("never") })
-        .gate(|_args, _cx| Gate::deny("규칙"));
+        .gate(|_args, _cx| GateDecision::deny("규칙"));
     let (mail, _) = send_mail();
     let model = ScriptedProvider::new()
         .then(

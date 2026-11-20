@@ -1,4 +1,4 @@
-"""Waiting without sleeping for seconds (brief 5.1): poll every 10 ms, give up after `timeout`."""
+"""Waiting without sleeping for seconds: poll every 10 ms, give up after `timeout`."""
 
 from __future__ import annotations
 

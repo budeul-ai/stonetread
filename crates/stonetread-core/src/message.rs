@@ -5,8 +5,8 @@
 //! only. The engine reduces it to a model's roles, and the output part turns it into an
 //! AG-UI message (storage.md "컬럼과 JSON" `st_messages`).
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::UtcDateTime;
 
 use crate::JsonObject;
 use crate::id::{AgentKey, Author, MessageId, QuestionId, RunId, ToolCallId};
@@ -321,7 +321,7 @@ pub struct StoredMessage {
     /// The run that produced it. `None` for what arrived from outside a run.
     pub run_id: Option<RunId>,
     /// When it was stored, by the store's clock.
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
     /// The message.
     pub message: Message,
 }
@@ -391,7 +391,7 @@ mod tests {
         let stored = StoredMessage {
             seq: 3,
             run_id: None,
-            created_at: Utc::now(),
+            created_at: UtcDateTime::now(),
             message: Message::user("안녕"),
         };
         assert!(stored.visible);

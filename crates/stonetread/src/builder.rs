@@ -1,5 +1,4 @@
-//! `RuntimeBuilder`: every setting of api.md "`Runtime`", its default, and `build()` (phase 7
-//! brief 2.1).
+//! Configures the runtime, validates settings, and assembles its components.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -120,8 +119,8 @@ impl RuntimeBuilder {
 
     /// The application's gate: every tool call passes it, and it may only tighten. A second
     /// call replaces the first. The
-    /// function's future returns a [`Gate`](stonetread_core::Gate) or a
-    /// `Result<Gate, impl Into<GateError>>`; a failure refuses the call (runtime.md "gate가
+    /// function's future returns a [`GateDecision`](stonetread_core::GateDecision) or a
+    /// `Result<GateDecision, impl Into<GateError>>`; a failure refuses the call (runtime.md "gate가
     /// 실패하면 거절이다"). It gets the call and its context by value, so the future may keep
     /// them. Three ways to write it:
     ///
@@ -130,22 +129,22 @@ impl RuntimeBuilder {
     /// use stonetread::prelude::*;
     ///
     /// // 3. an `async fn` item.
-    /// async fn app_gate(call: ToolCall, cx: ToolContext) -> Gate {
+    /// async fn app_gate(call: ToolCall, cx: ToolContext) -> GateDecision {
     ///     match cx.requested_by() {
-    ///         Some(_) if call.name != "delete_everything" => Gate::Open,
-    ///         _ => Gate::deny("not for this run"),
+    ///         Some(_) if call.name != "delete_everything" => GateDecision::Open,
+    ///         _ => GateDecision::deny("not for this run"),
     ///     }
     /// }
     ///
     /// # fn example() {
     /// // 1. a sync closure: it decides at once and returns a ready future.
     /// let first = Runtime::builder()
-    ///     .gate(|call, _cx| ready(if call.name == "send_mail" { Gate::approval("send?") } else { Gate::Open }));
+    ///     .gate(|call, _cx| ready(if call.name == "send_mail" { GateDecision::approval("send?") } else { GateDecision::Open }));
     /// // 2. a closure returning an `async move` block, which may await.
     /// let second = Runtime::builder().gate(|_call, cx| async move {
     ///     match cx.requested_by() {
-    ///         Some(_) => Gate::Open,
-    ///         None => Gate::deny("nobody asked for this run"),
+    ///         Some(_) => GateDecision::Open,
+    ///         None => GateDecision::deny("nobody asked for this run"),
     ///     }
     /// });
     /// let third = Runtime::builder().gate(app_gate);
@@ -213,7 +212,7 @@ impl RuntimeBuilder {
         // and naming a `Send` future of an `AsyncFn` taking references is not possible on stable
         // Rust (`async_fn_traits`, return type notation), so the arguments are passed owned.
         // A `may_answer` that panics is "may not" (`ANSWER_NOT_ALLOWED`), as one that fails is
-        // (review F3; api.md "실패하면 안 된다로 본다").
+        // (api.md "실패하면 안 된다로 본다").
         let may_answer: Arc<MayAnswerFn> = Arc::new(move |question, answer, by| {
             caught(
                 || f(question.clone(), answer.clone(), by.clone()),
@@ -258,6 +257,64 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Deadline for each attempt of a fenced store write. Default 15 seconds.
+    pub fn store_write_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.store_write_timeout = timeout;
+        self
+    }
+
+    /// Retry the same fenced operation within this period after its first transient store error.
+    /// Waits start at 50, 200, and 800 ms and then stay at 800 ms. The default is three retries.
+    pub fn store_retry_for(mut self, duration: Duration) -> Self {
+        self.settings.store_retry_for = Some(duration);
+        self
+    }
+
+    /// Deadline for an application hook. An already running blocking callback can outlive it.
+    pub fn hook_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.hook_timeout = Some(timeout);
+        self
+    }
+
+    /// Deadline for a dispatched tool; a timed-out external effect can have an unknown outcome.
+    pub fn tool_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.tool_timeout = Some(timeout);
+        self
+    }
+
+    /// Limit the number of tools dispatched concurrently in one step.
+    pub fn max_parallel_tools(mut self, limit: usize) -> Self {
+        self.settings.max_parallel_tools = Some(limit);
+        self
+    }
+
+    /// Maximum admitted model calls across the root run and every continuation, including compactions.
+    pub fn operation_max_model_calls(mut self, count: u32) -> Self {
+        self.settings.operation_max_model_calls = Some(count);
+        self
+    }
+
+    /// Skip additional model calls once reported or estimated usage reaches this many tokens.
+    /// The final dispatched request can take usage past the limit.
+    pub fn operation_max_tokens(mut self, tokens: u64) -> Self {
+        self.settings.operation_max_tokens = Some(tokens);
+        self
+    }
+
+    /// Limit cumulative time the operation's runs spend running. Time queued or waiting for
+    /// a human or client between runs is excluded. Lease recovery within a running run counts.
+    pub fn operation_timeout(mut self, active_time: Duration) -> Self {
+        self.settings.operation_timeout = Some(active_time);
+        self
+    }
+
+    /// Abandon undelivered rows for this observer after its old workers have drained.
+    /// Configure the name during the rollout that removes the observer.
+    pub fn retire_observer(mut self, name: impl Into<String>) -> Self {
+        self.settings.retired_observers.push(name.into());
+        self
+    }
+
     /// How many runs this process runs at once. Default 64.
     pub fn max_concurrent_runs(mut self, n: u32) -> Self {
         self.settings.max_concurrent_runs = n;
@@ -286,8 +343,8 @@ impl RuntimeBuilder {
         self
     }
 
-    /// How long a failing observer is retried (dogfooding D8). A delivery that fails is tried
-    /// again after 1, 2, 4, .. seconds, at most 5 minutes apart; a failed attempt for a run
+    /// How long a failing observer is retried. A delivery that fails is tried
+    /// again after 1, 2, 4,.. seconds, at most 5 minutes apart; a failed attempt for a run
     /// that finished longer ago than this gives the observer up for that run, with one `ERROR`
     /// line. Default 24 h; more than zero and at most 366 days (`INVALID_ARGUMENT` at
     /// `build()` otherwise).
@@ -348,7 +405,7 @@ impl RuntimeBuilder {
         } = self;
 
         // 2. The tailer. Never a struct literal of `TailerSettings`: its `testing` field would
-        // break one as soon as the feature is unified on (phase 6 part 1 report, 3.3).
+        // break one as soon as the feature is unified on.
         #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
         let mut tailer_settings = TailerSettings::new(settings.flush_interval);
         #[cfg(feature = "testing")]
@@ -361,7 +418,7 @@ impl RuntimeBuilder {
         // once (output.md "같은 pod의 구독자는 방금 쓴 묶음을 바로 받는다").
         let waking: Arc<dyn Store> = Arc::new(Waking::new(store.clone(), tailer.clone()));
 
-        // 4. The observers reach the Runtime through a cell filled at the end (brief 2.4).
+        // 4. The observers reach the Runtime through a cell filled at the end.
         let cell = RuntimeCell::new();
 
         // 5. The engine.
@@ -419,14 +476,14 @@ impl RuntimeBuilder {
     }
 
     /// What the store could not hold later is refused here, naming the builder setting
-    /// (phase 7 brief 2.1; review of `MysqlStore` M-3 to M-6).
+    /// (review of `MysqlStore` M-3 to M-6).
     fn check_limits(&self) -> Result<()> {
         let mut names = Vec::new();
         for provider in &self.providers {
             check_provider_name(provider.name())
                 .map_err(|error| setting("model_provider", &error))?;
             // A model names its provider as `provider:model` (api.md "모델"): a second provider
-            // of one name could never be reached (review F13).
+            // of one name could never be reached.
             if names.contains(&provider.name()) {
                 return Err(Error::invalid_argument(format!(
                     "model_provider: two model providers are named `{}`; give them different names",

@@ -1,5 +1,5 @@
-//! Brief 5e, first half (group 4.8): the re-check before an approved call runs, and several
-//! calls of one step. r1 ends interrupted on an approval; r2 carries it on.
+//! Checks approved tool calls before execution and exercises multiple calls in a single step.
+//! The first run interrupts for approval. The continuation executes the approved call.
 
 #![allow(
     clippy::many_single_char_names,
@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde_json::json;
 use stonetread_core::{
-    Agent, AllowedBy, Answer, AppGateFn, Author, ErrorCode, Gate, Outcome, PendingQuestion,
-    ResolveError, RunStatus, ThreadId, Tool, ToolCallStatus, ToolError, tools::ask_user,
+    Agent, AllowedBy, Answer, AppGateFn, Author, ErrorCode, ExecutionScope, GateDecision, Outcome,
+    PendingQuestion, ResolveError, RunStatus, Tool, ToolCallStatus, ToolError, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::tools::{Counter, reading_cx, schema, send_mail, transfer};
@@ -35,7 +35,7 @@ fn mail_call() -> Reply {
 }
 
 /// r1 for minsu ends interrupted; returns its questions.
-async fn interrupted(h: &Harness, t: &ThreadId, agent: &str) -> Vec<PendingQuestion> {
+async fn interrupted(h: &Harness, t: &ExecutionScope, agent: &str) -> Vec<PendingQuestion> {
     let result = h
         .a()
         .engine
@@ -57,7 +57,7 @@ use stonetread_core::Message;
 /// Answers with `answers` as `by` and waits for the carrying run.
 async fn carried(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     answers: Vec<Answer>,
     by: &Author,
 ) -> stonetread_core::RunResult {
@@ -104,7 +104,10 @@ async fn e1_an_approved_call_runs_after_the_four_checks() {
     assert_eq!(model.remaining(), 0);
 }
 
-async fn refused_after_change(first: Agent, then: Agent) -> (Harness, ThreadId, ScriptedProvider) {
+async fn refused_after_change(
+    first: Agent,
+    then: Agent,
+) -> (Harness, ExecutionScope, ScriptedProvider) {
     let model = ScriptedProvider::new()
         .then(mail_call())
         .then_text("못 보냈습니다");
@@ -173,7 +176,7 @@ async fn toolset_after(
     toolset: &TestToolset,
     resolver_then: Option<Agent>,
     change: impl FnOnce(&TestToolset),
-) -> (Harness, ThreadId, ScriptedProvider) {
+) -> (Harness, ExecutionScope, ScriptedProvider) {
     let model = ScriptedProvider::new()
         .then(page_call())
         .then_text("결과를 읽었습니다");
@@ -204,7 +207,7 @@ const CHANGED: &str =
 
 async fn assert_page_call(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     model: &ScriptedProvider,
     status: ToolCallStatus,
     content: &str,
@@ -303,9 +306,9 @@ async fn e10_a_toolset_that_cannot_be_listed_now_is_toolset_unavailable() {
 async fn e11_the_checks_go_tool_schema_account_gate() {
     let toolset = notion().gate(|_tool, cx| {
         if cx.approved_by().is_some() {
-            Gate::deny("now refused")
+            GateDecision::deny("now refused")
         } else {
-            Gate::approval("만들까요?")
+            GateDecision::approval("만들까요?")
         }
     });
     let (h, t, model) = toolset_after(&toolset, None, |toolset| {
@@ -345,9 +348,9 @@ fn switchable_gate(
     Arc::new(move |_call, cx| {
         seen.lock().unwrap().push(cx.approved_by().cloned());
         let decided = if refuse.load(Ordering::SeqCst) {
-            Ok(Gate::deny("민수의 권한이 없어졌다"))
+            Ok(GateDecision::deny("민수의 권한이 없어졌다"))
         } else {
-            Ok(Gate::Open)
+            Ok(GateDecision::Open)
         };
         futures::future::ready(decided).boxed()
     })
@@ -427,7 +430,8 @@ async fn e8_a_gate_that_asks_again_raises_no_second_question() {
 
 fn input_tool() -> (Tool, Arc<Mutex<Vec<support::tools::Seen>>>) {
     let (tool, seen) = reading_cx("deploy", schema(&[]));
-    let tool = tool.gate(|_args, _cx| Gate::input("어느 저장소?", json!({"type": "object"})));
+    let tool =
+        tool.gate(|_args, _cx| GateDecision::input("어느 저장소?", json!({"type": "object"})));
     (tool, seen)
 }
 
@@ -453,6 +457,68 @@ async fn e13_an_input_gates_answer_reaches_the_tool() {
     .await;
     assert_eq!(seen.lock().unwrap()[0].input, Some(json!({"repo": "x"})));
     assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_retried_call_receives_the_original_validated_input() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let tool = Tool::builder("reserve")
+        .description("Reserve a room.")
+        .input_schema(schema(&[]))
+        .function(move |cx, _| {
+            let record = record.clone();
+            async move {
+                let mut inputs = record.lock().unwrap();
+                inputs.push(cx.input().cloned());
+                if inputs.len() == 1 {
+                    Err(ToolError::unknown("no receipt"))
+                } else {
+                    Ok("reserved")
+                }
+            }
+        })
+        .gate(|_, _| {
+            GateDecision::input("Which room?", json!({"type":"object","required":["room"]}))
+        });
+    let model = ScriptedProvider::new()
+        .then_call("reserve", json!({}))
+        .then_text("done");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("input-retry");
+    let question = interrupted(&h, &t, "a").await.remove(0);
+    let invalid = h
+        .a()
+        .engine
+        .answer(
+            &t,
+            vec![Answer::reply(question.id.clone(), json!({}))],
+            &minsu(),
+        )
+        .await;
+    assert_eq!(invalid.err().unwrap().code(), ErrorCode::InvalidArgument);
+    assert!(seen.lock().unwrap().is_empty());
+    let input = json!({"room":"A"});
+    let retry = carried(
+        &h,
+        &t,
+        vec![Answer::reply(question.id, input.clone())],
+        &minsu(),
+    )
+    .await;
+    let retry = interrupts(&retry).remove(0);
+    assert_eq!(
+        carried(&h, &t, vec![Answer::approve(retry.id)], &minsu())
+            .await
+            .outcome,
+        Outcome::Succeeded
+    );
+    assert_eq!(*seen.lock().unwrap(), [Some(input.clone()), Some(input)]);
+    model.assert_done();
 }
 
 #[tokio::test]
@@ -493,9 +559,9 @@ async fn e13b_the_carrying_run_reads_the_answer_as_it_was_given() {
 async fn e14_the_tool_reads_who_approved() {
     let (tool, seen) = reading_cx("push", schema(&["repo", "mode"]));
     let tool = tool.gate(|args, _cx| match args["mode"].as_str() {
-        Some("ask") => Gate::approval("push?"),
-        Some("grant") => Gate::approval("push?").remember("push:g"),
-        _ => Gate::Open,
+        Some("ask") => GateDecision::approval("push?"),
+        Some("grant") => GateDecision::approval("push?").remember("push:g"),
+        _ => GateDecision::Open,
     });
     let model = ScriptedProvider::new()
         .then_call("push", json!({"repo": "r", "mode": "ask"}))
@@ -589,7 +655,7 @@ async fn e15b_stopping_the_asking_run_stops_its_carrier_before_the_call_runs() {
                 if n == 2 {
                     held_gate.wait().await;
                 }
-                Ok(Gate::Open)
+                Ok(GateDecision::Open)
             }
             .boxed()
         })
@@ -673,7 +739,7 @@ async fn e15c_a_carrier_that_fails_is_not_replaced_and_its_call_never_runs() {
         .wait()
         .await
         .unwrap();
-    // r2 was the last carrier: the approved call it did not reach is closed (D10, 7A.97).
+    // r2 was the last carrier: the approved call it did not reach is closed (D10).
     let mail_call = calls_named(&h, &t, "send_mail").await.remove(0);
     assert_eq!(mail_call.status, ToolCallStatus::Failed);
     assert_eq!(sent.get(), 0);
@@ -838,12 +904,16 @@ async fn e18_an_open_call_and_an_asking_call_in_one_step() {
     assert_eq!(model.remaining(), 0);
 }
 
-// ---- dogfooding D10: a carrier that fails leaves nothing in limbo ----
+// ---- a carrier that fails leaves nothing in limbo ----
 
 const NOT_RUN: &str = "Not run: this call was approved, but the run that was to carry it out failed before it started (AGENT_SETUP_FAILED). Ask again if it is still wanted.";
 
 /// What the log's `TOOL_RESULT` events say about `call`.
-async fn told_in_log(h: &Harness, t: &ThreadId, call: &stonetread_core::ToolCallId) -> Vec<String> {
+async fn told_in_log(
+    h: &Harness,
+    t: &ExecutionScope,
+    call: &stonetread_core::ToolCallId,
+) -> Vec<String> {
     payloads(&h.events(t).await, "TOOL_RESULT")
         .into_iter()
         .filter(|payload| payload["call"] == call.as_str())
@@ -852,7 +922,7 @@ async fn told_in_log(h: &Harness, t: &ThreadId, call: &stonetread_core::ToolCall
 }
 
 crate::both!(a_failed_carrier_closes_the_approved_call_it_did_not_reach);
-/// The finding's `d10_approved_call_after_a_failed_setup` (7A.97): an approval is answered and
+/// The finding's `d10_approved_call_after_a_failed_setup`: an approval is answered and
 /// the carrier's resolver fails.
 async fn a_failed_carrier_closes_the_approved_call_it_did_not_reach(backend: Backend) {
     let (mail, sent) = send_mail();
@@ -910,7 +980,7 @@ async fn a_failed_carrier_closes_the_approved_call_it_did_not_reach(backend: Bac
 }
 
 /// The same with an answered waiting `ask_user`, and with an approved retry of a call whose
-/// result is unknown (7A.97).
+/// result is unknown.
 #[tokio::test]
 async fn a_failed_carrier_writes_an_answered_ask_user_and_an_approved_retry() {
     // An answered waiting `ask_user`: its answer is its result, and nothing runs.

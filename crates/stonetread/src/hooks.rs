@@ -1,25 +1,22 @@
-//! What the futures of `.gate(f)` and `.may_answer(f)` may return (phase 7 brief 2.3;
-//! FINDINGS U2): the plain value api.md's examples return, or a `Result` for a function that
-//! can fail. What a failure means is the engine's (runtime.md "gate가 실패하면 거절이다";
-//! "함수가 실패하면 안 된다로 본다").
+//! Adapts application gates and answer policies that return plain values or fallible results.
 
-use stonetread_core::{Gate, GateError};
+use stonetread_core::{GateDecision, GateError};
 
-/// What an application gate's future may return: a [`Gate`], or a `Result<Gate, E>` whose
-/// error becomes a [`GateError`].
+/// Accepts either a [`GateDecision`] or a fallible decision from an application gate.
+/// The error of a fallible decision is converted to [`GateError`].
 pub trait GateOutput {
-    /// The gate, or why it could not be decided.
-    fn into_gate(self) -> std::result::Result<Gate, GateError>;
+    /// Converts the callback output into a decision or an error from the gate.
+    fn into_gate(self) -> std::result::Result<GateDecision, GateError>;
 }
 
-impl GateOutput for Gate {
-    fn into_gate(self) -> std::result::Result<Gate, GateError> {
+impl GateOutput for GateDecision {
+    fn into_gate(self) -> std::result::Result<GateDecision, GateError> {
         Ok(self)
     }
 }
 
-impl<E: Into<GateError>> GateOutput for std::result::Result<Gate, E> {
-    fn into_gate(self) -> std::result::Result<Gate, GateError> {
+impl<E: Into<GateError>> GateOutput for std::result::Result<GateDecision, E> {
+    fn into_gate(self) -> std::result::Result<GateDecision, GateError> {
         self.map_err(Into::into)
     }
 }

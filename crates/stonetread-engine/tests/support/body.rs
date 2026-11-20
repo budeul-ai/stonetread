@@ -1,5 +1,5 @@
-//! `ScriptedBody`: a stand-in for the agent loop that does with the port what a script says
-//! (brief 4.1). Scripts are queued per agent key, one per run, with a separate queue for runs
+//! `ScriptedBody` drives the lifecycle without a model. Scripts are queued per agent key, one
+//! per run, with a separate queue for runs
 //! taken over. Every act is logged.
 
 use std::collections::{HashMap, VecDeque};

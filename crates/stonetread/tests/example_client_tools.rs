@@ -1,4 +1,4 @@
-//! examples/client-tools.md as tests (phase 7 brief 3.4). The page's handler (C1, lines
+//! examples/client-tools.md as tests. The page's handler (C1, lines
 //! 56–94) is in `tests/example_server.rs`, served by the test server.
 //!
 //! | block | lines | placed |

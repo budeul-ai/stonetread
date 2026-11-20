@@ -1,8 +1,7 @@
-//! Group 4.6 (and brief 5c): news written outside a run (output.md "run이 아닌 소식"). The plans
-//! are the test translator's: a `CUSTOM` in the running run, or a wrapping run.
+//! Checks how the translator records news outside a run, using either a `CUSTOM` event in the
+//! running run or a wrapping run.
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -14,11 +13,11 @@ mod support;
 use std::time::Duration;
 
 use serde_json::json;
-use stonetread_core::{Message, RunStatus, StoredEvent, ThreadId, ToolCallId};
+use stonetread_core::{ExecutionScope, Message, RunStatus, StoredEvent, ToolCallId};
 use stonetread_engine::RunHandle;
 use support::*;
 
-async fn held(h: &Harness, pod: usize, t: &ThreadId, agent: &str) -> (RunHandle, Hold) {
+async fn held(h: &Harness, pod: usize, t: &ExecutionScope, agent: &str) -> (RunHandle, Hold) {
     let hold = Hold::new();
     h.body.script(
         agent,
@@ -31,7 +30,7 @@ async fn held(h: &Harness, pod: usize, t: &ThreadId, agent: &str) -> (RunHandle,
 
 async fn interrupted(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     agent: &str,
     id: &str,
     expires: Option<Duration>,
@@ -436,10 +435,10 @@ async fn c12_news_never_moves_a_fence() {
     assert!(write[0].ok);
 }
 
-/// The log's invariants after a race (brief 4.6 c10, c11): no gap; no wrapping event inside a
+/// The log's invariants after a race: no gap; no wrapping event inside a
 /// run; every piece of news inside the run it names; every run's `write_seq` is the number of
 /// its own fenced writes, on every engine (W5).
-async fn assert_log_whole(h: &Harness, t: &ThreadId) {
+async fn assert_log_whole(h: &Harness, t: &ExecutionScope) {
     let events = h.events(t).await;
     assert_gapless(&events);
     let ranges = run_ranges(h, t).await;
@@ -464,7 +463,7 @@ async fn assert_log_whole(h: &Harness, t: &ThreadId) {
 }
 
 /// A runs `agent` `times` times, one after another: a request, two steps, a finish.
-async fn runs_one_after_another(h: &Harness, t: &ThreadId, agent: &str, times: usize) {
+async fn runs_one_after_another(h: &Harness, t: &ExecutionScope, agent: &str, times: usize) {
     for n in 0..times {
         h.body.script(
             agent,

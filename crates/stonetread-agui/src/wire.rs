@@ -1,17 +1,13 @@
-//! The wire shapes StoneTread puts on AG-UI (output.md "표준 클라이언트가 스트림에 요구하는 것",
-//! "질문 카드", "승인 질문이 싣는 것", "run이 아닌 소식"; naming.md "틀린 결론에 닿게 하는 이름" 10).
-//!
-//! Every StoneTread-specific JSON shape is made here, one function per rule; the other modules
-//! call these and build none of their own.
+//! StoneTread's AG-UI wire shapes for messages, questions, approvals, and run metadata.
 
 use ag_ui::Event;
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stonetread_core::{
     AllowedBy, Author, EventDraft, JsonObject, Message, MessageId, PendingQuestion, QuestionId,
     QuestionKind, QuestionStatus, Role,
 };
+use time::UtcDateTime;
 
 /// The one key StoneTread uses in an AG-UI `metadata` object: everything StoneTread puts in
 /// `metadata` is under it (output.md, the paragraph after "표준 클라이언트가 스트림에 요구하는 것").
@@ -26,7 +22,7 @@ pub(crate) const MESSAGE_NEWS: &str = "stonetread.message";
 /// The custom event that carries the thread's open interrupts after a change during a run.
 pub(crate) const INTERRUPTS_NEWS: &str = "stonetread.interrupts";
 
-/// `CUSTOM` name of a subscription that closes for a reason (brief 2.7; dogfooding D3/S14).
+/// `CUSTOM` name of a subscription that closes for a reason.
 pub(crate) const CLOSING: &str = "stonetread.closing";
 
 /// The prefix of StoneTread's own custom event names; `read_back` leaves such events out.
@@ -78,7 +74,7 @@ impl MessageMarks<'_> {
 
 /// The message's own `metadata` (the application's keys) with `"stonetread"` set to the marks;
 /// an application's own `"stonetread"` key is replaced. `None` when the result would be empty:
-/// `metadata` is never `null` or `{}` on the wire (REPORT.md 9c).
+/// `metadata` is never `null` or `{}` on the wire (docs/reference/agui-client-probes.md 9c).
 pub(crate) fn metadata(app: &JsonObject, marks: &MessageMarks<'_>) -> Option<JsonObject> {
     let mut metadata = app.clone();
     metadata.remove(STONETREAD);
@@ -91,7 +87,7 @@ pub(crate) fn metadata(app: &JsonObject, marks: &MessageMarks<'_>) -> Option<Jso
 
 /// The `metadata` of an event that opens or closes a message of a run: `{"stonetread":
 /// {"author", "incomplete"?}}`. Sent whole, because the client merges `metadata` one key deep
-/// (REPORT.md 9, 9a).
+/// (docs/reference/agui-client-probes.md 9, 9a).
 pub(crate) fn signed(author: &Author, incomplete: bool) -> JsonObject {
     let marks = MessageMarks {
         author: Some(author),
@@ -129,8 +125,11 @@ pub(crate) fn person(author: &Author) -> Value {
 }
 
 /// RFC 3339 in UTC with milliseconds and `Z`.
-pub(crate) fn time(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+pub(crate) fn time(at: UtcDateTime) -> String {
+    at.format(time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    ))
+    .expect("formatting a UTC timestamp as text")
 }
 
 /// A stored message as an AG-UI message (output.md row `MESSAGES_SNAPSHOT`). `None` for a
@@ -270,12 +269,12 @@ pub(crate) fn interrupt(question: &PendingQuestion) -> ag_ui::Interrupt {
     interrupt
 }
 
-/// The card's message id: `"card-"` and the question's id (phase 4 7A.43).
+/// Derives the card message ID from the question ID.
 pub(crate) fn card_id(question: &QuestionId) -> MessageId {
     MessageId::from(format!("card-{question}"))
 }
 
-/// The question a card message stands for: its stored content's `question_id` (phase 4 2.8),
+/// The question a card message stands for: its stored content's `question_id`,
 /// else the id after `card-`.
 pub(crate) fn card_question(message: &Message) -> Option<QuestionId> {
     let activity = message.activity.as_ref()?;
@@ -345,7 +344,7 @@ pub(crate) fn text(event: &Event) -> String {
 
 /// A stored payload as an event, for folding and for the typed `Frame::event`; `None` when it
 /// does not decode (the caller logs it with where it was). Decoding drops fields the library
-/// does not know; what is sent is the stored text, never the re-encoded event (review T4).
+/// does not know; what is sent is the stored text, never the re-encoded event.
 pub(crate) fn decode(payload: &Value) -> Result<Event, serde_json::Error> {
     Event::deserialize(payload)
 }
@@ -383,7 +382,7 @@ mod tests {
     use serde_json::json;
     use stonetread_core::{AllowedBy, Author, Message};
 
-    /// final-engine-output.md 2.8: a stored tool message of a call that ran says, in a snapshot
+    /// A stored tool message of a call that ran says, in a snapshot
     /// (and in `stonetread.message`), how its call came to run and who approved it. Nothing else
     /// says it: an application's own `metadata.stonetread` keys are replaced, and a message that
     /// is not a tool message sends neither key even when its fields are set.

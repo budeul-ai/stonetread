@@ -52,23 +52,22 @@ pub(crate) const MAX_MERGED_DELTA_BYTES: usize = 64 * 1024;
 /// Rows removed by one `purge_thread` call (storage.md "보관과 삭제": "한 번에 1,000행씩").
 pub(crate) const PURGE_ROWS: u32 = 1_000;
 
-/// Write jobs that may try a store call at once (the phase 3 brief's 2.5, 7A.63); the cycle call,
+/// Write jobs that may try a store call at once; the cycle call,
 /// the lease and the sweep are outside this pool.
 pub(crate) const WRITE_JOBS: usize = 8;
 
 /// At the shutdown deadline, after the tools' cancel: how long the bodies get to end before they
 /// are aborted, so a tool that stops cleanly is written `cancelled` by its body; inside
-/// [`SHUTDOWN_MARGIN`] (7A.66, phase 4's 7A.89).
+/// [`SHUTDOWN_MARGIN`].
 pub(crate) const SHUTDOWN_TOOL_WAIT: Duration = Duration::from_millis(500);
 
-/// After the shutdown deadline: the time left for the finishes, the last cycle and the releases
-/// (7A.66).
+/// After the shutdown deadline: the time left for the finishes, the last cycle and the releases.
 pub(crate) const SHUTDOWN_MARGIN: Duration = Duration::from_secs(2);
 
-/// The longest a lease, a write cycle, a sweep interval or a shutdown may be (review E11).
+/// The longest a lease, a write cycle, a sweep interval or a shutdown may be.
 const MAX_SHORT_DURATION: Duration = Duration::from_hours(24);
 
-/// The longest a client tool or a question may be waited for (review E11).
+/// The longest a client tool or a question may be waited for.
 const MAX_LONG_DURATION: Duration = Duration::from_hours(366 * 24);
 
 /// The longest wait between two looks of `RunHandle::wait` at the store.
@@ -86,6 +85,24 @@ pub struct EngineSettings {
     pub worker_name: String,
     /// How long a lease lasts; it is renewed every third of it. Default 15 s.
     pub lease_duration: Duration,
+    /// Deadline for one fenced store write before retrying its exact operation. Default 15 s.
+    pub store_write_timeout: Duration,
+    /// Optional retry window after a fenced write's first store failure. Unset uses three retries.
+    pub store_retry_for: Option<Duration>,
+    /// Optional deadline for each application hook.
+    pub hook_timeout: Option<Duration>,
+    /// Optional deadline for one tool execution after dispatch.
+    pub tool_timeout: Option<Duration>,
+    /// Maximum tool calls dispatched concurrently by one step; unlimited by default.
+    pub max_parallel_tools: Option<usize>,
+    /// Limit admitted model calls, including compactions, across a root operation and its continuations.
+    pub operation_max_model_calls: Option<u32>,
+    /// Stop dispatching more model work once reported or estimated operation tokens reach this total.
+    pub operation_max_tokens: Option<u64>,
+    /// Time spent in running runs of an operation; gaps between runs do not count.
+    pub operation_timeout: Option<Duration>,
+    /// Observer names explicitly retired by the application after draining their old workers.
+    pub retired_observers: Vec<String>,
     /// The write cycle. Default 100 ms.
     pub flush_interval: Duration,
     /// How many runs this process runs at once. Default 64.
@@ -101,7 +118,7 @@ pub struct EngineSettings {
     /// How often the sweep and the observer round run. Default 2 s.
     pub sweep_interval: Duration,
     /// How long a failing observer is tried again, counted from the run's finish; then it is
-    /// given up with one ERROR line (dogfooding D8, 7A.99). Default 24 h; more than 0, at most
+    /// given up with one ERROR line. Default 24 h; more than 0, at most
     /// 366 days.
     pub observer_retry_for: Duration,
 }
@@ -110,6 +127,15 @@ impl Default for EngineSettings {
     fn default() -> Self {
         Self {
             worker_name: default_worker_name(),
+            store_write_timeout: Duration::from_secs(15),
+            store_retry_for: None,
+            retired_observers: Vec::new(),
+            operation_max_model_calls: None,
+            operation_max_tokens: None,
+            operation_timeout: None,
+            hook_timeout: None,
+            tool_timeout: None,
+            max_parallel_tools: None,
             lease_duration: Duration::from_secs(15),
             flush_interval: Duration::from_millis(100),
             max_concurrent_runs: 64,
@@ -135,14 +161,18 @@ impl EngineSettings {
     /// characters, every duration is above zero, a lease is at least three write cycles, and
     /// `max_concurrent_runs` and `max_attempts` are at least 1. `lease_duration`,
     /// `flush_interval`, `sweep_interval` and `shutdown_timeout` are at most 24 hours,
-    /// `client_tool_timeout`, `question_timeout` and `observer_retry_for` at most 366 days (review
-    /// E11, 7A.99).
+    /// `client_tool_timeout`, `question_timeout` and `observer_retry_for` at most 366 days.
     /// `INVALID_ARGUMENT` otherwise.
     pub fn validate(&self) -> Result<()> {
         stonetread_core::limits::check_lease_owner(&self.worker_name)?;
         let mut durations = vec![
             ("lease_duration", self.lease_duration, MAX_SHORT_DURATION),
             ("flush_interval", self.flush_interval, MAX_SHORT_DURATION),
+            (
+                "store_write_timeout",
+                self.store_write_timeout,
+                MAX_SHORT_DURATION,
+            ),
             (
                 "shutdown_timeout",
                 self.shutdown_timeout,
@@ -160,6 +190,30 @@ impl EngineSettings {
                 MAX_LONG_DURATION,
             ),
         ];
+        if let Some(duration) = self.store_retry_for {
+            durations.push(("store_retry_for", duration, MAX_SHORT_DURATION));
+        }
+        if self.operation_max_model_calls == Some(0) || self.operation_max_tokens == Some(0) {
+            return Err(Error::invalid_argument(
+                "operation limits must be greater than zero",
+            ));
+        }
+        if let Some(duration) = self.operation_timeout {
+            durations.push(("operation_timeout", duration, MAX_LONG_DURATION));
+        }
+        if self.max_parallel_tools == Some(0) {
+            return Err(Error::invalid_argument(
+                "max_parallel_tools must be at least 1",
+            ));
+        }
+        for (name, value) in [
+            ("hook_timeout", self.hook_timeout),
+            ("tool_timeout", self.tool_timeout),
+        ] {
+            if let Some(value) = value {
+                durations.push((name, value, MAX_LONG_DURATION));
+            }
+        }
         if let Some(question_timeout) = self.question_timeout {
             durations.push(("question_timeout", question_timeout, MAX_LONG_DURATION));
         }
