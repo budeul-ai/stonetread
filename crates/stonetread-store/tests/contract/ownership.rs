@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use chrono::TimeDelta;
 use stonetread_core::{
     Answer, CancelTarget, LeaseState, NotStartable, Release, RunRecord, RunRef, RunStatus,
     StartOutcome,
 };
+use time::Duration as TimeDelta;
 
 use super::Harness;
 use super::build::{

@@ -1,13 +1,4 @@
-"""examples/skills-and-toolsets.md: the Python blocks and the page's claims.
-
-Block 1 is `app/skills.py`, blocks 3 and 4 are `app/toolsets.py`; block 5 (the answer endpoint) is
-`app/server_answer.py`, with the server page's tests. Block 2 uses names the page assumes
-(`runtime`, `thread`, `request`, `me`, `db`) and is the body of `skills_block_2`, unchanged. Block 6
-is the page's own two tests, placed as written and collected (brief 5.3 rule 5).
-
-The page's two `class Instances` blocks are parts of one class: `PageInstances` below joins them
-with the `__init__` the page assumes (`self.db`).
-"""
+"""Instance skills, selected skill invocation, and account-bound toolsets."""
 
 from __future__ import annotations
 
@@ -30,13 +21,13 @@ from support.wait import wait_idle, wait_until
 
 
 async def skills_block_2(runtime: Runtime, thread: str, request: Any, me: User, db: Db) -> None:
-    # ---- examples/skills-and-toolsets.md block 2 (lines 267-280) ----
     # HTTP 서버에 붙이기의 run 핸들러 안에서.
     received = await runtime.receive(thread, request, by=me.author)
 
     # "/이름"으로 시작하는 메시지는 그 스킬을 고른 것이다. 메시지는 그대로 저장되어 있다.
     first = received.messages[0].text if received.messages else ""
-    picked = first[1:].split()[0] if first.startswith("/") and len(first) > 1 else None
+    words = first[1:].split(maxsplit=1) if first.startswith("/") else []
+    picked = words[0] if words else None
 
     for agent in await db.responders(thread, received.messages):
         await runtime.run(
@@ -45,10 +36,8 @@ async def skills_block_2(runtime: Runtime, thread: str, request: Any, me: User, 
             requested_by=me.author,
             skills=[picked] if picked else [],   # 그 run의 지침에 본문이 든다
         )
-    # ---- end of examples/skills-and-toolsets.md block 2 ----
 
 
-# ---- examples/skills-and-toolsets.md block 6 (lines 723-787) ----
 import pytest
 from stonetread import Agent, Answer, AnswerNotAllowedError, MemoryStore, Message, Runtime, Skill
 from stonetread.testing import Call, ScriptedToolset, ScriptedProvider, Text
@@ -64,13 +53,13 @@ async def test_toolset_tool_waits_for_approval():
         account="jiyoung@example.com",
         account_owner="user:jiyoung",
     )
-    model = ScriptedProvider([
+    provider = ScriptedProvider([
         Call("notion__create_page", {"title": "11월 15일 회의록"}),
         Text("페이지를 만들었습니다"),
     ])
     async with Runtime(
         store=MemoryStore(),
-        model_providers=[model],
+        model_providers=[provider],
         agents=[Agent("notes", model="scripted", toolsets=[notion])],
         flush_interval=0.001,
     ) as runtime:
@@ -92,16 +81,16 @@ async def test_toolset_tool_waits_for_approval():
         result = await resumed.wait()
         assert result.text == "페이지를 만들었습니다"
         assert len(notion.calls) == 1
-        model.assert_done()  # 남은 답도, 모자란 답도, 내놓지 않은 도구를 부른 답도 없다
+        provider.assert_done()  # 남은 답도, 모자란 답도, 내놓지 않은 도구를 부른 답도 없다
 
 
 @pytest.mark.asyncio
 async def test_model_reads_a_skill():
-    model = ScriptedProvider([Call("read_skill", {"name": "meeting-notes"}), Text("회의록을 정리했습니다")])
+    provider = ScriptedProvider([Call("read_skill", {"name": "meeting-notes"}), Text("회의록을 정리했습니다")])
     skill = Skill("meeting-notes", "회의록을 쓰는 방법", "결정, 할 일, 다음 회의 셋으로 나눠 쓴다.")
     async with Runtime(
         store=MemoryStore(),
-        model_providers=[model],
+        model_providers=[provider],
         agents=[Agent("notes", model="scripted", skills=[skill])],
         flush_interval=0.001,
     ) as runtime:
@@ -109,16 +98,15 @@ async def test_model_reads_a_skill():
         await run.wait()
 
         # 첫 요청의 지침에는 목록만 있고, 본문은 도구 결과로 두 번째 요청에 온다.
-        first, second = model.requests[0], model.requests[1]
+        first, second = provider.requests[0], provider.requests[1]
         assert "meeting-notes" in first.instructions
         assert "다음 회의 셋으로" not in first.instructions
         assert any("다음 회의 셋으로" in m.text for m in second.messages)
-        model.assert_done()
-# ---- end of examples/skills-and-toolsets.md block 6 ----
+        provider.assert_done()
 
 
 class PageInstances(skills.Instances, toolsets.Instances):  # type: ignore[misc]
-    """The page's `Instances`: its skills (block 1) and toolsets (block 3)."""
+    """Resolve an agent with both project skills and connection-specific toolsets."""
 
     def __init__(self, db: Db) -> None:
         self.db = db
@@ -172,8 +160,6 @@ async def test_skills_from_a_directory_a_lazy_loader_and_a_preloaded_rule_reach_
     assert all(isinstance(s, _Skill) for s in found)
     assert sorted(s.name for s in found) == ["glossary", "house-rules", "meeting-notes"]  # one list, by name
 
-    # Block 1's resolve puts them in the agent, with the instance's model (the Rust twin checks the
-    # Rust page's fragment, which leaves the model out and is refused).
     agent = await PageInstances(db).resolve(run_start("instance:notes", THREAD))
     assert (agent.key, agent.name, agent.model) == ("instance:notes", "노트봇", "scripted")
     assert sorted(agent.skills) == ["glossary", "house-rules", "meeting-notes"]

@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use stonetread_core::{ErrorCode, Message, RunResult, Skill, ThreadId, ToolCallStatus, ToolSpec};
+use stonetread_core::{
+    Answer, ErrorCode, ExecutionScope, Message, RunResult, Skill, SkillToolset, ToolCallStatus,
+    ToolSpec,
+};
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::toolset::{TestToolset, toolset_tool};
 use support::*;
@@ -28,7 +31,7 @@ fn notes() -> Skill {
 
 async fn one_run(
     h: &Harness,
-    _thread: &ThreadId,
+    _thread: &ExecutionScope,
     request: stonetread_core::RunRequest,
 ) -> RunResult {
     h.a()
@@ -453,5 +456,300 @@ impl stonetread_core::CustomCompaction for ResolvedThrough {
             }))
         }
         .boxed()
+    }
+}
+
+#[tokio::test]
+async fn skill_toolset_opens_on_the_next_step_only_for_the_skill_read() {
+    let model = ScriptedProvider::new()
+        .then_call(
+            "read_skill_file",
+            json!({"name":"meeting-notes","path":"references/format.md"}),
+        )
+        .then(
+            Reply::call("read_skill", json!({"name":"missing"}))
+                .and_call("archive", json!({}))
+                .allow_unoffered(),
+        )
+        .then(
+            Reply::call("read_skill", json!({"name":"meeting-notes"}))
+                .and_call("archive", json!({}))
+                .and_call("kb__find", json!({}))
+                .allow_unoffered(),
+        )
+        .then(Reply::call("archive", json!({})).and_call("kb__find", json!({})))
+        .then_text("done")
+        .then_text("fresh");
+    let skill = Skill::from_dir(skill_dir()).unwrap();
+    let (archive, invoked) = tools::counting("archive");
+    let remote = TestToolset::new("kb", vec![toolset_tool("find", &[])])
+        .gate(|_, _| stonetread_core::GateDecision::Open);
+    let offline = TestToolset::new("offline", vec![toolset_tool("fetch", &[])]);
+    offline.fail_listing(true);
+    let second = Skill::builder("budget")
+        .description("inspect budget")
+        .body("Budget")
+        .build();
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .tool(tools::counting("always").0)
+                .skill_toolsets([
+                    SkillToolset::new(skill)
+                        .tool(archive)
+                        .toolset(remote.clone()),
+                    SkillToolset::new(second)
+                        .tool(tools::counting("ledger").0)
+                        .toolset(offline.clone()),
+                ])
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    one_run(&h, &t, ask(&t, "a")).await;
+    one_run(&h, &t, ask(&t, "a")).await;
+    let requests = model.requests();
+    assert_eq!(requests.len(), 6);
+    for (index, request) in requests.iter().enumerate() {
+        let tools = request.tool_names();
+        assert!(tools.contains(&"always"));
+        assert!(!tools.contains(&"ledger"));
+        assert!(!tools.contains(&"offline__fetch"));
+        assert_eq!(tools.contains(&"archive"), (3..=4).contains(&index));
+        assert_eq!(tools.contains(&"kb__find"), (3..=4).contains(&index));
+    }
+    assert_eq!(invoked.get(), 1);
+    assert_eq!(remote.calls().len(), 1);
+    assert_eq!(offline.listed(), 2);
+    assert_empty(&offline.calls());
+    let archive_calls = calls_named(&h, &t, "archive").await;
+    assert_eq!(
+        archive_calls
+            .iter()
+            .map(|call| call.status)
+            .collect::<Vec<_>>(),
+        [
+            ToolCallStatus::Failed,
+            ToolCallStatus::Failed,
+            ToolCallStatus::Succeeded
+        ]
+    );
+}
+
+crate::both!(a_bound_tool_still_requires_approval_and_resumes_with_the_skill_active);
+async fn a_bound_tool_still_requires_approval_and_resumes_with_the_skill_active(backend: Backend) {
+    let model = ScriptedProvider::new()
+        .then_call("read_skill", json!({"name":"meeting-notes"}))
+        .then_call(
+            "send_mail",
+            json!({"to":"team","subject":"notes","body":"Hello"}),
+        )
+        .then_text("sent");
+    let (mail, sent) = tools::send_mail();
+    let Some(h) = Harness::agents_on(
+        backend,
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .skill_toolset(SkillToolset::new(notes()).tool(mail))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+    let question = interrupts(&first).remove(0);
+    assert_eq!(question.tool.as_deref(), Some("send_mail"));
+    assert_eq!(sent.get(), 0);
+    h.a()
+        .engine
+        .answer(&t, vec![Answer::approve(question.id)], &person("minsu"))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(sent.get(), 1);
+    let requests = model.requests();
+    assert!(!requests[0].tool_names().contains(&"send_mail"));
+    assert!(requests[1].tool_names().contains(&"send_mail"));
+    assert!(requests[2].tool_names().contains(&"send_mail"));
+}
+
+crate::both!(a_takeover_recovers_committed_reads_and_pins_the_original_binding);
+async fn a_takeover_recovers_committed_reads_and_pins_the_original_binding(backend: Backend) {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .then_call("read_skill", json!({"name":"meeting-notes"}))
+        .then(Reply::text("lost").pause_after(0, pause.clone()))
+        .then(
+            Reply::call("archive", json!({}))
+                .and_call("moved", json!({}))
+                .and_call("mail__send", json!({}))
+                .allow_unoffered(),
+        )
+        .then_text("done");
+    let (archive, kept) = tools::counting("archive");
+    let (moved, removed) = tools::counting("moved");
+    let first_set = TestToolset::new("mail", vec![toolset_tool("send", &[])]).account("first");
+    let second_set = TestToolset::new("mail", vec![toolset_tool("send", &[])]).account("second");
+    let resolver = TestResolver::with(vec![
+        agent("a")
+            .skill_toolset(
+                SkillToolset::new(notes())
+                    .tools([archive.clone(), moved.clone()])
+                    .toolset(first_set.clone()),
+            )
+            .build()
+            .unwrap(),
+    ]);
+    let Some(h) =
+        Harness::agents_on(backend, 2, Parts::new(&model).resolver(resolver.clone())).await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    pause.entered().await;
+    resolver.set(vec![
+        agent("a")
+            .tool(moved)
+            .skill_toolset(
+                SkillToolset::new(notes())
+                    .tool(archive)
+                    .toolset(second_set.clone()),
+            )
+            .build()
+            .unwrap(),
+    ]);
+    h.a().kill();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    run.wait().await.unwrap();
+    let requests = model.requests();
+    assert!(!requests[0].tool_names().contains(&"archive"));
+    assert!(requests[1].tool_names().contains(&"moved"));
+    assert!(requests[2].tool_names().contains(&"archive"));
+    assert!(!requests[2].tool_names().contains(&"moved"));
+    assert!(requests[1].tool_names().contains(&"mail__send"));
+    assert!(!requests[2].tool_names().contains(&"mail__send"));
+    assert_empty(&second_set.calls());
+    assert_eq!((first_set.listed(), second_set.listed()), (1, 0));
+    assert_eq!((kept.get(), removed.get()), (1, 0));
+}
+
+#[tokio::test]
+async fn picked_and_preloaded_skill_tools_are_visible_on_the_first_request() {
+    let model = ScriptedProvider::new()
+        .then_text("picked")
+        .then_text("new run");
+    let picked = SkillToolset::new(notes()).tool(tools::counting("archive").0);
+    let pinned = Skill::builder("base")
+        .description("baseline")
+        .body("ready")
+        .build()
+        .preload();
+    let agent = agent("a")
+        .skill_toolsets([
+            picked,
+            SkillToolset::new(pinned).tool(tools::counting("home").0),
+        ])
+        .build()
+        .unwrap();
+    let h = Harness::agents(1, Parts::new(&model).agent(agent)).await;
+    let t = thread("t");
+    one_run(
+        &h,
+        &t,
+        ask(&t, "a").skills(["meeting-notes", "meeting-notes"]),
+    )
+    .await;
+    one_run(&h, &t, ask(&t, "a")).await;
+    let requests = model.requests();
+    assert!(requests[0].tool_names().contains(&"archive"));
+    assert!(!requests[1].tool_names().contains(&"archive"));
+    assert!(requests.iter().all(|r| r.tool_names().contains(&"home")));
+}
+
+#[tokio::test]
+async fn an_approved_tool_revalidates_the_entire_skill_binding_on_continuation() {
+    for change in [
+        "body",
+        "new-local",
+        "account",
+        "remote-schema",
+        "lazy",
+        "unchanged-lazy",
+    ] {
+        let (mail, sent) = tools::send_mail();
+        let make = |next| {
+            let body = if next && matches!(change, "body" | "lazy") {
+                "v2"
+            } else {
+                "v1"
+            };
+            let skill = Skill::builder("notes").description("meeting notes");
+            let skill = if matches!(change, "lazy" | "unchanged-lazy") {
+                skill
+                    .loader(move || async move { Ok::<_, String>(body.repeat(24_000)) })
+                    .build()
+            } else {
+                skill.body(body).build()
+            };
+            let remote = TestToolset::new(
+                "kb",
+                vec![if next && change == "remote-schema" {
+                    toolset_tool("get", &["title"])
+                } else {
+                    toolset_tool("get", &["name"])
+                }],
+            )
+            .account(if next && change == "account" {
+                "personal"
+            } else {
+                "work"
+            });
+            let mut binding = SkillToolset::new(skill).tool(mail.clone()).toolset(remote);
+            if next && change == "new-local" {
+                binding = binding.tool(tools::counting("new_tool").0);
+            }
+            agent("a").skill_toolset(binding).build().unwrap()
+        };
+        let model = ScriptedProvider::new()
+            .then_call("read_skill", json!({"name":"notes"}))
+            .then_call(
+                "send_mail",
+                json!({"to":"team","subject":"notes","body":"Hello"}),
+            )
+            .then_text("done");
+        let resolver = TestResolver::with(vec![make(false)]);
+        let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
+        let t = thread("t");
+        let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+        let question = interrupts(&first).remove(0);
+        resolver.set(vec![make(true)]);
+        h.a()
+            .engine
+            .answer(&t, vec![Answer::approve(question.id)], &person("minsu"))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let valid = change == "unchanged-lazy";
+        assert_eq!(sent.get(), usize::from(valid), "{change}");
+        assert_eq!(
+            model.requests()[2].tool_names().contains(&"send_mail"),
+            valid,
+            "{change}"
+        );
+        assert!(!model.requests()[2].tool_names().contains(&"new_tool"));
     }
 }

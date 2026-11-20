@@ -1,0 +1,57 @@
+---
+title: RunObserver
+sidebar_label: RunObserver
+description: 실행 결과를 피드에 반영하고, 워커가 같은 결과를 다시 전달해도 피드 항목을 하나만 유지하는 방법
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# RunObserver
+
+회의록 작성이 끝나면 사용자가 보는 피드에 결과를 남길 수 있다. `Runtime`에 이름을 붙여 등록한 `RunObserver`가 `FinishedRun`을 받는다. 여기에는 run ID와 실행 범위, Agent, 요청자, 종료 시각, 사용량, 결과가 들어 있다.
+
+| 종료 결과(Outcome) | 피드에서 할 수 있는 일 |
+| --- | --- |
+| 성공(`Succeeded` / `"succeeded"`) | 완료한 회의록을 저장한다. 요약 정책을 켰으면 `run_summary`도 읽을 수 있다. |
+| 질문 대기(`Interrupted` / `"interrupted"`) | 사용자의 답이 필요한 작업으로 표시한다. 승인 뒤에 이어지는 run은 별도의 완료 알림을 받는다. |
+| 취소·실패(`Cancelled`·`Failed` / `"cancelled"`·`"failed"`) | 취소 상태를 반영하거나 오류를 기록한다. |
+
+## 두 회의의 결과를 피드에 한 번씩 반영하기
+
+다른 대화에서 같은 run ID를 사용할 수 있다. 예제는 `meeting-41`과 `meeting-42`에서 모두 `minutes-1`을 사용한다. 이름이 `meeting-feed`인 observer는 성공한 run의 범위와 run ID를 키로 삼아 메모리 피드에 저장한다. 알림 전달이 끝나면 `meeting-41/minutes-1 → 예산 확정`과 `meeting-42/minutes-1 → 일정 확정`을 한 줄씩 출력한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+if matches!(run.outcome, Outcome::Succeeded) {
+    let key = RunRef::new(&run.scope, &run.run_id);
+    self.0.lock().await.entry(key).or_insert_with(|| run.text());
+}
+```
+
+[전체 코드](../../examples/handbook/src/bin/observers-feed.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+entries: dict[RunRef, str] = {}
+
+async def update_feed(runtime: Runtime, run: FinishedRun) -> None:
+    if run.outcome == "succeeded":
+        key = RunRef(run.thread_id, run.run_id, root_run_id=run.root_run_id)
+        entries.setdefault(key, run.text)
+```
+
+[전체 코드](../../examples/handbook/python/observers-feed.py)
+
+</TabItem>
+</Tabs>
+
+## 재전달과 저장 시점
+
+- **등록 이름.** run 종료 트랜잭션에서 등록된 이름마다 알림 행을 하나씩 만든다. 각 워커는 자신이 등록한 이름의 행을 처리하므로 배포 후에도 `meeting-feed` 같은 이름을 유지한다. 시작 전에 취소되거나 다른 run에 병합되어 직접 실행하지 않은 run은 별도 알림을 만들지 않는다.
+- **중복 전달.** 앱이 피드를 저장한 직후 워커가 멈추면 다른 워커가 같은 알림을 전달할 수 있다. 실제 피드 테이블에는 대화 ID와 run ID에 복합 유일 키를 두고 한 번의 조건부 삽입 또는 upsert로 반영한다. 독립 작업까지 처리할 때는 범위 종류, 대화 ID 또는 최초 run ID, 현재 run ID를 함께 식별한다. [DB에 피드 쓰기](../examples/memory.md#끝난-run을-피드에-쓰기)
+- **기다리는 대상.** `run.wait()`는 run의 종료 결과를 반환한다. 테스트에서 피드까지 확인할 때는 `observers_delivered`로 남은 알림의 처리를 기다린다. 이 함수는 실패한 전달을 테스트에 오류로 알릴 수 있다. 운영에서는 Runtime이 실패한 전달을 재시도하고, run 종료 시각부터 `observer_retry_for`(기본 24시간)가 지난 뒤에도 실패하면 마지막 오류와 `abandoned_at`을 기록한다. [Store의 완료 알림 규칙](../design/storage.md#observer)

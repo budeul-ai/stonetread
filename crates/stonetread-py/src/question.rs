@@ -1,4 +1,4 @@
-//! `Answer` (phase 9 brief 3.7): a person's answer to a blocking question.
+//! `Answer`: a person's answer to a blocking question.
 
 use pyo3::prelude::*;
 use stonetread::{Answer, AnswerKind, Remember};
@@ -32,7 +32,10 @@ impl PyAnswer {
     /// No, with a reason for the model to read (`None` is an empty reason).
     #[staticmethod]
     #[pyo3(signature = (question_id, *, reason=None))]
-    fn reject(question_id: String, reason: Option<String>) -> Self {
+    fn reject(
+        question_id: String,
+        #[pyo3(from_py_with = convert::opt_string)] reason: Option<String>,
+    ) -> Self {
         let mut value = Answer::reject(question_id);
         if let Some(reason) = reason {
             value = value.reason(reason);

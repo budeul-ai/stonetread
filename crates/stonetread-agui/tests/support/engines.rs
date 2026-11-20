@@ -1,16 +1,16 @@
-//! `Engines` (brief 3.1): one or two engines (phase 3's lifecycle with phase 4's loop) on one
+//! `Engines`: one or two engines on one
 //! store, with this crate's `Translator`, a `ScriptedProvider`, the store wrapped in `Waking`, one
 //! `Subscriptions` per engine (a "pod"), and the engines' manual or background ticks.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use stonetread_agui::{EventTailer, Subscriptions, TailerSettings, Translator, Waking};
 use stonetread_core::{
-    Agent, AppGateFn, ClockOffset, FinishedRun, MayAnswerFn, ObserverError, OutputSpeed,
-    RunFinishedHandler, RunRef, RunStatus, Store, ThreadId,
+    Agent, AppGateFn, ClockOffset, ExecutionScope, FinishedRun, MayAnswerFn, ObserverError,
+    RunFinishedHandler, RunRef, RunStatus, Store,
 };
 use stonetread_engine::{Engine, EngineSettings, TestControl};
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
@@ -51,7 +51,7 @@ impl Model {
         self.provider.remaining()
     }
 
-    /// Requests that found no reply (phase 4 7A.113).
+    /// Requests that found no reply.
     pub fn overdrawn(&self) -> usize {
         self.provider.overdrawn()
     }
@@ -98,45 +98,25 @@ impl Hold {
     }
 }
 
-/// An observer that records the runs it is told of, and can hold or fail its next call.
+/// Counts deliveries to the test observer.
 #[derive(Default)]
 pub struct Observer {
-    calls: Mutex<Vec<FinishedRun>>,
-    hold: Mutex<Option<Hold>>,
-    fail: Mutex<bool>,
+    calls: AtomicUsize,
 }
 
 impl Observer {
     pub fn count(&self) -> usize {
-        self.calls.lock().unwrap().len()
-    }
-
-    /// Its next call waits at the returned hold.
-    pub fn hold_next(&self) -> Hold {
-        let hold = Hold::new();
-        *self.hold.lock().unwrap() = Some(hold.clone());
-        hold
-    }
-
-    pub fn fail_always(&self) {
-        *self.fail.lock().unwrap() = true;
+        self.calls.load(Ordering::Relaxed)
     }
 }
 
 impl RunFinishedHandler for Observer {
     fn run_finished<'a>(
         &'a self,
-        run: &'a FinishedRun,
+        _run: &'a FinishedRun,
     ) -> BoxFuture<'a, Result<(), ObserverError>> {
         Box::pin(async move {
-            self.calls.lock().unwrap().push(run.clone());
-            if *self.fail.lock().unwrap() {
-                return Err(ObserverError::new("the observer is down"));
-            }
-            let hold = self.hold.lock().unwrap().take();
-            if let Some(hold) = hold {
-                hold.wait().await;
-            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         })
     }
@@ -156,7 +136,6 @@ pub struct Setup {
     observer: bool,
     manual: bool,
     manual_tailer: bool,
-    speed: Option<OutputSpeed>,
     settings: Vec<Change>,
     probe: bool,
 }
@@ -173,7 +152,6 @@ impl Setup {
             observer: false,
             manual: false,
             manual_tailer: false,
-            speed: None,
             settings: Vec::new(),
             probe: false,
         }
@@ -215,11 +193,6 @@ impl Setup {
     /// Every engine's store goes through a `Probe` (faults and hooks).
     pub fn probe(mut self) -> Self {
         self.probe = true;
-        self
-    }
-
-    pub fn speed(mut self, speed: OutputSpeed) -> Self {
-        self.speed = Some(speed);
         self
     }
 
@@ -332,9 +305,6 @@ impl Engines {
             if let Some(may_answer) = &setup.may_answer {
                 builder = builder.may_answer(Arc::clone(may_answer));
             }
-            if let Some(speed) = setup.speed {
-                builder = builder.output_speed(speed);
-            }
             if setup.observer {
                 let handler: Arc<dyn RunFinishedHandler> = observer.clone();
                 builder = builder.observer("observer", handler);
@@ -372,7 +342,7 @@ impl Engines {
     }
 
     /// The thread's last event seq.
-    pub async fn head(&self, thread: &ThreadId) -> u64 {
+    pub async fn head(&self, thread: &ExecutionScope) -> u64 {
         self.base
             .thread_heads(std::slice::from_ref(thread))
             .await
@@ -382,7 +352,7 @@ impl Engines {
     }
 
     /// What the store holds for a screen: the conversation snapshot's messages.
-    pub async fn conversation(&self, thread: &ThreadId) -> Vec<ag_ui::Message> {
+    pub async fn conversation(&self, thread: &ExecutionScope) -> Vec<ag_ui::Message> {
         let snapshot = stonetread_agui::snapshot(self.base.as_ref(), thread)
             .await
             .unwrap();
@@ -391,29 +361,12 @@ impl Engines {
     }
 
     /// The thread's shared state as stored.
-    pub async fn state(&self, thread: &ThreadId) -> Option<serde_json::Value> {
+    pub async fn state(&self, thread: &ExecutionScope) -> Option<serde_json::Value> {
         self.base.thread(thread).await.unwrap().unwrap().state
     }
 
     pub async fn status(&self, run: &RunRef) -> RunStatus {
         self.base.run(run).await.unwrap().unwrap().status
-    }
-
-    /// Waits until the run has `status`, 5 s at most.
-    pub async fn wait_status(&self, run: &RunRef, status: RunStatus) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let now = self.status(run).await;
-            if now == status {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{} is {now:?}, not {status:?}, after 5 s",
-                run.run_id
-            );
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
     }
 
     /// The takeover of `from`'s runs by `to`: `from` dies, the clock moves past the lease, and
@@ -424,7 +377,7 @@ impl Engines {
         self.pods[to].control.tick_sweep().await;
     }
 
-    /// The end of every test (brief 3): the script used up, never overdrawn, and no scripted
+    /// The end of every test: the script used up, never overdrawn, and no scripted
     /// call of a tool its request did not offer (`ScriptedProvider::assert_done`); no failed
     /// check on any pod; then the engines and the tailers shut down.
     pub async fn finish(self) {
@@ -483,7 +436,7 @@ pub fn approval_tool(name: &str) -> (stonetread_core::Tool, Counter) {
 /// A tool whose gate is `gate`, counting its runs, answering "done".
 pub fn gated_tool(
     name: &str,
-    gate: impl Fn(&serde_json::Value, &stonetread_core::ToolContext) -> stonetread_core::Gate
+    gate: impl Fn(&serde_json::Value, &stonetread_core::ToolContext) -> stonetread_core::GateDecision
     + Send
     + Sync
     + 'static,
@@ -560,8 +513,8 @@ impl stonetread_core::Toolset for Mailbox {
         &self,
         _tool: &stonetread_core::ToolsetTool,
         _cx: &stonetread_core::ToolContext,
-    ) -> stonetread_core::Gate {
-        stonetread_core::Gate::approval("Send this mail?")
+    ) -> stonetread_core::GateDecision {
+        stonetread_core::GateDecision::approval("Send this mail?")
             .remember("mail.send")
             .any_requester()
     }
@@ -585,7 +538,7 @@ impl stonetread_core::Toolset for Mailbox {
 /// the engine's `Incoming` field by field, as the facade does.
 pub async fn read(
     store: &dyn Store,
-    thread: &ThreadId,
+    thread: &ExecutionScope,
     body: &serde_json::Value,
 ) -> stonetread_core::Result<stonetread_engine::Incoming> {
     let input = stonetread_agui::decode(body.to_string().as_bytes())?;
@@ -601,12 +554,12 @@ pub async fn read(
 /// A request body for `thread` with these messages and `resume` entries.
 #[allow(clippy::needless_pass_by_value)] // Called with `json!(..)` literals.
 pub fn body(
-    thread: &ThreadId,
+    thread: &ExecutionScope,
     messages: serde_json::Value,
     resume: serde_json::Value,
 ) -> serde_json::Value {
     serde_json::json!({
-        "threadId": thread.as_str(), "runId": "client-run", "state": {},
+        "threadId": thread.conversation_id().unwrap().as_str(), "runId": "client-run", "state": {},
         "messages": messages, "tools": [], "context": [], "forwardedProps": {},
         "resume": resume,
     })

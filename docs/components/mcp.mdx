@@ -1,0 +1,80 @@
+---
+title: "McpToolset"
+sidebar_label: "McpToolset"
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# McpToolset
+
+배송 조회와 수거 예약을 제공하는 MCP 서버를 주문 담당 Agent에 연결해 보자. `McpToolset`에 서버 주소와 계정을 등록하면 모델은 `carrier__track_parcel`, `carrier__book_pickup`이라는 이름으로 호출할 수 있다. 앱이 허용할 도구, 사용할 계정, 승인 조건을 정한다.
+
+## 배송 계정에 McpToolset 연결하기
+
+저장소 루트에서 다음 명령으로 Deskhand의 로컬 배송 서버를 띄워 둔다. 서버는 `http://127.0.0.1:18085/mcp`에서 요청을 받고, 데모용 `acme-east` 계정으로 호출한 기록을 임시 디렉터리에 남긴다.
+
+```bash
+cargo run --manifest-path examples/deskhand/Cargo.toml --bin deskhand-mcp -- \
+  --port 18085 --log "${TMPDIR:-/tmp}/stonetread-handbook-mcp.jsonl"
+```
+
+다른 터미널에서 아래 전체 코드를 실행한다. Rust는 `stonetread`의 `mcp` 기능을 사용한다. 두 언어 모두 서버 소스에 정의된 데모 토큰을 사용한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let carrier = McpToolset::http("carrier", "http://127.0.0.1:18085/mcp")
+    .account("acme-east")
+    .account_owner(Author::user("sam"))
+    .credentials(|_| async { Ok(Some("demo-token-east-7f3a".to_owned())) })
+    .tools(["track_parcel", "book_pickup"])
+    .idempotent(["track_parcel"])
+    .gate(|tool, _cx| match tool.name() {
+        "track_parcel" => GateDecision::Open,
+        "book_pickup" => GateDecision::approval("acme-east 계정으로 수거를 예약할까요?"),
+        _ => GateDecision::deny("등록되지 않은 배송 도구입니다."),
+    })
+    .build()?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/carrier-mcp.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+carrier = McpToolset(
+    "carrier", "http://127.0.0.1:18085/mcp",
+    account="acme-east", account_owner="user:sam",
+    credentials=lambda request: "demo-token-east-7f3a",
+    tools=["track_parcel", "book_pickup"], idempotent=["track_parcel"], gate=carrier_gate,
+)
+agent = Agent("orders", model="scripted", toolsets=[carrier])
+```
+
+[전체 코드](../../examples/handbook/python/carrier-mcp.py)
+
+</TabItem>
+</Tabs>
+
+프로그램은 주문 `O-123`을 조회한 뒤 `user:sam`의 승인으로 12월 2일 수거를 예약한다. 배송 서버가 반환한 물류센터 이름과 예약 결과를 확인하면 `O-123 배송을 확인하고 수거를 예약했습니다.`가 출력된다. 서버를 끝낼 때는 해당 터미널에서 Ctrl+C를 누른다.
+
+- **승인.** McpToolset에서 호출 정책을 생략하면 모든 호출에 승인이 필요하다. 서버의 `readOnlyHint`와 `idempotentHint`는 참고 정보다. 자동 허용과 결과 불명 시 재실행은 앱이 설정한다.
+- **자격 증명.** 콜백을 지정하면 계정 이름표 `account`도 필요하다. 목록 조회와 도구 호출마다 콜백이 실행된다. HTTP 401이면 새 토큰을 한 번 요청한다. 콜백에서 Rust의 `request.refused()` 또는 Python의 `request.refused`를 읽어 갱신 여부를 결정할 수 있다. HTTP 403은 재요청 없이 거절로 처리된다.
+- **도구 목록.** `tools`에는 서버가 노출하는 원래 이름을 적는다. 생략하면 서버 목록의 처음 64개까지, 빈 목록을 지정하면 0개를 모델에 제공한다.
+
+## MCP 버전과 목록 캐시
+
+StoneTread의 MCP 클라이언트는 **Streamable HTTP와 MCP 2026-07-28**을 사용한다. `server/discover`에서 이 버전을 확인하고 `tools/list`로 목록을, `tools/call`로 결과를 받는다. 각 목록 페이지에는 `ttlMs`와 `cacheScope`가 모두 필요하다.
+
+| 서버 응답 | 다음 조회의 동작 |
+| --- | --- |
+| `ttlMs`가 양수 | 모든 페이지 중 가장 짧은 유효 시간까지 목록을 재사용한다. |
+| `ttlMs: 0` | 다음 조회에서 서버 목록을 다시 읽는다. |
+| 모든 페이지가 `public` | URL, 고정 헤더, 클라이언트 이름·버전과 도구 선택이 같으면 여러 계정이 유효한 목록을 공유한다. |
+| 한 페이지라도 `private` | 위 조건에 더해 계정 이름표와 토큰 지문까지 일치해야 재사용한다. |
+| 서버가 응답하지 않음 | 같은 자격 증명과 도구 선택으로 마지막에 확보한 목록이 24시간 이내이면 오래된 목록으로 표시해 사용할 수 있다. 인증 거절이나 필수 캐시 정보 누락에는 이 동작을 적용하지 않는다. |
+
+목록 캐시는 프로세스 메모리에 있다. 유효한 목록과 장애 시 사용할 마지막 목록을 각각 최대 1,000개 보관한다. 마지막 목록도 없으면 해당 Toolset을 사용할 수 없는 상태로 run을 시작한다. [Skill과 Toolset 설계](../design/skills-and-toolsets.md#규칙)

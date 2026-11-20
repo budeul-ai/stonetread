@@ -29,11 +29,13 @@ pub(crate) struct ObserverDispatcher {
     freeze: Freeze,
     clock: LocalClock,
     deliveries: TaskTracker,
-    /// The rows in delivery on this engine, at most one delivery each (review E8).
+    /// The rows in delivery on this engine, at most one delivery each.
     in_flight: Arc<Mutex<HashMap<(RunRef, String), InFlight>>>,
     next: Mutex<u64>,
-    /// How long a failing observer is tried again, from the run's finish (7A.99).
+    /// How long a failing observer is tried again, from the run's finish.
     retry_for: Duration,
+    retired: Vec<String>,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 /// One delivery in flight.
@@ -44,7 +46,7 @@ struct InFlight {
     abort: AbortHandle,
 }
 
-/// What a delivery that did not return within its hold is failed with (7A.69).
+/// What a delivery that did not return within its hold is failed with.
 const HUNG: &str = "the observer did not return within 30 s";
 
 impl ObserverDispatcher {
@@ -55,6 +57,7 @@ impl ObserverDispatcher {
         freeze: Freeze,
         clock: LocalClock,
         retry_for: Duration,
+        retired: Vec<String>,
     ) -> Self {
         Self {
             store,
@@ -66,6 +69,8 @@ impl ObserverDispatcher {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             next: Mutex::new(0),
             retry_for,
+            retired,
+            closed: false.into(),
         }
     }
 
@@ -93,9 +98,14 @@ impl ObserverDispatcher {
     pub(crate) async fn round(&self) -> Vec<JoinHandle<()>> {
         self.fail_hung().await;
         self.freeze.pass().await;
+        let mut names = self.names();
+        names.extend_from_slice(&self.retired);
+        if names.is_empty() {
+            return Vec::new();
+        }
         let due = match self
             .health
-            .record(self.store.due_observers(SWEEP_LIMIT).await)
+            .record(self.store.due_observers_for(&names, SWEEP_LIMIT).await)
         {
             Ok(due) => due,
             Err(error) => {
@@ -112,10 +122,11 @@ impl ObserverDispatcher {
         {
             // A row whose observer this process does not have is left alone (runtime.md "자기에게
             // 없는 이름의 observer 행은 집지 않는다").
-            let Some(handler) = self.handler(&observer) else {
+            let handler = self.handler(&observer);
+            if handler.is_none() && !self.retired.contains(&observer) {
                 continue;
-            };
-            // At most one delivery of a row at a time here (review E8).
+            }
+            // At most one delivery of a row at a time here.
             if self
                 .in_flight()
                 .contains_key(&(run.clone(), observer.clone()))
@@ -129,7 +140,22 @@ impl ObserverDispatcher {
                     .await,
             );
             match claimed {
-                Ok(true) => started.extend(self.spawn(run, observer, handler, attempt)),
+                Ok(true) => {
+                    if let Some(handler) = handler {
+                        started.extend(self.spawn(run, observer, handler, attempt));
+                    } else if let Err(error) = self
+                        .store
+                        .observer_failed(
+                            &run,
+                            &observer,
+                            "the application retired this observer",
+                            None,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%error, observer, "an observer row could not be retired");
+                    }
+                }
                 Ok(false) => {}
                 Err(error) => tracing::warn!(%error, "an observer row could not be claimed"),
             }
@@ -155,7 +181,7 @@ impl ObserverDispatcher {
         let key = (run.clone(), name.clone());
         // Held across the spawn, so the delivery forgets its entry only after it is recorded.
         let mut in_flight = self.in_flight();
-        if in_flight.contains_key(&key) {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) || in_flight.contains_key(&key) {
             return None;
         }
         let id = {
@@ -187,7 +213,7 @@ impl ObserverDispatcher {
     }
 
     /// The deliveries that have not returned within their hold, by this engine's clock: each is
-    /// dropped here and is a failed attempt (review E8, 7A.69).
+    /// dropped here and is a failed attempt.
     async fn fail_hung(&self) {
         let now = self.clock.now();
         let hung: Vec<((RunRef, String), u32)> = {
@@ -209,7 +235,7 @@ impl ObserverDispatcher {
             let failures = failures + 1;
             tracing::warn!(observer = %name, failures, "an observer did not return within its hold");
             self.freeze.pass().await;
-            // A hung delivery is a failed attempt: the time limit applies to it too (7A.99).
+            // A hung delivery is a failed attempt: the time limit applies to it too.
             let finished_at = match self.store.run(&run).await {
                 Ok(record) => record.and_then(|record| record.finished_at),
                 Err(_) => None,
@@ -238,9 +264,17 @@ impl ObserverDispatcher {
         self.deliveries.reopen();
     }
 
+    /// Stop accepting deliveries before the shutdown drain.
+    pub(crate) fn close(&self) {
+        let _barrier = self.in_flight();
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Every delivery in flight stops (shutdown's deadline, or the process dies); their rows
     /// come back when their hold lapses.
     pub(crate) fn abort_all(&self) {
+        self.close();
         for (_, entry) in self.in_flight().drain() {
             entry.abort.abort();
         }
@@ -268,9 +302,8 @@ async fn deliver(
     let finished = match read {
         Ok(finished) => finished,
         Err(error) => {
-            // A failed try: the backoff applies, and it is never given up for this (7A.99).
-            // Only if this write fails too does the hold lapse by itself (the lead's ruling on
-            // the phase 3 report).
+            // A failed try: the backoff applies, and it is never given up for this.
+            // Only if this write fails too does the hold lapse by itself.
             let failures = failures + 1;
             let reason = format!("the finished run could not be read: {error}");
             tracing::warn!(observer = %name, %error, failures, "a finished run could not be read for its observer");
@@ -290,14 +323,14 @@ async fn deliver(
     };
     let called = tokio::time::timeout(
         OBSERVER_HOLD,
-        AssertUnwindSafe(handler.run_finished(&finished)).catch_unwind(),
+        AssertUnwindSafe(async { handler.run_finished(&finished).await }).catch_unwind(),
     )
     .await;
     let failed = match called {
         Ok(Ok(Ok(()))) => None,
         Ok(Ok(Err(error))) => Some(error.message().to_owned()),
         Ok(Err(_)) => Some("the observer panicked".to_owned()),
-        // A delivery is bounded by its hold (review E8, 7A.69).
+        // A delivery is bounded by its hold.
         Err(_) => Some(HUNG.to_owned()),
     };
     let result = match failed {
@@ -331,25 +364,24 @@ fn retry_in(failures: u32) -> Duration {
 }
 
 /// The next try after a failed attempt, or none when the run finished more than `retry_for`
-/// ago by the store's clock: the observer is given up, with one ERROR line (dogfooding D8,
-/// 7A.99). A run whose finish is not known (it could not be read) is tried again.
+/// ago by the store's clock: the observer is given up, with one ERROR line. A run whose finish is not known (it could not be read) is tried again.
 async fn next_try(
     store: &dyn Store,
     (run, name): (&RunRef, &str),
     (failures, error): (u32, &str),
-    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    finished_at: Option<time::UtcDateTime>,
     retry_for: Duration,
 ) -> Option<Duration> {
     let (Some(finished_at), Ok(now)) = (finished_at, store.now().await) else {
         return Some(retry_in(failures));
     };
-    let past = (now - finished_at).to_std().unwrap_or(Duration::ZERO);
+    let past = Duration::try_from(now - finished_at).unwrap_or(Duration::ZERO);
     if past <= retry_for {
         return Some(retry_in(failures));
     }
     tracing::error!(
         observer = %name,
-        thread = %run.thread_id,
+        thread = %run.scope,
         run = %run.run_id,
         attempts = failures,
         last_error = %error,

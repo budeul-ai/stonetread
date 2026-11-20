@@ -126,7 +126,7 @@ async fn a_run_reads_the_thread_as_it_was_when_it_started() {
 /// A run of `a` for minsu with m1, waiting at the first held tool.
 async fn held_run(
     h: &Harness,
-    t: &stonetread_core::ThreadId,
+    t: &stonetread_core::ExecutionScope,
     hold: &support::Hold,
 ) -> stonetread_engine::RunHandle {
     let handle = h

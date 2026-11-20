@@ -1,4 +1,4 @@
-//! The harness of the lifecycle's scenario tests (brief 4.1): one or two engines on one store
+//! The harness of the lifecycle's scenario tests: one or two engines on one store
 //! sharing one clock, a test translator, one scripted body, one observer, and manual ticks.
 
 #![allow(dead_code, unused_imports)]
@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use stonetread_core::{
-    Answer, AnswerKind, Author, ClockOffset, MayAnswerFn, Message, NewQuestion, QuestionBody,
-    QuestionId, QuestionKind, QuestionQuery, QuestionRecord, RunFinish, RunId, RunQuery, RunRecord,
-    RunRef, RunRequest, RunStatus, Store, StoredEvent, ThreadId, ToolCallId, ToolCallQuery,
-    ToolCallRecord,
+    Answer, AnswerKind, Author, ClockOffset, ExecutionScope, MayAnswerFn, Message, NewQuestion,
+    QuestionBody, QuestionId, QuestionKind, QuestionQuery, QuestionRecord, RunFinish, RunId,
+    RunQuery, RunRecord, RunRef, RunRequest, RunStatus, Store, StoredEvent, ToolCallId,
+    ToolCallQuery, ToolCallRecord,
 };
 use stonetread_engine::{Engine, EngineSettings, TestControl};
 use stonetread_store::MemoryStore;
@@ -102,8 +102,7 @@ where
 /// A change to an engine's settings.
 pub type Change = Box<dyn Fn(&mut EngineSettings)>;
 
-/// The store the engines share (brief 4.1: [M] `MemoryStore`, [Y] MySQL with an own pool for
-/// each engine).
+/// The store the engines share ([M] `MemoryStore`, [Y] MySQL with an own pool for each engine).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Memory,
@@ -133,6 +132,7 @@ macro_rules! both {
             }
 
             #[$attr]
+            #[cfg_attr(not(stonetread_test_mysql), ignore = "requires STONETREAD_TEST_MYSQL_URL")]
             async fn mysql() {
                 super::$name(Backend::Mysql).await;
             }
@@ -239,7 +239,7 @@ pub struct Harness {
 }
 
 impl Drop for Harness {
-    /// Every test ends with its script used as scripted (7A.113, 7A.117), unless it says
+    /// Every test ends with its script used as scripted, unless it says
     /// otherwise.
     fn drop(&mut self) {
         if std::thread::panicking() || self.overdrawn_ok.load(std::sync::atomic::Ordering::SeqCst) {
@@ -247,7 +247,7 @@ impl Drop for Harness {
         }
         if let Some(parts) = &self.setup.parts {
             // Every reply taken, none asked for on an empty script, every scripted call of a
-            // tool the request offered (phase 4's 7A.117).
+            // tool the request offered.
             parts.provider.assert_done();
         }
     }
@@ -382,11 +382,11 @@ impl Harness {
         self.clock.advance(by);
     }
 
-    pub async fn events(&self, thread: &ThreadId) -> Vec<StoredEvent> {
+    pub async fn events(&self, thread: &ExecutionScope) -> Vec<StoredEvent> {
         self.base.events(thread, 0, None, 100_000).await.unwrap()
     }
 
-    pub async fn event_types(&self, thread: &ThreadId) -> Vec<String> {
+    pub async fn event_types(&self, thread: &ExecutionScope) -> Vec<String> {
         self.events(thread)
             .await
             .into_iter()
@@ -398,18 +398,18 @@ impl Harness {
         self.base.run(run).await.unwrap().expect("the run exists")
     }
 
-    pub async fn runs(&self, thread: &ThreadId) -> Vec<RunRecord> {
+    pub async fn runs(&self, thread: &ExecutionScope) -> Vec<RunRecord> {
         self.base.runs(&RunQuery::new(thread)).await.unwrap()
     }
 
-    pub async fn questions(&self, thread: &ThreadId) -> Vec<QuestionRecord> {
+    pub async fn questions(&self, thread: &ExecutionScope) -> Vec<QuestionRecord> {
         self.base
             .questions(&QuestionQuery::new(thread))
             .await
             .unwrap()
     }
 
-    pub async fn question(&self, thread: &ThreadId, id: &QuestionId) -> QuestionRecord {
+    pub async fn question(&self, thread: &ExecutionScope, id: &QuestionId) -> QuestionRecord {
         self.questions(thread)
             .await
             .into_iter()
@@ -417,14 +417,14 @@ impl Harness {
             .expect("the question exists")
     }
 
-    pub async fn calls(&self, thread: &ThreadId) -> Vec<ToolCallRecord> {
+    pub async fn calls(&self, thread: &ExecutionScope) -> Vec<ToolCallRecord> {
         self.base
             .tool_calls(&ToolCallQuery::new(thread))
             .await
             .unwrap()
     }
 
-    pub async fn call(&self, thread: &ThreadId, id: &ToolCallId) -> ToolCallRecord {
+    pub async fn call(&self, thread: &ExecutionScope, id: &ToolCallId) -> ToolCallRecord {
         self.calls(thread)
             .await
             .into_iter()
@@ -432,7 +432,7 @@ impl Harness {
             .expect("the call exists")
     }
 
-    pub async fn messages(&self, thread: &ThreadId) -> Vec<stonetread_core::StoredMessage> {
+    pub async fn messages(&self, thread: &ExecutionScope) -> Vec<stonetread_core::StoredMessage> {
         self.base
             .messages(&stonetread_core::MessageQuery::new(thread))
             .await
@@ -554,13 +554,13 @@ pub fn logged(log: &std::sync::Mutex<Vec<u8>>) -> String {
 
 // ---- data ----
 
-pub fn thread(id: &str) -> ThreadId {
-    ThreadId::from(id)
+pub fn thread(id: &str) -> ExecutionScope {
+    ExecutionScope::from(id)
 }
 
-pub fn run_ref(thread: &ThreadId, run: &RunId) -> RunRef {
+pub fn run_ref(thread: &ExecutionScope, run: &RunId) -> RunRef {
     RunRef {
-        thread_id: thread.clone(),
+        scope: thread.clone(),
         run_id: run.clone(),
     }
 }
@@ -575,7 +575,7 @@ pub fn said(by: &str, text: &str) -> Message {
 }
 
 /// A request for `agent` in `thread`.
-pub fn ask(thread: &ThreadId, agent: &str) -> RunRequest {
+pub fn ask(thread: &ExecutionScope, agent: &str) -> RunRequest {
     RunRequest::new(thread, agent)
 }
 
@@ -681,7 +681,7 @@ pub fn assert_gapless(events: &[StoredEvent]) {
 }
 
 /// `first..=last` event seq of every finished run of the thread.
-pub async fn run_ranges(h: &Harness, thread: &ThreadId) -> Vec<(RunId, u64, u64)> {
+pub async fn run_ranges(h: &Harness, thread: &ExecutionScope) -> Vec<(RunId, u64, u64)> {
     h.runs(thread)
         .await
         .into_iter()
@@ -812,7 +812,7 @@ pub fn results(
 }
 
 /// The thread's calls of this tool, in order.
-pub async fn calls_named(h: &Harness, thread: &ThreadId, name: &str) -> Vec<ToolCallRecord> {
+pub async fn calls_named(h: &Harness, thread: &ExecutionScope, name: &str) -> Vec<ToolCallRecord> {
     let mut calls: Vec<ToolCallRecord> = h
         .calls(thread)
         .await

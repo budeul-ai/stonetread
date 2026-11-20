@@ -1,4 +1,4 @@
-//! Group A (brief 3.2): what the standard client requires, one row of output.md's table each,
+//! Group A: what the standard client requires, one row of output.md's table each,
 //! on logs written by hand. (a3 and a12 need the engine: part 2. a11 is in `sse.rs`.)
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
@@ -150,7 +150,7 @@ async fn a2_nothing_but_run_started_or_run_error_between_runs(backend: Backend) 
         news_inside_r4.take_while(|event| !matches!(event, ag_ui::Event::RunFinished(_))).any(|event| matches!(event, ag_ui::Event::Custom(custom) if custom.name == "stonetread.message")),
         "the person's message during r4 is a CUSTOM inside it"
     );
-    // One verifier over the whole thread log, from its first event (review C1).
+    // One verifier over the whole thread log, from its first event.
     check(&[], &whole, false);
 }
 

@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>회의실 예약 · StoneTread</title>
+    <style>
+      :root {
+        font-family: "Instrument Sans", "Apple SD Gothic Neo", system-ui, sans-serif;
+        color: #17332e;
+        background: #f4f6f2;
+        line-height: 1.6;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+      }
+      header,
+      main {
+        max-width: 1020px;
+        margin: auto;
+        padding-inline: clamp(18px, 4vw, 48px);
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-block: 17px;
+        border-bottom: 1px solid #c9d5cb;
+      }
+      header strong {
+        font-size: 1.15rem;
+      }
+      a {
+        color: #176249;
+      }
+      main {
+        padding-block: clamp(30px, 6vw, 68px);
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(2.2rem, 5vw, 3.6rem);
+        line-height: 1.1;
+        letter-spacing: -0.065em;
+      }
+      h2 {
+        font-size: 1.35rem;
+        letter-spacing: -0.035em;
+        margin-bottom: 16px;
+      }
+      .intro {
+        margin-top: 12px;
+        color: #4f655c;
+        word-break: keep-all;
+      }
+      .desk {
+        display: grid;
+        grid-template-columns: 1fr 1.1fr;
+        gap: 16px;
+        margin-top: 28px;
+      }
+      .panel {
+        background: #fffefa;
+        border: 1px solid #cad5cb;
+        border-radius: 14px;
+        padding: clamp(18px, 3vw, 28px);
+        min-width: 0;
+      }
+      label {
+        display: block;
+        font-weight: 650;
+        font-size: 0.92rem;
+        margin: 12px 0 4px;
+      }
+      input,
+      select,
+      button {
+        font: inherit;
+      }
+      input,
+      select {
+        width: 100%;
+        padding: 9px 10px;
+        border: 1px solid #b5c6b9;
+        border-radius: 7px;
+        background: white;
+        color: inherit;
+      }
+      .pair {
+        display: grid;
+        grid-template-columns: 1.5fr 1fr;
+        gap: 12px;
+      }
+      .role {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .role label {
+        margin: 0;
+      }
+      .role select {
+        width: auto;
+      }
+      .actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 15px;
+      }
+      button {
+        background: #1c573f;
+        color: white;
+        font-weight: 650;
+        border: 1px solid #1c573f;
+        border-radius: 7px;
+        padding: 8px 16px;
+        cursor: pointer;
+      }
+      button.secondary {
+        background: white;
+        color: #244b39;
+        border-color: #bccdbd;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      :focus-visible {
+        outline: 3px solid #6c953b;
+        outline-offset: 2px;
+      }
+      form > button {
+        margin-top: 18px;
+      }
+      .status {
+        display: inline-block;
+        color: #375b31;
+        background: #edf3df;
+        padding: 4px 9px;
+        border-radius: 5px;
+        font-weight: 650;
+      }
+      .detail {
+        margin-top: 12px;
+        color: #3f554a;
+      }
+      .error {
+        margin-top: 12px;
+        color: #9e382c;
+        font-weight: 600;
+      }
+      .events {
+        margin-top: 16px;
+      }
+      .events ol {
+        margin: 0;
+        padding-left: 1.4rem;
+        color: #40564a;
+        font:
+          13px/1.8 "IBM Plex Mono",
+          ui-monospace,
+          monospace;
+        max-height: 15rem;
+        overflow: auto;
+      }
+      .events h2 {
+        margin-bottom: 6px;
+      }
+      .foot {
+        font-size: 0.85rem;
+        color: #4f655c;
+        margin-top: 18px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 680px) {
+        .desk {
+          grid-template-columns: 1fr;
+        }
+        header {
+          gap: 12px;
+          flex-wrap: wrap;
+        }
+        .role label {
+          font-size: 0.8rem;
+        }
+        .role select {
+          font-size: 0.88rem;
+        }
+        .pair {
+          grid-template-columns: 1fr 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>StoneTread / Room Booking</strong>
+      <div class="role">
+        <label for="persona">데모 계정</label
+        ><select id="persona">
+          <option value="demo-member">민아 · 신청자</option>
+          <option value="demo-approver">준 · 시설 담당자</option>
+        </select>
+      </div>
+    </header>
+    <main>
+      <h1>회의실 예약</h1>
+      <p class="intro">
+        민아가 시간을 신청하면 agent가 승인을 요청합니다. 시설 담당자 준이 승인한 뒤 예약이 확정됩니다.
+      </p>
+      <div class="desk">
+        <section class="panel">
+          <h2>예약 신청</h2>
+          <form id="booking">
+            <label for="room">회의실</label
+            ><select id="room">
+              <option>한강</option>
+              <option>노들</option>
+            </select>
+            <div class="pair">
+              <div><label for="day">날짜</label><input id="day" type="date" required /></div>
+              <div>
+                <label for="hour">시작 시간</label
+                ><select id="hour"></select>
+              </div>
+            </div>
+            <button id="submit" type="submit">1시간 예약 신청</button>
+          </form>
+        </section>
+        <section class="panel" aria-live="polite">
+          <h2>현재 요청</h2>
+          <span id="state" class="status">신청 전</span>
+          <p class="detail" id="summary">회의실과 날짜를 선택하세요.</p>
+          <p class="detail" id="outcome"></p>
+          <p class="detail" id="instructions"></p>
+          <div class="actions" id="decisions" hidden>
+            <button type="button" id="approve">승인</button
+            ><button type="button" id="reject" class="secondary">거절</button>
+          </div>
+        </section>
+      </div>
+      <p class="error" id="error" role="alert"></p>
+      <section class="panel events">
+        <h2>실행 기록</h2>
+        <p id="empty">요청을 보내면 이곳에 agent의 실행 기록이 나타납니다.</p>
+        <ol id="log"></ol>
+      </section>
+      <p class="foot">
+        예약 시간은 한국 시간입니다. 로컬 데모용 계정을 사용하며 서버를 다시 시작하면 기록이 초기화됩니다.
+        <a href="/docs">HTTP API 열기</a>
+      </p>
+    </main>
+    <script>
+      "use strict";
+      const el = (id) => document.getElementById(id);
+      const today = new Date();
+      el("day").value = [
+        today.getFullYear(),
+        String(today.getMonth() + 1).padStart(2, "0"),
+        String(today.getDate()).padStart(2, "0"),
+      ].join("-");
+      for (let h = 9; h <= 17; h++) el("hour").add(new Option(String(h).padStart(2, "0") + ":00", String(h)));
+      let thread = location.hash.slice(1),
+        pending = null,
+        retry = null,
+        busy = false;
+      function log(text) {
+        const li = document.createElement("li");
+        li.textContent = text;
+        el("log").append(li);
+        el("empty").hidden = true;
+      }
+      function controls() {
+        el("persona").disabled = busy;
+        el("submit").disabled = busy || el("persona").value !== "demo-member";
+        el("approve").disabled = el("reject").disabled = busy;
+        el("decisions").hidden = !pending;
+        el("instructions").textContent =
+          pending && el("persona").value === "demo-member"
+            ? "시설 담당자 계정으로 전환해 승인하거나 거절하세요."
+            : "";
+      }
+      async function api(path, method = "GET", body) {
+        const res = await fetch(path, {
+          method,
+          headers: { Authorization: "Bearer " + el("persona").value, "Content-Type": "application/json" },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        if (!res.ok) {
+          const err = await res.json();
+          throw Error(typeof err.detail === "string" ? err.detail : "입력값을 확인하세요.");
+        }
+        return res;
+      }
+      async function refresh() {
+        const item = await (await api("/requests/" + thread)).json();
+        const snapshot = item.snapshot;
+        pending = snapshot.pendingQuestions[0]?.id || null;
+        el("state").textContent = pending ? "승인 대기" : item.confirmed ? "예약 확정" : "예약되지 않음";
+        el("summary").textContent =
+          item.slot.day +
+          " · " +
+          item.slot.room +
+          " · " +
+          item.slot.hour +
+          ":00–" +
+          (item.slot.hour + 1) +
+          ":00";
+        const lastTool = snapshot.messages.filter((m) => m.role === "tool").at(-1);
+        el("outcome").textContent = pending ? "" : lastTool?.content || "";
+        controls();
+      }
+      async function run(action) {
+        if (busy) return;
+        busy = true;
+        controls();
+        el("error").textContent = "";
+        try {
+          await action();
+        } catch (e) {
+          el("error").textContent = e.message;
+        } finally {
+          busy = false;
+          controls();
+        }
+      }
+      async function stream(response) {
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        let tail = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          tail += value;
+          const lines = tail.split(/\r?\n/);
+          tail = lines.pop();
+          for (const line of lines) {
+            if (!line.startsWith("data:")) continue;
+            const event = JSON.parse(line.slice(5));
+            if (
+              event.type === "RUN_STARTED" ||
+              event.type === "RUN_FINISHED" ||
+              event.type === "RUN_ERROR" ||
+              event.type === "TOOL_CALL_START"
+            )
+              log(event.type + (event.toolCallName ? " · " + event.toolCallName : ""));
+          }
+        }
+      }
+      el("booking").onsubmit = (event) => {
+        event.preventDefault();
+        run(async () => {
+          const body = { room: el("room").value, day: el("day").value, hour: Number(el("hour").value) };
+          const signature = JSON.stringify(body);
+          if (retry?.signature !== signature) retry = { signature, id: crypto.randomUUID() };
+          const res = await api("/requests/" + retry.id, "POST", body);
+          thread = retry.id;
+          history.replaceState(null, "", "#" + thread);
+          pending = null;
+          el("log").replaceChildren();
+          el("state").textContent = "처리 중";
+          el("summary").textContent = "agent 응답을 받는 중입니다.";
+          el("outcome").textContent = "";
+          await stream(res);
+          await refresh();
+          retry = null;
+        });
+      };
+      function decision(approved) {
+        run(async () => {
+          const res = await (
+            await api("/requests/" + thread + "/decision", "POST", { question_id: pending, approved })
+          ).json();
+          log((approved ? "담당자 승인" : "담당자 거절") + " · " + res.outcome);
+          await refresh();
+        });
+      }
+      el("approve").onclick = () => decision(true);
+      el("reject").onclick = () => decision(false);
+      el("persona").onchange = () => {
+        el("error").textContent = "";
+        controls();
+      };
+      controls();
+      if (/^[0-9a-f-]{36}$/i.test(thread)) run(refresh);
+    </script>
+  </body>
+</html>

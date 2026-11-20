@@ -6,11 +6,11 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::UtcDateTime;
 
 use crate::error::{Error, Result};
-use crate::id::{AgentKey, Author, GrantId, MAX_ID_LEN, QuestionId, ThreadId};
+use crate::id::{AgentKey, Author, ExecutionScope, GrantId, MAX_ID_LEN, QuestionId, ThreadId};
 use crate::limits::{check_account, check_duration};
 
 /// Checks a grant key: the id rule, 1 to 128 printable ASCII characters without spaces
@@ -42,19 +42,22 @@ pub struct Grant {
     pub requested_by: Option<Author>,
     /// It covers anyone who asks.
     pub any_requester: bool,
-    /// The thread it holds in. `None`: every thread.
-    pub thread: Option<ThreadId>,
+    /// The execution scope it holds in. `None`: every scope.
+    pub thread: Option<ExecutionScope>,
     /// Who gave it.
     pub granted_by: Author,
     /// The question whose answer made it. `None`: put in without a question, or the
     /// question went with its thread's contents.
     pub question_id: Option<QuestionId>,
     /// When it was made.
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: UtcDateTime,
     /// When it stops matching. `None`: never.
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub expires_at: Option<UtcDateTime>,
     /// When it was revoked. A revoked approval stays and no longer matches.
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub revoked_at: Option<UtcDateTime>,
     /// Who revoked it.
     pub revoked_by: Option<Author>,
 }
@@ -74,7 +77,7 @@ pub struct NewGrant {
     pub requested_by: Option<Author>,
     /// It covers anyone who asks.
     pub any_requester: bool,
-    /// The thread it holds in, unless it holds in every thread.
+    /// The named conversation it holds in, unless it holds in every thread.
     pub thread: Option<ThreadId>,
     /// It holds in every thread of the agent.
     pub every_thread: bool,
@@ -123,8 +126,8 @@ impl NewGrant {
 
     /// In this thread.
     #[must_use]
-    pub fn thread(mut self, thread_id: &ThreadId) -> Self {
-        self.thread = Some(thread_id.clone());
+    pub fn thread(mut self, thread: &ThreadId) -> Self {
+        self.thread = Some(thread.clone());
         self
     }
 
@@ -199,7 +202,7 @@ pub struct GrantQuery {
     pub granted_by: Option<Author>,
     /// Those of this agent. `None`: any.
     pub agent: Option<AgentKey>,
-    /// Those that hold in this thread only. `None`: any.
+    /// Those that hold in this named conversation only. `None`: any.
     pub thread: Option<ThreadId>,
     /// Revoked ones too.
     pub include_revoked: bool,
@@ -228,8 +231,8 @@ impl GrantQuery {
 
     /// Those that hold in this thread only.
     #[must_use]
-    pub fn thread(mut self, thread_id: &ThreadId) -> Self {
-        self.thread = Some(thread_id.clone());
+    pub fn thread(mut self, thread: &ThreadId) -> Self {
+        self.thread = Some(thread.clone());
         self
     }
 
@@ -238,6 +241,20 @@ impl GrantQuery {
     pub fn include_revoked(mut self) -> Self {
         self.include_revoked = true;
         self
+    }
+
+    /// Checks any supplied granter, agent, and conversation identifiers.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(by) = &self.granted_by {
+            by.validate()?;
+        }
+        if let Some(agent) = &self.agent {
+            agent.validate()?;
+        }
+        if let Some(thread) = &self.thread {
+            thread.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -254,7 +271,7 @@ pub struct GrantLookup {
     /// for anyone.
     pub requested_by: Option<Author>,
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
 }
 
 #[cfg(test)]

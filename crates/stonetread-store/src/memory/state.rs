@@ -1,20 +1,20 @@
 //! What a `MemoryStore` keeps, and the transaction a method works in.
 //!
-//! A thread's state is in two parts. Its rows (the thread row, runs, tool calls, questions,
-//! compactions, model calls, observer rows) are small and change in place: a transaction works
-//! on a copy of them. Its logs (messages and events) only grow: a transaction collects what it
-//! appends and adds it on commit, so a write never copies a thread's events.
+//! An execution scope keeps mutable rows and append-only logs. A transaction works on a copy of
+//! the rows and appends to the logs at commit. Conversation metadata exists only for named
+//! threads.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
 use stonetread_core::{
-    AgentKey, Author, CompactionRecord, EventDraft, EventPlan, EventRange, Grant, GrantId,
-    Interrupt, JsonObject, Message, MessageId, ModelCallFinish, ModelCallRecord, NotStartable,
-    QuestionId, QuestionKind, QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunStatus,
-    StoredEvent, StoredMessage, ThreadId, ThreadMoment, ThreadNews, ThreadRecord, ToolCallRecord,
+    AgentKey, Author, CompactionRecord, EventDraft, EventPlan, EventRange, ExecutionScope, Grant,
+    GrantId, Interrupt, JsonObject, Message, MessageId, ModelCallFinish, ModelCallRecord,
+    NotStartable, QuestionId, QuestionKind, QuestionRecord, QuestionStatus, Result, RunId,
+    RunRecord, RunStatus, StoredEvent, StoredMessage, ThreadMoment, ThreadNews, ThreadRecord,
+    ToolCallRecord,
 };
+use time::{Duration as TimeDelta, UtcDateTime};
 
 /// A message's key in its thread (`uq_messages_key`): the agent it is for ('' for every
 /// agent) and its id.
@@ -29,19 +29,19 @@ pub(super) fn message_key(message: &Message) -> MessageKey {
 }
 
 /// `now + by`, or the end of time.
-pub(super) fn later(now: DateTime<Utc>, by: Duration) -> DateTime<Utc> {
-    TimeDelta::from_std(by)
+pub(super) fn later(now: UtcDateTime, by: Duration) -> UtcDateTime {
+    TimeDelta::try_from(by)
         .ok()
-        .and_then(|by| now.checked_add_signed(by))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+        .and_then(|by| now.checked_add(by))
+        .unwrap_or(UtcDateTime::MAX)
 }
 
 /// `now - by`, or the start of time.
-pub(super) fn earlier(now: DateTime<Utc>, by: Duration) -> DateTime<Utc> {
-    TimeDelta::from_std(by)
+pub(super) fn earlier(now: UtcDateTime, by: Duration) -> UtcDateTime {
+    TimeDelta::try_from(by)
         .ok()
-        .and_then(|by| now.checked_sub_signed(by))
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+        .and_then(|by| now.checked_sub(by))
+        .unwrap_or(UtcDateTime::MIN)
 }
 
 /// An author as a column keeps it: the id, without the display name (`requested_by`,
@@ -53,7 +53,7 @@ pub(super) fn id_only(author: &Author) -> Author {
 /// The whole store.
 #[derive(Default)]
 pub(super) struct World {
-    pub(super) threads: BTreeMap<ThreadId, ThreadState>,
+    pub(super) scopes: BTreeMap<ExecutionScope, ScopeState>,
     pub(super) grants: Vec<GrantRow>,
     pub(super) counters: Counters,
 }
@@ -87,39 +87,50 @@ impl Counters {
     }
 }
 
-/// One thread: its rows and its logs.
-pub(super) struct ThreadState {
-    pub(super) rows: ThreadRows,
-    pub(super) log: ThreadLog,
+/// One execution scope: its rows and its logs.
+pub(super) struct ScopeState {
+    pub(super) rows: ScopeRows,
+    pub(super) log: ScopeLog,
 }
 
-impl ThreadState {
+impl ScopeState {
     /// Appends events straight to the log, for a write that cannot fail once it has started.
     pub(super) fn append_events(
         &mut self,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
         run_id: Option<&RunId>,
         drafts: Vec<EventDraft>,
     ) -> Option<EventRange> {
-        append(
-            &mut self.rows.thread,
-            &mut self.log.events,
-            now,
-            run_id,
-            drafts,
-        )
+        append(&mut self.rows, &mut self.log.events, now, run_id, drafts)
     }
 }
 
-/// A thread's rows, which a transaction copies.
+/// The mutable rows a transaction copies.
 #[derive(Clone)]
-pub(super) struct ThreadRows {
-    pub(super) thread: ThreadRecord,
+pub(super) struct ScopeRows {
+    pub(super) scope: ExecutionScope,
+    pub(super) conversation: Option<ConversationRow>,
+    pub(super) admission: Option<[u8; 32]>,
+    pub(super) standalone_purged: bool,
+    pub(super) receipts: std::sync::Arc<BTreeMap<String, crate::receipt::Entry>>,
+    pub(super) last_message_seq: u64,
+    pub(super) last_event_seq: u64,
+    pub(super) last_pruned_event_seq: u64,
+    pub(super) oldest_event_at: Option<UtcDateTime>,
+    pub(super) running_run: Option<RunId>,
+    pub(super) state: Option<serde_json::Value>,
     pub(super) runs: Vec<RunRow>,
     pub(super) tool_calls: Vec<ToolCallRecord>,
     pub(super) questions: Vec<QuestionRow>,
     pub(super) compactions: Vec<CompactionRecord>,
     pub(super) outbox: Vec<OutboxRow>,
+}
+
+#[derive(Clone)]
+pub(super) struct ConversationRow {
+    pub(super) archived_at: Option<UtcDateTime>,
+    pub(super) deleted_at: Option<UtcDateTime>,
+    created: UtcDateTime,
 }
 
 #[derive(Clone)]
@@ -139,23 +150,23 @@ pub(super) struct QuestionRow {
 pub(super) struct OutboxRow {
     pub(super) run_id: RunId,
     pub(super) observer: String,
-    pub(super) next_attempt_at: DateTime<Utc>,
+    pub(super) next_attempt_at: UtcDateTime,
     pub(super) attempt: u32,
     pub(super) last_error: Option<String>,
-    pub(super) abandoned_at: Option<DateTime<Utc>>,
+    pub(super) abandoned_at: Option<UtcDateTime>,
 }
 
 /// A thread's logs, in sequence order, and its model call rows (one per step: kept out of the
 /// part a transaction copies, M-11). Pruned events and purged rows are gone from them.
 #[derive(Default)]
-pub(super) struct ThreadLog {
+pub(super) struct ScopeLog {
     pub(super) messages: Vec<StoredMessage>,
     pub(super) message_keys: HashMap<MessageKey, u64>,
     pub(super) events: Vec<StoredEvent>,
     pub(super) model_calls: Vec<ModelCallRecord>,
 }
 
-impl ThreadLog {
+impl ScopeLog {
     pub(super) fn message(&self, seq: u64) -> Option<&StoredMessage> {
         let at = self.messages.partition_point(|message| message.seq < seq);
         self.messages.get(at).filter(|message| message.seq == seq)
@@ -174,12 +185,12 @@ impl ThreadLog {
 pub(super) struct GrantRow {
     pub(super) grant: Grant,
     /// The thread of `grant.question_id`, so that purging that thread can clear it (G6).
-    pub(super) question_thread: Option<ThreadId>,
+    pub(super) question_thread: Option<ExecutionScope>,
 }
 
 impl GrantRow {
     /// Not revoked and not expired at `now`.
-    pub(super) fn is_live(&self, now: DateTime<Utc>) -> bool {
+    pub(super) fn is_live(&self, now: UtcDateTime) -> bool {
         self.grant.revoked_at.is_none() && self.grant.expires_at.is_none_or(|at| at > now)
     }
 }
@@ -193,10 +204,10 @@ pub(super) struct GrantPut {
     pub(super) account: String,
     /// `None`: anyone who asks (`any_requester`).
     pub(super) requested_by: Option<Author>,
-    pub(super) thread: Option<ThreadId>,
+    pub(super) thread: Option<ExecutionScope>,
     pub(super) granted_by: Author,
-    pub(super) question: Option<(ThreadId, QuestionId)>,
-    pub(super) expires_at: Option<DateTime<Utc>>,
+    pub(super) question: Option<(ExecutionScope, QuestionId)>,
+    pub(super) expires_at: Option<UtcDateTime>,
 }
 
 impl World {
@@ -204,14 +215,14 @@ impl World {
     /// that does not exist starts empty and is made by the commit (K1).
     pub(super) fn transact<T>(
         &mut self,
-        thread_id: &ThreadId,
-        now: DateTime<Utc>,
+        scope: &ExecutionScope,
+        now: UtcDateTime,
         f: impl FnOnce(&mut Tx<'_>) -> Result<T>,
     ) -> Result<T> {
-        let empty = ThreadLog::default();
-        let (rows, log) = match self.threads.get(thread_id) {
+        let empty = ScopeLog::default();
+        let (rows, log) = match self.scopes.get(scope) {
             Some(thread) => (thread.rows.clone(), &thread.log),
-            None => (ThreadRows::new(thread_id.clone(), now), &empty),
+            None => (ScopeRows::new(scope.clone(), now), &empty),
         };
         let mut tx = Tx {
             now,
@@ -229,11 +240,11 @@ impl World {
         };
         let value = f(&mut tx)?;
         let changes = tx.into_changes();
-        self.commit(thread_id, changes);
+        self.commit(scope, changes);
         Ok(value)
     }
 
-    fn commit(&mut self, thread_id: &ThreadId, changes: Changes) {
+    fn commit(&mut self, scope: &ExecutionScope, changes: Changes) {
         let Changes {
             rows,
             new_messages,
@@ -246,11 +257,11 @@ impl World {
             now,
         } = changes;
         let thread = self
-            .threads
-            .entry(thread_id.clone())
-            .or_insert_with(|| ThreadState {
+            .scopes
+            .entry(scope.clone())
+            .or_insert_with(|| ScopeState {
                 rows: rows.clone(),
-                log: ThreadLog::default(),
+                log: ScopeLog::default(),
             });
         thread.rows = rows;
         thread.log.messages.extend(new_messages);
@@ -277,7 +288,7 @@ impl World {
     }
 
     /// Writes a remembered approval, or renews the live row for the same five things (G3).
-    pub(super) fn put_grant(&mut self, now: DateTime<Utc>, put: GrantPut) -> Grant {
+    pub(super) fn put_grant(&mut self, now: UtcDateTime, put: GrantPut) -> Grant {
         let requester = put.requested_by.as_ref().map(Author::id);
         let same = self.grants.iter_mut().find(|row| {
             let grant = &row.grant;
@@ -318,27 +329,47 @@ impl World {
     }
 }
 
-impl ThreadRows {
-    fn new(thread_id: ThreadId, now: DateTime<Utc>) -> Self {
+impl ScopeRows {
+    fn new(scope: ExecutionScope, now: UtcDateTime) -> Self {
+        let conversation = scope.conversation_id().map(|_| ConversationRow {
+            archived_at: None,
+            deleted_at: None,
+            created: now,
+        });
         Self {
-            thread: ThreadRecord {
-                thread_id,
-                last_message_seq: 0,
-                last_event_seq: 0,
-                last_pruned_event_seq: 0,
-                oldest_event_at: None,
-                running_run: None,
-                state: None,
-                archived_at: None,
-                deleted_at: None,
-                created_at: now,
-            },
+            scope,
+            conversation,
+            admission: None,
+            standalone_purged: false,
+            receipts: std::sync::Arc::default(),
+            last_message_seq: 0,
+            last_event_seq: 0,
+            last_pruned_event_seq: 0,
+            oldest_event_at: None,
+            running_run: None,
+            state: None,
             runs: Vec::new(),
             tool_calls: Vec::new(),
             questions: Vec::new(),
             compactions: Vec::new(),
             outbox: Vec::new(),
         }
+    }
+
+    pub(super) fn thread_record(&self) -> Option<ThreadRecord> {
+        let conversation = self.conversation.as_ref()?;
+        Some(ThreadRecord {
+            scope: self.scope.clone(),
+            last_message_seq: self.last_message_seq,
+            last_event_seq: self.last_event_seq,
+            last_pruned_event_seq: self.last_pruned_event_seq,
+            oldest_event_at: self.oldest_event_at,
+            running_run: self.running_run.clone(),
+            state: self.state.clone(),
+            archived_at: conversation.archived_at,
+            deleted_at: conversation.deleted_at,
+            created_at: conversation.created,
+        })
     }
 
     pub(super) fn run(&self, run_id: &RunId) -> Option<&RunRecord> {
@@ -384,7 +415,9 @@ impl ThreadRows {
 
     /// Archived or deleted: no run starts (K5).
     pub(super) fn is_closed(&self) -> bool {
-        self.thread.archived_at.is_some() || self.thread.deleted_at.is_some()
+        self.conversation
+            .as_ref()
+            .is_some_and(|row| row.archived_at.is_some() || row.deleted_at.is_some())
     }
 
     fn pending(&self) -> impl Iterator<Item = &QuestionRecord> {
@@ -428,7 +461,7 @@ impl ThreadRows {
         if self.is_closed() {
             return Some(NotStartable::ThreadClosed);
         }
-        if self.thread.running_run.is_some() {
+        if self.running_run.is_some() {
             return Some(NotStartable::ThreadBusy);
         }
         if self.agent_waits(&run.agent) {
@@ -470,9 +503,9 @@ impl ThreadRows {
 
 /// One method's work on one thread.
 pub(super) struct Tx<'w> {
-    pub(super) now: DateTime<Utc>,
-    pub(super) rows: ThreadRows,
-    log: &'w ThreadLog,
+    pub(super) now: UtcDateTime,
+    pub(super) rows: ScopeRows,
+    log: &'w ScopeLog,
     grants: &'w [GrantRow],
     counters: &'w mut Counters,
     new_messages: Vec<StoredMessage>,
@@ -487,7 +520,7 @@ pub(super) struct Tx<'w> {
 
 /// What a transaction keeps when it commits.
 struct Changes {
-    rows: ThreadRows,
+    rows: ScopeRows,
     new_messages: Vec<StoredMessage>,
     new_keys: HashMap<MessageKey, u64>,
     new_events: Vec<StoredEvent>,
@@ -495,7 +528,7 @@ struct Changes {
     grant_puts: Vec<GrantPut>,
     new_model_calls: Vec<ModelCallRecord>,
     model_call_ends: Vec<(u64, ModelCallFinish)>,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
 }
 
 impl Tx<'_> {
@@ -538,8 +571,8 @@ impl Tx<'_> {
         }
     }
 
-    pub(super) fn thread_id(&self) -> ThreadId {
-        self.rows.thread.thread_id.clone()
+    pub(super) fn scope(&self) -> ExecutionScope {
+        self.rows.scope.clone()
     }
 
     pub(super) fn next_order(&mut self) -> u64 {
@@ -566,22 +599,38 @@ impl Tx<'_> {
         &mut self,
         mut message: Message,
         run_id: Option<&RunId>,
-    ) -> Option<StoredMessage> {
+    ) -> Result<Option<StoredMessage>> {
         let key = message_key(&message);
-        if self.seq_of(&key).is_some() {
-            return None;
+        let existing = self.seq_of(&key).and_then(|seq| {
+            self.log
+                .message(seq)
+                .or_else(|| self.new_messages.iter().find(|stored| stored.seq == seq))
+        });
+        crate::rules::check_message_owner(
+            &message,
+            run_id.is_some(),
+            existing.map(|stored| {
+                (
+                    stored.role.as_str(),
+                    stored.run_id.as_ref() == run_id,
+                    !stored.visible,
+                )
+            }),
+        )?;
+        if existing.is_some() {
+            return Ok(None);
         }
         message.tool_calls.clear();
-        self.rows.thread.last_message_seq += 1;
+        self.rows.last_message_seq += 1;
         let stored = StoredMessage {
-            seq: self.rows.thread.last_message_seq,
+            seq: self.rows.last_message_seq,
             run_id: run_id.cloned(),
             created_at: self.now,
             message,
         };
         self.new_keys.insert(key, stored.seq);
         self.new_messages.push(stored.clone());
-        Some(stored)
+        Ok(Some(stored))
     }
 
     /// Replaces an activity message's content (the one rewrite storage.md allows, when a run
@@ -614,7 +663,7 @@ impl Tx<'_> {
         drafts: Vec<EventDraft>,
     ) -> Option<EventRange> {
         append(
-            &mut self.rows.thread,
+            &mut self.rows,
             &mut self.new_events,
             self.now,
             run_id,
@@ -631,8 +680,8 @@ impl Tx<'_> {
             return;
         }
         let moment = ThreadMoment {
-            thread_id: self.thread_id(),
-            running_run: self.rows.thread.running_run.clone(),
+            scope: self.scope(),
+            running_run: self.rows.running_run.clone(),
             open_interrupts: self.rows.open_interrupts(),
             news,
             finished_status: None,
@@ -665,20 +714,20 @@ impl Tx<'_> {
 }
 
 fn append(
-    thread: &mut ThreadRecord,
+    rows: &mut ScopeRows,
     events: &mut Vec<StoredEvent>,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run_id: Option<&RunId>,
     drafts: Vec<EventDraft>,
 ) -> Option<EventRange> {
     if drafts.is_empty() {
         return None;
     }
-    let first_seq = thread.last_event_seq + 1;
+    let first_seq = rows.last_event_seq + 1;
     for draft in drafts {
-        thread.last_event_seq += 1;
+        rows.last_event_seq += 1;
         events.push(StoredEvent {
-            seq: thread.last_event_seq,
+            seq: rows.last_event_seq,
             run_id: run_id.cloned(),
             event_type: draft.event_type,
             payload: draft.payload,
@@ -686,17 +735,17 @@ fn append(
         });
     }
     // storage.md "이벤트 지우기": the first event written after a prune sets it again.
-    if thread.oldest_event_at.is_none() {
-        thread.oldest_event_at = Some(now);
+    if rows.oldest_event_at.is_none() {
+        rows.oldest_event_at = Some(now);
     }
     Some(EventRange {
         first_seq,
-        last_seq: thread.last_event_seq,
+        last_seq: rows.last_event_seq,
     })
 }
 
 /// A model call row's end: its usage and when (M3).
-fn end_model_call(call: &mut ModelCallRecord, finish: ModelCallFinish, now: DateTime<Utc>) {
+fn end_model_call(call: &mut ModelCallRecord, finish: ModelCallFinish, now: UtcDateTime) {
     call.usage = finish.usage;
     call.usage_estimated = finish.usage_estimated;
     call.detail = finish.detail;

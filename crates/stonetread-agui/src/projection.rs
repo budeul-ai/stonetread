@@ -1,5 +1,4 @@
-//! `ThreadProjection`: the catch-up events of each start (output.md "시작하는 방법"; phase 5
-//! review §1; rulings items 1, 2, 3, 8, 9).
+//! Builds catch-up events when a conversation subscription starts or reconnects.
 //!
 //! The catch-up is made from what is stored, so it is the same on every process; it is not in
 //! the log and has no sequence numbers. `RunProgress` and `Prelude` serve the run in progress
@@ -16,7 +15,7 @@ use stonetread_core::{PendingQuestion, RunId, ThreadId};
 
 use crate::wire;
 
-/// What the store said, read in the order of `subscribe` (brief 2.7).
+/// What the store said, read in the order of `subscribe`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Stored {
     /// Every visible message with seq <= L, cards filled from their questions, as AG-UI
@@ -29,21 +28,20 @@ pub(crate) struct Stored {
 }
 
 /// A catch-up, and what refused part of it while it was built: the library's fold, the run's
-/// replay or the check of the result. A refusal is reported; the catch-up is still sent (brief
-/// 2.5, rulings item 4).
+/// replay or the check of the result. A refusal is reported; the catch-up is still sent.
 #[derive(Debug, Default)]
 pub(crate) struct CatchUp {
     pub events: Vec<Event>,
     pub refusals: Vec<String>,
 }
 
-/// The catch-up run's id (rulings item 3): the same on every process, and never a stored run's
-/// id, because core's id rule refuses a space (brief 6.13).
+/// The catch-up run's id: the same on every process, and never a stored run's
+/// id, because core's id rule refuses a space.
 pub(crate) fn catch_up_run_id(thread_id: &ThreadId, position: u64) -> RunId {
     RunId::from(format!("catch-up {thread_id} {position}"))
 }
 
-/// `join` while a run is in progress (output.md's first sequence; review J1, J2, J9, J13).
+/// `join` while a run is in progress (output.md's first sequence).
 /// `run_events`: the running run's stored events from its `RUN_STARTED` up to the position,
 /// decoded.
 pub(crate) fn join_running(
@@ -57,16 +55,15 @@ pub(crate) fn join_running(
 
     let mut progress = RunProgress::new();
     // A continuing run starts with the result of an earlier run's call: without the seed the
-    // replay fails `UnknownId` (review J3).
+    // replay fails `UnknownId`.
     progress.seed(&stored.conversation);
     if let Err(error) = progress.replay(run_events) {
-        // The progress stays as it was up to the refused event (review T2).
+        // The progress stays as it was up to the refused event.
         refusals.push(format!("the running run's replay was refused: {error}"));
     }
 
     let mut events = Vec::new();
-    // Another agent's open approval is shown at once, not when this run ends (rulings item 1;
-    // review J9).
+    // Another agent's open approval is shown at once, not when this run ends.
     if !stored.open_interrupts.is_empty() {
         let id = catch_up_run_id(thread_id, position);
         events.push(RunStartedEvent::new(thread_id.as_str(), id.as_str()).into());
@@ -82,7 +79,7 @@ pub(crate) fn join_running(
     checked(stored, events, refusals)
 }
 
-/// `join` while no run is in progress (output.md's second sequence; review J4): four events
+/// `join` while no run is in progress (output.md's second sequence): four events
 /// from the store, the open interrupts read from the questions, whatever the last run ended
 /// with and whether or not its events are pruned.
 pub(crate) fn join_idle(thread_id: &ThreadId, position: u64, stored: &Stored) -> CatchUp {
@@ -90,8 +87,7 @@ pub(crate) fn join_idle(thread_id: &ThreadId, position: u64, stored: &Stored) ->
     let events = vec![
         RunStartedEvent::new(thread_id.as_str(), id.as_str()).into(),
         Event::messages_snapshot(stored.conversation.clone()),
-        // A joining client's state is not trusted: always a snapshot, `{}` when there is none
-        // (brief 6.14).
+        // A joining client's state is not trusted: always a snapshot, `{}` when there is none.
         Event::state_snapshot(stored.state.clone().unwrap_or_else(|| json!({}))),
         finished(thread_id, &id, &stored.open_interrupts),
     ];
@@ -99,14 +95,14 @@ pub(crate) fn join_idle(thread_id: &ThreadId, position: u64, stored: &Stored) ->
 }
 
 /// A reopening catch-up, and whether its replay met a result for a call it did not know: the
-/// caller then reads the conversation and reopens again with it as the seed (review F7).
+/// caller then reads the conversation and reopens again with it as the seed.
 #[derive(Debug)]
 pub(crate) struct Reopened {
     pub catch_up: CatchUp,
     pub unknown_id: bool,
 }
 
-/// `after(n)` with a run open at `n` (output.md's third sequence; review J5, J8, J12): that
+/// `after(n)` with a run open at `n` (output.md's third sequence): that
 /// run's events from its `RUN_STARTED` up to `n`, decoded; `seed` is the stored conversation, or
 /// nothing on a first try. Each open entity's start alone, no snapshot: the client holds the rest
 /// already.
@@ -133,8 +129,7 @@ pub(crate) fn reopen(seed: &[Message], run_events: &[Event]) -> Reopened {
     }
 }
 
-/// The catch-up run of a subscription that would otherwise end with nothing (brief 2.7, review
-/// Q2): `RUN_STARTED` and a `RUN_FINISHED` carrying the open interrupts, or success.
+/// The catch-up run of a subscription that would otherwise end with nothing: `RUN_STARTED` and a `RUN_FINISHED` carrying the open interrupts, or success.
 pub(crate) fn catch_up_run(
     thread_id: &ThreadId,
     position: u64,
@@ -159,8 +154,7 @@ fn finished(thread_id: &ThreadId, run_id: &RunId, open: &[PendingQuestion]) -> E
         .into()
 }
 
-/// The stored conversation completed from the running run's events (review §1 "What has to be
-/// fed" 3; rulings item 2): a step's reasoning and answer are stored after the whole response,
+/// The stored conversation completed from the running run's events: a step's reasoning and answer are stored after the whole response,
 /// and activities and the state change in rows only when the run finishes. The library's
 /// client `Applier` folds the run, seeded with the stored activities and the thread's state
 /// only (seeding it with stored text would apply their events twice). From it: the state; every
@@ -205,7 +199,7 @@ fn completed(
 
 /// Each catch-up is observed by a fresh producer-side verifier seeded with the stored
 /// conversation, in debug builds and in tests; a refusal is reported and the catch-up is still
-/// sent (brief 2.5 "Checked once when built"; review §2).
+/// sent.
 fn checked(stored: &Stored, events: Vec<Event>, mut refusals: Vec<String>) -> CatchUp {
     if cfg!(debug_assertions) {
         let mut verifier = EventVerifier::new();

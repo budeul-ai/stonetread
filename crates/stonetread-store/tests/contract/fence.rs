@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread_core::{
     CancelTarget, ErrorCode, EventBatch, Fence, Fenced, GrantLookup, GrantQuery, Message,
-    NewCompaction, NewGrant, RunStatus, StepWrite,
+    NewCompaction, NewGrant, RunStatus, StepWrite, ThreadId,
 };
 
 use super::Harness;
@@ -331,7 +331,7 @@ pub async fn w5_methods_without_a_fence_never_change_write_seq(h: &Harness) {
         .put_grant(
             NewGrant::new(AGENT, "mail.send")
                 .requested_by(KIM)
-                .thread(&thread("t-1"))
+                .thread(&ThreadId::from("t-1"))
                 .granted_by(KIM),
         )
         .await
@@ -342,7 +342,7 @@ pub async fn w5_methods_without_a_fence_never_change_write_seq(h: &Harness) {
             key: "mail.send".into(),
             account: None,
             requested_by: Some(KIM.into()),
-            thread_id: thread("t-1"),
+            scope: thread("t-1"),
         })
         .await
         .unwrap();

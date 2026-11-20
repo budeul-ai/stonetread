@@ -1,13 +1,11 @@
-"""examples/skills-and-toolsets.md block 5, as written: the answer endpoint, registered on
-server.md's `app` (importing this module adds the route). Added: the imports the block assumes."""
+"""Register the question-answer endpoint on the test application's FastAPI router."""
 
 # ruff: noqa
-from fastapi import Depends  # added
+from fastapi import Depends
 
-from app.server import app  # added
-from app.web import User, current_user  # added
+from app.server import app
+from app.web import User, current_user
 
-# ---- examples/skills-and-toolsets.md block 5 (lines 556-586) ----
 from typing import Literal
 
 from fastapi import HTTPException
@@ -34,9 +32,8 @@ async def answer(thread: str, question_id: str, body: AnswerBody, me: User = Dep
     }[body.choice]
     try:
         # 답해도 되는 사람인지는 runtime이 본다. toolset에 적은 계정의 주인(지영)만 승인할 수 있다.
-        handle = await runtime.answer(thread, [reply], by=me.author)
+        continued_run = await runtime.answer(thread, [reply], by=me.author)
     except AnswerNotAllowedError:
         raise HTTPException(403, "이 계정의 주인만 답할 수 있습니다")
-    # 돌아오는 handle은 이어 갈 노트봇의 run이다. 그 run의 시킨 사람은 여전히 민수다.
-    return {"run_id": handle.run_id}
-# ---- end of examples/skills-and-toolsets.md block 5 ----
+    # 답을 받아 일을 이어 가는 노트봇의 run도 민수가 요청한 것이다.
+    return {"run_id": continued_run.run_id}

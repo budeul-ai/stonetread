@@ -1,6 +1,4 @@
-"""examples/memory.md: the page's claims. Its four Python blocks are placed as written in
-`app/instances.py` (block 1), `app/memory_tools.py` (block 2), `app/feed.py` (block 3) and
-`app/notices.py` (block 4); these tests run them."""
+"""Project memory tools, context from other runs, and idempotent feed delivery."""
 
 from __future__ import annotations
 
@@ -146,7 +144,7 @@ async def test_the_memory_tools_read_and_write_the_projects_memory() -> None:
         await ask(rt, "t-a", "예산을 적어 둬", "user:minsu")
         assert "budget.md를 1판으로 저장했다" in told(model, 1)
         assert "예산 100만 원" in told(model, 2)
-        # The page's tool raises LookupError: the model reads it as `TypeName: message`.
+        # The model receives the type and message of the tool's LookupError.
         assert "LookupError: nothing.md는 이 프로젝트의 메모리에 없다" in told(model, 3)
         doc = await db.memory_doc("p1", "budget.md")
         assert doc is not None
@@ -173,6 +171,21 @@ async def test_feed_writes_once_per_run() -> None:
         assert feed[0].by_ref == "instance:aa"
         assert feed[0].kind == "answer"
         assert feed[0].run_id != feed[1].run_id
+
+
+@pytest.mark.asyncio
+async def test_feed_keeps_the_same_run_id_in_different_threads() -> None:
+    db = await spring_project()
+    provider = ScriptedProvider([Text("첫 답"), Text("둘째 답")])
+    async with runtime(db, provider, observers={"feed": Feed(db)}) as rt:
+        for thread, author in [("t-a", "user:minsu"), ("t-b", "user:jiyoung")]:
+            run = await rt.run(thread, "instance:aa", run_id="wiki", requested_by=author,
+                               messages=[Message.user("초안 작성", author=author)])
+            assert (await run.wait()).outcome == "succeeded"
+        await asyncio.wait_for(observers_delivered(rt), 5)
+        for thread, author in [("t-a", "user:minsu"), ("t-b", "user:jiyoung")]:
+            [item] = await db.feed_for(author)
+            assert (item.thread_id, item.run_id) == (thread, "wiki")
 
 
 @pytest.mark.asyncio

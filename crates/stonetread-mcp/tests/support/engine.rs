@@ -12,8 +12,8 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::{
     Agent, AgentResolver, AppGateFn, Author, ChatMessage, ClockOffset, EventDraft, EventTranslator,
-    Message, QuestionQuery, QuestionRecord, ReadBackBase, ResolveError, RunEvent, RunRecord,
-    RunRef, RunRequest, RunResult, RunScope, RunStart, Store, StoredEvent, ThreadId, ThreadMoment,
+    ExecutionScope, Message, QuestionQuery, QuestionRecord, ReadBackBase, ResolveError, RunEvent,
+    RunRecord, RunRef, RunRequest, RunResult, RunScope, RunStart, Store, StoredEvent, ThreadMoment,
     ToolCallId, ToolCallQuery, ToolCallRecord,
 };
 use stonetread_engine::{Engine, RunHandle};
@@ -149,7 +149,7 @@ impl Pods {
     }
 
     /// A run of agent `a` asked for by `who`, with a message from them.
-    pub async fn run(&self, thread: &ThreadId, who: &str) -> RunHandle {
+    pub async fn run(&self, thread: &ExecutionScope, who: &str) -> RunHandle {
         self.a()
             .run(
                 RunRequest::new(thread, "a")
@@ -161,7 +161,7 @@ impl Pods {
     }
 
     /// Runs and waits for the end.
-    pub async fn run_to_end(&self, thread: &ThreadId, who: &str) -> RunResult {
+    pub async fn run_to_end(&self, thread: &ExecutionScope, who: &str) -> RunResult {
         self.run(thread, who).await.wait().await.unwrap()
     }
 
@@ -176,7 +176,7 @@ impl Pods {
         self.store.run(run).await.unwrap().unwrap()
     }
 
-    pub async fn calls(&self, thread: &ThreadId) -> Vec<ToolCallRecord> {
+    pub async fn calls(&self, thread: &ExecutionScope) -> Vec<ToolCallRecord> {
         let mut calls = self
             .store
             .tool_calls(&ToolCallQuery::new(thread))
@@ -187,7 +187,7 @@ impl Pods {
     }
 
     /// The thread's one call of this tool.
-    pub async fn call_of(&self, thread: &ThreadId, name: &str) -> ToolCallRecord {
+    pub async fn call_of(&self, thread: &ExecutionScope, name: &str) -> ToolCallRecord {
         let mut calls: Vec<_> = self
             .calls(thread)
             .await
@@ -198,7 +198,7 @@ impl Pods {
         calls.remove(0)
     }
 
-    pub async fn questions(&self, thread: &ThreadId) -> Vec<QuestionRecord> {
+    pub async fn questions(&self, thread: &ExecutionScope) -> Vec<QuestionRecord> {
         self.store
             .questions(&QuestionQuery::new(thread))
             .await

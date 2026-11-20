@@ -1,0 +1,66 @@
+---
+title: Thread & Message
+sidebar_label: Thread & Message
+description: 메시지 ID로 재전송을 처리하고 화면에 보이는 대화와 저장 기록을 구분하는 방법
+---
+
+# Thread & Message
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+`Message`는 누가 무엇을 말했는지를 기록한다. 각 `Message`에는 대화 안에서 사용할 ID가 있고, 저장하면 순서대로 `seq`가 붙는다. 네트워크 오류 뒤 같은 입력을 재전송할 수 있는 앱은 **처음 보낼 때 정한 메시지 ID**를 재사용한다.
+
+## 메시지를 추가하고 화면을 복원하기
+
+같은 작성자의 메모를 같은 ID로 두 번 보낸다. 저장 기록과 화면에 남은 메시지는 각각 한 개이며, 출력은 `note-7 → 배포일은 금요일로 정했습니다.`다. `append`는 메시지만 저장한다. Agent의 답이 필요할 때는 [Runtime](./runtime.mdx)의 `run` 또는 `respond`를 사용한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let note = Message::user("배포일은 금요일로 정했습니다.")
+    .id("note-7")
+    .author("user:editor");
+runtime.append(&thread, [note.clone()]).await?;
+runtime.append(&thread, [note]).await?;
+let saved = runtime.stored_messages(&thread).await?;
+let screen = runtime.snapshot(&thread).await?;
+assert_eq!(saved.len(), 1);
+assert_eq!(saved[0].id.as_str(), "note-7");
+assert_eq!(screen.messages.len(), 1);
+println!("{} → {}", saved[0].id, saved[0].text());
+```
+
+[전체 코드](../../examples/handbook/src/bin/messages-retry.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+note = Message.user("배포일은 금요일로 정했습니다.", id="note-7", author="user:editor")
+await runtime.append("meeting-42", [note])
+await runtime.append("meeting-42", [note])
+saved = await runtime.stored_messages("meeting-42")
+screen = await runtime.snapshot("meeting-42")
+assert len(saved) == 1 and saved[0].id == "note-7"
+assert len(screen["messages"]) == 1
+print(f"{saved[0].id} → {saved[0].text}")
+```
+
+[전체 코드](../../examples/handbook/python/messages-retry.py)
+
+</TabItem>
+</Tabs>
+
+## 무엇을 읽을지 고르기
+
+| 필요한 정보 | API 또는 필드 |
+| --- | --- |
+| 사용자가 보는 대화, 현재 열린 질문과 화면 상태 | `snapshot`. Python에서는 `messages`, `pendingQuestions`와 선택적 `state` 키를 읽는다. |
+| 모델 참고용으로 숨긴 메시지까지 포함한 원본 이력 | `stored_messages`. 각 항목에서 메시지 ID, 메시지 순번, 생성 시각, 해당하는 경우 run ID를 확인한다. |
+| 화면에 표시할지 여부 | 메시지의 `visible` |
+| 모델 입력에 포함할지 여부와 특정 agent로 제한할지 여부 | 메시지의 `in_context`, `for_agent` |
+| 화면 연결이 끊어진 위치 | 구독의 `Frame.seq`. 메시지 순번과 이벤트 순번은 별도로 증가한다. [재접속 예제](./streaming.mdx) |
+
+대화 조회를 HTTP로 공개할 때는 앱에서 먼저 사용자의 접근 권한을 확인한다. 독립 작업의 입력과 결과는 그 작업의 [run 참조](./runtime.mdx)로 조회한다.

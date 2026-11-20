@@ -14,8 +14,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde_json::json;
 use stonetread_core::{
-    Answer, Compaction, ContextPolicy, Message, ModelCallPurpose, ModelError, ModelProvider,
-    ModelRequest, ModelSpec, ModelStream, Outcome, RunStatus, SummaryPolicy, ThreadId,
+    Answer, Compaction, ContextPolicy, ExecutionScope, Message, ModelCallPurpose, ModelError,
+    ModelProvider, ModelRequest, ModelSpec, ModelStream, Outcome, RunStatus, SummaryPolicy,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::tools::{held, send_mail};
@@ -31,7 +31,7 @@ fn policy(compaction: Compaction, run_summary: SummaryPolicy) -> ContextPolicy {
         .run_summary(run_summary)
 }
 
-async fn thread_of(h: &Harness, t: &ThreadId, n: usize) {
+async fn thread_of(h: &Harness, t: &ExecutionScope, n: usize) {
     let messages: Vec<Message> = (1..=n).map(|i| said("minsu", &format!("m{i}"))).collect();
     h.a().engine.append(t, messages).await.unwrap();
 }
@@ -634,4 +634,162 @@ async fn the_request_is_every_persons_message_the_run_read() {
         "m1\nm2"
     );
     assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_filtered_or_truncated_compaction_preserves_the_window_and_reported_usage() {
+    for reason in [
+        stonetread_core::FinishReason::Length,
+        stonetread_core::FinishReason::ContentFilter,
+    ] {
+        let usage = stonetread_core::Usage::new(15, 3);
+        let model = ScriptedProvider::new()
+            .spec(small_window())
+            .then(
+                Reply::text("partial summary")
+                    .finish_reason(reason)
+                    .usage(usage),
+            )
+            .then_text("done");
+        let h = Harness::agents(
+            1,
+            Parts::new(&model).agent(
+                agent("a")
+                    .context_policy(policy(
+                        Compaction::auto().keep_recent(1),
+                        SummaryPolicy::cut(),
+                    ))
+                    .build()
+                    .unwrap(),
+            ),
+        )
+        .await;
+        let t = thread("t");
+        thread_of(&h, &t, 8).await;
+        let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        handle.wait().await.unwrap();
+        let rows = compaction_rows(&h, &handle.run_ref()).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].usage, usage);
+        assert!(!rows[0].usage_estimated);
+        assert!(
+            h.base
+                .latest_compaction(&t, &"a".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !texts(&model.requests()[1])
+                .join(" ")
+                .contains("partial summary")
+        );
+    }
+}
+
+#[tokio::test]
+async fn neither_compactor_covers_input_that_arrived_during_a_tool_call() {
+    use stonetread_core::CompactionOutput;
+    use support::policies::{Compacts, FakeCompaction};
+    for compaction in [
+        Compaction::auto().keep_recent(0),
+        Compaction::custom(
+            "trim",
+            FakeCompaction::new([
+                Compacts::Not,
+                Compacts::At(CompactionOutput::new(6, "through the tool result")),
+            ]),
+        ),
+    ] {
+        let hold = Hold::new();
+        let (work, _) = held("work", &hold);
+        let model = ScriptedProvider::new()
+            .spec(small_window())
+            .then_call("work", json!({}))
+            .then_text("first complete")
+            .then_text("next");
+        let model = if matches!(compaction, Compaction::Auto { .. }) {
+            model.then_text("done")
+        } else {
+            model
+        };
+        let h = Harness::agents(
+            1,
+            Parts::new(&model).agent(
+                agent("a")
+                    .tool(work)
+                    .read_messages_while_running(false)
+                    .context_policy(policy(compaction, SummaryPolicy::cut()))
+                    .build()
+                    .unwrap(),
+            ),
+        )
+        .await;
+        let t = thread("t");
+        thread_of(&h, &t, 3).await;
+        let first = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        hold.entered().await;
+        h.a()
+            .engine
+            .append(&t, vec![said("someone", "arrived during work")])
+            .await
+            .unwrap();
+        hold.release();
+        first.wait().await.unwrap();
+        assert!(
+            h.base
+                .latest_compaction(&t, &"a".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(model.requests().len(), 2);
+        run(&h, ask(&t, "a")).await;
+        assert!(
+            model.requests()[2..]
+                .iter()
+                .any(|r| texts(r).join(" ").contains("arrived during work"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn compaction_usage_can_exhaust_the_budget_before_dispatching_the_reserved_step() {
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then(Reply::text("summary").usage(stonetread_core::Usage::new(4, 2)));
+    let h = Setup::new(1)
+        .auto()
+        .settings(|s| s.operation_max_tokens = Some(4))
+        .agents(
+            Parts::new(&model).agent(
+                agent("a")
+                    .context_policy(policy(
+                        Compaction::auto().keep_recent(0),
+                        SummaryPolicy::cut(),
+                    ))
+                    .build()
+                    .unwrap(),
+            ),
+        )
+        .memory()
+        .await;
+    let t = thread("budget");
+    thread_of(&h, &t, 5).await;
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    run.wait().await.unwrap();
+    let record = h.run(&run.run_ref()).await;
+    assert_eq!(
+        record.error.unwrap().code(),
+        stonetread_core::ErrorCode::BudgetExceeded
+    );
+    let calls = h.base.model_calls(&run.run_ref()).await.unwrap();
+    assert_eq!(calls.len(), 2);
+    let step = calls
+        .iter()
+        .find(|c| c.purpose == ModelCallPurpose::Step)
+        .unwrap();
+    assert_eq!(step.detail.as_ref().unwrap()["dispatched"], false);
+    assert!(step.finished_at.is_some());
+    assert_eq!(model.requests().len(), 1);
 }

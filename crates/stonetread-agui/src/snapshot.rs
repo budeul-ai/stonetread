@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 use stonetread_core::{
-    Author, Error, ErrorCode, PendingQuestion, QuestionId, QuestionRecord, QuestionStatus, Result,
-    Store, StoredConversation, StoredMessage, ThreadId,
+    Author, Error, ErrorCode, ExecutionScope, PendingQuestion, QuestionId, QuestionRecord,
+    QuestionStatus, Result, Store, StoredConversation, StoredMessage,
 };
 
 use crate::wire;
@@ -16,7 +16,7 @@ use crate::wire;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadSnapshot {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub thread_id: stonetread_core::ThreadId,
     /// Every visible message in order; a card's activity content is made from its question.
     pub messages: Vec<StoredMessage>,
     /// Every pending question of the thread, blocking or not.
@@ -26,8 +26,7 @@ pub struct ThreadSnapshot {
 }
 
 /// `{"threadId", "messages": [AG-UI messages with their messageSeq], "pendingQuestions": [..],
-/// "state"?}`: camelCase throughout, like the AG-UI messages inside it (dogfooding N6, brief 2.8,
-/// 6.47). Each pending question through a camelCase view; core's own serde form is unchanged.
+/// "state"?}`: camelCase throughout, like the AG-UI messages inside it. Each pending question through a camelCase view; core's own serde form is unchanged.
 impl Serialize for ThreadSnapshot {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -111,15 +110,15 @@ fn pending_view(question: &PendingQuestion) -> serde_json::Value {
 }
 
 /// The thread's conversation as stored: visible messages, cards made from their questions, the
-/// pending questions, the state, all read at one moment (one `conversation` read; review F11).
+/// pending questions, the state, all read at one moment (one `conversation` read).
 /// Stored rows only: what a run in progress sent and has not stored is not in it (the `join`
-/// catch-up completes that; brief 6.25). A deleted thread is `THREAD_DELETED`; an unknown one is
+/// catch-up completes that). A deleted thread is `THREAD_DELETED`; an unknown one is
 /// empty.
-pub async fn snapshot(store: &dyn Store, thread_id: &ThreadId) -> Result<ThreadSnapshot> {
-    thread_id.validate()?;
+pub async fn snapshot(store: &dyn Store, thread_id: &ExecutionScope) -> Result<ThreadSnapshot> {
+    let named = thread_id.validate_conversation()?;
     let Some(read) = conversation(store, thread_id).await? else {
         return Ok(ThreadSnapshot {
-            thread_id: thread_id.clone(),
+            thread_id: named.clone(),
             messages: Vec::new(),
             pending_questions: Vec::new(),
             state: None,
@@ -132,7 +131,7 @@ pub async fn snapshot(store: &dyn Store, thread_id: &ThreadId) -> Result<ThreadS
         .map(QuestionRecord::to_pending)
         .collect();
     Ok(ThreadSnapshot {
-        thread_id: thread_id.clone(),
+        thread_id: named.clone(),
         messages: read.messages,
         pending_questions,
         state: read.thread.state,
@@ -140,21 +139,21 @@ pub async fn snapshot(store: &dyn Store, thread_id: &ThreadId) -> Result<ThreadS
 }
 
 /// `THREAD_DELETED` for a thread a subscriber or a snapshot names (output.md "구독").
-pub(crate) fn deleted(thread_id: &ThreadId) -> Error {
+pub(crate) fn deleted(thread_id: &ExecutionScope) -> Error {
     Error::new(
         ErrorCode::ThreadDeleted,
         format!("thread `{thread_id}` is deleted"),
     )
 }
 
-/// The thread as a screen that joins reads it, at one moment (core RD8; the lead's ruling A):
+/// The thread as a screen that joins reads it, at one moment (core RD8):
 /// the thread row, the visible messages with every card's content made from its question
 /// (whatever its status: a card shows answered and expired too; output.md "질문 카드"), and the
 /// pending questions and those that do not wait. `None` for an unknown thread; a deleted one is
 /// `THREAD_DELETED`.
 pub(crate) async fn conversation(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
 ) -> Result<Option<StoredConversation>> {
     let mut read = match store.conversation(thread_id).await {
         Ok(read) => read,
@@ -177,8 +176,7 @@ pub(crate) async fn conversation(
         .filter_map(|stored| Some((stored.seq, stored.message.author.clone()?)))
         .collect();
     for stored in &mut read.messages {
-        // A message the store kept as an ordinary one goes out without `questionId` (review
-        // F9): only the question it answered points back at it.
+        // A message the store kept as an ordinary one goes out without `questionId`: only the question it answered points back at it.
         if let Some(named) = &stored.message.question_id {
             let answered = questions
                 .get(named)

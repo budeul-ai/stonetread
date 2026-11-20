@@ -1,6 +1,6 @@
 //! A provider for any service that speaks the `OpenAI` chat completions API with streaming.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -29,6 +29,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// [`max_retries`](Self::max_retries) times, when the failure is one that can pass: the
 /// service was busy, or could not be reached. A response that breaks partway is not
 /// retried, because part of it has already been passed on.
+///
+/// A run consumes one answer. If the service returns several choices, only choice zero
+/// supplies text, reasoning, tool calls and the finish reason. Usage covers the whole request.
 #[derive(Clone)]
 pub struct OpenAiCompatible {
     name: String,
@@ -117,7 +120,10 @@ impl OpenAiCompatible {
         );
         body.insert("stream".into(), json!(true));
         body.insert("stream_options".into(), json!({ "include_usage": true }));
-        if !request.tools.is_empty() {
+        if request.tools.is_empty() {
+            // The tools offered by this run are authoritative, including an empty list.
+            body.remove("tools");
+        } else {
             let tools = request
                 .tools
                 .iter()
@@ -149,7 +155,7 @@ impl OpenAiCompatible {
         Value::Object(body)
     }
 
-    async fn send(&self, body: &Value) -> Result<reqwest::Response, ModelError> {
+    async fn send(&self, body: &Value) -> Result<ModelStream, ModelError> {
         let url = format!("{}/chat/completions", self.base_url);
         let mut attempt = 0;
         loop {
@@ -161,7 +167,13 @@ impl OpenAiCompatible {
                 .send()
                 .await
             {
-                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) if response.status().is_success() => {
+                    let wait = retry_after(&response);
+                    match start_response(response).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(error) => (error, wait),
+                    }
+                }
                 Ok(response) => {
                     let retry_after = retry_after(&response);
                     (api_error(response).await, retry_after)
@@ -211,15 +223,43 @@ impl ModelProvider for OpenAiCompatible {
     }
 
     fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
-        Box::pin(async move {
-            let response = self.send(&self.body(&request)).await?;
-            Ok(read_response(response))
-        })
+        Box::pin(async move { self.send(&self.body(&request)).await })
     }
 
     fn model_spec(&self, model: &str) -> Option<ModelSpec> {
         self.models.get(model).cloned()
     }
+}
+
+/// Inspect the first outcome before publishing anything. A transient first error can
+/// use the request's retry budget; an error after this point cannot replay output.
+async fn start_response(response: reqwest::Response) -> Result<ModelStream, ModelError> {
+    let media = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|header| header.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !media.eq_ignore_ascii_case("text/event-stream") {
+        if media.eq_ignore_ascii_case("application/json") {
+            return Err(api_error(response).await);
+        }
+        return Err(ModelError::Protocol(format!(
+            "expected text/event-stream, received {}",
+            clip(media)
+        )));
+    }
+    let mut events = read_response(response);
+    let first = events
+        .next()
+        .await
+        .ok_or_else(|| ModelError::Transport("the provider returned an empty stream".into()))??;
+    Ok(Box::pin(
+        futures::stream::once(async { Ok(first) }).chain(events),
+    ))
 }
 
 /// Reads a streaming response into [`ModelEvent`]s.
@@ -237,7 +277,7 @@ fn read_response(response: reqwest::Response) -> ModelStream {
                     }
                 };
                 for payload in lines.push(&chunk) {
-                    match reader.read(&payload) {
+                    match reader.read_payload(&payload) {
                         Ok(events) => {
                             for event in events {
                                 yield Ok(event);
@@ -254,7 +294,7 @@ fn read_response(response: reqwest::Response) -> ModelStream {
                 }
             }
             if !reader.done && let Some(payload) = lines.finish() {
-                match reader.read(&payload) {
+                match reader.read_payload(&payload) {
                     Ok(events) => {
                         for event in events {
                             yield Ok(event);
@@ -328,14 +368,23 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
 }
 
 async fn api_error(response: reqwest::Response) -> ModelError {
+    const ERROR_BODY_LIMIT: usize = 16 * 1024;
     let status = response.status().as_u16();
     let request_id = response
         .headers()
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = response.text().await.unwrap_or_default();
-    let (code, message) = read_error(&body);
+    let mut bytes = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(Ok(chunk)) = chunks.next().await {
+        let retain = chunk.len().min(ERROR_BODY_LIMIT - bytes.len());
+        bytes.extend_from_slice(&chunk[..retain]);
+        if bytes.len() == ERROR_BODY_LIMIT {
+            break;
+        }
+    }
+    let (code, message) = read_error(&String::from_utf8_lossy(&bytes));
     ModelError::Api {
         status,
         code,
@@ -365,7 +414,7 @@ fn read_error(body: &str) -> (Option<String>, String) {
     let message = error
         .get("message")
         .and_then(Value::as_str)
-        .map_or_else(|| clip(text), str::to_owned);
+        .map_or_else(|| clip(text), clip);
     (code, message)
 }
 
@@ -382,13 +431,65 @@ fn clip(text: &str) -> String {
 #[derive(Debug, Default)]
 struct ChunkReader {
     /// Tool calls whose first piece has been seen.
-    started: HashSet<u32>,
+    started: HashMap<u32, (Option<String>, String)>,
     finish: Option<FinishReason>,
     /// The end marker arrived.
     done: bool,
 }
 
 impl ChunkReader {
+    fn read_payload(
+        &mut self,
+        payload: &crate::sse::Payload,
+    ) -> Result<Vec<ModelEvent>, ModelError> {
+        if payload.error_event {
+            let (code, message) = read_error(&payload.data);
+            return Err(ModelError::Api {
+                status: 200,
+                code,
+                message,
+                request_id: None,
+            });
+        }
+        self.read(&payload.data)
+    }
+
+    fn tool_index(&self, index: Option<u32>, id: Option<&str>) -> Result<u32, ModelError> {
+        let known = id.and_then(|id| {
+            self.started
+                .iter()
+                .find(|(_, (key, _))| key.as_deref() == Some(id))
+                .map(|(&index, _)| index)
+        });
+        if let Some(index) = index {
+            if known.is_some_and(|other| other != index) {
+                return Err(ModelError::Protocol(
+                    "a tool call changed its stream index".into(),
+                ));
+            }
+            return Ok(index);
+        }
+        if let Some(index) = known {
+            return Ok(index);
+        }
+        if self.started.is_empty() {
+            return Ok(0);
+        }
+        if id.is_some() {
+            return (0..=u32::MAX)
+                .find(|index| !self.started.contains_key(index))
+                .ok_or_else(|| ModelError::Protocol("too many streamed tool calls".into()));
+        }
+        if self.started.len() == 1
+            && let Some(index) = self.started.keys().next()
+        {
+            return Ok(*index);
+        }
+        Err(ModelError::Protocol(
+            "a tool call fragment has no unambiguous index or ID".into(),
+        ))
+    }
+
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError> {
         if payload == "[DONE]" {
             self.done = true;
@@ -396,7 +497,9 @@ impl ChunkReader {
         }
         let chunk: Chunk = serde_json::from_str(payload)
             .map_err(|error| ModelError::Protocol(format!("{error}: {}", clip(payload))))?;
-        if chunk.error.is_some() {
+        if chunk.error.is_some()
+            || (chunk.choices.is_empty() && (chunk.code.is_some() || chunk.message.is_some()))
+        {
             let (code, message) = read_error(payload);
             // The service answered 200 and then failed inside the stream.
             return Err(ModelError::Api {
@@ -408,7 +511,7 @@ impl ChunkReader {
         }
 
         let mut events = Vec::new();
-        for choice in chunk.choices {
+        if let Some(choice) = chunk.choices.into_iter().find(|choice| choice.index == 0) {
             let delta = choice.delta.unwrap_or_default();
             if let Some(piece) = delta.reasoning_content.filter(|piece| !piece.is_empty()) {
                 events.push(ModelEvent::Reasoning(piece));
@@ -416,20 +519,41 @@ impl ChunkReader {
             if let Some(piece) = delta.content.filter(|piece| !piece.is_empty()) {
                 events.push(ModelEvent::Text(piece));
             }
-            for (position, call) in delta.tool_calls.unwrap_or_default().into_iter().enumerate() {
-                let index = call
-                    .index
-                    .unwrap_or_else(|| u32::try_from(position).unwrap_or(u32::MAX));
+            for call in delta.tool_calls.unwrap_or_default() {
+                let id = call.id.filter(|id| !id.is_empty());
+                let index = self.tool_index(call.index, id.as_deref())?;
                 let function = call.function.unwrap_or_default();
-                if self.started.insert(index) {
-                    events.push(ModelEvent::ToolCallStart {
-                        index,
-                        id: call
-                            .id
-                            .filter(|id| !id.is_empty())
-                            .unwrap_or_else(|| format!("call_{}", uuid::Uuid::now_v7().simple())),
-                        name: function.name.unwrap_or_default(),
-                    });
+                match self.started.entry(index) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let name = function.name.unwrap_or_default();
+                        entry.insert((id.clone(), name.clone()));
+                        events.push(ModelEvent::ToolCallStart {
+                            index,
+                            id: id.unwrap_or_else(|| {
+                                format!("call_{}", uuid::Uuid::now_v7().simple())
+                            }),
+                            name,
+                        });
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let (old_id, old_name) = entry.get_mut();
+                        if old_id
+                            .as_ref()
+                            .zip(id.as_ref())
+                            .is_some_and(|(a, b)| a != b)
+                            || function
+                                .name
+                                .as_ref()
+                                .is_some_and(|name| !name.is_empty() && name != old_name)
+                        {
+                            return Err(ModelError::Protocol(
+                                "conflicting tool calls share one stream index".into(),
+                            ));
+                        }
+                        if old_id.is_none() {
+                            *old_id = id;
+                        }
+                    }
                 }
                 if let Some(delta) = function.arguments.filter(|piece| !piece.is_empty()) {
                     events.push(ModelEvent::ToolCallArgs { index, delta });
@@ -473,10 +597,15 @@ struct Chunk {
     choices: Vec<Choice>,
     usage: Option<WireUsage>,
     error: Option<Value>,
+    code: Option<Value>,
+    message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Choice {
+    // Some compatible services omit the index when they return a single choice.
+    #[serde(default)]
+    index: u32,
     delta: Option<Delta>,
     finish_reason: Option<String>,
 }
@@ -595,6 +724,22 @@ mod tests {
             ]
         );
         assert_eq!(reader.finish, Some(FinishReason::ToolCalls));
+    }
+
+    #[test]
+    fn alternative_choices_do_not_contribute_text_tool_calls_or_the_finish_reason() {
+        let (events, reader) = read_all(&[
+            r#"{"choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"function":{"name":"alternative","arguments":"{}"}}]}},{"index":0,"delta":{"content":"selected"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"content":"other"},"finish_reason":"length"}],"usage":{"completion_tokens":5}}"#,
+        ]);
+        assert_eq!(
+            events,
+            [
+                ModelEvent::Text("selected".into()),
+                ModelEvent::Usage(Usage::new(0, 5))
+            ]
+        );
+        assert_eq!(reader.finish, Some(FinishReason::Stop));
     }
 
     #[test]
@@ -757,6 +902,13 @@ mod tests {
 
         let body = provider.body(&request("unknown-model", ModelParams::default()));
         assert!(body.get("temperature").is_none());
+
+        let obsolete_tools = json!([{"type": "function", "function": {"name": "old"}}]);
+        let no_tools = request(
+            "unknown-model",
+            ModelParams::new().extra("tools", obsolete_tools),
+        );
+        assert!(provider.body(&no_tools).get("tools").is_none());
     }
 
     #[test]
@@ -771,8 +923,10 @@ mod tests {
 
     /// A local server that answers every request with `status` and `Retry-After: 0`, on a
     /// connection of its own, and counts the requests.
-    async fn always_failing(
+    async fn local_response(
         status: &'static str,
+        media: &'static str,
+        body: &'static str,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -813,9 +967,8 @@ mod tests {
                         }
                     }
                     counted.fetch_add(1, Ordering::SeqCst);
-                    let body = r#"{"error":{"message":"busy"}}"#;
                     let reply = format!(
-                        "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Type: {media}\r\n\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
@@ -830,7 +983,12 @@ mod tests {
     #[tokio::test]
     async fn a_request_that_can_pass_is_tried_max_retries_more_times() {
         for (retries, requests) in [(0, 1), (1, 2), (3, 4)] {
-            let (url, seen) = always_failing("503 Service Unavailable").await;
+            let (url, seen) = local_response(
+                "503 Service Unavailable",
+                "application/json",
+                r#"{"error":{"message":"busy"}}"#,
+            )
+            .await;
             let provider = OpenAiCompatible::new("test", url, "key")
                 .unwrap()
                 .max_retries(retries);
@@ -849,7 +1007,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_that_cannot_pass_is_not_tried_again() {
-        let (url, seen) = always_failing("400 Bad Request").await;
+        let (url, seen) =
+            local_response("400 Bad Request", "application/json", "bad request").await;
         let provider = OpenAiCompatible::new("test", url, "key")
             .unwrap()
             .max_retries(3);
@@ -863,6 +1022,155 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_http_200_stream_delivers_text_usage_and_finish_on_the_public_path() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (url, _) = local_response("200 OK", "text/event-stream; charset=UTF-8", body).await;
+        let provider = OpenAiCompatible::new("test", url, "key").unwrap();
+        let events = provider
+            .stream(ModelRequest::new("m", [ChatMessage::user("hi")]))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            events,
+            [
+                Ok(ModelEvent::Text("hello".into())),
+                Ok(ModelEvent::Usage(Usage::new(3, 1))),
+                Ok(ModelEvent::Finish(FinishReason::Length))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_early_provider_error_may_retry_but_emitted_text_cannot_repeat() {
+        use std::sync::atomic::Ordering;
+        for (body, expected, emitted) in [
+            ("data: {\"code\":429,\"message\":\"busy\"}\n\n", 2, false),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                1,
+                true,
+            ),
+        ] {
+            let (url, seen) = local_response("200 OK", "text/event-stream", body).await;
+            let provider = OpenAiCompatible::new("test", url, "key")
+                .unwrap()
+                .max_retries(1);
+            let stream = provider
+                .stream(ModelRequest::new("m", [ChatMessage::user("hi")]))
+                .await;
+            if emitted {
+                let mut stream = stream.unwrap();
+                assert!(matches!(stream.next().await, Some(Ok(ModelEvent::Text(_)))));
+                assert!(matches!(
+                    stream.next().await,
+                    Some(Err(ModelError::Transport(_)))
+                ));
+            } else {
+                assert!(matches!(stream, Err(ModelError::Api { status: 200, .. })));
+            }
+            assert_eq!(seen.load(Ordering::SeqCst), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_partially_read_http_stream_closes_its_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n").await.unwrap();
+            // The response stays open until the client cancels it.
+            let _ = socket.read_to_end(&mut Vec::new()).await;
+        });
+        let provider = OpenAiCompatible::new("test", format!("http://{addr}"), "key").unwrap();
+        let mut events = provider
+            .stream(ModelRequest::new("m", [ChatMessage::user("hi")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            events.next().await,
+            Some(Ok(ModelEvent::Text("partial".into())))
+        );
+        drop(events);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the client closed its stream")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_in_http_200_preserves_the_diagnosis() {
+        for (media, body, diagnosis) in [
+            (
+                "application/json",
+                r#"{"code":"bad","message":"invalid model"}"#,
+                "invalid model",
+            ),
+            (
+                "text/event-stream",
+                "event: error\ndata: {\"detail\":\"unavailable\"}\n\n",
+                "unavailable",
+            ),
+            (
+                "text/html",
+                "not an event stream",
+                "expected text/event-stream",
+            ),
+        ] {
+            let (url, _) = local_response("200 OK", media, body).await;
+            let provider = OpenAiCompatible::new("test", url, "key")
+                .unwrap()
+                .max_retries(0);
+            let result = provider
+                .stream(ModelRequest::new("m", [ChatMessage::user("hi")]))
+                .await;
+            assert!(result.err().unwrap().to_string().contains(diagnosis));
+        }
+    }
+
+    #[test]
+    fn interleaved_fragments_need_an_unambiguous_call_identity() {
+        let mut reader = ChunkReader::default();
+        let data = |call: Value| json!({"choices":[{"delta":{"tool_calls":[call]}}]}).to_string();
+        for (id, index) in [("a", 0), ("b", 1)] {
+            assert!(
+                matches!(&reader.read(&data(json!({"id":id,"function":{"name":"x"}}))).unwrap()[0],
+                ModelEvent::ToolCallStart { index: seen, .. } if *seen == index)
+            );
+        }
+        assert_eq!(
+            reader
+                .read(&data(json!({"id":"b","function":{"arguments":"{}"}})))
+                .unwrap(),
+            [ModelEvent::ToolCallArgs {
+                index: 1,
+                delta: "{}".into()
+            }]
+        );
+        assert!(
+            reader
+                .read(&data(json!({"function":{"arguments":"{}"}})))
+                .is_err()
+        );
+        assert!(
+            reader
+                .read(&data(
+                    json!({"index":0,"id":"b","function":{"arguments":"{}"}})
+                ))
+                .is_err()
+        );
     }
 
     #[test]

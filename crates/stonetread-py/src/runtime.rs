@@ -1,6 +1,5 @@
-//! `NativeRuntime`, the facade `Runtime` the Python `Runtime` class wraps, and `RunHandle`
-//! (phase 9 brief 2.10, 3.3). Every method converts its arguments with the GIL held, then
-//! returns an awaitable of the facade's future.
+//! Native runtime and run handles used by the Python facade. Each asynchronous method converts
+//! its Python arguments before awaiting the Rust runtime.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,7 +18,7 @@ use stonetread::{
 };
 
 use crate::agent::PyAgent;
-use crate::bridge::{Hook, type_name};
+use crate::bridge::{Hook, LoopClaim, type_name};
 use crate::convert::{self, Record};
 use crate::errors::{self, Failure};
 use crate::hooks::{self, ObserverAdapter, ResolverAdapter};
@@ -27,7 +26,7 @@ use crate::policy::{PyContextPolicy, PyOutputSpeed};
 use crate::provider::{PyOpenAiCompatible, PyScriptedProvider};
 use crate::question::PyAnswer;
 use crate::store::{PyMemoryStore, PyMysqlStore};
-use crate::stream::{SseChunks, SubscriptionBatches, WatchBatches};
+use crate::stream::{Opening, ResponseSubscription, WatchSubscription};
 use crate::tool::PyData;
 
 // ---- RunHandle ----
@@ -52,10 +51,10 @@ fn handles_to_py(py: Python<'_>, handles: Vec<RunHandle>) -> PyResult<Bound<'_, 
 
 #[pymethods]
 impl PyRunHandle {
-    /// The thread.
+    /// The conversation id, or None for an independent run.
     #[getter]
-    fn thread_id(&self) -> &str {
-        self.handle.thread_id.as_str()
+    fn thread_id(&self) -> Option<&str> {
+        convert::conversation_id(&self.handle.scope)
     }
 
     /// The run.
@@ -97,13 +96,13 @@ impl PyRunHandle {
         )
     }
 
-    fn __repr__(&self) -> String {
-        format!(
-            "RunHandle(thread_id={:?}, run_id={:?}, status={:?})",
-            self.handle.thread_id.as_str(),
-            self.handle.run_id.as_str(),
-            self.status()
-        )
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!(
+            "RunHandle(thread_id={}, run_id={}, status={})",
+            self.thread_id().into_pyobject(py)?.repr()?,
+            PyString::new(py, self.handle.run_id.as_str()).repr()?,
+            PyString::new(py, self.status()).repr()?
+        ))
     }
 }
 
@@ -142,20 +141,21 @@ fn add_provider(builder: RuntimeBuilder, provider: &Bound<'_, PyAny>) -> PyResul
     )))
 }
 
-/// The settings of `Runtime(..)` (brief 3.3) as a facade builder. Each `None` was left out by the
+/// The settings of `Runtime(..)` as a facade builder. Each `None` was left out by the
 /// Python class, so the facade's default holds.
-// One arm per setting of brief 3.3's table.
+// The settings map directly to the runtime builder.
 #[allow(clippy::too_many_lines)]
 fn builder_from(
     config: &Bound<'_, PyDict>,
     runtime: &Bound<'_, PyAny>,
+    claim: LoopClaim,
 ) -> PyResult<(RuntimeBuilder, Option<StoreChoice>, Handed)> {
     let weak = Arc::new(runtime.clone().unbind());
-    let mut handed = Handed::new();
+    let mut handed = Handed::new(claim);
     handed.objects.push(weak.clone());
-    let mut builder = Runtime::builder();
+    let mut builder = Runtime::builder().data(claim);
     let mut store = None;
-    for (key, value) in config.iter() {
+    for (key, value) in config.copy()?.iter() {
         let key: String = key.extract()?;
         if value.is_none() {
             continue;
@@ -211,7 +211,7 @@ fn builder_from(
                     )));
                 };
                 let mut builder = builder;
-                for (name, observer) in observers.iter() {
+                for (name, observer) in observers.copy()?.iter() {
                     let name = convert::name(&name, "an observer's name")?;
                     let hook = handed.hook(Hook::method_or_callable(
                         &observer,
@@ -236,7 +236,7 @@ fn builder_from(
             "gate" => {
                 if !value.is_callable() {
                     return Err(PyTypeError::new_err(format!(
-                        "gate= is a function (call, ctx) -> Gate, not {}",
+                        "gate= is a function (call, ctx) -> GateDecision, not {}",
                         type_name(&value)
                     )));
                 }
@@ -273,6 +273,28 @@ fn builder_from(
             "flush_interval" => builder.flush_interval(convert::duration(&value, &key)?),
             "client_tool_timeout" => builder.client_tool_timeout(convert::duration(&value, &key)?),
             "question_timeout" => builder.question_timeout(convert::duration(&value, &key)?),
+            "observer_retry_for" => builder.observer_retry_for(convert::duration(&value, &key)?),
+            "store_retry_for" => builder.store_retry_for(convert::duration(&value, &key)?),
+            "store_write_timeout" => builder.store_write_timeout(convert::duration(&value, &key)?),
+            "hook_timeout" => builder.hook_timeout(convert::duration(&value, &key)?),
+            "tool_timeout" => builder.tool_timeout(convert::duration(&value, &key)?),
+            "max_parallel_tools" => builder.max_parallel_tools(count(&value, &key)? as usize),
+            "operation_timeout" => builder.operation_timeout(convert::duration(&value, &key)?),
+            "operation_max_model_calls" => builder.operation_max_model_calls(count(&value, &key)?),
+            "operation_max_tokens" => {
+                if value.is_instance_of::<PyBool>() {
+                    return Err(PyTypeError::new_err(
+                        "operation_max_tokens expects an integer",
+                    ));
+                }
+                builder.operation_max_tokens(value.extract::<u64>()?)
+            }
+            "retired_observers" => {
+                for name in convert::strings(&value, &key)? {
+                    builder = builder.retire_observer(name);
+                }
+                builder
+            }
             "shutdown_timeout" => builder.shutdown_timeout(convert::duration(&value, &key)?),
             "worker_name" => builder.worker_name(convert::name(&value, "worker_name")?),
             "max_concurrent_runs" => builder.max_concurrent_runs(count(&value, &key)?),
@@ -294,8 +316,10 @@ fn start<'py>(
     py: Python<'py>,
     config: &Bound<'py, PyDict>,
     runtime: &Bound<'py, PyAny>,
+    claim: u64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (builder, store, handed) = builder_from(config, runtime)?;
+    crate::rt::handle()?;
+    let (builder, store, handed) = builder_from(config, runtime, LoopClaim(claim))?;
     errors::awaitable(
         py,
         async move {
@@ -309,7 +333,7 @@ fn start<'py>(
             };
             Ok((builder.build().await?, handed))
         },
-        |py, (runtime, handed)| Ok(Bound::new(py, NativeRuntime::new(runtime, handed))?.into_any()),
+        |py, (runtime, handed)| Ok(Bound::new(py, NativeRuntime::new(runtime, handed)?)?.into_any()),
     )
 }
 
@@ -317,35 +341,48 @@ fn start<'py>(
 
 type ShutdownTask = Shared<BoxFuture<'static, ()>>;
 
-/// The Python objects a native runtime handed to the facade, and the flag its hooks read before
-/// they call Python (brief 2.10, "Cycles through Rust").
+/// The Python references traversed by GC and the loop registration of this Runtime.
 struct Handed {
     /// One reference each, made here and shared with the facade's adapters as the same `Arc`:
     /// so `__traverse__` visits each exactly once and the collector sees a cycle through a hook.
     /// The agents' tools are not here: an `Agent` and its `Tool`s may serve several Runtimes, and
     /// a reference two owners visit would let the collector clear what another one still calls.
     objects: Vec<Arc<Py<PyAny>>>,
-    closed: Arc<AtomicBool>,
+    claim: LoopClaim,
 }
 
 impl Handed {
-    fn new() -> Self {
+    fn new(claim: LoopClaim) -> Self {
         Self {
             objects: Vec::new(),
-            closed: Arc::new(AtomicBool::new(false)),
+            claim,
         }
     }
 
     /// A hook handed to the facade: kept for the collector, and not called once closed.
-    fn hook(&mut self, hook: Hook) -> Hook {
-        self.objects.push(hook.callable());
-        hook.closing_with(&self.closed)
+    fn hook(&mut self, mut hook: Hook) -> Hook {
+        hook.bind(self.claim, &mut self.objects);
+        hook
     }
 }
 
 /// The facade `Runtime`, shared by a native runtime and its streams until `_close_now()` takes it
 /// out: then nothing of this process holds it, and the facade's `Drop` stops the engine.
 pub(crate) struct Facade(Mutex<Option<Runtime>>);
+
+impl Drop for Facade {
+    fn drop(&mut self) {
+        // In the child there are no Tokio workers to run a parent Runtime's Drop.
+        if crate::rt::forked() {
+            let inherited = self
+                .0
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            std::mem::forget(inherited);
+        }
+    }
+}
 
 impl Facade {
     /// The runtime, or `SHUT_DOWN` once it was closed.
@@ -357,8 +394,15 @@ impl Facade {
             .ok_or_else(stonetread::Error::shut_down)
     }
 
-    fn take(&self) -> Option<Runtime> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    pub(crate) fn close(&self) {
+        let Ok(tokio) = crate::rt::handle() else {
+            return;
+        };
+        let engine = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(engine) = engine {
+            let _tokio = tokio.enter();
+            engine.shutdown_now();
+        }
     }
 }
 
@@ -366,55 +410,61 @@ impl Facade {
 #[pyclass(frozen, module = "stonetread", name = "NativeRuntime")]
 pub(crate) struct NativeRuntime {
     facade: Arc<Facade>,
-    /// The one shutdown of this runtime, shared by a signal, `shutdown()` and `__aexit__`
-    /// (brief 2.10).
+    retired: Arc<AtomicBool>,
+    /// The one shutdown of this runtime, shared by a signal, `shutdown()` and `__aexit__`.
     shutdown: Mutex<Option<ShutdownTask>>,
     handed: Mutex<Vec<Arc<Py<PyAny>>>>,
-    closed: Arc<AtomicBool>,
 }
 
 impl NativeRuntime {
-    fn new(runtime: Runtime, handed: Handed) -> Self {
-        Self {
-            facade: Arc::new(Facade(Mutex::new(Some(runtime)))),
+    fn new(runtime: Runtime, handed: Handed) -> PyResult<Self> {
+        let facade = Arc::new(Facade(Mutex::new(Some(runtime))));
+        let retired = handed
+            .claim
+            .attach(&facade)
+            .inspect_err(|_| facade.close())?;
+        Ok(Self {
+            facade,
+            retired,
             shutdown: Mutex::new(None),
             handed: Mutex::new(handed.objects),
-            closed: handed.closed,
-        }
+        })
     }
 
     /// The facade runtime, or `ShutDownError` once closed.
     pub(crate) fn rt(&self, py: Python<'_>) -> PyResult<Runtime> {
+        crate::rt::check_process()?;
         self.facade.get().map_err(|error| errors::to_py(py, &error))
     }
 
-    fn shutdown_task(&self) -> ShutdownTask {
+    fn shutdown_task(&self) -> PyResult<ShutdownTask> {
+        let tokio = crate::rt::handle()?;
         let mut task = self.shutdown.lock().unwrap_or_else(PoisonError::into_inner);
-        task.get_or_insert_with(|| {
-            let runtime = self.facade.get().ok();
-            let spawned = crate::rt::handle().spawn(async move {
-                if let Some(runtime) = runtime {
-                    runtime.shutdown().await;
+        Ok(task
+            .get_or_insert_with(|| {
+                let runtime = self.facade.get().ok();
+                let spawned = tokio.spawn(async move {
+                    if let Some(runtime) = runtime {
+                        runtime.shutdown().await;
+                    }
+                });
+                async move {
+                    let _ = spawned.await;
                 }
-            });
-            async move {
-                let _ = spawned.await;
-            }
-            .boxed()
-            .shared()
-        })
-        .clone()
+                .boxed()
+                .shared()
+            })
+            .clone())
     }
 
     /// Drops the facade runtime: its `Drop` stops the engine at once, without waiting, and the
-    /// Python tasks of its hooks are cancelled as their futures are dropped (brief 2.10).
+    /// Python tasks of its hooks are cancelled as their futures are dropped.
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        if let Some(runtime) = self.facade.take() {
-            // The engine lets go of its runs on tokio.
-            let _tokio = crate::rt::handle().enter();
-            drop(runtime);
-        }
+        // An abruptly stopped owner hands its work to another engine. A late Python
+        // result, including asyncio.run cancelling its remaining tasks, belongs to the
+        // retired generation and cannot settle a call on behalf of its successor.
+        self.retired.store(true, Ordering::Release);
+        self.facade.close();
     }
 }
 
@@ -426,8 +476,7 @@ fn author(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Author> {
     convert::author(value, what)
 }
 
-/// A request body as an AG-UI request: a `dict` written as JSON, or the body as `bytes` or `str`
-/// (brief 3.3, ruling 7.25).
+/// A request body as an AG-UI request: a `dict` written as JSON, or the body as `bytes` or `str`.
 fn decode(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<agui::RunAgentInput> {
     let body: Vec<u8> = if let Ok(bytes) = request.cast::<PyBytes>() {
         bytes.as_bytes().to_vec()
@@ -511,7 +560,7 @@ pub(crate) fn subscribe_at(after: Option<u64>, beginning: bool, until_idle: bool
 #[pymethods]
 impl NativeRuntime {
     /// Stops the engine at once, without waiting for its runs (a Runtime collected without
-    /// `shutdown()`, brief 2.10). Nothing awaits.
+    /// `shutdown()`). Nothing awaits.
     #[pyo3(name = "_close_now")]
     fn close_now(&self) {
         self.close();
@@ -528,7 +577,18 @@ impl NativeRuntime {
     }
 
     fn __clear__(&self) {
+        if crate::rt::forked() {
+            return;
+        }
         self.close();
+        self.release_callbacks();
+    }
+
+    #[pyo3(name = "_release_callbacks")]
+    fn release_callbacks(&self) {
+        if crate::rt::forked() {
+            return;
+        }
         let handed =
             std::mem::take(&mut *self.handed.lock().unwrap_or_else(PoisonError::into_inner));
         drop(handed);
@@ -536,13 +596,14 @@ impl NativeRuntime {
 
     /// Starts the shutdown on tokio and returns at once (the signal handler's).
     #[pyo3(name = "_begin_shutdown")]
-    fn begin_shutdown(&self) {
+    fn begin_shutdown(&self) -> PyResult<()> {
         // The task is spawned; the shared future that would wait for it is not needed here.
-        drop(self.shutdown_task());
+        drop(self.shutdown_task()?);
+        Ok(())
     }
 
     fn shutdown<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let task = self.shutdown_task();
+        let task = self.shutdown_task()?;
         errors::awaitable(
             py,
             async move {
@@ -550,6 +611,64 @@ impl NativeRuntime {
                 Ok(())
             },
             errors::none,
+        )
+    }
+
+    fn worker_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.worker_status().await?) },
+            |py, status| {
+                Record::new(py)
+                    .set("ready", status.ready)?
+                    .set("held_runs", status.held_runs)?
+                    .set("last_queue_wait_ms", status.last_queue_wait_ms)?
+                    .set("takeovers", status.takeovers)?
+                    .set("oldest_write_ms", status.oldest_write_ms)?
+                    .set("write_retries", status.write_retries)?
+                    .set("write_timeouts", status.write_timeouts)?
+                    .set("undelivered_observers", status.undelivered_observers)?
+                    .set("tail_read_retries", status.tail_read_retries)?
+                    .build("WorkerStatus")
+            },
+        )
+    }
+
+    fn is_ready(&self) -> PyResult<bool> {
+        crate::rt::check_process()?;
+        Ok(self.facade.get().is_ok_and(|rt| rt.is_ready()))
+    }
+
+    // Keep the Python positional ABI for existing handlers and carry the stream choice separately.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (thread, agent, request, by, after=None, thread_stream=false))]
+    fn respond<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        agent: String,
+        request: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = convert::numeric)] after: Option<u64>,
+        thread_stream: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let input = decode(py, request)?;
+        let by = author(by, "by")?;
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                Ok(if thread_stream {
+                    runtime
+                        .respond_thread(&thread, agent, &input, &by, after)
+                        .await?
+                } else {
+                    runtime.respond(&thread, agent, &input, &by, after).await?
+                })
+            },
+            |py, stream| Ok(Bound::new(py, ResponseSubscription::new(stream))?.into_any()),
         )
     }
 
@@ -576,7 +695,7 @@ impl NativeRuntime {
     fn run<'py>(
         &self,
         py: Python<'py>,
-        thread: &str,
+        thread: Option<&str>,
         agent: &str,
         messages: &Bound<'py, PyAny>,
         client_tools: Option<&Bound<'py, PyAny>>,
@@ -586,9 +705,11 @@ impl NativeRuntime {
         skills: &Bound<'py, PyAny>,
         output_speed: Option<&PyOutputSpeed>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let thread = thread_id(thread);
-        let mut request = RunRequest::new(&thread, agent)
-            .messages(convert::messages_from_py(messages, "messages")?);
+        let mut request = match thread {
+            Some(thread) => RunRequest::new(thread_id(thread), agent),
+            None => RunRequest::threadless(agent),
+        }
+        .messages(convert::messages_from_py(messages, "messages")?);
         // Not given: the run takes the client tools of the run it continues; a list, even an
         // empty one, is what it offers.
         if let Some(tools) = client_tools.filter(|tools| !tools.is_none()) {
@@ -636,11 +757,19 @@ impl NativeRuntime {
     fn answer<'py>(
         &self,
         py: Python<'py>,
-        thread: &str,
+        thread: &Bound<'py, PyAny>,
         answers: &Bound<'py, PyAny>,
         by: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let thread = thread_id(thread);
+        enum Target {
+            Thread(ThreadId),
+            Run(RunRef),
+        }
+        let target = if let Ok(id) = thread.cast::<PyString>() {
+            Target::Thread(thread_id(id.to_str()?))
+        } else {
+            Target::Run(run_ref_of(thread)?)
+        };
         let mut list = Vec::new();
         for answer in answers.try_iter()? {
             let answer = answer?;
@@ -656,7 +785,12 @@ impl NativeRuntime {
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
-            async move { Ok(runtime.answer(&thread, list, &by).await?) },
+            async move {
+                Ok(match target {
+                    Target::Thread(thread) => runtime.answer(&thread, list, &by).await?,
+                    Target::Run(run) => runtime.answer_run(&run, list, &by).await?,
+                })
+            },
             handle_to_py,
         )
     }
@@ -690,16 +824,15 @@ impl NativeRuntime {
         )
     }
 
+    #[pyo3(signature = (thread, run_id, root_run_id))]
     fn run_handle<'py>(
         &self,
         py: Python<'py>,
-        thread: &str,
+        thread: Option<&str>,
         run_id: &str,
+        root_run_id: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let run = RunRef {
-            thread_id: thread_id(thread),
-            run_id: run_id.into(),
-        };
+        let run = convert::run_ref(thread, run_id, root_run_id)?;
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
@@ -718,36 +851,32 @@ impl NativeRuntime {
         )
     }
 
-    fn subscribe(
+    fn subscribe<'py>(
         &self,
+        py: Python<'py>,
         thread: &str,
-        after: Option<u64>,
+        #[pyo3(from_py_with = convert::numeric)] after: Option<u64>,
         beginning: bool,
         until_idle: bool,
-    ) -> PyResult<SubscriptionBatches> {
-        SubscriptionBatches::new(
+    ) -> PyResult<Opening<'py, ResponseSubscription>> {
+        ResponseSubscription::open(
+            py,
             self.facade.clone(),
             thread,
             subscribe_at(after, beginning, until_idle),
         )
     }
 
-    fn sse(
+    fn watch<'py>(
         &self,
-        thread: &str,
-        after: Option<u64>,
-        beginning: bool,
-        until_idle: bool,
-    ) -> PyResult<SseChunks> {
-        SseChunks::new(
+        py: Python<'py>,
+        threads: &Bound<'_, PyAny>,
+    ) -> PyResult<Opening<'py, WatchSubscription>> {
+        WatchSubscription::open(
+            py,
             self.facade.clone(),
-            thread,
-            subscribe_at(after, beginning, until_idle),
+            &convert::strings(threads, "threads")?,
         )
-    }
-
-    fn watch(&self, threads: &Bound<'_, PyAny>) -> PyResult<WatchBatches> {
-        WatchBatches::new(self.facade.clone(), &convert::strings(threads, "threads")?)
     }
 
     fn snapshot<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -792,7 +921,7 @@ impl NativeRuntime {
         py: Python<'py>,
         agent: Option<String>,
         threads: Option<&Bound<'py, PyAny>>,
-        limit: Option<u32>,
+        #[pyo3(from_py_with = convert::numeric)] limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut query = RunSummaryQuery::new();
         if let Some(threads) = threads.filter(|threads| !threads.is_none()) {
@@ -899,7 +1028,7 @@ impl NativeRuntime {
     fn revoke_grant<'py>(
         &self,
         py: Python<'py>,
-        grant_id: u64,
+        #[pyo3(from_py_with = convert::numeric)] grant_id: u64,
         by: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let by = author(by, "by")?;
@@ -912,6 +1041,47 @@ impl NativeRuntime {
                     .await?)
             },
             errors::none,
+        )
+    }
+
+    #[pyo3(signature = (inactive_grants_before, completed_model_calls_before, max_rows))]
+    fn prune_history<'py>(
+        &self,
+        py: Python<'py>,
+        inactive_grants_before: Option<&Bound<'py, PyAny>>,
+        completed_model_calls_before: Option<&Bound<'py, PyAny>>,
+        max_rows: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let grants = inactive_grants_before
+            .map(PyAnyMethods::extract)
+            .transpose()?;
+        let calls = completed_model_calls_before
+            .map(PyAnyMethods::extract)
+            .transpose()?;
+        let max_rows = count(max_rows, "max_rows")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.prune_history(grants, calls, max_rows).await?) },
+            |py, count| Ok(count.into_pyobject(py)?.into_any()),
+        )
+    }
+
+    fn purge_standalone<'py>(
+        &self,
+        py: Python<'py>,
+        root: &str,
+        finished_before: &Bound<'py, PyAny>,
+        max_rows: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let before = finished_before.extract()?;
+        let root = stonetread::RunId::from(root);
+        let max_rows = count(max_rows, "max_rows")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.purge_standalone(&root, before, max_rows).await?) },
+            |py, more| Ok(more.into_pyobject(py)?.to_owned().into_any()),
         )
     }
 
@@ -935,11 +1105,12 @@ impl NativeRuntime {
         )
     }
 
-    fn __repr__(&self) -> String {
-        match self.facade.get() {
+    fn __repr__(&self) -> PyResult<String> {
+        crate::rt::check_process()?;
+        Ok(match self.facade.get() {
             Ok(runtime) => format!("{runtime:?}"),
             Err(_) => "NativeRuntime(closed)".to_owned(),
-        }
+        })
     }
 }
 

@@ -1,4 +1,4 @@
-//! Group B (brief 3.3): the catch-up of each start, on logs written by hand through the store
+//! Group B: the catch-up of each start, on logs written by hand through the store
 //! (the engine's part played by `support::Log`).
 #![allow(
     clippy::unwrap_used,
@@ -1087,6 +1087,34 @@ async fn b19_after_n_below_the_pruned_position_becomes_join(backend: Backend) {
     );
 }
 
+#[tokio::test]
+async fn reconnect_joins_if_pruning_overtakes_its_first_read() {
+    let log = Log::new();
+    one_finished_run(&log).await;
+    let head = log.head().await;
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let pod = pod(&store);
+    probe.hold_events(log.thread.clone());
+    let start = pod.subscribe(&log, Subscribe::after(head - 1));
+    tokio::pin!(start);
+    assert!(futures::poll!(start.as_mut()).is_pending());
+    assert_eq!(probe.calls("events"), 1);
+    assert_eq!(log.prune().await, head);
+    probe.release_events();
+    let mut stream = start.await;
+    let frames = until(&mut stream, head).await;
+    assert_eq!(
+        types(&frames),
+        [
+            "RUN_STARTED",
+            "MESSAGES_SNAPSHOT",
+            "STATE_SNAPSHOT",
+            "RUN_FINISHED"
+        ]
+    );
+}
+
 async fn b20_after_n_beyond_the_head_becomes_join(backend: Backend) {
     let log = backend.log().await;
     one_finished_run(&log).await;
@@ -1198,7 +1226,7 @@ async fn b30_a_deleted_thread_cannot_be_subscribed(backend: Backend) {
     assert_eq!(error.code(), ErrorCode::ThreadDeleted);
 }
 
-/// b31, as amended by the closing ruling (brief 2.7, 6.45): each open subscription says why it
+/// b31, as amended by the closing ruling: each open subscription says why it
 /// closes, then ends; a later `subscribe` is `SHUT_DOWN`.
 async fn b31_close_ends_every_subscription_and_later_ones_at_once(backend: Backend) {
     let log = backend.log().await;
@@ -1294,7 +1322,7 @@ async fn b40_until_idle_ends_when_the_thread_waits_for_a_client_tool(backend: Ba
 /// Screens join one after another while a second connection writes: a run streams text,
 /// patches an activity (a non-idempotent `add /items/-`), changes the state, and people answer
 /// cards an earlier run posted. Each joiner, once it has read up to the final head, holds what the
-/// store holds (the lead's ruling A under a real concurrent writer).
+/// store holds under a concurrent writer.
 async fn b42_joins_under_a_concurrent_writer_end_with_the_store(backend: Backend) {
     let log = backend.log().await;
     log.person("u0", "plan", "user:1").await;

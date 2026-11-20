@@ -1,0 +1,157 @@
+---
+title: AG-UI & SSE
+sidebar_label: AG-UI & SSE
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# AG-UI & SSE
+
+앱은 HTTP 경로와 대화 접근 권한을 정하고, StoneTread는 AG-UI 요청을 읽어 run을 예약하고 저장된 이벤트를 전달한다. 아래 예제에서는 한 thread에서 `assistant`가 답하고 화면은 SSE로 응답을 받는다.
+
+## 요청을 접수하고 응답 열기
+
+`respond`에 경로에서 얻은 thread ID, 응답할 agent 키, AG-UI 본문, 서버가 인증한 요청자를 전달한다. 서버는 경로의 thread ID를 사용하고 새 run의 ID를 생성한다.
+
+`respond`는 이번 요청에서 처음 저장한 일반 사용자 메시지가 하나 이상이면, 입력과 응답 run 예약을 같은 트랜잭션에 커밋한다. 승인 답변이나 Client Tool 결과만 들어오면 해당 작업을 처리하는 run이 이어간다. 같은 메시지 ID를 재전송하면 이미 접수한 메시지로 처리한다. 커밋 후 구독을 여는 사이에 연결이 끊겨도 같은 ID로 재전송할 수 있다.
+
+로컬 예제는 `127.0.0.1:18086`에서 HTTP 요청을 받고 요청자를 `user:demo`로 고정한다. 전체 코드의 실행 명령으로 Rust 또는 Python 서버 하나를 띄워 둔다. Rust는 axum, Python은 FastAPI와 Uvicorn을 쓴다. `MemoryStore`와 `ScriptedProvider`는 서버를 시작할 때마다 두 메시지에 답할 준비를 한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let stream = runtime
+    .respond_thread(&thread, "assistant", &request, &Author::user("demo"), cursor.after)
+    .await
+    .map_err(http_error)?;
+Ok(agui::sse(stream))
+```
+
+[전체 코드](../../examples/handbook/src/bin/streaming-server.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+@app.post("/threads/{thread}/runs")
+async def start(thread: str, request: Request, after: int | None = None) -> StreamingResponse:
+    runtime: Runtime = request.app.state.runtime
+    stream = await runtime.respond_thread(thread, "assistant", await request.body(), by="user:demo", after=after)
+    return sse_response(stream.as_sse())
+```
+
+[전체 코드](../../examples/handbook/python/streaming-server.py)
+
+</TabItem>
+</Tabs>
+
+다른 터미널에서 첫 요청을 보내고 응답을 파일에도 저장한다. `TEXT_MESSAGE_CONTENT`에 `안녕하세요!`가 들어 있고, `RUN_FINISHED` 뒤에 응답이 끝난다.
+
+```sh
+events_file=$(mktemp)
+curl -sS -N http://127.0.0.1:18086/threads/office/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"threadId":"office","runId":"client-1","messages":[{"id":"m1","role":"user","content":"안녕"}]}' \
+  | tee "$events_file"
+```
+
+## 구독과 재접속
+
+- **첫 연결**에는 `join`으로 현재 메시지와 상태를 받은 뒤 새 이벤트를 받는다. Python에서 위치를 생략하면 `join`으로 시작한다.
+- **재접속**에는 화면이 마지막으로 적용한 SSE `id:`를 `after`에 전달한다. SSE 본문을 직접 읽는 클라이언트는 번호가 있는 프레임을 적용한 뒤 `id:`를 보관한다. 커서가 가리키는 기록이 정리되었으면 현재 상태부터 다시 받는다.
+- **장기 구독**은 다른 화면에서 시작된 run도 받는다. `respond`의 구독은 thread가 유휴 상태가 되면 끝난다. 승인이나 Client Tool 결과를 기다리느라 시작할 수 있는 run이 없으면 응답이 끝날 수 있다. SSE 연결이 닫혀도 실행 중인 run은 이어진다.
+
+장기 구독은 `GET /threads/office/events`로 연다. 재접속할 때 `after` 쿼리가 없으면 서버가 `Last-Event-ID` 헤더를 읽는다. Python 핸들러는 응답 헤더를 보내기 전에 `open()`으로 구독 등록을 기다린다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let after = cursor.after.or_else(|| agui::last_event_id(&headers));
+let at = after.map_or_else(Subscribe::join, Subscribe::after);
+let stream = runtime.subscribe(&thread, at).await.map_err(http_error)?;
+Ok(agui::sse(stream))
+```
+
+[전체 코드](../../examples/handbook/src/bin/streaming-server.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+@app.get("/threads/{thread}/events")
+async def events(thread: str, request: Request, after: int | None = None) -> StreamingResponse:
+    runtime: Runtime = request.app.state.runtime
+    cursor = after if after is not None else last_event_id(request.headers.get("Last-Event-ID"))
+    stream = await runtime.sse(thread, after=cursor).open()
+    return sse_response(stream)
+```
+
+[전체 코드](../../examples/handbook/python/streaming-server.py)
+
+</TabItem>
+</Tabs>
+
+첫 요청을 보낸 터미널에서 마지막 SSE 번호를 읽어 재접속한다. 이 명령은 다음 이벤트를 기다린다.
+
+```sh
+cursor=$(awk '/^id:/ { id = $2 } END { print id }' "$events_file")
+curl -sS -N -H "Last-Event-ID: $cursor" http://127.0.0.1:18086/threads/office/events
+```
+
+## 앱이 응답할 agent를 고를 때
+
+`receive`는 질문의 답과 Client Tool 결과를 저장하고 이어갈 작업을 예약한다. 화면이 이미 SSE를 구독하고 있다면 앱은 `received.messages`의 새 일반 메시지를 보고 agent를 고른 뒤 `run`을 호출하고 HTTP 202를 반환할 수 있다. `received.client_tools`에는 요청이 제공한 도구 정의가 들어 있다. 앱은 허용할 정의를 골라 넘긴다. `receive`와 `run`은 개별 호출이므로 앱에서 두 호출 사이의 실패를 처리한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let me = Author::user("demo");
+let received = runtime
+    .receive(&thread, &request, &me)
+    .await
+    .map_err(http_error)?;
+if !received.messages.is_empty() {
+    let run = RunRequest::new(&thread, "assistant")
+        .requested_by(me)
+        .client_tools(received.client_tools);
+    runtime.run(run).await.map_err(http_error)?;
+}
+Ok(StatusCode::ACCEPTED)
+```
+
+[전체 코드](../../examples/handbook/src/bin/streaming-server.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+@app.post("/threads/{thread}/messages")
+async def accept(thread: str, request: Request) -> Response:
+    runtime: Runtime = request.app.state.runtime
+    received = await runtime.receive(thread, await request.body(), by="user:demo")
+    if received.messages:
+        await runtime.run(thread, "assistant", requested_by="user:demo", client_tools=received.client_tools)
+    return Response(status_code=202)
+```
+
+[전체 코드](../../examples/handbook/python/streaming-server.py)
+
+</TabItem>
+</Tabs>
+
+구독이 열린 상태에서 새 터미널에서 두 번째 메시지를 보낸다. 이 터미널은 `202 Accepted`를 받고, 구독 중인 터미널에는 `추가 메시지를 받았습니다.`와 `RUN_FINISHED`가 도착한다. 확인한 뒤 Ctrl+C로 구독과 서버를 종료한다.
+
+```sh
+curl -sS -i http://127.0.0.1:18086/threads/office/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"threadId":"office","runId":"client-2","messages":[{"id":"m2","role":"user","content":"한 문장 더"}]}'
+```
+
+접근 권한을 확인하는 HTTP 앱의 라우트는 [AG-UI & SSE 서버 예제](../examples/server.md), 이벤트 재생과 종료 조건은 [AG-UI & SSE 설계](../design/output.md)에 있다.
+
+
+표준 Rust SDK의 `Thread<HttpTransport>`에 응답하는 POST 핸들러에서는 `respond`에 커서를 주지 않는다. AG-UI 1.0 요청은 자신이 보낸 `runId`에 대응하는 실행 결과를 받는다. 여러 화면이 같은 대화의 모든 이벤트를 보거나 마지막 SSE ID에서 재접속할 때는 위 예제처럼 `respond_thread`와 `subscribe`를 사용한다.

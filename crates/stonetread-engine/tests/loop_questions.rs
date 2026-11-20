@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    Answer, ErrorCode, Outcome, QuestionId, QuestionKind, QuestionStatus, Role, RunStatus,
-    ThreadId, ToolCallStatus, ToolSpec, tools::ask_user,
+    Answer, ErrorCode, ExecutionScope, Outcome, QuestionId, QuestionKind, QuestionStatus, Role,
+    RunStatus, ToolCallStatus, ToolSpec, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::tools::{counting, held, posting, send_mail};
@@ -258,7 +258,12 @@ async fn the_answer_is_read_by_the_asking_run_at_its_next_step() {
 async fn asked_and_ended(
     model: &ScriptedProvider,
     agents: Vec<stonetread_core::Agent>,
-) -> (Harness, ThreadId, QuestionId, stonetread_engine::RunHandle) {
+) -> (
+    Harness,
+    ExecutionScope,
+    QuestionId,
+    stonetread_engine::RunHandle,
+) {
     let mut parts = Parts::new(model);
     for agent in agents {
         parts = parts.agent(agent);
@@ -828,7 +833,7 @@ async fn posted_then_killed(
     idempotent: bool,
 ) -> (
     Harness,
-    ThreadId,
+    ExecutionScope,
     ScriptedProvider,
     stonetread_engine::RunHandle,
 ) {
@@ -842,7 +847,7 @@ async fn posted_then_killed_on(
     idempotent: bool,
 ) -> Option<(
     Harness,
-    ThreadId,
+    ExecutionScope,
     ScriptedProvider,
     stonetread_engine::RunHandle,
 )> {

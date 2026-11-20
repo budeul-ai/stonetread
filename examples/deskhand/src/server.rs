@@ -174,12 +174,12 @@ async fn take(
         if let Some(prev) = &first {
             req = req.starts_after(prev.clone());
         }
-        let handle = app.runtime.run(req).await?;
-        tracing::info!(thread = %thread, run = %handle.run_id, agent, status = ?handle.status, "run requested");
-        first.get_or_insert(handle.run_id);
+        let run = app.runtime.run(req).await?;
+        tracing::info!(thread = %thread, run = %run.run_id, agent, status = ?run.status, "run requested");
+        first.get_or_insert(run.run_id);
     }
-    for h in &received.continued {
-        tracing::info!(thread = %thread, run = %h.run_id, status = ?h.status, "run continued by the request");
+    for run in &received.continued {
+        tracing::info!(thread = %thread, run = %run.run_id, status = ?run.status, "run continued by the request");
     }
     Ok(())
 }
@@ -282,9 +282,9 @@ async fn answer(
         Choice::Always => Answer::approve(question.as_str()).remember(Remember::Always),
         Choice::Reject => Answer::reject(question.as_str()).reason(body.reason.unwrap_or_default()),
     };
-    let handle = app.runtime.answer(&thread, [a], &me.author()).await?;
+    let continued_run = app.runtime.answer(&thread, [a], &me.author()).await?;
     Ok(Json(
-        serde_json::json!({"run_id": handle.run_id.to_string(), "status": format!("{:?}", handle.status)}),
+        serde_json::json!({"run_id": continued_run.run_id.to_string(), "status": format!("{:?}", continued_run.status)}),
     ))
 }
 
@@ -386,7 +386,7 @@ async fn admin_runs(
     };
     let rows = sqlx::query(
         "SELECT r.run_key, r.agent_key, CAST(r.status AS CHAR), r.attempt, r.failed_attempts, r.lease_owner, \
-         r.error_code, r.error_message, CAST(r.finished_at AS CHAR) FROM st_runs r JOIN st_threads t ON r.thread_id = t.id \
+         r.error_code, r.error_message, CAST(r.finished_at AS CHAR) FROM st_runs r JOIN st_threads t ON r.scope_id = t.id \
          WHERE t.thread_key = ? ORDER BY r.id",
     )
     .bind(&thread)

@@ -1,4 +1,4 @@
-//! The engine's `ToolHost` (brief 2.9): what a running tool's `cx.post_question` and `cx.emit`
+//! The engine's `ToolHost`: what a running tool's `cx.post_question` and `cx.emit`
 //! reach. One per execution of a call, so the `q{n}` counter restarts when the call runs again.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -43,11 +43,11 @@ pub(crate) struct Host {
     pub(crate) requested_by: Option<Author>,
     pub(crate) question_timeout: Option<Duration>,
     pub(crate) posted: AtomicU32,
-    /// The run's signals: after a stop no question is asked (review L11, 7A.101).
+    /// The run's signals: after a stop no question is asked.
     pub(crate) signals: crate::body::RunSignals,
-    /// To find a question a call run again posted before (review L8, 7A.99).
+    /// To find a question a call run again posted before.
     pub(crate) store: crate::body::StoreReads,
-    pub(crate) thread: stonetread_core::ThreadId,
+    pub(crate) thread: stonetread_core::ExecutionScope,
     /// A custom event with StoneTread's own prefix was dropped and logged: logged once a call.
     pub(crate) told_reserved: AtomicBool,
 }
@@ -78,7 +78,7 @@ impl Host {
 }
 
 /// Whether the store can hold `value` as `what`; when it cannot, the event is neither applied
-/// nor emitted, and the first such event of the run is logged (2.12, 7A.85).
+/// nor emitted, and the first such event of the run is logged.
 fn fits(shared: &mut Shared, what: &str, value: &Value) -> bool {
     match stonetread_core::limits::check_json(what, value) {
         Ok(()) => true,
@@ -104,7 +104,7 @@ impl ToolHost for Host {
             }
             let n = self.posted.fetch_add(1, Ordering::SeqCst) + 1;
             // A call run again asks the same questions: one posted before is given back as it
-            // is, and nothing is written or sent (review L8, 7A.99).
+            // is, and nothing is written or sent.
             let id = stonetread_core::QuestionId::posted(cx.tool_call_id(), n);
             let query = stonetread_core::QuestionQuery::new(&self.thread).ids(vec![id.clone()]);
             match self.store.questions(&query).await {
@@ -124,7 +124,7 @@ impl ToolHost for Host {
                 self.requested_by.as_ref(),
                 self.question_timeout,
             );
-            // A body the store cannot hold is the tool's error, and takes no number (7A.85).
+            // A body the store cannot hold is the tool's error, and takes no number.
             let body = serde_json::to_value(&new.body).unwrap_or(Value::Null);
             if stonetread_core::limits::check_json("question", &body).is_err() {
                 self.posted.fetch_sub(1, Ordering::SeqCst);

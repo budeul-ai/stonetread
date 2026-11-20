@@ -1,4 +1,4 @@
-"""A program that ends with runs in flight and no `shutdown()` (ruling P2), for `test_exit.py`.
+"""A program that ends with runs in flight and no `shutdown()`, for `test_exit.py`.
 
 `python -m support.exit_program <case>`: `async` (async tools still running), `def` (plain
 tools in worker threads), `approval` (runs waiting for an approval), `clean` (runs of plain

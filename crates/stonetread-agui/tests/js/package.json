@@ -1,0 +1,9 @@
+{
+  "name": "stonetread-agui-client-tests",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ag-ui/client": "1.0.2",
+    "@copilotkit/core": "1.88.0"
+  }
+}

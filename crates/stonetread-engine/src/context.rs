@@ -23,7 +23,7 @@ pub(crate) struct ContextInput<'a> {
     /// boundary, and the run's own.
     pub(crate) messages: &'a [StoredMessage],
     /// The newest person message the run answers, when the compaction covers it: sent as
-    /// written right after the summary (review L4, question 3; 7A.95).
+    /// written right after the summary.
     pub(crate) kept: Option<&'a StoredMessage>,
     /// Tool messages by seq, wherever they are in the thread (a call's result is read with its
     /// call).
@@ -87,7 +87,7 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
         match message.role {
             // A tool message belongs to its call: placed by its block, or left out.
             Role::Tool | Role::Reasoning | Role::Activity => {}
-            // An answer with no content and no calls says nothing (review question 5, 7A.112).
+            // An answer with no content and no calls says nothing.
             Role::Assistant
                 if own && message.content.is_empty() && message.tool_calls.is_empty() => {}
             Role::Assistant if own => {
@@ -133,7 +133,7 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
             }
         }
     }
-    // A request never ends on the agent's own answer (carried over from the trial, 7A.19).
+    // A request never ends on the agent's own answer (carried over from the trial).
     if matches!(messages.last(), Some(ChatMessage::Assistant { tool_calls, .. }) if tool_calls.is_empty())
     {
         messages.push(framework_message(
@@ -149,7 +149,7 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
 }
 
 /// The system message: the layers, preloaded and picked skills, the skill list, the line about
-/// names in brackets when a message has one (`named`), the approval line (brief 2.4 rule 1).
+/// names in brackets when a message has one (`named`), the approval line.
 fn system_text(input: &ContextInput<'_>, named: bool) -> String {
     let snapshot = input.snapshot;
     let mut parts: Vec<String> = snapshot
@@ -220,7 +220,7 @@ fn answering_prefix(input: &ContextInput<'_>, stored: &StoredMessage) -> String 
         .map_or_else(String::new, |question| answering(&question.body.message))
 }
 
-/// The call's stored result, or the stand-in of brief 6.3 marked as one (D25). A sentence the
+/// The call's stored result or a marked stand-in result. A sentence the
 /// framework stored as the call's result is its result, and is not marked.
 fn result_message(input: &ContextInput<'_>, call: &ToolCallId) -> ChatMessage {
     let stand_in = |content: String| ChatMessage::Tool {
@@ -232,6 +232,9 @@ fn result_message(input: &ContextInput<'_>, call: &ToolCallId) -> ChatMessage {
         return stand_in(NOT_RUN.to_owned());
     };
     if let Some(result) = record.result_seq.and_then(|seq| input.results.get(&seq)) {
+        if !result.message.is_read_by(input.agent) {
+            return stand_in("The result is outside this agent's context.".into());
+        }
         return ChatMessage::tool(call.to_string(), result.message.content.clone());
     }
     stand_in(crate::carrying::stand_in(record, input.questions))
@@ -246,7 +249,7 @@ pub(crate) fn framework_message(kind: FrameworkMessage, content: String) -> Chat
     }
 }
 
-/// The token count of a request (brief 2.5; 7A.21): a third of the UTF-8 bytes, rounded up, per
+/// The token count of a request: a third of the UTF-8 bytes, rounded up, per
 /// message, call and tool spec, with fixed overheads.
 pub(crate) fn token_count(request: &ModelRequest) -> u64 {
     let third = |bytes: usize| u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX);

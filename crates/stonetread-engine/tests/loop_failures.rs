@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::{
-    AllowedBy, Answer, ErrorCode, Gate, JsonObject, MessageId, ModelError, ModelParams,
+    AllowedBy, Answer, ErrorCode, GateDecision, JsonObject, MessageId, ModelError, ModelParams,
     ModelProvider, ModelRequest, ModelSpec, ModelStream, NewGrant, Outcome, OutputSpeed,
     ResolveError, RunStatus, ToolCallStatus, ToolEvent, ToolSpec, tools::ask_user,
 };
@@ -104,7 +104,7 @@ async fn invalid_json_arguments_are_told_to_the_model() {
         1,
         one_agent(&model, agent("a").tool(search).build().unwrap()).gate(move |_call, _cx| {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Gate::Open)
+            Ok(GateDecision::Open)
         }),
     )
     .await;
@@ -161,15 +161,16 @@ async fn a_tool_error_is_its_result_and_the_run_goes_on() {
 }
 
 #[tokio::test]
-async fn a_panicking_tool_is_its_result() {
+async fn a_tool_that_panics_before_returning_a_future_is_a_failed_call() {
     let model = ScriptedProvider::new()
         .then_call("boom", json!({}))
         .then_text("터졌네요");
-    let h = Harness::agents(
-        1,
-        one_agent(&model, agent("a").tool(panicking("boom")).build().unwrap()),
-    )
-    .await;
+    let tool = stonetread_core::Tool::builder("boom").function(
+        |_, _| -> std::future::Ready<stonetread_core::ToolResult<String>> {
+            panic!("failed to construct the tool future")
+        },
+    );
+    let h = Harness::agents(1, one_agent(&model, agent("a").tool(tool).build().unwrap())).await;
     let t = thread("t");
     assert_eq!(ran(&h, ask(&t, "a")).await.outcome, Outcome::Succeeded);
     assert_eq!(
@@ -220,7 +221,7 @@ async fn deleting_a_thread_with_a_run_in_it_says_the_thread_was_deleted(backend:
     }
 }
 
-/// Dogfooding D15 (7A.124): one WARN line naming the thread, the run, the tool and the call; the
+/// One WARN line naming the thread, the run, the tool and the call; the
 /// call `failed` with `TOOL_CRASHED`; no retry question; the run goes on.
 #[tokio::test]
 async fn a_panicking_tool_logs_a_warning() {
@@ -462,7 +463,7 @@ fn slow_to_stop(name: &str, hold: &support::Hold, after: Duration) -> stonetread
         })
 }
 
-/// Dogfooding S10 (7A.121): one tool stops 1.4 s after the stop, another never does; the grace
+/// One tool stops 1.4 s after the stop, another never does; the grace
 /// is one deadline for both, 2 s after the stop, not 2 s more after the first returned.
 #[tokio::test]
 async fn one_grace_for_all_the_tools_of_a_stopped_run() {
@@ -507,7 +508,7 @@ async fn one_grace_for_all_the_tools_of_a_stopped_run() {
     assert_eq!(model.remaining(), 0);
 }
 
-/// Dogfooding S7 (7A.122): a leaving process finishes a run whose last step just ended. The
+/// A leaving process finishes a run whose last step just ended. The
 /// shutdown starts while the model's last answer (no tool calls) comes, and, separately, while
 /// the tools of a step that ends on an approval run.
 #[tokio::test]
@@ -829,9 +830,9 @@ async fn a_client_call_that_passed_its_gates_is_allowed_by_gate() {
         1,
         one_agent(&model, agent("a").tool(ask_user()).build().unwrap()).gate(|call, _cx| {
             if call.name == "close_page" {
-                Ok(Gate::deny("닫지 않는다"))
+                Ok(GateDecision::deny("닫지 않는다"))
             } else {
-                Ok(Gate::Open)
+                Ok(GateDecision::Open)
             }
         }),
     )
@@ -1219,7 +1220,7 @@ async fn the_output_speed_is_the_runs_then_the_agents_then_the_models_then_the_e
     }
 }
 
-// ---- the review of phase 3 (phase 4's part of it) ----
+// ---- Agent-loop failure and recovery cases ----
 
 /// When the tool saw its cancel.
 type SeenAt = Arc<std::sync::Mutex<Option<std::time::Instant>>>;
@@ -1254,7 +1255,7 @@ fn watching(name: &str, hold: &support::Hold) -> (stonetread_core::Tool, SeenAt)
 }
 
 /// The text of the log's `TEXT_DELTA` events, joined.
-async fn text_out(h: &Harness, t: &stonetread_core::ThreadId) -> String {
+async fn text_out(h: &Harness, t: &stonetread_core::ExecutionScope) -> String {
     payloads(&h.events(t).await, "TEXT_DELTA")
         .iter()
         .map(|payload| payload["delta"].as_str().unwrap().to_owned())
@@ -1263,7 +1264,7 @@ async fn text_out(h: &Harness, t: &stonetread_core::ThreadId) -> String {
 
 /// Write cycles until some of the paced text is in the log: by time, not by a count of cycles,
 /// which could all come before the model's text reached the writer.
-async fn until_some_text(h: &Harness, t: &stonetread_core::ThreadId) {
+async fn until_some_text(h: &Harness, t: &stonetread_core::ExecutionScope) {
     h.a()
         .flush_until("some text to come out", || async {
             !text_out(h, t).await.is_empty()
@@ -1331,7 +1332,7 @@ async fn tools_are_cancelled_at_the_shutdown_deadline_not_at_the_release() {
             .memory()
     };
     // A tool that says it stopped when told: told at the deadline, and written `cancelled`
-    // within the wait the bodies get (7A.89).
+    // within the wait the bodies get.
     let hold = support::Hold::new();
     let (tool, seen) = watching("work", &hold);
     let model = ScriptedProvider::new()
@@ -1759,7 +1760,7 @@ async fn activities_carried_through_a_takeover_are_stored_once_at_the_finish() {
     assert_eq!(model.remaining(), 0);
 }
 
-// ---- review F2 (7A.115): an application hook cannot hold a stop ----
+// ---- Stop during an application hook ----
 
 /// An application gate that gives `Open` to its first `open` calls, then enters `hold` and
 /// never returns.
@@ -1775,7 +1776,7 @@ fn stuck_gate(open: usize, hold: &support::Hold) -> Arc<stonetread_core::AppGate
                 hold.wait().await;
                 futures::future::pending::<()>().await;
             }
-            Ok(Gate::Open)
+            Ok(GateDecision::Open)
         }
         .boxed()
     })
@@ -2046,7 +2047,7 @@ fn stuck_gate_first(
                 hold.wait().await;
                 futures::future::pending::<()>().await;
             }
-            Ok(Gate::Open)
+            Ok(GateDecision::Open)
         }
         .boxed()
     })
@@ -2187,8 +2188,8 @@ impl stonetread_core::Toolset for StuckCredentials {
         &self,
         _tool: &stonetread_core::ToolsetTool,
         _cx: &stonetread_core::ToolContext,
-    ) -> Gate {
-        Gate::Open
+    ) -> GateDecision {
+        GateDecision::Open
     }
 
     fn call<'a>(

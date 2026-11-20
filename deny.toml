@@ -4,6 +4,10 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Remove when rmcp's dependency paths to chrono are gone.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "rmcp still depends on the unmaintained chrono crate" },
+]
 
 [licenses]
 version = 2
@@ -19,6 +23,8 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
+# The offline JSON Schema validator brings borrow-or-share under MIT No Attribution.
+exceptions = [{ crate = "borrow-or-share@0.2.4", allow = ["MIT-0"] }]
 confidence-threshold = 0.9
 
 [licenses.private]
@@ -32,5 +38,4 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/KimSoungRyoul/ag-ui-rust"]
 required-git-spec = "rev"

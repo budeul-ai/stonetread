@@ -1,4 +1,4 @@
-//! What the facade's tests share (phase 7 brief 3.3, 3.6): waiting with a cap, reading an SSE
+//! What the facade's tests share: waiting with a cap, reading an SSE
 //! body, and a test server for examples/server.md's handlers.
 
 #![allow(dead_code, unreachable_pub)]
@@ -159,7 +159,9 @@ pub async fn wait_idle_of(runtime: &Runtime, thread: &ThreadId) {
         .await
         .expect("a subscription");
     within("the thread to be idle", async {
-        while frames.next().await.is_some() {}
+        while let Some(frame) = frames.next().await {
+            frame.expect("the subscription stays readable until the thread is idle");
+        }
     })
     .await;
 }

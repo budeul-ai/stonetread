@@ -1,4 +1,4 @@
-//! examples/server.md as tests (phase 7 brief 3.3, 3.4), with the handler of
+//! examples/server.md as tests, with the handler of
 //! examples/client-tools.md (lines 56–94), the answer endpoint of
 //! examples/skills-and-toolsets.md (lines 512–553), and the shutdown of examples/operations.md
 //! (lines 189–196).
@@ -168,13 +168,13 @@ async fn stop(State(app): State<App>, me: User, Path(thread): Path<ThreadId>) ->
 async fn run_status(
     State(app): State<App>,
     me: User,
-    Path((thread, run)): Path<(ThreadId, RunId)>,
+    Path((thread, run_id)): Path<(ThreadId, RunId)>,
 ) -> Result<Json<RunStatus>, ApiError> {
     app.db.require_member(&thread, &me).await?;
     // 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run은 RUN_NOT_FOUND(404)다.
-    let handle = app.runtime.run_handle(&RunRef::new(thread, run)).await?;
-    // status는 handle을 만들 때 읽은 것이다. 끝나기를 기다리는 handler는 handle.wait()를 쓴다.
-    Ok(Json(handle.status))
+    let run = app.runtime.run_handle(&RunRef::new(thread, run_id)).await?;
+    // run.status는 방금 조회한 상태다. 완료 결과는 run.wait()로 받는다.
+    Ok(Json(run.status))
 }
 
 #[rustfmt::skip] // added: the page's lines stay as written
@@ -195,9 +195,9 @@ async fn main() -> anyhow::Result<()> {
         .gate(move |_call: ToolCall, cx: ToolContext| {
             let db = gate_db.clone();
             async move {
-                match cx.requested_by() {
-                    Some(who) if db.is_member(cx.thread_id(), who).await => Gate::Open,
-                    _ => Gate::deny("이 thread의 참여자가 시킨 일이 아니다"),
+                match (cx.conversation_id(), cx.requested_by()) {
+                    (Some(thread), Some(who)) if db.is_member(thread, who).await => GateDecision::Open,
+                    _ => GateDecision::deny("이 thread의 참여자가 시킨 일이 아니다"),
                 }
             }
         })
@@ -418,9 +418,9 @@ mod answer_endpoint {
             Choice::Reject => Answer::reject(&question_id).reason(body.reason.unwrap_or_default()),
         };
         // 답해도 되는 사람인지는 runtime이 본다. toolset에 적은 계정의 주인(지영)만 승인할 수 있다.
-        // 돌아오는 handle은 이어 갈 노트봇의 run이다. 그 run의 시킨 사람은 여전히 민수다.
+        // 답을 받아 일을 이어 가는 노트봇의 run도 민수가 요청한 것이다.
         match app.runtime.answer(&thread, [answer], &me.author()).await {
-            Ok(handle) => Ok(Json(handle.run_id)),
+            Ok(continued_run) => Ok(Json(continued_run.run_id)),
             Err(e) if matches!(e.code(), ErrorCode::AnswerNotAllowed) => {
                 Err(ApiError::Forbidden("이 계정의 주인만 답할 수 있습니다"))
             }
@@ -451,7 +451,7 @@ async fn operations_block_2(
     Ok(())
 }
 
-// ---- the test server (brief 3.3) ----
+// ---- the test server ----
 
 use std::time::Duration;
 
@@ -558,9 +558,11 @@ async fn the_runtime(
         .gate(move |_call: ToolCall, cx: ToolContext| {
             let db = gate_db.clone();
             async move {
-                match cx.requested_by() {
-                    Some(who) if db.is_member(cx.thread_id(), who).await => Gate::Open,
-                    _ => Gate::deny("이 thread의 참여자가 시킨 일이 아니다"),
+                match (cx.conversation_id(), cx.requested_by()) {
+                    (Some(thread), Some(who)) if db.is_member(thread, who).await => {
+                        GateDecision::Open
+                    }
+                    _ => GateDecision::deny("이 thread의 참여자가 시킨 일이 아니다"),
                 }
             }
         })
@@ -809,9 +811,8 @@ async fn post_runs_streams_the_new_message_and_the_run_until_idle() {
     server.stop().await;
 }
 
-/// multi-agent.md's `responders`, with the page's run handler (the lead's ruling on
-/// final-shortcut.md section 8): in a thread of one person and one instance, the same request
-/// sent again brings no new message and starts no run. It still gets a stream.
+/// The example uses `responders` and the run handler for a conversation with one person and
+/// one instance. Replaying a request returns a stream without adding a message or run.
 #[tokio::test]
 async fn the_same_request_sent_twice_is_answered_once() {
     let _turn = support::server_turn().await;
@@ -1009,7 +1010,7 @@ async fn approval_asked(server: &Server, thread: &str) -> PendingQuestion {
     let result = server
         .runtime
         .run(
-            RunRequest::new(&ThreadId::from(thread), "mailer")
+            RunRequest::new(ThreadId::from(thread), "mailer")
                 .message(Message::user("보내 줘").author("user:1")),
         )
         .await
@@ -1217,7 +1218,7 @@ async fn get_thread_returns_the_snapshot_as_json() {
         messages.iter().any(|m| m["role"] == "assistant"),
         "{snapshot}"
     );
-    // camelCase, as AG-UI's own JSON is (dogfooding N6): the top level and a pending question.
+    // camelCase, as AG-UI's own JSON is: the top level and a pending question.
     let keys: Vec<&str> = snapshot
         .as_object()
         .unwrap()
@@ -1389,7 +1390,7 @@ async fn post_runs_takes_a_long_threads_request() {
 async fn post_runs_reads_a_body_plain_serde_refuses() {
     let _turn = support::server_turn().await;
     let server = Server::start(ScriptedProvider::new().then_text("받았습니다")).await;
-    // Review R1's shape: `forwardedProps: null`, unknown fields, and no `Content-Type`.
+    // Request shape: `forwardedProps: null`, unknown fields, and no `Content-Type`.
     let r1 = json!({
         "threadId": "t1", "runId": "r-9", "protocolVersion": "1.0", "state": {}, "tools": [],
         "context": [], "forwardedProps": null, "somethingNewer": true,
@@ -1669,6 +1670,10 @@ async fn only_the_account_owner_may_answer_through_the_endpoint() {
 
 // ---- [Y] two pods on one MySQL database ----
 
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_screen_on_another_pod_gets_the_events() {
     let Some(database) = stonetread_store::testing::TestDatabase::create("st_facade").await else {
@@ -1762,7 +1767,7 @@ async fn a_screen_on_another_pod_gets_the_events() {
 // ---- the page's table "오류를 HTTP 상태로" ----
 
 /// After this process's `shutdown()`, a call that needs the engine is `SHUT_DOWN`, and the
-/// handler answers 503 so the client sends the request to another pod (brief 2.10).
+/// handler answers 503 so the client sends the request to another pod.
 #[tokio::test]
 async fn shut_down_is_503() {
     let _turn = support::server_turn().await;
@@ -1843,7 +1848,7 @@ async fn get_a_run_reads_its_status_from_the_store() {
     server.stop().await;
 }
 
-/// Dogfooding D2: the page's `/events` keeps the stream open. A screen that opened an idle
+/// The page's `/events` keeps the stream open. A screen that opened an idle
 /// thread is still there 200 ms later (with `until_idle` the stream would have ended), and gets
 /// the run another screen starts after it.
 #[tokio::test]

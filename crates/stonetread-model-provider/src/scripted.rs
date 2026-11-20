@@ -303,6 +303,7 @@ pub struct Reply {
     pieces: Option<usize>,
     usage: Option<Usage>,
     without_usage: bool,
+    finish_reason: Option<FinishReason>,
     pause: Option<(usize, Pause)>,
     failure: Option<ModelError>,
     fails_after: Option<(usize, ModelError)>,
@@ -319,6 +320,7 @@ impl Reply {
             pieces: None,
             usage: None,
             without_usage: false,
+            finish_reason: None,
             pause: None,
             failure: None,
             fails_after: None,
@@ -392,6 +394,13 @@ impl Reply {
     #[must_use]
     pub fn usage(mut self, usage: Usage) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    /// Overrides the finish reason for a response, including a provider's partial answers.
+    #[must_use]
+    pub fn finish_reason(mut self, reason: FinishReason) -> Self {
+        self.finish_reason = Some(reason);
         self
     }
 
@@ -483,11 +492,13 @@ impl Reply {
                 rough(output_chars).max(1),
             ))));
         }
-        events.push(ModelEvent::Finish(if calls > 0 {
-            FinishReason::ToolCalls
-        } else {
-            FinishReason::Stop
-        }));
+        events.push(ModelEvent::Finish(self.finish_reason.clone().unwrap_or(
+            if calls > 0 {
+                FinishReason::ToolCalls
+            } else {
+                FinishReason::Stop
+            },
+        )));
         events
     }
 

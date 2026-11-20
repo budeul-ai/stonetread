@@ -1,4 +1,4 @@
-//! Group E (brief 3.6): decoding and reading a request.
+//! Group E: decoding and reading a request.
 #![allow(clippy::unwrap_used, clippy::needless_pass_by_value)]
 
 mod support;
@@ -14,7 +14,7 @@ use stonetread_core::{
 };
 use support::{Backend, Log, approval, calling};
 
-/// R1's body (phase 5 review): the whole message list as the TS `HttpAgent` sends it, a resume
+/// R1's body: the whole message list as the TS `HttpAgent` sends it, a resume
 /// with `remember`, `forwardedProps: null`, unknown fields.
 fn r1_body() -> Value {
     json!({
@@ -232,7 +232,7 @@ async fn e9_resume_refuses_with_approved_false_and_skips_cancelled(backend: Back
         { "interruptId": "c-retry:retry", "status": "cancelled" },
     ]));
     let read = read(&log, &input).await.unwrap();
-    // `cancelled` answers nothing: the question stays open (review Q2).
+    // `cancelled` answers nothing: the question stays open.
     assert_eq!(read.answers, [Answer::reject("c-approve").reason("no")]);
 }
 

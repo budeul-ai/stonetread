@@ -1,5 +1,4 @@
-//! `StreamCheck`: a subscriber's whole stream checked as both sides of the protocol check it
-//! (phase 5 review §2 "Tests: yes, everywhere a stream is produced").
+//! Checks the complete SSE event stream from the producer and consumer perspectives.
 
 use ag_ui::Event;
 use ag_ui::server::EventVerifier;
@@ -7,7 +6,7 @@ use serde_json::Value;
 
 /// A subscriber's whole stream (catch-up and live) checked as both sides of the protocol check
 /// it: the producer's `EventVerifier` seeded with what the client held, and the consumer's
-/// `client::Verifier`. Also: no `metadata: null` anywhere (REPORT.md 9c), no empty text or
+/// `client::Verifier`. Also: no `metadata: null` anywhere (docs/reference/agui-client-probes.md 9c), no empty text or
 /// argument delta.
 #[derive(Debug)]
 pub struct StreamCheck {
@@ -18,7 +17,7 @@ pub struct StreamCheck {
 
 impl StreamCheck {
     /// `history`: the stored conversation at the start (needed when what follows answers an
-    /// earlier call, review C2, J6; a `join` catch-up seeds itself with its snapshot).
+    /// earlier call; a `join` catch-up seeds itself with its snapshot).
     #[must_use]
     pub fn new(history: &[ag_ui::Message]) -> Self {
         let mut producer = EventVerifier::new();

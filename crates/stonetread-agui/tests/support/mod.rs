@@ -1,4 +1,4 @@
-//! Test support (brief 3.1): the log builder that plays the engine's part against the store by
+//! Test support: the log builder that plays the engine's part against the store by
 //! hand, the stand-in for what a screen holds, stream collection, a probing store wrapper, and a
 //! tracing capture.
 #![allow(dead_code, clippy::missing_panics_doc, clippy::unwrap_used)]
@@ -15,10 +15,10 @@ use stonetread_agui::{
     EventTailer, Frame, StreamCheck, Subscription, Subscriptions, TailerSettings, Translator,
 };
 use stonetread_core::{
-    Answer, Author, ClockOffset, ClosedQuestions, EventBatch, EventDraft, EventTranslator, Fence,
-    Message, NewQuestion, NewRun, NewToolCall, PostQuestion, QuestionBody, QuestionId,
-    QuestionKind, RunEvent, RunFinish, RunId, RunRecord, RunRef, RunScope, RunStartWrite,
-    RunStatus, StartOutcome, StepWrite, Store, StoredMessage, StoredRunRequest, ThreadId,
+    Answer, Author, ClockOffset, ClosedQuestions, EventBatch, EventDraft, EventTranslator,
+    ExecutionScope, Fence, Message, NewQuestion, NewRun, NewToolCall, PostQuestion, QuestionBody,
+    QuestionId, QuestionKind, RunEvent, RunFinish, RunId, RunRecord, RunRef, RunScope,
+    RunStartWrite, RunStatus, StartOutcome, StepWrite, Store, StoredMessage, StoredRunRequest,
     ThreadInput, ThreadMoment, ToolCallId, WireOutcome,
 };
 use stonetread_store::MemoryStore;
@@ -64,7 +64,7 @@ impl Running {
     }
 }
 
-/// Which store a test runs on (brief section 3: [M] on `MemoryStore`, [Y] also on MySQL).
+/// Which store a test runs on.
 #[derive(Debug, Clone, Copy)]
 pub enum Backend {
     Memory,
@@ -109,6 +109,7 @@ macro_rules! on_both_stores {
                 }
 
                 #[tokio::test]
+                #[cfg_attr(not(stonetread_test_mysql), ignore = "requires STONETREAD_TEST_MYSQL_URL")]
                 async fn mysql() {
                     if super::support::mysql_runs().await {
                         super::$name(super::support::Backend::Mysql).await;
@@ -120,14 +121,14 @@ macro_rules! on_both_stores {
 }
 
 /// Writes a thread's log through the store's own write methods, with this crate's `Translator`
-/// as the plans, the way the engine does (brief 3.1; phase 3 2.11).
+/// as the plans, the way the engine does.
 #[derive(Clone)]
 pub struct Log {
     pub store: Arc<dyn Store>,
     /// A second handle on the same store, as a second process has: a clone of the
     /// `MemoryStore`, or a second pool on the MySQL database.
     pub second: Arc<dyn Store>,
-    pub thread: ThreadId,
+    pub thread: ExecutionScope,
     pub clock: ClockOffset,
     translator: Translator,
     /// The MySQL database, dropped with the last clone.
@@ -147,7 +148,7 @@ impl Log {
         Self {
             store: Arc::new(memory.clone()),
             second: Arc::new(memory),
-            thread: ThreadId::from(THREAD),
+            thread: ExecutionScope::from(THREAD),
             clock,
             translator: Translator::new(),
             database: None,
@@ -163,7 +164,7 @@ impl Log {
         Some(Self {
             store: Arc::new(database.store()),
             second: Arc::new(second),
-            thread: ThreadId::from(THREAD),
+            thread: ExecutionScope::from(THREAD),
             clock,
             translator: Translator::new(),
             database: Some(Arc::new(database)),
@@ -171,9 +172,9 @@ impl Log {
     }
 
     /// Another thread of the same store.
-    pub fn thread(&self, thread_id: &str) -> Self {
+    pub fn thread(&self, scope: &str) -> Self {
         Self {
-            thread: ThreadId::from(thread_id),
+            thread: ExecutionScope::from(scope),
             ..self.clone()
         }
     }
@@ -198,7 +199,7 @@ impl Log {
     }
 
     pub async fn person_message(&self, mut message: Message, by: &str) -> StoredMessage {
-        // The engine signs a person's message with who sent it (phase 3 2.4).
+        // The engine signs a person's message with who sent it.
         if message.author.is_none() {
             message.author = Some(Author::new(by));
         }
@@ -227,7 +228,7 @@ impl Log {
 
     /// Anything `receive` stores, as one `record_input`.
     pub async fn input(&self, mut input: ThreadInput) -> stonetread_core::InputOutcome {
-        input.thread_id = self.thread.clone();
+        input.scope = self.thread.clone();
         input.closed = ClosedQuestions::Skip;
         let plan = self.news();
         self.store.record_input(input, &plan).await.unwrap()
@@ -290,7 +291,7 @@ impl Log {
             message.map_or_default(|(id, text)| vec![Message::user(text).id(id).author(&by)]);
         let plan = self.news();
         let request = NewRun {
-            thread_id: self.thread.clone(),
+            scope: self.thread.clone(),
             run_id: RunId::from(run_id),
             run_id_given: true,
             agent: agent.into(),
@@ -307,7 +308,7 @@ impl Log {
         let author = Author::new(agent).name(display_name(agent));
         let run = RunRef::new(self.thread.clone(), RunId::from(run_id));
         let scope = RunScope {
-            thread_id: &run.thread_id,
+            scope: &run.scope,
             run_id: &run.run_id,
             author: &author,
         };
@@ -337,7 +338,7 @@ impl Log {
 
     pub fn drafts(&self, run: &Running, events: &[RunEvent]) -> Vec<EventDraft> {
         let scope = RunScope {
-            thread_id: &run.run.thread_id,
+            scope: &run.run.scope,
             run_id: &run.run.run_id,
             author: &run.author,
         };
@@ -504,8 +505,8 @@ impl Log {
         run.fence = run.fence.next();
     }
 
-    /// The finish (`finish_run`), its terminal event from the plan as the engine makes it
-    /// (phase 3 2.11): the open interrupts when there are any, else the outcome.
+    /// Finishes the run with the same terminal event as the engine. The event carries open
+    /// interrupts if any remain, or the run outcome otherwise.
     pub async fn finish(
         &self,
         run: Running,
@@ -524,14 +525,14 @@ impl Log {
         more: impl FnOnce(RunFinish) -> RunFinish,
     ) -> Vec<EventDraft> {
         let translator = self.translator;
-        let thread = run.run.thread_id.clone();
+        let thread = run.run.scope.clone();
         let run_id = run.run.run_id.clone();
         let author = run.author.clone();
         let written = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&written);
         let plan = move |moment: &ThreadMoment| {
             let scope = RunScope {
-                thread_id: &thread,
+                scope: &thread,
                 run_id: &run_id,
                 author: &author,
             };
@@ -624,7 +625,7 @@ pub fn display_name(agent: &str) -> String {
     }
 }
 
-/// A blocking approval of a call (what a gate's approval stores, phase 4).
+/// A blocking approval of a call (what a gate's approval stores).
 pub fn approval(call: &str, tool: &str) -> NewQuestion {
     NewQuestion {
         question_id: QuestionId::from(call),
@@ -797,7 +798,7 @@ pub fn check(history: &[ag_ui::Message], events: &[ag_ui::Event], open_ok: bool)
     }
 }
 
-/// What a screen holds after these events (brief 3.1 `client(..)`): the library's client
+/// What a screen holds after these events: the library's client
 /// `Applier`, seeded with `before`, adding `CUSTOM stonetread.message` as the web's agent class
 /// does (output.md "웹이 할 일" 7).
 pub fn client(before: &[ag_ui::Message], events: &[ag_ui::Event]) -> ag_ui::client::Applier {
@@ -841,10 +842,10 @@ fn apply(
     Ok(applier)
 }
 
-/// Brief 3.1 `export(..)`: with `STONETREAD_EXPORT_STREAMS` naming a directory, a stream that a
+/// With `STONETREAD_EXPORT_STREAMS` naming a directory, a stream that a
 /// test of group A, B or F (or rv20 to rv39, the closings among them) gives to `client(..)` is
 /// written there as a case of
-/// `conformance/agui-client/rust-replay.mjs`: the messages the screen held before, the events,
+/// `tests/js/rust-replay.mjs`: the messages the screen held before, the events,
 /// and what the Rust client held after them (the messages' digest, the state, and the
 /// interrupts of the stream's last `RUN_FINISHED`, which the TypeScript client keeps).
 fn export(before: &[ag_ui::Message], events: &[ag_ui::Event], held: &ag_ui::client::Applier) {
@@ -932,18 +933,6 @@ pub fn digest(messages: &[ag_ui::Message]) -> BTreeMap<String, String> {
 /// The JSON of an event.
 pub fn json(event: &ag_ui::Event) -> Value {
     serde_json::to_value(event).unwrap()
-}
-
-/// Polls `cond` every 5 ms until it holds, 5 s at most.
-pub async fn wait_until(mut cond: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !cond() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the condition did not hold within 5 s"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 }
 
 // ---- capturing tracing events ----

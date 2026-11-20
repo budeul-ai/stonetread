@@ -1,11 +1,4 @@
-"""examples/tools.md: the Python blocks and the page's claims.
-
-Lines 81-125 and 327-331 are `app/tools.py`. Lines 177-181, 224-242 and 300-305 are fragments
-that use names the page assumes (`runtime`, `thread`, `ask`, `me`); each is the body of a helper
-below, unchanged. Lines 177-181 answer a retry question, which only a killed process leaves: that
-scenario moves the clock and kills a runtime, so it stays Rust only and the helper is type-checked,
-not run (brief 5.4).
-"""
+"""Server tools, conditional approvals, grants, and answers to user questions."""
 
 from __future__ import annotations
 
@@ -40,17 +33,14 @@ from support.wait import wait_idle, wait_until
 
 
 async def tools_block_2(runtime: Runtime, thread: str) -> None:
-    # ---- examples/tools.md block 2 (lines 202-206) ----
     snapshot = await runtime.snapshot(thread)
     for q in snapshot["pendingQuestions"]:  # Rust의 GET /threads/{id}와 같은 camelCase JSON의 dict
         if q["kind"] == "retry":
             # 은행을 보고 이미 나갔으면 다시 보내지 않는다.
             await runtime.answer(thread, [Answer.reject(q["id"], reason="이미 보냈다")], by="user:1")
-    # ---- end of examples/tools.md block 2 ----
 
 
 async def tools_block_3(runtime: Runtime, thread: str) -> None:
-    # ---- examples/tools.md block 3 (lines 249-267) ----
     run = await runtime.run(
         thread,
         "assistant",
@@ -70,18 +60,15 @@ async def tools_block_3(runtime: Runtime, thread: str) -> None:
     # 3. 그 run이 승인된 도구를 먼저 실행하고 답을 마저 쓴다.
     result = await resumed.wait()
     print(result.text)                             # "팀에 메일을 보냈습니다."
-    # ---- end of examples/tools.md block 3 ----
 
 
 async def tools_block_4(runtime: Runtime, thread: str, ask: PendingQuestion, me: Author) -> None:
-    # ---- examples/tools.md block 4 (lines 325-330) ----
     from stonetread.tools import ask_user
 
     agent = Agent("assistant", model="qwen3.7-plus", tools=[ask_user()])   # ask_user(wait=True)로 고정한다
 
     # 답할 때. 돌아오는 handle은 답을 읽을 run의 것이다.
     await runtime.answer(thread, [Answer.reply(ask.id, {"choice": "화요일"})], by=me)
-    # ---- end of examples/tools.md block 4 ----
 
 
 @dataclass

@@ -1,4 +1,4 @@
-//! Group G (brief 3.8): the tailer and the production check, on logs written by hand. (g4 runs
+//! Group G: the tailer and the production check, on logs written by hand. (g4 runs
 //! two pods on MySQL: part 2.)
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
@@ -77,7 +77,12 @@ async fn g2_running_threads_every_cycle_others_every_idle_poll() {
     let count = |thread: &str| {
         asked
             .iter()
-            .filter(|ids| ids.iter().any(|id| id == thread))
+            .filter(|ids| {
+                ids.iter().any(|id| {
+                    id.conversation_id()
+                        .is_some_and(|named| named.as_str() == thread)
+                })
+            })
             .count()
     };
     assert_eq!(count("t-running"), 21, "every cycle");
@@ -275,7 +280,7 @@ async fn g7_a_subscriber_whose_next_event_was_pruned_ends(backend: Backend) {
 
 #[tokio::test]
 async fn g8_latency_on_one_pod_is_within_three_flush_intervals() {
-    // The one wall-clock test (brief section 3): output.md promises two write cycles on one pod;
+    // The one wall-clock test: output.md promises two write cycles on one pod;
     // it allows three, so a loaded machine does not fail it.
     let log = Log::new();
     let flush = Duration::from_millis(50);
@@ -340,7 +345,35 @@ async fn g9_a_store_read_failure_is_retried_then_reported() {
     assert!(subscription.next().await.is_none());
 }
 
-async fn g10_an_event_that_does_not_decode_is_skipped(backend: Backend) {
+#[tokio::test(start_paused = true)]
+async fn tail_read_failure_waits_even_when_another_write_wakes_the_thread() {
+    let log = Log::new();
+    let mut run = log.start("run", "assistant").await;
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let (tailer, subs) = manual(&store, Duration::from_millis(50));
+    let _subscription = subs
+        .subscribe(&log.thread, Subscribe::join())
+        .await
+        .unwrap();
+    log.emit(&mut run, &text("m1", &["arrived"])).await;
+    probe.reset();
+    probe.fail_events(1);
+    tailer.tick().await;
+    assert_eq!(tailer.read_retries(), 1);
+    for _ in 0..3 {
+        tailer.wake(&log.thread);
+        tailer.tick().await;
+    }
+    assert_eq!(probe.calls("events"), 1);
+    tokio::time::advance(Duration::from_millis(51)).await;
+    tailer.tick().await;
+    assert_eq!(probe.calls("events"), 2);
+    assert_eq!(tailer.read_retries(), 1);
+    tailer.close().await;
+}
+
+async fn g10_an_undecodable_event_leaves_the_last_delivered_cursor_intact(backend: Backend) {
     let log = backend.log().await;
     let mut run = log.start("r1", "assistant").await;
     let n = log.head().await;
@@ -358,11 +391,17 @@ async fn g10_an_event_that_does_not_decode_is_skipped(backend: Backend) {
         .subscribe(&log.thread, Subscribe::after(n))
         .await
         .unwrap();
-    let frames = until(&mut subscription, log.head().await).await;
-    // The catch-up reopens r1 at n; then the stored events.
-    let stored: Vec<_> = frames.iter().filter(|frame| frame.seq > Some(n)).collect();
-    assert_eq!(stored[0].seq, Some(n + 2), "event n + 1 does not decode");
-    assert_eq!(stored[0].event.event_type().as_str(), "TEXT_MESSAGE_START");
+    loop {
+        match subscription.next().await.unwrap() {
+            Ok(frame) => assert!(frame.seq.is_none_or(|seq| seq <= n)),
+            Err(error) => {
+                assert_eq!(error.code(), ErrorCode::StoreFailed);
+                assert!(error.message().contains(&format!("last safe cursor {n}")));
+                break;
+            }
+        }
+    }
+    assert!(subscription.next().await.is_none());
 }
 
 async fn g11_a_stored_event_goes_out_as_its_stored_text(backend: Backend) {
@@ -464,7 +503,7 @@ async fn g13_watch_yields_each_thread_that_moved(backend: Backend) {
     assert_eq!(
         update,
         ThreadUpdated {
-            thread_id: log.thread.clone(),
+            thread_id: log.thread.conversation_id().unwrap().clone(),
             last_event_seq: log.head().await,
             deleted: false,
         }
@@ -472,7 +511,7 @@ async fn g13_watch_yields_each_thread_that_moved(backend: Backend) {
     let nothing = tokio::time::timeout(Duration::from_millis(100), watch.next()).await;
     assert!(nothing.is_err(), "t-2 did not move");
     subscriptions.close();
-    // Once, then the end (brief 2.7).
+    // Once, then the end.
     let error = watch.next().await.unwrap().unwrap_err();
     assert_eq!(error.code(), stonetread_core::ErrorCode::ShutDown);
     assert!(watch.next().await.is_none());
@@ -654,7 +693,7 @@ async fn g15_a_dropped_pending_watch_next_loses_and_repeats_no_update() {
             }
             if let Some(finals) = &finals {
                 let reached = threads.iter().zip(finals).all(|(thread, last)| {
-                    seen.get(thread.thread.as_str())
+                    seen.get(thread.thread.conversation_id().unwrap().as_str())
                         .and_then(|seqs| seqs.last())
                         == Some(last)
                 });
@@ -738,7 +777,7 @@ on_both_stores!(
     g5_every_write_that_appends_events_wakes_the_tailer,
     g6_a_subscriber_behind_the_recent_events_reads_the_store,
     g7_a_subscriber_whose_next_event_was_pruned_ends,
-    g10_an_event_that_does_not_decode_is_skipped,
+    g10_an_undecodable_event_leaves_the_last_delivered_cursor_intact,
     g11_a_stored_event_goes_out_as_its_stored_text,
     g12_a_check_failure_is_reported_and_the_event_still_sent,
     g13_watch_yields_each_thread_that_moved,

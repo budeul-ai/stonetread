@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use stonetread_core::{
     Answer, Fenced, GrantQuery, NewGrant, NotStartable, QuestionStatus, Remember, RequestOutcome,
-    RunFinish, RunStatus, StartOutcome, ToolCallStarted, ToolCallStatus,
+    RunFinish, RunStatus, StartOutcome, ThreadId, ToolCallStarted, ToolCallStatus,
 };
 
 use super::Harness;
@@ -134,7 +134,7 @@ pub async fn a2_of_two_answers_one_is_taken_and_the_call_starts_once(h: &Harness
         let (x, y) = (x.unwrap(), y.unwrap());
         assert_eq!(x.answered.len() + y.answered.len(), 1, "round {round}");
         assert_eq!(x.skipped.len() + y.skipped.len(), 1, "round {round}");
-        let query = GrantQuery::new().thread(&thread(&id));
+        let query = GrantQuery::new().thread(&ThreadId::from(&id));
         assert_eq!(
             h.store.grants(&query).await.unwrap().len(),
             1,
@@ -167,7 +167,7 @@ pub async fn g3_two_grants_of_the_same_five_things_make_one_live_row(h: &Harness
         let grant = |by: &str| {
             NewGrant::new(AGENT, format!("mail.send.{round}"))
                 .requested_by(KIM)
-                .thread(&thread("t-1"))
+                .thread(&ThreadId::from("t-1"))
                 .granted_by(by)
         };
         let (x, y) = tokio::join!(

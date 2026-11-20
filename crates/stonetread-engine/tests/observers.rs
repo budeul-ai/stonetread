@@ -1,7 +1,6 @@
 //! Group 4.10: observers (storage.md "observer"; runtime.md "끝난 run 알리기").
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -12,13 +11,13 @@ mod support;
 
 use std::time::Duration;
 
-use stonetread_core::{Outcome, RunFinish, RunStatus, RunTotals, ThreadId, Usage};
+use stonetread_core::{ExecutionScope, Outcome, RunFinish, RunStatus, RunTotals, Usage};
 use stonetread_engine::RunHandle;
 use support::*;
 
 const PAST_THE_HOLD: Duration = Duration::from_secs(31);
 
-async fn finished(h: &Harness, pod: usize, t: &ThreadId, agent: &str) -> RunHandle {
+async fn finished(h: &Harness, pod: usize, t: &ExecutionScope, agent: &str) -> RunHandle {
     let handle = h.pods[pod].engine.run(ask(t, agent)).await.unwrap();
     h.wait_status(&handle.run_ref(), RunStatus::Succeeded).await;
     handle
@@ -114,7 +113,7 @@ async fn a_failing_observer_is_tried_again_later() {
     assert_eq!(h.base.undelivered_observers().await.unwrap(), 0);
 }
 
-/// Dogfooding D8 (7A.99): an observer that always fails is tried again after 1, 2, 4, .. s, at
+/// An observer that always fails is tried again after 1, 2, 4,.. s, at
 /// most 300 s apart, until its run finished more than `observer_retry_for` ago; then it is given
 /// up, with one ERROR line naming the observer, the run, the attempts and the last error.
 #[tokio::test]
@@ -279,7 +278,7 @@ async fn a_finished_run_carries_what_an_observer_needs() {
     h.a().engine.observers_delivered().await.unwrap();
     let told = &h.observer.calls()[0];
     let record = h.run(&r.run_ref()).await;
-    assert_eq!((&told.run_id, &told.thread_id), (&r.run_id, &t));
+    assert_eq!((&told.run_id, &told.scope), (&r.run_id, &t));
     assert_eq!(told.agent, "a");
     assert_eq!(told.requested_by, Some(person("1")));
     assert_eq!(told.outcome, Outcome::Succeeded);
@@ -307,6 +306,37 @@ async fn an_engine_without_that_observer_leaves_its_row() {
     h.b().tick_sweep().await;
     assert_eq!(h.b().store.count("claim_observer"), 0);
     assert_eq!(h.base.due_observers(10).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_unregistered_observers_do_not_starve_a_registered_retry() {
+    let h = Setup::new(2)
+        .observer_on("retired", vec![0])
+        .observer_on("feed", vec![1])
+        .memory()
+        .await;
+    // Fill the oldest page of due rows with an observer B cannot deliver.
+    h.observer.fail_next(51);
+    for n in 0..50 {
+        finished(&h, 0, &thread(&format!("old-{n}")), "a").await;
+    }
+    wait_until("all old failures", || async {
+        h.a().store.count("observer_failed") == 50
+    })
+    .await;
+    h.advance(PAST_THE_HOLD);
+    finished(&h, 1, &thread("new"), "a").await;
+    wait_until("the registered failure", || async {
+        h.b().store.count("observer_failed") == 1
+    })
+    .await;
+    h.advance(PAST_THE_HOLD);
+    h.b()
+        .sweep_until("the retry of feed", || async {
+            h.b().store.count("observer_delivered") == 1
+        })
+        .await;
+    assert_eq!(h.base.undelivered_observers().await.unwrap(), 50);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -340,4 +370,25 @@ async fn an_observer_that_panics_is_a_failed_try() {
     h.advance(Duration::from_secs(1));
     sweeps_until(&h, "the second try", 2).await;
     assert_eq!(h.base.undelivered_observers().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_explicitly_retired_observer_no_longer_holds_a_thread_open() {
+    let h = Setup::new(2)
+        .observer_on("old-feed", vec![0])
+        .engine_settings(1, |settings| {
+            settings.retired_observers.push("old-feed".into());
+        })
+        .memory()
+        .await;
+    let t = thread("t");
+    let held = h.observer.hold_next();
+    finished(&h, 0, &t, "a").await;
+    held.entered().await;
+    h.a().kill();
+    assert!(h.base.thread_activity(&t).await.unwrap().observers_untried);
+    h.advance(PAST_THE_HOLD);
+    h.b().tick_sweep().await;
+    assert_eq!(h.base.undelivered_observers().await.unwrap(), 0);
+    assert!(!h.base.thread_activity(&t).await.unwrap().observers_untried);
 }

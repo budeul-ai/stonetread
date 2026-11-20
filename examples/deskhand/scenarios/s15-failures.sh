@@ -19,7 +19,7 @@ t0=$(now)
 cli send "$T" gina "hello" >/dev/null
 echo "the response stream ended $(python3 -c "print(round($(now)-$t0,1))")s after the request"
 sleep 3
-sql "SELECT o.observer, o.attempt, IFNULL(o.abandoned_at,'-'), LEFT(o.last_error,90) FROM st_observer_outbox o JOIN st_runs r ON o.run_id=r.id JOIN st_threads t ON r.thread_id=t.id WHERE t.thread_key='$T'"
+sql "SELECT o.observer, o.attempt, IFNULL(o.abandoned_at,'-'), LEFT(o.last_error,90) FROM st_observer_outbox o JOIN st_runs r ON o.run_id=r.id JOIN st_threads t ON r.scope_id=t.id WHERE t.thread_key='$T'"
 echo "oldest audit rows of earlier runs:"; sql "SELECT observer, attempt, IFNULL(abandoned_at,'-'), next_attempt_at FROM st_observer_outbox WHERE observer='audit' ORDER BY attempt DESC LIMIT 3"
 
 say "b. a tool panics"

@@ -10,7 +10,7 @@
 //!
 //! async fn harness() -> Option<contract::Harness> { .. }
 //!
-//! contract_tests!(crate::harness);
+//! contract_tests!(crate::harness, any());
 //! ```
 //!
 //! The constructor is async and makes a fresh, empty store for each test: for a database, one
@@ -34,6 +34,7 @@ pub mod ownership;
 pub mod reads;
 pub mod requests;
 pub mod run_writes;
+pub mod standalone;
 pub mod stop;
 pub mod time_and_keys;
 
@@ -49,8 +50,7 @@ pub struct Harness {
     pub store: Arc<dyn Store>,
     /// The offset every handle of this harness adds to its clock.
     pub clock: ClockOffset,
-    /// A second handle on the same database: another process (brief 3.3, "A second
-    /// process"), sharing `clock`.
+    /// A second handle on the same database: another process, sharing `clock`.
     pub second: Arc<dyn Store>,
     /// Kept until the harness is dropped, after the stores: a store's cleanup (a MySQL test
     /// drops its database), which runs even when the test fails. Held only for its `Drop`.
@@ -88,8 +88,8 @@ impl Harness {
 /// constructor makes. The constructor is a path from the crate root, such as
 /// `crate::harness`, to an `async fn() -> Option<Harness>`.
 macro_rules! contract_tests {
-    ($harness:path) => {
-        contract_tests! { @expand $harness;
+    ($harness:path, $skip:meta) => {
+        contract_tests! { @expand $harness, $skip;
             time_and_keys: [
                 t1_now_is_utc,
                 t1_every_time_written_is_the_stores_clock,
@@ -109,6 +109,8 @@ macro_rules! contract_tests {
                 k5_a_deleted_thread_refuses_requests_and_input,
             ],
             requests: [
+                atomic_response_reservation,
+                atomic_mixed_response_rolls_back_approval,
                 r1_a_request_stores_its_messages_and_a_queued_run,
                 r2_asking_again_with_an_existing_run_id_returns_that_run_and_stores_nothing,
                 r3_a_second_request_of_the_same_agent_and_requester_is_absorbed,
@@ -126,7 +128,19 @@ macro_rules! contract_tests {
                 r6_the_plan_is_not_called_when_nothing_visible_was_stored,
                 r6_news_goes_inside_the_run_in_progress_and_wraps_otherwise,
                 r3_a_run_never_waits_for_itself,
+                absorbed_dependency_must_leave_the_queue_acyclic,
+                tracked_question_message_retries_preserve_the_original_answer,
                 r5_starts_after_a_merged_run_waits_for_the_run_it_merged_into,
+            ],
+            standalone: [
+                standalone_runs_have_private_input_and_independent_leases,
+                standalone_admission_replays_or_rejects_the_original_immutable_input,
+                standalone_takeover_reuses_the_fenced_journal_and_hides_conversation_summaries,
+                standalone_input_and_cancel_cannot_create_a_scope,
+                a_remembered_standalone_approval_stays_in_its_execution_scope,
+                standalone_retention_respects_the_cutoff_and_reserves_the_root,
+                two_standalone_admissions_with_the_same_id_store_input_once,
+                concurrent_conflicting_standalone_admissions_keep_only_the_winner,
             ],
             ownership: [
                 o1_start_run_makes_the_run_running_with_its_lease_and_run_started,
@@ -238,6 +252,7 @@ macro_rules! contract_tests {
                 f5_a_new_interrupt_stops_the_client_tool_clock,
                 s1_tool_calls_without_their_assistant_message_are_invalid,
                 s1_tool_calls_on_an_assistant_message_already_stored_are_invalid,
+                public_message_ids_keep_their_source_and_run,
                 s2_an_unknown_call_fails_the_whole_start,
                 q1_a_posted_question_never_blocks,
                 f1_a_finish_must_end_the_run,
@@ -267,6 +282,7 @@ macro_rules! contract_tests {
                 a6_a_result_for_an_unknown_call_is_refused,
                 a7_a_message_naming_a_posted_question_answers_it,
                 a7_a_message_naming_another_question_is_ordinary,
+                a2_explicit_card_replies_check_pending_inside_the_write,
                 a8_an_answer_to_a_question_that_did_not_wait_is_invalid,
                 a9_answering_the_last_interrupt_starts_the_client_tool_clock,
                 a10_the_plan_is_called_once_with_everything_the_call_did,
@@ -320,6 +336,7 @@ macro_rules! contract_tests {
                 x1_a_cancel_cancels_the_call_of_each_question_it_closes,
             ],
             grants: [
+                history_retention_preserves_live_grants_and_observer_cost_history,
                 g1_a_grant_matches_its_agent_key_account_requester_and_thread,
                 g1_the_account_is_compared_byte_for_byte,
                 g1_a_run_nobody_asked_for_matches_only_a_grant_for_anyone,
@@ -390,6 +407,7 @@ macro_rules! contract_tests {
             ],
             limits: [
                 limits_json_nested_deeper_than_a_hundred_is_refused,
+                metadata_depth_includes_the_final_message_wrapper,
                 limits_ids_out_of_the_rule_are_invalid_ids,
                 limits_names_beyond_their_column_are_refused,
                 limits_a_duration_beyond_a_thousand_years_is_refused,
@@ -416,12 +434,13 @@ macro_rules! contract_tests {
             ],
         }
     };
-    (@expand $harness:path; $( $module:ident: [ $( $test:ident ),* $(,)? ], )*;
+    (@expand $harness:path, $skip:meta; $( $module:ident: [ $( $test:ident ),* $(,)? ], )*;
         concurrent: [ $( $race:ident ),* $(,)? ], ) => {
         $(
             mod $module {
                 $(
                     #[tokio::test]
+                    #[cfg_attr($skip, ignore = "requires STONETREAD_TEST_MYSQL_URL")]
                     async fn $test() {
                         let Some(harness) = $harness().await else {
                             return;
@@ -435,6 +454,7 @@ macro_rules! contract_tests {
         mod concurrent {
             $(
                 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+                #[cfg_attr($skip, ignore = "requires STONETREAD_TEST_MYSQL_URL")]
                 async fn $race() {
                     let Some(harness) = $harness().await else {
                         return;

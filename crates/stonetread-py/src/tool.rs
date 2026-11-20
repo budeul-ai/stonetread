@@ -1,5 +1,4 @@
-//! Tools (phase 9 brief 3.5): `Tool` (`Tool.function`, `call`), `ask_user`, `ToolContext`,
-//! `ToolEvent` and `Gate`.
+//! Native Python tool definitions, execution contexts, output events, and gates.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -10,7 +9,9 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyString, PyTuple};
 use serde_json::Value;
 use stonetread::tools::ask_user;
-use stonetread::{Gate, IntoTool, Question, Tool, ToolContext, ToolError, ToolEvent, ToolResult};
+use stonetread::{
+    GateDecision, IntoTool, Question, Tool, ToolContext, ToolError, ToolEvent, ToolResult,
+};
 
 use crate::bridge::{self, CALLER_LOOP, HomeLoop, Hook, type_name};
 use crate::convert::{self, Record};
@@ -20,7 +21,7 @@ static LOG_FAILURE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static LOG_WRONG: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 /// Logs an exception a hook raised outside `_invoke.invoke` (the synchronous gates), as
-/// `invoke` logs the others (brief 2.12).
+/// `invoke` logs the others.
 pub(crate) fn log_failure(py: Python<'_>, hook: &Py<PyAny>, error: &PyErr) {
     if let Ok(log) = LOG_FAILURE.import(py, "stonetread._invoke", "log_failure") {
         let _ = log.call1((hook.bind(py), error.value(py)));
@@ -34,22 +35,24 @@ pub(crate) fn log_wrong_result(py: Python<'_>, hook: &Py<PyAny>, message: &str) 
     }
 }
 
-// ---- Gate ----
+// ---- GateDecision ----
 
-/// What a gate decides about one tool call: `Gate.open()`, `Gate.approval(..)`,
-/// `Gate.input(..)` or `Gate.deny(..)`.
-#[pyclass(frozen, module = "stonetread", name = "Gate", eq)]
+/// What a gate decides about one tool call: `GateDecision.open()`, `GateDecision.approval(..)`,
+/// `GateDecision.input(..)` or `GateDecision.deny(..)`.
+#[pyclass(frozen, module = "stonetread", name = "GateDecision", eq)]
 #[derive(PartialEq)]
-pub(crate) struct PyGate {
-    pub(crate) value: Gate,
+pub(crate) struct PyGateDecision {
+    pub(crate) value: GateDecision,
 }
 
 #[pymethods]
-impl PyGate {
+impl PyGateDecision {
     /// The call runs.
     #[staticmethod]
     fn open() -> Self {
-        Self { value: Gate::Open }
+        Self {
+            value: GateDecision::Open,
+        }
     }
 
     /// A person approves first. `remember` offers to remember the approval under that key;
@@ -58,13 +61,13 @@ impl PyGate {
     #[staticmethod]
     #[pyo3(signature = (message, *, remember=None, any_requester=false, remember_expires_in=None, expires_in=None))]
     fn approval(
-        message: String,
+        #[pyo3(from_py_with = convert::text_arg)] message: String,
         remember: Option<String>,
         any_requester: bool,
         remember_expires_in: Option<&Bound<'_, PyAny>>,
         expires_in: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let mut value = Gate::approval(message);
+        let mut value = GateDecision::approval(message);
         if let Some(key) = remember {
             value = value.remember(key);
         }
@@ -85,11 +88,11 @@ impl PyGate {
     #[staticmethod]
     #[pyo3(signature = (message, schema, *, expires_in=None))]
     fn input(
-        message: String,
+        #[pyo3(from_py_with = convert::text_arg)] message: String,
         schema: &Bound<'_, PyAny>,
         expires_in: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let mut value = Gate::input(message, convert::to_json(schema, "schema")?);
+        let mut value = GateDecision::input(message, convert::to_json(schema, "schema")?);
         if let Some(d) = convert::opt_duration(expires_in, "expires_in")? {
             value = value.expires_in(d);
         }
@@ -98,9 +101,9 @@ impl PyGate {
 
     /// The call is refused without asking; the model reads the reason.
     #[staticmethod]
-    fn deny(reason: String) -> Self {
+    fn deny(#[pyo3(from_py_with = convert::text_arg)] reason: String) -> Self {
         Self {
-            value: Gate::deny(reason),
+            value: GateDecision::deny(reason),
         }
     }
 
@@ -108,10 +111,10 @@ impl PyGate {
     #[getter]
     fn kind(&self) -> &'static str {
         match &self.value {
-            Gate::Open => "open",
-            Gate::Approval(_) => "approval",
-            Gate::Input(_) => "input",
-            Gate::Deny(_) => "deny",
+            GateDecision::Open => "open",
+            GateDecision::Approval(_) => "approval",
+            GateDecision::Input(_) => "input",
+            GateDecision::Deny(_) => "deny",
         }
     }
 
@@ -119,43 +122,43 @@ impl PyGate {
     #[getter]
     fn message(&self) -> Option<&str> {
         match &self.value {
-            Gate::Open => None,
-            Gate::Approval(ask) | Gate::Input(ask) => Some(&ask.message),
-            Gate::Deny(reason) => Some(reason),
+            GateDecision::Open => None,
+            GateDecision::Approval(ask) | GateDecision::Input(ask) => Some(&ask.message),
+            GateDecision::Deny(reason) => Some(reason),
         }
     }
 
     fn __repr__(&self) -> String {
         match &self.value {
-            Gate::Open => "Gate.open()".to_owned(),
-            Gate::Approval(ask) => {
-                let mut text = format!("Gate.approval({:?}", ask.message);
+            GateDecision::Open => "GateDecision.open()".to_owned(),
+            GateDecision::Approval(ask) => {
+                let mut text = format!("GateDecision.approval({:?}", ask.message);
                 if let Some(offer) = ask.offer() {
                     let _ = write!(text, ", remember={:?}", offer.key);
                 }
                 text.push(')');
                 text
             }
-            Gate::Input(ask) => format!("Gate.input({:?}, ..)", ask.message),
-            Gate::Deny(reason) => format!("Gate.deny({reason:?})"),
+            GateDecision::Input(ask) => format!("GateDecision.input({:?}, ..)", ask.message),
+            GateDecision::Deny(reason) => format!("GateDecision.deny({reason:?})"),
         }
     }
 }
 
-/// What a synchronous gate returned, as core's `Gate`: anything else refuses the call with the
-/// engine's sentence, and is logged (brief 2.7).
-fn gate_from(py: Python<'_>, hook: &Py<PyAny>, result: PyResult<Bound<'_, PyAny>>) -> Gate {
-    let denied = || Gate::deny(stonetread::sentences::PERMISSION_NOT_CHECKED);
+/// What a synchronous gate returned, as core's `GateDecision`: anything else refuses the call with the
+/// engine's sentence, and is logged.
+fn gate_from(py: Python<'_>, hook: &Py<PyAny>, result: PyResult<Bound<'_, PyAny>>) -> GateDecision {
+    let denied = || GateDecision::deny(stonetread::sentences::PERMISSION_NOT_CHECKED);
     match result {
         Ok(value) => {
-            if let Ok(gate) = value.cast::<PyGate>() {
+            if let Ok(gate) = value.cast::<PyGateDecision>() {
                 return gate.get().value.clone();
             }
             let awaitable = value.hasattr("__await__").unwrap_or(false);
             let message = if awaitable {
                 "a tool's gate is a plain def: it returned an awaitable".to_owned()
             } else {
-                format!("a gate returns a Gate, not {}", type_name(&value))
+                format!("a gate returns a GateDecision, not {}", type_name(&value))
             };
             log_wrong_result(py, hook, &message);
             denied()
@@ -167,11 +170,11 @@ fn gate_from(py: Python<'_>, hook: &Py<PyAny>, result: PyResult<Bound<'_, PyAny>
     }
 }
 
-/// Refuses a coroutine function where a synchronous gate goes (brief 2.5).
+/// Refuses a coroutine function where a synchronous gate goes.
 pub(crate) fn sync_gate(gate: &Bound<'_, PyAny>, what: &str) -> PyResult<Py<PyAny>> {
     if !gate.is_callable() {
         return Err(PyTypeError::new_err(format!(
-            "{what} is a function (args, ctx) -> Gate, not {}",
+            "{what} is a function (args, ctx) -> GateDecision, not {}",
             type_name(gate)
         )));
     }
@@ -186,7 +189,7 @@ pub(crate) fn sync_gate(gate: &Bound<'_, PyAny>, what: &str) -> PyResult<Py<PyAn
 /// The adapter for a tool's synchronous gate: called at once on the calling thread.
 fn tool_gate(
     gate: Arc<Py<PyAny>>,
-) -> impl Fn(&Value, &ToolContext) -> Gate + Send + Sync + 'static {
+) -> impl Fn(&Value, &ToolContext) -> GateDecision + Send + Sync + 'static {
     move |arguments, cx| {
         let cx = cx.clone();
         bridge::call_python_now(
@@ -203,14 +206,14 @@ fn tool_gate(
 }
 
 /// The gate of a call made while the program exits: denied, the gate is not called.
-fn exiting() -> Gate {
-    Gate::deny(stonetread::sentences::PERMISSION_NOT_CHECKED)
+fn exiting() -> GateDecision {
+    GateDecision::deny(stonetread::sentences::PERMISSION_NOT_CHECKED)
 }
 
 /// The adapter for a toolset's synchronous gate (`McpToolset`, `ScriptedToolset`).
 pub(crate) fn toolset_gate(
     gate: Arc<Py<PyAny>>,
-) -> impl Fn(&stonetread::ToolsetTool, &ToolContext) -> Gate + Send + Sync + 'static {
+) -> impl Fn(&stonetread::ToolsetTool, &ToolContext) -> GateDecision + Send + Sync + 'static {
     move |tool, cx| {
         let cx = cx.clone();
         bridge::call_python_now(
@@ -330,10 +333,30 @@ fn require_loop(py: Python<'_>, method: &str) -> PyResult<()> {
 
 #[pymethods]
 impl PyToolContext {
-    /// The thread.
+    /// Hold the decorator's bound kwargs for this exact authorization and execution.
+    #[pyo3(name = "_prepare_arguments")]
+    fn prepare_arguments(&self, kwargs: Py<PyAny>, fingerprint: String) -> PyResult<()> {
+        if self.cx.preparation().set(kwargs, fingerprint) {
+            Ok(())
+        } else {
+            Err(PyRuntimeError::new_err(
+                "the call already has prepared arguments",
+            ))
+        }
+    }
+
+    #[pyo3(name = "_prepared_arguments")]
+    fn prepared_arguments(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.cx
+            .preparation()
+            .get::<Py<PyAny>>()
+            .map(|kwargs| kwargs.clone_ref(py))
+    }
+
+    /// The conversation id, or None for an independent run.
     #[getter]
-    fn thread_id(&self) -> &str {
-        self.cx.thread_id().as_str()
+    fn thread_id(&self) -> Option<&str> {
+        convert::conversation_id(self.cx.scope())
     }
 
     /// The run that makes the call.
@@ -380,7 +403,7 @@ impl PyToolContext {
         Ok(empty.bind(py).clone())
     }
 
-    /// The person's answer when the tool's gate asked with `Gate.input`, else `None`.
+    /// The person's answer when the tool's gate asked with `GateDecision.input`, else `None`.
     #[getter]
     fn input<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match self.cx.input() {
@@ -391,8 +414,9 @@ impl PyToolContext {
 
     /// Whether the run is being stopped: how a plain `def` tool notices a stop.
     #[getter]
-    fn is_cancelled(&self) -> bool {
-        self.cx.is_cancelled()
+    fn is_cancelled(&self) -> PyResult<bool> {
+        crate::rt::check_process()?;
+        Ok(self.cx.is_cancelled())
     }
 
     /// Resolves when the run is being stopped. For `async def` tools.
@@ -415,7 +439,7 @@ impl PyToolContext {
     fn post_question<'py>(
         &self,
         py: Python<'py>,
-        message: String,
+        #[pyo3(from_py_with = convert::text_arg)] message: String,
         choices: Option<&Bound<'py, PyAny>>,
         response_schema: Option<&Bound<'py, PyAny>>,
         expires_in: Option<&Bound<'py, PyAny>>,
@@ -445,47 +469,52 @@ impl PyToolContext {
 
     /// Sends progress to the screens watching the thread. Synchronous, so a `def` tool may call
     /// it.
-    fn emit(&self, event: &PyToolEvent) {
+    fn emit(&self, event: &PyToolEvent) -> PyResult<()> {
+        crate::rt::check_process()?;
         self.cx.emit(event.value.clone());
+        Ok(())
     }
 
-    fn __repr__(&self) -> String {
-        format!(
-            "ToolContext(thread_id={:?}, run_id={:?}, agent={:?}, tool_call_id={:?})",
-            self.cx.thread_id().as_str(),
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!(
+            "ToolContext(thread_id={}, run_id={:?}, agent={:?}, tool_call_id={:?})",
+            self.thread_id().into_pyobject(py)?.repr()?,
             self.cx.run_id().as_str(),
             self.cx.agent().as_str(),
             self.cx.tool_call_id().as_str()
-        )
+        ))
     }
 }
 
 // ---- Tool ----
 
-/// A tool's result as the model reads it (brief 2.7): a `str` as it is, anything else as
+/// A tool's result as the model reads it: a `str` as it is, anything else as
 /// compact JSON (`None` is `"null"`).
-fn tool_output(value: &Bound<'_, PyAny>) -> ToolResult<String> {
-    if let Ok(text) = value.cast::<PyString>() {
-        return Ok(text.to_string());
-    }
-    match convert::to_json(value, "the result") {
-        Ok(json) => Ok(json.to_string()),
-        Err(error) => Err(ToolError::new(format!(
-            "the result could not be written as JSON: {}",
-            error.value(value.py())
-        ))),
-    }
+fn tool_output(value: &Bound<'_, PyAny>) -> String {
+    let encoded = match value.cast::<PyString>() {
+        Ok(text) => convert::text(text),
+        Err(_) => convert::tool_result_json(value).map(|json| json.to_string()),
+    };
+    encoded.unwrap_or_else(|error| {
+        let reason = error.value(value.py()).to_string();
+        stonetread::sentences::result_unreadable(&reason)
+    })
 }
 
-/// What a tool's Python call ended with, as core's tool result (brief 2.6, 2.7).
+/// What a tool's Python call ended with, as core's tool result.
 fn tool_take(
     py: Python<'_>,
     result: PyResult<Bound<'_, PyAny>>,
     cx: &ToolContext,
 ) -> ToolResult<String> {
     match result {
-        Ok(value) => tool_output(&value),
+        Ok(value) => Ok(tool_output(&value)),
         Err(error) => {
+            if errors::is_tool_unknown(py, &error) {
+                return Err(ToolError::unknown(
+                    error.value(py).str().map_or_default(|s| s.to_string()),
+                ));
+            }
             if errors::is_tool_stopped(py, &error) {
                 return Err(ToolError::stopped(
                     error.value(py).str().map_or_default(|s| s.to_string()),
@@ -496,7 +525,7 @@ fn tool_take(
                 return Err(if cx.is_cancelled() {
                     ToolError::stopped("the run was stopped")
                 } else {
-                    ToolError::new("the tool was cancelled")
+                    ToolError::unknown("the tool was cancelled by its event loop")
                 });
             }
             Err(ToolError::new(errors::describe(py, &error)))
@@ -551,15 +580,26 @@ impl PyTool {
 
 #[pymethods]
 impl PyTool {
+    #[classmethod]
+    fn __class_getitem__<'py>(
+        cls: &Bound<'py, pyo3::types::PyType>,
+        item: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        cls.py()
+            .import("types")?
+            .getattr("GenericAlias")?
+            .call1((cls, item))
+    }
+
     /// A tool from a function `f(ctx, arguments: dict)`, `async def` or plain (a plain one runs
-    /// in a worker thread). `gate` is a plain `def (arguments: dict, ctx) -> Gate`, called at once
+    /// in a worker thread). `gate` is a plain `def (arguments: dict, ctx) -> GateDecision`, called at once
     /// before each call; it must not wait on anything.
     #[staticmethod]
     #[pyo3(signature = (name, description, schema, f, *, gate=None, approval=false, idempotent=false, _fn=None))]
     #[allow(clippy::too_many_arguments, clippy::used_underscore_binding)]
     fn function(
         name: String,
-        description: String,
+        #[pyo3(from_py_with = convert::text_arg)] description: String,
         schema: &Bound<'_, PyAny>,
         f: &Bound<'_, PyAny>,
         gate: Option<&Bound<'_, PyAny>>,
@@ -573,12 +613,17 @@ impl PyTool {
                 type_name(f)
             )));
         }
+        stonetread::limits::check_tool_name(&name).map_err(|e| errors::to_py(schema.py(), &e))?;
         let schema = convert::to_json(schema, "schema")?;
         let hook = Hook::new(f)?;
         let call = tool_call(hook);
-        let mut tool = Tool::function(name, description, schema, move |cx, arguments| {
-            call(cx, arguments)
-        });
+        let mut tool = Tool::builder(name)
+            .description(description)
+            .input_schema(schema)
+            .function(call);
+        if _fn.is_some() {
+            tool = tool.with_typed_arguments();
+        }
         if let Some(gate) = gate.filter(|g| !g.is_none()) {
             let gate = sync_gate(gate, "gate")?;
             tool = tool.gate(tool_gate(Arc::new(gate)));
@@ -643,7 +688,9 @@ impl PyTool {
         };
         let arguments = convert::to_json(arguments, "arguments")?;
         let home = Arc::new(HomeLoop::current(py)?);
-        let called = self.tool.call(ctx.get().cx.clone(), arguments);
+        let called = self
+            .tool
+            .call(ctx.get().cx.without_preparation(), arguments);
         errors::coroutine(
             py,
             CALLER_LOOP.scope(home, async move {
@@ -705,7 +752,7 @@ pub(crate) fn tool_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tool> {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyGate>()?;
+    m.add_class::<PyGateDecision>()?;
     m.add_class::<PyToolEvent>()?;
     m.add_class::<PyToolContext>()?;
     m.add_class::<PyTool>()?;

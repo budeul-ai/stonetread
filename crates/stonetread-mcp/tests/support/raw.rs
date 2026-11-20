@@ -84,25 +84,11 @@ impl Raw {
         )
     }
 
-    /// A 2025 `initialize` result naming `version`, with a session id when one is given.
-    pub fn initialize(id: &Value, version: &str, session: Option<&str>) -> Self {
-        let mut headers = vec![("content-type", "application/json".to_owned())];
-        if let Some(session) = session {
-            headers.push(("mcp-session-id", session.to_owned()));
-        }
-        let body = json!({
-            "jsonrpc": "2.0", "id": id,
-            "result": {
-                "protocolVersion": version,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "raw-2025", "version": "1"}
-            }
-        });
-        Self::Respond(200, headers, body.to_string())
-    }
-
     pub fn tool_text(id: &Value, text: &str) -> Self {
-        Self::result(id, &json!({"content": [{"type": "text", "text": text}]}))
+        Self::result(
+            id,
+            &json!({"resultType": "complete", "content": [{"type": "text", "text": text}]}),
+        )
     }
 
     /// `202 Accepted` with no body: the answer to a notification.

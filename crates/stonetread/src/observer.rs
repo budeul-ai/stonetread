@@ -1,5 +1,4 @@
-//! `RunObserver`, and its wrapping into core's `RunFinishedHandler` (api.md "앱이 끼어드는
-//! 자리"; overview.md "부분 사이의 trait"; phase 7 brief 2.4).
+//! Adapts the public `RunObserver` to the engine’s `RunFinishedHandler`.
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
@@ -18,8 +17,8 @@ use crate::runtime::{Inner, Runtime};
 ///
 /// An observer must not call [`Runtime::shutdown`]: the shutdown waits for the deliveries in
 /// flight, its own among them, until `shutdown_timeout`. A panic in the observer counts as a
-/// failed delivery: it is tried again after 1, 2, 4, .. seconds and given up after eight
-/// failures, as an `Err` is.
+/// failed delivery. Retries use the same backoff and
+/// [retry period](crate::RuntimeBuilder::observer_retry_for) as a returned error.
 ///
 /// The future may borrow `self`, the Runtime and the run (`BoxFuture<'a, ..>`), so nothing has
 /// to be cloned. Three ways to write it:
@@ -44,7 +43,7 @@ use crate::runtime::{Inner, Runtime};
 ///     fn run_finished<'a>(&'a self, runtime: &'a Runtime, run: &'a FinishedRun)
 ///         -> BoxFuture<'a, Result<(), ObserverError>> {
 ///         Box::pin(async move {
-///             runtime.run(RunRequest::new(&run.thread_id, "reviewer")).await?;
+///             runtime.run(RunRequest::new(&run.scope, "reviewer")).await?;
 ///             Ok(())
 ///         })
 ///     }
@@ -118,7 +117,7 @@ impl RunFinishedHandler for ObserverAdapter {
     ) -> BoxFuture<'a, std::result::Result<(), ObserverError>> {
         Box::pin(async move {
             // A delivery can start while `build()` is still running, from a row an earlier
-            // process left: it waits for the Runtime to exist (brief 6.26).
+            // process left: it waits for the Runtime to exist.
             let weak = self.cell.runtime.wait().await;
             let Some(inner) = weak.upgrade() else {
                 // The engine's outbox keeps the row for another process (storage.md "observer").
@@ -127,15 +126,16 @@ impl RunFinishedHandler for ObserverAdapter {
             let runtime = Runtime::from_inner(inner.clone());
             // A panic is a failed delivery like an error (the engine tries it again); it is
             // caught here so `testing::observers_delivered` can name it.
-            let delivered = AssertUnwindSafe(self.observer.run_finished(&runtime, run))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|panic| {
-                    Err(ObserverError::new(format!(
-                        "the observer panicked: {}",
-                        panic_text(panic.as_ref())
-                    )))
-                });
+            let delivered =
+                AssertUnwindSafe(async { self.observer.run_finished(&runtime, run).await })
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|panic| {
+                        Err(ObserverError::new(format!(
+                            "the observer panicked: {}",
+                            panic_text(panic.as_ref())
+                        )))
+                    });
             match &delivered {
                 Ok(()) => inner.observer_delivered(&self.name),
                 Err(error) => inner.observer_failed(&self.name, error.message()),

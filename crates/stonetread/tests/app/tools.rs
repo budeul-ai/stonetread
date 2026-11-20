@@ -15,7 +15,8 @@ use stonetread::prelude::*;
 #[tool(idempotent)]
 pub async fn search(cx: &ToolContext, query: String, limit: Option<u32>) -> ToolResult<String> {
     let docs = cx.data::<Docs>();                // Runtime에 넣어 둔 앱의 상태
-    let hits = docs.search(cx.thread_id(), &query, limit.unwrap_or(5)).await?;
+    let thread = cx.conversation_id().ok_or_else(|| ToolError::new("대화가 필요하다"))?;
+    let hits = docs.search(thread, &query, limit.unwrap_or(5)).await?;
     Ok(hits.join("\n"))
 }
 
@@ -35,14 +36,14 @@ pub async fn transfer(cx: &ToolContext, to: String, amount: u64) -> ToolResult<S
     Ok(format!("{amount}원을 보냈다"))
 }
 
-fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> Gate {
+fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> GateDecision {
     if args.amount > 10_000_000 {
-        Gate::deny("한 번에 1,000만 원을 넘게 보낼 수 없다") // 묻지 않고 거절한다
+        GateDecision::deny("한 번에 1,000만 원을 넘게 보낼 수 없다") // 묻지 않고 거절한다
     } else if args.amount > 100_000 {
-        Gate::approval(format!("{}에게 {}원을 보낼까요?", args.to, args.amount))
+        GateDecision::approval(format!("{}에게 {}원을 보낼까요?", args.to, args.amount))
             .expires_in(Duration::from_hours(1)) // 한 시간 안에 답이 없으면 보내지 않는다
     } else {
-        Gate::Open
+        GateDecision::Open
     }
 }
 
@@ -53,12 +54,12 @@ pub async fn push(cx: &ToolContext, repo: String, branch: String) -> ToolResult<
     Ok(format!("{repo}에 {branch}를 push했다"))
 }
 
-fn push_gate(args: &PushArgs, _cx: &ToolContext) -> Gate {
+fn push_gate(args: &PushArgs, _cx: &ToolContext) -> GateDecision {
     if args.branch == "main" {
-        return Gate::deny("main에는 직접 push하지 않는다");
+        return GateDecision::deny("main에는 직접 push하지 않는다");
     }
     // 기억을 내놓는다. 저장소를 키에 넣어서, "계속"이라고 하면 같은 저장소의 push만 다시 묻지 않는다.
-    Gate::approval(format!("{}에 push할까요?", args.repo)).remember(format!("github.push:{}", args.repo))
+    GateDecision::approval(format!("{}에 push할까요?", args.repo)).remember(format!("github.push:{}", args.repo))
 }
 
 // ---- examples/tools.md lines 347–354 ----

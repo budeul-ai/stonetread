@@ -1,4 +1,4 @@
-//! Data both ways (phase 9 brief section 4): JSON values, durations, authors, the enum strings,
+//! Data both ways: JSON values, durations, authors, the enum strings,
 //! and the records the runtime hands out and takes in.
 
 use std::fmt::Write;
@@ -11,9 +11,10 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
 use serde_json::{Map, Number, Value};
 use stonetread::{
-    Activity, Author, ClientToolResult, ContextAddition, FinishedRun, Grant, Instruction, Message,
-    Outcome, PendingQuestion, QuestionKind, RememberOffer, Role, RunRef, RunResult, RunStart,
-    RunStatus, RunSummary, RunsOn, StoredMessage, ToolCall, Usage,
+    Activity, Author, ClientToolResult, ContextAddition, ExecutionScope, FinishedRun, Grant,
+    Instruction, Message, Outcome, PendingQuestion, QuestionKind, RememberOffer, Role, RunId,
+    RunRef, RunResult, RunStart, RunStatus, RunSummary, RunsOn, StoredMessage, ThreadId, ToolCall,
+    Usage,
 };
 
 use crate::bridge::type_name;
@@ -22,6 +23,8 @@ use crate::errors;
 static RECORDS: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
 static TIMEDELTA: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static AUTHOR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static MAPPING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static SEQUENCE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 // ---- JSON ----
 
@@ -29,15 +32,24 @@ static AUTHOR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 /// store keeps as well (MySQL refuses deeper documents).
 const DEEPEST: usize = stonetread::limits::MAX_JSON_DEPTH;
 
-/// A Python value as JSON (brief 4): `None`, `bool`, `int` (as `i64`, or `u64` when it does not
+/// A Python value as JSON: `None`, `bool`, `int` (as `i64`, or `u64` when it does not
 /// fit), finite `float`, `str`, `list` and `tuple`, `dict` with `str` keys, nested at most
 /// [`DEEPEST`] lists and dicts deep. Anything else, and a list or dict that contains itself, is a
 /// `TypeError` naming where it is, from `root` (`arguments['to'][2]: set is not JSON`). The walk
 /// runs no Python code (a `list` subclass's `__iter__`, a `str` subclass's `__repr__`), so the
 /// value cannot change under it.
 pub(crate) fn to_json(obj: &Bound<'_, PyAny>, root: &str) -> PyResult<Value> {
+    walk_json(obj, root, false)
+}
+
+pub(crate) fn tool_result_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+    walk_json(obj, "the result", true)
+}
+
+fn walk_json(obj: &Bound<'_, PyAny>, root: &str, result_types: bool) -> PyResult<Value> {
     Walk {
         root,
+        result_types,
         steps: Vec::new(),
         open: Vec::new(),
     }
@@ -54,6 +66,7 @@ enum Step {
 /// to find a value that contains itself. The path is written out only for an error.
 struct Walk<'a, 'py> {
     root: &'a str,
+    result_types: bool,
     steps: Vec<Step>,
     open: Vec<Bound<'py, PyAny>>,
 }
@@ -104,10 +117,8 @@ impl<'py> Walk<'_, 'py> {
 
     fn items(
         &mut self,
-        obj: &Bound<'py, PyAny>,
         items: impl ExactSizeIterator<Item = Bound<'py, PyAny>>,
     ) -> PyResult<Value> {
-        self.enter(obj)?;
         let mut array = Vec::with_capacity(items.len());
         for (i, item) in items.enumerate() {
             self.steps.push(Step::Index(i));
@@ -116,6 +127,32 @@ impl<'py> Walk<'_, 'py> {
         }
         self.open.pop();
         Ok(Value::Array(array))
+    }
+
+    fn object(&mut self, py: Python<'py>, dict: &Bound<'py, PyDict>) -> PyResult<Value> {
+        let mut map = Map::new();
+        for (key, value) in dict.copy()?.iter() {
+            let Ok(key) = key.cast::<PyString>() else {
+                return Err(self.refuse(
+                    py,
+                    format_args!("a key of a JSON object is a str, not {}", type_name(&key)),
+                ));
+            };
+            let normalized = text(key)?;
+            if map.contains_key(&normalized) {
+                return Err(self.refuse(
+                    py,
+                    "two object keys become equal after replacing invalid Unicode",
+                ));
+            }
+            self.steps.push(Step::Key(normalized));
+            let value = self.value(&value)?;
+            if let Some(Step::Key(key)) = self.steps.pop() {
+                map.insert(key, value);
+            }
+        }
+        self.open.pop();
+        Ok(Value::Object(map))
     }
 
     fn value(&mut self, obj: &Bound<'py, PyAny>) -> PyResult<Value> {
@@ -149,39 +186,84 @@ impl<'py> Walk<'_, 'py> {
             });
         }
         if let Ok(text) = obj.cast::<PyString>() {
-            return Ok(Value::String(text.to_str()?.to_owned()));
+            return Ok(Value::String(self::text(text)?));
         }
-        // By index, not through `__iter__`: a subclass's iteration is not the value's content.
+        // A shallow snapshot holds the child references while recursion runs outside the
+        // container's lock. Track the original container's identity for cycle detection.
         if let Ok(list) = obj.cast::<PyList>() {
-            return self.items(obj, list.iter());
+            self.enter(obj)?;
+            return self.items(list.to_tuple().iter());
         }
         if let Ok(tuple) = obj.cast::<PyTuple>() {
-            return self.items(obj, tuple.iter());
+            self.enter(obj)?;
+            return self.items(tuple.iter());
         }
         if let Ok(dict) = obj.cast::<PyDict>() {
             self.enter(obj)?;
-            let mut map = Map::new();
-            for (key, value) in dict.iter() {
-                let Ok(key) = key.cast::<PyString>() else {
-                    return Err(self.refuse(
-                        py,
-                        format_args!("a key of a JSON object is a str, not {}", type_name(&key)),
-                    ));
-                };
-                self.steps.push(Step::Key(key.to_str()?.to_owned()));
-                let value = self.value(&value)?;
-                if let Some(Step::Key(key)) = self.steps.pop() {
-                    map.insert(key, value);
-                }
-            }
+            return self.object(py, dict);
+        }
+        // Public JSON arguments accept collections.abc Mapping and Sequence as
+        // their stubs declare. Keep the original on the cycle stack while taking
+        // a shallow, owned snapshot for recursive conversion.
+        let container = if obj.is_instance(MAPPING.import(py, "collections.abc", "Mapping")?)? {
+            Some(py.get_type::<PyDict>())
+        } else if !obj.is_instance_of::<pyo3::types::PyBytes>()
+            && !obj.is_instance_of::<pyo3::types::PyByteArray>()
+            && !obj.is_instance_of::<pyo3::types::PyMemoryView>()
+            && obj.is_instance(SEQUENCE.import(py, "collections.abc", "Sequence")?)?
+        {
+            Some(py.get_type::<PyTuple>())
+        } else {
+            None
+        };
+        if let Some(container) = container {
+            let snapshot = container.call1((obj,))?;
+            self.enter(obj)?;
+            // Count one container, not both the input and its normalized view.
+            let normalized = if let Ok(tuple) = snapshot.cast::<PyTuple>() {
+                self.items(tuple.iter())?
+            } else {
+                self.object(py, snapshot.cast::<PyDict>()?)?
+            };
+            return Ok(normalized);
+        }
+        if self.result_types {
+            static TO_JSON: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+            self.enter(obj)?;
+            let converted = TO_JSON
+                .import(py, "stonetread._tool_result", "json_value")?
+                .call1((obj,))
+                .map_err(|error| self.refuse(py, error.value(py)))?;
+            let value = self.value(&converted)?;
             self.open.pop();
-            return Ok(Value::Object(map));
+            return Ok(value);
         }
         Err(self.refuse(py, format_args!("{} is not JSON", type_name(obj))))
     }
 }
 
-/// A JSON object from a Python `dict` (`TypeError` for anything else).
+/// Preserve Unicode scalar values and replace each lone surrogate by U+FFFD.
+pub(crate) fn text(obj: &Bound<'_, PyString>) -> PyResult<String> {
+    if let Ok(text) = obj.to_str() {
+        return Ok(text.to_owned());
+    }
+    // UTF-32 with surrogatepass preserves each original code point, including lone surrogates.
+    let bytes = obj
+        .py()
+        .get_type::<PyString>()
+        .call_method1("encode", (obj, "utf-32-le", "surrogatepass"))?;
+    let (points, _) = bytes
+        .cast::<pyo3::types::PyBytes>()?
+        .as_bytes()
+        .as_chunks::<4>();
+    Ok(points
+        .iter()
+        .map(|point| {
+            char::from_u32(u32::from_le_bytes(*point)).unwrap_or(char::REPLACEMENT_CHARACTER)
+        })
+        .collect())
+}
+
 pub(crate) fn to_json_object(obj: &Bound<'_, PyAny>, root: &str) -> PyResult<Map<String, Value>> {
     match to_json(obj, root)? {
         Value::Object(map) => Ok(map),
@@ -268,7 +350,20 @@ pub(crate) fn serialized<'py>(
     to_py(py, &value)
 }
 
-// ---- durations (brief 3.1, 4) ----
+/// `PyO3` follows Python's bool-is-an-int convention. Public numeric settings
+/// require an actual number, so that e.g. True cannot silently select one step.
+pub(crate) fn numeric<'a, 'py, T>(value: &'a Bound<'py, PyAny>) -> PyResult<T>
+where
+    T: FromPyObject<'a, 'py>,
+    T::Error: Into<PyErr>,
+{
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err("a boolean is not a numeric setting"));
+    }
+    value.extract().map_err(Into::into)
+}
+
+// ---- durations ----
 
 /// A duration from `int` or `float` seconds or a `datetime.timedelta`, finite and at least 0.
 /// Negative or not finite: `InvalidArgumentError`; another type: `TypeError`. `what` names the
@@ -316,7 +411,7 @@ pub(crate) fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
-// ---- authors (brief 3.2, 4) ----
+// ---- authors ----
 
 /// An author from a `str`, or a `stonetread.Author` (a `str` subclass) with its name.
 pub(crate) fn author(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Author> {
@@ -326,10 +421,10 @@ pub(crate) fn author(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Author> {
             type_name(obj)
         )));
     };
-    let author = Author::new(id.to_str()?);
+    let author = Author::new(text(id)?);
     let class = AUTHOR.import(obj.py(), "stonetread._records", "Author")?;
     if obj.is_instance(class)?
-        && let Some(name) = obj.getattr("name")?.extract::<Option<String>>()?
+        && let Some(name) = opt_string(&obj.getattr("name")?)?
     {
         return Ok(author.name(name));
     }
@@ -362,7 +457,7 @@ pub(crate) fn opt_author_to_py<'py>(
     }
 }
 
-// ---- the enum strings (brief 4) ----
+// ---- the enum strings ----
 
 /// One of the lowercase strings an enum reads back as; another string is `InvalidArgumentError`.
 pub(crate) fn choice<'a, T: Copy>(
@@ -413,7 +508,7 @@ pub(crate) fn question_kind(kind: QuestionKind) -> &'static str {
     kind.as_str()
 }
 
-// ---- records (brief 3.2, 4) ----
+// ---- records ----
 
 /// The record class `name` of `stonetread._records`, called with keyword arguments.
 pub(crate) struct Record<'py> {
@@ -436,10 +531,24 @@ impl<'py> Record<'py> {
         Ok(self)
     }
 
+    fn run_scope(self, scope: &ExecutionScope, run: &RunId) -> PyResult<Self> {
+        self.set("thread_id", conversation_id(scope))?.set(
+            "root_run_id",
+            scope
+                .standalone_root()
+                .filter(|root| *root != run)
+                .map(RunId::as_str),
+        )
+    }
+
     /// The record.
     pub(crate) fn build(self, class: &str) -> PyResult<Bound<'py, PyAny>> {
         record_class(self.py, class)?.call((), Some(&self.kwargs))
     }
+}
+
+pub(crate) fn conversation_id(scope: &ExecutionScope) -> Option<&str> {
+    scope.conversation_id().map(ThreadId::as_str)
 }
 
 /// A record class of `stonetread._records` (the module is looked up once).
@@ -510,6 +619,14 @@ fn message_fields<'py>(py: Python<'py>, message: &Message) -> PyResult<Record<'p
         .set(
             "for_agent",
             message.for_agent.as_ref().map(stonetread::AgentKey::as_str),
+        )?
+        .set(
+            "allowed_by",
+            message.allowed_by.map(stonetread::AllowedBy::as_str),
+        )?
+        .set(
+            "approved_by",
+            opt_author_to_py(py, message.approved_by.as_ref())?,
         )?
         .set("incomplete", message.incomplete)?
         .set(
@@ -636,7 +753,7 @@ pub(crate) fn run_summary_to_py<'py>(
     summary: &RunSummary,
 ) -> PyResult<Bound<'py, PyAny>> {
     Record::new(py)
-        .set("thread_id", summary.thread_id.as_str())?
+        .run_scope(&summary.scope, &summary.run_id)?
         .set("run_id", summary.run_id.as_str())?
         .set("agent", summary.agent.as_str())?
         .set("request", summary.request.as_str())?
@@ -687,7 +804,7 @@ pub(crate) fn run_result_to_py<'py>(
         .build("RunResult")
 }
 
-/// `FinishedRun` (with `interrupts` and `error` as on `RunResult`, ruling 7.42).
+/// `FinishedRun` (with `interrupts` and `error` as on `RunResult`).
 pub(crate) fn finished_run_to_py<'py>(
     py: Python<'py>,
     run: &FinishedRun,
@@ -698,7 +815,7 @@ pub(crate) fn finished_run_to_py<'py>(
     };
     let record = Record::new(py)
         .set("run_id", run.run_id.as_str())?
-        .set("thread_id", run.thread_id.as_str())?
+        .run_scope(&run.scope, &run.run_id)?
         .set("agent", run.agent.as_str())?
         .set(
             "requested_by",
@@ -720,7 +837,7 @@ pub(crate) fn run_start_to_py<'py>(
     start: &RunStart,
 ) -> PyResult<Bound<'py, PyAny>> {
     Record::new(py)
-        .set("thread_id", start.thread_id().as_str())?
+        .run_scope(start.scope(), start.run_id())?
         .set("run_id", start.run_id().as_str())?
         .set("agent", start.agent().as_str())?
         .set("requested_by", opt_author_to_py(py, start.requested_by())?)?
@@ -731,7 +848,7 @@ pub(crate) fn run_start_to_py<'py>(
 /// `RunRef`.
 pub(crate) fn run_ref_to_py<'py>(py: Python<'py>, run: &RunRef) -> PyResult<Bound<'py, PyAny>> {
     Record::new(py)
-        .set("thread_id", run.thread_id.as_str())?
+        .run_scope(&run.scope, &run.run_id)?
         .set("run_id", run.run_id.as_str())?
         .build("RunRef")
 }
@@ -748,9 +865,14 @@ pub(crate) fn grant_to_py<'py>(py: Python<'py>, grant: &Grant) -> PyResult<Bound
             opt_author_to_py(py, grant.requested_by.as_ref())?,
         )?
         .set("any_requester", grant.any_requester)?
+        .set("thread", grant.thread.as_ref().and_then(conversation_id))?
         .set(
-            "thread",
-            grant.thread.as_ref().map(stonetread::ThreadId::as_str),
+            "root_run_id",
+            grant
+                .thread
+                .as_ref()
+                .and_then(ExecutionScope::standalone_root)
+                .map(RunId::as_str),
         )?
         .set("granted_by", author_to_py(py, &grant.granted_by)?)?
         .set(
@@ -782,17 +904,24 @@ fn attr<'py>(obj: &Bound<'py, PyAny>, name: &str, what: &str) -> PyResult<Bound<
     })
 }
 
-fn opt_string(obj: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+pub(crate) fn text_arg(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    text(obj.cast::<PyString>()?)
+}
+
+pub(crate) fn opt_string(obj: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
     if obj.is_none() {
         Ok(None)
     } else {
-        obj.extract().map(Some)
+        string(obj, "value").map(Some)
     }
 }
 
-fn string(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
-    obj.extract()
-        .map_err(|_| PyTypeError::new_err(format!("{what} is a str, not {}", type_name(obj))))
+pub(crate) fn string(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
+    text(
+        obj.cast::<PyString>().map_err(|_| {
+            PyTypeError::new_err(format!("{what} is a str, not {}", type_name(obj)))
+        })?,
+    )
 }
 
 /// A `Message` record as core's `Message`.
@@ -809,10 +938,10 @@ pub(crate) fn message_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Message> {
     let activity = if activity.is_none() {
         None
     } else {
-        Some(Activity {
-            kind: string(&attr(&activity, "kind", "Activity")?, "Activity.kind")?,
-            content: to_json_object(&attr(&activity, "content", "Activity")?, "Activity.content")?,
-        })
+        Some(Activity::new(
+            string(&attr(&activity, "kind", "Activity")?, "Activity.kind")?,
+            to_json_object(&attr(&activity, "content", "Activity")?, "Activity.content")?,
+        ))
     };
     let metadata = attr(obj, "metadata", what)?;
     let metadata = if metadata.is_none() {
@@ -832,6 +961,16 @@ pub(crate) fn message_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Message> {
         visible: attr(obj, "visible", what)?.is_truthy()?,
         for_agent: opt_string(&attr(obj, "for_agent", what)?)?.map(Into::into),
         incomplete: attr(obj, "incomplete", what)?.is_truthy()?,
+        allowed_by: opt_string(&attr(obj, "allowed_by", what)?)?
+            .map(|s| {
+                stonetread::AllowedBy::parse(&s)
+                    .ok_or_else(|| PyTypeError::new_err("invalid Message.allowed_by"))
+            })
+            .transpose()?,
+        approved_by: opt_author(
+            Some(&attr(obj, "approved_by", what)?),
+            "Message.approved_by",
+        )?,
         question_id: opt_string(&attr(obj, "question_id", what)?)?.map(Into::into),
         metadata,
     })
@@ -860,18 +999,19 @@ fn tool_call_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ToolCall> {
     let py = obj.py();
     let what = "ToolCall";
     let runs_on = string(&attr(obj, "runs_on", what)?, "ToolCall.runs_on")?;
-    Ok(ToolCall {
-        id: string(&attr(obj, "id", what)?, "ToolCall.id")?.into(),
-        name: string(&attr(obj, "name", what)?, "ToolCall.name")?,
-        arguments: string(&attr(obj, "arguments", what)?, "ToolCall.arguments")?,
-        runs_on: choice(py, "ToolCall.runs_on", &runs_on, RUNS_ON)?,
-        toolset: opt_string(&attr(obj, "toolset", what)?)?,
-        account: opt_string(&attr(obj, "account", what)?)?,
-        account_owner: opt_author(
-            Some(&attr(obj, "account_owner", what)?),
-            "ToolCall.account_owner",
-        )?,
-    })
+    let mut call = ToolCall::new(
+        string(&attr(obj, "id", what)?, "ToolCall.id")?,
+        string(&attr(obj, "name", what)?, "ToolCall.name")?,
+        string(&attr(obj, "arguments", what)?, "ToolCall.arguments")?,
+    )
+    .runs_on(choice(py, "ToolCall.runs_on", &runs_on, RUNS_ON)?);
+    call.toolset = opt_string(&attr(obj, "toolset", what)?)?;
+    call.account = opt_string(&attr(obj, "account", what)?)?;
+    call.account_owner = opt_author(
+        Some(&attr(obj, "account_owner", what)?),
+        "ToolCall.account_owner",
+    )?;
+    Ok(call)
 }
 
 /// An `Instruction` record, or a `str` (source `agent`) where the agent's instructions go.
@@ -891,10 +1031,9 @@ pub(crate) fn context_addition_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Conte
         instructions.push(instruction_from_py(&item?)?);
     }
     let messages = messages_from_py(&attr(obj, "messages", what)?, "ContextAddition.messages")?;
-    Ok(ContextAddition {
-        instructions,
-        messages,
-    })
+    Ok(ContextAddition::new()
+        .instructions(instructions)
+        .messages(messages))
 }
 
 /// A `ClientToolResult` record.
@@ -915,10 +1054,26 @@ pub(crate) fn client_tool_result_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Cli
 /// A `RunRef` record.
 pub(crate) fn run_ref_from_py(obj: &Bound<'_, PyAny>) -> PyResult<RunRef> {
     let what = "RunRef";
-    Ok(RunRef {
-        thread_id: string(&attr(obj, "thread_id", what)?, "RunRef.thread_id")?.into(),
-        run_id: string(&attr(obj, "run_id", what)?, "RunRef.run_id")?.into(),
-    })
+    run_ref(
+        opt_string(&attr(obj, "thread_id", what)?)?.as_deref(),
+        &string(&attr(obj, "run_id", what)?, "RunRef.run_id")?,
+        opt_string(&attr(obj, "root_run_id", what)?)?.as_deref(),
+    )
+}
+
+pub(crate) fn run_ref(
+    thread: Option<&str>,
+    run_id: &str,
+    root_run_id: Option<&str>,
+) -> PyResult<RunRef> {
+    match (thread, root_run_id) {
+        (Some(thread), None) => Ok(RunRef::new(thread, run_id)),
+        (None, None) => Ok(RunRef::threadless(run_id)),
+        (None, Some(root)) => Ok(RunRef::standalone_child(root, run_id)),
+        (Some(_), Some(_)) => Err(PyTypeError::new_err(
+            "root_run_id applies only to independent runs",
+        )),
+    }
 }
 
 /// A str that names something (an id, a key): `TypeError` for anything else.

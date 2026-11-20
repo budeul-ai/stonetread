@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use stonetread_core::RunRef;
 
-use crate::engine::{Engine, Inner};
-use crate::queue;
+use crate::engine::{Engine, Inner, sweep};
 
 impl Engine {
     /// The test's handle on this engine.
@@ -54,13 +53,8 @@ impl TestControl {
     /// One sweep (startable runs, takeovers, expiry, pruning) and one observer
     /// round, whose deliveries it waits for.
     pub async fn tick_sweep(&self) {
-        if self.inner.queue.is_killed() {
-            return;
-        }
-        let _sweeping = self.inner.sweeping.lock().await;
         // Boxed: a takeover is a large future, and tests await this in their own.
-        Box::pin(queue::sweep(&self.inner)).await;
-        for delivery in self.inner.observers.round().await {
+        for delivery in Box::pin(sweep(&self.inner)).await {
             let _ = delivery.await;
         }
     }

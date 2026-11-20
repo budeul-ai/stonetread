@@ -1,4 +1,4 @@
-//! Brief 5e, second half (group 4.9): calls whose result is unknown, and the retry question.
+//! Checks calls with unknown results and the approval question that can authorize a retry.
 
 #![allow(
     clippy::many_single_char_names,
@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Answer, Author, ErrorCode, Gate, NewGrant, Outcome, QuestionId, QuestionKind,
-    QuestionStatus, RunStatus, ThreadId, Tool, ToolCallRecord, ToolCallStatus, ToolsetCallError,
-    ToolsetOutput,
+    AllowedBy, Answer, Author, ErrorCode, ExecutionScope, GateDecision, NewGrant, Outcome,
+    QuestionId, QuestionKind, QuestionStatus, RunStatus, Tool, ToolCallRecord, ToolCallStatus,
+    ToolsetCallError, ToolsetOutput,
 };
 use stonetread_engine::RunHandle;
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
@@ -45,14 +45,14 @@ fn tool_t(hold: &support::Hold, allowed: Allowed, idempotent: bool) -> (Tool, Co
     let tool = match allowed {
         Allowed::Gate => tool,
         Allowed::Approval => tool.approval(),
-        Allowed::Grant => tool.gate(|_args, _cx| Gate::approval("t?").remember("t:key")),
+        Allowed::Grant => tool.gate(|_args, _cx| GateDecision::approval("t?").remember("t:key")),
     };
     (if idempotent { tool.idempotent() } else { tool }, count)
 }
 
 struct Killed {
     h: Harness,
-    t: ThreadId,
+    t: ExecutionScope,
     model: ScriptedProvider,
     run: RunHandle,
     count: Counter,
@@ -137,7 +137,7 @@ async fn killed_while_running_on(
     })
 }
 
-async fn call_t(h: &Harness, t: &ThreadId) -> ToolCallRecord {
+async fn call_t(h: &Harness, t: &ExecutionScope) -> ToolCallRecord {
     calls_named(h, t, "t").await.remove(0)
 }
 
@@ -435,9 +435,9 @@ async fn d33_a_retry_declined_with_a_reason_says_the_reason() {
 /// A toolset call opened by its gate whose call ends with `outcome`.
 async fn toolset_call_ends(
     outcome: Result<ToolsetOutput, ToolsetCallError>,
-) -> (Harness, ThreadId, ScriptedProvider, TestToolset) {
+) -> (Harness, ExecutionScope, ScriptedProvider, TestToolset) {
     let docs = TestToolset::new("docs", vec![toolset_tool("search", &["q"])])
-        .gate(|_tool, _cx| Gate::Open);
+        .gate(|_tool, _cx| GateDecision::Open);
     docs.result("search", outcome);
     let model = ScriptedProvider::new()
         .then_call("docs__search", json!({"q": "x"}))
@@ -475,7 +475,7 @@ async fn e32_a_toolset_call_without_an_answer_in_time_is_unknown() {
 
 /// A toolset call whose result comes back unknown in the run; `refuse` makes the gate refuse
 /// from the second call on.
-async fn unknown_in_run(refuse: bool) -> (Harness, ThreadId, ScriptedProvider, TestToolset) {
+async fn unknown_in_run(refuse: bool) -> (Harness, ExecutionScope, ScriptedProvider, TestToolset) {
     let gated = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let docs = TestToolset::new(
         "docs",
@@ -484,9 +484,9 @@ async fn unknown_in_run(refuse: bool) -> (Harness, ThreadId, ScriptedProvider, T
     .gate(move |_tool, _cx| {
         let n = gated.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if refuse && n > 0 {
-            Gate::deny("no longer")
+            GateDecision::deny("no longer")
         } else {
-            Gate::Open
+            GateDecision::Open
         }
     });
     docs.result_once("search", Err(ToolsetCallError::Unknown("502".into())));
@@ -559,7 +559,7 @@ async fn e33_a_toolset_call_not_sent_is_toolset_unavailable() {
 /// An owned toolset call that ran after its approval, cut off by a takeover: its retry question.
 async fn owned_retry() -> (
     Harness,
-    ThreadId,
+    ExecutionScope,
     ScriptedProvider,
     stonetread_core::PendingQuestion,
 ) {
@@ -871,7 +871,7 @@ async fn e34_retries_rises_once_whichever_engine_finds_it() {
     assert_eq!(model.remaining(), 0);
 }
 
-// ---- dogfooding D7: a call that was sent is never told "not sent" ----
+// ---- a call that was sent is never told "not sent" ----
 
 const SENT_NOT_AGAIN: &str = "The result of this call is unknown: an earlier attempt was sent, but no result came back. It was not sent again because the account changed since then.";
 
@@ -888,9 +888,9 @@ fn on_kims_account(hold: &support::Hold) -> TestToolset {
     .account("kim@example.com")
     .gate(|tool, _cx| {
         if tool.name() == "a" {
-            Gate::approval("보낼까요?")
+            GateDecision::approval("보낼까요?")
         } else {
-            Gate::Open
+            GateDecision::Open
         }
     });
     n.hold("w", hold);
@@ -965,7 +965,7 @@ async fn sent_then_switched(backend: Backend, name: &str) -> Option<()> {
 }
 
 crate::both!(a_sent_call_refused_at_its_retry_stays_unknown_and_says_so);
-/// Dogfooding D7 (7A.120): an idempotent toolset call a gate opened, and an approved one.
+/// An idempotent toolset call a gate opened, and an approved one.
 async fn a_sent_call_refused_at_its_retry_stays_unknown_and_says_so(backend: Backend) {
     if sent_then_switched(backend, "n__w").await.is_none() {
         return;
@@ -973,7 +973,7 @@ async fn a_sent_call_refused_at_its_retry_stays_unknown_and_says_so(backend: Bac
     sent_then_switched(backend, "n__a").await.unwrap();
 }
 
-/// Dogfooding D7 (7A.120): an approved server tool left `unknown` whose gate now refuses is not
+/// An approved server tool left `unknown` whose gate now refuses is not
 /// asked about; the model reads why it was not run again, and the run goes on.
 #[tokio::test]
 async fn the_re_checks_run_before_the_retry_question() {
@@ -986,9 +986,9 @@ async fn the_re_checks_run_before_the_retry_question() {
     let (tool, count) = held("t", &hold);
     let tool = tool.gate(move |_args, _cx| {
         if now.load(Ordering::SeqCst) {
-            Gate::deny("no longer")
+            GateDecision::deny("no longer")
         } else {
-            Gate::approval("t?")
+            GateDecision::approval("t?")
         }
     });
     let model = ScriptedProvider::new().script(
@@ -1045,7 +1045,7 @@ async fn the_re_checks_run_before_the_retry_question() {
     assert_eq!(model.remaining(), 0);
 }
 
-// ---- the Python review's S5: a tool that cannot tell whether it took effect ----
+// ---- Tool reports an unknown result ----
 
 /// `u` says it cannot tell (`ToolError::unknown`) on its first call and answers on the next;
 /// the counter counts its calls.
@@ -1069,12 +1069,12 @@ fn unsure() -> (Tool, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     (tool, calls)
 }
 
-/// 7A.126: the call is `unknown` without a result, and the unknown rules apply at once: a call a
+/// The call is `unknown` without a result, and the unknown rules apply at once: a call a
 /// gate opened is told unknown, an approved one is asked about, an idempotent one runs again.
 #[tokio::test]
 async fn a_tool_error_unknown_follows_the_unknown_rules() {
     use std::sync::atomic::Ordering;
-    let request = |t: &ThreadId| {
+    let request = |t: &ExecutionScope| {
         ask(t, "a")
             .message(stonetread_core::Message::user("해 줘").author(minsu()))
             .requested_by(minsu())
@@ -1161,7 +1161,7 @@ async fn a_tool_error_unknown_follows_the_unknown_rules() {
 #[tokio::test]
 async fn d31_what_a_tool_says_of_an_unknown_result_reaches_the_model_and_the_person() {
     let said = " The tool said: the server timed out";
-    let request = |t: &ThreadId| {
+    let request = |t: &ExecutionScope| {
         ask(t, "a")
             .message(stonetread_core::Message::user("해 줘").author(minsu()))
             .requested_by(minsu())
@@ -1237,12 +1237,12 @@ async fn d31_what_a_tool_says_of_an_unknown_result_reaches_the_model_and_the_per
     assert_eq!(model.remaining(), 0);
 }
 
-/// D31, the lead's ruling (a): a retry that succeeds has no error, whether it started again by
+/// A successful retry has no error, whether it started again by
 /// itself (idempotent, from `unknown`) or after a person said yes (from `approved`); the reason
 /// the first attempt gave no longer describes the call (store S4).
 #[tokio::test]
 async fn d31_a_retry_that_succeeds_has_no_error() {
-    let request = |t: &ThreadId| {
+    let request = |t: &ExecutionScope| {
         ask(t, "a")
             .message(stonetread_core::Message::user("해 줘").author(minsu()))
             .requested_by(minsu())
@@ -1328,9 +1328,9 @@ async fn an_approved_retry_refused_by_the_re_check_stays_unknown_and_says_why() 
     let (tool, count) = held("t", &hold);
     let tool = tool.gate(move |_args, _cx| {
         if now.load(Ordering::SeqCst) {
-            Gate::deny("no longer")
+            GateDecision::deny("no longer")
         } else {
-            Gate::approval("t?")
+            GateDecision::approval("t?")
         }
     });
     let model = ScriptedProvider::new().script(
@@ -1408,7 +1408,7 @@ async fn two_engines_on_one_unknown_idempotent_call_run_it_once_more() {
             if second {
                 waiting.wait().await;
             }
-            Ok(Gate::Open)
+            Ok(GateDecision::Open)
         }
         .boxed()
     });
@@ -1458,7 +1458,7 @@ async fn two_engines_on_one_unknown_idempotent_call_run_it_once_more() {
 // ---- the review of 2026-11-17, item 2: which results say who let the call through ----
 
 /// The stored result of the thread's call of `t`.
-async fn stored_result_of_t(h: &Harness, t: &ThreadId) -> stonetread_core::Message {
+async fn stored_result_of_t(h: &Harness, t: &ExecutionScope) -> stonetread_core::Message {
     let call = call_t(h, t).await;
     h.messages(t)
         .await

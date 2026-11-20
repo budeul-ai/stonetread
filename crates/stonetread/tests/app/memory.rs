@@ -2,8 +2,7 @@
 //! (lines 26–73, 146–165, 211–256, 399–422) and examples/skills-and-toolsets.md's `Instances`
 //! blocks (lines 79–124, 303–342, 425–441), verbatim, in one module.
 //!
-//! One module, not the brief's three files (`memory.rs`, `skills.rs`, `toolsets.rs`): the
-//! pages' `impl Instances` blocks read the private field `self.db`, and lines 117–124 call the
+//! The pages' `impl Instances` blocks read the private field `self.db`, and lines 117–124 call the
 //! private methods `skills` and `toolsets`; Rust allows that only within one module.
 
 // Added: the application's own types, which the pages assume.
@@ -31,12 +30,13 @@ impl Instances {
             return Err(ResolveError::not_found(start.agent()));
         };
         let base = self.db.agent(&inst.agent_id).await?;           // 설치된 Agent의 기본값
-        let project = self.db.project_of(start.thread_id()).await?; // thread는 프로젝트 하나에 속한다
+        let thread = start.conversation_id().ok_or_else(|| ResolveError::new("대화가 필요하다"))?;
+        let project = self.db.project_of(thread).await?;          // thread는 프로젝트 하나에 속한다
         let workspace = self.db.workspace(&project.workspace_id).await?;
         let index = self.db.memory_index(&project.id).await?;      // MEMORY.md
         let others: Vec<ThreadId> = self.db.threads_of(&project.id).await?
             .into_iter()
-            .filter(|t| t != start.thread_id())                  // 이 thread의 일은 이미 대화에 있다
+            .filter(|t| t != thread)                            // 이 thread의 일은 이미 대화에 있다
             .collect();
 
         Ok(Agent::builder(start.agent().clone())
@@ -67,7 +67,8 @@ impl AgentResolver for Instances {
 #[tool(idempotent)]
 async fn memory_read(cx: &ToolContext, path: String) -> ToolResult<String> {
     let db = cx.data::<Db>();
-    let project = db.project_of(cx.thread_id()).await?;
+    let thread = cx.conversation_id().ok_or_else(|| ToolError::new("대화가 필요하다"))?;
+    let project = db.project_of(thread).await?;
     match db.memory_doc(&project.id, &path).await? {
         Some(doc) => Ok(doc.body),
         None => Err(ToolError::new(format!("{path}는 이 프로젝트의 메모리에 없다"))),
@@ -78,7 +79,8 @@ async fn memory_read(cx: &ToolContext, path: String) -> ToolResult<String> {
 #[tool(idempotent)]
 async fn memory_write(cx: &ToolContext, path: String, body: String, summary: String) -> ToolResult<String> {
     let db = cx.data::<Db>();
-    let project = db.project_of(cx.thread_id()).await?;
+    let thread = cx.conversation_id().ok_or_else(|| ToolError::new("대화가 필요하다"))?;
+    let project = db.project_of(thread).await?;
     // 판마다 누가(agent), 어느 run에서 고쳤는지 남긴다. 내용이 같으면 새 판을 만들지 않는다.
     let rev = db.write_memory(&project.id, &path, &body, &summary, cx.agent(), cx.run_id()).await?;
     Ok(format!("{path}를 {rev}판으로 저장했다"))
@@ -98,6 +100,9 @@ impl Feed {
     }
 
     async fn write(&self, run: &FinishedRun) -> Result<(), ObserverError> {
+        let Some(thread) = run.scope.conversation_id() else {
+            return Ok(());
+        };
         // 끝까지 답한 run만 올린다. 승인을 기다리는 run은 "승인 요청" 항목이 따로 있다.
         if !matches!(run.outcome, Outcome::Succeeded) {
             return Ok(());
@@ -106,13 +111,13 @@ impl Feed {
         let (Some(to), Some(summary)) = (&run.requested_by, &run.run_summary) else {
             return Ok(());
         };
-        // feed_items의 기본 키가 run_id다. 두 번째 INSERT IGNORE는 아무것도 하지 않는다.
+        // feed_items에는 (thread_id, run_id) 고유 키가 있다. 같은 run을 다시 전달해도 한 번만 저장한다.
         self.db
             .insert_feed_once(FeedItem {
                 run: run.run_id.clone(),
                 to: to.clone(),
                 kind: FeedKind::Answer,          // 화면 이름 "내 요청에 대한 답변"
-                thread: run.thread_id.clone(),
+                thread: thread.clone(),
                 by: run.agent.clone(),
                 request: summary.request.clone(),
                 response: summary.response.clone(),
@@ -252,9 +257,9 @@ impl Instances {
                     })
                     .tools(["search", "fetch", "create_page"]) // 이 셋만 모델에 보인다
                     .gate(move |tool, _cx| match tool.name() {
-                        "search" | "fetch" => Gate::Open, // 읽기는 묻지 않는다
+                        "search" | "fetch" => GateDecision::Open, // 읽기는 묻지 않는다
                         // 쓰는 도구는 묻는다. 키 하나를 나눠 쓰므로 한 번 "계속"이라고 하면 함께 묻지 않는다.
-                        _ => Gate::approval(format!("{account}의 Notion 계정으로 {}을 실행할까요?", tool.name()))
+                        _ => GateDecision::approval(format!("{account}의 Notion 계정으로 {}을 실행할까요?", tool.name()))
                             .remember("notion.write"),
                     })
                     .idempotent(["search", "fetch"]) // 결과를 모를 때 다시 불러도 되는 것
@@ -282,7 +287,7 @@ fn github(db: &Db, conn: &ConnectorRow) -> Result<McpToolset, ResolveError> {
         })
         .header("X-MCP-Toolsets", "repos,issues") // 이 두 묶음의 도구만 받는다
         .header("X-MCP-Readonly", "true")         // 읽기만 하는 도구
-        .gate(|_tool, _cx| Gate::Open)           // 읽기 전용이라 묻지 않는다
+        .gate(|_tool, _cx| GateDecision::Open)           // 읽기 전용이라 묻지 않는다
         .build()?)
 }
 

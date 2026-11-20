@@ -1,8 +1,4 @@
-//! `Runtime::respond`: one agent answers one AG-UI request (brief `final-shortcut.md`, section
-//! 6, tests 1 to 9). It is `receive`, then `run` when the request brought a new message of the
-//! person, then `subscribe` to the end of the thread's work.
-//!
-//! Lint allowances for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty`.
+//! Checks the response stream, atomic reservation, and deduplication for `Runtime::respond`.
 
 #![allow(clippy::unwrap_used, clippy::assert_is_empty)]
 
@@ -571,9 +567,7 @@ async fn a_request_with_a_new_message_and_an_answer_does_both() -> stonetread::R
     ));
     assert_eq!(text(&frames), "보냈고, 제목도 바꿨습니다");
 
-    // The approved call ran once, and the run that carried it read the new message too: the
-    // run `respond` asked for was queued and merged into the carrier (the same agent and
-    // person), as a message sent while a run is in progress is.
+    // The reservation is absorbed by the queued carrier before either one starts.
     let calls = support::calls(&store, &thread).await;
     assert_eq!(
         calls.iter().map(|call| call.status).collect::<Vec<_>>(),
@@ -585,11 +579,7 @@ async fn a_request_with_a_new_message_and_an_answer_does_both() -> stonetread::R
             .iter()
             .map(|run| run.status)
             .collect::<Vec<_>>(),
-        [
-            RunStatus::Interrupted,
-            RunStatus::Succeeded,
-            RunStatus::Merged
-        ]
+        [RunStatus::Interrupted, RunStatus::Succeeded]
     );
     assert_eq!(model.requests().len(), 2);
     let read = support::request_text(&model, 1);
@@ -617,7 +607,7 @@ async fn respond_while_shutting_down_stores_queues_and_is_shut_down() -> stonetr
     // A run in progress holds the shutdown open.
     let working = runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("하나").author(&me)),
         )
         .await?;
@@ -661,5 +651,91 @@ async fn respond_while_shutting_down_stores_queues_and_is_shut_down() -> stonetr
     assert_eq!(statuses().await, [RunStatus::Queued], "not started here");
     assert_eq!(model.requests().len(), 1, "the model was asked once");
     model.assert_done();
+    Ok(())
+}
+
+/// Exercise the original failure window at the public API, then retry the identical request.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn mysql_failed_response_reservation_rolls_back_the_entire_first_request()
+-> anyhow::Result<()> {
+    use stonetread::Store;
+    use stonetread_store::testing::TestDatabase;
+    let Some(db) = TestDatabase::create("st_respond").await else {
+        return Ok(());
+    };
+    let store = db.store();
+    let provider = ScriptedProvider::new().then_text("answer");
+    let rt = Runtime::builder()
+        .store(store.clone())
+        .model_provider(provider.clone())
+        .agent(scripted_agent("assistant", vec![]))
+        .build()
+        .await?;
+    let thread = ThreadId::from("t");
+    let by = Author::user("1");
+    let body = request(&thread, json!([user("m1", "hi")]), json!([]), json!([]));
+    sqlx::raw_sql("CREATE TRIGGER reject_reservation BEFORE INSERT ON st_runs FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reservation failed'").execute(store.pool()).await?;
+    let err = rt
+        .respond(&thread, "assistant", &body, &by, None)
+        .await
+        .expect_err("injected error");
+    assert_eq!(err.code(), ErrorCode::StoreFailed);
+    assert!(
+        db.second_store()
+            .await
+            .thread(&ExecutionScope::from(&thread))
+            .await?
+            .is_none()
+    );
+    sqlx::raw_sql("DROP TRIGGER reject_reservation")
+        .execute(store.pool())
+        .await?;
+    for _ in 0..2 {
+        let frames = all(rt
+            .respond(&thread, "assistant", &body, &by, Some(0))
+            .await?)
+        .await;
+        assert_eq!(text(&frames), "answer");
+    }
+    assert_eq!(rt.stored_messages(&thread).await?.len(), 2);
+    provider.assert_done();
+    rt.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_worker_starts_a_response_committed_before_the_first_worker_could_start_it()
+-> anyhow::Result<()> {
+    use stonetread::{Store, store::ThreadInput};
+    let store = MemoryStore::new();
+    let thread = ThreadId::from("t");
+    let by = Author::user("1");
+    let input = ThreadInput::new(&thread)
+        .by(by.clone())
+        .messages([Message::user("hi").id("m1").author(by.clone())])
+        .client_tools([]);
+    let recorded = store
+        .record_response(input, "assistant".into(), "accepted".into(), &|_| vec![])
+        .await?;
+    assert_eq!(recorded.response_run.unwrap().status, RunStatus::Queued);
+    let provider = ScriptedProvider::new().then_text("answer");
+    let worker = builder(&store, &provider)
+        .agent(scripted_agent("assistant", vec![]))
+        .manual_ticks()
+        .build()
+        .await?;
+    worker.test_control().tick_sweep().await;
+    let result = worker
+        .run_handle(&RunRef::new(&thread, "accepted"))
+        .await?
+        .wait()
+        .await?;
+    assert_eq!(result.text(), "answer");
+    provider.assert_done();
+    worker.shutdown().await;
     Ok(())
 }

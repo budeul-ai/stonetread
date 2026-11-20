@@ -13,8 +13,8 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread_core::{
     Agent, Answer, Author, ChatMessage, Compaction, CompactionOutput, ContextPolicy,
-    FrameworkMessage, Gate, Message, QuestionId, RecentRuns, SummaryPolicy, ThreadId, ToolSpec,
-    tools::ask_user,
+    ExecutionScope, FrameworkMessage, GateDecision, Message, QuestionId, RecentRuns, SummaryPolicy,
+    ThreadId, ToolSpec, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::agents::TestSource;
@@ -30,7 +30,7 @@ fn jiyoung() -> Author {
 }
 
 /// 지영 asks; 검색봇 (`search`) answers with `reply`; then 정리봇 (`notes`) runs.
-async fn multi_agent(search_replies: Vec<Reply>) -> (Harness, ScriptedProvider, ThreadId) {
+async fn multi_agent(search_replies: Vec<Reply>) -> (Harness, ScriptedProvider, ExecutionScope) {
     let (find, _) = counting("find");
     let model = ScriptedProvider::new()
         .script("search", search_replies)
@@ -130,7 +130,7 @@ async fn the_agents_own_reasoning_is_not_sent_back() {
 async fn interrupted_on_mail(
     model: &ScriptedProvider,
     more: impl FnOnce(Parts) -> Parts,
-) -> (Harness, ThreadId, stonetread_core::PendingQuestion) {
+) -> (Harness, ExecutionScope, stonetread_core::PendingQuestion) {
     let (mail, _) = send_mail();
     let h = Harness::agents(
         1,
@@ -386,13 +386,13 @@ async fn recent_runs_brings_another_threads_summary_once() {
         1,
         Parts::new(&model).agent(
             agent("aa")
-                .context_source(RecentRuns::in_threads([a.clone()]))
+                .context_source(RecentRuns::in_threads([a.conversation_id().unwrap()]))
                 .build()
                 .unwrap(),
         ),
     )
     .await;
-    let run = |thread: &ThreadId, text: &str| {
+    let run = |thread: &ExecutionScope, text: &str| {
         h.a()
             .engine
             .run(ask(thread, "aa").message(said("minsu", text)))
@@ -439,7 +439,7 @@ async fn recent_runs_takes_the_latest_limit() {
         1,
         Parts::new(&model).agent(
             agent("aa")
-                .context_source(RecentRuns::in_threads([a.clone()]).limit(2))
+                .context_source(RecentRuns::in_threads([a.conversation_id().unwrap()]).limit(2))
                 .build()
                 .unwrap(),
         ),
@@ -471,7 +471,7 @@ async fn recent_runs_takes_the_latest_limit() {
     assert_eq!(model.remaining(), 0);
 }
 
-// ---- dogfooding D1: an empty list of threads gives nothing ----
+// ---- an empty list of threads gives nothing ----
 
 crate::both!(recent_runs_with_no_threads_gives_nothing);
 /// The same agent key in thread A (alice) and thread B (bob); bob's application found no other
@@ -495,7 +495,7 @@ async fn recent_runs_with_no_threads_gives_nothing(backend: Backend) {
     else {
         return;
     };
-    let run = |thread: &ThreadId, by: &str, text: &str| {
+    let run = |thread: &ExecutionScope, by: &str, text: &str| {
         h.a().engine.run(ask(thread, "aa").message(said(by, text)))
     };
     run(&a, "alice", "my secret code is 4711")
@@ -532,7 +532,7 @@ async fn recent_runs_passes_on_only_the_listed_threads(backend: Backend) {
         1,
         Parts::new(&model).agent(
             agent("aa")
-                .context_source(RecentRuns::in_threads([a.clone()]))
+                .context_source(RecentRuns::in_threads([a.conversation_id().unwrap()]))
                 .build()
                 .unwrap(),
         ),
@@ -541,7 +541,7 @@ async fn recent_runs_passes_on_only_the_listed_threads(backend: Backend) {
     else {
         return;
     };
-    let run = |thread: &ThreadId, text: &str| {
+    let run = |thread: &ExecutionScope, text: &str| {
         h.a()
             .engine
             .run(ask(thread, "aa").message(said("minsu", text)))
@@ -569,7 +569,7 @@ async fn recent_runs_with_a_limit_of_zero_asks_nothing() {
         1,
         Parts::new(&model).agent(
             agent("aa")
-                .context_source(RecentRuns::in_threads([a.clone()]).limit(0))
+                .context_source(RecentRuns::in_threads([a.conversation_id().unwrap()]).limit(0))
                 .build()
                 .unwrap(),
         ),
@@ -736,7 +736,7 @@ async fn instructions_with(agent: Agent, app_gate: bool) -> String {
     let model = ScriptedProvider::new().then_text("ok");
     let mut parts = Parts::new(&model).agent(agent);
     if app_gate {
-        parts = parts.gate(|_call, _cx| Ok(Gate::Open));
+        parts = parts.gate(|_call, _cx| Ok(GateDecision::Open));
     }
     let h = Harness::agents(1, parts).await;
     let t = thread("t");
@@ -888,14 +888,14 @@ async fn agent_messages_are_signed_with_the_key_and_the_display_name() {
     assert_eq!(model.remaining(), 0);
 }
 
-// ---- dogfooding D34: the framework drops its own name mark from the agent's text ----
+// ---- the framework drops its own name mark from the agent's text ----
 
 fn alice() -> Author {
     Author::user("alice").name("Alice")
 }
 
 /// What the agent's text messages of a thread are, as stored, and as their deltas went out.
-async fn agent_texts(h: &Harness, t: &ThreadId) -> (Vec<String>, String) {
+async fn agent_texts(h: &Harness, t: &ExecutionScope) -> (Vec<String>, String) {
     let stored = h
         .messages(t)
         .await

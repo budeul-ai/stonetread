@@ -1,0 +1,301 @@
+//! Upgrade persisted data, including recovery after a committed DDL and before sqlx records success.
+#![cfg(feature = "mysql")]
+#![allow(clippy::missing_panics_doc, clippy::unwrap_used)]
+
+#[allow(dead_code)]
+#[path = "../src/testing.rs"]
+mod testing;
+
+use sqlx::migrate::{Migration, MigrationType, Migrator};
+use sqlx::{AssertSqlSafe, Executor, Row, SqlSafeStr};
+use testing::TestDatabase;
+
+const INITIAL: &str = include_str!("../migrations/0001_init.sql");
+const SCOPES: &str = include_str!("../migrations/0002_execution_scopes.sql");
+const DRAFT: &str = "56edfa52c28d1771c79f78c6a7b87fbadc7d8dc748d5dcd93c46ac2c790b0accb62794171dac22775b86c4ebfd88558e";
+
+async fn previous_database(prefix: &str) -> Option<TestDatabase> {
+    let database = TestDatabase::empty(prefix).await?;
+    let store = database.store();
+    let mut initial = Migrator::with_migrations(vec![Migration::new(
+        1,
+        "init".into(),
+        MigrationType::Simple,
+        AssertSqlSafe(INITIAL).into_sql_str(),
+        false,
+    )]);
+    initial.dangerous_set_table_name("st_migrations");
+    initial.run(store.pool()).await.unwrap();
+    store.pool().execute("INSERT INTO st_threads (id, thread_key, state, last_event_seq, last_message_seq)
+      VALUES (71,'kept', '{\"number\":2}', 9, 4);
+      INSERT INTO st_runs (id,thread_id,run_key,agent_key,status,request,attempt,write_seq,lease_owner,lease_until)
+      VALUES (91,71,'worker','agent','running','{}',2,7,'live-worker',UTC_TIMESTAMP(6)+INTERVAL 1 MINUTE);
+      INSERT INTO st_runs (id,thread_id,run_key,agent_key,status,request,starts_after_run_id)
+      VALUES (92,71,'queued','agent','queued','{}',91);
+      INSERT INTO st_messages(thread_id,seq,message_key,run_id,role,body)
+      VALUES(71,4,'m',91,'assistant','{\"id\":\"m\",\"role\":\"assistant\",\"content\":\"hello\"}');
+      INSERT INTO st_events(thread_id,seq,run_id,event_type,payload)
+      VALUES(71,9,91,'TEXT_MESSAGE_END','{\"type\":\"TEXT_MESSAGE_END\",\"messageId\":\"m\"}');
+      INSERT INTO st_questions (id,question_key,thread_id,run_id,agent_key,kind,body)
+      VALUES(81,'ask',71,91,'agent','approval','{}');
+      INSERT INTO st_grants (agent_key,grant_key,requested_by,thread_id,granted_by,question_id)
+      VALUES('agent','keep','user:k',71,'user:k',81)").await.unwrap();
+    Some(database)
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn upgrading_the_original_schema_preserves_keys_state_leases_and_the_saved_cursor() {
+    let Some(database) = previous_database("st_upgrade").await else {
+        return;
+    };
+    let store = database.store();
+    // Simulate losing the connection after renaming the legacy table and before the next DDL.
+    let (prefix, _) = SCOPES.split_once("CREATE TABLE IF NOT EXISTS").unwrap();
+    sqlx::query(
+        "INSERT INTO st_migrations(version,description,success,checksum,execution_time)
+       VALUES (2,'execution scopes',0,UNHEX(SHA2(?,384)),-1)",
+    )
+    .bind(SCOPES)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::raw_sql(AssertSqlSafe(prefix.to_owned()))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let row = sqlx::query("SELECT s.id, s.last_event_seq, s.last_message_seq, s.state->>'$.number' AS n,
+        r.attempt, r.write_seq, r.lease_owner, w.starts_after_run_id, m.body->>'$.content' AS msg, e.seq,
+        q.question_key, g.grant_key FROM st_threads t JOIN st_execution_scopes s ON t.id=s.id
+        JOIN st_runs r ON r.scope_id=s.id AND r.run_key='worker' JOIN st_runs w ON w.scope_id=s.id AND w.run_key='queued'
+        JOIN st_messages m ON m.scope_id=s.id JOIN st_events e ON e.scope_id=s.id AND e.seq>8 JOIN st_questions q ON q.scope_id=s.id
+        JOIN st_grants g ON g.question_id=q.id WHERE t.thread_key='kept'").fetch_one(store.pool()).await.unwrap();
+    assert_eq!(row.get::<u64, _>("id"), 71);
+    assert_eq!(row.get::<u64, _>("last_event_seq"), 9);
+    assert_eq!(row.get::<u64, _>("last_message_seq"), 4);
+    assert_eq!(row.get::<String, _>("n"), "2");
+    assert_eq!(row.get::<u32, _>("attempt"), 2);
+    assert_eq!(row.get::<u32, _>("write_seq"), 7);
+    assert_eq!(row.get::<String, _>("lease_owner"), "live-worker");
+    assert_eq!(row.get::<u64, _>("starts_after_run_id"), 91);
+    assert_eq!(row.get::<String, _>("msg"), "hello");
+    assert_eq!(row.get::<u64, _>("seq"), 9);
+    assert_eq!(row.get::<String, _>("question_key"), "ask");
+    assert_eq!(row.get::<String, _>("grant_key"), "keep");
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn only_the_identified_draft_schema_can_keep_its_own_checksum() {
+    let Some(database) = previous_database("st_adopt").await else {
+        return;
+    };
+    let store = database.store();
+    // A known checksum on the wrong physical schema must not slip through.
+    sqlx::query("UPDATE st_migrations SET checksum=UNHEX(?) WHERE version=1")
+        .bind(DRAFT)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(store.migrate().await.is_err());
+    sqlx::raw_sql(AssertSqlSafe(SCOPES))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let checksum: String =
+        sqlx::query_scalar("SELECT LOWER(HEX(checksum)) FROM st_migrations WHERE version=1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(checksum, DRAFT);
+    store.migrate().await.unwrap();
+    store
+        .pool()
+        .execute("UPDATE st_migrations SET checksum=UNHEX(SHA2('unexpected',384)) WHERE version=1")
+        .await
+        .unwrap();
+    assert!(store.migrate().await.is_err());
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn large_assistant_histories_use_bounded_sql_parameters_and_keep_the_entire_page() {
+    use stonetread_core::{MessageQuery, Store};
+    let Some(database) = TestDatabase::create("st_large_history").await else {
+        return;
+    };
+    let store = database.store();
+    let mut conn = store.pool().acquire().await.unwrap();
+    conn.execute("SET SESSION cte_max_recursion_depth=32770;
+        INSERT INTO st_execution_scopes (id,scope_key,last_message_seq) VALUES(71,'large',32769);
+        INSERT INTO st_threads (id,thread_key) VALUES(71,'large');
+        INSERT INTO st_messages(scope_id,seq,message_key,role,body)
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<32769)
+        SELECT 71,i,CONCAT('m-',i),'assistant',JSON_OBJECT('role','assistant','id',CONCAT('m-',i),'content','ok') FROM n").await.unwrap();
+    drop(conn);
+    for count in [32768_u32, 32769] {
+        let history = store
+            .messages(&MessageQuery::new("large").limit(count))
+            .await
+            .unwrap();
+        assert_eq!(history.len(), count as usize);
+        assert!(
+            history
+                .iter()
+                .enumerate()
+                .all(|(i, m)| m.seq == i as u64 + 1)
+        );
+    }
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn upgrade_keeps_derived_data_but_blocks_unverified_context() {
+    let Some(database) = previous_database("st_context_upgrade").await else {
+        return;
+    };
+    let store = database.store();
+    store.pool().execute("INSERT INTO st_messages(thread_id,seq,message_key,role,visible,in_context,for_agent_key,body)
+       VALUES(71,3,'ui','user',1,0,'','{\"id\":\"ui\",\"role\":\"user\",\"content\":\"screen only\"}');
+       UPDATE st_runs SET summary=JSON_OBJECT('request','unsafe','response','old'),input_through_seq=4 WHERE id=91;
+       UPDATE st_runs SET summary=JSON_OBJECT('request','safe','response','ok'),input_through_seq=2 WHERE id=92;
+       INSERT INTO st_messages(thread_id,seq,message_key,role,visible,in_context,for_agent_key,body)
+       SELECT 71,5,CONCAT('rs-',LEFT(SHA2(CONCAT('kept',CHAR(0),'worker'),256),40)), 'user',0,1,'agent',
+       JSON_OBJECT('id','hidden','role','user','content','cached prior summary');
+       INSERT INTO st_compactions(thread_id,agent_key,through_seq,summary,run_id)
+       VALUES(71,'agent',4,'old summary',91)").await.unwrap();
+    store.migrate().await.unwrap();
+    let policy: Vec<(u64, bool)> =
+        sqlx::query_as("SELECT id,summary_usable FROM st_runs ORDER BY id")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(policy, [(91, false), (92, true)]);
+    let compaction: (String, bool) =
+        sqlx::query_as("SELECT summary,context_usable FROM st_compactions")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(compaction, ("old summary".into(), false));
+    let usable: (bool, String) =
+        sqlx::query_as("SELECT in_context,body->>'$.in_context' FROM st_messages WHERE seq=5")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(usable, (false, "false".into()));
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn read_after_restoring_scope_ids_resolves_the_public_key_again() {
+    use stonetread_core::{MessageQuery, Store};
+    let Some(database) = TestDatabase::create("st_restored_ids").await else {
+        return;
+    };
+    let store = database.store();
+    store
+        .pool()
+        .execute(
+            "INSERT INTO st_execution_scopes(id,scope_key) VALUES(42,'one'),(43,'two');
+      INSERT INTO st_threads(id,thread_key) VALUES(42,'one'),(43,'two');
+      INSERT INTO st_messages(scope_id,seq,message_key,role,body) VALUES
+      (42,1,'a','user',JSON_OBJECT('role','user','id','a','content','original')),
+      (43,1,'b','user',JSON_OBJECT('role','user','id','b','content','restored'))",
+        )
+        .await
+        .unwrap();
+    let query = MessageQuery::new("one");
+    assert_eq!(store.messages(&query).await.unwrap()[0].content, "original");
+    let mut tx = store.pool().begin().await.unwrap();
+    tx.execute(
+        "DELETE FROM st_threads;
+      UPDATE st_execution_scopes SET scope_key='three' WHERE id=42;
+      UPDATE st_execution_scopes SET scope_key='one' WHERE id=43;
+      INSERT INTO st_threads SELECT id,scope_key FROM st_execution_scopes",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(store.messages(&query).await.unwrap()[0].content, "restored");
+}
+
+// A normal CI database has other writers. This test has its own explicit server URL
+// and must be selected by name: it temporarily demotes the whole disposable server.
+#[tokio::test]
+#[ignore = "requires STONETREAD_DISPOSABLE_DEMOTION_MYSQL_URL pointing at a dedicated MySQL server"]
+async fn demotion_replaces_the_writer_connection() {
+    use stonetread_core::{ExecutionScope, Store, ThreadId};
+    use stonetread_store::MysqlStore;
+    let url = std::env::var("STONETREAD_DISPOSABLE_DEMOTION_MYSQL_URL").unwrap();
+    let db = format!(
+        "st_demotion_{}",
+        ThreadId::generate().as_str().replace('-', "")
+    );
+    let admin = sqlx::MySqlPool::connect(&url).await.unwrap();
+    admin
+        .execute(AssertSqlSafe(format!("CREATE DATABASE {db}")))
+        .await
+        .unwrap();
+    let options =
+        MysqlStore::connect_options(&format!("{}/{}", url.trim_end_matches('/'), db)).unwrap();
+    let pool = MysqlStore::pool_options()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let store = MysqlStore::from_pool(pool.clone()).await.unwrap();
+    store.migrate().await.unwrap();
+    pool.execute(
+        "INSERT INTO st_execution_scopes(id,scope_key) VALUES(1,'t');
+      INSERT INTO st_threads(id,thread_key) VALUES(1,'t')",
+    )
+    .await
+    .unwrap();
+    let old: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    admin
+        .execute("SET GLOBAL super_read_only=ON")
+        .await
+        .unwrap();
+    let refused = store
+        .archive_thread(&ExecutionScope::from(ThreadId::from("t")))
+        .await;
+    admin
+        .execute("SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF")
+        .await
+        .unwrap();
+    let current = sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()")
+        .fetch_one(&pool)
+        .await;
+    pool.close().await;
+    admin
+        .execute(AssertSqlSafe(format!("DROP DATABASE {db}")))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    assert_ne!(
+        current.unwrap(),
+        old,
+        "a demoted connection must not be given back to the writer"
+    );
+}

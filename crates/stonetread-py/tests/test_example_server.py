@@ -1,19 +1,4 @@
-"""examples/server.md: the page's FastAPI server (`app/server.py`, the block as written), served
-in-process by uvicorn, and the page's claims through HTTP.
-
-The page's lifespan connects to MySQL (`Db.connect`, `MysqlStore`, `migrate`) and Qwen Cloud
-(`qwen_cloud()`): `app.router.lifespan_context` is replaced by `the_lifespan`, which repeats the
-page's lifespan lines with `MemoryStore()`, a `ScriptedProvider` and `Db.memory()` (brief 5.3 rule
-4). Besides the instances, it gives the Runtime two fixed agents the tests need: `mailer` (tools.md's
-`send_mail`, script `m`) and `notes` (a Notion toolset, script `n`), and a `shutdown_timeout`. The
-handlers run as written.
-
-A run is held where the Rust tests pause the model: AA's `memory_read` tool reads the database, and
-`HeldDb.memory_doc` waits on a `Hold`.
-
-Also here: the skills-and-toolsets page's answer endpoint (`app/server_answer.py`, registered on the
-page's app), whose twin is `test_only_the_account_owner_may_answer_through_the_endpoint`.
-"""
+"""Exercise FastAPI routes and SSE over HTTP with an in-memory database and scripted providers."""
 
 from __future__ import annotations
 
@@ -30,19 +15,20 @@ import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
 
-import app.server_answer  # noqa: F401 - registers the answer endpoint on the page's app
+import app.server_answer  # noqa: F401 - registers the answer endpoint
 from app.db import Db, MemoryDoc
 from app.feed import Feed
 from app.instances import Instances
 from app.mail import FakeMailer
 from app.server import app as page_app
 from app.server import receive
+from app.server_single import app as single_app
 from app.testing import Hold
 from app.tools import send_mail
 from app.web import User
 from stonetread import (
     Agent,
-    Gate,
+    GateDecision,
     MemoryStore,
     Message,
     PendingQuestion,
@@ -115,23 +101,22 @@ class Server:
 
 
 def the_lifespan(db: Db, model: ScriptedProvider, mailer: FakeMailer, notion: ScriptedToolset, shutdown_timeout: float):
-    """The page's lifespan lines with `MemoryStore()`, the scripted model and the test's `Db` in
-    place of MySQL, Qwen Cloud and `Db.connect` (brief 5.3 rule 4); the fixed agents, the mailer
-    and `flush_interval`/`shutdown_timeout` added for the tests."""
+    """Create an ASGI lifespan with a memory store, scripted model, and test services."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async def app_gate(call, ctx):
             # 앱의 gate. 모든 도구 호출이 지나간다. 묻게 하거나 거절할 수만 있고, 도구가 묻는 것을 열지 못한다.
             who = ctx.requested_by
-            if who is None or not await db.is_member(ctx.thread_id, who):
-                return Gate.deny("이 thread의 참여자가 시킨 일이 아니다")
-            return Gate.open()
+            if who is None or ctx.thread_id is None or not await db.is_member(ctx.thread_id, who):
+                return GateDecision.deny("이 thread의 참여자가 시킨 일이 아니다")
+            return GateDecision.open()
 
         async with Runtime(
             store=MemoryStore(),
             model_providers=[model],
-            agents=[  # added: the agents the tests start themselves
+            agents=[
+                Agent("assistant", model="scripted:one", tools=[send_mail]),
                 Agent("mailer", model="scripted:m", tools=[send_mail]),
                 Agent("notes", model="scripted:n", toolsets=[notion]),
             ],
@@ -151,8 +136,7 @@ def the_lifespan(db: Db, model: ScriptedProvider, mailer: FakeMailer, notion: Sc
 
 @asynccontextmanager
 async def server(model: ScriptedProvider, *, app: FastAPI = page_app, shutdown_timeout: float = 20.0) -> AsyncIterator[Server]:
-    """The page's app on a free port, on a memory Runtime with `model`; leaving stops it, and the
-    script must be used up."""
+    """Serve the test app on a free port and check the model script after shutdown."""
     db = await the_app()
     mailer, notion = FakeMailer(), the_notion()
     app.router.lifespan_context = the_lifespan(db, model, mailer, notion, shutdown_timeout)
@@ -160,12 +144,6 @@ async def server(model: ScriptedProvider, *, app: FastAPI = page_app, shutdown_t
         yield Server(base, client, db, model, mailer, notion, app)
     assert model.remaining == 0
     assert model.overdrawn == 0
-
-
-# Until 2.13 S1 (a stream opens at the call): `runtime.sse(..)` opens at StreamingResponse's
-# first read, so on a slow runner the scripted run can end before it, and the join gives the
-# snapshot without the text deltas these tests read (CI on pull request 1).
-OPENS_LATE = "the stream opens at its first read until S1; a slow runner can miss the deltas"
 
 
 def body(thread: str, messages: list[dict[str, Any]], resume: list[dict[str, Any]]) -> dict[str, Any]:
@@ -225,8 +203,7 @@ class Watching:
         return sse.events(self.text)
 
     async def until(self, done: Callable[[Frames], bool], timeout: float = 5.0) -> Frames:
-        """Reads until `done` holds for the whole frames read so far. The page's `events` gives
-        no `until_idle`, so its stream stays open after a run."""
+        """Read complete frames until the predicate succeeds on the open event stream."""
 
         def whole() -> Frames:
             return sse.events(self.text[: self.text.rfind("\n\n") + 2])
@@ -283,7 +260,6 @@ def told(model: ScriptedProvider, script: str, i: int) -> str:
     return "\n".join(m.text for m in model.requests_for(script)[i].messages)
 
 
-@pytest.mark.xfail(strict=False, reason=OPENS_LATE)
 @pytest.mark.asyncio
 async def test_post_runs_streams_the_new_message_and_the_run_until_idle() -> None:
     async with server(ScriptedProvider([Text("안녕하세요, 민수 님.")])) as s:
@@ -291,8 +267,15 @@ async def test_post_runs_streams_the_new_message_and_the_run_until_idle() -> Non
         got = frames(response)
         assert response.headers["cache-control"] == "no-cache, no-store, no-transform"
         assert response.headers["x-accel-buffering"] == "no"
-        # A `join` catch-up first (an empty thread: its snapshot), then the stored events.
+        # The join was captured before accepting the new message.
         assert got[0][0] is None, "a catch-up frame has no id"
+        snapshot = next(event for _, event in got if event["type"] == "MESSAGES_SNAPSHOT")
+        assert snapshot["messages"] == []
+        assert any(
+            seq is not None
+            and any(message["id"] == "u1" for message in event.get("input", {}).get("messages", []))
+            for seq, event in got if event["type"] == "RUN_STARTED"
+        ), got
         assert "RUN_STARTED" in types(got)
         assert types(got)[-1] == "RUN_FINISHED"
         assert "안녕하세요, 민수 님." in text_of(got)
@@ -313,7 +296,7 @@ async def test_get_a_run_reads_its_status_from_the_store() -> None:
 @pytest.mark.asyncio
 async def test_the_events_stream_stays_open_while_idle() -> None:
     async with server(ScriptedProvider([Text("나중의 답")])) as s, watching(s, "/threads/t1/events") as screen:
-        await screen.first()
+        await screen.finished()  # Drain the join's catch-up before checking for silence.
         # With until_idle the stream of an idle thread would have ended by now.
         assert await screen.quiet_for(0.2)
         frames(await s.post("/threads/t1/runs", "user:1", body("t1", [user_message("u1", "해 줘")], [])))
@@ -338,6 +321,20 @@ async def test_post_runs_with_after_starts_after_that_event() -> None:
         assert second[0][1]["type"] == "RUN_STARTED"
         assert "둘째 답" in text_of(second)
         assert "첫 답" not in text_of(second)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", ["query", "header"])
+async def test_zero_cursor_replays_the_first_event(cursor: str) -> None:
+    async with server(ScriptedProvider([Text("첫 답")])) as s:
+        first = frames(await s.post("/threads/t1/runs", "user:1", body("t1", [user_message("u1", "하나")], [])))
+        first_stored = next(item for item in first if item[0] == 1)
+        path = "/threads/t1/events?after=0" if cursor == "query" else "/threads/t1/events"
+        # An explicit zero in the query takes precedence over the reconnect header.
+        header = str(2**64 - 1) if cursor == "query" else "0"
+        async with watching(s, path, headers={"last-event-id": header}) as screen:
+            replayed = await screen.until(bool)
+        assert replayed[0] == first_stored
 
 
 @pytest.mark.asyncio
@@ -432,7 +429,7 @@ async def test_a_resume_answer_and_a_new_message_in_one_request_are_both_kept() 
 
 
 def request_of(payload: dict[str, Any]) -> Request:
-    """A request whose body is `payload` as JSON, as the page's `receive` reads it."""
+    """Build a request with a JSON body for the receive handler."""
     data = json.dumps(payload).encode()
 
     async def receive_body() -> dict[str, Any]:
@@ -449,7 +446,6 @@ async def test_a_closed_question_in_resume_is_skipped_and_the_rest_kept() -> Non
 
         await (await s.runtime.answer("t1", [Answer.approve(ask.id)], by="user:1")).wait()
 
-        # The page's `receive`, as both run routes call it.
         me = User("user:1", "민수")
         request = request_of(body("t1", [user_message("u-late", "그리고 이것도")], resume(ask, {"approved": True})))
         received = await receive(s.runtime, "t1", request, me)
@@ -578,11 +574,10 @@ async def test_only_the_account_owner_may_answer_through_the_endpoint() -> None:
         assert len(s.notion.calls) == 1
 
 
-@pytest.mark.xfail(strict=False, reason=OPENS_LATE)
 @pytest.mark.asyncio
 async def test_post_runs_reads_a_body_plain_serde_refuses() -> None:
     async with server(ScriptedProvider([Text("받았습니다")])) as s:
-        # Review R1's shape: `forwardedProps: null`, unknown fields, and no `Content-Type`.
+        # Request shape: `forwardedProps: null`, unknown fields, and no `Content-Type`.
         r1: dict[str, Any] = {
             "threadId": "t1", "runId": "r-9", "protocolVersion": "1.0", "state": {}, "tools": [],
             "context": [], "forwardedProps": None, "somethingNewer": True,
@@ -591,7 +586,6 @@ async def test_post_runs_reads_a_body_plain_serde_refuses() -> None:
         started = await s.client.post("/threads/t1/runs", headers={"x-user": "user:1"}, content=json.dumps(r1))
         assert "받았습니다" in text_of(frames(started))
 
-        # The page's error table: INVALID_ARGUMENT is 400.
         malformed = await s.client.post("/threads/t1/runs", headers={"x-user": "user:1"}, content="{ not json")
         assert malformed.status_code == 400
 
@@ -602,4 +596,67 @@ async def test_shut_down_is_503() -> None:
         await s.runtime.shutdown()
         response = await s.post("/threads/t1/runs", "user:1", body("t1", [user_message("u1", "안녕")], []))
         stopped = await s.post("/threads/t1/stop", "user:1", {})
-    assert (response.status_code, stopped.status_code) == (503, 503)
+        events = await s.get("/threads/t1/events", "user:1")
+    assert (response.status_code, stopped.status_code, events.status_code) == (503, 503, 503)
+    assert events.json()["code"] == "SHUT_DOWN"
+
+
+@pytest.mark.asyncio
+async def test_events_reports_a_deleted_thread_before_streaming() -> None:
+    async with server(ScriptedProvider()) as s:
+        await s.runtime.append("t1", [Message.user("안녕", author="user:1")])
+        await s.runtime.delete_thread("t1")
+        response = await s.get("/threads/t1/events", "user:1")
+    assert response.status_code == 410
+    assert response.json()["code"] == "THREAD_DELETED"
+
+
+@pytest.mark.asyncio
+async def test_the_one_agent_handler_streams_the_run_as_sse() -> None:
+    async with server(ScriptedProvider().script("one", [Text("하나뿐인 agent가 답한다")]), app=single_app) as s:
+        request = body("t1", [user_message("u1", "안녕")], [])
+        got = frames(await s.post("/threads/t1/runs", "user:1", request))
+        assert types(got)[-1] == "RUN_FINISHED"
+        assert text_of(got) == "하나뿐인 agent가 답한다"
+
+
+@pytest.mark.asyncio
+async def test_the_one_agent_handler_with_after_starts_after_that_event() -> None:
+    model = ScriptedProvider().script("one", [Text("첫 답"), Text("둘째 답")])
+    async with server(model, app=single_app) as s:
+        messages = [user_message("u1", "하나")]
+        first = frames(await s.post("/threads/t1/runs", "user:1", body("t1", messages, [])))
+        after = max(seq for seq, _ in first if seq is not None)
+        messages.append(user_message("u2", "둘"))
+        second = frames(await s.post(f"/threads/t1/runs?after={after}", "user:1", body("t1", messages, [])))
+        assert all(seq is not None and seq > after for seq, _ in second)
+        assert types(second)[0] == "RUN_STARTED" and types(second)[-1] == "RUN_FINISHED"
+        assert text_of(second) == "둘째 답"
+
+
+@pytest.mark.asyncio
+async def test_the_one_agent_handler_answers_403_to_an_answer_that_is_not_allowed() -> None:
+    async with server(ScriptedProvider().script("one", [send_mail_call()]), app=single_app) as s:
+        messages = [user_message("u1", "메일 보내 줘")]
+        frames(await s.post("/threads/t2/runs", "user:1", body("t2", messages, [])))
+        question = (await s.runtime.snapshot("t2"))["pendingQuestions"][0]
+        position = await s.runtime.last_event_seq("t2")
+        messages.append(user_message("u2", "내가 승인한다"))
+        reply = [{"interruptId": question["id"], "status": "resolved", "payload": {"approved": True}}]
+        refused = await s.post("/threads/t2/runs", "user:2", body("t2", messages, reply))
+        assert refused.status_code == 403
+        assert await s.runtime.last_event_seq("t2") == position
+        assert len((await s.runtime.snapshot("t2"))["pendingQuestions"]) == 1
+        assert s.mailer.sent == []
+
+
+@pytest.mark.asyncio
+async def test_the_one_agent_messages_handler_stores_and_starts_a_run() -> None:
+    async with server(ScriptedProvider().script("one", [Text("받았습니다")]), app=single_app) as s:
+        request = body("t1", [user_message("u1", "안녕")], [])
+        response = await s.post("/threads/t1/messages", "user:1", request)
+        assert (response.status_code, response.content) == (202, b"")
+        events = [frame.event async for frame in s.runtime.subscribe("t1", beginning=True, until_idle=True)]
+        assert events[-1]["type"] == "RUN_FINISHED"
+        rows = await s.runtime.stored_messages("t1")
+        assert [row.content for row in rows] == ["안녕", "받았습니다"]

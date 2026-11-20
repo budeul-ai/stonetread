@@ -4,23 +4,35 @@
 use serde_json::Value;
 use sqlx::types::Json;
 use stonetread_core::{
-    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, InputOutcome,
-    QuestionRecord, QuestionStatus, Remember, RunStatus, ThreadInput, ThreadNews, ToolCallStatus,
+    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, ExecutionScope,
+    InputOutcome, Message, QuestionMessage, QuestionRecord, QuestionStatus, Remember, RunStatus,
+    StoredMessage, ThreadInput, ThreadNews, ToolCallStatus,
 };
 
 use super::tx::{Tx, later};
 use super::{MysqlStore, Res};
 use crate::rules::{
-    Answering, Taken, answered_call, judge_answer, remembered, result_answer, result_id_taken,
-    result_message, takes_result, unknown_call,
+    Answering, Taken, answered_call, judge_answer, question_message, remembered, result_answer,
+    result_id_taken, result_message, takes_result, unknown_call,
 };
+
+// A standalone scope is admitted by its root request. An answer from another worker must
+// find that same scope; only ordinary conversation input can create a new conversation.
+async fn input_scope(store: &MysqlStore, id: &ExecutionScope) -> Res<Tx> {
+    if let Some(root) = id.standalone_root() {
+        return Tx::scope(store, id)
+            .await?
+            .ok_or_else(|| Error::run_not_found(id, root).into());
+    }
+    Tx::scope_or_new(store, id).await
+}
 
 pub(super) async fn record_input(
     store: &MysqlStore,
     input: ThreadInput,
     plan: EventPlan<'_>,
 ) -> Res<InputOutcome> {
-    let mut tx = Tx::thread_or_new(store, &input.thread_id).await?;
+    let mut tx = input_scope(store, &input.scope).await?;
     let result = record_in(&mut tx, input, plan).await;
     tx.finish(result).await
 }
@@ -37,10 +49,38 @@ async fn record_in(tx: &mut Tx, input: ThreadInput, plan: EventPlan<'_>) -> Res<
         take_tool_result(tx, result, by, &mut taken).await?;
     }
     let mut shown = Vec::new();
-    // K3, K4: the input's messages in one lookup and one insert; A7 then, one by one, in order
-    // (storing a message changes no question).
-    for stored in tx.store_messages(input.messages, None).await? {
-        take_message(tx, stored, by, &mut taken, &mut shown).await?;
+    // Batch ordinary messages (K3, K4). Each explicit reply needs its question checked
+    // before its message is stored, after all preceding messages have taken effect.
+    let mut messages = input.messages.into_iter().peekable();
+    while messages.peek().is_some() {
+        let ordinary = std::iter::from_fn(|| {
+            messages.next_if(|message| {
+                question_message(&input.question_messages, message) != Some(QuestionMessage::Reply)
+            })
+        })
+        .collect();
+        for stored in tx.store_messages(ordinary, None).await? {
+            if question_message(&input.question_messages, &stored)
+                != Some(QuestionMessage::Ordinary)
+                && let Some(question) = pending_card(tx, &stored).await?
+            {
+                answer_card(tx, question, stored, by, &mut taken).await?;
+            } else {
+                if stored.visible {
+                    shown.push(stored.clone());
+                }
+                taken.outcome.messages.push(stored);
+            }
+        }
+        if let Some(reply) = messages.next() {
+            let Some(question) = pending_card(tx, &reply).await? else {
+                taken.closed_reply(&reply, input.closed)?;
+                continue;
+            };
+            if let Some(stored) = tx.store_message(reply, None).await? {
+                answer_card(tx, question, stored, by, &mut taken).await?;
+            }
+        }
     }
     if !shown.is_empty() {
         taken.news.push(ThreadNews::Messages { messages: shown });
@@ -76,7 +116,7 @@ async fn record_in(tx: &mut Tx, input: ThreadInput, plan: EventPlan<'_>) -> Res<
         }
         outcome.continued.push(row.run);
     }
-    outcome.last_message_seq = tx.thread.last_message_seq;
+    outcome.last_message_seq = tx.scope.last_message_seq;
     Ok(outcome)
 }
 
@@ -106,7 +146,7 @@ async fn take_answer(
     )
     .bind(Json(answer.to_stored()))
     .bind(by.map(|by| by.id().to_owned()))
-    .bind(tx.now)
+    .bind(time::OffsetDateTime::from(tx.now))
     .bind(question_row)
     .execute(&mut *tx.conn)
     .await?;
@@ -141,9 +181,9 @@ async fn move_call(
         return Ok(None);
     };
     let found: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT status, account FROM st_tool_calls WHERE thread_id = ? AND tool_call_key = ?",
+        "SELECT status, account FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
     )
-    .bind(tx.thread.id)
+    .bind(tx.scope.id)
     .bind(call_id.as_str())
     .fetch_optional(&mut *tx.conn)
     .await?;
@@ -158,13 +198,13 @@ async fn move_call(
     let error = reason.filter(|_| finished);
     sqlx::query(
         "UPDATE st_tool_calls SET status = ?, error = COALESCE(?, error), \
-         finished_at = IF(?, ?, finished_at) WHERE thread_id = ? AND tool_call_key = ?",
+         finished_at = IF(?, ?, finished_at) WHERE scope_id = ? AND tool_call_key = ?",
     )
     .bind(status.as_str())
     .bind(error)
     .bind(finished)
-    .bind(tx.now)
-    .bind(tx.thread.id)
+    .bind(time::OffsetDateTime::from(tx.now))
+    .bind(tx.scope.id)
     .bind(call_id.as_str())
     .execute(&mut *tx.conn)
     .await?;
@@ -200,7 +240,7 @@ async fn remember(
         .requested_by(question, asking)?
         .map_or_else(String::new, |requester| requester.id().to_owned());
     let thread = match scope {
-        Remember::Thread => Some(tx.thread.id),
+        Remember::Thread => Some(tx.scope.id),
         Remember::Always => None,
     };
     super::grants::upsert(
@@ -232,15 +272,15 @@ async fn take_tool_result(
     taken: &mut Taken,
 ) -> Res<()> {
     let found: Option<(String, Option<u64>, u64)> = sqlx::query_as(
-        "SELECT status, result_seq, run_id FROM st_tool_calls WHERE thread_id = ? \
+        "SELECT status, result_seq, run_id FROM st_tool_calls WHERE scope_id = ? \
          AND tool_call_key = ?",
     )
-    .bind(tx.thread.id)
+    .bind(tx.scope.id)
     .bind(result.tool_call_id.as_str())
     .fetch_optional(&mut *tx.conn)
     .await?;
     let Some((status, result_seq, call_run)) = found else {
-        return Err(unknown_call(&result.tool_call_id, &tx.thread.key).into());
+        return Err(unknown_call(&result.tool_call_id, &tx.scope.key).into());
     };
     if !ToolCallStatus::parse(&status).is_some_and(|status| takes_result(result_seq, status)) {
         taken.outcome.ignored_tool_results.push(result.tool_call_id);
@@ -257,11 +297,11 @@ async fn take_tool_result(
     let seq = message.seq;
     sqlx::query(
         "UPDATE st_tool_calls SET status = 'succeeded', result_seq = ?, finished_at = ? \
-         WHERE thread_id = ? AND tool_call_key = ?",
+         WHERE scope_id = ? AND tool_call_key = ?",
     )
     .bind(seq)
-    .bind(tx.now)
-    .bind(tx.thread.id)
+    .bind(time::OffsetDateTime::from(tx.now))
+    .bind(tx.scope.id)
     .bind(call.as_str())
     .execute(&mut *tx.conn)
     .await?;
@@ -280,7 +320,7 @@ async fn take_tool_result(
         )
         .bind(Json(result_answer(&question)))
         .bind(by.map(|by| by.id().to_owned()))
-        .bind(tx.now)
+        .bind(time::OffsetDateTime::from(tx.now))
         .bind(id)
         .execute(&mut *tx.conn)
         .await?;
@@ -298,31 +338,25 @@ async fn take_tool_result(
     Ok(())
 }
 
-/// A7 and C3 for one message the input stored: it answers a pending question that did not
-/// wait, or it is an ordinary message.
-async fn take_message(
+/// The posted question this message can still answer, under the thread lock.
+async fn pending_card(tx: &mut Tx, message: &Message) -> Res<Option<(u64, QuestionRecord)>> {
+    let Some(id) = &message.question_id else {
+        return Ok(None);
+    };
+    Ok(tx
+        .question(id.as_str())
+        .await?
+        .filter(|(_, question)| !question.blocking && question.status == QuestionStatus::Pending))
+}
+
+/// A7 and C3 for a message answering a pending question that did not wait.
+async fn answer_card(
     tx: &mut Tx,
-    stored: stonetread_core::StoredMessage,
+    (question_row, question): (u64, QuestionRecord),
+    stored: StoredMessage,
     by: Option<&Author>,
     taken: &mut Taken,
-    shown: &mut Vec<stonetread_core::StoredMessage>,
 ) -> Res<()> {
-    let answers = match &stored.message.question_id {
-        Some(question_id) => tx
-            .question(question_id.as_str())
-            .await?
-            .filter(|(_, question)| {
-                !question.blocking && question.status == QuestionStatus::Pending
-            }),
-        None => None,
-    };
-    let Some((question_row, question)) = answers else {
-        if stored.visible {
-            shown.push(stored.clone());
-        }
-        taken.outcome.messages.push(stored);
-        return Ok(());
-    };
     // A7: who answered is the message's author, or the sender when it has none.
     let answered_by = stored.author.as_ref().or(by).map(|by| by.id().to_owned());
     let answer = Answer::reply(
@@ -335,7 +369,7 @@ async fn take_message(
     )
     .bind(Json(answer.to_stored()))
     .bind(answered_by)
-    .bind(tx.now)
+    .bind(time::OffsetDateTime::from(tx.now))
     .bind(stored.seq)
     .bind(question_row)
     .execute(&mut *tx.conn)
@@ -352,4 +386,124 @@ async fn take_message(
     };
     taken.continue_with(reader);
     Ok(())
+}
+
+pub(super) async fn record_response(
+    store: &MysqlStore,
+    input: ThreadInput,
+    request: stonetread_core::NewRun,
+    plan: EventPlan<'_>,
+) -> Res<stonetread_core::ResponseRecorded> {
+    let mut input = input;
+    let offered = input
+        .submission
+        .take()
+        .map(|s| crate::receipt::Offered::new(s, &input.tool_results))
+        .transpose()?;
+    let mut tx = input_scope(store, &input.scope).await?;
+    let result = async {
+        let key = crate::receipt::request_key(&request.run_id);
+        let existing = if offered.is_some() {
+            receipt(&mut tx, &key).await?
+        } else {
+            None
+        };
+        let input = record_in(&mut tx, input, plan).await?;
+        let response_run = if input.messages.is_empty() || existing.is_some() {
+            None
+        } else {
+            crate::checks::new_run(&request)?;
+            Some(crate::rules::reserved(
+                super::request::request_in(&mut tx, request.clone(), plan).await?,
+                offered.is_some(),
+            )?)
+        };
+        let mut target =
+            crate::receipt::Receipt::new(&request, &input, response_run.as_ref(), offered.as_ref());
+        if let Some(offered) = &offered {
+            let effects = offered.effects(&input);
+            if let Some(tool) = offered.settled_tool(&input) {
+                if let Some(prior) = receipt(&mut tx, &format!("t:{tool}")).await? {
+                    target.confirm_tool(&prior, offered, tool)?;
+                } else if let Some(old) = receipt(&mut tx, &format!("q:{tool}")).await?
+                    && !old.has_proof()
+                {
+                    return Err(stonetread_core::Error::invalid_argument(
+                        "client tool receipt predates verification",
+                    )
+                    .into());
+                }
+            }
+
+            if let Some(stored) = existing {
+                target = stored.replay(&target, offered, &effects)?;
+            } else {
+                for question in offered.closed_answers(&input) {
+                    let prior = receipt(&mut tx, &format!("q:{question}"))
+                        .await?
+                        .ok_or_else(|| Error::question_not_pending(&question.as_str().into()))?;
+                    prior.check_answer(&target, offered, &question)?;
+                }
+                if effects.is_empty()
+                    && let Some(retry) = offered.retry_key()
+                    && let Some(prior) = receipt(&mut tx, retry).await?
+                    && (prior.same_owner(&target) || !retry.starts_with("m:"))
+                {
+                    target = prior.follow(&target, offered, retry)?;
+                }
+                let pointer = crate::receipt::Entry::Effect {
+                    request: key.clone(),
+                };
+                for effect in effects {
+                    save_receipt(&mut tx, &effect, &pointer).await?;
+                }
+                save_receipt(
+                    &mut tx,
+                    &key,
+                    &crate::receipt::Entry::Request(target.clone()),
+                )
+                .await?;
+            }
+        }
+        Ok(stonetread_core::ResponseRecorded {
+            request_runs: target.runs,
+            input,
+            response_run,
+        })
+    }
+    .await;
+    tx.finish(result).await
+}
+
+async fn save_receipt(tx: &mut Tx, key: &str, entry: &crate::receipt::Entry) -> Res<()> {
+    sqlx::query(
+        "INSERT INTO st_response_receipts (scope_id, receipt_key, receipt) VALUES (?, ?, ?)",
+    )
+    .bind(tx.scope.id)
+    .bind(key)
+    .bind(Json(entry))
+    .execute(&mut *tx.conn)
+    .await?;
+    Ok(())
+}
+
+async fn receipt(tx: &mut Tx, key: &str) -> Res<Option<crate::receipt::Receipt>> {
+    use crate::receipt::Entry;
+    let mut at = key.to_owned();
+    for _ in 0..2 {
+        let item: Option<Json<Entry>> = sqlx::query_scalar(
+            "SELECT receipt FROM st_response_receipts WHERE scope_id=? AND receipt_key=?",
+        )
+        .bind(tx.scope.id)
+        .bind(&at)
+        .fetch_optional(&mut *tx.conn)
+        .await?;
+        match item.map(|entry| entry.0) {
+            Some(Entry::Request(receipt)) => return Ok(Some(receipt)),
+            Some(Entry::Effect { request }) => at = request,
+            None if at == key => return Ok(None),
+            None => break,
+        }
+    }
+    Err(Error::internal("response receipt has no request record").into())
 }

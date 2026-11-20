@@ -1,0 +1,333 @@
+//! Signature groups for store wrappers. Plain delegation and counting happen
+//! before the underlying future is polled. Methods with additional behavior
+//! stay explicit in each wrapper.
+
+#[doc(hidden)]
+pub use serde_json::Value as JsonValue;
+#[doc(hidden)]
+pub use time::UtcDateTime;
+
+/// Forwards groups of [`Store`](crate::Store) methods to an inner store field.
+/// An optional hook receives the method name immediately before forwarding.
+///
+/// Inside a `Store` implementation, `forward_store_methods!((inner); reads);`
+/// forwards the ordinary reads. Use `(inner, count)` to call `self.count(name)`
+/// first. Implement intercepted methods explicitly instead of forwarding their
+/// group. The groups are `event_writes`, `run_state`, `sweeps`, `observers`,
+/// `grants`, `thread_admin`, `reads`, `maintenance` and `event_pages`.
+#[macro_export]
+macro_rules! forward_store_methods {
+    ($receiver:tt; $($group:ident),+ $(,)?) => {
+        $($crate::forward_store_methods!(@group $receiver $group);)+
+    };
+    (@methods $receiver:tt; $(fn $name:ident $(<$lt:lifetime>)? (& $($borrow:lifetime)? self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty;)+) => {
+        $($crate::forward_store_methods!(@method $receiver; fn $name $(<$lt>)? (& $($borrow)? self $(, $arg: $ty)*) -> $ret);)+
+    };
+    (@method ($inner:ident $(, $hook:ident)?); fn $name:ident $(<$lt:lifetime>)? (& $($borrow:lifetime)? self $(, $arg:ident: $ty:ty)*) -> $ret:ty) => {
+        fn $name $(<$lt>)? (& $($borrow)? self $(, $arg: $ty)*) -> $ret {
+            $(self.$hook(stringify!($name));)?
+            self.$inner.$name($($arg),*)
+        }
+    };
+    (@group $receiver:tt event_writes) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn request_run<'a>(
+                &'a self,
+                request: $crate::NewRun,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::RunRequested>;
+            fn record_input<'a>(
+                &'a self,
+                input: $crate::ThreadInput,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::InputOutcome>;
+            fn record_response<'a>(
+                &'a self,
+                input: $crate::ThreadInput,
+                agent: $crate::AgentKey,
+                candidate_run_id: $crate::RunId,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::ResponseRecorded>;
+            fn cancel<'a>(
+                &'a self,
+                target: $crate::CancelTarget,
+                client_tool_timeout: ::std::time::Duration,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::CancelOutcome>;
+            fn expire_question<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+                question_id: &'a $crate::QuestionId,
+                client_tool_timeout: ::std::time::Duration,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, Option<$crate::ExpiredQuestion>>;
+            fn start_run<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                start: $crate::RunStartWrite,
+            ) -> $crate::StoreFuture<'a, $crate::StartOutcome>;
+            fn write_step<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                step: $crate::StepWrite,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<$crate::StepWritten>>;
+            fn update_tool_calls<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                updates: Vec<$crate::ToolCallUpdate>,
+                events: Vec<$crate::EventDraft>,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<Vec<bool>>>;
+            fn post_question<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                post: $crate::PostQuestion,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<$crate::PostedQuestion>>;
+            fn flush_events(
+                &self,
+                batches: Vec<$crate::EventBatch>,
+            ) -> $crate::StoreFuture<'_, Vec<$crate::Fenced<$crate::EventRange>>>;
+            fn finish_run<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                finish: $crate::RunFinish,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<$crate::RunFinished>>;
+            fn delete_thread<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::CancelOutcome>;
+        );
+    };
+    (@group $receiver:tt run_state) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn now(&self) -> $crate::StoreFuture<'_, $crate::store_forward::UtcDateTime>;
+            fn cancel_requests<'a>(&'a self, runs: &'a [$crate::RunRef]) -> $crate::StoreFuture<'a, Vec<$crate::RunRef>>;
+            fn take_over<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                lease_owner: &'a str,
+                lease_duration: ::std::time::Duration,
+            ) -> $crate::StoreFuture<'a, Option<$crate::RunRecord>>;
+            fn renew_leases<'a>(
+                &'a self,
+                lease_owner: &'a str,
+                runs: &'a [($crate::RunRef,
+                u32)],
+                lease_duration: ::std::time::Duration,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::LeaseState>>;
+            fn release_run<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                lease_owner: &'a str,
+                attempt: u32,
+                how: $crate::Release,
+            ) -> $crate::StoreFuture<'a, ()>;
+            fn prepare_run<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                preparation: $crate::RunPreparation,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<$crate::Prepared>>;
+            fn begin_step<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                step: $crate::StepStart,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<$crate::StepInput>>;
+            fn start_tool_calls<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                calls: Vec<$crate::ToolCallStart>,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<Vec<$crate::ToolCallStarted>>>;
+            fn save_compaction<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                compaction: $crate::NewCompaction,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<()>>;
+            fn start_model_call<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                call: $crate::ModelCallStart,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<u64>>;
+            fn finish_model_call<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                finish: $crate::ModelCallFinish,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<()>>;
+        );
+    };
+    (@group $receiver:tt sweeps) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn startable_runs(&self, limit: u32) -> $crate::StoreFuture<'_, Vec<$crate::RunRef>>;
+            fn expired_leases(
+                &self,
+                grace: ::std::time::Duration,
+                limit: u32,
+            ) -> $crate::StoreFuture<'_, Vec<$crate::RunRef>>;
+            fn expired_questions(
+                &self,
+                limit: u32,
+            ) -> $crate::StoreFuture<'_, Vec<($crate::ExecutionScope, $crate::QuestionId)>>;
+            fn threads_to_prune(
+                &self,
+                older_than: ::std::time::Duration,
+                limit: u32,
+            ) -> $crate::StoreFuture<'_, Vec<$crate::ExecutionScope>>;
+            fn prune_events<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+                older_than: ::std::time::Duration,
+                max_rows: u32,
+            ) -> $crate::StoreFuture<'a, $crate::PruneOutcome>;
+        );
+    };
+    (@group $receiver:tt observers) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn due_observers(&self, limit: u32) -> $crate::StoreFuture<'_, Vec<$crate::ObserverRow>>;
+            fn due_observers_for<'a>(
+                &'a self,
+                names: &'a [String],
+                limit: u32,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::ObserverRow>>;
+            fn claim_observer<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                observer: &'a str,
+                hold_for: ::std::time::Duration,
+            ) -> $crate::StoreFuture<'a, bool>;
+            fn observer_delivered<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                observer: &'a str,
+            ) -> $crate::StoreFuture<'a, ()>;
+            fn observer_failed<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                observer: &'a str,
+                error: &'a str,
+                retry_in: Option<::std::time::Duration>,
+            ) -> $crate::StoreFuture<'a, ()>;
+            fn undelivered_observers(&self) -> $crate::StoreFuture<'_, u64>;
+        );
+    };
+    (@group $receiver:tt grants) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn find_grant<'a>(
+                &'a self,
+                lookup: &'a $crate::GrantLookup,
+            ) -> $crate::StoreFuture<'a, Option<$crate::Grant>>;
+            fn grants<'a>(&'a self, query: &'a $crate::GrantQuery) -> $crate::StoreFuture<'a, Vec<$crate::Grant>>;
+            fn put_grant(&self, grant: $crate::NewGrant) -> $crate::StoreFuture<'_, $crate::Grant>;
+            fn revoke_grant<'a>(
+                &'a self,
+                grant_id: $crate::GrantId,
+                by: &'a $crate::Author,
+            ) -> $crate::StoreFuture<'a, bool>;
+        );
+    };
+    (@group $receiver:tt thread_admin) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn archive_thread<'a>(&'a self, thread_id: &'a $crate::ExecutionScope) -> $crate::StoreFuture<'a, ()>;
+            fn purge_thread<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+                max_rows: u32,
+            ) -> $crate::StoreFuture<'a, bool>;
+        );
+    };
+    (@group $receiver:tt reads) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn scope_state<'a>(
+                &'a self,
+                scope: &'a $crate::ExecutionScope,
+            ) -> $crate::StoreFuture<'a, Option<$crate::store_forward::JsonValue>>;
+            fn thread<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+            ) -> $crate::StoreFuture<'a, Option<$crate::ThreadRecord>>;
+            fn thread_heads<'a>(
+                &'a self,
+                thread_ids: &'a [$crate::ExecutionScope],
+            ) -> $crate::StoreFuture<'a, Vec<$crate::ThreadHead>>;
+            fn thread_activity<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+            ) -> $crate::StoreFuture<'a, $crate::ThreadActivity>;
+            fn conversation<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+            ) -> $crate::StoreFuture<'a, $crate::StoredConversation>;
+            fn run<'a>(&'a self, run: &'a $crate::RunRef) -> $crate::StoreFuture<'a, Option<$crate::RunRecord>>;
+            fn runs<'a>(&'a self, query: &'a $crate::RunQuery) -> $crate::StoreFuture<'a, Vec<$crate::RunRecord>>;
+            fn messages<'a>(
+                &'a self,
+                query: &'a $crate::MessageQuery,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::StoredMessage>>;
+            fn tool_calls<'a>(
+                &'a self,
+                query: &'a $crate::ToolCallQuery,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::ToolCallRecord>>;
+            fn questions<'a>(
+                &'a self,
+                query: &'a $crate::QuestionQuery,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::QuestionRecord>>;
+            fn latest_compaction<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+                agent: &'a $crate::AgentKey,
+            ) -> $crate::StoreFuture<'a, Option<$crate::CompactionRecord>>;
+            fn model_calls<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::ModelCallRecord>>;
+            fn events<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+                after_seq: u64,
+                through_seq: Option<u64>,
+                limit: u32,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::StoredEvent>>;
+            fn run_summaries<'a>(
+                &'a self,
+                query: &'a $crate::RunSummaryQuery,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::RunSummary>>;
+        );
+    };
+    (@group $receiver:tt maintenance) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn prune_history(
+                &self,
+                inactive_grants_before: Option<$crate::store_forward::UtcDateTime>,
+                completed_model_calls_before: Option<$crate::store_forward::UtcDateTime>,
+                max_rows: u32,
+            ) -> $crate::StoreFuture<'_, u32>;
+            fn purge_standalone<'a>(
+                &'a self,
+                root: &'a $crate::RunId,
+                finished_before: $crate::store_forward::UtcDateTime,
+                max_rows: u32,
+            ) -> $crate::StoreFuture<'a, bool>;
+        );
+    };
+    (@group $receiver:tt event_pages) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn event_page<'a>(
+                &'a self,
+                scope: &'a $crate::ExecutionScope,
+                after_seq: u64,
+                through_seq: Option<u64>,
+                limit: u32,
+                byte_limit: usize,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::StoredEvent>>;
+        );
+    };
+}

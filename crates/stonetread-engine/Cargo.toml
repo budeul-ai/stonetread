@@ -1,4 +1,5 @@
 [package]
+build = "../../scripts/mysql-test-cfg.rs"
 name = "stonetread-engine"
 description = "StoneTread's run lifecycle: queueing, ownership, writes, pacing, observers."
 version.workspace = true
@@ -9,13 +10,14 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-# TestControl and manual ticks, for this crate's tests and for stonetread::testing (phase 7).
+# TestControl and manual ticks for engine tests and stonetread::testing.
 testing = []
 
 [dependencies]
-chrono.workspace = true
+time.workspace = true
 futures.workspace = true
 json-patch.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 stonetread-core.workspace = true

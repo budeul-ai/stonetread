@@ -1,4 +1,4 @@
-//! Reading an SSE body into `(id, event)` pairs (phase 7 brief 3.3 item 4).
+//! Reading an SSE body into `(id, event)` pairs.
 
 use stonetread::agui::Event;
 

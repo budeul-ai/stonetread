@@ -1,0 +1,157 @@
+"""The atomic single-agent path returns one open subscription, including on replay."""
+import datetime
+from collections import UserDict
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+from typing import Any
+
+import pytest
+
+from stonetread import Agent, MemoryStore, Runtime, ThreadSnapshot
+from stonetread.testing import ScriptedProvider, Text
+
+
+@pytest.mark.asyncio
+async def test_respond_replay_reads_the_same_committed_response() -> None:
+    provider = ScriptedProvider([Text("hello")])
+    request = {
+        "threadId": "t", "runId": "client", "messages": [{"id": "m", "role": "user", "content": "hi"}],
+        "tools": [], "context": [], "forwardedProps": {}, "state": {},
+    }
+    async with Runtime(store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]) as rt:
+        stream = await rt.respond("t", "a", request, by="user:1", after=0)
+        assert [f.event["type"] async for f in stream][-1] == "RUN_FINISHED"
+        replay = await rt.respond("t", "a", request, by="user:1", after=0)
+        chunks = replay.as_sse()
+        with pytest.raises(RuntimeError):
+            replay.as_sse()
+        assert b"RUN_FINISHED" in b"".join([chunk async for chunk in chunks])
+        await chunks.aclose()
+        stored = await rt.stored_messages("t")
+        assert [m.content for m in stored] == ["hi", "hello"]
+        assert all(m.created_at.tzinfo is datetime.timezone.utc for m in stored)
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping", [dict, UserDict, MappingProxyType])
+async def test_public_agui_input_accepts_mappings(
+    mapping: Callable[[dict[str, Any]], Mapping[str, Any]],
+) -> None:
+    provider = ScriptedProvider([Text("first"), Text("second")])
+    body = {
+        "threadId": "received", "runId": "client", "messages": [{"id": "m", "role": "user", "content": "hi"}],
+        "tools": [], "context": [], "forwardedProps": {}, "state": MappingProxyType({"values": UserDict({"n": 1})}),
+    }
+    spec = {"name": "client", "description": "Runs on the client", "parameters": MappingProxyType({"type": "object"})}
+    async with Runtime(store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]) as rt:
+        received = await rt.receive("received", mapping(body), by="user:1")
+        assert [message.id for message in received.messages] == ["m"]
+        run = await rt.run("received", "a", client_tools=[mapping(spec)])
+        assert (await run.wait()).text == "first"
+        assert "client" in provider.requests[0].tool_names
+
+        response = await rt.respond("responded", "a", mapping({**body, "threadId": "responded"}), by="user:1", after=0)
+        assert [frame.event["type"] async for frame in response][-1] == "RUN_FINISHED"
+        snapshot: ThreadSnapshot = await rt.snapshot("responded")
+        assert isinstance(snapshot, dict)
+        assert snapshot["threadId"] == "responded"
+        assert snapshot["pendingQuestions"] == []
+        assert [message["content"] for message in snapshot["messages"]] == ["hi", "second"]
+
+        with pytest.raises(TypeError, match=r"request\['state'\]"):
+            await rt.receive("received", mapping({**body, "state": MappingProxyType({"invalid": object()})}), by="user:1")
+        with pytest.raises(TypeError, match=r"client_tools\[0\]\['parameters'\]"):
+            await rt.run("received", "a", client_tools=[mapping({**spec, "parameters": MappingProxyType({"invalid": object()})})])
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_frame_read_resumes_at_the_same_frame_and_close_releases_it() -> None:
+    import asyncio
+
+    from stonetread import Stream
+
+    loop = asyncio.get_running_loop()
+    first: asyncio.Future[int] = loop.create_future()
+    second: asyncio.Future[int] = loop.create_future()
+    started = asyncio.Event()
+    reads = iter((first, second))
+
+    def native_read() -> asyncio.Future[int]:
+        started.set()
+        return next(reads)
+
+    async def native_close() -> None:
+        second.set_exception(StopAsyncIteration())
+
+    stream = Stream(native_read, native_close)
+    waiter = asyncio.ensure_future(anext(stream))
+    await started.wait()
+    with pytest.raises(RuntimeError, match="already has a reader"):
+        await anext(stream)
+    first.set_result(1)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert await anext(stream) == 1
+
+    started.clear()
+    waiter = asyncio.ensure_future(anext(stream))
+    await started.wait()
+    await stream.aclose()
+    with pytest.raises(StopAsyncIteration):
+        await waiter
+    assert second.done()
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_foreign_loop_cannot_take_or_close_an_open_response() -> None:
+    import asyncio
+
+    provider = ScriptedProvider([Text("ok")])
+    request = {
+        "threadId": "t", "runId": "r", "messages": [{"id": "m", "role": "user", "content": "hi"}],
+        "context": [], "tools": [], "state": {}, "forwardedProps": {},
+    }
+    async with Runtime(store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]) as rt:
+        stream = await rt.respond("t", "a", request, by="user:1", after=0)
+
+        async def use_foreign_loop() -> None:
+            with pytest.raises(RuntimeError, match="original event loop"):
+                await anext(stream)
+            with pytest.raises(RuntimeError, match="original event loop"):
+                await stream.aclose()
+            with pytest.raises(RuntimeError, match="original event loop"):
+                stream.as_sse()
+
+        await asyncio.to_thread(asyncio.run, use_foreign_loop())
+        assert b"RUN_FINISHED" in b"".join([part async for part in stream.as_sse()])
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_versioned_post_keeps_the_sdk_run_identity_and_readiness() -> None:
+    runtime = Runtime(
+        store=MemoryStore(), model_providers=[ScriptedProvider([Text("hello")])],
+        agents=[Agent("a", model="scripted")], store_write_timeout=5, store_retry_for=2,
+        max_parallel_tools=2, retired_observers=["old-feed"],
+    )
+    assert not runtime.is_ready()
+    async with runtime:
+        assert runtime.is_ready()
+        status = await runtime.worker_status()
+        assert status.ready and status.held_runs == 0 and status.tail_read_retries == 0
+        assert await runtime.prune_history(max_rows=1) == 0
+        body = {"threadId": "t", "runId": "sdk-1", "protocolVersion": "1.0",
+                "messages": [{"id": "user-1", "role": "user", "content": "hi"}],
+                "tools": [], "context": [], "forwardedProps": {}, "state": {}}
+        for wire_id in ("sdk-1", "sdk-1", "sdk-2"):
+            body["runId"] = wire_id
+            stream = await runtime.respond("t", "a", body, by="user:1")
+            frames = [frame.event async for frame in stream]
+            assert frames[0]["runId"] == frames[-1]["runId"] == wire_id
+            assert frames[-1]["type"] == "RUN_FINISHED"
+    assert not runtime.is_ready()

@@ -12,7 +12,7 @@
 //!
 //! ```
 //! use serde_json::json;
-//! use stonetread_core::{Agent, Gate, Tool, ToolError};
+//! use stonetread_core::{Agent, GateDecision, Tool, ToolError};
 //!
 //! let weather = Tool::builder("weather")
 //!     .description("Tells the weather in a city.")
@@ -26,8 +26,8 @@
 //!         Ok::<_, ToolError>(format!("It is sunny in {city}."))
 //!     })
 //!     .gate(|arguments, _cx| match arguments["city"].as_str() {
-//!         Some(_) => Gate::Open,
-//!         None => Gate::deny("a city is needed"),
+//!         Some(_) => GateDecision::Open,
+//!         None => GateDecision::deny("a city is needed"),
 //!     });
 //!
 //! let agent = Agent::builder("assistant")
@@ -54,6 +54,9 @@ pub mod question;
 pub mod run;
 pub mod skill;
 pub mod store;
+#[doc(hidden)]
+pub mod store_forward;
+mod timestamp;
 pub mod tool;
 pub mod toolset;
 
@@ -62,7 +65,8 @@ pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 
 pub use agent::{
     Agent, AgentBuilder, AgentResolver, AgentSnapshot, BuiltinContextSource, ContextAddition,
-    ContextSource, Instruction, RecentRuns, RunFinishedHandler, RunStart, ToolsetSnapshot,
+    ContextSource, Instruction, RecentRuns, RunFinishedHandler, RunStart, SkillToolset,
+    ToolsetSnapshot,
 };
 pub use error::{
     ContextError, Error, ErrorCode, GateError, ObserverError, ResolveError, Result, ToolError,
@@ -72,10 +76,11 @@ pub use event::{
     EventDraft, EventPlan, EventTranslator, ReadBackBase, RunEvent, RunScope, StoredEvent,
     ThreadMoment, ThreadNews, WireOutcome,
 };
-pub use gate::{AppGateFn, Ask, Gate, MayAnswerFn, Remember, RememberOffer};
+pub use gate::{AppGateFn, Ask, GateDecision, MayAnswerFn, Remember, RememberOffer};
 pub use grant::{Grant, GrantLookup, GrantQuery, NewGrant, check_grant_key};
 pub use id::{
-    AgentKey, Author, GrantId, MAX_ID_LEN, MessageId, QuestionId, RunId, ThreadId, ToolCallId,
+    AgentKey, Author, ExecutionScope, GrantId, MAX_ID_LEN, MessageId, QuestionId, RunId, ThreadId,
+    ToolCallId,
 };
 pub use limits::MAX_ACCOUNT_LEN;
 pub use message::{Activity, Message, Role, StoredMessage};
@@ -97,21 +102,24 @@ pub use run::{
     FinishedRun, Outcome, RunRequest, RunResult, RunStatus, RunSummary, RunSummaryQuery,
     StoredRunRequest, Subscribe, SubscribeStart,
 };
-pub use skill::{Skill, SkillBuilder, SkillContent, SkillFile, SkillSnapshot};
+pub use skill::{
+    Skill, SkillBuilder, SkillContent, SkillFile, SkillSnapshot, load_skills_from_dir,
+};
 pub use store::{
     CancelOutcome, CancelTarget, ClockOffset, ClosedQuestions, CompactionRecord, EventBatch,
     EventRange, ExpiredQuestion, Fence, Fenced, InputOutcome, IntoStore, LeaseState, MessageQuery,
     ModelCallFinish, ModelCallPurpose, ModelCallRecord, ModelCallStart, NewCompaction, NewQuestion,
     NewRun, NewToolCall, NotStartable, ObserverRow, PostQuestion, Prepared, PruneOutcome,
-    QuestionQuery, QuestionRecord, Release, RequestOutcome, RunFinish, RunFinished, RunPreparation,
-    RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite, RunTotals, StartOutcome, StepInput,
-    StepStart, StepWrite, StepWritten, Store, StoreFuture, StoredConversation, ThreadActivity,
-    ThreadHead, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart,
-    ToolCallStarted, ToolCallUpdate,
+    QuestionMessage, QuestionQuery, QuestionRecord, Release, RequestOutcome, ResponseRecorded,
+    ResponseSubmission, RunFinish, RunFinished, RunPreparation, RunQuery, RunRecord, RunRef,
+    RunRequested, RunStartWrite, RunTotals, StartOutcome, StepInput, StepStart, StepWrite,
+    StepWritten, Store, StoreFuture, StoredConversation, ThreadActivity, ThreadHead, ThreadInput,
+    ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
 };
 pub use tool::{
     AllowedBy, DataMap, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolBuilder, ToolCall,
-    ToolCallStatus, ToolContext, ToolContextParts, ToolEvent, ToolHost, ToolOutput, tools,
+    ToolCallStatus, ToolContext, ToolContextParts, ToolEvent, ToolHost, ToolOutput,
+    ToolPreparation, tools,
 };
 pub use toolset::{
     ToolAnnotations, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,

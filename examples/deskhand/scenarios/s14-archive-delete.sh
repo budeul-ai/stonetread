@@ -41,7 +41,7 @@ sleep 2
 echo "-- the sender's screen:"; grep -E 'TOOL_CALL_RESULT|RUN_FINISHED|RUN_ERROR|END|BROKEN|CUT' "$VAR/s14-d.out"
 echo "-- the watching screen:"; grep -E 'TOOL_CALL_RESULT|RUN_FINISHED|RUN_ERROR|END|BROKEN|CUT' "$VAR/s14-d-watch.out"
 kill $w 2>/dev/null
-echo "-- rows left: runs=$(sql "SELECT COUNT(*) FROM st_runs r JOIN st_threads t ON r.thread_id=t.id WHERE t.thread_key='$T'") messages=$(sql "SELECT COUNT(*) FROM st_messages m JOIN st_threads t ON m.thread_id=t.id WHERE t.thread_key='$T'") events=$(sql "SELECT COUNT(*) FROM st_events e JOIN st_threads t ON e.thread_id=t.id WHERE t.thread_key='$T'")"
+echo "-- rows left: runs=$(sql "SELECT COUNT(*) FROM st_runs r JOIN st_threads t ON r.scope_id=t.id WHERE t.thread_key='$T'") messages=$(sql "SELECT COUNT(*) FROM st_messages m JOIN st_threads t ON m.scope_id=t.id WHERE t.thread_key='$T'") events=$(sql "SELECT COUNT(*) FROM st_events e JOIN st_threads t ON e.scope_id=t.id WHERE t.thread_key='$T'")"
 effects "$T"
 sleep 8; echo "-- effects 8 s later (did the tool go on?)"; effects "$T"
 for path in "/threads/$T" "/threads/$T/events"; do

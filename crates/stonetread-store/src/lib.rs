@@ -19,6 +19,7 @@ mod finish;
 mod memory;
 #[cfg(feature = "mysql")]
 mod mysql;
+mod receipt;
 mod rules;
 #[cfg(any(feature = "testing", all(test, feature = "mysql")))]
 pub mod testing;

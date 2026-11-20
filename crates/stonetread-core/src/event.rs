@@ -6,13 +6,13 @@
 //! happens outside a run is [`ThreadNews`], translated inside the store's transaction by an
 //! [`EventPlan`].
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::UtcDateTime;
 
 use crate::JsonObject;
 use crate::error::ErrorCode;
-use crate::id::{Author, MessageId, RunId, ThreadId, ToolCallId};
+use crate::id::{Author, ExecutionScope, MessageId, RunId, ToolCallId};
 use crate::message::StoredMessage;
 use crate::question::{Interrupt, PendingQuestion, QuestionStatus};
 use crate::run::RunStatus;
@@ -215,7 +215,7 @@ pub struct StoredEvent {
     /// The event as it is sent.
     pub payload: Value,
     /// When it was stored, by the store's clock.
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcDateTime,
 }
 
 /// Something that happened outside the caller's own run and that the thread's subscribers
@@ -256,7 +256,7 @@ pub enum ThreadNews {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadMoment {
     /// The thread.
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     /// The run in progress (`st_threads.running_run_id`).
     pub running_run: Option<RunId>,
     /// Blocking approval, input and retry questions still pending in the thread after this
@@ -275,13 +275,18 @@ pub struct ThreadMoment {
 /// on anything: a slow plan holds every writer of that thread. It may be called once per try
 /// of the transaction (a store retries after a deadlock or a lock wait) and its result is used
 /// at most once, so it must be a pure function of the moment it is given.
+/// A store can call this more than once on transaction retry. Construct frames solely from
+/// the supplied moment. Do not perform I/O or reenter the store while its scope lock is held.
+/// Called while the scope transaction is held. Compute drafts from the supplied
+/// moment only. Re-entering the store or performing external effects can deadlock
+/// or repeat an effect when the transaction retries.
 pub type EventPlan<'a> = &'a (dyn Fn(&ThreadMoment) -> Vec<EventDraft> + Send + Sync);
 
 /// The run an internal event belongs to, as a translator is told it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunScope<'a> {
     /// The thread.
-    pub thread_id: &'a ThreadId,
+    pub scope: &'a ExecutionScope,
     /// The run.
     pub run_id: &'a RunId,
     /// The run's agent as its messages are signed: its key and display name.

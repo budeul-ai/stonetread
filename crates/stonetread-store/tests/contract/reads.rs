@@ -292,10 +292,10 @@ pub async fn rd3_runs_by_the_highest_input_first_made_before_a_time(h: &Harness)
 
 /// Two threads of `AGENT` with a summary each (`t-1`, then `t-2`), and one of `OTHER_AGENT`.
 async fn three_summaries(h: &Harness) {
-    for (thread_id, agent) in [("t-1", AGENT), ("t-2", AGENT), ("t-3", OTHER_AGENT)] {
-        let mut writer = running(h, thread_id, "r-1", agent, Some(KIM)).await;
+    for (scope, agent) in [("t-1", AGENT), ("t-2", AGENT), ("t-3", OTHER_AGENT)] {
+        let mut writer = running(h, scope, "r-1", agent, Some(KIM)).await;
         let done = stonetread_core::RunFinish {
-            summary: Some((format!("{thread_id}의 물음"), format!("{thread_id}의 답"))),
+            summary: Some((format!("{scope}의 물음"), format!("{scope}의 답"))),
             ..finish(RunStatus::Succeeded)
         };
         writer.finish(&*h.store, done).await;
@@ -304,7 +304,10 @@ async fn three_summaries(h: &Harness) {
 }
 
 fn summary_threads(summaries: &[stonetread_core::RunSummary]) -> Vec<&str> {
-    summaries.iter().map(|s| s.thread_id.as_str()).collect()
+    summaries
+        .iter()
+        .map(|s| s.scope.conversation_id().unwrap().as_str())
+        .collect()
 }
 
 /// A query with no list of threads (`None`, as `new()` makes it) reads the runs of any
@@ -356,33 +359,30 @@ pub async fn reads_run_summaries_with_an_empty_thread_list_read_nothing(h: &Harn
 /// `run_summaries` gives the summaries of an agent's succeeded runs in the given threads,
 /// newest first.
 pub async fn reads_run_summaries_newest_first(h: &Harness) {
-    for (thread_id, agent, status) in [
+    for (scope, agent, status) in [
         ("t-1", AGENT, RunStatus::Succeeded),
         ("t-2", AGENT, RunStatus::Succeeded),
         ("t-3", AGENT, RunStatus::Succeeded),
         ("t-4", AGENT, RunStatus::Failed),
         ("t-5", OTHER_AGENT, RunStatus::Succeeded),
     ] {
-        let mut writer = running(h, thread_id, "r-1", agent, Some(KIM)).await;
+        let mut writer = running(h, scope, "r-1", agent, Some(KIM)).await;
         let done = stonetread_core::RunFinish {
-            summary: Some((
-                format!("{thread_id}에서 물음"),
-                format!("{thread_id}에서 답"),
-            )),
+            summary: Some((format!("{scope}에서 물음"), format!("{scope}에서 답"))),
             ..finish(status)
         };
         writer.finish(&*h.store, done).await;
         h.advance(Duration::from_secs(1));
     }
-    let query = RunSummaryQuery::new().agent(AGENT).threads([
-        thread("t-1"),
-        thread("t-3"),
-        thread("t-4"),
-        thread("t-5"),
-    ]);
+    let query = RunSummaryQuery::new()
+        .agent(AGENT)
+        .threads(["t-1", "t-3", "t-4", "t-5"]);
     let summaries = h.store.run_summaries(&query).await.unwrap();
 
-    let threads: Vec<&str> = summaries.iter().map(|s| s.thread_id.as_str()).collect();
+    let threads: Vec<&str> = summaries
+        .iter()
+        .map(|s| s.scope.conversation_id().unwrap().as_str())
+        .collect();
     assert_eq!(threads, ["t-3", "t-1"]);
     assert_eq!(summaries[0].response, "t-3에서 답");
     assert_eq!(summaries[0].agent, AGENT);
@@ -392,7 +392,7 @@ pub async fn reads_run_summaries_newest_first(h: &Harness) {
         .await
         .unwrap();
     assert_eq!(limited.len(), 1);
-    assert_eq!(limited[0].thread_id, thread("t-3"));
+    assert_eq!(limited[0].scope, thread("t-3"));
 }
 
 /// RD8: `conversation` gives the thread row, its visible messages as `messages` gives them,
@@ -469,21 +469,21 @@ pub async fn rd4_thread_heads_leave_unknown_threads_out(h: &Harness) {
     h.store.delete_thread(&thread("t-3"), &quiet).await.unwrap();
     let asked = [thread("t-2"), thread("t-9"), thread("t-1"), thread("t-3")];
     let mut heads = h.store.thread_heads(&asked).await.unwrap();
-    heads.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+    heads.sort_by(|a, b| a.scope.cmp(&b.scope));
 
     assert_eq!(heads.len(), 3);
     assert_eq!(
         heads[..2],
         [
             ThreadHead {
-                thread_id: thread("t-1"),
+                scope: thread("t-1"),
                 last_event_seq: 4,
                 last_pruned_event_seq: 0,
                 running_run: Some("r-1".into()),
                 deleted_at: None,
             },
             ThreadHead {
-                thread_id: thread("t-2"),
+                scope: thread("t-2"),
                 last_event_seq: 0,
                 last_pruned_event_seq: 0,
                 running_run: None,
@@ -491,7 +491,7 @@ pub async fn rd4_thread_heads_leave_unknown_threads_out(h: &Harness) {
             },
         ]
     );
-    assert_eq!(heads[2].thread_id, thread("t-3"));
+    assert_eq!(heads[2].scope, thread("t-3"));
     assert!(heads[2].deleted_at.is_some());
     purge_all(h, "t-3", 100).await;
     let purged = h.store.thread_heads(&[thread("t-3")]).await.unwrap();
@@ -518,7 +518,7 @@ pub async fn rd5_revoking_what_is_not_live_is_false(h: &Harness) {
         .put_grant(
             NewGrant::new(AGENT, "mail.send")
                 .requested_by(KIM)
-                .thread(&thread("t-1"))
+                .thread(&ThreadId::from("t-1"))
                 .granted_by(KIM),
         )
         .await

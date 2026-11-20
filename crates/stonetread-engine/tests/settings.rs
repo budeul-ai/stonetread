@@ -1,7 +1,6 @@
 //! Group 4.13: settings and the builder (api.md "`Runtime`": what `build()` refuses).
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,

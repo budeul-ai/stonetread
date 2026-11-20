@@ -1,22 +1,29 @@
-"""The `@tool` decorator (phase 9 brief 3.5): a `Tool` from a function, its schema read from the
-type hints, its description from the docstring, its arguments checked before each call.
+"""The `@tool` decorator builds a `Tool` from a Python function. It reads schema types from
+type hints and the description from the docstring, and validates arguments before each call.
 """
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
+import logging
 import sys
-import types
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, overload
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from enum import Enum
+from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
+from typing import Any, Literal, Protocol, overload
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from . import _native
 from ._errors import ToolError
 from ._invoke import is_async
-from ._native import Gate, Tool, ToolContext
+from ._native import GateDecision, Tool, ToolContext
 
 __all__ = ["tool"]
 
@@ -109,6 +116,11 @@ class _Reader:
     def shape(self, hint: object, parameter: str, *, in_list: bool = False) -> _Shape:
         origin = typing.get_origin(hint)
         args = typing.get_args(hint)
+        if origin is typing.Annotated:
+            inner = self.shape(args[0], parameter, in_list=in_list)
+            description = next((meta for meta in args[1:] if isinstance(meta, str)), None)
+            schema = inner.schema if description is None else {**inner.schema, "description": description}
+            return _Shape(schema, inner.optional, inner.check)
         if hint is str:
             return _STR
         if hint is bool:
@@ -121,7 +133,7 @@ class _Reader:
             return _Shape({}, False, _any_check)
         if hint is dict or (origin is dict and args == (str, Any)):
             return _Shape({"type": "object"}, False, _object_check)
-        if origin in (typing.Union, types.UnionType):
+        if origin is typing.Union:
             others = [a for a in args if a is not type(None)]
             if len(others) != 1 or len(others) == len(args):
                 raise self.refuse(parameter, hint, "a union other than T | None")
@@ -176,7 +188,7 @@ class _Reader:
     def model(self, model: Any, parameter: str) -> _Shape:
         schema = dict(model.model_json_schema())
         for name, definition in schema.pop("$defs", {}).items():
-            # The nested references are "#/$defs/<Name>" from the document root (brief 3.5).
+            # The nested references are "#/$defs/<Name>" from the document root.
             if name in self.defs and self.defs[name] != definition:
                 raise TypeError(
                     f"the tool {self.tool_name!r} uses two models that both define {name!r} "
@@ -223,7 +235,7 @@ class _Parameter:
 
 def _checker(tool_name: str, parameters: list[_Parameter]) -> Callable[[Any], dict[str, Any]]:
     """Checks a call's arguments against the parameters; returns the keyword arguments, or raises
-    `ToolError` with one line per problem in the macro's frame (brief 3.5)."""
+    `ToolError` with one line per problem in the macro's frame."""
     frame = f"the arguments do not fit the tool `{tool_name}`:"
     names = [p.name for p in parameters]
     takes = "takes " + ", ".join(f"`{name}`" for name in names) if names else "takes no arguments"
@@ -248,6 +260,7 @@ def _checker(tool_name: str, parameters: list[_Parameter]) -> Callable[[Any], di
                 # Left out (or null for a parameter with a default): Python's default applies;
                 # a `T | None` without one gets None.
                 if p.default is not inspect.Parameter.empty:
+                    kwargs[p.name] = p.default
                     continue
                 if p.shape.optional:
                     kwargs[p.name] = None
@@ -267,7 +280,7 @@ def _hints(f: Callable[..., Any], name: str, scope: dict[str, Any]) -> dict[str,
     same function as the tool is found even when the hints are strings (`from __future__ import
     annotations`)."""
     try:
-        return typing.get_type_hints(f, localns=scope)
+        return typing.get_type_hints(f, localns=scope, include_extras=True)
     except NameError as error:
         raise TypeError(
             f"a type hint of the tool {name!r} names {error.name!r}, which is not defined where the "
@@ -275,13 +288,70 @@ def _hints(f: Callable[..., Any], name: str, scope: dict[str, Any]) -> dict[str,
         ) from None
 
 
-def _make(
-    f: Callable[..., Any],
+def _authorization_value(value: Any) -> Any:
+    """Represent the bound values a later gate must authorize again after an approval."""
+    kind = type(value)
+    if value is None or kind in (bool, int, float, str):
+        return value
+    name = f"{kind.__module__}.{kind.__qualname__}"
+    if isinstance(value, Enum):
+        return [name, value.name, _authorization_value(value.value)]
+    if kind in (list, tuple):
+        return [name, [_authorization_value(item) for item in value]]
+    if kind is dict:
+        # Preserve iteration order, which the tool may use.
+        return [name, [[_authorization_value(k), _authorization_value(v)] for k, v in value.items()]]
+    if kind in (set, frozenset):
+        items = sorted(json.dumps(_authorization_value(item), allow_nan=False) for item in value)
+        return [name, items]
+    if kind is bytes:
+        return [name, value.hex()]
+    if kind in (PurePosixPath, PureWindowsPath, PosixPath, WindowsPath):
+        return [name, str(value)]
+    # These exact optional dependency types have stable representations. An application
+    # subclass may add state or override its serializer and still needs to fail closed.
+    pydantic = sys.modules.get("pydantic")
+    core = sys.modules.get("pydantic_core")
+    if pydantic is not None:
+        if kind in (getattr(pydantic, "SecretStr", None), getattr(pydantic, "SecretBytes", None)):
+            return [name, _authorization_value(value.get_secret_value())]
+        if kind.__module__ == "pydantic.networks" and getattr(pydantic, kind.__name__, None) is kind:
+            if isinstance(value, pydantic.AnyUrl):
+                return [name, str(value)]
+    if core is not None and kind in (getattr(core, "Url", None), getattr(core, "MultiHostUrl", None)):
+        return [name, str(value)]
+    if kind in (datetime, time):
+        if core is not None and type(value.tzinfo) is getattr(core, "TzInfo", None):
+            return [name, value.isoformat(), value.fold, value.tzname()]
+        if value.tzinfo is not None and type(value.tzinfo) not in (timezone, ZoneInfo):
+            raise TypeError("a tool argument uses an unsupported timezone")
+        return [name, value.isoformat(), value.fold, repr(value.tzinfo)]
+    if kind in (date, timedelta, Decimal, UUID):
+        return [name, str(value)]
+    if _is_model(kind):
+        # Inspect the bound model state without invoking user-defined serializers.
+        return [
+            name,
+            _authorization_value(value.__dict__),
+            _authorization_value(getattr(value, "__pydantic_extra__", None)),
+            _authorization_value(getattr(value, "__pydantic_private__", None)),
+            _authorization_value(getattr(value, "__pydantic_fields_set__", None)),
+        ]
+    raise TypeError(f"{name} is not supported in a tool's checked arguments")
+
+
+def _authorization_fingerprint(arguments: dict[str, Any]) -> str:
+    content = json.dumps(_authorization_value(arguments), allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(content.encode("ascii")).hexdigest()
+
+
+def _make[F: Callable[..., Any]](
+    f: F,
     approval: bool,
-    gate: Callable[[dict[str, Any], ToolContext], Gate] | None,
+    gate: Callable[[dict[str, Any], ToolContext], GateDecision] | None,
     idempotent: bool,
     scope: dict[str, Any],
-) -> Tool:
+) -> Tool[F]:
     if isinstance(f, Tool):
         raise TypeError("this is a Tool already: @tool is written once")
     if isinstance(f, type) or not callable(f):
@@ -294,18 +364,23 @@ def _make(
         raise TypeError("a @tool needs a docstring: it is the description the model reads")
     if gate is not None:
         if not callable(gate):
-            raise TypeError(f"gate= is a function (args, ctx) -> Gate, not {type(gate).__name__}")
+            raise TypeError(f"gate= is a function (args, ctx) -> GateDecision, not {type(gate).__name__}")
         if is_async(gate):
             raise TypeError(
                 "gate= is a plain def: it decides at once from its arguments and may not await "
-                "(no I/O, no locks); ask a person with Gate.approval, or check in the tool itself"
+                "(no I/O, no locks); ask a person with GateDecision.approval, or check in the tool itself"
             )
     signature = inspect.signature(f)
     parameters = list(signature.parameters.values())
     if parameters and parameters[0].name == "self":
         raise TypeError(f"@tool decorates a function, not a method: {name} takes self")
     hints = _hints(f, name, scope)
-    takes_ctx = bool(parameters) and hints.get(parameters[0].name) is ToolContext
+    def context_hint(hint: Any) -> bool:
+        if typing.get_origin(hint) is typing.Annotated:
+            hint = typing.get_args(hint)[0]
+        return hint is ToolContext
+
+    takes_ctx = bool(parameters) and context_hint(hints.get(parameters[0].name))
     if takes_ctx:
         parameters = parameters[1:]
     reader = _Reader(name)
@@ -323,7 +398,7 @@ def _make(
                 f"the parameter {p.name!r} of the tool {name!r} has no type hint: "
                 "the model is told the argument's type from it"
             )
-        if hints[p.name] is ToolContext:
+        if context_hint(hints[p.name]):
             raise TypeError(f"the ToolContext of the tool {name!r} is its first parameter")
         shape = reader.shape(hints[p.name], p.name)
         properties[p.name] = shape.schema
@@ -342,11 +417,15 @@ def _make(
         schema["$defs"] = reader.defs
     check = _checker(name, read)
 
+    def bound_args(ctx: ToolContext, arguments: Any) -> dict[str, Any]:
+        bound = ctx._prepared_arguments()
+        return bound if bound is not None else check(arguments)
+
     call: Callable[[ToolContext, Any], Any]
     if is_async(f):
 
         async def call_async(ctx: ToolContext, arguments: Any) -> Any:
-            kwargs = check(arguments)
+            kwargs = bound_args(ctx, arguments)
             if takes_ctx:
                 return await f(ctx, **kwargs)
             return await f(**kwargs)
@@ -355,7 +434,7 @@ def _make(
     else:
 
         def call_plain(ctx: ToolContext, arguments: Any) -> Any:
-            kwargs = check(arguments)
+            kwargs = bound_args(ctx, arguments)
             if takes_ctx:
                 return f(ctx, **kwargs)
             return f(**kwargs)
@@ -365,19 +444,28 @@ def _make(
     call.__qualname__ = getattr(f, "__qualname__", name)
 
     tool_gate = None
-    if gate is not None:
+    if gate is not None or approval:
         user_gate = gate
 
-        def tool_gate(arguments: Any, ctx: ToolContext) -> Gate:
-            # Arguments that do not fit open the gate: the call then fails before the function
-            # runs (phase 7 6.18).
+        def tool_gate(arguments: Any, ctx: ToolContext) -> GateDecision:
             try:
-                check(arguments)
-            except ToolError:
-                return Gate.open()
-            return user_gate(arguments, ctx)
+                bound = check(arguments)
+            except ToolError as error:
+                return GateDecision.deny(str(error))
+            decision = GateDecision.open() if user_gate is None else user_gate(bound, ctx)
+            if not isinstance(decision, GateDecision) or decision.kind == "deny":
+                return decision
+            try:
+                fingerprint = _authorization_fingerprint(bound)
+            except (TypeError, ValueError, RecursionError) as error:
+                logging.getLogger(__name__).warning(
+                    "tool %s could not fingerprint its checked arguments (%s)", name, type(error).__name__
+                )
+                return GateDecision.deny("the tool's checked arguments could not be verified")
+            ctx._prepare_arguments(bound, fingerprint)
+            return decision
 
-        tool_gate.__qualname__ = getattr(gate, "__qualname__", "gate")
+        tool_gate.__qualname__ = getattr(user_gate, "__qualname__", name)
 
     return Tool.function(
         name,
@@ -391,17 +479,21 @@ def _make(
     )
 
 
+class _Decorator(Protocol):
+    def __call__[F: Callable[..., Any]](self, f: F, /) -> Tool[F]: ...
+
+
 @overload
-def tool(f: Callable[..., Any], /) -> Tool: ...
+def tool[F: Callable[..., Any]](f: F, /) -> Tool[F]: ...
 
 
 @overload
 def tool(
     *,
     approval: bool = False,
-    gate: Callable[[dict[str, Any], ToolContext], Gate] | None = None,
+    gate: Callable[[dict[str, Any], ToolContext], GateDecision] | None = None,
     idempotent: bool = False,
-) -> Callable[[Callable[..., Any]], Tool]: ...
+) -> _Decorator: ...
 
 
 def tool(
@@ -409,9 +501,9 @@ def tool(
     /,
     *,
     approval: bool = False,
-    gate: Callable[[dict[str, Any], ToolContext], Gate] | None = None,
+    gate: Callable[[dict[str, Any], ToolContext], GateDecision] | None = None,
     idempotent: bool = False,
-) -> Tool | Callable[[Callable[..., Any]], Tool]:
+) -> Tool[Any] | _Decorator:
     """Makes a `Tool` of a function: the name is the function's, the description its docstring,
     the schema read from its type hints (`str`, `bool`, `int`, `float`, `list[T]`, `T | None`,
     `Any`, `Literal[..]`, `dict`, a pydantic model). The first parameter, when its hint is
@@ -422,7 +514,7 @@ def tool(
     An `async def` tool runs on the event loop; a plain `def` tool runs in a worker thread, so it
     may block (a sync driver, `requests`) without stalling the loop.
 
-    `approval=True`: every call asks a person first. `gate=f`: `f(args: dict, ctx) -> Gate`
+    `approval=True`: every call asks a person first. `gate=f`: `f(args: dict, ctx) -> GateDecision`
     decides per call; it is a plain `def` called at once, and must be a pure function of its
     arguments (no I/O, no locks, nothing that waits). `idempotent=True`: the call may be run again
     once when its result is unknown.
@@ -432,7 +524,7 @@ def tool(
     if f is not None:
         return _make(f, approval, gate, idempotent, dict(sys._getframe(1).f_locals))
 
-    def decorate(f: Callable[..., Any]) -> Tool:
+    def decorate[F: Callable[..., Any]](f: F, /) -> Tool[F]:
         return _make(f, approval, gate, idempotent, dict(sys._getframe(1).f_locals))
 
     return decorate

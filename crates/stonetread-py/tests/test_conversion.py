@@ -1,10 +1,11 @@
-"""Data both ways (brief section 4)."""
+"""Data both ways."""
 
 from __future__ import annotations
 
 import datetime
 import json
 import math
+import threading
 from typing import Any
 
 import pytest
@@ -13,7 +14,7 @@ from stonetread import (
     Agent,
     Answer,
     Author,
-    Gate,
+    GateDecision,
     InvalidArgumentError,
     MemoryStore,
     Message,
@@ -34,6 +35,52 @@ def test_json_round_trips_nested_values_unicode_and_big_ints() -> None:
     assert round_trip(value) == {**value, "t": [1, 2]}
     with pytest.raises(TypeError, match=r"value\['n'\]\[0\]: the integer does not fit in 64 bits"):
         round_trip({"n": [2**64]})
+
+
+def test_abstract_json_containers_and_cycles() -> None:
+    from collections import UserDict, UserList
+    from types import MappingProxyType
+
+    value: UserDict[str, Any] = UserDict({"items": UserList([MappingProxyType({"key": 1})])})
+    assert round_trip(value) == {"items": [{"key": 1}]}
+    value["self"] = value
+    with pytest.raises(TypeError, match="contains itself"):
+        round_trip(value)
+
+
+def test_boolean_is_not_an_output_rate() -> None:
+    with pytest.raises(TypeError, match="boolean"):
+        OutputSpeed.chars_per_sec(True)
+
+
+def test_concurrent_changes_preserve_each_json_containers_snapshot() -> None:
+    # Replacing the whole list is a single Python operation. Each converted list should
+    # therefore consist entirely of one value while the outer dict also changes size.
+    values = [0] * 256
+    shared = {"values": values}
+    ready, stop = threading.Event(), threading.Event()
+
+    def change() -> None:
+        ready.set()
+        while not stop.is_set():
+            shared["extra"] = values
+            values[:] = [1] * 256
+            del shared["extra"]
+            values[:] = [0] * 256
+
+    worker = threading.Thread(target=change)
+    worker.start()
+    try:
+        assert ready.wait(5)
+        for _ in range(128):
+            result = round_trip(shared)
+            observed = result["values"]
+            assert len(observed) == 256
+            assert all(n == observed[0] for n in observed)
+    finally:
+        stop.set()
+        worker.join(5)
+    assert not worker.is_alive()
 
 
 def test_a_value_that_is_not_json_is_a_type_error_naming_its_path() -> None:
@@ -146,13 +193,13 @@ async def test_seconds_and_timedeltas_become_durations() -> None:
 @pytest.mark.parametrize("bad", [-1, -0.5, datetime.timedelta(seconds=-1), math.nan, math.inf])
 def test_a_negative_duration_is_invalid_argument(bad: Any) -> None:
     with pytest.raises(InvalidArgumentError, match="expires_in must be a finite number of seconds, at least 0"):
-        Gate.approval("보낼까요?", expires_in=bad)
+        GateDecision.approval("보낼까요?", expires_in=bad)
 
 
 @pytest.mark.parametrize("bad", ["60", True, [1]])
 def test_a_duration_of_another_type_is_a_type_error(bad: Any) -> None:
     with pytest.raises(TypeError, match=r"expires_in is a number of seconds \(int or float\) or a datetime.timedelta"):
-        Gate.approval("보낼까요?", expires_in=bad)
+        GateDecision.approval("보낼까요?", expires_in=bad)
 
 
 def test_an_author_equals_its_id_and_keeps_its_name() -> None:

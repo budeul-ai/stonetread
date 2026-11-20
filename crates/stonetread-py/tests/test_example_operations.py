@@ -1,12 +1,4 @@
-"""examples/operations.md: the Python blocks and the page's claims.
-
-Block 4 (`send_mail`) is `app/operations.py`. Blocks 1, 2, 3, 5 and 6 use names the page assumes
-(`db`, `app`, `start`, `runtime`, `thread`) or `await` at their top level; each is the body of a
-helper below, unchanged. Blocks 1 to 3 need MySQL and a live model, and block 5 starts a run on
-the page's Runtime: they are type-checked, not run (brief 5.3 rule 4). Block 6 runs as written in
-`the_policies_of_the_fragments_build`.
-`the_settings_of_the_page` runs block 1's `Runtime(..)` (lines changed are marked there).
-"""
+"""Runtime settings, store selection, shutdown, and idempotent tool calls."""
 
 from __future__ import annotations
 
@@ -43,7 +35,6 @@ from app.testing import Hold
 
 
 async def operations_block_1(db: Db) -> None:
-    # ---- examples/operations.md block 1 (lines 67-100) ----
     import os
 
     from stonetread import Compaction, ContextPolicy, ModelSpec, MysqlStore, OutputSpeed, Runtime, SummaryPolicy, qwen_cloud
@@ -64,7 +55,7 @@ async def operations_block_1(db: Db) -> None:
         handle_signals=True,  # SIGTERM을 받으면 바로 shutdown을 시작한다. 아래 "내릴 때"
         model_providers=[
             qwen_cloud(models={
-                # Qwen Cloud는 context window를 알려 주지 않는다. 압축 시점을 정하려면 넣어야 한다.
+                # 이 예제는 모델 창을 131,072토큰으로 가정한다. 모델 사양을 생략하면 기본값은 32,000이다.
                 "qwen3.7-plus": ModelSpec(context_window=131_072, output_speed=OutputSpeed.chars_per_sec(60)),
                 "qwen3.6-flash": ModelSpec(context_window=131_072),
             }),
@@ -78,11 +69,9 @@ async def operations_block_1(db: Db) -> None:
         observers={"feed": Feed(db)},
         data={"db": db},
     )
-    # ---- end of examples/operations.md block 1 ----
 
 
 async def operations_block_2() -> None:
-    # ---- examples/operations.md block 2 (lines 158-169) ----
     import os
 
     from stonetread import MemoryStore, MysqlStore
@@ -95,11 +84,9 @@ async def operations_block_2() -> None:
         await store.migrate()
     else:
         store = MemoryStore()
-    # ---- end of examples/operations.md block 2 ----
 
 
 async def operations_block_3(app: Any) -> AsyncIterator[None]:
-    # ---- examples/operations.md block 3 (lines 193-204) ----
     # FastAPI의 lifespan 안에서.
     # uvicorn은 열린 연결이 닫힌 뒤에야 lifespan을 나간다. async with Runtime(...)을 나갈 때 부르는
     # shutdown으로는 열린 SSE 응답을 끝내기에 늦다. 그래서 Runtime이 신호를 직접 받는다.
@@ -112,11 +99,9 @@ async def operations_block_3(app: Any) -> AsyncIterator[None]:
     ) as runtime:
         app.state.runtime = runtime
         yield
-    # ---- end of examples/operations.md block 3 ----
 
 
 async def operations_block_5(start: RunStart, runtime: Runtime, thread: str) -> None:
-    # ---- examples/operations.md block 5 (lines 354-363) ----
     # agent: Instances가 nodeul을 조립할 때. 화면에서 읽히는 속도로 쓴다.
     Agent(
         start.agent,
@@ -127,11 +112,9 @@ async def operations_block_5(start: RunStart, runtime: Runtime, thread: str) -> 
 
     # run: 위젯의 버튼이 시작한 run. 사람이 글자가 나오는 것을 지켜보지 않는다.
     await runtime.run(thread, "instance:nodeul", output_speed=OutputSpeed.unlimited())
-    # ---- end of examples/operations.md block 5 ----
 
 
 def operations_block_6(start: RunStart) -> None:
-    # ---- examples/operations.md block 6 (lines 418-424) ----
     # 대화가 짧고 답이 긴 agent. 압축은 끄고, 다른 thread에 전할 응답은 짧게 자른다.
     Agent(
         start.agent,
@@ -139,16 +122,12 @@ def operations_block_6(start: RunStart) -> None:
         context_policy=ContextPolicy(compaction=Compaction.off(), run_summary=SummaryPolicy.cut(request_chars=200, response_chars=300)),
         # ...
     )
-    # ---- end of examples/operations.md block 6 ----
 
 
 def the_settings_of_the_page(store: MemoryStore | MysqlStore, db: Db) -> Runtime:
-    """Block 1's `Runtime(..)`. Changed: the store is given (block 1 makes a `MysqlStore` and
-    migrates it), and `qwen_cloud(models=..)` is `OpenAiCompatible("qwen", <an address nothing
-    listens on>, "not-a-key", models=..)`, so the page's `models=` lines stay as written and no key
-    is needed; nothing calls the model."""
+    """Build a worker on the supplied store so its settings can be checked without a model request."""
     runtime = Runtime(
-        store=store,  # changed
+        store=store,
         # run을 맡은 pod로 적히는 이름. Kubernetes라면 pod 이름을 준다.
         worker_name=os.environ.get("POD_NAME", "local"),
         lease_duration=15.0,
@@ -159,8 +138,8 @@ def the_settings_of_the_page(store: MemoryStore | MysqlStore, db: Db) -> Runtime
         client_tool_timeout=60.0,
         handle_signals=True,  # SIGTERM을 받으면 바로 shutdown을 시작한다. 아래 "내릴 때"
         model_providers=[
-            OpenAiCompatible("qwen", "http://127.0.0.1:9/v1", "not-a-key", models={  # changed
-                # Qwen Cloud는 context window를 알려 주지 않는다. 압축 시점을 정하려면 넣어야 한다.
+            OpenAiCompatible("qwen", "http://127.0.0.1:9/v1", "not-a-key", models={
+                # 이 예제는 모델 창을 131,072토큰으로 가정한다. 모델 사양을 생략하면 기본값은 32,000이다.
                 "qwen3.7-plus": ModelSpec(context_window=131_072, output_speed=OutputSpeed.chars_per_sec(60)),
                 "qwen3.6-flash": ModelSpec(context_window=131_072),
             }),
@@ -264,8 +243,7 @@ async def test_shutdown_twice_is_fine() -> None:
 
 def test_the_policies_of_the_fragments_build() -> None:
     start = run_start("instance:nodeul", "t-1")
-    operations_block_6(start)  # builds as written
-    # Block 5's agent and block 6's, read back.
+    operations_block_6(start)
     agent = Agent(start.agent, model="scripted", output_speed=OutputSpeed.chars_per_sec(40, max_lag=2.0))
     assert agent.output_speed == OutputSpeed.chars_per_sec(40, max_lag=2.0)
     assert agent.output_speed is not None and agent.output_speed.max_lag == 2.0
@@ -281,6 +259,5 @@ def test_the_policies_of_the_fragments_build() -> None:
 
 @pytest.mark.asyncio
 async def test_the_store_is_chosen_at_run_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Block 2 as written, without DATABASE_URL: it takes the store in memory.
     monkeypatch.delenv("DATABASE_URL", raising=False)
     await operations_block_2()

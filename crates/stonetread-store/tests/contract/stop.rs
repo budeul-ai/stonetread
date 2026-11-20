@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use chrono::TimeDelta;
 use stonetread_core::{
     Answer, CancelTarget, NewQuestion, QuestionStatus, RunStatus, ThreadNews, ToolCallStarted,
     ToolCallStatus, ToolCallUpdate,
 };
+use time::Duration as TimeDelta;
 
 use super::Harness;
 use super::build::{
@@ -473,7 +473,7 @@ pub async fn x3_expiring_the_last_interrupt_starts_the_client_tool_clock(h: &Har
     let after = h.store.now().await.unwrap();
 
     let expires_at = question_of(h, "t-1", "call-1").await.expires_at.unwrap();
-    let timeout = TimeDelta::from_std(CLIENT_TOOL_TIMEOUT).unwrap();
+    let timeout = TimeDelta::try_from(CLIENT_TOOL_TIMEOUT).unwrap();
     assert!(before + timeout <= expires_at && expires_at <= after + timeout);
 }
 
@@ -492,7 +492,7 @@ pub async fn x3_a_stop_that_closes_the_last_interrupt_starts_the_client_tool_clo
     let after = h.store.now().await.unwrap();
 
     let expires_at = question_of(h, "t-1", "call-1").await.expires_at.unwrap();
-    let timeout = TimeDelta::from_std(CLIENT_TOOL_TIMEOUT).unwrap();
+    let timeout = TimeDelta::try_from(CLIENT_TOOL_TIMEOUT).unwrap();
     assert!(before + timeout <= expires_at && expires_at <= after + timeout);
 }
 

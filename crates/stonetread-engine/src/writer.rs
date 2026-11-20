@@ -2,22 +2,25 @@
 //! "쓰기 확인": "한 pod에서 run을 위한 쓰기는 모두 `RunWriter` 하나를 차례로 지난다"), and `RunPort`,
 //! a run's handle on it.
 //!
-//! The writer task owns the slots, one per run **and attempt** this engine holds (review E1).
-//! It never waits for a store call (review E5): each structural write, and the retries of one
+//! The writer task owns the slots, one per run **and attempt** this engine holds.
+//! It never waits for a store call: each structural write, and the retries of one
 //! run's batch after a failed cycle, is a spawned *write job* that makes its one fenced call with
 //! its retries and sends the outcome back; the write cycle's one `flush_events` call is spawned as
 //! well, and cycles never overlap. A run with a call in flight is *busy*: the cycle leaves it out,
 //! its throttle still ticks into its `pending`, its later writes wait in its own `writes`, and its
 //! next write starts as soon as the call comes back. So the only order the writer keeps is per
-//! run (the phase 3 brief's 2.5, rules 1 to 9). What a run's throttle lets out is translated in
+//! run. What a run's throttle lets out is translated in
 //! order, except that consecutive content deltas of one message (or one tool call's arguments)
 //! are joined first, up to 64 KiB of text: the joined delta stays open until something else of
 //! the run comes out, a barrier comes out, or a cycle takes the run's batch (F6).
 
 use std::collections::{HashMap, VecDeque};
+use std::error::Error as _;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use stonetread_core::{
     Author, Error, ErrorCode, EventBatch, EventDraft, EventTranslator, Fence, Fenced, MessageQuery,
@@ -51,7 +54,8 @@ pub(crate) enum Write {
     Flush,
     Prepare(RunPreparation),
     BeginStep(StepStart),
-    Step(StepWrite),
+    /// Message IDs to recover on a lost reply when the caller needs the sequence numbers.
+    Step(StepWrite, Option<Vec<stonetread_core::MessageId>>),
     StartToolCalls(Vec<ToolCallStart>),
     UpdateToolCalls(Vec<ToolCallUpdate>, Vec<RunEvent>),
     PostQuestion(PostQuestion, Vec<RunEvent>),
@@ -68,7 +72,7 @@ impl Write {
         matches!(
             self,
             Self::Flush
-                | Self::Step(_)
+                | Self::Step(..)
                 | Self::UpdateToolCalls(..)
                 | Self::PostQuestion(..)
                 | Self::Finish(_)
@@ -157,7 +161,7 @@ impl Slot {
     /// Translates one event of the run with the slot's author and queues its drafts.
     fn translate(&mut self, translator: &dyn EventTranslator, key: &Key, event: &RunEvent) {
         let scope = RunScope {
-            thread_id: &key.0.thread_id,
+            scope: &key.0.scope,
             run_id: &key.0.run_id,
             author: &self.author,
         };
@@ -192,6 +196,10 @@ pub(crate) struct Jobs {
     health: Arc<Health>,
     freeze: Freeze,
     permits: Arc<Semaphore>,
+    write_timeout: Duration,
+    retry_for: Option<Duration>,
+    pub(crate) unresponsive: CancellationToken,
+    pub(crate) activity: Arc<crate::status::WriteActivity>,
     /// Shutdown's last step: every job and cycle call still running stops.
     stop: CancellationToken,
     tracker: TaskTracker,
@@ -203,6 +211,7 @@ impl Jobs {
         translator: Arc<dyn EventTranslator>,
         health: Arc<Health>,
         freeze: Freeze,
+        settings: &crate::settings::EngineSettings,
     ) -> Self {
         Self {
             store,
@@ -210,6 +219,10 @@ impl Jobs {
             health,
             freeze,
             permits: Arc::new(Semaphore::new(WRITE_JOBS)),
+            write_timeout: settings.store_write_timeout,
+            retry_for: settings.store_retry_for,
+            unresponsive: CancellationToken::new(),
+            activity: Arc::default(),
             stop: CancellationToken::new(),
             tracker: TaskTracker::new(),
         }
@@ -230,40 +243,118 @@ impl Jobs {
         self.stop.cancel();
     }
 
-    /// One try of a store call: a permit of the pool (rule 1 of E5), the freeze, the health.
-    async fn try_once<T>(&self, call: BoxFuture<'static, Result<T>>, pooled: bool) -> Result<T> {
-        let _permit = if pooled {
-            // The pool is never closed, so this only waits.
-            self.permits.clone().acquire_owned().await.ok()
-        } else {
-            None
+    /// Acquire capacity before polling the store future; waiting for capacity does not make
+    /// the commit uncertain. A retry's deadline includes this wait as well as the I/O.
+    async fn try_once<T>(
+        &self,
+        call: BoxFuture<'static, Result<T>>,
+        pooled: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<T> {
+        let capacity = async {
+            let permit = if pooled {
+                self.permits.acquire().await.ok()
+            } else {
+                None
+            };
+            self.freeze.pass().await;
+            permit
         };
-        self.freeze.pass().await;
-        self.health.record(call.await)
+        let _permit = if let Some(end) = deadline {
+            tokio::time::timeout_at(end, capacity)
+                .await
+                .map_err(|_| Error::store("the store retry window expired waiting for capacity"))?
+        } else {
+            capacity.await
+        };
+        let timeout = deadline.map_or(self.write_timeout, |end| {
+            self.write_timeout
+                .min(end.saturating_duration_since(tokio::time::Instant::now()))
+        });
+        if timeout.is_zero() {
+            return Err(Error::store(
+                "the store retry window expired before dispatch",
+            ));
+        }
+        self.bounded(timeout, call).await
     }
 
-    /// A store call made again while it fails with `STORE_FAILED`, at most three times more,
-    /// waiting 50, 200 and 800 ms in between without a permit (rule 4). With `failed_once`, the
-    /// first try has been made already (a failed cycle call).
+    async fn bounded<T>(
+        &self,
+        timeout: Duration,
+        call: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let _active = self.activity.begin();
+        let result =
+            match tokio::time::timeout(timeout, AssertUnwindSafe(call).catch_unwind()).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => {
+                    self.unresponsive.cancel();
+                    Err(Error::store(
+                        "a store operation panicked; its commit is unknown",
+                    ))
+                }
+                Err(elapsed) => {
+                    self.activity
+                        .timeouts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(
+                        Error::store("the store operation timed out; its commit is unknown")
+                            .with_source(elapsed),
+                    )
+                }
+            };
+        self.health.record(result)
+    }
+
+    /// Retry a fenced operation with its original input. A failed grouped event write is
+    /// already the first attempt for each constituent run.
     async fn with_retries<T>(
         &self,
-        failed_once: bool,
+        first_failure: Option<Error>,
         mut call: impl FnMut() -> BoxFuture<'static, Result<T>>,
     ) -> Result<T> {
-        let mut waits = WRITE_RETRY_WAITS.iter();
-        if failed_once && let Some(wait) = waits.next() {
-            tokio::time::sleep(*wait).await;
-        }
+        let mut error = match first_failure {
+            Some(error) => error,
+            None => match self.try_once(call(), true, None).await {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            },
+        };
+        let deadline = self
+            .retry_for
+            .map(|duration| tokio::time::Instant::now() + duration);
+        let mut waits = WRITE_RETRY_WAITS.into_iter();
+        let mut uncertain_timeout = false;
         loop {
-            match self.try_once(call(), true).await {
-                Err(error) if error.code() == ErrorCode::StoreFailed => match waits.next() {
-                    Some(wait) => {
-                        tracing::warn!(%error, ?wait, "a write failed; making it again");
-                        tokio::time::sleep(*wait).await;
-                    }
-                    None => return Err(error),
-                },
-                other => return other,
+            if error.code() != ErrorCode::StoreFailed {
+                return Err(error);
+            }
+            uncertain_timeout |= error
+                .source()
+                .is_some_and(<dyn std::error::Error>::is::<tokio::time::error::Elapsed>);
+            let wait = waits
+                .next()
+                .or_else(|| self.retry_for.map(|_| WRITE_RETRY_WAITS[2]));
+            let Some(wait) = wait.filter(|wait| {
+                deadline.is_none_or(|end| tokio::time::Instant::now() + *wait < end)
+            }) else {
+                if uncertain_timeout {
+                    tracing::error!(
+                        "a timed out write could not be reconciled within its retries; stopping this worker"
+                    );
+                    self.unresponsive.cancel();
+                }
+                return Err(error);
+            };
+            tracing::warn!(%error, ?wait, "a write failed; making it again");
+            tokio::time::sleep(wait).await;
+            self.activity
+                .retries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match self.try_once(call(), true, deadline).await {
+                Ok(value) => return Ok(value),
+                Err(next) => error = next,
             }
         }
     }
@@ -404,7 +495,7 @@ impl RunWriter {
                 }
             }
             // The author changes in order with the events: what was emitted before keeps the
-            // author it was emitted under (brief 2.11).
+            // author it was emitted under.
             Command::Author(key, author) => self.enqueue(&key, Action::Author(author)),
             Command::Hurry(key) => self.hurry(&key),
             Command::HurryAll => {
@@ -681,7 +772,7 @@ impl RunWriter {
         self.jobs.tracker.spawn(async move {
             let store = jobs.store.clone();
             let result = tokio::select! {
-                result = jobs.try_once(Box::pin(async move { store.flush_events(call).await }), false) => result,
+                result = jobs.try_once(Box::pin(async move { store.flush_events(call).await }), false, None) => result,
                 () = jobs.stop.cancelled() => Err(Error::store("the engine shut down")),
             };
             let _ = done_tx.send(Done::Cycle {
@@ -782,9 +873,9 @@ impl RunWriter {
                         // 다시 쓴다": each batch is its own run's job, side by side; the failed
                         // call counts as each one's first try when it failed with STORE_FAILED.
                         tracing::warn!(%error, "a write cycle failed; writing again run by run");
-                        let failed_once = error.code() == ErrorCode::StoreFailed;
+                        let failure = (error.code() == ErrorCode::StoreFailed).then_some(error);
                         for ((key, fence), events) in batches.into_iter().zip(drafts) {
-                            self.retry_batch(key, fence, events, failed_once, tag);
+                            self.retry_batch(key, fence, events, failure.clone(), tag);
                         }
                     }
                 }
@@ -815,7 +906,7 @@ impl RunWriter {
         key: Key,
         fence: Fence,
         events: Vec<EventDraft>,
-        failed_once: bool,
+        first_failure: Option<Error>,
         tag: Option<u64>,
     ) {
         if let Some(tag) = tag
@@ -832,7 +923,7 @@ impl RunWriter {
                 events,
             };
             let store = jobs.store.clone();
-            let call = jobs.with_retries(failed_once, || {
+            let call = jobs.with_retries(first_failure, || {
                 let store = store.clone();
                 let batch = batch.clone();
                 Box::pin(async move { store.flush_events(vec![batch]).await })
@@ -944,7 +1035,13 @@ async fn make(
     match made {
         Made::Applied(written) => Outcome::Written(written),
         // core W2: the first try committed and its reply was lost.
-        Made::AlreadyApplied(again) => match read_again(&*jobs.store, run, fence, again).await {
+        Made::AlreadyApplied(again) => match jobs
+            .bounded(
+                jobs.write_timeout,
+                read_again(&*jobs.store, run, fence, again),
+            )
+            .await
+        {
             Ok(written) => Outcome::Written(written),
             Err(error) => {
                 tracing::error!(%error, run = %run.run_id, "a write was made, but what it wrote could not be read again");
@@ -974,7 +1071,7 @@ async fn finish_run(
             Box::pin(async move {
                 let plan = plans::terminal(
                     translator,
-                    run.thread_id.clone(),
+                    run.scope.clone(),
                     run.run_id.clone(),
                     author,
                     finish.status,
@@ -1019,17 +1116,16 @@ async fn call(
                 Again::Nothing,
             )
         }
-        Write::Step(mut step) => {
+        Write::Step(mut step, receipt_ids) => {
             events.append(&mut step.events);
             step.events = events;
-            let ids = step.messages.iter().map(|m| m.id.clone()).collect();
             made(
                 fenced(jobs, run, fence, step, |store, run, fence, step| {
                     Box::pin(async move { store.write_step(&run, fence, step).await })
                 })
                 .await?
                 .map(Written::StepWritten),
-                Again::StepWritten(ids),
+                receipt_ids.map_or(Again::Nothing, Again::StepWritten),
             )
         }
         Write::UpdateToolCalls(updates, given) => {
@@ -1146,7 +1242,7 @@ async fn call_plain(jobs: &Jobs, run: &RunRef, fence: Fence, write: Write) -> Re
             Again::Nothing,
         ),
         Write::Flush
-        | Write::Step(_)
+        | Write::Step(..)
         | Write::UpdateToolCalls(..)
         | Write::PostQuestion(..)
         // Cannot happen: `call` matches these five before it passes the rest here.
@@ -1166,14 +1262,14 @@ async fn fenced<I: Clone, T>(
     input: I,
     call: FencedCall<I, T>,
 ) -> Result<Fenced<T>> {
-    jobs.with_retries(false, || {
+    jobs.with_retries(None, || {
         call(jobs.store.clone(), run.clone(), fence, input.clone())
     })
     .await
 }
 
 /// After `AlreadyApplied`, what each fenced method's doc in core says to read again. These
-/// over-approximate (7A.75): `Started` for a call that is `running` now, `true` for a call in the
+/// over-approximate: `Started` for a call that is `running` now, `true` for a call in the
 /// wanted status, even when that was so before the write.
 async fn read_again(
     store: &dyn Store,
@@ -1250,7 +1346,7 @@ async fn run_messages(
     run: &RunRef,
 ) -> Result<Vec<stonetread_core::StoredMessage>> {
     store
-        .messages(&MessageQuery::new(&run.thread_id).run(run.run_id.clone()))
+        .messages(&MessageQuery::new(&run.scope).run(run.run_id.clone()))
         .await
 }
 
@@ -1260,7 +1356,7 @@ async fn read_calls(
     ids: Vec<stonetread_core::ToolCallId>,
 ) -> Result<Vec<stonetread_core::ToolCallRecord>> {
     store
-        .tool_calls(&ToolCallQuery::new(&run.thread_id).ids(ids))
+        .tool_calls(&ToolCallQuery::new(&run.scope).ids(ids))
         .await
 }
 
@@ -1297,7 +1393,7 @@ async fn read_prepared(
     let record = read_run(store, run).await?;
     let stored = run_messages(store, run).await?;
     let answers_read = store
-        .questions(&QuestionQuery::new(&run.thread_id).agent(record.agent.clone()))
+        .questions(&QuestionQuery::new(&run.scope).agent(record.agent.clone()))
         .await?
         .into_iter()
         .filter(|question| question.read_by.as_ref() == Some(&run.run_id))
@@ -1318,7 +1414,7 @@ async fn read_finished(store: &dyn Store, run: &RunRef) -> Result<Written> {
     let record = read_run(store, run).await?;
     let queued = store
         .runs(
-            &RunQuery::new(&run.thread_id)
+            &RunQuery::new(&run.scope)
                 .agent(record.agent.clone())
                 .statuses([RunStatus::Queued]),
         )
@@ -1370,7 +1466,7 @@ fn translate_all(
     events: &[RunEvent],
 ) -> Vec<EventDraft> {
     let scope = RunScope {
-        thread_id: &run.thread_id,
+        scope: &run.scope,
         run_id: &run.run_id,
         author,
     };
@@ -1384,18 +1480,17 @@ async fn read_run(store: &dyn Store, run: &RunRef) -> Result<stonetread_core::Ru
     store
         .run(run)
         .await?
-        .ok_or_else(|| Error::run_not_found(&run.thread_id, &run.run_id))
+        .ok_or_else(|| Error::run_not_found(&run.scope, &run.run_id))
 }
 
 /// One run's handle on the engine's `RunWriter`, for one attempt. Cheap to clone: tools of the
 /// run share it.
 ///
 /// A write handed to it is made whether or not the caller still waits for it: dropping the
-/// future does not cancel it (rule 8, review E14), so a body never puts a port call under a
+/// future does not cancel it (rule 8), so a body never puts a port call under a
 /// `select!` branch that can drop it, except when the run is lost. A port of an attempt this
 /// engine no longer holds gets `RunLost` (rule 5). After a lost reply a write answers from what
-/// the store reads back, which over-approximates for `start_tool_calls` and `update_tool_calls`
-/// (7A.75).
+/// the store reads back, which over-approximates for `start_tool_calls` and `update_tool_calls`.
 #[derive(Clone)]
 pub struct RunPort {
     key: Key,
@@ -1493,11 +1588,26 @@ impl RunPort {
         }
     }
 
-    /// A step's messages, calls and events (core S1). `step.events` is filled by the writer
-    /// with what was emitted before.
+    /// A step's messages, calls and events, including the stored sequence numbers (core S1).
+    #[cfg(feature = "testing")]
     pub async fn write_step(&self, step: StepWrite) -> std::result::Result<StepWritten, RunLost> {
-        match self.write(Write::Step(step)).await? {
-            Written::StepWritten(written) => Ok(written),
+        let ids = step.messages.iter().map(|m| m.id.clone()).collect();
+        self.step(step, Some(ids)).await?.ok_or(RunLost)
+    }
+
+    /// Waits for the write to commit. The agent loop only needs this acknowledgement.
+    pub(crate) async fn commit_step(&self, step: StepWrite) -> std::result::Result<(), RunLost> {
+        self.step(step, None).await.map(drop)
+    }
+
+    async fn step(
+        &self,
+        step: StepWrite,
+        receipt_ids: Option<Vec<stonetread_core::MessageId>>,
+    ) -> std::result::Result<Option<StepWritten>, RunLost> {
+        match self.write(Write::Step(step, receipt_ids)).await? {
+            Written::StepWritten(written) => Ok(Some(written)),
+            Written::Nothing => Ok(None),
             _ => Err(RunLost),
         }
     }
@@ -1575,7 +1685,7 @@ impl RunPort {
         &self,
         mut finish: RunFinish,
     ) -> std::result::Result<RunFinished, RunLost> {
-        // Error texts are cut, never refused (2.13, 7A.81).
+        // Error texts are cut, never refused.
         finish.error = finish.error.map(limits::error);
         finish.tool_call_updates = finish
             .tool_call_updates
@@ -1597,7 +1707,7 @@ impl RunPort {
     }
 }
 
-/// A call's update with its error text cut (2.13, 7A.81).
+/// A call's update with its error text cut.
 fn cut_update(mut update: ToolCallUpdate) -> ToolCallUpdate {
     update.error = update.error.map(|text| limits::error_text(&text));
     update

@@ -1,6 +1,6 @@
-"""The plain data the runtime hands out and takes in (phase 9 brief 3.2).
+"""Data records accepted and returned by the Python runtime.
 
-Records are frozen dataclasses, fields in the order of the brief's tables, so they can be built
+Records are frozen dataclasses. They can be built
 positionally as the example pages write them (`Instruction("project", "..")`,
 `ClientToolResult(call.id, "..")`). The runtime builds them when it hands data out, and reads
 their attributes when the application hands one in. An application may build any of them itself,
@@ -13,11 +13,11 @@ import datetime
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from ._errors import StoneTreadError
-    from ._native import RunHandle
+    from ._native import Pause, RunHandle
 
 __all__ = [
     "Activity",
@@ -44,7 +44,9 @@ __all__ = [
     "ScriptedRequest",
     "StoredMessage",
     "Text",
+    "ThreadSnapshot",
     "ThreadUpdated",
+    "WorkerStatus",
     "ToolCall",
     "ToolCallRequest",
     "ToolHints",
@@ -138,7 +140,7 @@ class ToolCall:
 @dataclass(frozen=True)
 class Message:
     """A message of a thread. Build one with `Message.user(..)`, `.assistant(..)`, `.tool(..)`,
-    `.reasoning(..)` or `.activity(..)`: they use core's defaults and generate the id."""
+    `.reasoning(..)` : they use core's defaults and generate the id."""
 
     id: str
     role: Role
@@ -153,6 +155,8 @@ class Message:
     incomplete: bool
     question_id: str | None
     metadata: dict[str, Any]
+    allowed_by: Literal["gate", "approval", "grant"] | None = field(default=None, kw_only=True)
+    approved_by: Author | None = field(default=None, kw_only=True)
 
     @property
     def text(self) -> str:
@@ -188,27 +192,6 @@ class Message:
         return _native.message_reasoning(content, id)
 
 
-def _activity_message(kind: str, content: Mapping[str, Any], *, id: str | None = None) -> Message:
-    """An activity message: what a tool shows a person while it works."""
-    from . import _native
-
-    return _native.message_activity(kind, dict(content), id)
-
-
-class _ClassFactory:
-    """`Message.activity(..)` on the class is the factory; `message.activity` on an instance is the
-    field (the instance's own value shadows this non-data descriptor)."""
-
-    def __init__(self, factory: Any) -> None:
-        self._factory = factory
-
-    def __get__(self, obj: object, cls: type | None = None) -> Any:
-        return self._factory
-
-
-setattr(Message, "activity", _ClassFactory(_activity_message))  # noqa: B010
-
-
 @dataclass(frozen=True)
 class StoredMessage(Message):
     """A message as the store keeps it: with its sequence number, its run and when it was stored."""
@@ -229,10 +212,11 @@ class ContextAddition:
 
 @dataclass(frozen=True, slots=True)
 class RunRef:
-    """A run, by its thread and id."""
+    """Durable run address. Independent continuations also identify their original run."""
 
-    thread_id: str
+    thread_id: str | None
     run_id: str
+    root_run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,12 +233,13 @@ class Usage:
 class RunSummary:
     """A short record of what a run was asked and answered, for later runs to read."""
 
-    thread_id: str
+    thread_id: str | None
     run_id: str
     agent: str
     request: str
     response: str
     finished_at: datetime.datetime
+    root_run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,7 +298,7 @@ class FinishedRun:
     """A finished run, as an observer gets it."""
 
     run_id: str
-    thread_id: str
+    thread_id: str | None
     agent: str
     requested_by: Author | None
     outcome: Outcome
@@ -325,17 +310,19 @@ class FinishedRun:
     finished_at: datetime.datetime
     text: str
     messages: list[Message]
+    root_run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RunStart:
     """What a resolver and a context source are told about the run that is starting."""
 
-    thread_id: str
+    thread_id: str | None
     run_id: str
     agent: str
     requested_by: Author | None
     attempt: int
+    root_run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,11 +348,36 @@ class Frame:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerStatus:
+    """Worker readiness, ownership, write progress and observer backlog."""
+
+    ready: bool
+    held_runs: int
+    last_queue_wait_ms: int
+    takeovers: int
+    oldest_write_ms: int
+    write_retries: int
+    write_timeouts: int
+    undelivered_observers: int
+    tail_read_retries: int
+
+
+@dataclass(frozen=True, slots=True)
 class ThreadUpdated:
-    """A watched thread's last event sequence number rose."""
+    """A watched thread advanced or was deleted."""
 
     thread_id: str
     last_event_seq: int
+    deleted: bool = False
+
+
+class ThreadSnapshot(TypedDict):
+    """The visible conversation, with AG-UI keys."""
+
+    threadId: str
+    messages: list[dict[str, Any]]
+    pendingQuestions: list[dict[str, Any]]
+    state: NotRequired[Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +397,14 @@ class Grant:
     expires_at: datetime.datetime | None
     revoked_at: datetime.datetime | None
     revoked_by: Author | None
+    root_run_id: str | None = field(default=None, kw_only=True)
+
+    @property
+    def scope(self) -> Literal["global", "thread", "standalone"]:
+        """Where this grant applies. A standalone scope is identified by its root run."""
+        if self.root_run_id is not None:
+            return "standalone"
+        return "thread" if self.thread is not None else "global"
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,7 +486,8 @@ class Reply:
     optional reasoning streamed before them and text cut into pieces of `in_pieces` characters.
     `allow_unoffered=True`: a call of it names a tool its request may not offer, on purpose."""
 
-    __slots__ = ("allow_unoffered", "in_pieces", "parts", "reasoning")
+    __slots__ = ("allow_unoffered", "in_pieces", "parts", "reasoning", "_pause")
+    _pause: tuple[int, Pause] | None
     parts: tuple[Text | Call, ...]
     reasoning: str | None
     in_pieces: int | None
@@ -479,10 +500,23 @@ class Reply:
         in_pieces: int | None = None,
         allow_unoffered: bool = False,
     ) -> None:
+        object.__setattr__(self, "_pause", None)
         object.__setattr__(self, "parts", parts)
         object.__setattr__(self, "reasoning", reasoning)
         object.__setattr__(self, "in_pieces", in_pieces)
         object.__setattr__(self, "allow_unoffered", allow_unoffered)
+
+    @classmethod
+    def text(cls, text: str) -> Reply:
+        return cls(Text(text))
+
+    def pause_after(self, events: int, pause: Pause) -> Reply:
+        """Copy this reply, pausing after the specified number of model events."""
+        if type(events) is not int or events < 0:
+            raise ValueError("events must be a nonnegative integer")
+        result = Reply(*self.parts, reasoning=self.reasoning, in_pieces=self.in_pieces, allow_unoffered=self.allow_unoffered)
+        object.__setattr__(result, "_pause", (events, pause))
+        return result
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("a Reply cannot be changed")
@@ -493,15 +527,16 @@ class Reply:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Reply):
             return NotImplemented
-        return (self.parts, self.reasoning, self.in_pieces, self.allow_unoffered) == (
+        return (self.parts, self.reasoning, self.in_pieces, self.allow_unoffered, self._pause) == (
             other.parts,
             other.reasoning,
             other.in_pieces,
             other.allow_unoffered,
+            other._pause,
         )
 
     def __hash__(self) -> int:
-        return hash((self.parts, self.reasoning, self.in_pieces, self.allow_unoffered))
+        return hash((self.parts, self.reasoning, self.in_pieces, self.allow_unoffered, self._pause))
 
     def __repr__(self) -> str:
         args = [repr(part) for part in self.parts]
@@ -531,6 +566,7 @@ class ChatMessage:
     text: str
     tool_call_id: str | None = None
     tool_calls: Sequence[ToolCallRequest] = ()
+    framework: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

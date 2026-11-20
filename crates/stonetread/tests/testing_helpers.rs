@@ -1,4 +1,4 @@
-//! `stonetread::testing` (phase 7 brief 2.8, 3.5): `ScriptedToolset`, `tool_context`,
+//! `stonetread::testing`: `ScriptedToolset`, `tool_context`,
 //! `run_start`, `observers_delivered`.
 //!
 //! Lint allowances for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty` (the pages
@@ -39,7 +39,7 @@ fn with_toolset(toolset: &ScriptedToolset) -> Agent {
 
 #[tokio::test]
 async fn scripted_toolset_lists_its_tools_and_records_calls() -> stonetread::Result<()> {
-    let notion = notion().gate(|_tool, _cx| Gate::Open);
+    let notion = notion().gate(|_tool, _cx| GateDecision::Open);
     let listing = notion
         .list_tools(&run_start("assistant", &ThreadId::generate()))
         .await
@@ -175,7 +175,7 @@ async fn tool_context_builds_a_context_with_data_and_who_asked() {
         .data(String::from("first"))
         .data(String::from("second"))
         .build();
-    assert_eq!(cx.thread_id(), "t-1");
+    assert_eq!(cx.conversation_id().map(ThreadId::as_str), Some("t-1"));
     assert_eq!(cx.run_id(), "r-1");
     assert_eq!(cx.tool_call_id(), "c-1");
     assert_eq!(cx.agent(), "assistant");
@@ -199,17 +199,14 @@ async fn tool_context_builds_a_context_with_data_and_who_asked() {
     let plain = tool_context("assistant").build();
     assert!(plain.requested_by().is_none() && plain.approved_by().is_none());
     assert!(plain.input().is_none() && plain.try_data::<u32>().is_none());
-    assert_ne!(
-        plain.thread_id(),
-        tool_context("assistant").build().thread_id()
-    );
+    assert_ne!(plain.scope(), tool_context("assistant").build().scope());
 }
 
 #[test]
 fn run_start_has_attempt_one_and_nobody_who_asked() {
     let thread = ThreadId::generate();
     let start = run_start("instance:aa", &thread);
-    assert_eq!(start.thread_id(), &thread);
+    assert_eq!(start.conversation_id(), Some(&thread));
     assert_eq!(start.agent(), "instance:aa");
     assert_eq!(start.attempt(), 1);
     assert!(start.requested_by().is_none());
@@ -273,9 +270,9 @@ async fn observers_delivered_waits_for_a_held_observer() -> stonetread::Result<(
 fn scripted_toolset_gate_reads_the_tool() {
     let notion = notion().gate(|tool: &ToolsetTool, _cx| {
         if tool.name() == "create_page" {
-            Gate::Open
+            GateDecision::Open
         } else {
-            Gate::deny("no")
+            GateDecision::deny("no")
         }
     });
     let cx = tool_context("assistant").build();
@@ -283,7 +280,7 @@ fn scripted_toolset_gate_reads_the_tool() {
         .input_schema(json!({}))
         .build();
     // The builder's `gate(f)` shadows the trait's `gate(tool, cx)` (usability note).
-    assert_eq!(Toolset::gate(&notion, &tool, &cx), Gate::Open);
+    assert_eq!(Toolset::gate(&notion, &tool, &cx), GateDecision::Open);
 }
 
 /// `TestControl::tick_tail` (api.md "테스트용"; `RuntimeBuilder::manual_ticks`): with manual ticks
@@ -361,7 +358,7 @@ async fn tick_lease_renews_the_lease_of_a_held_run() -> stonetread::Result<()> {
         .await?;
     let run = runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("해 줘").author("user:1")),
         )
         .await?;
@@ -381,7 +378,7 @@ async fn tick_lease_renews_the_lease_of_a_held_run() -> stonetread::Result<()> {
     runtime.test_control().tick_lease().await;
     let after = lease().await.unwrap();
     assert!(
-        after >= before + chrono::Duration::seconds(5),
+        after >= before + time::Duration::seconds(5),
         "renewed from the later now: {before} -> {after}"
     );
 

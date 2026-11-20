@@ -1,0 +1,85 @@
+---
+title: "Permission"
+sidebar_label: "Permission"
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# Permission
+
+Permission은 도구의 실행 조건과 질문에 답할 권한을 다루는 영역이다. 예를 들어 팀 업무 목록을 내보낼 때 `gate` 함수는 이번 호출을 어떻게 처리할지 결정해 **`GateDecision`**으로 반환한다. 승인이 필요하면 `may_answer`가 응답자의 권한을 확인한다. 사용자의 선택은 `Answer`에 담기고, 기억할 수 있는 승인에 동의하면 `Grant`에 기록돼 같은 범위의 후속 호출에 적용된다.
+
+## Tool 인자에 따라 GateDecision 반환하기
+
+예제의 데이터는 Tool이 반환하는 두 목록의 샘플이다. `team`을 선택하면 모델이 본문을 받기 전에 질문이 열린다. 응답자가 승인을 기억하도록 선택하면 `export.team`이 승인 범위의 키가 된다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+fn export_gate(args: &ExportListArgs, _cx: &ToolContext) -> GateDecision {
+    match args.category.as_str() {
+        "public" => GateDecision::Open,
+        "team" => GateDecision::approval("팀 업무 목록을 공유할까요?").remember("export.team"),
+        _ => GateDecision::deny("공개 또는 팀 목록만 내보낼 수 있습니다."),
+    }
+}
+```
+
+[전체 코드](../../examples/handbook/src/bin/export-permission.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+def export_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+    if args["category"] == "public":
+        return GateDecision.open()
+    if args["category"] == "team":
+        return GateDecision.approval("팀 업무 목록을 공유할까요?", remember="export.team")
+    return GateDecision.deny("공개 또는 팀 목록만 내보낼 수 있습니다.")
+```
+
+[전체 코드](../../examples/handbook/python/export-permission.py)
+
+</TabItem>
+</Tabs>
+
+전체 코드에서는 이 정책을 `export_list`에 붙여 Agent에 등록한다. 앱 전체에 적용할 조건은 `Runtime`의 `gate`로 추가한다. 두 호출 정책 중 하나라도 거절하면 호출을 차단하고 사유를 모델에 전달한다. Tool이 이미 승인을 요청했다면 그 질문을 사용한다. 모든 호출에 일회성 승인이 필요한 Tool은 Rust의 `#[tool(approval)]`, Python의 `@tool(approval=True)`로 선언할 수 있다.
+
+## Answer와 실행 취소 처리하기
+
+예제에서 `user:sam`은 팀 목록을 요청하고 **이 대화에서 계속 허용**을 선택한다. 중단된 run이 돌려준 질문 ID에 답하면 서버가 저장한 인자로 호출을 이어 간다. 같은 대화의 두 번째 조회는 바로 실행된다. 다른 대화에서 같은 조회를 시작하면 새 질문이 열리고, `cancel`로 해당 run을 취소하면 그 질문이 닫힌다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let answer = Answer::approve(&questions[0].id).remember(Remember::Thread);
+let continued = runtime.answer_run(&run.run_ref(), [answer], &by).await?;
+assert_eq!(continued.wait().await?.text(), "공유했습니다.");
+```
+
+[전체 코드](../../examples/handbook/src/bin/export-permission.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+[question] = first.interrupts
+answer = Answer.approve(question.id, remember="thread")
+continued = await runtime.answer(run, [answer], by=by)
+assert (await continued.wait()).text == "공유했습니다."
+```
+
+[전체 코드](../../examples/handbook/python/export-permission.py)
+
+</TabItem>
+</Tabs>
+
+실행하면 `팀 목록 공유 완료. 같은 대화에서 승인을 재사용했고 다른 대화의 요청은 취소했습니다.`가 출력된다.
+
+- **응답 권한.** 전체 코드의 응답 권한 함수를 Rust의 `Runtime::builder().may_answer(may_answer)` 또는 Python의 `Runtime(..., may_answer=may_answer)`에 등록하면 ‘항상 허용’ 답을 거절한다. 나머지 답에는 기본 규칙을 따른다. 도구 실행을 허용하는 질문은 계정 소유자, 소유자가 없으면 요청자가 답한다. 둘 다 없으면 기본 규칙으로 승인할 수 없다. 호출을 실행시키지 않는 질문에는 앱이 접근을 허용한 사람이 답할 수 있다. 실행 취소 권한은 앱이 처리기에서 따로 확인한다.
+- **한 번 승인하거나 거절하기.** 일회성 승인은 `remember`를 생략한다. 이번 호출만 거절할 때는 `Answer::reject(question).reason("공유 보류")` 또는 `Answer.reject(question, reason="공유 보류")`를 보낸다. 모델은 거절 사유를 읽고 다음 단계를 진행한다. 이미 닫힌 질문에 다시 답하면 `QUESTION_NOT_PENDING`이다.
+- **승인 재사용.** 다음 호출의 Agent·키·계정·요청자와 실행 범위가 일치해야 한다. 기억을 제안하지 않은 질문에 `remember`를 보내면 `REMEMBER_NOT_OFFERED`다. 현재 호출 정책이 거절하면 저장된 Grant도 사용할 수 없다. [Permission 설계](../design/permissions.md)

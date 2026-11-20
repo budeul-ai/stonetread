@@ -1,17 +1,14 @@
 //! skills-and-toolsets.md "규칙", "인증 정보는 앱이 호출마다 준다": the application gives the
 //! token for every listing and every call; after a 401 it is asked once more; a credential
-//! never shares a client or a 2025 session with another (api.md "toolset", "목록과 세션을
-//! 가르는 것"). The lead's ruling 1: a 403 is final.
+//! never shares a client with another. A 403 is final.
 
 mod support;
-
-use std::collections::HashSet;
 
 use serde_json::json;
 use stonetread_core::{Author, ToolError, Toolset, ToolsetCallError};
 use stonetread_mcp::{CredentialPurpose, CredentialRequest};
 use support::raw::{Raw, RawRequest, raw_server};
-use support::{Asked, Era, call, cx, run_start, server, toolset};
+use support::{Asked, call, cx, run_start, server, toolset};
 
 fn by_requester(request: &CredentialRequest) -> String {
     let who = request.requested_by().map_or("nobody", Author::id);
@@ -20,7 +17,7 @@ fn by_requester(request: &CredentialRequest) -> String {
 
 #[tokio::test]
 async fn the_application_is_asked_on_every_call_for_the_agent_and_the_requester() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let asked = Asked::default();
     let set = toolset(&server.url)
         .account("acct")
@@ -52,7 +49,7 @@ async fn the_application_is_asked_on_every_call_for_the_agent_and_the_requester(
 
 #[tokio::test]
 async fn the_list_is_read_with_the_credentials_of_the_run() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let asked = Asked::default();
     let set = toolset(&server.url)
         .account("acct")
@@ -73,51 +70,18 @@ async fn the_list_is_read_with_the_credentials_of_the_run() {
 
 #[tokio::test]
 async fn each_credential_gets_its_own_client() {
-    for (era, start_method) in [
-        (Era::Modern, "server/discover"),
-        (Era::Legacy, "initialize"),
-    ] {
-        let server = server(era).await;
-        let set = toolset(&server.url)
-            .account("acct")
-            .credentials(Asked::default().function(by_requester))
-            .build()
-            .unwrap();
-        for who in ["alice", "bob", "alice", "bob"] {
-            let out = set.call(call("whoami", json!({})), &cx(who)).await.unwrap();
-            assert_eq!(out.content, format!("Bearer tok-user:{who}"));
-        }
-        // One start per credential, then reused.
-        assert_eq!(server.state.seen_rpc(start_method).len(), 2, "{era:?}");
-    }
-}
-
-#[tokio::test]
-async fn a_2025_session_is_never_used_with_another_credential() {
-    let server = server(Era::Legacy).await;
+    let server = server().await;
     let set = toolset(&server.url)
         .account("acct")
         .credentials(Asked::default().function(by_requester))
         .build()
         .unwrap();
-    for who in ["alice", "bob", "alice"] {
-        set.call(call("echo", json!({})), &cx(who)).await.unwrap();
+    for who in ["alice", "bob", "alice", "bob"] {
+        let out = set.call(call("whoami", json!({})), &cx(who)).await.unwrap();
+        assert_eq!(out.content, format!("Bearer tok-user:{who}"));
     }
-
-    let pairs: HashSet<(String, String)> = server
-        .state
-        .seen_rpc("tools/call")
-        .iter()
-        .map(|s| {
-            (
-                s.header("authorization").unwrap(),
-                s.header("mcp-session-id").unwrap(),
-            )
-        })
-        .collect();
-    let sessions: HashSet<&String> = pairs.iter().map(|(_, session)| session).collect();
-    assert_eq!(pairs.len(), 2);
-    assert_eq!(sessions.len(), 2, "each credential has its own session");
+    // One start per credential, then reused.
+    assert_eq!(server.state.seen_rpc("server/discover").len(), 2);
 }
 
 /// The application refreshes the token when told the last one was refused.
@@ -132,31 +96,29 @@ fn refreshing(request: &CredentialRequest) -> String {
 
 #[tokio::test]
 async fn a_401_asks_the_application_once_more_and_sends_once_more() {
-    for era in [Era::Modern, Era::Legacy] {
-        let server = server(era).await;
-        server.state.allow_tokens(&["fresh"]);
-        let asked = Asked::default();
-        let set = toolset(&server.url)
-            .account("acct")
-            .credentials(asked.function(refreshing))
-            .build()
-            .unwrap();
-        let out = set
-            .call(call("whoami", json!({})), &cx("alice"))
-            .await
-            .unwrap();
+    let server = server().await;
+    server.state.allow_tokens(&["fresh"]);
+    let asked = Asked::default();
+    let set = toolset(&server.url)
+        .account("acct")
+        .credentials(asked.function(refreshing))
+        .build()
+        .unwrap();
+    let out = set
+        .call(call("whoami", json!({})), &cx("alice"))
+        .await
+        .unwrap();
 
-        assert_eq!(out.content, "Bearer fresh", "{era:?}");
-        assert_eq!(asked.refused_flags(), [false, true]);
-        assert_eq!(server.state.tool_calls(), 1);
-    }
+    assert_eq!(out.content, "Bearer fresh");
+    assert_eq!(asked.refused_flags(), [false, true]);
+    assert_eq!(server.state.tool_calls(), 1);
 }
 
 /// Some servers and proxies answer 401 without the challenge header; rmcp then reports only
 /// the status text.
 #[tokio::test]
 async fn a_401_without_a_challenge_also_asks_once_more() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     server.state.allow_tokens(&["fresh"]);
     *server.state.plain_401.lock().unwrap() = true;
     let asked = Asked::default();
@@ -178,7 +140,7 @@ async fn a_401_without_a_challenge_also_asks_once_more() {
 /// itself, on a client that already exists.
 #[tokio::test]
 async fn a_token_revoked_after_the_start_is_asked_for_again() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     server.state.allow_tokens(&["expired"]);
     let asked = Asked::default();
     let set = toolset(&server.url)
@@ -201,7 +163,7 @@ async fn a_token_revoked_after_the_start_is_asked_for_again() {
 
 #[tokio::test]
 async fn the_same_credentials_after_a_401_are_unauthorized_without_a_resend() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     server.state.allow_tokens(&["other"]);
     let asked = Asked::default();
     let set = toolset(&server.url)
@@ -225,7 +187,7 @@ async fn the_same_credentials_after_a_401_are_unauthorized_without_a_resend() {
 
 #[tokio::test]
 async fn a_second_401_is_unauthorized() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     server.state.allow_tokens(&[]);
     let asked = Asked::default();
     let set = toolset(&server.url)
@@ -247,7 +209,7 @@ async fn a_second_401_is_unauthorized() {
 
 #[tokio::test]
 async fn a_403_is_unauthorized_without_asking_again() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     server
         .state
         .forbidden_tokens
@@ -308,7 +270,7 @@ async fn a_403_with_a_scope_challenge_is_unauthorized_without_asking_again() {
 
 #[tokio::test]
 async fn a_401_while_listing_asks_the_application_once_more() {
-    let server = server(Era::Legacy).await;
+    let server = server().await;
     server.state.allow_tokens(&["fresh"]);
     let asked = Asked::default();
     let set = toolset(&server.url)
@@ -325,7 +287,7 @@ async fn a_401_while_listing_asks_the_application_once_more() {
 
 #[tokio::test]
 async fn credentials_the_application_cannot_give_mean_the_call_is_not_sent() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let set = toolset(&server.url)
         .account("acct")
         .credentials(|_| async { Err(ToolError::new("the Notion account is not connected")) })
@@ -345,7 +307,7 @@ async fn credentials_the_application_cannot_give_mean_the_call_is_not_sent() {
 
 #[tokio::test]
 async fn no_credential_function_sends_no_token() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let set = toolset(&server.url).build().unwrap();
     let out = set
         .call(call("whoami", json!({})), &cx("alice"))

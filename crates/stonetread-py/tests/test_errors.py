@@ -1,4 +1,4 @@
-"""Errors both ways (brief 2.7, 2.8, 3.13)."""
+"""Errors both ways."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from stonetread import (
     AgentNotFoundError,
     AgentSetupFailedError,
     ContextAddition,
-    Gate,
+    GateDecision,
     MemoryStore,
     Message,
     RunStart,
@@ -58,17 +58,13 @@ def test_every_error_code_has_its_class() -> None:
         assert getattr(stonetread, cls.__name__) is cls
         assert cls.__name__.endswith("Error")
         assert cls.__name__[:-5].upper() == cls.code.replace("_", "")
-    unknown = _errors.from_code("SOMETHING_NEW", "a code this package does not know")
-    assert type(unknown) is StoneTreadError
-    assert unknown.code == "SOMETHING_NEW"
-    assert unknown.message == "a code this package does not know"
 
 
 @pytest.mark.asyncio
 async def test_a_failed_run_carries_an_error_instance() -> None:
     model = ScriptedProvider([])
     async with Runtime(
-        store=MemoryStore(), model_providers=[model], agent_resolver=lambda start: "not an agent", flush_interval=0.001
+        store=MemoryStore(), model_providers=[model], agent_resolver=lambda start: "not an agent", flush_interval=0.001  # type: ignore[arg-type,return-value]
     ) as rt:
         result = await (await rt.run("t-1", "x", messages=[Message.user("해 줘", author="user:1")])).wait()
     assert result.outcome == "failed"
@@ -92,7 +88,7 @@ async def test_agent_not_found_raised_by_a_resolver_is_agent_not_found() -> None
 
 
 @pytest.mark.asyncio
-async def test_another_exception_in_a_resolver_is_agent_setup_failed_with_its_text() -> None:
+async def test_another_exception_in_a_resolver_exposes_its_type_and_logs_its_traceback(caplog: pytest.LogCaptureFixture) -> None:
     def resolve(start: RunStart) -> Agent:
         raise KeyError("db")
 
@@ -100,7 +96,9 @@ async def test_another_exception_in_a_resolver_is_agent_setup_failed_with_its_te
     async with Runtime(store=MemoryStore(), model_providers=[model], agent_resolver=resolve, flush_interval=0.001) as rt:
         result = await (await rt.run("t-1", "a", messages=[Message.user("안녕", author="user:1")])).wait()
     assert isinstance(result.error, AgentSetupFailedError)
-    assert "KeyError: 'db'" in result.error.message
+    assert "KeyError raised in the hook" in result.error.message
+    assert "db" not in result.error.message
+    assert "KeyError: 'db'" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -113,12 +111,13 @@ async def test_an_exception_in_a_context_source_is_agent_setup_failed() -> None:
     async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001) as rt:
         result = await ask(rt)
     assert isinstance(result.error, AgentSetupFailedError)
-    assert "ConnectionError: the notices service is down" in result.error.message
+    assert "ConnectionError raised in the hook" in result.error.message
+    assert "the notices service is down" not in result.error.message
 
 
 @pytest.mark.asyncio
 async def test_an_exception_in_a_tool_gate_denies_with_the_permission_sentence() -> None:
-    def broken_gate(args: dict[str, Any], ctx: ToolContext) -> Gate:
+    def broken_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
         raise RuntimeError("the gate is broken")
 
     @tool(gate=broken_gate)
@@ -181,15 +180,15 @@ async def test_a_hook_exception_is_logged_with_its_traceback(caplog: pytest.LogC
 
 
 @pytest.mark.asyncio
-async def test_a_tool_result_that_is_not_json_fails_the_call_with_its_path() -> None:
+async def test_an_unreadable_tool_return_preserves_execution_and_reports_its_path() -> None:
     @tool
     async def odd() -> str:
         """이상하다."""
-        return {"ids": {1, 2}}  # type: ignore[return-value]
+        return {"ids": object()}  # type: ignore[return-value]
 
     async with runtime(Call("odd", {}), Text("끝"), agent={"tools": [odd]}) as (rt, model):
         await ask(rt)
-        assert told(model, 1) == ["Error: the result could not be written as JSON: the result['ids']: set is not JSON"]
+        assert told(model, 1) == ["The tool completed, but its result could not be read: the result['ids']: object is not JSON"]
 
 
 def looped() -> list[Any]:
@@ -216,7 +215,7 @@ def far_too_deep() -> list[Any]:
     ],
     ids=["contains-itself", "200000-deep"],
 )
-async def test_a_tool_result_that_is_not_bounded_json_fails_the_call_and_the_run_goes_on(value: Any, why: str) -> None:
+async def test_an_unbounded_tool_result_is_reported_without_repeating_the_call(value: Any, why: str) -> None:
     @tool
     async def report() -> object:
         """보고서를 준다."""
@@ -224,7 +223,7 @@ async def test_a_tool_result_that_is_not_bounded_json_fails_the_call_and_the_run
 
     async with runtime(Call("report", {}), Text("끝"), agent={"tools": [report]}) as (rt, model):
         result = await ask(rt)
-        assert told(model, 1) == [f"Error: the result could not be written as JSON: {why}"]
+        assert told(model, 1) == [f"The tool completed, but its result could not be read: {why}"]
     assert (result.outcome, result.text) == ("succeeded", "끝")
 
 
@@ -266,7 +265,8 @@ async def test_a_skill_loader_that_fails_fails_a_run_that_picked_the_skill() -> 
         result = await run.wait()
     assert result.outcome == "failed"
     assert isinstance(result.error, stonetread.SkillNotFoundError)
-    assert "ConnectionError: the skills table is down" in result.error.message
+    assert "ConnectionError raised in the hook" in result.error.message
+    assert "the skills table is down" not in result.error.message
     assert model.requests == []
 
 

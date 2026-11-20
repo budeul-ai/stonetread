@@ -1,7 +1,6 @@
 //! Group 4.9: the sweep (storage.md "주기적으로 찾는 것").
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -13,12 +12,12 @@ mod support;
 use std::time::Duration;
 
 use stonetread_core::{
-    QuestionId, QuestionStatus, RunStatus, ThreadId, ToolCallId, ToolCallStatus,
+    ExecutionScope, QuestionId, QuestionStatus, RunStatus, ToolCallId, ToolCallStatus,
 };
 use stonetread_engine::RunHandle;
 use support::*;
 
-async fn held(h: &Harness, pod: usize, t: &ThreadId, agent: &str) -> (RunHandle, Hold) {
+async fn held(h: &Harness, pod: usize, t: &ExecutionScope, agent: &str) -> (RunHandle, Hold) {
     let hold = Hold::new();
     h.body.script(agent, vec![Act::Hold(hold.clone())]);
     let handle = h.pods[pod].engine.run(ask(t, agent)).await.unwrap();
@@ -35,7 +34,7 @@ async fn held(h: &Harness, pod: usize, t: &ThreadId, agent: &str) -> (RunHandle,
 /// `agent` for person 1 ends interrupted on `question` of its call `id`.
 async fn ends_on_question(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     agent: &str,
     id: &str,
     question: stonetread_core::NewQuestion,
@@ -181,7 +180,7 @@ async fn a_failed_carrier_is_not_replaced() {
         .await
         .unwrap();
     h.wait_status(&carrier.run_ref(), RunStatus::Failed).await;
-    // The carrier was the last: the call it did not reach is closed as not run (D10, 7A.97).
+    // The carrier was the last: the call it did not reach is closed as not run (D10).
     let call = h.call(&t, &c1).await;
     assert_eq!(
         (call.status, call.error.as_deref()),
@@ -202,7 +201,7 @@ async fn a_failed_carrier_is_not_replaced() {
 
 /// `a` for person 1 posts a question that does not wait, which is answered while `a` runs;
 /// then `a` ends with `status`.
-async fn answered_while_running(h: &Harness, t: &ThreadId, status: RunStatus) -> RunHandle {
+async fn answered_while_running(h: &Harness, t: &ExecutionScope, status: RunStatus) -> RunHandle {
     let c1 = ToolCallId::from(format!("{t}-c1"));
     let hold = Hold::new();
     let mut finish = stonetread_core::RunFinish::new(status);

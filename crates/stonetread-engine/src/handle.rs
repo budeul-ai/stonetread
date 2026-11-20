@@ -5,9 +5,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use stonetread_core::{
-    Error, ErrorCode, FinishedRun, Message, MessageQuery, Outcome, QuestionQuery, QuestionRecord,
-    QuestionStatus, Result, RunId, RunRecord, RunRef, RunResult, RunStatus, RunsOn, Store,
-    ThreadId, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus, split_toolset_tool,
+    Error, ErrorCode, ExecutionScope, FinishedRun, Message, MessageQuery, Outcome, QuestionQuery,
+    QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunRef, RunResult, RunStatus, RunsOn,
+    Store, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus, split_toolset_tool,
 };
 
 use crate::engine::Inner;
@@ -17,8 +17,8 @@ use crate::settings::WAIT_POLL_MAX;
 /// A run that exists. The run goes on whether or not this is kept.
 #[derive(Clone)]
 pub struct RunHandle {
-    /// The thread.
-    pub thread_id: ThreadId,
+    /// The named conversation or independent operation that contains the run.
+    pub scope: ExecutionScope,
     /// The run.
     pub run_id: RunId,
     /// The status when the handle was made.
@@ -29,7 +29,7 @@ pub struct RunHandle {
 impl fmt::Debug for RunHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunHandle")
-            .field("thread_id", &self.thread_id)
+            .field("scope", &self.scope)
             .field("run_id", &self.run_id)
             .field("status", &self.status)
             .finish_non_exhaustive()
@@ -39,30 +39,42 @@ impl fmt::Debug for RunHandle {
 impl RunHandle {
     pub(crate) fn new(inner: &Arc<Inner>, record: &RunRecord) -> Self {
         Self {
-            thread_id: record.thread_id.clone(),
+            scope: record.scope.clone(),
             run_id: record.run_id.clone(),
             status: record.status,
             inner: inner.clone(),
         }
     }
 
+    /// The conversation ID, or `None` for an independent execution.
+    #[must_use]
+    pub fn conversation_id(&self) -> Option<&stonetread_core::ThreadId> {
+        self.scope.conversation_id()
+    }
+
+    /// The root run of the independent operation, if any.
+    #[must_use]
+    pub fn standalone_root(&self) -> Option<&RunId> {
+        self.scope.standalone_root()
+    }
+
     /// The run, by its thread and id.
     #[must_use]
     pub fn run_ref(&self) -> RunRef {
         RunRef {
-            thread_id: self.thread_id.clone(),
+            scope: self.scope.clone(),
             run_id: self.run_id.clone(),
         }
     }
 
     /// The run's status as the store has it now: `Merged` for a run another took (`wait`
     /// follows it), `RUN_NOT_FOUND` when its thread was purged. A read: it works after the engine
-    /// shut down (review F19, 7A.90).
+    /// shut down.
     pub async fn current_status(&self) -> Result<RunStatus> {
         let run = self.run_ref();
         match self.inner.store.run(&run).await? {
             Some(record) => Ok(record.status),
-            None => Err(Error::run_not_found(&run.thread_id, &run.run_id)),
+            None => Err(Error::run_not_found(&run.scope, &run.run_id)),
         }
     }
 
@@ -74,11 +86,16 @@ impl RunHandle {
     pub async fn wait(&self) -> Result<RunResult> {
         let store = self.inner.store.clone();
         let mut changed = self.inner.changed.subscribe();
-        let mut poll = self.inner.settings.flush_interval;
+        let mut poll = self.inner.settings.flush_interval.min(WAIT_POLL_MAX);
         let mut current = self.run_ref();
         loop {
             changed.mark_unchanged();
-            match store.run(&current).await {
+            match crate::lease::within_store_deadline(
+                self.inner.settings.store_write_timeout,
+                store.run(&current),
+            )
+            .await
+            {
                 Ok(Some(record)) => {
                     if record.status == RunStatus::Merged
                         && let Some(into) = record.merged_into.clone()
@@ -89,11 +106,10 @@ impl RunHandle {
                     if record.status.is_finished() {
                         return run_result(&*store, &record).await;
                     }
-                    // A run not finished when the engine has shut down is not waited for here
-                    // (review Q3, 7A.90): another process carries it on.
+                    // Another process can continue an unfinished run after this engine closes.
                     self.inner.open()?;
                 }
-                Ok(None) => return Err(Error::run_not_found(&current.thread_id, &current.run_id)),
+                Ok(None) => return Err(Error::run_not_found(&current.scope, &current.run_id)),
                 // A store that fails for a while does not end the wait (runtime.md "담당을 잃은
                 // run의 handle은 저장소를 보며 계속 기다린다").
                 Err(error) if error.code() == ErrorCode::StoreFailed => {
@@ -114,7 +130,7 @@ pub(crate) async fn run_result(store: &dyn Store, record: &RunRecord) -> Result<
     let messages = run_messages(store, record).await?;
     let calls = store
         .tool_calls(
-            &ToolCallQuery::new(&record.thread_id)
+            &ToolCallQuery::new(&record.scope)
                 .run(record.run_id.clone())
                 .statuses([ToolCallStatus::AwaitingClient]),
         )
@@ -139,7 +155,7 @@ pub(crate) async fn finished_run(store: &dyn Store, record: &RunRecord) -> Resul
     let started_at = record.started_at.unwrap_or(record.created_at);
     Ok(FinishedRun::new(
         record.run_id.clone(),
-        record.thread_id.clone(),
+        record.scope.clone(),
         record.agent.clone(),
         crate::plans::requester(record),
         outcome(record, &pending),
@@ -156,7 +172,7 @@ pub(crate) async fn finished_run(store: &dyn Store, record: &RunRecord) -> Resul
 async fn pending_questions(store: &dyn Store, record: &RunRecord) -> Result<Vec<QuestionRecord>> {
     Ok(store
         .questions(
-            &QuestionQuery::new(&record.thread_id)
+            &QuestionQuery::new(&record.scope)
                 .agent(record.agent.clone())
                 .status(QuestionStatus::Pending),
         )
@@ -168,7 +184,7 @@ async fn pending_questions(store: &dyn Store, record: &RunRecord) -> Result<Vec<
 
 async fn run_messages(store: &dyn Store, record: &RunRecord) -> Result<Vec<Message>> {
     Ok(store
-        .messages(&MessageQuery::new(&record.thread_id).run(record.run_id.clone()))
+        .messages(&MessageQuery::new(&record.scope).run(record.run_id.clone()))
         .await?
         .into_iter()
         .map(|stored| stored.message)

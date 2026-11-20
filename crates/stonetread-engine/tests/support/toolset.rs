@@ -1,4 +1,4 @@
-//! `TestToolset` (phase 4 brief 4.1): a `Toolset` whose account, tools, listing and results a
+//! `TestToolset`: a `Toolset` whose account, tools, listing and results a
 //! test sets and changes between runs; it records every call.
 
 use std::collections::HashMap;
@@ -8,13 +8,13 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
-    Author, Gate, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
-    ToolsetOutput, ToolsetTool,
+    Author, GateDecision, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError,
+    ToolsetListing, ToolsetOutput, ToolsetTool,
 };
 
 use super::Hold;
 
-type GateFn = dyn Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync;
+type GateFn = dyn Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync;
 
 struct State {
     account: Option<&'static str>,
@@ -82,7 +82,7 @@ impl TestToolset {
     #[must_use]
     pub fn gate(
         self,
-        gate: impl Fn(&ToolsetTool, &ToolContext) -> Gate + Send + Sync + 'static,
+        gate: impl Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync + 'static,
     ) -> Self {
         self.state().gate = Some(Arc::new(gate));
         self
@@ -166,11 +166,11 @@ impl Toolset for TestToolset {
         futures::future::ready(listed).boxed()
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> Gate {
+    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> GateDecision {
         let gate = self.state().gate.clone();
         match gate {
             Some(gate) => gate(tool, cx),
-            None => Gate::approval(format!("Run {}__{}?", self.name, tool.name())),
+            None => GateDecision::approval(format!("Run {}__{}?", self.name, tool.name())),
         }
     }
 

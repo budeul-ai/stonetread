@@ -1,4 +1,4 @@
-//! The application's database as the pages call it (phase 7 brief 3.2): in memory and
+//! The application's database as the pages call it: in memory and
 //! deterministic. examples/multi-agent.md's `impl Db { responders }` block is at the end,
 //! verbatim.
 
@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use stonetread::chrono::{DateTime, Utc};
+use stonetread::time::UtcDateTime;
 use stonetread::{AgentKey, Author, Message, RunId, ThreadId};
 
 use super::fakes::Tokens;
@@ -114,7 +114,7 @@ pub struct FeedItem {
     pub by: AgentKey,
     pub request: String,
     pub response: String,
-    pub at: DateTime<Utc>,
+    pub at: UtcDateTime,
 }
 
 #[derive(Debug, Clone)]
@@ -423,7 +423,11 @@ impl Db {
     /// Adds the item unless one of the same run is there (`INSERT IGNORE` on the run's key).
     pub async fn insert_feed_once(&self, item: FeedItem) -> Result<(), DbError> {
         self.with(|state| {
-            if !state.feed.iter().any(|old| old.run == item.run) {
+            if !state
+                .feed
+                .iter()
+                .any(|old| old.thread == item.thread && old.run == item.run)
+            {
                 state.feed.push(item);
             }
         });

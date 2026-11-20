@@ -3,12 +3,25 @@
 //! in English; an application writes its own instructions and questions in its own language.
 //!
 //! Only [`PERMISSION_NOT_CHECKED`] is public: a gate written outside the engine that cannot judge
-//! returns `Gate::deny(PERMISSION_NOT_CHECKED)`.
+//! returns `GateDecision::deny(PERMISSION_NOT_CHECKED)`.
 
-use chrono::{DateTime, Utc};
 use stonetread_core::{ErrorCode, QuestionId, ThreadId};
+use time::UtcDateTime;
 
 // ---- 6.1 The ones the design names ----
+
+/// A completed tool call whose return value could not be encoded for the model.
+#[must_use]
+pub fn result_unreadable(reason: &str) -> String {
+    let end = reason
+        .char_indices()
+        .nth(512)
+        .map_or(reason.len(), |(i, _)| i);
+    format!(
+        "The tool completed, but its result could not be read: {}",
+        &reason[..end]
+    )
+}
 
 /// A gate refused (runtime.md "gate가 거절했을 때").
 pub(crate) fn gate_refused(reason: &str) -> String {
@@ -40,7 +53,7 @@ pub(crate) const APPROVAL_EXPIRED: &str =
 pub(crate) const RESULT_UNKNOWN: &str = "The result of this call is unknown: it was started, but no result came back. It may or may not have taken effect.";
 
 /// A fixed sentence about a call whose result is unknown, followed by what the tool said when it
-/// could not tell whether its work happened (`ToolError::unknown`; dogfooding D31). Nothing is
+/// could not tell whether its work happened (`ToolError::unknown`). Nothing is
 /// added when it said nothing.
 pub(crate) fn tool_said(sentence: &str, said: Option<&str>) -> String {
     match said.map(str::trim).filter(|said| !said.is_empty()) {
@@ -50,7 +63,7 @@ pub(crate) fn tool_said(sentence: &str, said: Option<&str>) -> String {
 }
 
 /// The result is unknown, and a person chose not to run it again, with their reason when they
-/// gave one (dogfooding D33, as for a refused approval).
+/// gave one.
 pub(crate) fn unknown_not_run_again(reason: &str) -> String {
     if reason.trim().is_empty() {
         "The result of this call is unknown: it was started, but no result came back. A person chose not to run it again, so it was not run again.".into()
@@ -65,7 +78,7 @@ pub(crate) fn unknown_not_run_again(reason: &str) -> String {
 pub(crate) const RESULT_UNKNOWN_NOBODY_ANSWERED: &str = "The result of this call is unknown: it was started, but no result came back. Nobody answered whether to run it again, so it was not run again.";
 
 /// An approved call that never ran because the run that was to carry it out failed before it
-/// started (dogfooding D10, the phase 3 brief's 7A.97); `code` is that run's error code.
+/// started; `code` is that run's error code.
 pub(crate) fn approved_not_run(code: stonetread_core::ErrorCode) -> String {
     format!(
         "Not run: this call was approved, but the run that was to carry it out failed before \
@@ -73,8 +86,7 @@ pub(crate) fn approved_not_run(code: stonetread_core::ErrorCode) -> String {
     )
 }
 
-/// A call that already started (or was sent) and that the re-check refuses to run again
-/// (dogfooding D7, 7A.120): it stays `unknown`, and the model reads why it was not run again.
+/// Explains why a call stays `unknown` after the checks refuse to run it again.
 /// `sent` for a toolset's call, else "started".
 pub(crate) fn unknown_not_again(sent: bool, why: &str) -> String {
     let (did, again) = if sent {
@@ -93,7 +105,7 @@ pub(crate) const RESULT_UNKNOWN_GRANT_GONE: &str = "The result of this call is u
 pub(crate) const RESULT_UNKNOWN_AFTER_RETRY: &str = "The result of this call is unknown: it was started twice and no result came back either time. It may or may not have taken effect.";
 
 /// The line in the instructions when the request has a message the framework prefixed with its
-/// writer's name in brackets (dogfooding D32).
+/// writer's name in brackets.
 pub(crate) const NAME_PREFIX_LINE: &str = "The name in brackets at the start of a message from a person or another agent, such as \"[Alice] \", was added by the system to show who wrote it; do not write such a name at the start of your own replies.";
 
 /// The line at the end of the instructions (runtime.md "묻는 것은 시스템이다").
@@ -103,7 +115,7 @@ pub(crate) const APPROVAL_LINE: &str = "Some of your tools need a person's appro
 
 /// The reason a gate that failed refuses with; the engine wraps it in the gate's refusal. A
 /// gate written outside the engine that cannot judge (the Python binding's wrapper of a gate
-/// that raised) returns `Gate::deny(PERMISSION_NOT_CHECKED)`.
+/// that raised) returns `GateDecision::deny(PERMISSION_NOT_CHECKED)`.
 pub const PERMISSION_NOT_CHECKED: &str = "the permission for this call could not be checked";
 
 /// The reason the application's gate cannot ask for a client or framework tool.
@@ -220,13 +232,17 @@ pub(crate) const HIDDEN_PREFIX: &str =
 /// `RecentRuns`' message for one run summary.
 pub(crate) fn recent_run(
     thread: &ThreadId,
-    finished_at: DateTime<Utc>,
+    finished_at: UtcDateTime,
     request: &str,
     response: &str,
 ) -> String {
     format!(
         "Work finished in another thread ({thread}, {} UTC):\nRequest: {request}\nResponse: {response}",
-        finished_at.format("%Y-%m-%d %H:%M")
+        finished_at
+            .format(time::macros::format_description!(
+                "[year]-[month]-[day] [hour]:[minute]"
+            ))
+            .expect("formatting a UTC timestamp as text")
     )
 }
 
@@ -239,7 +255,7 @@ pub(crate) const CONTINUE: &str = "Continue.";
 // ---- 6.7 Shown to a person ----
 
 /// The retry question's message (runtime.md "결과를 모르는 도구 호출"), with what the tool said
-/// when it could not tell (dogfooding D31).
+/// when it could not tell.
 pub(crate) fn retry_question(tool: &str, said: Option<&str>) -> String {
     tool_said(
         &format!(
@@ -249,12 +265,12 @@ pub(crate) fn retry_question(tool: &str, said: Option<&str>) -> String {
     )
 }
 
-/// The result of a tool that said it stopped with a message (review L16, 7A.107).
+/// The result of a tool that said it stopped with a message.
 pub(crate) fn tool_stopped(message: &str) -> String {
     format!("Stopped: {message}")
 }
 
-/// The tool error a tool gets when it asks a question after the run was stopped (review L11).
+/// The tool error a tool gets when it asks a question after the run was stopped.
 pub(crate) const STOPPED_NO_QUESTION: &str = "the run was stopped, so no question can be asked";
 
 #[cfg(test)]

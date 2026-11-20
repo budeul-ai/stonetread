@@ -1,4 +1,4 @@
-//! Tools for the agent loop's tests (phase 4 brief 4.1), built with `Tool::builder`.
+//! Tools for the agent loop's tests, built with `Tool::builder`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -226,12 +226,12 @@ pub fn transfer() -> (Tool, Counter) {
             let amount = args["amount"].as_u64().unwrap_or(0);
             let to = args["to"].as_str().unwrap_or_default();
             if amount > 10_000_000 {
-                stonetread_core::Gate::deny("한 번에 1,000만 원을 넘게 보낼 수 없다")
+                stonetread_core::GateDecision::deny("한 번에 1,000만 원을 넘게 보낼 수 없다")
             } else if amount > 100_000 {
-                stonetread_core::Gate::approval(format!("{to}에게 {amount}원을 보낼까요?"))
+                stonetread_core::GateDecision::approval(format!("{to}에게 {amount}원을 보낼까요?"))
                     .expires_in(std::time::Duration::from_hours(1))
             } else {
-                stonetread_core::Gate::Open
+                stonetread_core::GateDecision::Open
             }
         });
     (tool, counter)
@@ -257,9 +257,9 @@ pub fn push() -> (Tool, Counter) {
         .gate(|args, _cx| {
             let repo = args["repo"].as_str().unwrap_or_default();
             if args["branch"] == "main" {
-                return stonetread_core::Gate::deny("main에는 직접 push하지 않는다");
+                return stonetread_core::GateDecision::deny("main에는 직접 push하지 않는다");
             }
-            stonetread_core::Gate::approval(format!("{repo}에 push할까요?"))
+            stonetread_core::GateDecision::approval(format!("{repo}에 push할까요?"))
                 .remember(format!("github.push:{repo}"))
         });
     (tool, counter)

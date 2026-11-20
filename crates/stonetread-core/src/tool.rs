@@ -8,7 +8,7 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::future::{BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::JsonObject;
 use crate::error::{ToolError, ToolResult};
-use crate::gate::Gate;
-use crate::id::{AgentKey, Author, MessageId, RunId, ThreadId, ToolCallId};
+use crate::gate::GateDecision;
+use crate::id::{AgentKey, Author, ExecutionScope, MessageId, RunId, ToolCallId};
 use crate::model::ToolSpec;
 use crate::question::{PostedQuestion, Question};
 
@@ -310,10 +310,9 @@ impl From<Value> for ToolOutput {
 
 type CallFn =
     dyn Fn(ToolContext, Value) -> BoxFuture<'static, ToolResult<ToolOutput>> + Send + Sync;
-type GateFn = dyn Fn(&Value, &ToolContext) -> Gate + Send + Sync;
+type GateFn = dyn Fn(&Value, &ToolContext) -> GateDecision + Send + Sync;
 
-/// How long the message of an `approval()` tool's question may be, in characters (the
-/// brief's 7A.6).
+/// How long the message of an `approval()` tool's question may be, in characters.
 const APPROVAL_MESSAGE_CHARS: usize = 200;
 
 #[derive(Clone)]
@@ -327,6 +326,8 @@ enum ToolKind {
 
 #[derive(Clone)]
 struct ToolInner {
+    bound_arguments: bool,
+    argument_validator: Arc<OnceLock<crate::Result<jsonschema::Validator>>>,
     name: String,
     description: String,
     input_schema: Value,
@@ -405,6 +406,8 @@ impl Tool {
     fn new(name: String, description: String, input_schema: Value, kind: ToolKind) -> Self {
         Self {
             inner: Arc::new(ToolInner {
+                bound_arguments: false,
+                argument_validator: Arc::default(),
                 name,
                 description,
                 input_schema,
@@ -422,7 +425,7 @@ impl Tool {
     #[must_use]
     pub fn gate(
         mut self,
-        f: impl Fn(&Value, &ToolContext) -> Gate + Send + Sync + 'static,
+        f: impl Fn(&Value, &ToolContext) -> GateDecision + Send + Sync + 'static,
     ) -> Self {
         Arc::make_mut(&mut self.inner).gate = Some(Arc::new(f));
         self
@@ -439,12 +442,12 @@ impl Tool {
         let paragraph = first_paragraph(&self.inner.description);
         let approval: Arc<GateFn> = if paragraph.is_empty() {
             let question = crate::toolset::run_question(&self.inner.name);
-            Arc::new(move |_arguments, _cx| Gate::approval(question.clone()))
+            Arc::new(move |_arguments, _cx| GateDecision::approval(question.clone()))
         } else {
             let lead = paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned();
             let order = required_order(&self.inner.input_schema);
             Arc::new(move |arguments, _cx| {
-                Gate::approval(approval_message(&lead, &order, arguments))
+                GateDecision::approval(approval_message(&lead, &order, arguments))
             })
         };
         Arc::make_mut(&mut self.inner).approval = Some(approval);
@@ -476,6 +479,28 @@ impl Tool {
         &self.inner.input_schema
     }
 
+    /// Marks a generated typed tool. Its binder validates the values and applies
+    /// defaults, including language-specific null/default conversions.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_typed_arguments(mut self) -> Self {
+        Arc::make_mut(&mut self.inner).bound_arguments = true;
+        self
+    }
+
+    /// Checks raw function arguments before calling application code. Typed tools
+    /// apply their binder's validation and default-value rules.
+    pub fn check_arguments(&self, arguments: &Value) -> crate::Result<()> {
+        if self.inner.bound_arguments || !matches!(self.inner.kind, ToolKind::Function(_)) {
+            return Ok(());
+        }
+        let compiled = self
+            .inner
+            .argument_validator
+            .get_or_init(|| crate::limits::compile_schema(self.input_schema()));
+        crate::limits::check_compiled_schema(compiled.as_ref().map_err(Clone::clone)?, arguments)
+    }
+
     /// Whether it may be run again once when its result is unknown.
     #[must_use]
     pub fn is_idempotent(&self) -> bool {
@@ -498,16 +523,19 @@ impl Tool {
             .build()
     }
 
-    /// The tool's own gate for these arguments. `Gate::Open` for a tool without one. With
+    /// Evaluates the tool's own gate for these arguments. Returns [`GateDecision::Open`] by default. With
     /// both `gate` and `approval`, the stricter answer wins: a refusal, then an input, then an
     /// approval, then open; on a tie the `gate` function's answer is kept.
     #[must_use]
-    pub fn check(&self, arguments: &Value, cx: &ToolContext) -> Gate {
+    pub fn check(&self, arguments: &Value, cx: &ToolContext) -> GateDecision {
+        if let Err(error) = self.check_arguments(arguments) {
+            return GateDecision::deny(error.message());
+        }
         let from_gate = self
             .inner
             .gate
             .as_ref()
-            .map_or(Gate::Open, |gate| gate(arguments, cx));
+            .map_or(GateDecision::Open, |gate| gate(arguments, cx));
         match &self.inner.approval {
             Some(approval) => {
                 let asked = approval(arguments, cx);
@@ -528,6 +556,9 @@ impl Tool {
         cx: ToolContext,
         arguments: Value,
     ) -> BoxFuture<'static, ToolResult<ToolOutput>> {
+        if let Err(error) = self.check_arguments(&arguments) {
+            return futures::future::ready(Err(ToolError::new(error.message()))).boxed();
+        }
         match &self.inner.kind {
             ToolKind::Function(call) => call(cx, arguments),
             ToolKind::AskUser { .. } => futures::future::ready(Err(ToolError::new(
@@ -570,12 +601,12 @@ fn first_paragraph(description: &str) -> String {
 }
 
 /// How strict a gate's answer is, for combining a tool's `gate` with its `approval`.
-fn strictness(gate: &Gate) -> u8 {
+fn strictness(gate: &GateDecision) -> u8 {
     match gate {
-        Gate::Open => 0,
-        Gate::Approval(_) => 1,
-        Gate::Input(_) => 2,
-        Gate::Deny(_) => 3,
+        GateDecision::Open => 0,
+        GateDecision::Approval(_) => 1,
+        GateDecision::Input(_) => 2,
+        GateDecision::Deny(_) => 3,
     }
 }
 
@@ -617,7 +648,13 @@ fn approval_message(lead: &str, order: &[String], arguments: &Value) -> String {
     } else {
         format!("{lead}: {}", values.join(", "))
     };
-    message.chars().take(APPROVAL_MESSAGE_CHARS).collect()
+    if message.chars().count() <= APPROVAL_MESSAGE_CHARS {
+        message
+    } else {
+        let mut preview: String = message.chars().take(APPROVAL_MESSAGE_CHARS - 1).collect();
+        preview.push('…');
+        preview
+    }
 }
 
 /// Lets `.tool(x)` and `.tools([x, y])` take what `#[tool]` generates as well as a [`Tool`].
@@ -699,7 +736,7 @@ pub mod tools {
                 "properties": properties,
                 "required": ["question"],
             });
-            // The wording a model is told is the engine's (phase 4); this is a plain placeholder.
+            // The wording a model is told is the engine's; this is a plain placeholder.
             Tool::new(
                 "ask_user".into(),
                 "Ask the person a question.".into(),
@@ -717,12 +754,46 @@ pub struct ToolContext {
     parts: Arc<ToolContextParts>,
 }
 
+/// The typed arguments bound by a tool adapter for one authorization and execution.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct ToolPreparation(Arc<OnceLock<PreparedArguments>>);
+
+struct PreparedArguments {
+    value: Box<dyn Any + Send + Sync>,
+    fingerprint: String,
+}
+
+impl ToolPreparation {
+    /// Store the arguments and their fingerprint once.
+    pub fn set<T: Any + Send + Sync>(&self, value: T, fingerprint: String) -> bool {
+        self.0
+            .set(PreparedArguments {
+                value: Box::new(value),
+                fingerprint,
+            })
+            .is_ok()
+    }
+
+    /// The particular arguments the gate checked.
+    #[must_use]
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.0.get()?.value.downcast_ref()
+    }
+
+    /// The durable fingerprint of the checked arguments.
+    #[must_use]
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.0.get().map(|prepared| prepared.fingerprint.as_str())
+    }
+}
+
 /// What a [`ToolContext`] holds. Built by the engine, and by tests.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ToolContextParts {
-    /// The thread.
-    pub thread_id: ThreadId,
+    /// The named conversation or independent operation in which the tool runs.
+    pub scope: ExecutionScope,
     /// The run that runs the call.
     pub run_id: RunId,
     /// The agent that made the call.
@@ -733,7 +804,7 @@ pub struct ToolContextParts {
     pub approved_by: Option<Author>,
     /// The call.
     pub tool_call_id: ToolCallId,
-    /// The person's answer, when the tool's gate asked with `Gate::input`.
+    /// The person's answer, when the tool's gate asked with `GateDecision::input`.
     pub input: Option<Value>,
     /// The application's state put into the Runtime with `.data(value)`.
     pub data: DataMap,
@@ -741,6 +812,9 @@ pub struct ToolContextParts {
     pub cancel: CancellationToken,
     /// What the engine does for a running tool. `None` in a gate check and in tests.
     pub host: Option<Arc<dyn ToolHost>>,
+    /// Private to tool adapters. The engine shares it between authorization and execution.
+    #[doc(hidden)]
+    pub preparation: ToolPreparation,
 }
 
 impl ToolContextParts {
@@ -748,13 +822,13 @@ impl ToolContextParts {
     /// data, a token that is not cancelled, and no host.
     #[must_use]
     pub fn new(
-        thread_id: ThreadId,
+        scope: ExecutionScope,
         run_id: RunId,
         agent: AgentKey,
         tool_call_id: ToolCallId,
     ) -> Self {
         Self {
-            thread_id,
+            scope,
             run_id,
             agent,
             requested_by: None,
@@ -764,6 +838,7 @@ impl ToolContextParts {
             data: DataMap::new(),
             cancel: CancellationToken::new(),
             host: None,
+            preparation: ToolPreparation::default(),
         }
     }
 }
@@ -771,7 +846,7 @@ impl ToolContextParts {
 impl fmt::Debug for ToolContextParts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolContextParts")
-            .field("thread_id", &self.thread_id)
+            .field("scope", &self.scope)
             .field("run_id", &self.run_id)
             .field("agent", &self.agent)
             .field("tool_call_id", &self.tool_call_id)
@@ -780,6 +855,18 @@ impl fmt::Debug for ToolContextParts {
 }
 
 impl ToolContext {
+    /// The conversation ID, or `None` for an independent execution.
+    #[must_use]
+    pub fn conversation_id(&self) -> Option<&crate::ThreadId> {
+        self.scope().conversation_id()
+    }
+
+    /// The root run of the independent operation, if any.
+    #[must_use]
+    pub fn standalone_root(&self) -> Option<&RunId> {
+        self.scope().standalone_root()
+    }
+
     /// A context from its parts.
     #[must_use]
     pub fn new(parts: ToolContextParts) -> Self {
@@ -788,10 +875,27 @@ impl ToolContext {
         }
     }
 
-    /// The thread.
+    /// The preparation shared by the gate and body of this attempt.
+    #[doc(hidden)]
     #[must_use]
-    pub fn thread_id(&self) -> &ThreadId {
-        &self.parts.thread_id
+    pub fn preparation(&self) -> &ToolPreparation {
+        &self.parts.preparation
+    }
+
+    /// A direct call has its own arguments even when it reuses another call's context.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_preparation(&self) -> Self {
+        Self::new(ToolContextParts {
+            preparation: ToolPreparation::default(),
+            ..(*self.parts).clone()
+        })
+    }
+
+    /// The named conversation or independent operation in which the tool runs.
+    #[must_use]
+    pub fn scope(&self) -> &ExecutionScope {
+        &self.parts.scope
     }
 
     /// The run that runs the call.
@@ -826,7 +930,7 @@ impl ToolContext {
         &self.parts.tool_call_id
     }
 
-    /// The person's answer when the tool's gate asked with `Gate::input`.
+    /// The person's answer when the tool's gate asked with `GateDecision::input`.
     #[must_use]
     pub fn input(&self) -> Option<&Value> {
         self.parts.input.as_ref()
@@ -894,7 +998,7 @@ impl ToolContext {
 impl fmt::Debug for ToolContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolContext")
-            .field("thread_id", &self.parts.thread_id)
+            .field("scope", &self.parts.scope)
             .field("run_id", &self.parts.run_id)
             .field("agent", &self.parts.agent)
             .field("tool_call_id", &self.parts.tool_call_id)
@@ -1040,9 +1144,10 @@ mod tests {
     #[test]
     fn a_function_tool_runs_and_returns_its_output() {
         let tool = send_mail();
-        let output = futures::executor::block_on(
-            tool.call(context(DataMap::new()), json!({ "to": "team@example.com" })),
-        )
+        let output = futures::executor::block_on(tool.call(
+            context(DataMap::new()),
+            json!({ "to": "team@example.com", "subject": "", "body": "" }),
+        ))
         .unwrap();
         assert_eq!(output.content, "team@example.com에게 보냈다");
         assert_eq!(tool.name(), "send_mail");
@@ -1053,7 +1158,7 @@ mod tests {
     fn a_tool_without_a_gate_is_open() {
         assert_eq!(
             search().check(&json!({}), &context(DataMap::new())),
-            Gate::Open
+            GateDecision::Open
         );
     }
 
@@ -1064,21 +1169,24 @@ mod tests {
             .input_schema(json!({ "type": "object" }))
             .function(|_cx, _arguments| async { Ok::<_, ToolError>("sent") })
             .gate(|arguments, _cx| match arguments["amount"].as_u64() {
-                Some(amount) if amount > 10_000_000 => Gate::deny("too much"),
+                Some(amount) if amount > 10_000_000 => GateDecision::deny("too much"),
                 Some(amount) if amount > 100_000 => {
-                    Gate::approval(format!("{amount}원을 보낼까요?"))
+                    GateDecision::approval(format!("{amount}원을 보낼까요?"))
                 }
-                _ => Gate::Open,
+                _ => GateDecision::Open,
             });
         let cx = context(DataMap::new());
-        assert_eq!(transfer.check(&json!({ "amount": 5 }), &cx), Gate::Open);
+        assert_eq!(
+            transfer.check(&json!({ "amount": 5 }), &cx),
+            GateDecision::Open
+        );
         assert_eq!(
             transfer.check(&json!({ "amount": 200_000 }), &cx),
-            Gate::approval("200000원을 보낼까요?")
+            GateDecision::approval("200000원을 보낼까요?")
         );
         assert_eq!(
             transfer.check(&json!({ "amount": 20_000_000 }), &cx),
-            Gate::deny("too much")
+            GateDecision::deny("too much")
         );
     }
 
@@ -1090,43 +1198,47 @@ mod tests {
         );
         assert_eq!(
             gate,
-            Gate::approval("메일을 보낸다: team@example.com, 취소, 내일 회의는 없다, 3")
+            GateDecision::approval("메일을 보낸다: team@example.com, 취소, 내일 회의는 없다, 3")
         );
-        let Gate::Approval(ask) = send_mail().check(
+        let GateDecision::Approval(ask) = send_mail().check(
             &json!({ "to": "x".repeat(300), "subject": "", "body": "" }),
             &context(DataMap::new()),
         ) else {
             unreachable!()
         };
         assert_eq!(ask.message.chars().count(), 200);
+        assert!(ask.message.ends_with('…'));
     }
 
     #[test]
     fn approval_and_a_gate_together_give_the_stricter_in_either_order() {
         let gated = |tool: Tool| {
             tool.gate(|arguments, _cx| match arguments["to"].as_str() {
-                Some("ceo@example.com") => Gate::deny("not to the CEO"),
-                Some("") => Gate::input("to whom?", json!({ "type": "string" })),
-                _ => Gate::Open,
+                Some("ceo@example.com") => GateDecision::deny("not to the CEO"),
+                Some("") => GateDecision::input("to whom?", json!({ "type": "string" })),
+                _ => GateDecision::Open,
             })
         };
         let cx = context(DataMap::new());
         for tool in [
             gated(send_mail()),
-            gated(send_mail().gate(|_, _| Gate::Open)).approval(),
+            gated(send_mail().gate(|_, _| GateDecision::Open)).approval(),
         ] {
             let asked = tool.check(
                 &json!({ "to": "team@example.com", "subject": "s", "body": "b" }),
                 &cx,
             );
-            assert!(matches!(asked, Gate::Approval(_)), "{asked:?}");
+            assert!(matches!(asked, GateDecision::Approval(_)), "{asked:?}");
             assert_eq!(
-                tool.check(&json!({ "to": "ceo@example.com" }), &cx),
-                Gate::deny("not to the CEO")
+                tool.check(
+                    &json!({ "to": "ceo@example.com", "subject": "s", "body": "b" }),
+                    &cx
+                ),
+                GateDecision::deny("not to the CEO")
             );
             assert!(matches!(
-                tool.check(&json!({ "to": "" }), &cx),
-                Gate::Input(_)
+                tool.check(&json!({ "to": "", "subject": "s", "body": "b" }), &cx),
+                GateDecision::Input(_)
             ));
         }
     }
@@ -1134,9 +1246,14 @@ mod tests {
     #[test]
     fn a_tool_has_a_gate_when_it_was_given_one_or_approval() {
         assert!(!search().has_gate());
-        assert!(search().gate(|_, _| Gate::Open).has_gate());
+        assert!(search().gate(|_, _| GateDecision::Open).has_gate());
         assert!(search().approval().has_gate());
-        assert!(search().gate(|_, _| Gate::Open).approval().has_gate());
+        assert!(
+            search()
+                .gate(|_, _| GateDecision::Open)
+                .approval()
+                .has_gate()
+        );
     }
 
     #[test]
@@ -1148,7 +1265,9 @@ mod tests {
                 &json!({ "to": "team@example.com" }),
                 &context(DataMap::new())
             ),
-            Gate::approval("메일을 보낸다. 같은 tool call로는 한 번만 나간다: team@example.com")
+            GateDecision::approval(
+                "메일을 보낸다. 같은 tool call로는 한 번만 나간다: team@example.com"
+            )
         );
     }
 
@@ -1329,6 +1448,6 @@ mod tests {
             .function(|_cx, _arguments| async { Ok::<_, ToolError>("done") })
             .approval();
         let gate = tool.check(&json!({ "path": "/tmp" }), &context(DataMap::new()));
-        assert_eq!(gate, Gate::approval("Run wipe?"));
+        assert_eq!(gate, GateDecision::approval("Run wipe?"));
     }
 }

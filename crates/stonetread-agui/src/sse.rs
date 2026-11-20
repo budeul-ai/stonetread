@@ -1,8 +1,7 @@
-//! Server-sent events (output.md "이벤트 기록": "SSE의 `id:`가 이 이벤트 순번이다"; api.md
-//! `agui::sse(subscription)`; phase 5 review §5 and §8 item 3).
+//! Writes SSE frames using the persisted event sequence as the SSE `id:`.
 //!
-//! The stored text is sent as it is, so a later library that decodes differently cannot change
-//! what goes out; the library writes no `id:`, so this module does.
+//! Replay sends the stored event text directly. StoneTread writes the `id:` line since the
+//! AG-UI encoder only writes the event payload.
 
 use std::convert::Infallible;
 use std::pin::Pin;

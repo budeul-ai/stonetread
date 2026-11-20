@@ -1,13 +1,4 @@
-"""examples/client-tools.md: both Python blocks and the page's claims.
-
-Block 1, the run handler that keeps only the screen's tools, is `app/server_client_tools.py`; it is
-served on its own app (its route path is server.md's) with the server tests' lifespan, and
-`test_the_client_tools_handler_keeps_only_the_screen_tools` checks it through HTTP. Block 2 uses
-names the page assumes (`runtime`, `thread`): it is the body of `client_tools_block_2`, unchanged.
-
-Rust only (they move the clock): the client tool clock stopped while an interrupt is open, and a
-client tool call that expires after `client_tool_timeout`.
-"""
+"""Client tool filtering, deferred execution, and result submission through the SDK and HTTP."""
 
 from __future__ import annotations
 
@@ -36,7 +27,6 @@ from test_example_server import body, frames, server, user_message
 
 
 async def client_tools_block_2(runtime: Runtime, thread: str) -> None:
-    # ---- examples/client-tools.md block 2 (lines 225-248) ----
     open_page = {
         "name": "open_page",
         "description": "앱의 화면을 연다",
@@ -61,7 +51,6 @@ async def client_tools_block_2(runtime: Runtime, thread: str) -> None:
     [next_run] = await runtime.submit_tool_results(thread, [ClientToolResult(call.id, "봄 행사 프로젝트 화면을 열었다")])
     result = await next_run.wait()
     print(result.text)   # "봄 행사 프로젝트를 열었습니다."
-    # ---- end of examples/client-tools.md block 2 ----
 
 
 def approval_tool(name: str) -> Tool:

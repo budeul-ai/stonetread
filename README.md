@@ -1,2 +1,37 @@
-# stonetread
-StoneTread: a Rust agent platform framework. Agent runtime, AG-UI streaming to many clients, and a MySQL context store, with Python bindings.
+# StoneTread
+
+StoneTread는 Rust와 Python에서 대화형 agent와 독립 작업을 실행하는 프레임워크다.
+한 사용자가 도구 실행을 승인하면 같은 대화를 구독한 화면에 결과가 전달된다. MySQL을
+공유하는 서버는 실행 기록을 읽어 다른 서버에서 중단된 run을 이어갈 수 있다.
+앱은 사용자 인증, 대화 접근 권한, 어떤 agent가 답할지를 정한다.
+
+| 만들려는 것 | 시작하는 곳 |
+| --- | --- |
+| API 키 없이 첫 agent와 도구를 실행하는 앱 | [빠른 시작](docs/examples/quickstart.md) |
+| 같은 작업을 Rust와 Python으로 구현하는 방법 | [Components](docs/components/index.mdx) |
+| 대화 없이 원자료로 위키 초안을 작성하고 작업 ID로 재접속하는 앱 | [독립 실행 예제](docs/examples/memory.md#대화-없이-위키-초안-만들기) |
+| 여러 화면이 같은 대화를 보고 재접속할 수 있는 HTTP 서버 | [AG-UI 서버 예제](docs/examples/server.md) |
+| Python으로 신청과 담당자 승인, 도구 실행을 연결하는 앱 | [회의실 예약 예제](docs/demos/room-booking.md) |
+| 승인, 클라이언트 도구, 여러 서버 사이의 실행 인계를 함께 쓰는 서비스 | [Deskhand 예제 앱](docs/demos/deskhand.md) |
+
+모델 키나 MySQL 없이 첫 예제를 실행하려면 저장소 루트에서 사용하려는 언어의 명령을 고른다. 두 프로그램 모두 메모리에 대화를 저장하고 날씨 도구를 호출한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin quickstart-weather
+uv run --locked --project examples/handbook python examples/handbook/python/quickstart-weather.py
+```
+
+Python 바인딩은 CPython 3.14 이상과 free-threaded CPython 3.14t 이상을 대상으로 한다.
+[Python 바인딩](docs/design/python-bindings.md) · [전체 문서](docs/README.md)
+
+## 문서 사이트
+
+Node.js 20.19 이상, pnpm, Python 3이 설치된 환경에서 저장소 루트의 다음 명령을 실행한다.
+
+```sh
+pnpm -C docs install --frozen-lockfile
+pnpm -C docs start
+```
+
+브라우저에서 [127.0.0.1:3000](http://127.0.0.1:3000)을 연다. 정적 사이트를 빌드하려면
+`pnpm -C docs build`를 실행한다.

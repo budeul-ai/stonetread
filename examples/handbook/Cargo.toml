@@ -1,0 +1,17 @@
+[package]
+name = "stonetread-handbook"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+
+[dependencies]
+stonetread = { path = "../../crates/stonetread", features = ["mcp", "testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+anyhow = "1"

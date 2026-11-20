@@ -1,13 +1,16 @@
 //! The pure rules both stores apply: decisions on values each store has in hand, written once.
 //! The order of reads and writes inside a transaction stays with each store.
 
-use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
 use stonetread_core::{
     AgentKey, Answer, AnswerKind, Author, ClientToolResult, ClosedQuestions, Error, ErrorCode,
-    Fence, Fenced, InputOutcome, Message, QuestionKind, QuestionRecord, QuestionStatus, Remember,
-    RememberOffer, Result, RunId, RunRecord, RunStatus, StoredRunRequest, ThreadId, ThreadNews,
-    ToolCallId, ToolCallStatus,
+    ExecutionScope, Fence, Fenced, InputOutcome, Message, MessageId, NewRun, QuestionKind,
+    QuestionMessage, QuestionRecord, QuestionStatus, Remember, RememberOffer, Result, RunId,
+    RunRecord, RunStatus, StoredRunRequest, ThreadNews, ToolCallId, ToolCallStatus,
 };
+use time::UtcDateTime;
 
 // ---- the write check (storage.md "쓰기 확인") ----
 
@@ -63,17 +66,78 @@ pub(crate) fn judge(
 
 // ---- runs ----
 
+/// The immutable inputs of a standalone admission. The first call's message IDs are kept in
+/// storage. Retrying with freshly generated delivery IDs leaves the same messages in place.
+pub(crate) fn standalone_admission(request: &NewRun) -> Result<[u8; 32]> {
+    fn as_json(value: impl serde::Serialize) -> Result<serde_json::Value> {
+        serde_json::to_value(value).map_err(|error| {
+            Error::invalid_argument(format!("a standalone run's request is not JSON: {error}"))
+        })
+    }
+
+    fn hash_json(hash: &mut Sha256, mut value: serde_json::Value) {
+        value.sort_all_objects();
+        hash.update(value.to_string());
+        hash.update(b"\n");
+    }
+
+    let mut hash = Sha256::new();
+    hash.update(b"stonetread standalone request v1\n");
+    // No browser participates in a standalone job. [] and omission both offer zero tools.
+    let mut settings = request.request.clone();
+    settings.client_tools = None;
+    hash_json(
+        &mut hash,
+        as_json((
+            &request.agent,
+            request.requested_by.as_ref().map(Author::id),
+            settings,
+        ))?,
+    );
+    for message in &request.messages {
+        let serde_json::Value::Object(mut message) = as_json(message)? else {
+            return Err(Error::internal(
+                "a serialized message must be a JSON object",
+            ));
+        };
+        message.remove("id");
+        hash_json(&mut hash, serde_json::Value::Object(message));
+    }
+    Ok(hash.finalize().into())
+}
+
+pub(crate) fn check_standalone_replay(
+    request: &NewRun,
+    admission: [u8; 32],
+    stored: Option<[u8; 32]>,
+) -> Result<()> {
+    if !request.run_id_given {
+        return Err(Error::internal(
+            "generated standalone run id already exists",
+        ));
+    }
+    let stored =
+        stored.ok_or_else(|| Error::store("the standalone run's admission went missing"))?;
+    if stored != admission {
+        return Err(Error::invalid_argument(format!(
+            "standalone run `{}` already exists with a different request",
+            request.run_id
+        )));
+    }
+    Ok(())
+}
+
 /// A queued run that nobody has started, made now.
 pub(crate) fn queued_run(
-    thread_id: ThreadId,
+    scope: ExecutionScope,
     run_id: RunId,
     agent: AgentKey,
     requested_by: Option<Author>,
     request: StoredRunRequest,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
 ) -> RunRecord {
     RunRecord {
-        thread_id,
+        scope,
         run_id,
         agent,
         status: RunStatus::Queued,
@@ -103,12 +167,39 @@ pub(crate) fn queued_run(
     }
 }
 
+/// Reject a repeated node while tracing an effective queue dependency.
+pub(crate) fn check_dependency(
+    seen: &mut std::collections::HashSet<RunId>,
+    next: &RunId,
+) -> Result<()> {
+    if seen.insert(next.clone()) {
+        Ok(())
+    } else {
+        Err(Error::invalid_argument(format!(
+            "the requested run dependency forms a cycle at `{next}`"
+        )))
+    }
+}
+
 /// The run a request stored is no longer there (it is read back in the same transaction).
 pub(crate) fn requested_run_missing() -> Error {
     Error::store("the requested run went missing")
 }
 
 // ---- record_input (A1 to A10, C1 to C3) ----
+
+/// Classification follows the same (agent scope, id) identity as the stored message (K4).
+pub(crate) fn question_message(
+    intents: &BTreeMap<(Option<AgentKey>, MessageId), QuestionMessage>,
+    message: &Message,
+) -> Option<QuestionMessage> {
+    if intents.is_empty() {
+        return None;
+    }
+    intents
+        .get(&(message.for_agent.clone(), message.id.clone()))
+        .copied()
+}
 
 /// What the answers, results and messages of one `record_input` did, gathered as they are
 /// taken.
@@ -121,6 +212,25 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+    /// An explicit reply lost its pending question. A7's ordinary-message fallback applies
+    /// only to chat messages, so discard this reply or roll back the input, as A2 requires.
+    pub(crate) fn closed_reply(
+        &mut self,
+        message: &Message,
+        closed: ClosedQuestions,
+    ) -> Result<()> {
+        let id = message.question_id.as_ref().ok_or_else(|| {
+            Error::invalid_argument("an explicit reply message must name its question")
+        })?;
+        match closed {
+            ClosedQuestions::Fail => Err(Error::question_not_pending(id)),
+            ClosedQuestions::Skip => {
+                self.outcome.skipped.push(id.clone());
+                Ok(())
+            }
+        }
+    }
+
     /// A run this call picked or made to carry a step on or to read an answer, once.
     pub(crate) fn continue_with(&mut self, run_id: Option<RunId>) {
         if let Some(run_id) = run_id
@@ -180,6 +290,11 @@ pub(crate) fn judge_answer<R>(
         )));
     }
     crate::checks::answer_fits(question.kind, answer)?;
+    if let stonetread_core::AnswerKind::Reply(value) = &answer.kind
+        && let Some(schema) = &question.body.response_schema
+    {
+        stonetread_core::limits::check_schema_value(schema, value)?;
+    }
     // A4: `remember` is taken only on an `Approve` to an approval that offers a key.
     if answer.remember.is_some() {
         let refused = if offer(&question).is_none() {
@@ -290,7 +405,7 @@ impl Remembered<'_> {
 }
 
 /// A6: a client tool result names a call the thread does not have.
-pub(crate) fn unknown_call(call: &ToolCallId, thread: &ThreadId) -> Error {
+pub(crate) fn unknown_call(call: &ToolCallId, thread: &ExecutionScope) -> Error {
     Error::new(
         ErrorCode::ToolCallNotFound,
         format!("tool call `{call}` is not in thread `{thread}`"),
@@ -313,6 +428,30 @@ pub(crate) fn result_message(result: ClientToolResult) -> Message {
     tool
 }
 
+/// The first copy of an ordinary input is authoritative even if another screen echoes it.
+/// Hidden per-agent context is intentionally deduplicated across runs of the same agent.
+pub(crate) fn check_message_owner(
+    incoming: &Message,
+    from_run: bool,
+    existing: Option<(&str, bool, bool)>,
+) -> Result<()> {
+    if let Some((role, same_owner, hidden)) = existing {
+        let same_context = hidden && !incoming.visible && incoming.for_agent.is_some();
+        if role != incoming.role.as_str() || !(same_owner || same_context) {
+            return Err(Error::invalid_argument(format!(
+                "message id `{}` belongs to another message source",
+                incoming.id
+            )));
+        }
+    } else if !from_run && incoming.for_agent.is_none() && incoming.id.is_server_reserved() {
+        return Err(Error::invalid_argument(format!(
+            "message id `{}` is reserved for server messages",
+            incoming.id
+        )));
+    }
+    Ok(())
+}
+
 /// A6: a result whose message id the thread already has is refused, unlike K4.
 pub(crate) fn result_id_taken(call: &ToolCallId, message: &Message) -> Error {
     Error::invalid_argument(format!(
@@ -325,4 +464,51 @@ pub(crate) fn result_id_taken(call: &ToolCallId, message: &Message) -> Error {
 /// the call row, not in the question.
 pub(crate) fn result_answer(question: &QuestionRecord) -> serde_json::Value {
     Answer::reply(question.question_id.clone(), serde_json::Value::Null).to_stored()
+}
+
+/// Build the response candidate once per call. The input transaction owns message insertion.
+pub(crate) fn response_candidate(
+    input: &stonetread_core::ThreadInput,
+    agent: AgentKey,
+    run_id: RunId,
+) -> Result<stonetread_core::NewRun> {
+    input.scope.validate_conversation()?;
+    agent.validate()?;
+    run_id.validate()?;
+    let by = input
+        .by
+        .as_ref()
+        .ok_or_else(|| Error::invalid_argument("respond requires a requester"))?;
+    let tools = input
+        .client_tools
+        .as_ref()
+        .ok_or_else(|| Error::invalid_argument("respond requires the screen's tool list"))?;
+    Ok(stonetread_core::NewRun {
+        scope: input.scope.clone(),
+        agent,
+        run_id,
+        run_id_given: false,
+        requested_by: Some(by.clone()),
+        messages: Vec::new(),
+        starts_after: None,
+        request: StoredRunRequest {
+            client_tools: Some(tools.clone()),
+            requested_by_name: by.display_name().map(str::to_owned),
+            ..StoredRunRequest::default()
+        },
+    })
+}
+
+pub(crate) fn reserved(
+    requested: stonetread_core::RunRequested,
+    tracked: bool,
+) -> Result<RunRecord> {
+    if requested.how == stonetread_core::RequestOutcome::Existing {
+        return Err(if tracked {
+            Error::invalid_argument("requested run ID is already in use")
+        } else {
+            Error::internal("generated response run id already exists")
+        });
+    }
+    Ok(requested.run)
 }

@@ -1,7 +1,6 @@
 //! Group 4.8: shutdown (runtime.md "배포할 때"), and 5a's a18 (a released run is taken over).
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -12,7 +11,7 @@ mod support;
 
 use std::time::Duration;
 
-use stonetread_core::{RunStatus, ThreadId};
+use stonetread_core::{ExecutionScope, RunStatus};
 use stonetread_engine::RunHandle;
 use support::*;
 
@@ -27,7 +26,7 @@ async fn age(h: &Harness) {
 
 /// A run that emits, works on a step until `work` is released, writes it, then waits for the
 /// shutdown before its next step.
-async fn stepping(h: &Harness, t: &ThreadId, work: &Hold) -> RunHandle {
+async fn stepping(h: &Harness, t: &ExecutionScope, work: &Hold) -> RunHandle {
     h.body.script(
         "a",
         vec![
@@ -156,6 +155,21 @@ async fn an_engine_that_shuts_down_starts_no_run() {
     h.wait_status(&handle.run_ref(), RunStatus::Succeeded).await;
 }
 
+#[tokio::test]
+async fn a_stalled_background_sweep_cannot_hold_shutdown_open() {
+    let h = Setup::new(1)
+        .auto()
+        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(50))
+        .memory()
+        .await;
+    let stalled = h.a().store.hold_next("startable_runs");
+    stalled.entered().await;
+    tokio::time::timeout(Duration::from_secs(3), h.a().engine.shutdown())
+        .await
+        .expect("the shutdown deadline also bounds an in-flight sweep");
+    shut(&h.a().engine.run(ask(&thread("t"), "a")).await.unwrap_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_flushes_what_was_emitted_before_it_releases() {
     let h = Harness::memory(1).await;
@@ -204,7 +218,7 @@ async fn shutdown_waits_for_an_observer_in_flight() {
 /// A run of `w` on A whose body works until `work` is released, whatever else happens: it holds
 /// a shutdown up to its timeout.
 /// The third hold has something at it once the run is told to release.
-async fn working(h: &Harness, t: &ThreadId) -> (RunHandle, Hold, Hold) {
+async fn working(h: &Harness, t: &ExecutionScope) -> (RunHandle, Hold, Hold) {
     let (work, told) = (Hold::new(), Hold::new());
     h.body
         .script("w", vec![Act::Told(told.clone()), Act::Work(work.clone())]);
@@ -531,7 +545,7 @@ async fn cancel_thread_of_a_thread_that_does_not_exist_is_ok() {
         .await
         .unwrap();
     let unknown = stonetread_core::RunRef {
-        thread_id: t,
+        scope: t,
         run_id: "r".into(),
     };
     assert_eq!(
@@ -540,12 +554,19 @@ async fn cancel_thread_of_a_thread_that_does_not_exist_is_ok() {
     );
 }
 
-// ---- run_handle (7A.92) ----
+// ---- run_handle ----
 
 crate::both!(run_handle_reads_the_run_row, threads);
 /// A run B started, waited on from A, which never saw it.
 async fn run_handle_reads_the_run_row(backend: Backend) {
-    let Some(h) = Harness::on(backend, 2).await else {
+    let Some(h) = Setup::new(2)
+        .engine_settings(0, |settings| {
+            settings.flush_interval = Duration::from_mins(1);
+            settings.lease_duration = Duration::from_mins(3);
+        })
+        .on(backend)
+        .await
+    else {
         return;
     };
     let t = thread("t");
@@ -556,9 +577,21 @@ async fn run_handle_reads_the_run_row(backend: Backend) {
     let handle = h.a().engine.run_handle(&started.run_ref()).await.unwrap();
     assert_eq!(handle.run_ref(), started.run_ref());
     assert_eq!(handle.status, RunStatus::Running, "the status at the read");
+    h.a().store.forget();
+    let waiter = handle.clone();
+    let waiting = tokio::spawn(async move { waiter.wait().await });
+    wait_until("the waiting engine to read the running row", || async {
+        h.a().store.count("run") > 0
+    })
+    .await;
     hold.release();
     assert_eq!(
-        handle.wait().await.unwrap().outcome,
+        tokio::time::timeout(PATIENCE, waiting)
+            .await
+            .expect("the first poll is bounded even with a long flush interval")
+            .unwrap()
+            .unwrap()
+            .outcome,
         stonetread_core::Outcome::Succeeded
     );
     assert_eq!(handle.current_status().await.unwrap(), RunStatus::Succeeded);
@@ -569,7 +602,7 @@ async fn run_handle_of_an_unknown_run_is_run_not_found() {
     let h = Harness::memory(1).await;
     let t = thread("t");
     let unknown_thread = stonetread_core::RunRef {
-        thread_id: thread("never"),
+        scope: thread("never"),
         run_id: "r".into(),
     };
     let not_found = |error: stonetread_core::Error| {
@@ -580,7 +613,7 @@ async fn run_handle_of_an_unknown_run_is_run_not_found() {
     let r = h.a().engine.run(ask(&t, "a")).await.unwrap();
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
     let unknown_run = stonetread_core::RunRef {
-        thread_id: t.clone(),
+        scope: t.clone(),
         run_id: "r".into(),
     };
     not_found(h.a().engine.run_handle(&unknown_run).await.unwrap_err());
@@ -606,7 +639,7 @@ async fn run_handle_works_after_shutdown() {
     );
 }
 
-// ---- dogfooding D4, S7: a takeover says why, and a hand-over is taken at once ----
+// ---- a takeover says why, and a hand-over is taken at once ----
 
 /// The `run taken over` lines logged so far.
 fn takeover_lines(log: &std::sync::Mutex<Vec<u8>>) -> Vec<String> {
@@ -665,7 +698,7 @@ async fn a_takeover_is_logged_with_why() {
     }
 }
 
-/// Dogfooding S7 (7A.96): a run handed over at a shutdown is taken within the takeover grace
+/// A run handed over at a shutdown is taken within the takeover grace
 /// (1 s) and one sweep (2 s), with a second to spare.
 #[tokio::test]
 async fn a_handed_over_run_is_taken_within_grace_and_one_sweep() {

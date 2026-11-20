@@ -1,17 +1,18 @@
 //! The columns each record is read with, and how a row becomes a record. A `*_id` column is
 //! the schema's BIGINT; it is read only to be used again inside the store.
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::Row;
 use sqlx::mysql::MySqlRow;
 use sqlx::types::Json;
 use stonetread_core::{
-    AgentKey, AgentSnapshot, AllowedBy, Author, CompactionRecord, Error, ErrorCode, Grant, GrantId,
-    Message, ModelCallPurpose, ModelCallRecord, QuestionBody, QuestionKind, QuestionRecord,
-    QuestionStatus, RunRecord, RunStatus, RunSummary, RunTotals, RunsOn, StoredEvent,
-    StoredMessage, StoredRunRequest, ThreadRecord, ToolCallRecord, ToolCallStatus, Usage,
+    AgentKey, AgentSnapshot, AllowedBy, Author, CompactionRecord, Error, ErrorCode, ExecutionScope,
+    Grant, GrantId, Message, ModelCallPurpose, ModelCallRecord, QuestionBody, QuestionKind,
+    QuestionRecord, QuestionStatus, RunRecord, RunStatus, RunSummary, RunTotals, RunsOn,
+    StoredEvent, StoredMessage, StoredRunRequest, ThreadRecord, ToolCallRecord, ToolCallStatus,
+    Usage,
 };
+use time::UtcDateTime;
 
 use super::Res;
 
@@ -26,9 +27,10 @@ pub(super) fn author_column(author: Option<&Author>) -> String {
 }
 
 fn bad(what: &str, value: &str) -> super::Failure {
-    Error::store(format!(
-        "the store holds a {what} it does not know: `{value}`"
-    ))
+    Error::new(
+        ErrorCode::Internal,
+        format!("unknown persisted {what}: `{value}`"),
+    )
     .into()
 }
 
@@ -49,7 +51,7 @@ fn question_status(value: &str) -> Res<QuestionStatus> {
 }
 
 /// The thread's columns (`t`).
-pub(super) const THREAD_COLUMNS: &str = "t.id, t.thread_key, t.last_message_seq, t.last_event_seq, \
+pub(super) const THREAD_COLUMNS: &str = "t.id, t.scope_key, t.last_message_seq, t.last_event_seq, \
      t.last_pruned_event_seq, t.oldest_event_at, t.running_run_id, \
      (SELECT rr.run_key FROM st_runs rr WHERE rr.id = t.running_run_id) AS running_run_key, \
      t.state, t.archived_at, t.deleted_at, t.created_at";
@@ -57,46 +59,46 @@ pub(super) const THREAD_COLUMNS: &str = "t.id, t.thread_key, t.last_message_seq,
 /// What a thread's head needs (`thread_heads`, read every 100 ms for each followed running
 /// thread): no state, which can be large and which the head does not carry (F12 of the
 /// performance review).
-pub(super) const HEAD_COLUMNS: &str = "t.thread_key, t.last_event_seq, t.last_pruned_event_seq, \
+pub(super) const HEAD_COLUMNS: &str = "t.scope_key, t.last_event_seq, t.last_pruned_event_seq, \
      (SELECT rr.run_key FROM st_runs rr WHERE rr.id = t.running_run_id) AS running_run_key, \
      t.deleted_at";
 
 pub(super) fn thread_head(row: &MySqlRow) -> Res<stonetread_core::ThreadHead> {
     Ok(stonetread_core::ThreadHead {
-        thread_id: row.try_get::<String, _>("thread_key")?.into(),
+        scope: ExecutionScope::from_storage_key(row.try_get("scope_key")?),
         last_event_seq: row.try_get("last_event_seq")?,
         last_pruned_event_seq: row.try_get("last_pruned_event_seq")?,
         running_run: row
             .try_get::<Option<String>, _>("running_run_key")?
             .map(Into::into),
-        deleted_at: row.try_get("deleted_at")?,
+        deleted_at: optional_utc(row, "deleted_at")?,
     })
 }
 
 pub(super) fn thread_record(row: &MySqlRow) -> Res<ThreadRecord> {
     Ok(ThreadRecord {
-        thread_id: row.try_get::<String, _>("thread_key")?.into(),
+        scope: ExecutionScope::from_storage_key(row.try_get("scope_key")?),
         last_message_seq: row.try_get("last_message_seq")?,
         last_event_seq: row.try_get("last_event_seq")?,
         last_pruned_event_seq: row.try_get("last_pruned_event_seq")?,
-        oldest_event_at: row.try_get("oldest_event_at")?,
+        oldest_event_at: optional_utc(row, "oldest_event_at")?,
         running_run: row
             .try_get::<Option<String>, _>("running_run_key")?
             .map(Into::into),
         state: row.try_get::<Option<Value>, _>("state")?,
-        archived_at: row.try_get("archived_at")?,
-        deleted_at: row.try_get("deleted_at")?,
-        created_at: row.try_get("created_at")?,
+        archived_at: optional_utc(row, "archived_at")?,
+        deleted_at: optional_utc(row, "deleted_at")?,
+        created_at: utc(row, "created_at")?,
     })
 }
 
 /// A run's columns (`r`, its thread `t`), with the keys of the runs it points at.
-pub(super) const RUN_COLUMNS: &str = "r.id, t.thread_key, r.run_key, r.agent_key, r.status, \
+pub(super) const RUN_COLUMNS: &str = "r.id, t.scope_key, r.run_key, r.agent_key, r.status, \
      r.requested_by, \
      (SELECT c.run_key FROM st_runs c WHERE c.id = r.continues_run_id) AS continues_key, \
      (SELECT s.run_key FROM st_runs s WHERE s.id = r.starts_after_run_id) AS starts_after_key, \
      (SELECT m.run_key FROM st_runs m WHERE m.id = r.merged_into_run_id) AS merged_into_key, \
-     r.model, r.request, r.agent_snapshot, r.input_through_seq, r.summary, r.first_event_seq, \
+     r.model, r.request, r.agent_snapshot, r.input_through_seq, r.summary, r.summary_usable, r.first_event_seq, \
      r.last_event_seq, r.token_usage, r.error_code, r.error_message, r.lease_owner, r.attempt, \
      r.failed_attempts, r.lease_handed_over, r.lease_until, r.write_seq, r.cancel_requested_at, r.created_at, r.started_at, \
      r.finished_at";
@@ -106,13 +108,13 @@ pub(super) const RUN_COLUMNS: &str = "r.id, t.thread_key, r.run_key, r.agent_key
 /// NULL), so a write's check does not carry the run's largest values (a snapshot is kilobytes)
 /// on every write. A row read this way is for the write check only: anything that reads or
 /// returns a run's request or snapshot reads it with [`RUN_COLUMNS`].
-pub(super) const LEAN_RUN_COLUMNS: &str = "r.id, t.thread_key, r.run_key, r.agent_key, r.status, \
+pub(super) const LEAN_RUN_COLUMNS: &str = "r.id, t.scope_key, r.run_key, r.agent_key, r.status, \
      r.requested_by, \
      (SELECT c.run_key FROM st_runs c WHERE c.id = r.continues_run_id) AS continues_key, \
      (SELECT s.run_key FROM st_runs s WHERE s.id = r.starts_after_run_id) AS starts_after_key, \
      (SELECT m.run_key FROM st_runs m WHERE m.id = r.merged_into_run_id) AS merged_into_key, \
      r.model, CAST('{}' AS JSON) AS request, CAST(NULL AS JSON) AS agent_snapshot, \
-     r.input_through_seq, CAST(NULL AS JSON) AS summary, r.first_event_seq, \
+     r.input_through_seq, CAST(NULL AS JSON) AS summary, FALSE AS summary_usable, r.first_event_seq, \
      r.last_event_seq, CAST(NULL AS JSON) AS token_usage, r.error_code, r.error_message, \
      r.lease_owner, r.attempt, r.failed_attempts, r.lease_handed_over, r.lease_until, \
      r.write_seq, r.cancel_requested_at, r.created_at, r.started_at, r.finished_at";
@@ -124,15 +126,17 @@ pub(super) struct RunRow {
 }
 
 pub(super) fn run_row(row: &MySqlRow) -> Res<RunRow> {
-    let thread_id: stonetread_core::ThreadId = row.try_get::<String, _>("thread_key")?.into();
+    let scope = ExecutionScope::from_storage_key(row.try_get("scope_key")?);
     let run_id: stonetread_core::RunId = row.try_get::<String, _>("run_key")?.into();
     let agent: AgentKey = row.try_get::<String, _>("agent_key")?.into();
-    let finished_at: Option<DateTime<Utc>> = row.try_get("finished_at")?;
+    let finished_at: Option<UtcDateTime> = optional_utc(row, "finished_at")?;
+    let summary_usable: bool = row.try_get("summary_usable")?;
     let summary = row
         .try_get::<Option<Value>, _>("summary")?
+        .filter(|_| summary_usable)
         .and_then(|summary| {
             Some(RunSummary {
-                thread_id: thread_id.clone(),
+                scope: scope.clone(),
                 run_id: run_id.clone(),
                 agent: agent.clone(),
                 request: summary.get("request")?.as_str()?.to_owned(),
@@ -141,15 +145,22 @@ pub(super) fn run_row(row: &MySqlRow) -> Res<RunRow> {
             })
         });
     let error = match row.try_get::<Option<String>, _>("error_code")? {
-        Some(code) => Some(Error::new(
-            ErrorCode::parse(&code).ok_or_else(|| bad("error code", &code))?,
-            row.try_get::<Option<String>, _>("error_message")?
-                .unwrap_or_default(),
-        )),
+        Some(code) => {
+            let message = row
+                .try_get::<Option<String>, _>("error_message")?
+                .unwrap_or_default();
+            Some(match ErrorCode::parse(&code) {
+                Some(known) => Error::new(known, message),
+                None => Error::new(
+                    ErrorCode::Internal,
+                    format!("stored error {code}: {message}"),
+                ),
+            })
+        }
         None => None,
     };
     let run = RunRecord {
-        thread_id,
+        scope,
         run_id,
         agent,
         status: run_status(&row.try_get::<String, _>("status")?)?,
@@ -180,11 +191,11 @@ pub(super) fn run_row(row: &MySqlRow) -> Res<RunRow> {
         attempt: row.try_get("attempt")?,
         failed_attempts: row.try_get("failed_attempts")?,
         lease_handed_over: row.try_get::<bool, _>("lease_handed_over")?,
-        lease_until: row.try_get("lease_until")?,
+        lease_until: optional_utc(row, "lease_until")?,
         write_seq: row.try_get("write_seq")?,
-        cancel_requested_at: row.try_get("cancel_requested_at")?,
-        created_at: row.try_get("created_at")?,
-        started_at: row.try_get("started_at")?,
+        cancel_requested_at: optional_utc(row, "cancel_requested_at")?,
+        created_at: utc(row, "created_at")?,
+        started_at: optional_utc(row, "started_at")?,
         finished_at,
     };
     Ok(RunRow {
@@ -201,13 +212,13 @@ pub(super) fn stored_message(row: &MySqlRow) -> Res<StoredMessage> {
     Ok(StoredMessage {
         seq: row.try_get("seq")?,
         run_id: row.try_get::<Option<String>, _>("run_key")?.map(Into::into),
-        created_at: row.try_get("created_at")?,
+        created_at: utc(row, "created_at")?,
         message: row.try_get::<Json<Message>, _>("body")?.0,
     })
 }
 
 /// A tool call's columns (`c`, its thread `t`).
-pub(super) const CALL_COLUMNS: &str = "t.thread_key, c.tool_call_key, \
+pub(super) const CALL_COLUMNS: &str = "t.scope_key, c.tool_call_key, \
      (SELECT cr.run_key FROM st_runs cr WHERE cr.id = c.run_id) AS run_key, c.message_seq, \
      c.ordinal, c.name, c.arguments, c.runs_on, c.account, c.status, c.retries, c.allowed_by, \
      c.grant_id, c.result_seq, c.error, c.created_at, c.started_at, c.finished_at";
@@ -216,7 +227,7 @@ pub(super) fn tool_call(row: &MySqlRow) -> Res<ToolCallRecord> {
     let runs_on: String = row.try_get("runs_on")?;
     let allowed_by: Option<String> = row.try_get("allowed_by")?;
     Ok(ToolCallRecord {
-        thread_id: row.try_get::<String, _>("thread_key")?.into(),
+        scope: ExecutionScope::from_storage_key(row.try_get("scope_key")?),
         tool_call_id: row.try_get::<String, _>("tool_call_key")?.into(),
         run_id: row.try_get::<String, _>("run_key")?.into(),
         message_seq: row.try_get("message_seq")?,
@@ -237,14 +248,14 @@ pub(super) fn tool_call(row: &MySqlRow) -> Res<ToolCallRecord> {
         grant_id: row.try_get::<Option<u64>, _>("grant_id")?.map(GrantId),
         result_seq: row.try_get("result_seq")?,
         error: row.try_get("error")?,
-        created_at: row.try_get("created_at")?,
-        started_at: row.try_get("started_at")?,
-        finished_at: row.try_get("finished_at")?,
+        created_at: utc(row, "created_at")?,
+        started_at: optional_utc(row, "started_at")?,
+        finished_at: optional_utc(row, "finished_at")?,
     })
 }
 
 /// A question's columns (`q`, its thread `t`).
-pub(super) const QUESTION_COLUMNS: &str = "q.id, t.thread_key, q.question_key, \
+pub(super) const QUESTION_COLUMNS: &str = "q.id, t.scope_key, q.question_key, \
      (SELECT qr.run_key FROM st_runs qr WHERE qr.id = q.run_id) AS run_key, q.agent_key, q.kind, \
      q.blocking, q.gates_call, q.tool_call_key, q.body, q.status, q.answer, q.answered_by, \
      q.answered_at, q.answer_message_seq, \
@@ -253,7 +264,7 @@ pub(super) const QUESTION_COLUMNS: &str = "q.id, t.thread_key, q.question_key, \
 
 pub(super) fn question(row: &MySqlRow) -> Res<QuestionRecord> {
     Ok(QuestionRecord {
-        thread_id: row.try_get::<String, _>("thread_key")?.into(),
+        scope: ExecutionScope::from_storage_key(row.try_get("scope_key")?),
         question_id: row.try_get::<String, _>("question_key")?.into(),
         run_id: row.try_get::<String, _>("run_key")?.into(),
         agent: row.try_get::<String, _>("agent_key")?.into(),
@@ -267,13 +278,13 @@ pub(super) fn question(row: &MySqlRow) -> Res<QuestionRecord> {
         status: question_status(&row.try_get::<String, _>("status")?)?,
         answer: row.try_get::<Option<Value>, _>("answer")?,
         answered_by: author(row.try_get("answered_by")?),
-        answered_at: row.try_get("answered_at")?,
+        answered_at: optional_utc(row, "answered_at")?,
         answer_message_seq: row.try_get("answer_message_seq")?,
         read_by: row
             .try_get::<Option<String>, _>("read_by_key")?
             .map(Into::into),
-        expires_at: row.try_get("expires_at")?,
-        created_at: row.try_get("created_at")?,
+        expires_at: optional_utc(row, "expires_at")?,
+        created_at: utc(row, "created_at")?,
     })
 }
 
@@ -287,13 +298,13 @@ pub(super) fn event(row: &MySqlRow) -> Res<StoredEvent> {
         run_id: row.try_get::<Option<String>, _>("run_key")?.map(Into::into),
         event_type: row.try_get("event_type")?,
         payload: row.try_get("payload")?,
-        created_at: row.try_get("created_at")?,
+        created_at: utc(row, "created_at")?,
     })
 }
 
 /// A grant's columns (`g`).
 pub(super) const GRANT_COLUMNS: &str = "g.id, g.agent_key, g.grant_key, g.account, g.requested_by, \
-     g.any_requester, (SELECT gt.thread_key FROM st_threads gt WHERE gt.id = g.thread_id) AS thread_key, \
+     g.any_requester, (SELECT gt.scope_key FROM st_execution_scopes gt WHERE gt.id = g.scope_id) AS scope_key, \
      g.granted_by, (SELECT gq.question_key FROM st_questions gq WHERE gq.id = g.question_id) AS question_key, \
      g.created_at, g.expires_at, g.revoked_at, g.revoked_by";
 
@@ -307,15 +318,15 @@ pub(super) fn grant(row: &MySqlRow) -> Res<Grant> {
         requested_by: author(row.try_get("requested_by")?),
         any_requester: row.try_get("any_requester")?,
         thread: row
-            .try_get::<Option<String>, _>("thread_key")?
-            .map(Into::into),
+            .try_get::<Option<String>, _>("scope_key")?
+            .map(ExecutionScope::from_storage_key),
         granted_by: Author::new(row.try_get::<String, _>("granted_by")?),
         question_id: row
             .try_get::<Option<String>, _>("question_key")?
             .map(Into::into),
-        created_at: row.try_get("created_at")?,
-        expires_at: row.try_get("expires_at")?,
-        revoked_at: row.try_get("revoked_at")?,
+        created_at: utc(row, "created_at")?,
+        expires_at: optional_utc(row, "expires_at")?,
+        revoked_at: optional_utc(row, "revoked_at")?,
         revoked_by: author(row.try_get("revoked_by")?),
     })
 }
@@ -333,7 +344,7 @@ pub(super) fn compaction(row: &MySqlRow) -> Res<CompactionRecord> {
             .try_get::<Option<Value>, _>("detail")?
             .unwrap_or(Value::Null),
         run_id: row.try_get::<Option<String>, _>("run_key")?.map(Into::into),
-        created_at: row.try_get("created_at")?,
+        created_at: utc(row, "created_at")?,
     })
 }
 
@@ -359,9 +370,17 @@ pub(super) fn model_call(row: &MySqlRow, run_id: &stonetread_core::RunId) -> Res
             .map_or_else(Usage::default, |usage| usage.0),
         usage_estimated: row.try_get("usage_estimated")?,
         detail: row.try_get::<Option<Value>, _>("detail")?,
-        created_at: row.try_get("created_at")?,
-        finished_at: row.try_get("finished_at")?,
+        created_at: utc(row, "created_at")?,
+        finished_at: optional_utc(row, "finished_at")?,
     })
+}
+
+fn utc(row: &MySqlRow, name: &str) -> Result<UtcDateTime, sqlx::Error> {
+    row.try_get::<time::OffsetDateTime, _>(name).map(Into::into)
+}
+fn optional_utc(row: &MySqlRow, name: &str) -> Result<Option<UtcDateTime>, sqlx::Error> {
+    row.try_get::<Option<time::OffsetDateTime>, _>(name)
+        .map(|at| at.map(Into::into))
 }
 
 #[cfg(test)]

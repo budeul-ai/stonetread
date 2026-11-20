@@ -1,5 +1,4 @@
-//! Toolsets (phase 9 brief 3.10, 3.12): `McpToolset` (`stonetread.mcp`) and the
-//! `ScriptedToolset` of `stonetread.testing`.
+//! Python bindings for `McpToolset` and the test-only `ScriptedToolset`.
 
 use std::sync::Arc;
 
@@ -57,13 +56,13 @@ pub(crate) struct PyMcpToolset {
 #[pymethods]
 impl PyMcpToolset {
     /// `credentials(request) -> str | None` gives the bearer token for each listing and call
-    /// (`async def`, or a plain `def` run in a worker thread). `gate(tool, ctx) -> Gate` is a plain
+    /// (`async def`, or a plain `def` run in a worker thread). `gate(tool, ctx) -> GateDecision` is a plain
     /// `def` called at once before each call; it must not wait on anything. Durations are seconds
     /// or a `timedelta`.
     #[new]
     #[pyo3(signature = (
         name, url, *, credentials=None, account=None, account_owner=None, tools=None, gate=None,
-        idempotent=None, timeout=None, headers=None, tool_list_ttl=None
+        idempotent=None, timeout=None, headers=None, client_info=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -78,10 +77,13 @@ impl PyMcpToolset {
         idempotent: Option<&Bound<'_, PyAny>>,
         timeout: Option<&Bound<'_, PyAny>>,
         headers: Option<&Bound<'_, PyAny>>,
-        tool_list_ttl: Option<&Bound<'_, PyAny>>,
+        client_info: Option<(String, String)>,
     ) -> PyResult<Self> {
-        let _tokio = crate::rt::handle().enter();
+        let _tokio = crate::rt::handle()?.enter();
         let mut builder = McpToolset::http(name, url);
+        if let Some((name, version)) = client_info {
+            builder = builder.client_info(name, version);
+        }
         if let Some(credentials) = credentials.filter(|c| !c.is_none()) {
             if !credentials.is_callable() {
                 return Err(PyTypeError::new_err(format!(
@@ -110,15 +112,12 @@ impl PyMcpToolset {
             builder = builder.timeout(d);
         }
         if let Some(headers) = dict(headers, "headers")? {
-            for (key, value) in headers.iter() {
+            for (key, value) in headers.copy()?.iter() {
                 builder = builder.header(
                     convert::name(&key, "a header name")?,
                     convert::name(&value, "a header value")?,
                 );
             }
-        }
-        if let Some(d) = convert::opt_duration(tool_list_ttl, "tool_list_ttl")? {
-            builder = builder.tool_list_ttl(d);
         }
         let toolset = builder.build().map_err(|error| errors::to_py(py, &error))?;
         Ok(Self {
@@ -178,14 +177,14 @@ impl PyScriptedToolset {
                 "tools is a dict of tool name to description",
             ));
         };
-        for (tool, description) in tools.iter() {
+        for (tool, description) in tools.copy()?.iter() {
             toolset = toolset.tool(
                 convert::name(&tool, "a tool name")?,
                 convert::name(&description, "a tool's description")?,
             );
         }
         if let Some(results) = dict(results, "results")? {
-            for (tool, value) in results.iter() {
+            for (tool, value) in results.copy()?.iter() {
                 let tool = convert::name(&tool, "a tool name")?;
                 let value = convert::to_json(&value, &format!("results[{tool:?}]"))?;
                 toolset = toolset.returns(tool, value);
@@ -216,6 +215,7 @@ impl PyScriptedToolset {
     #[getter]
     fn calls<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
+        crate::rt::check_process()?;
         for call in self.toolset.calls() {
             list.append(
                 Record::new(py)

@@ -1,10 +1,4 @@
-//! What a tool server's listing can put into a run, through whole runs of the engine (review
-//! F5, F6; rulings section B and D). The engine leaves a tool out, with one warning, when its
-//! full name is not one a model can take or its input schema is not an object schema, is nested
-//! deeper than 32 or is over 64 KiB as JSON; it cuts a description over 16 KiB. The other tools
-//! of the toolset are still offered and the run finishes ("규칙", "서버가 답이 없어도 run은
-//! 시작한다": one bad tool does not stop the rest). The inputs are the reviewer's probes `e1` to
-//! `e3`.
+//! Exercises malformed and oversized tool definitions inside engine runs.
 
 // Helpers outside `#[test]` functions unwrap as the tests do: a failure is a broken test.
 #![allow(clippy::unwrap_used)]
@@ -17,14 +11,14 @@ use serde_json::{Value, json};
 use stonetread_core::limits::{
     MAX_MODEL_TOOL_NAME_LEN, MAX_TOOLSET_DESCRIPTION_BYTES, MAX_TOOLSET_SCHEMA_BYTES,
 };
-use stonetread_core::{Gate, Outcome, RunRef, ThreadId, ToolCallStatus};
+use stonetread_core::{ExecutionScope, GateDecision, Outcome, RunRef, ToolCallStatus};
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider, ScriptedRequest};
 use support::engine::{Pods, agent_with, offered, result_in};
 use support::raw::{Raw, RawRequest, raw_server};
 use support::toolset;
 
-fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> Gate {
-    Gate::Open
+fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> GateDecision {
+    GateDecision::Open
 }
 
 fn tool(name: &str, description: &str, schema: Value) -> Value {
@@ -65,7 +59,10 @@ struct Finished {
 async fn run_with(tools: Value, then_call: Option<&str>) -> Finished {
     let server = raw_server(move |r: &RawRequest| match r.rpc_method.as_str() {
         "server/discover" => Raw::discover(&r.id),
-        "tools/list" => Raw::result(&r.id, &json!({ "tools": tools })),
+        "tools/list" => Raw::result(
+            &r.id,
+            &json!({ "tools": tools, "ttlMs": 0, "cacheScope": "private" }),
+        ),
         "tools/call" => Raw::tool_text(&r.id, "called"),
         _ => Raw::accepted(),
     })
@@ -82,7 +79,7 @@ async fn run_with(tools: Value, then_call: Option<&str>) -> Finished {
         agent_with(toolset(&url).gate(open).build().unwrap())
     })
     .await;
-    let run = pods.run(&ThreadId::from("t"), "minsu").await;
+    let run = pods.run(&ExecutionScope::from("t"), "minsu").await;
     let run_ref = run.run_ref();
     let result = run.wait().await.unwrap();
     pods.assert_script_used();
@@ -189,7 +186,10 @@ async fn deep_schemas_are_left_out_and_the_other_tools_are_called() {
     );
     assert_eq!(offered(&run.first, "ext"), ["ext__ok", "ext__deep_enough"]);
     assert_eq!(run.snapshot_names().await, ["ok", "deep_enough"]);
-    let call = run.pods.call_of(&ThreadId::from("t"), "ext__ok").await;
+    let call = run
+        .pods
+        .call_of(&ExecutionScope::from("t"), "ext__ok")
+        .await;
     assert_eq!(call.status, ToolCallStatus::Succeeded);
     assert_eq!(
         result_in(&run.pods.request(1), &call.tool_call_id),
@@ -307,7 +307,10 @@ async fn schemas_that_are_not_object_schemas_are_left_out() {
             run.log
         );
     }
-    let call = run.pods.call_of(&ThreadId::from("t"), "ext__ok").await;
+    let call = run
+        .pods
+        .call_of(&ExecutionScope::from("t"), "ext__ok")
+        .await;
     assert_eq!(call.status, ToolCallStatus::Succeeded);
 }
 
@@ -355,7 +358,10 @@ async fn a_huge_description_is_cut_with_a_marker() {
         .find(|spec| spec.name == "ext__chatty")
         .unwrap();
     assert_eq!(again.description, description);
-    let call = run.pods.call_of(&ThreadId::from("t"), "ext__chatty").await;
+    let call = run
+        .pods
+        .call_of(&ExecutionScope::from("t"), "ext__chatty")
+        .await;
     assert_eq!(call.status, ToolCallStatus::Succeeded);
 }
 
@@ -429,6 +435,9 @@ async fn a_listing_with_every_kind_of_bad_tool_still_runs_with_the_good_ones() {
     );
     assert_eq!(run.snapshot_names().await, ["first", "chatty", "last"]);
     assert_eq!(run.left_out_warnings().len(), 4, "{}", run.log);
-    let call = run.pods.call_of(&ThreadId::from("t"), "ext__last").await;
+    let call = run
+        .pods
+        .call_of(&ExecutionScope::from("t"), "ext__last")
+        .await;
     assert_eq!(call.status, ToolCallStatus::Succeeded);
 }

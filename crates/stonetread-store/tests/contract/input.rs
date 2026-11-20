@@ -2,13 +2,13 @@
 
 use std::time::Duration;
 
-use chrono::TimeDelta;
 use serde_json::json;
 use stonetread_core::{
     Answer, CancelTarget, ClientToolResult, ClosedQuestions, ErrorCode, GrantQuery, NewGrant,
-    QuestionStatus, Remember, RunStatus, RunsOn, StoredRunRequest, ThreadNews, ToolCallId,
-    ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolSpec,
+    QuestionMessage, QuestionStatus, Remember, RunStatus, RunsOn, StoredRunRequest, ThreadId,
+    ThreadNews, ToolCallId, ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolSpec,
 };
+use time::Duration as TimeDelta;
 
 use super::Harness;
 use super::build::{
@@ -547,7 +547,7 @@ pub async fn a5_remembering_again_renews_the_live_grant(h: &Harness) {
             NewGrant::new(AGENT, "mail.send")
                 .account("team@example.com")
                 .requested_by(KIM)
-                .thread(&thread("t-1"))
+                .thread(&ThreadId::from("t-1"))
                 .granted_by(LEE),
         )
         .await
@@ -724,6 +724,60 @@ pub async fn a7_a_message_naming_another_question_is_ordinary(h: &Harness) {
     );
 }
 
+/// A competing explicit reply follows A2 even if its caller saw the card while it was
+/// pending. An ordinary message naming the same closed card still follows A7.
+pub async fn a2_explicit_card_replies_check_pending_inside_the_write(h: &Harness) {
+    let id = "call-1:q1";
+    posted_and_finished(h, "t-1", "r-1", Some(KIM), "call-1").await;
+    // The caller classified this as chat before the card was posted. Preserve both its
+    // question reference and that decision even though the question is pending now.
+    let mut chat = input("t-1", KIM).messages([answer_message("m-early", id, "ordinary")]);
+    chat.question_messages
+        .insert((None, "m-early".into()), QuestionMessage::Ordinary);
+    let ordinary = h.store.record_input(chat, &quiet).await.unwrap();
+    assert_eq!(ordinary.messages.len(), 1);
+    assert_eq!(
+        ordinary.messages[0].question_id.as_ref().unwrap().as_str(),
+        id
+    );
+    none(&ordinary.answered);
+
+    let replies = input("t-1", KIM)
+        .messages([said("m-before", "before")])
+        .reply_messages([
+            answer_message("m-first", id, "first"),
+            answer_message("m-late", id, "late"),
+        ])
+        .messages([answer_message("m-chat", id, "ordinary chat")]);
+    let before = messages(h, "t-1").await;
+    let error = h
+        .store
+        .record_input(replies.clone().closed(ClosedQuestions::Fail), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::QuestionNotPending);
+    assert_eq!(messages(h, "t-1").await, before);
+    assert_eq!(
+        question_of(h, "t-1", id).await.status,
+        QuestionStatus::Pending
+    );
+
+    let result = h.second.record_input(replies, &quiet).await.unwrap();
+    assert_eq!(result.answered, [id]);
+    assert_eq!(result.skipped, [id]);
+    assert_eq!(result.answer_messages.len(), 1);
+    assert_eq!(result.answer_messages[0].id, "m-first");
+    assert_eq!(
+        result
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["m-before", "m-chat"]
+    );
+    assert_eq!(messages(h, "t-1").await.len(), before.len() + 3);
+}
+
 /// A8: an `Answer` naming a question that did not wait is `INVALID_ARGUMENT`.
 pub async fn a8_an_answer_to_a_question_that_did_not_wait_is_invalid(h: &Harness) {
     posted_and_finished(h, "t-1", "r-1", Some(KIM), "call-1").await;
@@ -761,7 +815,7 @@ pub async fn a9_answering_the_last_interrupt_starts_the_client_tool_clock(h: &Ha
     let after = h.store.now().await.unwrap();
 
     let expires_at = question_of(h, "t-1", "call-1").await.expires_at.unwrap();
-    let timeout = TimeDelta::from_std(CLIENT_TOOL_TIMEOUT).unwrap();
+    let timeout = TimeDelta::try_from(CLIENT_TOOL_TIMEOUT).unwrap();
     assert!(before + timeout <= expires_at && expires_at <= after + timeout);
 }
 
@@ -912,33 +966,33 @@ pub async fn c1_a_picked_run_keeps_its_request_as_it_is(h: &Harness) {
         ("t-2", Some(Vec::new())),
         ("t-3", Some(vec![tool("camera")])),
     ];
-    for (thread_id, own_tools) in &cases {
-        let mut asking = new_run(thread_id, "r-1", AGENT, Some(KIM));
+    for (scope, own_tools) in &cases {
+        let mut asking = new_run(scope, "r-1", AGENT, Some(KIM));
         asking.request.client_tools = Some(vec![tool("location")]);
         h.store.request_run(asking, &quiet).await.unwrap();
-        let mut writer = start(h, thread_id, "r-1").await;
+        let mut writer = start(h, scope, "r-1").await;
         writer.call(&*h.store, "a-1", &["call-1"]).await;
         writer
             .finish(&*h.store, ending_on(vec![approval("call-1")]))
             .await;
-        let mut later = new_run(thread_id, "r-2", AGENT, Some(KIM));
+        let mut later = new_run(scope, "r-2", AGENT, Some(KIM));
         later.request.skills = vec!["deploy".into()];
         later.request.client_tools.clone_from(own_tools);
         h.store.request_run(later, &quiet).await.unwrap();
         h.store
             .record_input(
-                answering(thread_id, KIM, vec![Answer::approve("call-1")]),
+                answering(scope, KIM, vec![Answer::approve("call-1")]),
                 &quiet,
             )
             .await
             .unwrap();
     }
 
-    for (thread_id, own_tools) in cases {
-        let picked = run(h, thread_id, "r-2").await;
-        assert_eq!(picked.continues, Some("r-1".into()), "{thread_id}");
+    for (scope, own_tools) in cases {
+        let picked = run(h, scope, "r-2").await;
+        assert_eq!(picked.continues, Some("r-1".into()), "{scope}");
         assert_eq!(picked.request.skills, vec!["deploy".to_owned()]);
-        assert_eq!(picked.request.client_tools, own_tools, "{thread_id}");
+        assert_eq!(picked.request.client_tools, own_tools, "{scope}");
     }
 }
 
@@ -946,8 +1000,8 @@ pub async fn c1_a_picked_run_keeps_its_request_as_it_is(h: &Harness) {
 /// has the asking run's request with client tools not given (`None`), whatever the asking run
 /// offered. (The sweep, C4, makes its runs the same way.)
 pub async fn c3_x2_a_run_the_store_makes_is_given_no_client_tools(h: &Harness) {
-    let offering = |thread_id: &str| {
-        let mut asking = new_run(thread_id, "r-1", AGENT, Some(KIM));
+    let offering = |scope: &str| {
+        let mut asking = new_run(scope, "r-1", AGENT, Some(KIM));
         asking.request.client_tools = Some(vec![
             ToolSpec::builder("location")
                 .description("Where am I?")
@@ -1031,17 +1085,17 @@ pub async fn c1_the_screens_client_tools_go_to_the_run_that_carries_on(h: &Harne
             .parameters(json!({}))
             .build()
     };
-    let offering = |thread_id: &str, run_id: &str, tools: Vec<ToolSpec>| {
-        let mut request = new_run(thread_id, run_id, AGENT, Some(KIM));
+    let offering = |scope: &str, run_id: &str, tools: Vec<ToolSpec>| {
+        let mut request = new_run(scope, run_id, AGENT, Some(KIM));
         request.request.client_tools = Some(tools);
         request
     };
-    for thread_id in ["t-1", "t-2", "t-3"] {
+    for scope in ["t-1", "t-2", "t-3"] {
         h.store
-            .request_run(offering(thread_id, "r-1", vec![tool("location")]), &quiet)
+            .request_run(offering(scope, "r-1", vec![tool("location")]), &quiet)
             .await
             .unwrap();
-        let mut writer = start(h, thread_id, "r-1").await;
+        let mut writer = start(h, scope, "r-1").await;
         writer.call(&*h.store, "a-1", &["call-1"]).await;
         writer
             .finish(&*h.store, ending_on(vec![approval("call-1")]))
@@ -1051,13 +1105,13 @@ pub async fn c1_the_screens_client_tools_go_to_the_run_that_carries_on(h: &Harne
         .request_run(offering("t-2", "r-2", vec![tool("a")]), &quiet)
         .await
         .unwrap();
-    let answer = async |thread_id: &str, tools: Option<Vec<ToolSpec>>| {
-        let mut sent = answering(thread_id, KIM, vec![Answer::approve("call-1")]);
+    let answer = async |scope: &str, tools: Option<Vec<ToolSpec>>| {
+        let mut sent = answering(scope, KIM, vec![Answer::approve("call-1")]);
         sent.client_tools = tools;
         let continued = h.store.record_input(sent, &quiet).await.unwrap().continued;
-        assert_eq!(continued.len(), 1, "{thread_id}");
-        let stored = run(h, thread_id, continued[0].run_id.as_str()).await;
-        assert_eq!(stored.request, continued[0].request, "{thread_id}");
+        assert_eq!(continued.len(), 1, "{scope}");
+        let stored = run(h, scope, continued[0].run_id.as_str()).await;
+        assert_eq!(stored.request, continued[0].request, "{scope}");
         stored
     };
 
@@ -1084,8 +1138,8 @@ pub async fn c3_the_screens_client_tools_go_to_a_queued_reader_only(h: &Harness)
             .parameters(json!({}))
             .build()
     };
-    let answer = async |thread_id: &str| {
-        let mut sent = input(thread_id, KIM);
+    let answer = async |scope: &str| {
+        let mut sent = input(scope, KIM);
         sent.messages.push(answer_message("m-a", "call-1:q1", "네"));
         sent.client_tools = Some(vec![tool("b")]);
         h.store.record_input(sent, &quiet).await.unwrap().continued

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::id::{AgentKey, QuestionId, RunId, ThreadId};
+use crate::id::{AgentKey, ExecutionScope, QuestionId, RunId};
 use crate::model::ModelError;
 
 /// The codes of api.md's table, one variant each. [`as_str`](Self::as_str) is the upper-case
@@ -43,6 +43,8 @@ pub enum ErrorCode {
     StoreFailed,
     /// The agent loop went past `max_steps`.
     TooManySteps,
+    /// A configured budget for the operation and its continuation runs was exhausted.
+    BudgetExceeded,
     /// The run was taken on more often than `max_attempts`.
     TooManyAttempts,
     /// A skill picked for the run is not one of the agent's.
@@ -89,6 +91,7 @@ impl ErrorCode {
         Self::ModelFailed,
         Self::StoreFailed,
         Self::TooManySteps,
+        Self::BudgetExceeded,
         Self::TooManyAttempts,
         Self::SkillNotFound,
         Self::ToolsetUnauthorized,
@@ -120,6 +123,7 @@ impl ErrorCode {
             Self::ModelFailed => "MODEL_FAILED",
             Self::StoreFailed => "STORE_FAILED",
             Self::TooManySteps => "TOO_MANY_STEPS",
+            Self::BudgetExceeded => "BUDGET_EXCEEDED",
             Self::TooManyAttempts => "TOO_MANY_ATTEMPTS",
             Self::SkillNotFound => "SKILL_NOT_FOUND",
             Self::ToolsetUnauthorized => "TOOLSET_UNAUTHORIZED",
@@ -218,20 +222,22 @@ impl Error {
 
     /// `THREAD_NOT_FOUND`.
     #[must_use]
-    pub fn thread_not_found(thread_id: &ThreadId) -> Self {
+    pub fn thread_not_found(scope: &ExecutionScope) -> Self {
         Self::new(
             ErrorCode::ThreadNotFound,
-            format!("thread `{thread_id}` does not exist"),
+            format!("thread `{scope}` does not exist"),
         )
     }
 
     /// `RUN_NOT_FOUND`.
     #[must_use]
-    pub fn run_not_found(thread_id: &ThreadId, run_id: &RunId) -> Self {
-        Self::new(
-            ErrorCode::RunNotFound,
-            format!("run `{run_id}` does not exist in thread `{thread_id}`"),
-        )
+    pub fn run_not_found(scope: &ExecutionScope, run_id: &RunId) -> Self {
+        let message = match scope.standalone_root() {
+            Some(root) if root == run_id => format!("standalone run `{run_id}` does not exist"),
+            Some(root) => format!("run `{run_id}` does not exist in standalone operation `{root}`"),
+            None => format!("run `{run_id}` does not exist in thread `{scope}`"),
+        };
+        Self::new(ErrorCode::RunNotFound, message)
     }
 
     /// `QUESTION_NOT_PENDING`.
@@ -571,6 +577,7 @@ mod tests {
                 "MODEL_FAILED",
                 "STORE_FAILED",
                 "TOO_MANY_STEPS",
+                "BUDGET_EXCEEDED",
                 "TOO_MANY_ATTEMPTS",
                 "SKILL_NOT_FOUND",
                 "TOOLSET_UNAUTHORIZED",

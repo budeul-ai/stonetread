@@ -1,4 +1,4 @@
-"""Signals (brief 2.10): `handle_signals=True` installs one handler per process for SIGTERM and
+"""Signals: `handle_signals=True` installs one handler per process for SIGTERM and
 SIGINT, chained to the one before, put back at the last shutdown."""
 
 from __future__ import annotations
@@ -65,6 +65,17 @@ async def test_a_handler_replaced_after_start_warns_at_the_first_sse() -> None:
         signal.signal(signal.SIGTERM, before)
 
 
+@pytest.mark.asyncio
+async def test_previously_ignored_interrupt_remains_ignored() -> None:
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        async with make():
+            assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def test_a_runtime_started_off_the_main_thread_installs_nothing() -> None:
     before = signal.getsignal(signal.SIGTERM)
     seen: dict[str, Any] = {}
@@ -124,3 +135,34 @@ def test_sigterm_under_uvicorn_ends_open_streams_and_the_server_stops() -> None:
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+@pytest.mark.parametrize("case", ["fork-before", "fork-after", "pool", "interrupts", "abandoned", "cancel-admission", "restore-after-close", "read-after-close",
+                                  "signal-int", "signal-term", "signal-second"])
+def test_process_lifecycle(case: str) -> None:
+    if case.startswith("fork") and not hasattr(os, "fork"):
+        pytest.skip("fork is unavailable")
+    result = subprocess.run([sys.executable, "-m", "support.lifecycle_program", case],
+                            cwd=Path(__file__).parent, capture_output=True, timeout=15, text=True)
+    if case.startswith("signal"):
+        assert result.returncode == -(signal.SIGINT if case == "signal-int" else signal.SIGTERM), result.stderr
+        assert result.stderr.count("shutting down 2 Runtime(s)") == 1
+        assert result.stdout.count("shutdown completed") == (0 if case == "signal-second" else 2)
+    else:
+        assert result.returncode == 0, result.stderr
+        if case == "pool":
+            assert result.stderr.count("all 32 StoneTread hook workers are busy") == 1
+        if case == "abandoned":
+            assert result.stderr.count("the Runtime's event loop stopped") == 1
+        if case == "interrupts":
+            assert "SystemExit: private exit detail" in result.stderr
+            assert "KeyboardInterrupt: private interrupt detail" in result.stderr
+
+
+@pytest.mark.parametrize(("directive", "logged"), [("off", False), ("stonetread_engine=warn", True)])
+def test_stonetread_log_filters_native_engine_warnings(directive: str, logged: bool) -> None:
+    run = subprocess.run([sys.executable, "-m", "support.lifecycle_program", "abandoned"],
+                         cwd=Path(__file__).parent, env={**os.environ, "STONETREAD_LOG": directive},
+                         capture_output=True, timeout=12, text=True)
+    assert run.returncode == 0, run.stderr
+    assert ("the engine was dropped without shutdown()" in run.stderr) == logged

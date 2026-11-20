@@ -1,5 +1,4 @@
-//! Every type a public signature of the facade names is exported by the facade (review F4: an
-//! application implements the extension traits and tests its tools with `stonetread` alone).
+//! Every type a public signature of the facade names is exported by the facade (an application implements the extension traits and tests its tools with `stonetread` alone).
 //!
 //! The check reads the facade's own documentation, as an application's developer reads it:
 //! `cargo doc -p stonetread --no-deps --all-features` links every type the facade exports and

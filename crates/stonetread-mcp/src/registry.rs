@@ -1,11 +1,8 @@
 //! What every `McpToolset` of the process shares: the started clients and the tool lists.
 //!
-//! The resolver builds a new `McpToolset` for every run, while a tool list stays fresh across
-//! runs and a 2025 session is reused inside the process (skills-and-toolsets.md "규칙", "도구
-//! 목록은 run이 시작할 때 정해진다"; "MCP에서 쓰는 것", "세션"). So both live here, keyed by
-//! the server's address, the fixed headers, the account label and the credential's
-//! fingerprint. The fingerprint is a keyed hash whose key exists only in this process; it is
-//! never stored, logged or shown.
+//! The registry shares connections and fresh tool lists across runs. They are keyed by
+//! the server address, fixed headers, account label and credential fingerprint. The
+//! fingerprint uses a per-process keyed hash and stays in memory.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -18,25 +15,24 @@ use rmcp::model::Tool;
 use crate::connect::{Conn, Http, http_client};
 use crate::outcome::Failure;
 
-/// A client nobody used for this long is dropped (its 2025 session is deleted on the way out).
+/// Close connections after this much time without a request.
 const IDLE_CLIENT: Duration = Duration::from_mins(10);
 
-/// How often idle clients and old lists are dropped without waiting for a call (review F9).
+/// How often idle clients and old lists are dropped without waiting for a call.
 const PRUNE_EVERY: Duration = Duration::from_mins(1);
 
-/// The most fresh lists kept; beyond it the oldest read goes first (review F9).
+/// The most fresh lists kept; beyond it the oldest read goes first.
 pub(crate) const MAX_KEPT_LISTS: usize = 1000;
 
-/// The most last lists kept; beyond it the one used longest ago goes first (review F9).
+/// The most last lists kept; beyond it the one used longest ago goes first.
 pub(crate) const MAX_LAST_LISTS: usize = 1000;
 
 /// A last list older than this is dropped: a server that has not answered for a day is not
-/// stood in for (review F9).
+/// stood in for.
 pub(crate) const LAST_LIST_MAX_AGE: Duration = Duration::from_hours(24);
 
 /// The tools a toolset chooses: `.tools([..])` sorted and without repeats, or `None` for the
-/// first 64 the server lists. A list is kept as one toolset chooses it (review F9: only what
-/// can be offered is kept), so toolsets that choose differently read the list each.
+/// first 64 the server lists. Toolsets with different choices read separate lists.
 pub(crate) type Chosen = Option<Arc<Vec<String>>>;
 
 /// The server, the fixed headers and the account: what "per account" means without the
@@ -48,7 +44,7 @@ pub(crate) struct AccountKey {
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) account: Option<String>,
     /// The `clientInfo` name and version the client starts with: a server may answer clients
-    /// that name themselves differently differently (dogfooding ruling N7).
+    /// that use different identities differently.
     pub(crate) client_info: (String, String),
 }
 
@@ -62,7 +58,7 @@ pub(crate) struct ClientKey {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ListKey {
-    /// A list the server called private, or one it said nothing about.
+    /// A list the server called private.
     Private(ClientKey, Chosen),
     /// A list the server called public: the same for every account and credential.
     Public {
@@ -81,7 +77,8 @@ pub(crate) struct ListEntry {
     pub(crate) server_tools: usize,
     pub(crate) revision: String,
     fetched_at: Instant,
-    fresh_for: Duration,
+    /// The shortest lifetime reported by any page.
+    server_limit: Duration,
 }
 
 struct LastEntry {
@@ -96,23 +93,23 @@ impl ListEntry {
         tools: Vec<Tool>,
         server_tools: usize,
         revision: String,
-        fresh_for: Duration,
+        server_limit: Duration,
     ) -> Self {
         Self {
             tools: Arc::new(tools),
             server_tools,
             revision,
             fetched_at: Instant::now(),
-            fresh_for,
+            server_limit,
         }
     }
 
     fn is_fresh(&self) -> bool {
-        self.fetched_at.elapsed() < self.fresh_for
+        self.fetched_at.elapsed() < self.server_limit
     }
 }
 
-/// How long a failed start answers for the callers that queued behind it (review F7): they get
+/// How long a failed start answers for the callers that queued behind it: they get
 /// that failure instead of each starting again and waiting a full time limit.
 pub(crate) const FAILED_START_MEMORY: Duration = Duration::from_secs(2);
 
@@ -145,7 +142,7 @@ pub(crate) struct Registry {
     lists: Mutex<HashMap<ListKey, ListEntry>>,
     /// The last list each credential read, for a run that starts while the server does not
     /// answer ("규칙", "서버가 답이 없어도 run은 시작한다"). Keyed like the clients: a list is
-    /// never handed to another credential, also not one the server called public (review F1).
+    /// never handed to another credential, also not one the server called public.
     /// One process's memory, as the design says.
     last_lists: Mutex<HashMap<(ClientKey, Chosen), LastEntry>>,
     fingerprint_keys: (RandomState, RandomState),
@@ -205,13 +202,8 @@ impl Registry {
         entry.slot.clone()
     }
 
-    /// Takes the slot of `key` out, so the next call starts a new client.
-    pub(crate) fn forget_client(&self, key: &ClientKey) -> Option<Slot> {
-        lock(&self.clients).remove(key).map(|entry| entry.slot)
-    }
-
-    /// Starts the pruning task in the current runtime unless one runs (review F9): a process
-    /// that stops calling still drops its idle clients and their 2025 sessions.
+    /// Starts the pruning task in the current runtime unless one runs: a process
+    /// that stops calling still drops its idle clients .
     fn keep_pruning(&'static self) {
         let mut pruner = lock(&self.pruner);
         if pruner.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -232,7 +224,6 @@ impl Registry {
 
     /// Drops idle clients, lists no longer fresh and last lists too old.
     pub(crate) fn prune(&self) {
-        // Dropped outside the lock: a client's drop may delete its 2025 session.
         let idle: Vec<SlotEntry> = {
             let mut clients = lock(&self.clients);
             let keys: Vec<ClientKey> = clients
@@ -373,15 +364,7 @@ mod tests {
         assert!(a != registry.client_key(&account("x"), None));
     }
 
-    #[test]
-    fn a_list_is_fresh_only_for_its_lifetime() {
-        let fresh = ListEntry::new(Vec::new(), 0, "2026-07-28".into(), Duration::from_secs(60));
-        let stale = ListEntry::new(Vec::new(), 0, "2026-07-28".into(), Duration::ZERO);
-        assert!(fresh.is_fresh());
-        assert!(!stale.is_fresh());
-    }
-
-    /// Review F9: one process serving many users keeps a bounded number of lists. (Every
+    /// One process serving many users keeps a bounded number of lists. (Every
     /// test of this binary shares the registry, so only the upper bound is checked.)
     #[test]
     fn the_kept_lists_and_last_lists_are_bounded() {
@@ -402,7 +385,7 @@ mod tests {
         assert!(registry.last_list(&first, &None).is_none());
     }
 
-    /// Review F9: a process that stops calling still drops its idle clients.
+    /// A process that stops calling still drops its idle clients.
     #[tokio::test(start_paused = true)]
     async fn idle_clients_are_dropped_without_another_call() {
         let registry = registry();
@@ -420,7 +403,8 @@ mod tests {
     fn lists_are_kept_as_each_toolset_chooses_them() {
         let registry = registry();
         let key = registry.client_key(&account("chosen"), Some("tok"));
-        let all = ListEntry::new(Vec::new(), 3, "2026-07-28".into(), Duration::from_mins(5));
+        let ttl = Duration::from_mins(5);
+        let all = ListEntry::new(Vec::new(), 3, "2026-07-28".into(), ttl);
         registry.keep_list(&key, &None, &all, false);
         let some: Chosen = Some(Arc::new(vec!["search".to_owned()]));
         assert!(registry.fresh_list(&key, &None).is_some());

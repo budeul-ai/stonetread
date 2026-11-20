@@ -1,5 +1,5 @@
 //! `TestControl` (feature `testing`): a Runtime built with `.manual_ticks()` driven by hand, and
-//! a process that dies or freezes (api.md "테스트용"; phase 3 2.12).
+//! a process that dies or freezes (api.md "테스트용").
 
 use stonetread_agui::{EventTailer, Subscriptions};
 

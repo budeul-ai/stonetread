@@ -1,4 +1,4 @@
-//! Recording fakes of `CustomCompaction` and `CustomSummary` (phase 4 brief 4.17): they keep
+//! Recording fakes of `CustomCompaction` and `CustomSummary`: they keep
 //! every input they get and return what the test set.
 
 use std::collections::VecDeque;
@@ -17,6 +17,7 @@ pub enum Compacts {
     Not,
     At(CompactionOutput),
     Fails,
+    PanicsBeforeFuture,
     Panics,
 }
 
@@ -52,15 +53,17 @@ impl CustomCompaction for FakeCompaction {
             .unwrap()
             .pop_front()
             .unwrap_or(Compacts::Not);
-        async move {
-            match next {
-                Compacts::Not => Ok(None),
-                Compacts::At(output) => Ok(Some(output)),
-                Compacts::Fails => Err(ContextError::new("the compaction failed")),
-                Compacts::Panics => panic!("the compaction broke"),
+        match next {
+            Compacts::Not => futures::future::ready(Ok(None)).boxed(),
+            Compacts::At(output) => futures::future::ready(Ok(Some(output))).boxed(),
+            Compacts::Fails => {
+                futures::future::ready(Err(ContextError::new("the compaction failed"))).boxed()
             }
+            Compacts::PanicsBeforeFuture => {
+                panic!("the compaction broke before returning a future")
+            }
+            Compacts::Panics => async { panic!("the compaction broke") }.boxed(),
         }
-        .boxed()
     }
 }
 

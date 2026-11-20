@@ -1,15 +1,4 @@
-"""examples/multi-agent.md: the Python blocks and the page's claims.
-
-Block 1 is `app/db_responders.py`; block 4's `Handoff` class is `app/handoff.py`. Blocks 2, 3 and 5
-and block 4's lifespan lines use names the page assumes (`start`, `inst`, `runtime`, `thread`, `me`,
-`url`, `db`, `app`); each is the body of a helper below, unchanged. Block 4's lifespan lines need
-MySQL and a live model: they are type-checked, not run (brief 5.3 rule 4).
-
-The Rust twins pause the scripted model (`Pause`, Rust only, brief 3.12). Here a run is held in its
-`memory_read` tool instead: `HeldDb.memory_doc` waits on a `Hold` until the test releases it. Two
-claims of `cancel_thread_stops_running_and_queued_runs` need a pause in the middle of a text and
-are not checked here: the partial answer is kept and marked incomplete.
-"""
+"""Agent addressing, queue ordering, merged runs, and handoffs between agents."""
 
 from __future__ import annotations
 
@@ -35,19 +24,17 @@ from stonetread import (
     Tool,
     qwen_cloud,
 )
-from stonetread.testing import Call, ScriptedProvider, Text, observers_delivered, run_start
+from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, observers_delivered, run_start
 
-from app.db import Db, Instance, MemoryDoc
+from app.db import Db, Instance
 from app.feed import Feed
 from app.handoff import Handoff
 from app.instances import Instances
-from app.testing import Hold
 from app.web import User
 from support.wait import wait_idle, wait_until
 
 
 def multi_agent_block_2(start: RunStart, inst: Instance) -> Agent:
-    # ---- examples/multi-agent.md block 2 (lines 110-120) ----
     # 사람의 이름은 글쓴이에 있다. 서버의 me.author가 이것이다. 문자열만 주면 이름이 없다.
     jiyoung = Author("user:jiyoung", name="지영")
     Message.user("@검색봇 @정리봇 지난주 회의록 찾아서 세 줄로 정리해 줘", author=jiyoung)
@@ -59,11 +46,9 @@ def multi_agent_block_2(start: RunStart, inst: Instance) -> Agent:
         model="qwen3.7-plus",   # 모델이 없으면 Agent(..)가 받지 않는다
         # ... 지침, 도구
     )
-    # ---- end of examples/multi-agent.md block 2 ----
 
 
 async def multi_agent_block_3(runtime: Runtime, thread: str) -> None:
-    # ---- examples/multi-agent.md block 3 (lines 161-171) ----
     # 지영의 메시지. 지영이 시킨 검색봇의 run이 돌고 있다. 이 run은 줄에 섰다가, 도는 run이 다음 단계에서
     # 메시지를 읽을 때 "merged"가 된다. 시작하지 않고, wait()는 합친 run이 끝날 때 함께 끝난다.
     more = await runtime.run(thread, "instance:search", requested_by="user:jiyoung")
@@ -75,11 +60,9 @@ async def multi_agent_block_3(runtime: Runtime, thread: str) -> None:
     # 민수의 두 번째 메시지. 민수가 시킨 검색봇의 run이 이미 줄 서 있으니 그 handle이 돌아온다.
     again = await runtime.run(thread, "instance:search", requested_by="user:minsu")
     assert again.run_id == waiting.run_id
-    # ---- end of examples/multi-agent.md block 3 ----
 
 
 async def multi_agent_block_4_lifespan(url: str, db: Db, app: Any) -> AsyncIterator[None]:
-    # ---- examples/multi-agent.md block 4, part (lines 296-307) ----
     # lifespan에서. MysqlStore는 스키마를 올리지 않는다. migrate는 아직 올리지 않은 것만 올린다.
     store = MysqlStore(url)
     await store.migrate()
@@ -92,36 +75,20 @@ async def multi_agent_block_4_lifespan(url: str, db: Db, app: Any) -> AsyncItera
     ) as runtime:
         app.state.runtime = runtime
         yield
-    # ---- end of examples/multi-agent.md block 4 ----
 
 
 async def multi_agent_block_5(runtime: Runtime, thread: str, me: User) -> None:
-    # ---- examples/multi-agent.md block 5 (lines 352-354) ----
     # 서버의 responders 순서대로. 정리봇은 검색봇의 일이 끝난 뒤에 시작한다.
     search = await runtime.run(thread, "instance:search", requested_by=me.author)
     await runtime.run(thread, "instance:summary", requested_by=me.author, starts_after=search.run_id)
-    # ---- end of examples/multi-agent.md block 5 ----
 
 
 THREAD = "t-notes"
 
 
-class HeldDb(Db):
-    """The application's database, whose `memory_doc` waits on a `Hold`: a run calling
-    `memory_read` stays in that step until the test releases it."""
-
-    def __init__(self, hold: Hold) -> None:
-        super().__init__()
-        self.hold = hold
-
-    async def memory_doc(self, project: str, path: str) -> MemoryDoc | None:
-        await self.hold.wait()
-        return await super().memory_doc(project, path)
-
-
-async def notes_thread(db: Db | None = None) -> Db:
+async def notes_thread() -> Db:
     """A thread of 지영, 민수, 검색봇 and 정리봇, each instance with its own scripted model."""
-    db = db or Db.memory()
+    db = Db.memory()
     await db.add_project("p1", "봄 행사", "행사 예산은 원 단위로 적는다.")
     await db.add_instance("search", "검색봇", "scripted:search", "회의록을 찾는다.")
     await db.add_instance("summary", "정리봇", "scripted:summary", "회의록을 세 줄로 정리한다.")
@@ -185,8 +152,6 @@ def texts(events: list[dict[str, Any]]) -> str:
 def test_the_fragments_of_the_page_build() -> None:
     start = run_start("instance:search", THREAD)
     inst = Instance("search", "assistant", "검색봇", None, "")
-    # The block builds as written: its agent has a model, and its instructions and tools are
-    # elided (`# ... 지침, 도구`).
     agent = multi_agent_block_2(start, inst)
     assert (agent.key, agent.name, agent.model) == ("instance:search", "검색봇", "qwen3.7-plus")
     message = Message.user("@검색봇 @정리봇 지난주 회의록 찾아서 세 줄로 정리해 줘", author=JIYOUNG)
@@ -225,15 +190,16 @@ async def test_the_second_agent_reads_the_firsts_answer_as_a_named_user_message(
 
 @pytest.mark.asyncio
 async def test_a_running_agent_merges_the_same_persons_message() -> None:
-    hold = Hold()
-    db = await notes_thread(HeldDb(hold))
+    pause = Pause()
+    db = await notes_thread()
     model = ScriptedProvider().script(
         "search",
-        [Call("memory_read", {"path": "notes.md"}), Text("지영 님, 찾았습니다."), Text("민수 님, 찾았습니다.")],
+        [Reply(Call("memory_read", {"path": "notes.md"})).pause_after(0, pause),
+         Text("지영 님, 찾았습니다."), Text("민수 님, 찾았습니다.")],
     )
     async with runtime(db, model) as rt:
         running = await rt.run(THREAD, "instance:search", messages=[Message.user("@검색봇 회의록", author=JIYOUNG)])
-        await hold.entered()
+        await asyncio.wait_for(pause.entered(), 5)
 
         more_runs: list[RunHandle] = []
         original_run = rt.run
@@ -243,11 +209,11 @@ async def test_a_running_agent_merges_the_same_persons_message() -> None:
             more_runs.append(handle)
             return handle
 
-        rt.run = keep  # type: ignore[method-assign]  # to read the handles block 3 makes
+        rt.run = keep  # type: ignore[method-assign]  # Capture the handles returned to each requester.
         await multi_agent_block_3(rt, THREAD)
         rt.run = original_run  # type: ignore[method-assign]
         more, waiting, _again = more_runs
-        hold.release()
+        pause.release()
 
         first = await running.wait()
         assert first.text == "지영 님, 찾았습니다."
@@ -261,17 +227,17 @@ async def test_a_running_agent_merges_the_same_persons_message() -> None:
 
 @pytest.mark.asyncio
 async def test_another_persons_request_waits_its_turn() -> None:
-    hold = Hold()
-    db = await notes_thread(HeldDb(hold))
+    pause = Pause()
+    db = await notes_thread()
     model = ScriptedProvider().script(
-        "search", [Call("memory_read", {"path": "notes.md"}), Text("지영 님께"), Text("민수 님께")]
+        "search", [Reply.text("지영 님께").pause_after(0, pause), Text("민수 님께")]
     )
     async with runtime(db, model) as rt:
         first = await rt.run(THREAD, "instance:search", messages=[Message.user("@검색봇 하나", author=JIYOUNG)])
-        await hold.entered()
+        await asyncio.wait_for(pause.entered(), 5)
         second = await rt.run(THREAD, "instance:search", messages=[Message.user("@검색봇 둘", author="user:minsu")])
         assert second.status == "queued"
-        hold.release()
+        pause.release()
         assert (await first.wait()).text == "지영 님께"
         assert (await second.wait()).text == "민수 님께"
         assert first.run_id != second.run_id
@@ -369,21 +335,32 @@ async def test_starts_after_lets_the_summary_wait_for_the_search_and_its_approva
 
 @pytest.mark.asyncio
 async def test_cancel_thread_stops_running_and_queued_runs() -> None:
-    hold = Hold()
-    db = await notes_thread(HeldDb(hold))
-    model = ScriptedProvider().script("search", [Call("memory_read", {"path": "notes.md"})])
+    pause = Pause()
+    db = await notes_thread()
+    full_text = "부분 답입니다. 나머지는 나오지 않는다"
+    reply = Reply(Text(full_text), in_pieces=4).pause_after(2, pause)
+    model = ScriptedProvider().script("search", [reply])
     seen = Seen()
     async with runtime(db, model, seen) as rt:
+        screen = rt.subscribe(THREAD, beginning=True)
+        await screen.open()
         running = await rt.run(THREAD, "instance:search", messages=[Message.user("@검색봇 찾아 줘", author=JIYOUNG)])
         queued = await rt.run(THREAD, "instance:summary", requested_by=JIYOUNG)
-        await hold.entered()
-
-        await rt.cancel_thread(THREAD)
-        hold.release()
+        try:
+            async with asyncio.timeout(5):
+                async for frame in screen:
+                    if frame.event["type"] == "TEXT_MESSAGE_CONTENT":
+                        break
+            await rt.cancel_thread(THREAD)
+        finally:
+            pause.release()
+            await screen.aclose()
         assert (await running.wait()).outcome == "cancelled"
         assert (await queued.wait()).outcome == "cancelled"
         assert model.requests_for("summary") == [], "the queued run never started"
 
+        partial = next(m for m in await rt.stored_messages(THREAD) if m.content.startswith("부분"))
+        assert partial.incomplete and partial.content != full_text and full_text.startswith(partial.content)
         await asyncio.wait_for(observers_delivered(rt), 5)
         assert [(r.agent, r.outcome) for r in seen.runs] == [("instance:search", "cancelled")]
 
@@ -410,19 +387,19 @@ async def test_a_message_without_a_run_reaches_another_screen_in_a_wrapping_run(
             return events
 
         events = await asyncio.wait_for(wrapping_run(), 5)
-        await screen.aclose()  # type: ignore[attr-defined]
+        await screen.aclose()
         assert "내일은 쉽니다" in repr(events), events
         assert events[0]["type"] == "RUN_STARTED", events
 
 
 @pytest.mark.asyncio
 async def test_a_message_during_a_run_reaches_another_screen_as_custom_stonetread_message() -> None:
-    hold = Hold()
-    db = await notes_thread(HeldDb(hold))
-    model = ScriptedProvider().script("search", [Call("memory_read", {"path": "notes.md"}), Text("찾는 중")])
+    pause = Pause()
+    db = await notes_thread()
+    model = ScriptedProvider().script("search", [Reply.text("찾는 중").pause_after(0, pause)])
     async with runtime(db, model) as rt:
         running = await rt.run(THREAD, "instance:search", messages=[Message.user("@검색봇 찾아 줘", author=JIYOUNG)])
-        await hold.entered()
+        await asyncio.wait_for(pause.entered(), 5)
         screen = rt.subscribe(THREAD)
         await asyncio.wait_for(anext(screen), 5)  # the screen is on
         await rt.append(THREAD, [Message.user("저도 궁금해요", author="user:minsu")])
@@ -434,7 +411,7 @@ async def test_a_message_during_a_run_reaches_another_screen_as_custom_stonetrea
             raise AssertionError("the stream ended")
 
         custom = await asyncio.wait_for(news(), 5)
-        await screen.aclose()  # type: ignore[attr-defined]
+        await screen.aclose()
         assert "저도 궁금해요" in repr(custom), custom
-        hold.release()
+        pause.release()
         await running.wait()

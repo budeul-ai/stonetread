@@ -9,7 +9,7 @@ use stonetread::prelude::*;
 #[tool(approval, idempotent)]
 async fn send_mail(cx: &ToolContext, to: String, subject: String, body: String) -> ToolResult<String> {
     // 메일 서비스가 같은 키의 두 번째 요청을 버린다. 그래서 다시 실행해도 된다.
-    let key = format!("{}/{}", cx.thread_id(), cx.tool_call_id());
+    let key = format!("{}/{}", cx.scope(), cx.tool_call_id());
     cx.data::<Mailer>().send_once(&key, cx.requested_by(), &to, &subject, &body).await?;
     Ok(format!("{to}에게 보냈다"))
 }

@@ -1,8 +1,7 @@
-//! The background loops (brief 4.1 `.auto()`): the timed write cycle, the lease loop and the
+//! The background loops: the timed write cycle, the lease loop and the
 //! sweep loop, with a 2 ms write cycle and a 10 ms sweep. No clock is moved here.
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -113,4 +112,67 @@ async fn the_sweep_loop_starts_what_could_not_start() {
     h.b().control.resume();
     h.wait_status(&queued.run_ref(), RunStatus::Succeeded).await;
     hold.release();
+}
+
+#[tokio::test]
+async fn an_essential_task_failure_closes_only_its_worker_and_wakes_waiters() {
+    let h = Setup::new(2).auto().memory().await;
+    h.b().control.suspend();
+    let running = Hold::new();
+    h.body.script("a", vec![Act::Hold(running.clone())]);
+    let handle = h.a().engine.run(ask(&thread("owned"), "a")).await.unwrap();
+    running.entered().await;
+    h.a()
+        .store
+        .fault_next("startable_runs", support::store::Fault::Panic);
+    wait_until("the worker to leave readiness", || async {
+        !h.a().engine.is_ready()
+    })
+    .await;
+    assert_eq!(
+        handle.wait().await.unwrap_err().code(),
+        stonetread_core::ErrorCode::ShutDown
+    );
+    assert!(h.b().engine.is_ready());
+    h.b().control.resume();
+    let other = h
+        .b()
+        .engine
+        .run(ask(&thread("available"), "b"))
+        .await
+        .unwrap();
+    h.wait_status(&other.run_ref(), RunStatus::Succeeded).await;
+}
+
+#[tokio::test]
+async fn a_persistently_stalled_write_closes_the_worker_after_its_fenced_retries() {
+    let h = Setup::new(1)
+        .auto()
+        .settings(|settings| settings.store_write_timeout = Duration::from_millis(10))
+        .memory()
+        .await;
+    let hold = Hold::new();
+    h.a()
+        .store
+        .fault_always("flush_events", support::store::Fault::Hold(hold.clone()));
+    let waiting = Hold::new();
+    h.body
+        .script("a", vec![delta("pending"), Act::Hold(waiting)]);
+    let handle = h
+        .a()
+        .engine
+        .run(ask(&thread("stalled"), "a"))
+        .await
+        .unwrap();
+    hold.entered().await;
+    wait_until("timed out writes to stop this worker", || async {
+        !h.a().engine.is_ready()
+    })
+    .await;
+    let status = h.a().engine.worker_status().await.unwrap();
+    assert!(!status.ready && status.write_retries >= 3 && status.write_timeouts >= 4);
+    assert_eq!(
+        handle.wait().await.unwrap_err().code(),
+        stonetread_core::ErrorCode::ShutDown
+    );
 }

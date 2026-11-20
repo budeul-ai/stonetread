@@ -1,7 +1,6 @@
-//! The adapters that let the engine call the application's Python hooks (phase 9 brief 2.5,
-//! 2.7, 3.6): the resolver, context sources, observers, the application gate, `may_answer`,
-//! skill loaders and toolset credentials. Each runs by brief 2.5: an `async def` on the home
-//! loop, a plain `def` in a worker thread.
+//! Adapters for Python resolvers, context sources, observers, gates, answer policies,
+//! skill loaders, and credential callbacks. Coroutines run on the runtime's home event loop.
+//! Ordinary synchronous callbacks run in a worker thread.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +12,8 @@ use pyo3::types::{PyBool, PyTuple};
 use stonetread::mcp::{CredentialPurpose, CredentialRequest};
 use stonetread::{
     Agent, AgentResolver, Answer, Author, ContextAddition, ContextError, ContextSource,
-    FinishedRun, Gate, GateError, ObserverError, PendingQuestion, ResolveError, RunObserver,
-    RunStart, Runtime, ToolCall, ToolContext, ToolError,
+    FinishedRun, GateDecision, GateError, ObserverError, PendingQuestion, ResolveError,
+    RunObserver, RunStart, Runtime, ToolCall, ToolContext, ToolError,
 };
 
 use crate::agent::PyAgent;
@@ -22,7 +21,7 @@ use crate::bridge::{self, Hook, type_name};
 use crate::convert::{self, Record};
 use crate::errors;
 use crate::question::PyAnswer;
-use crate::tool::{PyGate, PyToolContext, log_wrong_result};
+use crate::tool::{PyGateDecision, PyToolContext, log_wrong_result};
 
 static AGENT_NOT_FOUND: pyo3::sync::PyOnceLock<Py<pyo3::types::PyType>> =
     pyo3::sync::PyOnceLock::new();
@@ -42,7 +41,10 @@ impl AgentResolver for ResolverAdapter {
         let start = start.clone();
         Box::pin(async move {
             let key = start.agent().clone();
-            let callable = self.hook.callable();
+            let callback = self
+                .hook
+                .callable()
+                .ok_or_else(|| ResolveError::new("the Runtime has closed"))?;
             let called = bridge::call_python(
                 &self.hook,
                 move |py| PyTuple::new(py, [convert::run_start_to_py(py, &start)?]),
@@ -55,7 +57,7 @@ impl AgentResolver for ResolverAdapter {
                                 "the resolver returned {}, not an Agent",
                                 type_name(&value)
                             );
-                            log_wrong_result(py, &callable, &message);
+                            log_wrong_result(py, &callback, &message);
                             Err(ResolveError::new(message))
                         }
                     }
@@ -66,7 +68,7 @@ impl AgentResolver for ResolverAdapter {
                         if not_found {
                             Err(ResolveError::not_found(&key))
                         } else {
-                            Err(ResolveError::new(errors::describe(py, &error)))
+                            Err(ResolveError::new(errors::policy_error(py, &error)))
                         }
                     }
                 },
@@ -92,7 +94,10 @@ impl ContextSource for ContextAdapter {
     ) -> BoxFuture<'a, std::result::Result<ContextAddition, ContextError>> {
         let start = start.clone();
         Box::pin(async move {
-            let callable = self.hook.callable();
+            let callback = self
+                .hook
+                .callable()
+                .ok_or_else(|| ContextError::new("the Runtime has closed"))?;
             let called = bridge::call_python(
                 &self.hook,
                 move |py| PyTuple::new(py, [convert::run_start_to_py(py, &start)?]),
@@ -106,16 +111,16 @@ impl ContextSource for ContextAdapter {
                                 "a context source returns a ContextAddition or None, not {}",
                                 type_name(&value)
                             );
-                            log_wrong_result(py, &callable, &message);
+                            log_wrong_result(py, &callback, &message);
                             return Err(ContextError::new(message));
                         }
                         convert::context_addition_from_py(&value).map_err(|error| {
                             let message = errors::describe(py, &error);
-                            log_wrong_result(py, &callable, &message);
+                            log_wrong_result(py, &callback, &message);
                             ContextError::new(message)
                         })
                     }
-                    Err(error) => Err(ContextError::new(errors::describe(py, &error))),
+                    Err(error) => Err(ContextError::new(errors::policy_error(py, &error))),
                 },
             )
             .await;
@@ -127,7 +132,7 @@ impl ContextSource for ContextAdapter {
 // ---- observers ----
 
 /// An observer: `obj.run_finished(runtime, run)` or `obj(runtime, run)`. It is handed the
-/// application's own `Runtime` object, held weakly (brief 3.6, 8.G8).
+/// application's own `Runtime` object, held weakly.
 pub(crate) struct ObserverAdapter {
     pub(crate) hook: Hook,
     /// `weakref.ref` to the Python `Runtime`, set at `start()`.
@@ -161,7 +166,7 @@ impl RunObserver for ObserverAdapter {
                     Err(_) if seen_dropped.load(Ordering::SeqCst) => {
                         Err(ObserverError::new("the Runtime was dropped"))
                     }
-                    Err(error) => Err(ObserverError::new(errors::describe(py, &error))),
+                    Err(error) => Err(ObserverError::new(errors::policy_error(py, &error))),
                 },
             )
             .await;
@@ -172,17 +177,19 @@ impl RunObserver for ObserverAdapter {
 
 // ---- the application gate and may_answer ----
 
-/// `gate=`: `(call: ToolCall, ctx: ToolContext) -> Gate`, sync or async.
+/// `gate=`: `(call: ToolCall, ctx: ToolContext) -> GateDecision`, sync or async.
 pub(crate) fn app_gate(
     hook: Hook,
-) -> impl Fn(ToolCall, ToolContext) -> BoxFuture<'static, std::result::Result<Gate, GateError>>
+) -> impl Fn(ToolCall, ToolContext) -> BoxFuture<'static, std::result::Result<GateDecision, GateError>>
 + Send
 + Sync
 + 'static {
     move |call, cx| {
         let hook = hook.clone();
         Box::pin(async move {
-            let callable = hook.callable();
+            let callback = hook
+                .callable()
+                .ok_or_else(|| GateError::new("the Runtime has closed"))?;
             let called = bridge::call_python(
                 &hook,
                 move |py| {
@@ -192,16 +199,18 @@ pub(crate) fn app_gate(
                 },
                 move |py, result| match result {
                     Ok(value) => {
-                        if let Ok(gate) = value.cast::<PyGate>() {
+                        if let Ok(gate) = value.cast::<PyGateDecision>() {
                             Ok(gate.get().value.clone())
                         } else {
-                            let message =
-                                format!("the gate returned {}, not a Gate", type_name(&value));
-                            log_wrong_result(py, &callable, &message);
+                            let message = format!(
+                                "the gate returned {}, not a GateDecision",
+                                type_name(&value)
+                            );
+                            log_wrong_result(py, &callback, &message);
                             Err(GateError::new(message))
                         }
                     }
-                    Err(error) => Err(GateError::new(errors::describe(py, &error))),
+                    Err(error) => Err(GateError::new(errors::policy_error(py, &error))),
                 },
             )
             .await;
@@ -211,7 +220,7 @@ pub(crate) fn app_gate(
 }
 
 /// `may_answer=`: `(question: PendingQuestion, answer: Answer, by: Author) -> bool`, sync or
-/// async. Anything but `True` or `False` is a failure, which means "may not" (ruling 7.31).
+/// async. Anything but `True` or `False` is a failure, which means "may not".
 pub(crate) fn may_answer(
     hook: Hook,
 ) -> impl Fn(PendingQuestion, Answer, Author) -> BoxFuture<'static, std::result::Result<bool, GateError>>
@@ -221,7 +230,9 @@ pub(crate) fn may_answer(
     move |question, answer, by| {
         let hook = hook.clone();
         Box::pin(async move {
-            let callable = hook.callable();
+            let callback = hook
+                .callable()
+                .ok_or_else(|| GateError::new("the Runtime has closed"))?;
             let called = bridge::call_python(
                 &hook,
                 move |py| {
@@ -239,11 +250,11 @@ pub(crate) fn may_answer(
                                 "may_answer returns True or False, not {}",
                                 type_name(&value)
                             );
-                            log_wrong_result(py, &callable, &message);
+                            log_wrong_result(py, &callback, &message);
                             Err(GateError::new(message))
                         }
                     }
-                    Err(error) => Err(GateError::new(errors::describe(py, &error))),
+                    Err(error) => Err(GateError::new(errors::policy_error(py, &error))),
                 },
             )
             .await;
@@ -261,20 +272,22 @@ pub(crate) fn skill_loader(
     move || {
         let hook = hook.clone();
         Box::pin(async move {
-            let callable = hook.callable();
+            let callback = hook
+                .callable()
+                .ok_or_else(|| "the Runtime has closed".to_owned())?;
             let called = bridge::call_python(
                 &hook,
                 |py| Ok(PyTuple::empty(py)),
                 move |py, result| match result {
-                    Ok(value) => value.extract::<String>().map_err(|_| {
+                    Ok(value) => convert::string(&value, "skill body").map_err(|_| {
                         let message = format!(
                             "a skill's load function returns a str, not {}",
                             type_name(&value)
                         );
-                        log_wrong_result(py, &callable, &message);
+                        log_wrong_result(py, &callback, &message);
                         message
                     }),
-                    Err(error) => Err(errors::describe(py, &error)),
+                    Err(error) => Err(errors::policy_error(py, &error)),
                 },
             )
             .await;
@@ -316,7 +329,9 @@ pub(crate) fn credentials(
     move |request| {
         let hook = hook.clone();
         Box::pin(async move {
-            let callable = hook.callable();
+            let callback = hook
+                .callable()
+                .ok_or_else(|| ToolError::new("the Runtime has closed"))?;
             let called = bridge::call_python(
                 &hook,
                 move |py| PyTuple::new(py, [credential_request_to_py(py, &request)?]),
@@ -327,10 +342,10 @@ pub(crate) fn credentials(
                             "a credentials function returns a str or None, not {}",
                             type_name(&value)
                         );
-                        log_wrong_result(py, &callable, &message);
+                        log_wrong_result(py, &callback, &message);
                         ToolError::new(message)
                     }),
-                    Err(error) => Err(ToolError::new(errors::describe(py, &error))),
+                    Err(error) => Err(ToolError::new(errors::policy_error(py, &error))),
                 },
             )
             .await;

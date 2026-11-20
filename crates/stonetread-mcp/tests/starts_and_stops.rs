@@ -1,5 +1,5 @@
 //! What happens before a request reaches the tool server: the application's credential function,
-//! the client's start, and a stop that comes meanwhile (review F4, F7, F8, F11). All of it ends
+//! the client's start, and a stop that comes meanwhile. All of it ends
 //! "not sent": no tool call left the process.
 
 // Helpers outside `#[test]` functions unwrap as the tests do: a failure is a broken test.
@@ -7,7 +7,7 @@
 
 mod support;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{ToolError, Toolset, ToolsetCallError};
@@ -32,7 +32,10 @@ async fn hanging_start() -> RawServer {
 async fn answering() -> RawServer {
     raw_server(|r: &RawRequest| match r.rpc_method.as_str() {
         "server/discover" => Raw::discover(&r.id),
-        "tools/list" => Raw::result(&r.id, &json!({"tools": []})),
+        "tools/list" => Raw::result(
+            &r.id,
+            &json!({"tools": [], "ttlMs": 0, "cacheScope": "private"}),
+        ),
         "tools/call" => Raw::tool_text(&r.id, "ok"),
         _ => Raw::accepted(),
     })
@@ -210,6 +213,33 @@ async fn callers_queued_behind_a_failed_start_get_its_failure() {
     );
 }
 
+#[tokio::test]
+async fn waiting_for_another_toolsets_connection_obeys_the_callers_timeout() {
+    let server = hanging_start().await;
+    let slow = toolset(&server.url).build().unwrap();
+    let starting = tokio::spawn(async move { slow.list_tools(&run_start("alice")).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.count("server/discover") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first toolset started the connection");
+
+    let fast = toolset(&server.url)
+        .timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), fast.list_tools(&run_start("alice")))
+        .await
+        .expect("the second toolset honored its timeout")
+        .unwrap_err();
+    assert!(is_not_sent(&error), "{error:?}");
+    assert_eq!(server.count("server/discover"), 1);
+    assert!(!starting.is_finished());
+    starting.abort();
+}
+
 /// The failure is remembered for a moment only: a call after it starts again.
 #[tokio::test]
 async fn a_failed_start_is_tried_again_after_a_moment() {
@@ -228,48 +258,6 @@ async fn a_failed_start_is_tried_again_after_a_moment() {
         .await
         .unwrap_err();
     assert_eq!(server.count("server/discover"), 2);
-}
-
-/// A server that knows 2026-07-28's discovery but speaks only 2025-11-25 is started twice
-/// (discovery, then `initialize`); one `.timeout(d)` bounds both.
-#[tokio::test]
-async fn one_time_limit_bounds_both_attempts_of_a_start() {
-    let server = raw_server(|r: &RawRequest| match r.rpc_method.as_str() {
-        "server/discover" => Raw::Later(
-            Duration::from_millis(900),
-            Box::new(Raw::result(
-                &r.id,
-                &json!({
-                    "resultType": "complete",
-                    "supportedVersions": ["2025-11-25"],
-                    "capabilities": {"tools": {}},
-                    "ttlMs": 0,
-                    "cacheScope": "private",
-                    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "raw", "version": "1"}}
-                }),
-            )),
-        ),
-        "initialize" => Raw::Hang,
-        _ => Raw::accepted(),
-    })
-    .await;
-    let set = toolset(&server.url)
-        .timeout(Duration::from_secs(1))
-        .build()
-        .unwrap();
-    let started = Instant::now();
-    let error = set
-        .call(call("echo", json!({})), &cx("alice"))
-        .await
-        .unwrap_err();
-    let took = started.elapsed();
-    assert!(is_not_sent(&error), "{error:?}");
-    assert_eq!(server.count("initialize"), 1, "the second attempt was made");
-    // Each attempt with its own limit would take 1.9 s.
-    assert!(
-        took < Duration::from_millis(1_500),
-        "the start took {took:?}"
-    );
 }
 
 // ---- F11: a token a header cannot carry; a redirect that is not followed ----

@@ -1,4 +1,4 @@
-//! The helpers of `stonetread.testing` that need native code (phase 9 brief 3.12):
+//! The helpers of `stonetread.testing` that need native code:
 //! `observers_delivered`, `run_start`, `tool_context`.
 
 use std::sync::Arc;

@@ -3,18 +3,18 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use stonetread_core::{
-    ObserverRow, PruneOutcome, QuestionId, QuestionStatus, RunRef, RunStatus, ThreadActivity,
-    ThreadId,
+    ExecutionScope, ObserverRow, PruneOutcome, QuestionId, QuestionStatus, RunRef, RunStatus,
+    ThreadActivity,
 };
+use time::UtcDateTime;
 
 use super::state::{World, earlier, later};
 
 /// O9: candidates only; `start_run` checks again.
 pub(super) fn startable_runs(world: &World, limit: u32) -> Vec<RunRef> {
     let mut found: Vec<(bool, u64, RunRef)> = Vec::new();
-    for thread in world.threads.values() {
+    for thread in world.scopes.values() {
         for row in &thread.rows.runs {
             if thread.rows.why_not_startable(&row.run).is_none() {
                 found.push((row.run.continues.is_none(), row.order, row.run.run_ref()));
@@ -32,12 +32,12 @@ pub(super) fn startable_runs(world: &World, limit: u32) -> Vec<RunRef> {
 /// Running runs whose lease passed more than `grace` ago (O6 checks again).
 pub(super) fn expired_leases(
     world: &World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     grace: Duration,
     limit: u32,
 ) -> Vec<RunRef> {
-    let mut found: Vec<(DateTime<Utc>, u64, RunRef)> = Vec::new();
-    for thread in world.threads.values() {
+    let mut found: Vec<(UtcDateTime, u64, RunRef)> = Vec::new();
+    for thread in world.scopes.values() {
         for row in &thread.rows.runs {
             if row.run.status != RunStatus::Running {
                 continue;
@@ -60,23 +60,18 @@ pub(super) fn expired_leases(
 /// Pending questions whose time has passed (X2 checks again).
 pub(super) fn expired_questions(
     world: &World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     limit: u32,
-) -> Vec<(ThreadId, QuestionId)> {
-    let mut found: Vec<(DateTime<Utc>, u64, ThreadId, QuestionId)> = Vec::new();
-    for (thread_id, thread) in &world.threads {
+) -> Vec<(ExecutionScope, QuestionId)> {
+    let mut found: Vec<(UtcDateTime, u64, ExecutionScope, QuestionId)> = Vec::new();
+    for (scope, thread) in &world.scopes {
         for row in &thread.rows.questions {
             let question = &row.question;
             if question.status == QuestionStatus::Pending
                 && let Some(at) = question.expires_at
                 && at <= now
             {
-                found.push((
-                    at,
-                    row.order,
-                    thread_id.clone(),
-                    question.question_id.clone(),
-                ));
+                found.push((at, row.order, scope.clone(), question.question_id.clone()));
             }
         }
     }
@@ -92,26 +87,25 @@ pub(super) fn expired_questions(
 /// progress, so `prune_events` would remove it; oldest first.
 pub(super) fn threads_to_prune(
     world: &World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     older_than: Duration,
     limit: u32,
-) -> Vec<ThreadId> {
+) -> Vec<ExecutionScope> {
     let cutoff = earlier(now, older_than);
-    let mut found: Vec<(DateTime<Utc>, ThreadId)> = world
-        .threads
+    let mut found: Vec<(UtcDateTime, ExecutionScope)> = world
+        .scopes
         .iter()
-        .filter_map(|(thread_id, thread)| {
+        .filter_map(|(scope, thread)| {
             let oldest = thread.log.events.first()?;
             let stop = thread
                 .rows
-                .thread
                 .running_run
                 .as_ref()
                 .and_then(|running| thread.rows.run(running))
                 .and_then(|running| running.first_event_seq)
                 .unwrap_or(u64::MAX);
             (oldest.created_at < cutoff && oldest.seq < stop)
-                .then(|| (oldest.created_at, thread_id.clone()))
+                .then(|| (oldest.created_at, scope.clone()))
         })
         .collect();
     found.sort();
@@ -126,12 +120,12 @@ pub(super) fn threads_to_prune(
 /// the run in progress or after it, at most `max_rows`.
 pub(super) fn prune_events(
     world: &mut World,
-    now: DateTime<Utc>,
-    thread_id: &ThreadId,
+    now: UtcDateTime,
+    scope: &ExecutionScope,
     older_than: Duration,
     max_rows: u32,
 ) -> PruneOutcome {
-    let Some(thread) = world.threads.get_mut(thread_id) else {
+    let Some(thread) = world.scopes.get_mut(scope) else {
         // E1: an unknown thread removes nothing.
         return PruneOutcome {
             pruned_through: 0,
@@ -142,7 +136,6 @@ pub(super) fn prune_events(
     let cutoff = earlier(now, older_than);
     let rows = &mut thread.rows;
     let stop = rows
-        .thread
         .running_run
         .as_ref()
         .and_then(|running| rows.run(running))
@@ -155,26 +148,34 @@ pub(super) fn prune_events(
         .count();
     let removed = old.min(to_usize(max_rows));
     if let Some(last) = events.drain(..removed).next_back() {
-        rows.thread.last_pruned_event_seq = last.seq;
+        rows.last_pruned_event_seq = last.seq;
     }
-    rows.thread.oldest_event_at = events.first().map(|event| event.created_at);
+    rows.oldest_event_at = events.first().map(|event| event.created_at);
     PruneOutcome {
-        pruned_through: rows.thread.last_pruned_event_seq,
+        pruned_through: rows.last_pruned_event_seq,
         removed: u32::try_from(removed).unwrap_or(u32::MAX),
         more: old > removed,
     }
 }
 
 /// V1.
-pub(super) fn due_observers(world: &World, now: DateTime<Utc>, limit: u32) -> Vec<ObserverRow> {
-    let mut found: Vec<(DateTime<Utc>, ObserverRow)> = Vec::new();
-    for (thread_id, thread) in &world.threads {
+pub(super) fn due_observers(
+    world: &World,
+    now: UtcDateTime,
+    names: Option<&[String]>,
+    limit: u32,
+) -> Vec<ObserverRow> {
+    let mut found: Vec<(UtcDateTime, ObserverRow)> = Vec::new();
+    for (scope, thread) in &world.scopes {
         for row in &thread.rows.outbox {
-            if row.abandoned_at.is_none() && row.next_attempt_at <= now {
+            if row.abandoned_at.is_none()
+                && row.next_attempt_at <= now
+                && names.is_none_or(|names| names.contains(&row.observer))
+            {
                 found.push((
                     row.next_attempt_at,
                     ObserverRow {
-                        run: RunRef::new(thread_id.clone(), row.run_id.clone()),
+                        run: RunRef::new(scope.clone(), row.run_id.clone()),
                         observer: row.observer.clone(),
                         attempt: row.attempt,
                     },
@@ -193,7 +194,7 @@ pub(super) fn due_observers(world: &World, now: DateTime<Utc>, limit: u32) -> Ve
 /// V3: the first of two processes moves the row on; the second finds it not due.
 pub(super) fn claim_observer(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     observer: &str,
     hold_for: Duration,
@@ -209,7 +210,7 @@ pub(super) fn claim_observer(
 }
 
 pub(super) fn observer_delivered(world: &mut World, run: &RunRef, observer: &str) {
-    if let Some(thread) = world.threads.get_mut(&run.thread_id) {
+    if let Some(thread) = world.scopes.get_mut(&run.scope) {
         thread
             .rows
             .outbox
@@ -219,7 +220,7 @@ pub(super) fn observer_delivered(world: &mut World, run: &RunRef, observer: &str
 
 pub(super) fn observer_failed(
     world: &mut World,
-    now: DateTime<Utc>,
+    now: UtcDateTime,
     run: &RunRef,
     observer: &str,
     error: &str,
@@ -238,7 +239,7 @@ pub(super) fn observer_failed(
 
 pub(super) fn undelivered_observers(world: &World) -> u64 {
     let count = world
-        .threads
+        .scopes
         .values()
         .flat_map(|thread| &thread.rows.outbox)
         .filter(|row| row.abandoned_at.is_none())
@@ -252,8 +253,8 @@ fn outbox_row<'w>(
     observer: &str,
 ) -> Option<&'w mut super::state::OutboxRow> {
     world
-        .threads
-        .get_mut(&run.thread_id)?
+        .scopes
+        .get_mut(&run.scope)?
         .rows
         .outbox
         .iter_mut()
@@ -261,8 +262,8 @@ fn outbox_row<'w>(
 }
 
 /// The three conditions of an idle thread (V2 for the third).
-pub(super) fn thread_activity(world: &World, thread_id: &ThreadId) -> ThreadActivity {
-    let Some(thread) = world.threads.get(thread_id) else {
+pub(super) fn thread_activity(world: &World, scope: &ExecutionScope) -> ThreadActivity {
+    let Some(thread) = world.scopes.get(scope) else {
         return ThreadActivity {
             running: false,
             startable: false,
@@ -271,7 +272,7 @@ pub(super) fn thread_activity(world: &World, thread_id: &ThreadId) -> ThreadActi
     };
     let rows = &thread.rows;
     ThreadActivity {
-        running: rows.thread.running_run.is_some(),
+        running: rows.running_run.is_some(),
         startable: rows
             .runs
             .iter()

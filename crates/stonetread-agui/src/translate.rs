@@ -1,8 +1,7 @@
-//! `Translator`: core's `EventTranslator` (output.md; runtime.md "run 밖의 소식", "담당과 인계").
+//! Translates engine events into AG-UI events and reads recorded events during takeover.
 //!
-//! Built as event values, not with the library's typed emitters: those cannot carry `metadata`
-//! on message and reasoning starts, cannot leave one task, and need a `RunContext` (phase 5
-//! review §4).
+//! The translator builds event values so it can attach metadata to message and reasoning
+//! starts and pass events between tasks without a `RunContext`.
 
 use ag_ui::client::Applier;
 use ag_ui::server::{StateManager, StatePublish};
@@ -49,7 +48,7 @@ impl EventTranslator for Translator {
 }
 
 /// `RUN_FINISHED` with the open interrupts, or success when there are none: an empty interrupt
-/// list is refused by the client (REPORT.md 10a; output.md "빈 interrupt 목록은 성공으로 보낸다").
+/// list is refused by the client (docs/reference/agui-client-probes.md 10a; output.md "빈 interrupt 목록은 성공으로 보낸다").
 fn finished(thread: &str, run: &str, interrupts: &[stonetread_core::Interrupt]) -> Event {
     let outcome = if interrupts.is_empty() {
         RunOutcome::Success
@@ -61,27 +60,36 @@ fn finished(thread: &str, run: &str, interrupts: &[stonetread_core::Interrupt]) 
         .into()
 }
 
-/// One internal event of a run, as AG-UI events (brief 2.3, `run_event`'s table).
+/// One internal event of a run, as AG-UI events.
 #[allow(clippy::too_many_lines)] // One arm per row of the table; splitting it would hide it.
 fn run_events(run: &RunScope<'_>, event: &RunEvent) -> Vec<Event> {
-    let thread = run.thread_id.as_str();
     let author = run.author;
     match event {
-        // `continues` is not `parentRunId`: AG-UI's means a run started by another agent
-        // (naming.md 1).
-        RunEvent::RunStarted { continues: _ } => {
-            vec![RunStartedEvent::new(thread, run.run_id.as_str()).into()]
+        // AG-UI parentRunId records which run spawned another run. Approval continuation
+        // stays in the StoneTread execution record.
+        RunEvent::RunStarted { continues: _ } => run
+            .scope
+            .conversation_id()
+            .map(|id| RunStartedEvent::new(id.as_str(), run.run_id.as_str()).into())
+            .into_iter()
+            .collect(),
+        RunEvent::RunFinished { outcome } => {
+            let Some(id) = run.scope.conversation_id() else {
+                return Vec::new();
+            };
+            let thread = id.as_str();
+            vec![match outcome {
+                WireOutcome::Success => finished(thread, run.run_id.as_str(), &[]),
+                WireOutcome::Interrupt { interrupts } => {
+                    finished(thread, run.run_id.as_str(), interrupts)
+                }
+                WireOutcome::Cancelled => RunFinishedEvent::new(thread, run.run_id.as_str())
+                    .with_outcome(RunOutcome::Cancelled)
+                    .into(),
+            }]
         }
-        RunEvent::RunFinished { outcome } => vec![match outcome {
-            WireOutcome::Success => finished(thread, run.run_id.as_str(), &[]),
-            WireOutcome::Interrupt { interrupts } => {
-                finished(thread, run.run_id.as_str(), interrupts)
-            }
-            WireOutcome::Cancelled => RunFinishedEvent::new(thread, run.run_id.as_str())
-                .with_outcome(RunOutcome::Cancelled)
-                .into(),
-        }],
         // A failure is RUN_ERROR, never a new outcome (output.md).
+        RunEvent::RunFailed { .. } if run.scope.standalone_root().is_some() => Vec::new(),
         RunEvent::RunFailed { code, message } => {
             vec![
                 RunErrorEvent::new(message.clone())
@@ -107,7 +115,7 @@ fn run_events(run: &RunScope<'_>, event: &RunEvent) -> Vec<Event> {
             )]
         }
         // An END that cuts a message sends `metadata.stonetread` whole again, author included:
-        // the client merges it onto the message one key deep (brief 7.G7; REPORT.md 9a).
+        // the client merges it onto the message one key deep (docs/reference/agui-client-probes.md 9a).
         RunEvent::TextFinished {
             message,
             incomplete,
@@ -148,7 +156,7 @@ fn run_events(run: &RunScope<'_>, event: &RunEvent) -> Vec<Event> {
             ]
         }
         // No StoneTread metadata on a tool call's start: the client puts it on the call, not
-        // the message (output.md; REPORT.md 9).
+        // the message (output.md; docs/reference/agui-client-probes.md 9).
         RunEvent::ToolCallStarted { call, name, parent } => {
             let mut start = ToolCallStartEvent::new(call.as_str(), name.as_str());
             if let Some(parent) = parent {
@@ -198,7 +206,7 @@ fn run_events(run: &RunScope<'_>, event: &RunEvent) -> Vec<Event> {
                 patch,
             )],
             Err(error) => {
-                tracing::warn!(thread, run = %run.run_id, %message, %error, "an activity patch is not a JSON Patch and is not sent");
+                tracing::warn!(scope = %run.scope, run = %run.run_id, %message, %error, "an activity patch is not a JSON Patch and is not sent");
                 Vec::new()
             }
         },
@@ -212,7 +220,7 @@ fn run_events(run: &RunScope<'_>, event: &RunEvent) -> Vec<Event> {
 }
 
 /// A state change as `STATE_SNAPSHOT` or `STATE_DELTA`: a `StateManager` that has published
-/// `previous` publishes `state` (brief 2.3).
+/// `previous` publishes `state`.
 fn state_events(state: &Value, previous: Option<&Value>) -> Vec<Event> {
     let Some(previous) = previous else {
         return vec![Event::state_snapshot(state.clone())];
@@ -234,16 +242,19 @@ fn state_events(state: &Value, previous: Option<&Value>) -> Vec<Event> {
     }
 }
 
-/// What happened outside the caller's run (brief 2.3, `news`; output.md "run이 아닌 소식").
+/// What happened outside the caller's run (output.md "run이 아닌 소식").
 fn news_events(at: &ThreadMoment) -> Vec<Event> {
-    let thread = at.thread_id.as_str();
+    let Some(named) = at.scope.conversation_id() else {
+        return Vec::new();
+    };
+    let thread = named.as_str();
     let mut messages = Vec::new();
     let mut cards = Vec::new();
     let mut interrupts_changed = false;
     for news in &at.news {
         match news {
             // A message that answered a question comes only in its `Answered` (core A10): one
-            // here is an ordinary message, sent without `questionId` (review F9).
+            // here is an ordinary message, sent without `questionId`.
             ThreadNews::Messages { messages: stored } => {
                 messages.extend(stored.iter().filter_map(|stored| {
                     let mut ordinary = stored.message.clone();
@@ -309,7 +320,7 @@ fn news_events(at: &ThreadMoment) -> Vec<Event> {
         return Vec::new();
     }
     // A wrapping run: a run on the wire only, never a stored run. Its id has a space, which
-    // no stored run's id can have (brief 6.11).
+    // no stored run's id can have.
     let wrapping = RunId::from(format!("news {}", uuid::Uuid::now_v7()));
     let mut started = RunStartedEvent::new(thread, wrapping.as_str());
     let mut input = RunAgentInput::new(thread, wrapping.as_str());
@@ -336,8 +347,7 @@ fn message_value(message: &ag_ui::Message) -> Value {
     serde_json::to_value(message).expect("an AG-UI message always serializes")
 }
 
-/// A run's stored events as internal events, for the takeover repair (brief 2.3, `read_back`'s
-/// table). State and activity deltas are folded with the library's client `Applier`, seeded
+/// A run's stored events as internal events, for the takeover repair. State and activity deltas are folded with the library's client `Applier`, seeded
 /// with `base`, the one implementation of that fold.
 #[allow(clippy::too_many_lines)] // One arm per row of the table; splitting it would hide it.
 fn read_back(events: &[StoredEvent], base: &ReadBackBase) -> Vec<RunEvent> {
@@ -361,7 +371,7 @@ fn read_back(events: &[StoredEvent], base: &ReadBackBase) -> Vec<RunEvent> {
 
     let mut out = Vec::new();
     for stored in events {
-        // A payload that does not decode is left out, as core's contract says (review T4).
+        // A payload that does not decode is left out, as core's contract says.
         let event = match wire::decode(&stored.payload) {
             Ok(event) => event,
             Err(error) => {
@@ -433,7 +443,7 @@ fn read_back(events: &[StoredEvent], base: &ReadBackBase) -> Vec<RunEvent> {
                 });
             }
             // Cards are rows of their own: one read back as an activity would be rewritten by
-            // the run's finish (brief 2.3).
+            // the run's finish.
             Event::ActivitySnapshot(e) if e.activity_type == wire::CARD_KIND => {}
             Event::ActivitySnapshot(e) => {
                 // `apply` only fails on patches; a snapshot always lands.

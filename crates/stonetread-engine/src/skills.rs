@@ -1,4 +1,4 @@
-//! The skill tools `read_skill` and `read_skill_file` (brief 2.10; skills-and-toolsets.md "필요할
+//! The skill tools `read_skill` and `read_skill_file` (skills-and-toolsets.md "필요할
 //! 때 읽는다"; api.md "스킬"). Only an agent with skills gets them.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,6 +10,8 @@ use crate::run_loop::Shared;
 use crate::sentences::{STOP_LOOKING, skill_file_not_found, skill_not_found};
 
 pub(crate) const READ_SKILL: &str = "read_skill";
+pub(crate) const FINGERPRINT_METADATA: &str = "stonetread.skill_fingerprint";
+
 pub(crate) const READ_SKILL_FILE: &str = "read_skill_file";
 
 /// What the model is told about the two tools.
@@ -61,13 +63,23 @@ impl SkillShelf {
     }
 
     fn names(&self) -> Vec<&str> {
-        self.skills.iter().map(Skill::name).collect()
+        self.snapshots
+            .iter()
+            .map(|snapshot| snapshot.name.as_str())
+            .collect()
+    }
+
+    fn skill(&self, name: &str) -> Option<&Skill> {
+        self.snapshots
+            .iter()
+            .find(|snapshot| snapshot.name == name)?;
+        self.skills.iter().find(|skill| skill.name() == name)
     }
 
     /// `read_skill({"name"})`.
     pub(crate) async fn read_skill(&self, arguments: &Value) -> Read {
         let name = arguments["name"].as_str().unwrap_or_default();
-        let Some(skill) = self.skills.iter().find(|skill| skill.name() == name) else {
+        let Some(skill) = self.skill(name) else {
             return self.miss(skill_not_found(name, &self.names()));
         };
         match skill.load().await {
@@ -102,7 +114,7 @@ impl SkillShelf {
     pub(crate) fn read_skill_file(&self, arguments: &Value) -> Read {
         let name = arguments["name"].as_str().unwrap_or_default();
         let path = arguments["path"].as_str().unwrap_or_default();
-        let Some(skill) = self.skills.iter().find(|skill| skill.name() == name) else {
+        let Some(skill) = self.skill(name) else {
             return self.miss(skill_not_found(name, &self.names()));
         };
         match skill.file(path) {

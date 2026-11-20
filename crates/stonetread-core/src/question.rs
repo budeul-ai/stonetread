@@ -7,9 +7,9 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use time::UtcDateTime;
 
 use crate::gate::{Remember, RememberOffer};
 use crate::id::{AgentKey, Author, MessageId, QuestionId, RunId, ToolCallId};
@@ -152,7 +152,8 @@ pub struct PostedQuestion {
     pub id: QuestionId,
 }
 
-/// What is stored in `st_questions.body` and sent to the client: written once, read whole.
+/// What is stored in `st_questions.body`: written once, read whole. The client sees its
+/// pending-question projection.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuestionBody {
     /// The question's text.
@@ -184,6 +185,11 @@ pub struct QuestionBody {
     /// What the answer may remember. `None`: nothing was offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember: Option<RememberOffer>,
+    /// The prepared arguments and authorization terms this answer can authorize.
+    /// Used by the engine and excluded from the client-facing question view.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_fingerprint: Option<String>,
 }
 
 /// A question that is open (`snapshot().pending_questions`, `RunResult::pending_questions`, the
@@ -226,7 +232,8 @@ pub struct PendingQuestion {
     /// What the answer may remember. `None`: nothing was offered.
     pub remember: Option<RememberOffer>,
     /// When it expires. `None`: never, or (a client tool call) the clock is not running.
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub expires_at: Option<UtcDateTime>,
 }
 
 /// An open blocking approval, input or retry question, as `Outcome::Interrupted` carries it.

@@ -31,4 +31,4 @@ async fn harness() -> Option<Harness> {
     Some(Harness::new(Arc::new(store), clock, Arc::new(second)).cleaned_up_by(database))
 }
 
-contract_tests!(crate::harness);
+contract_tests!(crate::harness, not(stonetread_test_mysql));

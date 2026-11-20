@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Answer, Author, ErrorCode, Gate, GrantQuery, NewGrant, Outcome, PendingQuestion,
-    Remember, RunResult, ThreadId, ToolCallStatus,
+    AllowedBy, Answer, Author, ErrorCode, ExecutionScope, GateDecision, GrantQuery, NewGrant,
+    Outcome, PendingQuestion, Remember, RunResult, ThreadId, ToolCallStatus,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::tools::{push, reading_cx, schema};
@@ -24,7 +24,7 @@ fn push_to(branch: &str) -> Reply {
     Reply::call("push", json!({"repo": "acme/site", "branch": branch}))
 }
 
-async fn run_as(h: &Harness, t: &ThreadId, agent: &str, by: Option<&Author>) -> RunResult {
+async fn run_as(h: &Harness, t: &ExecutionScope, agent: &str, by: Option<&Author>) -> RunResult {
     // Without a requester the run has no message either: a person's message makes its author
     // the requester (runtime.md "시킨 사람").
     let mut request = ask(t, agent);
@@ -95,7 +95,7 @@ async fn remembered_approval_skips_the_second_question() {
 async fn a_matching_grant_runs_the_call_and_records_how() {
     let (tool, seen) = reading_cx("push", schema(&["repo", "branch"]));
     let tool = tool.gate(|args, _cx| {
-        Gate::approval("push할까요?").remember(format!(
+        GateDecision::approval("push할까요?").remember(format!(
             "github.push:{}",
             args["repo"].as_str().unwrap_or_default()
         ))
@@ -205,10 +205,10 @@ async fn remember_always_covers_every_thread_of_the_agent() {
 }
 
 /// A toolset call whose gate asks remembering `key`, with `grant` put first; whether it asks.
-async fn asks_with_grant(grant: NewGrant, thread_id: &str, requester: &str) -> bool {
+async fn asks_with_grant(grant: NewGrant, scope: &str, requester: &str) -> bool {
     let repo = TestToolset::new("gh", vec![toolset_tool("push", &["repo"])])
         .account("acme-bot")
-        .gate(|_tool, _cx| Gate::approval("push할까요?").remember("gh.push:acme/site"));
+        .gate(|_tool, _cx| GateDecision::approval("push할까요?").remember("gh.push:acme/site"));
     let model = ScriptedProvider::new()
         .then_call("gh__push", json!({"repo": "acme/site"}))
         .then_text("push했습니다");
@@ -217,7 +217,7 @@ async fn asks_with_grant(grant: NewGrant, thread_id: &str, requester: &str) -> b
         Parts::new(&model).agent(agent("a").toolset(repo).build().unwrap()),
     )
     .await;
-    let t = thread(thread_id);
+    let t = thread(scope);
     // The grant's thread must exist.
     h.a()
         .engine
@@ -244,7 +244,7 @@ fn base_grant() -> NewGrant {
     NewGrant::new("a", "gh.push:acme/site")
         .account("acme-bot")
         .requested_by(minsu())
-        .thread(&thread("t"))
+        .thread(&ThreadId::from("t"))
         .granted_by(minsu())
 }
 
@@ -279,7 +279,7 @@ async fn an_offer_to_anyone_covers_other_requesters() {
         .account("jiyoung@acme")
         .owner(person("jiyoung"))
         .gate(|_tool, _cx| {
-            Gate::approval("push할까요?")
+            GateDecision::approval("push할까요?")
                 .remember("gh.push:acme/site")
                 .any_requester()
         });
@@ -357,7 +357,7 @@ async fn a_run_nobody_asked_for_is_offered_nothing_and_matches_only_grants_for_a
 #[tokio::test]
 async fn remember_expires_in_bounds_the_grant() {
     let tool = push().0.gate(|args, _cx| {
-        Gate::approval("push할까요?")
+        GateDecision::approval("push할까요?")
             .remember(format!(
                 "github.push:{}",
                 args["repo"].as_str().unwrap_or_default()
@@ -569,10 +569,10 @@ async fn an_application_grant_must_say_whose_and_where() {
 async fn an_application_grant_for_a_deleted_thread_is_refused() {
     let model = ScriptedProvider::new();
     let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
-    let grant = |t: &ThreadId| {
+    let grant = |t: &ExecutionScope| {
         NewGrant::new("a", "k")
             .any_requester()
-            .thread(t)
+            .thread(t.conversation_id().unwrap())
             .granted_by(minsu())
     };
     let unknown = h.a().engine.grant(grant(&thread("nowhere"))).await;
@@ -596,7 +596,7 @@ async fn an_application_grant_for_a_deleted_thread_is_refused() {
 async fn a_changed_account_does_not_match_the_grant() {
     let repo = TestToolset::new("gh", vec![toolset_tool("push", &["repo"])])
         .account("x")
-        .gate(|_tool, _cx| Gate::approval("push할까요?").remember("gh.push:acme/site"));
+        .gate(|_tool, _cx| GateDecision::approval("push할까요?").remember("gh.push:acme/site"));
     let model = ScriptedProvider::new().then_call("gh__push", json!({"repo": "acme/site"}));
     let h = Harness::agents(
         1,
@@ -702,7 +702,7 @@ async fn e16_a_revoke_and_a_start_race() {
     h.overdrawn_ok();
 }
 
-// ---- decision 12, dogfooding D14: one result shape, whoever let the call through ----
+// ---- one result shape, whoever let the call through ----
 
 /// What `send` gives: multi-byte text, and text that looks like JSON.
 const SAID: &str = r#"{"sent": "김"} 보냄 ✓"#;
@@ -721,9 +721,9 @@ fn send(fails: bool) -> stonetread_core::Tool {
             }
         })
         .gate(|args, _cx| match args["how"].as_str() {
-            Some("gate") => Gate::Open,
-            Some("deny") => Gate::deny("not now"),
-            _ => Gate::approval("보낼까요?").remember("send:key"),
+            Some("gate") => GateDecision::Open,
+            Some("deny") => GateDecision::deny("not now"),
+            _ => GateDecision::approval("보낼까요?").remember("send:key"),
         })
 }
 
@@ -733,7 +733,7 @@ fn send_as(how: &str) -> Reply {
 
 /// One thread where `send` runs three ways: its gate opens; a person approves it and remembers
 /// it for the thread; the grant lets it through.
-async fn three_ways(fails: bool) -> (Harness, ThreadId, ScriptedProvider) {
+async fn three_ways(fails: bool) -> (Harness, ExecutionScope, ScriptedProvider) {
     let model = ScriptedProvider::new()
         .then(send_as("gate"))
         .then(send_as("ask"))
@@ -767,7 +767,7 @@ async fn three_ways(fails: bool) -> (Harness, ThreadId, ScriptedProvider) {
 /// The stored tool message of a call.
 async fn stored_result(
     h: &Harness,
-    t: &ThreadId,
+    t: &ExecutionScope,
     call: &stonetread_core::ToolCallRecord,
 ) -> stonetread_core::Message {
     h.messages(t)

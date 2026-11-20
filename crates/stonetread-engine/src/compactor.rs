@@ -1,4 +1,4 @@
-//! `Compactor` (brief 2.5, 2.11.3): before a step's request is sent, the start of a long thread
+//! `Compactor`: before a step's request is sent, the start of a long thread
 //! is replaced by a summary in what this agent reads.
 
 use std::collections::HashSet;
@@ -9,9 +9,9 @@ use std::sync::Arc;
 use futures::{FutureExt, StreamExt};
 use serde_json::json;
 use stonetread_core::{
-    ChatMessage, CompactionInput, CustomCompaction, FrameworkMessage, ModelCallFinish,
-    ModelCallPurpose, ModelCallStart, ModelEvent, ModelParams, ModelRequest, NewCompaction,
-    ResolvedModel, Role, RunEvent, StoredMessage, ToolCallStatus, Usage,
+    ChatMessage, CompactionInput, CustomCompaction, FinishReason, FrameworkMessage,
+    ModelCallFinish, ModelCallPurpose, ModelCallStart, ModelEvent, ModelParams, ModelRequest,
+    NewCompaction, ResolvedModel, Role, RunEvent, StoredMessage, ToolCallStatus, Usage,
 };
 
 use crate::context::token_count;
@@ -90,10 +90,10 @@ fn block_end(window: &Window, block: u64) -> Option<u64> {
         .max()
 }
 
-/// The agent's own message: its role is the agent's and its author is the agent (review L19,
-/// 7A.111); a person's message authored with the agent's key is a person's.
+/// The agent's own message: its role is the agent's and its author is the agent; a person's message authored with the agent's key is a person's.
 fn is_own(live: &Live, stored: &StoredMessage) -> bool {
-    matches!(stored.message.role, Role::Assistant | Role::Reasoning)
+    stored.message.is_read_by(live.key())
+        && matches!(stored.message.role, Role::Assistant | Role::Reasoning)
         && stored
             .message
             .author
@@ -178,9 +178,16 @@ fn cut(live: &Live, window: &Window, keep_recent: u32) -> Option<u64> {
     if read.len() <= keep {
         return None;
     }
-    let mut through = read[read.len() - keep - 1].seq;
+    let mut through = read[..read.len() - keep]
+        .iter()
+        .rfind(|message| {
+            window
+                .first_unread
+                .is_none_or(|unread| message.seq < unread)
+        })?
+        .seq;
     // Never inside a block: forward to the block's last result when all its calls have one and
-    // `keep_recent` messages still follow, else back before it (review L4, 7A.95). The cut may so
+    // `keep_recent` messages still follow, else back before it. The cut may so
     // fall inside the run's own steps, on a tool message.
     for _ in 0..=read.len() {
         let Some(block) = inside_block(live, window, through) else {
@@ -188,7 +195,10 @@ fn cut(live: &Live, window: &Window, keep_recent: u32) -> Option<u64> {
             return (summarized >= FEWEST_TO_SUMMARIZE).then_some(through);
         };
         match block_end(window, block) {
-            Some(end) if read.iter().filter(|stored| stored.seq > end).count() >= keep => {
+            Some(end)
+                if window.first_unread.is_none_or(|unread| end < unread)
+                    && read.iter().filter(|stored| stored.seq > end).count() >= keep =>
+            {
                 through = end;
             }
             _ => through = read.iter().rev().find(|stored| stored.seq < block)?.seq,
@@ -198,9 +208,10 @@ fn cut(live: &Live, window: &Window, keep_recent: u32) -> Option<u64> {
 }
 
 /// The text of the summary request: the earlier summary and the messages up to `through` as
-/// the agent reads them, each cut (brief 2.5 "The summary").
+/// the agent reads them, each cut.
 fn summary_text(live: &Live, window: &Window, through: u64) -> String {
     let part = Window {
+        first_unread: window.first_unread,
         kept: None,
         compaction: window.compaction.clone(),
         messages: window
@@ -256,6 +267,7 @@ enum Summarized {
     Failed {
         error: String,
         usage: Usage,
+        estimated: bool,
     },
     Lost,
 }
@@ -269,56 +281,53 @@ async fn summarize(live: &Live, model: &ResolvedModel, request: ModelRequest) ->
             u64::try_from(text.len().div_ceil(3)).unwrap_or(u64::MAX),
         )
     };
+    let failed = |error: String, text: &str, usage: Option<Usage>| Summarized::Failed {
+        error,
+        usage: usage.unwrap_or_else(|| estimate(text)),
+        estimated: usage.is_none(),
+    };
     let started = tokio::select! {
         biased;
         () = signals.lost() => return Summarized::Lost,
-        () = signals.cancelled() => return Summarized::Failed { error: "stopped".into(), usage: estimate("") },
+        () = signals.cancelled() => return failed("stopped".into(), "", None),
         started = model.provider.stream(request.clone()) => started,
     };
     let mut events = match started {
         Ok(events) => events,
-        Err(error) => {
-            return Summarized::Failed {
-                error: error.to_string(),
-                usage: estimate(""),
-            };
-        }
+        Err(error) => return failed(error.to_string(), "", None),
     };
     let mut text = String::new();
     let mut usage = None;
-    let mut finished = false;
+    let mut finish = None;
     loop {
         let event = tokio::select! {
             biased;
             () = signals.lost() => return Summarized::Lost,
-            () = signals.cancelled() => return Summarized::Failed { error: "stopped".into(), usage: estimate(&text) },
+            () = signals.cancelled() => return failed("stopped".into(), &text, usage),
             event = events.next() => event,
         };
         match event {
             None => break,
-            Some(Err(error)) => {
-                return Summarized::Failed {
-                    error: error.to_string(),
-                    usage: estimate(&text),
-                };
-            }
+            Some(Err(error)) => return failed(error.to_string(), &text, usage),
             Some(Ok(ModelEvent::Text(piece))) => text.push_str(&piece),
             Some(Ok(ModelEvent::Usage(reported))) => usage = Some(reported),
-            Some(Ok(ModelEvent::Finish(_))) => finished = true,
+            Some(Ok(ModelEvent::Finish(reason))) => finish = Some(reason),
             Some(Ok(_)) => {}
         }
     }
-    if !finished {
-        return Summarized::Failed {
-            error: "the model's response ended before it finished".into(),
-            usage: estimate(&text),
-        };
+    match finish {
+        Some(FinishReason::Stop) => {}
+        Some(reason) => return failed(format!("the summary ended with {reason:?}"), &text, usage),
+        None => {
+            return failed(
+                "the model's response ended before it finished".into(),
+                &text,
+                usage,
+            );
+        }
     }
     if text.trim().is_empty() {
-        return Summarized::Failed {
-            error: "the summary is empty".into(),
-            usage: estimate(&text),
-        };
+        return failed("the summary is empty".into(), &text, usage);
     }
     match usage {
         Some(usage) => Summarized::Done {
@@ -334,7 +343,16 @@ async fn summarize(live: &Live, model: &ResolvedModel, request: ModelRequest) ->
     }
 }
 
-/// `Compaction::auto()` at `through` (brief 2.5).
+fn resolve_summary_model(live: &Live, name: Option<&str>) -> Option<ResolvedModel> {
+    match name {
+        Some(name) => live.parts.models.resolve(name)
+            .inspect_err(|error| tracing::warn!(%error, "the summary model cannot be resolved; no compaction"))
+            .ok(),
+        None => Some(live.model.clone()),
+    }
+}
+
+/// `Compaction::auto()` at `through`.
 async fn auto(
     live: &mut Live,
     window: &Window,
@@ -342,15 +360,8 @@ async fn auto(
     tokens_before: u64,
     summary_model: Option<&str>,
 ) -> Result<bool, Exit> {
-    let model = match summary_model {
-        Some(name) => match live.parts.models.resolve(name) {
-            Ok(model) => model,
-            Err(error) => {
-                tracing::warn!(%error, "the summary model cannot be resolved; no compaction");
-                return Ok(false);
-            }
-        },
-        None => live.model.clone(),
+    let Some(model) = resolve_summary_model(live, summary_model) else {
+        return Ok(false);
     };
     let messages = read_messages(live, window)
         .iter()
@@ -367,7 +378,11 @@ async fn auto(
         ],
     )
     .params(ModelParams::new().thinking(false));
-    // Before the compaction's model request (review L2, 7A.91).
+    // Leave the already admitted step available when the optional summary would exceed the budget.
+    if live.budget.admit(live.usage).is_err() {
+        return Ok(false);
+    }
+    // Before the compaction's model request.
     crate::run_loop::may_start(live)?;
     let port = live.owned.port.clone();
     port.emit(RunEvent::StepStarted {
@@ -383,12 +398,16 @@ async fn auto(
         .await?;
     let compacted = match summarize(live, &model, request).await {
         Summarized::Lost => return Err(Exit::Lost),
-        Summarized::Failed { error, usage } => {
+        Summarized::Failed {
+            error,
+            usage,
+            estimated,
+        } => {
             tracing::warn!(%error, "a compaction failed; the step goes on without it");
             port.finish_model_call(ModelCallFinish {
                 id,
                 usage,
-                usage_estimated: true,
+                usage_estimated: estimated,
                 detail: Some(json!({ "error": error })),
             })
             .await?;
@@ -404,7 +423,7 @@ async fn auto(
             if let Err(error) =
                 stonetread_core::limits::check_payload_text("a compaction summary", &summary)
             {
-                // Too large to store: a failed compaction (2.12, 7A.85).
+                // Too large to store: a failed compaction.
                 tracing::warn!(%error, "a compaction failed; the step goes on without it");
                 port.finish_model_call(ModelCallFinish {
                     id,
@@ -443,7 +462,7 @@ async fn auto(
     Ok(compacted)
 }
 
-/// The window's messages as the step's request reads them (review L10, 7A.96): what this agent
+/// The window's messages as the step's request reads them: what this agent
 /// reads, without another agent's calls, results or reasoning: its own answers and calls, the
 /// results of its own calls, and others' answers that say something.
 fn what_the_request_reads(live: &Live, window: &Window) -> Vec<StoredMessage> {
@@ -476,7 +495,7 @@ fn what_the_request_reads(live: &Live, window: &Window) -> Vec<StoredMessage> {
         .collect()
 }
 
-/// `Compaction::custom(..)` (brief 2.11.3).
+/// `Compaction::custom(..)`.
 async fn custom(
     live: &mut Live,
     window: &Window,
@@ -487,7 +506,7 @@ async fn custom(
     let tokens_before = tokens(request, live.last_input_tokens);
     let previous_through_seq = window.compaction.as_ref().map_or(0, |c| c.through_seq);
     let input = CompactionInput {
-        thread_id: live.owned.record.thread_id.clone(),
+        scope: live.owned.record.scope.clone(),
         run_id: live.owned.record.run_id.clone(),
         agent: live.key().clone(),
         messages: what_the_request_reads(live, window),
@@ -496,11 +515,11 @@ async fn custom(
         estimated_tokens: tokens_before,
         context_window: live.model.spec.context_window,
     };
-    // A custom compaction cannot hold a stop (review F2, 7A.115): cut, the step is not
+    // A custom compaction cannot hold a stop: cut, the step is not
     // compacted and the run goes on by what fired.
     let decided = crate::run_loop::hooked(
         &live.owned.signals,
-        AssertUnwindSafe(code.compact(&input)).catch_unwind(),
+        AssertUnwindSafe(async { code.compact(&input).await }).catch_unwind(),
     )
     .await?;
     let output = match decided {
@@ -526,6 +545,7 @@ async fn custom(
     let given = input.messages.iter().any(|stored| stored.seq == through);
     if !given
         || through <= previous_through_seq
+        || window.first_unread.is_some_and(|unread| through >= unread)
         || inside_block(live, window, through).is_some()
         || output.summary.trim().is_empty()
     {
@@ -540,7 +560,7 @@ async fn custom(
     if let Err(error) =
         stonetread_core::limits::check_payload_text("a compaction summary", &summary)
     {
-        // Too large to store: a failed compaction (2.12, 7A.85).
+        // Too large to store: a failed compaction.
         tracing::warn!(policy = name, %error, "a custom compaction failed; the step goes on without it");
         return Ok(false);
     }

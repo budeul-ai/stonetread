@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use stonetread_core::{ErrorCode, LeaseState, Release, RunRef, Store};
 use tokio::sync::mpsc;
 
@@ -26,6 +27,7 @@ pub(crate) struct Lease {
     /// This engine's `worker_name`, as `lease_owner` records it.
     owner: String,
     duration: Duration,
+    store_timeout: Duration,
     clock: LocalClock,
     health: Arc<Health>,
     freeze: Freeze,
@@ -53,6 +55,7 @@ impl Lease {
             store,
             owner: settings.worker_name.clone(),
             duration: settings.lease_duration,
+            store_timeout: settings.store_write_timeout,
             clock,
             health,
             freeze,
@@ -70,14 +73,17 @@ impl Lease {
 
     /// After `start_run` or `take_over`. During shutdown the run is told to release at once.
     pub(crate) fn hold(&self, run: RunRef, attempt: u32, signals: RunSignals) {
+        // Insert under the same lock as the shutdown broadcast. A concurrent release must
+        // either see this entry or already have set the flag when it is checked below.
+        let mut held = self.held();
         if self.releasing.load(Ordering::SeqCst) {
             signals.fire_release();
         }
-        self.held().insert(run, Held { attempt, signals });
+        held.insert(run, Held { attempt, signals });
     }
 
     /// After a finish, a loss or a release: the attempt is renewed no more. Acts only when the
-    /// held attempt is `attempt` (review E1).
+    /// held attempt is `attempt`.
     pub(crate) fn drop_run(&self, run: &RunRef, attempt: u32) {
         let mut held = self.held();
         if held.get(run).is_some_and(|entry| entry.attempt == attempt) {
@@ -130,9 +136,11 @@ impl Lease {
         self.freeze.pass().await;
         let started = self.clock.now();
         match self.health.record(
-            self.store
-                .renew_leases(&self.owner, &runs, self.duration)
-                .await,
+            within_store_deadline(
+                self.store_timeout,
+                self.store.renew_leases(&self.owner, &runs, self.duration),
+            )
+            .await,
         ) {
             Ok(states) => {
                 for ((run, attempt), state) in runs.iter().zip(states) {
@@ -174,7 +182,9 @@ impl Lease {
             return;
         }
         self.freeze.pass().await;
-        match self.health.record(self.store.cancel_requests(&runs).await) {
+        match self.health.record(
+            within_store_deadline(self.store_timeout, self.store.cancel_requests(&runs)).await,
+        ) {
             Ok(requested) => {
                 let held = self.held();
                 for run in requested {
@@ -209,20 +219,40 @@ impl Lease {
                 .map(|(run, held)| (run, held.attempt))
                 .collect()
         };
-        for (run, attempt) in runs {
-            self.release_attempt(&run, attempt, Release::HandOver).await;
-        }
+        // A slow connection releasing one lease must not prevent the others from being offered.
+        futures::stream::iter(runs)
+            .for_each_concurrent(crate::settings::WRITE_JOBS, |(run, attempt)| async move {
+                self.release_attempt(&run, attempt, Release::HandOver).await;
+            })
+            .await;
     }
 
     async fn release_attempt(&self, run: &RunRef, attempt: u32, how: Release) {
         self.freeze.pass().await;
-        if let Err(error) = self
-            .health
-            .record(self.store.release_run(run, &self.owner, attempt, how).await)
-        {
+        if let Err(error) = self.health.record(
+            within_store_deadline(
+                self.store_timeout,
+                self.store.release_run(run, &self.owner, attempt, how),
+            )
+            .await,
+        ) {
             tracing::warn!(%error, run = %run.run_id, "the run could not be released; its lease will lapse");
         }
     }
+}
+
+/// A control operation can also lose its reply. Callers reconcile a start/takeover against
+/// the durable owner and attempt; a failed renewal never extends the local view of the lease.
+pub(crate) async fn within_store_deadline<T>(
+    timeout: Duration,
+    call: impl Future<Output = stonetread_core::Result<T>>,
+) -> stonetread_core::Result<T> {
+    tokio::time::timeout(timeout, call)
+        .await
+        .map_err(|elapsed| {
+            stonetread_core::Error::store("a run ownership or recovery operation timed out")
+                .with_source(elapsed)
+        })?
 }
 
 /// Whether this process's store calls have been working (runtime.md "남의 run은 조심해서
@@ -266,7 +296,7 @@ impl Health {
     }
 
     /// Records what a store call came back with, and passes it on. Only `STORE_FAILED` is a
-    /// failed database call; a refusal is the database answering (review E6, E12).
+    /// failed database call; a refusal is the database answering.
     pub(crate) fn record<T>(
         &self,
         result: stonetread_core::Result<T>,

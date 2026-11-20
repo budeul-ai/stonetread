@@ -1,5 +1,4 @@
-//! The boundary between the run lifecycle and what a run does: [`RunBody`] and what it is
-//! handed. Phase 4's agent loop implements it; the lifecycle's tests give a scripted stand-in.
+//! `RunBody` defines how the lifecycle drives the agent loop. Tests can supply a scripted body.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,10 +7,10 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
-    AgentKey, CompactionRecord, Error, Grant, GrantLookup, JsonObject, MessageId, MessageQuery,
-    ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish, RunQuery, RunRecord, RunRef,
-    RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage, ThreadId, ThreadRecord,
-    ToolCallId, ToolCallQuery, ToolCallRecord,
+    AgentKey, CompactionRecord, Error, ExecutionScope, Grant, GrantLookup, JsonObject, MessageId,
+    MessageQuery, ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish, RunQuery, RunRecord,
+    RunRef, RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage, ToolCallId,
+    ToolCallQuery, ToolCallRecord,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -42,7 +41,7 @@ pub struct OwnedRun {
     pub settings: Arc<EngineSettings>,
     /// For reads (messages, tool calls, questions, the asking run's snapshot). Read methods
     /// only: a direct fenced write by a body would make the writer's next write
-    /// `AlreadyApplied` for a write it never made (review E15, 7A.76).
+    /// `AlreadyApplied` for a write it never made.
     pub store: StoreReads,
 }
 
@@ -76,9 +75,13 @@ impl StoreReads {
         &*self.store
     }
 
-    /// A thread's row.
-    pub fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>> {
-        self.store.thread(thread_id)
+    /// A named conversation's row for a custom test body.
+    #[cfg(feature = "testing")]
+    pub fn thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+    ) -> StoreFuture<'a, Option<stonetread_core::ThreadRecord>> {
+        self.store.thread(scope)
     }
 
     /// A run, or `None`.
@@ -115,10 +118,10 @@ impl StoreReads {
     /// The latest compaction summary of the agent in the thread.
     pub fn latest_compaction<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         agent: &'a AgentKey,
     ) -> StoreFuture<'a, Option<CompactionRecord>> {
-        self.store.latest_compaction(thread_id, agent)
+        self.store.latest_compaction(scope, agent)
     }
 
     /// Run summaries that match the query.
@@ -208,23 +211,23 @@ impl std::error::Error for RunLost {}
 /// What tells a body to stop, hand over or give up, and how much of its lease is left.
 /// Cheap to clone.
 ///
-/// Bound to one attempt (review E1): signals of an attempt this engine no longer holds stay as
+/// Bound to one attempt: signals of an attempt this engine no longer holds stay as
 /// they were, and nothing done for a later attempt fires them.
 #[derive(Clone)]
 pub struct RunSignals {
+    hook_timeout: Option<Duration>,
     cancel: CancellationToken,
     release: CancellationToken,
     lost: CancellationToken,
     /// What a tool's context carries: a stop, a loss here, the shutdown deadline (review C.3).
     tools: CancellationToken,
-    /// A stop hurries the run's text at once (the phase 3 brief's 2.5 rule 9).
+    /// A stop hurries the run's text at once.
     hurry: Option<(mpsc::UnboundedSender<Command>, Key)>,
     view: Arc<LeaseView>,
     /// A write the store refused with a code other than `STORE_FAILED`: the lifecycle ends the
     /// run as failed with `INTERNAL` once the body has stopped.
     refused: Arc<Mutex<Option<Error>>>,
-    /// Whether the loss of this attempt has been logged (once, by whoever sees it first;
-    /// dogfooding D4, 7A.100).
+    /// Whether the loss of this attempt has been logged (once, by whoever sees it first).
     lost_told: Arc<AtomicBool>,
     /// This process is deleting the run's thread: its loss is the delete's doing (D30).
     thread_deleted: Arc<AtomicBool>,
@@ -243,6 +246,7 @@ struct LeaseView {
 impl RunSignals {
     pub(crate) fn new(clock: LocalClock, settings: &EngineSettings, renewed_at: Instant) -> Self {
         Self {
+            hook_timeout: settings.hook_timeout,
             cancel: CancellationToken::new(),
             release: CancellationToken::new(),
             lost: CancellationToken::new(),
@@ -266,6 +270,10 @@ impl RunSignals {
         self
     }
 
+    pub(crate) fn hook_timeout(&self) -> Option<Duration> {
+        self.hook_timeout
+    }
+
     /// A stop was requested (runtime.md "중지").
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
@@ -279,7 +287,7 @@ impl RunSignals {
 
     /// The token a tool's context carries (`cx.cancelled()`). It fires on a stop, at once when
     /// the run is lost on this engine, and when the shutdown deadline passes; not at the release
-    /// signal itself, so tools get until the deadline (review C.3, 7A.77).
+    /// signal itself, so tools get until the deadline (review C.3).
     #[must_use]
     pub fn cancel_token(&self) -> CancellationToken {
         self.tools.clone()
@@ -317,7 +325,7 @@ impl RunSignals {
         !self.is_lost() && self.lease_left() >= self.view.margin
     }
 
-    /// What is left of the lease on this process's own reckoning (7A.59).
+    /// What is left of the lease on this process's own reckoning.
     #[must_use]
     pub fn lease_left(&self) -> Duration {
         let renewed_at = *self
@@ -353,7 +361,7 @@ impl RunSignals {
     }
 
     /// The attempt is not this process's any more: its body and tools are told, and one WARN line
-    /// says why (the phase 3 brief's 2.5 rule 5; dogfooding D4, 7A.100).
+    /// says why.
     pub(crate) fn fire_lost(&self, run: &RunRef, attempt: u32, why: &str) {
         self.tell_lost(run, attempt, why);
         self.lost.cancel();
@@ -374,14 +382,14 @@ impl RunSignals {
         }
         if self.thread_deleted.load(Ordering::SeqCst) {
             tracing::info!(
-                thread = %run.thread_id,
+                thread = %run.scope,
                 run = %run.run_id,
                 attempt,
                 "the run's thread was deleted; stopping its body"
             );
         } else {
             tracing::warn!(
-                thread = %run.thread_id,
+                thread = %run.scope,
                 run = %run.run_id,
                 attempt,
                 why,
@@ -445,7 +453,7 @@ mod tests {
         signals.renewed(clock.now());
         assert!(signals.may_start_work());
         let run = RunRef {
-            thread_id: "t".into(),
+            scope: "t".into(),
             run_id: "r".into(),
         };
         signals.fire_lost(&run, 1, "a test");

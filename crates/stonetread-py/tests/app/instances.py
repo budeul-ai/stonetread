@@ -1,10 +1,8 @@
-"""examples/memory.md lines 80-116, as written. Added: the import of the memory tools the block
-names (memory.md lines 167-188, `app.memory_tools`), and of the application's `Db`."""
+"""Resolve a project agent with instance instructions, tools, and permitted memory."""
 
-from app.db import Db  # added
-from app.memory_tools import memory_read, memory_write  # added
+from app.db import Db
+from app.memory_tools import memory_read, memory_write
 
-# ---- examples/memory.md block 1 (lines 76-112) ----
 from stonetread import Agent, AgentNotFoundError, Instruction, RecentRuns, RunStart
 
 
@@ -19,6 +17,8 @@ class Instances:
         inst = await self.db.active_instance(start.agent)
         if inst is None:
             raise AgentNotFoundError(start.agent)
+        if start.thread_id is None:
+            raise AgentNotFoundError("이 인스턴스는 프로젝트 대화에서 실행한다")
         base = await self.db.agent(inst.agent_id)            # 설치된 Agent의 기본값
         project = await self.db.project_of(start.thread_id)  # thread는 프로젝트 하나에 속한다
         workspace = await self.db.workspace(project.workspace_id)
@@ -42,4 +42,3 @@ class Instances:
             # 같은 프로젝트의 다른 thread에서 이 인스턴스가 끝낸 run들의 run 요약
             context_sources=[RecentRuns(threads=others, limit=20)],
         )
-# ---- end of examples/memory.md block 1 ----

@@ -12,10 +12,12 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use stonetread_core::{AllowedBy, Answer, Author, Outcome, QuestionKind, ThreadId, ToolCallStatus};
+use stonetread_core::{
+    AllowedBy, Answer, Author, ExecutionScope, Outcome, QuestionKind, ToolCallStatus,
+};
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::engine::{Pods, agent_with, interrupts, result_in};
-use support::{Era, server, toolset};
+use support::{server, toolset};
 
 fn jiyoung() -> Author {
     Author::user("jiyoung")
@@ -30,7 +32,7 @@ fn script() -> ScriptedProvider {
 
 #[tokio::test]
 async fn an_approved_call_runs_and_its_question_shows_the_account() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = script();
     let pods = Pods::start(1, &model, move || {
@@ -43,7 +45,7 @@ async fn an_approved_call_runs_and_its_question_shows_the_account() {
         )
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
 
     let asked = interrupts(&pods.run_to_end(&t, "minsu").await);
     assert_eq!(asked.len(), 1);
@@ -83,7 +85,7 @@ async fn an_approved_call_runs_and_its_question_shows_the_account() {
 
 #[tokio::test]
 async fn an_approved_call_is_not_sent_when_the_account_changed_before_it_ran() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let account = Arc::new(Mutex::new("jiyoung@example.com".to_owned()));
     let model = script();
@@ -95,7 +97,7 @@ async fn an_approved_call_is_not_sent_when_the_account_changed_before_it_ran() {
         }
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let asked = interrupts(&pods.run_to_end(&t, "minsu").await);
 
     // The application now builds the toolset on another account.
@@ -125,14 +127,14 @@ async fn an_approved_call_is_not_sent_when_the_account_changed_before_it_ran() {
 /// The server's list has `ttlMs: 0`, so the carrying run reads it again and sees the new schema.
 #[tokio::test]
 async fn an_approved_call_is_not_sent_when_the_tools_schema_changed_before_it_ran() {
-    let server = server(Era::Modern).await;
+    let server = server().await;
     let url = server.url.clone();
     let model = script();
     let pods = Pods::start(1, &model, move || {
         agent_with(toolset(&url).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let asked = interrupts(&pods.run_to_end(&t, "minsu").await);
 
     server.state.schemas.lock().unwrap().insert(

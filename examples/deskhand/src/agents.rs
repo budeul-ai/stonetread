@@ -86,7 +86,11 @@ impl Desk {
                 .await
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|t| t != start.thread_id().as_str())
+                .filter(|t| {
+                    start
+                        .conversation_id()
+                        .is_none_or(|thread| t != thread.as_str())
+                })
                 .map(ThreadId::from)
                 .collect(),
             None => Vec::new(),
@@ -177,8 +181,8 @@ impl Desk {
                 async move { Ok::<_, ToolError>(carrier_token(&account).map(str::to_owned)) }
             })
             .gate(move |tool, _cx| match tool.name() {
-                "track_parcel" => Gate::Open,
-                _ => Gate::approval(format!("Book a carrier pickup on account {label}?"))
+                "track_parcel" => GateDecision::Open,
+                _ => GateDecision::approval(format!("Book a carrier pickup on account {label}?"))
                     .remember("carrier.write"),
             })
             .idempotent(["track_parcel"])

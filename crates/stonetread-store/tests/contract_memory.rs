@@ -21,4 +21,4 @@ async fn harness() -> Option<Harness> {
     Some(Harness::new(Arc::new(store), clock, second))
 }
 
-contract_tests!(crate::harness);
+contract_tests!(crate::harness, any());

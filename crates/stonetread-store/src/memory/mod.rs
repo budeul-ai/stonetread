@@ -21,19 +21,19 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use stonetread_core::{
     AgentKey, Author, CancelOutcome, CancelTarget, ClockOffset, CompactionRecord, EventBatch,
-    EventDraft, EventPlan, EventRange, ExpiredQuestion, Fence, Fenced, Grant, GrantId, GrantLookup,
-    GrantQuery, InputOutcome, LeaseState, MessageQuery, ModelCallFinish, ModelCallRecord,
-    ModelCallStart, NewCompaction, NewGrant, NewRun, ObserverRow, PostQuestion, PostedQuestion,
-    Prepared, PruneOutcome, QuestionId, QuestionQuery, QuestionRecord, Release, RunFinish,
-    RunFinished, RunPreparation, RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite,
-    RunSummary, RunSummaryQuery, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store,
-    StoreFuture, StoredConversation, StoredEvent, StoredMessage, ThreadActivity, ThreadHead,
-    ThreadId, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart,
-    ToolCallStarted, ToolCallUpdate,
+    EventDraft, EventPlan, EventRange, ExecutionScope, ExpiredQuestion, Fence, Fenced, Grant,
+    GrantId, GrantLookup, GrantQuery, InputOutcome, LeaseState, MessageQuery, ModelCallFinish,
+    ModelCallRecord, ModelCallStart, NewCompaction, NewGrant, NewRun, ObserverRow, PostQuestion,
+    PostedQuestion, Prepared, PruneOutcome, QuestionId, QuestionQuery, QuestionRecord, Release,
+    ResponseRecorded, RunFinish, RunFinished, RunId, RunPreparation, RunQuery, RunRecord, RunRef,
+    RunRequested, RunStartWrite, RunSummary, RunSummaryQuery, StartOutcome, StepInput, StepStart,
+    StepWrite, StepWritten, Store, StoreFuture, StoredConversation, StoredEvent, StoredMessage,
+    ThreadActivity, ThreadHead, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord,
+    ToolCallStart, ToolCallStarted, ToolCallUpdate,
 };
+use time::{Duration as TimeDelta, UtcDateTime};
 
 use self::state::World;
 
@@ -71,16 +71,15 @@ impl MemoryStore {
     }
 
     /// The store's clock, to the microsecond as the schema keeps time (T1, T2).
-    fn clock_now(&self) -> DateTime<Utc> {
-        Utc::now()
-            .checked_add_signed(TimeDelta::microseconds(self.clock.micros()))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
-            .trunc_subsecs(6)
+    fn clock_now(&self) -> UtcDateTime {
+        let now = UtcDateTime::now().saturating_add(TimeDelta::microseconds(self.clock.micros()));
+        now.replace_microsecond(now.microsecond())
+            .expect("microsecond precision")
     }
 
     /// Runs `f` under the lock, at the store's time read under it, so times follow the order
     /// in which methods take effect.
-    fn with<T>(&self, f: impl FnOnce(&mut World, DateTime<Utc>) -> T) -> T {
+    fn with<T>(&self, f: impl FnOnce(&mut World, UtcDateTime) -> T) -> T {
         let mut world = self.world();
         let now = self.clock_now();
         f(&mut world, now)
@@ -95,7 +94,7 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
-    fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
+    fn now(&self) -> StoreFuture<'_, UtcDateTime> {
         Box::pin(async move { Ok(self.clock_now()) })
     }
 
@@ -121,6 +120,110 @@ impl Store for MemoryStore {
         })
     }
 
+    fn record_response<'a>(
+        &'a self,
+        input: ThreadInput,
+        agent: AgentKey,
+        candidate_run_id: RunId,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, ResponseRecorded> {
+        Box::pin(async move {
+            crate::checks::input(&input)?;
+            let request = crate::rules::response_candidate(&input, agent, candidate_run_id)?;
+            let mut input = input;
+            let offered = input
+                .submission
+                .take()
+                .map(|s| crate::receipt::Offered::new(s, &input.tool_results))
+                .transpose()?;
+            self.with(|world, now| {
+                request::refuse_closed(world, &input.scope)?;
+                let thread = input.scope.clone();
+                world.transact(&thread, now, |tx| {
+                    let key = crate::receipt::request_key(&request.run_id);
+                    let existing = if offered.is_some() {
+                        crate::receipt::lookup(&tx.rows.receipts, &key)?
+                    } else {
+                        None
+                    };
+                    let input = input::record_in(tx, input, plan)?;
+                    let response_run = if input.messages.is_empty() || existing.is_some() {
+                        None
+                    } else {
+                        crate::checks::new_run(&request)?;
+                        Some(crate::rules::reserved(
+                            request::request_in(tx, request.clone(), plan)?,
+                            offered.is_some(),
+                        )?)
+                    };
+                    let mut receipt = crate::receipt::Receipt::new(
+                        &request,
+                        &input,
+                        response_run.as_ref(),
+                        offered.as_ref(),
+                    );
+                    if let Some(offered) = &offered {
+                        let effects = offered.effects(&input);
+                        if let Some(tool) = offered.settled_tool(&input) {
+                            if let Some(prior) =
+                                crate::receipt::lookup(&tx.rows.receipts, &format!("t:{tool}"))?
+                            {
+                                receipt.confirm_tool(&prior, offered, tool)?;
+                            } else if let Some(old) =
+                                crate::receipt::lookup(&tx.rows.receipts, &format!("q:{tool}"))?
+                                && !old.has_proof()
+                            {
+                                return Err(stonetread_core::Error::invalid_argument(
+                                    "client tool receipt predates verification",
+                                ));
+                            }
+                        }
+
+                        if let Some(stored) = existing {
+                            receipt = stored.replay(&receipt, offered, &effects)?;
+                        } else {
+                            for question in offered.closed_answers(&input) {
+                                let prior = crate::receipt::lookup(
+                                    &tx.rows.receipts,
+                                    &format!("q:{question}"),
+                                )?
+                                .ok_or_else(|| {
+                                    stonetread_core::Error::question_not_pending(
+                                        &question.as_str().into(),
+                                    )
+                                })?;
+                                prior.check_answer(&receipt, offered, &question)?;
+                            }
+                            if effects.is_empty()
+                                && let Some(retry) = offered.retry_key()
+                                && let Some(prior) =
+                                    crate::receipt::lookup(&tx.rows.receipts, retry)?
+                                && (prior.same_owner(&receipt) || !retry.starts_with("m:"))
+                            {
+                                receipt = prior.follow(&receipt, offered, retry)?;
+                            }
+                            let receipts = Arc::make_mut(&mut tx.rows.receipts);
+                            for effect in effects {
+                                receipts.insert(
+                                    effect,
+                                    crate::receipt::Entry::Effect {
+                                        request: key.clone(),
+                                    },
+                                );
+                            }
+                            receipts.insert(key, crate::receipt::Entry::Request(receipt.clone()));
+                        }
+                    }
+                    Ok(ResponseRecorded {
+                        request_runs: receipt.runs,
+                        input,
+                        response_run,
+                    })
+                })
+            })
+        })
+    }
+
     fn cancel<'a>(
         &'a self,
         target: CancelTarget,
@@ -142,24 +245,17 @@ impl Store for MemoryStore {
 
     fn expire_question<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         question_id: &'a QuestionId,
         client_tool_timeout: Duration,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, Option<ExpiredQuestion>> {
         Box::pin(async move {
-            thread_id.validate()?;
+            scope.validate()?;
             question_id.validate()?;
             crate::checks::duration("the client tool timeout", client_tool_timeout)?;
             self.with(|world, now| {
-                stop::expire_question(
-                    world,
-                    now,
-                    thread_id,
-                    question_id,
-                    client_tool_timeout,
-                    plan,
-                )
+                stop::expire_question(world, now, scope, question_id, client_tool_timeout, plan)
             })
         })
     }
@@ -371,13 +467,17 @@ impl Store for MemoryStore {
         })
     }
 
-    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ThreadId, QuestionId)>> {
+    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ExecutionScope, QuestionId)>> {
         Box::pin(
             async move { Ok(self.with(|world, now| sweeps::expired_questions(world, now, limit))) },
         )
     }
 
-    fn threads_to_prune(&self, older_than: Duration, limit: u32) -> StoreFuture<'_, Vec<ThreadId>> {
+    fn threads_to_prune(
+        &self,
+        older_than: Duration,
+        limit: u32,
+    ) -> StoreFuture<'_, Vec<ExecutionScope>> {
         Box::pin(async move {
             crate::checks::duration("the age of an event to prune", older_than)?;
             Ok(self.with(|world, now| sweeps::threads_to_prune(world, now, older_than, limit)))
@@ -386,23 +486,38 @@ impl Store for MemoryStore {
 
     fn prune_events<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         older_than: Duration,
         max_rows: u32,
     ) -> StoreFuture<'a, PruneOutcome> {
         Box::pin(async move {
-            thread_id.validate()?;
+            scope.validate()?;
             crate::checks::duration("the age of an event to prune", older_than)?;
-            Ok(self.with(|world, now| {
-                sweeps::prune_events(world, now, thread_id, older_than, max_rows)
-            }))
+            Ok(self
+                .with(|world, now| sweeps::prune_events(world, now, scope, older_than, max_rows)))
         })
     }
 
     fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
-        Box::pin(
-            async move { Ok(self.with(|world, now| sweeps::due_observers(world, now, limit))) },
-        )
+        Box::pin(async move {
+            Ok(self.with(|world, now| sweeps::due_observers(world, now, None, limit)))
+        })
+    }
+
+    fn due_observers_for<'a>(
+        &'a self,
+        names: &'a [String],
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<ObserverRow>> {
+        Box::pin(async move {
+            for name in names {
+                crate::checks::observer(name)?;
+            }
+            if names.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            Ok(self.with(|world, now| sweeps::due_observers(world, now, Some(names), limit)))
+        })
     }
 
     fn claim_observer<'a>(
@@ -457,7 +572,10 @@ impl Store for MemoryStore {
     }
 
     fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
-        Box::pin(async move { Ok(self.with(|world, _| grants::grants(world, query))) })
+        Box::pin(async move {
+            query.validate()?;
+            Ok(self.with(|world, _| grants::grants(world, query)))
+        })
     }
 
     fn put_grant(&self, grant: NewGrant) -> StoreFuture<'_, Grant> {
@@ -471,56 +589,126 @@ impl Store for MemoryStore {
         })
     }
 
-    fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>> {
+    fn thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, Option<ThreadRecord>> {
         Box::pin(async move {
-            thread_id.validate()?;
-            Ok(self.with(|world, _| reads::thread(world, thread_id)))
+            scope.validate()?;
+            Ok(self.with(|world, _| reads::thread(world, scope)))
         })
     }
 
-    fn conversation<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, StoredConversation> {
+    fn scope_state<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+    ) -> StoreFuture<'a, Option<serde_json::Value>> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.with(|world, _| reads::conversation(world, thread_id))
+            scope.validate()?;
+            Ok(self.with(|world, _| {
+                world
+                    .scopes
+                    .get(scope)
+                    .and_then(|scope| scope.rows.state.clone())
+            }))
         })
     }
 
-    fn thread_heads<'a>(&'a self, thread_ids: &'a [ThreadId]) -> StoreFuture<'a, Vec<ThreadHead>> {
+    fn conversation<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+    ) -> StoreFuture<'a, StoredConversation> {
+        Box::pin(async move {
+            scope.validate()?;
+            self.with(|world, _| reads::conversation(world, scope))
+        })
+    }
+
+    fn thread_heads<'a>(
+        &'a self,
+        thread_ids: &'a [ExecutionScope],
+    ) -> StoreFuture<'a, Vec<ThreadHead>> {
         Box::pin(async move {
             crate::checks::threads(thread_ids)?;
             Ok(self.with(|world, _| reads::thread_heads(world, thread_ids)))
         })
     }
 
-    fn thread_activity<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ThreadActivity> {
+    fn thread_activity<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ThreadActivity> {
         Box::pin(async move {
-            thread_id.validate()?;
-            Ok(self.with(|world, _| sweeps::thread_activity(world, thread_id)))
+            scope.validate()?;
+            Ok(self.with(|world, _| sweeps::thread_activity(world, scope)))
         })
     }
 
-    fn archive_thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ()> {
+    fn archive_thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.with(|world, now| stop::archive_thread(world, now, thread_id))
+            scope.validate()?;
+            self.with(|world, now| stop::archive_thread(world, now, scope))
         })
     }
 
     fn delete_thread<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.with(|world, now| stop::delete_thread(world, now, thread_id, plan))
+            scope.validate()?;
+            self.with(|world, now| stop::delete_thread(world, now, scope, plan))
         })
     }
 
-    fn purge_thread<'a>(&'a self, thread_id: &'a ThreadId, max_rows: u32) -> StoreFuture<'a, bool> {
+    fn prune_history(
+        &self,
+        inactive_grants_before: Option<time::UtcDateTime>,
+        completed_model_calls_before: Option<time::UtcDateTime>,
+        max_rows: u32,
+    ) -> StoreFuture<'_, u32> {
         Box::pin(async move {
-            thread_id.validate()?;
-            self.with(|world, _| stop::purge_thread(world, thread_id, max_rows))
+            if max_rows == 0 {
+                return Err(stonetread_core::Error::invalid_argument(
+                    "history cleanup batch size must be positive",
+                ));
+            }
+            Ok(self.with(|world, now| {
+                stop::prune_history(
+                    world,
+                    now,
+                    inactive_grants_before,
+                    completed_model_calls_before,
+                    max_rows,
+                )
+            }))
+        })
+    }
+
+    fn purge_standalone<'a>(
+        &'a self,
+        root: &'a RunId,
+        finished_before: UtcDateTime,
+        max_rows: u32,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            root.validate()?;
+            if max_rows == 0 {
+                return Err(stonetread_core::Error::invalid_argument(
+                    "standalone purge batch size must be positive",
+                ));
+            }
+            Ok(
+                self.with(|world, _| {
+                    stop::purge_standalone(world, root, finished_before, max_rows)
+                }),
+            )
+        })
+    }
+
+    fn purge_thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        max_rows: u32,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            scope.validate()?;
+            self.with(|world, _| stop::purge_thread(world, scope, max_rows))
         })
     }
 
@@ -533,14 +721,20 @@ impl Store for MemoryStore {
 
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
         Box::pin(async move {
-            query.thread_id.validate()?;
+            query.scope.validate()?;
+            if let Some(id) = &query.agent {
+                id.validate()?;
+            }
             Ok(self.with(|world, _| reads::runs(world, query)))
         })
     }
 
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
         Box::pin(async move {
-            query.thread_id.validate()?;
+            query.scope.validate()?;
+            if let Some(id) = &query.run {
+                id.validate()?;
+            }
             Ok(self.with(|world, _| reads::messages(world, query)))
         })
     }
@@ -561,13 +755,13 @@ impl Store for MemoryStore {
 
     fn latest_compaction<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         agent: &'a AgentKey,
     ) -> StoreFuture<'a, Option<CompactionRecord>> {
         Box::pin(async move {
-            thread_id.validate()?;
+            scope.validate()?;
             agent.validate()?;
-            Ok(self.with(|world, _| reads::latest_compaction(world, thread_id, agent)))
+            Ok(self.with(|world, _| reads::latest_compaction(world, scope, agent)))
         })
     }
 
@@ -580,24 +774,36 @@ impl Store for MemoryStore {
 
     fn events<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         after_seq: u64,
         through_seq: Option<u64>,
         limit: u32,
     ) -> StoreFuture<'a, Vec<StoredEvent>> {
         Box::pin(async move {
-            thread_id.validate()?;
-            Ok(
-                self.with(|world, _| {
-                    reads::events(world, thread_id, after_seq, through_seq, limit)
-                }),
-            )
+            scope.validate()?;
+            Ok(self.with(|world, _| reads::events(world, scope, after_seq, through_seq, limit)))
+        })
+    }
+
+    fn event_page<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        after_seq: u64,
+        through_seq: Option<u64>,
+        limit: u32,
+        byte_limit: usize,
+    ) -> StoreFuture<'a, Vec<StoredEvent>> {
+        Box::pin(async move {
+            scope.validate()?;
+            Ok(self.with(|world, _| {
+                reads::event_page(world, scope, after_seq, through_seq, limit, byte_limit)
+            }))
         })
     }
 
     fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>> {
         Box::pin(async move {
-            crate::checks::summaries(query)?;
+            query.validate()?;
             Ok(self.with(|world, _| reads::run_summaries(world, query)))
         })
     }

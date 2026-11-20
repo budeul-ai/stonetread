@@ -1,4 +1,4 @@
-//! The agent loop's parts for the harness (phase 4 brief 4.1): a shared `ScriptedProvider`,
+//! The agent loop's parts for the harness: a shared `ScriptedProvider`,
 //! fixed agents, a resolver, the application's gate, and the engine's defaults.
 
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use stonetread_core::{
-    Agent, AgentBuilder, AgentResolver, AppGateFn, ContextPolicy, DataMap, Gate, GateError,
+    Agent, AgentBuilder, AgentResolver, AppGateFn, ContextPolicy, DataMap, GateDecision, GateError,
     ModelProvider, OutputSpeed, ResolveError, RunStart, ToolCall, ToolContext,
 };
 use stonetread_engine::EngineBuilder;
@@ -60,7 +60,7 @@ impl Parts {
 
     pub fn gate(
         mut self,
-        gate: impl Fn(ToolCall, ToolContext) -> Result<Gate, GateError> + Send + Sync + 'static,
+        gate: impl Fn(ToolCall, ToolContext) -> Result<GateDecision, GateError> + Send + Sync + 'static,
     ) -> Self {
         let gate = Arc::new(gate);
         let app: Arc<AppGateFn> = Arc::new(move |call, cx| {
@@ -131,7 +131,7 @@ pub fn agent(key: &str) -> AgentBuilder {
     Agent::builder(key).model("scripted")
 }
 
-/// An agent with a script of its own, `scripted:{key}` (7A.67).
+/// An agent with a script of its own, `scripted:{key}`.
 pub fn agent_own(key: &str) -> AgentBuilder {
     Agent::builder(key).model(format!("scripted:{key}"))
 }

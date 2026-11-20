@@ -1,4 +1,4 @@
-"""`stonetread.testing` (brief 3.12): the twins of the facade's `testing_helpers.rs`, and the
+"""`stonetread.testing`: the twins of the facade's `testing_helpers.rs`, and the
 scripted model's per-model scripts."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from stonetread import (
     Answer,
     AnswerNotAllowedError,
     FinishedRun,
-    Gate,
+    GateDecision,
     MemoryStore,
     Message,
     Runtime,
@@ -53,7 +53,7 @@ async def ask(rt: Runtime) -> Any:
 
 @pytest.mark.asyncio
 async def test_scripted_toolset_lists_its_tools_and_records_calls() -> None:
-    toolset = notion(gate=lambda tool, ctx: Gate.open())
+    toolset = notion(gate=lambda tool, ctx: GateDecision.open())
     model = ScriptedProvider([Call("notion__create_page", {"title": "회의록"}), Text("만들었습니다")])
     async with runtime(model, toolset) as rt:
         result = await ask(rt)
@@ -96,9 +96,9 @@ async def test_scripted_toolset_owner_alone_may_approve() -> None:
 async def test_scripted_toolset_gate_reads_the_tool() -> None:
     seen: list[ToolsetTool] = []
 
-    def gate(tool: ToolsetTool, ctx: ToolContext) -> Gate:
+    def gate(tool: ToolsetTool, ctx: ToolContext) -> GateDecision:
         seen.append(tool)
-        return Gate.deny(f"{tool.name}은 막았다")
+        return GateDecision.deny(f"{tool.name}은 막았다")
 
     toolset = notion(gate=gate, idempotent=["create_page"])
     model = ScriptedProvider([Call("notion__create_page", {}), Text("못 만들었습니다")])

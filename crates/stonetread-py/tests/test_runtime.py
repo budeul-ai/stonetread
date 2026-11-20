@@ -1,4 +1,4 @@
-"""The twins of the facade's `runtime.rs` (brief 5.4)."""
+"""The twins of the facade's `runtime.rs`."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from stonetread import (
     Answer,
     AnswerNotAllowedError,
     ClientToolResult,
-    Gate,
+    GateDecision,
     InvalidArgumentError,
     InvalidIdError,
     MemoryStore,
@@ -92,7 +92,10 @@ async def test_receive_reads_the_request_and_hands_it_to_the_engine() -> None:
         assert result.text == "보냈고 화요일로 했습니다"
         # Both calls carried on: the approved one ran, the client's result reached the model.
         told = [m.text for m in model.requests[1].messages if m.role == "tool"]
-        assert told == ['{"approved":true,"result":"sent"}', "화요일"]
+        assert told == ["sent", "화요일"]
+        stored = await rt.stored_messages("t-1")
+        sent = next(m for m in stored if m.role == "tool" and m.content == "sent")
+        assert sent.allowed_by == "approval" and sent.approved_by == "user:1"
     assert model.remaining == 0
     assert model.overdrawn == 0
 
@@ -144,7 +147,7 @@ async def test_stored_messages_include_hidden_ones() -> None:
 @pytest.mark.asyncio
 async def test_watch_yields_each_thread_that_moved() -> None:
     async with make(ScriptedProvider()) as rt:
-        watch = rt.watch(["t-a", "t-b", "t-a"])
+        watch = await rt.watch(["t-a", "t-b", "t-a"]).open()
         updates: asyncio.Queue[ThreadUpdated] = asyncio.Queue()
 
         async def follow() -> None:
@@ -152,7 +155,6 @@ async def test_watch_yields_each_thread_that_moved() -> None:
                 await updates.put(update)
 
         follower = asyncio.create_task(follow())
-        await asyncio.sleep(0.05)  # the watch is opened by its first read
         await rt.append("t-a", [Message.user("가", author="user:1")])
         update = await asyncio.wait_for(updates.get(), 5)
         assert (update.thread_id, update.last_event_seq) == ("t-a", await rt.last_event_seq("t-a"))
@@ -200,7 +202,7 @@ async def test_grant_and_revoke_grant_round_trip() -> None:
         await rt.revoke_grant(grant.id, by="user:1")  # a revoked one is fine
 
 
-# ---- Python only: the lifecycle (brief 2.10) ----
+# ---- Python only: the lifecycle ----
 
 
 @pytest.mark.asyncio
@@ -429,8 +431,8 @@ async def test_a_tool_emits_progress_the_subscribers_see() -> None:
 
 @pytest.mark.asyncio
 async def test_a_gate_input_is_read_by_the_tool_as_ctx_input() -> None:
-    def ask_env(args: dict[str, Any], ctx: ToolContext) -> Gate:
-        return Gate.input("어디에 배포할까요?", {"type": "object", "properties": {"env": {"type": "string"}}})
+    def ask_env(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+        return GateDecision.input("어디에 배포할까요?", {"type": "object", "properties": {"env": {"type": "string"}}})
 
     seen: list[Any] = []
 
@@ -574,14 +576,16 @@ async def test_a_handle_made_on_another_runtime_waits_to_the_result() -> None:
     model_a, model_b = ScriptedProvider([Call("held", {}), Text("A가 끝냈다")]), ScriptedProvider()
     a = Runtime(store=store, model_providers=[model_a], agents=[Agent("assistant", model="scripted", tools=[held_tool(hold)])], flush_interval=0.001)
     b = Runtime(store=store, model_providers=[model_b], agents=[Agent("assistant", model="scripted")], flush_interval=0.001)
-    async with a, b:
+    async with a:
         run = await a.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])
         await hold.entered()
-        on_b = await b.run_handle("t-1", run.run_id)
-        assert on_b.status == "running"
-        assert on_b.run_ref == run.run_ref
-        hold.release()
-        assert (await asyncio.wait_for(on_b.wait(), 5)).text == "A가 끝냈다"
+        # B reads A's running run; only start B once A has claimed it.
+        async with b:
+            on_b = await b.run_handle("t-1", run.run_id)
+            assert on_b.status == "running"
+            assert on_b.run_ref == run.run_ref
+            hold.release()
+            assert (await asyncio.wait_for(on_b.wait(), 5)).text == "A가 끝냈다"
     model_a.assert_done()
     model_b.assert_done()
 

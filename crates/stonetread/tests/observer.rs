@@ -1,5 +1,5 @@
 //! `RunObserver`: it gets the Runtime, its errors are tried again, and a row an earlier process
-//! left is delivered once the Runtime exists (phase 7 brief 2.4, 3.5).
+//! left is delivered once the Runtime exists.
 //!
 //! Lint allowances for the tests: `clippy::unwrap_used`, `clippy::assert_is_empty` (the pages
 //! write `assert!(x.is_empty())`, and so do these tests).
@@ -30,11 +30,14 @@ impl RunObserver for Chain {
         run: &'a FinishedRun,
     ) -> BoxFuture<'a, Result<(), ObserverError>> {
         Box::pin(async move {
+            let Some(thread) = run.scope.conversation_id() else {
+                return Ok(());
+            };
             if run.agent != "first" {
                 return Ok(());
             }
             let handle = runtime
-                .run(RunRequest::new(&run.thread_id, "second").requested_by("user:1"))
+                .run(RunRequest::new(thread, "second").requested_by("user:1"))
                 .await
                 .map_err(ObserverError::from)?;
             *self.started.lock().unwrap() = Some(handle);
@@ -152,8 +155,11 @@ impl RunObserver for Reader {
         run: &'a FinishedRun,
     ) -> BoxFuture<'a, Result<(), ObserverError>> {
         Box::pin(async move {
+            let Some(thread) = run.scope.conversation_id() else {
+                return Ok(());
+            };
             let snapshot = runtime
-                .snapshot(&run.thread_id)
+                .snapshot(thread)
                 .await
                 .map_err(ObserverError::from)?;
             self.read.lock().unwrap().push(snapshot.messages.len());
@@ -229,7 +235,8 @@ impl RunObserver for Count {
 }
 
 #[tokio::test]
-async fn an_observer_that_answers_at_once_returns_a_ready_future() -> stonetread::Result<()> {
+async fn a_ready_observer_is_delivered_once_and_stays_delivered_after_shutdown()
+-> stonetread::Result<()> {
     let provider = ScriptedProvider::new().then_text("끝");
     let count = Count::default();
     let runtime = builder(&MemoryStore::new(), &provider)
@@ -239,7 +246,7 @@ async fn an_observer_that_answers_at_once_returns_a_ready_future() -> stonetread
         .await?;
     runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("해 줘").author("user:1")),
         )
         .await?
@@ -248,6 +255,11 @@ async fn an_observer_that_answers_at_once_returns_a_ready_future() -> stonetread
     within("the observers", observers_delivered(&runtime)).await?;
     assert_eq!(count.0.load(Ordering::SeqCst), 1);
     runtime.shutdown().await;
+    within(
+        "the observers after shutdown",
+        observers_delivered(&runtime),
+    )
+    .await?;
     provider.assert_done();
     Ok(())
 }
@@ -265,7 +277,7 @@ impl RunObserver for FeedDown {
     }
 }
 
-/// Review F5: with a failing observer, `observers_delivered` fails at once, naming it.
+/// With a failing observer, `observers_delivered` fails at once, naming it.
 #[tokio::test]
 async fn observers_delivered_fails_naming_an_observer_that_failed() -> stonetread::Result<()> {
     let provider = ScriptedProvider::new().then_text("끝");
@@ -276,7 +288,7 @@ async fn observers_delivered_fails_naming_an_observer_that_failed() -> stonetrea
         .await?;
     runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("해 줘").author("user:1")),
         )
         .await?
@@ -298,7 +310,9 @@ async fn observers_delivered_fails_naming_an_observer_that_failed() -> stonetrea
 }
 
 /// Panics in its delivery.
-struct Panics;
+struct Panics {
+    before_return: bool,
+}
 
 impl RunObserver for Panics {
     fn run_finished<'a>(
@@ -306,21 +320,29 @@ impl RunObserver for Panics {
         _runtime: &'a Runtime,
         _run: &'a FinishedRun,
     ) -> BoxFuture<'a, Result<(), ObserverError>> {
+        assert!(!self.before_return, "the feed's bug");
         Box::pin(async { panic!("the feed's bug") })
     }
 }
 
 #[tokio::test]
 async fn observers_delivered_names_an_observer_that_panicked() -> stonetread::Result<()> {
+    for before_return in [false, true] {
+        check_observer_panic(before_return).await?;
+    }
+    Ok(())
+}
+
+async fn check_observer_panic(before_return: bool) -> stonetread::Result<()> {
     let provider = ScriptedProvider::new().then_text("끝");
     let runtime = builder(&MemoryStore::new(), &provider)
         .agent(scripted_agent("assistant", vec![]))
-        .observer("feed", Panics)
+        .observer("feed", Panics { before_return })
         .build()
         .await?;
     runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("해 줘").author("user:1")),
         )
         .await?
@@ -355,9 +377,9 @@ impl RunObserver for Stuck {
     }
 }
 
-/// Review F5 (the lead's ruling on brief 2.8): after `shutdown()` nothing is delivered here any
+/// After `shutdown()` nothing is delivered here any
 /// more, so `observers_delivered` returns at once: `SHUT_DOWN` with a row left for another
-/// process (and `Ok(())` when none is left, as in `observers_delivered_after_shutdown_with_nothing_left_is_ok`).
+/// process.
 #[tokio::test]
 async fn observers_delivered_returns_at_once_after_shutdown() -> stonetread::Result<()> {
     let provider = ScriptedProvider::new().then_text("끝");
@@ -370,7 +392,7 @@ async fn observers_delivered_returns_at_once_after_shutdown() -> stonetread::Res
         .await?;
     runtime
         .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
+            RunRequest::new(ThreadId::generate(), "assistant")
                 .message(Message::user("해 줘").author("user:1")),
         )
         .await?
@@ -387,29 +409,6 @@ async fn observers_delivered_returns_at_once_after_shutdown() -> stonetread::Res
         "this runtime has been shut down with 1 observer deliveries left; another process, or \
          this one after a restart, delivers them"
     );
-    provider.assert_done();
-    Ok(())
-}
-
-#[tokio::test]
-async fn observers_delivered_after_shutdown_with_nothing_left_is_ok() -> stonetread::Result<()> {
-    let provider = ScriptedProvider::new().then_text("끝");
-    let runtime = builder(&MemoryStore::new(), &provider)
-        .agent(scripted_agent("assistant", vec![]))
-        .observer("count", Count::default())
-        .build()
-        .await?;
-    runtime
-        .run(
-            RunRequest::new(&ThreadId::generate(), "assistant")
-                .message(Message::user("해 줘").author("user:1")),
-        )
-        .await?
-        .wait()
-        .await?;
-    observers_delivered(&runtime).await?;
-    runtime.shutdown().await;
-    within("observers_delivered", observers_delivered(&runtime)).await?;
     provider.assert_done();
     Ok(())
 }

@@ -1,24 +1,27 @@
-//! `TestStore`: a `Store` that forwards to another, records every call (the brief's
-//! `RecordingStore`) and can be told to fail or hold the next call of a method (its
-//! `FaultyStore`). One per engine, so a fault hits one process only.
+//! `TestStore` forwards to an underlying store and records every call. It can fail or hold
+//! the next call to a method. Each engine has its own instance, so faults stay local.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use stonetread_core::*;
+use time::UtcDateTime;
 
 use super::hold::Hold;
 
 /// What to do to a call.
 #[derive(Clone)]
 pub enum Fault {
+    /// Simulate an unexpected failure in a store adapter.
+    Panic,
     /// Fail before the call reaches the store.
     Before,
     /// Make the call, then report `STORE_FAILED` (a lost reply).
     AfterCommit,
+    /// Hold the response after the underlying store committed.
+    HoldReply(Hold),
     /// Hold the call until the hold is released, then make it.
     Hold(Hold),
     /// Hold the call until released, make it, then report `STORE_FAILED` (a lost reply).
@@ -231,6 +234,7 @@ impl TestStore {
             }
         }
         let result = match fault {
+            Some(Fault::Panic) => panic!("test store stopped during {method}"),
             Some(Fault::Before) => Err(Error::store(format!("{method}: failed before the store"))),
             Some(Fault::Refuse(code)) => {
                 Err(Error::new(code, format!("{method}: refused by the test")))
@@ -238,6 +242,11 @@ impl TestStore {
             Some(Fault::AfterCommit) => future
                 .await
                 .and_then(|_| Err(Error::store(format!("{method}: the reply was lost")))),
+            Some(Fault::HoldReply(hold)) => {
+                let reply = future.await;
+                hold.wait().await;
+                reply
+            }
             Some(Fault::Hold(hold)) => {
                 hold.wait().await;
                 future.await
@@ -286,7 +295,7 @@ fn fenced(run: &RunRef, fence: Fence) -> Vec<(RunRef, Option<Fence>)> {
 }
 
 impl Store for TestStore {
-    fn now(&self) -> StoreFuture<'_, DateTime<Utc>> {
+    fn now(&self) -> StoreFuture<'_, UtcDateTime> {
         Box::pin(self.call("now", vec![], vec![], 0, self.inner.now()))
     }
     fn request_run<'a>(
@@ -323,6 +332,24 @@ impl Store for TestStore {
             outcome
         })
     }
+    fn record_response<'a>(
+        &'a self,
+        input: ThreadInput,
+        agent: AgentKey,
+        candidate_run_id: RunId,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, ResponseRecorded> {
+        Box::pin(
+            self.call(
+                "record_response",
+                vec![],
+                vec![],
+                0,
+                self.inner
+                    .record_response(input, agent, candidate_run_id, plan),
+            ),
+        )
+    }
     fn cancel<'a>(
         &'a self,
         target: CancelTarget,
@@ -348,7 +375,7 @@ impl Store for TestStore {
     }
     fn expire_question<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         question_id: &'a QuestionId,
         timeout: Duration,
         plan: EventPlan<'a>,
@@ -360,7 +387,7 @@ impl Store for TestStore {
                 vec![],
                 0,
                 self.inner
-                    .expire_question(thread_id, question_id, timeout, plan),
+                    .expire_question(scope, question_id, timeout, plan),
             ),
         )
     }
@@ -610,7 +637,7 @@ impl Store for TestStore {
             self.inner.expired_leases(grace, limit),
         ))
     }
-    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ThreadId, QuestionId)>> {
+    fn expired_questions(&self, limit: u32) -> StoreFuture<'_, Vec<(ExecutionScope, QuestionId)>> {
         Box::pin(self.call(
             "expired_questions",
             vec![],
@@ -619,7 +646,11 @@ impl Store for TestStore {
             self.inner.expired_questions(limit),
         ))
     }
-    fn threads_to_prune(&self, older_than: Duration, limit: u32) -> StoreFuture<'_, Vec<ThreadId>> {
+    fn threads_to_prune(
+        &self,
+        older_than: Duration,
+        limit: u32,
+    ) -> StoreFuture<'_, Vec<ExecutionScope>> {
         Box::pin(self.call(
             "threads_to_prune",
             vec![],
@@ -630,7 +661,7 @@ impl Store for TestStore {
     }
     fn prune_events<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         older_than: Duration,
         max_rows: u32,
     ) -> StoreFuture<'a, PruneOutcome> {
@@ -639,7 +670,7 @@ impl Store for TestStore {
             vec![],
             vec![],
             0,
-            self.inner.prune_events(thread_id, older_than, max_rows),
+            self.inner.prune_events(scope, older_than, max_rows),
         ))
     }
     fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
@@ -649,6 +680,19 @@ impl Store for TestStore {
             vec![],
             0,
             self.inner.due_observers(limit),
+        ))
+    }
+    fn due_observers_for<'a>(
+        &'a self,
+        names: &'a [String],
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<ObserverRow>> {
+        Box::pin(self.call(
+            "due_observers_for",
+            vec![],
+            vec![],
+            0,
+            self.inner.due_observers_for(names, limit),
         ))
     }
     fn claim_observer<'a>(
@@ -723,10 +767,25 @@ impl Store for TestStore {
             self.inner.revoke_grant(grant_id, by),
         ))
     }
-    fn thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, Option<ThreadRecord>> {
-        Box::pin(self.call("thread", vec![], vec![], 0, self.inner.thread(thread_id)))
+    fn thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, Option<ThreadRecord>> {
+        Box::pin(self.call("thread", vec![], vec![], 0, self.inner.thread(scope)))
     }
-    fn thread_heads<'a>(&'a self, thread_ids: &'a [ThreadId]) -> StoreFuture<'a, Vec<ThreadHead>> {
+    fn scope_state<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+    ) -> StoreFuture<'a, Option<serde_json::Value>> {
+        Box::pin(self.call(
+            "scope_state",
+            vec![],
+            vec![],
+            0,
+            self.inner.scope_state(scope),
+        ))
+    }
+    fn thread_heads<'a>(
+        &'a self,
+        thread_ids: &'a [ExecutionScope],
+    ) -> StoreFuture<'a, Vec<ThreadHead>> {
         Box::pin(self.call(
             "thread_heads",
             vec![],
@@ -737,37 +796,37 @@ impl Store for TestStore {
     }
     fn conversation<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
     ) -> StoreFuture<'a, stonetread_core::StoredConversation> {
         Box::pin(self.call(
             "conversation",
             vec![],
             vec![],
             0,
-            self.inner.conversation(thread_id),
+            self.inner.conversation(scope),
         ))
     }
-    fn thread_activity<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ThreadActivity> {
+    fn thread_activity<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ThreadActivity> {
         Box::pin(self.call(
             "thread_activity",
             vec![],
             vec![],
             0,
-            self.inner.thread_activity(thread_id),
+            self.inner.thread_activity(scope),
         ))
     }
-    fn archive_thread<'a>(&'a self, thread_id: &'a ThreadId) -> StoreFuture<'a, ()> {
+    fn archive_thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ()> {
         Box::pin(self.call(
             "archive_thread",
             vec![],
             vec![],
             0,
-            self.inner.archive_thread(thread_id),
+            self.inner.archive_thread(scope),
         ))
     }
     fn delete_thread<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome> {
         Box::pin(self.call(
@@ -775,16 +834,20 @@ impl Store for TestStore {
             vec![],
             vec![],
             0,
-            self.inner.delete_thread(thread_id, plan),
+            self.inner.delete_thread(scope, plan),
         ))
     }
-    fn purge_thread<'a>(&'a self, thread_id: &'a ThreadId, max_rows: u32) -> StoreFuture<'a, bool> {
+    fn purge_thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        max_rows: u32,
+    ) -> StoreFuture<'a, bool> {
         Box::pin(self.call(
             "purge_thread",
             vec![],
             vec![],
             0,
-            self.inner.purge_thread(thread_id, max_rows),
+            self.inner.purge_thread(scope, max_rows),
         ))
     }
     fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>> {
@@ -829,7 +892,7 @@ impl Store for TestStore {
     }
     fn latest_compaction<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         agent: &'a AgentKey,
     ) -> StoreFuture<'a, Option<CompactionRecord>> {
         Box::pin(self.call(
@@ -837,7 +900,7 @@ impl Store for TestStore {
             vec![],
             vec![],
             0,
-            self.inner.latest_compaction(thread_id, agent),
+            self.inner.latest_compaction(scope, agent),
         ))
     }
     fn model_calls<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Vec<ModelCallRecord>> {
@@ -851,7 +914,7 @@ impl Store for TestStore {
     }
     fn events<'a>(
         &'a self,
-        thread_id: &'a ThreadId,
+        scope: &'a ExecutionScope,
         after_seq: u64,
         through_seq: Option<u64>,
         limit: u32,
@@ -861,7 +924,7 @@ impl Store for TestStore {
             vec![],
             vec![],
             0,
-            self.inner.events(thread_id, after_seq, through_seq, limit),
+            self.inner.events(scope, after_seq, through_seq, limit),
         ))
     }
     fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>> {

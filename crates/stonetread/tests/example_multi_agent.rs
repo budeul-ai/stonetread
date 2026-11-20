@@ -1,9 +1,9 @@
-//! examples/multi-agent.md as tests (phase 7 brief 3.4).
+//! examples/multi-agent.md as tests.
 //!
 //! | block | lines | placed |
 //! | --- | --- | --- |
 //! | MA1 | 22–42 | `tests/app/db.rs`, verbatim |
-//! | MA2 | 104–111 | `multi_agent_block_2(start, inst)`, each expression as `let _ = ..;` (a fragment) |
+//! | MA2 | 104–111 | `multi_agent_block_2(start, inst)`, each expression as `let _ =..;` (a fragment) |
 //! | MA3 | 146–162 | `multi_agent_block_3(runtime, thread)` |
 //! | MA4 | 214–271 | lines 214–258 in `tests/app/handoff.rs`; lines 260–271 `multi_agent_block_4_main(url, db)`, not run (MySQL, Qwen; 7.L4) |
 //! | MA5 | 351–353 | `multi_agent_block_5(app, thread, me)` |
@@ -199,7 +199,7 @@ async fn message(runtime: &Runtime, db: &Db, text: &str, by: &Author) -> Vec<Run
     {
         handles.push(
             runtime
-                .run(RunRequest::new(&thread(), agent).requested_by(by))
+                .run(RunRequest::new(thread(), agent).requested_by(by))
                 .await
                 .unwrap(),
         );
@@ -340,7 +340,7 @@ async fn a_running_agent_merges_the_same_persons_message() -> stonetread::Result
     let runtime = runtime_on(&store, &db, &model, &Seen::default()).await;
     let running = runtime
         .run(
-            RunRequest::new(&thread(), "instance:search")
+            RunRequest::new(thread(), "instance:search")
                 .message(Message::user("@검색봇 회의록").author(jiyoung())),
         )
         .await?;
@@ -381,14 +381,14 @@ async fn another_persons_request_waits_its_turn() -> stonetread::Result<()> {
     let runtime = runtime(&db, &model, &Seen::default()).await;
     let first = runtime
         .run(
-            RunRequest::new(&thread(), "instance:search")
+            RunRequest::new(thread(), "instance:search")
                 .message(Message::user("@검색봇 하나").author(jiyoung())),
         )
         .await?;
     within("the first run's model", pause.entered()).await;
     let second = runtime
         .run(
-            RunRequest::new(&thread(), "instance:search")
+            RunRequest::new(thread(), "instance:search")
                 .message(Message::user("@검색봇 둘").author("user:minsu")),
         )
         .await?;
@@ -415,7 +415,7 @@ async fn handoff_starts_the_called_instance_once_even_if_told_twice() -> stonetr
     let runtime = runtime(&db, &model, &seen).await;
     runtime
         .run(
-            RunRequest::new(&thread(), "instance:search")
+            RunRequest::new(thread(), "instance:search")
                 .message(Message::user("@검색봇 찾아 줘").author(jiyoung())),
         )
         .await?
@@ -481,7 +481,7 @@ async fn the_run_request_stream_includes_the_run_a_handoff_started() -> stonetre
     let stream = until_idle(&runtime).await;
     runtime
         .run(
-            RunRequest::new(&thread(), "instance:search")
+            RunRequest::new(thread(), "instance:search")
                 .message(Message::user("@검색봇 찾아 줘").author(jiyoung())),
         )
         .await?;
@@ -589,12 +589,12 @@ async fn cancel_thread_stops_running_and_queued_runs() -> stonetread::Result<()>
     let mut watching = runtime.subscribe(&thread(), Subscribe::beginning()).await?;
     let running = runtime
         .run(
-            RunRequest::new(&thread(), "instance:search")
+            RunRequest::new(thread(), "instance:search")
                 .message(Message::user("@검색봇 찾아 줘").author(jiyoung())),
         )
         .await?;
     let queued = runtime
-        .run(RunRequest::new(&thread(), "instance:summary").requested_by(jiyoung()))
+        .run(RunRequest::new(thread(), "instance:summary").requested_by(jiyoung()))
         .await?;
     // The first pieces are out before the stop.
     within("the partial answer", async {
@@ -694,7 +694,7 @@ async fn a_message_during_a_run_reaches_another_screen_as_custom_stonetread_mess
     let runtime = runtime(&db, &model, &Seen::default()).await;
     let running = runtime
         .run(
-            RunRequest::new(&thread(), "instance:search")
+            RunRequest::new(thread(), "instance:search")
                 .message(Message::user("@검색봇 찾아 줘").author(jiyoung())),
         )
         .await?;

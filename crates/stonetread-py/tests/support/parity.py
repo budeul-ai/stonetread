@@ -1,4 +1,4 @@
-"""Keeps `tests/parity.toml` in step with both suites (brief 5.8).
+"""Keeps `tests/parity.toml` in step with both suites.
 
 `python -m support.parity --write` (from `tests/`) rewrites the inventory: a pair whose two tests
 still exist is kept; a Python test whose name (without `test_`) is a Rust test's is paired with it;
@@ -39,7 +39,7 @@ FILES = {
     "test_mysql.py": None,
 }
 # Rust files whose tests without a Python twin are listed as `rust_only`, with the twin files'.
-ALSO_SCANNED = ["shutdown.rs"]
+ALSO_SCANNED = ["shutdown.rs", "sigterm.rs"]
 TEST_FN = re.compile(r"#\[(?:tokio::)?test[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:async )?fn (\w+)\(")
 
 
@@ -85,6 +85,11 @@ def write() -> None:
                 pairs.append((path, rust_path(anywhere[base], base)))
             else:
                 python_only.append(path)
+    for path, rs in kept.items():
+        file, name = path.removeprefix("crates/stonetread-py/tests/").split("::")
+        py_file = TESTS / file
+        if file not in FILES and exists(rs) and py_file.is_file() and name in python_tests(py_file):
+            pairs.append((path, rs))
     paired = {rust for _, rust in pairs}
     rust_only = [
         rust_path(file, name)
@@ -93,7 +98,7 @@ def write() -> None:
         if rust_path(file, name) not in paired
     ]
     lines = [
-        "# The parity inventory (phase 9 brief 5.8): which Rust scenarios have a Python twin, which are",
+        "# The parity inventory: which Rust scenarios have a Python twin, which are",
         "# Rust only and why, which Python tests have no Rust twin and why. tests/test_parity.py checks it;",
         "# `python -m support.parity --write` (from tests/) brings it up to date.",
         "",

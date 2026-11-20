@@ -1,0 +1,64 @@
+:root {
+  --ifm-color-primary: #236548;
+  --ifm-color-primary-dark: #1f5a40;
+  --ifm-color-primary-darker: #1d543c;
+  --ifm-color-primary-darkest: #174431;
+  --ifm-color-primary-light: #277050;
+  --ifm-color-primary-lighter: #297655;
+  --ifm-color-primary-lightest: #318761;
+  --ifm-background-color: #fffefa;
+  --ifm-navbar-background-color: var(--ifm-background-color);
+  --ifm-font-color-base: #23352e;
+  --ifm-font-family-base: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+  --ifm-line-height-base: 1.7;
+  --ifm-navbar-shadow: 0 1px 0 #dce4dc;
+  --ifm-menu-link-padding-vertical: 0.38rem;
+  --ifm-toc-border-color: #dce4dc;
+}
+
+[data-theme='dark'] {
+  --ifm-color-primary: #91d4ae;
+  --ifm-color-primary-dark: #78c99b;
+  --ifm-color-primary-darker: #6bc391;
+  --ifm-color-primary-darkest: #45ae72;
+  --ifm-color-primary-light: #aadfc1;
+  --ifm-color-primary-lighter: #b7e5cb;
+  --ifm-color-primary-lightest: #def4e7;
+  --ifm-background-color: #18201c;
+  --ifm-background-surface-color: #1d2822;
+  --ifm-navbar-background-color: #18201c;
+  --ifm-font-color-base: #e6eee8;
+  --ifm-navbar-shadow: 0 1px 0 #384940;
+  --ifm-toc-border-color: #384940;
+}
+
+.markdown {
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+
+.markdown a:not(.hash-link) {
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+.navbar__title {
+  font-weight: 750;
+  letter-spacing: -0.025em;
+}
+
+.handbook-example > details {
+  border: 1px solid var(--ifm-toc-border-color);
+  border-radius: var(--ifm-global-radius);
+  margin: .5rem 0;
+  padding: .55rem .85rem;
+}
+
+.handbook-example > details > summary {
+  color: var(--ifm-color-primary);
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.handbook-example > details[open] > summary { margin-bottom: .65rem; }
+.handbook-example > details > :last-child { margin-bottom: 0; }

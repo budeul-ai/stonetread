@@ -1,9 +1,4 @@
-//! `McpToolset`'s failures through whole runs of the engine (skills-and-toolsets.md "`Toolset`
-//! trait", the four calls without a result, and "규칙"): what the model reads for a call that
-//! was not sent, refused credentials, and a call whose result is unknown, with the engine's
-//! unknown rules on top (an idempotent tool is sent once more after the re-checks; a call a
-//! person approved asks that person; a call a gate opened is told it is unknown). The lead's
-//! rulings 1 and 2 sort 401, 403, 429, 503, 500, 502 and 504.
+//! Exercises MCP failures and retry decisions inside engine runs.
 
 // Helpers outside `#[test]` functions unwrap as the tests do: a failure is a broken test.
 #![allow(clippy::unwrap_used)]
@@ -15,13 +10,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Answer, Author, Gate, Outcome, QuestionKind, ThreadId, ToolCallStatus,
+    AllowedBy, Answer, Author, ExecutionScope, GateDecision, Outcome, QuestionKind, ToolCallStatus,
 };
 use stonetread_mcp::{CredentialPurpose, CredentialRequest};
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::engine::{Pods, agent_with, interrupts, result_in, wait_until};
 use support::raw::{Raw, RawRequest, RawServer, raw_server};
-use support::{Asked, Era, server, toolset};
+use support::{Asked, server, toolset};
 
 /// How the server answers a call.
 type Respond = fn() -> Raw;
@@ -34,8 +29,8 @@ fn script() -> ScriptedProvider {
         .then_text("done")
 }
 
-fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> Gate {
-    Gate::Open
+fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> GateDecision {
+    GateDecision::Open
 }
 
 /// A 2026-07-28 server that lists `echo` and answers its n-th call (0, 1, ..) with `answer(n)`.
@@ -47,7 +42,7 @@ async fn answering(
         "server/discover" => Raw::discover(&r.id),
         "tools/list" => Raw::result(
             &r.id,
-            &json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}),
+            &json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}], "ttlMs": 0, "cacheScope": "private"}),
         ),
         "tools/call" => answer(calls.fetch_add(1, Ordering::SeqCst), r),
         _ => Raw::accepted(),
@@ -94,7 +89,7 @@ async fn a_401_at_the_call_asks_the_application_once_more_and_sends_once_more() 
         }
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
 
     let call = pods.call_of(&t, "ext__echo").await;
@@ -141,7 +136,7 @@ async fn a_403_is_unauthorized_and_the_application_is_not_asked_again() {
         }
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
 
     let call = pods.call_of(&t, "ext__echo").await;
@@ -157,7 +152,7 @@ async fn a_403_is_unauthorized_and_the_application_is_not_asked_again() {
 
 #[tokio::test]
 async fn a_busy_or_unavailable_server_is_read_by_the_model_as_not_sent() {
-    // A 503 is "not sent" only with `Retry-After` (review Q1).
+    // A 503 is "not sent" only with `Retry-After`.
     for code in [429u16, 503] {
         let server = answering(move |_, _| {
             Raw::Respond(code, vec![("retry-after", "7".into())], String::new())
@@ -175,7 +170,7 @@ async fn a_busy_or_unavailable_server_is_read_by_the_model_as_not_sent() {
             )
         })
         .await;
-        let t = ThreadId::from("t");
+        let t = ExecutionScope::from("t");
         pods.run_to_end(&t, "minsu").await;
 
         let call = pods.call_of(&t, "ext__echo").await;
@@ -205,7 +200,7 @@ async fn a_busy_or_unavailable_server_is_read_by_the_model_as_not_sent() {
 async fn a_server_failure_or_a_dropped_connection_is_unknown_and_not_run_again() {
     let cases: [(&str, Respond); 5] = [
         ("500", || status(500)),
-        // A 503 without `Retry-After`: a proxy may have passed the call on (review Q1).
+        // A 503 without `Retry-After`: a proxy may have passed the call on.
         ("503", || status(503)),
         ("502", || status(502)),
         ("504", || status(504)),
@@ -219,7 +214,7 @@ async fn a_server_failure_or_a_dropped_connection_is_unknown_and_not_run_again()
             agent_with(toolset(&url).gate(open).build().unwrap())
         })
         .await;
-        let t = ThreadId::from("t");
+        let t = ExecutionScope::from("t");
         pods.run_to_end(&t, "minsu").await;
 
         let call = pods.call_of(&t, "ext__echo").await;
@@ -257,7 +252,7 @@ async fn an_idempotent_call_whose_result_is_unknown_is_sent_once_more() {
         )
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
 
     let call = pods.call_of(&t, "ext__echo").await;
@@ -273,7 +268,7 @@ async fn an_idempotent_call_whose_result_is_unknown_is_sent_once_more() {
 
 /// The retry of an idempotent call passes the re-checks first: a gate that refuses now stops it
 /// before anything is sent again. The call stays `unknown`, and the model reads why it was not
-/// sent again (dogfooding D7, 7A.120).
+/// sent again.
 #[tokio::test]
 async fn an_idempotent_retry_is_not_sent_when_the_gate_refuses_now() {
     let server = answering(|_, _| status(502)).await;
@@ -289,9 +284,9 @@ async fn an_idempotent_retry_is_not_sent_when_the_gate_refuses_now() {
                     .idempotent(["echo"])
                     .gate(move |_tool, _cx| {
                         if gated.fetch_add(1, Ordering::SeqCst) == 0 {
-                            Gate::Open
+                            GateDecision::Open
                         } else {
-                            Gate::deny("the quota for today is used up")
+                            GateDecision::deny("the quota for today is used up")
                         }
                     })
                     .build()
@@ -300,7 +295,7 @@ async fn an_idempotent_retry_is_not_sent_when_the_gate_refuses_now() {
         }
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     pods.run_to_end(&t, "minsu").await;
 
     let call = pods.call_of(&t, "ext__echo").await;
@@ -328,7 +323,7 @@ async fn an_approved_call_whose_result_is_unknown_asks_whether_to_send_it_again(
         agent_with(toolset(&url).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let minsu = Author::user("minsu");
     let approval = interrupts(&pods.run_to_end(&t, "minsu").await).remove(0);
 
@@ -387,7 +382,7 @@ async fn after_a_takeover_an_idempotent_call_cut_off_by_the_dead_engine_is_sent_
         )
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let run = pods.run(&t, "minsu").await;
     wait_until("the call to reach the server", || {
         let calls = server.count("tools/call");
@@ -424,7 +419,7 @@ async fn after_a_takeover_an_approved_call_cut_off_by_the_dead_engine_asks_a_per
         agent_with(toolset(&url).build().unwrap())
     })
     .await;
-    let t = ThreadId::from("t");
+    let t = ExecutionScope::from("t");
     let approval = interrupts(&pods.run_to_end(&t, "minsu").await).remove(0);
     let carrier = pods
         .a()
@@ -460,52 +455,46 @@ async fn after_a_takeover_an_approved_call_cut_off_by_the_dead_engine_asks_a_per
 /// is unknown, and no later run sends it again.
 #[tokio::test]
 async fn a_stop_during_a_call_cancels_it_on_the_server_and_it_is_not_run_again() {
-    for era in [Era::Modern, Era::Legacy] {
-        let server = server(era).await;
-        let url = server.url.clone();
-        let model = ScriptedProvider::new()
-            .then(Reply::call("ext__sleep", json!({"ms": 30_000})))
-            .then_text("I could not tell whether it ran");
-        let pods = Pods::start(1, &model, move || {
-            agent_with(
-                toolset(&url)
-                    .gate(open)
-                    .timeout(std::time::Duration::from_secs(60))
-                    .build()
-                    .unwrap(),
-            )
-        })
-        .await;
-        let t = ThreadId::from("t");
-        let run = pods.run(&t, "minsu").await;
-        let state = server.state.clone();
-        wait_until("the call to reach the server", || {
-            let calls = state.tool_calls();
-            async move { calls == 1 }
-        })
-        .await;
+    let server = server().await;
+    let url = server.url.clone();
+    let model = ScriptedProvider::new()
+        .then(Reply::call("ext__sleep", json!({"ms": 30_000})))
+        .then_text("I could not tell whether it ran");
+    let pods = Pods::start(1, &model, move || {
+        agent_with(
+            toolset(&url)
+                .gate(open)
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .unwrap(),
+        )
+    })
+    .await;
+    let t = ExecutionScope::from("t");
+    let run = pods.run(&t, "minsu").await;
+    let state = server.state.clone();
+    wait_until("the call to reach the server", || {
+        let calls = state.tool_calls();
+        async move { calls == 1 }
+    })
+    .await;
 
-        pods.a().cancel(&run.run_ref()).await.unwrap();
-        let stopped = run.wait().await.unwrap();
-        assert_eq!(stopped.outcome, Outcome::Cancelled, "{era:?}");
-        let state = server.state.clone();
-        wait_until("the server to see the cancellation", || {
-            let cancels = state.tool_cancels();
-            async move { cancels == 1 }
-        })
-        .await;
-        let call = pods.call_of(&t, "ext__sleep").await;
-        assert_eq!(call.status, ToolCallStatus::Unknown, "{era:?}");
+    pods.a().cancel(&run.run_ref()).await.unwrap();
+    let stopped = run.wait().await.unwrap();
+    assert_eq!(stopped.outcome, Outcome::Cancelled);
+    let state = server.state.clone();
+    wait_until("the server to see the cancellation", || {
+        let cancels = state.tool_cancels();
+        async move { cancels == 1 }
+    })
+    .await;
+    let call = pods.call_of(&t, "ext__sleep").await;
+    assert_eq!(call.status, ToolCallStatus::Unknown);
 
-        // The agent's next run reads that the result is unknown and sends nothing.
-        pods.run_to_end(&t, "minsu").await;
-        assert_eq!(
-            result_in(&pods.request(1), &call.tool_call_id),
-            UNKNOWN,
-            "{era:?}"
-        );
-        assert_eq!(server.state.tool_calls(), 1, "{era:?}: never sent again");
-        assert_eq!(pods.questions(&t).await.len(), 0);
-        pods.assert_script_used();
-    }
+    // The agent's next run reads that the result is unknown and sends nothing.
+    pods.run_to_end(&t, "minsu").await;
+    assert_eq!(result_in(&pods.request(1), &call.tool_call_id), UNKNOWN);
+    assert_eq!(server.state.tool_calls(), 1, "never sent again");
+    assert_eq!(pods.questions(&t).await.len(), 0);
+    pods.assert_script_used();
 }

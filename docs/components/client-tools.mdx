@@ -1,0 +1,68 @@
+---
+title: Client Tools
+sidebar_label: Client Tools
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# Client Tools
+
+Client Tool은 브라우저에서 실행한다. 앱은 `open_page`처럼 화면을 바꾸는 함수를 등록하고, AG-UI 요청의 `tools`에는 모델이 볼 이름, 설명, 인자 스키마를 담는다. 앱 서버는 thread와 요청자를 확인한 뒤 이 요청에서 허용하는 도구 정의를 run에 넘긴다.
+
+## 호출과 결과의 흐름
+
+1. 모델이 `open_page`를 호출하면 StoneTread는 도구 호출을 스트리밍하고 결과를 기다리는 상태를 저장한다. 이 호출만 남았다면 run은 성공으로 끝날 수 있다. thread가 유휴 상태가 되면 응답 스트림이 닫힌다.
+2. 브라우저가 `path`를 검사하고 화면을 연 뒤, 같은 thread에 다시 요청을 보낸다. `messages`에 `role: "tool"`, 새 메시지의 `id`, 원래 호출의 `toolCallId`, 결과 `content`를 담는다.
+3. `receive` 또는 `respond`가 현재 결과를 기다리는 호출과 연결해 결과를 저장하고, 그 호출을 만든 agent의 이어가기 run을 예약한다. 같은 호출에는 먼저 접수한 결과가 남는다.
+
+서버에서 실행하는 도구에 대한 승인 답변은 `resume`으로 전달하고, 승인된 작업은 서버에서 실행한다. Client Tool의 결과는 실행을 마친 화면에서 보내는 `tool` 메시지다. 웹 앱은 요청을 시작한 화면이 실행을 맡도록 관리한다. 장기 구독으로 호출을 본 다른 화면은 호출과 결과를 표시한다. 서버에서 결과 제출자의 범위를 제한하려면 thread 접근 검사와 함께 `may_answer`를 설정한다.
+
+## 브라우저 없이 호출 검증하기
+
+다음 프로그램은 `assistant`가 `open_page`를 호출하도록 정해 두고, 화면이 열렸다는 결과를 앱 코드에서 제출한다. 신뢰된 앱 코드에서는 `submit_tool_results`로 결과를 제출한다. `may_answer`는 AG-UI 요청에 담긴 결과를 검사한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let call = &first.client_tool_calls[0];
+assert_eq!(call.name, "open_page");
+let next = runtime
+    .submit_tool_results(
+        &thread,
+        vec![ClientToolResult::new(
+            &call.id,
+            "프로젝트 화면을 열었습니다.",
+        )],
+    )
+    .await?;
+let result = next[0].wait().await?;
+assert_eq!(result.text(), "봄 행사 프로젝트를 열었습니다.");
+println!("{}", result.text());
+```
+
+[전체 코드](../../examples/handbook/src/bin/client-tool-result.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+[call] = first.client_tool_calls
+assert call.name == "open_page"
+[continued] = await runtime.submit_tool_results(
+    "t-1", [ClientToolResult(call.id, "프로젝트 화면을 열었습니다.")],
+)
+result = await continued.wait()
+assert result.text == "봄 행사 프로젝트를 열었습니다."
+print(result.text)
+```
+
+[전체 코드](../../examples/handbook/python/client-tool-result.py)
+
+</TabItem>
+</Tabs>
+
+전체 코드는 `MemoryStore`에 첫 호출을 기록하고, 그 호출의 ID로 제출한 결과가 이어가기 run으로 연결되는지 검사한다. 실행하면 `봄 행사 프로젝트를 열었습니다.`가 출력된다.
+
+HTTP 핸들러와 CopilotKit 등록 방법, 결과가 늦거나 중복으로 올 때의 동작은 [Client Tools 예제](../examples/client-tools.md)에 있다.

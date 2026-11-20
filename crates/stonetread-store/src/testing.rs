@@ -45,7 +45,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use sqlx::Executor;
-use stonetread_core::{ClockOffset, ThreadId};
+use stonetread_core::ClockOffset;
 use stonetread_store::MysqlStore;
 
 /// The server of the tests.
@@ -95,7 +95,7 @@ impl TestDatabase {
     ///
     /// As [`create`](Self::create).
     pub async fn create_with_clock(prefix: &str, clock: ClockOffset) -> Option<Self> {
-        Self::make(prefix, clock, None).await
+        Self::make(prefix, clock, None, true).await
     }
 
     /// As [`create`](Self::create), in a database whose default character set is `charset`
@@ -106,14 +106,28 @@ impl TestDatabase {
     ///
     /// As [`create`](Self::create).
     pub async fn create_in_charset(prefix: &str, charset: &str) -> Option<Self> {
-        Self::make(prefix, ClockOffset::new(), Some(charset)).await
+        Self::make(prefix, ClockOffset::new(), Some(charset), true).await
     }
 
-    async fn make(prefix: &str, clock: ClockOffset, charset: Option<&str>) -> Option<Self> {
+    /// An empty database for tests that install a previous schema themselves.
+    /// # Panics
+    /// As [`create`](Self::create).
+    pub async fn empty(prefix: &str) -> Option<Self> {
+        Self::make(prefix, ClockOffset::new(), None, false).await
+    }
+
+    async fn make(
+        prefix: &str,
+        clock: ClockOffset,
+        charset: Option<&str>,
+        migrate: bool,
+    ) -> Option<Self> {
         let server = server()?;
         let name = format!(
             "{prefix}_{}",
-            ThreadId::generate().as_str().replace('-', "_")
+            stonetread_core::ThreadId::generate()
+                .as_str()
+                .replace('-', "_")
         );
         let root = sqlx::MySqlPool::connect(&server)
             .await
@@ -139,11 +153,13 @@ impl TestDatabase {
             clock,
             store,
         };
-        database
-            .store
-            .migrate()
-            .await
-            .expect("the schema could not be applied to the test database");
+        if migrate {
+            database
+                .store
+                .migrate()
+                .await
+                .expect("the schema could not be applied to the test database");
+        }
         Some(database)
     }
 

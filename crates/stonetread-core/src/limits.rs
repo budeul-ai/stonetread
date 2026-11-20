@@ -117,7 +117,37 @@ pub fn check_observer_name(name: &str) -> Result<()> {
 /// A model provider's name: at most [`MAX_PROVIDER_NAME_LEN`] characters.
 /// `INVALID_ARGUMENT` otherwise.
 pub fn check_provider_name(name: &str) -> Result<()> {
+    if name.contains(':') {
+        return Err(Error::invalid_argument(
+            "a model provider's name cannot contain the model separator ':'",
+        ));
+    }
     at_most_chars("a model provider's name", name, MAX_PROVIDER_NAME_LEN)
+}
+
+/// Checks a tool argument or human reply against its declared JSON Schema.
+/// References may resolve inside the schema. Resolving external resources would
+/// turn schema validation into unbounded I/O during an input transaction.
+pub fn check_schema_value(schema: &serde_json::Value, value: &serde_json::Value) -> Result<()> {
+    check_compiled_schema(&compile_schema(schema)?, value)
+}
+
+pub(crate) fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
+    jsonschema::options().offline().build(schema).map_err(|_| {
+        Error::invalid_argument("the declared JSON schema could not be compiled offline")
+    })
+}
+
+pub(crate) fn check_compiled_schema(
+    validator: &jsonschema::Validator,
+    value: &Value,
+) -> Result<()> {
+    validator.validate(value).map_err(|error| {
+        Error::invalid_argument(format!(
+            "the value does not match the declared schema at {}",
+            error.schema_path()
+        ))
+    })
 }
 
 /// A model's name: at most [`MAX_MODEL_NAME_LEN`] characters. `INVALID_ARGUMENT` otherwise.

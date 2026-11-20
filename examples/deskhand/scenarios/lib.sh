@@ -98,16 +98,16 @@ first_interrupt() { grep -o 'interrupt id=[^ ]*' | head -1 | cut -d= -f2; }
 
 # runs THREAD: one line per run (key agent status attempt failed_attempts lease_owner error)
 runs() {
-  sql "SELECT r.run_key, r.agent_key, r.status, r.attempt, r.failed_attempts, IFNULL(r.lease_owner,'-'), IFNULL(r.error_code,'-'), IFNULL(LEFT(r.error_message,160),'-') FROM st_runs r JOIN st_threads t ON r.thread_id=t.id WHERE t.thread_key='$1' ORDER BY r.id"
+  sql "SELECT r.run_key, r.agent_key, r.status, r.attempt, r.failed_attempts, IFNULL(r.lease_owner,'-'), IFNULL(r.error_code,'-'), IFNULL(LEFT(r.error_message,160),'-') FROM st_runs r JOIN st_threads t ON r.scope_id=t.id WHERE t.thread_key='$1' ORDER BY r.id"
 }
 
 # calls THREAD: one line per tool call (key name status retries allowed_by error)
 calls() {
-  sql "SELECT c.tool_call_key, c.name, c.status, c.retries, IFNULL(c.allowed_by,'-'), IFNULL(LEFT(c.error,160),'-') FROM st_tool_calls c JOIN st_threads t ON c.thread_id=t.id WHERE t.thread_key='$1' ORDER BY c.message_seq, c.ordinal"
+  sql "SELECT c.tool_call_key, c.name, c.status, c.retries, IFNULL(c.allowed_by,'-'), IFNULL(LEFT(c.error,160),'-') FROM st_tool_calls c JOIN st_threads t ON c.scope_id=t.id WHERE t.thread_key='$1' ORDER BY c.message_seq, c.ordinal"
 }
 
 questions() {
-  sql "SELECT q.question_key, q.kind, q.status, q.blocking, IFNULL(q.answered_by,'-') FROM st_questions q JOIN st_threads t ON q.thread_id=t.id WHERE t.thread_key='$1' ORDER BY q.id"
+  sql "SELECT q.question_key, q.kind, q.status, q.blocking, IFNULL(q.answered_by,'-') FROM st_questions q JOIN st_threads t ON q.scope_id=t.id WHERE t.thread_key='$1' ORDER BY q.id"
 }
 
 effects() { sql "SELECT kind, worker, tool_call_id, LEFT(detail,80) FROM app_effects WHERE thread_id='$1' ORDER BY id"; }

@@ -1,7 +1,6 @@
 //! Group 4.2: queueing, merging, a queued run taking a request.
 
-// The scenarios use the brief's short names (h the harness, t a thread, a, b, r runs), and the
-// support code fails by panicking, like the tests it serves.
+// In the scenarios, `h` is the harness, `t` a thread, and `a`, `b`, and `r` runs.
 #![allow(
     clippy::many_single_char_names,
     clippy::unwrap_used,
@@ -17,7 +16,7 @@ use support::*;
 async fn held(
     h: &Harness,
     pod: usize,
-    t: &stonetread_core::ThreadId,
+    t: &stonetread_core::ExecutionScope,
     agent: &str,
 ) -> (stonetread_engine::RunHandle, Hold) {
     let hold = Hold::new();
@@ -72,6 +71,25 @@ async fn another_agents_run_queues_behind_the_running_run() {
     assert_eq!(b.status, RunStatus::Queued);
     assert_eq!(h.run(&b.run_ref()).await.status, RunStatus::Queued);
     hold.release();
+}
+
+#[tokio::test]
+async fn dropping_a_start_in_flight_leaves_room_for_the_stored_request() {
+    let h = Setup::new(1)
+        .settings(|settings| settings.max_concurrent_runs = 1)
+        .memory()
+        .await;
+    let store_call = h.a().store.hold_next("start_run");
+    let engine = h.a().engine.clone();
+    let request = tokio::spawn(async move { engine.run(ask(&thread("t"), "a")).await });
+    store_call.entered().await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    h.a().tick_sweep().await;
+    let runs = h.runs(&thread("t")).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].attempt, 1, "the sweep could start the saved run");
 }
 
 crate::both!(the_engine_that_finishes_a_run_starts_the_next, threads);
@@ -237,7 +255,7 @@ async fn a_later_request_without_starts_after_keeps_the_queued_runs() {
 /// `b` for person 1 ends interrupted on an approval of call `c1`.
 async fn interrupted(
     h: &Harness,
-    t: &stonetread_core::ThreadId,
+    t: &stonetread_core::ExecutionScope,
     agent: &str,
 ) -> stonetread_engine::RunHandle {
     let c1 = ToolCallId::from(format!("{agent}-c1"));
@@ -347,7 +365,7 @@ async fn asking_again_with_an_existing_run_id_returns_that_run_and_stores_nothin
 /// `b` for person 1, held, then a step that merges, a text and the end.
 async fn merging(
     h: &Harness,
-    t: &stonetread_core::ThreadId,
+    t: &stonetread_core::ExecutionScope,
 ) -> (stonetread_engine::RunHandle, Hold) {
     let hold = Hold::new();
     h.body.script(
@@ -632,4 +650,24 @@ async fn delete_thread_called_again_finishes_the_purge() {
     h.a().engine.delete_thread(&t).await.unwrap();
     let purges: Vec<_> = h.a().store.calls_of("purge_thread");
     assert_eq!(purges.len(), 1, "one purge, answered false");
+}
+
+#[tokio::test]
+async fn cancelling_a_committed_start_recovers_its_original_attempt() {
+    let h = Harness::memory(1).await;
+    let hold = Hold::new();
+    h.a()
+        .store
+        .fault_next("start_run", support::store::Fault::HoldReply(hold.clone()));
+    let t = thread("disconnected");
+    let engine = h.a().engine.clone();
+    let input = ask(&t, "a");
+    let request = tokio::spawn(async move { engine.run(input).await });
+    hold.entered().await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    h.a().tick_sweep().await;
+    let row = h.runs(&t).await.remove(0);
+    h.wait_status(&row.run_ref(), RunStatus::Succeeded).await;
+    assert_eq!(h.run(&row.run_ref()).await.attempt, 1);
 }

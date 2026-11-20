@@ -1,0 +1,65 @@
+---
+title: "Tool & ToolContext"
+sidebar_label: "Tool & ToolContext"
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# Tool & ToolContext
+
+회의실의 수용 인원을 묻는 요청을 처리해 보자. 모델은 회의실 이름을 인자로 보내고, Tool은 앱에 등록된 회의실 목록에서 인원을 찾는다. 함수의 문서 주석과 인자 타입을 읽어 StoneTread가 모델에 보낼 도구 설명과 입력 스키마를 만든다.
+
+## Tool에 앱 데이터 전달하기
+
+`Runtime`에 소나무 회의실의 수용 인원을 8명으로 등록한다. `ScriptedProvider`가 모델 대신 `room_capacity`를 호출하면 함수가 `ToolContext`에서 앱 데이터를 읽는다. 전체 코드를 실행하면 두 번째 모델 요청에 조회 결과가 포함됐는지 검사하고 최종 답변 `8명입니다.`를 출력한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+/// 회의실 이름으로 수용 인원을 조회한다.
+#[tool(idempotent)]
+async fn room_capacity(cx: &ToolContext, room: String) -> ToolResult<String> {
+    let seats = cx
+        .data::<Rooms>()
+        .get(&room)
+        .ok_or_else(|| ToolError::new("등록되지 않은 회의실입니다"))?;
+    Ok(format!("{room} 회의실은 {seats}명까지 이용할 수 있습니다."))
+}
+```
+
+[전체 코드](../../examples/handbook/src/bin/room-capacity.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+@tool(idempotent=True)
+def room_capacity(ctx: ToolContext, room: str) -> str:
+    """회의실 이름으로 수용 인원을 조회한다."""
+    seats = ctx.data["rooms"].get(room)
+    if seats is None:
+        raise ToolError("등록되지 않은 회의실입니다")
+    return f"{room} 회의실은 {seats}명까지 이용할 수 있습니다."
+```
+
+[전체 코드](../../examples/handbook/python/room-capacity.py)
+
+</TabItem>
+</Tabs>
+
+## ToolContext에서 읽을 수 있는 값
+
+| 용도 | Rust의 `ToolContext` | Python의 `ToolContext` |
+| --- | --- | --- |
+| 실행 위치 | `scope()`는 `&ExecutionScope`. `conversation_id()`는 대화에 속한 경우에만 `Some(&ThreadId)`, `standalone_root()`는 독립 실행의 루트 `RunId` | `thread_id`는 대화 ID 또는 `None` |
+| 실행과 호출 구분 | `run_id()`, `agent()`, `tool_call_id()`는 각각 `&RunId`, `&AgentKey`, `&ToolCallId` | `run_id`, `agent`, `tool_call_id`는 문자열 |
+| 요청자와 승인자 | `requested_by()`, `approved_by()` | `requested_by`, `approved_by`. 즉시 허용된 호출의 승인자는 `None` |
+| 취소 요청 확인 | `is_cancelled()`, `cancelled().await` | `is_cancelled`, 비동기 도구에서 `await ctx.cancelled()` |
+
+## 오류와 재실행
+
+조회 실패처럼 결과가 확실한 오류는 모델에 도구 결과로 전달된다. 외부 서비스에 요청을 보냈지만 응답이 끊겨 처리 여부를 모르면 Rust에서 `ToolError::unknown(..)`을 반환하거나 Python에서 `ToolOutcomeUnknown`을 던진다.
+
+`idempotent`는 같은 호출을 한 번 더 실행해도 안전하다는 앱의 선언이다. 결과가 불명확하면 현재 도구와 권한을 다시 확인한 뒤 최대 한 번 자동 재실행할 수 있다. 외부 쓰기 작업에 이 옵션을 사용하려면 외부 서비스도 같은 요청을 중복 처리하지 않아야 한다. 멱등성을 선언하지 않은 호출의 재실행과 승인 규칙은 [Tool 재실행 예제](../examples/tools.md#결과를-모를-때)에서 볼 수 있다.

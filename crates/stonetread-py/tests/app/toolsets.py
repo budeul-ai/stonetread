@@ -1,12 +1,9 @@
-"""examples/skills-and-toolsets.md blocks 3 and 4, as written: the MCP toolsets of an instance's
-connectors. The class reads `self.db`, which the page assumes."""
+"""Configure MCP toolsets and credentials for an instance's connected accounts."""
 
 # mypy: disable-error-code="attr-defined"
-# (added: the page's class reads `self.db`, which the page assumes)
 
 
-# ---- examples/skills-and-toolsets.md block 3 (lines 345-379) ----
-from stonetread import Gate
+from stonetread import GateDecision
 from stonetread.mcp import McpToolset
 
 NOTION_MCP = "https://mcp.notion.example/mcp"
@@ -21,9 +18,9 @@ def notion(db, conn) -> McpToolset:
 
     def gate(tool, ctx):
         if tool.name in ("search", "fetch"):
-            return Gate.open()   # 읽기는 묻지 않는다
+            return GateDecision.open()   # 읽기는 묻지 않는다
         # 쓰는 도구는 묻는다. 키 하나를 나눠 쓰므로 한 번 "계속"이라고 하면 함께 묻지 않는다.
-        return Gate.approval(f"{conn.account}의 Notion 계정으로 {tool.name}을 실행할까요?", remember="notion.write")
+        return GateDecision.approval(f"{conn.account}의 Notion 계정으로 {tool.name}을 실행할까요?", remember="notion.write")
 
     return McpToolset(
         "notion", NOTION_MCP,
@@ -41,10 +38,8 @@ class Instances:
     async def toolsets(self, inst) -> list[McpToolset]:
         """인스턴스의 커넥터(소유자가 연결한 계정)마다 toolset 하나."""
         return [notion(self.db, c) for c in await self.db.connectors(inst.id) if c.kind == "notion"]
-# ---- end of examples/skills-and-toolsets.md block 3 ----
 
 
-# ---- examples/skills-and-toolsets.md block 4 (lines 444-459) ----
 GITHUB_MCP = "https://api.githubcopilot.com/mcp/"
 
 
@@ -59,6 +54,5 @@ def github(db, conn) -> McpToolset:
         account_owner=conn.owner,
         credentials=credentials,
         headers={"X-MCP-Toolsets": "repos,issues", "X-MCP-Readonly": "true"},   # 비밀이 아닌 고정 헤더
-        gate=lambda tool, ctx: Gate.open(),    # 읽기 전용이라 묻지 않는다
+        gate=lambda tool, ctx: GateDecision.open(),    # 읽기 전용이라 묻지 않는다
     )
-# ---- end of examples/skills-and-toolsets.md block 4 ----

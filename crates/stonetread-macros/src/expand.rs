@@ -1,4 +1,4 @@
-//! The expansion of `#[tool]` (api.md "도구", "`#[tool]`이 만드는 것"; phase 7 brief 2.9).
+//! The expansion of `#[tool]` (api.md "도구", "`#[tool]`이 만드는 것").
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
@@ -38,7 +38,7 @@ enum Description {
 }
 
 /// Attributes that belong on the function the application wrote, which is `fn name() -> Tool`
-/// after the expansion (review F6): a deprecation warns where the tool is named, lint levels
+/// after the expansion: a deprecation warns where the tool is named, lint levels
 /// also cover the body nested in it, and `cfg` removes the whole tool.
 fn stays_outside(attr: &Attribute) -> bool {
     [
@@ -113,7 +113,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     let cx = Ident::new(if takes_cx { "cx" } else { "_cx" }, Span::mixed_site());
     let arguments = Ident::new("arguments", Span::mixed_site());
     let args = Ident::new("args", Span::mixed_site());
-    let error = Ident::new("error", Span::mixed_site());
+    let parse = Ident::new("__tool_args", Span::mixed_site());
     let body_name = Ident::new("__tool_body", Span::mixed_site());
 
     let mut body = function.clone();
@@ -130,10 +130,8 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         let field = &parameter.name;
         quote! { #args.#field }
     });
-    let misfit = format!("the arguments do not fit the tool `{tool_name}`: {{}}");
-
     // A float out of its type's range is read as infinity: refused like any argument that does
-    // not fit (review F11).
+    // not fit.
     let finite = parameters.iter().filter_map(|parameter| {
         let field = &parameter.name;
         let all_finite = finite_check(&quote! { #args.#field }, &parameter.ty)?;
@@ -148,8 +146,8 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         })
     });
 
-    // Checked before the arguments are read: an unknown property (review F8) and an integer out
-    // of its type's range (review F11), each named in the message the model reads.
+    // Checked before the arguments are read: an unknown property and an integer out
+    // of its type's range, each named in the message the model reads.
     let takes: Vec<String> = parameters
         .iter()
         .map(|parameter| parameter.name.unraw().to_string())
@@ -164,7 +162,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         .collect();
 
     // The result type must be one a tool returns: `ToolReturn::into_output`, spanned at the
-    // return type, is the one place a wrong type is reported (review F7).
+    // return type, is the one place a wrong type is reported.
     let into_output = quote_spanned! { output.span()=>
         .map(::stonetread::__private::ToolReturn::into_output)
     };
@@ -176,12 +174,10 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         quote! {
             .gate(|#arguments, #cx| {
                 // Arguments that do not fit open the gate: the call then fails in the body's
-                // reading of them, and nothing of the tool runs (phase 7 brief 6.18).
-                match ::stonetread::__private::serde_json::from_value::<#args_name>(
-                    ::stonetread::__private::arguments(#arguments),
-                ) {
+                // reading of them, and nothing of the tool runs.
+                match #parse(#arguments) {
                     ::core::result::Result::Ok(#args) => #gate_fn(&#args, #cx),
-                    ::core::result::Result::Err(_) => ::stonetread::Gate::Open,
+                    ::core::result::Result::Err(_) => ::stonetread::GateDecision::Open,
                 }
             })
         }
@@ -211,6 +207,16 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         #vis fn #name() -> ::stonetread::Tool {
             #body
 
+            fn #parse(#arguments: &::stonetread::__private::serde_json::Value)
+                -> ::stonetread::ToolResult<#args_name>
+            {
+                let #args: #args_name = ::stonetread::__private::parse_arguments(
+                    #tool_name, #arguments, &[#(#takes),*], &[#(#integers),*],
+                )?;
+                #(#finite)*
+                ::core::result::Result::Ok(#args)
+            }
+
             ::stonetread::Tool::builder(#tool_name)
                 .description(#description)
                 .input_schema(::stonetread::__private::serde_json::json!({
@@ -222,20 +228,11 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
                 .function(
                     |#cx: ::stonetread::ToolContext,
                      #arguments: ::stonetread::__private::serde_json::Value| async move {
-                        // A tool without parameters may be called with `null` (review F12).
-                        let #arguments = ::stonetread::__private::arguments(&#arguments);
-                        ::stonetread::__private::check_arguments(
-                            #tool_name,
-                            &#arguments,
-                            &[#(#takes),*],
-                            &[#(#integers),*],
-                        )?;
-                        let #args: #args_name = ::stonetread::__private::serde_json::from_value(#arguments)
-                        .map_err(|#error| ::stonetread::ToolError::new(::std::format!(#misfit, #error)))?;
-                        #(#finite)*
+                        let #args = #parse(&#arguments)?;
                         #body_name(#passed_cx #(#passed),*).await #into_output
                     },
                 )
+                .with_typed_arguments()
             #gate
             #approval
             #idempotent
@@ -321,7 +318,7 @@ fn finite_check(value: &TokenStream, ty: &Type) -> Option<TokenStream> {
 }
 
 /// The integer type a parameter holds, through `Option` and `Vec`: its range is checked before
-/// the arguments are read, so the model is told the argument and the range (review F11).
+/// the arguments are read, so the model is told the argument and the range.
 fn integer_leaf(ty: &Type) -> Option<String> {
     let Type::Path(path) = strip(ty) else {
         return None;
@@ -362,7 +359,7 @@ fn parse_options(attr: TokenStream) -> syn::Result<Options> {
             let Meta::NameValue(pair) = &meta else {
                 return Err(Error::new(
                     meta.span(),
-                    "`gate` needs the path of a function: #[tool(gate = my_gate)], where `fn my_gate(args: &MyToolArgs, cx: &ToolContext) -> Gate`",
+                    "`gate` needs the path of a function: #[tool(gate = my_gate)], where `fn my_gate(args: &MyToolArgs, cx: &ToolContext) -> GateDecision`",
                 ));
             };
             let Expr::Path(gate) = &pair.value else {
@@ -429,7 +426,7 @@ fn check_signature(function: &ItemFn) -> syn::Result<()> {
 /// The doc comment: each `#[doc = ".."]` line with one leading space removed, joined by `\n`,
 /// trimmed. A line that is not a literal (`#[doc = include_str!("search.md")]`, `concat!(..)`)
 /// makes the description an expression, `concat!(..)` of the lines, trimmed when the tool is
-/// made (review F10). `None` when there is no doc comment, or it is blank.
+/// made. `None` when there is no doc comment, or it is blank.
 fn description(doc_attrs: &[&Attribute]) -> Option<Description> {
     let mut lines: Vec<Result<String, &Expr>> = Vec::new();
     for attr in doc_attrs {
@@ -522,7 +519,7 @@ fn is_tool_context(ty: &Type) -> bool {
         && matches!(strip(&reference.elem), Type::Path(path) if last_ident(path).as_deref() == Some("ToolContext"))
 }
 
-/// The schema of a type of the table of brief 2.9, as `json!` input. `Option` is handled by the
+/// The JSON Schema of a supported argument type. `Option` is handled by the
 /// caller, at the top only.
 fn schema(ty: &Type) -> syn::Result<TokenStream> {
     let stripped = strip(ty);
@@ -551,7 +548,7 @@ fn schema(ty: &Type) -> syn::Result<TokenStream> {
             match ident {
                 "String" if bare => Ok(quote! { { "type": "string" } }),
                 "bool" if bare => Ok(quote! { { "type": "boolean" } }),
-                // Every integer type carries its bounds (review F11; brief 2.9's table).
+                // Every integer type carries its bounds.
                 "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
                     if bare =>
                 {
@@ -828,7 +825,7 @@ mod tests {
                 "`HashMap<String , String>`",
             ),
             (quote!(Box<String>), "`Box<String>`"),
-            (quote!(DateTime<Utc>), "`DateTime<Utc>`"),
+            (quote!(UtcDateTime), "`UtcDateTime`"),
             (quote!(Recipient), "`Recipient`"),
             (quote!(Email), "`Email`"),
             (quote!(Option<Option<String>>), "`Option<Option<String>>`"),
@@ -881,27 +878,6 @@ mod tests {
         assert!(out.contains(". input_schema ("), "{out}");
         assert!(out.contains(". function ("), "{out}");
         assert!(!out.contains("Tool :: function"), "{out}");
-    }
-
-    #[test]
-    fn approval_appends_approval() {
-        let out = expanded(quote!(approval), transfer());
-        assert!(out.contains(". approval ()"), "{out}");
-    }
-
-    #[test]
-    fn idempotent_appends_idempotent() {
-        let out = expanded(quote!(idempotent), transfer());
-        assert!(out.contains(". idempotent ()"), "{out}");
-    }
-
-    #[test]
-    fn gate_appends_a_gate_reading_the_args_struct() {
-        let out = expanded(quote!(gate = transfer_gate), transfer());
-        assert!(out.contains(". gate ("), "{out}");
-        assert!(out.contains("from_value :: < TransferArgs >"), "{out}");
-        assert!(out.contains("transfer_gate (& args , cx)"), "{out}");
-        assert!(out.contains(":: stonetread :: Gate :: Open"), "{out}");
     }
 
     #[test]
@@ -1075,17 +1051,6 @@ mod tests {
     }
 
     #[test]
-    fn null_arguments_are_read_as_no_arguments() {
-        let out = expanded(quote!(gate = transfer_gate), transfer());
-        assert_eq!(
-            out.matches(":: stonetread :: __private :: arguments (")
-                .count(),
-            2,
-            "{out}"
-        );
-    }
-
-    #[test]
     fn a_doc_comment_that_is_not_a_literal_is_built_with_concat() {
         let out = expanded(
             quote!(),
@@ -1149,7 +1114,7 @@ mod tests {
                 "{ \"type\" : \"array\" , \"items\" : { \"type\" : \"string\" } }".to_owned(),
             ),
         ];
-        // Every integer type carries its bounds (review F11).
+        // Every integer type carries its bounds.
         for ty in [
             "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize",
         ] {

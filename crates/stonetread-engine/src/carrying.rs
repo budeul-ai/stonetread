@@ -1,5 +1,5 @@
 //! A call that did not finish in the run that made it: what it waits on, and what the run that
-//! finds it does next (brief 2.6 "Carrying on", "the unknown rules"; runtime.md "이어 가기는 따로 된
+//! finds it does next (runtime.md "이어 가기는 따로 된
 //! run이 아니다", "결과를 모르는 도구 호출"). Everything here is decided from stored rows; `tools.rs`
 //! carries the decision out.
 
@@ -7,9 +7,9 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 use stonetread_core::{
-    AgentKey, AllowedBy, Answer, AnswerKind, Author, Error, ErrorCode, QuestionId, QuestionKind,
-    QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunsOn, Store,
-    ThreadId, ToolCallQuery, ToolCallRecord, ToolCallStatus,
+    AgentKey, AllowedBy, Answer, AnswerKind, Author, Error, ErrorCode, ExecutionScope, QuestionId,
+    QuestionKind, QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunsOn,
+    Store, ToolCallQuery, ToolCallRecord, ToolCallStatus,
 };
 
 use crate::recheck::Recheck;
@@ -48,6 +48,19 @@ impl Waiting {
             .find(|question| question.blocking && question.status == status)
     }
 
+    /// The original input survives a later retry decision, including an explicit JSON null.
+    pub(crate) fn original_input(&self) -> Result<Option<Value>> {
+        let Some(question) = self.asked.as_ref().filter(|question| {
+            question.kind == QuestionKind::Input && question.status == QuestionStatus::Answered
+        }) else {
+            return Ok(None);
+        };
+        Ok(match stored_answer(question)?.kind {
+            AnswerKind::Reply(value) => Some(value),
+            _ => None,
+        })
+    }
+
     /// Who gave the answer the call was last moved by.
     pub(crate) fn answered_by(&self) -> Option<Author> {
         self.latest(QuestionStatus::Answered)
@@ -59,7 +72,7 @@ impl Waiting {
 /// questions: two reads, however many calls there are (one when none waits).
 pub(crate) async fn waiting(
     store: &dyn Store,
-    thread: &ThreadId,
+    thread: &ExecutionScope,
     agent: &AgentKey,
     statuses: &[ToolCallStatus],
 ) -> Result<Vec<Waiting>> {
@@ -108,7 +121,7 @@ pub(crate) async fn waiting_for(
     if takeover {
         statuses.extend([ToolCallStatus::Pending, ToolCallStatus::Running]);
     }
-    let mut found = waiting(store, &run.thread_id, agent, &statuses).await?;
+    let mut found = waiting(store, &run.scope, agent, &statuses).await?;
     found.retain(|waiting| {
         waiting.call.status != ToolCallStatus::Pending || waiting.call.run_id == run.run_id
     });
@@ -143,10 +156,11 @@ pub(crate) struct Approval {
     pub(crate) retry: bool,
     /// A gate's input, as it was given.
     pub(crate) input: Option<Value>,
+    pub(crate) authorization: Option<String>,
 }
 
-/// The table of brief 2.6 "Carrying on", one row per status, for a call that waits for `run`
-/// ([`waiting_for`]). A stored answer that does not read back is `INTERNAL` (7A.66).
+/// Resolves a call that is waiting for `run`, according to its stored status.
+/// ([`waiting_for`]). A stored answer that does not read back is `INTERNAL`.
 pub(crate) fn next(waiting: &Waiting, run: &RunRecord) -> Result<Next> {
     use ToolCallStatus::{Approved, Expired, Pending, Rejected, Running, Succeeded, Unknown};
     let call = &waiting.call;
@@ -159,7 +173,7 @@ pub(crate) fn next(waiting: &Waiting, run: &RunRecord) -> Result<Next> {
             };
             let answer = stored_answer(question)?;
             if is_waiting_ask_user(question) {
-                // 7A.28: the answer is the result; nothing runs.
+                // The answer is the result; nothing runs.
                 Next::Close {
                     from: Approved,
                     to: Succeeded,
@@ -167,16 +181,12 @@ pub(crate) fn next(waiting: &Waiting, run: &RunRecord) -> Result<Next> {
                     error: None,
                 }
             } else if run.continues.as_ref() == Some(&question.run_id) {
-                // 7A.62: only the carrier runs an approved call.
+                // Only the carrier runs an approved call.
                 Next::Start(Approval {
                     by: question.answered_by.clone(),
                     retry: question.kind == QuestionKind::Retry,
-                    input: match answer.kind {
-                        AnswerKind::Reply(value) if question.kind == QuestionKind::Input => {
-                            Some(value)
-                        }
-                        _ => None,
-                    },
+                    authorization: question.body.authorization_fingerprint.clone(),
+                    input: waiting.original_input()?,
                 })
             } else {
                 Next::Leave
@@ -222,7 +232,7 @@ pub(crate) fn next(waiting: &Waiting, run: &RunRecord) -> Result<Next> {
 }
 
 /// What a carrier that failed before it reached them leaves of the agent's approved calls
-/// ([`waiting`] with `Approved`): the rows of D10 (the phase 3 brief's 7A.97), beside D2, D11 and
+/// ([`waiting`] with `Approved`): the rows of D10, beside D2, D11 and
 /// D1, which they mirror. `continues`: the run the carrier continues; `code`: its error.
 pub(crate) fn after_failed_carrier(
     waiting: &Waiting,
@@ -290,7 +300,7 @@ fn declined_retry(question: &QuestionRecord) -> Result<Option<String>> {
     })
 }
 
-/// What the model reads for a call without a result (brief 6.3; 7A.61, 7A.63): the first row
+/// What the model reads for a call without a result: the first row
 /// that fits, by the kind of call, whether it had started, then its status. The rows of a
 /// rejected, an expired and a declined call are the sentences [`next`] writes as their result,
 /// so what is stood in for and what is stored cannot differ (the lead's U1). `questions` holds
@@ -378,7 +388,7 @@ pub(crate) fn answer_text(answer: Answer) -> String {
     }
 }
 
-/// The answer as it was given (core row 3); one that does not read back is `INTERNAL` (7A.66).
+/// The answer as it was given (core row 3); one that does not read back is `INTERNAL`.
 pub(crate) fn stored_answer(question: &QuestionRecord) -> Result<Answer> {
     let stored = question.answer.clone().unwrap_or(Value::Null);
     Answer::from_stored(question.question_id.clone(), stored).map_err(|error| {
@@ -396,14 +406,18 @@ pub(crate) fn is_waiting_ask_user(question: &QuestionRecord) -> bool {
 
 /// What an approved call the re-check refuses is closed with: `(status, result, error)`;
 /// `None`: it starts. A person approved it, so a gate that asks now raises no second question; a
-/// call that already started goes back to `unknown` and the model reads why it was not run again
-/// (dogfooding D7, 7A.120).
+/// call that already started goes back to `unknown` and the model reads why it was not run again.
 pub(crate) fn approved_refused(
     found: Recheck,
     call: &ToolCallRecord,
 ) -> Option<(ToolCallStatus, String, Option<String>)> {
     match found {
         Recheck::Pass | Recheck::Asks => None,
+        Recheck::GrantGone => Some((
+            ToolCallStatus::Unknown,
+            crate::sentences::RESULT_UNKNOWN_GRANT_GONE.to_owned(),
+            None,
+        )),
         Recheck::Refuse(refusal) if call.started_at.is_some() => {
             let (content, error) = refusal.of_started(call.runs_on == RunsOn::Toolset);
             Some((
@@ -416,9 +430,9 @@ pub(crate) fn approved_refused(
     }
 }
 
-/// The unknown rules that need no re-check (brief 2.6): the result of a call that is final as it
+/// The unknown rules that need no re-check: the result of a call that is final as it
 /// is; `None`: the re-check, then [`retry_after`]. `stopped`: the run that made the call was
-/// stopped, which is final for the calls it left behind (review L3, 7A.92).
+/// stopped, which is final for the calls it left behind.
 pub(crate) fn unknown_is_final(
     stopped: bool,
     retries: u8,
@@ -449,8 +463,7 @@ pub(crate) enum Retry {
 }
 
 /// The unknown rules after the four re-checks, which come before a retry question is asked: a
-/// call that could not be run again is not asked about (review L1, 7A.90; dogfooding D7,
-/// 7A.120). `sent`: a toolset's call, whose earlier attempt was sent rather than started.
+/// call that could not be run again is not asked about. `sent`: a toolset's call, whose earlier attempt was sent rather than started.
 pub(crate) fn retry_after(
     found: Recheck,
     idempotent: bool,
@@ -463,6 +476,9 @@ pub(crate) fn retry_after(
             Retry::Told(content, error)
         }
         // No person ever approved a call a gate opened: it is not run again.
+        Recheck::GrantGone => {
+            Retry::Told(crate::sentences::RESULT_UNKNOWN_GRANT_GONE.to_owned(), None)
+        }
         Recheck::Asks if allowed_by == AllowedBy::Gate => {
             Retry::Told(RESULT_UNKNOWN.to_owned(), None)
         }
@@ -473,14 +489,14 @@ pub(crate) fn retry_after(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
     use serde_json::json;
     use stonetread_core::{QuestionBody, RunStatus, StoredRunRequest, ToolCallId};
+    use time::UtcDateTime;
 
     use super::*;
 
-    fn at() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default()
+    fn at() -> UtcDateTime {
+        time::macros::utc_datetime!(2027-01-15 08:00)
     }
 
     fn id() -> ToolCallId {
@@ -489,7 +505,7 @@ mod tests {
 
     fn call(status: ToolCallStatus, runs_on: RunsOn) -> ToolCallRecord {
         ToolCallRecord {
-            thread_id: "t".into(),
+            scope: "t".into(),
             tool_call_id: id(),
             run_id: "asking".into(),
             message_seq: 1,
@@ -523,7 +539,7 @@ mod tests {
             QuestionId::for_call(&id())
         };
         QuestionRecord {
-            thread_id: "t".into(),
+            scope: "t".into(),
             question_id,
             run_id: "asking".into(),
             agent: "a".into(),
@@ -546,7 +562,7 @@ mod tests {
     /// The run that finds the call; `continues` the run it carries on.
     fn run(continues: Option<&str>) -> RunRecord {
         RunRecord {
-            thread_id: "t".into(),
+            scope: "t".into(),
             run_id: "finder".into(),
             agent: "a".into(),
             status: RunStatus::Running,
@@ -651,6 +667,7 @@ mod tests {
                     by: minsu.clone(),
                     retry: false,
                     input: None,
+                    authorization: None,
                 }),
             ),
             (
@@ -675,6 +692,22 @@ mod tests {
                     by: minsu.clone(),
                     retry: false,
                     input: Some(json!("x")),
+                    authorization: None,
+                }),
+            ),
+            (
+                "an approved retry retains its original JSON null input",
+                waiting(
+                    Approved,
+                    Some(question(Input, true, Answered, reply(json!(null)))),
+                    Some(question(Retry, true, Answered, retry_answer(true))),
+                ),
+                &carrier,
+                Next::Start(Approval {
+                    by: minsu.clone(),
+                    retry: true,
+                    input: Some(json!(null)),
+                    authorization: None,
                 }),
             ),
             (
@@ -689,6 +722,7 @@ mod tests {
                     by: minsu.clone(),
                     retry: true,
                     input: None,
+                    authorization: None,
                 }),
             ),
             (

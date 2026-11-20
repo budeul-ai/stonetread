@@ -1,5 +1,8 @@
 //! `Subscriptions`, `Subscription`, `Frame`, `ThreadWatch` (output.md "구독"; api.md "메시지,
-//! run, 구독"; brief 2.7).
+//! run, 구독").
+
+#[path = "response.rs"]
+mod response;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -9,10 +12,9 @@ use std::time::Duration;
 
 use ag_ui::Event;
 use futures::{Stream, StreamExt};
-use serde_json::Value;
 use stonetread_core::{
-    Error, ErrorCode, MessageQuery, PendingQuestion, QuestionQuery, QuestionRecord, QuestionStatus,
-    Result, RunRef, Store, StoredEvent, Subscribe, SubscribeStart, ThreadId,
+    Error, ErrorCode, ExecutionScope, MessageQuery, PendingQuestion, QuestionQuery, QuestionRecord,
+    QuestionStatus, Result, RunRef, Store, StoredEvent, Subscribe, SubscribeStart, ThreadId,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -26,7 +28,7 @@ use crate::{GAP_WAIT, PAGE, READ_RETRIES, wire};
 pub struct Frame {
     /// The event sequence number the subscriber has applied everything up to once it has
     /// applied this frame: a stored event's own; `None` inside a catch-up, except its last
-    /// frame, which carries the position the catch-up brings the subscriber to (brief 6.17).
+    /// frame, which carries the position the catch-up brings the subscriber to.
     pub seq: Option<u64>,
     /// The event.
     pub event: Event,
@@ -73,11 +75,15 @@ impl Subscriptions {
 
     /// api.md `subscribe(&thread, Subscribe)`. The catch-up is read here; events after it are
     /// read as the subscription is polled. A deleted thread is `THREAD_DELETED`; an unknown one
-    /// is followed from nothing (brief 6.24).
-    pub async fn subscribe(&self, thread_id: &ThreadId, at: Subscribe) -> Result<Subscription> {
-        thread_id.validate()?;
-        if self.closed.is_cancelled() {
-            // A stream made now could say nothing useful (brief 2.7, 6.45).
+    /// is followed from nothing.
+    pub async fn subscribe(
+        &self,
+        thread_id: &ExecutionScope,
+        at: Subscribe,
+    ) -> Result<Subscription> {
+        let named = thread_id.validate_conversation()?.clone();
+        if self.closed.is_cancelled() || !self.tailer.is_ready() {
+            // A stream made now could say nothing useful.
             return Err(Error::shut_down());
         }
         let follow = self.tailer.follow(thread_id, true).await?;
@@ -104,7 +110,7 @@ impl Subscriptions {
             .collect();
         let delivery = Delivery {
             store: Arc::clone(&self.store),
-            thread_id: thread_id.clone(),
+            thread_id: named.clone(),
             follow,
             position,
             until_idle: at.ends_when_idle(),
@@ -112,19 +118,20 @@ impl Subscriptions {
             closed: self.closed.clone(),
         };
         Ok(Subscription {
-            thread_id: thread_id.clone(),
+            thread_id: named,
             frames: Box::pin(delivery.frames(frames)),
         })
     }
 
     /// api.md `watch(threads)`: one `ThreadUpdated` each time a thread's last event sequence
-    /// number rises above what was last yielded for it, from its head now (brief 6.27). A thread
+    /// number rises above what was last yielded for it, from its head now. A thread
     /// listed twice is watched once; a deleted thread is dropped and the watch goes on; a watch of
-    /// no threads stays open too (review F10). It reads only heads (review F7).
-    pub async fn watch(&self, thread_ids: Vec<ThreadId>) -> Result<ThreadWatch> {
-        for thread_id in &thread_ids {
-            thread_id.validate()?;
-        }
+    /// no threads stays open too. It reads only heads.
+    pub async fn watch(&self, thread_ids: Vec<ExecutionScope>) -> Result<ThreadWatch> {
+        let thread_ids = thread_ids
+            .iter()
+            .map(|scope| scope.validate_conversation().cloned())
+            .collect::<Result<Vec<_>>>()?;
         if self.closed.is_cancelled() {
             return Err(Error::shut_down());
         }
@@ -132,16 +139,20 @@ impl Subscriptions {
         let mut follows = Vec::new();
         for thread_id in thread_ids {
             if seen.insert(thread_id.clone()) {
-                let follow = self.tailer.follow(&thread_id, false).await?;
-                follows.push((thread_id, follow));
+                let follow = self
+                    .tailer
+                    .follow(&ExecutionScope::from(&thread_id), false)
+                    .await?;
+                let head = follow.head();
+                follows.push((thread_id, follow, head));
             }
         }
-        let each = follows.into_iter().map(|(thread_id, mut follow)| {
-            let mut last = follow.head().last_event_seq;
+        let each = follows.into_iter().map(|(thread_id, mut follow, mut head)| {
+            let mut last = head.last_event_seq;
             async_stream::stream! {
-                while let Some(head) = follow.changed().await {
+                loop {
                     if head.deleted {
-                        // Said once, then the thread is dropped from the watch (brief 2.7, 6.40).
+                        // Said once, then the thread is dropped from the watch.
                         let last_event_seq = head.last_event_seq.max(last);
                         yield ThreadUpdated { thread_id: thread_id.clone(), last_event_seq, deleted: true };
                         break;
@@ -150,6 +161,8 @@ impl Subscriptions {
                         last = head.last_event_seq;
                         yield ThreadUpdated { thread_id: thread_id.clone(), last_event_seq: last, deleted: false };
                     }
+                    let Some(next) = follow.changed().await else { break };
+                    head = next;
                 }
             }
             .boxed()
@@ -161,8 +174,9 @@ impl Subscriptions {
         let updates = async_stream::stream! {
             loop {
                 tokio::select! {
+                    biased;
                     () = closed.cancelled() => {
-                        // Once, then the end (brief 2.7).
+                        // Once, then the end.
                         yield Err(Error::shut_down());
                         break;
                     }
@@ -180,7 +194,7 @@ impl Subscriptions {
 
     /// api.md `shutdown()`: every subscription says why it closes (`stonetread.closing`, reason
     /// `shutdown`) at its next poll and ends; every watch yields `Err(SHUT_DOWN)` once and ends;
-    /// `subscribe` and `watch` afterwards are `Err(SHUT_DOWN)` (brief 2.7).
+    /// `subscribe` and `watch` afterwards are `Err(SHUT_DOWN)`.
     pub fn close(&self) {
         self.closed.cancel();
     }
@@ -189,8 +203,7 @@ impl Subscriptions {
 /// The events of one thread, in order (output.md "구독"). A stream: `next().await` is
 /// `Option<Result<Frame>>`.
 ///
-/// Cancel safe through both [`next`](Self::next) and `Stream::poll_next` (brief 2.7 "Cancel
-/// safety"): one state machine, kept in the subscription, holds the position, the frames read
+/// Cancel safe through both [`next`](Self::next) and `Stream::poll_next`: one state machine, kept in the subscription, holds the position, the frames read
 /// and not yet yielded, and any read or wait in progress; dropping a pending `next()` leaves it
 /// where it was, and the next call yields exactly the frame the dropped one would have.
 pub struct Subscription {
@@ -262,13 +275,14 @@ pub struct ThreadUpdated {
     pub thread_id: ThreadId,
     /// Its last event sequence number now.
     pub last_event_seq: u64,
-    /// The thread was deleted: this is its last update, and the watch drops it (brief 2.7).
+    /// The thread was deleted: this is its last update, and the watch drops it.
     pub deleted: bool,
 }
 
-// ---- where a subscription starts (brief 2.7; output.md "시작하는 방법"; rulings item 8) ----
+// ---- where a subscription starts (output.md "시작하는 방법") ----
 
 /// What the thread row said when the start was read.
+#[derive(Default)]
 struct Position {
     /// `H`: the last event sequence number, the position a `join` stands for.
     head: u64,
@@ -280,21 +294,21 @@ struct Position {
 
 /// Reads the store for a start and builds its catch-up; returns it with the position delivery
 /// goes on from. Only a `join` reads the conversation; an `after(n)` reads it only when its
-/// catch-up needs it (review F7).
+/// catch-up needs it.
 async fn start(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
     at: SubscribeStart,
 ) -> Result<(CatchUp, u64)> {
     match at {
         SubscribeStart::Beginning => {
-            let position = read_thread(store, thread_id).await?.0;
+            let position = read_position(store, thread_id).await?;
             let from = beginning(store, thread_id, &position).await?;
             Ok((CatchUp::default(), from))
         }
         SubscribeStart::After(n) => {
-            let position = read_thread(store, thread_id).await?.0;
-            // `n > H` and `n < P` are a `join` (output.md; brief 6.16).
+            let position = read_position(store, thread_id).await?;
+            // `n > H` and `n < P` are a `join` (output.md).
             if n <= position.head
                 && n >= position.pruned
                 && let Some(catch_up) = after(store, thread_id, n, &position).await?
@@ -307,47 +321,31 @@ async fn start(
     }
 }
 
-/// The thread row, its last message sequence number and its state: `THREAD_DELETED` for a
-/// deleted thread; zero for an unknown one.
-async fn read_thread(
-    store: &dyn Store,
-    thread_id: &ThreadId,
-) -> Result<(Position, u64, Option<Value>)> {
-    match store.thread(thread_id).await? {
-        None => Ok((
-            Position {
-                head: 0,
-                pruned: 0,
-                running: None,
-            },
-            0,
-            None,
-        )),
+/// Reads only the head for a replay: `THREAD_DELETED` for a deleted thread, zero for an
+/// unknown one.
+async fn read_position(store: &dyn Store, thread_id: &ExecutionScope) -> Result<Position> {
+    match store
+        .thread_heads(std::slice::from_ref(thread_id))
+        .await?
+        .pop()
+    {
+        None => Ok(Position::default()),
         Some(thread) if thread.deleted_at.is_some() => Err(deleted(thread_id)),
-        Some(thread) => Ok((
-            Position {
-                head: thread.last_event_seq,
-                pruned: thread.last_pruned_event_seq,
-                running: thread.running_run,
-            },
-            thread.last_message_seq,
-            thread.state,
-        )),
+        Some(thread) => Ok(Position {
+            head: thread.last_event_seq,
+            pruned: thread.last_pruned_event_seq,
+            running: thread.running_run,
+        }),
     }
 }
 
-/// The reads of a `join`: one `conversation` read, at one moment (core RD8; the lead's ruling A):
+/// The reads of a `join`: one `conversation` read, at one moment (core RD8):
 /// the thread row gives `H`, `P`, the running run and the state; the messages are the
 /// conversation and the `Applier`'s seed; the questions give the open interrupts and the cards.
 /// Every event of what it holds is at or below `H`; what is stored after it comes live.
-async fn read_stored(store: &dyn Store, thread_id: &ThreadId) -> Result<(Stored, Position)> {
+async fn read_stored(store: &dyn Store, thread_id: &ExecutionScope) -> Result<(Stored, Position)> {
     let Some(read) = conversation(store, thread_id).await? else {
-        let position = Position {
-            head: 0,
-            pruned: 0,
-            running: None,
-        };
-        return Ok((Stored::default(), position));
+        return Ok((Stored::default(), Position::default()));
     };
     let position = Position {
         head: read.thread.last_event_seq,
@@ -374,7 +372,10 @@ async fn read_stored(store: &dyn Store, thread_id: &ThreadId) -> Result<(Stored,
 }
 
 /// The thread's open interrupts: its pending questions that are interrupts.
-async fn open_interrupts(store: &dyn Store, thread_id: &ThreadId) -> Result<Vec<PendingQuestion>> {
+async fn open_interrupts(
+    store: &dyn Store,
+    thread_id: &ExecutionScope,
+) -> Result<Vec<PendingQuestion>> {
     let pending = QuestionQuery::new(thread_id).status(QuestionStatus::Pending);
     Ok(store
         .questions(&pending)
@@ -386,39 +387,52 @@ async fn open_interrupts(store: &dyn Store, thread_id: &ThreadId) -> Result<Vec<
 }
 
 /// `join`: the catch-up for `H`, and delivery from `H + 1`.
-async fn join(store: &dyn Store, thread_id: &ThreadId) -> Result<(CatchUp, u64)> {
+async fn join(store: &dyn Store, thread_id: &ExecutionScope) -> Result<(CatchUp, u64)> {
     let (stored, position) = read_stored(store, thread_id).await?;
     let head = position.head;
     let Some(running) = &position.running else {
-        return Ok((projection::join_idle(thread_id, head, &stored), head));
+        return Ok((
+            projection::join_idle(thread_id.validate_conversation()?, head, &stored),
+            head,
+        ));
     };
     let run = RunRef::new(thread_id.clone(), running.clone());
     let first = store.run(&run).await?.and_then(|run| run.first_event_seq);
     let Some(first) = first else {
-        // `start_run` always sets it (M-8): a missing run or `None` is a store fault (brief 2.7).
+        // `start_run` always sets it (M-8): a missing run or `None` is a store fault.
         tracing::error!(thread = %thread_id, run = %running, "the running run has no first event; the catch-up is made as for an idle thread");
-        return Ok((projection::join_idle(thread_id, head, &stored), head));
+        return Ok((
+            projection::join_idle(thread_id.validate_conversation()?, head, &stored),
+            head,
+        ));
     };
     // A running run's events are never pruned (core E1).
     let (events, refusals) = decoded(store, thread_id, first.saturating_sub(1), head).await?;
-    let mut catch_up = projection::join_running(thread_id, head, &stored, &events);
+    let mut catch_up =
+        projection::join_running(thread_id.validate_conversation()?, head, &stored, &events);
     catch_up.refusals.extend(refusals);
     Ok((catch_up, head))
 }
 
 /// `after(n)` with `P <= n <= H`: `Some` catch-up (possibly empty), or `None` when it becomes a
-/// `join` because the run open at `n` lost its `RUN_STARTED` to pruning (rulings item 8).
+/// `join` because the run open at `n` lost its `RUN_STARTED` to pruning.
 async fn after(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
     n: u64,
     position: &Position,
 ) -> Result<Option<CatchUp>> {
+    let next_seq = n.checked_add(1);
     let around = store
-        .events(thread_id, n.saturating_sub(1), Some(n + 1), 2)
+        .events(thread_id, n.saturating_sub(1), next_seq, 2)
         .await?;
+    // The first head read and this read are separate. A pruner can remove the cursor
+    // and its successor between them. Build the same snapshot as for an older cursor.
+    if around.is_empty() && n < position.head && n < read_position(store, thread_id).await?.pruned {
+        return Ok(None);
+    }
     let at_n = around.iter().find(|event| event.seq == n);
-    let next = around.iter().find(|event| event.seq == n + 1);
+    let next = around.iter().find(|event| Some(event.seq) == next_seq);
     let open = match next {
         Some(next) if next.event_type == "RUN_STARTED" => return Ok(Some(CatchUp::default())),
         Some(next) => next,
@@ -438,7 +452,7 @@ async fn after(
             let first = store.run(&run).await?.and_then(|run| run.first_event_seq);
             if first.is_none() {
                 // A run with an event at `n` has started, and `start_run` always sets its first
-                // event (M-8): a store fault, reported; the start becomes `join` (brief 2.7 step 6).
+                // event (M-8): a store fault, reported; the start becomes `join`.
                 tracing::error!(thread = %thread_id, run = %run_id, position = n, "a run with events has no first event; the start becomes join");
             }
             first
@@ -449,9 +463,20 @@ async fn after(
     };
     match first {
         Some(first) if first > position.pruned => {
-            let (events, refusals) = decoded(store, thread_id, first - 1, n).await?;
+            let (events, refusals) = match decoded(store, thread_id, first - 1, n).await {
+                Ok(range) => range,
+                Err(error) => {
+                    // The run may have been pruned while its replay was being paged in.
+                    if error.code() == ErrorCode::StoreFailed
+                        && first <= read_position(store, thread_id).await?.pruned
+                    {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+            };
             // First without a seed: only a run that answers an earlier run's call needs the
-            // conversation (J3, J6; brief 2.5, review F7). That first refusal is not a failure.
+            // conversation (J3, J6). That first refusal is not a failure.
             let mut reopened = projection::reopen(&[], &events);
             if reopened.unknown_id {
                 let query = MessageQuery::new(thread_id).visible_only();
@@ -467,31 +492,47 @@ async fn after(
             catch_up.refusals.extend(refusals);
             Ok(Some(catch_up))
         }
-        // The run lost its RUN_STARTED: replaying it would fail `OutOfOrder` (review J7).
+        // The run lost its RUN_STARTED: replaying it would fail `OutOfOrder`.
         _ => Ok(None),
     }
 }
 
-/// The last `RUN_STARTED` with a sequence number in `(pruned, n]`, looked for in the page that
-/// ends at `n`.
+/// The last `RUN_STARTED` with a sequence number in `(pruned, n]`, reading backwards one
+/// page at a time until its start or the pruning boundary.
 async fn nearest_run_started(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
     n: u64,
     pruned: u64,
 ) -> Result<Option<u64>> {
-    let from = n.saturating_sub(u64::from(PAGE)).max(pruned);
-    let events = store.events(thread_id, from, Some(n), PAGE).await?;
-    Ok(events
-        .iter()
-        .rev()
-        .find(|event| event.event_type == "RUN_STARTED")
-        .map(|event| event.seq))
+    let mut through = n;
+    while through > pruned {
+        let from = through.saturating_sub(u64::from(PAGE)).max(pruned);
+        let events = store
+            .event_page(thread_id, from, Some(through), PAGE, crate::PAGE_BYTES)
+            .await?;
+        if let Some(start) = events
+            .iter()
+            .rev()
+            .find(|event| event.event_type == "RUN_STARTED")
+        {
+            return Ok(Some(start.seq));
+        }
+        if events.is_empty() {
+            break;
+        }
+        through = from;
+    }
+    Ok(None)
 }
 
 /// `beginning`: from the first `RUN_STARTED` after `P`; the remainder of a run whose head was
-/// pruned is skipped (rulings item 8; review C5). Returns the position delivery goes on from.
-async fn beginning(store: &dyn Store, thread_id: &ThreadId, position: &Position) -> Result<u64> {
+/// pruned is skipped. Returns the position delivery goes on from.
+async fn beginning(
+    store: &dyn Store,
+    thread_id: &ExecutionScope,
+    position: &Position,
+) -> Result<u64> {
     if position.pruned == 0 {
         return Ok(0);
     }
@@ -514,13 +555,12 @@ async fn beginning(store: &dyn Store, thread_id: &ThreadId, position: &Position)
     Ok(position.head)
 }
 
-/// Events `(after, through]`, decoded, with the refusals of the ones that do not decode (review
-/// F15: a refusal of the catch-up, not a silent drop). The read must give every event of the
+/// Events `(after, through]`, decoded, with the refusals of the ones that do not decode (a refusal of the catch-up, not a silent drop). The read must give every event of the
 /// range: a short or gapped read is read once more, and if it is still short the start fails
 /// with `STORE_FAILED`.
 async fn decoded(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
     after: u64,
     through: u64,
 ) -> Result<(Vec<Event>, Vec<String>)> {
@@ -543,12 +583,12 @@ async fn decoded(
         )));
     }
     let mut events = Vec::new();
-    let mut refusals = Vec::new();
+    let refusals = Vec::new();
     for stored in stored {
         let seq = stored.seq;
         match Logged::read(thread_id, &stored).1 {
             Some(event) => events.push(event),
-            None => refusals.push(format!("event {seq} does not decode")),
+            None => return Err(Error::store(format!("event {seq} does not decode"))),
         }
     }
     Ok((events, refusals))
@@ -557,7 +597,7 @@ async fn decoded(
 /// Events `(after, through]` in pages.
 async fn range(
     store: &dyn Store,
-    thread_id: &ThreadId,
+    thread_id: &ExecutionScope,
     after: u64,
     through: u64,
 ) -> Result<Vec<StoredEvent>> {
@@ -574,7 +614,7 @@ async fn range(
     Ok(events)
 }
 
-// ---- delivering (output.md "보내는 규칙은 하나다"; brief 2.7 "Delivering", "until_idle") ----
+// ---- delivering (output.md "보내는 규칙은 하나다") ----
 
 struct Delivery {
     store: Arc<dyn Store>,
@@ -595,7 +635,7 @@ enum Next {
     End,
 }
 
-/// Why a subscription closes, when it says so (brief 2.7 "Closing for a reason").
+/// Why a subscription closes, when it says so.
 #[derive(Debug, Clone, Copy)]
 enum Closing {
     Shutdown,
@@ -624,9 +664,9 @@ fn leaves_open(open: bool, event: &Event) -> bool {
 enum Page {
     /// Frames to yield, in order; the position moves past each as it is yielded.
     Frames(Vec<Arc<Logged>>),
-    /// The events after the position were pruned: the subscription ends (brief 6.21).
+    /// The events after the position were pruned: the subscription ends.
     Pruned,
-    /// The next event is missing and not pruned (review F8).
+    /// The next event is missing and not pruned.
     Gap,
 }
 
@@ -637,7 +677,7 @@ impl Delivery {
     fn frames(mut self, catch_up: Vec<Frame>) -> impl Stream<Item = Result<Frame>> + Send {
         async_stream::stream! {
             let mut yielded = false;
-            // Whether the frames delivered leave a run open: where a closing stands (brief 2.7).
+            // Whether the frames delivered leave a run open: where a closing stands.
             let mut open = false;
             for frame in catch_up {
                 if self.closed.is_cancelled() {
@@ -652,7 +692,7 @@ impl Delivery {
             }
             // Since when the next event has been missing although it is not pruned.
             let mut gap_since: Option<tokio::time::Instant> = None;
-            loop {
+            'deliver: loop {
                 if self.closed.is_cancelled() {
                     for frame in self.closing(Closing::Shutdown, open, yielded).await {
                         yield Ok(frame);
@@ -661,7 +701,11 @@ impl Delivery {
                 }
                 let head = self.follow.head();
                 if self.position < head.last_event_seq {
-                    let read = retrying(|| self.follow.read(self.position, PAGE)).await;
+                    let read = tokio::select! {
+                        biased;
+                        () = self.closed.cancelled() => continue,
+                        read = retrying(|| self.follow.read(self.position, PAGE)) => read,
+                    };
                     let logged = match read {
                         Ok(logged) => logged,
                         Err(error) => {
@@ -670,6 +714,10 @@ impl Delivery {
                         }
                     };
                     match self.page(logged, &head) {
+                        Page::Gap | Page::Pruned if head.deleted => {
+                            for frame in self.closing(Closing::ThreadDeleted, open, yielded).await { yield Ok(frame); }
+                            return;
+                        }
                         Page::Pruned => {
                             tracing::info!(thread = %self.thread_id, position = self.position, "the subscriber's next event was pruned; the subscription ends");
                             return;
@@ -691,8 +739,11 @@ impl Delivery {
                         Page::Frames(logged) => {
                             gap_since = None;
                             for logged in logged {
-                                self.position = logged.seq;
+                                if self.closed.is_cancelled() {
+                                    continue 'deliver;
+                                }
                                 if let Some(event) = logged.event() {
+                                    self.position = logged.seq;
                                     yielded = true;
                                     open = leaves_open(open, &event);
                                     yield Ok(Frame {
@@ -701,9 +752,8 @@ impl Delivery {
                                         payload: Some(Arc::clone(&logged.text)),
                                     });
                                 } else {
-                                    // It cannot be a typed frame: skipped for the subscriber
-                                    // (brief 6.23).
-                                    tracing::warn!(thread = %self.thread_id, seq = logged.seq, "a stored event that does not decode is skipped");
+                                    yield Err(Error::store(format!("invalid stored event at sequence {}; last safe cursor {}", logged.seq, self.position)));
+                                    return;
                                 }
                             }
                         }
@@ -711,13 +761,13 @@ impl Delivery {
                     continue;
                 }
                 // Caught up with what the tailer has read.
-                if head.stuck {
-                    // The tailer waits at a hole that is not pruning (review F8).
+                if head.stuck && !head.deleted {
+                    // The tailer waits at a hole that is not pruning.
                     yield Err(gap_error(&self.thread_id, self.position));
                     return;
                 }
                 if head.deleted {
-                    // A deleted thread's subscriptions say so and end (review Q5; brief 2.7).
+                    // A deleted thread's subscriptions say so and end.
                     for frame in self.closing(Closing::ThreadDeleted, open, yielded).await {
                         yield Ok(frame);
                     }
@@ -727,17 +777,22 @@ impl Delivery {
                     let since = self.follow.want_idle();
                     if head.idle.is_some_and(|(cycle, idle)| idle && cycle > since) {
                         if !yielded {
-                            // An `until_idle` subscription never ends empty (brief 2.7, review Q2).
-                            let open = match open_interrupts(self.store.as_ref(), &self.thread_id).await {
+                            // An `until_idle` subscription never ends empty.
+                            let interrupts = match open_interrupts(self.store.as_ref(), &ExecutionScope::from(&self.thread_id)).await {
                                 Ok(open) => open,
                                 Err(error) => {
                                     yield Err(error);
                                     return;
                                 }
                             };
-                            let events = projection::catch_up_run(&self.thread_id, self.position, &open);
+                            let events = projection::catch_up_run(&self.thread_id, self.position, &interrupts);
                             let count = events.len();
                             for (index, event) in events.into_iter().enumerate() {
+                                if self.closed.is_cancelled() {
+                                    continue 'deliver;
+                                }
+                                yielded = true;
+                                open = leaves_open(open, &event);
                                 yield Ok(Frame {
                                     seq: (index + 1 == count).then_some(self.position),
                                     event,
@@ -756,11 +811,11 @@ impl Delivery {
         }
     }
 
-    /// The frames that say why the subscription closes (brief 2.7, 6.44): inside a run its own
+    /// The frames that say why the subscription closes: inside a run its own
     /// frames left open, the `CUSTOM` alone with the position; else a closing run that restates
     /// the open interrupts (none for a deleted thread, which the stop closed). A subscription
     /// that has yielded nothing sends the closing run: the standard client refuses a response
-    /// whose first event is not `RUN_STARTED` (REPORT.md X2). For `shutdown`, a failed read of
+    /// whose first event is not `RUN_STARTED` (docs/reference/agui-client-probes.md X2). For `shutdown`, a failed read of
     /// the interrupts sends nothing: a `RUN_FINISHED` without them would clear them on screen.
     async fn closing(&self, why: Closing, open: bool, yielded: bool) -> Vec<Frame> {
         let closing = Event::custom(
@@ -773,7 +828,12 @@ impl Delivery {
             let interrupts = match why {
                 Closing::ThreadDeleted => Vec::new(),
                 Closing::Shutdown => {
-                    match open_interrupts(self.store.as_ref(), &self.thread_id).await {
+                    match open_interrupts(
+                        self.store.as_ref(),
+                        &ExecutionScope::from(&self.thread_id),
+                    )
+                    .await
+                    {
                         Ok(interrupts) => interrupts,
                         Err(error) => {
                             tracing::warn!(thread = %self.thread_id, %error, "the open interrupts could not be read; the stream ends without its closing run");
@@ -845,8 +905,7 @@ fn gap_error(thread_id: &ThreadId, position: u64) -> Error {
     ))
 }
 
-/// A subscription's read, tried again three times (50, 200, 800 ms); then `STORE_FAILED`
-/// (brief 6.22).
+/// A subscription's read, tried again three times (50, 200, 800 ms); then `STORE_FAILED`.
 async fn retrying<T, F, Fut>(mut read: F) -> Result<T>
 where
     F: FnMut() -> Fut,

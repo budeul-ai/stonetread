@@ -1,23 +1,26 @@
 //! `Questions`, the half that writes from outside a run: answers with their checks, client tool
 //! results, people's messages, expiry and stop (overview.md "`Questions`의 run 밖의 반"; runtime.md
 //! "`receive`가 저장하는 것", "누가 답할 수 있는가"; storage.md "답"), and the half a run uses to
-//! leave questions: pure builders of `NewQuestion`s and cards (phase 4 brief 2.8). The writes are
+//! leave questions: pure builders of `NewQuestion`s and cards. The writes are
 //! the port's (`post_question`) and the finish's (`RunFinish::questions`).
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use serde_json::Value;
 
-use crate::limits;
-use std::collections::HashMap;
-
 use stonetread_core::{
-    Answer, AnswerKind, Author, CancelOutcome, CancelTarget, ClientToolResult, ClosedQuestions,
-    DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, EventTranslator, ExpiredQuestion, InputOutcome,
-    MayAnswerFn, Message, QuestionId, QuestionKind, QuestionQuery, QuestionRecord, QuestionStatus,
-    Result, RunId, RunRef, Store, ThreadId, ThreadInput, ThreadMoment, ToolSpec,
+    AgentKey, Answer, AnswerKind, Author, CancelOutcome, CancelTarget, ClientToolResult,
+    ClosedQuestions, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, EventTranslator, ExecutionScope,
+    ExpiredQuestion, InputOutcome, MayAnswerFn, Message, MessageId, QuestionId, QuestionKind,
+    QuestionMessage, QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunRef, Store,
+    ThreadInput, ThreadMoment, ToolSpec,
 };
+
+use crate::limits;
 
 pub(crate) struct Questions {
     store: Arc<dyn Store>,
@@ -29,7 +32,7 @@ pub(crate) struct Questions {
 /// What `receive`, `append`, `answer` and `submit_tool_results` hand over: what arrived from
 /// outside a run.
 pub(crate) struct OutsideInput {
-    pub(crate) thread_id: ThreadId,
+    pub(crate) scope: ExecutionScope,
     /// Who sent it. `None` for `submit_tool_results`, and for `append`, whose messages carry
     /// their own authors.
     pub(crate) by: Option<Author>,
@@ -39,16 +42,16 @@ pub(crate) struct OutsideInput {
     /// `receive` and `append`: skip; `answer`: fail.
     pub(crate) closed: ClosedQuestions,
     /// The screen's client tools, `receive` only: the queued runs this input picks or makes take
-    /// them (D1b, 7A.93). `None` from `answer`, `append` and `submit_tool_results`: those runs
+    /// them (D1b). `None` from `answer`, `append` and `submit_tool_results`: those runs
     /// inherit at their start.
     pub(crate) client_tools: Option<Vec<ToolSpec>>,
 }
 
 impl OutsideInput {
     /// Nothing yet, from nobody: no answers, results, messages or client tools.
-    pub(crate) fn new(thread_id: &ThreadId, closed: ClosedQuestions) -> Self {
+    pub(crate) fn new(scope: &ExecutionScope, closed: ClosedQuestions) -> Self {
         Self {
-            thread_id: thread_id.clone(),
+            scope: scope.clone(),
             by: None,
             answers: Vec::new(),
             tool_results: Vec::new(),
@@ -84,8 +87,23 @@ impl Questions {
     /// The checks, then one `record_input` (storage.md "답": "전부 쓰거나 하나도 쓰지 않는다").
     /// The answers skipped by the checks are in the outcome's `skipped`.
     pub(crate) async fn record(&self, input: OutsideInput) -> Result<InputOutcome> {
+        let (input, skipped) = self.prepare(input).await?;
+        let plan = |moment: &ThreadMoment| self.translator.news(moment);
+        let mut outcome = self.store.record_input(input, &plan).await?;
+        for id in skipped {
+            if !outcome.skipped.contains(&id) {
+                outcome.skipped.push(id);
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        input: OutsideInput,
+    ) -> Result<(ThreadInput, Vec<QuestionId>)> {
         let OutsideInput {
-            thread_id,
+            scope,
             by,
             answers,
             tool_results,
@@ -97,7 +115,7 @@ impl Questions {
         // 1. Every question the answers, the messages and the client tool results name, in one
         // read.
         let questions = self
-            .named(&thread_id, &answers, &messages, &tool_results)
+            .named(&scope, &answers, &messages, &tool_results)
             .await?;
 
         // 2 and 3. Closed questions are skipped or fail the call; an answer to a question that
@@ -108,15 +126,20 @@ impl Questions {
             replies,
             mut checks,
         } = sort(&questions, answers, by.as_ref(), closed)?;
-        checks.extend(message_answers(&questions, &messages, by.as_ref()));
+        let ordinary = classify_messages(&questions, &messages, by.as_ref(), &mut checks);
 
         // 4 and 5, answer by answer: may this person answer, and was remembering offered.
         for check in &checks {
             self.check_may_answer(check).await?;
             check_remember(check)?;
+            if let AnswerKind::Reply(value) = &check.answer.kind
+                && let Some(schema) = &check.question.body.response_schema
+            {
+                stonetread_core::limits::check_schema_value(schema, value)?;
+            }
         }
         // 4b. With the application's `may_answer` and a person named, a client tool result is
-        // checked like an answer; without either it is not (the phase 3 brief's 2.8, 7A.61).
+        // checked like an answer; without either it is not.
         if let (Some(may_answer), Some(by)) = (&self.may_answer, &by) {
             for result in &tool_results {
                 let id = QuestionId::for_call(&result.tool_call_id);
@@ -124,17 +147,14 @@ impl Questions {
                     continue;
                 };
                 let answer = Answer::reply(id, Value::String(result.content.clone()));
-                if !matches!(
-                    may_answer(&question.to_pending(), &answer, by).await,
-                    Ok(true)
-                ) {
+                if !hook_allows(may_answer.as_ref(), question, &answer, by).await {
                     return Err(not_allowed(question, Some(by)));
                 }
             }
         }
 
-        // A client's result is cut as a server tool's is (2.13, 7A.82), at the limit of the agent
-        // whose run made the call: one read of that run (dogfooding S12, 7A.123).
+        // A client's result is cut as a server tool's is, at the limit of the agent
+        // whose run made the call: one read of that run.
         let mut by_run: HashMap<RunId, usize> = HashMap::new();
         let mut cut = Vec::with_capacity(tool_results.len());
         for mut result in tool_results {
@@ -149,7 +169,7 @@ impl Questions {
                         *limit
                     } else {
                         let run = RunRef {
-                            thread_id: thread_id.clone(),
+                            scope: scope.clone(),
                             run_id: run_id.clone(),
                         };
                         let limit = self
@@ -171,29 +191,24 @@ impl Questions {
             cut.push(result);
         }
         let tool_results = cut;
-        // Every field set: `ThreadInput::new`'s 60 s clock is not the engine's (brief 2.2).
-        let mut input = ThreadInput::new(thread_id)
+        // Every field set: `ThreadInput::new`'s 60 s clock is not the engine's.
+        let mut input = ThreadInput::new(scope)
             .answers(kept)
             .tool_results(tool_results)
-            .messages(replies.into_iter().chain(messages))
+            .reply_messages(replies)
+            .messages(messages)
             .closed(closed)
             .client_tool_timeout(self.client_tool_timeout);
         input.by = by;
         input.client_tools = client_tools;
-        let plan = |moment: &ThreadMoment| self.translator.news(moment);
-        let mut outcome = self.store.record_input(input, &plan).await?;
-        for id in skipped {
-            if !outcome.skipped.contains(&id) {
-                outcome.skipped.push(id);
-            }
-        }
-        Ok(outcome)
+        input.question_messages.extend(ordinary);
+        Ok((input, skipped))
     }
 
     /// The questions the answers and the messages name.
     async fn named(
         &self,
-        thread_id: &ThreadId,
+        scope: &ExecutionScope,
         answers: &[Answer],
         messages: &[Message],
         tool_results: &[ClientToolResult],
@@ -218,7 +233,7 @@ impl Questions {
             return Ok(Vec::new());
         }
         self.store
-            .questions(&QuestionQuery::new(thread_id).ids(ids))
+            .questions(&QuestionQuery::new(scope).ids(ids))
             .await
     }
 
@@ -229,10 +244,7 @@ impl Questions {
             return Err(not_allowed(question, None));
         };
         let allowed = match &self.may_answer {
-            Some(may_answer) => matches!(
-                may_answer(&question.to_pending(), &check.answer, by).await,
-                Ok(true)
-            ),
+            Some(may_answer) => hook_allows(may_answer.as_ref(), question, &check.answer, by).await,
             None => default_may_answer(question, by),
         };
         if allowed {
@@ -254,19 +266,19 @@ impl Questions {
     /// `expire_question` with the news plan.
     pub(crate) async fn expire(
         &self,
-        thread_id: &ThreadId,
+        scope: &ExecutionScope,
         question_id: &QuestionId,
     ) -> Result<Option<ExpiredQuestion>> {
         let plan = |moment: &ThreadMoment| self.translator.news(moment);
         self.store
-            .expire_question(thread_id, question_id, self.client_tool_timeout, &plan)
+            .expire_question(scope, question_id, self.client_tool_timeout, &plan)
             .await
     }
 
     /// `delete_thread` with the news plan.
-    pub(crate) async fn delete_thread(&self, thread_id: &ThreadId) -> Result<CancelOutcome> {
+    pub(crate) async fn delete_thread(&self, scope: &ExecutionScope) -> Result<CancelOutcome> {
         let plan = |moment: &ThreadMoment| self.translator.news(moment);
-        self.store.delete_thread(thread_id, &plan).await
+        self.store.delete_thread(scope, &plan).await
     }
 }
 
@@ -287,7 +299,7 @@ fn pending<'q>(questions: &'q [QuestionRecord], id: &QuestionId) -> Option<&'q Q
         .find(|question| &question.question_id == id && question.status == QuestionStatus::Pending)
 }
 
-/// Checks 2 and 3 of brief 2.8, answer by answer.
+/// Checks permission and the submitted choice for each answer.
 fn sort<'q>(
     questions: &'q [QuestionRecord],
     answers: Vec<Answer>,
@@ -302,7 +314,7 @@ fn sort<'q>(
     };
     for answer in answers {
         let Some(question) = pending(questions, &answer.question_id) else {
-            // An unknown question is treated as a closed one (brief 7A.34).
+            // An unknown question is treated as a closed one.
             match closed {
                 ClosedQuestions::Skip => {
                     sorted.skipped.push(answer.question_id);
@@ -323,7 +335,7 @@ fn sort<'q>(
             && question.kind == QuestionKind::Input
             && matches!(answer.kind, AnswerKind::Approve)
         {
-            // 3b: an input is answered with a reply or a rejection (review L12, 7A.85).
+            // 3b: an input is answered with a reply or a rejection.
             return Err(Error::invalid_argument(format!(
                 "question `{}` asks for input: it is answered with a reply or a refusal, not an approval",
                 question.question_id
@@ -356,27 +368,50 @@ fn sort<'q>(
     Ok(sorted)
 }
 
-/// A message that names a pending question that does not wait answers it; any other is an
-/// ordinary message (core A7).
-fn message_answers<'q>(
+/// A linked message may answer only a question which was checked before the transaction.
+fn classify_messages<'q>(
     questions: &'q [QuestionRecord],
     messages: &[Message],
     by: Option<&Author>,
-) -> Vec<Check<'q>> {
-    messages
-        .iter()
-        .filter_map(|message| {
-            let question = pending(questions, message.question_id.as_ref()?)?;
-            (!question.blocking).then(|| Check {
+    checks: &mut Vec<Check<'q>>,
+) -> BTreeMap<(Option<AgentKey>, MessageId), QuestionMessage> {
+    let mut ordinary = BTreeMap::new();
+    let mut classified = HashSet::new();
+    for message in messages {
+        let Some(id) = message.question_id.as_ref() else {
+            continue;
+        };
+        // K4 stores only the first message with this identity. Later copies must not
+        // change how that message is stored, even if they instead name a closed question.
+        let first = classified.insert((&message.for_agent, &message.id));
+        if let Some(question) = pending(questions, id).filter(|q| !q.blocking) {
+            checks.push(Check {
                 question,
-                answer: Answer::reply(
-                    question.question_id.clone(),
-                    Value::String(message.content.clone()),
-                ),
+                answer: Answer::reply(id.clone(), Value::String(message.content.clone())),
                 answerer: message.author.clone().or_else(|| by.cloned()),
-            })
-        })
-        .collect()
+            });
+        } else if first {
+            ordinary.insert(
+                (message.for_agent.clone(), message.id.clone()),
+                QuestionMessage::Ordinary,
+            );
+        }
+    }
+    ordinary
+}
+
+async fn hook_allows(
+    may_answer: &MayAnswerFn,
+    question: &QuestionRecord,
+    answer: &Answer,
+    by: &Author,
+) -> bool {
+    matches!(
+        AssertUnwindSafe(async { may_answer(&question.to_pending(), answer, by).await })
+            .catch_unwind()
+            .await,
+        Ok(Ok(true))
+    )
 }
 
 /// The default rule when the application gave none (runtime.md "누가 답할 수 있는가";
@@ -395,7 +430,7 @@ fn default_may_answer(question: &QuestionRecord, by: &Author) -> bool {
 }
 
 /// Remembering is offered only by an approval whose body offers a key, and taken only with
-/// `Approve` (core A4; brief 7A.30).
+/// `Approve` (core A4).
 fn check_remember(check: &Check<'_>) -> Result<()> {
     if check.answer.remember.is_none() {
         return Ok(());
@@ -428,7 +463,7 @@ fn not_allowed(question: &QuestionRecord, by: Option<&Author>) -> Error {
     )
 }
 
-// ---- the in-run half: builders (phase 4 brief 2.8) ----
+// ---- the in-run half: builders ----
 
 /// What a question of a call shows of the call.
 pub(crate) struct CallShown<'a> {
@@ -438,6 +473,7 @@ pub(crate) struct CallShown<'a> {
     pub(crate) toolset: Option<&'a str>,
     pub(crate) account: Option<&'a str>,
     pub(crate) account_owner: Option<&'a Author>,
+    pub(crate) authorization: Option<&'a str>,
 }
 
 /// An approval (`input == false`) or a gate's input for a call: blocking, gating the call. The
@@ -454,7 +490,7 @@ pub(crate) fn gate_question(
         None
     } else {
         ask.offer().cloned().map(|mut offer| {
-            // Beyond the store's maximum is "never" in practice (2.12, 7A.81).
+            // Beyond the store's maximum is "never" in practice.
             offer.expires_in = offer
                 .expires_in
                 .map(|after| limits::duration("a remember offer's expiry", after));
@@ -486,6 +522,7 @@ pub(crate) fn gate_question(
             account: call.account.map(str::to_owned),
             account_owner: call.account_owner.cloned(),
             remember,
+            authorization_fingerprint: call.authorization.map(str::to_owned),
         },
         expires_in: ask
             .expires_in
@@ -592,6 +629,7 @@ pub(crate) fn retry(
             toolset: call.toolset.map(str::to_owned),
             account: call.account.map(str::to_owned),
             account_owner: call.account_owner.cloned(),
+            authorization_fingerprint: call.authorization.map(str::to_owned),
             ..stonetread_core::QuestionBody::default()
         },
         expires_in: question_timeout,

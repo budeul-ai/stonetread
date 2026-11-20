@@ -1,5 +1,5 @@
-//! The binding's tokio runtime (brief 2.9), the awaitables it hands to Python (brief 2.2), and
-//! the end of the process (ruling P2): once the interpreter begins to exit, no thread of this
+//! The binding's tokio runtime, the awaitables it hands to Python, and
+//! the end of the process: once the interpreter begins to exit, no thread of this
 //! runtime enters Python.
 //!
 //! Every entry into Python from a thread of the runtime goes through [`with_python`], which
@@ -10,7 +10,7 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -42,11 +42,36 @@ const EXIT_BOUND: Duration = Duration::from_secs(1);
 static RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static RESOLVE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
-/// Starts the runtime; the module's import calls it once.
-pub(crate) fn init() -> PyResult<()> {
+// Claim the process before taking any lock: a fork while the first thread builds Tokio
+// must never leave the child waiting for that vanished thread.
+static PID: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn forked() -> bool {
+    let pid = PID.load(Ordering::Acquire);
+    pid != 0 && pid != std::process::id()
+}
+
+#[pyfunction(name = "_check_process")]
+pub(crate) fn check_process() -> PyResult<()> {
+    if forked() {
+        Err(PyRuntimeError::new_err(
+            "stonetread: the framework's runtime was started before this process was forked; create stores, providers and Runtimes after the fork, for example in the worker's startup, and do not preload them",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn handle() -> PyResult<&'static Handle> {
+    let pid = std::process::id();
+    let _ = PID.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire);
+    check_process()?;
+    if let Some(handle) = HANDLE.get() {
+        return Ok(handle);
+    }
     let mut slot = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
-    if HANDLE.get().is_some() {
-        return Ok(());
+    if let Some(handle) = HANDLE.get() {
+        return Ok(handle);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -55,22 +80,9 @@ pub(crate) fn init() -> PyResult<()> {
         .map_err(|error| {
             PyRuntimeError::new_err(format!("the tokio runtime could not start: {error}"))
         })?;
-    let _ = HANDLE.set(runtime.handle().clone());
+    let handle = HANDLE.get_or_init(|| runtime.handle().clone());
     *slot = Some(runtime);
-    Ok(())
-}
-
-/// The runtime's handle: to spawn on it, or to enter it where a constructor needs a tokio
-/// context.
-pub(crate) fn handle() -> &'static Handle {
-    // The module's import ran `init`, which sets it, before any other code of the module.
-    #[allow(
-        clippy::expect_used,
-        reason = "set by the module's import, before anything else"
-    )]
-    HANDLE
-        .get()
-        .expect("the module's import starts the runtime")
+    Ok(handle)
 }
 
 /// Whether the interpreter has begun to exit.
@@ -78,7 +90,7 @@ pub(crate) fn finalizing() -> bool {
     FINALIZING.load(Ordering::SeqCst)
 }
 
-/// Runs `f` with the GIL, from any thread that is not attached to Python (a thread of the
+/// Runs `f` attached to the interpreter, from any thread not yet attached (a thread of the
 /// runtime, a drop on one), unless the interpreter has begun to exit: then `None`, and Python is
 /// not touched.
 pub(crate) fn with_python<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> Option<R> {
@@ -163,8 +175,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// An `asyncio.Future` of the running loop that resolves to `fut`'s value, converted by
-/// `convert` with the GIL on a blocking thread (a worker of the runtime never waits for the
-/// GIL). Cancelling it drops `fut`. While the program exits it is `ShutDownError` at once,
+/// `convert` while attached to Python on a blocking thread. Cancelling it drops `fut`. While the program exits it is `ShutDownError` at once,
 /// since nothing would resolve it.
 pub(crate) fn awaitable<T, F>(
     py: Python<'_>,
@@ -178,6 +189,7 @@ where
     if finalizing() {
         return Err(exiting(py));
     }
+    let runtime = handle()?;
     let event_loop = running_loop(py)?;
     let future = event_loop.call_method0(pyo3::intern!(py, "create_future"))?;
     let (cancel, cancelled) = oneshot::channel();
@@ -188,7 +200,7 @@ where
         },),
     )?;
     let target = (event_loop.unbind(), future.clone().unbind());
-    handle().spawn(async move {
+    runtime.spawn(async move {
         let outcome = match AssertUnwindSafe(until_cancelled(fut, cancelled))
             .catch_unwind()
             .await
@@ -222,13 +234,16 @@ where
     Ok(future)
 }
 
-/// Stops the runtime before the interpreter is torn down (ruling P2): sets the flag, waits for
+/// Stops the runtime before the interpreter is torn down: sets the flag, waits for
 /// the threads inside Python to leave and shuts the runtime down, both within [`EXIT_BOUND`],
 /// with the GIL released so that the threads waiting for it can finish. The `atexit` hook of
 /// `stonetread._runtime` calls it after it stopped every live Runtime's engine.
 #[pyfunction]
 #[pyo3(name = "_finalize")]
 pub(crate) fn finalize(py: Python<'_>) {
+    if forked() || PID.load(Ordering::Acquire) == 0 {
+        return;
+    }
     FINALIZING.store(true, Ordering::SeqCst);
     let runtime = RUNTIME
         .lock()

@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Gate, NewGrant, QuestionKind, RunsOn, Skill, ThreadId, ToolCall, ToolCallStatus,
-    ToolSpec, tools::ask_user,
+    AllowedBy, ExecutionScope, GateDecision, NewGrant, QuestionKind, RunsOn, Skill, ToolCall,
+    ToolCallStatus, ToolSpec, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::tools::{counting, schema, send_mail, transfer};
@@ -28,7 +28,7 @@ fn refused(reason: &str) -> String {
     )
 }
 
-async fn run_for_minsu(h: &Harness, t: &ThreadId, agent: &str) -> stonetread_core::RunResult {
+async fn run_for_minsu(h: &Harness, t: &ExecutionScope, agent: &str) -> stonetread_core::RunResult {
     h.a()
         .engine
         .run(
@@ -70,7 +70,7 @@ async fn a_refused_call_runs_nothing_asks_nobody_and_the_run_goes_on() {
         refused("한 번에 1,000만 원을 넘게 보낼 수 없다")
     )));
     // A sentence the framework stored as the call's result is its result, not a stand-in
-    // (D25, the lead's ruling 3).
+    // (D25).
     assert_eq!(
         result_mark(&model.requests()[1], call.tool_call_id.as_str()),
         None
@@ -122,7 +122,7 @@ async fn the_app_gate_sees_the_whole_call() {
             .agent(agent("a").toolset(notion()).build().unwrap())
             .gate(move |call, cx| {
                 log.lock().unwrap().push((call, cx));
-                Ok(Gate::Open)
+                Ok(GateDecision::Open)
             }),
     )
     .await;
@@ -135,7 +135,7 @@ async fn the_app_gate_sees_the_whole_call() {
     assert_eq!(call.toolset.as_deref(), Some("notion"));
     assert_eq!(call.account.as_deref(), Some("jiyoung@acme"));
     assert_eq!(call.account_owner, Some(person("jiyoung")));
-    assert_eq!(cx.thread_id(), &t);
+    assert_eq!(cx.scope(), &t);
     assert_eq!(cx.agent().as_str(), "a");
     assert_eq!(cx.requested_by(), Some(&person("minsu")));
     assert_eq!(cx.approved_by(), None);
@@ -171,7 +171,7 @@ async fn every_kind_of_call_passes_the_app_gate() {
                     .build()
                     .unwrap(),
             )
-            .gate(|_call, _cx| Ok(Gate::deny("앱이 막는다"))),
+            .gate(|_call, _cx| Ok(GateDecision::deny("앱이 막는다"))),
     )
     .await;
     let t = thread("t");
@@ -220,14 +220,14 @@ async fn a_toolset_tool_asks_by_default() {
     assert_eq!(model.remaining(), 0);
 }
 
-async fn opened_search() -> (Harness, ThreadId, TestToolset) {
+async fn opened_search() -> (Harness, ExecutionScope, TestToolset) {
     let docs = TestToolset::new("docs", vec![toolset_tool("search", &["query"])])
         .account("team@acme")
         .gate(|tool, _cx| {
             if tool.name() == "search" {
-                Gate::Open
+                GateDecision::Open
             } else {
-                Gate::approval("ok?")
+                GateDecision::approval("ok?")
             }
         });
     let model = ScriptedProvider::new()
@@ -271,7 +271,7 @@ async fn an_app_gate_question_offering_remember_is_looked_up_in_grants() {
         1,
         Parts::new(&model)
             .agent(agent("a").tool(tool).build().unwrap())
-            .gate(|_call, _cx| Ok(Gate::approval("배포할까요?").remember("deploy:site"))),
+            .gate(|_call, _cx| Ok(GateDecision::approval("배포할까요?").remember("deploy:site"))),
     )
     .await;
     let t = thread("t");
@@ -299,7 +299,7 @@ async fn a_gate_that_offers_an_invalid_key_refuses_the_call() {
         .description("Asks with a bad key.")
         .input_schema(schema(&[]))
         .function(|_cx, _args| async move { Ok::<_, stonetread_core::ToolError>("ran") })
-        .gate(|_args, _cx| Gate::approval("ok?").remember("has space"));
+        .gate(|_args, _cx| GateDecision::approval("ok?").remember("has space"));
     let (long, _) = counting("long");
     let model = ScriptedProvider::new()
         .then(Reply::call("spaced", json!({})).and_call("long", json!({})))
@@ -310,9 +310,9 @@ async fn a_gate_that_offers_an_invalid_key_refuses_the_call() {
             .agent(agent("a").tool(spaced).tool(long).build().unwrap())
             .gate(|call, _cx| {
                 if call.name == "long" {
-                    Ok(Gate::approval("ok?").remember("k".repeat(129)))
+                    Ok(GateDecision::approval("ok?").remember("k".repeat(129)))
                 } else {
-                    Ok(Gate::Open)
+                    Ok(GateDecision::Open)
                 }
             }),
     )
@@ -343,9 +343,9 @@ async fn a_tools_approval_and_its_gate_give_the_stricter() {
             .function(|_cx, _args| async move { Ok::<_, stonetread_core::ToolError>("ran") })
             .approval()
             .gate(|args, _cx| match args["mode"].as_str() {
-                Some("input") => Gate::input("어느 쪽?", json!({"type": "string"})),
-                Some("deny") => Gate::deny("안 된다"),
-                _ => Gate::Open,
+                Some("input") => GateDecision::input("어느 쪽?", json!({"type": "string"})),
+                Some("deny") => GateDecision::deny("안 된다"),
+                _ => GateDecision::Open,
             })
     };
     let model = ScriptedProvider::new()

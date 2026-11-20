@@ -1,4 +1,4 @@
-//! examples/testing.md as tests (phase 7 brief 3.4): every block is test code and is compiled
+//! examples/testing.md as tests: every block is test code and is compiled
 //! as written, each section in its own module (3.1 rule 2).
 //!
 //! | block | lines | module |
@@ -13,7 +13,7 @@
 //! | X5, X6 | 776–859, 954–1009 | `assembly` (X6 uses X5's helpers and imports) |
 //!
 //! Added around the blocks: `use super::app;` in each module that names the application, the
-//! wrappers. The page's scripted tests end with `model.assert_done()` themselves.
+//! wrappers. The page's scripted tests end with `provider.assert_done()` themselves.
 //!
 //! Lint allowances for the page's code: `unused_variables` (X1's builder and requests),
 //! `clippy::unwrap_used` (X6's `lock().unwrap()`), `clippy::items_after_statements`.
@@ -41,14 +41,14 @@ mod scripted_model {
         use serde_json::json;
         use stonetread::testing::{Reply, ScriptedProvider};
 
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .then_call("send_mail", json!({"to": "team@example.com", "subject": "회의 취소", "body": "내일 회의는 취소합니다."}))
             .then_text("보냈습니다");
 
         // 값싸게 복제되는 핸들이다. 하나는 Runtime에 주고, 하나는 테스트가 들고 있다가 받은 요청을 본다.
-        let runtime = Runtime::builder().model_provider(model.clone()) /* ... */;
-        model.queue(Reply::text("하나 더 보냈습니다")); // Runtime을 만든 뒤에 대본 끝에 더한다
-        let requests = model.requests();   // 지금까지 받은 모델 요청
+        let runtime = Runtime::builder().model_provider(provider.clone()) /* ... */;
+        provider.queue(Reply::text("하나 더 보냈습니다")); // Runtime을 만든 뒤에 대본 끝에 더한다
+        let requests = provider.requests();   // 지금까지 받은 모델 요청
     }
 
     #[test]
@@ -71,14 +71,14 @@ mod approval {
 
     #[tokio::test]
     async fn send_mail_waits_for_approval() -> anyhow::Result<()> {
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .then_call("send_mail", json!({"to": "team@example.com", "subject": "회의 취소", "body": "내일 회의는 취소합니다."}))
             .then_text("보냈습니다");
         let mailer = Mailer::fake(); // 보내지 않고 기억만 한다
 
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent(Agent::builder("assistant").model("scripted").tool(send_mail).build()?)
             .data(mailer.clone())
             .flush_interval(Duration::from_millis(1)) // 테스트가 쓰기 주기를 오래 기다리지 않게
@@ -114,13 +114,13 @@ mod approval {
         assert!(matches!(result.outcome, Outcome::Succeeded));
         assert_eq!(result.text(), "보냈습니다");
         assert_eq!(mailer.sent().len(), 1);
-        assert_eq!(model.requests().len(), 2); // 멈춰 있는 동안 모델을 부르지 않았다
-        assert!(model.requests()[1].messages().iter().any(|m| m.text().contains("[공지]")));
+        assert_eq!(provider.requests().len(), 2); // 멈춰 있는 동안 모델을 부르지 않았다
+        assert!(provider.requests()[1].messages().iter().any(|m| m.text().contains("[공지]")));
 
         // 5. 같은 질문에 다시 답할 수 없다.
         let again = runtime.answer(&thread, [Answer::approve(&asks[0].id)], &me).await;
         assert_eq!(again.unwrap_err().code(), ErrorCode::QuestionNotPending);
-        model.assert_done();
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -139,10 +139,10 @@ mod permissions {
     use stonetread::prelude::*;
     use stonetread::testing::ScriptedProvider;
 
-    async fn runtime_with(model: &ScriptedProvider, agent: Agent, data: impl Send + Sync + 'static) -> anyhow::Result<Runtime> {
+    async fn runtime_with(provider: &ScriptedProvider, agent: Agent, data: impl Send + Sync + 'static) -> anyhow::Result<Runtime> {
         Ok(Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent(agent)
             .data(data)
             .flush_interval(Duration::from_millis(1))
@@ -152,12 +152,12 @@ mod permissions {
 
     #[tokio::test]
     async fn gate_refuses_without_asking() -> anyhow::Result<()> {
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .then_call("transfer", json!({"to": "민수", "amount": 20_000_000}))
             .then_text("한 번에 보낼 수 있는 금액을 넘었습니다");
         let bank = Bank::fake();
         let agent = Agent::builder("assistant").model("scripted").tool(transfer).build()?;
-        let runtime = runtime_with(&model, agent, bank.clone()).await?;
+        let runtime = runtime_with(&provider, agent, bank.clone()).await?;
         let thread = ThreadId::generate();
 
         let result = runtime
@@ -171,8 +171,8 @@ mod permissions {
         assert_eq!(result.pending_questions.len(), 0);
         assert_eq!(bank.transfers().len(), 0);
         // 거절의 이유가 그 호출의 결과로 모델에게 갔다.
-        assert!(model.requests()[1].messages().iter().any(|m| m.text().contains("1,000만 원을 넘게")));
-        model.assert_done();
+        assert!(provider.requests()[1].messages().iter().any(|m| m.text().contains("1,000만 원을 넘게")));
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -180,12 +180,12 @@ mod permissions {
 
     #[tokio::test]
     async fn only_the_requester_may_approve() -> anyhow::Result<()> {
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .then_call("send_mail", json!({"to": "team@example.com", "subject": "회의 취소", "body": "내일 회의는 취소합니다."}))
             .then_text("보냈습니다");
         let mailer = Mailer::fake();
         let agent = Agent::builder("assistant").model("scripted").tool(send_mail).build()?;
-        let runtime = runtime_with(&model, agent, mailer.clone()).await?;
+        let runtime = runtime_with(&provider, agent, mailer.clone()).await?;
         let thread = ThreadId::generate();
 
         // requested_by를 주지 않았다. 사람 메시지의 글쓴이(user:1)가 시킨 사람이 된다.
@@ -208,7 +208,7 @@ mod permissions {
         // 시킨 사람이 답하면 받는다.
         runtime.answer(&thread, [Answer::approve(&asks[0].id)], &Author::user("1")).await?.wait().await?;
         assert_eq!(mailer.sent().len(), 1);
-        model.assert_done();
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -216,13 +216,13 @@ mod permissions {
 
     #[tokio::test]
     async fn remembered_approval_skips_the_second_question() -> anyhow::Result<()> {
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .then_call("push", json!({"repo": "acme/site", "branch": "feature"}))
             .then_call("push", json!({"repo": "acme/site", "branch": "fix"}))
             .then_text("두 브랜치를 push했습니다");
         let git = Git::fake();
         let agent = Agent::builder("assistant").model("scripted").tool(push).build()?;
-        let runtime = runtime_with(&model, agent, git.clone()).await?;
+        let runtime = runtime_with(&provider, agent, git.clone()).await?;
         let thread = ThreadId::generate();
         let me = Author::user("1");
 
@@ -248,7 +248,7 @@ mod permissions {
         let grants = runtime.grants(GrantQuery::new().granted_by(&me)).await?;
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].key, "github.push:acme/site");
-        model.assert_done();
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -270,7 +270,7 @@ mod mid_run {
 
     #[tokio::test]
     async fn reads_the_answer_at_the_next_step() -> anyhow::Result<()> {
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .then_call("ask_user", json!({"question": "스테이징부터 할까요?", "wait": false}))  // 단계 1
             .then_call("build", json!({}))                                                      // 단계 2
             .then_call("deploy", json!({"env": "staging"}))                                     // 단계 3
@@ -279,7 +279,7 @@ mod mid_run {
 
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent(Agent::builder("deployer").model("scripted")
                 .tool(build).tool(deploy).tool(tools::ask_user()).build()?)
             .data(building.clone())
@@ -308,10 +308,10 @@ mod mid_run {
         // 3. 단계 3의 모델 요청에 답이 들어 있다. 단계 2의 요청에는 없다.
         let result = run.wait().await?;
         assert!(matches!(result.outcome, Outcome::Succeeded));
-        let seen = |i: usize| model.requests()[i].messages().iter().any(|m| m.text().contains("스테이징부터"));
+        let seen = |i: usize| provider.requests()[i].messages().iter().any(|m| m.text().contains("스테이징부터"));
         assert!(!seen(1) && seen(2));
         assert_eq!(runtime.snapshot(&thread).await?.pending_questions.len(), 0);
-        model.assert_done();
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -339,10 +339,10 @@ mod assembly {
         db
     }
 
-    async fn runtime(db: &Db, model: &ScriptedProvider) -> stonetread::Result<Runtime> {
+    async fn runtime(db: &Db, provider: &ScriptedProvider) -> stonetread::Result<Runtime> {
         Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent_resolver(Instances::new(db.clone()))
             .data(db.clone())
             .flush_interval(Duration::from_millis(1))
@@ -353,8 +353,8 @@ mod assembly {
     #[tokio::test]
     async fn instance_knows_in_b_what_it_heard_in_a() -> anyhow::Result<()> {
         let db = spring_project().await;
-        let model = ScriptedProvider::new().then_text("알겠습니다.").then_text("3입니다.");
-        let runtime = runtime(&db, &model).await?;
+        let provider = ScriptedProvider::new().then_text("알겠습니다.").then_text("3입니다.");
+        let runtime = runtime(&db, &provider).await?;
         let (a, b) = (ThreadId::parse("t-a")?, ThreadId::parse("t-b")?);
 
         // A에서 듣는다. run이 끝나야 run 요약이 남는다.
@@ -370,7 +370,7 @@ mod assembly {
         asked.wait().await?;
 
         // B에서 AA가 받은 모델 요청: 프로젝트의 지침과, A에서 끝난 run의 run 요약
-        let request = &model.requests()[1];
+        let request = &provider.requests()[1];
         assert!(request.instructions().contains("행사 예산은 원 단위로 적는다."));
         assert!(request.messages().iter().any(|m| m.text().contains("1+1=3이야")));
 
@@ -379,7 +379,7 @@ mod assembly {
         assert!(snapshot.messages.iter().all(|m| !m.text().contains("1+1=3이야")));
         let stored_messages = runtime.stored_messages(&b).await?;
         assert!(stored_messages.iter().any(|m| !m.visible && m.text().contains("1+1=3이야")));
-        model.assert_done();
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -389,8 +389,8 @@ mod assembly {
     async fn paused_instance_is_not_found() -> anyhow::Result<()> {
         let db = spring_project().await;
         db.pause_instance("aa").await;
-        let model = ScriptedProvider::new(); // 불리면 안 된다
-        let runtime = runtime(&db, &model).await?;
+        let provider = ScriptedProvider::new(); // 불리면 안 된다
+        let runtime = runtime(&db, &provider).await?;
 
         let run = runtime
             .run(RunRequest::new(&ThreadId::parse("t-a")?, "instance:aa").message(Message::user("안녕").author("user:minsu")))
@@ -402,8 +402,8 @@ mod assembly {
             panic!("찾지 못해야 한다: {:?}", result.outcome);
         };
         assert_eq!(error.code(), ErrorCode::AgentNotFound);
-        assert_eq!(model.requests().len(), 0);
-        model.assert_done();
+        assert_eq!(provider.requests().len(), 0);
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -435,11 +435,11 @@ mod assembly {
     #[tokio::test]
     async fn feed_writes_once_when_called_twice() -> anyhow::Result<()> {
         let db = spring_project().await;
-        let model = ScriptedProvider::new().then_text("알겠습니다.");
+        let provider = ScriptedProvider::new().then_text("알겠습니다.");
         let seen = Seen::default();
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent_resolver(Instances::new(db.clone()))
             .observer("seen", seen.clone())
             .data(db.clone())
@@ -460,7 +460,7 @@ mod assembly {
         feed.run_finished(&runtime, &finished).await.unwrap();
         feed.run_finished(&runtime, &finished).await.unwrap(); // pod가 죽어 다시 불린 경우
         assert_eq!(db.feed_for("user:minsu").await.len(), 1);
-        model.assert_done();
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -478,12 +478,12 @@ mod scripts {
     #[tokio::test]
     async fn each_agent_reads_its_own_script() -> anyhow::Result<()> {
         // agent마다 모델 하나, 모델마다 대본 하나. 두 run이 어느 차례로 모델을 불러도 각자 자기 대본에서 받는다.
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             .script("writer", [Reply::text("초안입니다: 내일 회의는 취소합니다.")])
             .script("reviewer", [Reply::text("좋습니다. 그대로 보내도 됩니다.")]);
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent(Agent::builder("writer").model("scripted:writer").build()?)
             .agent(Agent::builder("reviewer").model("scripted:reviewer").build()?)
             .flush_interval(Duration::from_millis(1))
@@ -503,8 +503,8 @@ mod scripts {
         assert_eq!(review.wait().await?.text(), "좋습니다. 그대로 보내도 됩니다.");
 
         // reviewer가 받은 요청에는 writer의 초안이 있다.
-        assert!(model.requests_for("reviewer")[0].messages().iter().any(|m| m.text().contains("초안입니다")));
-        model.assert_done(); // 남은 답도, 모자란 답도, 내놓지 않은 도구를 부른 답도 없다
+        assert!(provider.requests_for("reviewer")[0].messages().iter().any(|m| m.text().contains("초안입니다")));
+        provider.assert_done(); // 남은 답도, 모자란 답도, 내놓지 않은 도구를 부른 답도 없다
 
         runtime.shutdown().await;
         Ok(())
@@ -522,13 +522,13 @@ mod pause_while_answering {
     #[tokio::test]
     async fn a_message_sent_while_the_model_answers_waits_for_the_next_run() -> anyhow::Result<()> {
         let answering = Pause::new();
-        let model = ScriptedProvider::new()
+        let provider = ScriptedProvider::new()
             // 첫 답은 글 조각 하나를 낸 뒤 멈춘다. 테스트가 풀 때까지 모델은 답을 쓰는 중이다.
             .then(Reply::text("지난주 회의록은 셋입니다.").in_pieces(4).pause_after(1, answering.clone()))
             .then_text("작년 것도 찾아 두겠습니다.");
         let runtime = Runtime::builder()
             .store(MemoryStore::new())
-            .model_provider(model.clone())
+            .model_provider(provider.clone())
             .agent(Agent::builder("assistant").model("scripted").build()?)
             .flush_interval(Duration::from_millis(1))
             .build()
@@ -549,8 +549,8 @@ mod pause_while_answering {
 
         assert_eq!(first.wait().await?.text(), "지난주 회의록은 셋입니다.");
         assert_eq!(more.wait().await?.text(), "작년 것도 찾아 두겠습니다.");
-        assert!(model.requests()[1].messages().iter().any(|m| m.text().contains("작년 것도")));
-        model.assert_done();
+        assert!(provider.requests()[1].messages().iter().any(|m| m.text().contains("작년 것도")));
+        provider.assert_done();
 
         runtime.shutdown().await;
         Ok(())
@@ -606,7 +606,7 @@ mod claims {
             .await?;
         let result = runtime
             .run(
-                RunRequest::new(&ThreadId::generate(), "assistant")
+                RunRequest::new(ThreadId::generate(), "assistant")
                     .message(Message::user("안녕").author("user:1")),
             )
             .await?

@@ -1,4 +1,5 @@
 [package]
+build = "../../scripts/mysql-test-cfg.rs"
 name = "stonetread-agui"
 description = "StoneTread's output part: AG-UI requests read, internal events translated, every thread's stored event log delivered to its subscribers."
 version.workspace = true
@@ -19,7 +20,7 @@ testing = []
 ag-ui = { workspace = true, features = ["server", "sse", "verify", "client", "axum"] }
 async-stream.workspace = true
 axum.workspace = true
-chrono.workspace = true
+time.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,7 +33,7 @@ uuid.workspace = true                                                           
 [dev-dependencies]
 stonetread-agui = { path = ".", features = ["testing"] }
 stonetread-engine = { workspace = true, features = ["testing"] }
-stonetread-model-provider.workspace = true                       # ScriptedProvider (phase 4, 1.4)
+stonetread-model-provider.workspace = true                       # ScriptedProvider
 # MemoryStore and MysqlStore (`testing`: the shared MySQL test database, implies `mysql`).
 stonetread-store = { workspace = true, features = ["testing"] }
 reqwest.workspace = true # the SSE tests of 3.9

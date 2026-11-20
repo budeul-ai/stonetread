@@ -3,36 +3,38 @@
 use std::collections::HashMap;
 
 use stonetread_core::{
-    AgentKey, CompactionRecord, Error, ErrorCode, MessageQuery, ModelCallRecord, QuestionQuery,
-    QuestionRecord, QuestionStatus, Result, Role, RunQuery, RunRecord, RunRef, RunStatus,
-    RunSummary, RunSummaryQuery, RunsOn, StoredConversation, StoredEvent, StoredMessage,
-    ThreadHead, ThreadId, ThreadRecord, ToolCall, ToolCallQuery, ToolCallRecord,
-    split_toolset_tool,
+    AgentKey, CompactionRecord, Error, ErrorCode, ExecutionScope, MessageQuery, ModelCallRecord,
+    QuestionQuery, QuestionRecord, QuestionStatus, Result, Role, RunQuery, RunRecord, RunRef,
+    RunStatus, RunSummary, RunSummaryQuery, RunsOn, StoredConversation, StoredEvent, StoredMessage,
+    ThreadHead, ThreadRecord, ToolCall, ToolCallQuery, ToolCallRecord, split_toolset_tool,
 };
 
-use super::state::{ThreadState, World};
+use super::state::{ScopeState, World};
 
-pub(super) fn thread(world: &World, thread_id: &ThreadId) -> Option<ThreadRecord> {
+pub(super) fn thread(world: &World, scope: &ExecutionScope) -> Option<ThreadRecord> {
     world
-        .threads
-        .get(thread_id)
-        .map(|thread| thread.rows.thread.clone())
+        .scopes
+        .get(scope)
+        .and_then(|thread| thread.rows.thread_record())
 }
 
 /// RD8: one moment, under the world's lock.
-pub(super) fn conversation(world: &World, thread_id: &ThreadId) -> Result<StoredConversation> {
-    let Some(state) = world.threads.get(thread_id) else {
-        return Err(Error::thread_not_found(thread_id));
+pub(super) fn conversation(world: &World, scope: &ExecutionScope) -> Result<StoredConversation> {
+    let Some(state) = world.scopes.get(scope) else {
+        return Err(Error::thread_not_found(scope));
     };
-    if state.rows.thread.deleted_at.is_some() {
+    let Some(thread) = state.rows.thread_record() else {
+        return Err(Error::thread_not_found(scope));
+    };
+    if thread.deleted_at.is_some() {
         return Err(Error::new(
             ErrorCode::ThreadDeleted,
-            format!("thread `{thread_id}` is deleted"),
+            format!("thread `{scope}` is deleted"),
         ));
     }
-    let visible = MessageQuery::new(thread_id.clone()).visible_only();
+    let visible = MessageQuery::new(scope.clone()).visible_only();
     Ok(StoredConversation {
-        thread: state.rows.thread.clone(),
+        thread,
         messages: messages(world, &visible),
         questions: state
             .rows
@@ -45,30 +47,25 @@ pub(super) fn conversation(world: &World, thread_id: &ThreadId) -> Result<Stored
     })
 }
 
-pub(super) fn thread_heads(world: &World, thread_ids: &[ThreadId]) -> Vec<ThreadHead> {
+pub(super) fn thread_heads(world: &World, thread_ids: &[ExecutionScope]) -> Vec<ThreadHead> {
     thread_ids
         .iter()
-        .filter_map(|thread_id| world.threads.get(thread_id))
+        .filter_map(|scope| world.scopes.get(scope))
         .map(|thread| {
-            let record = &thread.rows.thread;
+            let record = &thread.rows;
             ThreadHead {
-                thread_id: record.thread_id.clone(),
+                scope: record.scope.clone(),
                 last_event_seq: record.last_event_seq,
                 last_pruned_event_seq: record.last_pruned_event_seq,
                 running_run: record.running_run.clone(),
-                deleted_at: record.deleted_at,
+                deleted_at: record.conversation.as_ref().and_then(|row| row.deleted_at),
             }
         })
         .collect()
 }
 
 pub(super) fn run(world: &World, run: &RunRef) -> Option<RunRecord> {
-    world
-        .threads
-        .get(&run.thread_id)?
-        .rows
-        .run(&run.run_id)
-        .cloned()
+    world.scopes.get(&run.scope)?.rows.run(&run.run_id).cloned()
 }
 
 /// X4: of these runs, the running ones whose stop was asked for.
@@ -84,7 +81,7 @@ pub(super) fn cancel_requests(world: &World, runs: &[RunRef]) -> Vec<RunRef> {
 }
 
 pub(super) fn runs(world: &World, query: &RunQuery) -> Vec<RunRecord> {
-    let Some(thread) = world.threads.get(&query.thread_id) else {
+    let Some(thread) = world.scopes.get(&query.scope) else {
         return Vec::new();
     };
     // Made order (the rows are kept in it), or by `input_through_seq` from the highest, the
@@ -116,7 +113,7 @@ pub(super) fn runs(world: &World, query: &RunQuery) -> Vec<RunRecord> {
 /// Messages in order (RD1), of the roles asked for (RD7), with an assistant message's tool
 /// calls filled back in from their rows (storage.md "tool call이 어떻게 허용됐는가").
 pub(super) fn messages(world: &World, query: &MessageQuery) -> Vec<StoredMessage> {
-    let Some(thread) = world.threads.get(&query.thread_id) else {
+    let Some(thread) = world.scopes.get(&query.scope) else {
         return Vec::new();
     };
     let log = &thread.log.messages;
@@ -150,7 +147,7 @@ pub(super) fn messages(world: &World, query: &MessageQuery) -> Vec<StoredMessage
         .collect()
 }
 
-fn calls_by_message(thread: &ThreadState) -> HashMap<u64, Vec<ToolCall>> {
+fn calls_by_message(thread: &ScopeState) -> HashMap<u64, Vec<ToolCall>> {
     let mut calls: HashMap<u64, Vec<ToolCall>> = HashMap::new();
     for call in &thread.rows.tool_calls {
         let mut made = ToolCall::new(
@@ -174,7 +171,7 @@ fn calls_by_message(thread: &ThreadState) -> HashMap<u64, Vec<ToolCall>> {
 }
 
 pub(super) fn tool_calls(world: &World, query: &ToolCallQuery) -> Vec<ToolCallRecord> {
-    let Some(thread) = world.threads.get(&query.thread_id) else {
+    let Some(thread) = world.scopes.get(&query.scope) else {
         return Vec::new();
     };
     let agent_of = |call: &ToolCallRecord| -> Option<&AgentKey> {
@@ -204,7 +201,7 @@ pub(super) fn tool_calls(world: &World, query: &ToolCallQuery) -> Vec<ToolCallRe
 }
 
 pub(super) fn questions(world: &World, query: &QuestionQuery) -> Vec<QuestionRecord> {
-    let Some(thread) = world.threads.get(&query.thread_id) else {
+    let Some(thread) = world.scopes.get(&query.scope) else {
         return Vec::new();
     };
     thread
@@ -236,12 +233,12 @@ pub(super) fn questions(world: &World, query: &QuestionQuery) -> Vec<QuestionRec
 
 pub(super) fn latest_compaction(
     world: &World,
-    thread_id: &ThreadId,
+    scope: &ExecutionScope,
     agent: &AgentKey,
 ) -> Option<CompactionRecord> {
     world
-        .threads
-        .get(thread_id)?
+        .scopes
+        .get(scope)?
         .rows
         .compactions
         .iter()
@@ -251,7 +248,7 @@ pub(super) fn latest_compaction(
 }
 
 pub(super) fn model_calls(world: &World, run: &RunRef) -> Vec<ModelCallRecord> {
-    let Some(thread) = world.threads.get(&run.thread_id) else {
+    let Some(thread) = world.scopes.get(&run.scope) else {
         return Vec::new();
     };
     thread
@@ -265,12 +262,12 @@ pub(super) fn model_calls(world: &World, run: &RunRef) -> Vec<ModelCallRecord> {
 
 pub(super) fn events(
     world: &World,
-    thread_id: &ThreadId,
+    scope: &ExecutionScope,
     after_seq: u64,
     through_seq: Option<u64>,
     count: u32,
 ) -> Vec<StoredEvent> {
-    let Some(thread) = world.threads.get(thread_id) else {
+    let Some(thread) = world.scopes.get(scope) else {
         return Vec::new();
     };
     let log = &thread.log.events;
@@ -283,10 +280,42 @@ pub(super) fn events(
         .collect()
 }
 
+pub(super) fn event_page(
+    world: &World,
+    scope: &ExecutionScope,
+    after: u64,
+    through: Option<u64>,
+    count: u32,
+    budget: usize,
+) -> Vec<StoredEvent> {
+    let Some(thread) = world.scopes.get(scope) else {
+        return vec![];
+    };
+    let log = &thread.log.events;
+    let start = log.partition_point(|row| row.seq <= after);
+    let mut bytes = 0_usize;
+    log[start..]
+        .iter()
+        .take(count as usize)
+        .enumerate()
+        .take_while(|(i, row)| {
+            bytes = bytes.saturating_add(row.payload.to_string().len());
+            through.is_none_or(|end| row.seq <= end) && (*i == 0 || bytes <= budget)
+        })
+        .map(|(_, row)| row.clone())
+        .collect()
+}
+
 /// Newest first. A list of threads is a scope: an empty one matches nothing.
 pub(super) fn run_summaries(world: &World, query: &RunSummaryQuery) -> Vec<RunSummary> {
     let mut found: Vec<(u64, RunSummary)> = Vec::new();
-    for (thread_id, thread) in &world.threads {
+    for (scope, thread) in &world.scopes {
+        let Some(thread_id) = scope.conversation_id() else {
+            continue;
+        };
+        if thread.rows.conversation.is_none() {
+            continue;
+        }
         if let Some(threads) = &query.threads
             && !threads.contains(thread_id)
         {

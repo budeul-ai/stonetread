@@ -1,4 +1,4 @@
-//! examples/operations.md as tests (phase 7 brief 3.4).
+//! examples/operations.md as tests.
 //!
 //! | block | lines | placed |
 //! | --- | --- | --- |
@@ -6,8 +6,8 @@
 //! | O1b | 148–161 | `operations_block_store_choice()`, the store chosen at run time (memory without `DATABASE_URL`) |
 //! | O2 | 189–196 | `tests/example_server.rs`, the server's shutdown |
 //! | O3 | 308–315 | `tests/app/operations.rs` |
-//! | O4 | 354–359 | `operations_block_4(start, thread)`, each expression as `let _ = ..;` (a fragment) |
-//! | O5 | 416–423 | `operations_block_5(start)`, `let _ = ..;` (a fragment) |
+//! | O4 | 354–359 | `operations_block_4(start, thread)`, each expression as `let _ =..;` (a fragment) |
+//! | O5 | 416–423 | `operations_block_5(start)`, `let _ =..;` (a fragment) |
 //!
 //! Lint allowances for the page's code: `dead_code` (O1 is not run).
 //!
@@ -56,7 +56,7 @@ async fn operations_block_1(db: Db) -> anyhow::Result<()> {
         .client_tool_timeout(Duration::from_secs(60))
         .model_provider(
             qwen_cloud()?
-                // Qwen Cloud는 context window를 알려 주지 않는다. 압축 시점을 정하려면 넣어야 한다.
+                // 이 예제는 모델 창을 131,072토큰으로 가정한다. 모델 사양을 생략하면 기본값은 32,000이다.
                 .model("qwen3.7-plus", ModelSpec::new().context_window(131_072).output_speed(OutputSpeed::chars_per_sec(60)))
                 .model("qwen3.6-flash", ModelSpec::new().context_window(131_072)),
         )
@@ -151,7 +151,7 @@ async fn the_settings_of_the_page(store: impl Store, db: Db) -> anyhow::Result<R
         .client_tool_timeout(Duration::from_secs(60))
         .model_provider(
             OpenAiCompatible::new("qwen", "http://127.0.0.1:9/v1", "not-a-key")? // changed: line 49
-                // Qwen Cloud는 context window를 알려 주지 않는다. 압축 시점을 정하려면 넣어야 한다.
+                // 이 예제는 모델 창을 131,072토큰으로 가정한다. 모델 사양을 생략하면 기본값은 32,000이다.
                 .model("qwen3.7-plus", ModelSpec::new().context_window(131_072).output_speed(OutputSpeed::chars_per_sec(60)))
                 .model("qwen3.6-flash", ModelSpec::new().context_window(131_072)),
         )
@@ -177,6 +177,10 @@ async fn the_settings_of_the_page_build_on_memory() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn the_settings_of_the_page_build_on_mysql() -> anyhow::Result<()> {
     let Some(database) = stonetread_store::testing::TestDatabase::create("st_facade").await else {
@@ -271,7 +275,9 @@ async fn shutdown_ends_subscriptions_first_then_releases_runs() -> stonetread::R
     });
     // The subscription ends while shutdown still waits for the held tool.
     within("the subscription to end", async {
-        while watching.next().await.is_some() {}
+        while let Some(frame) = watching.next().await {
+            frame.expect("shutdown closes the subscription cleanly");
+        }
     })
     .await;
     assert!(!shutting.is_finished(), "shutdown waits for the tool");
@@ -411,6 +417,10 @@ async fn a_dead_pods_run_is_taken_over_by_the_other_runtime() -> stonetread::Res
     a_dead_pods_run_is_taken_over(store.clone(), store.clone(), store, clock).await
 }
 
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
 #[tokio::test]
 async fn a_dead_pods_run_is_taken_over_by_the_other_runtime_on_mysql() -> stonetread::Result<()> {
     let clock = ClockOffset::new();
@@ -577,16 +587,16 @@ async fn the_speed_is_found_in_run_agent_model_runtime_order() -> stonetread::Re
 
     // Each row of the page's table: the run, and the characters each written delta holds.
     let rows: [(RunRequest, usize); 4] = [
-        (RunRequest::new(&ThreadId::generate(), "nodeul"), 4),
-        (RunRequest::new(&ThreadId::generate(), "search"), 6),
-        (RunRequest::new(&ThreadId::generate(), "flash"), 24),
+        (RunRequest::new(ThreadId::generate(), "nodeul"), 4),
+        (RunRequest::new(ThreadId::generate(), "search"), 6),
+        (RunRequest::new(ThreadId::generate(), "flash"), 24),
         (
-            RunRequest::new(&ThreadId::generate(), "nodeul").output_speed(OutputSpeed::Unlimited),
+            RunRequest::new(ThreadId::generate(), "nodeul").output_speed(OutputSpeed::Unlimited),
             24,
         ),
     ];
     for (request, chars) in rows {
-        let thread = request.thread_id.clone();
+        let scope = request.scope.clone();
         let agent = request.agent.clone();
         let run = runtime
             .run(request.message(Message::user("써 줘").author("user:1")))
@@ -610,7 +620,7 @@ async fn the_speed_is_found_in_run_agent_model_runtime_order() -> stonetread::Re
         .await;
         // The deltas as written, one per write cycle.
         let deltas: Vec<usize> = store
-            .events(&thread, 0, None, 1_000)
+            .events(&scope, 0, None, 1_000)
             .await?
             .into_iter()
             .filter(|event| event.payload["type"] == "TEXT_MESSAGE_CONTENT")
