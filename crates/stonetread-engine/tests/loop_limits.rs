@@ -15,9 +15,9 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::limits::{MAX_DURATION, MAX_PAYLOAD_BYTES};
 use stonetread_core::{
-    Answer, Compaction, CompactionOutput, ContextPolicy, ErrorCode, GateDecision, ModelError,
-    ModelProvider, ModelRequest, ModelSpec, ModelStream, Question, Remember, SummaryPolicy, Tool,
-    ToolCallStatus, ToolError, ToolEvent,
+    Answer, Compaction, CompactionOutput, ContextPolicy, ErrorCode, ModelError, ModelProvider,
+    ModelRequest, ModelSpec, ModelStream, PermissionDecision, Question, Remember, SummaryPolicy,
+    Tool, ToolCallStatus, ToolError, ToolEvent,
 };
 use stonetread_engine::Engine;
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
@@ -167,7 +167,7 @@ async fn an_account_label_too_long_fails_at_assembly_and_refuses_later() {
 #[tokio::test]
 async fn an_expiry_beyond_the_maximum_is_taken_as_the_maximum() {
     let asking = counting("ask").0.gate(|_args, _cx| {
-        GateDecision::approval("해도 될까요?")
+        PermissionDecision::approval("해도 될까요?")
             .remember("ask:all")
             .remember_expires_in(Duration::MAX)
             .expires_in(Duration::MAX)
@@ -347,7 +347,7 @@ async fn invalid_raw_tool_arguments_are_refused_before_either_gate_or_body() {
         1,
         one(&model, agent("a").tool(tool).build().unwrap()).gate(move |_, _| {
             called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(GateDecision::Open)
+            Ok(PermissionDecision::Open)
         }),
     )
     .await;
@@ -518,7 +518,7 @@ async fn offered_with(
 ) -> (Vec<String>, stonetread_core::Outcome, ScriptedProvider) {
     let mut listed = tools;
     listed.push(toolset_tool("fine", &[]));
-    let ext = TestToolset::new("ext", listed).gate(|_tool, _cx| GateDecision::Open);
+    let ext = TestToolset::new("ext", listed).gate(|_tool, _cx| PermissionDecision::Open);
     let model = ScriptedProvider::new()
         .then_call("ext__fine", json!({}))
         .then_text("끝났습니다");

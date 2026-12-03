@@ -27,7 +27,10 @@ async def main() -> None:
         agents=[agent],
     ) as runtime:
         thread = "thread-1"
-        run = await runtime.run(thread, agent=agent.key, messages=[Message.user("서울 날씨 어때?")])
+        run = await runtime.run(
+            thread, agent=agent.key,
+            messages=[Message.user("서울 날씨 어때?")],
+        )
 
         result = await run.wait()
         print(result.text)

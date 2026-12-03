@@ -28,7 +28,7 @@ from app.tools import send_mail
 from app.web import User
 from stonetread import (
     Agent,
-    GateDecision,
+    PermissionDecision,
     MemoryStore,
     Message,
     PendingQuestion,
@@ -109,8 +109,8 @@ def the_lifespan(db: Db, model: ScriptedProvider, mailer: FakeMailer, notion: Sc
             # 앱의 gate. 모든 도구 호출이 지나간다. 묻게 하거나 거절할 수만 있고, 도구가 묻는 것을 열지 못한다.
             who = ctx.requested_by
             if who is None or ctx.thread_id is None or not await db.is_member(ctx.thread_id, who):
-                return GateDecision.deny("이 thread의 참여자가 시킨 일이 아니다")
-            return GateDecision.open()
+                return PermissionDecision.deny("이 thread의 참여자가 시킨 일이 아니다")
+            return PermissionDecision.open()
 
         async with Runtime(
             store=MemoryStore(),

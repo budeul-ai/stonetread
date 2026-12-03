@@ -12,6 +12,6 @@
 
 ## Permission
 
-환불 정책 함수가 `GateDecision.approval(...)`을 반환하면 실행 전에 질문을 남긴다. `may_answer`는 답할 사용자를 검사하고, `Answer`는 그 사용자의 승인이나 거절을 담는다. `Grant`에 기록한 승인은 조건이 일치하는 후속 호출에 재사용할 수 있다. [Permission](../components/permissions.mdx)
+환불 정책 함수가 `PermissionDecision.approval(...)`을 반환하면 실행 전에 질문을 남긴다. `may_answer`는 답할 사용자를 검사하고, `Answer`는 그 사용자의 승인이나 거절을 담는다. `Grant`에 기록한 승인은 조건이 일치하는 후속 호출에 재사용할 수 있다. [Permission](../components/permissions.mdx)
 
 `SkillToolset`은 특정 스킬에 연결한 도구를 언제 공개할지 정한다. `McpToolset`은 원격 서버에서 가져온 도구 정의를 run에 고정한다. 어떤 도구가 모델에 보이더라도 실행할 때는 해당 gate와 앱의 권한 정책을 확인한다. [Skill & SkillToolset](../components/skills.mdx) · [McpToolset](../components/mcp.mdx)

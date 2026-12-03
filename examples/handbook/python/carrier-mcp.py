@@ -1,16 +1,16 @@
 import asyncio
 
-from stonetread import Agent, Answer, GateDecision, MemoryStore, Message, Runtime, ToolContext
+from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, ToolContext
 from stonetread.mcp import McpToolset, ToolsetTool
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
-def carrier_gate(tool: ToolsetTool, ctx: ToolContext) -> GateDecision:
+def carrier_gate(tool: ToolsetTool, ctx: ToolContext) -> PermissionDecision:
     if tool.name == "track_parcel":
-        return GateDecision.open()
+        return PermissionDecision.open()
     if tool.name == "book_pickup":
-        return GateDecision.approval("acme-east 계정으로 수거를 예약할까요?")
-    return GateDecision.deny("등록되지 않은 배송 도구입니다.")
+        return PermissionDecision.approval("acme-east 계정으로 수거를 예약할까요?")
+    return PermissionDecision.deny("등록되지 않은 배송 도구입니다.")
 
 
 async def main() -> None:

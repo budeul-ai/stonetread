@@ -949,11 +949,11 @@ fn every_name_of_the_api_is_at_its_path() {
     use stonetread::{
         Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult,
         ClockOffset, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
-        CustomCompaction, CustomSummary, Error, ErrorCode, FinishedRun, Frame, GateDecision,
-        GateError, GateOutput, Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool,
-        MayAnswerOutput, MemoryStore, Message, MessageId, ModelParams, ModelProvider, ModelSpec,
-        MysqlStore, NewGrant, ObserverError, OpenAiCompatible, Outcome, OutputSpeed,
-        PendingQuestion, PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus,
+        CustomCompaction, CustomSummary, Error, ErrorCode, FinishedRun, Frame, GateError,
+        GateOutput, Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool, MayAnswerOutput,
+        MemoryStore, Message, MessageId, ModelParams, ModelProvider, ModelSpec, MysqlStore,
+        NewGrant, ObserverError, OpenAiCompatible, Outcome, OutputSpeed, PendingQuestion,
+        PermissionDecision, PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus,
         Received, RecentRuns, Remember, RememberOffer, ResolveError, Role, RunHandle, RunId,
         RunObserver, RunRef, RunRequest, RunResult, RunStart, RunStatus, RunSummary,
         RunSummaryQuery, Runtime, RuntimeBuilder, Skill, Store, StoredMessage, Subscribe,
@@ -985,7 +985,7 @@ fn every_name_of_the_api_is_at_its_path() {
         named::<ErrorCode>(),
         named::<FinishedRun>(),
         named::<Frame>(),
-        named::<GateDecision>(),
+        named::<PermissionDecision>(),
         named::<GateError>(),
         named::<Grant>(),
         named::<GrantId>(),
@@ -1095,7 +1095,7 @@ fn every_name_of_the_api_is_at_its_path() {
     );
     // The two hook outputs, through what implements them.
     let _ = (
-        GateOutput::into_gate(GateDecision::Open),
+        GateOutput::into_gate(PermissionDecision::Open),
         MayAnswerOutput::into_allowed(true),
     );
     let _ = (agui::decode, agui::frame, agui::sse, agui::last_event_id);

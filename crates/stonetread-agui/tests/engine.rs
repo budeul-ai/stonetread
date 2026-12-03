@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde_json::{Value, json};
 use stonetread_core::{
-    Agent, AgentBuilder, Answer, AppGateFn, Author, ErrorCode, ExecutionScope, GateDecision,
-    MayAnswerFn, Message, Outcome, PendingQuestion, QuestionQuery, QuestionStatus, RunRequest,
-    RunStatus, Subscribe, ToolCallQuery, ToolCallStatus, ToolSpec, tools::ask_user,
+    Agent, AgentBuilder, Answer, AppGateFn, Author, ErrorCode, ExecutionScope, MayAnswerFn,
+    Message, Outcome, PendingQuestion, PermissionDecision, QuestionQuery, QuestionStatus,
+    RunRequest, RunStatus, Subscribe, ToolCallQuery, ToolCallStatus, ToolSpec, tools::ask_user,
 };
 use stonetread_engine::RunHandle;
 use stonetread_model_provider::scripted::{Pause, Reply};
@@ -449,7 +449,7 @@ fn holding_second_check(tool: &'static str, hold: &Hold) -> Arc<AppGateFn> {
             if n == 2 {
                 hold.wait().await;
             }
-            Ok(GateDecision::Open)
+            Ok(PermissionDecision::Open)
         }
         .boxed()
     })
@@ -613,7 +613,7 @@ async fn d2_a_retry_interrupt_offers_no_remember() {
     let hold = Hold::new();
     let (tool, ran) = held_tool("transfer", &hold, false);
     let tool =
-        tool.gate(|_args, _cx| GateDecision::approval("Transfer?").remember("bank.transfer"));
+        tool.gate(|_args, _cx| PermissionDecision::approval("Transfer?").remember("bank.transfer"));
     let model = Model::new();
     model.then_for("x", Reply::call("transfer", json!({})));
     let e = Setup::new(2, &model)
@@ -661,7 +661,7 @@ async fn d3_an_input_interrupt_carries_its_schema_and_choices() {
     let schema = json!({ "type": "object", "properties": { "env": { "type": "string" } } });
     let wanted = schema.clone();
     let (deploy, _) = gated_tool("deploy", move |_args, _cx| {
-        GateDecision::input("Which environment?", wanted.clone())
+        PermissionDecision::input("Which environment?", wanted.clone())
     });
     let model = Model::new();
     model
@@ -710,7 +710,7 @@ async fn d3_an_input_interrupt_carries_its_schema_and_choices() {
 #[tokio::test]
 async fn d4_expires_at_is_rfc3339_utc() {
     let (tool, _) = gated_tool("transfer", |_args, _cx| {
-        GateDecision::approval("Transfer?").expires_in(std::time::Duration::from_hours(1))
+        PermissionDecision::approval("Transfer?").expires_in(std::time::Duration::from_hours(1))
     });
     let model = Model::new();
     model.then_for("x", Reply::call("transfer", json!({})));
@@ -1488,7 +1488,7 @@ async fn taken_over(
     RunHandle,
     Vec<stonetread_agui::Frame>,
 )> {
-    let (search, _) = gated_tool("search", |_args, _cx| GateDecision::Open);
+    let (search, _) = gated_tool("search", |_args, _cx| PermissionDecision::Open);
     let pause = Pause::new();
     let model = Model::new();
     model

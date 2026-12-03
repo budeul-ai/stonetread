@@ -7,8 +7,8 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use stonetread_core::{
-    Agent, AgentBuilder, AgentResolver, AppGateFn, ContextPolicy, DataMap, GateDecision, GateError,
-    ModelProvider, OutputSpeed, ResolveError, RunStart, ToolCall, ToolContext,
+    Agent, AgentBuilder, AgentResolver, AppGateFn, ContextPolicy, DataMap, GateError,
+    ModelProvider, OutputSpeed, PermissionDecision, ResolveError, RunStart, ToolCall, ToolContext,
 };
 use stonetread_engine::EngineBuilder;
 use stonetread_model_provider::scripted::ScriptedProvider;
@@ -60,7 +60,10 @@ impl Parts {
 
     pub fn gate(
         mut self,
-        gate: impl Fn(ToolCall, ToolContext) -> Result<GateDecision, GateError> + Send + Sync + 'static,
+        gate: impl Fn(ToolCall, ToolContext) -> Result<PermissionDecision, GateError>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         let gate = Arc::new(gate);
         let app: Arc<AppGateFn> = Arc::new(move |call, cx| {

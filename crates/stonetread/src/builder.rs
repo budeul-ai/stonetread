@@ -119,8 +119,8 @@ impl RuntimeBuilder {
 
     /// The application's gate: every tool call passes it, and it may only tighten. A second
     /// call replaces the first. The
-    /// function's future returns a [`GateDecision`](stonetread_core::GateDecision) or a
-    /// `Result<GateDecision, impl Into<GateError>>`; a failure refuses the call (runtime.md "gate가
+    /// function's future returns a [`PermissionDecision`](stonetread_core::PermissionDecision) or a
+    /// `Result<PermissionDecision, impl Into<GateError>>`; a failure refuses the call (runtime.md "gate가
     /// 실패하면 거절이다"). It gets the call and its context by value, so the future may keep
     /// them. Three ways to write it:
     ///
@@ -129,22 +129,22 @@ impl RuntimeBuilder {
     /// use stonetread::prelude::*;
     ///
     /// // 3. an `async fn` item.
-    /// async fn app_gate(call: ToolCall, cx: ToolContext) -> GateDecision {
+    /// async fn app_gate(call: ToolCall, cx: ToolContext) -> PermissionDecision {
     ///     match cx.requested_by() {
-    ///         Some(_) if call.name != "delete_everything" => GateDecision::Open,
-    ///         _ => GateDecision::deny("not for this run"),
+    ///         Some(_) if call.name != "delete_everything" => PermissionDecision::Open,
+    ///         _ => PermissionDecision::deny("not for this run"),
     ///     }
     /// }
     ///
     /// # fn example() {
     /// // 1. a sync closure: it decides at once and returns a ready future.
     /// let first = Runtime::builder()
-    ///     .gate(|call, _cx| ready(if call.name == "send_mail" { GateDecision::approval("send?") } else { GateDecision::Open }));
+    ///     .gate(|call, _cx| ready(if call.name == "send_mail" { PermissionDecision::approval("send?") } else { PermissionDecision::Open }));
     /// // 2. a closure returning an `async move` block, which may await.
     /// let second = Runtime::builder().gate(|_call, cx| async move {
     ///     match cx.requested_by() {
-    ///         Some(_) => GateDecision::Open,
-    ///         None => GateDecision::deny("nobody asked for this run"),
+    ///         Some(_) => PermissionDecision::Open,
+    ///         None => PermissionDecision::deny("nobody asked for this run"),
     ///     }
     /// });
     /// let third = Runtime::builder().gate(app_gate);

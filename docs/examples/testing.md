@@ -93,7 +93,7 @@ provider = (
 
 ## 승인에서 멈추고 이어 가는지
 
-[Tool과 GateDecision 예제](tools.md)의 `send_mail`을 그대로 쓴다. 한 번 승인한 뒤 메일이 한 건 기록되고 모델의 답이 “보냈습니다”인지 검사한다.
+[Tool과 PermissionDecision 예제](tools.md)의 `send_mail`을 그대로 쓴다. 한 번 승인한 뒤 메일이 한 건 기록되고 모델의 답이 “보냈습니다”인지 검사한다.
 
 **Rust**
 
@@ -150,7 +150,7 @@ assert any("[공지]" in m.text for m in provider.requests[1].messages)
 | `send_mail` | `user:1`이 요청한 메일을 먼저 `user:2`가 승인 | `ANSWER_NOT_ALLOWED`, 열린 질문 1개, 메일 0건. `user:1`이 승인하면 메일 1건 |
 | `push` | `acme/site`의 `feature`, `fix`를 차례로 요청. 첫 질문에 이 대화에서 계속 승인 | 두 번의 push와 `github.push:acme/site` Grant 1개 |
 
-아래 발췌는 세 번째 시나리오에서 기억한 승인을 조회하는 부분이다. [Tool과 GateDecision 예제](tools.md)
+아래 발췌는 세 번째 시나리오에서 기억한 승인을 조회하는 부분이다. [Tool과 PermissionDecision 예제](tools.md)
 
 **Rust**
 

@@ -56,8 +56,8 @@ impl CallKind {
 pub(crate) struct ToolTable {
     kinds: HashMap<String, CallKind>,
     offered: Vec<ToolSpec>,
-    /// Full offered name to skill name (local tools and every member of a bound toolset).
-    required_skill: HashMap<String, String>,
+    /// A scoped tool is available through any one of these pinned skills.
+    required_skills: HashMap<String, HashSet<String>>,
     /// Earliest activation in thread sequence order, including inherited activations.
     active_from: HashMap<String, u64>,
     /// Reads committed while processing a model response become visible on the next step.
@@ -72,62 +72,87 @@ pub(crate) struct ToolTable {
 
 impl ToolTable {
     fn pin_skill_bindings(&mut self, agent: &Agent, snapshot: &AgentSnapshot) {
-        // A takeover supplies fresh executable code. An app moving a tool between skills
-        // cannot widen the binding pinned in the stored declaration.
-        if agent.skill_toolsets().is_empty()
-            && snapshot
-                .skills
-                .iter()
-                .all(|skill| skill.tools.is_empty() && skill.toolsets.is_empty())
-        {
-            return;
-        }
+        let local: HashSet<_> = agent.tools().iter().map(Tool::name).collect();
         self.offered.retain(|spec| {
             let set = self
                 .runs_on
                 .get(&spec.name)
                 .and_then(|(_, name)| name.as_deref());
-            let pinned = scope(&snapshot.skills, &spec.name, set);
-            let binding = agent.skill_toolsets().iter().find(|binding| match set {
-                Some(name) => binding.toolset_names().any(|set| set == name),
-                None => binding.tool_names().any(|tool| tool == spec.name),
-            });
-            let current = binding.map(|binding| binding.skill().name());
-            let body_changed = binding.is_some_and(|binding| {
+            let mut current_scoped = false;
+            let mut owners = HashSet::new();
+            // Only a binding present on both sides of a takeover can authorize a call.
+            for binding in agent.skill_toolsets() {
+                let whole_set =
+                    set.is_some_and(|set| binding.toolset_names().any(|name| name == set));
+                if !whole_set && !binding.tool_names().any(|name| name == spec.name) {
+                    continue;
+                }
+                current_scoped = true;
+                // A local name may contain "__". Its registration wins when resolving an
+                // exact reference, so it cannot authorize a pinned MCP member or vice versa.
+                if !whole_set && (set.is_none() != local.contains(spec.name.as_str())) {
+                    continue;
+                }
                 let skill = binding.skill();
-                skill.fingerprint().is_some()
-                    && snapshot
-                        .skills
-                        .iter()
-                        .find(|item| item.name == skill.name())
-                        .is_none_or(|item| item.fingerprint.as_deref() != skill.fingerprint())
-            });
-            let compatible = match (pinned, self.kinds.get(&spec.name)) {
-                (Some(_), Some(CallKind::Server(tool))) => tool.input_schema() == &spec.parameters,
-                (Some(_), Some(CallKind::Toolset { toolset, .. })) => self
-                    .listings
-                    .get(toolset.name())
-                    .is_some_and(|listed| listed.account.as_deref() == toolset.account()),
-                _ => true,
+                if snapshot.skills.iter().any(|prior| {
+                    prior.name == skill.name()
+                        && owns_tool(prior, &spec.name, set)
+                        && skill
+                            .fingerprint()
+                            .is_none_or(|fp| prior.fingerprint.as_deref() == Some(fp))
+                }) {
+                    owners.insert(skill.name().to_owned());
+                }
+            }
+
+            let keep = if owners.is_empty() {
+                let pinned_scope = snapshot
+                    .skills
+                    .iter()
+                    .any(|s| owns_tool(s, &spec.name, set));
+                let client_shadow = matches!(self.kinds.get(&spec.name), Some(CallKind::Client))
+                    && shadows_skill_candidate(agent, &spec.name);
+                !(pinned_scope
+                    || current_scoped
+                    || agent.is_skill_candidate(&spec.name, set)
+                    || client_shadow)
+            } else {
+                let compatible = match self.kinds.get(&spec.name) {
+                    Some(CallKind::Server(tool)) => tool.input_schema() == &spec.parameters,
+                    Some(CallKind::Toolset { toolset, .. }) => self
+                        .listings
+                        .get(toolset.name())
+                        .is_some_and(|listed| listed.account.as_deref() == toolset.account()),
+                    Some(CallKind::AskUser { .. }) => true,
+                    _ => false,
+                };
+                if compatible {
+                    self.required_skills.insert(spec.name.clone(), owners);
+                }
+                compatible
             };
-            if current != pinned || body_changed || !compatible {
+            if !keep {
                 self.kinds.remove(&spec.name);
-                return false;
             }
-            if let Some(skill) = pinned {
-                self.required_skill
-                    .insert(spec.name.clone(), skill.to_owned());
-            }
-            true
+            keep
         });
     }
 
     fn visible(&self, name: &str, seq: u64) -> bool {
-        self.required_skill.get(name).is_none_or(|skill| {
-            self.active_from
-                .get(skill)
-                .is_some_and(|start| *start <= seq)
+        self.required_skills.get(name).is_none_or(|owners| {
+            owners.iter().any(|skill| {
+                self.active_from
+                    .get(skill)
+                    .is_some_and(|start| *start <= seq)
+            })
         })
+    }
+
+    /// Is this particular skill still an eligible path to the tool after takeover?
+    pub(crate) fn has_binding(&self, tool: &str, skill: &str) -> bool {
+        self.required_skills
+            .get(tool)
+            .is_some_and(|owners| owners.contains(skill))
     }
 
     pub(crate) fn kind_at(&self, name: &str, seq: u64) -> CallKind {
@@ -146,7 +171,10 @@ impl ToolTable {
 
     pub(crate) fn read_succeeded(&mut self, name: &str) {
         if !self.active_from.contains_key(name)
-            && self.required_skill.values().any(|skill| skill == name)
+            && self
+                .required_skills
+                .values()
+                .any(|owners| owners.contains(name))
         {
             self.pending_activation.insert(name.to_owned());
         }
@@ -283,7 +311,7 @@ pub(crate) fn build_table(
     let mut table = ToolTable {
         kinds,
         offered,
-        required_skill: HashMap::new(),
+        required_skills: HashMap::new(),
         active_from: initial_activations(&snapshot.skills),
         pending_activation: HashSet::new(),
         runs_on,
@@ -295,19 +323,17 @@ pub(crate) fn build_table(
     Ok(table)
 }
 
-/// Skill required by this (server or toolset) name in an agent snapshot.
-pub(crate) fn scope<'a>(
-    skills: &'a [SkillSnapshot],
-    tool: &str,
-    toolset: Option<&str>,
-) -> Option<&'a str> {
-    skills
-        .iter()
-        .find(|skill| match toolset {
-            Some(set) => skill.toolsets.iter().any(|name| name == set),
-            None => skill.tools.iter().any(|name| name == tool),
-        })
-        .map(|skill| skill.name.as_str())
+/// A skill can select a single model-facing name or every member of a toolset.
+pub(crate) fn owns_tool(skill: &SkillSnapshot, name: &str, set: Option<&str>) -> bool {
+    skill.tools.iter().any(|tool| tool == name)
+        || set.is_some_and(|set| skill.toolsets.iter().any(|toolset| toolset == set))
+}
+
+/// A client tool must not take the place of an unavailable local or MCP candidate.
+fn shadows_skill_candidate(agent: &Agent, name: &str) -> bool {
+    agent.is_skill_candidate(name, None)
+        || stonetread_core::split_toolset_tool(name)
+            .is_some_and(|(set, _)| agent.is_skill_candidate(name, Some(set)))
 }
 
 fn initial_activations(skills: &[SkillSnapshot]) -> HashMap<String, u64> {
@@ -408,11 +434,31 @@ fn same_exposure(
     current.description == prior.description
         && current.tools.len() == prior.tools.len()
         && current.tools.iter().all(|name| {
-            prior.tools.contains(name)
-                && tools
-                    .iter()
-                    .find(|tool| &tool.name == name)
-                    .is_some_and(|tool| parent.tools.iter().any(|previous| previous == tool))
+            if !prior.tools.contains(name) {
+                return false;
+            }
+            if let Some(tool) = tools.iter().find(|tool| &tool.name == name) {
+                return parent.tools.iter().any(|previous| previous == tool);
+            }
+            if parent.tools.iter().any(|tool| &tool.name == name) {
+                return false;
+            }
+            let Some((set, member)) = stonetread_core::split_toolset_tool(name) else {
+                return false;
+            };
+            let Some(now) = sets.iter().find(|s| s.name == set) else {
+                return false;
+            };
+            parent
+                .toolsets
+                .iter()
+                .find(|s| s.name == set)
+                .is_some_and(|old| {
+                    now.account == old.account
+                        && now.unavailable == old.unavailable
+                        && now.tools.iter().find(|t| t.name() == member)
+                            == old.tools.iter().find(|t| t.name() == member)
+                })
         })
         && current.toolsets.len() == prior.toolsets.len()
         && current.toolsets.iter().all(|name| {
@@ -485,13 +531,9 @@ async fn restore_bound_skills(
         let expected = activation_fingerprint(store, run, skill, seq).await?;
         let current = source.load().await.ok().map(|read| read.fingerprint);
         if current.is_none() || expected != current {
-            table.offered.retain(|spec| {
-                if table.required_skill.get(&spec.name) == Some(&skill.name) {
-                    table.kinds.remove(&spec.name);
-                    return false;
-                }
-                true
-            });
+            for owners in table.required_skills.values_mut() {
+                owners.remove(&skill.name);
+            }
         }
     }
     Ok(())
@@ -557,7 +599,8 @@ async fn continuation_tools(
             };
             if fingerprint.as_ref() == Some(&expected) {
                 now.fingerprint = fingerprint;
-                now.active_from.get_or_insert(seq);
+                // The original sequence also proves this skill was active when a carried call was made.
+                now.active_from = Some(seq);
                 now.inherited_from = Some(asking.run_id.clone());
             }
         }
@@ -1017,7 +1060,7 @@ pub(crate) async fn assemble(
             .resolve(&snapshot.model)
             .map_err(|error| Exit::Failed(Error::new(ErrorCode::ModelFailed, error.to_string())))?;
         let mut table = build_table(&agent, &snapshot, parts.gate.is_some())?;
-        if !table.required_skill.is_empty() {
+        if !table.required_skills.is_empty() {
             let run = RunRef {
                 scope: record.scope.clone(),
                 run_id: record.run_id.clone(),
@@ -1083,11 +1126,35 @@ pub(crate) async fn assemble(
             read_messages_while_running: agent.read_messages_while_running(),
             client_tools: Vec::new(),
         };
+        // Unselected pool members must never enter the stored model-facing declarations:
+        // a later worker may resolve an agent with a different pool.
+        snapshot.tools.retain(|tool| {
+            !agent.is_skill_candidate(&tool.name, None)
+                || snapshot
+                    .skills
+                    .iter()
+                    .any(|skill| owns_tool(skill, &tool.name, None))
+        });
+        for set in &mut snapshot.toolsets {
+            if agent.is_skill_candidate("", Some(&set.name)) {
+                set.tools.retain(|tool| {
+                    let name = format!("{}__{}", set.name, tool.name());
+                    snapshot
+                        .skills
+                        .iter()
+                        .any(|skill| owns_tool(skill, &name, Some(&set.name)))
+                });
+            }
+        }
         snapshot.client_tools = Box::pin(hooked(
             &owned.signals,
             continuation_tools(&store, record, &mut snapshot, &agent),
         ))
         .await??;
+        // A client cannot supply the implementation of a missing candidate.
+        snapshot
+            .client_tools
+            .retain(|tool| !shadows_skill_candidate(&agent, &tool.name));
         check_snapshot(&snapshot)?;
         let table = build_table(&agent, &snapshot, parts.gate.is_some())?;
         let prepared = owned

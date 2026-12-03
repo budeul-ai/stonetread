@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde_json::json;
 use stonetread_core::{
-    Agent, AllowedBy, Answer, AppGateFn, Author, ErrorCode, ExecutionScope, GateDecision, Outcome,
-    PendingQuestion, ResolveError, RunStatus, Tool, ToolCallStatus, ToolError, tools::ask_user,
+    Agent, AllowedBy, Answer, AppGateFn, Author, ErrorCode, ExecutionScope, Outcome,
+    PendingQuestion, PermissionDecision, ResolveError, RunStatus, Tool, ToolCallStatus, ToolError,
+    tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::tools::{Counter, reading_cx, schema, send_mail, transfer};
@@ -306,9 +307,9 @@ async fn e10_a_toolset_that_cannot_be_listed_now_is_toolset_unavailable() {
 async fn e11_the_checks_go_tool_schema_account_gate() {
     let toolset = notion().gate(|_tool, cx| {
         if cx.approved_by().is_some() {
-            GateDecision::deny("now refused")
+            PermissionDecision::deny("now refused")
         } else {
-            GateDecision::approval("만들까요?")
+            PermissionDecision::approval("만들까요?")
         }
     });
     let (h, t, model) = toolset_after(&toolset, None, |toolset| {
@@ -348,9 +349,9 @@ fn switchable_gate(
     Arc::new(move |_call, cx| {
         seen.lock().unwrap().push(cx.approved_by().cloned());
         let decided = if refuse.load(Ordering::SeqCst) {
-            Ok(GateDecision::deny("민수의 권한이 없어졌다"))
+            Ok(PermissionDecision::deny("민수의 권한이 없어졌다"))
         } else {
-            Ok(GateDecision::Open)
+            Ok(PermissionDecision::Open)
         };
         futures::future::ready(decided).boxed()
     })
@@ -430,8 +431,8 @@ async fn e8_a_gate_that_asks_again_raises_no_second_question() {
 
 fn input_tool() -> (Tool, Arc<Mutex<Vec<support::tools::Seen>>>) {
     let (tool, seen) = reading_cx("deploy", schema(&[]));
-    let tool =
-        tool.gate(|_args, _cx| GateDecision::input("어느 저장소?", json!({"type": "object"})));
+    let tool = tool
+        .gate(|_args, _cx| PermissionDecision::input("어느 저장소?", json!({"type": "object"})));
     (tool, seen)
 }
 
@@ -479,7 +480,7 @@ async fn a_retried_call_receives_the_original_validated_input() {
             }
         })
         .gate(|_, _| {
-            GateDecision::input("Which room?", json!({"type":"object","required":["room"]}))
+            PermissionDecision::input("Which room?", json!({"type":"object","required":["room"]}))
         });
     let model = ScriptedProvider::new()
         .then_call("reserve", json!({}))
@@ -559,9 +560,9 @@ async fn e13b_the_carrying_run_reads_the_answer_as_it_was_given() {
 async fn e14_the_tool_reads_who_approved() {
     let (tool, seen) = reading_cx("push", schema(&["repo", "mode"]));
     let tool = tool.gate(|args, _cx| match args["mode"].as_str() {
-        Some("ask") => GateDecision::approval("push?"),
-        Some("grant") => GateDecision::approval("push?").remember("push:g"),
-        _ => GateDecision::Open,
+        Some("ask") => PermissionDecision::approval("push?"),
+        Some("grant") => PermissionDecision::approval("push?").remember("push:g"),
+        _ => PermissionDecision::Open,
     });
     let model = ScriptedProvider::new()
         .then_call("push", json!({"repo": "r", "mode": "ask"}))
@@ -655,7 +656,7 @@ async fn e15b_stopping_the_asking_run_stops_its_carrier_before_the_call_runs() {
                 if n == 2 {
                     held_gate.wait().await;
                 }
-                Ok(GateDecision::Open)
+                Ok(PermissionDecision::Open)
             }
             .boxed()
         })

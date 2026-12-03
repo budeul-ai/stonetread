@@ -110,7 +110,7 @@ fn send_mail() -> Tool {
         .function(|_cx, args| async move {
             Ok::<_, ToolError>(format!("sent to {}", args["to"].as_str().unwrap_or("?")))
         })
-        .gate(|_args, _cx| stonetread_core::GateDecision::approval("Send this mail?").remember("mail.send"))
+        .gate(|_args, _cx| stonetread_core::PermissionDecision::approval("Send this mail?").remember("mail.send"))
 }
 
 impl App {

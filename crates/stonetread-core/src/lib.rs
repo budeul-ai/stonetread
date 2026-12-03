@@ -12,7 +12,7 @@
 //!
 //! ```
 //! use serde_json::json;
-//! use stonetread_core::{Agent, GateDecision, Tool, ToolError};
+//! use stonetread_core::{Agent, PermissionDecision, Tool, ToolError};
 //!
 //! let weather = Tool::builder("weather")
 //!     .description("Tells the weather in a city.")
@@ -26,8 +26,8 @@
 //!         Ok::<_, ToolError>(format!("It is sunny in {city}."))
 //!     })
 //!     .gate(|arguments, _cx| match arguments["city"].as_str() {
-//!         Some(_) => GateDecision::Open,
-//!         None => GateDecision::deny("a city is needed"),
+//!         Some(_) => PermissionDecision::Open,
+//!         None => PermissionDecision::deny("a city is needed"),
 //!     });
 //!
 //! let agent = Agent::builder("assistant")
@@ -76,7 +76,9 @@ pub use event::{
     EventDraft, EventPlan, EventTranslator, ReadBackBase, RunEvent, RunScope, StoredEvent,
     ThreadMoment, ThreadNews, WireOutcome,
 };
-pub use gate::{AppGateFn, Ask, GateDecision, MayAnswerFn, Remember, RememberOffer};
+pub use gate::{
+    AppGateFn, Ask, GateDecision, MayAnswerFn, PermissionDecision, Remember, RememberOffer,
+};
 pub use grant::{Grant, GrantLookup, GrantQuery, NewGrant, check_grant_key};
 pub use id::{
     AgentKey, Author, ExecutionScope, GrantId, MAX_ID_LEN, MessageId, QuestionId, RunId, ThreadId,

@@ -1,7 +1,7 @@
 //! Gates: what stands between a model's tool call and the tool running (runtime.md "gate와
 //! 승인"; api.md "도구", "권한"; permissions.md Q1, Q2, Q5).
 //!
-//! A tool's gate, a toolset's gate and the application's gate each return a [`GateDecision`]. The
+//! A tool's gate, a toolset's gate and the application's gate each return a [`PermissionDecision`]. The
 //! rule that combines them ("더 엄한 쪽이 이긴다") is the engine's.
 
 use std::time::Duration;
@@ -19,7 +19,7 @@ use crate::tool::{ToolCall, ToolContext};
 /// decisions from the applicable gates before it starts the tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GateDecision {
+pub enum PermissionDecision {
     /// This gate permits the call to proceed.
     Open,
     /// A person has to approve first. A blocking question.
@@ -30,6 +30,9 @@ pub enum GateDecision {
     /// The call does not run and nobody is asked; the reason is the call's result.
     Deny(String),
 }
+
+/// Compatibility name for [`PermissionDecision`].
+pub use PermissionDecision as GateDecision;
 
 /// What a person is asked.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -136,7 +139,7 @@ impl RememberOffer {
     }
 }
 
-impl GateDecision {
+impl PermissionDecision {
     /// Asks a person to approve, with this message.
     pub fn approval(message: impl Into<String>) -> Self {
         Self::Approval(Ask {
@@ -247,7 +250,10 @@ impl Remember {
 
 /// The application's gate (Runtime `.gate(f)`): every tool call passes it, and it may only
 /// tighten.
-pub type AppGateFn = dyn Fn(ToolCall, ToolContext) -> BoxFuture<'static, std::result::Result<GateDecision, GateError>>
+pub type AppGateFn = dyn Fn(
+        ToolCall,
+        ToolContext,
+    ) -> BoxFuture<'static, std::result::Result<PermissionDecision, GateError>>
     + Send
     + Sync;
 
@@ -267,15 +273,16 @@ mod tests {
     #[test]
     fn deny_carries_its_reason() {
         assert_eq!(
-            GateDecision::deny("한 번에 1,000만 원을 넘게 보낼 수 없다"),
-            GateDecision::Deny("한 번에 1,000만 원을 넘게 보낼 수 없다".into())
+            PermissionDecision::deny("한 번에 1,000만 원을 넘게 보낼 수 없다"),
+            PermissionDecision::Deny("한 번에 1,000만 원을 넘게 보낼 수 없다".into())
         );
-        assert!(!GateDecision::deny("no").asks());
+        assert!(!PermissionDecision::deny("no").asks());
     }
 
     #[test]
     fn remember_applies_only_to_an_approval() {
-        let GateDecision::Approval(ask) = GateDecision::approval("push?").remember("github.push")
+        let PermissionDecision::Approval(ask) =
+            PermissionDecision::approval("push?").remember("github.push")
         else {
             unreachable!()
         };
@@ -287,16 +294,19 @@ mod tests {
                 expires_in: None,
             })
         );
-        let GateDecision::Input(ask) =
-            GateDecision::input("which?", serde_json::json!({})).remember("k")
+        let PermissionDecision::Input(ask) =
+            PermissionDecision::input("which?", serde_json::json!({})).remember("k")
         else {
             unreachable!()
         };
         assert_eq!(ask.remember, None);
-        assert_eq!(GateDecision::Open.remember("k"), GateDecision::Open);
         assert_eq!(
-            GateDecision::deny("no").remember("k"),
-            GateDecision::deny("no")
+            PermissionDecision::Open.remember("k"),
+            PermissionDecision::Open
+        );
+        assert_eq!(
+            PermissionDecision::deny("no").remember("k"),
+            PermissionDecision::deny("no")
         );
     }
 
@@ -304,14 +314,14 @@ mod tests {
     fn any_requester_and_remember_expires_in_need_remember() {
         let day = Duration::from_hours(24);
         // Without a key nothing is offered.
-        let GateDecision::Approval(ask) = GateDecision::approval("push?")
+        let PermissionDecision::Approval(ask) = PermissionDecision::approval("push?")
             .any_requester()
             .remember_expires_in(day)
         else {
             unreachable!()
         };
         assert_eq!(ask.offer(), None);
-        let GateDecision::Approval(ask) = GateDecision::approval("push?")
+        let PermissionDecision::Approval(ask) = PermissionDecision::approval("push?")
             .remember("github.push")
             .any_requester()
             .remember_expires_in(day)
@@ -327,23 +337,23 @@ mod tests {
     fn the_gate_builders_give_the_same_gate_in_any_order() {
         let day = Duration::from_hours(24);
         let hour = Duration::from_hours(1);
-        let expected = GateDecision::approval("push?")
+        let expected = PermissionDecision::approval("push?")
             .remember("github.push")
             .any_requester()
             .remember_expires_in(day)
             .expires_in(hour);
         for gate in [
-            GateDecision::approval("push?")
+            PermissionDecision::approval("push?")
                 .any_requester()
                 .remember("github.push")
                 .remember_expires_in(day)
                 .expires_in(hour),
-            GateDecision::approval("push?")
+            PermissionDecision::approval("push?")
                 .remember_expires_in(day)
                 .any_requester()
                 .expires_in(hour)
                 .remember("github.push"),
-            GateDecision::approval("push?")
+            PermissionDecision::approval("push?")
                 .expires_in(hour)
                 .remember_expires_in(day)
                 .remember("github.push")
@@ -351,7 +361,7 @@ mod tests {
         ] {
             assert_eq!(gate, expected);
         }
-        let GateDecision::Approval(ask) = expected else {
+        let PermissionDecision::Approval(ask) = expected else {
             unreachable!()
         };
         assert_eq!(
@@ -363,7 +373,7 @@ mod tests {
             })
         );
         // Only an approval offers anything.
-        let input = GateDecision::input("which?", serde_json::json!({}));
+        let input = PermissionDecision::input("which?", serde_json::json!({}));
         assert_eq!(
             input
                 .clone()
@@ -377,40 +387,47 @@ mod tests {
     #[test]
     fn expires_in_applies_to_approval_and_input() {
         let hour = Duration::from_hours(1);
-        let GateDecision::Approval(ask) = GateDecision::approval("send?").expires_in(hour) else {
-            unreachable!()
-        };
-        assert_eq!(ask.expires_in, Some(hour));
-        let GateDecision::Input(ask) =
-            GateDecision::input("which?", serde_json::json!({})).expires_in(hour)
+        let PermissionDecision::Approval(ask) =
+            PermissionDecision::approval("send?").expires_in(hour)
         else {
             unreachable!()
         };
         assert_eq!(ask.expires_in, Some(hour));
-        assert_eq!(GateDecision::Open.expires_in(hour), GateDecision::Open);
+        let PermissionDecision::Input(ask) =
+            PermissionDecision::input("which?", serde_json::json!({})).expires_in(hour)
+        else {
+            unreachable!()
+        };
+        assert_eq!(ask.expires_in, Some(hour));
         assert_eq!(
-            GateDecision::deny("no").expires_in(hour),
-            GateDecision::deny("no")
+            PermissionDecision::Open.expires_in(hour),
+            PermissionDecision::Open
+        );
+        assert_eq!(
+            PermissionDecision::deny("no").expires_in(hour),
+            PermissionDecision::deny("no")
         );
     }
 
     #[test]
     fn asks_is_true_for_approval_and_input() {
-        assert!(GateDecision::approval("send?").asks());
-        assert!(GateDecision::input("which?", serde_json::json!({})).asks());
-        assert!(!GateDecision::Open.asks());
-        assert!(!GateDecision::deny("no").asks());
+        assert!(PermissionDecision::approval("send?").asks());
+        assert!(PermissionDecision::input("which?", serde_json::json!({})).asks());
+        assert!(!PermissionDecision::Open.asks());
+        assert!(!PermissionDecision::deny("no").asks());
     }
 
     #[test]
     fn a_gate_round_trips_through_json() {
-        let gate = GateDecision::approval("push?")
+        let gate = PermissionDecision::approval("push?")
             .remember("github.push")
             .remember_expires_in(Duration::from_secs(60))
             .expires_in(Duration::from_secs(600));
         let json = serde_json::to_value(&gate).unwrap();
         assert_eq!(json["approval"]["expires_in"], 600_000);
-        assert_eq!(serde_json::from_value::<GateDecision>(json).unwrap(), gate);
+        let restored: PermissionDecision =
+            serde_json::from_value::<crate::GateDecision>(json).unwrap();
+        assert_eq!(restored, gate);
     }
 
     #[test]

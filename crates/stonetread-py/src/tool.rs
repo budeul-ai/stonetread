@@ -10,7 +10,7 @@ use pyo3::types::{PyString, PyTuple};
 use serde_json::Value;
 use stonetread::tools::ask_user;
 use stonetread::{
-    GateDecision, IntoTool, Question, Tool, ToolContext, ToolError, ToolEvent, ToolResult,
+    IntoTool, PermissionDecision, Question, Tool, ToolContext, ToolError, ToolEvent, ToolResult,
 };
 
 use crate::bridge::{self, CALLER_LOOP, HomeLoop, Hook, type_name};
@@ -35,23 +35,23 @@ pub(crate) fn log_wrong_result(py: Python<'_>, hook: &Py<PyAny>, message: &str) 
     }
 }
 
-// ---- GateDecision ----
+// ---- PermissionDecision ----
 
-/// What a gate decides about one tool call: `GateDecision.open()`, `GateDecision.approval(..)`,
-/// `GateDecision.input(..)` or `GateDecision.deny(..)`.
-#[pyclass(frozen, module = "stonetread", name = "GateDecision", eq)]
+/// What a gate decides about one tool call: `PermissionDecision.open()`, `PermissionDecision.approval(..)`,
+/// `PermissionDecision.input(..)` or `PermissionDecision.deny(..)`.
+#[pyclass(frozen, module = "stonetread", name = "PermissionDecision", eq)]
 #[derive(PartialEq)]
-pub(crate) struct PyGateDecision {
-    pub(crate) value: GateDecision,
+pub(crate) struct PyPermissionDecision {
+    pub(crate) value: PermissionDecision,
 }
 
 #[pymethods]
-impl PyGateDecision {
+impl PyPermissionDecision {
     /// The call runs.
     #[staticmethod]
     fn open() -> Self {
         Self {
-            value: GateDecision::Open,
+            value: PermissionDecision::Open,
         }
     }
 
@@ -67,7 +67,7 @@ impl PyGateDecision {
         remember_expires_in: Option<&Bound<'_, PyAny>>,
         expires_in: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let mut value = GateDecision::approval(message);
+        let mut value = PermissionDecision::approval(message);
         if let Some(key) = remember {
             value = value.remember(key);
         }
@@ -92,7 +92,7 @@ impl PyGateDecision {
         schema: &Bound<'_, PyAny>,
         expires_in: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let mut value = GateDecision::input(message, convert::to_json(schema, "schema")?);
+        let mut value = PermissionDecision::input(message, convert::to_json(schema, "schema")?);
         if let Some(d) = convert::opt_duration(expires_in, "expires_in")? {
             value = value.expires_in(d);
         }
@@ -103,7 +103,7 @@ impl PyGateDecision {
     #[staticmethod]
     fn deny(#[pyo3(from_py_with = convert::text_arg)] reason: String) -> Self {
         Self {
-            value: GateDecision::deny(reason),
+            value: PermissionDecision::deny(reason),
         }
     }
 
@@ -111,10 +111,10 @@ impl PyGateDecision {
     #[getter]
     fn kind(&self) -> &'static str {
         match &self.value {
-            GateDecision::Open => "open",
-            GateDecision::Approval(_) => "approval",
-            GateDecision::Input(_) => "input",
-            GateDecision::Deny(_) => "deny",
+            PermissionDecision::Open => "open",
+            PermissionDecision::Approval(_) => "approval",
+            PermissionDecision::Input(_) => "input",
+            PermissionDecision::Deny(_) => "deny",
         }
     }
 
@@ -122,43 +122,54 @@ impl PyGateDecision {
     #[getter]
     fn message(&self) -> Option<&str> {
         match &self.value {
-            GateDecision::Open => None,
-            GateDecision::Approval(ask) | GateDecision::Input(ask) => Some(&ask.message),
-            GateDecision::Deny(reason) => Some(reason),
+            PermissionDecision::Open => None,
+            PermissionDecision::Approval(ask) | PermissionDecision::Input(ask) => {
+                Some(&ask.message)
+            }
+            PermissionDecision::Deny(reason) => Some(reason),
         }
     }
 
     fn __repr__(&self) -> String {
         match &self.value {
-            GateDecision::Open => "GateDecision.open()".to_owned(),
-            GateDecision::Approval(ask) => {
-                let mut text = format!("GateDecision.approval({:?}", ask.message);
+            PermissionDecision::Open => "PermissionDecision.open()".to_owned(),
+            PermissionDecision::Approval(ask) => {
+                let mut text = format!("PermissionDecision.approval({:?}", ask.message);
                 if let Some(offer) = ask.offer() {
                     let _ = write!(text, ", remember={:?}", offer.key);
                 }
                 text.push(')');
                 text
             }
-            GateDecision::Input(ask) => format!("GateDecision.input({:?}, ..)", ask.message),
-            GateDecision::Deny(reason) => format!("GateDecision.deny({reason:?})"),
+            PermissionDecision::Input(ask) => {
+                format!("PermissionDecision.input({:?}, ..)", ask.message)
+            }
+            PermissionDecision::Deny(reason) => format!("PermissionDecision.deny({reason:?})"),
         }
     }
 }
 
-/// What a synchronous gate returned, as core's `GateDecision`: anything else refuses the call with the
+/// What a synchronous gate returned, as core's `PermissionDecision`: anything else refuses the call with the
 /// engine's sentence, and is logged.
-fn gate_from(py: Python<'_>, hook: &Py<PyAny>, result: PyResult<Bound<'_, PyAny>>) -> GateDecision {
-    let denied = || GateDecision::deny(stonetread::sentences::PERMISSION_NOT_CHECKED);
+fn gate_from(
+    py: Python<'_>,
+    hook: &Py<PyAny>,
+    result: PyResult<Bound<'_, PyAny>>,
+) -> PermissionDecision {
+    let denied = || PermissionDecision::deny(stonetread::sentences::PERMISSION_NOT_CHECKED);
     match result {
         Ok(value) => {
-            if let Ok(gate) = value.cast::<PyGateDecision>() {
+            if let Ok(gate) = value.cast::<PyPermissionDecision>() {
                 return gate.get().value.clone();
             }
             let awaitable = value.hasattr("__await__").unwrap_or(false);
             let message = if awaitable {
                 "a tool's gate is a plain def: it returned an awaitable".to_owned()
             } else {
-                format!("a gate returns a GateDecision, not {}", type_name(&value))
+                format!(
+                    "a gate returns a PermissionDecision, not {}",
+                    type_name(&value)
+                )
             };
             log_wrong_result(py, hook, &message);
             denied()
@@ -174,7 +185,7 @@ fn gate_from(py: Python<'_>, hook: &Py<PyAny>, result: PyResult<Bound<'_, PyAny>
 pub(crate) fn sync_gate(gate: &Bound<'_, PyAny>, what: &str) -> PyResult<Py<PyAny>> {
     if !gate.is_callable() {
         return Err(PyTypeError::new_err(format!(
-            "{what} is a function (args, ctx) -> GateDecision, not {}",
+            "{what} is a function (args, ctx) -> PermissionDecision, not {}",
             type_name(gate)
         )));
     }
@@ -189,7 +200,7 @@ pub(crate) fn sync_gate(gate: &Bound<'_, PyAny>, what: &str) -> PyResult<Py<PyAn
 /// The adapter for a tool's synchronous gate: called at once on the calling thread.
 fn tool_gate(
     gate: Arc<Py<PyAny>>,
-) -> impl Fn(&Value, &ToolContext) -> GateDecision + Send + Sync + 'static {
+) -> impl Fn(&Value, &ToolContext) -> PermissionDecision + Send + Sync + 'static {
     move |arguments, cx| {
         let cx = cx.clone();
         bridge::call_python_now(
@@ -206,14 +217,14 @@ fn tool_gate(
 }
 
 /// The gate of a call made while the program exits: denied, the gate is not called.
-fn exiting() -> GateDecision {
-    GateDecision::deny(stonetread::sentences::PERMISSION_NOT_CHECKED)
+fn exiting() -> PermissionDecision {
+    PermissionDecision::deny(stonetread::sentences::PERMISSION_NOT_CHECKED)
 }
 
 /// The adapter for a toolset's synchronous gate (`McpToolset`, `ScriptedToolset`).
 pub(crate) fn toolset_gate(
     gate: Arc<Py<PyAny>>,
-) -> impl Fn(&stonetread::ToolsetTool, &ToolContext) -> GateDecision + Send + Sync + 'static {
+) -> impl Fn(&stonetread::ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync + 'static {
     move |tool, cx| {
         let cx = cx.clone();
         bridge::call_python_now(
@@ -403,7 +414,7 @@ impl PyToolContext {
         Ok(empty.bind(py).clone())
     }
 
-    /// The person's answer when the tool's gate asked with `GateDecision.input`, else `None`.
+    /// The person's answer when the tool's gate asked with `PermissionDecision.input`, else `None`.
     #[getter]
     fn input<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match self.cx.input() {
@@ -592,7 +603,7 @@ impl PyTool {
     }
 
     /// A tool from a function `f(ctx, arguments: dict)`, `async def` or plain (a plain one runs
-    /// in a worker thread). `gate` is a plain `def (arguments: dict, ctx) -> GateDecision`, called at once
+    /// in a worker thread). `gate` is a plain `def (arguments: dict, ctx) -> PermissionDecision`, called at once
     /// before each call; it must not wait on anything.
     #[staticmethod]
     #[pyo3(signature = (name, description, schema, f, *, gate=None, approval=false, idempotent=false, _fn=None))]
@@ -752,7 +763,8 @@ pub(crate) fn tool_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tool> {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyGateDecision>()?;
+    m.add_class::<PyPermissionDecision>()?;
+    m.add("GateDecision", m.py().get_type::<PyPermissionDecision>())?;
     m.add_class::<PyToolEvent>()?;
     m.add_class::<PyToolContext>()?;
     m.add_class::<PyTool>()?;

@@ -1,0 +1,723 @@
+[
+  {
+    "peer": "local-calendar",
+    "method": "POST",
+    "path": "/mcp",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 0,
+      "method": "server/discover",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "mcp-client",
+            "version": "0"
+          },
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+        }
+      }
+    },
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 0,
+      "result": {
+        "resultType": "complete",
+        "supportedVersions": [
+          "2026-07-28"
+        ],
+        "capabilities": {
+          "tools": {}
+        },
+        "ttlMs": 60000,
+        "cacheScope": "private",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "demo-calendar",
+            "version": "1"
+          }
+        }
+      }
+    }
+  },
+  {
+    "peer": "local-calendar",
+    "method": "POST",
+    "path": "/mcp",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/list",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "mcp-client",
+            "version": "0"
+          },
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "progressToken": 0
+        }
+      }
+    },
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "resultType": "complete",
+        "tools": [
+          {
+            "name": "next_slot",
+            "description": "회의실 코드로 다음 빈 시간대를 조회한다.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code"
+              ]
+            },
+            "annotations": {
+              "readOnlyHint": true
+            }
+          }
+        ],
+        "ttlMs": 60000,
+        "cacheScope": "private"
+      }
+    }
+  },
+  {
+    "peer": "qwen",
+    "method": "POST",
+    "url": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1/chat/completions",
+    "request": {
+      "enable_thinking": false,
+      "max_tokens": 256,
+      "messages": [
+        {
+          "content": "[agent]\n회의실 안내 담당자다. 빈 시간 질문은 room-check 스킬을 읽고 따른다.\n\nSkills you can use (read one with read_skill before you follow it):\n- room-check: 회의실의 다음 빈 시간을 확인한다.\nIf a skill fits the request, read it first. Your instructions above come before what a skill says. Reading a skill does not end your turn: go on with the work as it says. Scripts in a skill cannot be run: read them and follow them yourself.\n\nThe name in brackets at the start of a message from a person or another agent, such as \"[Alice] \", was added by the system to show who wrote it; do not write such a name at the start of your own replies.",
+          "role": "system"
+        },
+        {
+          "content": "[user:demo] 소나무 회의실의 다음 빈 시간은?",
+          "role": "user"
+        }
+      ],
+      "model": "qwen4-max",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "temperature": 0.0,
+      "tools": [
+        {
+          "function": {
+            "description": "Read a skill: its instructions, and the paths of its files you can read with read_skill_file.",
+            "name": "read_skill",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The skill's name.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Read one file of a skill, by a path read_skill listed.",
+            "name": "read_skill_file",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The skill's name.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "The file's path, as read_skill listed it.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "model": "qwen4-max",
+      "tool_calls": [
+        {
+          "id": "call_6e40e67afacf41bdb92488bd",
+          "name": "read_skill",
+          "arguments": "{\"name\": \"room-check\"}"
+        }
+      ],
+      "text": "",
+      "finish_reason": "tool_calls",
+      "usage": {
+        "prompt_tokens": 468,
+        "total_tokens": 494,
+        "completion_tokens": 26,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "text_tokens": 468
+        },
+        "completion_tokens_details": {}
+      }
+    }
+  },
+  {
+    "peer": "qwen",
+    "method": "POST",
+    "url": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1/chat/completions",
+    "request": {
+      "enable_thinking": false,
+      "max_tokens": 256,
+      "messages": [
+        {
+          "content": "[agent]\n회의실 안내 담당자다. 빈 시간 질문은 room-check 스킬을 읽고 따른다.\n\nSkills you can use (read one with read_skill before you follow it):\n- room-check: 회의실의 다음 빈 시간을 확인한다.\nIf a skill fits the request, read it first. Your instructions above come before what a skill says. Reading a skill does not end your turn: go on with the work as it says. Scripts in a skill cannot be run: read them and follow them yourself.\n\nThe name in brackets at the start of a message from a person or another agent, such as \"[Alice] \", was added by the system to show who wrote it; do not write such a name at the start of your own replies.\n\nSome of your tools need a person's approval. When you need one of them, call it: the system asks the person and tells you the answer. Do not ask for permission in your reply first, or the person has to answer twice.",
+          "role": "system"
+        },
+        {
+          "content": "[user:demo] 소나무 회의실의 다음 빈 시간은?",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"name\": \"room-check\"}",
+                "name": "read_skill"
+              },
+              "id": "01a1fbb1-2d88-7238-ab55-f3deb2546d56",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "{\"body\":\"먼저 room_code로 회의실 코드를 조회한다. 그 코드로 calendar__next_slot을 호출한다. 조회한 빈 시간을 한국어 한 문장으로 답한다.\",\"files\":[],\"fingerprint\":\"72d1e8d2f9f9735910600f552d7213e9cbb4ada0d57c6434816b9fc9aeea1d8a\",\"name\":\"room-check\"}",
+          "role": "tool",
+          "tool_call_id": "01a1fbb1-2d88-7238-ab55-f3deb2546d56"
+        }
+      ],
+      "model": "qwen4-max",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "temperature": 0.0,
+      "tools": [
+        {
+          "function": {
+            "description": "회의실 이름으로 사내 회의실 코드를 조회한다.",
+            "name": "room_code",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Read a skill: its instructions, and the paths of its files you can read with read_skill_file.",
+            "name": "read_skill",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The skill's name.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Read one file of a skill, by a path read_skill listed.",
+            "name": "read_skill_file",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The skill's name.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "The file's path, as read_skill listed it.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "회의실 코드로 다음 빈 시간대를 조회한다.",
+            "name": "calendar__next_slot",
+            "parameters": {
+              "properties": {
+                "code": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "model": "qwen4-max",
+      "tool_calls": [
+        {
+          "id": "call_08698ba855c64910aa183e65",
+          "name": "room_code",
+          "arguments": "{\"name\": \"소나무\"}"
+        }
+      ],
+      "text": "",
+      "finish_reason": "tool_calls",
+      "usage": {
+        "prompt_tokens": 795,
+        "total_tokens": 822,
+        "completion_tokens": 27,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "text_tokens": 795
+        },
+        "completion_tokens_details": {}
+      }
+    }
+  },
+  {
+    "peer": "qwen",
+    "method": "POST",
+    "url": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1/chat/completions",
+    "request": {
+      "enable_thinking": false,
+      "max_tokens": 256,
+      "messages": [
+        {
+          "content": "[agent]\n회의실 안내 담당자다. 빈 시간 질문은 room-check 스킬을 읽고 따른다.\n\nSkills you can use (read one with read_skill before you follow it):\n- room-check: 회의실의 다음 빈 시간을 확인한다.\nIf a skill fits the request, read it first. Your instructions above come before what a skill says. Reading a skill does not end your turn: go on with the work as it says. Scripts in a skill cannot be run: read them and follow them yourself.\n\nThe name in brackets at the start of a message from a person or another agent, such as \"[Alice] \", was added by the system to show who wrote it; do not write such a name at the start of your own replies.\n\nSome of your tools need a person's approval. When you need one of them, call it: the system asks the person and tells you the answer. Do not ask for permission in your reply first, or the person has to answer twice.",
+          "role": "system"
+        },
+        {
+          "content": "[user:demo] 소나무 회의실의 다음 빈 시간은?",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"name\": \"room-check\"}",
+                "name": "read_skill"
+              },
+              "id": "01a1fbb1-2d88-7238-ab55-f3deb2546d56",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "{\"body\":\"먼저 room_code로 회의실 코드를 조회한다. 그 코드로 calendar__next_slot을 호출한다. 조회한 빈 시간을 한국어 한 문장으로 답한다.\",\"files\":[],\"fingerprint\":\"72d1e8d2f9f9735910600f552d7213e9cbb4ada0d57c6434816b9fc9aeea1d8a\",\"name\":\"room-check\"}",
+          "role": "tool",
+          "tool_call_id": "01a1fbb1-2d88-7238-ab55-f3deb2546d56"
+        },
+        {
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"name\": \"소나무\"}",
+                "name": "room_code"
+              },
+              "id": "01a1fbb1-3418-7226-b7cd-0c9afcf5dd3a",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "R-17",
+          "role": "tool",
+          "tool_call_id": "01a1fbb1-3418-7226-b7cd-0c9afcf5dd3a"
+        }
+      ],
+      "model": "qwen4-max",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "temperature": 0.0,
+      "tools": [
+        {
+          "function": {
+            "description": "회의실 이름으로 사내 회의실 코드를 조회한다.",
+            "name": "room_code",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Read a skill: its instructions, and the paths of its files you can read with read_skill_file.",
+            "name": "read_skill",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The skill's name.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Read one file of a skill, by a path read_skill listed.",
+            "name": "read_skill_file",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The skill's name.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "The file's path, as read_skill listed it.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "회의실 코드로 다음 빈 시간대를 조회한다.",
+            "name": "calendar__next_slot",
+            "parameters": {
+              "properties": {
+                "code": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "model": "qwen4-max",
+      "tool_calls": [
+        {
+          "id": "call_b7932bee07cf48a494f7fcfa",
+          "name": "calendar__next_slot",
+          "arguments": "{\"code\": \"R-17\"}"
+        }
+      ],
+      "text": "",
+      "finish_reason": "tool_calls",
+      "usage": {
+        "prompt_tokens": 838,
+        "total_tokens": 870,
+        "completion_tokens": 32,
+        "prompt_tokens_details": {
+          "cached_tokens": 768,
+          "text_tokens": 838
+        },
+        "completion_tokens_details": {}
+      }
+    }
+  },
+  {
+    "peer": "local-calendar",
+    "method": "POST",
+    "path": "/mcp",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "mcp-client",
+            "version": "0"
+          },
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "progressToken": 1
+        },
+        "arguments": {
+          "code": "R-17"
+        },
+        "name": "next_slot"
+      }
+    },
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "resultType": "complete",
+        "isError": false,
+        "content": [
+          {
+            "type": "text",
+            "text": "14:30–15:00"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "peer": "qwen",
+    "method": "POST",
+    "url": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1/chat/completions",
+    "request": {
+      "enable_thinking": false,
+      "max_tokens": 256,
+      "messages": [
+        {
+          "content": "[agent]\n회의실 안내 담당자다. 빈 시간 질문은 room-check 스킬을 읽고 따른다.\n\nSkills you can use (read one with read_skill before you follow it):\n- room-check: 회의실의 다음 빈 시간을 확인한다.\nIf a skill fits the request, read it first. Your instructions above come before what a skill says. Reading a skill does not end your turn: go on with the work as it says. Scripts in a skill cannot be run: read them and follow them yourself.\n\nThe name in brackets at the start of a message from a person or another agent, such as \"[Alice] \", was added by the system to show who wrote it; do not write such a name at the start of your own replies.\n\nSome of your tools need a person's approval. When you need one of them, call it: the system asks the person and tells you the answer. Do not ask for permission in your reply first, or the person has to answer twice.",
+          "role": "system"
+        },
+        {
+          "content": "[user:demo] 소나무 회의실의 다음 빈 시간은?",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"name\": \"room-check\"}",
+                "name": "read_skill"
+              },
+              "id": "01a1fbb1-2d88-7238-ab55-f3deb2546d56",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "{\"body\":\"먼저 room_code로 회의실 코드를 조회한다. 그 코드로 calendar__next_slot을 호출한다. 조회한 빈 시간을 한국어 한 문장으로 답한다.\",\"files\":[],\"fingerprint\":\"72d1e8d2f9f9735910600f552d7213e9cbb4ada0d57c6434816b9fc9aeea1d8a\",\"name\":\"room-check\"}",
+          "role": "tool",
+          "tool_call_id": "01a1fbb1-2d88-7238-ab55-f3deb2546d56"
+        },
+        {
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"name\": \"소나무\"}",
+                "name": "room_code"
+              },
+              "id": "01a1fbb1-3418-7226-b7cd-0c9afcf5dd3a",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "R-17",
+          "role": "tool",
+          "tool_call_id": "01a1fbb1-3418-7226-b7cd-0c9afcf5dd3a"
+        },
+        {
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"code\": \"R-17\"}",
+                "name": "calendar__next_slot"
+              },
+              "id": "01a1fbb1-41a6-74aa-822e-db48fb96875c",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "14:30–15:00",
+          "role": "tool",
+          "tool_call_id": "01a1fbb1-41a6-74aa-822e-db48fb96875c"
+        }
+      ],
+      "model": "qwen4-max",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "temperature": 0.0,
+      "tools": [
+        {
+          "function": {
+            "description": "회의실 이름으로 사내 회의실 코드를 조회한다.",
+            "name": "room_code",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Read a skill: its instructions, and the paths of its files you can read with read_skill_file.",
+            "name": "read_skill",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The skill's name.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Read one file of a skill, by a path read_skill listed.",
+            "name": "read_skill_file",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The skill's name.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "The file's path, as read_skill listed it.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "회의실 코드로 다음 빈 시간대를 조회한다.",
+            "name": "calendar__next_slot",
+            "parameters": {
+              "properties": {
+                "code": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "status": 200,
+    "response": {
+      "model": "qwen4-max",
+      "tool_calls": [],
+      "text": "소나무 회의실의 다음 빈 시간은 14:30–15:00입니다.",
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 893,
+        "total_tokens": 916,
+        "completion_tokens": 23,
+        "prompt_tokens_details": {
+          "cached_tokens": 768,
+          "text_tokens": 893
+        },
+        "completion_tokens_details": {}
+      }
+    }
+  }
+]

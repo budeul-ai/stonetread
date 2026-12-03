@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Answer, AnswerKind, Author, ErrorCode, ExecutionScope, GateDecision, GrantQuery,
-    MayAnswerFn, Message, PendingQuestion, QuestionKind, QuestionStatus, Remember, ToolSpec,
+    AllowedBy, Answer, AnswerKind, Author, ErrorCode, ExecutionScope, GrantQuery, MayAnswerFn,
+    Message, PendingQuestion, PermissionDecision, QuestionKind, QuestionStatus, Remember, ToolSpec,
     tools::ask_user,
 };
 use stonetread_engine::Incoming;
@@ -101,7 +101,7 @@ async fn asked(
     let (mail, _) = send_mail();
     let input = reading_cx("deploy", schema(&[]))
         .0
-        .gate(|_args, _cx| GateDecision::input("어디로?", json!({"type": "string"})));
+        .gate(|_args, _cx| PermissionDecision::input("어디로?", json!({"type": "string"})));
     let reply = match kind {
         Asked::Own => Reply::call("notion__create_page", json!({"title": "x"})),
         Asked::Req | Asked::NoOne => {
@@ -669,7 +669,7 @@ async fn d18_remember_always_writes_a_grant_for_every_thread() {
     let notion = TestToolset::new("notion", vec![toolset_tool("create_page", &["title"])])
         .account("jiyoung@acme")
         .owner(jiyoung())
-        .gate(|_tool, _cx| GateDecision::approval("만들까요?").remember("notion.page"));
+        .gate(|_tool, _cx| PermissionDecision::approval("만들까요?").remember("notion.page"));
     let model = ScriptedProvider::new()
         .then_call("notion__create_page", json!({"title": "x"}))
         .then_text("ok");
@@ -721,7 +721,7 @@ async fn d18_remember_always_writes_a_grant_for_every_thread() {
 #[tokio::test]
 async fn d19_an_offer_to_anyone_writes_a_grant_for_anyone() {
     let tool = push().0.gate(|_args, _cx| {
-        GateDecision::approval("push?")
+        PermissionDecision::approval("push?")
             .remember("k")
             .any_requester()
     });

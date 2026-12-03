@@ -59,7 +59,7 @@ run이 시작할 때도 같은 답을 읽는다. Agent를 조립한 뒤의 준�
 
 | | 기다리는 질문 | 기다리지 않는 질문 |
 | --- | --- | --- |
-| 묻는 법 | `ask_user(wait=true)`, 도구의 `GateDecision::input` | `ask_user(wait=false)`, 도구 안에서 `cx.post_question(...)` |
+| 묻는 법 | `ask_user(wait=true)`, 도구의 `PermissionDecision::input` | `ask_user(wait=false)`, 도구 안에서 `cx.post_question(...)` |
 | run | interrupt로 끝난다 | 계속한다. 도구 호출은 "물었다"로 바로 성공한다 |
 | 그 Agent의 줄 선 run | 답이 올 때까지 시작하지 않는다 | 붙잡지 않는다 |
 | 화면 | AG-UI interrupt다. 열려 있는 동안 표준 클라이언트는 새 메시지를 보내지 못한다 | activity 메시지(질문 카드, 종류 `stonetread.question`)다. 사람은 계속 말할 수 있다 |

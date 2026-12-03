@@ -15,6 +15,8 @@ use stonetread_core::model::{
 use crate::sse::DataLines;
 use crate::{QWEN_API_KEY, QWEN_BASE_URL};
 
+const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
 /// Where Qwen Cloud's OpenAI-compatible API lives when `QWEN_BASE_URL` is not set.
 const QWEN_DEFAULT_BASE_URL: &str = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
 
@@ -39,6 +41,7 @@ pub struct OpenAiCompatible {
     api_key: String,
     http: reqwest::Client,
     max_retries: u32,
+    token_limit_field: &'static str,
     thinking_field: Option<String>,
     models: HashMap<String, ModelSpec>,
 }
@@ -62,6 +65,7 @@ impl OpenAiCompatible {
             api_key: api_key.into(),
             http,
             max_retries: 2,
+            token_limit_field: "max_tokens",
             thinking_field: None,
             models: HashMap::new(),
         })
@@ -147,7 +151,8 @@ impl OpenAiCompatible {
             body.insert("top_p".into(), json!(top_p));
         }
         if let Some(max_tokens) = params.max_tokens {
-            body.insert("max_tokens".into(), json!(max_tokens));
+            body.remove("max_tokens");
+            body.insert(self.token_limit_field.into(), json!(max_tokens));
         }
         if let (Some(field), Some(thinking)) = (&self.thinking_field, params.thinking) {
             body.insert(field.clone(), json!(thinking));
@@ -203,13 +208,29 @@ impl std::fmt::Debug for OpenAiCompatible {
     }
 }
 
+fn api_key(variable: &str) -> Result<String, ModelError> {
+    std::env::var(variable)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| ModelError::Config(format!("{variable} is not set")))
+}
+
+/// The OpenAI Chat Completions API, using `OPENAI_API_KEY` and optionally `OPENAI_BASE_URL`. Select a model with
+/// `openai:<model-id>`. StoneTread's `max_tokens` sets OpenAI's `max_completion_tokens`.
+pub fn openai() -> Result<OpenAiCompatible, ModelError> {
+    let base_url = std::env::var("OPENAI_BASE_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| OPENAI_DEFAULT_BASE_URL.to_owned());
+    let mut provider = OpenAiCompatible::new("openai", base_url, api_key("OPENAI_API_KEY")?)?;
+    provider.token_limit_field = "max_completion_tokens";
+    Ok(provider)
+}
+
 /// Qwen Cloud, from `QWEN_API_KEY` and, when set, `QWEN_BASE_URL`. The provider is named
 /// `qwen`.
 pub fn qwen_cloud() -> Result<OpenAiCompatible, ModelError> {
-    let api_key = std::env::var(QWEN_API_KEY)
-        .ok()
-        .filter(|key| !key.is_empty())
-        .ok_or_else(|| ModelError::Config(format!("{QWEN_API_KEY} is not set")))?;
+    let api_key = api_key(QWEN_API_KEY)?;
     let base_url = std::env::var(QWEN_BASE_URL)
         .ok()
         .filter(|url| !url.is_empty())
@@ -1002,6 +1023,27 @@ mod tests {
                 "{error:?}"
             );
             assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_retries_but_exhausted_credit_does_not() {
+        use std::sync::atomic::Ordering;
+        for (body, expected) in [
+            (r#"{"error":{"code":"rate_limit_exceeded"}}"#, 2),
+            (r#"{"error":{"code":"credit_balance_exhausted"}}"#, 1),
+            (r#"{"error":{"code":"insufficient_quota"}}"#, 1),
+        ] {
+            let (url, seen) =
+                local_response("429 Too Many Requests", "application/json", body).await;
+            let provider = OpenAiCompatible::new("test", url, "key")
+                .unwrap()
+                .max_retries(1);
+            let result = provider
+                .stream(ModelRequest::new("m", [ChatMessage::user("hi")]))
+                .await;
+            assert!(matches!(result, Err(ModelError::Api { status: 429, .. })));
+            assert_eq!(seen.load(Ordering::SeqCst), expected);
         }
     }
 

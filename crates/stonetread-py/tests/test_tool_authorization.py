@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, HttpUrl, SecretBytes, SecretStr, field_validator
 
-from stonetread import Agent, Answer, GateDecision, MemoryStore, Runtime, Tool, ToolContext, ToolOutcomeUnknown, tool
+from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Runtime, Tool, ToolContext, ToolOutcomeUnknown, tool
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -41,9 +41,9 @@ async def test_gate_and_body_share_one_validation(invalid_first: bool) -> None:
     checked: list[Draft] = []
     delivered: list[Draft] = []
 
-    def gate(args: dict[str, Any], _ctx: ToolContext) -> GateDecision:
+    def gate(args: dict[str, Any], _ctx: ToolContext) -> PermissionDecision:
         checked.append(args["draft"])
-        return GateDecision.open()
+        return PermissionDecision.open()
 
     @tool(gate=gate)
     async def deliver(draft: Draft) -> str:
@@ -70,7 +70,7 @@ async def test_gate_and_body_share_one_validation(invalid_first: bool) -> None:
 async def test_unsupported_bound_values_close_the_gate() -> None:
     executed = []
 
-    @tool(gate=lambda _args, _ctx: GateDecision.open())
+    @tool(gate=lambda _args, _ctx: PermissionDecision.open())
     def deliver(destination: Any = object()) -> str:
         """Deliver the message."""
         executed.append(destination)
@@ -93,7 +93,7 @@ async def test_a_direct_call_has_its_own_arguments_when_reusing_a_context() -> N
         """Read a destination name."""
         return destination
 
-    @tool(gate=lambda _args, _ctx: GateDecision.open())
+    @tool(gate=lambda _args, _ctx: PermissionDecision.open())
     async def outer(ctx: ToolContext, destination: str) -> str:
         """Read a destination and its alternate."""
         alternate = await inner.call(ctx, {"destination": "alternate"})
@@ -124,8 +124,8 @@ async def test_a_later_runtime_rechecks_exact_authorization_terms(changed: str |
         def select_recipient(cls, value: str) -> str:
             return recipient
 
-    def gate(_args: dict[str, Any], _ctx: ToolContext) -> GateDecision:
-        return GateDecision.approval(prompt, remember=grant_key)
+    def gate(_args: dict[str, Any], _ctx: ToolContext) -> PermissionDecision:
+        return PermissionDecision.approval(prompt, remember=grant_key)
 
     @tool(gate=gate)
     def deliver(draft: Draft) -> str:
@@ -176,8 +176,8 @@ async def test_grant_permits_only_the_checked_arguments_on_an_idempotent_retry(c
         def select_recipient(cls, value: str) -> str:
             return recipient
 
-    def gate(_args: dict[str, Any], _ctx: ToolContext) -> GateDecision:
-        return GateDecision.approval("Deliver the message?", remember="mail")
+    def gate(_args: dict[str, Any], _ctx: ToolContext) -> PermissionDecision:
+        return PermissionDecision.approval("Deliver the message?", remember="mail")
 
     @tool(gate=gate, idempotent=True)
     def deliver(draft: Draft) -> str:

@@ -90,16 +90,22 @@ impl SkillShelf {
                     "files": content.files,
                     "fingerprint": content.fingerprint,
                 });
-                let at_start = self
-                    .snapshots
-                    .iter()
-                    .find(|snapshot| snapshot.name == name)
-                    .and_then(|snapshot| snapshot.fingerprint.as_deref());
-                if at_start.is_some_and(|fingerprint| fingerprint != content.fingerprint) {
+                let mut found = true;
+                if let Some(pinned) = self.snapshots.iter().find(|snapshot| snapshot.name == name)
+                    && pinned
+                        .fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| fp != content.fingerprint)
+                {
                     result["changed_since_start"] = Value::Bool(true);
+                    if !pinned.tools.is_empty() || !pinned.toolsets.is_empty() {
+                        // A failed read cannot become a durable activation on this or a later worker.
+                        found = false;
+                        result["error"] = Value::String("This skill changed since the run started; its tool bindings could not be activated.".to_owned());
+                    }
                 }
                 Read {
-                    found: true,
+                    found,
                     content: result.to_string(),
                 }
             }

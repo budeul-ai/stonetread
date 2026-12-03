@@ -196,8 +196,8 @@ async fn main() -> anyhow::Result<()> {
             let db = gate_db.clone();
             async move {
                 match (cx.conversation_id(), cx.requested_by()) {
-                    (Some(thread), Some(who)) if db.is_member(thread, who).await => GateDecision::Open,
-                    _ => GateDecision::deny("이 thread의 참여자가 시킨 일이 아니다"),
+                    (Some(thread), Some(who)) if db.is_member(thread, who).await => PermissionDecision::Open,
+                    _ => PermissionDecision::deny("이 thread의 참여자가 시킨 일이 아니다"),
                 }
             }
         })
@@ -560,9 +560,9 @@ async fn the_runtime(
             async move {
                 match (cx.conversation_id(), cx.requested_by()) {
                     (Some(thread), Some(who)) if db.is_member(thread, who).await => {
-                        GateDecision::Open
+                        PermissionDecision::Open
                     }
-                    _ => GateDecision::deny("이 thread의 참여자가 시킨 일이 아니다"),
+                    _ => PermissionDecision::deny("이 thread의 참여자가 시킨 일이 아니다"),
                 }
             }
         })

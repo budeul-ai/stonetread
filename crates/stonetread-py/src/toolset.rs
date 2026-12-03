@@ -56,7 +56,7 @@ pub(crate) struct PyMcpToolset {
 #[pymethods]
 impl PyMcpToolset {
     /// `credentials(request) -> str | None` gives the bearer token for each listing and call
-    /// (`async def`, or a plain `def` run in a worker thread). `gate(tool, ctx) -> GateDecision` is a plain
+    /// (`async def`, or a plain `def` run in a worker thread). `gate(tool, ctx) -> PermissionDecision` is a plain
     /// `def` called at once before each call; it must not wait on anything. Durations are seconds
     /// or a `timedelta`.
     #[new]

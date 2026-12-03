@@ -3,7 +3,7 @@
 from datetime import timedelta
 from typing import Any
 
-from stonetread import GateDecision, ToolContext, tool
+from stonetread import PermissionDecision, ToolContext, tool
 
 
 @tool(idempotent=True)
@@ -20,12 +20,12 @@ async def send_mail(ctx: ToolContext, to: str, subject: str, body: str) -> str:
     return f"{to}에게 보냈다"
 
 
-def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
     if args["amount"] > 10_000_000:
-        return GateDecision.deny("한 번에 1,000만 원을 넘게 보낼 수 없다")   # 묻지 않고 거절한다
+        return PermissionDecision.deny("한 번에 1,000만 원을 넘게 보낼 수 없다")   # 묻지 않고 거절한다
     if args["amount"] > 100_000:
-        return GateDecision.approval(f"{args['to']}에게 {args['amount']}원을 보낼까요?", expires_in=timedelta(hours=1))
-    return GateDecision.open()
+        return PermissionDecision.approval(f"{args['to']}에게 {args['amount']}원을 보낼까요?", expires_in=timedelta(hours=1))
+    return PermissionDecision.open()
 
 
 @tool(gate=transfer_gate)
@@ -36,11 +36,11 @@ async def transfer(ctx: ToolContext, to: str, amount: int) -> str:
     return f"{amount}원을 보냈다"
 
 
-def push_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+def push_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
     if args["branch"] == "main":
-        return GateDecision.deny("main에는 직접 push하지 않는다")
+        return PermissionDecision.deny("main에는 직접 push하지 않는다")
     # 기억을 내놓는다. 저장소를 키에 넣어서, "계속"이라고 하면 같은 저장소의 push만 다시 묻지 않는다.
-    return GateDecision.approval(f"{args['repo']}에 push할까요?", remember=f"github.push:{args['repo']}")
+    return PermissionDecision.approval(f"{args['repo']}에 push할까요?", remember=f"github.push:{args['repo']}")
 
 
 @tool(gate=push_gate)

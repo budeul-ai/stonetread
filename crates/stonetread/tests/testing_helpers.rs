@@ -39,7 +39,7 @@ fn with_toolset(toolset: &ScriptedToolset) -> Agent {
 
 #[tokio::test]
 async fn scripted_toolset_lists_its_tools_and_records_calls() -> stonetread::Result<()> {
-    let notion = notion().gate(|_tool, _cx| GateDecision::Open);
+    let notion = notion().gate(|_tool, _cx| PermissionDecision::Open);
     let listing = notion
         .list_tools(&run_start("assistant", &ThreadId::generate()))
         .await
@@ -270,9 +270,9 @@ async fn observers_delivered_waits_for_a_held_observer() -> stonetread::Result<(
 fn scripted_toolset_gate_reads_the_tool() {
     let notion = notion().gate(|tool: &ToolsetTool, _cx| {
         if tool.name() == "create_page" {
-            GateDecision::Open
+            PermissionDecision::Open
         } else {
-            GateDecision::deny("no")
+            PermissionDecision::deny("no")
         }
     });
     let cx = tool_context("assistant").build();
@@ -280,7 +280,7 @@ fn scripted_toolset_gate_reads_the_tool() {
         .input_schema(json!({}))
         .build();
     // The builder's `gate(f)` shadows the trait's `gate(tool, cx)` (usability note).
-    assert_eq!(Toolset::gate(&notion, &tool, &cx), GateDecision::Open);
+    assert_eq!(Toolset::gate(&notion, &tool, &cx), PermissionDecision::Open);
 }
 
 /// `TestControl::tick_tail` (api.md "테스트용"; `RuntimeBuilder::manual_ticks`): with manual ticks

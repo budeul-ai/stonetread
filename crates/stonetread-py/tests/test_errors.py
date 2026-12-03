@@ -16,7 +16,7 @@ from stonetread import (
     AgentNotFoundError,
     AgentSetupFailedError,
     ContextAddition,
-    GateDecision,
+    PermissionDecision,
     MemoryStore,
     Message,
     RunStart,
@@ -117,7 +117,7 @@ async def test_an_exception_in_a_context_source_is_agent_setup_failed() -> None:
 
 @pytest.mark.asyncio
 async def test_an_exception_in_a_tool_gate_denies_with_the_permission_sentence() -> None:
-    def broken_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+    def broken_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
         raise RuntimeError("the gate is broken")
 
     @tool(gate=broken_gate)
@@ -274,3 +274,9 @@ def test_qwen_cloud_without_a_key_is_model_failed(monkeypatch: pytest.MonkeyPatc
     monkeypatch.delenv("QWEN_API_KEY", raising=False)
     with pytest.raises(stonetread.ModelFailedError, match="QWEN_API_KEY"):
         stonetread.qwen_cloud()
+
+
+def test_openai_without_a_key_is_model_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(stonetread.ModelFailedError, match="OPENAI_API_KEY"):
+        stonetread.openai()

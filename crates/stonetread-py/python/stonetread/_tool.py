@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 from . import _native
 from ._errors import ToolError
 from ._invoke import is_async
-from ._native import GateDecision, Tool, ToolContext
+from ._native import PermissionDecision, Tool, ToolContext
 
 __all__ = ["tool"]
 
@@ -348,7 +348,7 @@ def _authorization_fingerprint(arguments: dict[str, Any]) -> str:
 def _make[F: Callable[..., Any]](
     f: F,
     approval: bool,
-    gate: Callable[[dict[str, Any], ToolContext], GateDecision] | None,
+    gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None,
     idempotent: bool,
     scope: dict[str, Any],
 ) -> Tool[F]:
@@ -364,11 +364,11 @@ def _make[F: Callable[..., Any]](
         raise TypeError("a @tool needs a docstring: it is the description the model reads")
     if gate is not None:
         if not callable(gate):
-            raise TypeError(f"gate= is a function (args, ctx) -> GateDecision, not {type(gate).__name__}")
+            raise TypeError(f"gate= is a function (args, ctx) -> PermissionDecision, not {type(gate).__name__}")
         if is_async(gate):
             raise TypeError(
                 "gate= is a plain def: it decides at once from its arguments and may not await "
-                "(no I/O, no locks); ask a person with GateDecision.approval, or check in the tool itself"
+                "(no I/O, no locks); ask a person with PermissionDecision.approval, or check in the tool itself"
             )
     signature = inspect.signature(f)
     parameters = list(signature.parameters.values())
@@ -447,13 +447,13 @@ def _make[F: Callable[..., Any]](
     if gate is not None or approval:
         user_gate = gate
 
-        def tool_gate(arguments: Any, ctx: ToolContext) -> GateDecision:
+        def tool_gate(arguments: Any, ctx: ToolContext) -> PermissionDecision:
             try:
                 bound = check(arguments)
             except ToolError as error:
-                return GateDecision.deny(str(error))
-            decision = GateDecision.open() if user_gate is None else user_gate(bound, ctx)
-            if not isinstance(decision, GateDecision) or decision.kind == "deny":
+                return PermissionDecision.deny(str(error))
+            decision = PermissionDecision.open() if user_gate is None else user_gate(bound, ctx)
+            if not isinstance(decision, PermissionDecision) or decision.kind == "deny":
                 return decision
             try:
                 fingerprint = _authorization_fingerprint(bound)
@@ -461,7 +461,7 @@ def _make[F: Callable[..., Any]](
                 logging.getLogger(__name__).warning(
                     "tool %s could not fingerprint its checked arguments (%s)", name, type(error).__name__
                 )
-                return GateDecision.deny("the tool's checked arguments could not be verified")
+                return PermissionDecision.deny("the tool's checked arguments could not be verified")
             ctx._prepare_arguments(bound, fingerprint)
             return decision
 
@@ -491,7 +491,7 @@ def tool[F: Callable[..., Any]](f: F, /) -> Tool[F]: ...
 def tool(
     *,
     approval: bool = False,
-    gate: Callable[[dict[str, Any], ToolContext], GateDecision] | None = None,
+    gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None = None,
     idempotent: bool = False,
 ) -> _Decorator: ...
 
@@ -501,7 +501,7 @@ def tool(
     /,
     *,
     approval: bool = False,
-    gate: Callable[[dict[str, Any], ToolContext], GateDecision] | None = None,
+    gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None = None,
     idempotent: bool = False,
 ) -> Tool[Any] | _Decorator:
     """Makes a `Tool` of a function: the name is the function's, the description its docstring,
@@ -514,7 +514,7 @@ def tool(
     An `async def` tool runs on the event loop; a plain `def` tool runs in a worker thread, so it
     may block (a sync driver, `requests`) without stalling the loop.
 
-    `approval=True`: every call asks a person first. `gate=f`: `f(args: dict, ctx) -> GateDecision`
+    `approval=True`: every call asks a person first. `gate=f`: `f(args: dict, ctx) -> PermissionDecision`
     decides per call; it is a plain `def` called at once, and must be a pure function of its
     arguments (no I/O, no locks, nothing that waits). `idempotent=True`: the call may be run again
     once when its result is unknown.

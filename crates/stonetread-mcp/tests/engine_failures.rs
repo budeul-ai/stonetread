@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Answer, Author, ExecutionScope, GateDecision, Outcome, QuestionKind, ToolCallStatus,
+    AllowedBy, Answer, Author, ExecutionScope, Outcome, PermissionDecision, QuestionKind,
+    ToolCallStatus,
 };
 use stonetread_mcp::{CredentialPurpose, CredentialRequest};
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
@@ -29,8 +30,11 @@ fn script() -> ScriptedProvider {
         .then_text("done")
 }
 
-fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> GateDecision {
-    GateDecision::Open
+fn open(
+    _tool: &stonetread_core::ToolsetTool,
+    _cx: &stonetread_core::ToolContext,
+) -> PermissionDecision {
+    PermissionDecision::Open
 }
 
 /// A 2026-07-28 server that lists `echo` and answers its n-th call (0, 1, ..) with `answer(n)`.
@@ -284,9 +288,9 @@ async fn an_idempotent_retry_is_not_sent_when_the_gate_refuses_now() {
                     .idempotent(["echo"])
                     .gate(move |_tool, _cx| {
                         if gated.fetch_add(1, Ordering::SeqCst) == 0 {
-                            GateDecision::Open
+                            PermissionDecision::Open
                         } else {
-                            GateDecision::deny("the quota for today is used up")
+                            PermissionDecision::deny("the quota for today is used up")
                         }
                     })
                     .build()

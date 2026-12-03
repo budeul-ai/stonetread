@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::JsonObject;
 use crate::error::{ToolError, ToolResult};
-use crate::gate::GateDecision;
+use crate::gate::PermissionDecision;
 use crate::id::{AgentKey, Author, ExecutionScope, MessageId, RunId, ToolCallId};
 use crate::model::ToolSpec;
 use crate::question::{PostedQuestion, Question};
@@ -310,7 +310,7 @@ impl From<Value> for ToolOutput {
 
 type CallFn =
     dyn Fn(ToolContext, Value) -> BoxFuture<'static, ToolResult<ToolOutput>> + Send + Sync;
-type GateFn = dyn Fn(&Value, &ToolContext) -> GateDecision + Send + Sync;
+type GateFn = dyn Fn(&Value, &ToolContext) -> PermissionDecision + Send + Sync;
 
 /// How long the message of an `approval()` tool's question may be, in characters.
 const APPROVAL_MESSAGE_CHARS: usize = 200;
@@ -425,7 +425,7 @@ impl Tool {
     #[must_use]
     pub fn gate(
         mut self,
-        f: impl Fn(&Value, &ToolContext) -> GateDecision + Send + Sync + 'static,
+        f: impl Fn(&Value, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
     ) -> Self {
         Arc::make_mut(&mut self.inner).gate = Some(Arc::new(f));
         self
@@ -442,12 +442,12 @@ impl Tool {
         let paragraph = first_paragraph(&self.inner.description);
         let approval: Arc<GateFn> = if paragraph.is_empty() {
             let question = crate::toolset::run_question(&self.inner.name);
-            Arc::new(move |_arguments, _cx| GateDecision::approval(question.clone()))
+            Arc::new(move |_arguments, _cx| PermissionDecision::approval(question.clone()))
         } else {
             let lead = paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned();
             let order = required_order(&self.inner.input_schema);
             Arc::new(move |arguments, _cx| {
-                GateDecision::approval(approval_message(&lead, &order, arguments))
+                PermissionDecision::approval(approval_message(&lead, &order, arguments))
             })
         };
         Arc::make_mut(&mut self.inner).approval = Some(approval);
@@ -523,19 +523,19 @@ impl Tool {
             .build()
     }
 
-    /// Evaluates the tool's own gate for these arguments. Returns [`GateDecision::Open`] by default. With
+    /// Evaluates the tool's own gate for these arguments. Returns [`PermissionDecision::Open`] by default. With
     /// both `gate` and `approval`, the stricter answer wins: a refusal, then an input, then an
     /// approval, then open; on a tie the `gate` function's answer is kept.
     #[must_use]
-    pub fn check(&self, arguments: &Value, cx: &ToolContext) -> GateDecision {
+    pub fn check(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
         if let Err(error) = self.check_arguments(arguments) {
-            return GateDecision::deny(error.message());
+            return PermissionDecision::deny(error.message());
         }
         let from_gate = self
             .inner
             .gate
             .as_ref()
-            .map_or(GateDecision::Open, |gate| gate(arguments, cx));
+            .map_or(PermissionDecision::Open, |gate| gate(arguments, cx));
         match &self.inner.approval {
             Some(approval) => {
                 let asked = approval(arguments, cx);
@@ -601,12 +601,12 @@ fn first_paragraph(description: &str) -> String {
 }
 
 /// How strict a gate's answer is, for combining a tool's `gate` with its `approval`.
-fn strictness(gate: &GateDecision) -> u8 {
+fn strictness(gate: &PermissionDecision) -> u8 {
     match gate {
-        GateDecision::Open => 0,
-        GateDecision::Approval(_) => 1,
-        GateDecision::Input(_) => 2,
-        GateDecision::Deny(_) => 3,
+        PermissionDecision::Open => 0,
+        PermissionDecision::Approval(_) => 1,
+        PermissionDecision::Input(_) => 2,
+        PermissionDecision::Deny(_) => 3,
     }
 }
 
@@ -804,7 +804,7 @@ pub struct ToolContextParts {
     pub approved_by: Option<Author>,
     /// The call.
     pub tool_call_id: ToolCallId,
-    /// The person's answer, when the tool's gate asked with `GateDecision::input`.
+    /// The person's answer, when the tool's gate asked with `PermissionDecision::input`.
     pub input: Option<Value>,
     /// The application's state put into the Runtime with `.data(value)`.
     pub data: DataMap,
@@ -930,7 +930,7 @@ impl ToolContext {
         &self.parts.tool_call_id
     }
 
-    /// The person's answer when the tool's gate asked with `GateDecision::input`.
+    /// The person's answer when the tool's gate asked with `PermissionDecision::input`.
     #[must_use]
     pub fn input(&self) -> Option<&Value> {
         self.parts.input.as_ref()
@@ -1158,7 +1158,7 @@ mod tests {
     fn a_tool_without_a_gate_is_open() {
         assert_eq!(
             search().check(&json!({}), &context(DataMap::new())),
-            GateDecision::Open
+            PermissionDecision::Open
         );
     }
 
@@ -1169,24 +1169,24 @@ mod tests {
             .input_schema(json!({ "type": "object" }))
             .function(|_cx, _arguments| async { Ok::<_, ToolError>("sent") })
             .gate(|arguments, _cx| match arguments["amount"].as_u64() {
-                Some(amount) if amount > 10_000_000 => GateDecision::deny("too much"),
+                Some(amount) if amount > 10_000_000 => PermissionDecision::deny("too much"),
                 Some(amount) if amount > 100_000 => {
-                    GateDecision::approval(format!("{amount}원을 보낼까요?"))
+                    PermissionDecision::approval(format!("{amount}원을 보낼까요?"))
                 }
-                _ => GateDecision::Open,
+                _ => PermissionDecision::Open,
             });
         let cx = context(DataMap::new());
         assert_eq!(
             transfer.check(&json!({ "amount": 5 }), &cx),
-            GateDecision::Open
+            PermissionDecision::Open
         );
         assert_eq!(
             transfer.check(&json!({ "amount": 200_000 }), &cx),
-            GateDecision::approval("200000원을 보낼까요?")
+            PermissionDecision::approval("200000원을 보낼까요?")
         );
         assert_eq!(
             transfer.check(&json!({ "amount": 20_000_000 }), &cx),
-            GateDecision::deny("too much")
+            PermissionDecision::deny("too much")
         );
     }
 
@@ -1198,9 +1198,11 @@ mod tests {
         );
         assert_eq!(
             gate,
-            GateDecision::approval("메일을 보낸다: team@example.com, 취소, 내일 회의는 없다, 3")
+            PermissionDecision::approval(
+                "메일을 보낸다: team@example.com, 취소, 내일 회의는 없다, 3"
+            )
         );
-        let GateDecision::Approval(ask) = send_mail().check(
+        let PermissionDecision::Approval(ask) = send_mail().check(
             &json!({ "to": "x".repeat(300), "subject": "", "body": "" }),
             &context(DataMap::new()),
         ) else {
@@ -1214,31 +1216,34 @@ mod tests {
     fn approval_and_a_gate_together_give_the_stricter_in_either_order() {
         let gated = |tool: Tool| {
             tool.gate(|arguments, _cx| match arguments["to"].as_str() {
-                Some("ceo@example.com") => GateDecision::deny("not to the CEO"),
-                Some("") => GateDecision::input("to whom?", json!({ "type": "string" })),
-                _ => GateDecision::Open,
+                Some("ceo@example.com") => PermissionDecision::deny("not to the CEO"),
+                Some("") => PermissionDecision::input("to whom?", json!({ "type": "string" })),
+                _ => PermissionDecision::Open,
             })
         };
         let cx = context(DataMap::new());
         for tool in [
             gated(send_mail()),
-            gated(send_mail().gate(|_, _| GateDecision::Open)).approval(),
+            gated(send_mail().gate(|_, _| PermissionDecision::Open)).approval(),
         ] {
             let asked = tool.check(
                 &json!({ "to": "team@example.com", "subject": "s", "body": "b" }),
                 &cx,
             );
-            assert!(matches!(asked, GateDecision::Approval(_)), "{asked:?}");
+            assert!(
+                matches!(asked, PermissionDecision::Approval(_)),
+                "{asked:?}"
+            );
             assert_eq!(
                 tool.check(
                     &json!({ "to": "ceo@example.com", "subject": "s", "body": "b" }),
                     &cx
                 ),
-                GateDecision::deny("not to the CEO")
+                PermissionDecision::deny("not to the CEO")
             );
             assert!(matches!(
                 tool.check(&json!({ "to": "", "subject": "s", "body": "b" }), &cx),
-                GateDecision::Input(_)
+                PermissionDecision::Input(_)
             ));
         }
     }
@@ -1246,11 +1251,11 @@ mod tests {
     #[test]
     fn a_tool_has_a_gate_when_it_was_given_one_or_approval() {
         assert!(!search().has_gate());
-        assert!(search().gate(|_, _| GateDecision::Open).has_gate());
+        assert!(search().gate(|_, _| PermissionDecision::Open).has_gate());
         assert!(search().approval().has_gate());
         assert!(
             search()
-                .gate(|_, _| GateDecision::Open)
+                .gate(|_, _| PermissionDecision::Open)
                 .approval()
                 .has_gate()
         );
@@ -1265,7 +1270,7 @@ mod tests {
                 &json!({ "to": "team@example.com" }),
                 &context(DataMap::new())
             ),
-            GateDecision::approval(
+            PermissionDecision::approval(
                 "메일을 보낸다. 같은 tool call로는 한 번만 나간다: team@example.com"
             )
         );
@@ -1448,6 +1453,6 @@ mod tests {
             .function(|_cx, _arguments| async { Ok::<_, ToolError>("done") })
             .approval();
         let gate = tool.check(&json!({ "path": "/tmp" }), &context(DataMap::new()));
-        assert_eq!(gate, GateDecision::approval("Run wipe?"));
+        assert_eq!(gate, PermissionDecision::approval("Run wipe?"));
     }
 }

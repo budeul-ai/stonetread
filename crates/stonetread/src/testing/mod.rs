@@ -96,7 +96,7 @@ impl TestToolContext {
         self
     }
 
-    /// The person's answer to the tool's `GateDecision::input` (`cx.input()`).
+    /// The person's answer to the tool's `PermissionDecision::input` (`cx.input()`).
     pub fn input(mut self, value: serde_json::Value) -> Self {
         self.parts.input = Some(value);
         self

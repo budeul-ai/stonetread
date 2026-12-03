@@ -207,7 +207,7 @@ stonetread-agui가 쓰는 읽기다.
 
 - **메시지와 tool call.** assistant 메시지가 만든 tool call들은 Store가 `st_tool_calls`의 행으로 나눠 쓰고, 읽을
   때 메시지에 다시 채운다.
-- **사람을 기다리는 호출.** 승인을 기다리는 호출만이 아니고, 기다리는 `ask_user`의 호출과 `gate` 콜백이 `GateDecision::input(..)`을 반환해
+- **사람을 기다리는 호출.** 승인을 기다리는 호출만이 아니고, 기다리는 `ask_user`의 호출과 `gate` 콜백이 `PermissionDecision::input(..)`을 반환해
   물은 호출도 `awaiting_approval`이다. 답이 오면 `approved`가 된다. 따로 된 `awaiting_input`은 없다.
 - **상태.** 사용자가 질문에 거절로 답하면 `rejected`, 호출 정책이 실행을 거절하면 `denied`다. 첫 검사에서 거절하면 승인 질문을 만들지 않는다. 사용자가 승인한 뒤 실행 직전 재검사에서 거절되면 기존 질문과 답은 기록에 남고 호출은 실행되지 않는다. 거절 사유는 `error`에 있다.
   `cancelled`는 실행되기 전에 run이나 thread를 멈춘 것이고, 이미 승인된 호출도 그렇다. `expired`는 그 호출의

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Answer, Author, ErrorCode, ExecutionScope, GateDecision, NewGrant, Outcome,
+    AllowedBy, Answer, Author, ErrorCode, ExecutionScope, NewGrant, Outcome, PermissionDecision,
     QuestionId, QuestionKind, QuestionStatus, RunStatus, Tool, ToolCallRecord, ToolCallStatus,
     ToolsetCallError, ToolsetOutput,
 };
@@ -45,7 +45,9 @@ fn tool_t(hold: &support::Hold, allowed: Allowed, idempotent: bool) -> (Tool, Co
     let tool = match allowed {
         Allowed::Gate => tool,
         Allowed::Approval => tool.approval(),
-        Allowed::Grant => tool.gate(|_args, _cx| GateDecision::approval("t?").remember("t:key")),
+        Allowed::Grant => {
+            tool.gate(|_args, _cx| PermissionDecision::approval("t?").remember("t:key"))
+        }
     };
     (if idempotent { tool.idempotent() } else { tool }, count)
 }
@@ -437,7 +439,7 @@ async fn toolset_call_ends(
     outcome: Result<ToolsetOutput, ToolsetCallError>,
 ) -> (Harness, ExecutionScope, ScriptedProvider, TestToolset) {
     let docs = TestToolset::new("docs", vec![toolset_tool("search", &["q"])])
-        .gate(|_tool, _cx| GateDecision::Open);
+        .gate(|_tool, _cx| PermissionDecision::Open);
     docs.result("search", outcome);
     let model = ScriptedProvider::new()
         .then_call("docs__search", json!({"q": "x"}))
@@ -484,9 +486,9 @@ async fn unknown_in_run(refuse: bool) -> (Harness, ExecutionScope, ScriptedProvi
     .gate(move |_tool, _cx| {
         let n = gated.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if refuse && n > 0 {
-            GateDecision::deny("no longer")
+            PermissionDecision::deny("no longer")
         } else {
-            GateDecision::Open
+            PermissionDecision::Open
         }
     });
     docs.result_once("search", Err(ToolsetCallError::Unknown("502".into())));
@@ -888,9 +890,9 @@ fn on_kims_account(hold: &support::Hold) -> TestToolset {
     .account("kim@example.com")
     .gate(|tool, _cx| {
         if tool.name() == "a" {
-            GateDecision::approval("보낼까요?")
+            PermissionDecision::approval("보낼까요?")
         } else {
-            GateDecision::Open
+            PermissionDecision::Open
         }
     });
     n.hold("w", hold);
@@ -986,9 +988,9 @@ async fn the_re_checks_run_before_the_retry_question() {
     let (tool, count) = held("t", &hold);
     let tool = tool.gate(move |_args, _cx| {
         if now.load(Ordering::SeqCst) {
-            GateDecision::deny("no longer")
+            PermissionDecision::deny("no longer")
         } else {
-            GateDecision::approval("t?")
+            PermissionDecision::approval("t?")
         }
     });
     let model = ScriptedProvider::new().script(
@@ -1328,9 +1330,9 @@ async fn an_approved_retry_refused_by_the_re_check_stays_unknown_and_says_why() 
     let (tool, count) = held("t", &hold);
     let tool = tool.gate(move |_args, _cx| {
         if now.load(Ordering::SeqCst) {
-            GateDecision::deny("no longer")
+            PermissionDecision::deny("no longer")
         } else {
-            GateDecision::approval("t?")
+            PermissionDecision::approval("t?")
         }
     });
     let model = ScriptedProvider::new().script(
@@ -1408,7 +1410,7 @@ async fn two_engines_on_one_unknown_idempotent_call_run_it_once_more() {
             if second {
                 waiting.wait().await;
             }
-            Ok(GateDecision::Open)
+            Ok(PermissionDecision::Open)
         }
         .boxed()
     });

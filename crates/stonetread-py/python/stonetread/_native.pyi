@@ -50,6 +50,7 @@ __all__ = [
     "NativeRuntime",
     "OpenAiCompatible",
     "OutputSpeed",
+    "PermissionDecision",
     "RecentRuns",
     "RunHandle",
     "Pause",
@@ -78,6 +79,7 @@ __all__ = [
     "message_tool",
     "message_user",
     "observers_delivered",
+    "openai",
     "qwen_cloud",
     "run_start",
     "start",
@@ -265,6 +267,9 @@ class OpenAiCompatible:
         thinking_field: str | None = None,
     ) -> OpenAiCompatible: ...
 
+def openai(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAiCompatible:
+    """OpenAI Chat Completions, using `OPENAI_API_KEY`. Raises `ModelFailedError` if missing."""
+
 def qwen_cloud(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAiCompatible:
     """Qwen Cloud, from `QWEN_API_KEY` (and `QWEN_BASE_URL`). Without a key: `ModelFailedError`."""
 
@@ -320,6 +325,7 @@ class Skill:
         *,
         preload: bool = False,
         load: Callable[[], str | Awaitable[str]] | None = None,
+        tools: Sequence[str] | None = None,
     ) -> Skill: ...
     @staticmethod
     def from_dir(path: str | os.PathLike[str]) -> Skill:
@@ -330,6 +336,9 @@ class Skill:
     def description(self) -> str: ...
     @property
     def front_matter(self) -> dict[str, Any]: ...
+    @property
+    def tools(self) -> list[str]:
+        """Model-facing names selected from Agent.skill_tools."""
     @property
     def is_preloaded(self) -> bool: ...
     @property
@@ -364,6 +373,7 @@ class Agent:
         tools: Sequence[Tool] | None = None,
         toolsets: Sequence[McpToolset | ScriptedToolset | SkillToolset] | None = None,
         skills: Sequence[Skill] | None = None,
+        skill_tools: Sequence[Tool | McpToolset | ScriptedToolset] | None = None,
         context_sources: Sequence[RecentRuns | _ContextSource | Callable[[RunStart], ContextAddition | None | Awaitable[ContextAddition | None]]] | None = None,
         context_policy: ContextPolicy | None = None,
         output_speed: OutputSpeed | None = None,
@@ -400,12 +410,12 @@ class Agent:
 # ---- tools ----
 
 @final
-class GateDecision:
+class PermissionDecision:
     """What a gate decides about one tool call."""
 
     __hash__: ClassVar[None]  # type: ignore[assignment]
     @staticmethod
-    def open() -> GateDecision:
+    def open() -> PermissionDecision:
         """The call runs."""
     @staticmethod
     def approval(
@@ -415,19 +425,21 @@ class GateDecision:
         any_requester: bool = False,
         remember_expires_in: _Seconds | None = None,
         expires_in: _Seconds | None = None,
-    ) -> GateDecision:
+    ) -> PermissionDecision:
         """A person approves first; `remember` offers to remember the approval under that key."""
     @staticmethod
-    def input(message: str, schema: Mapping[str, Any], *, expires_in: _Seconds | None = None) -> GateDecision:
+    def input(message: str, schema: Mapping[str, Any], *, expires_in: _Seconds | None = None) -> PermissionDecision:
         """A person gives an input first, shaped by `schema`; the tool reads it as `ctx.input`."""
     @staticmethod
-    def deny(reason: str) -> GateDecision:
+    def deny(reason: str) -> PermissionDecision:
         """The call is refused without asking; the model reads the reason."""
     @property
     def kind(self) -> Literal["open", "approval", "input", "deny"]: ...
     @property
     def message(self) -> str | None: ...
     def __eq__(self, other: object, /) -> bool: ...
+
+GateDecision = PermissionDecision
 
 @final
 class ToolEvent:
@@ -496,7 +508,7 @@ class Tool[F = Callable[..., Any] | None]:
     @overload
     def function[G: Callable[[ToolContext, Any], Any]](
         name: str, description: str, schema: Mapping[str, Any], f: G, *,
-        gate: Callable[[Any, ToolContext], GateDecision] | None = None, approval: bool = False,
+        gate: Callable[[Any, ToolContext], PermissionDecision] | None = None, approval: bool = False,
         idempotent: bool = False, _fn: None = None,
     ) -> Tool[G]: ...
     @staticmethod
@@ -507,7 +519,7 @@ class Tool[F = Callable[..., Any] | None]:
         schema: Mapping[str, Any],
         f: Callable[[ToolContext, Any], Any],
         *,
-        gate: Callable[[Any, ToolContext], GateDecision] | None = None,
+        gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,
         approval: bool = False,
         idempotent: bool = False,
         _fn: G,
@@ -546,7 +558,7 @@ class McpToolset:
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
         tools: Sequence[str] | None = None,
-        gate: Callable[[ToolsetTool, ToolContext], GateDecision] | None = None,
+        gate: Callable[[ToolsetTool, ToolContext], PermissionDecision] | None = None,
         idempotent: Sequence[str] | None = None,
         timeout: _Seconds | None = None,
         headers: Mapping[str, str] | None = None,
@@ -571,7 +583,7 @@ class ScriptedToolset:
         results: Mapping[str, Any] | None = None,
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
-        gate: Callable[[ToolsetTool, ToolContext], GateDecision] | None = None,
+        gate: Callable[[ToolsetTool, ToolContext], PermissionDecision] | None = None,
         idempotent: Sequence[str] | None = None,
     ) -> ScriptedToolset: ...
     @property

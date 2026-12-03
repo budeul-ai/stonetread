@@ -10,7 +10,6 @@ use super::{ConnectorRow, Db, FeedItem, FeedKind, Instance, ProjectId};
 
 // ---- examples/memory.md lines 26–73 ----
 
-
 use stonetread::prelude::*;
 
 /// Agent Navigator의 인스턴스를 run마다 agent로 조립한다.
@@ -29,18 +28,23 @@ impl Instances {
         let Some(inst) = self.db.active_instance(start.agent().as_str()).await? else {
             return Err(ResolveError::not_found(start.agent()));
         };
-        let base = self.db.agent(&inst.agent_id).await?;           // 설치된 Agent의 기본값
-        let thread = start.conversation_id().ok_or_else(|| ResolveError::new("대화가 필요하다"))?;
-        let project = self.db.project_of(thread).await?;          // thread는 프로젝트 하나에 속한다
+        let base = self.db.agent(&inst.agent_id).await?; // 설치된 Agent의 기본값
+        let thread = start
+            .conversation_id()
+            .ok_or_else(|| ResolveError::new("대화가 필요하다"))?;
+        let project = self.db.project_of(thread).await?; // thread는 프로젝트 하나에 속한다
         let workspace = self.db.workspace(&project.workspace_id).await?;
-        let index = self.db.memory_index(&project.id).await?;      // MEMORY.md
-        let others: Vec<ThreadId> = self.db.threads_of(&project.id).await?
+        let index = self.db.memory_index(&project.id).await?; // MEMORY.md
+        let others: Vec<ThreadId> = self
+            .db
+            .threads_of(&project.id)
+            .await?
             .into_iter()
-            .filter(|t| t != thread)                            // 이 thread의 일은 이미 대화에 있다
+            .filter(|t| t != thread) // 이 thread의 일은 이미 대화에 있다
             .collect();
 
         Ok(Agent::builder(start.agent().clone())
-            .name(&inst.name)                                    // 표시 이름. "AA"
+            .name(&inst.name) // 표시 이름. "AA"
             .model(inst.model.as_deref().unwrap_or(&base.model))
             // 층은 이 순서로 쌓인다. 부딪칠 때 무엇을 따를지는 첫 층이 모델에게 알린다.
             .instruction(Instruction::new("workspace", workspace.preamble(&project)))
@@ -67,22 +71,35 @@ impl AgentResolver for Instances {
 #[tool(idempotent)]
 async fn memory_read(cx: &ToolContext, path: String) -> ToolResult<String> {
     let db = cx.data::<Db>();
-    let thread = cx.conversation_id().ok_or_else(|| ToolError::new("대화가 필요하다"))?;
+    let thread = cx
+        .conversation_id()
+        .ok_or_else(|| ToolError::new("대화가 필요하다"))?;
     let project = db.project_of(thread).await?;
     match db.memory_doc(&project.id, &path).await? {
         Some(doc) => Ok(doc.body),
-        None => Err(ToolError::new(format!("{path}는 이 프로젝트의 메모리에 없다"))),
+        None => Err(ToolError::new(format!(
+            "{path}는 이 프로젝트의 메모리에 없다"
+        ))),
     }
 }
 
 /// 프로젝트 메모리의 문서 하나를 쓴다. 새 문서면 MEMORY.md 색인에 summary를 한 줄로 더한다.
 #[tool(idempotent)]
-async fn memory_write(cx: &ToolContext, path: String, body: String, summary: String) -> ToolResult<String> {
+async fn memory_write(
+    cx: &ToolContext,
+    path: String,
+    body: String,
+    summary: String,
+) -> ToolResult<String> {
     let db = cx.data::<Db>();
-    let thread = cx.conversation_id().ok_or_else(|| ToolError::new("대화가 필요하다"))?;
+    let thread = cx
+        .conversation_id()
+        .ok_or_else(|| ToolError::new("대화가 필요하다"))?;
     let project = db.project_of(thread).await?;
     // 판마다 누가(agent), 어느 run에서 고쳤는지 남긴다. 내용이 같으면 새 판을 만들지 않는다.
-    let rev = db.write_memory(&project.id, &path, &body, &summary, cx.agent(), cx.run_id()).await?;
+    let rev = db
+        .write_memory(&project.id, &path, &body, &summary, cx.agent(), cx.run_id())
+        .await?;
     Ok(format!("{path}를 {rev}판으로 저장했다"))
 }
 
@@ -116,7 +133,7 @@ impl Feed {
             .insert_feed_once(FeedItem {
                 run: run.run_id.clone(),
                 to: to.clone(),
-                kind: FeedKind::Answer,          // 화면 이름 "내 요청에 대한 답변"
+                kind: FeedKind::Answer, // 화면 이름 "내 요청에 대한 답변"
                 thread: thread.clone(),
                 by: run.agent.clone(),
                 request: summary.request.clone(),
@@ -147,7 +164,10 @@ pub struct Notices {
 }
 
 impl ContextSource for Notices {
-    fn before_run<'a>(&'a self, _start: &'a RunStart) -> BoxFuture<'a, Result<ContextAddition, ContextError>> {
+    fn before_run<'a>(
+        &'a self,
+        _start: &'a RunStart,
+    ) -> BoxFuture<'a, Result<ContextAddition, ContextError>> {
         Box::pin(async move {
             let notices = self.db.notices(&self.project, 10).await?;
             let messages = notices
@@ -178,7 +198,11 @@ use stonetread::prelude::*;
 
 /// 이 workspace에서 언제나 지킬 것. 짧아서 지침에 미리 싣는다.
 fn house_rules() -> Skill {
-    Skill::builder("house-rules").description("이 workspace에서 지킬 것").body("사람의 연락처와 계좌 번호는 적지 않는다.").build().preload()
+    Skill::builder("house-rules")
+        .description("이 workspace에서 지킬 것")
+        .body("사람의 연락처와 계좌 번호는 적지 않는다.")
+        .build()
+        .preload()
 }
 
 impl Instances {
@@ -195,10 +219,13 @@ impl Instances {
         // 기본 스킬과 이름이 같으면 인스턴스의 것이 이긴다.
         for row in self.db.instance_skills(&inst.id).await? {
             let (db, id) = (self.db.clone(), row.id.clone());
-            let skill = Skill::builder(&row.name).description(&row.description).loader(move || {
-                let (db, id) = (db.clone(), id.clone());
-                async move { db.skill_body(id).await }
-            }).build();
+            let skill = Skill::builder(&row.name)
+                .description(&row.description)
+                .loader(move || {
+                    let (db, id) = (db.clone(), id.clone());
+                    async move { db.skill_body(id).await }
+                })
+                .build();
             by_name.insert(row.name, skill);
         }
 
@@ -215,15 +242,19 @@ impl Instances {
 // They cannot stand at item level (7.L7): the body of a method taking what they name.
 
 impl Instances {
-    pub async fn skills_block_1(&self, start: &RunStart, inst: Instance, base: super::AgentRow) -> Result<Agent, ResolveError> {
-
+    pub async fn skills_block_1(
+        &self,
+        start: &RunStart,
+        inst: Instance,
+        base: super::AgentRow,
+    ) -> Result<Agent, ResolveError> {
         // Instances::assemble 안에서. inst와 base(설치된 Agent의 기본값)는 앱의 기억 정책 페이지와 같다.
         Ok(Agent::builder(start.agent().clone())
             .name(&inst.name)
             .model(inst.model.as_deref().unwrap_or(&base.model)) // 모델이 없으면 build()가 받지 않는다
             // ... 지침과 메모리 도구는 앱의 기억 정책 페이지와 같다
             .skills(self.skills(&inst).await?)
-            .toolsets(self.toolsets(&inst).await?)   // 아래 "toolset"
+            .toolsets(self.toolsets(&inst).await?) // 아래 "toolset"
             .build()?)
     }
 }
@@ -257,10 +288,13 @@ impl Instances {
                     })
                     .tools(["search", "fetch", "create_page"]) // 이 셋만 모델에 보인다
                     .gate(move |tool, _cx| match tool.name() {
-                        "search" | "fetch" => GateDecision::Open, // 읽기는 묻지 않는다
+                        "search" | "fetch" => PermissionDecision::Open, // 읽기는 묻지 않는다
                         // 쓰는 도구는 묻는다. 키 하나를 나눠 쓰므로 한 번 "계속"이라고 하면 함께 묻지 않는다.
-                        _ => GateDecision::approval(format!("{account}의 Notion 계정으로 {}을 실행할까요?", tool.name()))
-                            .remember("notion.write"),
+                        _ => PermissionDecision::approval(format!(
+                            "{account}의 Notion 계정으로 {}을 실행할까요?",
+                            tool.name()
+                        ))
+                        .remember("notion.write"),
                     })
                     .idempotent(["search", "fetch"]) // 결과를 모를 때 다시 불러도 되는 것
                     .timeout(Duration::from_secs(30))
@@ -286,8 +320,8 @@ fn github(db: &Db, conn: &ConnectorRow) -> Result<McpToolset, ResolveError> {
             async move { tokens.bearer_for(req.agent(), "github").await }
         })
         .header("X-MCP-Toolsets", "repos,issues") // 이 두 묶음의 도구만 받는다
-        .header("X-MCP-Readonly", "true")         // 읽기만 하는 도구
-        .gate(|_tool, _cx| GateDecision::Open)           // 읽기 전용이라 묻지 않는다
+        .header("X-MCP-Readonly", "true") // 읽기만 하는 도구
+        .gate(|_tool, _cx| PermissionDecision::Open) // 읽기 전용이라 묻지 않는다
         .build()?)
 }
 

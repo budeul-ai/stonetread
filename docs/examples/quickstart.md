@@ -35,9 +35,9 @@ Rust는 `src/main.rs`에 저장한 뒤 `cargo run`을, Python은 `main.py`에 �
 **Rust**
 
 ```rust
-let run = runtime
-    .run(RunRequest::new(&thread, "assistant").message(Message::user("서울 날씨 어때?")))
-    .await?;
+let message = Message::user("서울 날씨 어때?");
+let request = RunRequest::new(&thread, "assistant").message(message);
+let run = runtime.run(request).await?;
 
 let result = run.wait().await?;
 println!("{}", result.text());
@@ -48,7 +48,10 @@ println!("{}", result.text());
 **Python**
 
 ```python
-run = await runtime.run(thread, agent=agent.key, messages=[Message.user("서울 날씨 어때?")])
+run = await runtime.run(
+    thread, agent=agent.key,
+    messages=[Message.user("서울 날씨 어때?")],
+)
 
 result = await run.wait()
 print(result.text)

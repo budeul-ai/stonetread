@@ -8,7 +8,7 @@
 //! ```no_run
 //! use std::time::Duration;
 //!
-//! use stonetread_core::{Author, GateDecision};
+//! use stonetread_core::{Author, PermissionDecision};
 //! use stonetread_mcp::McpToolset;
 //!
 //! let notion = McpToolset::http("notion", "https://mcp.example.com/mcp")
@@ -21,8 +21,8 @@
 //!     .account_owner(Author::user("jiyoung"))
 //!     .tools(["search", "fetch", "create_page"])
 //!     .gate(|tool, _cx| match tool.name() {
-//!         "search" | "fetch" => GateDecision::Open,
-//!         _ => GateDecision::approval(format!("Run {} in Notion?", tool.name())).remember("notion.write"),
+//!         "search" | "fetch" => PermissionDecision::Open,
+//!         _ => PermissionDecision::approval(format!("Run {} in Notion?", tool.name())).remember("notion.write"),
 //!     })
 //!     .idempotent(["search", "fetch"])
 //!     .timeout(Duration::from_secs(30))

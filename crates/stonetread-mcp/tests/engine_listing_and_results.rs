@@ -12,14 +12,17 @@ mod support;
 
 use rmcp::model::CacheScope;
 use serde_json::{Value, json};
-use stonetread_core::{ExecutionScope, GateDecision, RunRef, ToolCallStatus};
+use stonetread_core::{ExecutionScope, PermissionDecision, RunRef, ToolCallStatus};
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider, ScriptedRequest};
 use support::engine::{Pods, agent_with, offered, result_in};
 use support::raw::{Raw, RawRequest, raw_server};
 use support::{server, toolset};
 
-fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> GateDecision {
-    GateDecision::Open
+fn open(
+    _tool: &stonetread_core::ToolsetTool,
+    _cx: &stonetread_core::ToolContext,
+) -> PermissionDecision {
+    PermissionDecision::Open
 }
 
 /// A server whose `tools/list` is `tools`, and one run that only reads what it is offered.

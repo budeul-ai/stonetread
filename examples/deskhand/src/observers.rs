@@ -150,19 +150,19 @@ pub async fn may_answer(
 }
 
 /// The application's gate: only work someone in the thread asked for may use tools.
-pub async fn app_gate(shop: Shop, _call: ToolCall, cx: ToolContext) -> GateDecision {
+pub async fn app_gate(shop: Shop, _call: ToolCall, cx: ToolContext) -> PermissionDecision {
     // S15: a gate whose backend hangs (the switch `gate_hang`).
     if shop.flag_on("gate_hang").await {
         std::future::pending::<()>().await;
     }
     match (cx.conversation_id(), cx.requested_by()) {
         (Some(thread), Some(who)) if shop.is_member(thread.as_str(), who.id()).await => {
-            GateDecision::Open
+            PermissionDecision::Open
         }
         (Some(_), Some(_)) => {
-            GateDecision::deny("the person who asked for this is not in the thread")
+            PermissionDecision::deny("the person who asked for this is not in the thread")
         }
-        (Some(_), None) => GateDecision::deny("nobody asked for this run"),
-        (None, _) => GateDecision::deny("Deskhand tools require a conversation"),
+        (Some(_), None) => PermissionDecision::deny("nobody asked for this run"),
+        (None, _) => PermissionDecision::deny("Deskhand tools require a conversation"),
     }
 }

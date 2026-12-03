@@ -14,7 +14,7 @@ from stonetread import (
     Agent,
     Answer,
     AnswerNotAllowedError,
-    GateDecision,
+    PermissionDecision,
     MemoryStore,
     Message,
     PendingQuestion,
@@ -62,12 +62,12 @@ def told(model: ScriptedProvider) -> str:
     return "\n".join(m.text for m in model.requests[1].messages if m.role == "tool")
 
 
-def refuse_sync(call: ToolCall, ctx: ToolContext) -> GateDecision:
-    return GateDecision.deny(f"{call.name}: {ctx.requested_by}는 보낼 수 없다")
+def refuse_sync(call: ToolCall, ctx: ToolContext) -> PermissionDecision:
+    return PermissionDecision.deny(f"{call.name}: {ctx.requested_by}는 보낼 수 없다")
 
 
-async def refuse_async(call: ToolCall, ctx: ToolContext) -> GateDecision:
-    return GateDecision.deny(f"{call.name}: {ctx.requested_by}는 보낼 수 없다")
+async def refuse_async(call: ToolCall, ctx: ToolContext) -> PermissionDecision:
+    return PermissionDecision.deny(f"{call.name}: {ctx.requested_by}는 보낼 수 없다")
 
 
 @pytest.mark.parametrize("gate", [refuse_sync, refuse_async], ids=["def", "async def"])
@@ -81,7 +81,7 @@ async def test_a_gate_returning_a_plain_gate_is_taken(gate: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_a_gate_that_fails_refuses_the_call_and_the_run_goes_on() -> None:
-    async def broken(call: ToolCall, ctx: ToolContext) -> GateDecision:
+    async def broken(call: ToolCall, ctx: ToolContext) -> PermissionDecision:
         raise ConnectionError("the members table is down")
 
     async with runtime(Call("send", {}), Text("못 보냈습니다"), gate=broken) as (rt, model, runs):
@@ -93,7 +93,7 @@ async def test_a_gate_that_fails_refuses_the_call_and_the_run_goes_on() -> None:
 
 @pytest.mark.asyncio
 async def test_a_gate_returning_something_else_refuses_the_call() -> None:
-    def forgot_to_return(call: ToolCall, ctx: ToolContext) -> GateDecision:
+    def forgot_to_return(call: ToolCall, ctx: ToolContext) -> PermissionDecision:
         return None  # type: ignore[return-value]
 
     async with runtime(Call("send", {}), Text("못 보냈습니다"), gate=forgot_to_return) as (rt, model, runs):
@@ -139,10 +139,10 @@ async def test_may_answer_that_fails_is_a_refusal(result: str) -> None:
 async def test_a_gate_that_never_returns_does_not_hold_a_stop() -> None:
     entered = asyncio.Event()
 
-    async def stuck(call: ToolCall, ctx: ToolContext) -> GateDecision:
+    async def stuck(call: ToolCall, ctx: ToolContext) -> PermissionDecision:
         entered.set()
         await asyncio.Event().wait()  # never
-        return GateDecision.open()
+        return PermissionDecision.open()
 
     model = ScriptedProvider()
     model.script("a", [Call("send", {})]).script("next", [Text("다음 에이전트")])

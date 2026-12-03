@@ -3,6 +3,7 @@
   "private": true,
   "packageManager": "pnpm@12.18.0",
   "scripts": {
+    "capture:quickstart": "node scripts/quickstart-runner.mjs",
     "start": "python3 scripts/package-demos.py && python3 scripts/embed-python-reference.py && docusaurus start --host 127.0.0.1 --port 3000 --no-open",
     "build": "python3 scripts/package-demos.py && python3 scripts/embed-python-reference.py && docusaurus build",
     "serve": "docusaurus serve --host 127.0.0.1 --port 3000 --no-open"
@@ -16,6 +17,7 @@
     "prism-react-renderer": "2.4.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "three": "0.187.0",
     "unist-util-visit": "5.2.0"
   },
   "browserslist": {

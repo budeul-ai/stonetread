@@ -6,14 +6,14 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from stonetread import (
-    Agent, Answer, AnswerNotAllowedError, GateDecision, MemoryStore,
+    Agent, Answer, AnswerNotAllowedError, PermissionDecision, MemoryStore,
     Message, QuestionNotPendingError, Runtime, ToolContext, tool,
 )
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
-def publish_gate(args: dict, ctx: ToolContext) -> GateDecision:
-    return GateDecision.approval("회의록을 게시할까요?", remember="meeting.publish")
+def publish_gate(args: dict, ctx: ToolContext) -> PermissionDecision:
+    return PermissionDecision.approval("회의록을 게시할까요?", remember="meeting.publish")
 
 
 @tool(gate=publish_gate)

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, ExecutionScope, GateDecision, NewGrant, QuestionKind, RunsOn, Skill, ToolCall,
+    AllowedBy, ExecutionScope, NewGrant, PermissionDecision, QuestionKind, RunsOn, Skill, ToolCall,
     ToolCallStatus, ToolSpec, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
@@ -122,7 +122,7 @@ async fn the_app_gate_sees_the_whole_call() {
             .agent(agent("a").toolset(notion()).build().unwrap())
             .gate(move |call, cx| {
                 log.lock().unwrap().push((call, cx));
-                Ok(GateDecision::Open)
+                Ok(PermissionDecision::Open)
             }),
     )
     .await;
@@ -171,7 +171,7 @@ async fn every_kind_of_call_passes_the_app_gate() {
                     .build()
                     .unwrap(),
             )
-            .gate(|_call, _cx| Ok(GateDecision::deny("앱이 막는다"))),
+            .gate(|_call, _cx| Ok(PermissionDecision::deny("앱이 막는다"))),
     )
     .await;
     let t = thread("t");
@@ -225,9 +225,9 @@ async fn opened_search() -> (Harness, ExecutionScope, TestToolset) {
         .account("team@acme")
         .gate(|tool, _cx| {
             if tool.name() == "search" {
-                GateDecision::Open
+                PermissionDecision::Open
             } else {
-                GateDecision::approval("ok?")
+                PermissionDecision::approval("ok?")
             }
         });
     let model = ScriptedProvider::new()
@@ -271,7 +271,9 @@ async fn an_app_gate_question_offering_remember_is_looked_up_in_grants() {
         1,
         Parts::new(&model)
             .agent(agent("a").tool(tool).build().unwrap())
-            .gate(|_call, _cx| Ok(GateDecision::approval("배포할까요?").remember("deploy:site"))),
+            .gate(|_call, _cx| {
+                Ok(PermissionDecision::approval("배포할까요?").remember("deploy:site"))
+            }),
     )
     .await;
     let t = thread("t");
@@ -299,7 +301,7 @@ async fn a_gate_that_offers_an_invalid_key_refuses_the_call() {
         .description("Asks with a bad key.")
         .input_schema(schema(&[]))
         .function(|_cx, _args| async move { Ok::<_, stonetread_core::ToolError>("ran") })
-        .gate(|_args, _cx| GateDecision::approval("ok?").remember("has space"));
+        .gate(|_args, _cx| PermissionDecision::approval("ok?").remember("has space"));
     let (long, _) = counting("long");
     let model = ScriptedProvider::new()
         .then(Reply::call("spaced", json!({})).and_call("long", json!({})))
@@ -310,9 +312,9 @@ async fn a_gate_that_offers_an_invalid_key_refuses_the_call() {
             .agent(agent("a").tool(spaced).tool(long).build().unwrap())
             .gate(|call, _cx| {
                 if call.name == "long" {
-                    Ok(GateDecision::approval("ok?").remember("k".repeat(129)))
+                    Ok(PermissionDecision::approval("ok?").remember("k".repeat(129)))
                 } else {
-                    Ok(GateDecision::Open)
+                    Ok(PermissionDecision::Open)
                 }
             }),
     )
@@ -343,9 +345,9 @@ async fn a_tools_approval_and_its_gate_give_the_stricter() {
             .function(|_cx, _args| async move { Ok::<_, stonetread_core::ToolError>("ran") })
             .approval()
             .gate(|args, _cx| match args["mode"].as_str() {
-                Some("input") => GateDecision::input("어느 쪽?", json!({"type": "string"})),
-                Some("deny") => GateDecision::deny("안 된다"),
-                _ => GateDecision::Open,
+                Some("input") => PermissionDecision::input("어느 쪽?", json!({"type": "string"})),
+                Some("deny") => PermissionDecision::deny("안 된다"),
+                _ => PermissionDecision::Open,
             })
     };
     let model = ScriptedProvider::new()
