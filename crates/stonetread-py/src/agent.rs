@@ -69,20 +69,25 @@ impl PySkill {
     /// reads it (an `async def`, a plain `def` run in a worker thread, or a `partial` of
     /// either). `preload=True` puts a short body in the instructions of every run.
     #[new]
-    #[pyo3(signature = (name, description, body=None, *, preload=false, load=None))]
+    #[pyo3(signature = (name, description, body=None, *, preload=false, load=None, tools=None))]
     fn new(
         name: String,
         #[pyo3(from_py_with = convert::text_arg)] description: String,
         #[pyo3(from_py_with = convert::opt_string)] body: Option<String>,
         preload: bool,
         load: Option<&Bound<'_, PyAny>>,
+        tools: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let load = load.filter(|load| !load.is_none());
+        let names = each(tools, "tools")?
+            .iter()
+            .map(|item| convert::string(item, "skill tool name"))
+            .collect::<PyResult<Vec<_>>>()?;
+        let builder = Skill::builder(name)
+            .description(description)
+            .tool_refs(names);
         let mut skill = match (body, load) {
-            (Some(body), None) => Skill::builder(name)
-                .description(description)
-                .body(body)
-                .build(),
+            (Some(body), None) => builder.body(body).build(),
             (None, Some(load)) => {
                 if !load.is_callable() {
                     return Err(PyTypeError::new_err(format!(
@@ -90,10 +95,7 @@ impl PySkill {
                         type_name(load)
                     )));
                 }
-                Skill::builder(name)
-                    .description(description)
-                    .loader(skill_loader(Hook::new(load)?))
-                    .build()
+                builder.loader(skill_loader(Hook::new(load)?)).build()
             }
             (Some(_), Some(_)) => {
                 return Err(PyTypeError::new_err(
@@ -138,10 +140,16 @@ impl PySkill {
         self.skill.description()
     }
 
-    /// The front matter's other keys, kept and not acted on.
+    /// The package's front matter beyond name and description.
     #[getter]
     fn front_matter<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         convert::map_to_py(py, self.skill.front_matter())
+    }
+
+    /// Model-facing names selected from the agent's skill tools.
+    #[getter]
+    fn tools(&self) -> Vec<String> {
+        self.skill.tool_refs().to_vec()
     }
 
     /// Whether its body is in the instructions of every run.
@@ -258,7 +266,7 @@ impl PyAgent {
     #[new]
     #[pyo3(signature = (
         key, *, name=None, model, params=None, instructions=None, tools=None, toolsets=None,
-        skills=None, context_sources=None, context_policy=None, output_speed=None, max_steps=None,
+        skills=None, skill_tools=None, context_sources=None, context_policy=None, output_speed=None, max_steps=None,
         read_messages_while_running=None
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -272,6 +280,7 @@ impl PyAgent {
         tools: Option<&Bound<'_, PyAny>>,
         toolsets: Option<&Bound<'_, PyAny>>,
         skills: Option<&Bound<'_, PyAny>>,
+        skill_tools: Option<&Bound<'_, PyAny>>,
         context_sources: Option<&Bound<'_, PyAny>>,
         context_policy: Option<&PyContextPolicy>,
         output_speed: Option<&PyOutputSpeed>,
@@ -301,6 +310,13 @@ impl PyAgent {
         }
         for item in each(tools, "tools")? {
             builder = builder.tool(tool::tool_from_py(&item)?);
+        }
+        for item in each(skill_tools, "skill_tools")? {
+            if item.is_instance_of::<PyMcpToolset>() || item.is_instance_of::<PyScriptedToolset>() {
+                builder = builder.skill_toolset_source(remote_toolset(&item)?);
+            } else {
+                builder = builder.skill_tool(tool::tool_from_py(&item)?);
+            }
         }
         for item in each(toolsets, "toolsets")? {
             if let Ok(binding) = item.cast::<PySkillToolset>() {

@@ -1,6 +1,7 @@
 import { themes } from 'prism-react-renderer';
 import { visit } from 'unist-util-visit';
 import sdkTabs from './src/sdk-tabs.mjs';
+import quickstartPlugin from './scripts/quickstart-runner.mjs';
 
 const repository = 'https://github.com/nodeul-ai/stonetread';
 
@@ -33,7 +34,7 @@ const config = {
       onBrokenMarkdownLinks: 'throw',
     },
   },
-  plugins: [() => ({
+  plugins: [quickstartPlugin, () => ({
     name: 'handbook-source',
     configureWebpack: () => ({
       module: { rules: [{ resourceQuery: /^\?handbook-source$/, type: 'asset/source' }] },
@@ -49,7 +50,6 @@ const config = {
         beforeDefaultRemarkPlugins: [linkStandaloneDesign, sdkTabs],
       },
       blog: false,
-      pages: false,
       theme: { customCss: './src/custom.css' },
     }],
   ],

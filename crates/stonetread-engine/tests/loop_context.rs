@@ -13,8 +13,8 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread_core::{
     Agent, Answer, Author, ChatMessage, Compaction, CompactionOutput, ContextPolicy,
-    ExecutionScope, FrameworkMessage, GateDecision, Message, QuestionId, RecentRuns, SummaryPolicy,
-    ThreadId, ToolSpec, tools::ask_user,
+    ExecutionScope, FrameworkMessage, Message, PermissionDecision, QuestionId, RecentRuns,
+    SummaryPolicy, ThreadId, ToolSpec, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::agents::TestSource;
@@ -736,7 +736,7 @@ async fn instructions_with(agent: Agent, app_gate: bool) -> String {
     let model = ScriptedProvider::new().then_text("ok");
     let mut parts = Parts::new(&model).agent(agent);
     if app_gate {
-        parts = parts.gate(|_call, _cx| Ok(GateDecision::Open));
+        parts = parts.gate(|_call, _cx| Ok(PermissionDecision::Open));
     }
     let h = Harness::agents(1, parts).await;
     let t = thread("t");

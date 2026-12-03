@@ -1,4 +1,4 @@
-# Tool & GateDecision
+# Tool & PermissionDecision
 
 문서 검색, 메일 발송, 송금, 저장소 push를 Tool로 구현한다. 검색은 바로 실행하고, 송금 한도나 대상 브랜치에 따라 사용자에게 승인을 요청한다. 승인 대기로 끝난 run을 이어서 처리하는 코드까지 같은 예제에서 볼 수 있다.
 
@@ -9,14 +9,14 @@
 **Rust**
 
 ```rust
-fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> GateDecision {
+fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> PermissionDecision {
     if args.amount > 10_000_000 {
-        GateDecision::deny("한 번에 1,000만 원을 넘게 보낼 수 없다") // 묻지 않고 거절한다
+        PermissionDecision::deny("한 번에 1,000만 원을 넘게 보낼 수 없다") // 묻지 않고 거절한다
     } else if args.amount > 100_000 {
-        GateDecision::approval(format!("{}에게 {}원을 보낼까요?", args.to, args.amount))
+        PermissionDecision::approval(format!("{}에게 {}원을 보낼까요?", args.to, args.amount))
             .expires_in(Duration::from_hours(1)) // 한 시간 안에 답이 없으면 보내지 않는다
     } else {
-        GateDecision::Open
+        PermissionDecision::Open
     }
 }
 
@@ -27,14 +27,14 @@ fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> GateDecision {
 **Python**
 
 ```python
-def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
     if args["amount"] > 10_000_000:
-        return GateDecision.deny("한 번에 1,000만 원을 넘게 보낼 수 없다")  # 묻지 않고 거절한다
+        return PermissionDecision.deny("한 번에 1,000만 원을 넘게 보낼 수 없다")  # 묻지 않고 거절한다
     if args["amount"] > 100_000:
-        return GateDecision.approval(
+        return PermissionDecision.approval(
             f"{args['to']}에게 {args['amount']}원을 보낼까요?", expires_in=timedelta(hours=1)
         )
-    return GateDecision.open()
+    return PermissionDecision.open()
 ```
 
 [전체 코드](../../examples/handbook/python/app-tool-policy.py)

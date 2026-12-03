@@ -45,7 +45,7 @@ if TYPE_CHECKING:
         WorkerStatus,
         ToolCall,
     )
-    from ._native import GateDecision, OpenAiCompatible, ScriptedProvider
+    from ._native import PermissionDecision, OpenAiCompatible, ScriptedProvider
 
 __all__ = ["SSE_HEADERS", "Runtime", "Stream"]
 
@@ -411,7 +411,7 @@ class Runtime:
         agent_resolver: Callable[[RunStart], Agent | Awaitable[Agent]] | _Resolver | None = None,
         observers: Mapping[str, Callable[[Runtime, FinishedRun], None | Awaitable[None]] | _Observer] | None = None,
         data: Mapping[str, Any] | None = None,
-        gate: Callable[[ToolCall, ToolContext], GateDecision | Awaitable[GateDecision]] | None = None,
+        gate: Callable[[ToolCall, ToolContext], PermissionDecision | Awaitable[PermissionDecision]] | None = None,
         may_answer: Callable[[PendingQuestion, Answer, Author], bool | Awaitable[bool]] | None = None,
         context_policy: ContextPolicy | None = None,
         output_speed: OutputSpeed | None = None,

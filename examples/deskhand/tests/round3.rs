@@ -45,8 +45,9 @@ async fn quick_pay(cx: &ToolContext, order_id: String) -> ToolResult<String> {
     Ok(format!("paid {order_id}"))
 }
 
-fn quick_gate(args: &QuickPayArgs, _cx: &ToolContext) -> GateDecision {
-    GateDecision::approval(format!("pay {}?", args.order_id)).expires_in(Duration::from_millis(300))
+fn quick_gate(args: &QuickPayArgs, _cx: &ToolContext) -> PermissionDecision {
+    PermissionDecision::approval(format!("pay {}?", args.order_id))
+        .expires_in(Duration::from_millis(300))
 }
 
 fn agent() -> Agent {

@@ -26,9 +26,9 @@ async fn main() -> stonetread::Result<()> {
         .await?;
 
     let thread = ThreadId::generate();
-    let run = runtime
-        .run(RunRequest::new(&thread, "assistant").message(Message::user("서울 날씨 어때?")))
-        .await?;
+    let message = Message::user("서울 날씨 어때?");
+    let request = RunRequest::new(&thread, "assistant").message(message);
+    let run = runtime.run(request).await?;
 
     let result = run.wait().await?;
     println!("{}", result.text());

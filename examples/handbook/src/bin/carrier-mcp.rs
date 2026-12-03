@@ -13,9 +13,9 @@ async fn main() -> anyhow::Result<()> {
         .tools(["track_parcel", "book_pickup"])
         .idempotent(["track_parcel"])
         .gate(|tool, _cx| match tool.name() {
-            "track_parcel" => GateDecision::Open,
-            "book_pickup" => GateDecision::approval("acme-east 계정으로 수거를 예약할까요?"),
-            _ => GateDecision::deny("등록되지 않은 배송 도구입니다."),
+            "track_parcel" => PermissionDecision::Open,
+            "book_pickup" => PermissionDecision::approval("acme-east 계정으로 수거를 예약할까요?"),
+            _ => PermissionDecision::deny("등록되지 않은 배송 도구입니다."),
         })
         .build()?;
     let agent = Agent::builder("orders")

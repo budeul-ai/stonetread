@@ -4,7 +4,9 @@
 
 ## SkillToolset 활성화 {#스킬을-읽은-뒤에만-도구-공개하기}
 
-`SkillToolset`은 Skill 하나에 로컬 Tool과 원격 Toolset을 연결한다. Rust는 Agent 빌더의 `skill_toolset`에, Python은 `Agent`의 `toolsets`에 등록한다. 이때 Skill과 연결된 모든 이름이 Agent에 함께 등록된다. 같은 Skill이나 도구를 별도로 또 등록하면 이름 충돌이다.
+여러 Skill이 같은 도구를 쓰면 앱이 구현을 한 번 등록한다. Python은 `Agent(skill_tools=[room_code, calendar])`, Rust는 `skill_tool(room_code)`와 `skill_toolset_source(calendar)`를 쓴다. 각 Skill은 Python의 `tools` 또는 Rust의 `tool_refs`로 필요한 이름을 고른다. 로컬 도구는 등록 이름으로, 원격 도구는 `calendar__next_slot`처럼 Toolset 이름을 포함한 전체 이름으로 선택한다. 모델은 활성화된 Skill 중 하나라도 선택한 도구를 한 번만 받는다.
+
+한 Skill에 구현을 직접 연결하려면 `SkillToolset`을 쓴다. Rust는 Agent 빌더의 `skill_toolset`에, Python은 `Agent`의 `toolsets`에 등록한다. 각 구현의 이름은 Agent 안에서 고유하고, 여러 Skill이 그 이름을 참조할 수 있다.
 
 | 활성화 경로 | 연결한 도구가 처음 보이는 시점 |
 | --- | --- |
@@ -14,6 +16,8 @@
 
 노출 상태는 run마다 관리한다. 승인 답변을 이어받는 run은 원래 호출의 Skill 연결과 내용 지문을 재확인한다. Skill을 읽어 도구가 보이더라도, 실행할 때는 해당 도구와 Runtime의 호출 정책을 확인한다. [Skill & SkillToolset](../components/skills.mdx)
 
+여러 버전의 워커가 같은 저장소를 사용한다면 먼저 모든 워커를 업그레이드한 뒤 MCP 멤버를 이름으로 선택하는 스킬을 배포한다. 이전 워커는 저장된 Skill의 개별 MCP 멤버 선택을 해석하지 못하고, 인계 시 자신의 일반 Toolset으로 그 멤버를 공개할 수 있다.
+
 ## 한눈에
 
 | 등록 대상 | Agent 구성 방법 | 모델이 받는 것 |
@@ -21,6 +25,7 @@
 | 일반 Skill | 코드로 본문 등록, 디렉터리 로드 또는 지연 로더 | 이름과 설명. 본문과 첨부 자료는 필요할 때 도구로 읽는다. |
 | 미리 싣거나 선택한 Skill | Skill의 `preload` 또는 run의 Skill 목록 | 지침에 포함된 본문 |
 | 일반 Toolset | Agent에 등록 | run 시작 시 고정한 도구의 이름·설명·입력 스키마 |
+| 여러 Skill이 선택하는 도구 | 앱이 후보를 등록하고 Skill마다 이름을 선택 | 활성 Skill들이 선택한 도구의 합집합 |
 | Skill에 연결한 Toolset | `SkillToolset`에 등록 | 같은 방식으로 목록을 고정하고, Skill이 활성화되면 해당 도구를 공개 |
 
 ## Skill {#스킬}

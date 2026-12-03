@@ -12,11 +12,11 @@ use futures::{FutureExt, StreamExt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stonetread_core::{
-    AllowedBy, Ask, Author, GateDecision, GateError, GrantId, GrantLookup, GrantQuery, Message,
-    MessageId, PostQuestion, Question, QuestionId, QuestionKind, QuestionQuery, QuestionStatus,
-    RunEvent, RunId, RunRecord, RunsOn, ToolCall, ToolCallId, ToolCallQuery, ToolCallRecord,
-    ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolContext, ToolContextParts,
-    ToolHost, ToolPreparation, ToolsetCall, ToolsetCallError, split_toolset_tool,
+    AllowedBy, Ask, Author, GateError, GrantId, GrantLookup, GrantQuery, Message, MessageId,
+    PermissionDecision, PostQuestion, Question, QuestionId, QuestionKind, QuestionQuery,
+    QuestionStatus, RunEvent, RunId, RunRecord, RunsOn, ToolCall, ToolCallId, ToolCallQuery,
+    ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolContext,
+    ToolContextParts, ToolHost, ToolPreparation, ToolsetCall, ToolsetCallError, split_toolset_tool,
 };
 
 use crate::assemble::CallKind;
@@ -45,6 +45,19 @@ pub(crate) struct StoredCall {
     pub(crate) arguments: String,
     pub(crate) runs_on: RunsOn,
     pub(crate) toolset: Option<String>,
+}
+
+impl From<&ToolCallRecord> for StoredCall {
+    fn from(call: &ToolCallRecord) -> Self {
+        Self {
+            message_seq: call.message_seq,
+            key: call.tool_call_id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            runs_on: call.runs_on,
+            toolset: None,
+        }
+    }
 }
 
 /// Keeps ordinary arguments verbatim and persists an unexecutable rejection for oversized input.
@@ -95,6 +108,7 @@ pub(crate) fn parse_arguments(arguments: &str) -> Result<Value, String> {
 /// One call to gate, start or run, with who it runs for.
 #[derive(Clone)]
 pub(crate) struct Exec {
+    pub(crate) message_seq: u64,
     pub(crate) key: ToolCallId,
     pub(crate) name: String,
     pub(crate) arguments: String,
@@ -125,15 +139,15 @@ pub(crate) struct Exec {
 }
 
 impl Exec {
-    fn new(
-        key: ToolCallId,
-        name: String,
-        arguments: String,
-        args: Value,
-        kind: CallKind,
-        runs_on: RunsOn,
-        requested_by: Option<Author>,
-    ) -> Self {
+    fn new(call: StoredCall, args: Value, kind: CallKind, requested_by: Option<Author>) -> Self {
+        let StoredCall {
+            message_seq,
+            key,
+            name,
+            arguments,
+            runs_on,
+            ..
+        } = call;
         let (account, owner, toolset) = match &kind {
             CallKind::Toolset { toolset, .. } => (
                 toolset.account().map(str::to_owned),
@@ -149,6 +163,7 @@ impl Exec {
             ),
         };
         Self {
+            message_seq,
             key,
             name,
             arguments,
@@ -177,12 +192,9 @@ impl Exec {
         let args = parse_arguments(&call.arguments)
             .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
         let mut exec = Self::new(
-            call.tool_call_id.clone(),
-            call.name.clone(),
-            call.arguments.clone(),
+            call.into(),
             args,
             live.table.kind_at(&call.name, call.message_seq),
-            call.runs_on,
             requested_by,
         );
         exec.allowed_by = call.allowed_by.unwrap_or(AllowedBy::Gate);
@@ -266,8 +278,8 @@ pub(crate) fn tool_context(
 /// still stop the surrounding run.
 async fn await_gate(
     live: &Live,
-    gate: impl std::future::Future<Output = Result<GateDecision, GateError>>,
-) -> Result<Result<GateDecision, GateError>, Exit> {
+    gate: impl std::future::Future<Output = Result<PermissionDecision, GateError>>,
+) -> Result<Result<PermissionDecision, GateError>, Exit> {
     match crate::run_loop::hooked(&live.owned.signals, gate).await {
         Err(Exit::Failed(error))
             if error.code() == stonetread_core::ErrorCode::AgentSetupFailed =>
@@ -299,9 +311,9 @@ pub(crate) async fn gate_call(
         std::panic::catch_unwind(AssertUnwindSafe(|| match kind {
             CallKind::Server(tool) => tool.check(args, ctx),
             CallKind::Toolset { toolset, tool } => toolset.gate(tool, ctx),
-            _ => GateDecision::Open,
+            _ => PermissionDecision::Open,
         }))
-        .unwrap_or_else(|_| GateDecision::deny(PERMISSION_NOT_CHECKED))
+        .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))
     };
     let own = if may_ask && live.owned.signals.hook_timeout().is_some() {
         let kind = exec.kind.clone();
@@ -314,11 +326,11 @@ pub(crate) async fn gate_call(
                 .map_err(|_| GateError::new("the gate did not return"))
         })
         .await?
-        .unwrap_or_else(|_| GateDecision::deny(PERMISSION_NOT_CHECKED))
+        .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))
     } else {
         check(&exec.kind, &exec.args, &cx)
     };
-    if matches!(own, GateDecision::Deny(_)) {
+    if matches!(own, PermissionDecision::Deny(_)) {
         return Ok(combine(own, None, may_ask));
     }
     let app = match &live.parts.gate {
@@ -353,7 +365,7 @@ pub(crate) async fn gate_call(
         for gate in
             std::iter::once(&mut own).chain(app.as_mut().and_then(|value| value.as_mut().ok()))
         {
-            if let GateDecision::Input(ask) | GateDecision::Approval(ask) = gate {
+            if let PermissionDecision::Input(ask) | PermissionDecision::Approval(ask) = gate {
                 ask.expires_in = ask.expires_in.or(live.question_timeout());
             }
         }
@@ -592,15 +604,7 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
             }
             _ => None,
         };
-        let mut exec = Exec::new(
-            call.key,
-            call.name,
-            call.arguments,
-            args,
-            kind,
-            call.runs_on,
-            requested_by.clone(),
-        );
+        let mut exec = Exec::new(call, args, kind, requested_by.clone());
         let mut decision = gate_call(live, &exec, None).await?;
         exec.authorization = exec.authorization_for(&decision);
         if !matches!(decision, Decision::Deny(_))
@@ -1324,17 +1328,7 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
             } => {
                 batch.result(live, &id, (from, to), content, error, None);
             }
-            Next::Gate => {
-                let call = &waiting.call;
-                pending.push(StoredCall {
-                    message_seq: call.message_seq,
-                    key: id,
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                    runs_on: call.runs_on,
-                    toolset: None,
-                });
-            }
+            Next::Gate => pending.push(StoredCall::from(&waiting.call)),
             Next::Start(approval) => approved.push((waiting, approval)),
             Next::Unknown { was_running } => {
                 if was_running {

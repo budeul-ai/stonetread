@@ -8,13 +8,13 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
-    Author, GateDecision, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError,
+    Author, PermissionDecision, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError,
     ToolsetListing, ToolsetOutput, ToolsetTool,
 };
 
 use super::Hold;
 
-type GateFn = dyn Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync;
+type GateFn = dyn Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync;
 
 struct State {
     account: Option<&'static str>,
@@ -82,7 +82,7 @@ impl TestToolset {
     #[must_use]
     pub fn gate(
         self,
-        gate: impl Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync + 'static,
+        gate: impl Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
     ) -> Self {
         self.state().gate = Some(Arc::new(gate));
         self
@@ -166,11 +166,11 @@ impl Toolset for TestToolset {
         futures::future::ready(listed).boxed()
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> GateDecision {
+    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> PermissionDecision {
         let gate = self.state().gate.clone();
         match gate {
             Some(gate) => gate(tool, cx),
-            None => GateDecision::approval(format!("Run {}__{}?", self.name, tool.name())),
+            None => PermissionDecision::approval(format!("Run {}__{}?", self.name, tool.name())),
         }
     }
 

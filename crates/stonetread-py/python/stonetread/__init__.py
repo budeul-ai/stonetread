@@ -49,6 +49,7 @@ from ._native import (
     MysqlStore,
     OpenAiCompatible,
     OutputSpeed,
+    PermissionDecision,
     RecentRuns,
     RunHandle,
     Skill,
@@ -59,6 +60,7 @@ from ._native import (
     ToolContext,
     ToolEvent,
     last_event_id,
+    openai,
     qwen_cloud,
 )
 from ._records import (
@@ -120,6 +122,7 @@ __all__ = [
     "OpenAiCompatible",
     "OutputSpeed",
     "PendingQuestion",
+    "PermissionDecision",
     "PostedQuestion",
     "QuestionNotPendingError",
     "Received",
@@ -167,6 +170,7 @@ __all__ = [
     "TooManyStepsError",
     "Usage",
     "last_event_id",
+    "openai",
     "qwen_cloud",
     "tool",
     "tools",

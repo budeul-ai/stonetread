@@ -112,16 +112,17 @@ pub use stonetread_core::{
     CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, ExecutionScope, FinishedRun,
     GateDecision, GateError, Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoStore,
     IntoTool, Message, MessageId, ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError,
-    Outcome, OutputSpeed, PendingQuestion, PostedQuestion, Question, QuestionId, QuestionKind,
-    QuestionStatus, RecentRuns, Remember, RememberOffer, ResolveError, Result, Role, RunId, RunRef,
-    RunRequest, RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder,
-    SkillToolset, Store, StoredMessage, Subscribe, SubscribeStart, SummaryPolicy, Thinking,
-    ThreadId, Tool, ToolBuilder, ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolError,
-    ToolEvent, ToolResult, Toolset, ToolsetTool, ToolsetToolBuilder, Usage, load_skills_from_dir,
+    Outcome, OutputSpeed, PendingQuestion, PermissionDecision, PostedQuestion, Question,
+    QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember, RememberOffer, ResolveError,
+    Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart, RunStatus, RunSummary,
+    RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store, StoredMessage, Subscribe,
+    SubscribeStart, SummaryPolicy, Thinking, ThreadId, Tool, ToolBuilder, ToolCall, ToolCallId,
+    ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool,
+    ToolsetToolBuilder, Usage, load_skills_from_dir,
 };
 pub use stonetread_engine::{Received, RunHandle, current_run_data};
 pub use stonetread_macros::tool;
-pub use stonetread_model_provider::{OpenAiCompatible, qwen_cloud};
+pub use stonetread_model_provider::{OpenAiCompatible, openai, qwen_cloud};
 pub use stonetread_store::MemoryStore;
 #[cfg(feature = "mysql")]
 pub use stonetread_store::MysqlStore;
@@ -306,7 +307,7 @@ pub mod __private {
 ///
 /// ```compile_fail,E0308
 /// use stonetread::prelude::*;
-/// fn confirm(_name: &str, _cx: &ToolContext) -> GateDecision { GateDecision::Open }
+/// fn confirm(_name: &str, _cx: &ToolContext) -> PermissionDecision { PermissionDecision::Open }
 /// /// Sends a notification.
 /// #[tool(gate = confirm)]
 /// async fn notify(name: String) -> ToolResult<String> { Ok(name) }

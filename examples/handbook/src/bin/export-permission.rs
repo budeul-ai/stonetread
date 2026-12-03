@@ -2,11 +2,13 @@ use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 
-fn export_gate(args: &ExportListArgs, _cx: &ToolContext) -> GateDecision {
+fn export_gate(args: &ExportListArgs, _cx: &ToolContext) -> PermissionDecision {
     match args.category.as_str() {
-        "public" => GateDecision::Open,
-        "team" => GateDecision::approval("팀 업무 목록을 공유할까요?").remember("export.team"),
-        _ => GateDecision::deny("공개 또는 팀 목록만 내보낼 수 있습니다."),
+        "public" => PermissionDecision::Open,
+        "team" => {
+            PermissionDecision::approval("팀 업무 목록을 공유할까요?").remember("export.team")
+        }
+        _ => PermissionDecision::deny("공개 또는 팀 목록만 내보낼 수 있습니다."),
     }
 }
 

@@ -5,6 +5,7 @@
 //! tools when it needs them. A skill made from a directory is read and checked once, when it
 //! is made; a lazy skill fetches its body each time it is read.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Write as _;
 use std::io::Read as _;
@@ -37,7 +38,8 @@ pub struct Skill {
     description: String,
     source: Source,
     preload: bool,
-    /// The front matter's keys other than `name` and `description`, kept and not acted on.
+    tool_refs: Vec<String>,
+    /// The front matter's keys other than `name` and `description`, preserved as supplied.
     front_matter: Arc<JsonObject>,
 }
 
@@ -92,6 +94,7 @@ impl Skill {
             name: name.into(),
             description: String::new(),
             body: BuilderBody::Known(String::new()),
+            tool_refs: Vec::new(),
         }
     }
 
@@ -144,6 +147,15 @@ impl Skill {
         collect_files(root, &canonical_root, root, &mut files).map_err(refuse)?;
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let fingerprint = fingerprint(&body, &files);
+        let tool_refs = match front_matter
+            .get("metadata")
+            .and_then(|metadata| metadata.get("adk_additional_tools"))
+        {
+            Some(names) => serde_json::from_value::<Vec<String>>(names.clone()).map_err(|_| {
+                refuse("`metadata.adk_additional_tools` must be a list of tool names".to_owned())
+            })?,
+            None => Vec::new(),
+        };
         let skill = Self {
             name,
             description,
@@ -153,6 +165,7 @@ impl Skill {
                 fingerprint,
             })),
             preload: false,
+            tool_refs: distinct_tool_refs(tool_refs),
             front_matter: Arc::new(front_matter),
         };
         skill
@@ -181,12 +194,17 @@ impl Skill {
         &self.description
     }
 
-    /// The front matter's other keys (`license`, `allowed-tools`, `compatibility`, ..), as JSON:
-    /// kept and not acted on (skills-and-toolsets.md "스킬이란"). Empty for a skill made in code
-    /// or a lazy one.
+    /// Additional front matter as supplied, including any `metadata.adk_additional_tools`.
+    /// Empty for a skill made in code. The `allowed-tools` field is informational.
     #[must_use]
     pub fn front_matter(&self) -> &JsonObject {
         &self.front_matter
+    }
+
+    /// Names selected from the agent's skill-only tools, including `toolset__member` names.
+    #[must_use]
+    pub fn tool_refs(&self) -> &[String] {
+        &self.tool_refs
     }
 
     /// Whether the body goes into the instructions.
@@ -280,6 +298,9 @@ impl Skill {
                 self.name
             )));
         }
+        for name in &self.tool_refs {
+            crate::limits::check_tool_name(name)?;
+        }
         if let Source::Read(content) = &self.source {
             if content.body.trim().is_empty() {
                 return Err(Error::invalid_argument(format!(
@@ -305,6 +326,7 @@ pub struct SkillBuilder {
     name: String,
     description: String,
     body: BuilderBody,
+    tool_refs: Vec<String>,
 }
 
 /// The body a [`SkillBuilder`] was given: known now, or fetched when it is read.
@@ -315,6 +337,14 @@ enum BuilderBody {
 }
 
 impl SkillBuilder {
+    /// Selects tools from the agent's skill-only candidates when this skill is active.
+    /// Remote members use their model-facing names, such as `calendar__next_slot`.
+    #[must_use]
+    pub fn tool_refs(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tool_refs.extend(names.into_iter().map(Into::into));
+        self
+    }
+
     /// What the model reads in the list of skills.
     #[must_use]
     pub fn description(mut self, text: impl Into<String>) -> Self {
@@ -366,9 +396,17 @@ impl SkillBuilder {
             description: self.description,
             source,
             preload: false,
+            tool_refs: distinct_tool_refs(self.tool_refs),
             front_matter: Arc::default(),
         }
     }
+}
+
+/// A skill selects a set of names. Keep the declaration order for introspection.
+fn distinct_tool_refs(mut names: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names
 }
 
 impl fmt::Debug for SkillBuilder {
@@ -422,7 +460,7 @@ pub struct SkillSnapshot {
     pub fingerprint: Option<String>,
     /// Whether its body was in the instructions.
     pub preloaded: bool,
-    /// Server tools explicitly bound by the application.
+    /// Exact model-facing names of local tools and individual toolset members selected by this skill.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
     /// Toolset names explicitly bound by the application.
@@ -475,8 +513,7 @@ struct SkillMd {
     name: String,
     description: String,
     body: String,
-    /// Keys other than `name` and `description` (`allowed-tools`, `license`,
-    /// `compatibility` among them): kept, not acted on.
+    /// Keys other than `name` and `description`, including the original package metadata.
     front_matter: JsonObject,
 }
 
@@ -886,6 +923,36 @@ mod tests {
                 .front_matter()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_package_can_select_candidate_tools_by_name() {
+        let temp = TempDir::new();
+        let dir = temp.skill(
+            "room",
+            "---\nname: room\ndescription: Calendar\nmetadata:\n  adk_additional_tools: [lookup, calendar__next_slot, lookup]\n---\nLook up a room.",
+        );
+        let skill = Skill::from_dir(dir).unwrap();
+        assert_eq!(skill.tool_refs(), ["lookup", "calendar__next_slot"]);
+        assert_eq!(
+            skill.front_matter()["metadata"]["adk_additional_tools"],
+            serde_json::json!(["lookup", "calendar__next_slot", "lookup"])
+        );
+    }
+
+    #[test]
+    fn invalid_tool_references_in_a_package_are_refused_when_loading() {
+        for refs in ["lookup", "[lookup, 42]", "['name with spaces']"] {
+            let temp = TempDir::new();
+            let dir = temp.skill(
+                "room",
+                &format!("---\nname: room\ndescription: Calendar\nmetadata:\n  adk_additional_tools: {refs}\n---\nLook up a room."),
+            );
+            assert_eq!(
+                Skill::from_dir(dir).unwrap_err().code(),
+                ErrorCode::InvalidArgument
+            );
+        }
     }
 
     #[cfg(unix)]

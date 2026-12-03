@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel
 
-from stonetread import Agent, Answer, Author, ContextPolicy, GateDecision, InvalidArgumentError, MemoryStore, Message, MysqlStore, Runtime, ToolContext, ToolOutcomeUnknown, tool
+from stonetread import Agent, Answer, Author, ContextPolicy, PermissionDecision, InvalidArgumentError, MemoryStore, Message, MysqlStore, Runtime, ToolContext, ToolOutcomeUnknown, tool
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, tool_context
 
 
@@ -23,9 +23,9 @@ class Seat(BaseModel):
 async def test_gate_and_tool_see_the_same_typed_arguments() -> None:
     seen: list[tuple[Seat, int, str | None]] = []
 
-    def check(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+    def check(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
         seen.append((args["seat"], args["count"], args["note"]))
-        return GateDecision.open()
+        return PermissionDecision.open()
 
     @tool(gate=check)
     def reserve(seat: Seat, count: Annotated[int, "Number of seats"] = 2, note: str | None = None) -> str:
@@ -105,7 +105,7 @@ def test_authoring_errors_and_surrogates_at_public_boundaries() -> None:
     author = Message.user(bad, author=Author("member", name=bad)).author
     assert author is not None and author.name == clean
     assert Message.user(bad).content == clean
-    assert GateDecision.approval(bad).message == clean
+    assert PermissionDecision.approval(bad).message == clean
     assert Answer.reject("q", reason=bad).reason == clean
     with pytest.raises(TypeError, match="two object keys"):
         Answer.reply("q", {bad: 1, clean: 2})

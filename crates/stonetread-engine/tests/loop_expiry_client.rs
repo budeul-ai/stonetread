@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    Answer, Author, ClientToolResult, ErrorCode, ExecutionScope, GateDecision, Message, Outcome,
-    QuestionId, QuestionKind, QuestionStatus, RunStatus, Tool, ToolCallStatus, ToolError, ToolSpec,
-    tools::ask_user,
+    Answer, Author, ClientToolResult, ErrorCode, ExecutionScope, Message, Outcome,
+    PermissionDecision, QuestionId, QuestionKind, QuestionStatus, RunStatus, Tool, ToolCallStatus,
+    ToolError, ToolSpec, tools::ask_user,
 };
 use stonetread_engine::Incoming;
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
@@ -105,7 +105,7 @@ async fn an_expired_approval_tells_the_model_and_the_agent_carries_on() {
 async fn an_expired_gate_input_tells_the_model_and_the_agent_carries_on() {
     let (tool, ran) = counting("deploy");
     let tool = tool.gate(|_args, _cx| {
-        GateDecision::input("어느 저장소?", json!({"type": "string"}))
+        PermissionDecision::input("어느 저장소?", json!({"type": "string"}))
             .expires_in(Duration::from_secs(3600))
     });
     let model = ScriptedProvider::new()
@@ -1084,7 +1084,7 @@ async fn a_gate_refusal_and_a_persons_rejection_are_different_sentences() {
         .description("Refused.")
         .input_schema(schema(&[]))
         .function(|_cx, _args| async move { Ok::<_, ToolError>("never") })
-        .gate(|_args, _cx| GateDecision::deny("규칙"));
+        .gate(|_args, _cx| PermissionDecision::deny("규칙"));
     let (mail, _) = send_mail();
     let model = ScriptedProvider::new()
         .then(

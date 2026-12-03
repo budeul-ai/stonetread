@@ -14,7 +14,7 @@ from stonetread import (
     Agent,
     Answer,
     Author,
-    GateDecision,
+    PermissionDecision,
     InvalidArgumentError,
     MemoryStore,
     Message,
@@ -193,13 +193,13 @@ async def test_seconds_and_timedeltas_become_durations() -> None:
 @pytest.mark.parametrize("bad", [-1, -0.5, datetime.timedelta(seconds=-1), math.nan, math.inf])
 def test_a_negative_duration_is_invalid_argument(bad: Any) -> None:
     with pytest.raises(InvalidArgumentError, match="expires_in must be a finite number of seconds, at least 0"):
-        GateDecision.approval("보낼까요?", expires_in=bad)
+        PermissionDecision.approval("보낼까요?", expires_in=bad)
 
 
 @pytest.mark.parametrize("bad", ["60", True, [1]])
 def test_a_duration_of_another_type_is_a_type_error(bad: Any) -> None:
     with pytest.raises(TypeError, match=r"expires_in is a number of seconds \(int or float\) or a datetime.timedelta"):
-        GateDecision.approval("보낼까요?", expires_in=bad)
+        PermissionDecision.approval("보낼까요?", expires_in=bad)
 
 
 def test_an_author_equals_its_id_and_keeps_its_name() -> None:

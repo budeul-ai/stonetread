@@ -436,7 +436,10 @@ pub fn approval_tool(name: &str) -> (stonetread_core::Tool, Counter) {
 /// A tool whose gate is `gate`, counting its runs, answering "done".
 pub fn gated_tool(
     name: &str,
-    gate: impl Fn(&serde_json::Value, &stonetread_core::ToolContext) -> stonetread_core::GateDecision
+    gate: impl Fn(
+        &serde_json::Value,
+        &stonetread_core::ToolContext,
+    ) -> stonetread_core::PermissionDecision
     + Send
     + Sync
     + 'static,
@@ -513,8 +516,8 @@ impl stonetread_core::Toolset for Mailbox {
         &self,
         _tool: &stonetread_core::ToolsetTool,
         _cx: &stonetread_core::ToolContext,
-    ) -> stonetread_core::GateDecision {
-        stonetread_core::GateDecision::approval("Send this mail?")
+    ) -> stonetread_core::PermissionDecision {
+        stonetread_core::PermissionDecision::approval("Send this mail?")
             .remember("mail.send")
             .any_requester()
     }

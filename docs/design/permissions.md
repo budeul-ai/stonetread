@@ -1,6 +1,6 @@
 # Permission
 
-Permission은 도구 실행과 질문 응답의 정책을 다룬다. 환불을 예로 들면 `gate` 콜백은 금액을 보고 바로 실행할지, 사람에게 승인·입력을 요청할지, 거절할지를 `GateDecision`으로 반환한다. `may_answer`는 답할 사람을 검사하고, `Answer`는 실제 응답을 담는다. 이후 호출에도 사용할 승인은 `Grant`로 기록한다. [Rust·Python 사용법](../components/permissions.mdx)
+Permission은 도구 실행과 질문 응답의 정책을 다룬다. 환불을 예로 들면 `gate` 콜백은 금액을 보고 바로 실행할지, 사람에게 승인·입력을 요청할지, 거절할지를 `PermissionDecision`으로 반환한다. `may_answer`는 답할 사람을 검사하고, `Answer`는 실제 응답을 담는다. 이후 호출에도 사용할 승인은 `Grant`로 기록한다. [Rust·Python 사용법](../components/permissions.mdx)
 
 ## 한눈에
 
@@ -26,7 +26,7 @@ Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset
 | 승인 또는 입력 필요 | 승인 또는 입력 필요 | 두 정책의 문구를 함께 보여 주고 한 번 응답받는다. 입력이 있으면 그 값이 필요하며, 두 입력 스키마가 다르면 호출을 거절한다. 두 승인이 같은 기억 조건을 제시한 경우에만 Grant를 재사용한다. |
 | 어느 한쪽에서 거절하거나 정책 확인 실패 | | 호출을 `denied`로 기록하고 모델에 사유 전달 |
 
-Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입력, 승인, 허용 순서로 적용한다. `gate`가 Rust의 `GateDecision::input(..)` 또는 Python의 `GateDecision.input(...)`을 반환하면 사용자가 입력을 보낸다. 그 값은 Tool 본문에서 `cx.input()` 또는 `ctx.input`으로 읽는다. 클라이언트 도구와 내장 도구(`ask_user`, `read_skill`, `read_skill_file`)에 앱의 호출 정책이 승인이나 입력을 요구하면 해당 호출은 거절된다.
+Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입력, 승인, 허용 순서로 적용한다. `gate`가 Rust의 `PermissionDecision::input(..)` 또는 Python의 `PermissionDecision.input(...)`을 반환하면 사용자가 입력을 보낸다. 그 값은 Tool 본문에서 `cx.input()` 또는 `ctx.input`으로 읽는다. 클라이언트 도구와 내장 도구(`ask_user`, `read_skill`, `read_skill_file`)에 앱의 호출 정책이 승인이나 입력을 요구하면 해당 호출은 거절된다.
 
 ### 승인은 저장된 호출 하나에 붙고, 실행 직전에 다시 본다 (Q3)
 

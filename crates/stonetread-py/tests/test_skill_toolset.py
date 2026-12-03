@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from stonetread import Agent, GateDecision, InvalidArgumentError, MemoryStore, Message, Runtime, Skill, SkillToolset, load_skills_from_dir, tool
+from stonetread import Agent, PermissionDecision, InvalidArgumentError, MemoryStore, Message, Runtime, Skill, SkillToolset, load_skills_from_dir, tool
 from stonetread.testing import Call, ScriptedProvider, ScriptedToolset, Text
 
 
@@ -14,7 +14,7 @@ async def test_skill_activation_exposes_local_and_remote_tools_to_one_run() -> N
         """Reserve the room."""
         return "booked"
 
-    rooms = ScriptedToolset("rooms", tools={"list": "List rooms"}, gate=lambda *_: GateDecision.open())
+    rooms = ScriptedToolset("rooms", tools={"list": "List rooms"}, gate=lambda *_: PermissionDecision.open())
     booking = SkillToolset(Skill("booking", "Book rooms", "Reserve after checking."), tools=[reserve], toolsets=[rooms])
     assert (booking.skill.name, booking.tools, booking.toolsets) == ("booking", ["reserve"], ["rooms"])
     agent = Agent("office", model="scripted", toolsets=[booking])
@@ -43,3 +43,39 @@ def test_bulk_skill_loading_is_ordered_and_reports_a_bad_package(tmp_path: Path)
     (tmp_path / "b" / "SKILL.md").write_text("invalid")
     with pytest.raises(InvalidArgumentError, match="b"):
         load_skills_from_dir(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_packaged_and_python_skills_select_from_the_same_pool(tmp_path: Path) -> None:
+    @tool
+    def room_code() -> str:
+        """Look up the room code."""
+        return "R-17"
+
+    directory = tmp_path / "lookup"
+    directory.mkdir()
+    (directory / "SKILL.md").write_text(
+        "---\nname: lookup\ndescription: Find a room\nmetadata:\n"
+        "  adk_additional_tools: [room_code, calendar__next_slot]\n---\nCheck the calendar."
+    )
+    lookup = Skill.from_dir(directory)
+    booking = Skill("booking", "Book a room", "Book after checking availability.",
+                    tools=[*lookup.tools, "calendar__book_slot"])
+    calendar = ScriptedToolset("calendar", tools={
+        "next_slot": "Read a slot", "book_slot": "Book a slot", "delete": "Delete a calendar",
+    })
+    office = Agent("office", model="scripted", skill_tools=[room_code, calendar],
+                   skills=[lookup, booking])
+    model = ScriptedProvider([Text("ready"), Text("lookup"), Text("book"), Text("both")])
+    selections = [[], ["lookup"], ["booking"], ["lookup", "booking"]]
+    async with Runtime(store=MemoryStore(), agents=[office], model_providers=[model]) as runtime:
+        for selected in selections:
+            run = await runtime.run("t", "office", skills=selected, messages=[Message.user("Help.")])
+            assert (await run.wait()).outcome == "succeeded"
+    helpers = {"read_skill", "read_skill_file"}
+    assert [set(r.tool_names) - helpers for r in model.requests] == [
+        set(), set(lookup.tools), set(booking.tools), set(booking.tools),
+    ]
+    assert model.requests[-1].tool_names.count("room_code") == 1
+    assert model.requests[-1].tool_names.count("calendar__next_slot") == 1
+    model.assert_done()

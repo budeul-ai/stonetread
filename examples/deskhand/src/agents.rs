@@ -181,9 +181,11 @@ impl Desk {
                 async move { Ok::<_, ToolError>(carrier_token(&account).map(str::to_owned)) }
             })
             .gate(move |tool, _cx| match tool.name() {
-                "track_parcel" => GateDecision::Open,
-                _ => GateDecision::approval(format!("Book a carrier pickup on account {label}?"))
-                    .remember("carrier.write"),
+                "track_parcel" => PermissionDecision::Open,
+                _ => PermissionDecision::approval(format!(
+                    "Book a carrier pickup on account {label}?"
+                ))
+                .remember("carrier.write"),
             })
             .idempotent(["track_parcel"])
             .timeout(Duration::from_secs(40))

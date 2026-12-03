@@ -11,14 +11,17 @@ use serde_json::{Value, json};
 use stonetread_core::limits::{
     MAX_MODEL_TOOL_NAME_LEN, MAX_TOOLSET_DESCRIPTION_BYTES, MAX_TOOLSET_SCHEMA_BYTES,
 };
-use stonetread_core::{ExecutionScope, GateDecision, Outcome, RunRef, ToolCallStatus};
+use stonetread_core::{ExecutionScope, Outcome, PermissionDecision, RunRef, ToolCallStatus};
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider, ScriptedRequest};
 use support::engine::{Pods, agent_with, offered, result_in};
 use support::raw::{Raw, RawRequest, raw_server};
 use support::toolset;
 
-fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> GateDecision {
-    GateDecision::Open
+fn open(
+    _tool: &stonetread_core::ToolsetTool,
+    _cx: &stonetread_core::ToolContext,
+) -> PermissionDecision {
+    PermissionDecision::Open
 }
 
 fn tool(name: &str, description: &str, schema: Value) -> Value {

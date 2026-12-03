@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use stonetread_core::{
-    AllowedBy, Answer, Author, ErrorCode, ExecutionScope, GateDecision, GrantQuery, NewGrant,
-    Outcome, PendingQuestion, Remember, RunResult, ThreadId, ToolCallStatus,
+    AllowedBy, Answer, Author, ErrorCode, ExecutionScope, GrantQuery, NewGrant, Outcome,
+    PendingQuestion, PermissionDecision, Remember, RunResult, ThreadId, ToolCallStatus,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::tools::{push, reading_cx, schema};
@@ -95,7 +95,7 @@ async fn remembered_approval_skips_the_second_question() {
 async fn a_matching_grant_runs_the_call_and_records_how() {
     let (tool, seen) = reading_cx("push", schema(&["repo", "branch"]));
     let tool = tool.gate(|args, _cx| {
-        GateDecision::approval("push할까요?").remember(format!(
+        PermissionDecision::approval("push할까요?").remember(format!(
             "github.push:{}",
             args["repo"].as_str().unwrap_or_default()
         ))
@@ -208,7 +208,9 @@ async fn remember_always_covers_every_thread_of_the_agent() {
 async fn asks_with_grant(grant: NewGrant, scope: &str, requester: &str) -> bool {
     let repo = TestToolset::new("gh", vec![toolset_tool("push", &["repo"])])
         .account("acme-bot")
-        .gate(|_tool, _cx| GateDecision::approval("push할까요?").remember("gh.push:acme/site"));
+        .gate(|_tool, _cx| {
+            PermissionDecision::approval("push할까요?").remember("gh.push:acme/site")
+        });
     let model = ScriptedProvider::new()
         .then_call("gh__push", json!({"repo": "acme/site"}))
         .then_text("push했습니다");
@@ -279,7 +281,7 @@ async fn an_offer_to_anyone_covers_other_requesters() {
         .account("jiyoung@acme")
         .owner(person("jiyoung"))
         .gate(|_tool, _cx| {
-            GateDecision::approval("push할까요?")
+            PermissionDecision::approval("push할까요?")
                 .remember("gh.push:acme/site")
                 .any_requester()
         });
@@ -357,7 +359,7 @@ async fn a_run_nobody_asked_for_is_offered_nothing_and_matches_only_grants_for_a
 #[tokio::test]
 async fn remember_expires_in_bounds_the_grant() {
     let tool = push().0.gate(|args, _cx| {
-        GateDecision::approval("push할까요?")
+        PermissionDecision::approval("push할까요?")
             .remember(format!(
                 "github.push:{}",
                 args["repo"].as_str().unwrap_or_default()
@@ -596,7 +598,9 @@ async fn an_application_grant_for_a_deleted_thread_is_refused() {
 async fn a_changed_account_does_not_match_the_grant() {
     let repo = TestToolset::new("gh", vec![toolset_tool("push", &["repo"])])
         .account("x")
-        .gate(|_tool, _cx| GateDecision::approval("push할까요?").remember("gh.push:acme/site"));
+        .gate(|_tool, _cx| {
+            PermissionDecision::approval("push할까요?").remember("gh.push:acme/site")
+        });
     let model = ScriptedProvider::new().then_call("gh__push", json!({"repo": "acme/site"}));
     let h = Harness::agents(
         1,
@@ -721,9 +725,9 @@ fn send(fails: bool) -> stonetread_core::Tool {
             }
         })
         .gate(|args, _cx| match args["how"].as_str() {
-            Some("gate") => GateDecision::Open,
-            Some("deny") => GateDecision::deny("not now"),
-            _ => GateDecision::approval("보낼까요?").remember("send:key"),
+            Some("gate") => PermissionDecision::Open,
+            Some("deny") => PermissionDecision::deny("not now"),
+            _ => PermissionDecision::approval("보낼까요?").remember("send:key"),
         })
 }
 

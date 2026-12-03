@@ -136,7 +136,7 @@ fn add_provider(builder: RuntimeBuilder, provider: &Bound<'_, PyAny>) -> PyResul
         return Ok(builder.model_provider(scripted.get().provider.clone()));
     }
     Err(PyTypeError::new_err(format!(
-        "model_providers= takes qwen_cloud(..), OpenAiCompatible(..) and ScriptedProvider(..), not {}",
+        "model_providers= takes openai(..), qwen_cloud(..), OpenAiCompatible(..) and ScriptedProvider(..), not {}",
         type_name(provider)
     )))
 }
@@ -236,7 +236,7 @@ fn builder_from(
             "gate" => {
                 if !value.is_callable() {
                     return Err(PyTypeError::new_err(format!(
-                        "gate= is a function (call, ctx) -> GateDecision, not {}",
+                        "gate= is a function (call, ctx) -> PermissionDecision, not {}",
                         type_name(&value)
                     )));
                 }

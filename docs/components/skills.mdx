@@ -8,7 +8,55 @@ import TabItem from '@theme/TabItem';
 
 # Skill & SkillToolset
 
-회의 도우미에 회의록 양식을 제공할 때는 `Skill`에 작성 지침을 넣는다. 그 양식에서만 쓰는 도구도 있다면 `SkillToolset`으로 함께 등록한다. 모델은 Skill의 이름과 설명을 보고 필요할 때 `read_skill`을 호출한다.
+모델은 Skill의 이름과 설명을 보고 필요할 때 `read_skill`을 호출한다. Skill에는 작업 지침과 그 작업에 쓸 도구 이름을 지정할 수 있다.
+
+## 여러 Skill에서 도구 공유하기
+
+회의실 조회와 예약은 방 코드를 찾는 함수와 빈 시간 조회를 공유한다. 캘린더 연결은 한 번 등록하고, 예약 Skill에만 예약 함수 이름을 추가한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="python" label="Python">
+
+```python
+lookup = Skill("room-check", "회의실 빈 시간 조회", "회의실 코드로 다음 빈 시간을 조회한다.",
+               tools=["room_code", "calendar__next_slot"])
+booking = Skill("room-book", "회의실 예약", "빈 시간을 확인한 뒤 예약한다.",
+                tools=[*lookup.tools, "calendar__book_slot"])
+office = Agent("office", model="scripted", skills=[lookup, booking],
+               skill_tools=[room_code, calendar])
+```
+
+[실행 가능한 회의실 예제](../../examples/handbook/python/shared-skill-tools.py)
+
+</TabItem>
+<TabItem value="rust" label="Rust">
+
+```rust
+let lookup = Skill::builder("room-check")
+    .description("회의실 빈 시간 조회").body("회의실 코드로 다음 빈 시간을 조회한다.")
+    .tool_refs(["room_code", "calendar__next_slot"]).build();
+let booking = Skill::builder("room-book")
+    .description("회의실 예약").body("빈 시간을 확인한 뒤 예약한다.")
+    .tool_refs(["room_code", "calendar__next_slot", "calendar__book_slot"]).build();
+let office = Agent::builder("office").model("scripted")
+    .skills([lookup, booking]).skill_tool(room_code).skill_toolset_source(calendar).build()?;
+```
+
+</TabItem>
+</Tabs>
+
+매 모델 요청에는 활성 Skill들이 선택한 도구의 합집합이 들어간다. 두 Skill을 모두 읽어도 공통 도구는 한 번만 나타난다. `calendar__next_slot`은 모델이 보는 전체 이름이고, MCP 서버가 받는 이름은 `next_slot`이다. 한번도 선택되지 않은 후보는 계속 숨겨지고, 도구 실행에는 각 도구의 승인 정책이 적용된다.
+
+패키지로 배포할 때도 같은 이름을 `SKILL.md`에 적을 수 있다. 앱은 패키지를 `Skill.from_dir`로 읽고 필요한 구현을 `skill_tools`에 제공한다.
+
+```yaml
+---
+name: room-check
+description: 회의실 빈 시간 조회
+metadata:
+  adk_additional_tools: [room_code, calendar__next_slot]
+---
+```
 
 ## SkillToolset에 회의록 양식 Tool 연결하기
 
@@ -85,4 +133,4 @@ model = ScriptedProvider([
 
 `load_skills_from_dir`는 바로 아래의 디렉터리를 이름순으로 읽고 숨김 디렉터리, 심볼릭 링크, `SKILL.md`가 없는 디렉터리를 건너뛴다. 패키지의 `name`은 디렉터리 이름과 같아야 한다. 패키지 하나라도 형식이 잘못되면 로딩이 실패한다.
 
-모델은 `read_skill_file`로 Skill에 포함된 텍스트 파일을 읽을 수 있다. 패키지의 `allowed-tools` 메타데이터와 도구 등록은 별개다. 도구를 공개하려면 `SkillToolset`에 명시하고, 외부 계정에 영향을 주는 작업은 해당 Tool의 호출 정책에 승인 조건을 둔다. [Skill & McpToolset 예제](../examples/skills-and-toolsets.md)
+모델은 `read_skill_file`로 Skill에 포함된 텍스트 파일을 읽을 수 있다. `allowed-tools` 메타데이터는 원문대로 보존한다. 스킬별 도구 선택에는 `metadata.adk_additional_tools`를 쓰고, 외부 계정에 영향을 주는 작업에는 해당 도구의 승인 조건을 설정한다. [Skill & McpToolset 예제](../examples/skills-and-toolsets.md)

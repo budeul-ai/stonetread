@@ -391,10 +391,10 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
     | Toolset 도구 | 도구가 목록에 없거나 schema가 바뀌었다 | It was not sent again because the tool server no longer offers this tool as it was. |
     | Toolset 도구 | 이 run이 그 Toolset의 목록을 읽지 못했다 | It was not sent again because the tool server could not be reached. |
     | Toolset 도구 | 계정이 바뀌었다 | It was not sent again because the account changed since then. |
-    | Toolset 도구 | 현재 호출 정책이 거절한다 | It was not sent again because a rule refuses it now: {GateDecision의 이유}. |
+    | Toolset 도구 | 현재 호출 정책이 거절한다 | It was not sent again because a rule refuses it now: {PermissionDecision의 이유}. |
     | 서버의 Tool | 도구가 없다 | It was not run again because the tool is no longer available. |
     | 서버의 Tool | schema가 바뀌었다 | It was not run again because the tool changed since then. |
-    | 서버의 Tool | 현재 호출 정책이 거절한다 | It was not run again because a rule refuses it now: {GateDecision의 이유}. |
+    | 서버의 Tool | 현재 호출 정책이 거절한다 | It was not run again because a rule refuses it now: {PermissionDecision의 이유}. |
 
     호출 정책이 바로 허용한 호출을 다시 실행하려는데 현재 호출 정책이 새로 승인을 요구하면 따로 된 글이 없다: 다시 실행할지 묻지도 다시
     실행하지도 않고, 모델은 보통의 "The result of this call is unknown: it was started, but no result came back. It may
@@ -442,7 +442,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 
 1. **Agent에 붙은 도구인가.** 아니면 모델에게 "없는 도구다"를 준다. Agent에 붙은 도구와 Toolset이 그 Agent가
    할 수 있는 일의 한계다.
-2. **호출 정책을 평가한다.** Tool 또는 Toolset의 `gate`를 확인한 뒤 Runtime의 `gate`를 적용한다. 각 콜백은 `GateDecision`을 반환한다. 어느 한쪽이라도 거절하면 호출을 차단한다.
+2. **호출 정책을 평가한다.** Tool 또는 Toolset의 `gate`를 확인한 뒤 Runtime의 `gate`를 적용한다. 각 콜백은 `PermissionDecision`을 반환한다. 어느 한쪽이라도 거절하면 호출을 차단한다.
 3. **묻기로 했으면 기억한 승인을 찾는다.** 맞는 것이 있으면 묻지 않고 실행한다.
 4. **없으면 질문을 연다.** run은 interrupt로 끝난다.
 5. **답이 오면 답해도 되는 사람인지 본다**(`may_answer`). 거절이면 모델에게 "사람이 거절했다"를 준다.
@@ -468,7 +468,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
    어느 한쪽이 거절                                    거절한다. 다른 쪽은 보지 않아도 된다
 ```
 
-- **정책 함수의 반환형은 `GateDecision`이다.** Rust에서 즉시 허용은 `GateDecision::Open`, 승인 요청은 `GateDecision::approval(..)`, 입력 요청은 `GateDecision::input(..)`, 거절은 `GateDecision::deny(reason)`으로 나타낸다.
+- **정책 함수의 반환형은 `PermissionDecision`이다.** Rust에서 즉시 허용은 `PermissionDecision::Open`, 승인 요청은 `PermissionDecision::approval(..)`, 입력 요청은 `PermissionDecision::input(..)`, 거절은 `PermissionDecision::deny(reason)`으로 나타낸다.
   거절된 호출은 실행되지 않고 사람에게 묻지도 않는다. 이유가 그 호출의 결과로 모델에게 가고, run은 계속된다.
   tool call의 상태는 `denied`다. 사람이 거절한 것은 `rejected`다.
 - **Runtime의 정책은 실행 조건을 추가할 수 있다.** Tool이나 Toolset이 승인을 요구하면 Runtime의 `gate`가 허용을 반환해도 원래 질문이 유지된다. Runtime이 거절을 반환하면 실행을 차단한다.
@@ -485,13 +485,13 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 - **도구의 `approval()`과 `gate(f)`를 함께 쓰면** 더 엄한 쪽이다(거절, 입력, 승인, 연다의 차례). 부른 차례는 상관없다.
 - **기다리는 `ask_user`가 묻는 것은 호출 정책의 판단이 아니다.** 앱의 `gate`는 그 호출을 거절할 수만 있다. gate 검사를 통과한
   Client Tool 호출과 기다리는 `ask_user`는 그 단계의 쓰기에서 `allowed_by = gate`를 적는다.
-- **입력을 받는 질문은 승인을 겸한다.** Tool의 `gate`가 `GateDecision::input(..)`을 반환하고 앱의 정책도 응답을 요구하면 질문은
+- **입력을 받는 질문은 승인을 겸한다.** Tool의 `gate`가 `PermissionDecision::input(..)`을 반환하고 앱의 정책도 응답을 요구하면 질문은
   도구의 것 하나다. 사람이 그 호출에 답했다는 것이 동의다. 답이 오면 그 도구가 실행되고, 사람의 답은 도구가
   `cx.input()`으로 읽는다. 답을 기다리는 동안 그 호출은 `awaiting_approval`이다(기다리는 `ask_user`도 같다).
 - **질문은 그 답이 tool call을 실행시키는지를 적는다**(`st_questions.gates_call`). 승인, 다시 실행할지 묻는
   질문, 호출 정책이 요청한 입력은 1이고, `ask_user`, 도구가 남긴 질문, Client Tool 호출은 0이다. 누가 답할 수
   있는지의 기본 규칙은 이것을 본다(아래).
-- **만료는 묻는 코드가 정한다.** `GateDecision::approval(..).expires_in(d)`, `GateDecision::input(..).expires_in(d)`,
+- **만료는 묻는 코드가 정한다.** `PermissionDecision::approval(..).expires_in(d)`, `PermissionDecision::input(..).expires_in(d)`,
   `Question::new(..).expires_in(d)`(Python `expires_in=`)이고, 주지 않으면 Runtime의 기본값
   `question_timeout`이다(기본은 없다). Client Tool 호출이나 기다리는 `ask_user`가 만료되면 그 호출은 `expired`가
   되고 run은 줄 세우지 않는다. 그 Agent의 다음 run이 그것을 읽는다. 답이 tool call을 실행시키는 질문(승인, 호출 정책이 요청한 입력, 다시 실행할지 묻는 질문)이
@@ -509,7 +509,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   실행하고, tool call에 `allowed_by = grant`와 그 행(`grant_id`)을 적는다. `running`으로 적는 그 문장이 그
   기억한 승인이 아직 살아 있는지도 보므로, 바로 앞에 커밋된 거두기가 그 호출을 멈춘다.
 - **답은 넷이다: 거절, 한 번, 이 thread에서 계속, 항상.** 뒤의 둘은 묻는 코드가 내놓았을 때만 고를 수
-  있다(`GateDecision::approval(..).remember(key)`). 내놓지 않은 질문에 "계속"이나 "항상"으로 답하면 받지
+  있다(`PermissionDecision::approval(..).remember(key)`). 내놓지 않은 질문에 "계속"이나 "항상"으로 답하면 받지
   않는다(`REMEMBER_NOT_OFFERED`). 시킨 사람이 없는 run에는 호출 정책이 기억을 제안해도 기억할 것을 내놓지 않고, 그
   run은 "누가 시키든"인 기억한 승인에만 맞는다. 기억한 승인의 수명은 승인을 요청하는 `gate` 콜백이 정한다
   (`.remember(key).remember_expires_in(d)`, Python `remember_expires_in=`, 기본은 없다).

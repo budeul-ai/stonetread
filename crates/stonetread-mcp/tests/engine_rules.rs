@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde_json::json;
 use stonetread_core::{
-    Answer, AppGateFn, Author, ErrorCode, ExecutionScope, GateDecision, Outcome, RunsOn, Tool,
-    ToolCall, ToolCallStatus, ToolError,
+    Answer, AppGateFn, Author, ErrorCode, ExecutionScope, Outcome, PermissionDecision, RunsOn,
+    Tool, ToolCall, ToolCallStatus, ToolError,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
 use support::engine::{Pods, agent_with, interrupts, offered, result_in};
@@ -32,8 +32,11 @@ fn minsu() -> Author {
     Author::user("minsu")
 }
 
-fn open(_tool: &stonetread_core::ToolsetTool, _cx: &stonetread_core::ToolContext) -> GateDecision {
-    GateDecision::Open
+fn open(
+    _tool: &stonetread_core::ToolsetTool,
+    _cx: &stonetread_core::ToolContext,
+) -> PermissionDecision {
+    PermissionDecision::Open
 }
 
 fn echo_then(text: &str) -> ScriptedProvider {
@@ -139,7 +142,7 @@ async fn a_toolset_that_cannot_be_listed_leaves_the_run_without_it_and_the_snaps
 
 fn app_gate(
     seen: Arc<Mutex<Vec<ToolCall>>>,
-    decide: fn(&ToolCall) -> GateDecision,
+    decide: fn(&ToolCall) -> PermissionDecision,
 ) -> Arc<AppGateFn> {
     Arc::new(move |call: ToolCall, _cx| {
         let gate = decide(&call);
@@ -169,8 +172,8 @@ async fn the_applications_gate_can_ask_for_a_call_the_toolsets_gate_opens() {
             )
         },
         Some(app_gate(seen.clone(), |call| match call.runs_on {
-            RunsOn::Toolset => GateDecision::approval("The application asks first."),
-            _ => GateDecision::Open,
+            RunsOn::Toolset => PermissionDecision::approval("The application asks first."),
+            _ => PermissionDecision::Open,
         })),
     )
     .await;
@@ -203,7 +206,7 @@ async fn the_applications_gate_can_refuse_a_toolset_call_and_nothing_is_sent() {
         &model,
         move || agent_with(toolset(&url).gate(open).build().unwrap()),
         Some(app_gate(Arc::default(), |_| {
-            GateDecision::deny("toolsets are closed")
+            PermissionDecision::deny("toolsets are closed")
         })),
     )
     .await;
@@ -288,7 +291,9 @@ async fn a_call_its_gate_opened_still_records_the_account() {
 /// An approved call, then something changes before it runs.
 async fn approved_then(
     server: &support::Server,
-    gate: Option<fn(&stonetread_core::ToolsetTool, &stonetread_core::ToolContext) -> GateDecision>,
+    gate: Option<
+        fn(&stonetread_core::ToolsetTool, &stonetread_core::ToolContext) -> PermissionDecision,
+    >,
     change: impl FnOnce(),
 ) -> (Pods, ExecutionScope) {
     let url = server.url.clone();
@@ -340,11 +345,11 @@ async fn an_approved_call_is_not_sent_when_its_gate_now_refuses() {
     fn gate(
         _tool: &stonetread_core::ToolsetTool,
         cx: &stonetread_core::ToolContext,
-    ) -> GateDecision {
+    ) -> PermissionDecision {
         if cx.approved_by().is_some() {
-            GateDecision::deny("closed for the night")
+            PermissionDecision::deny("closed for the night")
         } else {
-            GateDecision::approval("Run it?")
+            PermissionDecision::approval("Run it?")
         }
     }
     let server = server().await;

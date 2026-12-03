@@ -1,22 +1,22 @@
 //! Adapts application gates and answer policies that return plain values or fallible results.
 
-use stonetread_core::{GateDecision, GateError};
+use stonetread_core::{GateError, PermissionDecision};
 
-/// Accepts either a [`GateDecision`] or a fallible decision from an application gate.
+/// Accepts either a [`PermissionDecision`] or a fallible decision from an application gate.
 /// The error of a fallible decision is converted to [`GateError`].
 pub trait GateOutput {
     /// Converts the callback output into a decision or an error from the gate.
-    fn into_gate(self) -> std::result::Result<GateDecision, GateError>;
+    fn into_gate(self) -> std::result::Result<PermissionDecision, GateError>;
 }
 
-impl GateOutput for GateDecision {
-    fn into_gate(self) -> std::result::Result<GateDecision, GateError> {
+impl GateOutput for PermissionDecision {
+    fn into_gate(self) -> std::result::Result<PermissionDecision, GateError> {
         Ok(self)
     }
 }
 
-impl<E: Into<GateError>> GateOutput for std::result::Result<GateDecision, E> {
-    fn into_gate(self) -> std::result::Result<GateDecision, GateError> {
+impl<E: Into<GateError>> GateOutput for std::result::Result<PermissionDecision, E> {
+    fn into_gate(self) -> std::result::Result<PermissionDecision, GateError> {
         self.map_err(Into::into)
     }
 }

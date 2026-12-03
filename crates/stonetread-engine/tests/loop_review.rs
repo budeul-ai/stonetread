@@ -16,10 +16,10 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::{
-    Agent, Answer, Author, Compaction, ContextPolicy, ErrorCode, FinishReason, GateDecision,
-    Message, MessageId, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelSpec,
-    ModelStream, NewGrant, Outcome, Question, QuestionKind, QuestionStatus, RecentRuns, Role,
-    RunStatus, SummaryPolicy, Tool, ToolCallStatus, ToolError, ToolEvent, Usage, tools::ask_user,
+    Agent, Answer, Author, Compaction, ContextPolicy, ErrorCode, FinishReason, Message, MessageId,
+    ModelError, ModelEvent, ModelProvider, ModelRequest, ModelSpec, ModelStream, NewGrant, Outcome,
+    PermissionDecision, Question, QuestionKind, QuestionStatus, RecentRuns, Role, RunStatus,
+    SummaryPolicy, Tool, ToolCallStatus, ToolError, ToolEvent, Usage, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::agents::TestResolver;
@@ -84,7 +84,7 @@ async fn an_idempotent_retry_is_re_checked_and_not_sent_on_another_account() {
     let hold = Hold::new();
     let notion = TestToolset::new("n", vec![toolset_tool("w", &[]).idempotent(true)])
         .account("kim@example.com")
-        .gate(|_tool, _cx| GateDecision::Open);
+        .gate(|_tool, _cx| PermissionDecision::Open);
     notion.hold("w", &hold);
     let model = ScriptedProvider::new()
         .then_call("n__w", json!({}))
@@ -126,9 +126,9 @@ async fn an_idempotent_retry_is_refused_when_a_gate_refuses_now() {
     let now = refuse.clone();
     let tool = tool.idempotent().gate(move |_args, _cx| {
         if now.load(Ordering::SeqCst) {
-            GateDecision::deny("no longer")
+            PermissionDecision::deny("no longer")
         } else {
-            GateDecision::Open
+            PermissionDecision::Open
         }
     });
     let model = ScriptedProvider::new()
@@ -232,9 +232,9 @@ async fn a_gate_opened_call_is_not_retried_when_the_gate_now_asks() {
     let now = asks.clone();
     let tool = tool.idempotent().gate(move |_args, _cx| {
         if now.load(Ordering::SeqCst) {
-            GateDecision::approval("해도 될까요?")
+            PermissionDecision::approval("해도 될까요?")
         } else {
-            GateDecision::Open
+            PermissionDecision::Open
         }
     });
     let model = ScriptedProvider::new()
@@ -608,7 +608,7 @@ async fn a_retry_whose_grant_is_gone_is_told_it_ran_once() {
     let hold = Hold::new();
     let (tool, count) = held("t", &hold);
     let tool = tool
-        .gate(|_args, _cx| GateDecision::approval("t?").remember("t:key"))
+        .gate(|_args, _cx| PermissionDecision::approval("t?").remember("t:key"))
         .idempotent();
     let model = ScriptedProvider::new()
         .then_call("t", json!({}))
@@ -670,7 +670,7 @@ async fn grant_gone_after_the_tool_said(lost_reply: bool) {
                 Err::<String, _>(ToolError::unknown("the server timed out"))
             }
         })
-        .gate(|_args, _cx| GateDecision::approval("t?").remember("t:key"))
+        .gate(|_args, _cx| PermissionDecision::approval("t?").remember("t:key"))
         .idempotent();
     let model = ScriptedProvider::new()
         .then_call("t", json!({}))
@@ -719,7 +719,7 @@ async fn a_lost_reply_on_a_retry_whose_grant_is_gone_reads_the_row() {
     let hold = Hold::new();
     let (tool, count) = held("t", &hold);
     let tool = tool
-        .gate(|_args, _cx| GateDecision::approval("t?").remember("t:key"))
+        .gate(|_args, _cx| PermissionDecision::approval("t?").remember("t:key"))
         .idempotent();
     let model = ScriptedProvider::new()
         .then_call("t", json!({}))
@@ -1076,7 +1076,7 @@ async fn a_question_posted_after_a_stop_is_refused_and_one_slipped_in_is_closed(
 async fn approve_on_an_input_question_is_invalid_argument() {
     let input = reading_cx("deploy", schema(&[]))
         .0
-        .gate(|_args, _cx| GateDecision::input("어디로?", json!({"type": "string"})));
+        .gate(|_args, _cx| PermissionDecision::input("어디로?", json!({"type": "string"})));
     for call in [
         Reply::call("ask_user", json!({"question": "언제?", "wait": true})),
         Reply::call("deploy", json!({})),
@@ -1115,7 +1115,7 @@ async fn approve_on_an_input_question_is_invalid_argument() {
 #[tokio::test]
 async fn a_toolset_listing_a_tool_twice_keeps_the_first() {
     let notion = TestToolset::new("n", vec![toolset_tool("w", &[]), toolset_tool("w", &["x"])])
-        .gate(|_tool, _cx| GateDecision::Open);
+        .gate(|_tool, _cx| PermissionDecision::Open);
     let model = ScriptedProvider::new().then_text("hi");
     let h = Harness::agents(
         1,

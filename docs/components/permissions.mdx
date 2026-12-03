@@ -8,9 +8,11 @@ import TabItem from '@theme/TabItem';
 
 # Permission
 
-Permission은 도구의 실행 조건과 질문에 답할 권한을 다루는 영역이다. 예를 들어 팀 업무 목록을 내보낼 때 `gate` 함수는 이번 호출을 어떻게 처리할지 결정해 **`GateDecision`**으로 반환한다. 승인이 필요하면 `may_answer`가 응답자의 권한을 확인한다. 사용자의 선택은 `Answer`에 담기고, 기억할 수 있는 승인에 동의하면 `Grant`에 기록돼 같은 범위의 후속 호출에 적용된다.
+Permission은 도구의 실행 조건과 질문에 답할 권한을 다루는 영역이다. 예를 들어 팀 업무 목록을 내보낼 때 `gate` 함수는 이번 호출을 어떻게 처리할지 결정해 **`PermissionDecision`**으로 반환한다. 승인이 필요하면 `may_answer`가 응답자의 권한을 확인한다. 사용자의 선택은 `Answer`에 담기고, 기억할 수 있는 승인에 동의하면 `Grant`에 기록돼 같은 범위의 후속 호출에 적용된다.
 
-## Tool 인자에 따라 GateDecision 반환하기
+기존 코드의 `GateDecision`은 Rust와 Python 모두 같은 타입을 가리키는 호환 이름이다.
+
+## Tool 인자에 따라 PermissionDecision 반환하기
 
 예제의 데이터는 Tool이 반환하는 두 목록의 샘플이다. `team`을 선택하면 모델이 본문을 받기 전에 질문이 열린다. 응답자가 승인을 기억하도록 선택하면 `export.team`이 승인 범위의 키가 된다.
 
@@ -18,11 +20,11 @@ Permission은 도구의 실행 조건과 질문에 답할 권한을 다루는 �
 <TabItem value="rust" label="Rust">
 
 ```rust
-fn export_gate(args: &ExportListArgs, _cx: &ToolContext) -> GateDecision {
+fn export_gate(args: &ExportListArgs, _cx: &ToolContext) -> PermissionDecision {
     match args.category.as_str() {
-        "public" => GateDecision::Open,
-        "team" => GateDecision::approval("팀 업무 목록을 공유할까요?").remember("export.team"),
-        _ => GateDecision::deny("공개 또는 팀 목록만 내보낼 수 있습니다."),
+        "public" => PermissionDecision::Open,
+        "team" => PermissionDecision::approval("팀 업무 목록을 공유할까요?").remember("export.team"),
+        _ => PermissionDecision::deny("공개 또는 팀 목록만 내보낼 수 있습니다."),
     }
 }
 ```
@@ -33,12 +35,12 @@ fn export_gate(args: &ExportListArgs, _cx: &ToolContext) -> GateDecision {
 <TabItem value="python" label="Python">
 
 ```python
-def export_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+def export_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
     if args["category"] == "public":
-        return GateDecision.open()
+        return PermissionDecision.open()
     if args["category"] == "team":
-        return GateDecision.approval("팀 업무 목록을 공유할까요?", remember="export.team")
-    return GateDecision.deny("공개 또는 팀 목록만 내보낼 수 있습니다.")
+        return PermissionDecision.approval("팀 업무 목록을 공유할까요?", remember="export.team")
+    return PermissionDecision.deny("공개 또는 팀 목록만 내보낼 수 있습니다.")
 ```
 
 [전체 코드](../../examples/handbook/python/export-permission.py)

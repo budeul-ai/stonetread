@@ -9,7 +9,7 @@ from typing import Any, Literal, Optional, TypedDict
 
 import pytest
 
-from stonetread import Agent, Answer, GateDecision, MemoryStore, Message, Runtime, Tool, ToolContext, ToolError, tool
+from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, Tool, ToolContext, ToolError, tool
 from stonetread.testing import Call, ScriptedProvider, Text, tool_context
 
 
@@ -32,10 +32,10 @@ async def send_mail(ctx: ToolContext, to: str, subject: str, body: str) -> str:
     return "sent"
 
 
-def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
     if args["amount"] > 10_000_000:
-        return GateDecision.deny("너무 많다")
-    return GateDecision.open()
+        return PermissionDecision.deny("너무 많다")
+    return PermissionDecision.open()
 
 
 @tool(approval=True, gate=transfer_gate)
@@ -132,12 +132,15 @@ async def test_approval_and_gate_together_take_the_stricter() -> None:
     assert told is not None and "너무 많다" in told
 
 
-def test_gate_decisions_display_the_public_result_type() -> None:
-    assert GateDecision.__name__ == "GateDecision"
-    assert repr(GateDecision.open()) == "GateDecision.open()"
-    assert repr(GateDecision.approval("send?", remember="mail")) == 'GateDecision.approval("send?", remember="mail")'
-    assert repr(GateDecision.input("date?", {"type": "string"})) == 'GateDecision.input("date?", ..)'
-    assert repr(GateDecision.deny("closed")) == 'GateDecision.deny("closed")'
+def test_permission_decisions_display_the_public_result_type() -> None:
+    from stonetread import GateDecision
+
+    assert GateDecision is PermissionDecision
+    assert PermissionDecision.__name__ == "PermissionDecision"
+    assert repr(PermissionDecision.open()) == "PermissionDecision.open()"
+    assert repr(PermissionDecision.approval("send?", remember="mail")) == 'PermissionDecision.approval("send?", remember="mail")'
+    assert repr(PermissionDecision.input("date?", {"type": "string"})) == 'PermissionDecision.input("date?", ..)'
+    assert repr(PermissionDecision.deny("closed")) == 'PermissionDecision.deny("closed")'
 
 
 def test_idempotent_marks_the_tool() -> None:
@@ -149,11 +152,11 @@ def test_idempotent_marks_the_tool() -> None:
 async def test_a_gate_sees_the_arguments() -> None:
     seen: list[dict[str, Any]] = []
 
-    def gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+    def gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
         seen.append(args)
         if args["amount"] > 100_000:
-            return GateDecision.approval(f"{args['to']}에게 {args['amount']}원?")
-        return GateDecision.open()
+            return PermissionDecision.approval(f"{args['to']}에게 {args['amount']}원?")
+        return PermissionDecision.open()
 
     @tool(gate=gate)
     async def gated(to: str, amount: int) -> str:
@@ -176,9 +179,9 @@ async def test_arguments_that_do_not_fit_fail_the_call_with_a_message() -> None:
 async def test_arguments_that_do_not_fit_are_refused_before_the_gate() -> None:
     gated: list[Any] = []
 
-    def never(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+    def never(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
         gated.append(args)
-        return GateDecision.deny("never")
+        return PermissionDecision.deny("never")
 
     @tool(gate=never)
     async def gate_only(ctx: ToolContext, amount: int) -> str:
@@ -300,8 +303,8 @@ async def test_a_plain_def_tool_runs_in_a_worker_thread() -> None:
 
 
 def test_an_async_gate_is_a_type_error() -> None:
-    async def slow_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
-        return GateDecision.open()
+    async def slow_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
+        return PermissionDecision.open()
 
     async def f(city: str) -> str:
         """하나."""
@@ -613,5 +616,5 @@ async def test_tool_function_takes_a_hand_written_schema_with_gate_and_approval(
         Tool.function("x", "y", schema, send, gate=lambda_async)  # type: ignore[arg-type]
 
 
-async def lambda_async(args: Any, ctx: ToolContext) -> GateDecision:
-    return GateDecision.open()
+async def lambda_async(args: Any, ctx: ToolContext) -> PermissionDecision:
+    return PermissionDecision.open()

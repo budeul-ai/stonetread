@@ -14,7 +14,7 @@ from stonetread import (
     Answer,
     AnswerNotAllowedError,
     ClientToolResult,
-    GateDecision,
+    PermissionDecision,
     InvalidArgumentError,
     InvalidIdError,
     MemoryStore,
@@ -431,8 +431,8 @@ async def test_a_tool_emits_progress_the_subscribers_see() -> None:
 
 @pytest.mark.asyncio
 async def test_a_gate_input_is_read_by_the_tool_as_ctx_input() -> None:
-    def ask_env(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
-        return GateDecision.input("어디에 배포할까요?", {"type": "object", "properties": {"env": {"type": "string"}}})
+    def ask_env(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
+        return PermissionDecision.input("어디에 배포할까요?", {"type": "object", "properties": {"env": {"type": "string"}}})
 
     seen: list[Any] = []
 

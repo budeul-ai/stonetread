@@ -1,4 +1,4 @@
-//! The model providers: `qwen_cloud(..)`, `OpenAiCompatible(..)` and
+//! The model providers: `openai(..)`, `qwen_cloud(..)`, `OpenAiCompatible(..)` and
 //! the scripted model of `stonetread.testing`.
 
 use pyo3::exceptions::{PyAssertionError, PyTypeError};
@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use stonetread::model::ChatMessage;
 use stonetread::testing::{Reply, ScriptedProvider, ScriptedRequest};
-use stonetread::{OpenAiCompatible, qwen_cloud};
+use stonetread::{OpenAiCompatible, model::ModelError, openai, qwen_cloud};
 
 use crate::bridge::type_name;
 use crate::convert::{self, Record};
@@ -80,6 +80,25 @@ impl PyOpenAiCompatible {
     }
 }
 
+fn environment_provider(
+    py: Python<'_>,
+    models: Option<&Bound<'_, PyAny>>,
+    build: fn() -> Result<OpenAiCompatible, ModelError>,
+) -> PyResult<PyOpenAiCompatible> {
+    let _tokio = crate::rt::handle()?.enter();
+    let provider = build().map_err(|error| errors::to_py(py, &stonetread::Error::from(error)))?;
+    Ok(PyOpenAiCompatible {
+        provider: with_models(provider, models)?,
+    })
+}
+
+/// OpenAI Chat Completions, using `OPENAI_API_KEY`. Select a model with `openai:<model-id>`.
+#[pyfunction]
+#[pyo3(name = "openai", signature = (*, models=None))]
+fn py_openai(py: Python<'_>, models: Option<&Bound<'_, PyAny>>) -> PyResult<PyOpenAiCompatible> {
+    environment_provider(py, models, openai)
+}
+
 /// Qwen Cloud, from the environment variables `QWEN_API_KEY` and, when set, `QWEN_BASE_URL`;
 /// the provider is named `qwen`. Without a key: `ModelFailedError`.
 #[pyfunction]
@@ -88,12 +107,7 @@ fn py_qwen_cloud(
     py: Python<'_>,
     models: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyOpenAiCompatible> {
-    let _tokio = crate::rt::handle()?.enter();
-    let provider =
-        qwen_cloud().map_err(|error| errors::to_py(py, &stonetread::Error::from(error)))?;
-    Ok(PyOpenAiCompatible {
-        provider: with_models(provider, models)?,
-    })
+    environment_provider(py, models, qwen_cloud)
 }
 
 // ---- the scripted model (stonetread.testing) ----
@@ -397,6 +411,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOpenAiCompatible>()?;
     m.add_class::<PyPause>()?;
     m.add_class::<PyScriptedProvider>()?;
+    m.add_function(wrap_pyfunction!(py_openai, m)?)?;
     m.add_function(wrap_pyfunction!(py_qwen_cloud, m)?)?;
     Ok(())
 }

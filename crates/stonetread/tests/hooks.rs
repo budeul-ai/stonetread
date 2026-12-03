@@ -71,7 +71,7 @@ async fn a_gate_returning_a_plain_gate_is_taken() -> stonetread::Result<()> {
     let runs = Arc::new(AtomicUsize::new(0));
     let runtime = builder(&MemoryStore::new(), &provider)
         .agent(scripted_agent("assistant", vec![counted(&runs)]))
-        .gate(|_call, _cx| async { GateDecision::deny("참여자가 아니다") })
+        .gate(|_call, _cx| async { PermissionDecision::deny("참여자가 아니다") })
         .build()
         .await?;
 
@@ -92,9 +92,9 @@ async fn a_gate_written_as_an_async_closure_is_taken() -> stonetread::Result<()>
         .agent(scripted_agent("assistant", vec![counted(&runs)]))
         .gate(async |call, cx| match cx.requested_by() {
             Some(who) if who.id() == "user:1" && call.name == "send" => {
-                GateDecision::deny("user:1은 보낼 수 없다")
+                PermissionDecision::deny("user:1은 보낼 수 없다")
             }
-            _ => GateDecision::Open,
+            _ => PermissionDecision::Open,
         })
         .build()
         .await?;
@@ -121,9 +121,9 @@ async fn a_gate_with_the_applications_state_clones_it_before_its_future() -> sto
             async move {
                 match cx.requested_by() {
                     Some(who) if members.iter().any(|member| member == who.id()) => {
-                        GateDecision::Open
+                        PermissionDecision::Open
                     }
-                    _ => GateDecision::deny("참여자가 아니다"),
+                    _ => PermissionDecision::deny("참여자가 아니다"),
                 }
             }
         })
@@ -140,11 +140,11 @@ async fn a_gate_with_the_applications_state_clones_it_before_its_future() -> sto
 }
 
 /// The gate as an `async fn` item.
-async fn refuse_sending(call: ToolCall, _cx: ToolContext) -> GateDecision {
+async fn refuse_sending(call: ToolCall, _cx: ToolContext) -> PermissionDecision {
     if call.name == "send" {
-        GateDecision::deny("보내기는 막혀 있다")
+        PermissionDecision::deny("보내기는 막혀 있다")
     } else {
-        GateDecision::Open
+        PermissionDecision::Open
     }
 }
 
@@ -174,7 +174,10 @@ async fn a_gate_that_decides_at_once_returns_a_ready_future() -> stonetread::Res
     let runtime = builder(&MemoryStore::new(), &provider)
         .agent(scripted_agent("assistant", vec![counted(&runs)]))
         .gate(|call, _cx| {
-            std::future::ready(GateDecision::deny(format!("{}는 막혀 있다", call.name)))
+            std::future::ready(PermissionDecision::deny(format!(
+                "{}는 막혀 있다",
+                call.name
+            )))
         })
         .build()
         .await?;
@@ -194,7 +197,9 @@ async fn a_gate_returning_a_result_is_taken() -> stonetread::Result<()> {
     let runs = Arc::new(AtomicUsize::new(0));
     let runtime = builder(&MemoryStore::new(), &provider)
         .agent(scripted_agent("assistant", vec![counted(&runs)]))
-        .gate(|_call, _cx| async { Ok::<_, GateError>(GateDecision::deny("규칙이 막았다")) })
+        .gate(|_call, _cx| async {
+            Ok::<_, GateError>(PermissionDecision::deny("규칙이 막았다"))
+        })
         .build()
         .await?;
 
@@ -215,7 +220,7 @@ async fn a_gate_that_fails_refuses_the_call_and_the_run_goes_on() -> stonetread:
         .agent(scripted_agent("assistant", vec![counted(&runs)]))
         // Any `std::error::Error` becomes a `GateError`.
         .gate(|_call, _cx| async {
-            Err::<GateDecision, _>(std::io::Error::other("the members table is down"))
+            Err::<PermissionDecision, _>(std::io::Error::other("the members table is down"))
         })
         .build()
         .await?;
@@ -380,7 +385,7 @@ async fn a_gate_that_panics_when_called_refuses_the_call_and_the_run_goes_on()
     let runs = Arc::new(AtomicUsize::new(0));
     let runtime = builder(&MemoryStore::new(), &provider)
         .agent(scripted_agent("assistant", vec![counted(&runs)]))
-        .gate(|_call, _cx| -> std::future::Ready<GateDecision> { panic!("the gate's bug") })
+        .gate(|_call, _cx| -> std::future::Ready<PermissionDecision> { panic!("the gate's bug") })
         .build()
         .await?;
 
@@ -467,7 +472,7 @@ async fn a_gate_that_never_returns_does_not_hold_a_stop() -> stonetread::Result<
             let entered = gate_entered.clone();
             async move {
                 entered.notify_one();
-                std::future::pending::<GateDecision>().await
+                std::future::pending::<PermissionDecision>().await
             }
         })
         .build()

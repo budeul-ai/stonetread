@@ -12,10 +12,10 @@ fn main() -> anyhow::Result<()> {
         .tools(["search", "fetch", "create_page"])
         .idempotent(["search", "fetch"])
         .gate(|tool, _| match tool.name() {
-            "search" | "fetch" => GateDecision::Open,
-            "create_page" => GateDecision::approval("지영의 Notion에 페이지를 만들까요?")
+            "search" | "fetch" => PermissionDecision::Open,
+            "create_page" => PermissionDecision::approval("지영의 Notion에 페이지를 만들까요?")
                 .remember("notion.write"),
-            _ => GateDecision::deny("허용하지 않은 도구입니다."),
+            _ => PermissionDecision::deny("허용하지 않은 도구입니다."),
         })
         .build()?;
     let github = McpToolset::http("github", "https://api.githubcopilot.com/mcp/")
@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         .header("X-MCP-Toolsets", "repos,issues")
         .header("X-MCP-Readonly", "true")
         .tools(["get_file_contents", "issue_read"])
-        .gate(|_, _| GateDecision::Open)
+        .gate(|_, _| PermissionDecision::Open)
         .build()?;
     let agent = Agent::builder("notes")
         .model("scripted")

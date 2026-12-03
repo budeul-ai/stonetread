@@ -3,7 +3,7 @@
 //! in English; an application writes its own instructions and questions in its own language.
 //!
 //! Only [`PERMISSION_NOT_CHECKED`] is public: a gate written outside the engine that cannot judge
-//! returns `GateDecision::deny(PERMISSION_NOT_CHECKED)`.
+//! returns `PermissionDecision::deny(PERMISSION_NOT_CHECKED)`.
 
 use stonetread_core::{ErrorCode, QuestionId, ThreadId};
 use time::UtcDateTime;
@@ -115,7 +115,7 @@ pub(crate) const APPROVAL_LINE: &str = "Some of your tools need a person's appro
 
 /// The reason a gate that failed refuses with; the engine wraps it in the gate's refusal. A
 /// gate written outside the engine that cannot judge (the Python binding's wrapper of a gate
-/// that raised) returns `GateDecision::deny(PERMISSION_NOT_CHECKED)`.
+/// that raised) returns `PermissionDecision::deny(PERMISSION_NOT_CHECKED)`.
 pub const PERMISSION_NOT_CHECKED: &str = "the permission for this call could not be checked";
 
 /// The reason the application's gate cannot ask for a client or framework tool.

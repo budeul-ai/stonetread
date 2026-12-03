@@ -2,18 +2,18 @@ import asyncio
 from typing import Any
 
 from stonetread import (
-    Agent, Answer, Author, GateDecision, MemoryStore, Message, PendingQuestion,
+    Agent, Answer, Author, PermissionDecision, MemoryStore, Message, PendingQuestion,
     RunHandle, Runtime, ToolContext, tool,
 )
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
-def export_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+def export_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
     if args["category"] == "public":
-        return GateDecision.open()
+        return PermissionDecision.open()
     if args["category"] == "team":
-        return GateDecision.approval("팀 업무 목록을 공유할까요?", remember="export.team")
-    return GateDecision.deny("공개 또는 팀 목록만 내보낼 수 있습니다.")
+        return PermissionDecision.approval("팀 업무 목록을 공유할까요?", remember="export.team")
+    return PermissionDecision.deny("공개 또는 팀 목록만 내보낼 수 있습니다.")
 
 
 @tool(gate=export_gate)

@@ -16,7 +16,7 @@ use rmcp::service::{Peer, PeerRequestOptions};
 use rmcp::{ServiceError, model::CacheScope};
 use serde_json::{Map, Value};
 use stonetread_core::{
-    Author, Error, GateDecision, Result, RunStart, ToolAnnotations, ToolContext, ToolError,
+    Author, Error, PermissionDecision, Result, RunStart, ToolAnnotations, ToolContext, ToolError,
     Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool,
     check_toolset_name,
 };
@@ -61,7 +61,7 @@ const REFUSED_HEADERS: [&str; 8] = [
     "last-event-id",
 ];
 
-type GateFn = Arc<dyn Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync>;
+type GateFn = Arc<dyn Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync>;
 
 /// The tools of an MCP server, reached over Streamable HTTP, as an agent's toolset.
 ///
@@ -181,7 +181,7 @@ impl McpToolsetBuilder {
     #[must_use]
     pub fn gate(
         mut self,
-        f: impl Fn(&ToolsetTool, &ToolContext) -> GateDecision + Send + Sync + 'static,
+        f: impl Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
     ) -> Self {
         self.gate = Some(Arc::new(f));
         self
@@ -354,8 +354,8 @@ impl Drop for CancelOnDrop {
 }
 
 impl McpToolset {
-    fn default_gate(&self, tool: &ToolsetTool) -> GateDecision {
-        GateDecision::approval(format!("Run {}__{}?", self.name, tool.name()))
+    fn default_gate(&self, tool: &ToolsetTool) -> PermissionDecision {
+        PermissionDecision::approval(format!("Run {}__{}?", self.name, tool.name()))
     }
 
     async fn token(
@@ -1043,7 +1043,7 @@ impl Toolset for McpToolset {
         Box::pin(self.list(start))
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> GateDecision {
+    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> PermissionDecision {
         match &self.gate {
             Some(gate) => gate(tool, cx),
             None => self.default_gate(tool),

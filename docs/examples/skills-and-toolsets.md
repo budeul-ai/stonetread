@@ -155,10 +155,10 @@ let notion = McpToolset::http("notion", notion_url)
     .tools(["search", "fetch", "create_page"])
     .idempotent(["search", "fetch"])
     .gate(|tool, _| match tool.name() {
-        "search" | "fetch" => GateDecision::Open,
-        "create_page" => GateDecision::approval("지영의 Notion에 페이지를 만들까요?")
+        "search" | "fetch" => PermissionDecision::Open,
+        "create_page" => PermissionDecision::approval("지영의 Notion에 페이지를 만들까요?")
             .remember("notion.write"),
-        _ => GateDecision::deny("허용하지 않은 도구입니다."),
+        _ => PermissionDecision::deny("허용하지 않은 도구입니다."),
     })
     .build()?;
 ```
@@ -198,7 +198,7 @@ let github = McpToolset::http("github", "https://api.githubcopilot.com/mcp/")
     .header("X-MCP-Toolsets", "repos,issues")
     .header("X-MCP-Readonly", "true")
     .tools(["get_file_contents", "issue_read"])
-    .gate(|_, _| GateDecision::Open)
+    .gate(|_, _| PermissionDecision::Open)
     .build()?;
 ```
 
@@ -215,7 +215,7 @@ github = McpToolset(
     credentials=lambda request: os.getenv("GITHUB_TOKEN"),
     headers={"X-MCP-Toolsets": "repos,issues", "X-MCP-Readonly": "true"},
     tools=["get_file_contents", "issue_read"],
-    gate=lambda tool, ctx: GateDecision.open(),
+    gate=lambda tool, ctx: PermissionDecision.open(),
 )
 ```
 

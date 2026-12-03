@@ -140,7 +140,7 @@ async def test_parallel_sync_tools_run_with_the_interpreters_requested_gil_mode(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dynamic", [False, True], ids=["fixed-agent", "resolved-agent"])
 async def test_reused_agent_reads_its_runtime_context_in_every_callback(dynamic: bool) -> None:
-    from stonetread import GateDecision, RunStart, Skill
+    from stonetread import PermissionDecision, RunStart, Skill
 
     request = contextvars.ContextVar("request", default="unset")
     seen: dict[str, list[str]] = {"left": [], "right": []}
@@ -149,9 +149,9 @@ async def test_reused_agent_reads_its_runtime_context_in_every_callback(dynamic:
         seen[request.get()].append(hook)
         request.set("mutated")
 
-    def gate(arguments: dict[str, Any], ctx: ToolContext) -> GateDecision:
+    def gate(arguments: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
         record("gate")
-        return GateDecision.open()
+        return PermissionDecision.open()
 
     @tool(gate=gate)
     def plain() -> str:
@@ -201,12 +201,12 @@ async def test_reused_agent_reads_its_runtime_context_in_every_callback(dynamic:
 async def test_shutdown_releases_application_objects_while_runtime_and_handle_survive() -> None:
     import gc
     import weakref
-    from stonetread import FinishedRun, GateDecision, ToolCall
+    from stonetread import FinishedRun, PermissionDecision, ToolCall
     from stonetread.testing import observers_delivered
 
     class Application:
-        def gate(self, call: ToolCall, ctx: ToolContext) -> GateDecision:
-            return GateDecision.open()
+        def gate(self, call: ToolCall, ctx: ToolContext) -> PermissionDecision:
+            return PermissionDecision.open()
 
         def finished(self, rt: Runtime, run: FinishedRun) -> None:
             pass

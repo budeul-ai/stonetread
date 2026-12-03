@@ -5,6 +5,7 @@ description: How to call the Qwen Cloud model API that StoneTread and Agent Navi
 
 # Qwen Cloud API
 
+Use only `qwen4-max` for every Qwen Cloud model call, including examples and smoke tests (`scripts/smoke.py qwen4-max`).
 Qwen Cloud serves an OpenAI-compatible API. StoneTread reaches it through its
 OpenAI-compatible provider (`crates/stonetread-model-provider`), so most of what is here is what that
 provider relies on. Everything below was observed on 2026-11-15 unless it says otherwise.

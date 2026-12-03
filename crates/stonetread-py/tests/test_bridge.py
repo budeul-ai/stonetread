@@ -22,7 +22,7 @@ from stonetread import (
     Answer,
     ContextAddition,
     FinishedRun,
-    GateDecision,
+    PermissionDecision,
     MemoryStore,
     Message,
     PendingQuestion,
@@ -217,9 +217,9 @@ def _app_gate(record: Callable[[], None]) -> Any:
         """연다."""
         return "ok"
 
-    def gate(call: ToolCall, ctx: ToolContext) -> GateDecision:
+    def gate(call: ToolCall, ctx: ToolContext) -> PermissionDecision:
         record()
-        return GateDecision.open()
+        return PermissionDecision.open()
 
     return runtime(Call("gated", {}), Text("끝"), tools=[gated], gate=gate), ask
 
@@ -737,11 +737,11 @@ async def test_a_runtime_in_a_cycle_through_a_hook_is_collected(caplog: pytest.L
 
     app = App()
 
-    async def gate(call: ToolCall, ctx: ToolContext) -> GateDecision:
+    async def gate(call: ToolCall, ctx: ToolContext) -> PermissionDecision:
         # The gate reaches the Runtime through the application (`app.runtime`): a cycle that
         # passes through the engine, which the collector sees through NativeRuntime.__traverse__.
         app.gated.append(call.name)
-        return GateDecision.open()
+        return PermissionDecision.open()
 
     hold = Hold()
     app.runtime, model, run = await held_runtime(hold, gate=gate)

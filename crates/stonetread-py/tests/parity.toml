@@ -952,14 +952,14 @@ why = "the Python ToolContext.emit and ToolEvent (brief 3.5); the facade has no 
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_a_gate_input_is_read_by_the_tool_as_ctx_input"
-why = "the Python GateDecision.input and ctx.input (brief 3.5); the facade has no twin of its own"
+why = "the Python PermissionDecision.input and ctx.input (brief 3.5); the facade has no twin of its own"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_returning_something_else_refuses_the_call"
 why = "a Rust gate cannot return a wrong type (ruling 7.31)"
 
 [[python_only]]
-python = "crates/stonetread-py/tests/test_tool_decorator.py::test_gate_decisions_display_the_public_result_type"
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_permission_decisions_display_the_public_result_type"
 why = "the Python class name and repr are part of the binding's public API"
 
 [[python_only]]

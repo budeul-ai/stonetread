@@ -12,7 +12,7 @@ use std::time::Duration;
 use rmcp::model::CacheScope;
 use serde_json::json;
 use stonetread_core::{
-    Author, GateDecision, ToolAnnotations, Toolset, ToolsetCallError, ToolsetTool,
+    Author, PermissionDecision, ToolAnnotations, Toolset, ToolsetCallError, ToolsetTool,
 };
 use support::{always, cx, run_start, server, toolset};
 
@@ -226,7 +226,7 @@ fn without_a_gate_every_call_asks_for_approval() {
 
     assert_eq!(
         set.gate(&tool, &cx("alice")),
-        GateDecision::approval("Run ext__create_page?")
+        PermissionDecision::approval("Run ext__create_page?")
     );
 }
 
@@ -234,10 +234,9 @@ fn without_a_gate_every_call_asks_for_approval() {
 fn the_applications_gate_decides() {
     let set = toolset("http://127.0.0.1:1/mcp")
         .gate(|tool, _cx| match tool.name() {
-            "search" => GateDecision::Open,
-            _ => {
-                GateDecision::approval(format!("Write with {}?", tool.name())).remember("ext.write")
-            }
+            "search" => PermissionDecision::Open,
+            _ => PermissionDecision::approval(format!("Write with {}?", tool.name()))
+                .remember("ext.write"),
         })
         .build()
         .unwrap();
@@ -248,10 +247,10 @@ fn the_applications_gate_decides() {
     let write = ToolsetTool::builder("create_page")
         .input_schema(json!({}))
         .build();
-    assert_eq!(set.gate(&search, &cx("alice")), GateDecision::Open);
+    assert_eq!(set.gate(&search, &cx("alice")), PermissionDecision::Open);
     assert_eq!(
         set.gate(&write, &cx("alice")),
-        GateDecision::approval("Write with create_page?").remember("ext.write")
+        PermissionDecision::approval("Write with create_page?").remember("ext.write")
     );
 }
 

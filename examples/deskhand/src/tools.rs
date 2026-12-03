@@ -102,13 +102,13 @@ pub async fn refund_order(
 
 /// Asks before a refund, refuses a large one. "Remember for this thread" covers the refunds
 /// of one order.
-pub fn refund_gate(args: &RefundOrderArgs, _cx: &ToolContext) -> GateDecision {
+pub fn refund_gate(args: &RefundOrderArgs, _cx: &ToolContext) -> PermissionDecision {
     if args.amount_cents > 50_000 {
-        return GateDecision::deny(
+        return PermissionDecision::deny(
             "refunds above 500.00 USD are handled by finance, not by the help desk",
         );
     }
-    GateDecision::approval(format!(
+    PermissionDecision::approval(format!(
         "Refund {}.{:02} USD on order {}? Reason: {}",
         args.amount_cents / 100,
         args.amount_cents % 100,

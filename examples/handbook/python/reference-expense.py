@@ -2,7 +2,7 @@ import asyncio
 from typing import Any, Literal
 
 from pydantic import BaseModel
-from stonetread import Agent, Answer, GateDecision, MemoryStore, Message, Runtime, ToolContext, tool
+from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, ToolContext, tool
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -10,11 +10,11 @@ class Expense(BaseModel):
     amount: int
 
 
-def expense_gate(args: dict[str, Any], ctx: ToolContext) -> GateDecision:
+def expense_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
     expense: Expense = args["expense"]
     if expense.amount >= 100_000:
-        return GateDecision.approval(f"{expense.amount:,} {args['currency']} 비용을 등록할까요?")
-    return GateDecision.open()
+        return PermissionDecision.approval(f"{expense.amount:,} {args['currency']} 비용을 등록할까요?")
+    return PermissionDecision.open()
 
 
 @tool(gate=expense_gate)

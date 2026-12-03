@@ -21,7 +21,7 @@ use crate::policy::{ContextPolicy, OutputSpeed};
 use crate::run::FinishedRun;
 use crate::skill::{Skill, SkillSnapshot};
 use crate::tool::{IntoTool, RESERVED_TOOL_NAMES, Tool};
-use crate::toolset::{Toolset, ToolsetTool, check_toolset_name};
+use crate::toolset::{Toolset, ToolsetTool, check_toolset_name, split_toolset_tool};
 
 /// How many steps a run may take unless the agent says otherwise (api.md's example).
 const DEFAULT_MAX_STEPS: u32 = 20;
@@ -59,6 +59,8 @@ pub struct Agent {
     skills: Vec<Skill>,
     skill_toolsets: Vec<SkillToolset>,
     toolsets: Vec<Arc<dyn Toolset>>,
+    skill_tool_names: HashSet<String>,
+    skill_toolset_sources: HashSet<String>,
     context_sources: Vec<Arc<dyn ContextSource>>,
     policy: Option<ContextPolicy>,
     speed: Option<OutputSpeed>,
@@ -80,6 +82,8 @@ impl Agent {
                 skills: Vec::new(),
                 skill_toolsets: Vec::new(),
                 toolsets: Vec::new(),
+                skill_tool_names: HashSet::new(),
+                skill_toolset_sources: HashSet::new(),
                 context_sources: Vec::new(),
                 policy: None,
                 speed: None,
@@ -141,6 +145,16 @@ impl Agent {
     #[must_use]
     pub fn toolsets(&self) -> &[Arc<dyn Toolset>] {
         &self.toolsets
+    }
+
+    /// Whether this implementation was registered solely as a candidate for named skill refs.
+    /// For a remote member, `toolset` is the source namespace. For a local tool, pass `None`.
+    #[must_use]
+    pub fn is_skill_candidate(&self, name: &str, toolset: Option<&str>) -> bool {
+        match toolset {
+            Some(source) => self.skill_toolset_sources.contains(source),
+            None => self.skill_tool_names.contains(name),
+        }
     }
 
     /// The context sources, in order.
@@ -250,9 +264,12 @@ impl SkillToolset {
         &self.skill
     }
 
-    /// The names of its local tools.
+    /// Exact model-facing names exposed by this binding, including individual remote members.
     pub fn tool_names(&self) -> impl Iterator<Item = &str> {
-        self.tools.iter().map(Tool::name)
+        self.tools
+            .iter()
+            .map(Tool::name)
+            .chain(self.skill.tool_refs().iter().map(String::as_str))
     }
 
     /// The names of its toolsets.
@@ -326,6 +343,25 @@ impl AgentBuilder {
         self
     }
 
+    /// Registers a local tool that skills may select by name using [`crate::SkillBuilder::tool_refs`].
+    /// It is exposed only while at least one skill selecting it is active.
+    #[must_use]
+    pub fn skill_tool(mut self, tool: impl IntoTool) -> Self {
+        let tool = tool.into_tool();
+        self.agent.skill_tool_names.insert(tool.name().to_owned());
+        self.agent.tools.push(tool);
+        self
+    }
+
+    /// Registers a source of skill-only tools. Skills select individual `source__member` names.
+    #[must_use]
+    pub fn skill_toolset_source(mut self, toolset: impl Toolset) -> Self {
+        self.agent
+            .skill_toolset_sources
+            .insert(toolset.name().to_owned());
+        self.toolset(toolset)
+    }
+
     /// Adds server tools.
     #[must_use]
     pub fn tools<I, T>(mut self, tools: I) -> Self
@@ -342,18 +378,20 @@ impl AgentBuilder {
     /// Adds a skill.
     #[must_use]
     pub fn skill(mut self, skill: Skill) -> Self {
+        if !skill.tool_refs().is_empty() {
+            return self.skill_toolset(SkillToolset::new(skill));
+        }
         self.agent.skills.push(skill);
         self
     }
 
     /// Adds skills.
     #[must_use]
-    pub fn skills<I>(mut self, skills: I) -> Self
+    pub fn skills<I>(self, skills: I) -> Self
     where
         I: IntoIterator<Item = Skill>,
     {
-        self.agent.skills.extend(skills);
-        self
+        skills.into_iter().fold(self, Self::skill)
     }
 
     /// Registers a skill and its scoped server tools and toolsets.
@@ -508,6 +546,20 @@ impl AgentBuilder {
                     "agent `{}` has two toolsets named `{name}`",
                     agent.key
                 )));
+            }
+        }
+        for skill in &agent.skills {
+            for name in skill.tool_refs() {
+                // A registered local name may itself contain "__"; it must still be a candidate.
+                let source = split_toolset_tool(name)
+                    .filter(|_| !tool_names.contains(name.as_str()))
+                    .map(|(source, _)| source);
+                if !agent.is_skill_candidate(name, source) {
+                    return Err(Error::invalid_argument(format!(
+                        "skill `{}` references `{name}`, which is not registered as a skill tool or skill toolset source",
+                        skill.name(),
+                    )));
+                }
             }
         }
         if let Some(policy) = &agent.policy {
@@ -1028,6 +1080,65 @@ mod tests {
                 .skill_toolsets([first, SkillToolset::new(skill("other")).tool(named("find"))]),
         ] {
             assert_eq!(refused(agent), ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn two_skills_can_select_different_members_of_the_same_candidate_pool() {
+        let skill = |name, names| {
+            Skill::builder(name)
+                .description("Calendar")
+                .body("Use the calendar.")
+                .tool_refs(names)
+                .build()
+        };
+        let agent = assistant()
+            .skills([
+                skill("check", vec!["room_code", "calendar__next_slot"]),
+                skill(
+                    "book",
+                    vec!["room_code", "calendar__next_slot", "calendar__book"],
+                ),
+            ])
+            .skill_tool(named("room_code"))
+            .skill_toolset_source(Named("calendar"))
+            .build()
+            .unwrap();
+        assert_eq!(agent.tools().len(), 1);
+        assert_eq!(agent.toolsets().len(), 1);
+        assert_eq!(
+            agent.skill_toolsets()[0].tool_names().collect::<Vec<_>>(),
+            ["room_code", "calendar__next_slot"]
+        );
+        assert_eq!(
+            agent.skill_toolsets()[1].tool_names().collect::<Vec<_>>(),
+            ["room_code", "calendar__next_slot", "calendar__book"]
+        );
+    }
+
+    #[test]
+    fn skills_can_only_select_explicitly_registered_candidates() {
+        let skill = |name: &str| {
+            Skill::builder("room")
+                .description("Calendar")
+                .body("Use the calendar.")
+                .tool_refs([name])
+                .build()
+        };
+        for (agent, name) in [
+            (assistant(), "typo"),
+            (assistant().tool(named("global")), "global"),
+            (assistant().toolset(Named("calendar")), "calendar__book"),
+            (
+                assistant()
+                    .tool(named("calendar__book"))
+                    .skill_toolset_source(Named("calendar")),
+                "calendar__book",
+            ),
+        ] {
+            let error = agent.skill(skill(name)).build().unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+            assert!(error.message().contains(name));
         }
     }
 

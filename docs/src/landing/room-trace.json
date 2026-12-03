@@ -1,0 +1,38 @@
+{
+  "request": {
+    "message": "2027-04-14 10:00–11:00 · 노들 예약을 신청합니다.",
+    "startEvent": "RUN_STARTED",
+    "agent": "booking",
+    "modelCalls": [
+      "read_skill",
+      "reserve_room"
+    ],
+    "offeredTools": [
+      [
+        "read_skill",
+        "read_skill_file"
+      ],
+      [
+        "read_skill",
+        "read_skill_file",
+        "reserve_room"
+      ]
+    ],
+    "finishEvent": "RUN_FINISHED",
+    "wireOutcome": "interrupt",
+    "reason": "approval",
+    "confirmed": false
+  },
+  "approved": {
+    "unauthorizedStatus": 403,
+    "outcome": "succeeded",
+    "confirmed": true,
+    "toolResult": "2027-04-14 10:00–11:00 · 노들 예약이 확정됐습니다."
+  },
+  "rejected": {
+    "unauthorizedStatus": 403,
+    "outcome": "succeeded",
+    "confirmed": false,
+    "toolResult": "A person declined this call. Do not try to do the same thing again unless that person asks for it again."
+  }
+}

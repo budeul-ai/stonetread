@@ -1,0 +1,10 @@
+{
+  "python": {
+    "command": "uv run --locked python python/quickstart-stream.py",
+    "stdout": "\n\n[도구: weather]\n서울은 맑고 12도입니다.\n"
+  },
+  "rust": {
+    "command": "cargo run --quiet --locked --bin quickstart-stream",
+    "stdout": "\n\n[도구: weather]\n서울은 맑고 12도입니다.\n"
+  }
+}

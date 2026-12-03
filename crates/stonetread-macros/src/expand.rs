@@ -177,7 +177,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
                 // reading of them, and nothing of the tool runs.
                 match #parse(#arguments) {
                     ::core::result::Result::Ok(#args) => #gate_fn(&#args, #cx),
-                    ::core::result::Result::Err(_) => ::stonetread::GateDecision::Open,
+                    ::core::result::Result::Err(_) => ::stonetread::PermissionDecision::Open,
                 }
             })
         }
@@ -359,7 +359,7 @@ fn parse_options(attr: TokenStream) -> syn::Result<Options> {
             let Meta::NameValue(pair) = &meta else {
                 return Err(Error::new(
                     meta.span(),
-                    "`gate` needs the path of a function: #[tool(gate = my_gate)], where `fn my_gate(args: &MyToolArgs, cx: &ToolContext) -> GateDecision`",
+                    "`gate` needs the path of a function: #[tool(gate = my_gate)], where `fn my_gate(args: &MyToolArgs, cx: &ToolContext) -> PermissionDecision`",
                 ));
             };
             let Expr::Path(gate) = &pair.value else {

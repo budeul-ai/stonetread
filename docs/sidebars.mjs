@@ -1,7 +1,8 @@
 /** @type {import('@docusaurus/plugin-content-docs').SidebarsConfig} */
 const sidebars = {
   stonetread: [
-    { type: 'doc', id: 'README', label: '문서 홈' },
+    { type: 'link', href: '/', label: '문서 홈' },
+    { type: 'doc', id: 'README', label: '문서 가이드' },
     { type: 'doc', id: 'examples/quickstart', label: '빠른 시작' },
     {
       type: 'category',

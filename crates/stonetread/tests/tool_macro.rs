@@ -51,13 +51,13 @@ async fn transfer(cx: &ToolContext, to: String, amount: u64) -> ToolResult<Strin
     Ok(format!("{to} {amount}"))
 }
 
-fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> GateDecision {
+fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> PermissionDecision {
     if args.amount > 10_000_000 {
-        GateDecision::deny("too much")
+        PermissionDecision::deny("too much")
     } else if args.amount > 100_000 {
-        GateDecision::approval(format!("{}에게 {}원?", args.to, args.amount))
+        PermissionDecision::approval(format!("{}에게 {}원?", args.to, args.amount))
     } else {
-        GateDecision::Open
+        PermissionDecision::Open
     }
 }
 
@@ -168,7 +168,7 @@ fn approval_makes_every_call_ask_with_the_values_in_order() {
     );
     assert_eq!(
         gate,
-        GateDecision::approval(
+        PermissionDecision::approval(
             "메일을 보낸다: team@example.com, 회의 취소, 내일 회의는 취소합니다."
         )
     );
@@ -181,12 +181,12 @@ fn approval_and_gate_together_take_the_stricter() {
     // The gate opens a small amount; approval asks anyway.
     assert!(matches!(
         tool.check(&json!({ "to": "민수", "amount": 1_000 }), &cx),
-        GateDecision::Approval(_)
+        PermissionDecision::Approval(_)
     ));
     // The gate refuses a large amount; the refusal wins over approval.
     assert!(matches!(
         tool.check(&json!({ "to": "민수", "amount": 20_000_000 }), &cx),
-        GateDecision::Deny(_)
+        PermissionDecision::Deny(_)
     ));
 }
 
@@ -197,7 +197,7 @@ fn the_approval_question_uses_the_first_paragraph() {
     let cx = tool_context("assistant").build();
     assert_eq!(
         transfer().check(&json!({ "to": "민수", "amount": 1_000 }), &cx),
-        GateDecision::approval("돈을 보낸다: 민수, 1000")
+        PermissionDecision::approval("돈을 보낸다: 민수, 1000")
     );
 }
 
@@ -214,11 +214,11 @@ fn a_gate_sees_the_typed_arguments() {
     async fn gated(to: String, amount: u64) -> ToolResult<String> {
         Ok(format!("{to} {amount}"))
     }
-    fn transfer_gate(args: &GatedArgs, _cx: &ToolContext) -> GateDecision {
+    fn transfer_gate(args: &GatedArgs, _cx: &ToolContext) -> PermissionDecision {
         if args.amount > 100_000 {
-            GateDecision::approval(format!("{}에게 {}원?", args.to, args.amount))
+            PermissionDecision::approval(format!("{}에게 {}원?", args.to, args.amount))
         } else {
-            GateDecision::Open
+            PermissionDecision::Open
         }
     }
 
@@ -226,11 +226,11 @@ fn a_gate_sees_the_typed_arguments() {
     let cx = tool_context("assistant").build();
     assert_eq!(
         tool.check(&json!({ "to": "민수", "amount": 200_000 }), &cx),
-        GateDecision::approval("민수에게 200000원?")
+        PermissionDecision::approval("민수에게 200000원?")
     );
     assert_eq!(
         tool.check(&json!({ "to": "민수", "amount": 1_000 }), &cx),
-        GateDecision::Open
+        PermissionDecision::Open
     );
 }
 
@@ -257,7 +257,7 @@ async fn arguments_that_do_not_fit_open_the_gate_and_run_nothing() {
     // Of the two gates only approval is left: the gate function did not judge.
     assert!(matches!(
         tool.check(&misfit, &cx),
-        GateDecision::Approval(_)
+        PermissionDecision::Approval(_)
     ));
     let error = tool.call(cx, misfit).await.unwrap_err();
     assert!(
@@ -272,17 +272,20 @@ async fn arguments_that_do_not_fit_open_the_gate_and_run_nothing() {
     async fn gate_only(amount: u64) -> ToolResult<String> {
         Ok(amount.to_string())
     }
-    fn only_gate(_args: &GateOnlyArgs, _cx: &ToolContext) -> GateDecision {
-        GateDecision::deny("never")
+    fn only_gate(_args: &GateOnlyArgs, _cx: &ToolContext) -> PermissionDecision {
+        PermissionDecision::deny("never")
     }
     let cx = tool_context("assistant").build();
     assert_eq!(
         gate_only().check(&json!({ "amount": -1 }), &cx),
-        GateDecision::Open
+        PermissionDecision::Open
     );
     // A sequence with the right values is still not the object the tool declares.
     let positional = json!([100]);
-    assert_eq!(gate_only().check(&positional, &cx), GateDecision::Open);
+    assert_eq!(
+        gate_only().check(&positional, &cx),
+        PermissionDecision::Open
+    );
     let error = gate_only().call(cx, positional).await.unwrap_err();
     assert!(error.message().contains("expected an object"));
 }
@@ -508,17 +511,17 @@ async fn a_float_that_overflows_is_refused() {
     async fn reading(value: f32) -> ToolResult<String> {
         Ok(value.to_string())
     }
-    fn measure_gate(_args: &ReadingArgs, _cx: &ToolContext) -> GateDecision {
-        GateDecision::deny("the gate was called")
+    fn measure_gate(_args: &ReadingArgs, _cx: &ToolContext) -> PermissionDecision {
+        PermissionDecision::deny("the gate was called")
     }
     let cx = tool_context("assistant").build();
     assert_eq!(
         reading().check(&json!({ "value": 1e40 }), &cx),
-        GateDecision::Open
+        PermissionDecision::Open
     );
     assert_eq!(
         reading().check(&json!({ "value": 1.0 }), &cx),
-        GateDecision::deny("the gate was called")
+        PermissionDecision::deny("the gate was called")
     );
     let error = booked(json!({ "room": "A", "hours": 2, "floor": 3, "budget": 1e40 }))
         .await

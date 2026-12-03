@@ -12,7 +12,7 @@ use pyo3::types::{PyBool, PyTuple};
 use stonetread::mcp::{CredentialPurpose, CredentialRequest};
 use stonetread::{
     Agent, AgentResolver, Answer, Author, ContextAddition, ContextError, ContextSource,
-    FinishedRun, GateDecision, GateError, ObserverError, PendingQuestion, ResolveError,
+    FinishedRun, GateError, ObserverError, PendingQuestion, PermissionDecision, ResolveError,
     RunObserver, RunStart, Runtime, ToolCall, ToolContext, ToolError,
 };
 
@@ -21,7 +21,7 @@ use crate::bridge::{self, Hook, type_name};
 use crate::convert::{self, Record};
 use crate::errors;
 use crate::question::PyAnswer;
-use crate::tool::{PyGateDecision, PyToolContext, log_wrong_result};
+use crate::tool::{PyPermissionDecision, PyToolContext, log_wrong_result};
 
 static AGENT_NOT_FOUND: pyo3::sync::PyOnceLock<Py<pyo3::types::PyType>> =
     pyo3::sync::PyOnceLock::new();
@@ -177,10 +177,13 @@ impl RunObserver for ObserverAdapter {
 
 // ---- the application gate and may_answer ----
 
-/// `gate=`: `(call: ToolCall, ctx: ToolContext) -> GateDecision`, sync or async.
+/// `gate=`: `(call: ToolCall, ctx: ToolContext) -> PermissionDecision`, sync or async.
 pub(crate) fn app_gate(
     hook: Hook,
-) -> impl Fn(ToolCall, ToolContext) -> BoxFuture<'static, std::result::Result<GateDecision, GateError>>
+) -> impl Fn(
+    ToolCall,
+    ToolContext,
+) -> BoxFuture<'static, std::result::Result<PermissionDecision, GateError>>
 + Send
 + Sync
 + 'static {
@@ -199,11 +202,11 @@ pub(crate) fn app_gate(
                 },
                 move |py, result| match result {
                     Ok(value) => {
-                        if let Ok(gate) = value.cast::<PyGateDecision>() {
+                        if let Ok(gate) = value.cast::<PyPermissionDecision>() {
                             Ok(gate.get().value.clone())
                         } else {
                             let message = format!(
-                                "the gate returned {}, not a GateDecision",
+                                "the gate returned {}, not a PermissionDecision",
                                 type_name(&value)
                             );
                             log_wrong_result(py, &callback, &message);

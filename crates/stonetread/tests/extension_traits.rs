@@ -120,8 +120,8 @@ impl Toolset for Echoes {
         })
     }
 
-    fn gate(&self, _tool: &ToolsetTool, _cx: &ToolContext) -> GateDecision {
-        GateDecision::Open
+    fn gate(&self, _tool: &ToolsetTool, _cx: &ToolContext) -> PermissionDecision {
+        PermissionDecision::Open
     }
 
     fn call<'a>(
@@ -297,11 +297,11 @@ impl IntoTool for Clock {
 struct Decision(bool);
 
 impl GateOutput for Decision {
-    fn into_gate(self) -> Result<GateDecision, GateError> {
+    fn into_gate(self) -> Result<PermissionDecision, GateError> {
         Ok(if self.0 {
-            GateDecision::Open
+            PermissionDecision::Open
         } else {
-            GateDecision::deny("the policy says no")
+            PermissionDecision::deny("the policy says no")
         })
     }
 }

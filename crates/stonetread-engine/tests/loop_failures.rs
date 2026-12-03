@@ -14,8 +14,8 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::{
-    AllowedBy, Answer, ErrorCode, GateDecision, JsonObject, MessageId, ModelError, ModelParams,
-    ModelProvider, ModelRequest, ModelSpec, ModelStream, NewGrant, Outcome, OutputSpeed,
+    AllowedBy, Answer, ErrorCode, JsonObject, MessageId, ModelError, ModelParams, ModelProvider,
+    ModelRequest, ModelSpec, ModelStream, NewGrant, Outcome, OutputSpeed, PermissionDecision,
     ResolveError, RunStatus, ToolCallStatus, ToolEvent, ToolSpec, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
@@ -104,7 +104,7 @@ async fn invalid_json_arguments_are_told_to_the_model() {
         1,
         one_agent(&model, agent("a").tool(search).build().unwrap()).gate(move |_call, _cx| {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(GateDecision::Open)
+            Ok(PermissionDecision::Open)
         }),
     )
     .await;
@@ -830,9 +830,9 @@ async fn a_client_call_that_passed_its_gates_is_allowed_by_gate() {
         1,
         one_agent(&model, agent("a").tool(ask_user()).build().unwrap()).gate(|call, _cx| {
             if call.name == "close_page" {
-                Ok(GateDecision::deny("닫지 않는다"))
+                Ok(PermissionDecision::deny("닫지 않는다"))
             } else {
-                Ok(GateDecision::Open)
+                Ok(PermissionDecision::Open)
             }
         }),
     )
@@ -1776,7 +1776,7 @@ fn stuck_gate(open: usize, hold: &support::Hold) -> Arc<stonetread_core::AppGate
                 hold.wait().await;
                 futures::future::pending::<()>().await;
             }
-            Ok(GateDecision::Open)
+            Ok(PermissionDecision::Open)
         }
         .boxed()
     })
@@ -2047,7 +2047,7 @@ fn stuck_gate_first(
                 hold.wait().await;
                 futures::future::pending::<()>().await;
             }
-            Ok(GateDecision::Open)
+            Ok(PermissionDecision::Open)
         }
         .boxed()
     })
@@ -2188,8 +2188,8 @@ impl stonetread_core::Toolset for StuckCredentials {
         &self,
         _tool: &stonetread_core::ToolsetTool,
         _cx: &stonetread_core::ToolContext,
-    ) -> GateDecision {
-        GateDecision::Open
+    ) -> PermissionDecision {
+        PermissionDecision::Open
     }
 
     fn call<'a>(

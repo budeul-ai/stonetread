@@ -507,8 +507,14 @@ impl ModelError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
+            Self::Api {
+                status: 429, code, ..
+            } => !matches!(
+                code.as_deref(),
+                Some("credit_balance_exhausted" | "insufficient_quota")
+            ),
             Self::Api { status, code, .. } => {
-                matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+                matches!(status, 408 | 500 | 502 | 503 | 504)
                     || *status == 200
                         && matches!(
                             code.as_deref(),

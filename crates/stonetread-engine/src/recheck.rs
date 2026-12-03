@@ -5,7 +5,7 @@ use stonetread_core::{
     AllowedBy, ErrorCode, GrantLookup, RunRecord, RunsOn, ToolCallStatus, split_toolset_tool,
 };
 
-use crate::assemble::{CallKind, scope};
+use crate::assemble::{CallKind, owns_tool};
 use crate::gates::Decision;
 use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
@@ -88,19 +88,32 @@ fn rule_refuses(reason: &str) -> String {
 }
 
 fn scope_changed(live: &Live, exec: &Exec, asking: Option<&RunRecord>) -> bool {
-    let made_by = asking.and_then(|run| run.agent_snapshot.as_ref());
-    let set = exec.toolset.as_deref();
-    let original_scope = made_by.and_then(|snapshot| scope(&snapshot.skills, &exec.name, set));
-    let current_scope = scope(&live.snapshot.skills, &exec.name, set);
-    original_scope != current_scope
-        || current_scope.is_some_and(|name| {
-            asking.is_none_or(|run| {
-                run.run_id != live.owned.record.run_id
-                    && !live.snapshot.skills.iter().any(|skill| {
-                        skill.name == name && skill.inherited_from.as_ref() == Some(&run.run_id)
-                    })
+    let owns = |skill: &stonetread_core::SkillSnapshot| {
+        owns_tool(skill, &exec.name, exec.toolset.as_deref())
+    };
+    let original = asking.and_then(|run| run.agent_snapshot.as_ref());
+    let was_scoped = original.is_some_and(|snapshot| snapshot.skills.iter().any(owns));
+    let scoped_now = live.snapshot.skills.iter().any(owns);
+    if !was_scoped || !scoped_now {
+        return was_scoped != scoped_now;
+    }
+    let Some(asking) = asking else { return true };
+    if asking.run_id == live.owned.record.run_id {
+        // The run's pinned table already resolved the call at its original sequence.
+        return false;
+    }
+    // A different active owner cannot substitute for an original, inherited binding.
+    !live.snapshot.skills.iter().any(|skill| {
+        skill.inherited_from.as_ref() == Some(&asking.run_id)
+            && skill.active_from.is_some_and(|seq| seq <= exec.message_seq)
+            && live.table.has_binding(&exec.name, &skill.name)
+            && original.is_some_and(|snapshot| {
+                snapshot
+                    .skills
+                    .iter()
+                    .any(|prior| prior.name == skill.name && owns(prior))
             })
-        })
+    })
 }
 
 /// The re-check of `exec` before a start that is not its first (an approved call carried on, a

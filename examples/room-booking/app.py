@@ -134,7 +134,11 @@ async def submit(request_id: UUID, slot: Slot, request: Request, user: User):
         "messages": [{"role": "user", "id": f"request-{thread}", "content": f"{slot.label()} 예약을 신청합니다."}],
     }
     response = await runtime.respond(thread, "booking", body, by=user)
-    return StreamingResponse(response.as_sse(), media_type="text/event-stream", headers=SSE_HEADERS)
+    return StreamingResponse(
+        response.as_sse(),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
 
 
 @app.get("/requests/{request_id}")
@@ -159,7 +163,10 @@ async def decide(request_id: UUID, decision: Decision, request: Request, user: U
     thread = str(request_id)
     if thread not in request.app.state.office.requests:
         raise HTTPException(404, "예약 요청을 찾을 수 없습니다.")
-    answer = Answer.approve(decision.question_id) if decision.approved else Answer.reject(decision.question_id)
+    if decision.approved:
+        answer = Answer.approve(decision.question_id)
+    else:
+        answer = Answer.reject(decision.question_id)
     runtime: Runtime = request.app.state.runtime
     try:
         continued_run = await runtime.answer(thread, [answer], by=user)

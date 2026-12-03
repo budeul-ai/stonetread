@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from stonetread import Agent, GateDecision, MemoryStore, Message, Runtime
+from stonetread import Agent, PermissionDecision, MemoryStore, Message, Runtime
 from stonetread.mcp import CredentialRequest, McpToolset
 from stonetread.testing import Call, ScriptedProvider, Text
 from support.server import serve
@@ -62,7 +62,7 @@ async def test_credentials_refresh_after_401_and_server_receives_client_identity
 
     async with serve(app) as url:
         toolset = McpToolset("remote", f"{url}/mcp", account="test", credentials=credentials,
-                             gate=lambda *_: GateDecision.open(), client_info=("test-client", "1.2"))
+                             gate=lambda *_: PermissionDecision.open(), client_info=("test-client", "1.2"))
         agent = Agent("a", model="scripted", toolsets=[toolset])
         model = ScriptedProvider([Call("remote__whoami", {}), Text("done")])
         request.set("startup")

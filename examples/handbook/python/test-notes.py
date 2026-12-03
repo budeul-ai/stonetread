@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, GateDecision, MemoryStore, Message, Runtime
+from stonetread import Agent, PermissionDecision, MemoryStore, Message, Runtime
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, ScriptedToolset, Text
 
 
@@ -14,7 +14,7 @@ async def main() -> None:
         "notes",
         tools={"search": "회의록을 찾습니다"},
         results={"search": {"path": "/notes/42"}},
-        gate=lambda _tool, _ctx: GateDecision.open(),
+        gate=lambda _tool, _ctx: PermissionDecision.open(),
     )
     agent = Agent("assistant", model="scripted", toolsets=[tools])
 

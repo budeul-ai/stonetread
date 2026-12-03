@@ -483,7 +483,7 @@ async fn skill_toolset_opens_on_the_next_step_only_for_the_skill_read() {
     let skill = Skill::from_dir(skill_dir()).unwrap();
     let (archive, invoked) = tools::counting("archive");
     let remote = TestToolset::new("kb", vec![toolset_tool("find", &[])])
-        .gate(|_, _| stonetread_core::GateDecision::Open);
+        .gate(|_, _| stonetread_core::PermissionDecision::Open);
     let offline = TestToolset::new("offline", vec![toolset_tool("fetch", &[])]);
     offline.fail_listing(true);
     let second = Skill::builder("budget")
@@ -751,5 +751,249 @@ async fn an_approved_tool_revalidates_the_entire_skill_binding_on_continuation()
             "{change}"
         );
         assert!(!model.requests()[2].tool_names().contains(&"new_tool"));
+    }
+}
+
+fn selecting(name: &str, refs: &[&str]) -> Skill {
+    Skill::builder(name)
+        .description(name)
+        .body(format!("Follow {name}."))
+        .tool_refs(refs.iter().copied())
+        .build()
+}
+
+#[tokio::test]
+async fn each_skill_activates_its_own_subset_of_a_shared_pool() {
+    let (shared, used) = tools::counting("room_code");
+    let calendar = TestToolset::new(
+        "calendar",
+        vec![
+            toolset_tool("next_slot", &[]),
+            toolset_tool("book", &[]),
+            toolset_tool("unused", &[]),
+        ],
+    )
+    .gate(|_, _| stonetread_core::PermissionDecision::Open);
+    let lookup = selecting("lookup", &["room_code", "calendar__next_slot"]);
+    let booking = selecting(
+        "booking",
+        &[
+            "room_code",
+            "calendar__next_slot",
+            "calendar__book",
+            "calendar__offline",
+        ],
+    );
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::call("read_skill", json!({"name":"lookup"}))
+                .and_call("room_code", json!({}))
+                .allow_unoffered(),
+        )
+        .then(Reply::call("room_code", json!({})).and_call("calendar__next_slot", json!({})))
+        .then_call("read_skill", json!({"name":"booking"}))
+        .then_call("calendar__book", json!({}))
+        .then_text("done")
+        .then_call("read_skill", json!({"name":"booking"}))
+        .then(Reply::call("room_code", json!({})).and_call("calendar__next_slot", json!({})))
+        .then_text("done");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .skills([lookup, booking])
+                .skill_tool(shared)
+                .skill_tool(tools::counting("unused_local").0)
+                .skill_toolset_source(calendar.clone())
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await;
+    let t = thread("t");
+    for _ in 0..2 {
+        let request = ask(&t, "a").client_tools([
+            ToolSpec::builder("calendar__offline").build(),
+            ToolSpec::builder("calendar__unused").build(),
+            ToolSpec::builder("unused_local").build(),
+        ]);
+        one_run(&h, &t, request).await;
+    }
+    assert_eq!(used.get(), 2);
+    assert_eq!(calendar.calls().len(), 3);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 8);
+    for (i, request) in requests.iter().enumerate() {
+        let names = request.tool_names();
+        let shared = usize::from(i != 0 && i != 5);
+        for name in ["room_code", "calendar__next_slot"] {
+            assert_eq!(names.iter().filter(|n| **n == name).count(), shared);
+        }
+        assert_eq!(
+            names.contains(&"calendar__book"),
+            matches!(i, 3 | 4 | 6 | 7)
+        );
+        for hidden in ["unused_local", "calendar__offline", "calendar__unused"] {
+            assert!(!names.contains(&hidden));
+        }
+    }
+}
+
+#[tokio::test]
+async fn approved_shared_tool_needs_one_unchanged_previously_active_owner() {
+    // The booking skill alone selects the tool whose schema changes during approval.
+    // The lookup skill can still authorize a pending shared call only if it was active.
+    for (started_with, approved) in [
+        (vec!["lookup"], true),
+        (vec!["booking"], false),
+        (vec!["lookup", "booking"], true),
+    ] {
+        let (mail, sent) = tools::send_mail();
+        let make = |changed| {
+            let lookup = selecting("lookup", &["send_mail", "kb__get"]);
+            let booking = selecting("booking", &["send_mail", "kb__get", "kb__change"]);
+            let kb = TestToolset::new(
+                "kb",
+                vec![
+                    toolset_tool("get", &[]),
+                    toolset_tool("change", if changed { &["b"] } else { &["a"] }),
+                ],
+            );
+            agent("a")
+                .skill(lookup)
+                .skill(booking)
+                .skill_tool(mail.clone())
+                .skill_toolset_source(kb)
+                .build()
+                .unwrap()
+        };
+        let mut model = ScriptedProvider::new();
+        for name in &started_with {
+            model = model.then_call("read_skill", json!({"name":name}));
+        }
+        let model = model
+            .then_call(
+                "send_mail",
+                json!({"to":"team","subject":"notes","body":"Hello"}),
+            )
+            .then_text("done");
+        let resolver = TestResolver::with(vec![make(false)]);
+        let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
+        let t = thread("t");
+        let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+        let question = interrupts(&first).remove(0);
+        resolver.set(vec![make(true)]);
+        h.a()
+            .engine
+            .answer(&t, vec![Answer::approve(question.id)], &person("minsu"))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(sent.get(), usize::from(approved));
+        assert_eq!(
+            model
+                .requests()
+                .last()
+                .unwrap()
+                .tool_names()
+                .contains(&"send_mail"),
+            approved
+        );
+    }
+}
+
+#[tokio::test]
+async fn changed_lazy_read_after_takeover_cannot_activate_a_pinned_static_skill() {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .then(Reply::text("lost").pause_after(0, pause.clone()))
+        .then_call("read_skill", json!({"name":"lookup"}))
+        .then_call("read_skill", json!({"name":"booking"}))
+        .then_call("shared", json!({}))
+        .then_text("done");
+    let (shared, used) = tools::counting("shared");
+    let make = |lazy| {
+        let lookup = Skill::builder("lookup")
+            .description("lookup")
+            .tool_refs(["shared", "lookup_only"]);
+        let lookup = if lazy {
+            lookup
+                .loader(|| async { Ok::<_, String>("changed".to_owned()) })
+                .build()
+        } else {
+            lookup.body("initial").build()
+        };
+        agent("a")
+            .skills([lookup, selecting("booking", &["shared"])])
+            .skill_tool(shared.clone())
+            .skill_tool(tools::counting("lookup_only").0)
+            .build()
+            .unwrap()
+    };
+    let resolver = TestResolver::with(vec![make(false)]);
+    let h = Harness::agents(2, Parts::new(&model).resolver(resolver.clone())).await;
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    pause.entered().await;
+    resolver.set(vec![make(true)]);
+    h.a().kill();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    run.wait().await.unwrap();
+    let requests = model.requests();
+    assert!(!requests[2].tool_names().contains(&"shared"));
+    assert!(requests[3].tool_names().contains(&"shared"));
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.tool_names().contains(&"lookup_only"))
+    );
+    assert_eq!(used.get(), 1);
+    let reads = calls_named(&h, &t, "read_skill").await;
+    assert_eq!(reads[0].status, ToolCallStatus::Failed);
+    assert_eq!(reads[1].status, ToolCallStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn a_named_skill_reference_pins_local_or_remote_origin_across_takeover() {
+    for initially_remote in [true, false] {
+        let pause = Pause::new();
+        let model = ScriptedProvider::new()
+            .then(Reply::text("lost").pause_after(0, pause.clone()))
+            .then(Reply::call("calendar__look", json!({})).allow_unoffered())
+            .then_text("done");
+        let (local, used) = tools::counting("calendar__look");
+        let remote = TestToolset::new("calendar", vec![toolset_tool("look", &[])])
+            .gate(|_, _| stonetread_core::PermissionDecision::Open);
+        let same_set = TestToolset::new("calendar", vec![toolset_tool("other", &[])])
+            .gate(|_, _| stonetread_core::PermissionDecision::Open);
+        let make = |is_remote| {
+            let builder = agent("a").skill(selecting("lookup", &["calendar__look"]).preload());
+            if is_remote {
+                builder.skill_toolset_source(remote.clone())
+            } else {
+                builder.skill_tool(local.clone()).toolset(same_set.clone())
+            }
+            .build()
+            .unwrap()
+        };
+        let resolver = TestResolver::with(vec![make(initially_remote)]);
+        let h = Harness::agents(2, Parts::new(&model).resolver(resolver.clone())).await;
+        let t = thread("t");
+        let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        pause.entered().await;
+        resolver.set(vec![make(!initially_remote)]);
+        h.a().kill();
+        h.advance(PAST_THE_LEASE);
+        h.b().tick_sweep().await;
+        run.wait().await.unwrap();
+        let requests = model.requests();
+        assert!(requests[0].tool_names().contains(&"calendar__look"));
+        assert!(!requests[1].tool_names().contains(&"calendar__look"));
+        assert_eq!(used.get(), 0);
+        assert_empty(&remote.calls());
+        assert_empty(&same_set.calls());
     }
 }
