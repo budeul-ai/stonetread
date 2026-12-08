@@ -18,7 +18,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "UNLICENSED"
-repository = "https://github.com/nodeul-ai/stonetread"
+repository = "https://github.com/budeul-ai/stonetread"
 publish = false
 
 [workspace.dependencies]

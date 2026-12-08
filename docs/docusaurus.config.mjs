@@ -3,7 +3,7 @@ import { visit } from 'unist-util-visit';
 import sdkTabs from './src/sdk-tabs.mjs';
 import quickstartPlugin from './scripts/quickstart-runner.mjs';
 
-const repository = 'https://github.com/nodeul-ai/stonetread';
+const repository = 'https://github.com/budeul-ai/stonetread';
 
 function linkStandaloneDesign() {
   return (tree) => {
