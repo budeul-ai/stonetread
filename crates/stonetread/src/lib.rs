@@ -120,7 +120,9 @@ pub use stonetread_core::{
     ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool,
     ToolsetToolBuilder, Usage, load_skills_from_dir,
 };
-pub use stonetread_engine::{Received, RunHandle, current_run_data};
+pub use stonetread_engine::{
+    AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,
+};
 pub use stonetread_macros::tool;
 pub use stonetread_model_provider::{OpenAiCompatible, openai, qwen_cloud};
 pub use stonetread_store::MemoryStore;

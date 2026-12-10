@@ -7,14 +7,15 @@
 #[cfg(feature = "mysql")]
 pub use crate::MysqlStore;
 pub use crate::{
-    Agent, AgentKey, AgentResolver, Answer, Author, ClientToolResult, Compaction, ContextAddition,
-    ContextError, ContextPolicy, ContextSource, ErrorCode, ExecutionScope, FinishedRun,
-    GateDecision, GateError, Grant, GrantQuery, Instruction, Interrupt, MemoryStore, Message,
-    MessageId, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion,
-    PermissionDecision, Question, QuestionId, QuestionKind, Received, RecentRuns, Remember,
-    ResolveError, RunHandle, RunId, RunObserver, RunRef, RunRequest, RunResult, RunStart,
-    RunStatus, Runtime, Skill, SkillToolset, StoredMessage, Subscribe, Subscription, SummaryPolicy,
-    ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolError, ToolEvent,
-    ToolResult, load_skills_from_dir, openai, qwen_cloud, shutdown_signal, tool,
+    AcceptedMessage, Agent, AgentKey, AgentResolver, Answer, Author, ClientToolResult, Compaction,
+    ContextAddition, ContextError, ContextPolicy, ContextSource, ErrorCode, ExecutionScope,
+    ExternalMessage, FinishedRun, GateDecision, GateError, Grant, GrantQuery, Instruction,
+    Interrupt, MemoryStore, Message, MessageId, ModelSpec, NewGrant, ObserverError, Outcome,
+    OutputSpeed, PendingQuestion, PermissionDecision, Question, QuestionId, QuestionKind, Received,
+    RecentRuns, Remember, ResolveError, RunHandle, RunId, RunObserver, RunRef, RunRequest,
+    RunResult, RunStart, RunStatus, Runtime, Skill, SkillToolset, StoredMessage, Subscribe,
+    Subscription, SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext,
+    ToolError, ToolEvent, ToolResult, load_skills_from_dir, openai, qwen_cloud, shutdown_signal,
+    tool,
 };
 pub use futures::future::BoxFuture;

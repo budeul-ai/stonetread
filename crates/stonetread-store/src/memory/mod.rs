@@ -109,6 +109,36 @@ impl Store for MemoryStore {
         })
     }
 
+    fn accept_external_message<'a>(
+        &'a self,
+        request: stonetread_core::ExternalMessageAdmission,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, stonetread_core::ExternalMessageAccepted> {
+        Box::pin(async move {
+            use crate::receipt::{Entry, ExternalInput, ExternalReceipt};
+            let input = ExternalInput::prepare(request)?;
+            self.with(|world, now| {
+                let scope = input.run.scope.clone();
+                request::refuse_closed(world, &scope)?;
+                world.transact(&scope, now, |tx| {
+                    if let Some(entry) = tx.rows.receipts.get(&input.key) {
+                        let receipt = ExternalReceipt::verify(entry, &input.proof)?;
+                        let run = tx.rows.run(&receipt.run_id).ok_or_else(|| {
+                            stonetread_core::Error::run_not_found(&scope, &receipt.run_id)
+                        })?;
+                        return Ok(receipt.accepted(run.clone(), true));
+                    }
+                    let reserved = request::request_in(tx, input.run, plan)?;
+                    let receipt = ExternalReceipt::new(input.proof, &reserved)?;
+                    let accepted = receipt.accepted(reserved.run, false);
+                    Arc::make_mut(&mut tx.rows.receipts)
+                        .insert(input.key, Entry::External(receipt));
+                    Ok(accepted)
+                })
+            })
+        })
+    }
+
     fn record_input<'a>(
         &'a self,
         input: ThreadInput,

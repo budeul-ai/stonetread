@@ -51,7 +51,7 @@ pub use body::{
 };
 pub use engine::{Engine, EngineBuilder};
 pub use handle::RunHandle;
-pub use input::{Incoming, Received};
+pub use input::{AcceptedMessage, ExternalMessage, Incoming, Received};
 pub use run_loop::current_run_data;
 pub use settings::EngineSettings;
 pub use status::WorkerStatus;

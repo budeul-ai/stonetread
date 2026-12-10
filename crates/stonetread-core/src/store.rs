@@ -579,6 +579,49 @@ pub struct NewRun {
     pub starts_after: Option<RunId>,
 }
 
+/// A host-authenticated text message submitted with a stable external event key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalMessageAdmission {
+    /// The named conversation receiving the message.
+    pub scope: ExecutionScope,
+    /// The agent chosen by the host.
+    pub agent: AgentKey,
+    /// The verified author of the message and requester of the run.
+    pub requester: Author,
+    /// The host's namespace for these external keys, e.g. a bound channel account.
+    pub source: String,
+    /// Reused only for retransmission of the same event from this source.
+    pub request_key: String,
+    /// The immutable user message. Equality preserves its exact text.
+    pub text: String,
+    /// A fresh candidate for the run, independent of the event key.
+    pub candidate_run_id: RunId,
+}
+
+impl ExternalMessageAdmission {
+    /// Checks the conversation, identifiers and text bounds before admission.
+    pub fn validate(&self) -> Result<()> {
+        self.scope.validate_conversation()?;
+        self.agent.validate()?;
+        self.requester.validate()?;
+        self.candidate_run_id.validate()?;
+        crate::id::check("external source", &self.source)?;
+        crate::id::check("external request key", &self.request_key)?;
+        crate::limits::check_payload_text("a message's content", &self.text)
+    }
+}
+
+/// The committed message and its reserved execution. The execution can later merge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalMessageAccepted {
+    /// The run this admission reserved, including a queued run that absorbed it.
+    pub run: RunRecord,
+    /// Sequence of the originally committed user message in the conversation.
+    pub message_seq: u64,
+    /// True when this result was reconstructed from an existing admission receipt.
+    pub replayed: bool,
+}
+
 /// How a request was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestOutcome {
@@ -1404,6 +1447,22 @@ pub trait Store: Send + Sync + 'static {
         input: ThreadInput,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, InputOutcome>;
+
+    /// Admits one external message and its response reservation in a single transaction.
+    /// A replay in the same conversation and source returns the original receipt. Reusing
+    /// the key for a different author ID, agent or text is `INVALID_ARGUMENT` and does not
+    /// change the store. An unsupported store fails before writing anything.
+    fn accept_external_message<'a>(
+        &'a self,
+        _request: ExternalMessageAdmission,
+        _plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, ExternalMessageAccepted> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support external message receipts",
+            ))
+        })
+    }
 
     /// Atomically apply input and reserve a response only for newly stored ordinary messages.
     /// Return the existing reservation for replayed messages and preserve its original agent.

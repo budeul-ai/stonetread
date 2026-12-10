@@ -110,6 +110,7 @@ macro_rules! contract_tests {
             ],
             requests: [
                 atomic_response_reservation,
+                a_candidate_run_collision_does_not_consume_the_external_key,
                 atomic_mixed_response_rolls_back_approval,
                 r1_a_request_stores_its_messages_and_a_queued_run,
                 r2_asking_again_with_an_existing_run_id_returns_that_run_and_stores_nothing,
