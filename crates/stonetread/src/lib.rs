@@ -46,6 +46,7 @@ extern crate self as stonetread;
 mod builder;
 mod hooks;
 mod observer;
+mod output;
 mod runtime;
 mod signal;
 
@@ -91,6 +92,7 @@ pub mod sentences {
 pub use builder::RuntimeBuilder;
 pub use hooks::{GateOutput, MayAnswerOutput};
 pub use observer::RunObserver;
+pub use output::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
 pub use stonetread_engine::WorkerStatus;

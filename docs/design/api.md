@@ -38,6 +38,10 @@ assert_eq!(first.message_seq, retry.message_seq);
 
 `MemoryStore`와 `MysqlStore`는 어떤 외부 요청을 어느 실행에 연결했는지 메시지·실행 예약과 함께 저장한다. 저장소를 직접 구현한 앱은 `Store::accept_external_message`가 이 동작을 지원하도록 구현해야 한다. 프로세스 재시작 뒤에도 이 접수 기록을 유지하려면 영속 저장소를 사용한다.
 
+### 공개 답변 이어 읽기 (Rust)
+
+완성된 공개 답변만 읽는 소비자는 `read_output_page(&thread, cursor.as_ref(), 50)`를 호출한다. 첫 호출의 `cursor`는 `None`이다. 한 페이지를 처리한 뒤 그 페이지의 `cursor`를 저장한다. `cursor.has_more()`가 참이면 현재 구간을 이어 읽고, 거짓이면 같은 커서로 나중에 추가된 답변을 조회한다. 페이지 크기는 검사하는 메시지 순번의 수이므로 결과가 비어 있어도 다음 페이지가 있을 수 있다. 커서는 대화별로 관리하고 호출 권한은 호스트가 확인한다.
+
 ### AG-UI 요청 받기
 
 | 작업 | Rust | Python |
