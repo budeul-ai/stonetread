@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use stonetread_core::{
     AgentKey, CancelOutcome, CancelTarget, EventBatch, EventPlan, EventRange, ExecutionScope,
-    ExpiredQuestion, Fence, Fenced, InputOutcome, NewRun, PostQuestion, PostedQuestion, QuestionId,
-    ResponseRecorded, Result, RunFinish, RunFinished, RunId, RunRef, RunRequested, RunStartWrite,
-    StartOutcome, StepWrite, StepWritten, Store, StoreFuture, ThreadInput, ToolCallUpdate,
+    ExpiredQuestion, ExternalMessageAccepted, ExternalMessageAdmission, Fence, Fenced,
+    InputOutcome, NewRun, PostQuestion, PostedQuestion, QuestionId, ResponseRecorded, Result,
+    RunFinish, RunFinished, RunId, RunRef, RunRequested, RunStartWrite, StartOutcome, StepWrite,
+    StepWritten, Store, StoreFuture, ThreadInput, ToolCallUpdate,
 };
 
 use crate::EventTailer;
@@ -55,6 +56,21 @@ impl Store for Waking {
         Box::pin(async move {
             let result = self.inner.request_run(request, plan).await;
             self.woke(&thread_id, result)
+        })
+    }
+
+    fn accept_external_message<'a>(
+        &'a self,
+        request: ExternalMessageAdmission,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, ExternalMessageAccepted> {
+        let scope = request.scope.clone();
+        Box::pin(async move {
+            let accepted = self.inner.accept_external_message(request, plan).await?;
+            if !accepted.replayed {
+                self.tailer.wake(&scope);
+            }
+            Ok(accepted)
         })
     }
 

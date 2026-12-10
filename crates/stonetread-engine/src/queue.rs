@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use stonetread_core::{
-    CancelTarget, Error, ErrorCode, ExecutionScope, NewRun, Release, RequestOutcome, Result, Role,
-    RunFinish, RunFinished, RunId, RunQuery, RunRecord, RunRef, RunRequest, RunStartWrite,
-    RunStatus, StartOutcome, StepWrite, StoredRunRequest, ThreadMoment, ToolCallQuery,
-    ToolCallStatus, ToolCallUpdate,
+    CancelTarget, Error, ErrorCode, ExecutionScope, NewRun, Release, Result, Role, RunFinish,
+    RunFinished, RunId, RunQuery, RunRecord, RunRef, RunRequest, RunStartWrite, RunStatus,
+    StartOutcome, StepWrite, StoredRunRequest, ThreadMoment, ToolCallQuery, ToolCallStatus,
+    ToolCallUpdate,
 };
 use tokio::task::{AbortHandle, JoinError};
 use tokio_util::task::TaskTracker;
@@ -243,8 +243,15 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
     };
     let plan = |moment: &ThreadMoment| inner.translator.news(moment);
     let requested = inner.store.request_run(new, &plan).await?;
-    let mut record = requested.run;
-    if requested.how == RequestOutcome::Existing && record.status == RunStatus::Merged {
+    admitted_handle(inner, requested.run).await
+}
+
+/// Attaches to a committed reservation and starts it here when the queue permits.
+pub(crate) async fn admitted_handle(
+    inner: &Arc<Inner>,
+    mut record: RunRecord,
+) -> Result<RunHandle> {
+    if record.status == RunStatus::Merged {
         // The id names a request a queued run took (core R4): the handle is that run's, as the
         // first call returned it.
         record = follow_merged(inner, record).await?;

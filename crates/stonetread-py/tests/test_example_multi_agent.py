@@ -162,11 +162,20 @@ def test_the_fragments_of_the_page_build() -> None:
 @pytest.mark.asyncio
 async def test_one_message_calling_two_agents_runs_them_in_turn_in_one_stream() -> None:
     db = await notes_thread()
-    model = ScriptedProvider().script("search", [Text("회의록은 세 건입니다.")]).script("summary", [Text("하나, 둘, 셋.")])
+    search = Pause()
+    model = (
+        ScriptedProvider()
+        .script("search", [Reply.text("회의록은 세 건입니다.").pause_after(0, search)])
+        .script("summary", [Text("하나, 둘, 셋.")])
+    )
     async with runtime(db, model) as rt:
         handles = await message(rt, db, "@검색봇 @정리봇 지난주 회의록 찾아서 세 줄로 정리해 줘", JIYOUNG)
-        assert len(handles) == 2
-        assert handles[1].status == "queued"  # one run at a time in a thread
+        await asyncio.wait_for(search.entered(), 5)
+        try:
+            assert len(handles) == 2
+            assert handles[1].status == "queued"
+        finally:
+            search.release()
         text = texts(await events_until_idle(rt))
         assert text.index("회의록은 세 건") < text.index("하나, 둘, 셋."), text
 

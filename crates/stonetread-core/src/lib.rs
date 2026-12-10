@@ -109,14 +109,15 @@ pub use skill::{
 };
 pub use store::{
     CancelOutcome, CancelTarget, ClockOffset, ClosedQuestions, CompactionRecord, EventBatch,
-    EventRange, ExpiredQuestion, Fence, Fenced, InputOutcome, IntoStore, LeaseState, MessageQuery,
-    ModelCallFinish, ModelCallPurpose, ModelCallRecord, ModelCallStart, NewCompaction, NewQuestion,
-    NewRun, NewToolCall, NotStartable, ObserverRow, PostQuestion, Prepared, PruneOutcome,
-    QuestionMessage, QuestionQuery, QuestionRecord, Release, RequestOutcome, ResponseRecorded,
-    ResponseSubmission, RunFinish, RunFinished, RunPreparation, RunQuery, RunRecord, RunRef,
-    RunRequested, RunStartWrite, RunTotals, StartOutcome, StepInput, StepStart, StepWrite,
-    StepWritten, Store, StoreFuture, StoredConversation, ThreadActivity, ThreadHead, ThreadInput,
-    ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
+    EventRange, ExpiredQuestion, ExternalMessageAccepted, ExternalMessageAdmission, Fence, Fenced,
+    InputOutcome, IntoStore, LeaseState, MessageQuery, ModelCallFinish, ModelCallPurpose,
+    ModelCallRecord, ModelCallStart, NewCompaction, NewQuestion, NewRun, NewToolCall, NotStartable,
+    ObserverRow, PostQuestion, Prepared, PruneOutcome, QuestionMessage, QuestionQuery,
+    QuestionRecord, Release, RequestOutcome, ResponseRecorded, ResponseSubmission, RunFinish,
+    RunFinished, RunPreparation, RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite,
+    RunTotals, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store, StoreFuture,
+    StoredConversation, ThreadActivity, ThreadHead, ThreadInput, ThreadRecord, ToolCallQuery,
+    ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
 };
 pub use tool::{
     AllowedBy, DataMap, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolBuilder, ToolCall,

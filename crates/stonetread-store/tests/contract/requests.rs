@@ -564,3 +564,42 @@ pub async fn tracked_question_message_retries_preserve_the_original_answer(h: &H
         assert_eq!(bad.code(), ErrorCode::InvalidArgument);
     }
 }
+
+/// A generated candidate colliding with an existing run must leave the source key free.
+pub async fn a_candidate_run_collision_does_not_consume_the_external_key(h: &Harness) {
+    queued(h, "external", "already-used", OTHER_AGENT, Some(LEE)).await;
+    let admission = |candidate: &str| stonetread_core::ExternalMessageAdmission {
+        scope: thread("external"),
+        agent: AGENT.into(),
+        requester: KIM.into(),
+        source: "channel".into(),
+        request_key: "message-1".into(),
+        text: "hi".into(),
+        candidate_run_id: candidate.into(),
+    };
+    assert!(
+        h.store
+            .accept_external_message(admission("already-used"), &quiet)
+            .await
+            .is_err()
+    );
+    none(&messages(h, "external").await);
+    assert_eq!(super::build::runs(h, "external").await.len(), 1);
+
+    let retried = h
+        .second
+        .accept_external_message(admission("committed"), &quiet)
+        .await
+        .unwrap();
+    assert!(!retried.replayed);
+    assert_eq!(retried.message_seq, 1);
+    assert_eq!(retried.run.run_id, "committed");
+    let replay = h
+        .store
+        .accept_external_message(admission("unused"), &quiet)
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.run.run_id, retried.run.run_id);
+    assert_eq!(messages(h, "external").await.len(), 1);
+}

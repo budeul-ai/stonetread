@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stonetread_core::{
-    AgentKey, ClientToolResult, Error, InputOutcome, NewRun, ResponseSubmission, Result, RunId,
-    RunRecord,
+    AgentKey, ClientToolResult, Error, ExternalMessageAccepted, ExternalMessageAdmission,
+    InputOutcome, Message, NewRun, ResponseSubmission, Result, RunId, RunRecord, RunRequested,
+    StoredRunRequest,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -16,6 +17,93 @@ use stonetread_core::{
 pub(crate) enum Entry {
     Effect { request: String },
     Request(Receipt),
+    External(ExternalReceipt),
+}
+
+/// Prepared before locking a scope, including the immutable proof for a redelivery.
+pub(crate) struct ExternalInput {
+    pub key: String,
+    pub proof: String,
+    pub run: NewRun,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ExternalReceipt {
+    proof: String,
+    pub run_id: RunId,
+    message_seq: u64,
+}
+
+impl ExternalInput {
+    pub fn prepare(input: ExternalMessageAdmission) -> Result<Self> {
+        input.validate()?;
+        // Each field is length-delimited. Sources and keys can themselves contain colons.
+        let key = format!("x:{}", digest_fields(&[&input.source, &input.request_key]));
+        let proof = digest_fields(&[input.requester.id(), input.agent.as_str(), &input.text]);
+        let run = NewRun {
+            scope: input.scope,
+            run_id: input.candidate_run_id,
+            run_id_given: false,
+            agent: input.agent,
+            messages: vec![Message::user(input.text).author(input.requester.clone())],
+            request: StoredRunRequest {
+                requested_by_name: input.requester.display_name().map(str::to_owned),
+                ..Default::default()
+            },
+            requested_by: Some(input.requester),
+            starts_after: None,
+        };
+        crate::checks::new_run(&run)?;
+        Ok(Self { key, proof, run })
+    }
+}
+
+fn digest_fields(fields: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for field in fields {
+        digest.update(
+            u64::try_from(field.len())
+                .expect("field length fits u64")
+                .to_be_bytes(),
+        );
+        digest.update(field.as_bytes());
+    }
+    hex_digest(digest.finalize())
+}
+
+impl ExternalReceipt {
+    /// The ordinary run request has committed exactly one new user message, whether
+    /// the candidate was queued or absorbed. A colliding candidate must roll back.
+    pub fn new(proof: String, reserved: &RunRequested) -> Result<Self> {
+        let [stored] = reserved.stored.as_slice() else {
+            return Err(Error::invalid_argument(
+                "external admission did not reserve a new message",
+            ));
+        };
+        Ok(Self {
+            proof,
+            run_id: reserved.run.run_id.clone(),
+            message_seq: stored.seq,
+        })
+    }
+
+    pub fn verify(entry: &Entry, proof: &str) -> Result<Self> {
+        match entry {
+            Entry::External(receipt) if receipt.proof == proof => Ok(receipt.clone()),
+            Entry::External(_) => Err(Error::invalid_argument(
+                "external request key identifies a different submission",
+            )),
+            _ => Err(Error::internal("invalid external receipt")),
+        }
+    }
+
+    pub fn accepted(&self, run: RunRecord, replayed: bool) -> ExternalMessageAccepted {
+        ExternalMessageAccepted {
+            run,
+            message_seq: self.message_seq,
+            replayed,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -38,8 +126,12 @@ struct Proof {
 /// Digests avoid duplicating potentially private input in the receipt index.
 fn fingerprint(mut value: Value) -> String {
     value.sort_all_objects();
+    hex_digest(Sha256::digest(value.to_string().as_bytes()))
+}
+
+fn hex_digest(bytes: impl IntoIterator<Item = u8>) -> String {
     let mut hash = String::with_capacity(64);
-    for byte in Sha256::digest(value.to_string().as_bytes()) {
+    for byte in bytes {
         let _ = write!(hash, "{byte:02x}");
     }
     hash
@@ -348,6 +440,7 @@ pub(crate) fn request_key(id: &RunId) -> String {
 pub(crate) fn lookup(entries: &BTreeMap<String, Entry>, key: &str) -> Result<Option<Receipt>> {
     match entries.get(key) {
         None => Ok(None),
+        Some(Entry::External(_)) => Err(Error::internal("unexpected external receipt")),
         Some(Entry::Request(receipt)) => Ok(Some(receipt.clone())),
         Some(Entry::Effect { request }) => match entries.get(request) {
             Some(Entry::Request(receipt)) => Ok(Some(receipt.clone())),

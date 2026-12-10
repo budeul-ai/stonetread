@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::body::{RunBody, RunSignals};
 use crate::clock::{Freeze, LocalClock};
 use crate::handle::RunHandle;
-use crate::input::{Incoming, Received};
+use crate::input::{AcceptedMessage, ExternalMessage, Incoming, Received};
 use crate::lease::{Health, Lease};
 use crate::observers::ObserverDispatcher;
 use crate::questions::{OutsideInput, Questions};
@@ -624,6 +624,39 @@ impl Engine {
     pub async fn run(&self, request: RunRequest) -> Result<RunHandle> {
         self.inner.open()?;
         queue::request(&self.inner, request).await
+    }
+
+    /// Atomically admits one external user message and obtains its actual response run.
+    pub async fn accept_message(
+        &self,
+        thread: &stonetread_core::ThreadId,
+        agent: AgentKey,
+        by: &Author,
+        message: ExternalMessage,
+    ) -> Result<AcceptedMessage> {
+        self.inner.open()?;
+        let admission = stonetread_core::ExternalMessageAdmission {
+            scope: ExecutionScope::from(thread),
+            agent,
+            requester: by.clone(),
+            source: message.source,
+            request_key: message.request_key,
+            text: message.text,
+            candidate_run_id: stonetread_core::RunId::generate(),
+        };
+        admission.validate()?;
+        let plan = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);
+        let accepted = self
+            .inner
+            .store
+            .accept_external_message(admission, &plan)
+            .await?;
+        let run = queue::admitted_handle(&self.inner, accepted.run).await?;
+        Ok(AcceptedMessage {
+            message_seq: accepted.message_seq,
+            replayed: accepted.replayed,
+            run,
+        })
     }
 
     /// The engine side of api.md `receive`: stores what the output part read from one AG-UI

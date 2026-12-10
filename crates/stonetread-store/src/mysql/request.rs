@@ -20,6 +20,34 @@ pub(super) async fn request_run(
     tx.finish(result).await
 }
 
+pub(super) async fn accept_external_message(
+    store: &MysqlStore,
+    admission: &crate::receipt::ExternalInput,
+    plan: EventPlan<'_>,
+) -> Res<stonetread_core::ExternalMessageAccepted> {
+    use crate::receipt::{Entry, ExternalReceipt};
+    let scope = &admission.run.scope;
+    let mut tx = Tx::scope_or_new(store, scope).await?;
+    let result = async {
+        tx.refuse_closed()?;
+        if let Some(entry) = super::input::read_entry(&mut tx, &admission.key).await? {
+            let receipt = ExternalReceipt::verify(&entry, &admission.proof)?;
+            let run = tx
+                .run(&receipt.run_id)
+                .await?
+                .ok_or_else(|| Error::run_not_found(scope, &receipt.run_id))?;
+            return Ok(receipt.accepted(run.run, true));
+        }
+        let reserved = request_in(&mut tx, admission.run.clone(), plan).await?;
+        let receipt = ExternalReceipt::new(admission.proof.clone(), &reserved)?;
+        let accepted = receipt.accepted(reserved.run, false);
+        super::input::save_receipt(&mut tx, &admission.key, &Entry::External(receipt)).await?;
+        Ok(accepted)
+    }
+    .await;
+    tx.finish(result).await
+}
+
 pub(super) async fn request_in(
     tx: &mut Tx,
     request: NewRun,

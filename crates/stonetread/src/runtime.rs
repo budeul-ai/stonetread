@@ -13,7 +13,7 @@ use stonetread_core::{
     Message, MessageQuery, NewGrant, Result, RunRef, RunRequest, RunSummary, RunSummaryQuery,
     Store, StoredMessage, Subscribe, ThreadId,
 };
-use stonetread_engine::{Engine, Incoming, Received, RunHandle};
+use stonetread_engine::{AcceptedMessage, Engine, ExternalMessage, Incoming, Received, RunHandle};
 use tokio::sync::OnceCell;
 
 use crate::builder::RuntimeBuilder;
@@ -194,6 +194,38 @@ impl Runtime {
     /// handle is kept or not.
     pub async fn run(&self, request: RunRequest) -> Result<RunHandle> {
         self.inner.engine.run(request).await
+    }
+
+    /// Accepts one user message from an external service. The host authenticates `by` and
+    /// chooses the conversation, agent and source namespace. StoneTread stores the message and
+    /// its execution reservation atomically, choosing a run ID when it needs a new run.
+    ///
+    /// Retry with the original source, key and text. A replay returns the original
+    /// `message_seq` and a handle to the run responsible for it. Reusing the key for different
+    /// text, a different requester or a different agent is `INVALID_ARGUMENT`.
+    ///
+    /// ```no_run
+    /// use stonetread::prelude::*;
+    ///
+    /// # async fn handle(runtime: &Runtime, thread: &ThreadId, owner: &Author) -> stonetread::Result<RunRef> {
+    /// let received = runtime.accept_message(
+    ///     thread, "assistant", owner,
+    ///     ExternalMessage::new("inbox", "event-108", "오늘 할 일을 알려줘"),
+    /// ).await?;
+    /// Ok(received.run.run_ref())
+    /// # }
+    /// ```
+    pub async fn accept_message(
+        &self,
+        thread: &ThreadId,
+        agent: impl Into<AgentKey>,
+        by: &Author,
+        message: ExternalMessage,
+    ) -> Result<AcceptedMessage> {
+        self.inner
+            .engine
+            .accept_message(thread, agent.into(), by, message)
+            .await
     }
 
     /// Adds messages without a run. Returns the thread's last message sequence number. A
@@ -493,6 +525,30 @@ impl Runtime {
         let scope = crate::ExecutionScope::from(thread_id);
 
         self.inner.store.messages(&MessageQuery::new(scope)).await
+    }
+
+    /// Reads committed public assistant text in a conversation the application has authorized.
+    ///
+    /// Start with `None`. Pass the returned cursor to continue through the same snapshot;
+    /// once it is exhausted, passing it again begins a new scan after the saved position.
+    /// `scan_limit` bounds source message positions, so a page can be empty and have more
+    /// positions to scan. Save the cursor together with accepted output; retrying from an
+    /// older cursor can deliver the same `(thread_id, message seq)` again. Message sequences
+    /// are independent of AG-UI event retention.
+    ///
+    /// # Errors
+    /// `SHUT_DOWN` on a closed runtime, `INVALID_ID` for a malformed thread ID,
+    /// `THREAD_NOT_FOUND` or `THREAD_DELETED` for a missing or deleted thread;
+    /// `INVALID_ARGUMENT` for a mismatched cursor or a scan limit outside
+    /// `1..=MAX_OUTPUT_PAGE_SCAN`.
+    pub async fn read_output_page(
+        &self,
+        thread_id: &ThreadId,
+        cursor: Option<&crate::OutputCursor>,
+        scan_limit: u32,
+    ) -> Result<crate::OutputPage> {
+        self.open()?;
+        crate::output::read_page(self.inner.store.as_ref(), thread_id, cursor, scan_limit).await
     }
 
     /// The thread's last event sequence number; 0 for a thread that does not exist.

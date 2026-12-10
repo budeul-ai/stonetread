@@ -36,6 +36,11 @@ macro_rules! forward_store_methods {
                 request: $crate::NewRun,
                 plan: $crate::EventPlan<'a>,
             ) -> $crate::StoreFuture<'a, $crate::RunRequested>;
+            fn accept_external_message<'a>(
+                &'a self,
+                request: $crate::ExternalMessageAdmission,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::ExternalMessageAccepted>;
             fn record_input<'a>(
                 &'a self,
                 input: $crate::ThreadInput,

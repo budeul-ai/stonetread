@@ -24,6 +24,24 @@
 
 `run()`과 `run_handle()`은 `RunHandle`을 반환한다. `run.wait()`는 해당 실행의 결과를 기다린다. 대화 run은 같은 thread의 메시지를 읽고 실행 순서를 공유한다. 독립 작업은 고유한 루트 ID로 이력을 구분한다. 접수 응답이 유실될 수 있는 작업은 호출 전에 `run_id`를 정한 뒤 재시도할 때 같은 입력과 ID를 사용한다. [실행 범위와 재접속](../components/runtime.mdx)
 
+### 외부 메시지 재전송 (Rust)
+
+외부 시스템이 같은 알림을 재전송할 수 있으면 `Runtime::accept_message`를 사용한다. 앱이 인증한 작성자와 대화를 선택하고, 출처와 그 출처 안에서 안정적인 사건 키를 제공한다. 실행 ID는 엔진이 정한다. 첫 접수 때 외부 요청 키를 실제 실행 ID와 메시지 순번에 연결해 둔다. 응답이 유실되어 같은 대화·출처·키로 원문을 다시 보내면 처음 메시지의 순번과 그 입력을 처리하는 실행 핸들이 돌아온다. 같은 키의 본문·작성자 ID·에이전트가 바뀌면 `INVALID_ARGUMENT`로 거절한다.
+
+```rust
+let message = ExternalMessage::new("inbox", "event-108", "오늘 할 일을 알려줘");
+let first = runtime.accept_message(&thread, "assistant", &owner, message.clone()).await?;
+let retry = runtime.accept_message(&thread, "assistant", &owner, message).await?;
+assert!(retry.replayed);
+assert_eq!(first.message_seq, retry.message_seq);
+```
+
+`MemoryStore`와 `MysqlStore`는 어떤 외부 요청을 어느 실행에 연결했는지 메시지·실행 예약과 함께 저장한다. 저장소를 직접 구현한 앱은 `Store::accept_external_message`가 이 동작을 지원하도록 구현해야 한다. 프로세스 재시작 뒤에도 이 접수 기록을 유지하려면 영속 저장소를 사용한다.
+
+### 공개 답변 이어 읽기 (Rust)
+
+완성된 공개 답변만 읽는 소비자는 `read_output_page(&thread, cursor.as_ref(), 50)`를 호출한다. 첫 호출의 `cursor`는 `None`이다. 한 페이지를 처리한 뒤 그 페이지의 `cursor`를 저장한다. `cursor.has_more()`가 참이면 현재 구간을 이어 읽고, 거짓이면 같은 커서로 나중에 추가된 답변을 조회한다. 페이지 크기는 검사하는 메시지 순번의 수이므로 결과가 비어 있어도 다음 페이지가 있을 수 있다. 커서는 대화별로 관리하고 호출 권한은 호스트가 확인한다.
+
 ### AG-UI 요청 받기
 
 | 작업 | Rust | Python |

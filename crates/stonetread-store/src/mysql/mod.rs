@@ -402,6 +402,18 @@ impl Store for MysqlStore {
         })
     }
 
+    fn accept_external_message<'a>(
+        &'a self,
+        request: stonetread_core::ExternalMessageAdmission,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, stonetread_core::ExternalMessageAccepted> {
+        Box::pin(async move {
+            let admission = crate::receipt::ExternalInput::prepare(request)?;
+            self.retry(|| Box::pin(request::accept_external_message(self, &admission, plan)))
+                .await
+        })
+    }
+
     fn record_input<'a>(
         &'a self,
         input: ThreadInput,

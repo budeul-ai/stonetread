@@ -1,8 +1,47 @@
-//! What `Engine::receive` takes and gives (api.md "AG-UI 요청 받기").
+//! Conversation inputs and their execution receipts.
 
 use stonetread_core::{Answer, ClientToolResult, Message, QuestionId, ToolSpec};
 
 use crate::handle::RunHandle;
+
+/// One user message identified by its originating service and its stable delivery key.
+/// Use the same source, key, and original text when retrying a delivery.
+#[derive(Debug, Clone)]
+pub struct ExternalMessage {
+    /// The source namespace, assigned by the host (1–128 printable ASCII bytes, no spaces).
+    pub source: String,
+    /// The event's stable key within the source and conversation (same bounds as `source`).
+    pub request_key: String,
+    /// The original text.
+    pub text: String,
+}
+
+impl ExternalMessage {
+    /// Builds a user message. StoneTread chooses the message and run IDs when admitting it.
+    #[must_use]
+    pub fn new(
+        source: impl Into<String>,
+        request_key: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            request_key: request_key.into(),
+            text: text.into(),
+        }
+    }
+}
+
+/// The committed message and the execution handling it.
+#[derive(Debug, Clone)]
+pub struct AcceptedMessage {
+    /// Position of the original user message in its conversation.
+    pub message_seq: u64,
+    /// True when the same source and key had already been admitted.
+    pub replayed: bool,
+    /// The actual response run, including the run that absorbed a queued reservation.
+    pub run: RunHandle,
+}
 
 /// What the output part read from one AG-UI request, for `Engine::receive`.
 #[derive(Debug, Clone, Default)]
