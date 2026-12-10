@@ -1,0 +1,112 @@
+//! Exercises the real HTTP model adapter on both sides of a server tool call.
+mod support;
+
+use std::fmt::Write as _;
+
+use axum::{Json, Router, extract::State, http::header, routing::post};
+use serde_json::{Value, json};
+use stonetread::OpenAiCompatible;
+use stonetread::prelude::*;
+use tokio::sync::mpsc;
+
+/// Returns the scheduled day for a synthetic issue.
+#[tool]
+async fn scheduled_day(issue: String) -> ToolResult<String> {
+    Ok(format!("{issue} Friday"))
+}
+
+async fn chat(
+    State(seen): State<mpsc::UnboundedSender<Value>>,
+    Json(body): Json<Value>,
+) -> impl axum::response::IntoResponse {
+    let has_result = body["messages"]
+        .as_array()
+        .expect("the adapter sends a messages array")
+        .iter()
+        .any(|m| m["role"] == "tool");
+    seen.send(body).expect("the test is recording requests");
+    let chunks = if has_result {
+        vec![json!({"choices":[{"delta":{"content":"Friday."},"finish_reason":"stop"}]})]
+    } else {
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"provider-1","type":"function","function":{"name":"scheduled_day","arguments":"{\"issue\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"release\"}"}}]},"finish_reason":"tool_calls"}]}),
+        ]
+    };
+    let mut events = String::new();
+    for chunk in chunks {
+        writeln!(events, "data: {chunk}\n").expect("writing to a string succeeds");
+    }
+    events.push_str("data: [DONE]\n\n");
+    ([(header::CONTENT_TYPE, "text/event-stream")], events)
+}
+
+#[tokio::test]
+async fn model_and_tool_share_the_call_reference_across_http_turns() {
+    let (seen, mut requests) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/chat/completions", post(chat))
+        .with_state(seen);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = OpenAiCompatible::new("fixture", url, "test")
+        .unwrap()
+        .max_retries(0);
+    let agent = Agent::builder("assistant")
+        .model("fixture")
+        .tool(scheduled_day)
+        .build()
+        .unwrap();
+    let runtime = Runtime::builder()
+        .store(MemoryStore::new())
+        .model_provider(provider)
+        .agent(agent)
+        .build()
+        .await
+        .unwrap();
+
+    let request =
+        RunRequest::new("calendar", "assistant").message(Message::user("When is the release?"));
+    let run = runtime.run(request).await.unwrap();
+    let result = support::within("two model turns", run.wait())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, Outcome::Succeeded);
+    assert!(result.text().contains("Friday."));
+
+    let first = requests.try_recv().unwrap();
+    let functions = first["tools"].as_array().unwrap();
+    let offered = functions
+        .iter()
+        .find(|tool| tool["function"]["name"] == "scheduled_day")
+        .unwrap();
+    assert_eq!(
+        offered["function"]["parameters"]["properties"]["issue"]["type"],
+        "string"
+    );
+
+    let second = requests.try_recv().unwrap();
+    let messages = second["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|msg| msg["tool_calls"].is_array())
+        .unwrap();
+    let call = &assistant["tool_calls"][0];
+    let output = messages.iter().find(|msg| msg["role"] == "tool").unwrap();
+    assert!(call["id"].as_str().is_some_and(|key| !key.is_empty()));
+    assert_eq!(output["tool_call_id"], call["id"]);
+    assert_eq!(call["function"]["name"], "scheduled_day");
+    let arguments: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(arguments, json!({"issue":"release"}));
+    assert!(
+        output["content"]
+            .as_str()
+            .unwrap()
+            .contains("release Friday")
+    );
+    assert!(requests.try_recv().is_err());
+    runtime.shutdown().await;
+    server.abort();
+}
