@@ -251,8 +251,12 @@ fn the_fragments_of_the_page_build() {
 #[tokio::test]
 async fn one_message_calling_two_agents_runs_them_in_turn_in_one_stream() {
     let db = notes_thread().await;
+    let search = Pause::new();
     let model = ScriptedProvider::new()
-        .script("search", [Reply::text("회의록은 세 건입니다.")])
+        .script(
+            "search",
+            [Reply::text("회의록은 세 건입니다.").pause_after(0, search.clone())],
+        )
         .script("summary", [Reply::text("하나, 둘, 셋.")]);
     let runtime = runtime(&db, &model, &Seen::default()).await;
     let handles = message(
@@ -262,12 +266,10 @@ async fn one_message_calling_two_agents_runs_them_in_turn_in_one_stream() {
         &jiyoung(),
     )
     .await;
+    within("search holds the thread", search.entered()).await;
     assert_eq!(handles.len(), 2);
-    assert_eq!(
-        handles[1].status,
-        RunStatus::Queued,
-        "one run at a time in a thread"
-    );
+    assert_eq!(handles[1].status, RunStatus::Queued);
+    search.release();
     let events = all(until_idle(&runtime).await).await;
     let text = texts(&events);
     let (first, second) = (
