@@ -14,6 +14,10 @@ use support::raw::{Raw, RawRequest, raw_server};
 use support::{always, call, cx, cx_with_cancel, run_start, server, toolset};
 use tokio_util::sync::CancellationToken;
 
+// Allow the debug server to serialize and send 17 MiB on a busy runner.
+// The size checks below must reach the payload limit before the request times out.
+const LARGE_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn is_not_sent(error: &ToolsetCallError) -> bool {
     matches!(error, ToolsetCallError::NotSent(_))
 }
@@ -412,6 +416,7 @@ async fn a_long_json_rpc_error_is_cut_like_other_tool_results() {
 async fn a_result_over_16_mib_is_an_error_saying_the_call_ran() {
     let server = server().await;
     let out = toolset(&server.url)
+        .timeout(LARGE_RESULT_TIMEOUT)
         .build()
         .unwrap()
         .call(call("big", json!({"ms": 17 * 1024 * 1024})), &cx("alice"))
@@ -524,6 +529,54 @@ async fn a_header_mismatch_is_listed_and_sent_once_more() {
     );
 }
 
+#[tokio::test]
+async fn a_lost_list_after_a_header_mismatch_is_not_sent() {
+    let server = raw_server(|r| match r.rpc_method.as_str() {
+        "tools/list" => Raw::Close,
+        _ => strict_parameter_headers(r),
+    })
+    .await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("regional", json!({"region": "us-west1"})), &cx("bob"))
+        .await
+        .unwrap_err();
+
+    assert!(is_not_sent(&error), "{error:?}");
+    assert_eq!(server.count("tools/list"), 1);
+    assert_eq!(server.count("tools/call"), 1);
+}
+
+#[tokio::test]
+async fn stopping_the_list_after_a_header_mismatch_is_not_sent() {
+    let stop = CancellationToken::new();
+    let context = cx_with_cancel("bob", stop.clone());
+    let server = raw_server(move |r| match r.rpc_method.as_str() {
+        "tools/list" => {
+            stop.cancel();
+            Raw::Hang
+        }
+        _ => strict_parameter_headers(r),
+    })
+    .await;
+    let set = toolset(&server.url)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        set.call(call("regional", json!({"region": "us-west1"})), &context),
+    )
+    .await
+    .expect("cancellation must not wait for the refresh timeout")
+    .unwrap_err();
+
+    assert!(is_not_sent(&error), "{error:?}");
+    assert_eq!(server.count("tools/list"), 1);
+    assert_eq!(server.count("tools/call"), 1);
+}
+
 // ---- after the independent review: F2, F3, Q1, Q3 ----
 
 fn html_page(status: u16) -> Raw {
@@ -633,6 +686,7 @@ async fn an_sse_result_over_16_mib_is_said_to_have_run() {
     })
     .await;
     let out = toolset(&server.url)
+        .timeout(LARGE_RESULT_TIMEOUT)
         .build()
         .unwrap()
         .call(call("export", json!({})), &cx("alice"))
