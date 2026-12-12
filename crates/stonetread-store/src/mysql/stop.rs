@@ -461,7 +461,11 @@ pub(super) async fn purge_thread(
 }
 
 /// Whether a standalone operation still has work or a history newer than the cutoff.
-const HELD: &str = "SELECT EXISTS(SELECT 1 FROM st_runs WHERE scope_id=? AND (finished_at IS NULL OR finished_at >= ?))
+/// An active team can resume a waiting task or reuse a finished worker's journal.
+const HELD: &str = "SELECT EXISTS(SELECT 1 FROM st_runs r WHERE r.scope_id=?
+          AND (r.finished_at IS NULL OR r.finished_at >= ?
+               OR EXISTS(SELECT 1 FROM st_agent_teams t
+                         WHERE t.root_key = CAST(r.request->>'$.team.root' AS BINARY) AND t.active = 1)))
      OR EXISTS(SELECT 1 FROM st_questions WHERE scope_id=? AND status='pending')
      OR EXISTS(SELECT 1 FROM st_tool_calls WHERE scope_id=? AND result_seq IS NULL
             AND status NOT IN ('succeeded','failed','rejected','denied','cancelled','expired'))

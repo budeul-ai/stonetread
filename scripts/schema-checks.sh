@@ -25,7 +25,9 @@ for migration in "$migrations"/*.sql; do
 done
 tables="$("${mysql[@]}" --database="$db" -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE();")"
 
-out="$("${mysql[@]}" --force --database="$db" <"$checks" 2>&1 || true)"
+# Count only diagnostics. With docker exec, query output and errors can
+# arrive in separate chunks, even in the middle of one ERROR line.
+out="$("${mysql[@]}" --force --database="$db" <"$checks" 2>&1 >/dev/null || true)"
 errors="$(grep -c '^ERROR' <<<"$out" || true)"
 dup="$(grep -c '^ERROR 1062' <<<"$out" || true)"
 chk="$(grep -c '^ERROR 3819' <<<"$out" || true)"

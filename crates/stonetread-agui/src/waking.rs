@@ -84,6 +84,27 @@ impl TeamStore for Waking {
         })
     }
 
+    fn save_team_for_run<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        origin: Option<(&'a stonetread_core::RunRef, u32)>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let scope = ExecutionScope::from(&record.thread);
+            let publish = !news.is_empty();
+            let saved = self
+                .team_backend()?
+                .save_team_for_run(record, news, plan, origin)
+                .await?;
+            if saved && publish {
+                self.tailer.wake(&scope);
+            }
+            Ok(saved)
+        })
+    }
+
     fn admit_team_run<'a>(
         &'a self,
         request: NewRun,

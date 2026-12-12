@@ -425,12 +425,12 @@ pub(super) fn purge_standalone(
     };
     if !data.rows.standalone_purged {
         // D2: an operation is settled with its sub-agents.
-        if held(&data.rows, cutoff)
+        if held(world, &data.rows, cutoff)
             || children(world, &scope).iter().any(|child| {
                 world
                     .scopes
                     .get(child)
-                    .is_some_and(|c| held(&c.rows, cutoff))
+                    .is_some_and(|c| held(world, &c.rows, cutoff))
             })
         {
             return false;
@@ -445,14 +445,21 @@ pub(super) fn purge_standalone(
 }
 
 /// Whether a standalone operation still has work or a history newer than the cutoff.
-fn held(rows: &super::state::ScopeRows, cutoff: UtcDateTime) -> bool {
-    rows.runs
+/// An active team can resume a waiting task or reuse a finished worker's journal.
+fn held(world: &World, rows: &super::state::ScopeRows, cutoff: UtcDateTime) -> bool {
+    rows.runs.iter().any(|row| {
+        row.run.finished_at.is_none_or(|at| at >= cutoff)
+            || row
+                .run
+                .request
+                .team
+                .as_ref()
+                .and_then(|link| world.teams.get(&link.root))
+                .is_some_and(|team| team.active)
+    }) || rows
+        .questions
         .iter()
-        .any(|row| row.run.finished_at.is_none_or(|at| at >= cutoff))
-        || rows
-            .questions
-            .iter()
-            .any(|row| row.question.status == QuestionStatus::Pending)
+        .any(|row| row.question.status == QuestionStatus::Pending)
         || rows
             .tool_calls
             .iter()

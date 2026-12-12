@@ -1232,3 +1232,6 @@ async fn recover_on_another_mysql_pool() {
     .await
     .unwrap();
 }
+
+#[path = "teams/retention.rs"]
+mod retention;

@@ -79,7 +79,7 @@ async fn load(inner: &Inner, root: &str) -> Result<TeamRecord> {
         .ok_or_else(|| invalid("unknown task"))
 }
 
-type Origin<'a> = Option<(&'a stonetread_core::RunId, u32)>;
+type Origin<'a> = Option<(&'a stonetread_core::RunRef, u32)>;
 
 async fn save(
     inner: &Inner,
@@ -102,6 +102,8 @@ async fn save(
                 .is_none_or(|old| {
                     old.view.status != j.view.status
                         || old.view.progress.len() != j.view.progress.len()
+                        || old.view.input_tokens != j.view.input_tokens
+                        || old.view.output_tokens != j.view.output_tokens
                 })
         })
         .map(|(_, j)| j.view.news())
@@ -109,7 +111,7 @@ async fn save(
     record.active = team.active();
     record.state = serde_json::to_value(team).map_err(|e| Error::store(e.to_string()))?;
     let written = storage(inner)?
-        .save_team_checked(
+        .save_team_for_run(
             record,
             news,
             &|moment| inner.translator.news(moment),

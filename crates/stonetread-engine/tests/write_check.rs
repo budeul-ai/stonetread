@@ -201,6 +201,104 @@ async fn b3_a_lost_reply_on_a_structural_write_is_not_written_twice(backend: Bac
     assert_eq!(h.body.log.ended(&r.run_id), ["finished"]);
 }
 
+crate::both!(
+    queued_writes_recover_their_own_replies_in_fence_order,
+    threads
+);
+async fn queued_writes_recover_their_own_replies_in_fence_order(backend: Backend) {
+    use stonetread_core::{EventDraft, Message, ModelCallFinish, StepWrite, Usage};
+
+    let Some(h) = Harness::on(backend, 1).await else {
+        return;
+    };
+    let t = thread("mixed-writes");
+    let hold = Hold::new();
+    let (sender, mut ports) = tokio::sync::mpsc::unbounded_channel();
+    let expose = act(move |ctx| {
+        sender.send(ctx.port).unwrap();
+        async { Ok("ready".into()) }
+    });
+    let r = started(
+        &h,
+        &t,
+        "a",
+        vec![
+            Act::Prepare(vec![said("minsu", "seed")]),
+            expose,
+            Act::Hold(hold.clone()),
+        ],
+        &hold,
+    )
+    .await;
+    let port = ports.try_recv().unwrap();
+    let store = &h.a().store;
+    store.forget();
+    let methods = [
+        "begin_step",
+        "start_model_call",
+        "finish_model_call",
+        "write_step",
+    ];
+    for method in methods {
+        store.fault_next(method, Fault::AfterCommit);
+    }
+
+    // Both reservations use the same step number. Recovery must distinguish their purpose.
+    let compaction = ModelCallStart {
+        purpose: ModelCallPurpose::Compaction,
+        ..step(1).model_call
+    };
+    let (input, summary) = tokio::try_join!(biased;
+        port.begin_step(step(1)),
+        port.start_model_call(compaction)
+    )
+    .unwrap();
+    assert_eq!(input.input_through_seq, 1);
+    let finish = |id| ModelCallFinish {
+        id,
+        usage: Usage::default(),
+        usage_estimated: false,
+        detail: None,
+    };
+    let ((), receipt) = tokio::try_join!(biased;
+        port.finish_model_call(finish(summary)),
+        port.write_step(StepWrite {
+            messages: vec![Message::assistant("one"), Message::assistant("two")],
+            tool_calls: Vec::new(),
+            events: vec![EventDraft::new("CUSTOM", serde_json::json!({"done": true}))],
+            model_call: Some(finish(input.model_call_id)),
+        })
+    )
+    .unwrap();
+    assert_eq!(receipt.message_seqs, [2, 3]);
+    assert_eq!(receipt.events, None, "the event range is not recoverable");
+    assert_eq!(payloads(&h.events(&t).await, "CUSTOM").len(), 1);
+    let rows = h.base.model_calls(&r.run_ref()).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].id, rows[1].id), (input.model_call_id, summary));
+    assert_eq!(rows[0].purpose, ModelCallPurpose::Step);
+    assert_eq!(rows[1].purpose, ModelCallPurpose::Compaction);
+    assert!(rows.iter().all(|row| row.finished_at.is_some()));
+
+    let expected: Vec<_> = methods
+        .into_iter()
+        .zip(1..)
+        .flat_map(|(method, write_seq)| {
+            [(
+                method,
+                Fence {
+                    attempt: 1,
+                    write_seq,
+                },
+            ); 2]
+        })
+        .collect();
+    assert_eq!(store.fences(&r.run_ref()), expected);
+    assert_empty(&store.overlaps());
+    hold.release();
+    h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
+}
+
 /// Two runs in two threads, each having emitted and now held.
 async fn two_emitting(h: &Harness) -> ([RunHandle; 2], [Hold; 2]) {
     let mut handles = Vec::new();
@@ -296,6 +394,49 @@ async fn b6_a_store_that_keeps_failing_stops_the_run_here() {
     h.advance(Duration::from_secs(17));
     h.b().tick_sweep().await;
     assert_eq!(h.run(&r.run_ref()).await.attempt, 2);
+}
+
+crate::both!(
+    a_failed_read_after_commit_leaves_the_run_for_takeover,
+    threads
+);
+async fn a_failed_read_after_commit_leaves_the_run_for_takeover(backend: Backend) {
+    let Some(h) = Harness::on(backend, 2).await else {
+        return;
+    };
+    let t = thread("failed-read-back");
+    let store = &h.a().store;
+    store.fault_next("write_step", Fault::AfterCommit);
+    // The retry gets AlreadyApplied. Only the read of the committed message fails.
+    store.fault_next(
+        "messages",
+        Fault::Refuse(stonetread_core::ErrorCode::InvalidArgument),
+    );
+    h.body.script("a", vec![text("committed"), text("never")]);
+    let r = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    let run = r.run_ref();
+    h.wait_ended(&run, 1).await;
+    let_go(&h).await;
+    assert_eq!(h.body.log.ended(&r.run_id), ["lost"]);
+    let writes = store.calls_of("write_step");
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].runs, writes[1].runs);
+    assert_eq!(store.count("messages"), 1);
+    assert_eq!(
+        store.count("finish_run"),
+        0,
+        "a failed read is not a refused write"
+    );
+    assert_eq!(h.run(&run).await.status, RunStatus::Running);
+
+    h.body.on_takeover("a", vec![end(RunStatus::Succeeded)]);
+    h.advance(Duration::from_secs(17));
+    h.b().tick_sweep().await;
+    h.wait_status(&run, RunStatus::Succeeded).await;
+    assert_eq!(h.run(&run).await.attempt, 2);
+    let messages = h.messages(&t).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, "committed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

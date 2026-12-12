@@ -874,20 +874,31 @@ async fn a17_a_panicking_body_releases_its_run() {
         h.a().store.releases(),
         [stonetread_core::Release::AfterFailure]
     );
-    for attempt in 2..=5 {
-        h.body.on_takeover("a", vec![Act::Panic]);
+    // The store can acknowledge a release before the supervisor has removed
+    // the previous body. The same worker skips takeover until that cleanup.
+    let run = r.run_ref();
+    for attempt in 2..=6 {
+        if attempt < 6 {
+            h.body.on_takeover("a", vec![Act::Panic]);
+        }
         h.advance(Duration::from_millis(1_500));
-        h.b().tick_sweep().await;
-        assert_eq!(h.run(&r.run_ref()).await.attempt, attempt);
-        assert_eq!(h.run(&r.run_ref()).await.failed_attempts, attempt - 1);
-        wait_until("the release", || async {
-            h.b().store.releases().len() == usize::try_from(attempt).unwrap() - 1
-        })
-        .await;
+        h.b()
+            .sweep_until("the next attempt after release", || async {
+                h.run(&run).await.attempt >= attempt
+            })
+            .await;
+        let record = h.run(&run).await;
+        assert_eq!(record.attempt, attempt);
+        assert_eq!(record.failed_attempts, attempt - 1);
+        if attempt < 6 {
+            wait_until("the release", || async {
+                h.b().store.releases().len() == usize::try_from(attempt).unwrap() - 1
+            })
+            .await;
+            assert!(h.run(&run).await.lease_until.unwrap() <= h.base.now().await.unwrap());
+        }
     }
-    h.advance(Duration::from_millis(1_500));
-    h.b().tick_sweep().await;
-    let record = h.run(&r.run_ref()).await;
+    let record = h.run(&run).await;
     assert_eq!(record.status, RunStatus::Failed);
     assert_eq!(record.error.unwrap().code(), ErrorCode::TooManyAttempts);
 }

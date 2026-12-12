@@ -216,6 +216,81 @@ async fn private_spawn_recovers_its_original_child(backend: Backend) {
 }
 both!(private_spawn_recovers_its_original_child);
 
+/// The first worker is paused, not killed. A late reply to `start_tool_calls`
+/// must not let it commit a spawn after its replacement has refused the call.
+async fn a_stale_worker_cannot_spawn_after_a_revoked_gate(backend: Backend) {
+    let model = ScriptedProvider::new().script(
+        "lead",
+        [
+            Reply::call("spawn_agent", json!({"agent":"worker","task":"Research."})),
+            Reply::text("Done."),
+        ],
+    );
+    let revoked = Arc::new(AtomicBool::new(false));
+    let changed = revoked.clone();
+    let parts = Parts::new(&model)
+        .agent(
+            agent_own("lead")
+                .collaboration(Collaboration::new())
+                .subagent(Subagent::new("worker").description("Check."))
+                .build()
+                .unwrap(),
+        )
+        .agent(agent_own("worker").build().unwrap())
+        .gate(move |call, _| {
+            assert_eq!(call.name, "spawn_agent");
+            Ok(if changed.load(Ordering::SeqCst) {
+                PermissionDecision::deny("no longer permitted")
+            } else {
+                PermissionDecision::Open
+            })
+        });
+    let Some(h) = Harness::agents_on(backend, 2, parts).await else {
+        return;
+    };
+    let thread = "team".into();
+    let paused = Hold::new();
+    h.a()
+        .store
+        .fault_next("start_tool_calls", Fault::HoldReply(paused.clone()));
+    let late_result = h.a().store.hold_next("update_tool_calls");
+    let replacement = h.b().store.hold_next("begin_step");
+    let root = h
+        .a()
+        .engine
+        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), paused.entered())
+        .await
+        .unwrap();
+    revoked.store(true, Ordering::SeqCst);
+    h.advance(PAST_LEASE);
+    h.b().tick_sweep().await;
+    tokio::time::timeout(Duration::from_secs(15), replacement.entered())
+        .await
+        .unwrap();
+    let scope = ExecutionScope::standalone(&RunId::from(root.id()));
+    let row = calls_named(&h, &scope, "spawn_agent").await.remove(0);
+    assert_eq!((row.status, row.retries), (ToolCallStatus::Unknown, 0));
+    paused.release();
+    tokio::time::timeout(Duration::from_secs(15), late_result.entered())
+        .await
+        .unwrap();
+    assert_eq!(h.b().engine.tasks(&thread).await.unwrap().len(), 1);
+    late_result.release();
+    replacement.release();
+    h.b()
+        .sweep_until("team completion", || async {
+            root.snapshot().await.unwrap().status.is_terminal()
+        })
+        .await;
+    let seen = results(&model.requests_for("lead")[1]);
+    assert!(seen[0].1.contains("no longer permitted"));
+    model.assert_done();
+}
+both!(a_stale_worker_cannot_spawn_after_a_revoked_gate);
+
 /// Rebinding an ordinary chat to another team between attempts cannot redirect
 /// the original instruction, even if both leads are still registered.
 #[tokio::test]

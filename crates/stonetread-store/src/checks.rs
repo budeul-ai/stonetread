@@ -596,13 +596,26 @@ pub(crate) fn answer_fits(kind: QuestionKind, answer: &Answer) -> Result<()> {
 
 /// A late command from an old owner cannot create work after a thread-wide stop.
 /// The caller holds the conversation lock through the team write and event plan.
-pub(crate) fn foreground_owner(
+pub(crate) fn team_writer(
+    team: &stonetread_core::TeamRecord,
     run: Option<&stonetread_core::RunRecord>,
     attempt: u32,
     now: time::UtcDateTime,
 ) -> Result<()> {
     if run.is_some_and(|r| {
-        r.status == stonetread_core::RunStatus::Running
+        let belongs = match &r.request.team {
+            None => r.scope.conversation_id() == Some(&team.thread),
+            Some(link) => {
+                team.version != 0
+                    && link.root == team.root
+                    && link.thread == team.thread
+                    && r.scope
+                        .standalone_root()
+                        .is_some_and(|id| id.as_str() == link.instance)
+            }
+        };
+        belongs
+            && r.status == stonetread_core::RunStatus::Running
             && r.attempt == attempt
             && !r.lease_handed_over
             && r.cancel_requested_at.is_none()

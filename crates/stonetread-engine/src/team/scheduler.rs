@@ -85,7 +85,7 @@ fn owns(row: &TeamRecord, job: &Job, run: &RunRecord) -> bool {
     })
 }
 
-async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: i64) -> Result<()> {
+fn account_turn(team: &mut Team, id: &str, run: &RunRecord) -> Result<()> {
     // A terminal run cannot replay its tool calls. Avoid retaining a copy of
     // every response for the entire lifetime of the team.
     let prefix = format!("call/{}/", run.run_id);
@@ -102,26 +102,38 @@ async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: 
             .output_tokens
             .saturating_add(totals.usage.output_tokens);
     }
+    Ok(())
+}
+
+fn turn_failure(run: &RunRecord) -> (TaskStatus, String) {
+    let status = if run.status == RunStatus::Cancelled {
+        TaskStatus::Cancelled
+    } else {
+        TaskStatus::Failed
+    };
+    let detail = run.error.as_ref().map_or_else(
+        || format!("task run ended {:?}", run.status),
+        |error| {
+            if error.code() == ErrorCode::ModelFailed {
+                "MODEL_FAILED: the provider could not complete this task".to_owned()
+            } else {
+                error.to_string()
+            }
+        },
+    );
+    (status, crate::limits::error_text(&detail))
+}
+
+async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: i64) -> Result<()> {
+    account_turn(team, id, run)?;
     if run.status == RunStatus::Succeeded {
         let result = crate::handle::finished_run(&*inner.store, run).await?;
         team.finish_turn(id, result.text(), now)
     } else {
-        let status = if run.status == RunStatus::Cancelled {
-            TaskStatus::Cancelled
-        } else {
-            TaskStatus::Failed
-        };
-        let detail = run.error.as_ref().map_or_else(
-            || format!("task run ended {:?}", run.status),
-            |error| {
-                if error.code() == ErrorCode::ModelFailed {
-                    "MODEL_FAILED: the provider could not complete this task".to_owned()
-                } else {
-                    error.to_string()
-                }
-            },
-        );
-        team.stop(id, status, Some(crate::limits::error_text(&detail)));
+        let (status, detail) = turn_failure(run);
+        team.stop(id, status, Some(detail));
+        // Only the descendants still need cancellation and accounting.
+        team.stops.remove(id);
         Ok(())
     }
 }
@@ -130,17 +142,34 @@ async fn drain_stops(inner: &Inner, row: &TeamRecord, team: &mut Team) -> Result
     for id in team.stops.clone() {
         let job = team.job(&id)?;
         let run = job.reference();
-        if let Some(record) = inner.store.run(&run).await?
-            && owns(row, job, &record)
-            && !record.status.is_finished()
+        let mut owned = inner.store.run(&run).await?.filter(|r| owns(row, job, r));
+        if owned
+            .as_ref()
+            .is_some_and(|r| !r.status.is_finished() && r.cancel_requested_at.is_none())
         {
-            if record.cancel_requested_at.is_none() {
-                let outcome = inner.questions.cancel(CancelTarget::Run(run)).await?;
-                crate::engine::stopped(inner, &outcome);
-            }
-            // Prevent instance reuse while a running tool has its cancellation grace.
-            if record.status == RunStatus::Running {
+            let outcome = inner
+                .questions
+                .cancel(CancelTarget::Run(run.clone()))
+                .await?;
+            crate::engine::stopped(inner, &outcome);
+            // A queued run can start or finish between the first read and cancellation.
+            owned = inner.store.run(&run).await?.filter(|r| owns(row, job, r));
+        }
+        if let Some(record) = owned {
+            if !record.status.is_finished() {
                 continue;
+            }
+            // Commit usage and removing the stop together. Never reopen the task
+            // or publish a late answer while draining a cancelled turn.
+            // Older workers left the already charged failure in stops for
+            // one revision. Storage overflow also clears input, so require
+            // the task to carry this run's terminal failure as well.
+            let settled = job.input.is_empty() && record.status != RunStatus::Succeeded && {
+                let (status, detail) = turn_failure(&record);
+                job.view.status == status && job.view.error.as_ref() == Some(&detail)
+            };
+            if !settled {
+                account_turn(team, &id, &record)?;
             }
         }
         team.stops.remove(&id);
@@ -167,6 +196,9 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
     if head.archived_at.is_some() || head.deleted_at.is_some() {
         team.stop(&row.root, TaskStatus::Cancelled, None);
     }
+    // A waiting parent may already be queued by the stop. Its first model
+    // step must read the committed totals, including the cancelled turn.
+    let settling = !team.stops.is_empty();
     drain_stops(inner, row, team).await?;
     team.expire(now);
     for (id, reserved) in committed {
@@ -178,6 +210,10 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
         let run = if let Some(run) = inner.store.run(&reference).await? {
             run
         } else {
+            if inner.settings.operation_max_tokens.is_some() && (settling || !team.stops.is_empty())
+            {
+                continue;
+            }
             let req = reservation(row, team, job);
             match storage(inner)?
                 .admit_team_run(req, row.version, &|m| inner.translator.news(m))

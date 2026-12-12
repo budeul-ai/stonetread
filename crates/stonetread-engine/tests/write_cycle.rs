@@ -647,6 +647,71 @@ async fn deltas_let_out_while_a_write_of_the_run_is_in_flight_join_in_the_next_b
     after.release();
 }
 
+crate::both!(
+    dropping_a_queued_reply_preserves_the_write_and_its_event_barrier,
+    threads
+);
+async fn dropping_a_queued_reply_preserves_the_write_and_its_event_barrier(backend: Backend) {
+    use stonetread_core::{Message, StepWrite};
+
+    let Some(h) = Harness::on(backend, 1).await else {
+        return;
+    };
+    let t = thread("dropped-reply");
+    let (before, queued) = (Hold::new(), Hold::new());
+    let abandon = act(|ctx| async move {
+        // The preceding flush is held. Submit the step and drop only its receiver.
+        let write = ctx.port.write_step(StepWrite {
+            messages: vec![Message::assistant("once")],
+            tool_calls: Vec::new(),
+            events: Vec::new(),
+            model_call: None,
+        });
+        assert!(futures::poll!(std::pin::pin!(write)).is_pending());
+        Ok("submitted".into())
+    });
+    let r = started(
+        &h,
+        &t,
+        vec![
+            delta("first"),
+            Act::Hold(before.clone()),
+            delta("step"),
+            abandon,
+            delta("finish"),
+            // A round trip through the writer proves it has queued the abandoned step.
+            Act::Room,
+            Act::Hold(queued.clone()),
+        ],
+        &before,
+    )
+    .await;
+    let store = &h.a().store;
+    let flush = store.hold_next("flush_events");
+    store.fault_next("write_step", Fault::AfterCommit);
+    let control = h.a().control.clone();
+    let cycle = tokio::spawn(async move { control.tick_flush().await });
+    flush.entered().await;
+    before.release();
+    queued.entered().await;
+    assert_eq!(store.count("write_step"), 0);
+    flush.release();
+    cycle.await.unwrap();
+
+    // The first two deltas are durable, while the third still waits for the finish.
+    assert_eq!(deltas(&h.events(&t).await), ["first", "step"]);
+    let messages = h.messages(&t).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, "once");
+    assert_eq!(store.count("write_step"), 2, "the lost reply was retried");
+    queued.release();
+    h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
+    let events = h.events(&t).await;
+    assert_gapless(&events);
+    assert_eq!(deltas(&events), ["first", "step", "finish"]);
+    assert_empty(&store.overlaps());
+}
+
 // ---- the review of 2026-11-17, item 6: more of the merge ----
 
 /// An author change is a barrier: the piece open before it is written under the author it was

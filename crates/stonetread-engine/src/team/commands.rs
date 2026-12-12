@@ -363,7 +363,8 @@ pub(crate) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
     let inner = live.owned.engine.upgrade().ok_or_else(Error::shut_down)?;
     let background = conversation(live, exec).await?;
     let receipt = format!("call/{}/{}", record.run_id, exec.key);
-    let value = update(&inner, &link.root, None, |team, now| {
+    let reference = record.run_ref();
+    let value = update(&inner, &link.root, Some((&reference,record.attempt)), |team, now| {
         let j = team.job(&link.task)?;
         if j.run != record.run_id || j.view.status.is_terminal() || now >= j.deadline {
             return Err(invalid("task has ended"));
@@ -417,44 +418,50 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
         return Ok(false);
     };
     let inner = live.owned.engine.upgrade().ok_or(Exit::Lost)?;
+    let reference = record.run_ref();
     let key = format!("{}/{}", record.run_id, live.steps);
     read(|| {
-        update(&inner, &link.root, None, |team, now| {
-            let j = team.job(&link.task)?;
-            if j.run != record.run_id || j.view.status.is_terminal() || j.deadline <= now {
-                return Ok(true);
-            }
-            if j.waiting.is_some() || !j.mailbox.is_empty() {
-                return Ok(true);
-            }
-            if !j.step_keys.contains(&key) {
-                let settings = &live.owned.settings;
-                if let Some(limit) = settings.operation_max_tokens {
-                    let used = team.jobs.values().fold(
-                        live.usage
-                            .input_tokens
-                            .saturating_add(live.usage.output_tokens),
-                        |sum, j| {
-                            sum.saturating_add(j.view.input_tokens)
-                                .saturating_add(j.view.output_tokens)
-                        },
-                    );
-                    if used >= limit {
-                        return Err(crate::budget::exhausted("team token"));
+        update(
+            &inner,
+            &link.root,
+            Some((&reference, record.attempt)),
+            |team, now| {
+                let j = team.job(&link.task)?;
+                if j.run != record.run_id || j.view.status.is_terminal() || j.deadline <= now {
+                    return Ok(true);
+                }
+                if j.waiting.is_some() || !j.mailbox.is_empty() {
+                    return Ok(true);
+                }
+                if !j.step_keys.contains(&key) {
+                    let settings = &live.owned.settings;
+                    if let Some(limit) = settings.operation_max_tokens {
+                        let used = team.jobs.values().fold(
+                            live.usage
+                                .input_tokens
+                                .saturating_add(live.usage.output_tokens),
+                            |sum, j| {
+                                sum.saturating_add(j.view.input_tokens)
+                                    .saturating_add(j.view.output_tokens)
+                            },
+                        );
+                        if used >= limit {
+                            return Err(crate::budget::exhausted("team token"));
+                        }
                     }
+                    let max_steps = settings
+                        .operation_max_model_calls
+                        .unwrap_or(u32::MAX)
+                        .min(team.policy.max_steps);
+                    if team.steps >= max_steps {
+                        return Err(crate::budget::exhausted("team model step"));
+                    }
+                    team.steps += 1;
+                    team.job_mut(&link.task)?.step_keys.insert(key.clone());
                 }
-                let max_steps = settings
-                    .operation_max_model_calls
-                    .unwrap_or(u32::MAX)
-                    .min(team.policy.max_steps);
-                if team.steps >= max_steps {
-                    return Err(crate::budget::exhausted("team model step"));
-                }
-                team.steps += 1;
-                team.job_mut(&link.task)?.step_keys.insert(key.clone());
-            }
-            Ok(false)
-        })
+                Ok(false)
+            },
+        )
     })
     .await
 }

@@ -164,6 +164,29 @@ pub trait TeamStore: Send + Sync {
         plan: EventPlan<'a>,
         origin: Option<(&'a crate::RunId, u32)>,
     ) -> StoreFuture<'a, bool>;
+    /// Check a private turn in its own execution scope under the same transaction
+    /// as the team write. A conversation run uses the foreground check. Stores
+    /// without cross-scope checks must not commit a private worker's command.
+    fn save_team_for_run<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        origin: Option<(&'a crate::RunRef, u32)>,
+    ) -> StoreFuture<'a, bool> {
+        match origin {
+            None => self.save_team_checked(record, news, plan, None),
+            Some((run, attempt)) if run.scope.conversation_id() == Some(&record.thread) => {
+                self.save_team_checked(record, news, plan, Some((&run.run_id, attempt)))
+            }
+            Some(_) => Box::pin(async {
+                Err(Error::invalid_argument(
+                    "store cannot validate the private worker",
+                ))
+            }),
+        }
+    }
+
     /// Admit an engine-created run only while the reservation version is still current.
     fn admit_team_run<'a>(
         &'a self,

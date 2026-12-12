@@ -76,6 +76,21 @@ impl TeamStore for MysqlStore {
         origin: Option<(&'a stonetread_core::RunId, u32)>,
     ) -> StoreFuture<'a, bool> {
         Box::pin(async move {
+            let origin =
+                origin.map(|(id, n)| (stonetread_core::RunRef::new(&record.thread, id), n));
+            self.save_team_for_run(record, news, plan, origin.as_ref().map(|(r, n)| (r, *n)))
+                .await
+        })
+    }
+
+    fn save_team_for_run<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        origin: Option<(&'a stonetread_core::RunRef, u32)>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
             crate::checks::team_record(&record)?;
             self.retry(|| Box::pin(save(self, &record, news.clone(), plan, origin)))
                 .await
@@ -101,7 +116,7 @@ async fn save(
     record: &TeamRecord,
     news: Vec<ThreadNews>,
     plan: EventPlan<'_>,
-    origin: Option<(&stonetread_core::RunId, u32)>,
+    origin: Option<(&stonetread_core::RunRef, u32)>,
 ) -> Res<bool> {
     let scope = ExecutionScope::from(&record.thread);
     let mut tx = Tx::scope_or_new(store, &scope).await?;
@@ -110,9 +125,19 @@ async fn save(
         if record.version == 0 || tx.scope.deleted {
             tx.refuse_closed()?;
         }
-        if let Some((id, attempt))=origin {
-            let run=tx.run(id).await?;
-            crate::checks::foreground_owner(run.as_ref().map(|row|&row.run),attempt,tx.now)?;
+        if let Some((origin, attempt)) = origin {
+            // Lock the conversation first, then the turn. A takeover changes the
+            // run's attempt on this same row, even when it keeps the same ID.
+            let run = if origin.scope == scope {
+                tx.run(&origin.run_id).await?
+            } else {
+                use super::rows::{RUN_COLUMNS,run_row};
+                let sql=format!("SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id=r.scope_id WHERE t.scope_key=? AND t.parent_scope_id=? AND r.run_key=? FOR UPDATE");
+                let row=sqlx::query(sqlx::AssertSqlSafe(sql)).bind(origin.scope.storage_key())
+                    .bind(tx.scope.id).bind(origin.run_id.as_str()).fetch_optional(&mut *tx.conn).await?;
+                row.as_ref().map(run_row).transpose()?
+            };
+            crate::checks::team_writer(record, run.as_ref().map(|row|&row.run),attempt,tx.now)?;
         }
         let updated = if record.version == 0 {
             let current: Option<u64> = sqlx::query_scalar(

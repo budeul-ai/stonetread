@@ -60,7 +60,8 @@ pub(super) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
         "chat-{}",
         hex::encode(Sha256::digest(format!("{}\0{}", record.run_id, exec.key)))
     );
-    let origin = Some((&record.run_id, record.attempt));
+    let reference = record.run_ref();
+    let origin = Some((&reference, record.attempt));
     let result = match exec.name.as_str() {
         "start_task" => {
             let task = engine

@@ -3127,3 +3127,63 @@ mod delegation_lifecycle {
     }
     both!(conversation_stops_at_the_parent_model_input);
 }
+
+/// SP1: losing the acknowledgment does not duplicate a parked question, its
+/// start event or the child. The writer retries with the original fence.
+async fn lost_park_ack_does_not_repeat_the_handoff(backend: Backend) {
+    let (parent, child) = providers(
+        vec![delegate(RESEARCHER, "Verify."), Reply::text("Done.")],
+        vec![Reply::text("Verified.")],
+    );
+    let Some(h) = harness(
+        backend,
+        1,
+        &parent,
+        &child,
+        vec![
+            lead(researcher_subagent()).build().unwrap(),
+            researcher().build().unwrap(),
+        ],
+        |setup| setup,
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    h.a().store.fault_next("park_subagents", Fault::AfterCommit);
+    let handle = start(&h, &t, "Review.").await;
+    let result = tokio::time::timeout(Duration::from_secs(15), handle.wait())
+        .await
+        .expect("the child reports to its parent after a lost park acknowledgment")
+        .unwrap();
+    assert_eq!(result.messages.last().unwrap().content, "Done.");
+    let writes = h.a().store.calls_of("park_subagents");
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].runs, writes[1].runs);
+    assert_eq!(h.questions(&t).await.len(), 1);
+    assert_eq!(child.inner.requests_for(RESEARCHER).len(), 1);
+    assert_eq!(parent.requests_for(LEAD).len(), 2);
+    assert_eq!(h.runs(&t).await.len(), 2);
+    let events = h.events(&t).await;
+    let first = event_types_of(&events, &handle.run_id);
+    assert_eq!(
+        first
+            .iter()
+            .filter(|x| x.as_str() == "SUBAGENT_STARTED")
+            .count(),
+        1
+    );
+    let calls = calls_named(&h, &t, "delegate_task").await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status, ToolCallStatus::Succeeded);
+    assert_eq!(
+        result_of(
+            &parent.requests_for(LEAD)[1],
+            calls[0].tool_call_id.as_str()
+        ),
+        "Verified."
+    );
+    child.inner.assert_done();
+}
+both!(lost_park_ack_does_not_repeat_the_handoff);

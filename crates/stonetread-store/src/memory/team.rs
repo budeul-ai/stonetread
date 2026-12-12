@@ -30,10 +30,25 @@ impl TeamStore for MemoryStore {
 
     fn save_team_checked<'a>(
         &'a self,
-        mut record: TeamRecord,
+        record: TeamRecord,
         news: Vec<ThreadNews>,
         plan: EventPlan<'a>,
         origin: Option<(&'a stonetread_core::RunId, u32)>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let origin =
+                origin.map(|(id, n)| (stonetread_core::RunRef::new(&record.thread, id), n));
+            self.save_team_for_run(record, news, plan, origin.as_ref().map(|(r, n)| (r, *n)))
+                .await
+        })
+    }
+
+    fn save_team_for_run<'a>(
+        &'a self,
+        mut record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        origin: Option<(&'a stonetread_core::RunRef, u32)>,
     ) -> StoreFuture<'a, bool> {
         Box::pin(async move {
             crate::checks::team_record(&record)?;
@@ -55,10 +70,14 @@ impl TeamStore for MemoryStore {
                 {
                     return Ok(false);
                 }
+                if let Some((run, attempt)) = origin {
+                    let row = world
+                        .scopes
+                        .get(&run.scope)
+                        .and_then(|s| s.rows.run(&run.run_id));
+                    crate::checks::team_writer(&record, row, attempt, now)?;
+                }
                 world.transact(&scope, now, |tx| {
-                    if let Some((id, attempt)) = origin {
-                        crate::checks::foreground_owner(tx.rows.run(id), attempt, tx.now)?;
-                    }
                     if !news.is_empty() {
                         tx.tell(plan, news)?;
                     }
