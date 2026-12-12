@@ -1386,7 +1386,7 @@ async fn starting_output(owned: &OwnedRun) -> Result<Shared, Exit> {
         shared.state = Some(state);
         shared.state_changed = true;
     } else {
-        shared.state = read(|| owned.store.inner().scope_state(thread)).await?;
+        shared.state = read(|| owned.store.scope_state(thread)).await?;
     }
     let activities = so_far.map_or(&[][..], |so_far| so_far.activities.as_slice());
     if !activities.is_empty() {

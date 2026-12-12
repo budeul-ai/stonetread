@@ -765,7 +765,7 @@ async fn granted_by(
     let query = GrantQuery::new()
         .agent(live.key().clone())
         .include_revoked();
-    let grants = read(|| live.store().inner().grants(&query)).await?;
+    let grants = read(|| live.store().grants(&query)).await?;
     Ok(grants
         .into_iter()
         .find(|found| found.id == grant)
@@ -801,12 +801,7 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
         Box::pin(subagents::resume(live)).await?;
     }
     let calls = read(|| {
-        crate::carrying::waiting_for(
-            live.store().inner(),
-            &live.owned.record,
-            live.key(),
-            takeover,
-        )
+        crate::carrying::waiting_for(live.store(), &live.owned.record, live.key(), takeover)
     })
     .await?;
     if calls.is_empty() {

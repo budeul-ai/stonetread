@@ -16,12 +16,12 @@ use stonetread_core::{
     Agent, AgentKey, Author, CancelTarget, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode,
     ExecutionScope, FinishedRun, Message, MessageId, MessageQuery, NewRun, ObserverError, Outcome,
     QuestionId, QuestionKind, QuestionQuery, QuestionRecord, QuestionStatus, Result, Role,
-    RunEvent, RunFinishedHandler, RunId, RunQuery, RunRef, RunStatus, Store, StoredRunRequest,
+    RunEvent, RunFinishedHandler, RunId, RunQuery, RunRef, RunStatus, StoredRunRequest,
     SubagentContext, SubagentEnd, SubagentParent, SubagentResult, SubagentSnapshot, SubagentTask,
     ThreadMoment, ToolCallId, ToolCallQuery, ToolCallStatus, ToolSpec,
 };
 
-use crate::body::Ownership;
+use crate::body::{Ownership, StoreReads};
 use crate::context::name_of;
 use crate::engine::Inner;
 use crate::run_loop::{Exit, Live, read};
@@ -371,7 +371,7 @@ async fn admit_one(
         if let Entry::Vacant(entry) = backgrounds.entry(child.seq) {
             let text = read(|| {
                 background(
-                    live.store().inner(),
+                    live.store(),
                     scope,
                     live.key(),
                     &live.owned.record.run_id,
@@ -461,7 +461,7 @@ fn child_request(live: &Live, child: &Child, background: Option<String>) -> NewR
 /// `[name] text`. `None` when there is nothing to copy. Read from stored rows only, so a child
 /// admitted again gets the same request.
 async fn background(
-    store: &dyn Store,
+    store: &StoreReads,
     scope: &ExecutionScope,
     agent: &AgentKey,
     run: &RunId,

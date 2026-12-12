@@ -72,8 +72,35 @@ pub mod tools {
 /// `ModelStream`, `ModelEvent`, `ModelError`, `ChatMessage`, ..).
 pub use stonetread_core::model;
 
-/// What a store is made of: implement [`Store`] with these (records, queries, writes and
-/// their outcomes; `MemoryStore` and `MysqlStore` implement it).
+/// Records, queries and write results for implementing [`Store`].
+///
+/// A wrapper can forward groups of methods to an existing store. Team support
+/// is optional and outside those groups. Forward [`Store::team_store`] explicitly
+/// to preserve it, or omit it to keep the default of `None`.
+///
+/// ```
+/// use stonetread::{MemoryStore, Runtime, Store, forward_store_methods};
+/// use stonetread::store::TeamStore;
+///
+/// struct Wrapped<S> {
+///     inner: S,
+/// }
+///
+/// impl<S: Store> Store for Wrapped<S> {
+///     forward_store_methods!((inner);
+///         event_writes, run_state, sweeps, observers, grants,
+///         thread_admin, reads, maintenance, event_pages
+///     );
+///
+///     fn team_store(&self) -> Option<&dyn TeamStore> {
+///         self.inner.team_store()
+///     }
+/// }
+///
+/// let store = Wrapped { inner: MemoryStore::new() };
+/// assert!(store.team_store().is_some());
+/// let builder = Runtime::builder().store(store);
+/// ```
 pub mod store {
     pub use stonetread_core::store::*;
     pub use stonetread_core::{TeamRecord, TeamStore};

@@ -924,21 +924,38 @@ async fn e15c_a_carrier_that_fails_is_not_replaced_and_its_call_never_runs() {
     assert_eq!(model.remaining(), 0);
 }
 
-#[tokio::test]
-async fn e17_two_approvals_in_one_step_are_both_approved_and_run_by_one_carrying_run() {
+crate::both!(e17_two_approvals_in_one_step_are_both_approved_and_run_by_one_carrying_run);
+async fn e17_two_approvals_in_one_step_are_both_approved_and_run_by_one_carrying_run(
+    backend: Backend,
+) {
     let (mail, sent) = send_mail();
     let (money, moved) = transfer();
     let model = ScriptedProvider::new()
         .then(mail_call().and_call("transfer", json!({"to": "kim", "amount": 500_000})))
         .then_text("둘 다 했습니다");
-    let h = Harness::agents(
-        1,
-        Parts::new(&model).agent(agent("a").tool(mail).tool(money).build().unwrap()),
-    )
-    .await;
+    let parts = Parts::new(&model).agent(agent("a").tool(mail).tool(money).build().unwrap());
+    let Some(h) = Harness::agents_on(backend, 1, parts).await else {
+        return;
+    };
+    // Isolate the waiting-call scan from the earlier sub-agent lookup and later history reads.
+    let waiting_reads = || {
+        let calls = h.a().store.calls();
+        let prepared = calls
+            .iter()
+            .rposition(|c| c.method == "prepare_run")
+            .unwrap();
+        calls[prepared + 1..]
+            .iter()
+            .map(|c| c.method)
+            .take_while(|m| !matches!(*m, "begin_step" | "start_tool_calls"))
+            .skip_while(|m| *m != "tool_calls")
+            .filter(|m| matches!(*m, "tool_calls" | "questions"))
+            .collect::<Vec<_>>()
+    };
     let t = thread("t");
     let asks = interrupted(&h, &t, "a").await;
     assert_eq!(asks.len(), 2);
+    assert_eq!(waiting_reads(), ["tool_calls"]);
     let r2 = h
         .a()
         .engine
@@ -955,6 +972,7 @@ async fn e17_two_approvals_in_one_step_are_both_approved_and_run_by_one_carrying
         .unwrap();
     assert_eq!(again.run_ref().run_id, r2.run_ref().run_id);
     r2.wait().await.unwrap();
+    assert_eq!(waiting_reads(), ["tool_calls", "questions"]);
     assert_eq!((sent.get(), moved.get()), (1, 1));
     let request = &model.requests()[1];
     let calls = {

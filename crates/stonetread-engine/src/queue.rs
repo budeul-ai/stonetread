@@ -710,8 +710,9 @@ async fn owed_closings(
     let Some(asking) = record.continues.clone() else {
         return Ok(Vec::new());
     };
+    let reads = StoreReads::new(inner.store.clone());
     let found = crate::carrying::waiting(
-        &*inner.store,
+        &reads,
         &run.scope,
         &record.agent,
         &[ToolCallStatus::Approved],

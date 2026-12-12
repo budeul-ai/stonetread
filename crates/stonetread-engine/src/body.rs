@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
-    AgentKey, CompactionRecord, Error, ExecutionScope, Grant, GrantLookup, JsonObject, MessageId,
-    MessageQuery, ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish, RunQuery, RunRecord,
-    RunRef, RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage, ToolCallId,
+    AgentKey, CompactionRecord, Error, ExecutionScope, Grant, GrantLookup, GrantQuery, JsonObject,
+    MessageId, MessageQuery, ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish, RunQuery,
+    RunRecord, RunRef, RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage, ToolCallId,
     ToolCallQuery, ToolCallRecord,
 };
 use tokio::sync::mpsc;
@@ -72,9 +72,19 @@ impl StoreReads {
         Self { store }
     }
 
-    /// The store itself, for the engine's own reads.
-    pub(crate) fn inner(&self) -> &dyn Store {
-        &*self.store
+    pub(crate) fn now(&self) -> StoreFuture<'_, time::UtcDateTime> {
+        self.store.now()
+    }
+
+    pub(crate) fn scope_state<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+    ) -> StoreFuture<'a, Option<Value>> {
+        self.store.scope_state(scope)
+    }
+
+    pub(crate) fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
+        self.store.grants(query)
     }
 
     /// A named conversation's row for a custom test body.

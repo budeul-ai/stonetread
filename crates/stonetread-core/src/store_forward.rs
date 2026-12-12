@@ -15,6 +15,8 @@ pub use time::UtcDateTime;
 /// first. Implement intercepted methods explicitly instead of forwarding their
 /// group. The groups are `event_writes`, `run_state`, `sweeps`, `observers`,
 /// `grants`, `thread_admin`, `reads`, `maintenance` and `event_pages`.
+/// [`Store::team_store`](crate::Store::team_store) is outside these groups.
+/// Forward it explicitly if the wrapper should expose the inner store's team support.
 #[macro_export]
 macro_rules! forward_store_methods {
     ($receiver:tt; $($group:ident),+ $(,)?) => {

@@ -9,9 +9,10 @@ use serde_json::Value;
 use stonetread_core::{
     AgentKey, AllowedBy, Answer, AnswerKind, Author, Error, ErrorCode, ExecutionScope, QuestionId,
     QuestionKind, QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunsOn,
-    Store, ToolCallQuery, ToolCallRecord, ToolCallStatus,
+    ToolCallQuery, ToolCallRecord, ToolCallStatus,
 };
 
+use crate::body::StoreReads;
 use crate::recheck::Recheck;
 use crate::sentences::{
     APPROVAL_EXPIRED, CLIENT_DID_NOT_ANSWER, CLIENT_STOPPED, CLIENT_WAITING, INPUT_EXPIRED,
@@ -72,7 +73,7 @@ impl Waiting {
 /// The agent's calls without a result in `statuses`, in call order, each with its blocking
 /// questions: two reads, however many calls there are (one when none waits).
 pub(crate) async fn waiting(
-    store: &dyn Store,
+    store: &StoreReads,
     thread: &ExecutionScope,
     agent: &AgentKey,
     statuses: &[ToolCallStatus],
@@ -113,7 +114,7 @@ pub(crate) async fn waiting(
 /// calls, and at a takeover the run's own `pending` calls and every `running` call (they are its
 /// doing: one run of a thread runs at a time).
 pub(crate) async fn waiting_for(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRecord,
     agent: &AgentKey,
     takeover: bool,

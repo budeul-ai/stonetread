@@ -46,7 +46,7 @@ impl Budget {
         let mut active = Duration::ZERO;
         let checking_at = Instant::now();
         let now = if settings.operation_timeout.is_some() {
-            Some(read(|| owned.store.inner().now()).await?)
+            Some(read(|| owned.store.now()).await?)
         } else {
             None
         };
