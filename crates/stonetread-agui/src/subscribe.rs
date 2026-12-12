@@ -192,9 +192,9 @@ impl Subscriptions {
         })
     }
 
-    /// api.md `shutdown()`: every subscription says why it closes (`stonetread.closing`, reason
-    /// `shutdown`) at its next poll and ends; every watch yields `Err(SHUT_DOWN)` once and ends;
-    /// `subscribe` and `watch` afterwards are `Err(SHUT_DOWN)`.
+    /// api.md `shutdown()`: subscriptions finish any prepared join snapshot, then say why
+    /// they close (`stonetread.closing`, reason `shutdown`) and end. Every watch yields
+    /// `Err(SHUT_DOWN)` once and ends. Later `subscribe` and `watch` calls are `Err(SHUT_DOWN)`.
     pub fn close(&self) {
         self.closed.cancel();
     }
@@ -695,8 +695,12 @@ impl Delivery {
             let mut yielded = false;
             // Whether the frames delivered leave a run open: where a closing stands.
             let mut open = false;
+            // A join (including an after that fell back to one) only reaches the closing
+            // cursor once its snapshot and open entities have all been sent. A plain
+            // after(n) already has the content at n and can stop during the reopen.
+            let joining = catch_up.iter().any(|frame| matches!(frame.event, Event::MessagesSnapshot(_)));
             for frame in catch_up {
-                if self.closed.is_cancelled() {
+                if !joining && self.closed.is_cancelled() {
                     for frame in self.closing(Closing::Shutdown, open, yielded).await {
                         yield Ok(frame);
                     }

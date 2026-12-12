@@ -213,12 +213,16 @@ async def test_shutdown_during_catch_up_uses_the_registered_cursor(
         first = delivery.send()
         assert first == await anext(stream)
         assert first.event["type"] == "RUN_STARTED" and first.seq is None
-        closing = await anext(stream)
-        assert closing.seq == before
+        rest = [frame async for frame in stream]
+        assert [frame.event["type"] for frame in rest] == [
+            "MESSAGES_SNAPSHOT", "STATE_SNAPSHOT", "RUN_FINISHED",
+            "RUN_STARTED", "CUSTOM", "RUN_FINISHED",
+        ]
+        assert [message["content"] for message in rest[0].event["messages"]] == ["before opening"]
+        assert [frame.seq for frame in rest] == [None, None, before, None, None, before]
+        closing = rest[-2]
         assert closing.event["name"] == "stonetread.closing"
         assert closing.event["value"] == {"reason": "shutdown", "lastEventSeq": before}
-        with pytest.raises(StopAsyncIteration):
-            await anext(stream)
 
 
 @pytest.mark.asyncio

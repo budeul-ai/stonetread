@@ -14,8 +14,8 @@ use stonetread_core::{
 };
 use support::scenarios::request_delete;
 use support::{
-    Backend, Log, approval, call, calling, check, events, json as as_json, subscriptions, to_end,
-    types, until,
+    Backend, Log, approval, call, calling, check, client, digest, events, json as as_json,
+    subscriptions, to_end, types, until,
 };
 
 /// x's run stored a call and ended waiting for its approval: the thread is idle with x's
@@ -474,35 +474,99 @@ async fn rv36_the_snapshot_json_is_camel_case(backend: Backend) {
     assert!(!json.to_string().contains("null"), "{json}");
 }
 
-/// rv37: `close()` before the first poll, for a `join` on a running thread and for an `after(n)`
-/// inside a run: the closing run with the start position, since the standard client refuses a
-/// response whose first event is not `RUN_STARTED`.
+/// rv37: `after(n)` already has the content at n. Even on shutdown before the first poll,
+/// the standard client requires the closing to start with a `RUN_STARTED`.
 async fn rv37_close_before_the_first_poll_sends_the_closing_run(backend: Backend) {
     let log = backend.log().await;
     streaming(&log).await;
+    let start = log.head().await - 1;
+    let (_tailer, pod) = subscriptions(&log.store);
+    let mut subscription = pod
+        .subscribe(&log.thread, Subscribe::after(start))
+        .await
+        .unwrap();
+    pod.close();
+    let frames = to_end(&mut subscription).await;
+    assert_eq!(types(&frames), ["RUN_STARTED", "CUSTOM", "RUN_FINISHED"]);
+    assert_eq!(
+        as_json(&frames[0].event)["runId"],
+        format!("catch-up {} {start}", log.thread)
+    );
+    assert_eq!(
+        closing_value(&frames[1]),
+        json!({ "reason": "shutdown", "lastEventSeq": start })
+    );
+    assert_eq!(frames[2].seq, Some(start));
+    check(&[], &events(&frames), false);
+}
+
+/// rv38: a joining client has no history. The shutdown cursor must cover exactly what
+/// it got, including the text still streaming when the snapshot was taken.
+async fn rv38_shutdown_finishes_a_join_before_advertising_its_cursor(backend: Backend) {
+    let log = backend.log().await;
+    streaming(&log).await;
     let head = log.head().await;
-    for at in [Subscribe::join(), Subscribe::after(head - 1)] {
-        let start = if at == Subscribe::join() {
-            head
-        } else {
-            head - 1
-        };
+    for already_sent in [0, 1, 4] {
         let (_tailer, pod) = subscriptions(&log.store);
-        let mut subscription = pod.subscribe(&log.thread, at).await.unwrap();
+        let mut subscription = pod.subscribe(&log.thread, Subscribe::join()).await.unwrap();
+        let mut frames = Vec::new();
+        for _ in 0..already_sent {
+            frames.push(subscription.next().await.unwrap().unwrap());
+        }
         pod.close();
-        let frames = to_end(&mut subscription).await;
-        assert_eq!(types(&frames), ["RUN_STARTED", "CUSTOM", "RUN_FINISHED"]);
+        frames.extend(to_end(&mut subscription).await);
+        let snapshot = client(&[], &events(&frames));
         assert_eq!(
-            as_json(&frames[0].event)["runId"],
-            format!("catch-up {} {start}", log.thread)
+            digest(snapshot.messages()),
+            [
+                ("u1".into(), "user:go".into()),
+                ("m1".into(), "assistant:Hel|".into())
+            ]
+            .into(),
+            "shutdown after {already_sent} frames"
         );
+        let last = frames.last().unwrap();
         assert_eq!(
-            closing_value(&frames[1]),
-            json!({ "reason": "shutdown", "lastEventSeq": start })
+            closing_value(last),
+            json!({ "reason": "shutdown", "lastEventSeq": head })
         );
-        assert_eq!(frames[2].seq, Some(start));
-        check(&[], &events(&frames), false);
+        assert_eq!(last.seq, Some(head));
+        check(&[], &events(&frames), true);
     }
+}
+
+/// rv39: a pruned cursor turns into a join. Reconnect to another process with its
+/// closing cursor and apply the next message to the snapshot.
+async fn rv39_shutdown_during_a_pruned_reconnect_keeps_the_history(backend: Backend) {
+    let log = backend.log().await;
+    log.person("u1", "before", "user:1").await;
+    let head = log.head().await;
+    assert_eq!(log.prune().await, head);
+    let (_tailer, pod) = subscriptions(&log.store);
+    let mut stream = pod
+        .subscribe(&log.thread, Subscribe::after(0))
+        .await
+        .unwrap();
+    let mut frames = vec![stream.next().await.unwrap().unwrap()];
+    log.person("u2", "after", "user:1").await;
+    pod.close();
+    frames.extend(to_end(&mut stream).await);
+    let first = client(&[], &events(&frames));
+    let cursor = frames.last().unwrap().seq.unwrap();
+    assert_eq!(cursor, head);
+    let (_tailer, other) = subscriptions(&log.second);
+    let mut resumed = other
+        .subscribe(&log.thread, Subscribe::after(cursor))
+        .await
+        .unwrap();
+    let rest = until(&mut resumed, log.head().await).await;
+    assert_eq!(rest[0].seq, Some(cursor + 1));
+    let reconnected = client(first.messages(), &events(&rest));
+    assert_eq!(
+        digest(reconnected.messages()),
+        digest(&log.conversation().await)
+    );
+    check(&[], &events(&frames), false);
 }
 
 on_both_stores!(
@@ -514,4 +578,6 @@ on_both_stores!(
     rv33_the_closing_frame_has_the_position_as_its_sse_id,
     rv36_the_snapshot_json_is_camel_case,
     rv37_close_before_the_first_poll_sends_the_closing_run,
+    rv38_shutdown_finishes_a_join_before_advertising_its_cursor,
+    rv39_shutdown_during_a_pruned_reconnect_keeps_the_history,
 );
