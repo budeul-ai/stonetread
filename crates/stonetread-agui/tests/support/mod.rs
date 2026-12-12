@@ -5,6 +5,7 @@
 
 pub mod engines;
 pub mod probe;
+pub mod scenarios;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -709,6 +710,27 @@ pub fn call(id: &str, name: &str, parent: &str, args: &[&str]) -> Vec<RunEvent> 
 
 // ---- reading streams ----
 
+/// What a screen that watched the thread from its first event holds: the whole log.
+pub async fn watched(log: &Log) -> Vec<Frame> {
+    let (_tailer, subscriptions) = subscriptions(&log.store);
+    let mut subscription = subscriptions
+        .subscribe(&log.thread, stonetread_core::Subscribe::beginning())
+        .await
+        .unwrap();
+    until(&mut subscription, log.head().await).await
+}
+
+/// The events written after `seq`, as JSON.
+pub async fn written_after(log: &Log, seq: u64) -> Vec<Value> {
+    log.store
+        .events(&log.thread, seq, None, 1_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|event| event.payload)
+        .collect()
+}
+
 /// Frames until one carries `seq` (a catch-up's last frame, or a stored event), 5 s at most.
 pub async fn until(subscription: &mut Subscription, seq: u64) -> Vec<Frame> {
     let mut frames = Vec::new();
@@ -928,6 +950,13 @@ pub fn digest(messages: &[ag_ui::Message]) -> BTreeMap<String, String> {
             (message.id().as_str().to_owned(), shown)
         })
         .collect()
+}
+
+pub fn object(value: Value) -> stonetread_core::JsonObject {
+    let Value::Object(object) = value else {
+        panic!("expected a JSON object")
+    };
+    object
 }
 
 /// The JSON of an event.

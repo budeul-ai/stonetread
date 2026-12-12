@@ -1,38 +1,34 @@
-//! `ToolExecutor`: a step's calls, carrying on, running tools side by side, toolset
-//! calls, the unknown rules.
+//! Orchestrate new, approved and interrupted tool calls. The authorization module
+//! evaluates gate terms, and execution owns parallel batches and cancellation.
+
+mod authorization;
+mod execution;
 
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32};
 
-use futures::stream::FuturesUnordered;
-use futures::{FutureExt, StreamExt};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use stonetread_core::{
-    AllowedBy, Ask, Author, GateError, GrantId, GrantLookup, GrantQuery, Message, MessageId,
-    PermissionDecision, PostQuestion, Question, QuestionId, QuestionKind, QuestionQuery,
-    QuestionStatus, RunEvent, RunId, RunRecord, RunsOn, ToolCall, ToolCallId, ToolCallQuery,
-    ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolContext,
-    ToolContextParts, ToolHost, ToolPreparation, ToolsetCall, ToolsetCallError, split_toolset_tool,
+    AllowedBy, Ask, Author, GrantId, GrantQuery, Message, MessageId, QuestionKind, QuestionStatus,
+    RunEvent, RunId, RunRecord, RunsOn, ToolCallId, ToolCallRecord, ToolCallStart, ToolCallStatus,
+    ToolCallUpdate, ToolContext, ToolContextParts, ToolHost, ToolPreparation, split_toolset_tool,
 };
 
 use crate::assemble::CallKind;
 use crate::body::Ownership;
 use crate::carrying::{self, Approval, Next, Waiting};
-use crate::gates::{Decision, combine};
+use crate::gates::Decision;
 use crate::limits;
 use crate::questions::{self, CallShown};
 use crate::recheck;
 use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
-    PERMISSION_NOT_CHECKED, RESULT_UNKNOWN, RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_GRANT_GONE,
-    TOOL_CRASHED, asked, gate_refused, invalid_arguments, no_such_tool, tool_error, tool_said,
-    tool_stopped, toolset_error,
+    RESULT_UNKNOWN, gate_refused, invalid_arguments, no_such_tool, tool_error, tool_said,
 };
-use crate::skills::SkillShelf;
-use crate::tool_host::Host;
+
+use authorization::Authorization;
+pub(crate) use authorization::gate_call;
+use execution::run_calls;
 
 /// A call as one step stored it.
 #[derive(Debug, Clone)]
@@ -108,33 +104,33 @@ pub(crate) fn parse_arguments(arguments: &str) -> Result<Value, String> {
 #[derive(Clone)]
 pub(crate) struct Exec {
     pub(crate) message_seq: u64,
-    pub(crate) key: ToolCallId,
+    key: ToolCallId,
     pub(crate) name: String,
-    pub(crate) arguments: String,
-    pub(crate) args: Value,
+    arguments: String,
+    args: Value,
     pub(crate) kind: CallKind,
     pub(crate) runs_on: RunsOn,
     pub(crate) allowed_by: AllowedBy,
     pub(crate) grant_id: Option<GrantId>,
     /// A start of a call whose result was unknown.
-    pub(crate) retry: bool,
+    retry: bool,
     /// The call's `retries` once this start is made.
-    pub(crate) retries: u8,
-    pub(crate) requested_by: Option<Author>,
+    retries: u8,
+    requested_by: Option<Author>,
     pub(crate) approved_by: Option<Author>,
-    pub(crate) input: Option<Value>,
+    input: Option<Value>,
     pub(crate) account: Option<String>,
     pub(crate) owner: Option<Author>,
     pub(crate) toolset: Option<String>,
     /// For a grant start: the question to ask when the grant is gone (`input`, the ask).
-    pub(crate) ask: Option<(bool, Ask)>,
+    ask: Option<(bool, Ask)>,
     /// What the tool said when it could not tell whether an earlier start took effect: it
     /// follows every sentence written about the call while its result stays unknown (D31).
-    pub(crate) said: Option<String>,
+    said: Option<String>,
     /// The gate and body of this attempt share one argument binding.
-    pub(crate) preparation: ToolPreparation,
+    preparation: ToolPreparation,
     /// The effective authorization this attempt must match, or the one it just obtained.
-    pub(crate) authorization: Option<String>,
+    authorization: Option<Authorization>,
 }
 
 impl Exec {
@@ -192,7 +188,8 @@ impl Exec {
     }
 
     /// From a stored call: its arguments, how it was allowed, the current code of its tool.
-    fn of_record(live: &Live, call: &ToolCallRecord, requested_by: Option<Author>) -> Self {
+    fn of_record(live: &Live, waiting: &Waiting, requested_by: Option<Author>) -> Self {
+        let call = &waiting.call;
         let args = parse_arguments(&call.arguments)
             .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
         let mut exec = Self::new(
@@ -203,6 +200,14 @@ impl Exec {
         );
         exec.allowed_by = call.allowed_by.unwrap_or(AllowedBy::Gate);
         exec.grant_id = call.grant_id;
+        if (call.status == ToolCallStatus::Approved || exec.allowed_by == AllowedBy::Approval)
+            && let Some(answered) = waiting.latest(QuestionStatus::Answered)
+        {
+            // The tool call itself stores only the account label. The question also records
+            // the identity that was entitled to approve the call at the time.
+            exec.owner.clone_from(&answered.body.account_owner);
+            exec.authorization = Authorization::from_waiting(waiting, answered);
+        }
         exec.retries = call.retries;
         exec.said = carrying::said(call).map(str::to_owned);
         // The account the call was made on, which the re-check compares with today's (Q3).
@@ -210,7 +215,7 @@ impl Exec {
         exec
     }
 
-    pub(crate) fn shown(&self) -> CallShown<'_> {
+    fn shown(&self) -> CallShown<'_> {
         CallShown {
             id: &self.key,
             tool: &self.name,
@@ -218,19 +223,11 @@ impl Exec {
             toolset: self.toolset.as_deref(),
             account: self.account.as_deref(),
             account_owner: self.owner.as_ref(),
-            authorization: self.authorization.as_deref(),
+            authorization: self
+                .authorization
+                .as_ref()
+                .and_then(Authorization::fingerprint),
         }
-    }
-
-    pub(crate) fn authorization_for(&self, decision: &Decision) -> Option<String> {
-        let checked = self.preparation.fingerprint()?;
-        let terms = match decision {
-            Decision::Open => (false, None),
-            Decision::Ask { input, ask, .. } => (*input, Some(ask)),
-            Decision::Deny(_) => return None,
-        };
-        let encoded = serde_json::to_vec(&(self.key.as_str(), checked, terms)).ok()?;
-        Some(hex::encode(Sha256::digest(encoded)))
     }
 
     fn start(&self) -> ToolCallStart {
@@ -249,7 +246,7 @@ impl Exec {
 }
 
 /// A tool's context.
-pub(crate) fn tool_context(
+fn tool_context(
     live: &Live,
     exec: &Exec,
     approved_by: Option<Author>,
@@ -270,115 +267,6 @@ pub(crate) fn tool_context(
     parts.host = host;
     parts.preparation = exec.preparation.clone();
     ToolContext::new(parts)
-}
-
-/// A gate timing out is a refused tool call. Cancellation and lost ownership
-/// still stop the surrounding run.
-async fn await_gate(
-    live: &Live,
-    gate: impl std::future::Future<Output = Result<PermissionDecision, GateError>>,
-) -> Result<Result<PermissionDecision, GateError>, Exit> {
-    match crate::run_loop::hooked(&live.owned.signals, gate).await {
-        Err(Exit::Failed(error))
-            if error.code() == stonetread_core::ErrorCode::AgentSetupFailed =>
-        {
-            Ok(Err(GateError::new("the gate timed out")))
-        }
-        other => other,
-    }
-}
-
-/// The call's own gate and the application's, combined. The application's
-/// is not called when the own gate refuses.
-pub(crate) async fn gate_call(
-    live: &Live,
-    exec: &Exec,
-    approved_by: Option<Author>,
-) -> Result<Decision, Exit> {
-    // An account the store cannot hold cannot be judged.
-    if exec.runs_on == RunsOn::Toolset
-        && exec
-            .account
-            .as_deref()
-            .is_some_and(|label| stonetread_core::limits::check_toolset_account(label).is_err())
-    {
-        return Ok(Decision::Deny(PERMISSION_NOT_CHECKED.to_owned()));
-    }
-    let cx = tool_context(live, exec, approved_by, None);
-    let may_ask = matches!(exec.kind, CallKind::Server(_) | CallKind::Toolset { .. });
-    let app_gate = live.parts.gate.is_some();
-    let check = move |kind: &CallKind, args: &Value, ctx: &ToolContext| {
-        std::panic::catch_unwind(AssertUnwindSafe(|| match kind {
-            CallKind::Server(tool) if app_gate => tool.check_before_app_gate(args, ctx),
-            CallKind::Server(tool) => tool.check_for_attempt(args, ctx),
-            CallKind::Toolset { toolset, tool } => toolset.gate(tool, ctx),
-            _ => PermissionDecision::Open,
-        }))
-        .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))
-    };
-    let own = if may_ask && live.owned.signals.hook_timeout().is_some() {
-        let kind = exec.kind.clone();
-        let args = exec.args.clone();
-        let ctx = cx.clone();
-        let checking = tokio::task::spawn_blocking(move || check(&kind, &args, &ctx));
-        await_gate(live, async {
-            checking
-                .await
-                .map_err(|_| GateError::new("the gate did not return"))
-        })
-        .await?
-        .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))
-    } else {
-        check(&exec.kind, &exec.args, &cx)
-    };
-    if matches!(own, PermissionDecision::Deny(_)) {
-        return Ok(combine(own, None, may_ask));
-    }
-    let app = match &live.parts.gate {
-        None => None,
-        Some(gate) => {
-            let mut call =
-                ToolCall::new(exec.key.clone(), exec.name.clone(), exec.arguments.clone())
-                    .runs_on(exec.runs_on);
-            call.toolset.clone_from(&exec.toolset);
-            call.account.clone_from(&exec.account);
-            call.account_owner.clone_from(&exec.owner);
-            // The application's gate cannot hold a stop.
-            Some(
-                await_gate(live, async {
-                    AssertUnwindSafe(async { gate(call, cx.clone()).await })
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|_| Err(GateError::new("the gate panicked")))
-                })
-                .await?,
-            )
-        }
-    };
-    let mut own = own;
-    let mut app = app;
-    // The tool already described the defaults if it requested approval itself.
-    if !matches!(own, PermissionDecision::Approval(_))
-        && let (CallKind::Server(tool), Some(Ok(PermissionDecision::Approval(ask)))) =
-            (&exec.kind, &mut app)
-    {
-        tool.show_defaults(&exec.args, &mut ask.message);
-    }
-    if own.asks()
-        && app
-            .as_ref()
-            .is_some_and(|decision| matches!(decision, Ok(gate) if gate.asks()))
-    {
-        // An unspecified expiry means the runtime default for that individual gate.
-        for gate in
-            std::iter::once(&mut own).chain(app.as_mut().and_then(|value| value.as_mut().ok()))
-        {
-            if let PermissionDecision::Input(ask) | PermissionDecision::Approval(ask) = gate {
-                ask.expires_in = ask.expires_in.or(live.question_timeout());
-            }
-        }
-    }
-    Ok(combine(own, app, may_ask))
 }
 
 /// Updates and their events for one `update_tool_calls`.
@@ -614,15 +502,7 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
             }
             _ => None,
         };
-        let mut decision = gate_call(live, &exec, None).await?;
-        exec.authorization = exec.authorization_for(&decision);
-        if !matches!(decision, Decision::Deny(_))
-            && exec.preparation.fingerprint().is_some()
-            && exec.authorization.is_none()
-        {
-            decision = Decision::Deny(PERMISSION_NOT_CHECKED.to_owned());
-        }
-        match decision {
+        match exec.first_decision(live).await? {
             Decision::Deny(reason) => {
                 let content = gate_refused(&reason);
                 // A label the store cannot hold is not written (it is why the call is refused).
@@ -664,27 +544,13 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
     batch.write(live).await?;
     // Step 3: a remembered approval is looked up before asking.
     for (mut exec, input, ask, joint) in asks {
-        if !input && let Some(offer) = ask.offer() {
-            let lookup = GrantLookup {
-                agent: live.key().clone(),
-                key: offer.key.clone(),
-                account: exec.account.clone(),
-                requested_by: requested_by.clone(),
-                scope: live.owned.record.scope.clone(),
-            };
-            if let Some(grant) = read(|| live.store().find_grant(&lookup))
-                .await?
-                .filter(|grant| {
-                    crate::gates::grant_covers(exec.account.as_deref(), joint, offer, grant)
-                })
-            {
-                exec.allowed_by = AllowedBy::Grant;
-                exec.grant_id = Some(grant.id);
-                exec.approved_by = Some(grant.granted_by);
-                exec.ask = Some((input, ask));
-                open.push(exec);
-                continue;
-            }
+        if let Some(grant) = exec.matching_grant(live, input, &ask, joint).await? {
+            exec.allowed_by = AllowedBy::Grant;
+            exec.grant_id = Some(grant.id);
+            exec.approved_by = Some(grant.granted_by);
+            exec.ask = Some((input, ask));
+            open.push(exec);
+            continue;
         }
         live.finish_questions.push(questions::gate_question(
             &exec.shown(),
@@ -730,470 +596,6 @@ fn choices_of(args: &Value) -> Vec<String> {
             .map(str::to_owned)
             .collect()
     })
-}
-
-/// One `start_tool_calls` for these calls, read by what was asked. Returns the calls to run.
-async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit> {
-    if execs.is_empty() {
-        return Ok(Vec::new());
-    }
-    // No call is moved to `running` by a run that is stopped or near the end of its lease.
-    crate::run_loop::may_start(live)?;
-    let answers = live
-        .owned
-        .port
-        .start_tool_calls(execs.iter().map(Exec::start).collect())
-        .await?;
-    let timeout = live.question_timeout();
-    let mut run = Vec::new();
-    let mut batch = Batch::default();
-    for (exec, answer) in execs.into_iter().zip(answers) {
-        match answer {
-            ToolCallStarted::Started => run.push(exec),
-            ToolCallStarted::GrantGone | ToolCallStarted::WrongStatus(ToolCallStatus::Pending)
-                if exec.allowed_by == AllowedBy::Grant && !exec.retry =>
-            {
-                // The grant is gone: the call asks after all.
-                if let Some((input, ask)) = &exec.ask {
-                    let question = questions::gate_question(
-                        &exec.shown(),
-                        ask,
-                        *input,
-                        exec.requested_by.as_ref(),
-                        timeout,
-                    );
-                    live.finish_questions.push(question);
-                }
-            }
-            // Only a retry the engine did not count reaches this: its own reads never start a
-            // call that was retried once, and a second engine that raced it is fenced out
-            // before the store would say so. The contract allows the answer (S4), so it is
-            // handled.
-            ToolCallStarted::RetryUsed if exec.retry => {
-                let content = tool_said(RESULT_UNKNOWN_AFTER_RETRY, exec.said.as_deref());
-                batch.unknown(live, &exec.key, content, None);
-            }
-            ToolCallStarted::GrantGone if exec.retry => {
-                // Started once, not again: the remembered approval is gone.
-                let content = tool_said(RESULT_UNKNOWN_GRANT_GONE, exec.said.as_deref());
-                batch.unknown(live, &exec.key, content, None);
-            }
-            ToolCallStarted::WrongStatus(ToolCallStatus::Unknown) if exec.retry => {
-                // A read-back cannot tell `RetryUsed` from `GrantGone`: the row can.
-                let query =
-                    ToolCallQuery::new(&live.owned.record.scope).ids(vec![exec.key.clone()]);
-                let row = read(|| live.store().tool_calls(&query)).await?;
-                let content = match row.first() {
-                    // As `RetryUsed` above: only a retry the engine did not count.
-                    Some(call) if call.retries >= 1 => RESULT_UNKNOWN_AFTER_RETRY,
-                    _ if exec.allowed_by == AllowedBy::Grant => RESULT_UNKNOWN_GRANT_GONE,
-                    _ => RESULT_UNKNOWN,
-                };
-                batch.unknown(
-                    live,
-                    &exec.key,
-                    tool_said(content, exec.said.as_deref()),
-                    None,
-                );
-            }
-            // Someone else moved the call: a stop, another run.
-            _ => {}
-        }
-    }
-    batch.write(live).await?;
-    Ok(run)
-}
-
-/// Starts batches within the configured parallelism and collects their results, applying the unknown rules to
-/// those that end without one (and running again what they start).
-async fn run_calls(live: &mut Live, execs: Vec<Exec>) -> Result<(), Exit> {
-    let mut waiting = std::collections::VecDeque::from(execs);
-    let limit = live.owned.settings.max_parallel_tools.unwrap_or(usize::MAX);
-    while !waiting.is_empty() {
-        let batch = waiting.drain(..limit.min(waiting.len())).collect();
-        let started = start_all(live, batch).await?;
-        let (asks, others): (Vec<Exec>, Vec<Exec>) = started
-            .into_iter()
-            .partition(|exec| matches!(exec.kind, CallKind::AskUser { .. }));
-        waiting.extend(run_batch(live, others, &asks).await?);
-    }
-    if live.owned.signals.is_cancelled() {
-        return Err(Exit::Cancelled);
-    }
-    Ok(())
-}
-
-/// `ask_user` without waiting: the question, its card and the call's "asked" result in one
-/// write.
-async fn post_ask_user(live: &Live, exec: &Exec) -> Result<(), Exit> {
-    if live.owned.signals.is_cancelled() {
-        // After a stop no question is asked.
-        let mut batch = Batch::default();
-        let content = tool_error(crate::sentences::STOPPED_NO_QUESTION);
-        batch.result(
-            live,
-            &exec.key,
-            (ToolCallStatus::Running, ToolCallStatus::Failed),
-            content.clone(),
-            Some(content),
-            None,
-        );
-        return batch.write(live).await;
-    }
-    let id = QuestionId::posted(&exec.key, 1);
-    let query = QuestionQuery::new(&live.owned.record.scope).ids(vec![id.clone()]);
-    if !read(|| live.store().questions(&query)).await?.is_empty() {
-        // Run again: the question stands as it is; only the call's result is written.
-        let mut batch = Batch::default();
-        batch.result(
-            live,
-            &exec.key,
-            (ToolCallStatus::Running, ToolCallStatus::Succeeded),
-            asked(&id),
-            None,
-            None,
-        );
-        return batch.write(live).await;
-    }
-    let question = Question::new(exec.args["question"].as_str().unwrap_or_default())
-        .choices(choices_of(&exec.args));
-    let new = questions::posted(
-        &exec.key,
-        1,
-        &question,
-        exec.requested_by.as_ref(),
-        live.question_timeout(),
-    );
-    let card = questions::card(&new.question_id, &live.author);
-    let card_event = RunEvent::QuestionCard {
-        question: Box::new(questions::as_pending(
-            &new,
-            live.key(),
-            &live.owned.record.run_id,
-        )),
-        status: QuestionStatus::Pending,
-    };
-    let (message, result_event) = result_message(live, &exec.key, asked(&new.question_id));
-    let mut result = update(
-        &exec.key,
-        ToolCallStatus::Running,
-        ToolCallStatus::Succeeded,
-    );
-    result.result = Some(message);
-    live.owned
-        .port
-        .post_question(
-            PostQuestion {
-                question: new,
-                card,
-                result: Some(result),
-                events: Vec::new(),
-            },
-            vec![card_event, result_event],
-        )
-        .await?;
-    Ok(())
-}
-
-/// What a tool's task came back with.
-enum Ran {
-    Content {
-        succeeded: bool,
-        content: String,
-    },
-    /// The tool said it stopped, with what it said.
-    Stopped(String),
-    /// Its result is unknown, with what the tool said when it could not tell (D31).
-    Unknown(Option<String>),
-}
-
-fn spawn_call(
-    live: &Live,
-    call: impl std::future::Future<Output = Ran> + Send + 'static,
-) -> tokio::task::JoinHandle<Ran> {
-    let timeout = live.owned.settings.tool_timeout;
-    tokio::spawn(
-        crate::run_loop::RUN_DATA.scope(live.parts.data.clone(), async move {
-            if let Some(timeout) = timeout {
-                tokio::time::timeout(timeout, call)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Ran::Unknown(Some("the tool exceeded its execution timeout".into()))
-                    })
-            } else {
-                call.await
-            }
-        }),
-    )
-}
-
-fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
-    let host: Arc<dyn ToolHost> = Arc::new(Host {
-        port: live.owned.port.clone(),
-        shared: live.shared.clone(),
-        author: live.author.clone(),
-        agent: live.key().clone(),
-        run: live.owned.record.run_id.clone(),
-        // The requester of the call's run, which a carried call's tool also sees.
-        requested_by: exec.requested_by.clone(),
-        question_timeout: live.question_timeout(),
-        posted: AtomicU32::new(0),
-        signals: live.owned.signals.clone(),
-        store: live.owned.store.clone(),
-        thread: live.owned.record.scope.clone(),
-        told_reserved: AtomicBool::new(false),
-    });
-    let cx = tool_context(live, exec, exec.approved_by.clone(), Some(host));
-    let args = exec.args.clone();
-    match &exec.kind {
-        CallKind::Server(tool) => {
-            let tool = tool.clone();
-            spawn_call(live, async move {
-                match tool.call_for_attempt(cx, args).await {
-                    Ok(output) => Ran::Content {
-                        succeeded: true,
-                        content: output.content,
-                    },
-                    Err(error) if error.is_stopped() => Ran::Stopped(error.message().to_owned()),
-                    // The tool cannot tell whether it took effect: `unknown` without a result,
-                    // and the unknown rules at once, as for a toolset's.
-                    Err(error) if error.is_unknown() => {
-                        tracing::warn!(message = %error.message(), "a tool's result is unknown");
-                        Ran::Unknown(Some(error.message().to_owned()))
-                    }
-                    Err(error) => Ran::Content {
-                        succeeded: false,
-                        content: tool_error(error.message()),
-                    },
-                }
-            })
-        }
-        CallKind::Toolset { toolset, tool } => {
-            let toolset = toolset.clone();
-            let call = ToolsetCall {
-                tool: tool.name().to_owned(),
-                arguments: args,
-            };
-            spawn_call(live, async move {
-                match toolset.call(call, &cx).await {
-                    Ok(output) => Ran::Content {
-                        succeeded: !output.is_error,
-                        content: output.content,
-                    },
-                    Err(ToolsetCallError::Unknown(message)) => {
-                        tracing::warn!(%message, "a toolset call has no answer; its result is unknown");
-                        Ran::Unknown(None)
-                    }
-                    Err(error) => Ran::Content {
-                        succeeded: false,
-                        content: toolset_error(
-                            error
-                                .code()
-                                .unwrap_or(stonetread_core::ErrorCode::ToolsetUnavailable),
-                            error.message(),
-                        ),
-                    },
-                }
-            })
-        }
-        CallKind::ReadSkill | CallKind::ReadSkillFile => {
-            let shelf = SkillShelf {
-                skills: live.agent.skills().to_vec(),
-                snapshots: live.snapshot.skills.clone(),
-                shared: live.shared.clone(),
-            };
-            let file = matches!(exec.kind, CallKind::ReadSkillFile);
-            spawn_call(live, async move {
-                let read = if file {
-                    shelf.read_skill_file(&args)
-                } else {
-                    shelf.read_skill(&args).await
-                };
-                Ran::Content {
-                    succeeded: read.found,
-                    content: read.content,
-                }
-            })
-        }
-        CallKind::Client | CallKind::AskUser { .. } | CallKind::Missing => {
-            let content = no_such_tool(&exec.name);
-            spawn_call(live, async move {
-                Ran::Content {
-                    succeeded: false,
-                    content,
-                }
-            })
-        }
-    }
-}
-
-/// Runs calls side by side, each in its own task, writing each result as it comes. Returns the calls to start again under the same parallelism limit.
-// One select over the tasks, the stop's grace and the loss; then the outcome table.
-#[allow(clippy::too_many_lines)]
-async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<Vec<Exec>, Exit> {
-    let signals = live.owned.signals.clone();
-    let mut running = FuturesUnordered::new();
-    let mut aborts = Tasks(HashMap::new());
-    for (index, exec) in execs.iter().enumerate() {
-        let handle = spawn(live, exec);
-        aborts.0.insert(index, handle.abort_handle());
-        running.push(async move { (index, handle.await) });
-    }
-    for exec in asks {
-        post_ask_user(live, exec).await?;
-    }
-    if execs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut again = Vec::new();
-    let mut grace_until: Option<tokio::time::Instant> = None;
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = signals.lost() => {
-                // The tools' token fired with the loss: they get the grace to see it, then what
-                // still runs is dropped with the batch. Nothing of theirs is written.
-                let _ = tokio::time::timeout(live.parts.cancel_grace, async {
-                    while running.next().await.is_some() {}
-                })
-                .await;
-                return Err(Exit::Lost);
-            }
-            () = signals.cancelled(), if grace_until.is_none() => {
-                // A stop: the tools see `cx.cancelled()` and get the grace.
-                grace_until = Some(tokio::time::Instant::now() + live.parts.cancel_grace);
-                continue;
-            }
-            () = tokio::time::sleep_until(grace_until.unwrap_or_else(tokio::time::Instant::now)), if grace_until.is_some() => {
-                // Still running after the grace: dropped; the finish makes them unknown.
-                for index in aborts.0.keys() {
-                    live.unfinished_calls.push(execs[*index].key.clone());
-                }
-                return Err(Exit::Cancelled);
-            }
-            next = running.next() => next,
-        };
-        let Some((index, joined)) = next else { break };
-        aborts.0.remove(&index);
-        let exec = &execs[index];
-        let ran = match joined {
-            Ok(ran) => ran,
-            Err(error) if error.is_panic() => {
-                // The effect is unknown, and the model is told so; no retry question.
-                tracing::warn!(
-                    thread = %live.owned.record.scope,
-                    run = %live.owned.record.run_id,
-                    tool = %exec.name,
-                    call = %exec.key,
-                    "a tool panicked; its call failed"
-                );
-                Ran::Content {
-                    succeeded: false,
-                    content: TOOL_CRASHED.to_owned(),
-                }
-            }
-            Err(_) => continue,
-        };
-        let written = match ran {
-            Ran::Content { succeeded, content } => {
-                let status = if succeeded {
-                    ToolCallStatus::Succeeded
-                } else {
-                    ToolCallStatus::Failed
-                };
-                let mut batch = Batch::default();
-                let error = (!succeeded).then(|| content.clone());
-                let activated = if succeeded && matches!(exec.kind, CallKind::ReadSkill) {
-                    exec.args["name"].as_str().map(str::to_owned)
-                } else {
-                    None
-                };
-                batch.ran(live, exec, status, content, error);
-                let written = batch.write(live).await;
-                if written.is_ok()
-                    && let Some(name) = activated
-                {
-                    live.table.read_succeeded(&name);
-                }
-                written
-            }
-            Ran::Stopped(message) => {
-                let mut batch = Batch::default();
-                if message.is_empty() {
-                    // No result: the model reads the stand-in (6.3).
-                    batch.change(update(
-                        &exec.key,
-                        ToolCallStatus::Running,
-                        ToolCallStatus::Cancelled,
-                    ));
-                } else {
-                    // What the tool said reaches the model. It ran and
-                    // came back, so its result says who let it through (the review of
-                    // 2026-11-17, item 2).
-                    batch.ran(
-                        live,
-                        exec,
-                        ToolCallStatus::Cancelled,
-                        tool_stopped(&message),
-                        Some(message),
-                    );
-                }
-                batch.write(live).await
-            }
-            Ran::Unknown(said) => {
-                let mut batch = Batch::default();
-                // What the tool said is the call's `error` (D31).
-                batch.change(ToolCallUpdate {
-                    error: said.clone(),
-                    ..update(&exec.key, ToolCallStatus::Running, ToolCallStatus::Unknown)
-                });
-                match batch.write(live).await {
-                    Ok(()) if !signals.is_cancelled() => {
-                        let this_run = live.owned.record.clone();
-                        let exec = Exec {
-                            said,
-                            ..exec.clone()
-                        };
-                        match unknown_rules(live, &exec, Some(&this_run)).await {
-                            Ok(next) => {
-                                again.extend(next);
-                                Ok(())
-                            }
-                            Err(exit) => Err(exit),
-                        }
-                    }
-                    other => other,
-                }
-            }
-        };
-        if let Err(exit) = written {
-            if matches!(exit, Exit::Cancelled) && signals.is_cancelled() {
-                // Continue settling siblings: completions within the normal cancellation
-                // grace are written, and those still running are closed by the run finish.
-                continue;
-            }
-            if matches!(exit, Exit::Lost) {
-                let _ = tokio::time::timeout(live.parts.cancel_grace, async {
-                    while running.next().await.is_some() {}
-                })
-                .await;
-            }
-            return Err(exit);
-        }
-    }
-    Ok(again)
-}
-
-/// The tool tasks of one batch: aborted when the batch ends, however it ends (the body returns,
-/// is aborted at the shutdown deadline, is lost, or panics).
-struct Tasks(HashMap<usize, tokio::task::AbortHandle>);
-
-impl Drop for Tasks {
-    fn drop(&mut self) {
-        for abort in self.0.values() {
-            abort.abort();
-        }
-    }
 }
 
 /// The unknown rules for a call that is `unknown` and has no result, decided by
@@ -1377,12 +779,7 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
         let call = &waiting.call;
         let made = asking_run(live, &mut runs, &call.run_id).await?.cloned();
         let requested_by = made.as_ref().and_then(crate::plans::requester);
-        let mut exec = Exec::of_record(live, call, requested_by);
-        if exec.allowed_by == AllowedBy::Approval {
-            exec.authorization = waiting
-                .latest(QuestionStatus::Answered)
-                .and_then(|question| question.body.authorization_fingerprint.clone());
-        }
+        let mut exec = Exec::of_record(live, &waiting, requested_by);
         exec.input = waiting.original_input().map_err(Exit::Failed)?;
         exec.approved_by = waiting.answered_by();
         if exec.approved_by.is_none() {
@@ -1419,11 +816,12 @@ async fn carry_approved(
     }
     let mut refusals = Batch::default();
     let mut to_start = Vec::new();
-    for (Waiting { call, .. }, approval) in approved {
+    for (waiting, approval) in approved {
+        let call = &waiting.call;
         let asking = asking_run(live, runs, &call.run_id).await?.cloned();
         let mut exec = Exec::of_record(
             live,
-            &call,
+            &waiting,
             asking.as_ref().and_then(crate::plans::requester),
         );
         exec.allowed_by = AllowedBy::Approval;
@@ -1433,9 +831,8 @@ async fn carry_approved(
             exec.retries = 1;
         }
         exec.input = approval.input;
-        exec.authorization = approval.authorization;
         let found = recheck::recheck(live, &mut exec, asking.as_ref()).await?;
-        match carrying::approved_refused(found, &call) {
+        match carrying::approved_refused(found, call) {
             None => to_start.push(exec),
             Some((status, content, error)) => refusals.result(
                 live,

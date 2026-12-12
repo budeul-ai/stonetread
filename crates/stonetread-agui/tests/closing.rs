@@ -12,6 +12,7 @@ use stonetread_agui::Frame;
 use stonetread_core::{
     Author, ErrorCode, ExecutionScope, RememberOffer, RunEvent, RunStatus, RunsOn, Subscribe,
 };
+use support::scenarios::request_delete;
 use support::{
     Backend, Log, approval, call, calling, check, events, json as as_json, subscriptions, to_end,
     types, until,
@@ -21,21 +22,8 @@ use support::{
 /// interrupt open.
 async fn x_waits_for_an_approval(log: &Log) {
     log.person("u1", "delete /tmp/x", "user:1").await;
-    let mut x = log.start("r1", "x").await;
-    let (message, new) = calling("m1", "", "c1", "delete_file", "{}", RunsOn::Server);
-    log.step(
-        &mut x,
-        vec![message],
-        vec![new],
-        &call("c1", "delete_file", "m1", &["{}"]),
-    )
-    .await;
-    log.finish(
-        x,
-        RunStatus::Interrupted,
-        vec![approval("c1", "delete_file")],
-    )
-    .await;
+    let x = log.start("r1", "x").await;
+    request_delete(log, x, "m1", approval("c1", "delete_file")).await;
 }
 
 /// A run that has sent some text and is still running.

@@ -656,8 +656,7 @@ async fn the_compaction_summary_stands_in_for_what_it_covers() {
     )
     .await;
     let t = thread("t");
-    let messages: Vec<Message> = (1..=10).map(|i| said("minsu", &format!("m{i}"))).collect();
-    h.a().engine.append(&t, messages).await.unwrap();
+    thread_of(&h, &t, 10).await;
     h.a()
         .engine
         .run(ask(&t, "a"))

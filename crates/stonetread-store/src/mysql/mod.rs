@@ -485,17 +485,11 @@ impl Store for MysqlStore {
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, ResponseRecorded> {
         Box::pin(async move {
-            crate::checks::input(&input)?;
-            let request = crate::rules::response_candidate(&input, agent, candidate_run_id)?;
-            self.retry(|| {
-                Box::pin(input::record_response(
-                    self,
-                    input.clone(),
-                    request.clone(),
-                    plan,
-                ))
-            })
-            .await
+            let mut input = input;
+            let response =
+                crate::receipt::ResponseInput::prepare(&mut input, agent, candidate_run_id)?;
+            self.retry(|| Box::pin(input::record_response(self, input.clone(), &response, plan)))
+                .await
         })
     }
 

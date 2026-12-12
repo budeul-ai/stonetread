@@ -688,9 +688,9 @@ impl Tx<'_> {
     /// appends the events it returns inside the run in progress or, when there is none, as a
     /// wrapping run with no run id (storage.md "run 밖의 소식"; R6, A10, X3). Nothing to tell:
     /// the plan is not called.
-    pub(super) fn tell(&mut self, plan: EventPlan<'_>, news: Vec<ThreadNews>) {
+    pub(super) fn tell(&mut self, plan: EventPlan<'_>, news: Vec<ThreadNews>) -> Result<()> {
         if news.is_empty() {
-            return;
+            return Ok(());
         }
         let moment = ThreadMoment {
             scope: self.scope(),
@@ -699,8 +699,9 @@ impl Tx<'_> {
             news,
             finished_status: None,
         };
-        let drafts = plan(&moment);
+        let drafts = crate::checks::planned_events(plan, &moment)?;
         self.append_events(moment.running_run.as_ref(), drafts);
+        Ok(())
     }
 
     pub(super) fn add_run(&mut self, run: RunRecord) {

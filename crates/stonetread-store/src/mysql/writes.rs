@@ -670,7 +670,8 @@ pub(super) async fn finish_run(
             news: Vec::new(),
             finished_status: Some(finish.status),
         };
-        let terminal = tx.append_events(Some(record.id), plan(&moment)).await?;
+        let drafts = crate::checks::planned_events(plan, &moment)?;
+        let terminal = tx.append_events(Some(record.id), drafts).await?;
         let last_event_seq = tx.scope.last_event_seq;
         let first_event_seq = record
             .run

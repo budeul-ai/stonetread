@@ -1,5 +1,5 @@
-//! Core's limits (`stonetread_core::limits`), checked on the way into both stores, before any
-//! row is touched: an id beyond the id rule is `INVALID_ID`, any other value beyond its bound
+//! Both stores check core's limits on input and on events produced inside a transaction.
+//! An id beyond the id rule is `INVALID_ID`, any other value beyond its bound
 //! (a name with a column, a payload over 16 MiB, JSON nested deeper than 100, a duration whose
 //! end cannot be stored) is `INVALID_ARGUMENT`. The data would never fit, so it must never be
 //! `STORE_FAILED`, which a caller retries. The two stores answer alike because they call the
@@ -14,11 +14,11 @@ use stonetread_core::limits::{
     check_provider_name, check_stored_tool_name, check_tool_name,
 };
 use stonetread_core::{
-    Answer, AnswerKind, CancelTarget, ClientToolResult, Error, EventBatch, EventDraft,
+    Answer, AnswerKind, CancelTarget, ClientToolResult, Error, EventBatch, EventDraft, EventPlan,
     ExecutionScope, GrantLookup, Message, ModelCallFinish, ModelCallStart, NewCompaction,
     NewQuestion, NewRun, NewToolCall, PostQuestion, QuestionKind, QuestionQuery, Result, RunFinish,
-    RunPreparation, RunRef, RunStartWrite, StepWrite, ThreadInput, ToolCallQuery, ToolCallStart,
-    ToolCallUpdate,
+    RunPreparation, RunRef, RunStartWrite, StepWrite, ThreadInput, ThreadMoment, ToolCallQuery,
+    ToolCallStart, ToolCallUpdate,
 };
 
 /// A serializable value as JSON, for the size and depth checks.
@@ -160,6 +160,17 @@ pub(crate) fn events(events: &[EventDraft]) -> Result<()> {
         check_json("an event's payload", &event.payload)?;
     }
     Ok(())
+}
+
+/// News and terminal events only exist after the transaction has prepared its changes.
+/// Validate the exact drafts that will be appended, before committing any of those changes.
+pub(crate) fn planned_events(
+    plan: EventPlan<'_>,
+    moment: &ThreadMoment,
+) -> Result<Vec<EventDraft>> {
+    let drafts = plan(moment);
+    events(&drafts)?;
+    Ok(drafts)
 }
 
 pub(crate) fn dispatch(plan: &crate::dispatch::Record) -> Result<()> {

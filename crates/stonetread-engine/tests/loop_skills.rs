@@ -412,8 +412,7 @@ async fn a_compaction_names_the_skills_read_before_it() {
     )
     .await;
     let t = thread("t");
-    let messages: Vec<Message> = (1..=4).map(|i| said("minsu", &format!("m{i}"))).collect();
-    h.a().engine.append(&t, messages).await.unwrap();
+    thread_of(&h, &t, 4).await;
     one_run(&h, &t, ask(&t, "a")).await;
     let summary = h
         .base

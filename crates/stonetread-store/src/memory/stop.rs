@@ -78,7 +78,7 @@ pub(super) fn cancel(
         }
         // X3, F5.
         restart_client_tool_clock(tx, interrupts_before, client_tool_timeout);
-        tx.tell(plan, news);
+        tx.tell(plan, news)?;
         Ok(outcome)
     })
 }
@@ -201,7 +201,7 @@ pub(super) fn expire_question(
                 question: asked.clone(),
                 status: QuestionStatus::Expired,
             }],
-        );
+        )?;
         Ok(Some(ExpiredQuestion {
             question: asked,
             continued: continued.and_then(|run_id| tx.rows.run(&run_id).cloned()),
@@ -253,7 +253,7 @@ pub(super) fn delete_thread(
         for run_id in &runs {
             cancel_run(tx, run_id, &mut outcome, &mut news)?;
         }
-        tx.tell(plan, news);
+        tx.tell(plan, news)?;
         Ok(outcome)
     })
 }

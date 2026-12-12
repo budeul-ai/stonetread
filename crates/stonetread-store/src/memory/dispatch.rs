@@ -25,7 +25,7 @@ pub(super) fn admit(
         vec![ThreadNews::Messages {
             messages: vec![stored],
         }],
-    );
+    )?;
     let snapshot = record.snapshot.clone();
     Arc::make_mut(&mut tx.rows.dispatches).insert(snapshot.message_id.clone(), Arc::new(record));
     Ok(DispatchAdmission {

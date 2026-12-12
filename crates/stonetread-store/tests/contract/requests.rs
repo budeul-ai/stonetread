@@ -565,6 +565,89 @@ pub async fn tracked_question_message_retries_preserve_the_original_answer(h: &H
     }
 }
 
+/// A new message does not excuse a changed answer or client result. Reject
+/// the whole POST and leave both the request ID and message ID free to retry.
+pub async fn mixed_response_verifies_settled_effects_before_committing(h: &Harness) {
+    use super::build::{client_tool, input, runs};
+    use stonetread_core::{ClientToolResult, ResponseSubmission};
+
+    for (scope, question) in [("answer", approval("c")), ("tool", client_tool("c"))] {
+        ended_on(h, scope, "ask", Some(KIM), "c", question).await;
+        let post = |changed: bool, extra: bool| {
+            let mut sent = input(scope, KIM).client_tools([]);
+            let mut submission = ResponseSubmission::default();
+            if extra {
+                sent.messages.push(said("new", "also respond"));
+                submission.user_ids.push("new".into());
+            }
+            if scope == "answer" {
+                let answer = if changed {
+                    Answer::reject("c")
+                } else {
+                    Answer::approve("c")
+                };
+                sent.answers.push(answer.clone());
+                submission.answers.push(answer);
+            } else {
+                let value = if changed { "green" } else { "blue" };
+                sent.tool_results
+                    .push(ClientToolResult::new("c", value).message_id("result"));
+                submission
+                    .tools
+                    .push(("c".into(), json!(["result", value])));
+                submission.last_tool = Some("c".into());
+            }
+            sent.submission = Some(submission);
+            sent
+        };
+        let plan = Recorder::default();
+        let news = plan.news();
+        let first = h
+            .store
+            .record_response(
+                post(false, false),
+                OTHER_AGENT.into(),
+                "first".into(),
+                &news,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.request_runs.len(), 1);
+        let before = (
+            messages(h, scope).await,
+            events(h, scope).await,
+            runs(h, scope).await,
+        );
+        let changed = h
+            .second
+            .record_response(post(true, true), OTHER_AGENT.into(), "mixed".into(), &news)
+            .await
+            .unwrap_err();
+        assert_eq!(changed.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            (
+                messages(h, scope).await,
+                events(h, scope).await,
+                runs(h, scope).await
+            ),
+            before
+        );
+        let corrected = h
+            .second
+            .record_response(post(false, true), OTHER_AGENT.into(), "mixed".into(), &news)
+            .await
+            .unwrap();
+        assert_eq!(corrected.request_runs, ["mixed"]);
+        let replay = h
+            .store
+            .record_response(post(false, true), OTHER_AGENT.into(), "mixed".into(), &news)
+            .await
+            .unwrap();
+        assert_eq!(replay.request_runs, corrected.request_runs);
+        assert!(replay.response_run.is_none());
+    }
+}
+
 /// A generated candidate colliding with an existing run must leave the source key free.
 pub async fn a_candidate_run_collision_does_not_consume_the_external_key(h: &Harness) {
     queued(h, "external", "already-used", OTHER_AGENT, Some(LEE)).await;

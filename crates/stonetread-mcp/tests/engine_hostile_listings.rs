@@ -5,8 +5,6 @@
 
 mod support;
 
-use std::sync::Arc;
-
 use serde_json::{Value, json};
 use stonetread_core::limits::{
     MAX_MODEL_TOOL_NAME_LEN, MAX_TOOLSET_DESCRIPTION_BYTES, MAX_TOOLSET_SCHEMA_BYTES,
@@ -15,7 +13,7 @@ use stonetread_core::{ExecutionScope, Outcome, PermissionDecision, RunRef, ToolC
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider, ScriptedRequest};
 use support::engine::{Pods, agent_with, offered, result_in};
 use support::raw::{Raw, RawRequest, raw_server};
-use support::toolset;
+use support::{capture, toolset};
 
 fn open(
     _tool: &stonetread_core::ToolsetTool,
@@ -139,31 +137,6 @@ impl Finished {
             .unwrap()
             .description
     }
-}
-
-/// The log of this test's thread (the engine runs on it: a current-thread runtime).
-fn capture() -> (
-    Arc<std::sync::Mutex<Vec<u8>>>,
-    tracing::subscriber::DefaultGuard,
-) {
-    #[derive(Clone)]
-    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Sink(log.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || sink.clone())
-        .with_ansi(false)
-        .finish();
-    (log, tracing::subscriber::set_default(subscriber))
 }
 
 /// E1: a deep schema (the reviewer's 55 levels) once failed every run with

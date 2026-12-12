@@ -62,6 +62,8 @@ pub(crate) enum Write {
     SaveCompaction(NewCompaction),
     StartModelCall(ModelCallStart),
     FinishModelCall(ModelCallFinish),
+    /// Counters only, before the failed run closes its separately reserved step.
+    SettleRefusedCompaction(ModelCallFinish),
     /// `finish_run`, with the terminal event of the run's status.
     Finish(RunFinish),
 }
@@ -143,7 +145,7 @@ struct Slot {
     writes: HashMap<u64, Action>,
     rooms: Vec<Reply<()>>,
     signals: RunSignals,
-    /// A write was refused (rule 4): only the lifecycle's finish is made from now on.
+    /// A write was refused (rule 4): only final accounting and the failed finish remain.
     refused: bool,
     /// A store call of this run is in flight (its batch, or a write job).
     busy: bool,
@@ -504,16 +506,15 @@ impl RunWriter {
                 }
             }
             Command::Write(key, write, reply) => {
-                match self.slots.get(&key).map(|slot| slot.refused) {
-                    // After a refusal only the lifecycle's finish goes through (rule 4).
-                    Some(false) => self.enqueue(&key, Action::Write(write, reply)),
-                    Some(true) if matches!(*write, Write::Finish(_)) => {
-                        self.enqueue(&key, Action::Write(write, reply));
-                    }
-                    // An attempt this engine does not hold (rule 5).
-                    Some(true) | None => {
-                        let _ = reply.send(Err(RunLost));
-                    }
+                // After a refusal only the compaction counters and the failed finish may pass.
+                let allowed = self.slots.get(&key).is_some_and(|slot| {
+                    !slot.refused
+                        || matches!(*write, Write::Finish(_) | Write::SettleRefusedCompaction(_))
+                });
+                if allowed {
+                    self.enqueue(&key, Action::Write(write, reply));
+                } else {
+                    let _ = reply.send(Err(RunLost));
                 }
             }
             Command::Room(key, reply) => match self.slots.get_mut(&key) {
@@ -975,8 +976,8 @@ impl RunWriter {
     }
 
     /// A write of the run was refused (rule 4). The fence is still good (a refused write wrote
-    /// nothing), so the slot stays for the lifecycle's finish; a second refusal (of that finish)
-    /// loses the run here, and its lease lapses.
+    /// nothing), so the slot stays for final accounting and the failure finish. A second
+    /// refusal loses the run here, and its lease lapses.
     fn refuse(&mut self, key: &Key, error: Error) {
         let Some(slot) = self.slots.get_mut(key) else {
             return;
@@ -988,6 +989,9 @@ impl RunWriter {
         }
         tracing::error!(%error, run = %key.0.run_id, "a write for the run was refused; the run ends failed");
         slot.refused = true;
+        // Publish the reason before waking a queued step. Its supervisor can
+        // still settle the model call on this fence after a refused write.
+        slot.signals.fire_refused(error);
         slot.pending.clear();
         slot.merge = DeltaMerge::default();
         slot.throttle = OutputThrottle::new(OutputSpeed::Unlimited);
@@ -999,7 +1003,6 @@ impl RunWriter {
         for room in slot.rooms.drain(..) {
             let _ = room.send(Err(RunLost));
         }
-        slot.signals.fire_refused(error);
     }
 
     fn close(&mut self, key: &Key) {
@@ -1236,7 +1239,7 @@ async fn call_plain(jobs: &Jobs, run: &RunRef, fence: Fence, write: Write) -> Re
                 Again::ModelCall(wanted),
             )
         }
-        Write::FinishModelCall(finish) => made(
+        Write::FinishModelCall(finish) | Write::SettleRefusedCompaction(finish) => made(
             fenced(jobs, run, fence, finish, |store, run, fence, finish| {
                 Box::pin(async move { store.finish_model_call(&run, fence, finish).await })
             })
@@ -1681,6 +1684,18 @@ impl RunPort {
         finish: ModelCallFinish,
     ) -> std::result::Result<(), RunLost> {
         self.write(Write::FinishModelCall(finish)).await.map(|_| ())
+    }
+
+    /// A refusal discards all pending output. Only the compaction counters can
+    /// precede the failure finish, which carries the main step's own counters.
+    pub(crate) async fn settle_refused_compaction(
+        &self,
+        mut call: ModelCallFinish,
+    ) -> std::result::Result<(), RunLost> {
+        call.detail = None;
+        self.write(Write::SettleRefusedCompaction(call))
+            .await
+            .map(|_| ())
     }
 
     /// `finish_run` with the terminal event; the lifecycle's, not a body's.

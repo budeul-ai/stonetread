@@ -574,6 +574,24 @@ pub fn said(by: &str, text: &str) -> Message {
     Message::user(text).author(person(by))
 }
 
+/// Seed the thread with minsu's numbered messages (m1 through mn).
+pub async fn thread_of(h: &Harness, thread: &ExecutionScope, n: usize) {
+    let messages: Vec<Message> = (1..=n).map(|i| said("minsu", &format!("m{i}"))).collect();
+    h.a().engine.append(thread, messages).await.unwrap();
+}
+
+/// Run the request on the first engine and wait for its result.
+pub async fn ran(h: &Harness, request: RunRequest) -> stonetread_core::RunResult {
+    h.a()
+        .engine
+        .run(request)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+}
+
 /// A request for `agent` in `thread`.
 pub fn ask(thread: &ExecutionScope, agent: &str) -> RunRequest {
     RunRequest::new(thread, agent)

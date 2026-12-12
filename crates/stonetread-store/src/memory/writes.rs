@@ -575,7 +575,8 @@ pub(super) fn finish_run(
             news: Vec::new(),
             finished_status: Some(finish.status),
         };
-        let terminal = tx.append_events(Some(&run_id), plan(&moment));
+        let drafts = crate::checks::planned_events(plan, &moment)?;
+        let terminal = tx.append_events(Some(&run_id), drafts);
         let last_event_seq = tx.rows.last_event_seq;
         if tx.rows.running_run.as_ref() == Some(&run_id) {
             tx.rows.running_run = None;

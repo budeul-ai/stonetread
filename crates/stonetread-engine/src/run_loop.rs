@@ -7,33 +7,27 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use futures::StreamExt;
 use futures::future::BoxFuture;
-use serde_json::{Value, json};
+use serde_json::Value;
 use stonetread_core::{
     Agent, AgentKey, AgentResolver, AgentSnapshot, AppGateFn, Author, ContextPolicy, DataMap,
-    Error, ErrorCode, FinishReason, JsonObject, Message, MessageId, MessageQuery, ModelCallFinish,
-    ModelCallPurpose, ModelCallStart, ModelEvent, ModelRegistry, ModelRequest, NewQuestion,
-    NewToolCall, OutputSpeed, QuestionId, QuestionQuery, QuestionRecord, ResolvedModel, Role,
-    RunEvent, RunFinish, RunStatus, RunTotals, StepStart, StepWrite, StoredMessage, ToolCall,
-    ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus, ToolCallUpdate, Usage,
+    Error, ErrorCode, JsonObject, Message, MessageId, MessageQuery, ModelCallFinish, ModelRegistry,
+    NewQuestion, OutputSpeed, ResolvedModel, Role, RunFinish, RunStatus, RunTotals, ToolCallId,
+    ToolCallQuery, ToolCallStatus, ToolCallUpdate, Usage,
 };
 
-use stonetread_core::model::ModelToolContext;
-
+mod step;
+mod stream;
 mod tool_history;
+
+pub(crate) use step::{Window, request_of};
 use tool_history::ToolHistory;
 
 use crate::assemble::ToolTable;
 use crate::body::{OwnedRun, Ownership, RunBody, RunEnd, RunLost};
-use crate::context::{ContextInput, build_request, token_count};
-use crate::limits;
 use crate::settings::WRITE_RETRY_WAITS;
-use crate::tools::{StepOutcome, StoredCall};
-use crate::{assemble, compactor, summarizer, tools};
-
-/// Every this many events of a response, the loop waits for room in the writer.
-const ROOM_EVERY: usize = 64;
+use crate::tools::StepOutcome;
+use crate::{assemble, summarizer, tools};
 
 /// What the agent loop of an engine is built from.
 pub(crate) struct LoopParts {
@@ -296,8 +290,19 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
         if !signals.may_start_work() {
             return Err(Exit::Lost);
         }
-        if let Some(status) = step(live, &mut history, &mut tool_history).await? {
-            return Ok(status);
+        let calls = step::run(live, &mut history, &mut tool_history).await?;
+        // An answer ends the run even during shutdown. If it called tools, the next owner
+        // can run them from the committed step.
+        if calls.is_empty() {
+            return Ok(RunStatus::Succeeded);
+        }
+        if live.owned.signals.should_release() {
+            return Err(Exit::Released);
+        }
+        match tools::run_step(live, calls).await? {
+            StepOutcome::Next => {}
+            StepOutcome::Interrupted => return Ok(RunStatus::Interrupted),
+            StepOutcome::WaitsForClient => return Ok(RunStatus::Succeeded),
         }
     }
 }
@@ -320,651 +325,6 @@ async fn last_stored_is_own_answer(live: &Live) -> Result<bool, Exit> {
                     .as_ref()
                     .is_some_and(|author| author.id() == live.key().as_str())
         }))
-}
-
-/// One step: begin it, build the request (compacting first when it should), stream the
-/// model, write the step, run its tools. `Some(status)`: the run ends.
-async fn step(
-    live: &mut Live,
-    history: &mut Vec<StoredMessage>,
-    tool_history: &mut ToolHistory,
-) -> Result<Option<RunStatus>, Exit> {
-    live.budget.admit(live.usage)?;
-    let input = live
-        .owned
-        .port
-        .begin_step(StepStart {
-            merge_queued: live.snapshot.read_messages_while_running,
-            model_call: ModelCallStart {
-                purpose: ModelCallPurpose::Step,
-                step: live.steps + 1,
-                provider: live.model.provider.name().to_owned(),
-                model: live.model.model.clone(),
-            },
-        })
-        .await?;
-    live.steps += 1;
-    // After a lost reply only these two are known.
-    let boundary = input.input_through_seq;
-    live.boundary = boundary;
-    live.table.begin_step(boundary);
-    let model_call_id = input.model_call_id;
-    let mut window = read_window(live, boundary, std::mem::take(history)).await?;
-    let (mut request, mut marks) = request_of(live, &window);
-    let mut input_estimate = None;
-    if !matches!(live.compaction, CompactionMode::Off) {
-        let (measured, tokens) = live
-            .tokenizer
-            .preflight(request)
-            .await
-            .map_err(Exit::Failed)?;
-        if compactor::maybe_compact(live, &window, tokens).await? {
-            window = read_window(live, boundary, window.into_history()).await?;
-            (request, marks) = request_of(live, &window);
-        } else {
-            request = measured;
-            input_estimate = Some(tokens);
-        }
-    }
-    // Clone the empty context before attaching history so only the provider owns its input.
-    let capture = ModelToolContext::new();
-    let context = tool_history
-        .context(live, &window, &request, capture.clone())
-        .await?;
-    *history = window.into_history();
-    may_start(live)?;
-    // The optional compaction can consume the remaining tokens after begin_step reserved
-    // the normal call. Close that reservation without dispatching another model request.
-    if let Err(exit) = live.budget.check_tokens(live.usage) {
-        live.open_model_call = Some(ModelCallFinish {
-            id: model_call_id,
-            usage: Usage::default(),
-            usage_estimated: false,
-            detail: Some(json!({ "dispatched": false, "reason": "operation_token_budget" })),
-        });
-        return Err(exit);
-    }
-    let response = stream(live, request, marks, model_call_id, input_estimate, context).await?;
-    let calls = write_response(live, response, model_call_id, tool_history, &capture).await?;
-    // An answer without tool calls ends the run, also during a shutdown: the leaving process
-    // finishes it rather than handing it over.
-    if calls.is_empty() {
-        return Ok(Some(RunStatus::Succeeded));
-    }
-    // Shutdown while the model answered: the step is written; its tools are the taker's.
-    if live.owned.signals.should_release() {
-        return Err(Exit::Released);
-    }
-    Ok(match tools::run_step(live, calls).await? {
-        StepOutcome::Next => None,
-        StepOutcome::Interrupted => Some(RunStatus::Interrupted),
-        StepOutcome::WaitsForClient => Some(RunStatus::Succeeded),
-    })
-}
-
-/// What a step's request is built from.
-pub(crate) struct Window {
-    pub(crate) compaction: Option<stonetread_core::CompactionRecord>,
-    /// After the latest compaction: up to the boundary, and the run's own.
-    pub(crate) messages: Vec<StoredMessage>,
-    /// A compaction cannot cover this as-yet unread message or anything after it.
-    pub(crate) first_unread: Option<u64>,
-    /// The newest person message the run answers, when the compaction covers it.
-    pub(crate) kept: Option<StoredMessage>,
-    /// Tool messages by seq.
-    pub(crate) results: HashMap<u64, StoredMessage>,
-    pub(crate) calls: HashMap<ToolCallId, ToolCallRecord>,
-    pub(crate) questions: HashMap<QuestionId, QuestionRecord>,
-}
-
-impl Window {
-    /// Transcript messages are append-only. An own step can be beyond an unread input.
-    /// Retain only the contiguous prefix so a later merge still sees that intervening input.
-    /// Mutable call and question records are read again on every step.
-    fn into_history(mut self) -> Vec<StoredMessage> {
-        if let Some(unread) = self.first_unread {
-            self.messages.truncate(
-                self.messages
-                    .partition_point(|message| message.seq < unread),
-            );
-        }
-        self.messages
-    }
-}
-
-/// Refresh call records for the agent's own messages, including cached history.
-async fn read_own_calls(
-    live: &Live,
-    messages: &[StoredMessage],
-) -> Result<HashMap<ToolCallId, ToolCallRecord>, Exit> {
-    let own_calls: Vec<ToolCallId> = messages
-        .iter()
-        .filter(|stored| {
-            stored.message.is_read_by(live.key())
-                && stored.message.role == Role::Assistant
-                && stored
-                    .message
-                    .author
-                    .as_ref()
-                    .is_some_and(|author| author.id() == live.key().as_str())
-        })
-        .flat_map(|stored| stored.message.tool_calls.iter().map(|call| call.id.clone()))
-        .collect();
-    if own_calls.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let query = ToolCallQuery::new(&live.owned.record.scope).ids(own_calls);
-    Ok(read(|| live.store().tool_calls(&query))
-        .await?
-        .into_iter()
-        .map(|call| (call.tool_call_id.clone(), call))
-        .collect())
-}
-
-async fn read_window(
-    live: &Live,
-    boundary: u64,
-    mut history: Vec<StoredMessage>,
-) -> Result<Window, Exit> {
-    let thread = &live.owned.record.scope;
-    let run = &live.owned.record.run_id;
-    let compaction = read(|| live.store().latest_compaction(thread, live.key())).await?;
-    let after = compaction
-        .as_ref()
-        .map_or(0, |compaction| compaction.through_seq);
-    // To the end: a run's own steps and their results lie past its boundary, which rises only
-    // with new input (core B2).
-    let covered = history.partition_point(|message| message.seq <= after);
-    history.drain(..covered);
-    let cursor = history.last().map_or(after, |last| last.seq);
-    let query = MessageQuery::new(thread)
-        .after_seq(cursor)
-        .context_for(live.key().clone());
-    history.extend(read(|| live.store().messages(&query)).await?);
-    let mut results = HashMap::new();
-    let mut first_unread = None;
-    history.retain(|stored| {
-        // Custom stores can return a superset. Never cache or forward unreadable content.
-        if !stored.message.is_read_by(live.key()) {
-            return false;
-        }
-        if stored.message.role == Role::Tool {
-            results.insert(stored.seq, stored.clone());
-        }
-        if stored.seq <= boundary || stored.run_id.as_ref() == Some(run) {
-            true
-        } else {
-            first_unread.get_or_insert(stored.seq);
-            false
-        }
-    });
-    let messages = history;
-    let calls = read_own_calls(live, &messages).await?;
-    let mut question_ids: Vec<QuestionId> = messages
-        .iter()
-        .filter_map(|stored| stored.message.question_id.clone())
-        .collect();
-    // A call without a result is stood in for from its two blocking questions (the lead's U1).
-    question_ids.extend(
-        calls
-            .values()
-            .filter(|call| call.result_seq.is_none())
-            .flat_map(|call| {
-                [
-                    QuestionId::for_call(&call.tool_call_id),
-                    QuestionId::retry_of(&call.tool_call_id),
-                ]
-            }),
-    );
-    let questions = if question_ids.is_empty() {
-        HashMap::new()
-    } else {
-        let query = QuestionQuery::new(thread).ids(question_ids);
-        read(|| live.store().questions(&query))
-            .await?
-            .into_iter()
-            .map(|question| (question.question_id.clone(), question))
-            .collect()
-    };
-    // The newest person message the run answers is always kept as written: when no person message up to the boundary is left after the
-    // compaction, the newest one before it is read.
-    let kept = match &compaction {
-        Some(compaction)
-            if !messages.iter().any(|stored| {
-                stored.seq <= boundary
-                    && stored.message.role == Role::User
-                    && stored.message.visible
-                    && stored.message.is_read_by(live.key())
-            }) =>
-        {
-            let query = MessageQuery::new(thread)
-                .through_seq(compaction.through_seq.min(boundary))
-                .context_for(live.key().clone())
-                .roles([Role::User])
-                .visible_only();
-            read(|| live.store().messages(&query))
-                .await?
-                .into_iter()
-                .rfind(|stored| stored.message.is_read_by(live.key()))
-        }
-        _ => None,
-    };
-    Ok(Window {
-        compaction,
-        messages,
-        first_unread,
-        kept,
-        results,
-        calls,
-        questions,
-    })
-}
-
-/// The step's request, with the name marks it put on others' messages (D34).
-pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<String>) {
-    build_request(&ContextInput {
-        snapshot: &live.snapshot,
-        agent: live.key(),
-        run_id: &live.owned.record.run_id,
-        compaction: window.compaction.as_ref(),
-        messages: &window.messages,
-        kept: window.kept.as_ref(),
-        results: &window.results,
-        calls: &window.calls,
-        questions: &window.questions,
-        tools: live.table.offered().cloned().collect(),
-        approval_line: live.table.approval_line(),
-        model: &live.model.model,
-        params: live.snapshot.params.clone(),
-    })
-}
-
-/// A tool call as the model streamed it.
-struct Streamed {
-    key: ToolCallId,
-    name: String,
-    arguments: String,
-}
-
-/// What one response was.
-struct Response {
-    reasoning: Vec<(MessageId, String)>,
-    text_id: MessageId,
-    text: String,
-    calls: Vec<Streamed>,
-    usage: Usage,
-    estimated: bool,
-    finish: FinishReason,
-}
-
-/// The parts of a response that are open on the wire.
-struct Open {
-    reported_usage: Option<Usage>,
-    input_estimate: Option<u64>,
-    text_id: MessageId,
-    text: String,
-    in_text: bool,
-    text_started: bool,
-    reasoning: Vec<(MessageId, String)>,
-    in_reasoning: bool,
-    calls: Vec<Streamed>,
-    current_call: Option<usize>,
-    /// Each call's position in `calls`, by the provider's `index`.
-    by_index: HashMap<u32, usize>,
-    /// Pieces of arguments that came before their call's start, by index.
-    early: HashMap<u32, String>,
-    /// The marks the request put on others' messages ("[name] "): the framework's own, which it
-    /// drops from the start of the agent's text. Emptied once the text's start
-    /// is decided.
-    marks: Vec<String>,
-    /// The text's first characters, held back while they can still be a mark.
-    held: String,
-}
-
-impl Open {
-    /// What of a text piece goes out now (D34). While the text's first characters can still be
-    /// a mark they are held back; a mark followed by more text is dropped; anything else goes
-    /// out as it came. `None`: held.
-    fn unmarked(&mut self, piece: String) -> Option<String> {
-        if self.marks.is_empty() {
-            return Some(piece);
-        }
-        self.held.push_str(&piece);
-        let held = self.held.as_str();
-        let found = self
-            .marks
-            .iter()
-            .find(|mark| held.len() > mark.len() && held.starts_with(mark.as_str()))
-            .map(String::len);
-        if found.is_none() && self.marks.iter().any(|mark| mark.starts_with(held)) {
-            return None;
-        }
-        self.marks.clear();
-        let mut held = std::mem::take(&mut self.held);
-        Some(match found {
-            Some(length) => held.split_off(length),
-            None => held,
-        })
-    }
-
-    fn close_reasoning(&mut self, live: &Live, incomplete: bool) {
-        if self.in_reasoning
-            && let Some((id, _)) = self.reasoning.last()
-        {
-            live.owned.port.emit(RunEvent::ReasoningFinished {
-                message: id.clone(),
-                incomplete,
-            });
-            self.in_reasoning = false;
-        }
-    }
-
-    fn close_text(&mut self, live: &Live, incomplete: bool) {
-        if self.in_text {
-            // What was held back as a possible mark is the whole text: it goes out as it came
-            // (D34). It is shorter than a mark, so it is far below the payload limit.
-            self.marks.clear();
-            let held = std::mem::take(&mut self.held);
-            if !held.is_empty() {
-                self.text.push_str(&held);
-                live.owned.port.emit(RunEvent::TextDelta {
-                    message: self.text_id.clone(),
-                    delta: held,
-                });
-            }
-            live.owned.port.emit(RunEvent::TextFinished {
-                message: self.text_id.clone(),
-                incomplete,
-            });
-            self.in_text = false;
-        }
-    }
-
-    fn close_call(&mut self, live: &Live) {
-        if let Some(index) = self.current_call.take() {
-            live.owned.port.emit(RunEvent::ToolCallFinished {
-                call: self.calls[index].key.clone(),
-            });
-        }
-    }
-
-    /// Closes what is open in the library's order: the text, the tool call, the reasoning.
-    fn close_all(&mut self, live: &Live, incomplete: bool) {
-        self.close_text(live, incomplete);
-        self.close_call(live);
-        self.close_reasoning(live, incomplete);
-    }
-}
-
-/// Streams the model's response into the run's events.
-#[tracing::instrument(name = "stonetread.model", skip_all, fields(model_call_id = model_call_id))]
-async fn stream(
-    live: &mut Live,
-    request: ModelRequest,
-    marks: Vec<String>,
-    model_call_id: u64,
-    input_estimate: Option<u64>,
-    context: ModelToolContext,
-) -> Result<Response, Exit> {
-    let mut open = Open {
-        reported_usage: None,
-        input_estimate,
-        text_id: MessageId::for_server(),
-        text: String::new(),
-        in_text: false,
-        text_started: false,
-        reasoning: Vec::new(),
-        in_reasoning: false,
-        calls: Vec::new(),
-        current_call: None,
-        by_index: HashMap::new(),
-        early: HashMap::new(),
-        marks,
-        held: String::new(),
-    };
-    let result = receive(live, &request, &mut open, context).await;
-    let end = match result {
-        Ok(finish) => Ok(finish),
-        Err(Cut::Lost) => return Err(Exit::Lost),
-        Err(Cut::Stopped) => Err((json!({ "cut_off": "stop" }), Exit::Cancelled)),
-        Err(Cut::Failed(message)) => Err((
-            json!({ "error": message }),
-            Exit::Failed(Error::new(ErrorCode::ModelFailed, message)),
-        )),
-        Err(Cut::Incomplete { reason }) => Err((
-            json!({ "finish_reason": reason }),
-            Exit::Failed(Error::new(
-                ErrorCode::ModelFailed,
-                format!("the model returned an incomplete response ({reason})"),
-            )),
-        )),
-    };
-    if end.is_err() {
-        live.owned.port.hurry();
-    }
-    open.close_all(live, end.is_err());
-    // Share one accounting path across successful, failed and stopped streams.
-    let estimated = open.reported_usage.is_none();
-    let (open, usage) = match open.reported_usage {
-        Some(usage) => (open, usage),
-        None => live
-            .tokenizer
-            .measure(move |counter| {
-                let usage = estimate(&request, &open, counter);
-                (open, usage)
-            })
-            .await
-            .map_err(Exit::Failed)?,
-    };
-    match end {
-        Ok(finish) => Ok(Response {
-            reasoning: open.reasoning,
-            text_id: open.text_id,
-            text: open.text,
-            calls: open.calls,
-            usage,
-            estimated,
-            finish,
-        }),
-        Err((detail, exit)) => {
-            for (id, text) in open.reasoning {
-                live.cut_short.push(
-                    Message::reasoning(text)
-                        .id(id)
-                        .author(live.author.clone())
-                        .incomplete(true),
-                );
-            }
-            if open.text_started {
-                live.cut_short.push(
-                    Message::assistant(open.text)
-                        .id(open.text_id)
-                        .author(live.author.clone())
-                        .incomplete(true),
-                );
-            }
-            live.usage.add(usage);
-            live.open_model_call = Some(ModelCallFinish {
-                id: model_call_id,
-                usage,
-                usage_estimated: estimated,
-                detail: Some(detail),
-            });
-            Err(exit)
-        }
-    }
-}
-
-enum Cut {
-    Lost,
-    Stopped,
-    Failed(String),
-    Incomplete { reason: &'static str },
-}
-
-// One table of model events, as the brief gives it.
-#[allow(clippy::too_many_lines)]
-async fn receive(
-    live: &Live,
-    request: &ModelRequest,
-    open: &mut Open,
-    context: ModelToolContext,
-) -> Result<FinishReason, Cut> {
-    let signals = live.owned.signals.clone();
-    let provider = live.model.provider.clone();
-    let started = tokio::select! {
-        biased;
-        () = signals.lost() => return Err(Cut::Lost),
-        () = signals.cancelled() => {
-            return Err(Cut::Stopped);
-        }
-        started = provider.stream_with_tools(request.clone(), context) => started,
-    };
-    let mut events = started.map_err(|error| Cut::Failed(error.to_string()))?;
-    let mut finish = None;
-    let mut seen = 0usize;
-    loop {
-        let event = tokio::select! {
-            biased;
-            () = signals.lost() => return Err(Cut::Lost),
-            () = signals.cancelled() => {
-                return Err(Cut::Stopped);
-            }
-            event = events.next() => event,
-        };
-        let event = match event {
-            None => break,
-            Some(Err(error)) => {
-                return Err(Cut::Failed(error.to_string()));
-            }
-            Some(Ok(event)) => event,
-        };
-        seen += 1;
-        if seen.is_multiple_of(ROOM_EVERY) {
-            live.owned.port.room().await.map_err(|_| Cut::Lost)?;
-        }
-        let port = &live.owned.port;
-        match event {
-            ModelEvent::Reasoning(piece) => {
-                if !open.in_reasoning {
-                    let id = MessageId::for_server();
-                    port.emit(RunEvent::ReasoningStarted {
-                        message: id.clone(),
-                    });
-                    open.reasoning.push((id, String::new()));
-                    open.in_reasoning = true;
-                }
-                if let Some((id, text)) = open.reasoning.last_mut() {
-                    let over = limits::overflow(text.len(), &piece).map(str::to_owned);
-                    let piece = over.clone().unwrap_or(piece);
-                    text.push_str(&piece);
-                    port.emit(RunEvent::ReasoningDelta {
-                        message: id.clone(),
-                        delta: piece,
-                    });
-                    if over.is_some() {
-                        return Err(Cut::Failed(limits::ANSWER_TOO_LARGE.to_owned()));
-                    }
-                }
-            }
-            ModelEvent::Text(piece) => {
-                open.close_reasoning(live, false);
-                if !open.in_text {
-                    port.emit(RunEvent::TextStarted {
-                        message: open.text_id.clone(),
-                    });
-                    open.in_text = true;
-                    open.text_started = true;
-                }
-                let Some(piece) = open.unmarked(piece) else {
-                    continue;
-                };
-                let over = limits::overflow(open.text.len(), &piece).map(str::to_owned);
-                let piece = over.clone().unwrap_or(piece);
-                open.text.push_str(&piece);
-                port.emit(RunEvent::TextDelta {
-                    message: open.text_id.clone(),
-                    delta: piece,
-                });
-                if over.is_some() {
-                    return Err(Cut::Failed(limits::ANSWER_TOO_LARGE.to_owned()));
-                }
-            }
-            ModelEvent::ToolCallStart { index, name, .. } => {
-                // A repeated start for one index is ignored.
-                if open.by_index.contains_key(&index) {
-                    continue;
-                }
-                if let Err(error) = stonetread_core::limits::check_stored_tool_name(&name) {
-                    return Err(Cut::Failed(error.message().to_owned()));
-                }
-                open.close_reasoning(live, false);
-                open.close_text(live, false);
-                open.close_call(live);
-                // The framework makes its own key: providers repeat theirs (storage.md "키").
-                let key = ToolCallId::generate();
-                port.emit(RunEvent::ToolCallStarted {
-                    call: key.clone(),
-                    name: name.clone(),
-                    parent: Some(open.text_id.clone()),
-                });
-                // Pieces that came before the start are its own.
-                let arguments = open.early.remove(&index).unwrap_or_default();
-                if !arguments.is_empty() {
-                    port.emit(RunEvent::ToolCallArgs {
-                        call: key.clone(),
-                        delta: arguments.clone(),
-                    });
-                }
-                open.calls.push(Streamed {
-                    key,
-                    name,
-                    arguments,
-                });
-                open.by_index.insert(index, open.calls.len() - 1);
-                open.current_call = Some(open.calls.len() - 1);
-            }
-            ModelEvent::ToolCallArgs { index, delta } => {
-                // Pieces go to the call with that index, matched by value, not position; only the open call's are streamed.
-                match open.by_index.get(&index).copied() {
-                    Some(position) => {
-                        let call = &mut open.calls[position];
-                        call.arguments.push_str(&delta);
-                        if open.current_call == Some(position) {
-                            port.emit(RunEvent::ToolCallArgs {
-                                call: call.key.clone(),
-                                delta,
-                            });
-                        }
-                    }
-                    None => open.early.entry(index).or_default().push_str(&delta),
-                }
-            }
-            ModelEvent::Usage(reported) => open.reported_usage = Some(reported),
-            ModelEvent::Finish(reason) => finish = Some(reason),
-        }
-    }
-    let Some(finish) = finish else {
-        return Err(Cut::Failed(
-            "the model's response ended before it finished".to_owned(),
-        ));
-    };
-    if matches!(finish, FinishReason::Length | FinishReason::ContentFilter) {
-        let reason = if finish == FinishReason::Length {
-            "length"
-        } else {
-            "content_filter"
-        };
-        return Err(Cut::Incomplete { reason });
-    }
-    if !open.early.is_empty() {
-        tracing::warn!(
-            calls = open.early.len(),
-            "the model sent arguments for a tool call it never started; they are dropped"
-        );
-    }
-    Ok(finish)
 }
 
 /// An application hook awaited inside a run, raced with the tools' token, which fires on a stop,
@@ -1013,104 +373,6 @@ pub(crate) fn may_start(live: &Live) -> Result<(), Exit> {
     Ok(())
 }
 
-/// The usage of a response the provider did not report: the token count of the request for
-/// the input and of the text produced for the output.
-fn estimate(request: &ModelRequest, open: &Open, tokenizer: &crate::TokenCounter) -> Usage {
-    let content = std::iter::once(open.text.as_str()).chain(
-        open.calls
-            .iter()
-            .flat_map(|call| [call.name.as_str(), call.arguments.as_str()]),
-    );
-    tokenizer.usage(
-        open.input_estimate
-            .unwrap_or_else(|| token_count(request, tokenizer)),
-        content,
-        open.reasoning.iter().map(|(_, text)| text.as_str()),
-    )
-}
-
-/// The step's messages, calls and model call usage, in one write. Returns the calls as stored.
-async fn write_response(
-    live: &mut Live,
-    response: Response,
-    model_call_id: u64,
-    tool_history: &mut ToolHistory,
-    capture: &ModelToolContext,
-) -> Result<Vec<StoredCall>, Exit> {
-    let mut messages: Vec<Message> = response
-        .reasoning
-        .iter()
-        .map(|(id, text)| {
-            Message::reasoning(text.clone())
-                .id(id.clone())
-                .author(live.author.clone())
-        })
-        .collect();
-    let calls: Vec<StoredCall> = response
-        .calls
-        .into_iter()
-        .map(|call| {
-            let (runs_on, toolset) = live.table.runs_on(&call.name);
-            StoredCall {
-                message_seq: u64::MAX,
-                key: call.key,
-                name: call.name,
-                arguments: tools::stored_arguments(call.arguments),
-                runs_on,
-                toolset,
-            }
-        })
-        .collect();
-    let mut assistant = Message::assistant(response.text)
-        .id(response.text_id)
-        .author(live.author.clone());
-    assistant.tool_calls = calls
-        .iter()
-        .map(|call| {
-            let mut made =
-                ToolCall::new(call.key.clone(), call.name.clone(), call.arguments.clone())
-                    .runs_on(call.runs_on);
-            made.toolset.clone_from(&call.toolset);
-            made
-        })
-        .collect();
-    messages.push(assistant);
-    let finish_reason = match &response.finish {
-        FinishReason::Stop => "stop".to_owned(),
-        FinishReason::ToolCalls => "tool_calls".to_owned(),
-        FinishReason::Length => "length".to_owned(),
-        FinishReason::ContentFilter => "content_filter".to_owned(),
-        FinishReason::Other(other) => other.clone(),
-    };
-    let detail = tool_history.finish(live, &finish_reason, calls.first(), capture)?;
-    live.owned
-        .port
-        .commit_step(StepWrite {
-            messages,
-            tool_calls: calls
-                .iter()
-                .map(|call| NewToolCall {
-                    tool_call_id: call.key.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                    runs_on: call.runs_on,
-                })
-                .collect(),
-            events: Vec::new(),
-            model_call: Some(ModelCallFinish {
-                id: model_call_id,
-                usage: response.usage,
-                usage_estimated: response.estimated,
-                detail: Some(detail),
-            }),
-        })
-        .await?;
-    live.usage.add(response.usage);
-    // The provider's count only from a step it reported; an estimated step clears it.
-    live.last_input_tokens = (!response.estimated).then_some(response.usage.input_tokens);
-    Ok(calls)
-}
-
 /// A run that ended before its agent was assembled.
 fn end_without_live(exit: Exit) -> RunEnd {
     match exit {
@@ -1128,6 +390,19 @@ fn end_without_live(exit: Exit) -> RunEnd {
 /// The finish. The lifecycle fills the observers, their hold and the client tool
 /// clock.
 async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
+    let totals = RunTotals {
+        steps: live.steps,
+        usage: live.usage,
+    };
+    // A refused write leaves the fence valid. The supervisor can still settle
+    // the reserved call. A true lease loss leaves the reservation for takeover.
+    if matches!(outcome, Err(Exit::Lost)) && live.owned.signals.refusal().is_some() {
+        return RunEnd::Finished(RunFinish {
+            totals,
+            model_call: live.open_model_call.take(),
+            ..RunFinish::new(RunStatus::Failed)
+        });
+    }
     let (status, error) = match outcome {
         Ok(status) => (status, None),
         Err(Exit::Lost) => return RunEnd::Lost,
@@ -1137,10 +412,7 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
     };
     let mut finish = RunFinish::new(status);
     finish.error = error;
-    finish.totals = RunTotals {
-        steps: live.steps,
-        usage: live.usage,
-    };
+    finish.totals = totals;
     finish.model_call = live.open_model_call.take();
     if matches!(status, RunStatus::Succeeded | RunStatus::Interrupted) {
         finish.questions = std::mem::take(&mut live.finish_questions);

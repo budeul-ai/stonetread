@@ -863,8 +863,9 @@ async fn a17_a_panicking_body_releases_its_run() {
     h.advance(Duration::from_secs(16));
     h.body.script("a", vec![Act::Panic]);
     let r = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    // The call counter advances on entry. Advance the clock only after release commits.
     wait_until("the release", || async {
-        h.a().store.count("release_run") == 1
+        h.a().store.releases().len() == 1
     })
     .await;
     let released = h.run(&r.run_ref()).await;
@@ -880,7 +881,7 @@ async fn a17_a_panicking_body_releases_its_run() {
         assert_eq!(h.run(&r.run_ref()).await.attempt, attempt);
         assert_eq!(h.run(&r.run_ref()).await.failed_attempts, attempt - 1);
         wait_until("the release", || async {
-            h.b().store.count("release_run") == usize::try_from(attempt).unwrap() - 1
+            h.b().store.releases().len() == usize::try_from(attempt).unwrap() - 1
         })
         .await;
     }

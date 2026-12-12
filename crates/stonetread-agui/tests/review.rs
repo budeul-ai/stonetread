@@ -16,102 +16,15 @@ use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
 use stonetread_agui::{Frame, Input, InputLimit, last_event_id, read_request, sse};
 use stonetread_core::{
-    Answer, ErrorCode, EventDraft, EventTranslator, JsonObject, Message, NewQuestion, QuestionId,
-    QuestionKind, ReadBackBase, RunEvent, RunStatus, RunsOn, Store, Subscribe, ThreadInput,
-    ToolCallQuery, ToolCallStatus,
+    Answer, ErrorCode, EventDraft, EventTranslator, Message, QuestionId, ReadBackBase, RunEvent,
+    RunStatus, RunsOn, Store, Subscribe, ThreadInput, ToolCallQuery, ToolCallStatus,
 };
 use support::probe::Probe;
+use support::scenarios::{card, client_call, closed_but_not_stored, request_delete, waits};
 use support::{
-    Backend, Log, approval, call, calling, check, client, digest, events, fast_subscriptions,
-    quiet, reasoning, subscriptions, text, to_end, types, until,
+    Backend, Log, approval, calling, check, client, digest, events, fast_subscriptions, object,
+    quiet, reasoning, subscriptions, text, to_end, types, until, watched, written_after,
 };
-
-fn object(value: Value) -> JsonObject {
-    value.as_object().unwrap().clone()
-}
-
-/// What a screen that watched the thread from its first event holds: the whole log.
-async fn watched(log: &Log) -> Vec<Frame> {
-    let (_tailer, subscriptions) = subscriptions(&log.store);
-    let mut subscription = subscriptions
-        .subscribe(&log.thread, Subscribe::beginning())
-        .await
-        .unwrap();
-    until(&mut subscription, log.head().await).await
-}
-
-/// The events written after `seq`, as JSON.
-async fn written_after(log: &Log, seq: u64) -> Vec<Value> {
-    log.store
-        .events(&log.thread, seq, None, 1_000)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|event| event.payload)
-        .collect()
-}
-
-/// Run `run_id` of `agent` asks for an approval of `call_id` and ends interrupted.
-async fn waits(log: &Log, run_id: &str, agent: &str, call_id: &str) {
-    let mut run = log.start(run_id, agent).await;
-    let message_id = format!("m-{call_id}");
-    let (message, new) = calling(
-        &message_id,
-        "",
-        call_id,
-        "delete_file",
-        "{}",
-        RunsOn::Server,
-    );
-    log.step(
-        &mut run,
-        vec![message],
-        vec![new],
-        &call(call_id, "delete_file", &message_id, &["{}"]),
-    )
-    .await;
-    log.finish(
-        run,
-        RunStatus::Interrupted,
-        vec![approval(call_id, "delete_file")],
-    )
-    .await;
-}
-
-/// Run r1 calls the client tool c5 and ends; the call waits for the client.
-async fn client_call(log: &Log) {
-    log.person("u1", "pick a date", "user:1").await;
-    let mut run = log.start("r1", "assistant").await;
-    let (message, new) = calling("m1", "", "c5", "pick_date", "{}", RunsOn::Client);
-    log.step(
-        &mut run,
-        vec![message],
-        vec![new],
-        &call("c5", "pick_date", "m1", &["{}"]),
-    )
-    .await;
-    let question = NewQuestion {
-        question_id: "c5".into(),
-        kind: QuestionKind::ClientTool,
-        gates_call: false,
-        ..approval("c5", "pick_date")
-    };
-    log.finish(run, RunStatus::Succeeded, vec![question]).await;
-}
-
-/// Run r1 of `planner` posts card q2; `finish` says whether r1 ends.
-async fn card(log: &Log, finish: bool) -> Option<support::Running> {
-    log.person("u1", "plan my week", "user:1").await;
-    let mut run = log.start("r1", "planner").await;
-    log.post_card(&mut run, "q2", "Which day?", &["Mon", "Tue"])
-        .await;
-    if finish {
-        log.finish(run, RunStatus::Succeeded, vec![]).await;
-        None
-    } else {
-        Some(run)
-    }
-}
 
 fn naming(id: &str, question: &str) -> Message {
     let mut message = Message::user("Wed").id(id);
@@ -581,7 +494,7 @@ async fn rv08_join_with_an_open_message_already_stored_shows_it_once(backend: Ba
 async fn rv09_the_check_is_seeded_when_it_starts(backend: Backend) {
     let log = backend.log().await;
     log.person("u1", "delete /tmp/x", "user:1").await;
-    let mut x = log.start("r1", "assistant").await;
+    let x = log.start("r1", "assistant").await;
     let (tailer, subscriptions) = subscriptions(&log.store);
     // A screen opens the thread while r1 runs.
     let mut watcher = subscriptions
@@ -589,20 +502,7 @@ async fn rv09_the_check_is_seeded_when_it_starts(backend: Backend) {
         .await
         .unwrap();
     until(&mut watcher, log.head().await).await;
-    let (message, new) = calling("m1", "", "c1", "delete_file", "{}", RunsOn::Server);
-    log.step(
-        &mut x,
-        vec![message],
-        vec![new],
-        &call("c1", "delete_file", "m1", &["{}"]),
-    )
-    .await;
-    log.finish(
-        x,
-        RunStatus::Interrupted,
-        vec![approval("c1", "delete_file")],
-    )
-    .await;
+    request_delete(&log, x, "m1", approval("c1", "delete_file")).await;
     tailer.tick().await;
     // The approval comes (a wrapping run); r2 carries the step on with the result of r1's call.
     let outcome = log.answer(vec![Answer::approve("c1")], "user:1").await;
@@ -619,110 +519,6 @@ async fn rv09_the_check_is_seeded_when_it_starts(backend: Backend) {
         0,
         "the production check refused a right log"
     );
-}
-
-/// Fixture: an earlier run left the state {n: 0} and the activity plan-0; r1 wrote step
-/// 1; a person spoke mid-run; step 2's reasoning and answer ended on the wire, its call is half
-/// way through, the step is not written.
-async fn closed_but_not_stored(log: &Log) -> support::Running {
-    log.person("u0", "plan", "user:1").await;
-    let mut r0 = log.start("r0", "assistant").await;
-    let plan0 = object(json!({ "steps": 5 }));
-    log.emit(
-        &mut r0,
-        &[
-            RunEvent::Activity {
-                message: "plan-0".into(),
-                kind: "plan".into(),
-                content: plan0.clone(),
-            },
-            RunEvent::State {
-                state: json!({ "n": 0 }),
-                previous: None,
-            },
-        ],
-    )
-    .await;
-    log.step(
-        &mut r0,
-        vec![Message::activity("plan", plan0.clone()).id("plan-0")],
-        vec![],
-        &[],
-    )
-    .await;
-    log.finish_with(r0, RunStatus::Succeeded, vec![], |mut finish| {
-        finish.state = Some(json!({ "n": 0 }));
-        finish.activities = vec![("plan-0".into(), plan0.clone())];
-        finish
-    })
-    .await;
-    log.person("u1", "find x", "user:1").await;
-    let mut run = log.start("r1", "assistant").await;
-    let mut step1 = reasoning("th1", &["think"]);
-    step1.extend(text("m6", &["Searching."]));
-    step1.extend(call("c6", "search", "m6", &[r#"{"q":"x"}"#]));
-    log.emit(&mut run, &step1).await;
-    let (m6, c6) = calling(
-        "m6",
-        "Searching.",
-        "c6",
-        "search",
-        r#"{"q":"x"}"#,
-        RunsOn::Server,
-    );
-    log.step(
-        &mut run,
-        vec![Message::reasoning("think").id("th1"), m6],
-        vec![c6],
-        &[],
-    )
-    .await;
-    log.result(&mut run, "c6", "res-6", "3 results").await;
-    log.emit(
-        &mut run,
-        &[RunEvent::State {
-            state: json!({ "n": 1 }),
-            previous: Some(json!({ "n": 0 })),
-        }],
-    )
-    .await;
-    log.person("u9", "and tomorrow?", "user:2").await;
-    let mut step2 = vec![
-        RunEvent::Activity {
-            message: "plan-1".into(),
-            kind: "plan".into(),
-            content: object(json!({ "steps": 1 })),
-        },
-        RunEvent::ActivityPatch {
-            message: "plan-1".into(),
-            kind: "plan".into(),
-            patch: vec![json!({ "op": "replace", "path": "/steps", "value": 2 })],
-        },
-        RunEvent::State {
-            state: json!({ "n": 2 }),
-            previous: Some(json!({ "n": 1 })),
-        },
-        RunEvent::ActivityPatch {
-            message: "plan-0".into(),
-            kind: "plan".into(),
-            patch: vec![json!({ "op": "replace", "path": "/steps", "value": 6 })],
-        },
-    ];
-    step2.extend(reasoning("th2", &["now search again"]));
-    step2.extend(text("m7", &["Let me look again."]));
-    step2.extend([
-        RunEvent::ToolCallStarted {
-            call: "c7".into(),
-            name: "search".into(),
-            parent: Some("m7".into()),
-        },
-        RunEvent::ToolCallArgs {
-            call: "c7".into(),
-            delta: r#"{"q":"#.into(),
-        },
-    ]);
-    log.emit(&mut run, &step2).await;
-    run
 }
 
 async fn rv10_a_watcher_ends_with_what_the_store_holds(backend: Backend) {
@@ -934,21 +730,8 @@ async fn rv12_after_n_at_a_boundary_reads_no_conversation(backend: Backend) {
     }
     let boundary = log.head().await;
     // A run that answers an earlier run's call (it needs the seed), and one that does not.
-    let mut x = log.start("r1", "assistant").await;
-    let (message, new) = calling("m1", "", "c1", "delete_file", "{}", RunsOn::Server);
-    log.step(
-        &mut x,
-        vec![message],
-        vec![new],
-        &call("c1", "delete_file", "m1", &["{}"]),
-    )
-    .await;
-    log.finish(
-        x,
-        RunStatus::Interrupted,
-        vec![approval("c1", "delete_file")],
-    )
-    .await;
+    let x = log.start("r1", "assistant").await;
+    request_delete(&log, x, "m1", approval("c1", "delete_file")).await;
     let outcome = log.answer(vec![Answer::approve("c1")], "user:1").await;
     let mut continuing = log
         .start_queued(outcome.continued[0].run_id.as_str(), "assistant")

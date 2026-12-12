@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AsyncExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -262,13 +263,15 @@ async def test_a_direct_call_has_its_own_arguments_when_reusing_a_context() -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", [None, "arguments", "message", "remember"])
-async def test_a_later_runtime_rechecks_exact_authorization_terms(changed: str | None) -> None:
+@pytest.mark.parametrize("restart", [False, True], ids=["same-runtime", "new-runtime"])
+@pytest.mark.parametrize("changed", [None, "arguments", "message", "remember", "open"])
+async def test_resume_rechecks_exact_authorization_terms(changed: str | None, restart: bool) -> None:
     store = MemoryStore()
     recipient = "team"
     prompt = "Deliver the message?"
     grant_key = "mail"
     executed: list[str] = []
+    require_approval = True
 
     class Draft(BaseModel):
         label: str
@@ -279,6 +282,8 @@ async def test_a_later_runtime_rechecks_exact_authorization_terms(changed: str |
             return recipient
 
     def gate(_args: dict[str, Any], _ctx: ToolContext) -> PermissionDecision:
+        if not require_approval:
+            return PermissionDecision.open()
         return PermissionDecision.approval(prompt, remember=grant_key)
 
     @tool(gate=gate)
@@ -287,8 +292,9 @@ async def test_a_later_runtime_rechecks_exact_authorization_terms(changed: str |
         executed.append(draft.label)
         return draft.label
 
-    first = ScriptedProvider([Call("deliver", {"draft": {"label": "mailing list"}})])
-    async with runtime(store, first, deliver) as rt:
+    provider = ScriptedProvider([Call("deliver", {"draft": {"label": "mailing list"}})])
+    async with AsyncExitStack() as stack:
+        rt = await stack.enter_async_context(runtime(store, provider, deliver))
         result = await (await rt.run("thread", "assistant", requested_by="user:1")).wait()
         assert result.outcome == "interrupted"
         question = result.interrupts[0]
@@ -297,23 +303,30 @@ async def test_a_later_runtime_rechecks_exact_authorization_terms(changed: str |
         assert "authorization_fingerprint" not in snapshot["pendingQuestions"][0]
         assert "authorizationFingerprint" not in snapshot["pendingQuestions"][0]
 
-    if changed == "arguments":
-        recipient = "other-team"
-    if changed == "message":
-        prompt = "Deliver another message?"
-    if changed == "remember":
-        grant_key = "other-mail"
-    second = ScriptedProvider([Text("done")])
-    async with runtime(store, second, deliver) as rt:
+        if restart:
+            await stack.aclose()
+            provider.assert_done()
+            provider = ScriptedProvider()
+        if changed == "arguments":
+            recipient = "other-team"
+        elif changed == "message":
+            prompt = "Deliver another message?"
+        elif changed == "remember":
+            grant_key = "other-mail"
+        elif changed == "open":
+            require_approval = False
+
+        if restart:
+            rt = await stack.enter_async_context(runtime(store, provider, deliver))
+        provider.queue(Text("done"))
         resumed = await rt.answer("thread", [Answer.approve(question.id)], by="user:1")
         assert (await resumed.wait()).outcome == "succeeded"
     if changed is None:
         assert executed == ["team"]
     else:
         assert executed == []
-        assert any("checked arguments or approval terms changed" in m.text for m in second.requests[0].messages)
-    first.assert_done()
-    second.assert_done()
+        assert any("checked arguments or approval terms changed" in m.text for m in provider.requests[-1].messages)
+    provider.assert_done()
 
 
 @pytest.mark.asyncio
