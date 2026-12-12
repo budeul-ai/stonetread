@@ -331,3 +331,90 @@ impl Health {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use futures::future::BoxFuture;
+    use stonetread_core::{
+        EventDraft, EventTranslator, ReadBackBase, RunEvent, RunRequest, RunScope, StoredEvent,
+        ThreadMoment,
+    };
+    use stonetread_store::MemoryStore;
+
+    use crate::{Engine, OwnedRun, RunBody, RunEnd};
+
+    struct WriterProbe(tokio::sync::mpsc::UnboundedSender<mpsc::Receiver<()>>);
+
+    impl RunBody for WriterProbe {
+        fn run(&self, run: OwnedRun) -> BoxFuture<'static, RunEnd> {
+            let engine = run.engine.upgrade().expect("live engine");
+            let (lost, observed) = mpsc::channel();
+            self.0.send(observed).expect("test listening");
+            Box::pin(async move {
+                engine.writer.closed().await;
+                assert!(run.port.room().await.is_err());
+                let _ = lost.send(());
+                RunEnd::Lost
+            })
+        }
+    }
+
+    impl EventTranslator for WriterProbe {
+        fn run_event(&self, _: &RunScope<'_>, _: &RunEvent) -> Vec<EventDraft> {
+            Vec::new()
+        }
+        fn news(&self, _: &ThreadMoment) -> Vec<EventDraft> {
+            Vec::new()
+        }
+        fn read_back(&self, _: &[StoredEvent], _: &ReadBackBase) -> Vec<RunEvent> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn immediate_shutdown_stops_the_body_before_its_writer_disappears() {
+        let (started, mut listening) = tokio::sync::mpsc::unbounded_channel();
+        let probe = Arc::new(WriterProbe(started));
+        let engine = Engine::builder()
+            .store(Arc::new(MemoryStore::new()))
+            .body(probe.clone())
+            .translator(probe)
+            .manual_ticks()
+            .start()
+            .await
+            .expect("start the engine");
+        let run = engine.run(RunRequest::new("t", "a")).await.expect("run");
+        let observed = listening.recv().await.expect("body started");
+        let stopping = {
+            // Pause shutdown at the lease snapshot. Closing the writer first would
+            // wake the body with RunLost while its supervisor can still drop the lease.
+            let _held = engine.inner.lease.held();
+            let stopping = engine.clone();
+            let task = tokio::task::spawn_blocking(move || stopping.shutdown_now());
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Disconnected),
+                "the body must be cancelled before a closed writer can signal a lost lease"
+            );
+            task
+        };
+        stopping.await.expect("shutdown");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !engine
+                .store()
+                .run(&run.run_ref())
+                .await
+                .expect("read run")
+                .expect("held run")
+                .lease_handed_over
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("handover");
+    }
+}

@@ -1193,10 +1193,12 @@ impl Engine {
         }
         inner.queue.close();
         inner.stop_sweep.cancel();
+        // A closed writer wakes pending port calls with RunLost. Stop their
+        // supervisors first so they cannot discard a lease meant for handover.
+        inner.queue.abort_supervisors();
+        inner.queue.abort_bodies();
         inner.abort_background();
         let held = inner.lease.runs().len();
-        inner.queue.abort_bodies();
-        inner.queue.abort_supervisors();
         inner.observers.abort_all();
         inner.jobs.abort();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
