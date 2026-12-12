@@ -133,6 +133,7 @@ macro_rules! contract_tests {
                 r3_a_run_never_waits_for_itself,
                 absorbed_dependency_must_leave_the_queue_acyclic,
                 tracked_question_message_retries_preserve_the_original_answer,
+                mixed_response_verifies_settled_effects_before_committing,
                 r5_starts_after_a_merged_run_waits_for_the_run_it_merged_into,
             ],
             standalone: [

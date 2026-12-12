@@ -235,97 +235,31 @@ impl Store for MemoryStore {
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, ResponseRecorded> {
         Box::pin(async move {
-            crate::checks::input(&input)?;
-            let request = crate::rules::response_candidate(&input, agent, candidate_run_id)?;
             let mut input = input;
-            let offered = input
-                .submission
-                .take()
-                .map(|s| crate::receipt::Offered::new(s, &input.tool_results))
-                .transpose()?;
+            let response =
+                crate::receipt::ResponseInput::prepare(&mut input, agent, candidate_run_id)?;
             self.with(|world, now| {
                 request::refuse_closed(world, &input.scope)?;
                 let thread = input.scope.clone();
                 world.transact(&thread, now, |tx| {
-                    let key = crate::receipt::request_key(&request.run_id);
-                    let existing = if offered.is_some() {
-                        crate::receipt::lookup(&tx.rows.receipts, &key)?
-                    } else {
-                        None
+                    let existing = match response.request_key() {
+                        Some(key) => crate::receipt::lookup(&tx.rows.receipts, key)?,
+                        None => None,
                     };
                     let input = input::record_in(tx, input, plan)?;
-                    let response_run = if input.messages.is_empty() || existing.is_some() {
-                        None
-                    } else {
-                        crate::checks::new_run(&request)?;
-                        Some(crate::rules::reserved(
-                            request::request_in(tx, request.clone(), plan)?,
-                            offered.is_some(),
-                        )?)
-                    };
-                    let mut receipt = crate::receipt::Receipt::new(
-                        &request,
-                        &input,
-                        response_run.as_ref(),
-                        offered.as_ref(),
-                    );
-                    if let Some(offered) = &offered {
-                        let effects = offered.effects(&input);
-                        if let Some(tool) = offered.settled_tool(&input) {
-                            if let Some(prior) =
-                                crate::receipt::lookup(&tx.rows.receipts, &format!("t:{tool}"))?
-                            {
-                                receipt.confirm_tool(&prior, offered, tool)?;
-                            } else if let Some(old) =
-                                crate::receipt::lookup(&tx.rows.receipts, &format!("q:{tool}"))?
-                                && !old.has_proof()
-                            {
-                                return Err(stonetread_core::Error::invalid_argument(
-                                    "client tool receipt predates verification",
-                                ));
-                            }
-                        }
-
-                        if let Some(stored) = existing {
-                            receipt = stored.replay(&receipt, offered, &effects)?;
-                        } else {
-                            for question in offered.closed_answers(&input) {
-                                let prior = crate::receipt::lookup(
-                                    &tx.rows.receipts,
-                                    &format!("q:{question}"),
-                                )?
-                                .ok_or_else(|| {
-                                    stonetread_core::Error::question_not_pending(
-                                        &question.as_str().into(),
-                                    )
-                                })?;
-                                prior.check_answer(&receipt, offered, &question)?;
-                            }
-                            if effects.is_empty()
-                                && let Some(retry) = offered.retry_key()
-                                && let Some(prior) =
-                                    crate::receipt::lookup(&tx.rows.receipts, retry)?
-                                && (prior.same_owner(&receipt) || !retry.starts_with("m:"))
-                            {
-                                receipt = prior.follow(&receipt, offered, retry)?;
-                            }
-                            let receipts = Arc::make_mut(&mut tx.rows.receipts);
-                            for effect in effects {
-                                receipts.insert(
-                                    effect,
-                                    crate::receipt::Entry::Effect {
-                                        request: key.clone(),
-                                    },
-                                );
-                            }
-                            receipts.insert(key, crate::receipt::Entry::Request(receipt.clone()));
-                        }
+                    let reserved = response
+                        .reservation(&input, existing.as_ref())?
+                        .map(|run| request::request_in(tx, run, plan))
+                        .transpose()?;
+                    let mut review = response.review(input, existing, reserved)?;
+                    while let Some((key, verify)) = review.next_check() {
+                        verify(crate::receipt::lookup(&tx.rows.receipts, &key)?)?;
                     }
-                    Ok(ResponseRecorded {
-                        request_runs: receipt.runs,
-                        input,
-                        response_run,
-                    })
+                    let (record, writes) = review.finish()?;
+                    if let Some(writes) = writes {
+                        Arc::make_mut(&mut tx.rows.receipts).extend(writes.entries());
+                    }
+                    Ok(record)
                 })
             })
         })

@@ -96,7 +96,7 @@ pub async fn limits_invalid_terminal_payload_rolls_back_finish(h: &Harness) {
     assert_eq!(refused.code(), ErrorCode::InvalidArgument);
     assert_eq!(run(h, "t-1", "r-1").await, before);
     assert_eq!(events(h, "t-1").await, initial_events);
-    assert!(messages(h, "t-1").await.is_empty());
+    super::build::none(&messages(h, "t-1").await);
 
     let ended = writer.finish(&*h.store, finish(RunStatus::Succeeded)).await;
     assert_eq!(ended.events.last_seq, 2);

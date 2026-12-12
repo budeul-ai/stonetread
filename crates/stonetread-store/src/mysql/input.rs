@@ -395,85 +395,31 @@ async fn answer_card(
 pub(super) async fn record_response(
     store: &MysqlStore,
     input: ThreadInput,
-    request: stonetread_core::NewRun,
+    response: &crate::receipt::ResponseInput,
     plan: EventPlan<'_>,
 ) -> Res<stonetread_core::ResponseRecorded> {
-    let mut input = input;
-    let offered = input
-        .submission
-        .take()
-        .map(|s| crate::receipt::Offered::new(s, &input.tool_results))
-        .transpose()?;
     let mut tx = input_scope(store, &input.scope).await?;
     let result = async {
-        let key = crate::receipt::request_key(&request.run_id);
-        let existing = if offered.is_some() {
-            receipt(&mut tx, &key).await?
-        } else {
-            None
+        let existing = match response.request_key() {
+            Some(key) => receipt(&mut tx, key).await?,
+            None => None,
         };
         let input = record_in(&mut tx, input, plan).await?;
-        let response_run = if input.messages.is_empty() || existing.is_some() {
-            None
-        } else {
-            crate::checks::new_run(&request)?;
-            Some(crate::rules::reserved(
-                super::request::request_in(&mut tx, request.clone(), plan).await?,
-                offered.is_some(),
-            )?)
+        let reserved = match response.reservation(&input, existing.as_ref())? {
+            Some(run) => Some(super::request::request_in(&mut tx, run, plan).await?),
+            None => None,
         };
-        let mut target =
-            crate::receipt::Receipt::new(&request, &input, response_run.as_ref(), offered.as_ref());
-        if let Some(offered) = &offered {
-            let effects = offered.effects(&input);
-            if let Some(tool) = offered.settled_tool(&input) {
-                if let Some(prior) = receipt(&mut tx, &format!("t:{tool}")).await? {
-                    target.confirm_tool(&prior, offered, tool)?;
-                } else if let Some(old) = receipt(&mut tx, &format!("q:{tool}")).await?
-                    && !old.has_proof()
-                {
-                    return Err(stonetread_core::Error::invalid_argument(
-                        "client tool receipt predates verification",
-                    )
-                    .into());
-                }
-            }
-
-            if let Some(stored) = existing {
-                target = stored.replay(&target, offered, &effects)?;
-            } else {
-                for question in offered.closed_answers(&input) {
-                    let prior = receipt(&mut tx, &format!("q:{question}"))
-                        .await?
-                        .ok_or_else(|| Error::question_not_pending(&question.as_str().into()))?;
-                    prior.check_answer(&target, offered, &question)?;
-                }
-                if effects.is_empty()
-                    && let Some(retry) = offered.retry_key()
-                    && let Some(prior) = receipt(&mut tx, retry).await?
-                    && (prior.same_owner(&target) || !retry.starts_with("m:"))
-                {
-                    target = prior.follow(&target, offered, retry)?;
-                }
-                let pointer = crate::receipt::Entry::Effect {
-                    request: key.clone(),
-                };
-                for effect in effects {
-                    save_receipt(&mut tx, &effect, &pointer).await?;
-                }
-                save_receipt(
-                    &mut tx,
-                    &key,
-                    &crate::receipt::Entry::Request(target.clone()),
-                )
-                .await?;
+        let mut review = response.review(input, existing, reserved)?;
+        while let Some((key, verify)) = review.next_check() {
+            verify(receipt(&mut tx, &key).await?)?;
+        }
+        let (record, writes) = review.finish()?;
+        if let Some(writes) = writes {
+            for (key, entry) in writes.entries() {
+                save_receipt(&mut tx, &key, &entry).await?;
             }
         }
-        Ok(stonetread_core::ResponseRecorded {
-            request_runs: target.runs,
-            input,
-            response_run,
-        })
+        Ok(record)
     }
     .await;
     tx.finish(result).await

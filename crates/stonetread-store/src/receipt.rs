@@ -1,14 +1,14 @@
 //! A POST's wire ID may name work another run performs. Only the request row holds
 //! its proof; per-effect keys point to that row, keeping large history submissions linear.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stonetread_core::{
     AgentKey, ClientToolResult, Error, ExternalMessageAccepted, ExternalMessageAdmission,
-    InputOutcome, Message, NewRun, ResponseSubmission, Result, RunId, RunRecord, RunRequested,
-    StoredRunRequest,
+    InputOutcome, Message, NewRun, ResponseRecorded, ResponseSubmission, Result, RunId, RunRecord,
+    RunRequested, StoredRunRequest, ThreadInput,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -109,7 +109,7 @@ impl ExternalReceipt {
 pub(crate) struct Receipt {
     agent: AgentKey,
     author: String,
-    pub(crate) runs: Vec<RunId>,
+    runs: Vec<RunId>,
     #[serde(default)]
     proof: Option<Proof>,
 }
@@ -128,7 +128,7 @@ fn fingerprint(mut value: Value) -> String {
     hex::encode(Sha256::digest(value.to_string().as_bytes()))
 }
 
-pub(crate) struct Offered {
+struct Offered {
     all: Proof,
     retry: Option<String>,
     pending_tools: BTreeSet<String>,
@@ -141,10 +141,7 @@ fn conflict() -> Error {
 }
 
 impl Offered {
-    pub(crate) fn new(
-        submission: ResponseSubmission,
-        pending: &[ClientToolResult],
-    ) -> Result<Self> {
+    fn new(submission: ResponseSubmission, pending: &[ClientToolResult]) -> Result<Self> {
         let mut all = Proof::default();
         let retry = submission
             .answers
@@ -187,13 +184,13 @@ impl Offered {
         })
     }
 
-    pub(crate) fn retry_key(&self) -> Option<&str> {
+    fn retry_key(&self) -> Option<&str> {
         self.retry.as_deref()
     }
 
     /// An explicit answer that made no change must be confirmed against its original
     /// receipt, even if this same POST also accepted a new ordinary message.
-    pub(crate) fn closed_answers(&self, input: &InputOutcome) -> Vec<String> {
+    fn closed_answers<'a>(&'a self, input: &InputOutcome) -> impl Iterator<Item = &'a str> {
         let accepted = input
             .answered
             .iter()
@@ -202,9 +199,8 @@ impl Offered {
         self.all
             .answers
             .keys()
-            .filter(|q| !accepted.contains(q.as_str()))
-            .cloned()
-            .collect()
+            .map(String::as_str)
+            .filter(move |q| !accepted.contains(q))
     }
 
     fn accepted_tools<'a>(&'a self, input: &InputOutcome) -> BTreeSet<&'a str> {
@@ -225,7 +221,7 @@ impl Offered {
             .collect()
     }
 
-    pub(crate) fn effects(&self, input: &InputOutcome) -> Vec<String> {
+    fn effects(&self, input: &InputOutcome) -> Vec<String> {
         let tools = self.accepted_tools(input);
         input
             .messages
@@ -243,7 +239,7 @@ impl Offered {
             .collect()
     }
 
-    pub(crate) fn settled_tool(&self, input: &InputOutcome) -> Option<&str> {
+    fn settled_tool(&self, input: &InputOutcome) -> Option<&str> {
         let id = self.retry_key()?.strip_prefix("t:")?;
         if self.accepted_tools(input).contains(id) {
             None
@@ -290,7 +286,7 @@ impl Offered {
 }
 
 impl Receipt {
-    pub(crate) fn new(
+    fn new(
         request: &NewRun,
         input: &InputOutcome,
         response: Option<&RunRecord>,
@@ -314,16 +310,11 @@ impl Receipt {
         }
     }
 
-    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+    fn same_owner(&self, other: &Self) -> bool {
         self.agent == other.agent && self.author == other.author
     }
 
-    pub(crate) fn check_answer(
-        &self,
-        other: &Self,
-        offered: &Offered,
-        question: &str,
-    ) -> Result<()> {
+    fn check_answer(&self, other: &Self, offered: &Offered, question: &str) -> Result<()> {
         let Some(digest) = self.proof.as_ref().and_then(|p| p.answers.get(question)) else {
             return Err(conflict());
         };
@@ -334,11 +325,11 @@ impl Receipt {
         }
     }
 
-    pub(crate) fn has_proof(&self) -> bool {
+    fn has_proof(&self) -> bool {
         self.proof.is_some()
     }
 
-    pub(crate) fn confirm_tool(&mut self, prior: &Self, offered: &Offered, id: &str) -> Result<()> {
+    fn confirm_tool(&mut self, prior: &Self, offered: &Offered, id: &str) -> Result<()> {
         let accepted = prior
             .proof
             .as_ref()
@@ -357,7 +348,7 @@ impl Receipt {
 
     /// Another request ID may replay a subset of a submission's accepted inputs.
     /// Keep only that subset as the new request's proof, and verify every explicit answer.
-    pub(crate) fn follow(mut self, proposed: &Self, offered: &Offered, key: &str) -> Result<Self> {
+    fn follow(mut self, proposed: &Self, offered: &Offered, key: &str) -> Result<Self> {
         if !self.same_owner(proposed) {
             return Err(conflict());
         }
@@ -398,12 +389,7 @@ impl Receipt {
         Ok(self)
     }
 
-    pub(crate) fn replay(
-        self,
-        proposed: &Self,
-        offered: &Offered,
-        new_effects: &[String],
-    ) -> Result<Self> {
+    fn replay(self, proposed: &Self, offered: &Offered, new_effects: &[String]) -> Result<Self> {
         let proof = self.proof.as_ref().ok_or_else(conflict)?;
         if !self.same_owner(proposed)
             || !new_effects.is_empty()
@@ -424,8 +410,189 @@ impl Receipt {
     }
 }
 
-pub(crate) fn request_key(id: &RunId) -> String {
-    format!("r:{id}")
+/// One response candidate and the immutable evidence for the submitted request.
+/// Build this before locking the scope, and reuse it on a transaction retry.
+pub(crate) struct ResponseInput {
+    request: NewRun,
+    tracked: Option<(String, Offered)>,
+}
+
+impl ResponseInput {
+    pub fn prepare(input: &mut ThreadInput, agent: AgentKey, id: RunId) -> Result<Self> {
+        crate::checks::input(input)?;
+        let request = crate::rules::response_candidate(input, agent, id)?;
+        let tracked = input
+            .submission
+            .take()
+            .map(|s| Offered::new(s, &input.tool_results))
+            .transpose()?
+            .map(|offered| (format!("r:{}", request.run_id), offered));
+        Ok(Self { request, tracked })
+    }
+
+    pub fn request_key(&self) -> Option<&str> {
+        self.tracked.as_ref().map(|(key, _)| key.as_str())
+    }
+
+    pub fn reservation(
+        &self,
+        input: &InputOutcome,
+        existing: Option<&Receipt>,
+    ) -> Result<Option<NewRun>> {
+        if input.messages.is_empty() || existing.is_some() {
+            return Ok(None);
+        }
+        crate::checks::new_run(&self.request)?;
+        Ok(Some(self.request.clone()))
+    }
+
+    /// Collect the evidence needed to verify the accepted input. Only one prior
+    /// receipt at a time is read, even for a POST containing many closed answers.
+    pub fn review(
+        &self,
+        input: InputOutcome,
+        existing: Option<Receipt>,
+        reserved: Option<RunRequested>,
+    ) -> Result<Review<'_>> {
+        let response_run = reserved
+            .map(|run| crate::rules::reserved(run, self.tracked.is_some()))
+            .transpose()?;
+        let offered = self.tracked.as_ref().map(|(_, offered)| offered);
+        let receipt = Receipt::new(&self.request, &input, response_run.as_ref(), offered);
+        let effects = offered.map_or_default(|o| o.effects(&input));
+        let mut review = Review {
+            input,
+            response_run,
+            receipt,
+            effects,
+            existing,
+            tracked: self.tracked.as_ref(),
+            checks: VecDeque::new(),
+        };
+        if let Some(offered) = offered {
+            if let Some(tool) = offered.settled_tool(&review.input) {
+                review.checks.push_back(Check::Tool(tool));
+            }
+            if review.existing.is_none() {
+                review
+                    .checks
+                    .extend(offered.closed_answers(&review.input).map(Check::Answer));
+                if review.effects.is_empty()
+                    && let Some(retry) = offered.retry_key()
+                {
+                    review.checks.push_back(Check::Retry(retry));
+                }
+            }
+        }
+        Ok(review)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Check<'a> {
+    Tool(&'a str),
+    LegacyTool(&'a str),
+    Answer(&'a str),
+    Retry(&'a str),
+}
+
+pub(crate) struct Review<'a> {
+    input: InputOutcome,
+    response_run: Option<RunRecord>,
+    receipt: Receipt,
+    effects: Vec<String>,
+    existing: Option<Receipt>,
+    tracked: Option<&'a (String, Offered)>,
+    checks: VecDeque<Check<'a>>,
+}
+
+impl Review<'_> {
+    /// Bind each lookup key to its check. The store only supplies the read,
+    /// synchronously in memory or asynchronously on the locked SQL connection.
+    pub fn next_check(&mut self) -> Option<(String, impl FnOnce(Option<Receipt>) -> Result<()>)> {
+        let (_, offered) = self.tracked?;
+        let check = *self.checks.front()?;
+        let key = match check {
+            Check::Tool(id) => format!("t:{id}"),
+            Check::LegacyTool(id) | Check::Answer(id) => format!("q:{id}"),
+            Check::Retry(key) => key.to_owned(),
+        };
+        Some((key, move |prior: Option<Receipt>| {
+            self.checks.pop_front();
+            match check {
+                Check::Tool(id) => {
+                    if let Some(prior) = prior {
+                        self.receipt.confirm_tool(&prior, offered, id)?;
+                    } else {
+                        self.checks.push_front(Check::LegacyTool(id));
+                    }
+                }
+                Check::LegacyTool(_) => {
+                    if prior.is_some_and(|old| !old.has_proof()) {
+                        return Err(Error::invalid_argument(
+                            "client tool receipt predates verification",
+                        ));
+                    }
+                }
+                Check::Answer(id) => {
+                    let prior = prior.ok_or_else(|| Error::question_not_pending(&id.into()))?;
+                    prior.check_answer(&self.receipt, offered, id)?;
+                }
+                Check::Retry(key) => {
+                    if let Some(prior) = prior
+                        && (prior.same_owner(&self.receipt) || !key.starts_with("m:"))
+                    {
+                        self.receipt = prior.follow(&self.receipt, offered, key)?;
+                    }
+                }
+            }
+            Ok(())
+        }))
+    }
+
+    pub fn finish(mut self) -> Result<(ResponseRecorded, Option<Writes>)> {
+        if !self.checks.is_empty() {
+            return Err(Error::internal("missing response receipt check"));
+        }
+        let mut save = None;
+        if let Some((key, offered)) = self.tracked {
+            if let Some(stored) = self.existing {
+                self.receipt = stored.replay(&self.receipt, offered, &self.effects)?;
+            } else {
+                save = Some(key.clone());
+            }
+        }
+        let record = ResponseRecorded {
+            request_runs: self.receipt.runs.clone(),
+            input: self.input,
+            response_run: self.response_run,
+        };
+        let writes = save.map(|key| Writes {
+            key,
+            effects: self.effects,
+            receipt: self.receipt,
+        });
+        Ok((record, writes))
+    }
+}
+
+/// A single request owns the proof. Stream its small effect pointers first.
+pub(crate) struct Writes {
+    key: String,
+    effects: Vec<String>,
+    receipt: Receipt,
+}
+
+impl Writes {
+    pub fn entries(self) -> impl Iterator<Item = (String, Entry)> {
+        let pointer = Entry::Effect {
+            request: self.key.clone(),
+        };
+        self.effects
+            .into_iter()
+            .map(move |effect| (effect, pointer.clone()))
+            .chain(std::iter::once((self.key, Entry::Request(self.receipt))))
+    }
 }
 
 pub(crate) fn lookup(entries: &BTreeMap<String, Entry>, key: &str) -> Result<Option<Receipt>> {
