@@ -686,7 +686,7 @@ impl Tx {
             news,
             finished_status: None,
         };
-        let drafts = plan(&moment);
+        let drafts = crate::checks::planned_events(plan, &moment)?;
         self.append_events(self.scope.running_run_id, drafts)
             .await?;
         Ok(())

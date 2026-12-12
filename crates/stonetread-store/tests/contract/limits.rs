@@ -13,8 +13,8 @@ use stonetread_core::{
 
 use super::Harness;
 use super::build::{
-    AGENT, KIM, LEASE, POD_2, events, finish, messages, model_call, new_run, quiet, run, run_ref,
-    running, said, snapshot, step_with_calls,
+    AGENT, KIM, LEASE, POD_2, draft, events, finish, input, messages, model_call, new_run, quiet,
+    run, run_ref, running, said, snapshot, step_with_calls,
 };
 
 /// JSON nested `depth` deep.
@@ -45,6 +45,61 @@ pub async fn metadata_depth_includes_the_final_message_wrapper(h: &Harness) {
         ErrorCode::InvalidArgument
     );
     assert_eq!(messages(h, "depth").await.len(), 1);
+}
+
+/// The plan runs after message insertion. A bad second draft rolls back the entire input.
+pub async fn limits_invalid_news_rolls_back_input(h: &Harness) {
+    use stonetread_core::limits::MAX_EVENT_TYPE_LEN;
+
+    let request = || input("t-1", KIM).messages([said("m-1", "hello")]);
+    let refused = h
+        .store
+        .record_input(request(), &|_| {
+            vec![draft("CUSTOM"), draft(&"E".repeat(MAX_EVENT_TYPE_LEN + 1))]
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::InvalidArgument);
+    assert!(h.store.thread(&"t-1".into()).await.unwrap().is_none());
+
+    let event_type = "E".repeat(MAX_EVENT_TYPE_LEN);
+    h.store
+        .record_input(request(), &|_| vec![draft(&event_type)])
+        .await
+        .unwrap();
+    let stored = messages(h, "t-1").await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].seq, 1);
+    let written = events(h, "t-1").await;
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].seq, 1);
+    assert_eq!(written[0].event_type, event_type);
+}
+
+/// A refused terminal plan must leave the previous events and write fence unchanged.
+pub async fn limits_invalid_terminal_payload_rolls_back_finish(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let before = run(h, "t-1", "r-1").await;
+    let initial_events = events(h, "t-1").await;
+    let done = RunFinish {
+        events: vec![draft("CUSTOM")],
+        messages: vec![Message::assistant("done").id("a-1")],
+        ..finish(RunStatus::Succeeded)
+    };
+    let refused = h
+        .store
+        .finish_run(&writer.run, writer.fence, done, &|_| {
+            vec![EventDraft::new("RUN_FINISHED", nested(MAX_JSON_DEPTH + 1))]
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::InvalidArgument);
+    assert_eq!(run(h, "t-1", "r-1").await, before);
+    assert_eq!(events(h, "t-1").await, initial_events);
+    assert!(messages(h, "t-1").await.is_empty());
+
+    let ended = writer.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    assert_eq!(ended.events.last_seq, 2);
 }
 
 /// M-3: JSON nested deeper than 100 is `INVALID_ARGUMENT` in a flush and in a step, and 100

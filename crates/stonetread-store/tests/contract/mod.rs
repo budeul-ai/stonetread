@@ -425,6 +425,8 @@ macro_rules! contract_tests {
                 w3_an_old_owners_finish_after_the_new_owner_finished_is_lost,
             ],
             limits: [
+                limits_invalid_news_rolls_back_input,
+                limits_invalid_terminal_payload_rolls_back_finish,
                 limits_json_nested_deeper_than_a_hundred_is_refused,
                 metadata_depth_includes_the_final_message_wrapper,
                 limits_ids_out_of_the_rule_are_invalid_ids,

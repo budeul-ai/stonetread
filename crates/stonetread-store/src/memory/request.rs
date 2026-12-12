@@ -150,7 +150,7 @@ pub(super) fn request_in(
     // R6.
     let shown: Vec<_> = stored.iter().filter(|m| m.visible).cloned().collect();
     if !shown.is_empty() {
-        tx.tell(plan, vec![ThreadNews::Messages { messages: shown }]);
+        tx.tell(plan, vec![ThreadNews::Messages { messages: shown }])?;
     }
     let Some(run) = tx.rows.run(&run_id).cloned() else {
         return Err(crate::rules::requested_run_missing());

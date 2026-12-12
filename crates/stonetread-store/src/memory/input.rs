@@ -117,7 +117,7 @@ pub(super) fn record_in(
     // A9, F5.
     restart_client_tool_clock(tx, interrupts_before, input.client_tool_timeout);
     // A10: once, after everything else.
-    tx.tell(plan, news);
+    tx.tell(plan, news)?;
     outcome.continued = continued
         .iter()
         .filter_map(|run_id| tx.rows.run(run_id).cloned())
