@@ -2,7 +2,6 @@
 //! Conversation subscribers keep the original IDs and sequence numbers.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use ag_ui::{
     Event, RunErrorEvent, RunFinishedEvent, RunOutcome, SubagentErrorEvent, SubagentFinishedEvent,
@@ -11,11 +10,11 @@ use ag_ui::{
 use futures::{Stream, StreamExt};
 use stonetread_core::{
     Error, ExecutionScope, MessageQuery, QuestionKind, QuestionQuery, QuestionStatus, Result,
-    RunId, RunQuery, RunRecord, RunRef, RunStatus, Store, StoredMessage, ThreadId, ToolCallQuery,
-    ToolCallStatus,
+    RunId, RunRecord, RunRef, RunStatus, StoredMessage, ThreadId, ToolCallQuery, ToolCallStatus,
 };
 
 use super::{Frame, Subscription, Subscriptions};
+use crate::reads::SubscriptionReads;
 use crate::{EventTailer, IDLE_POLL, PAGE, wire};
 
 impl Subscriptions {
@@ -114,7 +113,7 @@ fn failure(error: &Error) -> Event {
 /// (subagents.md "AG-UI"), within the one run the response is on the wire.
 #[allow(clippy::too_many_lines)] // One loop: a run's events, then what follows its end.
 fn execution<'a>(
-    store: &'a Arc<dyn Store>,
+    store: &'a SubscriptionReads,
     scope: &'a ExecutionScope,
     mut id: RunId,
     visited: &'a mut HashSet<RunId>,
@@ -134,12 +133,12 @@ fn execution<'a>(
         let mut ended: Option<(RunRecord, Option<RunOutcome>)> = None;
         loop {
             if let Some((finished, recorded)) = &ended {
-                match after_run(store.as_ref(), finished).await? {
+                match after_run(store, finished).await? {
                     After::Done => {
                         for event in open.suspend_all() {
                             yield event;
                         }
-                        yield terminal(store.as_ref(), finished, recorded.clone()).await?;
+                        yield terminal(store, finished, recorded.clone()).await?;
                         return;
                     }
                     After::Stopped => {
@@ -161,7 +160,7 @@ fn execution<'a>(
                             for event in open.suspend_all() {
                                 yield event;
                             }
-                            yield terminal(store.as_ref(), finished, recorded.clone()).await?;
+                            yield terminal(store, finished, recorded.clone()).await?;
                             return;
                         }
                         id = carrier;
@@ -201,7 +200,7 @@ fn execution<'a>(
                         }
                         // Later turns can change the shared conversation. Restore only the caller's
                         // input history and the messages written by this submission's executions.
-                        let messages = restore_messages(store.as_ref(), scope, visited, history).await?;
+                        let messages = restore_messages(store, scope, visited, history).await?;
                         yield Event::messages_snapshot(messages);
                         if Some(head.last_event_seq) == run.last_event_seq && let Some(state) = head.state {
                             yield Event::state_snapshot(state);
@@ -384,7 +383,7 @@ enum After {
 /// once its sub-agents are done, as `RunHandle::wait` follows it (subagents.md "세워 두기"). A
 /// run that also waited for the caller (a client tool, an approval, an input), and any other
 /// run, ends the response.
-async fn after_run(store: &dyn Store, run: &RunRecord) -> Result<After> {
+async fn after_run(store: &SubscriptionReads, run: &RunRecord) -> Result<After> {
     // A stop while the parent still ran closed its parked calls. Their news is stored
     // after RUN_FINISHED, outside this response's run, so close them here as well.
     if run.status == RunStatus::Cancelled {
@@ -417,7 +416,10 @@ async fn after_run(store: &dyn Store, run: &RunRecord) -> Result<After> {
         return Ok(After::Wait);
     }
     // The first run made to continue it reads the results (core C1).
-    Ok(match first_carrier(store, run, &run.run_id).await? {
+    let first = store
+        .first_continuation(&run.scope, &run.agent, &run.run_id)
+        .await?;
+    Ok(match first {
         Some(carrier) => After::Next(carrier),
         None if delegated
             .iter()
@@ -429,25 +431,10 @@ async fn after_run(store: &dyn Store, run: &RunRecord) -> Result<After> {
     })
 }
 
-/// Only the first run continuing an asking run announces its results. A subsequent
-/// reader of a non-blocking reply may have the same `continues` value.
-async fn first_carrier(
-    store: &dyn Store,
-    run: &RunRecord,
-    asking: &RunId,
-) -> Result<Option<RunId>> {
-    Ok(store
-        .runs(&RunQuery::new(&run.scope).agent(run.agent.clone()))
-        .await?
-        .into_iter()
-        .find(|later| later.continues.as_ref() == Some(asking))
-        .map(|later| later.run_id))
-}
-
 /// Delivery stores a sub-agent's result outside any run (A11). Restore it only when
 /// replaying the carrier that announced it, so an earlier response that stopped at a
 /// client tool or approval cannot acquire results from a later request.
-async fn carried_results(store: &dyn Store, run: &RunRecord) -> Result<Vec<StoredMessage>> {
+async fn carried_results(store: &SubscriptionReads, run: &RunRecord) -> Result<Vec<StoredMessage>> {
     let Some(asking) = &run.continues else {
         return Ok(Vec::new());
     };
@@ -457,7 +444,11 @@ async fn carried_results(store: &dyn Store, run: &RunRecord) -> Result<Vec<Store
         .status(QuestionStatus::Answered);
     let questions = store.questions(&query).await?;
     if questions.is_empty()
-        || first_carrier(store, run, asking).await?.as_ref() != Some(&run.run_id)
+        || store
+            .first_continuation(&run.scope, &run.agent, asking)
+            .await?
+            .as_ref()
+            != Some(&run.run_id)
     {
         return Ok(Vec::new());
     }
@@ -483,7 +474,7 @@ async fn carried_results(store: &dyn Store, run: &RunRecord) -> Result<Vec<Store
 }
 
 async fn restore_messages(
-    store: &dyn Store,
+    store: &SubscriptionReads,
     scope: &ExecutionScope,
     runs: &HashSet<RunId>,
     history: &[ag_ui::Message],
@@ -518,7 +509,7 @@ async fn restore_messages(
     Ok(messages)
 }
 
-async fn success(store: &dyn Store, run: &RunRecord) -> Result<RunOutcome> {
+async fn success(store: &SubscriptionReads, run: &RunRecord) -> Result<RunOutcome> {
     let query = ToolCallQuery::new(&run.scope)
         .run(&run.run_id)
         .statuses([ToolCallStatus::AwaitingClient])
@@ -532,7 +523,7 @@ async fn success(store: &dyn Store, run: &RunRecord) -> Result<RunOutcome> {
 }
 
 async fn terminal(
-    store: &dyn Store,
+    store: &SubscriptionReads,
     run: &RunRecord,
     recorded: Option<RunOutcome>,
 ) -> Result<Event> {

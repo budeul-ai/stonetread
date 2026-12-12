@@ -19,6 +19,7 @@ use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::reads::SubscriptionReads;
 use crate::{
     GAP_WAIT, IDLE_POLL, PAGE, PAGES_PER_CYCLE, RECENT, RECENT_BYTES, TAIL_CONCURRENCY, wire,
 };
@@ -224,7 +225,7 @@ struct Followed {
 }
 
 struct Inner {
-    store: Arc<dyn Store>,
+    store: SubscriptionReads,
     settings: TailerSettings,
     threads: Mutex<HashMap<ExecutionScope, Followed>>,
     wake: Notify,
@@ -275,7 +276,7 @@ impl EventTailer {
     pub fn start(store: Arc<dyn Store>, settings: TailerSettings) -> Self {
         let manual = settings.manual();
         let inner = Arc::new(Inner {
-            store,
+            store: SubscriptionReads::new(store),
             settings,
             threads: Mutex::new(HashMap::new()),
             wake: Notify::new(),
@@ -363,7 +364,7 @@ impl EventTailer {
         let inner = &self.inner;
         let jobs = plan(inner, &HashSet::new()).await;
         futures::stream::iter(jobs)
-            .map(|job| read_job(Arc::clone(&inner.store), job))
+            .map(|job| read_job(inner.store.clone(), job))
             .buffer_unordered(TAIL_CONCURRENCY)
             .for_each(|read| {
                 take_in(inner, read);
@@ -493,7 +494,10 @@ fn head_of(head: ThreadHead) -> Head {
 }
 
 /// The thread's visible messages as AG-UI messages, for the check's seed.
-async fn seed(store: &dyn Store, thread_id: &ExecutionScope) -> Result<Vec<ag_ui::Message>> {
+async fn seed(
+    store: &SubscriptionReads,
+    thread_id: &ExecutionScope,
+) -> Result<Vec<ag_ui::Message>> {
     let query = MessageQuery::new(thread_id).visible_only();
     Ok(store
         .messages(&query)
@@ -521,7 +525,7 @@ async fn poll_loop(inner: Arc<Inner>) {
             && let Some(job) = queued.pop_front()
         {
             let thread_id = job.thread_id.clone();
-            let task = tokio::spawn(read_job(Arc::clone(&inner.store), job));
+            let task = tokio::spawn(read_job(inner.store.clone(), job));
             busy.insert(thread_id.clone(), task.abort_handle());
             reads.push(async move { (thread_id, task.await) }.boxed());
         }
@@ -712,8 +716,8 @@ struct Read {
     seed: Option<Vec<ag_ui::Message>>,
 }
 
-async fn read_job(store: Arc<dyn Store>, mut job: Job) -> Read {
-    let (events, state) = read_new(store.as_ref(), &job).await;
+async fn read_job(store: SubscriptionReads, mut job: Job) -> Read {
+    let (events, state) = read_new(&store, &job).await;
     if state == ReadState::Complete && !job.head.deleted && holed(&job, &events) {
         // Events missing below the head are a hole only when the thread is still there: another
         // process may have deleted it and purged them since its head was read.
@@ -734,7 +738,7 @@ async fn read_job(store: Arc<dyn Store>, mut job: Job) -> Read {
             .iter()
             .any(|(_, event)| matches!(event, Some(Event::RunStarted(_))))
     {
-        match seed(store.as_ref(), &job.thread_id).await {
+        match seed(&store, &job.thread_id).await {
             Ok(seed) => Some(seed),
             Err(error) => {
                 tracing::warn!(thread = %job.thread_id, %error, "the check's seed could not be read; it starts at a later RUN_STARTED");
@@ -770,7 +774,10 @@ fn holed(job: &Job, events: &[(Arc<Logged>, Option<Event>)]) -> bool {
 
 /// The events after `job.known` up to the head, at most `PAGES_PER_CYCLE` pages; `false` when
 /// some are left for the next cycle.
-async fn read_new(store: &dyn Store, job: &Job) -> (Vec<(Arc<Logged>, Option<Event>)>, ReadState) {
+async fn read_new(
+    store: &SubscriptionReads,
+    job: &Job,
+) -> (Vec<(Arc<Logged>, Option<Event>)>, ReadState) {
     let mut read = Vec::new();
     let mut after = job.known;
     let mut remaining = crate::PAGE_BYTES;
