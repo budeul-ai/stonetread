@@ -2,12 +2,12 @@
 //! its tool is still attached, its input schema and account still match, and no gate refuses.
 
 use stonetread_core::{
-    AllowedBy, ErrorCode, GrantLookup, RunRecord, RunsOn, ToolCallStatus, split_toolset_tool,
+    AllowedBy, ErrorCode, RunRecord, RunsOn, ToolCallStatus, split_toolset_tool,
 };
 
 use crate::assemble::{CallKind, owns_tool};
 use crate::gates::Decision;
-use crate::run_loop::{Exit, Live, read};
+use crate::run_loop::{Exit, Live};
 use crate::sentences::{
     TOOL_CHANGED, TOOL_GONE, TOOLSET_ACCOUNT_CHANGED, TOOLSET_TOOL_CHANGED_SINCE_APPROVAL,
     TOOLSET_UNAVAILABLE, gate_refused, toolset_error, unknown_not_again,
@@ -246,58 +246,23 @@ async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck, Exit> {
             }));
         }
     };
-    if exec.allowed_by == AllowedBy::Grant
-        && let Decision::Ask { input, ask, joint } = &decision
-    {
-        // After takeover there is no in-memory proof for a grant. It can still authorize
-        // another attempt when the current offer resolves to the very same stored grant.
-        let Some(offer) = ask.offer().filter(|_| !input) else {
+    // A takeover can recover a remembered approval only through the same stored grant.
+    if exec.allowed_by == AllowedBy::Grant {
+        let Decision::Ask { input, ask, joint } = &decision else {
             return Ok(Recheck::GrantGone);
         };
-        let lookup = GrantLookup {
-            agent: live.key().clone(),
-            key: offer.key.clone(),
-            account: exec.account.clone(),
-            requested_by: exec.requested_by.clone(),
-            scope: live.owned.record.scope.clone(),
-        };
-        let grant = read(|| live.store().find_grant(&lookup)).await?;
-        if grant
-            .filter(|grant| {
-                crate::gates::grant_covers(exec.account.as_deref(), *joint, offer, grant)
-            })
-            .map(|grant| grant.id)
-            != exec.grant_id
+        if exec
+            .matching_grant(live, *input, ask, *joint)
+            .await?
+            .is_none_or(|grant| Some(grant.id) != exec.grant_id)
         {
             return Ok(Recheck::GrantGone);
         }
     }
-    Ok(if authorization_matches(exec, &decision) {
-        exec.authorization = exec.authorization_for(&decision);
+    Ok(if exec.reauthorize(live, &decision) {
         outcome
     } else {
         let reason = "the tool's checked arguments or approval terms changed";
         refuse(ToolCallStatus::Denied, gate_refused(reason), reason, None)
     })
-}
-
-fn authorization_matches(exec: &Exec, decision: &Decision) -> bool {
-    if let Decision::Ask {
-        input: true, ask, ..
-    } = decision
-    {
-        let Some(value) = &exec.input else {
-            return false;
-        };
-        if let Some(schema) = &ask.response_schema
-            && stonetread_core::limits::check_schema_value(schema, value).is_err()
-        {
-            return false;
-        }
-    }
-    let checked = exec.authorization_for(decision);
-    let has_binding = exec.preparation.fingerprint().is_some();
-    let binding_is_required =
-        exec.authorization.is_some() || exec.allowed_by == AllowedBy::Approval;
-    (!binding_is_required || exec.authorization == checked) && (!has_binding || checked.is_some())
 }

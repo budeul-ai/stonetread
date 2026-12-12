@@ -429,6 +429,153 @@ async fn e8_a_gate_that_asks_again_raises_no_second_question() {
     assert_eq!(model.remaining(), 0);
 }
 
+crate::both!(approval_requires_the_same_question_and_remember_offer);
+async fn approval_requires_the_same_question_and_remember_offer(backend: Backend) {
+    let model = ScriptedProvider::new();
+    let resolver = TestResolver::with(Vec::new());
+    let Some(h) =
+        Harness::agents_on(backend, 1, Parts::new(&model).resolver(resolver.clone())).await
+    else {
+        return;
+    };
+    let initial = PermissionDecision::approval("Deliver the message?").remember("mail");
+    for legacy in [false, true] {
+        h.a().store.write_legacy_questions(legacy);
+        for (case, next) in [
+            ("same", initial.clone()),
+            (
+                "message",
+                PermissionDecision::approval("Deliver another message?").remember("mail"),
+            ),
+            (
+                "key",
+                PermissionDecision::approval("Deliver the message?").remember("other-mail"),
+            ),
+            ("scope", initial.clone().any_requester()),
+            (
+                "lifetime",
+                initial
+                    .clone()
+                    .remember_expires_in(std::time::Duration::from_secs(30)),
+            ),
+            ("open", PermissionDecision::Open),
+        ] {
+            let (tool, seen) = reading_cx("deliver", schema(&[]));
+            let original = initial.clone();
+            let tool = tool.gate(move |_, cx| {
+                if cx.approved_by().is_some() {
+                    next.clone()
+                } else {
+                    original.clone()
+                }
+            });
+            resolver.set(vec![agent("a").tool(tool).build().unwrap()]);
+            model.queue(Reply::call("deliver", json!({})));
+            model.queue(Reply::text("done"));
+            let t = thread(&format!("approval-{case}-{legacy}"));
+            let question = interrupted(&h, &t, "a").await.remove(0);
+            let stored = h.question(&t, &question.id).await;
+            assert_eq!(stored.body.authorization_fingerprint.is_none(), legacy);
+            let result = carried(&h, &t, vec![Answer::approve(question.id)], &minsu()).await;
+            assert_eq!(result.outcome, Outcome::Succeeded);
+            let call = calls_named(&h, &t, "deliver").await.remove(0);
+            let attempts = seen.lock().unwrap().len();
+            if case == "same" {
+                assert_eq!((call.status, attempts), (ToolCallStatus::Succeeded, 1));
+            } else {
+                assert_eq!(
+                    (call.status, attempts),
+                    (ToolCallStatus::Denied, 0),
+                    "{case} legacy={legacy}"
+                );
+                assert!(call.error.unwrap().contains("approval terms changed"));
+            }
+        }
+    }
+    model.assert_done();
+}
+
+#[tokio::test]
+async fn a_retry_question_keeps_the_original_authorization_terms() {
+    for (legacy, grant, changed, expected) in [
+        (false, false, true, ToolCallStatus::Unknown),
+        (true, false, false, ToolCallStatus::Succeeded),
+        (true, false, true, ToolCallStatus::Unknown),
+        (true, true, false, ToolCallStatus::Unknown),
+    ] {
+        let update = Arc::new(AtomicBool::new(false));
+        let gate = update.clone();
+        let first = AtomicBool::new(true);
+        let tool = Tool::builder("deliver")
+            .description("Deliver a message.")
+            .input_schema(schema(&[]))
+            .function(move |_, _| {
+                let unknown = first.swap(false, Ordering::SeqCst);
+                async move {
+                    if unknown {
+                        Err(ToolError::unknown("no receipt"))
+                    } else {
+                        Ok("sent")
+                    }
+                }
+            })
+            .gate(move |_, _| {
+                PermissionDecision::approval(if gate.load(Ordering::SeqCst) {
+                    "Deliver another message?"
+                } else {
+                    "Deliver the message?"
+                })
+                .remember("mail")
+            });
+        let model = ScriptedProvider::new()
+            .then_call("deliver", json!({}))
+            .then_text("done");
+        let h = Harness::agents(
+            1,
+            Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+        )
+        .await;
+        h.a().store.write_legacy_questions(legacy);
+        if grant {
+            h.a()
+                .engine
+                .grant(
+                    stonetread_core::NewGrant::new("a", "mail")
+                        .requested_by(minsu())
+                        .every_thread()
+                        .granted_by(minsu()),
+                )
+                .await
+                .unwrap();
+        }
+        let t = thread("retry");
+        let first = interrupted(&h, &t, "a").await.remove(0);
+        let retry = if grant {
+            first
+        } else {
+            let result = carried(&h, &t, vec![Answer::approve(first.id)], &minsu()).await;
+            interrupts(&result).remove(0)
+        };
+        assert_eq!(retry.kind, stonetread_core::QuestionKind::Retry);
+        update.store(changed, Ordering::SeqCst);
+        let finished = carried(&h, &t, vec![Answer::approve(retry.id)], &minsu()).await;
+        assert_eq!(finished.outcome, Outcome::Succeeded);
+        let call = calls_named(&h, &t, "deliver").await.remove(0);
+        assert_eq!(
+            call.status, expected,
+            "legacy={legacy} grant={grant} changed={changed}"
+        );
+        assert_eq!(
+            call.retries,
+            u8::from(expected == ToolCallStatus::Succeeded)
+        );
+        if expected == ToolCallStatus::Unknown {
+            assert!(result_of(&model, 1, &call.tool_call_id).contains("approval terms changed"));
+        }
+        model.assert_done();
+    }
+}
+
 fn input_tool() -> (Tool, Arc<Mutex<Vec<support::tools::Seen>>>) {
     let (tool, seen) = reading_cx("deploy", schema(&[]));
     let tool = tool

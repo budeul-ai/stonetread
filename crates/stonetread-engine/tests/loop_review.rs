@@ -594,10 +594,33 @@ async fn tool_tasks_end_with_their_body() {
 
 #[tokio::test]
 async fn a_retry_whose_grant_is_gone_is_told_it_ran_once() {
+    grant_lost_at_takeover(None, false).await;
+}
+
+#[tokio::test]
+async fn a_grant_retry_after_takeover_still_requires_the_same_offer() {
+    grant_lost_at_takeover(Some(PermissionDecision::Open), false).await;
+    grant_lost_at_takeover(
+        Some(PermissionDecision::approval("t?").remember("other:key")),
+        false,
+    )
+    .await;
+}
+
+/// Keep the grant but change the gate after the first start, or revoke the grant.
+async fn grant_lost_at_takeover(change: Option<PermissionDecision>, lost_reply: bool) {
     let hold = Hold::new();
     let (tool, count) = held("t", &hold);
+    let revoke = change.is_none();
     let tool = tool
-        .gate(|_args, _cx| PermissionDecision::approval("t?").remember("t:key"))
+        .gate(move |_, cx| {
+            if cx.approved_by().is_some()
+                && let Some(next) = &change
+            {
+                return next.clone();
+            }
+            PermissionDecision::approval("t?").remember("t:key")
+        })
         .idempotent();
     let model = ScriptedProvider::new()
         .then_call("t", json!({}))
@@ -623,13 +646,20 @@ async fn a_retry_whose_grant_is_gone_is_told_it_ran_once() {
     hold.entered().await;
     h.a().kill();
     hold.release();
-    h.b().engine.revoke_grant(grant.id, &kim()).await.unwrap();
+    if revoke {
+        h.b().engine.revoke_grant(grant.id, &kim()).await.unwrap();
+    }
+    if lost_reply {
+        h.b()
+            .store
+            .fault_next("start_tool_calls", Fault::AfterCommit);
+    }
     h.advance(PAST_THE_LEASE);
     h.b().tick_sweep().await;
     run.wait().await.unwrap();
     assert_eq!(count.get(), 1);
     let call = calls_named(&h, &t, "t").await.remove(0);
-    assert_eq!(call.status, ToolCallStatus::Unknown);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
     assert_eq!(told(&model, &call), GRANT_GONE);
     assert_eq!(model.remaining(), 0);
 }
@@ -705,47 +735,7 @@ async fn grant_gone_after_the_tool_said(lost_reply: bool) {
 /// with the reply of its start lost: the call's row tells the read-back what the store said.
 #[tokio::test]
 async fn a_lost_reply_on_a_retry_whose_grant_is_gone_reads_the_row() {
-    let hold = Hold::new();
-    let (tool, count) = held("t", &hold);
-    let tool = tool
-        .gate(|_args, _cx| PermissionDecision::approval("t?").remember("t:key"))
-        .idempotent();
-    let model = ScriptedProvider::new()
-        .then_call("t", json!({}))
-        .then_text("한 번 했습니다");
-    let h = Harness::agents(
-        2,
-        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
-    )
-    .await;
-    let t = thread("t");
-    let grant = h
-        .a()
-        .engine
-        .grant(
-            NewGrant::new("a", "t:key")
-                .requested_by(kim())
-                .every_thread()
-                .granted_by(kim()),
-        )
-        .await
-        .unwrap();
-    let run = h.a().engine.run(ask_kim(&t, "a")).await.unwrap();
-    hold.entered().await;
-    h.a().kill();
-    hold.release();
-    h.b().engine.revoke_grant(grant.id, &kim()).await.unwrap();
-    h.b()
-        .store
-        .fault_next("start_tool_calls", Fault::AfterCommit);
-    h.advance(PAST_THE_LEASE);
-    h.b().tick_sweep().await;
-    run.wait().await.unwrap();
-    assert_eq!(count.get(), 1);
-    let call = calls_named(&h, &t, "t").await.remove(0);
-    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
-    assert_eq!(told(&model, &call), GRANT_GONE);
-    assert_eq!(model.remaining(), 0);
+    grant_lost_at_takeover(None, true).await;
 }
 
 /// Step 0 of the continuation plan (the early return of `carry_on`): a run whose answer is

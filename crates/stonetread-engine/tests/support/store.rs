@@ -65,6 +65,7 @@ pub struct TestStore {
     overlaps: Mutex<Vec<RunRef>>,
     /// Answered questions read back with an answer that is not an answer's stored form.
     corrupt_answers: Mutex<bool>,
+    legacy_questions: Mutex<bool>,
     /// How every `release_run` that has come back let go, in order.
     releases: Mutex<Vec<Release>>,
     /// The error text of every `observer_failed`, in order.
@@ -87,6 +88,7 @@ impl TestStore {
             in_flight: Mutex::new(HashMap::new()),
             overlaps: Mutex::new(Vec::new()),
             corrupt_answers: Mutex::new(false),
+            legacy_questions: Mutex::new(false),
             releases: Mutex::new(Vec::new()),
             observer_errors: Mutex::new(Vec::new()),
             posts: Mutex::new(Vec::new()),
@@ -110,6 +112,11 @@ impl TestStore {
     /// From now on, answered questions read back with an answer no `Answer::from_stored` reads.
     pub fn corrupt_answers(&self) {
         *self.corrupt_answers.lock().unwrap() = true;
+    }
+
+    /// Simulate a worker that persisted gate questions before Rust saved a fingerprint.
+    pub fn write_legacy_questions(&self, legacy: bool) {
+        *self.legacy_questions.lock().unwrap() = legacy;
     }
 
     /// The next call of `method` (or of any method, with [`ANY`]) meets `fault`.
@@ -614,9 +621,14 @@ impl Store for TestStore {
         &'a self,
         run: &'a RunRef,
         fence: Fence,
-        finish: RunFinish,
+        mut finish: RunFinish,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, Fenced<RunFinished>> {
+        if *self.legacy_questions.lock().unwrap() {
+            for question in &mut finish.questions {
+                question.body.authorization_fingerprint = None;
+            }
+        }
         let events = finish.events.len();
         Box::pin(self.call(
             "finish_run",

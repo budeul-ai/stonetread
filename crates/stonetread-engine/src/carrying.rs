@@ -156,7 +156,6 @@ pub(crate) struct Approval {
     pub(crate) retry: bool,
     /// A gate's input, as it was given.
     pub(crate) input: Option<Value>,
-    pub(crate) authorization: Option<String>,
 }
 
 /// Resolves a call that is waiting for `run`, according to its stored status.
@@ -185,7 +184,6 @@ pub(crate) fn next(waiting: &Waiting, run: &RunRecord) -> Result<Next> {
                 Next::Start(Approval {
                     by: question.answered_by.clone(),
                     retry: question.kind == QuestionKind::Retry,
-                    authorization: question.body.authorization_fingerprint.clone(),
                     input: waiting.original_input()?,
                 })
             } else {
@@ -667,7 +665,6 @@ mod tests {
                     by: minsu.clone(),
                     retry: false,
                     input: None,
-                    authorization: None,
                 }),
             ),
             (
@@ -692,7 +689,6 @@ mod tests {
                     by: minsu.clone(),
                     retry: false,
                     input: Some(json!("x")),
-                    authorization: None,
                 }),
             ),
             (
@@ -707,7 +703,6 @@ mod tests {
                     by: minsu.clone(),
                     retry: true,
                     input: Some(json!(null)),
-                    authorization: None,
                 }),
             ),
             (
@@ -722,7 +717,6 @@ mod tests {
                     by: minsu.clone(),
                     retry: true,
                     input: None,
-                    authorization: None,
                 }),
             ),
             (
