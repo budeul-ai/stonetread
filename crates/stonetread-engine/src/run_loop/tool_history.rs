@@ -104,7 +104,7 @@ impl ToolHistory {
         &mut self,
         live: &Live,
         reason: &str,
-        first: Option<&super::StoredCall>,
+        first: Option<&crate::tools::StoredCall>,
         context: &ModelToolContext,
     ) -> Result<Value, Exit> {
         let mut detail = json!({"finish_reason": reason});

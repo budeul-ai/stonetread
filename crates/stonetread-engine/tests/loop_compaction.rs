@@ -14,8 +14,9 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde_json::json;
 use stonetread_core::{
-    Answer, Compaction, ContextPolicy, ExecutionScope, Message, ModelCallPurpose, ModelError,
-    ModelProvider, ModelRequest, ModelSpec, ModelStream, Outcome, RunStatus, SummaryPolicy,
+    Answer, Compaction, ContextPolicy, ErrorCode, ExecutionScope, Message, ModelCallPurpose,
+    ModelError, ModelProvider, ModelRequest, ModelSpec, ModelStream, Outcome, RunStatus,
+    SummaryPolicy, Usage,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::tools::{held, send_mail};
@@ -354,24 +355,67 @@ async fn a_failed_compaction_leaves_the_thread_as_it_is() {
     assert_eq!(model.remaining(), 0);
 }
 
-#[tokio::test]
-async fn a_stop_during_a_compaction_finishes_its_row_with_an_estimate() {
+crate::both!(a_stop_during_compaction_finishes_both_model_calls);
+async fn a_stop_during_compaction_finishes_both_model_calls(backend: Backend) {
     let pause = Pause::new();
     let model = ScriptedProvider::new()
         .spec(small_window())
         .then(Reply::text("S").pause_after(0, pause.clone()));
-    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let parts = Parts::new(&model).agent(agent("a").build().unwrap());
+    let Some(h) = Harness::agents_on(backend, 1, parts).await else {
+        return;
+    };
     let t = thread("t");
     thread_of(&h, &t, 30).await;
     let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
     pause.entered().await;
     h.a().engine.cancel(&handle.run_ref()).await.unwrap();
-    assert_eq!(handle.wait().await.unwrap().outcome, Outcome::Cancelled);
-    let rows = compaction_rows(&h, &handle.run_ref()).await;
-    assert!(rows[0].finished_at.is_some() && rows[0].usage_estimated);
-    assert_eq!(model.requests().len(), 1, "no step request after the stop");
+    let result = handle.wait().await.unwrap();
     pause.release();
+    assert_eq!(result.outcome, Outcome::Cancelled);
+
+    let rows = h.base.model_calls(&handle.run_ref()).await.unwrap();
+    let [step, summary] = rows.as_slice() else {
+        panic!("expected a reserved step and a summary, got {rows:?}");
+    };
+    assert_eq!(step.purpose, ModelCallPurpose::Step);
+    assert!(step.finished_at.is_some());
+    assert_eq!(
+        step.detail,
+        Some(json!({"dispatched": false, "reason": "cancelled"}))
+    );
+    assert_eq!(step.usage, Usage::default());
+    assert!(!step.usage_estimated);
+    assert_eq!(summary.purpose, ModelCallPurpose::Compaction);
+    assert!(summary.finished_at.is_some() && summary.usage_estimated);
+    assert_eq!(result.usage, summary.usage);
+    assert_eq!(model.requests().len(), 1, "no step request after the stop");
     assert_eq!(model.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_window_read_closes_the_undispatched_step() {
+    let model = ScriptedProvider::new();
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    h.a()
+        .store
+        .fault_next("latest_compaction", Fault::Refuse(ErrorCode::Internal));
+    let handle = h.a().engine.run(ask(&thread("t"), "a")).await.unwrap();
+    let result = handle.wait().await.unwrap();
+    assert_eq!(failure(&result).code(), ErrorCode::Internal);
+    let rows = h.base.model_calls(&handle.run_ref()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let step = &rows[0];
+    assert_eq!(step.purpose, ModelCallPurpose::Step);
+    assert!(step.finished_at.is_some());
+    assert_eq!(
+        step.detail,
+        Some(json!({"dispatched": false, "reason": "failed"}))
+    );
+    assert_eq!(step.usage, Usage::default());
+    assert!(!step.usage_estimated);
+    assert_eq!(result.usage, Usage::default());
+    assert!(model.requests().is_empty());
 }
 
 #[tokio::test]
@@ -643,7 +687,7 @@ async fn a_filtered_or_truncated_compaction_preserves_the_window_and_reported_us
         stonetread_core::FinishReason::Length,
         stonetread_core::FinishReason::ContentFilter,
     ] {
-        let usage = stonetread_core::Usage::new(15, 3);
+        let usage = Usage::new(15, 3);
         let model = ScriptedProvider::new()
             .spec(small_window())
             .then(
@@ -758,7 +802,7 @@ async fn neither_compactor_covers_input_that_arrived_during_a_tool_call() {
 async fn compaction_usage_can_exhaust_the_budget_before_dispatching_the_reserved_step() {
     let model = ScriptedProvider::new()
         .spec(small_window())
-        .then(Reply::text("summary").usage(stonetread_core::Usage::new(4, 2)));
+        .then(Reply::text("summary").usage(Usage::new(4, 2)));
     let h = Setup::new(1)
         .auto()
         .settings(|s| s.operation_max_tokens = Some(4))
@@ -780,17 +824,17 @@ async fn compaction_usage_can_exhaust_the_budget_before_dispatching_the_reserved
     let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
     run.wait().await.unwrap();
     let record = h.run(&run.run_ref()).await;
-    assert_eq!(
-        record.error.unwrap().code(),
-        stonetread_core::ErrorCode::BudgetExceeded
-    );
+    assert_eq!(record.error.unwrap().code(), ErrorCode::BudgetExceeded);
     let calls = h.base.model_calls(&run.run_ref()).await.unwrap();
     assert_eq!(calls.len(), 2);
     let step = calls
         .iter()
         .find(|c| c.purpose == ModelCallPurpose::Step)
         .unwrap();
-    assert_eq!(step.detail.as_ref().unwrap()["dispatched"], false);
+    assert_eq!(
+        step.detail,
+        Some(json!({"dispatched": false, "reason": "operation_token_budget"}))
+    );
     assert!(step.finished_at.is_some());
     assert_eq!(model.requests().len(), 1);
 }

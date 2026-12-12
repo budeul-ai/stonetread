@@ -1,0 +1,411 @@
+//! One step owns the model-call reservation from `begin_step` until the atomic write of
+//! its messages and tool calls. If the run ends first, `finish_run` closes the reservation.
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+use stonetread_core::model::ModelToolContext;
+use stonetread_core::{
+    ErrorCode, FinishReason, Message, MessageQuery, ModelCallFinish, ModelCallPurpose,
+    ModelCallStart, ModelRequest, NewToolCall, QuestionId, QuestionQuery, QuestionRecord, Role,
+    StepStart, StepWrite, StoredMessage, ToolCall, ToolCallId, ToolCallQuery, ToolCallRecord,
+    Usage,
+};
+
+use super::stream::{self, Response};
+use super::{CompactionMode, Exit, Live, ToolHistory, may_start, read};
+use crate::compactor;
+use crate::context::{ContextInput, build_request};
+use crate::tools::{self, StoredCall};
+
+/// Return the tool calls only after the step and its usage are durable.
+pub(super) async fn run(
+    live: &mut Live,
+    history: &mut Vec<StoredMessage>,
+    tool_history: &mut ToolHistory,
+) -> Result<Vec<StoredCall>, Exit> {
+    let mut pending = Pending::begin(live).await?;
+    let (messages, calls) = match pending.generate(live, history, tool_history).await {
+        Ok(output) => output,
+        Err(exit) => {
+            pending.abort(live, &exit);
+            return Err(exit);
+        }
+    };
+    pending.commit(live, messages, &calls).await?;
+    Ok(calls)
+}
+
+/// A reservation is made before the window and optional summary are ready. Only the
+/// actual provider call counts as a dispatch, even if waiting for its stream is cancelled.
+pub(super) struct Pending {
+    finish: ModelCallFinish,
+    dispatched: bool,
+}
+
+impl Pending {
+    async fn begin(live: &mut Live) -> Result<Self, Exit> {
+        live.budget.admit(live.usage)?;
+        let input = live
+            .owned
+            .port
+            .begin_step(StepStart {
+                merge_queued: live.snapshot.read_messages_while_running,
+                model_call: ModelCallStart {
+                    purpose: ModelCallPurpose::Step,
+                    step: live.steps + 1,
+                    provider: live.model.provider.name().to_owned(),
+                    model: live.model.model.clone(),
+                },
+            })
+            .await?;
+        live.steps += 1;
+        // After a lost reply only these two are known.
+        let boundary = input.input_through_seq;
+        live.boundary = boundary;
+        live.table.begin_step(boundary);
+        Ok(Self {
+            finish: ModelCallFinish {
+                id: input.model_call_id,
+                usage: Usage::default(),
+                usage_estimated: false,
+                detail: None,
+            },
+            dispatched: false,
+        })
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.finish.id
+    }
+
+    pub(super) fn was_dispatched(&self) -> bool {
+        self.dispatched
+    }
+
+    pub(super) fn mark_dispatched(&mut self) {
+        self.dispatched = true;
+        // If counting the tokens itself fails, the zero usage is also an estimate.
+        self.finish.usage_estimated = true;
+    }
+
+    pub(super) fn record_usage(&mut self, usage: Usage, estimated: bool) {
+        self.finish.usage = usage;
+        self.finish.usage_estimated = estimated;
+    }
+
+    pub(super) fn cut_short(&mut self, detail: Value) {
+        self.finish.detail = Some(detail);
+    }
+
+    fn abort(mut self, live: &mut Live, exit: &Exit) {
+        let reason = match exit {
+            // The next owner repairs the previous attempt's open calls.
+            Exit::Lost | Exit::Released => return,
+            Exit::Cancelled => "cancelled",
+            Exit::Failed(error) if error.code() == ErrorCode::BudgetExceeded => {
+                "operation_token_budget"
+            }
+            Exit::Failed(_) => "failed",
+        };
+        if self.finish.detail.is_none() {
+            self.finish.detail = Some(json!({ "dispatched": self.dispatched, "reason": reason }));
+        }
+        live.usage.add(self.finish.usage);
+        live.open_model_call = Some(self.finish);
+    }
+
+    async fn generate(
+        &mut self,
+        live: &mut Live,
+        history: &mut Vec<StoredMessage>,
+        tool_history: &mut ToolHistory,
+    ) -> Result<(Vec<Message>, Vec<StoredCall>), Exit> {
+        let boundary = live.boundary;
+        let mut window = read_window(live, boundary, std::mem::take(history)).await?;
+        let (mut request, mut marks) = request_of(live, &window);
+        let mut input_estimate = None;
+        if !matches!(live.compaction, CompactionMode::Off) {
+            let (measured, tokens) = live
+                .tokenizer
+                .preflight(request)
+                .await
+                .map_err(Exit::Failed)?;
+            if compactor::maybe_compact(live, &window, tokens).await? {
+                window = read_window(live, boundary, window.into_history()).await?;
+                (request, marks) = request_of(live, &window);
+            } else {
+                request = measured;
+                input_estimate = Some(tokens);
+            }
+        }
+        // Clone the empty context before attaching history so only the provider owns its input.
+        let capture = ModelToolContext::new();
+        let context = tool_history
+            .context(live, &window, &request, capture.clone())
+            .await?;
+        *history = window.into_history();
+        may_start(live)?;
+        // Compaction may have consumed the remaining token budget.
+        live.budget.check_tokens(live.usage)?;
+        let response = stream::read(live, request, marks, self, input_estimate, context).await?;
+        let (messages, calls, reason) = messages_for(live, response);
+        self.finish.detail = Some(tool_history.finish(live, &reason, calls.first(), &capture)?);
+        Ok((messages, calls))
+    }
+
+    async fn commit(
+        self,
+        live: &mut Live,
+        messages: Vec<Message>,
+        calls: &[StoredCall],
+    ) -> Result<(), Exit> {
+        let usage = self.finish.usage;
+        let estimated = self.finish.usage_estimated;
+        live.owned
+            .port
+            .commit_step(StepWrite {
+                messages,
+                tool_calls: calls
+                    .iter()
+                    .map(|call| NewToolCall {
+                        tool_call_id: call.key.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        runs_on: call.runs_on,
+                    })
+                    .collect(),
+                events: Vec::new(),
+                model_call: Some(self.finish),
+            })
+            .await?;
+        live.usage.add(usage);
+        // The provider's count only from a step it reported; an estimated step clears it.
+        live.last_input_tokens = (!estimated).then_some(usage.input_tokens);
+        Ok(())
+    }
+}
+
+/// What a step's request is built from.
+pub(crate) struct Window {
+    pub(crate) compaction: Option<stonetread_core::CompactionRecord>,
+    /// After the latest compaction: up to the boundary, and the run's own.
+    pub(crate) messages: Vec<StoredMessage>,
+    /// A compaction cannot cover this as-yet unread message or anything after it.
+    pub(crate) first_unread: Option<u64>,
+    /// The newest person message the run answers, when the compaction covers it.
+    pub(crate) kept: Option<StoredMessage>,
+    /// Tool messages by seq.
+    pub(crate) results: HashMap<u64, StoredMessage>,
+    pub(crate) calls: HashMap<ToolCallId, ToolCallRecord>,
+    pub(crate) questions: HashMap<QuestionId, QuestionRecord>,
+}
+
+impl Window {
+    /// Transcript messages are append-only. An own step can be beyond an unread input.
+    /// Retain only the contiguous prefix so a later merge still sees that intervening input.
+    /// Mutable call and question records are read again on every step.
+    fn into_history(mut self) -> Vec<StoredMessage> {
+        if let Some(unread) = self.first_unread {
+            self.messages.truncate(
+                self.messages
+                    .partition_point(|message| message.seq < unread),
+            );
+        }
+        self.messages
+    }
+}
+
+/// Refresh call records for the agent's own messages, including cached history.
+async fn read_own_calls(
+    live: &Live,
+    messages: &[StoredMessage],
+) -> Result<HashMap<ToolCallId, ToolCallRecord>, Exit> {
+    let own_calls: Vec<ToolCallId> = messages
+        .iter()
+        .filter(|stored| {
+            stored.message.is_read_by(live.key())
+                && stored.message.role == Role::Assistant
+                && stored
+                    .message
+                    .author
+                    .as_ref()
+                    .is_some_and(|author| author.id() == live.key().as_str())
+        })
+        .flat_map(|stored| stored.message.tool_calls.iter().map(|call| call.id.clone()))
+        .collect();
+    if own_calls.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let query = ToolCallQuery::new(&live.owned.record.scope).ids(own_calls);
+    Ok(read(|| live.store().tool_calls(&query))
+        .await?
+        .into_iter()
+        .map(|call| (call.tool_call_id.clone(), call))
+        .collect())
+}
+
+async fn read_window(
+    live: &Live,
+    boundary: u64,
+    mut history: Vec<StoredMessage>,
+) -> Result<Window, Exit> {
+    let thread = &live.owned.record.scope;
+    let run = &live.owned.record.run_id;
+    let compaction = read(|| live.store().latest_compaction(thread, live.key())).await?;
+    let after = compaction
+        .as_ref()
+        .map_or(0, |compaction| compaction.through_seq);
+    // To the end: a run's own steps and their results lie past its boundary, which rises only
+    // with new input (core B2).
+    let covered = history.partition_point(|message| message.seq <= after);
+    history.drain(..covered);
+    let cursor = history.last().map_or(after, |last| last.seq);
+    let query = MessageQuery::new(thread)
+        .after_seq(cursor)
+        .context_for(live.key().clone());
+    history.extend(read(|| live.store().messages(&query)).await?);
+    let mut results = HashMap::new();
+    let mut first_unread = None;
+    history.retain(|stored| {
+        // Custom stores can return a superset. Never cache or forward unreadable content.
+        if !stored.message.is_read_by(live.key()) {
+            return false;
+        }
+        if stored.message.role == Role::Tool {
+            results.insert(stored.seq, stored.clone());
+        }
+        if stored.seq <= boundary || stored.run_id.as_ref() == Some(run) {
+            true
+        } else {
+            first_unread.get_or_insert(stored.seq);
+            false
+        }
+    });
+    let messages = history;
+    let calls = read_own_calls(live, &messages).await?;
+    let mut question_ids: Vec<QuestionId> = messages
+        .iter()
+        .filter_map(|stored| stored.message.question_id.clone())
+        .collect();
+    // A call without a result is stood in for from its two blocking questions (the lead's U1).
+    question_ids.extend(
+        calls
+            .values()
+            .filter(|call| call.result_seq.is_none())
+            .flat_map(|call| {
+                [
+                    QuestionId::for_call(&call.tool_call_id),
+                    QuestionId::retry_of(&call.tool_call_id),
+                ]
+            }),
+    );
+    let questions = if question_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let query = QuestionQuery::new(thread).ids(question_ids);
+        read(|| live.store().questions(&query))
+            .await?
+            .into_iter()
+            .map(|question| (question.question_id.clone(), question))
+            .collect()
+    };
+    // The newest person message the run answers is always kept as written: when no person message up to the boundary is left after the
+    // compaction, the newest one before it is read.
+    let kept = match &compaction {
+        Some(compaction)
+            if !messages.iter().any(|stored| {
+                stored.seq <= boundary
+                    && stored.message.role == Role::User
+                    && stored.message.visible
+                    && stored.message.is_read_by(live.key())
+            }) =>
+        {
+            let query = MessageQuery::new(thread)
+                .through_seq(compaction.through_seq.min(boundary))
+                .context_for(live.key().clone())
+                .roles([Role::User])
+                .visible_only();
+            read(|| live.store().messages(&query))
+                .await?
+                .into_iter()
+                .rfind(|stored| stored.message.is_read_by(live.key()))
+        }
+        _ => None,
+    };
+    Ok(Window {
+        compaction,
+        messages,
+        first_unread,
+        kept,
+        results,
+        calls,
+        questions,
+    })
+}
+
+/// The step's request, with the name marks it put on others' messages (D34).
+pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<String>) {
+    build_request(&ContextInput {
+        snapshot: &live.snapshot,
+        agent: live.key(),
+        run_id: &live.owned.record.run_id,
+        compaction: window.compaction.as_ref(),
+        messages: &window.messages,
+        kept: window.kept.as_ref(),
+        results: &window.results,
+        calls: &window.calls,
+        questions: &window.questions,
+        tools: live.table.offered().cloned().collect(),
+        approval_line: live.table.approval_line(),
+        model: &live.model.model,
+        params: live.snapshot.params.clone(),
+    })
+}
+
+/// The assistant message and tool calls must share the same server-assigned IDs.
+fn messages_for(live: &Live, response: Response) -> (Vec<Message>, Vec<StoredCall>, String) {
+    let mut messages: Vec<Message> = response
+        .reasoning
+        .into_iter()
+        .map(|(id, text)| Message::reasoning(text).id(id).author(live.author.clone()))
+        .collect();
+    let calls: Vec<StoredCall> = response
+        .calls
+        .into_iter()
+        .map(|call| {
+            let (runs_on, toolset) = live.table.runs_on(&call.name);
+            StoredCall {
+                message_seq: u64::MAX,
+                key: call.key,
+                name: call.name,
+                arguments: tools::stored_arguments(call.arguments),
+                runs_on,
+                toolset,
+            }
+        })
+        .collect();
+    let mut assistant = Message::assistant(response.text)
+        .id(response.text_id)
+        .author(live.author.clone());
+    assistant.tool_calls = calls
+        .iter()
+        .map(|call| {
+            let mut made =
+                ToolCall::new(call.key.clone(), call.name.clone(), call.arguments.clone())
+                    .runs_on(call.runs_on);
+            made.toolset.clone_from(&call.toolset);
+            made
+        })
+        .collect();
+    messages.push(assistant);
+    let finish_reason = match response.finish {
+        FinishReason::Stop => "stop".to_owned(),
+        FinishReason::ToolCalls => "tool_calls".to_owned(),
+        FinishReason::Length => "length".to_owned(),
+        FinishReason::ContentFilter => "content_filter".to_owned(),
+        FinishReason::Other(other) => other,
+    };
+    (messages, calls, finish_reason)
+}
