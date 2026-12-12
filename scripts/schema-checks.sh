@@ -15,7 +15,7 @@ migrations="$here/crates/stonetread-store/migrations"
 checks="$here/crates/stonetread-store/tests/schema_checks.sql"
 db="${STONETREAD_CHECK_DB:-st_check_$$_$RANDOM}"
 quoted_db="${db//\`/\`\`}"
-read -r -a mysql <<<"${MYSQL:-${PODMAN:-podman} exec -i stonetread-mysql mysql -uroot -pstonetread-root}"
+read -r -a mysql <<<"${MYSQL:-${PODMAN:-podman} exec -i ${COMPOSE_PROJECT_NAME:-stonetread}-mysql mysql -uroot -pstonetread-root}"
 
 "${mysql[@]}" -e "CREATE DATABASE \`$quoted_db\`;"
 trap '"${mysql[@]}" -e "DROP DATABASE \`$quoted_db\`;" 2>/dev/null' EXIT

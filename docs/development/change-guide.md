@@ -1,0 +1,20 @@
+# 기능별 구현과 테스트
+
+저장소 루트에서 시작한다. 각 행의 테스트 이름은 Cargo 통합 테스트 대상이다.
+예를 들어 승인 재시도는 `cargo test --locked -p stonetread-engine --test loop_unknown`으로 재현할 수 있다.
+
+| 변경 영역 | 구현 진입점 | 먼저 확인할 테스트 |
+|---|---|---|
+| 요청 접수와 중복 제거 | [SDK](../../crates/stonetread/src/runtime.rs) → [AG-UI 입력](../../crates/stonetread-agui/src/request.rs) → [접수 기록](../../crates/stonetread-store/src/receipt.rs) | SDK의 `sdk_response`, `external_intake` |
+| 예약, 인계, 모델, 도구 | [엔진 작업 안내](../../crates/stonetread-engine/AGENTS.md) | 엔진의 `queueing`, `loop_takeovers`, `loop_gates` |
+| 승인 재검사 | [재검사](../../crates/stonetread-engine/src/recheck.rs) → [저장소 승인 조회](../../crates/stonetread-core/src/store.rs) | 엔진의 `loop_unknown`, 저장소 공통 테스트의 `standalone::`, `grants::` |
+| 작업 구독 | [Rust TaskWatch](../../crates/stonetread/src/task_watch.rs) → [Python 스트림](../../crates/stonetread-py/src/stream.rs) | SDK의 `task_watch`, Python의 `test_subagents.py` |
+| 후속 실행과 위임 | [RunHandle](../../crates/stonetread-engine/src/handle.rs), [결과 인계](../../crates/stonetread-engine/src/subagents.rs), [응답](../../crates/stonetread-agui/src/response.rs) | `subagents`, `respond_subagents`, 저장소의 `reads::` |
+| 저장 규칙, 스키마 | [저장소 작업 안내](../../crates/stonetread-store/AGENTS.md) | `contract_memory`, `contract_mysql`, `contract_mysql_app_pool`, `mysql_upgrade` |
+| 구독과 재접속 | [AG-UI 작업 안내](../../crates/stonetread-agui/AGENTS.md) | `start`, `tail`, JS 재생 |
+| 모델 통신 | [OpenAI 호환 제공자](../../crates/stonetread-model-provider/src/openai.rs) | 제공자의 `protocols`, SDK의 `model_tool_roundtrip` |
+| MCP 연결과 호출 | [도구 목록과 호출](../../crates/stonetread-mcp/src/toolset.rs) | MCP의 `failures`, `engine_failures`, `listing` |
+| 도구 선언·인자 | [매크로](../../crates/stonetread-macros/src/expand.rs) → [도구 타입](../../crates/stonetread-core/src/tool.rs) | SDK의 `tool_macro`, `toolset_macro`, `tool_arguments` |
+| Python 공개 API | [Python 작업 안내](../../crates/stonetread-py/AGENTS.md) | `test_parity.py`, `test_stubs.py`, `test_runtime.py` |
+
+[보존할 동작](invariants.md) · [장애 재현](debugging.md) · [검증 명령](testing.md)

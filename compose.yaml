@@ -10,7 +10,7 @@ services:
   mysql:
     # The schema was checked on this exact version (docs/design/storage.md).
     image: docker.io/library/mysql:9.7.4
-    container_name: stonetread-mysql
+    container_name: ${COMPOSE_PROJECT_NAME:-stonetread}-mysql
     environment:
       MYSQL_DATABASE: stonetread
       MYSQL_USER: stonetread

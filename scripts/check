@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Local verification. Keep the scopes and prerequisites in docs/development/testing.md.
+set -eu
+cd "$(dirname "$0")/.."
+
+usage() {
+    echo 'Usage: ./scripts/check fast|engine|store|python|agui|full'
+    echo 'See docs/development/testing.md for MySQL, Python and JS prerequisites.'
+}
+
+mode=${1:-}
+case "$mode" in
+    fast|engine|store|python|agui|full) ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+if [[ $# != 1 ]]; then usage >&2; exit 2; fi
+
+check() {
+    local label=$1
+    shift
+    printf '\nRunning %s\n' "$label"
+    "$@" || { echo "FAIL $label" >&2; exit 1; }
+    echo "PASS $label"
+}
+
+# Never infer a writable test database from a local port or container name.
+if [[ $mode == fast ]]; then
+    unset STONETREAD_TEST_MYSQL_URL STONETREAD_REQUIRE_MYSQL
+elif [[ -n ${STONETREAD_TEST_MYSQL_URL:-} ]]; then
+    export STONETREAD_REQUIRE_MYSQL=1
+elif [[ $mode == store || $mode == full || -n ${STONETREAD_REQUIRE_MYSQL:-} ]]; then
+    echo 'FAIL MySQL requires STONETREAD_TEST_MYSQL_URL for a dedicated test server' >&2
+    exit 2
+else
+    unset STONETREAD_TEST_MYSQL_URL STONETREAD_REQUIRE_MYSQL
+fi
+
+js=crates/stonetread-agui/tests/js
+if [[ $mode == agui || $mode == full ]]; then
+    if [[ ! -d ${WEB_NODE_MODULES:-$js/node_modules}/@ag-ui/client ]]; then
+        echo "FAIL AG-UI dependencies missing. Run npm ci --ignore-scripts --prefix $js" >&2
+        exit 2
+    fi
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/stonetread-check.XXXXXXXX")
+work=$(cd "$work" && pwd)
+trap 'rm -rf "$work"' EXIT
+
+if [[ $mode == fast || $mode == full ]]; then
+    check 'Rust format' cargo fmt --all --check
+fi
+case "$mode" in
+    fast)
+        check 'Rust library tests' cargo test --locked --lib
+        echo 'SKIPPED integration tests, doctests and Clippy (fast)'
+        ;;
+    full)
+        check 'Rust Clippy' cargo lint
+        check 'Rust workspace with doctests' env STONETREAD_EXPORT_STREAMS="$work/streams" \
+            cargo test --locked --workspace --exclude stonetread-py --all-features --no-fail-fast
+        ;;
+    agui)
+        check 'AG-UI Rust tests' env STONETREAD_EXPORT_STREAMS="$work/streams" \
+            cargo test --locked -p stonetread-agui --all-features --no-fail-fast
+        ;;
+    engine|store)
+        check "Rust $mode tests" cargo test --locked -p "stonetread-$mode" --all-features --no-fail-fast
+        ;;
+esac
+
+if [[ $mode == store || $mode == full ]]; then
+    if [[ -n ${MYSQL:-} ]]; then
+        check 'MySQL schema' scripts/schema-checks.sh
+    else
+        echo 'SKIPPED schema_checks.sql (set MYSQL to the test server client command)'
+    fi
+fi
+
+if [[ $mode == agui || $mode == full ]]; then
+    check 'AG-UI HTTP/SSE' sh "$js/run-real.sh"
+    check 'AG-UI JS replay' node "$js/rust-replay.mjs" "$work/streams"
+else
+    echo 'SKIPPED AG-UI JS (use agui or full)'
+fi
+
+if [[ $mode == python || $mode == full ]]; then
+    cd crates/stonetread-py
+    export UV_PROJECT_ENVIRONMENT="$work/venv"
+    bin="$UV_PROJECT_ENVIRONMENT/bin"
+    check 'Python dependencies' uv sync --locked --no-install-project \
+        --no-python-downloads --python "${PYTHON_REQUEST:-3.14}"
+    check 'Python Clippy' env PYO3_PYTHON="$bin/python" \
+        cargo clippy --locked -p stonetread-py --all-targets --all-features -- -D warnings
+    check 'Build wheel' "$bin/maturin" build --locked --profile dev \
+        --interpreter "$bin/python" --out "$work/wheels"
+    check 'Install wheel' uv pip install --python "$bin/python" --no-deps "$work"/wheels/*.whl
+    check 'Python wheel tests' "$bin/python" -I -m pytest
+    check 'Python test types' "$bin/python" -I -m mypy tests
+else
+    echo 'SKIPPED Python wheel (use python or full)'
+fi
+
+if [[ -n ${STONETREAD_TEST_MYSQL_URL:-} ]]; then
+    echo "PASS MySQL tests included ($mode)"
+else
+    echo 'SKIPPED MySQL tests (memory only)'
+fi
