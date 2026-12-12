@@ -1,11 +1,12 @@
 //! Rust errors as Python exceptions, and Python exceptions as the text a hook's error carries.
 
 use std::future::Future;
+use std::sync::{Mutex, PoisonError};
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyType;
+use pyo3::types::{PyCFunction, PyType};
 use stonetread::{Error, ToolError};
 
 static FROM_CODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -192,8 +193,8 @@ where
     crate::rt::awaitable(py, fut, convert)
 }
 
-/// The same as [`awaitable`], as a coroutine: what a public method an application calls
-/// directly returns, since `asyncio.create_task` takes coroutines only (`run.wait()`).
+/// Public coroutines must not submit work to Tokio until their first poll. Closing
+/// a coroutine or cancelling its task before then simply drops the Rust future.
 pub(crate) fn coroutine<T, F>(
     py: Python<'_>,
     fut: F,
@@ -203,10 +204,26 @@ where
     T: Send + 'static,
     F: Future<Output = Result<T, Failure>> + Send + 'static,
 {
-    let future = awaitable(py, fut, convert)?;
+    crate::rt::check_process()?;
+    let owner = crate::rt::running_loop(py)?.unbind();
+    let pending = Mutex::new(Some(fut));
+    let start = PyCFunction::new_closure(py, None, None, move |args, _| {
+        let py = args.py();
+        if !crate::rt::running_loop(py)?.is(owner.bind(py)) {
+            return Err(PyRuntimeError::new_err(
+                "await the coroutine on its original event loop",
+            ));
+        }
+        let fut = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("the coroutine was already started"))?;
+        awaitable(py, fut, convert).map(Bound::unbind)
+    })?;
     AWAITED
         .import(py, "stonetread._invoke", "awaited")?
-        .call1((future,))
+        .call1((start,))
 }
 
 /// `None`, for awaitables whose value is nothing.

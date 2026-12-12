@@ -114,6 +114,40 @@ async def test_a_hook_without_a_home_loop_says_to_start_a_runtime() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelling_before_first_poll_does_not_call_the_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stonetread import _invoke
+
+    calls: list[str] = []
+    started: list[asyncio.Future[Any]] = []
+    create = _invoke.CompletionLoop.create_future
+
+    def track(loop: _invoke.CompletionLoop) -> _invoke.Completion:
+        completion = create(loop)
+        started.append(completion.future)
+        return completion
+
+    @tool
+    async def deliver(message: str) -> str:
+        """Record a delivery."""
+        calls.append(message)
+        return "sent"
+
+    ctx = tool_context("a")
+    with monkeypatch.context() as patch:
+        patch.setattr(_invoke.CompletionLoop, "create_future", track)
+        deliver.call(ctx, {"message": "closed"}).close()
+        pending = asyncio.create_task(deliver.call(ctx, {"message": "cancelled"}))
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    # Wait for any mistakenly scheduled calls without relying on a sleep.
+    await asyncio.gather(*started)
+    assert calls == []
+    assert await deliver.call(ctx, {"message": "wanted"}) == "sent"
+    assert calls == ["wanted"]
+
+
+@pytest.mark.asyncio
 async def test_dropping_the_rust_future_cancels_an_async_hook() -> None:
     entered, cancelled = asyncio.Event(), asyncio.Event()
 

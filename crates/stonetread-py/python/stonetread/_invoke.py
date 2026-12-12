@@ -15,7 +15,7 @@ import queue
 import threading
 import time
 from concurrent.futures import Executor, Future
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, TypeVar
 
 from ._errors import StoneTreadError, ToolError
@@ -117,9 +117,9 @@ def log_failure(f: object, error: BaseException) -> None:
         log.warning("%s raised %s", hook_name(f), type(error).__name__, exc_info=error)
 
 
-async def awaited(awaitable: Any) -> Any:
-    """A native future as a coroutine, so that `asyncio.create_task(run.wait())` works."""
-    return await awaitable
+async def awaited(start: Callable[[], Awaitable[T]]) -> T:
+    """Start the native operation only when this coroutine first runs."""
+    return await start()
 
 
 class Completion:
