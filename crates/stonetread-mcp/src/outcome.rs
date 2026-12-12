@@ -113,6 +113,9 @@ pub(crate) fn sort_transport(error: &DynamicTransportError, step: Step) -> Failu
             "the tool server answered HTTP 503, and a proxy in front of it may have passed the call on"
                 .into(),
         ),
+        StreamableHttpError::HttpStatus(status) if step == Step::Other => Failure::Unknown(
+            format!("the tool server failed (HTTP {})", status.status),
+        ),
         StreamableHttpError::HttpStatus(status) => Failure::Unknown(format!(
             "the tool server failed (HTTP {}) and may have run the call",
             status.status
