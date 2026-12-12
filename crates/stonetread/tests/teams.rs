@@ -1238,6 +1238,12 @@ async fn late_team_commands_preserve_expiry(store: Shared, clock: ClockOffset) {
         launch.release();
         send.entered().await;
         let worker = rt.task_handle(&thread, &child).await.unwrap();
+        // The lead's next step can change the team revision before the child is
+        // admitted. With manual ticks, drive that retry while the lead is paused
+        // and the deadline is still in the future.
+        if worker.snapshot().await.unwrap().status == TaskStatus::Queued {
+            rt.test_control().tick_sweep().await;
+        }
         waiting(&worker).await;
         clock.advance(Duration::from_secs(31));
         send.release();
