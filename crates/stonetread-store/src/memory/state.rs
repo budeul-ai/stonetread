@@ -471,6 +471,14 @@ impl ScopeRows {
         if self.agent_waits(&run.agent) {
             return Some(NotStartable::AgentWaitsForAnswer);
         }
+        if let Some(id) = &run.request.dispatch_id
+            && !self
+                .dispatches
+                .get(id)
+                .is_some_and(|plan| plan.ready_for(&run.run_id))
+        {
+            return Some(NotStartable::NotQueued);
+        }
         let waits_for_run = run.starts_after.as_ref().is_some_and(|after| {
             let ongoing = self.run(after).is_some_and(|other| {
                 matches!(other.status, RunStatus::Queued | RunStatus::Running)

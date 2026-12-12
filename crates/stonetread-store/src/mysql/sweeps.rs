@@ -15,14 +15,20 @@ use sqlx::AssertSqlSafe;
 use super::tx::{Tx, earlier, micros};
 use super::{MysqlStore, Res};
 
-/// The conditions of a queued run that could start now (O2, O3, O4, K5), on `r` and `t`.
+/// O2–O4, K5 on `r` and `t`. Dispatches must also satisfy `Record::ready_for`.
+/// Filter before LIMIT so a stale reservation never consumes a sweep slot.
 const STARTABLE: &str = "t.archived_at IS NULL AND t.deleted_at IS NULL \
    AND t.running_run_id IS NULL \
    AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id = r.scope_id \
        AND q.status = 'pending' AND q.blocking = 1 AND q.agent_key = r.agent_key) \
    AND NOT EXISTS (SELECT 1 FROM st_runs o WHERE o.id = r.starts_after_run_id \
        AND (o.status IN ('queued', 'running') OR EXISTS (SELECT 1 FROM st_questions p \
-            WHERE p.run_id = o.id AND p.status = 'pending' AND p.blocking = 1)))";
+            WHERE p.run_id = o.id AND p.status = 'pending' AND p.blocking = 1))) \
+   AND (r.dispatch_key IS NULL OR EXISTS (SELECT 1 FROM st_dispatches d \
+       WHERE d.scope_id = r.scope_id AND d.message_key = r.dispatch_key \
+         AND d.data->>'$.snapshot.status' IN ('queued', 'running') \
+         AND JSON_CONTAINS(JSON_EXTRACT(d.data, CONCAT('$.snapshot.steps[', d.data->>'$.position', ']')), \
+             JSON_OBJECT('status', 'ready', 'run_id', CONVERT(r.run_key USING utf8mb4)))))";
 
 /// O9: a run that carries a stopped step on first, then the oldest first. Two limited reads,
 /// each in the order of `ix_runs_status` (`status`, `lease_until`, `id`: a queued run's
@@ -316,22 +322,18 @@ pub(super) async fn thread_activity(
     store: &MysqlStore,
     scope: &ExecutionScope,
 ) -> Res<ThreadActivity> {
-    let found: Option<(bool, bool, bool)> = sqlx::query_as(
+    let sql = format!(
         "SELECT t.running_run_id IS NOT NULL, \
-           t.archived_at IS NULL AND t.deleted_at IS NULL AND t.running_run_id IS NULL \
-           AND EXISTS (SELECT 1 FROM st_runs r WHERE r.scope_id = t.id AND r.status = 'queued' \
-             AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id = t.id \
-                 AND q.status = 'pending' AND q.blocking = 1 AND q.agent_key = r.agent_key) \
-             AND NOT EXISTS (SELECT 1 FROM st_runs o WHERE o.id = r.starts_after_run_id \
-                 AND (o.status IN ('queued', 'running') OR EXISTS (SELECT 1 FROM st_questions p \
-                      WHERE p.run_id = o.id AND p.status = 'pending' AND p.blocking = 1)))), \
+           EXISTS (SELECT 1 FROM st_runs r WHERE r.scope_id = t.id AND r.status = 'queued' \
+             AND {STARTABLE}), \
            EXISTS (SELECT 1 FROM st_observer_outbox o JOIN st_runs r ON r.id = o.run_id \
              WHERE r.scope_id = t.id AND o.attempt = 0 AND o.abandoned_at IS NULL) \
-         FROM st_execution_scopes t WHERE t.scope_key = ?",
-    )
-    .bind(scope.storage_key())
-    .fetch_optional(&store.pool)
-    .await?;
+         FROM st_execution_scopes t WHERE t.scope_key = ?"
+    );
+    let found: Option<(bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(scope.storage_key())
+        .fetch_optional(&store.pool)
+        .await?;
     let (running, startable, observers_untried) = found.unwrap_or_default();
     Ok(ThreadActivity {
         running,

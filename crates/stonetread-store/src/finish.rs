@@ -1,14 +1,17 @@
 //! F1's one rewrite of a finish, shared by both stores.
 
-use stonetread_core::{RunFinish, RunStatus, ToolCallId};
+use stonetread_core::{RunFinish, RunRecord, RunStatus, ToolCallId};
 
-/// F1: an `Interrupted` finish of a run whose stop has been asked for (`cancel_requested_at`
-/// as read in the finishing transaction) is written as `Cancelled`: its questions are not
-/// stored, no error and no summary are written, and the calls those questions named are
-/// returned, for the store to cancel those that wait (`pending` or `unknown`). Any other
-/// finish is left as given, and nothing is returned.
-pub(crate) fn stopped(finish: &mut RunFinish, stop_asked: bool) -> Vec<ToolCallId> {
-    if finish.status != RunStatus::Interrupted || !stop_asked {
+/// F1: a stop wins over a finish that would leave an interrupt. A dispatch can
+/// also wait on a successful client-only step. Once cancelled it cannot accept
+/// the result, so close those calls instead of leaving this agent blocked.
+pub(crate) fn stopped(finish: &mut RunFinish, run: &RunRecord) -> Vec<ToolCallId> {
+    let dispatch_wait = run.request.dispatch_id.is_some()
+        && finish.status == RunStatus::Succeeded
+        && !finish.questions.is_empty();
+    if run.cancel_requested_at.is_none()
+        || (finish.status != RunStatus::Interrupted && !dispatch_wait)
+    {
         return Vec::new();
     }
     finish.status = RunStatus::Cancelled;

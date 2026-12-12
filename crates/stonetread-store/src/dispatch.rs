@@ -141,6 +141,17 @@ impl Record {
         self.snapshot.steps.get(self.position)?.run_id.as_ref()
     }
 
+    /// A partial reply can reserve a carrier before it is allowed to start.
+    /// Keep this predicate in sync with `mysql::sweeps::STARTABLE`.
+    pub fn ready_for(&self, run: &RunId) -> bool {
+        matches!(self.snapshot.status, Status::Queued | Status::Running)
+            && self
+                .snapshot
+                .steps
+                .get(self.position)
+                .is_some_and(|step| step.status == Step::Ready && step.run_id.as_ref() == Some(run))
+    }
+
     pub fn replay(&self, attempt: &Self) -> Result<DispatchAdmission> {
         if self.proof != attempt.proof || self.plan != attempt.plan {
             return Err(Error::invalid_argument(

@@ -89,7 +89,7 @@ pub(super) fn record_in(
             question: asked,
             answer_message: Some(stored),
         });
-        let reader = pick_reader(tx, &asking, None);
+        let reader = pick_reader(tx, &asking, None)?;
         taken.continue_with(reader);
     }
     if !shown.is_empty() {

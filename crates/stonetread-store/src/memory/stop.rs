@@ -107,6 +107,24 @@ fn stopped_with(tx: &Tx<'_>, run_id: &RunId) -> Vec<RunId> {
             runs.push(row.run.run_id.clone());
         }
     }
+    // A partial reply may already have queued the carrier of a reached
+    // dispatch step. The ordinary one-hop rule would leave that carrier behind.
+    if let Some(id) = tx
+        .rows
+        .run(&target)
+        .and_then(|r| r.request.dispatch_id.as_ref())
+        && let Some(active) = tx.rows.dispatches.get(id).and_then(|plan| plan.active())
+        && *active != target
+        && runs.contains(active)
+        && let Some(carrier) = tx.rows.runs.iter().map(|row| &row.run).find(|run| {
+            run.status == RunStatus::Queued
+                && run.request.dispatch_id.as_ref() == Some(id)
+                && run.continues.as_ref() == Some(active)
+        })
+        && !runs.contains(&carrier.run_id)
+    {
+        runs.push(carrier.run_id.clone());
+    }
     runs
 }
 
@@ -308,9 +326,6 @@ fn purge_contents(world: &mut World, scope: &ExecutionScope, max_rows: u32) -> b
     };
     let rows = &mut thread.rows;
     let log = &mut thread.log;
-    for _ in 0..take(rows.dispatches.len()) {
-        std::sync::Arc::make_mut(&mut rows.dispatches).pop_first();
-    }
     for _ in 0..take(rows.receipts.len()) {
         std::sync::Arc::make_mut(&mut rows.receipts).pop_first();
     }
@@ -338,6 +353,10 @@ fn purge_contents(world: &mut World, scope: &ExecutionScope, max_rows: u32) -> b
         if rows.running_run.as_ref() == Some(&row.run.run_id) {
             rows.running_run = None;
         }
+    }
+    // A still-fenced writer can finish between chunks and needs the plan.
+    for _ in 0..take(rows.dispatches.len()) {
+        std::sync::Arc::make_mut(&mut rows.dispatches).pop_first();
     }
     // G6: a grant for every thread stays and no longer names a question that is gone.
     for row in &mut world.grants {

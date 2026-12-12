@@ -866,10 +866,10 @@ impl Tx {
         .await
     }
 
-    /// C3: the run that reads an answer to a question that did not wait: the asking run if it
-    /// still runs; else the agent's running run of the asking run's requester; else its queued
-    /// run for that requester; else a new queued run that carries the asking run on.
-    /// `finishing`: a run whose finish is being written reads nothing more.
+    /// C3: a non-blocking reply goes to the asking run while it runs, then to its dispatch
+    /// carrier if the step still owes one. Otherwise use a running or queued run of the
+    /// same agent and requester, creating an ordinary reader if needed. The run whose
+    /// finish is being written reads nothing more.
     pub(super) async fn pick_reader(
         &mut self,
         asking_id: u64,
@@ -880,6 +880,25 @@ impl Tx {
         };
         if asking.run.status == RunStatus::Running && Some(asking.id) != finishing {
             return Ok(Some(asking.run.run_id));
+        }
+        if let Some(key) = &asking.run.request.dispatch_id {
+            // C3 shares the carrier of this step with C1 in either answer order.
+            // Another step (including a repeat of the same agent) owns its own queue.
+            if let Some(carrier) = self
+                .runs_where("r.queued_dispatch = ?", &[key.as_str()])
+                .await?
+                .pop()
+                .filter(|row| row.run.continues.as_ref() == Some(&asking.run.run_id))
+            {
+                return Ok(Some(carrier.run.run_id));
+            }
+            if super::dispatch::read(self, key)
+                .await?
+                .is_some_and(|plan| plan.active() == Some(&asking.run.run_id))
+                && self.agent_waits(&asking.run.agent).await?
+            {
+                return self.pick_carrier(asking_id).await;
+            }
         }
         let requester = rows::author_column(asking.run.requested_by.as_ref());
         let finishing = finishing.unwrap_or_default().to_string();

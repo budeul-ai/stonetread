@@ -91,21 +91,38 @@ pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Result<Option<Run
     Ok(Some(picked))
 }
 
-/// Picks the run that reads an answer to a question that did not wait (C3): the asking run if
-/// it still runs; else the agent's running run if it has the asking run's requester; else the
-/// agent's queued run for that requester; else a new queued run that carries the asking run
-/// on. `finishing` is a run whose finish is being written: it reads nothing more. `None` only
-/// if the asking run is gone.
+/// C3: a non-blocking reply goes to the asking run while it runs, then to its dispatch
+/// carrier if the step still owes one. Otherwise use a running or queued run of the
+/// same agent and requester, creating an ordinary reader if needed. The run whose
+/// finish is being written reads nothing more.
 pub(super) fn pick_reader(
     tx: &mut Tx<'_>,
     asking: &RunId,
     finishing: Option<&RunId>,
-) -> Option<RunId> {
-    let asking = tx.rows.run(asking)?.clone();
+) -> Result<Option<RunId>> {
+    let Some(asking) = tx.rows.run(asking).cloned() else {
+        return Ok(None);
+    };
     let runs_on =
         |run: &RunRecord| run.status == RunStatus::Running && Some(&run.run_id) != finishing;
     if runs_on(&asking) {
-        return Some(asking.run_id);
+        return Ok(Some(asking.run_id));
+    }
+    if let Some(key) = &asking.request.dispatch_id {
+        // The two answers can arrive in either order. Only the carrier of this
+        // particular step may run its approved calls, even when an ordinary run is queued.
+        if let Some(carrier) = tx.rows.runs.iter().map(|row| &row.run).find(|run| {
+            run.status == RunStatus::Queued
+                && run.request.dispatch_id.as_ref() == Some(key)
+                && run.continues.as_ref() == Some(&asking.run_id)
+        }) {
+            return Ok(Some(carrier.run_id.clone()));
+        }
+        if tx.rows.run_waits(&asking.run_id)
+            && tx.rows.dispatches.get(key).and_then(|plan| plan.active()) == Some(&asking.run_id)
+        {
+            return pick_carrier(tx, &asking.run_id);
+        }
     }
     let reader = tx
         .rows
@@ -121,13 +138,13 @@ pub(super) fn pick_reader(
         })
         .map(|run| run.run_id.clone());
     if reader.is_some() {
-        return reader;
+        return Ok(reader);
     }
     let mut run = carrying_run(tx, &asking);
     run.request.dispatch_id = None;
     let run_id = run.run_id.clone();
     tx.add_run(run);
-    Some(run_id)
+    Ok(Some(run_id))
 }
 
 /// F5: the transaction that closes the thread's last pending interrupt starts the clock of its

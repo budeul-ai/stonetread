@@ -67,6 +67,26 @@ pub(super) async fn admit(
     tx.finish(result).await
 }
 
+/// Recheck the same reservation as the sweep under the execution scope lock.
+pub(super) async fn start(tx: &mut Tx, key: &MessageId, run: &RunId) -> Res<bool> {
+    let Some(mut record) = read(tx, key).await?.filter(|plan| plan.ready_for(run)) else {
+        return Ok(false);
+    };
+    record.apply(run, Change::Start, tx.now)?;
+    save(tx, key, &record).await?;
+    Ok(true)
+}
+
+async fn save(tx: &mut Tx, key: &MessageId, record: &Record) -> Res<()> {
+    sqlx::query("UPDATE st_dispatches SET data=? WHERE scope_id=? AND message_key=?")
+        .bind(Json(record))
+        .bind(tx.scope.id)
+        .bind(key.as_str())
+        .execute(&mut *tx.conn)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn change(
     tx: &mut Tx,
     key: &MessageId,
@@ -75,12 +95,7 @@ pub(super) async fn change(
 ) -> Res<Option<RunRecord>> {
     let mut record = read(tx, key).await?.ok_or_else(missing)?;
     let next = record.apply(run, change, tx.now)?;
-    sqlx::query("UPDATE st_dispatches SET data=? WHERE scope_id=? AND message_key=?")
-        .bind(Json(&record))
-        .bind(tx.scope.id)
-        .bind(key.as_str())
-        .execute(&mut *tx.conn)
-        .await?;
+    save(tx, key, &record).await?;
     if let Some(row) = &next {
         tx.insert_run(row, RunLinks::default()).await?;
     }

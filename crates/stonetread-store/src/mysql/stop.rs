@@ -113,6 +113,22 @@ async fn stopped_with(tx: &mut Tx, found: RunRow) -> Res<Vec<RunRow>> {
         }
     }
     runs.insert(0, target);
+    // A partial reply may already have queued the carrier of a reached
+    // dispatch step. The ordinary one-hop rule would leave that carrier behind.
+    if let Some(id) = &runs[0].run.request.dispatch_id
+        && let Some(plan) = super::dispatch::read(tx, id).await?
+        && let Some(active) = plan.active()
+        && runs[0].run.run_id != *active
+        && runs.iter().any(|row| row.run.run_id == *active)
+        && let Some(carrier) = tx
+            .runs_where("r.queued_dispatch = ?", &[id.as_str()])
+            .await?
+            .pop()
+        && carrier.run.continues.as_ref() == Some(active)
+        && !runs.iter().any(|row| row.id == carrier.id)
+    {
+        runs.push(carrier);
+    }
     Ok(runs)
 }
 
@@ -271,12 +287,13 @@ async fn delete_in(tx: &mut Tx, plan: EventPlan<'_>) -> Res<CancelOutcome> {
 pub(super) const PURGE_BY_THREAD: [&str; 9] = [
     "DELETE FROM st_events WHERE scope_id = ? ORDER BY seq LIMIT ?",
     "DELETE FROM st_tool_calls WHERE scope_id = ? ORDER BY message_seq, ordinal LIMIT ?",
-    "DELETE FROM st_dispatches WHERE scope_id = ? ORDER BY message_key LIMIT ?",
     "DELETE FROM st_response_receipts WHERE scope_id = ? ORDER BY receipt_key LIMIT ?",
     "DELETE FROM st_compactions WHERE scope_id = ? ORDER BY agent_key, through_seq LIMIT ?",
     "DELETE FROM st_questions WHERE scope_id = ? ORDER BY question_key LIMIT ?",
     "DELETE FROM st_messages WHERE scope_id = ? ORDER BY seq LIMIT ?",
     "DELETE FROM st_runs WHERE scope_id = ? ORDER BY run_key LIMIT ?",
+    // A still-fenced writer can finish between chunks and needs the plan.
+    "DELETE FROM st_dispatches WHERE scope_id = ? ORDER BY message_key LIMIT ?",
     "DELETE FROM st_grants WHERE scope_id = ? ORDER BY id LIMIT ?",
 ];
 

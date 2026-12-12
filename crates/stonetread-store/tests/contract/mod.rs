@@ -23,6 +23,8 @@
 
 pub mod build;
 pub mod concurrent;
+pub mod dispatch_answers;
+pub mod dispatch_stop;
 pub mod fence;
 pub mod fenced;
 pub mod grants;
@@ -258,6 +260,13 @@ macro_rules! contract_tests {
                 q1_a_posted_question_never_blocks,
                 f1_a_finish_must_end_the_run,
             ],
+            dispatch_answers: [
+                reader_waits_for_approval_and_leaves_the_ordinary_queue_alone,
+                approval_before_reply_keeps_one_carrier,
+                approval_with_reply_keeps_one_carrier,
+                expiry_releases_the_reserved_reader,
+                late_reply_stays_outside_the_finished_dispatch,
+            ],
             input: [
                 a1_a_call_that_fails_stores_nothing,
                 a3_an_input_question_takes_no_approval,
@@ -314,6 +323,12 @@ macro_rules! contract_tests {
                 a6_a_result_for_a_call_that_no_longer_waits_is_ignored,
                 a7_who_answered_is_the_author_or_the_sender,
                 a8_an_answer_to_a_client_tool_question_is_invalid,
+            ],
+            dispatch_stop: [
+                cancellation_before_client_tool_finish_survives_takeover,
+                stopping_first_run_cancels_partial_reply_reservation,
+                cancellation_before_expiry_closes_the_client_wait,
+                partial_purge_keeps_the_plan_until_the_run_is_gone,
             ],
             stop: [
                 x1_cancelling_a_running_run_asks_its_owner_to_stop,

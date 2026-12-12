@@ -629,7 +629,7 @@ pub(super) async fn finish_run(
         Err(miss) => return Ok(miss.fenced()),
     };
     let mut finish = finish;
-    let dropped = crate::finish::stopped(&mut finish, record.run.cancel_requested_at.is_some());
+    let dropped = crate::finish::stopped(&mut finish, &record.run);
     let result: Res<_> = async {
         let first_written = tx.append_events(Some(record.id), finish.events).await?;
         tx.store_messages(finish.messages, Some(&record)).await?;

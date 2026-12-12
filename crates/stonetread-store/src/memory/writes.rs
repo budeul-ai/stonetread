@@ -523,7 +523,7 @@ pub(super) fn finish_run(
 ) -> Result<Fenced<RunFinished>> {
     fenced_as(world, now, run, fence, true, |tx, record| {
         let mut finish = finish;
-        let dropped = crate::finish::stopped(&mut finish, record.cancel_requested_at.is_some());
+        let dropped = crate::finish::stopped(&mut finish, &record);
         let run_id = record.run_id.clone();
         let first_written = tx.append_events(Some(&run_id), finish.events);
         for message in finish.messages {
@@ -563,7 +563,7 @@ pub(super) fn finish_run(
         }
         // F3: only a run that succeeded queues the reading run.
         let mut queued = if finish.status == RunStatus::Succeeded {
-            queue_readers(tx, &record)
+            queue_readers(tx, &record)?
         } else {
             Vec::new()
         };
@@ -654,7 +654,7 @@ fn add_outbox_rows(
 
 /// F3: the answers of the finishing run's agent that no run has read get the run that reads
 /// them (C3). The runs picked or made, once each.
-fn queue_readers(tx: &mut Tx<'_>, finishing: &RunRecord) -> Vec<stonetread_core::RunId> {
+fn queue_readers(tx: &mut Tx<'_>, finishing: &RunRecord) -> Result<Vec<stonetread_core::RunId>> {
     let unread: Vec<_> = tx
         .rows
         .questions
@@ -670,13 +670,13 @@ fn queue_readers(tx: &mut Tx<'_>, finishing: &RunRecord) -> Vec<stonetread_core:
         .collect();
     let mut queued = Vec::new();
     for asking in &unread {
-        if let Some(reader) = pick_reader(tx, asking, Some(&finishing.run_id))
+        if let Some(reader) = pick_reader(tx, asking, Some(&finishing.run_id))?
             && !queued.contains(&reader)
         {
             queued.push(reader);
         }
     }
-    queued
+    Ok(queued)
 }
 
 /// F2 and F5 for the blocking questions a run ends on.
