@@ -9,10 +9,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use stonetread_core::model::{
     ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelProvider, ModelRequest,
-    ModelSpec, ModelStream, Thinking, Usage,
+    ModelSpec, ModelStream, ModelToolContext, Thinking, Usage,
 };
 
 use crate::{QWEN_API_KEY, QWEN_BASE_URL};
+
+mod policy;
+pub use policy::{ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy};
 
 #[cfg(feature = "openai-responses")]
 mod responses;
@@ -54,6 +57,7 @@ pub struct OpenAiCompatible {
     token_limit_field: &'static str,
     thinking_field: Option<String>,
     models: HashMap<String, ModelSpec>,
+    tool_policies: HashMap<String, ToolPolicy>,
 }
 
 impl OpenAiCompatible {
@@ -79,6 +83,7 @@ impl OpenAiCompatible {
             token_limit_field: "max_tokens",
             thinking_field: None,
             models: HashMap::new(),
+            tool_policies: HashMap::new(),
         })
     }
 
@@ -116,6 +121,13 @@ impl OpenAiCompatible {
         self
     }
 
+    /// Choose the tool capabilities and loading policy of this exact model at this endpoint.
+    #[must_use]
+    pub fn tool_policy(mut self, model: impl Into<String>, policy: ToolPolicy) -> Self {
+        self.tool_policies.insert(model.into(), policy);
+        self
+    }
+
     fn params(&self, request: &ModelRequest) -> ModelParams {
         // The model's own spec comes first and the request's settings override it (ModelSpec's
         // doc); a model that always or never thinks is not told whether to.
@@ -140,8 +152,12 @@ impl OpenAiCompatible {
         params
     }
 
+    #[cfg(test)]
     fn body(&self, request: &ModelRequest) -> Value {
-        let params = self.params(request);
+        self.chat_body(request, self.params(request), false)
+    }
+
+    fn chat_body(&self, request: &ModelRequest, params: ModelParams, strict: bool) -> Value {
         // Extra settings go in first, so a setting this crate names always wins.
         let mut body: Map<String, Value> = params.extra;
         body.insert("model".into(), json!(request.model));
@@ -159,14 +175,15 @@ impl OpenAiCompatible {
                 .tools
                 .iter()
                 .map(|tool| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.parameters,
-                        },
-                    })
+                    let mut function = json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    });
+                    if strict {
+                        function["strict"] = json!(true);
+                    }
+                    json!({"type": "function", "function": function})
                 })
                 .collect();
             body.insert("tools".into(), Value::Array(tools));
@@ -187,7 +204,11 @@ impl OpenAiCompatible {
         Value::Object(body)
     }
 
-    async fn send(&self, body: &Value) -> Result<ModelStream, ModelError> {
+    async fn send(
+        &self,
+        body: &Value,
+        reader: impl EventReader + Clone + Sync,
+    ) -> Result<ModelStream, ModelError> {
         let path = match self.api {
             Api::Chat => "chat/completions",
             #[cfg(feature = "openai-responses")]
@@ -206,7 +227,7 @@ impl OpenAiCompatible {
             {
                 Ok(response) if response.status().is_success() => {
                     let wait = retry_after(&response);
-                    match start_response(response, self.api).await {
+                    match start_response(response, reader.clone()).await {
                         Ok(stream) => return Ok(stream),
                         Err(error) => (error, wait),
                     }
@@ -299,13 +320,63 @@ impl ModelProvider for OpenAiCompatible {
     }
 
     fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
+        self.stream_with_tools(request, ModelToolContext::default())
+    }
+
+    fn uses_tool_history(&self, model: &str) -> bool {
+        !matches!(self.api, Api::Chat)
+            && self
+                .tool_policies
+                .get(model)
+                .is_some_and(|policy| policy.can_use_namespaces())
+    }
+
+    fn stream_with_tools(
+        &self,
+        mut request: ModelRequest,
+        context: ModelToolContext,
+    ) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
         Box::pin(async move {
-            let body = match self.api {
-                Api::Chat => self.body(&request),
+            let policy = self
+                .tool_policies
+                .get(&request.model)
+                .copied()
+                .unwrap_or_default();
+            let params = self.params(&request);
+            let selection = policy.select(
+                &request,
+                &context,
+                &params.extra,
+                matches!(self.api, Api::Chat),
+            )?;
+            if !context.history.is_empty() || !context.members.is_empty() {
+                policy::filter_history(&mut request);
+            }
+            match self.api {
+                Api::Chat => {
+                    let body = self.chat_body(&request, params, policy.strict);
+                    self.send(
+                        &body,
+                        ChunkReader {
+                            scope: selection.scope,
+                            ..ChunkReader::default()
+                        },
+                    )
+                    .await
+                }
                 #[cfg(feature = "openai-responses")]
-                Api::Responses => responses::body(&request, self.params(&request))?,
-            };
-            self.send(&body).await
+                Api::Responses => {
+                    let (body, reader) = responses::prepare(
+                        self,
+                        &request,
+                        params,
+                        context,
+                        selection,
+                        policy.strict,
+                    )?;
+                    self.send(&body, reader).await
+                }
+            }
         })
     }
 
@@ -316,7 +387,10 @@ impl ModelProvider for OpenAiCompatible {
 
 /// Inspect the first outcome before publishing anything. A transient first error can
 /// use the request's retry budget; an error after this point cannot replay output.
-async fn start_response(response: reqwest::Response, api: Api) -> Result<ModelStream, ModelError> {
+async fn start_response(
+    response: reqwest::Response,
+    reader: impl EventReader,
+) -> Result<ModelStream, ModelError> {
     let media = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -335,17 +409,15 @@ async fn start_response(response: reqwest::Response, api: Api) -> Result<ModelSt
             clip(media)
         )));
     }
-    let mut events = match api {
-        Api::Chat => read_response(response, ChunkReader::default()),
-        #[cfg(feature = "openai-responses")]
-        Api::Responses => read_response(response, responses::Reader::default()),
-    };
+    let mut events = Box::pin(read_response(response, reader));
     let first = events
         .next()
         .await
         .ok_or_else(|| ModelError::Transport("the provider returned an empty stream".into()))??;
     Ok(Box::pin(
-        futures::stream::once(async { Ok(first) }).chain(events),
+        futures::stream::once(async { Ok(first) })
+            .chain(events)
+            .filter_map(|result| std::future::ready(result.transpose())),
     ))
 }
 
@@ -353,12 +425,19 @@ async fn start_response(response: reqwest::Response, api: Api) -> Result<ModelSt
 /// on its terminal marker or on EOF with a finish reason already received.
 trait EventReader: Send + 'static {
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError>;
+    /// Hosted actions count as progress even when they produce no application event.
+    fn observed(&self) -> bool {
+        false
+    }
     fn done(&self) -> bool;
     fn finish(self) -> Option<FinishReason>;
 }
 
-fn read_response(response: reqwest::Response, mut reader: impl EventReader) -> ModelStream {
-    Box::pin(async_stream::try_stream! {
+fn read_response(
+    response: reqwest::Response,
+    mut reader: impl EventReader,
+) -> impl futures::Stream<Item = Result<Option<ModelEvent>, ModelError>> + Send + 'static {
+    async_stream::try_stream! {
         let mut lines = crate::sse::payloads(response);
         while let Some(payload) = lines.next().await {
             let payload = payload?;
@@ -366,8 +445,12 @@ fn read_response(response: reqwest::Response, mut reader: impl EventReader) -> M
                 let (code, message) = read_error(&payload.data);
                 Err(ModelError::Api { status: 200, code, message, request_id: None })?;
             }
-            for event in reader.read(&payload.data)? {
-                yield event;
+            let events = reader.read(&payload.data)?;
+            if events.is_empty() && reader.observed() {
+                yield None;
+            }
+            for event in events {
+                yield Some(event);
             }
             if reader.done() {
                 break;
@@ -376,8 +459,8 @@ fn read_response(response: reqwest::Response, mut reader: impl EventReader) -> M
         let reason = reader.finish().ok_or_else(|| ModelError::Transport(
             "the response ended before the model finished".into(),
         ))?;
-        yield ModelEvent::Finish(reason);
-    })
+        yield Some(ModelEvent::Finish(reason));
+    }
 }
 
 fn wire_message(message: &ChatMessage) -> Value {
@@ -493,8 +576,9 @@ fn clip(text: &str) -> String {
 }
 
 /// Turns the chunks of one response into [`ModelEvent`]s.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct ChunkReader {
+    scope: policy::Scope,
     /// Tool calls whose first piece has been seen.
     started: HashMap<u32, (Option<String>, String)>,
     finish: Option<FinishReason>,
@@ -583,9 +667,11 @@ impl EventReader for ChunkReader {
                 let id = call.id.filter(|id| !id.is_empty());
                 let index = self.tool_index(call.index, id.as_deref())?;
                 let function = call.function.unwrap_or_default();
+                let previous = self.started.len();
                 match self.started.entry(index) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let name = function.name.unwrap_or_default();
+                        self.scope.check(&name, previous)?;
                         entry.insert((id.clone(), name.clone()));
                         events.push(ModelEvent::ToolCallStart {
                             index,

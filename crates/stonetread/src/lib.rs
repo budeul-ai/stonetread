@@ -137,7 +137,9 @@ pub use stonetread_engine::{
 pub use stonetread_macros::{tool, toolset};
 #[cfg(feature = "openai-responses")]
 pub use stonetread_model_provider::openai_responses;
-pub use stonetread_model_provider::{OpenAiCompatible, openai, qwen_cloud};
+pub use stonetread_model_provider::{
+    OpenAiCompatible, ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy, openai, qwen_cloud,
+};
 pub use stonetread_store::MemoryStore;
 #[cfg(feature = "mysql")]
 pub use stonetread_store::MysqlStore;
