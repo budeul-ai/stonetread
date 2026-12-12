@@ -364,27 +364,42 @@ pub(crate) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
     let background = conversation(live, exec).await?;
     let receipt = format!("call/{}/{}", record.run_id, exec.key);
     let reference = record.run_ref();
-    let value = update(&inner, &link.root, Some((&reference,record.attempt)), |team, now| {
-        let j = team.job(&link.task)?;
-        if j.run != record.run_id || j.view.status.is_terminal() || now >= j.deadline {
-            return Err(invalid("task has ended"));
-        }
-        if let Some(result) = team.receipts.get(&receipt) {
-            return Ok(result.clone());
-        }
-        let result = team.command(&link.task, exec, &live.snapshot, now)?;
-        if let Some(background)=&background && let Some(task_id)=result["task_id"].as_str() {
-            let job=team.job_mut(task_id)?;
-            job.input=format!("Background from the parent task, for reference only:\n{background}\n\nYour assignment:\n{}",job.view.instruction);
-        }
-        if !matches!(exec.name.as_str(), "list_agents" | "list_work") {
-            team.receipts.insert(receipt.clone(), result.clone());
-        }
-        Ok(result)
-    })
+    let value = update(
+        &inner,
+        &link.root,
+        Some((&reference, record.attempt)),
+        |team, now| {
+            let j = team.job(&link.task)?;
+            if j.run != record.run_id || j.view.status.is_terminal() || now >= j.deadline {
+                return Err(invalid("task has ended"));
+            }
+            if let Some(result) = team.receipts.get(&receipt) {
+                return Ok(Ok(result.clone()));
+            }
+            // A recipient can expire before the next sweep. Commit that expiry
+            // even when it causes this new command to be refused.
+            team.expire(now);
+            let result = team.command(&link.task, exec, &live.snapshot, now);
+            if let Ok(value) = &result {
+                if let Some(background) = &background
+                    && let Some(task_id) = value["task_id"].as_str()
+                {
+                    let job = team.job_mut(task_id)?;
+                    job.input = format!(
+                        "Background from the parent task, for reference only:\n{background}\n\nYour assignment:\n{}",
+                        job.view.instruction
+                    );
+                }
+                if !matches!(exec.name.as_str(), "list_agents" | "list_work") {
+                    team.receipts.insert(receipt.clone(), value.clone());
+                }
+            }
+            Ok(result)
+        },
+    )
     .await?;
     kick(&inner, &link.root);
-    Ok(value.to_string())
+    Ok(value?.to_string())
 }
 
 /// Do not replay pending calls from a stopped turn after a worker takeover.
