@@ -419,11 +419,15 @@ async fn receive(
 /// The usage of a response the provider did not report: the token count of the request for
 /// the input and of the text produced for the output.
 fn estimate(request: &ModelRequest, open: &Open, tokenizer: &crate::TokenCounter) -> Usage {
-    let content = std::iter::once(open.text.as_str()).chain(
-        open.calls
-            .iter()
-            .flat_map(|call| [call.name.as_str(), call.arguments.as_str()]),
-    );
+    let content = std::iter::once(open.text.as_str())
+        .chain(
+            open.calls
+                .iter()
+                .flat_map(|call| [call.name.as_str(), call.arguments.as_str()]),
+        )
+        // A stream can stop before the name arrives. Started calls have already
+        // consumed their buffered arguments, so only unclaimed pieces remain.
+        .chain(open.early.values().map(String::as_str));
     tokenizer.usage(
         open.input_estimate
             .unwrap_or_else(|| token_count(request, tokenizer)),

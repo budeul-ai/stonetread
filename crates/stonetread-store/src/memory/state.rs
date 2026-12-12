@@ -127,6 +127,7 @@ pub(super) struct ScopeRows {
     pub(super) running_run: Option<RunId>,
     pub(super) state: Option<serde_json::Value>,
     pub(super) runs: Vec<RunRow>,
+    /// Ordered by `(message_seq, ordinal)`. Each step appends calls for a new message.
     pub(super) tool_calls: Vec<ToolCallRecord>,
     pub(super) questions: Vec<QuestionRow>,
     pub(super) compactions: Vec<CompactionRecord>,

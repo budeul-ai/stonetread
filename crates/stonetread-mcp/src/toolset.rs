@@ -924,7 +924,16 @@ impl McpToolset {
                 // Parameters").
                 Answer::Rpc(error) if error.code == ErrorCode::HEADER_MISMATCH && !listed_again => {
                     listed_again = true;
-                    self.read_list(&key, &conn, None).await?;
+                    // Only the list request can be in flight here. The server refused
+                    // the original call and the retry has not been sent yet.
+                    until_stopped(cx, self.read_list(&key, &conn, None))
+                        .await
+                        .map_err(|failure| match failure {
+                            Failure::Unknown(message) => Failure::NotSent(format!(
+                                "could not refresh the tool list before retrying: {message}"
+                            )),
+                            other => other,
+                        })?;
                 }
                 Answer::Rpc(error)
                     if error.code == ErrorCode::INVALID_PARAMS

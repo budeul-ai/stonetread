@@ -76,6 +76,30 @@ pub async fn rd1_messages_come_in_seq_order_by_their_filters(h: &Harness) {
     assert_eq!(call.arguments, r#"{"to":"team@example.com"}"#);
 }
 
+/// RD1: skip calls before the page and those on a message hidden inside the page.
+pub async fn rd1_paged_messages_keep_only_their_own_calls_in_order(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer.call(&*h.store, "before", &["old"]).await;
+    writer.call(&*h.store, "first", &["z", "a"]).await;
+    let mut hidden = step_with_calls("hidden", &["private"], RunsOn::Server);
+    hidden.messages[0].visible = false;
+    writer.write_step(&*h.store, hidden).await;
+    writer.call(&*h.store, "last", &["b"]).await;
+    writer.call(&*h.store, "after", &["later"]).await;
+
+    let page = all_messages("t-1").after_seq(1).visible_only().limit(2);
+    let rows = h.store.messages(&page).await.unwrap();
+    let calls: Vec<_> = rows
+        .iter()
+        .flat_map(|row| {
+            row.tool_calls
+                .iter()
+                .map(|call| (row.seq, call.id.as_str()))
+        })
+        .collect();
+    assert_eq!(calls, [(2, "z"), (2, "a"), (4, "b")]);
+}
+
 /// RD2: `tool_calls` returns rows in `(message_seq, ordinal)` order, by ids, run, agent,
 /// statuses and "without a result".
 pub async fn rd2_tool_calls_come_in_message_and_ordinal_order_by_their_filters(h: &Harness) {

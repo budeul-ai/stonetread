@@ -283,6 +283,7 @@ macro_rules! contract_tests {
                 c1_c3_x2_the_requesters_name_is_carried_on,
                 a1_a_failed_call_leaves_no_grant_and_no_event,
                 a2_an_answer_is_taken_only_while_its_question_is_pending,
+                a2_late_answers_cannot_authorize_calls_before_the_expiry_sweep,
                 a2_with_skip_a_closed_question_is_listed_and_the_rest_goes_on,
                 a2_with_fail_a_closed_question_fails_the_call,
                 a3_an_approval_approves_or_rejects_its_call,
@@ -458,6 +459,7 @@ macro_rules! contract_tests {
             ],
             reads: [
                 rd1_messages_come_in_seq_order_by_their_filters,
+                rd1_paged_messages_keep_only_their_own_calls_in_order,
                 rd2_tool_calls_come_in_message_and_ordinal_order_by_their_filters,
                 rd10_an_empty_id_list_reads_no_call_and_no_question,
                 rd3_questions_come_in_the_order_they_were_made,

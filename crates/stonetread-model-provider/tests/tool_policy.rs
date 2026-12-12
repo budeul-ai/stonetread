@@ -1,6 +1,8 @@
 //! Model-specific grouping, selection, server search and stateless replay over HTTP.
 #![allow(clippy::unwrap_used, clippy::missing_panics_doc)]
 
+use std::fmt::Write as _;
+
 use futures::TryStreamExt;
 use serde_json::{Value, json};
 use stonetread_core::{
@@ -94,6 +96,74 @@ async fn chat_keeps_flat_names_and_validates_api_specific_allowed_tools() {
     assert_eq!(body["tools"][0]["function"]["strict"], true);
     assert!(!body.to_string().contains("defer_loading"));
     assert!(!model.uses_tool_history("gpt"));
+}
+
+async fn chat_calls(
+    chunks: &[Value],
+    finish: bool,
+    ctx: ModelToolContext,
+) -> Result<Vec<ModelEvent>, ModelError> {
+    let server = MockServer::start().await;
+    let mut body = String::new();
+    for call in chunks {
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+        writeln!(body, "data: {chunk}\n").unwrap();
+    }
+    if finish {
+        body.push_str("data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n");
+    } else {
+        body.push_str("data: [DONE]\n\n");
+    }
+    mount(&server, "/chat/completions", body).await;
+    collect(&provider(&server), request(), ctx).await
+}
+
+#[tokio::test]
+async fn chat_starts_each_call_at_its_first_name_even_without_an_id() {
+    let calls = [
+        json!({"index":1,"id":"a","function":{"name":"","arguments":"{"}}),
+        json!({"index":0,"function":{"name":"plain","arguments":"{}"}}),
+        json!({"id":"a","function":{"name":"issues__find","arguments":"}"}}),
+        json!({"index":0,"id":"b","function":{"name":"plain"}}),
+    ];
+    let events = chat_calls(&calls, true, context()).await.unwrap();
+    assert!(matches!(
+        &events[..],
+        [
+            ModelEvent::ToolCallArgs { index: 1, delta: first },
+            ModelEvent::ToolCallStart { index: 0, id: generated, name: plain },
+            ModelEvent::ToolCallArgs { index: 0, delta: args },
+            ModelEvent::ToolCallStart { index: 1, id, name },
+            ModelEvent::ToolCallArgs { index: 1, delta: last },
+            ModelEvent::Finish(stonetread_core::model::FinishReason::ToolCalls),
+        ] if first == "{" && !generated.is_empty() && plain == "plain" && args == "{}"
+            && id == "a" && name == "issues__find" && last == "}"
+    ));
+}
+
+#[tokio::test]
+async fn chat_rejects_a_missing_conflicting_or_disallowed_tool_identity() {
+    let start = json!({"index":0,"id":"a"});
+    for tail in [
+        json!({"index":0,"id":"b","function":{"name":"plain"}}),
+        json!({"index":0,"function":{"name":"unlisted"}}),
+    ] {
+        assert!(matches!(
+            chat_calls(&[start.clone(), tail], true, context()).await,
+            Err(ModelError::Protocol(_))
+        ));
+    }
+    for finish in [true, false] {
+        assert!(matches!(
+            chat_calls(
+                std::slice::from_ref(&start),
+                finish,
+                ModelToolContext::default()
+            )
+            .await,
+            Err(ModelError::Protocol(_))
+        ));
+    }
 }
 
 #[tokio::test]

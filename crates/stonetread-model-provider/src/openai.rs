@@ -579,19 +579,25 @@ fn clip(text: &str) -> String {
 #[derive(Clone, Debug, Default)]
 struct ChunkReader {
     scope: policy::Scope,
-    /// Tool calls whose first piece has been seen.
-    started: HashMap<u32, (Option<String>, String)>,
+    calls: HashMap<u32, ChatCall>,
     finish: Option<FinishReason>,
     /// The end marker arrived.
     done: bool,
 }
 
+/// A compatible endpoint may send the ID, name and first arguments separately.
+#[derive(Clone, Debug, Default)]
+struct ChatCall {
+    id: Option<String>,
+    name: Option<String>,
+}
+
 impl ChunkReader {
     fn tool_index(&self, index: Option<u32>, id: Option<&str>) -> Result<u32, ModelError> {
         let known = id.and_then(|id| {
-            self.started
+            self.calls
                 .iter()
-                .find(|(_, (key, _))| key.as_deref() == Some(id))
+                .find(|(_, call)| call.id.as_deref() == Some(id))
                 .map(|(&index, _)| index)
         });
         if let Some(index) = index {
@@ -605,16 +611,16 @@ impl ChunkReader {
         if let Some(index) = known {
             return Ok(index);
         }
-        if self.started.is_empty() {
+        if self.calls.is_empty() {
             return Ok(0);
         }
         if id.is_some() {
             return (0..=u32::MAX)
-                .find(|index| !self.started.contains_key(index))
+                .find(|index| !self.calls.contains_key(index))
                 .ok_or_else(|| ModelError::Protocol("too many streamed tool calls".into()));
         }
-        if self.started.len() == 1
-            && let Some(index) = self.started.keys().next()
+        if self.calls.len() == 1
+            && let Some(index) = self.calls.keys().next()
         {
             return Ok(*index);
         }
@@ -622,9 +628,64 @@ impl ChunkReader {
             "a tool call fragment has no unambiguous index or ID".into(),
         ))
     }
+
+    fn tool_delta(
+        &mut self,
+        piece: ToolCallDelta,
+        events: &mut Vec<ModelEvent>,
+    ) -> Result<(), ModelError> {
+        let id = piece.id.filter(|id| !id.is_empty());
+        let index = self.tool_index(piece.index, id.as_deref())?;
+        let function = piece.function.unwrap_or_default();
+        let name = function.name.filter(|name| !name.is_empty());
+        let other_calls = self.calls.len() - usize::from(self.calls.contains_key(&index));
+        let call = self.calls.entry(index).or_default();
+        if matches!((&call.id, &id), (Some(a), Some(b)) if a != b)
+            || matches!((&call.name, &name), (Some(a), Some(b)) if a != b)
+        {
+            return Err(ModelError::Protocol(
+                "conflicting tool calls share one stream index".into(),
+            ));
+        }
+        if call.id.is_none() {
+            call.id = id;
+        }
+        if call.name.is_none()
+            && let Some(name) = name
+        {
+            self.scope.check(&name, other_calls)?;
+            call.name = Some(name.clone());
+            events.push(ModelEvent::ToolCallStart {
+                index,
+                id: call
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("call_{}", uuid::Uuid::now_v7().simple())),
+                name,
+            });
+        }
+        // The engine joins arguments by index even when they precede the name.
+        if let Some(delta) = function.arguments.filter(|piece| !piece.is_empty()) {
+            events.push(ModelEvent::ToolCallArgs { index, delta });
+        }
+        Ok(())
+    }
+
+    fn check_calls(&self) -> Result<(), ModelError> {
+        if self.calls.values().any(|call| call.name.is_none()) {
+            return Err(ModelError::Protocol(
+                "a streamed tool call has no name".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl EventReader for ChunkReader {
+    fn observed(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
     fn done(&self) -> bool {
         self.done
     }
@@ -637,6 +698,9 @@ impl EventReader for ChunkReader {
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError> {
         if payload == "[DONE]" {
             self.done = true;
+            if self.finish.is_none() {
+                self.check_calls()?;
+            }
             return Ok(Vec::new());
         }
         let chunk: Chunk = serde_json::from_str(payload)
@@ -664,48 +728,17 @@ impl EventReader for ChunkReader {
                 events.push(ModelEvent::Text(piece));
             }
             for call in delta.tool_calls.unwrap_or_default() {
-                let id = call.id.filter(|id| !id.is_empty());
-                let index = self.tool_index(call.index, id.as_deref())?;
-                let function = call.function.unwrap_or_default();
-                let previous = self.started.len();
-                match self.started.entry(index) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let name = function.name.unwrap_or_default();
-                        self.scope.check(&name, previous)?;
-                        entry.insert((id.clone(), name.clone()));
-                        events.push(ModelEvent::ToolCallStart {
-                            index,
-                            id: id.unwrap_or_else(|| {
-                                format!("call_{}", uuid::Uuid::now_v7().simple())
-                            }),
-                            name,
-                        });
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        let (old_id, old_name) = entry.get_mut();
-                        if old_id
-                            .as_ref()
-                            .zip(id.as_ref())
-                            .is_some_and(|(a, b)| a != b)
-                            || function
-                                .name
-                                .as_ref()
-                                .is_some_and(|name| !name.is_empty() && name != old_name)
-                        {
-                            return Err(ModelError::Protocol(
-                                "conflicting tool calls share one stream index".into(),
-                            ));
-                        }
-                        if old_id.is_none() {
-                            *old_id = id;
-                        }
-                    }
+                if self.finish.is_some() {
+                    return Err(ModelError::Protocol(
+                        "tool call after the finish reason".into(),
+                    ));
                 }
-                if let Some(delta) = function.arguments.filter(|piece| !piece.is_empty()) {
-                    events.push(ModelEvent::ToolCallArgs { index, delta });
-                }
+                self.tool_delta(call, &mut events)?;
             }
             if let Some(reason) = choice.finish_reason {
+                if !matches!(reason.as_str(), "length" | "content_filter") {
+                    self.check_calls()?;
+                }
                 self.finish = Some(match reason.as_str() {
                     "stop" => FinishReason::Stop,
                     "tool_calls" | "function_call" => FinishReason::ToolCalls,

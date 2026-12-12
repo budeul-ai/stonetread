@@ -77,6 +77,46 @@ async fn a_takeover_during_a_model_response_asks_the_model_again(backend: Backen
     assert_eq!(model.remaining(), 0);
 }
 
+crate::both!(a_takeover_keeps_text_on_both_sides_of_a_tool_call);
+async fn a_takeover_keeps_text_on_both_sides_of_a_tool_call(backend: Backend) {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::text("before ")
+                .and_call("count", json!({}))
+                .and_text("after")
+                .pause_after(4, pause.clone()),
+        )
+        .then_text("retried");
+    let (tool, count) = counting("count");
+    let parts = Parts::new(&model).agent(agent("a").tool(tool).build().unwrap());
+    let Some(h) = Harness::agents_on(backend, 2, parts).await else {
+        return;
+    };
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    pause.entered().await;
+    h.a().tick_flush().await;
+    let starts = payloads(&h.events(&t).await, "TEXT_STARTED");
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["message"], starts[1]["message"]);
+
+    take_over(&h, 0, 1).await;
+    let result = run.wait().await.unwrap();
+    pause.release();
+    assert_eq!(result.text(), "retried");
+    assert_eq!(count.get(), 0);
+    let messages = h.messages(&t).await;
+    let cut: Vec<_> = messages.iter().filter(|m| m.message.incomplete).collect();
+    assert_eq!(cut.len(), 1);
+    assert_eq!(cut[0].message.id.as_str(), starts[0]["message"]);
+    assert_eq!(cut[0].message.content, "before after");
+    let ends = payloads(&h.events(&t).await, "TEXT_FINISHED");
+    assert_eq!(ends[1]["message"], starts[0]["message"]);
+    assert_eq!(ends[1]["incomplete"], true);
+    model.assert_done();
+}
+
 #[tokio::test]
 async fn a_takeover_between_a_step_and_its_tools_gates_them_again() {
     let (mail, sent) = send_mail();

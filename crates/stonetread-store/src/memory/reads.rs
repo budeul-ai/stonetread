@@ -1,7 +1,5 @@
 //! Plain reads of what is committed.
 
-use std::collections::HashMap;
-
 use stonetread_core::{
     AgentKey, CompactionRecord, Error, ErrorCode, ExecutionScope, MessageQuery, ModelCallRecord,
     QuestionQuery, QuestionRecord, QuestionStatus, Result, Role, RunQuery, RunRecord, RunRef,
@@ -9,7 +7,7 @@ use stonetread_core::{
     ThreadHead, ThreadRecord, ToolCall, ToolCallQuery, ToolCallRecord, split_toolset_tool,
 };
 
-use super::state::{ScopeState, World};
+use super::state::World;
 
 pub(super) fn thread(world: &World, scope: &ExecutionScope) -> Option<ThreadRecord> {
     world
@@ -118,7 +116,11 @@ pub(super) fn messages(world: &World, query: &MessageQuery) -> Vec<StoredMessage
     };
     let log = &thread.log.messages;
     let from = log.partition_point(|message| message.seq <= query.after_seq);
-    let calls = calls_by_message(thread);
+    // Start both sorted lists at the page boundary. Only materialize calls for
+    // messages that survived the filters and limit, while holding the store lock.
+    let calls = &thread.rows.tool_calls;
+    let first = calls.partition_point(|call| call.message_seq <= query.after_seq);
+    let mut calls = calls[first..].iter().peekable();
     log[from..]
         .iter()
         .take_while(|message| {
@@ -141,37 +143,35 @@ pub(super) fn messages(world: &World, query: &MessageQuery) -> Vec<StoredMessage
         .take(limit(query.limit))
         .map(|message| {
             let mut message = message.clone();
-            if message.role == Role::Assistant
-                && let Some(calls) = calls.get(&message.seq)
-            {
-                message.message.tool_calls.clone_from(calls);
+            if message.role == Role::Assistant {
+                while let Some(call) = calls.next_if(|call| call.message_seq <= message.seq) {
+                    if call.message_seq == message.seq {
+                        message.message.tool_calls.push(stored_call(call));
+                    }
+                }
             }
             message
         })
         .collect()
 }
 
-fn calls_by_message(thread: &ScopeState) -> HashMap<u64, Vec<ToolCall>> {
-    let mut calls: HashMap<u64, Vec<ToolCall>> = HashMap::new();
-    for call in &thread.rows.tool_calls {
-        let mut made = ToolCall::new(
-            call.tool_call_id.clone(),
-            call.name.clone(),
-            call.arguments.clone(),
-        )
-        .runs_on(call.runs_on);
-        // A toolset tool is named `toolset__tool`; the row keeps the name only.
-        if call.runs_on == RunsOn::Toolset
-            && let Some((toolset, _)) = split_toolset_tool(&call.name)
-        {
-            made = made.toolset(toolset);
-        }
-        if let Some(account) = &call.account {
-            made = made.account(account.clone());
-        }
-        calls.entry(call.message_seq).or_default().push(made);
+fn stored_call(call: &ToolCallRecord) -> ToolCall {
+    let mut made = ToolCall::new(
+        call.tool_call_id.clone(),
+        call.name.clone(),
+        call.arguments.clone(),
+    )
+    .runs_on(call.runs_on);
+    // A toolset tool is named `toolset__tool`; the row keeps the name only.
+    if call.runs_on == RunsOn::Toolset
+        && let Some((toolset, _)) = split_toolset_tool(&call.name)
+    {
+        made = made.toolset(toolset);
     }
-    calls
+    if let Some(account) = &call.account {
+        made = made.account(account.clone());
+    }
+    made
 }
 
 pub(super) fn tool_calls(world: &World, query: &ToolCallQuery) -> Vec<ToolCallRecord> {

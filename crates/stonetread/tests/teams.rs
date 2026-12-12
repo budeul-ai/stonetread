@@ -1184,8 +1184,97 @@ async fn late_control_preserves_expiry(store: Shared, clock: ClockOffset) {
     rt.shutdown().await;
 }
 
+/// A command arrives after the child's deadline, before a sweep has marked it expired.
+async fn late_team_commands_preserve_expiry(store: Shared, clock: ClockOffset) {
+    for command in ["send_message", "interrupt_agent", "close_agent"] {
+        let launch = Pause::new();
+        let send = Pause::new();
+        let inspect = Pause::new();
+        let model = ScriptedProvider::new()
+            .script("lead", [spawn("mail").pause_after(0, launch.clone())])
+            .script("mail", [wait("any")]);
+        let rt = Runtime::builder()
+            .store(store.clone())
+            .clock(clock.clone())
+            .manual_ticks()
+            .lease_duration(Duration::from_secs(120))
+            .model_provider(model.clone())
+            .agent(
+                Agent::builder("lead")
+                    .model("scripted:lead")
+                    .collaboration(Collaboration::new().max_messages(1))
+                    .subagent(
+                        Subagent::new("mail")
+                            .description("Read mail.")
+                            .timeout(Duration::from_secs(30)),
+                    )
+                    .build()
+                    .unwrap(),
+            )
+            .agent(
+                Agent::builder("mail")
+                    .model("scripted:mail")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .await
+            .unwrap();
+        let thread = ThreadId::generate();
+        let lead = start(&rt, &thread).await;
+        launch.entered().await;
+        let child = format!("{}.1", lead.id());
+        let args = match command {
+            "send_message" => json!({"target":child,"message":"Too late."}),
+            "interrupt_agent" => json!({"target":child}),
+            _ => json!({"instance_id":child}),
+        };
+        model.queue_for(
+            "lead",
+            Reply::call(command, args).pause_after(0, send.clone()),
+        );
+        model.queue_for("lead", wait("all").pause_after(0, inspect.clone()));
+        model.queue_for("lead", Reply::text("Done."));
+        launch.release();
+        send.entered().await;
+        let worker = rt.task_handle(&thread, &child).await.unwrap();
+        // The lead's next step can change the team revision before the child is
+        // admitted. With manual ticks, drive that retry while the lead is paused
+        // and the deadline is still in the future.
+        if worker.snapshot().await.unwrap().status == TaskStatus::Queued {
+            rt.test_control().tick_sweep().await;
+        }
+        waiting(&worker).await;
+        clock.advance(Duration::from_secs(31));
+        send.release();
+        inspect.entered().await;
+        if command == "send_message" {
+            let result = last_tool_result(&model, "lead", 2);
+            assert!(result.contains("target is finished"), "{result}");
+            // A refused delivery leaves the only message available for a real instruction.
+            lead.steer(&author(), "note", "Recheck.").await.unwrap();
+            lead.steer(&author(), "note", "Recheck.").await.unwrap();
+        }
+        assert_eq!(
+            worker.snapshot().await.unwrap().status,
+            TaskStatus::Expired,
+            "{command}"
+        );
+        inspect.release();
+        assert_eq!(lead.wait().await.unwrap().status, TaskStatus::Completed);
+        let summary = model_input(&model, "lead", 3);
+        assert!(summary.contains("\"status\":\"expired\""), "{summary}");
+        if command == "send_message" {
+            assert_eq!(summary.matches("Recheck.").count(), 1);
+        }
+        rt.shutdown().await;
+        model.assert_done();
+    }
+}
+
 on_both_stores!(
     late_control_preserves_expiry,
+    late_team_commands_preserve_expiry,
     ordinary_conversation_can_launch_and_steer,
     conversation_and_retirement,
     progress_and_targeted_steering,
