@@ -25,15 +25,11 @@ pub(super) async fn run(
     tool_history: &mut ToolHistory,
 ) -> Result<Vec<StoredCall>, Exit> {
     let mut pending = Pending::begin(live).await?;
-    let (messages, calls) = match pending.generate(live, history, tool_history).await {
-        Ok(output) => output,
-        Err(exit) => {
-            pending.abort(live, &exit);
-            return Err(exit);
-        }
-    };
-    pending.commit(live, messages, &calls).await?;
-    Ok(calls)
+    let result = pending.execute(live, history, tool_history).await;
+    if let Err(exit) = &result {
+        pending.abort(live, exit);
+    }
+    result
 }
 
 /// A reservation is made before the window and optional summary are ready. Only the
@@ -100,27 +96,32 @@ impl Pending {
 
     fn abort(mut self, live: &mut Live, exit: &Exit) {
         let reason = match exit {
+            // On an explicit refusal we still hold the fence. Only counters are
+            // carried over to the failure finish, never the rejected payload.
+            Exit::Lost if live.owned.signals.refusal().is_some() => None,
             // The next owner repairs the previous attempt's open calls.
             Exit::Lost | Exit::Released => return,
-            Exit::Cancelled => "cancelled",
+            Exit::Cancelled => Some("cancelled"),
             Exit::Failed(error) if error.code() == ErrorCode::BudgetExceeded => {
-                "operation_token_budget"
+                Some("operation_token_budget")
             }
-            Exit::Failed(_) => "failed",
+            Exit::Failed(_) => Some("failed"),
         };
-        if self.finish.detail.is_none() {
+        if let Some(reason) = reason
+            && self.finish.detail.is_none()
+        {
             self.finish.detail = Some(json!({ "dispatched": self.dispatched, "reason": reason }));
         }
         live.usage.add(self.finish.usage);
         live.open_model_call = Some(self.finish);
     }
 
-    async fn generate(
+    async fn execute(
         &mut self,
         live: &mut Live,
         history: &mut Vec<StoredMessage>,
         tool_history: &mut ToolHistory,
-    ) -> Result<(Vec<Message>, Vec<StoredCall>), Exit> {
+    ) -> Result<Vec<StoredCall>, Exit> {
         let boundary = live.boundary;
         let mut window = read_window(live, boundary, std::mem::take(history)).await?;
         let (mut request, mut marks) = request_of(live, &window);
@@ -151,11 +152,12 @@ impl Pending {
         let response = stream::read(live, request, marks, self, input_estimate, context).await?;
         let (messages, calls, reason) = messages_for(live, response);
         self.finish.detail = Some(tool_history.finish(live, &reason, calls.first(), &capture)?);
-        Ok((messages, calls))
+        self.commit(live, messages, &calls).await?;
+        Ok(calls)
     }
 
     async fn commit(
-        self,
+        &mut self,
         live: &mut Live,
         messages: Vec<Message>,
         calls: &[StoredCall],
@@ -176,7 +178,11 @@ impl Pending {
                     })
                     .collect(),
                 events: Vec::new(),
-                model_call: Some(self.finish),
+                // Keep the counters (not the possibly large detail) until the store accepts.
+                model_call: Some(ModelCallFinish {
+                    detail: self.finish.detail.take(),
+                    ..self.finish
+                }),
             })
             .await?;
         live.usage.add(usage);

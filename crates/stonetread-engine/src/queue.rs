@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use stonetread_core::{
-    CancelTarget, Error, ErrorCode, ExecutionScope, NewRun, Release, Result, Role, RunFinish,
-    RunFinished, RunId, RunQuery, RunRecord, RunRef, RunRequest, RunStartWrite, RunStatus,
-    StartOutcome, StepWrite, StoredRunRequest, ThreadMoment, ToolCallQuery, ToolCallStatus,
-    ToolCallUpdate,
+    CancelTarget, Error, ErrorCode, ExecutionScope, ModelCallFinish, NewRun, Release, Result, Role,
+    RunFinish, RunFinished, RunId, RunQuery, RunRecord, RunRef, RunRequest, RunStartWrite,
+    RunStatus, RunTotals, StartOutcome, StepWrite, StoredRunRequest, ThreadMoment, ToolCallQuery,
+    ToolCallStatus, ToolCallUpdate,
 };
 use tokio::task::{AbortHandle, JoinError};
 use tokio_util::task::TaskTracker;
@@ -540,7 +540,11 @@ async fn ended(
     {
         // A write was refused while the body worked: whatever the body says, the run ends
         // failed (writer rule 4).
-        finish_refused(inner, key, port, &refusal, place).await;
+        let accounting = match end {
+            Ok(RunEnd::Finished(finish)) => refusal_accounting(&finish),
+            _ => None,
+        };
+        finish_refused(inner, key, port, &refusal, accounting, place).await;
         return;
     }
     match end {
@@ -601,13 +605,26 @@ async fn finish_run(
     }
     complete_finish(inner, &mut finish);
     close_owed(inner, key, port, &mut finish).await;
+    let accounting = refusal_accounting(&finish);
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, key, finished, place).await,
         Err(RunLost) => match signals.refusal() {
-            Some(refusal) => finish_refused(inner, key, port, &refusal, place).await,
+            Some(refusal) => finish_refused(inner, key, port, &refusal, accounting, place).await,
             None => lost(inner, key),
         },
     }
+}
+
+/// Do not resubmit a refused payload, including provider-specific detail.
+fn refusal_accounting(finish: &RunFinish) -> Option<(RunTotals, ModelCallFinish)> {
+    let call = finish.model_call.as_ref()?;
+    Some((
+        finish.totals,
+        ModelCallFinish {
+            detail: None,
+            ..*call
+        },
+    ))
 }
 
 /// A write of the run was refused with a code other than `STORE_FAILED`: the framework's own
@@ -619,9 +636,14 @@ async fn finish_refused(
     key: &Key,
     port: &RunPort,
     refusal: &Error,
+    accounting: Option<(RunTotals, ModelCallFinish)>,
     place: Reservation,
 ) {
     let mut finish = RunFinish::new(RunStatus::Failed);
+    if let Some((totals, call)) = accounting {
+        finish.totals = totals;
+        finish.model_call = Some(call);
+    }
     finish.error = Some(Error::internal(format!(
         "a write was refused: {}: {}",
         refusal.code().as_str(),
@@ -930,7 +952,7 @@ async fn taken_over(inner: &Arc<Inner>, record: RunRecord, sent: Instant, place:
     }
     if write_repair(&port, &repair).await.is_err() {
         match signals.refusal() {
-            Some(refusal) => finish_refused(inner, &key, &port, &refusal, place).await,
+            Some(refusal) => finish_refused(inner, &key, &port, &refusal, None, place).await,
             None => lost(inner, &key),
         }
         return;
@@ -1038,7 +1060,7 @@ async fn too_many_attempts(
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, &key, finished, place).await,
         Err(RunLost) => match signals.refusal() {
-            Some(refusal) => finish_refused(inner, &key, port, &refusal, place).await,
+            Some(refusal) => finish_refused(inner, &key, port, &refusal, None, place).await,
             None => lost(inner, &key),
         },
     }

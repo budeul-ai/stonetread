@@ -48,6 +48,33 @@ async fn a_text_reply_ends_the_run_succeeded() {
     assert_eq!(model.remaining(), 0);
 }
 
+crate::both!(a_refused_step_closes_the_dispatched_call_without_replaying_its_output);
+/// A refused write keeps its fence. The failure finish must still account for the call.
+async fn a_refused_step_closes_the_dispatched_call_without_replaying_its_output(backend: Backend) {
+    let usage = stonetread_core::Usage::new(17, 3);
+    let model = ScriptedProvider::new().then(Reply::text("discarded").usage(usage));
+    let parts = Parts::new(&model).agent(agent("a").build().unwrap());
+    let Some(h) = Harness::agents_on(backend, 1, parts).await else {
+        return;
+    };
+    h.a()
+        .store
+        .fault_next("write_step", Fault::Refuse(ErrorCode::InvalidArgument));
+    let t = thread("t");
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    let result = handle.wait().await.unwrap();
+    assert_eq!(failure(&result).code(), ErrorCode::Internal);
+    let calls = h.base.model_calls(&handle.run_ref()).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].finished_at.is_some());
+    assert_eq!(calls[0].usage, usage);
+    assert!(!calls[0].usage_estimated);
+    assert_eq!(result.usage, usage);
+    assert_empty(&h.messages(&t).await);
+    assert_eq!(h.a().store.count("write_step"), 1);
+    model.assert_done();
+}
+
 #[tokio::test]
 async fn a_tool_call_runs_and_the_next_step_reads_its_result() {
     let model = ScriptedProvider::new()

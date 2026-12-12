@@ -390,6 +390,19 @@ fn end_without_live(exit: Exit) -> RunEnd {
 /// The finish. The lifecycle fills the observers, their hold and the client tool
 /// clock.
 async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
+    let totals = RunTotals {
+        steps: live.steps,
+        usage: live.usage,
+    };
+    // A refused write leaves the fence valid. The supervisor can still settle
+    // the reserved call. A true lease loss leaves the reservation for takeover.
+    if matches!(outcome, Err(Exit::Lost)) && live.owned.signals.refusal().is_some() {
+        return RunEnd::Finished(RunFinish {
+            totals,
+            model_call: live.open_model_call.take(),
+            ..RunFinish::new(RunStatus::Failed)
+        });
+    }
     let (status, error) = match outcome {
         Ok(status) => (status, None),
         Err(Exit::Lost) => return RunEnd::Lost,
@@ -399,10 +412,7 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
     };
     let mut finish = RunFinish::new(status);
     finish.error = error;
-    finish.totals = RunTotals {
-        steps: live.steps,
-        usage: live.usage,
-    };
+    finish.totals = totals;
     finish.model_call = live.open_model_call.take();
     if matches!(status, RunStatus::Succeeded | RunStatus::Interrupted) {
         finish.questions = std::mem::take(&mut live.finish_questions);
