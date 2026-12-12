@@ -566,6 +566,7 @@ pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<Str
     build_request(&ContextInput {
         snapshot: &live.snapshot,
         agent: live.key(),
+        run_id: &live.owned.record.run_id,
         compaction: window.compaction.as_ref(),
         messages: &window.messages,
         kept: window.kept.as_ref(),

@@ -1099,6 +1099,11 @@ async fn local_target_cannot_be_changed_added_or_dropped_after_approval(backend:
         assert_eq!(call.account, expected);
         assert_eq!(call.status, ToolCallStatus::Denied);
         assert_eq!((original.get(), replacement.get()), (0, 0));
+        let requests = model.requests();
+        let continuation = requests.last().unwrap();
+        assert_empty(&results(continuation));
+        let history = serde_json::to_string(continuation.messages()).unwrap();
+        assert!(!history.contains("team@example.com"));
     }
     for request in model.requests() {
         assert!(

@@ -2307,3 +2307,59 @@ async fn a_tools_custom_event_may_not_use_stonetreads_prefix() {
     }
     assert_eq!(model.remaining(), 0);
 }
+
+crate::both!(local_refusal_feedback_does_not_follow_the_tool_to_another_target);
+async fn local_refusal_feedback_does_not_follow_the_tool_to_another_target(backend: Backend) {
+    let model = ScriptedProvider::new();
+    let resolver = TestResolver::with(Vec::new());
+    let parts = Parts::new(&model)
+        .resolver(resolver.clone())
+        .gate(|_, _| Ok(PermissionDecision::deny("restricted at office A")));
+    let Some(h) = Harness::agents_on(backend, 1, parts).await else {
+        return;
+    };
+    let (search, counter) = counting("search");
+    let bound = |id: &str| {
+        search
+            .clone()
+            .with_target(stonetread_core::ToolTarget::new("office", id).unwrap())
+    };
+    for (index, next) in [Some(bound("b")), Some(search.clone()), None]
+        .into_iter()
+        .enumerate()
+    {
+        let t = thread(&format!("refusal-{index}"));
+        resolver.set(vec![agent("a").tool(bound("a")).build().unwrap()]);
+        model.queue(
+            Reply::call_raw("search", "{bad-private")
+                .and_call("search", json!({"q":"private-query"})),
+        );
+        model.queue(Reply::text("No access"));
+        let first = model.requests().len();
+        ran(&h, ask(&t, "a")).await;
+        let feedback = results(&model.requests()[first + 1]);
+        assert_eq!(feedback.len(), 2);
+        assert!(
+            feedback[0]
+                .1
+                .starts_with("The arguments are not valid JSON")
+        );
+        assert!(feedback[1].1.contains("restricted at office A"));
+        let call = &calls_named(&h, &t, "search").await[1];
+        assert_eq!(call.status, ToolCallStatus::Denied);
+        assert_eq!(call.account.as_deref(), Some("local:v1:office:a"));
+
+        resolver.set(vec![agent("a").tools(next).build().unwrap()]);
+        model.queue(Reply::text("OK"));
+        ran(&h, ask(&t, "a")).await;
+        let requests = model.requests();
+        let next = &requests[first + 2];
+        let history = serde_json::to_string(next.messages()).unwrap();
+        assert!(!history.contains("private-query"));
+        assert!(!history.contains("restricted at office A"));
+        assert!(!history.contains("bad-private"));
+        assert_empty(&results(next));
+    }
+    assert_eq!(counter.get(), 0);
+    model.assert_done();
+}

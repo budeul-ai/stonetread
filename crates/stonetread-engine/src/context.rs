@@ -18,6 +18,7 @@ use crate::sentences::{
 pub(crate) struct ContextInput<'a> {
     pub(crate) snapshot: &'a AgentSnapshot,
     pub(crate) agent: &'a AgentKey,
+    pub(crate) run_id: &'a stonetread_core::RunId,
     pub(crate) compaction: Option<&'a CompactionRecord>,
     /// The messages the agent may read now, in order: after the latest compaction, up to the
     /// boundary, and the run's own.
@@ -135,18 +136,32 @@ fn append_assistant(input: &ContextInput<'_>, message: &Message, messages: &mut 
         let Some(row) = input.calls.get(&call.id) else {
             return false;
         };
-        if row.runs_on != stonetread_core::RunsOn::Server
-            || (row.started_at.is_none()
-                && matches!(
-                    row.status,
-                    stonetread_core::ToolCallStatus::Failed
-                        | stonetread_core::ToolCallStatus::Denied
-                ))
-        {
+        if row.runs_on != stonetread_core::RunsOn::Server {
             return true;
         }
-        input.tools.iter().any(|tool| tool.name == call.name)
-            && input.snapshot.tool_targets.get(&call.name) == row.account.as_ref()
+        let target = input.snapshot.tool_targets.get(&call.name);
+        if row.started_at.is_none() && row.account.is_none() {
+            // Invalid arguments or an unknown tool fail before a target is recorded.
+            // Let the originating run repair them. An approval carrier can also write
+            // a later failure, e.g. an agent setup error, which remains in the thread.
+            let writer = row
+                .result_seq
+                .and_then(|seq| input.results.get(&seq))
+                .and_then(|result| result.run_id.as_ref());
+            if row.status == stonetread_core::ToolCallStatus::Failed
+                && writer.is_none_or(|id| id == &row.run_id)
+            {
+                return &row.run_id == input.run_id;
+            }
+            // An approval carrier must be able to explain a missing unbound tool.
+            if row.status == stonetread_core::ToolCallStatus::Denied
+                && target.is_none()
+                && writer == Some(input.run_id)
+            {
+                return true;
+            }
+        }
+        target == row.account.as_ref() && input.tools.iter().any(|tool| tool.name == call.name)
     });
     let tool_calls: Vec<_> = calls
         .clone()
