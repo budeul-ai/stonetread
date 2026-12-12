@@ -177,7 +177,8 @@ async fn drain_stops(inner: &Inner, row: &TeamRecord, team: &mut Team) -> Result
     Ok(())
 }
 
-async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64) -> Result<()> {
+/// Returns false if another writer changed the team before admission.
+async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64) -> Result<bool> {
     // Act only on the reservations in this committed revision. A timeout,
     // expiry or completion below may already create the next run in memory,
     // but that ID and its exact input must win the CAS before admission.
@@ -220,7 +221,7 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
                 .await
             {
                 Ok(Some(admitted)) => admitted.run,
-                Ok(None) => return Ok(()),
+                Ok(None) => return Ok(false),
                 Err(error)
                     if matches!(
                         error.code(),
@@ -263,7 +264,7 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
         }
     }
     team.resume_ready(now);
-    Ok(())
+    Ok(true)
 }
 
 pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
@@ -274,7 +275,10 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
             return Ok(());
         }
         let mut team = decode(&row)?;
-        advance(inner, &row, &mut team, now_ms(inner).await?).await?;
+        if !advance(inner, &row, &mut team, now_ms(inner).await?).await? {
+            // A stale admission can leave our copy unchanged while a task is still queued.
+            continue;
+        }
         if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == row.state {
             return Ok(());
         }

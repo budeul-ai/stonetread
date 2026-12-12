@@ -573,6 +573,8 @@ async fn wait_timeout_and_targeted_interrupt(store: Shared, clock: ClockOffset) 
             .status,
         TaskStatus::Cancelled
     );
+    let result: Value = serde_json::from_str(&last_tool_result(&model, "lead", 4)).unwrap();
+    assert_eq!(result, json!({"cancelled":child.id}));
     let summary = model_input(&model, "lead", 5);
     assert!(summary.contains("\"status\":\"cancelled\""));
     assert!(!summary.contains("Should not arrive."));
@@ -1254,6 +1256,9 @@ async fn late_team_commands_preserve_expiry(store: Shared, clock: ClockOffset) {
             // A refused delivery leaves the only message available for a real instruction.
             lead.steer(&author(), "note", "Recheck.").await.unwrap();
             lead.steer(&author(), "note", "Recheck.").await.unwrap();
+        } else if command == "interrupt_agent" {
+            let result: Value = serde_json::from_str(&last_tool_result(&model, "lead", 2)).unwrap();
+            assert_eq!(result, json!({"task_id":child,"status":"expired"}));
         }
         assert_eq!(
             worker.snapshot().await.unwrap().status,
