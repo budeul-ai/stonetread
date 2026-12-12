@@ -6,7 +6,7 @@ from app import app
 
 MEMBER = {"Authorization": "Bearer demo-member"}
 APPROVER = {"Authorization": "Bearer demo-approver"}
-SLOT = {"room": "부들", "day": "2027-04-14", "hour": 10}
+SLOT = {"room": "버들", "day": "2027-04-14", "hour": 10}
 
 
 def test_only_approved_request_books_a_slot_and_retries_are_safe(monkeypatch):

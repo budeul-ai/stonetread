@@ -8,7 +8,7 @@ from stonetread import Agent, MemoryStore, Message, ModelParams, Runtime, ToolCo
 @tool(idempotent=True)
 def lookup_room(ctx: ToolContext, room: str) -> str:
     """회의실 이름으로 현재 정원과 조회 코드를 읽는다."""
-    if room.strip().removesuffix("회의실").rstrip() != "부들":
+    if room.strip().removesuffix("회의실").rstrip() != "버들":
         raise ToolError("등록되지 않은 회의실입니다.")
     return f"정원 17명, 조회 코드 {ctx.data['lookup_code']}"
 
@@ -27,7 +27,7 @@ async def main() -> None:
         data={"lookup_code": lookup_code},
     ) as runtime:
         run = await runtime.run(
-            "room-demo", agent.key, messages=[Message.user("부들 회의실 정원과 조회 코드는?")]
+            "room-demo", agent.key, messages=[Message.user("버들 회의실 정원과 조회 코드는?")]
         )
         result = await run.wait()
         if result.error is not None:

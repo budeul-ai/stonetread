@@ -16,7 +16,7 @@ def capture():
     os.environ.pop("ROOM_BOOKING_MODEL", None)
     member = {"Authorization": "Bearer demo-member"}
     approver = {"Authorization": "Bearer demo-approver"}
-    slot = {"room": "부들", "day": "2027-04-14", "hour": 10}
+    slot = {"room": "버들", "day": "2027-04-14", "hour": 10}
     result = {}
     for approved in (True, False):
         # Start a fresh runtime so both branches use the same available slot.
