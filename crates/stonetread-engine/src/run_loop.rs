@@ -19,6 +19,11 @@ use stonetread_core::{
     ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus, ToolCallUpdate, Usage,
 };
 
+use stonetread_core::model::ModelToolContext;
+
+mod tool_history;
+use tool_history::ToolHistory;
+
 use crate::assemble::ToolTable;
 use crate::body::{OwnedRun, Ownership, RunBody, RunEnd, RunLost};
 use crate::context::{ContextInput, build_request, token_count};
@@ -267,6 +272,7 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
     }
     // One cache per owned attempt. A new owner rebuilds it from the stored boundary.
     let mut history = Vec::new();
+    let mut tool_history = ToolHistory::default();
     loop {
         let signals = &live.owned.signals;
         if signals.is_cancelled() {
@@ -290,7 +296,7 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
         if !signals.may_start_work() {
             return Err(Exit::Lost);
         }
-        if let Some(status) = step(live, &mut history).await? {
+        if let Some(status) = step(live, &mut history, &mut tool_history).await? {
             return Ok(status);
         }
     }
@@ -321,6 +327,7 @@ async fn last_stored_is_own_answer(live: &Live) -> Result<bool, Exit> {
 async fn step(
     live: &mut Live,
     history: &mut Vec<StoredMessage>,
+    tool_history: &mut ToolHistory,
 ) -> Result<Option<RunStatus>, Exit> {
     live.budget.admit(live.usage)?;
     let input = live
@@ -359,6 +366,11 @@ async fn step(
             input_estimate = Some(tokens);
         }
     }
+    // Clone the empty context before attaching history so only the provider owns its input.
+    let capture = ModelToolContext::new();
+    let context = tool_history
+        .context(live, &window, &request, capture.clone())
+        .await?;
     *history = window.into_history();
     may_start(live)?;
     // The optional compaction can consume the remaining tokens after begin_step reserved
@@ -372,8 +384,8 @@ async fn step(
         });
         return Err(exit);
     }
-    let response = stream(live, request, marks, model_call_id, input_estimate).await?;
-    let calls = write_response(live, response, model_call_id).await?;
+    let response = stream(live, request, marks, model_call_id, input_estimate, context).await?;
+    let calls = write_response(live, response, model_call_id, tool_history, &capture).await?;
     // An answer without tool calls ends the run, also during a shutdown: the leaving process
     // finishes it rather than handing it over.
     if calls.is_empty() {
@@ -692,6 +704,7 @@ async fn stream(
     marks: Vec<String>,
     model_call_id: u64,
     input_estimate: Option<u64>,
+    context: ModelToolContext,
 ) -> Result<Response, Exit> {
     let mut open = Open {
         reported_usage: None,
@@ -709,7 +722,7 @@ async fn stream(
         marks,
         held: String::new(),
     };
-    let result = receive(live, &request, &mut open).await;
+    let result = receive(live, &request, &mut open, context).await;
     let end = match result {
         Ok(finish) => Ok(finish),
         Err(Cut::Lost) => return Err(Exit::Lost),
@@ -795,6 +808,7 @@ async fn receive(
     live: &Live,
     request: &ModelRequest,
     open: &mut Open,
+    context: ModelToolContext,
 ) -> Result<FinishReason, Cut> {
     let signals = live.owned.signals.clone();
     let provider = live.model.provider.clone();
@@ -804,7 +818,7 @@ async fn receive(
         () = signals.cancelled() => {
             return Err(Cut::Stopped);
         }
-        started = provider.stream(request.clone()) => started,
+        started = provider.stream_with_tools(request.clone(), context) => started,
     };
     let mut events = started.map_err(|error| Cut::Failed(error.to_string()))?;
     let mut finish = None;
@@ -1019,6 +1033,8 @@ async fn write_response(
     live: &mut Live,
     response: Response,
     model_call_id: u64,
+    tool_history: &mut ToolHistory,
+    capture: &ModelToolContext,
 ) -> Result<Vec<StoredCall>, Exit> {
     let mut messages: Vec<Message> = response
         .reasoning
@@ -1065,6 +1081,7 @@ async fn write_response(
         FinishReason::ContentFilter => "content_filter".to_owned(),
         FinishReason::Other(other) => other.clone(),
     };
+    let detail = tool_history.finish(live, &finish_reason, calls.first(), capture)?;
     live.owned
         .port
         .commit_step(StepWrite {
@@ -1083,7 +1100,7 @@ async fn write_response(
                 id: model_call_id,
                 usage: response.usage,
                 usage_estimated: response.estimated,
-                detail: Some(json!({ "finish_reason": finish_reason })),
+                detail: Some(detail),
             }),
         })
         .await?;

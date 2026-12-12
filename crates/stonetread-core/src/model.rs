@@ -555,6 +555,45 @@ impl ModelError {
 /// A model's response as it streams.
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent, ModelError>> + Send>>;
 
+/// Extra tool information for one model request. Kept separate from [`ModelRequest`]
+/// so recorders and providers that only support flat functions keep their existing wire format.
+/// Contains neither executable tools nor local target or approval keys.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct ModelToolContext {
+    /// Visible local tools, keyed by the name used by the engine.
+    pub members: std::collections::BTreeMap<String, crate::tool::ToolMember>,
+    /// Provider-specific replay data for earlier assistant turns, keyed by the first
+    /// internal tool call ID in each turn. Never send these keys to a model as metadata.
+    pub history: std::collections::BTreeMap<String, serde_json::Value>,
+    output: Arc<std::sync::OnceLock<serde_json::Value>>,
+}
+
+impl ModelToolContext {
+    /// Start a request without groups or history.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Provide the ordered items needed to reconstruct a completed turn with tool calls.
+    /// All clones share a single slot. Record only replayable items, never HTTP headers,
+    /// authentication material or raw event streams.
+    pub fn record(&self, value: serde_json::Value) -> Result<(), ModelError> {
+        crate::limits::check_json("model tool history", &value)
+            .map_err(|err| ModelError::Protocol(err.to_string()))?;
+        self.output
+            .set(value)
+            .map_err(|_| ModelError::Protocol("duplicate model tool history".into()))
+    }
+
+    /// The provider's completed turn, if any.
+    #[must_use]
+    pub fn recorded(&self) -> Option<&serde_json::Value> {
+        self.output.get()
+    }
+}
+
 /// A service that runs models.
 pub trait ModelProvider: Send + Sync {
     /// The provider's name, as it is recorded with each request.
@@ -563,6 +602,22 @@ pub trait ModelProvider: Send + Sync {
     /// Sends a request and returns the response as it streams. The stream ends with
     /// [`ModelEvent::Finish`], or with an error.
     fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>>;
+
+    /// Whether this model can replay provider-specific tool history. Enables reading
+    /// completed model turns after an approval, compaction or worker handoff.
+    fn uses_tool_history(&self, _model: &str) -> bool {
+        false
+    }
+
+    /// Stream a request with group and replay information. Existing providers receive
+    /// ordinary flat functions by default. Wrappers should forward the context unchanged.
+    fn stream_with_tools(
+        &self,
+        request: ModelRequest,
+        _context: ModelToolContext,
+    ) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
+        self.stream(request)
+    }
 
     /// What this provider knows about a model that the service does not say. `None`: unknown.
     fn model_spec(&self, _model: &str) -> Option<ModelSpec> {
