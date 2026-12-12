@@ -37,6 +37,28 @@ use stonetread_core::{Author, RunStart, ToolContext, ToolContextParts, ToolError
 use stonetread_mcp::{CredentialRequest, McpToolset, McpToolsetBuilder};
 use tokio_util::sync::CancellationToken;
 
+/// Capture tracing on this thread. Keep the guard alive across the current-thread test.
+pub fn capture() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Sink(log.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
 static PATHS: AtomicUsize = AtomicUsize::new(0);
 
 /// A path no other server uses, also not one of another test process: nextest runs each test

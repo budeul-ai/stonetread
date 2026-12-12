@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 use stonetread_core::{Toolset, ToolsetCallError};
 use support::raw::{Raw, RawRequest, raw_server};
-use support::{always, call, cx, run_start, toolset};
+use support::{always, call, capture, cx, run_start, toolset};
 
 fn tool(name: &str, description: &str) -> Value {
     json!({"name": name, "description": description, "inputSchema": {"type": "object"}})
@@ -220,31 +220,6 @@ async fn an_empty_choice_offers_nothing() {
         .await
         .unwrap();
     assert_eq!(names(&listed), Vec::<String>::new());
-}
-
-/// The log of this test's thread.
-fn capture() -> (
-    Arc<std::sync::Mutex<Vec<u8>>>,
-    tracing::subscriber::DefaultGuard,
-) {
-    #[derive(Clone)]
-    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Sink(log.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || sink.clone())
-        .with_ansi(false)
-        .finish();
-    (log, tracing::subscriber::set_default(subscriber))
 }
 
 /// One warning per listing names what `.tools([..])` and `.idempotent([..])` name in vain.
