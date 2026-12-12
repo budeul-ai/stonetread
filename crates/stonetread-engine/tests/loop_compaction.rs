@@ -82,7 +82,8 @@ async fn a_request_over_the_trigger_is_compacted_before_it_is_sent() {
             .starts_with("Summarize the conversation")
     );
     assert_empty(&requests[0].tool_names());
-    assert_eq!(requests[0].request.params.thinking, Some(false));
+    // Summary models choose their own defaults. Some reject reasoning.effort=none.
+    assert_eq!(requests[0].request.params.thinking, None);
     // The conversation written out for the summary is the framework's own message (D25).
     assert_eq!(
         requests[0].request.messages[0].framework(),

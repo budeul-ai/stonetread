@@ -685,9 +685,7 @@ impl Open {
 }
 
 /// Streams the model's response into the run's events.
-// One table of model events, as the brief gives it.
-#[allow(clippy::too_many_lines)]
-#[tracing::instrument(name = "stonetread.model", skip_all, fields(model_call_id))]
+#[tracing::instrument(name = "stonetread.model", skip_all, fields(model_call_id = model_call_id))]
 async fn stream(
     live: &mut Live,
     request: ModelRequest,
@@ -695,7 +693,6 @@ async fn stream(
     model_call_id: u64,
     input_estimate: Option<u64>,
 ) -> Result<Response, Exit> {
-    let signals = live.owned.signals.clone();
     let mut open = Open {
         reported_usage: None,
         input_estimate,
@@ -712,54 +709,125 @@ async fn stream(
         marks,
         held: String::new(),
     };
+    let result = receive(live, &request, &mut open).await;
+    let end = match result {
+        Ok(finish) => Ok(finish),
+        Err(Cut::Lost) => return Err(Exit::Lost),
+        Err(Cut::Stopped) => Err((json!({ "cut_off": "stop" }), Exit::Cancelled)),
+        Err(Cut::Failed(message)) => Err((
+            json!({ "error": message }),
+            Exit::Failed(Error::new(ErrorCode::ModelFailed, message)),
+        )),
+        Err(Cut::Incomplete { reason }) => Err((
+            json!({ "finish_reason": reason }),
+            Exit::Failed(Error::new(
+                ErrorCode::ModelFailed,
+                format!("the model returned an incomplete response ({reason})"),
+            )),
+        )),
+    };
+    if end.is_err() {
+        live.owned.port.hurry();
+    }
+    open.close_all(live, end.is_err());
+    // Share one accounting path across successful, failed and stopped streams.
+    let estimated = open.reported_usage.is_none();
+    let (open, usage) = match open.reported_usage {
+        Some(usage) => (open, usage),
+        None => live
+            .tokenizer
+            .measure(move |counter| {
+                let usage = estimate(&request, &open, counter);
+                (open, usage)
+            })
+            .await
+            .map_err(Exit::Failed)?,
+    };
+    match end {
+        Ok(finish) => Ok(Response {
+            reasoning: open.reasoning,
+            text_id: open.text_id,
+            text: open.text,
+            calls: open.calls,
+            usage,
+            estimated,
+            finish,
+        }),
+        Err((detail, exit)) => {
+            for (id, text) in open.reasoning {
+                live.cut_short.push(
+                    Message::reasoning(text)
+                        .id(id)
+                        .author(live.author.clone())
+                        .incomplete(true),
+                );
+            }
+            if open.text_started {
+                live.cut_short.push(
+                    Message::assistant(open.text)
+                        .id(open.text_id)
+                        .author(live.author.clone())
+                        .incomplete(true),
+                );
+            }
+            live.usage.add(usage);
+            live.open_model_call = Some(ModelCallFinish {
+                id: model_call_id,
+                usage,
+                usage_estimated: estimated,
+                detail: Some(detail),
+            });
+            Err(exit)
+        }
+    }
+}
+
+enum Cut {
+    Lost,
+    Stopped,
+    Failed(String),
+    Incomplete { reason: &'static str },
+}
+
+// One table of model events, as the brief gives it.
+#[allow(clippy::too_many_lines)]
+async fn receive(
+    live: &Live,
+    request: &ModelRequest,
+    open: &mut Open,
+) -> Result<FinishReason, Cut> {
+    let signals = live.owned.signals.clone();
     let provider = live.model.provider.clone();
     let started = tokio::select! {
         biased;
-        () = signals.lost() => return Err(Exit::Lost),
+        () = signals.lost() => return Err(Cut::Lost),
         () = signals.cancelled() => {
-            return Err(cut(live, &mut open, &request, model_call_id, Cut::Stopped));
+            return Err(Cut::Stopped);
         }
         started = provider.stream(request.clone()) => started,
     };
-    let mut events = match started {
-        Ok(events) => events,
-        Err(error) => {
-            return Err(cut(
-                live,
-                &mut open,
-                &request,
-                model_call_id,
-                Cut::Failed(error.to_string()),
-            ));
-        }
-    };
+    let mut events = started.map_err(|error| Cut::Failed(error.to_string()))?;
     let mut finish = None;
     let mut seen = 0usize;
     loop {
         let event = tokio::select! {
             biased;
-            () = signals.lost() => return Err(Exit::Lost),
+            () = signals.lost() => return Err(Cut::Lost),
             () = signals.cancelled() => {
-                return Err(cut(live, &mut open, &request, model_call_id, Cut::Stopped));
+                return Err(Cut::Stopped);
             }
             event = events.next() => event,
         };
         let event = match event {
             None => break,
             Some(Err(error)) => {
-                return Err(cut(
-                    live,
-                    &mut open,
-                    &request,
-                    model_call_id,
-                    Cut::Failed(error.to_string()),
-                ));
+                return Err(Cut::Failed(error.to_string()));
             }
             Some(Ok(event)) => event,
         };
         seen += 1;
         if seen.is_multiple_of(ROOM_EVERY) {
-            live.owned.port.room().await?;
+            live.owned.port.room().await.map_err(|_| Cut::Lost)?;
         }
         let port = &live.owned.port;
         match event {
@@ -781,7 +849,7 @@ async fn stream(
                         delta: piece,
                     });
                     if over.is_some() {
-                        return Err(too_large(live, &mut open, &request, model_call_id));
+                        return Err(Cut::Failed(limits::ANSWER_TOO_LARGE.to_owned()));
                     }
                 }
             }
@@ -805,7 +873,7 @@ async fn stream(
                     delta: piece,
                 });
                 if over.is_some() {
-                    return Err(too_large(live, &mut open, &request, model_call_id));
+                    return Err(Cut::Failed(limits::ANSWER_TOO_LARGE.to_owned()));
                 }
             }
             ModelEvent::ToolCallStart { index, name, .. } => {
@@ -814,13 +882,7 @@ async fn stream(
                     continue;
                 }
                 if let Err(error) = stonetread_core::limits::check_stored_tool_name(&name) {
-                    return Err(cut(
-                        live,
-                        &mut open,
-                        &request,
-                        model_call_id,
-                        Cut::Failed(error.message().to_owned()),
-                    ));
+                    return Err(Cut::Failed(error.message().to_owned()));
                 }
                 open.close_reasoning(live, false);
                 open.close_text(live, false);
@@ -869,12 +931,8 @@ async fn stream(
         }
     }
     let Some(finish) = finish else {
-        return Err(cut(
-            live,
-            &mut open,
-            &request,
-            model_call_id,
-            Cut::Failed("the model's response ended before it finished".to_owned()),
+        return Err(Cut::Failed(
+            "the model's response ended before it finished".to_owned(),
         ));
     };
     if matches!(finish, FinishReason::Length | FinishReason::ContentFilter) {
@@ -883,13 +941,7 @@ async fn stream(
         } else {
             "content_filter"
         };
-        return Err(cut(
-            live,
-            &mut open,
-            &request,
-            model_call_id,
-            Cut::Incomplete { reason },
-        ));
+        return Err(Cut::Incomplete { reason });
     }
     if !open.early.is_empty() {
         tracing::warn!(
@@ -897,87 +949,7 @@ async fn stream(
             "the model sent arguments for a tool call it never started; they are dropped"
         );
     }
-    open.close_all(live, false);
-    let (usage, estimated) = match open.reported_usage {
-        Some(usage) => (usage, false),
-        None => (estimate(&request, &open, &live.tokenizer), true),
-    };
-    Ok(Response {
-        reasoning: open.reasoning,
-        text_id: open.text_id,
-        text: open.text,
-        calls: open.calls,
-        usage,
-        estimated,
-        finish,
-    })
-}
-
-enum Cut {
-    Stopped,
-    Failed(String),
-    Incomplete { reason: &'static str },
-}
-
-/// A stop or a model failure while streaming: what went out is let out at once, closed as
-/// cut short, and kept with any usage the model already reported, or an estimate.
-fn cut(
-    live: &mut Live,
-    open: &mut Open,
-    request: &ModelRequest,
-    model_call_id: u64,
-    how: Cut,
-) -> Exit {
-    live.owned.port.hurry();
-    open.close_all(live, true);
-    for (id, text) in &open.reasoning {
-        let mut message = Message::reasoning(text.clone())
-            .id(id.clone())
-            .author(live.author.clone());
-        message.incomplete = true;
-        live.cut_short.push(message);
-    }
-    if open.text_started {
-        let mut message = Message::assistant(open.text.clone())
-            .id(open.text_id.clone())
-            .author(live.author.clone());
-        message.incomplete = true;
-        live.cut_short.push(message);
-    }
-    let detail = match &how {
-        Cut::Stopped => json!({ "cut_off": "stop" }),
-        Cut::Failed(message) => json!({ "error": message }),
-        Cut::Incomplete { reason } => json!({ "finish_reason": reason }),
-    };
-    let reported = open.reported_usage;
-    let usage = reported.unwrap_or_else(|| estimate(request, open, &live.tokenizer));
-    live.usage.add(usage);
-    live.open_model_call = Some(ModelCallFinish {
-        id: model_call_id,
-        usage,
-        usage_estimated: reported.is_none(),
-        detail: Some(detail),
-    });
-    match how {
-        Cut::Stopped => Exit::Cancelled,
-        Cut::Failed(message) => Exit::Failed(Error::new(ErrorCode::ModelFailed, message)),
-        Cut::Incomplete { reason } => Exit::Failed(Error::new(
-            ErrorCode::ModelFailed,
-            format!("the model returned an incomplete response ({reason})"),
-        )),
-    }
-}
-
-/// A step whose text or reasoning reached the store's payload limit: closed `incomplete` there,
-/// and the run fails.
-fn too_large(live: &mut Live, open: &mut Open, request: &ModelRequest, model_call_id: u64) -> Exit {
-    cut(
-        live,
-        open,
-        request,
-        model_call_id,
-        Cut::Failed(limits::ANSWER_TOO_LARGE.to_owned()),
-    )
+    Ok(finish)
 }
 
 /// An application hook awaited inside a run, raced with the tools' token, which fires on a stop,

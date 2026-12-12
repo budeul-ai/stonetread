@@ -10,8 +10,8 @@ use futures::{FutureExt, StreamExt};
 use serde_json::json;
 use stonetread_core::{
     ChatMessage, CompactionInput, CustomCompaction, FinishReason, FrameworkMessage,
-    ModelCallFinish, ModelCallPurpose, ModelCallStart, ModelEvent, ModelParams, ModelRequest,
-    NewCompaction, ResolvedModel, Role, RunEvent, StoredMessage, ToolCallStatus, Usage,
+    ModelCallFinish, ModelCallPurpose, ModelCallStart, ModelEvent, ModelRequest, NewCompaction,
+    ResolvedModel, Role, RunEvent, StoredMessage, ToolCallStatus, Usage,
 };
 
 use crate::context::token_count;
@@ -280,65 +280,75 @@ async fn summarize(
     tokenizer: &crate::TokenCounter,
 ) -> Summarized {
     let signals = live.owned.signals.clone();
-    let estimate = |text: &str| Usage::new(token_count(&request, tokenizer), tokenizer.count(text));
-    let failed = |error: String, text: &str, usage: Option<Usage>| Summarized::Failed {
-        error,
-        usage: usage.unwrap_or_else(|| estimate(text)),
-        estimated: usage.is_none(),
-    };
-    let started = tokio::select! {
-        biased;
-        () = signals.lost() => return Summarized::Lost,
-        () = signals.cancelled() => return failed("stopped".into(), "", None),
-        started = model.provider.stream(request.clone()) => started,
-    };
-    let mut events = match started {
-        Ok(events) => events,
-        Err(error) => return failed(error.to_string(), "", None),
-    };
     let mut text = String::new();
-    let mut usage = None;
-    let mut finish = None;
-    loop {
-        let event = tokio::select! {
+    let mut reported = None;
+    let error = 'response: {
+        let started = tokio::select! {
             biased;
             () = signals.lost() => return Summarized::Lost,
-            () = signals.cancelled() => return failed("stopped".into(), &text, usage),
-            event = events.next() => event,
+            () = signals.cancelled() => break 'response Some("stopped".into()),
+            started = model.provider.stream(request.clone()) => started,
         };
-        match event {
-            None => break,
-            Some(Err(error)) => return failed(error.to_string(), &text, usage),
-            Some(Ok(ModelEvent::Text(piece))) => text.push_str(&piece),
-            Some(Ok(ModelEvent::Usage(reported))) => usage = Some(reported),
-            Some(Ok(ModelEvent::Finish(reason))) => finish = Some(reason),
-            Some(Ok(_)) => {}
+        let mut events = match started {
+            Ok(events) => events,
+            Err(error) => break 'response Some(error.to_string()),
+        };
+        let mut finish = None;
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = signals.lost() => return Summarized::Lost,
+                () = signals.cancelled() => break 'response Some("stopped".into()),
+                event = events.next() => event,
+            };
+            match event {
+                None => break,
+                Some(Err(error)) => break 'response Some(error.to_string()),
+                Some(Ok(ModelEvent::Text(piece))) => text.push_str(&piece),
+                Some(Ok(ModelEvent::Usage(usage))) => reported = Some(usage),
+                Some(Ok(ModelEvent::Finish(reason))) => finish = Some(reason),
+                Some(Ok(_)) => {}
+            }
         }
-    }
-    match finish {
-        Some(FinishReason::Stop) => {}
-        Some(reason) => return failed(format!("the summary ended with {reason:?}"), &text, usage),
-        None => {
-            return failed(
-                "the model's response ended before it finished".into(),
-                &text,
-                usage,
-            );
+        match finish {
+            Some(FinishReason::Stop) if text.trim().is_empty() => {
+                Some("the summary is empty".into())
+            }
+            Some(FinishReason::Stop) => None,
+            Some(reason) => Some(format!("the summary ended with {reason:?}")),
+            None => Some("the model's response ended before it finished".into()),
         }
-    }
-    if text.trim().is_empty() {
-        return failed("the summary is empty".into(), &text, usage);
-    }
-    match usage {
-        Some(usage) => Summarized::Done {
-            text,
+    };
+    let estimated = reported.is_none();
+    let (text, usage) = match reported {
+        Some(usage) => (text, usage),
+        None => match tokenizer
+            .measure(move |counter| {
+                let usage = Usage::new(token_count(&request, counter), counter.count(&text));
+                (text, usage)
+            })
+            .await
+        {
+            Ok(counted) => counted,
+            Err(error) => {
+                return Summarized::Failed {
+                    error: error.to_string(),
+                    usage: Usage::default(),
+                    estimated: true,
+                };
+            }
+        },
+    };
+    match error {
+        Some(error) => Summarized::Failed {
+            error,
             usage,
-            estimated: false,
+            estimated,
         },
         None => Summarized::Done {
-            usage: estimate(&text),
             text,
-            estimated: true,
+            usage,
+            estimated,
         },
     }
 }
@@ -368,7 +378,6 @@ fn summary_request(
             ),
         ],
     )
-    .params(ModelParams::new().thinking(false))
 }
 
 /// `Compaction::auto()` at `through`.
@@ -383,11 +392,13 @@ async fn auto(
         return Ok(false);
     };
     let key = format!("{}:{}", model.provider.name(), model.model);
-    let tokenizer = live
-        .owned
-        .settings
-        .pinned_counter(&live.snapshot, &key)
-        .map_err(Exit::Failed)?;
+    let tokenizer = match live.owned.settings.pinned_counter(&live.snapshot, &key) {
+        Ok(counter) => counter,
+        Err(error) => {
+            tracing::warn!(%error, "the summary tokenizer is unavailable; no compaction");
+            return Ok(false);
+        }
+    };
     let messages = read_messages(live, window)
         .iter()
         .filter(|stored| stored.seq <= through)

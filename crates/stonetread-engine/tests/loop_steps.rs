@@ -573,6 +573,59 @@ async fn the_mid_run_input_example_orders_the_results_before_the_answer() {
     assert_eq!(model.remaining(), 0);
 }
 
+crate::both!(context_reads_only_new_rows_and_rebuilds_once_on_takeover);
+async fn context_reads_only_new_rows_and_rebuilds_once_on_takeover(backend: Backend) {
+    let pause = Pause::new();
+    let (tool, count) = counting("count");
+    let model = ScriptedProvider::new()
+        .then_call("count", json!({}))
+        .then_call("count", json!({}))
+        .then(Reply::text("lost").pause_after(0, pause.clone()))
+        .then_text("done");
+    let Some(h) = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    h.a()
+        .engine
+        .append(
+            &t,
+            vec![said("other", "private").for_agent("b").visible(false)],
+        )
+        .await
+        .unwrap();
+    let run = h
+        .a()
+        .engine
+        .run(ask(&t, "a").message(said("minsu", "start")))
+        .await
+        .unwrap();
+    pause.entered().await;
+    let rows = h.messages(&t).await;
+    assert_eq!(rows.len(), 6);
+    assert_eq!(
+        h.a().store.context_reads(),
+        [(0, 1), (rows[1].seq, 2), (rows[3].seq, 2)]
+    );
+    h.a().kill();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    assert_eq!(h.b().store.context_reads(), [(0, 5)]);
+    assert_eq!(count.get(), 2);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[2].request, requests[3].request);
+    assert!(!mentions(&requests[3], "private"));
+    model.assert_done();
+}
+
 crate::both!(a_taken_over_run_builds_the_same_request);
 async fn a_taken_over_run_builds_the_same_request(backend: Backend) {
     let hold = support::Hold::new();

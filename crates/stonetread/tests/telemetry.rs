@@ -88,6 +88,14 @@ async fn a_scoped_layer_exports_only_framework_spans_and_preserves_the_trace() -
             run.attributes
         );
     }
+    let call_ids: Vec<_> = spans
+        .iter()
+        .filter(|span| span.name == "stonetread.model")
+        .flat_map(|span| &span.attributes)
+        .filter(|attr| attr.key.as_str() == "model_call_id")
+        .map(|attr| attr.value.to_string())
+        .collect();
+    assert_eq!(call_ids, ["1", "2"]);
     for (name, expected) in [("stonetread.model", 2), ("stonetread.tool", 1)] {
         let children: Vec<_> = spans.iter().filter(|s| s.name == name).collect();
         assert_eq!(children.len(), expected);
@@ -96,6 +104,56 @@ async fn a_scoped_layer_exports_only_framework_spans_and_preserves_the_trace() -
             assert_eq!(child.parent_span_id, run.span_context.span_id());
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_background_run_links_to_admission_without_holding_the_request_open() -> anyhow::Result<()>
+{
+    use opentelemetry::trace::{SpanId, TracerProvider as _};
+    use stonetread::testing::Pause;
+    use tracing::Instrument;
+
+    let collector = Collector::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(collector.clone())
+        .build();
+    // Include the application's spans too, as when the app supplies its own layer.
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("app"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let hold = Pause::new();
+    let model = ScriptedProvider::new().then(Reply::text("ok").pause_after(0, hold.clone()));
+    let runtime = Runtime::builder()
+        .store(MemoryStore::new())
+        .model_provider(model)
+        .agent(Agent::builder("assistant").model("scripted").build()?)
+        .build()
+        .await?;
+    let handle = runtime
+        .run(RunRequest::new("meeting", "assistant").message(Message::user("hi")))
+        .instrument(tracing::info_span!("app.request"))
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), hold.entered()).await?;
+    let admission = {
+        let spans = collector.0.lock().unwrap();
+        let request = spans.iter().find(|s| s.name == "app.request").unwrap();
+        let schedule = spans
+            .iter()
+            .find(|s| s.name == "stonetread.schedule")
+            .unwrap();
+        assert_eq!(schedule.parent_span_id, request.span_context.span_id());
+        assert!(spans.iter().all(|s| s.name != "stonetread.run"));
+        schedule.span_context.clone()
+    };
+    hold.release();
+    assert_eq!(handle.wait().await?.outcome, Outcome::Succeeded);
+    runtime.shutdown().await;
+    provider.shutdown()?;
+    let spans = collector.0.lock().unwrap();
+    let run = spans.iter().find(|s| s.name == "stonetread.run").unwrap();
+    assert_eq!(run.parent_span_id, SpanId::INVALID);
+    assert!(run.links.iter().any(|link| link.span_context == admission));
     Ok(())
 }
 
@@ -171,6 +229,14 @@ async fn an_interrupted_dispatch_traces_admission_resumption_and_delivery() -> a
         "stonetread.observer",
     ] {
         assert!(spans.iter().any(|s| s.name == name), "missing {name}");
+    }
+    for delivery in spans.iter().filter(|s| s.name == "stonetread.observer") {
+        assert!(
+            delivery
+                .attributes
+                .iter()
+                .any(|attr| attr.key.as_str() == "failures" && attr.value.as_str() == "0")
+        );
     }
     assert_eq!(
         spans.iter().filter(|s| s.name == "stonetread.run").count(),

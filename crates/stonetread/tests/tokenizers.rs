@@ -199,6 +199,17 @@ async fn summary_model_uses_its_own_counter() -> anyhow::Result<()> {
 #[cfg(feature = "huggingface")]
 #[tokio::test]
 async fn takeover_counts_only_published_text_with_the_same_tokenizer() -> anyhow::Result<()> {
+    takeover_after_partial_text(true).await
+}
+
+#[cfg(feature = "huggingface")]
+#[tokio::test]
+async fn a_missing_tokenizer_repairs_then_fails_without_repeated_takeovers() -> anyhow::Result<()> {
+    takeover_after_partial_text(false).await
+}
+
+#[cfg(feature = "huggingface")]
+async fn takeover_after_partial_text(same_tokenizer: bool) -> anyhow::Result<()> {
     use std::time::Duration;
     use stonetread::{ClockOffset, testing::Pause};
     let paused = Pause::new();
@@ -212,12 +223,18 @@ async fn takeover_counts_only_published_text_with_the_same_tokenizer() -> anyhow
             .store(store.clone())
             .agent(Agent::builder("a").model("scripted").build()?)
             .model_provider(model.clone())
-            .tokenizer("scripted:scripted", word_level()?)
             .clock(clock.clone())
             .manual_ticks())
     };
-    let first = build()?.build().await?;
-    let second = build()?.build().await?;
+    let first = build()?
+        .tokenizer("scripted:scripted", word_level()?)
+        .build()
+        .await?;
+    let mut next = build()?;
+    if same_tokenizer {
+        next = next.tokenizer("scripted:scripted", word_level()?);
+    }
+    let second = next.build().await?;
     second.test_control().tick_sweep().await;
     let thread = ThreadId::generate();
     let run = first
@@ -230,19 +247,106 @@ async fn takeover_counts_only_published_text_with_the_same_tokenizer() -> anyhow
     clock.advance(Duration::from_secs(17));
     second.test_control().tick_sweep().await;
     let result = tokio::time::timeout(Duration::from_secs(10), run.wait()).await??;
-    assert_eq!(result.outcome, Outcome::Succeeded);
     let calls = store.model_calls(&run.run_ref()).await?;
+    let transcript = second.stored_messages(&thread).await?;
+    assert!(
+        transcript
+            .iter()
+            .any(|m| m.incomplete && m.text() == "hello world")
+    );
+    assert!(calls[0].usage_estimated && calls[0].finished_at.is_some());
+    if !same_tokenizer {
+        assert!(matches!(result.outcome, Outcome::Failed(ref error)
+            if error.code() == ErrorCode::InvalidArgument && error.message().contains("tokenizer")));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].usage.output_tokens, 4);
+        assert_eq!(store.run(&run.run_ref()).await?.expect("run").attempt, 2);
+        assert_eq!(model.requests().len(), 1);
+        second.shutdown().await;
+        return Ok(());
+    }
+    assert_eq!(result.outcome, Outcome::Succeeded);
     assert_eq!(calls.len(), 2);
-    assert!(calls[0].usage_estimated && calls[1].usage_estimated);
+    assert!(calls[1].usage_estimated);
     assert_eq!(calls[0].usage.output_tokens, 2);
     assert_eq!(calls[1].usage.output_tokens, 1);
-    let transcript = second.stored_messages(&thread).await?;
-    assert!(transcript.iter().any(|message| message.incomplete));
     let readable = store
         .messages(&MessageQuery::new(&thread).context_for("a"))
         .await?;
     assert!(readable.iter().all(|message| !message.incomplete));
     assert_eq!(model.requests()[0].request, model.requests()[1].request);
+    model.assert_done();
+    second.shutdown().await;
+    Ok(())
+}
+
+#[cfg(feature = "huggingface")]
+#[tokio::test]
+async fn a_missing_summary_tokenizer_skips_compaction_on_takeover() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use stonetread::{ClockOffset, testing::Pause};
+    let paused = Pause::new();
+    let model = ScriptedProvider::new()
+        .spec(stonetread::ModelSpec::new().context_window(50))
+        .script(
+            "summarize",
+            [Reply::text("hello world").pause_after(1, paused.clone())],
+        )
+        .script("chat", [Reply::text("actual step")]);
+    let clock = ClockOffset::new();
+    let store = MemoryStore::with_clock(clock.clone());
+    let build = || -> stonetread::Result<_> {
+        Ok(Runtime::builder()
+            .store(store.clone())
+            .agent(Agent::builder("a").model("scripted:chat").build()?)
+            .model_provider(model.clone())
+            .context_policy(
+                ContextPolicy::new().compaction(
+                    Compaction::auto()
+                        .keep_recent(2)
+                        .summary_model("scripted:summarize"),
+                ),
+            )
+            .clock(clock.clone())
+            .manual_ticks())
+    };
+    let first = build()?
+        .tokenizer("summarize", word_level()?)
+        .build()
+        .await?;
+    let second = build()?.build().await?;
+    second.test_control().tick_sweep().await;
+    let thread = ThreadId::generate();
+    first
+        .append(&thread, (0..10).map(|_| Message::user("hello world")))
+        .await?;
+    let run = first.run(RunRequest::new(&thread, "a")).await?;
+    tokio::time::timeout(Duration::from_secs(10), paused.entered()).await?;
+    first.test_control().tick_flush().await;
+    first.test_control().kill().await;
+    paused.release();
+    clock.advance(Duration::from_secs(17));
+    second.test_control().tick_sweep().await;
+    let result = tokio::time::timeout(Duration::from_secs(10), run.wait()).await??;
+    assert_eq!(result.outcome, Outcome::Succeeded);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].request.model, "chat");
+    assert_eq!(
+        requests[1]
+            .messages()
+            .iter()
+            .filter(|message| message.text().contains("hello world"))
+            .count(),
+        10
+    );
+    assert!(
+        store
+            .model_calls(&run.run_ref())
+            .await?
+            .iter()
+            .all(|call| call.finished_at.is_some())
+    );
     model.assert_done();
     second.shutdown().await;
     Ok(())
@@ -297,6 +401,41 @@ async fn a_later_merge_fills_a_gap_before_the_runs_own_messages() -> anyhow::Res
         assert_eq!(last.iter().filter(|m| m.text().contains(text)).count(), 1);
     }
     assert_eq!(last.iter().filter(|m| m.text() == "found").count(), 2);
+    model.assert_done();
+    rt.shutdown().await;
+    Ok(())
+}
+
+#[cfg(feature = "huggingface")]
+#[tokio::test]
+async fn partial_stream_without_preflight_counts_the_request_and_cut_text() -> anyhow::Result<()> {
+    let store = MemoryStore::new();
+    let counter = word_level()?;
+    let model = ScriptedProvider::new().then(Reply::text("hello world").ends_early(1));
+    let rt = Runtime::builder()
+        .store(store.clone())
+        .model_provider(model.clone())
+        .agent(Agent::builder("a").model("scripted").build()?)
+        .tokenizer("scripted", counter.clone())
+        .context_policy(ContextPolicy::new().compaction(Compaction::Off))
+        .build()
+        .await?;
+    let run = rt
+        .run(RunRequest::new("t", "a").message(Message::user("hello world")))
+        .await?;
+    let result = run.wait().await?;
+    assert!(matches!(result.outcome, Outcome::Failed(_)));
+    // Include framework messages, just like the actual provider request.
+    let input = 3 + model.requests()[0]
+        .request
+        .messages
+        .iter()
+        .map(|message| 4 + counter.count(message.text()))
+        .sum::<u64>();
+    let calls = store.model_calls(&run.run_ref()).await?;
+    assert!(calls[0].usage_estimated);
+    assert_eq!(calls[0].usage, Usage::new(input, 2));
+    assert_eq!(result.usage, calls[0].usage);
     model.assert_done();
     rt.shutdown().await;
     Ok(())

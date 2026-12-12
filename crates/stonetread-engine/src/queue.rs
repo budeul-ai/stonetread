@@ -488,8 +488,14 @@ fn spawn_body(
     else {
         return; // Shutdown released the run body.
     };
-    let span =
-        tracing::info_span!("stonetread.run",run_id=%run.run_id,attempt,agent=%owned.record.agent);
+    // The run outlives admission. Link to the scheduling or takeover span without
+    // keeping it and the caller's request open until the background body returns.
+    let span = tracing::info_span!(
+        parent: None, "stonetread.run", run_id = %run.run_id, attempt, agent = %owned.record.agent
+    );
+    if !span.is_disabled() {
+        span.follows_from(tracing::Span::current().id());
+    }
     let body = tokio::spawn(tracing::Instrument::instrument(
         async move { body.run(owned).await },
         span,

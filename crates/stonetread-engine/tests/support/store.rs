@@ -58,6 +58,8 @@ pub struct TestStore {
     inner: Arc<dyn Store>,
     calls: Mutex<Vec<Call>>,
     inputs: Mutex<Vec<InputOutcome>>,
+    /// Context reads as (exclusive sequence cursor, returned rows).
+    context_reads: Mutex<Vec<(u64, usize)>>,
     faults: Mutex<Faults>,
     in_flight: Mutex<HashMap<RunRef, usize>>,
     overlaps: Mutex<Vec<RunRef>>,
@@ -80,6 +82,7 @@ impl TestStore {
             inner,
             calls: Mutex::new(Vec::new()),
             inputs: Mutex::new(Vec::new()),
+            context_reads: Mutex::new(Vec::new()),
             faults: Mutex::new(Faults::default()),
             in_flight: Mutex::new(HashMap::new()),
             overlaps: Mutex::new(Vec::new()),
@@ -170,6 +173,10 @@ impl TestStore {
             }
         }
         None
+    }
+
+    pub fn context_reads(&self) -> Vec<(u64, usize)> {
+        self.context_reads.lock().unwrap().clone()
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -857,13 +864,24 @@ impl Store for TestStore {
         Box::pin(self.call("runs", vec![], vec![], 0, self.inner.runs(query)))
     }
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
-        Box::pin(self.call(
-            "messages",
-            vec![],
-            query.roles.clone(),
-            0,
-            self.inner.messages(query),
-        ))
+        Box::pin(async move {
+            let rows = self
+                .call(
+                    "messages",
+                    vec![],
+                    query.roles.clone(),
+                    0,
+                    self.inner.messages(query),
+                )
+                .await?;
+            if query.context_for.is_some() && query.roles.is_empty() {
+                self.context_reads
+                    .lock()
+                    .unwrap()
+                    .push((query.after_seq, rows.len()));
+            }
+            Ok(rows)
+        })
     }
     fn tool_calls<'a>(&'a self, query: &'a ToolCallQuery) -> StoreFuture<'a, Vec<ToolCallRecord>> {
         Box::pin(self.call(

@@ -123,20 +123,27 @@ impl TokenCounter {
         }
     }
 
-    // Move vocabulary-based preflight work off the executor. Hand the request back to
-    // the step, avoiding a clone even for long histories. Byte counting needs no worker.
-    pub(crate) async fn preflight(&self, request: ModelRequest) -> Result<(ModelRequest, u64)> {
+    /// Keep vocabulary work off Tokio workers. Move the input into the job and
+    /// return it when needed, so long requests and outputs don't need a copy.
+    pub(crate) async fn measure<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> Result<T> {
         if matches!(self.0, Encoding::Bytes) {
-            let tokens = crate::context::token_count(&request, self);
-            return Ok((request, tokens));
+            return Ok(job(self));
         }
         let counter = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let tokens = crate::context::token_count(&request, &counter);
+        tokio::task::spawn_blocking(move || job(&counter))
+            .await
+            .map_err(|error| Error::internal(format!("token counting failed: {error}")))
+    }
+
+    pub(crate) async fn preflight(&self, request: ModelRequest) -> Result<(ModelRequest, u64)> {
+        self.measure(move |counter| {
+            let tokens = crate::context::token_count(&request, counter);
             (request, tokens)
         })
         .await
-        .map_err(|error| Error::internal(format!("token counting failed: {error}")))
     }
 
     /// Count distinct fields separately with vocabulary tokenizers. Legacy estimates

@@ -72,39 +72,32 @@ pub(crate) async fn read(
     .map(|stored| stored.message.id)
     .collect();
     let mut messages = Vec::new();
-    let (mut cut_text, mut cut_reasoning) = (Vec::new(), Vec::new());
-    for opened in opened.iter().filter(|opened| !stored.contains(&opened.id)) {
-        let unstored = (opened.id.clone(), opened.text.clone());
-        if opened.reasoning {
-            cut_reasoning.push(opened.text.as_str());
-            if opened.closed {
+    for opened in opened
+        .into_iter()
+        .filter(|opened| !stored.contains(&opened.id))
+    {
+        if opened.closed {
+            let unstored = (opened.id.clone(), opened.text.clone());
+            if opened.reasoning {
                 output.unstored_reasoning.push(unstored);
-            }
-        } else {
-            cut_text.push(opened.text.as_str());
-            if opened.closed {
+            } else {
                 output.unstored_text.push(unstored);
             }
         }
         let mut message = if opened.reasoning {
-            Message::reasoning(opened.text.clone())
+            Message::reasoning(opened.text)
         } else {
-            Message::assistant(opened.text.clone())
+            Message::assistant(opened.text)
         }
-        .id(opened.id.clone())
+        .id(opened.id)
         .author(author.clone());
         message.incomplete = true;
         messages.push(message);
     }
 
-    // A repair knows only the committed output fragments, never the input tokens.
-    let tokenizer = record
-        .agent_snapshot
-        .as_ref()
-        .map(|snapshot| settings.pinned_counter(snapshot, &snapshot.model))
-        .transpose()?
-        .unwrap_or_default();
-    let estimated = tokenizer.usage(0, cut_text, cut_reasoning);
+    // Repair published fragments even if this worker cannot resume the model.
+    // Assembly still enforces the pinned tokenizer before any subsequent step.
+    let (messages, estimated) = repair_usage(settings, record, messages).await?;
     // Every model call row an earlier attempt left open: a step's, and a compaction's when the
     // owner died during one (storage.md "모델 호출과 압축").
     let model_calls = within_store_deadline(timeout, store.model_calls(&run))
@@ -129,6 +122,38 @@ pub(crate) async fn read(
         messages,
         model_calls,
     })
+}
+
+async fn repair_usage(
+    settings: &crate::EngineSettings,
+    record: &RunRecord,
+    messages: Vec<Message>,
+) -> Result<(Vec<Message>, Usage)> {
+    if messages.is_empty() {
+        return Ok((messages, Usage::default()));
+    }
+    let tokenizer = record.agent_snapshot.as_ref()
+        .map(|snapshot| settings.pinned_counter(snapshot, &snapshot.model))
+        .transpose()
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, run = %record.run_id, "estimating interrupted output by byte length during repair");
+            None
+        })
+        .unwrap_or_default();
+    tokenizer
+        .measure(move |counter| {
+            let text = messages
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .map(Message::text);
+            let reasoning = messages
+                .iter()
+                .filter(|m| m.role == Role::Reasoning)
+                .map(Message::text);
+            let usage = counter.usage(0, text, reasoning);
+            (messages, usage)
+        })
+        .await
 }
 
 /// The run's own events: while a run runs, every event of its thread from its first on is the
