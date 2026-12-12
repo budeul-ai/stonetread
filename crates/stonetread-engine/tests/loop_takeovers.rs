@@ -186,8 +186,7 @@ async fn a_takeover_during_a_compaction_finishes_both_rows() {
         .then_text("done");
     let h = Harness::agents(2, Parts::new(&model).agent(agent("a").build().unwrap())).await;
     let t = thread("t");
-    let messages: Vec<_> = (1..=30).map(|i| said("minsu", &format!("m{i}"))).collect();
-    h.a().engine.append(&t, messages).await.unwrap();
+    thread_of(&h, &t, 30).await;
     let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
     pause.entered().await;
     take_over(&h, 0, 1).await;

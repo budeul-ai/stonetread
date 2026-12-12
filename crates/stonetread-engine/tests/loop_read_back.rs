@@ -11,7 +11,7 @@ mod support;
 
 use serde_json::json;
 use stonetread_core::{
-    Compaction, ContextPolicy, ExecutionScope, Message, ModelCallPurpose, ModelSpec, Outcome, Role,
+    Compaction, ContextPolicy, ExecutionScope, ModelCallPurpose, ModelSpec, Outcome, Role,
     SummaryPolicy, ToolCallStatus, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
@@ -151,8 +151,7 @@ async fn long_thread(
     )
     .await;
     let t = thread("t");
-    let messages: Vec<Message> = (1..=30).map(|i| said("minsu", &format!("m{i}"))).collect();
-    h.a().engine.append(&t, messages).await.unwrap();
+    thread_of(&h, &t, 30).await;
     h.a().store.fault_next(method, Fault::AfterCommit);
     let result = h
         .a()

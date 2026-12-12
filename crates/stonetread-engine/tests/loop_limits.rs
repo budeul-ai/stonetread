@@ -41,17 +41,6 @@ impl ModelProvider for Named {
     }
 }
 
-async fn ran(h: &Harness, request: stonetread_core::RunRequest) -> stonetread_core::RunResult {
-    h.a()
-        .engine
-        .run(request)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-}
-
 fn one(model: &ScriptedProvider, agent: stonetread_core::Agent) -> Parts {
     Parts::new(model).agent(agent)
 }
@@ -502,8 +491,7 @@ async fn a_compaction_summary_too_large_is_skipped() {
     )
     .await;
     let t = thread("t");
-    let messages: Vec<_> = (1..=8).map(|i| said("minsu", &format!("m{i}"))).collect();
-    h.a().engine.append(&t, messages).await.unwrap();
+    thread_of(&h, &t, 8).await;
     let result = ran(&h, ask(&t, "a")).await;
     assert_eq!(result.outcome, stonetread_core::Outcome::Succeeded);
     assert_eq!(trim.inputs().len(), 1);

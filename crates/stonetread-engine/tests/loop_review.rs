@@ -46,17 +46,6 @@ fn ask_kim(t: &stonetread_core::ExecutionScope, agent: &str) -> stonetread_core:
         .requested_by(kim())
 }
 
-async fn ran(h: &Harness, request: stonetread_core::RunRequest) -> stonetread_core::RunResult {
-    h.a()
-        .engine
-        .run(request)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-}
-
 /// What the latest request to `model` told the model about `call`.
 fn told(model: &ScriptedProvider, call: &stonetread_core::ToolCallRecord) -> String {
     let last = model.requests().last().cloned().unwrap();

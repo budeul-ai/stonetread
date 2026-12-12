@@ -32,22 +32,6 @@ fn at(through_seq: u64, summary: &str) -> Compacts {
     Compacts::At(CompactionOutput::new(through_seq, summary))
 }
 
-async fn thread_of(h: &Harness, t: &ExecutionScope, n: usize) {
-    let messages: Vec<Message> = (1..=n).map(|i| said("minsu", &format!("m{i}"))).collect();
-    h.a().engine.append(t, messages).await.unwrap();
-}
-
-async fn ran(h: &Harness, request: stonetread_core::RunRequest) -> stonetread_core::RunResult {
-    h.a()
-        .engine
-        .run(request)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-}
-
 fn custom_agent(compaction: Compaction, run_summary: SummaryPolicy) -> Agent {
     agent("a")
         .tool(counting("count").0)

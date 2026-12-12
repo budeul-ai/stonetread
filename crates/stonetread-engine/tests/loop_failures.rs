@@ -26,17 +26,6 @@ use support::*;
 
 const PAST_THE_LEASE: Duration = Duration::from_secs(17);
 
-async fn ran(h: &Harness, request: stonetread_core::RunRequest) -> stonetread_core::RunResult {
-    h.a()
-        .engine
-        .run(request)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-}
-
 fn one_agent(model: &ScriptedProvider, agent: stonetread_core::Agent) -> Parts {
     Parts::new(model).agent(agent)
 }

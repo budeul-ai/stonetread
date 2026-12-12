@@ -14,9 +14,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde_json::json;
 use stonetread_core::{
-    Answer, Compaction, ContextPolicy, ErrorCode, ExecutionScope, Message, ModelCallPurpose,
-    ModelError, ModelProvider, ModelRequest, ModelSpec, ModelStream, Outcome, RunStatus,
-    SummaryPolicy, Usage,
+    Answer, Compaction, ContextPolicy, ErrorCode, Message, ModelCallPurpose, ModelError,
+    ModelProvider, ModelRequest, ModelSpec, ModelStream, Outcome, RunStatus, SummaryPolicy, Usage,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::tools::{held, send_mail};
@@ -30,22 +29,6 @@ fn policy(compaction: Compaction, run_summary: SummaryPolicy) -> ContextPolicy {
     ContextPolicy::new()
         .compaction(compaction)
         .run_summary(run_summary)
-}
-
-async fn thread_of(h: &Harness, t: &ExecutionScope, n: usize) {
-    let messages: Vec<Message> = (1..=n).map(|i| said("minsu", &format!("m{i}"))).collect();
-    h.a().engine.append(t, messages).await.unwrap();
-}
-
-async fn run(h: &Harness, request: stonetread_core::RunRequest) -> stonetread_core::RunResult {
-    h.a()
-        .engine
-        .run(request)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
 }
 
 async fn compaction_rows(
@@ -254,7 +237,7 @@ async fn keep_recent_messages_stay_as_they_are() {
     .await;
     let t = thread("t");
     thread_of(&h, &t, 10).await;
-    run(&h, ask(&t, "a")).await;
+    ran(&h, ask(&t, "a")).await;
     assert_eq!(
         texts(&model.requests()[1]),
         [
@@ -282,8 +265,8 @@ async fn compaction_is_per_agent() {
     .await;
     let t = thread("t");
     thread_of(&h, &t, 30).await;
-    run(&h, ask(&t, "a")).await;
-    run(&h, ask(&t, "b")).await;
+    ran(&h, ask(&t, "a")).await;
+    ran(&h, ask(&t, "b")).await;
     let a = h
         .base
         .latest_compaction(&t, &"a".into())
@@ -435,7 +418,7 @@ async fn compaction_off_never_compacts() {
     .await;
     let t = thread("t");
     thread_of(&h, &t, 30).await;
-    run(&h, ask(&t, "a")).await;
+    ran(&h, ask(&t, "a")).await;
     assert_eq!(model.requests().len(), 1);
     assert!(
         h.base
@@ -487,7 +470,7 @@ async fn the_summary_model_writes_the_compaction() {
     .await;
     let t = thread("t");
     thread_of(&h, &t, 30).await;
-    run(&h, ask(&t, "a")).await;
+    ran(&h, ask(&t, "a")).await;
     assert_eq!(other.requests().len(), 1);
     assert_eq!(
         h.base
@@ -615,7 +598,7 @@ async fn a_run_that_carried_on_an_approval_summarizes_the_first_request_and_the_
     .await;
     let t = thread("t");
     let minsu = person("minsu");
-    let first = run(
+    let first = ran(
         &h,
         ask(&t, "a")
             .message(Message::user("팀에 회의 취소 메일 보내 줘").author(minsu.clone()))
@@ -789,7 +772,7 @@ async fn neither_compactor_covers_input_that_arrived_during_a_tool_call() {
                 .is_none()
         );
         assert_eq!(model.requests().len(), 2);
-        run(&h, ask(&t, "a")).await;
+        ran(&h, ask(&t, "a")).await;
         assert!(
             model.requests()[2..]
                 .iter()
