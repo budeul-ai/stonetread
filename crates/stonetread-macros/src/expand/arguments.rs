@@ -2,7 +2,7 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::spanned::Spanned;
-use syn::{Attribute, Error, Expr, ExprLit, FnArg, Ident, ItemFn, Lit, Meta, Pat, Token, Type};
+use syn::{Attribute, Error, Expr, ExprLit, FnArg, Ident, Lit, Meta, Pat, Token, Type};
 
 use super::{
     Description, Parameter, description, is_tool_context, last_ident, schema, single_argument,
@@ -17,11 +17,12 @@ pub(super) struct Signature {
     pub parameters: Vec<Parameter>,
 }
 
-pub(super) fn read(function: &mut ItemFn) -> syn::Result<Signature> {
+pub(super) fn read(sig: &mut syn::Signature) -> syn::Result<Signature> {
     let mut result = Signature::default();
-    for (index, arg) in function.sig.inputs.iter_mut().enumerate() {
+    let first = usize::from(sig.receiver().is_some());
+    for (index, arg) in sig.inputs.iter_mut().skip(first).enumerate() {
         let FnArg::Typed(arg) = arg else {
-            continue; // Receivers are rejected by check_signature.
+            continue;
         };
         let ty = &*arg.ty;
         let annotations: Vec<_> = arg
