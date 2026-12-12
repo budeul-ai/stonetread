@@ -29,8 +29,9 @@ async fn chat(
         vec![json!({"choices":[{"delta":{"content":"Friday."},"finish_reason":"stop"}]})]
     } else {
         vec![
-            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"provider-1","type":"function","function":{"name":"scheduled_day","arguments":"{\"issue\":"}}]}}]}),
-            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"release\"}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"provider-1","type":"function"}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"issue\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"scheduled_day","arguments":"\"release\"}"}}]},"finish_reason":"tool_calls"}]}),
         ]
     };
     let mut events = String::new();
@@ -41,30 +42,55 @@ async fn chat(
     ([(header::CONTENT_TYPE, "text/event-stream")], events)
 }
 
-#[tokio::test]
-async fn model_and_tool_share_the_call_reference_across_http_turns() {
-    let (seen, mut requests) = mpsc::unbounded_channel();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new()
-        .route("/chat/completions", post(chat))
-        .with_state(seen);
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let provider = OpenAiCompatible::new("fixture", url, "test")
-        .unwrap()
-        .max_retries(0);
+async fn fixture(app: Router) -> anyhow::Result<(Runtime, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let provider = OpenAiCompatible::new("fixture", url, "test")?.max_retries(0);
     let agent = Agent::builder("assistant")
         .model("fixture")
         .tool(scheduled_day)
-        .build()
-        .unwrap();
+        .build()?;
     let runtime = Runtime::builder()
         .store(MemoryStore::new())
         .model_provider(provider)
         .agent(agent)
         .build()
-        .await
-        .unwrap();
+        .await?;
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve the model fixture");
+    });
+    Ok((runtime, server))
+}
+
+#[tokio::test]
+async fn truncated_arguments_are_counted_even_when_the_name_never_arrives() {
+    let app = Router::new().route("/chat/completions", post(async || {
+        let chunk = json!({"choices":[{
+            "delta":{"tool_calls":[{"index":0,"id":"partial","function":{"arguments":"abcdef"}}]},
+            "finish_reason":"length"
+        }]});
+        ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    }));
+    let (runtime, server) = fixture(app).await.unwrap();
+    let request = RunRequest::new("truncated", "assistant").message(Message::user("When?"));
+    let run = runtime.run(request).await.unwrap();
+    let result = support::within("truncated call", run.wait()).await.unwrap();
+    assert!(matches!(result.outcome, Outcome::Failed(e) if e.code() == ErrorCode::ModelFailed));
+    // The default estimator counts the six bytes once, with no tool name or output text.
+    assert_eq!(result.usage.output_tokens, 2);
+    runtime.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn model_and_tool_share_the_call_reference_across_http_turns() {
+    let (seen, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route("/chat/completions", post(chat))
+        .with_state(seen);
+    let (runtime, server) = fixture(app).await.unwrap();
 
     let request =
         RunRequest::new("calendar", "assistant").message(Message::user("When is the release?"));
