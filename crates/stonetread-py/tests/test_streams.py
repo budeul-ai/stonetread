@@ -48,7 +48,9 @@ class Delivery:
             def set_exception(self, error: Any) -> None:
                 capture(super().set_exception, error)
 
-        monkeypatch.setattr(_invoke.CompletionLoop, "create_future", lambda target: Paused(loop=target.loop))
+        monkeypatch.setattr(
+            _invoke.CompletionLoop, "create_future", lambda target: _invoke.Completion(Paused(loop=target.loop))
+        )
 
     def send(self) -> Any:
         delivery, self._delivery = self._delivery, None

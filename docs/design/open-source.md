@@ -59,19 +59,21 @@
 
 ### 실행 추적과 두 SDK
 
-[WorkerStatus](../../crates/stonetread-engine/src/status.rs)의 최근 대기 시간, 보유 Run 수, 인계·재시도 횟수와 미전달 알림 수는 유지한다. 다음 구간을 `tracing`으로 기록하고 앱이 구독자와 내보내기 방식을 결정한다.
+[WorkerStatus](../../crates/stonetread-engine/src/status.rs)는 워커의 최근 대기 시간, 보유 Run 수, 인계·재시도 횟수와 미전달 알림 수를 제공한다. 앱이 `tracing` 구독자를 연결하면 다음 span과 속성을 수집할 수 있다.
 
-| 구간 | 확인할 값 |
+| span | 속성 |
 | --- | --- |
-| 접수, 대기, 실행 시도 | 접수 중복 여부, 대기 이유·시간, 시도 번호와 결과 |
-| 모델, 도구, 차단과 재개 | 첫 응답 시간, 보고·추정 토큰 구분, 도구 결과와 대기 시간 |
-| 인계, 쓰기, 알림 | 이전 시도와의 연결, 재시도 횟수, 완료 후 전달 지연 |
+| `stonetread.dispatch`, `stonetread.answer` | 각각 계획 단계 수(`steps`), 답변 수(`count`) |
+| `stonetread.schedule`, `stonetread.takeover` | `run_id` |
+| `stonetread.run` | `run_id`, `attempt`, `agent` |
+| `stonetread.model`, `stonetread.tool` | 각각 `model_call_id`, 도구 호출 수(`count`) |
+| `stonetread.observer` | `run_id`, `observer`, 이번 전달 전까지의 실패 횟수(`failures`) |
 
-대화·Run ID는 추적 연결에 쓰고 메트릭의 분류 차원에서는 제외한다. 전송기를 끄거나 전송에 실패해도 실행 완료와 DB 커밋은 같아야 한다.
+Run은 독립적인 최상위 span을 만들고 스케줄링 또는 인계 span에 링크를 남긴다. 요청 span은 백그라운드 실행 중에도 끝날 수 있다. 모델과 도구 호출은 Run의 자식 span이다. 대화·Run ID는 메트릭의 분류 차원에서 제외한다. 전송기를 끄거나 전송에 실패해도 실행 완료와 DB 커밋은 같아야 한다.
 
 Rust는 `agent_resolver_fn`, `context_source_fn`, `run_observer_fn`을 지원한다. [실행 예제](../../examples/handbook/src/bin/async-hooks.rs)에서 확인할 수 있다. 기존 trait과 async-trait, 함수 어댑터의 차이가 작아 별도 속성 매크로를 추가하지 않았다.
 
-Python은 [rt.rs](../../crates/stonetread-py/src/rt.rs)에서 pyo3-async-runtimes의 Future 변환을 기존 Tokio 런타임과 연결한다. [bridge.rs](../../crates/stonetread-py/src/bridge.rs)는 콜백의 원래 이벤트 루프와 종료 처리를 맡는다. `wait()` 취소는 실행을 유지하며 명시적인 `cancel()`만 실행 중지로 전달한다.
+Python은 [rt.rs](../../crates/stonetread-py/src/rt.rs)에서 pyo3-async-runtimes의 Future 변환을 기존 Tokio 런타임과 연결한다. 루프가 만든 Future의 취소 상태 확인과 결과 전달은 해당 루프에서 처리한다. [bridge.rs](../../crates/stonetread-py/src/bridge.rs)는 콜백의 원래 이벤트 루프와 종료 처리를 맡는다. `wait()` 취소는 실행을 유지하며 명시적인 `cancel()`만 실행 중지로 전달한다.
 
 Rust 앱은 `telemetry`로 [OpenTelemetry 레이어](../../crates/stonetread/src/telemetry.rs)를 기존 구독자에 추가한다. `otlp`는 HTTP 전송을 더한다. [통합 시험](../../crates/stonetread/tests/telemetry.rs)은 로컬 HTTP 수신, 부모와 자식 span, 전송 실패 시 실행 결과를 확인한다.
 
@@ -82,7 +84,7 @@ Rust 앱은 `telemetry`로 [OpenTelemetry 레이어](../../crates/stonetread/src
 [현재 매크로](../../crates/stonetread-macros/src/expand.rs)는 기본 타입에서 스키마를 만들고 `with_typed_arguments`를 설정한다. [Tool::check_arguments](../../crates/stonetread-core/src/tool.rs)는 이 경우 일반 스키마 검증을 생략한다. 복합 구조체에는 별도 파생 매크로 대신 `#[derive(Deserialize, JsonSchema)]`와 명시적 `Input<T>`를 사용한다. [실행 예제](../../examples/handbook/src/bin/tool-input.rs)
 
 1. 등록 시 구조체로 스키마를 만들어 기존 오프라인 검증기로 한 번 컴파일한다. 단순 함수의 기존 입력 형식은 유지한다.
-2. 입력을 받을 때 JSON Schema 제약과 역직렬화를 모두 통과시킨다. 범위 오류에는 위반한 필드를, 변환 오류에는 `serde_path_to_error`의 경로를 표시한다. 기본값을 적용한 같은 값을 이후 판단과 실행에 쓴다.
+2. 입력을 받을 때 JSON Schema 제약과 역직렬화를 모두 통과시킨다. 범위 오류에는 위반한 필드를, 변환 오류에는 `serde_path_to_error`의 경로를 표시한다. 한 번의 실행 시도에서는 기본값을 적용한 입력 하나를 도구의 권한 검사와 본문이 공유한다. 승인 후 재개하거나 재시도·인계할 때는 저장된 JSON을 다시 검사한다. 역직렬화와 기본값은 같은 입력에서 항상 같은 결과를 내야 한다. 역직렬화 중 패닉은 해당 호출의 입력 오류로 처리한다.
 3. 중첩 `$ref`, Enum, 추가 필드, 생략과 null, 정수 범위, 기존 저장 스키마로 재개하는 경우를 검사한다. 기존 스키마와 달라지면 새 입력 방식에만 적용하고 보존된 스키마를 임의로 재작성하지 않는다.
 
 중첩 필드 `info.limit: u8`에 범위 1~10과 기본값 5를 지정한 실험에서 생략한 값은 5, 명시한 7은 7이었다. **11은 Serde에서 허용됐고 StoneTread의 스키마 검사에서 거절됐다.** 300과 null의 변환 오류 경로는 `info.limit`, 추가 키의 경로는 `info.extra`였다. [실행 검증](../../crates/stonetread/tests/structured_tool.rs)은 입력 오류의 경로, 등록·호출과 재개를 포함한다.
@@ -105,7 +107,7 @@ Rust 앱은 `telemetry`로 [OpenTelemetry 레이어](../../crates/stonetread/src
 
 ### Model Provider의 스트림 해석
 
-[DataLines](../../crates/stonetread-model-provider/src/sse.rs)는 줄마다 `data:`를 읽는다. 한 바이트씩 나눈 입력을 길이 제한이 있는 LinesCodec과 기존 줄 해석기의 조합에 통과시켰다. [sse-stream 0.2.6](https://docs.rs/sse-stream/0.2.6/sse_stream/)에는 같은 본문을 한 번에 전달했다.
+[`data_lines`](../../crates/stonetread-model-provider/src/sse.rs)는 줄마다 `data:`를 읽는다. 한 바이트씩 나눈 입력을 길이 제한이 있는 LinesCodec과 기존 줄 해석기의 조합에 통과시켰다. [sse-stream 0.2.6](https://docs.rs/sse-stream/0.2.6/sse_stream/)에는 같은 본문을 한 번에 전달했다.
 
 | 입력 | 기존과 LinesCodec 조합 | sse-stream |
 | --- | --- | --- |
@@ -114,15 +116,17 @@ Rust 앱은 `telemetry`로 [OpenTelemetry 레이어](../../crates/stonetread/src
 | 마지막 개행 없이 종료 | 끝 한 건 | 0건 |
 | `event: error` 뒤 데이터, 별도 `[DONE]` 사례 | 오류 표시와 종료 문자열을 유지 | 오류 표시와 종료 문자열을 유지 |
 
-LinesCodec은 실험 상한 64바이트에서 65바이트 줄을 거부했다. 제품은 `MAX_PAYLOAD_BYTES`로 한 줄의 버퍼를 제한한다. 잘못된 UTF-8, 중간 단절과 부분 전송 뒤 재시도 처리를 [제공자 테스트](../../crates/stonetread-model-provider/tests/protocols.rs)로 확인한다. 줄 단위 서버 호환을 유지하기 위해 줄 버퍼부터 교체하고, 표준 이벤트 단위 해석은 제공자별로 선택한다. [기존 제공자](../../crates/stonetread-model-provider/src/openai.rs)의 `Retry-After` 초 단위 처리에는 HTTP 날짜 파싱을 추가했다.
+LinesCodec은 실험 상한 64바이트에서 65바이트 줄을 거부했다. 제품은 `MAX_PAYLOAD_BYTES`로 한 줄의 버퍼를 제한한다. [SSE 단위 테스트](../../crates/stonetread-model-provider/src/sse.rs)는 잘못된 UTF-8과 줄 길이 초과를, [제공자 테스트](../../crates/stonetread-model-provider/tests/protocols.rs)는 중간 단절과 부분 전송 뒤 재시도 금지를 확인한다. 줄 단위 서버 호환을 유지하기 위해 줄 버퍼부터 교체하고, 표준 이벤트 단위 해석은 제공자별로 선택한다. [기존 제공자](../../crates/stonetread-model-provider/src/openai.rs)의 `Retry-After` 초 단위 처리에는 HTTP 날짜 파싱을 추가했다.
 
-async-openai의 타입을 사용하는 Responses 어댑터는 Rust의 `openai-responses` 기능과 Python `openai_responses()`로 제공한다. 기존 Chat Completions와 동일한 Qwen 옵션·도구 호출 조각·부분 출력 후 오류·사용량 표본을 재생하고, 이미 내보낸 출력이 중복되지 않는지 검사한다. 호환 서버 차이를 어댑터에서 처리하는 비용이 줄어들면 기본 제공자 교체를 검토한다.
+async-openai의 타입을 사용하는 Responses 어댑터는 Rust의 `openai-responses` 기능과 Python `openai_responses()`로 제공한다. SSE 주석, keepalive 이벤트, 새로 추가된 이벤트 종류는 건너뛴다. 사용 중인 이벤트의 필수 값이 빠졌거나 종료 이벤트 전에 스트림이 끊기면 오류를 반환한다. 이미 출력을 전달한 요청은 재시도하지 않는다.
+
+Responses 요청은 명시한 `reasoning` 설정을 우선한다. 선택적 추론을 지원하는 모델에서 `thinking`을 지정한 경우에만 `true`를 `medium`으로, `false`를 `none`으로 매핑한다. 자동 압축의 요약 요청은 모델의 기본 설정을 따른다. `none`을 지원하지 않는 모델에는 이를 강제하지 않는다.
 
 ### MCP 목록 보관
 
 [현재 연결](../../crates/stonetread-mcp/src/connect.rs)은 Peer별 응답 캐시를 끄고 [프로세스 공유 목록](../../crates/stonetread-mcp/src/registry.rs)을 쓴다. 최신 목록은 가져온 시점, 마지막으로 쓴 목록은 접근 순서로 퇴출한다. 둘을 일괄 LRU로 바꾸면 최신 목록의 동작까지 달라진다.
 
-마지막 목록에만 lru 0.19.2를 적용하는 실험에서 1,000개를 채우고 0번을 다시 조회한 다음 하나를 추가하자 1번이 제거됐다. 전체 순회로 가장 오래 쓰지 않은 항목을 찾는 부분을 대체할 수 있다. 페이지별 최소 TTL, 마지막 목록 24시간, 기존 키 구분과 이전 목록 표시 규칙은 그대로 둔다. moka는 완료된 목록을 보관하지 않고 진행 중인 동일 조회만 묶는다. TTL이 0이면 공유하지 않는다. 요청 32개가 3쪽의 목록을 동시에 읽는 시험에서 서버에는 페이지별 한 번씩 총 3회 요청했다.
+마지막 목록에만 lru 0.19.2를 적용하는 실험에서 1,000개를 채우고 0번을 다시 조회한 다음 하나를 추가하자 1번이 제거됐다. 페이지별 최소 TTL, 마지막 목록 24시간, 기존 키 구분과 이전 목록 표시 규칙은 그대로 둔다. moka는 진행 중인 동일 조회만 묶는다. TTL이 0인 응답은 조회자끼리 공유하지 않는다. 처음에는 TTL을 알 수 없어 대기 중이던 요청이 개별 조회를 한다. 같은 자격과 도구 선택으로 마지막에 받은 목록의 TTL이 0이면 이후 요청은 바로 개별 조회를 시작한다. TTL이 양수인 3쪽의 목록을 32개 요청이 동시에 읽는 시험에서 서버에는 페이지별 한 번씩 총 3회 요청했다.
 
 ## 통합 측정에서 확인한 비용
 

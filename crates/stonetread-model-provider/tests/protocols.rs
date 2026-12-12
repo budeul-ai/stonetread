@@ -104,6 +104,112 @@ mod responses {
     }
 
     #[tokio::test]
+    async fn extensions_and_keepalives_do_not_end_a_response() {
+        let server = MockServer::start().await;
+        let frames = [
+            ":ping\n\nevent: keepalive\ndata: {}\n\n".to_string(),
+            frame(&json!({"type":"response.future.metadata","sequence_number":0})),
+            frame(&text_delta()),
+            "event: keepalive\ndata: ping\n\n".to_string(),
+            frame(&terminal("completed", &json!([]))),
+        ]
+        .concat();
+        endpoint("/responses")
+            .respond_with(sse(frames))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events = provider(&server)
+            .stream(request())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(
+            matches!(&events[..], [ModelEvent::Text(text), ModelEvent::Usage(_), ModelEvent::Finish(FinishReason::Stop)] if text == "서울")
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_events_and_missing_terminal_are_still_errors() {
+        for body in [
+            "data: {".to_string(),
+            "data: {}".to_string(),
+            frame(&json!({"type":"response.output_text.delta"})),
+            frame(&json!({"type":"response.completed","sequence_number":1})),
+        ] {
+            let server = MockServer::start().await;
+            endpoint("/responses")
+                .respond_with(sse(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert!(matches!(
+                provider(&server).stream(request()).await,
+                Err(ModelError::Protocol(_))
+            ));
+        }
+        let server = MockServer::start().await;
+        let partial = frame(&text_delta()) + &frame(&json!({"type":"response.new_event"}));
+        endpoint("/responses")
+            .respond_with(sse(partial))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events = provider(&server)
+            .stream(request())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(matches!(
+            &events[..],
+            [Ok(ModelEvent::Text(_)), Err(ModelError::Transport(_))]
+        ));
+    }
+
+    #[tokio::test]
+    async fn reasoning_is_opt_in_and_explicit_settings_win() {
+        let server = MockServer::start().await;
+        endpoint("/responses")
+            .respond_with(sse(frame(&terminal("completed", &json!([])))))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let provider = provider(&server);
+        let schema = json!({
+            "$schema":"https://json-schema.org/draft/2020-12/schema",
+            "type":"object", "properties":{"arg":{"$ref":"#/$defs/Nested"}},
+            "$defs":{"Nested":{"type":"string"}}
+        });
+        for params in [
+            ModelParams::new(),
+            ModelParams::new().thinking(true),
+            ModelParams::new()
+                .thinking(false)
+                .extra("reasoning", json!({"effort":"high"})),
+        ] {
+            let req = request().params(params).tools([ToolSpec::builder("nested")
+                .parameters(schema.clone())
+                .build()]);
+            provider
+                .stream(req)
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        let bodies: Vec<Value> = requests.iter().map(|r| r.body_json().unwrap()).collect();
+        assert_eq!(bodies[0]["tools"][0]["parameters"], schema);
+        assert!(bodies[0].get("reasoning").is_none());
+        assert_eq!(bodies[1]["reasoning"]["effort"], "medium");
+        assert_eq!(bodies[2]["reasoning"]["effort"], "high");
+    }
+
+    #[tokio::test]
     async fn typed_request_maps_history_and_streams_text_exactly_once() {
         let server = MockServer::start().await;
         let output = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed",

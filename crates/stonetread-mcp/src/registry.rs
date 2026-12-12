@@ -288,25 +288,32 @@ impl Registry {
         if let Some(entry) = cached() {
             return Ok(entry);
         }
-        let result = self
-            .reads
-            .entry((key.clone(), chosen.clone(), timeout))
-            .or_try_insert_with(async {
+        // A zero-TTL result cannot serve another caller. Once the server has told us
+        // this, skip the wait for the same credential and selection. Peeking must
+        // neither refresh the fallback nor change its eviction order.
+        let lookup = (key.clone(), chosen.clone());
+        let zero_ttl = lock(&self.last_lists).peek(&lookup).is_some_and(|last| {
+            last.entry.server_limit.is_zero() && last.kept_at.elapsed() < LAST_LIST_MAX_AGE
+        });
+        if !zero_ttl {
+            // Keep the shared loader off the stack of cache hits and zero-TTL reads.
+            let entry = self.reads.entry((lookup.0, lookup.1, timeout));
+            let result = Box::pin(entry.or_try_insert_with(async {
                 // Another worker may have finished between the lookup and this election.
                 if let Some(entry) = cached() {
                     return Ok(entry);
                 }
                 read().await
-            })
+            }))
             .await
             .map_err(Arc::unwrap_or_clone)?;
-        // Moka's is_fresh means this caller ran the loader. Only that caller may use a
-        // zero-TTL response. Other callers read independently if the list already expired.
-        if result.is_fresh() || result.value().is_fresh() {
-            Ok(result.into_value())
-        } else {
-            read().await
+            // Moka's is_fresh means this caller ran the loader. Only that caller may use a
+            // zero-TTL response. Other callers read independently if the list already expired.
+            if result.is_fresh() || result.value().is_fresh() {
+                return Ok(result.into_value());
+            }
         }
+        read().await
     }
 
     /// Keeps a list just read: while fresh, for everyone when the server called it public,
@@ -461,6 +468,31 @@ mod tests {
         tokio::time::advance(tick).await;
         assert!(registry.last_list(&key, &None).is_none());
         assert_eq!(registry.counts(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_known_zero_ttl_skips_a_pending_reader_until_the_hint_expires() {
+        let registry = Registry::new();
+        let key = registry.client_key(&account("a"), None);
+        let old = ListEntry::new(Vec::new(), 0, "old".into(), Duration::ZERO);
+        registry.keep_list(&key, &None, &old, false);
+        let timeout = Duration::from_secs(10);
+        let pending = || registry.list_or_read(&key, &None, timeout, std::future::pending);
+        let load = || async { Ok(ListEntry::new(Vec::new(), 0, "new".into(), Duration::ZERO)) };
+        let mut first = Box::pin(pending());
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(registry.list_or_read(&key, &None, timeout, load));
+        let std::task::Poll::Ready(Ok(entry)) = futures::poll!(&mut second) else {
+            panic!("a zero-TTL reader should not wait for its predecessor");
+        };
+        assert_eq!(entry.revision, "new");
+        drop(first);
+
+        tokio::time::advance(LAST_LIST_MAX_AGE).await;
+        let mut first = Box::pin(pending());
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(registry.list_or_read(&key, &None, timeout, load));
+        assert!(futures::poll!(&mut second).is_pending());
     }
 
     #[tokio::test]

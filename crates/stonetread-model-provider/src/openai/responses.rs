@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use async_openai::types::responses::{
-    CreateResponse, EasyInputMessage, FunctionCallOutput, FunctionCallOutputItemParam,
-    FunctionTool, FunctionToolCall, InputItem, InputParam, Item, OutputItem, OutputMessageContent,
-    ReasoningEffort, Response, ResponseStreamEvent as Event, Role, Status, Tool,
+    self as wire, CreateResponse, EasyInputMessage, FunctionCallOutput,
+    FunctionCallOutputItemParam, FunctionTool, FunctionToolCall, InputItem, InputParam, Item,
+    OutputItem, OutputMessageContent, ReasoningEffort, Response, Role, Status, Tool,
 };
 use serde_json::Value;
 use stonetread_core::{
@@ -294,6 +294,43 @@ fn append(seen: &mut String, piece: &str) -> Result<(), ModelError> {
     Ok(())
 }
 
+// Accept new tags without masking malformed events we consume. The SDK’s
+// closed enum rejects extensions, so use its payload types with an open tag.
+#[derive(serde::Deserialize)]
+#[serde(tag = "type")]
+enum Event {
+    #[serde(rename = "response.output_text.delta")]
+    OutputTextDelta(wire::ResponseTextDeltaEvent),
+    #[serde(rename = "response.refusal.delta")]
+    RefusalDelta(wire::ResponseRefusalDeltaEvent),
+    #[serde(rename = "response.output_text.done")]
+    OutputTextDone(wire::ResponseTextDoneEvent),
+    #[serde(rename = "response.refusal.done")]
+    RefusalDone(wire::ResponseRefusalDoneEvent),
+    #[serde(rename = "response.reasoning_summary_text.delta")]
+    ReasoningSummaryTextDelta(wire::ResponseReasoningSummaryTextDeltaEvent),
+    #[serde(rename = "response.reasoning_text.delta")]
+    ReasoningTextDelta(wire::ResponseReasoningTextDeltaEvent),
+    #[serde(rename = "response.output_item.added")]
+    OutputItemAdded(wire::ResponseOutputItemAddedEvent),
+    #[serde(rename = "response.output_item.done")]
+    OutputItemDone(wire::ResponseOutputItemDoneEvent),
+    #[serde(rename = "response.function_call_arguments.delta")]
+    FunctionCallArgumentsDelta(wire::ResponseFunctionCallArgumentsDeltaEvent),
+    #[serde(rename = "response.function_call_arguments.done")]
+    FunctionCallArgumentsDone(wire::ResponseFunctionCallArgumentsDoneEvent),
+    #[serde(rename = "response.completed")]
+    Completed(wire::ResponseCompletedEvent),
+    #[serde(rename = "response.incomplete")]
+    Incomplete(wire::ResponseIncompleteEvent),
+    #[serde(rename = "response.failed")]
+    Failed(wire::ResponseFailedEvent),
+    #[serde(rename = "error")]
+    Error(wire::ResponseErrorEvent),
+    #[serde(other)]
+    Other,
+}
+
 impl EventReader for Reader {
     fn done(&self) -> bool {
         self.finish.is_some()
@@ -306,23 +343,23 @@ impl EventReader for Reader {
             .map_err(|err| ModelError::Protocol(format!("invalid Responses event: {err}")))?;
         let mut out = Vec::new();
         match event {
-            Event::ResponseOutputTextDelta(e) => {
+            Event::OutputTextDelta(e) => {
                 self.text_delta(e.output_index, e.content_index, e.delta, &mut out)?;
             }
-            Event::ResponseRefusalDelta(e) => {
+            Event::RefusalDelta(e) => {
                 self.text_delta(e.output_index, e.content_index, e.delta, &mut out)?;
             }
-            Event::ResponseOutputTextDone(e) => {
+            Event::OutputTextDone(e) => {
                 self.text_done(e.output_index, e.content_index, e.text, &mut out)?;
             }
-            Event::ResponseRefusalDone(e) => {
+            Event::RefusalDone(e) => {
                 self.text_done(e.output_index, e.content_index, e.refusal, &mut out)?;
             }
-            Event::ResponseReasoningSummaryTextDelta(e) => out.push(ModelEvent::Reasoning(e.delta)),
-            Event::ResponseReasoningTextDelta(e) => out.push(ModelEvent::Reasoning(e.delta)),
-            Event::ResponseOutputItemAdded(e) => self.item(e.output_index, e.item, &mut out)?,
-            Event::ResponseOutputItemDone(e) => self.item(e.output_index, e.item, &mut out)?,
-            Event::ResponseFunctionCallArgumentsDelta(e) => {
+            Event::ReasoningSummaryTextDelta(e) => out.push(ModelEvent::Reasoning(e.delta)),
+            Event::ReasoningTextDelta(e) => out.push(ModelEvent::Reasoning(e.delta)),
+            Event::OutputItemAdded(e) => self.item(e.output_index, e.item, &mut out)?,
+            Event::OutputItemDone(e) => self.item(e.output_index, e.item, &mut out)?,
+            Event::FunctionCallArgumentsDelta(e) => {
                 append(
                     &mut self.call(e.output_index, &e.item_id)?.arguments,
                     &e.delta,
@@ -332,7 +369,7 @@ impl EventReader for Reader {
                     delta: e.delta,
                 });
             }
-            Event::ResponseFunctionCallArgumentsDone(e) => {
+            Event::FunctionCallArgumentsDone(e) => {
                 let tracked = self.call(e.output_index, &e.item_id)?;
                 if e.name.is_some_and(|name| name != tracked.name) {
                     return Err(ModelError::Protocol(
@@ -346,10 +383,10 @@ impl EventReader for Reader {
                     });
                 }
             }
-            Event::ResponseCompleted(e) => self.terminal(e.response, &mut out)?,
-            Event::ResponseIncomplete(e) => self.terminal(e.response, &mut out)?,
-            Event::ResponseFailed(e) => self.terminal(e.response, &mut out)?,
-            Event::ResponseError(e) => {
+            Event::Completed(e) => self.terminal(e.response, &mut out)?,
+            Event::Incomplete(e) => self.terminal(e.response, &mut out)?,
+            Event::Failed(e) => self.terminal(e.response, &mut out)?,
+            Event::Error(e) => {
                 return Err(ModelError::Api {
                     status: 200,
                     code: e.code,
@@ -357,7 +394,7 @@ impl EventReader for Reader {
                     request_id: None,
                 });
             }
-            _ => {}
+            Event::Other => {}
         }
         Ok(out)
     }

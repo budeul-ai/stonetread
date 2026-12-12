@@ -25,10 +25,10 @@ fn data_lines(
     input: impl AsyncRead,
     limit: usize,
 ) -> impl Stream<Item = Result<Payload, ModelError>> {
-    let mut error_event = false;
+    let mut event = Event::Data;
     FramedRead::new(input, LinesCodec::new_with_max_length(limit)).filter_map(move |line| {
         future::ready(match line {
-            Ok(line) => payload_of(line, &mut error_event).map(Ok),
+            Ok(line) => payload_of(line, &mut event).map(Ok),
             Err(LinesCodecError::MaxLineLengthExceeded) => Some(Err(ModelError::Protocol(
                 format!("an SSE line exceeded {limit} bytes"),
             ))),
@@ -42,18 +42,30 @@ fn data_lines(
     })
 }
 
-fn payload_of(mut line: String, error_event: &mut bool) -> Option<Payload> {
+enum Event {
+    Data,
+    Error,
+    Keepalive,
+}
+
+fn payload_of(mut line: String, event: &mut Event) -> Option<Payload> {
     if line.is_empty() {
-        *error_event = false;
-    } else if let Some(event) = line.strip_prefix("event:") {
-        *error_event = event.trim() == "error";
-    } else if let Some(data) = line.strip_prefix("data:") {
+        *event = Event::Data;
+    } else if let Some(name) = line.strip_prefix("event:") {
+        *event = match name.trim() {
+            "error" => Event::Error,
+            "keepalive" => Event::Keepalive,
+            _ => Event::Data,
+        };
+    } else if !matches!(event, Event::Keepalive)
+        && let Some(data) = line.strip_prefix("data:")
+    {
         let start = 5 + usize::from(data.starts_with(' '));
         if line.len() > start {
             line.drain(..start);
             return Some(Payload {
                 data: line,
-                error_event: *error_event,
+                error_event: matches!(event, Event::Error),
             });
         }
     }

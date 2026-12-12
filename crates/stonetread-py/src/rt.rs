@@ -223,7 +223,10 @@ where
         })))
     };
     let _entered = runtime.enter();
-    generic::future_into_py_with_locals::<BindingRuntime, _, _>(py, locals, pending.boxed())
+    // Python awaits the loop's original Future. Only the converter sees the
+    // proxy that defers its cross-thread cancellation check to loop delivery.
+    generic::future_into_py_with_locals::<BindingRuntime, _, _>(py, locals, pending.boxed())?
+        .getattr(pyo3::intern!(py, "future"))
 }
 
 /// Stops the runtime before the interpreter is torn down: sets the flag, waits for

@@ -122,6 +122,30 @@ async def awaited(awaitable: Any) -> Any:
     return await awaitable
 
 
+class Completion:
+    """Keep Future access on its owning loop, including cancellation checks."""
+
+    __slots__ = ("future", "owner")
+
+    def __init__(self, future: asyncio.Future[Any]) -> None:
+        self.future = future
+        self.owner = threading.get_ident()
+
+    def cancelled(self) -> bool:
+        # The converter probes on a worker, then checks again during loop delivery.
+        # The worker must never call a loop-specific Future implementation.
+        return threading.get_ident() == self.owner and self.future.cancelled()
+
+    def add_done_callback(self, callback: Callable[[asyncio.Future[Any]], object]) -> None:
+        self.future.add_done_callback(callback)
+
+    def set_result(self, value: Any) -> None:
+        self.future.set_result(value)
+
+    def set_exception(self, error: BaseException) -> None:
+        self.future.set_exception(error)
+
+
 class CompletionLoop:
     """Deliver to the caller's loop, tolerating a close racing native completion."""
 
@@ -130,8 +154,8 @@ class CompletionLoop:
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
 
-    def create_future(self) -> asyncio.Future[Any]:
-        return self.loop.create_future()
+    def create_future(self) -> Completion:
+        return Completion(self.loop.create_future())
 
     def call_soon_threadsafe(
         self, callback: Callable[..., Any], *args: Any, context: contextvars.Context | None = None
