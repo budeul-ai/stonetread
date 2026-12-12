@@ -128,9 +128,17 @@ async fn a_toolset_tool_whose_full_name_does_not_fit_is_left_out() {
 
 #[tokio::test]
 async fn an_account_label_too_long_fails_at_assembly_and_refuses_later() {
-    let long = "a".repeat(256);
+    invalid_toolset_account(&"a".repeat(256)).await;
+}
+
+#[tokio::test]
+async fn remote_tools_cannot_reuse_a_local_target_label() {
+    invalid_toolset_account("local:v1:github:org-7/repo-42").await;
+}
+
+async fn invalid_toolset_account(label: &str) {
     // At the start: the run cannot be set up.
-    let set = TestToolset::new("n", vec![toolset_tool("w", &[])]).account(&long);
+    let set = TestToolset::new("n", vec![toolset_tool("w", &[])]).account(label);
     let model = ScriptedProvider::new();
     let h = Harness::agents(1, one(&model, agent("a").toolset(set).build().unwrap())).await;
     let t = thread("t");
@@ -138,7 +146,7 @@ async fn an_account_label_too_long_fails_at_assembly_and_refuses_later() {
     assert_eq!(error.code(), ErrorCode::AgentSetupFailed);
     assert!(error.message().contains("`n`"), "{}", error.message());
 
-    // Grown past the limit between assembly and the gate: the call is refused.
+    // An invalid account between assembly and the gate also refuses the call.
     let pause = Pause::new();
     let set = TestToolset::new("n", vec![toolset_tool("w", &[])]).account("ok@acme");
     let model = ScriptedProvider::new()
@@ -151,7 +159,7 @@ async fn an_account_label_too_long_fails_at_assembly_and_refuses_later() {
     .await;
     let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
     pause.entered().await;
-    set.set_account(Some(&long));
+    set.set_account(Some(label));
     pause.release();
     run.wait().await.unwrap();
     let call = calls_named(&h, &t, "n__w").await.remove(0);

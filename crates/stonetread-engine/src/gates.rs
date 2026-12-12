@@ -103,12 +103,17 @@ fn joined(mut ask: Ask, other: &Ask, input: bool) -> Decision {
     }
 }
 
-/// A grant matched by lookup already has the right scope, account and requester.
+/// Keep target matching explicit even for a custom Store that only checks the
+/// requester, scope and grant key. The stores treat an empty account as absent.
 pub(crate) fn grant_covers(
+    account: Option<&str>,
     joint: bool,
     offer: &stonetread_core::RememberOffer,
     grant: &stonetread_core::Grant,
 ) -> bool {
+    if grant.account.as_deref().unwrap_or_default() != account.unwrap_or_default() {
+        return false;
+    }
     !joint
         || ((!grant.any_requester || offer.any_requester)
             && offer.expires_in.is_none_or(|ttl| {

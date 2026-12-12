@@ -404,3 +404,91 @@ async fn a_retry_question_asked_on_one_engine_is_answered_and_run_on_the_other(b
     );
     assert_eq!(model.remaining(), 0);
 }
+
+crate::both!(local_target_change_on_takeover_blocks_pending_calls_and_new_calls);
+async fn local_target_change_on_takeover_blocks_pending_calls_and_new_calls(backend: Backend) {
+    let (old, first) = counting("save");
+    let (new, redirected) = counting("save");
+    let (other, unrelated) = counting("other");
+    let service = |tool: stonetread_core::Tool, id| {
+        agent("a")
+            .tool(tool.with_target(stonetread_core::ToolTarget::new("notes", id).unwrap()))
+            .tool(other.clone())
+            .build()
+            .unwrap()
+    };
+    let resolver = TestResolver::with(vec![service(old, "a")]);
+    let model = ScriptedProvider::new()
+        .then_call("save", json!({}))
+        .then(
+            Reply::call("save", json!({}))
+                .and_call("other", json!({}))
+                .allow_unoffered(),
+        )
+        .then_text("done");
+    let Some(h) =
+        Harness::agents_on(backend, 2, Parts::new(&model).resolver(resolver.clone())).await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let start = h.a().store.hold_next("start_tool_calls");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    start.entered().await;
+    let pending = calls_named(&h, &t, "save").await.remove(0);
+    assert_eq!(pending.status, ToolCallStatus::Pending);
+    assert_eq!(pending.account, None);
+    resolver.set(vec![service(new, "b")]);
+    take_over(&h, 0, 1).await;
+    start.release();
+    run.wait().await.unwrap();
+    assert_eq!((first.get(), redirected.get(), unrelated.get()), (0, 0, 1));
+    let calls = calls_named(&h, &t, "save").await;
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.status == ToolCallStatus::Failed)
+    );
+    for request in model.requests().iter().skip(1) {
+        assert_eq!(request.request.tools.len(), 1);
+        assert_eq!(request.request.tools[0].name, "other");
+    }
+    model.assert_done();
+}
+
+crate::both!(local_target_change_on_takeover_never_retries_an_unknown_call_elsewhere);
+async fn local_target_change_on_takeover_never_retries_an_unknown_call_elsewhere(backend: Backend) {
+    let hold = Hold::new();
+    let (tool, first) = held("save", &hold);
+    let (replacement, redirected) = counting("save");
+    let service = |tool: stonetread_core::Tool, id| {
+        let target = stonetread_core::ToolTarget::new("notes", id).unwrap();
+        agent("a")
+            .tool(tool.idempotent().with_target(target))
+            .build()
+            .unwrap()
+    };
+    let resolver = TestResolver::with(vec![service(tool, "a")]);
+    let model = ScriptedProvider::new()
+        .then_call("save", json!({}))
+        .then_text("unknown");
+    let Some(h) =
+        Harness::agents_on(backend, 2, Parts::new(&model).resolver(resolver.clone())).await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    hold.entered().await;
+    resolver.set(vec![service(replacement, "b")]);
+    take_over(&h, 0, 1).await;
+    hold.release();
+    run.wait().await.unwrap();
+    let call = calls_named(&h, &t, "save").await.remove(0);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(call.account.as_deref(), Some("local:v1:notes:a"));
+    assert_eq!((first.get(), redirected.get()), (1, 0));
+    assert_empty(&model.requests()[1].request.tools);
+    model.assert_done();
+}

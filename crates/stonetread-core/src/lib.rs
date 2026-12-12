@@ -125,8 +125,8 @@ pub use store::{
 };
 pub use tool::{
     AllowedBy, Data, DataMap, Input, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolBuilder,
-    ToolCall, ToolCallStatus, ToolContext, ToolContextParts, ToolEvent, ToolHost, ToolOutput,
-    ToolPreparation, tools,
+    ToolCall, ToolCallStatus, ToolContext, ToolContextParts, ToolEvent, ToolGroup, ToolHost,
+    ToolMember, ToolOutput, ToolPreparation, ToolTarget, tools,
 };
 pub use toolset::{
     ToolAnnotations, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,

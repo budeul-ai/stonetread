@@ -163,7 +163,7 @@ pub(crate) async fn recheck(
         // An account label the store cannot hold cannot be judged.
         if current
             .account()
-            .is_some_and(|label| stonetread_core::limits::check_account(label).is_err())
+            .is_some_and(|label| stonetread_core::limits::check_toolset_account(label).is_err())
         {
             return Ok(refuse(
                 ToolCallStatus::Denied,
@@ -206,7 +206,17 @@ pub(crate) async fn recheck(
         let asked = made_by
             .and_then(|snapshot| snapshot.tools.iter().find(|spec| spec.name == exec.name))
             .map(|spec| &spec.parameters);
-        if changed_scope || asked != Some(current) {
+        // Compare both the stored row and the original snapshot. A missing
+        // binding on either side is meaningful when upgrading an existing run.
+        let target = made_by.and_then(|snapshot| snapshot.tool_targets.get(&exec.name));
+        let member = made_by.and_then(|snapshot| snapshot.tool_members.get(&exec.name));
+        if changed_scope
+            || exec.runs_on != RunsOn::Server
+            || asked != Some(current)
+            || target != exec.account.as_ref()
+            || target != live.snapshot.tool_targets.get(&exec.name)
+            || member != live.snapshot.tool_members.get(&exec.name)
+        {
             return Ok(refuse(
                 ToolCallStatus::Denied,
                 TOOL_CHANGED.to_owned(),
@@ -253,7 +263,9 @@ async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck, Exit> {
         };
         let grant = read(|| live.store().find_grant(&lookup)).await?;
         if grant
-            .filter(|grant| crate::gates::grant_covers(*joint, offer, grant))
+            .filter(|grant| {
+                crate::gates::grant_covers(exec.account.as_deref(), *joint, offer, grant)
+            })
             .map(|grant| grant.id)
             != exec.grant_id
         {

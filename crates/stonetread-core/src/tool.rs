@@ -23,6 +23,9 @@ use crate::id::{AgentKey, Author, ExecutionScope, MessageId, RunId, ToolCallId};
 use crate::model::ToolSpec;
 use crate::question::{PostedQuestion, Question};
 
+mod group;
+pub use group::{ToolGroup, ToolMember};
+
 /// Where a call runs, as SQL's `st_tool_calls.runs_on` spells it.
 #[derive(
     Debug,
@@ -188,7 +191,7 @@ pub struct ToolCall {
     /// A toolset tool's toolset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolset: Option<String>,
-    /// The label of the toolset account the call uses.
+    /// The remote account or the [`ToolTarget`] key of a local tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     /// The account's owner. Known when the call is gated; `None` when read back from the store.
@@ -229,7 +232,7 @@ impl ToolCall {
         self
     }
 
-    /// The label of the toolset account the call uses.
+    /// The remote account or the [`ToolTarget`] key of a local tool.
     #[must_use]
     pub fn account(mut self, account: impl Into<String>) -> Self {
         self.account = Some(account.into());
@@ -446,6 +449,9 @@ enum ToolKind {
 #[derive(Clone)]
 struct ToolInner {
     // Runtime-only metadata. No type IDs or application values enter ToolSpec.
+    membership: Option<Box<group::Membership>>,
+    target: Option<ToolTarget>,
+    target_conflict: bool,
     required_data: Vec<(TypeId, &'static str)>,
     binding: ArgumentBinding,
     argument_validator: Arc<OnceLock<crate::Result<jsonschema::Validator>>>,
@@ -461,8 +467,48 @@ struct ToolInner {
 
 #[derive(Clone)]
 enum ApprovalPrompt {
-    Question(String),
+    Question,
     Arguments { lead: String, order: Vec<String> },
+}
+
+/// The stable, non-secret identity of a local tool's execution destination.
+///
+/// Build the target and the client from the same immutable configuration. Include
+/// the account, tenant and resource IDs that select the destination. Never use
+/// credentials, mutable display names or untrusted model arguments. The key is
+/// stored with the run, approval questions and grants, outside the model schema.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ToolTarget(String);
+
+impl ToolTarget {
+    /// Reserved for local tools in the account column shared with remote toolsets.
+    pub(crate) const PREFIX: &str = "local:v1:";
+
+    /// Creates a target such as `ToolTarget::new("github", "org-7/repo-42/user-3")`.
+    /// Service and slash-separated IDs accept ASCII letters, digits, `-`, `_`, `.`.
+    /// The full account key must fit [`crate::limits::MAX_ACCOUNT_LEN`].
+    pub fn new(service: &str, target: &str) -> crate::Result<Self> {
+        fn segment(value: &str) -> bool {
+            !matches!(value, "" | "." | "..")
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        }
+        if !segment(service) || !target.split('/').all(segment) {
+            return Err(crate::Error::invalid_argument(
+                "a tool target needs a service and slash-separated stable IDs using ASCII letters, digits, '-', '_' or '.'",
+            ));
+        }
+        let key = format!("{}{service}:{target}", Self::PREFIX);
+        crate::limits::check_account(&key)?;
+        Ok(Self(key))
+    }
+
+    /// The account label used to match this target in approvals and grants.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// A tool the server runs. Cheap to clone.
@@ -637,6 +683,9 @@ impl Tool {
     fn new(name: String, description: String, input_schema: Value, kind: ToolKind) -> Self {
         Self {
             inner: Arc::new(ToolInner {
+                membership: None,
+                target: None,
+                target_conflict: false,
                 required_data: Vec::new(),
                 binding: ArgumentBinding::Schema,
                 argument_validator: Arc::default(),
@@ -649,6 +698,46 @@ impl Tool {
                 idempotent: false,
             }),
         }
+    }
+
+    /// Bind this tool once to its execution destination. Repeating the same binding is
+    /// safe. A different binding makes agent construction fail, even after regrouping.
+    #[must_use]
+    pub fn with_target(mut self, target: ToolTarget) -> Self {
+        self.bind_target(target);
+        self
+    }
+
+    fn bind_target(&mut self, target: ToolTarget) {
+        let inner = Arc::make_mut(&mut self.inner);
+        if let Some(original) = &inner.target {
+            // The service closure still points at its original destination. Never let
+            // another label redirect its approval, or A -> B -> A hide the conflict.
+            inner.target_conflict |= *original != target;
+        } else {
+            inner.target = Some(target);
+        }
+    }
+
+    pub(crate) fn check_target(&self) -> crate::Result<()> {
+        if self.ask_user_wait().is_some() && (self.member().is_some() || self.target().is_some()) {
+            return Err(crate::Error::invalid_argument(
+                "the built-in ask_user must be registered separately without a local target",
+            ));
+        }
+        if self.inner.target_conflict {
+            return Err(crate::Error::invalid_argument(format!(
+                "tool `{}` has conflicting execution targets",
+                self.name()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The local execution destination, if this tool has one.
+    #[must_use]
+    pub fn target(&self) -> Option<&ToolTarget> {
+        self.inner.target.as_ref()
     }
 
     /// Require a value of type `T` in the Runtime's data. The tool macro
@@ -695,7 +784,7 @@ impl Tool {
     pub fn approval(mut self) -> Self {
         let paragraph = first_paragraph(&self.inner.description);
         let approval = if paragraph.is_empty() {
-            ApprovalPrompt::Question(crate::toolset::run_question(&self.inner.name))
+            ApprovalPrompt::Question
         } else {
             ApprovalPrompt::Arguments {
                 lead: paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned(),
@@ -882,7 +971,7 @@ impl Tool {
             && let Some(prompt) = &self.inner.approval
         {
             let message = match prompt {
-                ApprovalPrompt::Question(text) => text.clone(),
+                ApprovalPrompt::Question => crate::toolset::run_question(self.name()),
                 ApprovalPrompt::Arguments { lead, order } => {
                     approval_message(lead, order, arguments, |name, value| {
                         value.is_null() && self.null_uses_default(name)
@@ -1577,6 +1666,35 @@ mod tests {
     use super::*;
     use crate::agent::Agent;
 
+    #[test]
+    fn tool_targets_are_unambiguous_and_do_not_change_the_model_schema() {
+        let target = ToolTarget::new("github", "org-7/repo-42/user-3").unwrap();
+        assert_eq!(target.as_str(), "local:v1:github:org-7/repo-42/user-3");
+        assert!(crate::limits::check_toolset_account(target.as_str()).is_err());
+        let plain = send_mail();
+        let bound = plain.clone().with_target(target.clone());
+        assert_eq!(bound.target(), Some(&target));
+        assert_eq!(plain.target(), None);
+        assert_eq!(bound.spec(), plain.spec());
+        for bad in [
+            "",
+            " ",
+            "x:y",
+            "user name",
+            "/x",
+            "x/",
+            "x//y",
+            "x/../y",
+            "x?",
+        ] {
+            assert!(ToolTarget::new("svc", bad).is_err(), "{bad}");
+            assert!(ToolTarget::new(bad, "id").is_err(), "{bad}");
+        }
+        let max = crate::limits::MAX_ACCOUNT_LEN - "local:v1:svc:".len();
+        assert!(ToolTarget::new("svc", &"x".repeat(max)).is_ok());
+        assert!(ToolTarget::new("svc", &"x".repeat(max + 1)).is_err());
+    }
+
     fn context(data: DataMap) -> ToolContext {
         ToolContext::new(ToolContextParts {
             requested_by: Some(Author::user("1")),
@@ -1935,5 +2053,8 @@ mod tests {
             .approval();
         let gate = tool.check(&json!({ "path": "/tmp" }), &context(DataMap::new()));
         assert_eq!(gate, PermissionDecision::approval("Run wipe?"));
+        let grouped = ToolGroup::new("files", "File operations", vec![tool]).into_tools();
+        let gate = grouped[0].check(&json!({ "path": "/tmp" }), &context(DataMap::new()));
+        assert_eq!(gate, PermissionDecision::approval("Run files__wipe?"));
     }
 }

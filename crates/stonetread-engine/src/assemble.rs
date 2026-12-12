@@ -221,6 +221,16 @@ fn conflict(message: String) -> Exit {
     Exit::Failed(Error::new(ErrorCode::ToolNameConflict, message))
 }
 
+/// A takeover can attach fresh code but cannot redirect a local call. Even
+/// pending calls that have never reached a gate are pinned by the snapshot.
+fn matches_local_binding(tool: &Tool, spec: &ToolSpec, snapshot: &AgentSnapshot) -> bool {
+    let target = tool.target().map(stonetread_core::tool::ToolTarget::as_str);
+    let member = tool.member();
+    target == snapshot.tool_targets.get(&spec.name).map(String::as_str)
+        && member == snapshot.tool_members.get(&spec.name)
+        && ((target.is_none() && member.is_none()) || tool.input_schema() == &spec.parameters)
+}
+
 /// The table of a snapshot, with the code of `agent` (at a takeover, "not
 /// attached" for what the agent no longer has). The client tools are the snapshot's, resolved
 /// at the run's start (step 7b).
@@ -243,16 +253,24 @@ pub(crate) fn build_table(
             skills::READ_SKILL if has_skills => CallKind::ReadSkill,
             skills::READ_SKILL_FILE if has_skills => CallKind::ReadSkillFile,
             name => match code.get(name) {
-                Some(tool) => match tool.ask_user_wait() {
-                    Some(wait) => CallKind::AskUser { wait },
-                    None => CallKind::Server((*tool).clone()),
-                },
-                None => CallKind::Missing,
+                Some(tool) if matches_local_binding(tool, spec, snapshot) => {
+                    match tool.ask_user_wait() {
+                        Some(wait) => CallKind::AskUser { wait },
+                        None => CallKind::Server((*tool).clone()),
+                    }
+                }
+                _ => CallKind::Missing,
             },
         };
         kinds.insert(spec.name.clone(), kind);
     }
-    let mut offered = snapshot.tools.clone();
+    // Reserve an unavailable name against client and toolset shadowing.
+    let mut offered: Vec<_> = snapshot
+        .tools
+        .iter()
+        .filter(|spec| !matches!(kinds.get(&spec.name), Some(CallKind::Missing)))
+        .cloned()
+        .collect();
     let toolsets: HashMap<String, Arc<dyn Toolset>> = agent
         .toolsets()
         .iter()
@@ -376,7 +394,11 @@ pub(crate) fn check_tool_data(
 ) -> Result<(), String> {
     for tool in agent.tools() {
         if let Some(required) = tool.missing_data(data)
-            && snapshot.is_none_or(|old| old.tools.iter().any(|spec| spec.name == tool.name()))
+            && snapshot.is_none_or(|old| {
+                old.tools
+                    .iter()
+                    .any(|spec| spec.name == tool.name() && matches_local_binding(tool, spec, old))
+            })
         {
             return Err(format!(
                 "agent `{}` tool `{}` requires Runtime data of type `{required}`",
@@ -454,19 +476,21 @@ fn check_snapshot(snapshot: &AgentSnapshot) -> Result<(), Exit> {
 /// and a server's opaque listing revision do not affect the set the model can call.
 fn same_exposure(
     current: &SkillSnapshot,
-    tools: &[ToolSpec],
-    sets: &[ToolsetSnapshot],
+    snapshot: &AgentSnapshot,
     prior: &SkillSnapshot,
     parent: &AgentSnapshot,
 ) -> bool {
+    let sets = &snapshot.toolsets;
     current.description == prior.description
         && current.tools.len() == prior.tools.len()
         && current.tools.iter().all(|name| {
             if !prior.tools.contains(name) {
                 return false;
             }
-            if let Some(tool) = tools.iter().find(|tool| &tool.name == name) {
-                return parent.tools.iter().any(|previous| previous == tool);
+            if let Some(tool) = snapshot.tools.iter().find(|tool| &tool.name == name) {
+                return snapshot.tool_targets.get(name) == parent.tool_targets.get(name)
+                    && snapshot.tool_members.get(name) == parent.tool_members.get(name)
+                    && parent.tools.iter().any(|previous| previous == tool);
             }
             if parent.tools.iter().any(|tool| &tool.name == name) {
                 return false;
@@ -612,12 +636,13 @@ async fn continuation_tools(
             let Some(prior) = parent.skills.iter().find(|s| s.name == source.name()) else {
                 continue;
             };
-            let Some(now) = snapshot.skills.iter_mut().find(|s| s.name == source.name()) else {
+            let Some(index) = snapshot.skills.iter().position(|s| s.name == source.name()) else {
                 continue;
             };
-            if !same_exposure(now, &snapshot.tools, &snapshot.toolsets, prior, &parent) {
+            if !same_exposure(&snapshot.skills[index], snapshot, prior, &parent) {
                 continue;
             }
+            let now = &mut snapshot.skills[index];
             let Some(expected) = activation_fingerprint(store, &asking, prior, seq).await? else {
                 continue;
             };
@@ -813,7 +838,7 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
     let mut snapshots = Vec::new();
     for toolset in agent.toolsets() {
         if let Some(label) = toolset.account()
-            && let Err(error) = stonetread_core::limits::check_account(label)
+            && let Err(error) = stonetread_core::limits::check_toolset_account(label)
         {
             return Err(setup_failed(format!(
                 "the toolset `{}` has an account label the store cannot hold: {error}",
@@ -962,13 +987,34 @@ fn setup_failed(message: String) -> Exit {
     Exit::Failed(Error::new(ErrorCode::AgentSetupFailed, message))
 }
 
-/// The specs of the server tools, with the skill tools when the agent has skills.
-fn tool_specs(agent: &Agent) -> Vec<ToolSpec> {
-    let mut specs: Vec<ToolSpec> = agent.tools().iter().map(Tool::spec).collect();
-    if !agent.skills().is_empty() {
-        specs.extend(skills::specs());
+/// Snapshot specs, membership and targets together so an unselected skill candidate
+/// leaves no traces in the run, even when a later worker has a different candidate pool.
+fn snapshot_local_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
+    for tool in agent.tools() {
+        let name = tool.name();
+        if agent.is_skill_candidate(name, None)
+            && !snapshot
+                .skills
+                .iter()
+                .any(|skill| owns_tool(skill, name, None))
+        {
+            continue;
+        }
+        snapshot.tools.push(tool.spec());
+        if let Some(member) = tool.member() {
+            snapshot
+                .tool_members
+                .insert(name.to_owned(), member.clone());
+        }
+        if let Some(target) = tool.target() {
+            snapshot
+                .tool_targets
+                .insert(name.to_owned(), target.as_str().to_owned());
+        }
     }
-    specs
+    if !agent.skills().is_empty() {
+        snapshot.tools.extend(skills::specs());
+    }
 }
 
 /// How the run compacts, with the code (2.11.2): the run's policy, and for a custom one the code
@@ -1140,7 +1186,9 @@ pub(crate) async fn assemble(
             model: stored_model(&model),
             params: agent.params().clone(),
             instructions,
-            tools: tool_specs(&agent),
+            tools: Vec::new(),
+            tool_members: BTreeMap::new(),
+            tool_targets: BTreeMap::new(),
             skills,
             preloaded_skill_bodies: preloaded,
             picked_skill_bodies: picked,
@@ -1151,15 +1199,7 @@ pub(crate) async fn assemble(
             read_messages_while_running: agent.read_messages_while_running(),
             client_tools: Vec::new(),
         };
-        // Unselected pool members must never enter the stored model-facing declarations:
-        // a later worker may resolve an agent with a different pool.
-        snapshot.tools.retain(|tool| {
-            !agent.is_skill_candidate(&tool.name, None)
-                || snapshot
-                    .skills
-                    .iter()
-                    .any(|skill| owns_tool(skill, &tool.name, None))
-        });
+        snapshot_local_tools(&agent, &mut snapshot);
         for set in &mut snapshot.toolsets {
             if agent.is_skill_candidate("", Some(&set.name)) {
                 set.tools.retain(|tool| {

@@ -912,3 +912,61 @@ async fn a_result_event_says_who_let_the_call_through() {
         assert_eq!((message.allowed_by, message.approved_by), (None, None));
     }
 }
+
+crate::both!(a_remembered_approval_covers_only_the_same_local_target);
+async fn a_remembered_approval_covers_only_the_same_local_target(backend: Backend) {
+    let service = |id| {
+        let (tool, calls) = push();
+        let target = stonetread_core::ToolTarget::new("github", id).unwrap();
+        (
+            agent("a").tool(tool.with_target(target)).build().unwrap(),
+            calls,
+        )
+    };
+    let (a, calls_a) = service("org-7/actor-a");
+    let (b, calls_b) = service("org-7/actor-b");
+    let model = ScriptedProvider::new()
+        .then(push_to("feature"))
+        .then(push_to("fix"))
+        .then_text("done")
+        .then(push_to("fix"));
+    let resolver = TestResolver::with(vec![a]);
+    let Some(h) =
+        Harness::agents_on(backend, 1, Parts::new(&model).resolver(resolver.clone())).await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let asks = interrupts(&run_as(&h, &t, "a", Some(&minsu())).await);
+    let approval = Answer::approve(&asks[0].id).remember(Remember::Thread);
+    h.a()
+        .engine
+        .answer(&t, vec![approval], &minsu())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(calls_a.get(), 2);
+    let records = calls_named(&h, &t, "push").await;
+    assert_eq!(records[1].allowed_by, Some(AllowedBy::Grant));
+    let grants = h
+        .a()
+        .engine
+        .grants(&GrantQuery::new().granted_by(minsu()))
+        .await
+        .unwrap();
+    assert_eq!(
+        grants[0].account.as_deref(),
+        Some("local:v1:github:org-7/actor-a")
+    );
+    assert_eq!(records[1].account, grants[0].account);
+    resolver.set(vec![b]);
+    let again = interrupts(&run_as(&h, &t, "a", Some(&minsu())).await);
+    assert_eq!(
+        again[0].account.as_deref(),
+        Some("local:v1:github:org-7/actor-b")
+    );
+    assert_eq!(calls_b.get(), 0);
+    model.assert_done();
+}

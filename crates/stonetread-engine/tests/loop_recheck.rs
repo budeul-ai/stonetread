@@ -1061,3 +1061,51 @@ async fn a_failed_carrier_writes_an_answered_ask_user_and_an_approved_retry() {
     );
     assert_eq!(model.remaining(), 0);
 }
+
+crate::both!(local_target_cannot_be_changed_added_or_dropped_after_approval);
+async fn local_target_cannot_be_changed_added_or_dropped_after_approval(backend: Backend) {
+    let model = ScriptedProvider::new();
+    let resolver = TestResolver::with(Vec::new());
+    let Some(h) =
+        Harness::agents_on(backend, 1, Parts::new(&model).resolver(resolver.clone())).await
+    else {
+        return;
+    };
+    for (index, (first, next)) in [(Some("a"), Some("b")), (Some("a"), None), (None, Some("b"))]
+        .into_iter()
+        .enumerate()
+    {
+        let service = |target: Option<&str>| {
+            let (mail, sent) = send_mail();
+            let tool = match target {
+                Some(id) => mail.with_target(stonetread_core::ToolTarget::new("mail", id).unwrap()),
+                None => mail,
+            };
+            (agent("a").tool(tool).build().unwrap(), sent)
+        };
+        let (before, original) = service(first);
+        let (after, replacement) = service(next);
+        let t = thread(&format!("scope-{index}"));
+        resolver.set(vec![before]);
+        model.queue(mail_call());
+        model.queue(Reply::text("다시 확인해 주세요."));
+        let asks = interrupted(&h, &t, "a").await;
+        let expected = first.map(|id| format!("local:v1:mail:{id}"));
+        assert_eq!(asks[0].account, expected);
+        assert_eq!(asks[0].account_owner, None);
+        resolver.set(vec![after]);
+        carried(&h, &t, vec![Answer::approve(&asks[0].id)], &minsu()).await;
+        let call = calls_named(&h, &t, "send_mail").await.remove(0);
+        assert_eq!(call.account, expected);
+        assert_eq!(call.status, ToolCallStatus::Denied);
+        assert_eq!((original.get(), replacement.get()), (0, 0));
+    }
+    for request in model.requests() {
+        assert!(
+            !serde_json::to_string(&request.request)
+                .unwrap()
+                .contains("local:v1:")
+        );
+    }
+    model.assert_done();
+}

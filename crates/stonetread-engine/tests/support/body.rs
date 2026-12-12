@@ -204,6 +204,8 @@ pub fn snapshot(key: &AgentKey) -> AgentSnapshot {
         params: ModelParams::default(),
         instructions: Vec::new(),
         tools: Vec::new(),
+        tool_targets: std::collections::BTreeMap::new(),
+        tool_members: std::collections::BTreeMap::new(),
         skills: Vec::new(),
         preloaded_skill_bodies: Vec::new(),
         picked_skill_bodies: Vec::new(),
