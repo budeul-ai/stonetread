@@ -28,8 +28,7 @@ pub(super) enum Authorization {
 }
 
 impl Authorization {
-    pub(super) fn from_waiting(waiting: &Waiting) -> Option<Self> {
-        let answered = waiting.latest(QuestionStatus::Answered)?;
+    pub(super) fn from_waiting(waiting: &Waiting, answered: &QuestionRecord) -> Option<Self> {
         if let Some(saved) = &answered.body.authorization_fingerprint {
             return Some(Self::Checked(saved.clone()));
         }

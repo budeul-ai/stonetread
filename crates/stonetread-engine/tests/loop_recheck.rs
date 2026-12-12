@@ -172,7 +172,7 @@ fn page_call() -> Reply {
     Reply::call("notion__create_page", json!({"title": "회의록"}))
 }
 
-/// r1 asks for a toolset call (owner jiyoung), `change` runs, jiyoung approves, r2 carries it.
+/// Apply `change` before the original owner or requester answers the toolset question.
 async fn toolset_after(
     toolset: &TestToolset,
     resolver_then: Option<Agent>,
@@ -189,13 +189,8 @@ async fn toolset_after(
     if let Some(agent) = resolver_then {
         resolver.set(vec![agent]);
     }
-    carried(
-        &h,
-        &t,
-        vec![Answer::approve(asks[0].id.clone())],
-        &person("jiyoung"),
-    )
-    .await;
+    let by = asks[0].account_owner.clone().unwrap_or_else(minsu);
+    carried(&h, &t, vec![Answer::approve(&asks[0].id)], &by).await;
     (h, t, model)
 }
 
@@ -283,6 +278,34 @@ async fn e9_a_changed_account_is_toolset_account_changed() {
     )
     .await;
     assert_empty(&toolset.calls());
+}
+
+#[tokio::test]
+async fn the_same_account_label_requires_the_same_approving_owner_id() {
+    let unowned = || {
+        TestToolset::new("notion", vec![toolset_tool("create_page", &["title"])])
+            .account("jiyoung@acme")
+    };
+    for (before, after) in [
+        (notion(), unowned().owner(person("other"))),
+        (notion(), unowned()),
+        (unowned(), notion()),
+    ] {
+        let replacement = agent("a").toolset(after.clone()).build().unwrap();
+        let (h, t, model) = toolset_after(&before, Some(replacement), |_| {}).await;
+        let call = calls_named(&h, &t, "notion__create_page").await.remove(0);
+        assert_eq!(call.status, ToolCallStatus::Denied);
+        assert!(result_of(&model, 1, &call.tool_call_id).contains("TOOLSET_ACCOUNT_CHANGED"));
+        assert_empty(&before.calls());
+        assert_empty(&after.calls());
+        model.assert_done();
+    }
+
+    let renamed = unowned().owner(person("jiyoung").name("New display name"));
+    let replacement = agent("a").toolset(renamed.clone()).build().unwrap();
+    let (_, _, model) = toolset_after(&notion(), Some(replacement), |_| {}).await;
+    assert_eq!(renamed.calls().len(), 1);
+    model.assert_done();
 }
 
 #[tokio::test]

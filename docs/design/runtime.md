@@ -535,7 +535,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 | --- | --- | --- |
 | 1 | 도구가 지금도 그 Agent에 붙어 있는가 | 서버의 Tool이면 거절("이 도구는 더 없다"). Toolset 도구면 `TOOLSET_TOOL_CHANGED`로 거절한다. 그 run이 그 Toolset의 목록을 읽지 못했으면 아무것도 보낼 수 없으므로 `TOOLSET_UNAVAILABLE`이고 호출은 `failed`다 |
 | 2 | 입력 스키마와 Skill 연결이 유지되는가. 로컬 도구라면 실행 대상과 해당 멤버 정보도 같은가 | 로컬 도구는 변경을 이유로 거절한다. 외부 도구는 `TOOLSET_TOOL_CHANGED`로 거절한다 |
-| 3 | Toolset의 계정이 질문에 보여 준 계정과 같은가 | 거절: `TOOLSET_ACCOUNT_CHANGED`. 아무것도 보내지 않는다 |
+| 3 | Toolset의 계정과 소유자 ID가 승인 질문에 기록된 값과 같은가 | 거절: `TOOLSET_ACCOUNT_CHANGED`. 아무것도 보내지 않는다 |
 | 4 | 저장된 인자로 Tool 또는 Toolset의 정책과 앱 정책을 다시 적용할 때 거절되는가 | 거절 시 해당 정책이 반환한 사유 |
 
 다시 볼 때의 거절은 `denied`이고 이유는 `error`에 있다. `TOOLSET_UNAVAILABLE`만 `failed`다.

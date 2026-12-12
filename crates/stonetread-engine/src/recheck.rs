@@ -172,8 +172,9 @@ pub(crate) async fn recheck(
                 None,
             ));
         }
-        // 3. The same account, byte for byte.
-        if exec.account.as_deref() != current.account() {
+        // 3. The same account label and owner. Author equality compares only IDs.
+        let owner = current.account_owner();
+        if exec.account.as_deref() != current.account() || exec.owner.as_ref() != owner {
             return Ok(refuse(
                 ToolCallStatus::Denied,
                 toolset_error(ErrorCode::ToolsetAccountChanged, TOOLSET_ACCOUNT_CHANGED),
@@ -181,6 +182,7 @@ pub(crate) async fn recheck(
                 Some(ErrorCode::ToolsetAccountChanged),
             ));
         }
+        exec.owner = owner.cloned();
         if !matches!(exec.kind, CallKind::Toolset { .. }) {
             return Ok(toolset_changed());
         }

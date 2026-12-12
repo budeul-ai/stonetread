@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use stonetread_core::{
-    AllowedBy, Ask, Author, GrantId, GrantQuery, Message, MessageId, QuestionKind, RunEvent, RunId,
-    RunRecord, RunsOn, ToolCallId, ToolCallRecord, ToolCallStart, ToolCallStatus, ToolCallUpdate,
-    ToolContext, ToolContextParts, ToolHost, ToolPreparation, split_toolset_tool,
+    AllowedBy, Ask, Author, GrantId, GrantQuery, Message, MessageId, QuestionKind, QuestionStatus,
+    RunEvent, RunId, RunRecord, RunsOn, ToolCallId, ToolCallRecord, ToolCallStart, ToolCallStatus,
+    ToolCallUpdate, ToolContext, ToolContextParts, ToolHost, ToolPreparation, split_toolset_tool,
 };
 
 use crate::assemble::CallKind;
@@ -120,7 +120,7 @@ pub(crate) struct Exec {
     pub(crate) approved_by: Option<Author>,
     input: Option<Value>,
     pub(crate) account: Option<String>,
-    owner: Option<Author>,
+    pub(crate) owner: Option<Author>,
     pub(crate) toolset: Option<String>,
     /// For a grant start: the question to ask when the grant is gone (`input`, the ask).
     ask: Option<(bool, Ask)>,
@@ -200,8 +200,13 @@ impl Exec {
         );
         exec.allowed_by = call.allowed_by.unwrap_or(AllowedBy::Gate);
         exec.grant_id = call.grant_id;
-        if call.status == ToolCallStatus::Approved || exec.allowed_by == AllowedBy::Approval {
-            exec.authorization = Authorization::from_waiting(waiting);
+        if (call.status == ToolCallStatus::Approved || exec.allowed_by == AllowedBy::Approval)
+            && let Some(answered) = waiting.latest(QuestionStatus::Answered)
+        {
+            // The tool call itself stores only the account label. The question also records
+            // the identity that was entitled to approve the call at the time.
+            exec.owner.clone_from(&answered.body.account_owner);
+            exec.authorization = Authorization::from_waiting(waiting, answered);
         }
         exec.retries = call.retries;
         exec.said = carrying::said(call).map(str::to_owned);
