@@ -8,7 +8,7 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use futures::future::{BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
@@ -304,7 +304,8 @@ impl From<Value> for ToolOutput {
 /// Use a single `Input<T>` after the optional context. Derive `serde::Deserialize` and
 /// `schemars::JsonSchema` on the application type `T`. The model sees the fields of `T` at
 /// the root. A gate receives `&T`. Deserialization and defaults must be deterministic:
-/// the engine can check an input again after a pause or on a different worker.
+/// a gate and its body share one value per attempt, but approval, retry and takeover
+/// rebind the stored arguments on the worker that will run the tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input<T>(pub T);
 
@@ -318,7 +319,10 @@ impl<T> std::ops::Deref for Input<T> {
 
 impl<T: serde::de::DeserializeOwned> Input<T> {
     fn read(value: &Value) -> crate::Result<Self> {
-        serde_path_to_error::deserialize(value)
+        // A custom Deserialize or default is application code. Do not unwind through
+        // the run supervisor or include a potentially sensitive panic payload.
+        std::panic::catch_unwind(|| serde_path_to_error::deserialize(value))
+            .map_err(|_| crate::Error::invalid_argument("the tool input deserializer panicked"))?
             .map(Self)
             .map_err(|err| {
                 crate::Error::invalid_argument(format!(
@@ -330,6 +334,30 @@ impl<T: serde::de::DeserializeOwned> Input<T> {
     }
 }
 
+// Schemars marks f32 as a number with the advisory format "float". Serde
+// otherwise rounds large finite JSON numbers to infinity before the gate sees them.
+fn bound_floats(schema: &mut schemars::Schema) {
+    schemars::transform::transform_subschemas(&mut bound_floats, schema);
+    if let Some(fields) = schema.as_object_mut()
+        && fields.get("format").and_then(Value::as_str) == Some("float")
+    {
+        let min = f64::from(f32::MIN);
+        let max = f64::from(f32::MAX);
+        if fields
+            .get("minimum")
+            .is_none_or(|v| v.as_f64().is_some_and(|n| n < min))
+        {
+            fields.insert("minimum".into(), Value::from(min));
+        }
+        if fields
+            .get("maximum")
+            .is_none_or(|v| v.as_f64().is_some_and(|n| n > max))
+        {
+            fields.insert("maximum".into(), Value::from(max));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ArgumentBinding {
     /// A raw function taking a JSON value.
@@ -337,7 +365,7 @@ enum ArgumentBinding {
     /// Legacy typed functions (including Python) validate in their own binder.
     Custom,
     /// A single Rust input must satisfy both its schema and its Serde type.
-    Input(fn(&Value) -> crate::Result<()>),
+    Input(fn(&Value, &ToolPreparation) -> crate::Result<()>),
 }
 
 type CallFn =
@@ -414,9 +442,16 @@ impl ToolBuilder {
         F: Fn(ToolContext, Input<T>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ToolResult<ToolOutput>> + Send + 'static,
     {
-        let call: Arc<CallFn> = Arc::new(move |cx, value| match Input::<T>::read(&value) {
-            Ok(input) => function(cx, input).boxed(),
-            Err(error) => futures::future::ready(Err(ToolError::new(error.message()))).boxed(),
+        let call: Arc<CallFn> = Arc::new(move |cx, _| {
+            let input = cx
+                .preparation()
+                .input::<T>()
+                .and_then(|mut slot| slot.take());
+            match input {
+                Some(input) => function(cx, input).boxed(),
+                None => futures::future::ready(Err(ToolError::new("missing prepared tool input")))
+                    .boxed(),
+            }
         });
         let mut tool = Tool::new(
             self.name,
@@ -424,12 +459,20 @@ impl ToolBuilder {
             schemars::schema_for!(T).to_value(),
             ToolKind::Function(call),
         );
-        Arc::make_mut(&mut tool.inner).binding =
-            ArgumentBinding::Input(|value| Input::<T>::read(value).map(drop));
+        Arc::make_mut(&mut tool.inner).binding = ArgumentBinding::Input(|value, preparation| {
+            let input = Input::<T>::read(value)?;
+            preparation
+                .0
+                .set(PreparedArguments::Input(Box::new(Mutex::new(Some(input)))))
+                .map_err(|_| crate::Error::invalid_argument("the tool input was already bound"))
+        });
         if let Some(gate) = gate {
-            tool = tool.gate(move |value, cx| match Input::<T>::read(value) {
-                Ok(input) => gate(&input, cx),
-                Err(error) => PermissionDecision::deny(error.message()),
+            tool = tool.gate(move |_, cx| {
+                let slot = cx.preparation().input::<T>();
+                match slot.as_deref().and_then(Option::as_ref) {
+                    Some(input) => gate(input, cx),
+                    None => PermissionDecision::deny("missing prepared tool input"),
+                }
             });
         }
         tool
@@ -557,7 +600,16 @@ impl Tool {
     fn validator(&self) -> crate::Result<&jsonschema::Validator> {
         self.inner
             .argument_validator
-            .get_or_init(|| crate::limits::compile_schema(self.input_schema()))
+            .get_or_init(|| {
+                if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+                    // Preserve the published schema and its snapshot for approval rechecks.
+                    let mut schema = schemars::Schema::try_from(self.input_schema().clone())
+                        .map_err(|_| crate::Error::invalid_argument("invalid tool input schema"))?;
+                    bound_floats(&mut schema);
+                    return crate::limits::compile_schema(schema.as_value());
+                }
+                crate::limits::compile_schema(self.input_schema())
+            })
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -583,11 +635,33 @@ impl Tool {
     /// Checks arguments before the engine asks for approval. `Input<T>` must match its
     /// schema and deserialize, even for an approval-only tool without a gate.
     pub fn check_arguments(&self, arguments: &Value) -> crate::Result<()> {
+        if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+            return self.prepare_arguments(arguments, &ToolPreparation::default());
+        }
+        self.check_schema(arguments)
+    }
+
+    /// Bind one attempt before asking for permission. A resumed call gets a fresh slot.
+    #[doc(hidden)]
+    pub fn prepare_arguments(
+        &self,
+        arguments: &Value,
+        preparation: &ToolPreparation,
+    ) -> crate::Result<()> {
         self.check_schema(arguments)?;
-        if let ArgumentBinding::Input(check) = self.inner.binding {
-            check(arguments)?;
+        if let ArgumentBinding::Input(bind) = self.inner.binding {
+            bind(arguments, preparation)?;
         }
         Ok(())
+    }
+
+    fn ensure_arguments(&self, arguments: &Value, cx: &ToolContext) -> crate::Result<()> {
+        if matches!(self.inner.binding, ArgumentBinding::Input(_))
+            && matches!(cx.preparation().0.get(), Some(PreparedArguments::Input(_)))
+        {
+            return Ok(());
+        }
+        self.prepare_arguments(arguments, cx.preparation())
     }
 
     /// Whether it may be run again once when its result is unknown.
@@ -617,7 +691,17 @@ impl Tool {
     /// approval, then open; on a tie the `gate` function's answer is kept.
     #[must_use]
     pub fn check(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
-        if let Err(error) = self.check_arguments(arguments) {
+        if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+            return self.check_for_attempt(arguments, &cx.without_preparation());
+        }
+        self.check_for_attempt(arguments, cx)
+    }
+
+    /// Use the engine's binding when present, or validate again after resumption.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn check_for_attempt(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
+        if let Err(error) = self.ensure_arguments(arguments, cx) {
             return PermissionDecision::deny(error.message());
         }
         let from_gate = self
@@ -645,8 +729,22 @@ impl Tool {
         cx: ToolContext,
         arguments: Value,
     ) -> BoxFuture<'static, ToolResult<ToolOutput>> {
-        // The typed body binds its own input once, after this schema check.
-        if let Err(error) = self.check_schema(&arguments) {
+        let cx = if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+            cx.without_preparation()
+        } else {
+            cx
+        };
+        self.call_for_attempt(cx, arguments)
+    }
+
+    /// Consume the same input that the engine checked for this attempt.
+    #[doc(hidden)]
+    pub fn call_for_attempt(
+        &self,
+        cx: ToolContext,
+        arguments: Value,
+    ) -> BoxFuture<'static, ToolResult<ToolOutput>> {
+        if let Err(error) = self.ensure_arguments(&arguments, &cx) {
             return futures::future::ready(Err(ToolError::new(error.message()))).boxed();
         }
         match &self.inner.kind {
@@ -849,16 +947,30 @@ pub struct ToolContext {
 #[derive(Clone, Default)]
 pub struct ToolPreparation(Arc<OnceLock<PreparedArguments>>);
 
-struct PreparedArguments {
-    value: Box<dyn Any + Send + Sync>,
-    fingerprint: String,
+enum PreparedArguments {
+    // Input<T> belongs to one attempt. A Mutex lets a gate borrow a Send-only
+    // type synchronously and the body later take ownership without a clone.
+    Input(Box<dyn Any + Send + Sync>),
+    Adapter {
+        value: Box<dyn Any + Send + Sync>,
+        fingerprint: String,
+    },
 }
 
 impl ToolPreparation {
+    fn input<T: Send + 'static>(&self) -> Option<MutexGuard<'_, Option<Input<T>>>> {
+        let PreparedArguments::Input(slot) = self.0.get()? else {
+            return None;
+        };
+        slot.downcast_ref::<Mutex<Option<Input<T>>>>()?
+            .try_lock()
+            .ok()
+    }
+
     /// Store the arguments and their fingerprint once.
     pub fn set<T: Any + Send + Sync>(&self, value: T, fingerprint: String) -> bool {
         self.0
-            .set(PreparedArguments {
+            .set(PreparedArguments::Adapter {
                 value: Box::new(value),
                 fingerprint,
             })
@@ -868,13 +980,19 @@ impl ToolPreparation {
     /// The particular arguments the gate checked.
     #[must_use]
     pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.0.get()?.value.downcast_ref()
+        let PreparedArguments::Adapter { value, .. } = self.0.get()? else {
+            return None;
+        };
+        value.downcast_ref()
     }
 
     /// The durable fingerprint of the checked arguments.
     #[must_use]
     pub fn fingerprint(&self) -> Option<&str> {
-        self.0.get().map(|prepared| prepared.fingerprint.as_str())
+        let PreparedArguments::Adapter { fingerprint, .. } = self.0.get()? else {
+            return None;
+        };
+        Some(fingerprint)
     }
 }
 

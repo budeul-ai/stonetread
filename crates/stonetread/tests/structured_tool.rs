@@ -291,3 +291,172 @@ async fn an_approval_for_a_previous_schema_cannot_execute_the_new_dto() -> stone
     model.assert_done();
     Ok(())
 }
+
+#[derive(Deserialize, JsonSchema)]
+struct Measurements {
+    samples: Vec<Sample>,
+    wide: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Sample {
+    value: Option<f32>,
+    #[schemars(range(min = -1, max = 1))]
+    ratio: f32,
+}
+
+/// Read nested measurements.
+#[tool]
+async fn measure(Input(args): Input<Measurements>) -> ToolResult<String> {
+    let sample = &args.samples[0];
+    Ok(format!("{:?}:{}:{}", sample.value, sample.ratio, args.wide))
+}
+
+#[tokio::test]
+async fn nested_floats_keep_their_declared_schema_and_reject_overflow() {
+    let tool = measure();
+    let schema = &tool.input_schema()["$defs"]["Sample"]["properties"];
+    assert_eq!(schema["value"]["format"], "float");
+    assert!(schema["value"].get("maximum").is_none());
+    let cx = tool_context("assistant").build();
+    let input =
+        |value: Value, ratio: f32| json!({"samples":[{"value":value,"ratio":ratio}],"wide":1e40});
+    for n in [1e40, -1e40] {
+        let args = input(json!(n), 1.0);
+        assert!(
+            tool.check_arguments(&args)
+                .unwrap_err()
+                .message()
+                .contains("/samples/0/value")
+        );
+        assert!(matches!(
+            tool.check(&args, &cx),
+            PermissionDecision::Deny(_)
+        ));
+        assert!(tool.call(cx.clone(), args).await.is_err());
+    }
+    assert!(tool.check_arguments(&input(json!(0), 2.0)).is_err());
+    for value in [
+        Value::Null,
+        json!(f64::from(f32::MAX)),
+        json!(f64::from(f32::MIN)),
+    ] {
+        assert!(tool.call(cx.clone(), input(value, -1.0)).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_deserializer_fails_only_the_call() -> stonetread::Result<()> {
+    fn broken<'de, D: Deserializer<'de>>(_: D) -> Result<String, D::Error> {
+        panic!("private deserializer details")
+    }
+    #[derive(Deserialize, JsonSchema)]
+    struct Broken {
+        #[serde(deserialize_with = "broken")]
+        #[schemars(with = "String")]
+        name: String,
+    }
+    /// Read a name.
+    #[tool(approval)]
+    async fn read_name(Input(args): Input<Broken>) -> ToolResult<String> {
+        Ok(args.name)
+    }
+    let model = ScriptedProvider::new()
+        .then_call("read_name", json!({"name":"test"}))
+        .then_text("recovered");
+    let rt = runtime(
+        MemoryStore::new(),
+        model.clone(),
+        Calls::default(),
+        read_name(),
+    )
+    .await?;
+    let run = rt
+        .run(
+            RunRequest::new(ThreadId::generate(), "assistant")
+                .message(Message::user("read").author("user:1")),
+        )
+        .await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run.wait())
+        .await
+        .unwrap()?;
+    assert_eq!(result.text(), "recovered");
+    let requests = model.requests();
+    assert!(
+        requests[1]
+            .messages()
+            .iter()
+            .any(|msg| msg.text().contains("deserializer panicked"))
+    );
+    assert!(
+        !requests[1]
+            .messages()
+            .iter()
+            .any(|msg| msg.text().contains("private deserializer details"))
+    );
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_attempt_binds_once_and_a_resume_binds_again() -> stonetread::Result<()> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static READS: AtomicU8 = AtomicU8::new(0);
+    fn count_default() -> u8 {
+        READS.fetch_add(1, Ordering::SeqCst);
+        5
+    }
+    #[derive(Deserialize, JsonSchema)]
+    struct Page {
+        #[serde(default = "count_default")]
+        limit: u8,
+    }
+    fn gate(args: &Page, cx: &ToolContext) -> PermissionDecision {
+        cx.data::<Calls>()
+            .lock()
+            .unwrap()
+            .push(("gate", args.limit));
+        PermissionDecision::approval("read?")
+    }
+    /// Read one page.
+    #[tool(gate=gate)]
+    async fn page(cx: &ToolContext, Input(args): Input<Page>) -> ToolResult<String> {
+        cx.data::<Calls>()
+            .lock()
+            .unwrap()
+            .push(("body", args.limit));
+        Ok(args.limit.to_string())
+    }
+    let model = ScriptedProvider::new()
+        .then_call("page", json!({}))
+        .then_text("done");
+    let who = Author::user("sam");
+    let thread = ThreadId::generate();
+    let calls = Calls::default();
+    let rt = runtime(MemoryStore::new(), model.clone(), calls.clone(), page()).await?;
+    // Schema generation also asks Serde for the default. Count execution only.
+    READS.store(0, Ordering::SeqCst);
+    let run = rt
+        .run(
+            RunRequest::new(&thread, "assistant")
+                .message(Message::user("read").author(who.clone())),
+        )
+        .await?;
+    let Outcome::Interrupted(asks) = run.wait().await?.outcome else {
+        panic!("expected approval")
+    };
+    assert_eq!(READS.load(Ordering::SeqCst), 1);
+    let resumed = rt
+        .answer(&thread, [Answer::approve(&asks[0].id)], &who)
+        .await?;
+    assert_eq!(resumed.wait().await?.outcome, Outcome::Succeeded);
+    assert_eq!(READS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [("gate", 5), ("gate", 5), ("body", 5)]
+    );
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
