@@ -462,6 +462,13 @@ pub async fn g5_a_revoked_grant_stays_and_no_longer_matches(h: &Harness) {
         .unwrap();
     assert_eq!(kept.len(), 1);
     assert!(kept[0].revoked_at.is_some());
+    assert_eq!(
+        h.second
+            .grant_approver(&thread("t-3"), &granted.agent, granted.id)
+            .await
+            .unwrap(),
+        Some(granted.granted_by)
+    );
 }
 
 /// G6: purging a deleted thread removes its grants; a grant for every thread stays and no

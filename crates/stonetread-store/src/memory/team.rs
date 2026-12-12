@@ -61,6 +61,14 @@ impl TeamStore for MemoryStore {
                 {
                     return Err(error);
                 }
+                // Only a live writer may retry a revision conflict.
+                if let Some((run, attempt)) = origin {
+                    let row = world
+                        .scopes
+                        .get(&run.scope)
+                        .and_then(|s| s.rows.run(&run.run_id));
+                    crate::checks::team_writer(&record, row, attempt, now)?;
+                }
                 if world
                     .teams
                     .get(&record.root)
@@ -69,13 +77,6 @@ impl TeamStore for MemoryStore {
                     })
                 {
                     return Ok(false);
-                }
-                if let Some((run, attempt)) = origin {
-                    let row = world
-                        .scopes
-                        .get(&run.scope)
-                        .and_then(|s| s.rows.run(&run.run_id));
-                    crate::checks::team_writer(&record, row, attempt, now)?;
                 }
                 world.transact(&scope, now, |tx| {
                     if !news.is_empty() {

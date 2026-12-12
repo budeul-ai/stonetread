@@ -1465,6 +1465,14 @@ pub async fn sp1_a_standalone_parent_parks_carries_on_stops_and_is_purged(h: &Ha
     };
     assert_eq!(carrier.scope, scope);
     assert_eq!(carrier.continues.as_ref(), Some(&root));
+    assert_eq!(
+        h.second
+            .first_continuation(&scope, &carrier.agent, &root)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&carrier.run_id)
+    );
     let carrier_ref = RunRef::new(scope.clone(), carrier.run_id.clone());
     let StartOutcome::Started(running) = h
         .store

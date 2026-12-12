@@ -637,6 +637,19 @@ impl Store for MemoryStore {
         })
     }
 
+    fn grant_approver<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        grant_id: GrantId,
+    ) -> StoreFuture<'a, Option<Author>> {
+        Box::pin(async move {
+            scope.validate()?;
+            agent.validate()?;
+            Ok(self.with(|world, _| grants::grant_approver(world, scope, agent, grant_id)))
+        })
+    }
+
     fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
         Box::pin(async move {
             query.validate()?;
@@ -806,6 +819,20 @@ impl Store for MemoryStore {
                 id.validate()?;
             }
             Ok(self.with(|world, _| reads::runs(world, query)))
+        })
+    }
+
+    fn first_continuation<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        asking: &'a RunId,
+    ) -> StoreFuture<'a, Option<RunId>> {
+        Box::pin(async move {
+            scope.validate()?;
+            agent.validate()?;
+            asking.validate()?;
+            Ok(self.with(|world, _| reads::first_continuation(world, scope, agent, asking)))
         })
     }
 
