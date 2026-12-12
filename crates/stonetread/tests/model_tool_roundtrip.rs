@@ -85,6 +85,57 @@ async fn truncated_arguments_are_counted_even_when_the_name_never_arrives() {
 }
 
 #[tokio::test]
+async fn arguments_before_the_name_replay_in_bounded_utf8_deltas() -> anyhow::Result<()> {
+    // One multibyte character straddles the 64 KiB split in the accumulated arguments.
+    let arguments = json!({"issue": "🌳".repeat(18_000)}).to_string();
+    let (a, b) = arguments.split_at(arguments.floor_char_boundary(arguments.len() / 2));
+    let mut stream = String::new();
+    for part in [a, b] {
+        let call = json!({"index": 0, "function": {"arguments": part}});
+        let chunk = json!({"choices": [{"delta": {"tool_calls": [call]}}]});
+        writeln!(stream, "data: {chunk}\n")?;
+    }
+    let name = json!({"index": 0, "function": {"name": "scheduled_day"}});
+    let last =
+        json!({"choices": [{"delta": {"tool_calls": [name]}, "finish_reason": "tool_calls"}]});
+    writeln!(stream, "data: {last}\n")?;
+    let respond = async |State(stream): State<String>, Json(body): Json<Value>| {
+        let data = if body["messages"].as_array().unwrap().last().unwrap()["role"] == "tool" {
+            let done = json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]});
+            format!("data: {done}\n\n")
+        } else {
+            stream
+        };
+        ([(header::CONTENT_TYPE, "text/event-stream")], data)
+    };
+    let app = Router::new()
+        .route("/chat/completions", post(respond))
+        .with_state(stream);
+    let (runtime, server) = fixture(app).await?;
+    let thread = ThreadId::generate();
+    let request = RunRequest::new(&thread, "assistant").message(Message::user("When?"));
+    let run = runtime.run(request).await?;
+    assert_eq!(
+        support::within("late name", run.wait()).await?.outcome,
+        Outcome::Succeeded
+    );
+    let mut frames = runtime
+        .subscribe(&thread, Subscribe::beginning().until_idle())
+        .await?;
+    let mut replayed = String::new();
+    while let Some(frame) = support::within("replay", frames.next()).await {
+        if let stonetread::agui::Event::ToolCallArgs(piece) = frame?.event {
+            assert!(piece.delta.len() <= 64 * 1024);
+            replayed.push_str(&piece.delta);
+        }
+    }
+    assert_eq!(replayed, arguments);
+    runtime.shutdown().await;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_and_tool_share_the_call_reference_across_http_turns() {
     let (seen, mut requests) = mpsc::unbounded_channel();
     let app = Router::new()

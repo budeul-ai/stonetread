@@ -33,7 +33,7 @@ User = Annotated[Author, Depends(current_user)]
 
 
 class Slot(BaseModel, frozen=True):
-    room: Literal["한강", "노들"]
+    room: Literal["한강", "버들"]
     day: date
     hour: int = Field(ge=9, le=17)
 

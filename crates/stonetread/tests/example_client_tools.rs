@@ -34,7 +34,7 @@ async fn client_tools_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread
         .build();
 
     let run = runtime
-        .run(RunRequest::new(&thread, "instance:nodeul")
+        .run(RunRequest::new(&thread, "instance:budeul")
             .message(Message::user("봄 행사 프로젝트 열어 줘").author("user:1"))
             .client_tools(vec![open_page])
             .requested_by(Author::user("1")))
@@ -46,7 +46,7 @@ async fn client_tools_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread
     let call = &result.client_tool_calls[0];
     assert_eq!(call.name, "open_page");
 
-    // 브라우저 대신 결과를 넘긴다. nodeul의 run이 줄에 서고, 그 handle이 돌아온다.
+    // 브라우저 대신 결과를 넘긴다. budeul의 run이 줄에 서고, 그 handle이 돌아온다.
     let next = runtime
         .submit_tool_results(&thread, vec![ClientToolResult::new(&call.id, "봄 행사 프로젝트 화면을 열었다")])
         .await?;
@@ -65,14 +65,14 @@ struct Setup {
 }
 
 impl Setup {
-    /// `instance:nodeul` with an approval tool `send`; the clock moves and the ticks are the
+    /// `instance:budeul` with an approval tool `send`; the clock moves and the ticks are the
     /// test's when `manual`.
     async fn new(provider: ScriptedProvider, manual: bool) -> Self {
         let clock = ClockOffset::new();
         let store = MemoryStore::with_clock(clock.clone());
         let mut builder = support::builder(&store, &provider)
             .agent(
-                Agent::builder("instance:nodeul")
+                Agent::builder("instance:budeul")
                     .model("scripted")
                     .tool(approval_tool("send"))
                     .build()
@@ -96,7 +96,7 @@ impl Setup {
         let run = self
             .runtime
             .run(
-                RunRequest::new(thread, "instance:nodeul")
+                RunRequest::new(thread, "instance:budeul")
                     .message(Message::user("봄 행사 열어 줘").author("user:1"))
                     .client_tools([client_tool("open_page")]),
             )
@@ -254,7 +254,7 @@ async fn an_approval_and_a_client_tool_in_one_step_carry_on_in_one_run() -> ston
     let result = s
         .runtime
         .run(
-            RunRequest::new(&thread, "instance:nodeul")
+            RunRequest::new(&thread, "instance:budeul")
                 .message(Message::user("보내고 열어 줘").author("user:1"))
                 .client_tools([client_tool("open_page")]),
         )
@@ -297,7 +297,7 @@ async fn the_client_tool_clock_does_not_run_while_an_interrupt_is_open() -> ston
     let thread = ThreadId::generate();
     s.runtime
         .run(
-            RunRequest::new(&thread, "instance:nodeul")
+            RunRequest::new(&thread, "instance:budeul")
                 .message(Message::user("보내고 열어 줘").author("user:1"))
                 .client_tools([client_tool("open_page")]),
         )
@@ -343,7 +343,7 @@ async fn a_client_tool_call_expires_after_client_tool_timeout() -> stonetread::R
     // The agent's next run reads it.
     s.runtime
         .run(
-            RunRequest::new(&thread, "instance:nodeul")
+            RunRequest::new(&thread, "instance:budeul")
                 .message(Message::user("열었어?").author("user:1")),
         )
         .await?

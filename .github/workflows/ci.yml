@@ -58,7 +58,13 @@ jobs:
           STONETREAD_REQUIRE_MYSQL: "1"
       # nextest does not run the examples in doc comments.
       - run: cargo test --locked --doc --workspace --exclude stonetread-py --all-features
-      - run: cargo deny check
+      - run: cargo deny --locked check
+      # Each Rust example is a standalone workspace with its own Cargo.lock.
+      - name: Audit example dependencies
+        run: |
+          for manifest in examples/*/Cargo.toml; do
+            cargo deny --locked --manifest-path "$manifest" --config "$GITHUB_WORKSPACE/deny.toml" check advisories
+          done
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"

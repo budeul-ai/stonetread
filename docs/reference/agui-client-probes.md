@@ -99,7 +99,7 @@ Rust 출력 재생은 Rust 구독 테스트가 내보낸 이벤트를 같은 Jav
 
 ## 재현 명령
 
-저장소 루트에서 실행한다. 두 테스트 모두 Node.js와 Rust 툴체인을 사용하며, 재생 테스트에는 `cargo nextest`가 필요하다. 기본값은 저장소 옆의 `../nodeul-web/node_modules`다. 다른 설치를 사용하려면 `WEB_NODE_MODULES`를 해당 `node_modules`의 절대 경로로 지정한다.
+저장소 루트에서 실행한다. 두 테스트 모두 Node.js와 Rust 툴체인을 사용하며, 재생 테스트에는 `cargo nextest`가 필요하다. 기본값은 저장소 옆의 `../agent-navigator-web/node_modules`다. 다른 설치를 사용하려면 `WEB_NODE_MODULES`를 해당 `node_modules`의 절대 경로로 지정한다.
 
 ```sh
 sh crates/stonetread-agui/tests/js/run-real.sh

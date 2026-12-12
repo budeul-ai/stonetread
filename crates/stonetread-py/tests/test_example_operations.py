@@ -102,7 +102,7 @@ async def operations_block_3(app: Any) -> AsyncIterator[None]:
 
 
 async def operations_block_5(start: RunStart, runtime: Runtime, thread: str) -> None:
-    # agent: Instances가 nodeul을 조립할 때. 화면에서 읽히는 속도로 쓴다.
+    # agent: Instances가 budeul을 조립할 때. 화면에서 읽히는 속도로 쓴다.
     Agent(
         start.agent,
         model="qwen3.7-plus",   # 모델이 없으면 Agent(..)가 받지 않는다
@@ -111,7 +111,7 @@ async def operations_block_5(start: RunStart, runtime: Runtime, thread: str) -> 
     )
 
     # run: 위젯의 버튼이 시작한 run. 사람이 글자가 나오는 것을 지켜보지 않는다.
-    await runtime.run(thread, "instance:nodeul", output_speed=OutputSpeed.unlimited())
+    await runtime.run(thread, "instance:budeul", output_speed=OutputSpeed.unlimited())
 
 
 def operations_block_6(start: RunStart) -> None:
@@ -242,7 +242,7 @@ async def test_shutdown_twice_is_fine() -> None:
 
 
 def test_the_policies_of_the_fragments_build() -> None:
-    start = run_start("instance:nodeul", "t-1")
+    start = run_start("instance:budeul", "t-1")
     operations_block_6(start)
     agent = Agent(start.agent, model="scripted", output_speed=OutputSpeed.chars_per_sec(40, max_lag=2.0))
     assert agent.output_speed == OutputSpeed.chars_per_sec(40, max_lag=2.0)

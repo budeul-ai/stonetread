@@ -27,6 +27,7 @@ pub(crate) struct Questions {
     translator: Arc<dyn EventTranslator>,
     may_answer: Option<Arc<MayAnswerFn>>,
     client_tool_timeout: Duration,
+    hook_timeout: Option<Duration>,
 }
 
 /// What `receive`, `append`, `answer` and `submit_tool_results` hand over: what arrived from
@@ -74,13 +75,14 @@ impl Questions {
         store: Arc<dyn Store>,
         translator: Arc<dyn EventTranslator>,
         may_answer: Option<Arc<MayAnswerFn>>,
-        client_tool_timeout: Duration,
+        settings: &crate::EngineSettings,
     ) -> Self {
         Self {
             store,
             translator,
             may_answer,
-            client_tool_timeout,
+            client_tool_timeout: settings.client_tool_timeout,
+            hook_timeout: settings.hook_timeout,
         }
     }
 
@@ -130,7 +132,8 @@ impl Questions {
 
         // 4 and 5, answer by answer: may this person answer, and was remembering offered.
         for check in &checks {
-            self.check_may_answer(check).await?;
+            self.check_may_answer(check.question, &check.answer, check.answerer.as_ref())
+                .await?;
             check_remember(check)?;
             if let AnswerKind::Reply(value) = &check.answer.kind
                 && let Some(schema) = &check.question.body.response_schema
@@ -140,16 +143,16 @@ impl Questions {
         }
         // 4b. With the application's `may_answer` and a person named, a client tool result is
         // checked like an answer; without either it is not.
-        if let (Some(may_answer), Some(by)) = (&self.may_answer, &by) {
+        if self.may_answer.is_some()
+            && let Some(by) = &by
+        {
             for result in &tool_results {
                 let id = QuestionId::for_call(&result.tool_call_id);
                 let Some(question) = pending(&questions, &id) else {
                     continue;
                 };
                 let answer = Answer::reply(id, Value::String(result.content.clone()));
-                if !hook_allows(may_answer.as_ref(), question, &answer, by).await {
-                    return Err(not_allowed(question, Some(by)));
-                }
+                self.check_may_answer(question, &answer, Some(by)).await?;
             }
         }
 
@@ -238,13 +241,21 @@ impl Questions {
     }
 
     /// runtime.md "누가 답할 수 있는가": the application's `may_answer`, or the default rule.
-    async fn check_may_answer(&self, check: &Check<'_>) -> Result<()> {
-        let question = check.question;
-        let Some(by) = &check.answerer else {
-            return Err(not_allowed(question, None));
-        };
+    async fn check_may_answer(
+        &self,
+        question: &QuestionRecord,
+        answer: &Answer,
+        by: Option<&Author>,
+    ) -> Result<()> {
+        let by = by.ok_or_else(|| not_allowed(question, None))?;
         let allowed = match &self.may_answer {
-            Some(may_answer) => hook_allows(may_answer.as_ref(), question, &check.answer, by).await,
+            Some(may_answer) => {
+                let check = hook_allows(may_answer.as_ref(), question, answer, by);
+                match self.hook_timeout {
+                    Some(timeout) => tokio::time::timeout(timeout, check).await.unwrap_or(false),
+                    None => check.await,
+                }
+            }
             None => default_may_answer(question, by),
         };
         if allowed {

@@ -143,6 +143,37 @@ async fn a_revoked_gate_prevents_replayed_launch(backend: Backend) {
 }
 both!(a_revoked_gate_prevents_replayed_launch);
 
+/// Another team write can win between reading a queued task and admitting its run.
+/// With no periodic sweeps, the original scheduler must retry that reservation itself.
+async fn stale_admission_reloads_the_team_without_a_sweep(backend: Backend) {
+    let model = ScriptedProvider::new().script("lead", [Reply::text("Done.")]);
+    let Some(h) = Harness::agents_on(backend, 1, launch_parts(&model)).await else {
+        return;
+    };
+    let admission = h.a().store.hold_next("run");
+    let thread = "team".into();
+    let root = h
+        .a()
+        .engine
+        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .await
+        .unwrap();
+    admission.entered().await;
+    // Advance the revision without changing the reservation or waking a second scheduler.
+    let teams = h.base.team_store().unwrap();
+    let row = teams.team(root.id()).await.unwrap().unwrap();
+    assert!(teams.save_team(row, vec![], &|_| vec![]).await.unwrap());
+    admission.release();
+
+    let finished = tokio::time::timeout(PATIENCE, root.wait())
+        .await
+        .expect("the stale reservation should be retried without a sweep")
+        .unwrap();
+    assert_eq!(finished.result.as_deref(), Some("Done."));
+    assert_eq!(model.requests_for("lead").len(), 1);
+}
+both!(stale_admission_reloads_the_team_without_a_sweep);
+
 async fn private_spawn_recovers_its_original_child(backend: Backend) {
     let model = ScriptedProvider::new()
         .script(

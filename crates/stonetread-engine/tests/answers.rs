@@ -890,6 +890,62 @@ async fn answer_with_no_answers_is_invalid_argument() {
     assert_eq!(error.code(), ErrorCode::InvalidArgument);
 }
 
+#[tokio::test]
+async fn hook_timeout_refuses_stalled_answer_checks_without_recording_input() {
+    use std::time::Duration;
+
+    let hold = Hold::new();
+    let policy = hold.clone();
+    let h = Setup::new(1)
+        .settings(|s| s.hook_timeout = Some(Duration::from_millis(20)))
+        .may_answer(std::sync::Arc::new(move |_, _, _| {
+            let policy = policy.clone();
+            Box::pin(async move {
+                policy.wait().await;
+                Ok(true)
+            })
+        }))
+        .memory()
+        .await;
+    let t = thread("t");
+    interrupted(&h, &t, "a", "1", "approval").await;
+    with_client_call(&h, &t, "b", "client").await;
+    let before = h.messages(&t).await;
+    let by = person("1");
+    let engine = &h.a().engine;
+    let deadline = Duration::from_secs(2);
+    let answer = engine.answer(&t, vec![approve(&"approval".into())], &by);
+    let refused = tokio::time::timeout(deadline, answer)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::AnswerNotAllowed);
+    let input = Incoming {
+        tool_results: vec![ClientToolResult::new("client", "opened")],
+        messages: vec![said("1", "with the result")],
+        ..Incoming::default()
+    };
+    let refused = tokio::time::timeout(deadline, engine.receive(&t, input, &by))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::AnswerNotAllowed);
+    assert_eq!(h.messages(&t).await, before);
+    assert_eq!(h.runs(&t).await.len(), 2);
+    let questions = h.questions(&t).await;
+    assert_eq!(questions.len(), 2);
+    for question in questions {
+        assert_eq!(question.status, QuestionStatus::Pending);
+    }
+    hold.release();
+    let resumed = engine
+        .answer(&t, vec![approve(&"approval".into())], &by)
+        .await
+        .unwrap();
+    h.wait_status(&resumed.run_ref(), RunStatus::Succeeded)
+        .await;
+}
+
 /// A `may_answer` that allows only user 1, recording what it is given.
 fn only_one(
     seen: std::sync::Arc<

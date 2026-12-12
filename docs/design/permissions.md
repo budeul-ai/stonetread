@@ -49,7 +49,9 @@ Rust와 Python 모두 질문을 만들 때와 실행 직전에 승인 조건을 
 | 승인, 호출 정책이 요청한 입력, 재실행 질문(`gates_call = true`) | 계정 소유자가 있으면 그 소유자. 없으면 호출의 요청자. 둘 다 없으면 기본 규칙으로 답할 수 없다. |
 | 일반 질문, 클라이언트에서 발생한 도구 결과(`gates_call = false`) | 앱이 해당 대화에 접근하도록 허용한 사용자 |
 
-앱이 `may_answer(question, answer, by)`를 등록하면 그 함수가 응답 권한을 결정한다. 일회성 승인과 여러 대화에 적용되는 승인을 구분하려면 `answer.remember`를 확인한다. Rust는 비동기 함수를, Python은 `def` 또는 `async def` 함수를 등록할 수 있다. 정책이 거절하거나 실패하면 `ANSWER_NOT_ALLOWED`이고 요청에 함께 들어온 메시지와 답도 기록되지 않는다.
+앱이 `may_answer(question, answer, by)`를 등록하면 그 함수가 응답 권한을 결정한다. 일회성 승인과 여러 대화에 적용되는 승인을 구분하려면 `answer.remember`를 확인한다. Rust는 비동기 함수를, Python은 `def` 또는 `async def` 함수를 등록할 수 있다.
+
+`hook_timeout`을 설정하면 질문에 대한 답과 클라이언트 도구 결과를 검사하는 `may_answer` 호출마다 시간 제한을 적용한다. 정책이 답을 거절하거나 검사 중 오류가 나거나 제한 시간을 넘기면 `ANSWER_NOT_ALLOWED`를 반환한다. 이때 요청에 함께 들어온 답과 메시지, 도구 결과는 모두 기록되지 않는다.
 
 화면의 AG-UI `resume`을 처리하는 `receive`와 직접 호출하는 `answer`가 같은 확인을 거친다. 인증된 사용자가 `receive`로 보내는 클라이언트 도구 결과도 이 정책을 적용한다. 앱이 자체적으로 결과를 제출하는 `submit_tool_results`에는 사용자 인자가 없다.
 

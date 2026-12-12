@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const local = fileURLToPath(new URL("./node_modules/", import.meta.url));
 export const webNodeModules = process.env.WEB_NODE_MODULES ??
   (fs.existsSync(path.join(local, "@ag-ui/client")) ? local :
-    fileURLToPath(new URL("../../../../../nodeul-web/node_modules/", import.meta.url)));
+    fileURLToPath(new URL("../../../../../agent-navigator-web/node_modules/", import.meta.url)));
 const clientDir = fs.realpathSync(path.join(webNodeModules, "@ag-ui/client"));
 const requireFromClient = createRequire(path.join(clientDir, "package.json"));
 export const client = await import(pathToFileURL(path.join(clientDir, "dist/index.mjs")).href);

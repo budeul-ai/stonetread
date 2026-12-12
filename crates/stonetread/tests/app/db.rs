@@ -494,12 +494,12 @@ impl Db {
         .ok_or_else(|| DbError::NotFound(format!("thread {thread}")))
     }
 
-    /// A thread of one person and the assistant instance `nodeul`.
+    /// A thread of one person and the assistant instance `budeul`.
     pub async fn is_assistant_thread(&self, thread: &ThreadId, me: &User) -> Result<bool, DbError> {
         let members = self.thread_members(thread).await?;
         Ok(members.users == [me.author().id().to_owned()]
             && members.instances.len() == 1
-            && members.instances[0].id == "nodeul")
+            && members.instances[0].id == "budeul")
     }
 
     /// How many runs were handed on without a person since the last person's message.

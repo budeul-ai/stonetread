@@ -303,7 +303,12 @@ impl Team {
                     return Err(invalid("only a parent can stop its child"));
                 }
                 self.stop(target, TaskStatus::Cancelled, None);
-                Ok(json!({"cancelled":target}))
+                let status = self.job(target)?.view.status;
+                if status == TaskStatus::Cancelled {
+                    Ok(json!({"cancelled":target}))
+                } else {
+                    Ok(json!({"task_id":target,"status":status}))
+                }
             }
             name if self.policy.shared_tasks => self.board.execute(id, name, args, now),
             _ => Err(invalid("unavailable collaboration command")),

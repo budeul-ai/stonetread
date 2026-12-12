@@ -353,7 +353,7 @@ mod client_tools {
         // 답할 수 없는 사람의 답이면 403, 기억을 내놓지 않은 질문에 기억하게 답했으면 400이다(HTTP 서버에 붙이기의 receive).
         let received = receive(&app, &thread, &request, &me).await?;
 
-        // 화면을 움직이는 도구는 nodeul과 둘이 하는 thread에만 준다(규칙 10).
+        // 화면을 움직이는 도구는 budeul과 둘이 하는 thread에만 준다(규칙 10).
         let client_tools: Vec<agui::Tool> = if app.db.is_assistant_thread(&thread, &me).await? {
             received.client_tools.iter().filter(|t| SCREEN_TOOLS.contains(&t.name.as_str())).cloned().collect()
         } else {
@@ -477,8 +477,8 @@ struct Server {
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
-/// Project p1 with the instances AA, 검색봇 and nodeul; thread t1 of 민수 (user:1) and AA;
-/// thread t2 of 민수, 지영 (user:2), AA and 검색봇; thread t3 of 민수 and nodeul.
+/// Project p1 with the instances AA, 검색봇 and budeul; thread t1 of 민수 (user:1) and AA;
+/// thread t2 of 민수, 지영 (user:2), AA and 검색봇; thread t3 of 민수 and budeul.
 async fn the_app() -> Db {
     let db = Db::memory();
     db.add_project("p1", "봄 행사", "행사 예산은 원 단위로 적는다.")
@@ -487,7 +487,7 @@ async fn the_app() -> Db {
         .await;
     db.add_instance("search", "검색봇", "scripted:search", "찾아서 보여 준다.")
         .await;
-    db.add_instance("nodeul", "nodeul", "scripted:nodeul", "화면을 움직인다.")
+    db.add_instance("budeul", "budeul", "scripted:budeul", "화면을 움직인다.")
         .await;
     db.add_thread("t1", "p1", ["user:1", "instance:aa"]).await;
     db.add_thread(
@@ -496,7 +496,7 @@ async fn the_app() -> Db {
         ["user:1", "user:2", "instance:aa", "instance:search"],
     )
     .await;
-    db.add_thread("t3", "p1", ["user:1", "instance:nodeul"])
+    db.add_thread("t3", "p1", ["user:1", "instance:budeul"])
         .await;
     db
 }
@@ -1554,7 +1554,7 @@ async fn the_client_tools_handler_keeps_only_the_screen_tools() {
     let _turn = support::server_turn().await;
     let server = Server::start(
         ScriptedProvider::new()
-            .script("nodeul", [Reply::text("화면을 열 수 있습니다")])
+            .script("budeul", [Reply::text("화면을 열 수 있습니다")])
             .then_text("도구 없이 답합니다"),
     )
     .await;
@@ -1575,7 +1575,7 @@ async fn the_client_tools_handler_keeps_only_the_screen_tools() {
         .await
         .unwrap();
     frames(assistant).await;
-    let names = server.model.requests_for("nodeul")[0]
+    let names = server.model.requests_for("budeul")[0]
         .tool_names()
         .into_iter()
         .map(str::to_owned)

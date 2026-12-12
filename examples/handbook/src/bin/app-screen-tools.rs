@@ -11,12 +11,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::builder()
         .store(MemoryStore::new())
         .model_provider(model.clone())
-        .agent(Agent::builder("nodeul").model("scripted").build()?)
+        .agent(Agent::builder("budeul").model("scripted").build()?)
         .build()
         .await?;
     let thread = ThreadId::parse("private-1")?;
     let me = Author::user("1");
-    // 이 앱에서 user:1과 nodeul의 개인 대화는 private-1이다.
+    // 이 앱에서 user:1과 budeul의 개인 대화는 private-1이다.
     let mut request = json!({
         "threadId":"private-1", "runId":"web-1", "messages":[{"role":"user","id":"m1","content":"프로젝트 열어 줘"}],
         "tools":[{"name":"open_page","description":"화면 열기",
@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let first = runtime
         .run(
-            RunRequest::new(&thread, "nodeul")
+            RunRequest::new(&thread, "budeul")
                 .requested_by(me.clone())
                 .client_tools(screen_tools),
         )

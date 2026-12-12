@@ -315,10 +315,10 @@ result = await run.wait()
 
 | run | 찾은 곳 | 속도 |
 | --- | --- | --- |
-| nodeul, `qwen3.7-plus` | Agent | 초당 40자 |
+| budeul, `qwen3.7-plus` | Agent | 초당 40자 |
 | 검색봇, `qwen3.7-plus` | 모델 | 초당 60자 |
 | 검색봇, `qwen3.6-flash` | Runtime | 받는 대로 |
-| 위젯이 시작한 nodeul의 run | run | 받는 대로 |
+| 위젯이 시작한 budeul의 run | run | 받는 대로 |
 
 - **속도는 run이 끝나는 시각을 늦춘다.** run은 글자가 다 나간 뒤에 끝난다. 한 thread의 run은 하나씩
   돌므로, 줄 선 다음 Agent도 그만큼 늦게 시작한다. 여러 Agent가 있는 thread에서는 늦어짐이 쌓인다.

@@ -549,6 +549,27 @@ async fn a_lost_list_after_a_header_mismatch_is_not_sent() {
 }
 
 #[tokio::test]
+async fn a_failed_header_refresh_does_not_suggest_the_tool_ran() {
+    let server = raw_server(|r| match r.rpc_method.as_str() {
+        "tools/list" => Raw::Respond(500, vec![], String::new()),
+        _ => strict_parameter_headers(r),
+    })
+    .await;
+    let error = toolset(&server.url)
+        .build()
+        .unwrap()
+        .call(call("regional", json!({"region": "us-west1"})), &cx("bob"))
+        .await
+        .unwrap_err();
+
+    assert!(is_not_sent(&error), "{error:?}");
+    assert!(error.message().contains("HTTP 500"), "{error:?}");
+    assert!(!error.message().contains("may have run"), "{error:?}");
+    assert_eq!(server.count("tools/call"), 1);
+    assert_eq!(server.count("tools/list"), 1);
+}
+
+#[tokio::test]
 async fn stopping_the_list_after_a_header_mismatch_is_not_sent() {
     let stop = CancellationToken::new();
     let context = cx_with_cancel("bob", stop.clone());

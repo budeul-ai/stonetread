@@ -108,12 +108,12 @@ async fn the_store_is_chosen_at_run_time() {
 #[rustfmt::skip]
 #[allow(clippy::needless_pass_by_value)] // the page writes `&thread` of a `ThreadId`
 fn operations_block_4(start: &RunStart, thread: ThreadId) {
-    // agent: Instances가 nodeul을 조립할 때(나머지 설정은 줄였다). 화면에서 읽히는 속도로 쓴다.
+    // agent: Instances가 budeul을 조립할 때(나머지 설정은 줄였다). 화면에서 읽히는 속도로 쓴다.
     let _ = Agent::builder(start.agent().clone()) // changed: `let _ =` (a fragment, 7.L5)
         .output_speed(OutputSpeed::chars_per_sec(40).max_lag(Duration::from_secs(2)));
 
     // run: 위젯의 버튼이 시작한 run. 사람이 글자가 나오는 것을 지켜보지 않는다.
-    let _ = RunRequest::new(&thread, "instance:nodeul").output_speed(OutputSpeed::Unlimited); // changed: `let _ =` and `;` (a fragment, 7.L5)
+    let _ = RunRequest::new(&thread, "instance:budeul").output_speed(OutputSpeed::Unlimited); // changed: `let _ =` and `;` (a fragment, 7.L5)
 }
 
 // ---- O5, lines 416–423 ----
@@ -566,7 +566,7 @@ async fn the_speed_is_found_in_run_agent_model_runtime_order() -> stonetread::Re
         )
         .script("qwen3.6-flash", [Reply::text(&text)]);
     let store = MemoryStore::new();
-    let nodeul = Agent::builder("nodeul")
+    let budeul = Agent::builder("budeul")
         .model("qwen3.7-plus")
         .output_speed(OutputSpeed::chars_per_sec(40).max_lag(Duration::from_secs(2)))
         .build()?;
@@ -575,7 +575,7 @@ async fn the_speed_is_found_in_run_agent_model_runtime_order() -> stonetread::Re
     let runtime = Runtime::builder()
         .store(store.clone())
         .model_provider(Specs(provider.clone()))
-        .agent(nodeul)
+        .agent(budeul)
         .agent(search)
         .agent(flash)
         .output_speed(OutputSpeed::Unlimited)
@@ -587,11 +587,11 @@ async fn the_speed_is_found_in_run_agent_model_runtime_order() -> stonetread::Re
 
     // Each row of the page's table: the run, and the characters each written delta holds.
     let rows: [(RunRequest, usize); 4] = [
-        (RunRequest::new(ThreadId::generate(), "nodeul"), 4),
+        (RunRequest::new(ThreadId::generate(), "budeul"), 4),
         (RunRequest::new(ThreadId::generate(), "search"), 6),
         (RunRequest::new(ThreadId::generate(), "flash"), 24),
         (
-            RunRequest::new(ThreadId::generate(), "nodeul").output_speed(OutputSpeed::Unlimited),
+            RunRequest::new(ThreadId::generate(), "budeul").output_speed(OutputSpeed::Unlimited),
             24,
         ),
     ];
@@ -645,7 +645,7 @@ async fn the_speed_is_found_in_run_agent_model_runtime_order() -> stonetread::Re
 #[tokio::test]
 async fn a_policy_of_the_page_is_kept_in_the_agent_snapshot() -> stonetread::Result<()> {
     let thread = ThreadId::generate();
-    let start = stonetread::testing::run_start("instance:nodeul", &thread);
+    let start = stonetread::testing::run_start("instance:budeul", &thread);
     operations_block_4(&start, thread.clone());
     operations_block_5(&start);
 
@@ -666,7 +666,7 @@ async fn a_policy_of_the_page_is_kept_in_the_agent_snapshot() -> stonetread::Res
         .await?;
     let run = runtime
         .run(
-            RunRequest::new(&thread, "instance:nodeul")
+            RunRequest::new(&thread, "instance:budeul")
                 .message(Message::user("답해").author("user:1")),
         )
         .await?;

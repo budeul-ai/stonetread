@@ -10,10 +10,10 @@ async def main() -> None:
     )
     async with Runtime(
         store=MemoryStore(),
-        agents=[Agent("nodeul", model="scripted")],
+        agents=[Agent("budeul", model="scripted")],
         model_providers=[model],
     ) as runtime:
-        # 이 앱에서 user:1과 nodeul의 개인 대화는 private-1이다.
+        # 이 앱에서 user:1과 budeul의 개인 대화는 private-1이다.
         thread, user = "private-1", "user:1"
         request = {
             "threadId": thread,
@@ -41,7 +41,7 @@ async def main() -> None:
             for t in received.client_tools
             if thread == "private-1" and t["name"] in {"open_page", "show_message"}
         ]
-        run = await runtime.run(thread, "nodeul", requested_by=user, client_tools=screen_tools)
+        run = await runtime.run(thread, "budeul", requested_by=user, client_tools=screen_tools)
         [call] = (await run.wait()).client_tool_calls
         assert call.name == "open_page"
         assert "other" not in model.requests[0].tool_names

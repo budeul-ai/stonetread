@@ -60,7 +60,7 @@ let first = meeting.wait().await?;
 let updated = report.snapshot().await?;
 ```
 
-Python에서도 동일한 실행 기록을 사용한다. [Python SDK 예제](../../crates/stonetread-py/README.md)와 [실행 테스트](../../crates/stonetread-py/tests/test_subagents.py)를 참고한다.
+Python에서도 동일한 실행 기록을 사용한다. [Python SDK 예제](https://github.com/budeul-ai/stonetread/blob/main/crates/stonetread-py/README.md)와 [실행 테스트](../../crates/stonetread-py/tests/test_subagents.py)를 참고한다.
 
 ```python
 lead = Agent("lead", model="scripted:lead",
@@ -85,7 +85,7 @@ result = await report.wait()
 | `list_agents()` | 본인과 접근할 수 있는 작업의 ID·인스턴스·역할·상태를 본다. |
 | `wait_agent(tasks, mode, timeout_ms)` | 자식의 결과를 하나(`any`) 또는 모두(`all`) 기다린다. 빈 배열은 읽지 않은 자식 전체를 뜻한다. 자식이 없으면 메시지를 기다린다. `any`는 메시지에도 반응한다. `all`은 사용자의 지시 변경이나 기한 만료로도 풀린다. 시간 초과는 자식을 취소하지 않는다. |
 | `followup_task(instance_id, task)` | 끝난 자식 인스턴스에 새 작업을 맡긴다. 이전 대화 기록을 이어 쓰고 새 작업 ID를 발급한다. 아직 실행 중이거나 닫힌 인스턴스는 거절한다. |
-| `interrupt_agent(target)` | 직접 맡긴 자식 작업과 그 하위 작업을 멈춘다. |
+| `interrupt_agent(target)` | 직접 맡긴 자식 작업과 그 하위 작업을 멈춘다. 취소된 작업은 `cancelled`에 작업 ID를 담아 반환한다. 이미 완료·실패·만료된 작업은 `task_id`와 기존 `status`를 반환한다. |
 | `close_agent(instance_id)` | 자식 인스턴스를 닫고 진행 중인 작업을 멈춘다. 기록은 남고 후속 작업은 거절된다. |
 
 도구 호출 직후 결과가 먼저 와도 수신함을 다시 확인한다. 모델이 자식 결과를 받기 전에 먼저 답하면 아직 읽지 않은 자식의 종료를 기다린 뒤 부모를 다시 실행한다. 다른 업무를 기다리게 할 필요가 없는 앱은 접수 직후 핸들을 반환하고 진행 상태를 따로 보여 준다.
@@ -128,4 +128,4 @@ result = await report.wait()
 
 새 기능은 `Store::team_store`를 구현한 저장소에서 동작한다. MemoryStore는 같은 인스턴스를 공유할 때, MySQL은 여러 프로세스에서 같은 DB를 공유할 때 복구한다. 신규 마이그레이션은 main에 병합한 커밋으로 배포한다. 모든 워커가 새 실행 방식을 지원한 다음 기능을 켠다. 이전 버전으로 돌아가기 전에 새 업무 접수를 중단하고 미완료 업무를 정리한다.
 
-[복수 워커 및 SDK 통합 테스트](../../crates/stonetread/tests/teams.rs) · [저장소 테스트](../../crates/stonetread-store/tests/contract/teams.rs) · [A2A 및 ACP 연동 예제](../../examples/team-interop/README.md)
+[복수 워커 및 SDK 통합 테스트](../../crates/stonetread/tests/teams.rs) · [저장소 테스트](../../crates/stonetread-store/tests/contract/teams.rs) · [A2A 및 ACP 연동 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/team-interop/README.md)

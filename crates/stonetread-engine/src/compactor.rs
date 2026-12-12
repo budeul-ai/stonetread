@@ -15,6 +15,7 @@ use stonetread_core::{
 };
 
 use crate::context::token_count;
+use crate::limits;
 use crate::run_loop::{CompactionMode, Exit, Live, Window, request_of};
 use crate::sentences::{SUMMARIZE, skills_read};
 use crate::skills::READ_SKILL;
@@ -307,15 +308,27 @@ async fn summarize(
                 () = signals.cancelled() => break 'response Some("stopped".into()),
                 event = events.next() => event,
             };
-            match event {
+            let (buffer, piece) = match event {
                 None => break,
                 Some(Err(error)) => break 'response Some(error.to_string()),
-                Some(Ok(ModelEvent::Text(piece))) => text.push_str(&piece),
-                Some(Ok(ModelEvent::Reasoning(piece))) => reasoning.push_str(&piece),
-                Some(Ok(ModelEvent::Usage(usage))) => reported = Some(usage),
-                Some(Ok(ModelEvent::Finish(reason))) => finish = Some(reason),
-                Some(Ok(_)) => {}
+                Some(Ok(ModelEvent::Text(piece))) => (&mut text, piece),
+                Some(Ok(ModelEvent::Reasoning(piece))) => (&mut reasoning, piece),
+                Some(Ok(ModelEvent::Usage(usage))) => {
+                    reported = Some(usage);
+                    continue;
+                }
+                Some(Ok(ModelEvent::Finish(reason))) => {
+                    finish = Some(reason);
+                    continue;
+                }
+                Some(Ok(_)) => continue,
+            };
+            // As in a regular step, count only the prefix we kept on overflow.
+            if let Some(prefix) = limits::overflow(buffer.len(), &piece) {
+                buffer.push_str(prefix);
+                break 'response Some(limits::ANSWER_TOO_LARGE.into());
             }
+            buffer.push_str(&piece);
         }
         match finish {
             Some(FinishReason::Stop) if text.trim().is_empty() => {
