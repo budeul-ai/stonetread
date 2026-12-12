@@ -8,6 +8,7 @@ StoneTread는 Rust와 Python에서 대화형 agent와 독립 작업을 실행하
 | 만들려는 것 | 시작하는 곳 |
 | --- | --- |
 | API 키 없이 첫 agent와 도구를 실행하는 앱 | [빠른 시작](docs/examples/quickstart.md) |
+| 함수에 도구 이름, 인자별 기본값과 필수 앱 데이터를 선언하는 방법 | [Tool & ToolContext](docs/components/tools.mdx) |
 | 검색 성공 뒤 요약하고 재시작 후에도 결과를 찾는 앱 | [멀티 Agent 실행 계획](docs/design/multi-agent.md) |
 | 모델 제공자, 토크나이저, 캐시와 OpenTelemetry 선택 | [오픈소스 적용 범위](docs/design/open-source.md) |
 | 같은 작업을 Rust와 Python으로 구현하는 방법 | [Components](docs/components/index.mdx) |

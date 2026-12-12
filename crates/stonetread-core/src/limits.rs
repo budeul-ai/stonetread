@@ -143,7 +143,7 @@ pub(crate) fn check_compiled_schema(
     value: &Value,
 ) -> Result<()> {
     validator.validate(value).map_err(|error| {
-        use jsonschema::error::ValidationErrorKind;
+        use jsonschema::error::{TypeKind, ValidationErrorKind};
         // The validator points at the parent object for extra or missing properties.
         // Include the field without returning the input value in the model's error.
         let field = match error.kind() {
@@ -164,6 +164,28 @@ pub(crate) fn check_compiled_schema(
             reason.push_str(" (input ");
             reason.push_str(path.as_str());
             reason.push(')');
+        }
+        // Include the violated constraint, never values supplied by the caller.
+        let hint = match error.kind() {
+            ValidationErrorKind::Required { .. } => {
+                field.map(|name| format!("missing field `{name}`"))
+            }
+            ValidationErrorKind::AdditionalProperties { .. } => {
+                field.map(|name| format!("unknown argument `{name}`"))
+            }
+            ValidationErrorKind::Minimum { limit } => Some(format!("minimum {limit}")),
+            ValidationErrorKind::Maximum { limit } => Some(format!("maximum {limit}")),
+            ValidationErrorKind::Type {
+                kind: TypeKind::Single(ty),
+            } => Some(match ty.to_string().as_str() {
+                "object" => "expected an object".to_owned(),
+                name => format!("expected type {name}"),
+            }),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            reason.push_str(" — ");
+            reason.push_str(&hint);
         }
         Error::invalid_argument(reason)
     })

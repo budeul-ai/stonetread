@@ -10,9 +10,10 @@ use futures::FutureExt;
 use sha2::{Digest, Sha256};
 use stonetread_core::{
     Agent, AgentSnapshot, Author, BuiltinContextSource, Compaction, ContextPolicy, ContextSource,
-    Error, ErrorCode, Instruction, Message, MessageQuery, ModelCallPurpose, RESERVED_TOOL_NAMES,
-    Role, RunRef, RunStart, RunSummaryQuery, RunsOn, SkillSnapshot, SummaryPolicy, Tool,
-    ToolCallQuery, ToolCallStatus, ToolSpec, Toolset, ToolsetSnapshot, ToolsetTool,
+    DataMap, Error, ErrorCode, Instruction, Message, MessageQuery, ModelCallPurpose,
+    RESERVED_TOOL_NAMES, Role, RunRef, RunStart, RunSummaryQuery, RunsOn, SkillSnapshot,
+    SummaryPolicy, Tool, ToolCallQuery, ToolCallStatus, ToolSpec, Toolset, ToolsetSnapshot,
+    ToolsetTool,
 };
 
 use crate::body::{OwnedRun, Ownership};
@@ -366,8 +367,33 @@ async fn restore_activations(
     Ok(())
 }
 
+/// Runtime data stays local to each worker. A new tool added after the original
+/// run started must not block takeover of a snapshot that never offered it.
+pub(crate) fn check_tool_data(
+    agent: &Agent,
+    data: &DataMap,
+    snapshot: Option<&AgentSnapshot>,
+) -> Result<(), String> {
+    for tool in agent.tools() {
+        if let Some(required) = tool.missing_data(data)
+            && snapshot.is_none_or(|old| old.tools.iter().any(|spec| spec.name == tool.name()))
+        {
+            return Err(format!(
+                "agent `{}` tool `{}` requires Runtime data of type `{required}`",
+                agent.key(),
+                tool.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The agent for this run: the fixed one with its key, else the resolver's.
-async fn resolve(parts: &LoopParts, start: &RunStart) -> Result<Agent, Exit> {
+async fn resolve(
+    parts: &LoopParts,
+    start: &RunStart,
+    snapshot: Option<&AgentSnapshot>,
+) -> Result<Agent, Exit> {
     let key = start.agent();
     if let Some(agent) = parts.agents.get(key) {
         return Ok(agent.clone());
@@ -382,7 +408,10 @@ async fn resolve(parts: &LoopParts, start: &RunStart) -> Result<Agent, Exit> {
         .catch_unwind()
         .await
     {
-        Ok(Ok(agent)) => Ok(agent),
+        Ok(Ok(agent)) => {
+            check_tool_data(&agent, &parts.data, snapshot).map_err(setup_failed)?;
+            Ok(agent)
+        }
         Ok(Err(error)) if error.is_not_found() => Err(Exit::Failed(Error::new(
             ErrorCode::AgentNotFound,
             error.message(),
@@ -1039,16 +1068,16 @@ pub(crate) async fn assemble(
     );
     // The application's hooks here cannot hold a stop: nothing is
     // prepared when one is cut.
-    let agent = hooked(&owned.signals, resolve(&parts, &start)).await??;
+    let kept = match &owned.ownership {
+        Ownership::TakenOver(_) => record.agent_snapshot.clone(),
+        Ownership::Started => None,
+    };
+    let agent = hooked(&owned.signals, resolve(&parts, &start, kept.as_ref())).await??;
     let who = format!("{}/{}", record.scope, record.run_id);
     let engine_policy: ContextPolicy = agent
         .context_policy()
         .cloned()
         .unwrap_or_else(|| parts.policy.clone());
-    let kept = match &owned.ownership {
-        Ownership::TakenOver(_) => record.agent_snapshot.clone(),
-        Ownership::Started => None,
-    };
     let (snapshot, model, table, boundary) = if let Some(snapshot) = kept {
         // At a takeover with a snapshot: the code only (runtime.md "인계는 저장된 것에서 시작한다").
         let model = parts

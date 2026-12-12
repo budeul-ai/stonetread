@@ -7,18 +7,30 @@ mod expand;
 
 /// Turns an `async fn` into a tool (api.md "도구").
 ///
-/// The doc comment is the description the model reads; the function's name is the tool's name;
-/// each parameter after an optional first `cx: &ToolContext` is a property of the input schema.
-/// The function is replaced by `fn name() -> stonetread::Tool` with the same visibility, and a
-/// struct `{Name}Args` of the arguments is written beside it.
+/// The model reads the doc comment as the description. The tool takes its name from
+/// the Rust function unless overridden by `#[tool(name = "search")]`.
+/// By default the function becomes `fn name() -> stonetread::Tool` with the same
+/// visibility. With `#[tool(factory = search_tool)]`, register `search_tool` and
+/// keep the original async function. Calling it directly bypasses validation,
+/// permissions, approvals and run tracking.
+///
+/// An optional first `cx: &ToolContext` and any following `Data<T>` parameters
+/// are supplied by the runtime. They never appear in the model's input schema.
+/// Register each required `T` through `Runtime::builder().data(value)`.
+///
+/// Named model fields form a `{Name}Args` struct with the original Rust function’s
+/// name and visibility. Describe a field with a `///` comment or `#[arg(description = "...")]`.
+/// On a plain integer, `#[arg(default = 5, min = 1, max = 100)]` lets the model omit
+/// the field and sets inclusive bounds. Each option is independent. Explicit
+/// `null` is accepted for `Option<T>` and rejected for a defaulted integer.
 ///
 /// For a custom object, supply a single `input: Input<T>` or `Input(args): Input<T>`
-/// after the optional context. Derive `serde::Deserialize` and `schemars::JsonSchema`
+/// after the runtime parameters. Derive `serde::Deserialize` and `schemars::JsonSchema`
 /// on `T`. The schema of `T` describes the whole object, the gate receives `&T`,
 /// and no `{Name}Args` is generated. Add `#[serde(deny_unknown_fields)]` to objects
 /// that should reject extra fields. Use deterministic defaults, including on resume.
 ///
-/// Options, combinable: `#[tool(approval)]`, `#[tool(gate = path)]`, `#[tool(idempotent)]`.
+/// Combine these with `#[tool(approval)]`, `#[tool(gate = path)]` and `#[tool(idempotent)]`.
 ///
 /// - **The description** is the doc comment's lines joined, trimmed. A line written as
 ///   `#[doc = concat!(..)]` or `#[doc = include_str!("search.md")]` is taken as well.
@@ -28,9 +40,9 @@ mod expand;
 /// - **Integers** carry their type's `minimum` and `maximum` in the schema. A value out of its type's
 ///   range is refused with a message the model reads. A float that is not finite in its type
 ///   is refused.
-/// - **The arguments** are an object with only the tool's properties: an unknown property is
-///   refused, and the message names it and the properties the tool takes. A tool without
-///   parameters takes `null` as well as `{}`.
+/// - **Named arguments** are validated before permission checks. The tool rejects
+///   undeclared properties. A top-level `null` is read as an empty object. The
+///   tool's gate and body share the same values, including any applied defaults.
 /// - **The return type** is `ToolResult<T>` (or `Result<T, ToolError>`), where `T` is
 ///   `String`, `&'static str`, `serde_json::Value` or `ToolOutput`.
 /// - **Attributes** the application writes on the function (`#[deprecated]`, `#[allow(..)]`,

@@ -306,6 +306,8 @@ impl EngineBuilder {
         // A fixed agent's model spec is checked here, so a bad one is refused at build and not
         // at the first run. A model that does not resolve keeps failing its runs at their start.
         for (key, agent) in &fixed {
+            crate::assemble::check_tool_data(agent, &data, None)
+                .map_err(Error::invalid_argument)?;
             if let Ok(resolved) = models.resolve(agent.model()) {
                 resolved.spec.validate().map_err(|error| {
                     Error::invalid_argument(format!(

@@ -44,21 +44,32 @@ def transfer_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
 **Rust**
 
 ```rust
-let thread = cx
-    .conversation_id()
-    .ok_or_else(|| ToolError::new("대화가 필요합니다."))?;
-let titles = cx
-    .data::<Documents>()
-    .0
-    .get(thread)
-    .ok_or_else(|| ToolError::new("자료가 없습니다."))?;
-Ok(titles
-    .iter()
-    .filter(|title| title.contains(&query))
-    .take(limit.unwrap_or(5))
-    .cloned()
-    .collect::<Vec<_>>()
-    .join("\n"))
+/// 이 대화의 회의록 제목을 검색한다.
+#[tool(name = "search", idempotent)]
+async fn search_minutes(
+    cx: &ToolContext,
+    /// 제목에 포함할 검색어
+    query: String,
+    /// 최대 검색 개수
+    #[arg(default = 5, min = 1, max = 100)]
+    limit: usize,
+) -> ToolResult<String> {
+    let thread = cx
+        .conversation_id()
+        .ok_or_else(|| ToolError::new("대화가 필요합니다."))?;
+    let titles = cx
+        .data::<Documents>()
+        .0
+        .get(thread)
+        .ok_or_else(|| ToolError::new("자료가 없습니다."))?;
+    Ok(titles
+        .iter()
+        .filter(|title| title.contains(&query))
+        .take(limit)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
 ```
 
 [전체 코드](../../examples/handbook/src/bin/app-request-queue.rs)
@@ -74,6 +85,8 @@ async def search(ctx: ToolContext, query: str, limit: int = 5) -> str:
 ```
 
 [전체 코드](../../examples/handbook/python/app-request-queue.py)
+
+Rust는 `.tool(search_minutes)`로 등록하고, 모델은 두 언어 모두 `search`로 호출한다. Rust 예제는 `limit`에 1~100을 허용한다. 범위를 벗어나면 도구를 실행하기 전에 모델이 인자 오류를 받는다. [기본값과 권한 검사](../components/tools.mdx#tool-arguments)
 
 | Tool | 실행 조건 | 모델 또는 승인 화면에 전달되는 값 |
 | --- | --- | --- |

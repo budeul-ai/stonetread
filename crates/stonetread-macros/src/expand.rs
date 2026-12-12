@@ -1,5 +1,7 @@
 //! The expansion of `#[tool]` (api.md "도구", "`#[tool]`이 만드는 것").
 
+mod arguments;
+
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
@@ -7,8 +9,8 @@ use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    Attribute, Error, Expr, ExprLit, FnArg, GenericArgument, Ident, ItemFn, Lit, Meta, Pat,
-    PathArguments, Token, Type, Visibility,
+    Attribute, Error, Expr, ExprLit, GenericArgument, Ident, ItemFn, Lit, Meta, PathArguments,
+    Token, Type, Visibility,
 };
 
 /// Where a developer goes when a type is not one `#[tool]` describes.
@@ -20,9 +22,11 @@ struct Options {
     approval: bool,
     idempotent: bool,
     gate: Option<syn::Path>,
+    name: Option<syn::LitStr>,
+    factory: Option<Ident>,
 }
 
-/// One parameter after `cx`: its name and type, and its schema as `json!` input.
+/// One model parameter: its name and type, and its schema as `json!` input.
 struct Parameter {
     name: Ident,
     ty: Type,
@@ -86,19 +90,29 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         Description::Built(tokens) => tokens,
     };
 
-    let input = structured_input(&function)?;
-    let (takes_cx, parameters) = if let Some((with_context, _)) = input {
-        (with_context, Vec::new())
-    } else {
-        parameters(&function)?
-    };
-
     let vis = &function.vis;
-    let name = &function.sig.ident;
-    let tool_name = name.unraw().to_string();
-    let args_name = format_ident!("{}Args", pascal_case(&tool_name), span = name.span());
+    let original = &function.sig.ident;
+    let name = options.factory.as_ref().unwrap_or(original);
+    if options.factory.is_some() && original.unraw() == name.unraw() {
+        return Err(Error::new(
+            name.span(),
+            "the factory needs a different name from the async function",
+        ));
+    }
+    let rust_name = original.unraw().to_string();
+    let tool_name = options
+        .name
+        .map_or_else(|| rust_name.clone(), |name| name.value());
+    let args_name = format_ident!("{}Args", pascal_case(&rust_name), span = original.span());
     let args_doc = format!(" The arguments of the tool `{tool_name}`.");
 
+    let mut body = function.clone();
+    let arguments::Signature {
+        takes_cx,
+        data,
+        input,
+        parameters,
+    } = arguments::read(&mut body)?;
     let fields = parameters.iter().map(|parameter| {
         let (field, ty) = (&parameter.name, &parameter.ty);
         quote! { pub #field: #ty }
@@ -115,22 +129,43 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         .map(|parameter| parameter.name.unraw().to_string());
 
     // Locals of the generated code: hygienic, so they never meet the application's names.
-    let cx = Ident::new(if takes_cx { "cx" } else { "_cx" }, Span::mixed_site());
-    let arguments = Ident::new("arguments", Span::mixed_site());
-    let args = Ident::new("args", Span::mixed_site());
-    let parse = Ident::new("__tool_args", Span::mixed_site());
-    let body_name = Ident::new("__tool_body", Span::mixed_site());
+    let cx = Ident::new(
+        if takes_cx || !data.is_empty() {
+            "cx"
+        } else {
+            "_cx"
+        },
+        Span::mixed_site(),
+    );
+    let args = Ident::new(
+        if input.is_none() && parameters.is_empty() {
+            "_args"
+        } else {
+            "args"
+        },
+        Span::mixed_site(),
+    );
 
-    let mut body = function.clone();
-    // `async` is what `#[tool]` requires, and each parameter is a property of the schema: neither
-    // lint is the application's to fix on the body.
-    body.attrs =
-        vec![syn::parse_quote!(#[allow(clippy::unused_async, clippy::too_many_arguments)])];
-    body.attrs.extend(body_attrs.into_iter().cloned());
-    body.vis = Visibility::Inherited;
-    body.sig.ident = body_name.clone();
+    let (body_name, original_item, inner_item) = if options.factory.is_some() {
+        // The caller can use the original function without the runtime. Its
+        // parameter annotations have already been consumed by arguments::read.
+        body.attrs
+            .push(syn::parse_quote!(#[allow(clippy::unused_async, clippy::too_many_arguments)]));
+        (original.clone(), quote!(#body), TokenStream::new())
+    } else {
+        body.attrs =
+            vec![syn::parse_quote!(#[allow(clippy::unused_async, clippy::too_many_arguments)])];
+        body.attrs.extend(body_attrs.into_iter().cloned());
+        body.vis = Visibility::Inherited;
+        body.sig.ident = Ident::new("__tool_body", Span::mixed_site());
+        (body.sig.ident.clone(), TokenStream::new(), quote!(#body))
+    };
 
     let passed_cx = takes_cx.then(|| quote! { &#cx, });
+    let dependencies = data.iter().map(|ty| quote! { .requires_data::<#ty>() });
+    let injected = data
+        .iter()
+        .map(|ty| quote! { ::stonetread::Data::<#ty>::from_context(&#cx)? });
     let passed = parameters.iter().map(|parameter| {
         let field = &parameter.name;
         quote! { #args.#field }
@@ -151,21 +186,6 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         })
     });
 
-    // Checked before the arguments are read: an unknown property and an integer out
-    // of its type's range, each named in the message the model reads.
-    let takes: Vec<String> = parameters
-        .iter()
-        .map(|parameter| parameter.name.unraw().to_string())
-        .collect();
-    let integers: Vec<TokenStream> = parameters
-        .iter()
-        .filter_map(|parameter| {
-            let leaf = integer_leaf(&parameter.ty)?;
-            let key = parameter.name.unraw().to_string();
-            Some(quote! { (#key, #leaf) })
-        })
-        .collect();
-
     // The result type must be one a tool returns: `ToolReturn::into_output`, spanned at the
     // return type, is the one place a wrong type is reported.
     let into_output = quote_spanned! { output.span()=>
@@ -174,99 +194,75 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
 
     let approval = options.approval.then(|| quote! { .approval() });
     let idempotent = options.idempotent.then(|| quote! { .idempotent() });
-    if let Some((_, ty)) = input {
-        let gate = options.gate.as_ref().map_or_else(
-            || quote! { ::core::option::Option::None },
-            |path| quote_spanned! { path.span()=> ::core::option::Option::Some(#path) },
-        );
-        return Ok(quote! {
-            #(#outer_attrs)*
-            #[must_use]
-            #vis fn #name() -> ::stonetread::Tool {
-                #body
-
-                ::stonetread::Tool::builder(#tool_name)
-                    .description(#description)
-                    .input_function(
-                        #gate,
-                        |#cx: ::stonetread::ToolContext,
-                         #args: ::stonetread::Input<#ty>| async move {
-                            #body_name(#passed_cx #args).await #into_output
-                        },
-                    )
-                    #approval
-                    #idempotent
-            }
-        });
-    }
-
-    let gate = options.gate.as_ref().map(|path| {
-        // The application's gate function, spanned at the attribute so a wrong signature is
-        // reported there.
-        let gate_fn = quote_spanned! { path.span()=> #path };
-        quote! {
-            .gate(|#arguments, #cx| {
-                // Arguments that do not fit open the gate: the call then fails in the body's
-                // reading of them, and nothing of the tool runs.
-                match #parse(#arguments) {
-                    ::core::result::Result::Ok(#args) => #gate_fn(&#args, #cx),
-                    ::core::result::Result::Err(_) => ::stonetread::PermissionDecision::Open,
+    let gate = options.gate.as_ref().map_or_else(
+        || quote! { ::core::option::Option::None },
+        |path| quote_spanned! { path.span()=> ::core::option::Option::Some(#path) },
+    );
+    let (definition, binding) = if let Some(ty) = input {
+        (
+            TokenStream::new(),
+            quote! {
+                .input_function(
+                    #gate,
+                    |#cx: ::stonetread::ToolContext,
+                     #args: ::stonetread::Input<#ty>| async move {
+                        #body_name(#passed_cx #(#injected,)* #args).await #into_output
+                    },
+                )
+            },
+        )
+    } else {
+        (
+            quote! {
+                #(#cfg_attrs)*
+                #[doc = #args_doc]
+                #[derive(
+                    ::core::fmt::Debug,
+                    ::core::clone::Clone,
+                    ::stonetread::__private::serde::Deserialize,
+                )]
+                #[serde(
+                    crate = "::stonetread::__private::serde",
+                    deny_unknown_fields,
+                    expecting = "an object with the tool's arguments"
+                )]
+                #vis struct #args_name {
+                    #(#fields,)*
                 }
-            })
-        }
-    });
-
-    Ok(quote! {
-        #(#cfg_attrs)*
-        #[doc = #args_doc]
-        #[derive(
-            ::core::fmt::Debug,
-            ::core::clone::Clone,
-            ::stonetread::__private::serde::Deserialize,
-        )]
-        #[serde(
-            crate = "::stonetread::__private::serde",
-            deny_unknown_fields,
-            expecting = "an object with the tool's arguments"
-        )]
-        #vis struct #args_name {
-            #(#fields,)*
-        }
-
-        #(#outer_attrs)*
-        #[must_use]
-        #vis fn #name() -> ::stonetread::Tool {
-            #body
-
-            fn #parse(#arguments: &::stonetread::__private::serde_json::Value)
-                -> ::stonetread::ToolResult<#args_name>
-            {
-                let #args: #args_name = ::stonetread::__private::parse_arguments(
-                    #tool_name, #arguments, &[#(#takes),*], &[#(#integers),*],
-                )?;
-                #(#finite)*
-                ::core::result::Result::Ok(#args)
-            }
-
-            ::stonetread::Tool::builder(#tool_name)
-                .description(#description)
+            },
+            quote! {
                 .input_schema(::stonetread::__private::serde_json::json!({
                     "type": "object",
                     "properties": { #(#properties),* },
                     "required": [ #(#required),* ],
                     "additionalProperties": false
                 }))
-                .function(
-                    |#cx: ::stonetread::ToolContext,
-                     #arguments: ::stonetread::__private::serde_json::Value| async move {
-                        let #args = #parse(&#arguments)?;
-                        #body_name(#passed_cx #(#passed),*).await #into_output
+                .named_function::<#args_name, _, _>(
+                    #gate,
+                    |#args: &#args_name| {
+                        #(#finite)*
+                        ::core::result::Result::Ok(())
+                    },
+                    |#cx: ::stonetread::ToolContext, #args: #args_name| async move {
+                        #body_name(#passed_cx #(#injected,)* #(#passed),*).await #into_output
                     },
                 )
-                .with_typed_arguments()
-            #gate
-            #approval
-            #idempotent
+            },
+        )
+    };
+    Ok(quote! {
+        #definition
+        #original_item
+        #(#outer_attrs)*
+        #[must_use]
+        #vis fn #name() -> ::stonetread::Tool {
+            #inner_item
+            ::stonetread::Tool::builder(#tool_name)
+                .description(#description)
+                #binding
+                #(#dependencies)*
+                #approval
+                #idempotent
         }
     })
 }
@@ -348,23 +344,7 @@ fn finite_check(value: &TokenStream, ty: &Type) -> Option<TokenStream> {
     }
 }
 
-/// The integer type a parameter holds, through `Option` and `Vec`: its range is checked before
-/// the arguments are read, so the model is told the argument and the range.
-fn integer_leaf(ty: &Type) -> Option<String> {
-    let Type::Path(path) = strip(ty) else {
-        return None;
-    };
-    let name = last_ident(path)?;
-    match name.as_str() {
-        "Option" | "Vec" => integer_leaf(single_argument(path)?),
-        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
-            Some(name)
-        }
-        _ => None,
-    }
-}
-
-/// `approval`, `idempotent`, `gate = path`, each at most once.
+/// Each option may occur at most once.
 fn parse_options(attr: TokenStream) -> syn::Result<Options> {
     let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
     let mut options = Options::default();
@@ -386,6 +366,40 @@ fn parse_options(attr: TokenStream) -> syn::Result<Options> {
                 return Err(repeated(&meta));
             }
             *flag = true;
+        } else if path.is_ident("name") {
+            let Meta::NameValue(pair) = &meta else {
+                return Err(Error::new_spanned(&meta, "expected name = \"tool_name\""));
+            };
+            let Expr::Lit(ExprLit {
+                lit: Lit::Str(name),
+                ..
+            }) = &pair.value
+            else {
+                return Err(Error::new_spanned(
+                    &pair.value,
+                    "expected a string literal for the tool name",
+                ));
+            };
+            if name.value().trim().is_empty() {
+                return Err(Error::new_spanned(name, "the tool name cannot be empty"));
+            }
+            if options.name.replace(name.clone()).is_some() {
+                return Err(repeated(&meta));
+            }
+        } else if path.is_ident("factory") {
+            let Meta::NameValue(pair) = &meta else {
+                return Err(Error::new_spanned(&meta, "expected factory = tool_factory"));
+            };
+            let ident = match &pair.value {
+                Expr::Path(expr) => expr.path.get_ident(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                Error::new_spanned(&pair.value, "expected a plain identifier for the factory")
+            })?;
+            if options.factory.replace(ident.clone()).is_some() {
+                return Err(repeated(&meta));
+            }
         } else if path.is_ident("gate") {
             let Meta::NameValue(pair) = &meta else {
                 return Err(Error::new(
@@ -407,7 +421,7 @@ fn parse_options(attr: TokenStream) -> syn::Result<Options> {
             return Err(Error::new(
                 path.span(),
                 format!(
-                    "unknown #[tool] option `{}`: the options are `approval`, `gate = path` and `idempotent`",
+                    "unknown #[tool] option `{}`: expected `approval`, `gate = path`, `idempotent`, `name` or `factory`",
                     quote!(#path).to_string().replace(' ', "")
                 ),
             ));
@@ -496,79 +510,6 @@ fn description(doc_attrs: &[&Attribute]) -> Option<Description> {
     ))
 }
 
-/// An explicit `Input<T>` owns the whole argument object. Let Rust check the gate
-/// signature and the Serde and `JsonSchema` bounds on the application's type.
-fn structured_input(function: &ItemFn) -> syn::Result<Option<(bool, &Type)>> {
-    let inputs = &function.sig.inputs;
-    let takes_cx = matches!(inputs.first(), Some(FnArg::Typed(arg)) if is_tool_context(&arg.ty));
-    for arg in inputs.iter().skip(usize::from(takes_cx)) {
-        if let FnArg::Typed(typed) = arg
-            && let Type::Path(path) = strip(&typed.ty)
-            && last_ident(path).as_deref() == Some("Input")
-        {
-            let Some(inner) = single_argument(path) else {
-                return Err(Error::new(
-                    typed.ty.span(),
-                    "expected Input<T> with one object type",
-                ));
-            };
-            if inputs.len() != usize::from(takes_cx) + 1 {
-                return Err(Error::new(
-                    typed.ty.span(),
-                    "Input<T> takes the whole argument object and cannot be mixed with named parameters",
-                ));
-            }
-            return Ok(Some((takes_cx, inner)));
-        }
-    }
-    Ok(None)
-}
-
-/// Whether the first parameter is `&ToolContext`, and the other parameters.
-fn parameters(function: &ItemFn) -> syn::Result<(bool, Vec<Parameter>)> {
-    let mut takes_cx = false;
-    let mut parameters = Vec::new();
-    for (index, input) in function.sig.inputs.iter().enumerate() {
-        let FnArg::Typed(typed) = input else {
-            // A receiver was refused in `check_signature`.
-            continue;
-        };
-        let name = match &*typed.pat {
-            Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => {
-                ident.ident.clone()
-            }
-            other => {
-                return Err(Error::new(
-                    other.span(),
-                    "a #[tool] parameter must be a plain name (`city: String`), not a pattern: the name is the property the model fills in",
-                ));
-            }
-        };
-        if index == 0 && is_tool_context(&typed.ty) {
-            takes_cx = true;
-            continue;
-        }
-        let (schema, required) = match strip(&typed.ty) {
-            Type::Path(path) if last_ident(path).as_deref() == Some("Option") => {
-                let inner = single_argument(path).ok_or_else(|| unsupported(&typed.ty))?;
-                if matches!(strip(inner), Type::Path(inner) if last_ident(inner).as_deref() == Some("Option"))
-                {
-                    return Err(unsupported(&typed.ty));
-                }
-                (schema(inner)?, false)
-            }
-            _ => (schema(&typed.ty)?, true),
-        };
-        parameters.push(Parameter {
-            name,
-            ty: (*typed.ty).clone(),
-            schema,
-            required,
-        });
-    }
-    Ok((takes_cx, parameters))
-}
-
 /// `&ToolContext`, read by the type's last path segment.
 fn is_tool_context(ty: &Type) -> bool {
     let Type::Reference(reference) = strip(ty) else {
@@ -580,7 +521,8 @@ fn is_tool_context(ty: &Type) -> bool {
 
 /// The JSON Schema of a supported argument type. `Option` is handled by the
 /// caller, at the top only.
-fn schema(ty: &Type) -> syn::Result<TokenStream> {
+fn schema(ty: &Type, opts: &arguments::Attributes) -> syn::Result<TokenStream> {
+    let description = &opts.description;
     let stripped = strip(ty);
     match stripped {
         Type::Reference(_) => Err(Error::new(
@@ -605,29 +547,24 @@ fn schema(ty: &Type) -> syn::Result<TokenStream> {
                 Some(PathArguments::None)
             );
             match ident {
-                "String" if bare => Ok(quote! { { "type": "string" } }),
-                "bool" if bare => Ok(quote! { { "type": "boolean" } }),
+                "String" if bare => Ok(quote! { { #description "type": "string" } }),
+                "bool" if bare => Ok(quote! { { #description "type": "boolean" } }),
                 // Every integer type carries its bounds.
                 "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
                     if bare =>
                 {
-                    let ty = Ident::new(ident, Span::call_site());
-                    Ok(quote! { {
-                        "type": "integer",
-                        "minimum": ::core::primitive::#ty::MIN,
-                        "maximum": ::core::primitive::#ty::MAX
-                    } })
+                    Ok(opts.integer(ident))
                 }
-                "f32" | "f64" if bare => Ok(quote! { { "type": "number" } }),
-                "Value" if bare => Ok(quote! { {} }),
+                "f32" | "f64" if bare => Ok(quote! { { #description "type": "number" } }),
+                "Value" if bare => Ok(quote! { {#description} }),
                 "Vec" => {
                     let inner = single_argument(path).ok_or_else(|| unsupported(ty))?;
                     if matches!(strip(inner), Type::Path(inner) if last_ident(inner).as_deref() == Some("Option"))
                     {
                         return Err(unsupported(ty));
                     }
-                    let items = schema(inner)?;
-                    Ok(quote! { { "type": "array", "items": #items } })
+                    let items = schema(inner, &arguments::Attributes::default())?;
+                    Ok(quote! { { #description "type": "array", "items": #items } })
                 }
                 _ => Err(unsupported(ty)),
             }
@@ -747,6 +684,138 @@ mod tests {
                 },
             );
             assert!(error.contains("Input<T>"), "{error}");
+        }
+    }
+
+    #[test]
+    fn public_name_factory_and_rust_args_are_independent() {
+        let out = expanded(
+            quote!(name = "search", factory = register_search, gate = check),
+            quote! {
+                /// Search.
+                pub async fn search_minutes(
+                    cx: &ToolContext,
+                    shop: Data<Shop>,
+                    index: stonetread::Data<SearchIndex>,
+                    /// Text to find.
+                    query: String,
+                    #[arg(description = "Result count", default = 5, min = 1, max = 100)]
+                    limit: usize,
+                ) -> ToolResult<String> { Ok(query) }
+            },
+        );
+        for token in [
+            "pub async fn search_minutes",
+            "pub fn register_search ()",
+            "Tool :: builder (\"search\")",
+            "pub struct SearchMinutesArgs",
+            "\"description\" : \"Text to find.\"",
+            "\"description\" : \"Result count\"",
+            "\"required\" : [\"query\"]",
+            "\"default\"",
+            ". requires_data :: < Shop >",
+            ". requires_data :: < SearchIndex >",
+            "Data :: < Shop > :: from_context (& cx)",
+            "Option :: Some (check)",
+        ] {
+            assert!(out.contains(token), "{token} in {out}");
+        }
+        for token in [
+            "# [arg",
+            "pub shop",
+            "pub index",
+            "pub cx",
+            "struct SearchArgs",
+        ] {
+            assert!(!out.contains(token), "{token} in {out}");
+        }
+    }
+
+    #[test]
+    fn typed_input_can_follow_injected_data() {
+        let out = expanded(
+            quote!(),
+            quote! {
+                /// Tool.
+                async fn search(shop: Data<Shop>, Input(q): Input<Query>) -> ToolResult<String> { Ok(q.text) }
+            },
+        );
+        assert!(out.contains(". input_function ("), "{out}");
+        assert!(out.contains("from_context (& cx) ? , args"), "{out}");
+        assert!(!out.contains("pub shop"), "{out}");
+    }
+
+    #[test]
+    fn name_and_factory_need_one_value_of_the_right_kind() {
+        for (attrs, expected) in [
+            (quote!(name = 42), "string literal"),
+            (quote!(name = " "), "cannot be empty"),
+            (quote!(name = "a", name = "b"), "given twice"),
+            (quote!(factory = transfer), "different name"),
+            (quote!(factory = module::make), "plain identifier"),
+            (quote!(factory = a, factory = b), "given twice"),
+        ] {
+            assert!(error_of(attrs, transfer()).contains(expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn integer_literals_cover_signed_minimum_and_unsigned_maximum() {
+        let out = expanded(
+            quote!(),
+            quote! {
+                /// Tool.
+                async fn narrow(
+                    #[arg(min = -128, default = -1, max = 0)] small: i8,
+                    #[arg(default = -9223372036854775808)] least: i64,
+                    #[arg(max = 18446744073709551615u64)] big: u64
+                ) -> ToolResult<String> { todo!() }
+            },
+        );
+        assert!(out.contains("\"required\" : [\"big\"]"), "{out}");
+        assert!(out.contains("18446744073709551615"), "{out}");
+        assert!(out.contains("9223372036854775808"), "{out}");
+    }
+
+    #[test]
+    fn invalid_argument_options_are_diagnosed_at_expansion() {
+        for (inputs, expected) in [
+            (quote!(#[arg(default = 1)] cx: &ToolContext), "model fields"),
+            (quote!(#[arg(min = 1)] q: Input<Query>), "model fields"),
+            (quote!(#[arg(max = 1)] db: Data<Db>), "model fields"),
+            (quote!(query: String, db: Data<Db>), "must precede"),
+            (quote!(db: Data), "one application type"),
+            (
+                quote!(#[arg(default = 1)] size: Option<u32>),
+                "plain integer",
+            ),
+            (quote!(#[arg(min = 1)] size: Vec<u32>), "plain integer"),
+            (quote!(#[arg(max = 1)] size: f64), "plain integer"),
+            (quote!(#[arg(default = 1)] size: String), "plain integer"),
+            (quote!(#[arg(min = -1)] n: u32), "out of range"),
+            (quote!(#[arg(default = 256)] n: u8), "out of range"),
+            (quote!(#[arg(min = -129)] n: i8), "out of range"),
+            (quote!(#[arg(max = 3, min = 4)] n: u16), "cannot be less"),
+            (quote!(#[arg(default = -9, min = 1)] n: i16), "outside"),
+            (quote!(#[arg(default = 9, max = 7)] n: u16), "outside"),
+            (quote!(#[arg(default = f())] n: u16), "integer literal"),
+            (quote!(#[arg(min = 1, min = 2)] n: u16), "twice"),
+            (quote!(#[arg(max = 1)] #[arg(max = 2)] n: u16), "twice"),
+            (quote!(#[arg(step = 1)] n: u16), "expected one of"),
+            (quote!(#[arg(description = 1)] n: u16), "string literal"),
+            (
+                quote!(#[doc = "A"] #[arg(description = "B")] n: u16),
+                "one description",
+            ),
+        ] {
+            let error = error_of(
+                quote!(),
+                quote! {
+                    /// Tool.
+                    async fn search(#inputs) -> ToolResult<String> { todo!() }
+                },
+            );
+            assert!(error.contains(expected), "{error} for {inputs}");
         }
     }
 
@@ -964,7 +1033,7 @@ mod tests {
         );
         assert!(out.contains(". description (\"돈을 보낸다.\")"), "{out}");
         assert!(out.contains(". input_schema ("), "{out}");
-        assert!(out.contains(". function ("), "{out}");
+        assert!(out.contains(". named_function ::"), "{out}");
         assert!(!out.contains("Tool :: function"), "{out}");
     }
 
@@ -974,7 +1043,10 @@ mod tests {
             quote!(approval, gate = checks::transfer_gate, idempotent),
             transfer(),
         );
-        assert!(out.contains(". gate ("), "{out}");
+        assert!(
+            out.contains("Option :: Some (checks :: transfer_gate)"),
+            "{out}"
+        );
         assert!(out.contains("checks :: transfer_gate"), "{out}");
         assert!(out.contains(". approval ()"), "{out}");
         assert!(out.contains(". idempotent ()"), "{out}");

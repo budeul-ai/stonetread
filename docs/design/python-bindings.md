@@ -5,6 +5,8 @@ StoneTread는 일반 CPython 3.14 이상과 free-threaded CPython 3.14t 이상�
 ## 입력과 결과
 
 - `@tool`은 검증한 인자와 기본값을 gate와 함수에 동일하게 전달한다. `Annotated[T, "설명"]`의 설명은 입력 schema에 들어간다. 도구가 정상 반환한 뒤 결과 직렬화에 실패하면 호출을 실행했다는 사실을 보존한다.
+- 기본값이 있는 인자는 모델이 생략하거나 `null`을 보내면 함수 기본값을 적용한다. `@tool(expose_defaults=True)`를 설정하면 타입에 맞는 스칼라 기본값을 스키마와 자동 승인 문구에 공개한다. 민감한 값은 공개하지 않는다. [도구 인자 설정](../components/tools.mdx)
+- 앱 공통 gate만 설정한 경우도 도구의 인자를 먼저 검사하고 승인 시점의 입력 지문과 재개 시점의 지문을 비교한다. 이전 버전에서 지문 없이 승인 대기 중인 호출은 업그레이드 후 실행이 거절될 수 있으므로, 배포 전에 해당 대기를 처리한다.
 - 실행한 서버 도구의 결과 본문은 도구가 반환한 값이다. `Message`와 `StoredMessage`에는 승인 출처 `allowed_by`, `approved_by`가 따로 있다. `ScriptedProvider`의 요청을 읽으면 프레임워크가 넣은 메시지의 종류를 `testing.ChatMessage.framework`에서 확인할 수 있다.
 - 시각은 UTC 시간대가 있는 `datetime`이다. 선택값이 없으면 `None`을 받으며, 대화 스냅숏의 AG-UI 키는 camelCase다. [UTC 시각과 정밀도](timestamps.md)
 

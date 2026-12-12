@@ -240,31 +240,22 @@ async fn arguments_that_do_not_fit_fail_the_call_with_a_message() {
         .call(tool_context("assistant").build(), json!({}))
         .await
         .unwrap_err();
-    assert!(
-        error
-            .message()
-            .starts_with("the arguments do not fit the tool `weather`: missing field `city`"),
-        "{}",
-        error.message()
-    );
+    assert_problem(error.message(), "/city", "missing field `city`");
 }
 
 #[tokio::test]
-async fn arguments_that_do_not_fit_open_the_gate_and_run_nothing() {
+async fn invalid_arguments_are_rejected_before_either_gate() {
     let tool = transfer();
     let (calls, cx) = counted();
     let misfit = json!({ "to": "민수", "amount": "a lot" });
-    // Of the two gates only approval is left: the gate function did not judge.
+    // Even an unconditional approval must not prompt for a call that cannot run.
+    assert!(tool.check_arguments(&misfit).is_err());
     assert!(matches!(
         tool.check(&misfit, &cx),
-        PermissionDecision::Approval(_)
+        PermissionDecision::Deny(_)
     ));
     let error = tool.call(cx, misfit).await.unwrap_err();
-    assert!(
-        error
-            .message()
-            .contains("the arguments do not fit the tool `transfer`")
-    );
+    assert!(error.message().contains("input /amount"), "{error}");
     assert_eq!(calls.count(), 0);
 
     /// 게이트만 있다.
@@ -273,19 +264,19 @@ async fn arguments_that_do_not_fit_open_the_gate_and_run_nothing() {
         Ok(amount.to_string())
     }
     fn only_gate(_args: &GateOnlyArgs, _cx: &ToolContext) -> PermissionDecision {
-        PermissionDecision::deny("never")
+        panic!("gate must not be called")
     }
     let cx = tool_context("assistant").build();
-    assert_eq!(
+    assert!(matches!(
         gate_only().check(&json!({ "amount": -1 }), &cx),
-        PermissionDecision::Open
-    );
+        PermissionDecision::Deny(_)
+    ));
     // A sequence with the right values is still not the object the tool declares.
     let positional = json!([100]);
-    assert_eq!(
+    assert!(matches!(
         gate_only().check(&positional, &cx),
-        PermissionDecision::Open
-    );
+        PermissionDecision::Deny(_)
+    ));
     let error = gate_only().call(cx, positional).await.unwrap_err();
     assert!(error.message().contains("expected an object"));
 }
@@ -402,28 +393,24 @@ async fn booked(arguments: Value) -> Result<String, String> {
         .map_err(|error| error.message().to_owned())
 }
 
+fn assert_problem(message: &str, path: &str, reason: &str) {
+    assert!(message.contains(&format!("input {path}")), "{message}");
+    assert!(message.contains(reason), "{message}");
+}
+
 #[tokio::test]
-async fn unknown_arguments_are_refused_with_the_names_the_tool_takes() {
+async fn unknown_arguments_are_refused_with_a_path_and_name() {
     let error =
         booked(json!({ "room": "A", "hours": 2, "floor": 3, "budget": 1.5, "projecter": true }))
             .await
             .unwrap_err();
-    assert_eq!(
-        error,
-        "the arguments do not fit the tool `book_room`: unknown argument `projecter`; this tool \
-         takes `room`, `hours`, `floor`, `budget`, `projector`"
-    );
+    assert_problem(&error, "/projecter", "unknown argument `projecter`");
     assert_eq!(book_room().input_schema()["additionalProperties"], false);
-    // A tool without parameters says so.
     let error = ping()
         .call(tool_context("assistant").build(), json!({ "host": "a" }))
         .await
         .unwrap_err();
-    assert_eq!(
-        error.message(),
-        "the arguments do not fit the tool `ping`: unknown argument `host`; this tool takes no \
-         arguments"
-    );
+    assert_problem(error.message(), "/host", "unknown argument `host`");
 }
 
 /// 층마다 잰다.
@@ -437,49 +424,27 @@ async fn integer_arguments_out_of_range_are_refused() {
     let error = booked(json!({ "room": "A", "hours": 300, "floor": 3, "budget": 1.5 }))
         .await
         .unwrap_err();
-    assert_eq!(
-        error,
-        "the arguments do not fit the tool `book_room`: `hours` is an integer from 0 to 255, not \
-         300"
-    );
+    assert_problem(&error, "/hours", "maximum 255");
     let error = booked(json!({ "room": "A", "hours": -1, "floor": 3, "budget": 1.5 }))
         .await
         .unwrap_err();
-    assert!(
-        error.ends_with("`hours` is an integer from 0 to 255, not -1"),
-        "{error}"
-    );
+    assert_problem(&error, "/hours", "minimum 0");
     let error = booked(json!({ "room": "A", "hours": 2, "floor": 40000, "budget": 1.5 }))
         .await
         .unwrap_err();
-    assert!(
-        error.ends_with("`floor` is an integer from -32768 to 32767, not 40000"),
-        "{error}"
-    );
+    assert_problem(&error, "/floor", "maximum 32767");
     // Inside a list, and inside an `Option`.
     let cx = || tool_context("assistant").build();
     let error = measure()
         .call(cx(), json!({ "levels": [1, 200] }))
         .await
         .unwrap_err();
-    assert!(
-        error
-            .message()
-            .ends_with("`levels` holds integers from -128 to 127, not 200"),
-        "{}",
-        error.message()
-    );
+    assert_problem(error.message(), "/levels/1", "maximum 127");
     let error = measure()
         .call(cx(), json!({ "levels": [], "count": 70000 }))
         .await
         .unwrap_err();
-    assert!(
-        error
-            .message()
-            .ends_with("`count` is an integer from 0 to 65535, not 70000"),
-        "{}",
-        error.message()
-    );
+    assert_problem(error.message(), "/count", "maximum 65535");
     let output = measure()
         .call(cx(), json!({ "levels": [-128, 127], "count": null }))
         .await
@@ -515,10 +480,9 @@ async fn a_float_that_overflows_is_refused() {
         PermissionDecision::deny("the gate was called")
     }
     let cx = tool_context("assistant").build();
-    assert_eq!(
-        reading().check(&json!({ "value": 1e40 }), &cx),
-        PermissionDecision::Open
-    );
+    let overflow = reading().check(&json!({ "value": 1e40 }), &cx);
+    assert!(matches!(overflow, PermissionDecision::Deny(_)));
+    assert_ne!(overflow, PermissionDecision::deny("the gate was called"));
     assert_eq!(
         reading().check(&json!({ "value": 1.0 }), &cx),
         PermissionDecision::deny("the gate was called")
@@ -557,9 +521,7 @@ async fn a_tool_without_parameters_takes_null_and_an_empty_object() {
         .await
         .unwrap_err();
     assert!(
-        error
-            .message()
-            .contains("expected an object with the tool's arguments"),
+        error.message().contains("expected an object"),
         "{}",
         error.message()
     );
@@ -602,4 +564,98 @@ async fn old_search(query: String) -> ToolResult<String> {
 #[allow(deprecated)] // the deprecation is on `old_search()`, the function the application names
 fn attributes_stay_on_the_tools_function() {
     assert_eq!(old_search().name(), "old_search");
+}
+
+/// Search by title.
+#[tool(name = "search_documents", factory = document_tool, gate = document_gate)]
+async fn find_documents(
+    /// A word in the title.
+    query: String,
+    /// Maximum number of results.
+    #[arg(default = 5, min = 1, max = 100)]
+    limit: usize,
+) -> ToolResult<String> {
+    Ok(format!("{query}/{limit}"))
+}
+
+fn document_gate(args: &FindDocumentsArgs, _cx: &ToolContext) -> PermissionDecision {
+    PermissionDecision::approval(format!("Search {} with limit {}?", args.query, args.limit))
+}
+
+#[tokio::test]
+async fn the_wire_name_is_independent_of_the_rust_function_and_its_factory() {
+    let agent = Agent::builder("assistant")
+        .model("scripted")
+        .tool(document_tool)
+        .build()
+        .unwrap();
+    let tool = &agent.tools()[0];
+    assert_eq!(tool.name(), "search_documents");
+    assert_eq!(tool.description(), "Search by title.");
+    assert_eq!(
+        tool.input_schema(),
+        &json!({
+            "type":"object",
+            "properties":{
+                "query":{"type":"string","description":"A word in the title."},
+                "limit":{"type":"integer","description":"Maximum number of results.",
+                         "default":5,"minimum":1,"maximum":100}
+            },
+            "required":["query"],
+            "additionalProperties":false
+        })
+    );
+    let cx = tool_context("assistant").build();
+    let query = json!({"query":"query"});
+    let PermissionDecision::Approval(ask) = tool.check(&query, &cx) else {
+        panic!("the gate must see the default");
+    };
+    assert!(ask.message.contains("limit=5 (default)"), "{}", ask.message);
+    assert!(
+        ask.message.contains("Search query with limit 5?"),
+        "{}",
+        ask.message
+    );
+    assert_eq!(
+        tool.check(&json!({"query":"query","limit":5}), &cx),
+        PermissionDecision::approval("Search query with limit 5?")
+    );
+    let actual = tool.call(cx, query).await.unwrap().content;
+    assert_eq!(actual, find_documents("query".into(), 5).await.unwrap());
+}
+
+#[tokio::test]
+async fn signed_limits_are_inclusive_and_only_an_omitted_field_gets_a_default() {
+    /// Shift a date.
+    #[tool]
+    async fn shift(#[arg(default = -1, min = -2, max = 3)] days: i8) -> ToolResult<String> {
+        Ok(days.to_string())
+    }
+    let tool = shift();
+    assert_eq!(
+        tool.input_schema()["properties"]["days"],
+        json!({
+            "type":"integer", "default":-1, "minimum":-2, "maximum":3
+        })
+    );
+    let cx = tool_context("assistant").build();
+    for (args, expected) in [
+        (Value::Null, "-1"),
+        (json!({}), "-1"),
+        (json!({"days":-2}), "-2"),
+        (json!({"days":3}), "3"),
+    ] {
+        assert_eq!(tool.call(cx.clone(), args).await.unwrap().content, expected);
+    }
+    for days in [json!(-3), json!(4), Value::Null, json!(1.5)] {
+        let args = json!({"days":days});
+        let error = tool.check_arguments(&args).unwrap_err();
+        assert!(error.message().contains("days"), "{error}");
+        assert!(matches!(
+            tool.check(&args, &cx),
+            PermissionDecision::Deny(_)
+        ));
+        let direct = tool.call(cx.clone(), args).await.unwrap_err();
+        assert_eq!(direct.message(), error.message());
+    }
 }

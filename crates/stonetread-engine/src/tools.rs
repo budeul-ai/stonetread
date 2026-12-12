@@ -302,8 +302,10 @@ pub(crate) async fn gate_call(
     }
     let cx = tool_context(live, exec, approved_by, None);
     let may_ask = matches!(exec.kind, CallKind::Server(_) | CallKind::Toolset { .. });
-    let check = |kind: &CallKind, args: &Value, ctx: &ToolContext| {
+    let app_gate = live.parts.gate.is_some();
+    let check = move |kind: &CallKind, args: &Value, ctx: &ToolContext| {
         std::panic::catch_unwind(AssertUnwindSafe(|| match kind {
+            CallKind::Server(tool) if app_gate => tool.check_before_app_gate(args, ctx),
             CallKind::Server(tool) => tool.check_for_attempt(args, ctx),
             CallKind::Toolset { toolset, tool } => toolset.gate(tool, ctx),
             _ => PermissionDecision::Open,
@@ -351,6 +353,13 @@ pub(crate) async fn gate_call(
     };
     let mut own = own;
     let mut app = app;
+    // The tool already described the defaults if it requested approval itself.
+    if !matches!(own, PermissionDecision::Approval(_))
+        && let (CallKind::Server(tool), Some(Ok(PermissionDecision::Approval(ask)))) =
+            (&exec.kind, &mut app)
+    {
+        tool.show_defaults(&exec.args, &mut ask.message);
+    }
     if own.asks()
         && app
             .as_ref()
@@ -1229,12 +1238,15 @@ async fn unknown_rules(
         }
         carrying::Retry::Ask => {
             // Approved or allowed by a grant, and it may be run again: a person is asked (2.8).
-            let question = questions::retry(
+            let mut question = questions::retry(
                 &next.shown(),
                 said,
                 exec.requested_by.as_ref(),
                 live.question_timeout(),
             );
+            if let CallKind::Server(tool) = &next.kind {
+                tool.show_defaults(&next.args, &mut question.body.message);
+            }
             live.finish_questions.push(question);
             Ok(None)
         }

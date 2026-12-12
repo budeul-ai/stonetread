@@ -120,7 +120,7 @@ pub use stonetread_core::{
 pub use stonetread_core::{
     Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult, ClockOffset,
     Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource, CustomCompaction,
-    CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, ExecutionScope, FinishedRun,
+    CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Data, Error, ErrorCode, ExecutionScope, FinishedRun,
     GateDecision, GateError, Grant, GrantId, GrantQuery, Input, Instruction, Interrupt, IntoStore,
     IntoTool, Message, MessageId, ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError,
     Outcome, OutputSpeed, PendingQuestion, PermissionDecision, PostedQuestion, Question,
@@ -179,99 +179,6 @@ pub mod __private {
     impl ToolReturn for crate::ToolOutput {
         fn into_output(self) -> crate::ToolOutput {
             self
-        }
-    }
-
-    /// Reads named arguments for a macro tool and its gate. A null input represents an empty
-    /// object. Unknown properties and out-of-range integers get an error the model can act on.
-    pub fn parse_arguments<T: serde::de::DeserializeOwned>(
-        tool: &str,
-        arguments: &serde_json::Value,
-        takes: &[&str],
-        integers: &[(&str, &str)],
-    ) -> Result<T, crate::ToolError> {
-        let empty;
-        let arguments = if arguments.is_null() {
-            empty = serde_json::Value::Object(serde_json::Map::new());
-            &empty
-        } else {
-            arguments
-        };
-        let Some(object) = arguments.as_object() else {
-            return Err(crate::ToolError::new(format!(
-                "the arguments do not fit the tool `{tool}`: expected an object with the tool's arguments"
-            )));
-        };
-        if let Some(unknown) = object.keys().find(|key| !takes.contains(&key.as_str())) {
-            let what = if takes.is_empty() {
-                "this tool takes no arguments".to_owned()
-            } else {
-                let names: Vec<String> = takes.iter().map(|name| format!("`{name}`")).collect();
-                format!("this tool takes {}", names.join(", "))
-            };
-            return Err(crate::ToolError::new(format!(
-                "the arguments do not fit the tool `{tool}`: unknown argument `{unknown}`; {what}"
-            )));
-        }
-        for (name, ty) in integers {
-            let Some(value) = object.get(*name) else {
-                continue;
-            };
-            let (min, max) = bounds(ty);
-            if let Some(found) = out_of_range(value, min, max) {
-                let is = if value.is_array() {
-                    "holds integers"
-                } else {
-                    "is an integer"
-                };
-                return Err(crate::ToolError::new(format!(
-                    "the arguments do not fit the tool `{tool}`: `{name}` {is} from {min} to {max}, not {found}"
-                )));
-            }
-        }
-        T::deserialize(arguments).map_err(|error| {
-            crate::ToolError::new(format!(
-                "the arguments do not fit the tool `{tool}`: {error}"
-            ))
-        })
-    }
-
-    /// The range of an integer type, by its name.
-    fn bounds(ty: &str) -> (i128, i128) {
-        match ty {
-            "i8" => (i8::MIN.into(), i8::MAX.into()),
-            "i16" => (i16::MIN.into(), i16::MAX.into()),
-            "i32" => (i32::MIN.into(), i32::MAX.into()),
-            "i64" => (i64::MIN.into(), i64::MAX.into()),
-            "isize" => (
-                i128::try_from(isize::MIN).unwrap_or(i128::MIN),
-                i128::try_from(isize::MAX).unwrap_or(i128::MAX),
-            ),
-            "u8" => (0, u8::MAX.into()),
-            "u16" => (0, u16::MAX.into()),
-            "u32" => (0, u32::MAX.into()),
-            "u64" => (0, u64::MAX.into()),
-            "usize" => (0, i128::try_from(usize::MAX).unwrap_or(i128::MAX)),
-            _ => (i128::MIN, i128::MAX),
-        }
-    }
-
-    /// The first whole number in `value` (a number, or arrays of them) outside `min..=max`, as
-    /// JSON wrote it. A number with a fraction, or too large for 64 bits, is the struct's
-    /// reading to refuse ("invalid type: floating point").
-    fn out_of_range(value: &serde_json::Value, min: i128, max: i128) -> Option<String> {
-        match value {
-            serde_json::Value::Number(number) => {
-                let whole = number
-                    .as_i64()
-                    .map(i128::from)
-                    .or_else(|| number.as_u64().map(i128::from))?;
-                (!(min..=max).contains(&whole)).then(|| number.to_string())
-            }
-            serde_json::Value::Array(items) => {
-                items.iter().find_map(|item| out_of_range(item, min, max))
-            }
-            _ => None,
         }
     }
 }

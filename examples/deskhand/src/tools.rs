@@ -15,10 +15,6 @@ fn worker(cx: &ToolContext) -> String {
         .map_or_else(|| "test".to_owned(), |w| w.0.clone())
 }
 
-fn shop(cx: &ToolContext) -> &Shop {
-    cx.data::<Shop>()
-}
-
 fn db_error(e: sqlx::Error) -> ToolError {
     ToolError::new(format!("the shop database failed: {e}"))
 }
@@ -45,8 +41,8 @@ fn effect(
 /// Looks up one order of the shop by its id (for example A-1001): items, total, status and
 /// shipping address.
 #[tool(idempotent)]
-pub async fn lookup_order(cx: &ToolContext, order_id: String) -> ToolResult<String> {
-    match shop(cx).order(&order_id).await.map_err(db_error)? {
+pub async fn lookup_order(shop: Data<Shop>, order_id: String) -> ToolResult<String> {
+    match shop.order(&order_id).await.map_err(db_error)? {
         Some(o) => Ok(serde_json::to_string(&o).unwrap_or_default()),
         None => Err(ToolError::new(format!("there is no order {order_id}"))),
     }
@@ -55,8 +51,8 @@ pub async fn lookup_order(cx: &ToolContext, order_id: String) -> ToolResult<Stri
 /// Lists the orders of one customer. `customer` is the customer's user id, such as
 /// user:alice.
 #[tool(idempotent)]
-pub async fn list_orders(cx: &ToolContext, customer: String) -> ToolResult<String> {
-    let orders = shop(cx).orders_of(&customer).await.map_err(db_error)?;
+pub async fn list_orders(shop: Data<Shop>, customer: String) -> ToolResult<String> {
+    let orders = shop.orders_of(&customer).await.map_err(db_error)?;
     Ok(serde_json::to_string(&orders).unwrap_or_default())
 }
 
@@ -65,11 +61,11 @@ pub async fn list_orders(cx: &ToolContext, customer: String) -> ToolResult<Strin
 #[tool(gate = refund_gate)]
 pub async fn refund_order(
     cx: &ToolContext,
+    shop: Data<Shop>,
     order_id: String,
     amount_cents: u32,
     reason: String,
 ) -> ToolResult<String> {
-    let shop = shop(cx);
     let Some(order) = shop.order(&order_id).await.map_err(db_error)? else {
         return Err(ToolError::new(format!("there is no order {order_id}")));
     };
@@ -123,14 +119,14 @@ pub fn refund_gate(args: &RefundOrderArgs, _cx: &ToolContext) -> PermissionDecis
 #[tool]
 pub async fn add_order_note(
     cx: &ToolContext,
+    shop: Data<Shop>,
     order_id: String,
     note: String,
     delay_secs: Option<u32>,
 ) -> ToolResult<String> {
     // The effect happens first, then the tool is slow: a process killed during the sleep
     // has done the work but not reported it.
-    shop(cx)
-        .record_effect(effect(cx, "note", &order_id, note.clone())?, None)
+    shop.record_effect(effect(cx, "note", &order_id, note.clone())?, None)
         .await
         .map_err(db_error)?;
     tokio::time::sleep(Duration::from_secs(u64::from(delay_secs.unwrap_or(0)))).await;
@@ -142,11 +138,12 @@ pub async fn add_order_note(
 #[tool(idempotent)]
 pub async fn sync_inventory(
     cx: &ToolContext,
+    shop: Data<Shop>,
     order_id: String,
     delay_secs: Option<u32>,
 ) -> ToolResult<String> {
     let key = format!("{}/{}", cx.scope(), cx.tool_call_id());
-    let first = shop(cx)
+    let first = shop
         .record_effect(effect(cx, "sync", &order_id, "reserved")?, Some(key))
         .await
         .map_err(db_error)?;
@@ -161,23 +158,21 @@ pub async fn sync_inventory(
 /// Builds the weekly sales report. Takes `seconds` seconds; stops early when the run is
 /// stopped.
 #[tool(idempotent)]
-pub async fn slow_report(cx: &ToolContext, seconds: u32) -> ToolResult<String> {
-    shop(cx)
-        .record_effect(
-            effect(cx, "report-start", "-", format!("{seconds}s"))?,
-            None,
-        )
-        .await
-        .map_err(db_error)?;
+pub async fn slow_report(cx: &ToolContext, shop: Data<Shop>, seconds: u32) -> ToolResult<String> {
+    shop.record_effect(
+        effect(cx, "report-start", "-", format!("{seconds}s"))?,
+        None,
+    )
+    .await
+    .map_err(db_error)?;
     tokio::select! {
         () = tokio::time::sleep(Duration::from_secs(u64::from(seconds))) => {}
         () = cx.cancelled() => {
-            let _ = shop(cx).record_effect(effect(cx, "report-stopped", "-", "")?, None).await;
+            let _ = shop.record_effect(effect(cx, "report-stopped", "-", "")?, None).await;
             return Err(ToolError::stopped("the report was stopped before it was done"));
         }
     }
-    shop(cx)
-        .record_effect(effect(cx, "report-done", "-", "")?, None)
+    shop.record_effect(effect(cx, "report-done", "-", "")?, None)
         .await
         .map_err(db_error)?;
     Ok(format!(
@@ -188,18 +183,16 @@ pub async fn slow_report(cx: &ToolContext, seconds: u32) -> ToolResult<String> {
 /// Exports every order to the accounting system. Takes `seconds` seconds and cannot be
 /// interrupted once it has started.
 #[tool]
-pub async fn slow_export(cx: &ToolContext, seconds: u32) -> ToolResult<String> {
-    shop(cx)
-        .record_effect(
-            effect(cx, "export-start", "-", format!("{seconds}s"))?,
-            None,
-        )
-        .await
-        .map_err(db_error)?;
+pub async fn slow_export(cx: &ToolContext, shop: Data<Shop>, seconds: u32) -> ToolResult<String> {
+    shop.record_effect(
+        effect(cx, "export-start", "-", format!("{seconds}s"))?,
+        None,
+    )
+    .await
+    .map_err(db_error)?;
     // Deliberately deaf to cancellation.
     tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
-    shop(cx)
-        .record_effect(effect(cx, "export-done", "-", "")?, None)
+    shop.record_effect(effect(cx, "export-done", "-", "")?, None)
         .await
         .map_err(db_error)?;
     Ok(format!(
@@ -209,8 +202,8 @@ pub async fn slow_export(cx: &ToolContext, seconds: u32) -> ToolResult<String> {
 
 /// Exports the full event history of an order, line by line. The history is long.
 #[tool(idempotent)]
-pub async fn export_order_history(cx: &ToolContext, order_id: String) -> ToolResult<String> {
-    if shop(cx).order(&order_id).await.map_err(db_error)?.is_none() {
+pub async fn export_order_history(shop: Data<Shop>, order_id: String) -> ToolResult<String> {
+    if shop.order(&order_id).await.map_err(db_error)?.is_none() {
         return Err(ToolError::new(format!("there is no order {order_id}")));
     }
     // About 1.5 MiB: 20,000 lines of about 80 bytes. The last line says how it ends.

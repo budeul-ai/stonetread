@@ -5,8 +5,15 @@ use stonetread::testing::{Pause, Reply, ScriptedProvider};
 struct Documents(std::collections::BTreeMap<ThreadId, Vec<String>>);
 
 /// 이 대화의 회의록 제목을 검색한다.
-#[tool(idempotent)]
-async fn search(cx: &ToolContext, query: String, limit: Option<usize>) -> ToolResult<String> {
+#[tool(name = "search", idempotent)]
+async fn search_minutes(
+    cx: &ToolContext,
+    /// 제목에 포함할 검색어
+    query: String,
+    /// 최대 검색 개수
+    #[arg(default = 5, min = 1, max = 100)]
+    limit: usize,
+) -> ToolResult<String> {
     let thread = cx
         .conversation_id()
         .ok_or_else(|| ToolError::new("대화가 필요합니다."))?;
@@ -18,7 +25,7 @@ async fn search(cx: &ToolContext, query: String, limit: Option<usize>) -> ToolRe
     Ok(titles
         .iter()
         .filter(|title| title.contains(&query))
-        .take(limit.unwrap_or(5))
+        .take(limit)
         .cloned()
         .collect::<Vec<_>>()
         .join("\n"))
@@ -40,7 +47,7 @@ async fn main() -> stonetread::Result<()> {
         .agent(
             Agent::builder("search")
                 .model("scripted")
-                .tool(search)
+                .tool(search_minutes)
                 .build()?,
         )
         .build()

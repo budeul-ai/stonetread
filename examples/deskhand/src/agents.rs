@@ -57,6 +57,19 @@ const OPS: &str = "You are ops. You act on orders: refunds (refund_order, amount
 syncs, reports, exports and carrier pickups (carrier__ tools). Do what was asked with the tools, then say in one \
 or two sentences what you did. If a tool fails, say so plainly and do not retry more than once.";
 
+/// Local tools available only to Ops. The carrier is a separate remote toolset.
+fn ops_tools() -> Vec<Tool> {
+    vec![
+        tools::refund_order(),
+        tools::add_order_note(),
+        tools::sync_inventory(),
+        tools::slow_report(),
+        tools::slow_export(),
+        tools::export_order_history(),
+        tools::run_diagnostics(),
+    ]
+}
+
 impl Desk {
     async fn assemble(&self, start: &RunStart) -> Result<Agent, ResolveError> {
         let key = start.agent().as_str();
@@ -122,14 +135,7 @@ impl Desk {
         agent = match key {
             "support" => agent.tool(tools::list_orders).skills(self.skills()?),
             _ => {
-                agent = agent
-                    .tool(tools::refund_order)
-                    .tool(tools::add_order_note)
-                    .tool(tools::sync_inventory)
-                    .tool(tools::slow_report)
-                    .tool(tools::slow_export)
-                    .tool(tools::export_order_history)
-                    .tool(tools::run_diagnostics);
+                agent = agent.tools(ops_tools());
                 if let Some(url) = &self.config.carrier_url {
                     agent = agent.toolset(self.carrier(url).await?);
                 }

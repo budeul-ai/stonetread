@@ -3,6 +3,7 @@ hints the macro has no counterpart for; the worker thread of a `def` tool, 7.9).
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, TypedDict
@@ -331,6 +332,83 @@ def test_a_parameter_with_a_default_is_not_required_whatever_its_type() -> None:
         return ""
 
     assert defaults.input_schema["required"] == ["a"]
+
+
+def test_schema_defaults_are_opt_in_and_local_to_each_parameter() -> None:
+    @tool(expose_defaults=True)
+    def published(
+        q: str,
+        count: int = 5,
+        enabled: bool = False,
+        ratio: float = 0.5,
+        mode: Literal["all", "some"] = "all",
+        note: str | None = None,
+    ) -> str:
+        """Query the catalog."""
+        return q
+
+    schema = published.input_schema
+    assert schema["required"] == ["q"]
+    props = schema["properties"]
+    assert {k: v["default"] for k, v in props.items() if "default" in v} == {
+        "count": 5, "enabled": False, "ratio": 0.5, "mode": "all",
+    }
+    assert props["mode"]["enum"] == ["all", "some"]
+    # Scalar readers share their template schema across parameters and decorators.
+    assert props["q"] == props["note"] == {"type": "string"}
+    assert search.input_schema["properties"]["limit"] == {"type": "integer"}
+
+
+@pytest.mark.parametrize("value", [[], {}, object(), float("inf"), float("nan"), 1 << 64])
+def test_exposing_an_unsupported_default_is_a_registration_error(value: Any) -> None:
+    def example(payload: Any = value) -> str:
+        """Check a payload."""
+        return "ok"
+
+    assert "default" not in tool(example).input_schema["properties"]["payload"]
+    with pytest.raises(TypeError, match="example.payload"):
+        tool(expose_defaults=True)(example)
+
+
+def test_exposing_a_mismatched_default_does_not_print_the_value() -> None:
+    def example(count: int = "private-value") -> str:  # type: ignore[assignment]
+        """Read items."""
+        return "ok"
+
+    with pytest.raises(TypeError, match="example.count") as info:
+        tool(expose_defaults=True)(example)
+    assert "private-value" not in str(info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [{}, {"days": None}, {"days": 7}])
+async def test_approval_shows_public_defaults_and_retains_raw_arguments(args: dict[str, Any]) -> None:
+    calls: list[int] = []
+
+    @tool(approval=True, expose_defaults=True)
+    async def archive(days: int = 30) -> str:
+        """Archive reports."""
+        calls.append(days)
+        return str(days)
+
+    model = ScriptedProvider([Call("archive", args), Text("done")])
+    async with Runtime(
+        store=MemoryStore(), model_providers=[model],
+        agents=[Agent("a", model="scripted", tools=[archive])], flush_interval=0.001,
+    ) as rt:
+        result = await (await rt.run("t", "a", requested_by="user:1")).wait()
+        assert result.outcome == "interrupted" and not calls
+        question = result.interrupts[0]
+        assert question.arguments is not None and json.loads(question.arguments) == args
+        if args.get("days") is None:
+            assert question.message.count("days=30 (default)") == 1
+            assert "null" not in question.message
+        else:
+            assert "7" in question.message and "(default)" not in question.message
+        resumed = await rt.answer("t", [Answer.approve(question.id)], by="user:1")
+        assert (await resumed.wait()).outcome == "succeeded"
+        assert calls == [30 if args.get("days") is None else 7]
+    model.assert_done()
 
 
 @pytest.mark.asyncio

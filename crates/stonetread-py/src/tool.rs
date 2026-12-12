@@ -606,7 +606,7 @@ impl PyTool {
     /// in a worker thread). `gate` is a plain `def (arguments: dict, ctx) -> PermissionDecision`, called at once
     /// before each call; it must not wait on anything.
     #[staticmethod]
-    #[pyo3(signature = (name, description, schema, f, *, gate=None, approval=false, idempotent=false, _fn=None))]
+    #[pyo3(signature = (name, description, schema, f, *, gate=None, approval=false, idempotent=false, _fn=None, _before_app_gate=None))]
     #[allow(clippy::too_many_arguments, clippy::used_underscore_binding)]
     fn function(
         name: String,
@@ -617,6 +617,7 @@ impl PyTool {
         approval: bool,
         idempotent: bool,
         _fn: Option<Py<PyAny>>,
+        _before_app_gate: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !f.is_callable() {
             return Err(PyTypeError::new_err(format!(
@@ -638,6 +639,9 @@ impl PyTool {
         if let Some(gate) = gate.filter(|g| !g.is_none()) {
             let gate = sync_gate(gate, "gate")?;
             tool = tool.gate(tool_gate(Arc::new(gate)));
+        } else if let Some(check) = _before_app_gate.filter(|g| !g.is_none()) {
+            let check = sync_gate(check, "argument check")?;
+            tool = tool.before_app_gate(tool_gate(Arc::new(check)));
         }
         if approval {
             tool = tool.approval();

@@ -2,7 +2,6 @@
 
 두 SDK는 같은 `Engine`과 저장 형식을 사용한다. 이 페이지에서 호출 이름, 반환값, 기본 설정과 오류를 찾을 수 있다. 실행할 코드는 [Components](../components/index.mdx)에서 언어 탭을 선택한다. Rust 타입과 trait의 전체 시그니처는 저장소 루트에서 `cargo doc -p stonetread --all-features --open`으로 확인한다. Python 시그니처와 예제는 [Python API 레퍼런스](python-api.html)에 있다.
 
-
 ## 순차 실행 계획
 
 [DispatchPlan](multi-agent.md)은 메시지와 실행 순서를 함께 저장한다. `dispatch`로 시작하고 `dispatch_handle`로 다시 연다. `wait`는 입력을 기다리는 중에도 반환하고 `cancel`은 후속 단계까지 중단한다. 화면 요청에는 메시지별로 계획을 지정하는 `dispatch_agui`를 사용한다.
@@ -15,6 +14,9 @@
 
 | 작업 | Rust | Python |
 | --- | --- | --- |
+| 실행 계획 접수 | `dispatch(&thread, message, plan)` | `dispatch(thread, message, plan=plan)` |
+| 메시지 ID로 계획 열기 | `dispatch_handle(&thread, message_id)` | `dispatch_handle(thread, message_id)` |
+| run이 속한 계획 찾기 | `dispatch_for_run(&run.run_ref())` | `dispatch_for_run(run)` |
 | 대화에서 run 시작 | `run(RunRequest::new(&thread, key).message(message))` | `run(thread, key, messages=[message])` |
 | 대화 없는 작업 시작 | `run(RunRequest::threadless(key).run_id(id).messages(messages))` | `run(agent=key, threadless=True, run_id=id, messages=messages)` |
 | 기존 run 열기 | `run_handle(&RunRef::new(&thread, id))` | `run_handle(thread, id)` |
@@ -29,9 +31,11 @@
 
 `run()`과 `run_handle()`은 `RunHandle`을 반환한다. `run.wait()`는 해당 실행의 결과를 기다린다. 대화 run은 같은 thread의 메시지를 읽고 실행 순서를 공유한다. 독립 작업은 고유한 루트 ID로 이력을 구분한다. 접수 응답이 유실될 수 있는 작업은 호출 전에 `run_id`를 정한 뒤 재시도할 때 같은 입력과 ID를 사용한다. [실행 범위와 재접속](../components/runtime.mdx)
 
-### 외부 메시지 재전송 (Rust)
+### 외부 메시지 재전송
 
-외부 시스템이 같은 알림을 재전송할 수 있으면 `Runtime::accept_message`를 사용한다. 앱이 인증한 작성자와 대화를 선택하고, 출처와 그 출처 안에서 안정적인 사건 키를 제공한다. 실행 ID는 엔진이 정한다. 첫 접수 때 외부 요청 키를 실제 실행 ID와 메시지 순번에 연결해 둔다. 응답이 유실되어 같은 대화·출처·키로 원문을 다시 보내면 처음 메시지의 순번과 그 입력을 처리하는 실행 핸들이 돌아온다. 같은 키의 본문·작성자 ID·에이전트가 바뀌면 `INVALID_ARGUMENT`로 거절한다.
+외부 시스템이 같은 알림을 재전송할 수 있으면 `accept_message`를 사용한다. 앱이 인증한 작성자와 대화를 선택하고, 출처와 그 출처 안에서 안정적인 사건 키를 제공한다. 실행 ID는 엔진이 정한다. 첫 접수 때 외부 요청 키를 실제 실행 ID와 메시지 순번에 연결해 둔다. 응답이 유실되어 같은 대화·출처·키로 원문을 다시 보내면 처음 메시지의 순번과 그 입력을 처리하는 실행 핸들이 돌아온다. 같은 키의 본문·작성자 ID·에이전트가 바뀌면 `INVALID_ARGUMENT`로 거절한다.
+
+**Rust**
 
 ```rust
 let message = ExternalMessage::new("inbox", "event-108", "오늘 할 일을 알려줘");
@@ -41,17 +45,31 @@ assert!(retry.replayed);
 assert_eq!(first.message_seq, retry.message_seq);
 ```
 
+**Python**
+
+```python
+from stonetread import ExternalMessage
+
+message = ExternalMessage("inbox", "event-108", "오늘 할 일을 알려줘")
+first = await runtime.accept_message(thread, "assistant", message, by=owner)
+retry = await runtime.accept_message(thread, "assistant", message, by=owner)
+assert retry.replayed
+assert first.message_seq == retry.message_seq
+```
+
 `MemoryStore`와 `MysqlStore`는 어떤 외부 요청을 어느 실행에 연결했는지 메시지·실행 예약과 함께 저장한다. 저장소를 직접 구현한 앱은 `Store::accept_external_message`가 이 동작을 지원하도록 구현해야 한다. 프로세스 재시작 뒤에도 이 접수 기록을 유지하려면 영속 저장소를 사용한다.
 
-### 공개 답변 이어 읽기 (Rust)
+### 공개 답변 이어 읽기
 
-저장된 공개 assistant 메시지 본문을 읽는 소비자는 `read_output_page(&thread, cursor.as_ref(), 50)`를 호출한다. 첫 호출의 `cursor`는 `None`이다. 한 페이지를 처리한 뒤 그 페이지의 `cursor`를 저장한다. `cursor.has_more()`가 참이면 현재 구간을 이어 읽고, 거짓이면 같은 커서로 나중에 추가된 답변을 조회한다. 페이지 크기는 검사하는 메시지 순번의 수이므로 결과가 비어 있어도 다음 페이지가 있을 수 있다. 커서는 대화별로 관리하고 호출 권한은 호스트가 확인한다.
+[공개 답변을 읽을 때](../components/messages.mdx)는 Rust에서 `runtime.read_output_page(&thread, cursor.as_ref(), 50).await?`, Python에서 `await runtime.read_output_page(thread, cursor, scan_limit=50)`을 호출한다. 첫 호출의 `cursor`는 `None`이다. 한 페이지를 처리한 뒤 그 페이지의 `cursor`를 저장한다. `cursor.has_more()`가 참이면 현재 구간을 이어 읽고, 거짓이면 같은 커서로 나중에 추가된 답변을 조회한다. 페이지 크기는 검사하는 메시지 순번의 수이므로 결과가 비어 있어도 다음 페이지가 있을 수 있다. `has_more()`로 run의 완료 여부를 판단할 수는 없다. 커서는 대화별로 관리하고 호출 권한은 호스트가 확인한다.
 
 ### AG-UI 요청 받기
 
 | 작업 | Rust | Python |
 | --- | --- | --- |
 | 단일 agent에 입력 접수 후 응답 구독 | `respond(&thread, key, &request, &user, after)` | `respond(thread, key, request, by=user, after=after)` |
+| 구독 없이 응답 하나 예약 | `accept_agui(&thread, key, &request, &user)` | `accept_agui(thread, key, request, by=user)` |
+| 새 메시지마다 계획 예약 | `dispatch_agui(&thread, &request, &user, route)` | `dispatch_agui(thread, request, by=user, plans=plans)` |
 | 앱에서 응답할 agent를 선택 | `receive(&thread, &request, &user)` | `receive(thread, request, by=user)` |
 | 대화 구독 | `subscribe(&thread, Subscribe::after(seq))` | `await runtime.subscribe(thread, after=seq).open()` |
 | SSE 응답 | `agui::sse(subscription)` | `subscription.as_sse()` (`respond` 결과) 또는 `await runtime.sse(thread, after=seq).open()` |
@@ -61,6 +79,8 @@ assert_eq!(first.message_seq, retry.message_seq);
 | 여러 대화의 변경 알림 받기 | `watch(threads)` | `await runtime.watch(threads).open()` |
 
 `respond`는 새 사용자 메시지와 응답 run의 예약을 같은 트랜잭션에 기록한다. 이미 접수된 메시지 ID를 재전송하면 입력을 다시 저장하거나 새 응답 run을 추가하지 않는다. `receive`는 접수 결과 `Received`를 반환한다. 앱은 새 메시지를 보고 응답할 agent를 선택하고, 클라이언트 도구 목록을 해당 run에 전달한다. 승인 답이나 브라우저 도구 결과가 이어가는 실행은 접수 결과에 포함될 수 있다. [원자적 접수](runtime.md#respond의-입력-접수와-run-예약) · [HTTP 서버 예제](../examples/server.md)
+
+`dispatch_agui`의 Rust `route` 함수는 메시지와 클라이언트 도구 목록을 받는다. Python `plans`에는 메시지 ID를 키로, `DispatchPlan`을 값으로 넣는다. [메시지별 실행 계획](multi-agent.md)
 
 ### 조회와 관리
 
@@ -106,6 +126,8 @@ Rust는 `Duration`, Python은 초 또는 `datetime.timedelta`로 기간을 전�
 
 `is_ready()`는 이 워커의 엔진과 구독 계층이 새 작업을 받을 수 있는지 동기적으로 확인한다. `worker_status()`는 현재 보유한 run 수, 마지막으로 시작한 run의 대기 시간, 인계 횟수, 진행 중인 가장 오래된 쓰기의 경과 시간, 쓰기 재시도·시간 초과 횟수, 구독 계층의 이벤트 조회 재시도 횟수와 공유 저장소의 미전달 observer 행 수를 반환한다. 저장소의 응답을 기다릴 수 있는 상태 조회이며, Rust와 Python 모두 비동기로 호출한다. [실행 상태](../../crates/stonetread-engine/src/status.rs)
 
+Rust에서 OpenTelemetry로 실행을 추적하려면 [Runtime의 OTLP 예제](../components/runtime.mdx#opentelemetry)를 참고한다. [Store 업그레이드](../components/store.mdx#dispatch-store)에는 MySQL 마이그레이션 7과 직접 구현한 Store의 변경점이 있다.
+
 ## Agent {#agent}
 
 `Agent`에는 **실행에 사용하는 키**와 모델 이름이 필요하다. Rust는 `Agent::builder("writer").model("scripted").build()?`, Python은 `Agent("writer", model="scripted")`로 만든다. 표시 이름 `name`은 화면에 쓸 수 있다. 실행을 요청할 때는 등록한 agent의 키를 전달한다. 키에 해당하는 고정 agent가 없으면 설정한 resolver의 `resolve(start)`를 호출한다. [Agent & AgentResolver](../components/agents.mdx)
@@ -114,11 +136,20 @@ Rust는 `Duration`, Python은 초 또는 `datetime.timedelta`로 기간을 전�
 
 `ModelProvider`는 `Runtime`에 등록한다. `provider:model`에서 접두사가 등록된 제공자 이름이면 그 제공자에 `model`을 전달한다. 전체 이름이 제공자 이름과 같으면 해당 제공자를 선택한다. 두 규칙에 해당하지 않으면 첫 번째 제공자가 전체 문자열을 모델 이름으로 받는다. [ModelProvider](../components/model-provider.mdx) · [모델 선택 구현](../../crates/stonetread-core/src/model.rs)
 
+OpenAI Responses는 Rust에서 `openai-responses` 기능을 켜고 `openai_responses()?`, Python에서 `openai_responses()`로 등록한다. Rust의 `Runtime::builder().tokenizer(model, counter)`는 [모델별 토큰 계산](../components/context.mdx)에 사용할 `TokenCounter`를 지정한다.
+
 모델 요청을 검사할 때는 `ScriptedProvider`의 요청 기록을 읽는다. Rust의 `ChatMessage`와 Python의 `testing.ChatMessage`에는 모델에 전달된 텍스트와 역할이 있다. `framework` 표시는 숨은 참고 메시지, 압축 요약, 압축용 입력, 도구 결과를 대신하는 메시지를 구분한다. [모델 메시지 정의](../../crates/stonetread-core/src/model.rs)
 
 ## Tool
 
-Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 docstring·인자 타입으로 모델에 제공할 도구 설명을 만든다. 도구는 `ToolContext`에서 호출 ID와 앱 데이터를 읽는다. 대화를 전제로 하는 도구는 Rust의 `conversation_id()`, Python의 `ctx.thread_id`로 대화 유무를 확인한다. 비멱등 작업에서 외부 요청의 실행 여부를 알 수 없으면 Rust는 `ToolError::unknown`, Python은 `ToolOutcomeUnknown`으로 알린다. [Tool & ToolContext](../components/tools.mdx) · [Client Tools](../components/client-tools.mdx)
+Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 docstring·인자 타입으로 모델에 제공할 도구 설명을 만든다. Rust의 `#[tool(factory = search_tool)]`은 원본 함수를 유지하고 `.tool(search_tool)`로 등록할 함수를 따로 만든다. 도구는 `ToolContext`에서 호출 ID와 앱 데이터를 읽는다. 대화를 전제로 하는 도구는 Rust의 `conversation_id()`, Python의 `ctx.thread_id`로 대화 유무를 확인한다. 비멱등 작업에서 외부 요청의 실행 여부를 알 수 없으면 Rust는 `ToolError::unknown`, Python은 `ToolOutcomeUnknown`으로 알린다. [Tool & ToolContext](../components/tools.mdx) · [Client Tools](../components/client-tools.mdx)
+
+| 도구 작성 | Rust | Python |
+| --- | --- | --- |
+| 모델에 공개할 이름 | `#[tool(name = "search")]` | 함수명 |
+| 인자 설명·기본값 | 인자 위 `///`, 정수에 `#[arg(default = 5, min = 1, max = 100)]` | `Annotated`와 함수 기본값. `@tool(expose_defaults=True)`로 지원하는 기본값을 모델에 공개 |
+| 구조체 입력 | `Input<T>`와 `#[derive(Deserialize, JsonSchema)]` | Pydantic 모델 타입 힌트 |
+| 앱 데이터 | 필수 `Data<T>`, 선택 `cx.try_data::<T>()` | `ctx.data["key"]` |
 
 ## Skill
 
@@ -151,13 +182,13 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 
 | 앱이 구현할 동작 | Rust | Python |
 | --- | --- | --- |
-| 실행마다 agent 선택 | `AgentResolver::resolve` | 함수 또는 `resolve` 메서드 |
-| 실행 전 지침·참고 메시지 추가 | `ContextSource::before_run` | 함수 또는 `before_run` 메서드 |
-| 실행 완료 후 앱 데이터 반영 | `RunObserver::run_finished` | 함수 또는 `run_finished` 메서드 |
+| 실행마다 agent 선택 | `agent_resolver_fn(f)` 또는 `AgentResolver::resolve` | 함수 또는 `resolve` 메서드 |
+| 실행 전 지침·참고 메시지 추가 | `context_source_fn(f)` 또는 `ContextSource::before_run` | 함수 또는 `before_run` 메서드 |
+| 실행 완료 후 앱 데이터 반영 | `run_observer_fn(f)` 또는 `RunObserver::run_finished` | 함수 또는 `run_finished` 메서드 |
 | 도구 실행과 권한 판단 | 서버 도구, 도구·앱 gate, `may_answer` | `@tool`, 도구·앱 gate, `may_answer` |
 | 저장 계층·모델 프로토콜 확장 | `Store`, `ModelProvider`, `Toolset`, 사용자 정의 압축·요약 구현 | 제공되는 저장소·모델·MCP 클래스와 정책을 조합 |
 
-Python에서는 비동기 도구·콜백을 Runtime을 시작한 이벤트 루프에서 실행하고, 일반 동기 콜백에는 전용 worker를 사용한다. 도구에 지정한 동기 gate는 호출 즉시 결정을 반환해야 한다. [Python 바인딩](python-bindings.md)
+Rust에서는 [비동기 함수 등록 예제](../components/agents.mdx)를 참고한다. Python에서는 비동기 도구·콜백을 Runtime을 시작한 이벤트 루프에서 실행하고, 일반 동기 콜백에는 전용 worker를 사용한다. 도구에 지정한 동기 gate는 호출 즉시 결정을 반환해야 한다. [Python 바인딩](python-bindings.md)
 
 ## Testing
 

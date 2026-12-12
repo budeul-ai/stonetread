@@ -10,7 +10,7 @@ pub use crate::MysqlStore;
 pub use crate::openai_responses;
 pub use crate::{
     AcceptedMessage, Agent, AgentKey, AgentResolver, Answer, Author, ClientToolResult, Compaction,
-    ContextAddition, ContextError, ContextPolicy, ContextSource, ErrorCode, ExecutionScope,
+    ContextAddition, ContextError, ContextPolicy, ContextSource, Data, ErrorCode, ExecutionScope,
     ExternalMessage, FinishedRun, GateDecision, GateError, Grant, GrantQuery, Input, Instruction,
     Interrupt, MemoryStore, Message, MessageId, ModelSpec, NewGrant, ObserverError, Outcome,
     OutputSpeed, PendingQuestion, PermissionDecision, Question, QuestionId, QuestionKind, Received,

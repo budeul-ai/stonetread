@@ -583,12 +583,20 @@ python = "crates/stonetread-py/tests/test_tool_decorator.py::test_arguments_that
 rust = "crates/stonetread/tests/tool_macro.rs::arguments_that_do_not_fit_fail_the_call_with_a_message"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_arguments_that_do_not_fit_are_refused_before_the_gate"
+rust = "crates/stonetread/tests/tool_macro.rs::invalid_arguments_are_rejected_before_either_gate"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_each_supported_type_has_its_schema"
 rust = "crates/stonetread/tests/tool_macro.rs::each_supported_type_has_its_schema"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_approval_shows_public_defaults_and_retains_raw_arguments"
+rust = "crates/stonetread/tests/tool_arguments.rs::corrected_call_shows_the_default_and_preserves_the_raw_arguments"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_unknown_arguments_are_refused_with_the_names_the_tool_takes"
-rust = "crates/stonetread/tests/tool_macro.rs::unknown_arguments_are_refused_with_the_names_the_tool_takes"
+rust = "crates/stonetread/tests/tool_macro.rs::unknown_arguments_are_refused_with_a_path_and_name"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_the_approval_question_uses_the_first_paragraph"
@@ -927,10 +935,6 @@ rust = "crates/stonetread/tests/testing_helpers.rs::a_suspended_runtime_writes_n
 why = "Uses Rust TestControl suspension and resumption to prevent all runtime store writes while the scripted reply completes."
 
 [[rust_only]]
-rust = "crates/stonetread/tests/tool_macro.rs::arguments_that_do_not_fit_open_the_gate_and_run_nothing"
-why = "the Rust macro reports typed argument failures in the tool executor"
-
-[[rust_only]]
 rust = "crates/stonetread/tests/tool_macro.rs::a_tools_array_of_two_macro_tools_compiles"
 why = "a Rust compile rule"
 
@@ -953,6 +957,14 @@ why = "Rust float types"
 [[rust_only]]
 rust = "crates/stonetread/tests/tool_macro.rs::a_non_literal_doc_comment_is_taken"
 why = "a Rust attribute form"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::the_wire_name_is_independent_of_the_rust_function_and_its_factory"
+why = "Rust factory attributes independently name the generated factory and the model tool"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/tool_macro.rs::signed_limits_are_inclusive_and_only_an_omitted_field_gets_a_default"
+why = "Rust macro bounds and explicit null differ from Python parameter defaults"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_example_server.py::test_zero_cursor_replays_the_first_event"
@@ -1003,10 +1015,6 @@ python = "crates/stonetread-py/tests/test_tool_decorator.py::test_permission_dec
 why = "the Python class name and repr are part of the binding's public API"
 
 [[python_only]]
-python = "crates/stonetread-py/tests/test_tool_decorator.py::test_arguments_that_do_not_fit_are_refused_before_the_gate"
-why = "Python validation must refuse before a stateful validator could return different arguments to the body"
-
-[[python_only]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_an_unsupported_hint_is_a_type_error_pointing_to_tool_function"
 why = "the macro refuses these at compile time; @tool at decoration"
 
@@ -1037,6 +1045,18 @@ why = "Python defaults; Rust writes Option<T>"
 [[python_only]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_a_parameter_with_a_default_is_not_required_whatever_its_type"
 why = "Python defaults; Rust writes Option<T>"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_schema_defaults_are_opt_in_and_local_to_each_parameter"
+why = "Python opts in to publishing callable defaults per decorator"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_exposing_an_unsupported_default_is_a_registration_error"
+why = "Python defaults can be arbitrary runtime objects"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_exposing_a_mismatched_default_does_not_print_the_value"
+why = "Python type hints may disagree with actual defaults, which must remain private on error"
 
 [[python_only]]
 python = "crates/stonetread-py/tests/test_tool_decorator.py::test_true_is_not_an_int_and_an_int_is_a_float"

@@ -428,12 +428,13 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 
 1. **Agent에 붙은 도구인가.** 아니면 모델에게 "없는 도구다"를 준다. Agent에 붙은 도구와 Toolset이 그 Agent가
    할 수 있는 일의 한계다.
-2. **호출 정책을 평가한다.** Tool 또는 Toolset의 `gate`를 확인한 뒤 Runtime의 `gate`를 적용한다. 각 콜백은 `PermissionDecision`을 반환한다. 어느 한쪽이라도 거절하면 호출을 차단한다.
-3. **묻기로 했으면 기억한 승인을 찾는다.** 맞는 것이 있으면 묻지 않고 실행한다.
-4. **없으면 질문을 연다.** run은 interrupt로 끝난다.
-5. **답이 오면 답해도 되는 사람인지 본다**(`may_answer`). 거절이면 모델에게 "사람이 거절했다"를 준다.
-6. **승인이면 그 Agent의 다음 run이 실행 직전에 다시 본다.**
-7. **저장된 인자 그대로 실행하고, 어떻게 허용됐는지를 tool call에 적는다**(`allowed_by`: `gate`, `approval`,
+2. **입력을 확인한다.** Rust `#[tool]`은 인자 타입과 제약을 검사하고 생략된 기본값을 채운다. 잘못된 입력은 모델에 오류로 돌려주며 앱의 권한 검사를 실행하거나 승인을 요청하지 않는다. [도구 인자와 기본값](../components/tools.mdx#tool-arguments)
+3. **호출 정책을 평가한다.** Tool 또는 Toolset의 `gate`를 확인한 뒤 Runtime의 `gate`를 적용한다. 각 콜백은 `PermissionDecision`을 반환한다. 어느 한쪽이라도 거절하면 호출을 차단한다.
+4. **묻기로 했으면 기억한 승인을 찾는다.** 맞는 것이 있으면 묻지 않고 실행한다.
+5. **없으면 질문을 연다.** run은 interrupt로 끝난다.
+6. **답이 오면 답해도 되는 사람인지 본다**(`may_answer`). 거절이면 모델에게 "사람이 거절했다"를 준다.
+7. **승인이면 그 Agent의 다음 run이 실행 직전에 다시 본다.**
+8. **저장된 인자를 검증해 실행하고, 어떻게 허용됐는지를 tool call에 적는다**(`allowed_by`: `gate`, `approval`,
    `grant`).
 
 #### 호출 정책을 등록하는 위치 {#gate는-셋이다}
@@ -442,7 +443,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 | --- | --- | --- | --- |
 | 서버 Tool의 `gate` | 도구 작성자 | 검증된 인자와 ToolContext | 연다, 묻는다, 거절한다 |
 | Toolset의 `gate` | Toolset을 등록하는 앱 | 도구 이름, 서버 힌트와 ToolContext | 연다(기본은 묻기다), 묻는다, 거절한다 |
-| Runtime의 `gate` | 앱 | 호출 전체: 이름, 인자, 어디서 도는지, Toolset과 계정, thread, Agent, 시킨 사람 | **조이기만 한다**: 묻게 하거나 거절한다 |
+| Runtime의 `gate` | 앱 | 호출 이름, 모델이 보낸 인자 원문, 실행 위치, Toolset과 계정, thread, Agent, 요청자 | **조이기만 한다**: 묻게 하거나 거절한다 |
 
 ```
    도구(또는 toolset)의 gate       앱의 gate           결과

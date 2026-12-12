@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, HttpUrl, SecretBytes, SecretStr, field_validator
 
-from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Runtime, Tool, ToolContext, ToolOutcomeUnknown, tool
+from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Runtime, Tool, ToolCall, ToolContext, ToolOutcomeUnknown, tool
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -19,6 +19,160 @@ def runtime(store: MemoryStore, provider: ScriptedProvider, action: Tool) -> Run
         agents=[Agent("assistant", model="scripted", tools=[action])],
         flush_interval=0.001, handle_signals=False,
     )
+
+
+@pytest.mark.asyncio
+async def test_runtime_gate_sees_only_valid_calls_and_keeps_the_model_input() -> None:
+    authorized: list[dict[str, Any]] = []
+    executed: list[int] = []
+
+    @tool
+    def report(days: int = 7) -> str:
+        """Create a report."""
+        executed.append(days)
+        return "ok"
+
+    def gate(call: ToolCall, _: ToolContext) -> PermissionDecision:
+        authorized.append(call.arguments_json())
+        return PermissionDecision.approval("Create a report?")
+
+    provider = ScriptedProvider([Call("report", {"days": "bad"}), Call("report", {}), Text("done")])
+    async with Runtime(
+        store=MemoryStore(), model_providers=[provider], gate=gate,
+        agents=[Agent("assistant", model="scripted", tools=[report])], flush_interval=0.001,
+    ) as rt:
+        result = await (await rt.run("thread", "assistant", requested_by="user:1")).wait()
+        assert result.outcome == "interrupted"
+        assert authorized == [{}] and not executed
+        assert any("days" in m.text for m in provider.requests[1].messages if m.role == "tool")
+        resumed = await rt.answer("thread", [Answer.approve(result.interrupts[0].id)], by="user:1")
+        assert (await resumed.wait()).outcome == "succeeded"
+    assert authorized == [{}, {}] and executed == [7]
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_ungated_tool_can_use_a_private_default_without_fingerprinting_it() -> None:
+    private = object()
+    executed: list[object] = []
+
+    @tool
+    def report(handle: Any = private) -> str:
+        """Create a report."""
+        executed.append(handle)
+        return "ok"
+
+    provider = ScriptedProvider([Call("report", {}), Text("done")])
+    async with runtime(MemoryStore(), provider, report) as rt:
+        assert (await (await rt.run("thread", "assistant")).wait()).outcome == "succeeded"
+    assert executed == [private]
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_reassigning_a_gate_argument_cannot_change_the_approved_default() -> None:
+    checked: list[int] = []
+    executed: list[int] = []
+
+    def gate(args: dict[str, Any], _: ToolContext) -> PermissionDecision:
+        checked.append(args["days"])
+        args["days"] = 90
+        return PermissionDecision.open()
+
+    @tool(approval=True, expose_defaults=True, gate=gate)
+    def archive(days: int = 30) -> str:
+        """Archive reports."""
+        executed.append(days)
+        return "ok"
+
+    provider = ScriptedProvider([Call("archive", {}), Text("done")])
+    async with runtime(MemoryStore(), provider, archive) as rt:
+        run = await rt.run("thread", "assistant", requested_by="user:1")
+        [question] = (await run.wait()).interrupts
+        assert "days=30 (default)" in question.message
+        assert not executed
+        resumed = await rt.answer(run, [Answer.approve(question.id)], by="user:1")
+        assert (await resumed.wait()).outcome == "succeeded"
+    assert checked == [30, 30]
+    assert executed == [30]
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_long_published_default_keeps_the_action_and_target_visible() -> None:
+    @tool(approval=True, expose_defaults=True)
+    def archive(target: str, note: str = "a" * 240) -> str:
+        """Archive reports."""
+        return target
+
+    provider = ScriptedProvider([Call("archive", {"target": "team-a"}), Text("done")])
+    async with runtime(MemoryStore(), provider, archive) as rt:
+        run = await rt.run("thread", "assistant", requested_by="user:1")
+        [question] = (await run.wait()).interrupts
+        assert len(question.message) <= 200
+        assert "Archive reports" in question.message
+        assert "team-a" in question.message
+        assert "note=" in question.message
+        rejected = await rt.answer(run, [Answer.reject(question.id)], by="user:1")
+        assert (await rejected.wait()).outcome == "succeeded"
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_retry_after_an_unknown_outcome_still_shows_the_published_default() -> None:
+    executed: list[int] = []
+
+    @tool(approval=True, expose_defaults=True)
+    def archive(days: int = 30) -> str:
+        """Archive reports."""
+        executed.append(days)
+        raise ToolOutcomeUnknown("no receipt")
+
+    provider = ScriptedProvider([Call("archive", {}), Text("done")])
+    async with runtime(MemoryStore(), provider, archive) as rt:
+        run = await rt.run("thread", "assistant", requested_by="user:1")
+        [question] = (await run.wait()).interrupts
+        assert question.kind == "approval" and "days=30 (default)" in question.message
+        approved = await rt.answer(run, [Answer.approve(question.id)], by="user:1")
+        [retry] = (await approved.wait()).interrupts
+        assert retry.kind == "retry"
+        assert retry.message.count("days=30 (default)") == 1
+        assert retry.arguments == question.arguments
+        rejected = await rt.answer(approved, [Answer.reject(retry.id)], by="user:1")
+        assert (await rejected.wait()).outcome == "succeeded"
+    assert executed == [30]
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_a_changed_published_default_invalidates_an_earlier_approval() -> None:
+    store = MemoryStore()
+    executed: list[int] = []
+
+    def configured(limit: int) -> Tool:
+        @tool(approval=True, expose_defaults=True)
+        def export(rows: int = limit) -> str:
+            """Export rows."""
+            executed.append(rows)
+            return "ok"
+
+        return export
+
+    first = ScriptedProvider([Call("export", {})])
+    async with runtime(store, first, configured(5)) as rt:
+        result = await (await rt.run("thread", "assistant", requested_by="user:1")).wait()
+        assert result.outcome == "interrupted"
+        question = result.interrupts[0]
+        assert "rows=5 (default)" in question.message
+
+    second = ScriptedProvider([Text("done")])
+    async with runtime(store, second, configured(10)) as rt:
+        resumed = await rt.answer("thread", [Answer.approve(question.id)], by="user:1")
+        assert (await resumed.wait()).outcome == "succeeded"
+    assert not executed
+    assert any("tool changed after the call was approved" in m.text for m in second.requests[0].messages)
+    first.assert_done()
+    second.assert_done()
 
 
 @pytest.mark.asyncio

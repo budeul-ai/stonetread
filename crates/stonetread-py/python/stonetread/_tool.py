@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import sys
 import typing
 from collections.abc import Callable
@@ -56,6 +57,7 @@ class _Shape:
     schema: dict[str, Any]
     optional: bool
     check: Callable[[Any, str, list[str]], Any]
+    scalar_default: bool = False
 
 
 def _scalar(kind: type, name: str, schema: dict[str, Any]) -> _Shape:
@@ -67,7 +69,7 @@ def _scalar(kind: type, name: str, schema: dict[str, Any]) -> _Shape:
             problems.append(f"{loc}: should be {name}, not {_article(_json_type(value))}")
         return value
 
-    return _Shape(schema, False, check)
+    return _Shape(schema, False, check, scalar_default=True)
 
 
 def _article(json_name: str) -> str:
@@ -120,7 +122,7 @@ class _Reader:
             inner = self.shape(args[0], parameter, in_list=in_list)
             description = next((meta for meta in args[1:] if isinstance(meta, str)), None)
             schema = inner.schema if description is None else {**inner.schema, "description": description}
-            return _Shape(schema, inner.optional, inner.check)
+            return _Shape(schema, inner.optional, inner.check, inner.scalar_default)
         if hint is str:
             return _STR
         if hint is bool:
@@ -130,7 +132,7 @@ class _Reader:
         if hint is float:
             return _FLOAT
         if hint is Any:
-            return _Shape({}, False, _any_check)
+            return _Shape({}, False, _any_check, scalar_default=True)
         if hint is dict or (origin is dict and args == (str, Any)):
             return _Shape({"type": "object"}, False, _object_check)
         if origin is typing.Union:
@@ -148,7 +150,7 @@ class _Reader:
                     return None
                 return inner.check(value, loc, problems)
 
-            return _Shape(inner.schema, True, check_optional)
+            return _Shape(inner.schema, True, check_optional, inner.scalar_default)
         if origin is list:
             if len(args) != 1:
                 raise self.refuse(parameter, hint, "a list without its item type")
@@ -183,7 +185,7 @@ class _Reader:
                 problems.append(f"{loc}: should be one of {listed}, not {shown}")
             return value
 
-        return _Shape(schema, False, check_literal)
+        return _Shape(schema, False, check_literal, scalar_default=True)
 
     def model(self, model: Any, parameter: str) -> _Shape:
         schema = dict(model.model_json_schema())
@@ -345,13 +347,38 @@ def _authorization_fingerprint(arguments: dict[str, Any]) -> str:
     return hashlib.sha256(content.encode("ascii")).hexdigest()
 
 
+def _public_default(tool_name: str, parameter: inspect.Parameter, shape: _Shape) -> dict[str, Any]:
+    """Expose only a literal value checked against the declared scalar type."""
+    value = parameter.default
+    if value is inspect.Parameter.empty or value is None:
+        return shape.schema
+    error = f"cannot expose the default for {tool_name}.{parameter.name}"
+    # Do not run user-defined model validators at decoration time.
+    if (
+        not shape.scalar_default
+        or type(value) not in (bool, int, float, str)
+        or (type(value) is float and not math.isfinite(value))
+        or (type(value) is int and not -(1 << 63) <= value < (1 << 64))
+    ):
+        raise TypeError(f"{error}: expected a finite JSON scalar")
+    problems: list[str] = []
+    shape.check(value, parameter.name, problems)
+    if problems:
+        # A rejected value might be sensitive, so omit its representation.
+        raise TypeError(f"{error}: the value does not match its type hint")
+    return {**shape.schema, "default": value}
+
+
 def _make[F: Callable[..., Any]](
     f: F,
     approval: bool,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None,
     idempotent: bool,
+    expose_defaults: bool,
     scope: dict[str, Any],
 ) -> Tool[F]:
+    if not isinstance(expose_defaults, bool):
+        raise TypeError("expose_defaults must be a bool")
     if isinstance(f, Tool):
         raise TypeError("this is a Tool already: @tool is written once")
     if isinstance(f, type) or not callable(f):
@@ -401,7 +428,7 @@ def _make[F: Callable[..., Any]](
         if context_hint(hints[p.name]):
             raise TypeError(f"the ToolContext of the tool {name!r} is its first parameter")
         shape = reader.shape(hints[p.name], p.name)
-        properties[p.name] = shape.schema
+        properties[p.name] = _public_default(name, p, shape) if expose_defaults else shape.schema
         if p.default is inspect.Parameter.empty and not shape.optional:
             required.append(p.name)
         read.append(_Parameter(p.name, shape, p.default))
@@ -443,39 +470,41 @@ def _make[F: Callable[..., Any]](
     call.__name__ = name
     call.__qualname__ = getattr(f, "__qualname__", name)
 
-    tool_gate = None
-    if gate is not None or approval:
-        user_gate = gate
-
-        def tool_gate(arguments: Any, ctx: ToolContext) -> PermissionDecision:
-            try:
-                bound = check(arguments)
-            except ToolError as error:
-                return PermissionDecision.deny(str(error))
-            decision = PermissionDecision.open() if user_gate is None else user_gate(bound, ctx)
-            if not isinstance(decision, PermissionDecision) or decision.kind == "deny":
-                return decision
-            try:
-                fingerprint = _authorization_fingerprint(bound)
-            except (TypeError, ValueError, RecursionError) as error:
-                logging.getLogger(__name__).warning(
-                    "tool %s could not fingerprint its checked arguments (%s)", name, type(error).__name__
-                )
-                return PermissionDecision.deny("the tool's checked arguments could not be verified")
-            ctx._prepare_arguments(bound, fingerprint)
+    def tool_gate(arguments: Any, ctx: ToolContext) -> PermissionDecision:
+        try:
+            bound = check(arguments)
+        except ToolError as error:
+            return PermissionDecision.deny(str(error))
+        # Keep the validated keyword bindings intact even if a gate reassigns a key.
+        # Nested objects still share the same validation and must be treated as read-only.
+        decision = PermissionDecision.open() if gate is None else gate(bound.copy(), ctx)
+        if not isinstance(decision, PermissionDecision) or decision.kind == "deny":
             return decision
+        try:
+            fingerprint = _authorization_fingerprint(bound)
+        except (TypeError, ValueError, RecursionError) as error:
+            logging.getLogger(__name__).warning(
+                "tool %s could not fingerprint its checked arguments (%s)", name, type(error).__name__
+            )
+            return PermissionDecision.deny("the tool's checked arguments could not be verified")
+        ctx._prepare_arguments(bound, fingerprint)
+        return decision
 
-        tool_gate.__qualname__ = getattr(user_gate, "__qualname__", name)
+    tool_gate.__qualname__ = getattr(gate, "__qualname__", name)
 
+    # A tool without its own permission policy still needs to bind arguments before
+    # a Runtime-wide gate. Keep the no-gate path free of a second Python callback.
+    own_gate = gate is not None or approval
     return Tool.function(
         name,
         description,
         schema,
         call,
-        gate=tool_gate,
+        gate=tool_gate if own_gate else None,
         approval=approval,
         idempotent=idempotent,
         _fn=f,
+        _before_app_gate=None if own_gate else tool_gate,
     )
 
 
@@ -493,6 +522,7 @@ def tool(
     approval: bool = False,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None = None,
     idempotent: bool = False,
+    expose_defaults: bool = False,
 ) -> _Decorator: ...
 
 
@@ -503,6 +533,7 @@ def tool(
     approval: bool = False,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None = None,
     idempotent: bool = False,
+    expose_defaults: bool = False,
 ) -> Tool[Any] | _Decorator:
     """Makes a `Tool` of a function: the name is the function's, the description its docstring,
     the schema read from its type hints (`str`, `bool`, `int`, `float`, `list[T]`, `T | None`,
@@ -519,13 +550,18 @@ def tool(
     arguments (no I/O, no locks, nothing that waits). `idempotent=True`: the call may be run again
     once when its result is unknown.
 
+    `expose_defaults=True` publishes the function's scalar defaults in the model schema and
+    automatic approval prompt. Use it only with public, non-sensitive defaults. Booleans,
+    strings, JSON-compatible integers and finite floats are supported; None is omitted.
+    An omitted argument and an explicit JSON null both select the Python default.
+
     The decorated object is a `Tool`; `tool.fn` is the original function.
     """
     if f is not None:
-        return _make(f, approval, gate, idempotent, dict(sys._getframe(1).f_locals))
+        return _make(f, approval, gate, idempotent, expose_defaults, dict(sys._getframe(1).f_locals))
 
     def decorate[F: Callable[..., Any]](f: F, /) -> Tool[F]:
-        return _make(f, approval, gate, idempotent, dict(sys._getframe(1).f_locals))
+        return _make(f, approval, gate, idempotent, expose_defaults, dict(sys._getframe(1).f_locals))
 
     return decorate
 

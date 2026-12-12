@@ -6,6 +6,7 @@
 //! wherever, is a [`ToolCall`] once the model made it.
 
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -373,14 +374,57 @@ fn bound_floats(schema: &mut schemars::Schema) {
     }
 }
 
-#[derive(Clone, Copy)]
+type BindFn = dyn Fn(&Value, &ToolPreparation) -> crate::Result<()> + Send + Sync;
+
+#[derive(Clone)]
 enum ArgumentBinding {
     /// A raw function taking a JSON value.
     Schema,
-    /// Legacy typed functions (including Python) validate in their own binder.
-    Custom,
-    /// A single Rust input must satisfy both its schema and its Serde type.
-    Input(fn(&Value, &ToolPreparation) -> crate::Result<()>),
+    /// A language adapter validates in its own binder. When it has no gate
+    /// of its own, it can still prepare arguments before an application gate.
+    Custom(Option<Arc<GateFn>>),
+    /// A single Rust input uses the application's own Serde defaults.
+    Input(Arc<BindFn>),
+    /// Each optional named argument either takes a literal default or is an Option.
+    Named {
+        bind: Arc<BindFn>,
+        optional: Vec<(String, Option<Value>)>,
+    },
+}
+
+impl ArgumentBinding {
+    fn typed(&self) -> bool {
+        matches!(self, Self::Input(_) | Self::Named { .. })
+    }
+
+    /// Only the Rust named-parameter convention treats a null argument
+    /// object as empty. Never change the model's original audit record.
+    fn normalized<'a>(&self, raw: &'a Value) -> Cow<'a, Value> {
+        let Self::Named { optional, .. } = self else {
+            return Cow::Borrowed(raw);
+        };
+        let mut value = if raw.is_null() {
+            Cow::Owned(Value::Object(serde_json::Map::new()))
+        } else {
+            Cow::Borrowed(raw)
+        };
+        if value.is_object() {
+            for (name, default) in optional {
+                match (value.get(name), default) {
+                    (None, Some(default)) => value.to_mut()[name] = default.clone(),
+                    // Option<T> has historically accepted an explicit null even when
+                    // the provider-facing schema only declares the non-null type.
+                    (Some(Value::Null), None) => {
+                        if let Some(map) = value.to_mut().as_object_mut() {
+                            map.remove(name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        value
+    }
 }
 
 type CallFn =
@@ -401,6 +445,8 @@ enum ToolKind {
 
 #[derive(Clone)]
 struct ToolInner {
+    // Runtime-only metadata. No type IDs or application values enter ToolSpec.
+    required_data: Vec<(TypeId, &'static str)>,
     binding: ArgumentBinding,
     argument_validator: Arc<OnceLock<crate::Result<jsonschema::Validator>>>,
     name: String,
@@ -409,8 +455,14 @@ struct ToolInner {
     kind: ToolKind,
     gate: Option<Arc<GateFn>>,
     /// `approval()`: kept apart from `gate`, so the two can be used together.
-    approval: Option<Arc<GateFn>>,
+    approval: Option<ApprovalPrompt>,
     idempotent: bool,
+}
+
+#[derive(Clone)]
+enum ApprovalPrompt {
+    Question(String),
+    Arguments { lead: String, order: Vec<String> },
 }
 
 /// A tool the server runs. Cheap to clone.
@@ -457,6 +509,41 @@ impl ToolBuilder {
         F: Fn(ToolContext, Input<T>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ToolResult<ToolOutput>> + Send + 'static,
     {
+        self.input_schema(Input::<T>::schema())
+            .typed_function(gate, None, function)
+    }
+
+    /// A macro-generated argument struct uses the existing named schema.
+    /// It does not need to implement JsonSchema or Serialize.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn named_function<T, F, Fut>(
+        self,
+        gate: Option<fn(&T, &ToolContext) -> PermissionDecision>,
+        validate: fn(&T) -> ToolResult<()>,
+        function: F,
+    ) -> Tool
+    where
+        T: serde::de::DeserializeOwned + Send + 'static,
+        F: Fn(ToolContext, T) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ToolResult<ToolOutput>> + Send + 'static,
+    {
+        self.typed_function(gate, Some(validate), move |cx, Input(args)| {
+            function(cx, args)
+        })
+    }
+
+    fn typed_function<T, F, Fut>(
+        self,
+        gate: Option<fn(&T, &ToolContext) -> PermissionDecision>,
+        validate: Option<fn(&T) -> ToolResult<()>>,
+        function: F,
+    ) -> Tool
+    where
+        T: serde::de::DeserializeOwned + Send + 'static,
+        F: Fn(ToolContext, Input<T>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ToolResult<ToolOutput>> + Send + 'static,
+    {
         let call: Arc<CallFn> = Arc::new(move |cx, _| {
             let input = cx
                 .preparation()
@@ -471,16 +558,36 @@ impl ToolBuilder {
         let mut tool = Tool::new(
             self.name,
             self.description,
-            Input::<T>::schema(),
+            self.input_schema,
             ToolKind::Function(call),
         );
-        Arc::make_mut(&mut tool.inner).binding = ArgumentBinding::Input(|value, preparation| {
+        let bind: Arc<BindFn> = Arc::new(move |value, preparation| {
             let input = Input::<T>::read(value)?;
+            if let Some(validate) = validate {
+                validate(&input)
+                    .map_err(|error| crate::Error::invalid_argument(error.message()))?;
+            }
             preparation
                 .0
                 .set(PreparedArguments::Input(Box::new(Mutex::new(Some(input)))))
                 .map_err(|_| crate::Error::invalid_argument("the tool input was already bound"))
         });
+        let binding = if validate.is_some() {
+            let required = required_order(tool.input_schema());
+            let optional = tool
+                .input_schema()
+                .get("properties")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !required.contains(key))
+                .map(|(key, property)| (key.clone(), property.get("default").cloned()))
+                .collect();
+            ArgumentBinding::Named { bind, optional }
+        } else {
+            ArgumentBinding::Input(bind)
+        };
+        Arc::make_mut(&mut tool.inner).binding = binding;
         if let Some(gate) = gate {
             tool = tool.gate(move |_, cx| {
                 let slot = cx.preparation().input::<T>();
@@ -530,6 +637,7 @@ impl Tool {
     fn new(name: String, description: String, input_schema: Value, kind: ToolKind) -> Self {
         Self {
             inner: Arc::new(ToolInner {
+                required_data: Vec::new(),
                 binding: ArgumentBinding::Schema,
                 argument_validator: Arc::default(),
                 name,
@@ -541,6 +649,28 @@ impl Tool {
                 idempotent: false,
             }),
         }
+    }
+
+    /// Require a value of type `T` in the Runtime's data. The tool macro
+    /// adds this requirement for each [`Data<T>`](Data) parameter.
+    #[must_use]
+    pub fn requires_data<T: Send + Sync + 'static>(mut self) -> Self {
+        let required = &mut Arc::make_mut(&mut self.inner).required_data;
+        let id = TypeId::of::<T>();
+        if !required.iter().any(|(key, _)| *key == id) {
+            required.push((id, std::any::type_name::<T>()));
+        }
+        self
+    }
+
+    /// The first missing type, checked when assembling a tool's agent.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn missing_data(&self, data: &DataMap) -> Option<&'static str> {
+        self.inner
+            .required_data
+            .iter()
+            .find_map(|(id, name)| (!data.values.contains_key(id)).then_some(*name))
     }
 
     /// `#[tool(gate = f)]`: decides from the arguments whether a person comes first.
@@ -564,15 +694,13 @@ impl Tool {
     #[must_use]
     pub fn approval(mut self) -> Self {
         let paragraph = first_paragraph(&self.inner.description);
-        let approval: Arc<GateFn> = if paragraph.is_empty() {
-            let question = crate::toolset::run_question(&self.inner.name);
-            Arc::new(move |_arguments, _cx| PermissionDecision::approval(question.clone()))
+        let approval = if paragraph.is_empty() {
+            ApprovalPrompt::Question(crate::toolset::run_question(&self.inner.name))
         } else {
-            let lead = paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned();
-            let order = required_order(&self.inner.input_schema);
-            Arc::new(move |arguments, _cx| {
-                PermissionDecision::approval(approval_message(&lead, &order, arguments))
-            })
+            ApprovalPrompt::Arguments {
+                lead: paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned(),
+                order: required_order(&self.inner.input_schema),
+            }
         };
         Arc::make_mut(&mut self.inner).approval = Some(approval);
         self
@@ -608,7 +736,19 @@ impl Tool {
     #[doc(hidden)]
     #[must_use]
     pub fn with_typed_arguments(mut self) -> Self {
-        Arc::make_mut(&mut self.inner).binding = ArgumentBinding::Custom;
+        Arc::make_mut(&mut self.inner).binding = ArgumentBinding::Custom(None);
+        self
+    }
+
+    /// An adapter's validation-only gate runs only when the application
+    /// supplies a gate. It must not advertise approval on an unguarded tool.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn before_app_gate(
+        mut self,
+        f: impl Fn(&Value, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
+    ) -> Self {
+        Arc::make_mut(&mut self.inner).binding = ArgumentBinding::Custom(Some(Arc::new(f)));
         self
     }
 
@@ -632,14 +772,14 @@ impl Tool {
     /// Reject invalid generated schemas at registration. A hand-written schema retains its
     /// existing lazy compilation behavior.
     pub(crate) fn check_input_schema(&self) -> crate::Result<()> {
-        if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+        if self.inner.binding.typed() {
             self.validator()?;
         }
         Ok(())
     }
 
     fn check_schema(&self, arguments: &Value) -> crate::Result<()> {
-        if matches!(self.inner.binding, ArgumentBinding::Custom)
+        if matches!(self.inner.binding, ArgumentBinding::Custom(_))
             || !matches!(self.inner.kind, ToolKind::Function(_))
         {
             return Ok(());
@@ -650,10 +790,7 @@ impl Tool {
     /// Checks arguments before the engine asks for approval. `Input<T>` must match its
     /// schema and deserialize, even for an approval-only tool without a gate.
     pub fn check_arguments(&self, arguments: &Value) -> crate::Result<()> {
-        if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
-            return self.prepare_arguments(arguments, &ToolPreparation::default());
-        }
-        self.check_schema(arguments)
+        self.prepare_arguments(arguments, &ToolPreparation::default())
     }
 
     /// Bind one attempt before asking for permission. A resumed call gets a fresh slot.
@@ -663,15 +800,18 @@ impl Tool {
         arguments: &Value,
         preparation: &ToolPreparation,
     ) -> crate::Result<()> {
-        self.check_schema(arguments)?;
-        if let ArgumentBinding::Input(bind) = self.inner.binding {
-            bind(arguments, preparation)?;
+        let arguments = self.inner.binding.normalized(arguments);
+        self.check_schema(&arguments)?;
+        match &self.inner.binding {
+            ArgumentBinding::Input(bind) | ArgumentBinding::Named { bind, .. } => {
+                bind(&arguments, preparation)
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn ensure_arguments(&self, arguments: &Value, cx: &ToolContext) -> crate::Result<()> {
-        if matches!(self.inner.binding, ArgumentBinding::Input(_))
+        if self.inner.binding.typed()
             && matches!(cx.preparation().0.get(), Some(PreparedArguments::Input(_)))
         {
             return Ok(());
@@ -706,8 +846,21 @@ impl Tool {
     /// approval, then open; on a tie the `gate` function's answer is kept.
     #[must_use]
     pub fn check(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
-        if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+        if self.inner.binding.typed() {
             return self.check_for_attempt(arguments, &cx.without_preparation());
+        }
+        self.check_for_attempt(arguments, cx)
+    }
+
+    /// Apply a language adapter's binder before the app sees a call.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn check_before_app_gate(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
+        if let ArgumentBinding::Custom(Some(bind)) = &self.inner.binding {
+            let decision = bind(arguments, cx);
+            if !matches!(decision, PermissionDecision::Open) {
+                return decision;
+            }
         }
         self.check_for_attempt(arguments, cx)
     }
@@ -719,22 +872,80 @@ impl Tool {
         if let Err(error) = self.ensure_arguments(arguments, cx) {
             return PermissionDecision::deny(error.message());
         }
-        let from_gate = self
+        let mut decision = self
             .inner
             .gate
             .as_ref()
             .map_or(PermissionDecision::Open, |gate| gate(arguments, cx));
-        match &self.inner.approval {
-            Some(approval) => {
-                let asked = approval(arguments, cx);
-                if strictness(&asked) > strictness(&from_gate) {
-                    asked
-                } else {
-                    from_gate
+        // Only an open gate can be made stricter by an unconditional approval.
+        if matches!(decision, PermissionDecision::Open)
+            && let Some(prompt) = &self.inner.approval
+        {
+            let message = match prompt {
+                ApprovalPrompt::Question(text) => text.clone(),
+                ApprovalPrompt::Arguments { lead, order } => {
+                    approval_message(lead, order, arguments, |name, value| {
+                        value.is_null() && self.null_uses_default(name)
+                    })
                 }
-            }
-            None => from_gate,
+            };
+            // Reserve space for both the action and the defaults, even when
+            // a public string default or a tool description is very long.
+            let message = if let Some(details) = self.default_summary(arguments) {
+                let available = APPROVAL_MESSAGE_CHARS - details.chars().count() - 1;
+                format!("{}\n{details}", preview(message, available))
+            } else {
+                preview(message, APPROVAL_MESSAGE_CHARS)
+            };
+            return PermissionDecision::approval(message);
         }
+        if let PermissionDecision::Approval(ask) = &mut decision {
+            self.show_defaults(arguments, &mut ask.message);
+        }
+        decision
+    }
+
+    fn null_uses_default(&self, name: &str) -> bool {
+        matches!(self.inner.binding, ArgumentBinding::Custom(_))
+            && self
+                .input_schema()
+                .get("properties")
+                .and_then(|fields| fields.get(name))
+                .is_some_and(|field| field.get("default").is_some())
+    }
+
+    /// Include the defaults the tool will use, without changing the original
+    /// arguments stored for audit, replay or the application's gate.
+    #[doc(hidden)]
+    pub fn show_defaults(&self, arguments: &Value, message: &mut String) {
+        if let Some(details) = self.default_summary(arguments) {
+            message.push('\n');
+            message.push_str(&details);
+        }
+    }
+
+    fn default_summary(&self, arguments: &Value) -> Option<String> {
+        if !matches!(
+            self.inner.binding,
+            ArgumentBinding::Custom(_) | ArgumentBinding::Named { .. }
+        ) {
+            return None;
+        }
+        let properties = self.input_schema().get("properties")?.as_object()?;
+        let defaults = properties
+            .iter()
+            .filter_map(|(name, field)| {
+                let value = field.get("default")?;
+                match arguments.get(name) {
+                    None => (),
+                    Some(Value::Null) if self.null_uses_default(name) => (),
+                    _ => return None,
+                }
+                let shown = preview(value.to_string(), APPROVAL_MESSAGE_CHARS / 3);
+                Some(format!("{name}={shown} (default)"))
+            })
+            .collect::<Vec<_>>();
+        (!defaults.is_empty()).then(|| preview(defaults.join(", "), APPROVAL_MESSAGE_CHARS / 2))
     }
 
     /// Runs the tool. Calling it on the built-in `ask_user` is an error: the engine carries
@@ -744,7 +955,7 @@ impl Tool {
         cx: ToolContext,
         arguments: Value,
     ) -> BoxFuture<'static, ToolResult<ToolOutput>> {
-        let cx = if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+        let cx = if self.inner.binding.typed() {
             cx.without_preparation()
         } else {
             cx
@@ -803,16 +1014,6 @@ fn first_paragraph(description: &str) -> String {
         .join(" ")
 }
 
-/// How strict a gate's answer is, for combining a tool's `gate` with its `approval`.
-fn strictness(gate: &PermissionDecision) -> u8 {
-    match gate {
-        PermissionDecision::Open => 0,
-        PermissionDecision::Approval(_) => 1,
-        PermissionDecision::Input(_) => 2,
-        PermissionDecision::Deny(_) => 3,
-    }
-}
-
 /// The names in the schema's `required` list, in order: the order an `approval()` message
 /// shows the values in. The parsed arguments are a map sorted by key, so the order the model
 /// wrote them in is gone; the schema's list is the order the tool declared.
@@ -829,7 +1030,12 @@ fn required_order(schema: &Value) -> Vec<String> {
         })
 }
 
-fn approval_message(lead: &str, order: &[String], arguments: &Value) -> String {
+fn approval_message(
+    lead: &str,
+    order: &[String],
+    arguments: &Value,
+    skip: impl Fn(&str, &Value) -> bool,
+) -> String {
     let shown = |value: &Value| match value {
         Value::String(text) => text.clone(),
         other => other.to_string(),
@@ -839,22 +1045,25 @@ fn approval_message(lead: &str, order: &[String], arguments: &Value) -> String {
             let declared = order.iter().filter_map(|name| map.get(name));
             let others = map
                 .iter()
-                .filter(|(name, _)| !order.contains(name))
+                .filter(|(name, value)| !order.contains(name) && !skip(name, value))
                 .map(|(_, value)| value);
             declared.chain(others).map(shown).collect()
         }
         Value::Null => Vec::new(),
         other => vec![shown(other)],
     };
-    let message = if values.is_empty() {
+    if values.is_empty() {
         lead.to_owned()
     } else {
         format!("{lead}: {}", values.join(", "))
-    };
-    if message.chars().count() <= APPROVAL_MESSAGE_CHARS {
+    }
+}
+
+fn preview(message: String, limit: usize) -> String {
+    if message.chars().count() <= limit {
         message
     } else {
-        let mut preview: String = message.chars().take(APPROVAL_MESSAGE_CHARS - 1).collect();
+        let mut preview: String = message.chars().take(limit - 1).collect();
         preview.push('…');
         preview
     }
@@ -1273,6 +1482,55 @@ pub trait ToolHost: Send + Sync + 'static {
 
     /// Sends a tool's progress to the clients watching the thread.
     fn emit(&self, cx: &ToolContext, event: ToolEvent);
+}
+
+/// Required application data supplied by the Runtime to a tool.
+///
+/// A `Data<T>` parameter shares the value registered with `.data(value)`.
+/// It is absent from model input, approval arguments and stored tool schemas.
+/// For optional data use [`ToolContext::try_data`].
+pub struct Data<T>(Arc<T>);
+
+impl<T> Data<T> {
+    /// Wrap a value for a direct call to a function preserved by `#[tool(factory = ...)]`.
+    /// Register the unwrapped value with the Runtime for agent-driven calls.
+    #[must_use]
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T> Clone for Data<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> std::ops::Deref for Data<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Send + Sync + 'static> Data<T> {
+    /// Used by the macro, including direct test calls without a Runtime.
+    #[doc(hidden)]
+    pub fn from_context(cx: &ToolContext) -> ToolResult<Self> {
+        cx.parts
+            .data
+            .values
+            .get(&TypeId::of::<T>())
+            .and_then(|value| Arc::clone(value).downcast::<T>().ok())
+            .map(Self)
+            .ok_or_else(|| {
+                ToolError::new(format!(
+                    "missing Runtime data of type `{}`",
+                    std::any::type_name::<T>()
+                ))
+            })
+    }
 }
 
 /// Values by type, shared by every tool call of a Runtime. Cheap to clone.

@@ -538,6 +538,7 @@ class Tool[F = Callable[..., Any] | None]:
         approval: bool = False,
         idempotent: bool = False,
         _fn: G,
+        _before_app_gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,
     ) -> Tool[G]:
         """A tool from a function `f(ctx, arguments: dict)` and a hand-written schema."""
     @property
