@@ -24,7 +24,7 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt};
 use stonetread::model::{
     ChatMessage, FinishReason, FrameworkMessage, ModelError, ModelEvent, ModelProvider,
-    ModelRequest, ModelSpec, ModelStream,
+    ModelRequest, ModelSpec, ModelStream, ModelToolContext,
 };
 
 /// Wraps a provider and appends every request it is sent to a JSON-lines file.
@@ -101,6 +101,19 @@ impl<P: ModelProvider> ModelProvider for Recorder<P> {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<ModelStream, ModelError>> + Send + '_>> {
         self.record(&request);
         self.inner.stream(request)
+    }
+
+    fn uses_tool_history(&self, model: &str) -> bool {
+        self.inner.uses_tool_history(model)
+    }
+
+    fn stream_with_tools(
+        &self,
+        request: ModelRequest,
+        context: ModelToolContext,
+    ) -> futures::future::BoxFuture<'_, Result<ModelStream, ModelError>> {
+        self.record(&request);
+        self.inner.stream_with_tools(request, context)
     }
 
     fn model_spec(&self, model: &str) -> Option<ModelSpec> {

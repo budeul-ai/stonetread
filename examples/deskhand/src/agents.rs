@@ -57,19 +57,6 @@ const OPS: &str = "You are ops. You act on orders: refunds (refund_order, amount
 syncs, reports, exports and carrier pickups (carrier__ tools). Do what was asked with the tools, then say in one \
 or two sentences what you did. If a tool fails, say so plainly and do not retry more than once.";
 
-/// Local tools available only to Ops. The carrier is a separate remote toolset.
-fn ops_tools() -> Vec<Tool> {
-    vec![
-        tools::refund_order(),
-        tools::add_order_note(),
-        tools::sync_inventory(),
-        tools::slow_report(),
-        tools::slow_export(),
-        tools::export_order_history(),
-        tools::run_diagnostics(),
-    ]
-}
-
 impl Desk {
     async fn assemble(&self, start: &RunStart) -> Result<Agent, ResolveError> {
         let key = start.agent().as_str();
@@ -127,15 +114,22 @@ impl Desk {
             .context_source(Notices {
                 shop: self.shop.clone(),
             })
-            .tool(tools::lookup_order)
+            .tool(tools::lookup_order().with_target(self.shop.target().clone()))
             .tool(tools::check_warehouse)
             .tool(stonetread::tools::ask_user())
             // The person's other threads only: an empty list gives nothing.
             .context_source(RecentRuns::in_threads(others).limit(5));
         agent = match key {
-            "support" => agent.tool(tools::list_orders).skills(self.skills()?),
+            "support" => agent
+                .tool(tools::list_orders().with_target(self.shop.target().clone()))
+                .skills(self.skills()?),
             _ => {
-                agent = agent.tools(ops_tools());
+                let ops = tools::OpsTools {
+                    shop: self.shop.clone(),
+                };
+                agent = agent
+                    .tool_group(ops.into_group())
+                    .tool(tools::run_diagnostics);
                 if let Some(url) = &self.config.carrier_url {
                     agent = agent.toolset(self.carrier(url).await?);
                 }

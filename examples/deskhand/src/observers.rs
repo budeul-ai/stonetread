@@ -136,6 +136,10 @@ pub async fn may_answer(
     by: Author,
 ) -> bool {
     if question.tool.as_deref() == Some("refund_order") {
+        // Never consult a different shop to authorize a pending refund.
+        if question.account.as_deref() != Some(shop.target().as_str()) {
+            return false;
+        }
         let order_id = question
             .arguments
             .as_deref()
