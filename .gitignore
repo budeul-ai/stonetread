@@ -17,3 +17,6 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 node_modules/
+
+# A local dogfooding app that is kept out of this repository.
+examples/taskspace/

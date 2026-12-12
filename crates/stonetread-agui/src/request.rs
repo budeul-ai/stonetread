@@ -225,17 +225,35 @@ async fn tool_results(
     if tools.is_empty() {
         return Ok(Vec::new());
     }
-    // One small read of the calls that wait for a client, not one by every tool message the
-    // client holds.
-    let query = ToolCallQuery::new(thread_id).statuses([ToolCallStatus::AwaitingClient]);
-    let waiting: HashSet<ToolCallId> = store
-        .tool_calls(&query)
-        .await?
-        .into_iter()
-        .map(|call| call.tool_call_id)
-        .collect();
+    // One small read of the calls that wait for a client or a sub-agent, not one by every
+    // tool message the client holds.
+    let query = ToolCallQuery::new(thread_id).statuses([
+        ToolCallStatus::AwaitingClient,
+        ToolCallStatus::AwaitingSubagent,
+    ]);
+    let calls = store.tool_calls(&query).await?;
+    let mut waiting: HashSet<ToolCallId> = HashSet::new();
+    let mut delegated: HashSet<ToolCallId> = HashSet::new();
+    for call in calls {
+        if call.status == ToolCallStatus::AwaitingSubagent {
+            delegated.insert(call.tool_call_id);
+        } else {
+            waiting.insert(call.tool_call_id);
+        }
+    }
     let mut results = Vec::new();
     for tool in tools {
+        // Only the engine gives a sub-agent's result (subagents.md "세워 두기"): a client
+        // never saw one for a call that still waits, so it cannot echo it.
+        if delegated.contains(tool.tool_call_id.as_str()) {
+            return Err(stonetread_core::Error::new(
+                stonetread_core::ErrorCode::ToolCallNotFound,
+                format!(
+                    "tool call `{}` waits for a sub-agent: only the engine gives its result",
+                    tool.tool_call_id.as_str()
+                ),
+            ));
+        }
         if !waiting.contains(tool.tool_call_id.as_str()) {
             continue;
         }

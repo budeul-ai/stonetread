@@ -95,8 +95,18 @@ fn questions_where(condition: &str) -> String {
     )
 }
 
-/// X1: the calls a stop cancels, those that wait (awaiting approval or the client, or
-/// approved), of the run (`c.run_id = ?`) or named by its closed blocking questions
+/// One run's questions that match `condition` (on `q`), by `ix_questions_run`: a finish reads
+/// them without walking the thread's questions.
+fn run_questions_where(condition: &str) -> String {
+    format!(
+        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_run) \
+         JOIN st_execution_scopes t ON t.id = q.scope_id WHERE q.run_id = ? AND ({condition}) \
+         ORDER BY q.id"
+    )
+}
+
+/// X1: the calls a stop cancels, those that wait (awaiting approval, the client or a
+/// sub-agent, or approved), of the run (`c.run_id = ?`) or named by its closed blocking questions
 /// (`their` keys): the thread's row id, the run's row id, the keys. It reads by
 /// `ix_tool_calls_status` (`status`, `scope`): the few waiting calls of the thread.
 fn waiting_calls(their: usize) -> String {
@@ -110,7 +120,7 @@ fn waiting_calls(their: usize) -> String {
     }
     format!(
         "SELECT c.tool_call_key FROM st_tool_calls c WHERE c.scope_id = ? AND c.status IN \
-         ('awaiting_approval', 'awaiting_client', 'approved') AND ({condition}) \
+         ('awaiting_approval', 'awaiting_client', 'awaiting_subagent', 'approved') AND ({condition}) \
          ORDER BY c.message_seq, c.ordinal"
     )
 }
@@ -128,10 +138,31 @@ const INTERRUPT_COUNT: &str = "SELECT COUNT(*) FROM st_questions FORCE INDEX (ix
      WHERE scope_id = ? AND status = 'pending' AND blocking = 1 \
      AND kind IN ('approval', 'input', 'retry')";
 
-/// Whether the agent waits on a pending blocking question in the thread, by
-/// `ix_questions_pending` (F10).
+/// Whether the agent waits on a pending blocking question in the thread, a `subagent` one
+/// included, by `ix_questions_pending` (F10, O3).
 const AGENT_WAITS: &str = "SELECT EXISTS (SELECT 1 FROM st_questions FORCE INDEX (ix_questions_pending) \
      WHERE scope_id = ? AND status = 'pending' AND agent_key = ? AND blocking = 1)";
+
+/// The agent's pending blocking questions in the thread, and those that are not `subagent`
+/// questions: what its dispatch step waits for.
+const STEP_WAITS: &str = "SELECT COUNT(*), CAST(COALESCE(SUM(kind <> 'subagent'), 0) AS SIGNED) \
+     FROM st_questions FORCE INDEX (ix_questions_pending) \
+     WHERE scope_id = ? AND status = 'pending' AND agent_key = ? AND blocking = 1";
+
+/// The same for one run, as its finish reads it.
+const RUN_STEP_WAITS: &str = "SELECT COUNT(*), CAST(COALESCE(SUM(kind <> 'subagent'), 0) AS SIGNED) \
+     FROM st_questions WHERE run_id = ? AND status = 'pending' AND blocking = 1";
+
+/// Whether the run has a pending `subagent` question (A11, X2).
+const SUBAGENTS_WAIT: &str = "SELECT EXISTS (SELECT 1 FROM st_questions \
+     WHERE scope_id = ? AND run_id = ? AND status = 'pending' AND kind = 'subagent')";
+
+fn waits_of((pending, for_input): (i64, i64)) -> crate::dispatch::Waits {
+    crate::dispatch::Waits::of(
+        usize::try_from(pending).unwrap_or_default(),
+        usize::try_from(for_input).unwrap_or_default(),
+    )
+}
 
 /// The execution scope locked by this transaction.
 pub(super) struct ScopeRow {
@@ -266,6 +297,86 @@ impl Tx {
         Ok(Self { conn, now, scope })
     }
 
+    /// D2: makes or locks a sub-agent's scope linked to its parent's scope. The parent's row is
+    /// read first, shared, as a purge of the parent takes the two (the parent, then its
+    /// children): a child is not made once its parent is deleted, so the parent's purge cannot
+    /// miss it.
+    pub(super) async fn child_scope(
+        store: &MysqlStore,
+        scope: &ExecutionScope,
+        parent: &ExecutionScope,
+    ) -> Res<Self> {
+        let mut conn = store.pool.begin().await?;
+        let found: Option<(u64, bool, bool)> = sqlx::query_as(
+            "SELECT id, deleted_at IS NOT NULL, archived_at IS NOT NULL \
+             FROM st_execution_scopes WHERE scope_key = ? FOR SHARE",
+        )
+        .bind(parent.storage_key())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let parent_id = match found {
+            Some((id, false, false)) => id,
+            Some((_, false, true)) => {
+                conn.rollback().await?;
+                return Err(Error::new(
+                    stonetread_core::ErrorCode::ThreadArchived,
+                    format!("the parent scope `{parent}` of the sub-agent's run is archived"),
+                )
+                .into());
+            }
+            Some((_, true, _)) => {
+                conn.rollback().await?;
+                return Err(Error::new(
+                    stonetread_core::ErrorCode::ThreadDeleted,
+                    format!("the parent scope `{parent}` of the sub-agent's run is deleted"),
+                )
+                .into());
+            }
+            None => {
+                conn.rollback().await?;
+                return Err(Error::thread_not_found(parent).into());
+            }
+        };
+        // Insert first, as `scope_or_new` does: a second admission of the same child waits for
+        // the first to commit, and then finds the row.
+        sqlx::query(
+            "INSERT INTO st_execution_scopes (scope_key, parent_scope_id, created_at) \
+             VALUES (?, ?, UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND) \
+             ON DUPLICATE KEY UPDATE id = id",
+        )
+        .bind(scope.storage_key())
+        .bind(parent_id)
+        .bind(store.clock.micros())
+        .execute(&mut *conn)
+        .await?;
+        let found = sqlx::query(LOCK_SCOPE)
+            .bind(scope.storage_key())
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(found) = found else {
+            conn.rollback().await?;
+            return Err(
+                Error::store(format!("execution scope `{scope}` could not be created")).into(),
+            );
+        };
+        let scope = scope_row(&found)?;
+        let now = clock(&mut conn, store.clock.micros()).await?;
+        Ok(Self { conn, now, scope })
+    }
+
+    /// D2: the sub-agents' scopes linked to this scope, locked after it, oldest first.
+    pub(super) async fn lock_children(&mut self) -> Res<Vec<ScopeRow>> {
+        let rows = sqlx::query(
+            "SELECT id, scope_key, last_message_seq, last_event_seq, running_run_id, \
+             archived_at, deleted_at FROM st_execution_scopes FORCE INDEX (ix_scopes_parent) \
+             WHERE parent_scope_id = ? ORDER BY id FOR UPDATE",
+        )
+        .bind(self.scope.id)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        rows.iter().map(scope_row).collect()
+    }
+
     /// Rolls the transaction back: it wrote nothing that should stay, but holds locks.
     pub(super) async fn abandon(self) -> Res<()> {
         self.conn.rollback().await?;
@@ -370,7 +481,7 @@ impl Tx {
 
     /// X1 for `cancel(Thread)`: the thread's runs a stop can change, in the order they were
     /// made: running or queued, or with a pending question, or with a call that waits
-    /// (awaiting approval or the client, or approved). [`cancel_run`](Self::cancel_run) writes
+    /// (awaiting approval, the client or a sub-agent, or approved). [`cancel_run`](Self::cancel_run) writes
     /// nothing for any other run, and stopping one run never makes another stoppable, so this
     /// is the same stop as over every run (F8 of the performance review), as lean rows
     /// (`cancel_run` reads the id, the key and the status).
@@ -381,7 +492,8 @@ impl Tx {
              r.status IN ('running', 'queued') \
              OR EXISTS (SELECT 1 FROM st_questions q WHERE q.run_id = r.id AND q.status = 'pending') \
              OR EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.run_id = r.id \
-               AND c.status IN ('awaiting_approval', 'awaiting_client', 'approved'))) \
+               AND c.status IN ('awaiting_approval', 'awaiting_client', 'awaiting_subagent', \
+                 'approved'))) \
              ORDER BY r.id"
         );
         let found = sqlx::query(AssertSqlSafe(sql))
@@ -469,6 +581,28 @@ impl Tx {
         messages: Vec<Message>,
         run: Option<&RunRow>,
     ) -> Res<Vec<Kept>> {
+        self.keep(messages, run, false).await
+    }
+
+    /// A message of the engine's own input outside a run (a sub-agent's result, A11): it may
+    /// have a server id.
+    pub(super) async fn store_server_message(
+        &mut self,
+        message: Message,
+    ) -> Res<Option<StoredMessage>> {
+        Ok(self
+            .keep(vec![message], None, true)
+            .await?
+            .pop()
+            .and_then(Kept::stored))
+    }
+
+    async fn keep(
+        &mut self,
+        messages: Vec<Message>,
+        run: Option<&RunRow>,
+        server: bool,
+    ) -> Res<Vec<Kept>> {
         if messages.is_empty() {
             return Ok(Vec::new());
         }
@@ -507,7 +641,7 @@ impl Tx {
             let existing = had.get(&key);
             crate::rules::check_message_owner(
                 &message,
-                owner.is_some(),
+                owner.is_some() || server,
                 existing.map(|(_, role, held_by, visible)| {
                     (role.as_str(), *held_by == owner, !visible)
                 }),
@@ -712,6 +846,45 @@ impl Tx {
             .collect()
     }
 
+    /// The questions of the run (a row id) that match `condition`.
+    pub(super) async fn run_questions_where(
+        &mut self,
+        run: u64,
+        condition: &str,
+    ) -> Res<Vec<(u64, QuestionRecord)>> {
+        let found = sqlx::query(AssertSqlSafe(run_questions_where(condition)))
+            .bind(run)
+            .fetch_all(&mut *self.conn)
+            .await?;
+        found
+            .iter()
+            .map(|row| Ok((row.try_get::<u64, _>("id")?, rows::question(row)?)))
+            .collect()
+    }
+
+    /// F6: closes the run's pending `subagent` questions and their waiting calls as cancelled.
+    pub(super) async fn close_parked(&mut self, run: u64) -> Res<()> {
+        sqlx::query(
+            "UPDATE st_tool_calls c JOIN st_questions q \
+               ON q.scope_id = c.scope_id AND q.tool_call_key = c.tool_call_key \
+             SET c.status = 'cancelled', c.finished_at = ? \
+             WHERE q.run_id = ? AND q.kind = 'subagent' AND q.status = 'pending' \
+               AND c.status = 'awaiting_subagent'",
+        )
+        .bind(time::OffsetDateTime::from(self.now))
+        .bind(run)
+        .execute(&mut *self.conn)
+        .await?;
+        sqlx::query(
+            "UPDATE st_questions SET status = 'cancelled' \
+             WHERE run_id = ? AND kind = 'subagent' AND status = 'pending'",
+        )
+        .bind(run)
+        .execute(&mut *self.conn)
+        .await?;
+        Ok(())
+    }
+
     /// The question with this key, by `uq_questions_key` (F10 of the performance review).
     pub(super) async fn question(
         &mut self,
@@ -749,11 +922,40 @@ impl Tx {
         Ok(u64::try_from(count).unwrap_or_default())
     }
 
-    /// The agent has a pending blocking question in the thread (O3).
+    /// The agent has a pending blocking question in the thread, a `subagent` one included (O3).
     pub(super) async fn agent_waits(&mut self, agent: &AgentKey) -> Res<bool> {
         let waits: bool = sqlx::query_scalar(AGENT_WAITS)
             .bind(self.scope.id)
             .bind(agent.as_str())
+            .fetch_one(&mut *self.conn)
+            .await?;
+        Ok(waits)
+    }
+
+    /// What the agent's dispatch step still waits for (O3 leaves the agent one asking run).
+    pub(super) async fn step_waits(&mut self, agent: &AgentKey) -> Res<crate::dispatch::Waits> {
+        let counts: (i64, i64) = sqlx::query_as(STEP_WAITS)
+            .bind(self.scope.id)
+            .bind(agent.as_str())
+            .fetch_one(&mut *self.conn)
+            .await?;
+        Ok(waits_of(counts))
+    }
+
+    /// What the finishing run (a row id) of a dispatch step still waits for.
+    pub(super) async fn run_step_waits(&mut self, run: u64) -> Res<crate::dispatch::Waits> {
+        let counts: (i64, i64) = sqlx::query_as(RUN_STEP_WAITS)
+            .bind(run)
+            .fetch_one(&mut *self.conn)
+            .await?;
+        Ok(waits_of(counts))
+    }
+
+    /// The run (a row id) has a pending `subagent` question: a sub-agent still works for it.
+    pub(super) async fn subagents_wait(&mut self, run: u64) -> Res<bool> {
+        let waits: bool = sqlx::query_scalar(SUBAGENTS_WAIT)
+            .bind(self.scope.id)
+            .bind(run)
             .fetch_one(&mut *self.conn)
             .await?;
         Ok(waits)
@@ -788,6 +990,14 @@ impl Tx {
         let Some(asking) = self.run_by_id(asking_id).await? else {
             return Ok(None);
         };
+        // Nothing carries on a step of a plan that has ended.
+        if let Some(key) = &asking.run.request.dispatch_id
+            && super::dispatch::read(self, key)
+                .await?
+                .is_some_and(|plan| plan.active().is_none())
+        {
+            return Ok(None);
+        }
         let requester = rows::author_column(asking.run.requested_by.as_ref());
         let queued = if let Some(id) = &asking.run.request.dispatch_id {
             self.runs_where("r.queued_dispatch = ?", &[id.as_str()])
@@ -824,8 +1034,12 @@ impl Tx {
         .bind(picked.id)
         .execute(&mut *self.conn)
         .await?;
-        if let Some(key) = &asking.run.request.dispatch_id {
-            let waiting = self.agent_waits(&asking.run.agent).await?;
+        // C4: while the asking run still runs (a sub-agent's last result came in before its
+        // finish), the step stays with it, and its finish moves the plan to the reserved run.
+        if let Some(key) = &asking.run.request.dispatch_id
+            && asking.run.status != RunStatus::Running
+        {
+            let waits = self.step_waits(&asking.run.agent).await?;
             let active = &asking.run.run_id;
             super::dispatch::change(
                 self,
@@ -833,7 +1047,7 @@ impl Tx {
                 active,
                 crate::dispatch::Change::Continue {
                     next: picked.run.run_id.clone(),
-                    waiting,
+                    waits,
                 },
             )
             .await?;
@@ -903,6 +1117,15 @@ impl Tx {
                 };
                 return self.pick_carrier(owner).await;
             }
+            // C4: the run the step's last sub-agent result reserved while its run still ran.
+            let reserved = self
+                .runs_where("r.queued_dispatch = ?", &[key.as_str()])
+                .await?
+                .into_iter()
+                .find(|row| row.run.continues.as_ref() == Some(current));
+            if let Some(reserved) = reserved {
+                return Ok(Some(reserved.run.run_id));
+            }
         }
         let requester = rows::author_column(asking.run.requested_by.as_ref());
         let finishing = finishing.unwrap_or_default().to_string();
@@ -928,8 +1151,8 @@ impl Tx {
 
     /// X1 for one run: a running run gets `cancel_requested_at`, a queued run is cancelled, any
     /// other keeps its status; its pending questions are cancelled, and so are its calls and the
-    /// calls of the blocking questions it closes that wait for a person or the client, or were
-    /// approved.
+    /// calls of the blocking questions it closes that wait for a person, the client or a
+    /// sub-agent, or were approved.
     pub(super) async fn cancel_run(
         &mut self,
         run: &RunRow,
@@ -961,6 +1184,22 @@ impl Tx {
                 .bind(run.id)
                 .execute(&mut *self.conn)
                 .await?;
+                // X1: a queued child has no finish to write the delivery for its parent.
+                // The lean row read for this stop omits the request. Check its sub-agent
+                // marker in storage: asynchronous team tasks also have a parent scope.
+                if run_ref.is_standalone_root() {
+                    sqlx::query(
+                        "INSERT INTO st_observer_outbox (run_id, observer, next_attempt_at, created_at) \
+                         SELECT id, ?, ?, ? FROM st_runs WHERE id = ? \
+                         AND JSON_CONTAINS_PATH(request, 'one', '$.subagent_parent')",
+                    )
+                    .bind(stonetread_core::store::SUBAGENT_OBSERVER)
+                    .bind(time::OffsetDateTime::from(self.now))
+                    .bind(time::OffsetDateTime::from(self.now))
+                    .bind(run.id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                }
                 outcome.cancelled.push(run_ref);
             }
             _ => {}

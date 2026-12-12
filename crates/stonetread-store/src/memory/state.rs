@@ -53,6 +53,7 @@ pub(super) fn id_only(author: &Author) -> Author {
 /// The whole store.
 #[derive(Default)]
 pub(super) struct World {
+    pub(super) teams: BTreeMap<String, stonetread_core::TeamRecord>,
     pub(super) scopes: BTreeMap<ExecutionScope, ScopeState>,
     pub(super) grants: Vec<GrantRow>,
     pub(super) counters: Counters,
@@ -115,6 +116,9 @@ pub(super) struct ScopeRows {
     pub(super) dispatches: std::sync::Arc<
         BTreeMap<stonetread_core::MessageId, std::sync::Arc<crate::dispatch::Record>>,
     >,
+    /// The scope of the run that delegated to this sub-agent's scope, until the parent's purge
+    /// has removed this scope's contents (D2).
+    pub(super) parent: Option<ExecutionScope>,
     pub(super) receipts: std::sync::Arc<BTreeMap<String, crate::receipt::Entry>>,
     pub(super) last_message_seq: u64,
     pub(super) last_event_seq: u64,
@@ -345,6 +349,7 @@ impl ScopeRows {
             admission: None,
             standalone_purged: false,
             dispatches: std::sync::Arc::default(),
+            parent: None,
             receipts: std::sync::Arc::default(),
             last_message_seq: 0,
             last_event_seq: 0,
@@ -431,10 +436,34 @@ impl ScopeRows {
             .filter(|question| question.status == QuestionStatus::Pending)
     }
 
-    /// The agent has a pending blocking question in the thread (O3).
+    /// The agent has a pending blocking question in the thread, a `subagent` one included (O3).
     pub(super) fn agent_waits(&self, agent: &AgentKey) -> bool {
         self.pending()
             .any(|question| question.blocking && question.agent == *agent)
+    }
+
+    /// The run has a pending `subagent` question: a sub-agent still works for it (A11, X2).
+    pub(super) fn subagents_wait(&self, run_id: &RunId) -> bool {
+        self.pending()
+            .any(|question| question.kind == QuestionKind::Subagent && question.run_id == *run_id)
+    }
+
+    /// The thread has a pending `subagent` question (V4).
+    pub(super) fn any_subagent_waits(&self) -> bool {
+        self.pending()
+            .any(|question| question.kind == QuestionKind::Subagent)
+    }
+
+    /// What the run of a dispatch step still waits for.
+    pub(super) fn step_waits(&self, run_id: &RunId) -> crate::dispatch::Waits {
+        let (mut pending, mut for_input) = (0, 0);
+        for question in self.pending() {
+            if question.blocking && question.run_id == *run_id {
+                pending += 1;
+                for_input += usize::from(question.kind != QuestionKind::Subagent);
+            }
+        }
+        crate::dispatch::Waits::of(pending, for_input)
     }
 
     /// The run asked a blocking question that is still pending: it has not ended (O4).
@@ -457,13 +486,48 @@ impl ScopeRows {
             .count()
     }
 
+    /// Check the same wait at admission and when a worker starts the queued child.
+    pub(super) fn waits_for_child(
+        &self,
+        parent: &stonetread_core::SubagentParent,
+        now: UtcDateTime,
+    ) -> bool {
+        self.question(parent.question_id()).is_some_and(|question| {
+            question.kind == QuestionKind::Subagent
+                && question.status == QuestionStatus::Pending
+                && question.run_id == *parent.run_id()
+                && question.tool_call_id.as_ref() == Some(parent.tool_call_id())
+                && question.expires_at.is_some_and(|at| at > now)
+        })
+    }
+
     /// Why a run cannot start now, or `None` if it can (O2, O3, O4, K5).
-    pub(super) fn why_not_startable(&self, run: &RunRecord) -> Option<NotStartable> {
+    pub(super) fn why_not_startable(
+        &self,
+        world: &World,
+        run: &RunRecord,
+        now: UtcDateTime,
+    ) -> Option<NotStartable> {
         if run.status != RunStatus::Queued {
             return Some(NotStartable::NotQueued);
         }
         if self.is_closed() {
             return Some(NotStartable::ThreadClosed);
+        }
+        // A reservation can sit in the queue while its owner is archived, stopped
+        // or timed out. The parent and its private journal share this world lock.
+        if let Some(scope) = &self.parent {
+            let Some(parent) = world.scopes.get(scope) else {
+                return Some(NotStartable::ThreadClosed);
+            };
+            if parent.rows.is_closed() || parent.rows.standalone_purged {
+                return Some(NotStartable::ThreadClosed);
+            }
+            if let Some(link) = &run.request.subagent_parent
+                && !parent.rows.waits_for_child(link, now)
+            {
+                return Some(NotStartable::NotQueued);
+            }
         }
         if self.running_run.is_some() {
             return Some(NotStartable::ThreadBusy);
@@ -610,8 +674,26 @@ impl Tx<'_> {
     /// filled back in when it is read.
     pub(super) fn store_message(
         &mut self,
+        message: Message,
+        run_id: Option<&RunId>,
+    ) -> Result<Option<StoredMessage>> {
+        self.put_message(message, run_id, false)
+    }
+
+    /// A message of the engine's own input outside a run (a sub-agent's result, A11): it may
+    /// have a server id.
+    pub(super) fn store_server_message(
+        &mut self,
+        message: Message,
+    ) -> Result<Option<StoredMessage>> {
+        self.put_message(message, None, true)
+    }
+
+    fn put_message(
+        &mut self,
         mut message: Message,
         run_id: Option<&RunId>,
+        server: bool,
     ) -> Result<Option<StoredMessage>> {
         let key = message_key(&message);
         let existing = self.seq_of(&key).and_then(|seq| {
@@ -621,7 +703,7 @@ impl Tx<'_> {
         });
         crate::rules::check_message_owner(
             &message,
-            run_id.is_some(),
+            run_id.is_some() || server,
             existing.map(|stored| {
                 (
                     stored.role.as_str(),

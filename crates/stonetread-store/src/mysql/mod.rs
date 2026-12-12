@@ -19,7 +19,9 @@ mod request;
 mod rows;
 mod stop;
 mod sweeps;
+mod team;
 mod tx;
+mod usage;
 mod writes;
 
 use std::fmt;
@@ -36,9 +38,9 @@ use stonetread_core::{
     QuestionRecord, Release, ResponseRecorded, Result, RunFinish, RunFinished, RunId,
     RunPreparation, RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite, RunSummary,
     RunSummaryQuery, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store,
-    StoreFuture, StoredConversation, StoredEvent, StoredMessage, ThreadActivity, ThreadHead,
-    ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted,
-    ToolCallUpdate,
+    StoreFuture, StoredConversation, StoredEvent, StoredMessage, SubagentPark, ThreadActivity,
+    ThreadHead, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart,
+    ToolCallStarted, ToolCallUpdate,
 };
 use time::UtcDateTime;
 
@@ -375,6 +377,9 @@ impl MysqlStore {
 }
 
 impl Store for MysqlStore {
+    fn team_store(&self) -> Option<&dyn stonetread_core::TeamStore> {
+        Some(self)
+    }
     fn now(&self) -> StoreFuture<'_, UtcDateTime> {
         Box::pin(async move {
             self.retry(|| {
@@ -397,6 +402,11 @@ impl Store for MysqlStore {
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, RunRequested> {
         Box::pin(async move {
+            if request.request.team.is_some() {
+                return Err(stonetread_core::Error::invalid_argument(
+                    "team runs require admit_team_run",
+                ));
+            }
             crate::checks::new_run(&request)?;
             self.retry(|| Box::pin(request::request_run(self, request.clone(), plan)))
                 .await
@@ -694,6 +704,20 @@ impl Store for MysqlStore {
         })
     }
 
+    fn park_subagents<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        park: SubagentPark,
+    ) -> StoreFuture<'a, Fenced<()>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::park(&park)?;
+            self.retry(|| Box::pin(writes::park_subagents(self, run, fence, park.clone())))
+                .await
+        })
+    }
+
     fn flush_events(&self, batches: Vec<EventBatch>) -> StoreFuture<'_, Vec<Fenced<EventRange>>> {
         Box::pin(async move {
             crate::checks::batches(&batches)?;
@@ -967,6 +991,19 @@ impl Store for MysqlStore {
         })
     }
 
+    fn thread_usage<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        by: &'a Author,
+    ) -> StoreFuture<'a, stonetread_core::ThreadUsage> {
+        Box::pin(async move {
+            thread.validate()?;
+            by.validate()?;
+            self.retry(|| Box::pin(usage::thread_usage(self, thread, by)))
+                .await
+        })
+    }
+
     fn thread_activity<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ThreadActivity> {
         Box::pin(async move {
             scope.validate()?;
@@ -975,10 +1012,14 @@ impl Store for MysqlStore {
         })
     }
 
-    fn archive_thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ()> {
+    fn archive_thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
         Box::pin(async move {
             scope.validate()?;
-            self.retry(|| Box::pin(stop::archive_thread(self, scope)))
+            self.retry(|| Box::pin(stop::archive_thread(self, scope, plan)))
                 .await
         })
     }

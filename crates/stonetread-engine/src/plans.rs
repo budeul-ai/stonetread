@@ -99,7 +99,20 @@ pub(crate) fn terminal(
             run_id: &run_id,
             author: &author,
         };
-        translator.run_event(&scope, &event)
+        let mut drafts = translator.run_event(&scope, &event);
+        // Core F6: the run's parked calls a stop closed while it ran are told after its end,
+        // as news outside a run (subagents.md "부모의 중지").
+        if !moment.news.is_empty() {
+            let after = ThreadMoment {
+                scope: moment.scope.clone(),
+                running_run: None,
+                open_interrupts: moment.open_interrupts.clone(),
+                news: moment.news.clone(),
+                finished_status: None,
+            };
+            drafts.extend(translator.news(&after));
+        }
+        drafts
     })
 }
 

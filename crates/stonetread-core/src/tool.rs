@@ -22,6 +22,7 @@ use crate::gate::PermissionDecision;
 use crate::id::{AgentKey, Author, ExecutionScope, MessageId, RunId, ToolCallId};
 use crate::model::ToolSpec;
 use crate::question::{PostedQuestion, Question};
+use crate::run::SubagentParent;
 
 mod group;
 pub use group::{ToolGroup, ToolMember};
@@ -105,6 +106,9 @@ pub enum ToolCallStatus {
     Expired,
     /// The process stopped while it ran: whether it took effect is not known.
     Unknown,
+    /// A `delegate_task` call: a sub-agent's run does the task; its result has not come
+    /// (subagents.md). Only the engine gives it one.
+    AwaitingSubagent,
 }
 
 impl ToolCallStatus {
@@ -1180,6 +1184,11 @@ impl<F: Fn() -> Tool> IntoTool for F {
 /// toolset tool with one of them refuses the run (api.md "스킬").
 pub const RESERVED_TOOL_NAMES: [&str; 2] = ["read_skill", "read_skill_file"];
 
+/// The framework's tool that hands a task to a sub-agent (subagents.md "선언"). An agent with
+/// sub-agents gets it, so none of that agent's own tools may have this name
+/// (`Agent::build()` refuses it), and a client tool or a toolset tool with it refuses the run.
+pub const DELEGATE_TOOL_NAME: &str = "delegate_task";
+
 /// The framework's own tools (api.md "들어 있는 도구").
 pub mod tools {
     use serde_json::{Value, json};
@@ -1336,6 +1345,10 @@ pub struct ToolContextParts {
     /// Private to tool adapters. The engine shares it between authorization and execution.
     #[doc(hidden)]
     pub preparation: ToolPreparation,
+    /// The parent of a sub-agent's run: set by the engine only (subagents.md).
+    pub subagent_parent: Option<SubagentParent>,
+    /// Independent task address, if any.
+    pub team: Option<crate::TeamLink>,
 }
 
 impl ToolContextParts {
@@ -1360,6 +1373,8 @@ impl ToolContextParts {
             cancel: CancellationToken::new(),
             host: None,
             preparation: ToolPreparation::default(),
+            subagent_parent: None,
+            team: None,
         }
     }
 }
@@ -1443,6 +1458,19 @@ impl ToolContext {
     #[must_use]
     pub fn approved_by(&self) -> Option<&Author> {
         self.parts.approved_by.as_ref()
+    }
+
+    /// The address of the independent team task. Check the requesting user's
+    /// access before reading application data from its owning conversation.
+    #[must_use]
+    pub fn team(&self) -> Option<&crate::TeamLink> {
+        self.parts.team.as_ref()
+    }
+
+    /// Parent of a synchronous delegation.
+    #[must_use]
+    pub fn subagent_parent(&self) -> Option<&SubagentParent> {
+        self.parts.subagent_parent.as_ref()
     }
 
     /// The call.

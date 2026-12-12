@@ -116,7 +116,7 @@ pub(super) async fn conversation(
 
 // Own the entire hand-written read transaction in one task: a caller can drop its
 // future without returning a connection to the pool in the middle of a snapshot.
-async fn consistent_read<T: Send + 'static>(
+pub(super) async fn consistent_read<T: Send + 'static>(
     store: &MysqlStore,
     read: impl for<'a> FnOnce(&'a mut MySqlConnection) -> super::Work<'a, T> + Send + 'static,
 ) -> Res<T> {
@@ -554,8 +554,16 @@ pub(super) async fn questions(
     if query.ids.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
+    // One run's questions are few: they are read by `ix_questions_run` (in `id` order, the
+    // primary key the index ends with), not by walking the thread's (a response that waits for
+    // sub-agents reads them about once a second).
+    let index = if query.run.is_some() {
+        "ix_questions_run"
+    } else {
+        "ix_questions_scope"
+    };
     let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
-        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_scope) JOIN st_execution_scopes t ON t.id = q.scope_id WHERE t.scope_key = "
+        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX ({index}) JOIN st_execution_scopes t ON t.id = q.scope_id WHERE t.scope_key = "
     ));
     sql.push_bind(query.scope.storage_key().into_owned());
     if let Some(ids) = &query.ids {
@@ -574,6 +582,20 @@ pub(super) async fn questions(
     }
     if let Some(blocking) = query.blocking {
         sql.push(" AND q.blocking = ").push_bind(blocking);
+    }
+    if let Some(kind) = query.kind {
+        sql.push(" AND q.kind = ").push_bind(kind.as_str());
+    }
+    if let Some(run) = &query.run {
+        // Not correlated with `q`, so the run's row id is known before `q` is read.
+        sql.push(
+            " AND q.run_id = (SELECT qr.id FROM st_runs qr JOIN st_execution_scopes qt \
+             ON qt.id = qr.scope_id WHERE qt.scope_key = ",
+        )
+        .push_bind(query.scope.storage_key().into_owned())
+        .push(" AND qr.run_key = ")
+        .push_bind(run.to_string())
+        .push(")");
     }
     sql.push(" ORDER BY q.id");
     let found = sql.build().fetch_all(&store.pool).await?;

@@ -30,7 +30,7 @@ const sidebars = {
       type: 'category', label: '내부 설계',
       items: [
         'design/overview', 'design/runtime', 'design/scheduling', 'design/multi-agent',
-        'design/open-source', 'design/output', 'design/storage',
+        'design/subagents', 'design/collaboration', 'design/open-source', 'design/output', 'design/storage',
         'design/memory', 'design/permissions', 'design/skills-and-toolsets',
         'design/python-bindings', 'design/timestamps', 'design/decisions',
       ],

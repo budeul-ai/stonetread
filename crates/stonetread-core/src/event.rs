@@ -12,7 +12,7 @@ use time::UtcDateTime;
 
 use crate::JsonObject;
 use crate::error::ErrorCode;
-use crate::id::{Author, ExecutionScope, MessageId, RunId, ToolCallId};
+use crate::id::{AgentKey, Author, ExecutionScope, MessageId, RunId, ToolCallId};
 use crate::message::StoredMessage;
 use crate::question::{Interrupt, PendingQuestion, QuestionStatus};
 use crate::run::RunStatus;
@@ -166,6 +166,63 @@ pub enum RunEvent {
         /// Its value.
         value: Value,
     },
+    /// A sub-agent's run does the task of a `delegate_task` call: said when the call is parked, and
+    /// again by the run that carries the parent on and reads the result (subagents.md
+    /// "AG-UI").
+    SubagentStarted {
+        /// The child run.
+        run: RunId,
+        /// The sub-agent's key.
+        agent: AgentKey,
+        /// The name shown for it.
+        name: String,
+        /// The description the parent agent registered.
+        description: String,
+        /// The `delegate_task` call.
+        tool_call: ToolCallId,
+        /// The assistant message that made the call.
+        message: MessageId,
+    },
+    /// The parent stops following a sub-agent's run in this run: suspended while it still
+    /// works, or with its end.
+    SubagentFinished {
+        /// The child run.
+        run: RunId,
+        /// The sub-agent's key.
+        agent: AgentKey,
+        /// How it ended, as the parent sees it.
+        end: SubagentEnd,
+    },
+}
+
+/// How a sub-agent's run ended for the run that follows it (subagents.md "AG-UI").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SubagentEnd {
+    /// It still works; the run that carries the parent on announces it again.
+    Suspended,
+    /// It succeeded.
+    Succeeded,
+    /// It failed, or could not be started.
+    Failed {
+        /// The child's error code, when it failed with one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
+        /// What the parent's model reads.
+        message: String,
+    },
+    /// It was stopped before it finished: the child, its parent, the thread or the plan was
+    /// stopped. On the wire, `SUBAGENT_ERROR` with code `CANCELLED` (output.md).
+    Cancelled {
+        /// What the parent's model reads.
+        message: String,
+    },
+    /// It did not finish in time: its question expired. On the wire, `SUBAGENT_ERROR` with
+    /// code `EXPIRED` (output.md).
+    Expired {
+        /// What the parent's model reads.
+        message: String,
+    },
 }
 
 /// How a run that did not fail ended, as the wire says it (output.md: three outcomes only).
@@ -224,6 +281,18 @@ pub struct StoredEvent {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThreadNews {
+    /// A task changed in a team enabled by the application. Only its identity and
+    /// status are public on the conversation stream. Task inputs and replies stay private.
+    TaskChanged {
+        /// The task that changed.
+        id: String,
+        /// The root task of the team.
+        root_id: String,
+        /// The task's current status.
+        status: String,
+        /// The agent assigned to the task.
+        agent: String,
+    },
     /// A person's messages were stored (the visible ones).
     Messages {
         /// The messages.
@@ -262,7 +331,8 @@ pub struct ThreadMoment {
     /// Blocking approval, input and retry questions still pending in the thread after this
     /// transaction's own changes: what a `RUN_FINISHED` written now has to carry again.
     pub open_interrupts: Vec<Interrupt>,
-    /// What this transaction did, for a writer of news.
+    /// What this transaction did, for a writer of news. In `finish_run`'s plan: the run's
+    /// parked calls a stop closed while it ran (core F6).
     pub news: Vec<ThreadNews>,
     /// The status `finish_run` writes, for the terminal event; differs from the finish's own
     /// only in F1's rewrite of a stopped `Interrupted` finish. `Some` only in `finish_run`'s
@@ -392,6 +462,27 @@ mod tests {
             RunEvent::Custom {
                 name: "progress".into(),
                 value: json!(0.5),
+            },
+            RunEvent::SubagentStarted {
+                run: "sub-1".into(),
+                agent: "researcher".into(),
+                name: "researcher".into(),
+                description: "Finds sources.".into(),
+                tool_call: "call-9".into(),
+                message: "m-9".into(),
+            },
+            RunEvent::SubagentFinished {
+                run: "sub-1".into(),
+                agent: "researcher".into(),
+                end: SubagentEnd::Suspended,
+            },
+            RunEvent::SubagentFinished {
+                run: "sub-1".into(),
+                agent: "researcher".into(),
+                end: SubagentEnd::Failed {
+                    code: Some(ErrorCode::TooManySteps),
+                    message: "The sub-agent failed.".into(),
+                },
             },
             RunEvent::ToolResult {
                 message: "m-2".into(),

@@ -3,8 +3,8 @@
 use time::UtcDateTime;
 
 use crate::{
-    AgentKey, ExecutionScope, QuestionId, QuestionStatus, Role, RunId, RunStatus, ToolCallId,
-    ToolCallStatus,
+    AgentKey, ExecutionScope, QuestionId, QuestionKind, QuestionStatus, Role, RunId, RunStatus,
+    ToolCallId, ToolCallStatus,
 };
 
 /// Which messages to read.
@@ -193,6 +193,10 @@ pub struct QuestionQuery {
     pub tool_call: Option<ToolCallId>,
     /// Blocking or not.
     pub blocking: Option<bool>,
+    /// Of this kind.
+    pub kind: Option<QuestionKind>,
+    /// Asked by this run.
+    pub run: Option<RunId>,
 }
 
 impl QuestionQuery {
@@ -205,6 +209,8 @@ impl QuestionQuery {
             agent: None,
             tool_call: None,
             blocking: None,
+            kind: None,
+            run: None,
         }
     }
 
@@ -247,6 +253,20 @@ impl QuestionQuery {
     #[must_use]
     pub fn blocking(mut self, blocking: bool) -> Self {
         self.blocking = Some(blocking);
+        self
+    }
+
+    /// Of this kind.
+    #[must_use]
+    pub fn kind(mut self, kind: QuestionKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+
+    /// Asked by this run.
+    #[must_use]
+    pub fn run(mut self, run_id: impl Into<RunId>) -> Self {
+        self.run = Some(run_id.into());
         self
     }
 }

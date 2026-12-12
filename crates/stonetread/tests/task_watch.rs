@@ -1,0 +1,201 @@
+//! Watch owners on distinct runtimes, then reconnect to the same saved task tree.
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::json;
+use stonetread::prelude::*;
+use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread_store::testing::TestDatabase;
+use tokio::time::timeout;
+
+async fn host(store: impl stonetread::IntoStore, model: &ScriptedProvider) -> Runtime {
+    Runtime::builder()
+        .store(store)
+        .flush_interval(Duration::from_millis(2))
+        .model_provider(model.clone())
+        .agent(
+            Agent::builder("lead")
+                .model("scripted:lead")
+                .collaboration(Collaboration::new())
+                .subagent(Subagent::new("reader").description("Look up a policy."))
+                .build()
+                .unwrap(),
+        )
+        .agent(
+            Agent::builder("reader")
+                .model("scripted:reader")
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap()
+}
+
+fn script(paused: &Pause) -> ScriptedProvider {
+    ScriptedProvider::new()
+        .script(
+            "lead",
+            [
+                Reply::call(
+                    "spawn_agent",
+                    json!({"agent":"reader", "task":"Private lookup."}),
+                ),
+                Reply::call(
+                    "wait_agent",
+                    json!({"tasks":[],"mode":"all","timeout_ms":30_000}),
+                ),
+                Reply::text("Done."),
+            ],
+        )
+        .script(
+            "reader",
+            [
+                Reply::call(
+                    "send_message",
+                    json!({"target":"parent","message":"Checking."}),
+                ),
+                Reply::text("Found it.").pause_after(0, paused.clone()),
+            ],
+        )
+}
+
+async fn changes(first: impl stonetread::IntoStore, second: impl stonetread::IntoStore) {
+    let paused = Pause::new();
+    let model = script(&paused);
+    let publisher = host(first, &model).await;
+    let observer = host(second, &model).await;
+    let thread = ThreadId::generate();
+    let sam = Author::user("sam");
+    let pat = Author::user("pat");
+    let mut mine = observer.watch_tasks(&thread, &sam).await.unwrap();
+    let mut theirs = observer.watch_tasks(&thread, &pat).await.unwrap();
+    let task = publisher
+        .start_task(&thread, "lead", &sam, "one", "Investigate.")
+        .await
+        .unwrap();
+
+    // Both initial reads happened at registration, before the first task.
+    assert_eq!(
+        mine.next().await.unwrap().unwrap(),
+        Vec::<TaskSnapshot>::new()
+    );
+    assert_eq!(
+        theirs.next().await.unwrap().unwrap(),
+        Vec::<TaskSnapshot>::new()
+    );
+    paused.entered().await;
+    loop {
+        let rows = mine.next().await.unwrap().unwrap();
+        if rows
+            .iter()
+            .any(|t| t.agent == "reader" && t.progress == ["Checking."])
+        {
+            assert_eq!(rows.len(), 2);
+            break;
+        }
+    }
+    // Neither somebody else's task nor a regular chat message changes Pat's view.
+    publisher
+        .append(&thread, [Message::user("Hi").author(pat.clone())])
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(60), theirs.next())
+            .await
+            .is_err()
+    );
+    paused.release();
+    assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
+    let expected = publisher.tasks(&thread).await.unwrap();
+    while mine.next().await.unwrap().unwrap() != expected {}
+    let mut resumed = observer.watch_tasks(&thread, &sam).await.unwrap();
+    assert_eq!(resumed.next().await.unwrap().unwrap(), expected);
+    let mut empty = observer.watch_tasks(&thread, &pat).await.unwrap();
+    assert_eq!(
+        empty.next().await.unwrap().unwrap(),
+        Vec::<TaskSnapshot>::new()
+    );
+    assert!(
+        timeout(Duration::from_millis(60), mine.next())
+            .await
+            .is_err()
+    );
+
+    publisher.delete_thread(&thread).await.unwrap();
+    for watch in [&mut mine, &mut theirs] {
+        assert_eq!(
+            watch.next().await.unwrap().unwrap_err().code(),
+            ErrorCode::ThreadDeleted
+        );
+        assert!(watch.next().await.is_none());
+    }
+    assert_eq!(
+        observer
+            .watch_tasks(&thread, &sam)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::ThreadDeleted
+    );
+    observer.shutdown().await;
+    publisher.shutdown().await;
+    model.assert_done();
+}
+
+#[tokio::test]
+async fn owner_progress_reconnect_and_delete_memory() {
+    let store = MemoryStore::new();
+    support::within(
+        "the owner's task snapshots",
+        Box::pin(changes(store.clone(), store)),
+    )
+    .await;
+}
+
+#[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+#[tokio::test]
+async fn owner_progress_reconnect_and_delete_across_mysql_pools() {
+    let Some(db) = TestDatabase::create("st_task_watch").await else {
+        return;
+    };
+    timeout(
+        Duration::from_secs(60),
+        Box::pin(changes(db.store(), db.second_store().await)),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_pending_watch_does_not_keep_the_runtime_alive() -> stonetread::Result<()> {
+    for shutdown in [true, false] {
+        let rt = host(MemoryStore::new(), &ScriptedProvider::new()).await;
+        let thread = ThreadId::generate();
+        assert_eq!(
+            rt.watch_tasks(&thread, &Author::new(""))
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidId
+        );
+        let mut watch = rt.watch_tasks(&thread, &Author::user("owner")).await?;
+        assert_eq!(watch.next().await.unwrap()?, Vec::<TaskSnapshot>::new());
+        assert!(
+            timeout(Duration::from_millis(20), watch.next())
+                .await
+                .is_err()
+        );
+        if shutdown {
+            rt.shutdown().await;
+        }
+        drop(rt);
+        let closed = support::within("shutdown", watch.next()).await.unwrap();
+        assert_eq!(closed.unwrap_err().code(), ErrorCode::ShutDown);
+        assert!(watch.next().await.is_none());
+    }
+    Ok(())
+}

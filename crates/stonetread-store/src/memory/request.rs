@@ -50,8 +50,34 @@ pub(super) fn request_run(
     plan: EventPlan<'_>,
 ) -> Result<RunRequested> {
     refuse_closed(world, &request.scope)?;
+    let parent = match &request.request.subagent_parent {
+        Some(parent) => {
+            let scope = parent.scope();
+            let Some(found) = world.scopes.get(scope) else {
+                return Err(Error::thread_not_found(scope));
+            };
+            refuse_closed(world, scope)?;
+            // D2: under the same lock as admission, check the exact wait. An R2 replay
+            // attaches to the existing child even when its result has already arrived.
+            let replay = world
+                .scopes
+                .get(&request.scope)
+                .is_some_and(|child| child.rows.run(&request.run_id).is_some());
+            if !replay && !found.rows.waits_for_child(parent, now) {
+                return Err(Error::question_not_pending(parent.question_id()));
+            }
+            Some(scope.clone())
+        }
+        None => None,
+    };
     let thread = request.scope.clone();
-    world.transact(&thread, now, |tx| request_in(tx, request, plan))
+    world.transact(&thread, now, |tx| {
+        // D2: the link the parent's purge follows, made with the scope.
+        if tx.rows.parent.is_none() {
+            tx.rows.parent = parent;
+        }
+        request_in(tx, request, plan)
+    })
 }
 
 pub(super) fn request_in(
@@ -62,6 +88,7 @@ pub(super) fn request_in(
     let admission = request
         .scope
         .standalone_root()
+        .filter(|root| **root == request.run_id)
         .map(|_| standalone_admission(&request))
         .transpose()?;
     // R2: asking again with a run id the thread has attaches to that run.
@@ -76,7 +103,10 @@ pub(super) fn request_in(
             last_message_seq: tx.rows.last_message_seq,
         });
     }
-    tx.rows.admission = admission;
+    // Later runs of a team instance retain the root's immutable replay proof.
+    if admission.is_some() {
+        tx.rows.admission = admission;
+    }
     // R5.
     let starts_after = match &request.starts_after {
         Some(after) => Some(waited_for(tx, after)?),

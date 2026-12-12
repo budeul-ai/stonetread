@@ -15,8 +15,8 @@ use stonetread_core::{
     AllowedBy, Error, ErrorCode, EventBatch, EventDraft, EventPlan, EventRange, Fence, Fenced,
     ModelCallFinish, ModelCallStart, NewCompaction, NewQuestion, PostQuestion, PostedQuestion,
     Prepared, QuestionId, QuestionKind, Result, Role, RunFinish, RunFinished, RunPreparation,
-    RunRef, RunStatus, StepInput, StepStart, StepWrite, StepWritten, ThreadMoment, ToolCallStart,
-    ToolCallStarted, ToolCallStatus, ToolCallUpdate,
+    RunRef, RunStatus, StepInput, StepStart, StepWrite, StepWritten, SubagentPark, ThreadMoment,
+    ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate,
 };
 use time::UtcDateTime;
 
@@ -536,6 +536,111 @@ pub(super) async fn post_question(
     tx.finish(result).await
 }
 
+/// SP1: the step's `delegate_task` calls wait for their sub-agents, with their questions.
+pub(super) async fn park_subagents(
+    store: &MysqlStore,
+    run: &RunRef,
+    fence: Fence,
+    park: SubagentPark,
+) -> Res<Fenced<()>> {
+    let (mut tx, record) = match checked(store, run, fence, false).await? {
+        Ok(go) => go,
+        Err(miss) => return Ok(miss.fenced()),
+    };
+    let result: Res<_> = async {
+        // SP3: in an archived thread, or for a run that was asked to stop, the calls are
+        // parked closed, as K6 or X1 would close them. Their plan ends with them.
+        let archived = tx.scope.archived || record.run.cancel_requested_at.is_some();
+        if archived
+            && !park.questions.is_empty()
+            && let Some(id) = &record.run.request.dispatch_id
+        {
+            super::dispatch::cancel(&mut tx, id, &record.run.run_id).await?;
+        }
+        for mut new in park.questions {
+            // SP1: never a gate's question.
+            new.gates_call = false;
+            // SP1: the call's own `subagent` question, there already (a lost reply), is not
+            // written again and its call stays as it is; any other question of that id is not
+            // this call's.
+            if let Some((_, had)) = tx.question(new.question_id.as_str()).await? {
+                if had.kind == QuestionKind::Subagent && had.tool_call_id == new.tool_call_id {
+                    continue;
+                }
+                return Err(Error::invalid_argument(format!(
+                    "question `{}` is already in the thread for another wait",
+                    new.question_id
+                ))
+                .into());
+            }
+            let call = new
+                .tool_call_id
+                .as_ref()
+                .map_or_else(String::new, |call| call.as_str().to_owned());
+            let known: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ? \
+                 FOR UPDATE",
+            )
+            .bind(tx.scope.id)
+            .bind(&call)
+            .fetch_optional(&mut *tx.conn)
+            .await?;
+            let Some(status) = known else {
+                // SP2.
+                return Err(Error::invalid_argument(format!(
+                    "question `{}` names a call that is not in the thread",
+                    new.question_id
+                ))
+                .into());
+            };
+            // SP2: only a call that has not begun waits for a sub-agent.
+            if status != "pending" {
+                return Err(Error::invalid_argument(format!(
+                    "call `{call}` is {status}, not pending: it cannot wait for a sub-agent"
+                ))
+                .into());
+            }
+            sqlx::query(
+                "UPDATE st_tool_calls SET status = ?, \
+                 finished_at = IF(? = 'cancelled', ?, finished_at) \
+                 WHERE scope_id = ? AND tool_call_key = ?",
+            )
+            .bind(if archived {
+                "cancelled"
+            } else {
+                "awaiting_subagent"
+            })
+            .bind(if archived {
+                "cancelled"
+            } else {
+                "awaiting_subagent"
+            })
+            .bind(time::OffsetDateTime::from(tx.now))
+            .bind(tx.scope.id)
+            .bind(&call)
+            .execute(&mut *tx.conn)
+            .await?;
+            let question_id = new.question_id.clone();
+            let expires_at = new.expires_in.map(|expires_in| later(tx.now, expires_in));
+            insert_question(&mut tx, &record, new, true, expires_at).await?;
+            if archived {
+                sqlx::query(
+                    "UPDATE st_questions SET status = 'cancelled' \
+                     WHERE scope_id = ? AND question_key = ?",
+                )
+                .bind(tx.scope.id)
+                .bind(question_id.as_str())
+                .execute(&mut *tx.conn)
+                .await?;
+            }
+        }
+        tx.append_events(Some(record.id), park.events).await?;
+        Ok(Fenced::Applied(()))
+    }
+    .await;
+    tx.finish(result).await
+}
+
 pub(super) async fn save_compaction(
     store: &MysqlStore,
     run: &RunRef,
@@ -617,6 +722,38 @@ pub(super) async fn finish_model_call(
     tx.finish(result).await
 }
 
+/// F6: close outstanding calls on failure, report cancellations and reserve the run
+/// that reads early results, if the parent can still continue.
+async fn finish_subagents(
+    tx: &mut Tx,
+    record: &RunRow,
+    status: RunStatus,
+    queued: &mut Vec<stonetread_core::RunId>,
+) -> Res<Vec<stonetread_core::ThreadNews>> {
+    // F6: a run that failed or was stopped leaves no call parked.
+    if matches!(status, RunStatus::Failed | RunStatus::Cancelled) {
+        tx.close_parked(record.id).await?;
+    }
+    // F1: the plan sees this run still in progress, and this run's new interrupts. F6: and
+    // its parked calls closed while it ran or by this finish, which nothing has told.
+    let parked = tx
+        .run_questions_where(record.id, "q.kind = 'subagent'")
+        .await?;
+    let (stopped, resume) = crate::rules::subagent_finish(
+        &record.run,
+        status,
+        tx.scope.archived || tx.scope.deleted,
+        parked.iter().map(|(_, question)| question),
+    );
+    if resume
+        && let Some(carrier) = tx.pick_carrier(record.id).await?
+        && !queued.contains(&carrier)
+    {
+        queued.push(carrier);
+    }
+    Ok(stopped)
+}
+
 pub(super) async fn finish_run(
     store: &MysqlStore,
     run: &RunRef,
@@ -657,17 +794,17 @@ pub(super) async fn finish_run(
             finish_call(&mut tx, &record, model_call).await?;
         }
         // F3: only a run that succeeded queues the reading run.
-        let queued = if finish.status == RunStatus::Succeeded {
+        let mut queued = if finish.status == RunStatus::Succeeded {
             queue_readers(&mut tx, &record).await?
         } else {
             Vec::new()
         };
-        // F1: the plan sees this run still in progress, and this run's new interrupts.
+        let stopped = finish_subagents(&mut tx, &record, finish.status, &mut queued).await?;
         let moment = ThreadMoment {
             scope: tx.scope.key.clone(),
             running_run: tx.running_run_key().await?,
             open_interrupts: tx.open_interrupts().await?,
-            news: Vec::new(),
+            news: stopped,
             finished_status: Some(finish.status),
         };
         let drafts = crate::checks::planned_events(plan, &moment)?;
@@ -693,13 +830,12 @@ pub(super) async fn finish_run(
         let Some(finished) = tx.run(&run.run_id).await? else {
             return Err(Error::store("the finishing run went missing").into());
         };
-        let mut queued_runs = Vec::new();
-        if let Some(id)=&finished.run.request.dispatch_id {
-            let blocked:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM st_questions WHERE run_id=? AND status='pending' AND blocking=1)").bind(finished.id).fetch_one(&mut *tx.conn).await?;
-            let change=crate::dispatch::Change::Finish{status:finished.run.status,blocked,reason:finished.run.error.as_ref().map(|e|e.code().as_str().to_owned())};
-            if let Some(next)=super::dispatch::change(&mut tx,id,&finished.run.run_id,change).await?{queued_runs.push(next);}
-        }
+        let mut queued_runs = advance_dispatch(&mut tx, &finished).await?;
         for run_id in &queued {
+            // Once: F3 may have picked the carrier the plan readies as a reader.
+            if queued_runs.iter().any(|run| &run.run_id == run_id) {
+                continue;
+            }
             if let Some(found) = tx.run(run_id).await? {
                 queued_runs.push(found.run);
             }
@@ -715,6 +851,43 @@ pub(super) async fn finish_run(
     }
     .await;
     tx.finish(result).await
+}
+
+/// The finished run's dispatch step: it waits, ends, goes on with the run its sub-agents'
+/// results reserved (C4), or readies the next step. The runs this readies are returned.
+async fn advance_dispatch(tx: &mut Tx, finished: &RunRow) -> Res<Vec<stonetread_core::RunRecord>> {
+    let Some(id) = &finished.run.request.dispatch_id else {
+        return Ok(Vec::new());
+    };
+    let carrier = tx
+        .runs_where("r.queued_dispatch = ?", &[id.as_str()])
+        .await?
+        .into_iter()
+        .find(|row| row.run.continues.as_ref() == Some(&finished.run.run_id));
+    let change = crate::dispatch::Change::Finish {
+        status: finished.run.status,
+        waits: tx.run_step_waits(finished.id).await?,
+        carrier: carrier.as_ref().map(|row| row.run.run_id.clone()),
+        reason: finished
+            .run
+            .error
+            .as_ref()
+            .map(|e| e.code().as_str().to_owned()),
+    };
+    let mut readied: Vec<_> = super::dispatch::change(tx, id, &finished.run.run_id, change)
+        .await?
+        .into_iter()
+        .collect();
+    if let Some(carrier) = carrier
+        && super::dispatch::read(tx, id)
+            .await?
+            .is_some_and(|plan| plan.ready_for(&carrier.run.run_id))
+    {
+        readied.push(carrier.run);
+    }
+    // A plan that ended with this run: nothing will start its reserved run.
+    super::dispatch::cancel_queued(tx, id).await?;
+    Ok(readied)
 }
 
 /// F1: the run's own row (status, error, summary, totals, end, events, the lease cleared) and
@@ -851,10 +1024,9 @@ async fn add_questions(
         if new.blocking
             && let Some(call) = &new.tool_call_id
         {
-            let waits = if new.kind == QuestionKind::ClientTool {
-                "awaiting_client"
-            } else {
-                "awaiting_approval"
+            let waits = match new.kind {
+                QuestionKind::ClientTool => "awaiting_client",
+                _ => "awaiting_approval",
             };
             sqlx::query(
                 "UPDATE st_tool_calls SET status = ? WHERE scope_id = ? AND tool_call_key = ? \

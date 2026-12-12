@@ -37,6 +37,16 @@ pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Result<Option<Run
     let Some(asking) = tx.rows.run(asking).cloned() else {
         return Ok(None);
     };
+    // Nothing carries on a step of a plan that has ended.
+    if let Some(id) = &asking.request.dispatch_id
+        && tx
+            .rows
+            .dispatches
+            .get(id)
+            .is_some_and(|plan| plan.active().is_none())
+    {
+        return Ok(None);
+    }
     let queued = if let Some(id) = &asking.request.dispatch_id {
         tx.rows
             .runs
@@ -75,8 +85,12 @@ pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Result<Option<Run
             run.starts_after = Some(picked.clone());
         }
     }
-    if let Some(id) = &asking.request.dispatch_id {
-        let waiting = tx.rows.run_waits(&asking.run_id);
+    // C4: while the asking run still runs (a sub-agent's last result came in before its
+    // finish), the step stays with it, and its finish moves the plan to the reserved run.
+    if let Some(id) = &asking.request.dispatch_id
+        && asking.status != RunStatus::Running
+    {
+        let waits = tx.rows.step_waits(&asking.run_id);
         let active = &asking.run_id;
         super::dispatch::change(
             tx,
@@ -84,7 +98,7 @@ pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Result<Option<Run
             active,
             crate::dispatch::Change::Continue {
                 next: picked.clone(),
-                waiting,
+                waits,
             },
         )?;
     }
@@ -123,6 +137,15 @@ pub(super) fn pick_reader(
         if tx.rows.run_waits(current) {
             let owner = current.clone();
             return pick_carrier(tx, &owner);
+        }
+        // C4: the run the step's last sub-agent result reserved while its run still ran.
+        let reserved = tx.rows.runs.iter().map(|row| &row.run).find(|run| {
+            run.status == RunStatus::Queued
+                && run.request.dispatch_id.as_ref() == Some(key)
+                && run.continues.as_ref() == Some(current)
+        });
+        if let Some(reserved) = reserved {
+            return Ok(Some(reserved.run_id.clone()));
         }
     }
     let reader = tx
@@ -166,7 +189,8 @@ pub(super) fn restart_client_tool_clock(
 
 /// X1 for one run: a running run gets `cancel_requested_at`, a queued run is cancelled, any
 /// other keeps its status; its pending questions are cancelled, and so are its calls (and the
-/// calls of those questions) that wait for a person or the client, or were approved.
+/// calls of those questions) that wait for a person, the client or a sub-agent, or were
+/// approved.
 pub(super) fn cancel_run(
     tx: &mut Tx<'_>,
     run_id: &RunId,
@@ -196,6 +220,15 @@ pub(super) fn cancel_run(
         RunStatus::Queued => {
             run.status = RunStatus::Cancelled;
             run.finished_at = Some(now);
+            // X1: a queued child has no finish to write the delivery for its parent.
+            if run.request.subagent_parent.is_some() {
+                super::writes::add_outbox_rows(
+                    tx,
+                    run_id,
+                    vec![stonetread_core::store::SUBAGENT_OBSERVER.to_owned()],
+                    Duration::ZERO,
+                )?;
+            }
             outcome.cancelled.push(run_ref);
         }
         _ => {}
@@ -220,6 +253,7 @@ pub(super) fn cancel_run(
             call.status,
             ToolCallStatus::AwaitingApproval
                 | ToolCallStatus::AwaitingClient
+                | ToolCallStatus::AwaitingSubagent
                 | ToolCallStatus::Approved
         );
         if waits && (call.run_id == *run_id || their_calls.contains(&call.tool_call_id)) {

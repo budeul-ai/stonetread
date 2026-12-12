@@ -41,6 +41,8 @@
 //! ```
 
 pub mod agent;
+mod collaboration;
+pub use collaboration::{Collaboration, TaskStatus, TeamLink, TeamRecord, TeamStore};
 pub mod dispatch;
 pub use dispatch::{
     DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
@@ -69,7 +71,8 @@ pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 
 pub use agent::{
     Agent, AgentBuilder, AgentResolver, AgentSnapshot, BuiltinContextSource, ContextAddition,
-    ContextSource, Instruction, RecentRuns, RunFinishedHandler, RunStart, SkillToolset,
+    ContextSource, Instruction, MAX_SUBAGENT_DESCRIPTION_CHARS, RecentRuns, RunFinishedHandler,
+    RunStart, SUBAGENT_TIMEOUT_RANGE, SkillToolset, Subagent, SubagentContext, SubagentSnapshot,
     ToolsetSnapshot,
 };
 pub use error::{
@@ -78,7 +81,7 @@ pub use error::{
 };
 pub use event::{
     EventDraft, EventPlan, EventTranslator, ReadBackBase, RunEvent, RunScope, StoredEvent,
-    ThreadMoment, ThreadNews, WireOutcome,
+    SubagentEnd, ThreadMoment, ThreadNews, WireOutcome,
 };
 pub use gate::{
     AppGateFn, Ask, GateDecision, MayAnswerFn, PermissionDecision, Remember, RememberOffer,
@@ -102,11 +105,11 @@ pub use policy::{
 };
 pub use question::{
     Answer, AnswerKind, ClientToolResult, Interrupt, PendingQuestion, PostedQuestion, Question,
-    QuestionBody, QuestionKind, QuestionStatus,
+    QuestionBody, QuestionKind, QuestionStatus, SubagentTask,
 };
 pub use run::{
-    FinishedRun, Outcome, RunRequest, RunResult, RunStatus, RunSummary, RunSummaryQuery,
-    StoredRunRequest, Subscribe, SubscribeStart,
+    AguiRunOptions, FinishedRun, Outcome, RunRequest, RunResult, RunStatus, RunSummary,
+    RunSummaryQuery, StoredRunRequest, SubagentParent, Subscribe, SubscribeStart,
 };
 pub use skill::{
     Skill, SkillBuilder, SkillContent, SkillFile, SkillSnapshot, load_skills_from_dir,
@@ -120,13 +123,14 @@ pub use store::{
     QuestionRecord, Release, RequestOutcome, ResponseRecorded, ResponseSubmission, RunFinish,
     RunFinished, RunPreparation, RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite,
     RunTotals, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store, StoreFuture,
-    StoredConversation, ThreadActivity, ThreadHead, ThreadInput, ThreadRecord, ToolCallQuery,
-    ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
+    StoredConversation, SubagentPark, SubagentResult, ThreadActivity, ThreadHead, ThreadInput,
+    ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
 };
+pub use store::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use tool::{
-    AllowedBy, Data, DataMap, Input, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolBuilder,
-    ToolCall, ToolCallStatus, ToolContext, ToolContextParts, ToolEvent, ToolGroup, ToolHost,
-    ToolMember, ToolOutput, ToolPreparation, ToolTarget, tools,
+    AllowedBy, DELEGATE_TOOL_NAME, Data, DataMap, Input, IntoTool, RESERVED_TOOL_NAMES, RunsOn,
+    Tool, ToolBuilder, ToolCall, ToolCallStatus, ToolContext, ToolContextParts, ToolEvent,
+    ToolGroup, ToolHost, ToolMember, ToolOutput, ToolPreparation, ToolTarget, tools,
 };
 pub use toolset::{
     ToolAnnotations, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,

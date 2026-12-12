@@ -1,9 +1,9 @@
 //! Questions left for the outside, and their answers (storage.md "질문"; api.md "권한",
 //! "메시지, run, 구독"; output.md "승인 질문이 싣는 것").
 //!
-//! A question is an approval, an input, a client tool call, or "run it again?" for a call
-//! whose result is unknown. A blocking one ends the run; the AG-UI interrupts are the blocking
-//! approvals, inputs and retries.
+//! A question is an approval, an input, a client tool call, a sub-agent's task, or "run it
+//! again?" for a call whose result is unknown. A blocking one ends the run; the AG-UI interrupts
+//! are the blocking approvals, inputs and retries.
 
 use std::time::Duration;
 
@@ -38,6 +38,9 @@ pub enum QuestionKind {
     ClientTool,
     /// Run again a call whose result is unknown?
     Retry,
+    /// A `delegate_task` call parked while a sub-agent's run does its task (subagents.md). Only the
+    /// engine closes it, with the child's result; it is never an interrupt.
+    Subagent,
 }
 
 impl QuestionKind {
@@ -192,6 +195,28 @@ pub struct QuestionBody {
     #[doc(hidden)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_fingerprint: Option<String>,
+    /// A parked `delegate_task` call: the sub-agent and its run (subagents.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubagentTask>,
+}
+
+/// What a `subagent` question keeps of the task it waits for: enough to announce the child
+/// again when the run that carries the parent on reads its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentTask {
+    /// The sub-agent's key.
+    pub agent: AgentKey,
+    /// The child run, in its own standalone scope.
+    pub run_id: RunId,
+    /// The description the parent agent registered for the sub-agent.
+    pub description: String,
+    /// The assistant message that made the `delegate_task` call.
+    pub message: MessageId,
+    /// The steps the asking run had taken when it parked the call, with those it inherited:
+    /// the run that carries it on starts from the most of its results' (subagents.md "단계
+    /// 한도"), so `max_steps` bounds a chain of delegations.
+    #[serde(default)]
+    pub steps: u32,
 }
 
 /// A question that is open (`snapshot().pending_questions`, `RunResult::pending_questions`, the
@@ -236,6 +261,10 @@ pub struct PendingQuestion {
     /// When it expires. `None`: never, or (a client tool call) the clock is not running.
     #[serde(default, with = "crate::timestamp::option")]
     pub expires_at: Option<UtcDateTime>,
+    /// A `subagent` question: the sub-agent and its task, from which its announcement is made
+    /// again (subagents.md "AG-UI").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubagentTask>,
 }
 
 /// An open blocking approval, input or retry question, as `Outcome::Interrupted` carries it.
@@ -370,7 +399,7 @@ impl Answer {
                     Self::reject(question_id).reason(reason())
                 }
             }
-            QuestionKind::Input | QuestionKind::ClientTool => {
+            QuestionKind::Input | QuestionKind::ClientTool | QuestionKind::Subagent => {
                 if approved == Some(false) {
                     Self::reject(question_id).reason(reason())
                 } else {

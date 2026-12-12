@@ -224,6 +224,15 @@ fn closing(output: &OutputSoFar) -> Vec<RunEvent> {
     for call in output.open_tool_calls.iter().rev() {
         closing.push(RunEvent::ToolCallFinished { call: call.clone() });
     }
+    // A sub-agent the run announced works on: it is suspended, as at a finish (subagents.md
+    // "AG-UI").
+    for (run, agent) in output.open_subagents.iter().rev() {
+        closing.push(RunEvent::SubagentFinished {
+            run: run.clone(),
+            agent: agent.clone(),
+            end: stonetread_core::SubagentEnd::Suspended,
+        });
+    }
     if let Some((message, _)) = &output.open_reasoning {
         closing.push(RunEvent::ReasoningFinished {
             message: message.clone(),
@@ -293,6 +302,13 @@ fn fold(events: Vec<RunEvent>) -> (OutputSoFar, Vec<Opened>) {
                 if let Some(index) = find(&mut opened, true, &message) {
                     opened[index].closed = true;
                 }
+            }
+            RunEvent::SubagentStarted { run, agent, .. } => {
+                output.told_subagents.push(run.clone());
+                output.open_subagents.push((run, agent));
+            }
+            RunEvent::SubagentFinished { run, .. } => {
+                output.open_subagents.retain(|(open, _)| open != &run);
             }
             RunEvent::ToolCallStarted { call, .. } => open_calls.push(call),
             RunEvent::ToolCallFinished { call } => open_calls.retain(|open| open != &call),

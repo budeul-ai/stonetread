@@ -25,6 +25,9 @@ pub(crate) struct Stored {
     pub state: Option<serde_json::Value>,
     /// The thread's open interrupts (pending, blocking approval, input, retry questions).
     pub open_interrupts: Vec<PendingQuestion>,
+    /// The thread's parked `delegate_task` calls whose sub-agents still work (pending `subagent`
+    /// questions), in the order they were asked.
+    pub working_subagents: Vec<PendingQuestion>,
 }
 
 /// A catch-up, and what refused part of it while it was built: the library's fold, the run's
@@ -63,10 +66,25 @@ pub(crate) fn join_running(
     }
 
     let mut events = Vec::new();
-    // Another agent's open approval is shown at once, not when this run ends.
-    if !stored.open_interrupts.is_empty() {
+    // Another agent's open approval, and each sub-agent at work, are shown at once, not when
+    // this run ends; but a sub-agent the running run holds open is in its prelude.
+    let open = open_subagents(run_events);
+    let working: Vec<&PendingQuestion> = stored
+        .working_subagents
+        .iter()
+        .filter(|question| {
+            question
+                .subagent
+                .as_ref()
+                .is_none_or(|task| !open.contains(task.run_id.as_str()))
+        })
+        .collect();
+    if !stored.open_interrupts.is_empty() || !working.is_empty() {
         let id = catch_up_run_id(thread_id, position);
         events.push(RunStartedEvent::new(thread_id.as_str(), id.as_str()).into());
+        for question in working {
+            events.extend(crate::translate::subagent_working(question));
+        }
         events.push(finished(thread_id, &id, &stored.open_interrupts));
     }
     events.extend(
@@ -79,18 +97,43 @@ pub(crate) fn join_running(
     checked(stored, events, refusals)
 }
 
+/// The sub-agents these events of a run announced and did not close.
+fn open_subagents(run_events: &[Event]) -> HashSet<String> {
+    let mut open = HashSet::new();
+    for event in run_events {
+        match event {
+            Event::SubagentStarted(started) => {
+                open.insert(started.subagent_run_id.as_str().to_owned());
+            }
+            Event::SubagentFinished(finished) => {
+                open.remove(finished.subagent_run_id.as_str());
+            }
+            Event::SubagentError(error) => {
+                open.remove(error.subagent_run_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    open
+}
+
 /// `join` while no run is in progress (output.md's second sequence): four events
 /// from the store, the open interrupts read from the questions, whatever the last run ended
 /// with and whether or not its events are pruned.
 pub(crate) fn join_idle(thread_id: &ThreadId, position: u64, stored: &Stored) -> CatchUp {
     let id = catch_up_run_id(thread_id, position);
-    let events = vec![
+    let mut events = vec![
         RunStartedEvent::new(thread_id.as_str(), id.as_str()).into(),
         Event::messages_snapshot(stored.conversation.clone()),
         // A joining client's state is not trusted: always a snapshot, `{}` when there is none.
         Event::state_snapshot(stored.state.clone().unwrap_or_else(|| json!({}))),
-        finished(thread_id, &id, &stored.open_interrupts),
     ];
+    // Each sub-agent that still works, announced and suspended as the run that parked it did
+    // (subagents.md "AG-UI").
+    for question in &stored.working_subagents {
+        events.extend(crate::translate::subagent_working(question));
+    }
+    events.push(finished(thread_id, &id, &stored.open_interrupts));
     checked(stored, events, Vec::new())
 }
 

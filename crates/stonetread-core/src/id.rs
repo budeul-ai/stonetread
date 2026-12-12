@@ -302,6 +302,13 @@ impl MessageId {
         Self::from(format!("st-msg-{}", uuid::Uuid::now_v7()))
     }
 
+    /// The ID of the tool message that carries sub-agent run `child`'s result into its parent's
+    /// scope: in the server's reserved space, so no client message can take it first.
+    #[must_use]
+    pub fn for_subagent_result(child: &RunId) -> Self {
+        Self::from(format!("st-msg-{child}"))
+    }
+
     /// Public IDs used by the engine for newly streamed messages and question cards.
     #[must_use]
     pub fn is_server_reserved(&self) -> bool {

@@ -687,6 +687,14 @@ python = "crates/stonetread-py/tests/test_external_intake.py::test_durable_outpu
 rust = "crates/stonetread/tests/output_pages.rs::durable_output_cursor_on_mysql"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_delegate_memory"
+rust = "crates/stonetread/tests/example_subagents.rs::a_lead_hands_a_task_to_a_researcher_and_reads_its_answer"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_delegate_mysql"
+rust = "crates/stonetread/tests/example_subagents.rs::a_lead_hands_a_task_to_a_researcher_and_reads_its_answer"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_streams.py::test_cancelled_watch_read_precedes_one_final_deletion"
 rust = "crates/stonetread/tests/runtime.rs::a_deleted_thread_is_told_once_and_dropped_from_the_watch"
 
@@ -1161,3 +1169,27 @@ why = "brief 5.6: MysqlStore.migrate() in Python"
 [[python_only]]
 python = "crates/stonetread-py/tests/test_external_intake.py::test_accept_agui_commits_once_without_a_stream"
 why = "Python mapping, str and bytes inputs must reserve the same response without opening a stream."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_subagent_declarations_roundtrip_and_are_validated"
+why = "Python declaration round trips, duration conversion and Python error types."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_collaboration_is_opt_in_with_tree_limits"
+why = "The Python settings use optional arguments and reject bool values for numeric limits."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_independent_tasks_memory"
+why = "Independent tasks, TeamLink conversion and replay across Python runtime lifetimes on one memory store."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_independent_tasks_mysql"
+why = "Reopening a durable task with the Python MySQL adapter."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_cancelled_wait_does_not_stop_task_and_steering_is_addressed"
+why = "Cancelling an asyncio wait leaves the underlying task live for steering and explicit cancellation."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_chat_launch_and_task_watch"
+rust = "crates/stonetread/tests/teams.rs::ordinary_conversation_can_launch_and_steer"

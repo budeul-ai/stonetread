@@ -58,7 +58,7 @@
 | 테이블 | 컬럼 | JSON |
 | --- | --- | --- |
 | `st_threads` | `id`, `thread_key` | 없다 |
-| `st_execution_scopes` | `scope_key`, `standalone_admission`, `last_message_seq`, `last_event_seq`, `last_pruned_event_seq`, `oldest_event_at`, `running_run_id`, `archived_at`, `deleted_at` | `state`, `metadata` |
+| `st_execution_scopes` | `scope_key`, `standalone_admission`, `parent_scope_id`(서브에이전트의 범위가 이어진 부모의 범위), `last_message_seq`, `last_event_seq`, `last_pruned_event_seq`, `oldest_event_at`, `running_run_id`, `archived_at`, `deleted_at` | `state`, `metadata` |
 | `st_runs` | `run_key`, `agent_key`, `continues_run_id`, `starts_after_run_id`, `status`, `merged_into_run_id`, `requested_by`, `model`, `input_through_seq`, `first_event_seq`, `last_event_seq`, `error_code`, `lease_owner`, `attempt`, `failed_attempts`(`max_attempts`에 드는 실패한 시도), `lease_handed_over`(종료할 때 담당을 넘긴 run이라 다음 인계를 실패로 세지 않는다), `lease_until`, `write_seq`, `cancel_requested_at`, 시각들 | `request`(시킨 사람의 표시 이름 `requested_by_name`도 든다. id는 컬럼 `requested_by`), `agent_snapshot`, `summary`, `token_usage`, `metadata` |
 | `st_messages` | `seq`, `message_key`, `run_id`, `role`, `author`, `in_context`, `visible`, `for_agent_key` | `body`: 말한 사람의 이름, 글, 그 메시지가 만든 tool call의 id, tool 메시지가 답하는 호출(실행한 호출의 결과면 그 호출이 어떻게 허용됐는지와 누가 승인했는지), activity의 종류와 내용, metadata(답이면 어느 질문의 답인지), 쓰다 만 것인지 |
 | `st_tool_calls` | `tool_call_key`, `run_id`, `name`, `runs_on`, `account`, `status`, `retries`, `allowed_by`, `grant_id`, `result_seq`, 시각들 | 없다. `arguments`는 모델이 낸 그대로의 글이다. 대개 JSON이지만 모델이 틀릴 수 있고, 모델에게 바뀌지 않은 채 돌아가야 한다 |
@@ -148,9 +148,9 @@ MySQL과 MemoryStore가 공통으로 지켜야 하는 동작 규칙이다.
 
 **run 밖의 소식.** 메시지를 접수하거나 질문 상태가 바뀌면 실행 범위 행을 잠그고 `running_run_id`와 열린 interrupt를 확인한다. 실행 중인 run이 있으면 그 안에 `CUSTOM`을 기록한다. 없으면 시작·종료 이벤트로 소식을 감싸고 Store 이벤트의 내부 run 번호는 NULL로 둔다. 감싸는 run이 끝날 때 아직 열린 interrupt를 다시 싣는다. 이 쓰기는 실행 중인 run의 `write_seq`를 변경하지 않는다. Store가 사용하는 이벤트 생성 함수는 잠금 아래 읽은 데이터만으로 결과를 만들고 대기하지 않는다. 교착 뒤 재시도하면 이 함수도 다시 호출할 수 있으며 성공한 트랜잭션의 이벤트만 남는다. 감싸는 run에 발급한 새 UUID도 같은 규칙을 따른다.
 
-**중지.** 실행 중이거나 대기 중인 run, 그 단계와 연결된 선행·후속 run의 열린 질문과 대기 호출을 닫는다. `awaiting_approval`, `awaiting_client`, `approved` 상태의 호출은 `cancelled`로 바꾼다. 병합한 run은 `merged_into`를 따라 실제 실행까지 찾는다. 이미 끝난 run의 상태는 보존하며, 시작 전에 취소한 대기 run에는 RunObserver 행을 만들지 않는다. 마지막 interrupt가 닫히면 나머지 클라이언트 호출의 대기 기한을 다시 계산한다. 종료 출력을 기다리는 사이에 받은 중지는 예정된 `Interrupted`를 `Cancelled`로 바꿔 질문 생성을 막는다. 예정된 `Succeeded`와 `Failed`는 보존한다. 다른 워커의 중지 요청보다 interrupt 커밋이 먼저 끝났다면 후속 중지 처리가 남은 질문을 닫고 run 자체는 `interrupted`로 남는다.
+**중지.** 실행 중이거나 대기 중인 run, 그 단계와 연결된 선행·후속 run의 열린 질문과 대기 호출을 닫는다. `awaiting_approval`, `awaiting_client`, `awaiting_subagent`, `approved` 상태의 호출은 `cancelled`로 바꾼다. 병합한 run은 `merged_into`를 따라 실제 실행까지 찾는다. 이미 끝난 run의 상태는 보존하며, 시작 전에 취소한 대기 run에는 RunObserver 행을 만들지 않는다. 마지막 interrupt가 닫히면 나머지 클라이언트 호출의 대기 기한을 다시 계산한다. 종료 출력을 기다리는 사이에 받은 중지는 예정된 `Interrupted`를 `Cancelled`로 바꿔 질문 생성을 막는다. 예정된 `Succeeded`와 `Failed`는 보존한다. 다른 워커의 중지 요청보다 interrupt 커밋이 먼저 끝났다면 후속 중지 처리가 남은 질문을 닫고 run 자체는 `interrupted`로 남는다.
 
-**만료.** 기한이 지난 열린 질문을 `expired`로 표시하고, 그 답을 기다리던 호출(`awaiting_approval`, `awaiting_client`)도 만료시킨다. 비차단 질문을 게시한 호출의 성공 결과는 유지한다. 답이 도구 실행을 결정하는 질문(`gates_call`)이었으면 후속 run을 예약한다. 모델은 승인·입력 만료 또는 결과가 불명확한 호출의 재시도에 답이 없었다는 경위를 읽는다. Client Tool과 대기형 `ask_user`는 Agent의 다음 run이 만료 결과를 읽는다. 질문 상태 변경은 위의 “run 밖의 소식” 규칙으로 전한다.
+**만료.** 기한이 지난 열린 질문을 `expired`로 표시하고, 그 답을 기다리던 호출(`awaiting_approval`, `awaiting_client`, `awaiting_subagent`)도 만료시킨다. 비차단 질문을 게시한 호출의 성공 결과는 유지한다. 답이 도구 실행을 결정하는 질문(`gates_call`)이었거나 그 run이 기다리던 마지막 [서브에이전트](subagents.md)의 질문이었으면 후속 run을 예약한다. 모델은 승인·입력 만료 또는 결과가 불명확한 호출의 재시도에 답이 없었다는 경위를 읽는다. Client Tool과 대기형 `ask_user`는 Agent의 다음 run이 만료 결과를 읽는다. 질문 상태 변경은 위의 “run 밖의 소식” 규칙으로 전한다.
 
 공유 상태와 activity의 내용은 끝내는 트랜잭션에서만 바뀐다. 도는 run의 바뀐 값은 이벤트로만 있다. 공유 상태는
 run이 바꾸었을 때만 쓴다. 공유 상태의 이벤트는 앞의 값 전체도 싣는다. 그래서 상태를 기억하지 않는 EventTranslator도 차이를
@@ -165,7 +165,7 @@ stonetread-agui가 쓰는 읽기다.
 
 ### 질문
 
-`st_questions`의 행은 다섯 가지다. `blocking`이 기다리는지를 말한다.
+`st_questions`의 행은 여섯 가지다. `blocking`이 기다리는지를 말한다.
 
 | 행 | `kind`, `blocking` | run | wire |
 | --- | --- | --- | --- |
@@ -173,6 +173,7 @@ stonetread-agui가 쓰는 읽기다.
 | 기다리는 질문 | `input`, 1 | interrupt로 끝난다 | AG-UI interrupt |
 | 다시 실행할지 묻는 질문 | `retry`, 1 | interrupt로 끝난다 | AG-UI interrupt |
 | Client Tool 호출 | `client_tool`, 1 | 성공으로 끝난다 | 결과 없는 tool call |
+| 서브에이전트에게 맡긴 `delegate_task` 호출 | `subagent`, 1 | 성공으로 끝난다 | `SUBAGENT_STARTED`, `SUBAGENT_FINISHED(suspended)` ([Subagent](subagents.md)) |
 | 기다리지 않는 질문 | `input`, 0 | 계속한다 | activity 메시지 |
 
 - Agent에게 `blocking`이 1인 열린 행이 있으면 그 thread에서 그 Agent의 run은 시작하지 않는다. 다른
@@ -406,7 +407,7 @@ run 종료를 커밋할 때 등록된 RunObserver마다 전달할 행을 만든�
 
 ### 보관과 삭제
 
-보관하면 새 run·메시지·답을 받을 때 `THREAD_ARCHIVED`를 반환한다. 이미 실행 중인 run은 완료할 수 있으며 결과도 기록된다.
+보관하면 새 run·메시지·답을 받을 때 `THREAD_ARCHIVED`를 반환한다. 이미 실행 중인 run은 완료할 수 있으며 결과도 기록된다. 서브에이전트를 기다리는 `delegate_task` 호출은 보관하는 쓰기에서 함께 닫고, 엔진이 그 자식을 멈춘다([Subagent](subagents.md)).
 삭제는 실행 중인 run과 대기 run을 취소하고 열린 질문과 구독을 닫는다. 먼저 대화를 삭제 상태로 표시하고, 이어서 내용을 최대 1,000행씩 지운다. `Runtime::delete_thread`는 정리가 끝나면 반환한다. 정리 도중 프로세스가 중단된 경우 같은 ID로 다시 호출하면 남은 행을 정리한다.
 
 대화 행과 실행 범위 행은 남아 삭제한 ID와 순번을 재사용하지 않는다. 해당 대화 안에서만 유효한 승인도 삭제한다. 모든 범위에 적용하는 승인(`scope_id IS NULL`)은 유지하고 삭제한 질문을 가리키던 `question_id`만 NULL로 바꾼다.
@@ -415,10 +416,11 @@ run 종료를 커밋할 때 등록된 RunObserver마다 전달할 행을 만든�
 - 그 thread의 행만 색인으로 작은 묶음씩 건드린다. 다른 thread의 행을 훑거나 잠그는 문장은 없다.
 - 도는 run을 지우면 실행 범위 행의 `running_run_id`를 비우고, `delete_thread`는 thread의 공유 상태를 비운다.
 - 지우지 않은 thread에 `purge_thread`를 부르면 `INVALID_ARGUMENT`다. 없는 thread에는 "남은 것이 없다"(`false`)고 답한다.
+- 서브에이전트의 범위(`parent_scope_id`가 이 범위인 것)를 먼저 닫고(지운 독립 작업으로 표시하고 run을 멈춘다) 같은 묶음 안에서 비운다. 빈 자식은 이음을 끊는다. 자식이 남은 동안은 `true`를 돌려주고 부모의 행을 지우지 않으므로, 도중에 죽어도 다음 호출이 자식부터 이어서 비운다. 부모가 지워진 뒤에는 자식이 접수되지 않는다.
 
 ### 독립 실행 기록의 보존
 
-앱은 완료된 독립 작업을 보존할 기한을 정해 Rust의 `Runtime::purge_standalone(root, finished_before, max_rows)`에 전달할 수 있다. 같은 root의 모든 run이 기한 전에 종료됐고 열린 질문·완료되지 않은 호출·전달 대기 observer가 없을 때만 정리한다. 한 번에 최소 1행을 요청한다. 결과가 `true`이면 같은 root로 다시 부른다. `false`는 아직 대상이 아니거나, 이미 정리가 끝났거나, 없는 작업이다. 작업 본문과 공유 상태가 사라져도 root는 계속 예약되므로 오래된 입력을 재전송해 새 외부 작업이 시작되지 않는다. 같은 공개 이름의 대화는 독립적인 범위를 유지한다.
+앱은 완료된 독립 작업을 보존할 기한을 정해 Rust의 `Runtime::purge_standalone(root, finished_before, max_rows)`에 전달할 수 있다. 같은 root의 모든 run이 기한 전에 종료됐고 열린 질문·완료되지 않은 호출·전달 대기 observer가 없을 때만 정리한다. 그 작업의 서브에이전트 범위도 같은 조건을 채워야 하고, 정리할 때는 `purge_thread`처럼 자식의 범위를 먼저 비운다. 한 번에 최소 1행을 요청한다. 결과가 `true`이면 같은 root로 다시 부른다. `false`는 아직 대상이 아니거나, 이미 정리가 끝났거나, 없는 작업이다. 작업 본문과 공유 상태가 사라져도 root는 계속 예약되므로 오래된 입력을 재전송해 새 외부 작업이 시작되지 않는다. 같은 공개 이름의 대화는 독립적인 범위를 유지한다.
 
 ### 만료된 승인과 종료된 모델 호출
 
@@ -478,6 +480,17 @@ run 종료를 커밋할 때 등록된 RunObserver마다 전달할 행을 만든�
   테이블에 둔다.
 
 메시지 검색, Artifact, 대화에 접속한 사용자 기록은 앱이 관리한다.
+
+### 요청자별 실행 상태와 토큰 사용량
+
+앱은 대화 접근 권한을 확인한 뒤 인증한 요청자를 `Runtime::thread_usage(&thread, &by)`에 넘긴다.
+같은 요청자의 대화 run, `delegate_task`로 실행한 자식, 비동기 팀의 각 turn을 한 시점에서 읽는다.
+요청자가 없는 run과 다른 사람의 실행은 제외한다. 지시문, 메시지, 결과, 오류 본문은 조회에 포함하지 않는다.
+자식이나 팀 작업이 남아 있으면 `active`가 참일 수 있다. 기존 구독의 종료 조건은 그대로다.
+
+- `usage`는 보존 중인 각 실행 범위의 `st_runs.token_usage`를 한 번씩 합산한다. 종료 전이거나 시작하지 않은 run의 미확정 값은 `None`이다.
+- `Runtime::task_usage(&thread, task_id, &by)`는 해당 비동기 작업의 직접 사용량과 하위 작업을 포함한 `subtree_usage`를 구분한다. 같은 인스턴스를 재사용한 후속 작업도 작업 ID가 다르면 별도로 센다.
+- 캐시 토큰은 입력에, 추론 토큰은 출력에 이미 포함된다. 대화 총량에 작업별 집계나 하위 합계를 다시 더하지 않는다.
 
 ## 스키마 검증
 

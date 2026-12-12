@@ -73,7 +73,11 @@ pub async fn standalone_runs_have_private_input_and_independent_leases(h: &Harne
     assert_eq!(h.store.runs(&RunQuery::new(&named)).await.unwrap().len(), 1);
     assert_eq!(h.store.run(&first).await.unwrap().unwrap().scope, scope);
     assert_eq!(
-        h.store.archive_thread(&scope).await.unwrap_err().code(),
+        h.store
+            .archive_thread(&scope, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
         ErrorCode::ThreadNotFound
     );
     assert_eq!(

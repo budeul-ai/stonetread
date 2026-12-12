@@ -50,8 +50,11 @@ mod observer;
 mod output;
 mod runtime;
 mod signal;
+mod subagent;
+mod task_watch;
 
 pub mod agui;
+pub mod artifact;
 pub mod callbacks;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -71,7 +74,10 @@ pub use stonetread_core::model;
 
 /// What a store is made of: implement [`Store`] with these (records, queries, writes and
 /// their outcomes; `MemoryStore` and `MysqlStore` implement it).
-pub use stonetread_core::store;
+pub mod store {
+    pub use stonetread_core::store::*;
+    pub use stonetread_core::{TeamRecord, TeamStore};
+}
 
 /// The events a store keeps and the output part translates: what [`Store`]'s methods take
 /// (`EventPlan`, `EventDraft`, `StoredEvent`, ..).
@@ -100,11 +106,15 @@ pub use observer::RunObserver;
 pub use output::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
+pub use stonetread_core::{Collaboration, TeamLink};
 pub use stonetread_core::{
     DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
-pub use stonetread_engine::DispatchHandle;
+pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
+pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskSnapshot, TaskStatus};
 pub use stonetread_engine::{TokenCounter, WorkerStatus};
+pub use subagent::SubagentRun;
+pub use task_watch::TaskWatch;
 
 pub use stonetread_agui::{Frame, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch};
 // The types the extension traits (`Store`, `Toolset`, `CustomSummary`,..) and a tool's test
@@ -118,18 +128,20 @@ pub use stonetread_core::{
     ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetSnapshot,
 };
 pub use stonetread_core::{
-    Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult, ClockOffset,
-    Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource, CustomCompaction,
-    CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Data, Error, ErrorCode, ExecutionScope, FinishedRun,
-    GateDecision, GateError, Grant, GrantId, GrantQuery, Input, Instruction, Interrupt, IntoStore,
-    IntoTool, Message, MessageId, ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError,
-    Outcome, OutputSpeed, PendingQuestion, PermissionDecision, PostedQuestion, Question,
-    QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember, RememberOffer, ResolveError,
-    Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart, RunStatus, RunSummary,
-    RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store, StoredMessage, Subscribe,
-    SubscribeStart, SummaryPolicy, Thinking, ThreadId, Tool, ToolBuilder, ToolCall, ToolCallId,
-    ToolContext, ToolContextParts, ToolError, ToolEvent, ToolGroup, ToolMember, ToolResult,
-    ToolTarget, Toolset, ToolsetTool, ToolsetToolBuilder, Usage, load_skills_from_dir,
+    Agent, AgentBuilder, AgentKey, AgentResolver, AguiRunOptions, Answer, Author, ClientToolResult,
+    ClockOffset, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
+    CustomCompaction, CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Data, Error, ErrorCode,
+    ExecutionScope, FinishedRun, GateDecision, GateError, Grant, GrantId, GrantQuery, Input,
+    Instruction, Interrupt, IntoStore, IntoTool, Message, MessageId, ModelParams, ModelProvider,
+    ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion, PermissionDecision,
+    PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember,
+    RememberOffer, ResolveError, Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart,
+    RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store,
+    StoredMessage, Subagent, SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask,
+    Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadActivity, ThreadId, Tool,
+    ToolBuilder, ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolError, ToolEvent,
+    ToolGroup, ToolMember, ToolResult, ToolTarget, Toolset, ToolsetTool, ToolsetToolBuilder, Usage,
+    load_skills_from_dir,
 };
 pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,

@@ -273,6 +273,65 @@ pub(crate) fn tool_stopped(message: &str) -> String {
 /// The tool error a tool gets when it asks a question after the run was stopped.
 pub(crate) const STOPPED_NO_QUESTION: &str = "the run was stopped, so no question can be asked";
 
+// ---- 6.8 Sub-agents (subagents.md) ----
+
+/// The `delegate_task` tool's description, before the list of the agents it may name.
+pub(crate) const DELEGATE_DESCRIPTION: &str = "Hand one self-contained task to another agent and get its final answer back as this call's result. The agent may receive only `task`, so include the facts, file names and requirements it needs. Tasks that do not depend on each other can be handed out at once: call this tool several times in one response and they run side by side. Do it yourself when the very next step depends on the answer at once, and when the work needs a person's approval. The agents you can hand a task to:";
+
+/// One line of the `delegate_task` tool's list.
+pub(crate) fn delegate_line(agent: &str, description: &str) -> String {
+    format!("- {agent}: {description}")
+}
+
+/// The line every sub-agent's instructions end with.
+pub(crate) const SUBAGENT_LINE: &str = "You are doing a task that another agent gave you. Your final answer goes back to that agent as a tool result and may be visible to the user. Include the information the agent needs and omit private details.";
+
+/// Before the parent's conversation copied into a sub-agent's input (`SubagentContext::Conversation`).
+pub(crate) const SUBAGENT_BACKGROUND_PREFIX: &str = "The conversation this task comes from, copied for background. It is not addressed to you; your task is the message after it.\n\n";
+
+/// A `delegate_task` call past `max_subagents_per_step`.
+pub(crate) fn too_many_subagents(most: usize) -> String {
+    format!("Not run: at most {most} sub-agents can be started in one step.")
+}
+
+/// A `delegate_task` call that names no registered sub-agent.
+pub(crate) fn unknown_subagent(agent: &str, known: &[&str]) -> String {
+    format!(
+        "Not run: there is no sub-agent named `{agent}`. The agents you can hand a task to are: {}.",
+        known.join(", ")
+    )
+}
+
+/// A `delegate_task` call without a task.
+pub(crate) const EMPTY_TASK: &str =
+    "Not run: `task` is empty. Write the whole task for the other agent in it.";
+
+/// A sub-agent's call that a gate wants a person to approve or answer.
+pub(crate) const SUBAGENT_CANNOT_ASK: &str = "Not run: this call needs a person's approval, and a sub-agent cannot ask for one. Report this to the agent that gave you the task.";
+
+/// The tool error a sub-agent's tool gets when it posts a question.
+pub(crate) const SUBAGENT_NO_QUESTION: &str =
+    "a sub-agent cannot ask a person, so no question can be posted";
+
+/// A sub-agent that ended with an empty answer.
+pub(crate) const SUBAGENT_NO_ANSWER: &str = "The sub-agent finished without an answer.";
+
+/// A sub-agent that failed, with its error.
+pub(crate) fn subagent_failed(code: ErrorCode, message: &str) -> String {
+    format!("The sub-agent failed ({}): {message}", code.as_str())
+}
+
+/// A sub-agent whose run could not be admitted (subagents.md "접수하지 못할 때").
+pub(crate) fn subagent_not_started(reason: &str) -> String {
+    format!("The sub-agent could not be started: {reason}")
+}
+
+/// A sub-agent that was stopped.
+pub(crate) const SUBAGENT_STOPPED: &str = "The sub-agent was stopped before it finished.";
+
+/// A sub-agent whose question expired.
+pub(crate) const SUBAGENT_EXPIRED: &str = "The sub-agent did not finish in time.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

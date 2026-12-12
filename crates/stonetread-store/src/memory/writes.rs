@@ -6,7 +6,8 @@ use stonetread_core::{
     ModelCallFinish, ModelCallRecord, ModelCallStart, NewCompaction, PostQuestion, PostedQuestion,
     Prepared, QuestionKind, QuestionRecord, QuestionStatus, Result, Role, RunFinish, RunFinished,
     RunPreparation, RunRecord, RunRef, RunStatus, RunSummary, StepInput, StepStart, StepWrite,
-    StepWritten, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate,
+    StepWritten, SubagentPark, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallStatus,
+    ToolCallUpdate,
 };
 use time::UtcDateTime;
 
@@ -415,6 +416,97 @@ pub(super) fn post_question(
     })
 }
 
+/// SP1: the step's `delegate_task` calls wait for their sub-agents, with their questions.
+pub(super) fn park_subagents(
+    world: &mut World,
+    now: UtcDateTime,
+    run: &RunRef,
+    fence: Fence,
+    park: SubagentPark,
+) -> Result<Fenced<()>> {
+    fenced(world, now, run, fence, |tx, record| {
+        // SP3: in an archived thread, or for a run that was asked to stop, the calls are
+        // parked closed, as K6 or X1 would close them. Their plan ends with them.
+        let archived = record.cancel_requested_at.is_some()
+            || tx
+                .rows
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.archived_at.is_some());
+        if archived
+            && !park.questions.is_empty()
+            && let Some(id) = &record.request.dispatch_id
+        {
+            super::dispatch::cancel(tx, id, &record.run_id)?;
+        }
+        for new in park.questions {
+            // SP1: the call's own `subagent` question, there already (a lost reply), is not
+            // written again and its call stays as it is; any other question of that id is not
+            // this call's.
+            if let Some(had) = tx.rows.question(&new.question_id) {
+                if had.kind == QuestionKind::Subagent && had.tool_call_id == new.tool_call_id {
+                    continue;
+                }
+                return Err(Error::invalid_argument(format!(
+                    "question `{}` is already in the thread for another wait",
+                    new.question_id
+                )));
+            }
+            let Some(call) = new
+                .tool_call_id
+                .as_ref()
+                .and_then(|call_id| tx.rows.call_mut(call_id))
+            else {
+                // SP2.
+                return Err(Error::invalid_argument(format!(
+                    "question `{}` names a call that is not in the thread",
+                    new.question_id
+                )));
+            };
+            // SP2: only a call that has not begun waits for a sub-agent.
+            if call.status != ToolCallStatus::Pending {
+                return Err(Error::invalid_argument(format!(
+                    "call `{}` is {}, not pending: it cannot wait for a sub-agent",
+                    call.tool_call_id,
+                    call.status.as_str()
+                )));
+            }
+            if archived {
+                call.status = ToolCallStatus::Cancelled;
+                call.finished_at = Some(now);
+            } else {
+                call.status = ToolCallStatus::AwaitingSubagent;
+            }
+            let status = if archived {
+                QuestionStatus::Cancelled
+            } else {
+                QuestionStatus::Pending
+            };
+            tx.add_question(QuestionRecord {
+                scope: tx.scope(),
+                question_id: new.question_id,
+                run_id: record.run_id.clone(),
+                agent: record.agent.clone(),
+                kind: new.kind,
+                blocking: true,
+                gates_call: false,
+                tool_call_id: new.tool_call_id,
+                body: new.body,
+                status,
+                answer: None,
+                answered_by: None,
+                answered_at: None,
+                answer_message_seq: None,
+                read_by: None,
+                expires_at: new.expires_in.map(|expires_in| later(now, expires_in)),
+                created_at: now,
+            });
+        }
+        tx.append_events(Some(&record.run_id), park.events);
+        Ok(())
+    })
+}
+
 /// W6: each batch is judged on its own. A batch that matches cannot fail once it starts, so
 /// each is written in place as it is judged; the whole call holds the store's lock.
 pub(super) fn flush_events(
@@ -513,6 +605,61 @@ pub(super) fn finish_model_call_of(
     })
 }
 
+/// F6: closes the run's pending `subagent` questions and their waiting calls as cancelled.
+fn close_parked(tx: &mut Tx<'_>, run_id: &stonetread_core::RunId) {
+    let now = tx.now;
+    let mut calls = Vec::new();
+    for row in &mut tx.rows.questions {
+        let question = &mut row.question;
+        if &question.run_id == run_id
+            && question.kind == QuestionKind::Subagent
+            && question.status == QuestionStatus::Pending
+        {
+            question.status = QuestionStatus::Cancelled;
+            calls.extend(question.tool_call_id.clone());
+        }
+    }
+    for call in &mut tx.rows.tool_calls {
+        if call.status == ToolCallStatus::AwaitingSubagent && calls.contains(&call.tool_call_id) {
+            call.status = ToolCallStatus::Cancelled;
+            call.finished_at = Some(now);
+        }
+    }
+}
+
+/// F6: close outstanding calls on failure, report cancellations and reserve the run
+/// that reads early results, if the parent can still continue.
+fn finish_subagents(
+    tx: &mut Tx<'_>,
+    record: &RunRecord,
+    status: RunStatus,
+    queued: &mut Vec<stonetread_core::RunId>,
+) -> Result<Vec<stonetread_core::ThreadNews>> {
+    // F6: a run that failed or was stopped leaves no call parked.
+    if matches!(status, RunStatus::Failed | RunStatus::Cancelled) {
+        close_parked(tx, &record.run_id);
+    }
+    // F1: the plan sees this run still in progress, and this run's new interrupts. F6: and
+    // its parked calls closed while it ran or by this finish, which nothing has told.
+    let closed = tx.rows.standalone_purged || tx.rows.is_closed();
+    let parked = tx
+        .rows
+        .questions
+        .iter()
+        .map(|row| &row.question)
+        .filter(|question| {
+            question.run_id == record.run_id && question.kind == QuestionKind::Subagent
+        });
+    let (news, resume) = crate::rules::subagent_finish(record, status, closed, parked);
+    if resume
+        && let Some(carrier) = super::rules::pick_carrier(tx, &record.run_id)?
+        && !queued.contains(&carrier)
+    {
+        queued.push(carrier);
+    }
+    Ok(news)
+}
+
 pub(super) fn finish_run(
     world: &mut World,
     now: UtcDateTime,
@@ -567,12 +714,12 @@ pub(super) fn finish_run(
         } else {
             Vec::new()
         };
-        // F1: the plan sees this run still in progress, and this run's new interrupts.
+        let news = finish_subagents(tx, &record, finish.status, &mut queued)?;
         let moment = stonetread_core::ThreadMoment {
             scope: tx.scope(),
             running_run: tx.rows.running_run.clone(),
             open_interrupts: tx.rows.open_interrupts(),
-            news: Vec::new(),
+            news,
             finished_status: Some(finish.status),
         };
         let drafts = crate::checks::planned_events(plan, &moment)?;
@@ -622,7 +769,7 @@ pub(super) fn finish_run(
 }
 
 /// F1: one outbox row per observer, due once `observer_hold` has passed.
-fn add_outbox_rows(
+pub(super) fn add_outbox_rows(
     tx: &mut Tx<'_>,
     run_id: &stonetread_core::RunId,
     observers: Vec<String>,
@@ -707,10 +854,9 @@ fn add_questions(
                 ToolCallStatus::Pending | ToolCallStatus::Unknown
             )
         {
-            call.status = if new.kind == QuestionKind::ClientTool {
-                ToolCallStatus::AwaitingClient
-            } else {
-                ToolCallStatus::AwaitingApproval
+            call.status = match new.kind {
+                QuestionKind::ClientTool => ToolCallStatus::AwaitingClient,
+                _ => ToolCallStatus::AwaitingApproval,
             };
         }
         if new.kind == QuestionKind::ClientTool {
@@ -758,17 +904,44 @@ fn advance_dispatch(
     queued: &mut Vec<stonetread_core::RunId>,
 ) -> Result<()> {
     if let Some(id) = &finished.request.dispatch_id {
+        // C4: the run a sub-agent's last result reserved while this run still ran.
+        let carrier = tx
+            .rows
+            .runs
+            .iter()
+            .map(|row| &row.run)
+            .find(|run| {
+                run.status == RunStatus::Queued
+                    && run.request.dispatch_id.as_ref() == Some(id)
+                    && run.continues.as_ref() == Some(&finished.run_id)
+            })
+            .map(|run| run.run_id.clone());
         let change = crate::dispatch::Change::Finish {
             status: finished.status,
-            blocked: tx.rows.run_waits(&finished.run_id),
+            waits: tx.rows.step_waits(&finished.run_id),
+            carrier: carrier.clone(),
             reason: finished
                 .error
                 .as_ref()
                 .map(|e| e.code().as_str().to_owned()),
         };
-        if let Some(next) = super::dispatch::change(tx, id, &finished.run_id, change)? {
-            queued.push(next.run_id);
+        let next = super::dispatch::change(tx, id, &finished.run_id, change)?;
+        // The run this readies, once: F3 may have picked the same carrier as a reader.
+        let readied = next.map(|next| next.run_id).or_else(|| {
+            carrier.filter(|carrier| {
+                tx.rows
+                    .dispatches
+                    .get(id)
+                    .is_some_and(|plan| plan.ready_for(carrier))
+            })
+        });
+        if let Some(readied) = readied
+            && !queued.contains(&readied)
+        {
+            queued.push(readied);
         }
+        // A plan that ended with this run: nothing will start its reserved run.
+        super::dispatch::cancel_queued(tx, id);
     }
     Ok(())
 }

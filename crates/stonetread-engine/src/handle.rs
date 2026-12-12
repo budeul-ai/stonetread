@@ -5,9 +5,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use stonetread_core::{
-    Error, ErrorCode, ExecutionScope, FinishedRun, Message, MessageQuery, Outcome, QuestionQuery,
-    QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunRef, RunResult, RunStatus, RunsOn,
-    Store, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus, split_toolset_tool,
+    Error, ErrorCode, ExecutionScope, FinishedRun, Message, MessageQuery, Outcome, QuestionKind,
+    QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunQuery, RunRecord, RunRef,
+    RunResult, RunStatus, RunsOn, Store, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus,
+    split_toolset_tool,
 };
 
 use crate::engine::Inner;
@@ -80,38 +81,59 @@ impl RunHandle {
 
     /// Waits for the run to end and returns its result. A merged run is followed to the run
     /// that merged it, and that run's result is returned (runtime.md "합쳐진 run의 handle이면
-    /// 합친 run이 끝나기를 기다린다"). Does not wait for observers. The run may finish on
-    /// another process: besides this engine's own notice, the store is read again from every
-    /// write cycle up to every second.
+    /// 합친 run이 끝나기를 기다린다"). A run whose every open wait is for its sub-agents is
+    /// followed to the run that carries it on once they are done (subagents.md "세워 두기"); a
+    /// run that also waits for the caller (a client tool, an approval, an input) is its own
+    /// result at once. Does not wait for observers. The run may finish on another process:
+    /// besides this engine's own notice, the store is read again from every write cycle up to
+    /// every second.
     pub async fn wait(&self) -> Result<RunResult> {
         let store = self.inner.store.clone();
+        let deadline = self.inner.settings.store_write_timeout;
         let mut changed = self.inner.changed.subscribe();
         let mut poll = self.inner.settings.flush_interval.min(WAIT_POLL_MAX);
         let mut current = self.run_ref();
         loop {
             changed.mark_unchanged();
-            match crate::lease::within_store_deadline(
-                self.inner.settings.store_write_timeout,
-                store.run(&current),
-            )
-            .await
-            {
-                Ok(Some(record)) => {
-                    if record.status == RunStatus::Merged
-                        && let Some(into) = record.merged_into.clone()
-                    {
-                        current.run_id = into;
-                        continue;
-                    }
-                    if record.status.is_finished() {
-                        return run_result(&*store, &record).await;
-                    }
-                    // Another process can continue an unfinished run after this engine closes.
-                    self.inner.open()?;
+            let read = async {
+                let Some(record) = store.run(&current).await? else {
+                    return Ok(Read::Gone);
+                };
+                if record.status == RunStatus::Merged
+                    && let Some(into) = record.merged_into.clone()
+                {
+                    return Ok(Read::Next(into));
                 }
-                Ok(None) => return Err(Error::run_not_found(&current.scope, &current.run_id)),
+                if !record.status.is_finished() {
+                    return Ok(Read::Unfinished);
+                }
+                // A run that waits for its sub-agents is followed to the run that carries it
+                // on (subagents.md "세워 두기").
+                Ok(match carried_on_by(&*store, &record).await? {
+                    Followed::Result => Read::Done(run_result(&*store, &record).await?),
+                    Followed::Stopped => {
+                        let mut result = run_result(&*store, &record).await?;
+                        result.outcome = Outcome::Cancelled;
+                        Read::Done(result)
+                    }
+                    Followed::Next(run_id) => Read::Next(run_id),
+                    // The sub-agents may finish on another process.
+                    Followed::Wait => Read::Unfinished,
+                })
+            };
+            match crate::lease::within_store_deadline(deadline, read).await {
+                Ok(Read::Done(result)) => return Ok(result),
+                Ok(Read::Next(run_id)) => {
+                    current.run_id = run_id;
+                    continue;
+                }
+                // Another process can continue an unfinished run after this engine closes.
+                Ok(Read::Unfinished) => self.inner.open()?,
+                Ok(Read::Gone) => {
+                    return Err(Error::run_not_found(&current.scope, &current.run_id));
+                }
                 // A store that fails for a while does not end the wait (runtime.md "담당을 잃은
-                // run의 handle은 저장소를 보며 계속 기다린다").
+                // run의 handle은 저장소를 보며 계속 기다린다"), wherever in the follow it fails.
                 Err(error) if error.code() == ErrorCode::StoreFailed => {
                     self.inner.open()?;
                     tracing::warn!(%error, "a waiting handle could not read its run");
@@ -124,9 +146,23 @@ impl RunHandle {
     }
 }
 
-/// The result of a finished run, as the store has it.
+/// What one look of `wait` found.
+enum Read {
+    /// The result to return.
+    Done(RunResult),
+    /// Not finished yet, or waiting for its sub-agents.
+    Unfinished,
+    /// Follow this run.
+    Next(RunId),
+    /// The run is not there.
+    Gone,
+}
+
+/// The result of a finished run, as the store has it. A parked `delegate_task` call's question is
+/// the engine's to close, not something the application answers: it is not listed.
 pub(crate) async fn run_result(store: &dyn Store, record: &RunRecord) -> Result<RunResult> {
-    let pending = pending_questions(store, record).await?;
+    let mut pending = pending_questions(store, record).await?;
+    pending.retain(|question| question.kind != QuestionKind::Subagent);
     let messages = run_messages(store, record).await?;
     let calls = store
         .tool_calls(
@@ -141,6 +177,69 @@ pub(crate) async fn run_result(store: &dyn Store, record: &RunRecord) -> Result<
         usage: record.totals.map_or_default(|totals| totals.usage),
         client_tool_calls: calls.iter().map(tool_call).collect(),
         pending_questions: pending.iter().map(QuestionRecord::to_pending).collect(),
+    })
+}
+
+/// What `wait` does at a finished run.
+enum Followed {
+    /// It is the result.
+    Result,
+    /// Its sub-agents were stopped and nothing carries it on: its result, as stopped.
+    Stopped,
+    /// It waits for sub-agents only: wait.
+    Wait,
+    /// Its waits are closed: this run carries it on.
+    Next(RunId),
+}
+
+/// For a run that ended after parking `delegate_task` calls (`succeeded`, or `interrupted` when its
+/// step also asked a person): its own result while it waits for the caller too (a client tool,
+/// an approval, an input), else wait while a sub-agent works, then the run that carries it on.
+/// Any other run is its own result.
+async fn carried_on_by(store: &dyn Store, record: &RunRecord) -> Result<Followed> {
+    if !matches!(record.status, RunStatus::Succeeded | RunStatus::Interrupted) {
+        return Ok(Followed::Result);
+    }
+    let questions = store
+        .questions(&QuestionQuery::new(&record.scope).run(record.run_id.clone()))
+        .await?;
+    let delegated: Vec<&QuestionRecord> = questions
+        .iter()
+        .filter(|question| question.kind == QuestionKind::Subagent)
+        .collect();
+    if delegated.is_empty() {
+        return Ok(Followed::Result);
+    }
+    // The caller has something to do first: its result says what.
+    if questions.iter().any(|question| {
+        question.status == QuestionStatus::Pending
+            && question.blocking
+            && question.kind != QuestionKind::Subagent
+    }) {
+        return Ok(Followed::Result);
+    }
+    if delegated
+        .iter()
+        .any(|question| question.status == QuestionStatus::Pending)
+    {
+        return Ok(Followed::Wait);
+    }
+    // The first run made to continue it: the one that read the results (C1).
+    let carrier = store
+        .runs(&RunQuery::new(&record.scope).agent(record.agent.clone()))
+        .await?
+        .into_iter()
+        .find(|run| run.continues.as_ref() == Some(&record.run_id));
+    Ok(match carrier {
+        Some(run) => Followed::Next(run.run_id),
+        // A stop (or an archive) closed the questions and nothing carries the run on.
+        None if delegated
+            .iter()
+            .any(|question| question.status == QuestionStatus::Cancelled) =>
+        {
+            Followed::Stopped
+        }
+        None => Followed::Result,
     })
 }
 
@@ -164,7 +263,8 @@ pub(crate) async fn finished_run(store: &dyn Store, record: &RunRecord) -> Resul
         started_at,
         record.finished_at.unwrap_or(started_at),
         messages,
-    ))
+    )
+    .with_parent(record.request.subagent_parent.clone()))
 }
 
 /// Every pending question the run asked, blocking or not. `QuestionQuery` has no run filter:

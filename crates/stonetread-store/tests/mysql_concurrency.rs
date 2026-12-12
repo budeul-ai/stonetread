@@ -1795,3 +1795,86 @@ async fn a_write_cycle_is_one_round_trip() {
     assert!(written.iter().all(Fenced::is_applied), "{written:?}");
     assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// An application may use a single-connection pool for reporting. Another worker
+/// toggles the journal and the corresponding total in one write. Every reader
+/// sees one revision even with strict grouping and another reader queued.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_has_one_snapshot_across_pools_and_concurrent_updates() {
+    use stonetread_core::{Author, TaskStatus, Usage};
+    let Some(db) = database().await else { return };
+    let writer = db.store().await;
+    writer.pool().execute(
+        "INSERT INTO st_execution_scopes (id,scope_key) VALUES (71,'thread');
+         INSERT INTO st_threads (id,thread_key) VALUES (71,'thread');
+         INSERT INTO st_execution_scopes (id,scope_key,parent_scope_id) VALUES (72,' task',71);
+         INSERT INTO st_agent_teams(root_key,scope_id,thread_key,revision,active,state) VALUES
+          ('task',71,'thread',1,0,JSON_OBJECT('by',JSON_OBJECT('id','user:kim'),
+           'jobs',JSON_OBJECT('task',JSON_OBJECT('view',JSON_OBJECT(
+              'id','task','root_id','task','instance_id','task','requested_by','user:kim',
+              'agent','agent','status','completed')))));
+         INSERT INTO st_runs (id,scope_id,run_key,agent_key,status,requested_by,request,token_usage) VALUES
+          (101,72,'task','agent','succeeded','user:kim',
+           JSON_OBJECT('team',JSON_OBJECT('thread','thread','root','task','instance','task','task','task')),
+           JSON_OBJECT('steps',1,'usage',JSON_OBJECT('input_tokens',2,'output_tokens',1,'cached_tokens',0,'reasoning_tokens',0)))"
+    ).await.unwrap();
+    let pool = MysqlStore::pool_options()
+        .max_connections(1)
+        .connect_with(MysqlStore::connect_options(&db.url).unwrap())
+        .await
+        .unwrap();
+    pool.execute("SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'ONLY_FULL_GROUP_BY')")
+        .await
+        .unwrap();
+    let reader = MysqlStore::from_pool(pool).await.unwrap();
+    let updates = async {
+        for i in 0..ROUNDS {
+            let waiting = i % 2 == 0;
+            let mut tx = writer.pool().begin().await.unwrap();
+            sqlx::query(
+                "UPDATE st_agent_teams SET active=?, revision=revision+1, \
+                 state=JSON_SET(state, '$.jobs.task.view.status', ?) WHERE scope_id=71",
+            )
+            .bind(waiting)
+            .bind(if waiting { "waiting" } else { "completed" })
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
+            sqlx::query("UPDATE st_runs SET token_usage=JSON_SET(token_usage,'$.usage.input_tokens',?) WHERE id=101")
+                .bind(if waiting { 1_u64 } else { 2_u64 })
+                .execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let sample = || async {
+        for _ in 0..ROUNDS {
+            let report = reader
+                .thread_usage(&ThreadId::from("thread"), &Author::user("kim"))
+                .await
+                .unwrap();
+            let [task] = report.tasks.as_slice() else {
+                panic!("one task expected")
+            };
+            let waiting = task.status == TaskStatus::Waiting;
+            assert_eq!(report.active, waiting);
+            assert_eq!(task.usage, Usage::new(if waiting { 1 } else { 2 }, 1));
+            assert_eq!(report.usage, task.subtree_usage);
+            assert_eq!(report.runs.len(), 1);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(updates, sample(), sample());
+    })
+    .await
+    .unwrap();
+    let isolation: String = sqlx::query_scalar("SELECT @@SESSION.transaction_isolation")
+        .fetch_one(reader.pool())
+        .await
+        .unwrap();
+    assert_eq!(isolation, "READ-COMMITTED");
+}

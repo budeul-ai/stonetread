@@ -34,8 +34,10 @@
 //! database clock plus a shared [`ClockOffset`], so a test moves time instead of sleeping.
 
 mod queries;
+mod usage;
 
 pub use queries::{MessageQuery, QuestionQuery, RunQuery, ToolCallQuery};
+pub use usage::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -229,8 +231,9 @@ pub struct ThreadHead {
     pub deleted_at: Option<UtcDateTime>,
 }
 
-/// The three conditions of an idle thread, read at once (api.md "`until_idle`").
+/// The conditions of an idle thread, read at once (api.md "`until_idle`").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // Four independent facts read at once, not a state.
 pub struct ThreadActivity {
     /// A run is in progress.
     pub running: bool,
@@ -239,6 +242,19 @@ pub struct ThreadActivity {
     /// A finished run of the thread has an observer row that was never tried and is not
     /// abandoned (V2).
     pub observers_untried: bool,
+    /// A `delegate_task` call of the thread waits for its sub-agent: a pending `subagent` question
+    /// (V4).
+    pub subagents_pending: bool,
+}
+
+impl ThreadActivity {
+    /// None of the four holds: nothing of the thread works now or will without a new input
+    /// (`until_idle`'s verdict). A sub-agent at work keeps the thread busy: a run of the thread
+    /// carries its parent on later.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        !self.running && !self.startable && !self.observers_untried && !self.subagents_pending
+    }
 }
 
 /// A run (`st_runs`).
@@ -438,6 +454,7 @@ impl QuestionRecord {
             account_owner: self.body.account_owner.clone(),
             remember: self.body.remember.clone(),
             expires_at: self.expires_at,
+            subagent: self.body.subagent.clone(),
         }
     }
 
@@ -691,6 +708,8 @@ pub struct ResponseSubmission {
 pub struct ThreadInput {
     /// Submitted material to correlate with its accepted work in `record_response`.
     pub submission: Option<ResponseSubmission>,
+    /// Application-selected options for the ordinary response reservation only.
+    pub response_options: Option<Box<crate::AguiRunOptions>>,
     /// The thread; made if it does not exist (K1).
     pub scope: ExecutionScope,
     /// Who sent it. `None` only for client tool results alone.
@@ -699,6 +718,8 @@ pub struct ThreadInput {
     pub answers: Vec<Answer>,
     /// Client tools' results.
     pub tool_results: Vec<ClientToolResult>,
+    /// Sub-agents' results, written by the engine only (A11).
+    pub subagent_results: Vec<SubagentResult>,
     /// People's messages. A message with `question_id` answers that question, one that did
     /// not wait.
     pub messages: Vec<Message>,
@@ -724,15 +745,26 @@ impl ThreadInput {
         Self {
             scope: scope.into(),
             submission: None,
+            response_options: None,
             by: None,
             answers: Vec::new(),
             tool_results: Vec::new(),
+            subagent_results: Vec::new(),
             messages: Vec::new(),
             closed: ClosedQuestions::Fail,
             question_messages: BTreeMap::new(),
             client_tool_timeout: DEFAULT_CLIENT_TOOL_TIMEOUT,
             client_tools: None,
         }
+    }
+
+    /// Settings for the response to new ordinary messages. Omitted options use the
+    /// same reservation as `record_response` before options were available.
+    #[must_use]
+    pub fn response_options(mut self, options: crate::AguiRunOptions) -> Self {
+        self.response_options =
+            (options != crate::AguiRunOptions::default()).then(|| Box::new(options));
+        self
     }
 
     /// Who sent it.
@@ -759,6 +791,16 @@ impl ThreadInput {
         I: IntoIterator<Item = ClientToolResult>,
     {
         self.tool_results.extend(results);
+        self
+    }
+
+    /// Sub-agents' results; added to those given before.
+    #[must_use]
+    pub fn subagent_results<I>(mut self, results: I) -> Self
+    where
+        I: IntoIterator<Item = SubagentResult>,
+    {
+        self.subagent_results.extend(results);
         self
     }
 
@@ -811,6 +853,19 @@ impl ThreadInput {
     }
 }
 
+/// What a sub-agent's run came to, for the `delegate_task` call that gave its task (A11).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentResult {
+    /// The `delegate_task` call.
+    pub tool_call_id: ToolCallId,
+    /// `succeeded`, `failed` or `cancelled`.
+    pub status: ToolCallStatus,
+    /// The call's result: a tool message for the call.
+    pub message: Message,
+    /// The call's `error`, for a call that did not succeed.
+    pub error: Option<String>,
+}
+
 /// The committed input and the run responsible for newly accepted ordinary messages.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponseRecorded {
@@ -833,7 +888,8 @@ pub struct InputOutcome {
     pub answered: Vec<QuestionId>,
     /// Answers that named a question no longer pending.
     pub skipped: Vec<QuestionId>,
-    /// Results for calls that already had one, or no longer wait for the client (A6).
+    /// Results for calls that already had one, or no longer wait for the client (A6) or the
+    /// sub-agent (A11).
     pub ignored_tool_results: Vec<ToolCallId>,
     /// The runs chosen or made to carry on, or to read an answer; no duplicates.
     pub continued: Vec<RunRecord>,
@@ -842,6 +898,31 @@ pub struct InputOutcome {
 }
 
 // ---- stop and expiry ----
+
+/// Internal observer used for a sub-agent's finished run and for one cancelled before start.
+/// A queued child has no normal finish, so X1 writes its delivery while cancelling the run.
+pub const SUBAGENT_OBSERVER: &str = "stonetread.subagent";
+
+/// X1: follow only the first carrier of each run that delegated a task. Input pairs
+/// (delegating run, carrier) are ordered by creation of the carrier, as in RD3.
+/// Taking each edge once bounds the walk even on malformed historical data.
+#[doc(hidden)]
+pub fn delegation_chain<T: Clone + Eq + std::hash::Hash>(
+    start: &T,
+    links: impl IntoIterator<Item = (T, T)>,
+) -> Vec<T> {
+    let mut first = std::collections::HashMap::new();
+    for (asking, carrier) in links {
+        first.entry(asking).or_insert(carrier);
+    }
+    let mut chain = Vec::new();
+    let mut current = start.clone();
+    while let Some(next) = first.remove(&current) {
+        chain.push(next.clone());
+        current = next;
+    }
+    chain
+}
 
 /// What to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1113,6 +1194,15 @@ pub struct NewQuestion {
     pub expires_in: Option<Duration>,
 }
 
+/// What `park_subagents` stores: a step's parked `delegate_task` calls (SP1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentPark {
+    /// One `subagent` question per call.
+    pub questions: Vec<NewQuestion>,
+    /// The events (`SUBAGENT_STARTED`).
+    pub events: Vec<EventDraft>,
+}
+
 /// What `post_question` stores: a question that does not wait.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PostQuestion {
@@ -1319,6 +1409,10 @@ impl ClockOffset {
 ///   `start_run`, `take_over` and `cancel(Run)` of an unknown run: `RUN_NOT_FOUND`; for
 ///   `start_run` and `take_over` also when the thread is unknown.
 pub trait Store: Send + Sync + 'static {
+    /// Optional persistence for independent, resumable agent tasks.
+    fn team_store(&self) -> Option<&dyn crate::TeamStore> {
+        None
+    }
     // ---- clock ----
 
     /// The store's clock: the database's UTC time plus the store's [`ClockOffset`] (T1, T2).
@@ -1330,6 +1424,8 @@ pub trait Store: Send + Sync + 'static {
     /// the engine calling [`start_run`](Self::start_run) afterwards.
     ///
     /// - **R1.** A new request stores its messages and a `queued` run in one transaction.
+    ///   A request carrying a team link is rejected with `INVALID_ARGUMENT`. Only
+    ///   [`TeamStore::admit_team_run`](crate::TeamStore::admit_team_run) accepts it.
     /// - **R2.** A request whose `run_id` exists in the conversation returns that run
     ///   (`Existing`) and stores nothing, messages included. For a standalone root, the
     ///   store records the immutable admission atomically with the initial run and its messages.
@@ -1403,8 +1499,27 @@ pub trait Store: Send + Sync + 'static {
     ///   `message_id` already stored in the thread while the call has no result:
     ///   `INVALID_ARGUMENT`, nothing stored (unlike K4). A result for a call that already has
     ///   one, or that no longer waits for the client, is listed in `ignored_tool_results` and
-    ///   nothing of it is stored. A result naming a call that is not in the thread:
+    ///   nothing of it is stored. A result naming a call that is not in the thread, or a call
+    ///   that is `awaiting_subagent` (only the engine gives it a result, A11):
     ///   `TOOL_CALL_NOT_FOUND`, nothing stored.
+    /// - **A11.** A sub-agent's result (`subagent_results`) closes the call's pending
+    ///   `subagent` question (`QuestionId::for_call`) as A6 closes a client tool's: the
+    ///   question `answered` with `Answer::reply(id, Value::Null).to_stored()`, answered by
+    ///   `ThreadInput::by`; the call from `awaiting_subagent` to the result's `status`
+    ///   (`succeeded`, `failed` or `cancelled`; any other is `INVALID_ARGUMENT`) with its
+    ///   `error`; the result's tool message stored under its id with no `run_id`. That id is
+    ///   in the server's reserved space (the engine gives `MessageId::for_subagent_result`,
+    ///   `st-msg-` and the child run's id; the store checks the prefix), which this input
+    ///   alone may use; a result under any other id: `INVALID_ARGUMENT`. When the
+    ///   question is no longer pending (the parent was stopped, or it expired), nothing of the
+    ///   result is stored and it is listed in `ignored_tool_results`: a result delivered twice
+    ///   is taken once. A call that is not in the thread or has no `subagent` question:
+    ///   `TOOL_CALL_NOT_FOUND`; a message that is not a tool message for the call:
+    ///   `INVALID_ARGUMENT`; nothing stored either way. The run that carries the parent on is
+    ///   picked as in C1 and C4 when the last pending `subagent` question closes. The plan
+    ///   reports an accepted result as `Answered`. A pending question whose deadline has
+    ///   arrived expires in this transaction (X2), even before a sweep. The plan reports
+    ///   `Closed` and the late result is listed in `ignored_tool_results`.
     /// - **A7.** A message with `question_id` naming a pending non-blocking question answers
     ///   it: the question becomes `answered` with `answer_message_seq` and the stored answer
     ///   `Answer::reply(id, Value::String(text)).to_stored()`; who answered is the message's
@@ -1415,7 +1530,8 @@ pub trait Store: Send + Sync + 'static {
     ///   If its question is no longer pending, A2 applies inside the transaction.
     /// - **A8.** An `Answer` naming a non-blocking question: `INVALID_ARGUMENT` (the engine
     ///   turns such an answer into a message first). An `Answer` naming a `client_tool`
-    ///   question: `INVALID_ARGUMENT` (its result comes as a `ClientToolResult`).
+    ///   question: `INVALID_ARGUMENT` (its result comes as a `ClientToolResult`); one naming a
+    ///   `subagent` question: `INVALID_ARGUMENT` (only the engine closes it, A11).
     /// - **A9.** After a call that leaves the thread without a pending interrupt, F5 applies.
     /// - **A10.** The `plan` is called after everything else, and only when the call stored
     ///   something visible; it may be called once per try of the transaction and its result is
@@ -1450,10 +1566,17 @@ pub trait Store: Send + Sync + 'static {
     ///   requester never reads it. A dispatch step awaiting a blocking answer or with a
     ///   queued carrier of its own uses that same carrier for the non-blocking reply (C1),
     ///   in either answer order. A late reply cannot reopen a finished step. Any ordinary
-    ///   reader created for it carries no `dispatch_id`.
+    ///   reader created for it carries no `dispatch_id`. A queued run picked as the reader
+    ///   keeps its `continues`. At the finish of a step's run whose sub-agents' last result
+    ///   had reserved its carrier (C4), that carrier is the reader, and `queued` lists it once.
     /// - **C4.** The run that carries a stopped step on, or reads an answer, is picked or made
     ///   in the transaction that leaves it owed: this one (C1, C3), `expire_question` (X2), or
-    ///   `finish_run` (F3). There is no sweep that makes one later.
+    ///   `finish_run` (F3, F6). There is no sweep that makes one later. If the last result
+    ///   or expiry arrives while the parent runs, ordinary parents defer choosing a carrier
+    ///   until their finish. A dispatch reserves a dedicated carrier immediately and keeps
+    ///   its step with the asking run until that run finishes. Nothing carries on a
+    ///   step of a dispatch that has ended: no run is picked for it, and an expiry of one of
+    ///   its questions only expires the question (X2).
     /// - Also K1, K4, K5.
     fn record_input<'a>(
         &'a self,
@@ -1521,6 +1644,8 @@ pub trait Store: Send + Sync + 'static {
 
     /// Atomically apply input and reserve a response only for newly stored ordinary messages.
     /// Return the existing reservation for replayed messages and preserve its original agent.
+    /// `input.response_options` follows the same merge and dependency rules as `request_run`.
+    /// A tracked retry must specify the same options or the entire transaction rolls back.
     fn record_response<'a>(
         &'a self,
         input: ThreadInput,
@@ -1532,13 +1657,18 @@ pub trait Store: Send + Sync + 'static {
     /// Storage.md's row 중지.
     ///
     /// - **X1.** A stop is applied to a run like this: a running run gets
-    ///   `cancel_requested_at`; a queued run becomes `cancelled`; a run in any other status
-    ///   keeps it. In every case the run's pending questions (blocking or not) become
-    ///   `cancelled` and its calls in `awaiting_approval`, `awaiting_client` or `approved`
-    ///   become `cancelled`, and so does the call of every blocking question it closes,
+    ///   `cancel_requested_at`. A queued run becomes `cancelled`. If it is a sub-agent,
+    ///   the same write adds one immediately due [`SUBAGENT_OBSERVER`] row. A run in any
+    ///   other status keeps it. In every case the run's pending questions (blocking or not, a `subagent`
+    ///   one included) become `cancelled` and its calls in `awaiting_approval`,
+    ///   `awaiting_client`, `awaiting_subagent` or `approved` become `cancelled`, and so does
+    ///   the call of every blocking question it closes,
     ///   whichever run made the call. A stop reaches the step: `cancel(Run(r))` is applied to
     ///   `r`, to the run `r` continues, and to every run that continues `r`, one level each way
-    ///   for ordinary runs. Cancelling an active dispatch also cancels its queued carrier
+    ///   for ordinary runs. Follow the first continuation of each delegating run from `r`
+    ///   as far as `wait` follows its results, even across several delegations. Later readers
+    ///   of non-blocking replies do not extend that chain.
+    ///   Cancelling an active dispatch also cancels its queued carrier
     ///   after a partial answer. Stopping a carrier cancels the asking run's approved calls and
     ///   closes its other pending questions, and stopping the asking run stops its carrier.
     ///   `cancel(Run)` of a `merged` run is applied to the run it was merged into, followed
@@ -1572,13 +1702,14 @@ pub trait Store: Send + Sync + 'static {
     /// - **X2.** `expire_question` acts only on a pending question whose `expires_at` has
     ///   passed; otherwise `None`. The question becomes `expired`. Its tool call becomes
     ///   `expired` only when the question is blocking and the call is in the status that waits
-    ///   on that kind of question: `awaiting_client` for `ClientTool`, `awaiting_approval` for
-    ///   any other kind. Otherwise the call is left alone (the call of a question that does not
-    ///   wait, among others). If the question `gates_call`, the run that carries on is picked
-    ///   as in C1 (a new one inherits the asking run's request, `requested_by_name` included,
-    ///   with `client_tools: None`) and returned. If the last blocking question of a
-    ///   dispatch step expires without gating a call, an already reserved carrier becomes
-    ///   ready. Without such a carrier the dispatch fails.
+    ///   on that kind of question: `awaiting_client` for `ClientTool`, `awaiting_subagent` for
+    ///   `Subagent`, `awaiting_approval` for any other kind. Otherwise the call is left alone
+    ///   (the call of a question that does not wait, among others). If the question
+    ///   `gates_call`, or is the asking run's last pending `subagent` question, the run that
+    ///   carries on is picked as in C1 and C4 (a new one inherits the asking run's request,
+    ///   `requested_by_name` included, with `client_tools: None`) and returned. If the last
+    ///   blocking question of a dispatch step expires without picking a carrier, an already
+    ///   reserved carrier becomes ready. Without such a carrier the dispatch fails.
     /// - **X3.** Closed questions are told through the `plan` (`news`: `Closed`), called only
     ///   when a question was closed (once per try of the transaction, its result used at most
     ///   once), and F5 applies.
@@ -1607,14 +1738,18 @@ pub trait Store: Send + Sync + 'static {
     ///   `NotStartable(ThreadBusy)`, whichever process asks. A queued dispatch run must
     ///   also be the current ready step of its plan.
     /// - **O3.** A run does not start while its agent has a pending blocking question in the
-    ///   thread (`AgentWaitsForAnswer`); another agent's run starts.
+    ///   thread (`AgentWaitsForAnswer`); another agent's run starts. A pending `subagent`
+    ///   question is such a question: while its sub-agents work, none of the agent's runs in
+    ///   the thread starts, and a person's new message to the agent waits in its queued run,
+    ///   which carries the step on after the last result (A11, C1, C4).
     /// - **O4.** A run with `starts_after` does not start (`WaitsForRun`) while that run is
     ///   queued or running, or has a pending blocking question of any kind (approval, input,
-    ///   client tool, retry) whatever its status. It may start once neither holds.
+    ///   client tool, retry, subagent) whatever its status. It may start once neither holds.
     /// - **O5.** A run with `continues` has no `starts_after`, always.
     /// - `start_run` answers with the first of these that holds, in this order: the run (or
     ///   its thread) does not exist (W7, `RUN_NOT_FOUND`); it is not queued (`NotQueued`); its
-    ///   thread is archived or deleted (K5, `ThreadClosed`); O2 (`ThreadBusy`); O3
+    ///   thread or parent is archived or deleted (K5, `ThreadClosed`), its parent's
+    ///   `subagent` question is closed or past its deadline (`NotQueued`), O2 (`ThreadBusy`), O3
     ///   (`AgentWaitsForAnswer`); a dispatch reservation outside the ready step
     ///   (`NotQueued`); O4 (`WaitsForRun`).
     fn start_run<'a>(
@@ -1800,6 +1935,35 @@ pub trait Store: Send + Sync + 'static {
         post: PostQuestion,
     ) -> StoreFuture<'a, Fenced<PostedQuestion>>;
 
+    /// Parks a step's `delegate_task` calls while their sub-agents work (subagents.md "세워 두기").
+    ///
+    /// - **SP1.** `park_subagents` stores each question as a pending blocking `subagent`
+    ///   question asked by the run (`gates_call` false, `expires_at = now + expires_in`),
+    ///   moves its call from `pending` to `awaiting_subagent`, and appends the events, in one
+    ///   transaction. A `subagent` question of the same call that the thread has already is
+    ///   not written again, and its call is left as it is (a park made again after a lost
+    ///   reply). Only this method writes a `subagent` question: `finish_run` and
+    ///   `post_question` refuse one (`INVALID_ARGUMENT`).
+    /// - **SP2.** A question that is not `subagent`, is not blocking, has no tool call, has
+    ///   another id than its call's own (`QuestionId::for_call`) or no `expires_in`; a
+    ///   question whose id the thread has for anything but that call's `subagent` question; a
+    ///   call that is not in the thread, or that is not `pending`: `INVALID_ARGUMENT`, nothing
+    ///   written.
+    /// - **SP3.** In an archived thread, or when the run has been asked to stop
+    ///   (`cancel_requested_at`), each question is stored `cancelled` and its call becomes
+    ///   `cancelled`, as K6 or X1 would close them; the events are appended as given. The
+    ///   run's dispatch is cancelled, as a stop of the run would, with the run queued for it:
+    ///   a step whose `delegate_task` calls were closed does not succeed. F6 tells them at the
+    ///   run's finish.
+    ///
+    /// After `AlreadyApplied` (W2): nothing to read.
+    fn park_subagents<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        park: SubagentPark,
+    ) -> StoreFuture<'a, Fenced<()>>;
+
     /// Storage.md's row 쓰기 주기: every batch in one transaction and one round trip. One
     /// result per batch, in order.
     ///
@@ -1882,11 +2046,29 @@ pub trait Store: Send + Sync + 'static {
     ///   `finished_status` and `RunFinished::run` show the status written.
     /// - **F2.** A new blocking question with a tool call moves that call to `awaiting_client`
     ///   (kind `ClientTool`) or `awaiting_approval` (any other kind), from `pending` or
-    ///   `unknown`. A second question with the same id is refused (the whole finish fails).
+    ///   `unknown`. A second question with the same id is refused (the whole finish fails). A
+    ///   `subagent` question is refused (`INVALID_ARGUMENT`): only `park_subagents` writes one,
+    ///   and its call stays `awaiting_subagent` through the finish.
+    /// - **F6.** A finish with status `failed` or `cancelled` first closes this run's parked
+    ///   calls that are still open: each pending `subagent` question becomes `cancelled` and
+    ///   its `awaiting_subagent` call `cancelled`, so no parked call outlives a run that did
+    ///   not end well (the caller stops their sub-agents). The plan's `news` is then one
+    ///   `ThreadNews::Closed` (status `Cancelled`) for each `subagent` question of this run
+    ///   that is `cancelled`, in no set order: those this finish closed, those SP3 stored
+    ///   closed, and those a stop closed while this run ran, whose stop could not tell them
+    ///   (its news would have gone inside this run, before the run suspends them). The events
+    ///   the plan returns for them are appended in this run, after its terminal event.
+    ///   Nothing else is news here.
+    ///   An ordinary parent that already received every result or expiry chooses its
+    ///   carrier here on `succeeded` or `interrupted` (C4). A stop, failure or closed scope
+    ///   leaves a separate user request in its own queue without attaching it to the parent.
+    ///   The run's dispatch: a step whose run ends `succeeded` after the last result of its
+    ///   sub-agents came in (C4) goes on with the run that result reserved, which is returned
+    ///   in `queued`; when the dispatch ends with this finish, that reserved run is cancelled.
     /// - **F3.** If the agent has an answered non-blocking question that no run has read,
     ///   and the finishing status is `succeeded`, `finish_run` queues the run that reads it
     ///   (C3) and returns it in `queued`. A run that ends `failed`, `cancelled` or
-    ///   `interrupted` queues nothing: after `interrupted` the carrier reads the answer (P1),
+    ///   `interrupted` queues no reader for the answer. After `interrupted` the carrier reads it (P1),
     ///   after the other two the agent's next run does.
     /// - **F4.** No outbox row is written for a merged run; the run that merged it gets its
     ///   rows when it finishes.
@@ -2058,14 +2240,67 @@ pub trait Store: Send + Sync + 'static {
         thread_ids: &'a [ExecutionScope],
     ) -> StoreFuture<'a, Vec<ThreadHead>>;
 
-    /// The three conditions of an idle thread.
+    /// The four conditions of an idle thread: no run in progress, none startable, no observer
+    /// row untried, no `delegate_task` call waiting for its sub-agent.
     ///
     /// - **V2.** `thread_activity().observers_untried` is true while a finished run of the
     ///   thread has an outbox row with `attempt = 0` that is not abandoned.
+    /// - **V4.** `thread_activity().subagents_pending` is true while the thread has a pending
+    ///   `subagent` question.
     fn thread_activity<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ThreadActivity>;
 
+    /// A consistent read of retained runs, synchronous children and asynchronous tasks
+    /// in this conversation for this authenticated requester. Count an execution's
+    /// committed totals exactly once, regardless of task or instance reuse. Reads of an
+    /// unknown or deleted conversation and a requester with no runs return an empty view.
+    /// Custom stores may opt into this read by providing the same requester isolation.
+    fn thread_usage<'a>(
+        &'a self,
+        _thread: &'a crate::ThreadId,
+        _by: &'a Author,
+    ) -> StoreFuture<'a, ThreadUsage> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "this store does not support usage reports",
+            ))
+        })
+    }
+
+    /// A single task from the same view. A request for another person's task returns
+    /// the same error as a request for a missing task.
+    fn task_usage<'a>(
+        &'a self,
+        thread: &'a crate::ThreadId,
+        task_id: &'a str,
+        by: &'a Author,
+    ) -> StoreFuture<'a, TaskUsage> {
+        Box::pin(async move {
+            self.thread_usage(thread, by)
+                .await?
+                .tasks
+                .into_iter()
+                .find(|task| task.task_id == task_id)
+                .ok_or_else(|| Error::invalid_argument("unknown task"))
+        })
+    }
+
     /// Archives the thread: no run starts in it (K5).
-    fn archive_thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ()>;
+    ///
+    /// - **K6.** `archive_thread` also closes the thread's parked `delegate_task` calls: each pending
+    ///   `subagent` question becomes `cancelled` and its `awaiting_subagent` call `cancelled`,
+    ///   in the same write, with `ThreadNews::Closed` through the `plan`; the outcome lists
+    ///   them (`closed_questions`, `cancelled_calls`), so that the caller stops their
+    ///   sub-agents. No run is asked to stop. Archiving again closes what was parked since.
+    ///   The dispatch of a step that was parked is cancelled in the same write: nothing will
+    ///   carry that step on. The run queued for that dispatch (the carrier an answer had
+    ///   reserved for the step, C1) is cancelled with it and listed in `cancelled`.
+    ///   A queued ordinary carrier of a run that delegated is also cancelled and listed,
+    ///   including a carrier reserved by a partial answer while a child was working.
+    fn archive_thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome>;
 
     /// Marks the thread deleted and stops it like `cancel(Thread)`. Its contents go with
     /// [`purge_thread`](Self::purge_thread).
@@ -2085,11 +2320,24 @@ pub trait Store: Send + Sync + 'static {
     ///
     /// - **D1.** After `purge_thread` returns false the thread has nothing left but its row.
     ///   It removes, in this order, events, calls, outbox rows, model calls, compactions,
-    ///   questions, messages, runs and grants, each row counting toward `max_rows`, and clears
+    ///   questions, messages, runs, grants and teams, each row counting toward `max_rows`, and clears
     ///   the thread's `running_run` when it removes that run. A thread that exists and is not
     ///   deleted: `INVALID_ARGUMENT`. An unknown thread: `false`.
     /// - **G6.** Purging a deleted thread removes its grants; a grant for every thread stays
     ///   and its `question_id` becomes none.
+    /// - **D2.** A run requested with a [`SubagentParent`](crate::SubagentParent) goes in a
+    ///   standalone scope of its own (else `INVALID_ARGUMENT`), which `request_run` links to the
+    ///   parent's scope; it refuses the request with `THREAD_NOT_FOUND` when the parent's scope
+    ///   is unknown, `THREAD_ARCHIVED` when archived and `THREAD_DELETED` when deleted or
+    ///   purged. Before creating a child, the same transaction checks that the parent run's
+    ///   question still waits on this call and has time left (`QUESTION_NOT_PENDING` on
+    ///   failure). Replaying an existing admission follows R2. The parent scope link
+    ///   also covers private team journals. `purge_thread` and `purge_standalone` of
+    ///   the parent first close each linked scope (marked as a purged standalone operation, its
+    ///   runs stopped as X1 stops them), remove its contents within the same `max_rows`, and
+    ///   drop the link of one that is empty; they return true while a linked scope has
+    ///   contents, and only then remove the parent's own rows. A sub-agent's scope of a live
+    ///   parent stays; `purge_standalone` of its root removes it on its own.
     fn purge_thread<'a>(
         &'a self,
         scope: &'a ExecutionScope,
@@ -2116,6 +2364,11 @@ pub trait Store: Send + Sync + 'static {
     /// The root ID remains reserved. Returns true when another batch is needed. False
     /// means that there is no eligible work (missing, too recent, active, or fully purged).
     /// Custom stores may implement this optional retention operation.
+    ///
+    /// - **D2.** An operation is settled only with its sub-agents' scopes (each has no
+    ///   unfinished run, no pending question, no waiting call, no undelivered observer row, and
+    ///   no run finished at or after the cutoff); their contents go before its own, as
+    ///   `purge_thread` removes them.
     fn purge_standalone<'a>(
         &'a self,
         _root: &'a RunId,
@@ -2296,7 +2549,7 @@ mod tests {
         RunStatus::Merged,
     ];
 
-    const TOOL_CALL_STATUSES: [ToolCallStatus; 12] = [
+    const TOOL_CALL_STATUSES: [ToolCallStatus; 13] = [
         ToolCallStatus::Pending,
         ToolCallStatus::AwaitingApproval,
         ToolCallStatus::AwaitingClient,
@@ -2309,13 +2562,15 @@ mod tests {
         ToolCallStatus::Cancelled,
         ToolCallStatus::Expired,
         ToolCallStatus::Unknown,
+        ToolCallStatus::AwaitingSubagent,
     ];
 
-    const QUESTION_KINDS: [QuestionKind; 4] = [
+    const QUESTION_KINDS: [QuestionKind; 5] = [
         QuestionKind::Approval,
         QuestionKind::Input,
         QuestionKind::ClientTool,
         QuestionKind::Retry,
+        QuestionKind::Subagent,
     ];
 
     const QUESTION_STATUSES: [QuestionStatus; 4] = [
@@ -2335,7 +2590,8 @@ mod tests {
         Role::Activity,
     ];
 
-    // Each literal list is copied from the ENUM of `0001_init.sql`, in its order.
+    // Each literal list is copied from the ENUM of `0001_init.sql`, in its order, with the
+    // values `0008_subagents.sql` appends.
     #[test]
     fn sql_enums_are_spelled_as_in_the_schema() {
         spelled(
@@ -2369,6 +2625,7 @@ mod tests {
                 "cancelled",
                 "expired",
                 "unknown",
+                "awaiting_subagent",
             ],
         );
         spelled(
@@ -2387,7 +2644,7 @@ mod tests {
             &QUESTION_KINDS,
             QuestionKind::as_str,
             QuestionKind::parse,
-            &["approval", "input", "client_tool", "retry"],
+            &["approval", "input", "client_tool", "retry", "subagent"],
         );
         spelled(
             &QUESTION_STATUSES,
@@ -2599,6 +2856,7 @@ mod tests {
                 account_owner: Some(Author::user("2")),
                 remember: None,
                 authorization_fingerprint: None,
+                subagent: None,
             },
             status: QuestionStatus::Pending,
             answer: None,
@@ -2617,6 +2875,7 @@ mod tests {
         assert!(question(QuestionKind::Input, true).is_interrupt());
         assert!(question(QuestionKind::Retry, true).is_interrupt());
         assert!(!question(QuestionKind::ClientTool, true).is_interrupt());
+        assert!(!question(QuestionKind::Subagent, true).is_interrupt());
         assert!(!question(QuestionKind::Input, false).is_interrupt());
     }
 
@@ -2777,7 +3036,9 @@ mod tests {
                 .status(QuestionStatus::Pending)
                 .agent("assistant")
                 .tool_call("c-1")
-                .blocking(true),
+                .blocking(true)
+                .kind(QuestionKind::Subagent)
+                .run("r-1"),
             QuestionQuery {
                 scope: ExecutionScope::from("t-1"),
                 ids: Some(vec![QuestionId::from("q-1")]),
@@ -2785,6 +3046,8 @@ mod tests {
                 agent: Some(AgentKey::from("assistant")),
                 tool_call: Some(ToolCallId::from("c-1")),
                 blocking: Some(true),
+                kind: Some(QuestionKind::Subagent),
+                run: Some(RunId::from("r-1")),
             }
         );
         assert_eq!(
@@ -2825,6 +3088,12 @@ mod tests {
         let answer = Answer::approve("q-1");
         let result = ClientToolResult::new("c-1", "done");
         let message = Message::user("고마워요");
+        let delegated = SubagentResult {
+            tool_call_id: "c-2".into(),
+            status: ToolCallStatus::Succeeded,
+            message: Message::tool("c-2", "found"),
+            error: None,
+        };
         let tool = ToolSpec::builder("open_project")
             .description("Open a project.")
             .parameters(serde_json::json!({}))
@@ -2834,16 +3103,19 @@ mod tests {
                 .by(Author::user("1"))
                 .answers([answer.clone()])
                 .tool_results([result.clone()])
+                .subagent_results([delegated.clone()])
                 .messages([message.clone()])
                 .closed(ClosedQuestions::Skip)
                 .client_tool_timeout(Duration::from_secs(30))
                 .client_tools([tool.clone()]),
             ThreadInput {
                 submission: None,
+                response_options: None,
                 scope: ExecutionScope::from("t-1"),
                 by: Some(Author::user("1")),
                 answers: vec![answer],
                 tool_results: vec![result],
+                subagent_results: vec![delegated],
                 messages: vec![message],
                 question_messages: BTreeMap::new(),
                 closed: ClosedQuestions::Skip,

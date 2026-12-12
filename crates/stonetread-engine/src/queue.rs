@@ -234,11 +234,14 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
         requested_by,
         messages: request.messages,
         request: StoredRunRequest {
+            team: None,
             dispatch_id: None,
             client_tools: request.client_tools,
             skills: request.skills,
             output_speed: request.output_speed,
             requested_by_name,
+            // Only the engine marks a sub-agent's run.
+            subagent_parent: None,
         },
         starts_after: request.starts_after,
     };
@@ -450,7 +453,9 @@ fn own(inner: &Arc<Inner>, record: &RunRecord, sent: Instant) -> (RunSignals, Ru
     inner
         .lease
         .hold(key.0.clone(), record.attempt, signals.clone());
-    (signals, RunPort::new(key, inner.writer.clone()))
+    let port = RunPort::new(key, inner.writer.clone())
+        .for_subagent(record.request.subagent_parent.is_some());
+    (signals, port)
 }
 
 /// Runs the body on its own task, and what follows its end on a supervising one.
@@ -479,6 +484,7 @@ fn spawn_body(
         signals: signals.clone(),
         settings: inner.settings.clone(),
         store: StoreReads::new(inner.store.clone()),
+        engine: Arc::downgrade(inner),
     };
     let Some(body) = inner
         .body
@@ -603,7 +609,7 @@ async fn finish_run(
         // written as `Cancelled` by the store, in the finishing transaction (core F1, 7B.G10).
         port.hurry();
     }
-    complete_finish(inner, &mut finish);
+    complete_finish(inner, port, &mut finish);
     close_owed(inner, key, port, &mut finish).await;
     let accounting = RefusedUsage::of(&finish);
     match port.finish(finish).await {
@@ -655,7 +661,7 @@ async fn finish_refused(
         refusal.code().as_str(),
         refusal.message()
     )));
-    complete_finish(inner, &mut finish);
+    complete_finish(inner, port, &mut finish);
     close_owed(inner, key, port, &mut finish).await;
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, key, finished, place).await,
@@ -752,13 +758,17 @@ async fn owed_closings(
 
 /// What the lifecycle sets on every finish: the observers, their hold and the client tool
 /// clock (core F1, F5), and an error for a failure that came without one.
-fn complete_finish(inner: &Arc<Inner>, finish: &mut RunFinish) {
+fn complete_finish(inner: &Arc<Inner>, port: &RunPort, finish: &mut RunFinish) {
     if finish.status == RunStatus::Failed && finish.error.is_none() {
         // A body that fails gives its error; without one, the row and the terminal event say
         // the same thing (see the report's open questions).
         finish.error = Some(Error::internal(plans::failed_without_error()));
     }
     finish.observers = inner.observers.names();
+    if port.is_subagent() {
+        // A sub-agent's end goes to its parent (subagents.md "결과 전달").
+        finish.observers.push(crate::subagents::OBSERVER.to_owned());
+    }
     finish.observer_hold = OBSERVER_HOLD;
     finish.client_tool_timeout = inner.settings.client_tool_timeout;
 }
@@ -773,12 +783,34 @@ async fn after_finish(inner: &Arc<Inner>, key: &Key, finished: RunFinished, plac
     // The status the store wrote, which is `Cancelled` also when a stop that crossed engines
     // reached the finish's own transaction (core F1, 7B.G10). After a cancelled finish the stop
     // is applied again to close any question a tool posted during the grace period.
-    let stopped = finished.run.status == RunStatus::Cancelled;
-    if stopped && let Err(error) = inner.questions.cancel(CancelTarget::Run(run.clone())).await {
-        tracing::warn!(%error, run = %run.run_id, "a stop could not be applied again after the finish");
+    if let Some(team) = &finished.run.request.team {
+        crate::team::kick(inner, &team.root);
+    }
+    let status = finished.run.status;
+    let mut closed = Vec::new();
+    if status == RunStatus::Cancelled && finished.run.request.team.is_none() {
+        match inner.questions.cancel(CancelTarget::Run(run.clone())).await {
+            Ok(outcome) => closed = outcome.closed_questions,
+            Err(error) => {
+                tracing::warn!(%error, run = %run.run_id, "a stop could not be applied again after the finish");
+            }
+        }
+    }
+    // A run that did not end well left no call parked: its finish closed them (core F6), and
+    // nothing carries them on, so their sub-agents are stopped. The runs that continue it are
+    // not: one may hold a person's new message.
+    if matches!(status, RunStatus::Cancelled | RunStatus::Failed) {
+        Box::pin(crate::subagents::stop_children(
+            inner,
+            crate::subagents::Stopped::Ended(&run),
+            &closed,
+        ))
+        .await;
     }
     inner.notify();
-    inner.observers.deliver_finished(&run);
+    inner
+        .observers
+        .deliver_finished(&run, finished.run.request.subagent_parent.is_some());
     start_next(inner, &run.scope, finished.queued).await;
 }
 
@@ -898,7 +930,7 @@ async fn take_over(inner: &Arc<Inner>, run: &RunRef) {
             .await;
         return;
     }
-    taken_over(inner, record, sent, place).await;
+    Box::pin(taken_over(inner, record, sent, place)).await;
 }
 
 /// One line at info for each run taken over: why is `handed over` when
@@ -1063,7 +1095,7 @@ async fn too_many_attempts(
             allowed_by: None,
         })
         .collect();
-    complete_finish(inner, &mut finish);
+    complete_finish(inner, port, &mut finish);
     close_owed(inner, &key, port, &mut finish).await;
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, &key, finished, place).await,
@@ -1090,6 +1122,7 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) {
     sweep_startable(inner).await;
     sweep_takeovers(inner).await;
     sweep_expiry(inner).await;
+    crate::team::sweep(inner).await;
     sweep_pruning(inner).await;
 }
 
@@ -1197,6 +1230,15 @@ async fn sweep_expiry(inner: &Arc<Inner>) {
             .record(inner.questions.expire(&scope, &question_id).await)
         {
             Ok(Some(expired)) => {
+                // An expired sub-agent is asked to stop; its late result is dropped (subagents.md
+                // "기한").
+                if expired.question.kind == stonetread_core::QuestionKind::Subagent
+                    && let Some(call) = &expired.question.tool_call_id
+                {
+                    let child =
+                        crate::subagents::child_run_id(&scope, &expired.question.run_id, call);
+                    crate::subagents::stop_child(inner, &child).await;
+                }
                 if let Some(continued) = expired.continued {
                     start_continued(inner, vec![continued]).await;
                 }

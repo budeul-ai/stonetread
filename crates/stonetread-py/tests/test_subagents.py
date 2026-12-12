@@ -1,0 +1,276 @@
+"""Subagent declarations, private journals and task controls through the installed wheel."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+
+from stonetread import (
+    Agent, Collaboration, FinishedRun, InvalidArgumentError, MemoryStore, Message, MysqlStore,
+    RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskSnapshot, TeamLink, ToolContext, tool,
+)
+from support.wait import wait_until
+from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, observers_delivered
+
+
+def test_subagent_declarations_roundtrip_and_are_validated() -> None:
+    worker = Subagent("worker", "Check a fact.", timeout=timedelta(minutes=1))
+    reviewer = Subagent("reviewer", "Review the draft.", context="conversation")
+    agent = Agent("lead", model="scripted", subagents=[worker, reviewer])
+    assert agent.subagents == [worker, reviewer]
+    assert (worker.key, worker.description, worker.timeout, worker.context) == (
+        "worker", "Check a fact.", 60.0, "task",
+    )
+    assert reviewer.context == "conversation" and reviewer.timeout is None
+    with pytest.raises(TypeError, match="Subagent"):
+        Agent("lead", model="scripted", subagents=["worker"])  # type: ignore[list-item]
+    with pytest.raises(InvalidArgumentError):
+        Agent("lead", model="scripted", subagents=[worker, worker])
+    with pytest.raises(InvalidArgumentError):
+        Agent("lead", model="scripted", subagents=[Subagent("worker", "Search.", timeout=0)])
+    with pytest.raises(InvalidArgumentError):
+        Subagent("worker", "Search.", context="unknown")  # type: ignore[arg-type]
+
+
+async def delegate(store: MemoryStore | MysqlStore) -> None:
+    started: list[RunStart] = []
+    parent: list[SubagentParent | None] = []
+    finished: list[FinishedRun] = []
+
+    def observe(runtime: Runtime, run: FinishedRun) -> None:
+        finished.append(run)
+
+    def track(start: RunStart) -> None:
+        started.append(start)
+
+    @tool
+    async def evidence(ctx: ToolContext) -> str:
+        """Look up supporting evidence."""
+        parent.append(ctx.subagent_parent)
+        return "42"
+
+    model = ScriptedProvider().script("lead", [
+        Call("delegate_task", {"agent": "worker", "task": "Check fact."}), Text("Checked."),
+    ])
+    pause = Pause()
+    model.script("worker", [Reply(Call("evidence")).pause_after(0, pause), Text("Verified.")])
+    async with asyncio.timeout(30), Runtime(
+        store=store, model_providers=[model], agents=[
+            Agent("lead", model="scripted:lead", subagents=[
+                Subagent("worker", "Check facts.", context="conversation"),
+            ]),
+            Agent("worker", model="scripted:worker", tools=[evidence], context_sources=[track]),
+        ],
+        observers={"history": observe}, subagent_timeout=60, max_subagents_per_step=2,
+        flush_interval=0.002,
+    ) as rt:
+        handle = await rt.run("t", "lead", messages=[Message.user("Check.", author="user:sam")])
+        try:
+            await pause.entered()
+            state = await rt.thread_activity("t")
+            assert state.subagents_pending and not state.is_idle()
+            [pending] = await rt.subagent_runs("t")
+            assert pending.agent == "worker" and pending.status == "running"
+            assert pending.parent == handle.run_ref
+            assert pending.run.thread_id is None
+        finally:
+            pause.release()
+        assert (await handle.wait()).text == "Checked."
+        await observers_delivered(rt)
+        [done] = await rt.subagent_runs("t")
+        assert done.run == pending.run and done.status == "succeeded"
+        assert (await rt.thread_activity("t")).is_idle()
+        journal = await rt.run_messages(done.run)
+        assert journal[-1].text == "Verified."
+        assert journal[0].role == "developer" and "Check." in journal[0].text
+        with pytest.raises(InvalidArgumentError):
+            await rt.run_messages(handle)
+        [child] = [item for item in finished if item.agent == "worker"]
+        [start] = started
+        origin = child.subagent_parent
+        assert origin and start.subagent_parent == origin and parent == [origin]
+        assert origin.run == done.parent and origin.tool_call_id == done.tool_call_id
+        assert origin.context == "conversation"
+        assert all(item.subagent_parent is None for item in finished if item.agent == "lead")
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_delegate_memory() -> None:
+    await delegate(MemoryStore())
+
+
+@pytest.mark.asyncio
+@pytest.mark.mysql
+async def test_delegate_mysql(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await delegate(store)
+
+
+def test_collaboration_is_opt_in_with_tree_limits() -> None:
+    assert Agent("lead", model="scripted").collaboration is None
+    policy = Collaboration(peer_messaging=True, shared_tasks=True, max_tasks=4, max_depth=2,
+                           max_messages=10, max_steps=30)
+    agent = Agent("lead", model="scripted", collaboration=policy)
+    assert agent.collaboration == policy
+    assert policy.peer_messaging and policy.shared_tasks
+    assert (policy.max_tasks, policy.max_depth, policy.max_messages, policy.max_steps) == (4, 2, 10, 30)
+    with pytest.raises(TypeError):
+        Collaboration(max_depth=True)
+    with pytest.raises(InvalidArgumentError):
+        Agent("lead", model="scripted", collaboration=Collaboration(max_tasks=0))
+
+
+async def collaborate(store: MemoryStore | MysqlStore) -> None:
+    links: list[TeamLink | None] = []
+
+    @tool
+    async def outline(ctx: ToolContext) -> str:
+        """Make the outline while the researcher checks the sources."""
+        links.append(ctx.team)
+        return "outline ready"
+
+    pause = Pause()
+    model = ScriptedProvider().script("lead", [
+        Call("spawn_agent", {"agent": "researcher", "task": "Check figures."}),
+        Call("outline"),
+        Call("wait_agent", {"tasks": [], "mode": "all", "timeout_ms": 30000}),
+        Text("Report done."),
+    ]).script("researcher", [
+        Reply.text("Figures verified.").pause_after(0, pause),
+    ]).script("calendar", [Text("Monday.")])
+    lead = Agent("lead", model="scripted:lead", tools=[outline], collaboration=Collaboration(),
+                 subagents=[Subagent("researcher", "Check sources.")])
+
+    def host() -> Runtime:
+        return Runtime(
+            store=store, model_providers=[model], flush_interval=0.002, agents=[
+                lead, Agent("researcher", model="scripted:researcher"),
+                Agent("calendar", model="scripted:calendar", collaboration=Collaboration()),
+            ],
+        )
+
+    async with asyncio.timeout(40), host() as rt:
+        report = await rt.start_task("thread", "lead", "Annual report.", by="user:sam", request_id="r1")
+        assert isinstance(report, TaskHandle) and report.thread_id == "thread"
+        try:
+            await pause.entered()
+            await wait_until(lambda: links, timeout=10)
+            [link] = links
+            assert link and link.thread_id == "thread" and link.task_id == link.root_id == report.id
+            assert link.instance_id == (await report.snapshot()).instance_id
+            another = await rt.start_task("thread", "calendar", "Meeting?", by="user:sam", request_id="r2")
+            assert another.id != report.id
+            assert (await another.wait()).result == "Monday."
+            await rt.cancel_foreground("thread")
+            assert (await report.snapshot()).status in ("running", "waiting")
+            with pytest.raises(InvalidArgumentError):
+                await rt.task_handle("different", report.id)
+            [child] = [task for task in await rt.tasks("thread") if task.parent_id == report.id]
+            assert child.root_id == report.id and child.agent == "researcher"
+            assert child.instruction == "Check figures."
+        finally:
+            pause.release()
+        result = await report.wait()
+        assert isinstance(result, TaskSnapshot) and result.status == "completed"
+        assert result.result == "Report done." and result.error is None
+        assert result.requested_by == "user:sam" and result.parent_id is None
+        assert result.is_terminal() and result.input_tokens >= 0 and result.output_tokens >= 0
+        assert any("Figures verified." in m.text for m in model.requests_for("lead")[-1].messages)
+
+    async with host() as restored:
+        handle = await restored.task_handle("thread", report.id)
+        assert (await handle.snapshot()) == result
+        replay = await restored.start_task("thread", "lead", "Annual report.", by="user:sam", request_id="r1")
+        assert replay.id == report.id and (await replay.wait()) == result
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_independent_tasks_memory() -> None:
+    await collaborate(MemoryStore())
+
+
+@pytest.mark.asyncio
+@pytest.mark.mysql
+async def test_independent_tasks_mysql(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await collaborate(store)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_wait_does_not_stop_task_and_steering_is_addressed() -> None:
+    pause = Pause()
+    model = ScriptedProvider([Reply(Call("list_agents")).pause_after(0, pause), Text("Revised.")])
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), model_providers=[model], flush_interval=0.002,
+        agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
+    ) as rt:
+        task = await rt.start_task("thread", "lead", "Review.", by="user:sam", request_id="req-1")
+        try:
+            await pause.entered()
+            waiter = asyncio.create_task(task.wait())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert not (await task.snapshot()).is_terminal()
+            with pytest.raises(InvalidArgumentError):
+                await task.steer("Only 2025.", by="user:other", message_id="m2")
+            await task.steer("Only 2025.", by="user:sam", message_id="m2")
+            await task.steer("Only 2025.", by="user:sam", message_id="m2")
+            with pytest.raises(InvalidArgumentError):
+                await task.steer("Only 2024.", by="user:sam", message_id="m2")
+        finally:
+            pause.release()
+        assert (await task.wait()).result == "Revised."
+        assert sum(m.text.count("Only 2025.") for m in model.requests[-1].messages) == 1
+        stopped = Pause()
+        model.queue(Reply.text("unused").pause_after(0, stopped))
+        other = await rt.start_task("thread", "lead", "Stop me.", by="user:sam", request_id="req-2")
+        try:
+            await stopped.entered()
+            await other.cancel()
+            assert (await other.wait()).status == "cancelled"
+        finally:
+            stopped.release()
+        assert (await task.snapshot()).status == "completed"
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_chat_launch_and_task_watch() -> None:
+    model = ScriptedProvider().script("chat", [
+        Call("start_task", {"instruction": "Collect the notes."}), Text("Started."),
+    ]).script("research", [Text("Private result.")])
+    agent = Agent("chat", model="scripted:chat", background_agent="research")
+    assert agent.background_agent == "research"
+    async with asyncio.timeout(25), Runtime(
+        store=MemoryStore(), model_providers=[model], flush_interval=0.002,
+        agents=[agent, Agent("research", model="scripted:research", collaboration=Collaboration())],
+    ) as rt:
+        updates = rt.watch_tasks("room", by="user:sam")
+        try:
+            assert await anext(updates) == []
+            answer = await rt.run("room", "chat", requested_by="user:sam",
+                                  messages=[Message.user("Help me", author="user:sam")])
+            assert (await answer.wait()).text == "Started."
+            async for jobs in updates:
+                assert len(jobs) == 1
+                if jobs[0].is_terminal():
+                    assert jobs[0].result == "Private result."
+                    break
+            else:
+                pytest.fail("the watch closed before completion")
+        finally:
+            await updates.aclose()
+        other = rt.watch_tasks("room", by="user:other")
+        try:
+            assert await anext(other) == []
+        finally:
+            await other.aclose()
+    model.assert_done()

@@ -149,7 +149,7 @@ pub async fn k1_stopping_or_closing_an_unknown_thread_is_thread_not_found(h: &Ha
         ErrorCode::ThreadNotFound
     );
     assert_eq!(
-        code(h.store.archive_thread(&unknown).await),
+        code(h.store.archive_thread(&unknown, &quiet).await),
         ErrorCode::ThreadNotFound
     );
     assert_eq!(
@@ -328,7 +328,10 @@ pub async fn k4_the_same_id_may_be_stored_once_for_each_agent(h: &Harness) {
 /// K5: an archived thread refuses `request_run` and `record_input` with `THREAD_ARCHIVED`.
 pub async fn k5_an_archived_thread_refuses_requests_and_input(h: &Harness) {
     queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
-    h.store.archive_thread(&thread("t-1")).await.unwrap();
+    h.store
+        .archive_thread(&thread("t-1"), &quiet)
+        .await
+        .unwrap();
     let refused = h
         .store
         .request_run(new_run("t-1", "r-2", AGENT, Some(KIM)), &quiet)
@@ -344,7 +347,10 @@ pub async fn k5_an_archived_thread_refuses_requests_and_input(h: &Harness) {
 /// K5: an archived thread starts no run, and offers none to start.
 pub async fn k5_an_archived_thread_starts_no_run(h: &Harness) {
     queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
-    h.store.archive_thread(&thread("t-1")).await.unwrap();
+    h.store
+        .archive_thread(&thread("t-1"), &quiet)
+        .await
+        .unwrap();
     let before = run(h, "t-1", "r-1").await;
     let thread_before = h.store.thread(&thread("t-1")).await.unwrap();
     let outcome = h

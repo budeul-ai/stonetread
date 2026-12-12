@@ -289,6 +289,13 @@ pub(crate) fn judge_answer<R>(
             answer.question_id
         )));
     }
+    if question.kind == QuestionKind::Subagent {
+        // A8: only the engine closes it, with the sub-agent's result (A11).
+        return Err(Error::invalid_argument(format!(
+            "question `{}` waits for a sub-agent's result, not an answer",
+            answer.question_id
+        )));
+    }
     crate::checks::answer_fits(question.kind, answer)?;
     if let stonetread_core::AnswerKind::Reply(value) = &answer.kind
         && let Some(schema) = &question.body.response_schema
@@ -418,6 +425,95 @@ pub(crate) fn takes_result(result_seq: Option<u64>, status: ToolCallStatus) -> b
     result_seq.is_none() && status == ToolCallStatus::AwaitingClient
 }
 
+/// A6: a client's result never reaches a call that waits for its sub-agent (A11): it is
+/// refused as if the call were not there.
+pub(crate) fn refuse_client_result(call: &ToolCallId, status: ToolCallStatus) -> Result<()> {
+    if status == ToolCallStatus::AwaitingSubagent {
+        return Err(Error::new(
+            ErrorCode::ToolCallNotFound,
+            format!("tool call `{call}` waits for a sub-agent: only the engine gives its result"),
+        ));
+    }
+    Ok(())
+}
+
+/// C4: a running dispatch step owns a dedicated reservation that can be discarded on
+/// failure. An ordinary run can share the queue with a new user request, so it defers
+/// choosing its carrier until it has a successful or interrupted finish.
+pub(crate) fn can_reserve_for_result(run: &RunRecord) -> bool {
+    run.status != RunStatus::Running || run.request.dispatch_id.is_some()
+}
+
+/// F6: collect terminal news and decide whether all results arrived before this finish.
+/// Only ordinary parents can owe a deferred reservation, including after early expiry.
+pub(crate) fn subagent_finish<'a>(
+    run: &RunRecord,
+    status: RunStatus,
+    scope_closed: bool,
+    parked: impl Iterator<Item = &'a QuestionRecord>,
+) -> (Vec<ThreadNews>, bool) {
+    let mut stopped = Vec::new();
+    let mut has_results = false;
+    let mut pending = false;
+    for question in parked {
+        match question.status {
+            QuestionStatus::Cancelled => stopped.push(ThreadNews::Closed {
+                question: question.to_pending(),
+                status: QuestionStatus::Cancelled,
+            }),
+            QuestionStatus::Pending => pending = true,
+            QuestionStatus::Answered | QuestionStatus::Expired => has_results = true,
+        }
+    }
+    let resume = has_results
+        && !pending
+        && stopped.is_empty()
+        && !scope_closed
+        && run.cancel_requested_at.is_none()
+        && run.request.dispatch_id.is_none()
+        && matches!(status, RunStatus::Succeeded | RunStatus::Interrupted);
+    (stopped, resume)
+}
+
+/// A11: what a sub-agent's result must be before anything is stored: a tool message for its
+/// call, and a status the call can end in.
+pub(crate) fn check_subagent_result(result: &stonetread_core::SubagentResult) -> Result<()> {
+    if !matches!(
+        result.status,
+        ToolCallStatus::Succeeded | ToolCallStatus::Failed | ToolCallStatus::Cancelled
+    ) {
+        return Err(Error::invalid_argument(format!(
+            "a sub-agent's result for `{}` cannot leave the call `{}`",
+            result.tool_call_id,
+            result.status.as_str()
+        )));
+    }
+    if result.message.role != stonetread_core::Role::Tool
+        || result.message.tool_call_id.as_ref() != Some(&result.tool_call_id)
+    {
+        return Err(Error::invalid_argument(format!(
+            "a sub-agent's result for `{}` must be a tool message for that call",
+            result.tool_call_id
+        )));
+    }
+    // The result's id is the server's, so no client message can have taken it.
+    if !result.message.id.as_str().starts_with("st-msg-") {
+        return Err(Error::invalid_argument(format!(
+            "a sub-agent's result for `{}` must have a server message id, not `{}`",
+            result.tool_call_id, result.message.id
+        )));
+    }
+    Ok(())
+}
+
+/// A11: the call has no `subagent` question to close.
+pub(crate) fn no_subagent_call(call: &ToolCallId, scope: &ExecutionScope) -> Error {
+    Error::new(
+        ErrorCode::ToolCallNotFound,
+        format!("tool call `{call}` of `{scope}` gave no sub-agent a task"),
+    )
+}
+
 /// A6: the tool message of a client tool's result, under the screen's id when it gave one; no
 /// author, no run.
 pub(crate) fn result_message(result: ClientToolResult) -> Message {
@@ -430,6 +526,8 @@ pub(crate) fn result_message(result: ClientToolResult) -> Message {
 
 /// The first copy of an ordinary input is authoritative even if another screen echoes it.
 /// Hidden per-agent context is intentionally deduplicated across runs of the same agent.
+/// `from_run`: written by a run, or by the engine's own input (a sub-agent's result, A11), which
+/// may use the server's reserved ids.
 pub(crate) fn check_message_owner(
     incoming: &Message,
     from_run: bool,
@@ -490,8 +588,19 @@ pub(crate) fn response_candidate(
         run_id_given: false,
         requested_by: Some(by.clone()),
         messages: Vec::new(),
-        starts_after: None,
+        starts_after: input
+            .response_options
+            .as_deref()
+            .and_then(|options| options.starts_after.clone()),
         request: StoredRunRequest {
+            skills: input
+                .response_options
+                .as_deref()
+                .map_or_default(|options| options.skills.clone()),
+            output_speed: input
+                .response_options
+                .as_deref()
+                .and_then(|options| options.output_speed),
             client_tools: Some(tools.clone()),
             requested_by_name: by.display_name().map(str::to_owned),
             ..StoredRunRequest::default()

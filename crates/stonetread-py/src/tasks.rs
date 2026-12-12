@@ -1,0 +1,173 @@
+//! The collaboration settings, durable task handles and task snapshots.
+
+use pyo3::prelude::*;
+use pyo3::types::{PyList, PyTuple};
+use stonetread::{Collaboration, TaskHandle, TaskSnapshot};
+
+use crate::convert::{self, Record};
+use crate::errors;
+
+/// Opt-in task tools and limits for one tree, checked when the parent agent is built.
+#[pyclass(frozen, module = "stonetread", eq, name = "Collaboration")]
+#[derive(PartialEq)]
+pub(crate) struct PyCollaboration {
+    pub(crate) value: Collaboration,
+}
+
+#[pymethods]
+impl PyCollaboration {
+    #[new]
+    #[pyo3(signature = (*, peer_messaging=false, shared_tasks=false,
+        max_tasks=None, max_messages=None, max_depth=None, max_steps=None))]
+    fn new(
+        peer_messaging: bool,
+        shared_tasks: bool,
+        #[pyo3(from_py_with = convert::numeric)] max_tasks: Option<u32>,
+        #[pyo3(from_py_with = convert::numeric)] max_messages: Option<u32>,
+        #[pyo3(from_py_with = convert::numeric)] max_depth: Option<u32>,
+        #[pyo3(from_py_with = convert::numeric)] max_steps: Option<u32>,
+    ) -> Self {
+        let mut value = Collaboration::new()
+            .peer_messaging(peer_messaging)
+            .shared_tasks(shared_tasks);
+        if let Some(limit) = max_tasks {
+            value = value.max_tasks(limit);
+        }
+        if let Some(limit) = max_messages {
+            value = value.max_messages(limit);
+        }
+        if let Some(limit) = max_depth {
+            value = value.max_depth(limit);
+        }
+        if let Some(limit) = max_steps {
+            value = value.max_steps(limit);
+        }
+        Self { value }
+    }
+
+    #[getter]
+    fn peer_messaging(&self) -> bool {
+        self.value.peer_messaging
+    }
+
+    #[getter]
+    fn shared_tasks(&self) -> bool {
+        self.value.shared_tasks
+    }
+
+    #[getter]
+    fn max_tasks(&self) -> u32 {
+        self.value.max_tasks
+    }
+
+    #[getter]
+    fn max_messages(&self) -> u32 {
+        self.value.max_messages
+    }
+
+    #[getter]
+    fn max_depth(&self) -> u32 {
+        self.value.max_depth
+    }
+
+    #[getter]
+    fn max_steps(&self) -> u32 {
+        self.value.max_steps
+    }
+}
+
+/// A durable task reference. Dropping a handle or cancelling a wait leaves the task running.
+#[pyclass(frozen, module = "stonetread", name = "TaskHandle")]
+pub(crate) struct PyTaskHandle {
+    inner: TaskHandle,
+}
+
+#[pymethods]
+impl PyTaskHandle {
+    #[getter]
+    fn thread_id(&self) -> &str {
+        self.inner.thread_id().as_str()
+    }
+
+    #[getter]
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        errors::coroutine(
+            py,
+            async move { Ok(task.snapshot().await?) },
+            snapshot_to_py,
+        )
+    }
+
+    fn wait<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        errors::coroutine(py, async move { Ok(task.wait().await?) }, snapshot_to_py)
+    }
+
+    /// Deliver another instruction to this task. Retry with the original message id.
+    #[pyo3(signature = (message, *, by, message_id))]
+    fn steer<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = convert::text_arg)] message: String,
+        by: &Bound<'py, PyAny>,
+        message_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.steer(&by, &message_id, &message).await?) },
+            errors::none,
+        )
+    }
+
+    /// Stop this task and its descendants.
+    fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        errors::coroutine(py, async move { Ok(task.cancel().await?) }, errors::none)
+    }
+}
+
+pub(crate) fn handle_to_py(py: Python<'_>, inner: TaskHandle) -> PyResult<Bound<'_, PyAny>> {
+    Ok(Bound::new(py, PyTaskHandle { inner })?.into_any())
+}
+
+fn snapshot_to_py(py: Python<'_>, snapshot: TaskSnapshot) -> PyResult<Bound<'_, PyAny>> {
+    Record::new(py)
+        .set("id", snapshot.id)?
+        .set("root_id", snapshot.root_id)?
+        .set("instance_id", snapshot.instance_id)?
+        .set("parent_id", snapshot.parent_id)?
+        .set("requested_by", snapshot.requested_by)?
+        .set("agent", snapshot.agent)?
+        .set("instruction", snapshot.instruction)?
+        .set("status", convert::serialized(py, &snapshot.status)?)?
+        .set("result", snapshot.result)?
+        .set("error", snapshot.error)?
+        .set("progress", PyTuple::new(py, snapshot.progress)?)?
+        .set("input_tokens", snapshot.input_tokens)?
+        .set("output_tokens", snapshot.output_tokens)?
+        .build("TaskSnapshot")
+}
+
+pub(crate) fn snapshots_to_py(
+    py: Python<'_>,
+    snapshots: Vec<TaskSnapshot>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let list = PyList::empty(py);
+    for snapshot in snapshots {
+        list.append(snapshot_to_py(py, snapshot)?)?;
+    }
+    Ok(list.into_any())
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyCollaboration>()?;
+    m.add_class::<PyTaskHandle>()?;
+    Ok(())
+}

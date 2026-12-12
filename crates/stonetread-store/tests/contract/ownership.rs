@@ -232,7 +232,10 @@ pub async fn start_run_answers_with_the_first_check_that_holds(h: &Harness) {
         try_start(h, "t-1", "r-3").await,
         not_startable(NotStartable::NotQueued)
     );
-    h.store.archive_thread(&thread("t-1")).await.unwrap();
+    h.store
+        .archive_thread(&thread("t-1"), &quiet)
+        .await
+        .unwrap();
     assert_eq!(
         try_start(h, "t-1", "r-2").await,
         not_startable(NotStartable::ThreadClosed)
@@ -623,7 +626,10 @@ pub async fn o9_startable_runs_lists_only_runs_that_could_start(h: &Harness) {
     follows.starts_after = Some("r-1".into());
     h.store.request_run(follows, &quiet).await.unwrap();
     queued(h, "closed", "r-1", AGENT, Some(KIM)).await;
-    h.store.archive_thread(&thread("closed")).await.unwrap();
+    h.store
+        .archive_thread(&thread("closed"), &quiet)
+        .await
+        .unwrap();
     queued(h, "free", "r-1", AGENT, Some(KIM)).await;
 
     let listed = h.store.startable_runs(10).await.unwrap();

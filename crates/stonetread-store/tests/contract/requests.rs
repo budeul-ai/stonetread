@@ -455,6 +455,91 @@ pub async fn atomic_response_reservation(h: &Harness) {
     assert_eq!(messages(h, "t-1").await.len(), 2);
 }
 
+/// The response options and the receipt belong to the same transaction as the input.
+pub async fn configured_response_replays_and_rolls_back_on_conflict(h: &Harness) {
+    use super::build::runs;
+    use stonetread_core::{AguiRunOptions, OutputSpeed, ResponseSubmission, ThreadInput};
+
+    let scope = "atomic-options";
+    let speed = OutputSpeed::chars_per_sec(12);
+    let options = AguiRunOptions::new()
+        .skills(["brief", "formal", "brief"])
+        .output_speed(speed);
+    let post = |message: &str, options: AguiRunOptions| {
+        let mut request = ThreadInput::new(scope)
+            .by(KIM)
+            .messages([said(message, "Please summarize")])
+            .client_tools([])
+            .response_options(options);
+        request.submission = Some(ResponseSubmission {
+            user_ids: vec![message.into()],
+            ..ResponseSubmission::default()
+        });
+        request
+    };
+    let recorder = Recorder::default();
+    let plan = recorder.news();
+    // The missing predecessor is checked after staging the new message.
+    let invalid = post("message", options.clone().starts_after("missing"));
+    let err = h
+        .store
+        .record_response(invalid, AGENT.into(), "wire".into(), &plan)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::RunNotFound);
+    none(&messages(h, scope).await);
+    none(&events(h, scope).await);
+    none(&runs(h, scope).await);
+
+    // Both workers race to submit the corrected request, including the same wire ID.
+    let request = post("message", options.clone());
+    let (first, second) = tokio::join!(
+        h.store
+            .record_response(request.clone(), AGENT.into(), "wire".into(), &plan),
+        h.second
+            .record_response(request, AGENT.into(), "wire".into(), &plan),
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_ne!(first.response_run.is_some(), second.response_run.is_some());
+    assert_eq!(first.request_runs, ["wire"]);
+    assert_eq!(second.request_runs, first.request_runs);
+    let reserved = run(h, scope, "wire").await;
+    assert_eq!(reserved.request.skills, ["brief", "formal"]);
+    assert_eq!(reserved.request.output_speed, Some(speed));
+    let before = events(h, scope).await;
+    for (wire, message, changed) in [
+        ("wire", "message", options.clone().skill("changed")),
+        (
+            "alias",
+            "message",
+            options.clone().output_speed(OutputSpeed::Unlimited),
+        ),
+        ("wire", "extra", options.clone()),
+    ] {
+        let err = h
+            .second
+            .record_response(post(message, changed), AGENT.into(), wire.into(), &plan)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    }
+    let retry = h
+        .store
+        .record_response(
+            post("message", options),
+            AGENT.into(),
+            "alias".into(),
+            &plan,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.request_runs, first.request_runs);
+    assert!(retry.response_run.is_none());
+    assert_eq!(messages(h, scope).await.len(), 1);
+    assert_eq!(events(h, scope).await, before);
+    assert_eq!(runs(h, scope).await, [reserved]);
+}
+
 /// A failure reserving the ordinary reply must roll back even the grant and carrier for an approval.
 pub async fn atomic_mixed_response_rolls_back_approval(h: &Harness) {
     use super::build::{approval_remembering, call_of, question_of, runs};

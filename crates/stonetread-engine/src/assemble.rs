@@ -37,6 +37,9 @@ pub(crate) enum CallKind {
     },
     ReadSkill,
     ReadSkillFile,
+    /// `delegate_task`: a task for one of the snapshot's sub-agents (subagents.md).
+    Delegate,
+    Team(ToolSpec),
     Missing,
 }
 
@@ -46,8 +49,8 @@ impl CallKind {
         match self {
             Self::Server(tool) => tool.is_idempotent(),
             Self::Toolset { tool, .. } => tool.is_idempotent(),
-            Self::AskUser { .. } | Self::ReadSkill | Self::ReadSkillFile => true,
-            Self::Client | Self::Missing => false,
+            Self::Team(_) | Self::AskUser { .. } | Self::ReadSkill | Self::ReadSkillFile => true,
+            Self::Client | Self::Delegate | Self::Missing => false,
         }
     }
 }
@@ -231,13 +234,39 @@ fn matches_local_binding(tool: &Tool, spec: &ToolSpec, snapshot: &AgentSnapshot)
         && ((target.is_none() && member.is_none()) || tool.input_schema() == &spec.parameters)
 }
 
+/// `delegate_task`, when the snapshot has sub-agents. subagents.md "선언": no other tool, of the
+/// agent or of the client, may have that name.
+fn add_delegate(
+    snapshot: &AgentSnapshot,
+    client_names: &HashSet<&str>,
+    kinds: &mut HashMap<String, CallKind>,
+    offered: &mut Vec<ToolSpec>,
+) -> Result<(), Exit> {
+    if snapshot.subagents.is_empty() {
+        return Ok(());
+    }
+    if kinds.contains_key(crate::subagents::DELEGATE)
+        || client_names.contains(crate::subagents::DELEGATE)
+    {
+        return Err(conflict(format!(
+            "a tool is named `{}`, the name of the tool that hands a task to a sub-agent",
+            crate::subagents::DELEGATE
+        )));
+    }
+    kinds.insert(crate::subagents::DELEGATE.to_owned(), CallKind::Delegate);
+    offered.push(crate::subagents::delegate_spec(&snapshot.subagents));
+    Ok(())
+}
+
 /// The table of a snapshot, with the code of `agent` (at a takeover, "not
 /// attached" for what the agent no longer has). The client tools are the snapshot's, resolved
-/// at the run's start (step 7b).
+/// at the run's start (step 7b). The snapshot's sub-agents add `delegate_task`; a sub-agent's own run
+/// (`child`) has no `ask_user` (subagents.md "자식 run").
 pub(crate) fn build_table(
     agent: &Agent,
     snapshot: &AgentSnapshot,
     app_gate: bool,
+    child: bool,
 ) -> Result<ToolTable, Exit> {
     let client_tools = &snapshot.client_tools;
     let mut kinds: HashMap<String, CallKind> = HashMap::new();
@@ -255,6 +284,7 @@ pub(crate) fn build_table(
             name => match code.get(name) {
                 Some(tool) if matches_local_binding(tool, spec, snapshot) => {
                     match tool.ask_user_wait() {
+                        Some(_) if child => continue,
                         Some(wait) => CallKind::AskUser { wait },
                         None => CallKind::Server((*tool).clone()),
                     }
@@ -268,7 +298,7 @@ pub(crate) fn build_table(
     let mut offered: Vec<_> = snapshot
         .tools
         .iter()
-        .filter(|spec| !matches!(kinds.get(&spec.name), Some(CallKind::Missing)))
+        .filter(|spec| !matches!(kinds.get(&spec.name), None | Some(CallKind::Missing)))
         .cloned()
         .collect();
     let toolsets: HashMap<String, Arc<dyn Toolset>> = agent
@@ -326,6 +356,7 @@ pub(crate) fn build_table(
         runs_on.insert(spec.name.clone(), (RunsOn::Client, None));
         offered.push(spec.clone());
     }
+    add_delegate(snapshot, &client_names, &mut kinds, &mut offered)?;
     let mut table = ToolTable {
         kinds,
         offered,
@@ -1105,13 +1136,15 @@ pub(crate) async fn assemble(
 ) -> Result<Live, Exit> {
     let record = &owned.record;
     let key = record.agent.clone();
+    let child = record.request.subagent_parent.is_some() || record.request.team.is_some();
     let start = RunStart::new(
         record.scope.clone(),
         record.run_id.clone(),
         key.clone(),
         record.requested_by.clone(),
         record.attempt,
-    );
+    )
+    .with_subagent_parent(record.request.subagent_parent.clone());
     // The application's hooks here cannot hold a stop: nothing is
     // prepared when one is cut.
     let kept = match &owned.ownership {
@@ -1124,13 +1157,13 @@ pub(crate) async fn assemble(
         .context_policy()
         .cloned()
         .unwrap_or_else(|| parts.policy.clone());
-    let (snapshot, model, table, boundary) = if let Some(snapshot) = kept {
+    let (snapshot, model, mut table, boundary) = if let Some(snapshot) = kept {
         // At a takeover with a snapshot: the code only (runtime.md "인계는 저장된 것에서 시작한다").
         let model = parts
             .models
             .resolve(&snapshot.model)
             .map_err(|error| Exit::Failed(Error::new(ErrorCode::ModelFailed, error.to_string())))?;
-        let mut table = build_table(&agent, &snapshot, parts.gate.is_some())?;
+        let mut table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
         if !table.required_skills.is_empty() {
             let run = RunRef {
                 scope: record.scope.clone(),
@@ -1198,6 +1231,21 @@ pub(crate) async fn assemble(
             max_steps: agent.max_steps(),
             read_messages_while_running: agent.read_messages_while_running(),
             client_tools: Vec::new(),
+            background_agent: if child
+                || record.requested_by.is_none()
+                || record.scope.conversation_id().is_none()
+                || record.request.dispatch_id.is_some()
+            {
+                None
+            } else {
+                agent.background_agent().cloned()
+            },
+            // A sub-agent's run hands no task on (subagents.md "깊이").
+            subagents: if record.request.subagent_parent.is_some() {
+                Vec::new()
+            } else {
+                crate::subagents::snapshots(&agent, owned.settings.subagent_timeout)
+            },
         };
         snapshot_local_tools(&agent, &mut snapshot);
         for set in &mut snapshot.toolsets {
@@ -1222,7 +1270,7 @@ pub(crate) async fn assemble(
             .retain(|tool| !shadows_skill_candidate(&agent, &tool.name));
         owned.settings.pin_tokenizers(&mut snapshot, &parts.models);
         check_snapshot(&snapshot)?;
-        let table = build_table(&agent, &snapshot, parts.gate.is_some())?;
+        let table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
         let prepared = owned
             .port
             .prepare(stonetread_core::RunPreparation {
@@ -1233,6 +1281,44 @@ pub(crate) async fn assemble(
             .await?;
         (snapshot, model, table, prepared.input_through_seq)
     };
+    if let Some(target) = &snapshot.background_agent {
+        if child || agent.background_agent() != Some(target) {
+            return Err(setup_failed("background agent binding changed".into()));
+        }
+        for spec in crate::team::foreground_specs() {
+            if table.kinds.contains_key(&spec.name) {
+                return Err(conflict(format!(
+                    "tool `{}` is reserved for background work",
+                    spec.name
+                )));
+            }
+            table
+                .kinds
+                .insert(spec.name.clone(), CallKind::Team(spec.clone()));
+            table.offered.push(spec);
+        }
+    }
+    if let Some(link) = &record.request.team {
+        let inner = owned.engine.upgrade().ok_or(Exit::Lost)?;
+        let (policy, depth) =
+            crate::run_loop::read(|| crate::team::configuration(&inner, link)).await?;
+        table.kinds.remove(crate::subagents::DELEGATE);
+        table
+            .offered
+            .retain(|tool| tool.name != crate::subagents::DELEGATE);
+        for spec in crate::team::specs(&snapshot, &policy, depth) {
+            if table.kinds.contains_key(&spec.name) {
+                return Err(conflict(format!(
+                    "the tool '{}' is reserved for team tasks",
+                    spec.name
+                )));
+            }
+            table
+                .kinds
+                .insert(spec.name.clone(), CallKind::Team(spec.clone()));
+            table.offered.push(spec);
+        }
+    }
     let author = Author::new(key.as_str()).name(snapshot.name.clone());
     owned.port.set_author(author.clone());
     snapshot.output_speed.validate().map_err(Exit::Failed)?;
@@ -1266,6 +1352,7 @@ pub(crate) async fn assemble(
         table,
         budget,
         steps: 0,
+        inherited_steps: 0,
         usage: stonetread_core::Usage::default(),
         last_input_tokens: None,
         shared: Arc::new(Mutex::new(shared)),
@@ -1273,6 +1360,8 @@ pub(crate) async fn assemble(
         cut_short: Vec::new(),
         open_model_call: None,
         unfinished_calls: Vec::new(),
+        delegated: false,
+        parked: Vec::new(),
     };
     // The live record says what the store now says: the run is prepared with this snapshot and
     // reads up to this boundary. Whatever reads the run's own record during the run (the

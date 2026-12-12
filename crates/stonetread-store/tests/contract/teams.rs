@@ -1,0 +1,418 @@
+//! The team journal, the revision guarding a reservation, and its private run scopes.
+//! The two store handles in a harness act as independent workers.
+
+use super::Harness;
+use super::build::{
+    AGENT, KIM, POD_1, Recorder, Writer, events, finish, new_run, none, quiet, said, start_by,
+    thread,
+};
+use serde_json::json;
+use std::time::Duration;
+use stonetread_core::{
+    CancelTarget, ErrorCode, ExecutionScope, MessageQuery, NewRun, RequestOutcome, RunId, RunRef,
+    RunStatus, StartOutcome, TeamLink, TeamRecord, ThreadNews,
+};
+
+fn team(thread_id: &str, root: &str) -> TeamRecord {
+    TeamRecord {
+        root: root.into(),
+        thread: thread_id.into(),
+        version: 0,
+        active: true,
+        state: json!({"mailbox": [], "task": "research"}),
+    }
+}
+
+fn task(team: &TeamRecord, instance: &str, run: &str) -> NewRun {
+    let mut request = new_run(team.thread.as_str(), run, AGENT, Some(KIM));
+    request.scope = ExecutionScope::standalone(&RunId::from(instance));
+    request.messages.push(said(&format!("m-{run}"), run));
+    request.request.team = Some(TeamLink {
+        root: team.root.clone(),
+        thread: team.thread.clone(),
+        task: "research".into(),
+        instance: instance.into(),
+    });
+    request
+}
+
+/// One of two workers wins the same revision. The loser emits no events and reloads
+/// the winning mailbox before writing again.
+pub async fn revision_guards_state_and_news(h: &Harness) {
+    let a = h.store.team_store().unwrap();
+    let b = h.second.team_store().unwrap();
+    let seed = team("t-1", "root");
+    assert!(a.save_team(seed.clone(), vec![], &quiet).await.unwrap());
+    assert!(!b.save_team(seed.clone(), vec![], &quiet).await.unwrap());
+    let mut first = a.team("root").await.unwrap().unwrap();
+    let mut second = b.team("root").await.unwrap().unwrap();
+    assert_eq!((first.version, second.version), (1, 1));
+    first.state["mailbox"] = json!(["a"]);
+    second.state["mailbox"] = json!(["b"]);
+    let news = vec![ThreadNews::TaskChanged {
+        id: "research".into(),
+        root_id: seed.root.clone(),
+        agent: AGENT.into(),
+        status: "running".into(),
+    }];
+    let recorder = Recorder::default();
+    let plan = recorder.news();
+    let (one, two) = tokio::join!(
+        a.save_team(first, news.clone(), &plan),
+        b.save_team(second, news, &plan)
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_ne!(one, two);
+    assert_eq!(recorder.moment().news.len(), 1);
+    assert_eq!(events(h, "t-1").await.len(), 2);
+    let loser = if one { b } else { a };
+    let mut current = loser.team("root").await.unwrap().unwrap();
+    assert_eq!(current.version, 2);
+    assert_eq!(
+        current.state["mailbox"],
+        if one { json!(["a"]) } else { json!(["b"]) }
+    );
+    current.active = false;
+    assert!(loser.save_team(current, vec![], &quiet).await.unwrap());
+    assert!(a.teams(None, "", 10).await.unwrap().is_empty());
+    let saved = b.teams(Some(&seed.thread), "", 10).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].version, 3);
+    assert!(!saved[0].active);
+    assert!(
+        a.admit_team_run(task(&seed, "worker", "worker"), 3, &quiet)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A reservation survives loss of the first worker's reply. Its replacement attaches
+/// to the same run, then admits a follow-up to the same private journal.
+pub async fn another_worker_resumes_the_private_journal(h: &Harness) {
+    let a = h.store.team_store().unwrap();
+    let b = h.second.team_store().unwrap();
+    let seed = team("t-1", "root");
+    assert!(a.save_team(seed.clone(), vec![], &quiet).await.unwrap());
+    let request = task(&seed, "worker", "worker");
+    assert!(
+        a.admit_team_run(request.clone(), 0, &quiet)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let reserved = a
+        .admit_team_run(request.clone(), 1, &quiet)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reserved.how, RequestOutcome::Queued);
+    let recovered = b.teams(None, "", 1).await.unwrap().remove(0);
+    assert_eq!(recovered.root, seed.root);
+    assert!(b.teams(None, &recovered.root, 1).await.unwrap().is_empty());
+    let same = b
+        .admit_team_run(request.clone(), recovered.version, &quiet)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(same.how, RequestOutcome::Existing);
+    assert_eq!(same.run.request.team, request.request.team);
+    let StartOutcome::Started(started) = h
+        .second
+        .start_run(&same.run.run_ref(), start_by(POD_1))
+        .await
+        .unwrap()
+    else {
+        panic!("the recovered task must be startable");
+    };
+    Writer::of(&started)
+        .finish(&*h.second, finish(RunStatus::Succeeded))
+        .await;
+    assert!(b.save_team(recovered, vec![], &quiet).await.unwrap());
+    let follow = task(&seed, "worker", "r-2");
+    assert!(
+        a.admit_team_run(follow.clone(), 1, &quiet)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let second = a.admit_team_run(follow, 2, &quiet).await.unwrap().unwrap();
+    assert_eq!(second.run.scope, same.run.scope);
+    assert_eq!(second.run.run_id, "r-2");
+    let history = h
+        .second
+        .messages(&MessageQuery::new(&same.run.scope))
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        ["worker", "r-2"]
+    );
+    none(&h.store.messages(&MessageQuery::new("t-1")).await.unwrap());
+    // A follow-up neither replaces the original admission digest nor duplicates its input.
+    let again = b.admit_team_run(request, 2, &quiet).await.unwrap().unwrap();
+    assert_eq!(again.how, RequestOutcome::Existing);
+    none(&again.stored);
+}
+
+/// Two workers saw a stop for the same initial turn. Between their writes a
+/// follow-up was assigned to this instance, sharing only its private journal.
+pub async fn a_delayed_stop_cannot_cancel_a_followup(h: &Harness) {
+    let a = h.store.team_store().unwrap();
+    let seed = team("t-1", "root");
+    assert!(a.save_team(seed.clone(), vec![], &quiet).await.unwrap());
+    let first = a
+        .admit_team_run(task(&seed, "worker", "worker"), 1, &quiet)
+        .await
+        .unwrap()
+        .unwrap()
+        .run
+        .run_ref();
+    let stop = CancelTarget::Run(first.clone());
+    let timeout = Duration::from_secs(60);
+    let stopped = h.store.cancel(stop.clone(), timeout, &quiet).await.unwrap();
+    assert_eq!(stopped.cancelled, [first]);
+    let mut follow = task(&seed, "worker", "r-2");
+    follow.request.team.as_mut().unwrap().task = "followup".into();
+    let next = a
+        .admit_team_run(follow, 1, &quiet)
+        .await
+        .unwrap()
+        .unwrap()
+        .run
+        .run_ref();
+    let late = h.second.cancel(stop, timeout, &quiet).await.unwrap();
+    assert_eq!(late, stonetread_core::CancelOutcome::default());
+    assert_eq!(
+        h.store.run(&next).await.unwrap().unwrap().status,
+        RunStatus::Queued
+    );
+}
+
+/// A team link cannot be passed through ordinary admission. An active reservation
+/// also belongs to exactly one thread and cannot start work after archival.
+pub async fn admission_needs_the_current_open_team(h: &Harness) {
+    let store = h.store.team_store().unwrap();
+    let seed = team("t-1", "root");
+    assert!(store.save_team(seed.clone(), vec![], &quiet).await.unwrap());
+    let request = task(&seed, "worker", "worker");
+    let mut forged = request.clone();
+    forged.scope = thread("t-1");
+    for invalid in [request.clone(), forged] {
+        let error = h.store.request_run(invalid, &quiet).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    }
+    let normal = new_run("other", "r-1", AGENT, Some(KIM));
+    let invalid = store
+        .admit_team_run(normal.clone(), 1, &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        h.store.request_run(normal, &quiet).await.unwrap().how,
+        RequestOutcome::Queued
+    );
+    let wrong = team("other", "root");
+    assert!(
+        !store
+            .save_team(wrong.clone(), vec![], &quiet)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .admit_team_run(task(&wrong, "worker", "worker"), 1, &quiet)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    h.second
+        .archive_thread(&thread("t-1"), &quiet)
+        .await
+        .unwrap();
+    let error = store.admit_team_run(request, 1, &quiet).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ThreadArchived);
+    let error = store
+        .save_team(team("t-1", "late"), vec![], &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ThreadArchived);
+    // Stopping an existing task can need more than one revision after the archive.
+    let mut current = store.team("root").await.unwrap().unwrap();
+    current.state["stop"] = json!(true);
+    assert!(store.save_team(current, vec![], &quiet).await.unwrap());
+    let error = store
+        .admit_team_run(task(&seed, "worker", "worker"), 2, &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ThreadArchived);
+    assert!(
+        h.store
+            .run(&RunRef::threadless(RunId::from("worker")))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A team cannot reuse another operation's journal, even if the instance id is valid.
+pub async fn admission_checks_the_instance_owner(h: &Harness) {
+    let a = h.store.team_store().unwrap();
+    let b = h.second.team_store().unwrap();
+    let seed = team("t-1", "root");
+    let other = team("t-2", "other");
+    assert!(a.save_team(seed.clone(), vec![], &quiet).await.unwrap());
+    assert!(b.save_team(other.clone(), vec![], &quiet).await.unwrap());
+    let mut ordinary = new_run("t-1", "ordinary", AGENT, Some(KIM));
+    ordinary.scope = ExecutionScope::standalone(&ordinary.run_id);
+    h.store.request_run(ordinary, &quiet).await.unwrap();
+    let owned = task(&seed, "worker", "worker");
+    a.admit_team_run(owned.clone(), 1, &quiet)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut public = owned.clone();
+    public.scope = thread("t-1");
+    for request in [
+        public,
+        task(&other, "worker", "r-other"),
+        task(&seed, "ordinary", "r-1"),
+        task(&seed, "missing", "r-2"),
+    ] {
+        let error = b.admit_team_run(request, 1, &quiet).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    }
+    let history = h
+        .store
+        .messages(&MessageQuery::new(&owned.scope))
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "worker");
+}
+
+/// The ordinary queue must also recheck the parent after a reservation was made.
+pub async fn archived_team_reservations_never_start(h: &Harness) {
+    let teams = h.store.team_store().unwrap();
+    let seed = team("t-1", "root");
+    assert!(teams.save_team(seed.clone(), vec![], &quiet).await.unwrap());
+    let run = teams
+        .admit_team_run(task(&seed, "worker", "worker"), 1, &quiet)
+        .await
+        .unwrap()
+        .unwrap()
+        .run
+        .run_ref();
+    assert_eq!(
+        h.second.startable_runs(1).await.unwrap(),
+        std::slice::from_ref(&run)
+    );
+    h.store
+        .archive_thread(&thread("t-1"), &quiet)
+        .await
+        .unwrap();
+    none(&h.second.startable_runs(1).await.unwrap());
+    assert!(
+        !h.second
+            .thread_activity(&run.scope)
+            .await
+            .unwrap()
+            .startable
+    );
+    assert_eq!(
+        h.second.start_run(&run, start_by(POD_1)).await.unwrap(),
+        StartOutcome::NotStartable(stonetread_core::NotStartable::ThreadClosed)
+    );
+}
+
+/// The conversation tombstone remains, but the team records and all private
+/// journals are removed in bounded chunks, even if another worker finishes the purge.
+pub async fn purging_removes_only_the_owning_threads_teams(h: &Harness) {
+    let a = h.store.team_store().unwrap();
+    let b = h.second.team_store().unwrap();
+    let seed = team("t-1", "one");
+    for record in [seed.clone(), team("t-1", "two"), team("t-2", "three")] {
+        assert!(a.save_team(record, vec![], &quiet).await.unwrap());
+    }
+    let run = a
+        .admit_team_run(task(&seed, "worker", "worker"), 1, &quiet)
+        .await
+        .unwrap()
+        .unwrap()
+        .run
+        .run_ref();
+    let thread = thread("t-1");
+    h.second.delete_thread(&thread, &quiet).await.unwrap();
+    let error = a
+        .admit_team_run(task(&seed, "another", "another"), 1, &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ThreadDeleted);
+    assert!(h.store.purge_thread(&thread, 1).await.unwrap());
+    assert_eq!(b.teams(Some(&seed.thread), "", 10).await.unwrap().len(), 2);
+    for _ in 0..16 {
+        if !h.second.purge_thread(&thread, 1).await.unwrap() {
+            break;
+        }
+    }
+    assert!(!h.store.purge_thread(&thread, 1).await.unwrap());
+    assert!(a.team("one").await.unwrap().is_none());
+    assert!(b.team("two").await.unwrap().is_none());
+    assert!(a.team("three").await.unwrap().is_some());
+    assert!(h.store.run(&run).await.unwrap().is_none());
+    none(
+        &h.second
+            .messages(&MessageQuery::new(&run.scope))
+            .await
+            .unwrap(),
+    );
+}
+
+/// A different worker can stop the foreground after `start_tool_calls` has
+/// returned and before the launch or instruction reaches the team transaction.
+pub async fn late_foreground_commands_cannot_launch_or_mutate_teams(h: &Harness) {
+    let active = super::build::running(h, "t-1", "foreground", AGENT, Some(KIM)).await;
+    let teams = h.store.team_store().unwrap();
+    let origin = Some((&active.run.run_id, active.fence.attempt));
+    let row = team("t-1", "original");
+    let stale = Some((&active.run.run_id, active.fence.attempt + 1));
+    assert!(
+        teams
+            .save_team_checked(row.clone(), vec![], &quiet, stale)
+            .await
+            .is_err()
+    );
+    assert!(
+        teams
+            .save_team_checked(row, vec![], &quiet, origin)
+            .await
+            .unwrap()
+    );
+    let previous = teams.team("original").await.unwrap().unwrap();
+    h.second
+        .cancel(
+            CancelTarget::Thread(thread("t-1")),
+            Duration::from_secs(60),
+            &quiet,
+        )
+        .await
+        .unwrap();
+    let before = events(h, "t-1").await;
+    for mut write in [previous.clone(), team("t-1", "late")] {
+        write.state["change"] = json!(true);
+        assert!(
+            teams
+                .save_team_checked(write, vec![], &quiet, origin)
+                .await
+                .is_err()
+        );
+    }
+    assert!(teams.team("late").await.unwrap().is_none());
+    let unchanged = teams.team("original").await.unwrap().unwrap();
+    assert_eq!(unchanged.version, previous.version);
+    assert_eq!(unchanged.state, previous.state);
+    assert_eq!(events(h, "t-1").await, before);
+}

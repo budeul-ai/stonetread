@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 use stonetread_core::{
-    Author, Error, ErrorCode, ExecutionScope, PendingQuestion, QuestionId, QuestionRecord,
-    QuestionStatus, Result, Store, StoredConversation, StoredMessage,
+    Author, Error, ErrorCode, ExecutionScope, PendingQuestion, QuestionId, QuestionKind,
+    QuestionRecord, QuestionStatus, Result, Store, StoredConversation, StoredMessage,
 };
 
 use crate::wire;
@@ -124,10 +124,13 @@ pub async fn snapshot(store: &dyn Store, thread_id: &ExecutionScope) -> Result<T
             state: None,
         });
     };
+    // A parked `delegate_task` call's question is the engine's to close: no client answers it.
     let pending_questions = read
         .questions
         .iter()
-        .filter(|question| question.status == QuestionStatus::Pending)
+        .filter(|question| {
+            question.status == QuestionStatus::Pending && question.kind != QuestionKind::Subagent
+        })
         .map(QuestionRecord::to_pending)
         .collect();
     Ok(ThreadSnapshot {

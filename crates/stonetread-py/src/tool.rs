@@ -370,6 +370,26 @@ impl PyToolContext {
         convert::conversation_id(self.cx.scope())
     }
 
+    /// The run and call that delegated this work, when the tool is running in a subagent.
+    #[getter]
+    fn subagent_parent<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::subagent_parent_to_py(py, self.cx.subagent_parent())
+    }
+
+    /// Stable task and agent instance identifiers when this tool belongs to a team.
+    #[getter]
+    fn team<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let Some(team) = self.cx.team() else {
+            return Ok(py.None().into_bound(py));
+        };
+        convert::Record::new(py)
+            .set("thread_id", team.thread.as_str())?
+            .set("root_id", team.root.as_str())?
+            .set("task_id", team.task.as_str())?
+            .set("instance_id", team.instance.as_str())?
+            .build("TeamLink")
+    }
+
     /// The run that makes the call.
     #[getter]
     fn run_id(&self) -> &str {

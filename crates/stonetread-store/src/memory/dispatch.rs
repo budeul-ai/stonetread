@@ -50,3 +50,36 @@ pub(super) fn change(
     }
     Ok(next)
 }
+
+/// Stops the plan whose active step is `run`'s (core K6, SP3: the step's parked calls were
+/// closed), and with it the run queued for the plan. The runs this cancelled.
+pub(super) fn cancel(tx: &mut Tx<'_>, id: &MessageId, run: &RunId) -> Result<Vec<RunId>> {
+    change(tx, id, run, Change::Cancel)?;
+    Ok(cancel_queued(tx, id))
+}
+
+/// The run queued for a plan that has ended (the carrier an answer or a sub-agent's result
+/// reserved, core C4) is cancelled: nothing would start it. The runs this cancelled.
+pub(super) fn cancel_queued(tx: &mut Tx<'_>, id: &MessageId) -> Vec<RunId> {
+    if tx
+        .rows
+        .dispatches
+        .get(id)
+        .is_none_or(|plan| plan.active().is_some())
+    {
+        return Vec::new();
+    }
+    let now = tx.now;
+    let mut cancelled = Vec::new();
+    for row in &mut tx.rows.runs {
+        let run = &mut row.run;
+        if run.status == stonetread_core::RunStatus::Queued
+            && run.request.dispatch_id.as_ref() == Some(id)
+        {
+            run.status = stonetread_core::RunStatus::Cancelled;
+            run.finished_at = Some(now);
+            cancelled.push(run.run_id.clone());
+        }
+    }
+    cancelled
+}

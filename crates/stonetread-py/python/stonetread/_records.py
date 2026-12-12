@@ -17,11 +17,12 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from ._errors import StoneTreadError
-    from ._native import Pause, RunHandle
+    from ._native import OutputSpeed, Pause, RunHandle
 
 __all__ = [
     "AcceptedMessage",
     "Activity",
+    "AguiRunOptions",
     "Author",
     "Call",
     "ChatMessage",
@@ -49,11 +50,19 @@ __all__ = [
     "RunResult",
     "RunStart",
     "RunSummary",
+    "RunUsage",
     "ScriptedRequest",
     "StoredMessage",
+    "SubagentParent",
+    "SubagentRun",
+    "TaskSnapshot",
+    "TaskUsage",
+    "TeamLink",
+    "ThreadActivity",
     "Text",
     "ThreadSnapshot",
     "ThreadUpdated",
+    "ThreadUsage",
     "WorkerStatus",
     "ToolCall",
     "ToolCallRequest",
@@ -228,6 +237,74 @@ class RunRef:
 
 
 @dataclass(frozen=True, slots=True)
+class SubagentParent:
+    """The original assignment of a delegated run."""
+
+    run: RunRef
+    tool_call_id: str
+    question_id: str
+    context: Literal["task", "conversation"]
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentRun:
+    """One delegate_task call. The run's status is None before admission."""
+
+    agent: str
+    tool_call_id: str
+    parent: RunRef
+    run: RunRef
+    status: Literal["queued", "running", "interrupted", "succeeded", "failed", "cancelled", "merged"] | None
+
+
+@dataclass(frozen=True, slots=True)
+class TeamLink:
+    """How this tool call belongs to a task and a conversation."""
+
+    thread_id: str
+    root_id: str
+    task_id: str
+    instance_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSnapshot:
+    """One task, including any progress reported by its workers."""
+
+    id: str
+    root_id: str
+    instance_id: str
+    parent_id: str | None
+    requested_by: str | None
+    agent: str
+    instruction: str
+    status: Literal["queued", "running", "waiting", "completed", "cancelled", "expired", "failed"]
+    result: str | None
+    error: str | None
+    progress: tuple[str, ...]
+    input_tokens: int
+    output_tokens: int
+
+    def is_terminal(self) -> bool:
+        """Whether this task is finished. Follow-up work receives a new task ID."""
+        return self.status in ("completed", "cancelled", "expired", "failed")
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadActivity:
+    """One view of the thread, including delegated work that still blocks the parent."""
+
+    running: bool
+    startable: bool
+    observers_untried: bool
+    subagents_pending: bool
+
+    def is_idle(self) -> bool:
+        """Whether an until_idle subscription can end."""
+        return not (self.running or self.startable or self.observers_untried or self.subagents_pending)
+
+
+@dataclass(frozen=True, slots=True)
 class Usage:
     """Tokens a run used."""
 
@@ -235,6 +312,61 @@ class Usage:
     output_tokens: int = 0
     reasoning_tokens: int = 0
     cached_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RunUsage:
+    """One retained run. Its usage is absent until a run total has been committed."""
+
+    run_id: str
+    agent: str
+    status: Literal["queued", "running", "interrupted", "succeeded", "failed", "cancelled", "merged"]
+    kind: Literal["thread", "subagent", "team"]
+    task_id: str | None
+    parent_run_id: str | None
+    steps: int
+    usage: Usage | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskUsage:
+    """Only this task's turns in `usage`. Its descendants are included in `subtree_usage`."""
+
+    task_id: str
+    root_id: str
+    parent_id: str | None
+    instance_id: str
+    agent: str
+    status: Literal["queued", "running", "waiting", "completed", "cancelled", "expired", "failed"]
+    usage: Usage
+    subtree_usage: Usage
+    run_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadUsage:
+    """The requester's retained runs, tasks, and committed totals in one conversation."""
+
+    thread_id: str
+    usage: Usage
+    active: bool
+    runs: tuple[RunUsage, ...]
+    tasks: tuple[TaskUsage, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AguiRunOptions:
+    """Application-selected options for new ordinary messages admitted via AG-UI."""
+
+    skills: Sequence[str] = ()
+    output_speed: OutputSpeed | None = None
+    starts_after: str | None = None
+
+    def __post_init__(self) -> None:
+        names = tuple(self.skills)
+        if isinstance(self.skills, (str, bytes)) or not all(isinstance(skill, str) for skill in names):
+            raise TypeError("skills must be a sequence of strings")
+        object.__setattr__(self, "skills", tuple(dict.fromkeys(names)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +541,7 @@ class FinishedRun:
     text: str
     messages: list[Message]
     root_run_id: str | None = None
+    subagent_parent: SubagentParent | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,6 +554,7 @@ class RunStart:
     requested_by: Author | None
     attempt: int
     root_run_id: str | None = None
+    subagent_parent: SubagentParent | None = None
 
 
 @dataclass(frozen=True, slots=True)

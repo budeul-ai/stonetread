@@ -32,7 +32,7 @@ pub use agents::{Parts, TestResolver, agent, agent_own};
 pub use body::{Act, ScriptedBody, act, call, delta, end, text};
 pub use hold::{Hold, PATIENCE};
 pub use observer::TestObserver;
-pub use store::{ANY, Fault, TestStore};
+pub use store::{ANY, Call, Fault, TestStore};
 pub use translator::TestTranslator;
 
 /// One engine of the harness, with its own view of the store.

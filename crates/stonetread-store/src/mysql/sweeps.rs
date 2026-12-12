@@ -19,6 +19,11 @@ use super::{MysqlStore, Res};
 /// Filter before LIMIT so a stale reservation never consumes a sweep slot.
 const STARTABLE: &str = "t.archived_at IS NULL AND t.deleted_at IS NULL \
    AND t.running_run_id IS NULL \
+   AND (t.parent_scope_id IS NULL OR EXISTS (SELECT 1 FROM st_execution_scopes owner \
+       WHERE owner.id = t.parent_scope_id AND owner.archived_at IS NULL AND owner.deleted_at IS NULL \
+       AND (r.request->>'$.subagent_parent.question_id' IS NULL OR EXISTS (SELECT 1 FROM st_questions w \
+           WHERE w.scope_id = owner.id AND w.question_key = CONVERT(r.request->>'$.subagent_parent.question_id' USING ascii) \
+           AND w.status = 'pending' AND w.expires_at > UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND)))) \
    AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id = r.scope_id \
        AND q.status = 'pending' AND q.blocking = 1 AND q.agent_key = r.agent_key) \
    AND NOT EXISTS (SELECT 1 FROM st_runs o WHERE o.id = r.starts_after_run_id \
@@ -50,7 +55,9 @@ pub(super) async fn startable_runs(store: &MysqlStore, limit: u32) -> Res<Vec<Ru
          ORDER BY carries_last, id LIMIT ?"
     );
     let found: Vec<(String, String, i64, u64)> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(store.clock.micros())
         .bind(limit)
+        .bind(store.clock.micros())
         .bind(limit)
         .bind(limit)
         .fetch_all(&store.pool)
@@ -317,7 +324,7 @@ pub(super) async fn undelivered_observers(store: &MysqlStore) -> Res<u64> {
     Ok(u64::try_from(count).unwrap_or_default())
 }
 
-/// The three conditions of an idle thread, in one read (V2 for the third).
+/// The conditions of an idle thread, in one read (V2 for the third, V4 for the fourth).
 pub(super) async fn thread_activity(
     store: &MysqlStore,
     scope: &ExecutionScope,
@@ -327,18 +334,22 @@ pub(super) async fn thread_activity(
            EXISTS (SELECT 1 FROM st_runs r WHERE r.scope_id = t.id AND r.status = 'queued' \
              AND {STARTABLE}), \
            EXISTS (SELECT 1 FROM st_observer_outbox o JOIN st_runs r ON r.id = o.run_id \
-             WHERE r.scope_id = t.id AND o.attempt = 0 AND o.abandoned_at IS NULL) \
+             WHERE r.scope_id = t.id AND o.attempt = 0 AND o.abandoned_at IS NULL), \
+           EXISTS (SELECT 1 FROM st_questions s WHERE s.scope_id = t.id \
+             AND s.status = 'pending' AND s.kind = 'subagent') \
          FROM st_execution_scopes t WHERE t.scope_key = ?"
     );
-    let found: Option<(bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+    let found: Option<(bool, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(store.clock.micros())
         .bind(scope.storage_key())
         .fetch_optional(&store.pool)
         .await?;
-    let (running, startable, observers_untried) = found.unwrap_or_default();
+    let (running, startable, observers_untried, subagents_pending) = found.unwrap_or_default();
     Ok(ThreadActivity {
         running,
         startable,
         observers_untried,
+        subagents_pending,
     })
 }
 

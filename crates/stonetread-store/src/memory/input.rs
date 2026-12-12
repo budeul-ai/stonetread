@@ -3,9 +3,9 @@
 
 use serde_json::Value;
 use stonetread_core::{
-    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, InputOutcome,
+    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, InputOutcome, QuestionId,
     QuestionKind, QuestionMessage, QuestionRecord, QuestionStatus, Remember, Result, RunStatus,
-    ThreadInput, ThreadNews, ToolCallStatus,
+    SubagentResult, ThreadInput, ThreadNews, ToolCallStatus,
 };
 use time::UtcDateTime;
 
@@ -13,8 +13,9 @@ use super::request::refuse_closed;
 use super::rules::{pick_carrier, pick_reader, restart_client_tool_clock};
 use super::state::{GrantPut, Tx, World, id_only, later, message_key};
 use crate::rules::{
-    Answering, Taken, answered_call, judge_answer, question_message, remembered, result_answer,
-    result_id_taken, result_message, takes_result, unknown_call,
+    Answering, Taken, answered_call, check_subagent_result, judge_answer, no_subagent_call,
+    question_message, refuse_client_result, remembered, result_answer, result_id_taken,
+    result_message, takes_result, unknown_call,
 };
 
 pub(super) fn record_input(
@@ -46,6 +47,9 @@ pub(super) fn record_in(
     }
     for result in input.tool_results {
         take_tool_result(tx, result, by, &mut taken)?;
+    }
+    for result in input.subagent_results {
+        take_subagent_result(tx, result, by, &mut taken)?;
     }
     let mut shown = Vec::new();
     for message in input.messages {
@@ -239,6 +243,7 @@ fn take_tool_result(
     else {
         return Err(unknown_call(&result.tool_call_id, &tx.scope()));
     };
+    refuse_client_result(&call.tool_call_id, call.status)?;
     if !takes_result(call.result_seq, call.status) {
         taken.outcome.ignored_tool_results.push(result.tool_call_id);
         return Ok(());
@@ -277,5 +282,95 @@ fn take_tool_result(
     // C1: a client tool result is carried on like an answer to a blocking question.
     let carrier = pick_carrier(tx, &asking)?;
     taken.continue_with(carrier);
+    Ok(())
+}
+
+/// A11 and C1 for one sub-agent's result.
+fn take_subagent_result(
+    tx: &mut Tx<'_>,
+    result: SubagentResult,
+    by: Option<&Author>,
+    taken: &mut Taken,
+) -> Result<()> {
+    check_subagent_result(&result)?;
+    let now = tx.now;
+    let question_id = QuestionId::for_call(&result.tool_call_id);
+    let Some(asking) = tx
+        .rows
+        .question(&question_id)
+        .filter(|question| question.kind == QuestionKind::Subagent)
+        .map(|question| {
+            (
+                question.status,
+                question.run_id.clone(),
+                question.expires_at,
+            )
+        })
+    else {
+        return Err(no_subagent_call(&result.tool_call_id, &tx.scope()));
+    };
+    let Some(call) = tx
+        .rows
+        .tool_calls
+        .iter()
+        .find(|call| call.tool_call_id == result.tool_call_id)
+        .cloned()
+    else {
+        return Err(no_subagent_call(&result.tool_call_id, &tx.scope()));
+    };
+    let (status, asking, expires_at) = asking;
+    // A11: a closed question takes nothing: the parent was stopped, it expired, or this
+    // result came before.
+    if status != QuestionStatus::Pending {
+        taken.outcome.ignored_tool_results.push(result.tool_call_id);
+        return Ok(());
+    }
+    if expires_at.is_some_and(|at| at <= tx.now) {
+        if let Some(expired) = super::stop::expire_due(tx, &question_id)? {
+            taken.answer_news.push(ThreadNews::Closed {
+                question: expired.question,
+                status: QuestionStatus::Expired,
+            });
+            taken.continue_with(expired.continued.map(|run| run.run_id));
+        }
+        taken.outcome.ignored_tool_results.push(result.tool_call_id);
+        return Ok(());
+    }
+    if call.status == ToolCallStatus::AwaitingSubagent && call.result_seq.is_none() {
+        if tx.seq_of(&message_key(&result.message)).is_some() {
+            return Err(result_id_taken(&call.tool_call_id, &result.message));
+        }
+        let Some(message) = tx.store_server_message(result.message)? else {
+            return Err(Error::store("the tool message was not stored"));
+        };
+        if let Some(stored) = tx.rows.call_mut(&call.tool_call_id) {
+            stored.status = result.status;
+            stored.result_seq = Some(message.seq);
+            stored.error = result.error;
+            stored.finished_at = Some(now);
+        }
+    }
+    if let Some(question) = tx.rows.question_mut(&question_id) {
+        let asked = question.to_pending();
+        question.status = QuestionStatus::Answered;
+        question.answer = Some(result_answer(question));
+        question.answered_by = by.map(id_only);
+        question.answered_at = Some(now);
+        taken.outcome.answered.push(question_id);
+        taken.answer_news.push(ThreadNews::Answered {
+            question: asked,
+            answer_message: None,
+        });
+    }
+    // C1, C4: a running ordinary parent defers picking its carrier until finish.
+    if !tx.rows.subagents_wait(&asking)
+        && tx
+            .rows
+            .run(&asking)
+            .is_some_and(crate::rules::can_reserve_for_result)
+    {
+        let carrier = pick_carrier(tx, &asking)?;
+        taken.continue_with(carrier);
+    }
     Ok(())
 }

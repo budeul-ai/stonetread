@@ -47,6 +47,8 @@ impl std::fmt::Debug for Engine {
 
 /// What every part of the engine shares.
 pub(crate) struct Inner {
+    pub(crate) collaborators: HashMap<AgentKey, stonetread_core::Collaboration>,
+    pub(crate) team_cursor: tokio::sync::Mutex<String>,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) translator: Arc<dyn EventTranslator>,
     pub(crate) settings: Arc<EngineSettings>,
@@ -336,34 +338,32 @@ impl EngineBuilder {
     /// wrong.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn start(self) -> Result<Engine> {
-        let Self {
-            store,
-            clock,
-            translator,
-            observers,
-            may_answer,
-            settings,
-            body,
-            manual,
-            providers,
-            agents,
-            resolver,
-            gate,
-            data,
-            policy,
-            speed,
-            cancel_grace,
-        } = self;
+        let store = self.store;
+        let clock = self.clock;
+        let translator = self.translator;
+        let observers = self.observers;
+        let may_answer = self.may_answer;
+        let settings = self.settings;
+        let body = self.body;
+        let manual = self.manual;
+        let agents = self.agents;
         let store = store.ok_or_else(|| Error::invalid_argument("an engine needs a store"))?;
         let translator =
             translator.ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
+        let collaborators = crate::team::policies(&agents)?;
         let body = match body {
             Some(body) => body,
             None => Self::agent_loop(
-                providers,
+                self.providers,
                 agents,
-                resolver,
-                (gate, data, policy, speed, cancel_grace),
+                self.resolver,
+                (
+                    self.gate,
+                    self.data,
+                    self.policy,
+                    self.speed,
+                    self.cancel_grace,
+                ),
             )?,
         };
         settings.validate()?;
@@ -395,7 +395,10 @@ impl EngineBuilder {
             &settings,
         );
         let writer = RunWriter::new(jobs.clone(), lease.clone(), settings.flush_interval);
-        let inner = Arc::new(Inner {
+        // The engine's own observer reaches the engine through a weak handle.
+        let inner = Arc::new_cyclic(|engine| Inner {
+            collaborators,
+            team_cursor: tokio::sync::Mutex::new(String::new()),
             questions: Questions::new(
                 store.clone(),
                 translator.clone(),
@@ -405,6 +408,9 @@ impl EngineBuilder {
             observers: ObserverDispatcher::new(
                 store.clone(),
                 observers,
+                Arc::new(crate::subagents::Delivery {
+                    inner: engine.clone(),
+                }),
                 health.clone(),
                 freeze.clone(),
                 clock.clone(),
@@ -490,11 +496,31 @@ fn supervise(
     .abort_handle()
 }
 
-/// Every observer has a valid name, and no two have the same.
+/// A stop received here is told to the runs this process holds at once; a queued run stopped
+/// directly wakes the waiting handles.
+pub(crate) fn stopped(inner: &Inner, outcome: &CancelOutcome) {
+    for run in &outcome.requested {
+        if let Some(signals) = inner.lease.signals(run) {
+            signals.fire_cancel();
+        }
+    }
+    if !outcome.cancelled.is_empty() {
+        inner.notify();
+    }
+}
+
+/// Every observer has a valid name, and no two have the same. A name that starts with
+/// `stonetread.` is the engine's own (subagents.md "결과 전달").
 fn check_observers<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
     let mut seen: Vec<&str> = Vec::new();
     for name in names {
         stonetread_core::limits::check_observer_name(name)?;
+        if name.starts_with(crate::subagents::OBSERVER_PREFIX) {
+            return Err(Error::invalid_argument(format!(
+                "the observer name `{name}` starts with `{}`, which is kept for the engine's own",
+                crate::subagents::OBSERVER_PREFIX
+            )));
+        }
         if seen.contains(&name) {
             return Err(Error::invalid_argument(format!(
                 "two observers are named `{name}`"
@@ -713,10 +739,33 @@ impl Engine {
         by: &Author,
         request_id: Option<(stonetread_core::RunId, stonetread_core::ResponseSubmission)>,
     ) -> Result<Vec<stonetread_core::RunId>> {
+        self.record_agent_response_with(
+            scope,
+            agent,
+            incoming,
+            by,
+            request_id,
+            stonetread_core::AguiRunOptions::default(),
+        )
+        .await
+    }
+
+    /// Admit the input, its continuations and the configured response in one store write.
+    pub async fn record_agent_response_with(
+        &self,
+        scope: &ExecutionScope,
+        agent: AgentKey,
+        incoming: Incoming,
+        by: &Author,
+        request_id: Option<(stonetread_core::RunId, stonetread_core::ResponseSubmission)>,
+        options: stonetread_core::AguiRunOptions,
+    ) -> Result<Vec<stonetread_core::RunId>> {
         self.inner.open()?;
         agent.validate()?;
+        options.validate()?;
         let input = Self::incoming_input(scope, incoming, by)?;
-        let (mut input, _) = self.inner.questions.prepare(input).await?;
+        let (input, _) = self.inner.questions.prepare(input).await?;
+        let mut input = input.response_options(options);
         let candidate = if let Some((id, submission)) = request_id {
             input.submission = Some(submission);
             id
@@ -916,12 +965,28 @@ impl Engine {
             .cancel(CancelTarget::Run(run.clone()))
             .await?;
         self.stopped(&outcome);
+        crate::subagents::stop_children(
+            &self.inner,
+            crate::subagents::Stopped::Run(run),
+            &outcome.closed_questions,
+        )
+        .await;
+        self.inner
+            .observers
+            .deliver_cancelled_children(&outcome.cancelled)
+            .await;
         Ok(())
     }
 
     /// api.md `cancel_thread`: every run of the thread. A thread that does not exist yet is
     /// `Ok(())`: there is nothing to stop.
     pub async fn cancel_thread(&self, scope: &ExecutionScope) -> Result<()> {
+        self.cancel_foreground(scope).await?;
+        self.stop_teams(scope.validate_conversation()?).await
+    }
+
+    /// Stop the foreground and blocking delegations without stopping independent tasks.
+    pub async fn cancel_foreground(&self, scope: &ExecutionScope) -> Result<()> {
         self.inner.open()?;
         scope.validate_conversation()?;
         let outcome = match self
@@ -938,6 +1003,12 @@ impl Engine {
             Err(error) => return Err(error),
         };
         self.stopped(&outcome);
+        crate::subagents::stop_children(
+            &self.inner,
+            crate::subagents::Stopped::Thread(scope),
+            &outcome.closed_questions,
+        )
+        .await;
         Ok(())
     }
 
@@ -945,14 +1016,7 @@ impl Engine {
     /// "run을 돌리는 pod가 받은 중지는 바로 알린다"); other owners see it within a write cycle. The
     /// runs asked to stop may be others than the one named (a carrier, a merging run).
     pub(crate) fn stopped(&self, outcome: &CancelOutcome) {
-        for run in &outcome.requested {
-            if let Some(signals) = self.inner.lease.signals(run) {
-                signals.fire_cancel();
-            }
-        }
-        if !outcome.cancelled.is_empty() {
-            self.inner.notify();
-        }
+        stopped(&self.inner, outcome);
     }
 
     /// A handle on a run this process may never have seen: one read of its
@@ -997,7 +1061,17 @@ impl Engine {
     pub async fn archive_thread(&self, scope: &ExecutionScope) -> Result<()> {
         self.inner.open()?;
         scope.validate_conversation()?;
-        self.inner.store.archive_thread(scope).await
+        // The store closes the parked calls with the thread (core K6); nothing carries an
+        // archived thread on, so their sub-agents are stopped.
+        let outcome = self.inner.questions.archive_thread(scope).await?;
+        self.stop_teams(scope.validate_conversation()?).await?;
+        crate::subagents::stop_children(
+            &self.inner,
+            crate::subagents::Stopped::Thread(scope),
+            &outcome.closed_questions,
+        )
+        .await;
+        Ok(())
     }
 
     /// api.md `delete_thread`: marks the thread and stops it, then purges its contents in
@@ -1022,6 +1096,8 @@ impl Engine {
                 signals.mark_thread_deleted(deleted);
             }
         };
+        self.stop_teams(scope.validate_conversation()?).await?;
+        let children = crate::subagents::waiting_children(&self.inner, scope).await;
         mark(true);
         let outcome = match self.inner.questions.delete_thread(scope).await {
             Ok(outcome) => outcome,
@@ -1031,6 +1107,9 @@ impl Engine {
             }
         };
         self.stopped(&outcome);
+        for child in children {
+            crate::subagents::stop_child(&self.inner, &child).await;
+        }
         while self.inner.store.purge_thread(scope, PURGE_ROWS).await? {}
         Ok(())
     }

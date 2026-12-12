@@ -278,7 +278,10 @@ async fn demotion_replaces_the_writer_connection() {
         .await
         .unwrap();
     let refused = store
-        .archive_thread(&ExecutionScope::from(ThreadId::from("t")))
+        .archive_thread(
+            &ExecutionScope::from(ThreadId::from("t")),
+            &|_: &stonetread_core::ThreadMoment| Vec::new(),
+        )
         .await;
     admin
         .execute("SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF")
@@ -321,6 +324,7 @@ async fn dispatch_ddl_replay_keeps_both_queues_intact() {
            VALUES (71,'ordinary','search','queued','user:one',JSON_OBJECT()),
                   (71,'plan-a','search','queued','user:one',JSON_OBJECT('dispatch_id','a')),
                   (71,'plan-b','search','queued','user:one',JSON_OBJECT('dispatch_id','b'));
+         DELETE FROM st_migrations WHERE version > 7;
          UPDATE st_migrations SET success=FALSE WHERE version=7",
         )
         .await
@@ -348,4 +352,137 @@ async fn dispatch_ddl_replay_keeps_both_queues_intact() {
             sqlx::error::ErrorKind::UniqueViolation
         );
     }
+}
+
+/// The sub-agent migration can also stop between its DDL and its journal row. Running it
+/// again keeps a sub-agent's scope linked to its parent and adds nothing twice.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn subagent_ddl_replay_keeps_the_parent_links() {
+    let Some(database) = TestDatabase::create("st_subagent_upgrade").await else {
+        return;
+    };
+    let store = database.store();
+    store
+        .pool()
+        .execute(
+            "INSERT INTO st_execution_scopes(id, scope_key) VALUES (81, 'parent');
+         INSERT INTO st_execution_scopes(id, scope_key, parent_scope_id) VALUES (82, 'child', 81);
+         DELETE FROM st_migrations WHERE version > 8;
+         UPDATE st_migrations SET success=FALSE WHERE version=8",
+        )
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let parent: Option<u64> =
+        sqlx::query_scalar("SELECT parent_scope_id FROM st_execution_scopes WHERE id=82")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(parent, Some(81));
+    let (columns, keys): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE()
+                   AND table_name='st_execution_scopes' AND column_name='parent_scope_id'),
+                (SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics
+                   WHERE table_schema=DATABASE() AND table_name='st_execution_scopes'
+                   AND column_name='parent_scope_id')",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!((columns, keys), (1, 1));
+    let done: bool = sqlx::query_scalar("SELECT success FROM st_migrations WHERE version=8")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert!(done);
+}
+
+/// Recover an interrupted task table migration without replacing live task state.
+/// Removing the owning execution scope must still remove its team.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn team_ddl_replay_preserves_the_revision_and_scope_link() {
+    let Some(database) = TestDatabase::create("st_team_upgrade").await else {
+        return;
+    };
+    let store = database.store();
+    store
+        .pool()
+        .execute(
+            "INSERT INTO st_execution_scopes(id, scope_key) VALUES (91, 'team');
+             INSERT INTO st_agent_teams(root_key, scope_id, thread_key, revision, active, state)
+               VALUES ('root', 91, 'team', 7, TRUE, JSON_OBJECT('task', 'pending'));
+             DELETE FROM st_migrations WHERE version > 9;
+             UPDATE st_migrations SET success=FALSE WHERE version=9",
+        )
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let row: (bool, u64, bool, String) = sqlx::query_as(
+        "SELECT success, revision, active, state->>'$.task'
+         FROM st_migrations CROSS JOIN st_agent_teams WHERE version=9 AND root_key='root'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(row, (true, 7, true, "pending".into()));
+    store
+        .pool()
+        .execute("DELETE FROM st_execution_scopes WHERE id=91")
+        .await
+        .unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM st_agent_teams")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+/// The original run total is still readable after adding scopes, dispatches and
+/// teams. A missing team link is a conversation run, not an unowned private run.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn usage_reads_legacy_run_totals_after_upgrade() {
+    use stonetread_core::{Author, RunKind, RunTotals, Store, ThreadId, Usage};
+    let Some(database) = previous_database("st_usage_upgrade").await else {
+        return;
+    };
+    let store = database.store();
+    let totals = RunTotals {
+        steps: 2,
+        usage: Usage::new(29, 5).cached_tokens(7).reasoning_tokens(3),
+    };
+    sqlx::query(
+        "INSERT INTO st_runs (thread_id, run_key, agent_key, status, requested_by, request, token_usage) \
+         VALUES (71, 'legacy', 'agent', 'succeeded', 'user:old', '{}', ?)",
+    )
+    .bind(sqlx::types::Json(totals))
+    .execute(store.pool()).await.unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let report = database
+        .second_store()
+        .await
+        .thread_usage(&ThreadId::from("kept"), &Author::user("old"))
+        .await
+        .unwrap();
+    assert_eq!(report.usage, totals.usage);
+    assert_eq!(report.runs.len(), 1);
+    assert_eq!(report.runs[0].kind, RunKind::Thread);
+    assert_eq!(report.runs[0].steps, 2);
+    assert_eq!(report.runs[0].run_id, "legacy");
+    assert!(!report.active);
+    assert_eq!(report.tasks, []);
 }

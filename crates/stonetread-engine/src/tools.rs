@@ -23,9 +23,11 @@ use crate::questions::{self, CallShown};
 use crate::recheck;
 use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
-    RESULT_UNKNOWN, gate_refused, invalid_arguments, no_such_tool, tool_error, tool_said,
+    RESULT_UNKNOWN, SUBAGENT_CANNOT_ASK, gate_refused, invalid_arguments, no_such_tool,
+    too_many_subagents, tool_error, tool_said,
 };
 
+use crate::subagents::{self, Delegation};
 use authorization::Authorization;
 pub(crate) use authorization::gate_call;
 use execution::run_calls;
@@ -77,7 +79,9 @@ const TOO_DEEPLY_NESTED: &str = "[StoneTread: arguments nested deeper than 100 l
 pub(crate) enum StepOutcome {
     Next,
     Interrupted,
-    WaitsForClient,
+    /// The run ends `succeeded` and waits outside it: for a client tool's result, or for the
+    /// sub-agents it handed tasks to.
+    Waits,
 }
 
 /// What carrying on did.
@@ -104,10 +108,10 @@ pub(crate) fn parse_arguments(arguments: &str) -> Result<Value, String> {
 #[derive(Clone)]
 pub(crate) struct Exec {
     pub(crate) message_seq: u64,
-    key: ToolCallId,
+    pub(crate) key: ToolCallId,
     pub(crate) name: String,
     arguments: String,
-    args: Value,
+    pub(crate) args: Value,
     pub(crate) kind: CallKind,
     pub(crate) runs_on: RunsOn,
     pub(crate) allowed_by: AllowedBy,
@@ -116,7 +120,7 @@ pub(crate) struct Exec {
     retry: bool,
     /// The call's `retries` once this start is made.
     retries: u8,
-    requested_by: Option<Author>,
+    pub(crate) requested_by: Option<Author>,
     pub(crate) approved_by: Option<Author>,
     input: Option<Value>,
     pub(crate) account: Option<String>,
@@ -215,7 +219,7 @@ impl Exec {
         exec
     }
 
-    fn shown(&self) -> CallShown<'_> {
+    pub(crate) fn shown(&self) -> CallShown<'_> {
         CallShown {
             id: &self.key,
             tool: &self.name,
@@ -262,10 +266,14 @@ fn tool_context(
     parts.requested_by.clone_from(&exec.requested_by);
     parts.approved_by = approved_by;
     parts.input.clone_from(&exec.input);
+    parts.team.clone_from(&record.request.team);
     parts.data = live.parts.data.clone();
     parts.cancel = live.owned.signals.cancel_token();
     parts.host = host;
     parts.preparation = exec.preparation.clone();
+    parts
+        .subagent_parent
+        .clone_from(&record.request.subagent_parent);
     ToolContext::new(parts)
 }
 
@@ -428,7 +436,8 @@ impl Batch {
     }
 }
 
-/// The outcome of the questions a step or carrying on left.
+/// The outcome of the questions a step or carrying on left, and of its parked `delegate_task` calls
+/// (a run that parked them ends once its step's other tools are done: subagents.md step 5).
 fn outcome(live: &Live) -> StepOutcome {
     let questions = &live.finish_questions;
     if questions
@@ -436,13 +445,28 @@ fn outcome(live: &Live) -> StepOutcome {
         .any(|question| question.blocking && question.kind != QuestionKind::ClientTool)
     {
         StepOutcome::Interrupted
-    } else if questions
-        .iter()
-        .any(|question| question.kind == QuestionKind::ClientTool)
+    } else if live.delegated
+        || questions
+            .iter()
+            .any(|question| question.kind == QuestionKind::ClientTool)
     {
-        StepOutcome::WaitsForClient
+        StepOutcome::Waits
     } else {
         StepOutcome::Next
+    }
+}
+
+/// A sub-agent's run: it never asks a person (subagents.md "제한").
+fn is_child(live: &Live) -> bool {
+    live.owned.record.request.subagent_parent.is_some() || live.owned.record.request.team.is_some()
+}
+
+/// Where a run's remembered approvals are looked up: its own conversation, or, for a
+/// sub-agent, its parent's (subagents.md "제한").
+pub(crate) fn grant_scope(live: &Live) -> stonetread_core::ExecutionScope {
+    match &live.owned.record.request.subagent_parent {
+        Some(parent) => parent.scope().clone(),
+        None => live.owned.record.scope.clone(),
     }
 }
 
@@ -459,6 +483,7 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
     let mut asks: Vec<(Exec, bool, Ask, bool)> = Vec::new();
     let mut waiting: Vec<Exec> = Vec::new();
     let mut clients: Vec<Exec> = Vec::new();
+    let mut delegations: Vec<Delegation> = Vec::new();
     for call in calls {
         // Step 1: the arguments (no gate for invalid JSON), then the name.
         let args = match parse_arguments(&call.arguments) {
@@ -477,6 +502,9 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
         }
         let mut exec = Exec::new(call, args, kind, requested_by.clone());
         let validation = match &exec.kind {
+            CallKind::Team(spec) => {
+                stonetread_core::limits::check_schema_value(&spec.parameters, &exec.args)
+            }
             CallKind::Server(tool) => tool.prepare_arguments(&exec.args, &exec.preparation),
             CallKind::Toolset { tool, .. } => {
                 stonetread_core::limits::check_schema_value(tool.input_schema(), &exec.args)
@@ -486,6 +514,23 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
         if let Err(error) = validation {
             batch.fail(live, &exec.key, invalid_arguments(error.message()));
             continue;
+        }
+        // `delegate_task`'s arguments against its declared schema, before the sub-agent is named.
+        if matches!(exec.kind, CallKind::Delegate)
+            && let Err(content) = subagents::check_arguments(live, &exec.args)
+        {
+            batch.fail(live, &exec.key, content);
+            continue;
+        }
+        let mut named = None;
+        if matches!(exec.kind, CallKind::Delegate) {
+            match subagents::named(live, &exec.args) {
+                Ok(found) => named = Some(found),
+                Err(content) => {
+                    batch.fail(live, &exec.key, content);
+                    continue;
+                }
+            }
         }
         let wait = match &exec.kind {
             CallKind::AskUser { wait } => {
@@ -537,12 +582,29 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
                     batch.change(allowed_by_gate(&exec.key));
                     waiting.push(exec);
                 }
+                (CallKind::Delegate, _) => {
+                    let most = live.owned.settings.max_subagents_per_step;
+                    match named.take() {
+                        Some((subagent, task)) if delegations.len() < most => {
+                            batch.change(allowed_by_gate(&exec.key));
+                            delegations.push(Delegation {
+                                exec,
+                                subagent,
+                                task,
+                            });
+                        }
+                        _ => batch.fail(live, &exec.key, too_many_subagents(most)),
+                    }
+                }
                 _ => open.push(exec),
             },
         }
     }
     batch.write(live).await?;
-    // Step 3: a remembered approval is looked up before asking.
+    // Step 3: a remembered approval is looked up before asking. A sub-agent looks in its
+    // parent's conversation, and is refused where it would ask (subagents.md "제한").
+    let child = is_child(live);
+    let mut refused = Batch::default();
     for (mut exec, input, ask, joint) in asks {
         if let Some(grant) = exec.matching_grant(live, input, &ask, joint).await? {
             exec.allowed_by = AllowedBy::Grant;
@@ -550,6 +612,17 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
             exec.approved_by = Some(grant.granted_by);
             exec.ask = Some((input, ask));
             open.push(exec);
+            continue;
+        }
+        if child {
+            refused.result(
+                live,
+                &exec.key,
+                (Pending, Denied),
+                SUBAGENT_CANNOT_ASK.to_owned(),
+                Some(SUBAGENT_CANNOT_ASK.to_owned()),
+                None,
+            );
             continue;
         }
         live.finish_questions.push(questions::gate_question(
@@ -574,9 +647,13 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
         live.finish_questions
             .push(questions::client_tool(&exec.shown(), requested_by.as_ref()));
     }
+    refused.write(live).await?;
     if live.owned.signals.is_cancelled() {
         return Err(Exit::Cancelled);
     }
+    // The `delegate_task` calls are parked and their children admitted before the step's other
+    // tools run, so the children work beside them (subagents.md "세워 두기").
+    Box::pin(subagents::park(live, delegations)).await?;
     // Step 4: one start for every open call; then they run (steps 5 and 6).
     run_calls(live, open).await?;
     Ok(outcome(live))
@@ -641,6 +718,12 @@ async fn unknown_rules(
         carrying::Retry::Told(content, error) => {
             // `retries` stays 0: nothing started again.
             batch.unknown(live, &exec.key, tool_said(&content, said), error);
+            batch.write(live).await?;
+            Ok(None)
+        }
+        carrying::Retry::Ask if is_child(live) => {
+            // A sub-agent does not ask whether to run a call again (subagents.md "제한").
+            batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
             batch.write(live).await?;
             Ok(None)
         }
@@ -711,6 +794,12 @@ async fn asking_run<'a>(
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
     let takeover = matches!(live.owned.ownership, Ownership::TakenOver(_));
+    // The run that carries a parent on reads its sub-agents' results first.
+    Box::pin(subagents::carry(live)).await?;
+    if takeover {
+        // A run that parked `delegate_task` calls ends after its step: their children are admitted.
+        Box::pin(subagents::resume(live)).await?;
+    }
     let calls = read(|| {
         crate::carrying::waiting_for(
             live.store().inner(),
@@ -722,7 +811,7 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
     .await?;
     if calls.is_empty() {
         return Ok(CarriedOn {
-            outcome: StepOutcome::Next,
+            outcome: outcome(live),
             any: false,
         });
     }
@@ -734,6 +823,15 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
     let mut any = false;
     for waiting in calls {
         let id = waiting.call.tool_call_id.clone();
+        // A run taken over after it parked its `delegate_task` calls ends as the parking run would
+        // have: it never writes the result of one of them, though its question expired or its
+        // result came before the takeover. The run that continues it announces and closes them,
+        // once (subagents.md step 9); in this run its sub-agent was suspended.
+        if waiting.asked.as_ref().is_some_and(|question| {
+            question.kind == QuestionKind::Subagent && question.run_id == live.owned.record.run_id
+        }) {
+            continue;
+        }
         match crate::carrying::next(&waiting, &live.owned.record).map_err(Exit::Failed)? {
             Next::Leave => continue,
             Next::Close {
@@ -742,6 +840,17 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
                 content,
                 error,
             } => {
+                // An expired `delegate_task` call: its sub-agent is announced again and ends.
+                if let Some(task) = waiting
+                    .asked
+                    .as_ref()
+                    .filter(|question| question.kind == QuestionKind::Subagent)
+                    .and_then(|question| question.body.subagent.as_ref())
+                {
+                    batch
+                        .events
+                        .extend(subagents::told(task, &id, subagents::expired()));
+                }
                 batch.result(live, &id, (from, to), content, error, None);
             }
             Next::Gate => {

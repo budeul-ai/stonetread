@@ -45,7 +45,9 @@ pub async fn w1_every_fenced_write_raises_write_seq_by_one(h: &Harness) {
     check("prepare_run").await;
     writer.begin_step(store, 1, true).await;
     check("begin_step").await;
-    writer.call(store, "a-1", &["call-1", "call-2"]).await;
+    writer
+        .call(store, "a-1", &["call-1", "call-2", "call-3"])
+        .await;
     check("write_step").await;
     writer.start_calls(store, vec![by_gate("call-1")]).await;
     check("start_tool_calls").await;
@@ -62,6 +64,10 @@ pub async fn w1_every_fenced_write_raises_write_seq_by_one(h: &Harness) {
     check("update_tool_calls").await;
     writer.post(store, posted("call-2", 1)).await;
     check("post_question").await;
+    writer
+        .park(store, vec![super::build::subagent("call-3")])
+        .await;
+    check("park_subagents").await;
     writer.flush(store, vec![draft("TEXT_MESSAGE_START")]).await;
     check("flush_events").await;
     let compaction = NewCompaction {

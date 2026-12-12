@@ -348,7 +348,56 @@ async fn c13_a_client_tool_result_keeps_the_screens_message_id(backend: Backend)
     check(&[], &support::events(&frames), false);
 }
 
+/// A task update can share a run's sequence range without becoming part of that POST.
+async fn task_news_is_committed_once_and_excluded_from_the_request(backend: Backend) {
+    use stonetread_core::{EventTranslator, TeamRecord, ThreadNews};
+
+    let log = backend.log().await;
+    let run = log.start("r1", "lead").await;
+    let thread = log.thread.validate_conversation().unwrap();
+    let team = log.store.team_store().unwrap();
+    let record = TeamRecord {
+        thread: thread.clone(),
+        root: "root".into(),
+        version: 0,
+        state: json!({ "body": "private" }),
+        active: true,
+    };
+    let changes = vec![ThreadNews::TaskChanged {
+        id: "child".into(),
+        root_id: record.root.clone(),
+        agent: "researcher".into(),
+        status: "running".into(),
+    }];
+    let translator = stonetread_agui::Translator::new();
+    let plan = |moment: &stonetread_core::ThreadMoment| translator.news(moment);
+    let before = log.head().await;
+    for expected in [true, false] {
+        let saved = team
+            .save_team(record.clone(), changes.clone(), &plan)
+            .await
+            .unwrap();
+        assert_eq!(saved, expected);
+    }
+    let events = written_after(&log, before).await;
+    assert_eq!(types(&events), ["CUSTOM"]);
+    assert_eq!(events[0]["name"], "stonetread.task");
+    assert!(!events[0].to_string().contains("private"));
+    log.finish(run, RunStatus::Succeeded, vec![]).await;
+    let (_tailer, subscriptions) = subscriptions(&log.store);
+    let mut response = subscriptions
+        .response(thread, "req".into(), vec!["r1".into()], vec![])
+        .unwrap();
+    let mut frames = Vec::new();
+    while let Some(frame) = response.next().await {
+        frames.push(frame.unwrap());
+    }
+    check(&[], &support::events(&frames), false);
+    assert_eq!(frames.len(), 2);
+}
+
 on_both_stores!(
+    task_news_is_committed_once_and_excluded_from_the_request,
     c1_a_persons_message_without_a_run_is_a_wrapping_run,
     c3_a_blocking_answer_without_a_run_finishes_with_the_interrupts_left,
     c4_a_blocking_answer_during_a_run_is_custom_stonetread_interrupts,

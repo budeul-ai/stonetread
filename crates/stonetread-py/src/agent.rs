@@ -6,13 +6,14 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use std::sync::Arc;
-use stonetread::{Agent, RecentRuns, Skill, SkillToolset, Toolset};
+use stonetread::{Agent, RecentRuns, Skill, SkillToolset, Subagent, SubagentContext, Toolset};
 
 use crate::bridge::{Hook, type_name};
 use crate::convert::{self, Record};
 use crate::errors;
 use crate::hooks::{ContextAdapter, skill_loader};
 use crate::policy::{PyContextPolicy, PyModelParams, PyOutputSpeed};
+use crate::tasks::PyCollaboration;
 use crate::tool;
 use crate::toolset::{PyMcpToolset, PyScriptedToolset};
 
@@ -238,6 +239,62 @@ impl PySkillToolset {
     }
 }
 
+/// An agent the model can delegate to. The parent agent checks keys, descriptions and timeouts.
+#[pyclass(frozen, module = "stonetread", eq, name = "Subagent")]
+#[derive(PartialEq)]
+pub(crate) struct PySubagent {
+    value: Subagent,
+}
+
+#[pymethods]
+impl PySubagent {
+    #[new]
+    #[pyo3(signature = (key, description, *, timeout=None, context="task"))]
+    fn new(
+        py: Python<'_>,
+        key: String,
+        #[pyo3(from_py_with = convert::text_arg)] description: String,
+        timeout: Option<&Bound<'_, PyAny>>,
+        context: &str,
+    ) -> PyResult<Self> {
+        let context = match context {
+            "task" => SubagentContext::Task,
+            "conversation" => SubagentContext::Conversation,
+            _ => {
+                return Err(errors::invalid_argument(
+                    py,
+                    "context must be 'task' or 'conversation'",
+                ));
+            }
+        };
+        let mut value = Subagent::new(key).description(description).context(context);
+        if let Some(duration) = convert::opt_duration(timeout, "timeout")? {
+            value = value.timeout(duration);
+        }
+        Ok(Self { value })
+    }
+
+    #[getter]
+    fn key(&self) -> &str {
+        self.value.key.as_str()
+    }
+
+    #[getter]
+    fn description(&self) -> &str {
+        &self.value.description
+    }
+
+    #[getter]
+    fn timeout(&self) -> Option<f64> {
+        self.value.timeout.map(convert::secs)
+    }
+
+    #[getter]
+    fn context(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(convert::serialized(py, &self.value.context)?.unbind())
+    }
+}
+
 /// An agent: its key, its model, its instructions, its tools.
 #[pyclass(frozen, module = "stonetread", name = "Agent")]
 pub(crate) struct PyAgent {
@@ -267,7 +324,7 @@ impl PyAgent {
     #[pyo3(signature = (
         key, *, name=None, model, params=None, instructions=None, tools=None, toolsets=None,
         skills=None, skill_tools=None, context_sources=None, context_policy=None, output_speed=None, max_steps=None,
-        read_messages_while_running=None
+        read_messages_while_running=None, subagents=None, collaboration=None, background_agent=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -286,6 +343,9 @@ impl PyAgent {
         output_speed: Option<&PyOutputSpeed>,
         #[pyo3(from_py_with = crate::convert::numeric)] max_steps: Option<u32>,
         read_messages_while_running: Option<bool>,
+        subagents: Option<&Bound<'_, PyAny>>,
+        collaboration: Option<&PyCollaboration>,
+        background_agent: Option<String>,
     ) -> PyResult<Self> {
         let mut builder = Agent::builder(key).model(model);
         if let Some(name) = name {
@@ -333,6 +393,21 @@ impl PyAgent {
                 ))
             })?;
             builder = builder.skill(skill.get().skill.clone());
+        }
+        if let Some(target) = background_agent {
+            builder = builder.background_agent(target);
+        }
+        if let Some(config) = collaboration {
+            builder = builder.collaboration(config.value.clone());
+        }
+        for item in each(subagents, "subagents")? {
+            let subagent = item.cast::<PySubagent>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "subagents= takes Subagent objects, got {}",
+                    type_name(&item)
+                ))
+            })?;
+            builder = builder.subagent(subagent.get().value.clone());
         }
         for item in each(context_sources, "context_sources")? {
             if let Ok(recent) = item.cast::<PyRecentRuns>() {
@@ -440,6 +515,34 @@ impl PyAgent {
             .collect()
     }
 
+    /// The agents this one may delegate to, in registration order.
+    #[getter]
+    fn subagents(&self) -> Vec<PySubagent> {
+        self.agent
+            .subagents()
+            .iter()
+            .cloned()
+            .map(|value| PySubagent { value })
+            .collect()
+    }
+
+    /// The registered lead for work launched from conversations.
+    #[getter]
+    fn background_agent(&self) -> Option<&str> {
+        self.agent
+            .background_agent()
+            .map(stonetread::AgentKey::as_str)
+    }
+
+    /// Task tools and limits when enabled for this agent.
+    #[getter]
+    fn collaboration(&self) -> Option<PyCollaboration> {
+        self.agent
+            .collaboration()
+            .cloned()
+            .map(|value| PyCollaboration { value })
+    }
+
     /// Its own context policy, or `None` for the Runtime's.
     #[getter]
     fn context_policy(&self) -> Option<PyContextPolicy> {
@@ -479,6 +582,7 @@ impl PyAgent {
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAgent>()?;
+    m.add_class::<PySubagent>()?;
     m.add_class::<PyRecentRuns>()?;
     m.add_class::<PySkill>()?;
     m.add_class::<PySkillToolset>()?;

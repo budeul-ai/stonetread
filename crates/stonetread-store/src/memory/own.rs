@@ -15,17 +15,15 @@ pub(super) fn start_run(
     run: &RunRef,
     start: RunStartWrite,
 ) -> Result<StartOutcome> {
-    if !world.scopes.contains_key(&run.scope) {
-        return Err(Error::run_not_found(&run.scope, &run.run_id));
+    let not_found = || Error::run_not_found(&run.scope, &run.run_id);
+    let rows = &world.scopes.get(&run.scope).ok_or_else(not_found)?.rows;
+    let record = rows.run(&run.run_id).ok_or_else(not_found)?;
+    if let Some(why) = rows.why_not_startable(world, record, now) {
+        return Ok(StartOutcome::NotStartable(why));
     }
+    let dispatch = record.request.dispatch_id.clone();
     world.transact(&run.scope, now, |tx| {
-        let Some(record) = tx.rows.run(&run.run_id) else {
-            return Err(Error::run_not_found(&run.scope, &run.run_id));
-        };
-        if let Some(why) = tx.rows.why_not_startable(record) {
-            return Ok(StartOutcome::NotStartable(why));
-        }
-        if let Some(id) = record.request.dispatch_id.clone() {
+        if let Some(id) = dispatch {
             super::dispatch::change(tx, &id, &run.run_id, crate::dispatch::Change::Start)?;
         }
         // O1: where the run's events begin, whether the start writes one or not.

@@ -43,6 +43,8 @@ pub struct OwnedRun {
     /// only: a direct fenced write by a body would make the writer's next write
     /// `AlreadyApplied` for a write it never made.
     pub store: StoreReads,
+    /// The engine, for what a run admits outside itself: its sub-agents' runs.
+    pub(crate) engine: std::sync::Weak<crate::engine::Inner>,
 }
 
 /// The store's read methods, and nothing else. Cheap to clone.
@@ -177,6 +179,10 @@ pub struct OutputSoFar {
     pub open_tool_calls: Vec<ToolCallId>,
     /// Steps started and not finished on the wire.
     pub open_steps: Vec<String>,
+    /// Sub-agents announced and not closed on the wire, with their agents.
+    pub open_subagents: Vec<(stonetread_core::RunId, AgentKey)>,
+    /// Every sub-agent the run announced (`SUBAGENT_STARTED`), closed or not.
+    pub told_subagents: Vec<stonetread_core::RunId>,
 }
 
 /// How a body ended.

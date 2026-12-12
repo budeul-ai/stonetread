@@ -16,6 +16,8 @@ mod rules;
 mod state;
 mod stop;
 mod sweeps;
+mod team;
+mod usage;
 mod writes;
 
 use std::fmt;
@@ -31,8 +33,8 @@ use stonetread_core::{
     ResponseRecorded, RunFinish, RunFinished, RunId, RunPreparation, RunQuery, RunRecord, RunRef,
     RunRequested, RunStartWrite, RunSummary, RunSummaryQuery, StartOutcome, StepInput, StepStart,
     StepWrite, StepWritten, Store, StoreFuture, StoredConversation, StoredEvent, StoredMessage,
-    ThreadActivity, ThreadHead, ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord,
-    ToolCallStart, ToolCallStarted, ToolCallUpdate,
+    SubagentPark, ThreadActivity, ThreadHead, ThreadInput, ThreadRecord, ToolCallQuery,
+    ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
 };
 use time::{Duration as TimeDelta, UtcDateTime};
 
@@ -95,6 +97,9 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    fn team_store(&self) -> Option<&dyn stonetread_core::TeamStore> {
+        Some(self)
+    }
     fn now(&self) -> StoreFuture<'_, UtcDateTime> {
         Box::pin(async move { Ok(self.clock_now()) })
     }
@@ -105,6 +110,11 @@ impl Store for MemoryStore {
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, RunRequested> {
         Box::pin(async move {
+            if request.request.team.is_some() {
+                return Err(stonetread_core::Error::invalid_argument(
+                    "team runs require admit_team_run",
+                ));
+            }
             crate::checks::new_run(&request)?;
             self.with(|world, now| request::request_run(world, now, request, plan))
         })
@@ -437,6 +447,19 @@ impl Store for MemoryStore {
         })
     }
 
+    fn park_subagents<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        park: SubagentPark,
+    ) -> StoreFuture<'a, Fenced<()>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            crate::checks::park(&park)?;
+            self.with(|world, now| writes::park_subagents(world, now, run, fence, park))
+        })
+    }
+
     fn flush_events(&self, batches: Vec<EventBatch>) -> StoreFuture<'_, Vec<Fenced<EventRange>>> {
         Box::pin(async move {
             crate::checks::batches(&batches)?;
@@ -498,7 +521,9 @@ impl Store for MemoryStore {
     }
 
     fn startable_runs(&self, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
-        Box::pin(async move { Ok(self.with(|world, _| sweeps::startable_runs(world, limit))) })
+        Box::pin(
+            async move { Ok(self.with(|world, now| sweeps::startable_runs(world, now, limit))) },
+        )
     }
 
     fn expired_leases(&self, grace: Duration, limit: u32) -> StoreFuture<'_, Vec<RunRef>> {
@@ -672,17 +697,33 @@ impl Store for MemoryStore {
         })
     }
 
-    fn thread_activity<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ThreadActivity> {
+    fn thread_usage<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        by: &'a Author,
+    ) -> StoreFuture<'a, stonetread_core::ThreadUsage> {
         Box::pin(async move {
-            scope.validate()?;
-            Ok(self.with(|world, _| sweeps::thread_activity(world, scope)))
+            thread.validate()?;
+            by.validate()?;
+            usage::thread_usage(&self.world(), thread, by)
         })
     }
 
-    fn archive_thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ()> {
+    fn thread_activity<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ThreadActivity> {
         Box::pin(async move {
             scope.validate()?;
-            self.with(|world, now| stop::archive_thread(world, now, scope))
+            Ok(self.with(|world, now| sweeps::thread_activity(world, now, scope)))
+        })
+    }
+
+    fn archive_thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
+        Box::pin(async move {
+            scope.validate()?;
+            self.with(|world, now| stop::archive_thread(world, now, scope, plan))
         })
     }
 
@@ -734,11 +775,9 @@ impl Store for MemoryStore {
                     "standalone purge batch size must be positive",
                 ));
             }
-            Ok(
-                self.with(|world, _| {
-                    stop::purge_standalone(world, root, finished_before, max_rows)
-                }),
-            )
+            Ok(self.with(|world, now| {
+                stop::purge_standalone(world, now, root, finished_before, max_rows)
+            }))
         })
     }
 
@@ -749,7 +788,7 @@ impl Store for MemoryStore {
     ) -> StoreFuture<'a, bool> {
         Box::pin(async move {
             scope.validate()?;
-            self.with(|world, _| stop::purge_thread(world, scope, max_rows))
+            self.with(|world, now| stop::purge_thread(world, now, scope, max_rows))
         })
     }
 

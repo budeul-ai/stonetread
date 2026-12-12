@@ -5,15 +5,17 @@ use serde_json::Value;
 use sqlx::types::Json;
 use stonetread_core::{
     Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, ExecutionScope,
-    InputOutcome, Message, QuestionMessage, QuestionRecord, QuestionStatus, Remember, RunStatus,
-    StoredMessage, ThreadInput, ThreadNews, ToolCallStatus,
+    InputOutcome, Message, QuestionId, QuestionKind, QuestionMessage, QuestionRecord,
+    QuestionStatus, Remember, RunStatus, StoredMessage, SubagentResult, ThreadInput, ThreadNews,
+    ToolCallStatus,
 };
 
 use super::tx::{Tx, later};
 use super::{MysqlStore, Res};
 use crate::rules::{
-    Answering, Taken, answered_call, judge_answer, question_message, remembered, result_answer,
-    result_id_taken, result_message, takes_result, unknown_call,
+    Answering, Taken, answered_call, check_subagent_result, judge_answer, no_subagent_call,
+    question_message, refuse_client_result, remembered, result_answer, result_id_taken,
+    result_message, takes_result, unknown_call,
 };
 
 // A standalone scope is admitted by its root request. An answer from another worker must
@@ -51,6 +53,9 @@ pub(super) async fn record_in(
     }
     for result in input.tool_results {
         take_tool_result(tx, result, by, &mut taken).await?;
+    }
+    for result in input.subagent_results {
+        take_subagent_result(tx, result, by, &mut taken).await?;
     }
     let mut shown = Vec::new();
     // Batch ordinary messages (K3, K4). Each explicit reply needs its question checked
@@ -286,7 +291,11 @@ async fn take_tool_result(
     let Some((status, result_seq, call_run)) = found else {
         return Err(unknown_call(&result.tool_call_id, &tx.scope.key).into());
     };
-    if !ToolCallStatus::parse(&status).is_some_and(|status| takes_result(result_seq, status)) {
+    let status = ToolCallStatus::parse(&status);
+    if let Some(status) = status {
+        refuse_client_result(&result.tool_call_id, status)?;
+    }
+    if !status.is_some_and(|status| takes_result(result_seq, status)) {
         taken.outcome.ignored_tool_results.push(result.tool_call_id);
         return Ok(());
     }
@@ -339,6 +348,99 @@ async fn take_tool_result(
     // C1: a client tool result is carried on like an answer to a blocking question.
     let carrier = tx.pick_carrier(asking).await?;
     taken.continue_with(carrier);
+    Ok(())
+}
+
+/// A11 and C1 for one sub-agent's result.
+async fn take_subagent_result(
+    tx: &mut Tx,
+    result: SubagentResult,
+    by: Option<&Author>,
+    taken: &mut Taken,
+) -> Res<()> {
+    check_subagent_result(&result)?;
+    let question_id = QuestionId::for_call(&result.tool_call_id);
+    let Some((question_row, question)) = tx
+        .question(question_id.as_str())
+        .await?
+        .filter(|(_, question)| question.kind == QuestionKind::Subagent)
+    else {
+        return Err(no_subagent_call(&result.tool_call_id, &tx.scope.key).into());
+    };
+    let found: Option<(String, Option<u64>)> = sqlx::query_as(
+        "SELECT status, result_seq FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ? \
+         FOR UPDATE",
+    )
+    .bind(tx.scope.id)
+    .bind(result.tool_call_id.as_str())
+    .fetch_optional(&mut *tx.conn)
+    .await?;
+    let Some((status, result_seq)) = found else {
+        return Err(no_subagent_call(&result.tool_call_id, &tx.scope.key).into());
+    };
+    // A11: a closed question takes nothing: the parent was stopped, it expired, or this
+    // result came before.
+    if question.status != QuestionStatus::Pending {
+        taken.outcome.ignored_tool_results.push(result.tool_call_id);
+        return Ok(());
+    }
+    if question.expires_at.is_some_and(|at| at <= tx.now) {
+        if let Some(expired) = Box::pin(super::stop::expire_due(tx, &question_id)).await? {
+            taken.answer_news.push(ThreadNews::Closed {
+                question: expired.question,
+                status: QuestionStatus::Expired,
+            });
+            taken.continue_with(expired.continued.map(|run| run.run_id));
+        }
+        taken.outcome.ignored_tool_results.push(result.tool_call_id);
+        return Ok(());
+    }
+    if ToolCallStatus::parse(&status) == Some(ToolCallStatus::AwaitingSubagent)
+        && result_seq.is_none()
+    {
+        if tx.message_seq(&result.message).await?.is_some() {
+            return Err(result_id_taken(&result.tool_call_id, &result.message).into());
+        }
+        let call = result.tool_call_id.clone();
+        let Some(message) = tx.store_server_message(result.message).await? else {
+            return Err(Error::store("the tool message was not stored").into());
+        };
+        sqlx::query(
+            "UPDATE st_tool_calls SET status = ?, result_seq = ?, error = ?, finished_at = ? \
+             WHERE scope_id = ? AND tool_call_key = ?",
+        )
+        .bind(result.status.as_str())
+        .bind(message.seq)
+        .bind(result.error)
+        .bind(time::OffsetDateTime::from(tx.now))
+        .bind(tx.scope.id)
+        .bind(call.as_str())
+        .execute(&mut *tx.conn)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE st_questions SET status = 'answered', answer = ?, answered_by = ?, \
+         answered_at = ? WHERE id = ?",
+    )
+    .bind(Json(result_answer(&question)))
+    .bind(by.map(|by| by.id().to_owned()))
+    .bind(time::OffsetDateTime::from(tx.now))
+    .bind(question_row)
+    .execute(&mut *tx.conn)
+    .await?;
+    taken.outcome.answered.push(question.question_id.clone());
+    taken.answer_news.push(ThreadNews::Answered {
+        question: question.to_pending(),
+        answer_message: None,
+    });
+    // C1, C4: a running ordinary parent defers picking its carrier until finish.
+    if let Some(asking) = tx.run(&question.run_id).await?
+        && crate::rules::can_reserve_for_result(&asking.run)
+        && !tx.subagents_wait(asking.id).await?
+    {
+        let carrier = tx.pick_carrier(asking.id).await?;
+        taken.continue_with(carrier);
+    }
     Ok(())
 }
 
@@ -404,7 +506,7 @@ pub(super) async fn record_response(
             Some(key) => receipt(&mut tx, key).await?,
             None => None,
         };
-        let input = record_in(&mut tx, input, plan).await?;
+        let input = Box::pin(record_in(&mut tx, input, plan)).await?;
         let reserved = match response.reservation(&input, existing.as_ref())? {
             Some(run) => Some(super::request::request_in(&mut tx, run, plan).await?),
             None => None,

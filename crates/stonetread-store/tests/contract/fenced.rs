@@ -1,4 +1,4 @@
-//! W2, W3, W4 and W7 on every one of the 11 fenced methods, one table: a store that checks
+//! W2, W3, W4 and W7 on every one of the 12 fenced methods, one table: a store that checks
 //! the fence in a helper and bypasses it in one method fails here.
 
 use std::time::Duration;
@@ -6,15 +6,15 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread_core::{
     EventBatch, Fence, Fenced, Message, ModelCallFinish, ModelCallPurpose, ModelCallStart,
-    NewCompaction, RunPreparation, RunRef, RunStatus, RunsOn, StepStart, ToolCallStatus,
-    ToolCallUpdate, Usage,
+    NewCompaction, RunPreparation, RunRef, RunStatus, RunsOn, StepStart, SubagentPark,
+    ToolCallStatus, ToolCallUpdate, Usage,
 };
 
 use super::Harness;
 use super::build::{
     AGENT, KIM, LEASE, POD_2, Writer, agent, by_gate, draft, events, finish, messages, model_call,
     posted, purge_all, questions, quiet, result, run, run_finished, running, said, snapshot,
-    step_with_calls, thread,
+    step_with_calls, subagent, thread,
 };
 
 /// The fenced methods.
@@ -26,6 +26,7 @@ enum Method {
     StartToolCalls,
     UpdateToolCalls,
     PostQuestion,
+    ParkSubagents,
     FlushEvents,
     SaveCompaction,
     StartModelCall,
@@ -33,13 +34,14 @@ enum Method {
     FinishRun,
 }
 
-const METHODS: [Method; 11] = [
+const METHODS: [Method; 12] = [
     Method::PrepareRun,
     Method::BeginStep,
     Method::WriteStep,
     Method::StartToolCalls,
     Method::UpdateToolCalls,
     Method::PostQuestion,
+    Method::ParkSubagents,
     Method::FlushEvents,
     Method::SaveCompaction,
     Method::StartModelCall,
@@ -122,6 +124,13 @@ async fn write(h: &Harness, method: Method, run: &RunRef, fence: Fence, n: u32) 
             )
         }
         Method::PostQuestion => done(store.post_question(run, fence, posted("call-1", n)).await),
+        Method::ParkSubagents => {
+            let park = SubagentPark {
+                questions: vec![subagent("call-1")],
+                events: vec![draft("SUBAGENT_STARTED")],
+            };
+            done(store.park_subagents(run, fence, park).await)
+        }
         Method::FlushEvents => {
             let batch = EventBatch {
                 run: run.clone(),

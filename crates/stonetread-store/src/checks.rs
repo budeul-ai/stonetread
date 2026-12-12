@@ -17,8 +17,8 @@ use stonetread_core::{
     Answer, AnswerKind, CancelTarget, ClientToolResult, Error, EventBatch, EventDraft, EventPlan,
     ExecutionScope, GrantLookup, Message, ModelCallFinish, ModelCallStart, NewCompaction,
     NewQuestion, NewRun, NewToolCall, PostQuestion, QuestionKind, QuestionQuery, Result, RunFinish,
-    RunPreparation, RunRef, RunStartWrite, StepWrite, ThreadInput, ThreadMoment, ToolCallQuery,
-    ToolCallStart, ToolCallUpdate,
+    RunPreparation, RunRef, RunStartWrite, StepWrite, SubagentPark, ThreadInput, ThreadMoment,
+    ToolCallQuery, ToolCallStart, ToolCallUpdate,
 };
 
 /// A serializable value as JSON, for the size and depth checks.
@@ -177,6 +177,55 @@ pub(crate) fn dispatch(plan: &crate::dispatch::Record) -> Result<()> {
     check_json("dispatch plan", &as_json("dispatch plan", plan)?)
 }
 
+/// Check the table keys and the JSON payload before either store tries to save a team.
+pub(crate) fn team_record(record: &stonetread_core::TeamRecord) -> Result<()> {
+    record.thread.validate()?;
+    stonetread_core::RunId::from(&record.root).validate()?;
+    check_json("team state", &record.state)
+}
+
+/// Team runs use an instance's private journal. A follow-up can have a different run
+/// id, but can never attach to an ordinary run or a different team's instance.
+pub(crate) fn team_link(request: &NewRun) -> Result<&stonetread_core::TeamLink> {
+    let link = request
+        .request
+        .team
+        .as_ref()
+        .ok_or_else(|| Error::invalid_argument("missing task link"))?;
+    link.thread.validate()?;
+    if request
+        .scope
+        .standalone_root()
+        .is_none_or(|root| root.as_str() != link.instance)
+        || request.request.subagent_parent.is_some()
+    {
+        return Err(Error::invalid_argument(
+            "a team run requires its own instance scope",
+        ));
+    }
+    Ok(link)
+}
+
+/// Replaying or following up must not rebind another operation's journal.
+pub(crate) fn team_owner(
+    link: &stonetread_core::TeamLink,
+    run: &stonetread_core::RunId,
+    owner: Option<&stonetread_core::StoredRunRequest>,
+) -> Result<()> {
+    let matches = match owner {
+        Some(owner) => owner.team.as_ref().is_some_and(|held| {
+            held.root == link.root && held.thread == link.thread && held.instance == link.instance
+        }),
+        None => run.as_str() == link.instance,
+    };
+    if !matches {
+        return Err(Error::invalid_argument(
+            "the task does not own this instance",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn new_run(request: &NewRun) -> Result<()> {
     if request.request.dispatch_id.is_some() {
         return Err(Error::invalid_argument(
@@ -197,7 +246,13 @@ pub(crate) fn new_run(request: &NewRun) -> Result<()> {
                 )));
             }
         }
-        if root != &request.run_id {
+        if root != &request.run_id
+            && request
+                .request
+                .team
+                .as_ref()
+                .is_none_or(|t| t.instance != root.as_str())
+        {
             return Err(Error::invalid_argument(
                 "a standalone request must name its root run",
             ));
@@ -211,6 +266,20 @@ pub(crate) fn new_run(request: &NewRun) -> Result<()> {
         {
             return Err(Error::invalid_argument(
                 "a standalone request cannot use starts_after or client tools",
+            ));
+        }
+    }
+    // D2: a sub-agent's run has a standalone scope of its own, linked to its parent's.
+    if let Some(parent) = &request.request.subagent_parent {
+        if request.scope.standalone_root().is_none() {
+            return Err(Error::invalid_argument(
+                "a sub-agent's run goes in a standalone scope of its own",
+            ));
+        }
+        parent.scope().validate()?;
+        if parent.scope() == &request.scope {
+            return Err(Error::invalid_argument(
+                "a sub-agent's run cannot be its own parent",
             ));
         }
     }
@@ -268,6 +337,13 @@ pub(crate) fn input(input: &ThreadInput) -> Result<()> {
     }
     input.answers.iter().try_for_each(answer)?;
     input.tool_results.iter().try_for_each(tool_result)?;
+    for result in &input.subagent_results {
+        result.tool_call_id.validate()?;
+        message(&result.message)?;
+        if let Some(error) = &result.error {
+            check_error_text(error)?;
+        }
+    }
     messages(&input.messages)?;
     // The screen's client tools become a queued run's (C1, C3): the same rules as a request's.
     if let Some(tools) = &input.client_tools {
@@ -357,13 +433,49 @@ fn question(question: &NewQuestion) -> Result<()> {
     check_json("a question", &as_json("a question", &question.body)?)
 }
 
+/// Only the engine's `park_subagents` writes a `subagent` question (SP1).
+fn not_a_sub_agents(question: &NewQuestion) -> Result<()> {
+    if question.kind == QuestionKind::Subagent {
+        return Err(Error::invalid_argument(format!(
+            "question `{}` is a sub-agent's: only `park_subagents` writes one",
+            question.question_id
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn post(post: &PostQuestion) -> Result<()> {
     question(&post.question)?;
+    not_a_sub_agents(&post.question)?;
     message(&post.card)?;
     if let Some(result) = &post.result {
         update(result)?;
     }
     events(&post.events)
+}
+
+/// SP2: parked `delegate_task` calls only, each with its call, the call's own question id and its
+/// time.
+pub(crate) fn park(park: &SubagentPark) -> Result<()> {
+    for new in &park.questions {
+        question(new)?;
+        let own_id = new
+            .tool_call_id
+            .as_ref()
+            .is_some_and(|call| new.question_id == stonetread_core::QuestionId::for_call(call));
+        if new.kind != QuestionKind::Subagent
+            || !new.blocking
+            || !own_id
+            || new.expires_in.is_none()
+        {
+            return Err(Error::invalid_argument(format!(
+                "question `{}` is not a parked sub-agent's: a blocking `subagent` question with \
+                 a call, the call's own id and an expiry",
+                new.question_id
+            )));
+        }
+    }
+    events(&park.events)
 }
 
 pub(crate) fn batches(batches: &[EventBatch]) -> Result<()> {
@@ -402,6 +514,7 @@ pub(crate) fn finish(finish: &RunFinish) -> Result<()> {
     messages(&finish.messages)?;
     updates(&finish.tool_call_updates)?;
     finish.questions.iter().try_for_each(question)?;
+    finish.questions.iter().try_for_each(not_a_sub_agents)?;
     if let Some((request, response)) = &finish.summary {
         check_payload_text("a run summary's request", request)?;
         check_payload_text("a run summary's response", response)?;
@@ -475,7 +588,30 @@ pub(crate) fn answer_fits(kind: QuestionKind, answer: &Answer) -> Result<()> {
                 QuestionKind::Retry => "a retry",
                 QuestionKind::Input => "an input",
                 QuestionKind::ClientTool => "a client tool",
+                QuestionKind::Subagent => "a sub-agent",
             }
         )))
+    }
+}
+
+/// A late command from an old owner cannot create work after a thread-wide stop.
+/// The caller holds the conversation lock through the team write and event plan.
+pub(crate) fn foreground_owner(
+    run: Option<&stonetread_core::RunRecord>,
+    attempt: u32,
+    now: time::UtcDateTime,
+) -> Result<()> {
+    if run.is_some_and(|r| {
+        r.status == stonetread_core::RunStatus::Running
+            && r.attempt == attempt
+            && !r.lease_handed_over
+            && r.cancel_requested_at.is_none()
+            && r.lease_until.is_some_and(|until| until > now)
+    }) {
+        Ok(())
+    } else {
+        Err(Error::invalid_argument(
+            "the initiating run is no longer active",
+        ))
     }
 }

@@ -365,7 +365,10 @@ pub async fn g4_a_grant_names_a_thread_that_is_there_and_not_deleted(h: &Harness
         .await
         .unwrap_err();
     assert_eq!(unknown.code(), ErrorCode::ThreadNotFound);
-    h.store.archive_thread(&thread("t-4")).await.unwrap();
+    h.store
+        .archive_thread(&thread("t-4"), &quiet)
+        .await
+        .unwrap();
     h.store
         .put_grant(narrow(&ThreadId::from("t-4")))
         .await

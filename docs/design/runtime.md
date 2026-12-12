@@ -41,7 +41,25 @@
 | 요청별 응답 | `protocolVersion`이 `1.0`이고 `after`가 없음. Rust는 `respond_run`으로 명시할 수도 있다. | 본문과 경로의 대화 ID가 일치해야 한다. 요청의 `runId`로 시작·종료를 표시하며 실제 처리 Run들과의 관계를 기록한다. 같은 요청 ID의 새 입력이나 달라진 답·도구 결과는 거절한다. |
 | 대화 전체 | `respond_thread`, 커서가 있거나 버전 선언이 없는 `respond`, 별도 `subscribe` | 대화의 실제 이벤트 순번을 사용한다. 마지막 적용 순번 다음부터 다시 읽는다. 요청별 응답은 이 커서를 발급하지 않는다. |
 
-요청별 응답에 둘 이상의 실제 실행이 연결되면 각 실행의 차단 항목을 모은다. 이벤트 보존 기간이 지나면 제출한 이력과 해당 실행이 남긴 메시지로 복원한다. [요청 분기](../../crates/stonetread/src/runtime.rs) · [출력과 구독](output.md)
+요청별 응답에 둘 이상의 실제 실행이 연결되면 각 실행의 차단 항목을 모은다. 따라가는 실행이 서브에이전트만 기다리며 끝나면 응답은 닫히지 않고 그 실행을 잇는 실행까지 따라가므로, 위임의 결과와 답이 같은 응답에 담긴다([Subagent](subagents.md#ag-ui)). 이벤트 보존 기간이 지나면 제출한 이력과 해당 실행이 남긴 메시지로 복원한다. [요청 분기](../../crates/stonetread/src/runtime.rs) · [출력과 구독](output.md)
+
+### Skill을 선택해 접수하기
+
+화면에서 Skill을 고르고 기존 구독을 계속 쓸 때는 `accept_agui_with`를 호출한다. 사용자 메시지, 승인 답변, Client Tool 결과, 응답 예약과 접수 기록이 한 트랜잭션에 들어간다. 예약에 실패하면 입력과 이벤트도 함께 롤백된다.
+
+```rust
+let options = AguiRunOptions::new()
+    .skills(["brief", "formal"])
+    .output_speed(OutputSpeed::Unlimited);
+let runs = runtime
+    .accept_agui_with(&thread, "lead", &request, &author, options)
+    .await?;
+```
+
+- 새 일반 메시지가 있으면 선택한 Skill을 순서대로 한 번씩 적용한다. 기존 대기 Run이 요청을 흡수하면 Skill은 합치고 출력 속도는 기존 값을 유지한다. `starts_after(run_id)`도 [대기 Run의 순서 규칙](scheduling.md)을 따른다.
+- 승인 답변이나 도구 결과만 보내면 기존 실행이 이어진다. 반환값은 실제 실행을 맡은 Run ID 목록이다. 새로 예약할 일도 기존 접수 기록도 없으면 빈 목록일 수 있다.
+- 경로의 대화 ID와 본문의 `threadId`를 일치시킨다. 새 요청마다 고유한 `runId`를 주고 재전송 때는 입력 ID와 실행 옵션을 그대로 유지한다. 같은 요청에 새 메시지나 다른 옵션을 실으면 `INVALID_ARGUMENT`가 반환된다.
+- 구독도 함께 열 때는 `respond_with(&thread, "lead", &request, &author, after, options)`를 쓴다. 구독 방식은 `respond`와 같고 대화 커서를 사용하는 경우에도 요청 ID와 실행 옵션을 확인한다.
 
 ### 저장 순서
 

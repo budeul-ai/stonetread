@@ -16,8 +16,9 @@ use crate::recheck::Recheck;
 use crate::sentences::{
     APPROVAL_EXPIRED, CLIENT_DID_NOT_ANSWER, CLIENT_STOPPED, CLIENT_WAITING, INPUT_EXPIRED,
     NO_RESULT, NOBODY_ANSWERED, NOT_RUN, NOT_RUN_APPROVED, NOT_RUN_STOPPED, RESULT_UNKNOWN,
-    RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_NOBODY_ANSWERED, approved_not_run,
-    declined_to_answer, person_rejected, tool_said, unknown_not_again, unknown_not_run_again,
+    RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_NOBODY_ANSWERED, SUBAGENT_EXPIRED, SUBAGENT_STOPPED,
+    approved_not_run, declined_to_answer, person_rejected, tool_said, unknown_not_again,
+    unknown_not_run_again,
 };
 
 /// What an answer, an expiry or a lost result left: the statuses any run of the agent carries on.
@@ -325,6 +326,20 @@ pub(crate) fn stand_in(
             .get(&QuestionId::retry_of(&call.tool_call_id))
             .cloned(),
     };
+    if waiting
+        .asked
+        .as_ref()
+        .is_some_and(|question| question.kind == QuestionKind::Subagent)
+    {
+        // A `delegate_task` call whose sub-agent was stopped or did not finish in time. One that
+        // still waits is read by no run: its agent's runs wait for it (core O3).
+        return match call.status {
+            Cancelled => SUBAGENT_STOPPED,
+            Expired => SUBAGENT_EXPIRED,
+            _ => NOT_RUN,
+        }
+        .to_owned();
+    }
     let declined = waiting
         .retry
         .as_ref()
@@ -371,6 +386,7 @@ fn expired_sentence(waiting: &Waiting) -> &'static str {
             QuestionKind::Input => NOBODY_ANSWERED,
             QuestionKind::Retry => RESULT_UNKNOWN_NOBODY_ANSWERED,
             QuestionKind::ClientTool => CLIENT_DID_NOT_ANSWER,
+            QuestionKind::Subagent => SUBAGENT_EXPIRED,
         },
         None if waiting.call.runs_on == RunsOn::Client => CLIENT_DID_NOT_ANSWER,
         None => APPROVAL_EXPIRED,

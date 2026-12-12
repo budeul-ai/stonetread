@@ -18,10 +18,26 @@ pub(super) async fn start_run(
     start: RunStartWrite,
 ) -> Res<StartOutcome> {
     let not_found = || Error::run_not_found(&run.scope, &run.run_id);
-    // The thread row first: a queued run is written by no writer that holds a run row.
-    let Some(mut tx) = Tx::scope(store, &run.scope).await? else {
+    // Like admission and purge, lock the parent before the private scope. A worker
+    // picking up a reservation after an archive must not start it, even if the worker
+    // that archived the thread died before it could cancel the child.
+    let mut conn = store.pool.begin().await?;
+    let parent_closed: Option<bool> = if run.scope.standalone_root().is_some() {
+        sqlx::query_scalar(
+            "SELECT p.archived_at IS NOT NULL OR p.deleted_at IS NOT NULL \
+             FROM st_execution_scopes t JOIN st_execution_scopes p ON p.id = t.parent_scope_id \
+             WHERE t.scope_key = ? FOR SHARE OF p",
+        )
+        .bind(run.scope.storage_key())
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    };
+    let Some(mut tx) = Tx::scope_in(store, conn, &run.scope).await? else {
         return Err(not_found().into());
     };
+    tx.scope.archived |= parent_closed.unwrap_or(false);
     let result = start_in(&mut tx, run, start).await;
     tx.finish(result).await
 }
@@ -79,6 +95,11 @@ pub(super) async fn why_not_startable(
     }
     if tx.scope.archived || tx.scope.deleted {
         return Ok(Some(NotStartable::ThreadClosed));
+    }
+    if let Some(parent) = &run.request.subagent_parent
+        && !super::request::waits_for_child(tx, parent).await?
+    {
+        return Ok(Some(NotStartable::NotQueued));
     }
     if tx.scope.running_run_id.is_some() {
         return Ok(Some(NotStartable::ThreadBusy));

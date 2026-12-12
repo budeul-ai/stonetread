@@ -70,6 +70,9 @@ const MAX_SHORT_DURATION: Duration = Duration::from_hours(24);
 /// The longest a client tool or a question may be waited for.
 const MAX_LONG_DURATION: Duration = Duration::from_hours(366 * 24);
 
+/// The most `delegate_task` calls one step may park (subagents.md "설정").
+const MAX_SUBAGENTS_PER_STEP: usize = 64;
+
 /// The longest wait between two looks of `RunHandle::wait` at the store.
 pub(crate) const WAIT_POLL_MAX: Duration = Duration::from_secs(1);
 
@@ -130,6 +133,12 @@ pub struct EngineSettings {
     /// given up with one ERROR line. Default 24 h; more than 0, at most
     /// 366 days.
     pub observer_retry_for: Duration,
+    /// How long a sub-agent's task is waited for when its `Subagent` gives no timeout
+    /// (subagents.md "설정"). Default 30 min; 1 s to 24 h.
+    pub subagent_timeout: Duration,
+    /// How many `delegate_task` calls one step may park; the calls past it fail without running.
+    /// Default 8; 1 to 64.
+    pub max_subagents_per_step: usize,
 }
 
 impl Default for EngineSettings {
@@ -155,6 +164,8 @@ impl Default for EngineSettings {
             question_timeout: None,
             sweep_interval: Duration::from_secs(2),
             observer_retry_for: Duration::from_hours(24),
+            subagent_timeout: Duration::from_mins(30),
+            max_subagents_per_step: 8,
         }
     }
 }
@@ -172,6 +183,7 @@ impl EngineSettings {
     /// `max_concurrent_runs` and `max_attempts` are at least 1. `lease_duration`,
     /// `flush_interval`, `sweep_interval` and `shutdown_timeout` are at most 24 hours,
     /// `client_tool_timeout`, `question_timeout` and `observer_retry_for` at most 366 days.
+    /// `subagent_timeout` is 1 s to 24 h and `max_subagents_per_step` 1 to 64.
     /// `INVALID_ARGUMENT` otherwise.
     pub fn validate(&self) -> Result<()> {
         stonetread_core::limits::check_lease_owner(&self.worker_name)?;
@@ -259,6 +271,18 @@ impl EngineSettings {
         }
         if self.max_attempts == 0 {
             return Err(Error::invalid_argument("max_attempts must be at least 1"));
+        }
+        let (shortest, longest) = stonetread_core::SUBAGENT_TIMEOUT_RANGE;
+        if self.subagent_timeout < shortest || self.subagent_timeout > longest {
+            return Err(Error::invalid_argument(format!(
+                "subagent_timeout ({:?}) must be from {shortest:?} to {longest:?}",
+                self.subagent_timeout
+            )));
+        }
+        if !(1..=MAX_SUBAGENTS_PER_STEP).contains(&self.max_subagents_per_step) {
+            return Err(Error::invalid_argument(format!(
+                "max_subagents_per_step must be from 1 to {MAX_SUBAGENTS_PER_STEP}"
+            )));
         }
         Ok(())
     }

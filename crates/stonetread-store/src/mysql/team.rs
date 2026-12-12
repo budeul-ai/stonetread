@@ -1,0 +1,204 @@
+//! Lock the owning conversation before the team row. Task runs have private
+//! journals linked to the same conversation, so normal thread deletion finds them.
+use super::{MysqlStore, Res, request, store_failed, tx::Tx};
+use sqlx::types::Json;
+use stonetread_core::{
+    EventPlan, ExecutionScope, NewRun, RunRequested, StoreFuture, TeamRecord, TeamStore, ThreadId,
+    ThreadNews,
+};
+
+type Row = (String, String, u64, bool, Json<serde_json::Value>);
+
+fn team_row((root, thread, version, active, Json(state)): Row) -> TeamRecord {
+    TeamRecord {
+        thread: thread.into(),
+        root,
+        version,
+        active,
+        state,
+    }
+}
+
+impl TeamStore for MysqlStore {
+    fn team<'a>(&'a self, root: &'a str) -> StoreFuture<'a, Option<TeamRecord>> {
+        Box::pin(async move {
+            Ok(sqlx::query_as::<_, Row>(
+                "SELECT CONVERT(root_key USING utf8mb4), CONVERT(thread_key USING utf8mb4), \
+                 revision, active, state FROM st_agent_teams WHERE root_key = ?",
+            )
+            .bind(root)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(store_failed)?
+            .map(team_row))
+        })
+    }
+
+    fn teams<'a>(
+        &'a self,
+        thread: Option<&'a ThreadId>,
+        after: &'a str,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move {
+            let rows = if let Some(thread) = thread {
+                sqlx::query_as::<_, Row>(
+                    "SELECT CONVERT(root_key USING utf8mb4), CONVERT(thread_key USING utf8mb4), \
+                     revision, active, state FROM st_agent_teams \
+                     WHERE thread_key = ? AND root_key > ? ORDER BY root_key LIMIT ?",
+                )
+                .bind(thread.as_str())
+                .bind(after)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+            } else {
+                sqlx::query_as::<_, Row>(
+                    "SELECT CONVERT(root_key USING utf8mb4), CONVERT(thread_key USING utf8mb4), \
+                     revision, active, state FROM st_agent_teams \
+                     WHERE active = 1 AND root_key > ? ORDER BY root_key LIMIT ?",
+                )
+                .bind(after)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+            .map_err(store_failed)?;
+            Ok(rows.into_iter().map(team_row).collect())
+        })
+    }
+
+    fn save_team_checked<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        origin: Option<(&'a stonetread_core::RunId, u32)>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            crate::checks::team_record(&record)?;
+            self.retry(|| Box::pin(save(self, &record, news.clone(), plan, origin)))
+                .await
+        })
+    }
+
+    fn admit_team_run<'a>(
+        &'a self,
+        request: NewRun,
+        version: u64,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<RunRequested>> {
+        Box::pin(async move {
+            crate::checks::new_run(&request)?;
+            self.retry(|| Box::pin(admit(self, request.clone(), version, plan)))
+                .await
+        })
+    }
+}
+
+async fn save(
+    store: &MysqlStore,
+    record: &TeamRecord,
+    news: Vec<ThreadNews>,
+    plan: EventPlan<'_>,
+    origin: Option<(&stonetread_core::RunId, u32)>,
+) -> Res<bool> {
+    let scope = ExecutionScope::from(&record.thread);
+    let mut tx = Tx::scope_or_new(store, &scope).await?;
+    let result = async {
+        // Stop and cleanup revisions are still needed after archival.
+        if record.version == 0 || tx.scope.deleted {
+            tx.refuse_closed()?;
+        }
+        if let Some((id, attempt))=origin {
+            let run=tx.run(id).await?;
+            crate::checks::foreground_owner(run.as_ref().map(|row|&row.run),attempt,tx.now)?;
+        }
+        let updated = if record.version == 0 {
+            let current: Option<u64> = sqlx::query_scalar(
+                "SELECT revision FROM st_agent_teams WHERE root_key = ? FOR UPDATE",
+            )
+            .bind(&record.root)
+            .fetch_optional(&mut *tx.conn)
+            .await?;
+            if current.is_some() {
+                return Ok(false);
+            }
+            sqlx::query(
+                "INSERT INTO st_agent_teams (root_key, scope_id, thread_key, revision, active, state) \
+                 VALUES (?, ?, ?, 1, ?, ?)",
+            )
+            .bind(&record.root)
+            .bind(tx.scope.id)
+            .bind(record.thread.as_str())
+            .bind(record.active)
+            .bind(Json(&record.state))
+            .execute(&mut *tx.conn)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE st_agent_teams SET revision = revision + 1, active = ?, state = ? \
+                 WHERE root_key = ? AND scope_id = ? AND revision = ?",
+            )
+            .bind(record.active)
+            .bind(Json(&record.state))
+            .bind(&record.root)
+            .bind(tx.scope.id)
+            .bind(record.version)
+            .execute(&mut *tx.conn)
+            .await?
+        };
+        if updated.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if !news.is_empty() {
+            tx.tell(plan, news).await?;
+        }
+        Ok(true)
+    }
+    .await;
+    if matches!(result, Ok(false)) {
+        tx.abandon().await?;
+        return Ok(false);
+    }
+    tx.finish(result).await
+}
+
+async fn admit(
+    store: &MysqlStore,
+    request: NewRun,
+    version: u64,
+    plan: EventPlan<'_>,
+) -> Res<Option<RunRequested>> {
+    let link = crate::checks::team_link(&request)?.clone();
+    let parent = ExecutionScope::from(&link.thread);
+    let mut tx = Tx::child_scope(store, &request.scope, &parent).await?;
+    let result = async {
+        let current: Option<u64> = sqlx::query_scalar(
+            "SELECT revision FROM st_agent_teams WHERE root_key = ? AND thread_key = ? \
+             AND active = 1 FOR SHARE",
+        )
+        .bind(&link.root)
+        .bind(link.thread.as_str())
+        .fetch_optional(&mut *tx.conn)
+        .await?;
+        if current != Some(version) {
+            return Ok(None);
+        }
+        let owner: Option<Json<stonetread_core::StoredRunRequest>> =
+            sqlx::query_scalar("SELECT request FROM st_runs WHERE scope_id = ? AND run_key = ?")
+                .bind(tx.scope.id)
+                .bind(&link.instance)
+                .fetch_optional(&mut *tx.conn)
+                .await?;
+        crate::checks::team_owner(&link, &request.run_id, owner.as_deref())?;
+        request::request_in(&mut tx, request, plan).await.map(Some)
+    }
+    .await;
+    // child_scope may have inserted a scope. A stale reservation must not leave it behind.
+    if matches!(result, Ok(None)) {
+        tx.abandon().await?;
+        return Ok(None);
+    }
+    tx.finish(result).await
+}

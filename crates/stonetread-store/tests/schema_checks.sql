@@ -532,3 +532,46 @@ SELECT '30a only the named scope is a conversation (want 0, 1)' AS chk,
        (SELECT COUNT(*) FROM st_threads WHERE id = @t1 AND thread_key = 't-1') AS named_threads;
 SELECT '30b EXPECT ERROR 3819 next: a standalone key cannot register a conversation' AS chk;
 INSERT INTO st_threads (id, thread_key) VALUES (@private, ' t-1');
+
+-- 31. A parked `delegate_task` call (0008_subagents.sql): the call waits for its sub-agent, its
+--     question holds back every run of its agent as any blocking question does (O3), and the
+--     sub-agent's result closes both once.
+INSERT INTO st_execution_scopes (scope_key) VALUES ('t-31');
+INSERT INTO st_threads (id, thread_key) SELECT id, scope_key FROM st_execution_scopes WHERE scope_key = 't-31';
+SET @t31 = (SELECT id FROM st_execution_scopes WHERE scope_key = 't-31');
+INSERT INTO st_runs (scope_id, run_key, agent_key, status, requested_by, request, finished_at)
+VALUES (@t31, 'r-31', 'instance:lead', 'succeeded', 'user:1', '{}', UTC_TIMESTAMP(6));
+SET @r31 = LAST_INSERT_ID();
+UPDATE st_execution_scopes SET last_message_seq = LAST_INSERT_ID(last_message_seq + 1) WHERE id = @t31;
+SET @m31 = LAST_INSERT_ID();
+INSERT INTO st_messages (scope_id, seq, message_key, run_id, role, body) VALUES (@t31, @m31, 'a-31', @r31, 'assistant', '{"content":""}');
+INSERT INTO st_tool_calls (scope_id, message_seq, ordinal, tool_call_key, run_id, name, arguments, status)
+VALUES (@t31, @m31, 0, 'tc-31d', @r31, 'delegate_task', '{"agent":"researcher","task":"근거를 찾는다"}', 'awaiting_subagent');
+INSERT INTO st_questions (question_key, scope_id, run_id, agent_key, kind, blocking, gates_call, tool_call_key, body, expires_at)
+VALUES ('tc-31d', @t31, @r31, 'instance:lead', 'subagent', 1, 0, 'tc-31d', '{"message":""}', UTC_TIMESTAMP(6) + INTERVAL 30 MINUTE);
+-- The agent's next run (a person's new message), and another agent's run.
+INSERT INTO st_runs (scope_id, run_key, agent_key, status, requested_by, request)
+VALUES (@t31, 'r-32', 'instance:lead', 'queued', 'user:1', '{}');
+INSERT INTO st_runs (scope_id, run_key, agent_key, status, requested_by, request)
+VALUES (@t31, 'r-33', 'instance:other', 'queued', 'user:1', '{}');
+SET @lead = 'instance:lead';
+SET @other = 'instance:other';
+SET @waits = 'SELECT EXISTS (SELECT 1 FROM st_questions WHERE scope_id = ? AND status = ''pending''
+  AND agent_key = ? AND blocking = 1) INTO @n';
+PREPARE waits FROM @waits;
+EXECUTE waits USING @t31, @lead;
+SELECT '31a the agent''s next run is held back (want awaiting_subagent, subagent, 1)' AS chk,
+       (SELECT status FROM st_tool_calls WHERE scope_id = @t31 AND tool_call_key = 'tc-31d') AS call_status,
+       (SELECT kind FROM st_questions WHERE scope_id = @t31 AND question_key = 'tc-31d') AS kind, @n AS held;
+EXECUTE waits USING @t31, @other;
+SELECT '31b another agent''s run is not (want 0)' AS chk, @n AS held;
+UPDATE st_questions SET status = 'answered', answer = '{"kind":{"reply":null}}', answered_by = 'researcher', answered_at = UTC_TIMESTAMP(6)
+ WHERE scope_id = @t31 AND question_key = 'tc-31d' AND status = 'pending';
+UPDATE st_tool_calls SET status = 'succeeded', finished_at = UTC_TIMESTAMP(6)
+ WHERE scope_id = @t31 AND tool_call_key = 'tc-31d' AND status = 'awaiting_subagent';
+SELECT '31c the result closes the call (want 1)' AS chk, ROW_COUNT() AS rows_changed;
+UPDATE st_questions SET status = 'answered' WHERE scope_id = @t31 AND question_key = 'tc-31d' AND status = 'pending';
+SELECT '31d a second delivery finds it closed (want 0)' AS chk, ROW_COUNT() AS rows_changed;
+EXECUTE waits USING @t31, @lead;
+SELECT '31e the agent''s run may start (want 0)' AS chk, @n AS held;
+DEALLOCATE PREPARE waits;

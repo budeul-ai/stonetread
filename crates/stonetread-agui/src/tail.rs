@@ -686,10 +686,7 @@ async fn probe_idle(inner: &Inner, due: &[Due]) -> HashMap<ExecutionScope, bool>
         .buffer_unordered(TAIL_CONCURRENCY)
         .filter_map(|(thread_id, activity)| async move {
             match activity {
-                Ok(activity) => Some((
-                    thread_id,
-                    !activity.running && !activity.startable && !activity.observers_untried,
-                )),
+                Ok(activity) => Some((thread_id, activity.is_idle())),
                 Err(error) => {
                     tracing::warn!(thread = %thread_id, %error, "the idle probe failed; it is tried again next cycle");
                     None

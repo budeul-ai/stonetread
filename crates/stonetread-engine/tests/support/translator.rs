@@ -170,6 +170,18 @@ impl EventTranslator for TestTranslator {
 
 fn describe(news: &ThreadNews) -> Value {
     match news {
+        ThreadNews::TaskChanged {
+            id,
+            root_id,
+            status,
+            agent,
+        } => json!({
+            "kind": "task_changed",
+            "id": id,
+            "root_id": root_id,
+            "agent": agent,
+            "status": status,
+        }),
         ThreadNews::Messages { messages } => json!({
             "kind": "messages",
             "messages": messages.iter().map(|m| json!(m.message.id)).collect::<Vec<_>>(),

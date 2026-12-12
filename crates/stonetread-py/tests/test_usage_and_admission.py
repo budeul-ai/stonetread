@@ -1,0 +1,130 @@
+"""Requester-scoped token accounting and tracked AG-UI admission via the Python facade."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import MappingProxyType
+from typing import Any
+
+import pytest
+
+from stonetread import (
+    Agent, AguiRunOptions, Author, Collaboration, InvalidArgumentError, InvalidIdError,
+    MemoryStore, Message, MysqlStore, OutputSpeed, RunUsage, Runtime, Skill, Subagent,
+    TaskUsage, ThreadUsage, Usage,
+)
+from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
+
+
+@pytest.mark.asyncio
+async def test_tracked_admission_retries_the_same_skills_and_returns_the_reserved_run() -> None:
+    model = ScriptedProvider([Text("Summary.")])
+    agent = Agent("lead", model="scripted", skills=[Skill("brief", "Summarize.", "Always cite the ledger.")])
+    request: dict[str, Any] = {
+        "protocolVersion": "1.0", "threadId": "t", "runId": "client-run",
+        "messages": [{"id": "m1", "role": "user", "content": "Summarize."}],
+        "tools": [{"name": "pick_date", "description": "Pick a date.", "parameters": {"type": "object"}}],
+        "context": [], "forwardedProps": {}, "state": {},
+    }
+    owner = Author("user:sam")
+    skills = ["brief", "brief"]
+    options = AguiRunOptions(skills=skills, output_speed=OutputSpeed.unlimited())
+    skills.clear()
+    assert options.skills == ("brief",)
+    with pytest.raises(TypeError, match="skills"):
+        AguiRunOptions(skills="brief")
+    async with asyncio.timeout(10), Runtime(
+        store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.002,
+    ) as rt:
+        with pytest.raises(InvalidArgumentError):
+            await rt.accept_agui_with("other", "lead", request, by=owner, options=options)
+        with pytest.raises(InvalidIdError):
+            await rt.accept_agui_with("t", "lead", request, by=owner, options=AguiRunOptions(starts_after="bad id"))
+        assert await rt.stored_messages("t") == []
+        ids = await rt.accept_agui_with("t", "lead", MappingProxyType(request), by=owner, options=options)
+        assert ids == ["client-run"]
+        for body in (json.dumps(request), json.dumps(request).encode()):
+            assert await rt.accept_agui_with("t", "lead", body, by=owner, options=options) == ids
+        result = await (await rt.run_handle("t", ids[0])).wait()
+        assert result.text == "Summary."
+        assert model.requests[0].instructions.count("Always cite the ledger.") == 1
+        assert "pick_date" in model.requests[0].tool_names
+        with pytest.raises(InvalidArgumentError):
+            await rt.accept_agui_with("t", "lead", request, by=owner)
+        assert len(await rt.stored_messages("t")) == 2
+    model.assert_done()
+
+
+def total(usages: list[Usage]) -> Usage:
+    return Usage(
+        input_tokens=sum(u.input_tokens for u in usages),
+        output_tokens=sum(u.output_tokens for u in usages),
+        reasoning_tokens=sum(u.reasoning_tokens for u in usages),
+        cached_tokens=sum(u.cached_tokens for u in usages),
+    )
+
+
+async def usage_report(store: MemoryStore | MysqlStore) -> None:
+    owner = Author("user:sam")
+    pause = Pause()
+    args = {"agent": "worker", "task": "Private assignment"}
+    model = ScriptedProvider().script("lead", [
+        Call("delegate_task", args), Text("Private answer"),
+        Call("spawn_agent", args), Call("wait_agent", {"tasks": [], "mode": "all", "timeout_ms": 30000}),
+        Text("Private report"),
+    ]).script("worker", [Text("Private evidence"), Reply.text("Private result").pause_after(0, pause)])
+    lead = Agent("lead", model="scripted:lead", collaboration=Collaboration(),
+                 subagents=[Subagent("worker", "Collect evidence.")])
+    async with asyncio.timeout(30), Runtime(
+        store=store, model_providers=[model], flush_interval=0.002,
+        agents=[lead, Agent("worker", model="scripted:worker")],
+    ) as rt:
+        run = await rt.run("t", "lead", messages=[Message.user("Private question", author=owner)])
+        assert (await run.wait()).text == "Private answer"
+        first = await rt.thread_usage("t", by=owner)
+        assert isinstance(first, ThreadUsage) and not first.active
+        assert isinstance(first.runs, tuple) and all(isinstance(r, RunUsage) for r in first.runs)
+        assert [r.kind for r in first.runs] == ["thread", "subagent", "thread"]
+        child = first.runs[1]
+        assert child.parent_run_id == run.run_id and child.task_id is None
+        assert child.status == "succeeded" and child.steps == 1 and isinstance(child.usage, Usage)
+        root = await rt.start_task("t", "lead", "Private research", by=owner, request_id="r1")
+        try:
+            await pause.entered()
+            pending = await rt.thread_usage("t", by=owner)
+            assert pending.active
+            [worker] = [r for r in pending.runs if r.kind == "team" and r.agent == "worker"]
+            assert worker.status == "running" and worker.usage is None
+            assert (await rt.thread_usage("t", by="user:lee")) == ThreadUsage("t", Usage(), False, (), ())
+            for by, task_id in [("user:lee", root.id), (owner, "missing")]:
+                with pytest.raises(InvalidArgumentError):
+                    await rt.task_usage("t", task_id, by=by)
+        finally:
+            pause.release()
+        assert (await root.wait()).status == "completed"
+        view = await rt.thread_usage("t", by=owner)
+        assert not view.active and "Private" not in repr(view)
+        assert view.usage == total([r.usage for r in view.runs if r.usage is not None])
+        report = await rt.task_usage("t", root.id, by=owner)
+        assert isinstance(report, TaskUsage) and report in view.tasks
+        [subtask] = [task for task in view.tasks if task.parent_id == root.id]
+        assert worker.task_id == subtask.task_id and subtask.root_id == root.id
+        assert subtask.run_ids == (worker.run_id,)
+        assert report.run_ids == tuple(r.run_id for r in view.runs if r.task_id == root.id)
+        assert report.subtree_usage == total([report.usage, subtask.usage])
+        assert view.usage == total([first.usage, report.subtree_usage])
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_execution_usage_memory() -> None:
+    await usage_report(MemoryStore())
+
+
+@pytest.mark.mysql
+@pytest.mark.asyncio
+async def test_execution_usage_mysql(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await usage_report(store)

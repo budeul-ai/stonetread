@@ -483,6 +483,7 @@ impl Log {
             account_owner: None,
             remember: None,
             expires_at: None,
+            subagent: None,
         };
         let events = self.drafts(
             run,

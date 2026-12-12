@@ -132,3 +132,38 @@ async fn insert(tx: &mut Tx, record: &Record) -> Res<RunRecord> {
         .await?;
     Ok(run)
 }
+
+/// Stops the plan whose active step is `run`'s (core K6, SP3: the step's parked calls were
+/// closed), and with it the run queued for the plan. The runs this cancelled.
+pub(super) async fn cancel(tx: &mut Tx, key: &MessageId, run: &RunId) -> Res<Vec<RunId>> {
+    change(tx, key, run, Change::Cancel).await?;
+    cancel_queued(tx, key).await
+}
+
+/// The run queued for a plan that has ended (the carrier an answer or a sub-agent's result
+/// reserved, core C4) is cancelled: nothing would start it. The runs this cancelled; by
+/// `uq_dispatch_queued` a plan has at most one.
+pub(super) async fn cancel_queued(tx: &mut Tx, key: &MessageId) -> Res<Vec<RunId>> {
+    if read(tx, key)
+        .await?
+        .is_none_or(|plan| plan.active().is_some())
+    {
+        return Ok(Vec::new());
+    }
+    let queued = tx
+        .runs_where("r.queued_dispatch = ?", &[key.as_str()])
+        .await?;
+    let mut cancelled = Vec::new();
+    for row in queued {
+        sqlx::query(
+            "UPDATE st_runs SET status = 'cancelled', finished_at = ? \
+             WHERE id = ? AND status = 'queued'",
+        )
+        .bind(time::OffsetDateTime::from(tx.now))
+        .bind(row.id)
+        .execute(&mut *tx.conn)
+        .await?;
+        cancelled.push(row.run.run_id);
+    }
+    Ok(cancelled)
+}

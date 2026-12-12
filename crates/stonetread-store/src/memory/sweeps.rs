@@ -12,11 +12,15 @@ use time::UtcDateTime;
 use super::state::{World, earlier, later};
 
 /// O9: candidates only; `start_run` checks again.
-pub(super) fn startable_runs(world: &World, limit: u32) -> Vec<RunRef> {
+pub(super) fn startable_runs(world: &World, now: UtcDateTime, limit: u32) -> Vec<RunRef> {
     let mut found: Vec<(bool, u64, RunRef)> = Vec::new();
     for thread in world.scopes.values() {
         for row in &thread.rows.runs {
-            if thread.rows.why_not_startable(&row.run).is_none() {
+            if thread
+                .rows
+                .why_not_startable(world, &row.run, now)
+                .is_none()
+            {
                 found.push((row.run.continues.is_none(), row.order, row.run.run_ref()));
             }
         }
@@ -261,13 +265,18 @@ fn outbox_row<'w>(
         .find(|row| row.run_id == run.run_id && row.observer == observer)
 }
 
-/// The three conditions of an idle thread (V2 for the third).
-pub(super) fn thread_activity(world: &World, scope: &ExecutionScope) -> ThreadActivity {
+/// The conditions of an idle thread (V2 for the third, V4 for the fourth).
+pub(super) fn thread_activity(
+    world: &World,
+    now: UtcDateTime,
+    scope: &ExecutionScope,
+) -> ThreadActivity {
     let Some(thread) = world.scopes.get(scope) else {
         return ThreadActivity {
             running: false,
             startable: false,
             observers_untried: false,
+            subagents_pending: false,
         };
     };
     let rows = &thread.rows;
@@ -276,11 +285,12 @@ pub(super) fn thread_activity(world: &World, scope: &ExecutionScope) -> ThreadAc
         startable: rows
             .runs
             .iter()
-            .any(|row| rows.why_not_startable(&row.run).is_none()),
+            .any(|row| rows.why_not_startable(world, &row.run, now).is_none()),
         observers_untried: rows
             .outbox
             .iter()
             .any(|row| row.attempt == 0 && row.abandoned_at.is_none()),
+        subagents_pending: rows.any_subagent_waits(),
     }
 }
 

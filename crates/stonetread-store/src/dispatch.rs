@@ -20,15 +20,47 @@ pub(crate) enum Change {
     Start,
     Continue {
         next: RunId,
-        waiting: bool,
+        waits: Waits,
     },
+    /// The waits of the step's run changed and no run was picked to carry it on (a question
+    /// expired while others are still pending).
+    Waiting(Waits),
     Finish {
         status: RunStatus,
-        blocked: bool,
+        waits: Waits,
+        /// The queued run of this plan that continues the finishing run: a sub-agent's last
+        /// result came in while the run still ran and reserved it (C4).
+        carrier: Option<RunId>,
         reason: Option<String>,
     },
     Cancel,
     Expire,
+}
+
+/// What the run of a step still waits for: its pending blocking questions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waits {
+    /// Nothing: the step can go on.
+    Nothing,
+    /// Only its sub-agents (subagents.md "실행 계획 안의 `delegate_task`"): the step still works and
+    /// nobody is asked anything, so the plan is not `waiting_input`.
+    Subagents,
+    /// A person or the client: an approval, an input or a client tool result.
+    Input,
+}
+
+impl Waits {
+    /// From the run's pending blocking questions: how many there are, and how many of them
+    /// are not `subagent` questions.
+    pub(crate) fn of(pending: usize, for_input: usize) -> Self {
+        if for_input > 0 {
+            Self::Input
+        } else if pending > 0 {
+            Self::Subagents
+        } else {
+            Self::Nothing
+        }
+    }
 }
 
 pub(crate) fn missing() -> Error {
@@ -205,7 +237,11 @@ impl Record {
     ) -> Result<Option<RunRecord>> {
         if self.active() != Some(id) {
             return match change {
-                Change::Cancel | Change::Expire | Change::Finish { .. } => Ok(None),
+                Change::Cancel | Change::Expire | Change::Waiting(_) | Change::Finish { .. } => {
+                    Ok(None)
+                }
+                // Nothing carries on a step of a plan that has ended (core C4).
+                Change::Continue { .. } if self.active().is_none() => Ok(None),
                 _ => Err(Error::store("run is not the active dispatch step")),
             };
         }
@@ -218,30 +254,50 @@ impl Record {
                 step.status = Step::Running;
                 self.snapshot.status = Status::Running;
             }
-            Change::Continue { next, waiting } => {
-                step.status = if waiting {
-                    Step::WaitingInput
-                } else {
-                    Step::Ready
-                };
+            Change::Continue { next, waits } => {
                 // A partially answered step must still point to the run that owns the
                 // remaining questions. Its carrier cannot begin until all have closed.
-                if !waiting {
-                    step.run_id = Some(next);
-                }
-                self.snapshot.status = if waiting {
-                    Status::WaitingInput
-                } else {
-                    Status::Running
+                (step.status, self.snapshot.status) = match waits {
+                    Waits::Input => (Step::WaitingInput, Status::WaitingInput),
+                    Waits::Subagents => (Step::Running, Status::Running),
+                    Waits::Nothing => {
+                        step.run_id = Some(next);
+                        (Step::Ready, Status::Running)
+                    }
                 };
             }
-            Change::Finish {
+            Change::Waiting(Waits::Input)
+            | Change::Finish {
                 status: RunStatus::Succeeded | RunStatus::Interrupted,
-                blocked: true,
+                waits: Waits::Input,
                 ..
             } => {
                 step.status = Step::WaitingInput;
                 self.snapshot.status = Status::WaitingInput;
+            }
+            // The run parked its `delegate_task` calls and ended: the step works on in its
+            // sub-agents, and goes on with the run that reads their results.
+            Change::Waiting(Waits::Subagents)
+            | Change::Finish {
+                status: RunStatus::Succeeded,
+                waits: Waits::Subagents,
+                ..
+            } => {
+                step.status = Step::Running;
+                self.snapshot.status = Status::Running;
+            }
+            Change::Waiting(Waits::Nothing) => {}
+            // Its sub-agents' results were all in before the run ended: the step goes on with
+            // the run they reserved.
+            Change::Finish {
+                status: RunStatus::Succeeded,
+                waits: Waits::Nothing,
+                carrier: Some(next),
+                ..
+            } => {
+                step.status = Step::Ready;
+                step.run_id = Some(next);
+                self.snapshot.status = Status::Running;
             }
             Change::Finish {
                 status: RunStatus::Succeeded,

@@ -11,13 +11,15 @@ use stonetread_core::{
     ToolsetCallError,
 };
 
-use super::{Batch, Exec, choices_of, result_message, tool_context, unknown_rules, update};
+use super::{
+    Batch, Exec, choices_of, is_child, result_message, tool_context, unknown_rules, update,
+};
 use crate::assemble::CallKind;
 use crate::questions;
 use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
-    RESULT_UNKNOWN, RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_GRANT_GONE, TOOL_CRASHED, asked,
-    no_such_tool, tool_error, tool_said, tool_stopped, toolset_error,
+    RESULT_UNKNOWN, RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_GRANT_GONE, SUBAGENT_CANNOT_ASK,
+    TOOL_CRASHED, asked, no_such_tool, tool_error, tool_said, tool_stopped, toolset_error,
 };
 use crate::skills::SkillShelf;
 use crate::tool_host::Host;
@@ -27,6 +29,7 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
     if execs.is_empty() {
         return Ok(Vec::new());
     }
+    crate::team::guard(live).await?;
     // No call is moved to `running` by a run that is stopped or near the end of its lease.
     crate::run_loop::may_start(live)?;
     let answers = live
@@ -40,6 +43,19 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
     for (exec, answer) in execs.into_iter().zip(answers) {
         match answer {
             ToolCallStarted::Started => run.push(exec),
+            ToolCallStarted::GrantGone | ToolCallStarted::WrongStatus(ToolCallStatus::Pending)
+                if exec.allowed_by == AllowedBy::Grant && !exec.retry && is_child(live) =>
+            {
+                // A sub-agent whose grant is gone cannot ask.
+                batch.result(
+                    live,
+                    &exec.key,
+                    (ToolCallStatus::Pending, ToolCallStatus::Denied),
+                    SUBAGENT_CANNOT_ASK.to_owned(),
+                    Some(SUBAGENT_CANNOT_ASK.to_owned()),
+                    None,
+                );
+            }
             ToolCallStarted::GrantGone | ToolCallStarted::WrongStatus(ToolCallStatus::Pending)
                 if exec.allowed_by == AllowedBy::Grant && !exec.retry =>
             {
@@ -102,6 +118,26 @@ pub(super) async fn run_calls(live: &mut Live, execs: Vec<Exec>) -> Result<(), E
     while !waiting.is_empty() {
         let batch = waiting.drain(..limit.min(waiting.len())).collect();
         let started = start_all(live, batch).await?;
+        let (commands, started): (Vec<_>, Vec<_>) = started
+            .into_iter()
+            .partition(|exec| matches!(exec.kind, CallKind::Team(_)));
+        let mut completed = Batch::default();
+        for exec in commands {
+            match crate::team::execute(live, &exec).await {
+                Ok(result) => completed.ran(live, &exec, ToolCallStatus::Succeeded, result, None),
+                Err(error) if error.code() == stonetread_core::ErrorCode::StoreFailed => {
+                    return Err(Exit::Lost);
+                }
+                Err(error) => completed.ran(
+                    live,
+                    &exec,
+                    ToolCallStatus::Failed,
+                    error.message().into(),
+                    Some(crate::limits::error_text(error.message())),
+                ),
+            }
+        }
+        completed.write(live).await?;
         let (asks, others): (Vec<Exec>, Vec<Exec>) = started
             .into_iter()
             .partition(|exec| matches!(exec.kind, CallKind::AskUser { .. }));
@@ -232,6 +268,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         store: live.owned.store.clone(),
         thread: live.owned.record.scope.clone(),
         told_reserved: AtomicBool::new(false),
+        child: is_child(live),
     });
     let cx = tool_context(live, exec, exec.approved_by.clone(), Some(host));
     let args = exec.args.clone();
@@ -305,7 +342,11 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                 }
             })
         }
-        CallKind::Client | CallKind::AskUser { .. } | CallKind::Missing => {
+        CallKind::Client
+        | CallKind::AskUser { .. }
+        | CallKind::Delegate
+        | CallKind::Team(_)
+        | CallKind::Missing => {
             let content = no_such_tool(&exec.name);
             spawn_call(live, async move {
                 Ran::Content {

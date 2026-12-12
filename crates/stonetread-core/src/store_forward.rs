@@ -93,6 +93,12 @@ macro_rules! forward_store_methods {
                 fence: $crate::Fence,
                 post: $crate::PostQuestion,
             ) -> $crate::StoreFuture<'a, $crate::Fenced<$crate::PostedQuestion>>;
+            fn park_subagents<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                fence: $crate::Fence,
+                park: $crate::SubagentPark,
+            ) -> $crate::StoreFuture<'a, $crate::Fenced<()>>;
             fn flush_events(
                 &self,
                 batches: Vec<$crate::EventBatch>,
@@ -244,7 +250,11 @@ macro_rules! forward_store_methods {
     };
     (@group $receiver:tt thread_admin) => {
         $crate::forward_store_methods!(@methods $receiver;
-            fn archive_thread<'a>(&'a self, thread_id: &'a $crate::ExecutionScope) -> $crate::StoreFuture<'a, ()>;
+            fn archive_thread<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::CancelOutcome>;
             fn purge_thread<'a>(
                 &'a self,
                 thread_id: &'a $crate::ExecutionScope,
@@ -270,6 +280,12 @@ macro_rules! forward_store_methods {
                 &'a self,
                 thread_id: &'a $crate::ExecutionScope,
             ) -> $crate::StoreFuture<'a, $crate::ThreadActivity>;
+            fn thread_usage<'a>(
+                &'a self, thread: &'a $crate::ThreadId, by: &'a $crate::Author,
+            ) -> $crate::StoreFuture<'a, $crate::ThreadUsage>;
+            fn task_usage<'a>(
+                &'a self, thread: &'a $crate::ThreadId, task_id: &'a str, by: &'a $crate::Author,
+            ) -> $crate::StoreFuture<'a, $crate::TaskUsage>;
             fn conversation<'a>(
                 &'a self,
                 thread_id: &'a $crate::ExecutionScope,

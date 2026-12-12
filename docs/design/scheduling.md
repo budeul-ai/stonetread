@@ -50,7 +50,7 @@ assert (await first.wait()).text == (await more.wait()).text
 
 ### 선행 Run과 시작 순서
 
-`starts_after(A)`는 A가 `queued` 또는 `running`이거나 A에 열린 차단 질문이 있으면 기다린다. Client Tool 결과를 기다리는 `succeeded`도 포함한다. 반대로 차단이 해소된 `failed`나 `cancelled`는 다음 실행을 막지 않는다. A가 병합되거나 다른 Run으로 이어지면 대기 대상도 같은 트랜잭션에서 옮긴다.
+`starts_after(A)`는 A가 `queued` 또는 `running`이거나 A에 열린 차단 질문이 있으면 기다린다. Client Tool 결과나 [서브에이전트](subagents.md)를 기다리는 `succeeded`도 포함한다. 반대로 차단이 해소된 `failed`나 `cancelled`는 다음 실행을 막지 않는다. A가 병합되거나 다른 Run으로 이어지면 대기 대상도 같은 트랜잭션에서 옮긴다.
 
 한 대기 Run이 저장하는 선행 ID는 하나다. MemoryStore와 MySQL에서 다른 Run이 대화를 사용하는 동안 같은 요청자가 요약을 두 번 예약해 확인했다.
 

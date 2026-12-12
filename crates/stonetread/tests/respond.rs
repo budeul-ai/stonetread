@@ -739,3 +739,153 @@ async fn another_worker_starts_a_response_committed_before_the_first_worker_coul
     worker.shutdown().await;
     Ok(())
 }
+
+fn assistant_with_brief_skill() -> Agent {
+    let brief = Skill::builder("brief")
+        .description("Summarizes a report.")
+        .body("Always cite the ledger.")
+        .build();
+    Agent::builder("assistant")
+        .model("scripted")
+        .skill(brief)
+        .tool(approval_tool("send"))
+        .build()
+        .unwrap()
+}
+
+/// The same reservation can be retried without a stream, with an AG-UI per-request
+/// stream, or with a conversation cursor. The model sees the selected skill once.
+#[tokio::test]
+async fn accept_agui_records_options_and_replays_on_both_streams() -> stonetread::Result<()> {
+    let me = Author::user("sam");
+    let thread = ThreadId::generate();
+    let store = MemoryStore::new();
+    let model = ScriptedProvider::new().then_text("Summary.");
+    let rt = builder(&store, &model)
+        .agent(assistant_with_brief_skill())
+        .build()
+        .await?;
+    let mut body = request(
+        &thread,
+        json!([user("m1", "Summarize.")]),
+        json!([]),
+        json!([{"name":"pick_date","description":"Pick a date.","parameters":{"type":"object"}}]),
+    );
+    body.protocol_version = Some("1.0".into());
+    let options = AguiRunOptions::new()
+        .skills(["brief", "brief"])
+        .output_speed(OutputSpeed::Unlimited);
+    let invalid = AguiRunOptions::new().output_speed(OutputSpeed::chars_per_sec(0));
+    let err = rt
+        .accept_agui_with(&thread, "assistant", &body, &me, invalid)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert!(rt.stored_messages(&thread).await?.is_empty());
+    let accepted = rt
+        .accept_agui_with(&thread, "assistant", &body, &me, options.clone())
+        .await?;
+    assert_eq!(accepted, ["client-run"]);
+    assert_eq!(
+        rt.accept_agui_with(&thread, "assistant", &body, &me, options.clone())
+            .await?,
+        accepted
+    );
+    for cursor in [None, Some(0)] {
+        let frames = all(rt
+            .respond_with(&thread, "assistant", &body, &me, cursor, options.clone())
+            .await?)
+        .await;
+        assert_eq!(text(&frames), "Summary.");
+    }
+    let changed = rt
+        .accept_agui_with(&thread, "assistant", &body, &me, AguiRunOptions::new())
+        .await
+        .unwrap_err();
+    assert_eq!(changed.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        model.requests()[0]
+            .instructions()
+            .matches("Always cite the ledger.")
+            .count(),
+        1
+    );
+    assert!(model.requests()[0].tool_names().contains(&"pick_date"));
+    let saved = runs(&store, &thread).await;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].request.skills, ["brief"]);
+    assert_eq!(saved[0].request.output_speed, Some(OutputSpeed::Unlimited));
+    assert_eq!(rt.stored_messages(&thread).await?.len(), 2);
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+/// A failed reservation rolls back the answer, new message, events and run ID. The
+/// corrected request uses the carrier's real ID even when retried by the application.
+#[tokio::test]
+async fn configured_agui_resumes_and_reserves_the_new_input_atomically() -> stonetread::Result<()> {
+    let me = Author::user("sam");
+    let thread = ThreadId::generate();
+    let store = MemoryStore::new();
+    let model = ScriptedProvider::new()
+        .then_call("send", json!({}))
+        .then_text("Sent.");
+    let rt = builder(&store, &model)
+        .agent(assistant_with_brief_skill())
+        .build()
+        .await?;
+    let first = request(&thread, json!([user("m1", "Send.")]), json!([]), json!([]));
+    all(rt
+        .respond(&thread, "assistant", &first, &me, Some(0))
+        .await?)
+    .await;
+    let asks = rt.snapshot(&thread).await?.pending_questions;
+    let mut both = request(
+        &thread,
+        json!([user("m1", "Send."), user("m2", "Also summarize.")]),
+        json!([{"interruptId":asks[0].id.as_str(),"status":"resolved","payload":{"approved":true}}]),
+        json!([]),
+    );
+    both.run_id = "mixed".into();
+    let before = rt.last_event_seq(&thread).await?;
+    let options = AguiRunOptions::new().skill("brief");
+    let failed = rt
+        .accept_agui_with(
+            &thread,
+            "assistant",
+            &both,
+            &me,
+            options.clone().starts_after("missing"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failed.code(), ErrorCode::RunNotFound);
+    assert_eq!(rt.last_event_seq(&thread).await?, before);
+    assert_eq!(rt.snapshot(&thread).await?.pending_questions, asks);
+    assert_eq!(runs(&store, &thread).await.len(), 1);
+    let accepted = rt
+        .accept_agui_with(&thread, "assistant", &both, &me, options.clone())
+        .await?;
+    assert_eq!(accepted.len(), 1);
+    assert_ne!(accepted[0].as_str(), "mixed");
+    let carrier = rt
+        .run_handle(&RunRef::new(&thread, accepted[0].clone()))
+        .await?;
+    assert_eq!(carrier.wait().await?.text(), "Sent.");
+    assert_eq!(
+        rt.accept_agui_with(&thread, "assistant", &both, &me, options)
+            .await?,
+        accepted
+    );
+    assert_eq!(runs(&store, &thread).await.len(), 2);
+    assert!(
+        model.requests()[1]
+            .instructions()
+            .contains("Always cite the ledger.")
+    );
+    assert!(support::request_text(&model, 1).contains("Also summarize."));
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}

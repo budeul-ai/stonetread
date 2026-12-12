@@ -4,8 +4,9 @@
 use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
 
+use crate::agent::SubagentContext;
 use crate::error::Error;
-use crate::id::{AgentKey, Author, ExecutionScope, RunId, ThreadId};
+use crate::id::{AgentKey, Author, ExecutionScope, QuestionId, RunId, ThreadId, ToolCallId};
 use crate::message::{Message, Role};
 use crate::model::{ToolSpec, Usage};
 use crate::policy::OutputSpeed;
@@ -237,10 +238,76 @@ impl RunRequest {
     }
 }
 
+/// Options the application selects when it admits an AG-UI request. They apply to
+/// newly accepted ordinary messages. The authenticated requester, client tools, run ID,
+/// messages and answers come from the request and its handler.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct AguiRunOptions {
+    /// Skills in the order selected, without repeats.
+    pub skills: Vec<String>,
+    /// Output speed for the new run.
+    pub output_speed: Option<OutputSpeed>,
+    /// A run the new run must wait for.
+    pub starts_after: Option<RunId>,
+}
+
+impl AguiRunOptions {
+    /// Use the agent's normal settings.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a selected skill once.
+    #[must_use]
+    pub fn skill(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !self.skills.contains(&name) {
+            self.skills.push(name);
+        }
+        self
+    }
+
+    /// Select several skills in order.
+    #[must_use]
+    pub fn skills<T: Into<String>>(self, names: impl IntoIterator<Item = T>) -> Self {
+        names.into_iter().fold(self, Self::skill)
+    }
+
+    /// Override streaming speed for a newly created run.
+    #[must_use]
+    pub fn output_speed(mut self, speed: OutputSpeed) -> Self {
+        self.output_speed = Some(speed);
+        self
+    }
+
+    /// Wait for this run in the same conversation before starting a new response.
+    #[must_use]
+    pub fn starts_after(mut self, run: impl Into<RunId>) -> Self {
+        self.starts_after = Some(run.into());
+        self
+    }
+
+    /// Validate the execution options. A worker resolves selected skills at run start.
+    pub fn validate(&self) -> crate::Result<()> {
+        if let Some(speed) = self.output_speed {
+            speed.validate()?;
+        }
+        if let Some(id) = &self.starts_after {
+            id.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// The part of a request that is kept with the run (`st_runs.request`), so any process can
 /// start the run or carry it on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredRunRequest {
+    /// Address of an asynchronous team task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<crate::TeamLink>,
     /// Present only on dedicated dispatch runs and their blocking continuations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_id: Option<crate::MessageId>,
@@ -258,6 +325,80 @@ pub struct StoredRunRequest {
     /// id is the run row's `requested_by`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by_name: Option<String>,
+    /// The `delegate_task` call whose task this run does (subagents.md). Set by the engine when it
+    /// admits a sub-agent's run; a `RunRequest` cannot give it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_parent: Option<SubagentParent>,
+}
+
+/// The parent of a sub-agent's run: the conversation, the run and the `delegate_task` call that gave
+/// the task, and the question that waits for its result (subagents.md "부모의 표시"). Kept with
+/// the child's request; only the engine makes one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentParent {
+    scope: ExecutionScope,
+    run_id: RunId,
+    tool_call_id: ToolCallId,
+    question_id: QuestionId,
+    #[serde(default)]
+    context: SubagentContext,
+}
+
+impl SubagentParent {
+    /// Built by the engine, and by tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(
+        scope: ExecutionScope,
+        run_id: RunId,
+        tool_call_id: ToolCallId,
+        context: SubagentContext,
+    ) -> Self {
+        Self {
+            question_id: QuestionId::for_call(&tool_call_id),
+            scope,
+            run_id,
+            tool_call_id,
+            context,
+        }
+    }
+
+    /// The parent's scope: the conversation the `delegate_task` call was made in.
+    #[must_use]
+    pub fn scope(&self) -> &ExecutionScope {
+        &self.scope
+    }
+
+    /// The conversation ID of the parent, or `None` when the parent is an independent
+    /// execution.
+    #[must_use]
+    pub fn conversation_id(&self) -> Option<&ThreadId> {
+        self.scope.conversation_id()
+    }
+
+    /// The run that made the `delegate_task` call.
+    #[must_use]
+    pub fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+
+    /// The `delegate_task` call.
+    #[must_use]
+    pub fn tool_call_id(&self) -> &ToolCallId {
+        &self.tool_call_id
+    }
+
+    /// The parent's question that waits for this run's result.
+    #[must_use]
+    pub fn question_id(&self) -> &QuestionId {
+        &self.question_id
+    }
+
+    /// What the child started from, as the parent agent registered it.
+    #[must_use]
+    pub fn context(&self) -> SubagentContext {
+        self.context
+    }
 }
 
 /// How a run ended (api.md: four outcomes).
@@ -405,6 +546,7 @@ pub struct FinishedRun {
     /// When it finished.
     pub finished_at: UtcDateTime,
     messages: Vec<Message>,
+    parent: Option<SubagentParent>,
 }
 
 impl FinishedRun {
@@ -434,7 +576,22 @@ impl FinishedRun {
             started_at,
             finished_at,
             messages,
+            parent: None,
         }
+    }
+
+    /// The same run, as a sub-agent's run with this parent.
+    #[must_use]
+    pub fn with_parent(mut self, parent: Option<SubagentParent>) -> Self {
+        self.parent = parent;
+        self
+    }
+
+    /// The `delegate_task` call whose task the run did; `None` for a run that is not a sub-agent's
+    /// (subagents.md "앱이 읽는 것").
+    #[must_use]
+    pub fn parent(&self) -> Option<&SubagentParent> {
+        self.parent.as_ref()
     }
 
     /// The whole answer: the content of the last complete assistant message, or "".
@@ -632,6 +789,7 @@ mod tests {
     #[test]
     fn a_stored_run_request_round_trips_through_json_in_its_stored_shape() {
         let request = StoredRunRequest {
+            team: None,
             dispatch_id: None,
             client_tools: Some(vec![
                 ToolSpec::builder("open_project")
@@ -642,6 +800,7 @@ mod tests {
             skills: vec!["tone".into()],
             output_speed: Some(OutputSpeed::chars_per_sec(40)),
             requested_by_name: None,
+            subagent_parent: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -815,6 +974,40 @@ mod tests {
                 .threads(["t-2"])
                 .threads,
             Some(vec![ThreadId::from("t-1"), ThreadId::from("t-2")])
+        );
+    }
+
+    #[test]
+    fn a_subagent_parent_is_kept_with_the_request_and_read_back() {
+        let parent = SubagentParent::new(
+            "t-1".into(),
+            "r-1".into(),
+            "call-1".into(),
+            SubagentContext::Conversation,
+        );
+        assert_eq!(
+            parent.question_id(),
+            &QuestionId::for_call(&"call-1".into())
+        );
+        assert_eq!(parent.conversation_id().map(ThreadId::as_str), Some("t-1"));
+        let request = StoredRunRequest {
+            subagent_parent: Some(parent.clone()),
+            ..StoredRunRequest::default()
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["subagent_parent"]["context"], "conversation");
+        let back = serde_json::from_value::<StoredRunRequest>(json).unwrap();
+        assert_eq!(back.subagent_parent.as_ref(), Some(&parent));
+        assert_eq!(
+            back.subagent_parent.unwrap().context(),
+            SubagentContext::Conversation
+        );
+        // A request kept before sub-agents reads back without a parent.
+        assert_eq!(
+            serde_json::from_value::<StoredRunRequest>(json!({}))
+                .unwrap()
+                .subagent_parent,
+            None
         );
     }
 }

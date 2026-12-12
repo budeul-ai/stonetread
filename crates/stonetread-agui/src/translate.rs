@@ -7,14 +7,15 @@ use ag_ui::client::Applier;
 use ag_ui::server::{StateManager, StatePublish};
 use ag_ui::{
     ActivityMessage, Event, PatchOperation, ReasoningMessageStartEvent, RunAgentInput,
-    RunErrorEvent, RunFinishedEvent, RunOutcome, RunStartedEvent, TextMessageEndEvent,
+    RunErrorEvent, RunFinishedEvent, RunOutcome, RunStartedEvent, SubagentErrorEvent,
+    SubagentFinishedEvent, SubagentOutcome, SubagentStartedEvent, TextMessageEndEvent,
     TextMessageRole, TextMessageStartEvent, ToolCallResultEvent, ToolCallStartEvent,
     ToolResultRole,
 };
 use serde_json::{Value, json};
 use stonetread_core::{
-    EventDraft, EventTranslator, MessageId, ReadBackBase, RunEvent, RunId, RunScope, StoredEvent,
-    ThreadMoment, ThreadNews, WireOutcome,
+    AgentKey, ErrorCode, EventDraft, EventTranslator, MessageId, ReadBackBase, RunEvent, RunId,
+    RunScope, StoredEvent, SubagentEnd, ThreadMoment, ThreadNews, WireOutcome,
 };
 
 use crate::wire;
@@ -216,7 +217,80 @@ fn run_events(run: &RunScope<'_>, event: &RunEvent) -> Vec<Event> {
         }
         // The application's names are its own: an open slot, not prefixed (output.md).
         RunEvent::Custom { name, value } => vec![Event::custom(name.as_str(), value.clone())],
+        // A standalone parent's stream has no run lifecycle to frame them (subagents.md "AG-UI").
+        RunEvent::SubagentStarted { .. } | RunEvent::SubagentFinished { .. }
+            if run.scope.standalone_root().is_some() =>
+        {
+            Vec::new()
+        }
+        RunEvent::SubagentStarted {
+            run: child,
+            agent,
+            name,
+            description,
+            tool_call,
+            message,
+        } => {
+            let started = SubagentStartedEvent::new(child.as_str(), name.as_str())
+                .with_description(description.as_str())
+                .with_parent_tool_call(tool_call.as_str())
+                .with_parent_message(message.as_str());
+            vec![Event::from(started).with_metadata(subagent_marks(agent, child))]
+        }
+        RunEvent::SubagentFinished {
+            run: child,
+            agent,
+            end,
+        } => vec![match end {
+            // The child works on; the run that carries the parent on opens it again.
+            SubagentEnd::Suspended => {
+                Event::from(SubagentFinishedEvent::new(child.as_str()).with_outcome(
+                    SubagentOutcome::Suspended {
+                        interrupt_ids: None,
+                    },
+                ))
+                .with_metadata(subagent_marks(agent, child))
+            }
+            SubagentEnd::Succeeded => SubagentFinishedEvent::new(child.as_str())
+                .with_outcome(SubagentOutcome::Success)
+                .into(),
+            SubagentEnd::Failed { code, message } => {
+                let mut error = SubagentErrorEvent::new(child.as_str(), message.as_str());
+                if let Some(code) = code {
+                    error = error.with_code(code.as_str());
+                }
+                error.into()
+            }
+            SubagentEnd::Cancelled { message } => {
+                subagent_error(child.as_str(), message, SUBAGENT_CANCELLED)
+            }
+            SubagentEnd::Expired { message } => {
+                subagent_error(child.as_str(), message, SUBAGENT_EXPIRED)
+            }
+        }],
     }
+}
+
+/// `metadata.stonetread.subagent` of a sub-agent that works: its agent and its run, which the
+/// application can read with `Runtime::run_messages` (subagents.md "AG-UI").
+fn subagent_marks(agent: &AgentKey, child: &RunId) -> stonetread_core::JsonObject {
+    let mut marks = stonetread_core::JsonObject::new();
+    marks.insert(
+        wire::STONETREAD.to_owned(),
+        json!({ "subagent": { "agent": agent.as_str(), "runId": child.as_str(), "state": "running" } }),
+    );
+    marks
+}
+
+/// The agent of a sub-agent event's metadata.
+fn subagent_agent(event: &Event) -> Option<AgentKey> {
+    event
+        .metadata()?
+        .get(wire::STONETREAD)?
+        .get("subagent")?
+        .get("agent")?
+        .as_str()
+        .map(AgentKey::from)
 }
 
 /// A state change as `STATE_SNAPSHOT` or `STATE_DELTA`: a `StateManager` that has published
@@ -242,7 +316,62 @@ fn state_events(state: &Value, previous: Option<&Value>) -> Vec<Event> {
     }
 }
 
+/// What a sub-agent that was stopped reads as on the stream: the engine's sentence for the
+/// call's result (subagents.md "결과 전달").
+pub(crate) const SUBAGENT_STOPPED: &str = "The sub-agent was stopped before it finished.";
+
+/// The `code` of the `SUBAGENT_ERROR` of a sub-agent that was stopped (output.md), so a screen
+/// tells it from one that failed without reading the sentence.
+pub(crate) const SUBAGENT_CANCELLED: &str = "CANCELLED";
+
+/// The `code` of the `SUBAGENT_ERROR` of a sub-agent that did not finish in time (output.md).
+pub(crate) const SUBAGENT_EXPIRED: &str = "EXPIRED";
+
+/// `SUBAGENT_ERROR` with this sentence and code.
+pub(crate) fn subagent_error(child: &str, message: &str, code: &str) -> Event {
+    SubagentErrorEvent::new(child, message)
+        .with_code(code)
+        .into()
+}
+
+/// A parked `delegate_task` call a stop closed, announced again and closed with `SUBAGENT_ERROR`
+/// (subagents.md "부모의 중지"). Nothing for a question without its task.
+fn subagent_stopped(question: &stonetread_core::PendingQuestion) -> Vec<Event> {
+    let (Some(task), Some(call)) = (&question.subagent, &question.tool_call_id) else {
+        return Vec::new();
+    };
+    let started = SubagentStartedEvent::new(task.run_id.as_str(), task.agent.as_str())
+        .with_description(task.description.as_str())
+        .with_parent_tool_call(call.as_str())
+        .with_parent_message(task.message.as_str());
+    vec![
+        Event::from(started).with_metadata(subagent_marks(&task.agent, &task.run_id)),
+        subagent_error(task.run_id.as_str(), SUBAGENT_STOPPED, SUBAGENT_CANCELLED),
+    ]
+}
+
+/// A parked `delegate_task` call whose sub-agent still works, as a joining screen reads it: announced
+/// and suspended, with the marks of the live events (subagents.md "AG-UI").
+pub(crate) fn subagent_working(question: &stonetread_core::PendingQuestion) -> Vec<Event> {
+    let (Some(task), Some(call)) = (&question.subagent, &question.tool_call_id) else {
+        return Vec::new();
+    };
+    let started = SubagentStartedEvent::new(task.run_id.as_str(), task.agent.as_str())
+        .with_description(task.description.as_str())
+        .with_parent_tool_call(call.as_str())
+        .with_parent_message(task.message.as_str());
+    let suspended =
+        SubagentFinishedEvent::new(task.run_id.as_str()).with_outcome(SubagentOutcome::Suspended {
+            interrupt_ids: None,
+        });
+    vec![
+        Event::from(started).with_metadata(subagent_marks(&task.agent, &task.run_id)),
+        Event::from(suspended).with_metadata(subagent_marks(&task.agent, &task.run_id)),
+    ]
+}
+
 /// What happened outside the caller's run (output.md "run이 아닌 소식").
+#[allow(clippy::too_many_lines)] // One arm per kind of news, then the two framings.
 fn news_events(at: &ThreadMoment) -> Vec<Event> {
     let Some(named) = at.scope.conversation_id() else {
         return Vec::new();
@@ -250,9 +379,33 @@ fn news_events(at: &ThreadMoment) -> Vec<Event> {
     let thread = named.as_str();
     let mut messages = Vec::new();
     let mut cards = Vec::new();
+    let mut task_events = Vec::new();
     let mut interrupts_changed = false;
     for news in &at.news {
         match news {
+            ThreadNews::TaskChanged {
+                id,
+                root_id,
+                status,
+                agent,
+            } => {
+                task_events.push(Event::custom(
+                    wire::TASK_NEWS,
+                    json!({ "id": id, "rootId": root_id, "agent": agent, "status": status }),
+                ));
+            }
+            // A parked `delegate_task` call a stop closed: no run will announce it, so the news
+            // closes it. While the run that parked it still runs, that run's finish does
+            // (core F6).
+            ThreadNews::Closed { question, status }
+                if question.kind == stonetread_core::QuestionKind::Subagent =>
+            {
+                if *status == stonetread_core::QuestionStatus::Cancelled
+                    && at.running_run.as_ref() != Some(&question.run_id)
+                {
+                    task_events.extend(subagent_stopped(question));
+                }
+            }
             // A message that answered a question comes only in its `Answered` (core A10): one
             // here is an ordinary message, sent without `questionId`.
             ThreadNews::Messages { messages: stored } => {
@@ -305,6 +458,7 @@ fn news_events(at: &ThreadMoment) -> Vec<Event> {
             .map(|message| Event::custom(wire::MESSAGE_NEWS, message_value(message)))
             .collect();
         events.extend(cards);
+        events.extend(task_events);
         if interrupts_changed {
             let interrupts: Vec<ag_ui::Interrupt> =
                 at.open_interrupts.iter().map(wire::interrupt).collect();
@@ -316,7 +470,7 @@ fn news_events(at: &ThreadMoment) -> Vec<Event> {
         return events;
     }
 
-    if messages.is_empty() && cards.is_empty() && !interrupts_changed {
+    if messages.is_empty() && cards.is_empty() && task_events.is_empty() && !interrupts_changed {
         return Vec::new();
     }
     // A wrapping run: a run on the wire only, never a stored run. Its id has a space, which
@@ -328,6 +482,7 @@ fn news_events(at: &ThreadMoment) -> Vec<Event> {
     started.input = Some(Box::new(input));
     let mut events = vec![Event::from(started)];
     events.extend(cards);
+    events.extend(task_events);
     // Every RUN_FINISHED while an interrupt is open carries it again (output.md "기다리는 질문이
     // 열려 있는 동안").
     events.push(finished(thread, wrapping.as_str(), &at.open_interrupts));
@@ -368,6 +523,9 @@ fn read_back(events: &[StoredEvent], base: &ReadBackBase) -> Vec<RunEvent> {
     let mut state = base.state.clone();
     let mut known: std::collections::HashSet<MessageId> =
         base.activities.iter().map(|(id, _)| id.clone()).collect();
+    // The agent of each sub-agent announced, for the events that close it.
+    let mut subagents: std::collections::HashMap<String, AgentKey> =
+        std::collections::HashMap::new();
 
     let mut out = Vec::new();
     for stored in events {
@@ -474,6 +632,64 @@ fn read_back(events: &[StoredEvent], base: &ReadBackBase) -> Vec<RunEvent> {
                     });
                 }
             }
+            Event::SubagentStarted(e) => {
+                let agent =
+                    subagent_agent(&event).unwrap_or_else(|| AgentKey::from(e.name.as_str()));
+                subagents.insert(e.subagent_run_id.as_str().to_owned(), agent.clone());
+                out.push(RunEvent::SubagentStarted {
+                    run: e.subagent_run_id.as_str().into(),
+                    agent,
+                    name: e.name.clone(),
+                    description: e.description.clone().unwrap_or_default(),
+                    tool_call: e
+                        .parent_tool_call_id
+                        .as_ref()
+                        .map_or_else(String::new, |id| id.as_str().to_owned())
+                        .into(),
+                    message: e
+                        .parent_message_id
+                        .as_ref()
+                        .map_or_else(String::new, |id| id.as_str().to_owned())
+                        .into(),
+                });
+            }
+            Event::SubagentFinished(e) => {
+                let agent = subagent_agent(&event)
+                    .or_else(|| subagents.get(e.subagent_run_id.as_str()).cloned())
+                    .unwrap_or_else(|| AgentKey::from(""));
+                out.push(RunEvent::SubagentFinished {
+                    run: e.subagent_run_id.as_str().into(),
+                    agent,
+                    end: if e
+                        .outcome
+                        .as_ref()
+                        .is_some_and(SubagentOutcome::is_suspended)
+                    {
+                        SubagentEnd::Suspended
+                    } else {
+                        SubagentEnd::Succeeded
+                    },
+                });
+            }
+            Event::SubagentError(e) => out.push(RunEvent::SubagentFinished {
+                run: e.subagent_run_id.as_str().into(),
+                agent: subagents
+                    .get(e.subagent_run_id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| AgentKey::from("")),
+                end: match e.code.as_deref() {
+                    Some(SUBAGENT_CANCELLED) => SubagentEnd::Cancelled {
+                        message: e.message.clone(),
+                    },
+                    Some(SUBAGENT_EXPIRED) => SubagentEnd::Expired {
+                        message: e.message.clone(),
+                    },
+                    code => SubagentEnd::Failed {
+                        code: code.and_then(ErrorCode::parse),
+                        message: e.message.clone(),
+                    },
+                },
+            }),
             Event::Custom(e) if e.name.starts_with(wire::NEWS_PREFIX) => {}
             Event::Custom(e) => out.push(RunEvent::Custom {
                 name: e.name.clone(),

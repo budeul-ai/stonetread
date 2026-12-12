@@ -309,6 +309,9 @@ fn fenced(run: &RunRef, fence: Fence) -> Vec<(RunRef, Option<Fence>)> {
 }
 
 impl Store for TestStore {
+    fn team_store(&self) -> Option<&dyn TeamStore> {
+        self.inner.team_store()
+    }
     fn now(&self) -> StoreFuture<'_, UtcDateTime> {
         Box::pin(self.call("now", vec![], vec![], 0, self.inner.now()))
     }
@@ -370,9 +373,14 @@ impl Store for TestStore {
         timeout: Duration,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome> {
+        // The run a stop of one run names, so a test can tell which runs were asked to stop.
+        let runs = match &target {
+            CancelTarget::Run(run) => of(run),
+            _ => vec![],
+        };
         Box::pin(self.call(
             "cancel",
-            vec![],
+            runs,
             vec![],
             0,
             self.inner.cancel(target, timeout, plan),
@@ -541,6 +549,21 @@ impl Store for TestStore {
             vec![],
             count,
             self.inner.update_tool_calls(run, fence, updates, events),
+        ))
+    }
+    fn park_subagents<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        park: SubagentPark,
+    ) -> StoreFuture<'a, Fenced<()>> {
+        let count = park.events.len();
+        Box::pin(self.call(
+            "park_subagents",
+            fenced(run, fence),
+            vec![],
+            count,
+            self.inner.park_subagents(run, fence, park),
         ))
     }
     fn post_question<'a>(
@@ -834,13 +857,17 @@ impl Store for TestStore {
             self.inner.thread_activity(scope),
         ))
     }
-    fn archive_thread<'a>(&'a self, scope: &'a ExecutionScope) -> StoreFuture<'a, ()> {
+    fn archive_thread<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, CancelOutcome> {
         Box::pin(self.call(
             "archive_thread",
             vec![],
             vec![],
             0,
-            self.inner.archive_thread(scope),
+            self.inner.archive_thread(scope, plan),
         ))
     }
     fn delete_thread<'a>(

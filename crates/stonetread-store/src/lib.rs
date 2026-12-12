@@ -24,6 +24,7 @@ mod receipt;
 mod rules;
 #[cfg(any(feature = "testing", all(test, feature = "mysql")))]
 pub mod testing;
+mod usage;
 
 pub use memory::MemoryStore;
 #[cfg(feature = "mysql")]

@@ -230,6 +230,8 @@ pub(super) fn questions(world: &World, query: &QuestionQuery) -> Vec<QuestionRec
                 && query
                     .blocking
                     .is_none_or(|blocking| question.blocking == blocking)
+                && query.kind.is_none_or(|kind| question.kind == kind)
+                && query.run.as_ref().is_none_or(|run| question.run_id == *run)
         })
         .cloned()
         .collect()

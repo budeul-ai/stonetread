@@ -215,6 +215,8 @@ pub fn snapshot(key: &AgentKey) -> AgentSnapshot {
         max_steps: 20,
         read_messages_while_running: true,
         client_tools: Vec::new(),
+        background_agent: None,
+        subagents: Vec::new(),
     }
 }
 

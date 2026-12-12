@@ -90,6 +90,7 @@ assert first.message_seq == retry.message_seq
 | 기억한 승인 조회 | `grants(GrantQuery::new().thread(&thread))` | `grants(thread=thread)` |
 | 앱에서 승인 등록 | `grant(new_grant)`, `NewGrant`에 대상과 승인자를 지정 | `grant(key_of_agent, grant_key, thread=thread, requested_by=user, granted_by=editor)` |
 | 승인 철회 | `revoke_grant(grant_id, &user)` | `revoke_grant(grant_id, by=user)` |
+| 대화가 아직 일하는지 | `thread_activity(&thread)`, `ThreadActivity::is_idle()` | 없음 |
 | 대화 보관 | `archive_thread(&thread)` | `archive_thread(thread)` |
 | 대화 삭제 | `delete_thread(&thread)` | `delete_thread(thread)` |
 
@@ -174,6 +175,10 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 ## Permission
 
 도구·toolset·앱의 `gate`가 `PermissionDecision`을 반환해 실행 조건을 정한다. 승인이 필요한 호출은 질문을 기록하고 run을 중단한다. 앱이 인증한 사용자의 답을 `answer`에 전달하면 `may_answer`와 질문 상태를 확인하고, 허용된 경우 후속 run에서 호출을 이어간다. `approval`은 사람의 승인 여부를, `idempotent`는 결과를 모를 때 같은 작업을 재시도할 수 있는지를 표현한다. [Permission](../components/permissions.mdx)
+
+## Subagent
+
+Rust 전용이다. `Agent::builder(..).subagent(Subagent::new("researcher").description(..))`로 맡길 Agent를 등록하면 모델이 `delegate_task(agent, task)` 도구를 받는다. 맡은 일은 독립 실행 범위의 자식 run으로 돌고, 그 마지막 답이 도구 결과가 된다. `timeout`은 기한, `context(SubagentContext::Conversation)`은 부모 대화의 사본을 배경으로 넘긴다. `RunHandle::wait()`는 run이 자식만 기다리면 결과를 읽은 이어 가는 run의 결과를 돌려주고, Client Tool 결과나 승인, 입력도 기다리면 그 run의 결과를 바로 돌려준다. 앱은 `Runtime::subagent_runs(&thread)`로 맡긴 일과 자식의 `RunRef`를, `Runtime::run_messages(&run_ref)`로 자식의 메시지를 읽는다. `Runtime::thread_activity(&thread)`는 대화가 아직 일하는지(`ThreadActivity`)를 돌려준다. 자식이 도는 동안에는 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 도구는 `ToolContext::subagent_parent()`, resolver는 `RunStart::subagent_parent()`, observer는 `FinishedRun::parent()`로 부모를 안다. 설정은 `subagent_timeout`(기본 30분)과 `max_subagents_per_step`(기본 8)이다. [Subagent](subagents.md)
 
 ## Message, RunHandle, Frame
 

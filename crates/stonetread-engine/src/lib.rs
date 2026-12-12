@@ -36,8 +36,11 @@ pub mod sentences;
 mod settings;
 mod skills;
 mod status;
+mod subagents;
 mod summarizer;
 mod takeover;
+mod team;
+pub use team::{TaskHandle, TaskSnapshot, TaskStatus};
 #[cfg(feature = "testing")]
 mod testing;
 mod throttle;

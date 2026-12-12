@@ -49,6 +49,9 @@ impl DispatchPlan {
 }
 
 /// State of the whole plan, including pauses across runs.
+///
+/// `WaitingInput` is a wait for a person or the client: an approval, an input or a client tool
+/// result. A step that waits only for its sub-agents (`delegate_task`) is still `Running`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchStatus {
@@ -68,7 +71,8 @@ impl DispatchStatus {
     }
 }
 
-/// A pending step has no run yet. A skipped step never had one.
+/// A pending step has no run yet. A skipped step never had one. A step is `Running` while its
+/// run runs, and while the sub-agents its run handed work to are all it waits for.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {

@@ -18,6 +18,7 @@ mod rt;
 mod runtime;
 mod store;
 mod stream;
+mod tasks;
 mod testing;
 mod tool;
 mod toolset;
@@ -73,6 +74,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime::register(m)?;
     store::register(m)?;
     stream::register(m)?;
+    tasks::register(m)?;
     testing::register(m)?;
     tool::register(m)?;
     toolset::register(m)?;

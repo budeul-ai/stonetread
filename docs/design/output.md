@@ -153,8 +153,8 @@ TEXT_MESSAGE_CONTENT  m7  "지금까지 쓴 글자 전부"
   - `after(n)`은 실행 범위 행과 이벤트를 읽고, 대화는 그것이 `join`으로 바뀔 때만 읽는다. run을 다시 여는 것은 대화
     없이 그 run을 다시 보내고, 보이는 메시지는 그 run이 앞의 run의 호출에 답할 때만 읽는다.
   - `beginning`과 `watch`는 대화를 읽지 않는다.
-- **다른 agent의 기다리는 질문이 열려 있으면** 따라잡기는 먼저 따라잡기 run 하나를 보낸다. 그 run의 `RUN_FINISHED`가
-  열린 interrupt를 싣는다. 그다음 도는 run의 따라잡기를 보낸다. thread를 연 화면은 열린 승인을 도는 run이 끝날 때가
+- **다른 agent의 기다리는 질문이 열려 있거나, 도는 run이 열어 두지 않은 서브에이전트가 일하고 있으면** 따라잡기는 먼저 따라잡기 run 하나를 보낸다. 그 run은 서브에이전트마다 `SUBAGENT_STARTED`와 `SUBAGENT_FINISHED(suspended)`를 싣고, 그 run의 `RUN_FINISHED`가
+  열린 interrupt를 싣는다. 그다음 도는 run의 따라잡기를 보낸다. 도는 run이 열어 둔 서브에이전트는 `Prelude`가 다시 연다. thread를 연 화면은 열린 승인을 도는 run이 끝날 때가
   아니라 바로 본다. 표준 클라이언트(`@ag-ui/client` 1.0.2)는 그 interrupt를 다음 `RUN_STARTED` 뒤에도 쥐고 있다.
 
 `join`인데 도는 run이 없을 때:
@@ -163,6 +163,8 @@ TEXT_MESSAGE_CONTENT  m7  "지금까지 쓴 글자 전부"
 RUN_STARTED                         따라잡기 run. 저장된 run이 아니다
 MESSAGES_SNAPSHOT
 STATE_SNAPSHOT
+SUBAGENT_STARTED                    일하는 서브에이전트마다, 그리고
+SUBAGENT_FINISHED                   outcome: suspended ([Subagent](subagents.md#ag-ui))
 RUN_FINISHED                        열린 interrupt가 있으면 outcome: interrupt로 싣는다
 ...                                 그 뒤의 이벤트
 ```
@@ -282,6 +284,7 @@ thread에서는 호명하지 않은 메시지가 대부분이다. run을 시작�
 | 기다리지 않는 질문의 답 | 감싸는 run에 답한 사람의 메시지와 바뀐 카드 | 그 run 안의 `CUSTOM` `stonetread.message`와 바뀐 카드 |
 | 만료, 중지로 닫힌 질문 | 감싸는 run에 바뀐 카드나 닫힌 interrupt | 그 run 안의 바뀐 카드나 `CUSTOM` `stonetread.interrupts` |
 | Client Tool의 결과 | 감싸는 run. `RUN_STARTED`의 `input.messages`에 그 tool 메시지 | 그 run 안의 `CUSTOM` `stonetread.message`에 그 tool 메시지 |
+| 멈춰 닫힌 서브에이전트(`subagent` 질문) | 감싸는 run에 `SUBAGENT_STARTED`와 `SUBAGENT_ERROR`(`code` = `CANCELLED`) | 그 run 안의 `SUBAGENT_STARTED`와 `SUBAGENT_ERROR`(`code` = `CANCELLED`). 도는 run이 그 호출을 세워 둔 run이면 쓰지 않고, 그 run을 끝내는 트랜잭션이 `RUN_FINISHED` 뒤에 감싸는 run으로 쓴다 |
 
 만료되거나 닫힌 Client Tool의 질문은 이벤트를 쓰지 않는다. 그 결과는 이어 가는 run이 쓴다.
 `stonetread.interrupts`는 목록 전체를 실으므로 몇 번 받아도 같고, 웹의 agent 클래스는 가진 열린 interrupt를 그

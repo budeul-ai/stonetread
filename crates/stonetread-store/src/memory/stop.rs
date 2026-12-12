@@ -64,6 +64,16 @@ pub(super) fn cancel(
                     cancel_run(tx, &run_id, &mut outcome, &mut news)?;
                 }
             }
+            // The first run names the team instance's journal. A delayed stop
+            // for it must never reach a later assignment in that journal.
+            CancelTarget::Run(root)
+                if tx
+                    .rows
+                    .run(&root.run_id)
+                    .is_some_and(|r| r.request.team.is_some()) =>
+            {
+                cancel_run(tx, &root.run_id, &mut outcome, &mut news)?;
+            }
             CancelTarget::Run(_) | CancelTarget::Thread(_) => {
                 let runs: Vec<_> = tx
                     .rows
@@ -107,6 +117,25 @@ fn stopped_with(tx: &Tx<'_>, run_id: &RunId) -> Vec<RunId> {
             runs.push(row.run.run_id.clone());
         }
     }
+    // A parent handle also follows the first carrier of each delegated step (X1).
+    let delegated: HashSet<_> = tx
+        .rows
+        .questions
+        .iter()
+        .filter(|row| row.question.kind == QuestionKind::Subagent)
+        .map(|row| &row.question.run_id)
+        .collect();
+    let links = tx.rows.runs.iter().filter_map(|row| {
+        let asking = row.run.continues.as_ref()?;
+        delegated
+            .contains(asking)
+            .then(|| (asking.clone(), row.run.run_id.clone()))
+    });
+    for id in stonetread_core::store::delegation_chain(&target, links) {
+        if !runs.contains(&id) {
+            runs.push(id);
+        }
+    }
     // A partial reply may already have queued the carrier of a reached
     // dispatch step. The ordinary one-hop rule would leave that carrier behind.
     if let Some(id) = tx
@@ -139,46 +168,75 @@ pub(super) fn expire_question(
     known(world, scope)?;
     world.transact(scope, now, |tx| {
         let interrupts_before = tx.rows.interrupt_count();
-        // X2: only a pending question whose time has passed.
-        let Some(question) = tx.rows.question_mut(question_id).filter(|question| {
-            question.status == QuestionStatus::Pending
-                && question.expires_at.is_some_and(|at| at <= now)
-        }) else {
+        let Some(expired) = expire_due(tx, question_id)? else {
             return Ok(None);
         };
-        let asked = question.to_pending();
-        question.status = QuestionStatus::Expired;
-        let question = question.clone();
-        // X2: the call expires only when it waits on this question: a blocking question, and
-        // the status that waits on its kind.
-        let waits_on = if question.kind == QuestionKind::ClientTool {
-            ToolCallStatus::AwaitingClient
-        } else {
-            ToolCallStatus::AwaitingApproval
-        };
-        if question.blocking
-            && let Some(call_id) = &question.tool_call_id
-            && let Some(call) = tx.rows.call_mut(call_id)
-            && call.status == waits_on
-        {
-            call.status = ToolCallStatus::Expired;
-            call.finished_at = Some(now);
-        }
-        // storage.md 만료: a run is queued only when answering would have let a call run.
-        let continued = if question.gates_call {
-            pick_carrier(tx, &question.run_id)?
-        } else {
-            None
-        };
-        if question.blocking
-            && continued.is_none()
-            && let Some(id) = tx
-                .rows
-                .run(&question.run_id)
-                .and_then(|r| r.request.dispatch_id.clone())
-            && !tx.rows.run_waits(&question.run_id)
-        {
-            let change = tx
+        restart_client_tool_clock(tx, interrupts_before, client_tool_timeout);
+        tx.tell(
+            plan,
+            vec![ThreadNews::Closed {
+                question: expired.question.clone(),
+                status: QuestionStatus::Expired,
+            }],
+        )?;
+        Ok(Some(expired))
+    })
+}
+
+/// X2: a result arriving after the deadline and the expiry sweep use the same transition.
+/// The caller combines its news with the other changes in this transaction.
+pub(super) fn expire_due(
+    tx: &mut Tx<'_>,
+    question_id: &QuestionId,
+) -> Result<Option<ExpiredQuestion>> {
+    let now = tx.now;
+    // X2: only a pending question whose time has passed.
+    let Some(question) = tx.rows.question_mut(question_id).filter(|question| {
+        question.status == QuestionStatus::Pending
+            && question.expires_at.is_some_and(|at| at <= now)
+    }) else {
+        return Ok(None);
+    };
+    let asked = question.to_pending();
+    question.status = QuestionStatus::Expired;
+    let question = question.clone();
+    // X2: the call expires only when it waits on this question: a blocking question, and
+    // the status that waits on its kind.
+    let waits_on = match question.kind {
+        QuestionKind::ClientTool => ToolCallStatus::AwaitingClient,
+        QuestionKind::Subagent => ToolCallStatus::AwaitingSubagent,
+        _ => ToolCallStatus::AwaitingApproval,
+    };
+    if question.blocking
+        && let Some(call_id) = &question.tool_call_id
+        && let Some(call) = tx.rows.call_mut(call_id)
+        && call.status == waits_on
+    {
+        call.status = ToolCallStatus::Expired;
+        call.finished_at = Some(now);
+    }
+    // storage.md 만료: a run is queued only when answering would have let a call run, or
+    // when the asking run's last sub-agent stops being waited for (A11).
+    let last_subagent = question.kind == QuestionKind::Subagent
+        && !tx.rows.subagents_wait(&question.run_id)
+        && tx
+            .rows
+            .run(&question.run_id)
+            .is_some_and(crate::rules::can_reserve_for_result);
+    let continued = if question.gates_call || last_subagent {
+        pick_carrier(tx, &question.run_id)?
+    } else {
+        None
+    };
+    if question.blocking
+        && continued.is_none()
+        && let Some(id) = tx
+            .rows
+            .run(&question.run_id)
+            .and_then(|r| r.request.dispatch_id.clone())
+    {
+        let change = match tx.rows.step_waits(&question.run_id) {
+            crate::dispatch::Waits::Nothing => tx
                 .rows
                 .runs
                 .iter()
@@ -189,40 +247,112 @@ pub(super) fn expire_question(
                 .map_or(crate::dispatch::Change::Expire, |r| {
                     crate::dispatch::Change::Continue {
                         next: r.run.run_id.clone(),
-                        waiting: false,
+                        waits: crate::dispatch::Waits::Nothing,
                     }
-                });
-            super::dispatch::change(tx, &id, &question.run_id, change)?;
-        }
-        restart_client_tool_clock(tx, interrupts_before, client_tool_timeout);
-        tx.tell(
-            plan,
-            vec![ThreadNews::Closed {
-                question: asked.clone(),
-                status: QuestionStatus::Expired,
-            }],
-        )?;
-        Ok(Some(ExpiredQuestion {
-            question: asked,
-            continued: continued.and_then(|run_id| tx.rows.run(&run_id).cloned()),
-        }))
-    })
+                }),
+            // Others are still waited for: the plan reports what is left (only
+            // sub-agents: it works; a person or the client: it waits for input).
+            waits => crate::dispatch::Change::Waiting(waits),
+        };
+        super::dispatch::change(tx, &id, &question.run_id, change)?;
+    }
+    Ok(Some(ExpiredQuestion {
+        question: asked,
+        continued: continued.and_then(|run_id| tx.rows.run(&run_id).cloned()),
+    }))
 }
 
 pub(super) fn archive_thread(
     world: &mut World,
     now: UtcDateTime,
     scope: &ExecutionScope,
-) -> Result<()> {
-    let Some(conversation) = world
+    plan: EventPlan<'_>,
+) -> Result<CancelOutcome> {
+    if world
         .scopes
-        .get_mut(scope)
-        .and_then(|scope| scope.rows.conversation.as_mut())
-    else {
+        .get(scope)
+        .and_then(|scope| scope.rows.conversation.as_ref())
+        .is_none()
+    {
         return Err(Error::thread_not_found(scope));
-    };
-    conversation.archived_at.get_or_insert(now);
-    Ok(())
+    }
+    world.transact(scope, now, |tx| {
+        if let Some(conversation) = tx.rows.conversation.as_mut() {
+            conversation.archived_at.get_or_insert(now);
+        }
+        // K6: the parked `delegate_task` calls close with the thread.
+        let mut outcome = empty_outcome();
+        let mut news = Vec::new();
+        let mut asking = Vec::new();
+        for row in &mut tx.rows.questions {
+            let question = &mut row.question;
+            if question.kind != QuestionKind::Subagent || question.status != QuestionStatus::Pending
+            {
+                continue;
+            }
+            if !asking.contains(&question.run_id) {
+                asking.push(question.run_id.clone());
+            }
+            news.push(ThreadNews::Closed {
+                question: question.to_pending(),
+                status: QuestionStatus::Cancelled,
+            });
+            question.status = QuestionStatus::Cancelled;
+            outcome.closed_questions.push(question.question_id.clone());
+            let Some(call_id) = question.tool_call_id.clone() else {
+                continue;
+            };
+            if let Some(call) = tx
+                .rows
+                .tool_calls
+                .iter_mut()
+                .find(|call| call.tool_call_id == call_id)
+                .filter(|call| call.status == ToolCallStatus::AwaitingSubagent)
+            {
+                call.status = ToolCallStatus::Cancelled;
+                call.finished_at = Some(now);
+                outcome.cancelled_calls.push(call_id);
+            }
+        }
+        // K6: nothing will carry such a step on, so its plan ends, with the run queued for it.
+        for run_id in asking {
+            if let Some(id) = tx
+                .rows
+                .run(&run_id)
+                .and_then(|run| run.request.dispatch_id.clone())
+            {
+                for cancelled in super::dispatch::cancel(tx, &id, &run_id)? {
+                    outcome
+                        .cancelled
+                        .push(stonetread_core::RunRef::new(tx.scope(), cancelled));
+                }
+            }
+        }
+        // A non-dispatch carrier can already be queued by a partial answer (or the
+        // last result). Archiving makes it permanently unstartable, so release its waiters.
+        let carriers: Vec<_> = tx
+            .rows
+            .runs
+            .iter()
+            .map(|row| &row.run)
+            .filter(|run| {
+                run.status == RunStatus::Queued
+                    && run.request.dispatch_id.is_none()
+                    && run.continues.as_ref().is_some_and(|parent| {
+                        tx.rows.questions.iter().any(|row| {
+                            row.question.kind == QuestionKind::Subagent
+                                && row.question.run_id == *parent
+                        })
+                    })
+            })
+            .map(|run| run.run_id.clone())
+            .collect();
+        for carrier in carriers {
+            cancel_run(tx, &carrier, &mut outcome, &mut news)?;
+        }
+        tx.tell(plan, news)?;
+        Ok(outcome)
+    })
 }
 
 pub(super) fn delete_thread(
@@ -258,11 +388,13 @@ pub(super) fn delete_thread(
     })
 }
 
-/// Removes up to `max_rows` rows of a deleted thread's contents; true while some are left
-/// (D1, G6). The thread row stays, with its counters, so its key and its sequence numbers are
-/// never used again. An unknown thread has nothing left; a live one is refused.
+/// Removes up to `max_rows` rows of a deleted thread's contents, its sub-agents' first; true
+/// while some are left (D1, D2, G6). The thread row stays, with its counters, so its key and its
+/// sequence numbers are never used again. An unknown thread has nothing left; a live one is
+/// refused.
 pub(super) fn purge_thread(
     world: &mut World,
+    now: UtcDateTime,
     scope: &ExecutionScope,
     max_rows: u32,
 ) -> Result<bool> {
@@ -277,51 +409,121 @@ pub(super) fn purge_thread(
             "thread `{scope}` is not deleted: its contents are not purged"
         )));
     }
-    Ok(purge_contents(world, scope, max_rows))
+    Ok(purge_tree(world, now, scope, max_rows))
 }
 
 pub(super) fn purge_standalone(
     world: &mut World,
+    now: UtcDateTime,
     root: &RunId,
     cutoff: UtcDateTime,
     max_rows: u32,
 ) -> bool {
     let scope = ExecutionScope::standalone(root);
-    let Some(data) = world.scopes.get_mut(&scope) else {
+    let Some(data) = world.scopes.get(&scope) else {
         return false;
     };
-    let rows = &mut data.rows;
-    if !rows.standalone_purged {
-        if rows
-            .runs
-            .iter()
-            .any(|row| row.run.finished_at.is_none_or(|at| at >= cutoff))
-            || rows
-                .questions
-                .iter()
-                .any(|row| row.question.status == QuestionStatus::Pending)
-            || rows
-                .tool_calls
-                .iter()
-                .any(|call| !call.status.is_final() && call.result_seq.is_none())
-            || rows.outbox.iter().any(|row| row.abandoned_at.is_none())
+    if !data.rows.standalone_purged {
+        // D2: an operation is settled with its sub-agents.
+        if held(&data.rows, cutoff)
+            || children(world, &scope).iter().any(|child| {
+                world
+                    .scopes
+                    .get(child)
+                    .is_some_and(|c| held(&c.rows, cutoff))
+            })
         {
             return false;
         }
-        rows.standalone_purged = true;
-        rows.state = None;
+        let Some(data) = world.scopes.get_mut(&scope) else {
+            return false;
+        };
+        data.rows.standalone_purged = true;
+        data.rows.state = None;
     }
-    purge_contents(world, &scope, max_rows)
+    purge_tree(world, now, &scope, max_rows)
 }
 
-fn purge_contents(world: &mut World, scope: &ExecutionScope, max_rows: u32) -> bool {
+/// Whether a standalone operation still has work or a history newer than the cutoff.
+fn held(rows: &super::state::ScopeRows, cutoff: UtcDateTime) -> bool {
+    rows.runs
+        .iter()
+        .any(|row| row.run.finished_at.is_none_or(|at| at >= cutoff))
+        || rows
+            .questions
+            .iter()
+            .any(|row| row.question.status == QuestionStatus::Pending)
+        || rows
+            .tool_calls
+            .iter()
+            .any(|call| !call.status.is_final() && call.result_seq.is_none())
+        || rows.outbox.iter().any(|row| row.abandoned_at.is_none())
+}
+
+/// The sub-agents' scopes linked to `scope` (D2).
+fn children(world: &World, scope: &ExecutionScope) -> Vec<ExecutionScope> {
+    world
+        .scopes
+        .values()
+        .filter(|child| child.rows.parent.as_ref() == Some(scope))
+        .map(|child| child.rows.scope.clone())
+        .collect()
+}
+
+/// D2: the sub-agents' scopes first, each closed as a purged standalone operation (its runs
+/// stopped as X1 stops them) and emptied, its link dropped once it is empty; then, when none
+/// is left, the scope's own rows. One budget for all of it.
+fn purge_tree(world: &mut World, now: UtcDateTime, scope: &ExecutionScope, max_rows: u32) -> bool {
+    let mut budget = usize::try_from(max_rows).unwrap_or(usize::MAX);
+    let mut children_left = false;
+    for child in children(world, scope) {
+        close_child(world, now, &child);
+        if purge_contents(world, &child, &mut budget) {
+            children_left = true;
+        } else if let Some(data) = world.scopes.get_mut(&child) {
+            data.rows.parent = None;
+        }
+    }
+    if children_left {
+        return true;
+    }
+    purge_contents(world, scope, &mut budget)
+}
+
+/// Marks a sub-agent's scope purged and stops its runs, once.
+fn close_child(world: &mut World, now: UtcDateTime, child: &ExecutionScope) {
+    if world
+        .scopes
+        .get(child)
+        .is_none_or(|data| data.rows.standalone_purged)
+    {
+        return;
+    }
+    let _ = world.transact(child, now, |tx| {
+        tx.rows.standalone_purged = true;
+        tx.rows.state = None;
+        let runs: Vec<RunId> = tx
+            .rows
+            .runs
+            .iter()
+            .map(|row| row.run.run_id.clone())
+            .collect();
+        let mut outcome = empty_outcome();
+        let mut news = Vec::new();
+        for run_id in &runs {
+            cancel_run(tx, run_id, &mut outcome, &mut news)?;
+        }
+        Ok(())
+    });
+}
+
+fn purge_contents(world: &mut World, scope: &ExecutionScope, budget: &mut usize) -> bool {
     let Some(thread) = world.scopes.get_mut(scope) else {
         return false;
     };
-    let mut budget = usize::try_from(max_rows).unwrap_or(usize::MAX);
     let mut take = |len: usize| {
-        let n = len.min(budget);
-        budget -= n;
+        let n = len.min(*budget);
+        *budget -= n;
         n
     };
     let rows = &mut thread.rows;
@@ -374,14 +576,27 @@ fn purge_contents(world: &mut World, scope: &ExecutionScope, max_rows: u32) -> b
     let mut kept = 0;
     world.grants.retain(|row| {
         let of_thread = row.grant.thread.as_ref() == Some(scope);
-        if of_thread && budget > 0 {
-            budget -= 1;
+        if of_thread && *budget > 0 {
+            *budget -= 1;
             false
         } else {
             kept += usize::from(of_thread);
             true
         }
     });
+    if let Some(thread) = scope.conversation_id() {
+        world.teams.retain(|_, team| {
+            if team.thread != *thread {
+                return true;
+            }
+            if *budget == 0 {
+                kept += 1;
+                return true;
+            }
+            *budget -= 1;
+            false
+        });
+    }
     let Some(thread) = world.scopes.get(scope) else {
         return false;
     };

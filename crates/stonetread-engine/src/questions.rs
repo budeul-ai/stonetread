@@ -275,7 +275,29 @@ impl Questions {
             .await
     }
 
+    /// A finished sub-agent's result, delivered to its parent's thread (core A11): the result's
+    /// tool message, the call's end and the answered question, from `by`, the sub-agent.
+    pub(crate) async fn deliver_subagent(
+        &self,
+        scope: &ExecutionScope,
+        by: Author,
+        result: stonetread_core::SubagentResult,
+    ) -> Result<InputOutcome> {
+        let plan = |moment: &ThreadMoment| self.translator.news(moment);
+        let mut input = ThreadInput::new(scope.clone())
+            .subagent_results([result])
+            .client_tool_timeout(self.client_tool_timeout);
+        input.by = Some(by);
+        self.store.record_input(input, &plan).await
+    }
+
     /// `delete_thread` with the news plan.
+    /// `archive_thread` with the news plan: the parked calls it closes are told (core K6).
+    pub(crate) async fn archive_thread(&self, scope: &ExecutionScope) -> Result<CancelOutcome> {
+        let plan = |moment: &ThreadMoment| self.translator.news(moment);
+        self.store.archive_thread(scope, &plan).await
+    }
+
     pub(crate) async fn delete_thread(&self, scope: &ExecutionScope) -> Result<CancelOutcome> {
         let plan = |moment: &ThreadMoment| self.translator.news(moment);
         self.store.delete_thread(scope, &plan).await
@@ -328,6 +350,12 @@ fn sort<'q>(
         if question.kind == QuestionKind::ClientTool {
             return Err(Error::invalid_argument(format!(
                 "question `{}` is a client tool call: its result comes as a client tool result, not an answer",
+                question.question_id
+            )));
+        }
+        if question.kind == QuestionKind::Subagent {
+            return Err(Error::invalid_argument(format!(
+                "question `{}` waits for a sub-agent: only the engine gives its result",
                 question.question_id
             )));
         }
@@ -523,6 +551,7 @@ pub(crate) fn gate_question(
             account_owner: call.account_owner.cloned(),
             remember,
             authorization_fingerprint: call.authorization.map(str::to_owned),
+            subagent: None,
         },
         expires_in: ask
             .expires_in
@@ -607,6 +636,32 @@ pub(crate) fn client_tool(
     }
 }
 
+/// A parked `delegate_task` call's question: blocking, not gating, with the sub-agent's task; it
+/// expires after the sub-agent's timeout (subagents.md "세워 두기").
+pub(crate) fn subagent(
+    call: &CallShown<'_>,
+    task: stonetread_core::SubagentTask,
+    requested_by: Option<&Author>,
+    timeout: Duration,
+) -> stonetread_core::NewQuestion {
+    stonetread_core::NewQuestion {
+        question_id: QuestionId::for_call(call.id),
+        kind: QuestionKind::Subagent,
+        blocking: true,
+        gates_call: false,
+        tool_call_id: Some(call.id.clone()),
+        body: stonetread_core::QuestionBody {
+            message: String::new(),
+            tool: Some(call.tool.to_owned()),
+            arguments: Some(call.arguments.to_owned()),
+            requested_by: requested_by.cloned(),
+            subagent: Some(task),
+            ..stonetread_core::QuestionBody::default()
+        },
+        expires_in: Some(timeout),
+    }
+}
+
 /// "Run it again?" for a call whose result is unknown: blocking, gating, nothing to remember;
 /// `requested_by` is the requester of the run that made the call.
 pub(crate) fn retry(
@@ -672,5 +727,6 @@ pub(crate) fn as_pending(
         account_owner: body.account_owner.clone(),
         remember: body.remember.clone(),
         expires_at: None,
+        subagent: body.subagent.clone(),
     }
 }

@@ -67,6 +67,7 @@ if state.final_message is not None:
 | --- | --- | --- |
 | 성공, 남은 차단 항목 없음 | `succeeded` | 다음 하나만 `ready`로 바꾸고 Run 생성. 마지막이면 계획 성공 |
 | 열린 차단 질문, Client Tool 결과 대기 | `waiting_input`. Run이 성공해도 차단 항목이 우선 | `pending` 유지 |
+| [서브에이전트](subagents.md#실행-계획-안의-delegate_task)만 기다림 | `running`. Run이 성공으로 끝났어도 단계는 자식이 일하는 동안 계속된다 | `pending` 유지 |
 | 답 또는 도구 결과 도착 | 같은 단계에 이어가기 Run을 연결한다. 모든 차단 조건을 해소해야 시작한다. | 이전 단계의 후속 Run까지 성공해야 시작 |
 | 실패, 취소, 이어갈 작업 없이 만료 | `failed` 또는 `cancelled`와 이유를 기록 | 미실행 단계는 `skipped`, 모델 호출 없음 |
 

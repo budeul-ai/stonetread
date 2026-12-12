@@ -116,6 +116,9 @@ pub(crate) struct Receipt {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Proof {
+    // Default admissions retain the on-disk shape of existing receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<String>,
     users: BTreeSet<String>,
     replies: BTreeMap<String, String>,
     answers: BTreeMap<String, String>,
@@ -277,6 +280,7 @@ impl Offered {
             })
             .collect();
         Proof {
+            options: self.all.options.clone(),
             users,
             replies,
             answers: self.all.answers.clone(),
@@ -353,6 +357,9 @@ impl Receipt {
             return Err(conflict());
         }
         let kept = self.proof.as_mut().ok_or_else(conflict)?;
+        if kept.options != offered.all.options {
+            return Err(conflict());
+        }
         if offered
             .all
             .answers
@@ -393,6 +400,7 @@ impl Receipt {
         let proof = self.proof.as_ref().ok_or_else(conflict)?;
         if !self.same_owner(proposed)
             || !new_effects.is_empty()
+            || proof.options != offered.all.options
             || !proof.users.is_subset(&offered.all.users)
             || proof
                 .replies
@@ -420,13 +428,23 @@ pub(crate) struct ResponseInput {
 impl ResponseInput {
     pub fn prepare(input: &mut ThreadInput, agent: AgentKey, id: RunId) -> Result<Self> {
         crate::checks::input(input)?;
+        if let Some(options) = &input.response_options {
+            options.validate()?;
+        }
         let request = crate::rules::response_candidate(input, agent, id)?;
+        let options = input
+            .response_options
+            .take()
+            .filter(|options| options.as_ref() != &stonetread_core::AguiRunOptions::default());
         let tracked = input
             .submission
             .take()
             .map(|s| Offered::new(s, &input.tool_results))
             .transpose()?
-            .map(|offered| (format!("r:{}", request.run_id), offered));
+            .map(|mut offered| {
+                offered.all.options = options.map(|value| fingerprint(serde_json::json!(value)));
+                (format!("r:{}", request.run_id), offered)
+            });
         Ok(Self { request, tracked })
     }
 

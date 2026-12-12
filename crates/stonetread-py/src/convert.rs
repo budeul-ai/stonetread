@@ -747,6 +747,57 @@ pub(crate) fn usage_to_py<'py>(py: Python<'py>, usage: &Usage) -> PyResult<Bound
         .build("Usage")
 }
 
+/// Requester-scoped accounting, kept separate from private task snapshots.
+fn run_usage_to_py(py: Python<'_>, run: stonetread::RunUsage) -> PyResult<Bound<'_, PyAny>> {
+    let usage = run.usage.as_ref().map(|u| usage_to_py(py, u)).transpose()?;
+    Record::new(py)
+        .set("run_id", run.run_id.as_str())?
+        .set("agent", run.agent.as_str())?
+        .set("status", run.status.as_str())?
+        .set("kind", serialized(py, &run.kind)?)?
+        .set("task_id", run.task_id)?
+        .set(
+            "parent_run_id",
+            run.parent_run_id.as_ref().map(RunId::as_str),
+        )?
+        .set("steps", run.steps)?
+        .set("usage", usage)?
+        .build("RunUsage")
+}
+
+pub(crate) fn task_usage_to_py(
+    py: Python<'_>,
+    task: stonetread::TaskUsage,
+) -> PyResult<Bound<'_, PyAny>> {
+    Record::new(py)
+        .set("task_id", task.task_id)?
+        .set("root_id", task.root_id)?
+        .set("parent_id", task.parent_id)?
+        .set("instance_id", task.instance_id)?
+        .set("agent", task.agent.as_str())?
+        .set("status", serialized(py, &task.status)?)?
+        .set("usage", usage_to_py(py, &task.usage)?)?
+        .set("subtree_usage", usage_to_py(py, &task.subtree_usage)?)?
+        .set(
+            "run_ids",
+            PyTuple::new(py, task.run_ids.iter().map(RunId::as_str))?,
+        )?
+        .build("TaskUsage")
+}
+
+pub(crate) fn thread_usage_to_py(
+    py: Python<'_>,
+    view: stonetread::ThreadUsage,
+) -> PyResult<Bound<'_, PyAny>> {
+    Record::new(py)
+        .set("thread_id", view.thread_id.as_str())?
+        .set("usage", usage_to_py(py, &view.usage)?)?
+        .set("active", view.active)?
+        .set("runs", list(py, view.runs, run_usage_to_py)?.to_tuple())?
+        .set("tasks", list(py, view.tasks, task_usage_to_py)?.to_tuple())?
+        .build("ThreadUsage")
+}
+
 /// `RunSummary`.
 pub(crate) fn run_summary_to_py<'py>(
     py: Python<'py>,
@@ -804,6 +855,24 @@ pub(crate) fn run_result_to_py<'py>(
         .build("RunResult")
 }
 
+pub(crate) fn subagent_parent_to_py<'py>(
+    py: Python<'py>,
+    parent: Option<&stonetread::SubagentParent>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let Some(parent) = parent else {
+        return Ok(py.None().into_bound(py));
+    };
+    Record::new(py)
+        .set(
+            "run",
+            run_ref_to_py(py, &RunRef::new(parent.scope(), parent.run_id().clone()))?,
+        )?
+        .set("tool_call_id", parent.tool_call_id().as_str())?
+        .set("question_id", parent.question_id().as_str())?
+        .set("context", serialized(py, &parent.context())?)?
+        .build("SubagentParent")
+}
+
 /// `FinishedRun` (with `interrupts` and `error` as on `RunResult`).
 pub(crate) fn finished_run_to_py<'py>(
     py: Python<'py>,
@@ -828,6 +897,7 @@ pub(crate) fn finished_run_to_py<'py>(
         .set("finished_at", run.finished_at)?
         .set("text", run.text())?
         .set("messages", messages_to_py(py, run.messages())?)?
+        .set("subagent_parent", subagent_parent_to_py(py, run.parent())?)?
         .build("FinishedRun")
 }
 
@@ -842,6 +912,10 @@ pub(crate) fn run_start_to_py<'py>(
         .set("agent", start.agent().as_str())?
         .set("requested_by", opt_author_to_py(py, start.requested_by())?)?
         .set("attempt", start.attempt())?
+        .set(
+            "subagent_parent",
+            subagent_parent_to_py(py, start.subagent_parent())?,
+        )?
         .build("RunStart")
 }
 

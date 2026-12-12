@@ -374,6 +374,10 @@ fn builder_from(
             }
             "lease_duration" => builder.lease_duration(convert::duration(&value, &key)?),
             "flush_interval" => builder.flush_interval(convert::duration(&value, &key)?),
+            "subagent_timeout" => builder.subagent_timeout(convert::duration(&value, &key)?),
+            "max_subagents_per_step" => {
+                builder.max_subagents_per_step(count(&value, &key)? as usize)
+            }
             "client_tool_timeout" => builder.client_tool_timeout(convert::duration(&value, &key)?),
             "question_timeout" => builder.question_timeout(convert::duration(&value, &key)?),
             "observer_retry_for" => builder.observer_retry_for(convert::duration(&value, &key)?),
@@ -569,6 +573,17 @@ impl NativeRuntime {
         self.retired.store(true, Ordering::Release);
         self.facade.close();
     }
+}
+
+fn stored_messages_to_py(
+    py: Python<'_>,
+    messages: Vec<stonetread::StoredMessage>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let list = PyList::empty(py);
+    for message in messages {
+        list.append(convert::stored_message_to_py(py, &message)?)?;
+    }
+    Ok(list.into_any())
 }
 
 fn thread_id(thread: &str) -> ThreadId {
@@ -861,6 +876,42 @@ impl NativeRuntime {
         )
     }
 
+    #[pyo3(signature = (thread, agent, request, by, *, skills, output_speed, starts_after))]
+    #[allow(clippy::too_many_arguments)]
+    fn accept_agui_with<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        agent: String,
+        request: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+        skills: &Bound<'py, PyAny>,
+        output_speed: Option<&PyOutputSpeed>,
+        starts_after: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let input = decode(py, request)?;
+        let by = author(by, "by")?;
+        let thread = thread_id(thread);
+        let mut options =
+            stonetread::AguiRunOptions::new().skills(convert::strings(skills, "skills")?);
+        if let Some(speed) = output_speed {
+            options = options.output_speed(speed.value);
+        }
+        if let Some(after) = starts_after {
+            options = options.starts_after(after);
+        }
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                Ok(runtime
+                    .accept_agui_with(&thread, agent, &input, &by, options)
+                    .await?)
+            },
+            |py, ids| Ok(PyList::new(py, ids.iter().map(stonetread::RunId::as_str))?.into_any()),
+        )
+    }
+
     fn accept_message<'py>(
         &self,
         py: Python<'py>,
@@ -913,6 +964,54 @@ impl NativeRuntime {
                     .await?)
             },
             output_page_to_py,
+        )
+    }
+
+    fn start_task<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        agent: String,
+        #[pyo3(from_py_with = convert::text_arg)] instruction: String,
+        by: &Bound<'py, PyAny>,
+        request_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                Ok(runtime
+                    .start_task(&thread, agent.as_str(), &by, &request_id, &instruction)
+                    .await?)
+            },
+            crate::tasks::handle_to_py,
+        )
+    }
+
+    fn task_handle<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        task_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.task_handle(&thread, &task_id).await?) },
+            crate::tasks::handle_to_py,
+        )
+    }
+
+    fn tasks<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.tasks(&thread).await?) },
+            crate::tasks::snapshots_to_py,
         )
     }
 
@@ -1150,6 +1249,16 @@ impl NativeRuntime {
         )
     }
 
+    fn cancel_foreground<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.cancel_foreground(&thread).await?) },
+            errors::none,
+        )
+    }
+
     fn cancel_thread<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
         let thread = thread_id(thread);
         let runtime = self.rt(py)?;
@@ -1198,19 +1307,101 @@ impl NativeRuntime {
         )
     }
 
+    fn subagent_runs<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.subagent_runs(&thread).await?) },
+            |py, runs| {
+                let list = PyList::empty(py);
+                for run in runs {
+                    list.append(
+                        Record::new(py)
+                            .set("agent", run.agent.as_str())?
+                            .set("tool_call_id", run.tool_call_id.as_str())?
+                            .set("parent", convert::run_ref_to_py(py, &run.parent)?)?
+                            .set("run", convert::run_ref_to_py(py, &run.run)?)?
+                            .set("status", run.status.map(convert::run_status))?
+                            .build("SubagentRun")?,
+                    )?;
+                }
+                Ok(list.into_any())
+            },
+        )
+    }
+
+    fn thread_usage<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.thread_usage(&thread, &by).await?) },
+            convert::thread_usage_to_py,
+        )
+    }
+
+    fn task_usage<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        task_id: String,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.task_usage(&thread, &task_id, &by).await?) },
+            convert::task_usage_to_py,
+        )
+    }
+
+    fn thread_activity<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.thread_activity(&thread).await?) },
+            |py, state| {
+                Record::new(py)
+                    .set("running", state.running)?
+                    .set("startable", state.startable)?
+                    .set("observers_untried", state.observers_untried)?
+                    .set("subagents_pending", state.subagents_pending)?
+                    .build("ThreadActivity")
+            },
+        )
+    }
+
+    fn run_messages<'py>(
+        &self,
+        py: Python<'py>,
+        run: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let run = run_ref_of(run)?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.run_messages(&run).await?) },
+            stored_messages_to_py,
+        )
+    }
+
     fn stored_messages<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
         let thread = thread_id(thread);
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
             async move { Ok(runtime.stored_messages(&thread).await?) },
-            |py, messages| {
-                let list = PyList::empty(py);
-                for message in &messages {
-                    list.append(convert::stored_message_to_py(py, message)?)?;
-                }
-                Ok(list.into_any())
-            },
+            stored_messages_to_py,
         )
     }
 

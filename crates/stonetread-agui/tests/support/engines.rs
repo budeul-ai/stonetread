@@ -137,6 +137,8 @@ pub struct Setup {
     manual: bool,
     manual_tailer: bool,
     settings: Vec<Change>,
+    /// Changes for one pod only, by its index.
+    pod_settings: Vec<(usize, Change)>,
     probe: bool,
 }
 
@@ -153,6 +155,7 @@ impl Setup {
             manual: false,
             manual_tailer: false,
             settings: Vec::new(),
+            pod_settings: Vec::new(),
             probe: false,
         }
     }
@@ -198,6 +201,16 @@ impl Setup {
 
     pub fn settings(mut self, change: impl Fn(&mut EngineSettings) + 'static) -> Self {
         self.settings.push(Box::new(change));
+        self
+    }
+
+    /// A change to the settings of the pod `index` only, after those of every pod.
+    pub fn pod_settings(
+        mut self,
+        index: usize,
+        change: impl Fn(&mut EngineSettings) + 'static,
+    ) -> Self {
+        self.pod_settings.push((index, Box::new(change)));
         self
     }
 
@@ -289,6 +302,11 @@ impl Engines {
             }
             for change in &setup.settings {
                 change(&mut settings);
+            }
+            for (pod, change) in &setup.pod_settings {
+                if *pod == index {
+                    change(&mut settings);
+                }
             }
             let mut builder = Engine::builder()
                 .store(Arc::clone(&store))

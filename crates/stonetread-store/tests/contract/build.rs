@@ -12,8 +12,9 @@ use stonetread_core::{
     PostedQuestion, Prepared, QuestionBody, QuestionId, QuestionKind, QuestionQuery,
     QuestionRecord, RememberOffer, RunFinish, RunFinished, RunPreparation, RunRecord, RunRef,
     RunStartWrite, RunStatus, RunsOn, StartOutcome, StepInput, StepStart, StepWrite, StepWritten,
-    Store, StoredEvent, StoredMessage, StoredRunRequest, ThreadInput, ThreadMoment, ToolCallQuery,
-    ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
+    Store, StoredEvent, StoredMessage, StoredRunRequest, SubagentPark, SubagentResult, ThreadInput,
+    ThreadMoment, ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallStatus,
+    ToolCallUpdate,
 };
 
 use super::Harness;
@@ -250,6 +251,17 @@ impl Writer {
         applied(written.unwrap(), "post_question")
     }
 
+    /// `park_subagents` with one `SUBAGENT_STARTED` event.
+    pub async fn park(&mut self, store: &dyn Store, questions: Vec<NewQuestion>) {
+        let park = SubagentPark {
+            questions,
+            events: vec![draft("SUBAGENT_STARTED")],
+        };
+        let written = store.park_subagents(&self.run, self.fence, park).await;
+        self.fence = self.fence.next();
+        applied(written.unwrap(), "park_subagents");
+    }
+
     /// `finish_run` with the plan that writes `RUN_FINISHED`.
     pub async fn finish(&mut self, store: &dyn Store, finish: RunFinish) -> RunFinished {
         let written = store
@@ -286,6 +298,8 @@ pub fn snapshot(agent: &str) -> AgentSnapshot {
         output_speed: OutputSpeed::default(),
         max_steps: 20,
         read_messages_while_running: true,
+        background_agent: None,
+        subagents: Vec::new(),
     }
 }
 
@@ -388,6 +402,53 @@ pub fn ask_user(call: &str) -> NewQuestion {
 /// A client tool call waiting for its result.
 pub fn client_tool(call: &str) -> NewQuestion {
     question(call, QuestionKind::ClientTool, Some(call), false)
+}
+
+/// How long a parked call's sub-agent may work in the suite.
+pub const SUBAGENT_TIMEOUT: Duration = Duration::from_mins(30);
+
+/// A `delegate_task` call parked while its sub-agent works: blocking, not gating, with a time.
+pub fn subagent(call: &str) -> NewQuestion {
+    NewQuestion {
+        expires_in: Some(SUBAGENT_TIMEOUT),
+        ..question(call, QuestionKind::Subagent, Some(call), false)
+    }
+}
+
+/// A sub-agent's result for `call`: a tool message `result-{call}` by the asking agent.
+pub fn delegated(call: &str, status: ToolCallStatus, content: &str) -> SubagentResult {
+    SubagentResult {
+        tool_call_id: call.into(),
+        status,
+        message: Message::tool(call, content)
+            .id(format!("st-msg-sub-{call}"))
+            .author(Author::new(AGENT)),
+        error: (status != ToolCallStatus::Succeeded).then(|| content.to_owned()),
+    }
+}
+
+/// The engine's input that carries sub-agents' results, as the child `by` gives them.
+pub fn delivering(thread: &str, results: Vec<SubagentResult>) -> ThreadInput {
+    input(thread, OTHER_AGENT).subagent_results(results)
+}
+
+/// A run that made these calls in one step, parked them for sub-agents and succeeded.
+pub async fn parked(
+    h: &Harness,
+    thread: &str,
+    run: &str,
+    requester: Option<&str>,
+    calls: &[&str],
+) -> RunRecord {
+    let mut writer = running(h, thread, run, AGENT, requester).await;
+    writer.call(&*h.store, &format!("m-{run}"), calls).await;
+    writer
+        .park(&*h.store, calls.iter().map(|call| subagent(call)).collect())
+        .await;
+    writer
+        .finish(&*h.store, finish(RunStatus::Succeeded))
+        .await
+        .run
 }
 
 /// "Run it again?" for a call whose result is unknown.

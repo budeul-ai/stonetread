@@ -1082,7 +1082,10 @@ async fn b22_a_subscription_to_an_unknown_thread_waits_for_its_first_event(backe
 async fn b30_a_deleted_thread_cannot_be_subscribed(backend: Backend) {
     let log = backend.log().await;
     one_finished_run(&log).await;
-    log.store.archive_thread(&log.thread).await.unwrap();
+    log.store
+        .archive_thread(&log.thread, &|_: &stonetread_core::ThreadMoment| Vec::new())
+        .await
+        .unwrap();
     let pod = pod(&log.store);
     let mut archived = pod.subscribe(&log, Subscribe::join()).await;
     until(&mut archived, log.head().await).await;

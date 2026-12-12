@@ -50,6 +50,8 @@ pub(crate) struct Host {
     pub(crate) thread: stonetread_core::ExecutionScope,
     /// A custom event with StoneTread's own prefix was dropped and logged: logged once a call.
     pub(crate) told_reserved: AtomicBool,
+    /// The run is a sub-agent's, which asks nobody (subagents.md "제한").
+    pub(crate) child: bool,
 }
 
 impl Host {
@@ -101,6 +103,9 @@ impl ToolHost for Host {
         async move {
             if self.signals.is_cancelled() {
                 return Err(ToolError::new(crate::sentences::STOPPED_NO_QUESTION));
+            }
+            if self.child {
+                return Err(ToolError::new(crate::sentences::SUBAGENT_NO_QUESTION));
             }
             let n = self.posted.fetch_add(1, Ordering::SeqCst) + 1;
             // A call run again asks the same questions: one posted before is given back as it

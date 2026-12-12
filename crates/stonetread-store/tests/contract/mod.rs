@@ -25,6 +25,7 @@ pub mod build;
 pub mod concurrent;
 pub mod dispatch_answers;
 pub mod dispatch_stop;
+pub mod dispatch_subagents;
 pub mod fence;
 pub mod fenced;
 pub mod grants;
@@ -38,7 +39,10 @@ pub mod requests;
 pub mod run_writes;
 pub mod standalone;
 pub mod stop;
+pub mod subagents;
+pub mod teams;
 pub mod time_and_keys;
+pub mod usage;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -112,6 +116,7 @@ macro_rules! contract_tests {
             ],
             requests: [
                 atomic_response_reservation,
+                configured_response_replays_and_rolls_back_on_conflict,
                 a_candidate_run_collision_does_not_consume_the_external_key,
                 atomic_mixed_response_rolls_back_approval,
                 r1_a_request_stores_its_messages_and_a_queued_run,
@@ -328,6 +333,18 @@ macro_rules! contract_tests {
                 a7_who_answered_is_the_author_or_the_sender,
                 a8_an_answer_to_a_client_tool_question_is_invalid,
             ],
+            dispatch_subagents: [
+                a_result_before_the_asking_runs_finish_leaves_the_step_with_that_run,
+                a_finish_after_the_last_result_goes_on_with_the_reserved_carrier,
+                a_failed_asking_run_cancels_the_carrier_its_result_reserved,
+                an_unread_answer_at_the_finish_is_read_by_the_reserved_carrier,
+                a_failed_asking_run_closes_its_parked_calls,
+                a_park_after_a_stop_is_stored_closed,
+                archiving_a_parked_step_cancels_the_plan,
+                archiving_a_parked_step_cancels_its_reserved_carrier,
+                a_park_in_an_archived_thread_does_not_let_the_step_succeed,
+                an_expired_client_wait_leaves_the_plan_working_on_its_sub_agent,
+            ],
             dispatch_stop: [
                 cancellation_before_client_tool_finish_survives_takeover,
                 stopping_first_run_cancels_partial_reply_reservation,
@@ -354,6 +371,51 @@ macro_rules! contract_tests {
                 x4_cancel_requests_lists_running_runs_asked_to_stop,
                 x4_an_empty_list_of_runs_or_threads_reads_nothing,
                 x1_a_cancel_cancels_the_call_of_each_question_it_closes,
+            ],
+            usage: [
+                scoped_synchronous_runs_and_pending_wait,
+                team_status_and_tokens_do_not_depend_on_reconciliation,
+            ],
+            teams: [
+                revision_guards_state_and_news,
+                late_foreground_commands_cannot_launch_or_mutate_teams,
+                another_worker_resumes_the_private_journal,
+                a_delayed_stop_cannot_cancel_a_followup,
+                admission_needs_the_current_open_team,
+                admission_checks_the_instance_owner,
+                archived_team_reservations_never_start,
+                purging_removes_only_the_owning_threads_teams,
+            ],
+            subagents: [
+                sp1_parking_waits_for_the_sub_agents_with_their_questions,
+                sp2_only_a_sub_agents_question_for_a_known_call_is_parked,
+                sp2_only_a_pending_call_parks_under_its_own_question,
+                k6_archiving_closes_the_parked_calls,
+                f6_a_finish_tells_the_parked_calls_a_stop_closed_while_it_ran,
+                a11_a_sub_agents_result_closes_its_call_and_question,
+                a11_a_failed_or_stopped_sub_agent_leaves_its_status_and_error,
+                a11_a_result_delivered_twice_is_taken_once,
+                a11_the_last_result_picks_the_run_that_carries_on,
+                a11_a_result_that_does_not_fit_is_refused,
+                a11_a_clients_message_cannot_take_the_results_id,
+                a6_a8_only_the_engine_gives_a_parked_call_its_result,
+                o3_v4_a_sub_agent_holds_back_every_run_of_its_agent,
+                o3_c1_a_message_while_sub_agents_work_waits_for_them,
+                x2_an_expired_sub_agent_expires_its_call_and_the_last_carries_on,
+                x1_a_stop_cancels_parked_calls_and_their_questions,
+                rd_questions_are_read_by_kind_and_asking_run,
+                d2_a_sub_agent_is_taken_only_while_its_parent_is_there,
+                d2_new_child_needs_its_own_open_wait,
+                d2_queued_child_rechecks_its_deadline,
+                d2_purging_a_deleted_conversation_purges_its_sub_agents_first,
+                d2_a_standalone_parent_is_purged_with_its_settled_sub_agents,
+                a11_x2_one_result_and_one_expiry_carry_on_once,
+                a11_a_result_while_the_asking_run_runs_waits_for_its_finish,
+                a11_late_result_expires_before_the_sweep,
+                f6_early_result_preserves_user_input_on_parent_failure,
+                x1_a_stop_after_some_sub_agents_are_done_closes_the_rest,
+                d1_deleting_a_thread_closes_its_parked_calls,
+                sp1_a_standalone_parent_parks_carries_on_stops_and_is_purged,
             ],
             grants: [
                 history_retention_preserves_live_grants_and_observer_cost_history,

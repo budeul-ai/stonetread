@@ -25,6 +25,9 @@ use crate::settings::{OBSERVER_HOLD, OBSERVER_MAX_RETRY, SWEEP_LIMIT};
 pub(crate) struct ObserverDispatcher {
     store: Arc<dyn Store>,
     handlers: Vec<(String, Arc<dyn RunFinishedHandler>)>,
+    /// The engine's own observer, which delivers a sub-agent's end to its parent. Only a
+    /// sub-agent's finish has a row for it.
+    subagents: Arc<dyn RunFinishedHandler>,
     health: Arc<Health>,
     freeze: Freeze,
     clock: LocalClock,
@@ -50,9 +53,12 @@ struct InFlight {
 const HUNG: &str = "the observer did not return within 30 s";
 
 impl ObserverDispatcher {
+    // One argument per part the dispatcher is made of.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         store: Arc<dyn Store>,
         handlers: Vec<(String, Arc<dyn RunFinishedHandler>)>,
+        subagents: Arc<dyn RunFinishedHandler>,
         health: Arc<Health>,
         freeze: Freeze,
         clock: LocalClock,
@@ -62,6 +68,7 @@ impl ObserverDispatcher {
         Self {
             store,
             handlers,
+            subagents,
             health,
             freeze,
             clock,
@@ -80,16 +87,43 @@ impl ObserverDispatcher {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The registered names; `finish_run` writes one row for each.
+    /// The application's names; `finish_run` writes one row for each (and a sub-agent's finish
+    /// one more, for the engine's own).
     pub(crate) fn names(&self) -> Vec<String> {
         self.handlers.iter().map(|(name, _)| name.clone()).collect()
     }
 
     /// After this process finished a run: one delivery per observer, not awaited (runtime.md
-    /// "다음 run은 observer를 기다리지 않는다").
-    pub(crate) fn deliver_finished(&self, run: &RunRef) {
+    /// "다음 run은 observer를 기다리지 않는다"); for a sub-agent's run, its delivery to its parent
+    /// too.
+    pub(crate) fn deliver_finished(&self, run: &RunRef, subagent: bool) {
         for (name, handler) in &self.handlers {
             let _ = self.spawn(run.clone(), name.clone(), handler.clone(), 0);
+        }
+        if subagent {
+            let _ = self.spawn(
+                run.clone(),
+                crate::subagents::OBSERVER.to_owned(),
+                self.subagents.clone(),
+                0,
+            );
+        }
+    }
+
+    /// A queued sub-agent's cancellation has an immediately due internal delivery (X1).
+    /// Claim it just as a sweep would. No application observer is called for an unstarted run.
+    pub(crate) async fn deliver_cancelled_children(&self, cancelled: &[RunRef]) {
+        let name = crate::subagents::OBSERVER;
+        for run in cancelled.iter().filter(|run| run.is_standalone_root()) {
+            match self.store.claim_observer(run, name, OBSERVER_HOLD).await {
+                Ok(true) => {
+                    let _ = self.spawn(run.clone(), name.to_owned(), self.subagents.clone(), 0);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, run = %run.run_id, "a queued child's cancellation is left for the observer sweep");
+                }
+            }
         }
     }
 
@@ -100,9 +134,7 @@ impl ObserverDispatcher {
         self.freeze.pass().await;
         let mut names = self.names();
         names.extend_from_slice(&self.retired);
-        if names.is_empty() {
-            return Vec::new();
-        }
+        names.push(crate::subagents::OBSERVER.to_owned());
         let due = match self
             .health
             .record(self.store.due_observers_for(&names, SWEEP_LIMIT).await)
@@ -164,6 +196,9 @@ impl ObserverDispatcher {
     }
 
     fn handler(&self, name: &str) -> Option<Arc<dyn RunFinishedHandler>> {
+        if name == crate::subagents::OBSERVER {
+            return Some(self.subagents.clone());
+        }
         self.handlers
             .iter()
             .find(|(registered, _)| registered == name)

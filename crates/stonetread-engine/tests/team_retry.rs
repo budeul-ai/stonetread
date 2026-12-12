@@ -1,0 +1,280 @@
+//! A worker can lose ownership between the start of a collaboration command,
+//! the committed change to its task tree and the result in the journal.
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use stonetread_core::{
+    Collaboration, ExecutionScope, Message, Outcome, PermissionDecision, RunId, Subagent,
+    ToolCallStatus,
+};
+use stonetread_model_provider::scripted::{Reply, ScriptedProvider};
+use support::*;
+
+const PAST_LEASE: Duration = Duration::from_secs(17);
+
+fn launch_parts(model: &ScriptedProvider) -> Parts {
+    Parts::new(model)
+        .agent(agent_own("chat").background_agent("lead").build().unwrap())
+        .agent(
+            agent_own("lead")
+                .collaboration(Collaboration::new())
+                .build()
+                .unwrap(),
+        )
+}
+
+fn launch_script() -> ScriptedProvider {
+    ScriptedProvider::new().script(
+        "chat",
+        [
+            Reply::call("start_task", json!({"instruction":"Research."})),
+            Reply::text("Acknowledged."),
+        ],
+    )
+}
+
+async fn launch(backend: Backend, after_commit: bool, revoke: bool) {
+    let model = launch_script();
+    if !revoke {
+        model.queue_for("lead", Reply::text("Private answer."));
+    }
+    let denied = Arc::new(AtomicBool::new(false));
+    let changed = denied.clone();
+    let parts = launch_parts(&model).gate(move |call, _| {
+        assert_eq!(call.name, "start_task");
+        Ok(if changed.load(Ordering::SeqCst) {
+            PermissionDecision::deny("no longer permitted")
+        } else {
+            PermissionDecision::Open
+        })
+    });
+    let Some(h) = Harness::agents_on(backend, 2, parts).await else {
+        return;
+    };
+    let scope = thread("chat");
+    let id = scope.validate_conversation().unwrap();
+    let paused = Hold::new();
+    if after_commit {
+        h.a()
+            .store
+            .fault_next("update_tool_calls", Fault::Hold(paused.clone()));
+    } else {
+        h.a()
+            .store
+            .fault_next("start_tool_calls", Fault::HoldReply(paused.clone()));
+    }
+    let handle = h
+        .a()
+        .engine
+        .run(ask(&scope, "chat").message(Message::user("Run it.").author(person("sam"))))
+        .await
+        .unwrap();
+    paused.entered().await;
+    let before = h.b().engine.tasks(id).await.unwrap();
+    assert_eq!(before.len(), usize::from(after_commit));
+    if after_commit {
+        h.a()
+            .sweep_until("original task completed", || async {
+                h.a().engine.tasks(id).await.unwrap()[0]
+                    .status
+                    .is_terminal()
+            })
+            .await;
+    }
+    denied.store(revoke, Ordering::SeqCst);
+    h.a().kill();
+    h.advance(PAST_LEASE);
+    h.b().tick_sweep().await;
+    let task = h.b().engine.run_handle(&handle.run_ref()).await.unwrap();
+    let outcome = tokio::time::timeout(PATIENCE, task.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    paused.release();
+    assert_eq!(outcome.outcome, Outcome::Succeeded);
+    let row = calls_named(&h, &scope, "start_task").await.remove(0);
+    let tasks = h.b().engine.tasks(id).await.unwrap();
+    let seen = results(&model.requests_for("chat")[1]);
+    let answer = &seen[0].1;
+    if revoke {
+        assert_empty(&tasks);
+        assert_eq!((row.status, row.retries), (ToolCallStatus::Unknown, 0));
+        assert!(answer.contains("no longer permitted"), "{answer}");
+    } else {
+        assert_eq!(
+            (row.status, row.retries),
+            (ToolCallStatus::Succeeded, 1),
+            "{answer}"
+        );
+        assert_eq!(tasks.len(), 1);
+        if let Some(old) = before.first() {
+            assert_eq!(tasks[0].id, old.id);
+        }
+        assert!(answer.contains(&tasks[0].id), "{answer}");
+        assert!(!answer.contains("Private answer."));
+        h.b()
+            .sweep_until("background completion", || async {
+                h.b().engine.tasks(id).await.unwrap()[0]
+                    .status
+                    .is_terminal()
+            })
+            .await;
+    }
+    model.assert_done();
+}
+
+async fn a_launch_started_before_takeover_is_retried(backend: Backend) {
+    launch(backend, false, false).await;
+}
+both!(a_launch_started_before_takeover_is_retried);
+
+async fn a_committed_launch_is_reattached_once(backend: Backend) {
+    launch(backend, true, false).await;
+}
+both!(a_committed_launch_is_reattached_once);
+
+async fn a_revoked_gate_prevents_replayed_launch(backend: Backend) {
+    launch(backend, false, true).await;
+}
+both!(a_revoked_gate_prevents_replayed_launch);
+
+async fn private_spawn_recovers_its_original_child(backend: Backend) {
+    let model = ScriptedProvider::new()
+        .script(
+            "lead",
+            [
+                Reply::call("spawn_agent", json!({"agent":"worker","task":"Research."})),
+                Reply::call(
+                    "wait_agent",
+                    json!({"tasks":[],"mode":"all","timeout_ms":60000}),
+                ),
+                Reply::text("Done."),
+            ],
+        )
+        .script("worker", [Reply::text("Found.")]);
+    let parts = Parts::new(&model)
+        .agent(
+            agent_own("lead")
+                .collaboration(Collaboration::new())
+                .subagent(Subagent::new("worker").description("Check."))
+                .build()
+                .unwrap(),
+        )
+        .agent(agent_own("worker").build().unwrap());
+    let Some(h) = Harness::agents_on(backend, 2, parts).await else {
+        return;
+    };
+    let thread = "team".into();
+    let paused = h.a().store.hold_next("update_tool_calls");
+    let root = h
+        .a()
+        .engine
+        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .await
+        .unwrap();
+    paused.entered().await;
+    let jobs = h.b().engine.tasks(&thread).await.unwrap();
+    assert_eq!(jobs.len(), 2);
+    let child = jobs.iter().find(|t| t.parent_id.is_some()).unwrap();
+    h.a()
+        .sweep_until("original child completed", || async {
+            h.a()
+                .engine
+                .tasks(&thread)
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.id == child.id && t.status.is_terminal())
+        })
+        .await;
+    h.a().kill();
+    h.advance(PAST_LEASE);
+    h.b()
+        .sweep_until("resumed team", || async {
+            h.b()
+                .engine
+                .tasks(&thread)
+                .await
+                .unwrap()
+                .iter()
+                .all(|t| t.status.is_terminal())
+        })
+        .await;
+    paused.release();
+    let scope = ExecutionScope::standalone(&RunId::from(root.id()));
+    let row = calls_named(&h, &scope, "spawn_agent").await.remove(0);
+    assert_eq!((row.status, row.retries), (ToolCallStatus::Succeeded, 1));
+    let seen = results(&model.requests_for("lead")[1]);
+    assert!(seen[0].1.contains(&child.id));
+    assert_eq!(h.b().engine.tasks(&thread).await.unwrap().len(), 2);
+    model.assert_done();
+}
+both!(private_spawn_recovers_its_original_child);
+
+/// Rebinding an ordinary chat to another team between attempts cannot redirect
+/// the original instruction, even if both leads are still registered.
+#[tokio::test]
+async fn takeover_rejects_a_different_background_lead() {
+    let model = ScriptedProvider::new().script(
+        "chat",
+        [Reply::call(
+            "start_task",
+            json!({"instruction":"For the original lead."}),
+        )],
+    );
+    let chat = |target: &str| agent_own("chat").background_agent(target).build().unwrap();
+    let resolver = TestResolver::with(vec![chat("lead")]);
+    let parts = Parts::new(&model)
+        .agent(
+            agent_own("lead")
+                .collaboration(Collaboration::new())
+                .build()
+                .unwrap(),
+        )
+        .agent(
+            agent_own("other")
+                .collaboration(Collaboration::new())
+                .build()
+                .unwrap(),
+        )
+        .resolver(resolver.clone());
+    let h = Setup::new(2).agents(parts).memory().await;
+    let scope = thread("chat");
+    let paused = Hold::new();
+    h.a()
+        .store
+        .fault_next("start_tool_calls", Fault::HoldReply(paused.clone()));
+    let handle = h
+        .a()
+        .engine
+        .run(ask(&scope, "chat").message(Message::user("Run it.").author(person("sam"))))
+        .await
+        .unwrap();
+    paused.entered().await;
+    h.a().kill();
+    resolver.set(vec![chat("other")]);
+    h.advance(PAST_LEASE);
+    h.b().tick_sweep().await;
+    let run = h.b().engine.run_handle(&handle.run_ref()).await.unwrap();
+    let result = tokio::time::timeout(PATIENCE, run.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    paused.release();
+    assert!(matches!(
+        result.outcome,
+        Outcome::Failed(ref error) if error.code() == stonetread_core::ErrorCode::AgentSetupFailed
+    ));
+    assert_empty(
+        &h.b()
+            .engine
+            .tasks(scope.validate_conversation().unwrap())
+            .await
+            .unwrap(),
+    );
+}

@@ -70,6 +70,7 @@ fn approval() -> PendingQuestion {
                 .expires_in(Duration::from_hours(1)),
         ),
         expires_at: Some(time::macros::utc_datetime!(2026-11-16 10:00)),
+        subagent: None,
     }
 }
 
@@ -114,6 +115,7 @@ fn card_question() -> PendingQuestion {
         account_owner: None,
         remember: None,
         expires_at: None,
+        subagent: None,
     }
 }
 
@@ -672,6 +674,34 @@ fn news(at: &ThreadMoment) -> Vec<Value> {
     payloads(&Translator::new().news(at))
 }
 
+fn task_change() -> ThreadNews {
+    ThreadNews::TaskChanged {
+        id: "task-2".into(),
+        root_id: "task-1".into(),
+        status: "running".into(),
+        agent: "researcher".into(),
+    }
+}
+
+#[test]
+fn task_changes_only_publish_status_and_identity_inside_a_run_or_wrapped_between_runs() {
+    let event = json!({
+        "type": "CUSTOM", "name": "stonetread.task",
+        "value": { "id": "task-2", "rootId": "task-1", "agent": "researcher", "status": "running" }
+    });
+    let running = moment(Some("r-1"), Vec::new(), vec![task_change()]);
+    assert_eq!(news(&running), std::slice::from_ref(&event));
+    let idle = moment(None, vec![approval()], vec![task_change()]);
+    let wrapped = news(&idle);
+    assert_eq!(wrapped.len(), 3);
+    assert_eq!(wrapped[0]["type"], "RUN_STARTED");
+    assert_eq!(wrapped[0]["input"]["messages"], json!([]));
+    assert_eq!(wrapped[1], event);
+    assert_eq!(wrapped[2]["type"], "RUN_FINISHED");
+    assert_eq!(wrapped[2]["runId"], wrapped[0]["runId"]);
+    assert_eq!(wrapped[2]["outcome"]["type"], "interrupt");
+}
+
 #[test]
 fn i_news_during_a_run_is_custom_stonetread_message() {
     let at = moment(
@@ -1157,6 +1187,151 @@ fn f4_read_back_reads_a_complete_end_as_complete() {
     );
 }
 
+/// subagents.md "AG-UI": the three sub-agent events, the exact JSON of each, read back as they
+/// were written. A failure without a code (one that could not be started) has no `code` either
+/// way; a stopped sub-agent's has `CANCELLED`, an expired one's `EXPIRED` (output.md).
+#[test]
+fn f4_read_back_gives_sub_agent_events_back() {
+    let translator = Translator::new();
+    let thread = ExecutionScope::from("t-1");
+    let run_id = "r-1".into();
+    let author = Author::new("lead").name("Lead");
+    let scope = RunScope {
+        scope: &thread,
+        run_id: &run_id,
+        author: &author,
+    };
+    let started = |child: &str| RunEvent::SubagentStarted {
+        run: child.into(),
+        agent: "researcher".into(),
+        name: "researcher".into(),
+        description: "finds sources".into(),
+        tool_call: format!("c-{child}").into(),
+        message: "m1".into(),
+    };
+    let finished = |child: &str, end| RunEvent::SubagentFinished {
+        run: child.into(),
+        agent: "researcher".into(),
+        end,
+    };
+    let written = vec![
+        started("sub-1"),
+        finished("sub-1", stonetread_core::SubagentEnd::Suspended),
+        started("sub-1"),
+        finished("sub-1", stonetread_core::SubagentEnd::Succeeded),
+        started("sub-2"),
+        finished(
+            "sub-2",
+            stonetread_core::SubagentEnd::Failed {
+                code: Some(stonetread_core::ErrorCode::ModelFailed),
+                message: "the model is down".into(),
+            },
+        ),
+        started("sub-3"),
+        finished(
+            "sub-3",
+            stonetread_core::SubagentEnd::Failed {
+                code: None,
+                message: "The sub-agent could not be started: refused".into(),
+            },
+        ),
+        started("sub-4"),
+        finished(
+            "sub-4",
+            stonetread_core::SubagentEnd::Cancelled {
+                message: "The sub-agent was stopped before it finished.".into(),
+            },
+        ),
+        started("sub-5"),
+        finished(
+            "sub-5",
+            stonetread_core::SubagentEnd::Expired {
+                message: "The sub-agent did not finish in time.".into(),
+            },
+        ),
+    ];
+    let payloads: Vec<Value> = written
+        .iter()
+        .flat_map(|event| translator.run_event(&scope, event))
+        .map(|draft| draft.payload)
+        .collect();
+    let marks = |child: &str| json!({ "stonetread": { "subagent": { "agent": "researcher", "runId": child, "state": "running" } } });
+    assert_eq!(
+        payloads[..4],
+        [
+            json!({
+                "type": "SUBAGENT_STARTED", "subagentRunId": "sub-1", "name": "researcher",
+                "description": "finds sources", "parentToolCallId": "c-sub-1",
+                "parentMessageId": "m1", "metadata": marks("sub-1"),
+            }),
+            json!({
+                "type": "SUBAGENT_FINISHED", "subagentRunId": "sub-1",
+                "outcome": { "type": "suspended" }, "metadata": marks("sub-1"),
+            }),
+            json!({
+                "type": "SUBAGENT_STARTED", "subagentRunId": "sub-1", "name": "researcher",
+                "description": "finds sources", "parentToolCallId": "c-sub-1",
+                "parentMessageId": "m1", "metadata": marks("sub-1"),
+            }),
+            json!({
+                "type": "SUBAGENT_FINISHED", "subagentRunId": "sub-1",
+                "outcome": { "type": "success" },
+            }),
+        ]
+    );
+    assert_eq!(
+        payloads[5],
+        json!({
+            "type": "SUBAGENT_ERROR", "subagentRunId": "sub-2",
+            "message": "the model is down", "code": "MODEL_FAILED",
+        })
+    );
+    assert_eq!(
+        payloads[7],
+        json!({
+            "type": "SUBAGENT_ERROR", "subagentRunId": "sub-3",
+            "message": "The sub-agent could not be started: refused",
+        })
+    );
+    assert_eq!(
+        payloads[9],
+        json!({
+            "type": "SUBAGENT_ERROR", "subagentRunId": "sub-4",
+            "message": "The sub-agent was stopped before it finished.", "code": "CANCELLED",
+        })
+    );
+    assert_eq!(
+        payloads[11],
+        json!({
+            "type": "SUBAGENT_ERROR", "subagentRunId": "sub-5",
+            "message": "The sub-agent did not finish in time.", "code": "EXPIRED",
+        })
+    );
+    let stored: Vec<StoredEvent> = payloads
+        .into_iter()
+        .enumerate()
+        .map(|(index, payload)| stored_event(index as u64 + 1, payload))
+        .collect();
+    assert_eq!(
+        translator.read_back(&stored, &ReadBackBase::default()),
+        written
+    );
+    // A standalone parent's stream has no sub-agent events (subagents.md "AG-UI").
+    let alone = ExecutionScope::standalone(&run_id);
+    let standalone = RunScope {
+        scope: &alone,
+        run_id: &run_id,
+        author: &author,
+    };
+    for event in &written {
+        assert_eq!(
+            translator.run_event(&standalone, event).len(),
+            0,
+            "{event:?}"
+        );
+    }
+}
+
 // ---- every event type fits the store (core `limits`; review of `MysqlStore` M-3) ----
 
 /// One internal event for every row of `run_event`'s table, and for every branch of a row that
@@ -1253,6 +1428,32 @@ fn one_of_every_run_event() -> Vec<RunEvent> {
             name: "my_app.progress".into(),
             value: json!({ "done": 1 }),
         },
+        RunEvent::SubagentStarted {
+            run: "sub-1".into(),
+            agent: "researcher".into(),
+            name: "researcher".into(),
+            description: "finds sources".into(),
+            tool_call: "c2".into(),
+            message: "m1".into(),
+        },
+        RunEvent::SubagentFinished {
+            run: "sub-1".into(),
+            agent: "researcher".into(),
+            end: stonetread_core::SubagentEnd::Suspended,
+        },
+        RunEvent::SubagentFinished {
+            run: "sub-1".into(),
+            agent: "researcher".into(),
+            end: stonetread_core::SubagentEnd::Succeeded,
+        },
+        RunEvent::SubagentFinished {
+            run: "sub-1".into(),
+            agent: "researcher".into(),
+            end: stonetread_core::SubagentEnd::Failed {
+                code: Some(stonetread_core::ErrorCode::TooManySteps),
+                message: "too many steps".into(),
+            },
+        },
     ];
     let mut kinds = std::collections::BTreeSet::new();
     for event in &events {
@@ -1277,9 +1478,11 @@ fn one_of_every_run_event() -> Vec<RunEvent> {
             RunEvent::ActivityPatch { .. } => "activity_patch",
             RunEvent::QuestionCard { .. } => "question_card",
             RunEvent::Custom { .. } => "custom",
+            RunEvent::SubagentStarted { .. } => "subagent_started",
+            RunEvent::SubagentFinished { .. } => "subagent_finished",
         });
     }
-    assert_eq!(kinds.len(), 20, "one event of every kind: {kinds:?}");
+    assert_eq!(kinds.len(), 22, "one event of every kind: {kinds:?}");
     events
 }
 
@@ -1289,6 +1492,7 @@ fn one_of_every_news() -> Vec<ThreadMoment> {
     let mut answer = person(7);
     answer.message.question_id = Some("call-7:q1".into());
     let news = vec![
+        task_change(),
         ThreadNews::Messages {
             messages: vec![person(6)],
         },
@@ -1311,7 +1515,8 @@ fn one_of_every_news() -> Vec<ThreadMoment> {
     ];
     for one in &news {
         match one {
-            ThreadNews::Messages { .. }
+            ThreadNews::TaskChanged { .. }
+            | ThreadNews::Messages { .. }
             | ThreadNews::Answered { .. }
             | ThreadNews::ClientToolResult { .. }
             | ThreadNews::Closed { .. } => {}
@@ -1374,6 +1579,9 @@ fn i_every_event_type_the_translator_writes_fits_the_store() {
         "ACTIVITY_SNAPSHOT",
         "ACTIVITY_DELTA",
         "CUSTOM",
+        "SUBAGENT_STARTED",
+        "SUBAGENT_FINISHED",
+        "SUBAGENT_ERROR",
     ]
     .into_iter()
     .collect();

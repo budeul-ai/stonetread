@@ -22,6 +22,9 @@ pub(crate) const MESSAGE_NEWS: &str = "stonetread.message";
 /// The custom event that carries the thread's open interrupts after a change during a run.
 pub(crate) const INTERRUPTS_NEWS: &str = "stonetread.interrupts";
 
+/// A task's identity and status, shared only with conversation subscribers.
+pub(crate) const TASK_NEWS: &str = "stonetread.task";
+
 /// `CUSTOM` name of a subscription that closes for a reason.
 pub(crate) const CLOSING: &str = "stonetread.closing";
 

@@ -102,7 +102,7 @@ impl Exec {
             key: offer.key.clone(),
             account: self.account.clone(),
             requested_by: self.requested_by.clone(),
-            scope: live.owned.record.scope.clone(),
+            scope: super::grant_scope(live),
         };
         let grant = read(|| live.store().find_grant(&lookup)).await?;
         Ok(grant.filter(|grant| grant_covers(self.account.as_deref(), joint, offer, grant)))

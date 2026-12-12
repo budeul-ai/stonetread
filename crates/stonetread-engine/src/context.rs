@@ -11,7 +11,7 @@ use stonetread_core::{
 
 use crate::sentences::{
     APPROVAL_LINE, COMPACTION_PREFIX, CONTINUE, HIDDEN_PREFIX, NAME_PREFIX_LINE, NOT_RUN,
-    SKILLS_HEADER, SKILLS_RULES, answering,
+    SKILLS_HEADER, SKILLS_RULES, SUBAGENT_LINE, answering,
 };
 
 /// What a request is built from, read after `begin_step` fixed the boundary.
@@ -36,6 +36,8 @@ pub(crate) struct ContextInput<'a> {
     /// The tools offered, in order.
     pub(crate) tools: Vec<ToolSpec>,
     pub(crate) approval_line: bool,
+    /// A sub-agent's run: its instructions end with the line that says whom it answers.
+    pub(crate) subagent: bool,
     pub(crate) model: &'a str,
     pub(crate) params: ModelParams,
 }
@@ -140,6 +142,12 @@ fn append_assistant(input: &ContextInput<'_>, message: &Message, messages: &mut 
             return true;
         }
         let target = input.snapshot.tool_targets.get(&call.name);
+        // A framework delegation never starts a local server tool. In particular,
+        // its failed result can arrive outside the run and must reach the next step.
+        if call.name == stonetread_core::DELEGATE_TOOL_NAME && !input.snapshot.subagents.is_empty()
+        {
+            return true;
+        }
         if row.started_at.is_none() && row.account.is_none() {
             // Invalid arguments or an unknown tool fail before a target is recorded.
             // Let the originating run repair them. An approval carrier can also write
@@ -233,10 +241,14 @@ fn system_text(input: &ContextInput<'_>, named: bool) -> String {
     if input.approval_line {
         parts.push(APPROVAL_LINE.to_owned());
     }
+    if input.subagent {
+        parts.push(SUBAGENT_LINE.to_owned());
+    }
     parts.join("\n\n")
 }
 
-fn name_of(message: &Message) -> String {
+/// The name a message's writer is shown with: the display name, else the id, else "someone".
+pub(crate) fn name_of(message: &Message) -> String {
     message.author.as_ref().map_or_else(
         || "someone".to_owned(),
         |author| author.display_name().unwrap_or(author.id()).to_owned(),

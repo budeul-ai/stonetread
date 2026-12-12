@@ -17,15 +17,17 @@ import threading
 import types
 import warnings
 import weakref
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from enum import StrEnum
 from types import FrameType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from . import _native
-from ._native import MAX_OUTPUT_PAGE_SCAN, Answer, DispatchHandle, NativeRuntime, OutputSpeed, RunHandle
-from ._records import Author, DispatchPlan, ThreadSnapshot
+from ._native import (
+    MAX_OUTPUT_PAGE_SCAN, Answer, DispatchHandle, NativeRuntime, OutputSpeed, RunHandle, TaskHandle,
+)
+from ._records import AguiRunOptions, Author, DispatchPlan, ThreadSnapshot
 
 if TYPE_CHECKING:
     from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext
@@ -45,7 +47,12 @@ if TYPE_CHECKING:
         RunRef,
         RunSummary,
         StoredMessage,
+        SubagentRun,
+        TaskSnapshot,
+        TaskUsage,
+        ThreadActivity,
         ThreadUpdated,
+        ThreadUsage,
         WorkerStatus,
         ToolCall,
     )
@@ -422,6 +429,8 @@ class Runtime:
         lease_duration: Seconds | None = None,
         flush_interval: Seconds | None = None,
         client_tool_timeout: Seconds | None = None,
+        subagent_timeout: Seconds | None = None,
+        max_subagents_per_step: int | None = None,
         question_timeout: Seconds | None = None,
         store_write_timeout: Seconds | None = None,
         store_retry_for: Seconds | None = None,
@@ -466,6 +475,8 @@ class Runtime:
             "lease_duration": lease_duration,
             "flush_interval": flush_interval,
             "client_tool_timeout": client_tool_timeout,
+            "subagent_timeout": subagent_timeout,
+            "max_subagents_per_step": max_subagents_per_step,
             "question_timeout": question_timeout,
             "store_write_timeout": store_write_timeout,
             "store_retry_for": store_retry_for,
@@ -770,6 +781,24 @@ class Runtime:
         body = dict(request) if isinstance(request, Mapping) else request
         await self._rt().accept_agui(thread, agent, body, by)
 
+    async def accept_agui_with(
+        self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *,
+        by: str, options: AguiRunOptions = AguiRunOptions(),
+    ) -> list[str]:
+        """Commit AG-UI input and return its reserved run IDs without opening a stream.
+
+        The request threadId must match thread. Reuse the same runId, input IDs and
+        options on a retry. Options apply to new ordinary messages. An answer alone
+        continues the original run with its own settings.
+        """
+        if not isinstance(options, AguiRunOptions):
+            raise TypeError("options must be an AguiRunOptions")
+        body = dict(request) if isinstance(request, Mapping) else request
+        return await self._rt().accept_agui_with(
+            thread, agent, body, by, skills=options.skills,
+            output_speed=options.output_speed, starts_after=options.starts_after,
+        )
+
     async def accept_message(
         self, thread: str, agent: str, message: ExternalMessage, *, by: str,
     ) -> AcceptedMessage:
@@ -785,6 +814,44 @@ class Runtime:
         the next read starts another snapshot. This does not indicate run completion.
         """
         return await self._rt().read_output_page(thread, cursor, scan_limit)
+
+    async def start_task(
+        self, thread: str, agent: str, instruction: str, *, by: str, request_id: str,
+    ) -> TaskHandle:
+        """Start an independent task in a conversation. Use the same request_id for retries."""
+        return await self._rt().start_task(thread, agent, instruction, by, request_id)
+
+    async def task_handle(self, thread: str, task_id: str) -> TaskHandle:
+        """Reconnect to an existing task without starting it again."""
+        return await self._rt().task_handle(thread, task_id)
+
+    async def tasks(self, thread: str) -> list[TaskSnapshot]:
+        """Read the tasks and subtasks in a conversation the application has authorized."""
+        return await self._rt().tasks(thread)
+
+    async def watch_tasks(self, thread: str, *, by: str) -> AsyncGenerator[list[TaskSnapshot], None]:
+        """Yield the requester's current tasks, then changed snapshots until shutdown or deletion.
+
+        Authenticate by and authorize thread access first. Close the iterator on early exit.
+        """
+        owner = Author(by)
+        updates = self.watch([thread])
+        previous = None
+        try:
+            await updates.open()
+            while True:
+                current = [task for task in await self.tasks(thread) if task.requested_by == owner]
+                if current != previous:
+                    previous = current.copy()
+                    yield current
+                try:
+                    update = await anext(updates)
+                except StopAsyncIteration:
+                    return
+                if update.deleted:
+                    return
+        finally:
+            await updates.aclose()
 
     async def dispatch_for_run(self, run: RunHandle | RunRef) -> DispatchHandle | None:
         """Return the plan owning a run or its continuation, or None for unrelated jobs."""
@@ -899,6 +966,10 @@ class Runtime:
         handle: RunHandle = await self._rt().run_handle(thread, run_id, root_run_id)
         return handle
 
+    async def cancel_foreground(self, thread: str) -> None:
+        """Stop conversation runs while independent background tasks keep working."""
+        await self._rt().cancel_foreground(thread)
+
     async def cancel_thread(self, thread: str) -> None:
         """Stops every running and queued run of the thread."""
         await self._rt().cancel_thread(thread)
@@ -952,6 +1023,30 @@ class Runtime:
         """The visible conversation with AG-UI keys `threadId`, `messages`, `pendingQuestions`
         and optional `state`."""
         return await self._rt().snapshot(thread)
+
+    async def subagent_runs(self, thread: str) -> list[SubagentRun]:
+        """Return all delegate_task assignments in this conversation, oldest first."""
+        return await self._rt().subagent_runs(thread)
+
+    async def thread_usage(self, thread: str, *, by: str) -> ThreadUsage:
+        """Return retained runs and task totals for the authenticated requester.
+
+        Check access to the conversation before calling. Active includes independent
+        tasks, which can outlive an until_idle conversation subscription.
+        """
+        return await self._rt().thread_usage(thread, by)
+
+    async def task_usage(self, thread: str, task_id: str, *, by: str) -> TaskUsage:
+        """Return this requester's task and subtree totals after checking thread access."""
+        return await self._rt().task_usage(thread, task_id, by)
+
+    async def thread_activity(self, thread: str) -> ThreadActivity:
+        """Read activity including outstanding delegate_task calls."""
+        return await self._rt().thread_activity(thread)
+
+    async def run_messages(self, run: RunHandle | RunRef) -> list[StoredMessage]:
+        """Read a standalone journal, including private input and tool outputs."""
+        return await self._rt().run_messages(run)
 
     async def stored_messages(self, thread: str) -> list[StoredMessage]:
         """Every stored message of the thread, hidden ones too."""

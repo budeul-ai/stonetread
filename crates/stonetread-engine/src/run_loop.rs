@@ -12,8 +12,8 @@ use serde_json::Value;
 use stonetread_core::{
     Agent, AgentKey, AgentResolver, AgentSnapshot, AppGateFn, Author, ContextPolicy, DataMap,
     Error, ErrorCode, JsonObject, Message, MessageId, MessageQuery, ModelCallFinish, ModelRegistry,
-    NewQuestion, OutputSpeed, ResolvedModel, Role, RunFinish, RunStatus, RunTotals, ToolCallId,
-    ToolCallQuery, ToolCallStatus, ToolCallUpdate, Usage,
+    NewQuestion, OutputSpeed, ResolvedModel, Role, RunEvent, RunFinish, RunStatus, RunTotals,
+    ToolCallId, ToolCallQuery, ToolCallStatus, ToolCallUpdate, Usage,
 };
 
 mod step;
@@ -192,7 +192,11 @@ pub(crate) struct Live {
     /// The run's boundary: the last `input_through_seq` `prepare` or `begin_step` gave.
     pub(crate) boundary: u64,
     pub(crate) budget: crate::budget::Budget,
+    /// This run's own steps (every attempt's).
     pub(crate) steps: u32,
+    /// The steps of the run it carries on after its sub-agents, which count toward `max_steps`
+    /// (subagents.md "단계 한도"); 0 for any other run.
+    pub(crate) inherited_steps: u32,
     pub(crate) usage: Usage,
     /// The provider's count of the last step's request.
     pub(crate) last_input_tokens: Option<u64>,
@@ -204,6 +208,12 @@ pub(crate) struct Live {
     pub(crate) open_model_call: Option<ModelCallFinish>,
     /// On a stop: the calls still running, made `unknown` by the finish.
     pub(crate) unfinished_calls: Vec<ToolCallId>,
+    /// This run parked `delegate_task` calls (now or in an earlier attempt): it ends once its step's
+    /// other tools are done.
+    pub(crate) delegated: bool,
+    /// The sub-agents this attempt announced as started: each is closed before the finish
+    /// (subagents.md step 5).
+    pub(crate) parked: Vec<(stonetread_core::RunId, AgentKey)>,
 }
 
 impl Live {
@@ -251,10 +261,11 @@ where
 
 /// The run after assembly: carrying on, then steps.
 async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
+    crate::team::guard(live).await?;
     let carried = tools::carry_on(live).await?;
     match carried.outcome {
         StepOutcome::Interrupted => return Ok(RunStatus::Interrupted),
-        StepOutcome::WaitsForClient => return Ok(RunStatus::Succeeded),
+        StepOutcome::Waits => return Ok(RunStatus::Succeeded),
         StepOutcome::Next => {}
     }
     // runtime.md: "run이 마지막으로 저장한 메시지가 도구 호출 없는 답이면 끝내고".
@@ -278,7 +289,10 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
         if signals.is_lost() {
             return Err(Exit::Lost);
         }
-        if live.steps >= live.snapshot.max_steps {
+        if crate::team::before_step(live).await? {
+            return Ok(RunStatus::Succeeded);
+        }
+        if live.inherited_steps.saturating_add(live.steps) >= live.snapshot.max_steps {
             return Err(Exit::Failed(Error::new(
                 ErrorCode::TooManySteps,
                 format!(
@@ -302,7 +316,7 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
         match tools::run_step(live, calls).await? {
             StepOutcome::Next => {}
             StepOutcome::Interrupted => return Ok(RunStatus::Interrupted),
-            StepOutcome::WaitsForClient => return Ok(RunStatus::Succeeded),
+            StepOutcome::Waits => return Ok(RunStatus::Succeeded),
         }
     }
 }
@@ -410,6 +424,16 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
         Err(Exit::Cancelled) => (RunStatus::Cancelled, None),
         Err(Exit::Failed(error)) => (RunStatus::Failed, Some(error)),
     };
+    // The sub-agents this attempt started on the stream are suspended before it ends, as a
+    // takeover's repair suspends them. One a stop closed is told closed after the finish, once:
+    // by the finish's own news (core F6) or by the stop's (subagents.md "AG-UI").
+    for (run, agent) in std::mem::take(&mut live.parked) {
+        live.owned.port.emit(RunEvent::SubagentFinished {
+            run,
+            agent,
+            end: stonetread_core::SubagentEnd::Suspended,
+        });
+    }
     let mut finish = RunFinish::new(status);
     finish.error = error;
     finish.totals = totals;

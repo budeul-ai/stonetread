@@ -165,6 +165,14 @@ impl DispatchHandle {
             ))
             .await?;
         self.engine.stopped(&outcome);
+        // A step parked on sub-agents: their questions were closed with the plan, so their
+        // runs stop too (subagents.md "중지와 기한").
+        crate::subagents::stop_children(
+            &self.engine.inner,
+            crate::subagents::Stopped::Thread(&ExecutionScope::from(&self.thread)),
+            &outcome.closed_questions,
+        )
+        .await;
         self.engine.inner.notify();
         Ok(())
     }

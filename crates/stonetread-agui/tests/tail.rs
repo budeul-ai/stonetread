@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use stonetread_agui::{EventTailer, Subscriptions, TailerSettings, ThreadUpdated, Waking};
-use stonetread_core::{ErrorCode, EventDraft, RunEvent, RunStatus, Store, Subscribe};
+use stonetread_core::{
+    ErrorCode, EventDraft, EventTranslator, RunEvent, RunStatus, Store, Subscribe, TeamRecord,
+    ThreadNews,
+};
 use support::probe::Probe;
 use support::{Backend, Log, check, events, quiet, subscriptions, text, until};
 
@@ -211,6 +214,33 @@ async fn g5_every_write_that_appends_events_wakes_the_tailer(backend: Backend) {
     until(&mut subscription, log.head().await).await;
     woken.cancel_thread().await;
     until(&mut subscription, log.head().await).await;
+
+    // A task update wakes an idle thread, even with no ordinary run due to start.
+    let team = TeamRecord {
+        thread: log.thread.validate_conversation().unwrap().clone(),
+        root: "task-1".into(),
+        version: 0,
+        active: true,
+        state: serde_json::json!({}),
+    };
+    let news = ThreadNews::TaskChanged {
+        id: team.root.clone(),
+        root_id: team.root.clone(),
+        agent: "lead".into(),
+        status: "running".into(),
+    };
+    let translator = stonetread_agui::Translator::new();
+    assert!(
+        woken
+            .store
+            .team_store()
+            .unwrap()
+            .save_team(team, vec![news], &|at| translator.news(at))
+            .await
+            .unwrap()
+    );
+    let frames = until(&mut subscription, log.head().await).await;
+    assert_eq!(frames.len(), 3);
     assert_eq!(tailer.check_failures(), 0);
     tailer.close().await;
 }

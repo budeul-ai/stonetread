@@ -85,7 +85,7 @@ async fn conformance(store: Arc<dyn Store>, other: Arc<dyn Store>) {
     model.assert_done();
     rt.shutdown().await;
     second.shutdown().await;
-    check_resume(&thread, store.clone(), other, done).await;
+    Box::pin(check_resume(&thread, store.clone(), other, done)).await;
     check_cancel(&thread, store).await;
 }
 

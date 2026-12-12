@@ -367,6 +367,15 @@ async fn read_stored(store: &dyn Store, thread_id: &ExecutionScope) -> Result<(S
             })
             .map(QuestionRecord::to_pending)
             .collect(),
+        working_subagents: read
+            .questions
+            .iter()
+            .filter(|question| {
+                question.status == QuestionStatus::Pending
+                    && question.kind == stonetread_core::QuestionKind::Subagent
+            })
+            .map(QuestionRecord::to_pending)
+            .collect(),
     };
     Ok((stored, position))
 }

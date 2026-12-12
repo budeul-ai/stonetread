@@ -4,11 +4,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use ag_ui::{Event, RunErrorEvent, RunFinishedEvent, RunOutcome};
+use ag_ui::{
+    Event, RunErrorEvent, RunFinishedEvent, RunOutcome, SubagentErrorEvent, SubagentFinishedEvent,
+    SubagentOutcome,
+};
 use futures::{Stream, StreamExt};
 use stonetread_core::{
-    Error, ExecutionScope, MessageQuery, QuestionQuery, Result, RunId, RunRecord, RunRef,
-    RunStatus, Store, ThreadId, ToolCallQuery, ToolCallStatus,
+    Error, ExecutionScope, MessageQuery, QuestionKind, QuestionQuery, QuestionStatus, Result,
+    RunId, RunQuery, RunRecord, RunRef, RunStatus, Store, StoredMessage, ThreadId, ToolCallQuery,
+    ToolCallStatus,
 };
 
 use super::{Frame, Subscription, Subscriptions};
@@ -105,7 +109,10 @@ fn failure(error: &Error) -> Event {
         .into()
 }
 
-/// A merged reservation can acquire its final target after the POST commits.
+/// A merged reservation can acquire its final target after the POST commits. A run that ends
+/// `succeeded` waiting for nothing but its sub-agents is followed to the run that carries it on
+/// (subagents.md "AG-UI"), within the one run the response is on the wire.
+#[allow(clippy::too_many_lines)] // One loop: a run's events, then what follows its end.
 fn execution<'a>(
     store: &'a Arc<dyn Store>,
     scope: &'a ExecutionScope,
@@ -120,81 +127,136 @@ fn execution<'a>(
             return;
         }
         let mut follow = tailer.follow(scope, false).await?;
+        // The sub-agents this response opened and has not closed.
+        let mut open = Subagents::default();
+        // The followed run's end, once its events are read: the run and the outcome its
+        // `RUN_FINISHED` recorded.
+        let mut ended: Option<(RunRecord, Option<RunOutcome>)> = None;
         loop {
-            let reference = RunRef::new(scope, id.clone());
-            let run = store.run(&reference).await?
-                .ok_or_else(|| Error::run_not_found(scope, &id))?;
-            if let Some(target) = run.merged_into {
-                if !visited.insert(target.clone()) {
-                    return;
-                }
-                id = target;
-                continue;
-            }
-            if let Some(first) = run.first_event_seq {
-                let cursor = after.get_or_insert(first.saturating_sub(1));
-                let page = store.event_page(scope, *cursor, run.last_event_seq, PAGE, crate::PAGE_BYTES).await?;
-                let gap = page.iter().zip(cursor.saturating_add(1)..)
-                    .any(|(row, expected)| row.seq != expected);
-                if gap || (page.is_empty() && run.last_event_seq.is_some_and(|end| end > *cursor)) {
-                    let head = store.thread(scope).await?.ok_or_else(|| Error::thread_not_found(scope))?;
-                    if head.deleted_at.is_some() {
-                        Err(crate::snapshot::deleted(scope))?;
+            if let Some((finished, recorded)) = &ended {
+                match after_run(store.as_ref(), finished).await? {
+                    After::Done => {
+                        for event in open.suspend_all() {
+                            yield event;
+                        }
+                        yield terminal(store.as_ref(), finished, recorded.clone()).await?;
+                        return;
                     }
-                    if head.last_pruned_event_seq <= *cursor || !run.status.is_finished() {
-                        Err(Error::store("response history is incomplete; reconnect to the conversation"))?;
+                    After::Stopped => {
+                        // The parked calls were closed and nothing carries the run on: each
+                        // sub-agent is closed as the news closes a stopped one.
+                        for event in open.stop_all() {
+                            yield event;
+                        }
+                        let finished = RunFinishedEvent::new(
+                            finished.scope.validate_conversation()?.as_str(),
+                            finished.run_id.as_str(),
+                        )
+                        .with_outcome(RunOutcome::Cancelled);
+                        yield finished.into();
+                        return;
                     }
-                    // Later turns can change the shared conversation. Restore only the caller's
-                    // input history and the messages written by this submission's executions.
-                    let messages = restore_messages(store.as_ref(), scope, visited, history).await?;
-                    yield Event::messages_snapshot(messages);
-                    if Some(head.last_event_seq) == run.last_event_seq && let Some(state) = head.state {
-                        yield Event::state_snapshot(state);
-                    }
-                    yield terminal(store.as_ref(), &run, None).await?;
-                    return;
-                }
-                let more = page.last().is_some_and(|row| run.last_event_seq.is_none_or(|end| row.seq < end));
-                for row in page {
-                    *cursor = row.seq;
-                    if row.run_id.as_ref() != Some(&id) {
+                    After::Next(carrier) => {
+                        if !visited.insert(carrier.clone()) {
+                            for event in open.suspend_all() {
+                                yield event;
+                            }
+                            yield terminal(store.as_ref(), finished, recorded.clone()).await?;
+                            return;
+                        }
+                        id = carrier;
+                        after = None;
+                        ended = None;
                         continue;
                     }
-                    let event = wire::decode(&row.payload)
-                        .map_err(|_| Error::store(format!("invalid stored event at sequence {}", row.seq)))?;
-                    match event {
-                        Event::RunStarted(_) => {}
-                        Event::RunFinished(end) => {
-                            // The row may have finished between the status and event reads.
-                            // The shared terminal frame covers all interrupts in a conversation.
-                            let latest;
-                            let finished = if run.status.is_finished() {
-                                &run
-                            } else {
-                                latest = store.run(&reference).await?
-                                    .ok_or_else(|| Error::run_not_found(scope, &id))?;
-                                &latest
-                            };
-                            yield terminal(store.as_ref(), finished, end.outcome).await?;
-                            return;
-                        }
-                        Event::RunError(_) => {
+                    // Its sub-agents work: wait below, then look again.
+                    After::Wait => {}
+                }
+            } else {
+                let reference = RunRef::new(scope, id.clone());
+                let run = store.run(&reference).await?
+                    .ok_or_else(|| Error::run_not_found(scope, &id))?;
+                if let Some(target) = run.merged_into {
+                    if !visited.insert(target.clone()) {
+                        for event in open.suspend_all() {
                             yield event;
-                            return;
                         }
-                        other => yield other,
+                        return;
+                    }
+                    id = target;
+                    continue;
+                }
+                if let Some(first) = run.first_event_seq {
+                    let cursor = after.get_or_insert(first.saturating_sub(1));
+                    let page = store.event_page(scope, *cursor, run.last_event_seq, PAGE, crate::PAGE_BYTES).await?;
+                    let gap = page.iter().zip(cursor.saturating_add(1)..)
+                        .any(|(row, expected)| row.seq != expected);
+                    if gap || (page.is_empty() && run.last_event_seq.is_some_and(|end| end > *cursor)) {
+                        let head = store.thread(scope).await?.ok_or_else(|| Error::thread_not_found(scope))?;
+                        if head.deleted_at.is_some() {
+                            Err(crate::snapshot::deleted(scope))?;
+                        }
+                        if head.last_pruned_event_seq <= *cursor || !run.status.is_finished() {
+                            Err(Error::store("response history is incomplete; reconnect to the conversation"))?;
+                        }
+                        // Later turns can change the shared conversation. Restore only the caller's
+                        // input history and the messages written by this submission's executions.
+                        let messages = restore_messages(store.as_ref(), scope, visited, history).await?;
+                        yield Event::messages_snapshot(messages);
+                        if Some(head.last_event_seq) == run.last_event_seq && let Some(state) = head.state {
+                            yield Event::state_snapshot(state);
+                        }
+                        ended = Some((run, None));
+                        continue;
+                    }
+                    let more = page.last().is_some_and(|row| run.last_event_seq.is_none_or(|end| row.seq < end));
+                    for row in page {
+                        *cursor = row.seq;
+                        if row.run_id.as_ref() != Some(&id) {
+                            continue;
+                        }
+                        let event = wire::decode(&row.payload)
+                            .map_err(|_| Error::store(format!("invalid stored event at sequence {}", row.seq)))?;
+                        match event {
+                            Event::RunStarted(_) => {}
+                            Event::RunFinished(end) => {
+                                // The row may have finished between the status and event reads.
+                                // The shared terminal frame covers all interrupts in a conversation.
+                                let finished = if run.status.is_finished() {
+                                    run.clone()
+                                } else {
+                                    store.run(&reference).await?
+                                        .ok_or_else(|| Error::run_not_found(scope, &id))?
+                                };
+                                ended = Some((finished, end.outcome));
+                                break;
+                            }
+                            Event::RunError(_) => {
+                                // A failed run abandons what it had open.
+                                yield event;
+                                return;
+                            }
+                            // Task news written during this run belongs to the thread.
+                            Event::Custom(custom) if custom.name == wire::TASK_NEWS => {}
+                            other => {
+                                if let Some(event) = open.pass(other) {
+                                    yield event;
+                                }
+                            }
+                        }
+                    }
+                    if ended.is_some() || more {
+                        continue;
                     }
                 }
-                if more {
+                if run.status.is_finished() {
+                    ended = Some((run, None));
                     continue;
                 }
             }
-            if run.status.is_finished() {
-                yield terminal(store.as_ref(), &run, None).await?;
-                return;
-            }
             // Share wake-ups with all subscribers of this scope. A queued cancellation
-            // can change only the run row; the idle poll covers that case.
+            // can change only the run row, and a sub-agent's result only the call and its
+            // question; the idle poll covers those cases.
             tokio::select! {
                 head = follow.changed() => {
                     if head.is_none() { Err(Error::shut_down()) } else { Ok(()) }
@@ -203,6 +265,221 @@ fn execution<'a>(
             }?;
         }
     }
+}
+
+/// The sub-agents a response opened and has not closed, in the order they were opened, so that
+/// on the wire each is started once and ended once (subagents.md "AG-UI").
+#[derive(Default)]
+struct Subagents {
+    open: Vec<Opened>,
+}
+
+struct Opened {
+    child: String,
+    /// The marks of its `SUBAGENT_STARTED`, for a `SUBAGENT_FINISHED(suspended)` made here.
+    metadata: Option<ag_ui::JsonObject>,
+    /// The run that parked it ended and suspended it: the event, held back while the response
+    /// follows the run that carries that run on.
+    suspended: Option<Event>,
+}
+
+impl Subagents {
+    /// What the response sends of a stored event: a sub-agent's suspension is held back, and
+    /// the run that carries the parent on announces again a sub-agent the response holds open,
+    /// which is dropped. The end of a sub-agent the response never opened (history read with a
+    /// hole) is dropped too.
+    fn pass(&mut self, event: Event) -> Option<Event> {
+        match &event {
+            Event::SubagentStarted(started) => {
+                let child = started.subagent_run_id.as_str();
+                if self.open.iter().any(|open| open.child == child) {
+                    return None;
+                }
+                self.open.push(Opened {
+                    child: child.to_owned(),
+                    metadata: event.metadata().cloned(),
+                    suspended: None,
+                });
+                Some(event)
+            }
+            Event::SubagentFinished(finished)
+                if finished
+                    .outcome
+                    .as_ref()
+                    .is_some_and(SubagentOutcome::is_suspended) =>
+            {
+                let child = finished.subagent_run_id.as_str();
+                if let Some(open) = self.open.iter_mut().find(|open| open.child == child) {
+                    open.suspended = Some(event);
+                }
+                None
+            }
+            Event::SubagentFinished(SubagentFinishedEvent {
+                subagent_run_id, ..
+            })
+            | Event::SubagentError(SubagentErrorEvent {
+                subagent_run_id, ..
+            }) => {
+                let at = self
+                    .open
+                    .iter()
+                    .position(|open| open.child == subagent_run_id.as_str())?;
+                self.open.remove(at);
+                Some(event)
+            }
+            _ => Some(event),
+        }
+    }
+
+    /// Each sub-agent still open, suspended: the run ended on something the caller does
+    /// (a client tool, an approval, an input), and the response that brings the answer shows
+    /// the rest.
+    fn suspend_all(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.open)
+            .into_iter()
+            .map(|open| {
+                open.suspended.unwrap_or_else(|| {
+                    let suspended = SubagentFinishedEvent::new(open.child.as_str()).with_outcome(
+                        SubagentOutcome::Suspended {
+                            interrupt_ids: None,
+                        },
+                    );
+                    match open.metadata {
+                        Some(metadata) => Event::from(suspended).with_metadata(metadata),
+                        None => suspended.into(),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Each sub-agent still open, closed as stopped (`SUBAGENT_ERROR` with code `CANCELLED`).
+    fn stop_all(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.open)
+            .into_iter()
+            .map(|open| {
+                crate::translate::subagent_error(
+                    &open.child,
+                    crate::translate::SUBAGENT_STOPPED,
+                    crate::translate::SUBAGENT_CANCELLED,
+                )
+            })
+            .collect()
+    }
+}
+
+/// What follows the end of a run a response follows.
+enum After {
+    /// Its terminal frame: it waits for nothing, or for the caller too.
+    Done,
+    /// Its sub-agents work: look again later.
+    Wait,
+    /// This run carries it on.
+    Next(RunId),
+    /// Its parked calls were closed and nothing carries it on.
+    Stopped,
+}
+
+/// For a run that ended `succeeded` after parking `delegate_task` calls: the run that carries it on
+/// once its sub-agents are done, as `RunHandle::wait` follows it (subagents.md "세워 두기"). A
+/// run that also waited for the caller (a client tool, an approval, an input), and any other
+/// run, ends the response.
+async fn after_run(store: &dyn Store, run: &RunRecord) -> Result<After> {
+    // A stop while the parent still ran closed its parked calls. Their news is stored
+    // after RUN_FINISHED, outside this response's run, so close them here as well.
+    if run.status == RunStatus::Cancelled {
+        return Ok(After::Stopped);
+    }
+    if run.status != RunStatus::Succeeded {
+        return Ok(After::Done);
+    }
+    let questions = store
+        .questions(&QuestionQuery::new(&run.scope).run(run.run_id.clone()))
+        .await?;
+    let delegated: Vec<_> = questions
+        .iter()
+        .filter(|question| question.kind == QuestionKind::Subagent)
+        .collect();
+    // A run that succeeded has a blocking question of its own besides its sub-agents' only
+    // when it ended on the client's tool. Whatever that question's status is now: the same
+    // request read again later, when that wait is long over, ends where it ended then.
+    if delegated.is_empty()
+        || questions
+            .iter()
+            .any(|question| question.blocking && question.kind != QuestionKind::Subagent)
+    {
+        return Ok(After::Done);
+    }
+    if delegated
+        .iter()
+        .any(|question| question.status == QuestionStatus::Pending)
+    {
+        return Ok(After::Wait);
+    }
+    // The first run made to continue it reads the results (core C1).
+    Ok(match first_carrier(store, run, &run.run_id).await? {
+        Some(carrier) => After::Next(carrier),
+        None if delegated
+            .iter()
+            .any(|question| question.status == QuestionStatus::Cancelled) =>
+        {
+            After::Stopped
+        }
+        None => After::Done,
+    })
+}
+
+/// Only the first run continuing an asking run announces its results. A subsequent
+/// reader of a non-blocking reply may have the same `continues` value.
+async fn first_carrier(
+    store: &dyn Store,
+    run: &RunRecord,
+    asking: &RunId,
+) -> Result<Option<RunId>> {
+    Ok(store
+        .runs(&RunQuery::new(&run.scope).agent(run.agent.clone()))
+        .await?
+        .into_iter()
+        .find(|later| later.continues.as_ref() == Some(asking))
+        .map(|later| later.run_id))
+}
+
+/// Delivery stores a sub-agent's result outside any run (A11). Restore it only when
+/// replaying the carrier that announced it, so an earlier response that stopped at a
+/// client tool or approval cannot acquire results from a later request.
+async fn carried_results(store: &dyn Store, run: &RunRecord) -> Result<Vec<StoredMessage>> {
+    let Some(asking) = &run.continues else {
+        return Ok(Vec::new());
+    };
+    let query = QuestionQuery::new(&run.scope)
+        .run(asking)
+        .kind(QuestionKind::Subagent)
+        .status(QuestionStatus::Answered);
+    let questions = store.questions(&query).await?;
+    if questions.is_empty()
+        || first_carrier(store, run, asking).await?.as_ref() != Some(&run.run_id)
+    {
+        return Ok(Vec::new());
+    }
+    let calls = ToolCallQuery::new(&run.scope).ids(
+        questions
+            .into_iter()
+            .filter_map(|question| question.tool_call_id),
+    );
+    let mut results = Vec::new();
+    for seq in store
+        .tool_calls(&calls)
+        .await?
+        .into_iter()
+        .filter_map(|call| call.result_seq)
+    {
+        let message = MessageQuery::new(&run.scope)
+            .after_seq(seq.saturating_sub(1))
+            .through_seq(seq)
+            .visible_only();
+        results.extend(store.messages(&message).await?);
+    }
+    Ok(results)
 }
 
 async fn restore_messages(
@@ -215,6 +492,9 @@ async fn restore_messages(
     for run in runs {
         let query = MessageQuery::new(scope).run(run).visible_only();
         stored.extend(store.messages(&query).await?);
+        if let Some(record) = store.run(&RunRef::new(scope, run.clone())).await? {
+            stored.extend(carried_results(store, &record).await?);
+        }
     }
     stored.sort_by_key(|row| row.seq);
     let mut messages = history.to_vec();

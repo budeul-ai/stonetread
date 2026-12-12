@@ -346,6 +346,21 @@ impl RuntimeBuilder {
         self
     }
 
+    /// How long a sub-agent's task may take when its `Subagent` sets no `timeout`: then the
+    /// `delegate_task` call expires and the parent goes on without the result. Default 30 min; from 1 s
+    /// to 24 h (`INVALID_ARGUMENT` at `build()` otherwise).
+    pub fn subagent_timeout(mut self, d: Duration) -> Self {
+        self.settings.subagent_timeout = d;
+        self
+    }
+
+    /// How many `delegate_task` calls one step may park; the calls past it fail with a sentence the
+    /// model reads. Default 8; from 1 to 64 (`INVALID_ARGUMENT` at `build()` otherwise).
+    pub fn max_subagents_per_step(mut self, n: usize) -> Self {
+        self.settings.max_subagents_per_step = n;
+        self
+    }
+
     /// How long `shutdown` waits for the runs to save their next step. Default 20 s.
     pub fn shutdown_timeout(mut self, d: Duration) -> Self {
         self.settings.shutdown_timeout = d;

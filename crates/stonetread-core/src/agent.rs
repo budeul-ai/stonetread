@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::{BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
@@ -18,9 +19,9 @@ use crate::limits::{check_model_name, check_tool_name};
 use crate::message::Message;
 use crate::model::{ModelParams, ToolSpec};
 use crate::policy::{ContextPolicy, OutputSpeed};
-use crate::run::FinishedRun;
+use crate::run::{FinishedRun, SubagentParent};
 use crate::skill::{Skill, SkillSnapshot};
-use crate::tool::{IntoTool, RESERVED_TOOL_NAMES, Tool, ToolGroup, ToolMember};
+use crate::tool::{DELEGATE_TOOL_NAME, IntoTool, RESERVED_TOOL_NAMES, Tool, ToolGroup, ToolMember};
 use crate::toolset::{Toolset, ToolsetTool, check_toolset_name, split_toolset_tool};
 
 /// How many steps a run may take unless the agent says otherwise (api.md's example).
@@ -66,9 +67,23 @@ pub struct Agent {
     speed: Option<OutputSpeed>,
     max_steps: u32,
     read_messages_while_running: bool,
+    subagents: Vec<Subagent>,
+    collaboration: Option<crate::Collaboration>,
+    background_lead: Option<AgentKey>,
 }
 
 impl Agent {
+    /// The only agent this conversation may launch as independent work.
+    #[must_use]
+    pub fn background_agent(&self) -> Option<&AgentKey> {
+        self.background_lead.as_ref()
+    }
+
+    /// Settings for running this agent as a team lead.
+    #[must_use]
+    pub fn collaboration(&self) -> Option<&crate::Collaboration> {
+        self.collaboration.as_ref()
+    }
     /// Starts an agent with the key the application gives it.
     pub fn builder(key: impl Into<AgentKey>) -> AgentBuilder {
         AgentBuilder {
@@ -89,8 +104,17 @@ impl Agent {
                 speed: None,
                 max_steps: DEFAULT_MAX_STEPS,
                 read_messages_while_running: true,
+                subagents: Vec::new(),
+                collaboration: None,
+                background_lead: None,
             },
         }
+    }
+
+    /// The agents this one may hand a task to (subagents.md).
+    #[must_use]
+    pub fn subagents(&self) -> &[Subagent] {
+        &self.subagents
     }
 
     /// The key.
@@ -206,6 +230,14 @@ impl fmt::Debug for Agent {
                 "toolsets",
                 &self.toolsets.iter().map(Toolset::name).collect::<Vec<_>>(),
             )
+            .field(
+                "subagents",
+                &self
+                    .subagents
+                    .iter()
+                    .map(|subagent| subagent.key.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -295,6 +327,21 @@ pub struct AgentBuilder {
 }
 
 impl AgentBuilder {
+    /// Offer `start_task`, `list_tasks`, `steer_task` and `cancel_task` in an ordinary
+    /// conversation. The registered lead must enable collaboration. It may be
+    /// this agent itself. Synchronous `delegate_task` remains available.
+    #[must_use]
+    pub fn background_agent(mut self, lead: impl Into<AgentKey>) -> Self {
+        self.agent.background_lead = Some(lead.into());
+        self
+    }
+
+    /// Opt into background tasks with independent contexts and a durable mailbox.
+    #[must_use]
+    pub fn collaboration(mut self, settings: crate::Collaboration) -> Self {
+        self.agent.collaboration = Some(settings);
+        self
+    }
     /// The display name, put on the agent's messages.
     #[must_use]
     pub fn name(mut self, name: impl Into<String>) -> Self {
@@ -475,12 +522,21 @@ impl AgentBuilder {
         self
     }
 
+    /// An agent this one may hand a task to with the `delegate_task` tool, which the framework adds
+    /// once there is one (subagents.md "선언").
+    #[must_use]
+    pub fn subagent(mut self, subagent: Subagent) -> Self {
+        self.agent.subagents.push(subagent);
+        self
+    }
+
     /// Checks the agent. `INVALID_ID` for a bad key; `INVALID_ARGUMENT` when the model is
     /// empty, `max_steps` is 0, two tools, two skills or two toolsets share a name, a server
     /// tool is named like a reserved tool or has a name a model cannot take
     /// (`limits::check_tool_name`) or an input schema that is not an object schema, a toolset's
     /// name breaks `check_toolset_name`, a lazy skill is preloaded, or a skill or the compaction
-    /// policy breaks its rules.
+    /// policy breaks its rules, or a sub-agent has a bad key, no description, one longer than
+    /// 1,024 characters, a timeout outside 1 s to 24 h, or the key of another sub-agent.
     pub fn build(self) -> Result<Agent> {
         let agent = self.agent;
         agent.key.validate()?;
@@ -578,7 +634,174 @@ impl AgentBuilder {
         if let Some(speed) = &agent.speed {
             speed.validate()?;
         }
+        if let Some(policy) = &agent.collaboration {
+            policy.validate()?;
+        }
+        check_subagents(&agent)?;
         Ok(agent)
+    }
+}
+
+/// Each sub-agent on its own, no key twice, and none of the agent's own tools under the name of
+/// the tool that hands the tasks out: an agent with sub-agents gets that tool from the framework
+/// (subagents.md "선언"). A toolset's and a client's tools are known only when a run is put
+/// together, so those are refused there.
+fn check_subagents(agent: &Agent) -> Result<()> {
+    if let Some(key) = &agent.background_lead {
+        key.validate()?;
+        if let Some(tool) = agent.tools.iter().find(|t| {
+            matches!(
+                t.name(),
+                "start_task" | "list_tasks" | "steer_task" | "cancel_task"
+            )
+        }) {
+            return Err(Error::invalid_argument(format!(
+                "tool `{}` is reserved for background work",
+                tool.name()
+            )));
+        }
+    }
+
+    let mut keys = HashSet::new();
+    for subagent in &agent.subagents {
+        subagent.validate()?;
+        if !keys.insert(&subagent.key) {
+            return Err(Error::invalid_argument(format!(
+                "agent `{}` registers the sub-agent `{}` twice",
+                agent.key, subagent.key
+            )));
+        }
+    }
+    if !agent.subagents.is_empty()
+        && agent
+            .tools
+            .iter()
+            .any(|tool| tool.name() == DELEGATE_TOOL_NAME)
+    {
+        return Err(Error::invalid_argument(format!(
+            "agent `{}` has sub-agents, so `{DELEGATE_TOOL_NAME}` is the framework's tool that \
+             hands them tasks and cannot be the name of one of its own tools",
+            agent.key
+        )));
+    }
+    Ok(())
+}
+
+/// The longest description of a sub-agent, in characters.
+pub const MAX_SUBAGENT_DESCRIPTION_CHARS: usize = 1_024;
+
+/// The shortest and the longest time a sub-agent's task may take (subagents.md "설정").
+pub const SUBAGENT_TIMEOUT_RANGE: (Duration, Duration) =
+    (Duration::from_secs(1), Duration::from_hours(24));
+
+/// What a sub-agent's run starts from (subagents.md "자식의 문맥"). The application chooses
+/// it for each sub-agent; the model cannot change it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SubagentContext {
+    /// The task alone.
+    #[default]
+    Task,
+    /// A copy of the parent conversation as background, then the task.
+    Conversation,
+}
+
+/// An agent another agent may hand a task to (subagents.md "선언"):
+/// `Subagent::new("researcher").description("..")`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Subagent {
+    /// The key of the agent that does the task, found like any run's agent.
+    pub key: AgentKey,
+    /// What the parent's model reads about it. Required.
+    pub description: String,
+    /// How long the task may take; `None`: `EngineSettings::subagent_timeout`.
+    pub timeout: Option<Duration>,
+    /// What the child starts from.
+    pub context: SubagentContext,
+}
+
+impl Subagent {
+    /// A sub-agent with this agent key, no description yet, the engine's timeout and the task
+    /// alone as its context.
+    #[must_use]
+    pub fn new(key: impl Into<AgentKey>) -> Self {
+        Self {
+            key: key.into(),
+            description: String::new(),
+            timeout: None,
+            context: SubagentContext::Task,
+        }
+    }
+
+    /// What the parent's model reads about it: when to hand it a task.
+    #[must_use]
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.description = text.into();
+        self
+    }
+
+    /// How long its task may take before the parent goes on without the result.
+    #[must_use]
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// What its run starts from.
+    #[must_use]
+    pub fn context(mut self, context: SubagentContext) -> Self {
+        self.context = context;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.key.validate()?;
+        if self.description.trim().is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "sub-agent `{}` needs a description",
+                self.key
+            )));
+        }
+        if self.description.chars().count() > MAX_SUBAGENT_DESCRIPTION_CHARS {
+            return Err(Error::invalid_argument(format!(
+                "the description of sub-agent `{}` is longer than {MAX_SUBAGENT_DESCRIPTION_CHARS} characters",
+                self.key
+            )));
+        }
+        if let Some(timeout) = self.timeout {
+            let (least, most) = SUBAGENT_TIMEOUT_RANGE;
+            if timeout < least || timeout > most {
+                return Err(Error::invalid_argument(format!(
+                    "the timeout of sub-agent `{}` ({timeout:?}) must be from {least:?} to {most:?}",
+                    self.key
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What an agent snapshot keeps of a sub-agent: what the run offers and how it parks a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSnapshot {
+    /// The agent key.
+    pub key: AgentKey,
+    /// The description the model reads.
+    pub description: String,
+    /// The timeout in force, in milliseconds: the sub-agent's or the engine's.
+    pub timeout_ms: u64,
+    /// What the child starts from.
+    #[serde(default)]
+    pub context: SubagentContext,
+}
+
+impl SubagentSnapshot {
+    /// The timeout in force.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms)
     }
 }
 
@@ -633,6 +856,12 @@ pub struct AgentSnapshot {
     pub max_steps: u32,
     /// Whether the run reads messages that arrive while it works.
     pub read_messages_while_running: bool,
+    /// The agents it may hand a task to, as the run started with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentSnapshot>,
+    /// A foreground task launcher must not be redirected on worker takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_agent: Option<AgentKey>,
 }
 
 /// What an agent snapshot keeps of a toolset.
@@ -658,6 +887,7 @@ pub struct RunStart {
     agent: AgentKey,
     requested_by: Option<Author>,
     attempt: u32,
+    subagent_parent: Option<SubagentParent>,
 }
 
 impl RunStart {
@@ -688,7 +918,22 @@ impl RunStart {
             agent,
             requested_by,
             attempt,
+            subagent_parent: None,
         }
+    }
+
+    /// The same start, for a sub-agent's run with this parent.
+    #[must_use]
+    pub fn with_subagent_parent(mut self, parent: Option<SubagentParent>) -> Self {
+        self.subagent_parent = parent;
+        self
+    }
+
+    /// The parent when the run does a sub-agent's task (subagents.md "부모의 표시"); `None`
+    /// for every other run.
+    #[must_use]
+    pub fn subagent_parent(&self) -> Option<&SubagentParent> {
+        self.subagent_parent.as_ref()
     }
 
     /// The named conversation or independent operation for this run.
@@ -1246,6 +1491,31 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_with_sub_agents_cannot_name_a_tool_like_the_one_that_delegates() {
+        let researcher = || Subagent::new("researcher").description("Finds sources.");
+        let own = || named(DELEGATE_TOOL_NAME);
+        let error = assistant()
+            .subagent(researcher())
+            .tool(own())
+            .build()
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert!(error.message().contains(DELEGATE_TOOL_NAME), "{error}");
+        // In either order of the builder's calls.
+        assert_eq!(
+            refused(assistant().tool(own()).subagent(researcher())),
+            ErrorCode::InvalidArgument
+        );
+        // The name is the agent's to use while it has no sub-agent, and other names are free.
+        assistant().tool(own()).build().unwrap();
+        assistant()
+            .subagent(researcher())
+            .tool(named("delegate"))
+            .build()
+            .unwrap();
+    }
+
+    #[test]
     fn a_preloaded_lazy_skill_is_refused() {
         let lazy = Skill::builder("release")
             .description("릴리스")
@@ -1456,10 +1726,18 @@ mod tests {
             output_speed: OutputSpeed::chars_per_sec(40),
             max_steps: 20,
             read_messages_while_running: true,
+            background_agent: None,
+            subagents: vec![SubagentSnapshot {
+                key: "researcher".into(),
+                description: "Finds sources.".into(),
+                timeout_ms: 300_000,
+                context: SubagentContext::Conversation,
+            }],
         };
         let json = serde_json::to_value(&snapshot).unwrap();
         assert!(json.get("tool_targets").is_none());
         assert!(json.get("tool_members").is_none());
+        assert_eq!(json["subagents"][0]["context"], "conversation");
         assert_eq!(
             serde_json::from_value::<AgentSnapshot>(json).unwrap(),
             snapshot
@@ -1487,5 +1765,53 @@ mod tests {
             Tool::builder("ping").function(|_cx, _arguments| async { Ok::<_, ToolError>("pong") });
         let agent = assistant().tool(tool).build().unwrap();
         assert_eq!(agent.tools()[0].name(), "ping");
+    }
+
+    #[test]
+    fn a_subagent_needs_a_description_a_key_of_its_own_and_a_timeout_in_range() {
+        let researcher = || Subagent::new("researcher").description("Finds sources.");
+        let agent = assistant().subagent(researcher()).build().unwrap();
+        assert_eq!(agent.subagents()[0].key, AgentKey::from("researcher"));
+        assert_eq!(agent.subagents()[0].context, SubagentContext::Task);
+        assert_eq!(agent.subagents()[0].timeout, None);
+        for (bad, why) in [
+            (Subagent::new("researcher"), "no description"),
+            (
+                Subagent::new("researcher").description("  "),
+                "a blank description",
+            ),
+            (
+                Subagent::new("researcher").description("x".repeat(1_025)),
+                "a description over 1,024 characters",
+            ),
+            (
+                researcher().timeout(Duration::from_millis(999)),
+                "a timeout under a second",
+            ),
+            (
+                researcher().timeout(Duration::from_secs(24 * 3600 + 1)),
+                "a timeout over a day",
+            ),
+        ] {
+            assert_eq!(
+                refused(assistant().subagent(bad)),
+                ErrorCode::InvalidArgument,
+                "{why}"
+            );
+        }
+        assert_eq!(
+            refused(assistant().subagent(researcher()).subagent(researcher())),
+            ErrorCode::InvalidArgument,
+            "the same key twice"
+        );
+        assert_eq!(
+            refused(assistant().subagent(Subagent::new("bad key").description("d"))),
+            ErrorCode::InvalidId
+        );
+        let longest = researcher()
+            .description("가".repeat(1_024))
+            .timeout(Duration::from_hours(24))
+            .context(SubagentContext::Conversation);
+        assistant().subagent(longest).build().unwrap();
     }
 }

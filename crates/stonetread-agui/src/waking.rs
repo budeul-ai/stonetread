@@ -7,7 +7,8 @@ use stonetread_core::{
     ExpiredQuestion, ExternalMessageAccepted, ExternalMessageAdmission, Fence, Fenced,
     InputOutcome, NewRun, PostQuestion, PostedQuestion, QuestionId, ResponseRecorded, Result,
     RunFinish, RunFinished, RunId, RunRef, RunRequested, RunStartWrite, StartOutcome, StepWrite,
-    StepWritten, Store, StoreFuture, ThreadInput, ToolCallUpdate,
+    StepWritten, Store, StoreFuture, SubagentPark, TeamRecord, TeamStore, ThreadId, ThreadInput,
+    ThreadNews, ToolCallUpdate,
 };
 
 use crate::EventTailer;
@@ -34,6 +35,12 @@ impl Waking {
         Self { inner, tailer }
     }
 
+    fn team_backend(&self) -> Result<&dyn TeamStore> {
+        self.inner.team_store().ok_or_else(|| {
+            stonetread_core::Error::invalid_argument("the store does not support agent teams")
+        })
+    }
+
     fn woke<T>(&self, thread_id: &ExecutionScope, result: Result<T>) -> Result<T> {
         if result.is_ok() {
             self.tailer.wake(thread_id);
@@ -42,7 +49,61 @@ impl Waking {
     }
 }
 
+impl TeamStore for Waking {
+    fn team<'a>(&'a self, root: &'a str) -> StoreFuture<'a, Option<TeamRecord>> {
+        Box::pin(async move { self.team_backend()?.team(root).await })
+    }
+
+    fn teams<'a>(
+        &'a self,
+        thread: Option<&'a ThreadId>,
+        after: &'a str,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move { self.team_backend()?.teams(thread, after, limit).await })
+    }
+
+    fn save_team_checked<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        origin: Option<(&'a stonetread_core::RunId, u32)>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let scope = ExecutionScope::from(&record.thread);
+            let publish = !news.is_empty();
+            let saved = self
+                .team_backend()?
+                .save_team_checked(record, news, plan, origin)
+                .await?;
+            if saved && publish {
+                self.tailer.wake(&scope);
+            }
+            Ok(saved)
+        })
+    }
+
+    fn admit_team_run<'a>(
+        &'a self,
+        request: NewRun,
+        version: u64,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<RunRequested>> {
+        // A task's own run is private. The parent thread gets news through save_team.
+        Box::pin(async move {
+            self.team_backend()?
+                .admit_team_run(request, version, plan)
+                .await
+        })
+    }
+}
+
 impl Store for Waking {
+    fn team_store(&self) -> Option<&dyn TeamStore> {
+        self.inner.team_store().map(|_| self as &dyn TeamStore)
+    }
+
     stonetread_core::forward_store_methods!((inner);
         run_state, sweeps, observers, grants, thread_admin, reads, maintenance, event_pages
     );
@@ -214,6 +275,18 @@ impl Store for Waking {
                 .inner
                 .update_tool_calls(run, fence, updates, events)
                 .await;
+            self.woke(&run.scope, result)
+        })
+    }
+
+    fn park_subagents<'a>(
+        &'a self,
+        run: &'a RunRef,
+        fence: Fence,
+        park: SubagentPark,
+    ) -> StoreFuture<'a, Fenced<()>> {
+        Box::pin(async move {
+            let result = self.inner.park_subagents(run, fence, park).await;
             self.woke(&run.scope, result)
         })
     }

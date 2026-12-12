@@ -116,6 +116,46 @@ fn scope_changed(live: &Live, exec: &Exec, asking: Option<&RunRecord>) -> bool {
     })
 }
 
+/// Collaboration commands are generated from the pinned background binding or
+/// private team policy in `assemble`. They are not application tools in snapshot.tools.
+/// Their receipts are scoped to the original run and call, so a later turn (even on
+/// the same instance) must never retry an older command under its own identity.
+fn same_command(live: &Live, exec: &Exec, asking: &RunRecord) -> bool {
+    let current = &live.owned.record;
+    let Some(original) = asking.agent_snapshot.as_ref() else {
+        return false;
+    };
+    if asking.scope != current.scope
+        || asking.run_id != current.run_id
+        || asking.agent != current.agent
+        || asking.requested_by.is_none()
+        || asking.requested_by != current.requested_by
+        || asking.requested_by != exec.requested_by
+        || asking.request.team != current.request.team
+        || asking.request.dispatch_id.is_some()
+        || asking.request.subagent_parent.is_some()
+        || original.background_agent != live.snapshot.background_agent
+        || original
+            .tools
+            .iter()
+            .chain(&original.client_tools)
+            .any(|spec| spec.name == exec.name)
+        || exec.runs_on != RunsOn::Server
+        || exec.allowed_by != AllowedBy::Gate
+        || exec.account.is_some()
+    {
+        return false;
+    }
+    match (&asking.request.team, &original.background_agent) {
+        (None, Some(_)) => asking.scope.conversation_id().is_some(),
+        (Some(link), None) => asking
+            .scope
+            .standalone_root()
+            .is_some_and(|root| root.as_str() == link.instance),
+        _ => false,
+    }
+}
+
 /// The re-check of `exec` before a start that is not its first (an approved call carried on, a
 /// retry of a call whose result is unknown): `exec` carries the call's stored
 /// name, kind and account, and `made_by` is the snapshot of the run that made the call
@@ -186,48 +226,74 @@ pub(crate) async fn recheck(
         if !matches!(exec.kind, CallKind::Toolset { .. }) {
             return Ok(toolset_changed());
         }
-    } else {
-        let current = match &exec.kind {
-            CallKind::Server(tool) => Some(tool.input_schema()),
-            CallKind::ReadSkill | CallKind::ReadSkillFile | CallKind::AskUser { .. } => live
-                .snapshot
-                .tools
-                .iter()
-                .find(|spec| spec.name == exec.name)
-                .map(|spec| &spec.parameters),
-            _ => None,
-        };
-        let Some(current) = current else {
-            return Ok(refuse(
-                ToolCallStatus::Denied,
-                TOOL_GONE.to_owned(),
-                "the tool is no longer available",
-                None,
-            ));
-        };
-        let asked = made_by
-            .and_then(|snapshot| snapshot.tools.iter().find(|spec| spec.name == exec.name))
-            .map(|spec| &spec.parameters);
-        // Compare both the stored row and the original snapshot. A missing
-        // binding on either side is meaningful when upgrading an existing run.
-        let target = made_by.and_then(|snapshot| snapshot.tool_targets.get(&exec.name));
-        let member = made_by.and_then(|snapshot| snapshot.tool_members.get(&exec.name));
+    } else if let Some(denied) = local_refusal(live, exec, asking, changed_scope) {
+        return Ok(denied);
+    }
+    recheck_gate(live, exec).await
+}
+
+/// Check the local declaration and account binding before consulting the gate.
+fn local_refusal(
+    live: &Live,
+    exec: &Exec,
+    asking: Option<&RunRecord>,
+    changed_scope: bool,
+) -> Option<Recheck> {
+    if let CallKind::Team(spec) = &exec.kind {
         if changed_scope
-            || exec.runs_on != RunsOn::Server
-            || asked != Some(current)
-            || target != exec.account.as_ref()
-            || target != live.snapshot.tool_targets.get(&exec.name)
-            || member != live.snapshot.tool_members.get(&exec.name)
+            || !asking.is_some_and(|run| same_command(live, exec, run))
+            || stonetread_core::limits::check_schema_value(&spec.parameters, &exec.args).is_err()
         {
-            return Ok(refuse(
+            return Some(refuse(
                 ToolCallStatus::Denied,
                 TOOL_CHANGED.to_owned(),
-                "the tool changed since then",
+                "the collaboration command changed since then",
                 None,
             ));
         }
+        return None;
     }
-    recheck_gate(live, exec).await
+    let made_by = asking.and_then(|run| run.agent_snapshot.as_ref());
+    let current = match &exec.kind {
+        CallKind::Server(tool) => Some(tool.input_schema()),
+        CallKind::ReadSkill | CallKind::ReadSkillFile | CallKind::AskUser { .. } => live
+            .snapshot
+            .tools
+            .iter()
+            .find(|spec| spec.name == exec.name)
+            .map(|spec| &spec.parameters),
+        _ => None,
+    };
+    let Some(current) = current else {
+        return Some(refuse(
+            ToolCallStatus::Denied,
+            TOOL_GONE.to_owned(),
+            "the tool is no longer available",
+            None,
+        ));
+    };
+    let asked = made_by
+        .and_then(|snapshot| snapshot.tools.iter().find(|spec| spec.name == exec.name))
+        .map(|spec| &spec.parameters);
+    // Compare both the stored row and the original snapshot. A missing
+    // binding on either side is meaningful when upgrading an existing run.
+    let target = made_by.and_then(|snapshot| snapshot.tool_targets.get(&exec.name));
+    let member = made_by.and_then(|snapshot| snapshot.tool_members.get(&exec.name));
+    if changed_scope
+        || exec.runs_on != RunsOn::Server
+        || asked != Some(current)
+        || target != exec.account.as_ref()
+        || target != live.snapshot.tool_targets.get(&exec.name)
+        || member != live.snapshot.tool_members.get(&exec.name)
+    {
+        return Some(refuse(
+            ToolCallStatus::Denied,
+            TOOL_CHANGED.to_owned(),
+            "the tool changed since then",
+            None,
+        ));
+    }
+    None
 }
 
 /// Re-evaluates both policies and their grant or the person's saved authorization.

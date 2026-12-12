@@ -59,6 +59,9 @@ pub(crate) enum Write {
     StartToolCalls(Vec<ToolCallStart>),
     UpdateToolCalls(Vec<ToolCallUpdate>, Vec<RunEvent>),
     PostQuestion(PostQuestion, Vec<RunEvent>),
+    /// `park_subagents`: the `subagent` questions of a step's `delegate_task` calls, with their
+    /// events.
+    ParkSubagents(Vec<stonetread_core::NewQuestion>, Vec<RunEvent>),
     SaveCompaction(NewCompaction),
     StartModelCall(ModelCallStart),
     FinishModelCall(ModelCallFinish),
@@ -77,6 +80,7 @@ impl Write {
                 | Self::Step(..)
                 | Self::UpdateToolCalls(..)
                 | Self::PostQuestion(..)
+                | Self::ParkSubagents(..)
                 | Self::Finish(_)
         )
     }
@@ -1171,6 +1175,19 @@ async fn call(
                 Again::Done(Written::Posted(PostedQuestion { id })),
             )
         }
+        Write::ParkSubagents(questions, given) => {
+            events.extend(translate(&given));
+            let park = stonetread_core::SubagentPark { questions, events };
+            // SP1: a park made again writes nothing; there is nothing to read back.
+            made(
+                fenced(jobs, run, fence, park, |store, run, fence, park| {
+                    Box::pin(async move { store.park_subagents(&run, fence, park).await })
+                })
+                .await?
+                .map(|()| Written::Nothing),
+                Again::Nothing,
+            )
+        }
         Write::Finish(mut finish) => {
             events.append(&mut finish.events);
             finish.events = events;
@@ -1251,7 +1268,8 @@ async fn call_plain(jobs: &Jobs, run: &RunRef, fence: Fence, write: Write) -> Re
         | Write::Step(..)
         | Write::UpdateToolCalls(..)
         | Write::PostQuestion(..)
-        // Cannot happen: `call` matches these five before it passes the rest here.
+        | Write::ParkSubagents(..)
+        // Cannot happen: `call` matches these six before it passes the rest here.
         | Write::Finish(_) => unreachable!("a write with events is made by `call`"),
     })
 }
@@ -1501,6 +1519,8 @@ async fn read_run(store: &dyn Store, run: &RunRef) -> Result<stonetread_core::Ru
 pub struct RunPort {
     key: Key,
     commands: mpsc::UnboundedSender<Command>,
+    /// The run does a sub-agent's task: its finish is delivered to its parent.
+    subagent: bool,
 }
 
 impl std::fmt::Debug for RunPort {
@@ -1514,7 +1534,22 @@ impl std::fmt::Debug for RunPort {
 
 impl RunPort {
     pub(crate) fn new(key: Key, commands: mpsc::UnboundedSender<Command>) -> Self {
-        Self { key, commands }
+        Self {
+            key,
+            commands,
+            subagent: false,
+        }
+    }
+
+    /// The same port, for a run that does a sub-agent's task or not.
+    pub(crate) fn for_subagent(mut self, subagent: bool) -> Self {
+        self.subagent = subagent;
+        self
+    }
+
+    /// Whether the run does a sub-agent's task.
+    pub(crate) fn is_subagent(&self) -> bool {
+        self.subagent
     }
 
     #[cfg(feature = "testing")]
@@ -1640,6 +1675,18 @@ impl RunPort {
             Written::Updated(changed) => Ok(changed),
             _ => Err(RunLost),
         }
+    }
+
+    /// The `subagent` questions of parked `delegate_task` calls, the calls moved to
+    /// `awaiting_subagent`, and their events, in one write (core SP1).
+    pub async fn park_subagents(
+        &self,
+        questions: Vec<stonetread_core::NewQuestion>,
+        events: Vec<RunEvent>,
+    ) -> std::result::Result<(), RunLost> {
+        self.write(Write::ParkSubagents(questions, events))
+            .await
+            .map(|_| ())
     }
 
     /// A question that does not wait, with its card and its events (core Q1). `post.events` is

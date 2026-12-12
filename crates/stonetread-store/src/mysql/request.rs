@@ -15,7 +15,10 @@ pub(super) async fn request_run(
     request: NewRun,
     plan: EventPlan<'_>,
 ) -> Res<RunRequested> {
-    let mut tx = Tx::scope_or_new(store, &request.scope).await?;
+    let mut tx = match &request.request.subagent_parent {
+        Some(parent) => Tx::child_scope(store, &request.scope, parent.scope()).await?,
+        None => Tx::scope_or_new(store, &request.scope).await?,
+    };
     let result = request_in(&mut tx, request, plan).await;
     tx.finish(result).await
 }
@@ -48,6 +51,46 @@ pub(super) async fn accept_external_message(
     tx.finish(result).await
 }
 
+/// Check the same wait under the shared parent lock at admission and at start.
+/// R2 replays can still attach to a child whose result has already been delivered.
+pub(super) async fn waits_for_child(
+    tx: &mut Tx,
+    parent: &stonetread_core::SubagentParent,
+) -> Res<bool> {
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM st_execution_scopes s \
+         JOIN st_questions q ON q.scope_id = s.id JOIN st_runs r ON r.id = q.run_id \
+         WHERE s.scope_key = ? AND q.question_key = ? AND q.tool_call_key = ? \
+         AND r.run_key = ? AND q.kind = 'subagent' AND q.status = 'pending' \
+         AND q.expires_at > ?)",
+    )
+    .bind(parent.scope().storage_key())
+    .bind(parent.question_id().as_str())
+    .bind(parent.tool_call_id().as_str())
+    .bind(parent.run_id().as_str())
+    .bind(time::OffsetDateTime::from(tx.now))
+    .fetch_one(&mut *tx.conn)
+    .await?;
+    Ok(waiting)
+}
+
+/// R2: the original digest remains stable across later turns in the same journal.
+async fn stored_admission(tx: &mut Tx) -> Res<Option<[u8; 32]>> {
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT standalone_admission FROM st_execution_scopes WHERE id = ?")
+            .bind(tx.scope.id)
+            .fetch_one(&mut *tx.conn)
+            .await?;
+    let stored = stored
+        .map(|bytes| {
+            bytes
+                .try_into()
+                .map_err(|_| Error::store("invalid standalone admission digest"))
+        })
+        .transpose()?;
+    Ok(stored)
+}
+
 pub(super) async fn request_in(
     tx: &mut Tx,
     request: NewRun,
@@ -59,24 +102,13 @@ pub(super) async fn request_in(
     let admission = request
         .scope
         .standalone_root()
+        .filter(|root| **root == request.run_id)
         .map(|_| crate::rules::standalone_admission(&request))
         .transpose()?;
     // R2: asking again with a run id the thread has attaches to that run.
     if let Some(existing) = tx.run(&request.run_id).await? {
         if let Some(admission) = admission {
-            let stored: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT standalone_admission FROM st_execution_scopes WHERE id = ?",
-            )
-            .bind(tx.scope.id)
-            .fetch_one(&mut *tx.conn)
-            .await?;
-            let stored = stored
-                .map(|bytes| {
-                    bytes
-                        .try_into()
-                        .map_err(|_| Error::store("invalid standalone admission digest"))
-                })
-                .transpose()?;
+            let stored = stored_admission(tx).await?;
             crate::rules::check_standalone_replay(&request, admission, stored)?;
         }
         return Ok(RunRequested {
@@ -85,6 +117,11 @@ pub(super) async fn request_in(
             stored: Vec::new(),
             last_message_seq: tx.scope.last_message_seq,
         });
+    }
+    if let Some(parent) = &request.request.subagent_parent
+        && !waits_for_child(tx, parent).await?
+    {
+        return Err(Error::question_not_pending(parent.question_id()).into());
     }
     if let Some(admission) = admission {
         sqlx::query("UPDATE st_execution_scopes SET standalone_admission = ? WHERE id = ?")
