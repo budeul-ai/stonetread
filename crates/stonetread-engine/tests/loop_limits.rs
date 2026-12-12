@@ -284,6 +284,29 @@ async fn arguments_nested_too_deep_are_an_invalid_arguments_result() {
 }
 
 #[tokio::test]
+async fn hook_timeout_preserves_run_data_in_a_synchronous_tool_gate() {
+    let (tool, count) = counting("work");
+    let tool = tool.gate(|_, _| {
+        let data = stonetread_engine::current_run_data().expect("the gate runs in the active run");
+        assert_eq!(data.get::<u32>(), Some(&42));
+        PermissionDecision::Open
+    });
+    let model = ScriptedProvider::new()
+        .then_call("work", json!({}))
+        .then_text("done");
+    let parts = one(&model, agent("a").tool(tool).build().unwrap())
+        .data(stonetread_core::DataMap::new().with(42_u32));
+    let h = Setup::new(1)
+        .settings(|s| s.hook_timeout = Some(Duration::from_secs(5)))
+        .agents(parts)
+        .memory()
+        .await;
+    ran(&h, ask(&thread("t"), "a")).await;
+    assert_eq!(count.get(), 1);
+    model.assert_done();
+}
+
+#[tokio::test]
 async fn a_tool_timeout_remains_unknown_and_the_parallel_limit_bounds_actual_starts() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let active = Arc::new(AtomicUsize::new(0));

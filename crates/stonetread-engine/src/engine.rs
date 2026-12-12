@@ -399,12 +399,7 @@ impl EngineBuilder {
         let inner = Arc::new_cyclic(|engine| Inner {
             collaborators,
             team_cursor: tokio::sync::Mutex::new(String::new()),
-            questions: Questions::new(
-                store.clone(),
-                translator.clone(),
-                may_answer,
-                settings.client_tool_timeout,
-            ),
+            questions: Questions::new(store.clone(), translator.clone(), may_answer, &settings),
             observers: ObserverDispatcher::new(
                 store.clone(),
                 observers,
@@ -690,8 +685,8 @@ impl Engine {
     /// The engine side of api.md `receive`: stores what the output part read from one AG-UI
     /// request, all or nothing. Every message is stored with `by` as its author.
     ///
-    /// The application's `may_answer` is awaited here, in the caller's call and outside any
-    /// run: a slow one makes this call slow and holds no run.
+    /// Each `may_answer` check runs outside a run. If it exceeds `hook_timeout`, the
+    /// entire input is refused before anything is recorded.
     pub async fn receive(
         &self,
         scope: &ExecutionScope,
@@ -854,8 +849,8 @@ impl Engine {
     /// api.md `answer`. Returns the handle of the run that carries on (or reads) the first
     /// answer.
     ///
-    /// The application's `may_answer` is awaited here, in the caller's call and outside any
-    /// run: a slow one makes this call slow and holds no run.
+    /// Each `may_answer` check runs outside a run. If it exceeds `hook_timeout`, the
+    /// entire input is refused before anything is recorded.
     pub async fn answer(
         &self,
         scope: &ExecutionScope,

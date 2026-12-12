@@ -14,11 +14,13 @@ from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Runtime, 
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
-def runtime(store: MemoryStore, provider: ScriptedProvider, action: Tool) -> Runtime:
+def runtime(
+    store: MemoryStore, provider: ScriptedProvider, action: Tool, *, hook_timeout: float | None = None,
+) -> Runtime:
     return Runtime(
         store=store, model_providers=[provider],
         agents=[Agent("assistant", model="scripted", tools=[action])],
-        flush_interval=0.001, handle_signals=False,
+        flush_interval=0.001, handle_signals=False, hook_timeout=hook_timeout,
     )
 
 
@@ -265,7 +267,10 @@ async def test_a_direct_call_has_its_own_arguments_when_reusing_a_context() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restart", [False, True], ids=["same-runtime", "new-runtime"])
 @pytest.mark.parametrize("changed", [None, "arguments", "message", "remember", "open"])
-async def test_resume_rechecks_exact_authorization_terms(changed: str | None, restart: bool) -> None:
+@pytest.mark.parametrize("hook_timeout", [None, 5.0])
+async def test_resume_rechecks_exact_authorization_terms(
+    changed: str | None, restart: bool, hook_timeout: float | None,
+) -> None:
     store = MemoryStore()
     recipient = "team"
     prompt = "Deliver the message?"
@@ -294,7 +299,7 @@ async def test_resume_rechecks_exact_authorization_terms(changed: str | None, re
 
     provider = ScriptedProvider([Call("deliver", {"draft": {"label": "mailing list"}})])
     async with AsyncExitStack() as stack:
-        rt = await stack.enter_async_context(runtime(store, provider, deliver))
+        rt = await stack.enter_async_context(runtime(store, provider, deliver, hook_timeout=hook_timeout))
         result = await (await rt.run("thread", "assistant", requested_by="user:1")).wait()
         assert result.outcome == "interrupted"
         question = result.interrupts[0]
@@ -317,7 +322,7 @@ async def test_resume_rechecks_exact_authorization_terms(changed: str | None, re
             require_approval = False
 
         if restart:
-            rt = await stack.enter_async_context(runtime(store, provider, deliver))
+            rt = await stack.enter_async_context(runtime(store, provider, deliver, hook_timeout=hook_timeout))
         provider.queue(Text("done"))
         resumed = await rt.answer("thread", [Answer.approve(question.id)], by="user:1")
         assert (await resumed.wait()).outcome == "succeeded"

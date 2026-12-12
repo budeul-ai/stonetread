@@ -218,7 +218,12 @@ pub(crate) async fn gate_call(
         let kind = exec.kind.clone();
         let args = exec.args.clone();
         let ctx = cx.clone();
-        let checking = tokio::task::spawn_blocking(move || check(&kind, &args, &ctx));
+        // Blocking workers do not inherit task locals. The Python bridge looks
+        // up the gate's owning runtime in the current run data.
+        let data = live.parts.data.clone();
+        let checking = tokio::task::spawn_blocking(move || {
+            crate::run_loop::RUN_DATA.sync_scope(data, || check(&kind, &args, &ctx))
+        });
         await_gate(live, async {
             checking
                 .await

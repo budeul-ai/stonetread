@@ -60,7 +60,7 @@ let first = meeting.wait().await?;
 let updated = report.snapshot().await?;
 ```
 
-Python에서도 동일한 실행 기록을 사용한다. [Python SDK 예제](../../crates/stonetread-py/README.md)와 [실행 테스트](../../crates/stonetread-py/tests/test_subagents.py)를 참고한다.
+Python에서도 동일한 실행 기록을 사용한다. [Python SDK 예제](https://github.com/budeul-ai/stonetread/blob/main/crates/stonetread-py/README.md)와 [실행 테스트](../../crates/stonetread-py/tests/test_subagents.py)를 참고한다.
 
 ```python
 lead = Agent("lead", model="scripted:lead",
@@ -128,4 +128,4 @@ result = await report.wait()
 
 새 기능은 `Store::team_store`를 구현한 저장소에서 동작한다. MemoryStore는 같은 인스턴스를 공유할 때, MySQL은 여러 프로세스에서 같은 DB를 공유할 때 복구한다. 신규 마이그레이션은 main에 병합한 커밋으로 배포한다. 모든 워커가 새 실행 방식을 지원한 다음 기능을 켠다. 이전 버전으로 돌아가기 전에 새 업무 접수를 중단하고 미완료 업무를 정리한다.
 
-[복수 워커 및 SDK 통합 테스트](../../crates/stonetread/tests/teams.rs) · [저장소 테스트](../../crates/stonetread-store/tests/contract/teams.rs) · [A2A 및 ACP 연동 예제](../../examples/team-interop/README.md)
+[복수 워커 및 SDK 통합 테스트](../../crates/stonetread/tests/teams.rs) · [저장소 테스트](../../crates/stonetread-store/tests/contract/teams.rs) · [A2A 및 ACP 연동 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/team-interop/README.md)
