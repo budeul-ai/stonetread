@@ -264,7 +264,10 @@ async fn tracked_input_checks_the_last_call_id_after_resume(backend: Backend) {
         ErrorCode::InvalidArgument
     );
     input.resume = None;
-    assert!(read(&log, &input).await.unwrap().tool_results.is_empty());
+    assert_eq!(
+        read(&log, &input).await.unwrap().tool_results,
+        Vec::<ClientToolResult>::new()
+    );
     assert_eq!(
         read_submission(log.store.as_ref(), &log.thread, &input)
             .await

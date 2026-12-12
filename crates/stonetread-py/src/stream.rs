@@ -232,12 +232,12 @@ pub(crate) struct TaskSubscription {
 }
 
 impl TaskSubscription {
-    pub(crate) fn open<'py>(
-        py: Python<'py>,
+    pub(crate) fn open(
+        py: Python<'_>,
         facade: Arc<Facade>,
         thread: ThreadId,
         by: Author,
-    ) -> PyResult<Opening<'py, Self>> {
+    ) -> PyResult<Opening<'_, Self>> {
         let state = StreamState::new(None);
         let opening = state.open(
             py,
