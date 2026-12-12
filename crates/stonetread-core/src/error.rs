@@ -14,7 +14,20 @@ use crate::model::ModelError;
 
 /// The codes of api.md's table, one variant each. [`as_str`](Self::as_str) is the upper-case
 /// code that is stored in `st_runs.error_code` and sent in `RUN_ERROR`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::VariantArray,
+)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
 pub enum ErrorCode {
@@ -78,75 +91,18 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code, once each.
-    pub const ALL: &[ErrorCode] = &[
-        Self::InvalidId,
-        Self::ThreadNotFound,
-        Self::RunNotFound,
-        Self::QuestionNotPending,
-        Self::ToolCallNotFound,
-        Self::ThreadArchived,
-        Self::ThreadDeleted,
-        Self::AgentNotFound,
-        Self::AgentSetupFailed,
-        Self::ModelFailed,
-        Self::StoreFailed,
-        Self::TooManySteps,
-        Self::BudgetExceeded,
-        Self::TooManyAttempts,
-        Self::SkillNotFound,
-        Self::ToolsetUnauthorized,
-        Self::ToolsetUnavailable,
-        Self::ToolsetToolChanged,
-        Self::ToolsetAccountChanged,
-        Self::ToolNameConflict,
-        Self::AnswerNotAllowed,
-        Self::RememberNotOffered,
-        Self::InvalidArgument,
-        Self::Internal,
-        Self::ShutDown,
-        Self::ObserverFailed,
-    ];
+    pub const ALL: &[ErrorCode] = <Self as strum::VariantArray>::VARIANTS;
 
     /// The code as it is stored and sent, such as `QUESTION_NOT_PENDING`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidId => "INVALID_ID",
-            Self::ThreadNotFound => "THREAD_NOT_FOUND",
-            Self::RunNotFound => "RUN_NOT_FOUND",
-            Self::QuestionNotPending => "QUESTION_NOT_PENDING",
-            Self::ToolCallNotFound => "TOOL_CALL_NOT_FOUND",
-            Self::ThreadArchived => "THREAD_ARCHIVED",
-            Self::ThreadDeleted => "THREAD_DELETED",
-            Self::AgentNotFound => "AGENT_NOT_FOUND",
-            Self::AgentSetupFailed => "AGENT_SETUP_FAILED",
-            Self::ModelFailed => "MODEL_FAILED",
-            Self::StoreFailed => "STORE_FAILED",
-            Self::TooManySteps => "TOO_MANY_STEPS",
-            Self::BudgetExceeded => "BUDGET_EXCEEDED",
-            Self::TooManyAttempts => "TOO_MANY_ATTEMPTS",
-            Self::SkillNotFound => "SKILL_NOT_FOUND",
-            Self::ToolsetUnauthorized => "TOOLSET_UNAUTHORIZED",
-            Self::ToolsetUnavailable => "TOOLSET_UNAVAILABLE",
-            Self::ToolsetToolChanged => "TOOLSET_TOOL_CHANGED",
-            Self::ToolsetAccountChanged => "TOOLSET_ACCOUNT_CHANGED",
-            Self::ToolNameConflict => "TOOL_NAME_CONFLICT",
-            Self::AnswerNotAllowed => "ANSWER_NOT_ALLOWED",
-            Self::RememberNotOffered => "REMEMBER_NOT_OFFERED",
-            Self::InvalidArgument => "INVALID_ARGUMENT",
-            Self::Internal => "INTERNAL",
-            Self::ShutDown => "SHUT_DOWN",
-            Self::ObserverFailed => "OBSERVER_FAILED",
-        }
+        self.into()
     }
 
     /// The code spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(code: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|known| known.as_str() == code)
+        code.parse().ok()
     }
 }
 

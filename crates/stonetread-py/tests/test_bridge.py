@@ -750,3 +750,38 @@ async def test_a_runtime_in_a_cycle_through_a_hook_is_collected(caplog: pytest.L
     gc.collect()
     assert collected() is None
     await check_stopped(hold, model, run, caplog)
+
+
+@pytest.mark.asyncio
+async def test_result_for_a_closed_caller_loop_does_not_retire_the_home_loop(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A worker loop can disappear while the home loop is still running a hook."""
+    from stonetread import _invoke
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+    delivered = threading.Event()
+    schedule = _invoke.CompletionLoop.call_soon_threadsafe
+
+    def observe(target: _invoke.CompletionLoop, *args: Any, **kwargs: Any) -> None:
+        schedule(target, *args, **kwargs)
+        if target.loop.is_closed():
+            delivered.set()
+
+    monkeypatch.setattr(_invoke.CompletionLoop, "call_soon_threadsafe", observe)
+
+    async def deferred(value: str) -> str:
+        entered.set()
+        await finish.wait()
+        return value
+
+    async def submit() -> None:
+        _native._call_soon(deferred, "late")
+
+    async with home(), asyncio.timeout(5):
+        await asyncio.to_thread(lambda: asyncio.run(submit()))
+        await entered.wait()
+        finish.set()
+        assert await asyncio.to_thread(delivered.wait, 3)
+        assert await _native._call_soon(deferred, "next") == "ok:next"
+        assert "Event loop is closed" not in capsys.readouterr().err

@@ -33,15 +33,29 @@ fn carrying_run(tx: &Tx<'_>, asking: &RunRecord) -> RunRecord {
 
 /// Picks the run that carries the asking run's stopped step on (C1) and moves to it the runs
 /// that were to start after the asking run (C2). `None` only if the asking run is gone.
-pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Option<RunId> {
-    let asking = tx.rows.run(asking)?.clone();
-    let queued = tx
-        .rows
-        .queued_run_of(&asking.agent, asking.requested_by.as_ref())
-        .map(|run| run.run_id.clone());
+pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Result<Option<RunId>> {
+    let Some(asking) = tx.rows.run(asking).cloned() else {
+        return Ok(None);
+    };
+    let queued = if let Some(id) = &asking.request.dispatch_id {
+        tx.rows
+            .runs
+            .iter()
+            .find(|r| {
+                r.run.status == RunStatus::Queued && r.run.request.dispatch_id.as_ref() == Some(id)
+            })
+            .map(|r| r.run.run_id.clone())
+    } else {
+        tx.rows
+            .queued_run_of(&asking.agent, asking.requested_by.as_ref())
+            .map(|run| run.run_id.clone())
+    };
     let picked = if let Some(queued) = queued {
         // C1: the picked run continues the asking run.
-        let run = tx.rows.run_mut(&queued)?;
+        let run = tx
+            .rows
+            .run_mut(&queued)
+            .ok_or_else(crate::dispatch::missing)?;
         run.continues = Some(asking.run_id.clone());
         // storage.md "다른 run 뒤에 시작하는 run": the carrying run waits for nothing (O5).
         run.starts_after = None;
@@ -61,7 +75,20 @@ pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Option<RunId> {
             run.starts_after = Some(picked.clone());
         }
     }
-    Some(picked)
+    if let Some(id) = &asking.request.dispatch_id {
+        let waiting = tx.rows.run_waits(&asking.run_id);
+        let active = &asking.run_id;
+        super::dispatch::change(
+            tx,
+            id,
+            active,
+            crate::dispatch::Change::Continue {
+                next: picked.clone(),
+                waiting,
+            },
+        )?;
+    }
+    Ok(Some(picked))
 }
 
 /// Picks the run that reads an answer to a question that did not wait (C3): the asking run if
@@ -96,7 +123,8 @@ pub(super) fn pick_reader(
     if reader.is_some() {
         return reader;
     }
-    let run = carrying_run(tx, &asking);
+    let mut run = carrying_run(tx, &asking);
+    run.request.dispatch_id = None;
     let run_id = run.run_id.clone();
     tx.add_run(run);
     Some(run_id)
@@ -126,12 +154,19 @@ pub(super) fn cancel_run(
     run_id: &RunId,
     outcome: &mut CancelOutcome,
     news: &mut Vec<ThreadNews>,
-) {
+) -> Result<()> {
     let now = tx.now;
     let scope = tx.scope();
-    let Some(run) = tx.rows.run_mut(run_id) else {
-        return;
+    let Some(run) = tx.rows.run(run_id) else {
+        return Ok(());
     };
+    if let Some(id) = run.request.dispatch_id.clone() {
+        super::dispatch::change(tx, &id, run_id, crate::dispatch::Change::Cancel)?;
+    }
+    let run = tx
+        .rows
+        .run_mut(run_id)
+        .ok_or_else(crate::dispatch::missing)?;
     let run_ref = RunRef::new(scope, run_id.clone());
     match run.status {
         RunStatus::Running => {
@@ -175,6 +210,7 @@ pub(super) fn cancel_run(
             outcome.cancelled_calls.push(call.tool_call_id.clone());
         }
     }
+    Ok(())
 }
 
 /// S5, S6 and S7 for one update, written by `writer`. Whether the call was changed.

@@ -131,6 +131,10 @@ pub(super) fn messages(world: &World, query: &MessageQuery) -> Vec<StoredMessage
                 .run
                 .as_ref()
                 .is_none_or(|run| message.run_id.as_ref() == Some(run))
+                && query
+                    .context_for
+                    .as_ref()
+                    .is_none_or(|key| message.is_read_by(key))
                 && (!query.visible_only || message.visible)
                 && (query.roles.is_empty() || query.roles.contains(&message.role))
         })

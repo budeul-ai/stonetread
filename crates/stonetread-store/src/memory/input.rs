@@ -180,7 +180,7 @@ fn take_answer(
     });
     taken.outcome.answered.push(question.question_id.clone());
     // C1, C2.
-    let carrier = pick_carrier(tx, &question.run_id);
+    let carrier = pick_carrier(tx, &question.run_id)?;
     taken.continue_with(carrier);
     Ok(())
 }
@@ -275,7 +275,7 @@ fn take_tool_result(
         message,
     });
     // C1: a client tool result is carried on like an answer to a blocking question.
-    let carrier = pick_carrier(tx, &asking);
+    let carrier = pick_carrier(tx, &asking)?;
     taken.continue_with(carrier);
     Ok(())
 }

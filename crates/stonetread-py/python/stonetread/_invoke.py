@@ -122,22 +122,25 @@ async def awaited(awaitable: Any) -> Any:
     return await awaitable
 
 
-def resolve(loop: asyncio.AbstractEventLoop, future: asyncio.Future[Any], ok: bool, value: Any) -> None:
-    """Hands a native awaitable's outcome to its loop, from a thread of the bindings' runtime. A
-    closed loop drops it: the program left the loop without waiting for the outcome."""
-    try:
-        loop.call_soon_threadsafe(_settle, future, ok, value)
-    except RuntimeError:
-        pass
+class CompletionLoop:
+    """Deliver to the caller's loop, tolerating a close racing native completion."""
 
+    __slots__ = ("loop",)
 
-def _settle(future: asyncio.Future[Any], ok: bool, value: Any) -> None:
-    if future.done():
-        return  # cancelled meanwhile
-    if ok:
-        future.set_result(value)
-    else:
-        future.set_exception(value)
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+
+    def create_future(self) -> asyncio.Future[Any]:
+        return self.loop.create_future()
+
+    def call_soon_threadsafe(
+        self, callback: Callable[..., Any], *args: Any, context: contextvars.Context | None = None
+    ) -> None:
+        try:
+            self.loop.call_soon_threadsafe(callback, *args, context=context)
+        except RuntimeError:
+            if not self.loop.is_closed():
+                raise
 
 
 def log_wrong_result(f: object, message: str) -> None:

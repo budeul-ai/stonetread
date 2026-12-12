@@ -234,6 +234,7 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
         requested_by,
         messages: request.messages,
         request: StoredRunRequest {
+            dispatch_id: None,
             client_tools: request.client_tools,
             skills: request.skills,
             output_speed: request.output_speed,
@@ -315,6 +316,7 @@ pub(crate) async fn start_continued(inner: &Arc<Inner>, records: Vec<RunRecord>)
 /// `start_run` of a queued run, when this process has room. `record`, when given, is a fresh
 /// read of the run (for `RUN_STARTED`'s `continues`); otherwise the run is read first.
 /// Returns the running run when it started here.
+#[tracing::instrument(name="stonetread.schedule",skip_all,fields(run_id=%run.run_id))]
 pub(crate) async fn try_start(
     inner: &Arc<Inner>,
     run: &RunRef,
@@ -486,7 +488,12 @@ fn spawn_body(
     else {
         return; // Shutdown released the run body.
     };
-    let body = tokio::spawn(async move { body.run(owned).await });
+    let span =
+        tracing::info_span!("stonetread.run",run_id=%run.run_id,attempt,agent=%owned.record.agent);
+    let body = tokio::spawn(tracing::Instrument::instrument(
+        async move { body.run(owned).await },
+        span,
+    ));
     let abort = body.abort_handle();
     // Held across the spawn, so the supervisor forgets the body only after it is recorded.
     let supervising = inner.clone();
@@ -782,6 +789,7 @@ async fn start_next(inner: &Arc<Inner>, scope: &ExecutionScope, mut queued: Vec<
 
 /// Takes over a run whose lease passed, repairs its output, and runs its body here
 /// (runtime.md "담당과 인계").
+#[tracing::instrument(name="stonetread.takeover",skip_all,fields(run_id=%run.run_id))]
 async fn take_over(inner: &Arc<Inner>, run: &RunRef) {
     let Some(_acquiring) = inner.queue.acquire(run) else {
         return;
@@ -890,7 +898,7 @@ async fn taken_over(inner: &Arc<Inner>, record: RunRecord, sent: Instant, place:
         &*inner.translator,
         &record,
         &author,
-        inner.settings.store_write_timeout,
+        &inner.settings,
     )
     .await
     {

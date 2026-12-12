@@ -17,6 +17,8 @@ mod carrying;
 mod clock;
 mod compactor;
 mod context;
+mod dispatch;
+pub use dispatch::DispatchHandle;
 mod engine;
 mod gates;
 mod handle;
@@ -39,6 +41,7 @@ mod takeover;
 #[cfg(feature = "testing")]
 mod testing;
 mod throttle;
+mod tokenizer;
 mod tool_host;
 mod tools;
 mod writer;
@@ -57,5 +60,6 @@ pub use settings::EngineSettings;
 pub use status::WorkerStatus;
 #[cfg(feature = "testing")]
 pub use testing::TestControl;
+pub use tokenizer::TokenCounter;
 #[cfg(feature = "testing")]
 pub use writer::RunPort;

@@ -1,7 +1,6 @@
 //! A POST's wire ID may name work another run performs. Only the request row holds
 //! its proof; per-effect keys point to that row, keeping large history submissions linear.
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -58,7 +57,7 @@ impl ExternalInput {
     }
 }
 
-fn digest_fields(fields: &[&str]) -> String {
+pub(crate) fn digest_fields(fields: &[&str]) -> String {
     let mut digest = Sha256::new();
     for field in fields {
         digest.update(
@@ -68,7 +67,7 @@ fn digest_fields(fields: &[&str]) -> String {
         );
         digest.update(field.as_bytes());
     }
-    hex_digest(digest.finalize())
+    hex::encode(digest.finalize())
 }
 
 impl ExternalReceipt {
@@ -126,15 +125,7 @@ struct Proof {
 /// Digests avoid duplicating potentially private input in the receipt index.
 fn fingerprint(mut value: Value) -> String {
     value.sort_all_objects();
-    hex_digest(Sha256::digest(value.to_string().as_bytes()))
-}
-
-fn hex_digest(bytes: impl IntoIterator<Item = u8>) -> String {
-    let mut hash = String::with_capacity(64);
-    for byte in bytes {
-        let _ = write!(hash, "{byte:02x}");
-    }
-    hash
+    hex::encode(Sha256::digest(value.to_string().as_bytes()))
 }
 
 pub(crate) struct Offered {

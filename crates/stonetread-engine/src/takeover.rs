@@ -53,8 +53,9 @@ pub(crate) async fn read(
     translator: &dyn EventTranslator,
     record: &RunRecord,
     author: &Author,
-    timeout: Duration,
+    settings: &crate::EngineSettings,
 ) -> Result<Repair> {
+    let timeout = settings.store_write_timeout;
     let run = record.run_ref();
     // 1 to 3: the run's events, read back on the base its deltas apply to, and folded.
     let events = run_events(store, record, timeout).await?;
@@ -71,16 +72,16 @@ pub(crate) async fn read(
     .map(|stored| stored.message.id)
     .collect();
     let mut messages = Vec::new();
-    let (mut cut_text, mut cut_reasoning) = (0usize, 0usize);
+    let (mut cut_text, mut cut_reasoning) = (Vec::new(), Vec::new());
     for opened in opened.iter().filter(|opened| !stored.contains(&opened.id)) {
         let unstored = (opened.id.clone(), opened.text.clone());
         if opened.reasoning {
-            cut_reasoning += opened.text.len();
+            cut_reasoning.push(opened.text.as_str());
             if opened.closed {
                 output.unstored_reasoning.push(unstored);
             }
         } else {
-            cut_text += opened.text.len();
+            cut_text.push(opened.text.as_str());
             if opened.closed {
                 output.unstored_text.push(unstored);
             }
@@ -96,6 +97,14 @@ pub(crate) async fn read(
         messages.push(message);
     }
 
+    // A repair knows only the committed output fragments, never the input tokens.
+    let tokenizer = record
+        .agent_snapshot
+        .as_ref()
+        .map(|snapshot| settings.pinned_counter(snapshot, &snapshot.model))
+        .transpose()?
+        .unwrap_or_default();
+    let estimated = tokenizer.usage(0, cut_text, cut_reasoning);
     // Every model call row an earlier attempt left open: a step's, and a compaction's when the
     // owner died during one (storage.md "모델 호출과 압축").
     let model_calls = within_store_deadline(timeout, store.model_calls(&run))
@@ -105,7 +114,7 @@ pub(crate) async fn read(
         .map(|call| ModelCallFinish {
             id: call.id,
             usage: if call.purpose == ModelCallPurpose::Step {
-                estimate(cut_text, cut_reasoning)
+                estimated
             } else {
                 Usage::default()
             },
@@ -200,14 +209,6 @@ fn closing(output: &OutputSoFar) -> Vec<RunEvent> {
         closing.push(RunEvent::StepFinished { name: name.clone() });
     }
     closing
-}
-
-/// The output of a step that went out before it was cut, as tokens: a third of the UTF-8
-/// bytes, rounded up. The input is not known here.
-fn estimate(text_bytes: usize, reasoning_bytes: usize) -> Usage {
-    let tokens = |bytes: usize| u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX);
-    let reasoning = tokens(reasoning_bytes);
-    Usage::new(0, tokens(text_bytes) + reasoning).reasoning_tokens(reasoning)
 }
 
 /// What the read-back events say: the state, the activities, and what was opened and closed.

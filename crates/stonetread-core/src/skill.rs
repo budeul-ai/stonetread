@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -497,15 +496,8 @@ fn fingerprint(body: &str, files: &[SkillFile]) -> String {
             field(&file.text);
         }
     }
-    let mut hex = if plain {
-        String::new()
-    } else {
-        "v2:".to_owned()
-    };
-    for byte in hasher.finalize() {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    let hash = hex::encode(hasher.finalize());
+    if plain { hash } else { format!("v2:{hash}") }
 }
 
 /// What a `SKILL.md` holds.

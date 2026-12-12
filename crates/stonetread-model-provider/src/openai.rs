@@ -1,7 +1,7 @@
-//! A provider for any service that speaks the `OpenAI` chat completions API with streaming.
+//! Streaming OpenAI-compatible Chat Completions and Responses APIs.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -12,8 +12,10 @@ use stonetread_core::model::{
     ModelSpec, ModelStream, Thinking, Usage,
 };
 
-use crate::sse::DataLines;
 use crate::{QWEN_API_KEY, QWEN_BASE_URL};
+
+#[cfg(feature = "openai-responses")]
+mod responses;
 
 const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -25,7 +27,14 @@ const QWEN_DEFAULT_BASE_URL: &str = "https://token-plan.maas.qwencloudapi.com/co
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// A chat completions service.
+#[derive(Clone, Copy, Debug)]
+enum Api {
+    Chat,
+    #[cfg(feature = "openai-responses")]
+    Responses,
+}
+
+/// An OpenAI-compatible provider. Chat Completions is the default protocol.
 ///
 /// A request that fails before any of its response has arrived is sent again, up to
 /// [`max_retries`](Self::max_retries) times, when the failure is one that can pass: the
@@ -37,6 +46,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone)]
 pub struct OpenAiCompatible {
     name: String,
+    api: Api,
     base_url: String,
     api_key: String,
     http: reqwest::Client,
@@ -61,6 +71,7 @@ impl OpenAiCompatible {
             .map_err(|error| ModelError::Config(error.to_string()))?;
         Ok(Self {
             name: name.into(),
+            api: Api::Chat,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key: api_key.into(),
             http,
@@ -69,6 +80,17 @@ impl OpenAiCompatible {
             thinking_field: None,
             models: HashMap::new(),
         })
+    }
+
+    /// Send requests to `/responses` using the typed `async-openai` wire format.
+    /// The provider name stays unchanged. The runtime supplies the whole history,
+    /// so server-side storage is off by default. An explicit `reasoning` extra
+    /// overrides the mapping of `thinking` to medium or no reasoning effort.
+    #[cfg(feature = "openai-responses")]
+    #[must_use]
+    pub fn responses(mut self) -> Self {
+        self.api = Api::Responses;
+        self
     }
 
     /// How many times a request that failed before answering is sent again. Default 2.
@@ -94,7 +116,7 @@ impl OpenAiCompatible {
         self
     }
 
-    fn body(&self, request: &ModelRequest) -> Value {
+    fn params(&self, request: &ModelRequest) -> ModelParams {
         // The model's own spec comes first and the request's settings override it (ModelSpec's
         // doc); a model that always or never thinks is not told whether to.
         let spec = self.models.get(&request.model);
@@ -114,9 +136,14 @@ impl OpenAiCompatible {
             _ => request.params.thinking.or(base.and_then(|p| p.thinking)),
         };
         params.extra = base.map_or_default(|p| p.extra.clone());
+        params.extra.extend(request.params.extra.clone());
+        params
+    }
+
+    fn body(&self, request: &ModelRequest) -> Value {
+        let params = self.params(request);
         // Extra settings go in first, so a setting this crate names always wins.
         let mut body: Map<String, Value> = params.extra;
-        body.extend(request.params.extra.clone());
         body.insert("model".into(), json!(request.model));
         body.insert(
             "messages".into(),
@@ -161,7 +188,12 @@ impl OpenAiCompatible {
     }
 
     async fn send(&self, body: &Value) -> Result<ModelStream, ModelError> {
-        let url = format!("{}/chat/completions", self.base_url);
+        let path = match self.api {
+            Api::Chat => "chat/completions",
+            #[cfg(feature = "openai-responses")]
+            Api::Responses => "responses",
+        };
+        let url = format!("{}/{path}", self.base_url);
         let mut attempt = 0;
         loop {
             let (error, retry_after) = match self
@@ -174,7 +206,7 @@ impl OpenAiCompatible {
             {
                 Ok(response) if response.status().is_success() => {
                     let wait = retry_after(&response);
-                    match start_response(response).await {
+                    match start_response(response, self.api).await {
                         Ok(stream) => return Ok(stream),
                         Err(error) => (error, wait),
                     }
@@ -201,6 +233,7 @@ impl std::fmt::Debug for OpenAiCompatible {
         // The key is left out on purpose.
         f.debug_struct("OpenAiCompatible")
             .field("name", &self.name)
+            .field("api", &self.api)
             .field("base_url", &self.base_url)
             .field("max_retries", &self.max_retries)
             .field("thinking_field", &self.thinking_field)
@@ -227,6 +260,28 @@ pub fn openai() -> Result<OpenAiCompatible, ModelError> {
     Ok(provider)
 }
 
+/// The Responses API at the same endpoint and credentials as [`openai`].
+/// Select it with `openai-responses:<model-id>`.
+///
+/// The `openai-responses` Cargo feature enables this adapter. For a server
+/// with a custom endpoint, opt in on `OpenAiCompatible` directly.
+///
+/// ```no_run
+/// # fn example() -> Result<(), stonetread_core::model::ModelError> {
+/// use stonetread_model_provider::OpenAiCompatible;
+/// let provider = OpenAiCompatible::new("local", "http://localhost:8080/v1", "local")?
+///     .responses()
+///     .max_retries(1);
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "openai-responses")]
+pub fn openai_responses() -> Result<OpenAiCompatible, ModelError> {
+    let mut provider = openai()?.responses();
+    provider.name = "openai-responses".into();
+    Ok(provider)
+}
+
 /// Qwen Cloud, from `QWEN_API_KEY` and, when set, `QWEN_BASE_URL`. The provider is named
 /// `qwen`.
 pub fn qwen_cloud() -> Result<OpenAiCompatible, ModelError> {
@@ -244,7 +299,14 @@ impl ModelProvider for OpenAiCompatible {
     }
 
     fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
-        Box::pin(async move { self.send(&self.body(&request)).await })
+        Box::pin(async move {
+            let body = match self.api {
+                Api::Chat => self.body(&request),
+                #[cfg(feature = "openai-responses")]
+                Api::Responses => responses::body(&request, self.params(&request))?,
+            };
+            self.send(&body).await
+        })
     }
 
     fn model_spec(&self, model: &str) -> Option<ModelSpec> {
@@ -254,7 +316,7 @@ impl ModelProvider for OpenAiCompatible {
 
 /// Inspect the first outcome before publishing anything. A transient first error can
 /// use the request's retry budget; an error after this point cannot replay output.
-async fn start_response(response: reqwest::Response) -> Result<ModelStream, ModelError> {
+async fn start_response(response: reqwest::Response, api: Api) -> Result<ModelStream, ModelError> {
     let media = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -273,7 +335,11 @@ async fn start_response(response: reqwest::Response) -> Result<ModelStream, Mode
             clip(media)
         )));
     }
-    let mut events = read_response(response);
+    let mut events = match api {
+        Api::Chat => read_response(response, ChunkReader::default()),
+        #[cfg(feature = "openai-responses")]
+        Api::Responses => read_response(response, responses::Reader::default()),
+    };
     let first = events
         .next()
         .await
@@ -283,62 +349,35 @@ async fn start_response(response: reqwest::Response) -> Result<ModelStream, Mode
     ))
 }
 
-/// Reads a streaming response into [`ModelEvent`]s.
-fn read_response(response: reqwest::Response) -> ModelStream {
-    let mut bytes = response.bytes_stream();
-    let stream = async_stream::stream! {
-            let mut lines = DataLines::default();
-            let mut reader = ChunkReader::default();
-            'read: while let Some(chunk) = bytes.next().await {
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        yield Err(ModelError::Transport(error.to_string()));
-                        return;
-                    }
-                };
-                for payload in lines.push(&chunk) {
-                    match reader.read_payload(&payload) {
-                        Ok(events) => {
-                            for event in events {
-                                yield Ok(event);
-                            }
-                        }
-                        Err(error) => {
-                            yield Err(error);
-                            return;
-                        }
-                    }
-                    if reader.done {
-                        break 'read;
-                    }
-                }
+/// A provider may publish trailing usage after its finish reason. End only
+/// on its terminal marker or on EOF with a finish reason already received.
+trait EventReader: Send + 'static {
+    fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError>;
+    fn done(&self) -> bool;
+    fn finish(self) -> Option<FinishReason>;
+}
+
+fn read_response(response: reqwest::Response, mut reader: impl EventReader) -> ModelStream {
+    Box::pin(async_stream::try_stream! {
+        let mut lines = crate::sse::payloads(response);
+        while let Some(payload) = lines.next().await {
+            let payload = payload?;
+            if payload.error_event {
+                let (code, message) = read_error(&payload.data);
+                Err(ModelError::Api { status: 200, code, message, request_id: None })?;
             }
-            if !reader.done && let Some(payload) = lines.finish() {
-                match reader.read_payload(&payload) {
-                    Ok(events) => {
-                        for event in events {
-                            yield Ok(event);
-                        }
-                    }
-                    Err(error) => {
-                        yield Err(error);
-                        return;
-                    }
-                }
+            for event in reader.read(&payload.data)? {
+                yield event;
             }
-            match reader.finish {
-                Some(reason) => yield Ok(ModelEvent::Finish(reason)),
-                // No finish reason and no end marker: the connection closed mid-answer.
-                None if !reader.done => {
-                    yield Err(ModelError::Transport(
-                        "the response ended before the model finished".into(),
-                    ));
-                }
-                None => yield Ok(ModelEvent::Finish(FinishReason::Stop)),
+            if reader.done() {
+                break;
             }
-    };
-    Box::pin(stream)
+        }
+        let reason = reader.finish().ok_or_else(|| ModelError::Transport(
+            "the response ended before the model finished".into(),
+        ))?;
+        yield ModelEvent::Finish(reason);
+    })
 }
 
 fn wire_message(message: &ChatMessage) -> Value {
@@ -377,15 +416,20 @@ fn wire_message(message: &ChatMessage) -> Value {
 }
 
 fn retry_after(response: &reqwest::Response) -> Option<Duration> {
-    let seconds: u64 = response
+    let value = response
         .headers()
-        .get("retry-after")?
+        .get(reqwest::header::RETRY_AFTER)?
         .to_str()
-        .ok()?
-        .trim()
-        .parse()
         .ok()?;
-    Some(Duration::from_secs(seconds))
+    retry_delay(value.trim(), SystemTime::now())
+}
+
+fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let deadline = httpdate::parse_http_date(value).ok()?;
+    Some(deadline.duration_since(now).unwrap_or_default())
 }
 
 async fn api_error(response: reqwest::Response) -> ModelError {
@@ -459,22 +503,6 @@ struct ChunkReader {
 }
 
 impl ChunkReader {
-    fn read_payload(
-        &mut self,
-        payload: &crate::sse::Payload,
-    ) -> Result<Vec<ModelEvent>, ModelError> {
-        if payload.error_event {
-            let (code, message) = read_error(&payload.data);
-            return Err(ModelError::Api {
-                status: 200,
-                code,
-                message,
-                request_id: None,
-            });
-        }
-        self.read(&payload.data)
-    }
-
     fn tool_index(&self, index: Option<u32>, id: Option<&str>) -> Result<u32, ModelError> {
         let known = id.and_then(|id| {
             self.started
@@ -509,6 +537,17 @@ impl ChunkReader {
         Err(ModelError::Protocol(
             "a tool call fragment has no unambiguous index or ID".into(),
         ))
+    }
+}
+
+impl EventReader for ChunkReader {
+    fn done(&self) -> bool {
+        self.done
+    }
+
+    fn finish(self) -> Option<FinishReason> {
+        self.finish
+            .or_else(|| self.done.then_some(FinishReason::Stop))
     }
 
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError> {
@@ -678,6 +717,22 @@ mod tests {
     use stonetread_core::model::{ModelParams, ToolCallRequest, ToolSpec};
 
     use super::*;
+
+    #[test]
+    fn retry_after_accepts_delta_seconds_and_http_dates() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let delay = Duration::from_secs(8);
+        assert_eq!(retry_delay("8", now), Some(delay));
+        assert_eq!(
+            retry_delay(&httpdate::fmt_http_date(now + delay), now),
+            Some(delay)
+        );
+        assert_eq!(
+            retry_delay(&httpdate::fmt_http_date(now - delay), now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_delay("tomorrow", now), None);
+    }
 
     fn read_all(payloads: &[&str]) -> (Vec<ModelEvent>, ChunkReader) {
         let mut reader = ChunkReader::default();

@@ -58,7 +58,7 @@ StoneTread 어댑터의 JavaScript 검증은 `crates/stonetread-agui/tests/js/`�
 | 같은 `AbstractAgent`에서 run과 connect를 겹침 | 두 스트림이 메시지 목록을 각자 갱신해 서로 덮어썼다. 먼저 `detachActiveRun()`을 호출하면 구독이 해제되고 이전까지 받은 일부 텍스트가 남는다. | 13a–13b |
 | `copilotkit.runAgent()`와 `copilotkit.connectAgent()` | CopilotKit Core는 run 전에 기존 구독을 끊는다. 이후 구독을 재개하는 것은 앱의 일이다. thread에 처음 연결할 때 메시지와 상태를 초기화하며, 검증 오류는 `onError`로 전달했다. | 13c–13e |
 
-[StoneTread의 추가 입력 설계](../design/mid-run-input.md)는 `POST /messages`로 입력을 받고 이미 열린 스트림으로 전달한다. 검증용 `ThreadAgent`는 `stonetread.message`를 받으면 `onCustomEvent`에서 갱신한 메시지 목록을 반환한다. 열린 스트림 도중 `addMessage()`로 직접 추가했을 때는 이후 이벤트가 목록을 덮어썼다. `real/r05-message-during-a-run.mjs`와 `real/r12-question-card.mjs`에서 동작을 확인했다.
+[StoneTread의 추가 입력 설계](../design/scheduling.md)는 `POST /messages`로 입력을 받고 이미 열린 스트림으로 전달한다. 검증용 `ThreadAgent`는 `stonetread.message`를 받으면 `onCustomEvent`에서 갱신한 메시지 목록을 반환한다. 열린 스트림 도중 `addMessage()`로 직접 추가했을 때는 이후 이벤트가 목록을 덮어썼다. `real/r05-message-during-a-run.mjs`와 `real/r12-question-card.mjs`에서 동작을 확인했다.
 
 ## 승인과 질문 답변 {#16-remember-in-resume}
 

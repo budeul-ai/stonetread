@@ -13,7 +13,19 @@ use crate::question::{Interrupt, PendingQuestion};
 use crate::tool::ToolCall;
 
 /// Where a run stands, as SQL's `st_runs.status` spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     /// Waiting its turn.
@@ -36,30 +48,13 @@ impl RunStatus {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Interrupted => "interrupted",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::Merged => "merged",
-        }
+        self.into()
     }
 
     /// The status spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "queued" => Self::Queued,
-            "running" => Self::Running,
-            "interrupted" => Self::Interrupted,
-            "succeeded" => Self::Succeeded,
-            "failed" => Self::Failed,
-            "cancelled" => Self::Cancelled,
-            "merged" => Self::Merged,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 
     /// Whether the run is over: everything but queued and running.
@@ -246,6 +241,9 @@ impl RunRequest {
 /// start the run or carry it on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredRunRequest {
+    /// Present only on dedicated dispatch runs and their blocking continuations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<crate::MessageId>,
     /// Tools the client runs, as given for this run. `None`: not given, so the run takes the
     /// client tools of the run it continues; `Some(empty)`: it offers none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,6 +632,7 @@ mod tests {
     #[test]
     fn a_stored_run_request_round_trips_through_json_in_its_stored_shape() {
         let request = StoredRunRequest {
+            dispatch_id: None,
             client_tools: Some(vec![
                 ToolSpec::builder("open_project")
                     .description("Open a project.")

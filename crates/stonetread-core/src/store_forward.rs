@@ -36,6 +36,9 @@ macro_rules! forward_store_methods {
                 request: $crate::NewRun,
                 plan: $crate::EventPlan<'a>,
             ) -> $crate::StoreFuture<'a, $crate::RunRequested>;
+            fn dispatch_input<'a>(&'a self,input:$crate::ThreadInput,routes: ::std::collections::BTreeMap<$crate::MessageId,$crate::DispatchPlan>,events:$crate::EventPlan<'a>) -> $crate::StoreFuture<'a,$crate::InputOutcome>;
+            fn record_dispatch<'a>(&'a self,thread:&'a $crate::ThreadId,message:$crate::Message,dispatch:$crate::DispatchPlan,events:$crate::EventPlan<'a>) -> $crate::StoreFuture<'a,$crate::DispatchAdmission>;
+            fn dispatch_snapshot<'a>(&'a self,thread:&'a $crate::ThreadId,message:&'a $crate::MessageId) -> $crate::StoreFuture<'a,$crate::DispatchSnapshot>;
             fn accept_external_message<'a>(
                 &'a self,
                 request: $crate::ExternalMessageAdmission,

@@ -34,6 +34,9 @@ async fn start_in(tx: &mut Tx, run: &RunRef, start: RunStartWrite) -> Res<StartO
     if let Some(why) = why_not_startable(tx, &found.run, found.id).await? {
         return Ok(StartOutcome::NotStartable(why));
     }
+    if let Some(id) = &found.run.request.dispatch_id {
+        super::dispatch::change(tx, id, &found.run.run_id, crate::dispatch::Change::Start).await?;
+    }
     // O1: where the run's events begin, whether the start writes one or not.
     let first_event_seq = tx.scope.last_event_seq + 1;
     tx.append_events(Some(found.id), start.run_started).await?;

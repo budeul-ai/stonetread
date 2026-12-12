@@ -112,6 +112,9 @@ pub(super) struct ScopeRows {
     pub(super) conversation: Option<ConversationRow>,
     pub(super) admission: Option<[u8; 32]>,
     pub(super) standalone_purged: bool,
+    pub(super) dispatches: std::sync::Arc<
+        BTreeMap<stonetread_core::MessageId, std::sync::Arc<crate::dispatch::Record>>,
+    >,
     pub(super) receipts: std::sync::Arc<BTreeMap<String, crate::receipt::Entry>>,
     pub(super) last_message_seq: u64,
     pub(super) last_event_seq: u64,
@@ -341,6 +344,7 @@ impl ScopeRows {
             conversation,
             admission: None,
             standalone_purged: false,
+            dispatches: std::sync::Arc::default(),
             receipts: std::sync::Arc::default(),
             last_message_seq: 0,
             last_event_seq: 0,
@@ -485,6 +489,7 @@ impl ScopeRows {
         self.runs.iter().map(|row| &row.run).find(|run| {
             run.status == RunStatus::Queued
                 && run.agent == *agent
+                && run.request.dispatch_id.is_none()
                 && run.requested_by.as_ref() == requester
         })
     }

@@ -6,10 +6,12 @@
 
 #[cfg(feature = "mysql")]
 pub use crate::MysqlStore;
+#[cfg(feature = "openai-responses")]
+pub use crate::openai_responses;
 pub use crate::{
     AcceptedMessage, Agent, AgentKey, AgentResolver, Answer, Author, ClientToolResult, Compaction,
     ContextAddition, ContextError, ContextPolicy, ContextSource, ErrorCode, ExecutionScope,
-    ExternalMessage, FinishedRun, GateDecision, GateError, Grant, GrantQuery, Instruction,
+    ExternalMessage, FinishedRun, GateDecision, GateError, Grant, GrantQuery, Input, Instruction,
     Interrupt, MemoryStore, Message, MessageId, ModelSpec, NewGrant, ObserverError, Outcome,
     OutputSpeed, PendingQuestion, PermissionDecision, Question, QuestionId, QuestionKind, Received,
     RecentRuns, Remember, ResolveError, RunHandle, RunId, RunObserver, RunRef, RunRequest,
@@ -18,5 +20,9 @@ pub use crate::{
     ToolError, ToolEvent, ToolResult, load_skills_from_dir, openai, qwen_cloud, shutdown_signal,
     tool,
 };
+pub use crate::{
+    DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
+};
 pub use crate::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
+pub use crate::{agent_resolver_fn, context_source_fn, run_observer_fn};
 pub use futures::future::BoxFuture;

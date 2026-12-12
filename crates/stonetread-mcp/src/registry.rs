@@ -6,10 +6,12 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use lru::LruCache;
+use moka::future::Cache;
 use rmcp::model::Tool;
 
 use crate::connect::{Conn, Http, http_client};
@@ -83,9 +85,7 @@ pub(crate) struct ListEntry {
 
 struct LastEntry {
     entry: ListEntry,
-    kept_at: Instant,
-    /// When it was last kept or used, as a count: the smallest goes first.
-    used: u64,
+    kept_at: tokio::time::Instant,
 }
 
 impl ListEntry {
@@ -144,23 +144,32 @@ pub(crate) struct Registry {
     /// answer ("규칙", "서버가 답이 없어도 run은 시작한다"). Keyed like the clients: a list is
     /// never handed to another credential, also not one the server called public.
     /// One process's memory, as the design says.
-    last_lists: Mutex<HashMap<(ClientKey, Chosen), LastEntry>>,
+    last_lists: Mutex<LruCache<(ClientKey, Chosen), LastEntry>>,
+    /// Coordinate simultaneous misses for one credential, selection and timeout only.
+    /// No list is retained here. Our two bounded stores control freshness and fallback.
+    reads: Cache<(ClientKey, Chosen, Duration), ListEntry>,
     fingerprint_keys: (RandomState, RandomState),
     /// The task that prunes on a timer, in the runtime that last made a slot.
     pruner: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Counts uses of last lists, for dropping the one used longest ago.
-    uses: AtomicU64,
 }
 
-static REGISTRY: LazyLock<Registry> = LazyLock::new(|| Registry {
-    http: http_client(),
-    clients: Mutex::default(),
-    lists: Mutex::default(),
-    last_lists: Mutex::default(),
-    fingerprint_keys: (RandomState::new(), RandomState::new()),
-    pruner: Mutex::default(),
-    uses: AtomicU64::new(0),
-});
+static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
+
+impl Registry {
+    fn new() -> Self {
+        Self {
+            http: http_client(),
+            clients: Mutex::default(),
+            lists: Mutex::default(),
+            last_lists: Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_LAST_LISTS).expect("nonzero last-list limit"),
+            )),
+            reads: Cache::new(0),
+            fingerprint_keys: (RandomState::new(), RandomState::new()),
+            pruner: Mutex::default(),
+        }
+    }
+}
 
 /// The process's registry.
 pub(crate) fn registry() -> &'static Registry {
@@ -240,19 +249,64 @@ impl Registry {
 
     /// A fresh list for this credential, as `chosen` cuts it: its own, or a public one for the
     /// server.
-    pub(crate) fn fresh_list(&self, key: &ClientKey, chosen: &Chosen) -> Option<ListEntry> {
+    fn fresh_list(&self, key: &ClientKey, chosen: &Chosen) -> Option<ListEntry> {
+        let private = ListKey::Private(key.clone(), chosen.clone());
         let lists = lock(&self.lists);
-        let public = ListKey::Public {
-            url: key.account.url.clone(),
-            headers: key.account.headers.clone(),
-            client_info: key.account.client_info.clone(),
-            chosen: chosen.clone(),
-        };
-        [ListKey::Private(key.clone(), chosen.clone()), public]
-            .iter()
-            .filter_map(|list_key| lists.get(list_key))
-            .find(|entry| entry.is_fresh())
+        lists
+            .get(&private)
+            .filter(|entry| entry.is_fresh())
+            .or_else(|| {
+                let public = ListKey::Public {
+                    url: key.account.url.clone(),
+                    headers: key.account.headers.clone(),
+                    client_info: key.account.client_info.clone(),
+                    chosen: chosen.clone(),
+                };
+                lists.get(&public).filter(|entry| entry.is_fresh())
+            })
             .cloned()
+    }
+
+    /// Share an in-flight list read, never a credential callback or a tool call. A cancelled
+    /// reader lets a waiter take over. Each waiter still handles a refusal with its own resolver.
+    pub(crate) async fn list_or_read<F, Fut>(
+        &self,
+        key: &ClientKey,
+        chosen: &Chosen,
+        timeout: Duration,
+        read: F,
+    ) -> Result<ListEntry, Failure>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<ListEntry, Failure>>,
+    {
+        // A shared public list becomes this credential's last list too.
+        let cached = || {
+            self.fresh_list(key, chosen)
+                .inspect(|entry| self.keep_last_list(key, chosen, entry))
+        };
+        if let Some(entry) = cached() {
+            return Ok(entry);
+        }
+        let result = self
+            .reads
+            .entry((key.clone(), chosen.clone(), timeout))
+            .or_try_insert_with(async {
+                // Another worker may have finished between the lookup and this election.
+                if let Some(entry) = cached() {
+                    return Ok(entry);
+                }
+                read().await
+            })
+            .await
+            .map_err(Arc::unwrap_or_clone)?;
+        // Moka's is_fresh means this caller ran the loader. Only that caller may use a
+        // zero-TTL response. Other callers read independently if the list already expired.
+        if result.is_fresh() || result.value().is_fresh() {
+            Ok(result.into_value())
+        } else {
+            read().await
+        }
     }
 
     /// Keeps a list just read: while fresh, for everyone when the server called it public,
@@ -275,8 +329,14 @@ impl Registry {
             ListKey::Private(key.clone(), chosen.clone())
         };
         let mut lists = lock(&self.lists);
-        lists.retain(|_, other| other.is_fresh());
-        lists.insert(list_key, entry.clone());
+        if entry.is_fresh() {
+            if lists.len() >= MAX_KEPT_LISTS && !lists.contains_key(&list_key) {
+                lists.retain(|_, other| other.is_fresh());
+            }
+            lists.insert(list_key, entry.clone());
+        } else {
+            lists.remove(&list_key);
+        }
         if lists.len() > MAX_KEPT_LISTS
             && let Some(oldest) = lists
                 .iter()
@@ -290,35 +350,24 @@ impl Registry {
     }
 
     /// Makes `entry` this credential's last list.
-    pub(crate) fn keep_last_list(&self, key: &ClientKey, chosen: &Chosen, entry: &ListEntry) {
-        let used = self.uses.fetch_add(1, Ordering::Relaxed);
-        let mut last_lists = lock(&self.last_lists);
-        last_lists.insert(
-            (key.clone(), chosen.clone()),
-            LastEntry {
-                entry: entry.clone(),
-                kept_at: Instant::now(),
-                used,
-            },
-        );
-        if last_lists.len() > MAX_LAST_LISTS
-            && let Some(unused) = last_lists
-                .iter()
-                .min_by_key(|(_, last)| last.used)
-                .map(|(unused, _)| unused.clone())
-        {
-            last_lists.remove(&unused);
-        }
+    fn keep_last_list(&self, key: &ClientKey, chosen: &Chosen, entry: &ListEntry) {
+        let last = LastEntry {
+            entry: entry.clone(),
+            kept_at: tokio::time::Instant::now(),
+        };
+        lock(&self.last_lists).put((key.clone(), chosen.clone()), last);
     }
 
-    /// The last list this credential read, unless it is older than a day.
+    /// The last list this credential read, unless it is older than a day. A fallback
+    /// lookup changes eviction order but does not extend the maximum age.
     pub(crate) fn last_list(&self, key: &ClientKey, chosen: &Chosen) -> Option<ListEntry> {
+        let key = (key.clone(), chosen.clone());
         let mut last_lists = lock(&self.last_lists);
-        let last = last_lists.get_mut(&(key.clone(), chosen.clone()))?;
+        let last = last_lists.get(&key)?;
         if last.kept_at.elapsed() >= LAST_LIST_MAX_AGE {
+            last_lists.pop(&key);
             return None;
         }
-        last.used = self.uses.fetch_add(1, Ordering::Relaxed);
         Some(last.entry.clone())
     }
 
@@ -364,11 +413,10 @@ mod tests {
         assert!(a != registry.client_key(&account("x"), None));
     }
 
-    /// One process serving many users keeps a bounded number of lists. (Every
-    /// test of this binary shares the registry, so only the upper bound is checked.)
+    /// One process serving many users keeps a bounded number of lists.
     #[test]
     fn the_kept_lists_and_last_lists_are_bounded() {
-        let registry = registry();
+        let registry = Registry::new();
         let entry = ListEntry::new(Vec::new(), 0, "2026-07-28".into(), Duration::from_mins(5));
         for user in 0..MAX_LAST_LISTS + 50 {
             let key = registry.client_key(&account("x"), Some(&format!("tok-{user}")));
@@ -383,6 +431,66 @@ mod tests {
         assert!(registry.last_list(&newest, &None).is_some());
         let first = registry.client_key(&account("x"), Some("tok-0"));
         assert!(registry.last_list(&first, &None).is_none());
+    }
+
+    #[test]
+    fn using_a_fallback_changes_which_last_list_is_evicted() {
+        let registry = Registry::new();
+        let key = |i| registry.client_key(&account(&format!("user-{i}")), None);
+        let entry = ListEntry::new(Vec::new(), 0, "2026-07-28".into(), Duration::ZERO);
+        for i in 0..MAX_LAST_LISTS {
+            registry.keep_list(&key(i), &None, &entry, false);
+        }
+        assert_eq!(registry.counts(), (0, MAX_LAST_LISTS));
+        assert!(registry.last_list(&key(0), &None).is_some());
+        registry.keep_list(&key(MAX_LAST_LISTS), &None, &entry, false);
+        assert!(registry.last_list(&key(0), &None).is_some());
+        assert!(registry.last_list(&key(1), &None).is_none());
+        assert_eq!(registry.counts(), (0, MAX_LAST_LISTS));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn using_a_fallback_does_not_renew_its_age() {
+        let registry = Registry::new();
+        let key = registry.client_key(&account("a"), None);
+        let entry = ListEntry::new(Vec::new(), 0, "2026-07-28".into(), Duration::ZERO);
+        registry.keep_list(&key, &None, &entry, false);
+        let tick = Duration::from_millis(1);
+        tokio::time::advance(LAST_LIST_MAX_AGE.saturating_sub(tick)).await;
+        assert!(registry.last_list(&key, &None).is_some());
+        tokio::time::advance(tick).await;
+        assert!(registry.last_list(&key, &None).is_none());
+        assert_eq!(registry.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_waiter_takes_over_a_cancelled_read_and_a_shorter_timeout_does_not_wait() {
+        let registry = Registry::new();
+        let key = registry.client_key(&account("a"), None);
+        let long = Duration::from_secs(30);
+        let short = Duration::from_secs(1);
+        let mut first = Box::pin(registry.list_or_read(&key, &None, long, std::future::pending));
+        assert!(futures::poll!(&mut first).is_pending());
+
+        let read = || async { Ok(ListEntry::new(Vec::new(), 0, "revision".into(), long)) };
+        let mut second = Box::pin(registry.list_or_read(&key, &None, long, read));
+        assert!(futures::poll!(&mut second).is_pending());
+        let different = registry.list_or_read(&key, &None, short, read);
+        assert!(
+            tokio::time::timeout(short, different)
+                .await
+                .expect("separate timeout")
+                .is_ok()
+        );
+        drop(first);
+        assert!(
+            tokio::time::timeout(short, second)
+                .await
+                .expect("reader handoff")
+                .is_ok()
+        );
+        registry.reads.run_pending_tasks().await;
+        assert_eq!(registry.reads.entry_count(), 0);
     }
 
     /// A process that stops calling still drops its idle clients.
@@ -401,7 +509,7 @@ mod tests {
 
     #[test]
     fn lists_are_kept_as_each_toolset_chooses_them() {
-        let registry = registry();
+        let registry = Registry::new();
         let key = registry.client_key(&account("chosen"), Some("tok"));
         let ttl = Duration::from_mins(5);
         let all = ListEntry::new(Vec::new(), 3, "2026-07-28".into(), ttl);

@@ -12,6 +12,12 @@ mod expand;
 /// The function is replaced by `fn name() -> stonetread::Tool` with the same visibility, and a
 /// struct `{Name}Args` of the arguments is written beside it.
 ///
+/// For a custom object, supply a single `input: Input<T>` or `Input(args): Input<T>`
+/// after the optional context. Derive `serde::Deserialize` and `schemars::JsonSchema`
+/// on `T`. The schema of `T` describes the whole object, the gate receives `&T`,
+/// and no `{Name}Args` is generated. Add `#[serde(deny_unknown_fields)]` to objects
+/// that should reject extra fields. Use deterministic defaults, including on resume.
+///
 /// Options, combinable: `#[tool(approval)]`, `#[tool(gate = path)]`, `#[tool(idempotent)]`.
 ///
 /// - **The description** is the doc comment's lines joined, trimmed. A line written as

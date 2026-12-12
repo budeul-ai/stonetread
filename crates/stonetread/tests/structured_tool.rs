@@ -1,0 +1,293 @@
+//! A user-defined input must have the same shape at registration, gate and execution.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::{Arc, Mutex};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use stonetread::prelude::*;
+use stonetread::testing::{ScriptedProvider, tool_context};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Note,
+    MeetingMinutes,
+}
+
+fn default_limit() -> u8 {
+    5
+}
+
+// Serde can impose a restriction that a JSON schema alone does not express.
+fn nonblank<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let text = String::deserialize(de)?;
+    if text.trim().is_empty() {
+        return Err(serde::de::Error::custom("expected non-blank text"));
+    }
+    Ok(text)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Filter {
+    /// Maximum number of documents.
+    #[serde(default = "default_limit")]
+    #[schemars(range(min = 1, max = 10))]
+    limit: u8,
+    #[serde(deserialize_with = "nonblank")]
+    #[schemars(with = "String")]
+    query: String,
+}
+
+// The type name can match the one that a simple #[tool] would have generated.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SearchArgs {
+    filters: Vec<Filter>,
+    #[serde(rename = "documentKind")]
+    kind: Kind,
+    page: Option<String>,
+}
+
+type Calls = Arc<Mutex<Vec<(&'static str, u8)>>>;
+
+fn search_gate(args: &SearchArgs, cx: &ToolContext) -> PermissionDecision {
+    let limit = args.filters.first().map_or(0, |filter| filter.limit);
+    cx.data::<Calls>().lock().unwrap().push(("gate", limit));
+    PermissionDecision::approval(format!("Read {limit} documents?"))
+}
+
+/// Find matching documents.
+#[tool(idempotent, gate = search_gate)]
+async fn search(cx: &ToolContext, Input(args): Input<SearchArgs>) -> ToolResult<String> {
+    let filter = args
+        .filters
+        .first()
+        .ok_or_else(|| ToolError::new("missing filter"))?;
+    cx.data::<Calls>()
+        .lock()
+        .unwrap()
+        .push(("body", filter.limit));
+    let kind = match args.kind {
+        Kind::Note => "notes",
+        Kind::MeetingMinutes => "minutes",
+    };
+    Ok(format!(
+        "{kind}:{}:{}:{}",
+        args.page.unwrap_or_default(),
+        filter.query,
+        filter.limit
+    ))
+}
+
+/// A scalar cannot supply a tool's object schema.
+#[tool]
+async fn scalar(input: Input<u32>) -> ToolResult<String> {
+    Ok(input.0.to_string())
+}
+
+fn args() -> Value {
+    json!({"filters":[{"query":"서울"}],"documentKind":"meeting_minutes"})
+}
+
+#[test]
+fn the_object_schema_is_flat_and_nested_refs_keep_their_root() {
+    let tool = search();
+    let schema = tool.input_schema();
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["filters"]["items"]["$ref"],
+        "#/$defs/Filter"
+    );
+    let limit = &schema["$defs"]["Filter"]["properties"]["limit"];
+    assert_eq!(limit["description"], "Maximum number of documents.");
+    assert_eq!(limit["default"], 5);
+    assert_eq!(limit["maximum"], 10);
+    assert!(tool.is_idempotent());
+    assert!(tool.check_arguments(&args()).is_ok());
+    assert!(
+        Agent::builder("agent")
+            .model("demo")
+            .tool(scalar)
+            .build()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn malformed_inputs_never_reach_a_gate_or_body() {
+    let tool = search();
+    let calls = Calls::default();
+    let cx = tool_context("assistant").data(calls.clone()).build();
+    for (input, path) in [
+        (
+            json!({"filters":[{"query":"a","limit":11}],"documentKind":"note"}),
+            "/filters/0/limit",
+        ),
+        (
+            json!({"filters":[{"query":"a","limit":300}],"documentKind":"note"}),
+            "/filters/0/limit",
+        ),
+        (
+            json!({"filters":[{"query":"a","limit":null}],"documentKind":"note"}),
+            "/filters/0/limit",
+        ),
+        (
+            json!({"filters":[{"query":"a","extra":2}],"documentKind":"note"}),
+            "/filters/0",
+        ),
+        (
+            json!({"filters":[],"documentKind":"other"}),
+            "/documentKind",
+        ),
+        (
+            json!({"filters":[{"query":"ok"},{"query":" "}],"documentKind":"note"}),
+            "filters[1].query",
+        ),
+        (json!(null), "type"),
+    ] {
+        let error = tool.check_arguments(&input).unwrap_err();
+        assert!(error.message().contains(path), "{error}");
+        assert!(matches!(
+            tool.check(&input, &cx),
+            PermissionDecision::Deny(_)
+        ));
+        let direct = tool.call(cx.clone(), input).await.unwrap_err();
+        assert_eq!(direct.message(), error.message());
+    }
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_valid_input_applies_the_same_default_to_the_gate_and_body() {
+    let tool = search();
+    let calls = Calls::default();
+    let cx = tool_context("assistant").data(calls.clone()).build();
+    let mut input = args();
+    input["page"] = Value::Null;
+    assert_eq!(
+        tool.check(&input, &cx),
+        PermissionDecision::approval("Read 5 documents?")
+    );
+    assert_eq!(
+        tool.call(cx, input).await.unwrap().content,
+        "minutes::서울:5"
+    );
+    assert_eq!(*calls.lock().unwrap(), [("gate", 5), ("body", 5)]);
+}
+
+async fn runtime(
+    store: MemoryStore,
+    model: ScriptedProvider,
+    calls: Calls,
+    tool: Tool,
+) -> stonetread::Result<Runtime> {
+    Runtime::builder()
+        .store(store)
+        .model_provider(model)
+        .data(calls)
+        .agent(
+            Agent::builder("assistant")
+                .model("scripted")
+                .tool(tool)
+                .build()?,
+        )
+        .build()
+        .await
+}
+
+#[tokio::test]
+async fn the_model_can_repair_a_bad_field_and_resume_after_restart() -> stonetread::Result<()> {
+    let store = MemoryStore::new();
+    let calls = Calls::default();
+    let mut bad = args();
+    bad["filters"][0]["limit"] = json!(11);
+    let model = ScriptedProvider::new()
+        .then_call("search", bad)
+        .then_call("search", args())
+        .then_text("done");
+    let thread = ThreadId::generate();
+    let who = Author::user("sam");
+    let rt = runtime(store.clone(), model.clone(), calls.clone(), search()).await?;
+    let run = rt
+        .run(
+            RunRequest::new(&thread, "assistant")
+                .message(Message::user("search").author(who.clone())),
+        )
+        .await?;
+    let Outcome::Interrupted(asks) = run.wait().await?.outcome else {
+        panic!("expected approval")
+    };
+    assert_eq!(asks.len(), 1);
+    assert!(
+        model.requests()[1]
+            .messages()
+            .iter()
+            .any(|m| m.text().contains("/filters/0/limit"))
+    );
+    assert_eq!(*calls.lock().unwrap(), [("gate", 5)]);
+    rt.shutdown().await;
+
+    let reopened = runtime(store, model.clone(), calls.clone(), search()).await?;
+    let resumed = reopened
+        .answer(&thread, [Answer::approve(&asks[0].id)], &who)
+        .await?;
+    assert_eq!(resumed.wait().await?.text(), "done");
+    assert!(
+        model.requests()[2]
+            .messages()
+            .iter()
+            .any(|m| m.text().contains("minutes::서울:5"))
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [("gate", 5), ("gate", 5), ("body", 5)]
+    );
+    reopened.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_approval_for_a_previous_schema_cannot_execute_the_new_dto() -> stonetread::Result<()> {
+    let previous = Tool::builder("search")
+        .description("Find matching documents.")
+        .input_schema(json!({"type":"object","properties":{"filters":{"type":"array"},"documentKind":{"type":"string"}}}))
+        .function(|_cx,_args|async {Ok::<_,ToolError>("old search")})
+        .approval();
+    let store = MemoryStore::new();
+    let calls = Calls::default();
+    let model = ScriptedProvider::new()
+        .then_call("search", args())
+        .then_text("done");
+    let thread = ThreadId::generate();
+    let who = Author::user("sam");
+    let old = runtime(store.clone(), model.clone(), calls.clone(), previous).await?;
+    let run = old
+        .run(
+            RunRequest::new(&thread, "assistant")
+                .message(Message::user("search").author(who.clone())),
+        )
+        .await?;
+    let Outcome::Interrupted(asks) = run.wait().await?.outcome else {
+        panic!("expected approval")
+    };
+    old.shutdown().await;
+
+    let new = runtime(store, model.clone(), calls.clone(), search()).await?;
+    let resumed = new
+        .answer(&thread, [Answer::approve(&asks[0].id)], &who)
+        .await?;
+    assert_eq!(resumed.wait().await?.outcome, Outcome::Succeeded);
+    assert!(model.requests()[1].messages().iter().any(|m| {
+        m.text()
+            .contains("tool changed after the call was approved")
+    }));
+    assert_eq!(calls.lock().unwrap().len(), 0);
+    new.shutdown().await;
+    model.assert_done();
+    Ok(())
+}

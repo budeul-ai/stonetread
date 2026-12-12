@@ -6,6 +6,7 @@
 //! half-way works on a copy of the one thread it touches (see `state`) and keeps the copy only
 //! when it succeeds. There are no background tasks.
 
+mod dispatch;
 mod grants;
 mod input;
 mod own;
@@ -106,6 +107,82 @@ impl Store for MemoryStore {
         Box::pin(async move {
             crate::checks::new_run(&request)?;
             self.with(|world, now| request::request_run(world, now, request, plan))
+        })
+    }
+
+    fn dispatch_input<'a>(
+        &'a self,
+        input: ThreadInput,
+        routes: std::collections::BTreeMap<
+            stonetread_core::MessageId,
+            stonetread_core::DispatchPlan,
+        >,
+        events: EventPlan<'a>,
+    ) -> StoreFuture<'a, InputOutcome> {
+        Box::pin(async move {
+            crate::checks::input(&input)?;
+            input.scope.validate_conversation()?;
+            self.with(|world, now| {
+                let scope = input.scope.clone();
+                request::refuse_closed(world, &scope)?;
+                world.transact(&scope, now, |tx| {
+                    let mut accepted = input::record_in(tx, input, events)?;
+                    for record in crate::dispatch::routed(&scope, &accepted, &routes)? {
+                        let run = record.reservation(tx.now);
+                        tx.add_run(run.clone());
+                        Arc::make_mut(&mut tx.rows.dispatches)
+                            .insert(record.snapshot.message_id.clone(), Arc::new(record));
+                        accepted.continued.push(run);
+                    }
+                    Ok(accepted)
+                })
+            })
+        })
+    }
+    fn record_dispatch<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        message: stonetread_core::Message,
+        plan: stonetread_core::DispatchPlan,
+        events: EventPlan<'a>,
+    ) -> StoreFuture<'a, stonetread_core::DispatchAdmission> {
+        Box::pin(async move {
+            let record = crate::dispatch::Record::new(thread, &message, &plan)?;
+            self.with(|world, now| {
+                let scope = ExecutionScope::from(thread);
+                request::refuse_closed(world, &scope)?;
+                world.transact(&scope, now, |tx| {
+                    dispatch::admit(tx, record, message, events)
+                })
+            })
+        })
+    }
+
+    fn dispatch_snapshot<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        id: &'a stonetread_core::MessageId,
+    ) -> StoreFuture<'a, stonetread_core::DispatchSnapshot> {
+        Box::pin(async move {
+            thread.validate()?;
+            id.validate()?;
+            let world = self.world();
+            let rows = &world
+                .scopes
+                .get(&ExecutionScope::from(thread))
+                .ok_or_else(crate::dispatch::missing)?
+                .rows;
+            let conversation = rows
+                .conversation
+                .as_ref()
+                .ok_or_else(crate::dispatch::missing)?;
+            rows.dispatches
+                .get(id)
+                .ok_or_else(crate::dispatch::missing)?
+                .view(
+                    conversation.archived_at.is_some(),
+                    conversation.deleted_at.is_some(),
+                )
         })
     }
 

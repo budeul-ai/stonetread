@@ -24,13 +24,17 @@ from types import FrameType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from . import _native
-from ._native import Answer, NativeRuntime, OutputSpeed, RunHandle
-from ._records import Author, ThreadSnapshot
+from ._native import MAX_OUTPUT_PAGE_SCAN, Answer, DispatchHandle, NativeRuntime, OutputSpeed, RunHandle
+from ._records import Author, DispatchPlan, ThreadSnapshot
 
 if TYPE_CHECKING:
     from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext
     from ._records import (
+        AcceptedMessage,
         ClientToolResult,
+        ExternalMessage,
+        OutputCursor,
+        OutputPage,
         FinishedRun,
         RunStart,
         Frame,
@@ -758,6 +762,55 @@ class Runtime:
         body = dict(request) if isinstance(request, Mapping) else request
         result: Received = await self._rt().receive(thread, body, by)
         return result
+
+    async def accept_agui(
+        self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str,
+    ) -> None:
+        """Accept AG-UI input and reserve a single response atomically without opening a stream."""
+        body = dict(request) if isinstance(request, Mapping) else request
+        await self._rt().accept_agui(thread, agent, body, by)
+
+    async def accept_message(
+        self, thread: str, agent: str, message: ExternalMessage, *, by: str,
+    ) -> AcceptedMessage:
+        """Atomically accept a delivery. A replay returns the original sequence and effective run."""
+        return await self._rt().accept_message(thread, agent, message, by)
+
+    async def read_output_page(
+        self, thread: str, cursor: OutputCursor | None = None, scan_limit: int = MAX_OUTPUT_PAGE_SCAN,
+    ) -> OutputPage:
+        """Scan at most scan_limit message positions, returning visible, complete assistant text.
+
+        Pass back the returned cursor even on empty pages. When cursor.has_more() is false,
+        the next read starts another snapshot. This does not indicate run completion.
+        """
+        return await self._rt().read_output_page(thread, cursor, scan_limit)
+
+    async def dispatch_for_run(self, run: RunHandle | RunRef) -> DispatchHandle | None:
+        """Return the plan owning a run or its continuation, or None for unrelated jobs."""
+        return await self._rt().dispatch_for_run(run)
+
+    async def dispatch(
+        self, thread: str, message: Message, *, plan: DispatchPlan
+    ) -> DispatchHandle:
+        """Admit one authored user message and all success-dependent steps atomically."""
+        if not isinstance(plan, DispatchPlan):
+            raise TypeError("plan must be a DispatchPlan")
+        return await self._rt().dispatch(thread, message, plan)
+
+    async def dispatch_agui(
+        self, thread: str, request: Mapping[str, Any] | bytes | str, *, by: str,
+        plans: Mapping[str, DispatchPlan],
+    ) -> list[DispatchHandle]:
+        """Reserve one plan per new message ID and continue replies in the same commit."""
+        body = dict(request) if isinstance(request, Mapping) else request
+        if not all(isinstance(plan, DispatchPlan) for plan in plans.values()):
+            raise TypeError("plans must map message IDs to DispatchPlan objects")
+        return await self._rt().dispatch_agui(thread, body, by, dict(plans))
+
+    async def dispatch_handle(self, thread: str, message_id: str) -> DispatchHandle:
+        """Read the existing plan without adding messages or scheduling any work."""
+        return await self._rt().dispatch_handle(thread, message_id)
 
     async def run(
         self,

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ._native import Pause, RunHandle
 
 __all__ = [
+    "AcceptedMessage",
     "Activity",
     "Author",
     "Call",
@@ -27,11 +28,18 @@ __all__ = [
     "ClientToolResult",
     "ContextAddition",
     "CredentialRequest",
+    "DispatchPlan",
+    "DispatchSnapshot",
+    "DispatchStep",
+    "ExternalMessage",
     "FinishedRun",
     "Frame",
     "Grant",
     "Instruction",
     "Message",
+    "OutputCursor",
+    "OutputMessage",
+    "OutputPage",
     "PendingQuestion",
     "PostedQuestion",
     "Received",
@@ -275,6 +283,96 @@ class PendingQuestion:
     account_owner: Author | None = None
     remember: RememberOffer | None = None
     expires_at: datetime.datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalMessage:
+    """A delivery from a named source. Keep request_key and text unchanged on retries."""
+
+    source: str
+    request_key: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedMessage:
+    """The original input position and the execution responsible for it."""
+
+    message_seq: int
+    replayed: bool
+    run: RunHandle
+
+
+@dataclass(frozen=True, slots=True)
+class OutputCursor:
+    """The last inspected position and the fixed high watermark of this scan."""
+
+    thread_id: str
+    after_seq: int
+    through_seq: int
+
+    def has_more(self) -> bool:
+        """Whether this snapshot has more positions, including filtered messages."""
+        return self.after_seq < self.through_seq
+
+
+@dataclass(frozen=True, slots=True)
+class OutputMessage:
+    """A completed visible assistant message in the conversation."""
+
+    seq: int
+    id: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class OutputPage:
+    """Save the cursor after processing the page, even when messages is empty."""
+
+    messages: list[OutputMessage]
+    cursor: OutputCursor
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchPlan:
+    """Ordered agents. Each additional step requires a successful predecessor."""
+
+    agents: tuple[str, ...]
+    offers: tuple[tuple[Mapping[str, Any], ...] | None, ...] = ()
+
+    def client_tools(self, tools: Sequence[Mapping[str, Any]]) -> DispatchPlan:
+        """Offer browser tools only on the last step of this plan."""
+        if not self.agents:
+            raise ValueError("plan needs at least one agent")
+        earlier = self.offers[:len(self.agents) - 1]
+        padding = (None,) * (len(self.agents) - 1 - len(earlier))
+        return DispatchPlan(self.agents, (*earlier, *padding, tuple(tools)))
+
+    @classmethod
+    def start(cls, agent: str) -> DispatchPlan:
+        return cls((agent,))
+
+    def then_on_success(self, agent: str) -> DispatchPlan:
+        return DispatchPlan((*self.agents, agent), self.offers)
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchStep:
+    agent: str
+    status: Literal["pending", "ready", "running", "waiting_input", "succeeded", "failed", "cancelled", "skipped"]
+    first_run_id: str | None
+    run_id: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchSnapshot:
+    thread_id: str
+    message_id: str
+    message_seq: int
+    status: Literal["queued", "running", "waiting_input", "succeeded", "failed", "cancelled"]
+    steps: tuple[DispatchStep, ...]
+    final_message: Message | None
 
 
 @dataclass(frozen=True, slots=True)

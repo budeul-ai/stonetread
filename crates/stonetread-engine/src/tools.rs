@@ -2,7 +2,6 @@
 //! calls, the unknown rules.
 
 use std::collections::HashMap;
-use std::fmt::Write;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -228,11 +227,7 @@ impl Exec {
             Decision::Deny(_) => return None,
         };
         let encoded = serde_json::to_vec(&(self.key.as_str(), checked, terms)).ok()?;
-        let mut fingerprint = String::with_capacity(64);
-        for byte in Sha256::digest(encoded) {
-            let _ = write!(fingerprint, "{byte:02x}");
-        }
-        Some(fingerprint)
+        Some(hex::encode(Sha256::digest(encoded)))
     }
 
     fn start(&self) -> ToolCallStart {
@@ -553,6 +548,7 @@ fn outcome(live: &Live) -> StepOutcome {
 /// The calls one step stored, in order.
 // Handles the step's tool calls in execution order.
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(name="stonetread.tool",skip_all,fields(count=calls.len()))]
 pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<StepOutcome, Exit> {
     use ToolCallStatus::{Denied, Pending};
     let requested_by = live.owned.record.requested_by.clone();

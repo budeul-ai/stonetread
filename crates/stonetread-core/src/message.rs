@@ -13,7 +13,19 @@ use crate::id::{AgentKey, Author, MessageId, QuestionId, RunId, ToolCallId};
 use crate::tool::{AllowedBy, ToolCall};
 
 /// Who a message is from, as SQL's `st_messages.role` spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     /// The system prompt.
@@ -36,30 +48,13 @@ impl Role {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Developer => "developer",
-            Self::User => "user",
-            Self::Assistant => "assistant",
-            Self::Tool => "tool",
-            Self::Reasoning => "reasoning",
-            Self::Activity => "activity",
-        }
+        self.into()
     }
 
     /// The role spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "system" => Self::System,
-            "developer" => Self::Developer,
-            "user" => Self::User,
-            "assistant" => Self::Assistant,
-            "tool" => Self::Tool,
-            "reasoning" => Self::Reasoning,
-            "activity" => Self::Activity,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 }
 

@@ -11,10 +11,16 @@ import contextvars
 import datetime
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from typing import Any, ClassVar, Literal, Never, Protocol, final, overload
+from typing import Any, ClassVar, Final, Literal, Never, Protocol, final, overload
 
 from ._records import (
+    AcceptedMessage,
+    ExternalMessage,
+    OutputCursor,
+    OutputPage,
     Author,
+    DispatchPlan,
+    DispatchSnapshot,
     ContextAddition,
     CredentialRequest,
     Frame,
@@ -36,7 +42,10 @@ from ._records import (
     ToolsetTool,
 )
 
+MAX_OUTPUT_PAGE_SCAN: Final[int]
+
 __all__ = [
+    "MAX_OUTPUT_PAGE_SCAN",
     "Agent",
     "Answer",
     "Compaction",
@@ -52,6 +61,7 @@ __all__ = [
     "OutputSpeed",
     "PermissionDecision",
     "RecentRuns",
+    "DispatchHandle",
     "RunHandle",
     "Pause",
     "ScriptedProvider",
@@ -80,6 +90,7 @@ __all__ = [
     "message_user",
     "observers_delivered",
     "openai",
+    "openai_responses",
     "qwen_cloud",
     "run_start",
     "start",
@@ -254,7 +265,7 @@ class MysqlStore:
 
 @final
 class OpenAiCompatible:
-    """A model server that speaks the OpenAI chat completions API."""
+    """OpenAI Chat Completions by default. Set responses=True for the Responses API."""
 
     def __new__(
         cls,
@@ -265,10 +276,14 @@ class OpenAiCompatible:
         models: Mapping[str, ModelSpec] | None = None,
         max_retries: int | None = None,
         thinking_field: str | None = None,
+        responses: bool = False,
     ) -> OpenAiCompatible: ...
 
 def openai(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAiCompatible:
     """OpenAI Chat Completions, using `OPENAI_API_KEY`. Raises `ModelFailedError` if missing."""
+
+def openai_responses(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAiCompatible:
+    """OpenAI Responses, using `OPENAI_API_KEY` and optional `OPENAI_BASE_URL`."""
 
 def qwen_cloud(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAiCompatible:
     """Qwen Cloud, from `QWEN_API_KEY` (and `QWEN_BASE_URL`). Without a key: `ModelFailedError`."""
@@ -619,6 +634,18 @@ class Answer:
 # ---- the runtime ----
 
 @final
+class DispatchHandle:
+    @property
+    def thread_id(self) -> str: ...
+    @property
+    def message_id(self) -> str: ...
+    @property
+    def replayed(self) -> bool: ...
+    def snapshot(self) -> Coroutine[Any, Any, DispatchSnapshot]: ...
+    def wait(self) -> Coroutine[Any, Any, DispatchSnapshot]: ...
+    def cancel(self) -> Coroutine[Any, Any, None]: ...
+
+@final
 class RunHandle:
     """A run that exists. The run goes on whether this is kept or not."""
 
@@ -651,6 +678,13 @@ class NativeRuntime:
     def purge_standalone(self, root: str, finished_before: datetime.datetime, max_rows: int) -> Awaitable[bool]: ...
     def respond(self, thread: str, agent: str, request: dict[str, Any] | bytes | str, by: _AuthorLike, after: int | None = None, thread_stream: bool = False) -> Awaitable[ResponseSubscription]: ...
     def receive(self, thread: str, request: dict[str, Any] | bytes | str, by: _AuthorLike) -> Awaitable[Received]: ...
+    def accept_agui(self, thread: str, agent: str, request: dict[str, Any] | bytes | str, by: _AuthorLike) -> Awaitable[None]: ...
+    def accept_message(self, thread: str, agent: str, message: ExternalMessage, by: _AuthorLike) -> Awaitable[AcceptedMessage]: ...
+    def read_output_page(self, thread: str, cursor: OutputCursor | None, scan_limit: int) -> Awaitable[OutputPage]: ...
+    def dispatch_for_run(self, run: RunHandle | RunRef) -> Awaitable[DispatchHandle | None]: ...
+    def dispatch_agui(self, thread: str, request: dict[str, Any] | bytes | str, by: _AuthorLike, plans: dict[str, DispatchPlan]) -> Awaitable[list[DispatchHandle]]: ...
+    def dispatch(self, thread: str, message: Message, plan: DispatchPlan) -> Awaitable[DispatchHandle]: ...
+    def dispatch_handle(self, thread: str, message_id: str) -> Awaitable[DispatchHandle]: ...
     def run(
         self,
         thread: str | None,

@@ -703,21 +703,22 @@ impl McpToolset {
             Ok(token) => token,
             Err(failure) => return (Err(failure), None),
         };
-        let key = registry().client_key(&self.account_key, token.as_deref());
-        if let Some(entry) = registry().fresh_list(&key, &self.chosen) {
-            // A public list given from the shared cache is this credential's last list too.
-            registry().keep_last_list(&key, &self.chosen, &entry);
-            return (Ok(entry), Some(key));
-        }
         let mut asked_again = false;
         loop {
             let key = registry().client_key(&self.account_key, token.as_deref());
-            let read = match self.conn(token.as_deref()).await {
-                Ok((key, conn)) => self
-                    .read_list(&key, &conn, None)
+            let load = || async {
+                let (key, conn) = self.conn(token.as_deref()).await?;
+                self.read_list(&key, &conn, None)
                     .await
-                    .map(|(entry, _)| entry),
-                Err(failure) => Err(failure),
+                    .map(|(entry, _)| entry)
+            };
+            let read = if asked_again {
+                // A refreshed credential must be tried against the server.
+                load().await
+            } else {
+                registry()
+                    .list_or_read(&key, &self.chosen, self.timeout, load)
+                    .await
             };
             match read {
                 Err(Failure::Unauthorized {

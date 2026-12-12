@@ -12,7 +12,10 @@ from pathlib import Path
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent.parent.parent
 INVENTORY = tomllib.loads((TESTS / "parity.toml").read_text(encoding="utf-8"))
-TWIN_FILES = ["test_runtime.py", "test_hooks.py", "test_observer.py", "test_tool_decorator.py", "test_testing_helpers.py"]
+TWIN_FILES = [
+    "test_runtime.py", "test_hooks.py", "test_observer.py", "test_tool_decorator.py",
+    "test_testing_helpers.py", "test_dispatch.py", "test_external_intake.py",
+]
 
 
 def python_tests(file: Path) -> list[str]:

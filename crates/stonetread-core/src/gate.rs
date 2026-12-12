@@ -221,7 +221,19 @@ impl PermissionDecision {
 }
 
 /// How far an approving answer is remembered: in this thread, or in every thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum Remember {
     /// Keep allowing this in this thread.
@@ -233,18 +245,11 @@ pub enum Remember {
 impl Remember {
     /// `"thread"` or `"always"`, as an AG-UI `resume` value carries it.
     pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Thread => "thread",
-            Self::Always => "always",
-        }
+        self.into()
     }
 
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "thread" => Some(Self::Thread),
-            "always" => Some(Self::Always),
-            _ => None,
-        }
+        value.parse().ok()
     }
 }
 

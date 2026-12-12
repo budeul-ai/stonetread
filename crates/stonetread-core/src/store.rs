@@ -471,7 +471,19 @@ pub struct CompactionRecord {
 }
 
 /// Why a model was called, as SQL's `st_model_calls.purpose` spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum ModelCallPurpose {
     /// A step of the agent loop.
@@ -486,22 +498,13 @@ impl ModelCallPurpose {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Step => "step",
-            Self::Compaction => "compaction",
-            Self::RunSummary => "run_summary",
-        }
+        self.into()
     }
 
     /// The purpose spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "step" => Self::Step,
-            "compaction" => Self::Compaction,
-            "run_summary" => Self::RunSummary,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 }
 
@@ -843,6 +846,8 @@ pub struct InputOutcome {
 /// What to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelTarget {
+    /// The currently active run of one plan, resolved under the scope lock.
+    Dispatch(ExecutionScope, MessageId),
     /// One run.
     Run(RunRef),
     /// Every run of a thread.
@@ -1447,6 +1452,40 @@ pub trait Store: Send + Sync + 'static {
         input: ThreadInput,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, InputOutcome>;
+
+    /// Store answers, client results and an independent plan per newly added ordinary message.
+    /// Routes are resolved by the application before acquiring the scope lock.
+    fn dispatch_input<'a>(
+        &'a self,
+        _input: ThreadInput,
+        _routes: BTreeMap<MessageId, crate::DispatchPlan>,
+        _events: EventPlan<'a>,
+    ) -> StoreFuture<'a, InputOutcome> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support dispatch input",
+            ))
+        })
+    }
+
+    /// Atomically store one ordinary user message, its plan and first run.
+    fn record_dispatch<'a>(
+        &'a self,
+        _thread: &'a crate::ThreadId,
+        _message: Message,
+        _dispatch: crate::DispatchPlan,
+        _events: EventPlan<'a>,
+    ) -> StoreFuture<'a, crate::DispatchAdmission> {
+        Box::pin(async { Err(Error::invalid_argument("store does not support dispatch")) })
+    }
+    /// Read a committed plan without starting any work.
+    fn dispatch_snapshot<'a>(
+        &'a self,
+        _thread: &'a crate::ThreadId,
+        _message: &'a MessageId,
+    ) -> StoreFuture<'a, crate::DispatchSnapshot> {
+        Box::pin(async { Err(Error::invalid_argument("store does not support dispatch")) })
+    }
 
     /// Admits one external message and its response reservation in a single transaction.
     /// A replay in the same conversation and source returns the original receipt. Reusing
@@ -2441,6 +2480,7 @@ mod tests {
                 through_seq: None,
                 run: None,
                 roles: Vec::new(),
+                context_for: None,
                 visible_only: false,
                 limit: None,
             }
@@ -2684,6 +2724,7 @@ mod tests {
                 through_seq: Some(9),
                 run: Some(RunId::from("r-1")),
                 roles: vec![Role::User, Role::Assistant],
+                context_for: None,
                 visible_only: true,
                 limit: Some(20),
             }

@@ -40,6 +40,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: taplo fmt --check
       # `cargo lint` and `cargo t` leave stonetread-py out (.cargo/config.toml).
+      - run: cargo check --locked -p stonetread --no-default-features
       - run: cargo lint
       # A link in a doc comment that points nowhere, or at a private item, fails here.
       - run: cargo doc --workspace --exclude stonetread-py --no-deps --all-features
@@ -64,7 +65,8 @@ jobs:
           STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
           STONETREAD_REQUIRE_MYSQL: "1"
       # Every test runs even after a failure, so one run shows everything that fails here.
-      - run: cargo t --no-fail-fast
+      # Include real Responses, tokenizer and telemetry adapters in the integration suite.
+      - run: cargo t --all-features --no-fail-fast
         env:
           STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
           STONETREAD_REQUIRE_MYSQL: "1"

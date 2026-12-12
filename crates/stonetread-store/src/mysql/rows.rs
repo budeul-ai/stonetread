@@ -94,7 +94,7 @@ pub(super) fn thread_record(row: &MySqlRow) -> Res<ThreadRecord> {
 
 /// A run's columns (`r`, its thread `t`), with the keys of the runs it points at.
 pub(super) const RUN_COLUMNS: &str = "r.id, t.scope_key, r.run_key, r.agent_key, r.status, \
-     r.requested_by, \
+     r.requested_by, CONVERT(r.dispatch_key USING ascii) AS dispatch_key, \
      (SELECT c.run_key FROM st_runs c WHERE c.id = r.continues_run_id) AS continues_key, \
      (SELECT s.run_key FROM st_runs s WHERE s.id = r.starts_after_run_id) AS starts_after_key, \
      (SELECT m.run_key FROM st_runs m WHERE m.id = r.merged_into_run_id) AS merged_into_key, \
@@ -109,7 +109,7 @@ pub(super) const RUN_COLUMNS: &str = "r.id, t.scope_key, r.run_key, r.agent_key,
 /// on every write. A row read this way is for the write check only: anything that reads or
 /// returns a run's request or snapshot reads it with [`RUN_COLUMNS`].
 pub(super) const LEAN_RUN_COLUMNS: &str = "r.id, t.scope_key, r.run_key, r.agent_key, r.status, \
-     r.requested_by, \
+     r.requested_by, CONVERT(r.dispatch_key USING ascii) AS dispatch_key, \
      (SELECT c.run_key FROM st_runs c WHERE c.id = r.continues_run_id) AS continues_key, \
      (SELECT s.run_key FROM st_runs s WHERE s.id = r.starts_after_run_id) AS starts_after_key, \
      (SELECT m.run_key FROM st_runs m WHERE m.id = r.merged_into_run_id) AS merged_into_key, \
@@ -175,7 +175,12 @@ pub(super) fn run_row(row: &MySqlRow) -> Res<RunRow> {
             .try_get::<Option<String>, _>("merged_into_key")?
             .map(Into::into),
         model: row.try_get("model")?,
-        request: row.try_get::<Json<StoredRunRequest>, _>("request")?.0,
+        request: StoredRunRequest {
+            dispatch_id: row
+                .try_get::<Option<String>, _>("dispatch_key")?
+                .map(Into::into),
+            ..row.try_get::<Json<StoredRunRequest>, _>("request")?.0
+        },
         agent_snapshot: row
             .try_get::<Option<Json<AgentSnapshot>>, _>("agent_snapshot")?
             .map(|snapshot| snapshot.0),

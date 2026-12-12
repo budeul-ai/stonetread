@@ -8,19 +8,29 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Typed Responses wire protocol over our existing retry-aware HTTP transport.
+openai-responses = ["dep:async-openai"]
+
 [dependencies]
+async-openai = { version = "0.43.0", default-features = false, features = [
+  "response-types",
+], optional = true }
 async-stream.workspace = true
 futures.workspace = true
+httpdate = "1.0.3"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stonetread-core.workspace = true
 tokio.workspace = true
+tokio-util = { workspace = true, features = ["codec", "io"] }
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net"] }
+wiremock = "0.6.5"
 
 [lints]
 workspace = true

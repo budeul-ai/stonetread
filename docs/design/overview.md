@@ -6,6 +6,17 @@ sidebar_position: 1
 
 앱은 `Runtime`에 `Store`, `ModelProvider`, `Agent`를 등록한다. Rust SDK와 Python SDK를 통해 시작한 run은 같은 Rust `Engine`에서 실행된다. 앱이 사용자와 대화 접근 권한을 확인하면 `Engine`은 입력, 호출, 승인과 결과를 기록하고, `stonetread-agui`는 기록된 이벤트를 화면에 전달한다. [Components](../components/index.mdx)
 
+## 실행 설계 읽는 순서
+
+| 설계 | 먼저 볼 질문 |
+| --- | --- |
+| [Runtime](runtime.md) | 어느 시점까지 저장됐고 재시작 후 어떻게 찾는가? |
+| [Scheduling](scheduling.md) | 같은 대화에 추가 요청이 오면 합칠지, 대기할지 어떻게 결정하는가? |
+| [Multi-Agent 실행 계획](multi-agent.md) | 검색이 성공한 경우에만 요약하려면 어떤 기록이 필요한가? |
+| [오픈소스 채택 원칙](open-source.md) | 어떤 기능에 라이브러리를 쓰고 어떤 동작을 직접 관리하는가? |
+
+[두 SDK 예제](multi-agent.md#호출-방법)에서 같은 메시지를 재전송하고 계획을 다시 조회하는 방법을 확인할 수 있다.
+
 ## 요청 하나가 지나가는 길
 
 회의실 예약을 예로 들면 사용자의 요청, 모델의 도구 호출, 담당자의 답은 서로 다른 시점에 들어온다. 다음 순서로 기록을 따라갈 수 있다.
@@ -19,7 +30,7 @@ sidebar_position: 1
 | 5. 승인 후 재개 | 앱 · Engine | 담당자가 답하면 권한과 질문 상태를 확인한다. 후속 run이 승인 조건을 재검사한 뒤 예약 도구를 실행하고 그 결과를 모델에 전달한다. |
 | 6. 결과 전달 | Engine · AG-UI | `Engine`이 최종 결과를 저장한다. 구독자는 저장된 순서대로 이벤트를 받고, 등록한 observer는 앱의 완료 처리 작업을 수행한다. |
 
-HTTP 연결이 끊겨도 이미 접수된 run은 계속된다. 화면은 마지막으로 적용한 이벤트 순번으로 재접속한다. 독립 작업은 대화 행 없이 같은 `Engine`에서 실행되며 루트 run ID로 다시 조회한다. [회의실 예약 앱](../demos/room-booking.md) · [Runtime.respond](atomic-respond.md) · [독립 실행](../components/runtime.mdx)
+HTTP 연결이 끊겨도 이미 접수된 run은 계속된다. 화면은 마지막으로 적용한 이벤트 순번으로 재접속한다. 독립 작업은 대화 행 없이 같은 `Engine`에서 실행되며 루트 run ID로 다시 조회한다. [회의실 예약 앱](../demos/room-booking.md) · [Runtime.respond](runtime.md#respond의-입력-접수와-run-예약) · [독립 실행](../components/runtime.mdx)
 
 ## 컴포넌트
 

@@ -79,6 +79,10 @@ pub(crate) fn questions_query(query: &QuestionQuery) -> Result<()> {
 pub(crate) fn target(target: &CancelTarget, client_tool_timeout: Duration) -> Result<()> {
     match target {
         CancelTarget::Run(target) => run(target)?,
+        CancelTarget::Dispatch(scope, id) => {
+            scope.validate_conversation()?;
+            id.validate()?;
+        }
         CancelTarget::Thread(thread) => thread.validate()?,
     }
     duration("the client tool timeout", client_tool_timeout)
@@ -158,7 +162,16 @@ pub(crate) fn events(events: &[EventDraft]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn dispatch(plan: &crate::dispatch::Record) -> Result<()> {
+    check_json("dispatch plan", &as_json("dispatch plan", plan)?)
+}
+
 pub(crate) fn new_run(request: &NewRun) -> Result<()> {
+    if request.request.dispatch_id.is_some() {
+        return Err(Error::invalid_argument(
+            "dispatch runs require record_dispatch",
+        ));
+    }
     request.scope.validate()?;
     request.run_id.validate()?;
     if let Some(root) = request.scope.standalone_root() {

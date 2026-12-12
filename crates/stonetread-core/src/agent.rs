@@ -506,6 +506,7 @@ impl AgentBuilder {
                     tool.name()
                 )));
             }
+            tool.check_input_schema()?;
             if RESERVED_TOOL_NAMES.contains(&tool.name()) {
                 return Err(Error::invalid_argument(format!(
                     "`{}` is reserved for skills and cannot be a tool's name",

@@ -59,6 +59,48 @@ impl Store for Waking {
         })
     }
 
+    fn dispatch_input<'a>(
+        &'a self,
+        input: ThreadInput,
+        routes: std::collections::BTreeMap<
+            stonetread_core::MessageId,
+            stonetread_core::DispatchPlan,
+        >,
+        events: EventPlan<'a>,
+    ) -> StoreFuture<'a, InputOutcome> {
+        let scope = input.scope.clone();
+        Box::pin(async move {
+            let result = self.inner.dispatch_input(input, routes, events).await;
+            self.woke(&scope, result)
+        })
+    }
+
+    fn record_dispatch<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        message: stonetread_core::Message,
+        dispatch: stonetread_core::DispatchPlan,
+        events: EventPlan<'a>,
+    ) -> StoreFuture<'a, stonetread_core::DispatchAdmission> {
+        Box::pin(async move {
+            let result = self
+                .inner
+                .record_dispatch(thread, message, dispatch, events)
+                .await?;
+            if !result.replayed {
+                self.tailer.wake(&ExecutionScope::from(thread));
+            }
+            Ok(result)
+        })
+    }
+    fn dispatch_snapshot<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        message: &'a stonetread_core::MessageId,
+    ) -> StoreFuture<'a, stonetread_core::DispatchSnapshot> {
+        self.inner.dispatch_snapshot(thread, message)
+    }
+
     fn accept_external_message<'a>(
         &'a self,
         request: ExternalMessageAdmission,
@@ -111,7 +153,9 @@ impl Store for Waking {
     ) -> StoreFuture<'a, CancelOutcome> {
         let thread_id = match &target {
             CancelTarget::Run(run) => run.scope.clone(),
-            CancelTarget::Thread(thread_id) => thread_id.clone(),
+            CancelTarget::Dispatch(thread_id, _) | CancelTarget::Thread(thread_id) => {
+                thread_id.clone()
+            }
         };
         Box::pin(async move {
             let result = self.inner.cancel(target, client_tool_timeout, plan).await;

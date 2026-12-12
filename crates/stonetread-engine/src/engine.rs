@@ -738,7 +738,7 @@ impl Engine {
         Ok(recorded.request_runs)
     }
 
-    fn incoming_input(
+    pub(crate) fn incoming_input(
         scope: &ExecutionScope,
         incoming: Incoming,
         by: &Author,
@@ -844,6 +844,7 @@ impl Engine {
         self.answer_in_scope(&run.scope, answers, by).await
     }
 
+    #[tracing::instrument(name="stonetread.answer",skip_all,fields(count=answers.len()))]
     async fn answer_in_scope(
         &self,
         scope: &ExecutionScope,
@@ -941,7 +942,7 @@ impl Engine {
     /// A stop received here is told to the runs this process holds at once (runtime.md "중지":
     /// "run을 돌리는 pod가 받은 중지는 바로 알린다"); other owners see it within a write cycle. The
     /// runs asked to stop may be others than the one named (a carrier, a merging run).
-    fn stopped(&self, outcome: &CancelOutcome) {
+    pub(crate) fn stopped(&self, outcome: &CancelOutcome) {
         for run in &outcome.requested {
             if let Some(signals) = self.inner.lease.signals(run) {
                 signals.fire_cancel();

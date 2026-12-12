@@ -41,6 +41,10 @@
 //! ```
 
 pub mod agent;
+pub mod dispatch;
+pub use dispatch::{
+    DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
+};
 pub mod error;
 pub mod event;
 pub mod gate;
@@ -120,7 +124,7 @@ pub use store::{
     ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
 };
 pub use tool::{
-    AllowedBy, DataMap, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolBuilder, ToolCall,
+    AllowedBy, DataMap, Input, IntoTool, RESERVED_TOOL_NAMES, RunsOn, Tool, ToolBuilder, ToolCall,
     ToolCallStatus, ToolContext, ToolContextParts, ToolEvent, ToolHost, ToolOutput,
     ToolPreparation, tools,
 };

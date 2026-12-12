@@ -36,6 +36,9 @@
 //!   headers, account label and credential shares them; the credential counts as a keyed
 //!   fingerprint that exists only in this process. A token refreshed every hour means a new
 //!   start and a new list read every hour. `.credentials(f)` needs `.account(label)`.
+//! - Concurrent requests for a missing list share a read when credential, chosen tools
+//!   and timeout agree. Every caller still obtains its own credentials. A zero-TTL
+//!   response is never reused. Tool calls and forced refreshes always go to the server.
 //! - `.timeout(d)` bounds each call of the credential function, the whole start of a
 //!   connection, each page of a listing, and each call.
 //! - One listing reads at most 1000 tools and 8 MiB of tool definitions (as JSON), over at most

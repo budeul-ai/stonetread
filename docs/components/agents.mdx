@@ -106,3 +106,40 @@ async def resolve_writer(start: RunStart) -> Agent:
 </Tabs>
 
 고정 등록한 키가 우선이고, 등록 목록에 없는 키에 대해서만 AgentResolver를 부른다. 실행 시점의 설정은 해당 run의 AgentSnapshot에 저장된다. 같은 run을 다른 워커가 인계받을 때는 저장된 지침·모델·정책을 유지하고 실행할 도구 코드를 다시 가져온다. 프로젝트의 지침과 메모리를 조립하는 실제 AgentResolver는 [앱의 기억 정책](../examples/memory.md)에 있다.
+
+## Rust에서 비동기 함수를 바로 등록하기
+
+`agent_resolver_fn`, `context_source_fn`, `run_observer_fn`으로 비동기 함수를 기존 빌더에 전달할 수 있다. 함수는 실행 정보와 Runtime을 참조로 받아 `.await` 뒤에도 읽을 수 있다.
+
+```rust
+async fn instructions(start: &RunStart) -> Result<ContextAddition, ContextError> {
+    let text = format!("{}의 회의록에 담당자를 명시한다.", start.agent());
+    Ok(ContextAddition::new().instructions([Instruction::new("project", text)]))
+}
+
+async fn writer(start: &RunStart) -> Result<Agent, ResolveError> {
+    if start.agent().as_str() != "writer" {
+        return Err(ResolveError::not_found(start.agent()));
+    }
+    Ok(Agent::builder(start.agent().clone())
+        .model("scripted")
+        .context_source(context_source_fn(instructions))
+        .build()?)
+}
+
+async fn show(_rt: &Runtime, run: &FinishedRun) -> Result<(), ObserverError> {
+    println!("{} → {}", run.agent, run.text());
+    Ok(())
+}
+
+let rt = Runtime::builder()
+    .store(MemoryStore::new())
+    .model_provider(model.clone())
+    .agent_resolver(agent_resolver_fn(writer))
+    .observer("minutes", run_observer_fn(show))
+    .build().await?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/async-hooks.rs)
+
+실패 처리와 완료 알림 재전달은 기존 trait 구현과 같다. 외부 작업을 수행하는 Observer는 [중복 전달에 대비한다](./observers.mdx). 앱의 상태를 캡처할 때는 `move` 클로저 안에서 필요한 값만 복제해 `async move` 블록으로 넘긴다.

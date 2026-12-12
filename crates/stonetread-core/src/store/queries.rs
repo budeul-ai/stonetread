@@ -21,6 +21,8 @@ pub struct MessageQuery {
     pub run: Option<RunId>,
     /// Of these roles (RD7). Empty: any role (an attribute filter inside the thread).
     pub roles: Vec<Role>,
+    /// Only messages the given agent reads, including its hidden messages.
+    pub context_for: Option<AgentKey>,
     /// Only those a person sees.
     pub visible_only: bool,
     /// At most this many.
@@ -36,6 +38,7 @@ impl MessageQuery {
             through_seq: None,
             run: None,
             roles: Vec::new(),
+            context_for: None,
             visible_only: false,
             limit: None,
         }
@@ -69,6 +72,14 @@ impl MessageQuery {
         I: IntoIterator<Item = Role>,
     {
         self.roles.extend(roles);
+        self
+    }
+
+    /// Apply [`Message::is_read_by`](crate::Message::is_read_by) before the limit.
+    /// This is independent of whether a person sees the message.
+    #[must_use]
+    pub fn context_for(mut self, agent: impl Into<AgentKey>) -> Self {
+        self.context_for = Some(agent.into());
         self
     }
 

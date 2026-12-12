@@ -29,6 +29,109 @@ use crate::store::{PyMemoryStore, PyMysqlStore};
 use crate::stream::{Opening, ResponseSubscription, WatchSubscription};
 use crate::tool::PyData;
 
+// ---- durable plans ----
+
+#[pyclass(frozen, module = "stonetread", name = "DispatchHandle")]
+struct PyDispatchHandle {
+    inner: stonetread::DispatchHandle,
+}
+
+fn dispatch_handle_to_py(
+    py: Python<'_>,
+    inner: stonetread::DispatchHandle,
+) -> PyResult<Bound<'_, PyAny>> {
+    Ok(Bound::new(py, PyDispatchHandle { inner })?.into_any())
+}
+
+fn snapshot_to_py(
+    py: Python<'_>,
+    snapshot: stonetread::DispatchSnapshot,
+) -> PyResult<Bound<'_, PyAny>> {
+    let steps = PyList::empty(py);
+    for step in snapshot.steps {
+        let status = serde_json::to_value(step.status).expect("step status is a string");
+        steps.append(
+            Record::new(py)
+                .set("agent", step.agent.as_str())?
+                .set("status", convert::to_py(py, &status)?)?
+                .set(
+                    "first_run_id",
+                    step.first_run_id.as_ref().map(stonetread::RunId::as_str),
+                )?
+                .set(
+                    "run_id",
+                    step.run_id.as_ref().map(stonetread::RunId::as_str),
+                )?
+                .set("reason", step.reason)?
+                .build("DispatchStep")?,
+        )?;
+    }
+    let status = serde_json::to_value(snapshot.status).expect("dispatch status is a string");
+    Record::new(py)
+        .set("thread_id", snapshot.thread_id.as_str())?
+        .set("message_id", snapshot.message_id.as_str())?
+        .set("message_seq", snapshot.message_seq)?
+        .set("status", convert::to_py(py, &status)?)?
+        .set("steps", steps.to_tuple())?
+        .set(
+            "final_message",
+            snapshot
+                .final_message
+                .as_ref()
+                .map(|m| convert::message_to_py(py, m))
+                .transpose()?,
+        )?
+        .build("DispatchSnapshot")
+}
+
+fn dispatch_plan(py: Python<'_>, plan: &Bound<'_, PyAny>) -> PyResult<stonetread::DispatchPlan> {
+    let agents: Vec<String> = plan.getattr("agents")?.extract()?;
+    let offers = plan.getattr("offers")?;
+    let mut result = None;
+    for (index, agent) in agents.into_iter().enumerate() {
+        let mut step = match result {
+            None => stonetread::DispatchPlan::start(agent),
+            Some(previous) => stonetread::DispatchPlan::then_on_success(previous, agent),
+        };
+        if index < offers.len()? {
+            let offer = offers.get_item(index)?;
+            if !offer.is_none() {
+                step = step.client_tools(client_tools_from(py, &offer)?);
+            }
+        }
+        result = Some(step);
+    }
+    result.ok_or_else(|| PyTypeError::new_err("plan needs at least one agent"))
+}
+
+#[pymethods]
+impl PyDispatchHandle {
+    #[getter]
+    fn thread_id(&self) -> &str {
+        self.inner.thread_id().as_str()
+    }
+    #[getter]
+    fn message_id(&self) -> &str {
+        self.inner.message_id().as_str()
+    }
+    #[getter]
+    fn replayed(&self) -> bool {
+        self.inner.replayed
+    }
+    fn wait<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let job = self.inner.clone();
+        errors::coroutine(py, async move { Ok(job.wait().await?) }, snapshot_to_py)
+    }
+    fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let job = self.inner.clone();
+        errors::coroutine(py, async move { Ok(job.snapshot().await?) }, snapshot_to_py)
+    }
+    fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let job = self.inner.clone();
+        errors::coroutine(py, async move { Ok(job.cancel().await?) }, errors::none)
+    }
+}
+
 // ---- RunHandle ----
 
 /// A run that exists. The run goes on whether this is kept or not.
@@ -136,7 +239,7 @@ fn add_provider(builder: RuntimeBuilder, provider: &Bound<'_, PyAny>) -> PyResul
         return Ok(builder.model_provider(scripted.get().provider.clone()));
     }
     Err(PyTypeError::new_err(format!(
-        "model_providers= takes openai(..), qwen_cloud(..), OpenAiCompatible(..) and ScriptedProvider(..), not {}",
+        "model_providers= takes openai(..), openai_responses(..), qwen_cloud(..), OpenAiCompatible(..) and ScriptedProvider(..), not {}",
         type_name(provider)
     )))
 }
@@ -496,6 +599,55 @@ fn decode(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<agui::RunAgent
         .map_err(|error| errors::to_py(py, &error))
 }
 
+fn output_cursor(py: Python<'_>, cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::OutputCursor> {
+    if !cursor.is_instance(&convert::record_class(py, "OutputCursor")?)? {
+        return Err(PyTypeError::new_err(
+            "cursor must be an OutputCursor or None",
+        ));
+    }
+    let sequence = |field: &str| -> PyResult<u64> {
+        let value = cursor.getattr(field)?;
+        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err(format!(
+                "cursor.{field} must be an integer"
+            )));
+        }
+        value.extract().map_err(|_| {
+            errors::invalid_argument(
+                py,
+                format!("cursor.{field} is outside the unsigned 64-bit range"),
+            )
+        })
+    };
+    Ok(stonetread::OutputCursor {
+        thread_id: ThreadId::from(cursor.getattr("thread_id")?.extract::<String>()?),
+        after_seq: sequence("after_seq")?,
+        through_seq: sequence("through_seq")?,
+    })
+}
+
+fn output_page_to_py(py: Python<'_>, page: stonetread::OutputPage) -> PyResult<Bound<'_, PyAny>> {
+    let messages = PyList::empty(py);
+    for message in page.messages {
+        messages.append(
+            Record::new(py)
+                .set("seq", message.seq)?
+                .set("id", message.id.as_str())?
+                .set("text", message.text)?
+                .build("OutputMessage")?,
+        )?;
+    }
+    let cursor = Record::new(py)
+        .set("thread_id", page.cursor.thread_id.as_str())?
+        .set("after_seq", page.cursor.after_seq)?
+        .set("through_seq", page.cursor.through_seq)?
+        .build("OutputCursor")?;
+    Record::new(py)
+        .set("messages", messages)?
+        .set("cursor", cursor)?
+        .build("OutputPage")
+}
+
 fn received_to_py(py: Python<'_>, received: Received) -> PyResult<Bound<'_, PyAny>> {
     let client_tools = PyList::empty(py);
     for tool in &received.client_tools {
@@ -687,6 +839,163 @@ impl NativeRuntime {
             py,
             async move { Ok(runtime.receive(&thread, &input, &by).await?) },
             received_to_py,
+        )
+    }
+
+    fn accept_agui<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        agent: String,
+        request: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let input = decode(py, request)?;
+        let by = author(by, "by")?;
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.accept_agui(&thread, agent, &input, &by).await?) },
+            errors::none,
+        )
+    }
+
+    fn accept_message<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        agent: String,
+        message: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !message.is_instance(&convert::record_class(py, "ExternalMessage")?)? {
+            return Err(PyTypeError::new_err("message must be an ExternalMessage"));
+        }
+        let input = stonetread::ExternalMessage::new(
+            message.getattr("source")?.extract::<String>()?,
+            message.getattr("request_key")?.extract::<String>()?,
+            message.getattr("text")?.extract::<String>()?,
+        );
+        let by = author(by, "by")?;
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.accept_message(&thread, agent, &by, input).await?) },
+            |py, accepted| {
+                Record::new(py)
+                    .set("message_seq", accepted.message_seq)?
+                    .set("replayed", accepted.replayed)?
+                    .set("run", handle_to_py(py, accepted.run)?)?
+                    .build("AcceptedMessage")
+            },
+        )
+    }
+
+    #[pyo3(signature = (thread, cursor, scan_limit))]
+    fn read_output_page<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        cursor: Option<&Bound<'py, PyAny>>,
+        scan_limit: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let cursor = cursor.map(|c| output_cursor(py, c)).transpose()?;
+        let limit = count(scan_limit, "scan_limit")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                Ok(runtime
+                    .read_output_page(&thread, cursor.as_ref(), limit)
+                    .await?)
+            },
+            output_page_to_py,
+        )
+    }
+
+    fn dispatch_for_run<'py>(
+        &self,
+        py: Python<'py>,
+        run: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let run = run_ref_of(run)?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.dispatch_for_run(&run).await?) },
+            |py, job| match job {
+                Some(inner) => dispatch_handle_to_py(py, inner),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
+    }
+
+    fn dispatch_agui<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        request: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+        plans: &Bound<'py, PyDict>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let body = decode(py, request)?;
+        let by = author(by, "by")?;
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        let mut routes = std::collections::BTreeMap::new();
+        for (key, plan) in plans.iter() {
+            routes.insert(key.extract::<String>()?, dispatch_plan(py, &plan)?);
+        }
+        errors::awaitable(
+            py,
+            async move {
+                Ok(runtime
+                    .dispatch_agui(&thread, &body, &by, |m, _| routes.remove(m.id.as_str()))
+                    .await?)
+            },
+            |py, handles| {
+                let result = PyList::empty(py);
+                for inner in handles {
+                    result.append(dispatch_handle_to_py(py, inner)?)?;
+                }
+                Ok(result.into_any())
+            },
+        )
+    }
+
+    fn dispatch<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        message: &Bound<'py, PyAny>,
+        plan: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let message = convert::message_from_py(message)?;
+        let plan = dispatch_plan(py, plan)?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.dispatch(&thread, message, plan).await?) },
+            dispatch_handle_to_py,
+        )
+    }
+
+    fn dispatch_handle<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        message_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.dispatch_handle(&thread, message_id).await?) },
+            dispatch_handle_to_py,
         )
     }
 
@@ -1115,6 +1424,8 @@ impl NativeRuntime {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("MAX_OUTPUT_PAGE_SCAN", stonetread::MAX_OUTPUT_PAGE_SCAN)?;
+    m.add_class::<PyDispatchHandle>()?;
     m.add_class::<PyRunHandle>()?;
     m.add_class::<NativeRuntime>()?;
     m.add_function(wrap_pyfunction!(start, m)?)?;

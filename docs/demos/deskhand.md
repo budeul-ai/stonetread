@@ -141,7 +141,7 @@ text 주문 조회를 마쳤습니다.'
 
 | 엔드포인트 | 하는 일 |
 | --- | --- |
-| `POST /threads/{id}/runs?after=` | `receive`, 답할 agent의 run, SSE(한가해질 때까지) |
+| `POST /threads/{id}/runs?after=` | 입력과 실행 예약을 함께 저장하고 대화가 한가해질 때까지 SSE로 전달 |
 | `POST /threads/{id}/messages` | 도는 중에 온 메시지와 답. 202 |
 | `GET /threads/{id}/events?after=&follow=1` | 구독. `Last-Event-ID`를 읽는다 |
 | `GET /threads/{id}` | 대화 스냅숏 |
@@ -151,8 +151,30 @@ text 주문 조회를 마쳤습니다.'
 | `GET /threads/{id}/stored` | 숨은 메시지까지 저장된 메시지 |
 | `/admin/...` | 시나리오용: 스위치, 도구가 남긴 일, 피드, run 목록 |
 
-누가 답하는가: `@support`, `@ops`로 부른 agent가 부른 차례로 답하고(둘째는 `starts_after`), 아무도 부르지
-않으면 support가 답한다. support의 답이 `@ops`를 부르면 `handoff` observer가 ops의 run을 시작한다.
+## 한 메시지에 여러 Agent를 부를 때
+
+두 POST 경로 모두 메시지와 실행 예약을 한 번에 저장한다. 각 사용자 메시지의 첫 호명 순서를 따르며 같은 Agent를 여러 번 불러도 한 번만 예약한다. 아무도 부르지 않은 글은 `support`가 맡는다.
+
+| 제출한 사용자 메시지 | 처리 방식 |
+| --- | --- |
+| 모두 같은 Agent 한 명을 가리킴 | `accept_agui`로 접수한다. 추가 요청은 일반 대기열과 실행 중 입력 병합 규칙을 따른다. |
+| 한 글이 여러 Agent를 부르거나 글마다 대상이 다름 | `dispatch_agui`에 메시지별 실행 계획을 넘긴다. Store는 새 일반 메시지에만 계획을 만들고 재전송된 이력은 건너뛴다. |
+| 질문의 답이나 브라우저 도구 결과만 제출 | 해당 작업을 이어간다. 새 상담 요청은 만들지 않는다. |
+
+예를 들어 예전 글이 `@ops`를 불렀어도 새 글이 “배송일을 알려 주세요”라면 새로 예약하는 Agent는 `support` 한 명이다. 혼합 이력의 새 글은 개별 계획으로 처리한다. 화면 도구는 허용 목록의 `confirm_address`만 `support`에 제공한다.
+
+아래 대본을 보내면 `support`가 끝난 뒤 `ops`가 상담 결과를 읽고 주문을 조회한다. 첫 단계가 실패하거나 취소되면 두 번째 단계는 건너뛴다. 화면 도구 결과를 기다릴 때는 해당 결과를 받아 첫 단계가 성공해야 다음 Agent가 시작한다. [실행 순서와 재개](../design/multi-agent.md)
+
+```sh
+"$CLI" send "pair-$(date +%s)" ivy '@support @ops
+#script support
+text 주문 A-1002를 확인해 주세요.
+#script ops
+call lookup_order {"order_id":"A-1002"}
+text 주문 조회를 마쳤습니다.'
+```
+
+일반 상담에서 `support`의 답변이 `@ops`를 부르면 `handoff` Observer가 운영 Agent에게 넘긴다. 현재 실행 계획에 이미 `ops`가 있으면 중복 예약하지 않는다.
 
 ## 테스트
 
@@ -160,7 +182,7 @@ text 주문 조회를 마쳤습니다.'
 cargo nextest run          # 또는 cargo test
 ```
 
-`tests/desk.rs`는 서버와 같은 builder에 `MemoryStore`와 `ScriptedProvider`를 연결해 상담·환불을 실행한다. `tests/findings.rs`는 프레임워크 수정의 회귀를 검사한다. `tests/round3.rs`는 하나의 메모리 저장소를 공유하는 두 Runtime으로 승인 만료, 도구 실행 중 워커 종료, 재시도 동의와 거절, 늦게 도착한 클라이언트 결과를 검증한다.
+`tests/admission.rs`는 로컬 HTTP 요청으로 혼합 이력 재전송, 추가 입력 병합, 선행 실패, 화면 도구 결과 대기를 검사한다. `tests/desk.rs`는 서버와 같은 builder에 `MemoryStore`와 `ScriptedProvider`를 연결해 상담·환불을 실행한다. `tests/findings.rs`는 프레임워크 수정의 회귀를 검사한다. `tests/round3.rs`는 하나의 메모리 저장소를 공유하는 두 Runtime으로 승인 만료, 도구 실행 중 워커 종료, 재시도 동의와 거절, 늦게 도착한 클라이언트 결과를 검증한다.
 
 ## 시나리오
 

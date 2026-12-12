@@ -151,7 +151,7 @@ curl -sSN "$base/runs" -H "$auth" -H 'Content-Type: application/json' \
 
 ## 일하는 중에 보내기
 
-구독이 열린 화면은 새 메시지를 `/messages`로 보낸다. 서버는 같은 입력 접수 함수를 호출해 질문 응답과 사용자 메시지를 처리하고 202를 반환한다. 새 메시지가 같은 사용자의 같은 Agent에게 가면 실행 중인 run이 다음 단계에서 읽을 수 있다. [도는 run에 온 입력](../design/mid-run-input.md)
+구독이 열린 화면은 새 메시지를 `/messages`로 보낸다. 서버는 같은 입력 접수 함수를 호출해 질문 응답과 사용자 메시지를 처리하고 202를 반환한다. 새 메시지가 같은 사용자의 같은 Agent에게 가면 실행 중인 run이 다음 단계에서 읽을 수 있다. [실행 중 추가 입력](../design/scheduling.md)
 
 **Rust**
 

@@ -125,8 +125,7 @@ pub(super) fn begin_step(
         let answers_read = unread_answers(tx, &record);
         // B2, B3: a queued run of the same agent and requester, unless it has an order, picked
         // skills, or carries a stopped step on.
-        let merge = step
-            .merge_queued
+        let merge = (step.merge_queued && record.request.dispatch_id.is_none())
             .then(|| {
                 tx.rows
                     .queued_run_of(&record.agent, record.requested_by.as_ref())
@@ -563,7 +562,7 @@ pub(super) fn finish_run(
             finish_model_call(tx, &record, model_call);
         }
         // F3: only a run that succeeded queues the reading run.
-        let queued = if finish.status == RunStatus::Succeeded {
+        let mut queued = if finish.status == RunStatus::Succeeded {
             queue_readers(tx, &record)
         } else {
             Vec::new()
@@ -605,6 +604,7 @@ pub(super) fn finish_run(
             stored.first_event_seq = first_written.or(terminal).map(|range| range.first_seq);
         }
         let finished = stored.clone();
+        advance_dispatch(tx, &finished, &mut queued)?;
         let events = EventRange {
             first_seq: finished.first_event_seq.unwrap_or(last_event_seq),
             last_seq: last_event_seq,
@@ -746,6 +746,27 @@ fn add_questions(
             if new_client_tools.contains(&question.question_id) {
                 question.expires_at = Some(expires_at);
             }
+        }
+    }
+    Ok(())
+}
+
+fn advance_dispatch(
+    tx: &mut Tx<'_>,
+    finished: &RunRecord,
+    queued: &mut Vec<stonetread_core::RunId>,
+) -> Result<()> {
+    if let Some(id) = &finished.request.dispatch_id {
+        let change = crate::dispatch::Change::Finish {
+            status: finished.status,
+            blocked: tx.rows.run_waits(&finished.run_id),
+            reason: finished
+                .error
+                .as_ref()
+                .map(|e| e.code().as_str().to_owned()),
+        };
+        if let Some(next) = super::dispatch::change(tx, id, &finished.run_id, change)? {
+            queued.push(next.run_id);
         }
     }
     Ok(())

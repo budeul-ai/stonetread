@@ -37,6 +37,8 @@ FILES = {
     "test_tool_decorator.py": "tool_macro.rs",
     "test_testing_helpers.py": "testing_helpers.rs",
     "test_mysql.py": None,
+    "test_dispatch.py": None,
+    "test_external_intake.py": None,
 }
 # Rust files whose tests without a Python twin are listed as `rust_only`, with the twin files'.
 ALSO_SCANNED = ["shutdown.rs", "sigterm.rs"]

@@ -37,8 +37,8 @@ pub(crate) fn clip(text: &str, chars: usize) -> String {
 }
 
 /// The count compaction decides by: the engine's, or the provider's last one when larger.
-pub(crate) fn tokens(request: &ModelRequest, last_input_tokens: Option<u64>) -> u64 {
-    token_count(request).max(last_input_tokens.unwrap_or(0))
+fn tokens(estimate: u64, last_input_tokens: Option<u64>) -> u64 {
+    estimate.max(last_input_tokens.unwrap_or(0))
 }
 
 /// The messages of the window this agent reads, a call's results going with the call.
@@ -146,8 +146,9 @@ fn with_skills_line(live: &Live, window: &Window, through: u64, summary: &str) -
 pub(crate) async fn maybe_compact(
     live: &mut Live,
     window: &Window,
-    request: &ModelRequest,
+    estimate: u64,
 ) -> Result<bool, Exit> {
+    let tokens = tokens(estimate, live.last_input_tokens);
     match live.compaction.clone() {
         CompactionMode::Off => Ok(false),
         CompactionMode::Auto {
@@ -155,7 +156,6 @@ pub(crate) async fn maybe_compact(
             keep_recent,
             summary_model,
         } => {
-            let tokens = tokens(request, live.last_input_tokens);
             let limit = f64::from(trigger_at) * f64::from(live.model.spec.context_window);
             #[allow(clippy::cast_precision_loss)]
             if (tokens as f64) < limit {
@@ -166,7 +166,7 @@ pub(crate) async fn maybe_compact(
             };
             auto(live, window, through, tokens, summary_model.as_deref()).await
         }
-        CompactionMode::Custom { name, code } => custom(live, window, request, &name, code).await,
+        CompactionMode::Custom { name, code } => custom(live, window, tokens, &name, code).await,
     }
 }
 
@@ -273,14 +273,14 @@ enum Summarized {
 }
 
 /// The summary request, streamed; a stop or a failure gives the estimate (2.2.1's rule).
-async fn summarize(live: &Live, model: &ResolvedModel, request: ModelRequest) -> Summarized {
+async fn summarize(
+    live: &Live,
+    model: &ResolvedModel,
+    request: ModelRequest,
+    tokenizer: &crate::TokenCounter,
+) -> Summarized {
     let signals = live.owned.signals.clone();
-    let estimate = |text: &str| {
-        Usage::new(
-            token_count(&request),
-            u64::try_from(text.len().div_ceil(3)).unwrap_or(u64::MAX),
-        )
-    };
+    let estimate = |text: &str| Usage::new(token_count(&request, tokenizer), tokenizer.count(text));
     let failed = |error: String, text: &str, usage: Option<Usage>| Summarized::Failed {
         error,
         usage: usage.unwrap_or_else(|| estimate(text)),
@@ -352,6 +352,25 @@ fn resolve_summary_model(live: &Live, name: Option<&str>) -> Option<ResolvedMode
     }
 }
 
+fn summary_request(
+    live: &Live,
+    window: &Window,
+    through: u64,
+    model: &ResolvedModel,
+) -> ModelRequest {
+    ModelRequest::new(
+        model.model.clone(),
+        [
+            ChatMessage::system(SUMMARIZE),
+            crate::context::framework_message(
+                FrameworkMessage::CompactionInput,
+                summary_text(live, window, through),
+            ),
+        ],
+    )
+    .params(ModelParams::new().thinking(false))
+}
+
 /// `Compaction::auto()` at `through`.
 async fn auto(
     live: &mut Live,
@@ -363,21 +382,17 @@ async fn auto(
     let Some(model) = resolve_summary_model(live, summary_model) else {
         return Ok(false);
     };
+    let key = format!("{}:{}", model.provider.name(), model.model);
+    let tokenizer = live
+        .owned
+        .settings
+        .pinned_counter(&live.snapshot, &key)
+        .map_err(Exit::Failed)?;
     let messages = read_messages(live, window)
         .iter()
         .filter(|stored| stored.seq <= through)
         .count();
-    let request = ModelRequest::new(
-        model.model.clone(),
-        [
-            ChatMessage::system(SUMMARIZE),
-            crate::context::framework_message(
-                FrameworkMessage::CompactionInput,
-                summary_text(live, window, through),
-            ),
-        ],
-    )
-    .params(ModelParams::new().thinking(false));
+    let request = summary_request(live, window, through, &model);
     // Leave the already admitted step available when the optional summary would exceed the budget.
     if live.budget.admit(live.usage).is_err() {
         return Ok(false);
@@ -396,7 +411,7 @@ async fn auto(
             model: model.model.clone(),
         })
         .await?;
-    let compacted = match summarize(live, &model, request).await {
+    let compacted = match summarize(live, &model, request, &tokenizer).await {
         Summarized::Lost => return Err(Exit::Lost),
         Summarized::Failed {
             error,
@@ -499,11 +514,10 @@ fn what_the_request_reads(live: &Live, window: &Window) -> Vec<StoredMessage> {
 async fn custom(
     live: &mut Live,
     window: &Window,
-    request: &ModelRequest,
+    tokens_before: u64,
     name: &str,
     code: Arc<dyn CustomCompaction>,
 ) -> Result<bool, Exit> {
-    let tokens_before = tokens(request, live.last_input_tokens);
     let previous_through_seq = window.compaction.as_ref().map_or(0, |c| c.through_seq);
     let input = CompactionInput {
         scope: live.owned.record.scope.clone(),
@@ -589,10 +603,11 @@ mod tests {
     #[test]
     fn the_providers_larger_count_is_used() {
         let request = ModelRequest::new("m", [ChatMessage::user("abc")]);
-        let own = token_count(&request);
-        assert_eq!(tokens(&request, None), own);
-        assert_eq!(tokens(&request, Some(own - 1)), own);
-        assert_eq!(tokens(&request, Some(own + 100)), own + 100);
+        let tokenizer = crate::TokenCounter::default();
+        let own = token_count(&request, &tokenizer);
+        assert_eq!(tokens(own, None), own);
+        assert_eq!(tokens(own, Some(own - 1)), own);
+        assert_eq!(tokens(own, Some(own + 100)), own + 100);
     }
 
     #[test]

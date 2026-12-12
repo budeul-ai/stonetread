@@ -37,7 +37,11 @@ pub(super) async fn record_input(
     tx.finish(result).await
 }
 
-async fn record_in(tx: &mut Tx, input: ThreadInput, plan: EventPlan<'_>) -> Res<InputOutcome> {
+pub(super) async fn record_in(
+    tx: &mut Tx,
+    input: ThreadInput,
+    plan: EventPlan<'_>,
+) -> Res<InputOutcome> {
     tx.refuse_closed()?;
     let interrupts_before = tx.interrupt_count().await?;
     let mut taken = Taken::default();

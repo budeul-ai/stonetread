@@ -196,6 +196,85 @@ impl Runtime {
         self.inner.engine.run(request).await
     }
 
+    /// Atomically admit a single agent's AG-UI input without opening a subscription.
+    pub async fn accept_agui(
+        &self,
+        thread: &ThreadId,
+        agent: impl Into<AgentKey>,
+        request: &RunAgentInput,
+        by: &Author,
+    ) -> Result<()> {
+        let incoming = self.read_input(thread, request, by).await?;
+        self.inner
+            .engine
+            .respond(
+                &crate::ExecutionScope::from(thread),
+                agent.into(),
+                incoming,
+                by,
+            )
+            .await
+    }
+
+    /// Route all candidate messages outside the transaction. The store atomically schedules
+    /// only newly accepted ordinary messages. Replies continue their existing runs.
+    pub async fn dispatch_agui<P: Into<Option<crate::DispatchPlan>>>(
+        &self,
+        thread: &ThreadId,
+        request: &RunAgentInput,
+        by: &Author,
+        mut route: impl FnMut(&Message, &[crate::agui::Tool]) -> P,
+    ) -> Result<Vec<crate::DispatchHandle>> {
+        let incoming = self.read_input(thread, request, by).await?;
+        let mut routes = std::collections::BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for message in &incoming.messages {
+            if seen.insert(&message.id)
+                && let Some(plan) = route(message, &incoming.client_tools).into()
+            {
+                routes.insert(message.id.clone(), plan);
+            }
+        }
+        self.inner
+            .engine
+            .dispatch_input(thread, incoming, by, routes)
+            .await
+    }
+
+    /// Reserve an ordered plan with one public user message. Reuse its ID on retry.
+    pub async fn dispatch(
+        &self,
+        thread: &ThreadId,
+        message: Message,
+        plan: crate::DispatchPlan,
+    ) -> Result<crate::DispatchHandle> {
+        self.inner.engine.dispatch(thread, message, plan).await
+    }
+
+    /// Find the plan that owns this run, including a blocking continuation.
+    /// An observer can check this before scheduling another agent.
+    pub async fn dispatch_for_run(&self, run: &RunRef) -> Result<Option<crate::DispatchHandle>> {
+        let Some(thread) = run.scope.conversation_id() else {
+            return Ok(None);
+        };
+        let Some(record) = self.inner.store.run(run).await? else {
+            return Err(crate::Error::run_not_found(&run.scope, &run.run_id));
+        };
+        let Some(id) = record.request.dispatch_id else {
+            return Ok(None);
+        };
+        self.dispatch_handle(thread, id).await.map(Some)
+    }
+
+    /// Reopen an existing plan by its original user message ID.
+    pub async fn dispatch_handle(
+        &self,
+        thread: &ThreadId,
+        id: impl Into<crate::MessageId>,
+    ) -> Result<crate::DispatchHandle> {
+        self.inner.engine.dispatch_handle(thread, id.into()).await
+    }
+
     /// Accepts one user message from an external service. The host authenticates `by` and
     /// chooses the conversation, agent and source namespace. StoneTread stores the message and
     /// its execution reservation atomically, choosing a run ID when it needs a new run.

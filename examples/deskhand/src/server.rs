@@ -124,23 +124,51 @@ pub struct After {
     follow: Option<u8>,
 }
 
-/// Who answers the person's new messages: the agents called with `@support` or `@ops`, in the
-/// order they are called; nobody called means support.
-pub fn responders(messages: &[Message]) -> Vec<&'static str> {
-    let text = messages
-        .iter()
-        .map(Message::text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut called: Vec<(usize, &'static str)> = [("@support", "support"), ("@ops", "ops")]
-        .into_iter()
-        .filter_map(|(m, a)| text.find(m).map(|at| (at, a)))
-        .collect();
-    called.sort_by_key(|(at, _)| *at);
-    if called.is_empty() && !messages.is_empty() {
-        return vec!["support"];
+/// A mention only applies to its own message. Repeated mentions call an agent once.
+fn responders(text: &str) -> (&'static str, Option<&'static str>) {
+    match (text.find("@support"), text.find("@ops")) {
+        (Some(support), Some(ops)) if ops < support => ("ops", Some("support")),
+        (Some(_), Some(_)) => ("support", Some("ops")),
+        (None, Some(_)) => ("ops", None),
+        _ => ("support", None),
     }
-    called.into_iter().map(|(_, a)| a).collect()
+}
+
+/// Only use the regular mergeable queue when every candidate targets the same agent.
+/// The Store decides which IDs are new under the conversation lock.
+fn common_agent(request: &agui::RunAgentInput) -> Option<&'static str> {
+    let mut route = None;
+    for message in &request.messages {
+        let agui::Message::User(user) = message else {
+            continue;
+        };
+        let text = user.content.to_text();
+        if text.is_empty() {
+            continue;
+        }
+        let (first, next) = responders(&text);
+        if next.is_some() || route.is_some_and(|previous| previous != first) {
+            return None;
+        }
+        route = Some(first);
+    }
+    // Resumes and client tool results can continue a run without any new message.
+    Some(route.unwrap_or("support"))
+}
+
+fn route_message(message: &Message, tools: &[agui::Tool]) -> DispatchPlan {
+    let (first, next) = responders(message.text());
+    let mut plan = DispatchPlan::start(first);
+    if first == "support" {
+        plan = plan.client_tools(tools.iter().cloned());
+    }
+    if let Some(agent) = next {
+        plan = plan.then_on_success(agent);
+        if agent == "support" {
+            plan = plan.client_tools(tools.iter().cloned());
+        }
+    }
+    plan
 }
 
 async fn join(app: &App, thread: &ThreadId, me: &User) -> Result<(), ApiError> {
@@ -150,36 +178,27 @@ async fn join(app: &App, thread: &ThreadId, me: &User) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Stores the request whole and starts the runs for the new messages.
+/// Atomically store the input and its reservations, then let the caller open SSE if needed.
 async fn take(
     app: &App,
     thread: &ThreadId,
-    request: &agui::RunAgentInput,
+    mut request: agui::RunAgentInput,
     me: &User,
 ) -> Result<(), ApiError> {
     join(app, thread, me).await?;
-    let received = app.runtime.receive(thread, request, &me.author()).await?;
-    let screen_tools: Vec<agui::Tool> = received
-        .client_tools
-        .iter()
-        .filter(|t| SCREEN_TOOLS.contains(&t.name.as_str()))
-        .cloned()
-        .collect();
-    let mut first: Option<RunId> = None;
-    for agent in responders(&received.messages) {
-        let mut req = RunRequest::new(thread, agent).requested_by(me.author());
-        if agent == "support" {
-            req = req.client_tools(screen_tools.clone());
-        }
-        if let Some(prev) = &first {
-            req = req.starts_after(prev.clone());
-        }
-        let run = app.runtime.run(req).await?;
-        tracing::info!(thread = %thread, run = %run.run_id, agent, status = ?run.status, "run requested");
-        first.get_or_insert(run.run_id);
-    }
-    for run in &received.continued {
-        tracing::info!(thread = %thread, run = %run.run_id, status = ?run.status, "run continued by the request");
+    let agent = common_agent(&request);
+    // Filter the screen offer before admission so it also applies to continuations.
+    request
+        .tools
+        .retain(|tool| agent != Some("ops") && SCREEN_TOOLS.contains(&tool.name.as_str()));
+    if let Some(agent) = agent {
+        app.runtime
+            .accept_agui(thread, agent, &request, &me.author())
+            .await?;
+    } else {
+        app.runtime
+            .dispatch_agui(thread, &request, &me.author(), route_message)
+            .await?;
     }
     Ok(())
 }
@@ -191,7 +210,7 @@ async fn run(
     Query(q): Query<After>,
     agui::Input(request): agui::Input,
 ) -> Result<agui::Sse, ApiError> {
-    take(&app, &thread, &request, &me).await?;
+    take(&app, &thread, request, &me).await?;
     let at = match q.after {
         Some(seq) => Subscribe::after(seq),
         None => Subscribe::join(),
@@ -207,7 +226,7 @@ async fn post_message(
     Path(thread): Path<ThreadId>,
     agui::Input(request): agui::Input,
 ) -> Result<StatusCode, ApiError> {
-    take(&app, &thread, &request, &me).await?;
+    take(&app, &thread, request, &me).await?;
     Ok(StatusCode::ACCEPTED)
 }
 

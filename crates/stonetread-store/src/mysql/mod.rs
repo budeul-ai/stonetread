@@ -9,6 +9,7 @@
 //! The transaction clock is `UTC_TIMESTAMP(6)` plus the [`ClockOffset`], read after the
 //! scope row is locked or evaluated in the SQL statement.
 
+mod dispatch;
 mod grants;
 mod input;
 mod migrations;
@@ -398,6 +399,56 @@ impl Store for MysqlStore {
         Box::pin(async move {
             crate::checks::new_run(&request)?;
             self.retry(|| Box::pin(request::request_run(self, request.clone(), plan)))
+                .await
+        })
+    }
+
+    fn dispatch_input<'a>(
+        &'a self,
+        input: ThreadInput,
+        routes: std::collections::BTreeMap<
+            stonetread_core::MessageId,
+            stonetread_core::DispatchPlan,
+        >,
+        events: EventPlan<'a>,
+    ) -> StoreFuture<'a, InputOutcome> {
+        Box::pin(async move {
+            crate::checks::input(&input)?;
+            input.scope.validate_conversation()?;
+            self.retry(|| Box::pin(dispatch::batch(self, input.clone(), &routes, events)))
+                .await
+        })
+    }
+    fn record_dispatch<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        message: stonetread_core::Message,
+        plan: stonetread_core::DispatchPlan,
+        events: EventPlan<'a>,
+    ) -> StoreFuture<'a, stonetread_core::DispatchAdmission> {
+        Box::pin(async move {
+            let record = crate::dispatch::Record::new(thread, &message, &plan)?;
+            self.retry(|| {
+                Box::pin(dispatch::admit(
+                    self,
+                    record.clone(),
+                    message.clone(),
+                    events,
+                ))
+            })
+            .await
+        })
+    }
+
+    fn dispatch_snapshot<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        id: &'a stonetread_core::MessageId,
+    ) -> StoreFuture<'a, stonetread_core::DispatchSnapshot> {
+        Box::pin(async move {
+            thread.validate()?;
+            id.validate()?;
+            self.retry(|| Box::pin(dispatch::snapshot(self, thread, id)))
                 .await
         })
     }
