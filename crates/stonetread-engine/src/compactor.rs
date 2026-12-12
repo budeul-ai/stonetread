@@ -282,12 +282,16 @@ async fn summarize(
     let signals = live.owned.signals.clone();
     let mut text = String::new();
     let mut reported = None;
+    let mut dispatched = false;
     let error = 'response: {
         let started = tokio::select! {
             biased;
-            () = signals.lost() => return Summarized::Lost,
+            () = signals.lost() => break 'response Some("stopped".into()),
             () = signals.cancelled() => break 'response Some("stopped".into()),
-            started = model.provider.stream(request.clone()) => started,
+            started = async {
+                dispatched = true;
+                model.provider.stream(request.clone()).await
+            } => started,
         };
         let mut events = match started {
             Ok(events) => events,
@@ -297,7 +301,7 @@ async fn summarize(
         loop {
             let event = tokio::select! {
                 biased;
-                () = signals.lost() => return Summarized::Lost,
+                () = signals.lost() => break 'response Some("stopped".into()),
                 () = signals.cancelled() => break 'response Some("stopped".into()),
                 event = events.next() => event,
             };
@@ -319,9 +323,14 @@ async fn summarize(
             None => Some("the model's response ended before it finished".into()),
         }
     };
-    let estimated = reported.is_none();
+    // A refused event flush stops the stream too, but leaves the fence valid.
+    if signals.is_lost() && signals.refusal().is_none() {
+        return Summarized::Lost;
+    }
+    let estimated = dispatched && reported.is_none();
     let (text, usage) = match reported {
         Some(usage) => (text, usage),
+        None if !dispatched => (text, Usage::default()),
         None => match tokenizer
             .measure(move |counter| {
                 let usage = Usage::new(token_count(&request, counter), counter.count(&text));
@@ -422,45 +431,35 @@ async fn auto(
             model: model.model.clone(),
         })
         .await?;
-    let compacted = match summarize(live, &model, request, &tokenizer).await {
+    let (summary, usage, estimated) = match summarize(live, &model, request, &tokenizer).await {
         Summarized::Lost => return Err(Exit::Lost),
         Summarized::Failed {
             error,
             usage,
             estimated,
-        } => {
-            tracing::warn!(%error, "a compaction failed; the step goes on without it");
-            port.finish_model_call(ModelCallFinish {
-                id,
-                usage,
-                usage_estimated: estimated,
-                detail: Some(json!({ "error": error })),
-            })
-            .await?;
-            live.usage.add(usage);
-            false
-        }
+        } => (Err(error), usage, estimated),
         Summarized::Done {
             text,
             usage,
             estimated,
         } => {
             let summary = with_skills_line(live, window, through, &text);
-            if let Err(error) =
+            let checked =
                 stonetread_core::limits::check_payload_text("a compaction summary", &summary)
-            {
-                // Too large to store: a failed compaction.
-                tracing::warn!(%error, "a compaction failed; the step goes on without it");
-                port.finish_model_call(ModelCallFinish {
-                    id,
-                    usage,
-                    usage_estimated: estimated,
-                    detail: Some(json!({ "error": error.message() })),
-                })
-                .await?;
-                live.usage.add(usage);
-                return Ok(false);
-            }
+                    .map(|()| summary)
+                    .map_err(|error| error.message().to_owned());
+            (checked, usage, estimated)
+        }
+    };
+    let call = ModelCallFinish {
+        id,
+        usage,
+        usage_estimated: estimated,
+        detail: None,
+    };
+    let compacted = summary.is_ok();
+    let written = match summary {
+        Ok(summary) => {
             port.save_compaction(NewCompaction {
                 agent: live.key().clone(),
                 through_seq: through,
@@ -470,18 +469,26 @@ async fn auto(
                     "tokens_before": tokens_before,
                     "messages": messages,
                 }),
-                model_call: Some(ModelCallFinish {
-                    id,
-                    usage,
-                    usage_estimated: estimated,
-                    detail: None,
-                }),
+                model_call: Some(call.clone()),
             })
-            .await?;
-            live.usage.add(usage);
-            true
+            .await
+        }
+        Err(error) => {
+            tracing::warn!(%error, "a compaction failed; the step goes on without it");
+            port.finish_model_call(ModelCallFinish {
+                detail: Some(json!({ "error": error })),
+                ..call
+            })
+            .await
         }
     };
+    if written.is_err() && live.owned.signals.refusal().is_some() {
+        // The failure finish closes the reserved step. Settle the separate summary
+        // row first, without resubmitting its rejected summary or provider detail.
+        port.settle_refused_compaction(call).await?;
+    }
+    live.usage.add(usage);
+    written?;
     port.emit(RunEvent::StepFinished {
         name: "compaction".into(),
     });

@@ -377,6 +377,96 @@ async fn a_stop_during_compaction_finishes_both_model_calls(backend: Backend) {
 }
 
 #[tokio::test]
+async fn a_stop_before_summary_dispatch_charges_neither_call() {
+    let model = ScriptedProvider::new().spec(small_window());
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    thread_of(&h, &t, 30).await;
+    let reserved = Hold::new();
+    h.a()
+        .store
+        .fault_next("start_model_call", Fault::HoldReply(reserved.clone()));
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    reserved.entered().await;
+    h.a().engine.cancel(&handle.run_ref()).await.unwrap();
+    reserved.release();
+    let result = handle.wait().await.unwrap();
+    assert_eq!(result.outcome, Outcome::Cancelled);
+    assert_eq!(result.usage, Usage::default());
+    assert!(model.requests().is_empty());
+    let calls = h.base.model_calls(&handle.run_ref()).await.unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert!(call.finished_at.is_some());
+        assert_eq!(call.usage, Usage::default());
+        assert!(!call.usage_estimated);
+    }
+}
+
+crate::both!(a_refused_compaction_settles_both_calls_without_saving_the_summary);
+async fn a_refused_compaction_settles_both_calls_without_saving_the_summary(backend: Backend) {
+    for method in ["save_compaction", "finish_model_call", "flush_events"] {
+        let usage = Usage::new(17, 3);
+        let pause = Pause::new();
+        let reply = Reply::text("summary").usage(usage);
+        let reply = match method {
+            "finish_model_call" => reply.fails_after(2, model_down()),
+            "flush_events" => reply.pause_after(2, pause.clone()),
+            _ => reply,
+        };
+        let model = ScriptedProvider::new().spec(small_window()).then(reply);
+        let parts = Parts::new(&model).agent(agent("a").build().unwrap());
+        let Some(h) = Harness::agents_on(backend, 1, parts).await else {
+            return;
+        };
+        let t = thread("t");
+        thread_of(&h, &t, 30).await;
+        let refuse = || {
+            h.a()
+                .store
+                .fault_next(method, Fault::Refuse(ErrorCode::InvalidArgument));
+        };
+        refuse();
+        let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        if method == "flush_events" {
+            pause.entered().await;
+            // Reject both the cycle and the individual batch while the summary is open.
+            refuse();
+            h.a().tick_flush().await;
+        }
+        let result = tokio::time::timeout(PATIENCE, handle.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        pause.release();
+        assert_eq!(failure(&result).code(), ErrorCode::Internal);
+        let rows = h.base.model_calls(&handle.run_ref()).await.unwrap();
+        let [step, summary] = rows.as_slice() else {
+            panic!("expected a reserved step and a summary, got {rows:?}");
+        };
+        assert!(step.finished_at.is_some());
+        assert_eq!(step.usage, Usage::default());
+        assert!(summary.finished_at.is_some(), "{method}");
+        assert_eq!(summary.usage, usage);
+        assert!(!summary.usage_estimated);
+        assert_eq!(summary.detail, None);
+        assert_eq!(result.usage, usage);
+        assert_eq!(model.requests().len(), 1);
+        assert_eq!(
+            h.a().store.count("save_compaction"),
+            usize::from(method == "save_compaction")
+        );
+        assert!(
+            h.base
+                .latest_compaction(&t, &"a".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_failed_window_read_closes_the_undispatched_step() {
     let model = ScriptedProvider::new();
     let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;

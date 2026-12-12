@@ -161,27 +161,23 @@ pub(super) async fn read(
         held: String::new(),
     };
     let result = receive(live, &request, &mut open, context, pending).await;
-    let end = match result {
-        Ok(finish) => Ok(finish),
-        Err(Cut::Lost) => return Err(Exit::Lost),
+    match &result {
+        Err(Cut::Lost) => {
+            // A refused event batch still leaves this worker responsible for usage.
+            // Count held text without emitting anything else into the rejected stream.
+            if !pending.was_dispatched() || live.owned.signals.refusal().is_none() {
+                return Err(Exit::Lost);
+            }
+            open.text.push_str(&open.held);
+        }
         Err(Cut::Stopped) if !pending.was_dispatched() => return Err(Exit::Cancelled),
-        Err(Cut::Stopped) => Err((json!({ "cut_off": "stop" }), Exit::Cancelled)),
-        Err(Cut::Failed(message)) => Err((
-            json!({ "error": message }),
-            Exit::Failed(Error::new(ErrorCode::ModelFailed, message)),
-        )),
-        Err(Cut::Incomplete { reason }) => Err((
-            json!({ "finish_reason": reason }),
-            Exit::Failed(Error::new(
-                ErrorCode::ModelFailed,
-                format!("the model returned an incomplete response ({reason})"),
-            )),
-        )),
-    };
-    if end.is_err() {
-        live.owned.port.hurry();
+        _ => {
+            if result.is_err() {
+                live.owned.port.hurry();
+            }
+            open.close_all(live, result.is_err());
+        }
     }
-    open.close_all(live, end.is_err());
     // Share one accounting path across successful, failed and stopped streams.
     let estimated = open.reported_usage.is_none();
     let (open, usage) = match open.reported_usage {
@@ -196,6 +192,22 @@ pub(super) async fn read(
             .map_err(Exit::Failed)?,
     };
     pending.record_usage(usage, estimated);
+    let end = match result {
+        Ok(finish) => Ok(finish),
+        Err(Cut::Lost) => return Err(Exit::Lost),
+        Err(Cut::Stopped) => Err((json!({ "cut_off": "stop" }), Exit::Cancelled)),
+        Err(Cut::Failed(message)) => Err((
+            json!({ "error": message }),
+            Exit::Failed(Error::new(ErrorCode::ModelFailed, message)),
+        )),
+        Err(Cut::Incomplete { reason }) => Err((
+            json!({ "finish_reason": reason }),
+            Exit::Failed(Error::new(
+                ErrorCode::ModelFailed,
+                format!("the model returned an incomplete response ({reason})"),
+            )),
+        )),
+    };
     match end {
         Ok(finish) => Ok(Response {
             reasoning: open.reasoning,
@@ -260,6 +272,11 @@ async fn receive(
     let mut finish = None;
     let mut seen = 0usize;
     loop {
+        // Account for every event already read, including Usage at the batch boundary.
+        if seen == ROOM_EVERY {
+            live.owned.port.room().await.map_err(|_| Cut::Lost)?;
+            seen = 0;
+        }
         let event = tokio::select! {
             biased;
             () = signals.lost() => return Err(Cut::Lost),
@@ -276,9 +293,6 @@ async fn receive(
             Some(Ok(event)) => event,
         };
         seen += 1;
-        if seen.is_multiple_of(ROOM_EVERY) {
-            live.owned.port.room().await.map_err(|_| Cut::Lost)?;
-        }
         let port = &live.owned.port;
         match event {
             ModelEvent::Reasoning(piece) => {

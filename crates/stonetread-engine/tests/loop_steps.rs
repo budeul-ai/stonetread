@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use serde_json::json;
 use stonetread_core::{
     Answer, ChatMessage, ErrorCode, ModelCallPurpose, Outcome, QuestionId, Role, RunStatus,
-    ToolCallStatus, tools::ask_user,
+    ToolCallStatus, Usage, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::tools::{counting, held};
@@ -52,7 +52,7 @@ crate::both!(refused_writes_keep_model_usage_without_replaying_output);
 /// A refused write keeps its fence. The failure finish must still account for the call.
 async fn refused_writes_keep_model_usage_without_replaying_output(backend: Backend) {
     for method in ["write_step", "finish_run"] {
-        let usage = stonetread_core::Usage::new(17, 3);
+        let usage = Usage::new(17, 3);
         let model = ScriptedProvider::new().then(Reply::text("discarded").usage(usage));
         let parts = Parts::new(&model).agent(agent("a").build().unwrap());
         let Some(h) = Harness::agents_on(backend, 1, parts).await else {
@@ -84,6 +84,55 @@ async fn refused_writes_keep_model_usage_without_replaying_output(backend: Backe
         }
         assert_eq!(h.a().store.count("write_step"), 1);
         model.assert_done();
+    }
+}
+
+crate::both!(a_refused_event_batch_keeps_usage_without_replaying_the_stream);
+async fn a_refused_event_batch_keeps_usage_without_replaying_the_stream(backend: Backend) {
+    let usage = Usage::new(17, 3);
+    for reported in [true, false] {
+        let pause = Pause::new();
+        // Usage is event 64, where the stream waits for room in the writer.
+        let reply = Reply::text("x".repeat(63)).in_pieces(1);
+        let reply = if reported {
+            reply.usage(usage).pause_after(64, pause.clone())
+        } else {
+            reply.without_usage().pause_after(63, pause.clone())
+        };
+        let model = ScriptedProvider::new().then(reply);
+        let parts = Parts::new(&model).agent(agent("a").build().unwrap());
+        let Some(h) = Harness::agents_on(backend, 1, parts).await else {
+            return;
+        };
+        let t = thread("t");
+        let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        pause.entered().await;
+        // Refuse both the batch and the single-run retry.
+        for _ in 0..2 {
+            h.a()
+                .store
+                .fault_next("flush_events", Fault::Refuse(ErrorCode::InvalidArgument));
+        }
+        h.a().tick_flush().await;
+        let result = tokio::time::timeout(PATIENCE, handle.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        pause.release();
+        assert_eq!(failure(&result).code(), ErrorCode::Internal);
+        let calls = h.base.model_calls(&handle.run_ref()).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].finished_at.is_some());
+        assert!(calls[0].detail.is_none());
+        assert_eq!(calls[0].usage, result.usage);
+        assert_eq!(calls[0].usage_estimated, !reported);
+        if reported {
+            assert_eq!(result.usage, usage);
+        } else {
+            assert!(result.usage.input_tokens > 0 && result.usage.output_tokens > 0);
+        }
+        assert_empty(&h.messages(&t).await);
+        assert_empty(&payloads(&h.events(&t).await, "TEXT_DELTA"));
     }
 }
 
