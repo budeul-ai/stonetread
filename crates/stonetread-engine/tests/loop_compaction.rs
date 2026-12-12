@@ -314,6 +314,43 @@ async fn a_compactions_model_call_row_is_written_before_its_request() {
 }
 
 #[tokio::test]
+async fn compaction_counts_reasoning_without_publishing_it() {
+    for reported in [None, Some(Usage::new(17, 7).reasoning_tokens(4))] {
+        let reply = Reply::text("S").reasoning("secret").in_pieces(1);
+        let model = ScriptedProvider::new()
+            .spec(small_window())
+            .then(match reported {
+                Some(usage) => reply.usage(usage),
+                None => reply.without_usage(),
+            })
+            .then(Reply::text("done").usage(Usage::default()));
+        let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+        let t = thread("t");
+        thread_of(&h, &t, 30).await;
+        let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        let result = run.wait().await.unwrap();
+        assert_eq!(result.outcome, Outcome::Succeeded);
+        let rows = compaction_rows(&h, &run.run_ref()).await;
+        let summary = &rows[0];
+        assert_eq!(summary.usage_estimated, reported.is_none());
+        if let Some(usage) = reported {
+            assert_eq!(summary.usage, usage);
+        } else {
+            // The default tokenizer counts "secret" as two tokens and "S" as one.
+            assert_eq!(summary.usage.reasoning_tokens, 2);
+            assert_eq!(summary.usage.output_tokens, 3);
+        }
+        assert_eq!(result.usage, summary.usage);
+        assert_eq!(
+            texts(&model.requests()[1])[0],
+            "The conversation before this point, summarized:\nS"
+        );
+        assert_empty(&payloads(&h.events(&t).await, "REASONING_DELTA"));
+        model.assert_done();
+    }
+}
+
+#[tokio::test]
 async fn a_failed_compaction_leaves_the_thread_as_it_is() {
     let model = ScriptedProvider::new()
         .spec(small_window())

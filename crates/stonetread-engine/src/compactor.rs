@@ -281,6 +281,8 @@ async fn summarize(
 ) -> Summarized {
     let signals = live.owned.signals.clone();
     let mut text = String::new();
+    // Keep reasoning separate from the summary, solely to estimate missing usage.
+    let mut reasoning = String::new();
     let mut reported = None;
     let mut dispatched = false;
     let error = 'response: {
@@ -309,6 +311,7 @@ async fn summarize(
                 None => break,
                 Some(Err(error)) => break 'response Some(error.to_string()),
                 Some(Ok(ModelEvent::Text(piece))) => text.push_str(&piece),
+                Some(Ok(ModelEvent::Reasoning(piece))) => reasoning.push_str(&piece),
                 Some(Ok(ModelEvent::Usage(usage))) => reported = Some(usage),
                 Some(Ok(ModelEvent::Finish(reason))) => finish = Some(reason),
                 Some(Ok(_)) => {}
@@ -333,7 +336,11 @@ async fn summarize(
         None if !dispatched => (text, Usage::default()),
         None => match tokenizer
             .measure(move |counter| {
-                let usage = Usage::new(token_count(&request, counter), counter.count(&text));
+                let usage = counter.usage(
+                    token_count(&request, counter),
+                    [text.as_str()],
+                    [reasoning.as_str()],
+                );
                 (text, usage)
             })
             .await
