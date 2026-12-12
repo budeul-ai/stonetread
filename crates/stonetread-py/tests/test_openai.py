@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 
-@pytest.mark.parametrize("room", ["노들", "노들 회의실"])
+@pytest.mark.parametrize("room", ["부들", "부들 회의실"])
 def test_openai_room_tool_round_trip(monkeypatch: pytest.MonkeyPatch, room: str) -> None:
     requests: list[dict[str, Any]] = []
 

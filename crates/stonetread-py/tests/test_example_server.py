@@ -54,16 +54,16 @@ class HeldDb(Db):
 
 
 async def the_app() -> HeldDb:
-    """Project p1 with the instances AA, 검색봇 and nodeul; thread t1 of 민수 (user:1) and AA;
-    thread t2 of 민수, 지영 (user:2), AA and 검색봇; thread t3 of 민수 and nodeul."""
+    """Project p1 with the instances AA, 검색봇 and budeul; thread t1 of 민수 (user:1) and AA;
+    thread t2 of 민수, 지영 (user:2), AA and 검색봇; thread t3 of 민수 and budeul."""
     db = HeldDb()
     await db.add_project("p1", "봄 행사", "행사 예산은 원 단위로 적는다.")
     await db.add_instance("aa", "AA", "scripted", "존댓말로 짧게 답한다.")
     await db.add_instance("search", "검색봇", "scripted:search", "찾아서 보여 준다.")
-    await db.add_instance("nodeul", "nodeul", "scripted:nodeul", "화면을 움직인다.")
+    await db.add_instance("budeul", "budeul", "scripted:budeul", "화면을 움직인다.")
     await db.add_thread("t1", "p1", ["user:1", "instance:aa"])
     await db.add_thread("t2", "p1", ["user:1", "user:2", "instance:aa", "instance:search"])
-    await db.add_thread("t3", "p1", ["user:1", "instance:nodeul"])
+    await db.add_thread("t3", "p1", ["user:1", "instance:budeul"])
     return db
 
 

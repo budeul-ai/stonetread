@@ -14,7 +14,7 @@ Agent Navigator에서 Client Tool은 모델이 지정한 페이지나 메시지�
 두 언어의 서버 예제는 `private-1` 대화에서 브라우저의 요청과 후속 응답을 재현한다.
 
 1. 사용자 `user:1`이 “프로젝트 열어 줘”를 보낸다. 요청은 `open_page`와 `other` 두 도구를 제시한다.
-2. 앱은 `receive`로 요청을 접수하고, 이 대화에서 허용한 이름 중 실제로 제시된 `open_page`만 `nodeul`에 전달한다. 전체 코드는 모델이 `other`를 보지 못했는지 확인한다.
+2. 앱은 `receive`로 요청을 접수하고, 이 대화에서 허용한 이름 중 실제로 제시된 `open_page`만 `budeul`에 전달한다. 전체 코드는 모델이 `other`를 보지 못했는지 확인한다.
 3. 모델이 `open_page({"path":"/projects/spring"})`를 요청한다. 호출 ID는 run 결과의 `client_tool_calls`에 있다.
 4. 브라우저 handler의 결과 “봄 행사 화면을 열었다”를 같은 호출 ID의 `tool` 메시지로 다음 요청에 싣는다.
 5. 두 번째 `receive`가 반환한 `continued` 핸들을 기다리면 “프로젝트를 열었습니다.”가 출력된다.
@@ -36,7 +36,7 @@ let screen_tools = received.client_tools.into_iter().filter(|t| {
 });
 let first = runtime
     .run(
-        RunRequest::new(&thread, "nodeul")
+        RunRequest::new(&thread, "budeul")
             .requested_by(me.clone())
             .client_tools(screen_tools),
     )
@@ -56,7 +56,7 @@ screen_tools = [
     for t in received.client_tools
     if thread == "private-1" and t["name"] in {"open_page", "show_message"}
 ]
-run = await runtime.run(thread, "nodeul", requested_by=user, client_tools=screen_tools)
+run = await runtime.run(thread, "budeul", requested_by=user, client_tools=screen_tools)
 [call] = (await run.wait()).client_tool_calls
 ```
 
@@ -156,10 +156,10 @@ result = await continued.wait()
   실행하고, `open_page`의 결과와 함께 읽는다.
   승인이 열려 있는 동안에는 `open_page`의 시계가 가지 않는다. 승인에 답한 뒤부터 간다.
 - **결과가 두 번 올 때.** 먼저 접수한 결과만 저장한다. AG-UI 요청에서는 현재 결과 대기 중인 호출에 해당하는 `tool` 메시지만 읽는다. 신뢰된 앱 코드의 `submit_tool_results`에 없는 호출 ID를 넘기면 `TOOL_CALL_NOT_FOUND`다.
-- **결과가 오지 않을 때.** 브라우저가 닫혔다면 nodeul의 다음 run은 결과를 기다리며 줄에 남고, 다른
+- **결과가 오지 않을 때.** 브라우저가 닫혔다면 budeul의 다음 run은 결과를 기다리며 줄에 남고, 다른
   agent의 run은 먼저 돈다. `client_tool_timeout`이 지나면 pod들이 몇 초마다 도는
   점검(`RunQueue`)에서 그 호출을 찾아 `expired`로 둔다. 결과는 그때 적지 않고 run도 줄 세우지 않는다. 기다리던
-  nodeul의 run이 시작하거나 nodeul의 다음 run이 오면 그 run이 화면이 제때 결과를 보내지 않았다(실행됐는지는
+  budeul의 run이 시작하거나 budeul의 다음 run이 오면 그 run이 화면이 제때 결과를 보내지 않았다(실행됐는지는
   모른다)는 결과를 적는다. 만료된 뒤에 온 결과는 버린다.
 - **멈출 때.** `cancel(run)`이나 `cancel_thread`는 결과를 기다리던 호출(`awaiting_client`)을 `cancelled`로 두고
   그 질문을 닫는다. 결과 없는 호출을 남기고 `succeeded`로 끝난 run도 `cancel(run)`할 수 있고, run의 상태는 그대로다.

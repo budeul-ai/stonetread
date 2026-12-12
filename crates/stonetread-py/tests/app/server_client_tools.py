@@ -24,7 +24,7 @@ async def run(thread: str, request: Request, after: int | None = None, me: User 
         # receive는 HTTP 서버에 붙이기의 것이다. 본문을 바이트로 읽어 넘긴다. 403이나 400이면 아무것도 저장되지 않는다
         received = await receive(runtime, thread, request, me)
 
-        # 화면을 움직이는 도구는 nodeul과 둘이 하는 thread에만 준다(규칙 10).
+        # 화면을 움직이는 도구는 budeul과 둘이 하는 thread에만 준다(규칙 10).
         client_tools = []
         if await db.is_assistant_thread(thread, me):
             client_tools = [t for t in received.client_tools if t["name"] in SCREEN_TOOLS]

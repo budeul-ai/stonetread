@@ -1,6 +1,6 @@
 {
   "request": {
-    "message": "2027-04-14 10:00–11:00 · 노들 예약을 신청합니다.",
+    "message": "2027-04-14 10:00–11:00 · 부들 예약을 신청합니다.",
     "startEvent": "RUN_STARTED",
     "agent": "booking",
     "modelCalls": [
@@ -27,7 +27,7 @@
     "unauthorizedStatus": 403,
     "outcome": "succeeded",
     "confirmed": true,
-    "toolResult": "2027-04-14 10:00–11:00 · 노들 예약이 확정됐습니다."
+    "toolResult": "2027-04-14 10:00–11:00 · 부들 예약이 확정됐습니다."
   },
   "rejected": {
     "unauthorizedStatus": 403,

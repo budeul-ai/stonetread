@@ -35,7 +35,7 @@ async def client_tools_block_2(runtime: Runtime, thread: str) -> None:
 
     run = await runtime.run(
         thread,
-        "instance:nodeul",
+        "instance:budeul",
         messages=[Message.user("봄 행사 프로젝트 열어 줘", author="user:1")],
         client_tools=[open_page],
         requested_by="user:1",
@@ -47,7 +47,7 @@ async def client_tools_block_2(runtime: Runtime, thread: str) -> None:
     call = result.client_tool_calls[0]
     assert call.name == "open_page"
 
-    # 브라우저 대신 결과를 넘긴다. nodeul의 run이 줄에 서고, 그 handle이 돌아온다.
+    # 브라우저 대신 결과를 넘긴다. budeul의 run이 줄에 서고, 그 handle이 돌아온다.
     [next_run] = await runtime.submit_tool_results(thread, [ClientToolResult(call.id, "봄 행사 프로젝트 화면을 열었다")])
     result = await next_run.wait()
     print(result.text)   # "봄 행사 프로젝트를 열었습니다."
@@ -84,7 +84,7 @@ class Setup:
         """A run that calls the screen's `open_page`; its handle and the call's id."""
         run = await self.runtime.run(
             thread,
-            "instance:nodeul",
+            "instance:budeul",
             messages=[Message.user("봄 행사 열어 줘", author="user:1")],
             client_tools=[client_tool("open_page")],
         )
@@ -98,12 +98,12 @@ class Setup:
 
 @asynccontextmanager
 async def setup(*script: Text | Call | Reply) -> AsyncIterator[Setup]:
-    """`instance:nodeul` with an approval tool `send`."""
+    """`instance:budeul` with an approval tool `send`."""
     model = ScriptedProvider(script)
     async with Runtime(
         store=MemoryStore(),
         model_providers=[model],
-        agents=[Agent("instance:nodeul", model="scripted", tools=[approval_tool("send")])],
+        agents=[Agent("instance:budeul", model="scripted", tools=[approval_tool("send")])],
         flush_interval=0.001,
     ) as runtime:
         yield Setup(model, runtime)
@@ -182,7 +182,7 @@ async def test_an_approval_and_a_client_tool_in_one_step_carry_on_in_one_run() -
     async with setup(Reply(Call("send", {}), Call("open_page", {"path": "/"})), Text("보내고 열었습니다")) as s:
         run = await s.runtime.run(
             "t-1",
-            "instance:nodeul",
+            "instance:budeul",
             messages=[Message.user("보내고 열어 줘", author="user:1")],
             client_tools=[client_tool("open_page")],
         )
@@ -218,7 +218,7 @@ async def test_cancel_closes_a_waiting_client_tool_call() -> None:
 
 @pytest.mark.asyncio
 async def test_the_client_tools_handler_keeps_only_the_screen_tools() -> None:
-    model = ScriptedProvider([Text("도구 없이 답합니다")]).script("nodeul", [Text("화면을 열 수 있습니다")])
+    model = ScriptedProvider([Text("도구 없이 답합니다")]).script("budeul", [Text("화면을 열 수 있습니다")])
     tools = [
         {"name": "open_page", "description": "앱의 화면을 연다", "parameters": {"type": "object"}},
         {"name": "show_message", "description": "알림을 띄운다", "parameters": {"type": "object"}},
@@ -228,7 +228,7 @@ async def test_the_client_tools_handler_keeps_only_the_screen_tools() -> None:
         request_t3 = body("t3", [user_message("u1", "봄 행사 열어 줘")], [])
         request_t3["tools"] = tools
         frames(await s.post("/threads/t3/runs", "user:1", request_t3))
-        names = model.requests_for("nodeul")[0].tool_names
+        names = model.requests_for("budeul")[0].tool_names
         assert "open_page" in names and "show_message" in names, names
         assert "delete_everything" not in names, names
 

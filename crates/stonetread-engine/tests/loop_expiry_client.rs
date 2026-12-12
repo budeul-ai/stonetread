@@ -275,7 +275,7 @@ fn open_page() -> ToolSpec {
 }
 
 fn page_call() -> Reply {
-    Reply::call("open_page", json!({"path": "/nodeul/projects/p-spring"}))
+    Reply::call("open_page", json!({"path": "/budeul/projects/p-spring"}))
 }
 
 #[tokio::test]
@@ -285,15 +285,15 @@ async fn an_expired_client_call_is_told_as_the_screen_did_not_answer() {
         .then_text("화면이 답하지 않았네요");
     let h = Harness::agents(
         1,
-        Parts::new(&model).agent(agent("nodeul").build().unwrap()),
+        Parts::new(&model).agent(agent("budeul").build().unwrap()),
     )
     .await;
     let t = thread("t");
     ended(
         &h,
         &t,
-        "nodeul",
-        ask(&t, "nodeul")
+        "budeul",
+        ask(&t, "budeul")
             .message(mine("열어 줘"))
             .client_tools([open_page()]),
     )
@@ -302,7 +302,7 @@ async fn an_expired_client_call_is_told_as_the_screen_did_not_answer() {
     h.a().tick_sweep().await;
     h.a().tick_sweep().await;
     assert_eq!(h.runs(&t).await.len(), 1, "no run is queued");
-    ended(&h, &t, "nodeul", ask(&t, "nodeul").message(mine("열렸어?"))).await;
+    ended(&h, &t, "budeul", ask(&t, "budeul").message(mine("열렸어?"))).await;
     let call = calls_named(&h, &t, "open_page").await.remove(0);
     assert_eq!(
         result_for(&model.requests()[1], &call.tool_call_id),
@@ -427,15 +427,15 @@ async fn a_client_tool_call_ends_the_run_succeeded_with_the_call_open() {
         .then_text("봄 행사 프로젝트를 열었습니다.");
     let h = Harness::agents(
         1,
-        Parts::new(&model).agent(agent("instance:nodeul").build().unwrap()),
+        Parts::new(&model).agent(agent("instance:budeul").build().unwrap()),
     )
     .await;
     let t = thread("t");
     let result = ended(
         &h,
         &t,
-        "instance:nodeul",
-        ask(&t, "instance:nodeul")
+        "instance:budeul",
+        ask(&t, "instance:budeul")
             .message(Message::user("봄 행사 프로젝트 열어 줘").author("user:1"))
             .client_tools([open_page()])
             .requested_by(Author::user("1")),

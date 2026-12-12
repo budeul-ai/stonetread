@@ -260,7 +260,7 @@ class Db(_Responders):
 
     async def is_assistant_thread(self, thread: str, me: User) -> bool:
         members = await self.thread_members(thread)
-        return members.users == [me.id] and len(members.instances) == 1 and members.instances[0].id == "nodeul"
+        return members.users == [me.id] and len(members.instances) == 1 and members.instances[0].id == "budeul"
 
     async def handoffs_since_person(self, thread: str) -> int:
         return self._state.handoffs.get(thread, 0)

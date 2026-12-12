@@ -1,4 +1,4 @@
-// Loads the real @copilotkit/core 1.88.0 that nodeul-web's react-core links to.
+// Loads the real @copilotkit/core 1.88.0 that agent-navigator-web's react-core links to.
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import { webNodeModules } from "./client.mjs";
