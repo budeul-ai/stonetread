@@ -541,8 +541,8 @@ async fn ended(
         // A write was refused while the body worked: whatever the body says, the run ends
         // failed (writer rule 4).
         let accounting = match end {
-            Ok(RunEnd::Finished(finish)) => refusal_accounting(&finish),
-            _ => None,
+            Ok(RunEnd::Finished(finish)) => RefusedUsage::of(&finish),
+            _ => RefusedUsage::default(),
         };
         finish_refused(inner, key, port, &refusal, accounting, place).await;
         return;
@@ -605,7 +605,7 @@ async fn finish_run(
     }
     complete_finish(inner, &mut finish);
     close_owed(inner, key, port, &mut finish).await;
-    let accounting = refusal_accounting(&finish);
+    let accounting = RefusedUsage::of(&finish);
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, key, finished, place).await,
         Err(RunLost) => match signals.refusal() {
@@ -615,16 +615,24 @@ async fn finish_run(
     }
 }
 
-/// Do not resubmit a refused payload, including provider-specific detail.
-fn refusal_accounting(finish: &RunFinish) -> Option<(RunTotals, ModelCallFinish)> {
-    let call = finish.model_call.as_ref()?;
-    Some((
-        finish.totals,
-        ModelCallFinish {
-            detail: None,
-            ..*call
-        },
-    ))
+/// A refused finish can follow an already committed model call. Keep the run
+/// totals even then, and never replay the rejected messages or provider detail.
+#[derive(Default)]
+struct RefusedUsage {
+    totals: RunTotals,
+    model_call: Option<ModelCallFinish>,
+}
+
+impl RefusedUsage {
+    fn of(finish: &RunFinish) -> Self {
+        Self {
+            totals: finish.totals,
+            model_call: finish.model_call.as_ref().map(|call| ModelCallFinish {
+                detail: None,
+                ..*call
+            }),
+        }
+    }
 }
 
 /// A write of the run was refused with a code other than `STORE_FAILED`: the framework's own
@@ -636,14 +644,12 @@ async fn finish_refused(
     key: &Key,
     port: &RunPort,
     refusal: &Error,
-    accounting: Option<(RunTotals, ModelCallFinish)>,
+    accounting: RefusedUsage,
     place: Reservation,
 ) {
     let mut finish = RunFinish::new(RunStatus::Failed);
-    if let Some((totals, call)) = accounting {
-        finish.totals = totals;
-        finish.model_call = Some(call);
-    }
+    finish.totals = accounting.totals;
+    finish.model_call = accounting.model_call;
     finish.error = Some(Error::internal(format!(
         "a write was refused: {}: {}",
         refusal.code().as_str(),
@@ -952,7 +958,9 @@ async fn taken_over(inner: &Arc<Inner>, record: RunRecord, sent: Instant, place:
     }
     if write_repair(&port, &repair).await.is_err() {
         match signals.refusal() {
-            Some(refusal) => finish_refused(inner, &key, &port, &refusal, None, place).await,
+            Some(refusal) => {
+                finish_refused(inner, &key, &port, &refusal, RefusedUsage::default(), place).await;
+            }
             None => lost(inner, &key),
         }
         return;
@@ -1060,7 +1068,9 @@ async fn too_many_attempts(
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, &key, finished, place).await,
         Err(RunLost) => match signals.refusal() {
-            Some(refusal) => finish_refused(inner, &key, port, &refusal, None, place).await,
+            Some(refusal) => {
+                finish_refused(inner, &key, port, &refusal, RefusedUsage::default(), place).await;
+            }
             None => lost(inner, &key),
         },
     }

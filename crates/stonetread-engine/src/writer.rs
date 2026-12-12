@@ -988,6 +988,9 @@ impl RunWriter {
         }
         tracing::error!(%error, run = %key.0.run_id, "a write for the run was refused; the run ends failed");
         slot.refused = true;
+        // Publish the reason before waking a queued step. Its supervisor can
+        // still settle the model call on this fence after a refused write.
+        slot.signals.fire_refused(error);
         slot.pending.clear();
         slot.merge = DeltaMerge::default();
         slot.throttle = OutputThrottle::new(OutputSpeed::Unlimited);
@@ -999,7 +1002,6 @@ impl RunWriter {
         for room in slot.rooms.drain(..) {
             let _ = room.send(Err(RunLost));
         }
-        slot.signals.fire_refused(error);
     }
 
     fn close(&mut self, key: &Key) {
