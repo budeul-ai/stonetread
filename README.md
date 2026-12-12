@@ -37,3 +37,23 @@ pnpm -C docs start
 
 브라우저에서 [127.0.0.1:3000](http://127.0.0.1:3000)을 연다. 정적 사이트를 빌드하려면
 `pnpm -C docs build`를 실행한다.
+
+## 변경 범위에 맞춰 테스트하기
+
+로컬에서는 수정한 크레이트와 동작을 먼저 확인한다. 예를 들어 실행 계획을 바꾸면
+`cargo test --locked -p stonetread --test dispatch`로 메모리 경로를 검증할 수 있다.
+
+저장 형식, 마이그레이션, 예약·취소·병합·인계를 변경했다면 [로컬 MySQL](compose.yaml)을
+시작하고 준비된 뒤 관련 테스트를 실제 DB에서도 실행한다. 아래 명령은 기본 포트와
+개발용 계정을 사용한다. 각 테스트가 데이터베이스를 만들고 삭제하므로 전용 서버를 사용한다.
+
+```sh
+podman compose up -d mysql
+export STONETREAD_TEST_MYSQL_URL="mysql://root:stonetread-root@127.0.0.1:${STONETREAD_MYSQL_PORT:-3316}"
+export STONETREAD_REQUIRE_MYSQL=1
+cargo test --locked -p stonetread --test dispatch
+cargo test --locked -p stonetread-store --test mysql_upgrade
+```
+
+PR에서는 [CI](.github/workflows/ci.yml)가 Store와 나머지 Rust 테스트를 병렬로 실행한다.
+간헐적인 동시성 문제는 [Soak](.github/workflows/soak.yml)에서 수동으로 반복 검증할 수 있다.
