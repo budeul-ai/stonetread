@@ -97,6 +97,31 @@ Rust는 `.tool(search_minutes)`로 등록하고, 모델은 두 언어 모두 `se
 
 요청자는 `requested_by`, 승인자는 `approved_by`에 있다. gate가 즉시 허용하면 승인자 값은 비어 있다. Runtime에 등록한 앱의 호출 정책은 요청자의 현재 권한을 확인해 추가로 묻거나 거절할 수 있다. [Permission 설계](../design/permissions.md)
 
+## 기존 도구를 서비스로 옮기기 {#local-toolset-migration}
+
+[Deskhand](../demos/deskhand.md)의 운영 Agent는 기존 지침에서 `refund_order`를 호출한다. 환불과 주문 메모 등 여섯 함수가 같은 상점에 접근하므로 `OpsTools`로 옮긴다. `flat_names = "preserve"`를 지정하면 전환 뒤에도 `refund_order`라는 이름으로 호출한다. 이 옵션을 생략하면 기본 이름은 `ops__refund_order`다.
+
+기존 `.tool(...)` 호출을 묶으면 운영 Agent의 등록 코드는 다음처럼 짧아진다.
+
+```rust
+let ops = tools::OpsTools {
+    shop: self.shop.clone(),
+};
+agent = agent
+    .tool_group(ops.into_group())
+    .tool(tools::run_diagnostics);
+if let Some(url) = &self.config.carrier_url {
+    agent = agent.toolset(self.carrier(url).await?);
+}
+```
+
+1. 기존 함수가 받던 상점 데이터를 `OpsTools`의 필드로 옮기고 각 도구의 첫 인자를 `&self`로 바꾼다.
+2. `impl OpsTools`에 `#[toolset(name = "ops", description = "주문 운영", flat_names = "preserve", target = shop_target)]`을 붙인다. `shop_target(&self)`는 상점의 `ToolTarget`을 반환한다.
+3. `#[tool(gate = refund_gate)]`를 유지하고 `refund_gate`의 인자 타입을 `&RefundOrderArgs`에서 `&OpsToolsRefundOrderArgs`로 바꾼다.
+4. 같은 상점에 접근하는 일반 함수에도 `.tool(tools::lookup_order().with_target(self.shop.target().clone()))`처럼 같은 대상 키를 지정한다. 전환 시 과거 승인에 대상 정보가 없으면 새 대상에 재사용하지 않는다.
+
+[도구와 환불 승인 함수](../../examples/deskhand/src/tools.rs) · [역할별 Agent 구성](../../examples/deskhand/src/agents.rs) · [작은 그룹부터 시작하기](../components/tools.mdx#local-toolset)
+
 ## 결과를 모를 때
 
 은행이 송금을 접수한 뒤 응답이 끊기거나 작업 중이던 워커가 종료되면, 서버는 외부 서비스에서 작업이 끝났는지 알 수 없다. 도구가 직접 이 상황을 감지하면 Rust는 `ToolError::unknown(..)`을 반환하고 Python은 `ToolOutcomeUnknown`을 던진다.

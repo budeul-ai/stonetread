@@ -151,6 +151,17 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 | 구조체 입력 | `Input<T>`와 `#[derive(Deserialize, JsonSchema)]` | Pydantic 모델 타입 힌트 |
 | 앱 데이터 | 필수 `Data<T>`, 선택 `cx.try_data::<T>()` | `ctx.data["key"]` |
 
+### Rust의 로컬 도구 그룹 {#local-toolset}
+
+독립적인 함수는 `#[tool]`로 정의하고 `.tool(function)`으로 등록한다. 이미 만든 목록은 `.tools(tools)`로 전달한다. 같은 객체의 메서드를 묶을 때는 `#[toolset(name = "issues", description = "담당 이슈 관리", target = issue_target)]`을 일반 `impl`에 붙인다. `.tool_group(issue.into_group())`으로 생성한 그룹의 멤버는 로컬 서버에서 실행한다. MCP처럼 도구 목록이 동적인 경우 [`Toolset`](#toolset) 제공자를 `.toolset(provider)`로 등록한다.
+
+- `#[tool]`이 붙은 `async fn method(&self, ...)`만 그룹에 포함한다. 원본 메서드를 보존하고 `gate`용 인자 타입에 서비스 타입명을 붙인다. 예를 들어 `Issue::close`는 `IssueCloseArgs`를 만든다.
+- 기본 공개명은 `그룹명__멤버명`이다. `#[tool(name = "close")]`로 멤버명을 정할 수 있다. 기존 도구를 이전할 때 `flat_names = "preserve"`를 지정하면 멤버명을 공개명으로 그대로 사용한다.
+- `target`에 지정한 동기 메서드는 런타임에서 대조할 `ToolTarget`을 반환한다. 특정 실행 대상이 없는 계산 그룹은 `stateless`를 지정한다. 일반 함수도 `.with_target(target)`으로 실행 대상을 지정할 수 있다.
+- `group.defer(["close"])?`는 멤버명으로 지연 로딩 후보를 지정한다. 존재하지 않거나 중복된 이름은 오류다. 모델 제공자의 로딩 정책이 검색을 허용할 때만 지연한다.
+
+[로컬 도구 그룹 예제](../components/tools.mdx#local-toolset) · [기존 도구 전환](../examples/tools.md#local-toolset-migration)
+
 ## Skill
 
 일반 스킬의 이름과 설명은 모델이 처음부터 볼 수 있다. 본문은 `read_skill`로 읽거나 실행 전에 선택한다. 앱이 등록한 스킬용 도구는 여러 스킬이 이름으로 공유할 수 있다. 모델은 활성 스킬이 선택한 로컬 함수와 원격 도구를 받는다. 한 스킬에 구현을 직접 연결하는 `SkillToolset`도 사용할 수 있다. 미리 싣거나 run 요청에서 선택한 스킬은 첫 요청부터 활성화된다. 모델이 직접 읽으면 다음 요청부터 활성화된다. 실행 시에는 해당 도구의 승인 규칙을 적용한다. [Skill & SkillToolset](../components/skills.mdx)
