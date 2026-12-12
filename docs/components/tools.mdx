@@ -10,6 +10,15 @@ import TabItem from '@theme/TabItem';
 
 회의실의 수용 인원을 묻는 요청을 처리해 보자. 모델은 회의실 이름을 인자로 보내고, Tool은 앱에 등록된 회의실 목록에서 인원을 찾는다. 함수의 문서 주석과 인자 타입을 읽어 StoneTread가 모델에 보낼 도구 설명과 입력 스키마를 만든다.
 
+Rust에서는 도구를 어디에서 가져오는지에 따라 등록 방법을 고른다.
+
+| 상황 | 등록 방법 |
+| --- | --- |
+| 독립적인 함수 하나 | `#[tool]`로 정의하고 `.tool(room_capacity)`로 등록한다. |
+| 앱이 이미 만든 도구 목록 | `.tools(tools)`로 한꺼번에 등록한다. |
+| 여러 메서드가 한 서비스 객체를 공유 | [`#[toolset]`](#local-toolset)으로 정의하고 `.tool_group(service.into_group())`으로 등록한다. |
+| MCP 등에서 도구 목록을 동적으로 조회 | [`Toolset`](./mcp.mdx)을 구현한 제공자를 `.toolset(server)`로 등록한다. |
+
 ## Tool에 앱 데이터 전달하기
 
 `Runtime`에 소나무 회의실의 수용 인원을 8명으로 등록한다. `ScriptedProvider`가 모델 대신 `room_capacity`를 호출하면 함수가 `ToolContext`에서 앱 데이터를 읽는다. 전체 코드를 실행하면 두 번째 모델 요청에 조회 결과가 포함됐는지 검사하고 최종 답변 `8명입니다.`를 출력한다.
@@ -71,6 +80,80 @@ async fn room_capacity(rooms: Data<Rooms>, room: String) -> ToolResult<String> {
 - 필수 값이 빠지면 고정 Agent는 Runtime 생성 시 `INVALID_ARGUMENT`가 발생한다. 동적으로 구성한 Agent의 run은 모델 호출 전에 `AGENT_SETUP_FAILED`로 종료된다. 인계받을 워커에도 해당 도구가 요구하는 값을 등록한다. [Deskhand 주문 조회 예제](../../examples/deskhand/src/tools.rs)
 - 위 예제에 `#[tool(factory = room_capacity_tool, idempotent)]`을 쓰면 `.tool(room_capacity_tool)`로 등록하고, Runtime 없이 `room_capacity(Data::new(rooms), "소나무".into()).await?`로 직접 호출할 수 있다.
 - 직접 만든 Rust 도구에는 `.requires_data::<Rooms>()`로 같은 요구 사항을 지정한다. 없어도 되는 데이터는 `cx.try_data::<Rooms>()`로 조회한다. Python은 `Runtime(data=...)`에 넣은 값을 `ctx.data`에서 키로 찾는다.
+
+## Rust에서 서비스 메서드를 한 그룹으로 등록하기 {#local-toolset}
+
+이슈 상태를 조회하는 `status`와 승인 후 이슈를 닫는 `close`가 `Issue` 인스턴스 하나를 공유한다. `#[toolset]`은 `#[tool]`이 붙은 메서드만 등록한다. 실행 대상을 읽는 `issue_target`은 모델에 공개되지 않는다.
+
+저장소 루트에서 다음 명령을 실행한다. API 키와 MySQL 없이 `ScriptedProvider`가 도구를 호출한다. 예제는 첫 조회 결과가 `열림`이고 승인 후 다시 조회한 결과가 `종료`인지 확인한 뒤 `이슈를 종료했습니다.`를 출력한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin app-local-toolset
+```
+
+예제에서 서비스 정의와 Agent 등록 부분을 살펴보자.
+
+```rust
+use std::sync::atomic::{AtomicBool, Ordering};
+use stonetread::prelude::*;
+
+struct Issue {
+    target: ToolTarget,
+    open: AtomicBool,
+}
+
+#[toolset(name = "issues", description = "담당 이슈 관리", target = issue_target)]
+impl Issue {
+    fn issue_target(&self) -> ToolTarget {
+        self.target.clone()
+    }
+
+    /// 이슈가 열려 있는지 확인한다.
+    #[tool(idempotent)]
+    async fn status(&self) -> ToolResult<String> {
+        Ok(if self.open.load(Ordering::Relaxed) { "열림" } else { "종료" }.into())
+    }
+
+    /// 사유를 남기고 이슈를 종료한다.
+    #[tool(approval)]
+    async fn close(&self, reason: String) -> ToolResult<String> {
+        self.open.store(false, Ordering::Relaxed);
+        Ok(format!("종료 사유는 {reason}입니다."))
+    }
+}
+
+let issue = Issue {
+    target: ToolTarget::new("issues", "demo/123")?,
+    open: AtomicBool::new(true),
+};
+let agent = Agent::builder("developer")
+    .model("scripted")
+    .tool_group(issue.into_group())
+    .build()?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/app-local-toolset.rs)
+
+`issue.into_group()`은 `issue_target()`을 한 번 호출하고 서비스 소유권을 가져간다. 등록 전에는 `issue.status().await?`처럼 직접 호출할 수 있다. 직접 호출에는 Runtime의 검증, 승인과 이력 기록이 적용되지 않는다.
+
+### 같은 도구를 어디서 어떤 이름으로 쓰는가
+
+| 위치 | 종료 도구의 이름 |
+| --- | --- |
+| Rust 메서드와 그룹 내부 | `close` |
+| Agent, 승인 질문, `Skill::builder(...).tool_refs(...)`, 평면 함수 목록 | `issues__close` |
+| Responses 이름공간 | `namespace`는 `issues`, `name`은 `close` |
+| 그룹의 지연 로딩 후보 | `issue.into_group().defer(["close"])?` |
+
+`.defer(["issues__close"])`는 해당 그룹에 이런 멤버가 없어 오류를 반환한다. `.defer(["close"])`는 후보를 지정한다. 서버 검색은 [모델 제공자에서 별도로 설정한다](./model-provider.mdx#tool-groups). 그룹 설명은 일부 멤버만 보이는 상황에서도 공개할 수 있는 내용으로 쓴다.
+
+### 메서드와 실행 대상 정하기
+
+- 제네릭이나 `where` 절이 없는 구체 타입의 `impl`을 사용한다. 트레이트 구현, `&mut self`, 메서드의 `factory` 옵션은 지원하지 않는다. `into_group`과 `into_tools`는 매크로가 생성하는 메서드 이름이다.
+- 도구는 `async fn`의 첫 인자로 `&self`를 받는다. 필요하면 그 뒤에 `&ToolContext`, `Data<T>`, 모델 입력 순으로 선언한다. `close`에 `#[tool(gate = check)]`를 쓰면 `check`가 받는 인자는 `&IssueCloseArgs`와 `&ToolContext`다. `Input<T>`를 쓰면 첫 인자는 `&T`다.
+- 서비스가 실제로 접근할 계정과 리소스에서 `ToolTarget`을 만든다. 특정 실행 대상이 없는 계산 도구만 묶을 때는 `target = issue_target` 자리에 `stateless`를 쓴다. [실행 대상과 승인 재개](./permissions.mdx#tool-target)
+
+[Skill에만 종료 도구 공개하기](../examples/tools.md#local-toolset-skill) · [Deskhand에서 기존 이름 유지하기](../examples/tools.md#local-toolset-migration)
 
 ## 모델에 공개할 이름과 인자 정하기 {#tool-arguments}
 
@@ -161,7 +244,7 @@ Agent를 만들 때 입력 스키마를 한 번 컴파일한다. 호출 시 스�
 
 Rust의 단순 인자와 `Input<T>`는 입력 검사를 통과해야 권한 확인과 승인 요청으로 넘어간다. 한 시도에서 도구의 타입 기반 `gate`와 본문은 같은 값을 받는다. Rust의 `#[arg(default = …)]`로 생략된 값을 채우면 자동 승인 문구에도 적용된 값을 표시한다. 앱 공통 `gate`와 저장 이력에는 모델이 보낸 원문을 유지한다. 기본값에 따라 허용 여부가 달라진다면 도구의 `gate`에서 확인한다.
 
-승인 뒤에는 도구 이름과 입력 스키마를 다시 확인한다. 기본값이나 설명을 바꿔서 스키마가 달라지면 과거 승인으로 실행하지 않는다. `Input<T>`는 중첩 객체를 펼치고 재귀 참조를 유지하므로, 이전에 중첩 필드를 `$ref`로 저장한 승인이 있다면 배포 전에 처리한다. [권한과 재실행](./permissions.mdx)
+승인 뒤에는 도구 이름과 입력 스키마를 다시 확인한다. 도구에 `ToolTarget`이 있으면 같은 이름이라도 실행 대상이 바뀐 경우 이전 승인을 사용할 수 없다. 기본값이나 설명을 바꿔서 스키마가 달라지면 과거 승인으로 실행하지 않는다. `Input<T>`는 중첩 객체를 펼치고 재귀 참조를 유지하므로, 이전에 중첩 필드를 `$ref`로 저장한 승인이 있다면 배포 전에 처리한다. [권한과 재실행](./permissions.mdx)
 
 ## ToolContext에서 읽을 수 있는 값
 

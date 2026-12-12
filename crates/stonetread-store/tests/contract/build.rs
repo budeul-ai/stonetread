@@ -270,6 +270,8 @@ pub fn snapshot(agent: &str) -> AgentSnapshot {
         params: ModelParams::default(),
         instructions: Vec::new(),
         tools: Vec::new(),
+        tool_targets: std::collections::BTreeMap::new(),
+        tool_members: std::collections::BTreeMap::new(),
         client_tools: vec![
             stonetread_core::ToolSpec::builder("location")
                 .description("Where am I?")

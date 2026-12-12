@@ -353,7 +353,7 @@ pub struct ToolCallRecord {
     pub arguments: String,
     /// Where it runs.
     pub runs_on: RunsOn,
-    /// The account it uses.
+    /// The remote account or [`crate::ToolTarget`] key, recorded at gating or start.
     pub account: Option<String>,
     /// Where it stands.
     pub status: ToolCallStatus,

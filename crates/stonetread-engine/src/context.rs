@@ -18,6 +18,7 @@ use crate::sentences::{
 pub(crate) struct ContextInput<'a> {
     pub(crate) snapshot: &'a AgentSnapshot,
     pub(crate) agent: &'a AgentKey,
+    pub(crate) run_id: &'a stonetread_core::RunId,
     pub(crate) compaction: Option<&'a CompactionRecord>,
     /// The messages the agent may read now, in order: after the latest compaction, up to the
     /// boundary, and the run's own.
@@ -87,29 +88,8 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
         match message.role {
             // A tool message belongs to its call: placed by its block, or left out.
             Role::Tool | Role::Reasoning | Role::Activity => {}
-            // An answer with no content and no calls says nothing.
-            Role::Assistant
-                if own && message.content.is_empty() && message.tool_calls.is_empty() => {}
             Role::Assistant if own => {
-                messages.push(ChatMessage::Assistant {
-                    content: message.content.clone(),
-                    tool_calls: message
-                        .tool_calls
-                        .iter()
-                        .map(|call| {
-                            ToolCallRequest::new(
-                                call.id.to_string(),
-                                call.name.clone(),
-                                call.arguments.clone(),
-                            )
-                        })
-                        .collect(),
-                });
-                // The block: one result per call, right after it, in call order (runtime.md:
-                // "결과는 바로 뒤에 오고, 사이에 저장된 것은 덩어리 뒤로 옮기며").
-                for call in &message.tool_calls {
-                    messages.push(result_message(input, &call.id));
-                }
+                append_assistant(input, message, &mut messages);
             }
             Role::Assistant => {
                 if !message.content.is_empty() {
@@ -146,6 +126,61 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
         .tools(input.tools.iter().cloned())
         .params(input.params.clone());
     (request, marks)
+}
+
+/// Reconstructed messages do not carry local group membership. Use the persisted call's
+/// execution target and the current step's offers, including when the last group vanished.
+/// Keep framework refusals so the model can correct a failed request.
+fn append_assistant(input: &ContextInput<'_>, message: &Message, messages: &mut Vec<ChatMessage>) {
+    let calls = message.tool_calls.iter().filter(|call| {
+        let Some(row) = input.calls.get(&call.id) else {
+            return false;
+        };
+        if row.runs_on != stonetread_core::RunsOn::Server {
+            return true;
+        }
+        let target = input.snapshot.tool_targets.get(&call.name);
+        if row.started_at.is_none() && row.account.is_none() {
+            // Invalid arguments or an unknown tool fail before a target is recorded.
+            // Let the originating run repair them. An approval carrier can also write
+            // a later failure, e.g. an agent setup error, which remains in the thread.
+            let writer = row
+                .result_seq
+                .and_then(|seq| input.results.get(&seq))
+                .and_then(|result| result.run_id.as_ref());
+            if row.status == stonetread_core::ToolCallStatus::Failed
+                && writer.is_none_or(|id| id == &row.run_id)
+            {
+                return &row.run_id == input.run_id;
+            }
+            // An approval carrier must be able to explain a missing unbound tool.
+            if row.status == stonetread_core::ToolCallStatus::Denied
+                && target.is_none()
+                && writer == Some(input.run_id)
+            {
+                return true;
+            }
+        }
+        target == row.account.as_ref() && input.tools.iter().any(|tool| tool.name == call.name)
+    });
+    let tool_calls: Vec<_> = calls
+        .clone()
+        .map(|call| {
+            ToolCallRequest::new(
+                call.id.to_string(),
+                call.name.clone(),
+                call.arguments.clone(),
+            )
+        })
+        .collect();
+    if message.content.is_empty() && tool_calls.is_empty() {
+        return;
+    }
+    messages.push(ChatMessage::Assistant {
+        content: message.content.clone(),
+        tool_calls,
+    });
+    messages.extend(calls.map(|call| result_message(input, &call.id)));
 }
 
 /// The system message: the layers, preloaded and picked skills, the skill list, the line about

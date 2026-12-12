@@ -400,7 +400,7 @@ async fn admin_runs(
     Path(thread): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     use sqlx::Row;
-    let Shop::Mysql(pool) = &app.shop else {
+    let Some(pool) = app.shop.mysql_pool() else {
         return Ok(Json(serde_json::json!([])));
     };
     let rows = sqlx::query(

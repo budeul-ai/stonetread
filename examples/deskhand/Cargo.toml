@@ -25,7 +25,9 @@ sqlx = { version = "0.9.0", default-features = false, features = [
 ] }
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
+uuid = { version = "1", features = ["v4"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
+stonetread-store = { path = "../../crates/stonetread-store", features = ["testing"] }
 stonetread = { path = "../../crates/stonetread", features = ["mcp", "testing"] }

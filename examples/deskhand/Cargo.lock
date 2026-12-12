@@ -499,9 +499,11 @@ dependencies = [
  "serde_json",
  "sqlx",
  "stonetread",
+ "stonetread-store",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

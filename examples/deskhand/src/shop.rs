@@ -3,10 +3,11 @@
 //! framework's `st_*` tables in one database) for the server, in memory for the tests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sqlx::Row;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use stonetread::ToolTarget;
 
 /// One order of the shop.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -43,7 +44,7 @@ pub struct FeedItem {
 }
 
 #[derive(Default)]
-pub struct Mem {
+struct Mem {
     orders: BTreeMap<String, Order>,
     effects: Vec<Effect>,
     effect_keys: BTreeSet<(String, String)>,
@@ -54,7 +55,13 @@ pub struct Mem {
 
 /// The shop's data. Cheap to clone.
 #[derive(Clone)]
-pub enum Shop {
+pub struct Shop {
+    backend: Backend,
+    target: ToolTarget,
+}
+
+#[derive(Clone)]
+enum Backend {
     Memory(Arc<Mutex<Mem>>),
     Mysql(MySqlPool),
 }
@@ -113,15 +120,55 @@ impl Shop {
         for o in seed() {
             mem.orders.insert(o.order_id.clone(), o);
         }
-        Shop::Memory(Arc::new(Mutex::new(mem)))
+        let key = format!("memory/{}", uuid::Uuid::new_v4());
+        Self {
+            backend: Backend::Memory(Arc::new(Mutex::new(mem))),
+            target: ToolTarget::new("deskhand", &key).expect("a UUID is a valid target"),
+        }
+    }
+
+    /// Clones share this identity. A separate shop starts a new approval scope.
+    pub fn target(&self) -> &ToolTarget {
+        &self.target
+    }
+
+    pub(crate) fn mysql_pool(&self) -> Option<&MySqlPool> {
+        match &self.backend {
+            Backend::Mysql(pool) => Some(pool),
+            Backend::Memory(_) => None,
+        }
     }
 
     /// The shop on MySQL: creates its tables when they are missing and seeds the orders.
     pub async fn connect(url: &str) -> ShopResult<Shop> {
+        // Workers connected to this single-primary demo shop must agree on the database
+        // and the effective account. Reject a reconnect to a different shop, even if the
+        // connection URL stayed the same. Never put the URL or credentials in a tool.
+        let identity = Arc::new(OnceLock::new());
+        let expected = Arc::clone(&identity);
         let pool = MySqlPoolOptions::new()
             .max_connections(3)
+            .after_connect(move |conn, _| {
+                let expected = Arc::clone(&expected);
+                Box::pin(async move {
+                    let key: String = sqlx::query_scalar(
+                        "SELECT SHA2(JSON_ARRAY(@@GLOBAL.server_uuid, DATABASE(), CURRENT_USER()), 256)",
+                    )
+                    .fetch_one(conn)
+                    .await?;
+                    if expected.get_or_init(|| key.clone()) != &key {
+                        return Err(sqlx::Error::Protocol("the shop database changed".into()));
+                    }
+                    Ok(())
+                })
+            })
             .connect(url)
             .await?;
+        let key = identity
+            .get()
+            .ok_or_else(|| sqlx::Error::Protocol("missing shop identity".into()))?;
+        let target = ToolTarget::new("deskhand", &format!("mysql/{key}"))
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
         for ddl in [
             "CREATE TABLE IF NOT EXISTS app_orders (order_id VARCHAR(32) PRIMARY KEY, owner VARCHAR(64) NOT NULL, \
              items TEXT NOT NULL, total_cents BIGINT NOT NULL, status VARCHAR(32) NOT NULL, address TEXT NOT NULL)",
@@ -150,13 +197,16 @@ impl Shop {
             .execute(&pool)
             .await?;
         }
-        Ok(Shop::Mysql(pool))
+        Ok(Self {
+            backend: Backend::Mysql(pool),
+            target,
+        })
     }
 
     pub async fn order(&self, order_id: &str) -> ShopResult<Option<Order>> {
-        match self {
-            Shop::Memory(m) => Ok(m.lock().expect("shop lock").orders.get(order_id).cloned()),
-            Shop::Mysql(pool) => {
+        match &self.backend {
+            Backend::Memory(m) => Ok(m.lock().expect("shop lock").orders.get(order_id).cloned()),
+            Backend::Mysql(pool) => {
                 let row = sqlx::query(
                     "SELECT order_id, owner, items, total_cents, status, address FROM app_orders WHERE order_id = ?",
                 )
@@ -176,8 +226,8 @@ impl Shop {
     }
 
     pub async fn orders_of(&self, owner: &str) -> ShopResult<Vec<Order>> {
-        match self {
-            Shop::Memory(m) => Ok(m
+        match &self.backend {
+            Backend::Memory(m) => Ok(m
                 .lock()
                 .expect("shop lock")
                 .orders
@@ -185,7 +235,7 @@ impl Shop {
                 .filter(|o| o.owner == owner)
                 .cloned()
                 .collect()),
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 let rows = sqlx::query(
                     "SELECT order_id, owner, items, total_cents, status, address FROM app_orders WHERE owner = ? ORDER BY order_id",
                 )
@@ -208,14 +258,14 @@ impl Shop {
     }
 
     pub async fn set_status(&self, order_id: &str, status: &str) -> ShopResult<()> {
-        match self {
-            Shop::Memory(m) => {
+        match &self.backend {
+            Backend::Memory(m) => {
                 if let Some(o) = m.lock().expect("shop lock").orders.get_mut(order_id) {
                     o.status = status.into();
                 }
                 Ok(())
             }
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 sqlx::query("UPDATE app_orders SET status = ? WHERE order_id = ?")
                     .bind(status)
                     .bind(order_id)
@@ -229,8 +279,8 @@ impl Shop {
     /// Records a side effect. With a `dedup_key`, a second effect with the same key is a no-op
     /// and `false` comes back (that is what makes a tool idempotent).
     pub async fn record_effect(&self, e: Effect, dedup_key: Option<String>) -> ShopResult<bool> {
-        match self {
-            Shop::Memory(m) => {
+        match &self.backend {
+            Backend::Memory(m) => {
                 let mut m = m.lock().expect("shop lock");
                 if let Some(k) = dedup_key
                     && !m.effect_keys.insert((e.kind.clone(), k))
@@ -240,7 +290,7 @@ impl Shop {
                 m.effects.push(e);
                 Ok(true)
             }
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 let done = sqlx::query(
                     "INSERT IGNORE INTO app_effects (thread_id, kind, order_id, tool_call_id, worker, detail, dedup_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 )
@@ -259,9 +309,9 @@ impl Shop {
     }
 
     pub async fn effects(&self) -> ShopResult<Vec<Effect>> {
-        match self {
-            Shop::Memory(m) => Ok(m.lock().expect("shop lock").effects.clone()),
-            Shop::Mysql(pool) => {
+        match &self.backend {
+            Backend::Memory(m) => Ok(m.lock().expect("shop lock").effects.clone()),
+            Backend::Mysql(pool) => {
                 let rows =
                     sqlx::query("SELECT thread_id, kind, order_id, tool_call_id, worker, detail FROM app_effects ORDER BY id")
                         .fetch_all(pool)
@@ -283,8 +333,8 @@ impl Shop {
 
     /// Writes a feed item once per (thread, run): a second write does nothing.
     pub async fn insert_feed_once(&self, item: FeedItem) -> ShopResult<()> {
-        match self {
-            Shop::Memory(m) => {
+        match &self.backend {
+            Backend::Memory(m) => {
                 m.lock()
                     .expect("shop lock")
                     .feed
@@ -292,7 +342,7 @@ impl Shop {
                     .or_insert(item);
                 Ok(())
             }
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 sqlx::query(
                     "INSERT IGNORE INTO app_feed (thread_id, run_id, to_ref, agent, request, response) VALUES (?, ?, ?, ?, ?, ?)",
                 )
@@ -310,8 +360,8 @@ impl Shop {
     }
 
     pub async fn feed_for(&self, to: &str) -> ShopResult<Vec<FeedItem>> {
-        match self {
-            Shop::Memory(m) => Ok(m
+        match &self.backend {
+            Backend::Memory(m) => Ok(m
                 .lock()
                 .expect("shop lock")
                 .feed
@@ -319,7 +369,7 @@ impl Shop {
                 .filter(|f| f.to == to)
                 .cloned()
                 .collect()),
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 let rows = sqlx::query(
                     "SELECT thread_id, run_id, to_ref, agent, request, response FROM app_feed WHERE to_ref = ? ORDER BY at",
                 )
@@ -343,9 +393,9 @@ impl Shop {
 
     /// A switch the scenarios flip (both processes read the same table).
     pub async fn flag(&self, name: &str) -> ShopResult<Option<String>> {
-        match self {
-            Shop::Memory(m) => Ok(m.lock().expect("shop lock").flags.get(name).cloned()),
-            Shop::Mysql(pool) => {
+        match &self.backend {
+            Backend::Memory(m) => Ok(m.lock().expect("shop lock").flags.get(name).cloned()),
+            Backend::Mysql(pool) => {
                 let row = sqlx::query("SELECT value FROM app_flags WHERE name = ?")
                     .bind(name)
                     .fetch_optional(pool)
@@ -356,8 +406,8 @@ impl Shop {
     }
 
     pub async fn set_flag(&self, name: &str, value: Option<&str>) -> ShopResult<()> {
-        match self {
-            Shop::Memory(m) => {
+        match &self.backend {
+            Backend::Memory(m) => {
                 let mut m = m.lock().expect("shop lock");
                 match value {
                     Some(v) => m.flags.insert(name.into(), v.into()),
@@ -365,7 +415,7 @@ impl Shop {
                 };
                 Ok(())
             }
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 match value {
                     Some(v) => {
                         sqlx::query("REPLACE INTO app_flags (name, value) VALUES (?, ?)")
@@ -391,15 +441,15 @@ impl Shop {
     }
 
     pub async fn add_member(&self, thread: &str, user: &str) -> ShopResult<()> {
-        match self {
-            Shop::Memory(m) => {
+        match &self.backend {
+            Backend::Memory(m) => {
                 m.lock()
                     .expect("shop lock")
                     .members
                     .insert((thread.into(), user.into()));
                 Ok(())
             }
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 sqlx::query("INSERT IGNORE INTO app_members (thread_id, user_id) VALUES (?, ?)")
                     .bind(thread)
                     .bind(user)
@@ -411,13 +461,13 @@ impl Shop {
     }
 
     pub async fn is_member(&self, thread: &str, user: &str) -> bool {
-        match self {
-            Shop::Memory(m) => m
+        match &self.backend {
+            Backend::Memory(m) => m
                 .lock()
                 .expect("shop lock")
                 .members
                 .contains(&(thread.to_owned(), user.to_owned())),
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 sqlx::query("SELECT 1 FROM app_members WHERE thread_id = ? AND user_id = ?")
                     .bind(thread)
                     .bind(user)
@@ -431,8 +481,8 @@ impl Shop {
 
     /// The other threads a person is a member of (for `RecentRuns`).
     pub async fn threads_of(&self, user: &str) -> ShopResult<Vec<String>> {
-        match self {
-            Shop::Memory(m) => Ok(m
+        match &self.backend {
+            Backend::Memory(m) => Ok(m
                 .lock()
                 .expect("shop lock")
                 .members
@@ -440,7 +490,7 @@ impl Shop {
                 .filter(|(_, u)| u == user)
                 .map(|(t, _)| t.clone())
                 .collect()),
-            Shop::Mysql(pool) => {
+            Backend::Mysql(pool) => {
                 let rows = sqlx::query(
                     "SELECT thread_id FROM app_members WHERE user_id = ? ORDER BY thread_id",
                 )

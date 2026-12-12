@@ -1,4 +1,5 @@
-//! deskhand's tests: the scripted model, the memory store, no network (testing.md).
+//! Deskhand uses a scripted model and an in-memory shop by default. The optional MySQL
+//! test reopens a pending refund on a second worker with its own connection pool.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -38,6 +39,190 @@ async fn thread(shop: &Shop, people: &[&str]) -> ThreadId {
 
 fn refund(order: &str, cents: u32) -> serde_json::Value {
     json!({"order_id": order, "amount_cents": cents, "reason": "chipped mug"})
+}
+
+#[tokio::test]
+async fn ops_group_keeps_public_names_and_does_not_leak_into_support() -> anyhow::Result<()> {
+    let shop = Shop::memory();
+    let model = ScriptedProvider::new()
+        .then_text("support")
+        .then_text("ops");
+    let runtime = desk(&model, &shop).await?;
+    let t = thread(&shop, &["user:alice"]).await;
+    for role in ["support", "ops"] {
+        let result = runtime
+            .run(RunRequest::new(&t, role).message(Message::user("hello").author("user:alice")))
+            .await?
+            .wait()
+            .await?;
+        assert!(matches!(result.outcome, Outcome::Succeeded));
+    }
+    let requests = model.requests();
+    let support = requests[0].tool_names();
+    let ops = requests[1].tool_names();
+    for name in ["lookup_order", "check_warehouse"] {
+        assert!(support.contains(&name) && ops.contains(&name));
+    }
+    assert!(support.contains(&"list_orders") && !ops.contains(&"list_orders"));
+    for name in [
+        "refund_order",
+        "add_order_note",
+        "sync_inventory",
+        "slow_report",
+        "slow_export",
+        "export_order_history",
+        "run_diagnostics",
+    ] {
+        assert!(!support.contains(&name));
+        assert_eq!(ops.iter().filter(|&&tool| tool == name).count(), 1);
+    }
+    for request in &requests {
+        assert!(!request.instructions().contains(shop.target().as_str()));
+        for tool in &request.request.tools {
+            assert!(!tool.name.starts_with("ops__"));
+            assert!(!tool.description.contains(shop.target().as_str()));
+            assert!(!tool.parameters.to_string().contains(shop.target().as_str()));
+        }
+    }
+    let refund = requests[1]
+        .request
+        .tools
+        .iter()
+        .find(|t| t.name == "refund_order")
+        .unwrap();
+    let fields = refund.parameters["properties"].as_object().unwrap();
+    assert_eq!(fields.len(), 3);
+    for field in ["order_id", "reason", "amount_cents"] {
+        assert!(fields.contains_key(field));
+    }
+    model.assert_done();
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_app_data_cannot_redirect_the_shop_reader() -> anyhow::Result<()> {
+    let shop = Shop::memory();
+    shop.set_status("A-1001", "in-transit").await?;
+    let model = ScriptedProvider::new()
+        .then_call("lookup_order", json!({"order_id": "A-1001"}))
+        .then_text("In transit.");
+    let runtime = deskhand::desk_builder(shop.clone(), config(), "reader")
+        .store(MemoryStore::new())
+        .data(Shop::memory())
+        .model_provider(model.clone())
+        .build()
+        .await?;
+    let t = thread(&shop, &["user:alice"]).await;
+    runtime
+        .run(RunRequest::new(&t, "support").message(Message::user("status").author("user:alice")))
+        .await?
+        .wait()
+        .await?;
+    let requests = model.requests();
+    assert!(
+        requests[1]
+            .messages()
+            .iter()
+            .any(|m| m.text().contains("in-transit"))
+    );
+    model.assert_done();
+    runtime.shutdown().await;
+    Ok(())
+}
+
+async fn pending_refund(
+    runtime: &Runtime,
+    t: &ThreadId,
+    shop: &Shop,
+) -> anyhow::Result<QuestionId> {
+    let result = runtime
+        .run(RunRequest::new(t, "ops").message(Message::user("refund").author("user:alice")))
+        .await?
+        .wait()
+        .await?;
+    let Outcome::Interrupted(asks) = result.outcome else {
+        panic!("refund must require approval");
+    };
+    assert_eq!(asks[0].account.as_deref(), Some(shop.target().as_str()));
+    assert!(asks[0].toolset.is_none());
+    Ok(asks[0].id.clone())
+}
+
+#[tokio::test]
+async fn a_pending_refund_cannot_move_to_a_different_shop() -> anyhow::Result<()> {
+    let shop = Shop::memory();
+    let other = Shop::memory();
+    assert_ne!(shop.target(), other.target());
+    let store = MemoryStore::new();
+    let model = ScriptedProvider::new().then_call("refund_order", refund("A-1001", 500));
+    let t = thread(&shop, &["user:alice"]).await;
+    other.add_member(t.as_str(), "user:alice").await?;
+    let runtime = deskhand::desk_builder(shop.clone(), config(), "first")
+        .store(store.clone())
+        .model_provider(model.clone())
+        .build()
+        .await?;
+    let approval = pending_refund(&runtime, &t, &shop).await?;
+    runtime.shutdown().await;
+
+    // Both shops have the same seeded order and owner. The target is different.
+    let next = deskhand::desk_builder(other.clone(), config(), "second")
+        .store(store)
+        .model_provider(model.clone())
+        .build()
+        .await?;
+    let refused = next
+        .answer(&t, [Answer::approve(&approval)], &Author::user("alice"))
+        .await;
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
+    assert!(shop.effects().await?.is_empty());
+    assert!(other.effects().await?.is_empty());
+    model.assert_done();
+    next.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mysql_workers_on_the_same_shop_can_resume_a_refund() -> anyhow::Result<()> {
+    use stonetread_store::testing::TestDatabase;
+
+    let Some(db) = TestDatabase::create("st_deskhand").await else {
+        return Ok(());
+    };
+    let shop = Shop::connect(&db.url()).await?;
+    let model = ScriptedProvider::new()
+        .then_call("refund_order", refund("A-1001", 500))
+        .then_text("Refunded.");
+    let runtime = deskhand::desk_builder(shop.clone(), config(), "first")
+        .store(db.store())
+        .model_provider(model.clone())
+        .build()
+        .await?;
+    let t = thread(&shop, &["user:alice"]).await;
+    let approval = pending_refund(&runtime, &t, &shop).await?;
+    runtime.shutdown().await;
+
+    let same_shop = Shop::connect(&db.url()).await?;
+    assert_eq!(same_shop.target(), shop.target());
+    let next = deskhand::desk_builder(same_shop, config(), "second")
+        .store(db.second_store().await)
+        .model_provider(model.clone())
+        .build()
+        .await?;
+    let result = next
+        .answer(&t, [Answer::approve(&approval)], &Author::user("alice"))
+        .await?
+        .wait()
+        .await?;
+    assert!(matches!(result.outcome, Outcome::Succeeded));
+    let effects = shop.effects().await?;
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].worker, "second");
+    assert_eq!(effects[0].kind, "refund");
+    model.assert_done();
+    next.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

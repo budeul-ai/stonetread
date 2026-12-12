@@ -148,6 +148,11 @@ impl Exec {
             ..
         } = call;
         let (account, owner, toolset) = match &kind {
+            CallKind::Server(tool) => (
+                tool.target().map(|target| target.as_str().to_owned()),
+                None,
+                None,
+            ),
             CallKind::Toolset { toolset, .. } => (
                 toolset.account().map(str::to_owned),
                 toolset.account_owner().cloned(),
@@ -201,9 +206,7 @@ impl Exec {
         exec.retries = call.retries;
         exec.said = carrying::said(call).map(str::to_owned);
         // The account the call was made on, which the re-check compares with today's (Q3).
-        if call.runs_on == RunsOn::Toolset {
-            exec.account.clone_from(&call.account);
-        }
+        exec.account.clone_from(&call.account);
         exec
     }
 
@@ -293,10 +296,11 @@ pub(crate) async fn gate_call(
     approved_by: Option<Author>,
 ) -> Result<Decision, Exit> {
     // An account the store cannot hold cannot be judged.
-    if exec
-        .account
-        .as_deref()
-        .is_some_and(|label| stonetread_core::limits::check_account(label).is_err())
+    if exec.runs_on == RunsOn::Toolset
+        && exec
+            .account
+            .as_deref()
+            .is_some_and(|label| stonetread_core::limits::check_toolset_account(label).is_err())
     {
         return Ok(Decision::Deny(PERMISSION_NOT_CHECKED.to_owned()));
     }
@@ -622,10 +626,10 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
             Decision::Deny(reason) => {
                 let content = gate_refused(&reason);
                 // A label the store cannot hold is not written (it is why the call is refused).
-                let account = exec
-                    .account
-                    .clone()
-                    .filter(|label| stonetread_core::limits::check_account(label).is_ok());
+                let account = exec.account.clone().filter(|label| {
+                    exec.runs_on != RunsOn::Toolset
+                        || stonetread_core::limits::check_toolset_account(label).is_ok()
+                });
                 batch.result(
                     live,
                     &exec.key,
@@ -670,7 +674,9 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
             };
             if let Some(grant) = read(|| live.store().find_grant(&lookup))
                 .await?
-                .filter(|grant| crate::gates::grant_covers(joint, offer, grant))
+                .filter(|grant| {
+                    crate::gates::grant_covers(exec.account.as_deref(), joint, offer, grant)
+                })
             {
                 exec.allowed_by = AllowedBy::Grant;
                 exec.grant_id = Some(grant.id);
@@ -1336,7 +1342,19 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
             } => {
                 batch.result(live, &id, (from, to), content, error, None);
             }
-            Next::Gate => pending.push(StoredCall::from(&waiting.call)),
+            Next::Gate => {
+                // A worker can die after storing the gate's account but before
+                // posting the question. An earlier crash leaves it unset.
+                let call = &waiting.call;
+                if call.runs_on == RunsOn::Server
+                    && call.account.is_some()
+                    && call.account.as_ref() != live.snapshot.tool_targets.get(&call.name)
+                {
+                    batch.fail(live, &id, no_such_tool(&call.name));
+                } else {
+                    pending.push(StoredCall::from(call));
+                }
+            }
             Next::Start(approval) => approved.push((waiting, approval)),
             Next::Unknown { was_running } => {
                 if was_running {

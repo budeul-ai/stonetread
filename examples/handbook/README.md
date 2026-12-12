@@ -11,6 +11,8 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 | 실행하려는 예제 | 준비 |
 | --- | --- |
+| `app-local-toolset` | `#[toolset]`으로 이슈 조회와 종료를 묶고 승인 후 변경된 상태를 확인한다. 외부 서비스 없이 실행할 수 있다. |
+| `app-toolset-responses` | `--features openai-responses`를 추가한다. 키 없이 로컬 HTTP 서버에서 세 전송 방식으로 단위를 변환한다. [실행 명령과 요청 JSON](../../docs/components/model-provider.mdx#tool-groups) |
 | `store-mysql`, `operations-takeover` | [Store](../../docs/components/store.mdx)의 전용 MySQL과 `STONETREAD_HANDBOOK_MYSQL_URL`. `operations-worker`는 변수가 없으면 메모리에서 실행한다. |
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |

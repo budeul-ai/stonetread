@@ -249,6 +249,17 @@ pub fn check_account(label: &str) -> Result<()> {
     at_most_chars("an account label", label, MAX_ACCOUNT_LEN)
 }
 
+/// A remote toolset cannot share a remembered approval with a local tool's
+/// [`crate::tool::ToolTarget`], even if the two use the same grant key.
+pub fn check_toolset_account(label: &str) -> Result<()> {
+    if label.starts_with(crate::tool::ToolTarget::PREFIX) {
+        return Err(Error::invalid_argument(
+            "the account prefix `local:v1:` is reserved for local tools",
+        ));
+    }
+    check_account(label)
+}
+
 /// A lease owner (a process's `worker_name`): 1 to [`MAX_LEASE_OWNER_LEN`] bytes of printable
 /// ASCII without spaces. `INVALID_ARGUMENT` otherwise.
 pub fn check_lease_owner(owner: &str) -> Result<()> {

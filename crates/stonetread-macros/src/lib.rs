@@ -54,3 +54,22 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
         Err(error) => error.to_compile_error().into(),
     }
 }
+
+/// Groups the `#[tool]` methods of an inherent impl for `.tool_group(service.into_group())`.
+///
+/// Supply `name`, `description` and either `target = method` or `stateless`.
+/// The target method returns a `ToolTarget` for the immutable account and resource
+/// used by this instance. Use `stateless` only for tools with no execution target.
+/// Each marked method takes `&self` and follows the same input rules as [macro@tool].
+/// A method `Ops::refund` with named arguments generates `OpsRefundArgs` for its gate.
+///
+/// The group shares the service instance across calls. Direct method calls bypass
+/// the runtime's validation, permissions and approvals. Use `flat_names = "preserve"`
+/// to retain existing public names when moving free functions into a group.
+#[proc_macro_attribute]
+pub fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match expand::toolset::expand(attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}

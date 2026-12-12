@@ -136,7 +136,7 @@ Rust에서 OpenTelemetry로 실행을 추적하려면 [Runtime의 OTLP 예제](.
 
 `ModelProvider`는 `Runtime`에 등록한다. `provider:model`에서 접두사가 등록된 제공자 이름이면 그 제공자에 `model`을 전달한다. 전체 이름이 제공자 이름과 같으면 해당 제공자를 선택한다. 두 규칙에 해당하지 않으면 첫 번째 제공자가 전체 문자열을 모델 이름으로 받는다. [ModelProvider](../components/model-provider.mdx) · [모델 선택 구현](../../crates/stonetread-core/src/model.rs)
 
-OpenAI Responses는 Rust에서 `openai-responses` 기능을 켜고 `openai_responses()?`, Python에서 `openai_responses()`로 등록한다. Rust의 `Runtime::builder().tokenizer(model, counter)`는 [모델별 토큰 계산](../components/context.mdx)에 사용할 `TokenCounter`를 지정한다.
+OpenAI Responses는 Rust에서 `openai-responses` 기능을 켜고 `openai_responses()?`, Python에서 `openai_responses()`로 등록한다. Rust의 `OpenAiCompatible::tool_policy`로 [모델별 그룹 전송과 지연 로딩](../components/model-provider.mdx#tool-groups)을 정한다. `Runtime::builder().tokenizer(model, counter)`는 [모델별 토큰 계산](../components/context.mdx)에 사용할 `TokenCounter`를 지정한다.
 
 모델 요청을 검사할 때는 `ScriptedProvider`의 요청 기록을 읽는다. Rust의 `ChatMessage`와 Python의 `testing.ChatMessage`에는 모델에 전달된 텍스트와 역할이 있다. `framework` 표시는 숨은 참고 메시지, 압축 요약, 압축용 입력, 도구 결과를 대신하는 메시지를 구분한다. [모델 메시지 정의](../../crates/stonetread-core/src/model.rs)
 
@@ -150,6 +150,18 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 | 인자 설명·기본값 | 인자 위 `///`, 정수에 `#[arg(default = 5, min = 1, max = 100)]` | `Annotated`와 함수 기본값. `@tool(expose_defaults=True)`로 지원하는 기본값을 모델에 공개 |
 | 구조체 입력 | `Input<T>`와 `#[derive(Deserialize, JsonSchema)]` | Pydantic 모델 타입 힌트 |
 | 앱 데이터 | 필수 `Data<T>`, 선택 `cx.try_data::<T>()` | `ctx.data["key"]` |
+
+### Rust의 로컬 도구 그룹 {#local-toolset}
+
+독립적인 함수는 `#[tool]`로 정의하고 `.tool(function)`으로 등록한다. 이미 만든 목록은 `.tools(tools)`로 전달한다. 같은 객체의 메서드를 묶을 때는 `#[toolset(name = "issues", description = "담당 이슈 관리", target = issue_target)]`을 구체 타입의 `impl`에 붙인다. `issue.into_group()`이 만든 `ToolGroup`을 `.tool_group(...)`으로 등록한다. 멤버는 `RunsOn::Server`로 실행한다. MCP처럼 도구 목록이 동적인 경우 [`Toolset`](#toolset) 제공자를 `.toolset(provider)`로 등록한다.
+
+- `#[tool]`이 붙은 `async fn method(&self, ...)`만 그룹에 포함한다. 원본 메서드를 보존하고 `gate`용 인자 타입에 서비스 타입명을 붙인다. 예를 들어 `Issue::close`는 `IssueCloseArgs`를 만든다.
+- 기본 공개명은 `그룹명__멤버명`이다. `#[tool(name = "close")]`로 멤버명을 정할 수 있다. 기존 도구를 이전할 때 `flat_names = "preserve"`를 지정하면 멤버명을 공개명으로 그대로 사용한다.
+- `target`에 지정한 동기 메서드는 런타임에서 대조할 `ToolTarget`을 반환한다. 특정 실행 대상이 없는 계산 그룹은 `stateless`를 지정한다. 일반 함수도 `.with_target(target)`으로 실행 대상을 지정할 수 있다.
+- 서비스에서 `into_tools()`로 꺼낸 `Vec<Tool>`에도 멤버 정보가 남는다. 멤버마다 공개 범위를 다르게 설정할 때는 [Skill 전용 등록](../examples/tools.md#local-toolset-skill)을 사용한다. 이미 만들어 둔 개별 Tool에 그룹 정보가 없다면 `ToolGroup::new(name, description, tools)`에 접두어 없는 이름의 도구를 전달한다.
+- `group.defer(["close"])?`는 멤버명으로 지연 로딩 후보를 지정한다. 존재하지 않거나 중복된 이름은 오류다. 모델 제공자의 로딩 정책이 검색을 허용할 때만 지연한다.
+
+[로컬 도구 그룹 예제](../components/tools.mdx#local-toolset) · [실행 대상과 승인 재개](../components/permissions.mdx#tool-target) · [기존 도구 전환](../examples/tools.md#local-toolset-migration)
 
 ## Skill
 

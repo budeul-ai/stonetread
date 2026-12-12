@@ -128,16 +128,18 @@ pub use stonetread_core::{
     Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart, RunStatus, RunSummary,
     RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store, StoredMessage, Subscribe,
     SubscribeStart, SummaryPolicy, Thinking, ThreadId, Tool, ToolBuilder, ToolCall, ToolCallId,
-    ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool,
-    ToolsetToolBuilder, Usage, load_skills_from_dir,
+    ToolContext, ToolContextParts, ToolError, ToolEvent, ToolGroup, ToolMember, ToolResult,
+    ToolTarget, Toolset, ToolsetTool, ToolsetToolBuilder, Usage, load_skills_from_dir,
 };
 pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,
 };
-pub use stonetread_macros::tool;
+pub use stonetread_macros::{tool, toolset};
 #[cfg(feature = "openai-responses")]
 pub use stonetread_model_provider::openai_responses;
-pub use stonetread_model_provider::{OpenAiCompatible, openai, qwen_cloud};
+pub use stonetread_model_provider::{
+    OpenAiCompatible, ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy, openai, qwen_cloud,
+};
 pub use stonetread_store::MemoryStore;
 #[cfg(feature = "mysql")]
 pub use stonetread_store::MysqlStore;

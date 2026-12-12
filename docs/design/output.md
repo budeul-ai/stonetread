@@ -349,11 +349,24 @@ CUSTOM                name: stonetread.message
 | 인자 | `st_tool_calls`에 저장된 인자 그대로. 승인되면 이것이 실행된다 |
 | agent | 물은 agent |
 | 시킨 사람 | 물은 run을 시킨 사람 |
-| toolset과 계정 | toolset 도구면 그 toolset의 이름(필드 `toolset`)과 계정의 이름표(`.account`) |
+| 실행 대상 | `account`에 로컬 도구의 `ToolTarget` 키 또는 외부 Toolset의 계정 이름표가 들어간다. 대상이 없는 호출에서는 생략한다. |
+| 외부 도구 | `toolset`은 외부 Toolset의 이름이다. 로컬 그룹 이름은 이 필드에 싣지 않는다. |
 | 계정의 주인 | toolset에 `.account_owner`가 적혀 있으면 그 사람. 기본으로 이 사람이 답한다 |
 | 기억할 수 있는지 | gate가 `.remember(key)`로 물었으면 "기억할 수 있다"와 그 키, "누가 시키든"(`any_requester`)인지 |
 
-wire의 모양이다. interrupt의 `reason`은 질문의 종류(`approval`, `input`, `retry`)다. `"tool_call"`은 쓰지 않는다.
+예를 들어 로컬 `issues` 그룹의 `close` 호출은 모델이 Namespace를 사용해도 승인 화면에서 등록 공개명으로 구분한다. 다음은 `metadata.stonetread` 중 실행 대상에 해당하는 부분이다.
+
+```json
+{
+  "tool": "issues__close",
+  "arguments": "{\"id\":7}",
+  "account": "local:v1:issues:org-7/repo-42/user-3"
+}
+```
+
+승인 화면에는 대상 저장소와 실행 계정을 사용자가 구별할 수 있게 표시한다. [실행 대상과 승인 권한](permissions.md)
+
+interrupt의 `reason`은 질문의 종류(`approval`, `input`, `retry`)다. `"tool_call"`은 쓰지 않는다.
 CopilotKit이 그 이유의 interrupt를 Client Tool로 실행하기 때문이다. 위의 것은 interrupt의 `metadata.stonetread`에
 `agent`, `runId`, `requestedBy`, `tool`, `arguments`, `toolset`, `account`, `accountOwner`,
 `remember`(`{"key", "anyRequester"}`), `choices`로 실린다. 해당하는 것만 싣는다. 사람(`requestedBy`, `accountOwner`, 카드의 `answeredBy`)은

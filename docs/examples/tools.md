@@ -97,6 +97,64 @@ Rust는 `.tool(search_minutes)`로 등록하고, 모델은 두 언어 모두 `se
 
 요청자는 `requested_by`, 승인자는 `approved_by`에 있다. gate가 즉시 허용하면 승인자 값은 비어 있다. Runtime에 등록한 앱의 호출 정책은 요청자의 현재 권한을 확인해 추가로 묻거나 거절할 수 있다. [Permission 설계](../design/permissions.md)
 
+## Skill이 활성화된 뒤에만 종료 도구 공개하기 {#local-toolset-skill}
+
+[이슈 관리 예제](../components/tools.mdx#local-toolset)의 `Issue`를 사용한다. 상태 조회는 항상 허용하고 종료는 `triage` Skill을 읽은 뒤에만 모델에 제공해 보자. 멤버마다 공개 범위가 다르면 `into_tools()`로 꺼내 개별 등록한다. 이때 각 도구의 그룹 정보와 실행 대상은 유지된다.
+
+```rust
+use stonetread::prelude::*;
+
+fn triage_agent(issue: Issue) -> stonetread::Result<Agent> {
+    let triage = Skill::builder("triage")
+        .description("이슈 처리 절차")
+        .body("처리한 이슈를 닫을 때 종료 사유를 남긴다.")
+        .tool_refs(["issues__close"])
+        .build();
+
+    let mut agent = Agent::builder("developer").model("scripted").skill(triage);
+    for tool in issue.into_tools() {
+        agent = match tool.name() {
+            "issues__status" => agent.tool(tool),
+            _ => agent.skill_tool(tool),
+        };
+    }
+    agent.build()
+}
+```
+
+1. 첫 요청에서는 `issues__status`와 `read_skill`을 사용할 수 있다. `issues__close`는 숨겨진다.
+2. 모델이 `read_skill`을 `{"name":"triage"}`로 호출해 성공하면 다음 요청부터 `issues__close`가 보인다.
+3. 모델이 `issues__close`를 호출하면 `#[tool(approval)]`에 따라 승인을 기다린다. Skill 활성화만으로 이슈를 닫을 수는 없다.
+
+같은 멤버를 `.tool_group(...)`으로 또 등록하면 공개명이 충돌한다. 전체 그룹을 항상 공개할 때는 `.tool_group(issue.into_group())` 하나면 충분하다. [Skill의 도구 선택](../components/skills.mdx) · [공개 범위 검증 코드](../../crates/stonetread-engine/tests/loop_skills.rs)
+
+## 기존 도구를 서비스로 옮기기 {#local-toolset-migration}
+
+[Deskhand](../demos/deskhand.md)의 운영 Agent는 기존 지침에서 `refund_order`를 호출한다. 환불과 주문 메모 등 여섯 함수가 같은 상점에 접근하므로 `OpsTools`로 옮긴다. `flat_names = "preserve"`를 지정하면 전환 뒤에도 `refund_order`라는 이름으로 호출한다. 이 옵션을 생략하면 기본 이름은 `ops__refund_order`다.
+
+운영 Agent는 주문 관련 메서드를 한 번에 등록한다. `run_diagnostics`는 독립 함수로 등록하고, 배송 서버를 설정한 경우에만 MCP 도구를 추가한다.
+
+```rust
+let ops = tools::OpsTools {
+    shop: self.shop.clone(),
+};
+agent = agent
+    .tool_group(ops.into_group())
+    .tool(tools::run_diagnostics);
+if let Some(url) = &self.config.carrier_url {
+    agent = agent.toolset(self.carrier(url).await?);
+}
+```
+
+1. 기존 함수가 받던 상점 데이터를 `OpsTools`의 필드로 옮기고 각 도구의 첫 인자를 `&self`로 바꾼다.
+2. `impl OpsTools`에 `#[toolset(name = "ops", description = "Refunds, notes, stock reservations, reports and order exports.", flat_names = "preserve", target = shop_target)]`을 붙인다. `shop_target(&self)`는 상점의 `ToolTarget`을 반환한다.
+3. `#[tool(gate = refund_gate)]`를 유지하고 `refund_gate`의 인자 타입을 `&RefundOrderArgs`에서 `&OpsToolsRefundOrderArgs`로 바꾼다.
+4. 조회 함수 `lookup_order`와 `list_orders`는 `Data<ShopReader>`로 같은 상점을 읽는다. [Runtime 생성 코드](../../examples/deskhand/src/lib.rs)에서 `.data(tools::ShopReader(shop))`로 값을 등록하고 Agent에 `.tool(tools::lookup_order().with_target(self.shop.target().clone()))`처럼 같은 대상 키를 지정한다.
+
+전환 전에 [기존 승인과 실행 대상](../components/permissions.mdx#tool-target)을 확인한다. 과거 승인에 대상 정보가 없으면 새 대상에 재사용할 수 없다.
+
+[도구와 환불 승인 함수](../../examples/deskhand/src/tools.rs) · [역할별 Agent 구성](../../examples/deskhand/src/agents.rs) · [작은 그룹부터 시작하기](../components/tools.mdx#local-toolset)
+
 ## 결과를 모를 때
 
 은행이 송금을 접수한 뒤 응답이 끊기거나 작업 중이던 워커가 종료되면, 서버는 외부 서비스에서 작업이 끝났는지 알 수 없다. 도구가 직접 이 상황을 감지하면 Rust는 `ToolError::unknown(..)`을 반환하고 Python은 `ToolOutcomeUnknown`을 던진다.

@@ -11,6 +11,7 @@ StoneTread는 모델 호출, 도구 실행, 사람의 승인, 실행 기록을 �
 | 하려는 일 | 문서 |
 | --- | --- |
 | 로컬에서 첫 agent를 실행하고 결과 읽기 | [빠른 시작](examples/quickstart.md) |
+| Rust 서비스에 도구를 묶고 승인한 뒤 실행하기 | [로컬 그룹과 실행 대상](components/tools.mdx#local-toolset) · [모델에 보낼 요청 비교](components/model-provider.mdx#tool-groups) |
 | 필요한 기능의 Rust 또는 Python 코드 찾기 | [Components](components/index.mdx) |
 | 메서드, 반환값, 오류 코드 확인하기 | [공개 API 레퍼런스](design/api.md) · [Python API 상세 레퍼런스](design/python-api.html) |
 | 여러 워커가 같은 작업을 처리하는 방식 이해하기 | [프레임워크 구조](design/overview.md) · [실행과 인계](design/runtime.md) |

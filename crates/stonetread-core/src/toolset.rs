@@ -347,6 +347,7 @@ pub trait Toolset: Send + Sync + 'static {
 
     /// The label of the account it acts on. Written on the tool call when the call is gated,
     /// shown in the question, and compared again before an approved call runs.
+    /// The `local:v1:` prefix belongs to [`crate::ToolTarget`] and is rejected here.
     fn account(&self) -> Option<&str> {
         None
     }

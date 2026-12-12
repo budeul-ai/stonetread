@@ -46,6 +46,104 @@ runtime = Runtime(
 
 호환 서버는 Rust의 `OpenAiCompatible::new(name, url, key)?.responses()` 또는 Python의 `OpenAiCompatible(name, url, key, responses=True)`로 설정한다. 이 경우 모델 접두어는 직접 지정한 `name`이다. 이 어댑터는 스트리밍 텍스트·함수 호출·사용량을 처리한다. 서버의 대화 보관에 의존하지 않으며, 애플리케이션이 제공한 대화 문맥을 사용한다. 이미 출력한 조각을 중복 전달할 수 있는 중간 단절은 새 요청으로 재시도하지 않는다.
 
+## 로컬 도구 그룹을 모델에 전달하기 {#tool-groups}
+
+[`#[toolset]`](./tools.mdx#local-toolset)으로 등록한 서비스는 한 번만 정의한다. 어떤 형식으로 전송할지, 처음부터 어떤 함수까지 모델에 보여 줄지는 **제공자와 모델별로** 선택한다. 아래 Rust 예제는 같은 단위 변환 도구를 세 번 등록해 요청의 차이를 보여 준다.
+
+### 키 없이 세 가지 요청 비교하기
+
+저장소 루트에서 실행한다. 이 명령은 Handbook의 `openai-responses` 기능을 켠다. 예제는 로컬 HTTP 서버가 반환한 모의 SSE 응답을 실제 Responses 어댑터로 읽고, `to_meters`를 실행한 다음 두 번째 요청의 함수 호출과 결과가 연결되는지 검사한다. 외부 모델과 통신하지 않는다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --features openai-responses --bin app-toolset-responses
+```
+
+```text
+Flat → 3000 m
+Namespace → 3000 m
+Deferred → 3000 m
+```
+
+명령 끝에 `-- --json`을 붙이면 첫 요청의 `tools` 배열도 출력한다. 세 경우 모두 런타임과 Skill에서 사용하는 이름은 `distance__to_meters`다.
+
+| 방식 | 모델에 전달하는 도구 | 선택 조건 |
+| --- | --- | --- |
+| Flat | `distance__to_km`, `distance__to_meters` | Chat Completions, 기능을 지정하지 않은 서버, 또는 `ToolEncoding::Flat` |
+| Namespace | `distance` 안에 `to_km`, `to_meters` | Responses에서 `ToolCapabilities::namespace()`를 지정한 경우 |
+| Deferred | `to_km`는 즉시 제공하고 `to_meters`는 서버 검색으로 로딩 | Namespace와 서버 검색을 모두 지원하고 지연 후보와 로딩 정책을 지정한 경우 |
+
+```rust
+use stonetread::prelude::*;
+use stonetread::{OpenAiCompatible, ToolCapabilities, ToolLoading, ToolPolicy};
+
+let policy = ToolPolicy::new()
+    .capabilities(ToolCapabilities::namespace_with_server_search())
+    .loading(ToolLoading::Auto);
+let provider = OpenAiCompatible::new("local", &url, "demo")?
+    .responses()
+    .tool_policy("demo", policy);
+let agent = Agent::builder("converter")
+    .model("local:demo")
+    .tool_group(Distance.into_group().defer(["to_meters"])?)
+    .build()?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/app-toolset-responses.rs)
+
+기본값은 `ToolEncoding::Auto`와 `ToolLoading::Eager`다. `.defer(["to_meters"])?`는 그룹 안의 멤버명을 받아 지연 후보로만 표시한다. `ToolLoading::Auto`는 서버 검색을 지원한다고 명시한 조합에서 후보만 지연한다. 지원이 불확실하면 즉시 로딩한다. `ToolEncoding::Namespace`나 `ToolLoading::Deferred`를 필수로 지정했는데 해당 요청에서 지원할 수 없으면 HTTP 요청 전에 오류가 난다.
+
+### 실제 Responses 모델로 연결하기
+
+앱의 `stonetread` 의존성에 `openai-responses` 기능을 추가한다. 사용할 엔드포인트와 모델의 [Namespace](https://developers.openai.com/api/docs/guides/function-calling/#defining-namespaces) 및 [Tool Search](https://developers.openai.com/api/docs/guides/tools-tool-search/) 지원을 확인한다. 위 예제의 모의 서버와 세 모드 비교 루프를 다음 코드로 교체한다. `Distance` 정의는 그대로 사용하며 `OPENAI_API_KEY`가 필요하다.
+
+```rust
+use stonetread::prelude::*;
+use stonetread::{ToolCapabilities, ToolLoading, ToolPolicy};
+
+let model_id = "gpt-5.4";
+let policy = ToolPolicy::new()
+    .capabilities(ToolCapabilities::namespace_with_server_search())
+    .loading(ToolLoading::Auto);
+let provider = openai_responses()?.tool_policy(model_id, policy);
+let agent = Agent::builder("converter")
+    .model(format!("openai-responses:{model_id}"))
+    .tool_group(Distance.into_group().defer(["to_meters"])?)
+    .build()?;
+let runtime = Runtime::builder()
+    .store(MemoryStore::new())
+    .model_provider(provider)
+    .agent(agent)
+    .build().await?;
+let request = RunRequest::new("demo", "converter")
+    .message(Message::user("도구로 3 km를 미터로 변환해 줘."));
+let answer = runtime.run(request).await?.wait().await?;
+println!("{}", answer.text());
+runtime.shutdown().await;
+```
+
+모델 ID만으로 기능을 추정하지 않는다. 서버 검색을 사용하면 최상위 `tools`에 `{"type":"tool_search"}`가 하나 추가되고, 지연 대상인 **자식 함수**에만 `defer_loading: true`가 붙는다. 서버 검색 자체는 앱의 함수를 실행하지 않는다. 클라이언트 검색은 지원하지 않는다. 전체 도구 정의가 요청 본문에 들어갈 수 있으므로 실제 비용은 제공자가 보고한 입력·캐시 토큰과 응답 시간으로 비교한다.
+
+### 선택 가능한 도구를 제한하기
+
+아래는 Responses에서 미터 변환만 선택할 수 있게 하는 설정이다. 위 Agent를 만들 때 `.build()?` 앞에 `.params(params)`를 넣는다. `allowed_tools`는 `tool_choice`의 값으로 지정한다.
+
+```rust
+let params = stonetread::ModelParams::new()
+    .extra("tool_choice", serde_json::json!({
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "distance__to_meters"}]
+    }))
+    .extra("parallel_tool_calls", false);
+```
+
+- 특정 함수나 허용 목록을 지정하면 자동 모드에서 평면 이름과 즉시 로딩을 사용한다. Chat Completions에서는 `{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"distance__to_meters"}}]}}` 형태다.
+- `tool_choice`가 `none`이면 검색도 끈다. `required`는 모델에 호출을 요구한다. 호환 서버가 텍스트만 반환할 수도 있으므로 실제 업무 완료 여부는 도구 실행 결과로 확인한다. `parallel_tool_calls: false`인데 여러 함수가 반환되면 오류로 처리한다.
+- `ToolPolicy::new().strict(true)`를 사용하려면 모든 객체 스키마에서 추가 속성을 금지하고 모든 필드를 필수로 지정해야 한다. 기존 기본값과 선택 인자를 임의로 바꾸지 않는다.
+- 허용 목록은 모델이 선택할 수 있는 범위를 정한다. 정의도 숨겨야 하는 도구는 [Agent와 Skill](../examples/tools.md#local-toolset-skill)에서 등록과 노출을 제한한다. 인자별 권한은 실행 직전에 검사한다.
+- Namespace 요청에서는 런타임이 [검색과 호출 이력](./store.mdx#group-history)을 복원한다. `previous_response_id`와 `conversation`을 함께 설정하면 전송 전에 거절한다. 사전 토큰 추정은 평면 도구 명세 기준이다.
+- 사용자 정의 `ModelProvider`는 기존 `stream`으로 평면 함수를 처리한다. 그룹 기능을 지원하는 제공자를 감쌀 때는 `stream_with_tools`와 `uses_tool_history`도 위임한다. [Deskhand의 Recorder](../../examples/deskhand/src/model.rs)
+
 ## OpenAI에 직접 연결하기
 
 `OPENAI_API_KEY`를 환경에 설정한 뒤 Rust에서는 `.model_provider(openai()?)`, Python에서는 `model_providers=[openai()]`로 등록한다. 에이전트의 모델은 `openai:gpt-6-luna`처럼 지정한다. 기본 요청 주소는 `https://api.openai.com/v1/chat/completions`이며, 테스트 서버를 사용할 때는 `OPENAI_BASE_URL`에 `/chat/completions` 앞부분까지 지정한다. `ModelParams.max_tokens`는 OpenAI의 `max_completion_tokens`로 전달한다.

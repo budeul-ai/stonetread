@@ -1,6 +1,7 @@
 //! The expansion of `#[tool]` (api.md "도구", "`#[tool]`이 만드는 것").
 
 mod arguments;
+pub(crate) mod toolset;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
@@ -60,28 +61,85 @@ fn stays_outside(attr: &Attribute) -> bool {
 }
 
 /// `#[tool]` on `item` with the options `attr`.
-#[allow(clippy::too_many_lines)] // one quote! of the whole expansion
 pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let options = parse_options(attr)?;
-    let function: ItemFn = syn::parse2(item)?;
-    check_signature(&function)?;
-    let output = tool_output(&function)?;
+    let mut body: ItemFn = syn::parse2(item)?;
+    let ToolBinding {
+        definition,
+        expression,
+        ..
+    } = bind(&mut body.sig, &body.attrs, &body.vis, &options, None)?;
+    let (outer_attrs, body_attrs): (Vec<_>, Vec<_>) =
+        body.attrs.iter().cloned().partition(stays_outside);
+    let vis = body.vis.clone();
+    let name = options.factory.as_ref().unwrap_or(&body.sig.ident).clone();
+    let lint: Attribute =
+        syn::parse_quote!(#[allow(clippy::unused_async, clippy::too_many_arguments)]);
+    let (original_item, inner_item) = if options.factory.is_some() {
+        if body.sig.ident.unraw() == name.unraw() {
+            return Err(Error::new(
+                name.span(),
+                "the factory needs a different name from the async function",
+            ));
+        }
+        body.attrs.push(lint);
+        (quote!(#body), TokenStream::new())
+    } else {
+        body.attrs = vec![lint];
+        body.attrs.extend(body_attrs);
+        body.vis = Visibility::Inherited;
+        body.sig.ident = body_ident();
+        (TokenStream::new(), quote!(#body))
+    };
+    Ok(quote! {
+        #definition
+        #original_item
+        #(#outer_attrs)*
+        #[must_use]
+        #vis fn #name() -> ::stonetread::Tool {
+            #inner_item
+            #expression
+        }
+    })
+}
 
-    let (outer_attrs, body_attrs): (Vec<&Attribute>, Vec<&Attribute>) =
-        function.attrs.iter().partition(|attr| stays_outside(attr));
-    let doc_attrs: Vec<&Attribute> = outer_attrs
+fn body_ident() -> Ident {
+    Ident::new("__tool_body", Span::mixed_site())
+}
+
+struct ToolBinding {
+    definition: TokenStream,
+    expression: TokenStream,
+    name: String,
+}
+
+/// A free function and a method share all the model-facing and typed argument handling.
+/// Only the method captures an Arc and needs a receiver when calling the original code.
+#[allow(clippy::too_many_lines)]
+fn bind(
+    sig: &mut syn::Signature,
+    attrs: &[Attribute],
+    vis: &Visibility,
+    options: &Options,
+    owner: Option<&Ident>,
+) -> syn::Result<ToolBinding> {
+    check_signature(sig, owner.is_some())?;
+    let output = tool_output(sig)?;
+    let arguments::Signature {
+        takes_cx,
+        data,
+        input,
+        parameters,
+    } = arguments::read(sig)?;
+    let original = &sig.ident;
+    let doc_attrs: Vec<_> = attrs
         .iter()
-        .copied()
         .filter(|attr| attr.path().is_ident("doc"))
         .collect();
-    let cfg_attrs: Vec<&Attribute> = outer_attrs
-        .iter()
-        .copied()
-        .filter(|attr| attr.path().is_ident("cfg"))
-        .collect();
+    let cfg_attrs = attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
     let description = description(&doc_attrs).ok_or_else(|| {
         Error::new(
-            function.sig.ident.span(),
+            original.span(),
             "a #[tool] needs a doc comment: it is the description the model reads",
         )
     })?;
@@ -90,29 +148,19 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         Description::Built(tokens) => tokens,
     };
 
-    let vis = &function.vis;
-    let original = &function.sig.ident;
-    let name = options.factory.as_ref().unwrap_or(original);
-    if options.factory.is_some() && original.unraw() == name.unraw() {
-        return Err(Error::new(
-            name.span(),
-            "the factory needs a different name from the async function",
-        ));
-    }
     let rust_name = original.unraw().to_string();
     let tool_name = options
         .name
-        .map_or_else(|| rust_name.clone(), |name| name.value());
-    let args_name = format_ident!("{}Args", pascal_case(&rust_name), span = original.span());
+        .as_ref()
+        .map_or_else(|| rust_name.clone(), syn::LitStr::value);
+    let prefix = owner.map_or_default(|ident| ident.unraw().to_string());
+    let args_name = format_ident!(
+        "{}{}Args",
+        prefix,
+        pascal_case(&rust_name),
+        span = original.span()
+    );
     let args_doc = format!(" The arguments of the tool `{tool_name}`.");
-
-    let mut body = function.clone();
-    let arguments::Signature {
-        takes_cx,
-        data,
-        input,
-        parameters,
-    } = arguments::read(&mut body)?;
     let fields = parameters.iter().map(|parameter| {
         let (field, ty) = (&parameter.name, &parameter.ty);
         quote! { pub #field: #ty }
@@ -146,21 +194,17 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         Span::mixed_site(),
     );
 
-    let (body_name, original_item, inner_item) = if options.factory.is_some() {
-        // The caller can use the original function without the runtime. Its
-        // parameter annotations have already been consumed by arguments::read.
-        body.attrs
-            .push(syn::parse_quote!(#[allow(clippy::unused_async, clippy::too_many_arguments)]));
-        (original.clone(), quote!(#body), TokenStream::new())
+    let service = toolset::service_ident();
+    let body_name = if owner.is_some() {
+        quote!(Self::#original)
+    } else if options.factory.is_some() {
+        quote!(#original)
     } else {
-        body.attrs =
-            vec![syn::parse_quote!(#[allow(clippy::unused_async, clippy::too_many_arguments)])];
-        body.attrs.extend(body_attrs.into_iter().cloned());
-        body.vis = Visibility::Inherited;
-        body.sig.ident = Ident::new("__tool_body", Span::mixed_site());
-        (body.sig.ident.clone(), TokenStream::new(), quote!(#body))
+        let ident = body_ident();
+        quote!(#ident)
     };
-
+    let receiver = owner.map(|_| quote!(&#service,));
+    let clone_service = owner.map(|_| quote!(let #service = ::std::sync::Arc::clone(&#service);));
     let passed_cx = takes_cx.then(|| quote! { &#cx, });
     let dependencies = data.iter().map(|ty| quote! { .requires_data::<#ty>() });
     let injected = data
@@ -198,19 +242,21 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         || quote! { ::core::option::Option::None },
         |path| quote_spanned! { path.span()=> ::core::option::Option::Some(#path) },
     );
-    let (definition, binding) = if let Some(ty) = input {
-        (
-            TokenStream::new(),
-            quote! {
-                .input_function(
-                    #gate,
-                    |#cx: ::stonetread::ToolContext,
-                     #args: ::stonetread::Input<#ty>| async move {
-                        #body_name(#passed_cx #(#injected,)* #args).await #into_output
-                    },
-                )
-            },
-        )
+    let (args_type, model_inputs) = if let Some(ty) = &input {
+        (quote!(::stonetread::Input<#ty>), quote!(#args))
+    } else {
+        (quote!(#args_name), quote!(#(#passed),*))
+    };
+    let invoke = quote! {
+        move |#cx: ::stonetread::ToolContext, #args: #args_type| {
+            #clone_service
+            async move {
+                #body_name(#receiver #passed_cx #(#injected,)* #model_inputs).await #into_output
+            }
+        }
+    };
+    let (definition, binding) = if input.is_some() {
+        (TokenStream::new(), quote!(.input_function(#gate, #invoke)))
     } else {
         (
             quote! {
@@ -243,36 +289,32 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
                         #(#finite)*
                         ::core::result::Result::Ok(())
                     },
-                    |#cx: ::stonetread::ToolContext, #args: #args_name| async move {
-                        #body_name(#passed_cx #(#injected,)* #(#passed),*).await #into_output
-                    },
+                    #invoke,
                 )
             },
         )
     };
-    Ok(quote! {
-        #definition
-        #original_item
-        #(#outer_attrs)*
-        #[must_use]
-        #vis fn #name() -> ::stonetread::Tool {
-            #inner_item
-            ::stonetread::Tool::builder(#tool_name)
-                .description(#description)
-                #binding
-                #(#dependencies)*
-                #approval
-                #idempotent
-        }
+    let expression = quote! {
+        ::stonetread::Tool::builder(#tool_name)
+            .description(#description)
+            #binding
+            #(#dependencies)*
+            #approval
+            #idempotent
+    };
+    Ok(ToolBinding {
+        definition,
+        expression,
+        name: tool_name,
     })
 }
 
 /// The `T` of the function's `ToolResult<T>` (or `Result<T, ToolError>`); anything else is one
 /// error at the return type that says what a tool returns.
-fn tool_output(function: &ItemFn) -> syn::Result<Type> {
+fn tool_output(sig: &syn::Signature) -> syn::Result<Type> {
     const RETURNS: &str = "a #[tool] returns `ToolResult<T>`, where T is `String`, `&'static str`, `serde_json::Value` or `ToolOutput`; fail with `Err(ToolError::new(..))`";
-    let syn::ReturnType::Type(_, ty) = &function.sig.output else {
-        return Err(Error::new(function.sig.ident.span(), RETURNS));
+    let syn::ReturnType::Type(_, ty) = &sig.output else {
+        return Err(Error::new(sig.ident.span(), RETURNS));
     };
     let Type::Path(path) = strip(ty) else {
         return Err(Error::new_spanned(ty, RETURNS));
@@ -441,19 +483,26 @@ fn repeated(meta: &Meta) -> Error {
     )
 }
 
-/// An `async fn`, not a method, without generic parameters.
-fn check_signature(function: &ItemFn) -> syn::Result<()> {
-    let sig = &function.sig;
+fn check_signature(sig: &syn::Signature, method: bool) -> syn::Result<()> {
     if sig.asyncness.is_none() {
         return Err(Error::new(
             sig.fn_token.span(),
             "a #[tool] must be an `async fn`",
         ));
     }
-    if let Some(receiver) = sig.receiver() {
+    if method {
+        if !sig.receiver().is_some_and(|r| {
+            r.reference.is_some() && r.mutability.is_none() && r.colon_token.is_none()
+        }) {
+            return Err(Error::new_spanned(
+                &sig.inputs,
+                "a #[toolset] method must take `&self` first",
+            ));
+        }
+    } else if let Some(receiver) = sig.receiver() {
         return Err(Error::new(
             receiver.span(),
-            "a #[tool] cannot be a method: write it as a free `async fn` and read the application's state with `cx.data::<T>()`",
+            "a #[tool] cannot be a method outside a #[toolset] impl",
         ));
     }
     if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {

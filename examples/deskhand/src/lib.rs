@@ -28,7 +28,7 @@ pub fn desk_builder(
         .observer("feed", observers::Feed { shop: shop.clone() })
         .observer("audit", observers::Audit { shop: shop.clone() })
         .observer("handoff", observers::Handoff { shop: shop.clone() })
-        .data(shop)
+        .data(tools::ShopReader(shop))
         .data(tools::WorkerName(worker.to_owned()))
         .gate(move |call, cx| observers::app_gate(gate_shop.clone(), call, cx))
         .may_answer(move |q, ans, by| observers::may_answer(answer_shop.clone(), q, ans, by))

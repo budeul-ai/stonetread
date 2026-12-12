@@ -20,7 +20,7 @@ use crate::model::{ModelParams, ToolSpec};
 use crate::policy::{ContextPolicy, OutputSpeed};
 use crate::run::FinishedRun;
 use crate::skill::{Skill, SkillSnapshot};
-use crate::tool::{IntoTool, RESERVED_TOOL_NAMES, Tool};
+use crate::tool::{IntoTool, RESERVED_TOOL_NAMES, Tool, ToolGroup, ToolMember};
 use crate::toolset::{Toolset, ToolsetTool, check_toolset_name, split_toolset_tool};
 
 /// How many steps a run may take unless the agent says otherwise (api.md's example).
@@ -343,6 +343,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Registers a local group in declaration order. Each member uses the usual server
+    /// execution path, with its public group metadata retained for supporting providers.
+    #[must_use]
+    pub fn tool_group(self, group: ToolGroup) -> Self {
+        self.tools(group.into_tools())
+    }
+
     /// Registers a local tool that skills may select by name using [`crate::SkillBuilder::tool_refs`].
     /// It is exposed only while at least one skill selecting it is active.
     #[must_use]
@@ -493,6 +500,7 @@ impl AgentBuilder {
         let mut tool_names = HashSet::new();
         for tool in &agent.tools {
             check_tool_name(tool.name())?;
+            tool.check_target()?;
             // Model APIs take only an object schema for a function's parameters; one tool with
             // another would fail every request of the agent (review of stonetread-mcp, F6).
             if tool
@@ -521,6 +529,7 @@ impl AgentBuilder {
                 )));
             }
         }
+        ToolGroup::validate(&agent.tools)?;
         let mut skill_names = HashSet::new();
         for skill in &agent.skills {
             skill.validate()?;
@@ -597,6 +606,13 @@ pub struct AgentSnapshot {
     pub instructions: Vec<Instruction>,
     /// The server tools: name, description, schema.
     pub tools: Vec<ToolSpec>,
+    /// Public group metadata by registered local tool name. Older runs used flat tools.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_members: std::collections::BTreeMap<String, ToolMember>,
+    /// Local execution destinations, keyed by registered tool name. Older snapshots
+    /// have no bindings and cannot authorize a newly targeted tool.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_targets: std::collections::BTreeMap<String, String>,
     /// The run's client tools as the engine resolved them at the start: the request's when it
     /// gave some (an empty list: none), else those of the run it continues. A run that
     /// continues this one and is given none reads them from here.
@@ -1404,6 +1420,8 @@ mod tests {
             },
             instructions: vec![Instruction::new("agent", "너는 조수다.")],
             tools: vec![named("search").spec()],
+            tool_targets: std::collections::BTreeMap::new(),
+            tool_members: std::collections::BTreeMap::new(),
             client_tools: vec![
                 ToolSpec::builder("open_project")
                     .description("Open a project.")
@@ -1440,6 +1458,8 @@ mod tests {
             read_messages_while_running: true,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
+        assert!(json.get("tool_targets").is_none());
+        assert!(json.get("tool_members").is_none());
         assert_eq!(
             serde_json::from_value::<AgentSnapshot>(json).unwrap(),
             snapshot

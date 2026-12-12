@@ -1,7 +1,12 @@
 //! Responses uses a flat sequence of messages, calls and results. Use the SDK's
 //! wire types and share the HTTP, retry and bounded SSE path with Chat Completions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+mod native;
+use super::policy::{Scope, Selection};
+use native::Native;
 
 use async_openai::types::responses::{
     self as wire, CreateResponse, EasyInputMessage, FunctionCallOutput,
@@ -11,7 +16,10 @@ use async_openai::types::responses::{
 use serde_json::Value;
 use stonetread_core::{
     limits::MAX_PAYLOAD_BYTES,
-    model::{ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelRequest, Usage},
+    model::{
+        ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelRequest,
+        ModelToolContext, ToolSpec, Usage,
+    },
 };
 
 use super::{EventReader, clip};
@@ -24,7 +32,8 @@ fn message(role: Role, content: &str) -> InputItem {
     .into()
 }
 
-fn input(messages: &[ChatMessage]) -> InputParam {
+fn input(messages: &[ChatMessage], mut native: Option<&mut Native>) -> InputParam {
+    let mut ids = HashMap::new();
     let mut items = Vec::with_capacity(messages.len());
     for msg in messages {
         match msg {
@@ -34,13 +43,28 @@ fn input(messages: &[ChatMessage]) -> InputParam {
                 content,
                 tool_calls,
             } => {
+                if native
+                    .as_deref_mut()
+                    .is_some_and(|plan| plan.replay(tool_calls, &mut ids, &mut items))
+                {
+                    continue;
+                }
                 if !content.is_empty() || tool_calls.is_empty() {
                     items.push(message(Role::Assistant, content));
                 }
                 for call in tool_calls {
+                    // For an old or invalidated turn, keep the visible transcript
+                    // without exporting the runtime's internal replay key.
+                    let call_id = if native.is_some() {
+                        let id = format!("call_history_{}", items.len());
+                        ids.insert(call.id.clone(), id.clone());
+                        id
+                    } else {
+                        call.id.clone()
+                    };
                     items.push(
                         Item::FunctionCall(FunctionToolCall {
-                            call_id: call.id.clone(),
+                            call_id,
                             name: call.name.clone(),
                             arguments: call.arguments.clone(),
                             ..FunctionToolCall::default()
@@ -56,7 +80,10 @@ fn input(messages: &[ChatMessage]) -> InputParam {
             } => {
                 items.push(
                     Item::FunctionCallOutput(FunctionCallOutputItemParam {
-                        call_id: Some(tool_call_id.clone()),
+                        call_id: Some(
+                            ids.remove(tool_call_id)
+                                .unwrap_or_else(|| tool_call_id.clone()),
+                        ),
                         output: FunctionCallOutput::Text(content.clone()),
                         id: None,
                         status: None,
@@ -72,22 +99,51 @@ fn input(messages: &[ChatMessage]) -> InputParam {
     InputParam::Items(items)
 }
 
-pub(super) fn body(request: &ModelRequest, params: ModelParams) -> Result<Value, ModelError> {
-    let tools = request
-        .tools
-        .iter()
-        .map(|tool| {
-            Tool::Function(FunctionTool {
-                name: tool.name.clone(),
-                description: Some(tool.description.clone()),
-                parameters: Some(tool.parameters.clone()),
-                // Keep optional fields optional, as in the original tool schema.
-                strict: Some(false),
-                ..FunctionTool::default()
-            })
-        })
-        .collect::<Vec<_>>();
+fn flat(tool: &ToolSpec, strict: bool) -> Tool {
+    Tool::Function(FunctionTool {
+        name: tool.name.clone(),
+        description: Some(tool.description.clone()),
+        parameters: Some(tool.parameters.clone()),
+        strict: Some(strict),
+        ..FunctionTool::default()
+    })
+}
+
+pub(super) fn prepare(
+    provider: &super::OpenAiCompatible,
+    request: &ModelRequest,
+    params: ModelParams,
+    context: ModelToolContext,
+    selection: Selection,
+    strict: bool,
+) -> Result<(Value, Reader), ModelError> {
     let mut extra = params.extra;
+    let (tools, mut native) = if selection.namespace && !context.members.is_empty() {
+        if extra.contains_key("previous_response_id") || extra.contains_key("conversation") {
+            return Err(ModelError::Config(
+                "native tools require runtime-managed history".into(),
+            ));
+        }
+        let include = extra
+            .entry("include")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| ModelError::Config("include must be a list".into()))?;
+        if !include.iter().any(|v| v == "reasoning.encrypted_content") {
+            include.push(Value::String("reasoning.encrypted_content".into()));
+        }
+        let (tools, plan) = Native::build(provider, request, context, selection.search, strict)?;
+        (tools, Some(plan))
+    } else {
+        (
+            request
+                .tools
+                .iter()
+                .map(|tool| flat(tool, strict))
+                .collect(),
+            None,
+        )
+    };
     // The runtime chooses which tools to offer, even when the list is empty.
     extra.remove("tools");
     extra.entry("store").or_insert(Value::Bool(false));
@@ -103,7 +159,7 @@ pub(super) fn body(request: &ModelRequest, params: ModelParams) -> Result<Value,
             .into()
         });
     let wire = CreateResponse {
-        input: input(&request.messages),
+        input: input(&request.messages, native.as_mut()),
         model: Some(request.model.clone()),
         stream: Some(true),
         tools: (!tools.is_empty()).then_some(tools),
@@ -121,13 +177,26 @@ pub(super) fn body(request: &ModelRequest, params: ModelParams) -> Result<Value,
         ));
     };
     extra.extend(fields);
-    Ok(Value::Object(extra))
+    Ok((
+        Value::Object(extra),
+        Reader {
+            scope: selection.scope,
+            native: native.map(Arc::new),
+            ..Reader::default()
+        },
+    ))
 }
 
 /// An output index is local to one response. A function's item ID labels deltas,
 /// whereas its call ID connects that tool to its result in the next request.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Reader {
+    scope: Scope,
+    native: Option<Arc<Native>>,
+    order: Vec<String>,
+    sealed: HashSet<u32>,
+    observed: bool,
+    searches: HashMap<u32, (String, bool)>,
     calls: HashMap<u32, FunctionToolCall>,
     text: HashMap<(u32, u32), String>,
     finish: Option<FinishReason>,
@@ -166,41 +235,102 @@ impl Reader {
         Ok(())
     }
 
+    fn search(
+        &mut self,
+        index: u32,
+        id: String,
+        execution: wire::ToolSearchExecutionType,
+        result: bool,
+    ) -> Result<(), ModelError> {
+        if execution != wire::ToolSearchExecutionType::Server
+            || !self.native.as_ref().is_some_and(|plan| plan.has_search())
+            || self.calls.contains_key(&index)
+            || self
+                .searches
+                .get(&index)
+                .is_some_and(|(prior, output)| prior != &id || *output != result)
+        {
+            return Err(ModelError::Protocol(
+                "unexpected Responses tool search".into(),
+            ));
+        }
+        self.searches.insert(index, (id, result));
+        Ok(())
+    }
+
+    fn function(
+        &mut self,
+        index: u32,
+        mut call: FunctionToolCall,
+        events: &mut Vec<ModelEvent>,
+    ) -> Result<(), ModelError> {
+        let arguments = std::mem::take(&mut call.arguments);
+        let tracked = match self.calls.entry(index) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                if self.searches.contains_key(&index)
+                    || call.call_id.is_empty()
+                    || self.order.contains(&call.call_id)
+                {
+                    return Err(ModelError::Protocol(
+                        "duplicate or invalid Responses call ID".into(),
+                    ));
+                }
+                let name = match &self.native {
+                    Some(plan) => plan.resolve(&call)?,
+                    None if call.namespace.is_none() => call.name.clone(),
+                    None => {
+                        return Err(ModelError::Protocol(
+                            "unexpected Responses namespace".into(),
+                        ));
+                    }
+                };
+                self.scope.check(&name, self.order.len())?;
+                self.order.push(call.call_id.clone());
+                events.push(ModelEvent::ToolCallStart {
+                    index,
+                    id: call.call_id.clone(),
+                    name,
+                });
+                slot.insert(call)
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let prior = slot.into_mut();
+                if prior.call_id != call.call_id
+                    || prior.name != call.name
+                    || prior.namespace != call.namespace
+                    || prior.id != call.id
+                {
+                    return Err(ModelError::Protocol(
+                        "conflicting Responses function identities".into(),
+                    ));
+                }
+                prior
+            }
+        };
+        if self.sealed.contains(&index) && tracked.arguments != arguments {
+            return Err(changed_arguments());
+        }
+        if let Some(delta) = supplement(&mut tracked.arguments, arguments)? {
+            events.push(ModelEvent::ToolCallArgs { index, delta });
+        }
+        Ok(())
+    }
+
     fn item(
         &mut self,
         index: u32,
         item: OutputItem,
         events: &mut Vec<ModelEvent>,
     ) -> Result<(), ModelError> {
+        self.observed = true;
         match item {
-            OutputItem::FunctionCall(mut call) => {
-                let arguments = std::mem::take(&mut call.arguments);
-                let tracked = match self.calls.entry(index) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        events.push(ModelEvent::ToolCallStart {
-                            index,
-                            id: call.call_id.clone(),
-                            name: call.name.clone(),
-                        });
-                        slot.insert(call)
-                    }
-                    std::collections::hash_map::Entry::Occupied(slot) => {
-                        let prior = slot.into_mut();
-                        if prior.call_id != call.call_id
-                            || prior.name != call.name
-                            || prior.id != call.id
-                        {
-                            return Err(ModelError::Protocol(
-                                "conflicting Responses function identities".into(),
-                            ));
-                        }
-                        prior
-                    }
-                };
-                if let Some(delta) = supplement(&mut tracked.arguments, arguments)? {
-                    events.push(ModelEvent::ToolCallArgs { index, delta });
-                }
+            OutputItem::ToolSearchCall(call) => {
+                self.search(index, call.id, call.execution, false)?;
             }
+            OutputItem::ToolSearchOutput(result) => {
+                self.search(index, result.id, result.execution, true)?;
+            }
+            OutputItem::FunctionCall(call) => self.function(index, call, events)?,
             OutputItem::Message(msg) => {
                 for (part, content) in msg.content.into_iter().enumerate() {
                     let text = match content {
@@ -232,13 +362,53 @@ impl Reader {
                 request_id: Some(response.id),
             });
         }
+        let output = if self.native.is_some() && response.status == Status::Completed {
+            Some(response.output.clone())
+        } else {
+            None
+        };
+        let mut functions = 0;
+        let mut searches = 0;
+        let mut item_ids = HashSet::new();
         for (index, item) in response.output.into_iter().enumerate() {
+            match &item {
+                OutputItem::FunctionCall(call) => {
+                    if response.status == Status::Completed
+                        && (call
+                            .status
+                            .is_some_and(|s| s != wire::OutputStatus::Completed)
+                            || call
+                                .id
+                                .as_ref()
+                                .is_some_and(|id| !item_ids.insert(id.clone())))
+                    {
+                        return Err(ModelError::Protocol(
+                            "invalid terminal Responses function".into(),
+                        ));
+                    }
+                    functions += 1;
+                }
+                OutputItem::ToolSearchCall(_) | OutputItem::ToolSearchOutput(_) => searches += 1,
+                _ => {}
+            }
             self.item(
                 u32::try_from(index)
                     .map_err(|_| ModelError::Protocol("too many response items".into()))?,
                 item,
                 events,
             )?;
+        }
+        // A partial item may have announced a call that never completed. This
+        // applies equally to a flat endpoint, where no native replay is saved.
+        if response.status == Status::Completed
+            && (functions != self.calls.len() || searches != self.searches.len())
+        {
+            return Err(ModelError::Protocol(
+                "incomplete Responses tool history".into(),
+            ));
+        }
+        if let (Some(native), Some(output)) = (&self.native, output) {
+            native.record(&response.id, &self.order, output)?;
         }
         self.finish = Some(match response.status {
             Status::Completed if !self.calls.is_empty() => FinishReason::ToolCalls,
@@ -270,9 +440,18 @@ impl Reader {
     }
 }
 
+fn changed_arguments() -> ModelError {
+    ModelError::Protocol("a completed Responses argument list changed".into())
+}
+
 /// The completed item repeats the text or arguments already streamed. Accept a
 /// missing suffix from the snapshot but never publish a repeated or divergent piece.
 fn supplement(seen: &mut String, full: String) -> Result<Option<String>, ModelError> {
+    if full.len() > MAX_PAYLOAD_BYTES {
+        return Err(ModelError::Protocol(
+            "Responses output exceeded the payload limit".into(),
+        ));
+    }
     let tail = full
         .strip_prefix(seen.as_str())
         .ok_or_else(|| ModelError::Protocol("Responses output changed while streaming".into()))?;
@@ -332,6 +511,10 @@ enum Event {
 }
 
 impl EventReader for Reader {
+    fn observed(&self) -> bool {
+        self.observed
+    }
+
     fn done(&self) -> bool {
         self.finish.is_some()
     }
@@ -358,8 +541,16 @@ impl EventReader for Reader {
             Event::ReasoningSummaryTextDelta(e) => out.push(ModelEvent::Reasoning(e.delta)),
             Event::ReasoningTextDelta(e) => out.push(ModelEvent::Reasoning(e.delta)),
             Event::OutputItemAdded(e) => self.item(e.output_index, e.item, &mut out)?,
-            Event::OutputItemDone(e) => self.item(e.output_index, e.item, &mut out)?,
+            Event::OutputItemDone(e) => {
+                self.item(e.output_index, e.item, &mut out)?;
+                if self.calls.contains_key(&e.output_index) {
+                    self.sealed.insert(e.output_index);
+                }
+            }
             Event::FunctionCallArgumentsDelta(e) => {
+                if self.sealed.contains(&e.output_index) {
+                    return Err(changed_arguments());
+                }
                 append(
                     &mut self.call(e.output_index, &e.item_id)?.arguments,
                     &e.delta,
@@ -370,7 +561,11 @@ impl EventReader for Reader {
                 });
             }
             Event::FunctionCallArgumentsDone(e) => {
+                let sealed = !self.sealed.insert(e.output_index);
                 let tracked = self.call(e.output_index, &e.item_id)?;
+                if sealed && tracked.arguments != e.arguments {
+                    return Err(changed_arguments());
+                }
                 if e.name.is_some_and(|name| name != tracked.name) {
                     return Err(ModelError::Protocol(
                         "a Responses function changed its name".into(),

@@ -3,8 +3,9 @@ import CodeBlock from '@theme/CodeBlock';
 
 export default function HandbookExample({ language, filename, source, projectFile, children }) {
   const name = filename.replace(/\.[^.]+$/, '');
+  const features = name === 'app-toolset-responses' ? ' --features openai-responses' : '';
   const command = language === 'rust'
-    ? 'cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin ' + name
+    ? 'cargo run --locked --manifest-path examples/handbook/Cargo.toml' + features + ' --bin ' + name
     : 'uv run --locked --project examples/handbook python examples/handbook/python/' + filename;
   return (
     <div className="handbook-example">

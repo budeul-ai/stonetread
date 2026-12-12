@@ -17,8 +17,8 @@ pub use crate::{
     RecentRuns, Remember, ResolveError, RunHandle, RunId, RunObserver, RunRef, RunRequest,
     RunResult, RunStart, RunStatus, Runtime, Skill, SkillToolset, StoredMessage, Subscribe,
     Subscription, SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext,
-    ToolError, ToolEvent, ToolResult, load_skills_from_dir, openai, qwen_cloud, shutdown_signal,
-    tool,
+    ToolError, ToolEvent, ToolGroup, ToolMember, ToolResult, ToolTarget, load_skills_from_dir,
+    openai, qwen_cloud, shutdown_signal, tool, toolset,
 };
 pub use crate::{
     DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,

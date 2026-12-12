@@ -997,3 +997,63 @@ async fn a_named_skill_reference_pins_local_or_remote_origin_across_takeover() {
         assert_empty(&same_set.calls());
     }
 }
+
+#[tokio::test]
+async fn local_group_members_follow_skill_visibility_and_keep_their_local_binding() {
+    use stonetread_core::{RunsOn, ToolGroup, ToolTarget};
+
+    let (search, searches) = tools::counting("search");
+    let (close, closes) = tools::counting("close");
+    let (unused, unused_calls) = tools::counting("unused");
+    let target = ToolTarget::new("github", "org/repo").unwrap();
+    let members = ToolGroup::new("issues", "Issue tools", vec![search, close, unused])
+        .with_target(target.clone())
+        .defer(["close"])
+        .unwrap()
+        .into_tools();
+    let [search, close, unused] = members.as_slice() else {
+        panic!("expected three members");
+    };
+    let a = agent("a")
+        .tool(search.clone())
+        .skill_tool(close.clone())
+        .skill_tool(unused.clone())
+        .skill(selecting("triage", &["issues__close"]))
+        .build()
+        .unwrap();
+    let model = ScriptedProvider::new()
+        .then(Reply::call("issues__close", json!({})).allow_unoffered())
+        .then_call("read_skill", json!({"name":"triage"}))
+        .then_call("issues__close", json!({}))
+        .then_text("done");
+    let h = Harness::agents(1, Parts::new(&model).agent(a)).await;
+    let t = thread("t");
+    let handle = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    handle.wait().await.unwrap();
+    let snapshot = h.run(&handle.run_ref()).await.agent_snapshot.unwrap();
+    assert_eq!(snapshot.tool_members.len(), 2);
+    assert_eq!(snapshot.tool_targets.len(), 2);
+    assert_eq!(
+        snapshot.tool_members["issues__close"],
+        *close.member().unwrap()
+    );
+    assert_eq!(snapshot.tool_targets["issues__close"], target.as_str());
+    assert!(!snapshot.tool_members.contains_key("issues__unused"));
+    assert!(!snapshot.tool_targets.contains_key("issues__unused"));
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    for (index, request) in requests.iter().enumerate() {
+        let names = request.tool_names();
+        assert!(names.contains(&"issues__search"));
+        assert_eq!(names.contains(&"issues__close"), index >= 2);
+        assert!(!names.contains(&"issues__unused"));
+    }
+    assert_eq!(
+        (searches.get(), closes.get(), unused_calls.get()),
+        (0, 1, 0)
+    );
+    let calls = calls_named(&h, &t, "issues__close").await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].runs_on, RunsOn::Server);
+    assert_eq!(calls[1].status, ToolCallStatus::Succeeded);
+}
