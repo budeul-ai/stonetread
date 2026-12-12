@@ -13,15 +13,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use stonetread_agui::Translator;
 use stonetread_core::{
-    AllowedBy, Author, EventDraft, EventTranslator, ExecutionScope, JsonObject, Message,
-    PendingQuestion, QuestionKind, QuestionStatus, ReadBackBase, RememberOffer, RunEvent, RunScope,
-    StoredEvent, StoredMessage, ThreadMoment, ThreadNews, WireOutcome,
+    AllowedBy, Author, EventDraft, EventTranslator, ExecutionScope, Message, PendingQuestion,
+    QuestionKind, QuestionStatus, ReadBackBase, RememberOffer, RunEvent, RunScope, StoredEvent,
+    StoredMessage, ThreadMoment, ThreadNews, WireOutcome,
 };
+use support::object;
 use time::UtcDateTime;
-
-fn object(value: Value) -> JsonObject {
-    value.as_object().unwrap().clone()
-}
 
 /// The JSON of what `run_event` gives for one event of run `r-1` in thread `t-1`, agent
 /// `assistant` named "Assistant".
@@ -999,7 +996,7 @@ fn f4_read_back_gives_the_takeover_what_went_out() {
         run_id: &run_id,
         author: &author,
     };
-    let written = vec![
+    let unchanged = vec![
         RunEvent::RunStarted { continues: None },
         RunEvent::StepStarted {
             name: "compaction".into(),
@@ -1055,6 +1052,9 @@ fn f4_read_back_gives_the_takeover_what_went_out() {
             state: json!({ "a": 3 }),
             previous: Some(json!({ "a": 2, "b": "x".repeat(40) })),
         },
+    ];
+    let mut written = unchanged.clone();
+    written.extend([
         // A delta on an activity an earlier run made, then a new activity and its delta.
         RunEvent::ActivityPatch {
             message: "plan-0".into(),
@@ -1079,7 +1079,7 @@ fn f4_read_back_gives_the_takeover_what_went_out() {
             name: "progress".into(),
             value: json!(0.5),
         },
-    ];
+    ]);
     let mut payloads: Vec<Value> = written
         .iter()
         .flat_map(|event| translator.run_event(&scope, event))
@@ -1108,61 +1108,8 @@ fn f4_read_back_gives_the_takeover_what_went_out() {
     };
 
     let back = translator.read_back(&stored, &base);
-    let expected = vec![
-        RunEvent::RunStarted { continues: None },
-        RunEvent::StepStarted {
-            name: "compaction".into(),
-        },
-        RunEvent::StepFinished {
-            name: "compaction".into(),
-        },
-        RunEvent::ReasoningStarted {
-            message: "th1".into(),
-        },
-        RunEvent::ReasoningDelta {
-            message: "th1".into(),
-            delta: "음".into(),
-        },
-        RunEvent::ReasoningFinished {
-            message: "th1".into(),
-            incomplete: true,
-        },
-        RunEvent::TextStarted {
-            message: "m7".into(),
-        },
-        RunEvent::TextDelta {
-            message: "m7".into(),
-            delta: "hello wor".into(),
-        },
-        RunEvent::TextFinished {
-            message: "m7".into(),
-            incomplete: true,
-        },
-        RunEvent::ToolCallStarted {
-            call: "c1".into(),
-            name: "search".into(),
-            parent: Some("m7".into()),
-        },
-        RunEvent::ToolCallArgs {
-            call: "c1".into(),
-            delta: r#"{"q":"x"}"#.into(),
-        },
-        RunEvent::ToolCallFinished { call: "c1".into() },
-        RunEvent::ToolResult {
-            message: "res-1".into(),
-            call: "c1".into(),
-            content: "3 results".into(),
-            allowed_by: None,
-            approved_by: None,
-        },
-        RunEvent::State {
-            state: json!({ "a": 2, "b": "x".repeat(40) }),
-            previous: Some(json!({ "a": 1, "b": "x".repeat(40) })),
-        },
-        RunEvent::State {
-            state: json!({ "a": 3 }),
-            previous: Some(json!({ "a": 2, "b": "x".repeat(40) })),
-        },
+    let mut expected = unchanged;
+    expected.extend([
         RunEvent::Activity {
             message: "plan-0".into(),
             kind: "plan".into(),
@@ -1182,7 +1129,7 @@ fn f4_read_back_gives_the_takeover_what_went_out() {
             name: "progress".into(),
             value: json!(0.5),
         },
-    ];
+    ]);
     assert_eq!(back, expected);
 }
 

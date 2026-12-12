@@ -12,16 +12,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use serde_json::{Value, json};
+use serde_json::json;
 use stonetread_agui::{EventTailer, Frame, Subscription, Subscriptions};
 use stonetread_core::{
-    Answer, ErrorCode, JsonObject, Message, QuestionId, RunEvent, RunStatus, RunsOn, Store,
-    Subscribe,
+    Answer, ErrorCode, Message, QuestionId, RunEvent, RunStatus, RunsOn, Store, Subscribe,
 };
 use support::probe::Probe;
+use support::scenarios::{closed_but_not_stored, request_delete, start_client_call};
 use support::{
-    Backend, Log, approval, call, calling, check, client, digest, events, json as as_json, quiet,
-    reasoning, subscriptions, text, to_end, types, until,
+    Backend, Log, approval, call, calling, check, client, digest, events, json as as_json, object,
+    quiet, subscriptions, text, to_end, types, until, watched,
 };
 
 struct Pod {
@@ -41,17 +41,6 @@ impl Pod {
     async fn subscribe(&self, log: &Log, at: Subscribe) -> Subscription {
         self.subscriptions.subscribe(&log.thread, at).await.unwrap()
     }
-}
-
-/// What a screen that watched the thread from its first event holds: the whole log.
-async fn watched(log: &Log) -> Vec<Frame> {
-    let pod = pod(&log.store);
-    let mut subscription = pod.subscribe(log, Subscribe::beginning()).await;
-    until(&mut subscription, log.head().await).await
-}
-
-fn object(value: Value) -> JsonObject {
-    value.as_object().unwrap().clone()
 }
 
 /// The snapshot a catch-up carries.
@@ -342,112 +331,6 @@ async fn b5_join_while_running_restates_what_is_open(backend: Backend) {
     }
 }
 
-/// J2's log: an earlier run r0 left the state {n: 0} and the activity plan-0; r1 wrote step 1
-/// (reasoning, an answer with a call, its result); a person spoke mid-run; step 2's reasoning
-/// and answer ended on the wire, its call is half way through, the step is not written; an
-/// activity was created and patched, plan-0 was patched, the state changed twice.
-async fn closed_but_not_stored(log: &Log) -> support::Running {
-    log.person("u0", "plan", "user:1").await;
-    let mut r0 = log.start("r0", "assistant").await;
-    let plan0 = object(json!({ "steps": 5 }));
-    log.emit(
-        &mut r0,
-        &[
-            RunEvent::Activity {
-                message: "plan-0".into(),
-                kind: "plan".into(),
-                content: plan0.clone(),
-            },
-            RunEvent::State {
-                state: json!({ "n": 0 }),
-                previous: None,
-            },
-        ],
-    )
-    .await;
-    log.step(
-        &mut r0,
-        vec![Message::activity("plan", plan0.clone()).id("plan-0")],
-        vec![],
-        &[],
-    )
-    .await;
-    log.finish_with(r0, RunStatus::Succeeded, vec![], |mut finish| {
-        finish.state = Some(json!({ "n": 0 }));
-        finish.activities = vec![("plan-0".into(), plan0.clone())];
-        finish
-    })
-    .await;
-
-    log.person("u1", "find x", "user:1").await;
-    let mut run = log.start("r1", "assistant").await;
-    let mut step1 = reasoning("th1", &["think"]);
-    step1.extend(text("m6", &["Searching."]));
-    step1.extend(call("c6", "search", "m6", &[r#"{"q":"x"}"#]));
-    log.emit(&mut run, &step1).await;
-    let (m6, c6) = calling(
-        "m6",
-        "Searching.",
-        "c6",
-        "search",
-        r#"{"q":"x"}"#,
-        RunsOn::Server,
-    );
-    log.step(
-        &mut run,
-        vec![Message::reasoning("think").id("th1"), m6],
-        vec![c6],
-        &[],
-    )
-    .await;
-    log.result(&mut run, "c6", "res-6", "3 results").await;
-    log.emit(
-        &mut run,
-        &[RunEvent::State {
-            state: json!({ "n": 1 }),
-            previous: Some(json!({ "n": 0 })),
-        }],
-    )
-    .await;
-    log.person("u9", "and tomorrow?", "user:2").await;
-    let mut step2 = vec![
-        RunEvent::Activity {
-            message: "plan-1".into(),
-            kind: "plan".into(),
-            content: object(json!({ "steps": 1 })),
-        },
-        RunEvent::ActivityPatch {
-            message: "plan-1".into(),
-            kind: "plan".into(),
-            patch: vec![json!({ "op": "replace", "path": "/steps", "value": 2 })],
-        },
-        RunEvent::State {
-            state: json!({ "n": 2 }),
-            previous: Some(json!({ "n": 1 })),
-        },
-        RunEvent::ActivityPatch {
-            message: "plan-0".into(),
-            kind: "plan".into(),
-            patch: vec![json!({ "op": "replace", "path": "/steps", "value": 6 })],
-        },
-    ];
-    step2.extend(reasoning("th2", &["now search again"]));
-    step2.extend(text("m7", &["Let me look again."]));
-    step2.extend([
-        RunEvent::ToolCallStarted {
-            call: "c7".into(),
-            name: "search".into(),
-            parent: Some("m7".into()),
-        },
-        RunEvent::ToolCallArgs {
-            call: "c7".into(),
-            delta: r#"{"q":"#.into(),
-        },
-    ]);
-    log.emit(&mut run, &step2).await;
-    run
-}
-
 async fn b6_join_while_running_gives_the_finished_but_unstored_step(backend: Backend) {
     let log = backend.log().await;
     let mut run = closed_but_not_stored(&log).await;
@@ -585,21 +468,8 @@ async fn b8_join_keeps_a_message_written_just_before_its_read(backend: Backend) 
 async fn b9_join_while_running_with_an_open_approval_starts_with_a_catch_up_run(backend: Backend) {
     let log = backend.log().await;
     log.person("u1", "delete /tmp/x", "user:1").await;
-    let mut x = log.start("r1", "x").await;
-    let (message, new) = calling("m1", "", "c1", "delete_file", "{}", RunsOn::Server);
-    log.step(
-        &mut x,
-        vec![message],
-        vec![new],
-        &call("c1", "delete_file", "m1", &["{}"]),
-    )
-    .await;
-    log.finish(
-        x,
-        RunStatus::Interrupted,
-        vec![approval("c1", "delete_file")],
-    )
-    .await;
+    let x = log.start("r1", "x").await;
+    request_delete(&log, x, "m1", approval("c1", "delete_file")).await;
     let mut y = log.start("r2", "y").await;
     log.emit(
         &mut y,
@@ -642,26 +512,7 @@ async fn b9_join_while_running_with_an_open_approval_starts_with_a_catch_up_run(
 
 async fn b10_a_continuing_run_is_replayed_with_the_seed(backend: Backend) {
     let log = backend.log().await;
-    log.person("u1", "delete /tmp/x", "user:1").await;
-    let mut x = log.start("r1", "assistant").await;
-    let (message, new) = calling("m1", "", "c1", "delete_file", "{}", RunsOn::Server);
-    log.step(
-        &mut x,
-        vec![message],
-        vec![new],
-        &call("c1", "delete_file", "m1", &["{}"]),
-    )
-    .await;
-    log.finish(
-        x,
-        RunStatus::Interrupted,
-        vec![approval("c1", "delete_file")],
-    )
-    .await;
-    let outcome = log.answer(vec![Answer::approve("c1")], "user:1").await;
-    let continuing = outcome.continued[0].run_id.clone();
-    let mut run = log.start_queued(continuing.as_str(), "assistant").await;
-    log.result(&mut run, "c1", "res-1", "deleted").await;
+    let (_, mut run) = continued_after_an_answer(&log).await;
     log.emit(
         &mut run,
         &[
@@ -773,21 +624,8 @@ async fn b12_custom_news_as_the_last_event_is_not_restated(backend: Backend) {
 /// with the result of r1's call.
 async fn continued_after_an_answer(log: &Log) -> (u64, support::Running) {
     log.person("u1", "delete /tmp/x", "user:1").await;
-    let mut x = log.start("r1", "assistant").await;
-    let (message, new) = calling("m1", "", "c1", "delete_file", "{}", RunsOn::Server);
-    log.step(
-        &mut x,
-        vec![message],
-        vec![new],
-        &call("c1", "delete_file", "m1", &["{}"]),
-    )
-    .await;
-    log.finish(
-        x,
-        RunStatus::Interrupted,
-        vec![approval("c1", "delete_file")],
-    )
-    .await;
+    let x = log.start("r1", "assistant").await;
+    request_delete(log, x, "m1", approval("c1", "delete_file")).await;
     let outcome = log.answer(vec![Answer::approve("c1")], "user:1").await;
     let n = log.head().await;
     let continuing = outcome.continued[0].run_id.clone();
@@ -958,6 +796,41 @@ async fn b16_after_n_inside_a_wrapping_run_resends_its_run_started_without_the_e
     assert_eq!(frames[0].seq, Some(n));
     assert!(as_json(&frames[0].event).get("input").is_none());
     check(&log.conversation().await, &events(&frames), false);
+}
+
+async fn reconnect_finds_the_latest_wrapping_run_across_a_byte_limit(backend: Backend) {
+    let log = backend.log().await;
+    log.person("u1", "first", "user:1").await;
+    let cursor = log.head().await + 1;
+    // The new RUN_STARTED is bigger than the page budget. An ascending page starting
+    // before it will only contain events of the preceding wrapping run.
+    log.person("u2", &"x".repeat(1_100_000), "user:1").await;
+    let current = log
+        .store
+        .events(&log.thread, cursor - 1, Some(cursor), 1)
+        .await
+        .unwrap();
+    let run_id = &current[0].payload["runId"];
+    let head = log.head().await;
+    for prune_first_start in [false, true] {
+        if prune_first_start {
+            log.clock.advance(Duration::from_secs(1));
+            let pruned = log
+                .store
+                .prune_events(&log.thread, Duration::ZERO, 1)
+                .await
+                .unwrap();
+            assert_eq!(pruned.pruned_through, 1);
+        }
+        let pod = pod(&log.store);
+        let mut stream = pod.subscribe(&log, Subscribe::after(cursor)).await;
+        let frames = until(&mut stream, head).await;
+        assert_eq!(types(&frames), ["RUN_STARTED", "RUN_FINISHED"]);
+        assert_eq!(frames[0].seq, Some(cursor));
+        assert_eq!(&as_json(&frames[0].event)["runId"], run_id);
+        assert!(as_json(&frames[0].event).get("input").is_none());
+        assert_eq!(pod.tailer.check_failures(), 0);
+    }
 }
 
 async fn b17_after_n_of_a_run_that_later_failed_replays_up_to_n(backend: Backend) {
@@ -1291,22 +1164,7 @@ async fn b32_a_catch_up_is_checked_once_when_built(backend: Backend) {
 
 async fn b40_until_idle_ends_when_the_thread_waits_for_a_client_tool(backend: Backend) {
     let log = backend.log().await;
-    log.person("u1", "pick a date", "user:1").await;
-    let mut run = log.start("r1", "assistant").await;
-    let (message, new) = calling("m1", "", "c5", "pick_date", "{}", RunsOn::Client);
-    log.step(
-        &mut run,
-        vec![message],
-        vec![new],
-        &call("c5", "pick_date", "m1", &["{}"]),
-    )
-    .await;
-    let question = stonetread_core::NewQuestion {
-        question_id: "c5".into(),
-        kind: stonetread_core::QuestionKind::ClientTool,
-        gates_call: false,
-        ..approval("c5", "pick_date")
-    };
+    let (run, question) = start_client_call(&log).await;
     let (_tailer, subscriptions) = support::fast_subscriptions(&log.store);
     let mut subscription = subscriptions
         .subscribe(&log.thread, Subscribe::join().until_idle())
@@ -1465,6 +1323,7 @@ on_both_stores!(
     b14_after_n_at_a_runs_last_event_has_no_catch_up,
     b15_after_n_mid_run_reopens_without_content,
     b16_after_n_inside_a_wrapping_run_resends_its_run_started_without_the_echo,
+    reconnect_finds_the_latest_wrapping_run_across_a_byte_limit,
     b17_after_n_of_a_run_that_later_failed_replays_up_to_n,
     b18_after_n_whose_run_lost_its_run_started_becomes_join,
     b19_after_n_below_the_pruned_position_becomes_join,

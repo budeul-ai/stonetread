@@ -10,52 +10,20 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use stonetread_agui::read_request;
 use stonetread_core::{
-    Answer, ClientToolResult, Message, NewQuestion, QuestionId, QuestionKind, RunStatus, RunsOn,
-    Subscribe, ThreadInput,
+    Answer, ClientToolResult, Message, NewQuestion, QuestionId, RunStatus, RunsOn, Subscribe,
+    ThreadInput,
 };
+use support::scenarios::{card, client_call, request_delete, waits};
 use support::{
-    Backend, Log, approval, call, calling, check, client, digest, subscriptions, text, until,
+    Backend, approval, call, calling, check, client, digest, subscriptions, text, until,
+    written_after,
 };
-
-/// The events written after `seq`, as JSON.
-async fn written_after(log: &Log, seq: u64) -> Vec<Value> {
-    log.store
-        .events(&log.thread, seq, None, 1_000)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|event| event.payload)
-        .collect()
-}
 
 fn types(events: &[Value]) -> Vec<&str> {
     events
         .iter()
         .map(|event| event["type"].as_str().unwrap())
         .collect()
-}
-
-/// Run `run_id` of `agent` asks for an approval of `call_id` and ends interrupted.
-async fn waits(log: &Log, run_id: &str, agent: &str, call_id: &str, question: NewQuestion) {
-    let mut run = log.start(run_id, agent).await;
-    let message_id = format!("m-{call_id}");
-    let (message, new) = calling(
-        &message_id,
-        "",
-        call_id,
-        "delete_file",
-        "{}",
-        RunsOn::Server,
-    );
-    log.step(
-        &mut run,
-        vec![message],
-        vec![new],
-        &call(call_id, "delete_file", &message_id, &["{}"]),
-    )
-    .await;
-    log.finish(run, RunStatus::Interrupted, vec![question])
-        .await;
 }
 
 async fn c1_a_persons_message_without_a_run_is_a_wrapping_run(backend: Backend) {
@@ -76,8 +44,8 @@ async fn c1_a_persons_message_without_a_run_is_a_wrapping_run(backend: Backend) 
 
 async fn c3_a_blocking_answer_without_a_run_finishes_with_the_interrupts_left(backend: Backend) {
     let log = backend.log().await;
-    waits(&log, "r1", "x", "c1", approval("c1", "delete_file")).await;
-    waits(&log, "r2", "y", "c2", approval("c2", "delete_file")).await;
+    waits(&log, "r1", "x", "c1").await;
+    waits(&log, "r2", "y", "c2").await;
     let before = log.head().await;
     log.answer(vec![Answer::approve("c1")], "user:1").await;
     let middle = log.head().await;
@@ -91,8 +59,8 @@ async fn c3_a_blocking_answer_without_a_run_finishes_with_the_interrupts_left(ba
 
 async fn c4_a_blocking_answer_during_a_run_is_custom_stonetread_interrupts(backend: Backend) {
     let log = backend.log().await;
-    waits(&log, "r1", "x", "c1", approval("c1", "delete_file")).await;
-    waits(&log, "r2", "x2", "c2", approval("c2", "delete_file")).await;
+    waits(&log, "r1", "x", "c1").await;
+    waits(&log, "r2", "x2", "c2").await;
     let mut y = log.start("r3", "y").await;
     log.emit(&mut y, &text("m3", &["y here"])).await;
     let before = log.head().await;
@@ -120,20 +88,6 @@ async fn c4_a_blocking_answer_during_a_run_is_custom_stonetread_interrupts(backe
         Some("r3"),
         "written with the running run's id"
     );
-}
-
-/// Run r1 of `planner` posts card q2; `finish` says whether r1 ends.
-async fn card(log: &Log, finish: bool) -> Option<support::Running> {
-    log.person("u1", "plan my week", "user:1").await;
-    let mut run = log.start("r1", "planner").await;
-    log.post_card(&mut run, "q2", "Which day?", &["Mon", "Tue"])
-        .await;
-    if finish {
-        log.finish(run, RunStatus::Succeeded, vec![]).await;
-        None
-    } else {
-        Some(run)
-    }
 }
 
 fn card_answer() -> Message {
@@ -203,7 +157,8 @@ async fn c8_an_expired_approval_closes_the_interrupt(backend: Backend) {
             expires_in: Some(Duration::from_secs(600)),
             ..approval("c1", "delete_file")
         };
-        waits(&log, "r1", "x", "c1", expiring).await;
+        let run = log.start("r1", "x").await;
+        request_delete(&log, run, "m-c1", expiring).await;
         let _y = if running {
             let mut y = log.start("r2", "y").await;
             log.emit(&mut y, &text("m2", &["y here"])).await;
@@ -258,28 +213,6 @@ async fn c9_a_stop_closes_questions_on_the_wire(backend: Backend) {
     );
 }
 
-/// Run r1 calls the client tool c5 and ends; the call waits for the client.
-async fn client_call(log: &Log) -> Option<support::Running> {
-    log.person("u1", "pick a date", "user:1").await;
-    let mut run = log.start("r1", "assistant").await;
-    let (message, new) = calling("m1", "", "c5", "pick_date", "{}", RunsOn::Client);
-    log.step(
-        &mut run,
-        vec![message],
-        vec![new],
-        &call("c5", "pick_date", "m1", &["{}"]),
-    )
-    .await;
-    let question = NewQuestion {
-        question_id: "c5".into(),
-        kind: QuestionKind::ClientTool,
-        gates_call: false,
-        ..approval("c5", "pick_date")
-    };
-    log.finish(run, RunStatus::Succeeded, vec![question]).await;
-    None
-}
-
 fn result(message_id: &str) -> ThreadInput {
     ThreadInput::new("t-1")
         .tool_results([ClientToolResult::new("c5", r#"{"date":"Mon"}"#).message_id(message_id)])
@@ -320,8 +253,8 @@ async fn c11_an_expired_client_tool_call_writes_no_event(backend: Backend) {
 async fn c12_one_receive_with_messages_and_answers_is_one_wrapping_run(backend: Backend) {
     let log = backend.log().await;
     card(&log, true).await;
-    waits(&log, "r2", "x", "c1", approval("c1", "delete_file")).await;
-    waits(&log, "r3", "y", "c2", approval("c2", "delete_file")).await;
+    waits(&log, "r2", "x", "c1").await;
+    waits(&log, "r3", "y", "c2").await;
     let before = log.head().await;
     let input = ThreadInput::new("t-1")
         .by("user:1")

@@ -497,8 +497,7 @@ async fn after(
     }
 }
 
-/// The last `RUN_STARTED` with a sequence number in `(pruned, n]`, reading backwards one
-/// page at a time until its start or the pruning boundary.
+/// Find the last `RUN_STARTED` in `(pruned, n]` by reading windows from newest to oldest.
 async fn nearest_run_started(
     store: &dyn Store,
     thread_id: &ExecutionScope,
@@ -506,22 +505,30 @@ async fn nearest_run_started(
     pruned: u64,
 ) -> Result<Option<u64>> {
     let mut through = n;
+    let mut width = u64::from(PAGE);
     while through > pruned {
-        let from = through.saturating_sub(u64::from(PAGE)).max(pruned);
+        let from = through.saturating_sub(width).max(pruned);
         let events = store
             .event_page(thread_id, from, Some(through), PAGE, crate::PAGE_BYTES)
             .await?;
+        let Some(last) = events.last() else {
+            return Ok(None);
+        };
+        // A byte-limited page is an ascending prefix. A newer start may be missing even
+        // if this prefix has one. Keep the same right edge and halve the window until it
+        // fits. A single event always fits, even when it exceeds the byte budget.
+        if last.seq < through {
+            width = (through - from) / 2;
+            continue;
+        }
         if let Some(start) = events
             .iter()
-            .rev()
-            .find(|event| event.event_type == "RUN_STARTED")
+            .rfind(|event| event.event_type == "RUN_STARTED")
         {
             return Ok(Some(start.seq));
         }
-        if events.is_empty() {
-            break;
-        }
         through = from;
+        width = (width * 2).min(u64::from(PAGE));
     }
     Ok(None)
 }
