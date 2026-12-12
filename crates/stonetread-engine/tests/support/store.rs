@@ -794,6 +794,20 @@ impl Store for TestStore {
             self.inner.find_grant(lookup),
         ))
     }
+    fn grant_approver<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        grant_id: GrantId,
+    ) -> StoreFuture<'a, Option<Author>> {
+        Box::pin(self.call(
+            "grant_approver",
+            vec![],
+            vec![],
+            0,
+            self.inner.grant_approver(scope, agent, grant_id),
+        ))
+    }
     fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
         Box::pin(self.call("grants", vec![], vec![], 0, self.inner.grants(query)))
     }
@@ -901,6 +915,20 @@ impl Store for TestStore {
     }
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
         Box::pin(self.call("runs", vec![], vec![], 0, self.inner.runs(query)))
+    }
+    fn first_continuation<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        asking: &'a RunId,
+    ) -> StoreFuture<'a, Option<RunId>> {
+        Box::pin(self.call(
+            "first_continuation",
+            vec![],
+            vec![],
+            0,
+            self.inner.first_continuation(scope, agent, asking),
+        ))
     }
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
         Box::pin(async move {

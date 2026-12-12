@@ -1,0 +1,276 @@
+//! Establish the snapshot and its input boundary before the agent loop starts.
+//! A takeover can rebind local code, but only a fresh preparation may consult
+//! context sources, list remote tools or write the snapshot.
+
+use std::collections::BTreeMap;
+
+use stonetread_core::{
+    Agent, AgentSnapshot, Error, ErrorCode, ResolvedModel, RunPreparation, RunStart, ToolSpec,
+};
+
+use super::{
+    CallKind, ToolTable, build_table, call_sources, check_snapshot, conflict, continuation_tools,
+    listings, owns_tool, resolve, restore_bound_skills, setup_failed, shadows_skill_candidate,
+    skill_parts, stored_model,
+};
+use crate::body::{OwnedRun, Ownership};
+use crate::run_loop::{Exit, LoopParts, hooked, read};
+use crate::{skills, subagents, team};
+
+pub(super) struct PreparedAgent {
+    pub(super) agent: Agent,
+    pub(super) snapshot: AgentSnapshot,
+    pub(super) model: ResolvedModel,
+    pub(super) table: ToolTable,
+    pub(super) boundary: u64,
+}
+
+pub(super) async fn load(parts: &LoopParts, owned: &OwnedRun) -> Result<PreparedAgent, Exit> {
+    let record = &owned.record;
+    let child = record.request.subagent_parent.is_some() || record.request.team.is_some();
+    let start = RunStart::new(
+        record.scope.clone(),
+        record.run_id.clone(),
+        record.agent.clone(),
+        record.requested_by.clone(),
+        record.attempt,
+    )
+    .with_subagent_parent(record.request.subagent_parent.clone());
+    // The previous worker may have stopped before it committed the snapshot.
+    let kept = match &owned.ownership {
+        Ownership::TakenOver(_) => record.agent_snapshot.clone(),
+        Ownership::Started => None,
+    };
+    let agent = hooked(&owned.signals, resolve(parts, &start, kept.as_ref())).await??;
+    let model_name = kept
+        .as_ref()
+        .map_or_else(|| agent.model(), |snapshot| snapshot.model.as_str());
+    let model = parts
+        .models
+        .resolve(model_name)
+        .map_err(|error| Exit::Failed(Error::new(ErrorCode::ModelFailed, error.to_string())))?;
+    let mut prepared = match kept {
+        Some(snapshot) => restore(parts, owned, agent, model, snapshot, child).await?,
+        None => prepare_new(parts, owned, agent, model, &start, child).await?,
+    };
+    prepared.bind_team_tools(owned, child).await?;
+    Ok(prepared)
+}
+
+async fn restore(
+    parts: &LoopParts,
+    owned: &OwnedRun,
+    agent: Agent,
+    model: ResolvedModel,
+    snapshot: AgentSnapshot,
+    child: bool,
+) -> Result<PreparedAgent, Exit> {
+    let mut table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
+    if !table.required_skills.is_empty() {
+        let run = owned.record.run_ref();
+        hooked(
+            &owned.signals,
+            restore_bound_skills(&owned.store, &run, &snapshot, &agent, &mut table),
+        )
+        .await??;
+    }
+    Ok(PreparedAgent {
+        agent,
+        snapshot,
+        model,
+        table,
+        boundary: owned.record.input_through_seq,
+    })
+}
+
+async fn prepare_new(
+    parts: &LoopParts,
+    owned: &OwnedRun,
+    agent: Agent,
+    model: ResolvedModel,
+    start: &RunStart,
+    child: bool,
+) -> Result<PreparedAgent, Exit> {
+    // A fixed agent's spec was checked when the engine was built; a resolver's agent is
+    // first seen here.
+    model.spec.validate().map_err(|error| {
+        setup_failed(format!(
+            "the model `{}` of agent `{}`: {}",
+            agent.model(),
+            owned.record.agent,
+            error.message()
+        ))
+    })?;
+    let record = &owned.record;
+    let (extra, hidden) =
+        hooked(&owned.signals, call_sources(&owned.store, &agent, start)).await??;
+    let (skills, preloaded, picked) =
+        hooked(&owned.signals, skill_parts(&agent, &record.request.skills)).await??;
+    let toolsets = hooked(&owned.signals, listings(&agent, start)).await??;
+    for message in &hidden {
+        if let Err(error) =
+            stonetread_core::limits::check_payload_text("a hidden message", &message.content)
+        {
+            return Err(setup_failed(format!(
+                "a context source gave a message the store cannot hold: {error}"
+            )));
+        }
+    }
+    let output_speed = record
+        .request
+        .output_speed
+        .or(agent.output_speed())
+        .or(model.spec.output_speed)
+        .unwrap_or(parts.speed);
+    let mut instructions = agent.instructions().to_vec();
+    instructions.extend(extra);
+    let mut snapshot = AgentSnapshot {
+        key: record.agent.clone(),
+        name: agent.name().to_owned(),
+        model: stored_model(&model),
+        params: agent.params().clone(),
+        instructions,
+        tools: Vec::new(),
+        tool_members: BTreeMap::new(),
+        tool_targets: BTreeMap::new(),
+        skills,
+        preloaded_skill_bodies: preloaded,
+        picked_skill_bodies: picked,
+        toolsets,
+        context_policy: agent.context_policy().unwrap_or(&parts.policy).clone(),
+        output_speed,
+        max_steps: agent.max_steps(),
+        read_messages_while_running: agent.read_messages_while_running(),
+        client_tools: Vec::new(),
+        background_agent: if child
+            || record.requested_by.is_none()
+            || record.scope.conversation_id().is_none()
+            || record.request.dispatch_id.is_some()
+        {
+            None
+        } else {
+            agent.background_agent().cloned()
+        },
+        // A sub-agent's run hands no task on (subagents.md "깊이").
+        subagents: if record.request.subagent_parent.is_some() {
+            Vec::new()
+        } else {
+            subagents::snapshots(&agent, owned.settings.subagent_timeout)
+        },
+    };
+    snapshot_tools(&agent, &mut snapshot);
+    snapshot.client_tools = Box::pin(hooked(
+        &owned.signals,
+        continuation_tools(&owned.store, record, &mut snapshot, &agent),
+    ))
+    .await??;
+    // A client cannot supply the implementation of a missing candidate.
+    snapshot
+        .client_tools
+        .retain(|tool| !shadows_skill_candidate(&agent, &tool.name));
+    owned.settings.pin_tokenizers(&mut snapshot, &parts.models);
+    check_snapshot(&snapshot)?;
+    let table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
+    let prepared = owned
+        .port
+        .prepare(RunPreparation {
+            model: snapshot.model.clone(),
+            agent_snapshot: snapshot.clone(),
+            hidden_messages: hidden,
+        })
+        .await?;
+    Ok(PreparedAgent {
+        agent,
+        snapshot,
+        model,
+        table,
+        boundary: prepared.input_through_seq,
+    })
+}
+
+/// Snapshot specs, membership and targets together so an unselected skill candidate
+/// leaves no traces in the run, even when a later worker has a different candidate pool.
+fn snapshot_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
+    for tool in agent.tools() {
+        let name = tool.name();
+        if agent.is_skill_candidate(name, None)
+            && !snapshot
+                .skills
+                .iter()
+                .any(|skill| owns_tool(skill, name, None))
+        {
+            continue;
+        }
+        snapshot.tools.push(tool.spec());
+        if let Some(member) = tool.member() {
+            snapshot
+                .tool_members
+                .insert(name.to_owned(), member.clone());
+        }
+        if let Some(target) = tool.target() {
+            snapshot
+                .tool_targets
+                .insert(name.to_owned(), target.as_str().to_owned());
+        }
+    }
+    if !agent.skills().is_empty() {
+        snapshot.tools.extend(skills::specs());
+    }
+    for set in &mut snapshot.toolsets {
+        if agent.is_skill_candidate("", Some(&set.name)) {
+            set.tools.retain(|tool| {
+                let name = format!("{}__{}", set.name, tool.name());
+                snapshot
+                    .skills
+                    .iter()
+                    .any(|skill| owns_tool(skill, &name, Some(&set.name)))
+            });
+        }
+    }
+}
+
+impl PreparedAgent {
+    /// Team tools depend on the current role and depth, including after takeover.
+    async fn bind_team_tools(&mut self, owned: &OwnedRun, child: bool) -> Result<(), Exit> {
+        if let Some(target) = &self.snapshot.background_agent {
+            if child || self.agent.background_agent() != Some(target) {
+                return Err(setup_failed("background agent binding changed".into()));
+            }
+            self.table
+                .add_team_tools(team::foreground_specs(), |name| {
+                    format!("tool `{name}` is reserved for background work")
+                })?;
+        }
+        if let Some(link) = &owned.record.request.team {
+            let inner = owned.engine.upgrade().ok_or(Exit::Lost)?;
+            let (policy, depth) = read(|| team::configuration(&inner, link)).await?;
+            self.table.kinds.remove(subagents::DELEGATE);
+            self.table
+                .offered
+                .retain(|tool| tool.name != subagents::DELEGATE);
+            self.table
+                .add_team_tools(team::specs(&self.snapshot, &policy, depth), |name| {
+                    format!("the tool '{name}' is reserved for team tasks")
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl ToolTable {
+    fn add_team_tools(
+        &mut self,
+        specs: Vec<ToolSpec>,
+        reserved: impl Fn(&str) -> String,
+    ) -> Result<(), Exit> {
+        for spec in specs {
+            if self.kinds.contains_key(&spec.name) {
+                return Err(conflict(reserved(&spec.name)));
+            }
+            self.kinds
+                .insert(spec.name.clone(), CallKind::Team(spec.clone()));
+            self.offered.push(spec);
+        }
+        Ok(())
+    }
+}

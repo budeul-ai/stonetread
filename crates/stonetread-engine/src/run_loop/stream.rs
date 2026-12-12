@@ -219,7 +219,7 @@ pub(super) async fn read(
         }),
         Err((detail, exit)) => {
             for (id, text) in open.reasoning {
-                live.cut_short.push(
+                live.pending.cut_short.push(
                     Message::reasoning(text)
                         .id(id)
                         .author(live.author.clone())
@@ -227,7 +227,7 @@ pub(super) async fn read(
                 );
             }
             if open.text_started {
-                live.cut_short.push(
+                live.pending.cut_short.push(
                     Message::assistant(open.text)
                         .id(open.text_id)
                         .author(live.author.clone())

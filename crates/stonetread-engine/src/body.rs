@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
-    AgentKey, CompactionRecord, Error, ExecutionScope, Grant, GrantLookup, GrantQuery, JsonObject,
-    MessageId, MessageQuery, ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish, RunQuery,
-    RunRecord, RunRef, RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage, ToolCallId,
-    ToolCallQuery, ToolCallRecord,
+    AgentKey, Author, CompactionRecord, Error, ExecutionScope, Grant, GrantId, GrantLookup,
+    JsonObject, MessageId, MessageQuery, ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish,
+    RunQuery, RunRecord, RunRef, RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage,
+    ToolCallId, ToolCallQuery, ToolCallRecord,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -68,6 +68,8 @@ impl std::fmt::Debug for StoreReads {
 }
 
 impl StoreReads {
+    stonetread_core::forward_store_methods!((pub(crate) store); event_pages);
+
     pub(crate) fn new(store: Arc<dyn Store>) -> Self {
         Self { store }
     }
@@ -83,8 +85,13 @@ impl StoreReads {
         self.store.scope_state(scope)
     }
 
-    pub(crate) fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
-        self.store.grants(query)
+    pub(crate) fn grant_approver<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        grant_id: GrantId,
+    ) -> StoreFuture<'a, Option<Author>> {
+        self.store.grant_approver(scope, agent, grant_id)
     }
 
     /// A named conversation's row for a custom test body.
@@ -104,6 +111,15 @@ impl StoreReads {
     /// A thread's runs that match the query.
     pub fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
         self.store.runs(query)
+    }
+
+    pub(crate) fn first_continuation<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        asking: &'a stonetread_core::RunId,
+    ) -> StoreFuture<'a, Option<stonetread_core::RunId>> {
+        self.store.first_continuation(scope, agent, asking)
     }
 
     /// A thread's messages that match the query.

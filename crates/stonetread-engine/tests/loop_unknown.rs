@@ -206,6 +206,130 @@ async fn e21_an_idempotent_call_is_run_again_once_whoever_allowed_it() {
     }
 }
 
+crate::both!(a_retry_stops_if_the_grant_changes_approver_during_recheck);
+async fn a_retry_stops_if_the_grant_changes_approver_during_recheck(backend: Backend) {
+    let hold = Hold::new();
+    let (tool, calls) = tool_t(&hold, Allowed::Grant, true);
+    let model = ScriptedProvider::new()
+        .then_call("t", json!({}))
+        .then_text("done");
+    let parts = Parts::new(&model).agent(agent("a").tool(tool).build().unwrap());
+    let Some(h) = Harness::agents_on(backend, 2, parts).await else {
+        return;
+    };
+    let grant = NewGrant::new("a", "t:key")
+        .requested_by(minsu())
+        .every_thread();
+    let original = h
+        .a()
+        .engine
+        .grant(grant.clone().granted_by(minsu()))
+        .await
+        .unwrap();
+    let scope = thread("t");
+    let run = h
+        .a()
+        .engine
+        .run(ask(&scope, "a").requested_by(minsu()))
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a().kill();
+    hold.release();
+
+    // Pause after the gate checked the original approver, before the live lookup.
+    let checking = h.b().store.hold_next("find_grant");
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    checking.entered().await;
+    let renewed = h
+        .b()
+        .engine
+        .grant(grant.granted_by(person("jiyoung")))
+        .await
+        .unwrap();
+    assert_eq!(renewed.id, original.id);
+    assert_ne!(renewed.granted_by, original.granted_by);
+    checking.release();
+
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = call_t(&h, &scope).await;
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(calls.get(), 1);
+}
+
+crate::both!(a_standalone_retry_restores_the_private_approver_before_rechecking);
+async fn a_standalone_retry_restores_the_private_approver_before_rechecking(backend: Backend) {
+    use std::sync::{Arc, Mutex};
+    use stonetread_core::{Remember, RunId};
+
+    // The first tool asks. Its approval also covers a second tool in this journal.
+    let (first, _) = support::tools::counting("first");
+    let first = first.gate(|_, _| PermissionDecision::approval("allow?").remember("shared"));
+    let hold = Hold::new();
+    let (second, calls) = held("second", &hold);
+    let gates = Arc::new(Mutex::new(Vec::new()));
+    let seen = gates.clone();
+    let second = second.idempotent().gate(move |_, cx| {
+        seen.lock().unwrap().push(cx.approved_by().cloned());
+        PermissionDecision::approval("allow?").remember("shared")
+    });
+    let model = ScriptedProvider::new()
+        .then_call("first", json!({}))
+        .then_call("second", json!({}))
+        .then_text("done");
+    let parts = Parts::new(&model).agent(agent("a").tool(first).tool(second).build().unwrap());
+    let Some(h) = Harness::agents_on(backend, 2, parts).await else {
+        return;
+    };
+    let scope = ExecutionScope::standalone(&RunId::from("task"));
+    let root = h
+        .a()
+        .engine
+        .run(
+            ask(&scope, "a")
+                .message(said("minsu", "run both"))
+                .requested_by(minsu()),
+        )
+        .await
+        .unwrap();
+    let asks = interrupts(&root.wait().await.unwrap());
+    let continuation = h
+        .a()
+        .engine
+        .answer_run(
+            &root.run_ref(),
+            vec![Answer::approve(asks[0].id.clone()).remember(Remember::Thread)],
+            &minsu(),
+        )
+        .await
+        .unwrap();
+
+    hold.entered().await;
+    h.a().kill();
+    hold.release();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    assert_eq!(
+        continuation.wait().await.unwrap().outcome,
+        Outcome::Succeeded
+    );
+    assert_eq!(*gates.lock().unwrap(), [None, Some(minsu())]);
+    let by = Some(minsu().id().to_owned());
+    assert_eq!(calls.approvers(), [by.clone(), by]);
+    assert_eq!(h.b().store.count("grants"), 0);
+    let call = calls_named(&h, &scope, "second").await.remove(0);
+    assert_eq!((call.allowed_by, call.retries), (Some(AllowedBy::Grant), 1));
+    let result = h
+        .messages(&scope)
+        .await
+        .into_iter()
+        .find(|m| m.message.tool_call_id.as_ref() == Some(&call.tool_call_id))
+        .unwrap()
+        .message;
+    assert_eq!(result.approved_by, Some(minsu()));
+}
+
 #[tokio::test]
 async fn e22_an_idempotent_call_unknown_again_is_final() {
     let hold = support::Hold::new();

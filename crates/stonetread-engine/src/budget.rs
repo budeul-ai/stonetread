@@ -62,7 +62,7 @@ impl Budget {
                 if let Some(left) = &mut budget.calls_left {
                     *left = left.saturating_sub(u32::try_from(calls.len()).unwrap_or(u32::MAX));
                 }
-                // Live::usage includes this run's own earlier attempts.
+                // The progress counter includes this run's own earlier attempts.
                 if record.run_id != owned.record.run_id
                     && let Some(left) = &mut budget.token_limit
                 {

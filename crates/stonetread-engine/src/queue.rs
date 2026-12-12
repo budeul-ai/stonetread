@@ -41,7 +41,8 @@ pub(crate) struct RunQueue {
     bodies: Mutex<HashMap<RunRef, Running>>,
     /// Serialize local acquisition and adoption until the writer slot and body are registered.
     acquiring: Mutex<HashSet<RunRef>>,
-    /// A caller dropped its start before learning whether the store committed it.
+    /// Starts awaiting a reply, including ones whose caller has gone away. The
+    /// acquisition lock excludes live callers from sweep recovery.
     uncertain_starts: Mutex<HashMap<RunRef, (u32, Instant)>>,
     supervisors: TaskTracker,
 }
@@ -49,18 +50,10 @@ pub(crate) struct RunQueue {
 struct Acquisition<'a> {
     queue: &'a RunQueue,
     run: &'a RunRef,
-    unknown_start: Option<(u32, Instant)>,
 }
 
 impl Drop for Acquisition<'_> {
     fn drop(&mut self) {
-        if let Some(start) = self.unknown_start {
-            self.queue
-                .uncertain_starts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.run.clone(), start);
-        }
         self.queue
             .acquiring
             .lock()
@@ -111,11 +104,22 @@ impl RunQueue {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(run.clone())
-            .then(|| Acquisition {
-                queue: self,
-                run,
-                unknown_start: None,
-            })
+            .then(|| Acquisition { queue: self, run })
+    }
+
+    fn starts(&self) -> MutexGuard<'_, HashMap<RunRef, (u32, Instant)>> {
+        self.uncertain_starts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// After close, a cancelled start may have committed without registering a body.
+    /// Release only the candidate attempt, fenced by the store's owner check.
+    pub(crate) fn unconfirmed_starts(&self) -> Vec<(RunRef, u32)> {
+        self.starts()
+            .iter()
+            .map(|(run, (attempt, _))| (run.clone(), *attempt))
+            .collect()
     }
 
     /// Takes a place for one more run, if there is one (api.md `max_concurrent_runs`).
@@ -325,7 +329,7 @@ pub(crate) async fn try_start(
     run: &RunRef,
     record: Option<RunRecord>,
 ) -> Result<Option<RunRecord>> {
-    let Some(mut acquiring) = inner.queue.acquire(run) else {
+    let Some(_acquiring) = inner.queue.acquire(run) else {
         return Ok(None);
     };
     let Some(place) = inner.queue.reserve() else {
@@ -335,9 +339,7 @@ pub(crate) async fn try_start(
         record
     } else {
         inner.freeze.pass().await;
-        match inner.health.record(
-            within_store_deadline(inner.settings.store_write_timeout, inner.store.run(run)).await,
-        )? {
+        match inner.health.with_deadline(inner.store.run(run)).await? {
             Some(record) => record,
             None => return Ok(None),
         }
@@ -353,18 +355,31 @@ pub(crate) async fn try_start(
     inner.freeze.pass().await;
     // The lease is counted from before the call (runtime.md "run을 맡은 쪽도 자기 기한을 본다").
     let sent = inner.clock.now();
-    acquiring.unknown_start = Some((record.attempt.saturating_add(1), sent));
-    let result = inner.health.record(
-        within_store_deadline(
-            inner.settings.store_write_timeout,
-            inner.store.start_run(run, start),
-        )
-        .await,
-    );
+    // Publish before dispatch. Shutdown can abort a team worker after the store
+    // commits but before the response, and cannot wait for the worker's Drop.
+    let first = {
+        let mut starts = inner.queue.starts();
+        if inner.queue.is_closed() {
+            return Ok(None);
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = starts.entry(run.clone()) {
+            entry.insert((record.attempt.saturating_add(1), sent));
+            true
+        } else {
+            false
+        }
+    };
+    let result = inner
+        .health
+        .with_deadline(inner.store.start_run(run, start))
+        .await;
     let started = match result {
         Ok(StartOutcome::Started(record)) => record,
         Ok(StartOutcome::NotStartable(_)) => {
-            acquiring.unknown_start = None;
+            // A previous start may still need adoption if this was a stale request.
+            if first {
+                inner.queue.starts().remove(run);
+            }
             return Ok(None);
         }
         Err(error) if error.code() == ErrorCode::StoreFailed => {
@@ -376,7 +391,6 @@ pub(crate) async fn try_start(
         }
         Err(error) => return Err(error),
     };
-    acquiring.unknown_start = None;
     if register_start(inner, &started, sent, place) {
         Ok(Some(started))
     } else {
@@ -384,6 +398,7 @@ pub(crate) async fn try_start(
             .lease
             .release(run, started.attempt, Release::HandOver)
             .await;
+        inner.queue.starts().remove(run);
         Ok(None)
     }
 }
@@ -395,6 +410,7 @@ fn register_start(
     place: Reservation,
 ) -> bool {
     inner.queue.start_if_open(|bodies| {
+        inner.queue.starts().remove(&record.run_ref());
         if let Some(started_at) = record.started_at {
             let wait =
                 std::time::Duration::try_from(started_at - record.created_at).unwrap_or_default();
@@ -422,14 +438,10 @@ fn register_start(
 async fn adoptable(inner: &Arc<Inner>, run: &RunRef) -> Option<RunRecord> {
     let record = inner
         .health
-        .record(
-            within_store_deadline(inner.settings.store_write_timeout, inner.store.run(run)).await,
-        )
+        .with_deadline(inner.store.run(run))
+        .await
         .ok()??;
-    let now = inner
-        .health
-        .record(within_store_deadline(inner.settings.store_write_timeout, inner.store.now()).await)
-        .ok()?;
+    let now = inner.health.with_deadline(inner.store.now()).await.ok()?;
     let ours = record.status == RunStatus::Running
         && record.lease_owner.as_deref() == Some(inner.settings.worker_name.as_str())
         && record.lease_until.is_some_and(|until| until > now)
@@ -874,9 +886,8 @@ async fn take_over(inner: &Arc<Inner>, run: &RunRef) {
     // attempts had failed. A failed read does not hold the takeover up.
     let before = inner
         .health
-        .record(
-            within_store_deadline(inner.settings.store_write_timeout, inner.store.run(run)).await,
-        )
+        .with_deadline(inner.store.run(run))
+        .await
         .ok()
         .flatten();
     // runtime.md "남의 run은 조심해서 인계받는다": a lapsed lease only after a lease's length of
@@ -889,17 +900,14 @@ async fn take_over(inner: &Arc<Inner>, run: &RunRef) {
     }
     inner.freeze.pass().await;
     let sent = inner.clock.now();
-    let taken = inner.health.record(
-        within_store_deadline(
-            inner.settings.store_write_timeout,
-            inner.store.take_over(
-                run,
-                &inner.settings.worker_name,
-                inner.settings.lease_duration,
-            ),
-        )
-        .await,
-    );
+    let taken = inner
+        .health
+        .with_deadline(inner.store.take_over(
+            run,
+            &inner.settings.worker_name,
+            inner.settings.lease_duration,
+        ))
+        .await;
     let record = match taken {
         Ok(Some(record)) => record,
         Ok(None) => return,
@@ -961,7 +969,7 @@ async fn taken_over(inner: &Arc<Inner>, record: RunRecord, sent: Instant, place:
     let (signals, port) = own(inner, &record, sent);
     let author = plans::run_author(&record);
     let repair = match takeover::read(
-        &*inner.store,
+        &StoreReads::new(inner.store.clone()),
         &*inner.translator,
         &record,
         &author,
@@ -1131,24 +1139,22 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) {
 /// committed attempt while its original lease is still safe. A still-queued request remains
 /// available to the normal start path; another worker can always take an expired lease.
 async fn recover_starts(inner: &Arc<Inner>) {
-    let candidates = {
-        let mut starts = inner
-            .queue
-            .uncertain_starts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let now = inner.clock.now();
-        starts.retain(|_, (_, sent)| {
-            now.saturating_duration_since(*sent) < inner.settings.lease_duration
-        });
-        starts.clone()
-    };
-    for (run, (attempt, sent)) in candidates {
+    let candidates: Vec<_> = inner.queue.starts().keys().cloned().collect();
+    for run in candidates {
         let Some(_claim) = inner.queue.acquire(&run) else {
             continue;
         };
+        // Inspect or discard an attempt only once its caller has let go. A slow
+        // start may still commit, even after a lease duration from dispatch.
+        let Some((attempt, sent)) = inner.queue.starts().get(&run).copied() else {
+            continue;
+        };
+        if inner.clock.now().saturating_duration_since(sent) >= inner.settings.lease_duration {
+            inner.queue.starts().remove(&run);
+            continue;
+        }
         let Some(place) = inner.queue.reserve() else {
-            return;
+            continue;
         };
         if let Some(record) = adoptable(inner, &run).await
             && record.attempt == attempt
@@ -1156,12 +1162,7 @@ async fn recover_starts(inner: &Arc<Inner>) {
             register_start(inner, &record, sent, place);
         }
         if inner.lease.holds(&run) || inner.queue.has_body(&run) {
-            inner
-                .queue
-                .uncertain_starts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&run);
+            inner.queue.starts().remove(&run);
         }
     }
 }
@@ -1172,7 +1173,10 @@ async fn sweep_startable(inner: &Arc<Inner>) {
         return;
     }
     inner.freeze.pass().await;
-    let found = inner.health.record(inner.store.startable_runs(free).await);
+    let found = inner
+        .health
+        .with_deadline(inner.store.startable_runs(free))
+        .await;
     match found {
         Ok(runs) => {
             for run in runs {
@@ -1197,7 +1201,8 @@ async fn sweep_takeovers(inner: &Arc<Inner>) {
     inner.freeze.pass().await;
     let found = inner
         .health
-        .record(inner.store.expired_leases(TAKEOVER_GRACE, free).await);
+        .with_deadline(inner.store.expired_leases(TAKEOVER_GRACE, free))
+        .await;
     match found {
         Ok(runs) => {
             for run in runs {
@@ -1216,7 +1221,8 @@ async fn sweep_expiry(inner: &Arc<Inner>) {
     inner.freeze.pass().await;
     let found = inner
         .health
-        .record(inner.store.expired_questions(SWEEP_LIMIT).await);
+        .with_deadline(inner.store.expired_questions(SWEEP_LIMIT))
+        .await;
     let expired = match found {
         Ok(expired) => expired,
         Err(error) => {
@@ -1226,6 +1232,8 @@ async fn sweep_expiry(inner: &Arc<Inner>) {
     };
     for (scope, question_id) in expired {
         inner.freeze.pass().await;
+        // A committed expiry disappears from the next scan. Keep its reply so
+        // the winning worker can stop the child even if the write is slow.
         match inner
             .health
             .record(inner.questions.expire(&scope, &question_id).await)
@@ -1256,7 +1264,8 @@ async fn sweep_pruning(inner: &Arc<Inner>) {
     inner.freeze.pass().await;
     let found = inner
         .health
-        .record(inner.store.threads_to_prune(PRUNE_AGE, PRUNE_THREADS).await);
+        .with_deadline(inner.store.threads_to_prune(PRUNE_AGE, PRUNE_THREADS))
+        .await;
     let threads = match found {
         Ok(threads) => threads,
         Err(error) => {
@@ -1267,12 +1276,11 @@ async fn sweep_pruning(inner: &Arc<Inner>) {
     for scope in threads {
         for _ in 0..PRUNE_CALLS_PER_THREAD {
             inner.freeze.pass().await;
-            match inner.health.record(
-                inner
-                    .store
-                    .prune_events(&scope, PRUNE_AGE, PRUNE_ROWS)
-                    .await,
-            ) {
+            match inner
+                .health
+                .with_deadline(inner.store.prune_events(&scope, PRUNE_AGE, PRUNE_ROWS))
+                .await
+            {
                 Ok(outcome) if outcome.more => {}
                 Ok(_) => break,
                 Err(error) => {

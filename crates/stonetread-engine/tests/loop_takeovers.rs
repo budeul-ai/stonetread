@@ -31,6 +31,46 @@ async fn take_over(h: &Harness, from: usize, to: usize) {
     h.pods[to].tick_sweep().await;
 }
 
+crate::both!(takeover_uses_the_committed_snapshot_even_if_the_prepare_reply_was_lost);
+async fn takeover_uses_the_committed_snapshot_even_if_the_prepare_reply_was_lost(backend: Backend) {
+    for committed in [false, true] {
+        let model = ScriptedProvider::new().then_text("done");
+        let configured = |name: &str| {
+            agent("a")
+                .model(format!("scripted:{name}"))
+                .build()
+                .unwrap()
+        };
+        let resolver = TestResolver::with(vec![configured("original")]);
+        let Some(h) =
+            Harness::agents_on(backend, 2, Parts::new(&model).resolver(resolver.clone())).await
+        else {
+            return;
+        };
+        let pause = Hold::new();
+        let fault = if committed {
+            Fault::HoldReply(pause.clone())
+        } else {
+            Fault::Hold(pause.clone())
+        };
+        h.a().store.fault_next("prepare_run", fault);
+        let run = h.a().engine.run(ask(&thread("t"), "a")).await.unwrap();
+        pause.entered().await;
+        assert_eq!(
+            h.run(&run.run_ref()).await.agent_snapshot.is_some(),
+            committed
+        );
+
+        resolver.set(vec![configured("replacement")]);
+        take_over(&h, 0, 1).await;
+        pause.release();
+        assert_eq!(run.wait().await.unwrap().text(), "done");
+        assert_eq!(h.b().store.count("prepare_run"), usize::from(!committed));
+        let expected = if committed { "original" } else { "replacement" };
+        assert_eq!(model.requests()[0].request.model, expected);
+    }
+}
+
 crate::both!(a_takeover_during_a_model_response_asks_the_model_again);
 async fn a_takeover_during_a_model_response_asks_the_model_again(backend: Backend) {
     let pause = Pause::new();

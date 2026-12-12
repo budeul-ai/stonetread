@@ -149,7 +149,7 @@ pub(crate) async fn maybe_compact(
     window: &Window,
     estimate: u64,
 ) -> Result<bool, Exit> {
-    let tokens = tokens(estimate, live.last_input_tokens);
+    let tokens = tokens(estimate, live.progress.last_input_tokens());
     match live.compaction.clone() {
         CompactionMode::Off => Ok(false),
         CompactionMode::Auto {
@@ -434,7 +434,7 @@ async fn auto(
         .count();
     let request = summary_request(live, window, through, &model);
     // Leave the already admitted step available when the optional summary would exceed the budget.
-    if live.budget.admit(live.usage).is_err() {
+    if live.progress.admit().is_err() {
         return Ok(false);
     }
     // Before the compaction's model request.
@@ -446,7 +446,7 @@ async fn auto(
     let id = port
         .start_model_call(ModelCallStart {
             purpose: ModelCallPurpose::Compaction,
-            step: live.steps,
+            step: live.progress.step(),
             provider: model.provider.name().to_owned(),
             model: model.model.clone(),
         })
@@ -507,7 +507,7 @@ async fn auto(
         // row first, without resubmitting its rejected summary or provider detail.
         port.settle_refused_compaction(call).await?;
     }
-    live.usage.add(usage);
+    live.progress.record_usage(usage);
     written?;
     port.emit(RunEvent::StepFinished {
         name: "compaction".into(),

@@ -9,19 +9,21 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use sha2::{Digest, Sha256};
 use stonetread_core::{
-    Agent, AgentSnapshot, Author, BuiltinContextSource, Compaction, ContextPolicy, ContextSource,
-    DataMap, Error, ErrorCode, Instruction, Message, MessageQuery, ModelCallPurpose,
-    RESERVED_TOOL_NAMES, Role, RunRef, RunStart, RunSummaryQuery, RunsOn, SkillSnapshot,
-    SummaryPolicy, Tool, ToolCallQuery, ToolCallStatus, ToolSpec, Toolset, ToolsetSnapshot,
-    ToolsetTool,
+    Agent, AgentSnapshot, Author, BuiltinContextSource, Compaction, ContextSource, DataMap, Error,
+    ErrorCode, Instruction, Message, MessageQuery, RESERVED_TOOL_NAMES, Role, RunRef, RunStart,
+    RunSummaryQuery, RunsOn, SkillSnapshot, SummaryPolicy, Tool, ToolCallQuery, ToolCallStatus,
+    ToolSpec, Toolset, ToolsetSnapshot, ToolsetTool,
 };
 
 use crate::body::{OwnedRun, Ownership};
 use crate::run_loop::{
-    ActivitySoFar, CompactionMode, Exit, Live, LoopParts, Shared, SummaryMode, hooked, read,
+    ActivitySoFar, CompactionMode, DelegationState, Exit, Live, LoopParts, PendingFinish, Progress,
+    Shared, SummaryMode, read,
 };
 use crate::sentences::recent_run;
 use crate::skills;
+
+mod prepare;
 
 /// What a tool name stands for in this run.
 #[derive(Clone)]
@@ -1018,36 +1020,6 @@ fn setup_failed(message: String) -> Exit {
     Exit::Failed(Error::new(ErrorCode::AgentSetupFailed, message))
 }
 
-/// Snapshot specs, membership and targets together so an unselected skill candidate
-/// leaves no traces in the run, even when a later worker has a different candidate pool.
-fn snapshot_local_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
-    for tool in agent.tools() {
-        let name = tool.name();
-        if agent.is_skill_candidate(name, None)
-            && !snapshot
-                .skills
-                .iter()
-                .any(|skill| owns_tool(skill, name, None))
-        {
-            continue;
-        }
-        snapshot.tools.push(tool.spec());
-        if let Some(member) = tool.member() {
-            snapshot
-                .tool_members
-                .insert(name.to_owned(), member.clone());
-        }
-        if let Some(target) = tool.target() {
-            snapshot
-                .tool_targets
-                .insert(name.to_owned(), target.as_str().to_owned());
-        }
-    }
-    if !agent.skills().is_empty() {
-        snapshot.tools.extend(skills::specs());
-    }
-}
-
 /// How the run compacts, with the code (2.11.2): the run's policy, and for a custom one the code
 /// of the policy the resolved agent would get (`code_from`) when it has the same name.
 fn compaction_mode(run: &Compaction, code_from: &Compaction, who: &str) -> CompactionMode {
@@ -1126,200 +1098,22 @@ fn summary_mode(run: &SummaryPolicy, code_from: &SummaryPolicy, who: &str) -> Su
     }
 }
 
-/// Assembles the agent and returns the run ready to carry on.
-// Resolves the agent and prepares the run context.
-#[allow(clippy::too_many_lines)]
+/// Build the local execution state from the newly committed or restored snapshot.
 pub(crate) async fn assemble(
     parts: Arc<LoopParts>,
     owned: OwnedRun,
     budget: crate::budget::Budget,
 ) -> Result<Live, Exit> {
-    let record = &owned.record;
-    let key = record.agent.clone();
-    let child = record.request.subagent_parent.is_some() || record.request.team.is_some();
-    let start = RunStart::new(
-        record.scope.clone(),
-        record.run_id.clone(),
-        key.clone(),
-        record.requested_by.clone(),
-        record.attempt,
-    )
-    .with_subagent_parent(record.request.subagent_parent.clone());
-    // The application's hooks here cannot hold a stop: nothing is
-    // prepared when one is cut.
-    let kept = match &owned.ownership {
-        Ownership::TakenOver(_) => record.agent_snapshot.clone(),
-        Ownership::Started => None,
-    };
-    let agent = hooked(&owned.signals, resolve(&parts, &start, kept.as_ref())).await??;
-    let who = format!("{}/{}", record.scope, record.run_id);
-    let engine_policy: ContextPolicy = agent
-        .context_policy()
-        .cloned()
-        .unwrap_or_else(|| parts.policy.clone());
-    let (snapshot, model, mut table, boundary) = if let Some(snapshot) = kept {
-        // At a takeover with a snapshot: the code only (runtime.md "인계는 저장된 것에서 시작한다").
-        let model = parts
-            .models
-            .resolve(&snapshot.model)
-            .map_err(|error| Exit::Failed(Error::new(ErrorCode::ModelFailed, error.to_string())))?;
-        let mut table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
-        if !table.required_skills.is_empty() {
-            let run = RunRef {
-                scope: record.scope.clone(),
-                run_id: record.run_id.clone(),
-            };
-            hooked(
-                &owned.signals,
-                restore_bound_skills(&owned.store, &run, &snapshot, &agent, &mut table),
-            )
-            .await??;
-        }
-        (snapshot, model, table, record.input_through_seq)
-    } else {
-        let model = parts
-            .models
-            .resolve(agent.model())
-            .map_err(|error| Exit::Failed(Error::new(ErrorCode::ModelFailed, error.to_string())))?;
-        // A fixed agent's spec was checked when the engine was built; a resolver's agent is
-        // first seen here.
-        model.spec.validate().map_err(|error| {
-            setup_failed(format!(
-                "the model `{}` of agent `{key}`: {}",
-                agent.model(),
-                error.message()
-            ))
-        })?;
-        let store = owned.store.clone();
-        let (extra, hidden) =
-            hooked(&owned.signals, call_sources(&store, &agent, &start)).await??;
-        let (skills, preloaded, picked) =
-            hooked(&owned.signals, skill_parts(&agent, &record.request.skills)).await??;
-        let toolsets = hooked(&owned.signals, listings(&agent, &start)).await??;
-        for message in &hidden {
-            if let Err(error) =
-                stonetread_core::limits::check_payload_text("a hidden message", &message.content)
-            {
-                return Err(setup_failed(format!(
-                    "a context source gave a message the store cannot hold: {error}"
-                )));
-            }
-        }
-        let output_speed = record
-            .request
-            .output_speed
-            .or(agent.output_speed())
-            .or(model.spec.output_speed)
-            .unwrap_or(parts.speed);
-        let mut instructions = agent.instructions().to_vec();
-        instructions.extend(extra);
-        let mut snapshot = AgentSnapshot {
-            key: key.clone(),
-            name: agent.name().to_owned(),
-            model: stored_model(&model),
-            params: agent.params().clone(),
-            instructions,
-            tools: Vec::new(),
-            tool_members: BTreeMap::new(),
-            tool_targets: BTreeMap::new(),
-            skills,
-            preloaded_skill_bodies: preloaded,
-            picked_skill_bodies: picked,
-            toolsets,
-            context_policy: engine_policy.clone(),
-            output_speed,
-            max_steps: agent.max_steps(),
-            read_messages_while_running: agent.read_messages_while_running(),
-            client_tools: Vec::new(),
-            background_agent: if child
-                || record.requested_by.is_none()
-                || record.scope.conversation_id().is_none()
-                || record.request.dispatch_id.is_some()
-            {
-                None
-            } else {
-                agent.background_agent().cloned()
-            },
-            // A sub-agent's run hands no task on (subagents.md "깊이").
-            subagents: if record.request.subagent_parent.is_some() {
-                Vec::new()
-            } else {
-                crate::subagents::snapshots(&agent, owned.settings.subagent_timeout)
-            },
-        };
-        snapshot_local_tools(&agent, &mut snapshot);
-        for set in &mut snapshot.toolsets {
-            if agent.is_skill_candidate("", Some(&set.name)) {
-                set.tools.retain(|tool| {
-                    let name = format!("{}__{}", set.name, tool.name());
-                    snapshot
-                        .skills
-                        .iter()
-                        .any(|skill| owns_tool(skill, &name, Some(&set.name)))
-                });
-            }
-        }
-        snapshot.client_tools = Box::pin(hooked(
-            &owned.signals,
-            continuation_tools(&store, record, &mut snapshot, &agent),
-        ))
-        .await??;
-        // A client cannot supply the implementation of a missing candidate.
-        snapshot
-            .client_tools
-            .retain(|tool| !shadows_skill_candidate(&agent, &tool.name));
-        owned.settings.pin_tokenizers(&mut snapshot, &parts.models);
-        check_snapshot(&snapshot)?;
-        let table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
-        let prepared = owned
-            .port
-            .prepare(stonetread_core::RunPreparation {
-                model: snapshot.model.clone(),
-                agent_snapshot: snapshot.clone(),
-                hidden_messages: hidden,
-            })
-            .await?;
-        (snapshot, model, table, prepared.input_through_seq)
-    };
-    if let Some(target) = &snapshot.background_agent {
-        if child || agent.background_agent() != Some(target) {
-            return Err(setup_failed("background agent binding changed".into()));
-        }
-        for spec in crate::team::foreground_specs() {
-            if table.kinds.contains_key(&spec.name) {
-                return Err(conflict(format!(
-                    "tool `{}` is reserved for background work",
-                    spec.name
-                )));
-            }
-            table
-                .kinds
-                .insert(spec.name.clone(), CallKind::Team(spec.clone()));
-            table.offered.push(spec);
-        }
-    }
-    if let Some(link) = &record.request.team {
-        let inner = owned.engine.upgrade().ok_or(Exit::Lost)?;
-        let (policy, depth) =
-            crate::run_loop::read(|| crate::team::configuration(&inner, link)).await?;
-        table.kinds.remove(crate::subagents::DELEGATE);
-        table
-            .offered
-            .retain(|tool| tool.name != crate::subagents::DELEGATE);
-        for spec in crate::team::specs(&snapshot, &policy, depth) {
-            if table.kinds.contains_key(&spec.name) {
-                return Err(conflict(format!(
-                    "the tool '{}' is reserved for team tasks",
-                    spec.name
-                )));
-            }
-            table
-                .kinds
-                .insert(spec.name.clone(), CallKind::Team(spec.clone()));
-            table.offered.push(spec);
-        }
-    }
-    let author = Author::new(key.as_str()).name(snapshot.name.clone());
+    let prepare::PreparedAgent {
+        agent,
+        snapshot,
+        model,
+        table,
+        boundary,
+    } = prepare::load(&parts, &owned).await?;
+    let who = format!("{}/{}", owned.record.scope, owned.record.run_id);
+    let engine_policy = agent.context_policy().unwrap_or(&parts.policy);
+    let author = Author::new(owned.record.agent.as_str()).name(snapshot.name.clone());
     owned.port.set_author(author.clone());
     snapshot.output_speed.validate().map_err(Exit::Failed)?;
     owned.port.set_output_speed(snapshot.output_speed);
@@ -1338,9 +1132,9 @@ pub(crate) async fn assemble(
         .settings
         .pinned_counter(&snapshot, &snapshot.model)
         .map_err(Exit::Failed)?;
+    let progress = Progress::load(&owned, boundary, budget).await?;
     let mut live = Live {
         tokenizer,
-        boundary,
         owned,
         parts,
         agent,
@@ -1350,27 +1144,16 @@ pub(crate) async fn assemble(
         model,
         author,
         table,
-        budget,
-        steps: 0,
-        inherited_steps: 0,
-        usage: stonetread_core::Usage::default(),
-        last_input_tokens: None,
+        progress,
         shared: Arc::new(Mutex::new(shared)),
-        finish_questions: Vec::new(),
-        cut_short: Vec::new(),
-        open_model_call: None,
-        unfinished_calls: Vec::new(),
-        delegated: false,
-        parked: Vec::new(),
+        pending: PendingFinish::default(),
+        delegation: DelegationState::default(),
     };
     // The live record says what the store now says: the run is prepared with this snapshot and
     // reads up to this boundary. Whatever reads the run's own record during the run (the
     // re-check of an in-run retry compares with the snapshot of the run that made the call)
     // reads these, not the row as it was before the preparation.
     live.owned.record.agent_snapshot = Some(live.snapshot.clone());
-    if matches!(live.owned.ownership, Ownership::TakenOver(_)) {
-        count_earlier_attempts(&mut live).await?;
-    }
     Ok(live)
 }
 
@@ -1412,27 +1195,6 @@ async fn starting_output(owned: &OwnedRun) -> Result<Shared, Exit> {
             .collect::<BTreeMap<_, _>>();
     }
     Ok(shared)
-}
-
-/// After a takeover: the steps, usage and last count of the earlier attempts, from the run's
-/// model calls.
-async fn count_earlier_attempts(live: &mut Live) -> Result<(), Exit> {
-    let run = live.owned.record.run_ref();
-    let calls = read(|| live.owned.store.model_calls(&run)).await?;
-    for call in &calls {
-        live.usage.add(call.usage);
-        if call.purpose == ModelCallPurpose::Step {
-            live.steps += 1;
-        }
-    }
-    // The latest finished step only, and only when the provider reported it.
-    live.last_input_tokens = calls
-        .iter()
-        .rev()
-        .find(|call| call.purpose == ModelCallPurpose::Step && call.finished_at.is_some())
-        .filter(|call| !call.usage_estimated)
-        .map(|call| call.usage.input_tokens);
-    Ok(())
 }
 
 #[cfg(test)]

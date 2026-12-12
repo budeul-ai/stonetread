@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use stonetread_core::{
     Error, ErrorCode, ExecutionScope, FinishedRun, Message, MessageQuery, Outcome, QuestionKind,
-    QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunQuery, RunRecord, RunRef,
-    RunResult, RunStatus, RunsOn, Store, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus,
+    QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunRef, RunResult,
+    RunStatus, RunsOn, Store, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus,
     split_toolset_tool,
 };
 
@@ -226,12 +226,10 @@ async fn carried_on_by(store: &dyn Store, record: &RunRecord) -> Result<Followed
     }
     // The first run made to continue it: the one that read the results (C1).
     let carrier = store
-        .runs(&RunQuery::new(&record.scope).agent(record.agent.clone()))
-        .await?
-        .into_iter()
-        .find(|run| run.continues.as_ref() == Some(&record.run_id));
+        .first_continuation(&record.scope, &record.agent, &record.run_id)
+        .await?;
     Ok(match carrier {
-        Some(run) => Followed::Next(run.run_id),
+        Some(id) => Followed::Next(id),
         // A stop (or an archive) closed the questions and nothing carries the run on.
         None if delegated
             .iter()

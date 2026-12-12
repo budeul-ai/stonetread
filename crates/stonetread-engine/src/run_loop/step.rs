@@ -41,7 +41,7 @@ pub(super) struct Pending {
 
 impl Pending {
     async fn begin(live: &mut Live) -> Result<Self, Exit> {
-        live.budget.admit(live.usage)?;
+        live.progress.admit()?;
         let input = live
             .owned
             .port
@@ -49,16 +49,16 @@ impl Pending {
                 merge_queued: live.snapshot.read_messages_while_running,
                 model_call: ModelCallStart {
                     purpose: ModelCallPurpose::Step,
-                    step: live.steps + 1,
+                    step: live.progress.step() + 1,
                     provider: live.model.provider.name().to_owned(),
                     model: live.model.model.clone(),
                 },
             })
             .await?;
-        live.steps += 1;
+        live.progress.totals.steps += 1;
         // After a lost reply only these two are known.
         let boundary = input.input_through_seq;
-        live.boundary = boundary;
+        live.progress.boundary = boundary;
         live.table.begin_step(boundary);
         Ok(Self {
             finish: ModelCallFinish {
@@ -112,8 +112,8 @@ impl Pending {
         {
             self.finish.detail = Some(json!({ "dispatched": self.dispatched, "reason": reason }));
         }
-        live.usage.add(self.finish.usage);
-        live.open_model_call = Some(self.finish);
+        live.progress.record_usage(self.finish.usage);
+        live.pending.open_model_call = Some(self.finish);
     }
 
     async fn execute(
@@ -122,7 +122,7 @@ impl Pending {
         history: &mut Vec<StoredMessage>,
         tool_history: &mut ToolHistory,
     ) -> Result<Vec<StoredCall>, Exit> {
-        let boundary = live.boundary;
+        let boundary = live.progress.boundary();
         let mut window = read_window(live, boundary, std::mem::take(history)).await?;
         let (mut request, mut marks) = request_of(live, &window);
         let mut input_estimate = None;
@@ -148,7 +148,7 @@ impl Pending {
         *history = window.into_history();
         may_start(live)?;
         // Compaction may have consumed the remaining token budget.
-        live.budget.check_tokens(live.usage)?;
+        live.progress.check_tokens()?;
         let response = stream::read(live, request, marks, self, input_estimate, context).await?;
         let (messages, calls, reason) = messages_for(live, response);
         self.finish.detail = Some(tool_history.finish(live, &reason, calls.first(), &capture)?);
@@ -185,9 +185,9 @@ impl Pending {
                 }),
             })
             .await?;
-        live.usage.add(usage);
+        live.progress.record_usage(usage);
         // The provider's count only from a step it reported; an estimated step clears it.
-        live.last_input_tokens = (!estimated).then_some(usage.input_tokens);
+        live.progress.last_input_tokens = (!estimated).then_some(usage.input_tokens);
         Ok(())
     }
 }

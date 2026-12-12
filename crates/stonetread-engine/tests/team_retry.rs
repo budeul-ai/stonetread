@@ -143,6 +143,150 @@ async fn a_revoked_gate_prevents_replayed_launch(backend: Backend) {
 }
 both!(a_revoked_gate_prevents_replayed_launch);
 
+/// Repeated sweeps signal a busy worker once. Its retry must still run if the
+/// original read fails after the last signal and there are no more sweeps.
+#[tokio::test]
+async fn team_sweeps_coalesce_without_losing_a_wake_up() {
+    let model = ScriptedProvider::new().script("lead", [Reply::text("Done.")]);
+    let h = Harness::agents(1, launch_parts(&model)).await;
+    let first = Hold::new();
+    h.a().store.fault_next(
+        "run",
+        Fault::HoldThenRefuse(first.clone(), stonetread_core::ErrorCode::StoreFailed),
+    );
+    let root = h
+        .a()
+        .engine
+        .start_task(
+            &"team".into(),
+            "lead".into(),
+            &person("sam"),
+            "request",
+            "Start.",
+        )
+        .await
+        .unwrap();
+    first.entered().await;
+    let retry = h.a().store.hold_next("run");
+    for _ in 0..3 {
+        h.a().tick_sweep().await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !retry.was_entered(),
+        "no concurrent admission check for this root"
+    );
+    first.release();
+    retry.entered().await;
+    retry.release();
+    let done = tokio::time::timeout(PATIENCE, root.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.result.as_deref(), Some("Done."));
+    model.assert_done();
+}
+
+#[tokio::test]
+async fn a_stalled_team_worker_cannot_admit_after_shutdown() {
+    for immediate in [false, true] {
+        let h = Setup::new(1)
+            .agents(launch_parts(&ScriptedProvider::new()))
+            .settings(|s| s.shutdown_timeout = Duration::from_millis(50))
+            .memory()
+            .await;
+        let held = h.a().store.hold_next("run");
+        let task = h
+            .a()
+            .engine
+            .start_task(
+                &"team".into(),
+                "lead".into(),
+                &person("sam"),
+                "request",
+                "Start.",
+            )
+            .await
+            .unwrap();
+        held.entered().await;
+        if immediate {
+            h.a().engine.shutdown_now();
+        } else {
+            tokio::time::timeout(Duration::from_secs(3), h.a().engine.shutdown())
+                .await
+                .unwrap();
+        }
+        held.release();
+        tokio::task::yield_now().await;
+        let run = stonetread_core::RunRef::threadless(task.id());
+        assert!(h.base.run(&run).await.unwrap().is_none());
+    }
+}
+
+/// A committed start is already leased, even while the team worker still awaits
+/// its reply. Shutdown must hand it off without consuming the only allowed attempt.
+async fn shutdown_hands_over_a_team_start_with_an_outstanding_reply(backend: Backend) {
+    for immediate in [false, true] {
+        let model = ScriptedProvider::new().script("lead", [Reply::text("Done.")]);
+        let Some(h) = Setup::new(2)
+            .agents(launch_parts(&model))
+            .settings(|s| {
+                s.shutdown_timeout = Duration::from_millis(50);
+                s.max_attempts = 1;
+            })
+            .on(backend)
+            .await
+        else {
+            return;
+        };
+        let held = Hold::new();
+        h.a()
+            .store
+            .fault_next("start_run", Fault::HoldReply(held.clone()));
+        let thread = "team".into();
+        let task = h
+            .a()
+            .engine
+            .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+            .await
+            .unwrap();
+        held.entered().await;
+        let run = stonetread_core::RunRef::threadless(task.id());
+        assert_eq!(h.run(&run).await.attempt, 1);
+        if immediate {
+            h.a().engine.shutdown_now();
+        } else {
+            tokio::time::timeout(Duration::from_secs(3), h.a().engine.shutdown())
+                .await
+                .expect("shutdown must not wait for the start reply");
+        }
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            wait_until("team handover", || async {
+                h.run(&run).await.lease_handed_over
+            }),
+        )
+        .await
+        .expect("release the committed attempt before its reply arrives");
+        h.advance(Duration::from_secs(2));
+        h.b().tick_sweep().await;
+        held.release();
+        let resumed = h.b().engine.task_handle(&thread, task.id()).await.unwrap();
+        let result = tokio::time::timeout(PATIENCE, resumed.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.result.as_deref(), Some("Done."));
+        let finished = h.run(&run).await;
+        assert_eq!((finished.attempt, finished.failed_attempts), (2, 0));
+        assert_eq!(model.requests_for("lead").len(), 1);
+    }
+}
+both!(
+    shutdown_hands_over_a_team_start_with_an_outstanding_reply,
+    threads
+);
+
 /// Another team write can win between reading a queued task and admitting its run.
 /// With no periodic sweeps, the original scheduler must retry that reservation itself.
 async fn stale_admission_reloads_the_team_without_a_sweep(backend: Backend) {

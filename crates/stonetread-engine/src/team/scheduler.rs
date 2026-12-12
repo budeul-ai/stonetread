@@ -3,22 +3,91 @@
 //! Local notifications reduce latency; the sweep is the recovery path.
 use super::state::Job;
 use super::{Inner, TaskStatus, Team, decode, load, now_ms, save, storage};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use stonetread_core::{
     CancelTarget, Error, ErrorCode, ExecutionScope, Message, NewRun, Result, RunRecord, RunStatus,
     StoredRunRequest, TeamLink, TeamRecord,
 };
+use tokio::task::AbortHandle;
+use tokio_util::task::TaskTracker;
+
+/// Only one background reconciliation per root on this worker. Foreground
+/// cancellation still waits for its own transaction and reports its own errors.
+#[derive(Default)]
+pub(crate) struct Scheduler {
+    cursor: tokio::sync::Mutex<String>,
+    active: Mutex<HashMap<String, Worker>>,
+    tasks: TaskTracker,
+}
+
+struct Worker {
+    pending: bool,
+    task: AbortHandle,
+}
+
+impl Scheduler {
+    fn active(&self) -> MutexGuard<'_, HashMap<String, Worker>> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) async fn wait(&self, deadline: tokio::time::Instant) {
+        // The queue is closed. Finish registering any kick that saw it open.
+        {
+            let _barrier = self.active();
+            self.tasks.close();
+        }
+        let _ = tokio::time::timeout_at(deadline, self.tasks.wait()).await;
+    }
+
+    pub(crate) fn abort(&self) {
+        for (_, worker) in self.active().drain() {
+            worker.task.abort();
+        }
+    }
+}
 
 pub(crate) fn kick(inner: &Arc<Inner>, root: &str) {
-    let weak = Arc::downgrade(inner);
-    let root = root.to_string();
-    tokio::spawn(async move {
-        if let Some(inner) = weak.upgrade()
-            && let Err(error) = reconcile(&inner, &root).await
-        {
-            tracing::warn!(%error,%root,"task tree will be retried on the next sweep");
+    let scheduler = &inner.team_scheduler;
+    let mut active = scheduler.active();
+    if inner.queue.is_closed() {
+        return;
+    }
+    if let Some(worker) = active.get_mut(root)
+        && !worker.task.is_finished()
+    {
+        // A task may finish while the previous revision is being read. Keep a
+        // wake-up even if no other worker or periodic sweep is running.
+        worker.pending = true;
+        return;
+    }
+    let engine = inner.clone();
+    let key = root.to_owned();
+    let task = scheduler.tasks.spawn(async move {
+        loop {
+            if let Err(error) = reconcile(&engine, &key).await {
+                tracing::warn!(%error, root = %key, "task tree will be retried on the next sweep");
+            }
+            // Check and remove under the same lock as kick, so a concurrent
+            // notification either keeps this task alive or starts a new one.
+            let mut active = engine.team_scheduler.active();
+            if !engine.queue.is_closed()
+                && let Some(worker) = active.get_mut(&key)
+                && std::mem::take(&mut worker.pending)
+            {
+                continue;
+            }
+            active.remove(&key);
+            break;
         }
     });
+    active.insert(
+        root.to_owned(),
+        Worker {
+            pending: false,
+            task: task.abort_handle(),
+        },
+    );
 }
 
 pub(crate) async fn sweep(inner: &Arc<Inner>) {
@@ -26,10 +95,14 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) {
         return;
     }
     let Ok(store) = storage(inner) else { return };
-    let after = inner.team_cursor.lock().await.clone();
-    match store.teams(None, &after, 32).await {
+    let after = inner.team_scheduler.cursor.lock().await.clone();
+    match inner
+        .health
+        .with_deadline(store.teams(None, &after, 32))
+        .await
+    {
         Ok(rows) => {
-            *inner.team_cursor.lock().await = if rows.len() == 32 {
+            *inner.team_scheduler.cursor.lock().await = if rows.len() == 32 {
                 rows.last().map_or_default(|row| row.root.clone())
             } else {
                 String::new()
@@ -127,7 +200,10 @@ fn turn_failure(run: &RunRecord) -> (TaskStatus, String) {
 async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: i64) -> Result<()> {
     account_turn(team, id, run)?;
     if run.status == RunStatus::Succeeded {
-        let result = crate::handle::finished_run(&*inner.store, run).await?;
+        let result = inner
+            .health
+            .with_deadline(crate::handle::finished_run(&*inner.store, run))
+            .await?;
         team.finish_turn(id, result.text(), now)
     } else {
         let (status, detail) = turn_failure(run);
@@ -142,18 +218,26 @@ async fn drain_stops(inner: &Inner, row: &TeamRecord, team: &mut Team) -> Result
     for id in team.stops.clone() {
         let job = team.job(&id)?;
         let run = job.reference();
-        let mut owned = inner.store.run(&run).await?.filter(|r| owns(row, job, r));
+        let mut owned = inner
+            .health
+            .with_deadline(inner.store.run(&run))
+            .await?
+            .filter(|r| owns(row, job, r));
         if owned
             .as_ref()
             .is_some_and(|r| !r.status.is_finished() && r.cancel_requested_at.is_none())
         {
             let outcome = inner
-                .questions
-                .cancel(CancelTarget::Run(run.clone()))
+                .health
+                .with_deadline(inner.questions.cancel(CancelTarget::Run(run.clone())))
                 .await?;
             crate::engine::stopped(inner, &outcome);
             // A queued run can start or finish between the first read and cancellation.
-            owned = inner.store.run(&run).await?.filter(|r| owns(row, job, r));
+            owned = inner
+                .health
+                .with_deadline(inner.store.run(&run))
+                .await?
+                .filter(|r| owns(row, job, r));
         }
         if let Some(record) = owned {
             if !record.status.is_finished() {
@@ -190,8 +274,8 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
         .collect();
     let scope = ExecutionScope::from(&row.thread);
     let head = inner
-        .store
-        .thread(&scope)
+        .health
+        .with_deadline(inner.store.thread(&scope))
         .await?
         .ok_or_else(|| Error::thread_not_found(&scope))?;
     if head.archived_at.is_some() || head.deleted_at.is_some() {
@@ -208,7 +292,11 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
             continue;
         }
         let reference = job.reference();
-        let run = if let Some(run) = inner.store.run(&reference).await? {
+        let run = if let Some(run) = inner
+            .health
+            .with_deadline(inner.store.run(&reference))
+            .await?
+        {
             run
         } else {
             if inner.settings.operation_max_tokens.is_some() && (settling || !team.stops.is_empty())
@@ -216,8 +304,11 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
                 continue;
             }
             let req = reservation(row, team, job);
-            match storage(inner)?
-                .admit_team_run(req, row.version, &|m| inner.translator.news(m))
+            match inner
+                .health
+                .with_deadline(
+                    storage(inner)?.admit_team_run(req, row.version, &|m| inner.translator.news(m)),
+                )
                 .await
             {
                 Ok(Some(admitted)) => admitted.run,
@@ -270,12 +361,13 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
 pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
     for _ in 0..32 {
         inner.open()?;
-        let row = load(inner, root).await?;
+        let row = inner.health.with_deadline(load(inner, root)).await?;
         if !row.active {
             return Ok(());
         }
         let mut team = decode(&row)?;
-        if !advance(inner, &row, &mut team, now_ms(inner).await?).await? {
+        let now = inner.health.with_deadline(now_ms(inner)).await?;
+        if !advance(inner, &row, &mut team, now).await? {
             // A stale admission can leave our copy unchanged while a task is still queued.
             continue;
         }
@@ -292,7 +384,12 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
         {
             team.storage_failure(root);
         }
-        if save(inner, row, &team, None).await? && !team.active() {
+        if inner
+            .health
+            .with_deadline(save(inner, row, &team, None))
+            .await?
+            && !team.active()
+        {
             return Ok(());
         }
     }
