@@ -309,6 +309,21 @@ impl From<Value> for ToolOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input<T>(pub T);
 
+impl<T: schemars::JsonSchema> Input<T> {
+    fn schema() -> Value {
+        // Inline ordinary fields and let Schemars retain references for recursive types.
+        let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+            .with(|settings| {
+                settings.inline_subschemas = true;
+                settings.meta_schema = None;
+            })
+            .into_generator()
+            .into_root_schema_for::<T>();
+        schema.remove("title");
+        schema.to_value()
+    }
+}
+
 impl<T> std::ops::Deref for Input<T> {
     type Target = T;
 
@@ -456,7 +471,7 @@ impl ToolBuilder {
         let mut tool = Tool::new(
             self.name,
             self.description,
-            schemars::schema_for!(T).to_value(),
+            Input::<T>::schema(),
             ToolKind::Function(call),
         );
         Arc::make_mut(&mut tool.inner).binding = ArgumentBinding::Input(|value, preparation| {

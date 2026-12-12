@@ -93,16 +93,76 @@ fn args() -> Value {
 }
 
 #[test]
-fn the_object_schema_is_flat_and_nested_refs_keep_their_root() {
+fn nested_objects_are_inlined_without_root_metadata() {
+    #[derive(Deserialize, JsonSchema)]
+    struct SearchInput {
+        keyword: String,
+        filter: SearchFilter,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct SearchFilter {
+        category: String,
+    }
+
+    /// Find documents in a category.
+    #[tool]
+    async fn find(Input(args): Input<SearchInput>) -> ToolResult<String> {
+        Ok(format!("{}:{}", args.keyword, args.filter.category))
+    }
+
+    assert_eq!(
+        find().input_schema(),
+        &json!({
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string"},
+                "filter": {
+                    "type": "object",
+                    "properties": {"category": {"type": "string"}},
+                    "required": ["category"]
+                }
+            },
+            "required": ["keyword", "filter"]
+        })
+    );
+}
+
+#[test]
+fn recursive_inputs_keep_a_resolvable_reference() {
+    #[derive(Deserialize, JsonSchema)]
+    struct Node {
+        children: Vec<Node>,
+    }
+
+    /// Count direct children.
+    #[tool]
+    async fn count(Input(node): Input<Node>) -> ToolResult<String> {
+        Ok(node.children.len().to_string())
+    }
+
+    let tool = count();
+    assert_eq!(
+        tool.input_schema()["properties"]["children"]["items"]["$ref"],
+        "#"
+    );
+    assert!(
+        tool.check_arguments(&json!({"children": [{"children": []}]}))
+            .is_ok()
+    );
+    assert!(tool.check_arguments(&json!({"children": [{}]})).is_err());
+}
+
+#[test]
+fn inline_schemas_keep_serde_rules_and_field_constraints() {
     let tool = search();
     let schema = tool.input_schema();
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
-    assert_eq!(
-        schema["properties"]["filters"]["items"]["$ref"],
-        "#/$defs/Filter"
-    );
-    let limit = &schema["$defs"]["Filter"]["properties"]["limit"];
+    assert!(schema.get("$defs").is_none());
+    let filter = &schema["properties"]["filters"]["items"];
+    assert_eq!(filter["additionalProperties"], false);
+    let limit = &filter["properties"]["limit"];
     assert_eq!(limit["description"], "Maximum number of documents.");
     assert_eq!(limit["default"], 5);
     assert_eq!(limit["maximum"], 10);
@@ -252,12 +312,15 @@ async fn the_model_can_repair_a_bad_field_and_resume_after_restart() -> stonetre
 }
 
 #[tokio::test]
-async fn an_approval_for_a_previous_schema_cannot_execute_the_new_dto() -> stonetread::Result<()> {
+async fn an_approval_for_the_previous_ref_schema_cannot_execute_the_inlined_tool()
+-> stonetread::Result<()> {
+    let previous_schema = schemars::schema_for!(SearchArgs).to_value();
     let previous = Tool::builder("search")
         .description("Find matching documents.")
-        .input_schema(json!({"type":"object","properties":{"filters":{"type":"array"},"documentKind":{"type":"string"}}}))
-        .function(|_cx,_args|async {Ok::<_,ToolError>("old search")})
+        .input_schema(previous_schema.clone())
+        .function(|_cx, _args| async { Ok::<_, ToolError>("old search") })
         .approval();
+    assert_eq!(previous.input_schema(), &previous_schema);
     let store = MemoryStore::new();
     let calls = Calls::default();
     let model = ScriptedProvider::new()
@@ -315,7 +378,7 @@ async fn measure(Input(args): Input<Measurements>) -> ToolResult<String> {
 #[tokio::test]
 async fn nested_floats_keep_their_declared_schema_and_reject_overflow() {
     let tool = measure();
-    let schema = &tool.input_schema()["$defs"]["Sample"]["properties"];
+    let schema = &tool.input_schema()["properties"]["samples"]["items"]["properties"];
     assert_eq!(schema["value"]["format"], "float");
     assert!(schema["value"].get("maximum").is_none());
     let cx = tool_context("assistant").build();

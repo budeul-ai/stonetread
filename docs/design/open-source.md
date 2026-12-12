@@ -83,7 +83,7 @@ Rust 앱은 `telemetry`로 [OpenTelemetry 레이어](../../crates/stonetread/src
 
 [현재 매크로](../../crates/stonetread-macros/src/expand.rs)는 기본 타입에서 스키마를 만들고 `with_typed_arguments`를 설정한다. [Tool::check_arguments](../../crates/stonetread-core/src/tool.rs)는 이 경우 일반 스키마 검증을 생략한다. 복합 구조체에는 별도 파생 매크로 대신 `#[derive(Deserialize, JsonSchema)]`와 명시적 `Input<T>`를 사용한다. [실행 예제](../../examples/handbook/src/bin/tool-input.rs)
 
-1. 등록 시 구조체로 스키마를 만들어 기존 오프라인 검증기로 한 번 컴파일한다. 단순 함수의 기존 입력 형식은 유지한다.
+1. `Input<T>`는 schemars의 `inline_subschemas` 설정으로 중첩 객체를 해당 필드 안에 펼친다. 루트의 `$schema`와 `title`은 생략하고 재귀 타입에 필요한 `$ref`는 유지한다. 등록 시 오프라인 검증기로 한 번 컴파일한다. 단순 함수와 직접 지정한 스키마는 그대로 사용한다.
 2. 입력을 받을 때 JSON Schema 제약과 역직렬화를 모두 통과시킨다. 범위 오류에는 위반한 필드를, 변환 오류에는 `serde_path_to_error`의 경로를 표시한다. 한 번의 실행 시도에서는 기본값을 적용한 입력 하나를 도구의 권한 검사와 본문이 공유한다. 승인 후 재개하거나 재시도·인계할 때는 저장된 JSON을 다시 검사한다. 역직렬화와 기본값은 같은 입력에서 항상 같은 결과를 내야 한다. 역직렬화 중 패닉은 해당 호출의 입력 오류로 처리한다.
 3. 중첩 `$ref`, Enum, 추가 필드, 생략과 null, 정수 범위, 기존 저장 스키마로 재개하는 경우를 검사한다. 기존 스키마와 달라지면 새 입력 방식에만 적용하고 보존된 스키마를 임의로 재작성하지 않는다.
 
