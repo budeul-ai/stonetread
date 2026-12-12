@@ -20,6 +20,7 @@ use crate::writer::Command;
 struct Held {
     attempt: u32,
     signals: RunSignals,
+    finishing: bool,
 }
 
 pub(crate) struct Lease {
@@ -79,7 +80,26 @@ impl Lease {
         if self.releasing.load(Ordering::SeqCst) {
             signals.fire_release();
         }
-        held.insert(run, Held { attempt, signals });
+        held.insert(
+            run,
+            Held {
+                attempt,
+                signals,
+                finishing: false,
+            },
+        );
+    }
+
+    /// Keep renewing while the final write is pending. Once it starts, only its
+    /// fence can distinguish a takeover from our own already committed finish.
+    pub(crate) fn begin_finish(&self, run: &RunRef, attempt: u32) {
+        if let Some(entry) = self
+            .held()
+            .get_mut(run)
+            .filter(|held| held.attempt == attempt)
+        {
+            entry.finishing = true;
+        }
     }
 
     /// After a finish, a loss or a release: the attempt is renewed no more. Acts only when the
@@ -163,6 +183,9 @@ impl Lease {
                     entry.signals.fire_cancel();
                 }
             }
+            // A terminal row is no longer renewable, even before finish_run replies.
+            // The writer reports a lost fence and closes the slot on a real takeover.
+            LeaseState::Lost if entry.finishing => {}
             LeaseState::Lost => {
                 // Someone else holds the run now: it stops here and its writes end.
                 entry
