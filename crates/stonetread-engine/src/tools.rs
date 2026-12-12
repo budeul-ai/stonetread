@@ -2,7 +2,6 @@
 //! calls, the unknown rules.
 
 use std::collections::HashMap;
-use std::fmt::Write;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -228,11 +227,7 @@ impl Exec {
             Decision::Deny(_) => return None,
         };
         let encoded = serde_json::to_vec(&(self.key.as_str(), checked, terms)).ok()?;
-        let mut fingerprint = String::with_capacity(64);
-        for byte in Sha256::digest(encoded) {
-            let _ = write!(fingerprint, "{byte:02x}");
-        }
-        Some(fingerprint)
+        Some(hex::encode(Sha256::digest(encoded)))
     }
 
     fn start(&self) -> ToolCallStart {
@@ -309,7 +304,7 @@ pub(crate) async fn gate_call(
     let may_ask = matches!(exec.kind, CallKind::Server(_) | CallKind::Toolset { .. });
     let check = |kind: &CallKind, args: &Value, ctx: &ToolContext| {
         std::panic::catch_unwind(AssertUnwindSafe(|| match kind {
-            CallKind::Server(tool) => tool.check(args, ctx),
+            CallKind::Server(tool) => tool.check_for_attempt(args, ctx),
             CallKind::Toolset { toolset, tool } => toolset.gate(tool, ctx),
             _ => PermissionDecision::Open,
         }))
@@ -553,6 +548,7 @@ fn outcome(live: &Live) -> StepOutcome {
 /// The calls one step stored, in order.
 // Handles the step's tool calls in execution order.
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(name="stonetread.tool",skip_all,fields(count=calls.len()))]
 pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<StepOutcome, Exit> {
     use ToolCallStatus::{Denied, Pending};
     let requested_by = live.owned.record.requested_by.clone();
@@ -578,33 +574,33 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
             batch.fail(live, &call.key, content);
             continue;
         }
-        let validation = match &kind {
-            CallKind::Server(tool) => tool.check_arguments(&args),
+        let mut exec = Exec::new(call, args, kind, requested_by.clone());
+        let validation = match &exec.kind {
+            CallKind::Server(tool) => tool.prepare_arguments(&exec.args, &exec.preparation),
             CallKind::Toolset { tool, .. } => {
-                stonetread_core::limits::check_schema_value(tool.input_schema(), &args)
+                stonetread_core::limits::check_schema_value(tool.input_schema(), &exec.args)
             }
             _ => Ok(()),
         };
         if let Err(error) = validation {
-            batch.fail(live, &call.key, invalid_arguments(error.message()));
+            batch.fail(live, &exec.key, invalid_arguments(error.message()));
             continue;
         }
-        let wait = match &kind {
+        let wait = match &exec.kind {
             CallKind::AskUser { wait } => {
-                if !args["question"].is_string() {
+                if !exec.args["question"].is_string() {
                     let content = tool_error("ask_user needs a `question`");
-                    batch.fail(live, &call.key, content);
+                    batch.fail(live, &exec.key, content);
                     continue;
                 }
                 // A call without `wait` waits.
                 Some(
-                    wait.or_else(|| args.get("wait").and_then(Value::as_bool))
+                    wait.or_else(|| exec.args.get("wait").and_then(Value::as_bool))
                         .unwrap_or(true),
                 )
             }
             _ => None,
         };
-        let mut exec = Exec::new(call, args, kind, requested_by.clone());
         let mut decision = gate_call(live, &exec, None).await?;
         exec.authorization = exec.authorization_for(&decision);
         if !matches!(decision, Decision::Deny(_))
@@ -938,7 +934,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         CallKind::Server(tool) => {
             let tool = tool.clone();
             spawn_call(live, async move {
-                match tool.call(cx, args).await {
+                match tool.call_for_attempt(cx, args).await {
                     Ok(output) => Ran::Content {
                         succeeded: true,
                         content: output.content,

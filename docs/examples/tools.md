@@ -233,7 +233,7 @@ async def plan_release(ctx: ToolContext, version: str) -> str:
 
 [전체 코드](../../examples/handbook/python/app-release-question.py)
 
-답할 때 같은 요청자의 해당 Agent run이 처리 중이면 다음 단계에서 답을 읽을 수 있다. 처리 중인 run이 없으면 대기 run 또는 새로 이어지는 run이 처리한다. 늦게 답할 수 있는 질문은 run이 성공한 뒤에도 열려 있고 응답·만료·명시적 취소로 닫힌다. [실행 중인 run에 입력하기](../design/mid-run-input.md)
+답할 때 같은 요청자의 해당 Agent run이 처리 중이면 다음 단계에서 답을 읽을 수 있다. 처리 중인 run이 없으면 대기 run 또는 새로 이어지는 run이 처리한다. 늦게 답할 수 있는 질문은 run이 성공한 뒤에도 열려 있고 응답·만료·명시적 취소로 닫힌다. [실행 중인 run에 입력하기](../design/scheduling.md)
 
 ## 실행 기록 확인 {#이-예제가-설계에-요구하는-것}
 

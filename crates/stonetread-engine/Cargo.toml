@@ -10,16 +10,23 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+tiktoken = ["dep:tiktoken-rs"]
+huggingface = ["dep:tokenizers"]
 # TestControl and manual ticks for engine tests and stonetread::testing.
 testing = []
 
 [dependencies]
+tiktoken-rs = { version = "=0.12.1", optional = true }
+tokenizers = { version = "=0.23.2", default-features = false, features = [
+  "fancy-regex",
+], optional = true }
 time.workspace = true
 futures.workspace = true
 json-patch.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+hex.workspace = true
 stonetread-core.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }

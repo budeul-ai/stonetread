@@ -282,6 +282,11 @@ impl ObserverDispatcher {
 }
 
 /// One delivery: read the run, call the observer, remove the row or schedule the next try.
+#[tracing::instrument(
+    name = "stonetread.observer",
+    skip_all,
+    fields(run_id = %run.run_id, observer = %name, failures = failures)
+)]
 async fn deliver(
     store: Arc<dyn Store>,
     run: RunRef,

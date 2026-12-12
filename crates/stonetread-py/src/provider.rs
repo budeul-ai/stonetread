@@ -6,14 +6,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use stonetread::model::ChatMessage;
 use stonetread::testing::{Reply, ScriptedProvider, ScriptedRequest};
-use stonetread::{OpenAiCompatible, model::ModelError, openai, qwen_cloud};
+use stonetread::{OpenAiCompatible, model::ModelError, openai, openai_responses, qwen_cloud};
 
 use crate::bridge::type_name;
 use crate::convert::{self, Record};
 use crate::errors;
 use crate::policy::PyModelSpec;
 
-/// A model server that speaks the OpenAI chat completions API.
+/// A model server that speaks OpenAI Chat Completions or Responses.
 #[pyclass(frozen, module = "stonetread", name = "OpenAiCompatible")]
 pub(crate) struct PyOpenAiCompatible {
     pub(crate) provider: OpenAiCompatible,
@@ -47,10 +47,11 @@ fn with_models(
 
 #[pymethods]
 impl PyOpenAiCompatible {
-    /// A provider called `name` at `base_url` (the address `/chat/completions` is appended to).
-    /// `models` describes the models it serves (context window, speed).
+    /// A provider called `name` at `base_url`. By default, use `/chat/completions`.
+    /// Set `responses=True` for `/responses`. The provider name stays the same.
     #[new]
-    #[pyo3(signature = (name, base_url, api_key, *, models=None, max_retries=None, thinking_field=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (name, base_url, api_key, *, models=None, max_retries=None, thinking_field=None, responses=false))]
     fn new(
         py: Python<'_>,
         name: String,
@@ -59,12 +60,21 @@ impl PyOpenAiCompatible {
         models: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = crate::convert::numeric)] max_retries: Option<u32>,
         thinking_field: Option<String>,
+        responses: bool,
     ) -> PyResult<Self> {
         let _tokio = crate::rt::handle()?.enter();
         let mut provider = OpenAiCompatible::new(name, base_url, api_key)
             .map_err(|error| errors::to_py(py, &stonetread::Error::from(error)))?;
         if let Some(max_retries) = max_retries {
             provider = provider.max_retries(max_retries);
+        }
+        if responses {
+            if thinking_field.is_some() {
+                return Err(PyTypeError::new_err(
+                    "thinking_field applies only to Chat Completions",
+                ));
+            }
+            provider = provider.responses();
         }
         if let Some(field) = thinking_field {
             provider = provider.thinking_field(field);
@@ -97,6 +107,16 @@ fn environment_provider(
 #[pyo3(name = "openai", signature = (*, models=None))]
 fn py_openai(py: Python<'_>, models: Option<&Bound<'_, PyAny>>) -> PyResult<PyOpenAiCompatible> {
     environment_provider(py, models, openai)
+}
+
+/// OpenAI Responses, using the same environment as `openai`. Select `openai-responses:<model-id>`.
+#[pyfunction]
+#[pyo3(name = "openai_responses", signature = (*, models=None))]
+fn py_openai_responses(
+    py: Python<'_>,
+    models: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyOpenAiCompatible> {
+    environment_provider(py, models, openai_responses)
 }
 
 /// Qwen Cloud, from the environment variables `QWEN_API_KEY` and, when set, `QWEN_BASE_URL`;
@@ -412,6 +432,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPause>()?;
     m.add_class::<PyScriptedProvider>()?;
     m.add_function(wrap_pyfunction!(py_openai, m)?)?;
+    m.add_function(wrap_pyfunction!(py_openai_responses, m)?)?;
     m.add_function(wrap_pyfunction!(py_qwen_cloud, m)?)?;
     Ok(())
 }

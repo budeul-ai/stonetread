@@ -11,6 +11,41 @@ import TabItem from '@theme/TabItem';
 
 `ModelProvider`는 Runtime이 준비한 메시지와 도구 정의를 받아 모델 응답을 스트리밍하는 Rust 인터페이스다. `OpenAiCompatible`은 스트리밍을 지원하는 OpenAI Chat Completions 호환 서버에 연결한다.
 
+## Responses API 선택하기
+
+기본 `openai()`는 Chat Completions를 사용한다. Responses API를 쓰려면 Rust에서 `openai-responses` 기능을 켜고, 두 SDK 모두 등록한 제공자 이름으로 모델을 지정한다. `model_id`에는 해당 서버가 제공하는 모델 ID를 넣는다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let runtime = Runtime::builder()
+    .store(MemoryStore::new())
+    .model_provider(openai_responses()?)
+    .agent(Agent::builder("assistant")
+        .model(format!("openai-responses:{model_id}"))
+        .build()?)
+    .build().await?;
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+from stonetread import Agent, MemoryStore, Runtime, openai_responses
+
+runtime = Runtime(
+    store=MemoryStore(),
+    model_providers=[openai_responses()],
+    agents=[Agent("assistant", model=f"openai-responses:{model_id}")],
+)
+```
+
+</TabItem>
+</Tabs>
+
+호환 서버는 Rust의 `OpenAiCompatible::new(name, url, key)?.responses()` 또는 Python의 `OpenAiCompatible(name, url, key, responses=True)`로 설정한다. 이 경우 모델 접두어는 직접 지정한 `name`이다. 이 어댑터는 스트리밍 텍스트·함수 호출·사용량을 처리한다. 서버의 대화 보관에 의존하지 않으며, 애플리케이션이 제공한 대화 문맥을 사용한다. 이미 출력한 조각을 중복 전달할 수 있는 중간 단절은 새 요청으로 재시도하지 않는다.
+
 ## OpenAI에 직접 연결하기
 
 `OPENAI_API_KEY`를 환경에 설정한 뒤 Rust에서는 `.model_provider(openai()?)`, Python에서는 `model_providers=[openai()]`로 등록한다. 에이전트의 모델은 `openai:gpt-6-luna`처럼 지정한다. 기본 요청 주소는 `https://api.openai.com/v1/chat/completions`이며, 테스트 서버를 사용할 때는 `OPENAI_BASE_URL`에 `/chat/completions` 앞부분까지 지정한다. `ModelParams.max_tokens`는 OpenAI의 `max_completion_tokens`로 전달한다.

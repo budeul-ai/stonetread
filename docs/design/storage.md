@@ -1,6 +1,6 @@
 # Store
 
-`Store`는 메시지와 이벤트의 순서, run의 담당 워커, 질문·승인·완료 알림의 상태를 함께 기록한다. MemoryStore와 MysqlStore는 같은 트랜잭션 계약을 구현한다. 앱에서 Store를 선택하거나 기록을 조회하는 방법은 [Store](../components/store.mdx)에 있다.
+`Store`는 메시지와 이벤트의 순서, run의 담당 워커, 질문·승인·완료 알림의 상태를 함께 기록한다. MemoryStore와 MysqlStore는 같은 트랜잭션 처리 규칙을 따른다. 앱에서 Store를 선택하거나 기록을 조회하는 방법은 [Store](../components/store.mdx)에 있다.
 
 ## 어떤 기록을 어디에 두는가
 
@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | `st_threads` | 이름이 있는 대화와 그 실행 범위 | `thread_key` |
 | `st_execution_scopes` | 메시지와 이벤트의 마지막 순번, 지운 이벤트의 위치와 남은 가장 오래된 이벤트의 시각, 지금 도는 run, 끝난 run이 남긴 공유 상태, 보관과 삭제 표시 | `scope_key` |
+| `st_dispatches` | [순차 실행 계획](multi-agent.md), 입력 비교 값, 단계별 최초·현재 Run과 상태. 마이그레이션 7에서 추가 | `(scope_id, message_key)` |
 | `st_runs` | run의 상태, 요청, 시작할 때의 AgentSnapshot, 읽는 범위, run 요약, 이벤트 범위, 담당과 쓰기 번호, 사용량, 이어 가는 run과 합쳐진 run과 기다리는 run의 관계 | `(scope_id, run_key)` |
 | `st_messages` | 대화 내역. 메시지 하나가 한 행이고, 숨은 메시지와 쓰다 만 메시지도 여기 있다 | `(scope_id, seq)` |
 | `st_tool_calls` | tool call의 인자, 실행하는 곳(서버, 클라이언트, Toolset), 상태, 어떻게 허용됐는지, 어느 계정으로 하는지, 결과를 몰라 다시 실행했는지 | `(scope_id, message_seq, ordinal)` |
@@ -127,7 +128,7 @@ MySQL과 MemoryStore가 공통으로 지켜야 하는 동작 규칙이다.
 
 | 동작 | 함께 커밋하는 기록 |
 | --- | --- |
-| 요청 | 새 메시지, 해당 이벤트, 대기 run의 생성 또는 기존 대기 run에 요청 합치기. 이미 저장한 메시지 ID는 중복으로 쓰지 않는다. `respond`로 접수할 때는 새로운 일반 메시지가 있는 경우에만 응답 run을 예약한다. [요청 접수](atomic-respond.md) |
+| 요청 | 새 메시지, 해당 이벤트, 대기 run의 생성 또는 기존 대기 run에 요청 합치기. 이미 저장한 메시지 ID는 중복으로 쓰지 않는다. `respond`로 접수할 때는 새로운 일반 메시지가 있는 경우에만 응답 run을 예약한다. [요청 접수](runtime.md#respond의-입력-접수와-run-예약) |
 | 시작 | `queued → running`, 담당 워커와 기한, 증가한 `attempt`, 초기화한 실패·인계 표시, 대화 run의 시작 이벤트(`RUN_STARTED`)와 위치, 범위의 `running_run_id`. 실행 중인 run은 범위당 하나다. 인계받은 워커는 시작 이벤트가 이미 있는지 확인한다. |
 | 인계 | `attempt`를 올린다. 정상 종료 때 남긴 `lease_handed_over`는 지우고, 넘긴 표시가 없으면 `failed_attempts`를 올린다. 본문 panic 뒤의 `release_run`은 정상 인계 표시를 지운다. |
 | 실행 준비 | 워커가 Agent를 조립한 뒤 AgentSnapshot·모델, 숨은 메시지, 최초 입력 경계를 기록한다. 현재 Agent와 요청자에게 배정된 비차단 질문의 미열람 답도 읽은 것으로 표시한다. |
@@ -143,7 +144,7 @@ MySQL과 MemoryStore가 공통으로 지켜야 하는 동작 규칙이다.
 - **서버의 Tool.** 승인이면 호출을 `approved`로, 거절이면 `rejected`로 바꾼다. 다시 실행할지를 물은 호출을 거절하면 `unknown`으로 두며, 입력을 기다리던 호출이 답을 받으면 `approved`로 바꾼다. 거절, 만료, 재시도 생략, 기다리던 `ask_user`의 결과 메시지는 후속 run이 쓴다.
 - **Client Tool.** 결과를 받으면 질문을 `answered`, 호출을 `succeeded`로 바꾸고 tool 메시지를 바로 기록한다. 질문에는 `Answer::reply(id, null)`만 적어 큰 결과를 중복 저장하지 않는다. 전달된 메시지 ID를 유지하고 생략하면 Store가 생성한다. 이미 결과가 있거나 대기가 끝난 호출은 Store 결과의 `ignored_tool_results`에 남기며, 다른 메시지가 점유한 ID로 아직 대기 중인 호출에 결과를 넣으면 `INVALID_ARGUMENT`다. `receive`가 받은 결과는 앱이 설정한 `may_answer`를 거친다. 앱이 직접 호출한 `submit_tool_results`는 권한 확인을 마친 입력을 받으며, 알 수 없는 호출을 지정하면 `TOOL_CALL_NOT_FOUND`다. 마지막 열린 interrupt가 닫히면 대기 중인 클라이언트 호출의 `expires_at`을 정한다.
 - **기다리는 질문.** 같은 Agent와 요청자의 대기 run이 있으면 그 run이 중단된 단계를 이어간다. 없으면 `continues_run_id`를 가진 run을 만든다. 후속 run의 `starts_after_run_id`는 비우고, 원래 run을 기다리던 run은 후속 run을 기다리도록 연결한다.
-- **비차단 질문.** 사람 메시지, 답(`reply`), 변경된 카드를 함께 저장한다. 답한 사람은 메시지의 글쓴이이며, 생략하면 요청의 `by`다. 같은 요청자·Agent가 처리할 run을 찾는 순서는 질문을 낸 실행 중 run, 현재 실행 중 run, 대기 run, 새 후속 run이다. [단계에서 답을 읽는 방법](mid-run-input.md)
+- **비차단 질문.** 사람 메시지, 답(`reply`), 변경된 카드를 함께 저장한다. 답한 사람은 메시지의 글쓴이이며, 생략하면 요청의 `by`다. 같은 요청자·Agent가 처리할 run을 찾는 순서는 질문을 낸 실행 중 run, 현재 실행 중 run, 대기 run, 새 후속 run이다. [단계에서 답을 읽는 방법](scheduling.md)
 
 **run 밖의 소식.** 메시지를 접수하거나 질문 상태가 바뀌면 실행 범위 행을 잠그고 `running_run_id`와 열린 interrupt를 확인한다. 실행 중인 run이 있으면 그 안에 `CUSTOM`을 기록한다. 없으면 시작·종료 이벤트로 소식을 감싸고 Store 이벤트의 내부 run 번호는 NULL로 둔다. 감싸는 run이 끝날 때 아직 열린 interrupt를 다시 싣는다. 이 쓰기는 실행 중인 run의 `write_seq`를 변경하지 않는다. Store가 사용하는 이벤트 생성 함수는 잠금 아래 읽은 데이터만으로 결과를 만들고 대기하지 않는다. 교착 뒤 재시도하면 이 함수도 다시 호출할 수 있으며 성공한 트랜잭션의 이벤트만 남는다. 감싸는 run에 발급한 새 UUID도 같은 규칙을 따른다.
 

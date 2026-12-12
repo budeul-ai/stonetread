@@ -1,0 +1,309 @@
+//! Common transition function. Every mutation runs inside the conversation transaction.
+use serde::{Deserialize, Serialize};
+use stonetread_core::{
+    Author, DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus as Status,
+    DispatchStep, Error, ExecutionScope, Message, Result, Role, RunId, RunRecord, RunStatus,
+    StepStatus as Step, StoredRunRequest, ThreadId,
+};
+use time::UtcDateTime;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub snapshot: DispatchSnapshot,
+    author: Author,
+    proof: String,
+    plan: DispatchPlan,
+    position: usize,
+}
+
+pub(crate) enum Change {
+    Start,
+    Continue {
+        next: RunId,
+        waiting: bool,
+    },
+    Finish {
+        status: RunStatus,
+        blocked: bool,
+        reason: Option<String>,
+    },
+    Cancel,
+    Expire,
+}
+
+pub(crate) fn missing() -> Error {
+    Error::invalid_argument("dispatch not found in this conversation")
+}
+
+impl Record {
+    pub fn new(thread: &ThreadId, msg: &Message, plan: &DispatchPlan) -> Result<Self> {
+        thread.validate()?;
+        crate::checks::message(msg)?;
+        if msg.role != Role::User
+            || msg.question_id.is_some()
+            || msg.incomplete
+            || msg.for_agent.is_some()
+            || !msg.in_context
+            || !msg.visible
+            || !msg.tool_calls.is_empty()
+            || msg.tool_call_id.is_some()
+            || msg.activity.is_some()
+            || msg.allowed_by.is_some()
+            || msg.approved_by.is_some()
+        {
+            return Err(Error::invalid_argument(
+                "dispatch needs an ordinary public user message",
+            ));
+        }
+        let author = msg
+            .author
+            .clone()
+            .ok_or_else(|| Error::invalid_argument("dispatch requires an author"))?;
+        if !(1..=64).contains(&plan.agents().len()) {
+            return Err(Error::invalid_argument("dispatch requires 1 to 64 agents"));
+        }
+        let mut steps = Vec::new();
+        for agent in plan.agents() {
+            agent.validate()?;
+            if let Some(tools) = plan.tools_at(steps.len()) {
+                for tool in tools {
+                    stonetread_core::limits::check_tool_name(&tool.name)?;
+                }
+            }
+            steps.push(DispatchStep {
+                agent: agent.clone(),
+                status: Step::Pending,
+                first_run_id: None,
+                run_id: None,
+                reason: None,
+            });
+        }
+        let proof = crate::receipt::digest_fields(&[
+            author.id(),
+            &msg.content,
+            &serde_json::Value::Object(msg.metadata.clone()).to_string(),
+        ]);
+        let mut record = Self {
+            author,
+            proof,
+            plan: plan.clone(),
+            position: 0,
+            snapshot: DispatchSnapshot {
+                thread_id: thread.clone(),
+                message_id: msg.id.clone(),
+                message_seq: 0,
+                status: Status::Queued,
+                steps,
+                final_message: None,
+            },
+        };
+        record.ready();
+        // Validate the full object MySQL will persist, including its envelope.
+        crate::checks::dispatch(&record)?;
+        Ok(record)
+    }
+
+    fn ready(&mut self) {
+        let step = &mut self.snapshot.steps[self.position];
+        let id = RunId::generate();
+        step.first_run_id = Some(id.clone());
+        step.run_id = Some(id);
+        step.status = Step::Ready;
+    }
+
+    pub fn view(&self, archived: bool, deleted: bool) -> Result<DispatchSnapshot> {
+        if deleted {
+            return Err(Error::new(
+                stonetread_core::ErrorCode::ThreadDeleted,
+                "dispatch conversation was deleted",
+            ));
+        }
+        if archived
+            && !self.snapshot.status.is_finished()
+            && self
+                .snapshot
+                .steps
+                .get(self.position)
+                .is_some_and(|step| step.status != Step::Running)
+        {
+            return Err(Error::new(
+                stonetread_core::ErrorCode::ThreadArchived,
+                "cannot start another step in an archived conversation",
+            ));
+        }
+        Ok(self.snapshot.clone())
+    }
+
+    pub fn active(&self) -> Option<&RunId> {
+        if self.snapshot.status.is_finished() {
+            return None;
+        }
+        self.snapshot.steps.get(self.position)?.run_id.as_ref()
+    }
+
+    /// A dispatch reserves runs for only one step at a time. Among runs of this dispatch,
+    /// those inserted since this first run belong to the current step, even if an agent
+    /// occurs in several steps. The active run owns the remaining questions until ready.
+    pub fn active_step_runs(&self) -> Option<(&RunId, &RunId)> {
+        let current = self.active()?;
+        let first = self
+            .snapshot
+            .steps
+            .get(self.position)?
+            .first_run_id
+            .as_ref()?;
+        Some((first, current))
+    }
+
+    /// A partial reply can reserve a carrier before it is allowed to start.
+    /// Keep this predicate in sync with `mysql::sweeps::STARTABLE`.
+    pub fn ready_for(&self, run: &RunId) -> bool {
+        matches!(self.snapshot.status, Status::Queued | Status::Running)
+            && self
+                .snapshot
+                .steps
+                .get(self.position)
+                .is_some_and(|step| step.status == Step::Ready && step.run_id.as_ref() == Some(run))
+    }
+
+    pub fn replay(&self, attempt: &Self) -> Result<DispatchAdmission> {
+        if self.proof != attempt.proof || self.plan != attempt.plan {
+            return Err(Error::invalid_argument(
+                "dispatch message ID reused with different input or plan",
+            ));
+        }
+        Ok(DispatchAdmission {
+            snapshot: self.snapshot.clone(),
+            queued: None,
+            replayed: true,
+        })
+    }
+
+    pub fn reservation(&self, now: UtcDateTime) -> RunRecord {
+        let step = &self.snapshot.steps[self.position];
+        let request = StoredRunRequest {
+            client_tools: self.plan.tools_at(self.position).map(<[_]>::to_vec),
+            dispatch_id: Some(self.snapshot.message_id.clone()),
+            requested_by_name: self.author.display_name().map(str::to_owned),
+            ..Default::default()
+        };
+        crate::rules::queued_run(
+            ExecutionScope::from(&self.snapshot.thread_id),
+            step.run_id.clone().expect("ready step has a run"),
+            step.agent.clone(),
+            Some(Author::new(self.author.id())),
+            request,
+            now,
+        )
+    }
+
+    pub fn apply(
+        &mut self,
+        id: &RunId,
+        change: Change,
+        now: UtcDateTime,
+    ) -> Result<Option<RunRecord>> {
+        if self.active() != Some(id) {
+            return match change {
+                Change::Cancel | Change::Expire | Change::Finish { .. } => Ok(None),
+                _ => Err(Error::store("run is not the active dispatch step")),
+            };
+        }
+        let step = &mut self.snapshot.steps[self.position];
+        match change {
+            Change::Start => {
+                if step.status != Step::Ready {
+                    return Err(Error::store("dispatch step is not ready"));
+                }
+                step.status = Step::Running;
+                self.snapshot.status = Status::Running;
+            }
+            Change::Continue { next, waiting } => {
+                step.status = if waiting {
+                    Step::WaitingInput
+                } else {
+                    Step::Ready
+                };
+                // A partially answered step must still point to the run that owns the
+                // remaining questions. Its carrier cannot begin until all have closed.
+                if !waiting {
+                    step.run_id = Some(next);
+                }
+                self.snapshot.status = if waiting {
+                    Status::WaitingInput
+                } else {
+                    Status::Running
+                };
+            }
+            Change::Finish {
+                status: RunStatus::Succeeded | RunStatus::Interrupted,
+                blocked: true,
+                ..
+            } => {
+                step.status = Step::WaitingInput;
+                self.snapshot.status = Status::WaitingInput;
+            }
+            Change::Finish {
+                status: RunStatus::Succeeded,
+                ..
+            } => {
+                step.status = Step::Succeeded;
+                if self.position + 1 < self.snapshot.steps.len() {
+                    self.position += 1;
+                    self.ready();
+                    return Ok(Some(self.reservation(now)));
+                }
+                self.snapshot.status = Status::Succeeded;
+            }
+            other => {
+                let (status, reason) = match other {
+                    Change::Cancel
+                    | Change::Finish {
+                        status: RunStatus::Cancelled,
+                        ..
+                    } => (Status::Cancelled, "cancelled".to_owned()),
+                    Change::Expire => (Status::Failed, "input_expired".to_owned()),
+                    Change::Finish { reason, .. } => (
+                        Status::Failed,
+                        reason.unwrap_or_else(|| "run_failed".into()),
+                    ),
+                    _ => unreachable!(),
+                };
+                step.status = if status == Status::Failed {
+                    Step::Failed
+                } else {
+                    Step::Cancelled
+                };
+                step.reason = Some(reason);
+                self.snapshot.status = status;
+                for rest in &mut self.snapshot.steps[self.position + 1..] {
+                    rest.status = Step::Skipped;
+                    rest.reason = Some("predecessor_not_succeeded".to_owned());
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn routed(
+    scope: &ExecutionScope,
+    input: &stonetread_core::InputOutcome,
+    routes: &std::collections::BTreeMap<stonetread_core::MessageId, DispatchPlan>,
+) -> Result<Vec<Record>> {
+    let thread = scope.validate_conversation()?;
+    input
+        .messages
+        .iter()
+        .map(|stored| {
+            let plan = routes
+                .get(&stored.id)
+                .ok_or_else(|| Error::invalid_argument("no plan for new message"))?;
+            let mut ordinary = stored.message.clone();
+            ordinary.question_id = None; // classified as ordinary by record_in
+            let mut record = Record::new(thread, &ordinary, plan)?;
+            record.snapshot.message_seq = stored.seq;
+            Ok(record)
+        })
+        .collect()
+}

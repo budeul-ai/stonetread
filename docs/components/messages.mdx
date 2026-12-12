@@ -11,6 +11,37 @@ import TabItem from '@theme/TabItem';
 
 `Message`는 누가 무엇을 말했는지를 기록한다. 각 `Message`에는 대화 안에서 사용할 ID가 있고, 저장하면 순서대로 `seq`가 붙는다. 네트워크 오류 뒤 같은 입력을 재전송할 수 있는 앱은 **처음 보낼 때 정한 메시지 ID**를 재사용한다.
 
+## 외부 채널의 입력과 공개 출력
+
+외부 서비스에서 받은 원본 키를 보존하면 요청을 재전송해도 같은 이벤트가 한 번만 저장된다. 전송 결과가 불확실할 때 원본 키와 작성자, 본문, Agent를 그대로 사용한다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let event = ExternalMessage::new("inbox", "event-42", "회의록을 찾아 줘");
+let received = rt.accept_message(&thread, "assistant", &owner, event).await?;
+let result = received.run.wait().await?;
+let page = rt.read_output_page(&thread, None, 50).await?;
+```
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+from stonetread import ExternalMessage
+
+event = ExternalMessage("inbox", "event-42", "회의록을 찾아 줘")
+received = await rt.accept_message(thread, "assistant", event, by=owner)
+result = await received.run.wait()
+page = await rt.read_output_page(thread, scan_limit=50)
+```
+
+</TabItem>
+</Tabs>
+
+`page.cursor`는 해당 대화에서 확인한 마지막 위치다. 공개 본문이 없는 페이지도 처리한 뒤 커서를 저장한다. `has_more()`는 이번 조회 범위에 남은 순번이 있는지 알려 준다. 도구 호출이 포함된 진행 안내도 공개 출력에 포함되므로 [실행 계획의 최종 답변](../design/multi-agent.md)과 구분한다.
+
 ## 메시지를 추가하고 화면을 복원하기
 
 같은 작성자의 메모를 같은 ID로 두 번 보낸다. 저장 기록과 화면에 남은 메시지는 각각 한 개이며, 출력은 `note-7 → 배포일은 금요일로 정했습니다.`다. `append`는 메시지만 저장한다. Agent의 답이 필요할 때는 [Runtime](./runtime.mdx)의 `run` 또는 `respond`를 사용한다.

@@ -31,6 +31,10 @@ pub const DEFAULT_TOOL_RESULT_LIMIT: usize = 128 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ContextPolicy {
+    /// Resolved tokenizer identities, populated by the engine in a run snapshot. Empty on
+    /// older snapshots, which retain the original byte estimate across a takeover.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tokenizers: std::collections::BTreeMap<String, String>,
     /// When and how the start of a long thread is summarized.
     pub compaction: Compaction,
     /// How a finished run is summarized for later runs.
@@ -49,6 +53,7 @@ impl Default for ContextPolicy {
     /// result limit of 128 KiB.
     fn default() -> Self {
         Self {
+            tokenizers: std::collections::BTreeMap::new(),
             compaction: Compaction::auto(),
             run_summary: SummaryPolicy::cut(),
             tool_result_limit: DEFAULT_TOOL_RESULT_LIMIT,

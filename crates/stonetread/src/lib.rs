@@ -37,6 +37,7 @@
 //! # }
 //! ```
 //!
+//! Optional `telemetry` provides an OpenTelemetry layer. `otlp` adds batched HTTP export.
 //! Features: `mysql` (on by default: `MysqlStore`), `mcp` (`stonetread::mcp`), and `testing`
 //! (moving time and killing a process in tests: `RuntimeBuilder::clock`, `Runtime::test_control`).
 
@@ -51,9 +52,12 @@ mod runtime;
 mod signal;
 
 pub mod agui;
+pub mod callbacks;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod prelude;
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
 pub mod testing;
 
 /// The framework's own tools (api.md "들어 있는 도구"): `stonetread::tools::ask_user()`.
@@ -90,12 +94,17 @@ pub mod sentences {
 }
 
 pub use builder::RuntimeBuilder;
+pub use callbacks::{agent_resolver_fn, context_source_fn, run_observer_fn};
 pub use hooks::{GateOutput, MayAnswerOutput};
 pub use observer::RunObserver;
 pub use output::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
-pub use stonetread_engine::WorkerStatus;
+pub use stonetread_core::{
+    DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
+};
+pub use stonetread_engine::DispatchHandle;
+pub use stonetread_engine::{TokenCounter, WorkerStatus};
 
 pub use stonetread_agui::{Frame, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch};
 // The types the extension traits (`Store`, `Toolset`, `CustomSummary`,..) and a tool's test
@@ -112,7 +121,7 @@ pub use stonetread_core::{
     Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult, ClockOffset,
     Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource, CustomCompaction,
     CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, ExecutionScope, FinishedRun,
-    GateDecision, GateError, Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoStore,
+    GateDecision, GateError, Grant, GrantId, GrantQuery, Input, Instruction, Interrupt, IntoStore,
     IntoTool, Message, MessageId, ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError,
     Outcome, OutputSpeed, PendingQuestion, PermissionDecision, PostedQuestion, Question,
     QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember, RememberOffer, ResolveError,
@@ -126,6 +135,8 @@ pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,
 };
 pub use stonetread_macros::tool;
+#[cfg(feature = "openai-responses")]
+pub use stonetread_model_provider::openai_responses;
 pub use stonetread_model_provider::{OpenAiCompatible, openai, qwen_cloud};
 pub use stonetread_store::MemoryStore;
 #[cfg(feature = "mysql")]

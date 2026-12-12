@@ -8,7 +8,7 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use futures::future::{BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,19 @@ use crate::model::ToolSpec;
 use crate::question::{PostedQuestion, Question};
 
 /// Where a call runs, as SQL's `st_tool_calls.runs_on` spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum RunsOn {
     /// In the server process.
@@ -38,28 +50,31 @@ impl RunsOn {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Server => "server",
-            Self::Client => "client",
-            Self::Toolset => "toolset",
-        }
+        self.into()
     }
 
     /// The value spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "server" => Self::Server,
-            "client" => Self::Client,
-            "toolset" => Self::Toolset,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 }
 
 /// Where a call stands, as SQL's `st_tool_calls.status` spells it (storage.md "tool call이
 /// 어떻게 허용됐는가").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallStatus {
     /// Made by the model; not let through yet.
@@ -92,40 +107,13 @@ impl ToolCallStatus {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::AwaitingApproval => "awaiting_approval",
-            Self::AwaitingClient => "awaiting_client",
-            Self::Approved => "approved",
-            Self::Running => "running",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Rejected => "rejected",
-            Self::Denied => "denied",
-            Self::Cancelled => "cancelled",
-            Self::Expired => "expired",
-            Self::Unknown => "unknown",
-        }
+        self.into()
     }
 
     /// The status spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "pending" => Self::Pending,
-            "awaiting_approval" => Self::AwaitingApproval,
-            "awaiting_client" => Self::AwaitingClient,
-            "approved" => Self::Approved,
-            "running" => Self::Running,
-            "succeeded" => Self::Succeeded,
-            "failed" => Self::Failed,
-            "rejected" => Self::Rejected,
-            "denied" => Self::Denied,
-            "cancelled" => Self::Cancelled,
-            "expired" => Self::Expired,
-            "unknown" => Self::Unknown,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 
     /// Whether nothing more happens to the call: succeeded, failed, rejected, denied,
@@ -145,7 +133,19 @@ impl ToolCallStatus {
 }
 
 /// How a call came to run, as SQL's `st_tool_calls.allowed_by` spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum AllowedBy {
     /// The gates let it through.
@@ -160,22 +160,13 @@ impl AllowedBy {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Gate => "gate",
-            Self::Approval => "approval",
-            Self::Grant => "grant",
-        }
+        self.into()
     }
 
     /// The value spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "gate" => Self::Gate,
-            "approval" => Self::Approval,
-            "grant" => Self::Grant,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 }
 
@@ -308,6 +299,90 @@ impl From<Value> for ToolOutput {
     }
 }
 
+/// The entire argument object of a Rust tool, with its own schema and Serde rules.
+///
+/// Use a single `Input<T>` after the optional context. Derive `serde::Deserialize` and
+/// `schemars::JsonSchema` on the application type `T`. The model sees the fields of `T` at
+/// the root. A gate receives `&T`. Deserialization and defaults must be deterministic:
+/// a gate and its body share one value per attempt, but approval, retry and takeover
+/// rebind the stored arguments on the worker that will run the tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input<T>(pub T);
+
+impl<T: schemars::JsonSchema> Input<T> {
+    fn schema() -> Value {
+        // Inline ordinary fields and let Schemars retain references for recursive types.
+        let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+            .with(|settings| {
+                settings.inline_subschemas = true;
+                settings.meta_schema = None;
+            })
+            .into_generator()
+            .into_root_schema_for::<T>();
+        schema.remove("title");
+        schema.to_value()
+    }
+}
+
+impl<T> std::ops::Deref for Input<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> Input<T> {
+    fn read(value: &Value) -> crate::Result<Self> {
+        // A custom Deserialize or default is application code. Do not unwind through
+        // the run supervisor or include a potentially sensitive panic payload.
+        std::panic::catch_unwind(|| serde_path_to_error::deserialize(value))
+            .map_err(|_| crate::Error::invalid_argument("the tool input deserializer panicked"))?
+            .map(Self)
+            .map_err(|err| {
+                crate::Error::invalid_argument(format!(
+                    "invalid tool input at {}: {}",
+                    err.path(),
+                    err.inner()
+                ))
+            })
+    }
+}
+
+// Schemars marks f32 as a number with the advisory format "float". Serde
+// otherwise rounds large finite JSON numbers to infinity before the gate sees them.
+fn bound_floats(schema: &mut schemars::Schema) {
+    schemars::transform::transform_subschemas(&mut bound_floats, schema);
+    if let Some(fields) = schema.as_object_mut()
+        && fields.get("format").and_then(Value::as_str) == Some("float")
+    {
+        let min = f64::from(f32::MIN);
+        let max = f64::from(f32::MAX);
+        if fields
+            .get("minimum")
+            .is_none_or(|v| v.as_f64().is_some_and(|n| n < min))
+        {
+            fields.insert("minimum".into(), Value::from(min));
+        }
+        if fields
+            .get("maximum")
+            .is_none_or(|v| v.as_f64().is_some_and(|n| n > max))
+        {
+            fields.insert("maximum".into(), Value::from(max));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ArgumentBinding {
+    /// A raw function taking a JSON value.
+    Schema,
+    /// Legacy typed functions (including Python) validate in their own binder.
+    Custom,
+    /// A single Rust input must satisfy both its schema and its Serde type.
+    Input(fn(&Value, &ToolPreparation) -> crate::Result<()>),
+}
+
 type CallFn =
     dyn Fn(ToolContext, Value) -> BoxFuture<'static, ToolResult<ToolOutput>> + Send + Sync;
 type GateFn = dyn Fn(&Value, &ToolContext) -> PermissionDecision + Send + Sync;
@@ -326,7 +401,7 @@ enum ToolKind {
 
 #[derive(Clone)]
 struct ToolInner {
-    bound_arguments: bool,
+    binding: ArgumentBinding,
     argument_validator: Arc<OnceLock<crate::Result<jsonschema::Validator>>>,
     name: String,
     description: String,
@@ -369,6 +444,55 @@ impl ToolBuilder {
         self
     }
 
+    /// Binds the single `Input<T>` of a macro tool, including its typed gate.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn input_function<T, F, Fut>(
+        self,
+        gate: Option<fn(&T, &ToolContext) -> PermissionDecision>,
+        function: F,
+    ) -> Tool
+    where
+        T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
+        F: Fn(ToolContext, Input<T>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ToolResult<ToolOutput>> + Send + 'static,
+    {
+        let call: Arc<CallFn> = Arc::new(move |cx, _| {
+            let input = cx
+                .preparation()
+                .input::<T>()
+                .and_then(|mut slot| slot.take());
+            match input {
+                Some(input) => function(cx, input).boxed(),
+                None => futures::future::ready(Err(ToolError::new("missing prepared tool input")))
+                    .boxed(),
+            }
+        });
+        let mut tool = Tool::new(
+            self.name,
+            self.description,
+            Input::<T>::schema(),
+            ToolKind::Function(call),
+        );
+        Arc::make_mut(&mut tool.inner).binding = ArgumentBinding::Input(|value, preparation| {
+            let input = Input::<T>::read(value)?;
+            preparation
+                .0
+                .set(PreparedArguments::Input(Box::new(Mutex::new(Some(input)))))
+                .map_err(|_| crate::Error::invalid_argument("the tool input was already bound"))
+        });
+        if let Some(gate) = gate {
+            tool = tool.gate(move |_, cx| {
+                let slot = cx.preparation().input::<T>();
+                match slot.as_deref().and_then(Option::as_ref) {
+                    Some(input) => gate(input, cx),
+                    None => PermissionDecision::deny("missing prepared tool input"),
+                }
+            });
+        }
+        tool
+    }
+
     /// The function the tool runs. This ends the builder: `.gate(..)`, `.approval()` and
     /// `.idempotent()` are on the [`Tool`] it returns.
     #[must_use]
@@ -406,7 +530,7 @@ impl Tool {
     fn new(name: String, description: String, input_schema: Value, kind: ToolKind) -> Self {
         Self {
             inner: Arc::new(ToolInner {
-                bound_arguments: false,
+                binding: ArgumentBinding::Schema,
                 argument_validator: Arc::default(),
                 name,
                 description,
@@ -484,21 +608,75 @@ impl Tool {
     #[doc(hidden)]
     #[must_use]
     pub fn with_typed_arguments(mut self) -> Self {
-        Arc::make_mut(&mut self.inner).bound_arguments = true;
+        Arc::make_mut(&mut self.inner).binding = ArgumentBinding::Custom;
         self
     }
 
-    /// Checks raw function arguments before calling application code. Typed tools
-    /// apply their binder's validation and default-value rules.
-    pub fn check_arguments(&self, arguments: &Value) -> crate::Result<()> {
-        if self.inner.bound_arguments || !matches!(self.inner.kind, ToolKind::Function(_)) {
+    fn validator(&self) -> crate::Result<&jsonschema::Validator> {
+        self.inner
+            .argument_validator
+            .get_or_init(|| {
+                if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+                    // Preserve the published schema and its snapshot for approval rechecks.
+                    let mut schema = schemars::Schema::try_from(self.input_schema().clone())
+                        .map_err(|_| crate::Error::invalid_argument("invalid tool input schema"))?;
+                    bound_floats(&mut schema);
+                    return crate::limits::compile_schema(schema.as_value());
+                }
+                crate::limits::compile_schema(self.input_schema())
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Reject invalid generated schemas at registration. A hand-written schema retains its
+    /// existing lazy compilation behavior.
+    pub(crate) fn check_input_schema(&self) -> crate::Result<()> {
+        if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+            self.validator()?;
+        }
+        Ok(())
+    }
+
+    fn check_schema(&self, arguments: &Value) -> crate::Result<()> {
+        if matches!(self.inner.binding, ArgumentBinding::Custom)
+            || !matches!(self.inner.kind, ToolKind::Function(_))
+        {
             return Ok(());
         }
-        let compiled = self
-            .inner
-            .argument_validator
-            .get_or_init(|| crate::limits::compile_schema(self.input_schema()));
-        crate::limits::check_compiled_schema(compiled.as_ref().map_err(Clone::clone)?, arguments)
+        crate::limits::check_compiled_schema(self.validator()?, arguments)
+    }
+
+    /// Checks arguments before the engine asks for approval. `Input<T>` must match its
+    /// schema and deserialize, even for an approval-only tool without a gate.
+    pub fn check_arguments(&self, arguments: &Value) -> crate::Result<()> {
+        if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+            return self.prepare_arguments(arguments, &ToolPreparation::default());
+        }
+        self.check_schema(arguments)
+    }
+
+    /// Bind one attempt before asking for permission. A resumed call gets a fresh slot.
+    #[doc(hidden)]
+    pub fn prepare_arguments(
+        &self,
+        arguments: &Value,
+        preparation: &ToolPreparation,
+    ) -> crate::Result<()> {
+        self.check_schema(arguments)?;
+        if let ArgumentBinding::Input(bind) = self.inner.binding {
+            bind(arguments, preparation)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_arguments(&self, arguments: &Value, cx: &ToolContext) -> crate::Result<()> {
+        if matches!(self.inner.binding, ArgumentBinding::Input(_))
+            && matches!(cx.preparation().0.get(), Some(PreparedArguments::Input(_)))
+        {
+            return Ok(());
+        }
+        self.prepare_arguments(arguments, cx.preparation())
     }
 
     /// Whether it may be run again once when its result is unknown.
@@ -528,7 +706,17 @@ impl Tool {
     /// approval, then open; on a tie the `gate` function's answer is kept.
     #[must_use]
     pub fn check(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
-        if let Err(error) = self.check_arguments(arguments) {
+        if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+            return self.check_for_attempt(arguments, &cx.without_preparation());
+        }
+        self.check_for_attempt(arguments, cx)
+    }
+
+    /// Use the engine's binding when present, or validate again after resumption.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn check_for_attempt(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
+        if let Err(error) = self.ensure_arguments(arguments, cx) {
             return PermissionDecision::deny(error.message());
         }
         let from_gate = self
@@ -556,7 +744,22 @@ impl Tool {
         cx: ToolContext,
         arguments: Value,
     ) -> BoxFuture<'static, ToolResult<ToolOutput>> {
-        if let Err(error) = self.check_arguments(&arguments) {
+        let cx = if matches!(self.inner.binding, ArgumentBinding::Input(_)) {
+            cx.without_preparation()
+        } else {
+            cx
+        };
+        self.call_for_attempt(cx, arguments)
+    }
+
+    /// Consume the same input that the engine checked for this attempt.
+    #[doc(hidden)]
+    pub fn call_for_attempt(
+        &self,
+        cx: ToolContext,
+        arguments: Value,
+    ) -> BoxFuture<'static, ToolResult<ToolOutput>> {
+        if let Err(error) = self.ensure_arguments(&arguments, &cx) {
             return futures::future::ready(Err(ToolError::new(error.message()))).boxed();
         }
         match &self.inner.kind {
@@ -759,16 +962,30 @@ pub struct ToolContext {
 #[derive(Clone, Default)]
 pub struct ToolPreparation(Arc<OnceLock<PreparedArguments>>);
 
-struct PreparedArguments {
-    value: Box<dyn Any + Send + Sync>,
-    fingerprint: String,
+enum PreparedArguments {
+    // Input<T> belongs to one attempt. A Mutex lets a gate borrow a Send-only
+    // type synchronously and the body later take ownership without a clone.
+    Input(Box<dyn Any + Send + Sync>),
+    Adapter {
+        value: Box<dyn Any + Send + Sync>,
+        fingerprint: String,
+    },
 }
 
 impl ToolPreparation {
+    fn input<T: Send + 'static>(&self) -> Option<MutexGuard<'_, Option<Input<T>>>> {
+        let PreparedArguments::Input(slot) = self.0.get()? else {
+            return None;
+        };
+        slot.downcast_ref::<Mutex<Option<Input<T>>>>()?
+            .try_lock()
+            .ok()
+    }
+
     /// Store the arguments and their fingerprint once.
     pub fn set<T: Any + Send + Sync>(&self, value: T, fingerprint: String) -> bool {
         self.0
-            .set(PreparedArguments {
+            .set(PreparedArguments::Adapter {
                 value: Box::new(value),
                 fingerprint,
             })
@@ -778,13 +995,19 @@ impl ToolPreparation {
     /// The particular arguments the gate checked.
     #[must_use]
     pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.0.get()?.value.downcast_ref()
+        let PreparedArguments::Adapter { value, .. } = self.0.get()? else {
+            return None;
+        };
+        value.downcast_ref()
     }
 
     /// The durable fingerprint of the checked arguments.
     #[must_use]
     pub fn fingerprint(&self) -> Option<&str> {
-        self.0.get().map(|prepared| prepared.fingerprint.as_str())
+        let PreparedArguments::Adapter { fingerprint, .. } = self.0.get()? else {
+            return None;
+        };
+        Some(fingerprint)
     }
 }
 

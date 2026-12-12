@@ -471,7 +471,19 @@ pub struct CompactionRecord {
 }
 
 /// Why a model was called, as SQL's `st_model_calls.purpose` spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum ModelCallPurpose {
     /// A step of the agent loop.
@@ -486,22 +498,13 @@ impl ModelCallPurpose {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Step => "step",
-            Self::Compaction => "compaction",
-            Self::RunSummary => "run_summary",
-        }
+        self.into()
     }
 
     /// The purpose spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "step" => Self::Step,
-            "compaction" => Self::Compaction,
-            "run_summary" => Self::RunSummary,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 }
 
@@ -843,6 +846,8 @@ pub struct InputOutcome {
 /// What to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelTarget {
+    /// The currently active run of one plan, resolved under the scope lock.
+    Dispatch(ExecutionScope, MessageId),
     /// One run.
     Run(RunRef),
     /// Every run of a thread.
@@ -1152,7 +1157,8 @@ pub struct NewCompaction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunFinish {
     /// Succeeded, Interrupted, Failed or Cancelled. An `Interrupted` finish of a run whose
-    /// stop has been asked for is written as `Cancelled` (F1).
+    /// stop has been asked for is written as `Cancelled`. The same applies to a stopped
+    /// dispatch run succeeding with new client tool questions (F1).
     pub status: RunStatus,
     /// With Failed.
     pub error: Option<Error>,
@@ -1330,7 +1336,9 @@ pub trait Store: Send + Sync + 'static {
     ///   A retry in the same scope returns the existing run only if the admission matches.
     ///   Message delivery IDs do not affect that comparison. A changed admission is
     ///   `INVALID_ARGUMENT`, with nothing stored.
-    /// - **R3.** A conversation has at most one queued run per agent and requester. A second request
+    /// - **R3.** A conversation has at most one ordinary queued run per agent and requester.
+    ///   Each dispatch has its own queue with at most one reservation. Dispatch reservations
+    ///   do not absorb ordinary requests or merge with them at a step. A second ordinary request
     ///   for the same three is `Absorbed`: no new queued run; its picked skills are added to
     ///   the queued run's (no duplicates); its `starts_after`, when it has one, replaces the
     ///   queued run's, unless the queued run has `continues`, in which case it is dropped. A
@@ -1419,7 +1427,9 @@ pub trait Store: Send + Sync + 'static {
     ///   The plan's events are appended inside the run in progress (`run_id` of that run) or as
     ///   a wrapping run (`run_id` NULL). W5 holds.
     /// - **C1.** An answer to a blocking question (and a client tool result) picks the run
-    ///   that carries the stopped step on: the queued run of the asking agent whose requester
+    ///   that carries the stopped step on. A dispatch step picks or creates its own carrier,
+    ///   retaining its `dispatch_id` and waiting for every blocking question to close. An
+    ///   ordinary step picks the queued run of the asking agent whose requester
     ///   is the asking run's; if there is none, a new queued run with `continues` = the asking
     ///   run, the asking run's requester and request (the requester's display name,
     ///   `StoredRunRequest::requested_by_name`, comes with it) with `client_tools: None`: the
@@ -1437,7 +1447,10 @@ pub trait Store: Send + Sync + 'static {
     ///   else a new queued run as in C1, with the asking run's requester and request,
     ///   `requested_by_name` included, and `client_tools: None`; `ThreadInput::client_tools`
     ///   applies to a queued reader as in C1 (a running one is not changed). A run for another
-    ///   requester never reads it.
+    ///   requester never reads it. A dispatch step awaiting a blocking answer or with a
+    ///   queued carrier of its own uses that same carrier for the non-blocking reply (C1),
+    ///   in either answer order. A late reply cannot reopen a finished step. Any ordinary
+    ///   reader created for it carries no `dispatch_id`.
     /// - **C4.** The run that carries a stopped step on, or reads an answer, is picked or made
     ///   in the transaction that leaves it owed: this one (C1, C3), `expire_question` (X2), or
     ///   `finish_run` (F3). There is no sweep that makes one later.
@@ -1447,6 +1460,48 @@ pub trait Store: Send + Sync + 'static {
         input: ThreadInput,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, InputOutcome>;
+
+    /// Store answers, client results and an independent plan per newly added ordinary message.
+    /// Routes are resolved by the application before acquiring the scope lock. Apply the
+    /// input rules (A1–A10 and C1–C4) and reserve a first run for each new ordinary message
+    /// in the same transaction. Already stored messages create no reservation. A missing
+    /// route for a new ordinary message rolls back the whole input.
+    fn dispatch_input<'a>(
+        &'a self,
+        _input: ThreadInput,
+        _routes: BTreeMap<MessageId, crate::DispatchPlan>,
+        _events: EventPlan<'a>,
+    ) -> StoreFuture<'a, InputOutcome> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support dispatch input",
+            ))
+        })
+    }
+
+    /// Atomically store one ordinary user message, its plan and first run. Repeating the
+    /// message ID with the same author ID, content, metadata and plan returns the existing
+    /// snapshot without a new reservation. A conflicting retry is `INVALID_ARGUMENT`.
+    /// Each later step is reserved only after its predecessor and its carriers succeed.
+    fn record_dispatch<'a>(
+        &'a self,
+        _thread: &'a crate::ThreadId,
+        _message: Message,
+        _dispatch: crate::DispatchPlan,
+        _events: EventPlan<'a>,
+    ) -> StoreFuture<'a, crate::DispatchAdmission> {
+        Box::pin(async { Err(Error::invalid_argument("store does not support dispatch")) })
+    }
+    /// Read a committed plan by thread and message ID without starting any work. A missing
+    /// plan is `INVALID_ARGUMENT`. A deleted thread is `THREAD_DELETED`; an archived thread
+    /// with unfinished work that still needs to start is `THREAD_ARCHIVED`.
+    fn dispatch_snapshot<'a>(
+        &'a self,
+        _thread: &'a crate::ThreadId,
+        _message: &'a MessageId,
+    ) -> StoreFuture<'a, crate::DispatchSnapshot> {
+        Box::pin(async { Err(Error::invalid_argument("store does not support dispatch")) })
+    }
 
     /// Admits one external message and its response reservation in a single transaction.
     /// A replay in the same conversation and source returns the original receipt. Reusing
@@ -1483,7 +1538,8 @@ pub trait Store: Send + Sync + 'static {
     ///   become `cancelled`, and so does the call of every blocking question it closes,
     ///   whichever run made the call. A stop reaches the step: `cancel(Run(r))` is applied to
     ///   `r`, to the run `r` continues, and to every run that continues `r`, one level each way
-    ///   and no further. So stopping a carrier cancels the asking run's approved calls and
+    ///   for ordinary runs. Cancelling an active dispatch also cancels its queued carrier
+    ///   after a partial answer. Stopping a carrier cancels the asking run's approved calls and
     ///   closes its other pending questions, and stopping the asking run stops its carrier.
     ///   `cancel(Run)` of a `merged` run is applied to the run it was merged into, followed
     ///   through `merged_into` to its end, and reaches the step from there. `cancel(Thread)` is
@@ -1520,7 +1576,9 @@ pub trait Store: Send + Sync + 'static {
     ///   any other kind. Otherwise the call is left alone (the call of a question that does not
     ///   wait, among others). If the question `gates_call`, the run that carries on is picked
     ///   as in C1 (a new one inherits the asking run's request, `requested_by_name` included,
-    ///   with `client_tools: None`) and returned.
+    ///   with `client_tools: None`) and returned. If the last blocking question of a
+    ///   dispatch step expires without gating a call, an already reserved carrier becomes
+    ///   ready. Without such a carrier the dispatch fails.
     /// - **X3.** Closed questions are told through the `plan` (`news`: `Closed`), called only
     ///   when a question was closed (once per try of the transaction, its result used at most
     ///   once), and F5 applies.
@@ -1546,7 +1604,8 @@ pub trait Store: Send + Sync + 'static {
     ///   none. It is `None` only for a run that never started. It sets `failed_attempts` to 0
     ///   and clears the handed-over mark (O8).
     /// - **O2.** A thread has at most one running run. A second `start_run` in the thread is
-    ///   `NotStartable(ThreadBusy)`, whichever process asks.
+    ///   `NotStartable(ThreadBusy)`, whichever process asks. A queued dispatch run must
+    ///   also be the current ready step of its plan.
     /// - **O3.** A run does not start while its agent has a pending blocking question in the
     ///   thread (`AgentWaitsForAnswer`); another agent's run starts.
     /// - **O4.** A run with `starts_after` does not start (`WaitsForRun`) while that run is
@@ -1556,7 +1615,8 @@ pub trait Store: Send + Sync + 'static {
     /// - `start_run` answers with the first of these that holds, in this order: the run (or
     ///   its thread) does not exist (W7, `RUN_NOT_FOUND`); it is not queued (`NotQueued`); its
     ///   thread is archived or deleted (K5, `ThreadClosed`); O2 (`ThreadBusy`); O3
-    ///   (`AgentWaitsForAnswer`); O4 (`WaitsForRun`).
+    ///   (`AgentWaitsForAnswer`); a dispatch reservation outside the ready step
+    ///   (`NotQueued`); O4 (`WaitsForRun`).
     fn start_run<'a>(
         &'a self,
         run: &'a RunRef,
@@ -1813,11 +1873,12 @@ pub trait Store: Send + Sync + 'static {
     ///   `INVALID_ARGUMENT`.
     ///
     ///   An `Interrupted` finish of a run whose `cancel_requested_at` is set, as read in this
-    ///   transaction, is written as `Cancelled`. Its `questions` are not stored. Each call a
+    ///   transaction, is written as `Cancelled`. The same applies to a stopped dispatch run
+    ///   finishing with `Succeeded` and new client tool questions. This keeps a cancelled
+    ///   plan from reopening. Its `questions` are not stored. Each call a
     ///   dropped question names (`NewQuestion::tool_call`; the call is `pending` or `unknown`)
     ///   becomes `cancelled`. `error` and `summary` are not written. Everything else of the
-    ///   finish is written as given. Any other finish is written as given. This is the one
-    ///   case where the store writes a finish differently from what it was given; the plan's
+    ///   finish is written as given. All other finishes are written as given. The plan's
     ///   `finished_status` and `RunFinished::run` show the status written.
     /// - **F2.** A new blocking question with a tool call moves that call to `awaiting_client`
     ///   (kind `ClientTool`) or `awaiting_approval` (any other kind), from `pending` or
@@ -1853,8 +1914,8 @@ pub trait Store: Send + Sync + 'static {
     /// Queued runs that could start now: a run that carries a stopped step on first, then
     /// oldest first.
     ///
-    /// - **O9.** `startable_runs` lists a run only if O2, O3, O4 and K5 allow it; runs with
-    ///   `continues` come first, then oldest first.
+    /// - **O9.** `startable_runs` lists a run only if O2, O3, O4 and K5 allow it, including
+    ///   the ready-step check for dispatches. Runs with `continues` come first, then oldest first.
     fn startable_runs(&self, limit: u32) -> StoreFuture<'_, Vec<RunRef>>;
 
     /// Running runs whose lease passed more than `grace` ago (O6 checks again).
@@ -2441,6 +2502,7 @@ mod tests {
                 through_seq: None,
                 run: None,
                 roles: Vec::new(),
+                context_for: None,
                 visible_only: false,
                 limit: None,
             }
@@ -2684,6 +2746,7 @@ mod tests {
                 through_seq: Some(9),
                 run: Some(RunId::from("r-1")),
                 roles: vec![Role::User, Role::Assistant],
+                context_for: None,
                 visible_only: true,
                 limit: Some(20),
             }

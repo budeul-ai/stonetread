@@ -4,7 +4,6 @@
 
 use sqlx::Executor;
 use std::borrow::Cow;
-use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 use sqlx::migrate::{Migrate, MigrateError, Migration, MigrationType, Migrator};
@@ -65,6 +64,11 @@ async fn apply_locked(conn: &mut MySqlConnection) -> std::result::Result<(), Mig
             "unread question index",
             include_str!("../../migrations/0006_unread_question_index.sql"),
         ),
+        migration(
+            7,
+            "dispatch",
+            include_str!("../../migrations/0007_dispatch.sql"),
+        ),
     ];
     let history: Vec<(i64, Vec<u8>, bool)> =
         sqlx::query_as("SELECT version, checksum, success FROM st_migrations ORDER BY version")
@@ -75,7 +79,7 @@ async fn apply_locked(conn: &mut MySqlConnection) -> std::result::Result<(), Mig
             .get_mut(index)
             .filter(|entry| entry.version == *version)
             .ok_or(MigrateError::VersionMissing(*version))?;
-        if *version == 1 && *success && hex(checksum) == DRAFT_CHECKSUM {
+        if *version == 1 && *success && hex::encode(checksum) == DRAFT_CHECKSUM {
             if !history.iter().any(|(n, _, ok)| *n == 2 && *ok) {
                 verify_draft(conn).await?;
             }
@@ -87,7 +91,7 @@ async fn apply_locked(conn: &mut MySqlConnection) -> std::result::Result<(), Mig
     // MySQL schema changes commit individually. Only an intact preceding history and the
     // exact resumable migration at its head can complete an interrupted DDL batch.
     if let Some((version, _, false)) = history.last()
-        && matches!(version, 2 | 4..=6)
+        && matches!(version, 2 | 4..=7)
         && history[..history.len() - 1].iter().all(|(_, _, ok)| *ok)
     {
         let migration = &migrations[history.len() - 1];
@@ -99,14 +103,6 @@ async fn apply_locked(conn: &mut MySqlConnection) -> std::result::Result<(), Mig
     migrator.dangerous_set_table_name(MIGRATIONS_TABLE);
     migrator.set_locking(false);
     migrator.run_direct(None, conn, false).await
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
 }
 
 // SHOW CREATE TABLE on the pre-release schema, including columns, keys, collations,
@@ -172,7 +168,7 @@ async fn verify_draft(conn: &mut MySqlConnection) -> std::result::Result<(), Mig
         if table == "st_grants" {
             ddl = ddl.replace("_ascii''", "_utf8mb4''");
         }
-        if hex(&Sha256::digest(ddl.as_bytes())) != expected {
+        if hex::encode(Sha256::digest(ddl.as_bytes())) != expected {
             return Err(MigrateError::Source(
                 format!("unrecognized pre-release schema for table {table}").into(),
             ));

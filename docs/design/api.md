@@ -2,6 +2,11 @@
 
 두 SDK는 같은 `Engine`과 저장 형식을 사용한다. 이 페이지에서 호출 이름, 반환값, 기본 설정과 오류를 찾을 수 있다. 실행할 코드는 [Components](../components/index.mdx)에서 언어 탭을 선택한다. Rust 타입과 trait의 전체 시그니처는 저장소 루트에서 `cargo doc -p stonetread --all-features --open`으로 확인한다. Python 시그니처와 예제는 [Python API 레퍼런스](python-api.html)에 있다.
 
+
+## 순차 실행 계획
+
+[DispatchPlan](multi-agent.md)은 메시지와 실행 순서를 함께 저장한다. `dispatch`로 시작하고 `dispatch_handle`로 다시 연다. `wait`는 입력을 기다리는 중에도 반환하고 `cancel`은 후속 단계까지 중단한다. 화면 요청에는 메시지별로 계획을 지정하는 `dispatch_agui`를 사용한다.
+
 ## Runtime
 
 앱이 시작할 때 `Store`, `ModelProvider`와 `Agent` 또는 `AgentResolver`를 등록하고 `Runtime`을 시작한다. Rust에서는 `Runtime::builder().build().await?`, Python에서는 `async with Runtime(...) as runtime`을 쓴다. 고정 agent는 Rust의 `.agent(agent)` 또는 Python의 `agents=[agent]`로 등록한다.
@@ -40,7 +45,7 @@ assert_eq!(first.message_seq, retry.message_seq);
 
 ### 공개 답변 이어 읽기 (Rust)
 
-완성된 공개 답변만 읽는 소비자는 `read_output_page(&thread, cursor.as_ref(), 50)`를 호출한다. 첫 호출의 `cursor`는 `None`이다. 한 페이지를 처리한 뒤 그 페이지의 `cursor`를 저장한다. `cursor.has_more()`가 참이면 현재 구간을 이어 읽고, 거짓이면 같은 커서로 나중에 추가된 답변을 조회한다. 페이지 크기는 검사하는 메시지 순번의 수이므로 결과가 비어 있어도 다음 페이지가 있을 수 있다. 커서는 대화별로 관리하고 호출 권한은 호스트가 확인한다.
+저장된 공개 assistant 메시지 본문을 읽는 소비자는 `read_output_page(&thread, cursor.as_ref(), 50)`를 호출한다. 첫 호출의 `cursor`는 `None`이다. 한 페이지를 처리한 뒤 그 페이지의 `cursor`를 저장한다. `cursor.has_more()`가 참이면 현재 구간을 이어 읽고, 거짓이면 같은 커서로 나중에 추가된 답변을 조회한다. 페이지 크기는 검사하는 메시지 순번의 수이므로 결과가 비어 있어도 다음 페이지가 있을 수 있다. 커서는 대화별로 관리하고 호출 권한은 호스트가 확인한다.
 
 ### AG-UI 요청 받기
 
@@ -55,7 +60,7 @@ assert_eq!(first.message_seq, retry.message_seq);
 | 마지막 이벤트 순번 조회 | `last_event_seq(&thread)` | `last_event_seq(thread)` |
 | 여러 대화의 변경 알림 받기 | `watch(threads)` | `await runtime.watch(threads).open()` |
 
-`respond`는 새 사용자 메시지와 응답 run의 예약을 같은 트랜잭션에 기록한다. 이미 접수된 메시지 ID를 재전송하면 입력을 다시 저장하거나 새 응답 run을 추가하지 않는다. `receive`는 접수 결과 `Received`를 반환한다. 앱은 새 메시지를 보고 응답할 agent를 선택하고, 클라이언트 도구 목록을 해당 run에 전달한다. 승인 답이나 브라우저 도구 결과가 이어가는 실행은 접수 결과에 포함될 수 있다. [원자적 접수](atomic-respond.md) · [HTTP 서버 예제](../examples/server.md)
+`respond`는 새 사용자 메시지와 응답 run의 예약을 같은 트랜잭션에 기록한다. 이미 접수된 메시지 ID를 재전송하면 입력을 다시 저장하거나 새 응답 run을 추가하지 않는다. `receive`는 접수 결과 `Received`를 반환한다. 앱은 새 메시지를 보고 응답할 agent를 선택하고, 클라이언트 도구 목록을 해당 run에 전달한다. 승인 답이나 브라우저 도구 결과가 이어가는 실행은 접수 결과에 포함될 수 있다. [원자적 접수](runtime.md#respond의-입력-접수와-run-예약) · [HTTP 서버 예제](../examples/server.md)
 
 ### 조회와 관리
 

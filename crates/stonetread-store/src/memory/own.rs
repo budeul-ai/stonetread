@@ -25,6 +25,9 @@ pub(super) fn start_run(
         if let Some(why) = tx.rows.why_not_startable(record) {
             return Ok(StartOutcome::NotStartable(why));
         }
+        if let Some(id) = record.request.dispatch_id.clone() {
+            super::dispatch::change(tx, &id, &run.run_id, crate::dispatch::Change::Start)?;
+        }
         // O1: where the run's events begin, whether the start writes one or not.
         let first_event_seq = tx.rows.last_event_seq + 1;
         tx.append_events(Some(&run.run_id), start.run_started);

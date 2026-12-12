@@ -8,6 +8,31 @@ StoneTread는 일반 CPython 3.14 이상과 free-threaded CPython 3.14t 이상�
 - 실행한 서버 도구의 결과 본문은 도구가 반환한 값이다. `Message`와 `StoredMessage`에는 승인 출처 `allowed_by`, `approved_by`가 따로 있다. `ScriptedProvider`의 요청을 읽으면 프레임워크가 넣은 메시지의 종류를 `testing.ChatMessage.framework`에서 확인할 수 있다.
 - 시각은 UTC 시간대가 있는 `datetime`이다. 선택값이 없으면 `None`을 받으며, 대화 스냅숏의 AG-UI 키는 camelCase다. [UTC 시각과 정밀도](timestamps.md)
 
+## 외부 입력 접수와 공개 답변
+
+메신저가 같은 이벤트를 재전송해도 같은 출처와 키를 사용하면 최초 접수 순번을 돌려준다. 재시도 시 본문, 작성자 ID, Agent도 유지한다. 실행이 다른 Run으로 합쳐졌다면 `accepted.run`은 현재 처리하는 Run을 가리킨다.
+
+```python
+from dataclasses import asdict
+from stonetread import ExternalMessage, OutputCursor
+
+event = ExternalMessage("inbox", "event-108", "오늘 할 일을 알려 줘")
+accepted = await runtime.accept_message("room", "assistant", event, by="user:sam")
+result = await accepted.run.wait()
+
+cursor = OutputCursor(**saved_cursor) if saved_cursor else None
+while True:
+    page = await runtime.read_output_page("room", cursor, scan_limit=20)
+    await save_page(page.messages, asdict(page.cursor))
+    cursor = page.cursor
+    if not cursor.has_more():
+        break
+```
+
+`saved_cursor`와 `save_page`는 앱에서 제공한다. 빈 페이지도 조회 위치가 전진할 수 있으므로 커서를 저장한다. 공개 출력은 대화 전체에 대한 결과이며 도구 호출의 진행 문구도 담을 수 있다. `has_more()`는 현재 구간에 남은 순번이 있는지 알려준다. 새 메시지는 구간을 끝낸 커서로 다시 조회한다.
+
+화면에 이미 구독이 열려 있다면 단일 Agent에는 `await runtime.accept_agui(thread, agent, request, by=author)`로 입력만 접수할 수 있다. 멀티 Agent는 메시지별 실행 계획을 `dispatch_agui`에 전달한다. 완료 알림을 처리할 때 `await runtime.dispatch_for_run(RunRef(thread_id, run_id))`로 해당 계획을 확인하면 앱이 같은 후속 Agent를 다시 예약하는 일을 피할 수 있다.
+
 ## 구독과 재접속
 
 `subscribe()`, `sse()`, `watch()`는 구독 등록을 예약한다. ASGI 핸들러는 `await stream.open()`으로 등록을 끝낸 뒤 응답 헤더를 보낼 수 있다. 서버 예제는 삭제된 대화의 등록 오류(`THREAD_DELETED`)를 HTTP 410으로, 종료 중인 Runtime의 오류(`SHUT_DOWN`)를 503으로 반환한다. 커서가 이미 정리된 이벤트를 가리키면 서버는 현재 대화 상태로 다시 합류하는 프레임을 보낸다. 첫 읽기와 여러 `open()`은 같은 등록 작업을 기다린다. 소비를 끝내면 `aclose()`로 구독을 닫는다.
@@ -23,7 +48,7 @@ async def events(thread: str, request: Request, after: int | None = None) -> Str
 
 [전체 코드](../../examples/handbook/python/streaming-server.py)
 
-단일 agent에 새 메시지를 보내는 `await runtime.respond(...)`는 이미 열린 구독을 반환한다. 반환된 스트림을 호출한 loop에서 읽거나 SSE로 변환하고 닫는다. [HTTP 서버에 붙이기](../examples/server.md) · [원자적 접수](atomic-respond.md)
+단일 agent에 새 메시지를 보내는 `await runtime.respond(...)`는 이미 열린 구독을 반환한다. 반환된 스트림을 호출한 loop에서 읽거나 SSE로 변환하고 닫는다. [HTTP 서버에 붙이기](../examples/server.md) · [원자적 접수](runtime.md#respond의-입력-접수와-run-예약)
 
 ## 콜백과 수명
 

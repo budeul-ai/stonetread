@@ -4,8 +4,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-# Remove when rmcp's dependency paths to chrono are gone.
 ignore = [
+  # The optional HF backend pins tokenizers 0.23.2. Its stable line still uses
+  # paste at compile time. Remove this entry when a compatible release drops it.
+  { id = "RUSTSEC-2024-0436", reason = "tokenizers 0.23.2 requires the unmaintained paste proc macro" },
+  # Remove when rmcp's dependency paths to chrono are gone.
   { id = "RUSTSEC-2026-0543", reason = "rmcp still depends on the unmaintained chrono crate" },
 ]
 

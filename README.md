@@ -8,6 +8,8 @@ StoneTread는 Rust와 Python에서 대화형 agent와 독립 작업을 실행하
 | 만들려는 것 | 시작하는 곳 |
 | --- | --- |
 | API 키 없이 첫 agent와 도구를 실행하는 앱 | [빠른 시작](docs/examples/quickstart.md) |
+| 검색 성공 뒤 요약하고 재시작 후에도 결과를 찾는 앱 | [멀티 Agent 실행 계획](docs/design/multi-agent.md) |
+| 모델 제공자, 토크나이저, 캐시와 OpenTelemetry 선택 | [오픈소스 적용 범위](docs/design/open-source.md) |
 | 같은 작업을 Rust와 Python으로 구현하는 방법 | [Components](docs/components/index.mdx) |
 | 대화 없이 원자료로 위키 초안을 작성하고 작업 ID로 재접속하는 앱 | [독립 실행 예제](docs/examples/memory.md#대화-없이-위키-초안-만들기) |
 | 여러 화면이 같은 대화를 보고 재접속할 수 있는 HTTP 서버 | [AG-UI 서버 예제](docs/examples/server.md) |
@@ -35,3 +37,23 @@ pnpm -C docs start
 
 브라우저에서 [127.0.0.1:3000](http://127.0.0.1:3000)을 연다. 정적 사이트를 빌드하려면
 `pnpm -C docs build`를 실행한다.
+
+## 변경 범위에 맞춰 테스트하기
+
+로컬에서는 수정한 크레이트와 동작을 먼저 확인한다. 예를 들어 실행 계획을 바꾸면
+`cargo test --locked -p stonetread --test dispatch`로 메모리 경로를 검증할 수 있다.
+
+저장 형식, 마이그레이션, 예약·취소·병합·인계를 변경했다면 [로컬 MySQL](compose.yaml)을
+시작하고 준비된 뒤 관련 테스트를 실제 DB에서도 실행한다. 아래 명령은 기본 포트와
+개발용 계정을 사용한다. 각 테스트가 데이터베이스를 만들고 삭제하므로 전용 서버를 사용한다.
+
+```sh
+podman compose up -d mysql
+export STONETREAD_TEST_MYSQL_URL="mysql://root:stonetread-root@127.0.0.1:${STONETREAD_MYSQL_PORT:-3316}"
+export STONETREAD_REQUIRE_MYSQL=1
+cargo test --locked -p stonetread --test dispatch
+cargo test --locked -p stonetread-store --test mysql_upgrade
+```
+
+PR에서는 [CI](.github/workflows/ci.yml)가 Store와 나머지 Rust 테스트를 병렬로 실행한다.
+간헐적인 동시성 문제는 [Soak](.github/workflows/soak.yml)에서 수동으로 반복 검증할 수 있다.

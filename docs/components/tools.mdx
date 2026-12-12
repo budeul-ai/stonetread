@@ -49,6 +49,48 @@ def room_capacity(ctx: ToolContext, room: str) -> str:
 </TabItem>
 </Tabs>
 
+## Rust에서 구조체를 도구 입력으로 사용하기
+
+중첩 구조체나 Enum, 기본값, 범위 제한이 필요하면 `serde`의 `derive` 기능과 `schemars`를 앱 의존성에 추가한다. `Input<T>`가 입력 객체 전체를 받으므로 `ToolContext`를 제외한 다른 인자와 함께 쓰지 않는다. 모델은 `{"seats": 6}`을 보내고 `limit`을 생략하면 2가 적용된다.
+
+```rust
+use schemars::JsonSchema;
+use serde::Deserialize;
+use stonetread::prelude::*;
+
+fn default_limit() -> u8 {
+    2
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Rooms {
+    /// 필요한 최소 좌석 수.
+    #[schemars(range(min = 1, max = 20))]
+    seats: u8,
+    /// 보여 줄 회의실 수.
+    #[serde(default = "default_limit")]
+    #[schemars(range(min = 1, max = 5))]
+    limit: u8,
+}
+
+/// 인원에 맞는 회의실을 찾는다.
+#[tool(idempotent)]
+async fn find_rooms(Input(filter): Input<Rooms>) -> ToolResult<String> {
+    let rooms = [("단풍", 4), ("소나무", 8), ("느티", 12)];
+    Ok(rooms.iter()
+        .filter(|(_, seats)| *seats >= filter.seats)
+        .take(usize::from(filter.limit))
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+```
+
+[전체 코드](../../examples/handbook/src/bin/tool-input.rs)
+
+`Agent::build()`가 입력 스키마를 한 번 컴파일한다. 호출 시 스키마 제약과 Serde 변환을 둘 다 확인한다. 예제에서 모델이 `limit`을 8로 보내면 도구를 실행하기 전에 `/limit`이 포함된 오류를 받는다. `#[tool(gate = check)]`의 `check`는 `&Rooms`와 `&ToolContext`를 받는다. 재개할 때도 같은 값으로 검사할 수 있도록 기본값과 변환 함수는 항상 같은 입력에 같은 결과를 반환해야 한다. 추가 필드는 각 구조체의 `#[serde(deny_unknown_fields)]`로 거절할 수 있다.
+
 ## ToolContext에서 읽을 수 있는 값
 
 | 용도 | Rust의 `ToolContext` | Python의 `ToolContext` |

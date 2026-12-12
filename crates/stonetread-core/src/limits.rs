@@ -143,10 +143,29 @@ pub(crate) fn check_compiled_schema(
     value: &Value,
 ) -> Result<()> {
     validator.validate(value).map_err(|error| {
-        Error::invalid_argument(format!(
+        use jsonschema::error::ValidationErrorKind;
+        // The validator points at the parent object for extra or missing properties.
+        // Include the field without returning the input value in the model's error.
+        let field = match error.kind() {
+            ValidationErrorKind::AdditionalProperties { unexpected } => {
+                unexpected.first().map(String::as_str)
+            }
+            ValidationErrorKind::Required { property } => property.as_str(),
+            _ => None,
+        };
+        let parent = error.instance_path();
+        let path = field.map(|key| parent.join(key));
+        let path = path.as_ref().unwrap_or(parent);
+        let mut reason = format!(
             "the value does not match the declared schema at {}",
             error.schema_path()
-        ))
+        );
+        if !path.is_empty() {
+            reason.push_str(" (input ");
+            reason.push_str(path.as_str());
+            reason.push(')');
+        }
+        Error::invalid_argument(reason)
     })
 }
 

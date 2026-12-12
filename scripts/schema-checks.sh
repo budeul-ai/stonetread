@@ -31,8 +31,8 @@ dup="$(grep -c '^ERROR 1062' <<<"$out" || true)"
 chk="$(grep -c '^ERROR 3819' <<<"$out" || true)"
 
 echo "tables: $tables, statements that failed: $errors (1062: $dup, 3819: $chk)"
-if [[ "$tables" != 12 || "$errors" != 11 || "$dup" != 9 || "$chk" != 2 ]]; then
+if [[ "$tables" != 13 || "$errors" != 11 || "$dup" != 9 || "$chk" != 2 ]]; then
   echo "$out" | grep '^ERROR' >&2 || true
-  echo "expected 12 tables and 11 failing statements (nine 1062, two 3819)" >&2
+  echo "expected 13 tables and 11 failing statements (nine 1062, two 3819)" >&2
   exit 1
 fi

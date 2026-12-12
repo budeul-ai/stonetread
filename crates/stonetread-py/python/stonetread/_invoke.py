@@ -122,22 +122,49 @@ async def awaited(awaitable: Any) -> Any:
     return await awaitable
 
 
-def resolve(loop: asyncio.AbstractEventLoop, future: asyncio.Future[Any], ok: bool, value: Any) -> None:
-    """Hands a native awaitable's outcome to its loop, from a thread of the bindings' runtime. A
-    closed loop drops it: the program left the loop without waiting for the outcome."""
-    try:
-        loop.call_soon_threadsafe(_settle, future, ok, value)
-    except RuntimeError:
-        pass
+class Completion:
+    """Keep Future access on its owning loop, including cancellation checks."""
+
+    __slots__ = ("future", "owner")
+
+    def __init__(self, future: asyncio.Future[Any]) -> None:
+        self.future = future
+        self.owner = threading.get_ident()
+
+    def cancelled(self) -> bool:
+        # The converter probes on a worker, then checks again during loop delivery.
+        # The worker must never call a loop-specific Future implementation.
+        return threading.get_ident() == self.owner and self.future.cancelled()
+
+    def add_done_callback(self, callback: Callable[[asyncio.Future[Any]], object]) -> None:
+        self.future.add_done_callback(callback)
+
+    def set_result(self, value: Any) -> None:
+        self.future.set_result(value)
+
+    def set_exception(self, error: BaseException) -> None:
+        self.future.set_exception(error)
 
 
-def _settle(future: asyncio.Future[Any], ok: bool, value: Any) -> None:
-    if future.done():
-        return  # cancelled meanwhile
-    if ok:
-        future.set_result(value)
-    else:
-        future.set_exception(value)
+class CompletionLoop:
+    """Deliver to the caller's loop, tolerating a close racing native completion."""
+
+    __slots__ = ("loop",)
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+
+    def create_future(self) -> Completion:
+        return Completion(self.loop.create_future())
+
+    def call_soon_threadsafe(
+        self, callback: Callable[..., Any], *args: Any, context: contextvars.Context | None = None
+    ) -> None:
+        try:
+            self.loop.call_soon_threadsafe(callback, *args, context=context)
+        except RuntimeError:
+            if not self.loop.is_closed():
+                raise
 
 
 def log_wrong_result(f: object, message: str) -> None:

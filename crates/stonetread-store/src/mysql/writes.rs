@@ -178,7 +178,7 @@ pub(super) async fn begin_step(
         let answers = unread_answers(&mut tx, &record).await?;
         // B2, B3: a queued run of the same agent and requester, unless it has an order, picked
         // skills, or carries a stopped step on.
-        let merge = if step.merge_queued {
+        let merge = if step.merge_queued && record.run.request.dispatch_id.is_none() {
             let requester = rows::author_column(record.run.requested_by.as_ref());
             tx.queued_run_of(&record.run.agent, &requester)
                 .await?
@@ -629,7 +629,7 @@ pub(super) async fn finish_run(
         Err(miss) => return Ok(miss.fenced()),
     };
     let mut finish = finish;
-    let dropped = crate::finish::stopped(&mut finish, record.run.cancel_requested_at.is_some());
+    let dropped = crate::finish::stopped(&mut finish, &record.run);
     let result: Res<_> = async {
         let first_written = tx.append_events(Some(record.id), finish.events).await?;
         tx.store_messages(finish.messages, Some(&record)).await?;
@@ -693,6 +693,11 @@ pub(super) async fn finish_run(
             return Err(Error::store("the finishing run went missing").into());
         };
         let mut queued_runs = Vec::new();
+        if let Some(id)=&finished.run.request.dispatch_id {
+            let blocked:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM st_questions WHERE run_id=? AND status='pending' AND blocking=1)").bind(finished.id).fetch_one(&mut *tx.conn).await?;
+            let change=crate::dispatch::Change::Finish{status:finished.run.status,blocked,reason:finished.run.error.as_ref().map(|e|e.code().as_str().to_owned())};
+            if let Some(next)=super::dispatch::change(&mut tx,id,&finished.run.run_id,change).await?{queued_runs.push(next);}
+        }
         for run_id in &queued {
             if let Some(found) = tx.run(run_id).await? {
                 queued_runs.push(found.run);
@@ -901,13 +906,7 @@ async fn add_questions(
 /// A string as a MySQL literal that cannot be anything else: its bytes in hex, read in
 /// `charset`.
 fn literal(value: &str, charset: &str) -> String {
-    let mut out = String::with_capacity(value.len() * 2 + 32);
-    out.push_str("CONVERT(X'");
-    for byte in value.bytes() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    let _ = write!(out, "' USING {charset})");
-    out
+    format!("CONVERT(X'{}' USING {charset})", hex::encode(value))
 }
 
 /// W6: every batch in one transaction and one round trip, its commit included (storage.md

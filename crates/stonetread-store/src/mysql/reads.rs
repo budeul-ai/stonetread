@@ -23,7 +23,6 @@ use super::{MysqlStore, Res};
 enum Bind {
     Text(String),
     Number(u64),
-    Time(time::UtcDateTime),
 }
 
 // Keep small indexed IN queries fast. Large sets stay a single SQL statement with
@@ -37,6 +36,19 @@ fn text_set(values: Vec<String>, binds: &mut Vec<Bind>) -> String {
             .map(Bind::Text),
     );
     members
+}
+
+fn bind_text_list(sql: &mut sqlx::QueryBuilder<sqlx::MySql>, values: Vec<String>) {
+    if values.len() <= SMALL_SET {
+        let mut parts = sql.separated(", ");
+        for v in padded(values) {
+            parts.push_bind(v);
+        }
+    } else {
+        sql.push("SELECT item FROM JSON_TABLE(")
+            .push_bind(serde_json::Value::from(values).to_string())
+            .push(", '$[*]' COLUMNS (item VARCHAR(129) CHARACTER SET ascii COLLATE ascii_bin PATH '$' ERROR ON ERROR)) AS items");
+    }
 }
 
 fn number_set(values: Vec<u64>, binds: &mut Vec<Bind>) -> String {
@@ -59,7 +71,6 @@ fn query_with(
         query = match bind {
             Bind::Text(text) => query.bind(text.clone()),
             Bind::Number(number) => query.bind(*number),
-            Bind::Time(time) => query.bind(time::OffsetDateTime::from(*time)),
         };
     }
     query
@@ -282,40 +293,38 @@ pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRec
     } else {
         RUN_COLUMNS
     };
-    let mut sql = format!(
-        "SELECT {columns} FROM st_runs r FORCE INDEX (ix_runs_scope) JOIN st_execution_scopes t ON t.id = r.scope_id \
-         WHERE t.scope_key = ?"
-    );
-    let mut binds = vec![Bind::Text(query.scope.storage_key().into_owned())];
+    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+        "SELECT {columns} FROM st_runs r FORCE INDEX (ix_runs_scope) JOIN st_execution_scopes t ON t.id = r.scope_id WHERE t.scope_key = "
+    ));
+    sql.push_bind(query.scope.storage_key().into_owned());
     if let Some(agent) = &query.agent {
-        sql.push_str(" AND r.agent_key = ?");
-        binds.push(Bind::Text(agent.to_string()));
+        sql.push(" AND r.agent_key = ").push_bind(agent.as_str());
     }
     if !query.statuses.is_empty() {
-        let members = text_set(
+        sql.push(" AND r.status IN (");
+        bind_text_list(
+            &mut sql,
             query
                 .statuses
                 .iter()
-                .map(|status| status.as_str().to_owned())
+                .map(|v| v.as_str().to_owned())
                 .collect(),
-            &mut binds,
         );
-        let _ = write!(sql, " AND r.status IN ({members})");
+        sql.push(")");
     }
     if let Some(before) = query.created_before {
-        sql.push_str(" AND r.created_at < ?");
-        binds.push(Bind::Time(before));
+        sql.push(" AND r.created_at < ")
+            .push_bind(time::OffsetDateTime::from(before));
     }
-    sql.push_str(if query.highest_input_first {
+    sql.push(if query.highest_input_first {
         " ORDER BY r.input_through_seq DESC, r.id DESC"
     } else {
         " ORDER BY r.id"
     });
     if let Some(limit) = query.limit {
-        sql.push_str(" LIMIT ?");
-        binds.push(Bind::Number(u64::from(limit)));
+        sql.push(" LIMIT ").push_bind(limit);
     }
-    let found = query_with(sql, &binds).fetch_all(&store.pool).await?;
+    let found = sql.build().fetch_all(&store.pool).await?;
     if !query.highest_input_first {
         return found
             .iter()
@@ -388,6 +397,14 @@ fn messages_statement(thread: u64, query: &MessageQuery) -> (String, Vec<Bind>) 
     if let Some(through) = query.through_seq {
         sql.push_str(" AND m.seq <= ?");
         binds.push(Bind::Number(through));
+    }
+    if let Some(agent) = &query.context_for {
+        // Keep Message::is_read_by in sync. Older bodies omit incomplete when false.
+        sql.push_str(
+            " AND m.in_context = 1 AND m.for_agent_key IN ('', ?) \
+                       AND COALESCE(m.body->>'$.incomplete', 'false') <> 'true'",
+        );
+        binds.push(Bind::Text(agent.to_string()));
     }
     if query.visible_only {
         sql.push_str(" AND m.visible = 1");
@@ -537,33 +554,29 @@ pub(super) async fn questions(
     if query.ids.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
-    let mut sql = format!(
-        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_scope) JOIN st_execution_scopes t ON t.id = q.scope_id \
-         WHERE t.scope_key = ?"
-    );
-    let mut binds = vec![Bind::Text(query.scope.storage_key().into_owned())];
+    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+        "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_scope) JOIN st_execution_scopes t ON t.id = q.scope_id WHERE t.scope_key = "
+    ));
+    sql.push_bind(query.scope.storage_key().into_owned());
     if let Some(ids) = &query.ids {
-        let members = text_set(ids.iter().map(ToString::to_string).collect(), &mut binds);
-        let _ = write!(sql, " AND q.question_key IN ({members})");
+        sql.push(" AND q.question_key IN (");
+        bind_text_list(&mut sql, ids.iter().map(ToString::to_string).collect());
+        sql.push(")");
     }
     if let Some(status) = query.status {
-        sql.push_str(" AND q.status = ?");
-        binds.push(Bind::Text(status.as_str().to_owned()));
+        sql.push(" AND q.status = ").push_bind(status.as_str());
     }
     if let Some(agent) = &query.agent {
-        sql.push_str(" AND q.agent_key = ?");
-        binds.push(Bind::Text(agent.to_string()));
+        sql.push(" AND q.agent_key = ").push_bind(agent.as_str());
     }
     if let Some(call) = &query.tool_call {
-        sql.push_str(" AND q.tool_call_key = ?");
-        binds.push(Bind::Text(call.to_string()));
+        sql.push(" AND q.tool_call_key = ").push_bind(call.as_str());
     }
     if let Some(blocking) = query.blocking {
-        sql.push_str(" AND q.blocking = ?");
-        binds.push(Bind::Number(u64::from(blocking)));
+        sql.push(" AND q.blocking = ").push_bind(blocking);
     }
-    sql.push_str(" ORDER BY q.id");
-    let found = query_with(sql, &binds).fetch_all(&store.pool).await?;
+    sql.push(" ORDER BY q.id");
+    let found = sql.build().fetch_all(&store.pool).await?;
     found.iter().map(rows::question).collect()
 }
 

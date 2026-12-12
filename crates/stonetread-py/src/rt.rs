@@ -10,18 +10,18 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use futures::future::Either;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::panic::PanicException;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
+use pyo3_async_runtimes::{TaskLocals, generic};
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::oneshot;
 
 use crate::errors::{self, Convert, Failure};
 
@@ -39,8 +39,7 @@ static IN_PYTHON: AtomicUsize = AtomicUsize::new(0);
 /// to stop. A hook still running then is left behind; the process ends anyway.
 const EXIT_BOUND: Duration = Duration::from_secs(1);
 
-static RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static RESOLVE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static COMPLETION_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 // Claim the process before taking any lock: a fork while the first thread builds Tokio
 // must never leave the child waiting for that vanished thread.
@@ -123,45 +122,64 @@ fn exiting(py: Python<'_>) -> PyErr {
     )
 }
 
-/// The running loop: `asyncio.get_running_loop()`.
-pub(crate) fn running_loop(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    RUNNING_LOOP
-        .import(py, "asyncio", "get_running_loop")?
-        .call0()
-}
+pub(crate) use pyo3_async_runtimes::get_running_loop as running_loop;
 
-/// Sends a cancel of the future it is the done callback of to the Rust side.
-#[pyclass(frozen, module = "stonetread")]
-struct OnCancel {
-    cancel: Mutex<Option<oneshot::Sender<()>>>,
-}
+/// The generic converter uses StoneTread's runtime instead of opening a second
+/// one. Its completion jobs must pass the same interpreter shutdown barrier as
+/// callbacks. The initial spawn is inside `handle().enter()` in `awaitable`.
+struct BindingRuntime;
 
-#[pymethods]
-impl OnCancel {
-    fn __call__(&self, future: &Bound<'_, PyAny>) {
-        let cancelled = future
-            .call_method0("cancelled")
-            .and_then(|cancelled| cancelled.is_truthy())
-            .unwrap_or(false);
-        let cancel = self
-            .cancel
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let (true, Some(cancel)) = (cancelled, cancel) {
-            let _ = cancel.send(());
-        }
+impl generic::Runtime for BindingRuntime {
+    type JoinError = tokio::task::JoinError;
+    type JoinHandle = tokio::task::JoinHandle<()>;
+
+    fn spawn<F>(fut: F) -> Self::JoinHandle
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(fut)
+    }
+
+    fn spawn_blocking<F>(job: F) -> Self::JoinHandle
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            with_python(|_| job());
+        })
     }
 }
 
-/// `fut` until the Python future is cancelled (`None`). A done callback that goes without a
-/// cancel (the future collected, its loop closed) leaves `fut` to its end.
-async fn until_cancelled<F: Future>(fut: F, cancel: oneshot::Receiver<()>) -> Option<F::Output> {
-    let fut = std::pin::pin!(fut);
-    match futures::future::select(fut, cancel).await {
-        Either::Left((outcome, _)) => Some(outcome),
-        Either::Right((Ok(()), _)) => None,
-        Either::Right((Err(_), fut)) => Some(fut.await),
+tokio::task_local! {
+    static LOCALS: TaskLocals;
+}
+
+impl generic::ContextExt for BindingRuntime {
+    fn scope<F, R>(locals: TaskLocals, fut: F) -> Pin<Box<dyn Future<Output = R> + Send>>
+    where
+        F: Future<Output = R> + Send + 'static,
+    {
+        Box::pin(LOCALS.scope(locals, fut))
+    }
+
+    fn get_task_locals() -> Option<TaskLocals> {
+        LOCALS.try_with(Clone::clone).ok()
+    }
+}
+
+/// Defer record construction and error mapping until the blocking task has
+/// acquired the interpreter. A single completion type and a boxed future
+/// avoid compiling a separate copy of the converter for every native method.
+type Settle = Box<dyn for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyAny>> + Send>;
+struct Completion(Settle);
+
+impl<'py> IntoPyObject<'py> for Completion {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        (self.0)(py)
     }
 }
 
@@ -191,47 +209,24 @@ where
     }
     let runtime = handle()?;
     let event_loop = running_loop(py)?;
-    let future = event_loop.call_method0(pyo3::intern!(py, "create_future"))?;
-    let (cancel, cancelled) = oneshot::channel();
-    future.call_method1(
-        pyo3::intern!(py, "add_done_callback"),
-        (OnCancel {
-            cancel: Mutex::new(Some(cancel)),
-        },),
-    )?;
-    let target = (event_loop.unbind(), future.clone().unbind());
-    runtime.spawn(async move {
-        let outcome = match AssertUnwindSafe(until_cancelled(fut, cancelled))
+    let delivery = COMPLETION_LOOP
+        .import(py, "stonetread._invoke", "CompletionLoop")?
+        .call1((event_loop,))?;
+    let locals = TaskLocals::new(delivery);
+    let pending = async move {
+        let outcome = AssertUnwindSafe(fut)
             .catch_unwind()
             .await
-        {
-            Ok(Some(outcome)) => Ok(outcome),
-            // Cancelled from Python: nobody waits for the value.
-            Ok(None) => return,
-            Err(panic) => Err(panic_text(&*panic)),
-        };
-        drop(tokio::task::spawn_blocking(move || {
-            with_python(|py| {
-                let (event_loop, future) = target;
-                let value = match outcome {
-                    Ok(outcome) => errors::settle(py, outcome, convert),
-                    Err(text) => Err(PanicException::new_err(text)),
-                };
-                let (ok, value) = match value {
-                    Ok(value) => (true, value),
-                    Err(error) => (false, error.into_value(py).into_bound(py).into_any()),
-                };
-                // A closed loop drops it there: the program left the loop without waiting.
-                let resolved = RESOLVE
-                    .import(py, "stonetread._invoke", "resolve")
-                    .and_then(|resolve| resolve.call1((event_loop, future, ok, value)));
-                if let Err(error) = resolved {
-                    tracing::debug!(error = %error, "an awaitable's outcome could not be handed over");
-                }
-            });
-        }));
-    });
-    Ok(future)
+            .map_err(|panic| PanicException::new_err(panic_text(&*panic)))?;
+        Ok(Completion(Box::new(move |py| {
+            errors::settle(py, outcome, convert)
+        })))
+    };
+    let _entered = runtime.enter();
+    // Python awaits the loop's original Future. Only the converter sees the
+    // proxy that defers its cross-thread cancellation check to loop delivery.
+    generic::future_into_py_with_locals::<BindingRuntime, _, _>(py, locals, pending.boxed())?
+        .getattr(pyo3::intern!(py, "future"))
 }
 
 /// Stops the runtime before the interpreter is torn down: sets the flag, waits for

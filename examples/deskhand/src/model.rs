@@ -219,12 +219,13 @@ fn plan(request: &ModelRequest) -> Step {
         };
         let at = content.find("#script")?;
         let script = &content[at + "#script".len()..];
-        let (first, body) = script.split_once('\n').unwrap_or((script, ""));
-        let target = first.trim();
-        if !target.is_empty() && me.as_deref().is_some_and(|me| me != target) {
-            return None;
-        }
-        Some((i, body.to_owned()))
+        // One user message can address both agents. Give each agent only its
+        // own section, including when it advances to the next step after a tool.
+        script.split("\n#script").find_map(|section| {
+            let (first, body) = section.split_once('\n').unwrap_or((section, ""));
+            let target = first.trim();
+            (target.is_empty() || me.as_deref().is_none_or(|me| me == target)).then_some((i, body))
+        })
     });
     match found {
         Some((i, body)) => {
@@ -232,7 +233,7 @@ fn plan(request: &ModelRequest) -> Step {
                 .iter()
                 .filter(|m| matches!(m, ChatMessage::Assistant { .. }))
                 .count();
-            let mut steps = parse_steps(&body);
+            let mut steps = parse_steps(body);
             if answered < steps.len() {
                 steps.swap_remove(answered)
             } else {
@@ -361,6 +362,18 @@ mod tests {
         match step {
             Step::Calls(calls) => calls.first().map(|(name, args)| format!("{name} {args}")),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn each_agent_reads_only_its_own_section_of_a_shared_message() {
+        let text = "@support @ops\n#script support\ntext first\n#script ops\ntext second";
+        for (agent, expected) in [("support", "first"), ("ops", "second")] {
+            let request = one_tool(vec![
+                ChatMessage::system(format!("Your agent id is {agent}.")),
+                ChatMessage::user(text),
+            ]);
+            assert!(matches!(plan(&request), Step::Text(answer) if answer == expected));
         }
     }
 

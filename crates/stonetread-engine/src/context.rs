@@ -1,5 +1,5 @@
 //! `ContextBuilder`: a thread's record as one agent sees it, turned into a model request
-//! (runtime.md "context"; mid-run-input.md "규칙 하나"; memory.md; examples/multi-agent.md).
+//! (runtime.md "context"; scheduling.md "모델이 읽은 범위"; memory.md; examples/multi-agent.md).
 
 use std::collections::HashMap;
 
@@ -231,11 +231,14 @@ fn result_message(input: &ContextInput<'_>, call: &ToolCallId) -> ChatMessage {
     let Some(record) = input.calls.get(call) else {
         return stand_in(NOT_RUN.to_owned());
     };
-    if let Some(result) = record.result_seq.and_then(|seq| input.results.get(&seq)) {
-        if !result.message.is_read_by(input.agent) {
-            return stand_in("The result is outside this agent's context.".into());
+    if let Some(seq) = record.result_seq {
+        // The store may already have excluded a result outside the agent's context.
+        if let Some(result) = input.results.get(&seq)
+            && result.message.is_read_by(input.agent)
+        {
+            return ChatMessage::tool(call.to_string(), result.message.content.clone());
         }
-        return ChatMessage::tool(call.to_string(), result.message.content.clone());
+        return stand_in("The result is outside this agent's context.".into());
     }
     stand_in(crate::carrying::stand_in(record, input.questions))
 }
@@ -249,22 +252,20 @@ pub(crate) fn framework_message(kind: FrameworkMessage, content: String) -> Chat
     }
 }
 
-/// The token count of a request: a third of the UTF-8 bytes, rounded up, per
-/// message, call and tool spec, with fixed overheads.
-pub(crate) fn token_count(request: &ModelRequest) -> u64 {
-    let third = |bytes: usize| u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX);
+/// Content tokens for each message, call and tool spec, plus fixed framing overheads.
+pub(crate) fn token_count(request: &ModelRequest, tokenizer: &crate::TokenCounter) -> u64 {
     let mut count = 3u64;
     for message in &request.messages {
-        count += 4 + third(message.text().len());
+        count += 4 + tokenizer.count(message.text());
         if let ChatMessage::Assistant { tool_calls, .. } = message {
             for call in tool_calls {
-                count += 3 + third(call.name.len() + call.arguments.len());
+                count += 3 + tokenizer.fields([call.name.as_str(), call.arguments.as_str()]);
             }
         }
     }
     for tool in &request.tools {
         let spec = serde_json::to_string(tool).unwrap_or_default();
-        count += third(spec.len());
+        count += tokenizer.count(&spec);
     }
     count
 }
@@ -292,7 +293,7 @@ mod tests {
         let spec = serde_json::to_string(&request.tools[0]).unwrap().len();
         // 3 + (4 + 2) + (4 + 1 + 3 + 2) + ceil(spec / 3)
         assert_eq!(
-            token_count(&request),
+            token_count(&request, &crate::TokenCounter::default()),
             19 + u64::try_from(spec.div_ceil(3)).unwrap()
         );
     }
@@ -323,6 +324,10 @@ mod tests {
             )
         };
         assert_ne!(request(true), request(false));
-        assert_eq!(token_count(&request(true)), token_count(&request(false)));
+        let tokenizer = crate::TokenCounter::default();
+        assert_eq!(
+            token_count(&request(true), &tokenizer),
+            token_count(&request(false), &tokenizer)
+        );
     }
 }

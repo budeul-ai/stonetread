@@ -29,7 +29,7 @@ pub(super) fn cancel(
 ) -> Result<CancelOutcome> {
     let scope = match target {
         CancelTarget::Run(run) => run.scope.clone(),
-        CancelTarget::Thread(scope) => scope.clone(),
+        CancelTarget::Dispatch(scope, _) | CancelTarget::Thread(scope) => scope.clone(),
     };
     if !world.scopes.contains_key(&scope) {
         return Err(match target {
@@ -44,12 +44,24 @@ pub(super) fn cancel(
         let mut outcome = empty_outcome();
         let mut news = Vec::new();
         match target {
+            CancelTarget::Dispatch(_, id) => {
+                let record = tx
+                    .rows
+                    .dispatches
+                    .get(id)
+                    .ok_or_else(crate::dispatch::missing)?;
+                if let Some(active) = record.active() {
+                    for run_id in stopped_with(tx, active) {
+                        cancel_run(tx, &run_id, &mut outcome, &mut news)?;
+                    }
+                }
+            }
             CancelTarget::Run(run) if !run.is_standalone_root() => {
                 if tx.rows.run(&run.run_id).is_none() {
                     return Err(Error::run_not_found(&run.scope, &run.run_id));
                 }
                 for run_id in stopped_with(tx, &run.run_id) {
-                    cancel_run(tx, &run_id, &mut outcome, &mut news);
+                    cancel_run(tx, &run_id, &mut outcome, &mut news)?;
                 }
             }
             CancelTarget::Run(_) | CancelTarget::Thread(_) => {
@@ -60,7 +72,7 @@ pub(super) fn cancel(
                     .map(|row| row.run.run_id.clone())
                     .collect();
                 for run_id in &runs {
-                    cancel_run(tx, run_id, &mut outcome, &mut news);
+                    cancel_run(tx, run_id, &mut outcome, &mut news)?;
                 }
             }
         }
@@ -94,6 +106,24 @@ fn stopped_with(tx: &Tx<'_>, run_id: &RunId) -> Vec<RunId> {
         if row.run.continues.as_ref() == Some(&target) && !runs.contains(&row.run.run_id) {
             runs.push(row.run.run_id.clone());
         }
+    }
+    // A partial reply may already have queued the carrier of a reached
+    // dispatch step. The ordinary one-hop rule would leave that carrier behind.
+    if let Some(id) = tx
+        .rows
+        .run(&target)
+        .and_then(|r| r.request.dispatch_id.as_ref())
+        && let Some(active) = tx.rows.dispatches.get(id).and_then(|plan| plan.active())
+        && *active != target
+        && runs.contains(active)
+        && let Some(carrier) = tx.rows.runs.iter().map(|row| &row.run).find(|run| {
+            run.status == RunStatus::Queued
+                && run.request.dispatch_id.as_ref() == Some(id)
+                && run.continues.as_ref() == Some(active)
+        })
+        && !runs.contains(&carrier.run_id)
+    {
+        runs.push(carrier.run_id.clone());
     }
     runs
 }
@@ -136,10 +166,34 @@ pub(super) fn expire_question(
         }
         // storage.md 만료: a run is queued only when answering would have let a call run.
         let continued = if question.gates_call {
-            pick_carrier(tx, &question.run_id)
+            pick_carrier(tx, &question.run_id)?
         } else {
             None
         };
+        if question.blocking
+            && continued.is_none()
+            && let Some(id) = tx
+                .rows
+                .run(&question.run_id)
+                .and_then(|r| r.request.dispatch_id.clone())
+            && !tx.rows.run_waits(&question.run_id)
+        {
+            let change = tx
+                .rows
+                .runs
+                .iter()
+                .find(|r| {
+                    r.run.status == RunStatus::Queued
+                        && r.run.request.dispatch_id.as_ref() == Some(&id)
+                })
+                .map_or(crate::dispatch::Change::Expire, |r| {
+                    crate::dispatch::Change::Continue {
+                        next: r.run.run_id.clone(),
+                        waiting: false,
+                    }
+                });
+            super::dispatch::change(tx, &id, &question.run_id, change)?;
+        }
         restart_client_tool_clock(tx, interrupts_before, client_tool_timeout);
         tx.tell(
             plan,
@@ -197,7 +251,7 @@ pub(super) fn delete_thread(
             .map(|row| row.run.run_id.clone())
             .collect();
         for run_id in &runs {
-            cancel_run(tx, run_id, &mut outcome, &mut news);
+            cancel_run(tx, run_id, &mut outcome, &mut news)?;
         }
         tx.tell(plan, news);
         Ok(outcome)
@@ -300,6 +354,10 @@ fn purge_contents(world: &mut World, scope: &ExecutionScope, max_rows: u32) -> b
             rows.running_run = None;
         }
     }
+    // A still-fenced writer can finish between chunks and needs the plan.
+    for _ in 0..take(rows.dispatches.len()) {
+        std::sync::Arc::make_mut(&mut rows.dispatches).pop_first();
+    }
     // G6: a grant for every thread stays and no longer names a question that is gone.
     for row in &mut world.grants {
         if row.question_thread.as_ref() == Some(scope)
@@ -328,7 +386,8 @@ fn purge_contents(world: &mut World, scope: &ExecutionScope, max_rows: u32) -> b
         return false;
     };
     let rows = &thread.rows;
-    let left = rows.receipts.len()
+    let left = rows.dispatches.len()
+        + rows.receipts.len()
         + thread.log.events.len()
         + thread.log.messages.len()
         + rows.runs.len()

@@ -83,6 +83,15 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Registers a token counter for usage estimates and automatic compaction.
+    /// The exact `provider:model` key takes priority over a bare model name. A later
+    /// registration for the same key replaces the earlier one. Provider usage takes
+    /// priority and models without a registration keep the byte estimate.
+    pub fn tokenizer(mut self, model: impl Into<String>, counter: crate::TokenCounter) -> Self {
+        self.settings.tokenizers.insert(model.into(), counter);
+        self
+    }
+
     /// A model provider. May be called several times; the first is the default (api.md "모델").
     /// Two providers with one name are refused at `build()`.
     pub fn model_provider(mut self, provider: impl ModelProvider + 'static) -> Self {

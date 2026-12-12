@@ -32,23 +32,32 @@ class Delivery:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, matches: Callable[[Any], bool]) -> None:
         self.arrived = asyncio.Event()
-        self._delivery: tuple[asyncio.Future[Any], bool, Any] | None = None
-        self._settle = _invoke._settle
+        self._delivery: tuple[Callable[[Any], None], Any] | None = None
 
-        def pause(future: asyncio.Future[Any], ok: bool, value: Any) -> None:
+        def capture(complete: Callable[[Any], None], value: Any) -> None:
             if not self.arrived.is_set() and matches(value):
-                self._delivery = (future, ok, value)
+                self._delivery = (complete, value)
                 self.arrived.set()
             else:
-                self._settle(future, ok, value)
+                complete(value)
 
-        monkeypatch.setattr(_invoke, "_settle", pause)
+        class Paused(asyncio.Future[Any]):
+            def set_result(self, value: Any) -> None:
+                capture(super().set_result, value)
+
+            def set_exception(self, error: Any) -> None:
+                capture(super().set_exception, error)
+
+        monkeypatch.setattr(
+            _invoke.CompletionLoop, "create_future", lambda target: _invoke.Completion(Paused(loop=target.loop))
+        )
 
     def send(self) -> Any:
         delivery, self._delivery = self._delivery, None
         assert delivery is not None
-        self._settle(*delivery)
-        return delivery[2]
+        complete, value = delivery
+        complete(value)
+        return value
 
 
 def runtime(model: ScriptedProvider | None = None) -> Runtime:

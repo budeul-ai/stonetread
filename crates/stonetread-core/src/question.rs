@@ -15,7 +15,19 @@ use crate::gate::{Remember, RememberOffer};
 use crate::id::{AgentKey, Author, MessageId, QuestionId, RunId, ToolCallId};
 
 /// What kind of question, as SQL's `st_questions.kind` spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionKind {
     /// May this call run?
@@ -32,29 +44,30 @@ impl QuestionKind {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Approval => "approval",
-            Self::Input => "input",
-            Self::ClientTool => "client_tool",
-            Self::Retry => "retry",
-        }
+        self.into()
     }
 
     /// The kind spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "approval" => Self::Approval,
-            "input" => Self::Input,
-            "client_tool" => Self::ClientTool,
-            "retry" => Self::Retry,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 }
 
 /// Where a question stands, as SQL's `st_questions.status` spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionStatus {
     /// Open.
@@ -71,24 +84,13 @@ impl QuestionStatus {
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Answered => "answered",
-            Self::Cancelled => "cancelled",
-            Self::Expired => "expired",
-        }
+        self.into()
     }
 
     /// The status spelled as [`as_str`](Self::as_str) spells it, or `None`.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "pending" => Self::Pending,
-            "answered" => Self::Answered,
-            "cancelled" => Self::Cancelled,
-            "expired" => Self::Expired,
-            _ => return None,
-        })
+        value.parse().ok()
     }
 }
 

@@ -399,7 +399,7 @@ impl Tx {
     ) -> Res<Option<RunRow>> {
         let mut found = self
             .runs_where(
-                "r.status = 'queued' AND r.agent_key = ? AND r.requested_by = ?",
+                "r.status = 'queued' AND r.dispatch_key IS NULL AND r.agent_key = ? AND r.requested_by = ?",
                 &[agent.as_str(), requested_by],
             )
             .await?;
@@ -789,8 +789,14 @@ impl Tx {
             return Ok(None);
         };
         let requester = rows::author_column(asking.run.requested_by.as_ref());
-        let picked = if let Some(queued) = self.queued_run_of(&asking.run.agent, &requester).await?
-        {
+        let queued = if let Some(id) = &asking.run.request.dispatch_id {
+            self.runs_where("r.queued_dispatch = ?", &[id.as_str()])
+                .await?
+                .pop()
+        } else {
+            self.queued_run_of(&asking.run.agent, &requester).await?
+        };
+        let picked = if let Some(queued) = queued {
             // C1: the picked run continues the asking run; the carrying run waits for nothing
             // (storage.md "다른 run 뒤에 시작하는 run", O5).
             sqlx::query(
@@ -818,6 +824,20 @@ impl Tx {
         .bind(picked.id)
         .execute(&mut *self.conn)
         .await?;
+        if let Some(key) = &asking.run.request.dispatch_id {
+            let waiting = self.agent_waits(&asking.run.agent).await?;
+            let active = &asking.run.run_id;
+            super::dispatch::change(
+                self,
+                key,
+                active,
+                crate::dispatch::Change::Continue {
+                    next: picked.run.run_id.clone(),
+                    waiting,
+                },
+            )
+            .await?;
+        }
         Ok(Some(picked.run.run_id))
     }
 
@@ -846,10 +866,10 @@ impl Tx {
         .await
     }
 
-    /// C3: the run that reads an answer to a question that did not wait: the asking run if it
-    /// still runs; else the agent's running run of the asking run's requester; else its queued
-    /// run for that requester; else a new queued run that carries the asking run on.
-    /// `finishing`: a run whose finish is being written reads nothing more.
+    /// C3: a non-blocking reply goes to the asking run while it runs, then to its dispatch
+    /// carrier if the step still owes one. Otherwise use a running or queued run of the
+    /// same agent and requester, creating an ordinary reader if needed. The run whose
+    /// finish is being written reads nothing more.
     pub(super) async fn pick_reader(
         &mut self,
         asking_id: u64,
@@ -860,6 +880,29 @@ impl Tx {
         };
         if asking.run.status == RunStatus::Running && Some(asking.id) != finishing {
             return Ok(Some(asking.run.run_id));
+        }
+        if let Some(key) = &asking.run.request.dispatch_id
+            && let Some(plan) = super::dispatch::read(self, key).await?
+            && let Some((first, current)) = plan.active_step_runs()
+            // The scope lock serializes inserts. For an intermediate run, compare
+            // auto-increment IDs within this dispatch, never timestamps or user keys.
+            && (first == &asking.run.run_id || current == &asking.run.run_id
+                || (first != current && self.run(first).await?.is_some_and(|row| asking.id >= row.id)))
+        {
+            if plan.ready_for(current) {
+                return Ok(Some(current.clone()));
+            }
+            if self.agent_waits(&asking.run.agent).await? {
+                let owner = if current == &asking.run.run_id {
+                    asking_id
+                } else {
+                    self.run(current)
+                        .await?
+                        .ok_or_else(crate::dispatch::missing)?
+                        .id
+                };
+                return self.pick_carrier(owner).await;
+            }
         }
         let requester = rows::author_column(asking.run.requested_by.as_ref());
         let finishing = finishing.unwrap_or_default().to_string();
@@ -875,6 +918,8 @@ impl Tx {
         if let Some(queued) = self.queued_run_of(&asking.run.agent, &requester).await? {
             return Ok(Some(queued.run.run_id));
         }
+        let mut asking = asking;
+        asking.run.request.dispatch_id = None;
         let id = self.insert_carrying_run(&asking).await?;
         Ok(self.run_by_id(id).await?.map(|made| made.run.run_id))
     }
@@ -891,6 +936,10 @@ impl Tx {
         outcome: &mut CancelOutcome,
         news: &mut Vec<ThreadNews>,
     ) -> Res<()> {
+        if let Some(id) = &run.run.request.dispatch_id {
+            super::dispatch::change(self, id, &run.run.run_id, crate::dispatch::Change::Cancel)
+                .await?;
+        }
         let run_ref = RunRef::new(self.scope.key.clone(), run.run.run_id.clone());
         match run.run.status {
             RunStatus::Running => {

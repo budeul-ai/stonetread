@@ -196,7 +196,7 @@ assert [g.key for g in grants] == ["github.push:acme/site"]
 ## 기다리지 않는 질문의 답을 다음 단계에서 읽는지
 
 agent가 `ask_user(wait=false)`로 묻고 나서 빌드를 돌리고, 빌드가 도는 중에 답이 온다. 같은 run의 다음
-단계가 답을 읽어야 한다([도는 run에 온 입력과 기다리지 않는 질문](../design/mid-run-input.md)).
+단계가 답을 읽어야 한다([실행 중 입력과 비차단 질문](../design/scheduling.md)).
 `build`와 `deploy`는 앱의 도구이고, `Hold`는 앱이 테스트용으로 만든 것이다. 빌드가 시작된 시점을 알리고, 답 “스테이징부터”를 접수한 뒤 빌드를 풀어 준다. `deploy`를 요청하는 세 번째 모델 입력에서 이 답을 확인한다.
 
 **Rust**

@@ -87,6 +87,22 @@ impl Handoff {
         if self.shop.flag_on("handoff_off").await || !run.text().contains("@ops") {
             return Ok(());
         }
+        // A user who explicitly requested both agents already owns an ops step.
+        // This applies even when support just resumed from a client tool call.
+        if let Some(plan) = runtime
+            .dispatch_for_run(&RunRef::new(thread, run.run_id.clone()))
+            .await
+            .map_err(ObserverError::from_error)?
+            && plan
+                .snapshot()
+                .await
+                .map_err(ObserverError::from_error)?
+                .steps
+                .iter()
+                .any(|step| step.agent.as_str() == "ops")
+        {
+            return Ok(());
+        }
         let mut request = RunRequest::new(thread, "ops").run_id(format!("{}-ops", run.run_id));
         if let Some(who) = &run.requested_by {
             request = request.requested_by(who.clone());

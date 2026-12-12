@@ -112,6 +112,9 @@ pub(super) struct ScopeRows {
     pub(super) conversation: Option<ConversationRow>,
     pub(super) admission: Option<[u8; 32]>,
     pub(super) standalone_purged: bool,
+    pub(super) dispatches: std::sync::Arc<
+        BTreeMap<stonetread_core::MessageId, std::sync::Arc<crate::dispatch::Record>>,
+    >,
     pub(super) receipts: std::sync::Arc<BTreeMap<String, crate::receipt::Entry>>,
     pub(super) last_message_seq: u64,
     pub(super) last_event_seq: u64,
@@ -341,6 +344,7 @@ impl ScopeRows {
             conversation,
             admission: None,
             standalone_purged: false,
+            dispatches: std::sync::Arc::default(),
             receipts: std::sync::Arc::default(),
             last_message_seq: 0,
             last_event_seq: 0,
@@ -467,6 +471,14 @@ impl ScopeRows {
         if self.agent_waits(&run.agent) {
             return Some(NotStartable::AgentWaitsForAnswer);
         }
+        if let Some(id) = &run.request.dispatch_id
+            && !self
+                .dispatches
+                .get(id)
+                .is_some_and(|plan| plan.ready_for(&run.run_id))
+        {
+            return Some(NotStartable::NotQueued);
+        }
         let waits_for_run = run.starts_after.as_ref().is_some_and(|after| {
             let ongoing = self.run(after).is_some_and(|other| {
                 matches!(other.status, RunStatus::Queued | RunStatus::Running)
@@ -485,6 +497,7 @@ impl ScopeRows {
         self.runs.iter().map(|row| &row.run).find(|run| {
             run.status == RunStatus::Queued
                 && run.agent == *agent
+                && run.request.dispatch_id.is_none()
                 && run.requested_by.as_ref() == requester
         })
     }

@@ -3,7 +3,6 @@
 //! the agent snapshot; and, at a takeover with a snapshot, the tools' code only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
@@ -621,10 +620,7 @@ fn recent_run_id(thread: &str, run: &str) -> String {
     hash.update(thread.as_bytes());
     hash.update([0u8]);
     hash.update(run.as_bytes());
-    let hex = hash.finalize().iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    });
+    let hex = hex::encode(hash.finalize());
     format!("rs-{}", &hex[..40])
 }
 
@@ -1155,6 +1151,7 @@ pub(crate) async fn assemble(
         snapshot
             .client_tools
             .retain(|tool| !shadows_skill_candidate(&agent, &tool.name));
+        owned.settings.pin_tokenizers(&mut snapshot, &parts.models);
         check_snapshot(&snapshot)?;
         let table = build_table(&agent, &snapshot, parts.gate.is_some())?;
         let prepared = owned
@@ -1182,7 +1179,12 @@ pub(crate) async fn assemble(
         &who,
     );
     let shared = starting_output(&owned).await?;
+    let tokenizer = owned
+        .settings
+        .pinned_counter(&snapshot, &snapshot.model)
+        .map_err(Exit::Failed)?;
     let mut live = Live {
+        tokenizer,
         boundary,
         owned,
         parts,

@@ -2,6 +2,10 @@
 //!
 //! One provider covers every service that speaks the `OpenAI` chat completions API:
 //! [`OpenAiCompatible`]. [`openai()`] and [`qwen_cloud`] configure it for OpenAI and Qwen Cloud.
+//! Enable the `openai-responses` feature to use `openai_responses()` or select
+//! `OpenAiCompatible::responses()` for a custom endpoint. Both protocols process
+//! one JSON object per SSE data line. Invalid UTF-8 or a line longer than
+//! [`stonetread_core::limits::MAX_PAYLOAD_BYTES`] fails the request.
 //!
 //! ```no_run
 //! # async fn example() -> Result<(), stonetread_core::model::ModelError> {
@@ -28,6 +32,8 @@ mod openai;
 pub mod scripted;
 mod sse;
 
+#[cfg(feature = "openai-responses")]
+pub use openai::openai_responses;
 pub use openai::{OpenAiCompatible, openai, qwen_cloud};
 
 /// The environment variable that holds the Qwen Cloud key.

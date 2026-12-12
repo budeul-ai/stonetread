@@ -28,7 +28,7 @@ pub(super) async fn cancel(
 ) -> Res<CancelOutcome> {
     let scope = match &target {
         CancelTarget::Run(run) => run.scope.clone(),
-        CancelTarget::Thread(scope) => scope.clone(),
+        CancelTarget::Dispatch(scope, _) | CancelTarget::Thread(scope) => scope.clone(),
     };
     let Some(mut tx) = Tx::scope(store, &scope).await? else {
         if let CancelTarget::Run(run) = &target
@@ -52,6 +52,17 @@ async fn cancel_in(
     let mut outcome = CancelOutcome::default();
     let mut news = Vec::new();
     match target {
+        CancelTarget::Dispatch(_, id) => {
+            let record = super::dispatch::read(tx, id)
+                .await?
+                .ok_or_else(crate::dispatch::missing)?;
+            if let Some(active) = record.active() {
+                let found = tx.run(active).await?.ok_or_else(crate::dispatch::missing)?;
+                for stopped in stopped_with(tx, found).await? {
+                    tx.cancel_run(&stopped, &mut outcome, &mut news).await?;
+                }
+            }
+        }
         CancelTarget::Run(run) if !run.is_standalone_root() => {
             let Some(found) = tx.run(&run.run_id).await? else {
                 return Err(Error::run_not_found(&run.scope, &run.run_id).into());
@@ -102,6 +113,22 @@ async fn stopped_with(tx: &mut Tx, found: RunRow) -> Res<Vec<RunRow>> {
         }
     }
     runs.insert(0, target);
+    // A partial reply may already have queued the carrier of a reached
+    // dispatch step. The ordinary one-hop rule would leave that carrier behind.
+    if let Some(id) = &runs[0].run.request.dispatch_id
+        && let Some(plan) = super::dispatch::read(tx, id).await?
+        && let Some(active) = plan.active()
+        && runs[0].run.run_id != *active
+        && runs.iter().any(|row| row.run.run_id == *active)
+        && let Some(carrier) = tx
+            .runs_where("r.queued_dispatch = ?", &[id.as_str()])
+            .await?
+            .pop()
+        && carrier.run.continues.as_ref() == Some(active)
+        && !runs.iter().any(|row| row.id == carrier.id)
+    {
+        runs.push(carrier);
+    }
     Ok(runs)
 }
 
@@ -169,6 +196,24 @@ async fn expire_in(
         && let Some(picked) = tx.pick_carrier(asking.id).await?
     {
         continued = tx.run(&picked).await?.map(|run| run.run);
+    }
+    if question.blocking
+        && continued.is_none()
+        && let Some(row) = tx.run(&question.run_id).await?
+        && let Some(id) = &row.run.request.dispatch_id
+        && !tx.agent_waits(&row.run.agent).await?
+    {
+        let change = tx
+            .runs_where("r.queued_dispatch = ?", &[id.as_str()])
+            .await?
+            .pop()
+            .map_or(crate::dispatch::Change::Expire, |r| {
+                crate::dispatch::Change::Continue {
+                    next: r.run.run_id,
+                    waiting: false,
+                }
+            });
+        super::dispatch::change(tx, id, &question.run_id, change).await?;
     }
     tx.restart_client_tool_clock(interrupts_before, client_tool_timeout)
         .await?;
@@ -239,7 +284,7 @@ async fn delete_in(tx: &mut Tx, plan: EventPlan<'_>) -> Res<CancelOutcome> {
 /// statement gives; true while some are left. The thread row stays.
 /// D1's deletes keyed by the thread, each by an index that starts with `scope` (or the
 /// primary key), in the order D1 removes them; the first two come before the rows of runs.
-pub(super) const PURGE_BY_THREAD: [&str; 8] = [
+pub(super) const PURGE_BY_THREAD: [&str; 9] = [
     "DELETE FROM st_events WHERE scope_id = ? ORDER BY seq LIMIT ?",
     "DELETE FROM st_tool_calls WHERE scope_id = ? ORDER BY message_seq, ordinal LIMIT ?",
     "DELETE FROM st_response_receipts WHERE scope_id = ? ORDER BY receipt_key LIMIT ?",
@@ -247,6 +292,8 @@ pub(super) const PURGE_BY_THREAD: [&str; 8] = [
     "DELETE FROM st_questions WHERE scope_id = ? ORDER BY question_key LIMIT ?",
     "DELETE FROM st_messages WHERE scope_id = ? ORDER BY seq LIMIT ?",
     "DELETE FROM st_runs WHERE scope_id = ? ORDER BY run_key LIMIT ?",
+    // A still-fenced writer can finish between chunks and needs the plan.
+    "DELETE FROM st_dispatches WHERE scope_id = ? ORDER BY message_key LIMIT ?",
     "DELETE FROM st_grants WHERE scope_id = ? ORDER BY id LIMIT ?",
 ];
 
@@ -365,9 +412,10 @@ async fn purge_in(tx: &mut Tx, max_rows: u32) -> Res<bool> {
          OR EXISTS (SELECT 1 FROM st_runs WHERE scope_id = ?) \
          OR EXISTS (SELECT 1 FROM st_questions WHERE scope_id = ?) \
          OR EXISTS (SELECT 1 FROM st_compactions WHERE scope_id = ?) \
-         OR EXISTS (SELECT 1 FROM st_response_receipts WHERE scope_id = ?) \
+         OR EXISTS (SELECT 1 FROM st_dispatches WHERE scope_id = ?) OR EXISTS (SELECT 1 FROM st_response_receipts WHERE scope_id = ?) \
          OR EXISTS (SELECT 1 FROM st_grants WHERE scope_id = ?)",
     )
+    .bind(id)
     .bind(id)
     .bind(id)
     .bind(id)

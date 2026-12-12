@@ -15,6 +15,7 @@
 extern crate self as stonetread_store;
 
 mod checks;
+mod dispatch;
 mod finish;
 mod memory;
 #[cfg(feature = "mysql")]

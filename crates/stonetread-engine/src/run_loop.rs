@@ -178,6 +178,7 @@ pub(crate) enum SummaryMode {
 
 /// One run on this process.
 pub(crate) struct Live {
+    pub(crate) tokenizer: crate::TokenCounter,
     pub(crate) owned: OwnedRun,
     pub(crate) parts: Arc<LoopParts>,
     /// The code: tools, toolsets, skills.
@@ -264,6 +265,8 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
     {
         return Ok(RunStatus::Succeeded);
     }
+    // One cache per owned attempt. A new owner rebuilds it from the stored boundary.
+    let mut history = Vec::new();
     loop {
         let signals = &live.owned.signals;
         if signals.is_cancelled() {
@@ -287,7 +290,7 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
         if !signals.may_start_work() {
             return Err(Exit::Lost);
         }
-        if let Some(status) = step(live).await? {
+        if let Some(status) = step(live, &mut history).await? {
             return Ok(status);
         }
     }
@@ -315,7 +318,10 @@ async fn last_stored_is_own_answer(live: &Live) -> Result<bool, Exit> {
 
 /// One step: begin it, build the request (compacting first when it should), stream the
 /// model, write the step, run its tools. `Some(status)`: the run ends.
-async fn step(live: &mut Live) -> Result<Option<RunStatus>, Exit> {
+async fn step(
+    live: &mut Live,
+    history: &mut Vec<StoredMessage>,
+) -> Result<Option<RunStatus>, Exit> {
     live.budget.admit(live.usage)?;
     let input = live
         .owned
@@ -336,12 +342,24 @@ async fn step(live: &mut Live) -> Result<Option<RunStatus>, Exit> {
     live.boundary = boundary;
     live.table.begin_step(boundary);
     let model_call_id = input.model_call_id;
-    let mut window = read_window(live, boundary).await?;
+    let mut window = read_window(live, boundary, std::mem::take(history)).await?;
     let (mut request, mut marks) = request_of(live, &window);
-    if compactor::maybe_compact(live, &window, &request).await? {
-        window = read_window(live, boundary).await?;
-        (request, marks) = request_of(live, &window);
+    let mut input_estimate = None;
+    if !matches!(live.compaction, CompactionMode::Off) {
+        let (measured, tokens) = live
+            .tokenizer
+            .preflight(request)
+            .await
+            .map_err(Exit::Failed)?;
+        if compactor::maybe_compact(live, &window, tokens).await? {
+            window = read_window(live, boundary, window.into_history()).await?;
+            (request, marks) = request_of(live, &window);
+        } else {
+            request = measured;
+            input_estimate = Some(tokens);
+        }
     }
+    *history = window.into_history();
     may_start(live)?;
     // The optional compaction can consume the remaining tokens after begin_step reserved
     // the normal call. Close that reservation without dispatching another model request.
@@ -354,7 +372,7 @@ async fn step(live: &mut Live) -> Result<Option<RunStatus>, Exit> {
         });
         return Err(exit);
     }
-    let response = stream(live, request, marks, model_call_id).await?;
+    let response = stream(live, request, marks, model_call_id, input_estimate).await?;
     let calls = write_response(live, response, model_call_id).await?;
     // An answer without tool calls ends the run, also during a shutdown: the leaving process
     // finishes it rather than handing it over.
@@ -387,30 +405,26 @@ pub(crate) struct Window {
     pub(crate) questions: HashMap<QuestionId, QuestionRecord>,
 }
 
-pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Exit> {
-    let thread = &live.owned.record.scope;
-    let run = &live.owned.record.run_id;
-    let compaction = read(|| live.store().latest_compaction(thread, live.key())).await?;
-    let after = compaction
-        .as_ref()
-        .map_or(0, |compaction| compaction.through_seq);
-    // To the end: a run's own steps and their results lie past its boundary, which rises only
-    // with new input (core B2).
-    let query = MessageQuery::new(thread).after_seq(after);
-    let all = read(|| live.store().messages(&query)).await?;
-    let mut results = HashMap::new();
-    let mut messages = Vec::new();
-    let mut first_unread = None;
-    for stored in all {
-        if stored.message.role == Role::Tool {
-            results.insert(stored.seq, stored.clone());
+impl Window {
+    /// Transcript messages are append-only. An own step can be beyond an unread input.
+    /// Retain only the contiguous prefix so a later merge still sees that intervening input.
+    /// Mutable call and question records are read again on every step.
+    fn into_history(mut self) -> Vec<StoredMessage> {
+        if let Some(unread) = self.first_unread {
+            self.messages.truncate(
+                self.messages
+                    .partition_point(|message| message.seq < unread),
+            );
         }
-        if stored.seq <= boundary || stored.run_id.as_ref() == Some(run) {
-            messages.push(stored);
-        } else if stored.message.is_read_by(live.key()) {
-            first_unread.get_or_insert(stored.seq);
-        }
+        self.messages
     }
+}
+
+/// Refresh call records for the agent's own messages, including cached history.
+async fn read_own_calls(
+    live: &Live,
+    messages: &[StoredMessage],
+) -> Result<HashMap<ToolCallId, ToolCallRecord>, Exit> {
     let own_calls: Vec<ToolCallId> = messages
         .iter()
         .filter(|stored| {
@@ -424,16 +438,57 @@ pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Ex
         })
         .flat_map(|stored| stored.message.tool_calls.iter().map(|call| call.id.clone()))
         .collect();
-    let calls: HashMap<ToolCallId, ToolCallRecord> = if own_calls.is_empty() {
-        HashMap::new()
-    } else {
-        let query = ToolCallQuery::new(thread).ids(own_calls);
-        read(|| live.store().tool_calls(&query))
-            .await?
-            .into_iter()
-            .map(|call| (call.tool_call_id.clone(), call))
-            .collect()
-    };
+    if own_calls.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let query = ToolCallQuery::new(&live.owned.record.scope).ids(own_calls);
+    Ok(read(|| live.store().tool_calls(&query))
+        .await?
+        .into_iter()
+        .map(|call| (call.tool_call_id.clone(), call))
+        .collect())
+}
+
+async fn read_window(
+    live: &Live,
+    boundary: u64,
+    mut history: Vec<StoredMessage>,
+) -> Result<Window, Exit> {
+    let thread = &live.owned.record.scope;
+    let run = &live.owned.record.run_id;
+    let compaction = read(|| live.store().latest_compaction(thread, live.key())).await?;
+    let after = compaction
+        .as_ref()
+        .map_or(0, |compaction| compaction.through_seq);
+    // To the end: a run's own steps and their results lie past its boundary, which rises only
+    // with new input (core B2).
+    let covered = history.partition_point(|message| message.seq <= after);
+    history.drain(..covered);
+    let cursor = history.last().map_or(after, |last| last.seq);
+    let query = MessageQuery::new(thread)
+        .after_seq(cursor)
+        .context_for(live.key().clone());
+    history.extend(read(|| live.store().messages(&query)).await?);
+    let mut results = HashMap::new();
+    let mut first_unread = None;
+    history.retain(|stored| {
+        // Custom stores can return a superset. Never cache or forward unreadable content.
+        if !stored.message.is_read_by(live.key()) {
+            return false;
+        }
+        if stored.message.role == Role::Tool {
+            results.insert(stored.seq, stored.clone());
+        }
+        if stored.seq <= boundary || stored.run_id.as_ref() == Some(run) {
+            true
+        } else {
+            first_unread.get_or_insert(stored.seq);
+            false
+        }
+    });
+    let messages = history;
+    let calls = read_own_calls(live, &messages).await?;
     let mut question_ids: Vec<QuestionId> = messages
         .iter()
         .filter_map(|stored| stored.message.question_id.clone())
@@ -473,6 +528,7 @@ pub(crate) async fn read_window(live: &Live, boundary: u64) -> Result<Window, Ex
         {
             let query = MessageQuery::new(thread)
                 .through_seq(compaction.through_seq.min(boundary))
+                .context_for(live.key().clone())
                 .roles([Role::User])
                 .visible_only();
             read(|| live.store().messages(&query))
@@ -531,6 +587,8 @@ struct Response {
 
 /// The parts of a response that are open on the wire.
 struct Open {
+    reported_usage: Option<Usage>,
+    input_estimate: Option<u64>,
     text_id: MessageId,
     text: String,
     in_text: bool,
@@ -627,16 +685,17 @@ impl Open {
 }
 
 /// Streams the model's response into the run's events.
-// One table of model events, as the brief gives it.
-#[allow(clippy::too_many_lines)]
+#[tracing::instrument(name = "stonetread.model", skip_all, fields(model_call_id = model_call_id))]
 async fn stream(
     live: &mut Live,
     request: ModelRequest,
     marks: Vec<String>,
     model_call_id: u64,
+    input_estimate: Option<u64>,
 ) -> Result<Response, Exit> {
-    let signals = live.owned.signals.clone();
     let mut open = Open {
+        reported_usage: None,
+        input_estimate,
         text_id: MessageId::for_server(),
         text: String::new(),
         in_text: false,
@@ -650,55 +709,125 @@ async fn stream(
         marks,
         held: String::new(),
     };
+    let result = receive(live, &request, &mut open).await;
+    let end = match result {
+        Ok(finish) => Ok(finish),
+        Err(Cut::Lost) => return Err(Exit::Lost),
+        Err(Cut::Stopped) => Err((json!({ "cut_off": "stop" }), Exit::Cancelled)),
+        Err(Cut::Failed(message)) => Err((
+            json!({ "error": message }),
+            Exit::Failed(Error::new(ErrorCode::ModelFailed, message)),
+        )),
+        Err(Cut::Incomplete { reason }) => Err((
+            json!({ "finish_reason": reason }),
+            Exit::Failed(Error::new(
+                ErrorCode::ModelFailed,
+                format!("the model returned an incomplete response ({reason})"),
+            )),
+        )),
+    };
+    if end.is_err() {
+        live.owned.port.hurry();
+    }
+    open.close_all(live, end.is_err());
+    // Share one accounting path across successful, failed and stopped streams.
+    let estimated = open.reported_usage.is_none();
+    let (open, usage) = match open.reported_usage {
+        Some(usage) => (open, usage),
+        None => live
+            .tokenizer
+            .measure(move |counter| {
+                let usage = estimate(&request, &open, counter);
+                (open, usage)
+            })
+            .await
+            .map_err(Exit::Failed)?,
+    };
+    match end {
+        Ok(finish) => Ok(Response {
+            reasoning: open.reasoning,
+            text_id: open.text_id,
+            text: open.text,
+            calls: open.calls,
+            usage,
+            estimated,
+            finish,
+        }),
+        Err((detail, exit)) => {
+            for (id, text) in open.reasoning {
+                live.cut_short.push(
+                    Message::reasoning(text)
+                        .id(id)
+                        .author(live.author.clone())
+                        .incomplete(true),
+                );
+            }
+            if open.text_started {
+                live.cut_short.push(
+                    Message::assistant(open.text)
+                        .id(open.text_id)
+                        .author(live.author.clone())
+                        .incomplete(true),
+                );
+            }
+            live.usage.add(usage);
+            live.open_model_call = Some(ModelCallFinish {
+                id: model_call_id,
+                usage,
+                usage_estimated: estimated,
+                detail: Some(detail),
+            });
+            Err(exit)
+        }
+    }
+}
+
+enum Cut {
+    Lost,
+    Stopped,
+    Failed(String),
+    Incomplete { reason: &'static str },
+}
+
+// One table of model events, as the brief gives it.
+#[allow(clippy::too_many_lines)]
+async fn receive(
+    live: &Live,
+    request: &ModelRequest,
+    open: &mut Open,
+) -> Result<FinishReason, Cut> {
+    let signals = live.owned.signals.clone();
     let provider = live.model.provider.clone();
     let started = tokio::select! {
         biased;
-        () = signals.lost() => return Err(Exit::Lost),
+        () = signals.lost() => return Err(Cut::Lost),
         () = signals.cancelled() => {
-            return Err(cut(live, &mut open, &request, model_call_id, Cut::Stopped));
+            return Err(Cut::Stopped);
         }
         started = provider.stream(request.clone()) => started,
     };
-    let mut events = match started {
-        Ok(events) => events,
-        Err(error) => {
-            return Err(cut(
-                live,
-                &mut open,
-                &request,
-                model_call_id,
-                Cut::Failed(error.to_string()),
-            ));
-        }
-    };
-    let mut usage = None;
+    let mut events = started.map_err(|error| Cut::Failed(error.to_string()))?;
     let mut finish = None;
     let mut seen = 0usize;
     loop {
         let event = tokio::select! {
             biased;
-            () = signals.lost() => return Err(Exit::Lost),
+            () = signals.lost() => return Err(Cut::Lost),
             () = signals.cancelled() => {
-                return Err(cut(live, &mut open, &request, model_call_id, Cut::Stopped));
+                return Err(Cut::Stopped);
             }
             event = events.next() => event,
         };
         let event = match event {
             None => break,
             Some(Err(error)) => {
-                return Err(cut(
-                    live,
-                    &mut open,
-                    &request,
-                    model_call_id,
-                    Cut::Failed(error.to_string()),
-                ));
+                return Err(Cut::Failed(error.to_string()));
             }
             Some(Ok(event)) => event,
         };
         seen += 1;
         if seen.is_multiple_of(ROOM_EVERY) {
-            live.owned.port.room().await?;
+            live.owned.port.room().await.map_err(|_| Cut::Lost)?;
         }
         let port = &live.owned.port;
         match event {
@@ -720,7 +849,7 @@ async fn stream(
                         delta: piece,
                     });
                     if over.is_some() {
-                        return Err(too_large(live, &mut open, &request, model_call_id));
+                        return Err(Cut::Failed(limits::ANSWER_TOO_LARGE.to_owned()));
                     }
                 }
             }
@@ -744,7 +873,7 @@ async fn stream(
                     delta: piece,
                 });
                 if over.is_some() {
-                    return Err(too_large(live, &mut open, &request, model_call_id));
+                    return Err(Cut::Failed(limits::ANSWER_TOO_LARGE.to_owned()));
                 }
             }
             ModelEvent::ToolCallStart { index, name, .. } => {
@@ -753,13 +882,7 @@ async fn stream(
                     continue;
                 }
                 if let Err(error) = stonetread_core::limits::check_stored_tool_name(&name) {
-                    return Err(cut(
-                        live,
-                        &mut open,
-                        &request,
-                        model_call_id,
-                        Cut::Failed(error.message().to_owned()),
-                    ));
+                    return Err(Cut::Failed(error.message().to_owned()));
                 }
                 open.close_reasoning(live, false);
                 open.close_text(live, false);
@@ -803,17 +926,13 @@ async fn stream(
                     None => open.early.entry(index).or_default().push_str(&delta),
                 }
             }
-            ModelEvent::Usage(reported) => usage = Some(reported),
+            ModelEvent::Usage(reported) => open.reported_usage = Some(reported),
             ModelEvent::Finish(reason) => finish = Some(reason),
         }
     }
     let Some(finish) = finish else {
-        return Err(cut(
-            live,
-            &mut open,
-            &request,
-            model_call_id,
-            Cut::Failed("the model's response ended before it finished".to_owned()),
+        return Err(Cut::Failed(
+            "the model's response ended before it finished".to_owned(),
         ));
     };
     if matches!(finish, FinishReason::Length | FinishReason::ContentFilter) {
@@ -822,13 +941,7 @@ async fn stream(
         } else {
             "content_filter"
         };
-        return Err(cut(
-            live,
-            &mut open,
-            &request,
-            model_call_id,
-            Cut::Incomplete { reason, usage },
-        ));
+        return Err(Cut::Incomplete { reason });
     }
     if !open.early.is_empty() {
         tracing::warn!(
@@ -836,89 +949,7 @@ async fn stream(
             "the model sent arguments for a tool call it never started; they are dropped"
         );
     }
-    open.close_all(live, false);
-    let (usage, estimated) = match usage {
-        Some(usage) => (usage, false),
-        None => (estimate(&request, &open), true),
-    };
-    Ok(Response {
-        reasoning: open.reasoning,
-        text_id: open.text_id,
-        text: open.text,
-        calls: open.calls,
-        usage,
-        estimated,
-        finish,
-    })
-}
-
-enum Cut {
-    Stopped,
-    Failed(String),
-    Incomplete {
-        reason: &'static str,
-        usage: Option<Usage>,
-    },
-}
-
-/// A stop or a model failure while streaming: what went out is let out at once, closed as
-/// cut short, and kept for the finish with the model call's estimated usage.
-fn cut(
-    live: &mut Live,
-    open: &mut Open,
-    request: &ModelRequest,
-    model_call_id: u64,
-    how: Cut,
-) -> Exit {
-    live.owned.port.hurry();
-    open.close_all(live, true);
-    for (id, text) in &open.reasoning {
-        let mut message = Message::reasoning(text.clone())
-            .id(id.clone())
-            .author(live.author.clone());
-        message.incomplete = true;
-        live.cut_short.push(message);
-    }
-    if open.text_started {
-        let mut message = Message::assistant(open.text.clone())
-            .id(open.text_id.clone())
-            .author(live.author.clone());
-        message.incomplete = true;
-        live.cut_short.push(message);
-    }
-    let (detail, reported) = match &how {
-        Cut::Stopped => (json!({ "cut_off": "stop" }), None),
-        Cut::Failed(message) => (json!({ "error": message }), None),
-        Cut::Incomplete { reason, usage } => (json!({ "finish_reason": reason }), *usage),
-    };
-    let usage = reported.unwrap_or_else(|| estimate(request, open));
-    live.usage.add(usage);
-    live.open_model_call = Some(ModelCallFinish {
-        id: model_call_id,
-        usage,
-        usage_estimated: reported.is_none(),
-        detail: Some(detail),
-    });
-    match how {
-        Cut::Stopped => Exit::Cancelled,
-        Cut::Failed(message) => Exit::Failed(Error::new(ErrorCode::ModelFailed, message)),
-        Cut::Incomplete { reason, .. } => Exit::Failed(Error::new(
-            ErrorCode::ModelFailed,
-            format!("the model returned an incomplete response ({reason})"),
-        )),
-    }
-}
-
-/// A step whose text or reasoning reached the store's payload limit: closed `incomplete` there,
-/// and the run fails.
-fn too_large(live: &mut Live, open: &mut Open, request: &ModelRequest, model_call_id: u64) -> Exit {
-    cut(
-        live,
-        open,
-        request,
-        model_call_id,
-        Cut::Failed(limits::ANSWER_TOO_LARGE.to_owned()),
-    )
+    Ok(finish)
 }
 
 /// An application hook awaited inside a run, raced with the tools' token, which fires on a stop,
@@ -969,19 +1000,18 @@ pub(crate) fn may_start(live: &Live) -> Result<(), Exit> {
 
 /// The usage of a response the provider did not report: the token count of the request for
 /// the input and of the text produced for the output.
-fn estimate(request: &ModelRequest, open: &Open) -> Usage {
-    let third = |bytes: usize| u64::try_from(bytes.div_ceil(3)).unwrap_or(u64::MAX);
-    let reasoning: usize = open.reasoning.iter().map(|(_, text)| text.len()).sum();
-    let calls: usize = open
-        .calls
-        .iter()
-        .map(|call| call.name.len() + call.arguments.len())
-        .sum();
-    Usage::new(
-        token_count(request),
-        third(open.text.len() + calls) + third(reasoning),
+fn estimate(request: &ModelRequest, open: &Open, tokenizer: &crate::TokenCounter) -> Usage {
+    let content = std::iter::once(open.text.as_str()).chain(
+        open.calls
+            .iter()
+            .flat_map(|call| [call.name.as_str(), call.arguments.as_str()]),
+    );
+    tokenizer.usage(
+        open.input_estimate
+            .unwrap_or_else(|| token_count(request, tokenizer)),
+        content,
+        open.reasoning.iter().map(|(_, text)| text.as_str()),
     )
-    .reasoning_tokens(third(reasoning))
 }
 
 /// The step's messages, calls and model call usage, in one write. Returns the calls as stored.

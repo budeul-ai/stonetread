@@ -678,6 +678,9 @@ impl RunWriter {
         let jobs = self.jobs.clone();
         let done = self.done_tx.clone();
         let finishing = matches!(write, Write::Finish(_));
+        if finishing {
+            self.lease.begin_finish(&key.0, key.1);
+        }
         self.jobs.tracker.spawn(async move {
             let outcome = tokio::select! {
                 outcome = make(&jobs, &key, (fence, &author), write, drafts) => outcome,

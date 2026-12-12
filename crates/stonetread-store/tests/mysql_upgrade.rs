@@ -299,3 +299,53 @@ async fn demotion_replaces_the_writer_connection() {
         "a demoted connection must not be given back to the writer"
     );
 }
+
+/// DDL can succeed before the migration journal is marked complete. Retry the same
+/// migration with live queue rows of both kinds and verify their distinct unique keys.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn dispatch_ddl_replay_keeps_both_queues_intact() {
+    let Some(database) = TestDatabase::create("st_dispatch_upgrade").await else {
+        return;
+    };
+    let store = database.store();
+    store
+        .pool()
+        .execute(
+            "INSERT INTO st_execution_scopes(id, scope_key) VALUES (71, 'plans');
+         INSERT INTO st_threads(id, thread_key) VALUES (71,'plans');
+         INSERT INTO st_runs(scope_id,run_key,agent_key,status,requested_by,request)
+           VALUES (71,'ordinary','search','queued','user:one',JSON_OBJECT()),
+                  (71,'plan-a','search','queued','user:one',JSON_OBJECT('dispatch_id','a')),
+                  (71,'plan-b','search','queued','user:one',JSON_OBJECT('dispatch_id','b'));
+         UPDATE st_migrations SET success=FALSE WHERE version=7",
+        )
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT run_key FROM st_runs WHERE scope_id=71 AND status='queued' ORDER BY run_key",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(keys, ["ordinary", "plan-a", "plan-b"]);
+    for (agent, request) in [("search", "{}"), ("summary", r#"{"dispatch_id":"a"}"#)] {
+        let err = sqlx::query(
+            "INSERT INTO st_runs(scope_id,run_key,agent_key,status,requested_by,request)
+               VALUES (71,'conflict',?,'queued','user:one',?)",
+        )
+        .bind(agent)
+        .bind(request)
+        .execute(store.pool())
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().kind(),
+            sqlx::error::ErrorKind::UniqueViolation
+        );
+    }
+}

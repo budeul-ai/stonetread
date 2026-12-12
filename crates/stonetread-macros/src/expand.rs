@@ -86,7 +86,12 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         Description::Built(tokens) => tokens,
     };
 
-    let (takes_cx, parameters) = parameters(&function)?;
+    let input = structured_input(&function)?;
+    let (takes_cx, parameters) = if let Some((with_context, _)) = input {
+        (with_context, Vec::new())
+    } else {
+        parameters(&function)?
+    };
 
     let vis = &function.vis;
     let name = &function.sig.ident;
@@ -167,6 +172,34 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         .map(::stonetread::__private::ToolReturn::into_output)
     };
 
+    let approval = options.approval.then(|| quote! { .approval() });
+    let idempotent = options.idempotent.then(|| quote! { .idempotent() });
+    if let Some((_, ty)) = input {
+        let gate = options.gate.as_ref().map_or_else(
+            || quote! { ::core::option::Option::None },
+            |path| quote_spanned! { path.span()=> ::core::option::Option::Some(#path) },
+        );
+        return Ok(quote! {
+            #(#outer_attrs)*
+            #[must_use]
+            #vis fn #name() -> ::stonetread::Tool {
+                #body
+
+                ::stonetread::Tool::builder(#tool_name)
+                    .description(#description)
+                    .input_function(
+                        #gate,
+                        |#cx: ::stonetread::ToolContext,
+                         #args: ::stonetread::Input<#ty>| async move {
+                            #body_name(#passed_cx #args).await #into_output
+                        },
+                    )
+                    #approval
+                    #idempotent
+            }
+        });
+    }
+
     let gate = options.gate.as_ref().map(|path| {
         // The application's gate function, spanned at the attribute so a wrong signature is
         // reported there.
@@ -182,8 +215,6 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
             })
         }
     });
-    let approval = options.approval.then(|| quote! { .approval() });
-    let idempotent = options.idempotent.then(|| quote! { .idempotent() });
 
     Ok(quote! {
         #(#cfg_attrs)*
@@ -465,6 +496,34 @@ fn description(doc_attrs: &[&Attribute]) -> Option<Description> {
     ))
 }
 
+/// An explicit `Input<T>` owns the whole argument object. Let Rust check the gate
+/// signature and the Serde and `JsonSchema` bounds on the application's type.
+fn structured_input(function: &ItemFn) -> syn::Result<Option<(bool, &Type)>> {
+    let inputs = &function.sig.inputs;
+    let takes_cx = matches!(inputs.first(), Some(FnArg::Typed(arg)) if is_tool_context(&arg.ty));
+    for arg in inputs.iter().skip(usize::from(takes_cx)) {
+        if let FnArg::Typed(typed) = arg
+            && let Type::Path(path) = strip(&typed.ty)
+            && last_ident(path).as_deref() == Some("Input")
+        {
+            let Some(inner) = single_argument(path) else {
+                return Err(Error::new(
+                    typed.ty.span(),
+                    "expected Input<T> with one object type",
+                ));
+            };
+            if inputs.len() != usize::from(takes_cx) + 1 {
+                return Err(Error::new(
+                    typed.ty.span(),
+                    "Input<T> takes the whole argument object and cannot be mixed with named parameters",
+                ));
+            }
+            return Ok(Some((takes_cx, inner)));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether the first parameter is `&ToolContext`, and the other parameters.
 fn parameters(function: &ItemFn) -> syn::Result<(bool, Vec<Parameter>)> {
     let mut takes_cx = false;
@@ -581,7 +640,7 @@ fn unsupported(ty: &Type) -> Error {
     Error::new(
         ty.span(),
         format!(
-            "`{}` is not a type #[tool] can describe to the model. A parameter is String, bool, an integer, f32, f64, Vec<T>, Option<T> or serde_json::Value (the macro reads the type's name, so an alias is not followed); for anything else, {FUNCTION_HINT}",
+            "`{}` is not a type #[tool] can describe to the model. A parameter is String, bool, an integer, f32, f64, Vec<T>, Option<T> or serde_json::Value. For a custom object use a single Input<T> (the macro reads the type's name, so an alias is not followed); for anything else, {FUNCTION_HINT}",
             shown(ty)
         ),
     )
@@ -659,6 +718,35 @@ mod tests {
             pub async fn transfer(cx: &ToolContext, to: String, amount: u64) -> ToolResult<String> {
                 Ok(String::new())
             }
+        }
+    }
+
+    #[test]
+    fn a_structured_input_takes_the_whole_object() {
+        let out = expanded(
+            quote!(gate = check),
+            quote! {
+                /// Doc.
+                async fn search(cx: &ToolContext, Input(query): stonetread::Input<SearchArgs>)
+                    -> ToolResult<String> { Ok(query.city) }
+            },
+        );
+        assert!(out.contains(". input_function ("), "{out}");
+        assert!(!out.contains("struct SearchArgs"), "{out}");
+        assert!(!out.contains("with_typed_arguments"), "{out}");
+        for inputs in [
+            quote! { input: Input<Query>, limit: u32 },
+            quote! { city: String, input: Input<Query> },
+            quote! { input: Input<Query, More> },
+        ] {
+            let error = error_of(
+                quote!(),
+                quote! {
+                    /// Doc.
+                    async fn search(#inputs) -> ToolResult<String> { Ok(String::new()) }
+                },
+            );
+            assert!(error.contains("Input<T>"), "{error}");
         }
     }
 

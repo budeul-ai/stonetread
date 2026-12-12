@@ -9,7 +9,7 @@
 `receive`는 AG-UI 요청을 여기서 읽는다(`agui`). 요청에서 질문의 답, 결과를 기다리던 Client Tool
 호출의 결과, 사람의 새 메시지, 화면이 내놓은 도구를 읽어 `stonetread-engine`에 넘긴다. 기다리는 질문의 답은 요청의
 `resume`에 실려 오고, 기다리지 않는 질문의 답은 `metadata.stonetread.questionId`가 붙은 사람의 메시지로
-온다. `stonetread-engine`이 `Store`에 기록한다. 클라이언트는 가진 메시지 목록을 다시 보낼 수 있다. 저장소는 사용자 메시지 ID로 이미 접수한 입력을 식별하고, 도구 결과는 현재 호출 상태와 대조한다. 무엇을 저장하는지는 [Runtime의 run lifecycle](runtime.md#run-lifecycle-누가-언제-도는가)에 있다.
+온다. `stonetread-engine`이 `Store`에 기록한다. 클라이언트는 가진 메시지 목록을 다시 보낼 수 있다. 저장소는 사용자 메시지 ID로 이미 접수한 입력을 식별하고, 도구 결과는 현재 호출 상태와 대조한다. 무엇을 저장하는지는 [Runtime의 실행과 결과 조회](runtime.md#run-lifecycle-누가-언제-도는가)에 있다.
 
 - **본문은 ag-ui-rust의 호환 경계로 읽는다**(`agui::decode`, axum extractor `agui::Input`). 그냥 serde가 받지 않는 것
   (`forwardedProps: null` 같은 것)도 받고, `Content-Type`이 없어도 읽는다. 그 경고는 `tracing`으로 남긴다. `Input`의
@@ -321,7 +321,7 @@ CUSTOM                name: stonetread.message
 ## 질문 카드
 
 기다리지 않는 질문은 AG-UI의 interrupt가 아니다. 화면에는 activity 메시지 하나로 나간다. 이것이 질문
-카드다. 자세한 동작은 [도는 run에 온 입력과 기다리지 않는 질문](mid-run-input.md)에 있다.
+카드다. 자세한 동작은 [실행 중 입력과 비차단 질문](scheduling.md)에 있다.
 
 - **종류는 `stonetread.question`이다.** 카드에는 질문과 선택지, 그리고 상태(열림, 답함, 만료, 취소)가
   실린다. 내용은 저장된 질문에서 읽어 만든다. 대화 스냅숏의 카드도 같은 곳에서 나온다
@@ -443,7 +443,7 @@ Agent Navigator의 `ThreadAgent`는 `HttpAgent`를 상속해 run 응답과 threa
    꺼진다. run이 도는 중에 사람이 쓴 메시지와 질문의 답은 SSE를 돌려주지 않는
    `POST /threads/{id}/messages`로 보내고, 이미 열려 있는 스트림이 그 뒤를 전한다. 질문의 답은 메시지의
    `metadata.stonetread.questionId`에 질문의 id를 싣는다. 이 엔드포인트는
-   [도는 run에 온 입력과 기다리지 않는 질문](mid-run-input.md#일하는-중에-화면이-보내는-방법)에 있다.
+   [실행 중 입력과 비차단 질문](scheduling.md#일하는-중에-화면이-보내는-방법)에 있다.
 9. **질문 카드를 그린다.** activity 종류 `stonetread.question`의 메시지다. 같은 id로 다시 오면 갈아
    끼운다.
 10. **승인 카드는 질문의 내용을 표시한다.** 도구, 인자, 계정과 계정의 주인을 보여 주고, 기억할 수 있는

@@ -81,6 +81,15 @@ pub(crate) const MAX_CYCLES_A_TICK: u32 = 4;
 /// gives; `sweep_interval` is the engine's own (runtime.md "주기적으로 찾는다").
 #[derive(Debug, Clone)]
 pub struct EngineSettings {
+    /// Optional token counters keyed by model name or by `provider:model`.
+    #[cfg_attr(
+        not(any(feature = "tiktoken", feature = "huggingface")),
+        expect(
+            clippy::zero_sized_map_values,
+            reason = "Only the byte estimator exists in this build. Keep the public registry type and registration API independent of enabled tokenizers."
+        )
+    )]
+    pub tokenizers: std::collections::BTreeMap<String, crate::TokenCounter>,
     /// The name written as `lease_owner`. Default: `worker-` and 12 hex digits of a UUID v7.
     pub worker_name: String,
     /// How long a lease lasts; it is renewed every third of it. Default 15 s.
@@ -126,6 +135,7 @@ pub struct EngineSettings {
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
+            tokenizers: std::collections::BTreeMap::new(),
             worker_name: default_worker_name(),
             store_write_timeout: Duration::from_secs(15),
             store_retry_for: None,
@@ -165,6 +175,12 @@ impl EngineSettings {
     /// `INVALID_ARGUMENT` otherwise.
     pub fn validate(&self) -> Result<()> {
         stonetread_core::limits::check_lease_owner(&self.worker_name)?;
+        for model in self.tokenizers.keys() {
+            stonetread_core::limits::check_model_name(model)?;
+            if model.trim().is_empty() {
+                return Err(Error::invalid_argument("a tokenizer needs a model name"));
+            }
+        }
         let mut durations = vec![
             ("lease_duration", self.lease_duration, MAX_SHORT_DURATION),
             ("flush_interval", self.flush_interval, MAX_SHORT_DURATION),

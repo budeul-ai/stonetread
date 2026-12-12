@@ -75,6 +75,68 @@ async fn every_page_of_the_list_is_read() {
 }
 
 #[tokio::test]
+async fn concurrent_misses_read_each_page_once_for_the_same_credential_and_selection() {
+    let server = server().await;
+    *server.state.list_ttl_ms.lock().unwrap() = Some(60_000);
+    *server.state.page_size.lock().unwrap() = Some(2);
+    let requests = support::Asked::default();
+    let set = toolset(&server.url)
+        .account("alice")
+        .credentials(requests.function(|_| "a".into()))
+        .build()
+        .unwrap();
+    let start = run_start("alice");
+    let listings = futures::future::join_all((0..32).map(|_| set.list_tools(&start))).await;
+    for listing in listings {
+        let result = listing.unwrap();
+        assert!(!result.stale);
+        assert_eq!(result.tools.len(), 5);
+    }
+    assert_eq!(requests.requests().len(), 32);
+    assert_eq!(server.state.list_calls(), 3);
+}
+
+#[tokio::test]
+async fn an_in_flight_read_is_private_to_the_credential_and_selection() {
+    let server = server().await;
+    *server.state.list_ttl_ms.lock().unwrap() = Some(60_000);
+    *server.state.list_cache_scope.lock().unwrap() = Some(CacheScope::Private);
+    let build = |token, name| {
+        toolset(&server.url)
+            .account("shared")
+            .credentials(always(token))
+            .tools([name])
+            .build()
+            .unwrap()
+    };
+    let sets = [
+        build("a", "echo"),
+        build("a", "whoami"),
+        build("b", "echo"),
+        build("a", "echo"),
+    ];
+    let start = run_start("alice");
+    let results = futures::future::join_all(sets.iter().map(|set| set.list_tools(&start))).await;
+    for (result, expected) in results.into_iter().zip(["echo", "whoami", "echo", "echo"]) {
+        assert_eq!(names(&result.unwrap()), [expected]);
+    }
+    assert_eq!(server.state.list_calls(), 3);
+}
+
+#[tokio::test]
+async fn simultaneous_zero_ttl_requests_are_each_answered_by_the_server() {
+    let server = server().await;
+    *server.state.list_ttl_ms.lock().unwrap() = Some(0);
+    let set = toolset(&server.url).build().unwrap();
+    let start = run_start("alice");
+    let listings = futures::future::join_all((0..8).map(|_| set.list_tools(&start))).await;
+    for listing in listings {
+        assert!(!listing.unwrap().stale);
+    }
+    assert_eq!(server.state.list_calls(), 8);
+}
+
+#[tokio::test]
 async fn a_private_list_is_read_again_only_after_its_lifetime() {
     let server = server().await;
     *server.state.list_ttl_ms.lock().unwrap() = Some(300);
@@ -86,6 +148,42 @@ async fn a_private_list_is_read_again_only_after_its_lifetime() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     set.list_tools(&run_start("alice")).await.unwrap();
     assert_eq!(server.state.list_calls(), 2);
+}
+
+#[tokio::test]
+async fn one_private_or_zero_ttl_page_limits_the_entire_listing() {
+    use support::raw::{Raw, raw_server};
+
+    for (scope, ttl, expected_pages) in [
+        ("public", 60_000, 2),
+        ("private", 60_000, 4),
+        ("public", 0, 6),
+    ] {
+        let server = raw_server(move |r| match r.rpc_method.as_str() {
+            "server/discover" => Raw::discover(&r.id),
+            "tools/list" if r.body["params"]["cursor"].is_string() => Raw::result(
+                &r.id,
+                &json!({"tools": [], "ttlMs": ttl, "cacheScope": scope}),
+            ),
+            "tools/list" => Raw::result(
+                &r.id,
+                &json!({"tools": [], "ttlMs": 60_000, "cacheScope": "public", "nextCursor": "p2"}),
+            ),
+            _ => Raw::accepted(),
+        })
+        .await;
+        for credential in ["tok-A", "tok-A", "tok-B"] {
+            shared_label(&server.url, credential)
+                .list_tools(&run_start("alice"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            server.count("tools/list"),
+            expected_pages,
+            "{scope} ttl={ttl}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -340,7 +438,7 @@ async fn a_failed_listing_never_returns_another_credentials_list() {
 #[tokio::test]
 async fn a_failed_listing_never_returns_another_credentials_public_list() {
     let server = support::raw::raw_server(per_token_lists(
-        json!({"cacheScope": "public", "ttlMs": 0, "cacheScope": "private"}),
+        json!({"cacheScope": "public", "ttlMs": 0}),
         unavailable,
     ))
     .await;

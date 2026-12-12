@@ -10,6 +10,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyTuple, PyType};
+use pyo3_async_runtimes::TaskLocals;
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::{self, Failure};
@@ -97,8 +98,7 @@ pub(crate) fn type_name(obj: &Bound<'_, PyAny>) -> String {
 
 /// The loop callbacks are sent to, and the context they run in (a copy of it per call).
 pub(crate) struct HomeLoop {
-    event_loop: Py<PyAny>,
-    context: Py<PyAny>,
+    locals: TaskLocals,
     runtime: Option<Py<PyAny>>,
     generation: u64,
     retired: Arc<AtomicBool>,
@@ -108,14 +108,8 @@ pub(crate) struct HomeLoop {
 impl HomeLoop {
     /// The running loop and a copy of the current context.
     pub(crate) fn current(py: Python<'_>) -> PyResult<Self> {
-        let event_loop = crate::rt::running_loop(py)?.into_any().unbind();
-        let context = py
-            .import("contextvars")?
-            .call_method0("copy_context")?
-            .unbind();
         Ok(Self {
-            event_loop,
-            context,
+            locals: TaskLocals::with_running_loop(py)?.copy_context(py)?,
             runtime: None,
             generation: 0,
             retired: Arc::new(AtomicBool::new(false)),
@@ -126,8 +120,8 @@ impl HomeLoop {
 
 impl HomeLoop {
     fn running(&self, py: Python<'_>) -> PyResult<bool> {
-        self.event_loop
-            .bind(py)
+        self.locals
+            .event_loop(py)
             .call_method0("is_running")?
             .is_truthy()
     }
@@ -202,8 +196,7 @@ pub(crate) fn claim_home_loop(
     let event_loop = crate::rt::running_loop(py)?;
     let claim = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
     let home = Arc::new(HomeLoop {
-        event_loop: event_loop.clone().unbind(),
-        context: context.clone().unbind(),
+        locals: TaskLocals::new(event_loop.clone()).with_context(context.clone()),
         runtime,
         generation: claim,
         retired: Arc::new(AtomicBool::new(false)),
@@ -215,7 +208,7 @@ pub(crate) fn claim_home_loop(
             .first_key_value()
             .map(|(key, home)| (*key, home.clone()));
         let replace = if let Some((_, old)) = &seen
-            && !old.event_loop.bind(py).is(&event_loop)
+            && !old.locals.event_loop(py).is(&event_loop)
         {
             if old.running(py)? {
                 return Err(PyRuntimeError::new_err(
@@ -444,8 +437,8 @@ where
                 .import(py, "stonetread._invoke", "schedule")
                 .map_err(|error| BridgeError::Scheduling(errors::describe(py, &error)))?;
             match schedule.call1((
-                home.event_loop.bind(py),
-                home.context.bind(py),
+                home.locals.event_loop(py),
+                home.locals.context(py),
                 callable,
                 is_async,
                 args,
@@ -454,8 +447,8 @@ where
                 Ok(cancel) => Ok(CancelOnDrop(Some(cancel.unbind()))),
                 Err(error) => {
                     let closed = home
-                        .event_loop
-                        .bind(py)
+                        .locals
+                        .event_loop(py)
                         .call_method0("is_closed")
                         .and_then(|closed| closed.is_truthy())
                         .unwrap_or(false);
@@ -500,7 +493,7 @@ pub(crate) fn call_python_now<T>(
         let result = args(py).and_then(|args| {
             let home = current_loop(None)
                 .ok_or_else(|| PyRuntimeError::new_err("the Runtime has closed"))?;
-            let context = home.context.bind(py).call_method0("copy")?;
+            let context = home.locals.context(py).call_method0("copy")?;
             let invoke = py.import("stonetread._invoke")?.getattr("invoke_gate")?;
             context.call_method1("run", (invoke, callable.bind(py), args))
         });

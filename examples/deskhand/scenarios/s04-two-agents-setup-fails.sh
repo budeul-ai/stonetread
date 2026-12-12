@@ -3,7 +3,7 @@
 # it is unread (an approval answered, its continuing run queued). Scripted.
 #
 # Expected (multi-agent.md, api.md AGENT_SETUP_FAILED):
-# - "@support @ops": support answers first, ops starts after it (starts_after) and reads
+# - "@support @ops": support answers first, ops starts only after support succeeds and reads
 #   support's answer as "[Support] ...";
 # - the continuing run of ops fails at start with AGENT_SETUP_FAILED (the screen sees
 #   RUN_ERROR); what becomes of the approved call is not said: recorded here. The answer
@@ -25,6 +25,7 @@ call lookup_order {\"order_id\":\"A-1002\"}
 text Ops here: I looked at A-1002." >"$VAR/s4-a.out"
 grep -E 'RUN_STARTED|RUN_FINISHED|TOOL_CALL_START' "$VAR/s4-a.out"
 call=$(calls "$T" | awk -F'\t' '$2=="lookup_order"{print $1}')
+[ -n "$call" ] || { echo "ops did not run lookup_order"; fail=1; }
 grep -h '"Support here' "$VAR"/model-requests-desk-*.jsonl | python3 -c '
 import json,sys
 for l in sys.stdin:

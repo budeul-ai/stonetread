@@ -1051,6 +1051,55 @@ fn lost_lines(log: &std::sync::Mutex<Vec<u8>>, run: &RunHandle) -> Vec<String> {
         .collect()
 }
 
+#[tokio::test]
+async fn renewal_during_finish_ignores_our_committed_finish() {
+    let (log, _guard) = capture();
+    let h = Harness::memory(1).await;
+    let reply = Hold::new();
+    h.a()
+        .store
+        .fault_next("finish_run", Fault::HoldReply(reply.clone()));
+    let t = thread("t");
+    let run = started(&h, 0, &t, "a", vec![end(RunStatus::Succeeded)], &reply).await;
+    // The store no longer renews this row, but the writer hasn't seen the reply yet.
+    assert_eq!(h.run(&run.run_ref()).await.status, RunStatus::Succeeded);
+    h.a().tick_lease().await;
+    assert_eq!(h.a().store.count("renew_leases"), 1);
+    reply.release();
+    wait_until("the finish reply", || async {
+        h.a().store.count("finish_run") == 1 && h.a().control.held().is_empty()
+    })
+    .await;
+    assert!(lost_lines(&log, &run).is_empty(), "{}", logged(&log));
+}
+
+#[tokio::test]
+async fn renewal_during_finish_still_warns_once_when_another_owner_won() {
+    let (log, _guard) = capture();
+    let h = Harness::memory(2).await;
+    // This time the original finish has not reached the store yet.
+    let write = h.a().store.hold_next("finish_run");
+    let t = thread("t");
+    let run = started(&h, 0, &t, "a", vec![end(RunStatus::Succeeded)], &write).await;
+    h.body.on_takeover("a", vec![end(RunStatus::Succeeded)]);
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    h.wait_status(&run.run_ref(), RunStatus::Succeeded).await;
+    assert_eq!(h.run(&run.run_ref()).await.attempt, 2);
+    h.a().tick_lease().await;
+    assert_eq!(h.a().store.count("renew_leases"), 1);
+    write.release();
+    wait_until("the old owner's fenced finish", || async {
+        h.a().store.count("finish_run") == 1 && h.a().control.held().is_empty()
+    })
+    .await;
+    let lines = lost_lines(&log, &run);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    for part in ["WARN", "attempt=1", "a write was fenced out"] {
+        assert!(lines[0].contains(part), "{part:?} in {}", lines[0]);
+    }
+}
+
 /// The writer fences out a run; separately, a renewal finds another owner: one WARN line each,
 /// with the thread, the run, the attempt and why.
 #[tokio::test]

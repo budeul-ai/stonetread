@@ -1,59 +1,71 @@
-//! Reading `text/event-stream` as chat completion services send it: one `data:` line per
-//! event. Bytes arrive in whatever pieces the network delivers, so a line can be split
-//! across two of them, and so can a UTF-8 character.
+//! A bounded reader for the one-JSON-per-data-line dialect used by model APIs.
 
-/// Collects bytes and gives back the payload of each complete `data:` line.
-#[derive(Debug, Default)]
-pub(crate) struct DataLines {
-    buffer: Vec<u8>,
-    error_event: bool,
-}
+use futures::{Stream, StreamExt, TryStreamExt, future};
+use stonetread_core::{limits::MAX_PAYLOAD_BYTES, model::ModelError};
+use tokio::io::AsyncRead;
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
+use tokio_util::io::StreamReader;
 
-/// A provider's SSE data payload and its optional error event type.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Payload {
     pub(crate) data: String,
     pub(crate) error_event: bool,
 }
 
-impl DataLines {
-    /// Adds bytes and returns the payloads of the lines they completed, in order.
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Payload> {
-        let mut payloads = Vec::new();
-        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-            self.buffer.extend_from_slice(part);
-            if part.ends_with(b"\n") {
-                if let Some(payload) = payload_of(&self.buffer, &mut self.error_event) {
-                    payloads.push(payload);
-                }
-                self.buffer.clear();
-            }
-        }
-        payloads
-    }
-
-    /// What is left when the stream ends without a final newline.
-    pub(crate) fn finish(&mut self) -> Option<Payload> {
-        let line = std::mem::take(&mut self.buffer);
-        payload_of(&line, &mut self.error_event)
-    }
+/// A final Responses event can repeat the entire output. Allow up to the framework's
+/// maximum payload size per line, without buffering an entire response or HTTP chunk.
+pub(crate) fn payloads(
+    response: reqwest::Response,
+) -> impl Stream<Item = Result<Payload, ModelError>> {
+    let bytes = response.bytes_stream().map_err(std::io::Error::other);
+    data_lines(StreamReader::new(bytes), MAX_PAYLOAD_BYTES)
 }
 
-/// The text after `data:` on a line, or nothing for any other line (a comment, an `event:`
-/// line, a blank separator).
-fn payload_of(line: &[u8], error_event: &mut bool) -> Option<Payload> {
-    let decoded = String::from_utf8_lossy(line);
-    let line = decoded.trim_end_matches(['\r', '\n']);
+fn data_lines(
+    input: impl AsyncRead,
+    limit: usize,
+) -> impl Stream<Item = Result<Payload, ModelError>> {
+    let mut event = Event::Data;
+    FramedRead::new(input, LinesCodec::new_with_max_length(limit)).filter_map(move |line| {
+        future::ready(match line {
+            Ok(line) => payload_of(line, &mut event).map(Ok),
+            Err(LinesCodecError::MaxLineLengthExceeded) => Some(Err(ModelError::Protocol(
+                format!("an SSE line exceeded {limit} bytes"),
+            ))),
+            Err(LinesCodecError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                Some(Err(ModelError::Protocol(
+                    "an SSE line was not UTF-8".into(),
+                )))
+            }
+            Err(LinesCodecError::Io(error)) => Some(Err(ModelError::Transport(error.to_string()))),
+        })
+    })
+}
+
+enum Event {
+    Data,
+    Error,
+    Keepalive,
+}
+
+fn payload_of(mut line: String, event: &mut Event) -> Option<Payload> {
     if line.is_empty() {
-        *error_event = false;
-    } else if let Some(event) = line.strip_prefix("event:") {
-        *error_event = event.trim() == "error";
-    } else if let Some(data) = line.strip_prefix("data:") {
-        let data = data.strip_prefix(' ').unwrap_or(data);
-        if !data.is_empty() {
+        *event = Event::Data;
+    } else if let Some(name) = line.strip_prefix("event:") {
+        *event = match name.trim() {
+            "error" => Event::Error,
+            "keepalive" => Event::Keepalive,
+            _ => Event::Data,
+        };
+    } else if !matches!(event, Event::Keepalive)
+        && let Some(data) = line.strip_prefix("data:")
+    {
+        let start = 5 + usize::from(data.starts_with(' '));
+        if line.len() > start {
+            line.drain(..start);
             return Some(Payload {
-                data: data.to_owned(),
-                error_event: *error_event,
+                data: line,
+                error_event: matches!(event, Event::Error),
             });
         }
     }
@@ -62,47 +74,38 @@ fn payload_of(line: &[u8], error_event: &mut bool) -> Option<Payload> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataLines, Payload};
+    use super::*;
 
-    fn data(payloads: Vec<Payload>) -> Vec<String> {
-        payloads.into_iter().map(|payload| payload.data).collect()
-    }
-
-    #[test]
-    fn joins_a_line_split_across_reads() {
-        let mut lines = DataLines::default();
-        assert_eq!(lines.push(b"data: {\"a\":"), Vec::<Payload>::new());
+    #[tokio::test]
+    async fn fragmented_utf8_adjacent_data_and_unterminated_last_line() {
+        let bytes = ":keepalive\r\nevent: error\r\ndata: 서울\r\n\r\ndata:\ndata:{}\ndata: [DONE]";
+        let chunks = futures::stream::iter(bytes.as_bytes().chunks(1).map(Ok::<_, std::io::Error>));
+        let received = data_lines(StreamReader::new(chunks), 32)
+            .map_ok(|p| (p.data, p.error_event))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
         assert_eq!(
-            data(lines.push(b"1}\n\ndata: [DONE]\n")),
-            ["{\"a\":1}", "[DONE]"]
+            received,
+            [
+                ("서울".into(), true),
+                ("{}".into(), false),
+                ("[DONE]".into(), false)
+            ]
         );
     }
 
-    #[test]
-    fn joins_a_character_split_across_reads() {
-        let text = "data: 서울\n".as_bytes();
-        let mut lines = DataLines::default();
-        assert_eq!(lines.push(&text[..8]), Vec::<Payload>::new());
-        assert_eq!(data(lines.push(&text[8..])), ["서울"]);
-    }
-
-    #[test]
-    fn skips_lines_that_carry_no_data() {
-        let mut lines = DataLines::default();
-        assert_eq!(
-            data(lines.push(b": keep-alive\r\nevent: x\r\ndata:{}\r\n\r\n")),
-            ["{}"]
-        );
-    }
-
-    #[test]
-    fn gives_back_a_last_line_without_a_newline() {
-        let mut lines = DataLines::default();
-        assert_eq!(lines.push(b"data: tail"), Vec::<Payload>::new());
-        assert_eq!(
-            lines.finish().map(|payload| payload.data).as_deref(),
-            Some("tail")
-        );
-        assert_eq!(lines.finish(), None);
+    #[tokio::test]
+    async fn an_oversized_or_malformed_line_is_a_protocol_error() {
+        let exact = data_lines(&b"data: ok\n"[..], 8)
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.data, "ok");
+        for input in [&b"data: abc"[..], b":12345678\n", b"data:\xff\n"] {
+            let err = data_lines(input, 8).next().await.unwrap().unwrap_err();
+            assert!(matches!(err, ModelError::Protocol(_)));
+        }
     }
 }

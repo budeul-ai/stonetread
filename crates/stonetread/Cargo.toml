@@ -10,6 +10,17 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+# The host chooses the subscriber and exporter. OTLP is an optional HTTP transport.
+telemetry = [
+  "dep:opentelemetry",
+  "dep:opentelemetry_sdk",
+  "dep:tracing-opentelemetry",
+  "dep:tracing-subscriber",
+]
+otlp = ["telemetry", "dep:opentelemetry-otlp"]
+openai-responses = ["stonetread-model-provider/openai-responses"]
+tiktoken = ["stonetread-engine/tiktoken"]
+huggingface = ["stonetread-engine/huggingface"]
 default = ["mysql"]
 # No `axum` feature: stonetread-agui always has axum through ag-ui's own `axum` feature, so
 # agui::sse, agui::Sse and agui::Input are always there.
@@ -22,6 +33,20 @@ mcp = ["dep:stonetread-mcp"]
 testing = ["stonetread-engine/testing", "stonetread-agui/testing"]
 
 [dependencies]
+opentelemetry = { version = "0.33.1", default-features = false, features = [
+  "trace",
+], optional = true }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
+  "trace",
+], optional = true }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = [
+  "trace",
+  "http-proto",
+  "reqwest-blocking-client",
+  "reqwest-rustls",
+], optional = true }
+tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 # Re-exported: the records' timestamps are UTC time types.
 time.workspace = true
 futures.workspace = true
@@ -38,6 +63,7 @@ tokio = { workspace = true, features = ["signal", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+schemars.workspace = true
 ag-ui = { workspace = true, features = ["http"] }
 stonetread = { path = ".", features = ["testing", "mcp"] }
 anyhow.workspace = true

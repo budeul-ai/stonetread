@@ -323,6 +323,10 @@ python = "crates/stonetread-py/tests/test_example_testing.py::test_reads_the_ans
 rust = "crates/stonetread/tests/example_testing.rs::reads_the_answer_at_the_next_step"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_example_testing.py::test_a_message_sent_while_the_model_answers_waits_for_the_next_run"
+rust = "crates/stonetread/tests/example_testing.rs::a_message_sent_while_the_model_answers_waits_for_the_next_run"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_example_testing.py::test_send_mail_says_whom_it_sent_to"
 rust = "crates/stonetread/tests/example_testing.rs::send_mail_says_whom_it_sent_to"
 
@@ -349,10 +353,6 @@ rust = "crates/stonetread/tests/example_testing.rs::a_scripted_provider_out_of_s
 [[pair]]
 python = "crates/stonetread-py/tests/test_example_testing.py::test_run_start_builds_a_run_start_for_a_resolver"
 rust = "crates/stonetread/tests/example_testing.rs::run_start_builds_a_run_start_for_a_resolver"
-
-[[pair]]
-python = "crates/stonetread-py/tests/test_example_testing.py::test_a_message_sent_while_the_model_answers_waits_for_the_next_run"
-rust = "crates/stonetread/tests/example_testing.rs::a_message_sent_while_the_model_answers_waits_for_the_next_run"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_toolset_tool_waits_for_approval"
@@ -637,6 +637,46 @@ rust = "crates/stonetread/tests/example_operations.rs::the_settings_of_the_page_
 [[pair]]
 python = "crates/stonetread-py/tests/test_mysql.py::test_a_runtime_on_a_database_without_the_schema_says_to_migrate"
 rust = "crates/stonetread/tests/runtime.rs::a_runtime_on_a_database_without_the_schema_says_to_migrate"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_dispatch.py::test_dispatch_memory"
+rust = "crates/stonetread/tests/dispatch.rs::memory"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_dispatch.py::test_dispatch_mysql"
+rust = "crates/stonetread/tests/dispatch.rs::mysql"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_dispatch.py::test_agui_dispatch_new_messages_only_and_rolls_back"
+rust = "crates/stonetread/tests/dispatch.rs::mixed_history"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_external_intake.py::test_memory_deliveries_replay_across_runtimes"
+rust = "crates/stonetread/tests/external_intake.rs::memory_deliveries_replay_across_runtimes"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_external_intake.py::test_mysql_deliveries_replay_across_pools"
+rust = "crates/stonetread/tests/external_intake.rs::mysql_deliveries_replay_across_pools"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_external_intake.py::test_invalid_external_keys_do_not_create_messages_or_call_the_model"
+rust = "crates/stonetread/tests/external_intake.rs::invalid_external_keys_do_not_create_messages_or_call_the_model"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_external_intake.py::test_memory_intake_tracks_the_absorbing_run"
+rust = "crates/stonetread/tests/external_intake.rs::memory_intake_tracks_the_absorbing_run"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_external_intake.py::test_mysql_intake_tracks_the_absorbing_run"
+rust = "crates/stonetread/tests/external_intake.rs::mysql_intake_tracks_the_absorbing_run"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_external_intake.py::test_durable_output_cursor_on_memory"
+rust = "crates/stonetread/tests/output_pages.rs::durable_output_cursor_on_memory"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_external_intake.py::test_durable_output_cursor_on_mysql"
+rust = "crates/stonetread/tests/output_pages.rs::durable_output_cursor_on_mysql"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_streams.py::test_cancelled_watch_read_precedes_one_final_deletion"
@@ -1097,3 +1137,7 @@ why = "brief 5.6: MysqlStore.migrate() in Python"
 [[python_only]]
 python = "crates/stonetread-py/tests/test_mysql.py::test_migrate_after_start_changes_nothing_and_the_runtime_goes_on"
 why = "brief 5.6: MysqlStore.migrate() in Python"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_external_intake.py::test_accept_agui_commits_once_without_a_stream"
+why = "Python mapping, str and bytes inputs must reserve the same response without opening a stream."
