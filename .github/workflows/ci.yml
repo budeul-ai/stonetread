@@ -40,7 +40,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: taplo fmt --check
       # `cargo lint` and `cargo t` leave stonetread-py out (.cargo/config.toml).
-      - run: cargo check --locked -p stonetread --no-default-features
+      # The Python wheel and minimal facade build without either tokenizer backend.
+      - run: cargo clippy --locked -p stonetread --no-default-features -- -D warnings
       - run: cargo lint
       # A link in a doc comment that points nowhere, or at a private item, fails here.
       - run: cargo doc --workspace --exclude stonetread-py --no-deps --all-features

@@ -82,6 +82,13 @@ pub(crate) const MAX_CYCLES_A_TICK: u32 = 4;
 #[derive(Debug, Clone)]
 pub struct EngineSettings {
     /// Optional token counters keyed by model name or by `provider:model`.
+    #[cfg_attr(
+        not(any(feature = "tiktoken", feature = "huggingface")),
+        expect(
+            clippy::zero_sized_map_values,
+            reason = "Only the byte estimator exists in this build. Keep the public registry type and registration API independent of enabled tokenizers."
+        )
+    )]
     pub tokenizers: std::collections::BTreeMap<String, crate::TokenCounter>,
     /// The name written as `lease_owner`. Default: `worker-` and 12 hex digits of a UUID v7.
     pub worker_name: String,
