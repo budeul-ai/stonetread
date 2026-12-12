@@ -58,6 +58,11 @@
 
 ## Toolset {#toolset}
 
+Rust 서비스의 메서드를 묶는 [`#[toolset]`](../components/tools.mdx#local-toolset)은 `.tool_group(...)`으로 등록하고 로컬에서 실행한다.
+이 절의 `Toolset`은 `.toolset(...)`으로 등록하며 실행 시 외부 목록을 조회한다.
+두 방식 모두 `그룹__도구` 형태의 공개명을 사용할 수 있다. Skill에서는 등록한 전체 이름을 사용한다.
+[로컬 그룹에서 일부만 공개하기](../examples/tools.md#local-toolset-skill)
+
 ### Toolset의 도구와 계정 {#toolset이란}
 
 외부 도구는 `{toolset}__{tool}`으로 노출된다. 예를 들어 `carrier__track_parcel`은 `carrier` 계정 설정으로 배송 서버의 `track_parcel`을 호출한다. Agent 스냅샷에는 이번 run이 사용할 목록과 계정 이름표가 들어간다. 앱은 토큰을 보관하고 목록 조회·실제 호출에 필요한 자격 증명을 제공한다.

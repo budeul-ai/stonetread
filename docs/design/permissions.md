@@ -30,9 +30,11 @@ Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입
 
 ### 승인은 저장된 호출 하나에 붙고, 실행 직전에 다시 본다 (Q3)
 
-승인 질문에는 도구 이름, 호출 ID, 모델이 보낸 인자 원문, 요청자가 들어간다. Rust의 `#[arg(default = …)]` 또는 Python의 `@tool(expose_defaults=True)`로 공개한 기본값을 적용하면 자동 승인 문구에 그 값도 표시한다. [기본값과 검증 순서](../components/tools.mdx#tool-arguments) 외부 도구면 Toolset과 계정도 함께 기록한다. 승인 대기가 시작되면 질문을 낸 run은 `Interrupted`로 끝난다. 답이 들어오면 이어지는 run이 저장한 인자로 호출을 실행한다. 모델이 인자를 다시 생성할 필요가 없다.
+승인 질문에는 도구 이름, 호출 ID, 모델이 보낸 인자 원문, 요청자가 들어간다. Rust의 `#[arg(default = …)]` 또는 Python의 `@tool(expose_defaults=True)`로 공개한 기본값을 적용하면 자동 승인 문구에 그 값도 표시한다. [기본값과 검증 순서](../components/tools.mdx#tool-arguments) 로컬 도구에 지정한 실행 대상과 외부 Toolset의 계정은 각각 승인 질문의 `account`에 표시한다. 승인 대기가 시작되면 질문을 낸 run은 `Interrupted`로 끝난다. 답이 들어오면 이어지는 run이 저장한 인자로 호출을 실행한다. 모델이 인자를 다시 생성할 필요가 없다.
 
-실행 직전에 해당 도구와 Skill 연결이 여전히 유효한지, 입력 스키마와 계정이 일치하는지, 현재 gate가 거절하는지를 확인한다. Python에서 검증한 인자나 당시 승인 문구·기억 조건이 달라진 경우에도 실행을 차단한다. 두 사람이 동시에 답하면 먼저 반영된 답만 유효하다.
+승인 후 실행하거나 결과가 불명확한 호출을 재시도할 때는 도구와 Skill 연결, 입력 스키마, 실행 대상, 현재 gate를 다시 확인한다. 로컬 도구는 호출 당시와 현재의 `ToolTarget`과 그룹 멤버 정보를 대조한다. 공개명이 같아도 그룹 이름·설명, 멤버명, 지연 로딩 후보 여부 중 하나가 달라지면 기존 호출을 실행하지 않는다. [실행 직전 재검사](runtime.md#실행-직전에-다시-본다)
+
+Python에서 검증한 인자나 당시 승인 문구·기억 조건이 달라진 경우에도 실행을 차단한다. 두 사람이 동시에 답하면 먼저 반영된 답만 유효하다.
 
 ### 누가 답할 수 있는가 (Q4)
 
@@ -54,9 +56,9 @@ Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입
 | 일치 조건 | 예 |
 | --- | --- |
 | Agent와 키 | `notes` Agent의 `notion.write`. 저장소별로 제한하려면 `github.push:acme/site`처럼 대상도 키에 포함한다. |
-| 계정 | 호출에 사용할 계정 이름표. 계정이 없으면 계정 없는 Grant를 찾는다. |
+| 실행 대상 | 로컬 도구의 `ToolTarget` 키 또는 외부 Toolset의 계정 이름표가 일치해야 한다. 둘 다 없는 호출은 대상이 없는 Grant를 찾는다. |
 | 요청자 | 기본은 처음 요청한 사람. 앱이 승인 요청에 `any_requester`를 설정한 경우 여러 요청자에게 적용할 수 있다. |
-| 범위 | `thread`는 질문의 실행 범위 하나, `always`는 같은 Agent·키·계정·요청자 조건에 맞는 모든 범위다. |
+| 범위 | `thread`는 질문의 실행 범위 하나, `always`는 같은 Agent·키·실행 대상·요청자 조건에 맞는 모든 범위다. |
 | 유효 기간 | `remember_expires_in`이 있으면 해당 기간까지만 유효하다. 거둔 Grant는 사용할 수 없다. |
 
 요청자가 없는 run은 질문에 기억 선택지를 싣지 않는다. 이런 호출이 기존 Grant를 쓰려면 Grant가 모든 요청자에게 적용되어야 한다. 현재 호출 정책이 거절하면 Grant 조회로 넘어가지 않는다. 이미 열려 있는 질문은 나중에 같은 조건의 Grant가 생겨도 직접 답해야 한다.
@@ -64,6 +66,8 @@ Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입
 설정 화면에서는 `grants`로 조회하고 `revoke_grant`로 철회한다. 관리자가 `grant`로 사전 승인을 등록할 때도 요청자와 실행 범위를 명시한다. 철회와 호출 시작이 경합하면 Store가 실행 직전까지 Grant의 유효성을 확인한다.
 
 ### 어느 계정으로 하는가 (Q6)
+
+로컬 도구는 서비스가 실제로 사용할 계정과 리소스를 고정한 설정에서 `ToolTarget`을 만든다. 예를 들어 `ToolTarget::new("issues", "org-7/repo-42/user-3")?`를 지정하면 승인 질문에 `local:v1:issues:org-7/repo-42/user-3`이 표시된다. 같은 `grant_key`를 쓰더라도 `repo-43`에는 기존 승인을 재사용할 수 없다. 실행 대상 키가 승인자를 정하지는 않는다. [실행 대상 설정과 업그레이드](../components/permissions.mdx#tool-target)
 
 앱은 외부 계정 연결 시 얻은 토큰을 관리한다. Toolset에는 사용자가 식별할 수 있는 `account`와 승인할 `account_owner`를 등록한다. 자격 증명 콜백은 목록을 읽거나 호출을 보낼 때 그 계정의 토큰을 제공한다. 승인 뒤 이름표가 달라지면 실행을 중단하고 `TOOLSET_ACCOUNT_CHANGED`를 기록한다. [McpToolset](../components/mcp.mdx)
 
@@ -95,7 +99,7 @@ Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입
 
 ## 저장 기록
 
-`st_tool_calls`는 허용 경로(`allowed_by`), 계정(`account`), 적용한 승인(`grant_id`)과 호출 상태를 기록한다. `st_questions`에는 답한 사람과 시각, 선택값이 남는다. `st_grants`에서 Grant의 생성·만료·철회 정보를 읽는다. [Store](storage.md)
+`st_tool_calls`는 허용 경로(`allowed_by`), 실행 대상(`account`), 적용한 승인(`grant_id`)과 호출 상태를 기록한다. `st_questions`에는 답한 사람과 시각, 선택값이 남는다. `st_grants`에서 Grant의 생성·만료·철회 정보를 읽는다. [Store](storage.md)
 
 수동 Rust 도구와 Toolset 도구의 인자는 호출 정책과 도구 실행 전에 JSON Schema로 검사한다. 질문의 response schema는 답을 제출할 때 검증한다. 스키마 안의 참조는 사용할 수 있고, 네트워크와 로컬 파일을 읽어야 하는 외부 참조는 거절된다. 질문의 choices는 화면에서 선택할 수 있는 제안이며, 선택값을 강제하려면 응답 스키마의 enum을 지정한다.
 

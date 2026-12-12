@@ -4,9 +4,10 @@ Deskhand는 온라인 상점의 고객 지원 앱이다. 상담 agent `support`�
 
 ## Store 연결과 전체 프로젝트
 
-각 워커가 같은 DB에 연결하고 작업자 이름을 지정해 `Runtime`을 시작한다. `--scripted`를 지정하면 같은 주문·승인 흐름을 API 키 없이 실행할 수 있다.
+각 워커는 같은 상점 DB와 실행 기록 저장소에 연결하고 고유한 워커 이름으로 `Runtime`을 시작한다. `DATABASE_URL`은 주문을 읽고 쓰는 상점 DB다. `DESKHAND_STORE_URL`을 지정하면 실행 기록은 그 주소를 통해 저장한다. `--scripted`를 지정하면 같은 주문·승인 흐름을 API 키 없이 실행할 수 있다.
 
 ```rust
+let shop = Shop::connect(&a.db_url).await?;
 let store_url = std::env::var("DESKHAND_STORE_URL").unwrap_or_else(|_| a.db_url.clone());
 let store = MysqlStore::connect(&store_url).await?;
 store.migrate().await?;
@@ -42,8 +43,8 @@ store.migrate().await?;
 
 | 파일 | 내용 |
 | --- | --- |
-| `src/shop.rs` | 가게의 데이터. 서버는 MySQL의 `app_*` 테이블, 테스트는 메모리 |
-| `src/tools.rs` | `#[tool]` 도구 전부와 클라이언트 도구 `confirm_address`의 설명 |
+| `src/shop.rs` | 상점 데이터와 실행 대상 식별. 메모리와 MySQL의 `app_*` 테이블을 지원한다 |
+| `src/tools.rs` | 운영 도구 그룹 `OpsTools`, 독립 도구와 클라이언트 도구 `confirm_address`의 설명 |
 | `src/agents.rs` | `AgentResolver`(`Desk`), `ContextSource`(`Notices`), 스킬, MCP toolset `carrier` |
 | `src/observers.rs` | observer 셋(`feed`, `audit`, `handoff`), `may_answer`, 앱의 gate |
 | `src/model.rs` | 모델 요청을 파일에 적는 `Recorder`, `--scripted`의 `DirectiveModel` |
@@ -53,15 +54,44 @@ store.migrate().await?;
 | `src/bin/deskhand-mcp.rs` | 택배 회사의 작은 MCP 서버. 요청마다 계정을 `var/mcp-calls.jsonl`에 남긴다 |
 | `src/bin/dbproxy.rs` | 서버와 MySQL 사이의 TCP 프록시. 바이트를 붙잡아 DB를 느리게 만든다 |
 | `skills/` | `refund-policy.md`(늦게 읽는 스킬), `shipping-faq/`(디렉터리 스킬) |
-| `tests/desk.rs` | 앱의 테스트. 정해 둔 대로 답하는 모델과 메모리 저장소, 네트워크 없음 |
+| `tests/desk.rs` | 역할별 도구 공개, 상점 변경 차단, 같은 MySQL 상점에서 워커 간 환불 승인 재개 |
 | `tests/findings.rs` | 승인, 실행 인계, 도구 결과 크기에 대한 회귀 테스트 |
 | `scenarios/` | 시나리오 S1~S22. 끝에 `RESULT: PASS` 또는 `FAIL` |
 
 ## 도구
 
+### 주문 도구와 택배사 도구 등록하기
+
+[`OpsTools`](../../examples/deskhand/src/tools.rs)는 같은 `Shop`을 공유하는 메서드 여섯 개를 [로컬 도구 그룹](../components/tools.mdx#local-toolset)으로 묶는다. `#[toolset]`의 `flat_names = "preserve"` 설정 덕분에 모델 지침과 대본은 `refund_order`처럼 기존 함수명을 그대로 쓴다. [역할별 Agent 구성](../../examples/deskhand/src/agents.rs)에서 `ops`만 이 그룹을 받는다.
+
+```rust
+let ops = tools::OpsTools {
+    shop: self.shop.clone(),
+};
+agent = agent
+    .tool_group(ops.into_group())
+    .tool(tools::run_diagnostics);
+if let Some(url) = &self.config.carrier_url {
+    agent = agent.toolset(self.carrier(url).await?);
+}
+```
+
+- `.tool_group(...)`은 `refund_order`, `add_order_note`, `sync_inventory`, `slow_report`, `slow_export`, `export_order_history`를 현재 워커에서 실행한다.
+- `.tool(...)`은 독립 함수 하나를 등록한다. 두 역할이 쓰는 `lookup_order`와 상담 전용 `list_orders`에도 `.with_target(self.shop.target().clone())`으로 같은 상점을 지정한다.
+- `.toolset(...)`은 `DESKHAND_CARRIER_URL`이 설정됐을 때 [택배사 MCP 서버](../components/mcp.mdx)의 도구를 연결한다. 앱은 모델의 `carrier__book_pickup` 호출을 택배사의 `book_pickup`으로 전달한다.
+
+### 승인한 상점이 맞는지 확인하기
+
+예를 들어 Alice가 주문 `A-1001`에 대해 500센트 환불을 승인하면 같은 상점에 연결된 다른 워커도 이어서 처리할 수 있다. 주문 번호와 소유자가 같아도 상점이 다르면 [승인 처리 함수](../../examples/deskhand/src/observers.rs)가 답변을 거절한다.
+
+[Shop](../../examples/deskhand/src/shop.rs)은 MySQL 쓰기 서버 한 대를 전제로 서버 UUID, 데이터베이스 이름, 실제 접속 계정(`CURRENT_USER()`)을 해시해 `ToolTarget`을 만든다. 새 연결을 열 때마다 대상이 일치하는지 확인한다. 로컬 환불 질문의 `account`에는 이 대상 키가 들어가고 `toolset`은 비어 있다. 키는 모델에 전달하지 않는다. 쓰기 서버나 계정을 교체하기 전에는 [미결 승인 처리 안내](../components/permissions.mdx#tool-target)를 확인한다.
+
+### 역할별 도구와 승인 조건
+
 | 도구 | agent | 성질 |
 | --- | --- | --- |
-| `lookup_order`, `list_orders` | 둘 다 / support | 읽기, `idempotent` |
+| `lookup_order` | 둘 다 | 주문 한 건 조회, `idempotent` |
+| `list_orders` | support | 주문 목록 조회, `idempotent` |
 | `refund_order` | ops | gate가 묻는다. "이 thread에서 계속"을 내놓는다(키 `shop.refund:{주문}`). 500달러가 넘으면 거절. 답은 주문의 주인만(`may_answer`) |
 | `add_order_note` | ops | 다시 실행하면 메모가 둘이 된다(`idempotent` 아님). `delay_secs`로 느리게 |
 | `sync_inventory` | ops | `idempotent`. tool call id로 중복을 막는다 |
@@ -75,7 +105,9 @@ store.migrate().await?;
 | `carrier__book_pickup` | ops | MCP. 계정의 주인(`user:sam`)이 승인한다 |
 | `ask_user`, `read_skill`, `read_skill_file` | | 프레임워크의 도구 |
 
-앱의 스위치(`app_flags`, `POST /admin/flags/{이름}`)로 시나리오가 실패를 만든다: `ops_broken`,
+시나리오는 `POST /admin/flags/{이름}`으로 `app_flags`를 바꿔 다음 조건을 제어한다.
+
+`ops_broken`,
 `support_broken`(resolver 실패), `notices_broken`(context source 실패), `audit_ok`(꺼져 있으면 audit
 observer가 언제나 실패), `gate_hang`(앱의 gate가 돌아오지 않는다), `carrier_account`, `carrier_owner`,
 `ops_max_steps`, `handoff_off`.
@@ -112,10 +144,14 @@ call add_order_note {"order_id": "A-1001", "note": "x", "delay_secs": 20}
 text Done.
 ```
 
-대본의 줄: `call 이름 JSON`, `calls 이름 JSON && 이름 JSON`, `text 글`, `slowtext MS 글`(낱말 하나에 MS
+대본에서 지원하는 명령은 다음과 같다.
+
+`call 이름 JSON`, `calls 이름 JSON && 이름 JSON`, `text 글`, `slowtext MS 글`(낱말 하나에 MS
 밀리초), `say MS 글 || 이름 JSON`(글 뒤에 같은 응답에서 도구 호출), `fail 글`, `repeat N call 이름 JSON`.
 
-그 밖의 설정은 환경 변수다: `DESKHAND_CONTEXT_WINDOW`(기본 131072), `DESKHAND_KEEP_RECENT`(20),
+나머지 설정은 다음 환경 변수로 바꾼다.
+
+`DESKHAND_CONTEXT_WINDOW`(기본 131072), `DESKHAND_KEEP_RECENT`(20),
 `DESKHAND_LEASE_SECS`(15), `DESKHAND_SHUTDOWN_SECS`(20), `DESKHAND_CHARS_PER_SEC`(0이면 받는 대로),
 `DESKHAND_MAX_TOKENS`(600), `DESKHAND_MAX_ATTEMPTS`(5), `DESKHAND_CLIENT_TOOL_SECS`(120),
 `DESKHAND_STORE_URL`(프레임워크의 저장소만 다른 주소로, S8의 프록시), `DESKHAND_OBSERVER_RETRY_SECS`(실패하는
@@ -176,13 +212,33 @@ text 주문 조회를 마쳤습니다.'
 
 일반 상담에서 `support`의 답변이 `@ops`를 부르면 `handoff` Observer가 운영 Agent에게 넘긴다. 현재 실행 계획에 이미 `ops`가 있으면 중복 예약하지 않는다.
 
-## 테스트
+## 테스트 {#deskhand-tests}
+
+`examples/deskhand`에서 실행한다. 데모 서버와 외부 모델 API 키는 필요 없다. [테스트 코드](../../examples/deskhand/tests/desk.rs)는 `ScriptedProvider`로 응답을 고정한다.
 
 ```sh
-cargo nextest run          # 또는 cargo test
+cargo test --locked
 ```
 
-`tests/admission.rs`는 로컬 HTTP 요청으로 혼합 이력 재전송, 추가 입력 병합, 선행 실패, 화면 도구 결과 대기를 검사한다. `tests/desk.rs`는 서버와 같은 builder에 `MemoryStore`와 `ScriptedProvider`를 연결해 상담·환불을 실행한다. `tests/findings.rs`는 프레임워크 수정의 회귀를 검사한다. `tests/round3.rs`는 하나의 메모리 저장소를 공유하는 두 Runtime으로 승인 만료, 도구 실행 중 워커 종료, 재시도 동의와 거절, 늦게 도착한 클라이언트 결과를 검증한다.
+`ops_group_keeps_public_names_and_does_not_leak_into_support`는 상담 Agent에게 운영 도구가 노출되지 않는지 확인한다. `a_pending_refund_cannot_move_to_a_different_shop`은 메모리 상점을 바꿔 승인하면 `ANSWER_NOT_ALLOWED`가 반환되고 두 상점 모두 환불 기록이 없는지 확인한다.
+
+### MySQL로 워커 간 승인 재개 확인하기
+
+테스트용 MySQL 서버와 임시 데이터베이스를 생성하고 삭제할 수 있는 계정이 필요하다. 아래 주소는 저장소의 `compose.yaml` 기본값이다. `STONETREAD_TEST_MYSQL_URL`에는 **데이터베이스 이름을 뺀 서버 주소**를 넣는다.
+
+```sh
+STONETREAD_TEST_MYSQL_URL=mysql://root:stonetread-root@127.0.0.1:3316 \
+STONETREAD_REQUIRE_MYSQL=1 \
+cargo test --locked --test desk mysql_workers_on_the_same_shop_can_resume_a_refund -- --exact
+```
+
+1. `first` 워커가 주문 `A-1001`의 500센트 환불 승인을 요청한 뒤 종료된다.
+2. `second` 워커가 별도 연결로 같은 상점과 실행 기록을 열고 Alice의 승인을 처리한다.
+3. 환불 기록이 한 건이며 실행 워커가 `second`인지 검사한다.
+
+두 환경 변수를 모두 생략하면 MySQL 검증을 건너뛴다. `STONETREAD_REQUIRE_MYSQL=1`을 설정하면 URL 누락도 실패로 처리한다.
+
+`tests/admission.rs`는 로컬 HTTP로 이력 재전송과 여러 Agent의 실행 순서를, `tests/findings.rs`는 승인과 인계 관련 회귀를 검사한다. `tests/round3.rs`는 메모리 저장소를 공유하는 두 Runtime으로 승인 만료, 워커 종료, 재시도와 늦게 도착한 클라이언트 결과를 검증한다.
 
 ## 시나리오
 

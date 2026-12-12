@@ -7,6 +7,13 @@ publish = false
 
 [workspace]
 
+[features]
+openai-responses = ["stonetread/openai-responses"]
+
+[[bin]]
+name = "app-toolset-responses"
+required-features = ["openai-responses"]
+
 [dependencies]
 stonetread = { path = "../../crates/stonetread", features = ["mcp", "testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal"] }

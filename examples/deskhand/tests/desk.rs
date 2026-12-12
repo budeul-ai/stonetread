@@ -1,4 +1,5 @@
-//! deskhand's tests: the scripted model, the memory store, no network (testing.md).
+//! Deskhand uses a scripted model and an in-memory shop by default. The optional MySQL
+//! test reopens a pending refund on a second worker with its own connection pool.
 
 use std::path::PathBuf;
 use std::time::Duration;

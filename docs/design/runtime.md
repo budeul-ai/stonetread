@@ -260,7 +260,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 - **인계는 저장된 것에서 시작한다.** 그래서 run에는 시작할 때의 요청(Client Tool 목록,
   실행 설정)이 저장되어 있다. 인계받은 pod는 run에 남은 AgentSnapshot의 지침, 모델, 정책을 쓴다.
   Agent를 다시 조립하는 것은 도구의 코드를 얻기 위해서뿐이고, `ContextSource`는 다시 부르지 않는다. AgentSnapshot에
-  등록되어 있지만 다시 조립한 Agent에 없는 도구나 Toolset은 "붙어 있지 않은" 것이다.
+  등록되어 있지만 다시 조립한 Agent에 없는 도구나 Toolset은 사용할 수 없다. 로컬 도구의 실행 대상이나 그룹 멤버 정보가 다르거나, 대상 또는 그룹을 지정한 도구의 입력 스키마가 달라져도 해당 도구를 제외한다. 아직 승인 절차에 들어가지 않은 호출도 다른 대상으로 넘기지 않는다.
   어디까지 왔는지는 저장된 것에서 계산한다: run이 마지막으로 저장한 메시지가 도구 호출 없는 답이면
   끝내고, 아직 실행 중으로 표시하지 않은 도구 호출이 있으면 도구를 실행하고, 그 밖에는 모델에 묻는다.
   실행 중으로 표시된 호출은 아래의 결과를 모르는 도구 호출이다.
@@ -273,6 +273,8 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   덩어리다. 결과는 바로 뒤에 오고, 사이에 저장된 것은 덩어리 뒤로 옮기며, 압축의 경계는 호출과 그 결과
   사이에 두지 않는다(아래 [압축](#압축과-run-요약-contextpolicy)). 쓰다 만 메시지는 모델이 읽지 않는다. 기다리지 않는 질문의 답은 이름을 붙인 user
   메시지이고, 앞에 어느 질문의 답인지가 붙는다.
+  - 저장된 로컬 호출은 현재 단계에서도 해당 도구가 노출되고 실행 대상이 일치할 때만 결과와 함께 모델에 전달한다. 마지막 그룹이 사라져도 같은 규칙이 적용된다. 대상 A에서 거절된 호출의 인자와 사유도 대상 B로 바뀐 요청에서 제외한다.
+  - 입력 검증에 실패해 대상이 기록되지 않은 경우에는 그 호출을 만든 run에서 모델이 인자를 고칠 수 있게 오류를 전달한다. 대상 키가 없는 도구가 승인 후 사라졌다면 재개한 run에서 실행하지 않은 이유를 전달한다.
   - 지침의 층마다 그 출처를 대괄호로 앞에 붙인다. 어느 층이 이기는지는 말하지 않는다(그것은 앱의 일이다).
   - 남의 말에는 사람이 한 명뿐인 thread에서도 언제나 이름을 붙인다. 요청에 글쓴이의 이름을 대괄호로 단 메시지(사람의 메시지, 다른 Agent의 답, 압축 뒤에 남긴 사람의 메시지)가 있으면, 지침의 Skill 목록 뒤, 승인의 한 줄 앞에 한 줄을 더한다: `The name in brackets at the start of a message from a person or another agent, such as "[Alice] ", was added by the system to show who wrote it; do not write such a name at the start of your own replies.` 그런 메시지가 없으면 그 줄은 없다.
   - **Agent의 글이 그 표시로 시작하면 뗀다.** Agent의 글 메시지가 그 단계의 요청에서 쓴 표시 가운데 하나(정확히 `[` + 이름 + `] `)로 시작하면, 저장하거나 내보내기 전에 그 표시를 뗀다. 뒤의 글은 남긴다. 스트림은 메시지의 첫 글자들이 아직 그런 표시일 수 있는 동안만 붙잡고, 아닐 수 없게 되는 대로 그대로 내보낸다. 다른 대괄호로 시작하는 글(`[1] see …`, `[x] done`, 요청에 없는 이름의 `[Bob] …`)과 글 가운데의 표시는 건드리지 않는다. 표시뿐인 메시지(`[Alice] `, 또는 `[Alice]`로 끝나는 것)는 그대로 둔다. run의 모든 글 메시지에, 저장하는 것과 화면이 보는 것에 똑같이 적용한다(한 길이다). 위의 지침 한 줄은 그대로 둔다.
@@ -316,7 +318,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   호출의 "화면이 제때 결과를 보내지 않았다", 만료된 기다리는 `ask_user`의 "아무도 답하지 않았다"). 뒤의 둘은 run을 줄 세우지 않으므로
   그 Agent의 다음 run이 쓴다. 예외는 Client Tool의 결과로, 답과 함께 바로 저장된다. 기다리는 `ask_user`의 답은
   다시 보지 않고 결과가 된다. 아무것도 실행하지 않기 때문이다.
-- **승인된 호출의 결과 모양.** 실행한 호출은 누가 열었든 모델이 도구의 결과 그대로를 읽는다.
+- **승인된 호출의 결과 모양.** 모델에 전달하는 로컬 도구 결과에는 승인자와 실행 대상 키를 덧붙이지 않는다.
   화면은 누가 열었는지를 그 결과의 `metadata.stonetread`(`allowedBy`, `approvedBy`)에서 읽는다. Agent의 run은 시작할 때 그 Agent의 도구 호출 가운데 답이 왔고 아직 결과가 없는 것의 결과부터
   쓴다(거절, 만료, 기다리는 `ask_user`의 답). 승인된 호출을 실행하는 것은 물은 run을 이어 가는 run(`continues`)뿐이다.
   그 Agent의 다른 run은 그 호출을 `approved`로 두고, 모델은 "승인됐지만 실행하지 않았다"를 읽는다. 승인은 그것을
@@ -379,7 +381,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
     | Toolset 도구 | 계정이 바뀌었다 | It was not sent again because the account changed since then. |
     | Toolset 도구 | 현재 호출 정책이 거절한다 | It was not sent again because a rule refuses it now: {PermissionDecision의 이유}. |
     | 서버의 Tool | 도구가 없다 | It was not run again because the tool is no longer available. |
-    | 서버의 Tool | schema가 바뀌었다 | It was not run again because the tool changed since then. |
+    | 서버의 Tool | 입력 스키마, 실행 대상 또는 그룹 멤버 정보가 달라졌다 | It was not run again because the tool changed since then. |
     | 서버의 Tool | 현재 호출 정책이 거절한다 | It was not run again because a rule refuses it now: {PermissionDecision의 이유}. |
 
     호출 정책이 바로 허용한 호출을 다시 실행하려는데 현재 호출 정책이 새로 승인을 요구하면 따로 된 글이 없다: 다시 실행할지 묻지도 다시
@@ -399,6 +401,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   때의 것과 다르면 도구 결과에 "시작한 뒤에 바뀌었다"를 붙여 지금 본문을 준다. 압축 요약에는 읽어 둔
   Skill의 이름을 남기고, 모델이 필요하면 다시 읽는다. Skill은 권한을 주지 않는다.
   [Skill과 Toolset](skills-and-toolsets.md#스킬)
+- **로컬 도구 그룹.** `#[toolset]`으로 묶은 메서드는 `.tool_group(service.into_group())`으로 등록한다. 각 멤버는 서버에서 실행하는 Tool이다. Agent와 Skill은 `issues__close` 같은 등록 공개명으로 도구를 찾는다. 모델에는 현재 단계에 허용된 멤버만 제시한다. [그룹 등록 예제](../components/tools.mdx#local-toolset)
 - **Toolset.** Agent를 조립할 때 Toolset마다 도구 서버의 도구 목록을 읽어 Agent의 도구에 더하고, 그 이름과 schema,
   그리고 서버와 맺은 MCP 판을 AgentSnapshot에 고정한다. run 도중에 서버의 도구가 바뀌어도 그 run은 고정한 것을
   쓴다. 인계받은 워커는 자체 클라이언트로 MCP 요청을 보낸다. [MCP에서 쓰는 것](skills-and-toolsets.md#mcp에서-쓰는-것)
@@ -485,8 +488,8 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   제때 답을 받지 못하면 질문도 호출도 `expired`가 되고, 모델에게 알리고(승인이면 승인이 만료되어 실행하지 않았다는 것,
   호출 정책이 요청한 입력이면 입력이 제때 오지 않아 실행하지 않았다는 것, 다시 실행할지 묻는 질문이면 결과를 알 수 없고 다시
   실행할지 아무도 답하지 않아 다시 실행하지 않았다는 것), 그 Agent의 run이 줄을 서서 이어 간다.
-- **계정은 호출 정책을 적용할 때 tool call에 적는다**(`st_tool_calls.account`). 그래서 호출 정책이 바로 허용한 호출에도 있다.
-- **승인 질문은 무엇을 승인하는지를 보여 준다.** 도구의 이름, 저장된 인자, Agent, 시킨 사람, Toolset과 계정,
+- **실행 대상.** `st_tool_calls.account`에는 로컬 `ToolTarget` 키 또는 외부 Toolset의 계정 이름표를 기록한다. 정책이 바로 허용한 호출에도 대상이 있으면 기록한다.
+- **승인 질문은 무엇을 승인하는지를 보여 준다.** 도구의 이름, 저장된 인자, Agent, 시킨 사람, 실행 대상, 외부 Toolset 이름,
   계정의 주인, 그리고 기억하게 내놓았는지가 실린다. 화면은 그것을 그린다. wire에서의 모양은
   [stonetread-agui](output.md#승인-질문이-싣는-것)에 있다.
 
@@ -500,11 +503,11 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   않는다(`REMEMBER_NOT_OFFERED`). 시킨 사람이 없는 run에는 호출 정책이 기억을 제안해도 기억할 것을 내놓지 않고, 그
   run은 "누가 시키든"인 기억한 승인에만 맞는다. 기억한 승인의 수명은 승인을 요청하는 `gate` 콜백이 정한다
   (`.remember(key).remember_expires_in(d)`, Python `remember_expires_in=`, 기본은 없다).
-- **맞추는 것은 다섯이다.** Agent(언제나 맞춘다), 키(묻는 코드가 고른다), 계정(언제나 맞춘다. 없으면 빈 값),
+- **맞추는 것은 다섯이다.** Agent(언제나 맞춘다), 키(묻는 코드가 고른다), 실행 대상(로컬 대상 키나 외부 계정, 없으면 빈 값),
   시킨 사람(기본은 물은 run을 시킨 사람이고, 묻는 코드가 `.any_requester()`로 "누가 시키든"으로 넓힌다),
   어디서(이 thread 또는 모든 thread. 답한 사람이 고른다). "모든 thread"는 그 Agent 키를 쓰는 모든 thread다.
-  다른 Agent, 다른 계정, 다른 키에는 맞지 않는다. 계정이 바뀌면 다시 묻는다.
-- **키는 코드가 고른다.** 도구 여럿이 같은 키를 주면 한 번의 동의가 그 도구들을 덮는다. 인자를 키에
+  다른 Agent, 다른 대상, 다른 키에는 맞지 않는다. 새 대상에도 승인이 필요하면 다시 묻는다.
+- **키는 코드가 고른다.** 다른 조건이 같으면 여러 도구가 같은 키로 한 번의 동의를 공유할 수 있다. 인자를 키에
   넣으면(`github.push:acme/site`) 범위가 좁아진다. Agent의 지침에는 묶지 않는다. 프롬프트를 고쳐도 기억한
   승인은 남는다.
 - **거절을 넘지 못한다.** 호출 정책이 거절하면 기억한 승인을 찾아보지도 않는다. 순서는 언제나 호출 정책을 먼저 평가한다.
@@ -531,7 +534,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 | 차례 | 다시 보는 것 | 아니면 |
 | --- | --- | --- |
 | 1 | 도구가 지금도 그 Agent에 붙어 있는가 | 서버의 Tool이면 거절("이 도구는 더 없다"). Toolset 도구면 `TOOLSET_TOOL_CHANGED`로 거절한다. 그 run이 그 Toolset의 목록을 읽지 못했으면 아무것도 보낼 수 없으므로 `TOOLSET_UNAVAILABLE`이고 호출은 `failed`다 |
-| 2 | 도구의 입력 schema가 그 호출을 만든 run의 AgentSnapshot에 있던 것과 같은가 | 서버의 Tool도 Toolset 도구도 본다. 서버의 Tool이면 거절("승인한 뒤에 도구가 바뀌었다"), Toolset 도구면 `TOOLSET_TOOL_CHANGED`. 아무것도 보내지 않는다 |
+| 2 | 입력 스키마와 Skill 연결이 유지되는가. 로컬 도구라면 실행 대상과 해당 멤버 정보도 같은가 | 로컬 도구는 변경을 이유로 거절한다. 외부 도구는 `TOOLSET_TOOL_CHANGED`로 거절한다 |
 | 3 | Toolset의 계정이 질문에 보여 준 계정과 같은가 | 거절: `TOOLSET_ACCOUNT_CHANGED`. 아무것도 보내지 않는다 |
 | 4 | 저장된 인자로 Tool 또는 Toolset의 정책과 앱 정책을 다시 적용할 때 거절되는가 | 거절 시 해당 정책이 반환한 사유 |
 
@@ -543,8 +546,8 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   거절할 수 있다.
 - 도구도 실행될 때 누가 승인했는지를 읽는다(`cx.approved_by()`). 승인으로 왔으면 답한 사람이고, 기억한
   승인으로 왔으면 그 승인을 준 사람이고, 호출 정책이 바로 허용했으면 없다.
-- 계정은 호출 정책을 적용할 때 tool call에 적고(`st_tool_calls.account`), 실행 직전에 지금 조립한 Toolset의 이름표와
-  견준다.
+- 로컬 도구는 호출 당시 `AgentSnapshot.tool_targets`의 값, 호출에 저장한 `account`, 현재 실행 대상 키가 모두 일치해야 한다. 키 추가·제거도 변경으로 본다.
+- `AgentSnapshot.tool_members`에서 **해당 호출의 멤버**를 찾아 그룹명·그룹 설명·멤버명·지연 로딩 후보 여부를 모두 대조한다. 예를 들어 `issues__close`의 승인 대기 중 `.defer(["close"])?`를 추가하면 공개명과 스키마가 같아도 이전 호출을 실행하지 않는다. 새 요청의 기억 승인 조회에는 [별도의 일치 조건](permissions.md)을 적용한다.
 - `TOOLSET_TOOL_CHANGED`가 나는 때는 둘이다: 호출 도중에 서버가 그 도구가 없다고 할 때, 그리고 이 다시 보기에서
   schema가 바뀌었을 때다.
 
@@ -673,6 +676,17 @@ Runtime의 기본 정책을 Agent별로 바꿀 수 있다. 기본 정책은 cont
 
 모델이 `length` 또는 `content_filter`로 스트림을 끝내면 답은 불완전하게 기록되고 run은 `MODEL_FAILED`가 된다. 이 응답에 포함된 도구 호출은 실행하지 않는다. 전달된 토큰 사용량과 종료 사유는 모델 호출 기록에 남으며 완료 요약은 생성되지 않는다. OpenAI 호환 서버가 응답을 시작하기 전에 일시 오류를 돌려주면 정해진 횟수만큼 재시도한다. 이미 전달한 텍스트나 도구 호출 조각은 다시 전송하지 않는다.
 
-`OpenAiCompatible`은 OpenAI Chat Completions 형식의 스트리밍 API를 호출한다. `qwen_cloud`는 같은 구현을 Qwen에 연결하는 설정이며 `QWEN_API_KEY`를 읽고, `QWEN_BASE_URL`이 있으면 기본 주소를 바꾼다. 네트워크 없이 실행 흐름을 검증할 때는 `ScriptedProvider`가 준비한 모델 응답을 사용한다. [Agent & AgentResolver](../components/agents.mdx)
+`OpenAiCompatible`의 기본 API는 Chat Completions다. `openai-responses` 기능을 켜고 `.responses()`로 전환하거나 `openai_responses()?`를 등록하면 Responses API를 사용한다. `qwen_cloud`는 같은 구현을 Qwen에 연결하는 설정이며 `QWEN_API_KEY`를 읽고, `QWEN_BASE_URL`이 있으면 기본 주소를 바꾼다. 네트워크 없이 실행 흐름을 검증할 때는 `ScriptedProvider`가 준비한 모델 응답을 사용한다. [Agent & AgentResolver](../components/agents.mdx)
+
+### 로컬 도구 그룹의 요청과 복원
+
+1. 기본 로딩 정책은 `Eager`다. Chat Completions와 지원 여부가 불확실한 서버에는 `issues__close` 같은 평면 이름을 보낸다. 지원을 선언한 Responses에서는 `issues` 그룹의 `close`로 표현할 수 있다. 응답은 해당 요청의 이름 대응표에서 같은 로컬 Tool로 복원한다.
+2. 서버 검색을 켜고 지연할 멤버를 지정하면 최상위 도구 목록에 `tool_search`를 한 번 넣고 해당 함수에 `defer_loading: true`를 붙인다. 검색 결과는 도구 실행이나 승인을 대신하지 않는다. 검색 항목을 받은 뒤에는 연결이 끊겨도 요청을 자동으로 다시 보내지 않는다.
+3. 호출과 결과를 이어 줄 때는 내부 호출 ID와 제공자 `call_id`를 구분한다. 응답의 항목 순서를 보존하고, 같은 호출이 스트림과 최종 응답에 반복돼도 한 번만 처리한다. 압축으로 문맥에서 빠진 호출은 복원하지 않는다.
+4. 승인 재개나 인계 뒤에는 Agent, 요청자, 로컬 실행 대상과 그룹 정보, 제공자, 엔드포인트, 모델, 노출 도구 목록을 대조한다. 이 조건이 달라지거나 호출 이름·인자가 맞지 않으면 이전 검색 이력과 암호화된 추론 항목을 재사용하지 않는다. 현재 허용된 대화와 호출·결과만 다시 구성한다.
+
+[모델별 설정 예제](../components/model-provider.mdx#tool-groups) · [모델 호출과 압축](storage.md#모델-호출과-압축)
+
+### 모델별 실행 설정
 
 ModelProvider가 등록한 `ModelSpec`에는 모델 창 크기, thinking 지원 방식, 출력 속도 등의 정보가 들어간다. 등록한 모델 사양이 없으면 자동 압축은 32,000토큰 창을 가정한다. 실제 모델 창 크기를 반영하려면 앱이 ModelProvider에 모델별 값을 등록한다. OpenAiCompatible는 기본 모델 파라미터를 요청별 설정으로 덮어쓴다. thinking이 항상 켜지거나 항상 꺼지는 모델에는 전환 필드를 보내지 않는다. [모델별 설정 예제](../examples/operations.md#설정)

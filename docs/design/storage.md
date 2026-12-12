@@ -18,7 +18,7 @@
 | `st_grants` | 기억한 승인. 사람이 "이 thread에서 계속"이나 "항상"으로 답한 것. 거둔 것도 남는다 | `id` |
 | `st_events` | 내보낸 AG-UI 이벤트. 한 행이 이벤트 하나 | `(scope_id, seq)` |
 | `st_compactions` | Agent 하나가 읽는 thread의 앞부분을 대신하는 압축 요약과 그 범위 | `(scope_id, agent_key, through_seq)` |
-| `st_model_calls` | 모델 요청마다의 사용량, 그리고 그 요청이 읽은 범위 | `id` |
+| `st_model_calls` | 모델 요청마다의 사용량과 읽은 범위, 필요한 경우 제공자별 도구 호출 이력 | `id` |
 | `st_observer_outbox` | 끝났지만 앱의 RunObserver에 아직 알리지 않은 run. run과 RunObserver마다 한 행 | `(run_id, observer)` |
 
 ### 대화 밖의 실행
@@ -84,11 +84,11 @@ builder와 두 Store 구현은 `stonetread_core::limits`에 정의한 한도를 
 | ModelProvider의 이름 | 64자 |
 | 모델의 이름 | 128자 |
 | 모델에 내놓는 도구의 이름(`toolset__tool` 포함) | 1~64자의 `A-Z`, `a-z`, `0-9`, `_`, `-`, 첫 글자는 영문자나 `_` |
-| 저장하는 호출의 이름(모델이 쓴 그대로) | 128자 |
+| 저장하는 호출의 이름(네임스페이스와 멤버명은 등록 공개명으로 변환) | 128자 |
 | Toolset의 이름 | 61자, 같은 글자, `__` 없이, `_`로 끝나지 않게 |
 | Toolset 도구의 입력 schema와 설명 | object schema, 32단계, JSON으로 64 KiB. 설명은 16 KiB. Engine이 목록을 읽을 때 본다 |
 | 이벤트의 종류 | 인쇄할 수 있는 ASCII 1~48바이트 |
-| 계정의 이름표 | 255자 |
+| 외부 계정의 이름표 또는 로컬 `ToolTarget` 키 | 접두어를 포함해 255자 |
 | 담당하는 쪽(`worker_name`) | 128자 |
 | 오류의 글 | 65,535바이트. Engine은 더 긴 것을 잘라 맞춘다 |
 | 글 payload(메시지의 내용, 인자, 결과, 요약) | 16 MiB − 1바이트 |
@@ -219,9 +219,8 @@ stonetread-agui가 쓰는 읽기다.
   NULL이다.
 - **`grant_id`는 기록이고 외래 키가 아니다.** thread의 기억한 승인은 그 thread의 내용과 함께 지워지고, 그
   호출들도 함께 지워진다.
-- **`account`.** Toolset 호출이 쓰는 계정의 이름표다. 비밀이 아니다. 호출 정책을 적용할 때 적으므로 호출 정책이 바로 허용한
-  호출에도 있다. 질문에 보여 주고, 승인된 호출이 실행되기 직전에 Toolset의 이름표와 견준다. 다르면 보내지
-  않는다. 바이트로 비교한다.
+- **`account`**에는 외부 Toolset의 계정 이름표 또는 로컬 도구의 `ToolTarget` 키를 저장한다. 승인 질문에 표시하고 실행 전에 같은 대상인지 비교한다. 즉시 허용한 호출에도 대상이 있으면 기록한다. 토큰·비밀번호는 넣지 않는다.
+  `local:v1:`은 로컬 도구용으로 예약한다. 기존 외부 계정과 수동 Grant에 같은 접두어가 있는지 [업그레이드 전에 확인한다](../components/permissions.mdx#tool-target).
 - **`approved`에서 `running`으로는 질문 하나마다 한 번만 간다.** `WHERE status = 'approved'`로 갱신해서 두
   번째는 고칠 행을 찾지 못한다. 옮기는 것은 담당을 가진 pod 하나다. 한 호출에 질문은 승인과 다시 실행할지
   묻는 질문 둘까지라서, 한 호출은 많아야 두 번 `running`이 된다.
@@ -250,7 +249,7 @@ thread에서다. `gate` 콜백이 승인에 기억 키를 포함해 반환할 �
 | --- | --- | --- |
 | Agent | `agent_key` | 물은 Agent |
 | 키 | `grant_key` | 묻는 코드가 고른다. 같은 키를 주는 도구들이 동의 하나를 나눈다. 인자를 넣은 키(`github.push:acme/site`)는 덜 덮는다 |
-| 계정 | `account` | 그 호출의 계정(`st_tool_calls.account`). 계정이 없는 호출은 `''` |
+| 실행 대상 | `account` | `st_tool_calls.account`에 기록한 로컬 대상 키 또는 외부 계정 이름표. 대상이 없으면 `''` |
 | 시킨 사람 | `requested_by`, `any_requester` | 물은 run을 시킨 사람. 묻는 코드가 "누가 시키든"을 내놓았으면 `any_requester = 1`이고 `requested_by`는 `''`다 |
 | 어디서 | `scope_id` | 그 thread. NULL은 그 Agent 키를 쓰는 모든 thread다 |
 
@@ -392,6 +391,8 @@ run이 합쳐지면, 같은 트랜잭션에서 `starts_after_run_id`를 그 run�
   않는다.
 - 단계의 모델 호출은 그 요청이 읽은 범위를 적는다(`input_through_seq`). run의 읽는 범위가 도중에
   올라가므로, 어느 호출이 어디까지 읽었는지는 여기서 안다.
+- Responses에서 네임스페이스를 사용한 함수 호출이 있으면 `st_model_calls.detail.tool_history_v1`에 첫 내부 호출 ID, 실행 범위의 지문, 제공자별 출력 항목과 호출 순서를 기록한다. assistant 메시지와 도구 호출을 저장하는 단계에서 함께 커밋한다.
+- 이력에는 검색 결과, 함수 인자와 암호화된 추론 항목이 포함될 수 있다. 대화와 같은 접근 제어를 적용하고 공개 로그나 AG-UI 메시지에 복사하지 않는다. 모델 호출 기록을 정리하면 해당 검색 이력은 복원되지 않는다. [모델 이력 복원](runtime.md#모델-제공자)
 - 압축은 thread와 Agent마다 저장한다. 압축 요약은 그 Agent가 읽는 thread에서 만든 것이라 그 Agent의
   것이다.
 
@@ -445,8 +446,9 @@ run 종료를 커밋할 때 등록된 RunObserver마다 전달할 행을 만든�
 
 ## Skill과 Toolset이 저장하는 것 {#스킬과-toolset이-저장하는-것}
 
-Skill과 Toolset 정의는 AgentSnapshot에 보관한다. [Skill과 Toolset](skills-and-toolsets.md)
+로컬 도구 그룹, Skill, 외부 Toolset 정의는 AgentSnapshot에 보관한다. [Skill과 Toolset](skills-and-toolsets.md)
 
+- 로컬 그룹은 `runs_on = server`로 실행한다. `agent_snapshot.tool_members`는 공개명별로 그룹 이름·설명, 멤버명과 지연 로딩 후보 여부를 담는다. `tool_targets`는 대상을 지정한 로컬 도구의 공개명과 대상 키를 연결한다. 두 맵은 비어 있으면 생략하며, 필드가 없는 이전 JSON은 빈 맵으로 읽는다. 새 DDL은 필요 없다. [저장소 구현 시 주의점](../components/store.mdx)
 - Skill을 읽은 것은 보통의 도구 호출과 도구 결과로 `st_tool_calls`와 `st_messages`에 남는다. 결과에 읽은 판의
   지문이 있다. "켜져 있다"는 상태는 저장하지 않는다.
 - run의 `agent_snapshot`에 Skill의 이름, 설명, 지문과 Toolset의 이름, 그 도구들의 이름과 schema, 서버와 맺은
