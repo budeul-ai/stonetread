@@ -108,20 +108,21 @@ pub(super) fn pick_reader(
     if runs_on(&asking) {
         return Ok(Some(asking.run_id));
     }
-    if let Some(key) = &asking.request.dispatch_id {
-        // The two answers can arrive in either order. Only the carrier of this
-        // particular step may run its approved calls, even when an ordinary run is queued.
-        if let Some(carrier) = tx.rows.runs.iter().map(|row| &row.run).find(|run| {
-            run.status == RunStatus::Queued
-                && run.request.dispatch_id.as_ref() == Some(key)
-                && run.continues.as_ref() == Some(&asking.run_id)
-        }) {
-            return Ok(Some(carrier.run_id.clone()));
+    if let Some(key) = &asking.request.dispatch_id
+        && let Some(plan) = tx.rows.dispatches.get(key)
+        && let Some((first, current)) = plan.active_step_runs()
+        // The scope lock serializes appends. An intermediate run of this
+        // dispatch must have been inserted since the step's first run.
+        && (first == &asking.run_id || current == &asking.run_id
+            || (first != current && tx.rows.runs.iter().skip_while(|row| &row.run.run_id != first)
+                .any(|row| row.run.run_id == asking.run_id)))
+    {
+        if plan.ready_for(current) {
+            return Ok(Some(current.clone()));
         }
-        if tx.rows.run_waits(&asking.run_id)
-            && tx.rows.dispatches.get(key).and_then(|plan| plan.active()) == Some(&asking.run_id)
-        {
-            return pick_carrier(tx, &asking.run_id);
+        if tx.rows.run_waits(current) {
+            let owner = current.clone();
+            return pick_carrier(tx, &owner);
         }
     }
     let reader = tx

@@ -141,6 +141,20 @@ impl Record {
         self.snapshot.steps.get(self.position)?.run_id.as_ref()
     }
 
+    /// A dispatch reserves runs for only one step at a time. Among runs of this dispatch,
+    /// those inserted since this first run belong to the current step, even if an agent
+    /// occurs in several steps. The active run owns the remaining questions until ready.
+    pub fn active_step_runs(&self) -> Option<(&RunId, &RunId)> {
+        let current = self.active()?;
+        let first = self
+            .snapshot
+            .steps
+            .get(self.position)?
+            .first_run_id
+            .as_ref()?;
+        Some((first, current))
+    }
+
     /// A partial reply can reserve a carrier before it is allowed to start.
     /// Keep this predicate in sync with `mysql::sweeps::STARTABLE`.
     pub fn ready_for(&self, run: &RunId) -> bool {

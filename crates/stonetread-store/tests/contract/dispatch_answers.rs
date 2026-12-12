@@ -11,14 +11,13 @@ use super::build::{
 };
 
 async fn post(h: &Harness, blocking: Option<NewQuestion>) -> RunRecord {
+    post_in(h, blocking, DispatchPlan::start(AGENT)).await
+}
+
+async fn post_in(h: &Harness, blocking: Option<NewQuestion>, plan: DispatchPlan) -> RunRecord {
     let first = h
         .store
-        .record_dispatch(
-            &"t".into(),
-            said("m", "start").author(KIM),
-            DispatchPlan::start(AGENT),
-            &quiet,
-        )
+        .record_dispatch(&"t".into(), said("m", "start").author(KIM), plan, &quiet)
         .await
         .unwrap()
         .queued
@@ -119,4 +118,69 @@ pub async fn late_reply_stays_outside_the_finished_dispatch(h: &Harness) {
     assert!(reader.request.dispatch_id.is_none());
     assert_eq!(reader.continues, Some(first.run_id));
     assert_eq!(status(h).await, DispatchStatus::Succeeded);
+}
+
+/// C3: when the first question is answered after another interruption, its reader must
+/// continue the run that owns the current approval.
+pub async fn earlier_question_joins_the_current_waiter(h: &Harness) {
+    post(h, Some(approval("block"))).await;
+    let second = send(h, answering("t", KIM, vec![Answer::approve("block")])).await;
+    let mut writer = start(h, "t", second.run_id.as_str()).await;
+    writer.call(&*h.store, "step-2", &["next"]).await;
+    writer
+        .finish(&*h.store, ending_on(vec![approval("next")]))
+        .await;
+
+    let reader = send(h, reply()).await;
+    assert_eq!(reader.continues, Some(second.run_id));
+    none(&h.store.startable_runs(4).await.unwrap());
+    let third = send(h, answering("t", KIM, vec![Answer::approve("next")])).await;
+    assert_eq!(third.run_id, reader.run_id);
+    assert_eq!(queued_runs(h, "t").await, [third]);
+}
+
+/// C3: both the first and an intermediate run can have outstanding replies once
+/// a third interruption is resolved and its carrier is ready.
+pub async fn earlier_questions_join_a_ready_carrier_across_interruptions(h: &Harness) {
+    post(h, Some(approval("block"))).await;
+    let second = send(h, answering("t", KIM, vec![Answer::approve("block")])).await;
+    let mut writer = start(h, "t", second.run_id.as_str()).await;
+    writer.call(&*h.store, "step-2", &["ask2", "second"]).await;
+    writer.post(&*h.store, posted("ask2", 1)).await;
+    writer
+        .finish(&*h.store, ending_on(vec![approval("second")]))
+        .await;
+    let third = send(h, answering("t", KIM, vec![Answer::approve("second")])).await;
+    let mut writer = start(h, "t", third.run_id.as_str()).await;
+    writer.call(&*h.store, "step-3", &["third"]).await;
+    writer
+        .finish(&*h.store, ending_on(vec![approval("third")]))
+        .await;
+    let fourth = send(h, answering("t", KIM, vec![Answer::approve("third")])).await;
+
+    assert_eq!(send(h, reply()).await, fourth);
+    let mut later = input("t", KIM);
+    later
+        .messages
+        .push(answer_message("reply2", "ask2:q1", "yes"));
+    assert_eq!(send(h, later).await, fourth);
+    assert_eq!(queued_runs(h, "t").await, [fourth]);
+}
+
+/// C3: a repeat of an agent starts a new step with its own chain of carriers.
+pub async fn previous_step_reply_stays_separate_when_the_agent_repeats(h: &Harness) {
+    let plan = DispatchPlan::start(AGENT).then_on_success(AGENT);
+    let first = post_in(h, None, plan).await;
+    let second = queued_runs(h, "t").await.remove(0);
+    let mut writer = start(h, "t", second.run_id.as_str()).await;
+    writer.call(&*h.store, "step-2", &["later"]).await;
+    writer
+        .finish(&*h.store, ending_on(vec![approval("later")]))
+        .await;
+    let carrier = send(h, answering("t", KIM, vec![Answer::approve("later")])).await;
+    let reader = send(h, reply()).await;
+    assert!(reader.request.dispatch_id.is_none());
+    assert_eq!(reader.continues, Some(first.run_id));
+    assert_eq!(carrier.continues, Some(second.run_id));
+    assert_eq!(queued_runs(h, "t").await.len(), 2);
 }

@@ -1,6 +1,5 @@
 //! A non-blocking reply and an approval belong to a single dispatch carrier.
 #![allow(clippy::unwrap_used)]
-mod support;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,17 +10,23 @@ use stonetread::{
     store::RunQuery,
     testing::{Pause, Reply, ScriptedProvider},
 };
+use stonetread_store::testing::TestDatabase;
 
 #[tokio::test]
 async fn dispatch_answers_keep_the_approved_call_and_its_failure_together() -> stonetread::Result<()>
 {
-    tokio::time::timeout(Duration::from_secs(12), check())
-        .await
-        .unwrap()
+    tokio::time::timeout(Duration::from_secs(30), async {
+        check(Arc::new(MemoryStore::new())).await?;
+        if let Some(db) = TestDatabase::create("st_dispatch_answers").await {
+            check(Arc::new(db.store())).await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap()
 }
 
-async fn check() -> stonetread::Result<()> {
-    let store = MemoryStore::new();
+async fn check(store: Arc<dyn Store>) -> stonetread::Result<()> {
     let held = Pause::new();
     let observed = Arc::new(Mutex::new(Vec::new()));
     let executions = observed.clone();
@@ -46,7 +51,10 @@ async fn check() -> stonetread::Result<()> {
             ],
         )
         .script("o", [Reply::text("busy").pause_after(0, held.clone())]);
-    let rt = support::builder(&store, &model)
+    let rt = Runtime::builder()
+        .store(store.clone())
+        .model_provider(model.clone())
+        .flush_interval(Duration::from_millis(2))
         .agent(
             Agent::builder("assistant")
                 .model("scripted:a")

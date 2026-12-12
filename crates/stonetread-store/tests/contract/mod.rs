@@ -266,6 +266,9 @@ macro_rules! contract_tests {
                 approval_with_reply_keeps_one_carrier,
                 expiry_releases_the_reserved_reader,
                 late_reply_stays_outside_the_finished_dispatch,
+                earlier_question_joins_the_current_waiter,
+                earlier_questions_join_a_ready_carrier_across_interruptions,
+                previous_step_reply_stays_separate_when_the_agent_repeats,
             ],
             input: [
                 a1_a_call_that_fails_stores_nothing,

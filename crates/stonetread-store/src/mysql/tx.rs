@@ -881,23 +881,27 @@ impl Tx {
         if asking.run.status == RunStatus::Running && Some(asking.id) != finishing {
             return Ok(Some(asking.run.run_id));
         }
-        if let Some(key) = &asking.run.request.dispatch_id {
-            // C3 shares the carrier of this step with C1 in either answer order.
-            // Another step (including a repeat of the same agent) owns its own queue.
-            if let Some(carrier) = self
-                .runs_where("r.queued_dispatch = ?", &[key.as_str()])
-                .await?
-                .pop()
-                .filter(|row| row.run.continues.as_ref() == Some(&asking.run.run_id))
-            {
-                return Ok(Some(carrier.run.run_id));
+        if let Some(key) = &asking.run.request.dispatch_id
+            && let Some(plan) = super::dispatch::read(self, key).await?
+            && let Some((first, current)) = plan.active_step_runs()
+            // The scope lock serializes inserts. For an intermediate run, compare
+            // auto-increment IDs within this dispatch, never timestamps or user keys.
+            && (first == &asking.run.run_id || current == &asking.run.run_id
+                || (first != current && self.run(first).await?.is_some_and(|row| asking.id >= row.id)))
+        {
+            if plan.ready_for(current) {
+                return Ok(Some(current.clone()));
             }
-            if super::dispatch::read(self, key)
-                .await?
-                .is_some_and(|plan| plan.active() == Some(&asking.run.run_id))
-                && self.agent_waits(&asking.run.agent).await?
-            {
-                return self.pick_carrier(asking_id).await;
+            if self.agent_waits(&asking.run.agent).await? {
+                let owner = if current == &asking.run.run_id {
+                    asking_id
+                } else {
+                    self.run(current)
+                        .await?
+                        .ok_or_else(crate::dispatch::missing)?
+                        .id
+                };
+                return self.pick_carrier(owner).await;
             }
         }
         let requester = rows::author_column(asking.run.requested_by.as_ref());
