@@ -144,7 +144,7 @@ async fn take_answer(
         approves,
         reason,
         remembers,
-    }) = judge_answer(found, answer, closed)?
+    }) = judge_answer(found, answer, closed, tx.now)?
     else {
         taken.outcome.skipped.push(answer.question_id.clone());
         return Ok(());

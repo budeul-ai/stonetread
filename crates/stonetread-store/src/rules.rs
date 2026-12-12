@@ -264,6 +264,7 @@ pub(crate) fn judge_answer<R>(
     found: Option<(R, QuestionRecord)>,
     answer: &Answer,
     closed: ClosedQuestions,
+    now: UtcDateTime,
 ) -> Result<Option<Answering<R>>> {
     if let Some((_, question)) = &found
         && !question.blocking
@@ -274,9 +275,15 @@ pub(crate) fn judge_answer<R>(
             answer.question_id
         )));
     }
-    let Some((row, question)) =
-        found.filter(|(_, question)| question.status == QuestionStatus::Pending)
-    else {
+    // The sweep can lag behind the deadline. A late answer must not authorize a
+    // call or create a grant. Leave the expiry transition and its news to X2.
+    let Some((row, question)) = found.filter(|(_, question)| {
+        let late = matches!(
+            question.kind,
+            QuestionKind::Approval | QuestionKind::Retry | QuestionKind::Input
+        ) && question.expires_at.is_some_and(|at| at <= now);
+        question.status == QuestionStatus::Pending && !late
+    }) else {
         return match closed {
             ClosedQuestions::Skip => Ok(None),
             ClosedQuestions::Fail => Err(Error::question_not_pending(&answer.question_id)),

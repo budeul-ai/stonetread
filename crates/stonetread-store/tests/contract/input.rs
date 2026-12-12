@@ -236,6 +236,59 @@ pub async fn a2_an_answer_is_taken_only_while_its_question_is_pending(h: &Harnes
     assert_eq!(call_of(h, "t-1", "call-1").await.status, Approved);
 }
 
+/// A2, A5: the deadline applies while the question is still pending, before X2 runs.
+pub async fn a2_late_answers_cannot_authorize_calls_before_the_expiry_sweep(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let calls = ["send", "input", "ask", "retry"];
+    writer.call(&*h.store, "a-1", &calls).await;
+    writer.start_calls(&*h.store, vec![by_gate("retry")]).await;
+    let lost = ToolCallUpdate {
+        result: None,
+        ..result("retry", &[Running], Unknown)
+    };
+    writer.update_calls(&*h.store, vec![lost]).await;
+    let mut questions = vec![
+        approval_remembering("send", "mail.send", false),
+        gate_input("input"),
+        ask_user("ask"),
+        retry("retry"),
+    ];
+    for question in &mut questions {
+        question.expires_in = Some(Duration::from_secs(60));
+    }
+    writer.finish(&*h.store, ending_on(questions)).await;
+    h.advance(Duration::from_secs(61));
+
+    let late = answering(
+        "t-1",
+        KIM,
+        vec![
+            Answer::approve("send").remember(Remember::Always),
+            Answer::reply("input", json!("yes")),
+            Answer::reply("ask", json!("yes")),
+            Answer::approve("retry:retry"),
+        ],
+    )
+    .messages([said("m-1", "follow-up")]);
+    let refused = h
+        .store
+        .record_input(late.clone().closed(ClosedQuestions::Fail), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::QuestionNotPending);
+
+    let outcome = h.store.record_input(late, &quiet).await.unwrap();
+    assert_eq!(outcome.skipped, ["send", "input", "ask", "retry:retry"]);
+    assert_eq!(outcome.messages.len(), 1);
+    none(&outcome.answered);
+    none(&queued_runs(h, "t-1").await);
+    none(&h.store.grants(&GrantQuery::new()).await.unwrap());
+    for call in calls {
+        assert_eq!(call_of(h, "t-1", call).await.status, AwaitingApproval);
+    }
+    assert_eq!(h.store.expired_questions(10).await.unwrap().len(), 4);
+}
+
 /// A2: with `Skip`, an answer to a closed or unknown question is listed and the rest goes on.
 pub async fn a2_with_skip_a_closed_question_is_listed_and_the_rest_goes_on(h: &Harness) {
     ended_on(h, "t-1", "r-1", Some(KIM), "call-1", approval("call-1")).await;

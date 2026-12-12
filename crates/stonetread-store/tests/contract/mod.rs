@@ -283,6 +283,7 @@ macro_rules! contract_tests {
                 c1_c3_x2_the_requesters_name_is_carried_on,
                 a1_a_failed_call_leaves_no_grant_and_no_event,
                 a2_an_answer_is_taken_only_while_its_question_is_pending,
+                a2_late_answers_cannot_authorize_calls_before_the_expiry_sweep,
                 a2_with_skip_a_closed_question_is_listed_and_the_rest_goes_on,
                 a2_with_fail_a_closed_question_fails_the_call,
                 a3_an_approval_approves_or_rejects_its_call,
