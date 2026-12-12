@@ -271,12 +271,20 @@ fn fold(events: Vec<RunEvent>) -> (OutputSoFar, Vec<Opened>) {
                     output.activities.push((message, kind, content));
                 }
             }
-            RunEvent::TextStarted { message } => opened.push(Opened {
-                reasoning: false,
-                id: message,
-                text: String::new(),
-                closed: false,
-            }),
+            RunEvent::TextStarted { message } => {
+                // A tool call closes the text stream, but later text in the same
+                // response reopens the same assistant message.
+                if let Some(index) = find(&mut opened, false, &message) {
+                    opened[index].closed = false;
+                } else {
+                    opened.push(Opened {
+                        reasoning: false,
+                        id: message,
+                        text: String::new(),
+                        closed: false,
+                    });
+                }
+            }
             RunEvent::ReasoningStarted { message } => opened.push(Opened {
                 reasoning: true,
                 id: message,
