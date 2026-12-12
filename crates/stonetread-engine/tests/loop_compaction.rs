@@ -351,6 +351,39 @@ async fn compaction_counts_reasoning_without_publishing_it() {
 }
 
 #[tokio::test]
+async fn oversized_summary_reasoning_preserves_the_window_and_counts_the_prefix() {
+    use stonetread_core::limits::MAX_PAYLOAD_BYTES;
+
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then(
+            Reply::text("unused")
+                .reasoning("가".repeat(MAX_PAYLOAD_BYTES / 3 + 1))
+                .in_pieces(1024 * 1024)
+                .without_usage(),
+        )
+        .then(Reply::text("done").usage(Usage::default()));
+    let h = Harness::agents(1, Parts::new(&model).agent(agent("a").build().unwrap())).await;
+    let t = thread("t");
+    thread_of(&h, &t, 30).await;
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    let result = run.wait().await.unwrap();
+    assert_eq!(result.outcome, Outcome::Succeeded);
+    assert_eq!(texts(&model.requests()[1]).len(), 30);
+    let rows = compaction_rows(&h, &run.run_ref()).await;
+    let summary = &rows[0];
+    assert!(summary.usage_estimated);
+    assert_eq!(
+        summary.usage.reasoning_tokens,
+        (MAX_PAYLOAD_BYTES / 3) as u64
+    );
+    assert_eq!(summary.usage.output_tokens, summary.usage.reasoning_tokens);
+    assert_eq!(result.usage, summary.usage);
+    assert_empty(&payloads(&h.events(&t).await, "REASONING_DELTA"));
+    model.assert_done();
+}
+
+#[tokio::test]
 async fn a_failed_compaction_leaves_the_thread_as_it_is() {
     let model = ScriptedProvider::new()
         .spec(small_window())

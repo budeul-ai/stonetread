@@ -15,6 +15,7 @@ use super::step::Pending;
 use super::{Exit, Live};
 use crate::context::token_count;
 use crate::limits;
+use crate::settings::MAX_MERGED_DELTA_BYTES;
 
 /// Every this many events of a response, the loop waits for room in the writer.
 const ROOM_EVERY: usize = 64;
@@ -360,11 +361,16 @@ async fn receive(
                 });
                 // Pieces that came before the start are its own.
                 let arguments = open.early.remove(&index).unwrap_or_default();
-                if !arguments.is_empty() {
+                // Many small fragments can form a single oversized event after JSON escaping.
+                let mut rest = arguments.as_str();
+                while !rest.is_empty() {
+                    let (piece, tail) =
+                        rest.split_at(rest.floor_char_boundary(MAX_MERGED_DELTA_BYTES));
                     port.emit(RunEvent::ToolCallArgs {
                         call: key.clone(),
-                        delta: arguments.clone(),
+                        delta: piece.to_owned(),
                     });
+                    rest = tail;
                 }
                 open.calls.push(Streamed {
                     key,
