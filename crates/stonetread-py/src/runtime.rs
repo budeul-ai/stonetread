@@ -26,7 +26,7 @@ use crate::policy::{PyContextPolicy, PyOutputSpeed};
 use crate::provider::{PyOpenAiCompatible, PyScriptedProvider};
 use crate::question::PyAnswer;
 use crate::store::{PyMemoryStore, PyMysqlStore};
-use crate::stream::{Opening, ResponseSubscription, WatchSubscription};
+use crate::stream::{Opening, ResponseSubscription, TaskSubscription, WatchSubscription};
 use crate::tool::PyData;
 
 // ---- durable plans ----
@@ -244,10 +244,87 @@ fn add_provider(builder: RuntimeBuilder, provider: &Bound<'_, PyAny>) -> PyResul
     )))
 }
 
-/// The settings of `Runtime(..)` as a facade builder. Each `None` was left out by the
-/// Python class, so the facade's default holds.
-// The settings map directly to the runtime builder.
-#[allow(clippy::too_many_lines)]
+fn store_choice(value: &Bound<'_, PyAny>) -> PyResult<StoreChoice> {
+    if let Ok(memory) = value.cast::<PyMemoryStore>() {
+        return Ok(StoreChoice::Memory(memory.get().store.clone()));
+    }
+    if let Ok(mysql) = value.cast::<PyMysqlStore>() {
+        let (url, cell) = mysql.get().parts();
+        return Ok(StoreChoice::Mysql(url, cell));
+    }
+    Err(PyTypeError::new_err(format!(
+        "store= takes MemoryStore() or MysqlStore(url), not {}",
+        type_name(value)
+    )))
+}
+
+/// Apply a setting that needs no Python references after startup.
+fn apply_setting(
+    mut builder: RuntimeBuilder,
+    key: &str,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<RuntimeBuilder> {
+    Ok(match key {
+        "context_policy" => {
+            let policy = value.cast::<PyContextPolicy>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "context_policy= is a ContextPolicy, not {}",
+                    type_name(value)
+                ))
+            })?;
+            builder.context_policy(policy.get().value.clone())
+        }
+        "output_speed" => {
+            let speed = value.cast::<PyOutputSpeed>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "output_speed= is an OutputSpeed, not {}",
+                    type_name(value)
+                ))
+            })?;
+            builder.output_speed(speed.get().value)
+        }
+        "lease_duration" => builder.lease_duration(convert::duration(value, key)?),
+        "flush_interval" => builder.flush_interval(convert::duration(value, key)?),
+        "subagent_timeout" => builder.subagent_timeout(convert::duration(value, key)?),
+        "max_subagents_per_step" => builder.max_subagents_per_step(count(value, key)? as usize),
+        "client_tool_timeout" => builder.client_tool_timeout(convert::duration(value, key)?),
+        "question_timeout" => builder.question_timeout(convert::duration(value, key)?),
+        "observer_retry_for" => builder.observer_retry_for(convert::duration(value, key)?),
+        "store_retry_for" => builder.store_retry_for(convert::duration(value, key)?),
+        "store_write_timeout" => builder.store_write_timeout(convert::duration(value, key)?),
+        "hook_timeout" => builder.hook_timeout(convert::duration(value, key)?),
+        "tool_timeout" => builder.tool_timeout(convert::duration(value, key)?),
+        "max_parallel_tools" => builder.max_parallel_tools(count(value, key)? as usize),
+        "operation_timeout" => builder.operation_timeout(convert::duration(value, key)?),
+        "operation_max_model_calls" => builder.operation_max_model_calls(count(value, key)?),
+        "operation_max_tokens" => {
+            if value.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err(
+                    "operation_max_tokens expects an integer",
+                ));
+            }
+            builder.operation_max_tokens(value.extract::<u64>()?)
+        }
+        "retired_observers" => {
+            for name in convert::strings(value, key)? {
+                builder = builder.retire_observer(name);
+            }
+            builder
+        }
+        "shutdown_timeout" => builder.shutdown_timeout(convert::duration(value, key)?),
+        "worker_name" => builder.worker_name(convert::name(value, "worker_name")?),
+        "max_concurrent_runs" => builder.max_concurrent_runs(count(value, key)?),
+        "max_attempts" => builder.max_attempts(count(value, key)?),
+        other => {
+            return Err(PyTypeError::new_err(format!(
+                "Runtime() got an unexpected setting {other:?}"
+            )));
+        }
+    })
+}
+
+/// Bind the runtime's providers, agents, Python callbacks and shared data.
+/// A setting left as `None` keeps the Rust builder's default.
 fn builder_from(
     config: &Bound<'_, PyDict>,
     runtime: &Bound<'_, PyAny>,
@@ -265,17 +342,7 @@ fn builder_from(
         }
         builder = match key.as_str() {
             "store" => {
-                if let Ok(memory) = value.cast::<PyMemoryStore>() {
-                    store = Some(StoreChoice::Memory(memory.get().store.clone()));
-                } else if let Ok(mysql) = value.cast::<PyMysqlStore>() {
-                    let (url, cell) = mysql.get().parts();
-                    store = Some(StoreChoice::Mysql(url, cell));
-                } else {
-                    return Err(PyTypeError::new_err(format!(
-                        "store= takes MemoryStore() or MysqlStore(url), not {}",
-                        type_name(&value)
-                    )));
-                }
+                store = Some(store_choice(&value)?);
                 builder
             }
             "model_providers" => {
@@ -354,63 +421,7 @@ fn builder_from(
                 }
                 builder.may_answer(hooks::may_answer(handed.hook(Hook::new(&value)?)))
             }
-            "context_policy" => {
-                let policy = value.cast::<PyContextPolicy>().map_err(|_| {
-                    PyTypeError::new_err(format!(
-                        "context_policy= is a ContextPolicy, not {}",
-                        type_name(&value)
-                    ))
-                })?;
-                builder.context_policy(policy.get().value.clone())
-            }
-            "output_speed" => {
-                let speed = value.cast::<PyOutputSpeed>().map_err(|_| {
-                    PyTypeError::new_err(format!(
-                        "output_speed= is an OutputSpeed, not {}",
-                        type_name(&value)
-                    ))
-                })?;
-                builder.output_speed(speed.get().value)
-            }
-            "lease_duration" => builder.lease_duration(convert::duration(&value, &key)?),
-            "flush_interval" => builder.flush_interval(convert::duration(&value, &key)?),
-            "subagent_timeout" => builder.subagent_timeout(convert::duration(&value, &key)?),
-            "max_subagents_per_step" => {
-                builder.max_subagents_per_step(count(&value, &key)? as usize)
-            }
-            "client_tool_timeout" => builder.client_tool_timeout(convert::duration(&value, &key)?),
-            "question_timeout" => builder.question_timeout(convert::duration(&value, &key)?),
-            "observer_retry_for" => builder.observer_retry_for(convert::duration(&value, &key)?),
-            "store_retry_for" => builder.store_retry_for(convert::duration(&value, &key)?),
-            "store_write_timeout" => builder.store_write_timeout(convert::duration(&value, &key)?),
-            "hook_timeout" => builder.hook_timeout(convert::duration(&value, &key)?),
-            "tool_timeout" => builder.tool_timeout(convert::duration(&value, &key)?),
-            "max_parallel_tools" => builder.max_parallel_tools(count(&value, &key)? as usize),
-            "operation_timeout" => builder.operation_timeout(convert::duration(&value, &key)?),
-            "operation_max_model_calls" => builder.operation_max_model_calls(count(&value, &key)?),
-            "operation_max_tokens" => {
-                if value.is_instance_of::<PyBool>() {
-                    return Err(PyTypeError::new_err(
-                        "operation_max_tokens expects an integer",
-                    ));
-                }
-                builder.operation_max_tokens(value.extract::<u64>()?)
-            }
-            "retired_observers" => {
-                for name in convert::strings(&value, &key)? {
-                    builder = builder.retire_observer(name);
-                }
-                builder
-            }
-            "shutdown_timeout" => builder.shutdown_timeout(convert::duration(&value, &key)?),
-            "worker_name" => builder.worker_name(convert::name(&value, "worker_name")?),
-            "max_concurrent_runs" => builder.max_concurrent_runs(count(&value, &key)?),
-            "max_attempts" => builder.max_attempts(count(&value, &key)?),
-            other => {
-                return Err(PyTypeError::new_err(format!(
-                    "Runtime() got an unexpected setting {other:?}"
-                )));
-            }
+            _ => apply_setting(builder, &key, &value)?,
         };
     }
     Ok((builder, store, handed))
@@ -1012,6 +1023,20 @@ impl NativeRuntime {
             py,
             async move { Ok(runtime.tasks(&thread).await?) },
             crate::tasks::snapshots_to_py,
+        )
+    }
+
+    fn watch_tasks<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Opening<'py, TaskSubscription>> {
+        TaskSubscription::open(
+            py,
+            self.facade.clone(),
+            thread_id(thread),
+            author(by, "by")?,
         )
     }
 

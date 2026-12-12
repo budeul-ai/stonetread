@@ -36,7 +36,7 @@ let research = Agent::builder("research")
 
 ## 상태 구독과 사용량
 
-`rt.watch_tasks(&thread, &owner).await?`가 반환한 구독의 `next().await`로 첫 목록을 받고 변경된 전체 목록을 계속 받는다. 여러 변경이 합쳐질 수 있다. 재접속하면 최신 목록부터 받는다. 공개 AG-UI 로그에는 상태만 남는다. Python에서는 `async for tasks in rt.watch_tasks(thread, by=owner)`를 쓴다. 앱은 구독을 열기 전에 요청자의 대화 접근권을 확인한다.
+`rt.watch_tasks(&thread, &owner).await?`가 반환한 구독의 `next().await`로 첫 목록을 받고 변경된 전체 목록을 계속 받는다. 여러 변경이 합쳐질 수 있다. 재접속하면 최신 목록부터 받는다. 공개 AG-UI 로그에는 상태만 남는다. Python에서는 `async for tasks in rt.watch_tasks(thread, by=owner)`를 쓴다. 앱은 구독을 열기 전에 요청자의 대화 접근권을 확인한다. Python에서 처음 목록을 받을 때 요청자 ID가 비어 있으면 `InvalidIdError`, 구독 중 대화가 삭제되면 `ThreadDeletedError`가 발생한다. 삭제를 정상 종료로 취급하는 앱은 반복문 밖에서 이 예외를 처리한다.
 
 `thread_usage`는 요청자의 일반 실행과 동기 자식, 독립 팀의 사용량을 합쳐 보여준다. `task_usage`는 본인 작업의 직접 비용과 하위 합계를 구분한다. [사용량 집계 기준](storage.md)을 참고한다.
 

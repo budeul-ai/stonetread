@@ -830,26 +830,18 @@ class Runtime:
         return await self._rt().tasks(thread)
 
     async def watch_tasks(self, thread: str, *, by: str) -> AsyncGenerator[list[TaskSnapshot], None]:
-        """Yield the requester's current tasks, then changed snapshots until shutdown or deletion.
+        """Yield the requester's current tasks, then changed snapshots.
 
-        Authenticate by and authorize thread access first. Close the iterator on early exit.
+        Authenticate by and authorize thread access first. Deletion raises ThreadDeletedError.
+        Closing the iterator or cancelling a read ends the watch and leaves the tasks running.
         """
-        owner = Author(by)
-        updates = self.watch([thread])
-        previous = None
+        native = self._rt()
+        self._check_streams()
+        source, opening = native.watch_tasks(thread, by)
+        updates = Stream(source.next_tasks, source.close, opening)
         try:
-            await updates.open()
-            while True:
-                current = [task for task in await self.tasks(thread) if task.requested_by == owner]
-                if current != previous:
-                    previous = current.copy()
-                    yield current
-                try:
-                    update = await anext(updates)
-                except StopAsyncIteration:
-                    return
-                if update.deleted:
-                    return
+            async for tasks in updates:
+                yield tasks
         finally:
             await updates.aclose()
 
