@@ -458,6 +458,7 @@ macro_rules! contract_tests {
             ],
             reads: [
                 rd1_messages_come_in_seq_order_by_their_filters,
+                rd1_paged_messages_keep_only_their_own_calls_in_order,
                 rd2_tool_calls_come_in_message_and_ordinal_order_by_their_filters,
                 rd10_an_empty_id_list_reads_no_call_and_no_question,
                 rd3_questions_come_in_the_order_they_were_made,
