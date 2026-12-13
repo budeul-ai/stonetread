@@ -62,15 +62,15 @@ async fn restore(
     owned: &OwnedRun,
     agent: Agent,
     model: ResolvedModel,
-    snapshot: AgentSnapshot,
+    mut snapshot: AgentSnapshot,
     child: bool,
 ) -> Result<PreparedAgent, Exit> {
     let mut table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
-    if !table.required_skills.is_empty() {
+    if !snapshot.skills.is_empty() {
         let run = owned.record.run_ref();
         hooked(
             &owned.signals,
-            restore_bound_skills(&owned.store, &run, &snapshot, &agent, &mut table),
+            restore_bound_skills(&owned.store, &run, &mut snapshot, &agent, &mut table),
         )
         .await??;
     }
@@ -104,8 +104,11 @@ async fn prepare_new(
     let record = &owned.record;
     let (extra, hidden) =
         hooked(&owned.signals, call_sources(&owned.store, &agent, start)).await??;
-    let (skills, preloaded, picked) =
-        hooked(&owned.signals, skill_parts(&agent, &record.request.skills)).await??;
+    let (skills, preloaded, picked) = hooked(
+        &owned.signals,
+        skill_parts(&agent, &record.request.skills, parts.gate.is_some()),
+    )
+    .await??;
     let toolsets = hooked(&owned.signals, listings(&agent, start)).await??;
     for message in &hidden {
         if let Err(error) =

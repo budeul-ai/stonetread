@@ -355,9 +355,14 @@ class Skill:
         preload: bool = False,
         load: Callable[[], str | Awaitable[str]] | None = None,
         tools: Sequence[str] | None = None,
+        approval: Approval | None = None,
+        pin_content: bool = False,
+        revision: str | None = None,
     ) -> Skill: ...
+    @property
+    def revision(self) -> str | None: ...
     @staticmethod
-    def from_dir(path: str | os.PathLike[str]) -> Skill:
+    def from_dir(path: str | os.PathLike[str], *, approval: Approval | None = None, pin_content: bool = False) -> Skill:
         """A skill from a directory with a `SKILL.md` and the files beside it."""
     @property
     def name(self) -> str: ...

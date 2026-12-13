@@ -131,6 +131,29 @@ impl Agent {
             fallback.trust_read_only_hint = policy.trusts_hint();
             entries.push(fallback);
         }
+        for skill in self.skills() {
+            let approval = skill.read_approval();
+            let mut entry = PermissionInfo::new(
+                skill.name().to_owned(),
+                PermissionSource::Skill,
+                if approval.is_some() {
+                    PermissionMode::Approval
+                } else {
+                    PermissionMode::Open
+                },
+                None,
+            );
+            entry.remember = approval
+                .and_then(|ask| ask.remember)
+                .map(|offer| RememberInfo {
+                    key: offer.key,
+                    upto: offer.upto,
+                    any_requester: offer.any_requester,
+                    expires_in: offer.expires_in,
+                    by_name: false,
+                });
+            entries.push(entry);
+        }
         entries
     }
 }

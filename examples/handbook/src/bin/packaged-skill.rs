@@ -16,10 +16,12 @@ async fn main() -> anyhow::Result<()> {
         "## 결정 사항\n## 담당자와 기한\n",
     )?;
 
-    let skills = load_skills_from_dir(directory.path())?;
+    let skill = Skill::from_dir(&package)?
+        .approval(Approval::new().remember_by_name())
+        .pin_content();
     let agent = Agent::builder("office")
         .model("scripted")
-        .skills(skills)
+        .skill(skill)
         .build()?;
     let model = ScriptedProvider::new()
         .then_call("read_skill", json!({"name": "meeting-notes"}))
@@ -37,10 +39,21 @@ async fn main() -> anyhow::Result<()> {
     let run = runtime
         .run(
             RunRequest::new("office-chat", "office")
-                .message(Message::user("회의록 양식을 찾아 주세요.")),
+                .message(Message::user("회의록 양식을 찾아 주세요.").author("user:lee")),
         )
         .await?;
-    let result = run.wait().await?;
+    let Outcome::Interrupted(questions) = run.wait().await?.outcome else {
+        anyhow::bail!("Skill 읽기 승인이 필요합니다.");
+    };
+    let [question] = questions.as_slice() else {
+        anyhow::bail!("하나의 승인 질문이 필요합니다.");
+    };
+    assert_eq!(question.tool.as_deref(), Some("read_skill"));
+    let answer = Answer::approve(&question.id).remember(Remember::Thread);
+    let resumed = runtime
+        .answer_run(&run.run_ref(), [answer], &Author::user("lee"))
+        .await?;
+    let result = resumed.wait().await?;
     let requests = model.requests();
     assert!(
         requests[1]

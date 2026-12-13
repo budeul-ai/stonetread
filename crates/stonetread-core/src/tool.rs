@@ -1208,7 +1208,7 @@ impl fmt::Debug for Tool {
 
 /// The first paragraph of a description: its lines up to the first blank one, each trimmed and
 /// joined by a space. A doc comment's later paragraphs are for the model, not for the question.
-fn first_paragraph(description: &str) -> String {
+pub(crate) fn first_paragraph(description: &str) -> String {
     description
         .lines()
         .map(str::trim)

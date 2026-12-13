@@ -26,7 +26,9 @@ Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset
 | 승인 또는 입력 필요 | 승인 또는 입력 필요 | 두 정책의 문구를 함께 보여 주고 한 번 응답받는다. 입력이 있으면 그 값이 필요하며, 두 입력 스키마가 다르면 호출을 거절한다. 두 승인이 같은 기억 조건을 제시한 경우에만 Grant를 재사용한다. |
 | 어느 한쪽에서 거절하거나 정책 확인 실패 | | 호출을 `denied`로 기록하고 모델에 사유 전달 |
 
-Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입력, 승인, 허용 순서로 적용한다. `gate`가 Rust의 `PermissionDecision::input(..)` 또는 Python의 `PermissionDecision.input(...)`을 반환하면 사용자가 입력을 보낸다. 그 값은 Tool 본문에서 `cx.input()` 또는 `ctx.input`으로 읽는다. 클라이언트 도구와 내장 도구(`ask_user`, `read_skill`, `read_skill_file`)에 앱의 호출 정책이 승인이나 입력을 요구하면 해당 호출은 거절된다.
+Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입력, 승인, 허용 순서로 적용한다. `gate`가 Rust의 `PermissionDecision::input(..)` 또는 Python의 `PermissionDecision.input(...)`을 반환하면 사용자가 입력을 보낸다. 그 값은 Tool 본문에서 `cx.input()` 또는 `ctx.input`으로 읽는다. 클라이언트 도구, `ask_user`, `read_skill_file`에 앱의 호출 정책이 승인이나 입력을 요구하면 해당 호출은 거절된다. `read_skill`은 승인만 받는다.
+
+Skill에 `approval`을 선언하면 처음 본문을 읽을 때 Runtime gate와 함께 확인한다. 해당 실행에서 활성화한 버전을 다시 읽을 때에도 Runtime gate는 적용된다. 승인 선언이나 Runtime gate가 있으면 그 버전이 활성화된 뒤에만 첨부를 읽을 수 있다. [활성화와 버전 확인](skills-and-toolsets.md#skill-approval)
 
 ### 선언 누락 확인
 

@@ -98,16 +98,22 @@ agent = Agent("office", model="scripted", toolsets=[minutes])
 
 ## 디렉터리에서 Skill 불러오기
 
-전체 코드는 임시 디렉터리에 `meeting-notes/SKILL.md`와 `meeting-notes/references/format.md`를 만든다. `read_skill`로 지침을 읽고 `read_skill_file`로 양식의 ‘담당자와 기한’ 항목을 확인한 뒤 `회의록 양식을 읽었습니다.`를 출력한다. 이미 설치된 패키지 하나를 읽을 때는 해당 디렉터리를 `Skill::from_dir` 또는 `Skill.from_dir`에 넘긴다.
+### 본문을 읽기 전에 승인받기
+
+외부 지침을 등록할 때 앱이 `approval`을 설정한다. 모델은 이름과 설명을 먼저 볼 수 있으므로 두 항목은 등록 전에 확인한다. 아래 앱은 첫 읽기에만 묻고, 같은 요청자가 이 대화에서 같은 버전을 다시 읽을 수 있도록 동의를 기억한다. 본문이나 첨부 내용·경로가 바뀌면 다음 등록부터 새로 묻는다.
+
+전체 코드는 임시 디렉터리에 `meeting-notes/SKILL.md`와 `meeting-notes/references/format.md`를 만든다. `read_skill`의 승인에 답한 뒤 지침을 읽고 `read_skill_file`로 양식의 ‘담당자와 기한’ 항목을 확인한 뒤 `회의록 양식을 읽었습니다.`를 출력한다. 이미 설치된 패키지 하나를 읽을 때는 해당 디렉터리를 `Skill::from_dir` 또는 `Skill.from_dir`에 넘긴다.
 
 <Tabs groupId="sdk-language">
 <TabItem value="rust" label="Rust">
 
 ```rust
-let skills = load_skills_from_dir(directory.path())?;
+let skill = Skill::from_dir(&package)?
+    .approval(Approval::new().remember_by_name())
+    .pin_content();
 let agent = Agent::builder("office")
     .model("scripted")
-    .skills(skills)
+    .skill(skill)
     .build()?;
 ```
 
@@ -117,8 +123,8 @@ let agent = Agent::builder("office")
 <TabItem value="python" label="Python">
 
 ```python
-skills = load_skills_from_dir(directory)
-agent = Agent("office", model="scripted", skills=skills)
+skill = Skill.from_dir(package, approval=Approval(remember=True), pin_content=True)
+agent = Agent("office", model="scripted", skills=[skill])
 model = ScriptedProvider([
     Call("read_skill", {"name": "meeting-notes"}),
     Call("read_skill_file", {"name": "meeting-notes", "path": "references/format.md"}),
@@ -130,6 +136,13 @@ model = ScriptedProvider([
 
 </TabItem>
 </Tabs>
+
+- `remember_by_name()` 또는 `remember=True`의 키는 `skill.meeting-notes`다. `pin_content`는 여기에 `:`와 내용 지문의 앞 32자리를 붙인다. 기억 키가 있는 정적 Skill에서만 쓸 수 있다. [동의 범위와 승인 응답](permissions.mdx)
+- 승인 선언이나 Runtime gate가 있으면 활성화 전에는 `read_skill_file`로 첨부를 읽을 수 없다. 파일 읽기는 별도 질문을 열지 않는다. 읽기가 성공한 다음 모델 요청에서 첨부와 전용 도구를 쓸 수 있다. 전용 도구는 실행 전에 자체 정책을 다시 확인한다.
+- 앱이 실행 요청에서 직접 선택한 Skill은 바로 활성화된다. 사용자에게 허용된 선택인지 앱에서 확인한다. `preload`와 `approval`은 함께 쓸 수 없다. 자식은 부모의 활성화를 물려받지 않으며 사람에게 질문할 수 없다.
+- 지연 로더는 승인 전에 본문을 가져오지 않는다. 승인이 필요하면 `.revision("v3")` 또는 `revision="v3"`로 실제로 읽을 불변 버전을 명시한다. 버전마다 동의를 받으려면 `remember="skill.notes.v3"`처럼 키에도 버전을 넣는다.
+
+### 여러 패키지를 읽을 때
 
 `load_skills_from_dir`는 바로 아래의 디렉터리를 이름순으로 읽고 숨김 디렉터리, 심볼릭 링크, `SKILL.md`가 없는 디렉터리를 건너뛴다. 패키지의 `name`은 디렉터리 이름과 같아야 한다. 패키지 하나라도 형식이 잘못되면 로딩이 실패한다.
 

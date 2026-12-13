@@ -166,6 +166,8 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 
 ## Skill
 
+Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_content()`와 Python `Skill.from_dir(path, approval=Approval(remember=True), pin_content=True)`는 본문과 첨부까지 같은 버전의 동의만 재사용한다. 지연 로더의 승인에는 불변 `revision`이 필요하다. `Agent::permissions()`는 Skill 이름과 승인 방식, 최종 기억 키도 보여 준다. [읽기 승인](skills-and-toolsets.md#skill-approval)
+
 일반 스킬의 이름과 설명은 모델이 처음부터 볼 수 있다. 본문은 `read_skill`로 읽거나 실행 전에 선택한다. 앱이 등록한 스킬용 도구는 여러 스킬이 이름으로 공유할 수 있다. 모델은 활성 스킬이 선택한 로컬 함수와 원격 도구를 받는다. 한 스킬에 구현을 직접 연결하는 `SkillToolset`도 사용할 수 있다. 미리 싣거나 run 요청에서 선택한 스킬은 첫 요청부터 활성화된다. 모델이 직접 읽으면 다음 요청부터 활성화된다. 실행 시에는 해당 도구의 승인 규칙을 적용한다. [Skill & SkillToolset](../components/skills.mdx)
 
 ## Toolset {#toolset}

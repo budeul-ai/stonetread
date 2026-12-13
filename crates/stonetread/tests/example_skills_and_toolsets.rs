@@ -405,3 +405,92 @@ async fn the_mcp_toolsets_of_the_page_build() {
     let toolset = app::github_toolset(&db, &github).unwrap();
     assert_eq!(stonetread::Toolset::name(&toolset), "github");
 }
+
+#[test]
+fn skill_approval_rejects_unstable_or_ambiguous_declarations() {
+    let plain = Skill::builder("notes")
+        .description("Notes")
+        .body("Private")
+        .build();
+    let lazy = Skill::builder("notes")
+        .description("Notes")
+        .loader(|| async { Ok::<_, String>("Private".into()) })
+        .build();
+    let approval = Approval::new().remember_by_name();
+    let build = |skill| Agent::builder("a").model("mock").skill(skill).build();
+    for invalid in [
+        plain.clone().approval(approval.clone()).preload(),
+        plain.clone().pin_content(),
+        plain.clone().approval(Approval::new()).pin_content(),
+        plain
+            .clone()
+            .approval(Approval::new().remember("skill:{name}")),
+        plain
+            .clone()
+            .approval(Approval::new().remember("x".repeat(96)))
+            .pin_content(),
+        plain.clone().revision("r1"),
+        lazy.clone().approval(approval.clone()),
+        lazy.clone().approval(approval.clone()).revision(" "),
+        lazy.clone()
+            .approval(approval.clone())
+            .revision("r1")
+            .pin_content(),
+    ] {
+        assert!(build(invalid).is_err());
+    }
+    let lazy = lazy.approval(approval.clone()).revision("r1");
+    assert_eq!(lazy.revision_id(), Some("r1"));
+    let agent = build(lazy).unwrap();
+    assert_eq!(
+        agent.permissions()[0].remember.as_ref().unwrap().key,
+        "skill.notes"
+    );
+    let fixed = build(
+        plain
+            .approval(Approval::new().remember("x".repeat(95)))
+            .pin_content(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixed.permissions()[0].remember.as_ref().unwrap().key.len(),
+        128
+    );
+}
+
+#[test]
+fn skill_permission_inventory_resolves_pinned_keys() {
+    let build = |body| {
+        let skill = Skill::builder("notes")
+            .description("Notes")
+            .body(body)
+            .approval(Approval::new().remember_by_name().upto(Remember::Always))
+            .pin_content()
+            .build();
+        Agent::builder("a")
+            .model("mock")
+            .skill(skill)
+            .build()
+            .unwrap()
+    };
+    let a = build("private");
+    let b = build("updated");
+    let entry = a.permissions().remove(0);
+    assert_eq!(entry.source, PermissionSource::Skill);
+    assert_eq!(entry.mode, PermissionMode::Approval);
+    let remember = entry.remember.unwrap();
+    let expected = format!(
+        "skill.notes:{}",
+        &a.skills()[0].fingerprint().unwrap()[..32]
+    );
+    assert_eq!(remember.key, expected);
+    assert!(remember.matches_key(&expected));
+    assert_eq!(remember.upto, Remember::Always);
+    assert!(
+        !b.permissions()[0]
+            .remember
+            .as_ref()
+            .unwrap()
+            .matches_key(&expected)
+    );
+}

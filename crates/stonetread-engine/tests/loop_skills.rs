@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use stonetread_core::{
-    Answer, ErrorCode, ExecutionScope, Message, RunResult, Skill, SkillToolset, ToolCallStatus,
-    ToolSpec,
+    Answer, Approval, ErrorCode, ExecutionScope, Message, Outcome, PermissionDecision, Remember,
+    RunResult, Skill, SkillToolset, ToolCallStatus, ToolSpec,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::toolset::{TestToolset, toolset_tool};
@@ -1055,4 +1055,473 @@ async fn local_group_members_follow_skill_visibility_and_keep_their_local_bindin
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].runs_on, RunsOn::Server);
     assert_eq!(calls[1].status, ToolCallStatus::Succeeded);
+}
+
+async fn reply(h: &Harness, t: &ExecutionScope, answer: Answer) -> RunResult {
+    h.a()
+        .engine
+        .answer(t, vec![answer], &person("minsu"))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+}
+
+fn read_notes() -> Reply {
+    Reply::call("read_skill", json!({"name":"meeting-notes"}))
+}
+
+fn read_format() -> Reply {
+    Reply::call(
+        "read_skill_file",
+        json!({"name":"meeting-notes", "path":"references/format.md"}),
+    )
+}
+
+crate::both!(guarded_files_and_tools_wait_for_a_committed_read);
+async fn guarded_files_and_tools_wait_for_a_committed_read(backend: Backend) {
+    let dir = skill_dir();
+    let skill = Skill::from_dir(&dir)
+        .unwrap()
+        .approval(Approval::new().remember_by_name());
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    let (save, saves) = tools::counting("save");
+    let model = ScriptedProvider::new()
+        .then(read_format())
+        .then(
+            read_notes()
+                .and_call("save", json!({}))
+                .and_call(
+                    "read_skill_file",
+                    json!({"name":"meeting-notes","path":"references/format.md"}),
+                )
+                .allow_unoffered(),
+        )
+        .then(read_notes())
+        .then(read_format())
+        .then_call("save", json!({}))
+        .then_text("done");
+    let Some(h) = Harness::agents_on(
+        backend,
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .skill_toolset(SkillToolset::new(skill).tool(save))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+    let q = interrupts(&first).remove(0);
+    assert_eq!(
+        q.message,
+        "Read skill meeting-notes? How to write up a meeting."
+    );
+    assert_eq!(q.remember.unwrap().key, "skill.meeting-notes");
+    assert_eq!(saves.get(), 0);
+    assert!(tool_result(&model, 1).contains("read_skill first"));
+    assert_eq!(
+        reply(&h, &t, Answer::approve(q.id)).await.outcome,
+        Outcome::Succeeded
+    );
+    assert_eq!(saves.get(), 1);
+    let requests = model.requests();
+    assert!(!requests[1].tool_names().contains(&"save"));
+    assert!(requests[2].tool_names().contains(&"save"));
+    let answers = results(&requests[2]);
+    let files: Vec<_> = h
+        .calls(&t)
+        .await
+        .into_iter()
+        .filter(|c| c.name == "read_skill_file")
+        .collect();
+    assert_eq!(files.len(), 3);
+    assert!(files[..2].iter().all(|c| {
+        c.status == ToolCallStatus::Failed
+            && c.error
+                .as_deref()
+                .is_some_and(|s| s.contains("read_skill first"))
+    }));
+    assert_eq!(files[2].status, ToolCallStatus::Succeeded);
+    assert!(answers.iter().any(|(_, v)| v.contains("# Meeting notes")));
+    assert!(!answers.iter().any(|(_, v)| v.contains("# Format")));
+    assert!(results(&requests[4]).iter().any(|(_, v)| v == "# Format\n"));
+    assert_eq!(h.questions(&t).await.len(), 1);
+}
+
+#[tokio::test]
+async fn rejection_hides_the_body_and_file_but_an_app_pick_activates_both() {
+    let dir = skill_dir();
+    let skill = Skill::from_dir(&dir).unwrap().approval(Approval::new());
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    let model = ScriptedProvider::new()
+        .then(read_notes())
+        .then(read_format())
+        .then_text("denied")
+        .then(read_format())
+        .then(read_notes())
+        .then_text("picked");
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").skill(skill).build().unwrap()),
+    )
+    .await;
+    let t = thread("t");
+    let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+    let q = interrupts(&first).remove(0);
+    assert_eq!(
+        reply(&h, &t, Answer::reject(q.id)).await.outcome,
+        Outcome::Succeeded
+    );
+    let rejected = results(&model.requests()[2]);
+    assert!(rejected[1].1.contains("read_skill first"));
+    assert!(
+        rejected
+            .iter()
+            .all(|(_, v)| !v.contains("# Meeting notes") && !v.contains("# Format"))
+    );
+    let t = thread("picked");
+    let picked = one_run(&h, &t, ask(&t, "a").skill("meeting-notes")).await;
+    assert_eq!(picked.outcome, Outcome::Succeeded);
+    let requests = model.requests();
+    assert!(requests[3].instructions().contains("# Meeting notes"));
+    assert_eq!(tool_result(&model, 4), "# Format\n");
+    assert_empty(&h.questions(&t).await);
+}
+
+#[tokio::test]
+async fn a_fresh_read_can_reuse_only_the_current_skill_key() {
+    for (pin, changed) in [(false, true), (true, false), (true, true)] {
+        let dir = skill_dir();
+        let make = || {
+            let skill = Skill::from_dir(&dir)
+                .unwrap()
+                .approval(Approval::new().remember_by_name());
+            let skill = if pin { skill.pin_content() } else { skill };
+            agent("a").skill(skill).build().unwrap()
+        };
+        let resolver = TestResolver::with(vec![make()]);
+        let model = ScriptedProvider::new()
+            .then(read_notes())
+            .then_text("saved")
+            .then(read_notes())
+            .then_text("next");
+        let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
+        let t = thread("t");
+        let request = || ask(&t, "a").requested_by(person("minsu"));
+        let q = interrupts(&one_run(&h, &t, request()).await).remove(0);
+        let key = q.remember.unwrap().key;
+        assert_eq!(key.starts_with("skill.meeting-notes:"), pin);
+        let result = reply(&h, &t, Answer::approve(q.id).remember(Remember::Thread)).await;
+        assert_eq!(result.outcome, Outcome::Succeeded);
+        if changed {
+            std::fs::write(dir.join("references/format.md"), "changed").unwrap();
+        }
+        resolver.set(vec![make()]);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        let next = one_run(&h, &t, request()).await;
+        if pin && changed {
+            let next = interrupts(&next).remove(0);
+            assert_ne!(next.remember.unwrap().key, key);
+            reply(&h, &t, Answer::reject(next.id)).await;
+        } else {
+            assert_eq!(next.outcome, Outcome::Succeeded);
+            assert_eq!(
+                h.calls(&t).await.last().unwrap().allowed_by,
+                Some(stonetread_core::AllowedBy::Grant)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_cannot_authorize_a_replaced_skill_even_without_pinning() {
+    for change in [
+        "body",
+        "attachment",
+        "description",
+        "declaration",
+        "removed",
+        "binding",
+        "account",
+        "revision",
+    ] {
+        let dir = skill_dir();
+        let make = |next| {
+            let mut skill = if change == "revision" {
+                Skill::builder("meeting-notes")
+                    .description("notes")
+                    .loader(|| async { Ok::<_, String>("protected".to_owned()) })
+                    .revision(if next { "r2" } else { "r1" })
+                    .build()
+            } else {
+                Skill::from_dir(&dir).unwrap()
+            };
+            if !(change == "removed" && next) {
+                let mut policy = Approval::new().message("Read this?");
+                if next && change == "declaration" {
+                    policy = policy.remember_by_name();
+                }
+                skill = skill.approval(policy);
+            }
+            let mut binding = SkillToolset::new(skill);
+            if next && change == "binding" {
+                binding = binding.tool(tools::counting("save").0);
+            }
+            if change == "account" {
+                binding =
+                    binding.toolset(
+                        TestToolset::new("mail", vec![toolset_tool("send", &[])])
+                            .account(if next { "b" } else { "a" }),
+                    );
+            }
+            agent("a").skill_toolset(binding).build().unwrap()
+        };
+        let resolver = TestResolver::with(vec![make(false)]);
+        let model = ScriptedProvider::new()
+            .then(read_notes())
+            .then_text("blocked");
+        let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
+        let t = thread("t");
+        let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+        let q = interrupts(&first).remove(0);
+        match change {
+            "body" | "description" => {
+                let path = dir.join("SKILL.md");
+                let (old, new) = if change == "body" {
+                    ("# Meeting notes", "# New body")
+                } else {
+                    ("How to write up a meeting.", "New description.")
+                };
+                std::fs::write(
+                    &path,
+                    std::fs::read_to_string(&path).unwrap().replace(old, new),
+                )
+                .unwrap();
+            }
+            "attachment" => std::fs::write(dir.join("references/format.md"), "other").unwrap(),
+            _ => {}
+        }
+        resolver.set(vec![make(true)]);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        reply(&h, &t, Answer::approve(q.id)).await;
+        assert_eq!(
+            h.calls(&t).await[0].status,
+            ToolCallStatus::Denied,
+            "{change}"
+        );
+        assert!(!tool_result(&model, 1).contains("\"body\""), "{change}");
+    }
+}
+
+#[tokio::test]
+async fn only_valid_skill_reads_can_reach_the_runtime_gate_and_only_reads_can_ask() {
+    use std::sync::{Arc, Mutex};
+    let dir = skill_dir();
+    let skill = Skill::from_dir(&dir).unwrap();
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::call("read_skill", json!({}))
+                .and_call("read_skill", json!({"name":"unknown"}))
+                .and_call("read_skill_file", json!({"name":"meeting-notes","path":12}))
+                .and_call(
+                    "read_skill_file",
+                    json!({"name":"meeting-notes","path":"references/format.md"}),
+                ),
+        )
+        .then(read_notes())
+        .then(read_format())
+        .then(read_notes())
+        .then_text("done");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .agent(agent("a").skill(skill).build().unwrap())
+            .gate(move |call, _| {
+                calls.lock().unwrap().push(call.name);
+                Ok(PermissionDecision::approval("App approval?"))
+            }),
+    )
+    .await;
+    let t = thread("t");
+    let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+    let q = interrupts(&first).remove(0);
+    assert_eq!(*seen.lock().unwrap(), ["read_skill"]);
+    assert_eq!(q.message, "App approval?");
+    let second = reply(&h, &t, Answer::approve(q.id)).await;
+    let again = interrupts(&second).remove(0);
+    assert_eq!(again.tool.as_deref(), Some("read_skill"));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["read_skill", "read_skill", "read_skill_file", "read_skill"]
+    );
+    assert_eq!(h.calls(&t).await[5].status, ToolCallStatus::Denied);
+    assert!(
+        !results(&model.requests()[3])
+            .iter()
+            .any(|(_, v)| v.contains("# Format"))
+    );
+    reply(&h, &t, Answer::reject(again.id)).await;
+}
+
+#[tokio::test]
+async fn a_runtime_only_approval_requires_a_revision_even_with_a_matching_grant() {
+    let model = ScriptedProvider::new()
+        .then(read_notes())
+        .then_text("denied");
+    let skill = Skill::builder("meeting-notes")
+        .description("notes")
+        .loader(|| async { Ok::<_, String>("private".to_owned()) })
+        .build();
+    let h = Harness::agents(
+        1,
+        Parts::new(&model)
+            .agent(agent("a").skill(skill).build().unwrap())
+            .gate(|_, _| Ok(PermissionDecision::approval("Read?").remember("notes"))),
+    )
+    .await;
+    let t = thread("t");
+    h.a()
+        .engine
+        .grant(
+            stonetread_core::NewGrant::new("a", "notes")
+                .requested_by(person("minsu"))
+                .every_thread()
+                .granted_by(person("minsu")),
+        )
+        .await
+        .unwrap();
+    let result = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+    assert_eq!(result.outcome, Outcome::Succeeded);
+    assert!(tool_result(&model, 1).contains("revision"));
+    assert_eq!(h.calls(&t).await[0].status, ToolCallStatus::Denied);
+    assert_empty(&h.questions(&t).await);
+}
+
+crate::both!(a_guarded_lazy_read_restores_its_full_digest_even_without_tools);
+async fn a_guarded_lazy_read_restores_its_full_digest_even_without_tools(backend: Backend) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let loads = Arc::new(AtomicUsize::new(0));
+    let log = loads.clone();
+    let skill = Skill::builder("meeting-notes")
+        .description("notes")
+        .approval(Approval::new())
+        .revision("immutable:r1")
+        .loader(move || {
+            let n = log.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok::<_, String>(if n < 3 {
+                    "notes".repeat(20_000)
+                } else {
+                    "unexpected update".to_owned()
+                })
+            }
+        })
+        .build();
+    let (mail, sent) = tools::send_mail();
+    let model = ScriptedProvider::new()
+        .then(read_notes())
+        .then_call(
+            "send_mail",
+            json!({"to":"team","subject":"notes","body":"Hello"}),
+        )
+        .then(read_notes())
+        .then(read_notes())
+        .then_text("done");
+    let Some(h) = Harness::agents_on(
+        backend,
+        1,
+        Parts::new(&model).agent(
+            agent("a")
+                .skill(skill)
+                .tool(mail)
+                .context_policy(stonetread_core::ContextPolicy::new().tool_result_limit(1024))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+    let q = interrupts(&first).remove(0);
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    let second = reply(&h, &t, Answer::approve(q.id)).await;
+    let mail = interrupts(&second).remove(0);
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert!(tool_result(&model, 1).len() <= 1024);
+    let end = reply(&h, &t, Answer::approve(mail.id)).await;
+    assert_eq!(end.outcome, Outcome::Succeeded);
+    assert_eq!(sent.get(), 1);
+    let answers = results(&model.requests()[4]);
+    assert!(answers.last().unwrap().1.contains("skill changed"));
+    assert!(
+        answers
+            .iter()
+            .all(|(_, v)| !v.contains("unexpected update"))
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 4);
+    assert_eq!(h.questions(&t).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_runtime_answer_cannot_restore_a_different_lazy_version_under_the_same_revision() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for replace in [false, true] {
+        let changed = Arc::new(AtomicBool::new(false));
+        let loader = changed.clone();
+        let skill = Skill::builder("meeting-notes")
+            .description("notes")
+            .revision("r1")
+            .loader(move || {
+                let body = if loader.load(Ordering::SeqCst) {
+                    "unapproved replacement"
+                } else {
+                    "original"
+                };
+                async move { Ok::<_, String>(body.to_owned()) }
+            })
+            .build();
+        let model = ScriptedProvider::new()
+            .then(read_notes())
+            .then(read_notes())
+            .then_text("done");
+        let h = Harness::agents(
+            1,
+            Parts::new(&model)
+                .agent(agent("a").skill(skill).build().unwrap())
+                .gate(|_, _| Ok(PermissionDecision::approval("Check before reading?"))),
+        )
+        .await;
+        let t = thread("t");
+        let first = one_run(&h, &t, ask(&t, "a").requested_by(person("minsu"))).await;
+        let second = reply(&h, &t, Answer::approve(interrupts(&first).remove(0).id)).await;
+        assert!(tool_result(&model, 1).contains("original"));
+        changed.store(replace, Ordering::SeqCst);
+        reply(&h, &t, Answer::approve(interrupts(&second).remove(0).id)).await;
+        assert!(
+            !results(&model.requests()[2])
+                .iter()
+                .any(|(_, v)| v.contains("unapproved replacement"))
+        );
+        let expected = if replace {
+            ToolCallStatus::Denied
+        } else {
+            ToolCallStatus::Succeeded
+        };
+        assert_eq!(h.calls(&t).await[1].status, expected);
+    }
 }

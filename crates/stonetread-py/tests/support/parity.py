@@ -31,6 +31,7 @@ FILES = {
     "test_example_operations.py": "example_operations.rs",
     "test_example_testing.py": "example_testing.rs",
     "test_example_skills_and_toolsets.py": "example_skills_and_toolsets.rs",
+    "test_skill_toolset.py": "example_skills_and_toolsets.rs",
     "test_runtime.py": "runtime.rs",
     "test_hooks.py": "hooks.rs",
     "test_observer.py": "observer.rs",

@@ -109,7 +109,10 @@ fn validate(live: &Live, exec: &Exec) -> Result<Route, String> {
         CallKind::Toolset { tool, .. } => {
             stonetread_core::limits::check_schema_value(tool.input_schema(), args)
         }
-        CallKind::ReadSkill | CallKind::ReadSkillFile => Ok(()),
+        CallKind::ReadSkill | CallKind::ReadSkillFile => {
+            crate::skills::resolve(live, exec)?;
+            Ok(())
+        }
     }
     .map_err(|error| invalid_arguments(error.message()))?;
     Ok(Route::Run)

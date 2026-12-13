@@ -1225,3 +1225,27 @@ rust = "crates/stonetread/tests/toolset_macro.rs::permission_inventory_distingui
 [[pair]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_strict_permissions_check_static_and_resolved_agents_before_the_model"
 rust = "crates/stonetread/tests/tool_data.rs::strict_permissions_check_static_and_resolved_agents_before_the_model"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_skill_approval_rejects_unstable_or_ambiguous_declarations"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::skill_approval_rejects_unstable_or_ambiguous_declarations"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_skill_permission_inventory_resolves_pinned_keys"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::skill_permission_inventory_resolves_pinned_keys"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_guarded_skill_files_require_activation_and_observe_content_changes"
+why = "Exercises Skill.from_dir keyword binding, the Python question view and the file loader against the engine’s active version check."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_skill_activation_exposes_local_and_remote_tools_to_one_run"
+why = "Exercises Python SkillToolset constructor wiring for local tools and ScriptedToolset together."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_bulk_skill_loading_is_ordered_and_reports_a_bad_package"
+why = "Checks pathlib conversion and the exception the binding raises for a broken package."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_packaged_and_python_skills_select_from_the_same_pool"
+why = "Combines keyword arguments for Python tools and a package's front matter with a scripted toolset."
