@@ -11,6 +11,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 | 실행하려는 예제 | 준비 |
 | --- | --- |
+| `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
 | `app-local-toolset` | `#[toolset]`으로 이슈 조회와 종료를 묶고 승인 후 변경된 상태를 확인한다. 외부 서비스 없이 실행할 수 있다. |
 | `app-toolset-responses` | `--features openai-responses`를 추가한다. 키 없이 로컬 HTTP 서버에서 세 전송 방식으로 단위를 변환한다. [실행 명령과 요청 JSON](../../docs/components/model-provider.mdx#tool-groups) |
 | `store-mysql`, `operations-takeover` | [Store](../../docs/components/store.mdx)의 전용 MySQL과 `STONETREAD_HANDBOOK_MYSQL_URL`. `operations-worker`는 변수가 없으면 메모리에서 실행한다. |

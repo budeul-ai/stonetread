@@ -5,9 +5,9 @@ import useIsBrowser from '@docusaurus/useIsBrowser';
 import {useHistory, useLocation} from '@docusaurus/router';
 import Layout from '@theme/Layout';
 import RuntimeDiagram from '../landing/RuntimeDiagram';
-import RuntimeTheater from '../landing/RuntimeTheater';
+import ShippingDemo from '../landing/ShippingDemo';
 import {scenes} from '../landing/runtime-flow';
-import {FirstRun, BookingChapter, chapters, MoreExamples} from '../landing/HomeExamples';
+import {BookingChapter, chapters, MoreExamples} from '../landing/HomeExamples';
 import styles from '../landing/home.module.css';
 
 const guideAnchors = ['시작하기', '앱으로-따라가기', '자주-쓰는-용어', '문서-사이트-실행'];
@@ -60,29 +60,32 @@ function BookingGuide() {
   </section>;
 }
 
+const introduction = '실시간 대화부터 여러 에이전트가 협업하는 장기 작업까지, 하나의 실행 모델로 AI 애플리케이션을 만들 수 있습니다.';
+
 export default function Home() {
   const history = useHistory();
   const {hash, search} = useLocation();
+  const logo = useBaseUrl('/img/stonetread.svg');
   const guidePath = useBaseUrl('/guide');
   useEffect(() => {
     if (guideAnchors.some(name => hash === '#' + encodeURIComponent(name) || hash === '#' + name)) {
       history.replace({pathname: guidePath, hash, search});
     }
   }, [guidePath, hash, history, search]);
-  return <Layout title="Agent Platform Framework" description="StoneTread의 Rust·Python SDK로 에이전트를 실행하고, 도구 호출과 사람의 승인을 연결하는 코드 예제.">
+  return <Layout title="Rust와 Python을 위한 에이전트 프레임워크" description={introduction}>
     <main className={styles.home}>
-      <section className={styles.heroBand} aria-labelledby="stone-title"><div className={styles.hero}>
-        <div className={styles.intro}>
-          <p className={styles.kicker}>Rust / Python SDK</p>
-          <h1 id="stone-title">StoneTread</h1>
-          <p className={styles.lead}>Agent Platform Framework</p>
-          <p className={styles.summary}>서울 날씨를 물으면 모델이 도구를 고르고, 엔진이 실행 결과를 받아 답을 보냅니다. 하나의 요청을 따라 StoneTread의 실행 구조를 살펴보세요.</p>
-          <div className={styles.links}><Link className={styles.primary} to="/examples/quickstart">빠른 시작</Link>
-            <Link className={styles.textLink} to="/guide">문서 가이드</Link></div>
+      <section className={styles.heroBand} aria-labelledby="stone-title">
+        <div className={styles.hero}>
+          <div className={styles.intro}>
+            <h1 id="stone-title">StoneTread</h1>
+            <p className={styles.lead}>Rust와 Python을 위한 에이전트 프레임워크</p>
+            <p className={styles.summary}>{introduction}</p>
+            <div className={styles.links}><Link className={styles.primary} to="/examples/quickstart">빠른 시작</Link>
+              <Link className={styles.textLink} to="/guide">문서 가이드</Link></div>
+          </div>
+          <img className={styles.logo} src={logo} width="252" height="270" alt=""/>
         </div>
-        <RuntimeTheater/>
-      </div>
-      <div className={styles.heroRun} id="quickstart"><FirstRun/></div>
+        <ShippingDemo/>
       </section>
       <div className={styles.content}>
         <BookingGuide/>

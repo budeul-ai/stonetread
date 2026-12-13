@@ -1,0 +1,135 @@
+.demo {
+  width: min(1200px, 91%);
+  margin-inline: auto;
+  padding-top: 1.6rem;
+  border-top: 1px solid var(--rule);
+  scroll-margin-top: var(--ifm-navbar-height);
+}
+.demoHead {display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .9rem; margin-bottom: 1.25rem;}
+.demoHead h2 {font-size: 1.45rem; margin: 0; letter-spacing: -.04em;}
+.demoHead p {color: var(--dim); margin: .45rem 0 0; font-size: .95rem;}
+.controls {display: flex; gap: .4rem; align-items: center; font-size: .9rem; color: var(--dim);}
+.controls > span {margin-right: .45rem;}
+.controls button, .editor button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+}
+.controls button {border: 1px solid var(--rule); padding: .33rem .8rem; border-radius: .45rem; font-weight: 570; background: var(--surface);}
+.controls button[aria-pressed='true'] {color: var(--action); border-color: var(--action); background: var(--soft);}
+.controls button:hover {color: var(--action); background: var(--soft);}
+
+.editor {
+  --line: #2d3946;
+  --sub: #acb9c9;
+  --mono: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  color: #e5edf5;
+  background: #101721;
+  border: 1px solid var(--line);
+  border-radius: .85rem;
+  box-shadow: 0 14px 34px -16px #0e211e56;
+  overflow: hidden;
+  word-break: normal;
+}
+.editor :global(.tabs-container) {margin-bottom: 0;}
+.editor :global(.tabs) {background: #1b2430; border-bottom: 1px solid var(--line); padding: 0;}
+.editor :global(.tabs__item) {
+  font: 500 .91rem/1.5 var(--mono);
+  padding: .78rem 1.25rem;
+  border: none;
+  border-radius: 0;
+  border-right: 1px solid var(--line);
+  color: var(--sub);
+  display: flex;
+  align-items: center;
+  gap: .63rem;
+}
+.editor :global(.tabs__item)::before {content: 'Py'; color: #ffdc79; font: 700 .8rem/1.2 var(--mono); border-bottom: 2px solid #71bcff;}
+.editor :global(.tabs__item):nth-child(2)::before {content: 'R'; color: #ffb98d; border: 1.4px dashed; border-radius: 50%; padding: 0 3px;}
+.editor :global(.tabs__item:hover) {background: #242f3d;}
+.editor :global(.tabs__item--active) {background: #101721; color: white; box-shadow: inset 0 3px #79dcb6;}
+.editor :global(.margin-top--md) {margin-top: 0 !important;}
+.panes {display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start;}
+.source {min-width: 0; border-right: 1px solid var(--line); align-self: stretch; display: flex; flex-direction: column;}
+.bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: .55rem; padding: .68rem 1.25rem;
+  color: var(--sub); font-size: .81rem;
+}
+.path {font: .8rem/1.4 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl;}
+.editor .copy {white-space: nowrap; flex-shrink: 0; padding: .15rem .3rem; border-radius: .3rem; color: #cdd8e5;}
+.editor button:hover {background: #263445; color: #fff;}
+.editor :focus-visible {outline: 2px solid #8fdff5; outline-offset: -3px;}
+.editor .code {
+  color: #e4ebf5;
+  background: transparent;
+  padding: .25rem 0 .94rem;
+  margin: 0;
+  border-radius: 0;
+  overflow: auto;
+}
+.code code {display: block; min-width: max-content; background: transparent; color: inherit; font: .91rem/1.72 var(--mono); white-space: pre; border: none; padding: 0;}
+.line {display: grid; grid-template-columns: auto 1fr; padding-right: 1.25rem;}
+.line:hover {background: #1b2636;}
+.chosen {background: #205746; outline: 1px solid #48a184; border-radius: 3px;}
+.line::before {
+  content: attr(data-number);
+  display: inline-block;
+  width: 3.65rem;
+  text-align: right;
+  color: #7e90a6;
+  padding-right: 1.2rem;
+  user-select: none;
+}
+.editor .expand {margin-top: auto; width: 100%; padding: .75rem; font-size: .85rem; color: #a9d7ff; border-top: 1px solid var(--line);}
+.expand[aria-expanded='true'] svg {transform: rotate(180deg);}
+.result {min-width: 0; position: sticky; top: 0;}
+.result strong {color: #e1e9f1; font-size: .9rem;}
+.terminal {padding: .3rem 1.45rem 1rem; font: .9rem/1.8 var(--mono); overflow-wrap: anywhere;}
+.terminalBar {font-size: .79rem; color: var(--sub); display: flex; justify-content: space-between; gap: .5rem; margin-bottom: .6rem;}
+.terminalBar [role='status'] {font-family: var(--ifm-font-family-base);}
+.command {display: flex; gap: .6rem; align-items: baseline; font-size: .84rem;}
+.command code, .note code {padding: 0; border: 0; background: transparent; font: inherit; color: inherit; white-space: pre-wrap;}
+.command > span {color: #8ce6bd;}
+.consoleOutput {margin-top: 1.25rem;}
+.consoleOutput samp {display: block; font: inherit; animation: show .28s both var(--line-delay);}
+.consoleOutput .consoleEvent {color: #f5c58e;}
+.consoleOutput samp:last-child {color: #94e6c0;}
+@keyframes show {from {opacity: 0;} to {opacity: 1;}}
+.note {margin: 1rem 1.45rem; padding-top: 1rem; border-top: 1px solid var(--line); font-size: .9rem; line-height: 1.8; color: var(--sub); word-break: keep-all;}
+.hint {margin: 0 1.45rem 1.3rem; color: var(--sub); font-size: .85rem; word-break: keep-all;}
+.hint a {color: #94e6c0; text-decoration: underline; text-underline-offset: .2rem;}
+.note code {color: #b4d6ff; font-family: var(--mono);}
+@media (max-width: 1000px) {
+  .panes {grid-template-columns: minmax(0,1fr);}
+  .source {border: 0; border-bottom: 1px solid var(--line);}
+  .note {margin: 0 1.45rem 1.25rem;}
+}
+@media (max-width: 820px) {
+  .controls {padding: 0; font-size: .82rem;}
+  .controls button {min-height: 40px;}
+  .code code {font-size: .84rem;}
+  .line {padding-right: .65rem;}
+  .bar {padding: .55rem .8rem;}
+  .line::before {width: 2.6rem; padding-right: .8rem;}
+  .editor :global(.tabs__item) {font-size: .84rem; padding-inline: .9rem;}
+}
+@media (max-width: 375px) {
+  .controls button {padding-inline: .48rem;}
+  .controls > span {margin: 0;}
+}
+@media (max-width: 720px) {
+  .code code {min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;}
+  .line > span {text-indent: -1rem; padding-left: 1rem;}
+  .line > span > span {word-break: keep-all;}
+  .line .operator {white-space: nowrap;}
+}
+@media (prefers-reduced-motion: reduce) {
+  .consoleOutput samp {animation: none;}
+}
