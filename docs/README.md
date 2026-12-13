@@ -42,4 +42,4 @@ StoneTread는 모델 호출, 도구 실행, 사람의 승인, 실행 기록을 �
 
 Node.js 20.19 이상, pnpm, Python 3이 필요하다. 저장소 루트에서 `pnpm -C docs install --frozen-lockfile` 후 `pnpm -C docs start`로 실행한다. `pnpm -C docs build`는 문서 페이지를 빌드하고 내부 링크와 앵커를 검사한다.
 
-로컬 문서 홈은 선택한 언어와 주문 금액으로 `shipping` 예제를 실행하고 표준 출력을 터미널에 표시한다. Python 실행에는 uv, Rust 실행에는 Cargo가 필요하다. 정적 사이트에는 캡처한 표준 출력이 포함된다. 예제를 수정한 뒤 저장소 루트에서 `pnpm -C docs capture:quickstart`를 실행하면 두 언어의 기록을 갱신한다.
+로컬 문서 홈은 선택한 언어와 주문 금액으로 `shipping` 예제를 실행하고 표준 출력을 `Terminal`에 표시한다. Python 실행에는 uv, Rust 실행에는 Cargo가 필요하다. 정적 사이트에는 캡처한 표준 출력이 포함된다. 예제를 수정한 뒤 저장소 루트에서 `pnpm -C docs capture:quickstart`를 실행하면 두 언어의 기록을 갱신한다.

@@ -67,9 +67,9 @@ function Copy({text, label}) {
   async function copy() {
     try {
       await navigator.clipboard.writeText(text);
-      setStatus('복사 완료');
+      setStatus('Copied');
     } catch {
-      setStatus('복사 실패');
+      setStatus('Copy failed');
     }
     setTimeout(() => setStatus(''), 1800);
   }
@@ -108,7 +108,7 @@ function SourceFile({file, amount}) {
     <div className={styles.source}>
       <div className={styles.bar}>
         <span className={styles.path}>examples/handbook/{path}</span>
-        <Copy text={source.join('\n') + '\n'} label="전체 복사"/>
+        <Copy text={source.join('\n') + '\n'} label="Copy file"/>
       </div>
       <pre className={styles.code} tabIndex={0} aria-label={path}><code>
         {visible.map((line, i) =>
@@ -119,12 +119,12 @@ function SourceFile({file, amount}) {
       </code></pre>
       <button type="button" className={styles.expand} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
         <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
-        {expanded ? '핵심 코드만 보기' : '전체 코드 보기 · ' + lines.length + '줄'}
+        {expanded ? 'Show snippet' : 'Show full file · ' + lines.length + ' lines'}
       </button>
     </div>
     <aside className={styles.result}>
-      <div className={styles.bar}><strong>터미널</strong>
-        <Copy text={'(cd examples/handbook && ' + command + ')'} label="실행 명령 복사"/>
+      <div className={styles.bar}><strong>Terminal</strong>
+        <Copy text={'(cd examples/handbook && ' + command + ')'} label="Copy command"/>
       </div>
       <QuickstartTerminal key={amount} language={language} amount={amount}/>
       <p className={styles.note}><code>ScriptedProvider</code>가 모델 응답을 재현합니다. 배송비는 <code>shipping_fee</code>가 직접 계산하므로 API 키 없이 실행할 수 있습니다.</p>

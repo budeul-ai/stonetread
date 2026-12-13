@@ -33,7 +33,8 @@ async function streamOutput(endpoint, signal, append) {
 }
 
 const labels = {
-  running: '실행 중', complete: '실행 완료', captured: '실행 예시', unavailable: '로컬 실행 실패 · 저장된 출력',
+  running: 'Running…', complete: 'Completed', captured: 'Sample output',
+  unavailable: 'Run failed · Showing saved output',
 };
 
 export default function QuickstartTerminal({language, amount}) {
@@ -59,10 +60,10 @@ export default function QuickstartTerminal({language, amount}) {
 
   const text = result.stdout.replace(/^(?:\r?\n)+|(?:\r?\n)+$/g, '');
   const lines = text ? text.split(/\r?\n/) : [];
-  return <div className={styles.terminal} role="group" aria-label={language + ' Quickstart 터미널'} data-status={result.status}>
+  return <div className={styles.terminal} role="group" aria-label={language + ' Terminal'} data-status={result.status}>
     <div className={styles.terminalBar}><span>examples/handbook/</span><span role="status">{labels[result.status]}</span></div>
     <div className={styles.command}><span aria-hidden="true">$</span> <code>{saved.command}</code></div>
-    <div className={styles.consoleOutput} aria-label="표준 출력" aria-busy={result.status === 'running'}>
+    <div className={styles.consoleOutput} aria-label="Standard output" aria-busy={result.status === 'running'}>
       {lines.map((line, index) => <samp key={index} className={index === 1 ? styles.consoleEvent : undefined}
         style={{'--line-delay': result.status === 'captured' ? (index + 1) * 160 + 'ms' : '0ms'}}>{line}</samp>)}
     </div>
