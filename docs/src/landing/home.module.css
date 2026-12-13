@@ -8,12 +8,19 @@
   --paper: #182720; --surface: #15211c; --ink: #e9efdf; --dim: #b6c4b8;
   --rule: #405548; --soft: #22332a; --action: #bce69e; --on-action: #17251c;
 }
-.content {width: min(1200px, 91%); margin-inline: auto;}
+.content, .hero {width: min(1200px, 91%); margin-inline: auto;}
+.hero {display: grid; grid-template-columns: 1.2fr 1fr; align-items: center; gap: 4%; padding: 2.65rem 0;}
+.logo {justify-self: center; width: clamp(180px, 19vw, 254px); height: auto;}
+:global([data-theme='dark']) .logo {filter: brightness(1.25);}
+@media (max-width: 760px) {
+  .hero {display: block; position: relative; padding: 2rem 0;}
+  .logo {position: absolute; top: 2rem; right: 0; width: clamp(44px,12vw,74px);}
+}
 .heroBand {color: var(--ink); background: linear-gradient(var(--paper) 42%, var(--surface)); padding-bottom: .5rem;}
 .kicker {margin: 0 0 .85rem; font-weight: 650; color: var(--action);}
 .intro h1 {margin: 0 0 1rem; font: 700 clamp(3.75rem,6.7vw,5.8rem)/1 var(--ifm-font-family-base); letter-spacing: -.065em;}
 .lead {font-size: clamp(1.15rem,1.65vw,1.4rem); font-weight: 640; line-height: 1.42; letter-spacing: -.045em; margin: 0;}
-.summary {max-width: 27rem; margin: 1rem 0 1.65rem; color: var(--dim); font-size: 1.03rem; letter-spacing: -.02em; line-height: 1.8;}
+.summary {max-width: 34rem; margin: 1rem 0 1.65rem; color: var(--dim); font-size: 1.03rem; letter-spacing: -.02em; line-height: 1.8;}
 .links {display: flex; flex-wrap: wrap; align-items: center; gap: 1.5rem;}
 .primary, .primary:hover {display: inline-flex; padding: .72rem 1.4rem; color: var(--on-action); background: var(--action); border-radius: .45rem; font-weight: 650; text-decoration: none;}
 .primary:hover {box-shadow: 0 3px 8px #142a222a; filter: brightness(1.08);}
@@ -92,7 +99,7 @@
 }
 @media (max-width: 760px) {
   .content {width: min(91%,620px);}
-  .intro h1 {font-size: clamp(3.5rem,12vw,5rem); margin-bottom: .5rem;}
+  .intro h1 {font-size: clamp(2.65rem,11.5vw,5rem); margin-bottom: .5rem;}
   .summary {max-width: 36rem; margin: .8rem 0 1rem; font-size: 1rem;}
   .sectionHead {align-items: flex-start; flex-direction: column; gap: .65rem; margin-bottom: 1.25rem;}
   .sectionHead h2 {font-size: 1.9rem;}

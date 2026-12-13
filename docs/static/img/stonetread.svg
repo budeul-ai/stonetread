@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 120">
+  <title>StoneTread</title>
+  <path fill="#075b4a" d="M10 32 66 4h5l28 14 3 3v13L71 48V34l-19-9-29 14v22l18 9 22 11v12l-28 11 13 6 32-16V78l17 8v10l-2 3-41 20h-6L9 100l-2-3V35Z"/>
+  <path fill="#93f2c3" d="m52 25 32-15 15 8 2 2-31 15Z"/>
+  <path fill="#00a379" d="m70 35 31-15 1 1v13L70 48Z"/>
+  <path fill="#93f2c3" d="m35 46 17-8 19 9 13-6 13 6 2 3-26 13Z"/>
+  <path fill="#075b4a" d="m35 46 38 16 8 15-46-20Z"/>
+  <path fill="#00a379" d="m73 62 26-12v15l-2 3-16 9-8-4Z"/>
+  <path fill="#93f2c3" d="m12 82 29-12 22 10-29 13Z"/>
+  <path fill="#00a379" d="m34 93 29-13v13l-29 12Z"/>
+</svg>

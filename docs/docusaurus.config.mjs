@@ -21,6 +21,7 @@ function linkStandaloneDesign() {
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'StoneTread',
+  favicon: 'img/stonetread.svg',
   url: site.origin,
   baseUrl: site.pathname.replace(/\/?$/, '/'),
   // GitHub Pages serves each route directly from its own index.html.
@@ -63,6 +64,7 @@ const config = {
   themeConfig: {
     navbar: {
       title: 'StoneTread',
+      logo: {alt: '', src: 'img/stonetread.svg'},
       items: [
         { type: 'doc', docId: 'examples/quickstart', label: '빠른 시작', position: 'left' },
         { type: 'doc', docId: 'components/index', label: 'Components', position: 'left' },
