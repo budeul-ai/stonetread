@@ -1,5 +1,7 @@
 # StoneTread
 
+[공식 문서](https://budeul-ai.github.io/stonetread/) · [빠른 시작](https://budeul-ai.github.io/stonetread/examples/quickstart/)
+
 StoneTread는 Rust와 Python에서 대화형 agent와 독립 작업을 실행하는 프레임워크다.
 한 사용자가 도구 실행을 승인하면 같은 대화를 구독한 화면에 결과가 전달된다. MySQL을
 공유하는 서버는 실행 기록을 읽어 다른 서버에서 중단된 run을 이어갈 수 있다.
@@ -30,6 +32,10 @@ Python 바인딩은 CPython 3.14 이상과 free-threaded CPython 3.14t 이상을
 
 ## 문서 사이트
 
+[Docs](.github/workflows/docs.yml)는 PR마다 문서를 빌드하고 링크와 앵커를 검사한다.
+`main`에 푸시하면 GitHub Pages에 자동 배포한다. 수동 배포는 Actions에서 Docs의
+**Run workflow**를 선택하고 `main`에서 실행한다.
+
 Node.js 20.19 이상, pnpm, Python 3이 설치된 환경에서 저장소 루트의 다음 명령을 실행한다.
 
 ```sh
@@ -38,7 +44,14 @@ pnpm -C docs start
 ```
 
 브라우저에서 [127.0.0.1:3000](http://127.0.0.1:3000)을 연다. 정적 사이트를 빌드하려면
-`pnpm -C docs build`를 실행한다.
+`pnpm -C docs build`를 실행한다. 배포 경로까지 확인하려면 다음 명령을 실행하고
+[로컬 미리보기](http://127.0.0.1:3000/stonetread/)를 연다.
+
+```sh
+export DOCS_URL=https://budeul-ai.github.io/stonetread/
+pnpm -C docs build
+pnpm -C docs serve
+```
 
 ## 변경 범위에 맞춰 테스트하기
 
