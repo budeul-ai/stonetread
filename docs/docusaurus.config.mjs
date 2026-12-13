@@ -3,6 +3,7 @@ import { visit } from 'unist-util-visit';
 import sdkTabs from './src/sdk-tabs.mjs';
 import quickstartPlugin from './scripts/quickstart-runner.mjs';
 
+const site = new URL(process.env.DOCS_URL || 'http://127.0.0.1:3000');
 const repository = 'https://github.com/budeul-ai/stonetread';
 
 function linkStandaloneDesign() {
@@ -19,9 +20,10 @@ function linkStandaloneDesign() {
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'StoneTread',
-  url: 'http://127.0.0.1:3000',
-  baseUrl: '/',
-  trailingSlash: false,
+  url: site.origin,
+  baseUrl: site.pathname.replace(/\/?$/, '/'),
+  // GitHub Pages serves each route directly from its own index.html.
+  trailingSlash: Boolean(process.env.DOCS_URL),
   onBrokenLinks: 'throw',
   onBrokenAnchors: 'throw',
   i18n: {
