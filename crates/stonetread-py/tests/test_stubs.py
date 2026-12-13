@@ -29,10 +29,11 @@ def test_callables_keep_their_signatures_and_invalid_hooks_are_rejected(tmp_path
     program = tmp_path / "tool_types.py"
     program.write_text(
         "from typing import assert_type\n"
-        "from stonetread import Answer, Approval, Author, PendingQuestion, Runtime, tool\n"
+        "from stonetread import Agent, Answer, Approval, Author, PendingQuestion, PermissionInfo, Runtime, tool\n"
         "def may_answer(question: PendingQuestion, answer: Answer, by: Author) -> bool:\n"
         "    return by.name is not None\n"
-        "Runtime(may_answer=may_answer)\n"
+        "Runtime(may_answer=may_answer, require_declared_permissions=True)\n"
+        "assert_type(Agent('a', model='mock').permissions(), list[PermissionInfo])\n"
         "from stonetread.tools import ask_user\n"
         "Approval(remember=True, upto='invalid')  # type: ignore[arg-type]\n"
         "@tool(approval=Approval(remember='rooms:{count}', upto='always'))\n"

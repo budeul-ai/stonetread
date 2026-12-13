@@ -471,21 +471,35 @@ async fn restore_activations(
     Ok(())
 }
 
-/// Runtime data stays local to each worker. A new tool added after the original
-/// run started must not block takeover of a snapshot that never offered it.
-pub(crate) fn check_tool_data(
+/// Check the local implementations available to this run. On takeover, a
+/// newly registered tool absent from the original snapshot is irrelevant.
+pub(crate) fn check_tools(
     agent: &Agent,
     data: &DataMap,
     snapshot: Option<&AgentSnapshot>,
+    strict: bool,
 ) -> Result<(), String> {
     for tool in agent.tools() {
-        if let Some(required) = tool.missing_data(data)
-            && snapshot.is_none_or(|old| {
-                old.tools
-                    .iter()
-                    .any(|spec| spec.name == tool.name() && matches_local_binding(tool, spec, old))
-            })
-        {
+        let required = tool.missing_data(data);
+        let undeclared = strict && tool.is_undeclared();
+        if required.is_none() && !undeclared {
+            continue;
+        }
+        if snapshot.is_some_and(|old| {
+            !old.tools
+                .iter()
+                .any(|spec| spec.name == tool.name() && matches_local_binding(tool, spec, old))
+        }) {
+            continue;
+        }
+        if undeclared {
+            return Err(format!(
+                "agent `{}` tool `{}` must declare open, approval or gate",
+                agent.key(),
+                tool.name()
+            ));
+        }
+        if let Some(required) = required {
             return Err(format!(
                 "agent `{}` tool `{}` requires Runtime data of type `{required}`",
                 agent.key(),
@@ -517,7 +531,13 @@ async fn resolve(
         .await
     {
         Ok(Ok(agent)) => {
-            check_tool_data(&agent, &parts.data, snapshot).map_err(setup_failed)?;
+            check_tools(
+                &agent,
+                &parts.data,
+                snapshot,
+                parts.require_declared_permissions,
+            )
+            .map_err(setup_failed)?;
             Ok(agent)
         }
         Ok(Err(error)) if error.is_not_found() => Err(Exit::Failed(Error::new(

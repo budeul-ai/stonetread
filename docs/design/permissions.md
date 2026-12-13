@@ -28,6 +28,10 @@ Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset
 
 Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입력, 승인, 허용 순서로 적용한다. `gate`가 Rust의 `PermissionDecision::input(..)` 또는 Python의 `PermissionDecision.input(...)`을 반환하면 사용자가 입력을 보낸다. 그 값은 Tool 본문에서 `cx.input()` 또는 `ctx.input`으로 읽는다. 클라이언트 도구와 내장 도구(`ask_user`, `read_skill`, `read_skill_file`)에 앱의 호출 정책이 승인이나 입력을 요구하면 해당 호출은 거절된다.
 
+### 선언 누락 확인
+
+`Agent::permissions()`는 로컬 도구와 그룹, 원격 이름 규칙과 기본값을 조회한다. `Custom`은 사용자 gate, `Undeclared`는 명시적인 판단이 없는 로컬 도구다. 엄격 모드는 고정 등록과 동적 구성 모두에서 누락을 검사한다. 인계받는 워커는 원래 스냅샷의 도구만 검사한다. [예제와 적용 범위](../components/agents.mdx#declared-permissions)
+
 ### 승인은 저장된 호출 하나에 붙고, 실행 직전에 다시 본다 (Q3)
 
 승인 질문에는 도구 이름, 호출 ID, 모델이 보낸 인자 원문, 요청자가 들어간다. Rust의 `#[arg(default = …)]` 또는 Python의 `@tool(expose_defaults=True)`로 공개한 기본값을 적용하면 자동 승인 문구에 그 값도 표시한다. [기본값과 검증 순서](../components/tools.mdx#tool-arguments) 로컬 도구에 지정한 실행 대상과 외부 Toolset의 계정은 각각 승인 질문의 `account`에 표시한다. 승인 대기가 시작되면 질문을 낸 run은 `Interrupted`로 끝난다. 답이 들어오면 이어지는 run이 저장한 인자로 호출을 실행한다. 모델이 인자를 다시 생성할 필요가 없다.

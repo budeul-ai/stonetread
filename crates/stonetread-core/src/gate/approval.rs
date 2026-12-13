@@ -32,7 +32,7 @@ pub struct Approval {
 /// A by-name declaration is resolved after group names are applied.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RememberPolicy {
+pub(super) struct RememberPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -183,9 +183,17 @@ impl Approval {
         }
     }
 
+    pub(super) fn remember_policy(&self) -> Option<&RememberPolicy> {
+        self.remember.as_ref()
+    }
+
     pub(crate) fn auto_message(&self) -> bool {
         self.message.is_none()
     }
+}
+
+pub(super) fn matches_key(template: &str, key: &str) -> bool {
+    Template::parse(template).is_ok_and(|parsed| parsed.matches_key(key))
 }
 
 fn check_duration(what: &str, duration: Duration) -> Result<()> {

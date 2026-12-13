@@ -965,6 +965,42 @@ impl Tool {
         self.inner.gate.is_some() || self.inner.approval.is_some()
     }
 
+    /// Used when assembling a runtime with strict permission checks.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_undeclared(&self) -> bool {
+        self.ask_user_wait().is_none() && !self.inner.explicit_open && !self.has_gate()
+    }
+
+    pub(crate) fn permission_info(&self) -> Option<crate::PermissionInfo> {
+        use crate::{PermissionInfo, PermissionMode, PermissionSource};
+
+        if self.ask_user_wait().is_some() {
+            return None;
+        }
+        let source = self.member().map_or(PermissionSource::Tool, |member| {
+            PermissionSource::Group(member.namespace.clone())
+        });
+        let prompt = self.inner.approval.as_ref();
+        let mode = if self.inner.gate.is_some() {
+            PermissionMode::Custom
+        } else if prompt.is_some() {
+            PermissionMode::Approval
+        } else if self.inner.explicit_open {
+            PermissionMode::Open
+        } else {
+            PermissionMode::Undeclared
+        };
+        let mut info = PermissionInfo::new(
+            self.name().to_owned(),
+            source,
+            mode,
+            prompt.map(|p| &p.policy),
+        );
+        info.inherited = prompt.is_some_and(|p| p.inherited);
+        Some(info)
+    }
+
     /// What a model is told about it.
     #[must_use]
     pub fn spec(&self) -> ToolSpec {

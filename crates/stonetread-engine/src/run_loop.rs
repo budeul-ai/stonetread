@@ -37,6 +37,7 @@ pub(crate) struct LoopParts {
     pub(crate) agents: HashMap<AgentKey, Agent>,
     pub(crate) resolver: Option<Arc<dyn AgentResolver>>,
     pub(crate) gate: Option<Arc<AppGateFn>>,
+    pub(crate) require_declared_permissions: bool,
     pub(crate) data: DataMap,
     pub(crate) policy: ContextPolicy,
     pub(crate) speed: OutputSpeed,

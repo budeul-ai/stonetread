@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-mod policy;
+pub(crate) mod policy;
 pub use policy::ToolsetPolicy;
 
 use crate::agent::RunStart;

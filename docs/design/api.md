@@ -176,6 +176,8 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 
 ## Permission
 
+`Agent::permissions() -> Vec<PermissionInfo>`와 `agent.permissions() -> list[PermissionInfo]`는 이름, 출처, 판정 종류와 동의 조건을 반환한다. `RememberInfo::matches_key`는 후보 검색에 사용한다. `Runtime::builder().require_declared_permissions()` 또는 Python `require_declared_permissions=True`로 로컬 도구의 선언을 강제한다. [정책 목록과 엄격 모드](../components/agents.mdx#declared-permissions)
+
 도구·toolset·앱의 `gate`가 `PermissionDecision`을 반환해 실행 조건을 정한다. 승인이 필요한 호출은 질문을 기록하고 run을 중단한다. 앱이 인증한 사용자의 답을 `answer`에 전달하면 `may_answer`와 질문 상태를 확인하고, 허용된 경우 후속 run에서 호출을 이어간다. `approval`은 사람의 승인 여부를, `idempotent`는 결과를 모를 때 같은 작업을 재시도할 수 있는지를 표현한다. [Permission](../components/permissions.mdx)
 
 | 용도 | Rust | Python |

@@ -50,6 +50,27 @@ impl<'a> Template<'a> {
         self.parts.iter().map(|(field, _)| *field)
     }
 
+    pub(super) fn matches_key(&self, candidate: &str) -> bool {
+        let Some(mut rest) = candidate.strip_prefix(self.prefix) else {
+            return false;
+        };
+        let mut seen = std::collections::HashMap::new();
+        for (index, (field, separator)) in self.parts.iter().enumerate() {
+            let Some((value, tail)) = (if index + 1 == self.parts.len() {
+                rest.strip_suffix(separator).map(|value| (value, ""))
+            } else {
+                rest.split_once(separator)
+            }) else {
+                return false;
+            };
+            if !encoded_value(value) || seen.insert(field, value).is_some_and(|old| old != value) {
+                return false;
+            }
+            rest = tail;
+        }
+        rest.is_empty()
+    }
+
     pub(super) fn render<'v>(&self, get: impl Fn(&str) -> Option<&'v Value>) -> Option<String> {
         let mut key = self.prefix.to_owned();
         for (field, separator) in &self.parts {
@@ -74,5 +95,40 @@ impl<'a> Template<'a> {
             }
         }
         Some(key)
+    }
+}
+
+fn encoded_value(value: &str) -> bool {
+    if let Some(number) = value.strip_prefix("i=") {
+        return number.parse::<i64>().is_ok_and(|i| i.to_string() == number)
+            || number.parse::<u64>().is_ok_and(|i| i.to_string() == number);
+    }
+    matches!(value, "b=true" | "b=false") || (!value.is_empty() && value.bytes().all(plain))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn matching_keys_requires_canonical_values_and_all_repeated_fields_to_agree() {
+        let template = Template::parse("copy:{id}:to:{id}.txt").expect("valid");
+        for value in [json!(true), json!("x/y"), json!(-1), json!(u64::MAX)] {
+            let key = template.render(|_| Some(&value)).expect("valid key");
+            assert!(template.matches_key(&key), "{key}");
+        }
+        for invalid in [
+            "copy:x:to:y.txt",
+            "copy:i=01:to:i=01.txt",
+            "copy:x:to:x",
+            "copy:b=1:to:b=1.txt",
+            "copy::to:.txt",
+        ] {
+            assert!(!template.matches_key(invalid), "{invalid}");
+        }
+        let fixed = Template::parse("publish").expect("literal");
+        assert!(fixed.matches_key("publish"));
+        assert!(!fixed.matches_key("publisher"));
     }
 }

@@ -145,7 +145,11 @@ impl ToolsetPolicy {
             }))
     }
 
-    fn fallback(&self) -> Rule<'_> {
+    pub(crate) fn trusts_hint(&self) -> bool {
+        self.trust_read_only_hint
+    }
+
+    pub(crate) fn fallback(&self) -> Rule<'_> {
         match &self.fallback {
             Fallback::Ask => Rule::Ask(None),
             Fallback::AskWith(a) => Rule::Ask(Some(a)),

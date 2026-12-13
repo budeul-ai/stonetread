@@ -1217,3 +1217,11 @@ rust = "crates/stonetread/tests/tool_macro.rs::open_cannot_erase_an_approval_or_
 [[pair]]
 python = "crates/stonetread-py/tests/test_testing_helpers.py::test_scripted_policy_uses_the_validated_arguments"
 rust = "crates/stonetread/tests/testing_helpers.rs::scripted_policy_uses_the_validated_arguments"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_inventory_keeps_custom_gates_and_undeclared_tools_distinct"
+rust = "crates/stonetread/tests/toolset_macro.rs::permission_inventory_distinguishes_declarations_and_key_candidates"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_strict_permissions_check_static_and_resolved_agents_before_the_model"
+rust = "crates/stonetread/tests/tool_data.rs::strict_permissions_check_static_and_resolved_agents_before_the_model"

@@ -1,5 +1,7 @@
 //! `Agent`, `RecentRuns` and `Skill`.
 
+mod permissions;
+use permissions::{PyPermissionInfo, PyRememberInfo};
 use std::path::PathBuf;
 
 use pyo3::exceptions::PyTypeError;
@@ -474,6 +476,15 @@ impl PyAgent {
         Ok(list)
     }
 
+    /// Declared permissions without executing any tool or gate.
+    fn permissions(&self) -> Vec<PyPermissionInfo> {
+        self.agent
+            .permissions()
+            .into_iter()
+            .map(PyPermissionInfo)
+            .collect()
+    }
+
     /// The names of its tools.
     #[getter]
     fn tools(&self) -> Vec<String> {
@@ -582,6 +593,8 @@ impl PyAgent {
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAgent>()?;
+    m.add_class::<PyPermissionInfo>()?;
+    m.add_class::<PyRememberInfo>()?;
     m.add_class::<PySubagent>()?;
     m.add_class::<PyRecentRuns>()?;
     m.add_class::<PySkill>()?;

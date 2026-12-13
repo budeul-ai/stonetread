@@ -16,7 +16,9 @@ use crate::question::{Answer, PendingQuestion};
 use crate::tool::{ToolCall, ToolContext};
 
 mod approval;
-pub use approval::{Approval, RememberPolicy};
+pub use approval::Approval;
+mod inventory;
+pub use inventory::{PermissionInfo, PermissionMode, PermissionSource, RememberInfo};
 
 /// The permission decision a gate returns for one tool call. The engine combines the
 /// decisions from the applicable gates before it starts the tool.

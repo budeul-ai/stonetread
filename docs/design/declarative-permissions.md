@@ -5,7 +5,7 @@ description: 도구 실행 권한, 승인 응답자, 사용자 동의와 외부 
 
 # 선언형 Permission 정책과 인증 책임
 
-**1~2단계 구현됨 · 3~4단계 설계**
+**1~3단계 구현됨 · 4단계 설계**
 
 이 문서는 [승인 규칙](permissions.md)과 [공개 API](../components/permissions.mdx)를 확장하는 방법을 설명한다. 구현은 [도구 선언](#phase-1) → [MCP 연결](#phase-2) → [정책 목록과 엄격 모드](#phase-3) → [Skill 승인](#phase-4) 순으로 진행한다.
 
@@ -351,7 +351,7 @@ let notion = McpToolset::from_config(config)
 
 ### 선언한 정책 조회하기
 
-`Agent::permissions()`와 Python `agent.permissions()`는 Agent를 구성한 시점의 정책을 반환한다. 서버에 접속하거나 사용자 gate를 실행하지 않는다. 관리 화면은 여기서 찾은 후보와 동의 기록을 구분해 보여 준다.
+`Agent::permissions()`와 Python `agent.permissions()`는 Agent 구성 시점의 정책을 `PermissionInfo` 목록으로 반환한다. `inherited`는 그룹 기본값의 상속 여부, `trust_read_only_hint`는 원격 기본 규칙에서 읽기 힌트를 신뢰하는지 나타낸다. 서버에 접속하거나 사용자 gate를 실행하지 않는다. 관리 화면은 여기서 찾은 후보와 동의 기록을 구분해 보여 준다.
 
 | 필드 | 의미 |
 | --- | --- |
@@ -478,7 +478,7 @@ refund = Skill(
 
 ### 3단계. 정책 목록과 엄격 모드 {#phase-3}
 
-**상태 · 미구현** · [동작 규칙](#visibility)
+**상태 · 구현됨** · [동작 규칙](#visibility)
 
 - `stonetread-core/src/agent.rs`와 `toolset.rs`에 정책 조회와 `Arc` 위임을 추가한다. `stonetread/src/builder.rs`와 `stonetread-engine/src/assemble.rs`에서 `check_tool_data`와 같은 시점에 선언 누락을 확인한다. Python도 같은 조회와 설정을 제공한다.
 - 로컬·그룹·원격·사용자 gate의 분류, 공유 키의 후보 전체, 템플릿 역매칭, 고정·동적 Agent의 오류, 인계 시 스냅샷에 없는 새 도구 제외를 검증한다. [Agent](../components/agents.mdx)에 엄격 모드와 목록의 한계를 설명한다.

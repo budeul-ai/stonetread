@@ -207,3 +207,84 @@ fn group_defaults_use_final_names_and_only_undeclared_members() {
         assert!(ask.offer().is_none());
     }
 }
+
+#[test]
+fn permission_inventory_distinguishes_declarations_and_key_candidates() -> stonetread::Result<()> {
+    use stonetread::testing::ScriptedToolset;
+    let set = ScriptedToolset::new("docs").policy(
+        ToolsetPolicy::ask_with(Approval::new().remember_by_name())
+            .open(["read"])
+            .deny(["remove"], "no")
+            .approval(
+                ["create", "edit"],
+                Approval::new()
+                    .remember("write.v1:{tenant}:{project}")
+                    .upto(Remember::Always),
+            )
+            .trust_read_only_hint(),
+    );
+    let app = Agent::builder("office")
+        .model("scripted")
+        .tool_group(Reports.into_group())
+        .tool(Tool::builder("undecided").function(|_, _| async { Ok::<_, ToolError>("ok") }))
+        .toolset(set.clone())
+        .build()?;
+    let entries = app.permissions();
+    let one = |name: &str| {
+        entries
+            .iter()
+            .find(|item| item.name == name)
+            .expect("known policy")
+    };
+    assert_eq!(
+        one("reports__publish").source,
+        PermissionSource::Group("reports".into())
+    );
+    assert!(one("reports__publish").inherited);
+    assert_eq!(
+        one("reports__publish")
+            .remember
+            .as_ref()
+            .expect("by name")
+            .key,
+        "reports__publish"
+    );
+    assert_eq!(one("reports__inspect").mode, PermissionMode::Open);
+    assert_eq!(one("reports__review").mode, PermissionMode::Custom);
+    assert_eq!(one("reports__archive").mode, PermissionMode::Approval);
+    assert!(!one("reports__archive").inherited);
+    assert_eq!(one("undecided").mode, PermissionMode::Undeclared);
+    assert_eq!(one("docs__remove").mode, PermissionMode::Deny);
+    assert_eq!(one("docs__read").mode, PermissionMode::Open);
+    assert!(one("docs__*").trust_read_only_hint);
+    assert!(
+        one("docs__*")
+            .remember
+            .as_ref()
+            .expect("by name")
+            .matches_key("docs__other")
+    );
+    let matches: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .remember
+                .as_ref()
+                .is_some_and(|info| info.matches_key("write.v1:i=12:site"))
+        })
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(matches, ["docs__create", "docs__edit"]);
+    let key = one("docs__edit").remember.as_ref().expect("template");
+    for bad in [
+        "write.v1:site",
+        "write.v1:i=01:site",
+        "write.v1:i=1:",
+        "write.v1:t:x:y",
+        "write.v1:i=0:팀",
+    ] {
+        assert!(!key.matches_key(bad), "{bad}");
+    }
+    assert_eq!(set.calls().len(), 0);
+    Ok(())
+}

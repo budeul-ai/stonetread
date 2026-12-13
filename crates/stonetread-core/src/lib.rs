@@ -84,8 +84,8 @@ pub use event::{
     SubagentEnd, ThreadMoment, ThreadNews, WireOutcome,
 };
 pub use gate::{
-    AppGateFn, Approval, Ask, GateDecision, MayAnswerFn, PermissionDecision, Remember,
-    RememberOffer, RememberPolicy,
+    AppGateFn, Approval, Ask, GateDecision, MayAnswerFn, PermissionDecision, PermissionInfo,
+    PermissionMode, PermissionSource, Remember, RememberInfo, RememberOffer,
 };
 pub use grant::{Grant, GrantLookup, GrantQuery, NewGrant, check_grant_key};
 pub use id::{
