@@ -1,5 +1,6 @@
 //! The expansion of `#[tool]` (api.md "도구", "`#[tool]`이 만드는 것").
 
+mod approval;
 mod arguments;
 pub(crate) mod toolset;
 
@@ -20,7 +21,8 @@ const FUNCTION_HINT: &str = "write the tool with `Tool::builder(name).descriptio
 /// The options of `#[tool(..)]`.
 #[derive(Default)]
 struct Options {
-    approval: bool,
+    approval: Option<approval::Approval>,
+    open: bool,
     idempotent: bool,
     gate: Option<syn::Path>,
     name: Option<syn::LitStr>,
@@ -236,7 +238,12 @@ fn bind(
         .map(::stonetread::__private::ToolReturn::into_output)
     };
 
-    let approval = options.approval.then(|| quote! { .approval() });
+    let approval = options
+        .approval
+        .as_ref()
+        .map(|policy| policy.tool(input.is_none().then_some(&parameters[..])))
+        .transpose()?;
+    let open = options.open.then(|| quote!(.open()));
     let idempotent = options.idempotent.then(|| quote! { .idempotent() });
     let gate = options.gate.as_ref().map_or_else(
         || quote! { ::core::option::Option::None },
@@ -299,6 +306,7 @@ fn bind(
             .description(#description)
             #binding
             #(#dependencies)*
+            #open
             #approval
             #idempotent
     };
@@ -392,15 +400,20 @@ fn parse_options(attr: TokenStream) -> syn::Result<Options> {
     let mut options = Options::default();
     for meta in metas {
         let path = meta.path();
-        if path.is_ident("approval") || path.is_ident("idempotent") {
+        if path.is_ident("approval") {
+            if options.approval.is_some() {
+                return Err(repeated(&meta));
+            }
+            options.approval = Some(approval::Approval::from_meta(meta)?);
+        } else if path.is_ident("open") || path.is_ident("idempotent") {
             let Meta::Path(_) = meta else {
                 return Err(Error::new(
                     meta.span(),
-                    "`approval` and `idempotent` take no value: write #[tool(approval)] or #[tool(idempotent)]",
+                    "`open` and `idempotent` take no value",
                 ));
             };
-            let flag = if path.is_ident("approval") {
-                &mut options.approval
+            let flag = if path.is_ident("open") {
+                &mut options.open
             } else {
                 &mut options.idempotent
             };
@@ -463,11 +476,17 @@ fn parse_options(attr: TokenStream) -> syn::Result<Options> {
             return Err(Error::new(
                 path.span(),
                 format!(
-                    "unknown #[tool] option `{}`: expected `approval`, `gate = path`, `idempotent`, `name` or `factory`",
+                    "unknown #[tool] option `{}`: expected `open`, `approval`, `gate = path`, `idempotent`, `name` or `factory`",
                     quote!(#path).to_string().replace(' ', "")
                 ),
             ));
         }
+    }
+    if options.open && (options.gate.is_some() || options.approval.is_some()) {
+        return Err(Error::new(
+            Span::call_site(),
+            "open cannot be combined with approval or gate",
+        ));
     }
     Ok(options)
 }
@@ -996,6 +1015,24 @@ mod tests {
             error.contains("`gate` needs the path of a function"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn approval_declarations_reject_conflicts_unknown_fields_and_bad_durations() {
+        for options in [
+            quote!(approval(remember = "a:{missing}")),
+            quote!(open, approval),
+            quote!(open, gate = gate),
+            quote!(approval(remember, remember)),
+            quote!(approval(remember, upto = "global")),
+            quote!(approval(any_requester)),
+            quote!(approval(expires_in = "1day")),
+            quote!(approval(expires_in = "0d")),
+            quote!(approval(expires_in = "18446744073709551615h")),
+            quote!(approval(unknown)),
+        ] {
+            assert!(expand(options, transfer()).is_err());
+        }
     }
 
     #[test]

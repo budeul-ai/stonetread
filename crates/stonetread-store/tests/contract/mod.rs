@@ -291,6 +291,7 @@ macro_rules! contract_tests {
                 a3_an_input_reply_approves_and_a_reject_rejects,
                 a3_the_question_keeps_the_answer_who_gave_it_and_when,
                 a4_remembering_what_was_not_offered_is_refused,
+                a4_thread_offer_rejects_wider_scope_atomically,
                 a4_remembering_on_anything_but_an_approving_answer_is_refused,
                 a5_an_approval_that_remembers_writes_the_grant_with_it,
                 a5_a_remembered_approval_expires_when_the_offer_says,

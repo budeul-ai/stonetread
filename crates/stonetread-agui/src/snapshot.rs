@@ -91,17 +91,7 @@ fn pending_view(question: &PendingQuestion) -> serde_json::Value {
         view.insert("accountOwner".into(), wire::person(owner));
     }
     if let Some(remember) = &question.remember {
-        let mut offer = serde_json::Map::new();
-        offer.insert("key".into(), json!(remember.key));
-        offer.insert("anyRequester".into(), json!(remember.any_requester));
-        // As core's serde form gives the duration (milliseconds).
-        if let Some(expires_in) = remember.expires_in {
-            offer.insert(
-                "expiresIn".into(),
-                json!(u64::try_from(expires_in.as_millis()).unwrap_or(u64::MAX)),
-            );
-        }
-        view.insert("remember".into(), Value::Object(offer));
+        view.insert("remember".into(), wire::remember(remember));
     }
     if let Some(at) = question.expires_at {
         view.insert("expiresAt".into(), json!(wire::time(at)));

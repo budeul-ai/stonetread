@@ -1205,3 +1205,11 @@ why = "Cancelling an asyncio read closes the Python generator and leaves the und
 [[python_only]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_runtime_forwards_every_native_setting"
 why = "Checks that every Python constructor keyword reaches the native builder except Python signal handling."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_approval_templates_use_published_values_and_preserve_the_prompt"
+rust = "crates/stonetread/tests/tool_macro.rs::approval_templates_use_published_values_and_preserve_the_prompt"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_open_cannot_erase_an_approval_or_a_gate"
+rust = "crates/stonetread/tests/tool_macro.rs::open_cannot_erase_an_approval_or_a_gate"

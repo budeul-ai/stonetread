@@ -263,6 +263,7 @@ pub fn push() -> (Tool, Counter) {
             }
             stonetread_core::PermissionDecision::approval(format!("{repo}에 push할까요?"))
                 .remember(format!("github.push:{repo}"))
+                .upto(stonetread_core::Remember::Always)
         });
     (tool, counter)
 }

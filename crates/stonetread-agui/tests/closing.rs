@@ -454,6 +454,7 @@ async fn rv36_the_snapshot_json_is_camel_case(backend: Backend) {
         json!({ "id": "user:2", "name": "Jiyoung" })
     );
     assert_eq!(approval["remember"]["anyRequester"], true);
+    assert_eq!(approval["remember"]["upto"], "thread");
     assert_eq!(approval["remember"]["expiresIn"], 3_600_000);
     assert!(approval["expiresAt"].as_str().unwrap().ends_with('Z'));
     assert!(

@@ -9,7 +9,7 @@ pub use crate::MysqlStore;
 #[cfg(feature = "openai-responses")]
 pub use crate::openai_responses;
 pub use crate::{
-    AcceptedMessage, Agent, AgentKey, AgentResolver, AguiRunOptions, Answer, Author,
+    AcceptedMessage, Agent, AgentKey, AgentResolver, AguiRunOptions, Answer, Approval, Author,
     ClientToolResult, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
     Data, ErrorCode, ExecutionScope, ExternalMessage, FinishedRun, GateDecision, GateError, Grant,
     GrantQuery, Input, Instruction, Interrupt, MemoryStore, Message, MessageId, ModelSpec,

@@ -446,3 +446,60 @@ async fn a_mixed_step_keeps_failures_local_and_groups_its_questions(backend: Bac
     );
     assert_eq!(interrupts(&result).len(), 2);
 }
+
+#[tokio::test]
+async fn declarative_approval_still_applies_after_an_open_custom_gate() {
+    use stonetread_core::{Answer, Approval, Remember};
+    let (tool, seen) = support::tools::reading_cx("share", schema(&["repo"]));
+    let tool = tool
+        .gate(|args, _| {
+            if args["repo"] == "protected" {
+                PermissionDecision::deny("blocked")
+            } else {
+                PermissionDecision::Open
+            }
+        })
+        .approval_with(Approval::new().remember("share:{repo}"));
+    let share = |repo| Reply::call("share", json!({"repo":repo}));
+    let model = ScriptedProvider::new()
+        .then(share("dev"))
+        .then(share("dev"))
+        .then(share("ops"))
+        .then(share("protected"))
+        .then(share("팀"));
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+    )
+    .await;
+    let t = thread("team");
+    let engine = &h.a().engine;
+    let first = interrupts(&run_for_minsu(&h, &t, "a").await).remove(0);
+    assert_eq!(first.remember.unwrap().key, "share:dev");
+    let answer = Answer::approve(first.id).remember(Remember::Thread);
+    let continued = engine
+        .answer(&t, vec![answer], &person("minsu"))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let next = interrupts(&continued).remove(0);
+    assert_eq!(next.remember.unwrap().key, "share:ops");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let continued = engine
+        .answer(&t, vec![Answer::reject(next.id)], &person("minsu"))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let once = interrupts(&continued).remove(0);
+    assert!(once.remember.is_none());
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(
+        calls_named(&h, &t, "share").await[3].status,
+        ToolCallStatus::Denied
+    );
+    model.assert_done();
+}

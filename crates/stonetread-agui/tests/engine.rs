@@ -585,6 +585,10 @@ async fn d1_an_approval_interrupt_carries_what_is_approved() {
     assert_eq!(interrupt["reason"], "approval");
     assert_eq!(interrupt["message"], "Send this mail?");
     assert_eq!(
+        interrupt["metadata"]["stonetread"]["remember"],
+        pending["remember"]
+    );
+    assert_eq!(
         interrupt["toolCallId"],
         asks[0].tool_call_id.as_ref().unwrap().as_str()
     );
@@ -600,7 +604,7 @@ async fn d1_an_approval_interrupt_carries_what_is_approved() {
             "toolset": "mail",
             "account": "work",
             "accountOwner": { "id": "user:2", "name": "Jiyoung" },
-            "remember": { "key": "mail.send", "anyRequester": true },
+            "remember": { "key": "mail.send", "anyRequester": true, "upto": "thread" },
         })
     );
     e.finish().await;

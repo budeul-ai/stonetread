@@ -35,6 +35,69 @@ pub(crate) fn log_wrong_result(py: Python<'_>, hook: &Py<PyAny>, message: &str) 
     }
 }
 
+/// Declarative approval options, evaluated by the same Rust policy as a local tool.
+#[pyclass(frozen, module = "stonetread", name = "Approval", eq)]
+#[derive(PartialEq)]
+pub(crate) struct PyApproval {
+    pub(crate) value: stonetread::Approval,
+}
+
+#[pymethods]
+impl PyApproval {
+    #[new]
+    #[pyo3(signature = (*, message=None, remember=None, upto=None, any_requester=false, remember_expires_in=None, expires_in=None))]
+    fn new(
+        py: Python<'_>,
+        message: Option<String>,
+        remember: Option<&Bound<'_, PyAny>>,
+        upto: Option<&str>,
+        any_requester: bool,
+        remember_expires_in: Option<&Bound<'_, PyAny>>,
+        expires_in: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let mut value = stonetread::Approval::new();
+        if let Some(message) = message {
+            value = value.message(message);
+        }
+        if let Some(key) = remember {
+            value = if key.is_instance_of::<PyString>() {
+                value.remember(convert::text_arg(key)?)
+            } else if key.extract::<bool>().is_ok_and(|flag| flag) {
+                value.remember_by_name()
+            } else {
+                return Err(PyTypeError::new_err("remember must be a key or True"));
+            };
+        }
+        if let Some(scope) = upto {
+            value = value.upto(convert::choice(
+                py,
+                "upto",
+                scope,
+                crate::question::REMEMBER,
+            )?);
+        }
+        if any_requester {
+            value = value.any_requester();
+        }
+        if let Some(duration) = convert::opt_duration(remember_expires_in, "remember_expires_in")? {
+            value = value.remember_expires_in(duration);
+        }
+        if let Some(duration) = convert::opt_duration(expires_in, "expires_in")? {
+            value = value.expires_in(duration);
+        }
+        value
+            .validate()
+            .map_err(|error| errors::to_py(py, &error))?;
+        Ok(Self { value })
+    }
+}
+
+#[derive(FromPyObject)]
+enum ApprovalArg<'py> {
+    Flag(bool),
+    Policy(PyRef<'py, PyApproval>),
+}
+
 // ---- PermissionDecision ----
 
 /// What a gate decides about one tool call: `PermissionDecision.open()`, `PermissionDecision.approval(..)`,
@@ -59,10 +122,12 @@ impl PyPermissionDecision {
     /// `any_requester` lets it count for any requester; `remember_expires_in` ends the
     /// remembered approval; `expires_in` ends the question (seconds or a `timedelta`).
     #[staticmethod]
-    #[pyo3(signature = (message, *, remember=None, any_requester=false, remember_expires_in=None, expires_in=None))]
+    #[pyo3(signature = (message, *, remember=None, upto=None, any_requester=false, remember_expires_in=None, expires_in=None))]
     fn approval(
+        py: Python<'_>,
         #[pyo3(from_py_with = convert::text_arg)] message: String,
         remember: Option<String>,
+        upto: Option<&str>,
         any_requester: bool,
         remember_expires_in: Option<&Bound<'_, PyAny>>,
         expires_in: Option<&Bound<'_, PyAny>>,
@@ -70,6 +135,14 @@ impl PyPermissionDecision {
         let mut value = PermissionDecision::approval(message);
         if let Some(key) = remember {
             value = value.remember(key);
+        }
+        if let Some(scope) = upto {
+            value = value.upto(convert::choice(
+                py,
+                "upto",
+                scope,
+                crate::question::REMEMBER,
+            )?);
         }
         if any_requester {
             value = value.any_requester();
@@ -137,6 +210,9 @@ impl PyPermissionDecision {
                 let mut text = format!("PermissionDecision.approval({:?}", ask.message);
                 if let Some(offer) = ask.offer() {
                     let _ = write!(text, ", remember={:?}", offer.key);
+                    if offer.upto == stonetread::Remember::Always {
+                        text.push_str(", upto=\"always\"");
+                    }
                 }
                 text.push(')');
                 text
@@ -626,7 +702,7 @@ impl PyTool {
     /// in a worker thread). `gate` is a plain `def (arguments: dict, ctx) -> PermissionDecision`, called at once
     /// before each call; it must not wait on anything.
     #[staticmethod]
-    #[pyo3(signature = (name, description, schema, f, *, gate=None, approval=false, idempotent=false, _fn=None, _before_app_gate=None))]
+    #[pyo3(signature = (name, description, schema, f, *, gate=None, approval=ApprovalArg::Flag(false), open=false, idempotent=false, _fn=None, _before_app_gate=None))]
     #[allow(clippy::too_many_arguments, clippy::used_underscore_binding)]
     fn function(
         name: String,
@@ -634,7 +710,8 @@ impl PyTool {
         schema: &Bound<'_, PyAny>,
         f: &Bound<'_, PyAny>,
         gate: Option<&Bound<'_, PyAny>>,
-        approval: bool,
+        approval: ApprovalArg<'_>,
+        open: bool,
         idempotent: bool,
         _fn: Option<Py<PyAny>>,
         _before_app_gate: Option<&Bound<'_, PyAny>>,
@@ -663,9 +740,17 @@ impl PyTool {
             let check = sync_gate(check, "argument check")?;
             tool = tool.before_app_gate(tool_gate(Arc::new(check)));
         }
-        if approval {
-            tool = tool.approval();
+        if open && (gate.is_some() || !matches!(approval, ApprovalArg::Flag(false))) {
+            return Err(PyTypeError::new_err(
+                "open cannot be combined with approval or gate",
+            ));
         }
+        tool = match approval {
+            ApprovalArg::Policy(policy) => tool.approval_with(policy.value.clone()),
+            ApprovalArg::Flag(true) => tool.approval(),
+            ApprovalArg::Flag(false) if open => tool.open(),
+            ApprovalArg::Flag(false) => tool,
+        };
         if idempotent {
             tool = tool.idempotent();
         }
@@ -787,6 +872,7 @@ pub(crate) fn tool_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tool> {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyApproval>()?;
     m.add_class::<PyPermissionDecision>()?;
     m.add("GateDecision", m.py().get_type::<PyPermissionDecision>())?;
     m.add_class::<PyToolEvent>()?;

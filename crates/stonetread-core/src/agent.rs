@@ -571,6 +571,7 @@ impl AgentBuilder {
                 )));
             }
             tool.check_input_schema()?;
+            tool.check_permission()?;
             if RESERVED_TOOL_NAMES.contains(&tool.name()) {
                 return Err(Error::invalid_argument(format!(
                     "`{}` is reserved for skills and cannot be a tool's name",

@@ -146,3 +146,64 @@ async fn migrating_a_function_can_preserve_its_public_name() -> ToolResult<()> {
     );
     Ok(())
 }
+
+struct Reports;
+
+#[toolset(
+    name = "reports",
+    description = "Reports",
+    stateless,
+    approval(remember)
+)]
+#[allow(clippy::unused_async_trait_impl)] // The macro requires async methods.
+impl Reports {
+    /// Publish.
+    #[tool]
+    async fn publish(&self) -> ToolResult<String> {
+        Ok("ok".into())
+    }
+
+    /// Inspect.
+    #[tool(open)]
+    async fn inspect(&self) -> ToolResult<String> {
+        Ok("ok".into())
+    }
+
+    /// Review.
+    #[tool(gate = Self::check)]
+    async fn review(&self) -> ToolResult<String> {
+        Ok("ok".into())
+    }
+
+    fn check(_: &ReportsReviewArgs, _: &ToolContext) -> PermissionDecision {
+        PermissionDecision::Open
+    }
+
+    /// Archive.
+    #[tool(approval)]
+    async fn archive(&self) -> ToolResult<String> {
+        Ok("ok".into())
+    }
+}
+
+#[test]
+fn group_defaults_use_final_names_and_only_undeclared_members() {
+    let cx = tool_context("assistant").build();
+    for (group, name) in [
+        (Reports.into_group(), "reports__publish"),
+        (Reports.into_group().preserve_names(), "publish"),
+    ] {
+        let tools = group.into_tools();
+        let check = |i: usize| tools[i].check(&json!({}), &cx);
+        let PermissionDecision::Approval(ask) = check(0) else {
+            panic!("group approval")
+        };
+        assert_eq!(ask.offer().map(|offer| offer.key.as_str()), Some(name));
+        assert_eq!(check(1), PermissionDecision::Open);
+        assert_eq!(check(2), PermissionDecision::Open);
+        let PermissionDecision::Approval(ask) = check(3) else {
+            panic!("own approval")
+        };
+        assert!(ask.offer().is_none());
+    }
+}

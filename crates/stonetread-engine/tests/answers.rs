@@ -1125,3 +1125,51 @@ async fn a_message_from_outside_may_not_say_who_let_a_call_through() {
         assert_empty(&h.messages(&t).await);
     }
 }
+
+#[tokio::test]
+async fn a_thread_offer_refuses_always_before_recording_any_input() {
+    use stonetread_core::{GrantQuery, Remember, RememberOffer};
+
+    let h = Harness::memory(1).await;
+    let t = thread("limited");
+    let by = person("1");
+    let mut question = approval(&"c".into(), Some(&by));
+    question.body.remember = Some(RememberOffer::new("send"));
+    ends_on_questions(
+        &h,
+        &t,
+        "a",
+        "1",
+        &["c"],
+        vec![question],
+        RunStatus::Interrupted,
+    )
+    .await;
+    let answer = approve(&"c".into()).remember(Remember::Always);
+    let before = h.messages(&t).await.len();
+    let engine = &h.a().engine;
+    assert_eq!(
+        engine
+            .answer(&t, vec![answer.clone()], &by)
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::RememberNotOffered
+    );
+    let incoming = Incoming {
+        answers: vec![answer],
+        messages: vec![stonetread_core::Message::user("extra")],
+        ..Incoming::default()
+    };
+    assert_eq!(
+        engine.receive(&t, incoming, &by).await.unwrap_err().code(),
+        ErrorCode::RememberNotOffered
+    );
+    assert_eq!(
+        h.question(&t, &"c".into()).await.status,
+        QuestionStatus::Pending
+    );
+    assert_eq!(h.messages(&t).await.len(), before);
+    assert_eq!(engine.grants(&GrantQuery::new()).await.unwrap().len(), 0);
+}

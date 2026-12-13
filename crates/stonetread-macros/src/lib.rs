@@ -31,6 +31,9 @@ mod expand;
 /// that should reject extra fields. Use deterministic defaults, including on resume.
 ///
 /// Combine these with `#[tool(approval)]`, `#[tool(gate = path)]` and `#[tool(idempotent)]`.
+/// `#[tool(approval(remember = "push:{repo}", upto = "always"))]` offers a reusable
+/// approval per repository. Without `upto`, it covers at most this execution scope.
+/// Use `#[tool(open)]` to explicitly permit a call, including inside a gated group.
 ///
 /// - **The description** is the doc comment's lines joined, trimmed. A line written as
 ///   `#[doc = concat!(..)]` or `#[doc = include_str!("search.md")]` is taken as well.

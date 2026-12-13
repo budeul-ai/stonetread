@@ -283,6 +283,7 @@ async fn an_offer_to_anyone_covers_other_requesters() {
         .gate(|_tool, _cx| {
             PermissionDecision::approval("push할까요?")
                 .remember("gh.push:acme/site")
+                .upto(Remember::Always)
                 .any_requester()
         });
     let model = ScriptedProvider::new()
@@ -969,4 +970,78 @@ async fn a_remembered_approval_covers_only_the_same_local_target(backend: Backen
     );
     assert_eq!(calls_b.get(), 0);
     model.assert_done();
+}
+
+crate::both!(late_answer_uses_the_saved_offer_but_rechecks_the_current_declaration);
+async fn late_answer_uses_the_saved_offer_but_rechecks_the_current_declaration(backend: Backend) {
+    use stonetread_core::Approval;
+
+    for rotate in [false, true] {
+        let model = ScriptedProvider::new()
+            .then_call("report", json!({}))
+            .then_text("done")
+            .then_call("report", json!({}));
+        if !rotate {
+            model.queue(Reply::text("reused"));
+        }
+        let make = |updated: bool| {
+            let (tool, seen) = reading_cx("report", schema(&[]));
+            let key = if updated && rotate {
+                "report.v2"
+            } else {
+                "report.v1"
+            };
+            let scope = if updated {
+                Remember::Thread
+            } else {
+                Remember::Always
+            };
+            let tool = tool.approval_with(Approval::new().remember(key).upto(scope));
+            (agent("a").tool(tool).build().unwrap(), seen)
+        };
+        let (old, _) = make(false);
+        let resolver = TestResolver::with(vec![old]);
+        let Some(h) =
+            Harness::agents_on(backend, 1, Parts::new(&model).resolver(resolver.clone())).await
+        else {
+            return;
+        };
+        let first = thread("first");
+        let second = thread("second");
+        let question = interrupts(&run_as(&h, &first, "a", Some(&minsu())).await).remove(0);
+        assert_eq!(question.remember.as_ref().unwrap().upto, Remember::Always);
+        let (new, seen) = make(true);
+        resolver.set(vec![new]);
+        let answer = Answer::approve(question.id).remember(Remember::Always);
+        h.a()
+            .engine
+            .answer(&first, vec![answer], &minsu())
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(
+            calls_named(&h, &first, "report").await[0].status,
+            ToolCallStatus::Denied
+        );
+        assert_eq!(seen.lock().unwrap().len(), 0);
+        let grants = h.a().engine.grants(&GrantQuery::new()).await.unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].key, "report.v1");
+        assert!(grants[0].thread.is_none());
+        let result = run_as(&h, &second, "a", Some(&minsu())).await;
+        if rotate {
+            let ask = interrupts(&result).remove(0);
+            assert_eq!(ask.remember.unwrap().key, "report.v2");
+            assert_eq!(seen.lock().unwrap().len(), 0);
+        } else {
+            assert_eq!(
+                calls_named(&h, &second, "report").await[0].allowed_by,
+                Some(AllowedBy::Grant)
+            );
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+        model.assert_done();
+    }
 }

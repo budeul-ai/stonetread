@@ -66,7 +66,7 @@ fn transfer_gate(args: &TransferArgs, _cx: &ToolContext) -> PermissionDecision {
 }
 
 /// 저장소에 push한다.
-#[tool(gate = push_gate)]
+#[tool(gate = push_gate, approval(remember = "github.push:{repo}"))]
 pub async fn push(cx: &ToolContext, repo: String, branch: String) -> ToolResult<String> {
     cx.data::<Git>()
         .0
@@ -80,9 +80,7 @@ fn push_gate(args: &PushArgs, _cx: &ToolContext) -> PermissionDecision {
     if args.branch == "main" {
         return PermissionDecision::deny("main에는 직접 push하지 않는다");
     }
-    // 기억을 내놓는다. 저장소를 키에 넣어서, "계속"이라고 하면 같은 저장소의 push만 다시 묻지 않는다.
-    PermissionDecision::approval(format!("{}에 push할까요?", args.repo))
-        .remember(format!("github.push:{}", args.repo))
+    PermissionDecision::Open
 }
 
 async fn gate_refuses_without_asking() -> Result<(), Box<dyn std::error::Error>> {
@@ -197,7 +195,9 @@ async fn remembered_approval_skips_the_second_question() -> Result<(), Box<dyn s
         panic!("첫 push에서 물어야 한다: {:?}", result.outcome);
     };
 
-    // "이 thread에서 계속"으로 승인한다. push_gate가 기억을 내놓았으므로 받는다.
+    let offer = asks[0].remember.as_ref().expect("저장소별 동의");
+    assert_eq!(offer.key, "github.push:acme/site");
+    assert_eq!(offer.upto, Remember::Thread);
     let resumed = runtime
         .answer(
             &thread,

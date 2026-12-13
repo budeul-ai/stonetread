@@ -476,6 +476,10 @@ async fn approval_requires_the_same_question_and_remember_offer(backend: Backend
             ),
             ("scope", initial.clone().any_requester()),
             (
+                "upto",
+                initial.clone().upto(stonetread_core::Remember::Always),
+            ),
+            (
                 "lifetime",
                 initial
                     .clone()

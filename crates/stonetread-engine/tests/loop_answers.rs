@@ -669,7 +669,11 @@ async fn d18_remember_always_writes_a_grant_for_every_thread() {
     let notion = TestToolset::new("notion", vec![toolset_tool("create_page", &["title"])])
         .account("jiyoung@acme")
         .owner(jiyoung())
-        .gate(|_tool, _cx| PermissionDecision::approval("만들까요?").remember("notion.page"));
+        .gate(|_tool, _cx| {
+            PermissionDecision::approval("만들까요?")
+                .remember("notion.page")
+                .upto(Remember::Always)
+        });
     let model = ScriptedProvider::new()
         .then_call("notion__create_page", json!({"title": "x"}))
         .then_text("ok");

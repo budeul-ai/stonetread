@@ -381,7 +381,9 @@ pub fn approval_remembering(call: &str, key: &str, any_requester: bool) -> NewQu
     let mut asked = approval(call);
     let offer = RememberOffer::new(key);
     asked.body.remember = Some(if any_requester {
-        offer.any_requester()
+        offer
+            .any_requester()
+            .upto(stonetread_core::Remember::Always)
     } else {
         offer
     });

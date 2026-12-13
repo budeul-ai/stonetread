@@ -390,6 +390,7 @@ class RememberOffer:
     key: str
     any_requester: bool = False
     expires_in: float | None = None
+    upto: Literal["thread", "always"] = "thread"
 
 
 @dataclass(frozen=True, slots=True)

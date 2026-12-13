@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 from . import _native
 from ._errors import ToolError
 from ._invoke import is_async
-from ._native import PermissionDecision, Tool, ToolContext
+from ._native import Approval, PermissionDecision, Tool, ToolContext
 
 __all__ = ["tool"]
 
@@ -371,7 +371,8 @@ def _public_default(tool_name: str, parameter: inspect.Parameter, shape: _Shape)
 
 def _make[F: Callable[..., Any]](
     f: F,
-    approval: bool,
+    approval: bool | Approval,
+    open: bool,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None,
     idempotent: bool,
     expose_defaults: bool,
@@ -494,7 +495,7 @@ def _make[F: Callable[..., Any]](
 
     # A tool without its own permission policy still needs to bind arguments before
     # a Runtime-wide gate. Keep the no-gate path free of a second Python callback.
-    own_gate = gate is not None or approval
+    own_gate = gate is not None
     return Tool.function(
         name,
         description,
@@ -502,6 +503,7 @@ def _make[F: Callable[..., Any]](
         call,
         gate=tool_gate if own_gate else None,
         approval=approval,
+        open=open,
         idempotent=idempotent,
         _fn=f,
         _before_app_gate=None if own_gate else tool_gate,
@@ -519,7 +521,8 @@ def tool[F: Callable[..., Any]](f: F, /) -> Tool[F]: ...
 @overload
 def tool(
     *,
-    approval: bool = False,
+    approval: bool | Approval = False,
+    open: bool = False,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None = None,
     idempotent: bool = False,
     expose_defaults: bool = False,
@@ -530,7 +533,8 @@ def tool(
     f: Callable[..., Any] | None = None,
     /,
     *,
-    approval: bool = False,
+    approval: bool | Approval = False,
+    open: bool = False,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None = None,
     idempotent: bool = False,
     expose_defaults: bool = False,
@@ -545,7 +549,8 @@ def tool(
     An `async def` tool runs on the event loop; a plain `def` tool runs in a worker thread, so it
     may block (a sync driver, `requests`) without stalling the loop.
 
-    `approval=True`: every call asks a person first. `gate=f`: `f(args: dict, ctx) -> PermissionDecision`
+    `approval=True` asks every time. `Approval(...)` can offer a reusable grant.
+    `open=True` explicitly permits the call subject to the application gate. `gate=f`: `f(args: dict, ctx) -> PermissionDecision`
     decides per call; it is a plain `def` called at once, and must be a pure function of its
     arguments (no I/O, no locks, nothing that waits). `idempotent=True`: the call may be run again
     once when its result is unknown.
@@ -558,10 +563,10 @@ def tool(
     The decorated object is a `Tool`; `tool.fn` is the original function.
     """
     if f is not None:
-        return _make(f, approval, gate, idempotent, expose_defaults, dict(sys._getframe(1).f_locals))
+        return _make(f, approval, open, gate, idempotent, expose_defaults, dict(sys._getframe(1).f_locals))
 
     def decorate[F: Callable[..., Any]](f: F, /) -> Tool[F]:
-        return _make(f, approval, gate, idempotent, expose_defaults, dict(sys._getframe(1).f_locals))
+        return _make(f, approval, open, gate, idempotent, expose_defaults, dict(sys._getframe(1).f_locals))
 
     return decorate
 

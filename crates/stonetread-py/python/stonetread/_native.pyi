@@ -67,6 +67,7 @@ __all__ = [
     "NativeRuntime",
     "OpenAiCompatible",
     "OutputSpeed",
+    "Approval",
     "PermissionDecision",
     "RecentRuns",
     "DispatchHandle",
@@ -488,6 +489,21 @@ class Agent:
 # ---- tools ----
 
 @final
+class Approval:
+    """Ask a person first and optionally offer a reusable grant."""
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+    def __new__(
+        cls,
+        *,
+        message: str | None = None,
+        remember: str | Literal[True] | None = None,
+        upto: Literal["thread", "always"] | None = None,
+        any_requester: bool = False,
+        remember_expires_in: _Seconds | None = None,
+        expires_in: _Seconds | None = None,
+    ) -> Approval: ...
+
+@final
 class PermissionDecision:
     """What a gate decides about one tool call."""
 
@@ -500,6 +516,7 @@ class PermissionDecision:
         message: str,
         *,
         remember: str | None = None,
+        upto: Literal["thread", "always"] | None = None,
         any_requester: bool = False,
         remember_expires_in: _Seconds | None = None,
         expires_in: _Seconds | None = None,
@@ -590,7 +607,7 @@ class Tool[F = Callable[..., Any] | None]:
     @overload
     def function[G: Callable[[ToolContext, Any], Any]](
         name: str, description: str, schema: Mapping[str, Any], f: G, *,
-        gate: Callable[[Any, ToolContext], PermissionDecision] | None = None, approval: bool = False,
+        gate: Callable[[Any, ToolContext], PermissionDecision] | None = None, approval: bool | Approval = False, open: bool = False,
         idempotent: bool = False, _fn: None = None,
     ) -> Tool[G]: ...
     @staticmethod
@@ -602,7 +619,7 @@ class Tool[F = Callable[..., Any] | None]:
         f: Callable[[ToolContext, Any], Any],
         *,
         gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,
-        approval: bool = False,
+        approval: bool | Approval = False, open: bool = False,
         idempotent: bool = False,
         _fn: G,
         _before_app_gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,

@@ -185,7 +185,8 @@ impl Desk {
                 _ => PermissionDecision::approval(format!(
                     "Book a carrier pickup on account {label}?"
                 ))
-                .remember("carrier.write"),
+                .remember("carrier.write")
+                .upto(stonetread::Remember::Always),
             })
             .idempotent(["track_parcel"])
             .timeout(Duration::from_secs(40))
