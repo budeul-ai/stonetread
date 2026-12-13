@@ -44,14 +44,11 @@ pnpm -C docs start
 ```
 
 브라우저에서 [127.0.0.1:3000](http://127.0.0.1:3000)을 연다. 정적 사이트를 빌드하려면
-`pnpm -C docs build`를 실행한다. 배포 경로까지 확인하려면 다음 명령을 실행하고
-[로컬 미리보기](http://127.0.0.1:3000/stonetread/)를 연다.
+`pnpm -C docs build`를 실행한다. 배포 경로에서 페이지와 다운로드 링크를 검사하려면 다음 명령을 실행한다.
 
 ```sh
-export DOCS_URL=https://budeul-ai.github.io/stonetread/
-pnpm -C docs build
-python3 docs/scripts/check-pages.py
-pnpm -C docs serve
+DOCS_URL=https://budeul-ai.github.io/stonetread/ pnpm -C docs build
+DOCS_URL=https://budeul-ai.github.io/stonetread/ python3 docs/scripts/check-pages.py
 ```
 
 ## 변경 범위에 맞춰 테스트하기
