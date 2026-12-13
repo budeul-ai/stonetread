@@ -23,6 +23,7 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": { "name": { "type": "string", "description": "The skill's name." } },
                 "required": ["name"],
+                "additionalProperties": false,
             })).build(),
         ToolSpec::builder(READ_SKILL_FILE).description("Read one file of a skill, by a path read_skill listed.").parameters(json!({
                 "type": "object",
@@ -31,6 +32,7 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                     "path": { "type": "string", "description": "The file's path, as read_skill listed it." },
                 },
                 "required": ["name", "path"],
+                "additionalProperties": false,
             })).build(),
     ]
 }
@@ -71,6 +73,15 @@ pub(crate) fn resolve<'a>(live: &'a Live, exec: &'a Exec) -> Result<Target<'a>, 
     } else {
         None
     };
+    // The required fields above are present. Reject any others even when
+    // the provider doesn't enforce the published schema.
+    if exec
+        .args
+        .as_object()
+        .is_none_or(|args| args.len() != 1 + usize::from(path.is_some()))
+    {
+        return Err(tool_error("unexpected argument in skill read"));
+    }
     let skill = live.agent.skills().iter().find(|s| s.name() == name);
     let pinned = live.snapshot.skills.iter().find(|s| s.name == name);
     let (Some(skill), Some(pinned)) = (skill, pinned) else {

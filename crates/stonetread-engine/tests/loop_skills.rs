@@ -1330,6 +1330,7 @@ async fn only_valid_skill_reads_can_reach_the_runtime_gate_and_only_reads_can_as
         .then(
             Reply::call("read_skill", json!({}))
                 .and_call("read_skill", json!({"name":"unknown"}))
+                .and_call("read_skill", json!({"name":"meeting-notes","path":"extra"}))
                 .and_call("read_skill_file", json!({"name":"meeting-notes","path":12}))
                 .and_call(
                     "read_skill_file",
@@ -1337,7 +1338,10 @@ async fn only_valid_skill_reads_can_reach_the_runtime_gate_and_only_reads_can_as
                 ),
         )
         .then(read_notes())
-        .then(read_format())
+        .then(read_format().and_call(
+            "read_skill_file",
+            json!({"name":"meeting-notes","path":"references/format.md","extra":true}),
+        ))
         .then(read_notes())
         .then_text("done");
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1364,7 +1368,10 @@ async fn only_valid_skill_reads_can_reach_the_runtime_gate_and_only_reads_can_as
         *seen.lock().unwrap(),
         ["read_skill", "read_skill", "read_skill_file", "read_skill"]
     );
-    assert_eq!(h.calls(&t).await[5].status, ToolCallStatus::Denied);
+    let calls = h.calls(&t).await;
+    assert_eq!(calls[2].status, ToolCallStatus::Failed);
+    assert_eq!(calls[6].status, ToolCallStatus::Denied);
+    assert_eq!(calls[7].status, ToolCallStatus::Failed);
     assert!(
         !results(&model.requests()[3])
             .iter()
