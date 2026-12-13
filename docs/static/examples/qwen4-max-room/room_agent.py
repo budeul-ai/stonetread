@@ -18,7 +18,7 @@ async def room_code(ctx: ToolContext, name: str) -> str:
 async def check_room(provider, mcp_url: str) -> str:
     calendar = McpToolset(
         "calendar", mcp_url, tools=["next_slot"], idempotent=["next_slot"],
-        gate=lambda tool, ctx: PermissionDecision.open(),
+        gate=lambda tool, _arguments, ctx: PermissionDecision.open(),
     )
     skill = Skill(
         "room-check", "회의실의 다음 빈 시간을 확인한다.",

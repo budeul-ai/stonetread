@@ -209,7 +209,14 @@ pub(crate) async fn gate_call(
         std::panic::catch_unwind(AssertUnwindSafe(|| match kind {
             CallKind::Server(tool) if app_gate => tool.check_before_app_gate(args, ctx),
             CallKind::Server(tool) => tool.check_for_attempt(args, ctx),
-            CallKind::Toolset { toolset, tool } => toolset.gate(tool, ctx),
+            CallKind::Toolset {
+                toolset,
+                tool,
+                stale,
+            } => match toolset.declared_policy() {
+                Some(policy) => policy.evaluate(toolset.name(), tool, args, *stale),
+                None => toolset.gate(tool, args, ctx),
+            },
             _ => PermissionDecision::Open,
         }))
         .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))

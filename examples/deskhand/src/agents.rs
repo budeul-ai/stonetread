@@ -180,7 +180,7 @@ impl Desk {
                 let account = token_account.clone();
                 async move { Ok::<_, ToolError>(carrier_token(&account).map(str::to_owned)) }
             })
-            .gate(move |tool, _cx| match tool.name() {
+            .gate(move |tool, _args, _cx| match tool.name() {
                 "track_parcel" => PermissionDecision::Open,
                 _ => PermissionDecision::approval(format!(
                     "Book a carrier pickup on account {label}?"

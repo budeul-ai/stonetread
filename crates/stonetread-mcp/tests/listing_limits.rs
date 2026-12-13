@@ -260,3 +260,24 @@ async fn no_warning_when_every_chosen_name_is_offered() {
     let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
     assert!(!text.contains("are not among the tools offered"), "{text}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn unfiltered_policy_warns_once_for_missing_names() {
+    let (log, _guard) = capture();
+    let server = raw_server(paged(5, 5, 0)).await;
+    let set = toolset(&server.url)
+        .policy(stonetread_core::ToolsetPolicy::ask().open(["t-1", "missing"]))
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        set.list_tools(&run_start("alice")).await.unwrap();
+    }
+    let lines = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let warnings: Vec<_> = lines
+        .lines()
+        .filter(|line| line.contains("policy_not_listed"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{lines}");
+    assert!(warnings[0].contains("missing"));
+    assert!(!warnings[0].contains("t-1"));
+}

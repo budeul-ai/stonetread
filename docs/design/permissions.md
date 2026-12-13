@@ -16,7 +16,7 @@ Permission은 도구 실행과 질문 응답의 정책을 다룬다. 환불을 �
 
 ### Tool과 Runtime의 호출 정책 조합 {#gate는-셋이고-더-엄한-쪽이-이긴다-q1-q2}
 
-Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset의 호출 정책은 선택된 도구의 이름·힌트와 `ToolContext`를 읽는다. Runtime의 호출 정책은 호출 이름·인자·실행 위치·계정·요청자를 받아 앱의 역할이나 DB 상태를 확인할 수 있다. Tool의 기본값은 허용이고 Toolset 도구는 승인 요청이다.
+Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset의 호출 정책은 선택된 도구의 이름·힌트, 검증한 인자와 `ToolContext`를 읽는다. `ToolsetPolicy`의 이름 규칙과 사용자 gate를 동시에 지정할 수 없다. Runtime의 호출 정책은 호출 이름·인자·실행 위치·계정·요청자를 받아 앱의 역할이나 DB 상태를 확인할 수 있다. Tool의 기본값은 허용이고 Toolset 도구는 승인 요청이다.
 
 | Tool 또는 Toolset의 결정 | 앱의 결정 | 결과 |
 | --- | --- | --- |

@@ -135,5 +135,5 @@ pub use tool::{
 };
 pub use toolset::{
     ToolAnnotations, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,
-    ToolsetTool, ToolsetToolBuilder, check_toolset_name, split_toolset_tool,
+    ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, check_toolset_name, split_toolset_tool,
 };

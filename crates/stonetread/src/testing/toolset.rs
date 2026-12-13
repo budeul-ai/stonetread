@@ -8,10 +8,10 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::{
     Author, PermissionDecision, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError,
-    ToolsetListing, ToolsetOutput, ToolsetTool,
+    ToolsetListing, ToolsetOutput, ToolsetPolicy, ToolsetTool,
 };
 
-type ToolsetGateFn = dyn Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync;
+type ToolsetGateFn = dyn Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync;
 
 /// A toolset for tests: fixed tools, fixed results, the calls it received. Takes the options
 /// `McpToolset` takes (`gate`, `idempotent`, `account`, `account_owner`); without a gate every
@@ -20,6 +20,7 @@ type ToolsetGateFn = dyn Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + 
 #[derive(Clone)]
 pub struct ScriptedToolset {
     name: String,
+    policy: Option<ToolsetPolicy>,
     tools: Vec<ToolsetTool>,
     results: HashMap<String, String>,
     account: Option<String>,
@@ -45,6 +46,7 @@ impl ScriptedToolset {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            policy: None,
             tools: Vec::new(),
             results: HashMap::new(),
             account: None,
@@ -97,7 +99,7 @@ impl ScriptedToolset {
     #[must_use]
     pub fn gate(
         mut self,
-        f: impl Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
+        f: impl Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
     ) -> Self {
         self.gate = Some(Arc::new(f));
         self
@@ -121,6 +123,15 @@ impl ScriptedToolset {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+impl ScriptedToolset {
+    /// Use the same declarative policy as a remote server.
+    #[must_use]
+    pub fn policy(mut self, policy: ToolsetPolicy) -> Self {
+        self.policy = Some(policy);
+        self
     }
 }
 
@@ -148,11 +159,41 @@ impl Toolset for ScriptedToolset {
         Box::pin(futures::future::ready(Ok(ToolsetListing::new(tools))))
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> PermissionDecision {
+    fn declared_policy(&self) -> Option<&ToolsetPolicy> {
+        static ASK: ToolsetPolicy = ToolsetPolicy::ask();
+        if self.gate.is_some() {
+            None
+        } else {
+            Some(self.policy.as_ref().unwrap_or(&ASK))
+        }
+    }
+
+    fn check_policy(&self) -> stonetread_core::Result<()> {
+        if let Some(policy) = &self.policy {
+            if self.gate.is_some() {
+                return Err(stonetread_core::Error::invalid_argument(
+                    "a toolset cannot combine policy and gate",
+                ));
+            }
+            policy.validate(&self.name, None)?;
+        }
+        Ok(())
+    }
+
+    fn policy_fingerprint(&self) -> stonetread_core::Result<String> {
+        let tools: Vec<_> = self.tools.iter().map(|t| t.name().to_owned()).collect();
+        ToolsetPolicy::fingerprint(self.declared_policy(), Some(&tools), &self.idempotent)
+    }
+
+    fn gate(&self, tool: &ToolsetTool, args: &Value, cx: &ToolContext) -> PermissionDecision {
         match &self.gate {
-            Some(gate) => gate(tool, cx),
+            Some(gate) => gate(tool, args, cx),
             // The trait's default, as `McpToolset` has it.
-            None => PermissionDecision::approval(format!("Run {}__{}?", self.name, tool.name())),
+            None => self
+                .policy
+                .as_ref()
+                .unwrap_or(&ToolsetPolicy::ask())
+                .evaluate(&self.name, tool, args, false),
         }
     }
 

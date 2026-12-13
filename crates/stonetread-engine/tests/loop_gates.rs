@@ -223,7 +223,7 @@ async fn a_toolset_tool_asks_by_default() {
 async fn opened_search() -> (Harness, ExecutionScope, TestToolset) {
     let docs = TestToolset::new("docs", vec![toolset_tool("search", &["query"])])
         .account("team@acme")
-        .gate(|tool, _cx| {
+        .gate(|tool, _args, _cx| {
             if tool.name() == "search" {
                 PermissionDecision::Open
             } else {

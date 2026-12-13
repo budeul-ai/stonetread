@@ -2574,6 +2574,7 @@ dependencies = [
  "moka",
  "reqwest",
  "rmcp",
+ "serde",
  "serde_json",
  "sse-stream",
  "stonetread-core",

@@ -32,6 +32,13 @@ pub(crate) enum CallKind {
     Toolset {
         toolset: Arc<dyn Toolset>,
         tool: ToolsetTool,
+        stale: bool,
+    },
+    // Keep the original retry eligibility, but no callable implementation.
+    // A sent call still needs the recheck reason when it becomes unknown.
+    BlockedToolset {
+        code: ErrorCode,
+        idempotent: bool,
     },
     Client,
     AskUser {
@@ -51,6 +58,7 @@ impl CallKind {
         match self {
             Self::Server(tool) => tool.is_idempotent(),
             Self::Toolset { tool, .. } => tool.is_idempotent(),
+            Self::BlockedToolset { idempotent, .. } => *idempotent,
             Self::Team(_) | Self::AskUser { .. } | Self::ReadSkill | Self::ReadSkillFile => true,
             Self::Client | Self::Delegate | Self::Missing => false,
         }
@@ -217,6 +225,13 @@ impl ToolTable {
         self.toolsets.get(name)
     }
 
+    pub(crate) fn blocked_toolset(&self, name: &str) -> Option<ErrorCode> {
+        match self.kinds.get(name) {
+            Some(CallKind::BlockedToolset { code, .. }) => Some(*code),
+            _ => None,
+        }
+    }
+
     pub(crate) fn listing(&self, name: &str) -> Option<&ToolsetSnapshot> {
         self.listings.get(name)
     }
@@ -260,19 +275,8 @@ fn add_delegate(
     Ok(())
 }
 
-/// The table of a snapshot, with the code of `agent` (at a takeover, "not
-/// attached" for what the agent no longer has). The client tools are the snapshot's, resolved
-/// at the run's start (step 7b). The snapshot's sub-agents add `delegate_task`; a sub-agent's own run
-/// (`child`) has no `ask_user` (subagents.md "자식 run").
-pub(crate) fn build_table(
-    agent: &Agent,
-    snapshot: &AgentSnapshot,
-    app_gate: bool,
-    child: bool,
-) -> Result<ToolTable, Exit> {
-    let client_tools = &snapshot.client_tools;
+fn local_kinds(agent: &Agent, snapshot: &AgentSnapshot, child: bool) -> HashMap<String, CallKind> {
     let mut kinds: HashMap<String, CallKind> = HashMap::new();
-    let mut runs_on = HashMap::new();
     let has_skills = !snapshot.skills.is_empty();
     let code: HashMap<&str, &Tool> = agent
         .tools()
@@ -296,6 +300,22 @@ pub(crate) fn build_table(
         };
         kinds.insert(spec.name.clone(), kind);
     }
+    kinds
+}
+
+/// The table of a snapshot, with the code of `agent` (at a takeover, "not
+/// attached" for what the agent no longer has). The client tools are the snapshot's, resolved
+/// at the run's start (step 7b). The snapshot's sub-agents add `delegate_task`; a sub-agent's own run
+/// (`child`) has no `ask_user` (subagents.md "자식 run").
+pub(crate) fn build_table(
+    agent: &Agent,
+    snapshot: &AgentSnapshot,
+    app_gate: bool,
+    child: bool,
+) -> Result<ToolTable, Exit> {
+    let client_tools = &snapshot.client_tools;
+    let mut kinds = local_kinds(agent, snapshot, child);
+    let mut runs_on = HashMap::new();
     // Reserve an unavailable name against client and toolset shadowing.
     let mut offered: Vec<_> = snapshot
         .tools
@@ -311,6 +331,8 @@ pub(crate) fn build_table(
     let client_names: HashSet<&str> = client_tools.iter().map(|spec| spec.name.as_str()).collect();
     let mut listings = HashMap::new();
     for listing in &snapshot.toolsets {
+        let current = toolsets.get(&listing.name);
+        let binding = bind_toolset(listing, current);
         for tool in &listing.tools {
             let full = format!("{}__{}", listing.name, tool.name());
             if RESERVED_TOOL_NAMES.contains(&tool.name()) {
@@ -325,15 +347,28 @@ pub(crate) fn build_table(
                     "the toolset tool `{full}` has the name of another tool"
                 )));
             }
-            let kind = match toolsets.get(&listing.name) {
-                Some(toolset) => CallKind::Toolset {
+            runs_on.insert(full.clone(), (RunsOn::Toolset, Some(listing.name.clone())));
+            let toolset = match binding {
+                Ok(set) => set,
+                Err(code) => {
+                    kinds.insert(
+                        full,
+                        CallKind::BlockedToolset {
+                            code,
+                            idempotent: tool.is_idempotent(),
+                        },
+                    );
+                    continue;
+                }
+            };
+            kinds.insert(
+                full.clone(),
+                CallKind::Toolset {
                     toolset: toolset.clone(),
                     tool: tool.clone(),
+                    stale: listing.stale,
                 },
-                None => CallKind::Missing,
-            };
-            kinds.insert(full.clone(), kind);
-            runs_on.insert(full.clone(), (RunsOn::Toolset, Some(listing.name.clone())));
+            );
             offered.push(
                 ToolSpec::builder(full)
                     .description(tool.description())
@@ -372,6 +407,24 @@ pub(crate) fn build_table(
     };
     table.pin_skill_bindings(agent, snapshot);
     Ok(table)
+}
+
+/// Compare declarations only within this snapshot. A continuation has a fresh
+/// snapshot and checks the original call individually in recheck.rs.
+fn bind_toolset<'a>(
+    snapshot: &ToolsetSnapshot,
+    current: Option<&'a Arc<dyn Toolset>>,
+) -> Result<&'a Arc<dyn Toolset>, ErrorCode> {
+    let current = current.ok_or(ErrorCode::ToolsetToolChanged)?;
+    if snapshot.account.as_deref() != current.account()
+        || snapshot.owner_id.as_deref() != current.account_owner().map(Author::id)
+    {
+        return Err(ErrorCode::ToolsetAccountChanged);
+    }
+    if current.policy_fingerprint().as_deref().ok() != Some(snapshot.policy_fingerprint.as_str()) {
+        return Err(ErrorCode::ToolsetToolChanged);
+    }
+    Ok(current)
 }
 
 /// A skill can select a single model-facing name or every member of a toolset.
@@ -878,21 +931,32 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                 toolset.name()
             )));
         }
-        let listed = AssertUnwindSafe(async { toolset.list_tools(start).await })
+        let mut snapshot = ToolsetSnapshot {
+            name: toolset.name().to_owned(),
+            account: toolset.account().map(str::to_owned),
+            owner_id: toolset.account_owner().map(|owner| owner.id().to_owned()),
+            policy_fingerprint: toolset
+                .policy_fingerprint()
+                .map_err(|e| setup_failed(e.to_string()))?,
+            revision: None,
+            stale: false,
+            tools: Vec::new(),
+            unavailable: false,
+        };
+        match AssertUnwindSafe(async { toolset.list_tools(start).await })
             .catch_unwind()
-            .await;
-        snapshots.push(match listed {
+            .await
+        {
             Ok(Ok(listing)) => {
                 if listing.stale {
-                    tracing::warn!(toolset = toolset.name(), "using a previously cached tool listing");
+                    tracing::warn!(
+                        toolset = toolset.name(),
+                        "using a previously cached tool listing"
+                    );
                 }
-                ToolsetSnapshot {
-                name: toolset.name().to_owned(),
-                account: toolset.account().map(str::to_owned),
-                revision: listing.revision,
-                tools: fitting(toolset.name(), listing.tools),
-                unavailable: false,
-                }
+                snapshot.stale = listing.stale;
+                snapshot.revision = listing.revision;
+                snapshot.tools = fitting(toolset.name(), listing.tools);
             }
             failed => {
                 let reason = match failed {
@@ -900,15 +964,10 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                     _ => "listing panicked".to_owned(),
                 };
                 tracing::warn!(toolset = toolset.name(), %reason, "a toolset could not be listed; the run starts without it");
-                ToolsetSnapshot {
-                    name: toolset.name().to_owned(),
-                    account: toolset.account().map(str::to_owned),
-                    revision: None,
-                    tools: Vec::new(),
-                    unavailable: true,
-                }
+                snapshot.unavailable = true;
             }
-        });
+        }
+        snapshots.push(snapshot);
     }
     Ok(snapshots)
 }

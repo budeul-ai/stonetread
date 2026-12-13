@@ -328,7 +328,7 @@ async fn e10_a_toolset_that_cannot_be_listed_now_is_toolset_unavailable() {
 
 #[tokio::test]
 async fn e11_the_checks_go_tool_schema_account_gate() {
-    let toolset = notion().gate(|_tool, cx| {
+    let toolset = notion().gate(|_tool, _args, cx| {
         if cx.approved_by().is_some() {
             PermissionDecision::deny("now refused")
         } else {

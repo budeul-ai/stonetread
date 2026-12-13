@@ -18,8 +18,8 @@ pub use crate::{
     RunObserver, RunRef, RunRequest, RunResult, RunStart, RunStatus, Runtime, Skill, SkillToolset,
     StoredMessage, Subagent, SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy,
     ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolError, ToolEvent,
-    ToolGroup, ToolMember, ToolResult, ToolTarget, load_skills_from_dir, openai, qwen_cloud,
-    shutdown_signal, tool, toolset,
+    ToolGroup, ToolMember, ToolResult, ToolTarget, ToolsetPolicy, load_skills_from_dir, openai,
+    qwen_cloud, shutdown_signal, tool, toolset,
 };
 pub use crate::{Collaboration, TaskHandle, TaskSnapshot, TaskStatus, TaskWatch, TeamLink};
 pub use crate::{

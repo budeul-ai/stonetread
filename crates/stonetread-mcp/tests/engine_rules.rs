@@ -34,6 +34,7 @@ fn minsu() -> Author {
 
 fn open(
     _tool: &stonetread_core::ToolsetTool,
+    _arguments: &serde_json::Value,
     _cx: &stonetread_core::ToolContext,
 ) -> PermissionDecision {
     PermissionDecision::Open
@@ -292,7 +293,11 @@ async fn a_call_its_gate_opened_still_records_the_account() {
 async fn approved_then(
     server: &support::Server,
     gate: Option<
-        fn(&stonetread_core::ToolsetTool, &stonetread_core::ToolContext) -> PermissionDecision,
+        fn(
+            &stonetread_core::ToolsetTool,
+            &serde_json::Value,
+            &stonetread_core::ToolContext,
+        ) -> PermissionDecision,
     >,
     change: impl FnOnce(),
 ) -> (Pods, ExecutionScope) {
@@ -344,6 +349,7 @@ async fn an_approved_call_whose_tool_the_server_removed_is_not_sent() {
 async fn an_approved_call_is_not_sent_when_its_gate_now_refuses() {
     fn gate(
         _tool: &stonetread_core::ToolsetTool,
+        _args: &serde_json::Value,
         cx: &stonetread_core::ToolContext,
     ) -> PermissionDecision {
         if cx.approved_by().is_some() {

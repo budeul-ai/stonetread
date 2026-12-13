@@ -17,10 +17,11 @@ use rmcp::{ServiceError, model::CacheScope};
 use serde_json::{Map, Value};
 use stonetread_core::{
     Author, Error, PermissionDecision, Result, RunStart, ToolAnnotations, ToolContext, ToolError,
-    Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool,
-    check_toolset_name,
+    Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetPolicy,
+    ToolsetTool,
 };
 
+use crate::config::McpToolsetConfig;
 use crate::connect::{self, Conn, Target};
 use crate::credentials::{CredentialFn, CredentialPurpose, CredentialRequest};
 use crate::outcome::{Failure, Step, is_too_large, sort_transport};
@@ -28,10 +29,6 @@ use crate::registry::{
     AccountKey, Chosen, ClientKey, FAILED_START_MEMORY, ListEntry, SlotState, registry,
 };
 use crate::render::{MAX_RESULT_BYTES, cut, render};
-
-/// How long one call waits when the application does not say. The design's examples use 30
-/// seconds and give no default.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most tools offered without `.tools([..])`.
 const MAX_TOOLS: usize = 64;
@@ -48,20 +45,7 @@ pub(crate) const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 const UNREADABLE_LIST: &str = "the tool server's tool list could not be read";
 
-/// Header names `.header(..)` refuses. Secrets go through `.credentials(f)` ("규칙", "고정
-/// 헤더"); the others belong to the transport.
-const REFUSED_HEADERS: [&str; 8] = [
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "accept",
-    "content-type",
-    "content-length",
-    "host",
-    "last-event-id",
-];
-
-type GateFn = Arc<dyn Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync>;
+type GateFn = Arc<dyn Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync>;
 
 /// The tools of an MCP server, reached over Streamable HTTP, as an agent's toolset.
 ///
@@ -77,40 +61,31 @@ pub struct McpToolset {
     chosen: Chosen,
     idempotent: HashSet<String>,
     gate: Option<GateFn>,
+    policy: ToolsetPolicy,
+    warned_missing_rules: std::sync::Once,
     timeout: Duration,
 }
 
 /// Builds an [`McpToolset`]; see [`McpToolset::http`].
 pub struct McpToolsetBuilder {
-    name: String,
-    url: String,
-    headers: Vec<(String, String)>,
-    account: Option<String>,
-    account_owner: Option<Author>,
+    config: McpToolsetConfig,
     credentials: Option<CredentialFn>,
-    tools: Option<Vec<String>>,
-    idempotent: HashSet<String>,
     gate: Option<GateFn>,
-    timeout: Duration,
-    client_info: Option<(String, String)>,
 }
 
 impl McpToolset {
-    /// A toolset named `name` (the prefix the model sees, `{name}__{tool}`) for the MCP server
-    /// at `url`, reached over Streamable HTTP.
+    /// Configure the server at this URL, exposing tools with this name as prefix.
     pub fn http(name: impl Into<String>, url: impl Into<String>) -> McpToolsetBuilder {
+        Self::from_config(McpToolsetConfig::new(name, url))
+    }
+
+    /// Start with the application's saved configuration, then bind its callbacks.
+    #[must_use]
+    pub fn from_config(config: McpToolsetConfig) -> McpToolsetBuilder {
         McpToolsetBuilder {
-            name: name.into(),
-            url: url.into(),
-            headers: Vec::new(),
-            account: None,
-            account_owner: None,
+            config,
             credentials: None,
-            tools: None,
-            idempotent: HashSet::new(),
             gate: None,
-            timeout: DEFAULT_TIMEOUT,
-            client_info: None,
         }
     }
 }
@@ -134,21 +109,23 @@ impl McpToolsetBuilder {
     /// name replaces the first.
     #[must_use]
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
+        self.config
+            .headers
+            .insert(name.into().to_ascii_lowercase(), value.into());
         self
     }
 
     /// The label of the account this toolset acts on. Not a secret; shown in questions.
     #[must_use]
     pub fn account(mut self, label: impl Into<String>) -> Self {
-        self.account = Some(label.into());
+        self.config.account = Some(label.into());
         self
     }
 
     /// The account's owner, who approves its calls unless the application says otherwise.
     #[must_use]
     pub fn account_owner(mut self, owner: Author) -> Self {
-        self.account_owner = Some(owner);
+        self.config.account_owner = Some(owner);
         self
     }
 
@@ -161,7 +138,7 @@ impl McpToolsetBuilder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.tools = Some(names.into_iter().map(Into::into).collect());
+        self.config.tools = Some(names.into_iter().map(Into::into).collect());
         self
     }
 
@@ -173,7 +150,14 @@ impl McpToolsetBuilder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.idempotent = names.into_iter().map(Into::into).collect();
+        self.config.idempotent = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Declare named rules and the fallback. Mutually exclusive with a custom gate.
+    #[must_use]
+    pub fn policy(mut self, policy: ToolsetPolicy) -> Self {
+        self.config.policy = Some(policy);
         self
     }
 
@@ -181,7 +165,7 @@ impl McpToolsetBuilder {
     #[must_use]
     pub fn gate(
         mut self,
-        f: impl Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
+        f: impl Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
     ) -> Self {
         self.gate = Some(Arc::new(f));
         self
@@ -192,7 +176,7 @@ impl McpToolsetBuilder {
     /// tool list. 30 seconds by default; zero is refused.
     #[must_use]
     pub fn timeout(mut self, d: Duration) -> Self {
-        self.timeout = d;
+        self.config.timeout = d;
         self
     }
 
@@ -202,7 +186,7 @@ impl McpToolsetBuilder {
     /// name themselves differently do not share clients or lists.
     #[must_use]
     pub fn client_info(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
-        self.client_info = Some((name.into(), version.into()));
+        self.config.client_info = Some((name.into(), version.into()));
         self
     }
 
@@ -210,46 +194,22 @@ impl McpToolsetBuilder {
     /// `_`, an address that is not http(s), a refused or malformed header, a credential
     /// function without an account label, a time limit of zero, and an empty client name.
     pub fn build(self) -> Result<McpToolset> {
-        // Core's rule, the one `Agent::build()` checks: `{toolset}__{tool}` must split back.
-        check_toolset_name(&self.name)?;
-        let url = reqwest::Url::parse(&self.url).map_err(|_| {
-            Error::invalid_argument(format!(
-                "toolset {}: the server address is not a URL",
-                self.name
-            ))
-        })?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(Error::invalid_argument(format!(
-                "toolset {}: the server address must be http or https",
-                self.name
-            )));
-        }
-        let headers = check_headers(&self.name, &self.headers)?;
-        if self
-            .client_info
-            .as_ref()
-            .is_some_and(|(name, _)| name.trim().is_empty())
-        {
-            return Err(Error::invalid_argument(format!(
-                "toolset {}: .client_info(name, version) needs a name",
-                self.name
-            )));
-        }
-        if self.timeout.is_zero() {
-            return Err(Error::invalid_argument(format!(
-                "toolset {}: .timeout(d) must be longer than zero",
-                self.name
-            )));
+        let config = self.config;
+        let headers = config.checked_headers()?;
+        if self.gate.is_some() && config.policy.is_some() {
+            return Err(Error::invalid_argument(
+                "a toolset cannot combine policy and gate",
+            ));
         }
         // With a credential per call, the label is what says whose account the calls
         // run on; it is compared before an approved or unknown call runs again, and it keeps
         // the lists and connections of different accounts apart.
-        if self.credentials.is_some() && self.account.is_none() {
+        if self.credentials.is_some() && config.account.is_none() {
             return Err(Error::invalid_argument(format!(
                 "toolset {}: a toolset with .credentials(f) needs .account(label): the label says \
                  whose account the calls run on, and it is what is compared before an approved \
                  or unknown call is run again",
-                self.name
+                config.name
             )));
         }
         let mut header_key: Vec<(String, String)> = headers
@@ -264,54 +224,32 @@ impl McpToolsetBuilder {
         header_key.sort();
         Ok(McpToolset {
             account_key: AccountKey {
-                url: self.url,
+                url: config.url,
                 headers: header_key,
-                account: self.account,
-                client_info: self.client_info.unwrap_or_else(|| {
+                account: config.account,
+                client_info: config.client_info.unwrap_or_else(|| {
                     (
                         connect::DEFAULT_CLIENT_NAME.to_owned(),
                         connect::DEFAULT_CLIENT_VERSION.to_owned(),
                     )
                 }),
             },
-            name: self.name,
+            name: config.name,
             headers,
-            account_owner: self.account_owner,
+            account_owner: config.account_owner,
             credentials: self.credentials,
-            chosen: self.tools.map(|mut names| {
+            chosen: config.tools.map(|mut names| {
                 names.sort_unstable();
                 names.dedup();
                 Arc::new(names)
             }),
-            idempotent: self.idempotent,
+            idempotent: config.idempotent.into_iter().collect(),
+            policy: config.policy.unwrap_or_default(),
+            warned_missing_rules: std::sync::Once::new(),
             gate: self.gate,
-            timeout: self.timeout,
+            timeout: config.timeout,
         })
     }
-}
-
-fn check_headers(
-    toolset: &str,
-    headers: &[(String, String)],
-) -> Result<HashMap<HeaderName, HeaderValue>> {
-    let mut checked = HashMap::new();
-    for (name, value) in headers {
-        let parsed = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-            Error::invalid_argument(format!("toolset {toolset}: {name:?} is not a header name"))
-        })?;
-        if REFUSED_HEADERS.contains(&parsed.as_str()) || parsed.as_str().starts_with("mcp-") {
-            return Err(Error::invalid_argument(format!(
-                "toolset {toolset}: the header {name:?} cannot be fixed; credentials go through .credentials(f)"
-            )));
-        }
-        let value = HeaderValue::from_str(value).map_err(|_| {
-            Error::invalid_argument(format!(
-                "toolset {toolset}: the value of {name:?} is not a header value"
-            ))
-        })?;
-        checked.insert(parsed, value);
-    }
-    Ok(checked)
 }
 
 /// What a request came back with.
@@ -354,10 +292,6 @@ impl Drop for CancelOnDrop {
 }
 
 impl McpToolset {
-    fn default_gate(&self, tool: &ToolsetTool) -> PermissionDecision {
-        PermissionDecision::approval(format!("Run {}__{}?", self.name, tool.name()))
-    }
-
     async fn token(
         &self,
         request: &CredentialRequest,
@@ -750,9 +684,18 @@ impl McpToolset {
             );
         }
         self.warn_of_names_not_offered(&entry.tools);
-        ToolsetListing::new(entry.tools.iter().map(|tool| self.toolset_tool(tool)))
+        let listing = ToolsetListing::new(entry.tools.iter().map(|tool| self.toolset_tool(tool)))
             .revision(entry.revision.clone())
-            .stale(stale)
+            .stale(stale);
+        if self.chosen.is_none() && !self.warned_missing_rules.is_completed() {
+            let missing = self.policy.missing_names(&listing.tools);
+            if !missing.is_empty() {
+                self.warned_missing_rules.call_once(|| {
+                    tracing::warn!(toolset = %self.name, policy_not_listed = ?missing, "policy names missing from the tool listing");
+                });
+            }
+        }
+        listing
     }
 
     /// One warning per listing for the names in `.tools([..])` the server does not list and
@@ -1052,10 +995,22 @@ impl Toolset for McpToolset {
         Box::pin(self.list(start))
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> PermissionDecision {
+    fn declared_policy(&self) -> Option<&ToolsetPolicy> {
+        self.gate.is_none().then_some(&self.policy)
+    }
+
+    fn policy_fingerprint(&self) -> Result<String> {
+        ToolsetPolicy::fingerprint(
+            self.declared_policy(),
+            self.chosen.as_deref().map(Vec::as_slice),
+            &self.idempotent,
+        )
+    }
+
+    fn gate(&self, tool: &ToolsetTool, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
         match &self.gate {
-            Some(gate) => gate(tool, cx),
-            None => self.default_gate(tool),
+            Some(gate) => gate(tool, arguments, cx),
+            None => self.policy.evaluate(&self.name, tool, arguments, false),
         }
     }
 

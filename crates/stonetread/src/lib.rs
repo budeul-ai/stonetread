@@ -168,7 +168,7 @@ pub use stonetread_core::{
     SubagentSnapshot, SubagentTask, Subscribe, SubscribeStart, SummaryPolicy, Thinking,
     ThreadActivity, ThreadId, Tool, ToolBuilder, ToolCall, ToolCallId, ToolContext,
     ToolContextParts, ToolError, ToolEvent, ToolGroup, ToolMember, ToolResult, ToolTarget, Toolset,
-    ToolsetTool, ToolsetToolBuilder, Usage, load_skills_from_dir,
+    ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, Usage, load_skills_from_dir,
 };
 pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,

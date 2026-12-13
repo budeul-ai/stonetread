@@ -482,7 +482,7 @@ async fn skill_toolset_opens_on_the_next_step_only_for_the_skill_read() {
     let skill = Skill::from_dir(skill_dir()).unwrap();
     let (archive, invoked) = tools::counting("archive");
     let remote = TestToolset::new("kb", vec![toolset_tool("find", &[])])
-        .gate(|_, _| stonetread_core::PermissionDecision::Open);
+        .gate(|_, _, _| stonetread_core::PermissionDecision::Open);
     let offline = TestToolset::new("offline", vec![toolset_tool("fetch", &[])]);
     offline.fail_listing(true);
     let second = Skill::builder("budget")
@@ -772,7 +772,7 @@ async fn each_skill_activates_its_own_subset_of_a_shared_pool() {
             toolset_tool("unused", &[]),
         ],
     )
-    .gate(|_, _| stonetread_core::PermissionDecision::Open);
+    .gate(|_, _, _| stonetread_core::PermissionDecision::Open);
     let lookup = selecting("lookup", &["room_code", "calendar__next_slot"]);
     let booking = selecting(
         "booking",
@@ -965,9 +965,9 @@ async fn a_named_skill_reference_pins_local_or_remote_origin_across_takeover() {
             .then_text("done");
         let (local, used) = tools::counting("calendar__look");
         let remote = TestToolset::new("calendar", vec![toolset_tool("look", &[])])
-            .gate(|_, _| stonetread_core::PermissionDecision::Open);
+            .gate(|_, _, _| stonetread_core::PermissionDecision::Open);
         let same_set = TestToolset::new("calendar", vec![toolset_tool("other", &[])])
-            .gate(|_, _| stonetread_core::PermissionDecision::Open);
+            .gate(|_, _, _| stonetread_core::PermissionDecision::Open);
         let make = |is_remote| {
             let builder = agent("a").skill(selecting("lookup", &["calendar__look"]).preload());
             if is_remote {

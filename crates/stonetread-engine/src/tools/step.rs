@@ -25,6 +25,18 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
     let mut step = Step::default();
     let mut changes = Batch::default();
     for call in calls {
+        if let Some(code) = live.table.blocked_toolset(&call.name) {
+            let message = crate::recheck::blocked_toolset_message(code);
+            changes.result(
+                live,
+                &call.key,
+                (ToolCallStatus::Pending, ToolCallStatus::Denied),
+                message.clone(),
+                Some(message),
+                None,
+            );
+            continue;
+        }
         let (mut exec, route) = match prepare(live, call) {
             Ok(prepared) => prepared,
             Err((key, content)) => {
@@ -74,7 +86,9 @@ fn prepare(live: &Live, call: StoredCall) -> Result<(Exec, Route), (ToolCallId, 
 fn validate(live: &Live, exec: &Exec) -> Result<Route, String> {
     let args = &exec.args;
     match &exec.kind {
-        CallKind::Missing => return Err(no_such_tool(&exec.name)),
+        CallKind::Missing | CallKind::BlockedToolset { .. } => {
+            return Err(no_such_tool(&exec.name));
+        }
         CallKind::Client => return Ok(Route::Client),
         CallKind::Delegate => {
             subagents::check_arguments(live, args)?;

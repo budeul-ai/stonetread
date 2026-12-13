@@ -9,6 +9,9 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod policy;
+pub use policy::ToolsetPolicy;
+
 use crate::agent::RunStart;
 use crate::error::{Error, ErrorCode, Result};
 use crate::gate::PermissionDecision;
@@ -366,9 +369,37 @@ pub trait Toolset: Send + Sync + 'static {
         start: &'a RunStart,
     ) -> BoxFuture<'a, std::result::Result<ToolsetListing, ToolsetCallError>>;
 
+    /// The declared rules for the engine and the inventory. An opaque gate
+    /// leaves this unset and is evaluated through `gate` instead.
+    fn declared_policy(&self) -> Option<&ToolsetPolicy> {
+        None
+    }
+
+    /// Check declarations while building an agent, before listing any tools.
+    fn check_policy(&self) -> Result<()> {
+        if let Some(policy) = self.declared_policy() {
+            policy.validate(self.name(), None)?;
+        }
+        Ok(())
+    }
+
+    /// Stable declarative settings to compare on takeover; no credentials.
+    fn policy_fingerprint(&self) -> Result<String> {
+        ToolsetPolicy::fingerprint(
+            self.declared_policy(),
+            None,
+            &std::collections::HashSet::new(),
+        )
+    }
+
     /// The toolset's own gate. The default asks for approval on every call, with the message
     /// "Run {toolset}__{tool}?".
-    fn gate(&self, tool: &ToolsetTool, _cx: &ToolContext) -> PermissionDecision {
+    fn gate(
+        &self,
+        tool: &ToolsetTool,
+        _arguments: &Value,
+        _cx: &ToolContext,
+    ) -> PermissionDecision {
         PermissionDecision::approval(run_question(&format!("{}__{}", self.name(), tool.name())))
     }
 
@@ -401,8 +432,20 @@ impl<T: Toolset + ?Sized> Toolset for std::sync::Arc<T> {
         (**self).list_tools(start)
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> PermissionDecision {
-        (**self).gate(tool, cx)
+    fn declared_policy(&self) -> Option<&ToolsetPolicy> {
+        (**self).declared_policy()
+    }
+
+    fn check_policy(&self) -> Result<()> {
+        (**self).check_policy()
+    }
+
+    fn policy_fingerprint(&self) -> Result<String> {
+        (**self).policy_fingerprint()
+    }
+
+    fn gate(&self, tool: &ToolsetTool, args: &Value, cx: &ToolContext) -> PermissionDecision {
+        (**self).gate(tool, args, cx)
     }
 
     fn call<'a>(
@@ -471,7 +514,7 @@ mod tests {
             .input_schema(json!({}))
             .build();
         assert_eq!(
-            Notion.gate(&tool, &context()),
+            Notion.gate(&tool, &serde_json::json!({}), &context()),
             PermissionDecision::approval("Run notion__create_page?")
         );
         assert_eq!(Notion.account(), None);

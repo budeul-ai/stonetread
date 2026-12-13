@@ -295,7 +295,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                 }
             })
         }
-        CallKind::Toolset { toolset, tool } => {
+        CallKind::Toolset { toolset, tool, .. } => {
             let toolset = toolset.clone();
             let call = ToolsetCall {
                 tool: tool.name().to_owned(),
@@ -346,6 +346,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         | CallKind::AskUser { .. }
         | CallKind::Delegate
         | CallKind::Team(_)
+        | CallKind::BlockedToolset { .. }
         | CallKind::Missing => {
             let content = no_such_tool(&exec.name);
             spawn_call(live, async move {

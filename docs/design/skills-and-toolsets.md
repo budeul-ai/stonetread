@@ -73,10 +73,14 @@ Rust 서비스의 메서드를 묶는 [`#[toolset]`](../components/tools.mdx#loc
 | --- | --- |
 | `name`, `account`, `account_owner` | 도구 이름에 붙일 접두사, 외부 계정 이름표, 승인할 소유자 제공 |
 | `list_tools` | `RunStart`를 받아 `ToolsetListing` 반환 |
-| `gate` | `ToolsetTool`과 `ToolContext`를 받아 호출 전 실행 조건 결정. 기본값은 승인 요청 |
+| `gate` | `ToolsetTool`, 검증한 인자와 `ToolContext`를 받아 호출 전 실행 조건 결정. 기본값은 승인 요청 |
 | `call` | 선택된 도구와 인자, `ToolContext`로 실행하고 `ToolsetOutput` 또는 `ToolsetCallError` 반환 |
 
 Rust와 Python에서는 HTTP 서버 연결에 `McpToolset`, 네트워크 없는 테스트에 `ScriptedToolset`을 쓴다. [McpToolset](../components/mcp.mdx) · [Skill과 Toolset 테스트](../examples/skills-and-toolsets.md#테스트)
+
+### 선언 정책과 워커 인계
+
+[ToolsetPolicy와 연결 설정](declarative-permissions.md#toolset-policy)은 Rust와 Python에서 같은 검사를 거친다. `ToolsetSnapshot`은 계정·소유자 ID와 선언·선택·재시도 설정 지문을 기록한다. 목록이 오래됐는지도 남겨 실행 중 힌트 신뢰 여부가 바뀌지 않게 한다. 같은 run을 인계받을 때 대상이나 지문이 달라진 Toolset은 숨기고 대기 중인 호출도 차단한다. 답변 후 시작한 새 run은 해당 호출의 인자와 정책을 다시 검사한다.
 
 ### Toolset 호출 순서 {#도구-호출-하나가-지나가는-길}
 

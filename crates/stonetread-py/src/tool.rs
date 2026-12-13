@@ -300,15 +300,16 @@ fn exiting() -> PermissionDecision {
 /// The adapter for a toolset's synchronous gate (`McpToolset`, `ScriptedToolset`).
 pub(crate) fn toolset_gate(
     gate: Arc<Py<PyAny>>,
-) -> impl Fn(&stonetread::ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync + 'static {
-    move |tool, cx| {
+) -> impl Fn(&stonetread::ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync + 'static
+{
+    move |tool, arguments, cx| {
         let cx = cx.clone();
         bridge::call_python_now(
             &gate,
             |py| {
                 let tool = crate::toolset::toolset_tool_to_py(py, tool)?;
                 let ctx = Bound::new(py, PyToolContext { cx })?;
-                PyTuple::new(py, [tool, ctx.into_any()])
+                PyTuple::new(py, [tool, convert::to_py(py, arguments)?, ctx.into_any()])
             },
             |py, result| gate_from(py, &gate, result),
         )

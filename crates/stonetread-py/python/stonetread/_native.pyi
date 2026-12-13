@@ -658,11 +658,18 @@ class McpToolset:
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
         tools: Sequence[str] | None = None,
-        gate: Callable[[ToolsetTool, ToolContext], PermissionDecision] | None = None,
+        gate: Callable[[ToolsetTool, dict[str, Any], ToolContext], PermissionDecision] | None = None,
+        policy: dict[str, Any] | None = None,
         idempotent: Sequence[str] | None = None,
         timeout: _Seconds | None = None,
         headers: Mapping[str, str] | None = None,
         client_info: tuple[str, str] | None = None,
+    ) -> McpToolset: ...
+    @staticmethod
+    def from_config(
+        data: dict[str, Any],
+        *,
+        credentials: Callable[[CredentialRequest], str | None | Awaitable[str | None]] | None = None,
     ) -> McpToolset: ...
     @property
     def name(self) -> str: ...
@@ -683,7 +690,8 @@ class ScriptedToolset:
         results: Mapping[str, Any] | None = None,
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
-        gate: Callable[[ToolsetTool, ToolContext], PermissionDecision] | None = None,
+        gate: Callable[[ToolsetTool, dict[str, Any], ToolContext], PermissionDecision] | None = None,
+        policy: dict[str, Any] | None = None,
         idempotent: Sequence[str] | None = None,
     ) -> ScriptedToolset: ...
     @property

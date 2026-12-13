@@ -53,7 +53,7 @@ async def ask(rt: Runtime) -> Any:
 
 @pytest.mark.asyncio
 async def test_scripted_toolset_lists_its_tools_and_records_calls() -> None:
-    toolset = notion(gate=lambda tool, ctx: PermissionDecision.open())
+    toolset = notion(gate=lambda tool, _arguments, ctx: PermissionDecision.open())
     model = ScriptedProvider([Call("notion__create_page", {"title": "회의록"}), Text("만들었습니다")])
     async with runtime(model, toolset) as rt:
         result = await ask(rt)
@@ -96,12 +96,13 @@ async def test_scripted_toolset_owner_alone_may_approve() -> None:
 async def test_scripted_toolset_gate_reads_the_tool() -> None:
     seen: list[ToolsetTool] = []
 
-    def gate(tool: ToolsetTool, ctx: ToolContext) -> PermissionDecision:
+    def gate(tool: ToolsetTool, arguments: dict[str, object], ctx: ToolContext) -> PermissionDecision:
+        assert arguments == {"project": "dev"}
         seen.append(tool)
         return PermissionDecision.deny(f"{tool.name}은 막았다")
 
     toolset = notion(gate=gate, idempotent=["create_page"])
-    model = ScriptedProvider([Call("notion__create_page", {}), Text("못 만들었습니다")])
+    model = ScriptedProvider([Call("notion__create_page", {"project": "dev"}), Text("못 만들었습니다")])
     async with runtime(model, toolset) as rt:
         await ask(rt)
         assert any("create_page은 막았다" in m.text for m in model.requests[1].messages)
@@ -262,3 +263,19 @@ async def test_a_call_of_a_tool_the_request_did_not_offer_fails_assert_done_unle
         else:
             with pytest.raises(AssertionError, match="no_such_tool"):
                 model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_scripted_policy_uses_the_validated_arguments() -> None:
+    toolset = notion(policy={
+        "default": {"closed": "no"},
+        "approval": [{"tools": ["create_page"], "remember": {"key": "write:{project}"}}],
+    })
+    model = ScriptedProvider([Call("notion__create_page", {"project": "demo"})])
+    async with runtime(model, toolset) as rt:
+        [question] = (await ask(rt)).interrupts
+        assert question.remember is not None
+        assert question.remember.key == "write:demo"
+        assert question.remember.upto == "thread"
+        assert toolset.calls == []
+    model.assert_done()

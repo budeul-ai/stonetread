@@ -68,6 +68,15 @@ pub(crate) fn refuse(
     })
 }
 
+pub(crate) fn blocked_toolset_message(code: ErrorCode) -> String {
+    let reason = if code == ErrorCode::ToolsetAccountChanged {
+        "the original toolset account or owner changed during takeover"
+    } else {
+        "the original toolset or its policy changed during takeover"
+    };
+    toolset_error(code, reason)
+}
+
 fn toolset_changed() -> Recheck {
     refuse(
         ToolCallStatus::Denied,
@@ -168,6 +177,18 @@ pub(crate) async fn recheck(
     let made_by = asking.and_then(|run| run.agent_snapshot.as_ref());
     let changed_scope = scope_changed(live, exec, asking);
     if exec.runs_on == RunsOn::Toolset {
+        if let Some(code) = live.table.blocked_toolset(&exec.name) {
+            return Ok(refuse(
+                ToolCallStatus::Denied,
+                blocked_toolset_message(code),
+                if code == ErrorCode::ToolsetAccountChanged {
+                    "the account changed since then"
+                } else {
+                    "the toolset policy changed during takeover"
+                },
+                Some(code),
+            ));
+        }
         let Some((toolset, tool)) = split_toolset_tool(&exec.name) else {
             return Ok(toolset_changed());
         };

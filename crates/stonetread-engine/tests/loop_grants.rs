@@ -208,7 +208,7 @@ async fn remember_always_covers_every_thread_of_the_agent() {
 async fn asks_with_grant(grant: NewGrant, scope: &str, requester: &str) -> bool {
     let repo = TestToolset::new("gh", vec![toolset_tool("push", &["repo"])])
         .account("acme-bot")
-        .gate(|_tool, _cx| {
+        .gate(|_tool, _args, _cx| {
             PermissionDecision::approval("push할까요?").remember("gh.push:acme/site")
         });
     let model = ScriptedProvider::new()
@@ -280,7 +280,7 @@ async fn an_offer_to_anyone_covers_other_requesters() {
     let repo = TestToolset::new("gh", vec![toolset_tool("push", &["repo"])])
         .account("jiyoung@acme")
         .owner(person("jiyoung"))
-        .gate(|_tool, _cx| {
+        .gate(|_tool, _args, _cx| {
             PermissionDecision::approval("push할까요?")
                 .remember("gh.push:acme/site")
                 .upto(Remember::Always)
@@ -599,7 +599,7 @@ async fn an_application_grant_for_a_deleted_thread_is_refused() {
 async fn a_changed_account_does_not_match_the_grant() {
     let repo = TestToolset::new("gh", vec![toolset_tool("push", &["repo"])])
         .account("x")
-        .gate(|_tool, _cx| {
+        .gate(|_tool, _args, _cx| {
             PermissionDecision::approval("push할까요?").remember("gh.push:acme/site")
         });
     let model = ScriptedProvider::new().then_call("gh__push", json!({"repo": "acme/site"}));

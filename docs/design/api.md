@@ -172,6 +172,8 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 
 `McpToolset`은 MCP 2026-07-28 서버의 도구를 `그룹__도구` 형태로 제공한다. 앱이 지정한 계정과 인증 정보로 목록을 조회하고 run에서 사용할 정의를 고정한다. 승인 뒤 실행하기 전에 도구가 사라졌거나 입력 스키마·스킬 연결·계정이 달라졌으면 호출을 거절한다. Rust에서는 `mcp` feature를 켠다. Python 클래스는 `stonetread.mcp`에 있다. [McpToolset](../components/mcp.mdx)
 
+`Toolset::gate(&self, tool, arguments, cx)`는 검증된 JSON 인자를 받는다. `ToolsetPolicy::ask()`, `ask_with(approval)`, `closed(reason)`에서 시작해 명시한 `open`·`approval`·`deny` 규칙을 추가할 수 있다. Python의 `policy=`는 같은 정책을 dict로 받는다. `McpToolset::from_config(config)`와 `McpToolset.from_config(data, credentials=f)`로 저장한 연결을 복원한다. [설정과 사용 예제](../components/mcp.mdx)
+
 ## Permission
 
 도구·toolset·앱의 `gate`가 `PermissionDecision`을 반환해 실행 조건을 정한다. 승인이 필요한 호출은 질문을 기록하고 run을 중단한다. 앱이 인증한 사용자의 답을 `answer`에 전달하면 `may_answer`와 질문 상태를 확인하고, 허용된 경우 후속 run에서 호출을 이어간다. `approval`은 사람의 승인 여부를, `idempotent`는 결과를 모를 때 같은 작업을 재시도할 수 있는지를 표현한다. [Permission](../components/permissions.mdx)

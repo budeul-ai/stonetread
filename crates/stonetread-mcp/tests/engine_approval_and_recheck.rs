@@ -162,3 +162,61 @@ async fn an_approved_call_is_not_sent_when_the_tools_schema_changed_before_it_ra
     assert_eq!(server.state.tool_calls(), 0, "nothing reached the server");
     pods.assert_script_used();
 }
+
+#[tokio::test]
+async fn declarative_mcp_grant_is_scoped_to_arguments_and_connection() {
+    use stonetread_core::{Approval, Remember, ToolsetPolicy};
+
+    let server = server().await;
+    let url = server.url.clone();
+    let account = Arc::new(Mutex::new("conn-1"));
+    let current = account.clone();
+    let echo = |text: &str| Reply::call("ext__echo", json!({"text": text}));
+    let model = ScriptedProvider::new()
+        .then(echo("first"))
+        .then(echo("first"))
+        .then(echo("second"))
+        .then_text("done")
+        .then(echo("first"));
+    let pods = Pods::start(1, &model, move || {
+        agent_with(
+            toolset(&url)
+                .account(*current.lock().unwrap())
+                .account_owner(jiyoung())
+                .policy(
+                    ToolsetPolicy::ask()
+                        .approval(["echo"], Approval::new().remember("echo:{text}")),
+                )
+                .build()
+                .unwrap(),
+        )
+    })
+    .await;
+    let t = ExecutionScope::from("t");
+    let first = interrupts(&pods.run_to_end(&t, "minsu").await).remove(0);
+    assert_eq!(first.remember.unwrap().key, "echo:first");
+    let answer = Answer::approve(first.id).remember(Remember::Thread);
+    let resumed = pods
+        .a()
+        .answer(&t, vec![answer], &jiyoung())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let second = interrupts(&resumed).remove(0);
+    assert_eq!(server.state.tool_calls(), 2);
+    assert_eq!(second.remember.unwrap().key, "echo:second");
+    pods.a()
+        .answer(&t, vec![Answer::reject(second.id)], &jiyoung())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    *account.lock().unwrap() = "conn-2";
+    let changed = interrupts(&pods.run_to_end(&t, "minsu").await).remove(0);
+    assert_eq!(changed.account.as_deref(), Some("conn-2"));
+    assert_eq!(server.state.tool_calls(), 2);
+    pods.assert_script_used();
+}

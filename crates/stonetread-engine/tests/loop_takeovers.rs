@@ -571,3 +571,85 @@ async fn local_target_change_on_takeover_never_retries_an_unknown_call_elsewhere
     assert_empty(&model.requests()[1].request.tools);
     model.assert_done();
 }
+
+crate::both!(remote_takeover_requires_the_same_account_owner_and_policy);
+async fn remote_takeover_requires_the_same_account_owner_and_policy(backend: Backend) {
+    use stonetread_core::ToolsetPolicy;
+    use support::toolset::{TestToolset, toolset_tool};
+
+    for change in ["account", "owner", "policy"] {
+        let (other, unrelated) = counting("other");
+        let make = |changed| {
+            let label = if changed && change == "account" {
+                "conn-2"
+            } else {
+                "conn-1"
+            };
+            let owner = if changed && change == "owner" {
+                "new"
+            } else {
+                "original"
+            };
+            let mut policy = ToolsetPolicy::closed("restricted").open(["save"]);
+            if changed && change == "policy" {
+                policy = policy.trust_read_only_hint();
+            }
+            let remote = TestToolset::new("docs", vec![toolset_tool("save", &[])])
+                .account(label)
+                .owner(person(owner))
+                .policy(policy);
+            (
+                agent("a")
+                    .tool(other.clone())
+                    .toolset(remote.clone())
+                    .build()
+                    .unwrap(),
+                remote,
+            )
+        };
+        let (original, before) = make(false);
+        let resolver = TestResolver::with(vec![original]);
+        let model = ScriptedProvider::new()
+            .then_call("docs__save", json!({}))
+            .then(
+                Reply::call("docs__save", json!({}))
+                    .and_call("other", json!({}))
+                    .allow_unoffered(),
+            )
+            .then_text("done");
+        let Some(h) =
+            Harness::agents_on(backend, 2, Parts::new(&model).resolver(resolver.clone())).await
+        else {
+            return;
+        };
+        let t = thread("t");
+        let hold = h.a().store.hold_next("start_tool_calls");
+        let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        hold.entered().await;
+        let (next, after) = make(true);
+        resolver.set(vec![next]);
+        take_over(&h, 0, 1).await;
+        hold.release();
+        run.wait().await.unwrap();
+        assert_eq!(
+            (before.calls().len(), after.calls().len(), unrelated.get()),
+            (0, 0, 1)
+        );
+        let calls = calls_named(&h, &t, "docs__save").await;
+        let code = if change == "policy" {
+            "TOOLSET_TOOL_CHANGED"
+        } else {
+            "TOOLSET_ACCOUNT_CHANGED"
+        };
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call.status, ToolCallStatus::Denied, "{change}");
+            assert!(call.error.unwrap().contains(code), "{change}");
+        }
+        for request in model.requests().iter().skip(1) {
+            assert_eq!(request.request.tools.len(), 1);
+            assert_eq!(request.request.tools[0].name, "other");
+        }
+        model.assert_done();
+    }
+}

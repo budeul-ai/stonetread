@@ -17,7 +17,7 @@ async def main() -> None:
         "calendar",
         tools={"next_slot": "다음 빈 시간 조회", "book_slot": "회의실 예약"},
         results={"next_slot": "14:30–15:00", "book_slot": "예약 완료"},
-        gate=lambda tool, ctx: (
+        gate=lambda tool, _arguments, ctx: (
             PermissionDecision.open() if tool.name == "next_slot"
             else PermissionDecision.approval("회의실을 예약할까요?")
         ),
