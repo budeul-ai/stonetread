@@ -23,6 +23,7 @@
 | 인자별 동의 | gate 함수에서 키 문자열 조립 | `remember = "github.push:{repo}"` |
 | 로컬 그룹의 기본 정책 | 메서드마다 반복 | `#[toolset(.., approval(..))]` |
 | MCP 도구별 정책 | 이름으로 분기하는 closure. 인자를 못 봄 | `ToolsetPolicy` 데이터. gate가 인자를 받음 |
+| 사용자별 MCP 연결 | 앱이 정한 구조체를 빌더 호출로 옮김 | `McpToolsetConfig`를 저장하고 `McpToolset::from_config` |
 | Agent의 정책 목록 | 볼 수 없음 | `Agent::permissions()` |
 | 선언 누락 방지 | 없음 | `require_declared_permissions()` |
 | Skill 사용 승인 | 불가 | `Skill`의 `approval(..)` |
@@ -151,7 +152,7 @@ impl Issues {
 
 멤버가 `open`, `approval`, `gate` 중 하나라도 선언하면 그룹 기본값을 적용하지 않는다. 빌더는 `ToolGroup::approval(Approval)`이다. 그룹에서 `remember`만 쓰면 키는 멤버마다 공개 이름(`issues__close`)이다.
 
-## 2. Toolset 정책 {#toolset-policy}
+## 2. Toolset 정책과 MCP 연결 설정 {#toolset-policy}
 
 ### gate가 인자를 받는다
 
@@ -221,7 +222,84 @@ fn gate(&self, tool: &ToolsetTool, arguments: &Value, cx: &ToolContext) -> Permi
 }
 ```
 
-필드 이름은 Rust 빌더와 맞춘다. 구현에서 형태가 달라지면 이 예를 고친다.
+필드 이름은 Rust 빌더와 맞춘다. 구현에서 형태가 달라지면 이 예를 고친다. 정책뿐 아니라 연결 전체를 저장하려면 아래 `McpToolsetConfig`를 쓴다.
+
+### MCP 연결 설정 `McpToolsetConfig` {#mcp-config}
+
+사용자가 연결한 MCP 서버 목록은 앱 DB에 있는 데이터다. 지금은 앱마다 테이블 구조를 정하고 `AgentResolver`에서 빌더 호출로 잇는다. `McpToolsetConfig`는 빌더가 받는 설정 가운데 **함수가 아닌 것 전부**를 담는 직렬화 값이다. `stonetread-mcp`에 둔다.
+
+매크로로 만들지 않는다. MCP 도구의 이름·설명·스키마는 서버가 주므로 소스 코드에서 뽑아낼 것이 없다. 실행 중에 정해지는 연결은 데이터로 선언한다.
+
+```rust
+// 지금: 앱이 정한 구조체를 빌더 호출로 옮긴다
+let row = db.mcp_connection(user, "notion").await?;
+let notion = McpToolset::http(&row.name, &row.url)
+    .account(&row.account)
+    .account_owner(Author::new(&row.owner))
+    .tools(row.tools.clone())
+    .credentials(move |request| tokens.fetch(request))
+    .gate(/* 저장한 규칙을 해석하는 앱 코드 */)
+    .build()?;
+
+// 제안 API
+let config: McpToolsetConfig = db.mcp_connection(user, "notion").await?;
+let notion = McpToolset::from_config(config)
+    .credentials(move |request| tokens.fetch(request))   // 토큰과 함수는 코드에 남는다
+    .build()?;
+```
+
+| 필드 | 뜻 | 생략하면 |
+| --- | --- | --- |
+| `name` | 모델이 보는 접두사. 도구는 `{name}__{tool}`로 보인다. | 필수 |
+| `url` | 서버 주소. http 또는 https | 필수 |
+| `account` | 계정 이름표. 승인 질문과 Grant에 쓰인다. | 계정 없음 |
+| `account_owner` | 이 계정의 호출을 승인할 사람 | 요청자가 승인 |
+| `tools` | 노출할 도구의 원래 이름 | 서버 목록의 앞 64개. 빈 목록은 0개 |
+| `idempotent` | 결과를 모를 때 한 번 다시 실행해도 되는 도구 | 없음 |
+| `policy` | [`ToolsetPolicy`](#toolset-policy) | `ToolsetPolicy::ask()` |
+| `timeout` | 자격 증명 함수, 연결 시작, 목록 한 페이지, 호출 하나의 시간 제한 | 30초 |
+| `headers` | 고정 헤더. 비밀은 넣을 수 없다. | 없음 |
+| `client_info` | 서버에 알리는 클라이언트 이름과 버전 | `mcp-client`, `0` |
+
+담지 않는 것은 둘이다.
+
+- **토큰.** 지금처럼 `.credentials(f)`로만 준다. 프레임워크가 토큰을 저장하지 않는다는 규칙을 유지한다. `headers`에 `Authorization`이나 쿠키를 넣으면 지금의 고정 헤더 검사로 `build()`가 실패한다.
+- **gate 함수.** 필요하면 `from_config` 뒤에 `.gate(f)`를 붙인다. 설정에 `policy`가 있는데 `.gate(f)`도 주면 `build()`가 실패한다.
+
+API는 셋이다.
+
+- `McpToolset::from_config(config)`는 빌더를 돌려준다. 검사는 `build()`가 한다. 빌더로 직접 만든 Toolset과 같은 검사를 지나고 같은 오류를 낸다.
+- `McpToolsetConfig::validate()`는 연결을 만들지 않고 형식만 검사한다. 설정 화면이 저장하기 전에 부른다. 이름 규칙, 주소 형식, 금지 헤더, 0인 시간 제한, 빈 클라이언트 이름, 정책 규칙을 본다. 자격 증명 함수에 계정 이름표가 필요하다는 검사는 함수를 붙인 뒤 `build()`에서 한다.
+- Python은 `McpToolset.from_config(data, credentials=f)`다. `data`는 JSON으로 바꿀 수 있는 dict이고 해석과 검사는 Rust가 한다.
+
+같은 설정으로 만든 Toolset은 빌더로 만든 것과 같다. 연결과 목록 캐시를 공유하는 조건(주소, 고정 헤더, 계정 이름표, 자격 증명 지문)도 그대로다.
+
+**적용 시점.** 저장한 설정을 바꾸면 다음 run부터 적용된다. run은 시작할 때 도구 목록과 계정을 스냅샷에 고정한다. 승인을 기다리던 호출은 지금처럼 계정과 도구 정의를 다시 대조하고, 계정 이름표가 바뀌었으면 `TOOLSET_ACCOUNT_CHANGED`로 막는다.
+
+**앱이 지킬 것.** 이 값은 사용자가 입력한 내용에서 만들어질 수 있다.
+
+- 어떤 주소를 허용할지는 앱이 정한다. 프레임워크는 http(s) 형식만 본다. 사용자가 주소를 입력하는 앱은 내부망 주소를 저장하기 전에 걸러야 한다.
+- `account`와 `account_owner`는 앱이 인증한 값으로 채운다. `account_owner`가 승인할 사람을 정하므로 사용자가 보낸 값을 그대로 저장하지 않는다.
+- `policy`를 누가 고칠 수 있는지 앱이 정한다.
+
+```json
+{
+  "name": "notion",
+  "url": "https://mcp.example.com/mcp",
+  "account": "jiyoung@example.com",
+  "account_owner": { "id": "user:jiyoung" },
+  "tools": ["search", "fetch", "create_page"],
+  "idempotent": ["search", "fetch"],
+  "policy": {
+    "default": "ask",
+    "open": ["search", "fetch"],
+    "approval": [{ "tools": ["create_page"], "remember": { "key": "notion.write" } }]
+  },
+  "timeout": 30000
+}
+```
+
+기간은 기존 값들처럼 밀리초 정수로 쓴다. 구현에서 형태가 달라지면 이 예를 고친다.
 
 ## 3. 정책 목록과 엄격 모드 {#visibility}
 
@@ -286,6 +364,7 @@ Skill::from_dir("skills/refund-policy")?
 | 계정과 실행 대상의 변경 감지, 호출 기록 | 외부 계정 연결과 토큰 저장·갱신 |
 | 선언형 정책 값, 매크로, 정책 목록, 엄격 모드 | 등록할 MCP 서버와 Skill 출처, 동의 키 설계, 승인 화면 |
 | `ToolsetPolicy`의 형식과 검사 | 저장한 `ToolsetPolicy`를 누가 고칠 수 있는가 |
+| `McpToolsetConfig`의 형식과 검사 | 허용할 서버 주소, `account`와 `account_owner` 값의 출처 |
 
 기준은 하나다. 프레임워크는 사람을 식별자 문자열로만 안다. 역할과 조직을 모르므로 그에 따른 판단과 관리자 정책의 저장은 앱이 맡는다.
 
@@ -314,17 +393,25 @@ Skill::from_dir("skills/refund-policy")?
 - AG-UI interrupt와 스냅샷에 `upto`가 실린다.
 - Rust와 Python이 같은 질문과 같은 지문을 만든다.
 
-### 2단계: Toolset 정책
+### 2단계: Toolset 정책과 MCP 연결 설정
 
 | 바꿀 곳 | 내용 |
 | --- | --- |
 | `crates/stonetread-core/src/toolset.rs` | `Toolset::gate`에 인자 추가, `ToolsetPolicy`와 평가 함수 |
 | `crates/stonetread-engine/src/tools/authorization.rs` | gate 호출에 검증한 인자 전달 |
-| `crates/stonetread-mcp/src/toolset.rs` | `.policy(..)`, `build()` 검사 |
+| `crates/stonetread-mcp/src/toolset.rs` | `.policy(..)`, `build()` 검사, `McpToolsetConfig`, `McpToolset::from_config`, `McpToolsetConfig::validate` |
 | `crates/stonetread/src/testing/toolset.rs`, `crates/stonetread-engine/tests/support/toolset.rs` | 시그니처, `.policy(..)` |
-| `crates/stonetread-py/src/toolset.rs`와 Python 공개 API | `gate=(tool, arguments, ctx)`, `policy=` |
+| `crates/stonetread-py/src/toolset.rs`와 Python 공개 API | `gate=(tool, arguments, ctx)`, `policy=`, `McpToolset.from_config` |
 
-확인할 동작: 규칙별 결과, 평가 순서, `build()` 검사 넷, 목록에 없는 이름의 경고, 인자별 키로 기억한 MCP 호출, JSON 왕복, 계정이 바뀐 뒤 기억한 동의가 맞지 않는 기존 동작.
+확인할 동작:
+
+- `ToolsetPolicy`: 규칙별 결과, 평가 순서, `build()` 검사 셋(이름 중복, `.tools` 밖의 이름, `.gate`와 함께 지정), 목록에 없는 이름의 경고, JSON 왕복.
+- 인자별 키로 기억한 MCP 호출. 계정이 바뀐 뒤에는 기억한 동의가 맞지 않는 기존 동작.
+- `McpToolsetConfig`: JSON 왕복. 같은 내용을 빌더로 만든 Toolset과 `from_config`로 만든 Toolset이 같은 도구 목록·질문·호출을 낸다.
+- `validate()`와 `build()`가 잘못된 이름, 주소, 금지 헤더, 0인 시간 제한, 정책 규칙 위반에 같은 오류를 낸다.
+- 설정에 `policy`가 있는데 `.gate(f)`를 붙이면 실패한다. 계정 이름표 없이 `.credentials(f)`를 붙이면 실패한다.
+- 설정을 바꾼 뒤 시작한 run에 새 설정이 적용되고, 승인을 기다리던 호출은 계정이 바뀌었으면 `TOOLSET_ACCOUNT_CHANGED`로 막힌다.
+- Python의 `from_config`가 같은 검사와 같은 오류를 낸다.
 
 ### 3단계: 정책 목록과 엄격 모드
 
