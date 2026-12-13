@@ -85,3 +85,7 @@ for run in report.runs:
 - 요청의 `threadId`는 `thread`와 일치해야 한다. 재시도할 때는 `runId`, 입력 ID와 실행 옵션을 유지한다. 선행 Run을 기다리려면 `AguiRunOptions(starts_after=run_id)`를 사용한다. 승인에 대한 답만 보내면 원래 설정으로 이어 간다.
 - `ThreadUsage.usage`는 해당 요청자의 보관된 대화 실행, 동기 자식 실행과 비동기 작업 실행의 확정 사용량을 합친다. 아직 합계가 저장되지 않은 `RunUsage.usage`는 `None`이다. 독립 업무가 진행 중이면 대화 구독이 종료돼도 `ThreadUsage.active`는 참일 수 있다.
 - `await rt.task_usage(thread, task.id, by=owner)`의 `usage`는 해당 업무 자체의 사용량이고 `subtree_usage`는 하위 업무까지 합친 값이다. 부모와 자식의 `subtree_usage`를 더하면 중복 집계된다. 다른 사용자 소유의 작업과 없는 작업은 모두 `InvalidArgumentError`를 돌려준다.
+
+## 라이선스
+
+StoneTread의 Python 바인딩과 Rust SDK에는 [Apache License 2.0](LICENSE)이 적용된다.

@@ -75,3 +75,8 @@ cargo test --locked -p stonetread-store --test mysql_upgrade
 
 PR에서는 [CI](.github/workflows/ci.yml)가 Store와 나머지 Rust 테스트를 병렬로 실행한다.
 간헐적인 동시성 문제는 [Soak](.github/workflows/soak.yml)에서 수동으로 반복 검증할 수 있다.
+
+## 라이선스
+
+StoneTread의 Rust SDK와 Python 바인딩은 [Apache License 2.0](LICENSE)으로 배포한다.
+외부 의존성에는 각 프로젝트의 라이선스가 적용된다.

@@ -7,6 +7,8 @@ name = "stonetread"
 version = "0.1.0"
 description = "StoneTread: an agent platform framework (Python bindings)."
 requires-python = ">=3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 # The package imports nothing outside the standard library.
 dependencies = []
 
