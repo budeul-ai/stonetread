@@ -1,10 +1,22 @@
 {
-  "python": {
-    "command": "uv run --locked python python/quickstart-stream.py",
-    "stdout": "\n\n[도구: weather]\n서울은 맑고 12도입니다.\n"
+  "32000": {
+    "python": {
+      "command": "uv run --locked python python/shipping.py 32000",
+      "stdout": "32,000원 주문 시 배송비는?\nshipping_fee(32000) → 3,000원\n배송비는 3,000원입니다.\n"
+    },
+    "rust": {
+      "command": "cargo run --quiet --locked --bin shipping -- 32000",
+      "stdout": "32,000원 주문 시 배송비는?\nshipping_fee(32000) → 3,000원\n배송비는 3,000원입니다.\n"
+    }
   },
-  "rust": {
-    "command": "cargo run --quiet --locked --bin quickstart-stream",
-    "stdout": "\n\n[도구: weather]\n서울은 맑고 12도입니다.\n"
+  "50000": {
+    "python": {
+      "command": "uv run --locked python python/shipping.py 50000",
+      "stdout": "50,000원 주문 시 배송비는?\nshipping_fee(50000) → 무료\n배송비는 무료입니다.\n"
+    },
+    "rust": {
+      "command": "cargo run --quiet --locked --bin shipping -- 50000",
+      "stdout": "50,000원 주문 시 배송비는?\nshipping_fee(50000) → 무료\n배송비는 무료입니다.\n"
+    }
   }
 }

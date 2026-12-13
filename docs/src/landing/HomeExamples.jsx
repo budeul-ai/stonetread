@@ -1,15 +1,10 @@
 import React from 'react';
 import Link from '@docusaurus/Link';
 import CodeBlock from '@theme/CodeBlock';
-import Tabs from '@theme/Tabs';
-import TabItem from '@theme/TabItem';
-import streamPython from '../../../examples/handbook/python/quickstart-stream.py?handbook-source';
-import streamRust from '../../../examples/handbook/src/bin/quickstart-stream.rs?handbook-source';
 import standalone from '../../../examples/handbook/src/bin/runtime-standalone.rs?handbook-source';
 import streaming from '../../../examples/handbook/python/streaming-server.py?handbook-source';
 import booking from '../../../examples/room-booking/app.py?handbook-source';
 import trace from './room-trace.json';
-import QuickstartTerminal from './QuickstartTerminal';
 import styles from './home.module.css';
 
 // Select complete lines from the runnable program. A renamed boundary fails
@@ -22,30 +17,6 @@ function excerpt(source, first, last = first) {
   const selected = lines.slice(start, end + 1);
   const indent = Math.min(...selected.filter(line => line.trim()).map(line => line.length - line.trimStart().length));
   return selected.map(line => line.slice(indent)).join('\n');
-}
-
-const python = excerpt(streamPython, 'thread = "thread-1"', 'await runtime.run(');
-const rust = [
-  excerpt(streamRust, 'let thread = ThreadId::generate()', '.await?;'),
-  excerpt(streamRust, 'runtime', '.await?;'),
-].join('\n');
-
-export function FirstRun() {
-  return <div className={styles.editor} aria-label="날씨 에이전트의 첫 실행">
-    <Tabs groupId="sdk-language" defaultValue="python" lazy>
-      {[['python', 'Python', 'quickstart-stream.py', python], ['rust', 'Rust', 'quickstart-stream.rs', rust]]
-        .map(([language, label, filename, source]) =>
-          <TabItem key={language} value={language} label={label}>
-            <Link className={styles.filename} to="/examples/quickstart#나오는-대로-받기"
-              aria-label={filename + ' 전체 예제'}>{filename}</Link>
-            <QuickstartTerminal language={language}/>
-            <div className={styles.runSource}>
-              <div className={styles.sourceLabel}>구독과 실행</div>
-              <CodeBlock language={language}>{source}</CodeBlock>
-            </div>
-          </TabItem>)}
-    </Tabs>
-  </div>;
 }
 
 export const chapters = [
@@ -77,7 +48,7 @@ export function BookingChapter({chapter}) {
     <header><span className={styles.apiName}>{chapter.api}</span><h3>{chapter.title}</h3></header>
     <p>{chapter.text}</p>
     <div className={styles.excerpt}>
-      <CodeBlock language="python">{chapter.code}</CodeBlock>
+      <CodeBlock title="app.py" showLineNumbers language="python">{chapter.code}</CodeBlock>
       <div className={styles.observation}><span>{chapter.resultLabel}</span><samp>{chapter.result}</samp></div>
       {chapter.alternative && <div className={styles.observation}><span>거절 시</span><samp>{chapter.alternative}</samp></div>}
     </div>
@@ -103,7 +74,7 @@ export function MoreExamples() {
     <div className={styles.patterns}>{patterns.map(pattern => <article key={pattern.path}>
       <span className={styles.apiName}>{pattern.label}</span>
       <h3><Link to={pattern.path}>{pattern.title}</Link></h3><p>{pattern.text}</p>
-      <div className={styles.excerpt}><CodeBlock language={pattern.language}>{pattern.code}</CodeBlock></div>
+      <div className={styles.excerpt}><CodeBlock title={pattern.language === 'rust' ? 'runtime-standalone.rs' : 'streaming-server.py'} showLineNumbers language={pattern.language}>{pattern.code}</CodeBlock></div>
     </article>)}</div>
   </section>;
 }

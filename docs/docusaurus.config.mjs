@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { themes } from 'prism-react-renderer';
 import { visit } from 'unist-util-visit';
 import sdkTabs from './src/sdk-tabs.mjs';
@@ -39,7 +40,11 @@ const config = {
   plugins: [quickstartPlugin, () => ({
     name: 'handbook-source',
     configureWebpack: () => ({
-      module: { rules: [{ resourceQuery: /^\?handbook-source$/, type: 'asset/source' }] },
+      module: { rules: [
+        { resourceQuery: /^\?handbook-source$/, type: 'asset/source' },
+        { resourceQuery: /^\?home-code$/, type: 'json',
+          loader: fileURLToPath(new URL('./scripts/source-loader.cjs', import.meta.url)) },
+      ] },
     }),
   })],
   presets: [

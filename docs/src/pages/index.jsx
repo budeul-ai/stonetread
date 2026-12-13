@@ -5,9 +5,9 @@ import useIsBrowser from '@docusaurus/useIsBrowser';
 import {useHistory, useLocation} from '@docusaurus/router';
 import Layout from '@theme/Layout';
 import RuntimeDiagram from '../landing/RuntimeDiagram';
-import RuntimeTheater from '../landing/RuntimeTheater';
+import ShippingDemo from '../landing/ShippingDemo';
 import {scenes} from '../landing/runtime-flow';
-import {FirstRun, BookingChapter, chapters, MoreExamples} from '../landing/HomeExamples';
+import {BookingChapter, chapters, MoreExamples} from '../landing/HomeExamples';
 import styles from '../landing/home.module.css';
 
 const guideAnchors = ['시작하기', '앱으로-따라가기', '자주-쓰는-용어', '문서-사이트-실행'];
@@ -69,20 +69,17 @@ export default function Home() {
       history.replace({pathname: guidePath, hash, search});
     }
   }, [guidePath, hash, history, search]);
-  return <Layout title="Agent Platform Framework" description="StoneTread의 Rust·Python SDK로 에이전트를 실행하고, 도구 호출과 사람의 승인을 연결하는 코드 예제.">
+  return <Layout title="Rust와 Python을 위한 에이전트 프레임워크" description="StoneTread의 Rust·Python SDK로 에이전트를 실행하고, 도구 호출과 사람의 승인을 연결하는 코드 예제.">
     <main className={styles.home}>
-      <section className={styles.heroBand} aria-labelledby="stone-title"><div className={styles.hero}>
+      <section className={styles.heroBand} aria-labelledby="stone-title"><ShippingDemo>
         <div className={styles.intro}>
-          <p className={styles.kicker}>Rust / Python SDK</p>
           <h1 id="stone-title">StoneTread</h1>
-          <p className={styles.lead}>Agent Platform Framework</p>
-          <p className={styles.summary}>서울 날씨를 물으면 모델이 도구를 고르고, 엔진이 실행 결과를 받아 답을 보냅니다. 하나의 요청을 따라 StoneTread의 실행 구조를 살펴보세요.</p>
+          <p className={styles.lead}>Rust와 Python을 위한 에이전트 프레임워크</p>
+          <p className={styles.summary}>에이전트가 질문에 맞는 함수를 호출하고 결과를 답변에 담습니다. 주문 금액을 바꿔 5만 원부터 무료 배송이 적용되는지 확인해 보세요.</p>
           <div className={styles.links}><Link className={styles.primary} to="/examples/quickstart">빠른 시작</Link>
             <Link className={styles.textLink} to="/guide">문서 가이드</Link></div>
         </div>
-        <RuntimeTheater/>
-      </div>
-      <div className={styles.heroRun} id="quickstart"><FirstRun/></div>
+      </ShippingDemo>
       </section>
       <div className={styles.content}>
         <BookingGuide/>
