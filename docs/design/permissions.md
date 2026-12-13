@@ -32,7 +32,7 @@ Skill에 `approval`을 선언하면 처음 본문을 읽을 때 Runtime gate와 
 
 ### 선언 누락 확인
 
-`Agent::permissions()`는 로컬 도구와 그룹, 원격 이름 규칙과 기본값을 조회한다. `Custom`은 사용자 gate, `Undeclared`는 명시적인 판단이 없는 로컬 도구다. 엄격 모드는 고정 등록과 동적 구성 모두에서 누락을 검사한다. 인계받는 워커는 원래 스냅샷의 도구만 검사한다. [예제와 적용 범위](../components/agents.mdx#declared-permissions)
+`Agent::permissions()`는 로컬 도구와 그룹, 원격 이름 규칙과 기본값, Skill 읽기 승인을 조회한다. `Custom`은 사용자 gate, `Undeclared`는 명시적인 판단이 없는 로컬 도구다. 엄격 모드는 고정 등록과 동적 구성 모두에서 누락을 검사한다. 인계받는 워커는 원래 스냅샷의 도구만 검사한다. [예제와 적용 범위](../components/agents.mdx#declared-permissions)
 
 ### 승인은 저장된 호출 하나에 붙고, 실행 직전에 다시 본다 (Q3)
 

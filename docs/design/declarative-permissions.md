@@ -48,9 +48,10 @@ description: 도구 실행 권한, 승인 응답자, 사용자 동의와 외부 
 앱이 제공하는 `push_branch` 함수로 저장소에 변경 사항을 올리는 예다. `repo`가 `acme/site`이면 `github.push.v1:acme/site`로 동의를 제안한다. 질문의 응답 기한은 10분이다. 사용자는 이번만 허용하거나, 이 대화 또는 모든 대화에서 최대 30일 동안 허용할 수 있다.
 
 ```rust
-// 현재 gate 함수의 반환값
+// 사용자 gate에서도 같은 상한과 유효기간을 명시한다.
 PermissionDecision::approval("이 저장소에 변경 사항을 올릴까요?")
     .remember(format!("github.push.v1:{}", args.repo))
+    .upto(Remember::Always)
     .remember_expires_in(Duration::from_hours(24 * 30))
     .expires_in(Duration::from_mins(10))
 ```
