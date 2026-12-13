@@ -50,6 +50,7 @@ pnpm -C docs start
 ```sh
 export DOCS_URL=https://budeul-ai.github.io/stonetread/
 pnpm -C docs build
+python3 docs/scripts/check-pages.py
 pnpm -C docs serve
 ```
 
