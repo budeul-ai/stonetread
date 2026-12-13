@@ -44,14 +44,12 @@ function SourceFile({file, amount}) {
   const [expanded, setExpanded] = useState(false);
   const {language, path, lines} = file;
   const source = lines.map(line => line.map(([text]) => text).join(''));
-  const start = source.findIndex(line => line.startsWith(language === 'python' ? '@tool' : '///'));
   const end = source.findIndex(line => line.trimStart().startsWith(
     language === 'python' ? 'agent = Agent(' : '.build()?;'
   ));
-  if (start < 0 || end < start) throw new Error('Missing shipping example boundary in ' + path);
-  const offset = expanded ? 0 : start;
   const toolEnd = source.findIndex(line => line.startsWith(language === 'python' ? 'async def main' : '#[tokio::main]'));
-  const visible = expanded ? lines : lines.slice(start, end + 1);
+  if (toolEnd < 0 || end <= toolEnd) throw new Error('Missing shipping example boundary in ' + path);
+  const visible = expanded ? lines : lines.slice(0, end + 1);
   const command = transcripts[amount][language].command;
   const fee = JSON.stringify(shippingFee(amount, language));
   function tokenClass(text, line) {
@@ -67,9 +65,9 @@ function SourceFile({file, amount}) {
       </div>
       <pre className={styles.code} tabIndex={0} aria-label={path}><code>
         {visible.map((line, i) =>
-          <span className={styles.line} key={offset + i} data-number={offset + i + 1}>
+          <span className={styles.line} key={i} data-number={i + 1}>
             <span>{line.map(([text, color], j) => <span key={j} style={{color}}
-              className={tokenClass(text, offset + i)}>{text}</span>)}{'\n'}</span>
+              className={tokenClass(text, i)}>{text}</span>)}{'\n'}</span>
           </span>)}
       </code></pre>
       <button type="button" className={styles.expand} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
