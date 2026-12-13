@@ -60,6 +60,8 @@ function BookingGuide() {
   </section>;
 }
 
+const introduction = '실시간 대화부터 여러 에이전트가 협업하는 장기 작업까지, 하나의 실행 모델로 AI 애플리케이션을 만들 수 있습니다.';
+
 export default function Home() {
   const history = useHistory();
   const {hash, search} = useLocation();
@@ -70,14 +72,14 @@ export default function Home() {
       history.replace({pathname: guidePath, hash, search});
     }
   }, [guidePath, hash, history, search]);
-  return <Layout title="Rust와 Python을 위한 에이전트 프레임워크" description="StoneTread의 Rust·Python SDK로 에이전트를 실행하고, 도구 호출과 사람의 승인을 연결하는 코드 예제.">
+  return <Layout title="Rust와 Python을 위한 에이전트 프레임워크" description={introduction}>
     <main className={styles.home}>
       <section className={styles.heroBand} aria-labelledby="stone-title">
         <div className={styles.hero}>
           <div className={styles.intro}>
             <h1 id="stone-title">StoneTread</h1>
             <p className={styles.lead}>Rust와 Python을 위한 에이전트 프레임워크</p>
-            <p className={styles.summary}>에이전트 간 작업 위임과 도구별 승인 조건을 코드로 정의합니다. 실행 기록을 MySQL에 저장하면 다른 서버가 중단된 작업을 이어받을 수 있습니다.</p>
+            <p className={styles.summary}>{introduction}</p>
             <div className={styles.links}><Link className={styles.primary} to="/examples/quickstart">빠른 시작</Link>
               <Link className={styles.textLink} to="/guide">문서 가이드</Link></div>
           </div>
