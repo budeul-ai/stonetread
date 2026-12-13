@@ -897,20 +897,7 @@ impl McpToolset {
                 Err(failure) => return Err(failure),
             };
             match answer {
-                Answer::Result(result) => {
-                    return match *result {
-                        ServerResult::CallToolResult(result) => {
-                            Ok(render(&result, MAX_RESULT_BYTES))
-                        }
-                        // The server says the work started, and this client cannot
-                        // read its result: unknown, not failed.
-                        ServerResult::CreateTaskResult(_) => Err(Failure::Unknown(
-                            "the tool server started the work as a long-running task, whose result this client cannot read"
-                                .into(),
-                        )),
-                        other => Ok(not_a_result(&other)),
-                    };
-                }
+                Answer::Result(result) => return call_result(*result),
                 // The call ran, and its result cannot be read.
                 Answer::TooLarge => {
                     return Ok(ToolsetOutput::new(
@@ -939,7 +926,9 @@ impl McpToolset {
                     if error.code == ErrorCode::INVALID_PARAMS
                         || error.code == ErrorCode::METHOD_NOT_FOUND =>
                 {
-                    return self.gone_or_refused(&key, &conn, &call.tool, &error).await;
+                    return self
+                        .gone_or_refused(cx, &key, &conn, &call.tool, &error)
+                        .await;
                 }
                 // The server answered; the model reads the error.
                 Answer::Rpc(error) => return Ok(rpc_error_output(&error)),
@@ -952,22 +941,32 @@ impl McpToolset {
     /// server's error.
     async fn gone_or_refused(
         &self,
+        cx: &ToolContext,
         key: &ClientKey,
         conn: &Conn,
         tool: &str,
         error: &ErrorData,
     ) -> std::result::Result<ToolsetOutput, Failure> {
-        let still_there = match self.read_list(key, conn, Some(tool)).await {
-            Ok((_, saw)) => saw,
-            // The list cannot be read now; do not claim the tool is gone.
-            Err(_) => true,
-        };
-        if still_there {
-            return Ok(rpc_error_output(error));
+        // Only a complete list can establish removal. A cancelled or failed
+        // refresh leaves the original RPC refusal as the call's result.
+        if let Ok((_, false)) = until_stopped(cx, self.read_list(key, conn, Some(tool))).await {
+            return Err(Failure::ToolGone(format!(
+                "the tool server no longer has the tool {tool}"
+            )));
         }
-        Err(Failure::ToolGone(format!(
-            "the tool server no longer has the tool {tool}"
-        )))
+        Ok(rpc_error_output(error))
+    }
+}
+
+fn call_result(result: ServerResult) -> std::result::Result<ToolsetOutput, Failure> {
+    match result {
+        ServerResult::CallToolResult(result) => Ok(render(&result, MAX_RESULT_BYTES)),
+        // The server started a task whose final result this client cannot retrieve.
+        ServerResult::CreateTaskResult(_) => Err(Failure::Unknown(
+            "the tool server started the work as a long-running task, whose result this client cannot read"
+                .into(),
+        )),
+        other => Ok(not_a_result(&other)),
     }
 }
 

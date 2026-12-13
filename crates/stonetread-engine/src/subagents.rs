@@ -205,7 +205,7 @@ pub(crate) async fn park(live: &mut Live, delegations: Vec<Delegation>) -> Resul
                 run_id: child.clone(),
                 description: subagent.description.clone(),
                 message: message.clone(),
-                steps: live.inherited_steps.saturating_add(live.steps),
+                steps: live.progress.counted_steps(),
             },
             delegation.exec.requested_by.as_ref(),
             subagent.timeout(),
@@ -227,8 +227,8 @@ pub(crate) async fn park(live: &mut Live, delegations: Vec<Delegation>) -> Resul
         });
     }
     live.owned.port.park_subagents(questions, events).await?;
-    live.delegated = true;
-    live.parked.extend(
+    live.delegation.delegated = true;
+    live.delegation.parked.extend(
         children
             .iter()
             .map(|child| (child.run.clone(), child.subagent.key.clone())),
@@ -268,7 +268,7 @@ pub(crate) async fn resume(live: &mut Live) -> Result<(), Exit> {
     if questions.is_empty() {
         return Ok(());
     }
-    live.delegated = true;
+    live.delegation.delegated = true;
     let waiting: Vec<&QuestionRecord> = questions
         .iter()
         .filter(|question| question.status == QuestionStatus::Pending)
@@ -375,7 +375,7 @@ async fn admit_one(
                     scope,
                     live.key(),
                     &live.owned.record.run_id,
-                    live.boundary,
+                    live.progress.boundary(),
                     child.seq,
                 )
             })
@@ -785,7 +785,7 @@ pub(crate) async fn carry(live: &mut Live) -> Result<(), Exit> {
     let Some(questions) = carried(live).await? else {
         return Ok(());
     };
-    live.inherited_steps = questions
+    live.progress.inherited_steps = questions
         .iter()
         .filter_map(|question| question.body.subagent.as_ref())
         .map(|task| task.steps)
@@ -808,13 +808,7 @@ async fn carried(live: &Live) -> Result<Option<Vec<QuestionRecord>>, Exit> {
     if questions.is_empty() {
         return Ok(None);
     }
-    // The runs of the agent in the order they were made (core RD3).
-    let runs = RunQuery::new(&scope).agent(live.key().clone());
-    let first = read(|| live.store().runs(&runs))
-        .await?
-        .into_iter()
-        .find(|run| run.continues.as_ref() == Some(&asking))
-        .map(|run| run.run_id);
+    let first = read(|| live.store().first_continuation(&scope, live.key(), &asking)).await?;
     Ok((first.as_ref() == Some(&live.owned.record.run_id)).then_some(questions))
 }
 

@@ -6,9 +6,9 @@ use std::fmt::Write as _;
 use sqlx::{AssertSqlSafe, MySqlConnection, Row};
 use stonetread_core::{
     AgentKey, CompactionRecord, Error, ErrorCode, ExecutionScope, MessageQuery, ModelCallRecord,
-    QuestionQuery, QuestionRecord, Role, RunQuery, RunRecord, RunRef, RunSummary, RunSummaryQuery,
-    RunsOn, StoredConversation, StoredEvent, StoredMessage, ThreadHead, ThreadRecord, ToolCall,
-    ToolCallQuery, ToolCallRecord, split_toolset_tool,
+    QuestionQuery, QuestionRecord, Role, RunId, RunQuery, RunRecord, RunRef, RunSummary,
+    RunSummaryQuery, RunsOn, StoredConversation, StoredEvent, StoredMessage, ThreadHead,
+    ThreadRecord, ToolCall, ToolCallQuery, ToolCallRecord, split_toolset_tool,
 };
 
 use super::rows::{
@@ -281,7 +281,28 @@ pub(super) async fn cancel_requests(store: &MysqlStore, runs: &[RunRef]) -> Res<
         .collect())
 }
 
-/// RD3: in the order they were made.
+/// Use the scoped run key and the continuation index without fetching run snapshots.
+pub(super) async fn first_continuation(
+    store: &MysqlStore,
+    scope: &ExecutionScope,
+    agent: &AgentKey,
+    asking: &RunId,
+) -> Res<Option<RunId>> {
+    let key: Option<String> = sqlx::query_scalar(
+        "SELECT r.run_key FROM st_execution_scopes t \
+         JOIN st_runs a ON a.scope_id = t.id \
+         JOIN st_runs r ON r.continues_run_id = a.id AND r.scope_id = t.id \
+         WHERE t.scope_key = ? AND a.run_key = ? AND r.agent_key = ? \
+         ORDER BY r.id LIMIT 1",
+    )
+    .bind(scope.storage_key())
+    .bind(asking.as_str())
+    .bind(agent.as_str())
+    .fetch_optional(&store.pool)
+    .await?;
+    Ok(key.map(RunId::from))
+}
+
 /// RD3: in the order they were made (the index's order: one statement), or with
 /// `highest_input_first` by `input_through_seq` from the highest (ties: the newer made first);
 /// `created_before` strictly; `limit` after the order. That order is found on the ids alone,
@@ -335,11 +356,20 @@ pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRec
         .iter()
         .map(|row| row.try_get(0))
         .collect::<Result<_, _>>()?;
+    runs_in_order(store, &ids, Some).await
+}
+
+/// Fetch rows in a batch and restore the order selected by the ID-only query.
+async fn runs_in_order<T>(
+    store: &MysqlStore,
+    ids: &[u64],
+    project: impl Fn(RunRecord) -> Option<T>,
+) -> Res<Vec<T>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let mut binds = Vec::new();
-    let members = number_set(ids.clone(), &mut binds);
+    let members = number_set(ids.to_vec(), &mut binds);
     let sql = format!(
         "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id WHERE r.id IN ({members})"
     );
@@ -348,7 +378,10 @@ pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRec
         let found = rows::run_row(row)?;
         by_id.insert(found.id, found.run);
     }
-    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    Ok(ids
+        .iter()
+        .filter_map(|id| by_id.remove(id).and_then(&project))
+        .collect())
 }
 
 /// RD1, RD7: in `seq` order, with an assistant message's tool calls filled back in from their
@@ -727,23 +760,7 @@ pub(super) async fn run_summaries(
         .iter()
         .map(|row| row.try_get(0))
         .collect::<Result<_, _>>()?;
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut binds = Vec::new();
-    let members = number_set(ids.clone(), &mut binds);
-    let sql = format!(
-        "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id WHERE r.id IN ({members})"
-    );
-    let mut by_id = HashMap::new();
-    for row in &query_with(sql, &binds).fetch_all(&store.pool).await? {
-        let found = rows::run_row(row)?;
-        by_id.insert(found.id, found.run);
-    }
-    Ok(ids
-        .iter()
-        .filter_map(|id| by_id.remove(id).and_then(|run| run.summary))
-        .collect())
+    runs_in_order(store, &ids, |run| run.summary).await
 }
 
 #[cfg(test)]

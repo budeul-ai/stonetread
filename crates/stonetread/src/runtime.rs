@@ -109,6 +109,21 @@ impl fmt::Debug for Runtime {
     }
 }
 
+fn input_scope(thread: &ThreadId, by: &Author) -> Result<crate::ExecutionScope> {
+    thread.validate()?;
+    by.validate()?;
+    Ok(crate::ExecutionScope::from(thread))
+}
+
+fn incoming(read: stonetread_agui::ReadRequest) -> Incoming {
+    Incoming {
+        answers: read.answers,
+        tool_results: read.tool_results,
+        messages: read.messages,
+        client_tools: read.client_tools,
+    }
+}
+
 impl Runtime {
     /// End work immediately when the application's execution environment disappears.
     #[doc(hidden)]
@@ -173,20 +188,10 @@ impl Runtime {
         request: &RunAgentInput,
         by: &Author,
     ) -> Result<Incoming> {
-        thread_id.validate()?;
-        by.validate()?;
-        let read = stonetread_agui::read_request(
-            self.inner.store.as_ref(),
-            &crate::ExecutionScope::from(thread_id),
-            request,
-        )
-        .await?;
-        Ok(Incoming {
-            answers: read.answers,
-            tool_results: read.tool_results,
-            messages: read.messages,
-            client_tools: read.client_tools,
-        })
+        let scope = input_scope(thread_id, by)?;
+        let read =
+            stonetread_agui::read_request(self.inner.store.as_ref(), &scope, request).await?;
+        Ok(incoming(read))
     }
 
     /// Starts a run, or queues it behind the thread's running run, or merges it into the same
@@ -297,47 +302,20 @@ impl Runtime {
         let id = crate::RunId::parse(request.run_id.as_str())?;
         let agent = agent.into();
         agent.validate()?;
-        let scope = crate::ExecutionScope::from(thread_id);
         options.validate()?;
-        let input = self.read_input(thread_id, request, by).await?;
-        let last_tool = match request.messages.last() {
-            Some(crate::agui::Message::Tool(result)) => {
-                Some(crate::ToolCallId::parse(result.tool_call_id.as_str())?)
-            }
-            _ => None,
-        };
-        let submission = stonetread_core::ResponseSubmission {
-            user_ids: input
-                .messages
-                .iter()
-                .map(|message| message.id.clone())
-                .collect(),
-            question_replies: input
-                .messages
-                .iter()
-                .filter_map(|m| {
-                    m.question_id
-                        .as_ref()
-                        .map(|q| (m.id.clone(), q.clone(), m.content.clone()))
-                })
-                .collect(),
-            answers: input.answers.clone(),
-            tools: request
-                .messages
-                .iter()
-                .filter_map(|message| match message {
-                    crate::agui::Message::Tool(tool) => Some((
-                        crate::ToolCallId::from(tool.tool_call_id.as_str()),
-                        serde_json::json!([tool.id.as_str(), tool.content]),
-                    )),
-                    _ => None,
-                })
-                .collect(),
-            last_tool,
-        };
+        let scope = input_scope(thread_id, by)?;
+        let (read, submission) =
+            stonetread_agui::read_submission(self.inner.store.as_ref(), &scope, request).await?;
         self.inner
             .engine
-            .record_agent_response_with(&scope, agent, input, by, Some((id, submission)), options)
+            .record_agent_response_with(
+                &scope,
+                agent,
+                incoming(read),
+                by,
+                Some((id, submission)),
+                options,
+            )
             .await
     }
 

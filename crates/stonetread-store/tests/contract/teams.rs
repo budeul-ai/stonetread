@@ -87,6 +87,45 @@ pub async fn revision_guards_state_and_news(h: &Harness) {
     );
 }
 
+/// A stale attempt must fail even when another worker also changed the revision.
+pub async fn only_a_live_writer_can_retry_a_revision_conflict(h: &Harness) {
+    let active = super::build::running(h, "t-1", "foreground", AGENT, Some(KIM)).await;
+    let teams = h.store.team_store().unwrap();
+    assert!(
+        teams
+            .save_team(team("t-1", "root"), vec![], &quiet)
+            .await
+            .unwrap()
+    );
+    let stale = teams.team("root").await.unwrap().unwrap();
+    let mut newer = stale.clone();
+    newer.state["mailbox"] = json!(["updated"]);
+    let other = h.second.team_store().unwrap();
+    assert!(
+        other
+            .save_team(newer.clone(), vec![], &quiet)
+            .await
+            .unwrap()
+    );
+
+    let origin = Some((&active.run.run_id, active.fence.attempt));
+    assert!(
+        !teams
+            .save_team_checked(stale.clone(), vec![], &quiet, origin)
+            .await
+            .unwrap()
+    );
+    let wrong_attempt = Some((&active.run.run_id, active.fence.attempt + 1));
+    let error = teams
+        .save_team_checked(stale, vec![], &quiet, wrong_attempt)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    let after = teams.team("root").await.unwrap().unwrap();
+    assert_eq!(after.version, newer.version + 1);
+    assert_eq!(after.state, newer.state);
+}
+
 /// A reservation survives loss of the first worker's reply. Its replacement attaches
 /// to the same run, then admits a follow-up to the same private journal.
 pub async fn another_worker_resumes_the_private_journal(h: &Harness) {

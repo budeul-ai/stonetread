@@ -68,7 +68,7 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
                         exec.requested_by.as_ref(),
                         timeout,
                     );
-                    live.finish_questions.push(question);
+                    live.pending.questions.push(question);
                 }
             }
             // Only a retry the engine did not count reaches this: its own reads never start a
@@ -398,7 +398,7 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
             () = tokio::time::sleep_until(grace_until.unwrap_or_else(tokio::time::Instant::now)), if grace_until.is_some() => {
                 // Still running after the grace: dropped; the finish makes them unknown.
                 for index in aborts.0.keys() {
-                    live.unfinished_calls.push(execs[*index].key.clone());
+                    live.pending.unfinished_calls.push(execs[*index].key.clone());
                 }
                 return Err(Exit::Cancelled);
             }

@@ -8,8 +8,9 @@ from datetime import timedelta
 import pytest
 
 from stonetread import (
-    Agent, Collaboration, FinishedRun, InvalidArgumentError, MemoryStore, Message, MysqlStore,
-    RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskSnapshot, TeamLink, ToolContext, tool,
+    Agent, Collaboration, FinishedRun, InvalidArgumentError, InvalidIdError, MemoryStore, Message, MysqlStore,
+    RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskSnapshot, TeamLink, ThreadDeletedError,
+    ToolContext, tool,
 )
 from support.wait import wait_until
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, observers_delivered
@@ -273,4 +274,53 @@ async def test_chat_launch_and_task_watch() -> None:
             assert await anext(other) == []
         finally:
             await other.aclose()
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_task_watch_checks_owner_and_reports_deletion_once() -> None:
+    async with asyncio.timeout(10), Runtime(
+        store=MemoryStore(), model_providers=[ScriptedProvider()], flush_interval=0.002,
+        agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
+    ) as rt:
+        with pytest.raises(InvalidIdError):
+            await anext(rt.watch_tasks("room", by=""))
+
+        await rt.append("room", [Message.user("Hello", author="user:sam")])
+        updates = rt.watch_tasks("room", by="user:sam")
+        assert await anext(updates) == []
+        await rt.delete_thread("room")
+        with pytest.raises(ThreadDeletedError):
+            await anext(updates)
+        with pytest.raises(StopAsyncIteration):
+            await anext(updates)
+        with pytest.raises(ThreadDeletedError):
+            await anext(rt.watch_tasks("room", by="user:sam"))
+
+
+@pytest.mark.asyncio
+async def test_cancelling_task_watch_closes_only_the_generator() -> None:
+    pause = Pause()
+    model = ScriptedProvider([Reply.text("Done.").pause_after(0, pause)])
+    async with asyncio.timeout(15), Runtime(
+        store=MemoryStore(), model_providers=[model], flush_interval=0.002,
+        agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
+    ) as rt:
+        task = await rt.start_task("room", "lead", "Review.", by="user:sam", request_id="r1")
+        try:
+            await pause.entered()
+            updates = rt.watch_tasks("room", by="user:sam")
+            [first] = await anext(updates)
+            assert first.id == task.id and not first.is_terminal()
+            reader = asyncio.create_task(anext(updates))
+            await asyncio.sleep(0)
+            assert not reader.done()
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+            with pytest.raises(StopAsyncIteration):
+                await anext(updates)
+        finally:
+            pause.release()
+        assert (await task.wait()).result == "Done."
     model.assert_done()

@@ -2189,6 +2189,35 @@ pub trait Store: Send + Sync + 'static {
     ///   anyone.
     fn find_grant<'a>(&'a self, lookup: &'a GrantLookup) -> StoreFuture<'a, Option<Grant>>;
 
+    /// Recover the approver for a call that already started. The grant must belong to
+    /// this agent and either this scope or all scopes. A revoked or expired grant can
+    /// identify its author. A retry still requires a live match via [`find_grant`](Self::find_grant).
+    ///
+    /// The default covers grants visible in settings. Stores with private standalone
+    /// grants should override this lookup to recover their approvers too.
+    fn grant_approver<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        grant_id: GrantId,
+    ) -> StoreFuture<'a, Option<Author>> {
+        Box::pin(async move {
+            scope.validate()?;
+            agent.validate()?;
+            let query = GrantQuery::new().agent(agent).include_revoked();
+            Ok(self
+                .grants(&query)
+                .await?
+                .into_iter()
+                .find(|grant| {
+                    grant.id == grant_id
+                        && grant.agent == *agent
+                        && grant.thread.as_ref().is_none_or(|bound| bound == scope)
+                })
+                .map(|grant| grant.granted_by))
+        })
+    }
+
     /// Remembered approvals for a settings screen.
     /// The query must pass [`GrantQuery::validate`]. Private approvals in standalone
     /// scopes remain available to [`find_grant`](Self::find_grant) within their scope.
@@ -2405,6 +2434,26 @@ pub trait Store: Send + Sync + 'static {
     ///   first). `created_before` keeps the runs made strictly before its time. `limit` takes
     ///   the first rows of that order.
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>>;
+
+    /// The earliest run of this agent in this scope that continues `asking` (RD3).
+    /// Only this run announces the sub-agents' results. Later readers of a non-blocking
+    /// reply can have the same `continues` value. Backends can look up the key directly.
+    fn first_continuation<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        asking: &'a RunId,
+    ) -> StoreFuture<'a, Option<RunId>> {
+        Box::pin(async move {
+            asking.validate()?;
+            Ok(self
+                .runs(&RunQuery::new(scope).agent(agent))
+                .await?
+                .into_iter()
+                .find(|run| run.continues.as_ref() == Some(asking))
+                .map(|run| run.run_id))
+        })
+    }
 
     /// A thread's messages that match the query.
     ///

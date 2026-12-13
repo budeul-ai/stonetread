@@ -379,6 +379,43 @@ async fn invalid_arguments_are_an_error_the_model_reads() {
 }
 
 #[tokio::test]
+async fn stopping_the_list_after_an_rpc_refusal_preserves_the_original_error() {
+    for code in [-32602, -32601] {
+        let stop = CancellationToken::new();
+        let context = cx_with_cancel("alice", stop.clone());
+        let server = raw_server(move |r| match r.rpc_method.as_str() {
+            "server/discover" => Raw::discover(&r.id),
+            "tools/call" => Raw::rpc_error(400, &r.id, code, "refused"),
+            "tools/list" => {
+                stop.cancel();
+                Raw::Hang
+            }
+            _ => Raw::accepted(),
+        })
+        .await;
+        let set = toolset(&server.url)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            set.call(call("echo", json!({})), &context),
+        )
+        .await
+        .expect("cancellation must not wait for the refresh timeout")
+        .unwrap();
+
+        assert!(out.is_error);
+        assert_eq!(
+            out.content,
+            format!("The tool server answered with an error ({code}): refused")
+        );
+        assert_eq!(server.count("tools/call"), 1);
+        assert_eq!(server.count("tools/list"), 1);
+    }
+}
+
+#[tokio::test]
 async fn another_json_rpc_error_is_an_error_the_model_reads() {
     let server = calls_answered_with(|r| Raw::rpc_error(500, &r.id, -32603, "boom")).await;
     let out = toolset(&server.url)

@@ -14,11 +14,12 @@ use ag_ui::Event;
 use futures::{Stream, StreamExt};
 use stonetread_core::{
     Error, ErrorCode, ExecutionScope, MessageQuery, PendingQuestion, QuestionQuery, QuestionRecord,
-    QuestionStatus, Result, RunRef, Store, StoredEvent, Subscribe, SubscribeStart, ThreadId,
+    QuestionStatus, Result, RunRef, Store, Subscribe, SubscribeStart, ThreadId,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::projection::{self, CatchUp, Stored};
+use crate::reads::SubscriptionReads;
 use crate::snapshot::{conversation, deleted};
 use crate::tail::{EventTailer, Follow, Head, Logged};
 use crate::{GAP_WAIT, PAGE, READ_RETRIES, wire};
@@ -46,7 +47,7 @@ impl Frame {
 /// Makes subscriptions and watches. One per process. Cheap to clone.
 #[derive(Clone)]
 pub struct Subscriptions {
-    store: Arc<dyn Store>,
+    store: SubscriptionReads,
     tailer: EventTailer,
     closed: CancellationToken,
     flush_interval: Duration,
@@ -66,7 +67,7 @@ impl Subscriptions {
     #[must_use]
     pub fn new(store: Arc<dyn Store>, tailer: EventTailer, flush_interval: Duration) -> Self {
         Self {
-            store,
+            store: SubscriptionReads::new(store),
             tailer,
             closed: CancellationToken::new(),
             flush_interval,
@@ -87,7 +88,7 @@ impl Subscriptions {
             return Err(Error::shut_down());
         }
         let follow = self.tailer.follow(thread_id, true).await?;
-        let (catch_up, position) = start(self.store.as_ref(), thread_id, at.start()).await?;
+        let (catch_up, position) = start(&self.store, thread_id, at.start()).await?;
         // The thread was already followed and the tailer has not read up to where this
         // subscriber starts: poll it at the next cycle rather than at its next idle poll.
         if follow.head().last_event_seq < position {
@@ -109,7 +110,7 @@ impl Subscriptions {
             })
             .collect();
         let delivery = Delivery {
-            store: Arc::clone(&self.store),
+            store: self.store.clone(),
             thread_id: named.clone(),
             follow,
             position,
@@ -296,7 +297,7 @@ struct Position {
 /// goes on from. Only a `join` reads the conversation; an `after(n)` reads it only when its
 /// catch-up needs it.
 async fn start(
-    store: &dyn Store,
+    store: &SubscriptionReads,
     thread_id: &ExecutionScope,
     at: SubscribeStart,
 ) -> Result<(CatchUp, u64)> {
@@ -323,7 +324,7 @@ async fn start(
 
 /// Reads only the head for a replay: `THREAD_DELETED` for a deleted thread, zero for an
 /// unknown one.
-async fn read_position(store: &dyn Store, thread_id: &ExecutionScope) -> Result<Position> {
+async fn read_position(store: &SubscriptionReads, thread_id: &ExecutionScope) -> Result<Position> {
     match store
         .thread_heads(std::slice::from_ref(thread_id))
         .await?
@@ -343,8 +344,11 @@ async fn read_position(store: &dyn Store, thread_id: &ExecutionScope) -> Result<
 /// the thread row gives `H`, `P`, the running run and the state; the messages are the
 /// conversation and the `Applier`'s seed; the questions give the open interrupts and the cards.
 /// Every event of what it holds is at or below `H`; what is stored after it comes live.
-async fn read_stored(store: &dyn Store, thread_id: &ExecutionScope) -> Result<(Stored, Position)> {
-    let Some(read) = conversation(store, thread_id).await? else {
+async fn read_stored(
+    store: &SubscriptionReads,
+    thread_id: &ExecutionScope,
+) -> Result<(Stored, Position)> {
+    let Some(read) = conversation(store.conversation(thread_id).await, thread_id)? else {
         return Ok((Stored::default(), Position::default()));
     };
     let position = Position {
@@ -382,7 +386,7 @@ async fn read_stored(store: &dyn Store, thread_id: &ExecutionScope) -> Result<(S
 
 /// The thread's open interrupts: its pending questions that are interrupts.
 async fn open_interrupts(
-    store: &dyn Store,
+    store: &SubscriptionReads,
     thread_id: &ExecutionScope,
 ) -> Result<Vec<PendingQuestion>> {
     let pending = QuestionQuery::new(thread_id).status(QuestionStatus::Pending);
@@ -396,7 +400,7 @@ async fn open_interrupts(
 }
 
 /// `join`: the catch-up for `H`, and delivery from `H + 1`.
-async fn join(store: &dyn Store, thread_id: &ExecutionScope) -> Result<(CatchUp, u64)> {
+async fn join(store: &SubscriptionReads, thread_id: &ExecutionScope) -> Result<(CatchUp, u64)> {
     let (stored, position) = read_stored(store, thread_id).await?;
     let head = position.head;
     let Some(running) = &position.running else {
@@ -416,17 +420,16 @@ async fn join(store: &dyn Store, thread_id: &ExecutionScope) -> Result<(CatchUp,
         ));
     };
     // A running run's events are never pruned (core E1).
-    let (events, refusals) = decoded(store, thread_id, first.saturating_sub(1), head).await?;
-    let mut catch_up =
+    let events = decoded(store, thread_id, first.saturating_sub(1), head).await?;
+    let catch_up =
         projection::join_running(thread_id.validate_conversation()?, head, &stored, &events);
-    catch_up.refusals.extend(refusals);
     Ok((catch_up, head))
 }
 
 /// `after(n)` with `P <= n <= H`: `Some` catch-up (possibly empty), or `None` when it becomes a
 /// `join` because the run open at `n` lost its `RUN_STARTED` to pruning.
 async fn after(
-    store: &dyn Store,
+    store: &SubscriptionReads,
     thread_id: &ExecutionScope,
     n: u64,
     position: &Position,
@@ -472,7 +475,7 @@ async fn after(
     };
     match first {
         Some(first) if first > position.pruned => {
-            let (events, refusals) = match decoded(store, thread_id, first - 1, n).await {
+            let events = match decoded(store, thread_id, first - 1, n).await {
                 Ok(range) => range,
                 Err(error) => {
                     // The run may have been pruned while its replay was being paged in.
@@ -497,9 +500,7 @@ async fn after(
                     .collect();
                 reopened = projection::reopen(&seed, &events);
             }
-            let mut catch_up = reopened.catch_up;
-            catch_up.refusals.extend(refusals);
-            Ok(Some(catch_up))
+            Ok(Some(reopened.catch_up))
         }
         // The run lost its RUN_STARTED: replaying it would fail `OutOfOrder`.
         _ => Ok(None),
@@ -508,7 +509,7 @@ async fn after(
 
 /// Find the last `RUN_STARTED` in `(pruned, n]` by reading windows from newest to oldest.
 async fn nearest_run_started(
-    store: &dyn Store,
+    store: &SubscriptionReads,
     thread_id: &ExecutionScope,
     n: u64,
     pruned: u64,
@@ -545,7 +546,7 @@ async fn nearest_run_started(
 /// `beginning`: from the first `RUN_STARTED` after `P`; the remainder of a run whose head was
 /// pruned is skipped. Returns the position delivery goes on from.
 async fn beginning(
-    store: &dyn Store,
+    store: &SubscriptionReads,
     thread_id: &ExecutionScope,
     position: &Position,
 ) -> Result<u64> {
@@ -555,7 +556,13 @@ async fn beginning(
     let mut after = position.pruned;
     while after < position.head {
         let events = store
-            .events(thread_id, after, Some(position.head), PAGE)
+            .event_page(
+                thread_id,
+                after,
+                Some(position.head),
+                PAGE,
+                crate::PAGE_BYTES,
+            )
             .await?;
         let Some(last) = events.last() else {
             break;
@@ -571,69 +578,49 @@ async fn beginning(
     Ok(position.head)
 }
 
-/// Events `(after, through]`, decoded, with the refusals of the ones that do not decode (a refusal of the catch-up, not a silent drop). The read must give every event of the
-/// range: a short or gapped read is read once more, and if it is still short the start fails
-/// with `STORE_FAILED`.
+/// Replay needs a contiguous range. Retry a gap once, since pruning may race a read.
+/// Decode one byte-limited page at a time so the raw log is never held twice.
 async fn decoded(
-    store: &dyn Store,
+    store: &SubscriptionReads,
     thread_id: &ExecutionScope,
     after: u64,
     through: u64,
-) -> Result<(Vec<Event>, Vec<String>)> {
-    let whole = |stored: &[StoredEvent]| {
-        stored.len() as u64 == through.saturating_sub(after)
-            && stored
-                .iter()
-                .zip(after + 1..)
-                .all(|(event, expected)| event.seq == expected)
-    };
-    let mut stored = range(store, thread_id, after, through).await?;
-    if !whole(&stored) {
-        stored = range(store, thread_id, after, through).await?;
-    }
-    if !whole(&stored) {
-        tracing::error!(thread = %thread_id, after, through, got = stored.len(), "a catch-up's events are not all there; the start fails");
-        return Err(Error::store(format!(
-            "thread `{thread_id}`: events {}..={through} are not all there",
-            after + 1
-        )));
-    }
-    let mut events = Vec::new();
-    let refusals = Vec::new();
-    for stored in stored {
-        let seq = stored.seq;
-        match Logged::read(thread_id, &stored).1 {
-            Some(event) => events.push(event),
-            None => return Err(Error::store(format!("event {seq} does not decode"))),
+) -> Result<Vec<Event>> {
+    for _ in 0..2 {
+        let mut events = Vec::new();
+        let mut cursor = after;
+        'pages: while cursor < through {
+            let page = store
+                .event_page(thread_id, cursor, Some(through), PAGE, crate::PAGE_BYTES)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                if cursor.checked_add(1) != Some(row.seq) || row.seq > through {
+                    break 'pages;
+                }
+                cursor = row.seq;
+                let Some(event) = Logged::read(thread_id, &row).1 else {
+                    return Err(Error::store(format!("event {cursor} does not decode")));
+                };
+                events.push(event);
+            }
+        }
+        if cursor >= through {
+            return Ok(events);
         }
     }
-    Ok((events, refusals))
-}
-
-/// Events `(after, through]` in pages.
-async fn range(
-    store: &dyn Store,
-    thread_id: &ExecutionScope,
-    after: u64,
-    through: u64,
-) -> Result<Vec<StoredEvent>> {
-    let mut events = Vec::new();
-    let mut from = after;
-    while from < through {
-        let page = store.events(thread_id, from, Some(through), PAGE).await?;
-        let Some(last) = page.last() else {
-            break;
-        };
-        from = last.seq;
-        events.extend(page);
-    }
-    Ok(events)
+    Err(Error::store(format!(
+        "thread `{thread_id}`: events {}..={through} are not all there",
+        after + 1
+    )))
 }
 
 // ---- delivering (output.md "보내는 규칙은 하나다") ----
 
 struct Delivery {
-    store: Arc<dyn Store>,
+    store: SubscriptionReads,
     thread_id: ThreadId,
     follow: Follow,
     position: u64,
@@ -798,7 +785,7 @@ impl Delivery {
                     if head.idle.is_some_and(|(cycle, idle)| idle && cycle > since) {
                         if !yielded {
                             // An `until_idle` subscription never ends empty.
-                            let interrupts = match open_interrupts(self.store.as_ref(), &ExecutionScope::from(&self.thread_id)).await {
+                            let interrupts = match open_interrupts(&self.store, &ExecutionScope::from(&self.thread_id)).await {
                                 Ok(open) => open,
                                 Err(error) => {
                                     yield Err(error);
@@ -848,11 +835,7 @@ impl Delivery {
             let interrupts = match why {
                 Closing::ThreadDeleted => Vec::new(),
                 Closing::Shutdown => {
-                    match open_interrupts(
-                        self.store.as_ref(),
-                        &ExecutionScope::from(&self.thread_id),
-                    )
-                    .await
+                    match open_interrupts(&self.store, &ExecutionScope::from(&self.thread_id)).await
                     {
                         Ok(interrupts) => interrupts,
                         Err(error) => {

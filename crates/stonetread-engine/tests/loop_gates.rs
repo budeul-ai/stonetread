@@ -378,3 +378,71 @@ async fn a_tools_approval_and_its_gate_give_the_stricter() {
     );
     assert_eq!(model.remaining(), 0);
 }
+
+crate::both!(a_mixed_step_keeps_failures_local_and_groups_its_questions);
+async fn a_mixed_step_keeps_failures_local_and_groups_its_questions(backend: Backend) {
+    use ToolCallStatus::{AwaitingApproval, AwaitingClient, Denied, Failed, Succeeded};
+
+    let (tool, sent) = transfer();
+    let model = ScriptedProvider::new().then(
+        Reply::call_raw("transfer", "{")
+            .and_call("open_page", json!({}))
+            .and_call("ask_user", json!({"question": "언제 보낼까요?"}))
+            .and_call("transfer", json!({"to": "kim", "amount": 200_000}))
+            .and_call("transfer", json!({"to": "kim", "amount": 20_000_000}))
+            .and_call("transfer", json!({"to": "kim", "amount": 100})),
+    );
+    let Some(h) = Harness::agents_on(
+        backend,
+        1,
+        Parts::new(&model).agent(agent("a").tool(tool).tool(ask_user()).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let page = ToolSpec::builder("open_page")
+        .description("Opens.")
+        .parameters(json!({"type": "object"}))
+        .build();
+    let result = h
+        .a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .requested_by(person("minsu"))
+                .client_tools([page]),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let calls = h.calls(&t).await;
+    assert_eq!(
+        calls.iter().map(|call| call.status).collect::<Vec<_>>(),
+        [
+            Failed,
+            AwaitingClient,
+            AwaitingApproval,
+            AwaitingApproval,
+            Denied,
+            Succeeded
+        ]
+    );
+    assert_eq!(sent.get(), 1);
+    let questions = h.questions(&t).await;
+    assert_eq!(
+        questions
+            .iter()
+            .map(|q| (q.kind, q.tool_call_id.as_ref()))
+            .collect::<Vec<_>>(),
+        [
+            (QuestionKind::Approval, Some(&calls[3].tool_call_id)),
+            (QuestionKind::Input, Some(&calls[2].tool_call_id)),
+            (QuestionKind::ClientTool, Some(&calls[1].tool_call_id)),
+        ]
+    );
+    assert_eq!(interrupts(&result).len(), 2);
+}

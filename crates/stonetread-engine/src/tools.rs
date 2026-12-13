@@ -3,34 +3,31 @@
 
 mod authorization;
 mod execution;
+mod step;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 use stonetread_core::{
-    AllowedBy, Ask, Author, GrantId, GrantQuery, Message, MessageId, QuestionKind, QuestionStatus,
-    RunEvent, RunId, RunRecord, RunsOn, ToolCallId, ToolCallRecord, ToolCallStart, ToolCallStatus,
+    AllowedBy, Ask, Author, GrantId, Message, MessageId, QuestionKind, QuestionStatus, RunEvent,
+    RunId, RunRecord, RunsOn, ToolCallId, ToolCallRecord, ToolCallStart, ToolCallStatus,
     ToolCallUpdate, ToolContext, ToolContextParts, ToolHost, ToolPreparation, split_toolset_tool,
 };
 
 use crate::assemble::CallKind;
 use crate::body::Ownership;
 use crate::carrying::{self, Approval, Next, Waiting};
-use crate::gates::Decision;
 use crate::limits;
 use crate::questions::{self, CallShown};
 use crate::recheck;
 use crate::run_loop::{Exit, Live, read};
-use crate::sentences::{
-    RESULT_UNKNOWN, SUBAGENT_CANNOT_ASK, gate_refused, invalid_arguments, no_such_tool,
-    too_many_subagents, tool_error, tool_said,
-};
-
-use crate::subagents::{self, Delegation};
+use crate::sentences::{RESULT_UNKNOWN, no_such_tool, tool_said};
+use crate::subagents;
 use authorization::Authorization;
 pub(crate) use authorization::gate_call;
 use execution::run_calls;
+pub(crate) use step::run_step;
 
 /// A call as one step stored it.
 #[derive(Debug, Clone)]
@@ -439,13 +436,13 @@ impl Batch {
 /// The outcome of the questions a step or carrying on left, and of its parked `delegate_task` calls
 /// (a run that parked them ends once its step's other tools are done: subagents.md step 5).
 fn outcome(live: &Live) -> StepOutcome {
-    let questions = &live.finish_questions;
+    let questions = &live.pending.questions;
     if questions
         .iter()
         .any(|question| question.blocking && question.kind != QuestionKind::ClientTool)
     {
         StepOutcome::Interrupted
-    } else if live.delegated
+    } else if live.delegation.delegated
         || questions
             .iter()
             .any(|question| question.kind == QuestionKind::ClientTool)
@@ -468,201 +465,6 @@ pub(crate) fn grant_scope(live: &Live) -> stonetread_core::ExecutionScope {
         Some(parent) => parent.scope().clone(),
         None => live.owned.record.scope.clone(),
     }
-}
-
-/// The calls one step stored, in order.
-// Handles the step's tool calls in execution order.
-#[allow(clippy::too_many_lines)]
-#[tracing::instrument(name="stonetread.tool",skip_all,fields(count=calls.len()))]
-pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<StepOutcome, Exit> {
-    use ToolCallStatus::{Denied, Pending};
-    let requested_by = live.owned.record.requested_by.clone();
-    let timeout = live.question_timeout();
-    let mut batch = Batch::default();
-    let mut open: Vec<Exec> = Vec::new();
-    let mut asks: Vec<(Exec, bool, Ask, bool)> = Vec::new();
-    let mut waiting: Vec<Exec> = Vec::new();
-    let mut clients: Vec<Exec> = Vec::new();
-    let mut delegations: Vec<Delegation> = Vec::new();
-    for call in calls {
-        // Step 1: the arguments (no gate for invalid JSON), then the name.
-        let args = match parse_arguments(&call.arguments) {
-            Ok(args) => args,
-            Err(error) => {
-                let content = invalid_arguments(&error);
-                batch.fail(live, &call.key, content);
-                continue;
-            }
-        };
-        let kind = live.table.kind_at(&call.name, call.message_seq);
-        if matches!(kind, CallKind::Missing) {
-            let content = no_such_tool(&call.name);
-            batch.fail(live, &call.key, content);
-            continue;
-        }
-        let mut exec = Exec::new(call, args, kind, requested_by.clone());
-        let validation = match &exec.kind {
-            CallKind::Team(spec) => {
-                stonetread_core::limits::check_schema_value(&spec.parameters, &exec.args)
-            }
-            CallKind::Server(tool) => tool.prepare_arguments(&exec.args, &exec.preparation),
-            CallKind::Toolset { tool, .. } => {
-                stonetread_core::limits::check_schema_value(tool.input_schema(), &exec.args)
-            }
-            _ => Ok(()),
-        };
-        if let Err(error) = validation {
-            batch.fail(live, &exec.key, invalid_arguments(error.message()));
-            continue;
-        }
-        // `delegate_task`'s arguments against its declared schema, before the sub-agent is named.
-        if matches!(exec.kind, CallKind::Delegate)
-            && let Err(content) = subagents::check_arguments(live, &exec.args)
-        {
-            batch.fail(live, &exec.key, content);
-            continue;
-        }
-        let mut named = None;
-        if matches!(exec.kind, CallKind::Delegate) {
-            match subagents::named(live, &exec.args) {
-                Ok(found) => named = Some(found),
-                Err(content) => {
-                    batch.fail(live, &exec.key, content);
-                    continue;
-                }
-            }
-        }
-        let wait = match &exec.kind {
-            CallKind::AskUser { wait } => {
-                if !exec.args["question"].is_string() {
-                    let content = tool_error("ask_user needs a `question`");
-                    batch.fail(live, &exec.key, content);
-                    continue;
-                }
-                // A call without `wait` waits.
-                Some(
-                    wait.or_else(|| exec.args.get("wait").and_then(Value::as_bool))
-                        .unwrap_or(true),
-                )
-            }
-            _ => None,
-        };
-        match exec.first_decision(live).await? {
-            Decision::Deny(reason) => {
-                let content = gate_refused(&reason);
-                // A label the store cannot hold is not written (it is why the call is refused).
-                let account = exec.account.clone().filter(|label| {
-                    exec.runs_on != RunsOn::Toolset
-                        || stonetread_core::limits::check_toolset_account(label).is_ok()
-                });
-                batch.result(
-                    live,
-                    &exec.key,
-                    (Pending, Denied),
-                    content,
-                    Some(reason),
-                    account,
-                );
-            }
-            Decision::Ask { input, ask, joint } => {
-                // The re-check compares the call's stored account.
-                if exec.account.is_some() {
-                    let mut change = update(&exec.key, Pending, Pending);
-                    change.account.clone_from(&exec.account);
-                    batch.change(change);
-                }
-                asks.push((exec, input, ask, joint));
-            }
-            Decision::Open => match (&exec.kind, wait) {
-                (CallKind::Client, _) => {
-                    batch.change(allowed_by_gate(&exec.key));
-                    clients.push(exec);
-                }
-                (CallKind::AskUser { .. }, Some(true)) => {
-                    batch.change(allowed_by_gate(&exec.key));
-                    waiting.push(exec);
-                }
-                (CallKind::Delegate, _) => {
-                    let most = live.owned.settings.max_subagents_per_step;
-                    match named.take() {
-                        Some((subagent, task)) if delegations.len() < most => {
-                            batch.change(allowed_by_gate(&exec.key));
-                            delegations.push(Delegation {
-                                exec,
-                                subagent,
-                                task,
-                            });
-                        }
-                        _ => batch.fail(live, &exec.key, too_many_subagents(most)),
-                    }
-                }
-                _ => open.push(exec),
-            },
-        }
-    }
-    batch.write(live).await?;
-    // Step 3: a remembered approval is looked up before asking. A sub-agent looks in its
-    // parent's conversation, and is refused where it would ask (subagents.md "제한").
-    let child = is_child(live);
-    let mut refused = Batch::default();
-    for (mut exec, input, ask, joint) in asks {
-        if let Some(grant) = exec.matching_grant(live, input, &ask, joint).await? {
-            exec.allowed_by = AllowedBy::Grant;
-            exec.grant_id = Some(grant.id);
-            exec.approved_by = Some(grant.granted_by);
-            exec.ask = Some((input, ask));
-            open.push(exec);
-            continue;
-        }
-        if child {
-            refused.result(
-                live,
-                &exec.key,
-                (Pending, Denied),
-                SUBAGENT_CANNOT_ASK.to_owned(),
-                Some(SUBAGENT_CANNOT_ASK.to_owned()),
-                None,
-            );
-            continue;
-        }
-        live.finish_questions.push(questions::gate_question(
-            &exec.shown(),
-            &ask,
-            input,
-            requested_by.as_ref(),
-            timeout,
-        ));
-    }
-    for exec in &waiting {
-        let choices = choices_of(&exec.args);
-        live.finish_questions.push(questions::waiting_ask_user(
-            &exec.key,
-            exec.args["question"].as_str().unwrap_or_default(),
-            choices,
-            requested_by.as_ref(),
-            timeout,
-        ));
-    }
-    for exec in &clients {
-        live.finish_questions
-            .push(questions::client_tool(&exec.shown(), requested_by.as_ref()));
-    }
-    refused.write(live).await?;
-    if live.owned.signals.is_cancelled() {
-        return Err(Exit::Cancelled);
-    }
-    // The `delegate_task` calls are parked and their children admitted before the step's other
-    // tools run, so the children work beside them (subagents.md "세워 두기").
-    Box::pin(subagents::park(live, delegations)).await?;
-    // Step 4: one start for every open call; then they run (steps 5 and 6).
-    run_calls(live, open).await?;
-    Ok(outcome(live))
-}
-
-fn allowed_by_gate(call: &ToolCallId) -> ToolCallUpdate {
-    let mut change = update(call, ToolCallStatus::Pending, ToolCallStatus::Pending);
-    change.allowed_by = Some(AllowedBy::Gate);
-    change
 }
 
 fn choices_of(args: &Value) -> Vec<String> {
@@ -738,7 +540,7 @@ async fn unknown_rules(
             if let CallKind::Server(tool) = &next.kind {
                 tool.show_defaults(&next.args, &mut question.body.message);
             }
-            live.finish_questions.push(question);
+            live.pending.questions.push(question);
             Ok(None)
         }
         carrying::Retry::Again => {
@@ -750,26 +552,6 @@ async fn unknown_rules(
             Ok(Some(again))
         }
     }
-}
-
-/// Who gave the grant that let a call through: read by the grant's id among the agent's grants,
-/// revoked ones too (it let the first start through). `None` for a call no grant let through.
-async fn granted_by(
-    live: &Live,
-    allowed_by: AllowedBy,
-    grant: Option<GrantId>,
-) -> Result<Option<Author>, Exit> {
-    let Some(grant) = grant.filter(|_| allowed_by == AllowedBy::Grant) else {
-        return Ok(None);
-    };
-    let query = GrantQuery::new()
-        .agent(live.key().clone())
-        .include_revoked();
-    let grants = read(|| live.store().grants(&query)).await?;
-    Ok(grants
-        .into_iter()
-        .find(|found| found.id == grant)
-        .map(|found| found.granted_by))
 }
 
 /// The requester of the run that made a call, read once per run.
@@ -886,11 +668,6 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
         let mut exec = Exec::of_record(live, &waiting, requested_by);
         exec.input = waiting.original_input().map_err(Exit::Failed)?;
         exec.approved_by = waiting.answered_by();
-        if exec.approved_by.is_none() {
-            // A call a grant let through, run again by this run: who gave the grant approved
-            // it, as for its first start (the review of 2026-11-17).
-            exec.approved_by = granted_by(live, exec.allowed_by, call.grant_id).await?;
-        }
         if call.status == ToolCallStatus::Running {
             // A call found `running` at a takeover said nothing.
             exec.said = None;

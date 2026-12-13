@@ -339,7 +339,8 @@ async fn conversation(live: &Live, exec: &Exec) -> Result<Option<String>> {
         if message.tool_calls.iter().any(|c| c.id == exec.key) {
             break;
         }
-        if (stored.seq <= live.boundary || stored.run_id.as_ref() == Some(&record.run_id))
+        if (stored.seq <= live.progress.boundary()
+            || stored.run_id.as_ref() == Some(&record.run_id))
             && !message.incomplete
             && message.is_read_by(live.key())
             && !message.content.trim().is_empty()
@@ -439,7 +440,7 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
     };
     let inner = live.owned.engine.upgrade().ok_or(Exit::Lost)?;
     let reference = record.run_ref();
-    let key = format!("{}/{}", record.run_id, live.steps);
+    let key = format!("{}/{}", record.run_id, live.progress.step());
     read(|| {
         update(
             &inner,
@@ -456,15 +457,10 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
                 if !j.step_keys.contains(&key) {
                     let settings = &live.owned.settings;
                     if let Some(limit) = settings.operation_max_tokens {
-                        let used = team.jobs.values().fold(
-                            live.usage
-                                .input_tokens
-                                .saturating_add(live.usage.output_tokens),
-                            |sum, j| {
-                                sum.saturating_add(j.view.input_tokens)
-                                    .saturating_add(j.view.output_tokens)
-                            },
-                        );
+                        let used = team.jobs.values().fold(live.progress.tokens(), |sum, j| {
+                            sum.saturating_add(j.view.input_tokens)
+                                .saturating_add(j.view.output_tokens)
+                        });
                         if used >= limit {
                             return Err(crate::budget::exhausted("team token"));
                         }

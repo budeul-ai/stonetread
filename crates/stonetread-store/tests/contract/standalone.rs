@@ -345,8 +345,29 @@ pub async fn a_remembered_standalone_approval_stays_in_its_execution_scope(h: &H
         requested_by: Some(KIM.into()),
         scope: root.scope.clone(),
     };
-    assert!(h.store.find_grant(&lookup).await.unwrap().is_some());
+    let grant = h.store.find_grant(&lookup).await.unwrap().unwrap();
+    assert_eq!(
+        h.second
+            .grant_approver(&root.scope, &grant.agent, grant.id)
+            .await
+            .unwrap(),
+        Some(Author::new(KIM))
+    );
+    assert!(
+        h.second
+            .grant_approver(&root.scope, &OTHER_AGENT.into(), grant.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     lookup.scope = thread("approval");
+    assert!(
+        h.second
+            .grant_approver(&lookup.scope, &grant.agent, grant.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(h.store.find_grant(&lookup).await.unwrap().is_none());
     none(&h.store.grants(&GrantQuery::new()).await.unwrap());
     none(

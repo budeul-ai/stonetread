@@ -137,7 +137,8 @@ impl ObserverDispatcher {
         names.push(crate::subagents::OBSERVER.to_owned());
         let due = match self
             .health
-            .record(self.store.due_observers_for(&names, SWEEP_LIMIT).await)
+            .with_deadline(self.store.due_observers_for(&names, SWEEP_LIMIT))
+            .await
         {
             Ok(due) => due,
             Err(error) => {
@@ -166,23 +167,22 @@ impl ObserverDispatcher {
                 continue;
             }
             self.freeze.pass().await;
-            let claimed = self.health.record(
-                self.store
-                    .claim_observer(&run, &observer, OBSERVER_HOLD)
-                    .await,
-            );
+            let claimed = self
+                .health
+                .with_deadline(self.store.claim_observer(&run, &observer, OBSERVER_HOLD))
+                .await;
             match claimed {
                 Ok(true) => {
                     if let Some(handler) = handler {
                         started.extend(self.spawn(run, observer, handler, attempt));
                     } else if let Err(error) = self
-                        .store
-                        .observer_failed(
+                        .health
+                        .with_deadline(self.store.observer_failed(
                             &run,
                             &observer,
                             "the application retired this observer",
                             None,
-                        )
+                        ))
                         .await
                     {
                         tracing::warn!(%error, observer, "an observer row could not be retired");
@@ -271,21 +271,21 @@ impl ObserverDispatcher {
             tracing::warn!(observer = %name, failures, "an observer did not return within its hold");
             self.freeze.pass().await;
             // A hung delivery is a failed attempt: the time limit applies to it too.
-            let finished_at = match self.store.run(&run).await {
+            let finished_at = match self.health.with_deadline(self.store.run(&run)).await {
                 Ok(record) => record.and_then(|record| record.finished_at),
                 Err(_) => None,
             };
             let retry = next_try(
-                &*self.store,
+                self.health.with_deadline(self.store.now()).await.ok(),
                 (&run, &name),
                 (failures, HUNG),
                 finished_at,
                 self.retry_for,
-            )
-            .await;
+            );
             if let Err(error) = self
                 .health
-                .record(self.store.observer_failed(&run, &name, HUNG, retry).await)
+                .with_deadline(self.store.observer_failed(&run, &name, HUNG, retry))
+                .await
             {
                 tracing::warn!(%error, observer = %name, "an observer's row could not be updated");
             }
@@ -379,13 +379,12 @@ async fn deliver(
             let failures = failures + 1;
             tracing::warn!(observer = %name, %error, failures, "an observer failed");
             let retry = next_try(
-                &*store,
+                store.now().await.ok(),
                 (&run, &name),
                 (failures, &error),
                 finished_at,
                 retry_for,
-            )
-            .await;
+            );
             store
                 .observer_failed(&run, &name, &limits::error_text(&error), retry)
                 .await
@@ -405,14 +404,14 @@ fn retry_in(failures: u32) -> Duration {
 
 /// The next try after a failed attempt, or none when the run finished more than `retry_for`
 /// ago by the store's clock: the observer is given up, with one ERROR line. A run whose finish is not known (it could not be read) is tried again.
-async fn next_try(
-    store: &dyn Store,
+fn next_try(
+    now: Option<time::UtcDateTime>,
     (run, name): (&RunRef, &str),
     (failures, error): (u32, &str),
     finished_at: Option<time::UtcDateTime>,
     retry_for: Duration,
 ) -> Option<Duration> {
-    let (Some(finished_at), Ok(now)) = (finished_at, store.now().await) else {
+    let (Some(finished_at), Some(now)) = (finished_at, now) else {
         return Some(retry_in(failures));
     };
     let past = Duration::try_from(now - finished_at).unwrap_or(Duration::ZERO);

@@ -58,7 +58,7 @@ print(result.text)</code></pre><a href="#example-local-program">전체 코드</a
 <tr><th scope="row"><code>await runtime.start_task(thread, agent, instruction, *, by, request_id) → TaskHandle</code></th><td>대화에 독립 업무를 접수한다. 재시도할 때는 최초 요청과 동일한 <code>request_id</code>와 입력을 보낸다.</td></tr>
 <tr><th scope="row"><code>await runtime.cancel_foreground(thread) → None</code></th><td>일반 대화 실행만 중지한다. <code>start_task</code>로 시작한 업무는 계속된다.</td></tr>
 <tr><th scope="row"><code>await runtime.accept_agui_with(thread, agent, request, *, by, options=AguiRunOptions(skills=(), output_speed=None, starts_after=None)) → list[str]</code></th><td>선택한 Skill과 실행 옵션을 입력과 함께 저장한다. 같은 요청 ID의 재시도는 기존 실행 ID 목록을 반환한다.</td></tr>
-<tr><th scope="row"><code>runtime.watch_tasks(thread, *, by) → AsyncGenerator[list[TaskSnapshot], None]</code></th><td>처음에는 요청자 본인의 작업 목록을 보내고 이후 변경된 목록을 전송한다. 구독을 일찍 중지할 때는 <code>aclose()</code>로 닫는다.</td></tr>
+<tr><th scope="row"><code>runtime.watch_tasks(thread, *, by) → AsyncGenerator[list[TaskSnapshot], None]</code></th><td>처음에는 요청자 본인의 작업 목록을 보내고 이후 변경된 목록을 전송한다. 요청자 ID가 비어 있으면 <code>InvalidIdError</code>, 대화가 삭제되면 <code>ThreadDeletedError</code>가 발생한다. 읽기를 취소하거나 <code>aclose()</code>로 구독을 닫아도 업무는 계속된다.</td></tr>
 <tr><th scope="row"><code>await runtime.thread_usage(thread, *, by) → ThreadUsage</code></th><td>해당 요청자의 대화 실행, 위임, 독립 업무를 합산한 사용량과 상태를 읽는다.</td></tr>
 <tr><th scope="row"><code>await runtime.task_usage(thread, task_id, *, by) → TaskUsage</code></th><td>지정한 작업의 사용량과 하위 업무를 포함한 합계를 구분해 반환한다.</td></tr>
 <tr><th scope="row"><code>await runtime.tasks(thread) → list[TaskSnapshot]</code></th><td>앱이 접근 권한을 확인한 대화에서 업무와 하위 작업의 상태, 진행 내역과 결과를 조회한다.</td></tr>

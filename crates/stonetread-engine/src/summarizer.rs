@@ -138,7 +138,7 @@ async fn what_it_was(live: &Live) -> Result<(Vec<StoredMessage>, String), Exit> 
         .map_or(0, |run| run.input_through_seq);
     let query = MessageQuery::new(thread)
         .after_seq(prev)
-        .through_seq(live.boundary)
+        .through_seq(live.progress.boundary())
         .roles([Role::User])
         .visible_only();
     let request: Vec<StoredMessage> = read(|| live.store().messages(&query))

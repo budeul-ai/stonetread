@@ -7,12 +7,12 @@ use stonetread_core::{
 
 use crate::assemble::{CallKind, owns_tool};
 use crate::gates::Decision;
-use crate::run_loop::{Exit, Live};
+use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
     TOOL_CHANGED, TOOL_GONE, TOOLSET_ACCOUNT_CHANGED, TOOLSET_TOOL_CHANGED_SINCE_APPROVAL,
     TOOLSET_UNAVAILABLE, gate_refused, toolset_error, unknown_not_again,
 };
-use crate::tools::{Exec, gate_call};
+use crate::tools::{Exec, gate_call, grant_scope};
 
 /// What the re-check found.
 pub(crate) enum Recheck {
@@ -298,6 +298,18 @@ fn local_refusal(
 
 /// Re-evaluates both policies and their grant or the person's saved authorization.
 async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck, Exit> {
+    // On takeover the gate needs the grant's approver before it can re-evaluate the
+    // policy. Recovering that identity alone never authorizes a retry.
+    if exec.allowed_by == AllowedBy::Grant && exec.approved_by.is_none() {
+        let Some(id) = exec.grant_id else {
+            return Ok(Recheck::GrantGone);
+        };
+        let scope = grant_scope(live);
+        let Some(by) = read(|| live.store().grant_approver(&scope, live.key(), id)).await? else {
+            return Ok(Recheck::GrantGone);
+        };
+        exec.approved_by = Some(by);
+    }
     // 4. No gate refuses now; a gate that asks raises no second question.
     // The gates cannot hold a stop here either.
     let decision = gate_call(live, exec, exec.approved_by.clone()).await?;
@@ -314,16 +326,16 @@ async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck, Exit> {
             }));
         }
     };
-    // A takeover can recover a remembered approval only through the same stored grant.
+    // Renewing a grant can replace its approver without changing its ID. The gate
+    // must have checked the same person who gave the live approval.
     if exec.allowed_by == AllowedBy::Grant {
         let Decision::Ask { input, ask, joint } = &decision else {
             return Ok(Recheck::GrantGone);
         };
-        if exec
-            .matching_grant(live, *input, ask, *joint)
-            .await?
-            .is_none_or(|grant| Some(grant.id) != exec.grant_id)
-        {
+        let grant = exec.matching_grant(live, *input, ask, *joint).await?;
+        if grant.is_none_or(|grant| {
+            Some(grant.id) != exec.grant_id || Some(&grant.granted_by) != exec.approved_by.as_ref()
+        }) {
             return Ok(Recheck::GrantGone);
         }
     }

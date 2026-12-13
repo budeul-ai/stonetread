@@ -12,11 +12,11 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread_core::{
     Author, EventTranslator, ExecutionScope, Message, MessageId, MessageQuery, ModelCallFinish,
-    ModelCallPurpose, ReadBackBase, Result, Role, RunEvent, RunRecord, Store, StoredEvent,
-    ToolCallId, Usage,
+    ModelCallPurpose, ReadBackBase, Result, Role, RunEvent, RunRecord, StoredEvent, ToolCallId,
+    Usage,
 };
 
-use crate::body::OutputSoFar;
+use crate::body::{OutputSoFar, StoreReads};
 use crate::lease::within_store_deadline;
 use crate::settings::EVENT_PAGE;
 
@@ -49,7 +49,7 @@ struct Opened {
 
 /// The reads of the repair, and what they say must be written. Writes nothing.
 pub(crate) async fn read(
-    store: &dyn Store,
+    store: &StoreReads,
     translator: &dyn EventTranslator,
     record: &RunRecord,
     author: &Author,
@@ -159,7 +159,7 @@ async fn repair_usage(
 /// The run's own events: while a run runs, every event of its thread from its first on is the
 /// run's (news inside it is a `CUSTOM` of it). Read in pages.
 async fn run_events(
-    store: &dyn Store,
+    store: &StoreReads,
     record: &RunRecord,
     timeout: Duration,
 ) -> Result<Vec<StoredEvent>> {
@@ -168,27 +168,30 @@ async fn run_events(
     loop {
         let page = within_store_deadline(
             timeout,
-            store.events(&record.scope, after, None, EVENT_PAGE),
+            store.event_page(&record.scope, after, None, EVENT_PAGE, 1024 * 1024),
         )
         .await?;
-        let full = page.len() >= EVENT_PAGE as usize;
-        if let Some(last) = page.last() {
-            after = last.seq;
+        // The byte budget may end a page well before EVENT_PAGE events.
+        let Some(last) = page.last() else {
+            return Ok(events);
+        };
+        if last.seq <= after {
+            return Err(stonetread_core::Error::store(
+                "event cursor did not advance",
+            ));
         }
+        after = last.seq;
         events.extend(
             page.into_iter()
                 .filter(|event| event.run_id.as_ref() == Some(&record.run_id)),
         );
-        if !full {
-            return Ok(events);
-        }
     }
 }
 
 /// The base the run's deltas apply to: the thread's state as the last finished run left it,
 /// and the stored content of its activity messages, in one read.
 async fn read_base(
-    store: &dyn Store,
+    store: &StoreReads,
     scope: &ExecutionScope,
     timeout: Duration,
 ) -> Result<ReadBackBase> {

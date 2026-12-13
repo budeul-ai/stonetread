@@ -260,6 +260,44 @@ pub async fn rd3_runs_come_in_the_order_they_were_made(h: &Harness) {
     assert_eq!(ids(queued).await, ["r-1"]);
 }
 
+/// RD3: two replies to one run can produce two readers. A later reader must never
+/// take the first reader's place when replaying results from a finished run.
+pub async fn rd3_first_continuation_ignores_later_readers(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer.call(&*h.store, "a-1", &["call"]).await;
+    writer.post(&*h.store, posted("call", 1)).await;
+    writer.post(&*h.store, posted("call", 2)).await;
+    writer.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+
+    let reply = async |id: &str, question: &str| {
+        let mut sent = input("t-1", KIM);
+        sent.messages
+            .push(super::build::answer_message(id, question, "yes"));
+        let outcome = h.store.record_input(sent, &quiet).await.unwrap();
+        assert_eq!(outcome.continued.len(), 1);
+        let reader = &outcome.continued[0];
+        assert_eq!(reader.continues, Some("r-1".into()));
+        reader.run_id.clone()
+    };
+    let first = reply("m-a", "call:q1").await;
+    let mut reader = super::build::start(h, "t-1", first.as_str()).await;
+    reader.prepare(&*h.store, Vec::new()).await;
+    reader.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    let later = reply("m-b", "call:q2").await;
+    assert_ne!(first, later);
+
+    let lookup = async |scope: &str, agent: &str, asking: &str| {
+        h.second
+            .first_continuation(&thread(scope), &agent.into(), &asking.into())
+            .await
+            .unwrap()
+    };
+    assert_eq!(lookup("t-1", AGENT, "r-1").await, Some(first));
+    assert_eq!(lookup("t-2", AGENT, "r-1").await, None);
+    assert_eq!(lookup("t-1", OTHER_AGENT, "r-1").await, None);
+    assert_eq!(lookup("t-1", AGENT, later.as_str()).await, None);
+}
+
 /// RD3: `created_before` keeps the runs made strictly before its time, and with
 /// `highest_input_first` the rows come by `input_through_seq` from the highest, not in made
 /// order: a run made first that started later (after more messages) comes first, and `limit`

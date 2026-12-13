@@ -379,6 +379,7 @@ macro_rules! contract_tests {
             ],
             teams: [
                 revision_guards_state_and_news,
+                only_a_live_writer_can_retry_a_revision_conflict,
                 late_foreground_commands_cannot_launch_or_mutate_teams,
                 another_worker_resumes_the_private_journal,
                 a_delayed_stop_cannot_cancel_a_followup,
@@ -464,6 +465,7 @@ macro_rules! contract_tests {
                 rd10_an_empty_id_list_reads_no_call_and_no_question,
                 rd3_questions_come_in_the_order_they_were_made,
                 rd3_runs_come_in_the_order_they_were_made,
+                rd3_first_continuation_ignores_later_readers,
                 rd3_runs_by_the_highest_input_first_made_before_a_time,
                 reads_run_summaries_without_a_thread_list_read_every_thread,
                 reads_run_summaries_with_a_thread_list_read_only_those_threads,

@@ -116,7 +116,7 @@ fn pending_view(question: &PendingQuestion) -> serde_json::Value {
 /// empty.
 pub async fn snapshot(store: &dyn Store, thread_id: &ExecutionScope) -> Result<ThreadSnapshot> {
     let named = thread_id.validate_conversation()?;
-    let Some(read) = conversation(store, thread_id).await? else {
+    let Some(read) = conversation(store.conversation(thread_id).await, thread_id)? else {
         return Ok(ThreadSnapshot {
             thread_id: named.clone(),
             messages: Vec::new(),
@@ -154,11 +154,11 @@ pub(crate) fn deleted(thread_id: &ExecutionScope) -> Error {
 /// (whatever its status: a card shows answered and expired too; output.md "질문 카드"), and the
 /// pending questions and those that do not wait. `None` for an unknown thread; a deleted one is
 /// `THREAD_DELETED`.
-pub(crate) async fn conversation(
-    store: &dyn Store,
+pub(crate) fn conversation(
+    result: Result<StoredConversation>,
     thread_id: &ExecutionScope,
 ) -> Result<Option<StoredConversation>> {
-    let mut read = match store.conversation(thread_id).await {
+    let mut read = match result {
         Ok(read) => read,
         Err(error) if error.code() == ErrorCode::ThreadNotFound => return Ok(None),
         Err(error) => return Err(error),

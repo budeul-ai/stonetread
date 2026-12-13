@@ -8,7 +8,7 @@ use http::{HeaderMap, HeaderValue};
 use pyo3::exceptions::{PyStopAsyncIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use stonetread::{Subscribe, Subscription, ThreadId, ThreadWatch, agui};
+use stonetread::{Author, Subscribe, Subscription, TaskWatch, ThreadId, ThreadWatch, agui};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -225,6 +225,50 @@ impl WatchSubscription {
     }
 }
 
+/// Owner validation, filtering and change detection belong to the Rust task watch.
+#[pyclass(frozen, module = "stonetread._native")]
+pub(crate) struct TaskSubscription {
+    state: Arc<StreamState<TaskWatch>>,
+}
+
+impl TaskSubscription {
+    pub(crate) fn open(
+        py: Python<'_>,
+        facade: Arc<Facade>,
+        thread: ThreadId,
+        by: Author,
+    ) -> PyResult<Opening<'_, Self>> {
+        let state = StreamState::new(None);
+        let opening = state.open(
+            py,
+            async move { facade.get()?.watch_tasks(&thread, &by).await },
+        )?;
+        Ok((Self { state }, opening))
+    }
+}
+
+impl Drop for TaskSubscription {
+    fn drop(&mut self) {
+        self.state.abandon();
+    }
+}
+
+#[pymethods]
+impl TaskSubscription {
+    fn next_tasks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        errors::awaitable(
+            py,
+            async move { state.next().await },
+            crate::tasks::snapshots_to_py,
+        )
+    }
+
+    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.state.close(py)
+    }
+}
+
 /// Parse an ASGI Last-Event-ID header value using the Rust SSE parser.
 #[pyfunction]
 #[pyo3(signature = (header))]
@@ -255,6 +299,7 @@ fn last_event_id(header: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ResponseSubscription>()?;
     m.add_class::<WatchSubscription>()?;
+    m.add_class::<TaskSubscription>()?;
     m.add_function(wrap_pyfunction!(last_event_id, m)?)?;
     Ok(())
 }

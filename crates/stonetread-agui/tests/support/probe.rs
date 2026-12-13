@@ -166,6 +166,16 @@ impl Store for Probe {
         self.inner.runs(query)
     }
 
+    fn first_continuation<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        asking: &'a RunId,
+    ) -> StoreFuture<'a, Option<RunId>> {
+        self.count("first_continuation");
+        self.inner.first_continuation(scope, agent, asking)
+    }
+
     fn tool_calls<'a>(&'a self, query: &'a ToolCallQuery) -> StoreFuture<'a, Vec<ToolCallRecord>> {
         self.count("tool_calls");
         self.inner.tool_calls(query)

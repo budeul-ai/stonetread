@@ -305,6 +305,66 @@ async fn only_a_succeeded_finish_queues_a_reader() {
         .await;
 }
 
+#[tokio::test]
+async fn a_stalled_start_scan_does_not_block_expiry_or_the_observer_round() {
+    let h = Setup::new(1)
+        .settings(|s| s.store_write_timeout = Duration::from_millis(50))
+        .memory()
+        .await;
+    let t = thread("t");
+    let call = ToolCallId::from("call");
+    ends_on_question(
+        &h,
+        &t,
+        "a",
+        call.as_str(),
+        expiring(approval(&call, Some(&person("1"))), Duration::from_secs(5)),
+        RunStatus::Interrupted,
+    )
+    .await;
+    h.advance(Duration::from_secs(6));
+    let store = &h.a().store;
+    let stalled = store.hold_next("startable_runs");
+    tokio::time::timeout(Duration::from_secs(3), h.a().tick_sweep())
+        .await
+        .expect("each scan has its own deadline");
+    assert!(stalled.was_entered());
+    assert_eq!(store.count("expired_leases"), 1);
+    assert_eq!(store.count("due_observers_for"), 1);
+    assert_eq!(
+        h.question(&t, &call.as_str().into()).await.status,
+        QuestionStatus::Expired
+    );
+}
+
+#[tokio::test]
+async fn stalled_scans_leave_the_next_sweep_free_to_retry() {
+    let h = Setup::new(1)
+        .settings(|s| s.store_write_timeout = Duration::from_millis(30))
+        .memory()
+        .await;
+    let store = &h.a().store;
+    let scans = [
+        "expired_leases",
+        "expired_questions",
+        "threads_to_prune",
+        "due_observers_for",
+    ];
+    let stalled = scans.map(|name| store.hold_next(name));
+    tokio::time::timeout(Duration::from_secs(3), h.a().tick_sweep())
+        .await
+        .expect("one blocked scan must not prevent the next one");
+    assert!(stalled.iter().all(Hold::was_entered));
+    h.a().tick_sweep().await;
+    for name in scans {
+        assert_eq!(
+            store.count(name),
+            1,
+            "{name} should complete on the second sweep"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_sweep_expires_an_approval_and_queues_the_run_that_carries_on() {
     let h = Harness::memory(1).await;

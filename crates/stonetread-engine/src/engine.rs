@@ -48,7 +48,7 @@ impl std::fmt::Debug for Engine {
 /// What every part of the engine shares.
 pub(crate) struct Inner {
     pub(crate) collaborators: HashMap<AgentKey, stonetread_core::Collaboration>,
-    pub(crate) team_cursor: tokio::sync::Mutex<String>,
+    pub(crate) team_scheduler: crate::team::Scheduler,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) translator: Arc<dyn EventTranslator>,
     pub(crate) settings: Arc<EngineSettings>,
@@ -105,6 +105,7 @@ impl Inner {
     }
 
     pub(crate) fn abort_background(&self) {
+        self.team_scheduler.abort();
         for task in self
             .background
             .lock()
@@ -377,7 +378,7 @@ impl EngineBuilder {
         let settings = Arc::new(settings);
         let clock = LocalClock::new(clock);
         let freeze = Freeze::default();
-        let health = Arc::new(Health::new(clock.clone()));
+        let health = Arc::new(Health::new(clock.clone(), settings.store_write_timeout));
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let lease = Arc::new(Lease::new(
             store.clone(),
@@ -398,7 +399,7 @@ impl EngineBuilder {
         // The engine's own observer reaches the engine through a weak handle.
         let inner = Arc::new_cyclic(|engine| Inner {
             collaborators,
-            team_cursor: tokio::sync::Mutex::new(String::new()),
+            team_scheduler: crate::team::Scheduler::default(),
             questions: Questions::new(store.clone(), translator.clone(), may_answer, &settings),
             observers: ObserverDispatcher::new(
                 store.clone(),
@@ -1144,11 +1145,15 @@ impl Engine {
                 if sweeping.is_err() {
                     inner.stop_sweep.cancel();
                 }
-                // 3. The bodies and the deliveries in flight, until the deadline.
+                // 3. Wait for bodies, team workers and deliveries until the shared deadline.
                 if !inner.queue.wait_supervisors(deadline).await {
                     tracing::warn!("shutdown_timeout passed; the runs still working are stopped");
                 }
-                inner.observers.wait(deadline).await;
+                tokio::join!(
+                    inner.observers.wait(deadline),
+                    inner.team_scheduler.wait(deadline)
+                );
+                inner.team_scheduler.abort();
                 // 4. At the deadline: text out, tools told, deliveries stopped; the bodies get
                 // `SHUTDOWN_TOOL_WAIT` to write what their tools said, then are stopped.
                 let _ = inner.writer.send(Command::HurryAll);
@@ -1168,7 +1173,8 @@ impl Engine {
                 inner.jobs.wait(drain_until).await;
                 let flush_until = last - SHUTDOWN_MARGIN / 4;
                 let _ = tokio::time::timeout_at(flush_until, inner.cycle()).await;
-                let _ = tokio::time::timeout_at(last, inner.lease.release_all()).await;
+                let release = inner.lease.release_all(inner.queue.unconfirmed_starts());
+                let _ = tokio::time::timeout_at(last, release).await;
                 // 6. What still runs stops here, whatever the store does.
                 inner.queue.abort_supervisors();
                 inner.jobs.abort();
@@ -1203,7 +1209,12 @@ impl Engine {
         inner.jobs.abort();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let releasing = inner.clone();
-            runtime.spawn(async move { releasing.lease.release_all().await });
+            runtime.spawn(async move {
+                releasing
+                    .lease
+                    .release_all(releasing.queue.unconfirmed_starts())
+                    .await;
+            });
         }
         if held > 0 {
             tracing::warn!(

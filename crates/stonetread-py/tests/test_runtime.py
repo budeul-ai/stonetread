@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 from typing import Any
 
@@ -14,11 +15,13 @@ from stonetread import (
     Answer,
     AnswerNotAllowedError,
     ClientToolResult,
+    ContextPolicy,
     PermissionDecision,
     InvalidArgumentError,
     InvalidIdError,
     MemoryStore,
     Message,
+    OutputSpeed,
     RecentRuns,
     RunNotFoundError,
     RunRef,
@@ -44,6 +47,47 @@ def make(model: ScriptedProvider, *agents: Agent, **settings: Any) -> Runtime:
         flush_interval=0.001,
         **settings,
     )
+
+
+@pytest.mark.asyncio
+async def test_runtime_forwards_every_native_setting() -> None:
+    # A None value skips native dispatch, so supply a value for every builder option.
+    agent = Agent("assistant", model="scripted")
+    settings: dict[str, Any] = {
+        "store": MemoryStore(),
+        "model_providers": [ScriptedProvider()],
+        "agents": [agent],
+        "agent_resolver": lambda start: agent,
+        "observers": {"feed": lambda runtime, run: None},
+        "data": {"app": object()},
+        "gate": lambda call, ctx: PermissionDecision.open(),
+        "may_answer": lambda question, answer, by: True,
+        "context_policy": ContextPolicy(),
+        "output_speed": OutputSpeed.unlimited(),
+        "lease_duration": 20,
+        "flush_interval": 0.01,
+        "client_tool_timeout": 30,
+        "subagent_timeout": 60,
+        "max_subagents_per_step": 4,
+        "question_timeout": 90,
+        "store_write_timeout": 10,
+        "store_retry_for": 3,
+        "hook_timeout": 5,
+        "tool_timeout": 25,
+        "max_parallel_tools": 2,
+        "operation_max_model_calls": 8,
+        "operation_max_tokens": 4096,
+        "operation_timeout": 300,
+        "retired_observers": ["old-feed"],
+        "shutdown_timeout": 15,
+        "observer_retry_for": 120,
+        "worker_name": "test-worker",
+        "max_concurrent_runs": 12,
+        "max_attempts": 7,
+    }
+    assert settings.keys() == inspect.signature(Runtime).parameters.keys() - {"handle_signals"}
+    async with Runtime(**settings, handle_signals=False) as runtime:
+        assert runtime._config == settings
 
 
 @pytest.mark.asyncio

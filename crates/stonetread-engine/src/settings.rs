@@ -97,7 +97,8 @@ pub struct EngineSettings {
     pub worker_name: String,
     /// How long a lease lasts; it is renewed every third of it. Default 15 s.
     pub lease_duration: Duration,
-    /// Deadline for one fenced store write before retrying its exact operation. Default 15 s.
+    /// Deadline per fenced write, ownership operation or sweep query. Default 15 s.
+    /// A timed-out fenced write is retried with its original input.
     pub store_write_timeout: Duration,
     /// Optional retry window after a fenced write's first store failure. Unset uses three retries.
     pub store_retry_for: Option<Duration>,

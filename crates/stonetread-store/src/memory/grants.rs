@@ -1,8 +1,8 @@
 //! Remembered approvals (storage.md "기억한 승인"; G1 to G5).
 
 use stonetread_core::{
-    Author, Error, ErrorCode, ExecutionScope, Grant, GrantId, GrantLookup, GrantQuery, NewGrant,
-    Result,
+    AgentKey, Author, Error, ErrorCode, ExecutionScope, Grant, GrantId, GrantLookup, GrantQuery,
+    NewGrant, Result,
 };
 use time::UtcDateTime;
 
@@ -30,6 +30,24 @@ pub(super) fn find_grant(world: &World, now: UtcDateTime, lookup: &GrantLookup) 
         })
         .max_by_key(|grant| (grant.thread.is_some(), !grant.any_requester))
         .cloned()
+}
+
+pub(super) fn grant_approver(
+    world: &World,
+    scope: &ExecutionScope,
+    agent: &AgentKey,
+    grant_id: GrantId,
+) -> Option<Author> {
+    world
+        .grants
+        .iter()
+        .map(|row| &row.grant)
+        .find(|grant| {
+            grant.id == grant_id
+                && grant.agent == *agent
+                && grant.thread.as_ref().is_none_or(|bound| bound == scope)
+        })
+        .map(|grant| grant.granted_by.clone())
 }
 
 pub(super) fn grants(world: &World, query: &GrantQuery) -> Vec<Grant> {

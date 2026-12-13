@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::engine::{Engine, Inner};
 pub(crate) use commands::{before_step, execute, guard, specs};
-pub(crate) use scheduler::{kick, sweep};
+pub(crate) use scheduler::{Scheduler, kick, sweep};
 use sha2::{Digest, Sha256};
 pub use state::{TaskSnapshot, TaskStatus};
 use state::{Team, invalid, text};

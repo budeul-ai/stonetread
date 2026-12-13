@@ -12,14 +12,16 @@ use serde_json::Value;
 use stonetread_core::{
     Agent, AgentKey, AgentResolver, AgentSnapshot, AppGateFn, Author, ContextPolicy, DataMap,
     Error, ErrorCode, JsonObject, Message, MessageId, MessageQuery, ModelCallFinish, ModelRegistry,
-    NewQuestion, OutputSpeed, ResolvedModel, Role, RunEvent, RunFinish, RunStatus, RunTotals,
-    ToolCallId, ToolCallQuery, ToolCallStatus, ToolCallUpdate, Usage,
+    NewQuestion, OutputSpeed, ResolvedModel, Role, RunEvent, RunFinish, RunStatus, ToolCallId,
+    ToolCallQuery, ToolCallStatus, ToolCallUpdate,
 };
 
+mod progress;
 mod step;
 mod stream;
 mod tool_history;
 
+pub(crate) use progress::Progress;
 pub(crate) use step::{Window, request_of};
 use tool_history::ToolHistory;
 
@@ -189,25 +191,26 @@ pub(crate) struct Live {
     pub(crate) model: ResolvedModel,
     pub(crate) author: Author,
     pub(crate) table: ToolTable,
-    /// The run's boundary: the last `input_through_seq` `prepare` or `begin_step` gave.
-    pub(crate) boundary: u64,
-    pub(crate) budget: crate::budget::Budget,
-    /// This run's own steps (every attempt's).
-    pub(crate) steps: u32,
-    /// The steps of the run it carries on after its sub-agents, which count toward `max_steps`
-    /// (subagents.md "단계 한도"); 0 for any other run.
-    pub(crate) inherited_steps: u32,
-    pub(crate) usage: Usage,
-    /// The provider's count of the last step's request.
-    pub(crate) last_input_tokens: Option<u64>,
     pub(crate) shared: Arc<Mutex<Shared>>,
-    pub(crate) finish_questions: Vec<NewQuestion>,
+    pub(crate) progress: Progress,
+    pub(crate) pending: PendingFinish,
+    pub(crate) delegation: DelegationState,
+}
+
+/// Data that must be settled atomically with the run's terminal state.
+#[derive(Default)]
+pub(crate) struct PendingFinish {
+    pub(crate) questions: Vec<NewQuestion>,
     /// Incomplete messages to store with the finish.
     pub(crate) cut_short: Vec<Message>,
     /// A model call row a stop or a failure left open, finished with the finish.
     pub(crate) open_model_call: Option<ModelCallFinish>,
     /// On a stop: the calls still running, made `unknown` by the finish.
     pub(crate) unfinished_calls: Vec<ToolCallId>,
+}
+
+#[derive(Default)]
+pub(crate) struct DelegationState {
     /// This run parked `delegate_task` calls (now or in an earlier attempt): it ends once its step's
     /// other tools are done.
     pub(crate) delegated: bool,
@@ -292,7 +295,7 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
         if crate::team::before_step(live).await? {
             return Ok(RunStatus::Succeeded);
         }
-        if live.inherited_steps.saturating_add(live.steps) >= live.snapshot.max_steps {
+        if live.progress.counted_steps() >= live.snapshot.max_steps {
             return Err(Exit::Failed(Error::new(
                 ErrorCode::TooManySteps,
                 format!(
@@ -404,16 +407,13 @@ fn end_without_live(exit: Exit) -> RunEnd {
 /// The finish. The lifecycle fills the observers, their hold and the client tool
 /// clock.
 async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
-    let totals = RunTotals {
-        steps: live.steps,
-        usage: live.usage,
-    };
+    let totals = live.progress.totals;
     // A refused write leaves the fence valid. The supervisor can still settle
     // the reserved call. A true lease loss leaves the reservation for takeover.
     if matches!(outcome, Err(Exit::Lost)) && live.owned.signals.refusal().is_some() {
         return RunEnd::Finished(RunFinish {
             totals,
-            model_call: live.open_model_call.take(),
+            model_call: live.pending.open_model_call.take(),
             ..RunFinish::new(RunStatus::Failed)
         });
     }
@@ -427,7 +427,7 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
     // The sub-agents this attempt started on the stream are suspended before it ends, as a
     // takeover's repair suspends them. One a stop closed is told closed after the finish, once:
     // by the finish's own news (core F6) or by the stop's (subagents.md "AG-UI").
-    for (run, agent) in std::mem::take(&mut live.parked) {
+    for (run, agent) in std::mem::take(&mut live.delegation.parked) {
         live.owned.port.emit(RunEvent::SubagentFinished {
             run,
             agent,
@@ -437,13 +437,14 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
     let mut finish = RunFinish::new(status);
     finish.error = error;
     finish.totals = totals;
-    finish.model_call = live.open_model_call.take();
+    finish.model_call = live.pending.open_model_call.take();
     if matches!(status, RunStatus::Succeeded | RunStatus::Interrupted) {
-        finish.questions = std::mem::take(&mut live.finish_questions);
+        finish.questions = std::mem::take(&mut live.pending.questions);
     }
     // A stop leaves the calls still running `unknown` (runtime.md "멈출 수 없는 도구는...
     // `unknown`으로 적는다"), with their result: a stop is final for them.
     finish.tool_call_updates = live
+        .pending
         .unfinished_calls
         .iter()
         .map(|call| {
@@ -473,7 +474,7 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
             Err(exit) => return end_without_live(exit),
         }
     }
-    let mut messages = std::mem::take(&mut live.cut_short);
+    let mut messages = std::mem::take(&mut live.pending.cut_short);
     match activities(&live).await {
         Ok((made, rewritten)) => {
             messages.extend(made);

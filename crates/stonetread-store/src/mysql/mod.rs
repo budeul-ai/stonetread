@@ -919,6 +919,20 @@ impl Store for MysqlStore {
         })
     }
 
+    fn grant_approver<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        grant_id: GrantId,
+    ) -> StoreFuture<'a, Option<Author>> {
+        Box::pin(async move {
+            scope.validate()?;
+            agent.validate()?;
+            self.retry(|| Box::pin(grants::grant_approver(self, scope, agent, grant_id)))
+                .await
+        })
+    }
+
     fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
         Box::pin(async move {
             query.validate()?;
@@ -1111,6 +1125,21 @@ impl Store for MysqlStore {
                 id.validate()?;
             }
             self.retry(|| Box::pin(reads::runs(self, query))).await
+        })
+    }
+
+    fn first_continuation<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        agent: &'a AgentKey,
+        asking: &'a RunId,
+    ) -> StoreFuture<'a, Option<RunId>> {
+        Box::pin(async move {
+            scope.validate()?;
+            agent.validate()?;
+            asking.validate()?;
+            self.retry(|| Box::pin(reads::first_continuation(self, scope, agent, asking)))
+                .await
         })
     }
 

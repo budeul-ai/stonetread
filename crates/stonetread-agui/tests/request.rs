@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::extract::FromRequest;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
-use stonetread_agui::{Input, ReadRequest, RunAgentInput, decode, read_request};
+use stonetread_agui::{Input, ReadRequest, RunAgentInput, decode, read_request, read_submission};
 use stonetread_core::{
     Answer, ClientToolResult, ErrorCode, Message, NewQuestion, QuestionBody, QuestionKind,
     Remember, RunStatus, RunsOn, ToolSpec,
@@ -213,6 +213,70 @@ async fn e7_a_tool_message_answers_only_a_client_call_of_the_thread(backend: Bac
     assert_eq!(read.tool_results, [expected]);
 }
 
+async fn tracked_input_distinguishes_pending_results_from_retry_history(backend: Backend) {
+    let log = asked(backend).await;
+    let parts = json!([{ "type": "text", "text": "Monday", "id": "p1" }]);
+    let mut input = with(json!([
+        { "id": "echo", "role": "tool", "toolCallId": "c-server", "content": "old" },
+        { "id": "date", "role": "tool", "toolCallId": "c-client", "content": parts },
+        { "id": "reply", "role": "user", "content": "yes", "metadata": { "stonetread": { "questionId": "q1" } } }
+    ]));
+    let (pending, submission) = read_submission(log.store.as_ref(), &log.thread, &input)
+        .await
+        .unwrap();
+    assert_eq!(pending, read(&log, &input).await.unwrap());
+    assert_eq!(
+        pending.tool_results,
+        [ClientToolResult::new("c-client", "Monday").message_id("date")]
+    );
+    assert_eq!(submission.user_ids, ["reply"]);
+    assert_eq!(
+        submission.question_replies,
+        [("reply".into(), "q1".into(), "yes".into())]
+    );
+    assert_eq!(
+        submission.tools,
+        [
+            ("c-server".into(), json!(["echo", "old"])),
+            ("c-client".into(), json!(["date", parts])),
+        ]
+    );
+    assert_eq!(submission.last_tool, None);
+    input.messages.truncate(2);
+    let (_, submission) = read_submission(log.store.as_ref(), &log.thread, &input)
+        .await
+        .unwrap();
+    assert_eq!(submission.last_tool, Some("c-client".into()));
+}
+
+async fn tracked_input_checks_the_last_call_id_after_resume(backend: Backend) {
+    let log = asked(backend).await;
+    let mut input = request(&json!({
+        "threadId":"t-1", "runId":"r-9",
+        "resume":[{"interruptId":"c-approve","status":"resolved","payload":{"approved":true,"remember":"forever"}}],
+        "messages":[{"id":"echo","role":"tool","toolCallId":"x".repeat(200),"content":"old"}]
+    }));
+    assert_eq!(
+        read_submission(log.store.as_ref(), &log.thread, &input)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    input.resume = None;
+    assert_eq!(
+        read(&log, &input).await.unwrap().tool_results,
+        Vec::<ClientToolResult>::new()
+    );
+    assert_eq!(
+        read_submission(log.store.as_ref(), &log.thread, &input)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidId
+    );
+}
+
 async fn e8_resume_approves_with_remember(backend: Backend) {
     let log = asked(backend).await;
     let input = resume(
@@ -320,6 +384,8 @@ on_both_stores!(
     e5_content_parts_keep_their_text,
     e6_question_id_is_read_from_metadata_stonetread,
     e7_a_tool_message_answers_only_a_client_call_of_the_thread,
+    tracked_input_distinguishes_pending_results_from_retry_history,
+    tracked_input_checks_the_last_call_id_after_resume,
     e8_resume_approves_with_remember,
     e9_resume_refuses_with_approved_false_and_skips_cancelled,
     e10_resume_replies_to_an_input,

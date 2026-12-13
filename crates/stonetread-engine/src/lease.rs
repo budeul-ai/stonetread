@@ -28,7 +28,6 @@ pub(crate) struct Lease {
     /// This engine's `worker_name`, as `lease_owner` records it.
     owner: String,
     duration: Duration,
-    store_timeout: Duration,
     clock: LocalClock,
     health: Arc<Health>,
     freeze: Freeze,
@@ -56,7 +55,6 @@ impl Lease {
             store,
             owner: settings.worker_name.clone(),
             duration: settings.lease_duration,
-            store_timeout: settings.store_write_timeout,
             clock,
             health,
             freeze,
@@ -155,13 +153,11 @@ impl Lease {
         }
         self.freeze.pass().await;
         let started = self.clock.now();
-        match self.health.record(
-            within_store_deadline(
-                self.store_timeout,
-                self.store.renew_leases(&self.owner, &runs, self.duration),
-            )
-            .await,
-        ) {
+        match self
+            .health
+            .with_deadline(self.store.renew_leases(&self.owner, &runs, self.duration))
+            .await
+        {
             Ok(states) => {
                 for ((run, attempt), state) in runs.iter().zip(states) {
                     self.settle(run, *attempt, state, started);
@@ -205,9 +201,11 @@ impl Lease {
             return;
         }
         self.freeze.pass().await;
-        match self.health.record(
-            within_store_deadline(self.store_timeout, self.store.cancel_requests(&runs)).await,
-        ) {
+        match self
+            .health
+            .with_deadline(self.store.cancel_requests(&runs))
+            .await
+        {
             Ok(requested) => {
                 let held = self.held();
                 for run in requested {
@@ -234,14 +232,15 @@ impl Lease {
 
     /// Lets go of every held run (runtime.md "담당을 내려놓을 때는 `lease_until`을 지금으로 당겨
     /// 놓는다").
-    pub(crate) async fn release_all(&self) {
-        let runs: Vec<(RunRef, u32)> = {
+    pub(crate) async fn release_all(&self, unconfirmed: Vec<(RunRef, u32)>) {
+        let mut runs: Vec<(RunRef, u32)> = {
             let _renewing = self.renewing.lock().await;
             self.held()
                 .drain()
                 .map(|(run, held)| (run, held.attempt))
                 .collect()
         };
+        runs.extend(unconfirmed);
         // A slow connection releasing one lease must not prevent the others from being offered.
         futures::stream::iter(runs)
             .for_each_concurrent(crate::settings::WRITE_JOBS, |(run, attempt)| async move {
@@ -252,13 +251,11 @@ impl Lease {
 
     async fn release_attempt(&self, run: &RunRef, attempt: u32, how: Release) {
         self.freeze.pass().await;
-        if let Err(error) = self.health.record(
-            within_store_deadline(
-                self.store_timeout,
-                self.store.release_run(run, &self.owner, attempt, how),
-            )
-            .await,
-        ) {
+        if let Err(error) = self
+            .health
+            .with_deadline(self.store.release_run(run, &self.owner, attempt, how))
+            .await
+        {
             tracing::warn!(%error, run = %run.run_id, "the run could not be released; its lease will lapse");
         }
     }
@@ -273,7 +270,7 @@ pub(crate) async fn within_store_deadline<T>(
     tokio::time::timeout(timeout, call)
         .await
         .map_err(|elapsed| {
-            stonetread_core::Error::store("a run ownership or recovery operation timed out")
+            stonetread_core::Error::store("a store control or recovery operation timed out")
                 .with_source(elapsed)
         })?
 }
@@ -283,16 +280,18 @@ pub(crate) async fn within_store_deadline<T>(
 /// 센다)").
 pub(crate) struct Health {
     clock: LocalClock,
+    timeout: Duration,
     /// The local time of the first success after the last failure (or of the start); `None`
     /// right after a failure.
     since: Mutex<Option<Instant>>,
 }
 
 impl Health {
-    pub(crate) fn new(clock: LocalClock) -> Self {
+    pub(crate) fn new(clock: LocalClock, timeout: Duration) -> Self {
         let now = clock.now();
         Self {
             clock,
+            timeout,
             since: Mutex::new(Some(now)),
         }
     }
@@ -316,6 +315,15 @@ impl Health {
     pub(crate) fn healthy_for(&self, span: Duration) -> bool {
         self.since()
             .is_some_and(|since| self.clock.now().saturating_duration_since(since) >= span)
+    }
+
+    /// Bound each control or sweep operation separately. A timeout breaks the healthy
+    /// span for lease takeovers, but the sweep can still inspect its other queues.
+    pub(crate) async fn with_deadline<T>(
+        &self,
+        call: impl Future<Output = stonetread_core::Result<T>>,
+    ) -> stonetread_core::Result<T> {
+        self.record(within_store_deadline(self.timeout, call).await)
     }
 
     /// Records what a store call came back with, and passes it on. Only `STORE_FAILED` is a

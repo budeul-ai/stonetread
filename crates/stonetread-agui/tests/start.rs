@@ -331,6 +331,48 @@ async fn b5_join_while_running_restates_what_is_open(backend: Backend) {
     }
 }
 
+/// The event limit alone would fit this run in a single read. A short byte-limited
+/// page must not end the replay or duplicate the prefix when the subscriber joins.
+#[tokio::test]
+async fn join_reads_past_a_short_page_and_restates_the_open_text_once() {
+    let log = Log::new();
+    let mut run = log.start("r1", "assistant").await;
+    let prefix = "x".repeat(1_100_000);
+    log.emit(
+        &mut run,
+        &[
+            RunEvent::TextStarted {
+                message: "m1".into(),
+            },
+            RunEvent::TextDelta {
+                message: "m1".into(),
+                delta: prefix.clone(),
+            },
+            RunEvent::TextDelta {
+                message: "m1".into(),
+                delta: "end".into(),
+            },
+        ],
+    )
+    .await;
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let pod = pod(&store);
+    let mut stream = pod.subscribe(&log, Subscribe::join()).await;
+    let frames = until(&mut stream, log.head().await).await;
+    assert!(probe.calls("events") > 1);
+    let text: String = frames
+        .iter()
+        .filter_map(|frame| match &frame.event {
+            ag_ui::Event::TextMessageContent(part) => Some(part.delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text.len(), prefix.len() + 3);
+    assert!(text.starts_with(&prefix) && text.ends_with("end"));
+    assert_eq!(pod.tailer.check_failures(), 0);
+}
+
 async fn b6_join_while_running_gives_the_finished_but_unstored_step(backend: Backend) {
     let log = backend.log().await;
     let mut run = closed_but_not_stored(&log).await;

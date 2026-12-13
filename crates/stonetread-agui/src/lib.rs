@@ -15,6 +15,7 @@
 //!   writes through and wakes the tailer after each write.
 
 mod projection;
+mod reads;
 mod request;
 mod snapshot;
 mod sse;
@@ -29,7 +30,7 @@ mod check;
 
 use std::time::Duration;
 
-pub use request::{Input, InputLimit, ReadRequest, decode, read_request};
+pub use request::{Input, InputLimit, ReadRequest, decode, read_request, read_submission};
 pub use snapshot::{ThreadSnapshot, snapshot};
 pub use sse::{Sse, frame, last_event_id, sse};
 pub use subscribe::{Frame, Subscription, Subscriptions, ThreadUpdated, ThreadWatch};

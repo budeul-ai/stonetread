@@ -42,6 +42,11 @@ pnpm -C docs start
 
 ## 변경 범위에 맞춰 테스트하기
 
+[기능별 구현과 테스트](docs/development/change-guide.md) · [보존할 동작](docs/development/invariants.md) · [장애 재현](docs/development/debugging.md) · [로컬 검증 명령](docs/development/testing.md)
+
+`./scripts/check fast`는 외부 서비스 없이 Rust 포맷과 라이브러리 테스트를 확인한다.
+`engine`, `store`, `python`, `agui`, `full`은 각 범위의 통합 검증을 실행한다.
+
 로컬에서는 수정한 크레이트와 동작을 먼저 확인한다. 예를 들어 실행 계획을 바꾸면
 `cargo test --locked -p stonetread --test dispatch`로 메모리 경로를 검증할 수 있다.
 

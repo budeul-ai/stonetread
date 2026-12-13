@@ -2,9 +2,10 @@
 
 use stonetread_core::{
     AgentKey, CompactionRecord, Error, ErrorCode, ExecutionScope, MessageQuery, ModelCallRecord,
-    QuestionQuery, QuestionRecord, QuestionStatus, Result, Role, RunQuery, RunRecord, RunRef,
-    RunStatus, RunSummary, RunSummaryQuery, RunsOn, StoredConversation, StoredEvent, StoredMessage,
-    ThreadHead, ThreadRecord, ToolCall, ToolCallQuery, ToolCallRecord, split_toolset_tool,
+    QuestionQuery, QuestionRecord, QuestionStatus, Result, Role, RunId, RunQuery, RunRecord,
+    RunRef, RunStatus, RunSummary, RunSummaryQuery, RunsOn, StoredConversation, StoredEvent,
+    StoredMessage, ThreadHead, ThreadRecord, ToolCall, ToolCallQuery, ToolCallRecord,
+    split_toolset_tool,
 };
 
 use super::state::World;
@@ -76,6 +77,26 @@ pub(super) fn cancel_requests(world: &World, runs: &[RunRef]) -> Vec<RunRef> {
         })
         .cloned()
         .collect()
+}
+
+pub(super) fn first_continuation(
+    world: &World,
+    scope: &ExecutionScope,
+    agent: &AgentKey,
+    asking: &RunId,
+) -> Option<RunId> {
+    world
+        .scopes
+        .get(scope)?
+        .rows
+        .runs
+        .iter()
+        // During a chunked purge the asking run can disappear first. Match
+        // MySQL's ON DELETE SET NULL and only consider its later readers.
+        .skip_while(|row| &row.run.run_id != asking)
+        .skip(1)
+        .find(|row| &row.run.agent == agent && row.run.continues.as_ref() == Some(asking))
+        .map(|row| row.run.run_id.clone())
 }
 
 pub(super) fn runs(world: &World, query: &RunQuery) -> Vec<RunRecord> {

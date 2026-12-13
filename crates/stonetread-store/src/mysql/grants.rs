@@ -2,7 +2,8 @@
 
 use sqlx::{AssertSqlSafe, MySql, Transaction};
 use stonetread_core::{
-    Author, Error, ErrorCode, ExecutionScope, Grant, GrantId, GrantLookup, GrantQuery, NewGrant,
+    AgentKey, Author, Error, ErrorCode, ExecutionScope, Grant, GrantId, GrantLookup, GrantQuery,
+    NewGrant,
 };
 use time::UtcDateTime;
 
@@ -74,6 +75,24 @@ pub(super) async fn find_grant(store: &MysqlStore, lookup: &GrantLookup) -> Res<
         .fetch_optional(&store.pool)
         .await?;
     found.as_ref().map(rows::grant).transpose()
+}
+
+pub(super) async fn grant_approver(
+    store: &MysqlStore,
+    scope: &ExecutionScope,
+    agent: &AgentKey,
+    grant_id: GrantId,
+) -> Res<Option<Author>> {
+    let author: Option<String> = sqlx::query_scalar(
+        "SELECT granted_by FROM st_grants WHERE id = ? AND agent_key = ? \
+         AND grant_scope IN ((SELECT id FROM st_execution_scopes WHERE scope_key = ?), 0)",
+    )
+    .bind(grant_id.0)
+    .bind(agent.as_str())
+    .bind(scope.storage_key())
+    .fetch_optional(&store.pool)
+    .await?;
+    Ok(author.map(Author::new))
 }
 
 pub(super) async fn grants(store: &MysqlStore, query: &GrantQuery) -> Res<Vec<Grant>> {

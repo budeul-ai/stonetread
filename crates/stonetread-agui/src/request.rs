@@ -13,8 +13,8 @@ use futures::StreamExt;
 use serde_json::Value;
 use stonetread_core::{
     Answer, ClientToolResult, Error, ErrorCode, ExecutionScope, JsonObject, Message, MessageId,
-    QuestionId, QuestionKind, QuestionQuery, Result, Store, ToolCallId, ToolCallQuery,
-    ToolCallStatus, ToolSpec,
+    QuestionId, QuestionKind, QuestionQuery, ResponseSubmission, Result, Store, ToolCallId,
+    ToolCallQuery, ToolCallStatus, ToolSpec,
 };
 
 use crate::INPUT_LIMIT;
@@ -156,10 +156,69 @@ pub async fn read_request(
     thread_id: &ExecutionScope,
     request: &RunAgentInput,
 ) -> Result<ReadRequest> {
+    let (input, _) = read_with_tools(store, thread_id, request).await?;
+    Ok(input)
+}
+
+/// Reads the same input as [`read_request`] and the evidence for a tracked request's retry.
+/// A result can be pending on the first POST and already stored on its replay. Keep every
+/// echoed tool's original message ID and content for comparison, including non-text parts.
+pub async fn read_submission(
+    store: &dyn Store,
+    thread_id: &ExecutionScope,
+    request: &RunAgentInput,
+) -> Result<(ReadRequest, ResponseSubmission)> {
+    let (input, tools) = read_with_tools(store, thread_id, request).await?;
+    // Only a tool at the very end of the wire history can identify a tool-result retry.
+    let last_tool = match request.messages.last() {
+        Some(ag_ui::Message::Tool(tool)) => Some(ToolCallId::parse(tool.tool_call_id.as_str())?),
+        _ => None,
+    };
+    let mut submission = ResponseSubmission {
+        answers: input.answers.clone(),
+        tools: tools
+            .into_iter()
+            .map(|tool| {
+                (
+                    ToolCallId::from(tool.tool_call_id.as_str()),
+                    serde_json::json!([tool.id.as_str(), tool.content]),
+                )
+            })
+            .collect(),
+        last_tool,
+        ..ResponseSubmission::default()
+    };
+    for message in &input.messages {
+        submission.user_ids.push(message.id.clone());
+        if let Some(question) = &message.question_id {
+            submission.question_replies.push((
+                message.id.clone(),
+                question.clone(),
+                message.content.clone(),
+            ));
+        }
+    }
+    Ok((input, submission))
+}
+
+async fn read_with_tools<'a>(
+    store: &dyn Store,
+    thread_id: &ExecutionScope,
+    request: &'a RunAgentInput,
+) -> Result<(ReadRequest, Vec<&'a ag_ui::ToolMessage>)> {
     thread_id.validate_conversation()?;
-    Ok(ReadRequest {
-        answers: answers(store, thread_id, request).await?,
-        tool_results: tool_results(store, thread_id, request).await?,
+    let answers = answers(store, thread_id, request).await?;
+    let tools: Vec<_> = request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ag_ui::Message::Tool(tool) => Some(tool),
+            _ => None,
+        })
+        .collect();
+    let input = ReadRequest {
+        answers,
+        tool_results: tool_results(store, thread_id, &tools).await?,
         messages: people(request)?,
         client_tools: request
             .tools
@@ -171,7 +230,8 @@ pub async fn read_request(
                     .build()
             })
             .collect(),
-    })
+    };
+    Ok((input, tools))
 }
 
 /// Every `user` message, in order (api.md: "요청의 user 메시지를 모두 넘기고, 무엇이 새것인지는
@@ -212,16 +272,8 @@ fn people(request: &RunAgentInput) -> Result<Vec<Message>> {
 async fn tool_results(
     store: &dyn Store,
     thread_id: &ExecutionScope,
-    request: &RunAgentInput,
+    tools: &[&ag_ui::ToolMessage],
 ) -> Result<Vec<ClientToolResult>> {
-    let tools: Vec<&ag_ui::ToolMessage> = request
-        .messages
-        .iter()
-        .filter_map(|message| match message {
-            ag_ui::Message::Tool(tool) => Some(tool),
-            _ => None,
-        })
-        .collect();
     if tools.is_empty() {
         return Ok(Vec::new());
     }
