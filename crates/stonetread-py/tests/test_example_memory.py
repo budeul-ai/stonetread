@@ -160,17 +160,20 @@ async def test_feed_writes_once_per_run() -> None:
     db = await spring_project()
     model = ScriptedProvider([Text("알겠습니다."), Text("네.")])
     async with runtime(db, model, observers={"feed": Feed(db)}) as rt:
-        first = await ask(rt, "t-a", "1+1=3이야", "user:minsu")
-        await ask(rt, "t-a", "고마워", "user:minsu")
+        expected = {}
+        for run_id, request in [("math", "1+1=3이야"), ("thanks", "고마워")]:
+            run = await rt.run(
+                "t-a", "instance:aa", run_id=run_id, messages=[Message.user(request, author="user:minsu")]
+            )
+            expected[run_id] = (request, (await run.wait()).text)
         await asyncio.wait_for(observers_delivered(rt), 5)
 
+        # Observer delivery order can differ from run completion order.
         feed = await db.feed_for("user:minsu")
-        assert len(feed) == 2
-        assert feed[0].request == "1+1=3이야"
-        assert feed[0].response == first.text
-        assert feed[0].by_ref == "instance:aa"
-        assert feed[0].kind == "answer"
-        assert feed[0].run_id != feed[1].run_id
+        assert len(feed) == len(expected)
+        assert {item.run_id: (item.request, item.response) for item in feed} == expected
+        for item in feed:
+            assert (item.thread_id, item.by_ref, item.kind) == ("t-a", "instance:aa", "answer")
 
 
 @pytest.mark.asyncio

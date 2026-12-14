@@ -247,17 +247,33 @@ async fn feed_writes_once_per_run() -> stonetread::Result<()> {
         .observer("feed", app::Feed::new(db.clone()))
         .build()
         .await?;
-    let first = ask(&runtime, "t-a", "1+1=3이야", "user:minsu").await?;
-    ask(&runtime, "t-a", "고마워", "user:minsu").await?;
+    let mut expected = Vec::new();
+    for (id, request) in [("math", "1+1=3이야"), ("thanks", "고마워")] {
+        let run = runtime
+            .run(
+                RunRequest::new("t-a", "instance:aa")
+                    .run_id(id)
+                    .message(Message::user(request).author("user:minsu")),
+            )
+            .await?;
+        expected.push((id, request, run.wait().await?.text()));
+    }
     within("the feed", observers_delivered(&runtime)).await?;
 
+    // Observer delivery order can differ from run completion order.
     let feed = db.feed_for("user:minsu").await;
-    assert_eq!(feed.len(), 2);
-    assert_eq!(feed[0].request, "1+1=3이야");
-    assert_eq!(feed[0].response, first.text());
-    assert_eq!(feed[0].by.as_str(), "instance:aa");
-    assert_eq!(feed[0].kind, app::FeedKind::Answer);
-    assert_ne!(feed[0].run, feed[1].run);
+    assert_eq!(feed.len(), expected.len());
+    for (id, request, response) in expected {
+        let item = feed
+            .iter()
+            .find(|item| item.run.as_str() == id)
+            .expect("feed entry");
+        assert_eq!(item.thread.as_str(), "t-a");
+        assert_eq!(item.request, request);
+        assert_eq!(item.response, response);
+        assert_eq!(item.by.as_str(), "instance:aa");
+        assert_eq!(item.kind, app::FeedKind::Answer);
+    }
     runtime.shutdown().await;
     end(&model);
     Ok(())
