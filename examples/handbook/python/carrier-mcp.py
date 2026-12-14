@@ -1,26 +1,29 @@
 import asyncio
 
-from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, ToolContext
-from stonetread.mcp import McpToolset, ToolsetTool
+from stonetread import Agent, Answer, MemoryStore, Message, Runtime
+from stonetread.mcp import McpToolset
 from stonetread.testing import Call, ScriptedProvider, Text
-
-
-def carrier_gate(tool: ToolsetTool, ctx: ToolContext) -> PermissionDecision:
-    if tool.name == "track_parcel":
-        return PermissionDecision.open()
-    if tool.name == "book_pickup":
-        return PermissionDecision.approval("acme-east 계정으로 수거를 예약할까요?")
-    return PermissionDecision.deny("등록되지 않은 배송 도구입니다.")
 
 
 async def main() -> None:
     # Deskhand 데모 서버가 정의한 로컬 acme-east 계정.
-    carrier = McpToolset(
-        "carrier", "http://127.0.0.1:18085/mcp",
-        account="acme-east", account_owner="user:sam",
-        credentials=lambda request: "demo-token-east-7f3a",
-        tools=["track_parcel", "book_pickup"], idempotent=["track_parcel"], gate=carrier_gate,
-    )
+    config = {
+        "name": "carrier",
+        "url": "http://127.0.0.1:18085/mcp",
+        "account": "mcp:v1:acme-east",
+        "account_owner": {"id": "user:sam"},
+        "tools": ["track_parcel", "book_pickup"],
+        "idempotent": ["track_parcel"],
+        "policy": {
+            "default": {"closed": "등록되지 않은 배송 도구입니다."},
+            "open": ["track_parcel"],
+            "approval": [{
+                "tools": ["book_pickup"],
+                "message": "acme-east 계정으로 수거를 예약할까요?",
+            }],
+        },
+    }
+    carrier = McpToolset.from_config(config, credentials=lambda request: "demo-token-east-7f3a")
     agent = Agent("orders", model="scripted", toolsets=[carrier])
     model = ScriptedProvider([
         Call("carrier__track_parcel", {"order_id": "O-123"}),

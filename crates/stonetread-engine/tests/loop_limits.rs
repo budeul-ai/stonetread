@@ -537,7 +537,7 @@ async fn offered_with(
 ) -> (Vec<String>, stonetread_core::Outcome, ScriptedProvider) {
     let mut listed = tools;
     listed.push(toolset_tool("fine", &[]));
-    let ext = TestToolset::new("ext", listed).gate(|_tool, _cx| PermissionDecision::Open);
+    let ext = TestToolset::new("ext", listed).gate(|_tool, _args, _cx| PermissionDecision::Open);
     let model = ScriptedProvider::new()
         .then_call("ext__fine", json!({}))
         .then_text("끝났습니다");

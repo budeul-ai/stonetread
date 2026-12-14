@@ -5,7 +5,8 @@ use stonetread::{Answer, AnswerKind, Remember};
 
 use crate::convert;
 
-const REMEMBER: &[(&str, Remember)] = &[("thread", Remember::Thread), ("always", Remember::Always)];
+pub(crate) const REMEMBER: &[(&str, Remember)] =
+    &[("thread", Remember::Thread), ("always", Remember::Always)];
 
 /// A person's answer to a blocking question: `Answer.approve(..)`, `Answer.reject(..)` or
 /// `Answer.reply(..)`.

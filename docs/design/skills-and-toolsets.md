@@ -38,6 +38,19 @@
 
 `load_skills_from_dir`는 바로 아래의 패키지 디렉터리를 이름순으로 로드한다. 숨김·링크 디렉터리와 `SKILL.md` 없는 디렉터리는 건너뛴다. 잘못 작성된 패키지가 있으면 해당 경로를 담은 오류를 반환한다.
 
+### 본문 승인과 버전 확인 {#skill-approval}
+
+승인 조건은 앱이 등록할 때 지정한다. `SKILL.md`의 머리말은 조건을 바꾸지 못한다. 이름과 설명은 처음부터 모델에 노출된다. 앱이 직접 선택한 Skill은 승인 질문 없이 첫 요청에 들어가므로 선택 권한을 앱에서 검사한다. 미리 싣기와 승인은 함께 등록할 수 없다.
+
+| 시점 | 처리 |
+| --- | --- |
+| 첫 읽기 | 이름과 파일 경로를 먼저 검사한다. `read_skill`에서 선언과 Runtime gate의 승인 조건을 합친다. 거절하면 본문과 첨부를 반환하지 않는다. |
+| 파일과 전용 도구 | 승인 선언 또는 Runtime gate가 있는 Skill은 활성화되기 전까지 첨부를 열 수 없다. `read_skill_file`로 승인을 요청할 수 없다. |
+| 재개 또는 인계 | 성공한 읽기 결과를 기록한 run과 호출의 결과 순번을 대조한다. 본문·첨부, 설명, 승인 선언, 바인딩과 실행 대상이 일치하는 활성화만 복원한다. 연결된 도구가 없는 경우도 같다. |
+| 다음 독립 실행 | `pin_content`가 있으면 정적 본문과 첨부 경로·내용까지 포함한 지문의 앞 32자리를 기억 키에 붙인다. 설정과 무관하게 대기 중인 승인은 원래 버전에만 쓴다. |
+
+승인이 필요한 지연 로더는 앱이 지정한 불변 `revision`을 읽는다. 첫 승인 전에 로더를 부르지 않는다. 결과 본문을 자르기 전에 전체 지문을 저장해 재개와 인계에서 비교한다. Runtime이 같은 실행에서 재승인을 요구하면 이미 읽은 지문까지 대조한다. 개정마다 새로 묻는 앱은 기억 키에 개정 ID를 넣는다. [Rust·Python 예제](../components/skills.mdx)
+
 ### 필요할 때 읽는다
 
 | 요청 | 모델에 제공하는 결과 |
@@ -46,7 +59,7 @@
 | `read_skill_file({"name": "meeting-notes", "path": "references/format.md"})` | 목록에 있는 텍스트 파일의 내용 |
 | 존재하지 않는 Skill·파일 요청 또는 지연 로더 실패 | 도구 결과에 오류를 전달하고 run을 계속한다. 같은 워커가 처리하는 run에서 두 번째로 찾지 못하면 탐색을 멈추라는 안내를 준다. |
 
-지문은 본문과 첨부 파일에서 계산한 SHA-256이다. 정적 Skill은 Agent 스냅샷에 시작 시점 지문을 기록한다. 읽은 지문이 시작 지문과 다르면 `read_skill` 결과에 `changed_since_start: true`가 들어간다. 지연 로더는 실제로 본문을 읽기 전에 지문이 없을 수 있다. 선택하거나 미리 실은 본문도 run 스냅샷에 보존된다.
+지문은 본문과 첨부 파일에서 계산한 SHA-256이다. 정적 Skill은 Agent 스냅샷에 시작 시점 지문을 기록한다. 승인 선언과 Runtime gate가 모두 없는 Skill의 읽기 지문이 시작 지문과 다르면 `read_skill` 결과에 `changed_since_start: true`가 들어간다. 지연 로더는 실제로 본문을 읽기 전에 지문이 없을 수 있다. 선택하거나 미리 실은 본문도 run 스냅샷에 보존된다.
 
 ### Skill 등록과 선택 {#쓰는-모양}
 
@@ -73,10 +86,14 @@ Rust 서비스의 메서드를 묶는 [`#[toolset]`](../components/tools.mdx#loc
 | --- | --- |
 | `name`, `account`, `account_owner` | 도구 이름에 붙일 접두사, 외부 계정 이름표, 승인할 소유자 제공 |
 | `list_tools` | `RunStart`를 받아 `ToolsetListing` 반환 |
-| `gate` | `ToolsetTool`과 `ToolContext`를 받아 호출 전 실행 조건 결정. 기본값은 승인 요청 |
+| `gate` | `ToolsetTool`, 검증한 인자와 `ToolContext`를 받아 호출 전 실행 조건 결정. 기본값은 승인 요청 |
 | `call` | 선택된 도구와 인자, `ToolContext`로 실행하고 `ToolsetOutput` 또는 `ToolsetCallError` 반환 |
 
 Rust와 Python에서는 HTTP 서버 연결에 `McpToolset`, 네트워크 없는 테스트에 `ScriptedToolset`을 쓴다. [McpToolset](../components/mcp.mdx) · [Skill과 Toolset 테스트](../examples/skills-and-toolsets.md#테스트)
+
+### 선언 정책과 워커 인계
+
+[ToolsetPolicy와 연결 설정](declarative-permissions.md#toolset-policy)은 Rust와 Python에서 같은 검사를 거친다. `ToolsetSnapshot`은 계정·소유자 ID와 선언·선택·재시도 설정 지문을 기록한다. 목록이 오래됐는지도 남겨 실행 중 힌트 신뢰 여부가 바뀌지 않게 한다. 같은 run을 인계받을 때 대상이나 지문이 달라진 Toolset은 숨기고 대기 중인 호출도 차단한다. 답변 후 시작한 새 run은 해당 호출의 인자와 정책을 다시 검사한다.
 
 ### Toolset 호출 순서 {#도구-호출-하나가-지나가는-길}
 

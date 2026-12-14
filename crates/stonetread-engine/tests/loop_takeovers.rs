@@ -571,3 +571,250 @@ async fn local_target_change_on_takeover_never_retries_an_unknown_call_elsewhere
     assert_empty(&model.requests()[1].request.tools);
     model.assert_done();
 }
+
+crate::both!(remote_takeover_requires_the_same_account_owner_and_policy);
+async fn remote_takeover_requires_the_same_account_owner_and_policy(backend: Backend) {
+    use stonetread_core::ToolsetPolicy;
+    use support::toolset::{TestToolset, toolset_tool};
+
+    for change in ["account", "owner", "policy"] {
+        let (other, unrelated) = counting("other");
+        let make = |changed| {
+            let label = if changed && change == "account" {
+                "conn-2"
+            } else {
+                "conn-1"
+            };
+            let owner = if changed && change == "owner" {
+                "new"
+            } else {
+                "original"
+            };
+            let mut policy = ToolsetPolicy::closed("restricted").open(["save"]);
+            if changed && change == "policy" {
+                policy = policy.trust_read_only_hint();
+            }
+            let remote = TestToolset::new("docs", vec![toolset_tool("save", &[])])
+                .account(label)
+                .owner(person(owner))
+                .policy(policy);
+            (
+                agent("a")
+                    .tool(other.clone())
+                    .toolset(remote.clone())
+                    .build()
+                    .unwrap(),
+                remote,
+            )
+        };
+        let (original, before) = make(false);
+        let resolver = TestResolver::with(vec![original]);
+        let model = ScriptedProvider::new()
+            .then_call("docs__save", json!({}))
+            .then(
+                Reply::call("docs__save", json!({}))
+                    .and_call("other", json!({}))
+                    .allow_unoffered(),
+            )
+            .then_text("done");
+        let Some(h) =
+            Harness::agents_on(backend, 2, Parts::new(&model).resolver(resolver.clone())).await
+        else {
+            return;
+        };
+        let t = thread("t");
+        let hold = h.a().store.hold_next("start_tool_calls");
+        let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+        hold.entered().await;
+        let (next, after) = make(true);
+        resolver.set(vec![next]);
+        take_over(&h, 0, 1).await;
+        hold.release();
+        run.wait().await.unwrap();
+        assert_eq!(
+            (before.calls().len(), after.calls().len(), unrelated.get()),
+            (0, 0, 1)
+        );
+        let calls = calls_named(&h, &t, "docs__save").await;
+        let code = if change == "policy" {
+            "TOOLSET_TOOL_CHANGED"
+        } else {
+            "TOOLSET_ACCOUNT_CHANGED"
+        };
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call.status, ToolCallStatus::Denied, "{change}");
+            assert!(call.error.unwrap().contains(code), "{change}");
+        }
+        for request in model.requests().iter().skip(1) {
+            assert_eq!(request.request.tools.len(), 1);
+            assert_eq!(request.request.tools[0].name, "other");
+        }
+        model.assert_done();
+    }
+}
+
+#[tokio::test]
+async fn takeover_revalidates_picked_skill_files_and_bindings_before_exposing_them() {
+    use stonetread_core::{Approval, Skill, SkillToolset};
+    for change in [
+        "none",
+        "policy",
+        "added",
+        "removed",
+        "body",
+        "attachment",
+        "binding",
+    ] {
+        let dir = std::env::temp_dir()
+            .join(format!("st-takeover-{}-{change}", std::process::id()))
+            .join("notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (lookup, reads) = counting("lookup");
+        let build = |next: bool| {
+            let body = if next && change == "body" {
+                "changed body"
+            } else {
+                "original"
+            };
+            let text = if next && change == "attachment" {
+                "changed file"
+            } else {
+                "private file"
+            };
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: notes\ndescription: Notes\n---\n{body}"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("format.md"), text).unwrap();
+            let mut skill = Skill::from_dir(&dir).unwrap();
+            if !((next && change == "removed") || (!next && change == "added")) {
+                let message = if next && change == "policy" {
+                    "Changed?"
+                } else {
+                    "Read?"
+                };
+                skill = skill.approval(Approval::new().message(message));
+            }
+            let mut binding = SkillToolset::new(skill).tool(lookup.clone());
+            if next && change == "binding" {
+                binding = binding.tool(counting("more").0);
+            }
+            agent("a").skill_toolset(binding).build().unwrap()
+        };
+        let pause = Pause::new();
+        let model = ScriptedProvider::new()
+            .then(Reply::text("interrupted").pause_after(0, pause.clone()))
+            .then(
+                Reply::call(
+                    "read_skill_file",
+                    json!({"name":"notes","path":"format.md"}),
+                )
+                .and_call("read_skill", json!({"name":"notes"}))
+                .and_call("lookup", json!({}))
+                .allow_unoffered(),
+            )
+            .then_text("done");
+        let resolver = TestResolver::with(vec![build(false)]);
+        let h = Harness::agents(2, Parts::new(&model).resolver(resolver.clone())).await;
+        let t = thread("t");
+        let run = h
+            .a()
+            .engine
+            .run(ask(&t, "a").skill("notes").requested_by(minsu()))
+            .await
+            .unwrap();
+        pause.entered().await;
+        resolver.set(vec![build(true)]);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        take_over(&h, 0, 1).await;
+        run.wait().await.unwrap();
+        let valid = change == "none";
+        let requests = model.requests();
+        assert_eq!(
+            requests[1].tool_names().contains(&"lookup"),
+            valid,
+            "{change}"
+        );
+        assert_eq!(reads.get(), usize::from(valid), "{change}");
+        let answers = results(&requests[2]);
+        assert_eq!(
+            answers.iter().any(|(_, v)| v == "private file"),
+            valid,
+            "{change}"
+        );
+        assert!(
+            !answers
+                .iter()
+                .any(|(_, v)| v.contains("changed file") || v.contains("changed body"))
+        );
+        assert_empty(&h.questions(&t).await);
+    }
+}
+
+crate::both!(takeover_restores_a_committed_guarded_read_without_a_tool_binding);
+async fn takeover_restores_a_committed_guarded_read_without_a_tool_binding(backend: Backend) {
+    use stonetread_core::{Approval, NewGrant, Skill};
+    let pause = Pause::new();
+    let skill = Skill::builder("notes")
+        .description("Notes")
+        .approval(Approval::new().remember_by_name())
+        .revision("r1")
+        .loader(|| async { Ok::<_, String>("version one ".repeat(8000)) })
+        .build();
+    // Put the receipt on the next page of committed tool results.
+    let before = (1..32).fold(Reply::call("ping", json!({})), |step, _| {
+        step.and_call("ping", json!({}))
+    });
+    let model = ScriptedProvider::new()
+        .then(before)
+        .then_call("read_skill", json!({"name":"notes"}))
+        .then(Reply::text("lost").pause_after(0, pause.clone()))
+        .then_call("read_skill", json!({"name":"notes"}))
+        .then_text("finished");
+    let Some(h) = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(
+            agent("a")
+                .skill(skill)
+                .tool(counting("ping").0)
+                .context_policy(stonetread_core::ContextPolicy::new().tool_result_limit(1024))
+                .build()
+                .unwrap(),
+        ),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let grant = h
+        .a()
+        .engine
+        .grant(
+            NewGrant::new("a", "skill.notes")
+                .requested_by(minsu())
+                .every_thread()
+                .granted_by(minsu()),
+        )
+        .await
+        .unwrap();
+    let run = h
+        .a()
+        .engine
+        .run(ask(&t, "a").requested_by(minsu()))
+        .await
+        .unwrap();
+    pause.entered().await;
+    h.a().engine.revoke_grant(grant.id, &minsu()).await.unwrap();
+    take_over(&h, 0, 1).await;
+    run.wait().await.unwrap();
+    let calls = calls_named(&h, &t, "read_skill").await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].allowed_by, Some(AllowedBy::Grant));
+    assert_eq!(calls[1].allowed_by, Some(AllowedBy::Gate));
+    assert_eq!(calls[1].status, ToolCallStatus::Succeeded);
+    assert_empty(&h.questions(&t).await);
+}

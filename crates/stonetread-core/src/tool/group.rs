@@ -46,6 +46,7 @@ pub struct ToolGroup {
     namespace: String,
     description: String,
     tools: Vec<Tool>,
+    approval: Option<crate::Approval>,
     preserve_names: bool,
     deferred: HashSet<String>,
 }
@@ -59,9 +60,17 @@ impl ToolGroup {
             namespace: namespace.to_owned(),
             description: description.to_owned(),
             tools,
+            approval: None,
             preserve_names: false,
             deferred: HashSet::new(),
         }
+    }
+
+    /// Default for members without an explicit open, gate or approval.
+    #[must_use]
+    pub fn approval(mut self, policy: crate::Approval) -> Self {
+        self.approval = Some(policy);
+        self
     }
 
     /// Keep existing flat names when migrating tools referenced by skills or instructions.
@@ -109,6 +118,12 @@ impl ToolGroup {
     pub fn into_tools(mut self) -> Vec<Tool> {
         let group = Arc::new(());
         for tool in &mut self.tools {
+            if !tool.has_gate()
+                && !tool.inner.explicit_open
+                && let Some(policy) = &self.approval
+            {
+                tool.set_approval(policy.clone(), true);
+            }
             let inner = Arc::make_mut(&mut tool.inner);
             let member = ToolMember {
                 namespace: self.namespace.clone(),

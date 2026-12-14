@@ -39,7 +39,7 @@ fn with_toolset(toolset: &ScriptedToolset) -> Agent {
 
 #[tokio::test]
 async fn scripted_toolset_lists_its_tools_and_records_calls() -> stonetread::Result<()> {
-    let notion = notion().gate(|_tool, _cx| PermissionDecision::Open);
+    let notion = notion().gate(|_tool, _args, _cx| PermissionDecision::Open);
     let listing = notion
         .list_tools(&run_start("assistant", &ThreadId::generate()))
         .await
@@ -268,7 +268,7 @@ async fn observers_delivered_waits_for_a_held_observer() -> stonetread::Result<(
 /// The toolset's gate reaches a call of a scripted toolset (keeps `ToolsetTool` in use).
 #[test]
 fn scripted_toolset_gate_reads_the_tool() {
-    let notion = notion().gate(|tool: &ToolsetTool, _cx| {
+    let notion = notion().gate(|tool: &ToolsetTool, _args, _cx| {
         if tool.name() == "create_page" {
             PermissionDecision::Open
         } else {
@@ -280,7 +280,10 @@ fn scripted_toolset_gate_reads_the_tool() {
         .input_schema(json!({}))
         .build();
     // The builder's `gate(f)` shadows the trait's `gate(tool, cx)` (usability note).
-    assert_eq!(Toolset::gate(&notion, &tool, &cx), PermissionDecision::Open);
+    assert_eq!(
+        Toolset::gate(&notion, &tool, &serde_json::json!({}), &cx),
+        PermissionDecision::Open
+    );
 }
 
 /// `TestControl::tick_tail` (api.md "테스트용"; `RuntimeBuilder::manual_ticks`): with manual ticks
@@ -430,4 +433,37 @@ async fn a_suspended_runtime_writes_nothing_until_it_is_resumed() -> stonetread:
     runtime.shutdown().await;
     provider.assert_done();
     Ok(())
+}
+
+#[tokio::test]
+async fn scripted_policy_uses_the_validated_arguments() {
+    let set = notion().policy(
+        ToolsetPolicy::closed("no")
+            .approval(["create_page"], Approval::new().remember("write:{project}")),
+    );
+    let model = ScriptedProvider::new().then_call("notion__create_page", json!({"project":"demo"}));
+    let runtime = Runtime::builder()
+        .store(MemoryStore::new())
+        .model_provider(model.clone())
+        .agent(
+            Agent::builder("assistant")
+                .model("scripted")
+                .toolset(set.clone())
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let run = runtime
+        .run(RunRequest::new("t-1", "assistant").requested_by("user:1"))
+        .await
+        .unwrap();
+    let Outcome::Interrupted(asks) = run.wait().await.unwrap().outcome else {
+        panic!("approval")
+    };
+    assert_eq!(asks[0].remember.as_ref().unwrap().key, "write:demo");
+    assert!(set.calls().is_empty());
+    runtime.shutdown().await;
+    model.assert_done();
 }

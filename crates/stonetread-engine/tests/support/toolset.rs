@@ -9,12 +9,12 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
     Author, PermissionDecision, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError,
-    ToolsetListing, ToolsetOutput, ToolsetTool,
+    ToolsetListing, ToolsetOutput, ToolsetPolicy, ToolsetTool,
 };
 
 use super::Hold;
 
-type GateFn = dyn Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync;
+type GateFn = dyn Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync;
 
 struct State {
     account: Option<&'static str>,
@@ -33,6 +33,7 @@ struct State {
 #[derive(Clone)]
 pub struct TestToolset {
     name: String,
+    policy: Option<ToolsetPolicy>,
     state: Arc<Mutex<State>>,
 }
 
@@ -48,6 +49,7 @@ impl TestToolset {
     pub fn new(name: &str, tools: Vec<ToolsetTool>) -> Self {
         Self {
             name: name.to_owned(),
+            policy: None,
             state: Arc::new(Mutex::new(State {
                 account: None,
                 owner: None,
@@ -82,7 +84,7 @@ impl TestToolset {
     #[must_use]
     pub fn gate(
         self,
-        gate: impl Fn(&ToolsetTool, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
+        gate: impl Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
     ) -> Self {
         self.state().gate = Some(Arc::new(gate));
         self
@@ -139,6 +141,15 @@ impl TestToolset {
     }
 }
 
+impl TestToolset {
+    /// Use the same declarative policy as a remote server.
+    #[must_use]
+    pub fn policy(mut self, policy: ToolsetPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+}
+
 impl Toolset for TestToolset {
     fn name(&self) -> &str {
         &self.name
@@ -166,11 +177,36 @@ impl Toolset for TestToolset {
         futures::future::ready(listed).boxed()
     }
 
-    fn gate(&self, tool: &ToolsetTool, cx: &ToolContext) -> PermissionDecision {
+    fn declared_policy(&self) -> Option<&ToolsetPolicy> {
+        static ASK: ToolsetPolicy = ToolsetPolicy::ask();
+        if self.state().gate.is_some() {
+            None
+        } else {
+            Some(self.policy.as_ref().unwrap_or(&ASK))
+        }
+    }
+
+    fn check_policy(&self) -> stonetread_core::Result<()> {
+        if let Some(policy) = &self.policy {
+            if self.state().gate.is_some() {
+                return Err(stonetread_core::Error::invalid_argument(
+                    "a toolset cannot combine policy and gate",
+                ));
+            }
+            policy.validate(&self.name, None)?;
+        }
+        Ok(())
+    }
+
+    fn gate(&self, tool: &ToolsetTool, args: &Value, cx: &ToolContext) -> PermissionDecision {
         let gate = self.state().gate.clone();
         match gate {
-            Some(gate) => gate(tool, cx),
-            None => PermissionDecision::approval(format!("Run {}__{}?", self.name, tool.name())),
+            Some(gate) => gate(tool, args, cx),
+            None => self
+                .policy
+                .as_ref()
+                .unwrap_or(&ToolsetPolicy::ask())
+                .evaluate(&self.name, tool, args, false),
         }
     }
 

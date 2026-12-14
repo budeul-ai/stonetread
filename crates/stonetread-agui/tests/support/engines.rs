@@ -533,6 +533,7 @@ impl stonetread_core::Toolset for Mailbox {
     fn gate(
         &self,
         _tool: &stonetread_core::ToolsetTool,
+        _arguments: &serde_json::Value,
         _cx: &stonetread_core::ToolContext,
     ) -> stonetread_core::PermissionDecision {
         stonetread_core::PermissionDecision::approval("Send this mail?")

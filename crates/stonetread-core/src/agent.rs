@@ -571,6 +571,7 @@ impl AgentBuilder {
                 )));
             }
             tool.check_input_schema()?;
+            tool.check_permission()?;
             if RESERVED_TOOL_NAMES.contains(&tool.name()) {
                 return Err(Error::invalid_argument(format!(
                     "`{}` is reserved for skills and cannot be a tool's name",
@@ -607,6 +608,7 @@ impl AgentBuilder {
         for toolset in &agent.toolsets {
             let name = toolset.name();
             check_toolset_name(name)?;
+            toolset.check_policy()?;
             if !toolset_names.insert(name) {
                 return Err(Error::invalid_argument(format!(
                     "agent `{}` has two toolsets named `{name}`",
@@ -871,6 +873,12 @@ pub struct ToolsetSnapshot {
     pub name: String,
     /// The label of its account.
     pub account: Option<String>,
+    /// IDs are stable across display name changes.
+    pub owner_id: Option<String>,
+    /// Validated declaration, selection and retry rules, independent of list order.
+    pub policy_fingerprint: String,
+    /// A listing recovered from the last usable cache after server failure.
+    pub stale: bool,
     /// The MCP revision agreed with the server.
     pub revision: Option<String>,
     /// The tools, with their names and schemas fixed for the run.
@@ -1702,6 +1710,10 @@ mod tests {
                 name: "tone".into(),
                 description: "말투".into(),
                 fingerprint: Some("ab".repeat(32)),
+                approval_fingerprint: None,
+                revision: None,
+                lazy: false,
+                runtime_gate: false,
                 preloaded: true,
                 tools: Vec::new(),
                 toolsets: Vec::new(),
@@ -1713,6 +1725,9 @@ mod tests {
             toolsets: vec![ToolsetSnapshot {
                 name: "notion".into(),
                 account: Some("jiyoung@example.com".into()),
+                owner_id: None,
+                policy_fingerprint: "v1".into(),
+                stale: false,
                 revision: Some("2026-07-28".into()),
                 tools: vec![
                     ToolsetTool::builder("search")

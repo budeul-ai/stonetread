@@ -9,16 +9,17 @@ pub use crate::MysqlStore;
 #[cfg(feature = "openai-responses")]
 pub use crate::openai_responses;
 pub use crate::{
-    AcceptedMessage, Agent, AgentKey, AgentResolver, AguiRunOptions, Answer, Author,
+    AcceptedMessage, Agent, AgentKey, AgentResolver, AguiRunOptions, Answer, Approval, Author,
     ClientToolResult, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
     Data, ErrorCode, ExecutionScope, ExternalMessage, FinishedRun, GateDecision, GateError, Grant,
     GrantQuery, Input, Instruction, Interrupt, MemoryStore, Message, MessageId, ModelSpec,
-    NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion, PermissionDecision, Question,
-    QuestionId, QuestionKind, Received, RecentRuns, Remember, ResolveError, RunHandle, RunId,
-    RunObserver, RunRef, RunRequest, RunResult, RunStart, RunStatus, Runtime, Skill, SkillToolset,
-    StoredMessage, Subagent, SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy,
-    ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolError, ToolEvent,
-    ToolGroup, ToolMember, ToolResult, ToolTarget, load_skills_from_dir, openai, qwen_cloud,
+    NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion, PermissionDecision,
+    PermissionInfo, PermissionMode, PermissionSource, Question, QuestionId, QuestionKind, Received,
+    RecentRuns, Remember, RememberInfo, ResolveError, RunHandle, RunId, RunObserver, RunRef,
+    RunRequest, RunResult, RunStart, RunStatus, Runtime, Skill, SkillToolset, StoredMessage,
+    Subagent, SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy, ThreadId,
+    ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolError, ToolEvent, ToolGroup,
+    ToolMember, ToolResult, ToolTarget, ToolsetPolicy, load_skills_from_dir, openai, qwen_cloud,
     shutdown_signal, tool, toolset,
 };
 pub use crate::{Collaboration, TaskHandle, TaskSnapshot, TaskStatus, TaskWatch, TeamLink};

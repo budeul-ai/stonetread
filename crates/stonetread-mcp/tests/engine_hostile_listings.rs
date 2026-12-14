@@ -17,6 +17,7 @@ use support::{capture, toolset};
 
 fn open(
     _tool: &stonetread_core::ToolsetTool,
+    _arguments: &serde_json::Value,
     _cx: &stonetread_core::ToolContext,
 ) -> PermissionDecision {
     PermissionDecision::Open

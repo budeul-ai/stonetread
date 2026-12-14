@@ -471,16 +471,16 @@ fn default_may_answer(question: &QuestionRecord, by: &Author) -> bool {
 /// Remembering is offered only by an approval whose body offers a key, and taken only with
 /// `Approve` (core A4).
 fn check_remember(check: &Check<'_>) -> Result<()> {
-    if check.answer.remember.is_none() {
+    let Some(scope) = check.answer.remember else {
         return Ok(());
-    }
+    };
     let question = check.question;
     let offered = question.kind == QuestionKind::Approval
         && question
             .body
             .remember
             .as_ref()
-            .is_some_and(|offer| !offer.key.is_empty());
+            .is_some_and(|offer| offer.allows(scope));
     if offered && check.answer.approves() {
         Ok(())
     } else {

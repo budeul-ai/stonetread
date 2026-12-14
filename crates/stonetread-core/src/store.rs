@@ -1480,7 +1480,7 @@ pub trait Store: Send + Sync + 'static {
     ///   keeps the answer in its stored form (`Answer::to_stored`, which `Answer::from_stored`
     ///   reads back as it was given), who gave it and when.
     /// - **A4.** `remember` is taken only on an `Approve` answer to an `Approval` question that
-    ///   offers a key. Any other answer that carries `remember` is refused with
+    ///   offers a key and allows the chosen scope. Any other answer carrying `remember` is refused with
     ///   `REMEMBER_NOT_OFFERED` and nothing is stored: a `Reject` or a `Reply`, an answer to
     ///   another kind of question, or an answer to a question that offered nothing (no
     ///   `RememberOffer`, or one whose key is empty).

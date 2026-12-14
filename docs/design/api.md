@@ -166,15 +166,30 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 
 ## Skill
 
+Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_content()`와 Python `Skill.from_dir(path, approval=Approval(remember=True), pin_content=True)`는 본문과 첨부까지 같은 버전의 동의만 재사용한다. 지연 로더의 승인에는 불변 `revision`이 필요하다. `Agent::permissions()`는 Skill 이름과 승인 방식, 최종 기억 키도 보여 준다. [읽기 승인](skills-and-toolsets.md#skill-approval)
+
 일반 스킬의 이름과 설명은 모델이 처음부터 볼 수 있다. 본문은 `read_skill`로 읽거나 실행 전에 선택한다. 앱이 등록한 스킬용 도구는 여러 스킬이 이름으로 공유할 수 있다. 모델은 활성 스킬이 선택한 로컬 함수와 원격 도구를 받는다. 한 스킬에 구현을 직접 연결하는 `SkillToolset`도 사용할 수 있다. 미리 싣거나 run 요청에서 선택한 스킬은 첫 요청부터 활성화된다. 모델이 직접 읽으면 다음 요청부터 활성화된다. 실행 시에는 해당 도구의 승인 규칙을 적용한다. [Skill & SkillToolset](../components/skills.mdx)
 
 ## Toolset {#toolset}
 
 `McpToolset`은 MCP 2026-07-28 서버의 도구를 `그룹__도구` 형태로 제공한다. 앱이 지정한 계정과 인증 정보로 목록을 조회하고 run에서 사용할 정의를 고정한다. 승인 뒤 실행하기 전에 도구가 사라졌거나 입력 스키마·스킬 연결·계정이 달라졌으면 호출을 거절한다. Rust에서는 `mcp` feature를 켠다. Python 클래스는 `stonetread.mcp`에 있다. [McpToolset](../components/mcp.mdx)
 
+`Toolset::gate(&self, tool, arguments, cx)`는 검증된 JSON 인자를 받는다. `ToolsetPolicy::ask()`, `ask_with(approval)`, `closed(reason)`에서 시작해 명시한 `open`·`approval`·`deny` 규칙을 추가할 수 있다. Python의 `policy=`는 같은 정책을 dict로 받는다. `McpToolset::from_config(config)`와 `McpToolset.from_config(data, credentials=f)`로 저장한 연결을 복원한다. [설정과 사용 예제](../components/mcp.mdx)
+
 ## Permission
 
+`Agent::permissions() -> Vec<PermissionInfo>`와 `agent.permissions() -> list[PermissionInfo]`는 이름, 출처, 판정 종류와 동의 조건을 반환한다. `RememberInfo::matches_key`는 후보 검색에 사용한다. `Runtime::builder().require_declared_permissions()` 또는 Python `require_declared_permissions=True`로 로컬 도구의 선언을 강제한다. [정책 목록과 엄격 모드](../components/agents.mdx#declared-permissions)
+
 도구·toolset·앱의 `gate`가 `PermissionDecision`을 반환해 실행 조건을 정한다. 승인이 필요한 호출은 질문을 기록하고 run을 중단한다. 앱이 인증한 사용자의 답을 `answer`에 전달하면 `may_answer`와 질문 상태를 확인하고, 허용된 경우 후속 run에서 호출을 이어간다. `approval`은 사람의 승인 여부를, `idempotent`는 결과를 모를 때 같은 작업을 재시도할 수 있는지를 표현한다. [Permission](../components/permissions.mdx)
+
+| 용도 | Rust | Python |
+| --- | --- | --- |
+| 승인 선언 | `Tool::approval_with(Approval::new().remember("share:{team}"))` | `@tool(approval=Approval(remember="share:{team}"))` |
+| 명시적 허용 | `Tool::open()` | `@tool(open=True)` |
+| 전체 범위까지 제안 | `PermissionDecision::approval("공유?").remember("share").upto(Remember::Always)` | `PermissionDecision.approval("공유?", remember="share", upto="always")` |
+| 질문의 상한 | `question.remember.as_ref().map(|r| r.upto)` | `question.remember.upto if question.remember else None` |
+
+기본 상한 `thread`는 현재 실행 범위에만 동의를 만들 수 있게 한다. 기존 Grant 조회는 그대로다. [기억 키와 범위](declarative-permissions.md#upto)
 
 ## Subagent
 

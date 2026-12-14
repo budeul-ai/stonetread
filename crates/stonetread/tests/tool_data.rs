@@ -166,7 +166,7 @@ async fn takeover_checks_only_dependencies_of_the_stored_tools() -> anyhow::Resu
         testing::{Pause, Reply},
     };
 
-    for offered in [false, true] {
+    for (offered, strict) in [(false, false), (true, false), (false, true), (true, true)] {
         let paused = Pause::new();
         let mut model =
             ScriptedProvider::new().then(Reply::text("partial").pause_after(1, paused.clone()));
@@ -193,8 +193,16 @@ async fn takeover_checks_only_dependencies_of_the_stored_tools() -> anyhow::Resu
             .data(Currency("KRW"))
             .build()
             .await?;
-        // The new worker resolves an agent with price, but has no Shop.
-        let second = build()
+        // The replacement either needs an explicit policy or lacks the Shop.
+        let worker = if strict {
+            build()
+                .data(Shop::default())
+                .data(Currency("KRW"))
+                .require_declared_permissions()
+        } else {
+            build()
+        };
+        let second = worker
             .agent_resolver(agent_resolver_fn(resolve))
             .build()
             .await?;
@@ -211,8 +219,9 @@ async fn takeover_checks_only_dependencies_of_the_stored_tools() -> anyhow::Resu
         let result = tokio::time::timeout(Duration::from_secs(10), run.wait()).await??;
         assert_eq!(store.run(&run.run_ref()).await?.expect("run").attempt, 2);
         if offered {
+            let detail = if strict { "declare" } else { "Shop" };
             assert!(matches!(result.outcome, Outcome::Failed(error)
-                if error.code() == ErrorCode::AgentSetupFailed && error.message().contains("Shop")));
+                if error.code() == ErrorCode::AgentSetupFailed && error.message().contains(detail)));
             assert_eq!(model.requests().len(), 1);
         } else {
             assert_eq!(result.outcome, Outcome::Succeeded);
@@ -221,5 +230,62 @@ async fn takeover_checks_only_dependencies_of_the_stored_tools() -> anyhow::Resu
         model.assert_done();
         second.shutdown().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_permissions_check_static_and_resolved_agents_before_the_model()
+-> stonetread::Result<()> {
+    let model = ScriptedProvider::new();
+    let build = || {
+        Runtime::builder()
+            .require_declared_permissions()
+            .store(MemoryStore::new())
+            .model_provider(model.clone())
+            .data(Shop::default())
+            .data(Currency("KRW"))
+    };
+    let error = build()
+        .agent(assistant()?)
+        .build()
+        .await
+        .expect_err("undeclared");
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(error.message().contains("price"));
+    let candidate = Agent::builder("a")
+        .model("scripted")
+        .skill_tool(price)
+        .build()?;
+    assert_eq!(
+        build()
+            .agent(candidate)
+            .build()
+            .await
+            .expect_err("skill candidate")
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    let rt = build()
+        .agent_resolver(agent_resolver_fn(resolve))
+        .build()
+        .await?;
+    let result = rt
+        .run(RunRequest::new("t", "assistant"))
+        .await?
+        .wait()
+        .await?;
+    assert!(
+        matches!(result.outcome, Outcome::Failed(error) if error.code()==ErrorCode::AgentSetupFailed && error.message().contains("price"))
+    );
+    rt.shutdown().await;
+
+    let declared = Agent::builder("assistant")
+        .model("scripted")
+        .tool(price().open())
+        .tool(stonetread::tools::ask_user())
+        .build()?;
+    build().agent(declared).build().await?.shutdown().await;
+    assert_eq!(model.requests().len(), 0);
+    model.assert_done();
     Ok(())
 }

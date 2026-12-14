@@ -613,10 +613,10 @@ async fn a_lock_wait_timeout_is_tried_again() {
     let (run, fence) = (writer.run.clone(), writer.fence);
     let store = impatient.clone();
     let tried_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+    let counting = trace_this_thread(Count {
         target: "stonetread_store",
         seen: tried_again.clone(),
-    }));
+    });
     let write = tokio::spawn(async move {
         store
             .flush_events(vec![EventBatch {
@@ -663,10 +663,10 @@ async fn renewals_and_writes_never_wait_in_a_cycle() {
         .map(|writer| (writer.run.clone(), 1))
         .collect();
     let retried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let watching = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+    let watching = trace_this_thread(Count {
         target: "stonetread_store::deadlock",
         seen: retried.clone(),
-    }));
+    });
     let renewals = async {
         for _ in 0..30 {
             let states = a.renew_leases(POD_1, &held, LEASE).await.unwrap();
@@ -738,10 +738,10 @@ async fn a_mixed_workload_on_one_thread_meets_no_deadlock() {
     db.clock.advance(Duration::from_secs(2));
     let server_before = server_deadlocks(&db).await;
     let retried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let watching = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+    let watching = trace_this_thread(Count {
         target: "stonetread_store::deadlock",
         seen: retried.clone(),
-    }));
+    });
 
     let writes = async {
         for i in 1..=12 {
@@ -1114,10 +1114,10 @@ async fn first_requests_for_new_threads_never_deadlock() {
     let store = db.store().await;
     let server_before = server_deadlocks(&db).await;
     let retried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let watching = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+    let watching = trace_this_thread(Count {
         target: "stonetread_store::deadlock",
         seen: retried.clone(),
-    }));
+    });
     for round in 0..5 {
         let barrier = Arc::new(Barrier::new(24));
         let mut tasks = Vec::new();
@@ -1154,10 +1154,10 @@ async fn first_requests_for_new_threads_never_deadlock() {
 async fn an_empty_scope_list_sends_no_statement() {
     let Some(db) = database().await else { return };
     let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+    let counting = trace_this_thread(Count {
         target: "sqlx::query",
         seen: sent.clone(),
-    }));
+    });
     let query = RunSummaryQuery::new()
         .agent(contract::build::AGENT)
         .threads(Vec::<ThreadId>::new());
@@ -1433,9 +1433,6 @@ async fn w6_a_write_cycle_that_fails_writes_nothing() {
     holder.close().await;
 }
 
-/// Counts the log events whose target starts with `target`. sqlx reports each statement it
-/// sends to the server, once, as a `sqlx::query` event; the store logs each transaction it
-/// runs again.
 /// M4: no `Debug` of the store and no error text shows any part of a connection URL's
 /// credentials: not a store's, and not those of a URL that is refused (a wrong password with
 /// an `@` in it, as given and percent-encoded, and a URL that does not parse).
@@ -1475,6 +1472,20 @@ async fn no_store_text_shows_the_urls_credentials() {
             );
         }
     }
+}
+
+// With just one registered dispatch, tracing-core can cache the first thread's
+// interest for all threads. A concurrent test without a subscriber can then
+// silence our SQL events. Keep the silent dispatch registered, without changing
+// any thread's default, so each event checks the current thread's subscriber.
+fn trace_this_thread(
+    subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+) -> tracing::subscriber::DefaultGuard {
+    use std::sync::LazyLock;
+    static IDLE: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    LazyLock::force(&IDLE);
+    tracing::subscriber::set_default(subscriber)
 }
 
 /// Every event's fields, as text, whatever its target and level.
@@ -1528,8 +1539,7 @@ async fn logged_while_slow(
         .await
         .unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let capturing =
-        tracing::dispatcher::set_default(&tracing::Dispatch::new(Capture { seen: seen.clone() }));
+    let capturing = trace_this_thread(Capture { seen: seen.clone() });
     let flush = store.flush_events(vec![EventBatch {
         run: writer.run.clone(),
         fence,
@@ -1572,10 +1582,10 @@ async fn record_input_stores_a_history_in_a_fixed_number_of_statements() {
     };
     let statements = async |sent| {
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        let counting = trace_this_thread(Count {
             target: "sqlx::query",
             seen: seen.clone(),
-        }));
+        });
         let outcome = db.harness.store.record_input(sent, &quiet).await.unwrap();
         drop(counting);
         (seen.load(std::sync::atomic::Ordering::SeqCst), outcome)
@@ -1615,10 +1625,10 @@ async fn a_renewal_sends_a_fixed_number_of_statements() {
     }
     let count = async |runs: &[(stonetread_core::RunRef, u32)]| {
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        let counting = trace_this_thread(Count {
             target: "sqlx::query",
             seen: seen.clone(),
-        }));
+        });
         let states = db
             .harness
             .store
@@ -1670,10 +1680,10 @@ async fn stopping_a_thread_costs_what_can_be_stopped() {
         }
         running(&db.harness, thread, "r-live", AGENT, Some(KIM)).await;
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+        let counting = trace_this_thread(Count {
             target: "sqlx::query",
             seen: seen.clone(),
-        }));
+        });
         let stopped = db
             .harness
             .store
@@ -1742,6 +1752,27 @@ async fn a_slow_statement_logs_no_payload_text() {
     );
 }
 
+#[test]
+fn a_query_logged_first_on_another_thread_does_not_silence_this_counter() {
+    fn query() {
+        if tracing::enabled!(target: "sqlx::query", tracing::Level::DEBUG) {
+            tracing::debug!(target: "sqlx::query", "test statement");
+        }
+    }
+
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _counting = trace_this_thread(Count {
+        target: "sqlx::query",
+        seen: seen.clone(),
+    });
+    std::thread::spawn(query).join().unwrap();
+    query();
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Counts the log events whose target starts with `target`. sqlx reports each statement it
+/// sends to the server, once, as a `sqlx::query` event; the store logs each transaction it
+/// runs again.
 struct Count {
     target: &'static str,
     seen: Arc<std::sync::atomic::AtomicUsize>,
@@ -1785,10 +1816,10 @@ async fn a_write_cycle_is_one_round_trip() {
         });
     }
     let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counting = tracing::dispatcher::set_default(&tracing::Dispatch::new(Count {
+    let counting = trace_this_thread(Count {
         target: "sqlx::query",
         seen: sent.clone(),
-    }));
+    });
     let written = db.harness.store.flush_events(batches).await.unwrap();
     drop(counting);
 

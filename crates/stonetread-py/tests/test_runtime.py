@@ -62,6 +62,7 @@ async def test_runtime_forwards_every_native_setting() -> None:
         "data": {"app": object()},
         "gate": lambda call, ctx: PermissionDecision.open(),
         "may_answer": lambda question, answer, by: True,
+        "require_declared_permissions": True,
         "context_policy": ContextPolicy(),
         "output_speed": OutputSpeed.unlimited(),
         "lease_duration": 20,
@@ -714,3 +715,71 @@ async def test_a_run_given_no_client_tools_inherits_the_asking_runs(given: str) 
     assert "deploy" in names  # the agent's own tool is still offered
     assert ("pick_date" in names) == (given == "left out")
     model.assert_done()
+
+def test_inventory_keeps_custom_gates_and_undeclared_tools_distinct() -> None:
+    from stonetread import Approval
+    from stonetread.testing import ScriptedToolset
+
+    @tool
+    def unmarked() -> str:
+        """Unmarked."""
+        return "ok"
+
+    @tool(open=True)
+    def view() -> str:
+        """View."""
+        return "ok"
+
+    @tool(approval=Approval(remember="write:{team}", upto="always"))
+    def save(team: str) -> str:
+        """Save."""
+        return team
+
+    def gate(_: Any, ctx: ToolContext) -> PermissionDecision:
+        raise AssertionError("listing must not execute this gate")
+
+    @tool(gate=gate)
+    def custom() -> str:
+        """Custom."""
+        return "ok"
+
+    docs = ScriptedToolset("docs", tools={"remove":"Remove"}, policy={
+        "default": "ask", "open": ["read"], "deny": [{"tools": ["remove"], "reason": "no"}]
+    })
+    agent = Agent("a", model="scripted", tools=[unmarked, view, save, custom], toolsets=[docs])
+    items = {item.name: item for item in agent.permissions()}
+    assert items["unmarked"].mode == "undeclared"
+    assert items["view"].mode == "open"
+    assert items["custom"].mode == "custom"
+    assert items["docs__remove"].mode == "deny"
+    assert items["docs__*"].mode == "approval"
+    assert items["docs__read"].source_name == "docs"
+    assert items["save"].mode == "approval"
+    remember = items["save"].remember
+    assert remember is not None and remember.upto == "always"
+    assert remember.matches_key("write:team-7") and not remember.matches_key("write:other:team")
+    assert docs.calls == []
+
+
+@pytest.mark.asyncio
+async def test_strict_permissions_check_static_and_resolved_agents_before_the_model() -> None:
+    from stonetread import RunStart
+
+    @tool
+    def price() -> str:
+        """Get price."""
+        return "ok"
+
+    agent = Agent("a", model="scripted", tools=[price])
+    model = ScriptedProvider()
+    with pytest.raises(InvalidArgumentError, match="price"):
+        await make(model, agent, require_declared_permissions=True).start()
+
+    def resolve(_: RunStart) -> Agent:
+        return agent
+
+    async with Runtime(store=MemoryStore(), agent_resolver=resolve, model_providers=[model],
+                       require_declared_permissions=True) as rt:
+        result = await (await rt.run("t", "a")).wait()
+        assert result.error is not None and result.error.code == "AGENT_SETUP_FAILED"
+    assert model.requests == []

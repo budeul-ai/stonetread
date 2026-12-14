@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::JsonObject;
 use crate::error::{Error, Result};
+use crate::{Approval, Ask, JsonObject};
 
 /// The most bytes of a skill's body (skills-and-toolsets.md "스킬이란", hcx-adk's value).
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -36,10 +36,18 @@ pub struct Skill {
     name: String,
     description: String,
     source: Source,
+    access: Access,
     preload: bool,
     tool_refs: Vec<String>,
     /// The front matter's keys other than `name` and `description`, preserved as supplied.
     front_matter: Arc<JsonObject>,
+}
+
+#[derive(Clone, Default)]
+struct Access {
+    approval: Option<Approval>,
+    pin_content: bool,
+    revision: Option<String>,
 }
 
 #[derive(Clone)]
@@ -93,6 +101,7 @@ impl Skill {
             name: name.into(),
             description: String::new(),
             body: BuilderBody::Known(String::new()),
+            access: Access::default(),
             tool_refs: Vec::new(),
         }
     }
@@ -164,6 +173,7 @@ impl Skill {
                 fingerprint,
             })),
             preload: false,
+            access: Access::default(),
             tool_refs: distinct_tool_refs(tool_refs),
             front_matter: Arc::new(front_matter),
         };
@@ -171,6 +181,110 @@ impl Skill {
             .validate()
             .map_err(|error| refuse(error.message().to_owned()))?;
         Ok(skill)
+    }
+
+    /// Require approval when the model reads this skill.
+    #[must_use]
+    pub fn approval(mut self, approval: Approval) -> Self {
+        self.access.approval = Some(approval);
+        self
+    }
+
+    /// Scope reusable grants to this exact version of a static skill.
+    #[must_use]
+    pub fn pin_content(mut self) -> Self {
+        self.access.pin_content = true;
+        self
+    }
+
+    /// Immutable application version fetched by a lazy loader.
+    #[must_use]
+    pub fn revision(mut self, id: impl Into<String>) -> Self {
+        self.access.revision = Some(id.into());
+        self
+    }
+
+    /// The loader's declared version. The application binds this to the actual fetch.
+    #[must_use]
+    pub fn revision_id(&self) -> Option<&str> {
+        self.access.revision.as_deref()
+    }
+
+    /// Resolve the public name and optional content pin in one place for both
+    /// the inventory and the engine. No loader is run to construct a question.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn read_approval(&self) -> Option<Ask> {
+        let policy = self.access.approval.as_ref()?;
+        let mut ask = policy.ask(
+            &format!("skill.{}", self.name()),
+            || {
+                format!(
+                    "Read skill {}? {}",
+                    self.name(),
+                    crate::tool::first_paragraph(self.description())
+                )
+            },
+            |_| None,
+        );
+        if self.access.pin_content
+            && let Some(offer) = &mut ask.remember
+            && let Some(digest) = self.fingerprint()
+        {
+            let hash = digest.strip_prefix("v2:").unwrap_or(digest);
+            offer.key.push(':');
+            offer.key.push_str(&hash[..32]);
+        }
+        Some(ask)
+    }
+
+    /// The declaration is distinct from the content fingerprint. Even an
+    /// unpinned one-off answer must refer to the version originally requested.
+    #[doc(hidden)]
+    pub fn approval_fingerprint(&self) -> Result<Option<String>> {
+        let Some(policy) = self.access.approval.as_ref() else {
+            return Ok(None);
+        };
+        let encoded = serde_json::to_vec(&(policy, self.access.pin_content))
+            .map_err(|_| Error::invalid_argument("cannot serialize skill approval"))?;
+        Ok(Some(hex::encode(Sha256::digest(encoded))))
+    }
+
+    fn check_access(&self) -> Result<()> {
+        if let Some(revision) = self.revision_id()
+            && (!self.is_lazy() || revision.trim().is_empty())
+        {
+            return Err(Error::invalid_argument(
+                "revision needs a lazy skill and a non-empty ID",
+            ));
+        }
+        if let Some(policy) = &self.access.approval {
+            if self.is_preloaded() {
+                return Err(Error::invalid_argument(
+                    "a preloaded skill cannot require approval",
+                ));
+            }
+            if self.is_lazy() && self.revision_id().is_none() {
+                return Err(Error::invalid_argument(
+                    "a lazy skill requiring approval needs a revision",
+                ));
+            }
+            policy.check_schema(Some(&serde_json::Value::Null))?;
+        }
+        if self.access.pin_content {
+            if self.is_lazy() {
+                return Err(Error::invalid_argument(
+                    "pin_content requires a static skill",
+                ));
+            }
+            let Some(offer) = self.read_approval().and_then(|ask| ask.remember) else {
+                return Err(Error::invalid_argument(
+                    "pin_content requires a remembered approval",
+                ));
+            };
+            crate::check_grant_key(&offer.key)?;
+        }
+        Ok(())
     }
 
     /// The body goes into the instructions and the skill leaves the list. Not on a lazy skill:
@@ -297,6 +411,7 @@ impl Skill {
                 self.name
             )));
         }
+        self.check_access()?;
         for name in &self.tool_refs {
             crate::limits::check_tool_name(name)?;
         }
@@ -325,6 +440,7 @@ pub struct SkillBuilder {
     name: String,
     description: String,
     body: BuilderBody,
+    access: Access,
     tool_refs: Vec<String>,
 }
 
@@ -336,6 +452,27 @@ enum BuilderBody {
 }
 
 impl SkillBuilder {
+    /// Require approval when the model reads this skill.
+    #[must_use]
+    pub fn approval(mut self, approval: Approval) -> Self {
+        self.access.approval = Some(approval);
+        self
+    }
+
+    /// Scope reusable grants to this exact version of a static skill.
+    #[must_use]
+    pub fn pin_content(mut self) -> Self {
+        self.access.pin_content = true;
+        self
+    }
+
+    /// Immutable application version fetched by a lazy loader.
+    #[must_use]
+    pub fn revision(mut self, id: impl Into<String>) -> Self {
+        self.access.revision = Some(id.into());
+        self
+    }
+
     /// Selects tools from the agent's skill-only candidates when this skill is active.
     /// Remote members use their model-facing names, such as `calendar__next_slot`.
     #[must_use]
@@ -394,6 +531,7 @@ impl SkillBuilder {
             name: self.name,
             description: self.description,
             source,
+            access: self.access,
             preload: false,
             tool_refs: distinct_tool_refs(self.tool_refs),
             front_matter: Arc::default(),
@@ -457,6 +595,18 @@ pub struct SkillSnapshot {
     pub description: String,
     /// The fingerprint when the run started. `None`: a lazy skill not loaded yet.
     pub fingerprint: Option<String>,
+    /// Static or per-load declaration identity for approval and restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_fingerprint: Option<String>,
+    /// The application-assigned immutable revision, before fetching a lazy skill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Whether a new load can supply different content.
+    #[serde(default)]
+    pub lazy: bool,
+    /// Runtime policy can guard this skill even without a skill-level declaration.
+    #[serde(default)]
+    pub runtime_gate: bool,
     /// Whether its body was in the instructions.
     pub preloaded: bool,
     /// Exact model-facing names of local tools and individual toolset members selected by this skill.
@@ -472,6 +622,14 @@ pub struct SkillSnapshot {
     /// Run whose matching skill body and bound tool declarations authorized this continuation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<crate::RunId>,
+}
+
+impl SkillSnapshot {
+    /// A previously authorized version is required to read an attachment.
+    #[must_use]
+    pub fn guarded(&self) -> bool {
+        self.approval_fingerprint.is_some() || self.runtime_gate
+    }
 }
 
 /// A plain body without NUL has one unambiguous legacy encoding. File-backed

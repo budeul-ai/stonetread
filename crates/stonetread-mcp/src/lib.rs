@@ -20,7 +20,7 @@
 //!     .account("jiyoung@example.com")
 //!     .account_owner(Author::user("jiyoung"))
 //!     .tools(["search", "fetch", "create_page"])
-//!     .gate(|tool, _cx| match tool.name() {
+//!     .gate(|tool, _args, _cx| match tool.name() {
 //!         "search" | "fetch" => PermissionDecision::Open,
 //!         _ => PermissionDecision::approval(format!("Run {} in Notion?", tool.name())).remember("notion.write"),
 //!     })
@@ -53,6 +53,7 @@
 //!   image) `https://` servers are not reached, logged once, and `http://` servers work.
 //! - Everything is logged under the target `stonetread_mcp`; failures in detail at `debug`.
 
+mod config;
 mod connect;
 mod credentials;
 mod outcome;
@@ -60,5 +61,6 @@ mod registry;
 mod render;
 mod toolset;
 
+pub use config::McpToolsetConfig;
 pub use credentials::{CredentialPurpose, CredentialRequest};
 pub use toolset::{McpToolset, McpToolsetBuilder};

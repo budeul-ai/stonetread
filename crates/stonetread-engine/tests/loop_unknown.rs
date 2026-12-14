@@ -563,7 +563,7 @@ async fn toolset_call_ends(
     outcome: Result<ToolsetOutput, ToolsetCallError>,
 ) -> (Harness, ExecutionScope, ScriptedProvider, TestToolset) {
     let docs = TestToolset::new("docs", vec![toolset_tool("search", &["q"])])
-        .gate(|_tool, _cx| PermissionDecision::Open);
+        .gate(|_tool, _args, _cx| PermissionDecision::Open);
     docs.result("search", outcome);
     let model = ScriptedProvider::new()
         .then_call("docs__search", json!({"q": "x"}))
@@ -607,7 +607,7 @@ async fn unknown_in_run(refuse: bool) -> (Harness, ExecutionScope, ScriptedProvi
         "docs",
         vec![toolset_tool("search", &["q"]).idempotent(true)],
     )
-    .gate(move |_tool, _cx| {
+    .gate(move |_tool, _args, _cx| {
         let n = gated.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if refuse && n > 0 {
             PermissionDecision::deny("no longer")
@@ -1012,7 +1012,7 @@ fn on_kims_account(hold: &support::Hold) -> TestToolset {
         ],
     )
     .account("kim@example.com")
-    .gate(|tool, _cx| {
+    .gate(|tool, _args, _cx| {
         if tool.name() == "a" {
             PermissionDecision::approval("보낼까요?")
         } else {

@@ -424,6 +424,7 @@ class Runtime:
         data: Mapping[str, Any] | None = None,
         gate: Callable[[ToolCall, ToolContext], PermissionDecision | Awaitable[PermissionDecision]] | None = None,
         may_answer: Callable[[PendingQuestion, Answer, Author], bool | Awaitable[bool]] | None = None,
+        require_declared_permissions: bool = False,
         context_policy: ContextPolicy | None = None,
         output_speed: OutputSpeed | None = None,
         lease_duration: Seconds | None = None,
@@ -458,6 +459,8 @@ class Runtime:
             )
         if data is not None and not isinstance(data, Mapping):
             raise TypeError(f"data= is a dict, not {type(data).__name__}: data={{\"db\": db}}")
+        if not isinstance(require_declared_permissions, bool):
+            raise TypeError("require_declared_permissions must be a bool")
         if not isinstance(handle_signals, bool):
             raise TypeError(f"handle_signals is a bool, not {type(handle_signals).__name__}")
         self._config: dict[str, Any] = {
@@ -470,6 +473,7 @@ class Runtime:
             "data": MappingProxyType(dict(data)) if data is not None else None,
             "gate": gate,
             "may_answer": may_answer,
+            "require_declared_permissions": require_declared_permissions,
             "context_policy": context_policy,
             "output_speed": output_speed,
             "lease_duration": lease_duration,

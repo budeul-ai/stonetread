@@ -73,7 +73,7 @@ async fn an_idempotent_retry_is_re_checked_and_not_sent_on_another_account() {
     let hold = Hold::new();
     let notion = TestToolset::new("n", vec![toolset_tool("w", &[]).idempotent(true)])
         .account("kim@example.com")
-        .gate(|_tool, _cx| PermissionDecision::Open);
+        .gate(|_tool, _args, _cx| PermissionDecision::Open);
     notion.hold("w", &hold);
     let model = ScriptedProvider::new()
         .then_call("n__w", json!({}))
@@ -1094,7 +1094,7 @@ async fn approve_on_an_input_question_is_invalid_argument() {
 #[tokio::test]
 async fn a_toolset_listing_a_tool_twice_keeps_the_first() {
     let notion = TestToolset::new("n", vec![toolset_tool("w", &[]), toolset_tool("w", &["x"])])
-        .gate(|_tool, _cx| PermissionDecision::Open);
+        .gate(|_tool, _args, _cx| PermissionDecision::Open);
     let model = ScriptedProvider::new().then_text("hi");
     let h = Harness::agents(
         1,

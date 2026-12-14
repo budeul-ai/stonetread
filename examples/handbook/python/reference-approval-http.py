@@ -13,7 +13,7 @@ from stonetread.testing import Call, ScriptedProvider, Text
 
 
 def publish_gate(args: dict, ctx: ToolContext) -> PermissionDecision:
-    return PermissionDecision.approval("회의록을 게시할까요?", remember="meeting.publish")
+    return PermissionDecision.approval("회의록을 게시할까요?", remember="meeting.publish", upto="always")
 
 
 @tool(gate=publish_gate)

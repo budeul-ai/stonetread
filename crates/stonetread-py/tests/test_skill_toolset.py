@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from stonetread import Agent, PermissionDecision, InvalidArgumentError, MemoryStore, Message, Runtime, Skill, SkillToolset, load_skills_from_dir, tool
+from stonetread import Agent, Answer, Approval, PermissionDecision, InvalidArgumentError, MemoryStore, Message, Runtime, Skill, SkillToolset, load_skills_from_dir, tool
 from stonetread.testing import Call, ScriptedProvider, ScriptedToolset, Text
 
 
@@ -78,4 +78,73 @@ async def test_packaged_and_python_skills_select_from_the_same_pool(tmp_path: Pa
     ]
     assert model.requests[-1].tool_names.count("room_code") == 1
     assert model.requests[-1].tool_names.count("calendar__next_slot") == 1
+    model.assert_done()
+
+
+def test_skill_approval_rejects_unstable_or_ambiguous_declarations() -> None:
+    approval = Approval(remember=True)
+    for skill in [
+        Skill("notes", "Notes", "Private", approval=approval, preload=True),
+        Skill("notes", "Notes", "Private", pin_content=True),
+        Skill("notes", "Notes", "Private", approval=Approval(), pin_content=True),
+        Skill("notes", "Notes", "Private", approval=Approval(remember="skill:{name}")),
+        Skill("notes", "Notes", "Private", approval=Approval(remember="x" * 96), pin_content=True),
+        Skill("notes", "Notes", "Private", revision="r1"),
+        Skill("notes", "Notes", load=lambda: "Private", approval=approval),
+        Skill("notes", "Notes", load=lambda: "Private", approval=approval, revision=" "),
+        Skill("notes", "Notes", load=lambda: "Private", approval=approval, revision="r1", pin_content=True),
+    ]:
+        with pytest.raises(InvalidArgumentError):
+            Agent("a", model="mock", skills=[skill])
+    lazy = Skill("notes", "Notes", load=lambda: "Private", revision="r1", approval=approval)
+    assert lazy.revision == "r1"
+    [entry] = Agent("a", model="mock", skills=[lazy]).permissions()
+    assert entry.remember and entry.remember.key == "skill.notes"
+
+
+def test_skill_permission_inventory_resolves_pinned_keys() -> None:
+    from hashlib import sha256
+
+    def key(body: str) -> str:
+        skill = Skill("notes", "Notes", body, approval=Approval(remember=True, upto="always"), pin_content=True)
+        [entry] = Agent("a", model="mock", skills=[skill]).permissions()
+        assert (entry.source, entry.name, entry.mode) == ("skill", "notes", "approval")
+        assert entry.remember and entry.remember.upto == "always"
+        assert entry.remember.matches_key(entry.remember.key)
+        return entry.remember.key
+
+    assert key("private") == f"skill.notes:{sha256(b'private').hexdigest()[:32]}"
+    assert key("private") != key("updated")
+
+
+@pytest.mark.asyncio
+async def test_guarded_skill_files_require_activation_and_observe_content_changes(tmp_path: Path) -> None:
+    directory = tmp_path / "notes"
+    directory.mkdir()
+    (directory / "SKILL.md").write_text("---\nname: notes\ndescription: Meeting notes\n---\nPrivate body")
+    attachment = directory / "format.md"
+    attachment.write_text("Private format")
+
+    def build() -> Agent:
+        skill = Skill.from_dir(directory, approval=Approval(remember=True), pin_content=True)
+        return Agent("office", model="scripted", skills=[skill])
+
+    agent = build()
+    file = Call("read_skill_file", {"name": "notes", "path": "format.md"})
+    model = ScriptedProvider([file, Call("read_skill", {"name": "notes"}), file, Text("done"), file, Text("picked")])
+    async with Runtime(store=MemoryStore(), agents=[agent], model_providers=[model]) as rt:
+        run = await rt.run("t", "office", messages=[Message.user("read", author="user:lee")])
+        [q] = (await run.wait()).interrupts
+        assert q.remember and q.remember.key.startswith("skill.notes:")
+        assert "Private" not in q.message
+        assert "read_skill first" in model.requests[1].messages[-1].text
+        result = await (await rt.answer(run, [Answer.approve(q.id, remember="thread")], by="user:lee")).wait()
+        assert result.outcome == "succeeded"
+        assert model.requests[3].messages[-1].text == "Private format"
+        picked = await rt.run("picked", "office", messages=[Message.user("selected")], skills=["notes"])
+        assert (await picked.wait()).outcome == "succeeded"
+        assert model.requests[5].messages[-1].text == "Private format"
+    attachment.write_text("Edited format")
+    [changed] = build().permissions()
+    assert changed.remember and changed.remember.key != q.remember.key
     model.assert_done()

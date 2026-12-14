@@ -678,6 +678,7 @@ fn remember_offer_to_py<'py>(
     Record::new(py)
         .set("key", offer.key.as_str())?
         .set("any_requester", offer.any_requester)?
+        .set("upto", <&'static str>::from(offer.upto))?
         .set("expires_in", offer.expires_in.map(secs))?
         .build("RememberOffer")
 }

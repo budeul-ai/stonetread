@@ -253,15 +253,12 @@ pub(crate) fn interrupt(question: &PendingQuestion) -> ag_ui::Interrupt {
         marks.insert("accountOwner".into(), person(owner));
     }
     // A retry does not offer remembering (output.md: "기억할 수 있다는 것은 싣지 않는다"); an
-    // offer with an empty key is nothing offered (core A4). Its lifetime is not sent.
+    // offer with an empty key is nothing offered (core A4).
     if let Some(offer) = &question.remember
         && !offer.key.is_empty()
         && question.kind != QuestionKind::Retry
     {
-        marks.insert(
-            "remember".into(),
-            json!({ "key": offer.key, "anyRequester": offer.any_requester }),
-        );
+        marks.insert("remember".into(), remember(offer));
     }
     if !question.choices.is_empty() {
         marks.insert("choices".into(), json!(question.choices));
@@ -378,6 +375,19 @@ pub(crate) fn is_incomplete(event: &Event) -> bool {
         .and_then(|marks| marks.get("incomplete"))
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+/// A client should see exactly the same choices live and after reconnecting.
+pub(crate) fn remember(offer: &stonetread_core::RememberOffer) -> Value {
+    let mut value = json!({
+        "key": offer.key,
+        "anyRequester": offer.any_requester,
+        "upto": offer.upto,
+    });
+    if let Some(duration) = offer.expires_in {
+        value["expiresIn"] = json!(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    }
+    value
 }
 
 #[cfg(test)]

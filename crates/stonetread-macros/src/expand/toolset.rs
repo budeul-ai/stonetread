@@ -15,6 +15,7 @@ struct Group {
     description: LitStr,
     target: Option<Ident>,
     preserve: bool,
+    approval: Option<super::approval::Approval>,
 }
 
 impl Group {
@@ -23,6 +24,7 @@ impl Group {
         let mut description = None;
         let mut target = None;
         let mut preserve = false;
+        let mut approval = None;
         let mut seen = HashSet::new();
         syn::meta::parser(|meta| {
             let key = meta
@@ -35,7 +37,16 @@ impl Group {
             if key == "stateless" {
                 return Ok(());
             }
-            if key == "target" {
+            if key == "approval" {
+                let tokens = if meta.input.peek(syn::token::Paren) {
+                    let inner;
+                    syn::parenthesized!(inner in meta.input);
+                    inner.parse()?
+                } else {
+                    TokenStream::new()
+                };
+                approval = Some(super::approval::Approval::parse(tokens)?);
+            } else if key == "target" {
                 target = Some(meta.value()?.parse()?);
             } else if key == "name" || key == "description" {
                 let value: LitStr = meta.value()?.parse()?;
@@ -69,6 +80,7 @@ impl Group {
             name: name.ok_or_else(|| missing("a #[toolset] needs a name"))?,
             description: description.ok_or_else(|| missing("a #[toolset] needs a description"))?,
             target,
+            approval,
             preserve,
         })
     }
@@ -234,9 +246,14 @@ impl Group {
             name,
             description,
             target,
+            approval,
             preserve,
         } = self;
         let service = service_ident();
+        let approval = approval.map(|a| {
+            let value = a.policy();
+            quote!(.approval(#value))
+        });
         let preserve = preserve.then(|| quote!(.preserve_names()));
         let target_value = Ident::new("__stonetread_target", Span::mixed_site());
         let read_target = target
@@ -254,6 +271,7 @@ impl Group {
                 #read_target
                 let #service = ::std::sync::Arc::new(self);
                 ::stonetread::ToolGroup::new(#name, #description, ::std::vec![#(#members),*])
+                    #approval
                     #preserve
                     #with_target
             }

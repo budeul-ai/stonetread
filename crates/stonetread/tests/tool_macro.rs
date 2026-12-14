@@ -659,3 +659,87 @@ async fn signed_limits_are_inclusive_and_only_an_omitted_field_gets_a_default() 
         assert_eq!(direct.message(), error.message());
     }
 }
+
+/// Create a report.
+#[tool(approval(
+    remember = "report.v1:{team}:{days}",
+    upto = "always",
+    any_requester,
+    remember_expires_in = "30d",
+    expires_in = "10m",
+    message = "Share?"
+))]
+async fn share(team: String, #[arg(default = 7)] days: u32) -> ToolResult<String> {
+    Ok(format!("{team} {days}"))
+}
+
+#[test]
+fn approval_templates_use_published_values_and_preserve_the_prompt() {
+    let cx = tool_context("assistant").build();
+    let action = share();
+    let PermissionDecision::Approval(ask) = action.check(&json!({"team":"dev"}), &cx) else {
+        panic!("expected an approval");
+    };
+    assert_eq!(ask.message, "Share?\ndays=7 (default)");
+    assert_eq!(ask.expires_in, Some(std::time::Duration::from_mins(10)));
+    let offer = ask.offer().unwrap();
+    assert_eq!(offer.key, "report.v1:dev:i=7");
+    assert_eq!(offer.upto, Remember::Always);
+    assert!(offer.any_requester);
+    assert_eq!(offer.expires_in, Some(std::time::Duration::from_hours(720)));
+    let PermissionDecision::Approval(ask) = action.check(&json!({"team":"개발"}), &cx) else {
+        panic!("still asks");
+    };
+    assert!(ask.offer().is_none());
+    assert!(matches!(
+        action.check(&json!({"team":3}), &cx),
+        PermissionDecision::Deny(_)
+    ));
+}
+
+#[test]
+fn open_cannot_erase_an_approval_or_a_gate() {
+    for tool in [
+        share().open(),
+        weather().open().gate(|_, _| PermissionDecision::Open),
+        weather().approval_with(Approval::new().remember("weather:{missing}")),
+    ] {
+        let error = Agent::builder("a")
+            .model("m")
+            .tool(tool)
+            .build()
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReportInput {
+    team: String,
+}
+
+/// A typed tool can use a custom deserializer.
+#[tool(approval(remember = "r:{team}"))]
+async fn typed_report(Input(input): Input<ReportInput>) -> ToolResult<String> {
+    Ok(input.team)
+}
+
+/// A float can be written as an integer in a call.
+#[tool(approval(remember = "r:{ratio}"))]
+async fn floating_report(ratio: f64) -> ToolResult<String> {
+    Ok(ratio.to_string())
+}
+
+#[test]
+fn keys_do_not_guess_transformed_inputs_or_numeric_types() {
+    let cx = tool_context("assistant").build();
+    for (tool, args) in [
+        (typed_report(), json!({"team":"dev"})),
+        (floating_report(), json!({"ratio":1})),
+    ] {
+        let PermissionDecision::Approval(ask) = tool.check(&args, &cx) else {
+            panic!("ask once")
+        };
+        assert!(ask.offer().is_none());
+    }
+}

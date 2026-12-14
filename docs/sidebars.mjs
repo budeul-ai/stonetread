@@ -31,7 +31,8 @@ const sidebars = {
       items: [
         'design/overview', 'design/runtime', 'design/scheduling', 'design/multi-agent',
         'design/subagents', 'design/collaboration', 'design/open-source', 'design/output', 'design/storage',
-        'design/memory', 'design/permissions', 'design/skills-and-toolsets',
+        'design/memory', 'design/permissions', 'design/declarative-permissions',
+        'design/skills-and-toolsets',
         'design/python-bindings', 'design/timestamps', 'design/decisions',
       ],
     },

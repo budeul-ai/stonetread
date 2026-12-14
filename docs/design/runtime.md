@@ -414,11 +414,10 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
     줄을 서서 이어 간다.
     다시 실행한 뒤에도 결과를 모르면 마지막 `unknown`이고, 모델에게 알리고, 두 번째로 묻지 않는다.
 - **Skill.** Agent에 Skill이 있으면 `ContextBuilder`가 그 목록(이름과 설명)을 지침의 끝에 이름순으로
-  붙이고(미리 싣는 Skill은 본문이 이미 지침에 있으므로 목록에서 뺀다), 모델은 본문과 딸린 파일을 도구 둘(`read_skill`, `read_skill_file`)로 읽는다. "쓰는 중"이라는
-  상태는 없다. 읽은 도구 결과가 thread에 저장되고 그것이 기록이다. AgentSnapshot에는 Skill의 이름과 지문을
-  적고, 본문은 적지 않는다(미리 싣는 Skill의 본문은 지침의 일부로 남는다). 읽은 판의 지문이 run이 시작할
-  때의 것과 다르면 도구 결과에 "시작한 뒤에 바뀌었다"를 붙여 지금 본문을 준다. 압축 요약에는 읽어 둔
-  Skill의 이름을 남기고, 모델이 필요하면 다시 읽는다. Skill은 권한을 주지 않는다.
+  붙인다. 미리 싣는 Skill은 지침에 포함하므로 목록에서 뺀다. 모델은 `read_skill`과 `read_skill_file`로 본문과 첨부를 읽는다.
+  활성화는 앱 선택과 저장된 읽기 성공 기록으로 복원한다. 승인 대상 Skill의 버전과 선언을 확인할 수 없으면 현재 본문이나 첨부를 반환하지 않는다.
+  보호하지 않는 Skill이 바뀐 경우 본문에 변경 표시를 붙인다. 전용 도구의 실행은 별도로 검사한다.
+  [읽기 승인과 버전](skills-and-toolsets.md#skill-approval)
   [Skill과 Toolset](skills-and-toolsets.md#스킬)
 - **로컬 도구 그룹.** `#[toolset]`으로 묶은 메서드는 `.tool_group(service.into_group())`으로 등록한다. 각 멤버는 서버에서 실행하는 Tool이다. Agent와 Skill은 `issues__close` 같은 등록 공개명으로 도구를 찾는다. 모델에는 현재 단계에 허용된 멤버만 제시한다. [그룹 등록 예제](../components/tools.mdx#local-toolset)
 - **Toolset.** Agent를 조립할 때 Toolset마다 도구 서버의 도구 목록을 읽어 Agent의 도구에 더하고, 그 이름과 schema,
@@ -483,9 +482,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 - **Runtime의 정책은 실행 조건을 추가할 수 있다.** Tool이나 Toolset이 승인을 요구하면 Runtime의 `gate`가 허용을 반환해도 원래 질문이 유지된다. Runtime이 거절을 반환하면 실행을 차단한다.
 - **Runtime에 앱 공통 `gate` 콜백을 등록할 수 있다**(`.gate(f)`, Python `Runtime(gate=...)`). Tool, Toolset, Client Tool, 내장 도구의 호출에 적용한다. 도구 자체가 이미 거절했으면 그 결정으로 끝난다. 앱은 비동기 콜백에서 DB를 조회해 요청자의 참여 여부나 Agent 사용 권한을 확인할 수 있다. Tool의 `gate`는 도구 인자와 ToolContext를 받는 동기 함수다.
 - 두 정책이 묻는 문구가 다르면 같은 질문에 둘을 함께 표시한다. 두 정책이 같은 기억 조건을 내놓았을 때만 해당 범위와 수명에 맞는 승인을 재사용한다. 입력을 요구한 정책이 있으면 입력도 받아야 하며, 두 입력 스키마가 다르면 충돌로 거절한다.
-- **Client Tool과 프레임워크의 도구에는 거절만 한다.** 앱의 `gate`는 Client Tool 호출과 프레임워크의
-  도구(`ask_user`, `read_skill`, `read_skill_file`)를 거절할 수만 있다. 이것들에 "묻는다"고 하면 그 호출은
-  "이 도구에는 승인을 물을 수 없다"로 거절된다.
+- **내장 도구의 질문을 제한한다.** 앱의 `gate`에서 `read_skill`에 승인을 요구할 수 있다. `read_skill`에 입력을 요구하거나 Client Tool, `ask_user`, `read_skill_file`에 승인·입력을 요구하면 해당 호출을 거절한다.
 - **정책 평가에 실패하면 호출을 거절한다.** 앱의 `gate` 콜백이 실패하면 그 호출은 "권한을 확인하지 못했다"로 거절되고
   run은 계속된다. 예외로 run을 끝내지 않는다. 그 이유의 글은 공개된 상수다(`stonetread::sentences::PERMISSION_NOT_CHECKED`.
   Engine의 `sentences`를 facade가 다시 내놓는다). Python에서 작성한 `gate` 콜백이 실패해도 같은 글을 준다. 정책이 제안한 기억 키가 id의 규칙에 맞지 않는 경우에도 정책 평가가 실패한다:

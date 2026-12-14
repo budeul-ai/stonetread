@@ -13,7 +13,7 @@ async fn main() -> stonetread::Result<()> {
     let tools = ScriptedToolset::new("notes")
         .tool("search", "회의록을 찾습니다")
         .returns("search", json!({"path": "/notes/42"}))
-        .gate(|_, _| PermissionDecision::Open);
+        .gate(|_, _, _| PermissionDecision::Open);
     let agent = Agent::builder("assistant")
         .model("scripted")
         .toolset(tools.clone())

@@ -6,6 +6,7 @@ from unittest import TestCase
 from stonetread import (
     Agent,
     Answer,
+    Approval,
     AnswerNotAllowedError,
     PermissionDecision,
     MemoryStore,
@@ -60,13 +61,10 @@ async def transfer(ctx: ToolContext, to: str, amount: int) -> str:
 def push_gate(args: dict[str, Any], ctx: ToolContext) -> PermissionDecision:
     if args["branch"] == "main":
         return PermissionDecision.deny("main에는 직접 push하지 않는다")
-    # 기억을 내놓는다. 저장소를 키에 넣어서, "계속"이라고 하면 같은 저장소의 push만 다시 묻지 않는다.
-    return PermissionDecision.approval(
-        f"{args['repo']}에 push할까요?", remember=f"github.push:{args['repo']}"
-    )
+    return PermissionDecision.open()
 
 
-@tool(gate=push_gate)
+@tool(gate=push_gate, approval=Approval(remember="github.push:{repo}"))
 async def push(ctx: ToolContext, repo: str, branch: str) -> str:
     """저장소에 push한다."""
     ctx.data["git"].append((repo, branch))
@@ -154,7 +152,8 @@ async def remembered_approval_skips_the_second_question():
         )
         ask = (await run.wait()).interrupts[0]
 
-        # "이 thread에서 계속"으로 승인한다. push_gate가 기억을 내놓았으므로 받는다.
+        assert ask.remember.key == "github.push:acme/site"
+        assert ask.remember.upto == "thread"
         resumed = await runtime.answer(
             "t-1", [Answer.approve(ask.id, remember="thread")], by="user:1"
         )

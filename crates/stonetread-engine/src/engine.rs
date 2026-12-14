@@ -267,6 +267,7 @@ impl EngineBuilder {
         providers: Vec<Arc<dyn ModelProvider>>,
         agents: Vec<Agent>,
         resolver: Option<Arc<dyn AgentResolver>>,
+        require_declared_permissions: bool,
         parts: (
             Option<Arc<AppGateFn>>,
             DataMap,
@@ -309,7 +310,7 @@ impl EngineBuilder {
         // A fixed agent's model spec is checked here, so a bad one is refused at build and not
         // at the first run. A model that does not resolve keeps failing its runs at their start.
         for (key, agent) in &fixed {
-            crate::assemble::check_tool_data(agent, &data, None)
+            crate::assemble::check_tools(agent, &data, None, require_declared_permissions)
                 .map_err(Error::invalid_argument)?;
             if let Ok(resolved) = models.resolve(agent.model()) {
                 resolved.spec.validate().map_err(|error| {
@@ -327,6 +328,7 @@ impl EngineBuilder {
                 agents: fixed,
                 resolver,
                 gate,
+                require_declared_permissions,
                 data,
                 policy,
                 speed,
@@ -358,6 +360,7 @@ impl EngineBuilder {
                 self.providers,
                 agents,
                 self.resolver,
+                settings.require_declared_permissions,
                 (
                     self.gate,
                     self.data,

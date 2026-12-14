@@ -2176,6 +2176,7 @@ impl stonetread_core::Toolset for StuckCredentials {
     fn gate(
         &self,
         _tool: &stonetread_core::ToolsetTool,
+        _arguments: &serde_json::Value,
         _cx: &stonetread_core::ToolContext,
     ) -> PermissionDecision {
         PermissionDecision::Open

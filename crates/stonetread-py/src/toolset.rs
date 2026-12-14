@@ -5,9 +5,9 @@ use std::sync::Arc;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use stonetread::mcp::McpToolset;
+use stonetread::mcp::{McpToolset, McpToolsetBuilder, McpToolsetConfig};
 use stonetread::testing::ScriptedToolset;
-use stonetread::{Toolset, ToolsetTool};
+use stonetread::{Toolset, ToolsetPolicy, ToolsetTool};
 
 use crate::bridge::{Hook, type_name};
 use crate::convert::{self, Record};
@@ -46,6 +46,32 @@ fn dict<'py>(obj: Option<&Bound<'py, PyAny>>, what: &str) -> PyResult<Option<Bou
     }
 }
 
+fn parse<T: serde::de::DeserializeOwned>(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<T> {
+    let value = convert::to_json(obj, name)?;
+    serde_json::from_value(value)
+        .map_err(|_| errors::invalid_argument(obj.py(), format!("invalid {name}")))
+}
+
+fn configured(
+    py: Python<'_>,
+    mut builder: McpToolsetBuilder,
+    credentials: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyMcpToolset> {
+    if let Some(credentials) = credentials.filter(|c| !c.is_none()) {
+        if !credentials.is_callable() {
+            return Err(PyTypeError::new_err(format!(
+                "credentials is a function (request) -> str or None, not {}",
+                type_name(credentials)
+            )));
+        }
+        builder = builder.credentials(hooks::credentials(Hook::new(credentials)?));
+    }
+    let toolset = builder.build().map_err(|error| errors::to_py(py, &error))?;
+    Ok(PyMcpToolset {
+        toolset: Arc::new(toolset),
+    })
+}
+
 /// The tools of an MCP server reached over Streamable HTTP, as an agent's toolset. Its tools are
 /// offered as `{name}__{tool}`. Without `gate`, every call asks for approval.
 #[pyclass(frozen, module = "stonetread", name = "McpToolset")]
@@ -56,12 +82,12 @@ pub(crate) struct PyMcpToolset {
 #[pymethods]
 impl PyMcpToolset {
     /// `credentials(request) -> str | None` gives the bearer token for each listing and call
-    /// (`async def`, or a plain `def` run in a worker thread). `gate(tool, ctx) -> PermissionDecision` is a plain
+    /// (`async def`, or a plain `def` run in a worker thread). `gate(tool, arguments, ctx) -> PermissionDecision` is a plain
     /// `def` called at once before each call; it must not wait on anything. Durations are seconds
     /// or a `timedelta`.
     #[new]
     #[pyo3(signature = (
-        name, url, *, credentials=None, account=None, account_owner=None, tools=None, gate=None,
+        name, url, *, credentials=None, account=None, account_owner=None, tools=None, gate=None, policy=None,
         idempotent=None, timeout=None, headers=None, client_info=None
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -74,6 +100,7 @@ impl PyMcpToolset {
         account_owner: Option<&Bound<'_, PyAny>>,
         tools: Option<&Bound<'_, PyAny>>,
         gate: Option<&Bound<'_, PyAny>>,
+        policy: Option<&Bound<'_, PyAny>>,
         idempotent: Option<&Bound<'_, PyAny>>,
         timeout: Option<&Bound<'_, PyAny>>,
         headers: Option<&Bound<'_, PyAny>>,
@@ -84,14 +111,8 @@ impl PyMcpToolset {
         if let Some((name, version)) = client_info {
             builder = builder.client_info(name, version);
         }
-        if let Some(credentials) = credentials.filter(|c| !c.is_none()) {
-            if !credentials.is_callable() {
-                return Err(PyTypeError::new_err(format!(
-                    "credentials is a function (request) -> str | None, not {}",
-                    type_name(credentials)
-                )));
-            }
-            builder = builder.credentials(hooks::credentials(Hook::new(credentials)?));
+        if let Some(policy) = policy {
+            builder = builder.policy(parse(policy, "toolset policy")?);
         }
         if let Some(account) = account {
             builder = builder.account(account);
@@ -119,10 +140,20 @@ impl PyMcpToolset {
                 );
             }
         }
-        let toolset = builder.build().map_err(|error| errors::to_py(py, &error))?;
-        Ok(Self {
-            toolset: Arc::new(toolset),
-        })
+        configured(py, builder, credentials)
+    }
+
+    /// Build from the non-secret JSON settings. Durations in data are milliseconds.
+    #[staticmethod]
+    #[pyo3(signature = (data, *, credentials=None))]
+    fn from_config(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        credentials: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let _tokio = crate::rt::handle()?.enter();
+        let config: McpToolsetConfig = parse(data, "MCP toolset configuration")?;
+        configured(py, McpToolset::from_config(config), credentials)
     }
 
     /// The toolset's name: the prefix of its tools.
@@ -160,7 +191,7 @@ impl PyScriptedToolset {
     /// `tools` maps each bare tool name to its description; `results` maps a tool to what its
     /// calls return (a `str` as it is, anything else as JSON).
     #[new]
-    #[pyo3(signature = (name, *, tools, results=None, account=None, account_owner=None, gate=None, idempotent=None))]
+    #[pyo3(signature = (name, *, tools, results=None, account=None, account_owner=None, gate=None, policy=None, idempotent=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -169,9 +200,13 @@ impl PyScriptedToolset {
         account: Option<String>,
         account_owner: Option<&Bound<'_, PyAny>>,
         gate: Option<&Bound<'_, PyAny>>,
+        policy: Option<&Bound<'_, PyAny>>,
         idempotent: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut toolset = ScriptedToolset::new(name);
+        if let Some(policy) = policy {
+            toolset = toolset.policy(parse::<ToolsetPolicy>(policy, "toolset policy")?);
+        }
         let Some(tools) = dict(Some(tools), "tools")? else {
             return Err(PyTypeError::new_err(
                 "tools is a dict of tool name to description",
@@ -202,6 +237,9 @@ impl PyScriptedToolset {
         if let Some(names) = idempotent.filter(|i| !i.is_none()) {
             toolset = toolset.idempotent(convert::strings(names, "idempotent")?);
         }
+        toolset
+            .check_policy()
+            .map_err(|e| errors::to_py(tools.py(), &e))?;
         Ok(Self { toolset })
     }
 

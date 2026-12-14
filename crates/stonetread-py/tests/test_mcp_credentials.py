@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextvars
+from typing import Any
 
 import pytest
 from starlette.applications import Starlette
@@ -9,7 +10,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from stonetread import Agent, PermissionDecision, MemoryStore, Message, Runtime
+from stonetread import Agent, InvalidArgumentError, PermissionDecision, MemoryStore, Message, Runtime
 from stonetread.mcp import CredentialRequest, McpToolset
 from stonetread.testing import Call, ScriptedProvider, Text
 from support.server import serve
@@ -61,8 +62,11 @@ async def test_credentials_refresh_after_401_and_server_receives_client_identity
         return "expired" if req.purpose == "call" and not req.refused else "refreshed"
 
     async with serve(app) as url:
-        toolset = McpToolset("remote", f"{url}/mcp", account="test", credentials=credentials,
-                             gate=lambda *_: PermissionDecision.open(), client_info=("test-client", "1.2"))
+        toolset = McpToolset.from_config({
+            "name": "remote", "url": f"{url}/mcp", "account": "test",
+            "policy": {"default": "ask", "open": ["whoami"]},
+            "client_info": ["test-client", "1.2"],
+        }, credentials=credentials)
         agent = Agent("a", model="scripted", toolsets=[toolset])
         model = ScriptedProvider([Call("remote__whoami", {}), Text("done")])
         request.set("startup")
@@ -76,3 +80,27 @@ async def test_credentials_refresh_after_401_and_server_receives_client_identity
                     ("call", "whoami", True, "startup")]
     assert refused == ["Bearer expired"]
     assert set(methods) == {"server/discover", "tools/list", "tools/call"}
+
+
+def test_from_config_and_direct_builder_reject_the_same_invalid_settings() -> None:
+    base = {"name": "notion", "url": "https://example.com/mcp"}
+    cases: list[dict[str, Any]] = [
+        {"timeout": 0}, {"name": "bad__name"}, {"account": " "}, {"url": "file:///no"},
+        {"headers": {"Cookie": "secret"}}, {"headers": {"Authorization": "secret"}},
+        {"tools": [], "policy": {"open": ["search"]}},
+        {"policy": {"open": ["search"], "deny": [{"tools": ["search"], "reason": "no"}]}},
+    ]
+    for invalid in cases:
+        settings: dict[str, Any] = {**base, **invalid}
+        with pytest.raises(InvalidArgumentError) as from_data:
+            McpToolset.from_config(settings)
+        with pytest.raises(InvalidArgumentError) as from_builder:
+            McpToolset(**settings)
+        assert from_data.value.message == from_builder.value.message
+        assert "secret" not in from_data.value.message
+    with pytest.raises(InvalidArgumentError):
+        McpToolset.from_config(base, credentials=lambda request: "token")
+    with pytest.raises(InvalidArgumentError):
+        McpToolset("n", base["url"], gate=lambda *_: PermissionDecision.open(), policy={"default": "ask"})
+    with pytest.raises(InvalidArgumentError):
+        McpToolset.from_config({**base, "credentials": "token"})

@@ -3187,3 +3187,82 @@ async fn lost_park_ack_does_not_repeat_the_handoff(backend: Backend) {
     child.inner.assert_done();
 }
 both!(lost_park_ack_does_not_repeat_the_handoff);
+
+both!(a_child_uses_only_its_own_skill_grant_in_the_parent_thread);
+async fn a_child_uses_only_its_own_skill_grant_in_the_parent_thread(backend: Backend) {
+    use stonetread_core::{Approval, Skill, ThreadId};
+    let skill = |name: &str| {
+        Skill::builder(name)
+            .description("Notes")
+            .body(format!("private-{name}"))
+            .approval(Approval::new().remember_by_name())
+            .build()
+    };
+    let (parent, child) = providers(
+        vec![delegate(RESEARCHER, "Read both."), Reply::text("done")],
+        vec![
+            Reply::call("read_skill", json!({"name":"selected"}))
+                .and_call("read_skill", json!({"name":"shared"})),
+            Reply::text("Only shared."),
+        ],
+    );
+    let Some(h) = harness(
+        backend,
+        1,
+        &parent,
+        &child,
+        vec![
+            lead(researcher_subagent())
+                .skill(skill("selected"))
+                .build()
+                .unwrap(),
+            researcher()
+                .skills([skill("selected"), skill("shared")])
+                .build()
+                .unwrap(),
+        ],
+        |setup| setup,
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    h.a()
+        .engine
+        .append(&t, vec![Message::user("Hi").author(minsu())])
+        .await
+        .unwrap();
+    for (agent, name) in [(LEAD, "selected"), (RESEARCHER, "shared")] {
+        h.a()
+            .engine
+            .grant(
+                NewGrant::new(agent, format!("skill.{name}"))
+                    .requested_by(minsu())
+                    .thread(&ThreadId::from("t"))
+                    .granted_by(minsu()),
+            )
+            .await
+            .unwrap();
+    }
+    let run = h
+        .a()
+        .engine
+        .run(
+            ask(&t, LEAD)
+                .skill("selected")
+                .message(Message::user("Read.").author(minsu())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let requests = child.inner.requests_for(RESEARCHER);
+    assert!(!requests[0].instructions().contains("private-selected"));
+    let read = results(&requests[1]);
+    assert!(read[0].1.contains("sub-agent cannot ask"));
+    assert!(!read[0].1.contains("private-selected"));
+    assert!(read[1].1.contains("private-shared"));
+    let call = calls_named(&h, &t, "delegate_task").await.remove(0);
+    let child_id = child_of(&h, &t, &call.tool_call_id).await;
+    assert_empty(&h.questions(&ExecutionScope::standalone(&child_id)).await);
+}

@@ -126,6 +126,13 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Refuse agents containing a local tool without an explicit open, gate
+    /// or approval. Inherited group approvals count as declarations.
+    pub fn require_declared_permissions(mut self) -> Self {
+        self.settings.require_declared_permissions = true;
+        self
+    }
+
     /// The application's gate: every tool call passes it, and it may only tighten. A second
     /// call replaces the first. The
     /// function's future returns a [`PermissionDecision`](stonetread_core::PermissionDecision) or a

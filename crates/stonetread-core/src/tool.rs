@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::JsonObject;
 use crate::error::{ToolError, ToolResult};
-use crate::gate::PermissionDecision;
+use crate::gate::{Approval, PermissionDecision};
 use crate::id::{AgentKey, Author, ExecutionScope, MessageId, RunId, ToolCallId};
 use crate::model::ToolSpec;
 use crate::question::{PostedQuestion, Question};
@@ -465,14 +465,17 @@ struct ToolInner {
     kind: ToolKind,
     gate: Option<Arc<GateFn>>,
     /// `approval()`: kept apart from `gate`, so the two can be used together.
-    approval: Option<ApprovalPrompt>,
+    approval: Option<Box<ApprovalPrompt>>,
+    explicit_open: bool,
     idempotent: bool,
 }
 
 #[derive(Clone)]
-enum ApprovalPrompt {
-    Question,
-    Arguments { lead: String, order: Vec<String> },
+struct ApprovalPrompt {
+    policy: Approval,
+    inherited: bool,
+    lead: String,
+    order: Vec<String>,
 }
 
 /// The stable, non-secret identity of a local tool's execution destination.
@@ -699,6 +702,7 @@ impl Tool {
                 kind,
                 gate: None,
                 approval: None,
+                explicit_open: false,
                 idempotent: false,
             }),
         }
@@ -774,6 +778,7 @@ impl Tool {
         mut self,
         f: impl Fn(&Value, &ToolContext) -> PermissionDecision + Send + Sync + 'static,
     ) -> Self {
+        self.override_inherited();
         Arc::make_mut(&mut self.inner).gate = Some(Arc::new(f));
         self
     }
@@ -785,18 +790,53 @@ impl Tool {
     /// With [`gate`](Self::gate) as well, the stricter of the two wins (api.md: the two can be
     /// used together).
     #[must_use]
-    pub fn approval(mut self) -> Self {
-        let paragraph = first_paragraph(&self.inner.description);
-        let approval = if paragraph.is_empty() {
-            ApprovalPrompt::Question
-        } else {
-            ApprovalPrompt::Arguments {
-                lead: paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned(),
-                order: required_order(&self.inner.input_schema),
-            }
-        };
-        Arc::make_mut(&mut self.inner).approval = Some(approval);
+    pub fn approval(self) -> Self {
+        self.approval_with(Approval::new())
+    }
+
+    /// Explicitly allow the call, subject to any application gate.
+    #[must_use]
+    pub fn open(mut self) -> Self {
+        self.override_inherited();
+        Arc::make_mut(&mut self.inner).explicit_open = true;
         self
+    }
+
+    /// Apply this policy when the tool's own gate returns open.
+    #[must_use]
+    pub fn approval_with(mut self, policy: Approval) -> Self {
+        self.set_approval(policy, false);
+        self
+    }
+
+    fn override_inherited(&mut self) {
+        if self.inner.approval.as_ref().is_some_and(|a| a.inherited) {
+            Arc::make_mut(&mut self.inner).approval = None;
+        }
+    }
+
+    fn set_approval(&mut self, policy: Approval, inherited: bool) {
+        let paragraph = first_paragraph(&self.inner.description);
+        let prompt = ApprovalPrompt {
+            policy,
+            inherited,
+            lead: paragraph.strip_suffix('.').unwrap_or(&paragraph).to_owned(),
+            order: required_order(&self.inner.input_schema),
+        };
+        Arc::make_mut(&mut self.inner).approval = Some(Box::new(prompt));
+    }
+
+    pub(crate) fn check_permission(&self) -> crate::Result<()> {
+        if self.inner.explicit_open && self.has_gate() {
+            return Err(crate::Error::invalid_argument(format!(
+                "tool `{}` cannot combine open with gate or approval",
+                self.name()
+            )));
+        }
+        if let Some(prompt) = &self.inner.approval {
+            prompt.policy.check_schema(Some(self.input_schema()))?;
+        }
+        Ok(())
     }
 
     /// `#[tool(idempotent)]`: may be run again once on its own when its result is unknown.
@@ -925,6 +965,42 @@ impl Tool {
         self.inner.gate.is_some() || self.inner.approval.is_some()
     }
 
+    /// Used when assembling a runtime with strict permission checks.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_undeclared(&self) -> bool {
+        self.ask_user_wait().is_none() && !self.inner.explicit_open && !self.has_gate()
+    }
+
+    pub(crate) fn permission_info(&self) -> Option<crate::PermissionInfo> {
+        use crate::{PermissionInfo, PermissionMode, PermissionSource};
+
+        if self.ask_user_wait().is_some() {
+            return None;
+        }
+        let source = self.member().map_or(PermissionSource::Tool, |member| {
+            PermissionSource::Group(member.namespace.clone())
+        });
+        let prompt = self.inner.approval.as_ref();
+        let mode = if self.inner.gate.is_some() {
+            PermissionMode::Custom
+        } else if prompt.is_some() {
+            PermissionMode::Approval
+        } else if self.inner.explicit_open {
+            PermissionMode::Open
+        } else {
+            PermissionMode::Undeclared
+        };
+        let mut info = PermissionInfo::new(
+            self.name().to_owned(),
+            source,
+            mode,
+            prompt.map(|p| &p.policy),
+        );
+        info.inherited = prompt.is_some_and(|p| p.inherited);
+        Some(info)
+    }
+
     /// What a model is told about it.
     #[must_use]
     pub fn spec(&self) -> ToolSpec {
@@ -949,21 +1025,27 @@ impl Tool {
     #[doc(hidden)]
     #[must_use]
     pub fn check_before_app_gate(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
-        if let ArgumentBinding::Custom(Some(bind)) = &self.inner.binding {
-            let decision = bind(arguments, cx);
-            if !matches!(decision, PermissionDecision::Open) {
-                return decision;
-            }
-        }
-        self.check_for_attempt(arguments, cx)
+        self.evaluate(arguments, cx, true)
     }
 
     /// Use the engine's binding when present, or validate again after resumption.
     #[doc(hidden)]
     #[must_use]
     pub fn check_for_attempt(&self, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
+        self.evaluate(arguments, cx, false)
+    }
+
+    fn evaluate(&self, arguments: &Value, cx: &ToolContext, app_gate: bool) -> PermissionDecision {
         if let Err(error) = self.ensure_arguments(arguments, cx) {
             return PermissionDecision::deny(error.message());
+        }
+        if (app_gate || self.inner.approval.is_some())
+            && let ArgumentBinding::Custom(Some(bind)) = &self.inner.binding
+        {
+            let decision = bind(arguments, cx);
+            if !matches!(decision, PermissionDecision::Open) {
+                return decision;
+            }
         }
         let mut decision = self
             .inner
@@ -974,28 +1056,57 @@ impl Tool {
         if matches!(decision, PermissionDecision::Open)
             && let Some(prompt) = &self.inner.approval
         {
-            let message = match prompt {
-                ApprovalPrompt::Question => crate::toolset::run_question(self.name()),
-                ApprovalPrompt::Arguments { lead, order } => {
-                    approval_message(lead, order, arguments, |name, value| {
-                        value.is_null() && self.null_uses_default(name)
-                    })
+            let mut ask = prompt.policy.ask(
+                self.name(),
+                || {
+                    if prompt.lead.is_empty() {
+                        crate::toolset::run_question(self.name())
+                    } else {
+                        approval_message(&prompt.lead, &prompt.order, arguments, |name, value| {
+                            value.is_null() && self.null_uses_default(name)
+                        })
+                    }
+                },
+                |field| self.remember_value(arguments, field),
+            );
+            if let Some(details) = self.default_summary(arguments) {
+                if prompt.policy.auto_message() {
+                    let available = APPROVAL_MESSAGE_CHARS - details.chars().count() - 1;
+                    ask.message = preview(ask.message, available);
                 }
-            };
-            // Reserve space for both the action and the defaults, even when
-            // a public string default or a tool description is very long.
-            let message = if let Some(details) = self.default_summary(arguments) {
-                let available = APPROVAL_MESSAGE_CHARS - details.chars().count() - 1;
-                format!("{}\n{details}", preview(message, available))
-            } else {
-                preview(message, APPROVAL_MESSAGE_CHARS)
-            };
-            return PermissionDecision::approval(message);
+                ask.message.push('\n');
+                ask.message.push_str(&details);
+            } else if prompt.policy.auto_message() {
+                ask.message = preview(ask.message, APPROVAL_MESSAGE_CHARS);
+            }
+            return PermissionDecision::Approval(ask);
         }
         if let PermissionDecision::Approval(ask) = &mut decision {
             self.show_defaults(arguments, &mut ask.message);
         }
         decision
+    }
+
+    /// Only the named binder and the Python decorator publish scalar defaults.
+    /// Serde may transform even a supplied value of Input<T>. A typed gate can
+    /// explicitly produce a key from that value without exposing it here.
+    fn remember_value<'a>(&'a self, args: &'a Value, name: &str) -> Option<&'a Value> {
+        match &self.inner.binding {
+            ArgumentBinding::Input(_) => None,
+            ArgumentBinding::Schema => args.get(name),
+            ArgumentBinding::Named { .. } | ArgumentBinding::Custom(_) => {
+                let field = self.input_schema()["properties"].get(name)?;
+                // An integer JSON literal can be bound to a float parameter.
+                if field["type"] == "number" {
+                    return None;
+                }
+                match args.get(name) {
+                    None => field.get("default"),
+                    Some(Value::Null) if self.null_uses_default(name) => field.get("default"),
+                    other => other,
+                }
+            }
+        }
     }
 
     fn null_uses_default(&self, name: &str) -> bool {
@@ -1097,7 +1208,7 @@ impl fmt::Debug for Tool {
 
 /// The first paragraph of a description: its lines up to the first blank one, each trimmed and
 /// joined by a space. A doc comment's later paragraphs are for the model, not for the question.
-fn first_paragraph(description: &str) -> String {
+pub(crate) fn first_paragraph(description: &str) -> String {
     description
         .lines()
         .map(str::trim)

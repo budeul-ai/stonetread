@@ -15,6 +15,11 @@ use crate::policy::option_duration_millis;
 use crate::question::{Answer, PendingQuestion};
 use crate::tool::{ToolCall, ToolContext};
 
+mod approval;
+pub use approval::Approval;
+mod inventory;
+pub use inventory::{PermissionInfo, PermissionMode, PermissionSource, RememberInfo};
+
 /// The permission decision a gate returns for one tool call. The engine combines the
 /// decisions from the applicable gates before it starts the tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,6 +68,9 @@ pub struct Ask {
 pub struct RememberOffer {
     /// The grant key. Tools that give the same key share one consent.
     pub key: String,
+    /// Largest scope the person can select when answering this question.
+    #[serde(default, skip_serializing_if = "Remember::is_thread")]
+    pub upto: Remember,
     /// The remembered approval covers anyone who asks, not only the requester of the asking run.
     #[serde(default)]
     pub any_requester: bool,
@@ -119,9 +127,23 @@ impl RememberOffer {
     pub fn new(key: impl Into<String>) -> Self {
         Self {
             key: key.into(),
+            upto: Remember::Thread,
             any_requester: false,
             expires_in: None,
         }
+    }
+
+    /// Limit the scope of a new answer. This does not change stored grant matching.
+    #[must_use]
+    pub fn upto(mut self, scope: Remember) -> Self {
+        self.upto = scope;
+        self
+    }
+
+    /// Whether an approving answer may remember this offer with the given scope.
+    #[must_use]
+    pub fn allows(&self, scope: Remember) -> bool {
+        !self.key.is_empty() && (scope == Remember::Thread || self.upto == Remember::Always)
     }
 
     /// The remembered approval covers anyone who asks.
@@ -172,6 +194,15 @@ impl PermissionDecision {
         self
     }
 
+    /// Largest scope to offer with `remember`. Defaults to this execution scope.
+    #[must_use]
+    pub fn upto(mut self, scope: Remember) -> Self {
+        if let Some(offer) = self.offer_mut() {
+            offer.upto = scope;
+        }
+        self
+    }
+
     /// The remembered approval covers anyone who asks. On an approval, kept whether it comes
     /// before or after `.remember(key)`; changes nothing on another gate.
     #[must_use]
@@ -210,11 +241,7 @@ impl PermissionDecision {
     /// The approval's offer, made empty (no key yet) when there is none.
     fn offer_mut(&mut self) -> Option<&mut RememberOffer> {
         match self {
-            Self::Approval(ask) => Some(ask.remember.get_or_insert_with(|| RememberOffer {
-                key: String::new(),
-                any_requester: false,
-                expires_in: None,
-            })),
+            Self::Approval(ask) => Some(ask.remember.get_or_insert_with(|| RememberOffer::new(""))),
             _ => None,
         }
     }
@@ -235,14 +262,21 @@ impl PermissionDecision {
 )]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum Remember {
     /// Keep allowing this in this thread.
+    #[default]
     Thread,
     /// Keep allowing this in every thread.
     Always,
 }
 
 impl Remember {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if borrows the field.
+    fn is_thread(&self) -> bool {
+        *self == Self::Thread
+    }
+
     /// `"thread"` or `"always"`, as an AG-UI `resume` value carries it.
     pub(crate) fn as_str(self) -> &'static str {
         self.into()
@@ -295,6 +329,7 @@ mod tests {
             ask.remember,
             Some(RememberOffer {
                 key: "github.push".into(),
+                upto: Remember::Thread,
                 any_requester: false,
                 expires_in: None,
             })
@@ -373,6 +408,7 @@ mod tests {
             ask.offer(),
             Some(&RememberOffer {
                 key: "github.push".into(),
+                upto: Remember::Thread,
                 any_requester: true,
                 expires_in: Some(day),
             })
@@ -444,6 +480,7 @@ mod tests {
             offer,
             RememberOffer {
                 key: "calendar.write".into(),
+                upto: Remember::Thread,
                 any_requester: true,
                 expires_in: Some(Duration::from_hours(1)),
             }

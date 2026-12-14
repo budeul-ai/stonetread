@@ -136,6 +136,10 @@ let agent = Agent::builder("developer")
 
 `issue.into_group()`은 `issue_target()`을 한 번 호출하고 서비스 소유권을 가져간다. 등록 전에는 `issue.status().await?`처럼 직접 호출할 수 있다. 직접 호출에는 Runtime의 검증, 승인과 이력 기록이 적용되지 않는다.
 
+### 그룹의 기본 승인
+
+`#[toolset(..., approval(remember))]` 또는 `.approval(Approval::new().remember_by_name())`을 쓰면 선언이 없는 멤버는 최종 공개 이름으로 동의를 제안한다. `#[tool(open)]`, `#[tool(approval)]`, `#[tool(gate = check)]` 중 하나라도 있으면 그 멤버의 정책을 사용한다. 모든 멤버에 적용할 제약은 Runtime gate에 둔다. [승인 선언](./permissions.mdx)
+
 ### 같은 도구를 어디서 어떤 이름으로 쓰는가
 
 | 위치 | 종료 도구의 이름 |

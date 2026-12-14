@@ -32,6 +32,7 @@ fn script() -> ScriptedProvider {
 
 fn open(
     _tool: &stonetread_core::ToolsetTool,
+    _arguments: &serde_json::Value,
     _cx: &stonetread_core::ToolContext,
 ) -> PermissionDecision {
     PermissionDecision::Open
@@ -286,7 +287,7 @@ async fn an_idempotent_retry_is_not_sent_when_the_gate_refuses_now() {
             agent_with(
                 toolset(&url)
                     .idempotent(["echo"])
-                    .gate(move |_tool, _cx| {
+                    .gate(move |_tool, _args, _cx| {
                         if gated.fetch_add(1, Ordering::SeqCst) == 0 {
                             PermissionDecision::Open
                         } else {

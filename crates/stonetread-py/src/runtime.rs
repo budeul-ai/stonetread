@@ -292,6 +292,13 @@ fn apply_setting(
         "observer_retry_for" => builder.observer_retry_for(convert::duration(value, key)?),
         "store_retry_for" => builder.store_retry_for(convert::duration(value, key)?),
         "store_write_timeout" => builder.store_write_timeout(convert::duration(value, key)?),
+        "require_declared_permissions" => {
+            if value.extract::<bool>()? {
+                builder.require_declared_permissions()
+            } else {
+                builder
+            }
+        }
         "hook_timeout" => builder.hook_timeout(convert::duration(value, key)?),
         "tool_timeout" => builder.tool_timeout(convert::duration(value, key)?),
         "max_parallel_tools" => builder.max_parallel_tools(count(value, key)? as usize),

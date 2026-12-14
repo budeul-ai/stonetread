@@ -14,7 +14,7 @@ async def main() -> None:
         "notes",
         tools={"search": "회의록을 찾습니다"},
         results={"search": {"path": "/notes/42"}},
-        gate=lambda _tool, _ctx: PermissionDecision.open(),
+        gate=lambda _tool, _arguments, _ctx: PermissionDecision.open(),
     )
     agent = Agent("assistant", model="scripted", toolsets=[tools])
 

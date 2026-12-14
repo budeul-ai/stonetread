@@ -287,7 +287,7 @@ impl Instances {
                         async move { tokens.bearer_for(req.agent(), "notion").await }
                     })
                     .tools(["search", "fetch", "create_page"]) // 이 셋만 모델에 보인다
-                    .gate(move |tool, _cx| match tool.name() {
+                    .gate(move |tool, _args, _cx| match tool.name() {
                         "search" | "fetch" => PermissionDecision::Open, // 읽기는 묻지 않는다
                         // 쓰는 도구는 묻는다. 키 하나를 나눠 쓰므로 한 번 "계속"이라고 하면 함께 묻지 않는다.
                         _ => PermissionDecision::approval(format!(
@@ -321,7 +321,7 @@ fn github(db: &Db, conn: &ConnectorRow) -> Result<McpToolset, ResolveError> {
         })
         .header("X-MCP-Toolsets", "repos,issues") // 이 두 묶음의 도구만 받는다
         .header("X-MCP-Readonly", "true") // 읽기만 하는 도구
-        .gate(|_tool, _cx| PermissionDecision::Open) // 읽기 전용이라 묻지 않는다
+        .gate(|_tool, _args, _cx| PermissionDecision::Open) // 읽기 전용이라 묻지 않는다
         .build()?)
 }
 
