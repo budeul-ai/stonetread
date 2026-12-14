@@ -1,9 +1,44 @@
-# stonetread-py
+# StoneTread for Python
 
-StoneTread의 Python 바인딩이다. 일반 CPython 3.14 이상과 free-threaded CPython 3.14t 이상을 대상으로 한다.
-[Python 바인딩](../../docs/design/python-bindings.md) · [공개 API와 예제](../../docs/design/python-api.html)
+StoneTread는 대화와 독립 작업에서 agent를 실행하고 도구 승인, 중단과 재개를 관리한다.
+[빠른 시작](https://budeul-ai.github.io/stonetread/examples/quickstart/) · [Python API와 바인딩](https://budeul-ai.github.io/stonetread/design/python-bindings/) · [승인 정책](https://budeul-ai.github.io/stonetread/components/permissions/)
 
-대화에서 agent를 실행할 때는 `await runtime.run(thread, agent_key, messages=messages)`를 사용한다. 위키 편집처럼 독립적으로 수행할 작업은 `await runtime.run(agent=agent_key, threadless=True, messages=sources, run_id=revision_id)`로 시작한다. 반환된 handle의 `thread_id`는 `None`이며, 같은 저장소를 여는 Runtime에서 `await runtime.run_handle(run_id=revision_id)`로 상태와 결과를 다시 읽을 수 있다. [위키 초안 예제](../../docs/examples/memory.md#대화-없이-위키-초안-만들기)
+## 설치와 첫 실행
+
+```sh
+uv add stonetread
+```
+
+CPython 3.14 이상을 사용한다. Linux x86_64(glibc 2.28 이상)와 macOS 11 이상 arm64에서
+일반 CPython과 free-threaded CPython용 wheel을 제공한다. 소스에서 빌드하려면 Rust 1.100 이상과
+시스템 빌드 도구가 필요하다.
+
+아래 예제는 메모리 저장소와 모델 대역을 사용한다. API 키 없이 실행하면 `안녕하세요!`가 출력된다.
+
+```python
+import asyncio
+
+from stonetread import Agent, MemoryStore, Message, Runtime
+from stonetread.testing import ScriptedProvider, Text
+
+
+async def main():
+    model = ScriptedProvider([Text("안녕하세요!")])
+    async with Runtime(
+        store=MemoryStore(),
+        agents=[Agent("helper", model="scripted")],
+        model_providers=[model],
+    ) as runtime:
+        run = await runtime.run("room", "helper", messages=[Message.user("안녕")])
+        print((await run.wait()).text)
+
+
+asyncio.run(main())
+```
+
+## 대화와 독립 작업
+
+대화에서 agent를 실행할 때는 `await runtime.run(thread, agent_key, messages=messages)`를 사용한다. 위키 편집처럼 독립적으로 수행할 작업은 `await runtime.run(agent=agent_key, threadless=True, messages=sources, run_id=revision_id)`로 시작한다. 반환된 handle의 `thread_id`는 `None`이며, 같은 저장소를 여는 Runtime에서 `await runtime.run_handle(run_id=revision_id)`로 상태와 결과를 다시 읽을 수 있다. [위키 초안 예제](https://budeul-ai.github.io/stonetread/examples/memory/#대화-없이-위키-초안-만들기)
 
 ## asyncio 연동
 
