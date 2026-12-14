@@ -61,15 +61,29 @@ async def events(thread: str, request: Request, after: int | None = None) -> Str
 
 ## 개발 및 검증
 
-`crates/stonetread-py`에서 사용할 인터프리터를 지정한다. `--python 3.14t`는 free-threaded CPython을 선택한다. `--python 3.14`는 설치 환경에 따라 3.14t를 선택할 수도 있다. 일반 CPython을 지정하려면 `--python`에 일반 빌드의 `python3.14` 실행 파일의 절대 경로를 준다.
+[앱 설치 방법](../examples/quickstart.md)과 SDK 개발 환경을 구분한다. SDK를 수정할 때는 `crates/stonetread-py`에서 다음 명령을 실행한다. `--python 3.14t`는 free-threaded CPython을 선택한다. 일반 3.14와 3.14t가 함께 설치돼 있으면 `--python`에 원하는 실행 파일의 절대 경로를 줄 수 있다.
 
 ```sh
-uv sync --locked --no-install-project --python 3.14t
-.venv/bin/maturin develop --locked
-.venv/bin/python -m pytest
+uv sync --locked --python 3.14
+uv run --locked python -m pytest -q tests/test_tool_authorization.py
 ```
 
-MySQL 테스트에는 `STONETREAD_TEST_MYSQL_URL`을 지정한다. `STONETREAD_REQUIRE_MYSQL=1`을 함께 지정하면 연결 URL이 없는 경우 테스트가 실패한다. 배포 wheel은 `maturin build --locked --interpreter .venv/bin/python`으로 빌드한다. 일반 3.14는 `cp314-abi3`, 3.14t는 `cp314-cp314t`, 3.15와 3.15t는 `cp315-abi3.abi3t` wheel을 사용한다. [CI의 빌드와 설치 검증](../../.github/workflows/ci.yml)
+uv는 Python 의존성을 관리하고 Maturin이 Rust 확장을 빌드한다. Python 코드는 편집한 파일에서 읽고,
+Rust 소스, Cargo 설정, SQL 마이그레이션이 바뀌면 다음 `uv sync`에서 확장을 다시 빌드한다.
+강제로 새로 설치하려면 `uv sync --locked --reinstall-package stonetread`를 쓴다.
+
+`./scripts/check python`은 저장소 루트에서 실행한다. 새 가상 환경에 디버그용 wheel을 설치해
+개발 경로에 의존하는 오류를 찾는다. MySQL 테스트는 전용 서버의 `STONETREAD_TEST_MYSQL_URL`과
+`STONETREAD_REQUIRE_MYSQL=1`을 지정한다.
+
+배포 버전은 Cargo 워크스페이스에서 읽는다. [릴리스 워크플로](../../.github/workflows/release.yml)는
+`uv build`로 소스 배포본을 한 번 만들고 같은 배포본에서 플랫폼별로 세 wheel을 빌드한다.
+
+| 인터프리터 | wheel 태그 |
+| --- | --- |
+| CPython 3.14 | `cp314-abi3` |
+| CPython 3.14t | `cp314-cp314t` |
+| CPython 3.15와 3.15t | `cp315-abi3.abi3t` |
 
 기본 GIL 설정은 `PYTHON_GIL` 환경 변수와 `-X gil` 옵션을 지정하지 않은 새 프로세스에서 검사한다. 전체 코드는 import 직전과 직후의 상태가 같은지 확인한다. 일반 빌드는 두 값이 모두 `True`, free-threaded 빌드는 둘 다 `False`다. 아래 예는 일반 빌드가 PATH의 `python3.14`인 환경에서 저장소 루트를 기준으로 두 빌드를 비교한다. 다른 셸이나 설치 위치에서 실행할 때도 원하는 인터프리터의 절대 경로를 직접 지정할 수 있다.
 

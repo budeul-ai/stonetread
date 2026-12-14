@@ -2,6 +2,8 @@
 
 두 SDK는 같은 `Engine`과 저장 형식을 사용한다. 이 페이지에서 호출 이름, 반환값, 기본 설정과 오류를 찾을 수 있다. 실행할 코드는 [Components](../components/index.mdx)에서 언어 탭을 선택한다. Rust 타입과 trait의 전체 시그니처는 저장소 루트에서 `cargo doc -p stonetread --all-features --open`으로 확인한다. Python 시그니처와 예제는 [Python API 레퍼런스](python-api.html)에 있다.
 
+[설치와 첫 실행](../examples/quickstart.md)에 두 언어의 준비 명령이 있다. Rust 앱은 `stonetread`를 추가한다. `mcp`와 `openai-responses`는 선택 기능이다. Cargo에서 `st = { package = "stonetread", version = "0.1" }`처럼 의존성 이름을 바꿔도 `st::tool`과 `st::toolset`을 사용할 수 있다. Python 배포판과 import 이름은 모두 `stonetread`다. `stonetread-py`는 Rust 확장을 빌드하는 저장소 내부 패키지 이름이다.
+
 ## 순차 실행 계획
 
 [DispatchPlan](multi-agent.md)은 메시지와 실행 순서를 함께 저장한다. `dispatch`로 시작하고 `dispatch_handle`로 다시 연다. `wait`는 입력을 기다리는 중에도 반환하고 `cancel`은 후속 단계까지 중단한다. 화면 요청에는 메시지별로 계획을 지정하는 `dispatch_agui`를 사용한다.

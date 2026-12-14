@@ -7,6 +7,27 @@ StoneTread는 Rust와 Python에서 대화형 agent와 독립 작업을 실행하
 공유하는 서버는 실행 기록을 읽어 다른 서버에서 중단된 run을 이어갈 수 있다.
 앱은 사용자 인증, 대화 접근 권한, 어떤 agent가 답할지를 정한다.
 
+## 설치와 첫 실행
+
+v0.1.0을 게시한 뒤 새 프로젝트에 다음 명령으로 설치할 수 있다.
+
+| SDK | 설치 | 지원 환경 |
+| --- | --- | --- |
+| Rust | `cargo add stonetread@0.1` | Rust 1.100 이상. 기본 기능에 MySQL 포함 |
+| Python | `uv add "stonetread==0.1.0"` | CPython 3.14 이상, free-threaded 포함. Linux x86_64와 macOS arm64용 wheel |
+
+이 브랜치를 바로 실행하려면 저장소 루트에서 아래 두 명령 중 하나를 선택한다. API 키나
+MySQL 없이 모델 대역이 `weather` 도구를 호출한 뒤 `서울은 맑고 12도입니다.`를 출력한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin quickstart-weather
+uv run --locked --project examples/handbook python examples/handbook/python/quickstart-weather.py
+```
+
+[첫 앱의 전체 코드](docs/examples/quickstart.md) · [Python 바인딩](docs/design/python-bindings.md) · [변경 기록](CHANGELOG.md) · [배포 절차](docs/development/release.md)
+
+## 기능별 안내
+
 | 만들려는 것 | 시작하는 곳 |
 | --- | --- |
 | API 키 없이 첫 agent와 도구를 실행하는 앱 | [빠른 시작](docs/examples/quickstart.md) |
@@ -19,16 +40,6 @@ StoneTread는 Rust와 Python에서 대화형 agent와 독립 작업을 실행하
 | 여러 화면이 같은 대화를 보고 재접속할 수 있는 HTTP 서버 | [AG-UI 서버 예제](docs/examples/server.md) |
 | Python으로 신청과 담당자 승인, 도구 실행을 연결하는 앱 | [회의실 예약 예제](docs/demos/room-booking.md) |
 | 승인, 클라이언트 도구, 여러 서버 사이의 실행 인계를 함께 쓰는 서비스 | [Deskhand 예제 앱](docs/demos/deskhand.md) |
-
-모델 키나 MySQL 없이 첫 예제를 실행하려면 저장소 루트에서 사용하려는 언어의 명령을 고른다. 두 프로그램 모두 메모리에 대화를 저장하고 날씨 도구를 호출한다.
-
-```sh
-cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin quickstart-weather
-uv run --locked --project examples/handbook python examples/handbook/python/quickstart-weather.py
-```
-
-Python 바인딩은 CPython 3.14 이상과 free-threaded CPython 3.14t 이상을 대상으로 한다.
-[Python 바인딩](docs/design/python-bindings.md) · [전체 문서](docs/README.md)
 
 ## 문서 사이트
 
