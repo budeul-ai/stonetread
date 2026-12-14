@@ -9,5 +9,5 @@ reproduction using synthetic data. Remove tokens, connection strings, prompts an
 Maintainers assess impact on the latest 0.1.x release and coordinate fixes and disclosure
 with the reporter. We publish remediation steps with the advisory.
 
-For deployment questions, see [application and framework responsibilities](docs/design/declarative-permissions.md#responsibility).
+For deployment questions, see [application and framework responsibilities](https://budeul-ai.github.io/stonetread/design/declarative-permissions/#responsibility).
 The application authenticates users, checks room membership and supplies account credentials.

@@ -21,6 +21,10 @@ def main() -> None:
     rendered = f"{before}{opening}{bundle}</script>{after}"
     if rendered != html:
         reference.write_text(rendered, encoding="utf-8")
+    # Serve the same file at a stable URL for PyPI and direct bookmarks.
+    public = docs / "static/design/python-api.html"
+    public.parent.mkdir(parents=True, exist_ok=True)
+    public.write_text(rendered, encoding="utf-8")
 
 
 if __name__ == "__main__":
