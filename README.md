@@ -1,87 +1,143 @@
+<div align="center">
+
+<img src="docs/static/img/stonetread.svg" alt="" width="60" />
+
 # StoneTread
 
-Run agents in Rust or Python. A tool can pause for approval, resume on another
-worker and stream its result to everyone in the conversation. Your app authenticates
-users and decides who can join a room or approve an action.
+**Build agents in Rust and Python that pause for approval and resume where they left off.**
 
-[Documentation (한국어)](https://budeul-ai.github.io/stonetread/) · [Rust API](https://docs.rs/stonetread/) · [PyPI](https://pypi.org/project/stonetread/) · [Changelog](CHANGELOG.md)
+[![Latest release](https://img.shields.io/github/v/release/budeul-ai/stonetread?label=release&color=087960)](https://github.com/budeul-ai/stonetread/releases/latest)
+[![CI](https://github.com/budeul-ai/stonetread/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/budeul-ai/stonetread/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/stonetread?logo=rust&color=ad5226)](https://crates.io/crates/stonetread)
+[![PyPI](https://img.shields.io/pypi/v/stonetread?logo=pypi&logoColor=white&color=306998)](https://pypi.org/project/stonetread/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-526373)](LICENSE)
+
+[Quickstart](#five-minute-quickstart) · [Coding skill](#coding-skill) · [Documentation (한국어)](https://budeul-ai.github.io/stonetread/) · [Examples](examples/handbook/README.md) · [Changelog](CHANGELOG.md)
+
+</div>
+
+StoneTread runs conversations and background jobs on one Rust engine. Stream a single
+request or a shared room over AG-UI. With MySQL, another worker can resume a run after
+a restart. Your app authenticates participants and decides who can approve an action.
+
+## Install
+
+| SDK | Add to your project | Reference |
+| --- | --- | --- |
+| Rust 1.100+ | `cargo add stonetread` | [docs.rs](https://docs.rs/stonetread/) |
+| Python 3.14+ | `uv add stonetread` | [Python API](https://budeul-ai.github.io/stonetread/design/python-api.html) |
+
+The Rust crate includes MySQL and the tool macros. Enable `mcp` or `openai-responses` as needed.
+[Python wheels](https://pypi.org/project/stonetread/#files) support Linux x86_64 and macOS arm64, including free-threaded CPython.
 
 ## Five-minute quickstart
 
-Choose a language. Both examples store one message in memory and print
-`Hello from StoneTread!` using a scripted reply. No API key or database is required.
+A writer agent wants to save **“Water basil”** in the Garden notebook. StoneTread pauses
+before the write. The requester can reject it or allow future writes to *that notebook*
+in *this conversation*. A different notebook needs a new approval.
+
+The examples use a scripted model and an in-memory store. The command-line argument
+stands in for the person’s answer. No API key or database is required.
+
+| Run with | Result |
+| --- | --- |
+| `approve` | `writes=1 grants=1` |
+| `reject` | `writes=0 grants=0` |
 
 ### Python
 
-Run this in a terminal with [uv](https://docs.astral.sh/uv/) on Linux x86_64 or macOS arm64.
-
-```sh
-uv run --python 3.14 --with stonetread==0.1.0 - <<'PY'
-import asyncio
-
-from stonetread import Agent, MemoryStore, Message, Runtime
-from stonetread.testing import ScriptedProvider, Text
-
-
-async def main():
-    model = ScriptedProvider([Text("Hello from StoneTread!")])
-    async with Runtime(
-        store=MemoryStore(),
-        agents=[Agent("helper", model="scripted")],
-        model_providers=[model],
-    ) as runtime:
-        run = await runtime.run("room", "helper", messages=[Message.user("Hello")])
-        print((await run.wait()).text)
-
-
-asyncio.run(main())
-PY
+```python
+@tool(approval=Approval(remember="note.append.v1:{notebook}", upto="thread"))
+def append_note(ctx: ToolContext, notebook: str, text: str) -> str:
+    """Append a note to a notebook."""
+    ctx.data["notes"].append((notebook, text))
+    return "Saved"
 ```
 
-Use `uv add stonetread` to keep the dependency in a project.
+<details>
+<summary>Answer the question and run the Python example</summary>
+
+```python
+[question] = (await run.wait()).interrupts
+assert not notes
+answer = (
+    Answer.approve(question.id, remember="thread")
+    if approve
+    else Answer.reject(question.id)
+)
+resumed = await runtime.answer(run, [answer], by=actor)
+```
+
+Save the [complete program](skills/stonetread/assets/approval.py) as `approval.py` and run it with [uv](https://docs.astral.sh/uv/).
+
+```sh
+uv run --python 3.14 --with stonetread approval.py approve
+uv run --python 3.14 --with stonetread approval.py reject
+```
+
+</details>
 
 ### Rust
 
-With Rust 1.100 or newer, run the following in a fresh directory. The `stonetread`
-crate includes the SDK and tool macros. Tokio provides the async entry point.
-
-```sh
-cargo new hello-stonetread
-cd hello-stonetread
-cargo add stonetread@0.1 --no-default-features
-cargo add tokio@1 --features macros,rt-multi-thread
-cat > src/main.rs <<'RS'
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-
-#[tokio::main]
-async fn main() -> stonetread::Result<()> {
-    let runtime = Runtime::builder()
-        .store(MemoryStore::new())
-        .model_provider(ScriptedProvider::new().then_text("Hello from StoneTread!"))
-        .agent(Agent::builder("helper").model("scripted").build()?)
-        .build()
-        .await?;
-    let request = RunRequest::new("room", "helper").message(Message::user("Hello"));
-    let run = runtime.run(request).await?;
-    println!("{}", run.wait().await?.text());
-    runtime.shutdown().await;
-    Ok(())
+```rust
+/// Append a note to a notebook.
+#[tool(approval(remember = "note.append.v1:{notebook}", upto = "thread"))]
+async fn append_note(notes: Data<Notes>, notebook: String, text: String) -> ToolResult<String> {
+    notes.lock().expect("notes lock").push((notebook, text));
+    Ok("Saved".into())
 }
-RS
-cargo run
 ```
 
-For the default build with MySQL, use `cargo add stonetread@0.1`. Enable `mcp`
-or `openai-responses` when your application needs those integrations.
+<details>
+<summary>Answer the question and run the Rust example</summary>
 
-## Build an app
+```rust
+let answer = if approve {
+    Answer::approve(&question.id).remember(Remember::Thread)
+} else {
+    Answer::reject(&question.id)
+};
+let resumed = runtime.answer_run(&run.run_ref(), [answer], &actor).await?;
+```
 
-- [Run a tool](docs/examples/quickstart.md) and [switch to a live model](docs/components/model-provider.mdx).
-- [Ask before writing](docs/components/permissions.mdx) with `Approval`. Use tool or runtime gates for rules that depend on arguments or identity.
-- [Stream one request or a shared conversation](docs/components/streaming.mdx) and [recover work on another server](docs/examples/operations.md).
+Create a binary with Tokio and JSON support. This example uses `MemoryStore`, so it can skip the default MySQL feature.
 
-Install the [coding skill](skills/stonetread/SKILL.md) in your app with `npx skills add budeul-ai/stonetread`.
-Try “Use $stonetread to build a note tool and test both approval and rejection offline.”
+```sh
+cargo new note-agent
+cd note-agent
+cargo add stonetread --no-default-features
+cargo add tokio@1 --features macros,rt-multi-thread
+cargo add serde_json@1
+```
 
-[Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE)
+Save the [complete program](skills/stonetread/assets/approval.rs) as `src/main.rs`, then run both decisions.
+
+```sh
+cargo run -- approve
+cargo run -- reject
+```
+
+</details>
+
+## Coding skill
+
+Install the [StoneTread skill](skills/stonetread/SKILL.md) in your app for Codex, Claude Code or Cursor.
+
+```sh
+npx skills add budeul-ai/stonetread
+```
+
+Try this in Codex after installation.
+
+> $stonetread Add a note tool to this project. Ask before writing, remember approval only
+> for this notebook in the current conversation, and test both approval and rejection offline.
+
+The coding skill guides your editor. [Runtime skills](https://budeul-ai.github.io/stonetread/components/skills/) provide instructions and tools to an agent inside your app.
+
+## Build on the example
+
+- [Connect a live model](https://budeul-ai.github.io/stonetread/components/model-provider/) and replace the scripted reply.
+- [Add a gate](https://budeul-ai.github.io/stonetread/components/permissions/) when a decision depends on arguments or current user permissions.
+- [Stream a response](https://budeul-ai.github.io/stonetread/components/streaming/) and reconnect from the last processed event.
+
+[Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Apache-2.0](LICENSE)

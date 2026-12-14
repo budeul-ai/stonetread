@@ -200,7 +200,7 @@ jobs:
         if: matrix.python == '3.14'
         with:
           node-version: "22"
-      - name: Install the coding skill and run both approval examples
+      - name: Run the installed coding skill and README examples in both SDKs
         if: matrix.python == '3.14'
         run: .venv/bin/python -I ../../scripts/check-skill.py
         env:
