@@ -2,6 +2,8 @@
 
 두 SDK는 같은 `Engine`과 저장 형식을 사용한다. 이 페이지에서 호출 이름, 반환값, 기본 설정과 오류를 찾을 수 있다. 실행할 코드는 [Components](../components/index.mdx)에서 언어 탭을 선택한다. Rust 타입과 trait의 전체 시그니처는 저장소 루트에서 `cargo doc -p stonetread --all-features --open`으로 확인한다. Python 시그니처와 예제는 [Python API 레퍼런스](python-api.html)에 있다.
 
+[설치와 첫 실행](../examples/quickstart.md)에 두 언어의 준비 명령이 있다. Rust 앱은 `stonetread`를 추가한다. `mcp`와 `openai-responses`는 선택 기능이다. Cargo에서 `st = { package = "stonetread", version = "0.1" }`처럼 의존성 이름을 바꿔도 `st::tool`과 `st::toolset`을 사용할 수 있다. Python 배포판과 import 이름은 모두 `stonetread`다. `stonetread-py`는 Rust 확장을 빌드하는 저장소 내부 패키지 이름이다.
+
 ## 순차 실행 계획
 
 [DispatchPlan](multi-agent.md)은 메시지와 실행 순서를 함께 저장한다. `dispatch`로 시작하고 `dispatch_handle`로 다시 연다. `wait`는 입력을 기다리는 중에도 반환하고 `cancel`은 후속 단계까지 중단한다. 화면 요청에는 메시지별로 계획을 지정하는 `dispatch_agui`를 사용한다.
@@ -61,13 +63,17 @@ assert first.message_seq == retry.message_seq
 
 ### 공개 답변 이어 읽기
 
-[공개 답변을 읽을 때](../components/messages.mdx)는 Rust에서 `runtime.read_output_page(&thread, cursor.as_ref(), 50).await?`, Python에서 `await runtime.read_output_page(thread, cursor, scan_limit=50)`을 호출한다. 첫 호출의 `cursor`는 `None`이다. 한 페이지를 처리한 뒤 그 페이지의 `cursor`를 저장한다. `cursor.has_more()`가 참이면 현재 구간을 이어 읽고, 거짓이면 같은 커서로 나중에 추가된 답변을 조회한다. 페이지 크기는 검사하는 메시지 순번의 수이므로 결과가 비어 있어도 다음 페이지가 있을 수 있다. `has_more()`로 run의 완료 여부를 판단할 수는 없다. 커서는 대화별로 관리하고 호출 권한은 호스트가 확인한다.
+[공개 답변](../components/messages.mdx)은 Rust의 `runtime.read_output_page(&thread, cursor.as_ref(), 50).await?` 또는 Python의 `await runtime.read_output_page(thread, cursor, scan_limit=50)`으로 읽는다.
+
+첫 커서는 `None`이다. 사용자의 대화 접근 권한을 확인한 뒤 페이지를 처리하고 대화별로 커서를 저장한다. `has_more()`가 참이면 결과가 비어 있어도 같은 구간을 계속 읽는다. 거짓이면 다음 조회 때 같은 커서로 새 답변을 읽는다. 실행 완료는 `run.wait()`로 확인한다.
 
 ### AG-UI 요청 받기
 
 | 작업 | Rust | Python |
 | --- | --- | --- |
-| 단일 agent에 입력 접수 후 응답 구독 | `respond(&thread, key, &request, &user, after)` | `respond(thread, key, request, by=user, after=after)` |
+| 단일 요청의 응답만 구독 | `respond_run(&thread, key, &request, &user)` | `respond_run(thread, key, request, by=user)` |
+| 대화 전체를 유휴 상태까지 구독 | `respond_thread(&thread, key, &request, &user, after)` | `respond_thread(thread, key, request, by=user, after=after)` |
+| [응답 범위 자동 선택](../components/streaming.mdx) | `respond(&thread, key, &request, &user, after)` | `respond(thread, key, request, by=user, after=after)` |
 | 구독 없이 응답 하나 예약 | `accept_agui(&thread, key, &request, &user)` | `accept_agui(thread, key, request, by=user)` |
 | 새 메시지마다 계획 예약 | `dispatch_agui(&thread, &request, &user, route)` | `dispatch_agui(thread, request, by=user, plans=plans)` |
 | 앱에서 응답할 agent를 선택 | `receive(&thread, &request, &user)` | `receive(thread, request, by=user)` |
@@ -166,19 +172,44 @@ Rust의 `#[tool]`과 Python의 `@tool`은 함수 이름·문서 주석 또는 do
 
 ## Skill
 
+Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_content()`와 Python `Skill.from_dir(path, approval=Approval(remember=True), pin_content=True)`는 본문과 첨부까지 같은 버전의 동의만 재사용한다. 지연 로더의 승인에는 불변 `revision`이 필요하다. `Agent::permissions()`는 Skill 이름과 승인 방식, 최종 기억 키도 보여 준다. [읽기 승인](skills-and-toolsets.md#skill-approval)
+
 일반 스킬의 이름과 설명은 모델이 처음부터 볼 수 있다. 본문은 `read_skill`로 읽거나 실행 전에 선택한다. 앱이 등록한 스킬용 도구는 여러 스킬이 이름으로 공유할 수 있다. 모델은 활성 스킬이 선택한 로컬 함수와 원격 도구를 받는다. 한 스킬에 구현을 직접 연결하는 `SkillToolset`도 사용할 수 있다. 미리 싣거나 run 요청에서 선택한 스킬은 첫 요청부터 활성화된다. 모델이 직접 읽으면 다음 요청부터 활성화된다. 실행 시에는 해당 도구의 승인 규칙을 적용한다. [Skill & SkillToolset](../components/skills.mdx)
 
 ## Toolset {#toolset}
 
 `McpToolset`은 MCP 2026-07-28 서버의 도구를 `그룹__도구` 형태로 제공한다. 앱이 지정한 계정과 인증 정보로 목록을 조회하고 run에서 사용할 정의를 고정한다. 승인 뒤 실행하기 전에 도구가 사라졌거나 입력 스키마·스킬 연결·계정이 달라졌으면 호출을 거절한다. Rust에서는 `mcp` feature를 켠다. Python 클래스는 `stonetread.mcp`에 있다. [McpToolset](../components/mcp.mdx)
 
+`Toolset::gate(&self, tool, arguments, cx)`는 검증된 JSON 인자를 받는다. `ToolsetPolicy::ask()`, `ask_with(approval)`, `closed(reason)`에서 시작해 명시한 `open`·`approval`·`deny` 규칙을 추가할 수 있다. Python의 `policy=`는 같은 정책을 dict로 받는다. `McpToolset::from_config(config)`와 `McpToolset.from_config(data, credentials=f)`로 저장한 연결을 복원한다. [설정과 사용 예제](../components/mcp.mdx)
+
 ## Permission
+
+`Agent::permissions() -> Vec<PermissionInfo>`와 `agent.permissions() -> list[PermissionInfo]`는 이름, 출처, 판정 종류와 동의 조건을 반환한다. `RememberInfo::matches_key`는 후보 검색에 사용한다. `Runtime::builder().require_declared_permissions()` 또는 Python `require_declared_permissions=True`로 로컬 도구의 선언을 강제한다. [정책 목록과 엄격 모드](../components/agents.mdx#declared-permissions)
 
 도구·toolset·앱의 `gate`가 `PermissionDecision`을 반환해 실행 조건을 정한다. 승인이 필요한 호출은 질문을 기록하고 run을 중단한다. 앱이 인증한 사용자의 답을 `answer`에 전달하면 `may_answer`와 질문 상태를 확인하고, 허용된 경우 후속 run에서 호출을 이어간다. `approval`은 사람의 승인 여부를, `idempotent`는 결과를 모를 때 같은 작업을 재시도할 수 있는지를 표현한다. [Permission](../components/permissions.mdx)
 
+| 용도 | Rust | Python |
+| --- | --- | --- |
+| 승인 선언 | `Tool::approval_with(Approval::new().remember("share:{team}"))` | `@tool(approval=Approval(remember="share:{team}"))` |
+| 명시적 허용 | `Tool::open()` | `@tool(open=True)` |
+| 전체 범위까지 제안 | `PermissionDecision::approval("공유?").remember("share").upto(Remember::Always)` | `PermissionDecision.approval("공유?", remember="share", upto="always")` |
+| 질문의 상한 | `question.remember.as_ref().map(|r| r.upto)` | `question.remember.upto if question.remember else None` |
+
+기본 상한 `thread`는 현재 실행 범위에만 동의를 만들 수 있게 한다. 기존 Grant 조회는 그대로다. [기억 키와 범위](declarative-permissions.md#upto)
+
 ## Subagent
 
-Rust 전용이다. `Agent::builder(..).subagent(Subagent::new("researcher").description(..))`로 맡길 Agent를 등록하면 모델이 `delegate_task(agent, task)` 도구를 받는다. 맡은 일은 독립 실행 범위의 자식 run으로 돌고, 그 마지막 답이 도구 결과가 된다. `timeout`은 기한, `context(SubagentContext::Conversation)`은 부모 대화의 사본을 배경으로 넘긴다. `RunHandle::wait()`는 run이 자식만 기다리면 결과를 읽은 이어 가는 run의 결과를 돌려주고, Client Tool 결과나 승인, 입력도 기다리면 그 run의 결과를 바로 돌려준다. 앱은 `Runtime::subagent_runs(&thread)`로 맡긴 일과 자식의 `RunRef`를, `Runtime::run_messages(&run_ref)`로 자식의 메시지를 읽는다. `Runtime::thread_activity(&thread)`는 대화가 아직 일하는지(`ThreadActivity`)를 돌려준다. 자식이 도는 동안에는 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 도구는 `ToolContext::subagent_parent()`, resolver는 `RunStart::subagent_parent()`, observer는 `FinishedRun::parent()`로 부모를 안다. 설정은 `subagent_timeout`(기본 30분)과 `max_subagents_per_step`(기본 8)이다. [Subagent](subagents.md)
+부모 Agent에 `Subagent`를 등록하면 모델은 `delegate_task(agent, task)`로 작업을 맡길 수 있다. 자식은 독립 실행 범위에서 작업하고 마지막 답을 도구 결과로 돌려준다.
+
+| 작업 | Rust | Python |
+| --- | --- | --- |
+| 자식 등록 | `.subagent(Subagent::new("researcher").description("자료 조사"))` | `Agent(..., subagents=[Subagent("researcher", "자료 조사")])` |
+| 부모 대화 사본 전달 | `.context(SubagentContext::Conversation)` | `context="conversation"` |
+| 위임 내역 조회 | `runtime.subagent_runs(&thread).await?` | `await runtime.subagent_runs(thread)` |
+| 자식의 메시지 조회 | `runtime.run_messages(&run_ref).await?` | `await runtime.run_messages(run_ref)` |
+| 대화 상태 확인 | `runtime.thread_activity(&thread).await?` | `await runtime.thread_activity(thread)` |
+
+자식만 기다릴 때 `wait()`는 결과를 읽는 후속 run까지 따라간다. 승인이나 Client Tool 결과도 필요하면 현재 run의 결과를 반환한다. 자식이 작업 중이면 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 기본 제한은 자식당 30분(`subagent_timeout`), 단계당 8건(`max_subagents_per_step`)이다. [부모 추적과 복구](subagents.md)
 
 ## Message, RunHandle, Frame
 

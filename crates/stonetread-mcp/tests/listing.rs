@@ -323,7 +323,7 @@ fn without_a_gate_every_call_asks_for_approval() {
         .build();
 
     assert_eq!(
-        set.gate(&tool, &cx("alice")),
+        set.gate(&tool, &serde_json::json!({}), &cx("alice")),
         PermissionDecision::approval("Run ext__create_page?")
     );
 }
@@ -331,7 +331,7 @@ fn without_a_gate_every_call_asks_for_approval() {
 #[test]
 fn the_applications_gate_decides() {
     let set = toolset("http://127.0.0.1:1/mcp")
-        .gate(|tool, _cx| match tool.name() {
+        .gate(|tool, _args, _cx| match tool.name() {
             "search" => PermissionDecision::Open,
             _ => PermissionDecision::approval(format!("Write with {}?", tool.name()))
                 .remember("ext.write"),
@@ -345,9 +345,12 @@ fn the_applications_gate_decides() {
     let write = ToolsetTool::builder("create_page")
         .input_schema(json!({}))
         .build();
-    assert_eq!(set.gate(&search, &cx("alice")), PermissionDecision::Open);
     assert_eq!(
-        set.gate(&write, &cx("alice")),
+        set.gate(&search, &serde_json::json!({}), &cx("alice")),
+        PermissionDecision::Open
+    );
+    assert_eq!(
+        set.gate(&write, &serde_json::json!({}), &cx("alice")),
         PermissionDecision::approval("Write with create_page?").remember("ext.write")
     );
 }

@@ -414,3 +414,50 @@ def test_checked_model_values_have_stable_distinct_authorization_fingerprints() 
     assert start == fingerprint("one", b"two")
     assert start != fingerprint("changed", b"two")
     assert start != fingerprint("one", b"changed")
+
+
+@pytest.mark.asyncio
+async def test_private_defaults_and_invalid_key_values_ask_without_an_offer() -> None:
+    from stonetread import Approval
+
+    @tool(approval=Approval(remember="key:{team}"))
+    def share(team: str = "private-default") -> str:
+        """Share a report."""
+        return team
+
+    for args in ({}, {"team": None}, {"team": "팀"}, {"team": "with:delimiter"}):
+        provider = ScriptedProvider([Call("share", args)])
+        async with runtime(MemoryStore(), provider, share) as rt:
+            result = await (await rt.run("thread", "assistant", requested_by="user:1")).wait()
+            [question] = result.interrupts
+            assert question.remember is None
+            assert "private-default" not in question.message
+
+
+@pytest.mark.asyncio
+async def test_declarative_approval_defaults_to_this_thread_and_reuses_only_here() -> None:
+    from stonetread import Approval, RememberNotOfferedError
+
+    calls: list[str] = []
+
+    @tool(approval=Approval(remember=True))
+    def export(ctx: ToolContext) -> str:
+        """Export."""
+        calls.append(str(ctx.approved_by))
+        return "ok"
+
+    by = "user:1"
+    again = Call("export", {})
+    provider = ScriptedProvider([again, Text("ok"), again, Text("ok"), again])
+    async with runtime(MemoryStore(), provider, export) as rt:
+        run = await rt.run("t", "assistant", requested_by=by)
+        [question] = (await run.wait()).interrupts
+        assert question.remember is not None
+        assert (question.remember.key, question.remember.upto) == ("export", "thread")
+        with pytest.raises(RememberNotOfferedError):
+            await rt.answer(run, [Answer.approve(question.id, remember="always")], by=by)
+        assert not await rt.grants() and not calls
+        await (await rt.answer(run, [Answer.approve(question.id, remember="thread")], by=by)).wait()
+        assert (await (await rt.run("t", "assistant", requested_by=by)).wait()).outcome == "succeeded"
+        assert (await (await rt.run("t2", "assistant", requested_by=by)).wait()).outcome == "interrupted"
+        assert calls == [by, by]

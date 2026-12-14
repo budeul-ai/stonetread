@@ -246,7 +246,12 @@ mod d7 {
                 Ok(ToolsetOutput::new(format!("tracked on {}", self.account)))
             })
         }
-        fn gate(&self, _tool: &ToolsetTool, _cx: &ToolContext) -> PermissionDecision {
+        fn gate(
+            &self,
+            _tool: &ToolsetTool,
+            _arguments: &serde_json::Value,
+            _cx: &ToolContext,
+        ) -> PermissionDecision {
             PermissionDecision::Open
         }
     }

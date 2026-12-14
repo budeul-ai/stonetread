@@ -4,18 +4,15 @@ API 키 없이 agent가 도구를 호출하고 답하는 과정을 실행한다.
 
 ## 프로젝트 준비
 
-저장소 안에서 바로 따라 하려면 각 언어 탭의 **전체 코드**를 펼치고 실행 명령을 복사해 저장소 루트에서 실행한다. 파일 이름이 표시된 코드 블록의 복사 버튼을 누르면 import와 진입점까지 복사된다. 필수 서비스나 환경 변수가 있는 예제는 해당 절의 준비 안내부터 따른다.
-
-다른 파일 이름으로 실험해도 된다. Rust 전체 코드는 `examples/handbook/src/bin/my-example.rs`에 저장하고 명령 끝의 `--bin` 값을 `my-example`로 바꾼다. Python은 원하는 곳에 `my_example.py`로 저장하고 `uv run --locked --project examples/handbook python ./my_example.py`로 실행한다.
-
-새 프로젝트에 빠른 시작 코드를 복사하려면 StoneTread 저장소를 `stonetread/`에 체크아웃하고 그 **상위 디렉터리**에서 아래 명령을 실행한다. 로컬 소스를 빌드하려면 Rust 1.100 이상이 필요하다. Python 예제는 uv와 CPython 3.14 이상을 사용하며, 첫 설치 때 같은 Rust 소스에서 확장 모듈을 빌드한다.
+Rust는 1.100 이상, Python은 일반 또는 free-threaded CPython 3.14 이상을 사용한다.
+새 프로젝트라면 아래 명령으로 시작한다. SDK를 수정하고 있다면 **저장소에서 실행하기**를 따른다.
 
 **Rust**
 
 ```sh
 cargo new hello-stonetread-rs
 cd hello-stonetread-rs
-cargo add stonetread --path ../stonetread/crates/stonetread
+cargo add stonetread@0.1
 cargo add tokio@1 --features macros,rt-multi-thread
 cargo add serde_json@1
 ```
@@ -25,8 +22,43 @@ cargo add serde_json@1
 ```sh
 uv init --python 3.14 hello-stonetread-py
 cd hello-stonetread-py
-uv add ../stonetread/crates/stonetread-py
+uv add "stonetread==0.1.0"
 ```
+
+Python wheel 대상은 Linux x86_64(glibc 2.28 이상)와 macOS 11 이상 arm64다.
+소스에서 확장 모듈을 빌드할 때는 Rust와 시스템 빌드 도구가 필요하다.
+
+### 저장소에서 실행하기
+
+각 언어 탭의 **전체 코드**를 펼치고 실행 명령을 복사해 저장소 루트에서 실행한다.
+예제의 코드를 바꿔 보려면 Rust 코드는 `examples/handbook/src/bin/my-example.rs`에 저장하고
+`--bin` 값을 `my-example`로 바꾼다. Python 코드는 `my_example.py`로 저장하고
+`uv run --locked --project examples/handbook python ./my_example.py`로 실행한다.
+
+별도 프로젝트가 로컬 SDK를 사용하려면 `stonetread/`와 같은 상위 디렉터리에 프로젝트를 만들고
+위의 StoneTread 설치 명령을 각각 `cargo add stonetread --path ../stonetread/crates/stonetread` 또는
+`uv add ../stonetread/crates/stonetread-py`로 바꾼다.
+
+## 코딩 에이전트에 StoneTread 스킬 설치하기 {#coding-skill}
+
+Codex, Claude Code, Cursor 등으로 작업한다면 앱 프로젝트 디렉터리에서 다음 명령을 실행한다.
+설치할 에이전트를 선택하고 프로젝트에 추가한다.
+
+```sh
+npx skills add budeul-ai/stonetread
+```
+
+- 특정 스킬만 지정할 때는 `--skill stonetread`를 붙인다. Codex만 선택하려면 `-a codex`를 붙인다.
+- `GH_HOST`가 다른 호스트를 가리킬 때는 `npx skills add https://github.com/budeul-ai/stonetread --skill stonetread`를 사용한다.
+- 로컬 체크아웃에서 설치하려면 `npx skills add ../stonetread/skills/stonetread`를 사용한다.
+- 이 명령은 개발 지침과 예제를 제공한다. 앱의 Rust·Python 의존성은 위의 프로젝트 준비 단계에서 추가한다.
+
+예를 들어 Codex에서 다음과 같이 요청해 본다.
+
+> $stonetread Rust로 노트 저장 도구를 추가하고, 승인을 거절하면 저장되지 않는지 테스트해 줘.
+
+스킬에 포함된 Rust와 Python 예제는 외부 API 호출 없이 사용자의 선택에 따라 도구의 실제 실행 횟수와 저장된 동의 수를 확인한다.
+앱의 Agent가 업무 중에 읽을 지침을 등록하려면 [Skill과 SkillToolset](../components/skills.mdx)을 참고한다.
 
 ## 답을 기다려 받기
 

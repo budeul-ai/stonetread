@@ -7,3 +7,24 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+  - package-ecosystem: cargo
+    directories:
+      - "/"
+      - "/examples/deskhand"
+      - "/examples/handbook"
+      - "/examples/team-interop"
+    schedule:
+      interval: weekly
+    groups:
+      rust:
+        patterns: ["*"]
+  - package-ecosystem: uv
+    directories:
+      - "/crates/stonetread-py"
+      - "/examples/handbook"
+      - "/examples/room-booking"
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]

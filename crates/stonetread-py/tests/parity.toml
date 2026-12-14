@@ -702,6 +702,10 @@ rust = "crates/stonetread/tests/runtime.rs::a_deleted_thread_is_told_once_and_dr
 python = "crates/stonetread-py/tests/test_respond.py::test_respond_replay_reads_the_same_committed_response"
 rust = "crates/stonetread/tests/respond.rs::a_request_with_nothing_new_starts_no_run_and_still_gets_a_stream"
 
+[[pair]]
+python = "crates/stonetread-py/tests/test_respond.py::test_respond_run_replays_only_the_requested_unversioned_post"
+rust = "crates/stonetread/tests/sdk_response.rs::replay_after_pruning_restores_only_the_requested_runs_material"
+
 [[rust_only]]
 rust = "crates/stonetread/tests/example_client_tools.rs::the_client_tool_clock_does_not_run_while_an_interrupt_is_open"
 why = "moves the clock (feature testing)"
@@ -1205,3 +1209,47 @@ why = "Cancelling an asyncio read closes the Python generator and leaves the und
 [[python_only]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_runtime_forwards_every_native_setting"
 why = "Checks that every Python constructor keyword reaches the native builder except Python signal handling."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_approval_templates_use_published_values_and_preserve_the_prompt"
+rust = "crates/stonetread/tests/tool_macro.rs::approval_templates_use_published_values_and_preserve_the_prompt"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_decorator.py::test_open_cannot_erase_an_approval_or_a_gate"
+rust = "crates/stonetread/tests/tool_macro.rs::open_cannot_erase_an_approval_or_a_gate"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_testing_helpers.py::test_scripted_policy_uses_the_validated_arguments"
+rust = "crates/stonetread/tests/testing_helpers.rs::scripted_policy_uses_the_validated_arguments"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_inventory_keeps_custom_gates_and_undeclared_tools_distinct"
+rust = "crates/stonetread/tests/toolset_macro.rs::permission_inventory_distinguishes_declarations_and_key_candidates"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_strict_permissions_check_static_and_resolved_agents_before_the_model"
+rust = "crates/stonetread/tests/tool_data.rs::strict_permissions_check_static_and_resolved_agents_before_the_model"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_skill_approval_rejects_unstable_or_ambiguous_declarations"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::skill_approval_rejects_unstable_or_ambiguous_declarations"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_skill_permission_inventory_resolves_pinned_keys"
+rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::skill_permission_inventory_resolves_pinned_keys"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_guarded_skill_files_require_activation_and_observe_content_changes"
+why = "Exercises Skill.from_dir keyword binding, the Python question view and the file loader against the engine’s active version check."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_skill_activation_exposes_local_and_remote_tools_to_one_run"
+why = "Exercises Python SkillToolset constructor wiring for local tools and ScriptedToolset together."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_bulk_skill_loading_is_ordered_and_reports_a_bad_package"
+why = "Checks pathlib conversion and the exception the binding raises for a broken package."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_packaged_and_python_skills_select_from_the_same_pool"
+why = "Combines keyword arguments for Python tools and a package's front matter with a scripted toolset."

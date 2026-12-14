@@ -1,5 +1,4 @@
 [package]
-build = "../../scripts/mysql-test-cfg.rs"
 name = "stonetread-store"
 description = "StoneTread's store: threads, runs, messages, questions and events, in memory or in MySQL."
 version.workspace = true
@@ -7,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+exclude = ["/AGENTS.md"]
+homepage.workspace = true
+readme = "../README.md"
 publish.workspace = true
 
 [features]

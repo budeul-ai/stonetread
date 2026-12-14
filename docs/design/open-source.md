@@ -1,32 +1,21 @@
 # 오픈소스 채택 원칙
 
-**기능별로 판단한다.** 예를 들어 SQLx는 쿼리 바인딩에 적극 활용한다. 같은 트랜잭션에 어떤 상태와 이벤트를 기록할지는 StoneTread가 결정한다. 기존 구현과 동작이 크게 달라도 같은 사례에서 개선이 확인되고 전환 경로가 있으면 교체할 수 있다.
-
-## 네 가지 등급
-
-| 등급 | 적용 기준 | 결정할 내용 |
-| --- | --- | --- |
-| **A. 적극 활용** | 성숙한 범용 기능. Serde, schemars, strum, SQLx, Tokio | 중복 코드를 줄인다. 기존 입력·저장 형식과의 호환성을 시험한다. |
-| **B. 필요 시 활용** | 특정 문제를 해결하는 전문 기능. moka, tokenizers, proptest, OpenTelemetry | 필요한 크레이트와 기능에 한정한다. 테스트 전용, 선택 기능, 앱 연동 중 하나를 고른다. |
-| **C. 비교 검증 후 채택** | 기존 동작과 차이가 큰 대체재. async-openai, pyo3-async-runtimes | 같은 입력으로 두 경로를 비교한다. 달라지는 동작, 사용자 이점, 이전 데이터 처리와 복귀 방법을 적는다. |
-| **D. 자체 구현** | RunLoop, Lease, Takeover, Permission, Context의 실행 정책 | 상태 전이와 복구 결과를 StoneTread에서 정의하고 테스트한다. 내부의 범용 작업은 A~C로 나눠 판단한다. |
-
-이 등급은 검토 방법을 정한다. 아래 표는 `79ab3ed`에서 출발해 구현과 통합 검증을 마친 범위를 설명한다. 후보가 `Cargo.lock`에 있어도 제품에서 직접 사용하는지는 별도로 확인한다.
+SQLx는 쿼리를 바인딩한다. 어떤 상태와 이벤트를 같은 트랜잭션에 기록할지는 StoneTread가 정한다. 라이브러리를 교체할 때도 이 경계를 기준으로 기존 입력, 저장 형식과 복구 결과를 대조한다.
 
 ## 영역별 결정
 
-| 영역 | 등급과 적용 결과 | StoneTread가 유지할 책임 |
+| 영역 | 라이브러리 선택 | StoneTread가 유지할 책임 |
 | --- | --- | --- |
-| Tool & Macros | **A** · [schemars](https://docs.rs/schemars/1.2.3/schemars/)와 [serde_path_to_error](https://docs.rs/serde_path_to_error/0.1.20/serde_path_to_error/)를 복합 입력부터 활용 | 단순 `#[tool]` 문법, 인자 검증 시점, 오류 표시 |
-| Core | **A** · [strum](https://docs.rs/strum/0.28.0/strum/)과 [hex](https://docs.rs/hex/0.4.3/hex/)로 반복 변환 제거 | 공개 메서드, SQL·JSON 문자열과 기존 지문 표현 |
-| Context | **B / D** · [tiktoken-rs](https://docs.rs/tiktoken-rs/0.12.1/tiktoken_rs/)와 [tokenizers](https://docs.rs/tokenizers/0.23.2/tokenizers/)를 모델별 선택 기능으로 지원 | 문맥 범위, 예산, 압축 시점, 인계 시 동일한 추정 방식 |
-| Runtime | **D / B / C** · Tokio와 현재 큐 유지. [backon](https://docs.rs/backon/1.7.0/backon/)은 기존 정책과 비교한 뒤 보류. [Apalis](https://docs.rs/apalis/1.3.0/apalis/)로 큐 교체는 보류 | 대화 직렬화, 병합, 선행 조건, 담당권과 인계 |
-| Model Provider | **A / C** · [LinesCodec](https://docs.rs/tokio-util/0.7.20/tokio_util/codec/struct.LinesCodec.html) 부분 활용. [async-openai](https://docs.rs/async-openai/0.43.0/async_openai/)는 Responses 전용 어댑터로 적용 | 모델 옵션, 조각 결합, 중간 실패와 사용량 처리 |
-| MCP | **B** · [rmcp](https://docs.rs/rmcp/3.10.0/rmcp/service/struct.Peer.html) 연결 유지. [lru](https://docs.rs/lru/0.19.2/lru/)는 마지막 목록에 한정. [moka](https://docs.rs/moka/0.12.16/moka/future/struct.Cache.html)는 동시 조회 묶기에 적용 | 목록별 만료·최대 개수, 이전 목록 사용 조건과 표시 |
-| Storage | **A / D** · [SQLx QueryBuilder](https://docs.rs/sqlx/0.9.0/sqlx/struct.QueryBuilder.html)로 동적 바인딩 간소화 | 실행 범위 잠금, 원자적 기록, 일괄 쓰기, 재시도 가능 오류 |
-| SDK | **B / C** · Rust 함수 어댑터를 채택하고 [async-trait](https://docs.rs/async-trait/0.1.92/async_trait/)는 보류. [pyo3-async-runtimes](https://docs.rs/pyo3-async-runtimes/0.30.0/pyo3_async_runtimes/)는 Future 변환에 적용 | Rust·Python의 동일한 실행 결과, 대기 취소와 실제 취소 구분 |
-| Observability | **B** · [tracing-opentelemetry](https://docs.rs/tracing-opentelemetry/0.34.0/tracing_opentelemetry/)와 OTLP는 앱에서 선택 | 실행 단계, 상태와 측정 단위, 완료 이력 |
-| Testing | **B** · [proptest](https://docs.rs/proptest/1.12.0/proptest/)를 우선 도입. [wiremock](https://docs.rs/wiremock/0.6.5/wiremock/)은 일반 HTTP 응답에 사용 | 실행 불변 조건, 실제 DB·스트림 중단·프로세스 복구 시험 |
+| Tool & Macros | [schemars](https://docs.rs/schemars/1.2.3/schemars/)와 [serde_path_to_error](https://docs.rs/serde_path_to_error/0.1.20/serde_path_to_error/)를 복합 입력부터 활용 | 단순 `#[tool]` 문법, 인자 검증 시점, 오류 표시 |
+| Core | [strum](https://docs.rs/strum/0.28.0/strum/)과 [hex](https://docs.rs/hex/0.4.3/hex/)로 반복 변환 제거 | 공개 메서드, SQL·JSON 문자열과 기존 지문 표현 |
+| Context | [tiktoken-rs](https://docs.rs/tiktoken-rs/0.12.1/tiktoken_rs/)와 [tokenizers](https://docs.rs/tokenizers/0.23.2/tokenizers/)를 모델별 선택 기능으로 지원 | 문맥 범위, 예산, 압축 시점, 인계 시 동일한 추정 방식 |
+| Runtime | Tokio와 현재 큐 유지. [backon](https://docs.rs/backon/1.7.0/backon/)은 기존 정책과 비교한 뒤 보류. [Apalis](https://docs.rs/apalis/1.3.0/apalis/)로 큐 교체는 보류 | 대화 직렬화, 병합, 선행 조건, 담당권과 인계 |
+| Model Provider | [LinesCodec](https://docs.rs/tokio-util/0.7.20/tokio_util/codec/struct.LinesCodec.html) 부분 활용. [async-openai](https://docs.rs/async-openai/0.43.0/async_openai/)는 Responses 전용 어댑터로 적용 | 모델 옵션, 조각 결합, 중간 실패와 사용량 처리 |
+| MCP | [rmcp](https://docs.rs/rmcp/3.10.0/rmcp/service/struct.Peer.html) 연결 유지. [lru](https://docs.rs/lru/0.19.2/lru/)는 마지막 목록에 한정. [moka](https://docs.rs/moka/0.12.16/moka/future/struct.Cache.html)는 동시 조회 묶기에 적용 | 목록별 만료·최대 개수, 이전 목록 사용 조건과 표시 |
+| Storage | [SQLx QueryBuilder](https://docs.rs/sqlx/0.9.0/sqlx/struct.QueryBuilder.html)로 동적 바인딩 간소화 | 실행 범위 잠금, 원자적 기록, 일괄 쓰기, 재시도 가능 오류 |
+| SDK | Rust 함수 어댑터를 채택하고 [async-trait](https://docs.rs/async-trait/0.1.92/async_trait/)는 보류. [pyo3-async-runtimes](https://docs.rs/pyo3-async-runtimes/0.30.0/pyo3_async_runtimes/)는 Future 변환에 적용 | Rust·Python의 동일한 실행 결과, 대기 취소와 실제 취소 구분 |
+| Observability | [tracing-opentelemetry](https://docs.rs/tracing-opentelemetry/0.34.0/tracing_opentelemetry/)와 OTLP는 앱에서 선택 | 실행 단계, 상태와 측정 단위, 완료 이력 |
+| Testing | [proptest](https://docs.rs/proptest/1.12.0/proptest/)를 우선 도입. [wiremock](https://docs.rs/wiremock/0.6.5/wiremock/)은 일반 HTTP 응답에 사용 | 실행 불변 조건, 실제 DB·스트림 중단·프로세스 복구 시험 |
 
 ## 실행과 검증 결과
 

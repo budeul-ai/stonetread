@@ -67,7 +67,10 @@ __all__ = [
     "NativeRuntime",
     "OpenAiCompatible",
     "OutputSpeed",
+    "Approval",
     "PermissionDecision",
+    "PermissionInfo",
+    "RememberInfo",
     "RecentRuns",
     "DispatchHandle",
     "RunHandle",
@@ -352,9 +355,14 @@ class Skill:
         preload: bool = False,
         load: Callable[[], str | Awaitable[str]] | None = None,
         tools: Sequence[str] | None = None,
+        approval: Approval | None = None,
+        pin_content: bool = False,
+        revision: str | None = None,
     ) -> Skill: ...
+    @property
+    def revision(self) -> str | None: ...
     @staticmethod
-    def from_dir(path: str | os.PathLike[str]) -> Skill:
+    def from_dir(path: str | os.PathLike[str], *, approval: Approval | None = None, pin_content: bool = False) -> Skill:
         """A skill from a directory with a `SKILL.md` and the files beside it."""
     @property
     def name(self) -> str: ...
@@ -428,6 +436,37 @@ class Subagent:
     def __eq__(self, other: object, /) -> bool: ...
 
 @final
+class RememberInfo:
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+    @property
+    def key(self) -> str: ...
+    @property
+    def upto(self) -> Literal["thread", "always"]: ...
+    @property
+    def any_requester(self) -> bool: ...
+    @property
+    def expires_in(self) -> float | None: ...
+    def matches_key(self, key: str) -> bool: ...
+
+@final
+class PermissionInfo:
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+    @property
+    def name(self) -> str: ...
+    @property
+    def source(self) -> Literal["tool", "group", "toolset", "skill"]: ...
+    @property
+    def source_name(self) -> str: ...
+    @property
+    def mode(self) -> Literal["open", "approval", "custom", "deny", "undeclared"]: ...
+    @property
+    def inherited(self) -> bool: ...
+    @property
+    def trust_read_only_hint(self) -> bool: ...
+    @property
+    def remember(self) -> RememberInfo | None: ...
+
+@final
 class Agent:
     """An agent: its key, its model, its instructions, its tools. Checked when it is made."""
 
@@ -462,6 +501,7 @@ class Agent:
     def params(self) -> ModelParams: ...
     @property
     def instructions(self) -> list[Instruction]: ...
+    def permissions(self) -> list[PermissionInfo]: ...
     @property
     def tools(self) -> list[str]: ...
     @property
@@ -488,6 +528,21 @@ class Agent:
 # ---- tools ----
 
 @final
+class Approval:
+    """Ask a person first and optionally offer a reusable grant."""
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+    def __new__(
+        cls,
+        *,
+        message: str | None = None,
+        remember: str | Literal[True] | None = None,
+        upto: Literal["thread", "always"] | None = None,
+        any_requester: bool = False,
+        remember_expires_in: _Seconds | None = None,
+        expires_in: _Seconds | None = None,
+    ) -> Approval: ...
+
+@final
 class PermissionDecision:
     """What a gate decides about one tool call."""
 
@@ -500,6 +555,7 @@ class PermissionDecision:
         message: str,
         *,
         remember: str | None = None,
+        upto: Literal["thread", "always"] | None = None,
         any_requester: bool = False,
         remember_expires_in: _Seconds | None = None,
         expires_in: _Seconds | None = None,
@@ -590,7 +646,7 @@ class Tool[F = Callable[..., Any] | None]:
     @overload
     def function[G: Callable[[ToolContext, Any], Any]](
         name: str, description: str, schema: Mapping[str, Any], f: G, *,
-        gate: Callable[[Any, ToolContext], PermissionDecision] | None = None, approval: bool = False,
+        gate: Callable[[Any, ToolContext], PermissionDecision] | None = None, approval: bool | Approval = False, open: bool = False,
         idempotent: bool = False, _fn: None = None,
     ) -> Tool[G]: ...
     @staticmethod
@@ -602,7 +658,7 @@ class Tool[F = Callable[..., Any] | None]:
         f: Callable[[ToolContext, Any], Any],
         *,
         gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,
-        approval: bool = False,
+        approval: bool | Approval = False, open: bool = False,
         idempotent: bool = False,
         _fn: G,
         _before_app_gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,
@@ -641,11 +697,18 @@ class McpToolset:
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
         tools: Sequence[str] | None = None,
-        gate: Callable[[ToolsetTool, ToolContext], PermissionDecision] | None = None,
+        gate: Callable[[ToolsetTool, dict[str, Any], ToolContext], PermissionDecision] | None = None,
+        policy: dict[str, Any] | None = None,
         idempotent: Sequence[str] | None = None,
         timeout: _Seconds | None = None,
         headers: Mapping[str, str] | None = None,
         client_info: tuple[str, str] | None = None,
+    ) -> McpToolset: ...
+    @staticmethod
+    def from_config(
+        data: dict[str, Any],
+        *,
+        credentials: Callable[[CredentialRequest], str | None | Awaitable[str | None]] | None = None,
     ) -> McpToolset: ...
     @property
     def name(self) -> str: ...
@@ -666,7 +729,8 @@ class ScriptedToolset:
         results: Mapping[str, Any] | None = None,
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
-        gate: Callable[[ToolsetTool, ToolContext], PermissionDecision] | None = None,
+        gate: Callable[[ToolsetTool, dict[str, Any], ToolContext], PermissionDecision] | None = None,
+        policy: dict[str, Any] | None = None,
         idempotent: Sequence[str] | None = None,
     ) -> ScriptedToolset: ...
     @property
@@ -757,7 +821,7 @@ class NativeRuntime:
     def is_ready(self) -> bool: ...
     def prune_history(self, inactive_grants_before: datetime.datetime | None, completed_model_calls_before: datetime.datetime | None, max_rows: int) -> Awaitable[int]: ...
     def purge_standalone(self, root: str, finished_before: datetime.datetime, max_rows: int) -> Awaitable[bool]: ...
-    def respond(self, thread: str, agent: str, request: dict[str, Any] | bytes | str, by: _AuthorLike, after: int | None = None, thread_stream: bool = False) -> Awaitable[ResponseSubscription]: ...
+    def respond(self, thread: str, agent: str, request: dict[str, Any] | bytes | str, by: _AuthorLike, after: int | None = None, *, stream: Literal["auto", "run", "thread"] = "auto") -> Awaitable[ResponseSubscription]: ...
     def receive(self, thread: str, request: dict[str, Any] | bytes | str, by: _AuthorLike) -> Awaitable[Received]: ...
     def accept_agui(self, thread: str, agent: str, request: dict[str, Any] | bytes | str, by: _AuthorLike) -> Awaitable[None]: ...
     def accept_agui_with(

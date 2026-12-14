@@ -1,5 +1,7 @@
 //! `Agent`, `RecentRuns` and `Skill`.
 
+mod permissions;
+use permissions::{PyPermissionInfo, PyRememberInfo};
 use std::path::PathBuf;
 
 use pyo3::exceptions::PyTypeError;
@@ -64,13 +66,26 @@ pub(crate) struct PySkill {
     pub(crate) skill: Skill,
 }
 
+impl PySkill {
+    fn with_access(mut skill: Skill, approval: Option<&tool::PyApproval>, pin: bool) -> Self {
+        if let Some(policy) = approval {
+            skill = skill.approval(policy.value.clone());
+        }
+        if pin {
+            skill = skill.pin_content();
+        }
+        Self { skill }
+    }
+}
+
 #[pymethods]
 impl PySkill {
     /// A skill with its `body`, or with `load`, a function that fetches the body when the model
     /// reads it (an `async def`, a plain `def` run in a worker thread, or a `partial` of
     /// either). `preload=True` puts a short body in the instructions of every run.
     #[new]
-    #[pyo3(signature = (name, description, body=None, *, preload=false, load=None, tools=None))]
+    #[pyo3(signature = (name, description, body=None, *, preload=false, load=None, tools=None, approval=None, pin_content=false, revision=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
         #[pyo3(from_py_with = convert::text_arg)] description: String,
@@ -78,6 +93,9 @@ impl PySkill {
         preload: bool,
         load: Option<&Bound<'_, PyAny>>,
         tools: Option<&Bound<'_, PyAny>>,
+        approval: Option<&tool::PyApproval>,
+        pin_content: bool,
+        revision: Option<String>,
     ) -> PyResult<Self> {
         let load = load.filter(|load| !load.is_none());
         let names = each(tools, "tools")?
@@ -112,13 +130,22 @@ impl PySkill {
         if preload {
             skill = skill.preload();
         }
-        Ok(Self { skill })
+        if let Some(revision) = revision {
+            skill = skill.revision(revision);
+        }
+        Ok(Self::with_access(skill, approval, pin_content))
     }
 
     /// A skill from a directory with a `SKILL.md` (front matter `name` and `description`) and
     /// the files beside it. Reads the files with the GIL released.
     #[staticmethod]
-    fn from_dir(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (path, *, approval=None, pin_content=false))]
+    fn from_dir(
+        py: Python<'_>,
+        path: &Bound<'_, PyAny>,
+        approval: Option<&tool::PyApproval>,
+        pin_content: bool,
+    ) -> PyResult<Self> {
         let path: PathBuf = py
             .import("os")?
             .call_method1("fspath", (path,))?
@@ -126,7 +153,12 @@ impl PySkill {
         let skill = py
             .detach(|| Skill::from_dir(&path))
             .map_err(|error| errors::to_py(py, &error))?;
-        Ok(Self { skill })
+        Ok(Self::with_access(skill, approval, pin_content))
+    }
+
+    #[getter]
+    fn revision(&self) -> Option<&str> {
+        self.skill.revision_id()
     }
 
     /// Its name.
@@ -474,6 +506,15 @@ impl PyAgent {
         Ok(list)
     }
 
+    /// Declared permissions without executing any tool or gate.
+    fn permissions(&self) -> Vec<PyPermissionInfo> {
+        self.agent
+            .permissions()
+            .into_iter()
+            .map(PyPermissionInfo)
+            .collect()
+    }
+
     /// The names of its tools.
     #[getter]
     fn tools(&self) -> Vec<String> {
@@ -582,6 +623,8 @@ impl PyAgent {
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAgent>()?;
+    m.add_class::<PyPermissionInfo>()?;
+    m.add_class::<PyRememberInfo>()?;
     m.add_class::<PySubagent>()?;
     m.add_class::<PyRecentRuns>()?;
     m.add_class::<PySkill>()?;

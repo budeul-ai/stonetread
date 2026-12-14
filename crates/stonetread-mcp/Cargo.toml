@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "../README.md"
 publish.workspace = true
 
 [dependencies]
@@ -15,6 +17,7 @@ lru = { version = "0.19.2", default-features = false }
 moka = { version = "0.12.16", default-features = false, features = ["future"] }
 reqwest.workspace = true
 rmcp.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sse-stream.workspace = true
 stonetread-core.workspace = true

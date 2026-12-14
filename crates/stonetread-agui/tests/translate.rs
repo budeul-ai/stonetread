@@ -66,6 +66,7 @@ fn approval() -> PendingQuestion {
         account_owner: Some(Author::new("user:2").name("지영")),
         remember: Some(
             RememberOffer::new("gmail.send")
+                .upto(stonetread_core::Remember::Always)
                 .any_requester()
                 .expires_in(Duration::from_hours(1)),
         ),
@@ -90,7 +91,7 @@ fn approval_json() -> Value {
             "toolset": "gmail",
             "account": "work",
             "accountOwner": { "id": "user:2", "name": "지영" },
-            "remember": { "key": "gmail.send", "anyRequester": true },
+            "remember": { "key": "gmail.send", "anyRequester": true, "upto": "always", "expiresIn": 3_600_000 },
         } },
     })
 }

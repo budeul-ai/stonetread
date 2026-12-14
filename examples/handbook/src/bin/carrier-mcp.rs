@@ -1,22 +1,27 @@
 use serde_json::json;
-use stonetread::mcp::McpToolset;
+use stonetread::mcp::{McpToolset, McpToolsetConfig};
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Deskhand 데모 서버가 정의한 로컬 acme-east 계정.
-    let carrier = McpToolset::http("carrier", "http://127.0.0.1:18085/mcp")
-        .account("acme-east")
-        .account_owner(Author::user("sam"))
+    let mut config = McpToolsetConfig::new("carrier", "http://127.0.0.1:18085/mcp");
+    config.account = Some("mcp:v1:acme-east".into());
+    config.account_owner = Some(Author::user("sam"));
+    config.tools = Some(vec!["track_parcel".into(), "book_pickup".into()]);
+    config.idempotent = vec!["track_parcel".into()];
+    config.policy = Some(
+        ToolsetPolicy::closed("등록되지 않은 배송 도구입니다.")
+            .open(["track_parcel"])
+            .approval(
+                ["book_pickup"],
+                Approval::new().message("acme-east 계정으로 수거를 예약할까요?"),
+            ),
+    );
+    config.validate()?;
+    let carrier = McpToolset::from_config(config)
         .credentials(|_| async { Ok(Some("demo-token-east-7f3a".to_owned())) })
-        .tools(["track_parcel", "book_pickup"])
-        .idempotent(["track_parcel"])
-        .gate(|tool, _cx| match tool.name() {
-            "track_parcel" => PermissionDecision::Open,
-            "book_pickup" => PermissionDecision::approval("acme-east 계정으로 수거를 예약할까요?"),
-            _ => PermissionDecision::deny("등록되지 않은 배송 도구입니다."),
-        })
         .build()?;
     let agent = Agent::builder("orders")
         .model("scripted")

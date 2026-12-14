@@ -1,5 +1,4 @@
 [package]
-build = "../../scripts/mysql-test-cfg.rs"
 name = "stonetread"
 description = "StoneTread: a Rust agent platform framework."
 version.workspace = true
@@ -7,7 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "../README.md"
 publish.workspace = true
+keywords = ["agent", "llm", "mcp", "async", "tools"]
+categories = ["asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 # The host chooses the subscriber and exporter. OTLP is an optional HTTP transport.

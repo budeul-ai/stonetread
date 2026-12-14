@@ -84,7 +84,8 @@ pub use event::{
     SubagentEnd, ThreadMoment, ThreadNews, WireOutcome,
 };
 pub use gate::{
-    AppGateFn, Ask, GateDecision, MayAnswerFn, PermissionDecision, Remember, RememberOffer,
+    AppGateFn, Approval, Ask, GateDecision, MayAnswerFn, PermissionDecision, PermissionInfo,
+    PermissionMode, PermissionSource, Remember, RememberInfo, RememberOffer,
 };
 pub use grant::{Grant, GrantLookup, GrantQuery, NewGrant, check_grant_key};
 pub use id::{
@@ -134,5 +135,5 @@ pub use tool::{
 };
 pub use toolset::{
     ToolAnnotations, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,
-    ToolsetTool, ToolsetToolBuilder, check_toolset_name, split_toolset_tool,
+    ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, check_toolset_name, split_toolset_tool,
 };

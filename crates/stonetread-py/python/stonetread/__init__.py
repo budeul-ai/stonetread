@@ -51,7 +51,10 @@ from ._native import (
     MysqlStore,
     OpenAiCompatible,
     OutputSpeed,
+    Approval,
     PermissionDecision,
+    PermissionInfo,
+    RememberInfo,
     RecentRuns,
     DispatchHandle,
     RunHandle,
@@ -111,7 +114,7 @@ from ._records import (
     ToolCall,
     Usage,
 )
-from ._runtime import SSE_HEADERS, Runtime, Stream
+from ._runtime import SSE_HEADERS, ResponseStream, Runtime, Stream
 from ._tool import tool
 
 __all__ = [
@@ -157,13 +160,17 @@ __all__ = [
     "OutputMessage",
     "OutputPage",
     "PendingQuestion",
+    "Approval",
     "PermissionDecision",
+    "PermissionInfo",
+    "RememberInfo",
     "PostedQuestion",
     "QuestionNotPendingError",
     "Received",
     "RecentRuns",
     "RememberNotOfferedError",
     "RememberOffer",
+    "ResponseStream",
     "RunHandle",
     "RunNotFoundError",
     "RunRef",

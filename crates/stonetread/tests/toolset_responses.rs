@@ -124,7 +124,16 @@ async fn host(
     let agent = Agent::builder("helper")
         .model("fixture:demo")
         .tools(members)
-        .skill_tool(private)
+        .skill_toolset(
+            SkillToolset::new(
+                Skill::builder("private-issues")
+                    .description("Restricted issue operations")
+                    .body("Require an explicit review.")
+                    .approval(Approval::new())
+                    .build(),
+            )
+            .tool(private),
+        )
         .build()?;
     Ok(Runtime::builder()
         .store(store)
@@ -151,7 +160,7 @@ async fn roundtrip(store: Arc<dyn Store>, mode: Mode) -> anyhow::Result<()> {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let calls = Arc::new(AtomicUsize::new(0));
     let policy = match mode {
-        Mode::Flat => ToolPolicy::new().loading(ToolLoading::Auto),
+        Mode::Flat => ToolPolicy::new().loading(ToolLoading::Auto).strict(true),
         Mode::Namespace => ToolPolicy::new().capabilities(ToolCapabilities::namespace()),
         Mode::Deferred => ToolPolicy::new()
             .capabilities(ToolCapabilities::namespace_with_server_search())
@@ -242,6 +251,11 @@ fn assert_requests(mode: Mode, first: &Value, second: &Value) {
         );
         if mode == Mode::Flat {
             assert!(tools.iter().any(|t| t["name"] == "issues__close"));
+            for name in ["read_skill", "read_skill_file"] {
+                let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+                assert_eq!(tool["strict"], true);
+                assert_eq!(tool["parameters"]["additionalProperties"], false);
+            }
         } else {
             let group = tools.iter().find(|t| t["type"] == "namespace").unwrap();
             assert_eq!(group["name"], "issues");

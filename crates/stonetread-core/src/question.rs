@@ -654,6 +654,7 @@ mod tests {
             requested_by: Some(Author::user("1").name("민수")),
             remember: Some(RememberOffer {
                 key: "mail.send".into(),
+                upto: Remember::Thread,
                 any_requester: true,
                 expires_in: Some(Duration::from_hours(1)),
             }),

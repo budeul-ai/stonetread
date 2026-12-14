@@ -328,7 +328,7 @@ async fn e10_a_toolset_that_cannot_be_listed_now_is_toolset_unavailable() {
 
 #[tokio::test]
 async fn e11_the_checks_go_tool_schema_account_gate() {
-    let toolset = notion().gate(|_tool, cx| {
+    let toolset = notion().gate(|_tool, _args, cx| {
         if cx.approved_by().is_some() {
             PermissionDecision::deny("now refused")
         } else {
@@ -475,6 +475,10 @@ async fn approval_requires_the_same_question_and_remember_offer(backend: Backend
                 PermissionDecision::approval("Deliver the message?").remember("other-mail"),
             ),
             ("scope", initial.clone().any_requester()),
+            (
+                "upto",
+                initial.clone().upto(stonetread_core::Remember::Always),
+            ),
             (
                 "lifetime",
                 initial

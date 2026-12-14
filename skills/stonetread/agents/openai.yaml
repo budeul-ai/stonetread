@@ -1,0 +1,4 @@
+interface:
+  display_name: "StoneTread"
+  short_description: "Build and test StoneTread agents in Rust or Python"
+  default_prompt: "Use $stonetread to build a local agent that waits for approval before saving a note, then verify the result without an API key."

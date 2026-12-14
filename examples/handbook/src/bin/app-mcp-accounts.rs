@@ -11,7 +11,7 @@ fn main() -> anyhow::Result<()> {
         .credentials(|_| async { Ok(std::env::var("NOTION_TOKEN").ok()) })
         .tools(["search", "fetch", "create_page"])
         .idempotent(["search", "fetch"])
-        .gate(|tool, _| match tool.name() {
+        .gate(|tool, _args, _| match tool.name() {
             "search" | "fetch" => PermissionDecision::Open,
             "create_page" => PermissionDecision::approval("지영의 Notion에 페이지를 만들까요?")
                 .remember("notion.write"),
@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         .header("X-MCP-Toolsets", "repos,issues")
         .header("X-MCP-Readonly", "true")
         .tools(["get_file_contents", "issue_read"])
-        .gate(|_, _| PermissionDecision::Open)
+        .gate(|_, _, _| PermissionDecision::Open)
         .build()?;
     let agent = Agent::builder("notes")
         .model("scripted")

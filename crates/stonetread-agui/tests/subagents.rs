@@ -841,14 +841,17 @@ enum Before {
 async fn a_run_taken_over_after_its_park(backend: Backend, before: Before) {
     let hold = support::engines::Hold::new();
     let (look, _) = support::engines::held_tool("look", &hold, true);
+    // ClockOffset adds to elapsed database time. Only the expiry scenarios
+    // should race a short deadline while two workers finish their writes.
+    let research = Subagent::new("researcher").description("Finds sources and sums them up.");
+    let research = match before {
+        Before::Answered => research,
+        Before::Expired | Before::OneOfTwo => research.timeout(Duration::from_secs(2)),
+    };
     let lead = Agent::builder("lead")
         .name("Lead")
         .model("scripted:lead")
-        .subagent(
-            Subagent::new("researcher")
-                .description("Finds sources and sums them up.")
-                .timeout(Duration::from_secs(2)),
-        )
+        .subagent(research)
         .subagent(Subagent::new("reviewer").description("Reads a draft."))
         .tool(look)
         .build()
@@ -926,10 +929,10 @@ async fn a_run_taken_over_after_its_park(backend: Backend, before: Before) {
                 .status
         }
     };
+    // Model a slow result after the worker dies, before the parent's lease expires.
+    e.clock.advance(Duration::from_secs(3));
     match before {
         Before::Expired | Before::OneOfTwo => {
-            // Past the researcher's time, not past the lease: pod b's sweep expires it.
-            e.clock.advance(Duration::from_secs(3));
             for _ in 0..1_000 {
                 if status_of(first.clone()).await == stonetread_core::ToolCallStatus::Expired {
                     break;

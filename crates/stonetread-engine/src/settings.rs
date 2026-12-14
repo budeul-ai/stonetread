@@ -104,6 +104,8 @@ pub struct EngineSettings {
     pub store_retry_for: Option<Duration>,
     /// Optional deadline for each application hook.
     pub hook_timeout: Option<Duration>,
+    /// Require an explicit decision on every local tool, including skill candidates.
+    pub require_declared_permissions: bool,
     /// Optional deadline for one tool execution after dispatch.
     pub tool_timeout: Option<Duration>,
     /// Maximum tool calls dispatched concurrently by one step; unlimited by default.
@@ -154,6 +156,7 @@ impl Default for EngineSettings {
             operation_max_tokens: None,
             operation_timeout: None,
             hook_timeout: None,
+            require_declared_permissions: false,
             tool_timeout: None,
             max_parallel_tools: None,
             lease_duration: Duration::from_secs(15),

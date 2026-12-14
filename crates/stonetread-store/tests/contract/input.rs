@@ -1645,3 +1645,25 @@ pub async fn a8_an_answer_to_a_client_tool_question_is_invalid(h: &Harness) {
         QuestionStatus::Pending
     );
 }
+
+pub async fn a4_thread_offer_rejects_wider_scope_atomically(h: &Harness) {
+    ended_on_remembering(h, false).await;
+    let before = runs(h, "t-1").await;
+    let answer = Answer::approve("call-1").remember(Remember::Always);
+    let input = answering("t-1", KIM, vec![answer]).messages([said("m-extra", "extra")]);
+    let error = h.store.record_input(input, &quiet).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::RememberNotOffered);
+    assert_eq!(
+        question_of(h, "t-1", "call-1").await.status,
+        QuestionStatus::Pending
+    );
+    assert_eq!(call_of(h, "t-1", "call-1").await.status, AwaitingApproval);
+    assert!(
+        messages(h, "t-1")
+            .await
+            .iter()
+            .all(|message| message.id != "m-extra")
+    );
+    assert_eq!(runs(h, "t-1").await, before);
+    none(&h.store.grants(&GrantQuery::new()).await.unwrap());
+}

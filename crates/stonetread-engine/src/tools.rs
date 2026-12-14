@@ -354,7 +354,7 @@ impl Batch {
             && live.snapshot.skills.iter().any(|skill| {
                 Some(skill.name.as_str()) == exec.args["name"].as_str()
                     && skill.fingerprint.is_none()
-                    && (!skill.tools.is_empty() || !skill.toolsets.is_empty())
+                    && (skill.guarded() || !skill.tools.is_empty() || !skill.toolsets.is_empty())
             }))
         .then(|| {
             serde_json::from_str::<Value>(&content)

@@ -251,6 +251,7 @@ fn refund_gate(args: &OpsToolsRefundOrderArgs, _cx: &ToolContext) -> PermissionD
         args.reason
     ))
     .remember(format!("shop.refund:{}", args.order_id))
+    .upto(stonetread::Remember::Always)
 }
 
 /// Checks the warehouse stock of a product by its SKU.

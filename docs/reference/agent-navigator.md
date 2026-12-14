@@ -11,4 +11,12 @@ Agent Navigator는 프로젝트의 대화에서 사람과 agent 인스턴스가 
 | 외부 계정 | 연결 화면, OAuth, 자격 증명 갱신, 계정 소유자 | `McpToolset`, 도구 목록과 실행, 호출마다 권한 확인 |
 | 실시간 화면 | HTTP 서버와 구독 UI, 재접속 커서, 피드 | AG-UI 스냅숏·이벤트 순번·SSE, 저장 이벤트 재생 |
 
-서버가 사용자의 대화 접근 권한을 확인한 뒤 요청을 `Runtime.receive` 또는 `Runtime.respond`에 전달한다. 대화에 여러 인스턴스가 응답하는 경우 앱은 인스턴스마다 run을 요청한다. 이어지는 작업에서 최초 요청자가 필요하면 해당 run의 `requested_by`를 전달한다. 대화 밖의 작업에는 앱이 별도의 루트 run ID로 독립 실행을 요청할 수 있다. [HTTP 서버 예제](../examples/server.md) · [여러 agent가 있는 thread](../examples/multi-agent.md) · [독립 실행](../examples/memory.md#대화-없이-위키-초안-만들기)
+앱은 대화 접근 권한을 확인하고, 호명된 인스턴스 수에 따라 입력을 처리한다.
+
+- 0개면 `append`로 사람의 메시지만 저장한다.
+- 1개면 `respond_run`으로 요청을 접수하고 해당 `runId`의 결과를 보낸다. 재시도에는 같은 ID와 본문을 쓴다.
+- 여러 개면 앱이 실행 순서를 정하고 `dispatch_agui`로 메시지와 실행 계획을 함께 저장한다. 화면은 대화 이벤트를 구독한다.
+
+장기 기억은 앱에서 (프로젝트, 대화방, agent 인스턴스)별로 관리한다. `ContextSource`는 요청자에게 공개할 수 있는 자료만 읽고, `RunObserver`는 같은 run이 다시 전달돼도 한 번만 반영한다.
+
+[요청과 구독](../components/streaming.mdx) · [여러 agent의 실행 계획](../design/multi-agent.md) · [기억 관리](../examples/memory.md)

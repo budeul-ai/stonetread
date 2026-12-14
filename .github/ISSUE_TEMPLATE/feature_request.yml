@@ -1,0 +1,17 @@
+name: Feature request
+description: Show an application workflow the current SDK makes difficult.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you building, and how do you do it today?
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: What should change?
+      description: A short Rust or Python call and its expected result are enough. Use synthetic data.
+    validations:
+      required: true

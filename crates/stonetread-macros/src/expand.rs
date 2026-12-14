@@ -1,5 +1,6 @@
 //! The expansion of `#[tool]` (api.md "도구", "`#[tool]`이 만드는 것").
 
+mod approval;
 mod arguments;
 pub(crate) mod toolset;
 
@@ -14,13 +15,25 @@ use syn::{
     Token, Type, Visibility,
 };
 
+// Cargo permits renaming the SDK dependency. Inside the SDK itself (and in the
+// expansion tests), use its existing `extern crate self as stonetread` path.
+fn sdk_crate() -> Ident {
+    match proc_macro_crate::crate_name("stonetread") {
+        Ok(proc_macro_crate::FoundCrate::Name(name)) => {
+            syn::parse_str(&name).unwrap_or_else(|_| Ident::new_raw(&name, Span::call_site()))
+        }
+        _ => format_ident!("stonetread"),
+    }
+}
+
 /// Where a developer goes when a type is not one `#[tool]` describes.
 const FUNCTION_HINT: &str = "write the tool with `Tool::builder(name).description(text).input_schema(schema).function(f)` and its schema by hand";
 
 /// The options of `#[tool(..)]`.
 #[derive(Default)]
 struct Options {
-    approval: bool,
+    approval: Option<approval::Approval>,
+    open: bool,
     idempotent: bool,
     gate: Option<syn::Path>,
     name: Option<syn::LitStr>,
@@ -63,6 +76,7 @@ fn stays_outside(attr: &Attribute) -> bool {
 /// `#[tool]` on `item` with the options `attr`.
 pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let options = parse_options(attr)?;
+    let sdk = sdk_crate();
     let mut body: ItemFn = syn::parse2(item)?;
     let ToolBinding {
         definition,
@@ -96,7 +110,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         #original_item
         #(#outer_attrs)*
         #[must_use]
-        #vis fn #name() -> ::stonetread::Tool {
+        #vis fn #name() -> ::#sdk::Tool {
             #inner_item
             #expression
         }
@@ -176,6 +190,7 @@ fn bind(
         .filter(|parameter| parameter.required)
         .map(|parameter| parameter.name.unraw().to_string());
 
+    let sdk = sdk_crate();
     // Locals of the generated code: hygienic, so they never meet the application's names.
     let cx = Ident::new(
         if takes_cx || !data.is_empty() {
@@ -209,7 +224,7 @@ fn bind(
     let dependencies = data.iter().map(|ty| quote! { .requires_data::<#ty>() });
     let injected = data
         .iter()
-        .map(|ty| quote! { ::stonetread::Data::<#ty>::from_context(&#cx)? });
+        .map(|ty| quote! { ::#sdk::Data::<#ty>::from_context(&#cx)? });
     let passed = parameters.iter().map(|parameter| {
         let field = &parameter.name;
         quote! { #args.#field }
@@ -225,7 +240,7 @@ fn bind(
         );
         Some(quote! {
             if !(#all_finite) {
-                return ::core::result::Result::Err(::stonetread::ToolError::new(#refused));
+                return ::core::result::Result::Err(::#sdk::ToolError::new(#refused));
             }
         })
     });
@@ -233,22 +248,27 @@ fn bind(
     // The result type must be one a tool returns: `ToolReturn::into_output`, spanned at the
     // return type, is the one place a wrong type is reported.
     let into_output = quote_spanned! { output.span()=>
-        .map(::stonetread::__private::ToolReturn::into_output)
+        .map(::#sdk::__private::ToolReturn::into_output)
     };
 
-    let approval = options.approval.then(|| quote! { .approval() });
+    let approval = options
+        .approval
+        .as_ref()
+        .map(|policy| policy.tool(input.is_none().then_some(&parameters[..])))
+        .transpose()?;
+    let open = options.open.then(|| quote!(.open()));
     let idempotent = options.idempotent.then(|| quote! { .idempotent() });
     let gate = options.gate.as_ref().map_or_else(
         || quote! { ::core::option::Option::None },
         |path| quote_spanned! { path.span()=> ::core::option::Option::Some(#path) },
     );
     let (args_type, model_inputs) = if let Some(ty) = &input {
-        (quote!(::stonetread::Input<#ty>), quote!(#args))
+        (quote!(::#sdk::Input<#ty>), quote!(#args))
     } else {
         (quote!(#args_name), quote!(#(#passed),*))
     };
     let invoke = quote! {
-        move |#cx: ::stonetread::ToolContext, #args: #args_type| {
+        move |#cx: ::#sdk::ToolContext, #args: #args_type| {
             #clone_service
             async move {
                 #body_name(#receiver #passed_cx #(#injected,)* #model_inputs).await #into_output
@@ -258,6 +278,7 @@ fn bind(
     let (definition, binding) = if input.is_some() {
         (TokenStream::new(), quote!(.input_function(#gate, #invoke)))
     } else {
+        let serde_path = format!("::{sdk}::__private::serde");
         (
             quote! {
                 #(#cfg_attrs)*
@@ -265,10 +286,10 @@ fn bind(
                 #[derive(
                     ::core::fmt::Debug,
                     ::core::clone::Clone,
-                    ::stonetread::__private::serde::Deserialize,
+                    ::#sdk::__private::serde::Deserialize,
                 )]
                 #[serde(
-                    crate = "::stonetread::__private::serde",
+                    crate = #serde_path,
                     deny_unknown_fields,
                     expecting = "an object with the tool's arguments"
                 )]
@@ -277,7 +298,7 @@ fn bind(
                 }
             },
             quote! {
-                .input_schema(::stonetread::__private::serde_json::json!({
+                .input_schema(::#sdk::__private::serde_json::json!({
                     "type": "object",
                     "properties": { #(#properties),* },
                     "required": [ #(#required),* ],
@@ -295,10 +316,11 @@ fn bind(
         )
     };
     let expression = quote! {
-        ::stonetread::Tool::builder(#tool_name)
+        ::#sdk::Tool::builder(#tool_name)
             .description(#description)
             #binding
             #(#dependencies)*
+            #open
             #approval
             #idempotent
     };
@@ -392,15 +414,20 @@ fn parse_options(attr: TokenStream) -> syn::Result<Options> {
     let mut options = Options::default();
     for meta in metas {
         let path = meta.path();
-        if path.is_ident("approval") || path.is_ident("idempotent") {
+        if path.is_ident("approval") {
+            if options.approval.is_some() {
+                return Err(repeated(&meta));
+            }
+            options.approval = Some(approval::Approval::from_meta(meta)?);
+        } else if path.is_ident("open") || path.is_ident("idempotent") {
             let Meta::Path(_) = meta else {
                 return Err(Error::new(
                     meta.span(),
-                    "`approval` and `idempotent` take no value: write #[tool(approval)] or #[tool(idempotent)]",
+                    "`open` and `idempotent` take no value",
                 ));
             };
-            let flag = if path.is_ident("approval") {
-                &mut options.approval
+            let flag = if path.is_ident("open") {
+                &mut options.open
             } else {
                 &mut options.idempotent
             };
@@ -463,11 +490,17 @@ fn parse_options(attr: TokenStream) -> syn::Result<Options> {
             return Err(Error::new(
                 path.span(),
                 format!(
-                    "unknown #[tool] option `{}`: expected `approval`, `gate = path`, `idempotent`, `name` or `factory`",
+                    "unknown #[tool] option `{}`: expected `open`, `approval`, `gate = path`, `idempotent`, `name` or `factory`",
                     quote!(#path).to_string().replace(' ', "")
                 ),
             ));
         }
+    }
+    if options.open && (options.gate.is_some() || options.approval.is_some()) {
+        return Err(Error::new(
+            Span::call_site(),
+            "open cannot be combined with approval or gate",
+        ));
     }
     Ok(options)
 }
@@ -996,6 +1029,24 @@ mod tests {
             error.contains("`gate` needs the path of a function"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn approval_declarations_reject_conflicts_unknown_fields_and_bad_durations() {
+        for options in [
+            quote!(approval(remember = "a:{missing}")),
+            quote!(open, approval),
+            quote!(open, gate = gate),
+            quote!(approval(remember, remember)),
+            quote!(approval(remember, upto = "global")),
+            quote!(approval(any_requester)),
+            quote!(approval(expires_in = "1day")),
+            quote!(approval(expires_in = "0d")),
+            quote!(approval(expires_in = "18446744073709551615h")),
+            quote!(approval(unknown)),
+        ] {
+            assert!(expand(options, transfer()).is_err());
+        }
     }
 
     #[test]

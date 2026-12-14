@@ -1,6 +1,8 @@
 ---
 name: qwencloud-api
 description: How to call the Qwen Cloud model API that StoneTread and Agent Navigator use as their model provider. Use when writing or debugging code that talks to Qwen Cloud (chat completions, streaming, tool calls, reasoning output, usage, errors), when choosing or listing models, when a model request fails or streams oddly, or when checking that QWEN_API_KEY works.
+metadata:
+  internal: "true"
 ---
 
 # Qwen Cloud API

@@ -22,7 +22,7 @@
   요청은 그런 호출을 한 번 읽어 그것과 맞추고, 결과는 그 메시지의 id로 저장한다. 화면은 서버 도구의 결과도 되돌려
   보내고 이미 결과가 있는 호출의 tool 메시지도 다시 보내므로, 그 밖의 tool 메시지는 오류 없이 버린다. tool 메시지의
   id가 그 thread에 저장된 다른 메시지의 것이면 요청 전체가 `INVALID_ARGUMENT`이고 아무것도 저장하지 않는다.
-- **입력 범위.** `receive`의 대화 범위는 앱이 전달한다. 요청별 `respond`는 경로와 본문의 `threadId`를 대조하고 `runId`를 응답에 연결한다. `parentRunId`, `state`, `context`, `forwardedProps`는 입력으로 적용하지 않는다. 공유 상태는 run만 바꾼다.
+- **입력 범위.** `receive`의 대화 범위는 앱이 전달한다. `respond_run`은 경로와 본문의 `threadId`를 대조하고 응답에 요청의 `runId`를 쓴다. `respond`는 커서 없는 AG-UI 1.0에서만 이 경로를 고른다. `parentRunId`, `state`, `context`, `forwardedProps`는 입력으로 적용하지 않는다. 공유 상태는 run만 바꾼다.
 - `resume`의 `remember`가 `"thread"`도 `"always"`도 아니면 요청 전체가 `INVALID_ARGUMENT`다.
 
 `resume`으로 온 답도 `answer()`와 같은 확인을 지난다(`may_answer`,
@@ -357,7 +357,7 @@ CUSTOM                name: stonetread.message
 | 실행 대상 | `account`에 로컬 도구의 `ToolTarget` 키 또는 외부 Toolset의 계정 이름표가 들어간다. 대상이 없는 호출에서는 생략한다. |
 | 외부 도구 | `toolset`은 외부 Toolset의 이름이다. 로컬 그룹 이름은 이 필드에 싣지 않는다. |
 | 계정의 주인 | toolset에 `.account_owner`가 적혀 있으면 그 사람. 기본으로 이 사람이 답한다 |
-| 기억할 수 있는지 | gate가 `.remember(key)`로 물었으면 "기억할 수 있다"와 그 키, "누가 시키든"(`any_requester`)인지 |
+| 기억할 수 있는지 | 승인이 제안한 키, 요청자 범위, 기억 상한(`upto`), 지정한 경우 동의의 수명(`expiresIn`, 밀리초) |
 
 예를 들어 로컬 `issues` 그룹의 `close` 호출은 모델이 Namespace를 사용해도 승인 화면에서 등록 공개명으로 구분한다. 다음은 `metadata.stonetread` 중 실행 대상에 해당하는 부분이다.
 
@@ -374,7 +374,7 @@ CUSTOM                name: stonetread.message
 interrupt의 `reason`은 질문의 종류(`approval`, `input`, `retry`)다. `"tool_call"`은 쓰지 않는다.
 CopilotKit이 그 이유의 interrupt를 Client Tool로 실행하기 때문이다. 위의 것은 interrupt의 `metadata.stonetread`에
 `agent`, `runId`, `requestedBy`, `tool`, `arguments`, `toolset`, `account`, `accountOwner`,
-`remember`(`{"key", "anyRequester"}`), `choices`로 실린다. 해당하는 것만 싣는다. 사람(`requestedBy`, `accountOwner`, 카드의 `answeredBy`)은
+`remember`(`{"key", "anyRequester", "upto", "expiresIn"?}`), `choices`로 실린다. 해당하는 것만 싣는다. 사람(`requestedBy`, `accountOwner`, 카드의 `answeredBy`)은
 `{"id", "name"?}`이라서 화면이 "지영님의 승인을 기다린다"를 그릴 수 있다. 메시지의 `metadata.stonetread.author`는
 글쓴이의 id이고, 표시 이름은 AG-UI 메시지의 `name`에 실린다. 질문 카드의 내용은 `questionId`, `message`,
 `choices`, `responseSchema`, `status`(`pending`, `answered`, `expired`, `cancelled`), `agent`, `runId`, `requestedBy`,
@@ -383,7 +383,7 @@ CopilotKit이 그 이유의 interrupt를 Client Tool로 실행하기 때문이�
 
 - **답의 모양.** thread 화면에서 승인하면 `resume`의 값에 `{"approved": true, "remember": "thread"}`처럼
   실려 온다. `remember`는 `thread`(이 thread에서 계속)나 `always`(항상)이고, 없으면 한 번이다. 기억하게
-  내놓지 않은 질문에 `remember`를 실으면 받지 않는다(`REMEMBER_NOT_OFFERED`).
+  내놓지 않은 질문에 `remember`를 싣거나 `upto`가 `thread`일 때 `always`를 보내면 받지 않는다(`REMEMBER_NOT_OFFERED`).
 - **표준 클라이언트는 `remember`를 그대로 보낸다.** `@ag-ui/client` 1.0.2의 `HttpAgent`에 손으로 쓴 `resume`도,
   `buildResumeArray`(CopilotKit도 이것을 쓴다)로 만든 것도 `remember`가 서버에 그대로 온다. 실제 서버 테스트에서는 이 값으로 thread 범위의 grant가 저장되는지 확인한다. [승인과 질문 답변](../reference/agui-client-probes.md#16-remember-in-resume)
 - **웹이 정할 것.** 답할 수 없는 사람의 화면에도 interrupt가 열려 보이고, 표준 클라이언트는 열린 interrupt가
@@ -465,7 +465,7 @@ Agent Navigator의 `ThreadAgent`는 `HttpAgent`를 상속해 run 응답과 threa
 9. **질문 카드를 그린다.** activity 종류 `stonetread.question`의 메시지다. 같은 id로 다시 오면 갈아
    끼운다.
 10. **승인 카드는 질문의 내용을 표시한다.** 도구, 인자, 계정과 계정의 주인을 보여 주고, 기억할 수 있는
-    질문이면 "이 thread에서 계속"과 "항상" 단추를 더 그린다. 고른 것은 `resume`의 `remember`에 싣는다
+    질문이면 "이 thread에서 계속"을, `remember.upto`가 `always`일 때만 "항상"을 표시한다. 스냅샷과 interrupt 모두 기본값 `thread`를 명시한다. 고른 것은 `resume`의 `remember`에 싣는다
     ([승인 질문이 싣는 것](#승인-질문이-싣는-것)). 결과 카드에 "누가 승인했다"를 그리려면 tool 메시지의
     `metadata.stonetread.allowedBy`와 `approvedBy`를 읽는다. 결과의 글을 풀어 읽지 않는다.
 11. **스트림이 끝나면 까닭을 본다.** `CUSTOM` `stonetread.closing`의 `reason`이 `shutdown`이면 그 `lastEventSeq`로

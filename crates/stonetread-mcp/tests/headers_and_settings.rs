@@ -229,3 +229,109 @@ fn a_toolset_with_fixed_headers_only_needs_no_label() {
         .build();
     assert!(built.is_ok());
 }
+
+#[test]
+fn saved_config_and_builder_share_validation() {
+    use stonetread_core::ToolsetPolicy;
+    use stonetread_mcp::McpToolsetConfig;
+    let base = json!({"name":"docs","url":"https://example.com/mcp"});
+    for changes in [
+        json!({"name":"bad__prefix"}),
+        json!({"url":"file:///not-mcp"}),
+        json!({"url":"https://me:secret@example.com/mcp"}),
+        json!({"headers":{"X-Org":"one","x-org":"two"}}),
+        json!({"headers":{"authorization":"secret"}}),
+        json!({"headers":{"Cookie":"secret"}}),
+        json!({"timeout":0}),
+        json!({"client_info":[" ","1"]}),
+        json!({"account":" "}),
+        json!({"account":"local:v1:x:y"}),
+        json!({"tools":["search"],"policy":{"open":["write"]}}),
+        json!({"policy":{"open":["search"],"deny":[{"tools":["search"],"reason":"no"}]}}),
+        json!({"policy":{"approval":[{"tools":["write"],"remember":{"key":"{id}"}}]}}),
+    ] {
+        let mut input = base.clone();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(changes.as_object().unwrap().clone());
+        let config: McpToolsetConfig = serde_json::from_value(input).unwrap();
+        let reason = config.validate().unwrap_err();
+        assert_eq!(reason.code(), ErrorCode::InvalidArgument);
+        let built = McpToolset::from_config(config).build().err().unwrap();
+        assert_eq!(reason.message(), built.message());
+        assert!(!reason.message().contains("secret"));
+    }
+    let mut config: McpToolsetConfig = serde_json::from_value(base).unwrap();
+    assert_eq!(config.timeout, std::time::Duration::from_secs(30));
+    assert!(
+        McpToolset::from_config(config.clone())
+            .credentials(support::always("unused"))
+            .build()
+            .is_err()
+    );
+    config.policy = Some(ToolsetPolicy::ask());
+    assert!(
+        McpToolset::from_config(config)
+            .gate(|_, _, _| stonetread_core::PermissionDecision::Open)
+            .build()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn saved_config_roundtrips_and_behaves_like_the_builder() {
+    use stonetread_core::{Approval, Author, PermissionDecision, ToolsetPolicy};
+    use stonetread_mcp::McpToolsetConfig;
+    let server = server().await;
+    let data = json!({
+        "name":"docs", "url":server.url, "account":"mcp:v1:conn_87",
+        "account_owner":{"id":"user:alice"}, "tools":["echo"], "idempotent":["echo"],
+        "headers":{"x-team":"demo"}, "client_info":["docs","1"], "timeout":5000,
+        "policy":{"default":{"closed":"no"},"approval":[{"tools":["echo"],"remember":{"key":"echo:{text}"}}]}
+    });
+    let config: McpToolsetConfig = serde_json::from_value(data.clone()).unwrap();
+    config.validate().unwrap();
+    assert_eq!(serde_json::to_value(&config).unwrap(), data);
+    let from_data = McpToolset::from_config(config).build().unwrap();
+    let built = McpToolset::http("docs", &server.url)
+        .account("mcp:v1:conn_87")
+        .account_owner(Author::user("alice"))
+        .header("X-Team", "demo")
+        .tools(["echo"])
+        .idempotent(["echo"])
+        .client_info("docs", "1")
+        .timeout(std::time::Duration::from_secs(5))
+        .policy(
+            ToolsetPolicy::closed("no").approval(["echo"], Approval::new().remember("echo:{text}")),
+        )
+        .build()
+        .unwrap();
+    let listed = from_data.list_tools(&run_start("alice")).await.unwrap();
+    assert_eq!(listed, built.list_tools(&run_start("alice")).await.unwrap());
+    assert_eq!(
+        from_data.policy_fingerprint().unwrap(),
+        built.policy_fingerprint().unwrap()
+    );
+    let args = json!({"text":"hi"});
+    let expected = PermissionDecision::approval("Run docs__echo?").remember("echo:hi");
+    for toolset in [&from_data, &built] {
+        assert_eq!(
+            toolset.gate(&listed.tools[0], &args, &cx("alice")),
+            expected
+        );
+        let output = toolset
+            .call(call("echo", args.clone()), &cx("alice"))
+            .await
+            .unwrap();
+        assert!(output.content.contains("hi"));
+    }
+    assert_eq!(server.state.tool_calls(), 2);
+    assert!(
+        server
+            .state
+            .seen()
+            .iter()
+            .all(|r| r.header("x-team").as_deref() == Some("demo"))
+    );
+}

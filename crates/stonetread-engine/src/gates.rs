@@ -203,6 +203,12 @@ mod tests {
             panic!("a remembered approval was offered");
         };
         assert_eq!(ask.offer().map(|offer| offer.key.as_str()), Some("send"));
+        let one = PermissionDecision::approval("tool?").remember("send");
+        let wider = one.clone().upto(stonetread_core::Remember::Always);
+        let Decision::Ask { ask, .. } = combine(one, Some(Ok(wider)), true) else {
+            panic!("one fresh approval was required");
+        };
+        assert!(ask.offer().is_none());
         let decision = combine(
             PermissionDecision::approval("tool?"),
             Some(Ok(PermissionDecision::input(

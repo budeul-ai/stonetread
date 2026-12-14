@@ -37,6 +37,7 @@ pub(crate) struct LoopParts {
     pub(crate) agents: HashMap<AgentKey, Agent>,
     pub(crate) resolver: Option<Arc<dyn AgentResolver>>,
     pub(crate) gate: Option<Arc<AppGateFn>>,
+    pub(crate) require_declared_permissions: bool,
     pub(crate) data: DataMap,
     pub(crate) policy: ContextPolicy,
     pub(crate) speed: OutputSpeed,
@@ -144,6 +145,8 @@ pub(crate) struct Shared {
     pub(crate) activities: BTreeMap<MessageId, ActivitySoFar>,
     /// `read_skill` and `read_skill_file` misses, counted in memory.
     pub(crate) skill_misses: u32,
+    /// Pin the first successful lazy read even if another call is still in flight.
+    pub(crate) skill_versions: BTreeMap<String, String>,
     /// A tool's state or activity was too large for the store, and that was logged (once a run).
     pub(crate) warned_too_large: bool,
 }

@@ -310,9 +310,9 @@ pub(crate) fn judge_answer<R>(
         stonetread_core::limits::check_schema_value(schema, value)?;
     }
     // A4: `remember` is taken only on an `Approve` to an approval that offers a key.
-    if answer.remember.is_some() {
-        let refused = if offer(&question).is_none() {
-            Some("offered nothing to remember")
+    if let Some(scope) = answer.remember {
+        let refused = if !offer(&question).is_some_and(|offer| offer.allows(scope)) {
+            Some("did not offer this remember scope")
         } else if question.kind != QuestionKind::Approval || !answer.approves() {
             Some("is remembered only by approving it")
         } else {

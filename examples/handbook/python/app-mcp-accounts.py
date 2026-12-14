@@ -4,7 +4,7 @@ from stonetread import Agent, PermissionDecision
 from stonetread.mcp import McpToolset
 
 
-def notion_gate(tool, ctx):
+def notion_gate(tool, _arguments, ctx):
     if tool.name in {"search", "fetch"}:
         return PermissionDecision.open()
     if tool.name == "create_page":
@@ -32,7 +32,7 @@ def main() -> None:
         credentials=lambda request: os.getenv("GITHUB_TOKEN"),
         headers={"X-MCP-Toolsets": "repos,issues", "X-MCP-Readonly": "true"},
         tools=["get_file_contents", "issue_read"],
-        gate=lambda tool, ctx: PermissionDecision.open(),
+        gate=lambda tool, _arguments, ctx: PermissionDecision.open(),
     )
     agent = Agent("notes", model="scripted", toolsets=[notion, github])
     print(f"{agent.key}: Notion과 GitHub 도구 구성을 확인했습니다.")

@@ -292,6 +292,13 @@ fn apply_setting(
         "observer_retry_for" => builder.observer_retry_for(convert::duration(value, key)?),
         "store_retry_for" => builder.store_retry_for(convert::duration(value, key)?),
         "store_write_timeout" => builder.store_write_timeout(convert::duration(value, key)?),
+        "require_declared_permissions" => {
+            if value.extract::<bool>()? {
+                builder.require_declared_permissions()
+            } else {
+                builder
+            }
+        }
         "hook_timeout" => builder.hook_timeout(convert::duration(value, key)?),
         "tool_timeout" => builder.tool_timeout(convert::duration(value, key)?),
         "max_parallel_tools" => builder.max_parallel_tools(count(value, key)? as usize),
@@ -818,9 +825,8 @@ impl NativeRuntime {
         Ok(self.facade.get().is_ok_and(|rt| rt.is_ready()))
     }
 
-    // Keep the Python positional ABI for existing handlers and carry the stream choice separately.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (thread, agent, request, by, after=None, thread_stream=false))]
+    #[pyo3(signature = (thread, agent, request, by, after=None, *, stream="auto"))]
     fn respond<'py>(
         &self,
         py: Python<'py>,
@@ -829,8 +835,20 @@ impl NativeRuntime {
         request: &Bound<'py, PyAny>,
         by: &Bound<'py, PyAny>,
         #[pyo3(from_py_with = convert::numeric)] after: Option<u64>,
-        thread_stream: bool,
+        stream: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
+        enum Stream {
+            Auto,
+            Run,
+            Thread,
+        }
+        let stream = match stream {
+            "auto" => Stream::Auto,
+            "run" if after.is_none() => Stream::Run,
+            "run" => return Err(PyTypeError::new_err("a run stream has no thread cursor")),
+            "thread" => Stream::Thread,
+            _ => return Err(PyTypeError::new_err("stream must be auto, run or thread")),
+        };
         let input = decode(py, request)?;
         let by = author(by, "by")?;
         let thread = thread_id(thread);
@@ -838,13 +856,16 @@ impl NativeRuntime {
         errors::awaitable(
             py,
             async move {
-                Ok(if thread_stream {
-                    runtime
-                        .respond_thread(&thread, agent, &input, &by, after)
-                        .await?
-                } else {
-                    runtime.respond(&thread, agent, &input, &by, after).await?
-                })
+                match stream {
+                    Stream::Auto => runtime.respond(&thread, agent, &input, &by, after).await,
+                    Stream::Run => runtime.respond_run(&thread, agent, &input, &by).await,
+                    Stream::Thread => {
+                        runtime
+                            .respond_thread(&thread, agent, &input, &by, after)
+                            .await
+                    }
+                }
+                .map_err(Into::into)
             },
             |py, stream| Ok(Bound::new(py, ResponseSubscription::new(stream))?.into_any()),
         )

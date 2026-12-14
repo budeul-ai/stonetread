@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, MemoryStore, Runtime, ThreadSnapshot
+from stonetread import Agent, InvalidArgumentError, MemoryStore, Runtime, ThreadSnapshot
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -30,6 +30,32 @@ async def test_respond_replay_reads_the_same_committed_response() -> None:
         stored = await rt.stored_messages("t")
         assert [m.content for m in stored] == ["hi", "hello"]
         assert all(m.created_at.tzinfo is datetime.timezone.utc for m in stored)
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_respond_run_replays_only_the_requested_unversioned_post() -> None:
+    provider = ScriptedProvider([Text("one"), Text("two")])
+    async with Runtime(store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]) as rt:
+        for run_id, expected in [("r1", "one"), ("r2", "two"), ("r1", "one")]:
+            request = UserDict({
+                "threadId": "t", "runId": run_id, "state": {}, "tools": [], "context": [], "forwardedProps": {},
+                "messages": [{"id": f"m-{run_id}", "role": "user", "content": run_id}],
+            })
+            stream = await rt.respond_run("t", "a", request, by="user:1")
+            events = [frame.event async for frame in stream]
+            assert events[0]["type"] == "RUN_STARTED" and events[-1]["type"] == "RUN_FINISHED"
+            assert events[0]["runId"] == events[-1]["runId"] == run_id
+            assert "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT") == expected
+
+        with pytest.raises(InvalidArgumentError, match="threadId"):
+            await rt.respond_run("other", "a", request, by="user:1")
+        with pytest.raises(InvalidArgumentError):
+            await rt.respond_run("t", "a", {**request, "messages": [
+                {"id": "extra", "role": "user", "content": "changed"},
+            ]}, by="user:1")
+        assert not await rt.stored_messages("other")
+        assert [m.content for m in await rt.stored_messages("t")] == ["r1", "one", "r2", "two"]
     provider.assert_done()
 
 

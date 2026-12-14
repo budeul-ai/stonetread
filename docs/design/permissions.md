@@ -16,7 +16,7 @@ Permission은 도구 실행과 질문 응답의 정책을 다룬다. 환불을 �
 
 ### Tool과 Runtime의 호출 정책 조합 {#gate는-셋이고-더-엄한-쪽이-이긴다-q1-q2}
 
-Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset의 호출 정책은 선택된 도구의 이름·힌트와 `ToolContext`를 읽는다. Runtime의 호출 정책은 호출 이름·인자·실행 위치·계정·요청자를 받아 앱의 역할이나 DB 상태를 확인할 수 있다. Tool의 기본값은 허용이고 Toolset 도구는 승인 요청이다.
+Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset의 호출 정책은 선택된 도구의 이름·힌트, 검증한 인자와 `ToolContext`를 읽는다. `ToolsetPolicy`의 이름 규칙과 사용자 gate를 동시에 지정할 수 없다. Runtime의 호출 정책은 호출 이름·인자·실행 위치·계정·요청자를 받아 앱의 역할이나 DB 상태를 확인할 수 있다. Tool의 기본값은 허용이고 Toolset 도구는 승인 요청이다.
 
 | Tool 또는 Toolset의 결정 | 앱의 결정 | 결과 |
 | --- | --- | --- |
@@ -26,7 +26,13 @@ Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset
 | 승인 또는 입력 필요 | 승인 또는 입력 필요 | 두 정책의 문구를 함께 보여 주고 한 번 응답받는다. 입력이 있으면 그 값이 필요하며, 두 입력 스키마가 다르면 호출을 거절한다. 두 승인이 같은 기억 조건을 제시한 경우에만 Grant를 재사용한다. |
 | 어느 한쪽에서 거절하거나 정책 확인 실패 | | 호출을 `denied`로 기록하고 모델에 사유 전달 |
 
-Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입력, 승인, 허용 순서로 적용한다. `gate`가 Rust의 `PermissionDecision::input(..)` 또는 Python의 `PermissionDecision.input(...)`을 반환하면 사용자가 입력을 보낸다. 그 값은 Tool 본문에서 `cx.input()` 또는 `ctx.input`으로 읽는다. 클라이언트 도구와 내장 도구(`ask_user`, `read_skill`, `read_skill_file`)에 앱의 호출 정책이 승인이나 입력을 요구하면 해당 호출은 거절된다.
+Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입력, 승인, 허용 순서로 적용한다. `gate`가 Rust의 `PermissionDecision::input(..)` 또는 Python의 `PermissionDecision.input(...)`을 반환하면 사용자가 입력을 보낸다. 그 값은 Tool 본문에서 `cx.input()` 또는 `ctx.input`으로 읽는다. 클라이언트 도구, `ask_user`, `read_skill_file`에 앱의 호출 정책이 승인이나 입력을 요구하면 해당 호출은 거절된다. `read_skill`은 승인만 받는다.
+
+Skill에 `approval`을 선언하면 처음 본문을 읽을 때 Runtime gate와 함께 확인한다. 해당 실행에서 활성화한 버전을 다시 읽을 때에도 Runtime gate는 적용된다. 승인 선언이나 Runtime gate가 있으면 그 버전이 활성화된 뒤에만 첨부를 읽을 수 있다. [활성화와 버전 확인](skills-and-toolsets.md#skill-approval)
+
+### 선언 누락 확인
+
+`Agent::permissions()`는 로컬 도구와 그룹, 원격 이름 규칙과 기본값, Skill 읽기 승인을 조회한다. `Custom`은 사용자 gate, `Undeclared`는 명시적인 판단이 없는 로컬 도구다. 엄격 모드는 고정 등록과 동적 구성 모두에서 누락을 검사한다. 인계받는 워커는 원래 스냅샷의 도구만 검사한다. [예제와 적용 범위](../components/agents.mdx#declared-permissions)
 
 ### 승인은 저장된 호출 하나에 붙고, 실행 직전에 다시 본다 (Q3)
 
@@ -59,7 +65,7 @@ Rust와 Python 모두 질문을 만들 때와 실행 직전에 승인 조건을 
 
 ### 승인을 기억한다 (Q5)
 
-`gate` 콜백이 `remember` 키를 포함한 승인 요청을 반환하면 사용자는 일회성 승인, 이 실행 범위에서의 승인(`thread`), 모든 범위에서의 승인(`always`) 중 하나를 선택할 수 있다. 거절, 입력, 재실행 질문에는 기억을 적용할 수 없다. 제안이 없는 답에 기억을 붙이면 `REMEMBER_NOT_OFFERED`다.
+도구의 [승인 선언](declarative-permissions.md#approval)과 `gate` 콜백은 같은 `PermissionDecision`으로 평가한다. 키가 있으면 이번만 허용하거나 이 실행 범위에서 기억할 수 있다. `upto`의 기본값은 `thread`이며 `always`를 명시한 질문에만 모든 범위에서 기억하는 답을 허용한다. 범위를 넘으면 `REMEMBER_NOT_OFFERED`다. 응답자 확인을 먼저 하고, Store도 저장 직전에 같은 상한을 검사한다. 거절, 입력, 재실행 질문에는 기억을 적용할 수 없다. 제안이 없는 답에 기억을 붙이면 `REMEMBER_NOT_OFFERED`다.
 
 | 일치 조건 | 예 |
 | --- | --- |
@@ -72,6 +78,8 @@ Rust와 Python 모두 질문을 만들 때와 실행 직전에 승인 조건을 
 요청자가 없는 run은 질문에 기억 선택지를 싣지 않는다. 이런 호출이 기존 Grant를 쓰려면 Grant가 모든 요청자에게 적용되어야 한다. 현재 호출 정책이 거절하면 Grant 조회로 넘어가지 않는다. 이미 열려 있는 질문은 나중에 같은 조건의 Grant가 생겨도 직접 답해야 한다.
 
 설정 화면에서는 `grants`로 조회하고 `revoke_grant`로 철회한다. 관리자가 `grant`로 사전 승인을 등록할 때도 요청자와 실행 범위를 명시한다. 철회와 호출 시작이 경합하면 Store가 실행 직전까지 Grant의 유효성을 확인한다.
+
+`upto`는 새 답에만 적용된다. 저장된 Grant의 매칭과 사전 승인은 유지한다. 예전 질문에 대한 답이 승인 재개 직전에 동의를 만들 수 있으므로 권한을 줄이려면 [키 교체와 미결 질문 처리](declarative-permissions.md#narrowing)를 확인한다. 두 정책이 모두 물으면 상한까지 같아야 제안을 남긴다. 기본 상한은 저장된 질문과 지문에서 생략하고 복구할 때 `thread`를 적용한다.
 
 ### 어느 계정으로 하는가 (Q6)
 

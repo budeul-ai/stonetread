@@ -68,6 +68,15 @@ pub(crate) fn refuse(
     })
 }
 
+pub(crate) fn blocked_toolset_message(code: ErrorCode) -> String {
+    let reason = if code == ErrorCode::ToolsetAccountChanged {
+        "the original toolset account or owner changed during takeover"
+    } else {
+        "the original toolset or its policy changed during takeover"
+    };
+    toolset_error(code, reason)
+}
+
 fn toolset_changed() -> Recheck {
     refuse(
         ToolCallStatus::Denied,
@@ -168,6 +177,18 @@ pub(crate) async fn recheck(
     let made_by = asking.and_then(|run| run.agent_snapshot.as_ref());
     let changed_scope = scope_changed(live, exec, asking);
     if exec.runs_on == RunsOn::Toolset {
+        if let Some(code) = live.table.blocked_toolset(&exec.name) {
+            return Ok(refuse(
+                ToolCallStatus::Denied,
+                blocked_toolset_message(code),
+                if code == ErrorCode::ToolsetAccountChanged {
+                    "the account changed since then"
+                } else {
+                    "the toolset policy changed during takeover"
+                },
+                Some(code),
+            ));
+        }
         let Some((toolset, tool)) = split_toolset_tool(&exec.name) else {
             return Ok(toolset_changed());
         };
@@ -232,6 +253,30 @@ pub(crate) async fn recheck(
     recheck_gate(live, exec).await
 }
 
+/// The schema of the shared built-in says nothing about the skill named in its arguments.
+fn same_skill_read(live: &Live, exec: &Exec, asking: Option<&RunRecord>) -> bool {
+    let Some(asking) = asking else { return false };
+    let Some(original) = asking.agent_snapshot.as_ref() else {
+        return false;
+    };
+    let Ok(target) = crate::skills::resolve(live, exec) else {
+        return false;
+    };
+    let now = target.pinned;
+    let Some(prior) = original.skills.iter().find(|s| s.name == now.name) else {
+        return false;
+    };
+    if !prior.guarded() && !now.guarded() {
+        return true;
+    }
+    crate::assemble::same_exposure(now, &live.snapshot, prior, original)
+        && (now.fingerprint == prior.fingerprint
+            || (prior.lazy
+                && prior.fingerprint.is_none()
+                && (now.inherited_from.as_ref() == Some(&asking.run_id)
+                    || asking.run_id == live.owned.record.run_id)))
+}
+
 /// Check the local declaration and account binding before consulting the gate.
 fn local_refusal(
     live: &Live,
@@ -254,6 +299,16 @@ fn local_refusal(
         return None;
     }
     let made_by = asking.and_then(|run| run.agent_snapshot.as_ref());
+    if matches!(exec.kind, CallKind::ReadSkill | CallKind::ReadSkillFile)
+        && !same_skill_read(live, exec, asking)
+    {
+        return Some(refuse(
+            ToolCallStatus::Denied,
+            TOOL_CHANGED.to_owned(),
+            "the skill changed since then",
+            None,
+        ));
+    }
     let current = match &exec.kind {
         CallKind::Server(tool) => Some(tool.input_schema()),
         CallKind::ReadSkill | CallKind::ReadSkillFile | CallKind::AskUser { .. } => live

@@ -1,0 +1,27 @@
+name: Bug report
+description: Reproduce a problem in the SDK or documentation.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove credentials and private data. Use the private advisory link for security reports.
+  - type: input
+    id: environment
+    attributes:
+      label: SDK version, Rust or Python version, OS and store
+      placeholder: stonetread 0.1.0, CPython 3.14, Linux x86_64, MemoryStore
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Smallest reproducer
+      description: Include setup and the command to run. A scripted model helps us replay the failure.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true

@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use stonetread_core::{
     Agent, AgentSnapshot, Author, BuiltinContextSource, Compaction, ContextSource, DataMap, Error,
     ErrorCode, Instruction, Message, MessageQuery, RESERVED_TOOL_NAMES, Role, RunRef, RunStart,
-    RunSummaryQuery, RunsOn, SkillSnapshot, SummaryPolicy, Tool, ToolCallQuery, ToolCallStatus,
-    ToolSpec, Toolset, ToolsetSnapshot, ToolsetTool,
+    RunSummaryQuery, RunsOn, SkillSnapshot, SummaryPolicy, Tool, ToolSpec, Toolset,
+    ToolsetSnapshot, ToolsetTool,
 };
 
 use crate::body::{OwnedRun, Ownership};
@@ -24,6 +24,9 @@ use crate::sentences::recent_run;
 use crate::skills;
 
 mod prepare;
+mod skill_access;
+pub(crate) use skill_access::same_exposure;
+use skill_access::{restore_activations, restore_bound_skills, snapshot_skill};
 
 /// What a tool name stands for in this run.
 #[derive(Clone)]
@@ -32,6 +35,13 @@ pub(crate) enum CallKind {
     Toolset {
         toolset: Arc<dyn Toolset>,
         tool: ToolsetTool,
+        stale: bool,
+    },
+    // Keep the original retry eligibility, but no callable implementation.
+    // A sent call still needs the recheck reason when it becomes unknown.
+    BlockedToolset {
+        code: ErrorCode,
+        idempotent: bool,
     },
     Client,
     AskUser {
@@ -51,6 +61,7 @@ impl CallKind {
         match self {
             Self::Server(tool) => tool.is_idempotent(),
             Self::Toolset { tool, .. } => tool.is_idempotent(),
+            Self::BlockedToolset { idempotent, .. } => *idempotent,
             Self::Team(_) | Self::AskUser { .. } | Self::ReadSkill | Self::ReadSkillFile => true,
             Self::Client | Self::Delegate | Self::Missing => false,
         }
@@ -67,6 +78,9 @@ pub(crate) struct ToolTable {
     active_from: HashMap<String, u64>,
     /// Reads committed while processing a model response become visible on the next step.
     pending_activation: HashSet<String>,
+    /// A changed protected definition is unusable for this entire takeover.
+    blocked_skills: HashSet<String>,
+    guarded_skills: bool,
     runs_on: HashMap<String, (RunsOn, Option<String>)>,
     app_gate: bool,
     /// The agent's toolsets by name, for calling and gating.
@@ -174,13 +188,18 @@ impl ToolTable {
             .filter(|spec| self.visible(&spec.name, u64::MAX))
     }
 
+    pub(crate) fn skill_active(&self, name: &str, seq: u64) -> bool {
+        self.active_from
+            .get(name)
+            .is_some_and(|start| *start <= seq)
+    }
+
+    pub(crate) fn skill_blocked(&self, name: &str) -> bool {
+        self.blocked_skills.contains(name)
+    }
+
     pub(crate) fn read_succeeded(&mut self, name: &str) {
-        if !self.active_from.contains_key(name)
-            && self
-                .required_skills
-                .values()
-                .any(|owners| owners.contains(name))
-        {
+        if !self.active_from.contains_key(name) {
             self.pending_activation.insert(name.to_owned());
         }
     }
@@ -196,6 +215,7 @@ impl ToolTable {
             self.visible(name, u64::MAX)
                 && match kind {
                     CallKind::Server(tool) => self.app_gate || tool.has_gate(),
+                    CallKind::ReadSkill => self.guarded_skills,
                     CallKind::Toolset { .. } => true,
                     _ => false,
                 }
@@ -215,6 +235,13 @@ impl ToolTable {
 
     pub(crate) fn toolset(&self, name: &str) -> Option<&Arc<dyn Toolset>> {
         self.toolsets.get(name)
+    }
+
+    pub(crate) fn blocked_toolset(&self, name: &str) -> Option<ErrorCode> {
+        match self.kinds.get(name) {
+            Some(CallKind::BlockedToolset { code, .. }) => Some(*code),
+            _ => None,
+        }
     }
 
     pub(crate) fn listing(&self, name: &str) -> Option<&ToolsetSnapshot> {
@@ -260,19 +287,8 @@ fn add_delegate(
     Ok(())
 }
 
-/// The table of a snapshot, with the code of `agent` (at a takeover, "not
-/// attached" for what the agent no longer has). The client tools are the snapshot's, resolved
-/// at the run's start (step 7b). The snapshot's sub-agents add `delegate_task`; a sub-agent's own run
-/// (`child`) has no `ask_user` (subagents.md "자식 run").
-pub(crate) fn build_table(
-    agent: &Agent,
-    snapshot: &AgentSnapshot,
-    app_gate: bool,
-    child: bool,
-) -> Result<ToolTable, Exit> {
-    let client_tools = &snapshot.client_tools;
+fn local_kinds(agent: &Agent, snapshot: &AgentSnapshot, child: bool) -> HashMap<String, CallKind> {
     let mut kinds: HashMap<String, CallKind> = HashMap::new();
-    let mut runs_on = HashMap::new();
     let has_skills = !snapshot.skills.is_empty();
     let code: HashMap<&str, &Tool> = agent
         .tools()
@@ -296,6 +312,22 @@ pub(crate) fn build_table(
         };
         kinds.insert(spec.name.clone(), kind);
     }
+    kinds
+}
+
+/// The table of a snapshot, with the code of `agent` (at a takeover, "not
+/// attached" for what the agent no longer has). The client tools are the snapshot's, resolved
+/// at the run's start (step 7b). The snapshot's sub-agents add `delegate_task`; a sub-agent's own run
+/// (`child`) has no `ask_user` (subagents.md "자식 run").
+pub(crate) fn build_table(
+    agent: &Agent,
+    snapshot: &AgentSnapshot,
+    app_gate: bool,
+    child: bool,
+) -> Result<ToolTable, Exit> {
+    let client_tools = &snapshot.client_tools;
+    let mut kinds = local_kinds(agent, snapshot, child);
+    let mut runs_on = HashMap::new();
     // Reserve an unavailable name against client and toolset shadowing.
     let mut offered: Vec<_> = snapshot
         .tools
@@ -311,6 +343,8 @@ pub(crate) fn build_table(
     let client_names: HashSet<&str> = client_tools.iter().map(|spec| spec.name.as_str()).collect();
     let mut listings = HashMap::new();
     for listing in &snapshot.toolsets {
+        let current = toolsets.get(&listing.name);
+        let binding = bind_toolset(listing, current);
         for tool in &listing.tools {
             let full = format!("{}__{}", listing.name, tool.name());
             if RESERVED_TOOL_NAMES.contains(&tool.name()) {
@@ -325,15 +359,28 @@ pub(crate) fn build_table(
                     "the toolset tool `{full}` has the name of another tool"
                 )));
             }
-            let kind = match toolsets.get(&listing.name) {
-                Some(toolset) => CallKind::Toolset {
+            runs_on.insert(full.clone(), (RunsOn::Toolset, Some(listing.name.clone())));
+            let toolset = match binding {
+                Ok(set) => set,
+                Err(code) => {
+                    kinds.insert(
+                        full,
+                        CallKind::BlockedToolset {
+                            code,
+                            idempotent: tool.is_idempotent(),
+                        },
+                    );
+                    continue;
+                }
+            };
+            kinds.insert(
+                full.clone(),
+                CallKind::Toolset {
                     toolset: toolset.clone(),
                     tool: tool.clone(),
+                    stale: listing.stale,
                 },
-                None => CallKind::Missing,
-            };
-            kinds.insert(full.clone(), kind);
-            runs_on.insert(full.clone(), (RunsOn::Toolset, Some(listing.name.clone())));
+            );
             offered.push(
                 ToolSpec::builder(full)
                     .description(tool.description())
@@ -365,6 +412,8 @@ pub(crate) fn build_table(
         required_skills: HashMap::new(),
         active_from: initial_activations(&snapshot.skills),
         pending_activation: HashSet::new(),
+        blocked_skills: HashSet::new(),
+        guarded_skills: snapshot.skills.iter().any(SkillSnapshot::guarded),
         runs_on,
         app_gate,
         toolsets,
@@ -372,6 +421,24 @@ pub(crate) fn build_table(
     };
     table.pin_skill_bindings(agent, snapshot);
     Ok(table)
+}
+
+/// Compare declarations only within this snapshot. A continuation has a fresh
+/// snapshot and checks the original call individually in recheck.rs.
+fn bind_toolset<'a>(
+    snapshot: &ToolsetSnapshot,
+    current: Option<&'a Arc<dyn Toolset>>,
+) -> Result<&'a Arc<dyn Toolset>, ErrorCode> {
+    let current = current.ok_or(ErrorCode::ToolsetToolChanged)?;
+    if snapshot.account.as_deref() != current.account()
+        || snapshot.owner_id.as_deref() != current.account_owner().map(Author::id)
+    {
+        return Err(ErrorCode::ToolsetAccountChanged);
+    }
+    if current.policy_fingerprint().as_deref().ok() != Some(snapshot.policy_fingerprint.as_str()) {
+        return Err(ErrorCode::ToolsetToolChanged);
+    }
+    Ok(current)
 }
 
 /// A skill can select a single model-facing name or every member of a toolset.
@@ -394,45 +461,35 @@ fn initial_activations(skills: &[SkillSnapshot]) -> HashMap<String, u64> {
         .collect()
 }
 
-/// Tool results and their assistant messages have durable thread sequence numbers.
-async fn restore_activations(
-    store: &crate::body::StoreReads,
-    run: &RunRef,
-    active: &mut HashMap<String, u64>,
-) -> Result<(), Exit> {
-    let query = ToolCallQuery::new(&run.scope)
-        .run(&run.run_id)
-        .statuses([ToolCallStatus::Succeeded]);
-    for call in read(|| store.tool_calls(&query)).await? {
-        if call.name != skills::READ_SKILL {
-            continue;
-        }
-        if let Some(seq) = call.result_seq
-            && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            && let Some(name) = args["name"].as_str()
-        {
-            let first = active.entry(name.to_owned()).or_insert(seq);
-            *first = (*first).min(seq);
-        }
-    }
-    Ok(())
-}
-
-/// Runtime data stays local to each worker. A new tool added after the original
-/// run started must not block takeover of a snapshot that never offered it.
-pub(crate) fn check_tool_data(
+/// Check the local implementations available to this run. On takeover, a
+/// newly registered tool absent from the original snapshot is irrelevant.
+pub(crate) fn check_tools(
     agent: &Agent,
     data: &DataMap,
     snapshot: Option<&AgentSnapshot>,
+    strict: bool,
 ) -> Result<(), String> {
     for tool in agent.tools() {
-        if let Some(required) = tool.missing_data(data)
-            && snapshot.is_none_or(|old| {
-                old.tools
-                    .iter()
-                    .any(|spec| spec.name == tool.name() && matches_local_binding(tool, spec, old))
-            })
-        {
+        let required = tool.missing_data(data);
+        let undeclared = strict && tool.is_undeclared();
+        if required.is_none() && !undeclared {
+            continue;
+        }
+        if snapshot.is_some_and(|old| {
+            !old.tools
+                .iter()
+                .any(|spec| spec.name == tool.name() && matches_local_binding(tool, spec, old))
+        }) {
+            continue;
+        }
+        if undeclared {
+            return Err(format!(
+                "agent `{}` tool `{}` must declare open, approval or gate",
+                agent.key(),
+                tool.name()
+            ));
+        }
+        if let Some(required) = required {
             return Err(format!(
                 "agent `{}` tool `{}` requires Runtime data of type `{required}`",
                 agent.key(),
@@ -464,7 +521,13 @@ async fn resolve(
         .await
     {
         Ok(Ok(agent)) => {
-            check_tool_data(&agent, &parts.data, snapshot).map_err(setup_failed)?;
+            check_tools(
+                &agent,
+                &parts.data,
+                snapshot,
+                parts.require_declared_permissions,
+            )
+            .map_err(setup_failed)?;
             Ok(agent)
         }
         Ok(Err(error)) if error.is_not_found() => Err(Exit::Failed(Error::new(
@@ -505,125 +568,6 @@ fn check_snapshot(snapshot: &AgentSnapshot) -> Result<(), Exit> {
     Ok(())
 }
 
-/// The complete bound capability set must match across a continuation. Listing order
-/// and a server's opaque listing revision do not affect the set the model can call.
-fn same_exposure(
-    current: &SkillSnapshot,
-    snapshot: &AgentSnapshot,
-    prior: &SkillSnapshot,
-    parent: &AgentSnapshot,
-) -> bool {
-    let sets = &snapshot.toolsets;
-    current.description == prior.description
-        && current.tools.len() == prior.tools.len()
-        && current.tools.iter().all(|name| {
-            if !prior.tools.contains(name) {
-                return false;
-            }
-            if let Some(tool) = snapshot.tools.iter().find(|tool| &tool.name == name) {
-                return snapshot.tool_targets.get(name) == parent.tool_targets.get(name)
-                    && snapshot.tool_members.get(name) == parent.tool_members.get(name)
-                    && parent.tools.iter().any(|previous| previous == tool);
-            }
-            if parent.tools.iter().any(|tool| &tool.name == name) {
-                return false;
-            }
-            let Some((set, member)) = stonetread_core::split_toolset_tool(name) else {
-                return false;
-            };
-            let Some(now) = sets.iter().find(|s| s.name == set) else {
-                return false;
-            };
-            parent
-                .toolsets
-                .iter()
-                .find(|s| s.name == set)
-                .is_some_and(|old| {
-                    now.account == old.account
-                        && now.unavailable == old.unavailable
-                        && now.tools.iter().find(|t| t.name() == member)
-                            == old.tools.iter().find(|t| t.name() == member)
-                })
-        })
-        && current.toolsets.len() == prior.toolsets.len()
-        && current.toolsets.iter().all(|name| {
-            if !prior.toolsets.contains(name) {
-                return false;
-            }
-            let Some(now) = sets.iter().find(|set| &set.name == name) else {
-                return false;
-            };
-            parent
-                .toolsets
-                .iter()
-                .find(|set| &set.name == name)
-                .is_some_and(|old| {
-                    now.account == old.account
-                        && now.unavailable == old.unavailable
-                        && now.tools.len() == old.tools.len()
-                        && now.tools.iter().all(|tool| old.tools.contains(tool))
-                })
-        })
-}
-
-/// For a dynamically loaded skill, read the fingerprint from its first durable
-/// `read_skill` result. Its metadata is independent of the model-facing text limit.
-async fn activation_fingerprint(
-    store: &crate::body::StoreReads,
-    run: &RunRef,
-    skill: &SkillSnapshot,
-    seq: u64,
-) -> Result<Option<String>, Exit> {
-    if skill.fingerprint.is_some() || seq == 0 {
-        return Ok(skill.fingerprint.clone());
-    }
-    let query = MessageQuery::new(&run.scope)
-        .after_seq(seq - 1)
-        .through_seq(seq)
-        .roles([Role::Tool]);
-    let rows = read(|| store.messages(&query)).await?;
-    Ok(rows
-        .first()
-        .and_then(|row| row.message.metadata.get(skills::FINGERPRINT_METADATA))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned))
-}
-
-/// A lazy source can change even when a takeover resolves the same skill name.
-async fn restore_bound_skills(
-    store: &crate::body::StoreReads,
-    run: &RunRef,
-    snapshot: &AgentSnapshot,
-    agent: &Agent,
-    table: &mut ToolTable,
-) -> Result<(), Exit> {
-    restore_activations(store, run, &mut table.active_from).await?;
-    for binding in agent.skill_toolsets() {
-        let source = binding.skill();
-        if source.fingerprint().is_some() {
-            continue;
-        }
-        let Some(seq) = table.active_from.get(source.name()).copied() else {
-            continue;
-        };
-        let Some(skill) = snapshot
-            .skills
-            .iter()
-            .find(|skill| skill.name == source.name())
-        else {
-            continue;
-        };
-        let expected = activation_fingerprint(store, run, skill, seq).await?;
-        let current = source.load().await.ok().map(|read| read.fingerprint);
-        if current.is_none() || expected != current {
-            for owners in table.required_skills.values_mut() {
-                owners.remove(&skill.name);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Inherit skill activations and client permissions from the run being continued.
 /// The client tools are resolved at the start:
 /// - A run that carries a step on (`continues`) offers a client tool only if the run it
@@ -644,7 +588,8 @@ async fn continuation_tools(
     let Some(continues) = &record.continues else {
         return Ok(given.cloned().unwrap_or_default());
     };
-    let has_bindings = !agent.skill_toolsets().is_empty();
+    let has_bindings =
+        !agent.skill_toolsets().is_empty() || snapshot.skills.iter().any(SkillSnapshot::guarded);
     if !has_bindings && given.is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
@@ -652,38 +597,36 @@ async fn continuation_tools(
         scope: record.scope.clone(),
         run_id: continues.clone(),
     };
-    let Some(parent) = read(|| store.run(&asking))
+    let Some(mut parent) = read(|| store.run(&asking))
         .await?
         .and_then(|run| run.agent_snapshot)
     else {
         return Ok(Vec::new());
     };
     if has_bindings {
-        let mut active = initial_activations(&parent.skills);
-        restore_activations(store, &asking, &mut active).await?;
-        for binding in agent.skill_toolsets() {
-            let source = binding.skill();
-            let Some(seq) = active.get(source.name()).copied() else {
-                continue;
-            };
+        restore_activations(store, &asking, &mut parent.skills).await?;
+        for source in agent.skills() {
             let Some(prior) = parent.skills.iter().find(|s| s.name == source.name()) else {
                 continue;
             };
             let Some(index) = snapshot.skills.iter().position(|s| s.name == source.name()) else {
                 continue;
             };
-            if !same_exposure(&snapshot.skills[index], snapshot, prior, &parent) {
+            if (!prior.guarded() && prior.tools.is_empty() && prior.toolsets.is_empty())
+                || !same_exposure(&snapshot.skills[index], snapshot, prior, &parent)
+            {
                 continue;
             }
             let now = &mut snapshot.skills[index];
-            let Some(expected) = activation_fingerprint(store, &asking, prior, seq).await? else {
+            let (Some(seq), Some(expected)) = (prior.active_from, prior.fingerprint.as_ref())
+            else {
                 continue;
             };
             let fingerprint = match &now.fingerprint {
                 Some(known) => Some(known.clone()),
                 None => source.load().await.ok().map(|content| content.fingerprint),
             };
-            if fingerprint.as_ref() == Some(&expected) {
+            if fingerprint.as_ref() == Some(expected) {
                 now.fingerprint = fingerprint;
                 // The original sequence also proves this skill was active when a carried call was made.
                 now.active_from = Some(seq);
@@ -805,34 +748,16 @@ fn skill_not_found(message: String) -> Exit {
 async fn skill_parts(
     agent: &Agent,
     picked: &[String],
+    runtime_gate: bool,
 ) -> Result<(Vec<SkillSnapshot>, Vec<Instruction>, Vec<Instruction>), Exit> {
     let mut snapshots = Vec::new();
     let mut preloaded = Vec::new();
     for skill in agent.skills() {
-        let binding = agent
-            .skill_toolsets()
-            .iter()
-            .find(|binding| binding.skill().name() == skill.name());
-        snapshots.push(SkillSnapshot {
-            name: skill.name().to_owned(),
-            description: skill.description().to_owned(),
-            fingerprint: skill.fingerprint().map(str::to_owned),
-            preloaded: skill.is_preloaded(),
-            tools: binding
-                .into_iter()
-                .flat_map(stonetread_core::SkillToolset::tool_names)
-                .map(str::to_owned)
-                .collect(),
-            toolsets: binding
-                .into_iter()
-                .flat_map(stonetread_core::SkillToolset::toolset_names)
-                .map(str::to_owned)
-                .collect(),
-            inherited_from: None,
-            active_from: (binding.is_some()
-                && (skill.is_preloaded() || picked.iter().any(|name| name == skill.name())))
-            .then_some(0),
-        });
+        let mut snapshot = snapshot_skill(agent, skill, runtime_gate)?;
+        if skill.is_preloaded() || picked.iter().any(|name| name == skill.name()) {
+            snapshot.active_from = Some(0);
+        }
+        snapshots.push(snapshot);
         if skill.is_preloaded() {
             let content = skill.load().await.map_err(|error| {
                 skill_not_found(format!(
@@ -878,21 +803,32 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                 toolset.name()
             )));
         }
-        let listed = AssertUnwindSafe(async { toolset.list_tools(start).await })
+        let mut snapshot = ToolsetSnapshot {
+            name: toolset.name().to_owned(),
+            account: toolset.account().map(str::to_owned),
+            owner_id: toolset.account_owner().map(|owner| owner.id().to_owned()),
+            policy_fingerprint: toolset
+                .policy_fingerprint()
+                .map_err(|e| setup_failed(e.to_string()))?,
+            revision: None,
+            stale: false,
+            tools: Vec::new(),
+            unavailable: false,
+        };
+        match AssertUnwindSafe(async { toolset.list_tools(start).await })
             .catch_unwind()
-            .await;
-        snapshots.push(match listed {
+            .await
+        {
             Ok(Ok(listing)) => {
                 if listing.stale {
-                    tracing::warn!(toolset = toolset.name(), "using a previously cached tool listing");
+                    tracing::warn!(
+                        toolset = toolset.name(),
+                        "using a previously cached tool listing"
+                    );
                 }
-                ToolsetSnapshot {
-                name: toolset.name().to_owned(),
-                account: toolset.account().map(str::to_owned),
-                revision: listing.revision,
-                tools: fitting(toolset.name(), listing.tools),
-                unavailable: false,
-                }
+                snapshot.stale = listing.stale;
+                snapshot.revision = listing.revision;
+                snapshot.tools = fitting(toolset.name(), listing.tools);
             }
             failed => {
                 let reason = match failed {
@@ -900,15 +836,10 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                     _ => "listing panicked".to_owned(),
                 };
                 tracing::warn!(toolset = toolset.name(), %reason, "a toolset could not be listed; the run starts without it");
-                ToolsetSnapshot {
-                    name: toolset.name().to_owned(),
-                    account: toolset.account().map(str::to_owned),
-                    revision: None,
-                    tools: Vec::new(),
-                    unavailable: true,
-                }
+                snapshot.unavailable = true;
             }
-        });
+        }
+        snapshots.push(snapshot);
     }
     Ok(snapshots)
 }

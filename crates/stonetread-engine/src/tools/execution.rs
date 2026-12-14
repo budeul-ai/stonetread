@@ -21,7 +21,7 @@ use crate::sentences::{
     RESULT_UNKNOWN, RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_GRANT_GONE, SUBAGENT_CANNOT_ASK,
     TOOL_CRASHED, asked, no_such_tool, tool_error, tool_said, tool_stopped, toolset_error,
 };
-use crate::skills::SkillShelf;
+use crate::skills;
 use crate::tool_host::Host;
 
 /// One `start_tool_calls` for these calls, read by what was asked. Returns the calls to run.
@@ -295,7 +295,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                 }
             })
         }
-        CallKind::Toolset { toolset, tool } => {
+        CallKind::Toolset { toolset, tool, .. } => {
             let toolset = toolset.clone();
             let call = ToolsetCall {
                 tool: tool.name().to_owned(),
@@ -324,21 +324,12 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
             })
         }
         CallKind::ReadSkill | CallKind::ReadSkillFile => {
-            let shelf = SkillShelf {
-                skills: live.agent.skills().to_vec(),
-                snapshots: live.snapshot.skills.clone(),
-                shared: live.shared.clone(),
-            };
-            let file = matches!(exec.kind, CallKind::ReadSkillFile);
+            let read = skills::read(live, exec);
             spawn_call(live, async move {
-                let read = if file {
-                    shelf.read_skill_file(&args)
-                } else {
-                    shelf.read_skill(&args).await
-                };
+                let result = read.await;
                 Ran::Content {
-                    succeeded: read.found,
-                    content: read.content,
+                    succeeded: result.is_ok(),
+                    content: result.unwrap_or_else(std::convert::identity),
                 }
             })
         }
@@ -346,6 +337,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         | CallKind::AskUser { .. }
         | CallKind::Delegate
         | CallKind::Team(_)
+        | CallKind::BlockedToolset { .. }
         | CallKind::Missing => {
             let content = no_such_tool(&exec.name);
             spawn_call(live, async move {

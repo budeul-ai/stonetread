@@ -1,5 +1,4 @@
 [package]
-build = "../../scripts/mysql-test-cfg.rs"
 name = "stonetread-agui"
 description = "StoneTread's output part: AG-UI requests read, internal events translated, every thread's stored event log delivered to its subscribers."
 version.workspace = true
@@ -7,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+exclude = ["/AGENTS.md", "/tests/js"]
+homepage.workspace = true
+readme = "../README.md"
 publish.workspace = true
 
 [features]

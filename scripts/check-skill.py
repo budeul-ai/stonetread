@@ -1,0 +1,86 @@
+"""Install this checkout into a disposable project, then run both SDK examples."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def install(project: Path) -> Path:
+    # Omit --skill deliberately. The short install must discover only the public skill.
+    env = os.environ.copy()
+    env.pop("INSTALL_INTERNAL_SKILLS", None)
+    env.update(
+        HOME=str(project / "home"),
+        DISABLE_TELEMETRY="1",
+        npm_config_ignore_scripts="true",
+    )
+    subprocess.run(
+        [
+            "npx",
+            "--yes",
+            "skills@1.11.0",
+            "add",
+            str(ROOT),
+            "--agent",
+            "codex",
+            "claude-code",
+            "cursor",
+            "--copy",
+            "--yes",
+        ],
+        cwd=project,
+        env=env,
+        check=True,
+    )
+    for folder in (".agents", ".claude"):
+        skills = project / folder / "skills"
+        if {item.name for item in skills.iterdir()} != {"stonetread"}:
+            raise SystemExit(f"Unexpected skills in {skills}")
+        subprocess.run(
+            ["diff", "-r", ROOT / "skills/stonetread", skills / "stonetread"],
+            check=True,
+        )
+    return project / ".agents/skills/stonetread/assets"
+
+
+def check(project: Path) -> None:
+    assets = install(project)
+    if (assets.parent / "LICENSE").read_bytes() != (ROOT / "LICENSE").read_bytes():
+        raise SystemExit("The installed skill must include StoneTread's license")
+    manifest = project / "Cargo.toml"
+    manifest.write_text(f"""[package]
+name = "skill-example"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "approval"
+path = ".agents/skills/stonetread/assets/approval.rs"
+
+[dependencies]
+stonetread = {{ path = {json.dumps(str(ROOT / "crates/stonetread"))}, default-features = false }}
+tokio = {{ version = "1", features = ["macros", "rt-multi-thread"] }}
+serde_json = "1"
+""")
+    shutil.copyfile(ROOT / "Cargo.lock", project / "Cargo.lock")
+    rust = ["cargo", "run", "--quiet", "--manifest-path", str(manifest), "--"]
+    python = [sys.executable, "-I", str(assets / "approval.py")]
+    for command in (rust, python):
+        for decision, count in (("approve", 1), ("reject", 0)):
+            output = subprocess.check_output(
+                [*command, decision], cwd=ROOT, text=True
+            ).strip()
+            if output != f"writes={count} grants={count}":
+                raise SystemExit(f"Unexpected result for {decision}: {output}")
+            print(Path(command[0]).name, decision, output)
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="stonetread-skill-") as tmp:
+        check(Path(tmp))

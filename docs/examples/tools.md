@@ -235,7 +235,7 @@ assert len(mailer.sent) == 1
 [전체 코드](../../examples/handbook/python/app-approve-mail.py)
 
 - **이번 호출의 결정.** 거절은 `Answer::reject(&ask.id).reason(..)` 또는 `Answer.reject(ask.id, reason=...)`로 보낸다. 중복 응답은 `QUESTION_NOT_PENDING`, 권한 없는 사용자의 답은 `ANSWER_NOT_ALLOWED`다.
-- **다음 호출의 승인.** `push`처럼 기억을 제안한 승인 질문에만 `Remember::Thread`·`Remember::Always` 또는 `remember="thread"`·`"always"`를 보낼 수 있다. 응답 권한을 변경하려면 Runtime의 `may_answer`를 설정한다. [Permission](../components/permissions.mdx)
+- **다음 호출의 승인.** `push`는 `approval(remember = "github.push:{repo}")`로 이 대화에서의 동의만 제안한다. `upto`가 `always`인 질문에만 `Remember::Always`나 `remember="always"`로 답할 수 있다. 응답 권한을 변경하려면 Runtime의 `may_answer`를 설정한다. [Permission](../components/permissions.mdx)
 - **이어지는 run.** 원래 질문과 같은 Agent·요청자의 대기 run이 있으면 그 run이 처리할 수 있다. 없으면 원래 요청을 이어받는 run을 시작한다. 호출은 저장된 인자를 사용하며, 실행 직전에 Tool과 계정·호출 정책을 다시 확인한다. 대화 안의 다른 Agent는 열린 승인과 독립적으로 진행할 수 있다.
 - **화면에서 답하기.** AG-UI `RUN_FINISHED`에 interrupt가 실리고 사용자의 답은 다음 요청의 `resume`으로 전달된다. [HTTP 서버에 붙이기](server.md)
 

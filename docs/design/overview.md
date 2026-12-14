@@ -26,7 +26,7 @@ sidebar_position: 1
 | 1. 신청 접수 | 앱과 `Runtime.respond` | 앱이 확인한 사용자와 thread ID로 AG-UI 요청을 전달한다. 새 사용자 메시지와 응답 run 예약이 같은 트랜잭션에서 커밋된다. |
 | 2. 실행 시작 | Engine · `Store` | 워커가 run의 담당권을 얻는다. `Engine`이 `Agent`를 찾고 모델, 도구, 스킬과 입력 문맥을 준비한다. |
 | 3. 모델 호출 | Engine · `ModelProvider` | `Engine`이 메시지와 사용 가능한 도구 목록을 보낸다. `ModelProvider`는 답변 조각 또는 도구 호출을 반환한다. |
-| 4. 도구 실행 판단 | Engine · 앱의 `gate` 콜백 | 예약에 승인이 필요하면 질문을 저장하고 run을 `interrupted`로 끝낸다. 화면은 구독에서 승인 요청을 받는다. |
+| 4. 도구 실행 판단 | Engine · `Approval`과 `gate` | 예약에 승인이 필요하면 질문을 저장하고 run을 `interrupted`로 끝낸다. 화면은 구독에서 승인 요청을 받는다. |
 | 5. 승인 후 재개 | 앱 · Engine | 담당자가 답하면 권한과 질문 상태를 확인한다. 후속 run이 승인 조건을 재검사한 뒤 예약 도구를 실행하고 그 결과를 모델에 전달한다. |
 | 6. 결과 전달 | Engine · AG-UI | `Engine`이 최종 결과를 저장한다. 구독자는 저장된 순서대로 이벤트를 받고, 등록한 observer는 앱의 완료 처리 작업을 수행한다. |
 

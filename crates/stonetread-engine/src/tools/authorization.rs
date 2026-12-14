@@ -186,35 +186,30 @@ async fn await_gate(
     }
 }
 
-/// The call's own gate and the application's, combined. The application's
-/// is not called when the own gate refuses.
-pub(crate) async fn gate_call(
+/// Only user-provided tool and toolset gates need the blocking worker boundary.
+async fn check_tool_gate(
     live: &Live,
     exec: &Exec,
-    approved_by: Option<Author>,
-) -> Result<Decision, Exit> {
-    // An account the store cannot hold cannot be judged.
-    if exec.runs_on == RunsOn::Toolset
-        && exec
-            .account
-            .as_deref()
-            .is_some_and(|label| stonetread_core::limits::check_toolset_account(label).is_err())
-    {
-        return Ok(Decision::Deny(PERMISSION_NOT_CHECKED.to_owned()));
-    }
-    let cx = tool_context(live, exec, approved_by, None);
-    let may_ask = matches!(exec.kind, CallKind::Server(_) | CallKind::Toolset { .. });
+    cx: &ToolContext,
+) -> Result<PermissionDecision, Exit> {
     let app_gate = live.parts.gate.is_some();
     let check = move |kind: &CallKind, args: &Value, ctx: &ToolContext| {
         std::panic::catch_unwind(AssertUnwindSafe(|| match kind {
             CallKind::Server(tool) if app_gate => tool.check_before_app_gate(args, ctx),
             CallKind::Server(tool) => tool.check_for_attempt(args, ctx),
-            CallKind::Toolset { toolset, tool } => toolset.gate(tool, ctx),
+            CallKind::Toolset {
+                toolset,
+                tool,
+                stale,
+            } => match toolset.declared_policy() {
+                Some(policy) => policy.evaluate(toolset.name(), tool, args, *stale),
+                None => toolset.gate(tool, args, ctx),
+            },
             _ => PermissionDecision::Open,
         }))
         .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))
     };
-    let own = if may_ask && live.owned.signals.hook_timeout().is_some() {
+    let decision = if live.owned.signals.hook_timeout().is_some() {
         let kind = exec.kind.clone();
         let args = exec.args.clone();
         let ctx = cx.clone();
@@ -232,7 +227,74 @@ pub(crate) async fn gate_call(
         .await?
         .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))
     } else {
-        check(&exec.kind, &exec.args, &cx)
+        check(&exec.kind, &exec.args, cx)
+    };
+    Ok(decision)
+}
+
+impl crate::skills::Target<'_> {
+    /// An active lazy skill may have been loaded after the persisted snapshot.
+    /// Bind its observed digest to any further question the runtime asks.
+    fn bind_version(&self, live: &Live, exec: &Exec) -> bool {
+        if !self.active || !self.pinned.lazy || !self.pinned.guarded() {
+            return true;
+        }
+        let Some(digest) = self
+            .pinned
+            .fingerprint
+            .clone()
+            .or_else(|| live.shared().skill_versions.get(self.skill.name()).cloned())
+        else {
+            return false;
+        };
+        if let Some(bound) = exec.preparation.fingerprint() {
+            return bound == digest;
+        }
+        exec.preparation.set((), digest)
+    }
+}
+
+/// The call's own gate and the application's, combined. The application's
+/// is not called when the own gate refuses.
+pub(crate) async fn gate_call(
+    live: &Live,
+    exec: &Exec,
+    approved_by: Option<Author>,
+) -> Result<Decision, Exit> {
+    // An account the store cannot hold cannot be judged.
+    if exec.runs_on == RunsOn::Toolset
+        && exec
+            .account
+            .as_deref()
+            .is_some_and(|label| stonetread_core::limits::check_toolset_account(label).is_err())
+    {
+        return Ok(Decision::Deny(PERMISSION_NOT_CHECKED.to_owned()));
+    }
+    let cx = tool_context(live, exec, approved_by, None);
+    let target = if matches!(exec.kind, CallKind::ReadSkill) {
+        match crate::skills::resolve(live, exec) {
+            Ok(target) if target.bind_version(live, exec) => Some(target),
+            Ok(_) => return Ok(Decision::Deny(PERMISSION_NOT_CHECKED.to_owned())),
+            Err(reason) => return Ok(Decision::Deny(reason)),
+        }
+    } else {
+        None
+    };
+    let may_ask =
+        target.is_some() || matches!(exec.kind, CallKind::Server(_) | CallKind::Toolset { .. });
+    let own = if let Some(target) = &target {
+        if target.active {
+            PermissionDecision::Open
+        } else {
+            target
+                .skill
+                .read_approval()
+                .map_or(PermissionDecision::Open, PermissionDecision::Approval)
+        }
+    } else if may_ask {
+        check_tool_gate(live, exec, &cx).await?
+    } else {
+        PermissionDecision::Open
     };
     if matches!(own, PermissionDecision::Deny(_)) {
         return Ok(combine(own, None, may_ask));
@@ -281,7 +343,18 @@ pub(crate) async fn gate_call(
             }
         }
     }
-    Ok(combine(own, app, may_ask))
+    let decision = combine(own, app, may_ask);
+    if let (Some(target), Decision::Ask { input, .. }) = (target, &decision) {
+        if *input {
+            return Ok(Decision::Deny(crate::sentences::CANNOT_ASK.to_owned()));
+        }
+        if target.pinned.lazy && target.pinned.revision.is_none() {
+            return Ok(Decision::Deny(
+                "A lazy skill needs an immutable revision for approval.".into(),
+            ));
+        }
+    }
+    Ok(decision)
 }
 
 #[cfg(test)]

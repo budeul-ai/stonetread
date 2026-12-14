@@ -696,3 +696,54 @@ async def test_tool_function_takes_a_hand_written_schema_with_gate_and_approval(
 
 async def lambda_async(args: Any, ctx: ToolContext) -> PermissionDecision:
     return PermissionDecision.open()
+
+
+@pytest.mark.asyncio
+async def test_approval_templates_use_published_values_and_preserve_the_prompt() -> None:
+    from stonetread import Approval
+
+    @tool(approval=Approval(
+        remember="report.v1:{team}:{days}", upto="always", any_requester=True,
+        remember_expires_in=30 * 86400, expires_in=600, message="Share?",
+    ), expose_defaults=True)
+    def share(team: str, days: int = 7) -> str:
+        """Create a report."""
+        return f"{team} {days}"
+
+    for arguments in ({"team": "dev"}, {"team": "dev", "days": None}):
+        model = ScriptedProvider([Call("share", arguments)])
+        async with Runtime(
+            store=MemoryStore(), model_providers=[model],
+            agents=[Agent("a", model="scripted", tools=[share])],
+        ) as rt:
+            result = await (await rt.run("t", "a", requested_by="user:1")).wait()
+            [question] = result.interrupts
+            assert question.message == "Share?\ndays=7 (default)"
+            assert question.remember is not None
+            assert question.remember.key == "report.v1:dev:i=7"
+            assert question.remember.upto == "always"
+            assert question.remember.any_requester
+            assert question.remember.expires_in == 30 * 86400
+            assert question.expires_at is not None
+
+
+def test_open_cannot_erase_an_approval_or_a_gate() -> None:
+    from stonetread import Approval, InvalidArgumentError
+
+    def share(team: str) -> str:
+        """Create a report."""
+        return team
+
+    with pytest.raises(TypeError, match="open"):
+        tool(open=True, approval=True)(share)
+    with pytest.raises(TypeError, match="open"):
+        tool(open=True, gate=lambda args, ctx: PermissionDecision.open())(share)
+    with pytest.raises(InvalidArgumentError):
+        Agent("a", model="scripted", tools=[tool(approval=Approval(remember="r:{missing}"))(share)])
+    with pytest.raises(InvalidArgumentError):
+        Approval(remember="r:{team}/{other}")
+    with pytest.raises(InvalidArgumentError):
+        Approval(upto="always")
+    with pytest.raises(InvalidArgumentError):
+        Approval(remember=True, expires_in=0)
+    assert tool(open=True)(share).name == "share"
