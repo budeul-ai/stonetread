@@ -2,9 +2,11 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -53,6 +55,16 @@ def check(project: Path) -> None:
     assets = install(project)
     if (assets.parent / "LICENSE").read_bytes() != (ROOT / "LICENSE").read_bytes():
         raise SystemExit("The installed skill must include StoneTread's license")
+    # Keep the quickstart excerpts in sync with the programs installed and run below.
+    readme = (ROOT / "README.md").read_text()
+    for language, filename, indent in (("python", "approval.py", 8), ("rust", "approval.rs", 4)):
+        snippets = re.findall(rf"^```{language}\n(.*?)^```$", readme, re.MULTILINE | re.DOTALL)
+        program = (assets / filename).read_text()
+        if not snippets:
+            raise SystemExit(f"Missing {language} quickstart in README")
+        for snippet in snippets:
+            if snippet not in program and textwrap.indent(snippet, " " * indent) not in program:
+                raise SystemExit(f"README {language} snippet differs from the installed {filename}")
     manifest = project / "Cargo.toml"
     manifest.write_text(f"""[package]
 name = "skill-example"
