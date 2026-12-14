@@ -1,10 +1,10 @@
 """Run with an isolated interpreter and only the wheel installed."""
 
 import asyncio
-from importlib.metadata import distribution
-from pathlib import Path
 import sys
 import sysconfig
+from importlib.metadata import distribution
+from pathlib import Path
 
 if not __debug__:
     raise SystemExit("Run the smoke test without -O")
@@ -20,8 +20,7 @@ from stonetread.testing import Call, ScriptedProvider, Text
 
 package = distribution("stonetread")
 assert package.version == version and not package.requires
-abi = {"3.14": "cp314-abi3", "3.14t": "cp314-cp314t",
-       "3.15": "cp315-abi3", "3.15t": "cp315-abi3t"}[request]
+abi = {"3.14": "cp314-abi3", "3.14t": "cp314-cp314t", "3.15": "cp315-abi3", "3.15t": "cp315-abi3t"}[request]
 assert f"Tag: {abi}-" in package.read_text("WHEEL")
 root = Path(st.__file__).resolve().parent
 assert root.is_relative_to(Path(sys.prefix).resolve())
@@ -60,11 +59,15 @@ async def main():
     model.assert_done()
 
     # Re-open the store in a new Runtime and resume the persisted approval.
-    model = ScriptedProvider([
-        Text("saved"),
-        Call("save", {"team": "spring"}), Text("reused"),
-        Call("save", {"team": "spring"}), Text("declined"),
-    ])
+    model = ScriptedProvider(
+        [
+            Text("saved"),
+            Call("save", {"team": "spring"}),
+            Text("reused"),
+            Call("save", {"team": "spring"}),
+            Text("declined"),
+        ]
+    )
     async with runtime(model) as rt:
         answer = st.Answer.approve(question.id, remember="thread")
         resumed = await rt.answer("room", [answer], by=by)

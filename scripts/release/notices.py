@@ -1,10 +1,10 @@
 """Collect upstream notices for both native wheel targets from the locked Cargo graph."""
 
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 # These crates omit the repository license from their .crate. Each text is
 # LICENSE at the revision recorded by Cargo in the package's .cargo_vcs_info.json.
@@ -16,7 +16,7 @@ UPSTREAM = {
     "vsimd": ("simd", "d74c030d9dc4f3cae02146d1f497ff62726ef09a"),
 }
 
-NOTICE = re.compile(r"^(?:LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)(?:[._-].*)?$|[-_]LICENSE$", re.I)
+NOTICE = re.compile(r"^(?:LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)(?:[._-].*)?$|[-_]LICENSE$", re.IGNORECASE)
 
 
 def output(*args):
@@ -40,9 +40,21 @@ def main():
     metadata = json.loads(output("cargo", "metadata", "--format-version", "1", "--locked"))
     packages = {(p["name"], "v" + p["version"]): p for p in metadata["packages"]}
     tree = output(
-        "cargo", "tree", "--locked", "-p", "stonetread-py", "-e", "normal,build",
-        "--target", "x86_64-unknown-linux-gnu", "--target", "aarch64-apple-darwin",
-        "--prefix", "none", "--format", "{p}",
+        "cargo",
+        "tree",
+        "--locked",
+        "-p",
+        "stonetread-py",
+        "-e",
+        "normal,build",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--target",
+        "aarch64-apple-darwin",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
     )
     # Group identical texts without discarding attribution or the source filenames.
     texts = {}

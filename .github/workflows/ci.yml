@@ -16,6 +16,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo +1.100.0 check --locked --workspace --exclude stonetread-py --all-features
+
   rust:
     runs-on: ubuntu-latest
     env:
@@ -31,6 +40,12 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/scripts/ci-mysql.sh" start
       - run: cargo fmt --all --check
       - run: taplo fmt --check
+      - name: Check release manifests and offline safeguards
+        run: |
+          python3 scripts/release/verify.py manifest
+          python3 -m unittest discover -s scripts/release
+          rustfmt --edition 2024 --check scripts/release/consumer.rs
+          shellcheck scripts/release/*.sh
       # `cargo lint` and `cargo t` leave stonetread-py out (.cargo/config.toml).
       # The Python wheel and minimal facade build without either tokenizer backend.
       - run: cargo clippy --locked -p stonetread --no-default-features -- -D warnings
@@ -131,9 +146,9 @@ jobs:
           key: python-${{ matrix.python }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.14"
+          version: "0.13.15"
           # uv-x86_64-unknown-linux-gnu.tar.gz on ubuntu-latest
-          checksum: "7102a7a85acbd33cd847451ead0b1e955ce28029e17ddb6bcc2bbc35f8fa2595"
+          checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"
           cache-suffix: ${{ matrix.python }}
       - run: uv python install "$PYTHON_REQUEST"
       - name: Start MySQL

@@ -1,0 +1,81 @@
+//! Compiled in a fresh Cargo project that renames the packaged SDK to `st`.
+use serde_json::json;
+use st::prelude::*;
+use st::testing::{ScriptedProvider, tool_context};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static WRITES: AtomicUsize = AtomicUsize::new(0);
+
+/// Save a note.
+#[tool(approval(remember = "note:{team}", upto = "thread"))]
+async fn save(team: String) -> ToolResult<String> {
+    WRITES.fetch_add(1, Ordering::SeqCst);
+    Ok(team)
+}
+
+struct Notes;
+
+#[toolset(name = "notes", description = "Notes", stateless, approval(remember))]
+impl Notes {
+    /// Delete a note.
+    #[tool]
+    async fn delete(&self, id: u32) -> ToolResult<String> {
+        Ok(id.to_string())
+    }
+}
+
+#[tokio::main]
+async fn main() -> st::Result<()> {
+    let tools = Notes.into_tools();
+    let cx = tool_context("writer").build();
+    let PermissionDecision::Approval(ask) = tools[0].check(&json!({"id": 7}), &cx) else {
+        panic!("expected group approval");
+    };
+    assert_eq!(ask.offer().unwrap().key, "notes__delete");
+
+    let input = json!({"team": "spring"});
+    let model = ScriptedProvider::new()
+        .then_call("save", input.clone())
+        .then_text("saved")
+        .then_call("save", input.clone())
+        .then_text("reused")
+        .then_call("save", input)
+        .then_text("declined");
+    let agent = Agent::builder("writer")
+        .model("scripted")
+        .tool(save)
+        .build()?;
+    let runtime = Runtime::builder()
+        .store(MemoryStore::new())
+        .model_provider(model.clone())
+        .agent(agent)
+        .require_declared_permissions()
+        .build()
+        .await?;
+    let who = Author::user("reader");
+    let request = || RunRequest::new("room", "writer").requested_by(&who);
+    let run = runtime.run(request()).await?;
+    let Outcome::Interrupted(questions) = run.wait().await?.outcome else {
+        panic!("expected approval");
+    };
+    assert_eq!(WRITES.load(Ordering::SeqCst), 0);
+    let answer = Answer::approve(&questions[0].id).remember(Remember::Thread);
+    let resumed = runtime.answer_run(&run.run_ref(), [answer], &who).await?;
+    assert_eq!(resumed.wait().await?.text(), "saved");
+    assert_eq!(runtime.run(request()).await?.wait().await?.text(), "reused");
+    let grants = runtime.grants(GrantQuery::new()).await?;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].key, "note:spring");
+    runtime.revoke_grant(grants[0].id, &who).await?;
+    let run = runtime.run(request()).await?;
+    let Outcome::Interrupted(questions) = run.wait().await?.outcome else {
+        panic!("revocation must require a new approval");
+    };
+    let answer = Answer::reject(&questions[0].id);
+    let declined = runtime.answer_run(&run.run_ref(), [answer], &who).await?;
+    assert_eq!(declined.wait().await?.text(), "declined");
+    assert_eq!(WRITES.load(Ordering::SeqCst), 2);
+    runtime.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
