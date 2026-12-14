@@ -6,13 +6,14 @@ import quickstartPlugin from './scripts/quickstart-runner.mjs';
 
 const site = new URL(process.env.DOCS_URL || 'http://127.0.0.1:3000');
 const repository = 'https://github.com/budeul-ai/stonetread';
+const baseUrl = site.pathname.replace(/\/?$/, '/');
 
 function linkStandaloneDesign() {
   return (tree) => {
     visit(tree, 'link', (link) => {
       link.url = link.url.replace(
         /^(?:(?:\.\.\/)?design\/)?python-api\.html(?=[?#]|$)/,
-        '@site/design/python-api.html',
+        `${site.origin}${baseUrl}design/python-api.html`,
       );
     });
   };
@@ -23,7 +24,7 @@ const config = {
   title: 'StoneTread',
   favicon: 'img/stonetread.svg',
   url: site.origin,
-  baseUrl: site.pathname.replace(/\/?$/, '/'),
+  baseUrl,
   // GitHub Pages serves each route directly from its own index.html.
   trailingSlash: Boolean(process.env.DOCS_URL),
   onBrokenLinks: 'throw',
