@@ -9,8 +9,15 @@ type Notes = Arc<Mutex<Vec<(String, String)>>>;
 
 /// Append a note to a notebook.
 #[tool(approval(remember = "note.append.v1:{notebook}", upto = "thread"))]
-async fn append_note(notes: Data<Notes>, notebook: String, text: String) -> ToolResult<String> {
-    notes.lock().expect("notes lock").push((notebook, text));
+async fn append_note(
+    saved_notes: Data<Notes>,
+    notebook: String,
+    text: String,
+) -> ToolResult<String> {
+    saved_notes
+        .lock()
+        .expect("notes lock")
+        .push((notebook, text));
     Ok("Saved".into())
 }
 
