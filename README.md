@@ -9,7 +9,7 @@
 [![Latest release](https://img.shields.io/github/v/release/budeul-ai/stonetread?label=release&color=087960)](https://github.com/budeul-ai/stonetread/releases/latest)
 [![CI](https://github.com/budeul-ai/stonetread/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/budeul-ai/stonetread/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/stonetread?logo=rust&color=ad5226)](https://crates.io/crates/stonetread)
-[![PyPI](https://img.shields.io/pypi/v/stonetread?logo=pypi&logoColor=white&color=306998)](https://pypi.org/project/stonetread/)
+[![PyPI](https://img.shields.io/pypi/v/stonetread?logo=pypi&logoColor=white&color=306998&label=PyPI)](https://pypi.org/project/stonetread/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-526373)](LICENSE)
 
 [QuickStart](#quickstart) · [Skill](#skill-for-stonetread-users) · [Documentation (한국어)](https://budeul-ai.github.io/stonetread/) · [Examples](examples/handbook/README.md) · [Changelog](CHANGELOG.md)
