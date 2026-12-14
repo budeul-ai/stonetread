@@ -8,6 +8,6 @@ The first [Rust](https://crates.io/crates/stonetread) and [Python](https://pypi.
 - Stream one AG-UI request with `respond_run` or a conversation with `respond_thread` in either SDK.
 - Declare tool and skill approvals, limit consent with `upto` and add dynamic checks with `gate`. Inspect agent permissions and reject undeclared tools in strict mode.
 - Configure remote tools with `McpToolsetConfig` and `ToolsetPolicy`. Saved consent is scoped to the connection and account.
-- Install the [coding skill](skills/stonetread/SKILL.md) to run offline approval and rejection examples.
+- Install the [skill for StoneTread users](README.md#skill-for-stonetread-users) to run offline approval and rejection examples.
 
-[Quickstart](README.md#five-minute-quickstart) · [Supported platforms and compatibility](docs/development/release.md) · [Apache-2.0](LICENSE)
+[QuickStart](README.md#quickstart) · [Supported platforms and compatibility](docs/development/release.md) · [Apache-2.0](LICENSE)

@@ -258,11 +258,11 @@ jobs:
             exit 0
           fi
           cat > notes.md <<EOF
-          [Quickstart](https://github.com/$GH_REPO/blob/$tag/README.md#five-minute-quickstart) · [Release notes](https://github.com/$GH_REPO/blob/$tag/CHANGELOG.md)
+          [QuickStart](https://github.com/$GH_REPO/blob/$tag/README.md#quickstart) · [Release notes](https://github.com/$GH_REPO/blob/$tag/CHANGELOG.md)
 
           - [Rust SDK](https://crates.io/crates/stonetread/${tag#v}) — \`cargo add stonetread@${tag#v}\`
           - [Python SDK](https://pypi.org/project/stonetread/${tag#v}/) — \`uv add stonetread==${tag#v}\`
-          - [Coding skill](https://github.com/$GH_REPO/tree/$tag/skills/stonetread) — \`npx skills add budeul-ai/stonetread\`
+          - [Skill for StoneTread users](https://github.com/$GH_REPO/blob/$tag/README.md#skill-for-stonetread-users) — \`npx skills add budeul-ai/stonetread\`
 
           SHA256SUMS covers the eight crates, six wheels and source distribution checked against both registries.
           EOF

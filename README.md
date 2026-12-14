@@ -12,7 +12,7 @@
 [![PyPI](https://img.shields.io/pypi/v/stonetread?logo=pypi&logoColor=white&color=306998)](https://pypi.org/project/stonetread/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-526373)](LICENSE)
 
-[Quickstart](#five-minute-quickstart) · [Coding skill](#coding-skill) · [Documentation (한국어)](https://budeul-ai.github.io/stonetread/) · [Examples](examples/handbook/README.md) · [Changelog](CHANGELOG.md)
+[QuickStart](#quickstart) · [Skill](#skill-for-stonetread-users) · [Documentation (한국어)](https://budeul-ai.github.io/stonetread/) · [Examples](examples/handbook/README.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -30,7 +30,7 @@ a restart. Your app authenticates participants and decides who can approve an ac
 The Rust crate includes MySQL and the tool macros. Enable `mcp` or `openai-responses` as needed.
 [Python wheels](https://pypi.org/project/stonetread/#files) support Linux x86_64 and macOS arm64, including free-threaded CPython.
 
-## Five-minute quickstart
+## QuickStart
 
 A writer agent wants to save **“Water basil”** in the Garden notebook. StoneTread pauses
 before the write. The requester can reject it or allow future writes to *that notebook*
@@ -126,20 +126,22 @@ cargo run -- reject
 
 </details>
 
-## Coding skill
+## Skill for StoneTread users
 
-Install the [StoneTread skill](skills/stonetread/SKILL.md) in your app for Codex, Claude Code or Cursor.
+If you’re building an app with StoneTread, install the [skill](skills/stonetread/SKILL.md)
+in your project. It helps Codex, Claude Code and Cursor write tools, configure approvals
+and test the result offline.
 
 ```sh
 npx skills add budeul-ai/stonetread
 ```
 
-Try this in Codex after installation.
+Try this in Codex.
 
 > $stonetread Add a note tool to this project. Ask before writing, remember approval only
 > for this notebook in the current conversation, and test both approval and rejection offline.
 
-The coding skill guides your editor. [Runtime skills](https://budeul-ai.github.io/stonetread/components/skills/) provide instructions and tools to an agent inside your app.
+To give an agent instructions and tools inside your running app, see [runtime skills](https://budeul-ai.github.io/stonetread/components/skills/).
 
 ## Build on the example
 
