@@ -22,7 +22,7 @@
   요청은 그런 호출을 한 번 읽어 그것과 맞추고, 결과는 그 메시지의 id로 저장한다. 화면은 서버 도구의 결과도 되돌려
   보내고 이미 결과가 있는 호출의 tool 메시지도 다시 보내므로, 그 밖의 tool 메시지는 오류 없이 버린다. tool 메시지의
   id가 그 thread에 저장된 다른 메시지의 것이면 요청 전체가 `INVALID_ARGUMENT`이고 아무것도 저장하지 않는다.
-- **입력 범위.** `receive`의 대화 범위는 앱이 전달한다. 요청별 `respond`는 경로와 본문의 `threadId`를 대조하고 `runId`를 응답에 연결한다. `parentRunId`, `state`, `context`, `forwardedProps`는 입력으로 적용하지 않는다. 공유 상태는 run만 바꾼다.
+- **입력 범위.** `receive`의 대화 범위는 앱이 전달한다. `respond_run`은 경로와 본문의 `threadId`를 대조하고 응답에 요청의 `runId`를 쓴다. `respond`는 커서 없는 AG-UI 1.0에서만 이 경로를 고른다. `parentRunId`, `state`, `context`, `forwardedProps`는 입력으로 적용하지 않는다. 공유 상태는 run만 바꾼다.
 - `resume`의 `remember`가 `"thread"`도 `"always"`도 아니면 요청 전체가 `INVALID_ARGUMENT`다.
 
 `resume`으로 온 답도 `answer()`와 같은 확인을 지난다(`may_answer`,

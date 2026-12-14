@@ -4,7 +4,7 @@
 
 ## Agent 하나를 등록한 서버 {#agent가-하나인-서버}
 
-단일 Agent 서버는 로컬 사용자 `user:demo`의 요청을 `assistant`에 전달한다. `respond`는 새 사용자 메시지의 저장과 응답 run 예약을 한 트랜잭션으로 처리한다. 응답에는 AG-UI 이벤트와 재접속에 쓸 SSE ID가 실린다.
+단일 Agent 서버는 로컬 사용자 `user:demo`의 요청을 `assistant`에 전달한다. `respond`는 새 사용자 메시지의 저장과 응답 run 예약을 한 트랜잭션으로 처리한다. 대화 스트림의 SSE ID는 재접속에 쓴다. 특정 요청의 결과만 필요하면 [`respond_run`](../components/streaming.mdx)을 사용한다.
 
 **Rust**
 

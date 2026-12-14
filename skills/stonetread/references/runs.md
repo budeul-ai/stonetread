@@ -28,7 +28,7 @@ In shared rooms the application decides who can read the room, who authored each
 
 Authorize the thread on the server and supply the authenticated actor.
 
-- For a single-agent AG-UI request use `respond`. With AG-UI 1.0 and no cursor the response tracks the requested run. Rust also exposes `respond_run`.
+- Use `respond_run` to follow one POST, even without a protocol version. Match the route to `threadId` and retry with the same `runId` and body. `respond` selects this path for AG-UI 1.0 without a cursor.
 - For multiple screens following the same conversation use `respond_thread`. For a separate long-lived subscription, open it before submitting work. Resume from the last processed SSE event ID.
 - For explicit plans use `dispatch_agui` with a Rust routing function or a Python `plans` dictionary keyed by message ID. Use `receive` to accept input when the app selects responders.
 

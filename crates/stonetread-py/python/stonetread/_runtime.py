@@ -740,9 +740,15 @@ class Runtime:
     # ---- methods ----
 
     async def respond(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str, after: int | None = None) -> ResponseStream:
-        """Atomically accept input and reserve work for new messages, then open the response stream."""
+        """Use the request stream for AG-UI 1.0 without a cursor and the thread stream otherwise."""
         body = dict(request) if isinstance(request, Mapping) else request
         native = await self._rt().respond(thread, agent, body, by, after)
+        return ResponseStream(native)
+
+    async def respond_run(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str) -> ResponseStream:
+        """Stream this request's runId. Reuse the same IDs and body to replay a committed request."""
+        body = dict(request) if isinstance(request, Mapping) else request
+        native = await self._rt().respond(thread, agent, body, by, stream="run")
         return ResponseStream(native)
 
     async def worker_status(self) -> WorkerStatus:
@@ -756,7 +762,7 @@ class Runtime:
     async def respond_thread(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str, after: int | None = None) -> ResponseStream:
         """Accept the request and stream the whole conversation through idle."""
         body = dict(request) if isinstance(request, Mapping) else request
-        native = await self._rt().respond(thread, agent, body, by, after, True)
+        native = await self._rt().respond(thread, agent, body, by, after, stream="thread")
         return ResponseStream(native)
 
     async def prune_history(self, *, inactive_grants_before: datetime | None = None, completed_model_calls_before: datetime | None = None, max_rows: int = 1000) -> int:

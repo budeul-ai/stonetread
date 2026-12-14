@@ -702,6 +702,10 @@ rust = "crates/stonetread/tests/runtime.rs::a_deleted_thread_is_told_once_and_dr
 python = "crates/stonetread-py/tests/test_respond.py::test_respond_replay_reads_the_same_committed_response"
 rust = "crates/stonetread/tests/respond.rs::a_request_with_nothing_new_starts_no_run_and_still_gets_a_stream"
 
+[[pair]]
+python = "crates/stonetread-py/tests/test_respond.py::test_respond_run_replays_only_the_requested_unversioned_post"
+rust = "crates/stonetread/tests/sdk_response.rs::replay_after_pruning_restores_only_the_requested_runs_material"
+
 [[rust_only]]
 rust = "crates/stonetread/tests/example_client_tools.rs::the_client_tool_clock_does_not_run_while_an_interrupt_is_open"
 why = "moves the clock (feature testing)"

@@ -114,7 +114,7 @@ from ._records import (
     ToolCall,
     Usage,
 )
-from ._runtime import SSE_HEADERS, Runtime, Stream
+from ._runtime import SSE_HEADERS, ResponseStream, Runtime, Stream
 from ._tool import tool
 
 __all__ = [
@@ -170,6 +170,7 @@ __all__ = [
     "RecentRuns",
     "RememberNotOfferedError",
     "RememberOffer",
+    "ResponseStream",
     "RunHandle",
     "RunNotFoundError",
     "RunRef",

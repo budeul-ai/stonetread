@@ -29,7 +29,10 @@ def test_callables_keep_their_signatures_and_invalid_hooks_are_rejected(tmp_path
     program = tmp_path / "tool_types.py"
     program.write_text(
         "from typing import assert_type\n"
-        "from stonetread import Agent, Answer, Approval, Author, PendingQuestion, PermissionInfo, Runtime, Skill, tool\n"
+        "from stonetread import Agent, Answer, Approval, Author, PendingQuestion, PermissionInfo, ResponseStream, Runtime, Skill, tool\n"
+        "async def stream(rt: Runtime) -> None:\n"
+        "    assert_type(await rt.respond_run('t', 'a', {}, by='user:1'), ResponseStream)\n"
+        "    await rt.respond_run('t', 'a', {}, by='user:1', after=0)  # type: ignore[call-arg]\n"
         "def may_answer(question: PendingQuestion, answer: Answer, by: Author) -> bool:\n"
         "    return by.name is not None\n"
         "Runtime(may_answer=may_answer, require_declared_permissions=True)\n"

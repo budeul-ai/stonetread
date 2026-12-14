@@ -69,7 +69,9 @@ assert first.message_seq == retry.message_seq
 
 | 작업 | Rust | Python |
 | --- | --- | --- |
-| 단일 agent에 입력 접수 후 응답 구독 | `respond(&thread, key, &request, &user, after)` | `respond(thread, key, request, by=user, after=after)` |
+| 단일 요청의 응답만 구독 | `respond_run(&thread, key, &request, &user)` | `respond_run(thread, key, request, by=user)` |
+| 대화 전체를 유휴 상태까지 구독 | `respond_thread(&thread, key, &request, &user, after)` | `respond_thread(thread, key, request, by=user, after=after)` |
+| [응답 범위 자동 선택](../components/streaming.mdx) | `respond(&thread, key, &request, &user, after)` | `respond(thread, key, request, by=user, after=after)` |
 | 구독 없이 응답 하나 예약 | `accept_agui(&thread, key, &request, &user)` | `accept_agui(thread, key, request, by=user)` |
 | 새 메시지마다 계획 예약 | `dispatch_agui(&thread, &request, &user, route)` | `dispatch_agui(thread, request, by=user, plans=plans)` |
 | 앱에서 응답할 agent를 선택 | `receive(&thread, &request, &user)` | `receive(thread, request, by=user)` |

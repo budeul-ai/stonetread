@@ -50,7 +50,7 @@ async def events(thread: str, request: Request, after: int | None = None) -> Str
 
 [전체 코드](../../examples/handbook/python/streaming-server.py)
 
-단일 agent에 새 메시지를 보내는 `await runtime.respond(...)`는 이미 열린 구독을 반환한다. 반환된 스트림을 호출한 loop에서 읽거나 SSE로 변환하고 닫는다. [HTTP 서버에 붙이기](../examples/server.md) · [원자적 접수](runtime.md#respond의-입력-접수와-run-예약)
+`await runtime.respond_run(...)`은 요청 하나, `respond_thread(...)`는 대화 전체의 `ResponseStream`을 반환한다. `respond(...)`의 [자동 선택 기준](../components/streaming.mdx)은 Rust와 같다. 호출한 loop에서 스트림을 읽거나 SSE로 변환하고 닫는다. [HTTP 서버에 붙이기](../examples/server.md) · [원자적 접수](runtime.md#respond의-입력-접수와-run-예약)
 
 ## 콜백과 수명
 
