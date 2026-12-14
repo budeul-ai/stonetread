@@ -18,6 +18,8 @@ Rust SDK와 Python 패키지를 함께 배포하는 첫 버전이다. 게시 여
 
 ### 설치와 지원 범위
 
+- Codex·Claude Code·Cursor에서 [StoneTread 코딩 스킬](skills/stonetread/SKILL.md)을 설치해
+  Rust·Python 개발 지침과 API 키 없이 실행하는 승인·거절 예제를 함께 사용할 수 있다.
 - [Rust](crates/README.md)는 1.100 이상을 사용한다. 애플리케이션의 진입점은 `stonetread`다.
   MySQL이 기본 기능이고 MCP와 OpenAI Responses는 선택 기능이다.
 - [Python](crates/stonetread-py/README.md)은 CPython 3.14 이상을 사용한다.

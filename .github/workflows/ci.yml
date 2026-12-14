@@ -196,6 +196,15 @@ jobs:
           STONETREAD_REQUIRE_MYSQL: "1"
       # pytest's test_stubs.py also runs strict mypy on the package and stubtest on the wheel.
       - run: .venv/bin/python -m mypy tests
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.python == '3.14'
+        with:
+          node-version: "22"
+      - name: Install the coding skill and run both approval examples
+        if: matrix.python == '3.14'
+        run: .venv/bin/python -I ../../scripts/check-skill.py
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
       - name: Run the room-booking application tests against the installed wheel
         if: matrix.python == '3.14'
         run: |

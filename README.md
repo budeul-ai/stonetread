@@ -26,6 +26,24 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 [첫 앱의 전체 코드](docs/examples/quickstart.md) · [Python 바인딩](docs/design/python-bindings.md) · [변경 기록](CHANGELOG.md) · [배포 절차](docs/development/release.md)
 
+## 코딩 에이전트에서 사용하기
+
+Codex, Claude Code, Cursor 등에서 StoneTread 앱을 개발할 때 프로젝트 루트에서
+[코딩 스킬](skills/stonetread/SKILL.md)을 설치할 수 있다. SDK는 위의 언어별 명령으로 따로 추가한다.
+저장소 기본 브랜치에 스킬이 포함된 뒤에는 다음 명령을 사용한다.
+
+```sh
+npx skills add budeul-ai/stonetread
+```
+
+`GH_HOST`가 GitHub Enterprise를 가리키면 `npx skills add https://github.com/budeul-ai/stonetread --skill stonetread`를 사용한다.
+로컬 체크아웃을 사용할 때는 앱 프로젝트에서 `npx skills add ../stonetread/skills/stonetread`를 실행한다.
+설치 후 Codex에서는 다음과 같이 요청할 수 있다.
+
+> $stonetread Python으로 팀 노트를 저장하는 도구를 만들어 줘. 같은 대화에서만 동의를 기억하고, 승인과 거절을 API 키 없이 테스트해 줘.
+
+앱이 실행 중에 읽는 `Skill`은 [Skill과 SkillToolset](docs/components/skills.mdx)에서 다룬다.
+
 ## 기능별 안내
 
 | 만들려는 것 | 시작하는 곳 |

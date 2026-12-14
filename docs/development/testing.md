@@ -15,6 +15,19 @@
 `full`은 로컬 검증용이다. [CI](../../.github/workflows/ci.yml)는 Python 여러 버전, 독립 예제와 의존성 등도 검사한다.
 단일 시나리오를 재현할 때는 `cargo test --locked -p stonetread-engine --test loop_unknown`처럼 직접 실행할 수 있다.
 
+## 코딩 에이전트용 스킬
+
+[배포용 스킬](../../skills/stonetread/SKILL.md)이나 도구 승인 예제를 수정했을 때는 Node.js 22.20 이상, Rust 1.100 이상과 CPython 3.14 이상을 준비한다. 저장소 루트에서 실행한다.
+
+```sh
+uv run --locked --project crates/stonetread-py python -I scripts/check-skill.py
+```
+
+[검사 스크립트](../../scripts/check-skill.py)는 임시 프로젝트에서 고정 버전의 `npx skills`로 저장소를 설치한다. 기본 탐색 결과가 `stonetread` 하나인지, Codex·Cursor와 Claude Code용 사본이 원본과 같은지 검사한 뒤 Rust·Python 승인 예제에서 도구 실행과 동의 저장 횟수를 확인한다. 실제 모델이나 DB는 사용하지 않는다. CI에서는 CPython 3.14에 설치한 wheel로 같은 검사를 실행한다.
+
+저장소에서 사용하는 `qwencloud-api`는 `metadata.internal`로 기본 목록에서 제외한다.
+이 스킬까지 점검하려면 `INSTALL_INTERNAL_SKILLS=1 npx skills add . --list`를 사용한다.
+
 ## 전용 MySQL
 
 테스트가 데이터베이스를 만들고 삭제한다. **테스트 전용 서버**의 URL을 데이터베이스 이름 없이 지정한다.

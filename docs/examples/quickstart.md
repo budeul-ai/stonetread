@@ -40,6 +40,27 @@ Python wheel 대상은 Linux x86_64(glibc 2.28 이상)와 macOS 11 이상 arm64�
 위의 StoneTread 설치 명령을 각각 `cargo add stonetread --path ../stonetread/crates/stonetread` 또는
 `uv add ../stonetread/crates/stonetread-py`로 바꾼다.
 
+## 코딩 에이전트에 StoneTread 스킬 설치하기 {#coding-skill}
+
+Codex, Claude Code, Cursor 등으로 작업한다면 앱 프로젝트 디렉터리에서 다음 명령을 실행한다.
+설치할 에이전트를 선택하고 프로젝트에 추가한다.
+
+```sh
+npx skills add budeul-ai/stonetread
+```
+
+- 특정 스킬만 지정할 때는 `--skill stonetread`를 붙인다. Codex만 선택하려면 `-a codex`를 붙인다.
+- `GH_HOST`가 다른 호스트를 가리킬 때는 `npx skills add https://github.com/budeul-ai/stonetread --skill stonetread`를 사용한다.
+- 로컬 체크아웃에서 설치하려면 `npx skills add ../stonetread/skills/stonetread`를 사용한다.
+- 이 명령은 개발 지침과 예제를 제공한다. 앱의 Rust·Python 의존성은 위의 프로젝트 준비 단계에서 추가한다.
+
+예를 들어 Codex에서 다음과 같이 요청해 본다.
+
+> $stonetread Rust로 노트 저장 도구를 추가하고, 승인을 거절하면 저장되지 않는지 테스트해 줘.
+
+스킬에 포함된 Rust와 Python 예제는 외부 API 호출 없이 사용자의 선택에 따라 도구의 실제 실행 횟수와 저장된 동의 수를 확인한다.
+앱의 Agent가 업무 중에 읽을 지침을 등록하려면 [Skill과 SkillToolset](../components/skills.mdx)을 참고한다.
+
 ## 답을 기다려 받기
 
 Rust는 `src/main.rs`에 저장한 뒤 `cargo run`을, Python은 `main.py`에 저장한 뒤 `uv run python main.py`를 실행한다. 두 프로그램 모두 `서울은 맑고 12도입니다.`를 출력한다.
