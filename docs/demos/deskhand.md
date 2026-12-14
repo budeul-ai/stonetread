@@ -105,6 +105,12 @@ if let Some(url) = &self.config.carrier_url {
 | `carrier__book_pickup` | ops | MCP. 계정의 주인(`user:sam`)이 승인한다 |
 | `ask_user`, `read_skill`, `read_skill_file` | | 프레임워크의 도구 |
 
+Deskhand는 Runtime gate를 등록한다. `support`가 분실 배송 안내문을 읽으려면 먼저
+`read_skill(name="shipping-faq")`로 배송 FAQ를 활성화한 뒤
+`read_skill_file(name="shipping-faq", path="references/lost-parcel.md")`를 호출한다.
+환불 정책 `refund-policy`만 읽은 상태에서는 배송 FAQ의 파일을 열 수 없다.
+[Skill 읽기 승인](../components/skills.mdx)
+
 시나리오는 `POST /admin/flags/{이름}`으로 `app_flags`를 바꿔 다음 조건을 제어한다.
 
 `ops_broken`,

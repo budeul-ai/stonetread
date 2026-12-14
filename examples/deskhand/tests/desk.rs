@@ -540,12 +540,12 @@ async fn only_the_requester_may_send_the_screens_result() -> anyhow::Result<()> 
 #[tokio::test]
 async fn support_reads_the_refund_policy_lazily() -> anyhow::Result<()> {
     let shop = Shop::memory();
+    let file = json!({"name": "shipping-faq", "path": "references/lost-parcel.md"});
     let model = ScriptedProvider::new()
         .then_call("read_skill", json!({"name": "refund-policy"}))
-        .then_call(
-            "read_skill_file",
-            json!({"name": "shipping-faq", "path": "references/lost-parcel.md"}),
-        )
+        .then_call("read_skill_file", file.clone())
+        .then_call("read_skill", json!({"name": "shipping-faq"}))
+        .then_call("read_skill_file", file)
         .then_text("Policy read.");
     let runtime = desk(&model, &shop).await?;
     let t = thread(&shop, &["user:alice"]).await;
@@ -569,12 +569,19 @@ async fn support_reads_the_refund_policy_lazily() -> anyhow::Result<()> {
             .iter()
             .any(|m| m.text().contains("Change of mind"))
     );
+    // With Deskhand's runtime gate, reading the refund policy cannot activate the FAQ.
+    let last = |i: usize| requests[i].messages().last().unwrap().text();
+    assert!(last(2).contains("read_skill first"));
+    assert!(last(3).contains("references/lost-parcel.md"));
+    // "counts as lost" is in both the FAQ body and the file. Check the file's own text.
+    let heading = "Suggested answer for a lost parcel";
     assert!(
-        requests[2]
+        !requests[3]
             .messages()
             .iter()
-            .any(|m| m.text().contains("counts as lost"))
+            .any(|m| m.text().contains(heading))
     );
+    assert!(last(4).contains(heading));
     model.assert_done();
     runtime.shutdown().await;
     Ok(())
