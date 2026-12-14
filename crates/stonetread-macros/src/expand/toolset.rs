@@ -254,6 +254,7 @@ impl Group {
             let value = a.policy();
             quote!(.approval(#value))
         });
+        let sdk = super::sdk_crate();
         let preserve = preserve.then(|| quote!(.preserve_names()));
         let target_value = Ident::new("__stonetread_target", Span::mixed_site());
         let read_target = target
@@ -267,10 +268,10 @@ impl Group {
 
             /// Bind this service's tools to one shared instance.
             #[must_use]
-            pub fn into_group(self) -> ::stonetread::ToolGroup {
+            pub fn into_group(self) -> ::#sdk::ToolGroup {
                 #read_target
                 let #service = ::std::sync::Arc::new(self);
-                ::stonetread::ToolGroup::new(#name, #description, ::std::vec![#(#members),*])
+                ::#sdk::ToolGroup::new(#name, #description, ::std::vec![#(#members),*])
                     #approval
                     #preserve
                     #with_target
@@ -278,7 +279,7 @@ impl Group {
 
             /// Extract the individual tools with their group metadata.
             #[must_use]
-            pub fn into_tools(self) -> ::std::vec::Vec<::stonetread::Tool> {
+            pub fn into_tools(self) -> ::std::vec::Vec<::#sdk::Tool> {
                 self.into_group().into_tools()
             }
         })

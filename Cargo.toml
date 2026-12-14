@@ -19,18 +19,19 @@ edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
 repository = "https://github.com/budeul-ai/stonetread"
-publish = false
+homepage = "https://budeul-ai.github.io/stonetread/"
+publish = ["crates-io"]
 
 [workspace.dependencies]
 # ---- internal ----
-stonetread = { path = "crates/stonetread" }
-stonetread-core = { path = "crates/stonetread-core" }
-stonetread-macros = { path = "crates/stonetread-macros" }
-stonetread-mcp = { path = "crates/stonetread-mcp" }
-stonetread-model-provider = { path = "crates/stonetread-model-provider" }
-stonetread-engine = { path = "crates/stonetread-engine" }
-stonetread-store = { path = "crates/stonetread-store" }
-stonetread-agui = { path = "crates/stonetread-agui" }
+stonetread = { path = "crates/stonetread", version = "=0.1.0" }
+stonetread-core = { path = "crates/stonetread-core", version = "=0.1.0" }
+stonetread-macros = { path = "crates/stonetread-macros", version = "=0.1.0" }
+stonetread-mcp = { path = "crates/stonetread-mcp", version = "=0.1.0" }
+stonetread-model-provider = { path = "crates/stonetread-model-provider", version = "=0.1.0" }
+stonetread-engine = { path = "crates/stonetread-engine", version = "=0.1.0" }
+stonetread-store = { path = "crates/stonetread-store", version = "=0.1.0" }
+stonetread-agui = { path = "crates/stonetread-agui", version = "=0.1.0" }
 
 # ---- protocol ----
 ag-ui = { version = "1.0.0", default-features = false }
@@ -88,6 +89,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 ] }
 
 # ---- macros (stonetread-macros) ----
+proc-macro-crate = "3.5.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = "2.0.119"

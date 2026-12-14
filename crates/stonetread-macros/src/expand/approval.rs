@@ -29,6 +29,7 @@ impl Approval {
     }
 
     pub(super) fn parse(tokens: TokenStream) -> syn::Result<Self> {
+        let sdk = super::sdk_crate();
         let mut key = None;
         let mut methods = TokenStream::new();
         let mut seen = HashSet::new();
@@ -61,8 +62,8 @@ impl Approval {
                 "upto" => {
                     let literal: LitStr = meta.value()?.parse()?;
                     match literal.value().as_str() {
-                        "thread" => quote!(.upto(::stonetread::Remember::Thread)),
-                        "always" => quote!(.upto(::stonetread::Remember::Always)),
+                        "thread" => quote!(.upto(::#sdk::Remember::Thread)),
+                        "always" => quote!(.upto(::#sdk::Remember::Always)),
                         _ => return Err(Error::new_spanned(literal, "expected thread or always")),
                     }
                 }
@@ -91,8 +92,9 @@ impl Approval {
     }
 
     pub(super) fn policy(&self) -> TokenStream {
+        let sdk = super::sdk_crate();
         let methods = &self.methods;
-        quote!(::stonetread::Approval::new() #methods)
+        quote!(::#sdk::Approval::new() #methods)
     }
 
     pub(super) fn tool(&self, named: Option<&[Parameter]>) -> syn::Result<TokenStream> {

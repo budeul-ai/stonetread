@@ -15,6 +15,17 @@ use syn::{
     Token, Type, Visibility,
 };
 
+// Cargo permits renaming the SDK dependency. Inside the SDK itself (and in the
+// expansion tests), use its existing `extern crate self as stonetread` path.
+fn sdk_crate() -> Ident {
+    match proc_macro_crate::crate_name("stonetread") {
+        Ok(proc_macro_crate::FoundCrate::Name(name)) => {
+            syn::parse_str(&name).unwrap_or_else(|_| Ident::new_raw(&name, Span::call_site()))
+        }
+        _ => format_ident!("stonetread"),
+    }
+}
+
 /// Where a developer goes when a type is not one `#[tool]` describes.
 const FUNCTION_HINT: &str = "write the tool with `Tool::builder(name).description(text).input_schema(schema).function(f)` and its schema by hand";
 
@@ -65,6 +76,7 @@ fn stays_outside(attr: &Attribute) -> bool {
 /// `#[tool]` on `item` with the options `attr`.
 pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let options = parse_options(attr)?;
+    let sdk = sdk_crate();
     let mut body: ItemFn = syn::parse2(item)?;
     let ToolBinding {
         definition,
@@ -98,7 +110,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         #original_item
         #(#outer_attrs)*
         #[must_use]
-        #vis fn #name() -> ::stonetread::Tool {
+        #vis fn #name() -> ::#sdk::Tool {
             #inner_item
             #expression
         }
@@ -178,6 +190,7 @@ fn bind(
         .filter(|parameter| parameter.required)
         .map(|parameter| parameter.name.unraw().to_string());
 
+    let sdk = sdk_crate();
     // Locals of the generated code: hygienic, so they never meet the application's names.
     let cx = Ident::new(
         if takes_cx || !data.is_empty() {
@@ -211,7 +224,7 @@ fn bind(
     let dependencies = data.iter().map(|ty| quote! { .requires_data::<#ty>() });
     let injected = data
         .iter()
-        .map(|ty| quote! { ::stonetread::Data::<#ty>::from_context(&#cx)? });
+        .map(|ty| quote! { ::#sdk::Data::<#ty>::from_context(&#cx)? });
     let passed = parameters.iter().map(|parameter| {
         let field = &parameter.name;
         quote! { #args.#field }
@@ -227,7 +240,7 @@ fn bind(
         );
         Some(quote! {
             if !(#all_finite) {
-                return ::core::result::Result::Err(::stonetread::ToolError::new(#refused));
+                return ::core::result::Result::Err(::#sdk::ToolError::new(#refused));
             }
         })
     });
@@ -235,7 +248,7 @@ fn bind(
     // The result type must be one a tool returns: `ToolReturn::into_output`, spanned at the
     // return type, is the one place a wrong type is reported.
     let into_output = quote_spanned! { output.span()=>
-        .map(::stonetread::__private::ToolReturn::into_output)
+        .map(::#sdk::__private::ToolReturn::into_output)
     };
 
     let approval = options
@@ -250,12 +263,12 @@ fn bind(
         |path| quote_spanned! { path.span()=> ::core::option::Option::Some(#path) },
     );
     let (args_type, model_inputs) = if let Some(ty) = &input {
-        (quote!(::stonetread::Input<#ty>), quote!(#args))
+        (quote!(::#sdk::Input<#ty>), quote!(#args))
     } else {
         (quote!(#args_name), quote!(#(#passed),*))
     };
     let invoke = quote! {
-        move |#cx: ::stonetread::ToolContext, #args: #args_type| {
+        move |#cx: ::#sdk::ToolContext, #args: #args_type| {
             #clone_service
             async move {
                 #body_name(#receiver #passed_cx #(#injected,)* #model_inputs).await #into_output
@@ -265,6 +278,7 @@ fn bind(
     let (definition, binding) = if input.is_some() {
         (TokenStream::new(), quote!(.input_function(#gate, #invoke)))
     } else {
+        let serde_path = format!("::{sdk}::__private::serde");
         (
             quote! {
                 #(#cfg_attrs)*
@@ -272,10 +286,10 @@ fn bind(
                 #[derive(
                     ::core::fmt::Debug,
                     ::core::clone::Clone,
-                    ::stonetread::__private::serde::Deserialize,
+                    ::#sdk::__private::serde::Deserialize,
                 )]
                 #[serde(
-                    crate = "::stonetread::__private::serde",
+                    crate = #serde_path,
                     deny_unknown_fields,
                     expecting = "an object with the tool's arguments"
                 )]
@@ -284,7 +298,7 @@ fn bind(
                 }
             },
             quote! {
-                .input_schema(::stonetread::__private::serde_json::json!({
+                .input_schema(::#sdk::__private::serde_json::json!({
                     "type": "object",
                     "properties": { #(#properties),* },
                     "required": [ #(#required),* ],
@@ -302,7 +316,7 @@ fn bind(
         )
     };
     let expression = quote! {
-        ::stonetread::Tool::builder(#tool_name)
+        ::#sdk::Tool::builder(#tool_name)
             .description(#description)
             #binding
             #(#dependencies)*
