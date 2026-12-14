@@ -13,7 +13,7 @@ if [[ $OPERATION != publish || $GITHUB_EVENT_NAME != workflow_dispatch ||
 fi
 test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
 git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-for workflow in ci docs; do
+for workflow in ci docs compatibility; do
     conclusion=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow.yml/runs" \
         -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 \
         --jq '.workflow_runs[0].conclusion')

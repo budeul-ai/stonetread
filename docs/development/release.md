@@ -14,12 +14,14 @@
 | Python | 플랫폼별 3.14 ABI3, 3.14t 전용, 3.15 ABI3·ABI3T 겸용. 마지막 파일을 3.15와 3.15t 양쪽에서 설치한다. |
 
 `Cargo.toml`의 `workspace.package.version`이 두 SDK의 버전이다. Python은 Maturin이 버전을
-읽는다. Cargo가 패키지 사이의 게시 순서를 계산한다. 정식 버전은 `X.Y.Z`, 태그는 `vX.Y.Z`를 쓴다.
+읽는다. Cargo가 각 묶음에서 의존성 순서대로 게시한다. 정식 버전은 `X.Y.Z`, 태그는 `vX.Y.Z`를 쓴다.
 [Cargo 워크스페이스 게시](https://doc.rust-lang.org/cargo/commands/cargo-publish.html) ·
 [uv 빌드와 게시](https://docs.astral.sh/uv/guides/package/) ·
 [Maturin](https://www.maturin.rs/bindings.html)
 
 ### 0.1.x 변경 기준
+
+[API 검사](../../.github/workflows/compatibility.yml)는 PR과 main에서 `v0.1.0` 태그의 소스를 꺼내 Rust 공개 항목을 `cargo-semver-checks`로, Python 공개 모듈·재노출 이름·네이티브 스텁을 Griffe로 대조한다. 첫 태그 전에는 후보 자체로 두 도구의 실행만 검증한다. 동작과 기본값은 아래 테스트로 확인한다.
 
 - 패치 릴리스에서는 공개 Rust API, Python import와 스텁, 기본 기능, 최소 도구 버전과 지원 플랫폼의 호환성을 확인한다.
   호환성을 깨는 변경은 영향과 전환 방법을 정리하고 0.2.0에서 검토한다.
@@ -36,7 +38,7 @@
    `examples/team-interop`의 Cargo.lock도 갱신한다. Python 의존성이 바뀌면 바인딩과 예제의 `uv lock`을 실행한다.
 2. [변경 기록](../../CHANGELOG.md)과 설치 예제를 검토한다. Rust 최소 버전은 1.100이고
    개발·릴리스 도구는 [rust-toolchain.toml](../../rust-toolchain.toml)에 고정한다.
-   CI는 최소 버전과 고정 버전을 따로 검사한다. uv 버전을 바꿀 때는 CI와 Release의 실행 파일 체크섬을 함께 갱신한다.
+   CI는 최소 버전과 고정 버전을 따로 검사한다. uv 버전을 바꿀 때는 CI·API compatibility·Release의 실행 파일 체크섬을 함께 갱신한다.
 3. [전용 MySQL](testing.md)을 준비해 `./scripts/check full`을 실행한다. `cargo deny --locked check`,
    `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --exclude stonetread-py --all-features --no-deps`,
    문서 빌드와 링크 검사까지 확인한다.
@@ -101,12 +103,14 @@ uv publish --dry-run --trusted-publishing never --no-attestations --publish-url 
 
 ## 공개를 승인한 경우
 
-1. `main`에 포함된 후보 커밋의 CI와 Docs가 성공했는지 확인한다. 해당 커밋의 보호된
+1. `main`에 포함된 후보 커밋의 CI·Docs·API compatibility가 성공했는지 확인한다. 해당 커밋의 보호된
    `vX.Y.Z` 태그를 검토한다. 워크플로가 태그나 GitHub Release를 생성하지 않는다.
 2. 해당 태그에서 Release를 수동 실행하고 `operation=publish`, `confirm=vX.Y.Z`를 선택한다.
-   [게시 조건 검사](../../scripts/release/authorize.sh)가 커밋과 두 검사 결과를 다시 확인한다.
-3. `crates-io` 검토자는 확인한 소스와 패키지 목록을 검토한다. 게시 작업은 자격 증명을 받기 전에
-   다시 패키징해 검사한 파일과 대조한다. 토큰이 전달되는 Cargo 명령에서는 검증 빌드를 반복하지 않는다.
+   [게시 조건 검사](../../scripts/release/authorize.sh)가 커밋과 세 검사 결과를 다시 확인한다.
+3. `crates-io` 검토자는 소스와 여덟 파일의 체크섬을 확인한다. [게시 작업](../../scripts/release/publish_crates.py)은
+   각 묶음을 다시 패키징해 검증본과 대조하고 `cargo publish --no-verify`에만 토큰을 전달한다.
+   0.1.0은 [신규 패키지 제한](https://crates.io/docs/rate-limits)에 따라 다섯 개를 게시하고 610초마다 하나씩 더 올린다.
+   중간에 실패하면 같은 실행에서 실패한 작업만 재시도한다. 이미 게시한 버전의 SHA-256이 다르거나 회수된 상태면 중단한다.
    Rust 성공 후 `pypi` 검토자는 일곱 파일과 체크섬을 확인한다. uv가 검증한 배포물을 그대로 올린다.
 4. 게시된 버전을 각 레지스트리에서 새 환경에 설치해 [첫 실행](../examples/quickstart.md)을 확인하고
    공개 기록을 남긴다. 두 레지스트리의 업로드는 하나의 트랜잭션으로 처리되지 않는다.

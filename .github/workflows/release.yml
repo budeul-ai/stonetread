@@ -74,6 +74,7 @@ jobs:
         run: |
           cargo fetch --locked --target x86_64-unknown-linux-gnu
           python3 scripts/release/verify.py rust target/package/tmp-crate
+          sha256sum target/package/tmp-crate/*.crate >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-packages
@@ -176,12 +177,6 @@ jobs:
         with:
           name: rust-packages
           path: verified
-      - name: Compare the new packages to the tested archives before authentication
-        run: |
-          cargo package --workspace --exclude stonetread-py --locked --no-verify
-          for crate in verified/*.crate; do
-            cmp "$crate" "target/package/${crate##*/}"
-          done
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
         if: github.ref_name != 'v0.1.0'
@@ -190,9 +185,7 @@ jobs:
       - name: Publish the Rust workspace
         env:
           CARGO_REGISTRY_TOKEN: ${{ github.ref_name == 'v0.1.0' && secrets.CRATES_IO_BOOTSTRAP_TOKEN || steps.auth.outputs.token }}
-        run: |
-          test -n "$CARGO_REGISTRY_TOKEN"
-          cargo publish --workspace --exclude stonetread-py --locked --no-verify
+        run: python3 scripts/release/publish_crates.py
 
   pypi:
     if: inputs.operation == 'publish' && github.repository == 'budeul-ai/stonetread' && github.ref_type == 'tag'

@@ -144,17 +144,8 @@ def inspect_member(name, content):
         f"Unwanted file: {name}",
     )
     check(
-        not any(
-            marker in content
-            for marker in (
-                b"/Users/",
-                b"/home/",
-                b"/.codex/",
-                b"-----BEGIN PRIVATE KEY-----",
-                b"-----BEGIN OPENSSH PRIVATE KEY-----",
-                b"-----BEGIN RSA PRIVATE KEY-----",
-            )
-        ),
+        not any(path in content for path in (b"/Users/", b"/home/", b"/.codex/"))
+        and not re.search(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----", content),
         f"Review local paths or private key material in {name}",
     )
 
