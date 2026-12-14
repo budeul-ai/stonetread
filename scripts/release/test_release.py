@@ -1,6 +1,8 @@
 """Exercise publication guards offline. No network, credentials, or real refs."""
 
 import hashlib
+import io
+import json
 import os
 import subprocess
 import tempfile
@@ -9,6 +11,7 @@ from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
+import check_registries
 import publish_crates as crates
 import verify
 
@@ -20,10 +23,9 @@ class AuthorizationTests(unittest.TestCase):
         self.bin = Path(tmp.name)
         self.env = {
             "PATH": str(self.bin) + os.pathsep + os.defpath,
-            "OPERATION": "publish",
-            "CONFIRM": "v0.1.0",
+            "GITHUB_OUTPUT": str(self.bin / "output"),
             "GITHUB_REPOSITORY": "budeul-ai/stonetread",
-            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_EVENT_NAME": "push",
             "GITHUB_REF": "refs/tags/v0.1.0",
             "GITHUB_REF_PROTECTED": "true",
             "GITHUB_SHA": "a" * 40,
@@ -65,17 +67,25 @@ esac""",
 
     def test_verification_does_not_require_a_tag_or_registry_access(self):
         self.stub("gh", "exit 1")
-        self.assertTrue(self.authorize(OPERATION="verify", GITHUB_REF="refs/heads/feature", CONFIRM=""))
+        for ref in ["refs/heads/feature", "refs/tags/v0.1.0"]:
+            self.assertTrue(self.authorize(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=ref))
+            self.assertFalse((self.bin / "output").exists())
 
-    def test_confirmed_protected_tag_and_successful_checks(self):
+    def test_protected_tag_push_with_successful_checks_enables_publishing(self):
         self.assertTrue(self.authorize())
+        self.assertEqual((self.bin / "output").read_text(), "publish=true\n")
+
+    def test_tag_can_arrive_while_main_checks_are_running(self):
+        self.stub("sleep", 'touch "$GITHUB_OUTPUT.waited"')
+        self.stub("gh", 'if test -f "$GITHUB_OUTPUT.waited"; then echo success; else echo in_progress; fi')
+        self.assertTrue(self.authorize())
+        self.assertTrue((self.bin / "output.waited").exists())
+        self.assertEqual((self.bin / "output").read_text(), "publish=true\n")
 
     def test_each_missing_condition_blocks_publication(self):
         for change in [
-            {"OPERATION": "upload"},
-            {"CONFIRM": ""},
-            {"CONFIRM": "v0.1.1"},
-            {"GITHUB_EVENT_NAME": "push"},
+            {"GITHUB_EVENT_NAME": "pull_request"},
+            {"GITHUB_EVENT_NAME": "release"},
             {"GITHUB_REPOSITORY": "fork/stonetread"},
             {"GITHUB_REF_PROTECTED": "false"},
             {"GITHUB_REF": "refs/heads/v0.1.0"},
@@ -88,6 +98,7 @@ esac""",
         ]:
             with self.subTest(change=change):
                 self.assertFalse(self.authorize(**change))
+                self.assertFalse((self.bin / "output").exists())
 
     def test_cannot_verify_an_unknown_ci_state(self):
         self.stub("gh", "exit 1")
@@ -141,6 +152,42 @@ class CratePublishingTests(unittest.TestCase):
                 existing.return_value = {"cksum": digest, "yanked": yanked}
                 with self.assertRaisesRegex(SystemExit, "Conflicting release"):
                     crates.pending(Path(tmp), "0.1.0")
+
+
+class RegistryChecks(unittest.TestCase):
+    @patch.object(check_registries, "urlopen")
+    def test_wait_for_all_python_files_and_reject_conflicts(self, get):
+        files = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(7):
+                name = f"artifact-{i}"
+                (Path(tmp) / name).write_bytes(name.encode())
+                files.append({
+                    "filename": name,
+                    "digests": {"sha256": hashlib.sha256(name.encode()).hexdigest()},
+                    "yanked": False,
+                })
+
+            def matches(rows):
+                get.return_value = io.BytesIO(json.dumps({"urls": rows}).encode())
+                return check_registries.pypi_matches(Path(tmp), "0.1.0")
+
+            self.assertTrue(matches(files))
+            self.assertFalse(matches(files[:-1]))
+            for change in [{"yanked": True}, {"filename": "unverified"}, {"digests": {"sha256": "changed"}}]:
+                with self.assertRaisesRegex(SystemExit, "Unexpected PyPI artifact"):
+                    matches([files[0] | change, *files[1:]])
+
+    @patch.object(subprocess, "run")
+    def test_registry_consumer_cannot_fall_back_to_local_sources(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            verify.rust_consumer(app, "0.1.0")
+            manifest = verify.read_toml(app / "Cargo.toml")
+            self.assertNotIn("patch", manifest)
+            self.assertEqual(manifest["dependencies"]["st"]["version"], "=0.1.0")
+            self.assertNotIn("path", manifest["dependencies"]["st"])
+            self.assertEqual(run.call_args.args[0], ["cargo", "run"])
 
 
 class ArchiveTests(unittest.TestCase):

@@ -104,11 +104,15 @@ def rust(directory):
                     check((crate / "migrations" / sql.name).read_bytes() == sql.read_bytes(), sql.name)
             patches.append(f'{name} = {{ path = "{folder}" }}')
 
-        # No path back to the checkout. Exercise registry manifests and the renamed SDK.
-        (app / "src").mkdir()
-        shutil.copyfile(Path(__file__).with_name("consumer.rs"), app / "src/main.rs")
-        (app / "Cargo.toml").write_text(
-            f"""[package]
+        rust_consumer(app, release, patches)
+
+
+def rust_consumer(app, release, patches=None):
+    # The same application runs before upload from extracted archives and after upload from crates.io.
+    (app / "src").mkdir()
+    shutil.copyfile(Path(__file__).with_name("consumer.rs"), app / "src/main.rs")
+    (app / "Cargo.toml").write_text(
+        f"""[package]
 name = "consumer"
 version = "0.0.0"
 edition = "2024"
@@ -120,17 +124,17 @@ tokio = {{ version = "1", features = ["macros", "rt-multi-thread"] }}
 
 [features]
 default = ["st/default"]
-
-[patch.crates-io]
 """
-            + "\n".join(patches)
-            + "\n"
-        )
-        env = os.environ.copy()
-        env["RUSTUP_TOOLCHAIN"] = read_toml(ROOT / "rust-toolchain.toml")["toolchain"]["channel"]
-        for flags in (["--no-default-features"], [], ["--features", "st/mcp,st/openai-responses"]):
-            print(f"Testing {release} {flags or 'default'}", flush=True)
-            subprocess.run(["cargo", "run", "--offline", *flags], cwd=app, env=env, check=True)
+        + ("\n[patch.crates-io]\n" + "\n".join(patches) + "\n" if patches else "")
+    )
+    env = os.environ.copy()
+    env["RUSTUP_TOOLCHAIN"] = read_toml(ROOT / "rust-toolchain.toml")["toolchain"]["channel"]
+    if not patches:
+        subprocess.run(["cargo", "run"], cwd=app, env=env, check=True)
+        return
+    for flags in (["--no-default-features"], [], ["--features", "st/mcp,st/openai-responses"]):
+        print(f"Testing {release} {flags or 'default'}", flush=True)
+        subprocess.run(["cargo", "run", "--offline", *flags], cwd=app, env=env, check=True)
 
 
 def inspect_member(name, content):

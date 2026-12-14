@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
-# Verify is always read-only. Publishing is only valid for a reviewed tag on main.
+# Manual runs verify artifacts. Only a tag push may authorize the publishing jobs.
 set -euo pipefail
-tag="v${1:?expected the validated workspace version}"
-if [[ $OPERATION == verify ]]; then
+if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+    echo "Manual verification only"
     exit 0
 fi
-if [[ $OPERATION != publish || $GITHUB_EVENT_NAME != workflow_dispatch ||
-    $GITHUB_REPOSITORY != budeul-ai/stonetread || $GITHUB_REF_PROTECTED != true ||
-    $GITHUB_REF != "refs/tags/$tag" || $CONFIRM != "$tag" ]]; then
-    echo "Publishing requires a protected $tag tag and matching confirmation in budeul-ai/stonetread" >&2
+tag="v${1:?expected the validated workspace version}"
+if [[ $GITHUB_EVENT_NAME != push || $GITHUB_REPOSITORY != budeul-ai/stonetread ||
+    $GITHUB_REF_PROTECTED != true || $GITHUB_REF != "refs/tags/$tag" ]]; then
+    echo "Publishing requires the protected $tag tag in budeul-ai/stonetread" >&2
     exit 1
 fi
 test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
 git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+# A maintainer can tag the merge while main's checks are still running.
 for workflow in ci docs compatibility; do
-    conclusion=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow.yml/runs" \
-        -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 \
-        --jq '.workflow_runs[0].conclusion')
-    if [[ $conclusion != success ]]; then
-        echo "No successful $workflow run on main for $GITHUB_SHA (latest: $conclusion)" >&2
-        exit 1
-    fi
+    while true; do
+        state=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 \
+            --jq '.workflow_runs[0] | .conclusion // .status // "missing"')
+        case "$state" in
+            success) break ;;
+            queued|pending|in_progress|requested|waiting) ;;
+            missing) if (( SECONDS >= 90 )); then echo "Missing $workflow run on main" >&2; exit 1; fi ;;
+            *) echo "$workflow on main for $GITHUB_SHA did not pass ($state)" >&2; exit 1 ;;
+        esac
+        if (( SECONDS >= 2400 )); then echo "Timed out waiting for main" >&2; exit 1; fi
+        echo "Waiting for $workflow on main ($state)"
+        sleep 15
+    done
 done
+echo "publish=true" >> "$GITHUB_OUTPUT"
