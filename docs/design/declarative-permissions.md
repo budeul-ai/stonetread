@@ -5,9 +5,7 @@ description: 도구 실행 권한, 승인 응답자, 사용자 동의와 외부 
 
 # 선언형 Permission 정책과 인증 책임
 
-**1~4단계 구현됨**
-
-이 문서는 [승인 규칙](permissions.md)과 [공개 API](../components/permissions.mdx)를 확장하는 방법을 설명한다. 구현은 [도구 선언](#phase-1) → [MCP 연결](#phase-2) → [정책 목록과 엄격 모드](#phase-3) → [Skill 승인](#phase-4) 순으로 진행한다.
+v0.1.0에서 [네 단계](#phases)를 모두 구현했다. [앱에서 선언하기](../components/permissions.mdx) · [엔진의 판정 규칙](permissions.md)
 
 ## 한눈에
 
@@ -24,15 +22,12 @@ description: 도구 실행 권한, 승인 응답자, 사용자 동의와 외부 
 
 **선언은 기존 `PermissionDecision`으로 변환한다.** 선언 평가 코드는 Rust core에 한 번만 구현하고, 재개하거나 재시도할 때도 같은 코드로 다시 평가한다. Python은 선언값과 검증한 인자를 넘긴다. 질문 저장, 답변 처리, 재개, 동의 조회와 철회는 기존 경로를 사용한다.
 
-| 하려는 일 | 변경 전 | 구현 후 |
-| --- | --- | --- |
-| 로컬 도구의 승인을 기억하기 | `gate` 함수 작성 | `#[tool(approval(remember))]` |
-| 이 대화까지만 허용하기 | 앱이 `may_answer`에서 넓은 답을 거절 | 질문에 `upto`를 담고 화면과 서버가 함께 적용 |
-| 저장소별로 승인받기 | 함수에서 키 조립 | `remember = "github.push.v1:{repo}"` |
-| 여러 도구에 같은 기본값 쓰기 | 각 메서드에 반복 | 로컬 그룹의 `approval`, 원격 도구의 `ToolsetPolicy` |
-| 사용자별 외부 계정 연결하기 | 앱마다 빌더로 변환 | `McpToolsetConfig`와 앱의 자격 증명 콜백 |
-| 선언 누락 찾기 | 개별 코드 검토 | `Agent::permissions()`와 엄격 모드 |
-| Skill 본문 읽기 전에 묻기 | 지원하지 않음 | `Skill::approval` |
+| 필요한 판단 | 사용할 API |
+| --- | --- |
+| 도구를 실행하기 전에 묻고, 허용한 범위에서 동의 재사용 | `Approval` |
+| 검증한 호출 인자에 따라 허용·승인·거절 선택 | Tool `gate` |
+| 호출자가 지금도 조직 권한을 가지고 있는지 검사 | Runtime `gate` |
+| 외부 계정 연결과 도구별 규칙을 데이터로 관리 | `McpToolsetConfig` + `ToolsetPolicy` |
 
 ## 결정한 값 {#decisions}
 
@@ -436,75 +431,25 @@ Runtime gate도 `read_skill`에 승인을 요구할 수 있다. 입력 질문은
 
 ## 6. 구현 단계 {#phases}
 
-네 단계는 앞 단계의 결과를 이어받는다. 현재 동작은 [Permission 설계](permissions.md), [공개 API](api.md)와 컴포넌트 문서에서 확인할 수 있다. 아래 경로는 `crates/` 기준이다.
-
 ### 1단계. Approval과 도구 선언 {#phase-1}
 
-**상태 · 구현됨** · [동작 규칙](#approval)
-
-| 바꿀 곳 | 작업 |
-| --- | --- |
-| `stonetread-core/src/gate.rs`, `tool.rs`, `tool/group.rs`, `agent.rs` | `Approval`, 키 생성·검사, `RememberOffer.upto`와 `allows`, `PermissionDecision::upto`, 명시·상속 구분과 `check_for_attempt` 평가 |
-| `stonetread-core/src/store.rs`, `stonetread-store/src/rules.rs`, `stonetread-engine/src/questions.rs` | Store A4, `judge_answer`와 `check_remember`가 제안 상한을 확인 |
-| `stonetread-macros/src/expand.rs`, `expand/toolset.rs`, `stonetread/src/lib.rs` | 매크로 옵션, 그룹 기본값, Rust 공개 타입과 prelude |
-| `stonetread-agui/src/wire.rs`, `snapshot.rs`, `stonetread-py` | AG-UI 제안, Python `Approval`·데코레이터·저수준 API·질문 변환 |
-
-**확인할 동작**
-
-- `tool_macro`, `toolset_macro`, `tool_arguments`에서 잘못된 옵션과 인자 이름, 공개·비공개 기본값, 타입별 키, 불법 문자·길이 초과, 그룹 상속과 멤버 우선순위를 검증한다.
-- `loop_gates`, `loop_grants`에서 같은 대화 재사용, 다른 대화 재질문, 독립 실행 격리, 요청자 없는 호출과 서로 다른 두 제안을 확인한다. `always`를 쓰는 기존 테스트와 예제에는 상한을 명시한다.
-- `answers`와 Store 공통 `input`·`grants`·`standalone`에서 직접 답변과 `receive`, 범위 초과 시 전체 미기록, 허용한 `always`의 저장, 만료 및 동시 응답을 검증한다.
-- `loop_recheck`와 `loop_unknown`에서 승인 대기 중 키·상한 변경과 재실행을 확인한다. [정책 축소 표](#narrowing)의 두 경우는 원래 호출, 저장된 Grant, 다음 대화까지 각각 검증한다.
-- AG-UI의 최초 interrupt·재접속·스냅샷에서 동일한 선택지를 확인한다. Python `test_tool_authorization.py`와 `test_tool_decorator.py`에서 제안 상한과 비공개 기본값 처리를 검증한다. [지문 검증 기준](#invariants)을 적용한다.
-- [Permission](../components/permissions.mdx), [Tool](../components/tools.mdx), [AG-UI 출력](output.md), [저장 규칙](storage.md)과 양쪽 SDK 예제를 갱신한다.
+**구현됨** · [`Approval`과 `upto`](#approval)를 Rust·Python과 AG-UI에서 공유한다. 상한을 넘은 답은 저장 전에 거절한다.
 
 ### 2단계. Toolset 정책과 MCP 연결 {#phase-2}
 
-**상태 · 구현됨** · [동작 규칙](#toolset-policy)
-
-| 바꿀 곳 | 작업 |
-| --- | --- |
-| `stonetread-core/src/toolset.rs`, `agent.rs` | 인자를 받는 gate와 `Arc` 위임, `ToolsetPolicy` 평가, `ToolsetSnapshot`의 소유자·정책 지문·목록 상태 |
-| `stonetread-mcp/src/toolset.rs`, `stonetread/src/testing/toolset.rs`, `stonetread-engine/tests/support/toolset.rs` | 연결 설정과 검증, `policy` 빌더, 테스트용 구현 |
-| `stonetread-engine/src/assemble.rs`, `assemble/prepare.rs`, `tools/authorization.rs`, `tools/step.rs`, `recheck.rs` | 검증된 인자 전달, 인계 시 대상 대조, 호출별 재검사 |
-| `stonetread-py/src/toolset.rs`와 관련 콜백 | `gate(tool, arguments, ctx)`, `policy=`, `McpToolset.from_config` |
-
-**확인할 동작**
-
-- 이름·힌트·기본 규칙 순서, 멤버별 키, 중복·목록 밖 이름·gate 동시 지정 오류, 누락 경고, 오래된 목록에서 힌트 무시를 검증한다.
-- 정책 및 연결 설정의 JSON 왕복, 직접 빌더와 설정에서 만든 도구의 목록·질문·호출 일치, `validate`와 `build`의 공통 오류, 계정 없는 자격 증명 함수 거절을 확인한다.
-- `listing`, `failures`, `engine_failures`, `test_mcp_credentials.py`에서 같은 연결의 토큰 갱신, 다른 연결로의 동의 격리, 연결 해제, 401·403 및 Python의 동일한 검사를 확인한다.
-- `loop_takeovers`, `loop_recheck`에서 새 run·인계·승인 재개를 구분한다. 계정과 소유자 변경, 정책 완화, 대기 중인 호출, 관련 없는 도구의 변경을 각각 검증한다.
-- [MCP](../components/mcp.mdx)와 [Skill·Toolset 설계](skills-and-toolsets.md)에 연결 ID와 토큰 조회 예제를 반영한다.
+**구현됨** · [연결별 정책](#toolset-policy)을 적용한다. 다른 계정이나 연결 대상으로 이전 동의가 넘어가지 않는다.
 
 ### 3단계. 정책 목록과 엄격 모드 {#phase-3}
 
-**상태 · 구현됨** · [동작 규칙](#visibility)
-
-- `stonetread-core/src/agent.rs`와 `toolset.rs`에 정책 조회와 `Arc` 위임을 추가한다. `stonetread/src/builder.rs`와 `stonetread-engine/src/assemble.rs`에서 `check_tool_data`와 같은 시점에 선언 누락을 확인한다. Python도 같은 조회와 설정을 제공한다.
-- 로컬·그룹·원격·사용자 gate의 분류, 공유 키의 후보 전체, 템플릿 역매칭, 고정·동적 Agent의 오류, 인계 시 스냅샷에 없는 새 도구 제외를 검증한다. [Agent](../components/agents.mdx)에 엄격 모드와 목록의 한계를 설명한다.
+**구현됨** · [`Agent::permissions()`](#visibility)로 선언을 조회하고 [엄격 모드](#strict)에서 미선언 도구를 차단한다.
 
 ### 4단계. Skill 읽기 승인 {#phase-4}
 
-**상태 · 구현됨** · [동작 규칙](#skill-approval)
-
-- `stonetread-core/src/skill.rs`와 `agent.rs`에 승인·내용 고정·개정 ID와 목록 표시를 추가한다. 엔진의 `tools.rs`, `tools/step.rs`, `tools/authorization.rs`, `skills.rs`, `assemble.rs`, `assemble/prepare.rs`, `tools/execution.rs`와 `recheck.rs`에서 읽기 승인, 파일 접근, 활성화 복원과 버전을 확인한다. Python Skill에도 같은 설정을 제공한다.
-- `loop_skills`, `loop_takeovers`, `subagents`, `test_skill_toolset.py`에서 직접 선택·미리 싣기·모델 읽기, 거절 시 내용 미반환, 다음 단계의 도구 노출, 승인 전 파일 읽기 거절, 도구 없는 Skill, 자식 실행을 검증한다.
-- 다른 run의 동의 재사용, `pin_content`에 따른 재질문, 대기·인계 중 승인 선언·본문·첨부·개정 변경, Runtime gate만 요구한 승인, 동일 버전의 활성화 복원을 구분한다. [Skill](../components/skills.mdx)과 [Skill·Toolset 설계](skills-and-toolsets.md)를 갱신한다.
+**구현됨** · [Skill 승인](#skill-approval)은 본문을 읽고 도구를 노출하기 전에 적용한다. 고정한 버전이 바뀌면 다시 묻는다.
 
 ### 단계별 검증 {#verification}
 
-저장소 루트의 `docs/development/testing.md`를 따른다. 변경한 공개 사용법은 `examples/handbook`의 Rust·Python 예제로 실행한다. Python 공개 API 변경 시 `_native.pyi`, `tests/parity.toml`, `tests/test_stubs.py`를 함께 수정한다.
-
-| 범위 | 실행할 명령 |
-| --- | --- |
-| 모든 구현 단계 | `./scripts/check fast`, `./scripts/check engine`과 변경한 SDK 통합 테스트 |
-| 승인·질문 저장·인계 | worktree별 프로젝트명과 포트를 갖는 전용 MySQL에서 `./scripts/check engine`, `./scripts/check store` |
-| Python 공개 API | `./scripts/check python` |
-| AG-UI 전달 | `./scripts/check agui` |
-| 문서와 내부 링크 | `pnpm -C docs build` |
-
-통과·실패·`ignored`·`SKIPPED` 수와 미실행 범위를 구분해 기록한다.
+`loop_gates`·`loop_grants`·`loop_recheck`는 판정과 재검사를, `answers`와 Store 공통 테스트는 범위 초과 시 입력 전체의 미기록을 확인한다. SDK의 `tool_macro`·`toolset_macro`와 Python의 `test_tool_authorization.py`·`test_tool_decorator.py`에서 선언을 대조한다. 실행 명령은 저장소의 `docs/development/testing.md`에 있다.
 
 ## 7. 보존할 동작 {#invariants}
 

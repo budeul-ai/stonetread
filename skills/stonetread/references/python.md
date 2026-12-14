@@ -6,7 +6,7 @@ Install and import `stonetread`. The repository's `stonetread-py` crate builds t
 
 For a fresh project run `uv init --python 3.14 note-agent` and `cd note-agent`. Copy [approval.py](../assets/approval.py) to `approval.py`. Keep the existing package manager and lockfile when integrating into an app.
 
-Choose one SDK source. Once 0.1 is available on PyPI use `uv add "stonetread>=0.1,<0.2"`. With a local checkout use `uv add /path/to/stonetread/crates/stonetread-py`. Building from source requires Rust 1.100+ and native build tools.
+Run `uv add "stonetread>=0.1,<0.2"`. With a local checkout use `uv add /path/to/stonetread/crates/stonetread-py`. Building from source requires Rust 1.100+ and native build tools.
 
 ```sh
 uv run python approval.py approve

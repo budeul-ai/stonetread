@@ -6,7 +6,7 @@ Use the public `stonetread` crate. `use stonetread::prelude::*;` brings in `Agen
 
 Use Rust 1.100 or newer for the 0.1 SDK. Start a fresh binary with `cargo new note-agent` and `cd note-agent`. Copy [approval.rs](../assets/approval.rs) to `src/main.rs`. Use a scratch project for an existing application so its entrypoint stays intact.
 
-Choose one SDK source. Once 0.1 is available on crates.io, add `cargo add stonetread@0.1 --no-default-features`. With a local checkout use `cargo add stonetread --path /path/to/stonetread/crates/stonetread --no-default-features`. Point the path at the SDK crate directory.
+Run `cargo add stonetread@0.1 --no-default-features`. With a local checkout use `cargo add stonetread --path /path/to/stonetread/crates/stonetread --no-default-features`. Point the path at the SDK crate directory.
 
 ```sh
 cargo add tokio@1 --features macros,rt-multi-thread

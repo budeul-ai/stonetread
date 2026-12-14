@@ -1,0 +1,11 @@
+name: Usage question
+description: Ask about an SDK call, example or documented behavior.
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What are you trying to do?
+      description: Include your SDK version and the example you tried. Remove private data and credentials.
+    validations:
+      required: true
