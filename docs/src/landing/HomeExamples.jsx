@@ -72,7 +72,7 @@ const patterns = [
     code: [
       excerpt(standalone, 'use stonetread::prelude::'),
       '',
-      excerpt(standalone, 'let key ='),
+      excerpt(standalone, 'let revision_id ='),
       excerpt(standalone, 'let reopened =', 'let result = reopened.wait')].join('\n'),
     path: '/components/runtime#독립-작업에-키를-부여하고-다시-열기'},
   {title: '마지막 이벤트부터 다시 구독하기', language: 'python', label: 'Python',

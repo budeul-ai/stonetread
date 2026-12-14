@@ -247,23 +247,12 @@ async def notices(start: RunStart) -> ContextAddition:
 
 [전체 코드](../../examples/handbook/python/app-project-memory.py)
 
-- source는 "이미 전했는지"를 기억하지 않고, 기억해서도 안 된다. 프레임워크가 같은 id를 다시 넣지
-  않는 것에 기댄다. `RecentRuns`도 같은 방식으로, 숨은 메시지가 이미 thread에 있는 run 요약을 뺀다.
-  다른 pod가 run을 인계받을 때는 source를 다시 부르지 않는다.
-- 숨은 메시지의 id는 Agent마다 따로 센다. 같은 thread의 두 Agent가 `notice-7`을 각자 한 번씩 받는다.
-- 공지를 지침으로 보내도 된다. 그때는 공지가 갱신되면 다음 run의 system 메시지가 달라져 모델 서버가 재사용할 수 있는 접두부가 짧아진다.
+같은 대화에서는 Agent마다 `notice-7`을 한 번 받는다. `ContextSource`가 중복 여부를 따로 저장할 필요는 없다. 워커가 인계받으면 처음 조립한 문맥을 쓰고 source를 다시 부르지 않는다. 자주 바뀌는 공지를 시스템 지침에 넣으면 모델이 재사용할 수 있는 접두부가 짧아진다.
 
 ## 구현에서 확인할 동작
 
-- **`RecentRuns`에 한도가 있어야 한다.** `limit`이 없으면 새 thread의 첫 run이 그 Agent의 run 요약을
-  모두 받는다.
-- **숨은 메시지의 자리와 범위가 정해져 있어야 한다.** thread의 끝(그 run이 답할 메시지 뒤)에 붙고,
-  프레임워크가 전한다고 표시한 user 메시지로 가고, 같은 id는 Agent마다 한 번이다.
-- **`summary`가 요청과 응답을 따로 준다.** 피드와 `RecentRuns`가 같은 run 요약을 쓴다.
-- **인계받은 run은 처음 조립한 지침으로 돈다.** 그래서 AgentResolver가 인계받을 때 다시 불려도 "지침은
-  run 동안 바뀌지 않는다"가 지켜진다. AgentResolver에서는 도구의 코드만 가져간다.
-- **숨은 메시지를 읽는 길(`stored_messages`).** "무엇을 알고 답했는지 볼 수 있다"가 말로 그치지 않는다.
-
+- `RecentRuns(threads=others, limit=20)`처럼 새 대화에 넘길 요약 수를 제한한다. 피드와 `RecentRuns`는 요청과 응답이 구분된 같은 요약을 읽는다.
+- `stored_messages`에서 숨은 공지가 사용자의 메시지 뒤에 한 번만 추가됐는지 확인한다.
 
 ## 대화 없이 위키 초안 만들기
 
@@ -272,11 +261,12 @@ async def notices(start: RunStart) -> ContextAddition:
 **Rust**
 
 ```rust
+let revision_id = "minutes-42-v1";
 let request = RunRequest::threadless("writer")
-    .run_id(key)
+    .run_id(revision_id)
     .message(Message::user("회의 원문: 금요일에 배포한다."));
 runtime.run(request.clone()).await?;
-let reopened = runtime.run_handle(&RunRef::threadless(key)).await?;
+let reopened = runtime.run_handle(&RunRef::threadless(revision_id)).await?;
 let result = reopened.wait().await?;
 ```
 
@@ -285,9 +275,10 @@ let result = reopened.wait().await?;
 **Python**
 
 ```python
+revision_id = "minutes-42-v1"
 source = [Message.user("회의 원문: 금요일에 배포한다.")]
-await runtime.run(agent="writer", threadless=True, run_id=key, messages=source)
-reopened = await runtime.run_handle(run_id=key)
+await runtime.run(agent="writer", threadless=True, run_id=revision_id, messages=source)
+reopened = await runtime.run_handle(run_id=revision_id)
 result = await reopened.wait()
 ```
 

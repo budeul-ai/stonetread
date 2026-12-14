@@ -63,7 +63,9 @@ assert first.message_seq == retry.message_seq
 
 ### 공개 답변 이어 읽기
 
-[공개 답변을 읽을 때](../components/messages.mdx)는 Rust에서 `runtime.read_output_page(&thread, cursor.as_ref(), 50).await?`, Python에서 `await runtime.read_output_page(thread, cursor, scan_limit=50)`을 호출한다. 첫 호출의 `cursor`는 `None`이다. 한 페이지를 처리한 뒤 그 페이지의 `cursor`를 저장한다. `cursor.has_more()`가 참이면 현재 구간을 이어 읽고, 거짓이면 같은 커서로 나중에 추가된 답변을 조회한다. 페이지 크기는 검사하는 메시지 순번의 수이므로 결과가 비어 있어도 다음 페이지가 있을 수 있다. `has_more()`로 run의 완료 여부를 판단할 수는 없다. 커서는 대화별로 관리하고 호출 권한은 호스트가 확인한다.
+[공개 답변](../components/messages.mdx)은 Rust의 `runtime.read_output_page(&thread, cursor.as_ref(), 50).await?` 또는 Python의 `await runtime.read_output_page(thread, cursor, scan_limit=50)`으로 읽는다.
+
+첫 커서는 `None`이다. 사용자의 대화 접근 권한을 확인한 뒤 페이지를 처리하고 대화별로 커서를 저장한다. `has_more()`가 참이면 결과가 비어 있어도 같은 구간을 계속 읽는다. 거짓이면 다음 조회 때 같은 커서로 새 답변을 읽는다. 실행 완료는 `run.wait()`로 확인한다.
 
 ### AG-UI 요청 받기
 
@@ -197,7 +199,17 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 
 ## Subagent
 
-Rust 전용이다. `Agent::builder(..).subagent(Subagent::new("researcher").description(..))`로 맡길 Agent를 등록하면 모델이 `delegate_task(agent, task)` 도구를 받는다. 맡은 일은 독립 실행 범위의 자식 run으로 돌고, 그 마지막 답이 도구 결과가 된다. `timeout`은 기한, `context(SubagentContext::Conversation)`은 부모 대화의 사본을 배경으로 넘긴다. `RunHandle::wait()`는 run이 자식만 기다리면 결과를 읽은 이어 가는 run의 결과를 돌려주고, Client Tool 결과나 승인, 입력도 기다리면 그 run의 결과를 바로 돌려준다. 앱은 `Runtime::subagent_runs(&thread)`로 맡긴 일과 자식의 `RunRef`를, `Runtime::run_messages(&run_ref)`로 자식의 메시지를 읽는다. `Runtime::thread_activity(&thread)`는 대화가 아직 일하는지(`ThreadActivity`)를 돌려준다. 자식이 도는 동안에는 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 도구는 `ToolContext::subagent_parent()`, resolver는 `RunStart::subagent_parent()`, observer는 `FinishedRun::parent()`로 부모를 안다. 설정은 `subagent_timeout`(기본 30분)과 `max_subagents_per_step`(기본 8)이다. [Subagent](subagents.md)
+부모 Agent에 `Subagent`를 등록하면 모델은 `delegate_task(agent, task)`로 작업을 맡길 수 있다. 자식은 독립 실행 범위에서 작업하고 마지막 답을 도구 결과로 돌려준다.
+
+| 작업 | Rust | Python |
+| --- | --- | --- |
+| 자식 등록 | `.subagent(Subagent::new("researcher").description("자료 조사"))` | `Agent(..., subagents=[Subagent("researcher", "자료 조사")])` |
+| 부모 대화 사본 전달 | `.context(SubagentContext::Conversation)` | `context="conversation"` |
+| 위임 내역 조회 | `runtime.subagent_runs(&thread).await?` | `await runtime.subagent_runs(thread)` |
+| 자식의 메시지 조회 | `runtime.run_messages(&run_ref).await?` | `await runtime.run_messages(run_ref)` |
+| 대화 상태 확인 | `runtime.thread_activity(&thread).await?` | `await runtime.thread_activity(thread)` |
+
+자식만 기다릴 때 `wait()`는 결과를 읽는 후속 run까지 따라간다. 승인이나 Client Tool 결과도 필요하면 현재 run의 결과를 반환한다. 자식이 작업 중이면 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 기본 제한은 자식당 30분(`subagent_timeout`), 단계당 8건(`max_subagents_per_step`)이다. [부모 추적과 복구](subagents.md)
 
 ## Message, RunHandle, Frame
 

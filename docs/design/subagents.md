@@ -6,7 +6,7 @@ Subagent는 한 Agent가 일의 일부를 다른 Agent에게 맡기고 그 결�
 
 ## 한눈에
 
-| 항목 | 첫 버전의 동작 |
+| 항목 | 동작 |
 | --- | --- |
 | 모델이 보는 것 | 도구 하나, `delegate_task(agent, task)`. 결과는 맡은 Agent의 마지막 답이다. |
 | 병렬 | 한 단계에서 `delegate_task`를 여러 번 부르면 자식들이 동시에 돈다. 부모는 모두 끝나야 다음 모델 요청으로 간다. |
@@ -95,11 +95,21 @@ let lead = Agent::builder("lead")
 
 같은 단계에 서버 도구와 `delegate_task`가 섞여 있으면 서버 도구는 그 단계에서 실행하고, `delegate_task`만 세워 둔다. 한 단계의 `delegate_task`가 `max_subagents_per_step`(기본 8)을 넘으면 넘는 호출은 실행하지 않고 "Not run: at most {n} sub-agents can be started in one step."으로 실패한다.
 
-부모 run은 Client Tool을 기다릴 때처럼 `succeeded`로 끝난다. 세워 둔 질문은 기다리는 질문이므로, 그것이 열려 있는 동안 그 Agent의 run은 그 대화에서 하나도 시작하지 않는다(O3). 사람이 그사이 새 메시지를 보내면 메시지는 저장되고 run은 줄을 선다. 같은 요청자의 줄 선 run이 있으면 그 run에 합쳐진다(R3). 마지막 결과(또는 마지막 만료)가 그 줄 선 run을 이어 가는 run으로 고르므로(C1), 그 run이 결과와 새 메시지를 함께 읽는다. 다른 Agent의 run은 자식이 도는 동안에도 시작한다.
+부모 run은 `succeeded`로 끝나고 자식의 결과를 기다리는 질문이 열린다. 이 대화에서 같은 Agent의 새 run은 대기한다(O3). 같은 요청자가 보낸 새 메시지는 대기 중인 run에 합쳐지고(R3), 마지막 자식의 결과나 만료가 그 run을 깨운다(C1). 다른 Agent는 계속 실행할 수 있다.
 
-`RunHandle::wait()`는 열린 기다림이 모두 자식일 때만 끝난 run에서 멈추지 않는다. 그때는 자식이 끝나기를 기다렸다가 그 결과를 읽는 이어 가는 run을 따라가고, 그 run의 결과를 돌려준다(병합된 run의 handle이 실행을 맡은 run을 따라가는 것과 같다). 같은 run이 호출자가 할 일(Client Tool 결과, 승인, 입력)도 기다리면 따라가지 않고 그 run의 결과를 바로 돌려준다. 세워 둔 호출이 멈춰 닫혔으면 결과는 `Outcome::Cancelled`다. 따라가는 동안 저장소가 실패(`STORE_FAILED`)하면 기다림을 끝내지 않고 다시 읽는다. `ThreadActivity`에 `subagents_pending`을 더해, 세워 둔 호출이 있는 대화는 한가하지 않은 것으로 본다. 그래서 `respond`의 응답 스트림은 자식이 도는 동안 닫히지 않는다.
+| 대기 상태 | `RunHandle::wait()`의 동작 |
+| --- | --- |
+| 자식만 대기 | 모든 자식의 결과를 읽는 후속 run까지 따라간다. 저장소 오류는 다시 읽는다. |
+| Client Tool 결과나 사람의 승인·입력도 대기 | 앱이 답할 수 있도록 현재 run의 결과를 반환한다. |
+| 대기 중인 위임 취소 | `Outcome::Cancelled`를 반환한다. |
 
-자식이 도는 동안 부모 run이 실패나 멈춤으로 끝나면(끝내기가 거절되어 실패로 다시 끝낼 때처럼) 끝내는 쓰기가 세워 둔 호출을 닫으므로(F6) 이어 갈 run이 없다. 그래서 엔진은 끝낸 뒤 그 run의 닫힌 `subagent` 질문의 자식만 멈춘다(아래 "부모의 중지"의 규칙으로). 그 run을 다시 멈추지는 않는다. 다시 멈추면 그 run을 잇는 run까지 멈추는데, 그 run은 사람의 새 메시지를 들고 있을 수 있다. 멈춤으로 끝난 run에는 멈춤을 한 번 더 적용한다. 멈춤의 유예 동안 도구가 올린 질문을 닫기 위해서다. 멈춤 요청을 받은 뒤 세운 호출이 닫힌 채 저장되면(SP3) 엔진은 자식을 접수하지 않고 run은 그대로 끝나며, `wait()`는 `Outcome::Cancelled`를 돌려준다. 끝내는 쓰기와 자식을 멈추는 일 사이에 프로세스가 죽으면 그 자식은 멈추지 않고 자기 한도까지 돈 뒤 끝나고, 결과는 버려진다(질문이 이미 닫혀 기한도 그 자식을 멈추지 않는다). 대화나 그 run을 멈추면 그때 닿는다.
+`ThreadActivity.subagents_pending`이 참인 동안 대화 스트림은 닫히지 않는다.
+
+**부모가 실패하거나 중단된 경우**
+
+- 종료 쓰기가 질문을 닫으면(F6) 엔진은 해당 질문의 자식만 중지한다. 새 메시지를 받은 후속 run은 유지한다. 취소 유예 중 열린 질문도 닫는다.
+- 취소 요청 뒤 위임이 닫힌 채 저장되면(SP3) 자식을 접수하지 않는다.
+- 종료 쓰기 후 자식 중지 전에 워커가 죽으면 자식은 자체 한도까지 실행될 수 있다. 이미 닫힌 질문으로 온 결과는 버린다. 대화나 해당 run을 중지하면 남은 자식에도 전달된다.
 
 ### 자식 run
 
@@ -229,16 +239,15 @@ let lead = Agent::builder("lead")
 
 화면은 `SUBAGENT_ERROR`의 `code`로 멈춤(`CANCELLED`)과 기한(`EXPIRED`)을 실패와 가른다. 글을 읽지 않아도 된다. 실패한 자식은 자기 오류 코드를 그대로 싣는다.
 
-AG-UI는 시작한 subagent를 `RUN_FINISHED` 전에 닫게 하고, 멈춘 subagent의 ID를 다음 run이 다시 여는 것을 허용한다. 그래서 부모 run은 `suspended`로 닫고 이어 가는 run이 같은 ID로 다시 연다. 다시 여는 것은 묻던 run을 잇는 첫 run뿐이다. 그 뒤의 run(이어 간 run이 또 이어질 때)은 다시 알리지 않는다. 자식은 실제로는 돌고 있으므로 `SUBAGENT_STARTED`와 `suspended`의 `metadata.stonetread.subagent`에 `{ "agent": 키, "runId": 자식 run ID, "state": "running" }`을 싣는다. 세워 두고 끝난 run은 `SUBAGENT_FINISHED(suspended)` 뒤에 `RUN_FINISHED`(기다리는 interrupt가 없으면 success)로 끝난다. 화면은 표시의 `state`로 자식이 아직 일하는 것을 안다. 독립 실행 범위의 부모에는 이벤트가 나가지 않는다(지금의 독립 실행과 같다).
+**대화 스트림.** 부모는 `SUBAGENT_FINISHED(suspended)`로 위임을 닫은 뒤 `RUN_FINISHED`를 보낸다. 실제 자식은 실행 중이다. 화면은 시작·중단 이벤트의 `metadata.stonetread.subagent`에서 `agent`, 자식 `runId`와 `state: "running"`을 읽는다. 첫 후속 run만 같은 ID로 위임을 다시 연다. 독립 실행 부모는 대화 이벤트를 내보내지 않는다.
 
-**멈춘 자식.** 세워 둔 호출의 질문이 멈춰 닫히고 그것을 알릴 run이 없으면(부모 run의 `cancel`, `cancel_thread`, `archive_thread`, `delete_thread`) 엔진은 그 순간 대화의 스트림에 run 밖의 소식으로 그 자식을 닫는다. 같은 ID의 `SUBAGENT_STARTED`, 이어서 `SUBAGENT_ERROR`다. AG-UI 층은 이것을 여느 소식처럼 짧은 자기 run으로 감싸고, 다른 run이 돌고 있으면 그 run 안에 넣는다. 소식은 질문을 닫은 트랜잭션의 plan이 쓰므로 멈춤과 함께 저장되거나 함께 저장되지 않는다. 묻던 run이 아직 도는 동안 닫혔으면(그 run이 세워 두던 단계에서 멈춤이 왔을 때) 그 소식은 run 안에서 `suspended`보다 먼저 나가게 되므로 쓰지 않는다. 대신 그 run을 끝내는 트랜잭션이 run의 닫힌 `subagent` 질문을 소식으로 넘기고(F6), 끝내는 plan이 `RUN_FINISHED` 뒤에 같은 두 이벤트를 쓴다. 그래서 호출마다 한 번씩 닫힌다. 기한이 지나거나 결과가 온 호출은 지금처럼 이어 가는 run이 알린다.
+**취소.** 질문을 닫고 후속 run이 없으면 같은 ID의 `SUBAGENT_STARTED`와 `SUBAGENT_ERROR`를 한 번씩 기록한다. 부모가 이미 종료됐다면 취소와 함께 저장한다. 부모가 아직 실행 중이면 `suspended`보다 먼저 취소가 보이지 않도록 부모의 종료 트랜잭션이 `RUN_FINISHED` 뒤에 두 이벤트를 쓴다(F6). 기한 만료와 정상 결과는 후속 run이 전달한다.
 
-**요청 하나의 응답.** 커서 없는 AG-UI 1.0 요청에 `respond`가 내는 응답(요청별 응답, [Runtime](runtime.md#respond의-입력-접수와-run-예약))은 일을 답까지 따라간다. 따라가는 run이 `succeeded`로 끝났고 서브에이전트만 기다리면 응답은 끝나지 않는다. 그 run의 `SUBAGENT_FINISHED(suspended)`를 내보내지 않고 들고 있다가, 같은 깨움으로 기다려 그 run을 잇는 run이 생기면 그 run의 이벤트로 이어 간다. 이어 가는 run이 들고 있던 자식을 다시 알리는 `SUBAGENT_STARTED`는 뺀다. 그래서 응답(화면에는 run 하나) 안에서 자식마다 한 번 시작하고 한 번 끝나고, `delegate_task`의 `TOOL_CALL_RESULT`와 답이 같은 응답에 이어진다. 위임이 사슬로 이어져도 같게 따라간다.
+**[요청별 응답](runtime.md#respond의-입력-접수와-run-예약).** 자식만 기다리면 `respond_run`은 `suspended`와 후속 run의 중복 시작 이벤트를 보류한다. 같은 응답 안에 자식의 시작·종료를 한 번씩 표시하고 `delegate_task` 결과와 부모의 답을 이어 보낸다.
 
 - 세워 둔 호출이 닫히고 이어 갈 run이 없으면(멈춤, 보관, 끝난 계획) 들고 있던 자식마다 `SUBAGENT_ERROR`(`code` = `CANCELLED`, 멈춤의 글)를 내고 `RUN_FINISHED`(outcome `cancelled`)로 끝난다.
 - 그 run이 Client Tool 결과, 승인, 입력도 기다리면 따라가지 않고 바로 끝난다. 들고 있던 `suspended`를 끝 프레임 앞에 낸다. 답을 보내는 다음 요청의 응답이 이어 가는 run을 따라간다.
-- 같은 요청을 나중에 다시 읽어도 응답은 그때 끝난 곳에서 끝난다. Client Tool 결과를 기다리며 끝난 run은 그 결과가 이미 왔더라도 이어 가는 run으로 넘어가지 않는다.
-- 나중에 기록에서 다시 만드는 응답(같은 요청을 다시 보낼 때)도 같고, 이벤트가 지워져 메시지를 복원하는 응답도 run마다 같은 길로 간다.
+- 재전송 때도 최초 응답이 끝난 곳에서 멈춘다. 이벤트가 정리됐거나 기다리던 Client Tool의 결과가 도착했더라도 같은 경계를 지킨다.
 
 **나중에 들어온 화면.** `join`의 따라잡기는 아직 일하는 자식(대화의 `pending`인 `subagent` 질문)을 모두 알린다. 대화에 도는 run이 없으면 따라잡기 run의 스냅숏 뒤에, 자식마다 살아 있는 이벤트와 같은 필드와 표시(`state: "running"`)의 `SUBAGENT_STARTED`와 `SUBAGENT_FINISHED(suspended)`를 넣는다. 호출을 세워 두는 run이 도는 중에 들어오면, 그 run의 되풀이가 이미 나간 `SUBAGENT_STARTED`를 다시 내므로 뒤이어 오는 `SUBAGENT_FINISHED(suspended)`가 맞는다. 그 run이 열어 두지 않은 자식(앞선 run이 세워 둔 것)은 따라잡기 run에 넣는다. 어느 쪽이든 나중에 이어 가는 run의 다시 알림도 맞는 스트림이다.
 
