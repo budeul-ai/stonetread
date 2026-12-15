@@ -66,7 +66,16 @@ async fn the_instructions_list_skills_and_the_body_comes_from_read_skill() {
     )
     .await;
     let requests = model.requests();
-    assert!(requests[0].instructions().contains("meeting-notes"));
+    assert!(
+        requests[0]
+            .instructions()
+            .contains("[inactive] meeting-notes")
+    );
+    assert!(
+        requests[1]
+            .instructions()
+            .contains("[active] meeting-notes")
+    );
     assert!(!requests[0].instructions().contains("다음 회의 셋으로"));
     assert!(mentions(&requests[1], "다음 회의 셋으로"));
     assert_eq!(model.remaining(), 0);
@@ -189,6 +198,16 @@ async fn a_picked_skill_is_in_that_runs_instructions_only() {
     .await;
     let requests = model.requests();
     assert!(requests[0].instructions().contains("다음 회의 셋으로"));
+    assert!(
+        requests[0]
+            .instructions()
+            .contains("[active] meeting-notes")
+    );
+    assert!(
+        requests[1]
+            .instructions()
+            .contains("[inactive] meeting-notes")
+    );
     assert!(!requests[1].instructions().contains("다음 회의 셋으로"));
     assert_eq!(texts(&requests[0])[0], "[user:minsu] 정리해 줘");
     assert_eq!(model.remaining(), 0);
@@ -518,6 +537,16 @@ async fn skill_toolset_opens_on_the_next_step_only_for_the_skill_read() {
         assert!(!tools.contains(&"ledger"));
         assert!(!tools.contains(&"offline__fetch"));
         assert_eq!(tools.contains(&"archive"), (3..=4).contains(&index));
+        let state = if (3..=4).contains(&index) {
+            "active"
+        } else {
+            "inactive"
+        };
+        assert!(
+            request
+                .instructions()
+                .contains(&format!("[{state}] meeting-notes"))
+        );
         assert_eq!(tools.contains(&"kb__find"), (3..=4).contains(&index));
     }
     assert_eq!(invoked.get(), 1);
@@ -580,6 +609,11 @@ async fn a_bound_tool_still_requires_approval_and_resumes_with_the_skill_active(
     assert!(!requests[0].tool_names().contains(&"send_mail"));
     assert!(requests[1].tool_names().contains(&"send_mail"));
     assert!(requests[2].tool_names().contains(&"send_mail"));
+    assert!(
+        requests[2]
+            .instructions()
+            .contains("[active] meeting-notes")
+    );
 }
 
 crate::both!(a_takeover_recovers_committed_reads_and_pins_the_original_binding);
@@ -1226,6 +1260,11 @@ async fn a_fresh_read_can_reuse_only_the_current_skill_key() {
         resolver.set(vec![make()]);
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
         let next = one_run(&h, &t, request()).await;
+        assert!(
+            model.requests()[2]
+                .instructions()
+                .contains("[inactive] meeting-notes")
+        );
         if pin && changed {
             let next = interrupts(&next).remove(0);
             assert_ne!(next.remember.unwrap().key, key);

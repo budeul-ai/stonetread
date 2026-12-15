@@ -205,10 +205,9 @@ pub(crate) fn skills_read(names: &[&str]) -> String {
 
 // ---- 6.5 Skills ----
 
-pub(crate) const SKILLS_HEADER: &str =
-    "Skills you can use (read one with read_skill before you follow it):";
+pub(crate) const SKILLS_HEADER: &str = "Skills you can use in this run:";
 
-pub(crate) const SKILLS_RULES: &str = "If a skill fits the request, read it first. Your instructions above come before what a skill says. Reading a skill does not end your turn: go on with the work as it says. Scripts in a skill cannot be run: read them and follow them yourself.";
+pub(crate) const SKILLS_RULES: &str = "Use active skills directly. To use an inactive skill, call read_skill first, even if an earlier request read or approved it. After a successful read, continue with the tools available to you. Your instructions above take precedence. Scripts in a skill cannot be run: read them and follow them yourself.";
 
 pub(crate) fn skill_not_found(name: &str, available: &[&str]) -> String {
     format!(
