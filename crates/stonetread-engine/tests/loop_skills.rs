@@ -607,6 +607,9 @@ async fn a_bound_tool_still_requires_approval_and_resumes_with_the_skill_active(
     assert_eq!(sent.get(), 1);
     let requests = model.requests();
     assert!(!requests[0].tool_names().contains(&"send_mail"));
+    assert!(requests[0].instructions().contains("enable tools missing"));
+    assert!(!requests[0].instructions().contains("send_mail"));
+    assert!(!requests[1].instructions().contains("enable tools missing"));
     assert!(requests[1].tool_names().contains(&"send_mail"));
     assert!(requests[2].tool_names().contains(&"send_mail"));
     assert!(

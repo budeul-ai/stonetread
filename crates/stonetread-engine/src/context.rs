@@ -11,7 +11,7 @@ use stonetread_core::{
 
 use crate::sentences::{
     APPROVAL_LINE, COMPACTION_PREFIX, CONTINUE, HIDDEN_PREFIX, NAME_PREFIX_LINE, NOT_RUN,
-    SKILLS_HEADER, SKILLS_RULES, SUBAGENT_LINE, answering,
+    SKILL_TOOLS, SKILLS_HEADER, SKILLS_RULES, SUBAGENT_LINE, answering,
 };
 
 /// What a request is built from, read after `begin_step` fixed the boundary.
@@ -227,13 +227,18 @@ fn system_text(input: &ContextInput<'_>, named: bool) -> String {
     if !listed.is_empty() {
         listed.sort_by(|a, b| a.name.cmp(&b.name));
         let mut list = vec![SKILLS_HEADER.to_owned()];
+        let mut hidden_tools = false;
         for skill in listed {
             let state = if input.table.skill_active(&skill.name, u64::MAX) {
                 "active"
             } else {
+                hidden_tools |= !skill.tools.is_empty() || !skill.toolsets.is_empty();
                 "inactive"
             };
             list.push(format!("- [{state}] {}: {}", skill.name, skill.description));
+        }
+        if hidden_tools {
+            list.push(SKILL_TOOLS.to_owned());
         }
         list.push(SKILLS_RULES.to_owned());
         parts.push(list.join("\n"));

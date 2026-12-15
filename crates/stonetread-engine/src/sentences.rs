@@ -207,7 +207,9 @@ pub(crate) fn skills_read(names: &[&str]) -> String {
 
 pub(crate) const SKILLS_HEADER: &str = "Skills you can use in this run:";
 
-pub(crate) const SKILLS_RULES: &str = "Use active skills directly. To use an inactive skill, call read_skill first, even if an earlier request read or approved it. After a successful read, continue with the tools available to you. Your instructions above take precedence. Scripts in a skill cannot be run: read them and follow them yourself.";
+pub(crate) const SKILL_TOOLS: &str = "An inactive skill can enable tools missing from this list. If the task needs one, call read_skill for the matching skill now, before reporting that the tool is unavailable. After a successful read, check the updated tools and complete the task.";
+
+pub(crate) const SKILLS_RULES: &str = "Use active skills directly. For an inactive skill, call read_skill first even if a previous request read or approved it. Respect a refusal. Follow your instructions above first. Scripts in a skill cannot be run: read them and follow them yourself.";
 
 pub(crate) fn skill_not_found(name: &str, available: &[&str]) -> String {
     format!(
