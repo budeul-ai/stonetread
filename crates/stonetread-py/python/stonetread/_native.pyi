@@ -486,6 +486,8 @@ class Agent:
         context_policy: ContextPolicy | None = None,
         output_speed: OutputSpeed | None = None,
         max_steps: int | None = None,
+        max_tool_calls: int | None = None,
+        tool_call_limits: dict[str, int] | None = None,
         read_messages_while_running: bool | None = None,
         subagents: Sequence[Subagent] | None = None,
         collaboration: Collaboration | None = None,
@@ -522,6 +524,10 @@ class Agent:
     def output_speed(self) -> OutputSpeed | None: ...
     @property
     def max_steps(self) -> int: ...
+    @property
+    def max_tool_calls(self) -> int | None: ...
+    @property
+    def tool_call_limits(self) -> dict[str, int]: ...
     @property
     def read_messages_while_running(self) -> bool: ...
 

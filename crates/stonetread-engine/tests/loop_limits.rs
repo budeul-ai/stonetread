@@ -778,6 +778,139 @@ async fn an_approved_calls_result_is_cut_to_the_agents_limit_like_any_other() {
 }
 
 #[tokio::test]
+async fn a_named_limit_distinguishes_toolsets_and_skips_excess_gates() {
+    let search = |name: &str| {
+        TestToolset::new(name, vec![toolset_tool("search", &[])])
+            .gate(|_, _, _| PermissionDecision::Open)
+    };
+    let local = search("local");
+    let remote = search("remote");
+    let a = agent("a")
+        .toolset(local.clone())
+        .toolset(remote.clone())
+        .tool_call_limit("remote__search", 1)
+        .build()
+        .unwrap();
+    let model = ScriptedProvider::new()
+        .then_call("remote__search", json!({}))
+        .then(Reply::call("remote__search", json!({})).and_call("local__search", json!({})))
+        .then_text("done");
+    let h = Harness::agents(1, one(&model, a)).await;
+    let t = thread("toolsets");
+    assert_eq!(ran(&h, ask(&t, "a")).await.text(), "done");
+    assert_eq!((local.calls().len(), remote.calls().len()), (1, 1));
+    assert_eq!(
+        calls_named(&h, &t, "remote__search").await[1].status,
+        ToolCallStatus::Denied
+    );
+    model.assert_done();
+}
+
+#[test]
+fn agent_tool_limits_validate_names_and_positive_counts() {
+    assert!(agent("a").max_tool_calls(0).build().is_err());
+    assert!(agent("a").tool_call_limit("search", 0).build().is_err());
+    assert!(agent("a").tool_call_limit("not valid", 1).build().is_err());
+    let configured = agent("a")
+        .max_tool_calls(5)
+        .tool_call_limit("kb__search", 2)
+        .build()
+        .unwrap();
+    assert_eq!(configured.max_tool_calls(), Some(5));
+    assert_eq!(configured.tool_call_limits()["kb__search"], 2);
+}
+
+crate::both!(tool_limits_follow_model_order_across_parallel_calls);
+async fn tool_limits_follow_model_order_across_parallel_calls(backend: Backend) {
+    use ToolCallStatus::{Denied, Succeeded};
+    let (search, searches) = counting("search");
+    let (read, reads) = counting("read");
+    let model = ScriptedProvider::new()
+        .then(
+            Reply::call("search", json!({}))
+                .and_call("search", json!({}))
+                .and_call("read", json!({}))
+                .and_call("read", json!({})),
+        )
+        .then_text("summary")
+        .then_call("search", json!({}))
+        .then_text("new request");
+    let agent = agent("a")
+        .tools([search, read])
+        .max_tool_calls(3)
+        .tool_call_limit("search", 1)
+        .build()
+        .unwrap();
+    let Some(h) = Harness::agents_on(backend, 1, Parts::new(&model).agent(agent)).await else {
+        return;
+    };
+    let t = thread("parallel-limits");
+    assert_eq!(ran(&h, ask(&t, "a")).await.text(), "summary");
+    assert_eq!((searches.get(), reads.get()), (1, 1));
+    let calls = h.calls(&t).await;
+    assert_eq!(
+        calls.iter().map(|c| c.status).collect::<Vec<_>>(),
+        [Succeeded, Denied, Succeeded, Denied]
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|c| c.status == Denied)
+            .all(|c| c.started_at.is_none() && c.allowed_by.is_none())
+    );
+    assert_eq!(
+        results(&model.requests()[1])
+            .iter()
+            .filter(|(_, result)| result.contains("Tool call limit"))
+            .count(),
+        2
+    );
+    assert_eq!(ran(&h, ask(&t, "a")).await.text(), "new request");
+    assert_eq!(searches.get(), 2);
+    model.assert_done();
+}
+
+crate::both!(tool_limits_count_approval_once_and_do_not_reopen_a_question);
+async fn tool_limits_count_approval_once_and_do_not_reopen_a_question(backend: Backend) {
+    let (save, saves) = counting("save");
+    let (read, reads) = counting("read");
+    let model = ScriptedProvider::new()
+        .then_call("save", json!({}))
+        .then(Reply::call("read", json!({})).and_call("save", json!({})))
+        .then_text("finished");
+    let a = agent("a")
+        .tool(save.approval())
+        .tool(read)
+        .tool_call_limit("save", 1)
+        .max_tool_calls(2)
+        .build()
+        .unwrap();
+    let Some(h) = Harness::agents_on(backend, 1, Parts::new(&model).agent(a)).await else {
+        return;
+    };
+    let t = thread("approved-limits");
+    let me = person("requester");
+    let first = ran(&h, ask(&t, "a").requested_by(me.clone())).await;
+    let next = h
+        .a()
+        .engine
+        .answer(
+            &t,
+            vec![Answer::approve(first.pending_questions[0].id.clone())],
+            &me,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.wait().await.unwrap().text(), "finished");
+    assert_eq!((saves.get(), reads.get()), (1, 1));
+    assert_eq!(
+        calls_named(&h, &t, "save").await[1].status,
+        ToolCallStatus::Denied
+    );
+    model.assert_done();
+}
+
+#[tokio::test]
 async fn an_approved_continuation_uses_the_operations_remaining_model_calls() {
     let (tool, _) = counting("count");
     let model = ScriptedProvider::new()

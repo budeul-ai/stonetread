@@ -2,6 +2,7 @@
 
 mod permissions;
 use permissions::{PyPermissionInfo, PyRememberInfo};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use pyo3::exceptions::PyTypeError;
@@ -356,6 +357,7 @@ impl PyAgent {
     #[pyo3(signature = (
         key, *, name=None, model, params=None, instructions=None, tools=None, toolsets=None,
         skills=None, skill_tools=None, context_sources=None, context_policy=None, output_speed=None, max_steps=None,
+        max_tool_calls=None, tool_call_limits=None,
         read_messages_while_running=None, subagents=None, collaboration=None, background_agent=None
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -374,6 +376,8 @@ impl PyAgent {
         context_policy: Option<&PyContextPolicy>,
         output_speed: Option<&PyOutputSpeed>,
         #[pyo3(from_py_with = crate::convert::numeric)] max_steps: Option<u32>,
+        #[pyo3(from_py_with = convert::numeric)] max_tool_calls: Option<u32>,
+        tool_call_limits: Option<&Bound<'_, PyDict>>,
         read_messages_while_running: Option<bool>,
         subagents: Option<&Bound<'_, PyAny>>,
         collaboration: Option<&PyCollaboration>,
@@ -457,6 +461,15 @@ impl PyAgent {
         }
         if let Some(steps) = max_steps {
             builder = builder.max_steps(steps);
+        }
+        if let Some(count) = max_tool_calls {
+            builder = builder.max_tool_calls(count);
+        }
+        if let Some(limits) = tool_call_limits {
+            for (name, count) in limits.iter() {
+                builder =
+                    builder.tool_call_limit(name.extract::<String>()?, convert::numeric(&count)?);
+            }
         }
         if let Some(yes) = read_messages_while_running {
             builder = builder.read_messages_while_running(yes);
@@ -604,6 +617,16 @@ impl PyAgent {
     #[getter]
     fn max_steps(&self) -> u32 {
         self.agent.max_steps()
+    }
+
+    #[getter]
+    fn max_tool_calls(&self) -> Option<u32> {
+        self.agent.max_tool_calls()
+    }
+
+    #[getter]
+    fn tool_call_limits(&self) -> BTreeMap<String, u32> {
+        self.agent.tool_call_limits().clone()
     }
 
     /// Whether a run reads messages that arrive while it works.

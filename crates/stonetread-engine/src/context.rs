@@ -11,7 +11,7 @@ use stonetread_core::{
 
 use crate::sentences::{
     APPROVAL_LINE, COMPACTION_PREFIX, CONTINUE, HIDDEN_PREFIX, NAME_PREFIX_LINE, NOT_RUN,
-    SKILLS_HEADER, SKILLS_RULES, SUBAGENT_LINE, answering,
+    SKILL_TOOLS, SKILLS_HEADER, SKILLS_RULES, SUBAGENT_LINE, answering,
 };
 
 /// What a request is built from, read after `begin_step` fixed the boundary.
@@ -35,7 +35,7 @@ pub(crate) struct ContextInput<'a> {
     pub(crate) questions: &'a HashMap<QuestionId, QuestionRecord>,
     /// The tools offered, in order.
     pub(crate) tools: Vec<ToolSpec>,
-    pub(crate) approval_line: bool,
+    pub(crate) table: &'a crate::assemble::ToolTable,
     /// A sub-agent's run: its instructions end with the line that says whom it answers.
     pub(crate) subagent: bool,
     pub(crate) model: &'a str,
@@ -222,23 +222,31 @@ fn system_text(input: &ContextInput<'_>, named: bool) -> String {
     let mut listed: Vec<_> = snapshot
         .skills
         .iter()
-        .filter(|skill| !skill.preloaded)
+        .filter(|skill| !skill.preloaded && !input.table.skill_blocked(&skill.name))
         .collect();
     if !listed.is_empty() {
         listed.sort_by(|a, b| a.name.cmp(&b.name));
         let mut list = vec![SKILLS_HEADER.to_owned()];
-        list.extend(
-            listed
-                .iter()
-                .map(|skill| format!("- {}: {}", skill.name, skill.description)),
-        );
+        let mut hidden_tools = false;
+        for skill in listed {
+            let state = if input.table.skill_active(&skill.name, u64::MAX) {
+                "active"
+            } else {
+                hidden_tools |= !skill.tools.is_empty() || !skill.toolsets.is_empty();
+                "inactive"
+            };
+            list.push(format!("- [{state}] {}: {}", skill.name, skill.description));
+        }
+        if hidden_tools {
+            list.push(SKILL_TOOLS.to_owned());
+        }
         list.push(SKILLS_RULES.to_owned());
         parts.push(list.join("\n"));
     }
     if named {
         parts.push(NAME_PREFIX_LINE.to_owned());
     }
-    if input.approval_line {
+    if !input.subagent && input.table.approval_line() {
         parts.push(APPROVAL_LINE.to_owned());
     }
     if input.subagent {

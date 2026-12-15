@@ -1064,6 +1064,7 @@ pub(crate) async fn assemble(
         .pinned_counter(&snapshot, &snapshot.model)
         .map_err(Exit::Failed)?;
     let progress = Progress::load(&owned, boundary, budget).await?;
+    let tool_budget = crate::budget::ToolBudget::load(&owned, &agent).await?;
     let mut live = Live {
         tokenizer,
         owned,
@@ -1076,6 +1077,7 @@ pub(crate) async fn assemble(
         author,
         table,
         progress,
+        tool_budget,
         shared: Arc::new(Mutex::new(shared)),
         pending: PendingFinish::default(),
         delegation: DelegationState::default(),

@@ -16,6 +16,8 @@ async def main() -> None:
         name="회의록 작성자",
         model="scripted",
         tools=[publish],
+        max_tool_calls=4,
+        tool_call_limits={"publish": 1},
         instructions="회의에서 결정한 사항만 정리한다.",
     )
     [entry] = writer.permissions()

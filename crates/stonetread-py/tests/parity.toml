@@ -3,6 +3,14 @@
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_agent_tool_limits_require_positive_integer_counts_and_tool_names"
+rust = "crates/stonetread-engine/tests/loop_limits.rs::agent_tool_limits_validate_names_and_positive_counts"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_agent_tool_limits_follow_model_order"
+rust = "crates/stonetread-engine/tests/loop_limits.rs::tool_limits_follow_model_order_across_parallel_calls"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_example_quickstart.py::test_quickstart_runs_with_a_scripted_model"
 rust = "crates/stonetread/tests/example_quickstart.rs::quickstart_runs_with_a_scripted_model"
 
