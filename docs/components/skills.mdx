@@ -8,7 +8,9 @@ import TabItem from '@theme/TabItem';
 
 # Skill & SkillToolset
 
-모델은 Skill 목록에서 이름과 설명, 현재 실행의 활성화 상태를 본다. `[inactive]`인 Skill은 `read_skill`로 읽으면 다음 모델 요청에서 `[active]`로 바뀌고 전용 도구가 보인다. 새 요청에서는 이전 읽기 동의가 남아 있어도 다시 활성화해야 한다. 유효한 동의가 있으면 이때 승인 질문을 생략할 수 있다.
+모델이 `read_skill`로 지침을 읽으면 다음 모델 요청부터 전용 도구가 보인다. 새 요청에서는 이전 읽기 동의가 남아 있어도 다시 활성화해야 한다. 유효한 동의가 있으면 이때 승인 질문을 생략할 수 있다.
+
+v0.1.0 이후에는 모델에 보내는 Skill 목록에도 현재 실행의 활성화 상태를 `[inactive]`와 `[active]`로 표시한다.
 
 SDK로 앱을 개발할 때 Codex 등에 설치하는 스킬은 [코딩 에이전트에 StoneTread 스킬 설치하기](../examples/quickstart.md#coding-skill)를 참고한다.
 
