@@ -23,8 +23,6 @@ let writer = Agent::builder("writer")
     .name("회의록 작성자")
     .model("scripted")
     .tool(publish)
-    .max_tool_calls(4)
-    .tool_call_limit("publish", 1)
     .instructions("회의에서 결정한 사항만 정리한다.")
     .build()?;
 let model = ScriptedProvider::new().then_text("금요일에 배포합니다.");
@@ -36,7 +34,7 @@ let runtime = Runtime::builder()
     .await?;
 ```
 
-[전체 코드](../../examples/handbook/src/bin/agents-fixed.rs)
+[v0.1.0 전체 코드](https://github.com/budeul-ai/stonetread/blob/v0.1.0/examples/handbook/src/bin/agents-fixed.rs)
 
 </TabItem>
 <TabItem value="python" label="Python">
@@ -47,8 +45,6 @@ writer = Agent(
     name="회의록 작성자",
     model="scripted",
     tools=[publish],
-    max_tool_calls=4,
-    tool_call_limits={"publish": 1},
     instructions="회의에서 결정한 사항만 정리한다.",
 )
 model = ScriptedProvider([Text("금요일에 배포합니다.")])
@@ -60,7 +56,7 @@ async with Runtime(store=MemoryStore(), model_providers=[model], agents=[writer]
     print(result.text)
 ```
 
-[전체 코드](../../examples/handbook/python/agents-fixed.py)
+[v0.1.0 전체 코드](https://github.com/budeul-ai/stonetread/blob/v0.1.0/examples/handbook/python/agents-fixed.py)
 
 </TabItem>
 </Tabs>
@@ -69,7 +65,41 @@ Qwen에 연결할 때는 `QWEN_API_KEY`와 계정에서 사용할 모델명을 �
 
 ## 도구 호출 한도 {#tool-call-limits}
 
-위 작성자는 한 요청에서 도구를 총 4회까지 요청할 수 있고, `publish`는 그중 1회만 허용한다. 첫 공개를 승인한 뒤 모델이 다시 공개를 요청하면 엔진은 두 번째 호출을 `denied`로 기록한다. 도구 실행이나 추가 승인 없이 모델에 한도 도달을 알리므로 모델은 확보한 결과로 답할 수 있다.
+**버전 안내** · [v0.1.0 이후 추가한 기능](https://github.com/budeul-ai/stonetread/pull/9)이다. crates.io와 PyPI의 `0.1.0`을 사용한다면 위의 기본 예제를 실행한다.
+
+회의록 작성자에게 전체 4회, `publish` 1회의 한도를 둔다. 첫 공개를 승인한 뒤 모델이 다시 공개를 요청하면 엔진은 두 번째 호출을 `denied`로 기록한다. 도구 실행이나 추가 승인 없이 모델에 한도 도달을 알리므로 모델은 확보한 결과로 답할 수 있다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+let writer = Agent::builder("writer")
+    .model("scripted")
+    .tool(publish)
+    .max_tool_calls(4)
+    .tool_call_limit("publish", 1)
+    .build()?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/agents-fixed.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+writer = Agent(
+    "writer",
+    model="scripted",
+    tools=[publish],
+    max_tool_calls=4,
+    tool_call_limits={"publish": 1},
+)
+```
+
+[전체 코드](../../examples/handbook/python/agents-fixed.py)
+
+</TabItem>
+</Tabs>
 
 - 기본값은 무제한이다. 양의 정수로 전체 한도와 이름별 한도 중 필요한 것만 정한다. 도구 이름은 모델이 보는 전체 이름(예: `calendar__list`)을 사용한다.
 - 한 응답의 호출은 모델이 요청한 순서로 센다. 인자 오류, 권한 거절, 이름별 한도 초과도 전체 횟수에 포함한다. 같은 호출의 재시도와 승인 후 재개는 한 번만 센다.

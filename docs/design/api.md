@@ -139,7 +139,7 @@ Rust에서 OpenTelemetry로 실행을 추적하려면 [Runtime의 OTLP 예제](.
 
 `Agent`에는 **실행에 사용하는 키**와 모델 이름이 필요하다. Rust는 `Agent::builder("writer").model("scripted").build()?`, Python은 `Agent("writer", model="scripted")`로 만든다. 표시 이름 `name`은 화면에 쓸 수 있다. 실행을 요청할 때는 등록한 agent의 키를 전달한다. 키에 해당하는 고정 agent가 없으면 설정한 resolver의 `resolve(start)`를 호출한다. [Agent & AgentResolver](../components/agents.mdx)
 
-도구 호출 한도는 Rust의 `Agent::builder(...).max_tool_calls(4).tool_call_limit("publish", 1)`, Python의 `Agent(..., max_tool_calls=4, tool_call_limits={"publish": 1})`로 지정한다. 두 설정은 독립적이며 생략하면 해당 한도가 없다. 같은 이름의 설정은 마지막 값이 적용된다. [계산 범위와 초과 동작](../components/agents.mdx#tool-call-limits)
+v0.1.0 이후 추가된 [도구 호출 한도](../components/agents.mdx#tool-call-limits)는 Rust의 `max_tool_calls`와 `tool_call_limit`, Python의 `max_tool_calls`와 `tool_call_limits`로 지정한다. 두 설정은 독립적이며 생략하면 해당 한도가 없다. 같은 이름의 설정은 마지막 값이 적용된다.
 
 ## ModelProvider {#model-provider}
 
