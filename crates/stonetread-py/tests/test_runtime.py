@@ -49,6 +49,50 @@ def make(model: ScriptedProvider, *agents: Agent, **settings: Any) -> Runtime:
     )
 
 
+def test_agent_tool_limits_require_positive_integer_counts_and_tool_names() -> None:
+    with pytest.raises(InvalidArgumentError, match="max_tool_calls"):
+        Agent("a", model="scripted", max_tool_calls=0)
+    with pytest.raises(InvalidArgumentError, match="search"):
+        Agent("a", model="scripted", tool_call_limits={"search": 0})
+    with pytest.raises(InvalidArgumentError, match="tool name"):
+        Agent("a", model="scripted", tool_call_limits={"bad name": 1})
+    with pytest.raises(TypeError):
+        Agent("a", model="scripted", tool_call_limits={"search": True})
+    with pytest.raises(TypeError):
+        Agent("a", model="scripted", max_tool_calls=True)
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_limits_follow_model_order() -> None:
+    calls: list[str] = []
+
+    @tool
+    def search() -> str:
+        """Search for documents."""
+        calls.append("search")
+        return "found"
+
+    @tool
+    def read() -> str:
+        """Read a document."""
+        calls.append("read")
+        return "text"
+
+    agent = Agent("a", model="scripted", tools=[search, read], max_tool_calls=3, tool_call_limits={"search": 1})
+    assert agent.max_tool_calls == 3 and agent.tool_call_limits == {"search": 1}
+    model = ScriptedProvider([
+        Reply(Call("search", {}), Call("search", {}), Call("read", {}), Call("read", {})),
+        Text("summary"), Call("search", {}), Text("done"),
+    ])
+    async with make(model, agent) as rt:
+        assert (await (await rt.run("thread", "a")).wait()).text == "summary"
+        assert sorted(calls) == ["read", "search"]
+        assert sum("Tool call limit" in m.text for m in model.requests[1].messages if m.role == "tool") == 2
+        assert (await (await rt.run("thread", "a")).wait()).text == "done"
+        assert calls.count("search") == 2
+    model.assert_done()
+
+
 @pytest.mark.asyncio
 async def test_runtime_forwards_every_native_setting() -> None:
     # A None value skips native dispatch, so supply a value for every builder option.

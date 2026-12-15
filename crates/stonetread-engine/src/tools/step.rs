@@ -25,8 +25,16 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
     let mut step = Step::default();
     let mut changes = Batch::default();
     for call in calls {
-        if let Some(code) = live.table.blocked_toolset(&call.name) {
-            let message = crate::recheck::blocked_toolset_message(code);
+        let refusal = if live.tool_budget.admit(&call.key, &call.name) {
+            live.table
+                .blocked_toolset(&call.name)
+                .map(crate::recheck::blocked_toolset_message)
+        } else {
+            Some(tool_error(
+                "Tool call limit reached. Use the results already available.",
+            ))
+        };
+        if let Some(message) = refusal {
             changes.result(
                 live,
                 &call.key,

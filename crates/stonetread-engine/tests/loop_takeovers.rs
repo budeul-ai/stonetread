@@ -31,6 +31,42 @@ async fn take_over(h: &Harness, from: usize, to: usize) {
     h.pods[to].tick_sweep().await;
 }
 
+crate::both!(takeover_restores_pending_tool_slots_and_exhausted_limits);
+async fn takeover_restores_pending_tool_slots_and_exhausted_limits(backend: Backend) {
+    use ToolCallStatus::{Denied, Succeeded};
+    let (tool, calls) = counting("search");
+    let model = ScriptedProvider::new()
+        .then(Reply::call("search", json!({})).and_call("search", json!({})))
+        .then_call("search", json!({}))
+        .then_text("done");
+    let a = agent("a")
+        .tool(tool)
+        .tool_call_limit("search", 1)
+        .build()
+        .unwrap();
+    let Some(h) = Harness::agents_on(backend, 2, Parts::new(&model).agent(a)).await else {
+        return;
+    };
+    let t = thread("limited");
+    let hold = h.a().store.hold_next("start_tool_calls");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    hold.entered().await;
+    assert_eq!(calls.get(), 0);
+    take_over(&h, 0, 1).await;
+    hold.release();
+    assert_eq!(run.wait().await.unwrap().text(), "done");
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        h.calls(&t)
+            .await
+            .iter()
+            .map(|c| c.status)
+            .collect::<Vec<_>>(),
+        [Succeeded, Denied, Denied]
+    );
+    model.assert_done();
+}
+
 crate::both!(takeover_uses_the_committed_snapshot_even_if_the_prepare_reply_was_lost);
 async fn takeover_uses_the_committed_snapshot_even_if_the_prepare_reply_was_lost(backend: Backend) {
     for committed in [false, true] {

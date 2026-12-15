@@ -304,7 +304,8 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
     적힌다(`ChatMessage`의 `framework`, [API](api.md#model-provider)). 모델이 읽는 글은 그 표시로 바뀌지 않는다.
 - **단계의 세부.**
   - 단계마다 STEP 이벤트를 내지 않는다. 압축만 `STEP_STARTED`와 `STEP_FINISHED`(이름 `compaction`)로 감싼다.
-  - 함께 불린 도구는 한 단계 안에서 수의 한도 없이 나란히 실행한다.
+  - 모델이 요청한 도구는 메시지 순번과 호출 순서대로 센다. [Agent 호출 한도](../components/agents.mdx#tool-call-limits)를 넘은 요청은 gate와 실행 전에 거절한다. 한도 안에서 시작할 도구는 `max_parallel_tools`에 따라 나란히 실행한다.
+  - 한도는 실행을 담당하는 Agent의 설정을 쓴다. 새 요청은 0에서 시작한다. 후속 run은 같은 작업의 호출을, 인계 시에는 현재 run의 호출까지 저장된 순서로 다시 센다. 승인으로 이어진 호출이나 결과가 불명확해 재시도한 호출은 원래 호출 ID를 유지한다. 외부 서비스의 내부 재시도 횟수와 청구 금액은 이 한도로 제한할 수 없다.
   - 모델이 실패하거나 끝을 알리지 않고 스트림이 끝나면, 나간 것을 `incomplete`로 저장하고 run은 `MODEL_FAILED`로
     실패한다. ModelProvider는 스트림이 시작하기 전에 429와 5xx를 이미 다시 해 본다.
   - 빈 답도 저장하고 run은 성공으로 끝난다.

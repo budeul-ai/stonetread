@@ -1,13 +1,15 @@
 //! Optional operation limits. Account from durable run and model-call rows, including previous
 //! attempts and sibling continuations. A scope executes only one run at a time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use stonetread_core::{Error, ErrorCode, RunQuery, RunRecord, Usage};
+use stonetread_core::{
+    Agent, Error, ErrorCode, RunQuery, RunRecord, ToolCallId, ToolCallQuery, ToolCallStatus, Usage,
+};
 use tokio::time::Instant;
 
-use crate::body::OwnedRun;
+use crate::body::{OwnedRun, Ownership};
 use crate::run_loop::{Exit, read};
 
 #[derive(Default)]
@@ -97,6 +99,65 @@ impl Budget {
             *left -= 1;
         }
         Ok(())
+    }
+}
+
+/// Charge model requests in the order in which the step was stored, before gates or parallel
+/// execution can reorder them. Decisions for pending calls on takeover have already been charged.
+pub(crate) struct ToolBudget {
+    remaining: Option<u32>,
+    by_name: BTreeMap<String, u32>,
+    pending: HashMap<ToolCallId, bool>,
+}
+
+impl ToolBudget {
+    pub(crate) async fn load(owned: &OwnedRun, agent: &Agent) -> Result<Self, Exit> {
+        let mut budget = Self {
+            remaining: agent.max_tool_calls(),
+            by_name: agent.tool_call_limits().clone(),
+            pending: HashMap::new(),
+        };
+        if budget.remaining.is_none() && budget.by_name.is_empty() {
+            return Ok(budget);
+        }
+        let current = &owned.record.run_id;
+        if owned.record.continues.is_some() {
+            for run in family(owned).await? {
+                if run.run_id != *current {
+                    let query = ToolCallQuery::new(&run.scope).run(run.run_id);
+                    for call in read(|| owned.store.tool_calls(&query)).await? {
+                        budget.charge(&call.name);
+                    }
+                }
+            }
+        }
+        if matches!(owned.ownership, Ownership::TakenOver(_)) {
+            // RD2 gives (message_seq, ordinal) order, including finished siblings of pending calls.
+            let query = ToolCallQuery::new(&owned.record.scope).run(current);
+            for call in read(|| owned.store.tool_calls(&query)).await? {
+                let allowed = budget.charge(&call.name);
+                if call.status == ToolCallStatus::Pending {
+                    budget.pending.insert(call.tool_call_id, allowed);
+                }
+            }
+        }
+        Ok(budget)
+    }
+
+    pub(crate) fn admit(&mut self, id: &ToolCallId, name: &str) -> bool {
+        self.pending.remove(id).unwrap_or_else(|| self.charge(name))
+    }
+
+    fn charge(&mut self, name: &str) -> bool {
+        let mut allowed = true;
+        for left in [self.remaining.as_mut(), self.by_name.get_mut(name)]
+            .into_iter()
+            .flatten()
+        {
+            allowed &= *left > 0;
+            *left = left.saturating_sub(1);
+        }
+        allowed
     }
 }
 

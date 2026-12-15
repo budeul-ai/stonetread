@@ -13,6 +13,8 @@ async fn main() -> stonetread::Result<()> {
         .name("회의록 작성자")
         .model("scripted")
         .tool(publish)
+        .max_tool_calls(4)
+        .tool_call_limit("publish", 1)
         .instructions("회의에서 결정한 사항만 정리한다.")
         .build()?;
     let entries = writer.permissions();

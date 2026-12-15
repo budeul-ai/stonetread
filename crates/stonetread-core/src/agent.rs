@@ -5,7 +5,7 @@
 //! run by an [`AgentResolver`]. What a run actually used is kept with the run as an
 //! [`AgentSnapshot`].
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +66,8 @@ pub struct Agent {
     policy: Option<ContextPolicy>,
     speed: Option<OutputSpeed>,
     max_steps: u32,
+    max_tool_calls: Option<u32>,
+    tool_call_limits: BTreeMap<String, u32>,
     read_messages_while_running: bool,
     subagents: Vec<Subagent>,
     collaboration: Option<crate::Collaboration>,
@@ -103,6 +105,8 @@ impl Agent {
                 policy: None,
                 speed: None,
                 max_steps: DEFAULT_MAX_STEPS,
+                max_tool_calls: None,
+                tool_call_limits: BTreeMap::new(),
                 read_messages_while_running: true,
                 subagents: Vec::new(),
                 collaboration: None,
@@ -203,6 +207,40 @@ impl Agent {
     #[must_use]
     pub fn max_steps(&self) -> u32 {
         self.max_steps
+    }
+
+    fn check_limits(&self) -> Result<()> {
+        if self.max_steps == 0 {
+            return Err(Error::invalid_argument(format!(
+                "agent `{}` must be allowed at least one step",
+                self.key
+            )));
+        }
+        if self.max_tool_calls == Some(0) {
+            return Err(Error::invalid_argument("max_tool_calls must be positive"));
+        }
+        for (name, limit) in &self.tool_call_limits {
+            // Client and toolset names may only become known at run time.
+            check_tool_name(name)?;
+            if *limit == 0 {
+                return Err(Error::invalid_argument(format!(
+                    "tool call limit for `{name}` must be positive"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Maximum tool requests in one operation, including its continuations.
+    #[must_use]
+    pub fn max_tool_calls(&self) -> Option<u32> {
+        self.max_tool_calls
+    }
+
+    /// Per-operation limits keyed by the names presented to the model.
+    #[must_use]
+    pub fn tool_call_limits(&self) -> &BTreeMap<String, u32> {
+        &self.tool_call_limits
     }
 
     /// Whether a run reads, at its next step, messages the same person sent while it worked.
@@ -514,6 +552,23 @@ impl AgentBuilder {
         self
     }
 
+    /// Limit tool calls requested by the model across an operation and its continuations.
+    /// Counts each stored request once, including invalid and denied calls. Resuming a
+    /// call after approval or retrying that same call consumes no additional slot.
+    #[must_use]
+    pub fn max_tool_calls(mut self, count: u32) -> Self {
+        self.agent.max_tool_calls = Some(count);
+        self
+    }
+
+    /// Limit calls to a single model-facing name, e.g. `"search"` or `"calendar__list"`.
+    /// The total limit, if set, applies independently. The last setting for a name wins.
+    #[must_use]
+    pub fn tool_call_limit(mut self, name: impl Into<String>, count: u32) -> Self {
+        self.agent.tool_call_limits.insert(name.into(), count);
+        self
+    }
+
     /// Whether a run reads, at its next step, messages the same person sent while it worked.
     /// Default true.
     #[must_use]
@@ -531,7 +586,7 @@ impl AgentBuilder {
     }
 
     /// Checks the agent. `INVALID_ID` for a bad key; `INVALID_ARGUMENT` when the model is
-    /// empty, `max_steps` is 0, two tools, two skills or two toolsets share a name, a server
+    /// empty, a step or call limit is zero, a limited name is invalid, two tools, two skills or two toolsets share a name, a server
     /// tool is named like a reserved tool or has a name a model cannot take
     /// (`limits::check_tool_name`) or an input schema that is not an object schema, a toolset's
     /// name breaks `check_toolset_name`, a lazy skill is preloaded, or a skill or the compaction
@@ -547,12 +602,7 @@ impl AgentBuilder {
             )));
         }
         check_model_name(&agent.model)?;
-        if agent.max_steps == 0 {
-            return Err(Error::invalid_argument(format!(
-                "agent `{}` must be allowed at least one step",
-                agent.key
-            )));
-        }
+        agent.check_limits()?;
         let mut tool_names = HashSet::new();
         for tool in &agent.tools {
             check_tool_name(tool.name())?;

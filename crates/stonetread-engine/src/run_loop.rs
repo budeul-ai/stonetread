@@ -196,6 +196,7 @@ pub(crate) struct Live {
     pub(crate) table: ToolTable,
     pub(crate) shared: Arc<Mutex<Shared>>,
     pub(crate) progress: Progress,
+    pub(crate) tool_budget: crate::budget::ToolBudget,
     pub(crate) pending: PendingFinish,
     pub(crate) delegation: DelegationState,
 }

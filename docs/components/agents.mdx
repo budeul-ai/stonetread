@@ -23,6 +23,8 @@ let writer = Agent::builder("writer")
     .name("회의록 작성자")
     .model("scripted")
     .tool(publish)
+    .max_tool_calls(4)
+    .tool_call_limit("publish", 1)
     .instructions("회의에서 결정한 사항만 정리한다.")
     .build()?;
 let model = ScriptedProvider::new().then_text("금요일에 배포합니다.");
@@ -45,6 +47,8 @@ writer = Agent(
     name="회의록 작성자",
     model="scripted",
     tools=[publish],
+    max_tool_calls=4,
+    tool_call_limits={"publish": 1},
     instructions="회의에서 결정한 사항만 정리한다.",
 )
 model = ScriptedProvider([Text("금요일에 배포합니다.")])
@@ -62,6 +66,16 @@ async with Runtime(store=MemoryStore(), model_providers=[model], agents=[writer]
 </Tabs>
 
 Qwen에 연결할 때는 `QWEN_API_KEY`와 계정에서 사용할 모델명을 준비한다. Rust는 `qwen_cloud()?`, Python은 `qwen_cloud()`로 제공자를 생성한다. `QWEN_BASE_URL`로 서비스 주소를 바꿀 수 있고, 여러 제공자를 등록한 경우 `qwen:모델이름`으로 선택한다. 호환 서버에 실제 HTTP 요청을 보내고 답을 읽는 예제는 [ModelProvider](model-provider.mdx)에 있다.
+
+## 도구 호출 한도 {#tool-call-limits}
+
+위 작성자는 한 요청에서 도구를 총 4회까지 요청할 수 있고, `publish`는 그중 1회만 허용한다. 첫 공개를 승인한 뒤 모델이 다시 공개를 요청하면 엔진은 두 번째 호출을 `denied`로 기록한다. 도구 실행이나 추가 승인 없이 모델에 한도 도달을 알리므로 모델은 확보한 결과로 답할 수 있다.
+
+- 기본값은 무제한이다. 양의 정수로 전체 한도와 이름별 한도 중 필요한 것만 정한다. 도구 이름은 모델이 보는 전체 이름(예: `calendar__list`)을 사용한다.
+- 한 응답의 호출은 모델이 요청한 순서로 센다. 인자 오류, 권한 거절, 이름별 한도 초과도 전체 횟수에 포함한다. 같은 호출의 재시도와 승인 후 재개는 한 번만 센다.
+- 별도 사용자 요청과 각 Subagent 실행은 독립적으로 센다. 한도를 공유해야 하는 워커에는 같은 설정을 배포한다.
+
+`max_steps`는 모델 단계 수를, `max_parallel_tools`는 동시에 시작할 수 있는 도구 수를 제한한다. 모델 호출 수와 누적 토큰은 [Runtime 실행 한도](./runtime.mdx#execution-limits)에서 설정한다.
 
 ## 권한 선언 확인하기 {#declared-permissions}
 
