@@ -419,6 +419,11 @@ async fn malformed_or_forbidden_calls_fail_before_execution() {
         (true, json!([{"functionCall":{"name":"lookup","args":[]}}])),
         (
             true,
+            json!([{"functionCall":{"name":"lookup","willContinue":"true"}}]),
+        ),
+        (true, json!([{"text":"secret reasoning","thought":"true"}])),
+        (
+            true,
             json!([{"functionCall":{"name":"lookup","willContinue":true}}]),
         ),
         (
@@ -570,4 +575,197 @@ async fn daily_quota_is_reported_without_an_immediate_retry() {
         matches!(provider(&server).max_retries(2).stream(request()).await,
         Err(ModelError::Api{status:429,code:Some(reason),..}) if reason=="RESOURCE_EXHAUSTED")
     );
+}
+
+#[tokio::test]
+async fn in_band_retry_info_is_honored_before_the_first_event() {
+    let detail = json!({"error":{
+        "code":429, "status":"RESOURCE_EXHAUSTED", "message":"wait",
+        "details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"61.5s"}]
+    }});
+    for failure in [
+        response(std::slice::from_ref(&detail)),
+        ResponseTemplate::new(200).set_body_json(json!([detail])),
+        ResponseTemplate::new(200).set_body_raw(
+            format!("event: error\ndata: {}\n\n", detail["error"]),
+            "text/event-stream",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        endpoint()
+            .respond_with(failure)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        endpoint()
+            .respond_with(response(&[json!({"candidates":[{"finishReason":"STOP"}]})]))
+            .mount(&server)
+            .await;
+        let result = provider(&server).max_retries(1).stream(request()).await;
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "a long in-band delay must suppress the retry"
+        );
+        assert!(matches!(result, Err(ModelError::Api { status: 429, .. })));
+    }
+}
+
+async fn original_turn(server: &MockServer) -> ModelToolContext {
+    let frames = [json!({"candidates":[{"content":{"parts":[
+        {"text":"조회","thoughtSignature":"signed-text"},
+        {"functionCall":{"name":"lookup","id":"first","args":{"slot":"A"}},"thoughtSignature":"signed-call"},
+        {"functionCall":{"name":"lookup","id":"second","args":{"slot":"B"}}}
+    ]},"finishReason":"STOP"}]})];
+    endpoint()
+        .respond_with(response(&frames))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    let capture = ModelToolContext::new();
+    provider(server)
+        .stream_with_tools(request().tools([lookup()]), capture.clone())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut history = ModelToolContext::new();
+    history
+        .history
+        .insert("app1".into(), capture.recorded().unwrap().clone());
+    history
+}
+
+#[tokio::test]
+async fn replay_rejects_changed_signed_text_and_reordered_same_name_arguments() {
+    let server = MockServer::start().await;
+    let history = original_turn(&server).await;
+    for change_text in [true, false] {
+        let mut req = replay();
+        let ChatMessage::Assistant {
+            content,
+            tool_calls,
+        } = &mut req.messages[1]
+        else {
+            unreachable!()
+        };
+        if change_text {
+            *content = "다른".into();
+        } else {
+            tool_calls[0].arguments = r#"{"slot":"B"}"#.into();
+            tool_calls[1].arguments = r#"{"slot":"A"}"#.into();
+        }
+        let result = provider(&server)
+            .stream_with_tools(req, history.clone())
+            .await;
+        assert!(matches!(result, Err(ModelError::Protocol(_))));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_filtered_past_tool_group_cannot_poison_the_next_user_turn() {
+    let server = MockServer::start().await;
+    let history = original_turn(&server).await;
+    let mut req = replay();
+    let ChatMessage::Assistant { tool_calls, .. } = &mut req.messages[1] else {
+        unreachable!()
+    };
+    tool_calls.pop();
+    req.messages.pop();
+    assert!(matches!(
+        provider(&server)
+            .stream_with_tools(req.clone(), history.clone())
+            .await,
+        Err(ModelError::Protocol(_))
+    ));
+    req.messages.push(ChatMessage::user("next"));
+    endpoint()
+        .respond_with(response(&[json!({"candidates":[{"finishReason":"STOP"}]})]))
+        .mount(&server)
+        .await;
+    let stream = provider(&server)
+        .stream_with_tools(req, history)
+        .await
+        .unwrap();
+    stream.try_collect::<Vec<_>>().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let next = requests[1].body_json::<Value>().unwrap();
+    assert_eq!(
+        next["contents"],
+        json!([
+            {"role":"user","parts":[{"text":"city"}]},
+            {"role":"model","parts":[{"text":"조회"}]},
+            {"role":"user","parts":[{"text":"next"}]}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn error_events_use_the_rpc_status_and_do_not_echo_private_details() {
+    let server = MockServer::start().await;
+    let body = json!({"error":{
+        "code":503, "status":"UNAVAILABLE", "details":[{"thoughtSignature":"private-signature"}]
+    }});
+    endpoint()
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("event: error\ndata: {body}\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let Err(error) = provider(&server).stream(request()).await else {
+        panic!("error event must fail")
+    };
+    assert!(error.is_retryable());
+    assert!(
+        matches!(&error, ModelError::Api {status:503,code:Some(code),..} if code=="UNAVAILABLE")
+    );
+    assert!(!error.to_string().contains("private-signature"));
+}
+
+#[tokio::test]
+async fn a_failed_trailer_never_publishes_tool_replay_data() {
+    let server = MockServer::start().await;
+    let call = json!({"candidates":[{
+        "content":{"parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"opaque"}]},
+        "finishReason":"STOP"
+    }]});
+    endpoint()
+        .respond_with(response(&[
+            call,
+            json!({"usageMetadata":{"promptTokenCount":-1}}),
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let context = ModelToolContext::new();
+    let result = provider(&server)
+        .stream_with_tools(request(), context.clone())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await;
+    assert!(matches!(result, Err(ModelError::Protocol(_))));
+    assert!(
+        context.recorded().is_none(),
+        "an invalid stream must leave the replay slot empty"
+    );
+}
+
+#[tokio::test]
+async fn oversized_error_details_are_never_used_as_a_diagnostic() {
+    let server = MockServer::start().await;
+    endpoint()
+        .respond_with(ResponseTemplate::new(400).set_body_json(
+            json!({"error":{"details":[{"thoughtSignature":"secret-signature".repeat(2048)}]}}),
+        ))
+        .mount(&server)
+        .await;
+    let Err(error) = provider(&server).stream(request()).await else {
+        panic!("expected error")
+    };
+    assert!(!error.to_string().contains("secret-signature"));
 }

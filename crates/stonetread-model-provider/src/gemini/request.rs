@@ -58,20 +58,24 @@ fn contents(request: &ModelRequest, context: &ModelToolContext) -> Result<Vec<Va
                     return Err(protocol("Gemini function response does not match its call"));
                 }
                 messages = tail;
-                if let Some(turn) = context.history.get(&first.id) {
-                    let (parts, ids) = history::restore(turn, text, tool_calls)?;
-                    output.push(json!({"role":"model","parts":parts}));
-                    output.push(results(replies, tool_calls, &ids));
-                } else if tail.iter().any(|m| matches!(m, ChatMessage::User { .. })) {
-                    // Old turns may belong to a different model or requester.
-                    // Keep public words only. Never synthesize a signature.
-                    if !text.is_empty() {
-                        output.push(content("model", text));
+                let replay = context
+                    .history
+                    .get(&first.id)
+                    .ok_or_else(|| protocol("missing Gemini replay data for the current tool turn"))
+                    .and_then(|turn| history::restore(turn, text, tool_calls));
+                match replay {
+                    Ok((parts, ids)) => {
+                        output.push(json!({"role":"model","parts":parts}));
+                        output.push(results(replies, tool_calls, &ids));
                     }
-                } else {
-                    return Err(protocol(
-                        "missing Gemini replay data for the current tool turn",
-                    ));
+                    Err(_) if tail.iter().any(|m| matches!(m, ChatMessage::User { .. })) => {
+                        // Prior turns can be incomplete after a tool is removed or the
+                        // requester changes. Never reuse their signatures or results.
+                        if !text.is_empty() {
+                            output.push(content("model", text));
+                        }
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             ChatMessage::Tool { .. } => return Err(protocol("orphan Gemini function response")),

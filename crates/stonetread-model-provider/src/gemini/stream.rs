@@ -10,7 +10,7 @@ use stonetread_core::{
 };
 
 use super::{
-    history::{Part, Turn},
+    history::{Part, Turn, arguments_hash, digest},
     protocol,
 };
 use crate::transport::{self, EventReader};
@@ -44,6 +44,9 @@ impl Reader {
     }
 
     fn part(&mut self, part: &Value, events: &mut Vec<ModelEvent>) -> Result<(), ModelError> {
+        if part.get("thought").is_some_and(|v| !v.is_boolean()) {
+            return Err(protocol("invalid Gemini thought marker"));
+        }
         let signature = part
             .get("thoughtSignature")
             .map(|s| {
@@ -62,7 +65,9 @@ impl Reader {
         if let Some(call) = part.get("functionCall") {
             if part.get("text").is_some()
                 || call.get("partialArgs").is_some()
-                || call["willContinue"] == true
+                || call
+                    .get("willContinue")
+                    .is_some_and(|v| v.as_bool() != Some(false))
             {
                 return Err(protocol("invalid or incomplete Gemini function call"));
             }
@@ -103,6 +108,8 @@ impl Reader {
             self.turn.push(Part::Call {
                 name: name.to_owned(),
                 id: id.clone(),
+                // A single signature may cover several same-name calls.
+                arguments_hash: Some(arguments_hash(&args)),
                 signature,
             })?;
             events.push(ModelEvent::ToolCallStart {
@@ -127,6 +134,7 @@ impl Reader {
                 if !text.is_empty() || signature.is_some() {
                     self.turn.push(Part::Text {
                         bytes: text.len(),
+                        signed_text_hash: signature.as_ref().map(|_| digest(text.as_bytes())),
                         signature,
                     })?;
                 }
@@ -139,10 +147,7 @@ impl Reader {
 
     fn complete(&mut self, reason: &str) -> Result<(), ModelError> {
         self.finish = Some(match reason {
-            "STOP" if self.calls > 0 => {
-                self.turn.record(&self.context)?;
-                FinishReason::ToolCalls
-            }
+            "STOP" if self.calls > 0 => FinishReason::ToolCalls,
             "STOP" => FinishReason::Stop,
             "MAX_TOKENS" => FinishReason::Length,
             "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
@@ -188,17 +193,8 @@ impl EventReader for Reader {
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError> {
         let mut chunk: Value =
             serde_json::from_str(payload).map_err(|_| protocol("invalid Gemini stream JSON"))?;
-        if let Some(error) = chunk.get("error") {
-            let (code, message) = transport::read_error(payload);
-            return Err(ModelError::Api {
-                status: error["code"]
-                    .as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .unwrap_or(200),
-                code,
-                message,
-                request_id: None,
-            });
+        if chunk.get("error").is_some() {
+            return Err(transport::stream_error(payload));
         }
         let mut events = Vec::new();
         if chunk
@@ -239,8 +235,11 @@ impl EventReader for Reader {
         Ok(events)
     }
 
-    fn final_usage(&self) -> Option<Usage> {
-        self.finish.as_ref().and(self.usage)
+    fn finalize(&self) -> Result<Option<Usage>, ModelError> {
+        if matches!(self.finish, Some(FinishReason::ToolCalls)) {
+            self.turn.record(&self.context)?;
+        }
+        Ok(self.finish.as_ref().and(self.usage))
     }
 
     fn done(&self) -> bool {

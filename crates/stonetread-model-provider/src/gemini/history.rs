@@ -2,6 +2,7 @@
 //! provider call IDs separately from application-visible text and arguments.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use stonetread_core::model::{ModelError, ModelToolContext, ToolCallRequest};
 
 use super::protocol;
@@ -12,11 +13,15 @@ pub(super) enum Part {
     Text {
         bytes: usize,
         signature: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signed_text_hash: Option<String>,
     },
     Call {
         name: String,
         id: Option<String>,
         signature: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments_hash: Option<String>,
     },
 }
 
@@ -49,6 +54,17 @@ impl Turn {
     }
 }
 
+pub(super) fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub(super) fn arguments_hash(args: &Value) -> String {
+    // Storage may reorder object keys. Array and call order remain significant.
+    let mut value = args.clone();
+    value.sort_all_objects();
+    digest(value.to_string().as_bytes())
+}
+
 /// Rebuild each function call using its current framework arguments. Only
 /// signed positions and the remote IDs come from private provider history.
 pub(super) fn restore(
@@ -75,7 +91,11 @@ pub(super) fn restore(
     let mut ids = Vec::new();
     for part in turn.gemini_parts_v1 {
         let (mut wire, signature) = match part {
-            Part::Text { bytes, signature } => {
+            Part::Text {
+                bytes,
+                signature,
+                signed_text_hash,
+            } => {
                 if removed > 0 && (text.is_empty() || signature.is_some() || !ids.is_empty()) {
                     return Err(protocol("Gemini signed replay text changed"));
                 }
@@ -87,6 +107,9 @@ pub(super) fn restore(
                 let (piece, tail) = remaining
                     .split_at_checked(bytes - skipped)
                     .ok_or_else(|| protocol("Gemini replay text changed"))?;
+                if signed_text_hash.is_some_and(|hash| hash != digest(piece.as_bytes())) {
+                    return Err(protocol("Gemini signed replay text changed"));
+                }
                 remaining = tail;
                 (json!({"text":piece}), signature)
             }
@@ -94,6 +117,7 @@ pub(super) fn restore(
                 name,
                 id,
                 signature,
+                arguments_hash: original,
             } => {
                 let call = calls
                     .get(ids.len())
@@ -103,6 +127,9 @@ pub(super) fn restore(
                     .map_err(|_| protocol("invalid Gemini function arguments in history"))?;
                 if !args.is_object() {
                     return Err(protocol("expected a Gemini argument object"));
+                }
+                if original.is_some_and(|hash| hash != arguments_hash(&args)) {
+                    return Err(protocol("Gemini replay arguments changed"));
                 }
                 let mut function = json!({"name":name, "args":args});
                 if let Some(remote) = &id {

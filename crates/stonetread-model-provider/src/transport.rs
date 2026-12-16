@@ -52,7 +52,7 @@ pub(crate) async fn send(
                 let wait = retry_after(&response);
                 match start_response(response, reader.clone()).await {
                     Ok(stream) => return Ok(stream),
-                    Err(error) => (error, wait),
+                    Err(failure) => (failure.error, wait.max(failure.retry_after)),
                 }
             }
             Ok(response) => api_error(response).await,
@@ -73,12 +73,28 @@ pub(crate) async fn send(
     }
 }
 
+// A provider may send its retry delay inside an SSE error frame. Keep it
+// private to transport: after the first output no retries are allowed.
+struct StreamFailure {
+    error: ModelError,
+    retry_after: Option<Duration>,
+}
+
+impl From<ModelError> for StreamFailure {
+    fn from(error: ModelError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
 /// Inspect the first outcome before publishing anything. A transient first error can
 /// use the request's retry budget; an error after this point cannot replay output.
 async fn start_response(
     response: reqwest::Response,
     reader: impl EventReader,
-) -> Result<ModelStream, ModelError> {
+) -> Result<ModelStream, StreamFailure> {
     let media = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -90,12 +106,14 @@ async fn start_response(
         .trim();
     if !media.eq_ignore_ascii_case("text/event-stream") {
         if media.eq_ignore_ascii_case("application/json") {
-            return Err(api_error(response).await.0);
+            let (error, retry_after) = api_error(response).await;
+            return Err(StreamFailure { error, retry_after });
         }
         return Err(ModelError::Protocol(format!(
             "expected text/event-stream, received {}",
             clip(media)
-        )));
+        ))
+        .into());
     }
     let mut events = Box::pin(read_response(response, reader));
     let first = events
@@ -105,7 +123,7 @@ async fn start_response(
     Ok(Box::pin(
         futures::stream::once(async { Ok(first) })
             .chain(events)
-            .filter_map(|result| std::future::ready(result.transpose())),
+            .filter_map(|result| std::future::ready(result.map_err(|f| f.error).transpose())),
     ))
 }
 
@@ -117,9 +135,10 @@ pub(crate) trait EventReader: Send + 'static {
     fn observed(&self) -> bool {
         false
     }
-    /// Providers with cumulative snapshots can publish the last count once.
-    fn final_usage(&self) -> Option<Usage> {
-        None
+    /// Commit provider history and return cumulative usage only after all
+    /// trailing data has been read successfully.
+    fn finalize(&self) -> Result<Option<Usage>, ModelError> {
+        Ok(None)
     }
     fn done(&self) -> bool;
     fn finish(self) -> Option<FinishReason>;
@@ -128,16 +147,19 @@ pub(crate) trait EventReader: Send + 'static {
 fn read_response(
     response: reqwest::Response,
     mut reader: impl EventReader,
-) -> impl futures::Stream<Item = Result<Option<ModelEvent>, ModelError>> + Send + 'static {
+) -> impl futures::Stream<Item = Result<Option<ModelEvent>, StreamFailure>> + Send + 'static {
     async_stream::try_stream! {
         let mut lines = crate::sse::payloads(response);
         while let Some(payload) = lines.next().await {
             let payload = payload?;
-            if payload.error_event {
-                let (code, message) = read_error(&payload.data);
-                Err(ModelError::Api { status: 200, code, message, request_id: None })?;
-            }
-            let events = reader.read(&payload.data)?;
+            let events = if payload.error_event {
+                Err(stream_error(&payload.data))
+            } else {
+                reader.read(&payload.data)
+            }.map_err(|error| StreamFailure {
+                error,
+                retry_after: rpc_retry_delay(&payload.data),
+            })?;
             if events.is_empty() && reader.observed() {
                 yield None;
             }
@@ -148,7 +170,7 @@ fn read_response(
                 break;
             }
         }
-        if let Some(usage) = reader.final_usage() {
+        if let Some(usage) = reader.finalize()? {
             yield Some(ModelEvent::Usage(usage));
         }
         let reason = reader.finish().ok_or_else(|| ModelError::Transport(
@@ -194,7 +216,12 @@ async fn api_error(response: reqwest::Response) -> (ModelError, Option<Duration>
         }
     }
     let body = String::from_utf8_lossy(&bytes);
-    let (code, message) = read_error(&body);
+    let (rpc_status, code, message) = parse_error(&body);
+    let status = if status == 200 {
+        rpc_status.unwrap_or(status)
+    } else {
+        status
+    };
     let delay = wait.max(rpc_retry_delay(&body));
     (
         ModelError::Api {
@@ -211,7 +238,9 @@ async fn api_error(response: reqwest::Response) -> (ModelError, Option<Duration>
 fn rpc_retry_delay(body: &str) -> Option<Duration> {
     let root = serde_json::from_str::<Value>(body).ok()?;
     let root = root.get(0).unwrap_or(&root);
-    root.pointer("/error/details")?
+    root.get("error")
+        .unwrap_or(root)
+        .get("details")?
         .as_array()?
         .iter()
         .find_map(|item| {
@@ -227,22 +256,49 @@ fn rpc_retry_delay(body: &str) -> Option<Duration> {
         })
 }
 
+/// An RPC error in a successful SSE response can carry its own numeric HTTP
+/// status alongside a symbolic code (e.g. 503 and UNAVAILABLE).
+pub(crate) fn stream_error(payload: &str) -> ModelError {
+    let (status, code, message) = parse_error(payload);
+    ModelError::Api {
+        status: status.unwrap_or(200),
+        code,
+        message,
+        request_id: None,
+    }
+}
+
+pub(crate) fn read_error(body: &str) -> (Option<String>, String) {
+    let (_, code, message) = parse_error(body);
+    (code, message)
+}
+
 /// The code and message in an error body. Services wrap them differently:
 /// `{"error": {"code", "message"}}` or `{"code", "message"}`, and a streaming request's
 /// error can come with a `data:` prefix.
-pub(crate) fn read_error(body: &str) -> (Option<String>, String) {
+fn parse_error(body: &str) -> (Option<u16>, Option<String>, String) {
     let text = body.trim();
     let text = text.strip_prefix("data:").map_or(text, str::trim);
     let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return (None, clip(text));
+        // The size limit can cut a JSON body in the middle of a private field.
+        let message = if text.starts_with(['{', '[']) {
+            "provider returned malformed or oversized JSON".to_owned()
+        } else {
+            clip(text)
+        };
+        return (None, None, message);
     };
     let value = value.get(0).unwrap_or(&value);
     let error = value
         .get("error")
         .filter(|error| error.is_object())
         .unwrap_or(value);
+    let status = error["code"]
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| (400..=599).contains(n));
     let code = match error.get("code") {
-        Some(Value::String(code)) => Some(code.clone()),
+        Some(Value::String(code)) => Some(clip(code)),
         Some(Value::Number(code)) => Some(
             error
                 .get("status")
@@ -251,11 +307,18 @@ pub(crate) fn read_error(body: &str) -> (Option<String>, String) {
         ),
         _ => None,
     };
+    // Error details can include request fragments and private replay data.
     let message = error
         .get("message")
         .and_then(Value::as_str)
-        .map_or_else(|| clip(text), clip);
-    (code, message)
+        .or_else(|| error.get("detail").and_then(Value::as_str))
+        .or_else(|| value.get("error").and_then(Value::as_str))
+        .or_else(|| value.as_str())
+        .map_or_else(
+            || "provider returned an error without a message".to_owned(),
+            clip,
+        );
+    (status, code, message)
 }
 
 /// Enough of an unexpected body to recognize it, and no more.
