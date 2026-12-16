@@ -28,7 +28,8 @@ uv run --locked --project admin admin/examples/demo.py
 | 구성 | 책임 |
 | --- | --- |
 | StoneTread SDK | 정의 파싱, 참조 해석, 실행 전 검사, 현재 버전과 이력 저장, 승인 및 실행 복구 |
-| `stonetread-admin` | 공통 화면, 조회·검사·저장·삭제·이력·테스트 API, 버전 충돌 처리 |
+| `Admin` | 공통 화면, 조회·검사·저장·삭제·이력·테스트 API, 버전 충돌 처리 |
+| `RunApi` | 별도 선택 라우터에서 대화 생성, 메시지 접수, 실행 조회와 답변 처리 |
 | 앱 | 로그인, 조직과 저장소 연결, 작업별 권한, 게시 규칙, 감사 기록 열람권, 외부 계정과 시크릿 |
 | 별도 테스트 실행기 | 앱이 명시적으로 허용한 도구와 모델만 사용해 선택한 버전을 실행 |
 
@@ -95,6 +96,42 @@ app.mount("/admin", Admin(runtime, authorize=authorize, protected=["support"]))
 6. **이력** — 두 버전의 필드 차이를 비교한다. 과거 버전을 편집기로 불러와 다시 검사한 뒤 새 버전으로 저장한다. 이전 이력은 그대로 남는다.
 7. **테스트** — 앱이 별도 실행기를 제공해야 사용할 수 있다. 저장된 키와 현재 버전을 확인하고, 변경하지 않은 게시본으로만 실행한다. 실제로 실행할 수 있는 도구와 부작용은 앱이 제한해야 한다.
 8. **삭제** — 키를 직접 입력하고 확인한다. 삭제 이력과 과거 승인은 남으며 같은 키로 다른 Agent를 생성할 수 없다.
+
+## 저장한 에이전트로 대화 시작과 재개 {#conversation-api}
+
+대화 실행을 제공하는 앱은 관리 화면과 독립적으로 `RunApi`를 연결한다. `Admin`만 연결한 서버에는 대화 API가 열리지 않는다. 두 서버가 같은 런타임을 쓰면 관리 API에서 등록한 키를 즉시 실행할 수 있다.
+
+```rust
+use stonetread_admin::RunApi;
+
+let runs = RunApi::new(runtime.clone(), authorize_run)?;
+let app = axum::Router::new().nest("/api", runs.router());
+```
+
+```python
+from stonetread_admin import RunApi
+
+app.mount("/api", RunApi(runtime, authorize=authorize_run))
+```
+
+앱은 인증 정보와 `RunAction`을 받아 요청자, 대화 접근권, 실행할 에이전트와 재개 권한을 확인한다. Rust 콜백은 `Option<Author>`, Python 콜백은 사용자 ID 또는 `None`을 반환한다. 권한이 없으면 403으로 거절한다. 생성 시 콜백이 받는 대화 ID는 서버가 발급한다. 앱이 대화 목록과 참여자 관계를 관리하고, 런타임이 모델·도구 실행과 답변 권한을 다시 검사한다.
+
+| 단계 | 호출 | 결과 |
+| --- | --- | --- |
+| 빈 대화 생성 | `POST /api/threads`에 `{"agent":"ops"}` | 저장된 키를 확인하고 201과 `threadId`를 반환한다. 모델은 호출하지 않는다. |
+| 첫 실행 | `POST /api/threads/{thread}/runs`에 `{"agent":"ops","message":"상태 확인","requestId":"m1"}` | 202와 `runId`, `messageSeq`, 재전송 여부를 반환한다. |
+| 실행 조회 | `GET /api/threads/{thread}/runs/{run}` | 현재 상태, 적용된 `definitionRevision`, 공개 응답과 `pendingQuestions`를 반환한다. 실행이 끝날 때까지 기다리지 않는다. |
+| 답변 | `POST /api/threads/{thread}/runs/{run}/resume`에 `{"answers":[{"kind":"approve","questionId":"q1"}]}` | 해당 실행의 질문만 처리한다. 202와 후속 실행 ID를 반환한다. |
+| 대화 복구 | `GET /api/threads/{thread}` | 화면에 표시할 메시지, 남은 질문, 공유 상태를 확인한다. |
+
+한 대화에서 다른 에이전트를 부를 수 있어 메시지를 보낼 때마다 키를 지정한다. 대화를 만든 시점에 버전을 고정하지 않는다. 실행을 준비할 때 최신 게시본을 읽고, 실행 기록에 적용한 버전을 남긴다.
+
+- 같은 메시지의 재전송에는 같은 `requestId`를 쓴다. 같은 대화와 요청 ID에 다른 본문·에이전트·요청자를 쓰면 거절한다. 다음 메시지에는 새 ID를 사용한다.
+- 거절은 `{"kind":"reject","questionId":"q1","reason":"보류"}`, 추가 입력은 `{"kind":"reply","questionId":"q2","value":"화요일"}` 형식이다. 실제 질문의 ID를 사용한다.
+- 승인 대기 상태의 원본 Run은 그대로 남는다. 후속 Run은 시작 시점의 게시본을 읽고 원래 요청자에게 해당 도구와 연결이 여전히 허용되는지 다시 검사한다. 후속 Run의 `continues`와 원본의 `continuedBy`로 서로를 찾는다. 응답을 받지 못한 경우 원본을 먼저 다시 조회한다. 이미 처리했거나 해당 Run에 속하지 않는 질문은 409로 거절한다. 병합된 실행은 `mergedInto`를 따라간다.
+- MySQL을 쓰면 재시작한 프로세스에서도 대화와 실행 ID로 같은 질문을 확인할 수 있다. 인증, 사용자와 조직의 대화 목록도 앱이 재시작 후 복원해야 한다.
+
+[서버 예제와 HTTP 호출 순서](https://github.com/budeul-ai/stonetread/tree/main/admin#live-conversation-api) · [SDK 실행 API](api.md)
 
 ## 접근 경계
 

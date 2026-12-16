@@ -522,6 +522,10 @@ runtime = Runtime(
 - 이미 배포한 마이그레이션을 고치지 않는다.
 - 정의가 없는 앱의 실행 경로에 DB 조회를 추가하지 않는다.
 
+## 저장한 에이전트 실행 {#saved-runs}
+
+[대화와 실행 API](stonetread-admin.md#conversation-api)를 별도 마운트하면 등록한 키로 새 대화를 열고, 메시지를 전송한 뒤 실행 ID로 상태를 읽거나 질문에 답할 수 있다. 관리 화면에서 사용하는 격리된 테스트 실행과 대화의 실행 권한은 서로 독립적이다.
+
 ## 관리자 화면 {#admin}
 
 [StoneTread Admin](stonetread-admin.md)은 별도 선택 모듈이다. `catalog.inventory()`로 선택 목록을 만들고 `check_agent`로 저장 전 검사와 정책 검사를 수행한다. `AgentStore`에서 목록과 이력을 읽으며, 저장 시 버전 충돌을 확인한다. 앱은 인증, 조직별 조회 범위와 권한을 정하고 필요한 경우 격리된 테스트 실행기를 제공한다.
