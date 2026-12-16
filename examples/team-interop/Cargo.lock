@@ -1944,10 +1944,12 @@ version = "0.2.0"
 dependencies = [
  "async-stream",
  "futures",
+ "hex",
  "httpdate",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "stonetread-core",
  "tokio",
  "tokio-util",

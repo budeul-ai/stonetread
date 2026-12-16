@@ -58,7 +58,7 @@ if TYPE_CHECKING:
         WorkerStatus,
         ToolCall,
     )
-    from ._native import Collaboration, PermissionDecision, OpenAiCompatible, ScriptedProvider
+    from ._native import Collaboration, Gemini, PermissionDecision, OpenAiCompatible, ScriptedProvider
 
 __all__ = ["SSE_HEADERS", "Runtime", "Stream"]
 
@@ -425,7 +425,7 @@ class Runtime:
         self,
         *,
         store: MemoryStore | MysqlStore | None = None,
-        model_providers: Sequence[OpenAiCompatible | ScriptedProvider] = (),
+        model_providers: Sequence[Gemini | OpenAiCompatible | ScriptedProvider] = (),
         agents: Sequence[Agent] = (),
         task_leads: Mapping[str, Collaboration] | None = None,
         catalog: Catalog | None = None,

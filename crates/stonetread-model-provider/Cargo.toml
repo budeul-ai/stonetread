@@ -1,6 +1,6 @@
 [package]
 name = "stonetread-model-provider"
-description = "Model providers for StoneTread: any OpenAI-compatible chat completions API, with Qwen Cloud ready to use."
+description = "StoneTread model providers for native Gemini, OpenAI, Qwen Cloud and compatible endpoints."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ publish.workspace = true
 
 [features]
 # Typed Responses wire protocol over our existing retry-aware HTTP transport.
-openai-responses = ["dep:async-openai", "dep:hex", "dep:sha2"]
+openai-responses = ["dep:async-openai"]
 
 [dependencies]
 async-openai = { version = "0.43.0", default-features = false, features = [
@@ -20,12 +20,12 @@ async-openai = { version = "0.43.0", default-features = false, features = [
 ], optional = true }
 async-stream.workspace = true
 futures.workspace = true
-hex = { workspace = true, optional = true }
+hex.workspace = true
 httpdate = "1.0.3"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { workspace = true, optional = true }
+sha2.workspace = true
 stonetread-core.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["codec", "io"] }

@@ -23,7 +23,7 @@ use crate::convert::{self, Record};
 use crate::errors::{self, Failure};
 use crate::hooks::{self, ObserverAdapter, ResolverAdapter};
 use crate::policy::{PyContextPolicy, PyOutputSpeed};
-use crate::provider::{PyOpenAiCompatible, PyScriptedProvider};
+use crate::provider::{PyGemini, PyOpenAiCompatible, PyScriptedProvider};
 use crate::question::PyAnswer;
 use crate::store::{PyMemoryStore, PyMysqlStore};
 use crate::stream::{Opening, ResponseSubscription, TaskSubscription, WatchSubscription};
@@ -235,11 +235,14 @@ fn add_provider(builder: RuntimeBuilder, provider: &Bound<'_, PyAny>) -> PyResul
     if let Ok(openai) = provider.cast::<PyOpenAiCompatible>() {
         return Ok(builder.model_provider(openai.get().provider.clone()));
     }
+    if let Ok(gemini) = provider.cast::<PyGemini>() {
+        return Ok(builder.model_provider(gemini.get().provider.clone()));
+    }
     if let Ok(scripted) = provider.cast::<PyScriptedProvider>() {
         return Ok(builder.model_provider(scripted.get().provider.clone()));
     }
     Err(PyTypeError::new_err(format!(
-        "model_providers= takes openai(..), openai_responses(..), qwen_cloud(..), OpenAiCompatible(..) and ScriptedProvider(..), not {}",
+        "model_providers= takes openai(..), openai_responses(..), qwen_cloud(..), gemini(..), Gemini(..), OpenAiCompatible(..) and ScriptedProvider(..), not {}",
         type_name(provider)
     )))
 }

@@ -1,12 +1,13 @@
-//! The model providers: `openai(..)`, `qwen_cloud(..)`, `OpenAiCompatible(..)` and
-//! the scripted model of `stonetread.testing`.
+//! Native Gemini, OpenAI-compatible services and `stonetread.testing` scripts.
 
 use pyo3::exceptions::{PyAssertionError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList, PyMapping, PyString};
 use stonetread::model::ChatMessage;
 use stonetread::testing::{Reply, ScriptedProvider, ScriptedRequest};
-use stonetread::{OpenAiCompatible, model::ModelError, openai, openai_responses, qwen_cloud};
+use stonetread::{
+    Gemini, OpenAiCompatible, gemini, model::ModelError, openai, openai_responses, qwen_cloud,
+};
 
 use crate::bridge::type_name;
 use crate::convert::{self, Record};
@@ -19,20 +20,23 @@ pub(crate) struct PyOpenAiCompatible {
     pub(crate) provider: OpenAiCompatible,
 }
 
-fn with_models(
-    mut provider: OpenAiCompatible,
+fn with_models<P>(
+    mut provider: P,
     models: Option<&Bound<'_, PyAny>>,
-) -> PyResult<OpenAiCompatible> {
+    register: impl Fn(P, String, stonetread::ModelSpec) -> P,
+) -> PyResult<P> {
     let Some(models) = models.filter(|models| !models.is_none()) else {
         return Ok(provider);
     };
-    let Ok(models) = models.cast::<PyDict>() else {
+    let Ok(models) = models.cast::<PyMapping>() else {
         return Err(PyTypeError::new_err(format!(
-            "models is a dict of model name to ModelSpec, not {}",
+            "models is a mapping of model name to ModelSpec, not {}",
             type_name(models)
         )));
     };
-    for (name, spec) in models.copy()?.iter() {
+    let snapshot = PyDict::new(models.py());
+    snapshot.update(models)?;
+    for (name, spec) in snapshot.iter() {
         let name = convert::name(&name, "a key of models")?;
         let spec = spec.cast::<PyModelSpec>().map_err(|_| {
             PyTypeError::new_err(format!(
@@ -40,7 +44,7 @@ fn with_models(
                 type_name(&spec)
             ))
         })?;
-        provider = provider.model(name, spec.get().value.clone());
+        provider = register(provider, name, spec.get().value.clone());
     }
     Ok(provider)
 }
@@ -80,7 +84,7 @@ impl PyOpenAiCompatible {
             provider = provider.thinking_field(field);
         }
         Ok(Self {
-            provider: with_models(provider, models)?,
+            provider: with_models(provider, models, OpenAiCompatible::model)?,
         })
     }
 
@@ -98,7 +102,7 @@ fn environment_provider(
     let _tokio = crate::rt::handle()?.enter();
     let provider = build().map_err(|error| errors::to_py(py, &stonetread::Error::from(error)))?;
     Ok(PyOpenAiCompatible {
-        provider: with_models(provider, models)?,
+        provider: with_models(provider, models, OpenAiCompatible::model)?,
     })
 }
 
@@ -128,6 +132,65 @@ fn py_qwen_cloud(
     models: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyOpenAiCompatible> {
     environment_provider(py, models, qwen_cloud)
+}
+
+/// Native Gemini Developer API. Credentials are never included in repr.
+#[pyclass(frozen, module = "stonetread", name = "Gemini")]
+pub(crate) struct PyGemini {
+    pub(crate) provider: Gemini,
+}
+
+impl PyGemini {
+    fn build(
+        py: Python<'_>,
+        provider: Result<Gemini, ModelError>,
+        models: Option<&Bound<'_, PyAny>>,
+        retries: Option<u32>,
+    ) -> PyResult<Self> {
+        let mut provider = provider.map_err(|e| errors::to_py(py, &stonetread::Error::from(e)))?;
+        if let Some(count) = retries {
+            provider = provider.max_retries(count);
+        }
+        Ok(Self {
+            provider: with_models(provider, models, Gemini::model)?,
+        })
+    }
+}
+
+#[pymethods]
+impl PyGemini {
+    #[new]
+    #[pyo3(signature = (api_key, *, base_url=None, models=None, max_retries=None))]
+    fn new(
+        py: Python<'_>,
+        api_key: &str,
+        base_url: Option<&str>,
+        models: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = convert::numeric)] max_retries: Option<u32>,
+    ) -> PyResult<Self> {
+        let _tokio = crate::rt::handle()?.enter();
+        let provider = match base_url {
+            None => Gemini::new(api_key),
+            Some(url) => Gemini::with_base_url(url, api_key),
+        };
+        Self::build(py, provider, models, max_retries)
+    }
+
+    #[allow(clippy::unused_self)] // A Python method. Never format a credential.
+    fn __repr__(&self) -> &'static str {
+        "Gemini()"
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "gemini", signature = (*, models=None, max_retries=None))]
+fn py_gemini(
+    py: Python<'_>,
+    models: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = convert::numeric)] max_retries: Option<u32>,
+) -> PyResult<PyGemini> {
+    let _tokio = crate::rt::handle()?.enter();
+    PyGemini::build(py, gemini(), models, max_retries)
 }
 
 // ---- the scripted model (stonetread.testing) ----
@@ -428,6 +491,8 @@ impl PyScriptedProvider {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyGemini>()?;
+    m.add_function(wrap_pyfunction!(py_gemini, m)?)?;
     m.add_class::<PyOpenAiCompatible>()?;
     m.add_class::<PyPause>()?;
     m.add_class::<PyScriptedProvider>()?;

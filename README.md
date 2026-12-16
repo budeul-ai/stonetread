@@ -154,6 +154,7 @@ To give an agent instructions and tools inside your running app, see [runtime sk
 
 ## Build on the example
 
+- [Use native Gemini](https://budeul-ai.github.io/stonetread/components/model-provider/#gemini) with `GEMINI_API_KEY` and `gemini:<model-id>` in Rust or Python.
 - [Connect a live model](https://budeul-ai.github.io/stonetread/components/model-provider/) and replace the scripted reply.
 - [Add a gate](https://budeul-ai.github.io/stonetread/components/permissions/) when a decision depends on arguments or current user permissions.
 - [Stream a response](https://budeul-ai.github.io/stonetread/components/streaming/) and reconnect from the last processed event.

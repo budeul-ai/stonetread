@@ -1,7 +1,7 @@
 ---
 title: ModelProvider
 sidebar_label: ModelProvider
-description: OpenAI 호환 서버를 등록하고 agent의 모델과 요청 옵션을 설정하는 방법
+description: Gemini, OpenAI, Qwen과 호환 서버를 등록하고 Agent의 모델과 요청 옵션을 설정하는 방법
 ---
 
 import Tabs from '@theme/Tabs';
@@ -10,6 +10,66 @@ import TabItem from '@theme/TabItem';
 # ModelProvider
 
 `ModelProvider`는 Runtime이 준비한 메시지와 도구 정의를 받아 모델 응답을 스트리밍하는 Rust 인터페이스다. `OpenAiCompatible`은 스트리밍을 지원하는 OpenAI Chat Completions 호환 서버에 연결한다.
+
+## Gemini Native Provider {#gemini}
+
+서버에 `GEMINI_API_KEY`를 설정하고 모델을 `gemini:<모델 ID>`로 지정한다. 두 SDK 모두 [Gemini Developer API](https://ai.google.dev/api/generate-content#method:-models.streamgeneratecontent)의 `streamGenerateContent?alt=sse`에 연결한다. 선택한 대화 내용과 도구 정의가 Google에 전송된다. 실제 호출에는 비용이 발생할 수 있다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+use stonetread::prelude::*;
+
+let runtime = Runtime::builder()
+    .store(MemoryStore::new())
+    .model_provider(gemini()?)
+    .agent(Agent::builder("desk")
+        .model("gemini:gemini-3.5-flash")
+        .build()?)
+    .build().await?;
+```
+
+[실제 도구 호출과 승인 후 재개](../../examples/handbook/src/bin/gemini-approval.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+from stonetread import Agent, MemoryStore, Runtime, gemini
+
+runtime = Runtime(
+    store=MemoryStore(),
+    model_providers=[gemini()],
+    agents=[Agent("desk", model="gemini:gemini-3.5-flash")],
+)
+```
+
+[실제 도구 호출과 승인 후 재개](../../examples/handbook/python/gemini-approval.py)
+
+</TabItem>
+</Tabs>
+
+계정별 키를 주입하려면 Rust의 `Gemini::new(key)?` 또는 Python의 `Gemini(key)`를 사용한다. 신뢰하는 게이트웨이는 `Gemini::with_base_url(url, key)?` 또는 `Gemini(key, base_url=url)`로 버전을 포함한 기본 주소를 지정한다. 자격 증명은 `x-goog-api-key` 헤더에만 넣는다. 주소는 HTTPS를 사용한다. 로컬 테스트용 루프백에서만 HTTP를 허용하며 리디렉션을 따라가지 않는다.
+
+| StoneTread 설정 | Gemini 요청과 응답 |
+| --- | --- |
+| `ModelParams.max_tokens`, `temperature`, `top_p` | `generationConfig.maxOutputTokens`, `temperature`, `topP`로 전달한다. |
+| `ModelParams.extra` | 네이티브 `generationConfig` 필드를 받는다. 예를 들어 지원 모델에서는 `thinkingConfig`에 `{"thinkingLevel":"LOW"}`를 전달한다. `thinking`과 동시에 지정할 수 없다. |
+| `tool_choice` | `extra`에서 `auto`, `none`, `required` 또는 `{"type":"function","function":{"name":"lookup"}}`을 지정한다. 지정 함수는 현재 공개 목록에 있어야 한다. |
+| `parallel_tool_calls` | 기본적으로 한 응답의 여러 함수 호출을 허용한다. `false`이면 복수 호출 응답을 도구 실행 전에 거부한다. 서로 다른 Task의 동시 실행에는 영향을 주지 않는다. |
+| `Usage` | 응답의 마지막 누적 사용량을 한 번 전달한다. 입력에 도구 프롬프트, 출력에 사고 토큰을 포함한다. 캐시 적중과 사고 토큰은 각각 세부 항목에도 기록한다. |
+
+### 승인 후 같은 호출 이어가기
+
+Gemini가 반환한 [서명](https://ai.google.dev/gemini-api/docs/thought-signatures)과 함수 호출 ID는 모델 호출 기록에 보관한다. 대화 메시지와 AG-UI에는 넣지 않는다. 저장소를 유지한 채 같은 요청자가 승인하면 새 Run에서 원래 함수 호출과 도구 결과를 순서대로 복원한다. 현재 단계에 필요한 호출 기록이 없으면 오류로 종료한다. 이전 서명은 같은 모델과 엔드포인트에서만 복원한다. 승인 대기 중에는 모델과 도구 연결을 유지하고, 호출 기록의 보존 기간을 충분히 둔다.
+
+기본 모델은 `gemini-3.5-flash`다. `STONETREAD_GEMINI_MODEL` 환경 변수에 `gemini-3.5-flash-lite` 같은 모델 ID를 지정해 예제를 실행할 수도 있다. 아래 프로그램은 임의의 슬롯을 조회하고 로컬 장부에 예약을 기록한다. 실행 중 Runtime을 다시 열고 테스트 코드가 승인을 제출한다. 승인 전에는 기록이 없고 이후 단 한 건의 영수증이 응답과 일치해야 한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin gemini-approval
+uv run --locked --project examples/handbook python examples/handbook/python/gemini-approval.py
+```
 
 ## Responses API 선택하기
 

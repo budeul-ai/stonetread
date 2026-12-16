@@ -53,6 +53,7 @@ from ._native import (
     ModelParams,
     ModelSpec,
     MysqlStore,
+    Gemini,
     OpenAiCompatible,
     OutputSpeed,
     Approval,
@@ -74,6 +75,7 @@ from ._native import (
     last_event_id,
     openai,
     openai_responses,
+    gemini,
     qwen_cloud,
 )
 from ._records import (
@@ -177,6 +179,7 @@ __all__ = [
     "ObserverFailedError",
     "ModelSpec",
     "MysqlStore",
+    "Gemini",
     "OpenAiCompatible",
     "OutputSpeed",
     "OutputCursor",
@@ -250,6 +253,7 @@ __all__ = [
     "last_event_id",
     "openai",
     "openai_responses",
+    "gemini",
     "qwen_cloud",
     "tool",
     "tools",

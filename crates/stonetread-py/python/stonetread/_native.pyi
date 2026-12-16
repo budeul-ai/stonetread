@@ -78,6 +78,7 @@ __all__ = [
     "ModelSpec",
     "MysqlStore",
     "NativeRuntime",
+    "Gemini",
     "OpenAiCompatible",
     "OutputSpeed",
     "Approval",
@@ -118,6 +119,7 @@ __all__ = [
     "observers_delivered",
     "openai",
     "openai_responses",
+    "gemini",
     "qwen_cloud",
     "run_start",
     "start",
@@ -291,6 +293,18 @@ class MysqlStore:
     def agents(self) -> AgentStore: ...
     def migrate(self) -> Coroutine[Any, Any, None]:
         """Applies the schema migrations not applied yet."""
+
+@final
+class Gemini:
+    """The native Gemini Developer API, with a key supplied by the application."""
+
+    def __new__(
+        cls, api_key: str, *, base_url: str | None = None,
+        models: Mapping[str, ModelSpec] | None = None, max_retries: int | None = None,
+    ) -> Gemini: ...
+
+def gemini(*, models: Mapping[str, ModelSpec] | None = None, max_retries: int | None = None) -> Gemini:
+    """Read GEMINI_API_KEY. Select a model with gemini:<model-id>."""
 
 @final
 class OpenAiCompatible:

@@ -13,6 +13,22 @@ Requires CPython 3.14+. Wheels cover 3.14 and 3.15, including free-threaded buil
 on Linux x86_64 (glibc 2.28+) and macOS 11+ arm64. A source build requires Rust 1.100+
 and a native build toolchain.
 
+## Connect to native Gemini
+
+Set `GEMINI_API_KEY` in the server environment. Live requests send the selected conversation and tools to Google and may incur charges.
+
+```python
+from stonetread import Agent, MemoryStore, Runtime, gemini
+
+runtime = Runtime(
+    store=MemoryStore(),
+    model_providers=[gemini()],
+    agents=[Agent("desk", model="gemini:gemini-3.5-flash")],
+)
+```
+
+The [approval example](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/python/gemini-approval.py) reopens the runtime and verifies the signed tool turn before recording a synthetic reservation.
+
 ## Run offline
 
 Save as `hello.py` and run `uv run python hello.py`. The scripted model prints

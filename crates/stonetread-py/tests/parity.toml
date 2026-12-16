@@ -1295,6 +1295,18 @@ python = "crates/stonetread-py/tests/test_definitions.py::test_invalid_provider_
 rust = "crates/stonetread/tests/definitions.rs::invalid_provider_and_policy_do_not_call_model"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_gemini.py::test_gemini_credentials"
+rust = "crates/stonetread-model-provider/tests/gemini.rs::credentials_and_endpoint_are_private"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_gemini.py::test_signed_tool_turn_survives_runtime_restart"
+rust = "crates/stonetread/tests/gemini.rs::signed_tool_turn_survives_runtime_restart"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_gemini.py::test_signed_tool_turn_survives_mysql_reopen"
+rust = "crates/stonetread/tests/gemini.rs::signed_tool_turn_survives_mysql_reopen"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links"
 rust = "crates/stonetread/tests/definitions.rs::published_agent_accepts_tasks_by_opt_in_and_retains_reply_links"
 

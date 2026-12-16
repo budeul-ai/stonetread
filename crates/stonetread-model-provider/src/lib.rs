@@ -1,9 +1,11 @@
 //! Model providers for StoneTread.
 //!
+//! [`Gemini`] streams native Gemini content and replays signed function calls.
+//! [`gemini()`] reads `GEMINI_API_KEY`.
 //! One provider covers every service that speaks the `OpenAI` chat completions API:
 //! [`OpenAiCompatible`]. [`openai()`] and [`qwen_cloud`] configure it for OpenAI and Qwen Cloud.
 //! Enable the `openai-responses` feature to use `openai_responses()` or select
-//! `OpenAiCompatible::responses()` for a custom endpoint. Both protocols process
+//! `OpenAiCompatible::responses()` for a custom endpoint. All three adapters process
 //! one JSON object per SSE data line. Invalid UTF-8 or a line longer than
 //! [`stonetread_core::limits::MAX_PAYLOAD_BYTES`] fails the request.
 //!
@@ -28,7 +30,11 @@
 //! # }
 //! ```
 
+mod gemini;
 mod openai;
+mod transport;
+pub use gemini::{Gemini, gemini};
+use stonetread_core::model::ModelError;
 pub mod scripted;
 mod sse;
 
@@ -42,3 +48,10 @@ pub use openai::{
 pub(crate) const QWEN_API_KEY: &str = "QWEN_API_KEY";
 /// The environment variable that holds the Qwen Cloud base URL.
 pub(crate) const QWEN_BASE_URL: &str = "QWEN_BASE_URL";
+
+fn api_key(variable: &str) -> Result<String, ModelError> {
+    std::env::var(variable)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| ModelError::Config(format!("{variable} is not set")))
+}

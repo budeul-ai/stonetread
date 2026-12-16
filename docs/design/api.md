@@ -169,6 +169,8 @@ v0.1.0 이후 추가된 [도구 호출 한도](../components/agents.mdx#tool-cal
 
 `ModelProvider`는 `Runtime`에 등록한다. `provider:model`에서 접두사가 등록된 제공자 이름이면 그 제공자에 `model`을 전달한다. 전체 이름이 제공자 이름과 같으면 해당 제공자를 선택한다. 콜론이 없는 나머지 이름은 첫 제공자로 보낸다. 등록하지 않은 접두사는 오류다. 콜론을 포함한 모델은 `ollama:qwen3:8b`처럼 제공자를 붙인다. [ModelProvider](../components/model-provider.mdx) · [모델 선택 구현](../../crates/stonetread-core/src/model.rs)
 
+[Gemini Native Provider](../components/model-provider.mdx#gemini)는 두 SDK에서 `GEMINI_API_KEY`를 읽는 `gemini()`와 명시적인 키를 받는 `Gemini`를 제공한다. 에이전트에는 `gemini:<모델 ID>`를 지정한다. 도구 호출 뒤 승인으로 중단하면 동일한 저장소에서 `answer`로 재개할 수 있다.
+
 OpenAI Responses는 Rust에서 `openai-responses` 기능을 켜고 `openai_responses()?`, Python에서 `openai_responses()`로 등록한다. Rust의 `OpenAiCompatible::tool_policy`로 [모델별 그룹 전송과 지연 로딩](../components/model-provider.mdx#tool-groups)을 정한다. `Runtime::builder().tokenizer(model, counter)`는 [모델별 토큰 계산](../components/context.mdx)에 사용할 `TokenCounter`를 지정한다.
 
 모델 요청을 검사할 때는 `ScriptedProvider`의 요청 기록을 읽는다. Rust의 `ChatMessage`와 Python의 `testing.ChatMessage`에는 모델에 전달된 텍스트와 역할이 있다. `framework` 표시는 숨은 참고 메시지, 압축 요약, 압축용 입력, 도구 결과를 대신하는 메시지를 구분한다. [모델 메시지 정의](../../crates/stonetread-core/src/model.rs)

@@ -9,16 +9,16 @@ pub use crate::openai_responses;
 pub use crate::{
     AcceptedMessage, Agent, AgentKey, AgentResolver, AguiRunOptions, Answer, Approval, Author,
     ClientToolResult, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
-    Data, ErrorCode, ExecutionScope, ExternalMessage, FinishedRun, GateDecision, GateError, Grant,
-    GrantQuery, Input, Instruction, Interrupt, MemoryStore, Message, MessageId, ModelSpec,
+    Data, ErrorCode, ExecutionScope, ExternalMessage, FinishedRun, GateDecision, GateError, Gemini,
+    Grant, GrantQuery, Input, Instruction, Interrupt, MemoryStore, Message, MessageId, ModelSpec,
     NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion, PermissionDecision,
     PermissionInfo, PermissionMode, PermissionSource, Question, QuestionId, QuestionKind, Received,
     RecentRuns, Remember, RememberInfo, ResolveError, RunHandle, RunId, RunObserver, RunRef,
     RunRequest, RunResult, RunSnapshot, RunStart, RunStatus, Runtime, Skill, SkillToolset,
     StoredMessage, Subagent, SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy,
     ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolError, ToolEvent,
-    ToolGroup, ToolMember, ToolResult, ToolTarget, ToolsetPolicy, load_skills_from_dir, openai,
-    qwen_cloud, shutdown_signal, tool, toolset,
+    ToolGroup, ToolMember, ToolResult, ToolTarget, ToolsetPolicy, gemini, load_skills_from_dir,
+    openai, qwen_cloud, shutdown_signal, tool, toolset,
 };
 pub use crate::{
     AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,
