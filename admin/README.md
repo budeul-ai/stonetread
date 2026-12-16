@@ -119,6 +119,94 @@ with httpx.Client(
     print(result.json()["text"])
 ```
 
+## Live conversation API
+
+Mount `RunApi` separately when a product needs to run published agents. The editor's
+`Access` flags and its isolated `test_with` callback grant no conversation access.
+The runtime handles admission, execution, questions and recovery. The host owns user
+authentication, thread membership, per-agent access and who may answer a particular run.
+
+```rust
+use stonetread_admin::RunApi;
+
+// authorize_run receives (HeaderMap, RunAction) and returns Option<Author> asynchronously.
+let runs = RunApi::new(runtime.clone(), authorize_run)?;
+let app = axum::Router::new().nest("/api", runs.router());
+```
+
+```python
+from stonetread_admin import RunApi
+
+# authorize_run(request, action) returns the authenticated actor ID or None.
+app.mount("/api", RunApi(runtime, authorize=authorize_run))
+```
+
+Return an identity only after authorizing the requested operation. On creation, the
+application receives the server-generated thread ID and selected agent. Track membership
+in durable application storage. A read grant covers the conversation's visible messages
+and questions. The runtime separately applies `agent_policy`, tool permissions and
+`may_answer`. With cookies, retain the host's session and CSRF checks.
+
+| Method and route under the mount | JSON input and result |
+| --- | --- |
+| `POST /threads` | `{"agent":"ops"}` validates a saved definition, creates an empty conversation and returns `threadId` with 201. |
+| `POST /threads/{thread}/runs` | `{"agent":"ops","requestId":"msg-1","message":"Check status"}` returns 202 with the admitted `runId`, `messageSeq` and `replayed`. |
+| `GET /threads/{thread}` | Visible messages, current questions and any shared state. |
+| `GET /threads/{thread}/runs/{run}` | Immediate run status, `definitionRevision`, last complete public assistant text, open questions, continuation and merge links. |
+| `POST /threads/{thread}/runs/{run}/resume` | `{"answers":[{"questionId":"…","kind":"approve"}]}` returns 202 with the continuation ID. Use `reject` with an optional `reason`, or `reply` with a JSON `value` for input questions. |
+
+Every request body uses JSON with a 256 KiB limit. Each new message explicitly selects its
+agent because a thread can host more than one. The selected definition is resolved when
+the worker prepares the run. Keep the same request ID, agent, actor and text on delivery
+retries. The store reserves a run and persists the message atomically. A conflicting
+delivery is refused. Use a fresh request ID for the next turn.
+
+On interruption, retain the thread ID and original run ID. Submit only questions for
+that run. After a lost response, read the original run's `continuedBy` and follow it.
+The new run's `continues` points back. Its worker checks the latest definition and
+revalidates the original requester’s tool access before making any call. Follow `mergedInto` for merged submissions.
+A closed or unrelated question returns 409. Use the runtime's AG-UI subscriptions when
+the application also needs streamed events.
+
+### Run the offline HTTP example
+
+From the repository root, run the [Axum example](examples/conversations.rs). It uses
+one demo caller and one editor on loopback with public, synthetic identities. Use
+only disposable data. The example exposes no external model or remote tool.
+
+```sh
+cargo run --locked --manifest-path admin/Cargo.toml --example conversations
+```
+
+From a second shell, use the two identities separately.
+
+```sh
+base=http://127.0.0.1:8790
+curl -fsS "$base/admin/api/agents" -H 'Authorization: Bearer demo-editor' \
+  -H 'X-StoneTread-Admin: 1' --json '{"key":"ops","model":"local","instructions":"Check status","tools":["service_status"]}'
+caller='Authorization: Bearer demo-user'
+thread=$(curl -fsS "$base/api/threads" -H "$caller" --json '{"agent":"ops"}' | jq -r .threadId)
+runs="$base/api/threads/$thread/runs"
+run=$(curl -fsS "$runs" -H "$caller" --json '{"agent":"ops","requestId":"msg-1","message":"Check status"}' | jq -r .runId)
+curl -fsS "$runs/$run" -H "$caller" | jq
+```
+
+Read the run again until it is interrupted. Inspect the question before approving it.
+The example's tool only returns a simulated service status.
+
+```sh
+question=$(curl -fsS "$runs/$run" -H "$caller" | jq -er '.pendingQuestions[0].id')
+answer=$(jq -n --arg id "$question" '{answers:[{kind:"approve",questionId:$id}]}')
+next=$(curl -fsS "$runs/$run/resume" -H "$caller" --json "$answer" | jq -er .runId)
+curl -fsS "$runs/$next" -H "$caller" | jq
+```
+
+For restart recovery set `STONETREAD_RUN_DEMO_MYSQL_URL` to a dedicated, empty database
+on `127.0.0.1` and add `--features mysql` to the server command before startup.
+Stop the process while interrupted, restart it with the same database and resume using
+the saved IDs. The [live regression](tests/mysql_restart.py) verifies this path with eight
+concurrent answers and a second restart. Memory-only data disappears on process exit.
+
 ## Publishing and running
 
 - Keep authentication, session expiry, origin checks, CSRF protection, audit visibility
@@ -140,8 +228,8 @@ From this directory with Rust 1.100+, uv and Node installed, run the following.
 
 ```sh
 cargo fmt --all --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
 node --check python/stonetread_admin/assets/admin.js
 node --test tests/*.test.mjs
 uv sync --locked --python 3.14

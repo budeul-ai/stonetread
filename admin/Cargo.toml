@@ -18,6 +18,9 @@ include = [
   "/Cargo.lock",
 ]
 
+[features]
+mysql = ["stonetread/mysql"]
+
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["json", "query"] }
 serde = { version = "1", features = ["derive"] }
@@ -26,7 +29,8 @@ stonetread = { path = "../crates/stonetread", version = "=0.2.0", default-featur
 time = { version = "0.3.55", features = ["formatting"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+url = "2"
 tower = { version = "0.5", features = ["util"] }
 stonetread = { path = "../crates/stonetread", features = ["testing"], default-features = false }
 axum = "0.8.9"

@@ -130,9 +130,12 @@ jobs:
           version: "0.13.15"
           checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"
           enable-cache: false
+      - name: Start a disposable MySQL for the conversation restart test
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-mysql.sh" start
       - run: cargo fmt --all --check
-      - run: cargo test --locked
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-features
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo build --locked --example conversations --features mysql
       - run: cmp ../docs/static/img/stonetread.svg python/stonetread_admin/assets/stonetread.svg
       - run: node --check python/stonetread_admin/assets/admin.js
       - run: node --test tests/*.test.mjs
@@ -143,6 +146,13 @@ jobs:
           uv pip install --reinstall --no-deps "$RUNNER_TEMP"/wheels/stonetread_admin-*.whl
           .venv/bin/python -I -m pytest -q tests
           .venv/bin/python -I -m mypy --strict python examples/demo.py
+      - name: Resume the exact run after restarting the HTTP server
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/ci-mysql.sh" wait
+          docker exec stonetread-mysql mysql -uroot -pstonetread-root -e 'CREATE DATABASE st_admin_runs'
+          .venv/bin/python -I tests/mysql_restart.py
+        env:
+          STONETREAD_RUN_DEMO_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316/st_admin_runs
 
   deskhand:
     runs-on: ubuntu-latest

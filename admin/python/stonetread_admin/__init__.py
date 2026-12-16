@@ -5,26 +5,25 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from importlib.resources import files
-from inspect import isawaitable
 from typing import Protocol, runtime_checkable
 
 from starlette.requests import Request
 from starlette.responses import Response, JSONResponse
 from starlette.routing import Route, Router
-from starlette.types import Scope, Receive, Send
 from stonetread import (
     AgentDir,
     AgentSource,
     AgentSpec,
     AgentRevision,
-    AgentSpecError,
     CheckedAgent,
     Runtime,
-    StoneTreadError,
     StoredAgent,
 )
 
-__all__ = ["Access", "Admin", "WritableSource"]
+from ._http import Endpoint, Rejected, body, forbidden, resolve, valid_id, valid_revision
+from .runs import RunAction, RunApi
+
+__all__ = ["Access", "Admin", "WritableSource", "RunAction", "RunApi"]
 
 
 ASSETS = {
@@ -69,26 +68,6 @@ type Policy = Callable[[str, CheckedAgent], bool | Awaitable[bool]]
 type Tester = Callable[[str, StoredAgent, str], Awaitable[str]]
 
 
-async def resolve[T](result: T | Awaitable[T]) -> T:
-    if isawaitable(result):
-        return await result
-    return result
-
-
-class Rejected(Exception):
-    def __init__(self, status: int, code: str = "INVALID_ARGUMENT") -> None:
-        self.status = status
-        self.code = code
-
-
-def valid_id(value: str) -> bool:
-    return 1 <= len(value) <= 128 and all(33 <= ord(c) <= 126 for c in value)
-
-
-def valid_revision(value: str) -> bool:
-    return 1 <= len(value) <= 256 and all(33 <= ord(c) <= 126 and c != '"' for c in value)
-
-
 def expected(request: Request) -> str:
     values = request.headers.getlist("if-match")
     if len(values) == 1:
@@ -104,15 +83,6 @@ def record(key: str, row: StoredAgent, status: int = 200) -> Response:
     return JSONResponse(row.to_dict(), status, headers={"ETag": f'"{row.revision}"'})
 
 
-async def body(request: Request, limit: int = 256 * 1024) -> bytes:
-    raw = bytearray()
-    async for chunk in request.stream():
-        if len(raw) + len(chunk) > limit:
-            raise Rejected(413, "TOO_LARGE")
-        raw.extend(chunk)
-    return bytes(raw)
-
-
 async def draft(request: Request) -> AgentSpec:
     media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if media == "application/json":
@@ -122,11 +92,7 @@ async def draft(request: Request) -> AgentSpec:
     raise Rejected(415, "UNSUPPORTED_MEDIA_TYPE")
 
 
-def forbidden() -> Rejected:
-    return Rejected(403, "FORBIDDEN")
-
-
-class Admin:
+class Admin(Endpoint):
     """Use one runtime, scoped source and authentication callback per mount.
 
     Supplying a tester is an explicit opt-in. The application must isolate it
@@ -183,38 +149,6 @@ class Admin:
             ]
         )
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self.router(scope, receive, send)
-
-    async def handle(self, request: Request) -> Response:
-        try:
-            response = await self.dispatch(request)
-        except Rejected as e:
-            response = JSONResponse({"code": e.code}, e.status)
-        except AgentSpecError as e:
-            response = JSONResponse({"code": e.code, "issues": e.issues}, 422)
-        except StoneTreadError as e:
-            status = {
-                "AGENT_ALREADY_EXISTS": 409,
-                "AGENT_REVISION_CONFLICT": 409,
-                "AGENT_NOT_FOUND": 404,
-                "INVALID_ID": 400,
-                "INVALID_ARGUMENT": 400,
-            }.get(e.code, 503)
-            response = JSONResponse({"code": e.code}, status)
-        response.headers.update(
-            {
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": (
-                    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-                    "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-                ),
-            }
-        )
-        return response
-
     async def checked(self, user: Access, spec: AgentSpec) -> CheckedAgent:
         # Resolve no delegation target outside the read scope, even during validation.
         if self.keys is not None and (
@@ -269,8 +203,6 @@ class Admin:
 
     async def dispatch(self, request: Request) -> Response:
         headers = request.headers
-        if headers.get("sec-fetch-site") not in (None, "none", "same-origin"):
-            raise forbidden()
         asset = request.url.path.rsplit("/", 1)[-1]
         if asset == "":
             asset = "index.html"

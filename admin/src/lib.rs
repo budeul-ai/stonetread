@@ -1,5 +1,8 @@
 //! Optional Axum console. Each mount is one visibility boundary. The host must
 //! authenticate every request and supply a catalog and source scoped to that user group.
+mod runs;
+pub use runs::{RunAction, RunApi};
+
 use axum::{
     Extension, Json, Router,
     body::Bytes,
@@ -308,7 +311,12 @@ impl From<Error> for ApiError {
             ErrorCode::AgentRevisionConflict | ErrorCode::AgentAlreadyExists => {
                 StatusCode::CONFLICT
             }
-            ErrorCode::AgentNotFound => StatusCode::NOT_FOUND,
+            ErrorCode::AgentNotFound
+            | ErrorCode::ThreadNotFound
+            | ErrorCode::RunNotFound
+            | ErrorCode::ThreadDeleted => StatusCode::NOT_FOUND,
+            ErrorCode::AnswerNotAllowed => StatusCode::FORBIDDEN,
+            ErrorCode::QuestionNotPending | ErrorCode::ThreadArchived => StatusCode::CONFLICT,
             ErrorCode::InvalidId | ErrorCode::InvalidArgument => StatusCode::BAD_REQUEST,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         };
@@ -347,26 +355,23 @@ async fn guard(State(app): State<Admin>, mut req: Request, next: Next) -> Respon
     }
     access.test &= app.test.is_some();
     req.extensions_mut().insert(access);
-    let response = next.run(req).await;
-    // Axum's query and body extractors normally return plain text, including
-    // fragments of submitted data. All API errors use the same JSON envelope.
-    if api
-        && response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .is_none_or(|v| v != "application/json")
-    {
-        match response.status() {
-            StatusCode::BAD_REQUEST => return BAD.into_response(),
-            StatusCode::PAYLOAD_TOO_LARGE => return TOO_LARGE.into_response(),
-            _ => (),
-        }
-    }
-    response
+    next.run(req).await
 }
 
 async fn response_headers(req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
+    // Replace extractor diagnostics (which may include user input) with JSON.
+    if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_none_or(|v| v != "application/json")
+    {
+        match response.status() {
+            StatusCode::BAD_REQUEST => response = BAD.into_response(),
+            StatusCode::PAYLOAD_TOO_LARGE => response = TOO_LARGE.into_response(),
+            _ => (),
+        }
+    }
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
