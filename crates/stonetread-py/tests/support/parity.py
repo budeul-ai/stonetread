@@ -41,6 +41,7 @@ FILES = {
     "test_dispatch.py": None,
     "test_external_intake.py": None,
     "test_subagents.py": None,
+    "test_definitions.py": "definitions.rs",
 }
 # Rust files whose tests without a Python twin are listed as `rust_only`, with the twin files'.
 ALSO_SCANNED = ["shutdown.rs", "sigterm.rs"]

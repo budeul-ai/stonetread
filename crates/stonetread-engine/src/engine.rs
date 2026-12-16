@@ -146,6 +146,7 @@ pub struct EngineBuilder {
     manual: bool,
     providers: Vec<Arc<dyn ModelProvider>>,
     agents: Vec<Agent>,
+    task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     resolver: Option<Arc<dyn AgentResolver>>,
     gate: Option<Arc<AppGateFn>>,
     data: DataMap,
@@ -221,6 +222,17 @@ impl EngineBuilder {
     /// `start` refuses with `INVALID_ARGUMENT`.
     pub fn agent(mut self, agent: Agent) -> Self {
         self.agents.push(agent);
+        self
+    }
+
+    /// Allow this resolver-backed agent to accept independent tasks. The
+    /// resolver still runs for each turn and applies the application's policy.
+    pub fn task_lead(
+        mut self,
+        key: impl Into<stonetread_core::AgentKey>,
+        policy: stonetread_core::Collaboration,
+    ) -> Self {
+        self.task_leads.push((key.into(), policy));
         self
     }
 
@@ -374,7 +386,12 @@ impl EngineBuilder {
         let store = store.ok_or_else(|| Error::invalid_argument("an engine needs a store"))?;
         let translator =
             translator.ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
-        let collaborators = crate::team::policies(&agents)?;
+        if !self.task_leads.is_empty() && self.resolver.is_none() {
+            return Err(Error::invalid_argument(
+                "task_lead requires an agent source or resolver",
+            ));
+        }
+        let collaborators = crate::team::policies(&agents, self.task_leads)?;
         let body = match body {
             Some(body) => body,
             None => Self::agent_loop(
@@ -610,6 +627,7 @@ impl Engine {
             manual: false,
             providers: Vec::new(),
             agents: Vec::new(),
+            task_leads: Vec::new(),
             resolver: None,
             gate: None,
             data: DataMap::new(),

@@ -2,6 +2,7 @@
 
 ## Unreleased · 0.2.0
 
+- Enable independent tasks for catalog or resolver agents with Rust `task_lead` or Python `task_leads`. When both a question and its public reply are in view, the model sees the recipient even if replies finished out of order.
 - Mount `RunApi` separately to create conversations, admit messages idempotently and resume the exact interrupted run. Read `run_snapshot` for the applied definition revision, visible response and continuation links.
 - Use `Admin::from_runtime(runtime, authenticate)` in Rust or `Admin(runtime, authorize=authenticate)` in Python to share the configured definition source and catalog. The API returns a revision ETag for conditional updates, deletes and preview runs.
 - Mount the optional `stonetread-admin` console from [admin/](admin/README.md) in Axum or ASGI. The host provides authentication, permissions, catalog scope and optional test execution. The SDK has no dependency on the console.

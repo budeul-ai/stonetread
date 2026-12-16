@@ -330,6 +330,23 @@ fn apply_setting(
     })
 }
 
+fn add_task_leads(
+    mut builder: RuntimeBuilder,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<RuntimeBuilder> {
+    let leads = value.cast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err("task_leads must map agent keys to Collaboration settings")
+    })?;
+    for (key, policy) in leads.copy()?.iter() {
+        let key = convert::name(&key, "task lead")?;
+        let policy = policy
+            .cast::<crate::tasks::PyCollaboration>()
+            .map_err(|_| PyTypeError::new_err("each task lead requires Collaboration settings"))?;
+        builder = builder.task_lead(key, policy.get().value.clone());
+    }
+    Ok(builder)
+}
+
 /// Bind the runtime's providers, agents, Python callbacks and shared data.
 /// A setting left as `None` keeps the Rust builder's default.
 fn builder_from(
@@ -359,6 +376,7 @@ fn builder_from(
                 }
                 builder
             }
+            "task_leads" => add_task_leads(builder, &value)?,
             "agents" => {
                 let mut builder = builder;
                 for agent in value.try_iter()? {

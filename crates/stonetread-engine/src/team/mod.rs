@@ -27,8 +27,9 @@ use stonetread_core::{
 
 pub(crate) fn policies(
     agents: &[stonetread_core::Agent],
+    resolved: Vec<(AgentKey, stonetread_core::Collaboration)>,
 ) -> Result<std::collections::HashMap<AgentKey, stonetread_core::Collaboration>> {
-    let collaborators: std::collections::HashMap<_, _> = agents
+    let mut collaborators: std::collections::HashMap<_, _> = agents
         .iter()
         .filter_map(|agent| {
             agent
@@ -37,6 +38,15 @@ pub(crate) fn policies(
                 .map(|policy| (agent.key().clone(), policy))
         })
         .collect();
+    for (key, policy) in resolved {
+        key.validate()?;
+        policy.validate()?;
+        if agents.iter().any(|a| a.key() == &key) || collaborators.insert(key, policy).is_some() {
+            return Err(invalid(
+                "task_lead must name a unique, resolver-backed agent",
+            ));
+        }
+    }
     for agent in agents {
         if let Some(target) = agent.background_agent()
             && !collaborators.contains_key(target)

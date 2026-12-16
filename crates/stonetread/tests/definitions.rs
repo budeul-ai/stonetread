@@ -180,6 +180,129 @@ async fn lifecycle(store: impl AgentStore, reader: impl AgentSource) -> anyhow::
 }
 
 #[tokio::test]
+async fn published_agent_accepts_tasks_by_opt_in_and_retains_reply_links() -> anyhow::Result<()> {
+    let store = MemoryStore::new();
+    let source = store.agents();
+    let model = ScriptedProvider::new()
+        .then_text("North")
+        .then_text("South")
+        .then_text("Summary")
+        .then_text("Run");
+    let builder = || {
+        Runtime::builder()
+            .store(store.clone())
+            .model_provider(model.clone())
+    };
+    let enabled = || {
+        builder()
+            .catalog(catalog().build().expect("catalog"))
+            .agent_source(source.clone())
+            .task_lead("devops", Collaboration::new().max_tasks(1))
+    };
+    let rt = enabled().build().await?;
+    let sam = Author::user("sam");
+    let lee = Author::user("lee");
+    let thread = ThreadId::generate();
+    source
+        .create(rt.check_agent(spec("original")).await?, &sam)
+        .await?;
+    let options = TaskOptions::new().inherit_context(true);
+    let a = rt
+        .start_task_for_message(
+            &thread,
+            "devops",
+            &sam,
+            Message::user("A").id("first"),
+            options,
+        )
+        .await?;
+    assert_eq!(a.wait().await?.result.as_deref(), Some("North"));
+    let b = rt
+        .start_task_for_message(
+            &thread,
+            "devops",
+            &lee,
+            Message::user("B").id("second"),
+            options,
+        )
+        .await?;
+    assert_eq!(b.wait().await?.result.as_deref(), Some("South"));
+    // Publish in reverse. No model should infer the recipient from row order.
+    b.publish_result(&lee).await?;
+    a.publish_result(&sam).await?;
+    source
+        .update(rt.check_agent(spec("updated")).await?, "1", &sam)
+        .await?;
+    rt.shutdown().await;
+    let rt = enabled().build().await?;
+    let c = rt
+        .start_task_for_message(
+            &thread,
+            "devops",
+            &sam,
+            Message::user("Combine").id("third"),
+            options,
+        )
+        .await?;
+    assert_eq!(c.wait().await?.result.as_deref(), Some("Summary"));
+    assert_eq!(
+        rt.run(RunRequest::new(&thread, "devops").message(Message::user("Again").author(&sam)))
+            .await?
+            .wait()
+            .await?
+            .text(),
+        "Run"
+    );
+    for request in &model.requests()[2..] {
+        assert!(request.instructions().contains("updated"));
+        let sentences = request
+            .messages()
+            .iter()
+            .map(stonetread::model::ChatMessage::text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &sentences[..4],
+            [
+                "[user:sam] A",
+                "[user:lee] B",
+                "(reply to [user:lee]) South",
+                "(reply to [user:sam]) North"
+            ]
+        );
+    }
+    let public = rt.stored_messages(&thread).await?;
+    assert_eq!(public[2].text(), "South");
+    assert_eq!(public[3].text(), "North");
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_leads_require_one_resolver_and_a_unique_key() -> anyhow::Result<()> {
+    let base = || {
+        Runtime::builder()
+            .store(MemoryStore::new())
+            .model_provider(ScriptedProvider::new())
+            .task_lead("devops", Collaboration::new())
+    };
+    let with_source = || {
+        base()
+            .catalog(catalog().build().expect("catalog"))
+            .agent_source(MemoryAgents::new())
+    };
+    for builder in [
+        base(),
+        with_source().agent(Agent::builder("devops").model("scripted").build()?),
+        with_source().task_lead("devops", Collaboration::new()),
+        with_source().task_lead("other", Collaboration::new().max_tasks(0)),
+    ] {
+        assert!(matches!(builder.build().await,Err(e) if e.code()==ErrorCode::InvalidArgument));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn memory_lifecycle() -> anyhow::Result<()> {
     let store = MemoryStore::new();
     Box::pin(lifecycle(store.agents(), Arc::new(store.clone().agents()))).await

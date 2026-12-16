@@ -1293,3 +1293,11 @@ rust = "crates/stonetread-agui/tests/tail.rs::future_event_survives_live_after_a
 [[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_invalid_provider_and_policy_do_not_call_model"
 rust = "crates/stonetread/tests/definitions.rs::invalid_provider_and_policy_do_not_call_model"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links"
+rust = "crates/stonetread/tests/definitions.rs::published_agent_accepts_tasks_by_opt_in_and_retains_reply_links"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_task_leads_require_one_resolver_and_a_unique_key"
+rust = "crates/stonetread/tests/definitions.rs::task_leads_require_one_resolver_and_a_unique_key"

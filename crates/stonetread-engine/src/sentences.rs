@@ -10,6 +10,12 @@ use time::UtcDateTime;
 
 // ---- 6.1 The ones the design names ----
 
+/// Parallel tasks can publish replies in any order. The name is already
+/// visible on the linked question in this model's conversation window.
+pub(crate) fn reply_to(name: &str) -> String {
+    format!("(reply to [{name}]) ")
+}
+
 /// A completed tool call whose return value could not be encoded for the model.
 #[must_use]
 pub fn result_unreadable(reason: &str) -> String {

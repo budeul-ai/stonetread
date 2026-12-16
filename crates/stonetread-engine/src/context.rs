@@ -70,6 +70,13 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
             )));
         }
     }
+    // Only resolve a link to a preceding user turn already sent to this
+    // model. Never look up a hidden or compacted message by a supplied ID.
+    let mut questions = HashMap::new();
+    let linked = input
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Assistant && m.metadata.contains_key("replyTo"));
     for stored in input.messages {
         let message = &stored.message;
         if !message.is_read_by(input.agent) {
@@ -90,19 +97,25 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
         match message.role {
             // A tool message belongs to its call: placed by its block, or left out.
             Role::Tool | Role::Reasoning | Role::Activity => {}
-            Role::Assistant if own => {
-                append_assistant(input, message, &mut messages);
-            }
             Role::Assistant => {
-                if !message.content.is_empty() {
-                    messages.push(ChatMessage::user(format!(
-                        "{}{}",
-                        mark(message),
-                        message.content
-                    )));
+                let mut text = message.content.clone();
+                if message.tool_calls.is_empty()
+                    && !text.is_empty()
+                    && let Some(id) = message.metadata.get("replyTo").and_then(|v| v.as_str())
+                    && let Some(&question) = questions.get(id)
+                {
+                    text.insert_str(0, &crate::sentences::reply_to(&name_of(question)));
+                }
+                if own {
+                    append_assistant(input, message, text, &mut messages);
+                } else if !text.is_empty() {
+                    messages.push(ChatMessage::user(format!("{}{}", mark(message), text)));
                 }
             }
             Role::User => {
+                if linked && !message.incomplete {
+                    questions.insert(message.id.as_str(), message);
+                }
                 messages.push(ChatMessage::user(format!(
                     "{}{}{}",
                     mark(message),
@@ -133,7 +146,12 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
 /// Reconstructed messages do not carry local group membership. Use the persisted call's
 /// execution target and the current step's offers, including when the last group vanished.
 /// Keep framework refusals so the model can correct a failed request.
-fn append_assistant(input: &ContextInput<'_>, message: &Message, messages: &mut Vec<ChatMessage>) {
+fn append_assistant(
+    input: &ContextInput<'_>,
+    message: &Message,
+    content: String,
+    messages: &mut Vec<ChatMessage>,
+) {
     let calls = message.tool_calls.iter().filter(|call| {
         let Some(row) = input.calls.get(&call.id) else {
             return false;
@@ -181,11 +199,11 @@ fn append_assistant(input: &ContextInput<'_>, message: &Message, messages: &mut 
             )
         })
         .collect();
-    if message.content.is_empty() && tool_calls.is_empty() {
+    if content.is_empty() && tool_calls.is_empty() {
         return;
     }
     messages.push(ChatMessage::Assistant {
-        content: message.content.clone(),
+        content,
         tool_calls,
     });
     messages.extend(calls.map(|call| result_message(input, &call.id)));

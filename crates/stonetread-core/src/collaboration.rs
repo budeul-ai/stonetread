@@ -74,7 +74,8 @@ impl Collaboration {
         self.max_steps = value;
         self
     }
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Validate the per-team limits for a fixed or resolved lead.
+    pub fn validate(&self) -> Result<()> {
         if !(1..=256).contains(&self.max_tasks)
             || !(1..=1024).contains(&self.max_messages)
             || !(1..=16).contains(&self.max_depth)

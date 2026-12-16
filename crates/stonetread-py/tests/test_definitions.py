@@ -14,6 +14,8 @@ from stonetread import (
     ConnectRequest,
     Instruction,
     Catalog,
+    Collaboration,
+    InvalidArgumentError,
     Runtime,
     RunStart,
     MemoryStore,
@@ -92,6 +94,51 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         assert [r.revision for r in await agents.history("devops")] == ["3", "2", "1"]
         with pytest.raises(AgentAlreadyExistsError):
             await agents.create(checked, by="editor")
+
+
+@pytest.mark.asyncio
+async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links() -> None:
+    store = MemoryStore()
+    agents = store.agents()
+    model = ScriptedProvider([Text("North"), Text("South"), Text("Summary")])
+
+    def host() -> Runtime:
+        return Runtime(store=store, model_providers=[model], catalog=catalog(), agent_source=agents,
+                       task_leads={"devops": Collaboration(max_tasks=1)})
+
+    async with host() as rt:
+        await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), by="editor")
+        a = await rt.start_task_for_message("room", "devops", Message.user("A", id="first"),
+                                            by="user:sam", inherit_context=True)
+        assert (await a.wait()).result == "North"
+        b = await rt.start_task_for_message("room", "devops", Message.user("B", id="second"),
+                                            by="user:lee", inherit_context=True)
+        assert (await b.wait()).result == "South"
+        await b.publish_result(by="user:lee")
+        await a.publish_result(by="user:sam")
+        edit = await rt.check_agent(AgentSpec.from_yaml(BASE.replace("original", "updated")))
+        await agents.update(edit, expected="1", by="editor")
+    async with host() as rt:
+        c = await rt.start_task_for_message("room", "devops", Message.user("Combine", id="third"),
+                                            by="user:sam", inherit_context=True)
+        assert (await c.wait()).result == "Summary"
+        assert "updated" in model.requests[2].instructions
+        assert [m.text for m in model.requests[2].messages] == [
+            "[user:sam] A", "[user:lee] B", "(reply to [user:lee]) South",
+            "(reply to [user:sam]) North", "[user:sam] Combine",
+        ]
+        assert [m.text for m in await rt.stored_messages("room")] == [
+            "A", "B", "South", "North", "Combine"
+        ]
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_task_leads_require_one_resolver_and_a_unique_key() -> None:
+    with pytest.raises(InvalidArgumentError, match="task_lead"):
+        async with Runtime(store=MemoryStore(), model_providers=[ScriptedProvider()],
+                           task_leads={"devops": Collaboration()}):
+            pytest.fail("missing resolver")
 
 
 @pytest.mark.asyncio

@@ -58,7 +58,7 @@ if TYPE_CHECKING:
         WorkerStatus,
         ToolCall,
     )
-    from ._native import PermissionDecision, OpenAiCompatible, ScriptedProvider
+    from ._native import Collaboration, PermissionDecision, OpenAiCompatible, ScriptedProvider
 
 __all__ = ["SSE_HEADERS", "Runtime", "Stream"]
 
@@ -427,6 +427,7 @@ class Runtime:
         store: MemoryStore | MysqlStore | None = None,
         model_providers: Sequence[OpenAiCompatible | ScriptedProvider] = (),
         agents: Sequence[Agent] = (),
+        task_leads: Mapping[str, Collaboration] | None = None,
         catalog: Catalog | None = None,
         agent_source: AgentSource | None = None,
         agent_layer: Callable[[RunStart, StoredAgent], AgentLayer | Awaitable[AgentLayer]] | None = None,
@@ -479,6 +480,7 @@ class Runtime:
             "store": store,
             "model_providers": list(model_providers),
             "agents": list(agents),
+            "task_leads": dict(task_leads) if task_leads is not None else None,
             "catalog": catalog,
             "agent_source": agent_source,
             "agent_layer": agent_layer,

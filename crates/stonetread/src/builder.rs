@@ -33,6 +33,7 @@ pub struct RuntimeBuilder {
     store: Option<Arc<dyn Store>>,
     providers: Vec<Arc<dyn ModelProvider>>,
     agents: Vec<Agent>,
+    task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     resolver: Option<Arc<dyn AgentResolver>>,
     observers: Vec<(String, Arc<dyn RunObserver>)>,
     data: DataMap,
@@ -62,6 +63,7 @@ impl RuntimeBuilder {
             store: None,
             providers: Vec::new(),
             agents: Vec::new(),
+            task_leads: Vec::new(),
             resolver: None,
             observers: Vec::new(),
             data: DataMap::new(),
@@ -105,6 +107,17 @@ impl RuntimeBuilder {
     /// times.
     pub fn agent(mut self, agent: Agent) -> Self {
         self.agents.push(agent);
+        self
+    }
+
+    /// Allow this resolver-backed agent to accept independent tasks. The
+    /// resolver still runs for each turn and applies the application's policy.
+    pub fn task_lead(
+        mut self,
+        key: impl Into<stonetread_core::AgentKey>,
+        policy: stonetread_core::Collaboration,
+    ) -> Self {
+        self.task_leads.push((key.into(), policy));
         self
     }
 
@@ -484,6 +497,7 @@ impl RuntimeBuilder {
             store: _,
             providers,
             agents,
+            task_leads,
             resolver,
             observers,
             data,
@@ -542,6 +556,9 @@ impl RuntimeBuilder {
         }
         for agent in agents {
             engine = engine.agent(agent);
+        }
+        for (key, policy) in task_leads {
+            engine = engine.task_lead(key, policy);
         }
         if let Some(resolver) = resolver {
             engine = engine.agent_resolver(resolver);

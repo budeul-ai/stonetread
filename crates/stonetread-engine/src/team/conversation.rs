@@ -1,7 +1,11 @@
 //! The explicit, one-way transfers between a public conversation and a private task.
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stonetread_core::{ExecutionScope, Message, MessageId, MessageQuery, Result, Role, ThreadId};
+use stonetread_core::{
+    ExecutionScope, Message, MessageId, MessageQuery, Result, Role, RunId, StoredMessage, ThreadId,
+};
 
 use super::{Inner, TaskSnapshot, Team, invalid};
 
@@ -111,7 +115,22 @@ pub(super) async fn capture(
             .ok_or_else(|| invalid("reply_to must identify the requester's public question"))?;
         team.source_id = Some(source.message.id);
     }
+    let running = head.as_ref().and_then(|t| t.running_run.as_ref());
+    team.background = public_context(rows, after, before, running);
+    Ok(())
+}
+
+fn public_context(
+    rows: Vec<StoredMessage>,
+    after: u64,
+    before: u64,
+    running: Option<&RunId>,
+) -> Vec<Message> {
+    let mut background: Vec<Message> = Vec::new();
     let mut remaining = TEXT_BYTES;
+    // The newest messages are selected first. Remap reply links only when
+    // their original public question also fits inside this private window.
+    let mut replies: HashMap<MessageId, Vec<usize>> = HashMap::new();
     for row in rows.into_iter().rev() {
         let m = row.message;
         if row.seq <= after
@@ -123,10 +142,7 @@ pub(super) async fn capture(
             || m.content.trim().is_empty()
             || !m.tool_calls.is_empty()
             || m.question_id.is_some()
-            || row
-                .run_id
-                .as_ref()
-                .is_some_and(|id| head.as_ref().and_then(|t| t.running_run.as_ref()) == Some(id))
+            || row.run_id.as_ref().is_some_and(|id| running == Some(id))
         {
             continue;
         }
@@ -144,15 +160,32 @@ pub(super) async fn capture(
             break;
         }
         remaining -= entry.content.len();
+        let local_id = format!("history-{}", row.seq);
+        if m.role == Role::Assistant
+            && m.id.as_str().starts_with(MessageId::TASK_RESULT_PREFIX)
+            && let Some(source) = m.metadata.get("replyTo").and_then(|v| v.as_str())
+        {
+            replies
+                .entry(MessageId::from(source))
+                .or_default()
+                .push(background.len());
+        } else if m.role == Role::User
+            && let Some(indices) = replies.remove(&m.id)
+        {
+            for index in indices {
+                background[index]
+                    .metadata
+                    .insert("replyTo".into(), local_id.clone().into());
+            }
+        }
         entry.author = m.author;
-        team.background
-            .push(entry.id(format!("history-{}", row.seq)));
+        background.push(entry.id(local_id));
         if remaining == 0 {
             break;
         }
     }
-    team.background.reverse();
-    Ok(())
+    background.reverse();
+    background
 }
 
 pub(super) fn result_id(id: &str) -> MessageId {

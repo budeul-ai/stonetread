@@ -495,8 +495,11 @@ async fn a_takeover_without_the_same_named_policies_skips_compaction_and_cuts_th
         Compaction::auto(),
         SummaryPolicy::custom("other", other.clone()),
     );
-    let (h, t, model, run) =
-        taken_over_with(then, (FakeCompaction::new([]), brief(Summarizes::Nothing))).await;
+    let (h, t, model, run) = Box::pin(taken_over_with(
+        then,
+        (FakeCompaction::new([]), brief(Summarizes::Nothing)),
+    ))
+    .await;
     assert!(
         h.base
             .latest_compaction(&t, &"a".into())
