@@ -56,6 +56,7 @@ __all__ = [
     "SubagentParent",
     "SubagentRun",
     "TaskSnapshot",
+    "TaskSource",
     "TaskUsage",
     "TeamLink",
     "ThreadActivity",
@@ -267,6 +268,14 @@ class TeamLink:
     root_id: str
     task_id: str
     instance_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSource:
+    """The root task's original user message in the shared conversation."""
+
+    message_id: str
+    seq: int
 
 
 @dataclass(frozen=True, slots=True)

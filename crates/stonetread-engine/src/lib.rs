@@ -40,7 +40,7 @@ mod subagents;
 mod summarizer;
 mod takeover;
 mod team;
-pub use team::{TaskHandle, TaskSnapshot, TaskStatus};
+pub use team::{TaskHandle, TaskOptions, TaskSnapshot, TaskStatus};
 #[cfg(feature = "testing")]
 mod testing;
 mod throttle;

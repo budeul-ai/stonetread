@@ -1009,6 +1009,8 @@ impl NativeRuntime {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
@@ -1017,7 +1019,16 @@ impl NativeRuntime {
         #[pyo3(from_py_with = convert::text_arg)] instruction: String,
         by: &Bound<'py, PyAny>,
         request_id: String,
+        inherit_context: bool,
+        publish_result: bool,
+        #[pyo3(from_py_with = convert::numeric)] reply_to: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut options = stonetread::TaskOptions::new()
+            .inherit_context(inherit_context)
+            .publish_result(publish_result);
+        if let Some(seq) = reply_to {
+            options = options.reply_to(seq);
+        }
         let thread = thread_id(thread);
         let by = author(by, "by")?;
         let runtime = self.rt(py)?;
@@ -1025,10 +1036,65 @@ impl NativeRuntime {
             py,
             async move {
                 Ok(runtime
-                    .start_task(&thread, agent.as_str(), &by, &request_id, &instruction)
+                    .start_task_with(
+                        &thread,
+                        agent.as_str(),
+                        &by,
+                        &request_id,
+                        &instruction,
+                        options,
+                    )
                     .await?)
             },
             crate::tasks::handle_to_py,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result))]
+    fn start_task_for_message<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        agent: String,
+        message: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+        inherit_context: bool,
+        publish_result: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = stonetread::TaskOptions::new()
+            .inherit_context(inherit_context)
+            .publish_result(publish_result);
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let input = convert::message_from_py(message)?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                Ok(runtime
+                    .start_task_for_message(&thread, agent, &by, input, options)
+                    .await?)
+            },
+            crate::tasks::handle_to_py,
+        )
+    }
+
+    fn wait_tasks<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        tasks: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let ids = convert::strings(tasks, "tasks")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.wait_tasks(&thread, ids, &by).await?) },
+            crate::tasks::snapshots_to_py,
         )
     }
 
@@ -1154,7 +1220,7 @@ impl NativeRuntime {
         )
     }
 
-    #[pyo3(signature = (thread, agent, *, messages, client_tools, requested_by, run_id, starts_after, skills, output_speed))]
+    #[pyo3(signature = (thread, agent, *, messages, client_tools, requested_by, run_id, starts_after, wait_for, skills, output_speed))]
     #[allow(clippy::too_many_arguments)]
     fn run<'py>(
         &self,
@@ -1166,6 +1232,7 @@ impl NativeRuntime {
         requested_by: Option<&Bound<'py, PyAny>>,
         run_id: Option<String>,
         starts_after: Option<String>,
+        wait_for: &Bound<'py, PyAny>,
         skills: &Bound<'py, PyAny>,
         output_speed: Option<&PyOutputSpeed>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -1173,6 +1240,7 @@ impl NativeRuntime {
             Some(thread) => RunRequest::new(thread_id(thread), agent),
             None => RunRequest::threadless(agent),
         }
+        .wait_for(convert::strings(wait_for, "wait_for")?)
         .messages(convert::messages_from_py(messages, "messages")?);
         // Not given: the run takes the client tools of the run it continues; a list, even an
         // empty one, is what it offers.

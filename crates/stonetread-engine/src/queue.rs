@@ -227,6 +227,20 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
             .and_then(|message| message.author.clone())
     });
     // The run row keeps the requester's id only; the display name travels in the stored request.
+    if !request.wait_for.is_empty() {
+        let by = requested_by
+            .as_ref()
+            .ok_or_else(|| Error::invalid_argument("waiting for tasks requires a requester"))?;
+        crate::team::wait_for_tasks(
+            inner,
+            request.scope.validate_conversation()?,
+            &request.wait_for,
+            by,
+            true,
+        )
+        .await?;
+        inner.open()?;
+    }
     let requested_by_name = requested_by
         .as_ref()
         .and_then(|author| author.display_name().map(str::to_owned));

@@ -114,7 +114,7 @@ pub use stonetread_core::model;
 /// ```
 pub mod store {
     pub use stonetread_core::store::*;
-    pub use stonetread_core::{TeamRecord, TeamStore};
+    pub use stonetread_core::{TeamMessage, TeamRecord, TeamStore};
 }
 
 /// The events a store keeps and the output part translates: what [`Store`]'s methods take
@@ -144,12 +144,12 @@ pub use observer::RunObserver;
 pub use output::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
-pub use stonetread_core::{Collaboration, TeamLink};
+pub use stonetread_core::{Collaboration, TaskSource, TeamLink};
 pub use stonetread_core::{
     DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
 pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
-pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskSnapshot, TaskStatus};
+pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus};
 pub use stonetread_engine::{TokenCounter, WorkerStatus};
 pub use subagent::SubagentRun;
 pub use task_watch::TaskWatch;

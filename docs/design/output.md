@@ -281,12 +281,15 @@ thread에서는 호명하지 않은 메시지가 대부분이다. run을 시작�
 
 | 일 | 도는 run이 없을 때 | 도는 run이 있을 때 |
 | --- | --- | --- |
+| 독립 Task의 공개 질문과 최종 답 | 감싸는 run의 `input.messages`에 저장된 메시지를 싣는다. | `CUSTOM` `stonetread.message`의 이벤트 메타데이터에 `stonetread.taskMessage=true`를 붙인다. |
 | 사람의 메시지 | 감싸는 run(`RUN_STARTED`의 `input.messages`, `RUN_FINISHED`) | 그 run 안의 `CUSTOM` `stonetread.message` |
 | 기다리는 질문의 답 | 감싸는 run. `RUN_FINISHED`는 아직 열린 interrupt를 싣는다: 남아 있으면 outcome `interrupt`, 없으면 성공 | 그 run 안의 `CUSTOM` `stonetread.interrupts`. 값은 `{"interrupts": [..]}`, 바뀐 뒤의 열린 interrupt 전부다. 지금 쓴다면 `RUN_FINISHED`가 실을 목록과 같다 |
 | 기다리지 않는 질문의 답 | 감싸는 run에 답한 사람의 메시지와 바뀐 카드 | 그 run 안의 `CUSTOM` `stonetread.message`와 바뀐 카드 |
 | 만료, 중지로 닫힌 질문 | 감싸는 run에 바뀐 카드나 닫힌 interrupt | 그 run 안의 바뀐 카드나 `CUSTOM` `stonetread.interrupts` |
 | Client Tool의 결과 | 감싸는 run. `RUN_STARTED`의 `input.messages`에 그 tool 메시지 | 그 run 안의 `CUSTOM` `stonetread.message`에 그 tool 메시지 |
 | 멈춰 닫힌 서브에이전트(`subagent` 질문) | 감싸는 run에 `SUBAGENT_STARTED`와 `SUBAGENT_ERROR`(`code` = `CANCELLED`) | 그 run 안의 `SUBAGENT_STARTED`와 `SUBAGENT_ERROR`(`code` = `CANCELLED`). 도는 run이 그 호출을 세워 둔 run이면 쓰지 않고, 그 run을 끝내는 트랜잭션이 `RUN_FINISHED` 뒤에 감싸는 run으로 쓴다 |
+
+대화 구독은 공개 Task 메시지와 상태를 모두 받는다. `respond_run`으로 한 요청만 구독할 때는 같은 시점에 기록된 다른 Task의 질문·답변과 `stonetread.task` 상태 이벤트를 제외한다. [Task 공개 범위](task-and-run.md)
 
 만료되거나 닫힌 Client Tool의 질문은 이벤트를 쓰지 않는다. 그 결과는 이어 가는 run이 쓴다.
 `stonetread.interrupts`는 목록 전체를 실으므로 몇 번 받아도 같고, 웹의 agent 클래스는 가진 열린 interrupt를 그

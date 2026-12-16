@@ -282,7 +282,7 @@ pub struct StoredEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThreadNews {
     /// A task changed in a team enabled by the application. Only its identity and
-    /// status are public on the conversation stream. Task inputs and replies stay private.
+    /// status are included here. Opted-in final replies use ordinary message news.
     TaskChanged {
         /// The task that changed.
         id: String,
@@ -293,7 +293,7 @@ pub enum ThreadNews {
         /// The agent assigned to the task.
         agent: String,
     },
-    /// A person's messages were stored (the visible ones).
+    /// Visible messages were stored, including explicitly published task results.
     Messages {
         /// The messages.
         messages: Vec<StoredMessage>,

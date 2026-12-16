@@ -9,6 +9,7 @@
 ## Run과 AG-UI
 
 - 이름 있는 대화에서는 한 번에 한 run이 실행된다. 같은 대화·agent·요청자의 입력은 실행 상태에 따라 대기하거나 병합될 수 있다. 독립 작업은 자체 범위를 가지며 루트 run ID로 조회한다. [Runtime & Run](../components/runtime.mdx)
+- [독립 Task](task-and-run.md)는 인스턴스마다 실행 기록을 따로 둔다. 공개 질문과 Task는 함께 접수할 수 있다. 앱이 허용한 최종 답만 대화에 남긴다. 여러 Task를 기다리는 동안에는 대화의 실행 자리를 점유하지 않는다.
 - 단일 agent가 화면 요청에 답할 때는 `respond`가 새 메시지와 응답 run 예약을 함께 저장한다. 여러 agent에 분배할 때는 `dispatch_agui`로 메시지와 실행 계획을 함께 저장한다. [원자적 접수](runtime.md#respond의-입력-접수와-run-예약)
 - `Engine`이 저장한 이벤트를 `stonetread-agui`가 순서대로 전달한다. 연결을 끊어도 접수된 run은 계속된다. 여러 워커가 MySQL을 공유하면 담당권을 잃은 워커의 작업을 인계받을 수 있다. [AG-UI & SSE](../components/streaming.mdx) · [Engine](runtime.md)
 

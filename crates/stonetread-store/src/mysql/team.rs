@@ -3,8 +3,8 @@
 use super::{MysqlStore, Res, request, store_failed, tx::Tx};
 use sqlx::types::Json;
 use stonetread_core::{
-    EventPlan, ExecutionScope, NewRun, RunRequested, StoreFuture, TeamRecord, TeamStore, ThreadId,
-    ThreadNews,
+    EventPlan, ExecutionScope, NewRun, RunRequested, StoreFuture, TeamMessage, TeamRecord,
+    TeamStore, ThreadId, ThreadNews,
 };
 
 type Row = (String, String, u64, bool, Json<serde_json::Value>);
@@ -92,7 +92,24 @@ impl TeamStore for MysqlStore {
     ) -> StoreFuture<'a, bool> {
         Box::pin(async move {
             crate::checks::team_record(&record)?;
-            self.retry(|| Box::pin(save(self, &record, news.clone(), plan, origin)))
+            self.retry(|| Box::pin(save(self, &record, news.clone(), plan, origin, None)))
+                .await
+        })
+    }
+
+    fn save_team_with_message<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        result: Option<TeamMessage<'a>>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            crate::checks::team_record(&record)?;
+            if let Some(change) = result {
+                crate::checks::team_message(&record, change)?;
+            }
+            self.retry(|| Box::pin(save(self, &record, news.clone(), plan, None, result)))
                 .await
         })
     }
@@ -114,16 +131,22 @@ impl TeamStore for MysqlStore {
 async fn save(
     store: &MysqlStore,
     record: &TeamRecord,
-    news: Vec<ThreadNews>,
+    mut news: Vec<ThreadNews>,
     plan: EventPlan<'_>,
     origin: Option<(&stonetread_core::RunRef, u32)>,
+    publication: Option<TeamMessage<'_>>,
 ) -> Res<bool> {
     let scope = ExecutionScope::from(&record.thread);
     let mut tx = Tx::scope_or_new(store, &scope).await?;
     let result = async {
         // Stop and cleanup revisions are still needed after archival.
-        if record.version == 0 || tx.scope.deleted {
+        if record.version == 0 || tx.scope.deleted || publication.is_some() {
             tx.refuse_closed()?;
+        }
+        if let Some(TeamMessage::Question { seq, .. }) = publication
+            && tx.scope.last_message_seq.checked_add(1) != Some(seq)
+        {
+            return Ok(false);
         }
         if let Some((origin, attempt)) = origin {
             // Lock the conversation first, then the turn. A takeover changes the
@@ -175,6 +198,13 @@ async fn save(
         };
         if updated.rows_affected() != 1 {
             return Ok(false);
+        }
+        if let Some(change) = publication {
+            let stored = match change {
+                TeamMessage::Question { message, .. } => tx.store_message(message.clone(), None).await?,
+                TeamMessage::Answer(message) => tx.store_server_message(message.clone()).await?,
+            }.ok_or_else(crate::checks::duplicate_task_message)?;
+            news.push(ThreadNews::Messages { messages: vec![stored] });
         }
         if !news.is_empty() {
             tx.tell(plan, news).await?;

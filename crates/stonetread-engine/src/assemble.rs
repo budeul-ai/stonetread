@@ -70,6 +70,7 @@ impl CallKind {
 
 /// Name -> what it is, the tools offered, and the approval line.
 pub(crate) struct ToolTable {
+    pub(crate) task_source: Option<stonetread_core::TaskSource>,
     kinds: HashMap<String, CallKind>,
     offered: Vec<ToolSpec>,
     /// A scoped tool is available through any one of these pinned skills.
@@ -407,6 +408,7 @@ pub(crate) fn build_table(
     }
     add_delegate(snapshot, &client_names, &mut kinds, &mut offered)?;
     let mut table = ToolTable {
+        task_source: None,
         kinds,
         offered,
         required_skills: HashMap::new(),

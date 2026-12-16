@@ -1,8 +1,8 @@
 //! One revision protects task state and all its pending deliveries.
 use super::{MemoryStore, request};
 use stonetread_core::{
-    EventPlan, ExecutionScope, NewRun, RunRequested, StoreFuture, TeamRecord, TeamStore, ThreadId,
-    ThreadNews,
+    EventPlan, ExecutionScope, NewRun, RunRequested, StoreFuture, TeamMessage, TeamRecord,
+    TeamStore, ThreadId, ThreadNews,
 };
 
 impl TeamStore for MemoryStore {
@@ -45,50 +45,22 @@ impl TeamStore for MemoryStore {
 
     fn save_team_for_run<'a>(
         &'a self,
-        mut record: TeamRecord,
+        record: TeamRecord,
         news: Vec<ThreadNews>,
         plan: EventPlan<'a>,
         origin: Option<(&'a stonetread_core::RunRef, u32)>,
     ) -> StoreFuture<'a, bool> {
-        Box::pin(async move {
-            crate::checks::team_record(&record)?;
-            self.with(|world, now| {
-                let scope = ExecutionScope::from(&record.thread);
-                // Stop and cleanup revisions are still needed after archival.
-                if let Err(error) = request::refuse_closed(world, &scope)
-                    && (record.version == 0
-                        || error.code() != stonetread_core::ErrorCode::ThreadArchived)
-                {
-                    return Err(error);
-                }
-                // Only a live writer may retry a revision conflict.
-                if let Some((run, attempt)) = origin {
-                    let row = world
-                        .scopes
-                        .get(&run.scope)
-                        .and_then(|s| s.rows.run(&run.run_id));
-                    crate::checks::team_writer(&record, row, attempt, now)?;
-                }
-                if world
-                    .teams
-                    .get(&record.root)
-                    .map_or(record.version != 0, |old| {
-                        old.version != record.version || old.thread != record.thread
-                    })
-                {
-                    return Ok(false);
-                }
-                world.transact(&scope, now, |tx| {
-                    if !news.is_empty() {
-                        tx.tell(plan, news)?;
-                    }
-                    Ok(())
-                })?;
-                record.version += 1;
-                world.teams.insert(record.root.clone(), record);
-                Ok(true)
-            })
-        })
+        Box::pin(async move { self.save_team_revision(record, news, plan, origin, None) })
+    }
+
+    fn save_team_with_message<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        result: Option<TeamMessage<'a>>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.save_team_revision(record, news, plan, None, result) })
     }
 
     fn admit_team_run<'a>(
@@ -120,6 +92,81 @@ impl TeamStore for MemoryStore {
                     request::request_in(tx, request, plan).map(Some)
                 })
             })
+        })
+    }
+}
+
+impl MemoryStore {
+    fn save_team_revision(
+        &self,
+        mut record: TeamRecord,
+        mut news: Vec<ThreadNews>,
+        plan: EventPlan<'_>,
+        origin: Option<(&stonetread_core::RunRef, u32)>,
+        result: Option<TeamMessage<'_>>,
+    ) -> stonetread_core::Result<bool> {
+        crate::checks::team_record(&record)?;
+        if let Some(change) = result {
+            crate::checks::team_message(&record, change)?;
+        }
+        self.with(|world, now| {
+            let scope = ExecutionScope::from(&record.thread);
+            // Stop and cleanup revisions are still needed after archival.
+            if let Err(error) = request::refuse_closed(world, &scope)
+                && (record.version == 0
+                    || result.is_some()
+                    || error.code() != stonetread_core::ErrorCode::ThreadArchived)
+            {
+                return Err(error);
+            }
+            // Only a live writer may retry a revision conflict.
+            if let Some((run, attempt)) = origin {
+                let row = world
+                    .scopes
+                    .get(&run.scope)
+                    .and_then(|s| s.rows.run(&run.run_id));
+                crate::checks::team_writer(&record, row, attempt, now)?;
+            }
+            if world
+                .teams
+                .get(&record.root)
+                .map_or(record.version != 0, |old| {
+                    old.version != record.version || old.thread != record.thread
+                })
+            {
+                return Ok(false);
+            }
+            if let Some(TeamMessage::Question { seq, .. }) = result
+                && world
+                    .scopes
+                    .get(&scope)
+                    .map_or(0, |s| s.rows.last_message_seq)
+                    .checked_add(1)
+                    != Some(seq)
+            {
+                return Ok(false);
+            }
+            world.transact(&scope, now, |tx| {
+                if let Some(change) = result {
+                    let stored = match change {
+                        TeamMessage::Question { message, .. } => {
+                            tx.store_message(message.clone(), None)?
+                        }
+                        TeamMessage::Answer(message) => tx.store_server_message(message.clone())?,
+                    }
+                    .ok_or_else(crate::checks::duplicate_task_message)?;
+                    news.push(ThreadNews::Messages {
+                        messages: vec![stored],
+                    });
+                }
+                if !news.is_empty() {
+                    tx.tell(plan, news)?;
+                }
+                Ok(())
+            })?;
+            record.version += 1;
+            world.teams.insert(record.root.clone(), record);
+            Ok(true)
         })
     }
 }

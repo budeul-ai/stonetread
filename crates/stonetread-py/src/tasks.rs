@@ -126,6 +126,28 @@ impl PyTaskHandle {
         )
     }
 
+    /// Stable ID used if the final result is published.
+    #[getter]
+    fn result_message_id(&self) -> String {
+        self.inner.result_message_id().to_string()
+    }
+
+    /// Publish one completed result to the thread, at most once.
+    #[pyo3(signature = (*, by))]
+    fn publish_result<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.publish_result(&by).await?) },
+            |py, id| Ok(pyo3::types::PyString::new(py, id.as_str()).into_any()),
+        )
+    }
+
     /// Stop this task and its descendants.
     fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let task = self.inner.clone();

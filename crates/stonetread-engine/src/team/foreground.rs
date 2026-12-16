@@ -69,8 +69,11 @@ pub(super) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
                     thread,
                     lead.clone(),
                     owner,
-                    &key,
-                    exec.args["instruction"].as_str().unwrap_or_default(),
+                    super::conversation::TaskInput::Instruction {
+                        request_id: &key,
+                        text: exec.args["instruction"].as_str().unwrap_or_default(),
+                    },
+                    super::TaskOptions::default(),
                     origin,
                 )
                 .await?;

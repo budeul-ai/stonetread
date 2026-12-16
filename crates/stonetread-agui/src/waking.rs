@@ -105,6 +105,26 @@ impl TeamStore for Waking {
         })
     }
 
+    fn save_team_with_message<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        result: Option<stonetread_core::TeamMessage<'a>>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let scope = ExecutionScope::from(&record.thread);
+            let saved = self
+                .team_backend()?
+                .save_team_with_message(record, news, plan, result)
+                .await?;
+            if saved {
+                self.tailer.wake(&scope);
+            }
+            Ok(saved)
+        })
+    }
+
     fn admit_team_run<'a>(
         &'a self,
         request: NewRun,

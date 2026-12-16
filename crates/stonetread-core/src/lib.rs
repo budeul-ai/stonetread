@@ -42,7 +42,9 @@
 
 pub mod agent;
 mod collaboration;
-pub use collaboration::{Collaboration, TaskStatus, TeamLink, TeamRecord, TeamStore};
+pub use collaboration::{
+    Collaboration, TaskSource, TaskStatus, TeamLink, TeamMessage, TeamRecord, TeamStore,
+};
 pub mod dispatch;
 pub use dispatch::{
     DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,

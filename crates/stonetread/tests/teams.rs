@@ -1329,3 +1329,6 @@ async fn recover_on_another_mysql_pool() {
 
 #[path = "teams/retention.rs"]
 mod retention;
+
+#[path = "teams/conversation.rs"]
+mod conversation;

@@ -225,6 +225,51 @@ impl Runtime {
             .await
     }
 
+    /// Start a task with explicit context inheritance and result sharing.
+    /// Retry with the original instruction and the same options.
+    pub async fn start_task_with(
+        &self,
+        thread: &ThreadId,
+        agent: impl Into<AgentKey>,
+        by: &Author,
+        request_id: &str,
+        instruction: &str,
+        options: crate::TaskOptions,
+    ) -> Result<crate::TaskHandle> {
+        self.inner
+            .engine
+            .start_task_with(thread, agent.into(), by, request_id, instruction, options)
+            .await
+    }
+
+    /// Submit one public user message and its independent task atomically.
+    /// Retry with the same message ID, body, requester and options.
+    pub async fn start_task_for_message(
+        &self,
+        thread: &ThreadId,
+        agent: impl Into<AgentKey>,
+        by: &Author,
+        message: Message,
+        options: crate::TaskOptions,
+    ) -> Result<crate::TaskHandle> {
+        self.inner
+            .engine
+            .start_task_for_message(thread, agent.into(), by, message, options)
+            .await
+    }
+
+    /// Wait for the selected tasks of one requester, in request order.
+    /// Returns terminal snapshots including failed, expired and cancelled tasks.
+    pub async fn wait_tasks(
+        &self,
+        thread: &ThreadId,
+        tasks: impl IntoIterator<Item = impl AsRef<str>>,
+        by: &Author,
+    ) -> Result<Vec<crate::TaskSnapshot>> {
+        let ids: Vec<_> = tasks.into_iter().map(|id| id.as_ref().to_owned()).collect();
+        self.inner.engine.wait_tasks(thread, &ids, by).await
+    }
+
     /// Reconnect to a persisted task without starting another run. The caller
     /// must check access to the conversation before returning a handle.
     pub async fn task_handle(&self, thread: &ThreadId, task_id: &str) -> Result<crate::TaskHandle> {

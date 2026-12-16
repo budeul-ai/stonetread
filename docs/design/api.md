@@ -33,6 +33,24 @@
 
 `run()`과 `run_handle()`은 `RunHandle`을 반환한다. `run.wait()`는 해당 실행의 결과를 기다린다. 대화 run은 같은 thread의 메시지를 읽고 실행 순서를 공유한다. 독립 작업은 고유한 루트 ID로 이력을 구분한다. 접수 응답이 유실될 수 있는 작업은 호출 전에 `run_id`를 정한 뒤 재시도할 때 같은 입력과 ID를 사용한다. [실행 범위와 재접속](../components/runtime.mdx)
 
+### 대화에 속한 독립 작업
+
+[`Collaboration`을 설정한 Agent](collaboration.md)에 일을 맡기면 `TaskHandle`을 받는다. 실행이 여러 번 이어져도 Rust의 `task.id()`와 Python의 `task.id`로 같은 일을 추적한다. [Task와 Run의 관계 및 두 SDK 예제](task-and-run.md)
+
+| 작업 | Rust | Python |
+| --- | --- | --- |
+| 새 작업 접수 또는 동일한 요청 재전송 | `start_task(&thread, key, &user, request_id, text)` | `start_task(thread, key, text, by=user, request_id=request_id)` |
+| 대화 상속과 결과 공개를 선택해 시작 | `start_task_with(&thread, key, &user, request_id, text, options)` | `start_task(thread, key, text, by=user, request_id=request_id, inherit_context=True, publish_result=True)` |
+| 새 공개 질문과 Task의 원자적 접수 | `start_task_for_message(&thread, key, &user, message, options)` | `start_task_for_message(thread, key, message, by=user, inherit_context=True, publish_result=True)` |
+| 완료된 답변 게시 | `task.publish_result(&user)` | `task.publish_result(by=user)` |
+| 여러 작업의 종료 상태 확인 | `wait_tasks(&thread, [&a, &b], &user)` | `wait_tasks(thread, [a, b], by=user)` |
+| 모두 성공한 뒤 다음 질문 접수 | `run(request.wait_for([&a, &b]))` | `run(thread, key, messages=[message], requested_by=user, wait_for=[a, b])` |
+| 기존 작업 열기 | `task_handle(&thread, task_id)` | `task_handle(thread, task_id)` |
+| 진행 중인 작업에 지시 추가 | `task.steer(&user, message_id, text)` | `task.steer(text, by=user, message_id=message_id)` |
+| 현재 상태 조회 또는 종료 대기 | `task.snapshot()`, `task.wait()` | `task.snapshot()`, `task.wait()` |
+| 작업과 그 하위 작업 중지 | `task.cancel()` | `task.cancel()` |
+| 작업별 실행 ID와 사용량 조회 | `task_usage(&thread, task_id, &user)` | `task_usage(thread, task_id, by=user)` |
+
 ### 외부 메시지 재전송
 
 외부 시스템이 같은 알림을 재전송할 수 있으면 `accept_message`를 사용한다. 앱이 인증한 작성자와 대화를 선택하고, 출처와 그 출처 안에서 안정적인 사건 키를 제공한다. 실행 ID는 엔진이 정한다. 첫 접수 때 외부 요청 키를 실제 실행 ID와 메시지 순번에 연결해 둔다. 응답이 유실되어 같은 대화·출처·키로 원문을 다시 보내면 처음 메시지의 순번과 그 입력을 처리하는 실행 핸들이 돌아온다. 같은 키의 본문·작성자 ID·에이전트가 바뀌면 `INVALID_ARGUMENT`로 거절한다.
@@ -98,7 +116,7 @@ assert first.message_seq == retry.message_seq
 | 기억한 승인 조회 | `grants(GrantQuery::new().thread(&thread))` | `grants(thread=thread)` |
 | 앱에서 승인 등록 | `grant(new_grant)`, `NewGrant`에 대상과 승인자를 지정 | `grant(key_of_agent, grant_key, thread=thread, requested_by=user, granted_by=editor)` |
 | 승인 철회 | `revoke_grant(grant_id, &user)` | `revoke_grant(grant_id, by=user)` |
-| 대화가 아직 일하는지 | `thread_activity(&thread)`, `ThreadActivity::is_idle()` | 없음 |
+| 일반 대화와 동기 위임이 끝났는지 확인 | `thread_activity(&thread)`, `ThreadActivity::is_idle()` | `thread_activity(thread)`, `ThreadActivity.is_idle()` |
 | 대화 보관 | `archive_thread(&thread)` | `archive_thread(thread)` |
 | 대화 삭제 | `delete_thread(&thread)` | `delete_thread(thread)` |
 

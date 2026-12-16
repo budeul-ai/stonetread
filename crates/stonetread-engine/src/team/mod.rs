@@ -2,6 +2,10 @@
 //! execute its turns. Each agent instance owns one private journal.
 mod board;
 mod commands;
+mod conversation;
+mod wait;
+pub use conversation::TaskOptions;
+pub(crate) use wait::wait_for_tasks;
 mod foreground;
 pub(crate) use foreground::foreground_specs;
 mod scheduler;
@@ -12,6 +16,7 @@ use std::time::Duration;
 
 use crate::engine::{Engine, Inner};
 pub(crate) use commands::{before_step, execute, guard, specs};
+use conversation::TaskInput;
 pub(crate) use scheduler::{Scheduler, kick, sweep};
 use sha2::{Digest, Sha256};
 pub use state::{TaskSnapshot, TaskStatus};
@@ -59,10 +64,21 @@ fn decode(record: &TeamRecord) -> Result<Team> {
 pub(crate) async fn configuration(
     inner: &Inner,
     link: &stonetread_core::TeamLink,
-) -> Result<(stonetread_core::Collaboration, u32)> {
+) -> Result<(
+    stonetread_core::Collaboration,
+    u32,
+    Option<stonetread_core::TaskSource>,
+)> {
     let team = decode(&load(inner, &link.root).await?)?;
     let depth = team.job(&link.task)?.depth;
-    Ok((team.policy, depth))
+    let source = if link.task == link.root {
+        team.source_id
+            .zip(team.options.reply_to)
+            .map(|(message_id, seq)| stonetread_core::TaskSource { message_id, seq })
+    } else {
+        None
+    };
+    Ok((team.policy, depth, source))
 }
 
 async fn now_ms(inner: &Inner) -> Result<i64> {
@@ -86,6 +102,7 @@ async fn save(
     mut record: TeamRecord,
     team: &Team,
     origin: Origin<'_>,
+    question: Option<&stonetread_core::Message>,
 ) -> Result<bool> {
     let previous = if record.version == 0 {
         None
@@ -110,14 +127,31 @@ async fn save(
         .collect();
     record.active = team.active();
     record.state = serde_json::to_value(team).map_err(|e| Error::store(e.to_string()))?;
-    let written = storage(inner)?
-        .save_team_for_run(
-            record,
-            news,
-            &|moment| inner.translator.news(moment),
-            origin,
-        )
-        .await?;
+    let result = conversation::publication(team, previous.as_ref())?;
+    let store = storage(inner)?;
+    let plan = |moment: &stonetread_core::ThreadMoment| inner.translator.news(moment);
+    let post = if let Some(message) = question {
+        Some(stonetread_core::TeamMessage::Question {
+            seq: team
+                .options
+                .reply_to
+                .ok_or_else(|| invalid("missing question sequence"))?,
+            message,
+        })
+    } else {
+        result.as_ref().map(stonetread_core::TeamMessage::Answer)
+    };
+    let written = if post.is_some() || (record.version == 0 && team.options.publish_result) {
+        // Only the scheduler and the authenticated app may publish.
+        if origin.is_some() {
+            return Err(invalid("a worker cannot publish a task result"));
+        }
+        store
+            .save_team_with_message(record, news, &plan, post)
+            .await?
+    } else {
+        store.save_team_for_run(record, news, &plan, origin).await?
+    };
     if written {
         inner.notify();
     }
@@ -139,7 +173,7 @@ async fn update<T>(
         let result = edit(&mut team, now)?;
         team.resume_ready(now);
         if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == record.state
-            || save(inner, record, &team, origin).await?
+            || save(inner, record, &team, origin, None).await?
         {
             return Ok(result);
         }
@@ -248,6 +282,32 @@ impl TaskHandle {
         }
         Ok(())
     }
+    /// Stable server message ID used if this task's result is published.
+    #[must_use]
+    pub fn result_message_id(&self) -> stonetread_core::MessageId {
+        conversation::result_id(&self.id)
+    }
+
+    /// Share one completed final answer with the conversation, at most once.
+    /// The application must authorize access and pass the original requester.
+    pub async fn publish_result(&self, by: &Author) -> Result<stonetread_core::MessageId> {
+        self.inner.open()?;
+        by.validate()?;
+        update(&self.inner, root_of(&self.id), None, |team, _| {
+            if team.by.id() != by.id() {
+                return Err(invalid(
+                    "only the original requester can publish a task result",
+                ));
+            }
+            let job = team.job_mut(&self.id)?;
+            conversation::completed_text(&job.view)?;
+            job.published = true;
+            Ok(())
+        })
+        .await?;
+        Ok(self.result_message_id())
+    }
+
     /// Stop this task and the work it owns. A late completion cannot reopen it.
     pub async fn cancel(&self) -> Result<()> {
         self.cancel_from(None).await
@@ -276,18 +336,80 @@ impl Engine {
         request_id: &str,
         instruction: &str,
     ) -> Result<TaskHandle> {
-        self.start_task_from(thread, agent, by, request_id, instruction, None)
-            .await
+        self.start_task_with(
+            thread,
+            agent,
+            by,
+            request_id,
+            instruction,
+            TaskOptions::new(),
+        )
+        .await
     }
-    async fn start_task_from(
+
+    /// Start a task with explicit conversation access and publication choices.
+    pub async fn start_task_with(
         &self,
         thread: &ThreadId,
         agent: AgentKey,
         by: &Author,
         request_id: &str,
         instruction: &str,
+        options: TaskOptions,
+    ) -> Result<TaskHandle> {
+        self.start_task_from(
+            thread,
+            agent,
+            by,
+            TaskInput::Instruction {
+                request_id,
+                text: instruction,
+            },
+            options,
+            None,
+        )
+        .await
+    }
+
+    /// Commit the public question and the private reservation together. The question
+    /// ID is the request key. A retry must use the same message and options.
+    pub async fn start_task_for_message(
+        &self,
+        thread: &ThreadId,
+        agent: AgentKey,
+        by: &Author,
+        mut message: stonetread_core::Message,
+        options: TaskOptions,
+    ) -> Result<TaskHandle> {
+        if options.reply_to.is_some() || message.author.as_ref().is_some_and(|a| a.id() != by.id())
+        {
+            return Err(invalid(
+                "a new question must belong to the requester and cannot set reply_to",
+            ));
+        }
+        message.author = Some(by.clone());
+        crate::engine::validate_messages(std::slice::from_ref(&message))?;
+        self.start_task_from(
+            thread,
+            agent,
+            by,
+            TaskInput::Question(&message),
+            options,
+            None,
+        )
+        .await
+    }
+
+    async fn start_task_from(
+        &self,
+        thread: &ThreadId,
+        agent: AgentKey,
+        by: &Author,
+        input: TaskInput<'_>,
+        options: TaskOptions,
         origin: Origin<'_>,
     ) -> Result<TaskHandle> {
+        let (request_id, instruction, question) = input.parts();
         self.inner.open()?;
         thread.validate()?;
         agent.validate()?;
@@ -307,7 +429,7 @@ impl Engine {
             .operation_timeout
             .unwrap_or(self.inner.settings.subagent_timeout);
         let deadline = now.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
-        let team = Team::new(
+        let mut team = Team::new(
             &root,
             agent.as_str(),
             by,
@@ -315,6 +437,8 @@ impl Engine {
             policy.clone(),
             deadline,
         );
+        team.options = options;
+        team.question_hash = question.map(conversation::fingerprint).transpose()?;
         let record = TeamRecord {
             thread: thread.clone(),
             root: root.clone(),
@@ -322,15 +446,25 @@ impl Engine {
             active: true,
             state: serde_json::Value::Null,
         };
-        if !save(&self.inner, record, &team, origin).await? {
-            let previous = decode(&load(&self.inner, &root).await?)?;
-            let old = &previous.job(&root)?.view;
-            if old.agent != agent.as_str()
-                || old.instruction != instruction
-                || previous.by.id() != by.id()
-            {
-                return Err(invalid("task id was already used with a different request"));
+        for attempt in 0..64 {
+            let mut candidate = team.clone();
+            conversation::capture(&self.inner, thread, &mut candidate, question).await?;
+            if save(&self.inner, record.clone(), &candidate, origin, question).await? {
+                break;
             }
+            if let Some(prior) = storage(&self.inner)?.team(&root).await? {
+                if prior.thread != *thread {
+                    return Err(invalid("unknown task"));
+                }
+                conversation::verify_replay(&decode(&prior)?, &team, &root)?;
+                break;
+            }
+            if question.is_none() || attempt == 63 {
+                return Err(Error::store(
+                    "task admission lost its conversation revision",
+                ));
+            }
+            tokio::task::yield_now().await;
         }
         kick(&self.inner, &root);
         Ok(TaskHandle {

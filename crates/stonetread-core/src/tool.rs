@@ -1503,6 +1503,8 @@ pub struct ToolContextParts {
     pub subagent_parent: Option<SubagentParent>,
     /// Independent task address, if any.
     pub team: Option<crate::TeamLink>,
+    /// Verified public question of a root task, if linked at submission.
+    pub task_source: Option<crate::TaskSource>,
 }
 
 impl ToolContextParts {
@@ -1529,6 +1531,7 @@ impl ToolContextParts {
             preparation: ToolPreparation::default(),
             subagent_parent: None,
             team: None,
+            task_source: None,
         }
     }
 }
@@ -1628,6 +1631,13 @@ impl ToolContext {
     #[must_use]
     pub fn team(&self) -> Option<&crate::TeamLink> {
         self.parts.team.as_ref()
+    }
+
+    /// The root task's original question, in the conversation identified by
+    /// [`Self::team`]. The model cannot set this address.
+    #[must_use]
+    pub fn task_source(&self) -> Option<&crate::TaskSource> {
+        self.parts.task_source.as_ref()
     }
 
     /// Parent of a synchronous delegation.

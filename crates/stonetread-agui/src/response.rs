@@ -236,7 +236,7 @@ fn execution<'a>(
                                 return;
                             }
                             // Task news written during this run belongs to the thread.
-                            Event::Custom(custom) if custom.name == wire::TASK_NEWS => {}
+                            Event::Custom(ref custom) if wire::is_task_news(&custom.name, &event) => {}
                             other => {
                                 if let Some(event) = open.pass(other) {
                                     yield event;

@@ -259,7 +259,8 @@ impl PreparedAgent {
         }
         if let Some(link) = &owned.record.request.team {
             let inner = owned.engine.upgrade().ok_or(Exit::Lost)?;
-            let (policy, depth) = read(|| team::configuration(&inner, link)).await?;
+            let (policy, depth, source) = read(|| team::configuration(&inner, link)).await?;
+            self.table.task_source = source;
             self.table.kinds.remove(subagents::DELEGATE);
             self.table
                 .offered

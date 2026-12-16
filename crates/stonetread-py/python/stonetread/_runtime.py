@@ -249,6 +249,12 @@ def _before_exit() -> None:
 atexit.register(_before_exit)
 
 
+def _task_ids(tasks: Sequence[TaskHandle | str]) -> list[str]:
+    if isinstance(tasks, (str, bytes)):
+        raise TypeError("pass a sequence of task handles or IDs")
+    return [t.id if isinstance(t, TaskHandle) else t for t in tasks]
+
+
 def _list(value: object, what: str, item: str) -> None:
     """A single item where a list goes is the commonest slip; say so plainly."""
     if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
@@ -837,9 +843,33 @@ class Runtime:
 
     async def start_task(
         self, thread: str, agent: str, instruction: str, *, by: str, request_id: str,
+        inherit_context: bool = False, publish_result: bool = False, reply_to: int | None = None,
     ) -> TaskHandle:
-        """Start an independent task in a conversation. Use the same request_id for retries."""
-        return await self._rt().start_task(thread, agent, instruction, by, request_id)
+        """Start a private task. Retry with the same request_id, instruction and options.
+
+        inherit_context copies recent public text once. reply_to is the sequence of
+        the original question and bounds the history before it. publish_result
+        authorizes sharing the root's final answer with all conversation members.
+        """
+        return await self._rt().start_task(
+            thread, agent, instruction, by, request_id,
+            inherit_context=inherit_context, publish_result=publish_result, reply_to=reply_to,
+        )
+
+    async def start_task_for_message(
+        self, thread: str, agent: str, message: Message, *, by: str,
+        inherit_context: bool = False, publish_result: bool = False,
+    ) -> TaskHandle:
+        """Atomically admit a public question with its private task. Retry with the same message."""
+        return await self._rt().start_task_for_message(
+            thread, agent, message, by, inherit_context=inherit_context, publish_result=publish_result,
+        )
+
+    async def wait_tasks(
+        self, thread: str, tasks: Sequence[TaskHandle | str], *, by: str,
+    ) -> list[TaskSnapshot]:
+        """Wait for this requester's tasks and return terminal snapshots in input order."""
+        return await self._rt().wait_tasks(thread, _task_ids(tasks), by)
 
     async def task_handle(self, thread: str, task_id: str) -> TaskHandle:
         """Reconnect to an existing task without starting it again."""
@@ -917,6 +947,7 @@ class Runtime:
         requested_by: str | None = None,
         run_id: str | None = None,
         starts_after: str | None = None,
+        wait_for: Sequence[TaskHandle | str] = (),
         skills: Sequence[str] = (),
         output_speed: OutputSpeed | None = None,
     ) -> RunHandle:
@@ -926,6 +957,10 @@ class Runtime:
         the supplied messages, agent instructions, and custom context sources. Independent runs
         skip the built-in `RecentRuns` conversation history. Supply a stable `run_id` to retry
         the same request or reconnect later. The handle can be dropped in either mode.
+
+        wait_for delays admission until the selected tasks of the requester complete
+        successfully. Cancelling this wait leaves the tasks running. Private results
+        remain private unless published explicitly.
         """
         if agent is None:
             raise TypeError("run() requires an agent")
@@ -947,6 +982,7 @@ class Runtime:
             requested_by=requested_by,
             run_id=run_id,
             starts_after=starts_after,
+            wait_for=_task_ids(wait_for),
             skills=skills,
             output_speed=output_speed,
         )

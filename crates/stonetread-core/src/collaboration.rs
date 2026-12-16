@@ -112,6 +112,16 @@ impl TaskStatus {
     }
 }
 
+/// Original public question verified against the root task's requester.
+/// A child cannot inherit this link by supplying a message ID in its model input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskSource {
+    /// ID in the team link's conversation.
+    pub message_id: crate::MessageId,
+    /// Its position in the shared conversation.
+    pub seq: u64,
+}
+
 /// Task address pinned to the run by the scheduler, never supplied by model input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamLink {
@@ -130,6 +140,19 @@ pub struct TeamRecord {
     pub version: u64,
     pub active: bool,
     pub state: serde_json::Value,
+}
+
+/// Public transcript change committed with a team revision.
+#[derive(Clone, Copy, Debug)]
+pub enum TeamMessage<'a> {
+    /// A newly submitted question. Reject the revision if its expected sequence
+    /// is no longer next, so the engine can take a fresh snapshot.
+    Question {
+        seq: u64,
+        message: &'a crate::Message,
+    },
+    /// An explicitly authorized final answer, with a server-reserved ID.
+    Answer(&'a crate::Message),
 }
 
 /// Persistence operations needed by the collaboration scheduler. Implementations
@@ -185,6 +208,24 @@ pub trait TeamStore: Send + Sync {
                 ))
             }),
         }
+    }
+
+    /// Reserve automatic publication (no message), atomically accept a public
+    /// question with its task, or publish the completed answer. Return false on
+    /// a revision or sequence race. Include only newly stored messages in news.
+    /// Unsupported stores reject the option before accepting work.
+    fn save_team_with_message<'a>(
+        &'a self,
+        _record: TeamRecord,
+        _news: Vec<ThreadNews>,
+        _plan: EventPlan<'a>,
+        _message: Option<TeamMessage<'a>>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support shared task messages",
+            ))
+        })
     }
 
     /// Admit an engine-created run only while the reservation version is still current.

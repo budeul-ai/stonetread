@@ -24,7 +24,10 @@ pub use crate::{
     AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,
     AgentStore, AgentUses, Catalog, CheckedAgent, ConnectRequest, MemoryAgents, StoredAgent,
 };
-pub use crate::{Collaboration, TaskHandle, TaskSnapshot, TaskStatus, TaskWatch, TeamLink};
+pub use crate::{
+    Collaboration, TaskHandle, TaskOptions, TaskSnapshot, TaskSource, TaskStatus, TaskWatch,
+    TeamLink,
+};
 pub use crate::{
     DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
