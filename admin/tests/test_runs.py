@@ -145,6 +145,9 @@ async def test_http_resume_after_reopening_the_runtime():
         assert result["status"] == "succeeded" and result["text"] == "recorded once"
         assert result["continues"] == run and calls == ["recorded"]
         origin = (await c.get(url)).json()
+        assert origin["toolCalls"] == [
+            {"toolCallId": question["toolCallId"], "name": "record", "status": "succeeded"}
+        ]
         assert origin["continuedBy"] == next_id and origin["pendingQuestions"] == []
         assert (await c.get(path)).json()["pendingQuestions"] == []
         await store.agents().update(
@@ -205,6 +208,7 @@ async def test_thread_access_and_rejection_are_isolated():
         assert rejected.status_code == 202
         final = await settled(c, f"{one}/runs/{rejected.json()['runId']}")
         assert final["text"] == "declined" and not calls
+        assert (await c.get(url)).json()["toolCalls"][0]["status"] == "rejected"
         await rt.delete_thread(t)
         assert not await rt.thread_exists(t)
         assert (await c.get(url)).status_code == 404
@@ -291,4 +295,6 @@ async def test_revoking_a_tool_while_interrupted_does_not_replay_it_on_resume():
         assert after["status"] == "succeeded" and after["text"] == "no longer available"
         assert after["definitionRevision"] == "2" and after["continues"] == started["runId"]
         assert calls == []
-        assert (await c.get(url)).json()["definitionRevision"] == "1"
+        original = (await c.get(url)).json()
+        assert original["definitionRevision"] == "1"
+        assert original["toolCalls"][0]["status"] == "denied"

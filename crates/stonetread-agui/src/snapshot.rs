@@ -12,6 +12,17 @@ use stonetread_core::{
 
 use crate::wire;
 
+/// The current status of a tool call on a visible assistant message. The
+/// original run owns the call even if a later run executes it after approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct RunToolCall {
+    pub tool_call_id: stonetread_core::ToolCallId,
+    pub name: String,
+    pub status: stonetread_core::ToolCallStatus,
+}
+
 /// A public, nonblocking view of one conversation run. It identifies a
 /// continuation separately, so reconnecting clients never answer a different run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -28,6 +39,7 @@ pub struct RunSnapshot {
     pub merged_into: Option<stonetread_core::RunId>,
     pub error_code: Option<String>,
     pub text: String,
+    pub tool_calls: Vec<RunToolCall>,
     #[serde(serialize_with = "serialize_pending")]
     pub pending_questions: Vec<PendingQuestion>,
 }
@@ -66,17 +78,37 @@ pub async fn run_snapshot(
         merged_into: record.merged_into,
         error_code: record.error.map(|e| e.code().as_str().to_owned()),
         text: String::new(),
+        tool_calls: Vec::new(),
         pending_questions: Vec::new(),
     };
     if record.status.is_finished() && record.status != RunStatus::Merged {
-        view.text = store
+        let messages = store
             .messages(
                 &MessageQuery::new(&run.scope)
                     .run(run_id.clone())
                     .roles([Role::Assistant])
                     .visible_only(),
             )
-            .await?
+            .await?;
+        let visible: std::collections::HashSet<_> = messages
+            .iter()
+            .filter(|m| !m.tool_calls.is_empty())
+            .map(|m| m.seq)
+            .collect();
+        if !visible.is_empty() {
+            view.tool_calls = store
+                .tool_calls(&stonetread_core::ToolCallQuery::new(&run.scope).run(run_id.clone()))
+                .await?
+                .into_iter()
+                .filter(|call| visible.contains(&call.message_seq))
+                .map(|call| RunToolCall {
+                    tool_call_id: call.tool_call_id,
+                    name: call.name,
+                    status: call.status,
+                })
+                .collect();
+        }
+        view.text = messages
             .into_iter()
             .rev()
             .find(|m| !m.incomplete)

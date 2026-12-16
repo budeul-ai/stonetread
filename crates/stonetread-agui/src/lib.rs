@@ -33,7 +33,7 @@ mod check;
 use std::time::Duration;
 
 pub use request::{Input, InputLimit, ReadRequest, decode, read_request, read_submission};
-pub use snapshot::{RunSnapshot, ThreadSnapshot, run_snapshot, snapshot};
+pub use snapshot::{RunSnapshot, RunToolCall, ThreadSnapshot, run_snapshot, snapshot};
 pub use sse::{Sse, frame, last_event_id, sse};
 pub use subscribe::{Frame, Subscription, Subscriptions, ThreadUpdated, ThreadWatch};
 pub use tail::{EventTailer, TailerSettings};

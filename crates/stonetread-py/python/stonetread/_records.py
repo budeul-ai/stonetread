@@ -61,6 +61,7 @@ __all__ = [
     "ThreadActivity",
     "Text",
     "RunSnapshot",
+    "RunToolCall",
     "ThreadSnapshot",
     "ThreadUpdated",
     "ThreadUsage",
@@ -606,6 +607,18 @@ class ThreadUpdated:
     deleted: bool = False
 
 
+class RunToolCall(TypedDict):
+    """Status of a visible call on the run that originally requested it."""
+
+    toolCallId: str
+    name: str
+    status: Literal[
+        "pending", "awaiting_approval", "awaiting_client", "approved", "running",
+        "succeeded", "failed", "rejected", "denied", "cancelled", "expired", "unknown",
+        "awaiting_subagent",
+    ]
+
+
 class RunSnapshot(TypedDict):
     """One conversation run. An answer starts the run named by continuedBy."""
 
@@ -619,6 +632,7 @@ class RunSnapshot(TypedDict):
     mergedInto: str | None
     errorCode: str | None
     text: str
+    toolCalls: list[RunToolCall]
     pendingQuestions: list[dict[str, Any]]
 
 

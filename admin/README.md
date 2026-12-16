@@ -163,7 +163,8 @@ delivery is refused. Use a fresh request ID for the next turn.
 
 On interruption, retain the thread ID and original run ID. Submit only questions for
 that run. After a lost response, read the original run's `continuedBy` and follow it.
-The new run's `continues` points back. Its worker checks the latest definition and
+The new run's `continues` points back. Read the original run's `toolCalls` to check the
+actual outcome of calls. A completed response can describe a denied tool. Its worker checks the latest definition and
 revalidates the original requester’s tool access before making any call. Follow `mergedInto` for merged submissions.
 A closed or unrelated question returns 409. Use the runtime's AG-UI subscriptions when
 the application also needs streamed events.
@@ -205,7 +206,15 @@ For restart recovery set `STONETREAD_RUN_DEMO_MYSQL_URL` to a dedicated, empty d
 on `127.0.0.1` and add `--features mysql` to the server command before startup.
 Stop the process while interrupted, restart it with the same database and resume using
 the saved IDs. The [live regression](tests/mysql_restart.py) verifies this path with eight
-concurrent answers and a second restart. Memory-only data disappears on process exit.
+concurrent answers and a second restart. It also resumes a Rust approval on Python
+and verifies that changing the input schema refuses the original call. Match schemas
+exactly across workers, including `required` and `additionalProperties` for no-argument tools.
+Match approval and checked-argument semantics too. For example, a Python `@tool` with
+argument binding can have a different authorization fingerprint from a Rust function
+with the same public JSON schema. The original approval will then be refused. Monitor
+`toolCalls` on the original run when moving work between implementations.
+
+Memory-only data disappears on process exit.
 
 ## Publishing and running
 

@@ -47,11 +47,16 @@ impl ModelProvider for Local {
 }
 
 fn builder() -> stonetread::Result<stonetread::RuntimeBuilder> {
+    // Shared input schema for the cross-language approval test.
+    let schema = json!({
+        "type":"object", "properties":{}, "required":[], "additionalProperties":false
+    });
     let catalog = Catalog::builder()
         .model("local", "scripted", "offline")
         .tool(
             Tool::builder("service_status")
                 .description("Read the demo service status")
+                .input_schema(schema)
                 .function(|_, _| async { Ok("healthy") })
                 .approval(),
         )

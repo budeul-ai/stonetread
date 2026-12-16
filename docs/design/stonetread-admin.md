@@ -129,6 +129,7 @@ app.mount("/api", RunApi(runtime, authorize=authorize_run))
 - 같은 메시지의 재전송에는 같은 `requestId`를 쓴다. 같은 대화와 요청 ID에 다른 본문·에이전트·요청자를 쓰면 거절한다. 다음 메시지에는 새 ID를 사용한다.
 - 거절은 `{"kind":"reject","questionId":"q1","reason":"보류"}`, 추가 입력은 `{"kind":"reply","questionId":"q2","value":"화요일"}` 형식이다. 실제 질문의 ID를 사용한다.
 - 승인 대기 상태의 원본 Run은 그대로 남는다. 후속 Run은 시작 시점의 게시본을 읽고 원래 요청자에게 해당 도구와 연결이 여전히 허용되는지 다시 검사한다. 후속 Run의 `continues`와 원본의 `continuedBy`로 서로를 찾는다. 응답을 받지 못한 경우 원본을 먼저 다시 조회한다. 이미 처리했거나 해당 Run에 속하지 않는 질문은 409로 거절한다. 병합된 실행은 `mergedInto`를 따라간다.
+- 원본의 `toolCalls`에서 호출 ID, 도구 이름과 현재 상태를 확인한다. 후속 Run의 성공은 대화 처리가 끝났다는 의미다. 도구가 실제로 호출됐는지는 원본의 도구 상태를 별도로 확인한다. 서로 다른 언어의 워커가 인계하려면 도구의 이름, 입력 스키마, 권한과 계정 조건을 맞춘다. 인자가 없는 도구도 `required`나 `additionalProperties` 차이에 주의한다. 스키마가 같아도 Python의 `@tool`처럼 검증을 거친 인자의 지문을 추가하는 방식으로 바뀌면 기존 승인으로 호출할 수 없다. 이 경우 새 조건으로 호출을 요청해 다시 승인받는다.
 - MySQL을 쓰면 재시작한 프로세스에서도 대화와 실행 ID로 같은 질문을 확인할 수 있다. 인증, 사용자와 조직의 대화 목록도 앱이 재시작 후 복원해야 한다.
 
 [서버 예제와 HTTP 호출 순서](https://github.com/budeul-ai/stonetread/tree/main/admin#live-conversation-api) · [SDK 실행 API](api.md)

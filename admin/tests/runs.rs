@@ -134,6 +134,7 @@ async fn a_saved_definition_can_resume_on_a_different_runtime() {
     let run = format!("{start}/{}", first["runId"].as_str().unwrap());
     let paused = get(&router, &run).await;
     assert_eq!(paused["status"], "interrupted");
+    assert_eq!(paused["toolCalls"][0]["status"], "awaiting_approval");
     assert_eq!(paused["definitionRevision"], "1");
     assert!(!paused.to_string().contains("private-prompt"));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -179,6 +180,10 @@ async fn a_saved_definition_can_resume_on_a_different_runtime() {
     .await;
     assert_eq!(finished["status"], "succeeded");
     assert_eq!(finished["text"], "recorded");
+    assert_eq!(
+        get(&router, &run).await["toolCalls"][0]["status"],
+        "succeeded"
+    );
     assert_eq!(finished["continues"], first["runId"]);
     assert_eq!(get(&router, &run).await["continuedBy"], next["runId"]);
     assert_eq!(get(&router, &thread).await["pendingQuestions"], json!([]));
