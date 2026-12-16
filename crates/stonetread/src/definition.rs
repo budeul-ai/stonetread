@@ -312,6 +312,23 @@ impl AgentResolver for Definitions {
 }
 
 impl Runtime {
+    /// Read a published definition under the same hook timeout and source checks
+    /// as execution. The host authorizes this read. A lookup neither runs the
+    /// agent policy nor pins a revision for a later run.
+    pub async fn lookup_agent(&self, key: &AgentKey) -> SpecResult<Option<StoredAgent>> {
+        key.validate()
+            .map_err(|e| AgentSpecError::one("key", "INVALID_ID", e))?;
+        let defs = self
+            .definitions()
+            .ok_or_else(|| AgentSpecError::invalid("configure agent_source first"))?;
+        let source = defs
+            .config
+            .source
+            .as_deref()
+            .ok_or_else(|| AgentSpecError::invalid("configure agent_source first"))?;
+        defs.lookup(source, key).await
+    }
+
     /// Check names, data, permissions, providers and direct delegation targets without connecting.
     pub async fn check_agent(&self, spec: AgentSpec) -> SpecResult<CheckedAgent> {
         let defs = self

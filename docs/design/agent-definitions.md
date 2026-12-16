@@ -307,6 +307,7 @@ async def add_project(start: RunStart, agent: StoredAgent) -> AgentLayer:
 | --- | --- |
 | `AgentSpec::from_yaml`, `from_json` | 형식, 크기, 필드별 범위 |
 | `catalog.check(&spec)` | 도구, Toolset, Skill, 별칭의 이름. 고른 항목의 이름 충돌 |
+| `runtime.lookup_agent(key)` | 앱이 조회 권한을 확인한 뒤 저장된 정의와 버전을 읽는다. 실행 시와 같은 `hook_timeout`과 키 검사를 적용한다. 키가 없으면 `None`을 돌려준다. |
 | `runtime.check_agent(spec)` | 위 검사를 모두 하고 모델 제공자, 도구에 필요한 `data`, 엄격 모드의 권한 선언, 코드로 등록한 Agent와의 키 충돌, 하위 Agent의 존재를 확인한다. `CheckedAgent`를 돌려준다. |
 | `RuntimeBuilder::build()` | `preloaded()`의 모든 정의를 `check_agent`와 같은 규칙으로 검사한다. 코드로 등록한 키를 `AgentSource`에서도 찾으면 실패한다. |
 | 실행 시작, 재개, 인계 | 저장된 정의를 읽어 이름 검사부터 다시 한다. |

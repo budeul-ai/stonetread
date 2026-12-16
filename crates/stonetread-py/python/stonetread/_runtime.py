@@ -934,6 +934,10 @@ class Runtime:
         value: Catalog | None = self._config.get("catalog")
         return value
 
+    async def lookup_agent(self, key: str) -> StoredAgent | None:
+        """Read a definition under the runtime hook timeout. The host authorizes this read."""
+        return await self._rt().lookup_agent(key)
+
     async def check_agent(self, spec: AgentSpec) -> CheckedAgent:
         """Resolve and check the static definition without connecting to remote tools."""
         return await self._rt().check_agent(spec)

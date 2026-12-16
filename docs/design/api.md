@@ -163,7 +163,7 @@ v0.1.0 이후 추가된 [도구 호출 한도](../components/agents.mdx#tool-cal
 
 ## 런타임 Agent 정의
 
-`RuntimeBuilder::catalog`로 구현 목록을 등록하고 `agent_source`로 정의를 불러온다. `agent_resolver`와 함께 등록할 수 없다. `Runtime::check_agent`로 정적 구성을 확인하고 `CheckedAgent::uses`로 실제 대상을 검사한다. `agent_policy`로 실행 권한을 확인하고 `agent_layer`로 앱 설정을 더한다. [파일과 DB 정의](agent-definitions.md)
+`RuntimeBuilder::catalog`로 구현 목록을 등록하고 `agent_source`로 정의를 불러온다. `agent_resolver`와 함께 등록할 수 없다. 앱이 조회를 허용한 뒤 `Runtime::lookup_agent`로 저장된 정의와 버전을 읽는다. `Runtime::check_agent`로 정적 구성을 확인하고 `CheckedAgent::uses`로 실제 대상을 검사한다. `agent_policy`로 실행 권한을 확인하고 `agent_layer`로 앱 설정을 더한다. [파일과 DB 정의](agent-definitions.md)
 
 ## ModelProvider {#model-provider}
 

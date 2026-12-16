@@ -127,6 +127,14 @@ impl PyChecked {
     }
 }
 
+pub(crate) fn lookup_agent(py: Python<'_>, rt: Runtime, key: String) -> PyResult<Bound<'_, PyAny>> {
+    errors::awaitable(
+        py,
+        async move { Ok(rt.lookup_agent(&key.into()).await) },
+        |py, result| optional(py, result.map_err(|e| issues(py, &e))?),
+    )
+}
+
 pub(crate) fn check_agent<'py>(
     py: Python<'py>,
     rt: Runtime,

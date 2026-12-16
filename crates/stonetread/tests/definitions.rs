@@ -94,7 +94,11 @@ async fn lifecycle(store: impl AgentStore, reader: impl AgentSource) -> anyhow::
         .expect("runtime agent source")
         .writable_store()
         .expect("writable built-in store");
+    assert!(rt.lookup_agent(&key).await?.is_none());
     let one = mounted.create(v1.clone(), &editor).await?;
+    let found = rt.lookup_agent(&key).await?.expect("published agent");
+    assert_eq!(found.spec, one.spec);
+    assert_eq!(found.revision, one.revision);
     assert_eq!(
         store
             .create(v1.clone(), &editor)

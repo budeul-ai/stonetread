@@ -104,13 +104,13 @@ impl RunApi {
 
     async fn published(&self, key: &AgentKey) -> ApiResult<()> {
         key.validate()?;
-        let source = self.runtime.agent_source().ok_or(UNAVAILABLE)?;
-        let row = source
-            .get(key)
+        let row = self
+            .runtime
+            .lookup_agent(key)
             .await
             .map_err(|_| UNAVAILABLE)?
             .ok_or(super::MISSING)?;
-        if row.spec.key != *key || !super::valid_revision(&row.revision) {
+        if !super::valid_revision(&row.revision) {
             return Err(UNAVAILABLE);
         }
         // Availability here is only a preflight. The worker resolves the current

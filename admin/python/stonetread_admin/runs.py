@@ -50,6 +50,9 @@ async def payload(request: Request, fields: set[str]) -> dict[str, Any]:
             object_pairs_hook=unique,
             parse_constant=invalid_constant,
         )
+        # The decoder accepts lone UTF-16 surrogates and floating-point
+        # overflow (1e999). Reject either before crossing the native boundary.
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
     except (ValueError, RecursionError) as error:
         raise Rejected(400) from error
     if not isinstance(data, dict) or data.keys() != fields:
@@ -95,7 +98,6 @@ class RunApi(Endpoint):
         if not callable(authorize):
             raise TypeError("authorize must check each conversation operation")
         self.runtime = runtime
-        self.source = runtime.agent_source
         self.authorize = authorize
         self.router = Router(
             routes=[
@@ -121,10 +123,13 @@ class RunApi(Endpoint):
         return by
 
     async def published(self, key: str) -> None:
-        row = await self.source.get(key)
+        try:
+            row = await self.runtime.lookup_agent(key)
+        except AgentSpecError as error:
+            raise Rejected(503, "STORE_FAILED") from error
         if row is None:
             raise Rejected(404, "AGENT_NOT_FOUND")
-        if row.spec.key != key or not valid_revision(row.revision):
+        if not valid_revision(row.revision):
             raise Rejected(503, "STORE_FAILED")
         try:
             await self.runtime.check_agent(row.spec)

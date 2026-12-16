@@ -852,6 +852,7 @@ class RunHandle:
 
 @final
 class NativeRuntime:
+    def lookup_agent(self, key: str) -> Awaitable[StoredAgent | None]: ...
     def check_agent(self, spec: AgentSpec) -> Awaitable[CheckedAgent]: ...
     """The facade `Runtime` that `stonetread.Runtime` holds once started."""
 

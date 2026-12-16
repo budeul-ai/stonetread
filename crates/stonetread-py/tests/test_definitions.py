@@ -70,7 +70,12 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         assert rt.agent_source is agents
         checked = await rt.check_agent(AgentSpec.from_yaml(BASE))
         assert checked.uses()["model"]["name"] == "local"
+        assert await rt.lookup_agent("devops") is None
         one = await agents.create(checked, by="editor")
+        published = await rt.lookup_agent("devops")
+        assert published is not None
+        assert published.spec.to_dict() == one.spec.to_dict()
+        assert published.revision == one.revision
         assert one.revision == "1"
         assert not await rt.thread_exists("t")
         await rt.append("t", [])

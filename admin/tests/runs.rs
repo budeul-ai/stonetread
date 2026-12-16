@@ -220,3 +220,33 @@ async fn creation_and_submission_require_live_access_and_a_published_agent() {
     post(&router, &path, delivery("ops"), 404).await;
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn agent_preflight_obeys_the_runtime_hook_timeout() {
+    use std::time::Duration;
+    struct Slow;
+    impl stonetread::AgentSource for Slow {
+        fn get<'a>(&'a self, _: &'a AgentKey) -> stonetread::AgentRead<'a> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let rt = Runtime::builder()
+        .store(MemoryStore::new())
+        .agent_source(Slow)
+        .model_provider(ScriptedProvider::new())
+        .hook_timeout(Duration::from_millis(100))
+        .build()
+        .await
+        .unwrap();
+    let api = RunApi::new(rt.clone(), |_, _| async { Some(Author::user("caller")) }).unwrap();
+    let server = Router::new().nest("/api", api.router());
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        request(&server, "threads", Some(json!({"agent":"slow"})), "caller"),
+    )
+    .await
+    .expect("lookup must not wait forever");
+    assert_eq!(status, 503);
+    assert_eq!(body, json!({"code":"STORE_FAILED","issues":null}));
+    rt.shutdown().await;
+}

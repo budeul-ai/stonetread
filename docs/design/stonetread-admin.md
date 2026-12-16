@@ -101,6 +101,8 @@ app.mount("/admin", Admin(runtime, authorize=authorize, protected=["support"]))
 
 대화 실행을 제공하는 앱은 관리 화면과 독립적으로 `RunApi`를 연결한다. `Admin`만 연결한 서버에는 대화 API가 열리지 않는다. 두 서버가 같은 런타임을 쓰면 관리 API에서 등록한 키를 즉시 실행할 수 있다.
 
+대화 생성과 실행 접수 시 앱이 요청자를 승인하면 `RunApi`가 `runtime.lookup_agent`로 정의를 읽는다. 설정한 `hook_timeout`을 넘기거나 저장소 조회가 실패하면 HTTP 503과 `STORE_FAILED`를 반환한다. 이 조회로 실행할 버전이 고정되지는 않는다. 워커가 실행을 시작할 때 정의와 요청자의 권한을 다시 확인한다.
+
 ```rust
 use stonetread_admin::RunApi;
 

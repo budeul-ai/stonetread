@@ -768,6 +768,10 @@ pub(crate) fn subscribe_at(after: Option<u64>, beginning: bool, until_idle: bool
 
 #[pymethods]
 impl NativeRuntime {
+    fn lookup_agent<'py>(&self, py: Python<'py>, key: String) -> PyResult<Bound<'py, PyAny>> {
+        crate::definition::lookup_agent(py, self.rt(py)?, key)
+    }
+
     fn check_agent<'py>(
         &self,
         py: Python<'py>,

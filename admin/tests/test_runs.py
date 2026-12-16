@@ -255,6 +255,12 @@ async def test_reply_must_name_the_waiting_input_run():
                 json={"answers": [{**invalid, "kind": "approve", "remember": "always"}]},
             )
         ).status_code == 400
+        overflow = await c.post(
+            url + "/resume",
+            headers={"content-type": "application/json"},
+            content=b'{"answers":[{"kind":"reply","questionId":"invalid","value":1e999}]}',
+        )
+        assert overflow.status_code == 400
         reply = await c.post(url + "/resume", json={"answers": [{**invalid, "value": "Tuesday"}]})
         assert reply.status_code == 202
         result = await settled(c, f"{path}/runs/{reply.json()['runId']}")
@@ -298,3 +304,48 @@ async def test_revoking_a_tool_while_interrupted_does_not_replay_it_on_resume():
         original = (await c.get(url)).json()
         assert original["definitionRevision"] == "1"
         assert original["toolCalls"][0]["status"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_lookup_errors_and_timeouts_are_private():
+    class FailingSource:
+        async def get(self, key: str):
+            if key == "slow":
+                await asyncio.Event().wait()
+            raise OSError("private connection details")
+
+    async with (
+        Runtime(
+            store=MemoryStore(),
+            agent_source=FailingSource(),
+            model_providers=[ScriptedProvider()],
+            hook_timeout=0.15,
+            handle_signals=False,
+        ) as rt,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=RunApi(rt, lambda *_: "user:caller")),
+            base_url="http://test",
+        ) as c,
+        asyncio.timeout(3),
+    ):
+        for key in ("broken", "slow"):
+            result = await c.post("/threads", json={"agent": key})
+            assert result.status_code == 503
+            assert result.json() == {"code": "STORE_FAILED"}
+
+
+@pytest.mark.asyncio
+async def test_bad_unicode_in_a_message_never_reaches_the_run():
+    async with (
+        runtime(MemoryStore(), [], [Text("ok")]) as rt,
+        client(rt, set()) as c,
+    ):
+        await publish(c)
+        _, thread = await create(c)
+        rejected = await c.post(
+            thread + "/runs",
+            headers={"content-type": "application/json"},
+            content=br'{"agent":"ops","message":"\ud800","requestId":"bad"}',
+        )
+        assert rejected.status_code == 400
+        assert (await c.get(thread)).json()["messages"] == []
