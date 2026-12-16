@@ -22,4 +22,10 @@ stonetread = { path = "../crates/stonetread-py" }
 asyncio_default_fixture_loop_scope = "function"
 
 [dependency-groups]
-dev = ["pytest>=9,<10", "pytest-asyncio>=1.5,<2", "httpx>=0.28,<0.30", "mypy>=2.4,<3", "uvicorn>=0.56,<0.60"]
+dev = [
+  "pytest>=9,<10",
+  "pytest-asyncio>=1.5,<2",
+  "httpx>=0.28,<0.30",
+  "mypy>=2.4,<3",
+  "uvicorn>=0.56,<0.60",
+]
