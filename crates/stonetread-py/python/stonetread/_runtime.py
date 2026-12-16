@@ -27,7 +27,7 @@ from . import _native
 from ._native import (
     MAX_OUTPUT_PAGE_SCAN, Answer, DispatchHandle, NativeRuntime, OutputSpeed, RunHandle, TaskHandle,
 )
-from ._records import AguiRunOptions, Author, DispatchPlan, ThreadSnapshot
+from ._records import AguiRunOptions, Author, DispatchPlan, RunSnapshot, ThreadSnapshot
 
 if TYPE_CHECKING:
     from ._definitions import AgentSource, AgentLayer
@@ -1045,6 +1045,14 @@ class Runtime:
         self._check_streams()
         source, opening = native.watch(threads)
         return Stream(source.next_update, source.close, opening)
+
+    async def thread_exists(self, thread: str) -> bool:
+        """Return whether this conversation exists and has not been deleted."""
+        return await self._rt().thread_exists(thread)
+
+    async def run_snapshot(self, thread: str, run_id: str) -> RunSnapshot:
+        """Read a conversation run and its pending questions without waiting."""
+        return await self._rt().run_snapshot(thread, run_id)
 
     async def snapshot(self, thread: str) -> ThreadSnapshot:
         """The visible conversation with AG-UI keys `threadId`, `messages`, `pendingQuestions`

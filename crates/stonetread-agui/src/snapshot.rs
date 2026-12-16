@@ -12,6 +12,100 @@ use stonetread_core::{
 
 use crate::wire;
 
+/// A public, nonblocking view of one conversation run. It identifies a
+/// continuation separately, so reconnecting clients never answer a different run.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct RunSnapshot {
+    pub thread_id: stonetread_core::ThreadId,
+    pub run_id: stonetread_core::RunId,
+    pub agent: stonetread_core::AgentKey,
+    pub status: stonetread_core::RunStatus,
+    pub definition_revision: Option<String>,
+    pub continues: Option<stonetread_core::RunId>,
+    pub continued_by: Option<stonetread_core::RunId>,
+    pub merged_into: Option<stonetread_core::RunId>,
+    pub error_code: Option<String>,
+    pub text: String,
+    #[serde(serialize_with = "serialize_pending")]
+    pub pending_questions: Vec<PendingQuestion>,
+}
+
+fn serialize_pending<S: serde::Serializer>(
+    questions: &[PendingQuestion],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(questions.iter().map(pending_view))
+}
+
+/// Read one run without waiting for a provider, a human or a child to finish.
+/// Linked records may advance between reads. The store checks current ownership
+/// and pending status again on answer. No model prompt or internal error is exposed.
+pub async fn run_snapshot(
+    store: &dyn Store,
+    thread: &stonetread_core::ThreadId,
+    run_id: &stonetread_core::RunId,
+) -> Result<RunSnapshot> {
+    use stonetread_core::{MessageQuery, QuestionQuery, Role, RunRef, RunStatus};
+    thread.validate()?;
+    run_id.validate()?;
+    let run = RunRef::new(thread, run_id.clone());
+    let record = store
+        .run(&run)
+        .await?
+        .ok_or_else(|| Error::run_not_found(&run.scope, run_id))?;
+    let mut view = RunSnapshot {
+        thread_id: thread.clone(),
+        run_id: run_id.clone(),
+        agent: record.agent,
+        status: record.status,
+        definition_revision: record.agent_snapshot.and_then(|s| s.definition_revision),
+        continues: record.continues,
+        continued_by: None,
+        merged_into: record.merged_into,
+        error_code: record.error.map(|e| e.code().as_str().to_owned()),
+        text: String::new(),
+        pending_questions: Vec::new(),
+    };
+    if record.status.is_finished() && record.status != RunStatus::Merged {
+        view.text = store
+            .messages(
+                &MessageQuery::new(&run.scope)
+                    .run(run_id.clone())
+                    .roles([Role::Assistant])
+                    .visible_only(),
+            )
+            .await?
+            .into_iter()
+            .rev()
+            .find(|m| !m.incomplete)
+            .map_or_else(String::new, |m| m.message.content);
+        view.pending_questions = store
+            .questions(
+                &QuestionQuery::new(&run.scope)
+                    .run(run_id.clone())
+                    .status(QuestionStatus::Pending),
+            )
+            .await?
+            .iter()
+            .filter(|q| q.kind != QuestionKind::Subagent)
+            .map(QuestionRecord::to_pending)
+            .collect();
+        view.continued_by = store
+            .first_continuation(&run.scope, &view.agent, run_id)
+            .await?;
+    }
+    let row = store
+        .thread(&run.scope)
+        .await?
+        .ok_or_else(|| Error::thread_not_found(&run.scope))?;
+    if row.deleted_at.is_some() {
+        return Err(deleted(&run.scope));
+    }
+    Ok(view)
+}
+
 /// The conversation a person sees, as stored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadSnapshot {

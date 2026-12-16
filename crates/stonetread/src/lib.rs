@@ -154,7 +154,9 @@ pub use stonetread_engine::{TokenCounter, WorkerStatus};
 pub use subagent::SubagentRun;
 pub use task_watch::TaskWatch;
 
-pub use stonetread_agui::{Frame, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch};
+pub use stonetread_agui::{
+    Frame, RunSnapshot, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch,
+};
 // The types the extension traits (`Store`, `Toolset`, `CustomSummary`,..) and a tool's test
 // name.
 pub use stonetread_core::forward_store_methods;

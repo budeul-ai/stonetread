@@ -1353,6 +1353,32 @@ impl NativeRuntime {
         )
     }
 
+    fn thread_exists<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.thread_exists(&thread).await?) },
+            |py, exists: bool| Ok(exists.into_pyobject(py)?.to_owned().into_any()),
+        )
+    }
+
+    fn run_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        run_id: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let id = stonetread::RunId::from(run_id);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.run_snapshot(&thread, &id).await?) },
+            |py, view| convert::serialized(py, &view),
+        )
+    }
+
     fn snapshot<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
         let thread = thread_id(thread);
         let runtime = self.rt(py)?;

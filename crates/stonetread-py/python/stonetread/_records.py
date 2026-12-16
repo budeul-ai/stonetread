@@ -60,6 +60,7 @@ __all__ = [
     "TeamLink",
     "ThreadActivity",
     "Text",
+    "RunSnapshot",
     "ThreadSnapshot",
     "ThreadUpdated",
     "ThreadUsage",
@@ -603,6 +604,22 @@ class ThreadUpdated:
     thread_id: str
     last_event_seq: int
     deleted: bool = False
+
+
+class RunSnapshot(TypedDict):
+    """One conversation run. An answer starts the run named by continuedBy."""
+
+    threadId: str
+    runId: str
+    agent: str
+    status: Literal["queued", "running", "interrupted", "succeeded", "failed", "cancelled", "merged"]
+    definitionRevision: str | None
+    continues: str | None
+    continuedBy: str | None
+    mergedInto: str | None
+    errorCode: str | None
+    text: str
+    pendingQuestions: list[dict[str, Any]]
 
 
 class ThreadSnapshot(TypedDict):

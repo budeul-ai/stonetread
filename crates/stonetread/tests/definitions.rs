@@ -103,10 +103,17 @@ async fn lifecycle(store: impl AgentStore, reader: impl AgentSource) -> anyhow::
             .code(),
         ErrorCode::AgentAlreadyExists
     );
+    let thread = ThreadId::from("t");
+    assert!(!rt.thread_exists(&thread).await?);
+    rt.append(&thread, []).await?;
+    assert!(rt.thread_exists(&thread).await?);
     let handle = rt
         .run(RunRequest::new("t", &key).message(Message::user("hi")))
         .await?;
     assert_eq!(handle.wait().await?.text(), "first");
+    let view = rt.run_snapshot(&thread, &handle.run_id).await?;
+    assert_eq!(view.definition_revision.as_deref(), Some("1"));
+    assert_eq!(view.text, "first");
     let snapshot = runtime_store
         .run(&handle.run_ref())
         .await?

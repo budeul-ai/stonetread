@@ -70,8 +70,14 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         assert checked.uses()["model"]["name"] == "local"
         one = await agents.create(checked, by="editor")
         assert one.revision == "1"
+        assert not await rt.thread_exists("t")
+        await rt.append("t", [])
+        assert await rt.thread_exists("t")
         first = await rt.run("t", "devops", messages=[Message.user("go")])
         assert (await first.wait()).text == "one"
+        view = await rt.run_snapshot("t", first.run_id)
+        assert view["definitionRevision"] == "1"
+        assert view["text"] == "one"
         two = await rt.check_agent(AgentSpec.from_yaml(BASE.replace("original", "updated")))
         await agents.update(two, expected="1", by="editor")
         with pytest.raises(AgentRevisionConflictError):

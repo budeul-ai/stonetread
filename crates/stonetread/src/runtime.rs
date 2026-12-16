@@ -739,6 +739,28 @@ impl Runtime {
         self.subscribe(thread_id, at.until_idle()).await
     }
 
+    /// Whether a named conversation exists and has not been deleted. An empty
+    /// conversation can be opened with `append(thread, [])` without invoking a model.
+    pub async fn thread_exists(&self, thread_id: &ThreadId) -> Result<bool> {
+        thread_id.validate()?;
+        Ok(self
+            .inner
+            .store
+            .thread(&crate::ExecutionScope::from(thread_id))
+            .await?
+            .is_some_and(|t| t.deleted_at.is_none()))
+    }
+
+    /// Read one conversation run immediately. Applications must authorize access
+    /// to the conversation before exposing the returned text or open questions.
+    pub async fn run_snapshot(
+        &self,
+        thread: &ThreadId,
+        run: &crate::RunId,
+    ) -> Result<crate::RunSnapshot> {
+        stonetread_agui::run_snapshot(self.inner.store.as_ref(), thread, run).await
+    }
+
     /// The conversation as people see it, with the questions still open and the shared
     /// state. Serializes to the AG-UI shape.
     pub async fn snapshot(&self, thread_id: &ThreadId) -> Result<ThreadSnapshot> {
