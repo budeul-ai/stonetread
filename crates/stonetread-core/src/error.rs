@@ -87,6 +87,10 @@ pub enum ErrorCode {
     /// A run observer's delivery failed. The testing helper `observers_delivered` returns it, so
     /// a test fails with the observer's own error instead of waiting through the retries.
     ObserverFailed,
+    /// This identity was already allocated, including retired keys.
+    AgentAlreadyExists,
+    /// The saved definition has changed since the caller read it.
+    AgentRevisionConflict,
 }
 
 impl ErrorCode {
@@ -547,6 +551,8 @@ mod tests {
                 "INTERNAL",
                 "SHUT_DOWN",
                 "OBSERVER_FAILED",
+                "AGENT_ALREADY_EXISTS",
+                "AGENT_REVISION_CONFLICT",
             ]
         );
     }

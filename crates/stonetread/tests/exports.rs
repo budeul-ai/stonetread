@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The pages of AG-UI's types the facade re-exports from ag-ui-rust as they are.
-const AG_UI_PAGES: [&str; 3] = [
+const AG_UI_PAGES: [&str; 6] = [
+    "agui/enum.EventType.html",
+    "agui/enum.EventKind.html",
+    "a2ui/enum.A2uiVersion.html",
     "agui/enum.Event.html",
     "agui/enum.Message.html",
     "agui/struct.RunAgentInput.html",

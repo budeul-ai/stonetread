@@ -29,7 +29,7 @@ pub(crate) struct PyRecentRuns {
 }
 
 impl PyRecentRuns {
-    fn source(&self) -> RecentRuns {
+    pub(crate) fn source(&self) -> RecentRuns {
         let source = RecentRuns::in_threads(self.threads.clone());
         match self.limit {
             Some(limit) => source.limit(limit),
@@ -216,7 +216,7 @@ fn load_skills_from_dir(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<Vec
     Ok(skills.into_iter().map(|skill| PySkill { skill }).collect())
 }
 
-fn remote_toolset(item: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Toolset>> {
+pub(crate) fn remote_toolset(item: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Toolset>> {
     if let Ok(toolset) = item.cast::<PyMcpToolset>() {
         Ok(toolset.get().toolset.clone())
     } else if let Ok(toolset) = item.cast::<PyScriptedToolset>() {
@@ -232,7 +232,7 @@ fn remote_toolset(item: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Toolset>> {
 /// Tools made available to a run after the associated skill is activated.
 #[pyclass(frozen, module = "stonetread", name = "SkillToolset")]
 pub(crate) struct PySkillToolset {
-    binding: SkillToolset,
+    pub(crate) binding: SkillToolset,
 }
 
 #[pymethods]

@@ -152,7 +152,7 @@ async fn the_run_request_stream_ends_when_the_thread_waits_for_the_client() -> s
     let mut ended_with = None;
     within("the stream to end", async {
         while let Some(frame) = frames.next().await {
-            ended_with = Some(frame.unwrap().event);
+            ended_with = Some(frame.unwrap().known_event());
         }
     })
     .await;

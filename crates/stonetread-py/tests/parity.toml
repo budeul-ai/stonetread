@@ -1261,3 +1261,55 @@ why = "Checks pathlib conversion and the exception the binding raises for a brok
 [[python_only]]
 python = "crates/stonetread-py/tests/test_skill_toolset.py::test_packaged_and_python_skills_select_from_the_same_pool"
 why = "Combines keyword arguments for Python tools and a package's front matter with a scripted toolset."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_strict_input_and_errors"
+rust = "crates/stonetread/tests/definitions.rs::strict_input_and_errors"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_memory_lifecycle"
+rust = "crates/stonetread/tests/definitions.rs::memory_lifecycle"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_mysql_lifecycle"
+rust = "crates/stonetread/tests/definitions.rs::mysql_lifecycle"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_reload"
+rust = "crates/stonetread/tests/definitions.rs::reload_checks_the_whole_candidate_before_swapping"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_render"
+rust = "crates/stonetread/tests/a2ui.rs::retry_two_renders_then_update_and_join"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_connectors_and_custom_source"
+rust = "crates/stonetread/tests/definitions.rs::connectors_preserve_identity_and_recheck_approval"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_unknown_frame_preserves_extensions_and_continues"
+rust = "crates/stonetread-agui/tests/tail.rs::future_event_survives_live_after_and_join"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_invalid_provider_and_policy_do_not_call_model"
+rust = "crates/stonetread/tests/definitions.rs::invalid_provider_and_policy_do_not_call_model"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_gemini.py::test_gemini_credentials"
+rust = "crates/stonetread-model-provider/tests/gemini.rs::credentials_and_endpoint_are_private"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_gemini.py::test_signed_tool_turn_survives_runtime_restart"
+rust = "crates/stonetread/tests/gemini.rs::signed_tool_turn_survives_runtime_restart"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_gemini.py::test_signed_tool_turn_survives_mysql_reopen"
+rust = "crates/stonetread/tests/gemini.rs::signed_tool_turn_survives_mysql_reopen"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links"
+rust = "crates/stonetread/tests/definitions.rs::published_agent_accepts_tasks_by_opt_in_and_retains_reply_links"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_task_leads_require_one_resolver_and_a_unique_key"
+rust = "crates/stonetread/tests/definitions.rs::task_leads_require_one_resolver_and_a_unique_key"

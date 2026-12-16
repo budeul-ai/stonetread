@@ -83,7 +83,7 @@ export default function Home() {
             <div className={styles.links}><Link className={styles.primary} to="/examples/quickstart">빠른 시작</Link>
               <Link className={styles.textLink} to="/guide">문서 가이드</Link></div>
           </div>
-          <img className={styles.logo} src={logo} width="252" height="270" alt=""/>
+          <img className={styles.logo} src={logo} width="252" height="279" alt=""/>
         </div>
         <ShippingDemo/>
       </section>

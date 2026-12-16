@@ -116,7 +116,14 @@ pub(super) async fn run_calls(live: &mut Live, execs: Vec<Exec>) -> Result<(), E
     let mut waiting = std::collections::VecDeque::from(execs);
     let limit = live.owned.settings.max_parallel_tools.unwrap_or(usize::MAX);
     while !waiting.is_empty() {
-        let batch = waiting.drain(..limit.min(waiting.len())).collect();
+        // Ordered tools read activity state left by earlier calls. Do not start the next
+        // one until both the preceding result and its snapshot have committed.
+        let count = waiting
+            .iter()
+            .take(limit)
+            .position(|exec| matches!(&exec.kind,CallKind::Server(t) if t.is_ordered()))
+            .map_or_else(|| limit.min(waiting.len()), |n| n.max(1));
+        let batch = waiting.drain(..count).collect();
         let started = start_all(live, batch).await?;
         let (commands, started): (Vec<_>, Vec<_>) = started
             .into_iter()
@@ -221,8 +228,55 @@ async fn post_ask_user(live: &Live, exec: &Exec) -> Result<(), Exit> {
     Ok(())
 }
 
+async fn commit_activity(
+    live: &Live,
+    exec: &Exec,
+    output: stonetread_core::ToolOutput,
+) -> Result<(), Exit> {
+    let mut batch = Batch::default();
+    let Some((message, kind, content)) = output.activity else {
+        unreachable!("activity result")
+    };
+    if output.content.len() > live.snapshot.context_policy.tool_result_limit
+        || message.validate().is_err()
+        || stonetread_core::limits::check_json(
+            "activity",
+            &serde_json::Value::Object(content.clone()),
+        )
+        .is_err()
+    {
+        let error = "The activity or result exceeds the configured limits".to_owned();
+        batch.ran(
+            live,
+            exec,
+            ToolCallStatus::Failed,
+            tool_error(&error),
+            Some(error),
+        );
+        return batch.write(live).await;
+    }
+    batch.ran(live, exec, ToolCallStatus::Succeeded, output.content, None);
+    batch.events.push(RunEvent::Activity {
+        message: message.clone(),
+        kind: kind.clone(),
+        content: content.clone(),
+    });
+    batch.write(live).await?;
+    live.shared().activities.insert(
+        message,
+        crate::run_loop::ActivitySoFar {
+            kind,
+            content: Some(content),
+            pending_patches: Vec::new(),
+            made_here: true,
+        },
+    );
+    Ok(())
+}
+
 /// What a tool's task came back with.
 enum Ran {
+    Activity(stonetread_core::ToolOutput),
     Content {
         succeeded: bool,
         content: String,
@@ -277,6 +331,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
             let tool = tool.clone();
             spawn_call(live, async move {
                 match tool.call_for_attempt(cx, args).await {
+                    Ok(output) if output.activity.is_some() => Ran::Activity(output),
                     Ok(output) => Ran::Content {
                         succeeded: true,
                         content: output.content,
@@ -418,6 +473,7 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
             Err(_) => continue,
         };
         let written = match ran {
+            Ran::Activity(output) => commit_activity(live, exec, output).await,
             Ran::Content { succeeded, content } => {
                 let status = if succeeded {
                     ToolCallStatus::Succeeded

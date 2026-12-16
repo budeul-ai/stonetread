@@ -18,6 +18,7 @@ huggingface = ["dep:tokenizers"]
 testing = []
 
 [dependencies]
+indexmap.workspace = true
 tiktoken-rs = { version = "=0.12.1", optional = true }
 tokenizers = { version = "=0.23.2", default-features = false, features = [
   "fancy-regex",

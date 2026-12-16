@@ -336,7 +336,12 @@ async fn read_window(
             read(|| live.store().messages(&query))
                 .await?
                 .into_iter()
-                .rfind(|stored| stored.message.is_read_by(live.key()))
+                .rfind(|stored| {
+                    stored.seq <= compaction.through_seq.min(boundary)
+                        && stored.message.role == Role::User
+                        && stored.message.visible
+                        && stored.message.is_read_by(live.key())
+                })
         }
         _ => None,
     };

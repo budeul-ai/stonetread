@@ -41,6 +41,7 @@ pub(super) async fn load(parts: &LoopParts, owned: &OwnedRun) -> Result<Prepared
         Ownership::TakenOver(_) => record.agent_snapshot.clone(),
         Ownership::Started => None,
     };
+    let start = start.with_restored_model(kept.as_ref().map(|s| s.model.as_str()));
     let agent = hooked(&owned.signals, resolve(parts, &start, kept.as_ref())).await??;
     let model_name = kept
         .as_ref()
@@ -65,6 +66,14 @@ async fn restore(
     mut snapshot: AgentSnapshot,
     child: bool,
 ) -> Result<PreparedAgent, Exit> {
+    // A new delegation may not use a removed target or a revoked conversation grant.
+    // Already parked calls recover against the durable original snapshot.
+    snapshot.subagents.retain(|old| {
+        agent
+            .subagents()
+            .iter()
+            .any(|now| now.key == old.key && now.context == old.context)
+    });
     let mut table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
     if !snapshot.skills.is_empty() {
         let run = owned.record.run_ref();
@@ -128,6 +137,10 @@ async fn prepare_new(
     let mut instructions = agent.instructions().to_vec();
     instructions.extend(extra);
     let mut snapshot = AgentSnapshot {
+        definition_revision: agent.definition_revision().map(str::to_owned),
+        tool_budget: Some(Box::new(stonetread_core::agent::ToolBudgetSnapshot::from(
+            &agent,
+        ))),
         key: record.agent.clone(),
         name: agent.name().to_owned(),
         model: stored_model(&model),
@@ -246,7 +259,8 @@ impl PreparedAgent {
         }
         if let Some(link) = &owned.record.request.team {
             let inner = owned.engine.upgrade().ok_or(Exit::Lost)?;
-            let (policy, depth) = read(|| team::configuration(&inner, link)).await?;
+            let (policy, depth, source) = read(|| team::configuration(&inner, link)).await?;
+            self.table.task_source = source;
             self.table.kinds.remove(subagents::DELEGATE);
             self.table
                 .offered

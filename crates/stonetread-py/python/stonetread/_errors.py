@@ -8,6 +8,8 @@ from __future__ import annotations
 
 __all__ = [
     "AgentNotFoundError",
+    "AgentRevisionConflictError",
+    "AgentAlreadyExistsError",
     "AgentSetupFailedError",
     "AnswerNotAllowedError",
     "InternalError",
@@ -103,6 +105,14 @@ class AgentNotFoundError(StoneTreadError):
     `raise AgentNotFoundError(start.agent)`."""
 
     code = "AGENT_NOT_FOUND"
+
+
+class AgentAlreadyExistsError(StoneTreadError):
+    code = "AGENT_ALREADY_EXISTS"
+
+
+class AgentRevisionConflictError(StoneTreadError):
+    code = "AGENT_REVISION_CONFLICT"
 
 
 class AgentSetupFailedError(StoneTreadError):
@@ -249,6 +259,8 @@ _BY_CODE: dict[str, type[StoneTreadError]] = {
         InternalError,
         ShutDownError,
         ObserverFailedError,
+        AgentAlreadyExistsError,
+        AgentRevisionConflictError,
     )
 }
 

@@ -712,7 +712,7 @@ async fn rv11_watchers_and_joiners_across_a_takeover_by_hand(backend: Backend) {
     let mut resumed_all: Vec<ag_ui::Event> = seen_frames
         .iter()
         .filter(|frame| frame.seq.is_some_and(|seq| seq <= n))
-        .map(|frame| frame.event.clone())
+        .map(|frame| frame.known_event().clone())
         .collect();
     resumed_all.extend(events(&after_frames));
     assert_eq!(
@@ -867,7 +867,7 @@ async fn rv14_a_message_that_answered_nothing_has_no_question_id(backend: Backen
         .await
         .unwrap();
     let frames = until(&mut joiner, log.head().await).await;
-    let ag_ui::Event::MessagesSnapshot(snapshot) = &frames[1].event else {
+    let ag_ui::Event::MessagesSnapshot(snapshot) = &frames[1].known_event() else {
         panic!()
     };
     for message in &snapshot.messages {
@@ -1022,10 +1022,10 @@ async fn rv18_an_until_idle_stream_never_ends_empty(backend: Backend) {
             "open: {open}"
         );
         assert_eq!(
-            support::json(&frames[0].event)["runId"],
+            support::json(&frames[0].known_event())["runId"],
             format!("catch-up t-1 {head}")
         );
-        let outcome = &support::json(&frames[1].event)["outcome"];
+        let outcome = &support::json(&frames[1].known_event())["outcome"];
         if open {
             assert_eq!(outcome["interrupts"][0]["id"], "c1");
         } else {
@@ -1213,7 +1213,10 @@ async fn rv22_a_catch_up_checks_that_it_has_every_event(backend: Backend) {
     .await;
     log.emit_drafts(
         &mut run,
-        vec![EventDraft::new("NOPE", json!({ "type": "NOPE" }))],
+        vec![EventDraft::new(
+            "TEXT_MESSAGE_CONTENT",
+            json!({ "type": "TEXT_MESSAGE_CONTENT" }),
+        )],
     )
     .await;
     let bad = log.head().await;

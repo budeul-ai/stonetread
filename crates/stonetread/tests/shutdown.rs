@@ -621,7 +621,7 @@ async fn drained(subscription: &mut Subscription) -> Vec<Frame> {
 
 /// The `stonetread.closing` frame's value among `frames`, if there is one.
 fn closing_of(frames: &[Frame]) -> Option<serde_json::Value> {
-    frames.iter().find_map(|frame| match &frame.event {
+    frames.iter().find_map(|frame| match &frame.known_event() {
         stonetread::agui::Event::Custom(custom) if custom.name == "stonetread.closing" => {
             Some(custom.value.clone())
         }

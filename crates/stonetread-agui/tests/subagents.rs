@@ -112,14 +112,14 @@ fn of_run<'a>(frames: &'a [Frame], run: &str) -> &'a [Frame] {
     let start = frames
         .iter()
         .position(
-            |frame| matches!(&frame.event, ag_ui::Event::RunStarted(s) if s.run_id.as_str() == run),
+            |frame| matches!(&frame.known_event(), ag_ui::Event::RunStarted(s) if s.run_id.as_str() == run),
         )
         .unwrap_or_else(|| panic!("no RUN_STARTED of {run}"));
     let end = frames[start..]
         .iter()
         .position(|frame| {
             matches!(
-                frame.event,
+                frame.known_event(),
                 ag_ui::Event::RunFinished(_) | ag_ui::Event::RunError(_)
             )
         })
@@ -131,7 +131,7 @@ fn of_run<'a>(frames: &'a [Frame], run: &str) -> &'a [Frame] {
 fn runs_in(frames: &[Frame]) -> Vec<String> {
     frames
         .iter()
-        .filter_map(|frame| match &frame.event {
+        .filter_map(|frame| match &frame.known_event() {
             ag_ui::Event::RunStarted(started) if !started.run_id.as_str().starts_with("news ") => {
                 Some(started.run_id.as_str().to_owned())
             }
@@ -144,7 +144,7 @@ fn runs_in(frames: &[Frame]) -> Vec<String> {
 fn only(frames: &[Frame], kinds: &[&str]) -> Vec<Value> {
     frames
         .iter()
-        .map(|frame| as_json(&frame.event))
+        .map(|frame| as_json(&frame.known_event()))
         .filter(|event| kinds.contains(&event["type"].as_str().unwrap_or_default()))
         .collect()
 }
@@ -499,7 +499,7 @@ async fn a_stopped_sub_agent_is_closed_on_the_stream(backend: Backend) {
         let framing = frames
             .iter()
             .rev()
-            .find_map(|frame| match &frame.event {
+            .find_map(|frame| match &frame.known_event() {
                 ag_ui::Event::RunStarted(started) => Some(started.run_id.as_str().to_owned()),
                 _ => None,
             })
@@ -509,10 +509,11 @@ async fn a_stopped_sub_agent_is_closed_on_the_stream(backend: Backend) {
             told_of(&frames, &child).len() == 4
                 && frames
                     .iter()
-                    .rposition(|frame| matches!(frame.event, ag_ui::Event::RunStarted(_)))
-                    < frames
-                        .iter()
-                        .rposition(|frame| matches!(frame.event, ag_ui::Event::SubagentError(_))),
+                    .rposition(|frame| matches!(frame.known_event(), ag_ui::Event::RunStarted(_)))
+                    < frames.iter().rposition(|frame| matches!(
+                        frame.known_event(),
+                        ag_ui::Event::SubagentError(_)
+                    )),
             "{stop:?}"
         );
         // A full replay reads the same, once.
@@ -670,12 +671,12 @@ async fn a_sub_agent_stopped_while_its_run_parks_it_is_closed_after_the_run(back
         let finished = frames
             .iter()
             .position(|frame| {
-                matches!(&frame.event, ag_ui::Event::RunFinished(done) if done.run_id.as_str() == run.run_ref().run_id.as_str())
+                matches!(&frame.known_event(), ag_ui::Event::RunFinished(done) if done.run_id.as_str() == run.run_ref().run_id.as_str())
             })
             .unwrap();
         let error = frames
             .iter()
-            .position(|frame| matches!(frame.event, ag_ui::Event::SubagentError(_)))
+            .position(|frame| matches!(frame.known_event(), ag_ui::Event::SubagentError(_)))
             .unwrap();
         assert!(finished < error, "{stop:?}: closed after the run's end");
         let head = e.head(&t).await;

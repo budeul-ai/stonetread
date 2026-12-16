@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "stonetread-admin"
+version = "0.2.0"
+description = "Optional agent definition console for StoneTread applications"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/budeul-ai/stonetread"
+include = [
+  "src/**",
+  "python/stonetread_admin/assets/**",
+  "/README.md",
+  "/LICENSE",
+  "/Cargo.toml",
+  "/Cargo.lock",
+]
+
+[features]
+mysql = ["stonetread/mysql"]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["json", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stonetread = { path = "../crates/stonetread", version = "=0.2.0", default-features = false }
+time = { version = "0.3.55", features = ["formatting"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+url = "2"
+tower = { version = "0.5", features = ["util"] }
+stonetread = { path = "../crates/stonetread", features = ["testing"], default-features = false }
+axum = "0.8.9"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"

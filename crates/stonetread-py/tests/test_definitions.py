@@ -1,0 +1,353 @@
+"""Behavior shared with Rust's definitions and A2UI suites."""
+
+from pathlib import Path
+from typing import Any
+import pytest
+from stonetread import (
+    AgentSpec,
+    AgentSpecError,
+    AgentRevisionConflictError,
+    AgentAlreadyExistsError,
+    AgentLayer,
+    AgentDir,
+    StoredAgent,
+    ConnectRequest,
+    Instruction,
+    Catalog,
+    Collaboration,
+    InvalidArgumentError,
+    Runtime,
+    RunStart,
+    MemoryStore,
+    Message,
+    MysqlStore,
+    Answer,
+    a2ui,
+)
+from stonetread.testing import ScriptedProvider, ScriptedToolset, Text, Call
+
+BASE = "key: devops\nmodel: balanced\ninstructions: original\n"
+
+
+def catalog() -> Catalog:
+    return Catalog(models={"balanced": ("scripted", "local")})
+
+
+def test_strict_input_and_errors() -> None:
+    agent = AgentSpec.from_yaml(BASE)
+    assert AgentSpec.from_dict(agent.to_dict()).key == "devops"
+    with pytest.raises(AgentSpecError):
+        AgentSpec.from_json(b'{"key":"a","model":"x","instructions":"a","metadata":{"a":1,"a":2}}')
+    for extra in [
+        "key: again",
+        "modelAlias: unknown",
+        "skills: [&a t,*a]",
+        "---\nx: 1",
+        "params: {extra: {}}",
+    ]:
+        with pytest.raises(AgentSpecError):
+            AgentSpec.from_yaml(BASE + extra)
+    with pytest.raises(AgentSpecError) as caught:
+        catalog().check(AgentSpec.from_yaml(BASE + "tools: [x]\nskills: [y]"))
+    assert [i["path"] for i in caught.value.issues] == ["tools[0]", "skills[0]"]
+
+
+async def lifecycle(store: MemoryStore | MysqlStore) -> None:
+    agents = store.agents()
+    model = ScriptedProvider([Text("one"), Text("two")])
+
+    async def project(start: RunStart, stored: StoredAgent) -> AgentLayer:
+        assert start.agent == stored.spec.key
+        return AgentLayer(instructions=[Instruction("project", "extra")])
+
+    async with Runtime(
+        store=store,
+        catalog=catalog(),
+        model_providers=[model],
+        agent_source=agents,
+        agent_layer=project,
+    ) as rt:
+        assert rt.agent_source is agents
+        checked = await rt.check_agent(AgentSpec.from_yaml(BASE))
+        assert checked.uses()["model"]["name"] == "local"
+        assert await rt.lookup_agent("devops") is None
+        one = await agents.create(checked, by="editor")
+        published = await rt.lookup_agent("devops")
+        assert published is not None
+        assert published.spec.to_dict() == one.spec.to_dict()
+        assert published.revision == one.revision
+        assert one.revision == "1"
+        assert not await rt.thread_exists("t")
+        await rt.append("t", [])
+        assert await rt.thread_exists("t")
+        first = await rt.run("t", "devops", messages=[Message.user("go")])
+        assert (await first.wait()).text == "one"
+        view = await rt.run_snapshot("t", first.run_id)
+        assert view["definitionRevision"] == "1"
+        assert view["text"] == "one"
+        two = await rt.check_agent(AgentSpec.from_yaml(BASE.replace("original", "updated")))
+        await agents.update(two, expected="1", by="editor")
+        with pytest.raises(AgentRevisionConflictError):
+            await agents.update(two, expected="1", by="editor")
+        follow = await rt.run(agent="devops", threadless=True, messages=[Message.user("go")])
+        assert (await follow.wait()).text == "two"
+        assert "updated" in model.requests[1].instructions
+        assert "extra" in model.requests[1].instructions
+        assert (await agents.list())[0].revision == "2"
+        await agents.delete("devops", "2", by="editor")
+        assert await agents.get("devops") is None
+        assert [r.revision for r in await agents.history("devops")] == ["3", "2", "1"]
+        with pytest.raises(AgentAlreadyExistsError):
+            await agents.create(checked, by="editor")
+
+
+@pytest.mark.asyncio
+async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links() -> None:
+    store = MemoryStore()
+    agents = store.agents()
+    model = ScriptedProvider([Text("North"), Text("South"), Text("Summary")])
+
+    def host() -> Runtime:
+        return Runtime(store=store, model_providers=[model], catalog=catalog(), agent_source=agents,
+                       task_leads={"devops": Collaboration(max_tasks=1)})
+
+    async with host() as rt:
+        await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), by="editor")
+        a = await rt.start_task_for_message("room", "devops", Message.user("A", id="first"),
+                                            by="user:sam", inherit_context=True)
+        assert (await a.wait()).result == "North"
+        b = await rt.start_task_for_message("room", "devops", Message.user("B", id="second"),
+                                            by="user:lee", inherit_context=True)
+        assert (await b.wait()).result == "South"
+        await b.publish_result(by="user:lee")
+        await a.publish_result(by="user:sam")
+        edit = await rt.check_agent(AgentSpec.from_yaml(BASE.replace("original", "updated")))
+        await agents.update(edit, expected="1", by="editor")
+    async with host() as rt:
+        c = await rt.start_task_for_message("room", "devops", Message.user("Combine", id="third"),
+                                            by="user:sam", inherit_context=True)
+        assert (await c.wait()).result == "Summary"
+        assert "updated" in model.requests[2].instructions
+        assert [m.text for m in model.requests[2].messages] == [
+            "[user:sam] A", "[user:lee] B", "(reply to [user:lee]) South",
+            "(reply to [user:sam]) North", "[user:sam] Combine",
+        ]
+        assert [m.text for m in await rt.stored_messages("room")] == [
+            "A", "B", "South", "North", "Combine"
+        ]
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_task_leads_require_one_resolver_and_a_unique_key() -> None:
+    with pytest.raises(InvalidArgumentError, match="task_lead"):
+        async with Runtime(store=MemoryStore(), model_providers=[ScriptedProvider()],
+                           task_leads={"devops": Collaboration()}):
+            pytest.fail("missing resolver")
+
+
+@pytest.mark.asyncio
+async def test_memory_lifecycle() -> None:
+    await lifecycle(MemoryStore())
+
+
+@pytest.mark.mysql
+@pytest.mark.asyncio
+async def test_mysql_lifecycle(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await lifecycle(store)
+
+
+@pytest.mark.asyncio
+async def test_reload(tmp_path: Path) -> None:
+    (tmp_path / "a.yaml").write_text(BASE.replace("original", "{file: body.md}"))
+    (tmp_path / "body.md").write_text("hello")
+    source = AgentDir(tmp_path)
+    async with Runtime(
+        store=MemoryStore(),
+        catalog=catalog(),
+        agent_source=source,
+        model_providers=[ScriptedProvider()],
+    ) as rt:
+        (tmp_path / "body.md").write_text("new")
+        (tmp_path / "bad.yml").write_text(BASE)
+        with pytest.raises(AgentSpecError):
+            await source.reload(rt)
+        row = await source.get("devops")
+        assert row and row.spec.instructions == "hello"
+        (tmp_path / "bad.yml").unlink()
+        await source.reload(rt)
+        row = await source.get("devops")
+        assert row and row.spec.instructions == "new"
+
+
+@pytest.mark.asyncio
+async def test_render() -> None:
+    def render(total: int, component: str = "Text") -> Any:
+        return Call(
+            "render_a2ui",
+            {
+                "surfaceId": "cart",
+                "components": [{"id": "root", "component": component, "text": "cart"}],
+                "data": {"total": total},
+            },
+        )
+
+    model = ScriptedProvider(
+        [render(0, "Absent"), render(1), render(2), Text("done"), render(3), Text("done")]
+    )
+    store = MemoryStore()
+    registry = Catalog(
+        tools=[a2ui.render_tool(a2ui.UiCatalog.basic().keeping(["Text"]))],
+        models={"balanced": ("scripted", "local")},
+    )
+    async with Runtime(
+        store=store, model_providers=[model], agent_source=store.agents(), catalog=registry
+    ) as rt:
+        spec = AgentSpec.from_yaml(BASE + "tools: [render_a2ui]")
+        await store.agents().create(await rt.check_agent(spec), "me")
+        for _ in range(2):
+            run = await rt.run("t", "devops", messages=[Message.user("draw")])
+            assert (await run.wait()).text == "done"
+        view = await rt.snapshot("t")
+        assert sum(row.get("activityType") == "a2ui-surface" for row in view["messages"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_connectors_and_custom_source() -> None:
+    calls: list[str] = []
+    remote = ScriptedToolset(
+        "github",
+        tools={"search": "look up"},
+        account="acct",
+        results={"search": "ok"},
+        policy={"open": ["search"], "default": {"closed": "no"}},
+    )
+
+    async def connect(req: ConnectRequest) -> ScriptedToolset:
+        assert req.requested_by == "me"
+        calls.append(req.name)
+        return remote
+
+    class Source:
+        async def get(self, key: str) -> StoredAgent | None:
+            return StoredAgent(
+                AgentSpec.from_yaml(BASE + "toolsets: [{use: github, approval: true}]"), "r1"
+            )
+
+    registry = Catalog(models={"balanced": ("scripted", "local")}, connectors={"github": connect})
+    model = ScriptedProvider([Call("github__search", {}), Text("found")])
+    async with Runtime(
+        store=MemoryStore(),
+        catalog=registry,
+        model_providers=[model],
+        agent_source=Source(),
+        agent_policy=lambda s, u: s.requested_by == "me",
+    ) as rt:
+        run = await rt.run("t", "devops", requested_by="me", messages=[Message.user("search")])
+        result = await run.wait()
+        assert result.outcome == "interrupted", result
+        resumed = await rt.answer("t", [Answer.approve(result.interrupts[0].id)], by="me")
+        assert (await resumed.wait()).text == "found"
+        assert calls == ["github", "github"]
+
+    # A custom resolver can also assemble the catalog outside a running Runtime.
+    from stonetread import Author, RunRef, SubagentParent
+
+    parent = SubagentParent(RunRef("t", "parent"), "c1", "c1", "task")
+    start = RunStart(
+        None,
+        "child",
+        "devops",
+        Author("me"),
+        2,
+        root_run_id="child",
+        subagent_parent=parent,
+        restored_model="scripted:local",
+    )
+    seen: list[RunStart] = []
+
+    def sync_connect(request: ConnectRequest) -> ScriptedToolset:
+        seen.append(request.start)
+        return remote
+
+    custom = Catalog(
+        models={"balanced": ("scripted", "local")}, connectors={"github": sync_connect}
+    )
+    assembled = await custom.assemble(
+        AgentSpec.from_yaml(BASE + "toolsets: [github]"),
+        start,
+        layer=AgentLayer(instructions=[Instruction("project", "extra")]),
+    )
+    assert assembled.toolsets == ["github"]
+    assert assembled.instructions[-1].text == "extra"
+    assert seen[0].subagent_parent and seen[0].subagent_parent.run == parent.run
+    assert seen[0].restored_model == "scripted:local"
+
+
+@pytest.mark.mysql
+@pytest.mark.asyncio
+async def test_unknown_frame_preserves_extensions_and_continues(mysql_url: str) -> None:
+    from urllib.parse import urlsplit
+    import pymysql  # type: ignore[import-untyped]
+    from stonetread import Agent
+
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    async with Runtime(
+        store=store,
+        model_providers=[ScriptedProvider([Text("answer")])],
+        agents=[Agent("a", model="scripted")],
+    ) as rt:
+        await (await rt.run("events", "a", messages=[Message.user("go")])).wait()
+    parts = urlsplit(mysql_url)
+    conn = pymysql.connect(
+        host=parts.hostname,
+        port=parts.port,
+        user=parts.username,
+        password=parts.password,
+        database=parts.path.lstrip("/"),
+    )
+    try:
+        with conn.cursor() as cursor:
+            assert (
+                cursor.execute(
+                    "UPDATE st_events SET event_type='FUTURE_EVENT', "
+                    "payload=JSON_OBJECT('type','FUTURE_EVENT','extra',42) "
+                    "WHERE event_type='TEXT_MESSAGE_CONTENT' LIMIT 1"
+                )
+                == 1
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    async with Runtime(
+        store=store, model_providers=[ScriptedProvider()], agents=[Agent("a", model="scripted")]
+    ) as rt:
+        frames = [f async for f in rt.subscribe("events", beginning=True, until_idle=True)]
+        future = next(f for f in frames if f.event["type"] == "FUTURE_EVENT")
+        assert future.event["extra"] == 42
+        assert frames[-1].event["type"] == "RUN_FINISHED"
+        assert future.seq and frames[-1].seq and future.seq < frames[-1].seq
+
+
+@pytest.mark.asyncio
+async def test_invalid_provider_and_policy_do_not_call_model() -> None:
+    model = ScriptedProvider()
+    agents = MemoryStore().agents()
+    async with Runtime(
+        store=MemoryStore(),
+        model_providers=[model],
+        agent_source=agents,
+        catalog=catalog(),
+        agent_policy=lambda *_: False,
+    ) as rt:
+        bad = AgentSpec.from_yaml(BASE.replace("balanced", "{provider: typo, name: demo}"))
+        with pytest.raises(AgentSpecError) as error:
+            await rt.check_agent(bad)
+        assert error.value.issues[0]["code"] == "UNKNOWN_PROVIDER"
+        await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), "editor")
+        result = await (await rt.run("t", "devops", messages=[Message.user("go")])).wait()
+        assert result.error and result.error.code == "AGENT_SETUP_FAILED"
+        assert not model.requests

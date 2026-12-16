@@ -87,6 +87,172 @@ pub async fn revision_guards_state_and_news(h: &Harness) {
     );
 }
 
+pub async fn question_sequence_fences_the_snapshot(h: &Harness) {
+    use stonetread_core::TeamMessage;
+    let teams = h.store.team_store().unwrap();
+    let row = team("room", "root");
+    let message = said("question", "Hello").author(KIM);
+    let question = |seq| {
+        Some(TeamMessage::Question {
+            message: &message,
+            seq,
+        })
+    };
+    assert!(
+        !teams
+            .save_team_with_message(row.clone(), vec![], &quiet, question(2))
+            .await
+            .unwrap()
+    );
+    assert!(teams.team("root").await.unwrap().is_none());
+    assert_eq!(super::build::messages(h, "room").await.len(), 0);
+    let recorder = Recorder::default();
+    assert!(
+        teams
+            .save_team_with_message(row.clone(), vec![], &recorder.news(), question(1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !teams
+            .save_team_with_message(row, vec![], &quiet, question(1))
+            .await
+            .unwrap()
+    );
+    let stored = super::build::messages(h, "room").await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].seq, 1);
+    assert_eq!(
+        recorder.moment().news,
+        [ThreadNews::Messages { messages: stored }]
+    );
+}
+
+/// Publication must not become visible if writing the event plan fails, or
+/// if another scheduler has already committed the same task revision.
+pub async fn publication_commits_once_with_its_revision(h: &Harness) {
+    use stonetread_core::{EventDraft, Message};
+    let a = h.store.team_store().unwrap();
+    let b = h.second.team_store().unwrap();
+    let seed = team("room", "root");
+    assert!(
+        a.save_team_with_message(seed.clone(), vec![], &quiet, None)
+            .await
+            .unwrap()
+    );
+    let mut next = a.team("root").await.unwrap().unwrap();
+    next.active = false;
+    let public = Message::assistant("Final")
+        .author(AGENT)
+        .id("st-msg-task-root")
+        .metadata("taskId", "root");
+    let bad_plan =
+        |_: &stonetread_core::ThreadMoment| vec![EventDraft::new("x".repeat(49), json!({}))];
+    let err = a
+        .save_team_with_message(
+            next.clone(),
+            vec![],
+            &bad_plan,
+            Some(stonetread_core::TeamMessage::Answer(&public)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(a.team("root").await.unwrap().unwrap().version, 1);
+    assert_eq!(super::build::messages(h, "room").await.len(), 0);
+    let recorder = Recorder::default();
+    let plan = recorder.news();
+    let (left, right) = tokio::join!(
+        a.save_team_with_message(
+            next.clone(),
+            vec![],
+            &plan,
+            Some(stonetread_core::TeamMessage::Answer(&public))
+        ),
+        b.save_team_with_message(
+            next,
+            vec![],
+            &plan,
+            Some(stonetread_core::TeamMessage::Answer(&public))
+        )
+    );
+    assert_ne!(left.unwrap(), right.unwrap());
+    let stored = super::build::messages(h, "room").await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].message, public);
+    assert_eq!(
+        recorder.moment().news,
+        [ThreadNews::Messages { messages: stored }]
+    );
+    assert_eq!(a.team("root").await.unwrap().unwrap().version, 2);
+    assert_eq!(events(h, "room").await.len(), 2);
+}
+
+/// A publication cannot consume another team's reserved message ID.
+pub async fn publication_matches_the_task_and_root(h: &Harness) {
+    use stonetread_core::Message;
+    let a = h.store.team_store().unwrap();
+    assert!(
+        a.save_team(team("room", "root"), vec![], &quiet)
+            .await
+            .unwrap()
+    );
+    let next = a.team("root").await.unwrap().unwrap();
+    let public = Message::assistant("Final")
+        .author(AGENT)
+        .id("st-msg-task-root")
+        .metadata("taskId", "root");
+    // A stale or misrouted result must not reserve another task's message ID.
+    for mismatched in [
+        public
+            .clone()
+            .id("st-msg-task-other")
+            .metadata("taskId", "other"),
+        public.clone().metadata("taskId", "root.1"),
+        public
+            .clone()
+            .id("st-msg-task-root.0")
+            .metadata("taskId", "root.0"),
+        public
+            .clone()
+            .id("st-msg-task-root.xyz")
+            .metadata("taskId", "root.xyz"),
+        Message::assistant("missing link")
+            .id("st-msg-task-root")
+            .author(AGENT),
+        public
+            .clone()
+            .id("st-msg-task-rooted")
+            .metadata("taskId", "rooted"),
+    ] {
+        let error = a
+            .save_team_with_message(
+                next.clone(),
+                vec![],
+                &quiet,
+                Some(stonetread_core::TeamMessage::Answer(&mismatched)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(a.team("root").await.unwrap().unwrap().version, 1);
+        assert_eq!(super::build::messages(h, "room").await.len(), 0);
+    }
+    // A separately authorized child can publish under the same root.
+    let child = public.id("st-msg-task-root.1").metadata("taskId", "root.1");
+    assert!(
+        a.save_team_with_message(
+            next,
+            vec![],
+            &quiet,
+            Some(stonetread_core::TeamMessage::Answer(&child)),
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(super::build::messages(h, "room").await[0].message, child);
+}
+
 /// A stale attempt must fail even when another worker also changed the revision.
 pub async fn only_a_live_writer_can_retry_a_revision_conflict(h: &Harness) {
     let active = super::build::running(h, "t-1", "foreground", AGENT, Some(KIM)).await;

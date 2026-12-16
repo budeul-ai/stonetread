@@ -82,6 +82,8 @@ pub struct RunRequest {
     pub client_tools: Option<Vec<ToolSpec>>,
     /// The run this one starts after.
     pub starts_after: Option<RunId>,
+    /// Same-requester tasks that must finish successfully before admission.
+    pub wait_for: Vec<String>,
     /// Who asked for the run.
     pub requested_by: Option<Author>,
     /// The speed for this run only.
@@ -101,6 +103,7 @@ impl RunRequest {
             messages: Vec::new(),
             client_tools: None,
             starts_after: None,
+            wait_for: Vec::new(),
             requested_by: None,
             output_speed: None,
             skills: Vec::new(),
@@ -162,6 +165,15 @@ impl RunRequest {
         self
     }
 
+    /// Wait for the selected tasks in this conversation before storing any input.
+    /// Waiting does not publish private results or occupy an execution slot.
+    #[must_use]
+    pub fn wait_for(mut self, tasks: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.wait_for
+            .extend(tasks.into_iter().map(|id| id.as_ref().to_owned()));
+        self
+    }
+
     /// Who asked for the run.
     #[must_use]
     pub fn requested_by(mut self, author: impl Into<Author>) -> Self {
@@ -197,6 +209,9 @@ impl RunRequest {
     /// and each client tool's name (`limits::check_tool_name`).
     pub fn validate(&self) -> crate::error::Result<()> {
         self.scope.validate()?;
+        if !self.wait_for.is_empty() {
+            self.scope.validate_conversation()?;
+        }
         if let Some(root) = self.scope.standalone_root() {
             if self.run_id.as_ref() != Some(root) {
                 return Err(crate::Error::invalid_argument(

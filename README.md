@@ -30,6 +30,15 @@ a restart. Your app authenticates participants and decides who can approve an ac
 The Rust crate includes MySQL and the tool macros. Enable `mcp` or `openai-responses` as needed.
 [Python wheels](https://pypi.org/project/stonetread/#files) support Linux x86_64 and macOS arm64, including free-threaded CPython.
 
+## Agent definitions in the development version
+
+Load a [YAML definition](examples/handbook/fixtures/agents/devops.yaml) from disk or use the
+[HTTP examples](examples/handbook/README.md#agents) to publish, revise and run agents without restarting a worker.
+The Rust SDK and Python bindings use the same parser, catalog and execution policies.
+The optional [StoneTread Admin](admin/README.md) module mounts a bundled editor in Axum or ASGI.
+The host supplies authentication, publishing policy and an optional isolated test runner.
+These APIs are not included in the published 0.1.0 package.
+
 ## QuickStart
 
 A writer agent wants to save **“Water basil”** in the Garden notebook. StoneTread pauses
@@ -145,6 +154,7 @@ To give an agent instructions and tools inside your running app, see [runtime sk
 
 ## Build on the example
 
+- [Use native Gemini](https://budeul-ai.github.io/stonetread/components/model-provider/#gemini) with `GEMINI_API_KEY` and `gemini:<model-id>` in Rust or Python.
 - [Connect a live model](https://budeul-ai.github.io/stonetread/components/model-provider/) and replace the scripted reply.
 - [Add a gate](https://budeul-ai.github.io/stonetread/components/permissions/) when a decision depends on arguments or current user permissions.
 - [Stream a response](https://budeul-ai.github.io/stonetread/components/streaming/) and reconnect from the last processed event.

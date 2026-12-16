@@ -146,6 +146,7 @@ pub struct EngineBuilder {
     manual: bool,
     providers: Vec<Arc<dyn ModelProvider>>,
     agents: Vec<Agent>,
+    task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     resolver: Option<Arc<dyn AgentResolver>>,
     gate: Option<Arc<AppGateFn>>,
     data: DataMap,
@@ -221,6 +222,17 @@ impl EngineBuilder {
     /// `start` refuses with `INVALID_ARGUMENT`.
     pub fn agent(mut self, agent: Agent) -> Self {
         self.agents.push(agent);
+        self
+    }
+
+    /// Allow this resolver-backed agent to accept independent tasks. The
+    /// resolver still runs for each turn and applies the application's policy.
+    pub fn task_lead(
+        mut self,
+        key: impl Into<stonetread_core::AgentKey>,
+        policy: stonetread_core::Collaboration,
+    ) -> Self {
+        self.task_leads.push((key.into(), policy));
         self
     }
 
@@ -307,13 +319,34 @@ impl EngineBuilder {
         let models = providers
             .into_iter()
             .fold(ModelRegistry::new(), ModelRegistry::provider);
-        // A fixed agent's model spec is checked here, so a bad one is refused at build and not
-        // at the first run. A model that does not resolve keeps failing its runs at their start.
+        // Validate fixed providers before starting workers, including compaction.
+        let check_summary =
+            |policy: &stonetread_core::ContextPolicy| -> stonetread_core::Result<()> {
+                if let stonetread_core::Compaction::Auto {
+                    summary_model: Some(name),
+                    ..
+                } = &policy.compaction
+                {
+                    models
+                        .resolve(name)
+                        .map_err(|e| Error::invalid_argument(e.to_string()))?
+                        .spec
+                        .validate()?;
+                }
+                Ok(())
+            };
+        check_summary(&policy)?;
         for (key, agent) in &fixed {
             crate::assemble::check_tools(agent, &data, None, require_declared_permissions)
                 .map_err(Error::invalid_argument)?;
-            if let Ok(resolved) = models.resolve(agent.model()) {
-                resolved.spec.validate().map_err(|error| {
+            if let Some(policy) = agent.context_policy() {
+                check_summary(policy)?;
+            }
+            {
+                let selected = models
+                    .resolve(agent.model())
+                    .map_err(|e| Error::invalid_argument(e.to_string()))?;
+                selected.spec.validate().map_err(|error| {
                     Error::invalid_argument(format!(
                         "the model `{}` of agent `{key}`: {}",
                         agent.model(),
@@ -353,7 +386,12 @@ impl EngineBuilder {
         let store = store.ok_or_else(|| Error::invalid_argument("an engine needs a store"))?;
         let translator =
             translator.ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
-        let collaborators = crate::team::policies(&agents)?;
+        if !self.task_leads.is_empty() && self.resolver.is_none() {
+            return Err(Error::invalid_argument(
+                "task_lead requires an agent source or resolver",
+            ));
+        }
+        let collaborators = crate::team::policies(&agents, self.task_leads)?;
         let body = match body {
             Some(body) => body,
             None => Self::agent_loop(
@@ -589,6 +627,7 @@ impl Engine {
             manual: false,
             providers: Vec::new(),
             agents: Vec::new(),
+            task_leads: Vec::new(),
             resolver: None,
             gate: None,
             data: DataMap::new(),

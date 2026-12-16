@@ -296,6 +296,9 @@ generated_id!(RunId);
 generated_id!(MessageId);
 
 impl MessageId {
+    /// Reserved prefix shared by the result writer, store and AG-UI projection.
+    pub const TASK_RESULT_PREFIX: &'static str = "st-msg-task-";
+
     /// An ID for a public, engine-produced message. It may be sent before its row is committed.
     #[must_use]
     pub fn for_server() -> Self {

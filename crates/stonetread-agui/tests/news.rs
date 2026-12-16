@@ -383,6 +383,53 @@ async fn task_news_is_committed_once_and_excluded_from_the_request(backend: Back
     assert_eq!(types(&events), ["CUSTOM"]);
     assert_eq!(events[0]["name"], "stonetread.task");
     assert!(!events[0].to_string().contains("private"));
+    // A task may publish while another request has an active stream. Only
+    // the conversation subscriber should receive the task's question and answer.
+    let question = Message::user("Another question")
+        .author("user:peer")
+        .id("question");
+    let other = TeamRecord {
+        root: "other".into(),
+        ..record.clone()
+    };
+    let before = log.head().await;
+    assert!(
+        team.save_team_with_message(
+            other,
+            vec![ThreadNews::TaskChanged {
+                id: "other".into(),
+                root_id: "other".into(),
+                agent: "lead".into(),
+                status: "queued".into()
+            }],
+            &plan,
+            Some(stonetread_core::TeamMessage::Question {
+                seq: 1,
+                message: &question
+            }),
+        )
+        .await
+        .unwrap()
+    );
+    let reply = Message::assistant("Shared answer")
+        .author("lead")
+        .id("st-msg-task-other")
+        .metadata("taskId", "other");
+    let mut finished = team.team("other").await.unwrap().unwrap();
+    finished.active = false;
+    assert!(
+        team.save_team_with_message(
+            finished,
+            vec![],
+            &plan,
+            Some(stonetread_core::TeamMessage::Answer(&reply))
+        )
+        .await
+        .unwrap()
+    );
+    let published = written_after(&log, before).await;
+    assert_eq!(published[0]["value"]["content"], "Another question");
+    assert_eq!(published[2]["value"]["content"], "Shared answer");
     log.finish(run, RunStatus::Succeeded, vec![]).await;
     let (_tailer, subscriptions) = subscriptions(&log.store);
     let mut response = subscriptions

@@ -4,9 +4,13 @@ An application holds one `Runtime`: the store, the model providers, the agents, 
 the background. It starts runs, answers questions, and streams each thread's events as AG-UI.
 """
 
-from . import tools
+from . import tools, a2ui
+from ._definitions import AgentLayer, AgentSource, AgentRevision, ConnectRequest, MemoryAgents, AgentSpecError
+from ._native import AgentSpec, AgentStore, StoredAgent, CheckedAgent, AgentDir, Catalog
 from ._errors import (
     AgentNotFoundError,
+    AgentRevisionConflictError,
+    AgentAlreadyExistsError,
     AgentSetupFailedError,
     AnswerNotAllowedError,
     InternalError,
@@ -49,6 +53,7 @@ from ._native import (
     ModelParams,
     ModelSpec,
     MysqlStore,
+    Gemini,
     OpenAiCompatible,
     OutputSpeed,
     Approval,
@@ -70,6 +75,7 @@ from ._native import (
     last_event_id,
     openai,
     openai_responses,
+    gemini,
     qwen_cloud,
 )
 from ._records import (
@@ -104,9 +110,12 @@ from ._records import (
     SubagentParent,
     SubagentRun,
     TaskSnapshot,
+    TaskSource,
     TaskUsage,
     TeamLink,
     ThreadActivity,
+    RunSnapshot,
+    RunToolCall,
     ThreadSnapshot,
     ThreadUpdated,
     ThreadUsage,
@@ -118,6 +127,20 @@ from ._runtime import SSE_HEADERS, ResponseStream, Runtime, Stream
 from ._tool import tool
 
 __all__ = [
+    "AgentLayer",
+    "AgentSource",
+    "AgentRevision",
+    "ConnectRequest",
+    "MemoryAgents",
+    "AgentSpecError",
+    "AgentSpec",
+    "AgentStore",
+    "StoredAgent",
+    "CheckedAgent",
+    "AgentDir",
+    "Catalog",
+    "a2ui",
+
     "MAX_OUTPUT_PAGE_SCAN",
     "SSE_HEADERS",
     "AcceptedMessage",
@@ -125,6 +148,8 @@ __all__ = [
     "AguiRunOptions",
     "Agent",
     "AgentNotFoundError",
+    "AgentRevisionConflictError",
+    "AgentAlreadyExistsError",
     "AgentSetupFailedError",
     "Answer",
     "AnswerNotAllowedError",
@@ -154,6 +179,7 @@ __all__ = [
     "ObserverFailedError",
     "ModelSpec",
     "MysqlStore",
+    "Gemini",
     "OpenAiCompatible",
     "OutputSpeed",
     "OutputCursor",
@@ -192,6 +218,7 @@ __all__ = [
     "SubagentRun",
     "TaskHandle",
     "TaskSnapshot",
+    "TaskSource",
     "TaskUsage",
     "TeamLink",
     "ThreadActivity",
@@ -200,6 +227,8 @@ __all__ = [
     "ThreadArchivedError",
     "ThreadDeletedError",
     "ThreadNotFoundError",
+    "RunSnapshot",
+    "RunToolCall",
     "ThreadSnapshot",
     "ThreadUpdated",
     "ThreadUsage",
@@ -224,6 +253,7 @@ __all__ = [
     "last_event_id",
     "openai",
     "openai_responses",
+    "gemini",
     "qwen_cloud",
     "tool",
     "tools",

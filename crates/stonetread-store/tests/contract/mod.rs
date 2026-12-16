@@ -380,6 +380,9 @@ macro_rules! contract_tests {
             ],
             teams: [
                 revision_guards_state_and_news,
+                publication_commits_once_with_its_revision,
+                publication_matches_the_task_and_root,
+                question_sequence_fences_the_snapshot,
                 only_a_live_writer_can_retry_a_revision_conflict,
                 late_foreground_commands_cannot_launch_or_mutate_teams,
                 another_worker_resumes_the_private_journal,

@@ -86,14 +86,14 @@ fn run_frames<'a>(frames: &'a [stonetread_agui::Frame], run: &str) -> &'a [stone
     let start = frames
         .iter()
         .position(
-            |frame| matches!(&frame.event, ag_ui::Event::RunStarted(s) if s.run_id.as_str() == run),
+            |frame| matches!(&frame.known_event(), ag_ui::Event::RunStarted(s) if s.run_id.as_str() == run),
         )
         .unwrap_or_else(|| panic!("no RUN_STARTED of {run}: {:?}", types(frames)));
     let end = frames[start..]
         .iter()
         .position(|frame| {
             matches!(
-                frame.event,
+                frame.known_event(),
                 ag_ui::Event::RunFinished(_) | ag_ui::Event::RunError(_)
             )
         })
@@ -105,7 +105,7 @@ fn run_frames<'a>(frames: &'a [stonetread_agui::Frame], run: &str) -> &'a [stone
 fn message_news(frames: &[stonetread_agui::Frame]) -> Vec<Value> {
     frames
         .iter()
-        .filter_map(|frame| match &frame.event {
+        .filter_map(|frame| match &frame.known_event() {
             ag_ui::Event::Custom(custom) if custom.name == "stonetread.message" => {
                 Some(custom.value.clone())
             }
@@ -118,7 +118,7 @@ fn message_news(frames: &[stonetread_agui::Frame]) -> Vec<Value> {
 fn cards(frames: &[stonetread_agui::Frame]) -> Vec<Value> {
     frames
         .iter()
-        .map(|frame| as_json(&frame.event))
+        .map(|frame| as_json(&frame.known_event()))
         .filter(|event| {
             event["type"] == "ACTIVITY_SNAPSHOT" && event["activityType"] == "stonetread.question"
         })
@@ -506,7 +506,7 @@ async fn c14_stopping_a_carrier_closes_the_asking_runs_questions_inside_the_carr
     let closed = cards(inside);
     assert_eq!(closed.len(), 1, "{:?}", types(inside));
     assert_eq!(closed[0]["content"]["status"], "cancelled");
-    let end = as_json(&inside.last().unwrap().event);
+    let end = as_json(&inside.last().unwrap().known_event());
     assert_eq!(end["type"], "RUN_FINISHED");
     assert_eq!(end["outcome"]["type"], "cancelled", "{end}");
     assert_eq!(sent.get(), 0, "the approved call never runs");
@@ -807,7 +807,7 @@ async fn d5_a_card_is_an_activity_message_with_the_question() {
         .await
         .unwrap();
     let caught_up = until(&mut joiner, e.head(&t).await).await;
-    let ag_ui::Event::MessagesSnapshot(snapshot) = &caught_up[1].event else {
+    let ag_ui::Event::MessagesSnapshot(snapshot) = &caught_up[1].known_event() else {
         panic!("{:?}", types(&caught_up))
     };
     let joined_card = snapshot
@@ -1202,7 +1202,7 @@ async fn rv26_every_run_finished_carries_the_open_interrupts() {
     let frames = whole(&e, 0, &t).await;
     for run in [&first, &second] {
         let inside = run_frames(&frames, run.run_ref().run_id.as_str());
-        let end = &inside.last().unwrap().event;
+        let end = &inside.last().unwrap().known_event();
         assert_eq!(
             interrupt_ids(end),
             [x_ask.id.to_string()],
@@ -1299,7 +1299,7 @@ async fn a_stop_while_the_finish_waits_shows_cancelled_and_no_question() {
         .unwrap();
     let mut seen = Vec::new();
     while !seen.iter().any(|frame: &stonetread_agui::Frame| {
-        matches!(frame.event, ag_ui::Event::TextMessageContent(_))
+        matches!(frame.known_event(), ag_ui::Event::TextMessageContent(_))
     }) {
         let next = tokio::time::timeout(std::time::Duration::from_secs(5), watcher.next())
             .await
@@ -1313,12 +1313,12 @@ async fn a_stop_while_the_finish_waits_shows_cancelled_and_no_question() {
     assert_eq!(sent.get(), 0);
     seen.extend(until(&mut watcher, e.head(&t).await).await);
     let inside = run_frames(&seen, run.run_ref().run_id.as_str());
-    let end = as_json(&inside.last().unwrap().event);
+    let end = as_json(&inside.last().unwrap().known_event());
     assert_eq!(end["outcome"]["type"], "cancelled", "{end}");
     assert!(end["outcome"].get("interrupts").is_none());
     let text: String = inside
         .iter()
-        .filter_map(|frame| match &frame.event {
+        .filter_map(|frame| match &frame.known_event() {
             ag_ui::Event::TextMessageContent(content) => Some(content.delta.clone()),
             _ => None,
         })
@@ -1374,7 +1374,7 @@ async fn a_run_that_fails_with_internal_is_run_error_and_the_thread_stays_joinab
     assert_eq!(error.code(), ErrorCode::Internal);
     let frames = whole(&e, 0, &t).await;
     let inside = run_frames(&frames, carrier.run_ref().run_id.as_str());
-    let end = as_json(&inside.last().unwrap().event);
+    let end = as_json(&inside.last().unwrap().known_event());
     assert_eq!(end["type"], "RUN_ERROR");
     assert_eq!(end["code"], "INTERNAL");
     check(&[], &events(&frames), false);
@@ -1443,7 +1443,7 @@ async fn too_many_attempts_is_run_error_after_one_run_started() {
         1,
         "{shown:?}"
     );
-    let end = as_json(&inside.last().unwrap().event);
+    let end = as_json(&inside.last().unwrap().known_event());
     assert_eq!(end["type"], "RUN_ERROR", "{shown:?}");
     assert_eq!(end["code"], "TOO_MANY_ATTEMPTS");
     check(&[], &events(&frames), false);
@@ -1543,11 +1543,11 @@ async fn f1_a_subscriber_sees_a_takeover_close_what_was_open_and_go_on(backend: 
     // The closing events come right after the cut text, before the taker's message starts.
     let cut = inside
         .iter()
-        .position(|frame| matches!(&frame.event, ag_ui::Event::TextMessageContent(c) if c.delta == "hello wor"))
+        .position(|frame| matches!(&frame.known_event(), ag_ui::Event::TextMessageContent(c) if c.delta == "hello wor"))
         .unwrap_or_else(|| panic!("no cut text: {shown:?}"));
     let next_text = inside
         .iter()
-        .rposition(|frame| matches!(frame.event, ag_ui::Event::TextMessageStart(_)))
+        .rposition(|frame| matches!(frame.known_event(), ag_ui::Event::TextMessageStart(_)))
         .unwrap();
     let closing: Vec<&str> = shown[cut + 1..next_text]
         .iter()
@@ -1568,7 +1568,7 @@ async fn f1_a_subscriber_sees_a_takeover_close_what_was_open_and_go_on(backend: 
     // The cut messages' ends carry `metadata.stonetread` whole, with `incomplete`.
     let cut_ends: Vec<Value> = inside[cut + 1..next_text]
         .iter()
-        .map(|frame| as_json(&frame.event))
+        .map(|frame| as_json(&frame.known_event()))
         .filter(|event| {
             event["type"] == "TEXT_MESSAGE_END" || event["type"] == "REASONING_MESSAGE_END"
         })
@@ -1594,7 +1594,7 @@ async fn f1_a_subscriber_sees_a_takeover_close_what_was_open_and_go_on(backend: 
     let held = serde_json::to_value(held).unwrap();
     assert_eq!(held["metadata"]["stonetread"]["incomplete"], true, "{held}");
     assert_eq!(held["content"], "hello wor");
-    let last = as_json(&inside.last().unwrap().event);
+    let last = as_json(&inside.last().unwrap().known_event());
     assert_eq!(last["type"], "RUN_FINISHED");
     check(&[], &events(&frames), false);
     // The store holds the same, but for the call that was open in the step never stored: it
@@ -1624,7 +1624,7 @@ async fn f2_a_join_after_a_takeover_shows_the_incomplete_message() {
         .await
         .unwrap();
     let caught_up = until(&mut joiner, e.head(&t).await).await;
-    let ag_ui::Event::MessagesSnapshot(snapshot) = &caught_up[1].event else {
+    let ag_ui::Event::MessagesSnapshot(snapshot) = &caught_up[1].known_event() else {
         panic!("{:?}", types(&caught_up))
     };
     let cut = snapshot
@@ -1713,7 +1713,7 @@ async fn f3_a_stop_lets_the_rest_out_then_closes() {
     pause.entered().await;
     let mut seen = Vec::new();
     while !seen.iter().any(|frame: &stonetread_agui::Frame| {
-        matches!(frame.event, ag_ui::Event::TextMessageContent(_))
+        matches!(frame.known_event(), ag_ui::Event::TextMessageContent(_))
     }) {
         let next = tokio::time::timeout(std::time::Duration::from_secs(5), watcher.next())
             .await
@@ -1727,7 +1727,7 @@ async fn f3_a_stop_lets_the_rest_out_then_closes() {
     seen.extend(until(&mut watcher, e.head(&t).await).await);
     let after: Vec<Value> = seen[shown_before..]
         .iter()
-        .map(|f| as_json(&f.event))
+        .map(|f| as_json(&f.known_event()))
         .collect();
     let kinds: Vec<&str> = after
         .iter()
@@ -1999,11 +1999,11 @@ async fn d30_a_delete_seen_from_the_other_process_says_closing(backend: Backend)
             None => break,
         }
     }
-    let last = as_json(&rest.last().expect("a closing").event);
+    let last = as_json(&rest.last().expect("a closing").known_event());
     assert_eq!(last["type"], "RUN_FINISHED", "{:?}", types(&rest));
     let closing = rest
         .iter()
-        .map(|frame| as_json(&frame.event))
+        .map(|frame| as_json(&frame.known_event()))
         .find(|event| event["name"] == "stonetread.closing")
         .unwrap_or_else(|| panic!("no closing: {:?}", types(&rest)));
     assert_eq!(closing["value"]["reason"], "thread_deleted");
@@ -2070,7 +2070,7 @@ async fn a_live_watcher_a_join_and_a_reconnect_hold_the_same_text(backend: Backe
     let contents = |frames: &[stonetread_agui::Frame]| -> Vec<(u64, String)> {
         frames
             .iter()
-            .filter_map(|frame| match &frame.event {
+            .filter_map(|frame| match &frame.known_event() {
                 ag_ui::Event::TextMessageContent(content) => {
                     Some((frame.seq.unwrap_or(0), content.delta.clone()))
                 }
@@ -2196,7 +2196,7 @@ async fn the_live_result_and_the_snapshot_say_the_same_about_who_allowed_it(back
     let frames = until(&mut watcher, e.head(&t).await).await;
     let result = frames
         .iter()
-        .map(|frame| as_json(&frame.event))
+        .map(|frame| as_json(&frame.known_event()))
         .find(|event| event["type"] == "TOOL_CALL_RESULT")
         .unwrap();
     let call = result["toolCallId"].as_str().unwrap().to_owned();
@@ -2223,7 +2223,7 @@ async fn the_live_result_and_the_snapshot_say_the_same_about_who_allowed_it(back
         .await
         .unwrap();
     let caught_up = until(&mut joiner, e.head(&t).await).await;
-    let ag_ui::Event::MessagesSnapshot(snapshot) = &caught_up[1].event else {
+    let ag_ui::Event::MessagesSnapshot(snapshot) = &caught_up[1].known_event() else {
         panic!("{:?}", types(&caught_up))
     };
     let in_snapshot = tool_message_of(&snapshot.messages, &call);

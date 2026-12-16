@@ -4,29 +4,36 @@
 //! `stonetread::Result`); `json!` (import `serde_json::json`); `stonetread::tools`,
 //! `stonetread::agui`, `stonetread::testing` and `stonetread::mcp`, which are named as modules.
 
-#[cfg(feature = "mysql")]
-pub use crate::MysqlStore;
 #[cfg(feature = "openai-responses")]
 pub use crate::openai_responses;
 pub use crate::{
     AcceptedMessage, Agent, AgentKey, AgentResolver, AguiRunOptions, Answer, Approval, Author,
     ClientToolResult, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
-    Data, ErrorCode, ExecutionScope, ExternalMessage, FinishedRun, GateDecision, GateError, Grant,
-    GrantQuery, Input, Instruction, Interrupt, MemoryStore, Message, MessageId, ModelSpec,
+    Data, ErrorCode, ExecutionScope, ExternalMessage, FinishedRun, GateDecision, GateError, Gemini,
+    Grant, GrantQuery, Input, Instruction, Interrupt, MemoryStore, Message, MessageId, ModelSpec,
     NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion, PermissionDecision,
     PermissionInfo, PermissionMode, PermissionSource, Question, QuestionId, QuestionKind, Received,
     RecentRuns, Remember, RememberInfo, ResolveError, RunHandle, RunId, RunObserver, RunRef,
-    RunRequest, RunResult, RunStart, RunStatus, Runtime, Skill, SkillToolset, StoredMessage,
-    Subagent, SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy, ThreadId,
-    ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolError, ToolEvent, ToolGroup,
-    ToolMember, ToolResult, ToolTarget, ToolsetPolicy, load_skills_from_dir, openai, qwen_cloud,
-    shutdown_signal, tool, toolset,
+    RunRequest, RunResult, RunSnapshot, RunStart, RunStatus, Runtime, Skill, SkillToolset,
+    StoredMessage, Subagent, SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy,
+    ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolError, ToolEvent,
+    ToolGroup, ToolMember, ToolResult, ToolTarget, ToolsetPolicy, gemini, load_skills_from_dir,
+    openai, qwen_cloud, shutdown_signal, tool, toolset,
 };
-pub use crate::{Collaboration, TaskHandle, TaskSnapshot, TaskStatus, TaskWatch, TeamLink};
+pub use crate::{
+    AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,
+    AgentStore, AgentUses, Catalog, CheckedAgent, ConnectRequest, MemoryAgents, StoredAgent,
+};
+pub use crate::{
+    Collaboration, TaskHandle, TaskOptions, TaskSnapshot, TaskSource, TaskStatus, TaskWatch,
+    TeamLink,
+};
 pub use crate::{
     DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
 pub use crate::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
+#[cfg(feature = "mysql")]
+pub use crate::{MysqlAgents, MysqlStore};
 pub use crate::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use crate::{agent_resolver_fn, context_source_fn, run_observer_fn};
 pub use futures::future::BoxFuture;

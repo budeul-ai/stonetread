@@ -264,6 +264,7 @@ fn tool_context(
     parts.approved_by = approved_by;
     parts.input.clone_from(&exec.input);
     parts.team.clone_from(&record.request.team);
+    parts.task_source.clone_from(&live.table.task_source);
     parts.data = live.parts.data.clone();
     parts.cancel = live.owned.signals.cancel_token();
     parts.host = host;

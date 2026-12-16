@@ -14,6 +14,10 @@
 // same file (`tests/` include it by path: a test cannot turn on its own crate's feature).
 extern crate self as stonetread_store;
 
+mod agents;
+pub use agents::MemoryAgents;
+#[cfg(feature = "mysql")]
+pub use mysql::agents::MysqlAgents;
 mod checks;
 mod dispatch;
 mod finish;

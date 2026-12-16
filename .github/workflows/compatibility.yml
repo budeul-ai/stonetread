@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: [v0.1.0]
+    tags: ['v*.*.*']
   workflow_dispatch:
 
 permissions:
@@ -22,14 +22,23 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Export the 0.1 baseline
+      - name: Export the baseline for this release series
         run: |
           set -eo pipefail
-          ref=refs/tags/v0.1.0
+          version=$(python3 scripts/release/verify.py manifest)
+          ref="refs/tags/v${version%.*}.0"
+          # Until the first tag in a series, check against the base of this change.
           if ! git rev-parse --verify --quiet "$ref^{commit}"; then
-            test "$(python3 scripts/release/verify.py manifest)" = 0.1.0
-            echo "::notice::Before the first tag, smoke-test both checkers against the candidate."
-            ref=HEAD
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              ref=$(git merge-base HEAD "origin/$GITHUB_BASE_REF")
+            else
+              ref=HEAD^
+            fi
+          fi
+          echo "Compatibility baseline: $ref"
+          base_version=$(git show "$ref:Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
+          if [[ $base_version == 0.1.* && $version == 0.2.0 ]]; then
+            echo 'TRANSITION_02=true' >> "$GITHUB_ENV"
           fi
           mkdir "$RUNNER_TEMP/baseline"
           git archive "$ref" | tar -x -C "$RUNNER_TEMP/baseline"
@@ -43,6 +52,14 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-semver-checks@0.52.0
-      - run: >-
-          cargo semver-checks --workspace --exclude stonetread-py --all-features
-          --baseline-root "$RUNNER_TEMP/baseline" --release-type patch
+      - name: Check Rust compatibility
+        run: |
+          args=(--all-features --baseline-root "$RUNNER_TEMP/baseline")
+          exclude=(--exclude stonetread-py)
+          # Only the documented 0.1 -> 0.2 core and AG-UI changes need a breaking bump.
+          # Keep patch checks for every other crate and all subsequent 0.2 changes.
+          if [[ ${TRANSITION_02:-} == true ]]; then
+            cargo semver-checks -p stonetread-agui -p stonetread-core "${args[@]}"
+            exclude+=(--exclude stonetread-agui --exclude stonetread-core)
+          fi
+          cargo semver-checks --workspace "${exclude[@]}" "${args[@]}" --release-type patch

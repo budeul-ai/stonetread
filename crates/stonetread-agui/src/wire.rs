@@ -25,6 +25,16 @@ pub(crate) const INTERRUPTS_NEWS: &str = "stonetread.interrupts";
 /// A task's identity and status, shared only with conversation subscribers.
 pub(crate) const TASK_NEWS: &str = "stonetread.task";
 
+/// Task messages recorded inside a conversation run belong to the thread stream.
+pub(crate) fn is_task_news(name: &str, event: &Event) -> bool {
+    name == TASK_NEWS
+        || (name == MESSAGE_NEWS
+            && event
+                .metadata()
+                .and_then(|m| m.get(STONETREAD))
+                .is_some_and(|marks| marks["taskMessage"] == true))
+}
+
 /// `CUSTOM` name of a subscription that closes for a reason.
 pub(crate) const CLOSING: &str = "stonetread.closing";
 

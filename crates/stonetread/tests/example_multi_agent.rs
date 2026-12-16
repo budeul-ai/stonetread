@@ -227,7 +227,7 @@ async fn all(mut subscription: stonetread::Subscription) -> Vec<Event> {
     within("the stream to end", async {
         let mut events = Vec::new();
         while let Some(frame) = subscription.next().await {
-            events.push(frame.unwrap().event);
+            events.push(frame.unwrap().known_event());
         }
         events
     })
@@ -601,7 +601,7 @@ async fn cancel_thread_stops_running_and_queued_runs() -> stonetread::Result<()>
     // The first pieces are out before the stop.
     within("the partial answer", async {
         while let Some(frame) = watching.next().await {
-            if matches!(frame.unwrap().event, Event::TextMessageContent(_)) {
+            if matches!(frame.unwrap().known_event(), Event::TextMessageContent(_)) {
                 break;
             }
         }
@@ -664,8 +664,8 @@ async fn a_message_without_a_run_reaches_another_screen_in_a_wrapping_run() -> s
                 caught_up = frame.seq.is_some();
                 continue;
             }
-            let done = matches!(frame.event, Event::RunFinished(_));
-            events.push(frame.event);
+            let done = matches!(frame.known_event(), Event::RunFinished(_));
+            events.push(frame.known_event());
             if done {
                 break;
             }
@@ -710,7 +710,7 @@ async fn a_message_during_a_run_reaches_another_screen_as_custom_stonetread_mess
         .await?;
     let news = within("the message news", async {
         while let Some(frame) = screen.next().await {
-            if let Event::Custom(custom) = frame.unwrap().event
+            if let Event::Custom(custom) = frame.unwrap().known_event()
                 && custom.name == "stonetread.message"
             {
                 return custom;

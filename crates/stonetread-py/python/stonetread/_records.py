@@ -56,10 +56,13 @@ __all__ = [
     "SubagentParent",
     "SubagentRun",
     "TaskSnapshot",
+    "TaskSource",
     "TaskUsage",
     "TeamLink",
     "ThreadActivity",
     "Text",
+    "RunSnapshot",
+    "RunToolCall",
     "ThreadSnapshot",
     "ThreadUpdated",
     "ThreadUsage",
@@ -265,6 +268,14 @@ class TeamLink:
     root_id: str
     task_id: str
     instance_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSource:
+    """The root task's original user message in the shared conversation."""
+
+    message_id: str
+    seq: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,6 +567,7 @@ class RunStart:
     attempt: int
     root_run_id: str | None = None
     subagent_parent: SubagentParent | None = None
+    restored_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,6 +614,35 @@ class ThreadUpdated:
     thread_id: str
     last_event_seq: int
     deleted: bool = False
+
+
+class RunToolCall(TypedDict):
+    """Status of a visible call on the run that originally requested it."""
+
+    toolCallId: str
+    name: str
+    status: Literal[
+        "pending", "awaiting_approval", "awaiting_client", "approved", "running",
+        "succeeded", "failed", "rejected", "denied", "cancelled", "expired", "unknown",
+        "awaiting_subagent",
+    ]
+
+
+class RunSnapshot(TypedDict):
+    """One conversation run. An answer starts the run named by continuedBy."""
+
+    threadId: str
+    runId: str
+    agent: str
+    status: Literal["queued", "running", "interrupted", "succeeded", "failed", "cancelled", "merged"]
+    definitionRevision: str | None
+    continues: str | None
+    continuedBy: str | None
+    mergedInto: str | None
+    errorCode: str | None
+    text: str
+    toolCalls: list[RunToolCall]
+    pendingQuestions: list[dict[str, Any]]
 
 
 class ThreadSnapshot(TypedDict):

@@ -421,6 +421,21 @@ fn require_loop(py: Python<'_>, method: &str) -> PyResult<()> {
 
 #[pymethods]
 impl PyToolContext {
+    fn activities<'py>(&self, py: Python<'py>, kind: String) -> PyResult<Bound<'py, PyAny>> {
+        let cx = self.cx.clone();
+        errors::coroutine(
+            py,
+            async move { cx.activities(&kind).await.map_err(Failure::Tool) },
+            |py, rows| {
+                let out = pyo3::types::PyList::empty(py);
+                for (id, content) in rows {
+                    out.append((id.as_str(), convert::serialized(py, &content)?))?;
+                }
+                Ok(out.into_any())
+            },
+        )
+    }
+
     /// Hold the decorator's bound kwargs for this exact authorization and execution.
     #[pyo3(name = "_prepare_arguments")]
     fn prepare_arguments(&self, kwargs: Py<PyAny>, fingerprint: String) -> PyResult<()> {
@@ -465,6 +480,18 @@ impl PyToolContext {
             .set("task_id", team.task.as_str())?
             .set("instance_id", team.instance.as_str())?
             .build("TeamLink")
+    }
+
+    /// The original public question verified for this root task.
+    #[getter]
+    fn task_source<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let Some(source) = self.cx.task_source() else {
+            return Ok(py.None().into_bound(py));
+        };
+        convert::Record::new(py)
+            .set("message_id", source.message_id.as_str())?
+            .set("seq", source.seq)?
+            .build("TaskSource")
     }
 
     /// The run that makes the call.

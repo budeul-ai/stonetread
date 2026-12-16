@@ -1,0 +1,660 @@
+use super::{
+    AgentIssue, AgentSpec, AgentSpecError, AgentUses, ModelRef, SpecResult, narrow::Narrowed,
+};
+use crate::{
+    Agent, AgentBuilder, Author, ContextSource, DataMap, Instruction, IntoTool, ModelParams,
+    ResolveError, RunStart, Skill, SkillToolset, Subagent, Tool, ToolGroup, Toolset,
+};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, try_join_all},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+type Set = Arc<dyn Toolset>;
+type Connector = Arc<
+    dyn Fn(ConnectRequest) -> BoxFuture<'static, Result<Option<Set>, ResolveError>> + Send + Sync,
+>;
+
+#[derive(Clone, Debug)]
+pub struct ConnectRequest {
+    pub start: RunStart,
+    pub name: String,
+    /// Untrusted selector. Verify access against the original requester.
+    pub account: Option<String>,
+}
+impl ConnectRequest {
+    #[must_use]
+    pub fn requested_by(&self) -> Option<&Author> {
+        self.start.requested_by()
+    }
+    #[must_use]
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+}
+
+/// Only application code can construct a layer. The definition cannot remove its constraints.
+#[derive(Default)]
+#[must_use]
+pub struct AgentLayer {
+    instructions: Vec<Instruction>,
+    tools: Vec<Tool>,
+    sets: Vec<Set>,
+    skills: Vec<Skill>,
+    sources: Vec<Arc<dyn ContextSource>>,
+    model: Option<String>,
+    params: Option<ModelParams>,
+}
+impl AgentLayer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn instruction(mut self, v: Instruction) -> Self {
+        self.instructions.push(v);
+        self
+    }
+    pub fn tool(mut self, v: impl IntoTool) -> Self {
+        self.tools.push(v.into_tool());
+        self
+    }
+    pub fn toolset(mut self, v: impl Toolset) -> Self {
+        self.sets.push(Arc::new(v));
+        self
+    }
+    pub fn skill(mut self, v: Skill) -> Self {
+        self.skills.push(v);
+        self
+    }
+    pub fn context_source(mut self, v: impl ContextSource) -> Self {
+        self.sources.push(Arc::new(v));
+        self
+    }
+    pub fn model(mut self, v: impl Into<String>) -> Self {
+        self.model = Some(v.into());
+        self
+    }
+    pub fn params(mut self, v: ModelParams) -> Self {
+        self.params = Some(v);
+        self
+    }
+    #[must_use]
+    pub fn apply(self, mut b: AgentBuilder) -> AgentBuilder {
+        b.add_sources(self.sources);
+        if let Some(m) = self.model {
+            b = b.model(m);
+        }
+        if let Some(p) = self.params {
+            b = b.params(p);
+        }
+        for i in self.instructions {
+            b = b.instruction(i);
+        }
+        b.tools(self.tools).toolsets(self.sets).skills(self.skills)
+    }
+}
+
+enum Connection {
+    Shared(Set),
+    Dynamic(Connector),
+}
+
+#[derive(Default)]
+struct Entries {
+    tools: BTreeMap<String, Vec<Tool>>,
+    sets: BTreeMap<String, Connection>,
+    skills: BTreeMap<String, SkillToolset>,
+    candidates: BTreeMap<String, Tool>,
+    sources: BTreeMap<String, Set>,
+    models: BTreeMap<String, ModelRef>,
+}
+/// Immutable application registry. Clones share the same configured implementations.
+#[derive(Clone, Default)]
+pub struct Catalog(Arc<Entries>);
+
+#[derive(Default)]
+#[must_use]
+pub struct CatalogBuilder {
+    entries: Entries,
+    errors: Vec<AgentIssue>,
+}
+impl CatalogBuilder {
+    fn registered(&mut self, key: String, duplicate: bool) {
+        if duplicate || key.trim().is_empty() {
+            self.errors.push(AgentIssue {
+                path: key,
+                code: "INVALID_REGISTRATION".into(),
+                message: "duplicate or empty name".into(),
+            });
+        }
+    }
+    fn register_tools(mut self, key: String, tools: Vec<Tool>) -> Self {
+        let duplicate = self.entries.tools.insert(key.clone(), tools).is_some();
+        self.registered(key, duplicate);
+        self
+    }
+    pub fn tool(self, t: impl IntoTool) -> Self {
+        let t = t.into_tool();
+        self.register_tools(t.name().to_owned(), vec![t])
+    }
+    pub fn tools<T: IntoTool>(self, ts: impl IntoIterator<Item = T>) -> Self {
+        ts.into_iter().fold(self, Self::tool)
+    }
+    pub fn tool_group(self, group: ToolGroup) -> Self {
+        self.register_tools(group.namespace().to_owned(), group.into_tools())
+    }
+    pub fn skill_tool(mut self, t: impl IntoTool) -> Self {
+        let t = t.into_tool();
+        let name = t.name().to_owned();
+        let duplicate = self.entries.candidates.insert(name.clone(), t).is_some();
+        self.registered(name, duplicate);
+        self
+    }
+    pub fn skill_toolset_source(mut self, s: impl Toolset) -> Self {
+        let name = s.name().to_owned();
+        let duplicate = self
+            .entries
+            .sources
+            .insert(name.clone(), Arc::new(s))
+            .is_some();
+        self.registered(name, duplicate);
+        self
+    }
+    pub fn skill(self, s: Skill) -> Self {
+        self.skill_toolset(SkillToolset::new(s))
+    }
+    pub fn skills(self, ss: impl IntoIterator<Item = Skill>) -> Self {
+        ss.into_iter().fold(self, Self::skill)
+    }
+    pub fn skill_toolset(mut self, s: SkillToolset) -> Self {
+        let key = s.skill().name().to_owned();
+        let duplicate = self.entries.skills.insert(key.clone(), s).is_some();
+        self.registered(key, duplicate);
+        self
+    }
+    fn set(mut self, key: String, set: Connection) -> Self {
+        let duplicate = self.entries.sets.insert(key.clone(), set).is_some();
+        self.registered(key, duplicate);
+        self
+    }
+    pub fn toolset(self, t: impl Toolset) -> Self {
+        self.set(t.name().to_owned(), Connection::Shared(Arc::new(t)))
+    }
+    pub fn connector<F, Fut, T>(self, name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(ConnectRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<T>, ResolveError>> + Send + 'static,
+        T: Toolset,
+    {
+        self.set(
+            name.into(),
+            Connection::Dynamic(Arc::new(move |r| {
+                f(r).map(|v| v.map(|s| s.map(|t| Arc::new(t) as Set)))
+                    .boxed()
+            })),
+        )
+    }
+    pub fn model(
+        mut self,
+        alias: impl Into<String>,
+        provider: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Self {
+        let key = alias.into();
+        let duplicate = self
+            .entries
+            .models
+            .insert(
+                key.clone(),
+                ModelRef::Named {
+                    provider: provider.into(),
+                    name: name.into(),
+                },
+            )
+            .is_some();
+        self.registered(key, duplicate);
+        self
+    }
+    pub fn build(mut self) -> SpecResult<Catalog> {
+        for key in self.entries.sets.keys().chain(self.entries.sources.keys()) {
+            if crate::check_toolset_name(key).is_err()
+                || self.entries.sets.contains_key(key) && self.entries.sources.contains_key(key)
+            {
+                self.errors.push(AgentIssue {
+                    path: key.clone(),
+                    code: "INVALID_TOOLSET".into(),
+                    message: "invalid or conflicting toolset name".into(),
+                });
+            }
+        }
+        let mut names = BTreeSet::new();
+        for t in self.entries.tools.values().flatten() {
+            if self.entries.candidates.contains_key(t.name()) || !names.insert(t.name()) {
+                self.errors.push(AgentIssue {
+                    path: t.name().into(),
+                    code: "DUPLICATE_TOOL".into(),
+                    message: "member appears in multiple registrations or in the skill-only pool"
+                        .into(),
+                });
+            }
+        }
+        for (alias, model) in &self.entries.models {
+            if let ModelRef::Named { provider, name } = model
+                && (alias.contains(':')
+                    || provider.trim().is_empty()
+                    || crate::limits::check_provider_name(provider).is_err()
+                    || name.trim().is_empty())
+            {
+                self.errors.push(AgentIssue {
+                    path: alias.clone(),
+                    code: "INVALID_MODEL".into(),
+                    message: "invalid model registration".into(),
+                });
+            }
+        }
+        if self.errors.is_empty() {
+            Ok(Catalog(Arc::new(self.entries)))
+        } else {
+            Err(AgentSpecError {
+                issues: self.errors,
+            })
+        }
+    }
+}
+
+impl Catalog {
+    pub fn builder() -> CatalogBuilder {
+        CatalogBuilder::default()
+    }
+    /// No endpoints, secrets or network requests. The app filters this before publication.
+    #[must_use]
+    pub fn inventory(&self) -> Value {
+        let entries = &self.0;
+        let tools = entries
+            .tools
+            .iter()
+            .map(|(name, group)| {
+                let members = group
+                    .iter()
+                    .map(|tool| {
+                        let permission = tool
+                            .permission_info()
+                            .map(|info| format!("{:?}", info.mode));
+                        json!({
+                            "name": tool.name(),
+                            "description": tool.description(),
+                            "permission": permission,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                json!({"name": name, "members": members})
+            })
+            .collect::<Vec<_>>();
+        let skills = entries
+            .skills
+            .values()
+            .map(|binding| {
+                let skill = binding.skill();
+                json!({
+                    "name": skill.name(),
+                    "description": skill.description(),
+                    "tools": binding.tool_names().collect::<Vec<_>>(),
+                    "toolsets": binding.toolset_names().collect::<Vec<_>>(),
+                    "approval": skill.read_approval().is_some(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let sets = entries
+            .sets
+            .iter()
+            .map(|(name, connection)| match connection {
+                Connection::Shared(set) => {
+                    json!({"name":name,"connector":false,"policy":set.declared_policy()})
+                }
+                Connection::Dynamic(_) => json!({"name":name,"connector":true}),
+            })
+            .collect::<Vec<_>>();
+        json!({"tools": tools, "skills": skills, "toolsets": sets, "models": entries.models})
+    }
+
+    fn references(&self, s: &AgentSpec) -> SpecResult<ModelRef> {
+        let mut issues = vec![];
+        let mut check = |ok: bool, path: String, code: &str, name: &str| {
+            if !ok {
+                issues.push(AgentIssue {
+                    path,
+                    code: code.into(),
+                    message: format!("invalid or unavailable reference: {name}"),
+                });
+            }
+        };
+        for (i, r) in s.tools.iter().enumerate() {
+            check(
+                self.0.tools.contains_key(r.name()),
+                format!("tools[{i}]"),
+                "UNKNOWN_TOOL",
+                r.name(),
+            );
+        }
+        for (i, r) in s.skills.iter().enumerate() {
+            check(
+                self.0.skills.contains_key(r.name()),
+                format!("skills[{i}]"),
+                "UNKNOWN_SKILL",
+                r.name(),
+            );
+        }
+        let mut seen = BTreeSet::new();
+        for (i, r) in s.toolsets.iter().enumerate() {
+            let set = self.0.sets.get(r.name());
+            check(
+                set.is_some(),
+                format!("toolsets[{i}]"),
+                "UNKNOWN_TOOLSET",
+                r.name(),
+            );
+            check(
+                seen.insert(r.name()),
+                format!("toolsets[{i}]"),
+                "DUPLICATE_TOOLSET",
+                r.name(),
+            );
+            if r.options().is_some_and(|o| o.account.is_some()) {
+                check(
+                    matches!(set, Some(Connection::Dynamic(_))),
+                    format!("toolsets[{i}].account"),
+                    "STATIC_CONNECTION",
+                    r.name(),
+                );
+            }
+        }
+        let model = match &s.model {
+            ModelRef::Named { .. } => Some(&s.model),
+            ModelRef::Alias(alias) => {
+                let m = self.0.models.get(alias);
+                check(m.is_some(), "model".into(), "UNKNOWN_MODEL", alias);
+                m
+            }
+        };
+        if !issues.is_empty() {
+            return Err(AgentSpecError { issues });
+        }
+        model
+            .cloned()
+            .ok_or_else(|| AgentSpecError::invalid("missing model"))
+    }
+
+    /// Resolve and validate without invoking connection or skill loaders.
+    pub fn check(&self, s: &AgentSpec) -> SpecResult<AgentUses> {
+        self.prepare(s, None).map(|(_, uses)| uses)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare(
+        &self,
+        s: &AgentSpec,
+        runtime: Option<(&DataMap, bool)>,
+    ) -> SpecResult<(AgentBuilder, AgentUses)> {
+        s.validate()?;
+        let model = self.references(s)?;
+        let ModelRef::Named { provider, name } = &model else {
+            return Err(AgentSpecError::invalid("unknown alias"));
+        };
+        let mut uses = s.uses();
+        let mut b = Agent::builder(s.key.clone())
+            .instructions(&s.instructions)
+            .model(format!("{provider}:{name}"))
+            .params((&s.params).into());
+        uses.model = model;
+        uses.tools.clear();
+        if let Some(n) = &s.name {
+            b = b.name(n);
+        }
+        if let Some(n) = s.max_steps {
+            b = b.max_steps(n);
+        }
+        if let Some(n) = s.max_tool_calls {
+            b = b.max_tool_calls(n);
+        }
+        for (name, n) in &s.tool_call_limits {
+            b = b.tool_call_limit(name, *n);
+        }
+        b = self.bind_tools(s, b, &mut uses, runtime)?;
+        b = self.bind_skills(s, b, &mut uses);
+        for (i, r) in s.toolsets.iter().enumerate() {
+            if s.skills.iter().any(|skill| {
+                self.0.skills[skill.name()]
+                    .toolset_names()
+                    .any(|name| name == r.name())
+            }) {
+                return Err(AgentSpecError::one(
+                    format!("toolsets[{i}]"),
+                    "DUPLICATE_TOOLSET",
+                    r.name(),
+                ));
+            }
+            if let Some(members) = r.options().and_then(|v| v.tools.as_ref()) {
+                for member in members {
+                    if !uses.tools.insert(format!("{}__{member}", r.name())) {
+                        return Err(AgentSpecError::one(
+                            format!("toolsets[{i}].tools"),
+                            "DUPLICATE_TOOL",
+                            member,
+                        ));
+                    }
+                }
+            }
+            if let Connection::Shared(set) = &self.0.sets[r.name()] {
+                b = b.toolset(narrow(set.clone(), r));
+            }
+        }
+        validate_limits(s, &uses)?;
+        for r in &s.subagents {
+            let mut child = Subagent::new(r.key.clone())
+                .description(r.description.as_deref().unwrap_or(r.key.as_str()))
+                .context(r.context);
+            if let Some(duration) = r.duration()? {
+                child = child.timeout(duration);
+            }
+            b = b.subagent(child);
+        }
+        let agent = b.clone().build().map_err(AgentSpecError::invalid)?;
+        for set in agent.toolsets() {
+            if let Some(account) = set.account() {
+                uses.accounts.insert(account.into());
+                uses.connections.insert(set.name().into(), account.into());
+            }
+        }
+        for t in agent.tools() {
+            check_local(t, runtime)?;
+        }
+        Ok((b, uses))
+    }
+
+    fn bind_tools(
+        &self,
+        s: &AgentSpec,
+        mut b: AgentBuilder,
+        uses: &mut AgentUses,
+        runtime: Option<(&DataMap, bool)>,
+    ) -> SpecResult<AgentBuilder> {
+        for (i, r) in s.tools.iter().enumerate() {
+            let approval = r.options().is_some_and(|o| o.approval);
+            if approval {
+                uses.approval_required.remove(r.name());
+            }
+            for t in &self.0.tools[r.name()] {
+                if !uses.tools.insert(t.name().into()) {
+                    return Err(AgentSpecError::one(
+                        format!("tools[{i}]"),
+                        "DUPLICATE_TOOL",
+                        t.name(),
+                    ));
+                }
+                check_local(t, runtime)?;
+                b = b.tool(if approval {
+                    uses.approval_required.insert(t.name().into());
+                    t.clone().require_approval()
+                } else {
+                    t.clone()
+                });
+            }
+        }
+        Ok(b)
+    }
+
+    fn bind_skills(
+        &self,
+        s: &AgentSpec,
+        mut b: AgentBuilder,
+        uses: &mut AgentUses,
+    ) -> AgentBuilder {
+        let mut sources = BTreeSet::new();
+        let mut candidates = BTreeSet::new();
+        for r in &s.skills {
+            let mut binding = self.0.skills[r.name()].clone();
+            if r.options().is_some_and(|o| o.preload) {
+                binding.skill = binding.skill.preload();
+            }
+            if binding.skill.is_preloaded() {
+                uses.preloaded_skills.insert(r.name().into());
+            }
+            for name in binding.toolset_names() {
+                uses.members.insert(name.into(), None);
+            }
+            uses.tools.extend(binding.tool_names().map(str::to_owned));
+            uses.toolsets
+                .extend(binding.toolset_names().map(str::to_owned));
+            for name in binding.skill().tool_refs() {
+                if let Some(t) = self.0.candidates.get(name) {
+                    if candidates.insert(name.clone()) {
+                        b = b.skill_tool(t.clone());
+                    }
+                } else if let Some((prefix, _)) = crate::split_toolset_tool(name)
+                    && let Some(src) = self.0.sources.get(prefix)
+                {
+                    uses.toolsets.insert(prefix.into());
+                    if let Some(members) = uses
+                        .members
+                        .entry(prefix.into())
+                        .or_insert_with(|| Some(BTreeSet::new()))
+                    {
+                        members.insert(name[prefix.len() + 2..].into());
+                    }
+                    if sources.insert(prefix.to_owned()) {
+                        b = b.skill_toolset_source(src.clone());
+                    }
+                }
+            }
+            b = b.skill_toolset(binding);
+        }
+        b
+    }
+
+    pub async fn assemble(
+        &self,
+        s: &AgentSpec,
+        start: &RunStart,
+    ) -> Result<AgentBuilder, ResolveError> {
+        if start.agent() != &s.key {
+            return Err(ResolveError::new("agent key differs from requested key"));
+        }
+        let (builder, _) = self.prepare(s, None)?;
+        self.connect(builder, s, start).await
+    }
+
+    #[doc(hidden)]
+    pub async fn connect(
+        &self,
+        mut b: AgentBuilder,
+        s: &AgentSpec,
+        start: &RunStart,
+    ) -> Result<AgentBuilder, ResolveError> {
+        let pending = s.toolsets.iter().filter_map(|r| {
+            let Connection::Dynamic(f) = self.0.sets.get(r.name())? else {
+                return None;
+            };
+            let request = ConnectRequest {
+                start: start.clone(),
+                name: r.name().into(),
+                account: r.options().and_then(|o| o.account.clone()),
+            };
+            Some(async move {
+                let expected = request.account.clone();
+                let selected = f(request)
+                    .await
+                    .map_err(|_| ResolveError::new(format!("connector {} failed", r.name())))?;
+                match selected {
+                    Some(set)
+                        if set.name() == r.name()
+                            && set.account().is_some_and(|id| {
+                                !id.trim().is_empty() && expected.as_ref().is_none_or(|e| e == id)
+                            }) =>
+                    {
+                        Ok(Some(narrow(set, r)))
+                    }
+                    None if expected.is_none() => Ok(None),
+                    _ => Err(ResolveError::new(format!(
+                        "unavailable or mismatched connection {}",
+                        r.name()
+                    ))),
+                }
+            })
+        });
+        for set in try_join_all(pending).await?.into_iter().flatten() {
+            b = b.toolset(set);
+        }
+        Ok(b)
+    }
+}
+fn narrow(inner: Set, r: &super::Reference<super::ToolsetRef>) -> Narrowed {
+    Narrowed {
+        inner,
+        members: r
+            .options()
+            .and_then(|o| o.tools.as_ref())
+            .map(|ts| ts.iter().cloned().collect()),
+        approval: r.options().is_some_and(|o| o.approval),
+    }
+}
+fn check_local(t: &Tool, runtime: Option<(&DataMap, bool)>) -> SpecResult<()> {
+    if let Some((data, strict)) = runtime {
+        if strict && t.is_undeclared() {
+            return Err(AgentSpecError::one(
+                "tools",
+                "UNDECLARED_PERMISSION",
+                t.name(),
+            ));
+        }
+        if let Some(req) = t.missing_data(data) {
+            return Err(AgentSpecError::one(
+                "tools",
+                "MISSING_DATA",
+                format!("{} requires {req}", t.name()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_limits(s: &AgentSpec, uses: &AgentUses) -> SpecResult<()> {
+    for name in s.tool_call_limits.keys() {
+        let remote = crate::split_toolset_tool(name)
+            .is_some_and(|(prefix, _)| matches!(uses.members.get(prefix), Some(None)));
+        let builtin = (matches!(name.as_str(), "read_skill" | "read_skill_file")
+            && !s.skills.is_empty())
+            || (name == "delegate_task" && !s.subagents.is_empty());
+        if !uses.tools.contains(name) && !remote && !builtin {
+            return Err(AgentSpecError::one(
+                format!("tool_call_limits.{name}"),
+                "UNKNOWN_TOOL",
+                name,
+            ));
+        }
+    }
+    Ok(())
+}

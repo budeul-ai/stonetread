@@ -1,18 +1,25 @@
 //! Streaming OpenAI-compatible Chat Completions and Responses APIs.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::time::{Duration, SystemTime};
 
+#[cfg(test)]
+use crate::transport::retry_delay;
+use crate::transport::{self, EventReader, clip, read_error};
+#[cfg(test)]
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use stonetread_core::model::{
     ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelProvider, ModelRequest,
-    ModelSpec, ModelStream, ModelToolContext, Thinking, Usage,
+    ModelSpec, ModelStream, ModelToolContext, Usage,
 };
 
-use crate::{QWEN_API_KEY, QWEN_BASE_URL};
+use crate::{QWEN_API_KEY, QWEN_BASE_URL, api_key};
+#[cfg(test)]
+use stonetread_core::model::Thinking;
 
 mod policy;
 pub use policy::{ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy};
@@ -24,11 +31,6 @@ const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// Where Qwen Cloud's OpenAI-compatible API lives when `QWEN_BASE_URL` is not set.
 const QWEN_DEFAULT_BASE_URL: &str = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
-
-/// How long to wait for a connection, and for the next bytes of a response. A response is
-/// a stream with no total time limit: a long answer is not a failure.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug)]
 enum Api {
@@ -69,8 +71,8 @@ impl OpenAiCompatible {
         api_key: impl Into<String>,
     ) -> Result<Self, ModelError> {
         let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
+            .connect_timeout(transport::CONNECT_TIMEOUT)
+            .read_timeout(transport::READ_TIMEOUT)
             .build()
             .map_err(|error| ModelError::Config(error.to_string()))?;
         Ok(Self {
@@ -129,27 +131,7 @@ impl OpenAiCompatible {
     }
 
     fn params(&self, request: &ModelRequest) -> ModelParams {
-        // The model's own spec comes first and the request's settings override it (ModelSpec's
-        // doc); a model that always or never thinks is not told whether to.
-        let spec = self.models.get(&request.model);
-        let base = spec.map(|spec| &spec.params);
-        let mut params = ModelParams::new();
-        params.temperature = request
-            .params
-            .temperature
-            .or(base.and_then(|p| p.temperature));
-        params.top_p = request.params.top_p.or(base.and_then(|p| p.top_p));
-        params.max_tokens = request
-            .params
-            .max_tokens
-            .or(base.and_then(|p| p.max_tokens));
-        params.thinking = match spec.map(|spec| spec.thinking) {
-            Some(Thinking::Always | Thinking::Never) => None,
-            _ => request.params.thinking.or(base.and_then(|p| p.thinking)),
-        };
-        params.extra = base.map_or_default(|p| p.extra.clone());
-        params.extra.extend(request.params.extra.clone());
-        params
+        transport::params(request, self.models.get(&request.model))
     }
 
     #[cfg(test)]
@@ -215,37 +197,8 @@ impl OpenAiCompatible {
             Api::Responses => "responses",
         };
         let url = format!("{}/{path}", self.base_url);
-        let mut attempt = 0;
-        loop {
-            let (error, retry_after) = match self
-                .http
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(body)
-                .send()
-                .await
-            {
-                Ok(response) if response.status().is_success() => {
-                    let wait = retry_after(&response);
-                    match start_response(response, reader.clone()).await {
-                        Ok(stream) => return Ok(stream),
-                        Err(error) => (error, wait),
-                    }
-                }
-                Ok(response) => {
-                    let retry_after = retry_after(&response);
-                    (api_error(response).await, retry_after)
-                }
-                Err(error) => (ModelError::Transport(error.to_string()), None),
-            };
-            if attempt >= self.max_retries || !error.is_retryable() {
-                return Err(error);
-            }
-            let wait = retry_after.unwrap_or_else(|| Duration::from_millis(250 << attempt.min(5)));
-            tracing::warn!(provider = %self.name, attempt, ?wait, %error, "model request failed; trying again");
-            tokio::time::sleep(wait.min(Duration::from_secs(10))).await;
-            attempt += 1;
-        }
+        let request = self.http.post(url).bearer_auth(&self.api_key).json(body);
+        transport::send(&self.name, request, self.max_retries, reader).await
     }
 }
 
@@ -260,13 +213,6 @@ impl std::fmt::Debug for OpenAiCompatible {
             .field("thinking_field", &self.thinking_field)
             .finish_non_exhaustive()
     }
-}
-
-fn api_key(variable: &str) -> Result<String, ModelError> {
-    std::env::var(variable)
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| ModelError::Config(format!("{variable} is not set")))
 }
 
 /// The OpenAI Chat Completions API, using `OPENAI_API_KEY` and optionally `OPENAI_BASE_URL`. Select a model with
@@ -385,84 +331,6 @@ impl ModelProvider for OpenAiCompatible {
     }
 }
 
-/// Inspect the first outcome before publishing anything. A transient first error can
-/// use the request's retry budget; an error after this point cannot replay output.
-async fn start_response(
-    response: reqwest::Response,
-    reader: impl EventReader,
-) -> Result<ModelStream, ModelError> {
-    let media = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|header| header.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim();
-    if !media.eq_ignore_ascii_case("text/event-stream") {
-        if media.eq_ignore_ascii_case("application/json") {
-            return Err(api_error(response).await);
-        }
-        return Err(ModelError::Protocol(format!(
-            "expected text/event-stream, received {}",
-            clip(media)
-        )));
-    }
-    let mut events = Box::pin(read_response(response, reader));
-    let first = events
-        .next()
-        .await
-        .ok_or_else(|| ModelError::Transport("the provider returned an empty stream".into()))??;
-    Ok(Box::pin(
-        futures::stream::once(async { Ok(first) })
-            .chain(events)
-            .filter_map(|result| std::future::ready(result.transpose())),
-    ))
-}
-
-/// A provider may publish trailing usage after its finish reason. End only
-/// on its terminal marker or on EOF with a finish reason already received.
-trait EventReader: Send + 'static {
-    fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError>;
-    /// Hosted actions count as progress even when they produce no application event.
-    fn observed(&self) -> bool {
-        false
-    }
-    fn done(&self) -> bool;
-    fn finish(self) -> Option<FinishReason>;
-}
-
-fn read_response(
-    response: reqwest::Response,
-    mut reader: impl EventReader,
-) -> impl futures::Stream<Item = Result<Option<ModelEvent>, ModelError>> + Send + 'static {
-    async_stream::try_stream! {
-        let mut lines = crate::sse::payloads(response);
-        while let Some(payload) = lines.next().await {
-            let payload = payload?;
-            if payload.error_event {
-                let (code, message) = read_error(&payload.data);
-                Err(ModelError::Api { status: 200, code, message, request_id: None })?;
-            }
-            let events = reader.read(&payload.data)?;
-            if events.is_empty() && reader.observed() {
-                yield None;
-            }
-            for event in events {
-                yield Some(event);
-            }
-            if reader.done() {
-                break;
-            }
-        }
-        let reason = reader.finish().ok_or_else(|| ModelError::Transport(
-            "the response ended before the model finished".into(),
-        ))?;
-        yield Some(ModelEvent::Finish(reason));
-    }
-}
-
 fn wire_message(message: &ChatMessage) -> Value {
     match message {
         ChatMessage::System { content } => json!({ "role": "system", "content": content }),
@@ -495,83 +363,6 @@ fn wire_message(message: &ChatMessage) -> Value {
         } => {
             json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content })
         }
-    }
-}
-
-fn retry_after(response: &reqwest::Response) -> Option<Duration> {
-    let value = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?;
-    retry_delay(value.trim(), SystemTime::now())
-}
-
-fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let deadline = httpdate::parse_http_date(value).ok()?;
-    Some(deadline.duration_since(now).unwrap_or_default())
-}
-
-async fn api_error(response: reqwest::Response) -> ModelError {
-    const ERROR_BODY_LIMIT: usize = 16 * 1024;
-    let status = response.status().as_u16();
-    let request_id = response
-        .headers()
-        .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let mut bytes = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(Ok(chunk)) = chunks.next().await {
-        let retain = chunk.len().min(ERROR_BODY_LIMIT - bytes.len());
-        bytes.extend_from_slice(&chunk[..retain]);
-        if bytes.len() == ERROR_BODY_LIMIT {
-            break;
-        }
-    }
-    let (code, message) = read_error(&String::from_utf8_lossy(&bytes));
-    ModelError::Api {
-        status,
-        code,
-        message,
-        request_id,
-    }
-}
-
-/// The code and message in an error body. Services wrap them differently:
-/// `{"error": {"code", "message"}}` or `{"code", "message"}`, and a streaming request's
-/// error can come with a `data:` prefix.
-fn read_error(body: &str) -> (Option<String>, String) {
-    let text = body.trim();
-    let text = text.strip_prefix("data:").map_or(text, str::trim);
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return (None, clip(text));
-    };
-    let error = value
-        .get("error")
-        .filter(|error| error.is_object())
-        .unwrap_or(&value);
-    let code = match error.get("code") {
-        Some(Value::String(code)) => Some(code.clone()),
-        Some(Value::Number(code)) => Some(code.to_string()),
-        _ => None,
-    };
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .map_or_else(|| clip(text), clip);
-    (code, message)
-}
-
-/// Enough of an unexpected body to recognize it, and no more.
-fn clip(text: &str) -> String {
-    const LIMIT: usize = 300;
-    match text.char_indices().nth(LIMIT) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
     }
 }
 

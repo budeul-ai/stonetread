@@ -52,6 +52,11 @@ pub struct ToolGroup {
 }
 
 impl ToolGroup {
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     /// Give the local functions in declaration order, each with its bare name. The agent
     /// validates final names and uniqueness after all tools have been registered.
     #[must_use]

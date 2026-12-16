@@ -276,6 +276,8 @@ impl Writer {
 /// that the snapshot keeps them (the engine reads a continued run's from there, D1b).
 pub fn snapshot(agent: &str) -> AgentSnapshot {
     AgentSnapshot {
+        definition_revision: None,
+        tool_budget: None,
         key: agent.into(),
         name: "Assistant".into(),
         model: "qwen3.7-plus".into(),

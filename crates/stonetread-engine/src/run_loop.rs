@@ -142,7 +142,7 @@ pub(crate) struct Shared {
     pub(crate) state: Option<Value>,
     /// A tool changed it in this run (or an earlier attempt did).
     pub(crate) state_changed: bool,
-    pub(crate) activities: BTreeMap<MessageId, ActivitySoFar>,
+    pub(crate) activities: indexmap::IndexMap<MessageId, ActivitySoFar>,
     /// `read_skill` and `read_skill_file` misses, counted in memory.
     pub(crate) skill_misses: u32,
     /// Pin the first successful lazy read even if another call is still in flight.

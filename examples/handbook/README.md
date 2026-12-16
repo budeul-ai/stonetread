@@ -12,10 +12,47 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | 실행하려는 예제 | 준비 |
 | --- | --- |
 | `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
+| `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |
 | `app-local-toolset` | `#[toolset]`으로 이슈 조회와 종료를 묶고 승인 후 변경된 상태를 확인한다. 외부 서비스 없이 실행할 수 있다. |
 | `app-toolset-responses` | `--features openai-responses`를 추가한다. 키 없이 로컬 HTTP 서버에서 세 전송 방식으로 단위를 변환한다. [실행 명령과 요청 JSON](https://budeul-ai.github.io/stonetread/components/model-provider/#tool-groups) |
 | `store-mysql`, `operations-takeover` | [Store](../../docs/components/store.mdx)의 전용 MySQL과 `STONETREAD_HANDBOOK_MYSQL_URL`. `operations-worker`는 변수가 없으면 메모리에서 실행한다. |
+| `gemini-approval` | `GEMINI_API_KEY`를 설정하면 실제 Gemini가 임의의 슬롯을 조회한다. 승인 대기 중 Runtime을 다시 열고, 승인 후 로컬 장부에 한 번만 기록했는지와 영수증을 검증한다. 기본값은 `gemini-3.5-flash-lite`이며 `STONETREAD_GEMINI_MODEL`로 함수 호출과 JSON 응답을 함께 지원하는 다른 Gemini 모델 ID를 지정할 수 있다. API 비용이 발생할 수 있다. [Rust](src/bin/gemini-approval.rs) · [Python](python/gemini-approval.py) |
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |
 | `reference-approval-http` | [Python API 레퍼런스](../../docs/design/python-api.html)의 승인 요청을 두 번째 터미널에서 보낸다. |
+
+## 동적으로 Agent 등록하기 <a id="agents"></a>
+
+저장소의 개발 버전이 필요하다. [정의](fixtures/agents/devops.yaml)와 [지침](fixtures/agents/devops.md)을 두 언어에서 함께 사용한다. 두 예제는 외부 모델을 호출하지 않고 `서비스는 정상입니다.`를 출력한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin agents-yaml
+uv run --locked --project examples/handbook python examples/handbook/python/agents-yaml.py
+```
+
+### 로컬 HTTP 서버
+
+[Rust](src/bin/agent-definitions.rs)와 [FastAPI](python/agent-definitions.py) 중 하나를 실행한다. 두 예제 모두 `127.0.0.1:8789`에서 테스트용 계정 한 명과 대화 `t1`을 사용한다. 합성 데이터만 넣는다. 실제 서비스에서는 앱의 인증, 프로젝트 멤버십과 게시 권한 검사를 연결한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin agent-definitions
+# 또는
+uv run --locked --project examples/handbook python examples/handbook/python/agent-definitions.py
+```
+
+다른 터미널에서 다음 순서로 호출한다. 등록은 201을 반환한다. 첫 실행을 마친 뒤 수정하면 다음 실행에 바뀐 지침이 적용된다. Rust 로컬 모델은 검증용 지침을 그대로 출력하고 Python 모델은 고정된 답을 돌려준다.
+
+```sh
+base=http://127.0.0.1:8789
+auth='Authorization: Bearer demo-editor'
+curl -fsS -H "$auth" "$base/agents" --json '{"key":"devops","model":"local","instructions":"첫 번째 지침"}'
+curl -fsS -H "$auth" "$base/threads/t1/runs" --json '{"agent":"devops","message":"상태 확인"}'
+curl -fsS -H "$auth" -H 'If-Match: "1"' -X PUT "$base/agents/devops" --json '{"key":"devops","model":"local","instructions":"두 번째 지침"}'
+curl -fsS -H "$auth" "$base/threads/t1/runs" --json '{"agent":"devops","message":"다시 확인"}'
+curl -fsS -H "$auth" "$base/agents/devops/history"
+```
+
+수정 요청을 같은 버전으로 다시 보내면 409다. 최신 정의는 `GET /agents/devops`로 읽는다. 삭제는 `DELETE /agents/devops`에 현재 버전의 `If-Match`를 보내면 된다. 삭제된 키는 이전 승인이 남아 있을 수 있으므로 재사용할 수 없다.
+
+Rust 서버는 `STONETREAD_HANDBOOK_MYSQL_URL`에 전용 테스트 데이터베이스를 지정하면 마이그레이션을 적용하고 정의와 실행 이력을 그곳에 보관한다. 같은 URL을 쓰는 두 번째 서버를 `--bin agent-definitions -- 8790`으로 시작하면 다른 프로세스에서 등록한 정의를 실행할 수 있다.

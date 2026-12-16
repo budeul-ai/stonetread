@@ -16,6 +16,7 @@ categories = ["asynchronous"]
 all-features = true
 
 [features]
+a2ui = ["stonetread-agui/a2ui"]
 # The host chooses the subscriber and exporter. OTLP is an optional HTTP transport.
 telemetry = [
   "dep:opentelemetry",
@@ -28,7 +29,7 @@ openai-responses = ["stonetread-model-provider/openai-responses"]
 tiktoken = ["stonetread-engine/tiktoken"]
 huggingface = ["stonetread-engine/huggingface"]
 default = ["mysql"]
-# No `axum` feature: stonetread-agui always has axum through ag-ui's own `axum` feature, so
+# stonetread-agui depends on axum directly, so
 # agui::sse, agui::Sse and agui::Input are always there.
 # MysqlStore.
 mysql = ["stonetread-store/mysql"]
@@ -39,6 +40,8 @@ mcp = ["dep:stonetread-mcp"]
 testing = ["stonetread-engine/testing", "stonetread-agui/testing"]
 
 [dependencies]
+hex.workspace = true
+sha2.workspace = true
 opentelemetry = { version = "0.33.1", default-features = false, features = [
   "trace",
 ], optional = true }

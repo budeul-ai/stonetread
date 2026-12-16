@@ -23,7 +23,7 @@ use crate::convert::{self, Record};
 use crate::errors::{self, Failure};
 use crate::hooks::{self, ObserverAdapter, ResolverAdapter};
 use crate::policy::{PyContextPolicy, PyOutputSpeed};
-use crate::provider::{PyOpenAiCompatible, PyScriptedProvider};
+use crate::provider::{PyGemini, PyOpenAiCompatible, PyScriptedProvider};
 use crate::question::PyAnswer;
 use crate::store::{PyMemoryStore, PyMysqlStore};
 use crate::stream::{Opening, ResponseSubscription, TaskSubscription, WatchSubscription};
@@ -235,11 +235,14 @@ fn add_provider(builder: RuntimeBuilder, provider: &Bound<'_, PyAny>) -> PyResul
     if let Ok(openai) = provider.cast::<PyOpenAiCompatible>() {
         return Ok(builder.model_provider(openai.get().provider.clone()));
     }
+    if let Ok(gemini) = provider.cast::<PyGemini>() {
+        return Ok(builder.model_provider(gemini.get().provider.clone()));
+    }
     if let Ok(scripted) = provider.cast::<PyScriptedProvider>() {
         return Ok(builder.model_provider(scripted.get().provider.clone()));
     }
     Err(PyTypeError::new_err(format!(
-        "model_providers= takes openai(..), openai_responses(..), qwen_cloud(..), OpenAiCompatible(..) and ScriptedProvider(..), not {}",
+        "model_providers= takes openai(..), openai_responses(..), qwen_cloud(..), gemini(..), Gemini(..), OpenAiCompatible(..) and ScriptedProvider(..), not {}",
         type_name(provider)
     )))
 }
@@ -330,6 +333,23 @@ fn apply_setting(
     })
 }
 
+fn add_task_leads(
+    mut builder: RuntimeBuilder,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<RuntimeBuilder> {
+    let leads = value.cast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err("task_leads must map agent keys to Collaboration settings")
+    })?;
+    for (key, policy) in leads.copy()?.iter() {
+        let key = convert::name(&key, "task lead")?;
+        let policy = policy
+            .cast::<crate::tasks::PyCollaboration>()
+            .map_err(|_| PyTypeError::new_err("each task lead requires Collaboration settings"))?;
+        builder = builder.task_lead(key, policy.get().value.clone());
+    }
+    Ok(builder)
+}
+
 /// Bind the runtime's providers, agents, Python callbacks and shared data.
 /// A setting left as `None` keeps the Rust builder's default.
 fn builder_from(
@@ -359,6 +379,7 @@ fn builder_from(
                 }
                 builder
             }
+            "task_leads" => add_task_leads(builder, &value)?,
             "agents" => {
                 let mut builder = builder;
                 for agent in value.try_iter()? {
@@ -372,6 +393,9 @@ fn builder_from(
                     builder = builder.agent(agent.get().agent.clone());
                 }
                 builder
+            }
+            "catalog" | "agent_source" | "agent_layer" | "agent_policy" => {
+                crate::definition::bind(builder, &key, &value, &mut handed)?
             }
             "agent_resolver" => builder.agent_resolver(ResolverAdapter {
                 hook: handed.hook(Hook::method_or_callable(
@@ -467,7 +491,7 @@ fn start<'py>(
 type ShutdownTask = Shared<BoxFuture<'static, ()>>;
 
 /// The Python references traversed by GC and the loop registration of this Runtime.
-struct Handed {
+pub(crate) struct Handed {
     /// One reference each, made here and shared with the facade's adapters as the same `Arc`:
     /// so `__traverse__` visits each exactly once and the collector sees a cycle through a hook.
     /// The agents' tools are not here: an `Agent` and its `Tool`s may serve several Runtimes, and
@@ -485,7 +509,7 @@ impl Handed {
     }
 
     /// A hook handed to the facade: kept for the collector, and not called once closed.
-    fn hook(&mut self, mut hook: Hook) -> Hook {
+    pub(crate) fn hook(&mut self, mut hook: Hook) -> Hook {
         hook.bind(self.claim, &mut self.objects);
         hook
     }
@@ -744,6 +768,17 @@ pub(crate) fn subscribe_at(after: Option<u64>, beginning: bool, until_idle: bool
 
 #[pymethods]
 impl NativeRuntime {
+    fn lookup_agent<'py>(&self, py: Python<'py>, key: String) -> PyResult<Bound<'py, PyAny>> {
+        crate::definition::lookup_agent(py, self.rt(py)?, key)
+    }
+
+    fn check_agent<'py>(
+        &self,
+        py: Python<'py>,
+        spec: &crate::definition::PySpec,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::definition::check_agent(py, self.rt(py)?, spec)
+    }
     /// Stops the engine at once, without waiting for its runs (a Runtime collected without
     /// `shutdown()`). Nothing awaits.
     #[pyo3(name = "_close_now")]
@@ -999,6 +1034,8 @@ impl NativeRuntime {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
@@ -1007,7 +1044,16 @@ impl NativeRuntime {
         #[pyo3(from_py_with = convert::text_arg)] instruction: String,
         by: &Bound<'py, PyAny>,
         request_id: String,
+        inherit_context: bool,
+        publish_result: bool,
+        #[pyo3(from_py_with = convert::numeric)] reply_to: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut options = stonetread::TaskOptions::new()
+            .inherit_context(inherit_context)
+            .publish_result(publish_result);
+        if let Some(seq) = reply_to {
+            options = options.reply_to(seq);
+        }
         let thread = thread_id(thread);
         let by = author(by, "by")?;
         let runtime = self.rt(py)?;
@@ -1015,10 +1061,65 @@ impl NativeRuntime {
             py,
             async move {
                 Ok(runtime
-                    .start_task(&thread, agent.as_str(), &by, &request_id, &instruction)
+                    .start_task_with(
+                        &thread,
+                        agent.as_str(),
+                        &by,
+                        &request_id,
+                        &instruction,
+                        options,
+                    )
                     .await?)
             },
             crate::tasks::handle_to_py,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result))]
+    fn start_task_for_message<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        agent: String,
+        message: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+        inherit_context: bool,
+        publish_result: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = stonetread::TaskOptions::new()
+            .inherit_context(inherit_context)
+            .publish_result(publish_result);
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let input = convert::message_from_py(message)?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                Ok(runtime
+                    .start_task_for_message(&thread, agent, &by, input, options)
+                    .await?)
+            },
+            crate::tasks::handle_to_py,
+        )
+    }
+
+    fn wait_tasks<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        tasks: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let ids = convert::strings(tasks, "tasks")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.wait_tasks(&thread, ids, &by).await?) },
+            crate::tasks::snapshots_to_py,
         )
     }
 
@@ -1144,7 +1245,7 @@ impl NativeRuntime {
         )
     }
 
-    #[pyo3(signature = (thread, agent, *, messages, client_tools, requested_by, run_id, starts_after, skills, output_speed))]
+    #[pyo3(signature = (thread, agent, *, messages, client_tools, requested_by, run_id, starts_after, wait_for, skills, output_speed))]
     #[allow(clippy::too_many_arguments)]
     fn run<'py>(
         &self,
@@ -1156,6 +1257,7 @@ impl NativeRuntime {
         requested_by: Option<&Bound<'py, PyAny>>,
         run_id: Option<String>,
         starts_after: Option<String>,
+        wait_for: &Bound<'py, PyAny>,
         skills: &Bound<'py, PyAny>,
         output_speed: Option<&PyOutputSpeed>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -1163,6 +1265,7 @@ impl NativeRuntime {
             Some(thread) => RunRequest::new(thread_id(thread), agent),
             None => RunRequest::threadless(agent),
         }
+        .wait_for(convert::strings(wait_for, "wait_for")?)
         .messages(convert::messages_from_py(messages, "messages")?);
         // Not given: the run takes the client tools of the run it continues; a list, even an
         // empty one, is what it offers.
@@ -1340,6 +1443,32 @@ impl NativeRuntime {
             py,
             self.facade.clone(),
             &convert::strings(threads, "threads")?,
+        )
+    }
+
+    fn thread_exists<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.thread_exists(&thread).await?) },
+            |py, exists: bool| Ok(exists.into_pyobject(py)?.to_owned().into_any()),
+        )
+    }
+
+    fn run_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        run_id: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let id = stonetread::RunId::from(run_id);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.run_snapshot(&thread, &id).await?) },
+            |py, view| convert::serialized(py, &view),
         )
     }
 

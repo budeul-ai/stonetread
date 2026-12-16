@@ -392,6 +392,16 @@ pub trait Toolset: Send + Sync + 'static {
         )
     }
 
+    /// Verify explicitly requested members after the engine has filtered the remote list.
+    fn check_listing(&self, _tools: &[ToolsetTool]) -> Result<()> {
+        Ok(())
+    }
+
+    /// An additional constraint applied after the original policy, including stale listings.
+    fn requires_approval(&self) -> bool {
+        false
+    }
+
     /// The toolset's own gate. The default asks for approval on every call, with the message
     /// "Run {toolset}__{tool}?".
     fn gate(
@@ -442,6 +452,13 @@ impl<T: Toolset + ?Sized> Toolset for std::sync::Arc<T> {
 
     fn policy_fingerprint(&self) -> Result<String> {
         (**self).policy_fingerprint()
+    }
+
+    fn check_listing(&self, tools: &[ToolsetTool]) -> Result<()> {
+        (**self).check_listing(tools)
+    }
+    fn requires_approval(&self) -> bool {
+        (**self).requires_approval()
     }
 
     fn gate(&self, tool: &ToolsetTool, args: &Value, cx: &ToolContext) -> PermissionDecision {

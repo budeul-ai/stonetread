@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased · 0.2.0
+
+- Use the native Gemini Developer API from Rust or Python with `gemini()` and a `gemini:<model-id>` agent. Stream text, call functions and resume after approval. Signed function turns stay in the model call record. [Provider guide](docs/components/model-provider.mdx#gemini)
+- Enable independent tasks for catalog or resolver agents with Rust `task_lead` or Python `task_leads`. When both a question and its public reply are in view, the model sees the recipient even if replies finished out of order.
+- Mount `RunApi` separately to create conversations, admit messages idempotently and resume the exact interrupted run. Read `run_snapshot` for the applied definition revision, visible response and continuation links.
+- Use `Admin::from_runtime(runtime, authenticate)` in Rust or `Admin(runtime, authorize=authenticate)` in Python to share the configured definition source and catalog. The API returns a revision ETag for conditional updates, deletes and preview runs.
+- Mount the optional `stonetread-admin` console from [admin/](admin/README.md) in Axum or ASGI. The host provides authentication, permissions, catalog scope and optional test execution. The SDK has no dependency on the console.
+- Rust code constructing `AgentSnapshot` directly must initialize `definition_revision` and `tool_budget`. Legacy serialized snapshots can omit both. Handle `ModelError::UnknownProvider` in exhaustive matches.
+- Load YAML or JSON agent definitions through a catalog and a directory, custom source, memory or MySQL. Migration 0010 adds agent revisions. Deleted keys stay reserved.
+- Check publishing and execution policies independently. A recovered run keeps its original model, instructions and limits, and respects newly restricted tools and delegations.
+- Rust consumers must pin `ag-ui` and, if used, `ag-ui-a2ui` to `=1.0.0-alpha.4`. Read `frame.event()?` as an option, or use `frame.text()` to forward extensions. Python keeps a dictionary.
+- Add an opt-in Rust `a2ui` feature and Python `stonetread.a2ui`. Rendered activities commit with tool results.
+- Explicit provider prefixes and repeated resolver registrations are now checked. Add the provider prefix to model IDs that contain a colon.
+- Rust and Python can admit a public question and its independent task together with `start_task_for_message`. A task can inherit recent public conversation text and share its completed answer automatically or after review.
+- Use `wait_tasks` to read terminal snapshots in input order, or `wait_for` to submit a conversation run after the selected tasks succeed. [Task and run examples](docs/design/task-and-run.md)
+- Tools on a linked root task can read the verified source message ID and sequence from `task_source`. Shared task messages stay out of unrelated AG-UI response streams.
+
 ## 0.1.0
 
 The first [Rust](https://crates.io/crates/stonetread) and [Python](https://pypi.org/project/stonetread/) release.

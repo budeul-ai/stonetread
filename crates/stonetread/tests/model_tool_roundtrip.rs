@@ -124,7 +124,7 @@ async fn arguments_before_the_name_replay_in_bounded_utf8_deltas() -> anyhow::Re
         .await?;
     let mut replayed = String::new();
     while let Some(frame) = support::within("replay", frames.next()).await {
-        if let stonetread::agui::Event::ToolCallArgs(piece) = frame?.event {
+        if let stonetread::agui::Event::ToolCallArgs(piece) = frame?.known_event() {
             assert!(piece.delta.len() <= 64 * 1024);
             replayed.push_str(&piece.delta);
         }

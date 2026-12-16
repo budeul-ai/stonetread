@@ -106,7 +106,7 @@ async fn d6_stop_while_the_last_words_go_out_before_an_approval() -> anyhow::Res
     let stopped_at = std::time::Instant::now();
     let mut finished = None;
     while let Some(frame) = frames.next().await {
-        if let Event::RunFinished(e) = &frame?.event
+        if let Event::RunFinished(e) = &frame?.event().expect("valid event").expect("known event")
             && !e.run_id.to_string().starts_with("news ")
         {
             finished = Some((serde_json::to_value(e)?, stopped_at.elapsed()));
@@ -164,7 +164,7 @@ async fn d6b_stop_from_the_other_process_while_the_last_words_go_out() -> anyhow
     let mut stopped_at = None;
     let mut finished = None;
     while let Some(frame) = frames.next().await {
-        match &frame?.event {
+        match &frame?.event().expect("valid event").expect("known event") {
             Event::TextMessageContent(_) => {
                 pieces += 1;
                 if pieces == 2 && stopped_at.is_none() {

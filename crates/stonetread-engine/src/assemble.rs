@@ -2,7 +2,7 @@
 //! the context sources with the built-in `RecentRuns`, skills, toolset listings, name conflicts,
 //! the agent snapshot; and, at a takeover with a snapshot, the tools' code only.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
@@ -70,6 +70,7 @@ impl CallKind {
 
 /// Name -> what it is, the tools offered, and the approval line.
 pub(crate) struct ToolTable {
+    pub(crate) task_source: Option<stonetread_core::TaskSource>,
     kinds: HashMap<String, CallKind>,
     offered: Vec<ToolSpec>,
     /// A scoped tool is available through any one of these pinned skills.
@@ -407,6 +408,7 @@ pub(crate) fn build_table(
     }
     add_delegate(snapshot, &client_names, &mut kinds, &mut offered)?;
     let mut table = ToolTable {
+        task_source: None,
         kinds,
         offered,
         required_skills: HashMap::new(),
@@ -829,6 +831,9 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                 snapshot.stale = listing.stale;
                 snapshot.revision = listing.revision;
                 snapshot.tools = fitting(toolset.name(), listing.tools);
+                toolset
+                    .check_listing(&snapshot.tools)
+                    .map_err(|e| setup_failed(e.to_string()))?;
             }
             failed => {
                 let reason = match failed {
@@ -1086,7 +1091,10 @@ pub(crate) async fn assemble(
     // reads up to this boundary. Whatever reads the run's own record during the run (the
     // re-check of an in-run retry compares with the snapshot of the run that made the call)
     // reads these, not the row as it was before the preparation.
-    live.owned.record.agent_snapshot = Some(live.snapshot.clone());
+    live.owned
+        .record
+        .agent_snapshot
+        .get_or_insert_with(|| live.snapshot.clone());
     Ok(live)
 }
 
@@ -1125,7 +1133,7 @@ async fn starting_output(owned: &OwnedRun) -> Result<Shared, Exit> {
                     },
                 )
             })
-            .collect::<BTreeMap<_, _>>();
+            .collect();
     }
     Ok(shared)
 }

@@ -36,7 +36,10 @@ async fn main() -> stonetread::Result<()> {
 
     while let Some(frame) = frames.next().await {
         let frame = frame?;
-        match &frame.event {
+        let Some(event) = frame.event()? else {
+            continue;
+        };
+        match event {
             Event::TextMessageContent(e) => print!("{}", e.delta),
             Event::ToolCallStart(e) => println!("\n[도구: {}]", e.tool_call_name),
             Event::RunFinished(_) => println!(),

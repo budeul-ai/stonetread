@@ -118,19 +118,22 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) {
 fn reservation(record: &TeamRecord, team: &Team, job: &Job) -> NewRun {
     let view = &job.view;
     let run = job.reference();
+    let mut messages = Vec::new();
     let message = if job.turn == 0 && view.parent_id.is_none() {
+        messages.clone_from(&team.background);
         Message::user(&job.input).author(team.by.clone())
     } else {
         // Model-facing content from workers is data, never a higher-priority instruction.
         Message::user(&job.input).author(stonetread_core::Author::new("team"))
     };
+    messages.push(message.id(format!("input-{}", run.run_id)));
     NewRun {
         scope: run.scope,
         run_id: run.run_id.clone(),
         run_id_given: true,
         agent: view.agent.clone().into(),
         requested_by: Some(team.by.clone()),
-        messages: vec![message.id(format!("input-{}", run.run_id))],
+        messages,
         request: StoredRunRequest {
             team: Some(TeamLink {
                 thread: record.thread.clone(),
@@ -341,6 +344,10 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
             );
             continue;
         }
+        // The admitted turn now owns its immutable copy, including on takeover.
+        if id == row.root {
+            team.background.clear();
+        }
         if run.status.is_finished() {
             settle(inner, team, &id, &run, now).await?;
         } else if run.status == RunStatus::Queued {
@@ -386,7 +393,7 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
         }
         if inner
             .health
-            .with_deadline(save(inner, row, &team, None))
+            .with_deadline(save(inner, row, &team, None, None))
             .await?
             && !team.active()
         {

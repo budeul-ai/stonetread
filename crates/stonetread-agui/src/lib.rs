@@ -14,6 +14,8 @@
 //! - **The same process sees its own writes at once.** [`Waking`] wraps the store the engine
 //!   writes through and wakes the tailer after each write.
 
+#[cfg(feature = "a2ui")]
+pub mod a2ui;
 mod projection;
 mod reads;
 mod request;
@@ -31,7 +33,7 @@ mod check;
 use std::time::Duration;
 
 pub use request::{Input, InputLimit, ReadRequest, decode, read_request, read_submission};
-pub use snapshot::{ThreadSnapshot, snapshot};
+pub use snapshot::{RunSnapshot, RunToolCall, ThreadSnapshot, run_snapshot, snapshot};
 pub use sse::{Sse, frame, last_event_id, sse};
 pub use subscribe::{Frame, Subscription, Subscriptions, ThreadUpdated, ThreadWatch};
 pub use tail::{EventTailer, TailerSettings};
@@ -41,12 +43,12 @@ pub use waking::Waking;
 #[cfg(feature = "testing")]
 pub use check::StreamCheck;
 
-/// The AG-UI event a subscription yields (api.md: `frame.event (agui::Event)`).
-pub use ag_ui::Event;
 /// The AG-UI message `StreamCheck::new` is seeded with: the conversation a client holds.
 pub use ag_ui::Message;
 /// The AG-UI request body `receive` reads (examples/server.md).
 pub use ag_ui::RunAgentInput;
+/// The AG-UI event a subscription yields (api.md: `frame.event (agui::Event)`).
+pub use ag_ui::{Event, EventKind, EventType};
 /// A tool the screen offers: core's `ToolSpec` (api.md: "그 항목 `stonetread::agui::Tool`은 core의
 /// `ToolSpec`과 같은 타입이다").
 pub type Tool = stonetread_core::ToolSpec;

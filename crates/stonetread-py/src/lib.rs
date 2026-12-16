@@ -8,6 +8,7 @@
 mod agent;
 mod bridge;
 mod convert;
+mod definition;
 mod errors;
 mod hooks;
 mod messages;
@@ -68,6 +69,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rt::finalize, m)?)?;
     messages::register(m)?;
     agent::register(m)?;
+    definition::register(m)?;
     policy::register(m)?;
     provider::register(m)?;
     question::register(m)?;

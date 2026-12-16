@@ -184,6 +184,67 @@ pub(crate) fn team_record(record: &stonetread_core::TeamRecord) -> Result<()> {
     check_json("team state", &record.state)
 }
 
+pub(crate) fn team_message(
+    record: &stonetread_core::TeamRecord,
+    change: stonetread_core::TeamMessage<'_>,
+) -> Result<()> {
+    use stonetread_core::TeamMessage;
+    match change {
+        TeamMessage::Question {
+            seq,
+            message: input,
+        } => {
+            message(input)?;
+            if seq == 0
+                || record.version != 0
+                || input.role != stonetread_core::Role::User
+                || input.author.is_none()
+                || input.id.is_server_reserved()
+                || !input.is_public_task_text()
+            {
+                return Err(Error::invalid_argument("invalid public task question"));
+            }
+            Ok(())
+        }
+        TeamMessage::Answer(result) => {
+            if record.version == 0 {
+                return Err(Error::invalid_argument("a new task has no result"));
+            }
+            task_result(&record.root, result)
+        }
+    }
+}
+
+pub(crate) fn duplicate_task_message() -> Error {
+    Error::invalid_argument("a public task message requires a new message ID")
+}
+
+/// Publications use the engine's reserved IDs and never carry private tool data.
+fn task_result(root: &str, result: &Message) -> Result<()> {
+    message(result)?;
+    // A result can reserve only the message ID of this root or one of its children.
+    let task = result
+        .id
+        .as_str()
+        .strip_prefix(stonetread_core::MessageId::TASK_RESULT_PREFIX)
+        .ok_or_else(|| Error::invalid_argument("invalid public task result ID"))?;
+    let child = task
+        .strip_prefix(root)
+        .and_then(|suffix| suffix.strip_prefix('.'))
+        .is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        });
+    if result.role != stonetread_core::Role::Assistant
+        || (task != root && !child)
+        || result.metadata.get("taskId").and_then(|id| id.as_str()) != Some(task)
+        || result.author.is_none()
+        || !result.is_public_task_text()
+    {
+        return Err(Error::invalid_argument("invalid public task result"));
+    }
+    Ok(())
+}
+
 /// Team runs use an instance's private journal. A follow-up can have a different run
 /// id, but can never attach to an ordinary run or a different team's instance.
 pub(crate) fn team_link(request: &NewRun) -> Result<&stonetread_core::TeamLink> {

@@ -198,6 +198,8 @@ pub fn display_name(key: &AgentKey) -> String {
 /// A minimal snapshot of the test agent `key`.
 pub fn snapshot(key: &AgentKey) -> AgentSnapshot {
     AgentSnapshot {
+        definition_revision: None,
+        tool_budget: None,
         key: key.clone(),
         name: display_name(key),
         model: "test-model".into(),

@@ -718,7 +718,7 @@ fn yaml_key(key: &Yaml) -> Option<String> {
 
 /// A YAML value as JSON. A real number JSON cannot hold (`.inf`, `.nan`) stays text; an alias
 /// is null.
-fn yaml_to_json(value: &Yaml) -> serde_json::Value {
+pub(crate) fn yaml_to_json(value: &Yaml) -> serde_json::Value {
     use serde_json::Value;
     match value {
         Yaml::String(text) => Value::String(text.clone()),

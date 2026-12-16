@@ -4,11 +4,10 @@ version = 4
 
 [[package]]
 name = "ag-ui"
-version = "1.0.0"
+version = "1.0.0-alpha.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57f3448fd59db8b675a04a86018529fc45e92ebaf23967af638d2548e49f277e"
+checksum = "d45545a743a3cc3acae914c941cbe64305ad5b0732a3da9ecc00213d908fed10"
 dependencies = [
- "axum",
  "futures-channel",
  "futures-core",
  "futures-util",
@@ -1853,11 +1852,13 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stonetread"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "stonetread-agui",
  "stonetread-core",
  "stonetread-engine",
@@ -1871,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-agui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ag-ui",
  "async-stream",
@@ -1889,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "hex",
@@ -1909,10 +1910,11 @@ dependencies = [
 
 [[package]]
 name = "stonetread-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "hex",
+ "indexmap",
  "json-patch",
  "serde",
  "serde_json",
@@ -1928,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1938,14 +1940,16 @@ dependencies = [
 
 [[package]]
 name = "stonetread-model-provider"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-stream",
  "futures",
+ "hex",
  "httpdate",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "stonetread-core",
  "tokio",
  "tokio-util",
@@ -1955,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "serde",

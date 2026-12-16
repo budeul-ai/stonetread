@@ -17,6 +17,10 @@ pub(crate) struct PyMemoryStore {
 
 #[pymethods]
 impl PyMemoryStore {
+    fn agents(&self) -> crate::definition::PyAgents {
+        crate::definition::PyAgents::memory(self.store.agents())
+    }
+
     #[new]
     fn new() -> PyResult<Self> {
         let _tokio = crate::rt::handle()?.enter();
@@ -58,6 +62,10 @@ impl PyMysqlStore {
 
 #[pymethods]
 impl PyMysqlStore {
+    fn agents(&self) -> crate::definition::PyAgents {
+        crate::definition::PyAgents::mysql(self)
+    }
+
     #[new]
     fn new(url: String) -> PyResult<Self> {
         crate::rt::handle()?;

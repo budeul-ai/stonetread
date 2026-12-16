@@ -27,9 +27,11 @@ from . import _native
 from ._native import (
     MAX_OUTPUT_PAGE_SCAN, Answer, DispatchHandle, NativeRuntime, OutputSpeed, RunHandle, TaskHandle,
 )
-from ._records import AguiRunOptions, Author, DispatchPlan, ThreadSnapshot
+from ._records import AguiRunOptions, Author, DispatchPlan, RunSnapshot, ThreadSnapshot
 
 if TYPE_CHECKING:
+    from ._definitions import AgentSource, AgentLayer
+    from ._native import AgentSpec, StoredAgent, CheckedAgent, Catalog
     from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext
     from ._records import (
         AcceptedMessage,
@@ -56,7 +58,7 @@ if TYPE_CHECKING:
         WorkerStatus,
         ToolCall,
     )
-    from ._native import PermissionDecision, OpenAiCompatible, ScriptedProvider
+    from ._native import Collaboration, Gemini, PermissionDecision, OpenAiCompatible, ScriptedProvider
 
 __all__ = ["SSE_HEADERS", "Runtime", "Stream"]
 
@@ -247,6 +249,12 @@ def _before_exit() -> None:
 atexit.register(_before_exit)
 
 
+def _task_ids(tasks: Sequence[TaskHandle | str]) -> list[str]:
+    if isinstance(tasks, (str, bytes)):
+        raise TypeError("pass a sequence of task handles or IDs")
+    return [t.id if isinstance(t, TaskHandle) else t for t in tasks]
+
+
 def _list(value: object, what: str, item: str) -> None:
     """A single item where a list goes is the commonest slip; say so plainly."""
     if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
@@ -417,8 +425,13 @@ class Runtime:
         self,
         *,
         store: MemoryStore | MysqlStore | None = None,
-        model_providers: Sequence[OpenAiCompatible | ScriptedProvider] = (),
+        model_providers: Sequence[Gemini | OpenAiCompatible | ScriptedProvider] = (),
         agents: Sequence[Agent] = (),
+        task_leads: Mapping[str, Collaboration] | None = None,
+        catalog: Catalog | None = None,
+        agent_source: AgentSource | None = None,
+        agent_layer: Callable[[RunStart, StoredAgent], AgentLayer | Awaitable[AgentLayer]] | None = None,
+        agent_policy: Callable[[RunStart, dict[str, Any]], bool | Awaitable[bool]] | None = None,
         agent_resolver: Callable[[RunStart], Agent | Awaitable[Agent]] | _Resolver | None = None,
         observers: Mapping[str, Callable[[Runtime, FinishedRun], None | Awaitable[None]] | _Observer] | None = None,
         data: Mapping[str, Any] | None = None,
@@ -467,6 +480,11 @@ class Runtime:
             "store": store,
             "model_providers": list(model_providers),
             "agents": list(agents),
+            "task_leads": dict(task_leads) if task_leads is not None else None,
+            "catalog": catalog,
+            "agent_source": agent_source,
+            "agent_layer": agent_layer,
+            "agent_policy": agent_policy,
             "agent_resolver": agent_resolver,
             "observers": dict(observers) if observers is not None else None,
             # Tools read `ctx.data[..]`: a read-only view of a shallow copy taken here.
@@ -827,9 +845,33 @@ class Runtime:
 
     async def start_task(
         self, thread: str, agent: str, instruction: str, *, by: str, request_id: str,
+        inherit_context: bool = False, publish_result: bool = False, reply_to: int | None = None,
     ) -> TaskHandle:
-        """Start an independent task in a conversation. Use the same request_id for retries."""
-        return await self._rt().start_task(thread, agent, instruction, by, request_id)
+        """Start a private task. Retry with the same request_id, instruction and options.
+
+        inherit_context copies recent public text once. reply_to is the sequence of
+        the original question and bounds the history before it. publish_result
+        authorizes sharing the root's final answer with all conversation members.
+        """
+        return await self._rt().start_task(
+            thread, agent, instruction, by, request_id,
+            inherit_context=inherit_context, publish_result=publish_result, reply_to=reply_to,
+        )
+
+    async def start_task_for_message(
+        self, thread: str, agent: str, message: Message, *, by: str,
+        inherit_context: bool = False, publish_result: bool = False,
+    ) -> TaskHandle:
+        """Atomically admit a public question with its private task. Retry with the same message."""
+        return await self._rt().start_task_for_message(
+            thread, agent, message, by, inherit_context=inherit_context, publish_result=publish_result,
+        )
+
+    async def wait_tasks(
+        self, thread: str, tasks: Sequence[TaskHandle | str], *, by: str,
+    ) -> list[TaskSnapshot]:
+        """Wait for this requester's tasks and return terminal snapshots in input order."""
+        return await self._rt().wait_tasks(thread, _task_ids(tasks), by)
 
     async def task_handle(self, thread: str, task_id: str) -> TaskHandle:
         """Reconnect to an existing task without starting it again."""
@@ -881,6 +923,25 @@ class Runtime:
         """Read the existing plan without adding messages or scheduling any work."""
         return await self._rt().dispatch_handle(thread, message_id)
 
+    @property
+    def agent_source(self) -> AgentSource | None:
+        """The same source used for dynamic agent resolution, if configured."""
+        source: AgentSource | None = self._config.get("agent_source")
+        return source
+
+    @property
+    def catalog(self) -> Catalog | None:
+        value: Catalog | None = self._config.get("catalog")
+        return value
+
+    async def lookup_agent(self, key: str) -> StoredAgent | None:
+        """Read a definition under the runtime hook timeout. The host authorizes this read."""
+        return await self._rt().lookup_agent(key)
+
+    async def check_agent(self, spec: AgentSpec) -> CheckedAgent:
+        """Resolve and check the static definition without connecting to remote tools."""
+        return await self._rt().check_agent(spec)
+
     async def run(
         self,
         thread: str | None = None,
@@ -892,6 +953,7 @@ class Runtime:
         requested_by: str | None = None,
         run_id: str | None = None,
         starts_after: str | None = None,
+        wait_for: Sequence[TaskHandle | str] = (),
         skills: Sequence[str] = (),
         output_speed: OutputSpeed | None = None,
     ) -> RunHandle:
@@ -901,6 +963,10 @@ class Runtime:
         the supplied messages, agent instructions, and custom context sources. Independent runs
         skip the built-in `RecentRuns` conversation history. Supply a stable `run_id` to retry
         the same request or reconnect later. The handle can be dropped in either mode.
+
+        wait_for delays admission until the selected tasks of the requester complete
+        successfully. Cancelling this wait leaves the tasks running. Private results
+        remain private unless published explicitly.
         """
         if agent is None:
             raise TypeError("run() requires an agent")
@@ -922,6 +988,7 @@ class Runtime:
             requested_by=requested_by,
             run_id=run_id,
             starts_after=starts_after,
+            wait_for=_task_ids(wait_for),
             skills=skills,
             output_speed=output_speed,
         )
@@ -1020,6 +1087,14 @@ class Runtime:
         self._check_streams()
         source, opening = native.watch(threads)
         return Stream(source.next_update, source.close, opening)
+
+    async def thread_exists(self, thread: str) -> bool:
+        """Return whether this conversation exists and has not been deleted."""
+        return await self._rt().thread_exists(thread)
+
+    async def run_snapshot(self, thread: str, run_id: str) -> RunSnapshot:
+        """Read a conversation run and its pending questions without waiting."""
+        return await self._rt().run_snapshot(thread, run_id)
 
     async def snapshot(self, thread: str) -> ThreadSnapshot:
         """The visible conversation with AG-UI keys `threadId`, `messages`, `pendingQuestions`

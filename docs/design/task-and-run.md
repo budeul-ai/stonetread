@@ -1,0 +1,123 @@
+# Task와 Run을 구분하는 기준
+
+**각각의 일을 따로 추적하거나 취소할 필요가 있는가?** 그렇다면 `start_task()`로 일을 나눈다. 시간이 오래 걸려도 대화의 다음 답만 필요하면 `run()`으로 충분하다.
+
+- **Task**는 목표와 완료 조건을 가진 일이다. 실행이 여러 번 이어져도 같은 `task_id`로 진행 상황을 조회하고 지시한다.
+- **Run**은 엔진이 예약하고 워커가 맡아 수행하는 한 번의 실행이다. 한 Run 안에서 모델과 도구를 여러 번 호출할 수 있다.
+
+한 Task에는 첫 실행을 접수하기 전까지 Run이 없고, 이후 여러 Run이 생길 수 있다. 일반 대화와 `threadless` 실행은 Task 없이 시작한다. 한 답변을 위해 모델이 여러 조사를 병렬로 맡기고 전부 기다려도 된다면 [동기 위임](subagents.md)을 쓴다. 이때 `delegate_task`는 자식 Run을 만든다.
+
+## 한 대화에서 두 일을 맡기고 세 번째 질문에 답하기
+
+같은 사용자가 `office` Agent에 소나무실과 단풍실의 정원을 따로 물었다. 소나무실을 확인하는 동안 “장비 두 자리 제외”를 덧붙였다. 두 답이 모두 나온 뒤 “9명이 들어갈 수 있는 방은?”이라고 묻는다.
+
+| 시점 | 실행 | 앱이 보는 결과 |
+| --- | --- | --- |
+| 소나무실 조사 시작 | A1 실행 중 | Task A에 추가 지시를 보낼 수 있다. |
+| 단풍실 조사 완료 | A1 실행 중, B1 성공 | Task B의 최종 답은 12명이다. |
+| A에 `steer`로 지시 추가 | A1이 기본 정원 10명으로 응답 | A1은 성공했다. 아직 반영할 지시가 있어 Task A는 계속된다. |
+| 추가 지시 반영 | A2 성공 | Task A의 최종 답은 8명이다. |
+| 세 번째 질문 접수 | 대화 Run C 실행 | 두 최종 답을 읽고 단풍실을 고른다. |
+
+**Task는 2개, Run은 4개**다. A1과 B1은 서로 다른 인스턴스에서 병렬로 실행된다. A1과 A2는 한 인스턴스의 비공개 기록을 순서대로 읽고 쓴다. C는 어느 Task에도 속하지 않는 일반 대화 Run이다.
+
+한 thread에서는 [일반 대화 Run이 한 번에 하나만 실행된다](scheduling.md). A와 B를 모두 `run()`으로 보내면 요청이 대기하거나 합쳐질 수 있다. `max_concurrent_runs`는 워커가 여러 실행 범위에서 동시에 맡을 수 있는 Run 수를 제한한다.
+
+## 어떤 ID를 보관할까?
+
+| 앱에서 할 일 | 기준 |
+| --- | --- |
+| 대화의 메시지와 공개 답변 조회 | `thread_id`로 공유 대화를 찾는다. 같은 대화에 여러 Agent와 Task가 참여할 수 있다. |
+| 접수 응답을 잃은 작업 재전송 | 같은 대화에서 같은 `request_id`와 원래 요청자·Agent·지시문을 사용한다. 독립적인 새 요청에는 새 ID를 쓴다. |
+| 특정 작업에 추가 지시, 취소, 재접속 | `thread_id`와 `task_id`로 `task_handle`을 연다. 추가 지시는 `steer`에 별도 `message_id`를 준다. |
+| 한 작업이 사용한 실행 확인 | `task_usage`의 `run_ids`로 이 작업에 속한 실행만 찾는다. 자식 작업은 자신의 ID로 조회한다. |
+| 특정 실행 조회와 워커 인계 추적 | `RunRef`는 실행 범위와 `run_id`를 묶는다. 워커가 인계받으면 같은 Run에서 `attempt`가 증가한다. |
+
+`agent` 키로 모델·지침·도구 설정을 고른다. 협업의 `instance_id`는 비공개 기록을 이어 쓸 대상을 가리킨다. 예를 들어 부모가 완료된 자식에게 `followup_task`로 새 일을 맡기면 인스턴스는 유지되고 Task ID는 바뀐다. 처음에 두 ID 값이 같아도 각각의 필드를 사용한다. [협업과 후속 작업](collaboration.md)
+
+## 언제 완료로 볼까?
+
+- **대화 답변**은 `RunHandle.wait()`의 `outcome`을 확인한다. 승인이 필요하면 현재 Run이 `interrupted`로 끝난다. 승인 답변은 후속 Run을 만든다. 병합된 요청의 핸들은 입력을 받아들인 Run을 따라간다.
+- **독립 작업**은 `TaskHandle.wait()`가 반환한 스냅숏의 `status`를 확인한다. 현재 Run이 성공해도 미처 읽지 못한 지시나 자식의 결과를 기다리면 Task는 이어진다. `waiting` 동안에는 실행 자리를 쓰지 않는다.
+- **두 결과가 모두 필요한 질문**은 두 Task가 모두 `completed`일 때 접수한다. 하나라도 `failed`, `cancelled`, `expired`라면 이 예제는 C를 시작하지 않는다. `thread_activity().is_idle()`은 독립 작업 완료 여부를 알려 주지 않는다.
+
+사람의 승인이 필요한 작업은 [일반 대화의 승인 흐름](permissions.md)에서 처리한다. 협업 Task 안에서는 사용자에게 직접 승인을 요청할 수 없다.
+
+## 대화 상속과 답변 공개
+
+`start_task`는 기본적으로 비공개다. Rust에서는 `start_task_with`에 `TaskOptions`를 전달한다. Python에서는 `start_task`의 키워드 인자로 선택한다. 모델이 대화에서 호출하는 `start_task` 도구는 이 옵션을 켤 수 없다.
+
+| 선택 | 적용 시점과 범위 |
+| --- | --- |
+| `inherit_context` | 처음 접수할 때 이전 메시지 순번 64개 범위에서 공개된 사용자 발화와 Agent 답변을 최근 것부터 본문 합계 64 KiB까지 골라 원래 순서로 복사한다. 경계의 긴 본문은 UTF-8 문자 단위로 자른다. 이후 발화는 따라가지 않는다. |
+| `reply_to` | 이미 저장된 요청자의 질문을 **메시지 순번**으로 지정한다. 상속 범위는 해당 질문 직전까지다. 도구는 Rust의 `ctx.task_source()` 또는 Python의 `ctx.task_source`에서 엔진이 확인한 원문의 `message_id`와 `seq`를 얻는다. |
+| `publish_result` | 루트 Task가 완료되면 비어 있지 않은 최종 답 하나를 해당 대화의 assistant 메시지로 게시한다. 작업 완료, 메시지와 이벤트를 함께 커밋한다. |
+| `task.publish_result` | 비공개로 마친 답을 원래 요청자가 검토한 뒤 명시적으로 공개한다. 재호출해도 동일한 메시지 ID를 반환한다. |
+
+상속에서 도구 호출과 결과, 추론, 비공개 메시지, 특정 Agent 전용 메시지, 미완성 응답, 입력 요청에 대한 답변, 시스템 지침과 압축 요약을 제외한다. `reply_to`에는 요청자가 작성한 공개 질문의 순번만 쓸 수 있다. 요청자와 대화 접근권을 확인하는 책임은 앱에 있다. 자동 공개는 최종 답 전체를 대화 참여자가 읽어도 되는 작업에만 사용한다. 완료한 답에는 `metadata.taskId`가 붙고, 원문을 지정했다면 `metadata.replyTo`로 원문 메시지 ID도 전달한다. 작업 지시문과 진행 보고는 자동 게시하지 않는다.
+
+질문과 공개 답변이 모두 모델의 현재 입력에 있으면 답변 앞에 `(reply to [user:sam])`처럼 원래 질문자를 표시한다. 두 사람이 같은 Agent에 질문하고 답변이 역순으로 끝나도 순서로 질문자를 추정할 필요가 없다. 표시 문구는 모델 입력에만 붙는다. 상속한 기록의 연결은 작업 안에서 새로 지정한 ID를 사용한다. 원문이 상속 범위를 벗어나면 해당 연결도 복사하지 않는다.
+
+파일·DB 정의나 resolver로 Agent를 만드는 경우 앱이 Rust의 `.task_lead("office", Collaboration::new())` 또는 Python의 `task_leads={"office": Collaboration()}`로 허용할 키를 등록한다. 매 실행에서 기존 정의와 권한을 확인한다. 코드로 등록한 Agent는 해당 Agent의 `collaboration`을 사용한다. 같은 키를 양쪽에 등록하면 시작 시 오류가 발생한다.
+
+새 공개 질문은 `start_task_for_message`로 제출한다. 사용자 메시지와 Task 예약이 같은 트랜잭션에서 저장된다. 메시지 ID가 요청 키이며 재전송할 때 원문, 메타데이터, 요청자, 대상과 옵션을 유지한다. 다른 호출이 먼저 메시지를 추가하면 새 순서에 맞춰 배경을 다시 읽는다. 이 API는 원문을 직접 연결하므로 `reply_to`를 따로 지정하지 않는다.
+
+기존에 저장한 질문에 답할 때는 `start_task_with` 또는 Python의 `start_task`에 `reply_to`를 지정한다. 재전송한 `append`의 반환값은 현재 대화의 마지막 순번일 수 있으므로 원래 메시지의 `seq`를 보관한다.
+
+### 두 질문을 보내고 결과 모으기
+
+예제의 A는 답을 자동 공개한다. B는 먼저 끝나고, 앱이 답을 검토한 뒤 `publish_result`로 공개한다. B가 진행되는 동안 A의 모델 호출을 멈춰 두어 동시 실행을 확인한다. C에 두 답을 수동으로 복사할 필요가 없다.
+
+**Rust**
+
+```rust
+let inherit = TaskOptions::new().inherit_context(true);
+let a = rt.start_task_for_message(
+    &thread, "office", &owner, pine, inherit.publish_result(true),
+).await?;
+let b = rt.start_task_for_message(&thread, "office", &owner, maple, inherit).await?;
+let review = b.wait().await?;
+anyhow::ensure!(review.result.as_deref() == Some("단풍실은 12명입니다."));
+b.publish_result(&owner).await?;
+let request = RunRequest::new(&thread, "office")
+    .run_id("choose-room")
+    .message(question)
+    .wait_for([&a, &b]);
+let result = rt.run(request).await?.wait().await?;
+let tasks = rt.wait_tasks(&thread, [&a, &b], &owner).await?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/runtime-tasks.rs)
+
+**Python**
+
+```python
+a = await rt.start_task_for_message(
+    thread, "office", pine, by=owner, inherit_context=True, publish_result=True,
+)
+b = await rt.start_task_for_message(thread, "office", maple, by=owner, inherit_context=True)
+review = await b.wait()
+if review.result != "단풍실은 12명입니다.":
+    raise RuntimeError("단풍실 정원을 확인할 수 없습니다.")
+await b.publish_result(by=owner)
+run = await rt.run(
+    thread, "office", messages=[question], run_id="choose-room", wait_for=[a, b],
+)
+result = await run.wait()
+first, second = await rt.wait_tasks(thread, [a, b], by=owner)
+```
+
+[전체 코드](../../examples/handbook/python/runtime-tasks.py)
+
+공유 대화에는 **질문 A → 질문 B → 답 B → 답 A → 질문 C** 순서로 기록된다. 답은 공개한 순서로 보인다. 마지막 모델 입력에는 12명과 8명이 들어가고, A의 첫 답인 10명과 추가 지시 원문은 들어가지 않는다.
+
+## 여러 Task를 기다리는 두 가지 방법
+
+- `wait_tasks`는 지정한 모든 Task가 종료되면 성공·실패·취소·만료를 포함한 스냅숏을 **입력 순서**로 돌려준다. 일부만 성공했을 때 무엇을 공유할지 앱이 판단할 수 있다. 모두 성공해야 두 답을 공개하고 싶다면 자동 공개를 끄고 상태를 확인한 뒤 공개한다.
+- `run`의 `wait_for`는 지정한 Task가 모두 `completed`일 때만 C를 접수한다. 하나라도 실패·취소·만료되면 `INVALID_ARGUMENT`로 반환한다. 작업을 기다리는 것만으로 비공개 답이 모델 입력에 들어가지 않는다. 질문 작성자나 `requested_by`로 원래 요청자를 지정한다.
+
+두 호출은 같은 대화와 요청자에 속한 핸들 또는 ID를 받는다. 중복 ID와 다른 대화·사용자의 작업은 거절한다. `starts_after`는 같은 실행 범위의 선행 Run 하나에 적용한다.
+
+대기는 **C의 입력과 실행을 저장하기 전**에 호출자 쪽에서 진행한다. 실행 자리를 차지하지 않는다. 대기 호출을 취소해도 A와 B는 계속된다. 앱 재시작 뒤에도 C를 보내야 하면 앱이 두 Task ID와 C의 입력, 고정 `run_id`를 보관한다. 같은 Store에서 그 ID로 대기를 다시 요청한다. 이미 접수한 C는 같은 `run_id`로 재전송하면 중복 실행되지 않는다. [메모리와 MySQL에서 재접속과 재전송을 확인하는 테스트](../../crates/stonetread/tests/teams/conversation.rs)
+
+기존 팀은 새 옵션이 모두 꺼진 상태로 읽는다. 모든 워커를 업그레이드한 뒤 새 옵션을 사용한다. 사용자 정의 저장소에서 공개 질문을 함께 접수하거나 결과를 공유하려면 `TeamStore::save_team_with_message`를 구현한다. 기본 구현은 이 두 방식의 접수를 거절한다.

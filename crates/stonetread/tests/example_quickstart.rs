@@ -59,7 +59,7 @@ async fn quickstart_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread::
 
     while let Some(frame) = frames.next().await {
         let frame = frame?;
-        match &frame.event {
+        match &frame.known_event() {
             Event::TextMessageContent(e) => print!("{}", e.delta),
             Event::ToolCallStart(e) => println!("\n[도구: {}]", e.tool_call_name),
             Event::RunFinished(_) => println!(),
@@ -197,7 +197,7 @@ async fn a_subscription_from_the_beginning_ends_when_the_thread_is_idle() -> sto
     let mut events = Vec::new();
     within("the subscription to end", async {
         while let Some(frame) = frames.next().await {
-            events.push(frame.expect("a frame").event);
+            events.push(frame.expect("a frame").known_event());
         }
     })
     .await;

@@ -15,6 +15,7 @@ from stonetread import (
     Answer,
     AnswerNotAllowedError,
     ClientToolResult,
+    Collaboration,
     ContextPolicy,
     PermissionDecision,
     InvalidArgumentError,
@@ -101,7 +102,12 @@ async def test_runtime_forwards_every_native_setting() -> None:
         "store": MemoryStore(),
         "model_providers": [ScriptedProvider()],
         "agents": [agent],
+        "task_leads": {"dynamic": Collaboration(max_tasks=1)},
         "agent_resolver": lambda start: agent,
+        "catalog": None,
+        "agent_source": None,
+        "agent_policy": None,
+        "agent_layer": None,
         "observers": {"feed": lambda runtime, run: None},
         "data": {"app": object()},
         "gate": lambda call, ctx: PermissionDecision.open(),
@@ -131,6 +137,14 @@ async def test_runtime_forwards_every_native_setting() -> None:
         "max_attempts": 7,
     }
     assert settings.keys() == inspect.signature(Runtime).parameters.keys() - {"handle_signals"}
+    async with Runtime(**settings, handle_signals=False) as runtime:
+        assert runtime._config == settings
+
+    # A source and a custom resolver are mutually exclusive.
+    from stonetread import AgentLayer, Catalog, MemoryAgents
+    settings.update(agent_resolver=None, catalog=Catalog(), agent_source=MemoryAgents(),
+                    agent_policy=lambda start, uses: True,
+                    agent_layer=lambda start, stored: AgentLayer())
     async with Runtime(**settings, handle_signals=False) as runtime:
         assert runtime._config == settings
 

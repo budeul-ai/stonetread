@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="ko">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width,initial-scale=1" />
+        <title>에이전트 관리 · StoneTread</title>
+        <link rel="icon" href="stonetread.svg" type="image/svg+xml" />
+        <link rel="stylesheet" href="admin.css" />
+        <script type="module" src="admin.js"></script>
+    </head>
+    <body>
+        <header class="top">
+            <button
+                id="menu"
+                class="icon"
+                aria-label="에이전트 목록 열기"
+                aria-controls="rail"
+                aria-expanded="false"
+            >
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <path d="M3 6h18M3 12h18M3 18h18" />
+                </svg>
+            </button>
+            <div class="brand">
+                <img src="stonetread.svg" alt="" width="32" height="35" />StoneTread<small
+                    >Admin</small
+                >
+            </div>
+            <div class="scope" hidden>
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <path d="m3 7 9-4 9 4-9 4-9-4Zm0 5 9 4 9-4M3 17l9 4 9-4" /></svg
+                ><span id="scope"></span>
+            </div>
+            <div class="identity" hidden>
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <circle cx="12" cy="8" r="4" />
+                    <path d="M4.5 21v-1a6 6 0 0 1 6-6h3a6 6 0 0 1 6 6v1" /></svg
+                ><span id="author"></span><span id="rights"></span>
+            </div>
+        </header>
+        <div id="shade" hidden></div>
+        <aside class="rail" id="rail" aria-label="에이전트 목록">
+            <div class="rail-label">
+                <h2>에이전트 <span id="count"></span></h2>
+                <button
+                    id="refresh"
+                    class="icon"
+                    aria-label="목록 새로고침"
+                    title="목록 새로고침"
+                    disabled
+                >
+                    <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="M20 4v6h-6M4 20v-6h6" />
+                        <path d="M20 10A8 8 0 0 0 5 8m-1 6a8 8 0 0 0 15 2" />
+                    </svg>
+                </button>
+                <button id="new" aria-label="새 에이전트 만들기" hidden>
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg
+                    >새로 만들기
+                </button>
+                <button id="close-menu" class="icon" aria-label="목록 닫기">
+                    <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="m6 6 12 12M6 18 18 6" />
+                    </svg>
+                </button>
+            </div>
+            <label class="search"
+                ><svg aria-hidden="true" viewBox="0 0 24 24">
+                    <circle cx="10.5" cy="10.5" r="6.5" />
+                    <path d="m16 16 5 5" /></svg
+                ><input
+                    id="search"
+                    type="search"
+                    aria-label="에이전트 검색"
+                    placeholder="이름 또는 키 검색"
+                    autocomplete="off"
+                    aria-keyshortcuts="/"
+                /><kbd>/</kbd></label
+            >
+            <nav id="agents" aria-label="에이전트 선택"></nav>
+            <button id="more" hidden>더 보기</button>
+            <div class="note" id="mobile-author"></div>
+        </aside>
+        <main>
+            <div class="page">
+                <header class="page-head">
+                <div class="heading">
+                    <div class="headline">
+                        <h1 id="title">에이전트 관리</h1>
+                        <span id="version" class="version" hidden></span
+                        ><span id="dirty" hidden>수정 중</span>
+                    </div>
+                    <div class="actions" id="editing" hidden>
+                        <button
+                            id="check"
+                            aria-keyshortcuts="Control+Enter Meta+Enter"
+                            title="정의 검사"
+                        >
+                            <svg aria-hidden="true" viewBox="0 0 24 24">
+                                <circle cx="12" cy="12" r="9" />
+                                <path d="m8 12 3 3 5-6" /></svg
+                            >검사
+                        </button>
+                        <button
+                            id="save"
+                            hidden
+                            class="primary"
+                            data-agent-confirm="검사 후 새 버전으로 저장합니다"
+                            aria-keyshortcuts="Control+s Meta+s"
+                        >
+                            저장
+                        </button>
+                        <details id="options" hidden>
+                            <summary class="icon" title="추가 작업" aria-label="추가 작업">
+                                <svg aria-hidden="true" viewBox="0 0 24 24">
+                                    <g fill="currentColor" stroke="none">
+                                        <circle cx="5" cy="12" r="1.55" />
+                                        <circle cx="12" cy="12" r="1.55" />
+                                        <circle cx="19" cy="12" r="1.55" />
+                                    </g>
+                                </svg>
+                            </summary>
+                            <div class="options-panel">
+                                <button id="reset">
+                                    <svg aria-hidden="true" viewBox="0 0 24 24">
+                                        <path
+                                            d="M3 11h11a6 6 0 0 1 0 12"
+                                            transform="translate(0 -3)"
+                                        />
+                                        <path d="M8 3 3 8l5 5" /></svg
+                                    >저장본으로 되돌리기
+                                </button>
+                                <button
+                                    id="remove"
+                                    class="danger-text"
+                                    hidden
+                                    data-agent-confirm="에이전트 정의를 삭제합니다"
+                                >
+                                    <svg aria-hidden="true" viewBox="0 0 24 24">
+                                        <path
+                                            d="M3 6h18m-15 0 1 15h10l1-15M9 6V3h6v3M10 10v7m4-7v7"
+                                        /></svg
+                                    >에이전트 삭제
+                                </button>
+                            </div>
+                        </details>
+                    </div>
+                </div>
+                <div class="navigation" hidden>
+                    <nav id="tabs" aria-label="관리 메뉴">
+                        <button data-tab="editor" aria-pressed="true" aria-controls="editor">
+                            설정
+                        </button>
+                        <button data-tab="code" aria-controls="code">
+                            <span class="full-label">YAML / JSON</span
+                            ><span class="short-label">코드</span>
+                        </button>
+                        <button data-tab="history" aria-controls="history" hidden>변경 이력</button>
+                        <button data-tab="test" aria-controls="test" hidden>테스트 실행</button>
+                    </nav>
+                    <button class="status" id="state" hidden aria-live="polite"></button>
+                </div>
+                </header>
+                <p id="empty" hidden>열람할 수 있는 에이전트가 없습니다.</p>
+                <div id="notice" role="status" hidden></div>
+                <div id="issues" role="alert" hidden></div>
+                <section id="conflict" hidden>
+                    <h2>다른 편집자가 먼저 저장했습니다</h2>
+                    <p>최신 버전과 초안을 비교한 뒤 남길 내용을 선택하세요.</p>
+                    <div id="conflict-diff"></div>
+                    <div class="actions">
+                        <button id="discard">최신본으로 교체</button>
+                        <button id="rebase">초안 유지하고 기준 갱신</button>
+                    </div>
+                </section>
+                <section id="editor" hidden>
+                    <fieldset id="fields" class="columns" disabled>
+                        <div class="settings">
+                            <h2>기본 정보</h2>
+                            <div class="pair">
+                                <label
+                                    >에이전트 키<span class="with-icon"
+                                        ><input
+                                            id="key"
+                                            name="key"
+                                            required
+                                            autocomplete="off"
+                                            placeholder="예: devops"
+                                            spellcheck="false"
+                                            autocapitalize="off" /><svg
+                                            aria-hidden="true"
+                                            viewBox="0 0 24 24"
+                                        >
+                                            <rect x="5" y="10" width="14" height="11" rx="2" />
+                                            <path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3" /></svg></span
+                                ></label>
+                                <label
+                                    >표시 이름<input
+                                        id="name"
+                                        name="name"
+                                        autocomplete="off"
+                                        placeholder="키와 같은 이름 사용"
+                                /></label>
+                            </div>
+                            <label
+                                >설명<textarea
+                                    id="description"
+                                    rows="2"
+                                    placeholder="어떤 일을 맡는 에이전트인가요?"
+                                ></textarea>
+                            </label>
+                            <div class="model-heading">
+                                <label for="model">모델</label>
+                                <button
+                                    type="button"
+                                    class="plain"
+                                    id="tune"
+                                    aria-controls="params"
+                                    aria-expanded="false"
+                                >
+                                    <svg aria-hidden="true" viewBox="0 0 24 24">
+                                        <path d="M4 7h3m4 0h9M4 17h9m4 0h3" />
+                                        <circle cx="9" cy="7" r="2.4" />
+                                        <circle cx="15" cy="17" r="2.4" /></svg
+                                    >모델 옵션
+                                </button>
+                            </div>
+                            <select id="model" required></select>
+                            <div class="pair" id="named" hidden>
+                                <label
+                                    >제공자<input
+                                        id="provider"
+                                        required
+                                        spellcheck="false"
+                                        autocomplete="off"
+                                /></label>
+                                <label
+                                    >모델 이름<input
+                                        id="model-name"
+                                        required
+                                        spellcheck="false"
+                                        autocomplete="off"
+                                /></label>
+                            </div>
+                            <div class="pair" id="params" hidden>
+                                <label
+                                    >Temperature<input
+                                        id="temperature"
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        placeholder="기본값"
+                                /></label>
+                                <label
+                                    >Top P<input
+                                        id="top_p"
+                                        type="number"
+                                        min="0"
+                                        max="1"
+                                        step="any"
+                                        placeholder="기본값"
+                                /></label>
+                                <label
+                                    >최대 출력 토큰<input
+                                        id="max_tokens"
+                                        type="number"
+                                        min="1"
+                                        max="4294967295"
+                                        step="1"
+                                        placeholder="기본값"
+                                /></label>
+                                <label
+                                    >추론<select id="thinking">
+                                        <option value="">기본값</option>
+                                        <option value="true">켜기</option>
+                                        <option value="false">끄기</option>
+                                    </select></label
+                                >
+                            </div>
+                            <label
+                                >지침<textarea
+                                    id="instructions"
+                                    required
+                                    rows="7"
+                                    placeholder="역할과 작업 순서를 작성하세요."
+                                    spellcheck="false"
+                                ></textarea>
+                            </label>
+                            <div class="pair limits">
+                                <label
+                                    >최대 단계 수<input
+                                        type="number"
+                                        id="max_steps"
+                                        min="1"
+                                        max="4294967295"
+                                        placeholder="기본값"
+                                /></label>
+                                <label
+                                    >최대 도구 호출 수<input
+                                        type="number"
+                                        id="max_tool_calls"
+                                        min="1"
+                                        max="4294967295"
+                                        placeholder="기본값"
+                                /></label>
+                            </div>
+                            <button type="button" class="plain" id="advanced" hidden></button>
+                        </div>
+                        <div class="connections">
+                            <p class="note" id="no-catalog" hidden>
+                                이 런타임에 선택할 도구나 스킬이 없습니다.
+                            </p>
+                            <section class="group" id="group-tools">
+                                <div class="group-heading">
+                                    <h2>도구<span id="tools-count"></span></h2>
+                                    <button
+                                        type="button"
+                                        class="choose"
+                                        data-choose="tools"
+                                        aria-label="도구 선택"
+                                        aria-haspopup="dialog"
+                                    >
+                                        <svg aria-hidden="true" viewBox="0 0 24 24">
+                                            <path d="M12 5v14M5 12h14" /></svg
+                                        ><span>선택</span>
+                                    </button>
+                                </div>
+                                <div id="tools-list" class="ref-list"></div>
+                            </section>
+                            <section class="group" id="group-skills">
+                                <div class="group-heading">
+                                    <h2>스킬<span id="skills-count"></span></h2>
+                                    <button
+                                        type="button"
+                                        class="choose"
+                                        data-choose="skills"
+                                        aria-label="스킬 선택"
+                                        aria-haspopup="dialog"
+                                    >
+                                        <svg aria-hidden="true" viewBox="0 0 24 24">
+                                            <path d="M12 5v14M5 12h14" /></svg
+                                        ><span>선택</span>
+                                    </button>
+                                </div>
+                                <div id="skills-list" class="ref-list"></div>
+                            </section>
+                            <section class="group" id="group-toolsets">
+                                <div class="group-heading">
+                                    <h2>도구 모음<span id="toolsets-count"></span></h2>
+                                    <button
+                                        type="button"
+                                        class="choose"
+                                        data-choose="toolsets"
+                                        aria-label="도구 모음 선택"
+                                        aria-haspopup="dialog"
+                                    >
+                                        <svg aria-hidden="true" viewBox="0 0 24 24">
+                                            <path d="M12 5v14M5 12h14" /></svg
+                                        ><span>선택</span>
+                                    </button>
+                                </div>
+                                <div id="toolsets-list" class="ref-list"></div>
+                            </section>
+                            <section class="group" id="group-subagents">
+                                <div class="group-heading">
+                                    <h2>하위 에이전트<span id="subagents-count"></span></h2>
+                                    <button
+                                        type="button"
+                                        class="choose"
+                                        data-choose="subagents"
+                                        aria-label="하위 에이전트 선택"
+                                        aria-haspopup="dialog"
+                                    >
+                                        <svg aria-hidden="true" viewBox="0 0 24 24">
+                                            <path d="M12 5v14M5 12h14" /></svg
+                                        ><span>선택</span>
+                                    </button>
+                                </div>
+                                <div id="subagents-list" class="ref-list"></div>
+                            </section>
+                        </div>
+                    </fieldset>
+                </section>
+                <section id="code" class="columns" hidden>
+                    <div class="codebox">
+                        <div class="code-head">
+                            <svg aria-hidden="true" viewBox="0 0 24 24">
+                                <path
+                                    d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z M14 3v6h6M10 12l-2 2.5 2 2.5m4-5 2 2.5-2 2.5"
+                                /></svg
+                            ><strong id="filename"></strong>
+                            <select id="format" aria-label="입력 형식">
+                                <option>YAML</option>
+                                <option>JSON</option>
+                            </select>
+                            <button id="copy" class="icon" aria-label="정의 복사" title="정의 복사">
+                                <svg aria-hidden="true" viewBox="0 0 24 24">
+                                    <rect x="8.5" y="8.5" width="12" height="12" rx="2" />
+                                    <path
+                                        d="M5 15H4a1 1 0 0 1-1-1V5a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1v1"
+                                    />
+                                </svg>
+                            </button>
+                            <button
+                                id="expand"
+                                class="icon"
+                                aria-pressed="false"
+                                title="편집기 넓게 보기"
+                                aria-label="편집기 넓게 보기"
+                            >
+                                <svg aria-hidden="true" viewBox="0 0 24 24">
+                                    <path d="M9 3H3v6m12-6h6v6M9 21H3v-6m18 0v6h-6" /></svg
+                                ><svg aria-hidden="true" viewBox="0 0 24 24">
+                                    <path d="M3 9h6V3m6 0v6h6M9 21v-6H3m18 0h-6v6" />
+                                </svg>
+                            </button>
+                        </div>
+                        <div class="code-area">
+                            <pre id="paint" aria-hidden="true"></pre>
+                            <textarea
+                                id="source"
+                                aria-label="에이전트 정의 편집기"
+                                autocomplete="off"
+                                autocapitalize="off"
+                                wrap="soft"
+                                spellcheck="false"
+                            ></textarea>
+                        </div>
+                        <div class="code-foot">
+                            <span id="size"></span
+                            ><button class="plain" id="undo-code" hidden>코드 변경 취소</button
+                            ><span>UTF-8</span>
+                        </div>
+                    </div>
+                    <div id="inspection" class="inspection">
+                        <h2>실행 구성</h2>
+                        <div id="summary"></div>
+                    </div>
+                </section>
+                <section id="history" hidden>
+                    <div class="bar">
+                        <label>비교 기준<select id="base"></select></label>
+                        <label>가져올 버전<select id="compare"></select></label>
+                        <button id="older" hidden>이전 이력 더 보기</button>
+                    </div>
+                    <div id="diff"></div>
+                    <div class="actions"><button id="restore">선택한 버전으로 편집</button></div>
+                    <p class="note" id="restore-note">
+                        편집한 내용을 저장하면 기존 이력을 유지하고 새 버전을 만듭니다.
+                    </p>
+                </section>
+                <section id="test" class="columns" hidden>
+                    <div>
+                        <label
+                            >테스트 메시지<textarea
+                                rows="7"
+                                id="message"
+                                placeholder="저장된 버전으로 실행할 요청을 입력하세요"
+                                maxlength="8192"
+                            ></textarea>
+                        </label>
+                        <div class="actions">
+                            <span class="note" id="test-version"></span>
+                            <button
+                                id="run"
+                                class="primary"
+                                data-agent-confirm="선택한 게시본을 테스트 실행합니다"
+                            >
+                                <svg aria-hidden="true" viewBox="0 0 24 24">
+                                    <path d="m6 4 13 8-13 8Z" /></svg
+                                >실행
+                            </button>
+                        </div>
+                    </div>
+                    <div class="test-result">
+                        <h2>실행 결과</h2>
+                        <pre id="output" role="status"></pre>
+                    </div>
+                </section>
+            </div>
+        </main>
+        <dialog id="picker" aria-labelledby="picker-title">
+            <div class="picker-title">
+                <h2 id="picker-title"></h2>
+                <button id="close-picker" class="icon" aria-label="선택 취소">
+                    <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="m6 6 12 12M6 18 18 6" />
+                    </svg>
+                </button>
+            </div>
+            <label class="search"
+                ><svg aria-hidden="true" viewBox="0 0 24 24">
+                    <circle cx="10.5" cy="10.5" r="6.5" />
+                    <path d="m16 16 5 5" /></svg
+                ><input
+                    id="filter"
+                    type="search"
+                    autocomplete="off"
+                    aria-label="등록 항목 검색"
+                    placeholder="이름 또는 설명 검색"
+            /></label>
+            <div id="choices"></div>
+            <button class="plain" id="picker-more" hidden>에이전트 더 불러오기</button>
+            <p id="picker-error" role="alert" hidden></p>
+            <div class="actions">
+                <span id="pick-count" aria-live="polite"></span
+                ><button id="cancel-picker">취소</button
+                ><button class="primary" id="apply">적용</button>
+            </div>
+        </dialog>
+        <dialog id="result" aria-labelledby="result-title">
+            <div class="picker-title">
+                <h2 id="result-title">실행 구성</h2>
+                <button id="close-result" class="icon" aria-label="닫기">
+                    <svg aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="m6 6 12 12M6 18 18 6" />
+                    </svg>
+                </button>
+            </div>
+            <div id="checked"></div>
+        </dialog>
+        <dialog id="confirm" aria-labelledby="question" aria-describedby="detail">
+            <h2 id="question"></h2>
+            <p id="detail"></p>
+            <label id="verify" hidden
+                >에이전트 키를 입력하세요<input id="confirm-key" autocomplete="off"
+            /></label>
+            <div class="actions">
+                <button id="cancel">취소</button
+                ><button id="accept" class="primary" data-agent-confirm="선택한 변경을 확정합니다">
+                    확인
+                </button>
+            </div>
+        </dialog>
+    </body>
+</html>

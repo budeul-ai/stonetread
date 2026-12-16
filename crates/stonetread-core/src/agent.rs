@@ -51,6 +51,7 @@ impl Instruction {
 /// An agent, ready to run. Built with [`Agent::builder`].
 #[derive(Clone)]
 pub struct Agent {
+    definition_revision: Option<String>,
     key: AgentKey,
     name: Option<String>,
     model: String,
@@ -75,6 +76,11 @@ pub struct Agent {
 }
 
 impl Agent {
+    #[must_use]
+    pub fn definition_revision(&self) -> Option<&str> {
+        self.definition_revision.as_deref()
+    }
+
     /// The only agent this conversation may launch as independent work.
     #[must_use]
     pub fn background_agent(&self) -> Option<&AgentKey> {
@@ -90,6 +96,7 @@ impl Agent {
     pub fn builder(key: impl Into<AgentKey>) -> AgentBuilder {
         AgentBuilder {
             agent: Self {
+                definition_revision: None,
                 key: key.into(),
                 name: None,
                 model: String::new(),
@@ -284,7 +291,7 @@ impl fmt::Debug for Agent {
 /// agent-wide tool and toolset name uniqueness rules also apply inside bindings.
 #[derive(Clone)]
 pub struct SkillToolset {
-    skill: Skill,
+    pub(crate) skill: Skill,
     tools: Vec<Tool>,
     toolsets: Vec<Arc<dyn Toolset>>,
 }
@@ -365,6 +372,16 @@ pub struct AgentBuilder {
 }
 
 impl AgentBuilder {
+    pub(crate) fn add_sources(&mut self, sources: Vec<Arc<dyn ContextSource>>) {
+        self.agent.context_sources.extend(sources);
+    }
+    /// Attach the version of the definition used to assemble this agent.
+    #[must_use]
+    pub fn definition_revision(mut self, revision: impl Into<String>) -> Self {
+        self.agent.definition_revision = Some(revision.into());
+        self
+    }
+
     /// Offer `start_task`, `list_tasks`, `steer_task` and `cancel_task` in an ordinary
     /// conversation. The registered lead must enable collaboration. It may be
     /// this agent itself. Synchronous `delegate_task` remains available.
@@ -865,10 +882,32 @@ impl fmt::Debug for AgentBuilder {
     }
 }
 
+/// Limits at admission. Changes may narrow these limits during recovery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolBudgetSnapshot {
+    pub total: Option<u32>,
+    pub by_name: BTreeMap<String, u32>,
+}
+
+impl From<&Agent> for ToolBudgetSnapshot {
+    fn from(agent: &Agent) -> Self {
+        Self {
+            total: agent.max_tool_calls(),
+            by_name: agent.tool_call_limits().clone(),
+        }
+    }
+}
+
 /// What a run's row keeps of the agent it started with (`st_runs.agent_snapshot`). A process
 /// that takes the run over uses this for everything but the tools' code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSnapshot {
+    /// The original definition, even after a worker rebinds code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_revision: Option<String>,
+    /// Absent on older snapshots. An empty pair means no limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_budget: Option<Box<ToolBudgetSnapshot>>,
     /// The key.
     pub key: AgentKey,
     /// The display name.
@@ -940,6 +979,7 @@ pub struct ToolsetSnapshot {
 /// What a resolver and a context source are told about the run that is starting.
 #[derive(Debug, Clone)]
 pub struct RunStart {
+    restored_model: Option<Arc<str>>,
     scope: ExecutionScope,
     run_id: RunId,
     agent: AgentKey,
@@ -976,8 +1016,22 @@ impl RunStart {
             agent,
             requested_by,
             attempt,
+            restored_model: None,
             subagent_parent: None,
         }
+    }
+
+    /// Canonical provider and model pinned by a prior worker, if preparation committed.
+    #[must_use]
+    pub fn restored_model(&self) -> Option<&str> {
+        self.restored_model.as_deref()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_restored_model(mut self, model: Option<&str>) -> Self {
+        self.restored_model = model.map(Arc::from);
+        self
     }
 
     /// The same start, for a sub-agent's run with this parent.
@@ -1738,6 +1792,8 @@ mod tests {
     #[test]
     fn an_agent_snapshot_round_trips_through_json() {
         let snapshot = AgentSnapshot {
+            definition_revision: None,
+            tool_budget: None,
             key: "assistant".into(),
             name: "조수".into(),
             model: "qwen3.7-plus".into(),

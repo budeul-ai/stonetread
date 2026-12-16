@@ -8,8 +8,13 @@ updates:
       github-actions:
         patterns: ["*"]
   - package-ecosystem: cargo
+    # Keep the protocol pair on the same pre-release until the client API stabilizes.
+    ignore:
+      - dependency-name: "ag-ui"
+      - dependency-name: "ag-ui-a2ui"
     directories:
       - "/"
+      - "/admin"
       - "/examples/deskhand"
       - "/examples/handbook"
       - "/examples/team-interop"
@@ -20,6 +25,7 @@ updates:
         patterns: ["*"]
   - package-ecosystem: uv
     directories:
+      - "/admin"
       - "/crates/stonetread-py"
       - "/examples/handbook"
       - "/examples/room-booking"

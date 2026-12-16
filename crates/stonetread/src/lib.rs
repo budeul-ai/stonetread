@@ -45,6 +45,14 @@
 extern crate self as stonetread;
 
 mod builder;
+pub mod definition;
+#[cfg(feature = "mysql")]
+pub use definition::MysqlAgents;
+pub use definition::{
+    AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,
+    AgentStore, AgentUses, Catalog, CatalogBuilder, CheckedAgent, ConnectRequest, MemoryAgents,
+    StoredAgent,
+};
 mod hooks;
 mod observer;
 mod output;
@@ -54,6 +62,8 @@ mod subagent;
 mod task_watch;
 
 pub mod agui;
+#[cfg(feature = "a2ui")]
+pub use stonetread_agui::a2ui;
 pub mod artifact;
 pub mod callbacks;
 #[cfg(feature = "mcp")]
@@ -68,6 +78,7 @@ pub mod tools {
     pub use stonetread_core::tools::{AskUser, ask_user};
 }
 
+pub use stonetread_core::agent::ToolBudgetSnapshot;
 /// What a model provider is made of: implement [`ModelProvider`] with these (`ModelRequest`,
 /// `ModelStream`, `ModelEvent`, `ModelError`, `ChatMessage`, ..).
 pub use stonetread_core::model;
@@ -103,7 +114,7 @@ pub use stonetread_core::model;
 /// ```
 pub mod store {
     pub use stonetread_core::store::*;
-    pub use stonetread_core::{TeamRecord, TeamStore};
+    pub use stonetread_core::{TeamMessage, TeamRecord, TeamStore};
 }
 
 /// The events a store keeps and the output part translates: what [`Store`]'s methods take
@@ -133,17 +144,19 @@ pub use observer::RunObserver;
 pub use output::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
-pub use stonetread_core::{Collaboration, TeamLink};
+pub use stonetread_core::{Collaboration, TaskSource, TeamLink};
 pub use stonetread_core::{
     DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
 pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
-pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskSnapshot, TaskStatus};
+pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus};
 pub use stonetread_engine::{TokenCounter, WorkerStatus};
 pub use subagent::SubagentRun;
 pub use task_watch::TaskWatch;
 
-pub use stonetread_agui::{Frame, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch};
+pub use stonetread_agui::{
+    Frame, RunSnapshot, RunToolCall, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch,
+};
 // The types the extension traits (`Store`, `Toolset`, `CustomSummary`,..) and a tool's test
 // name.
 pub use stonetread_core::forward_store_methods;
@@ -178,7 +191,8 @@ pub use stonetread_macros::{tool, toolset};
 #[cfg(feature = "openai-responses")]
 pub use stonetread_model_provider::openai_responses;
 pub use stonetread_model_provider::{
-    OpenAiCompatible, ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy, openai, qwen_cloud,
+    Gemini, OpenAiCompatible, ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy, gemini,
+    openai, qwen_cloud,
 };
 pub use stonetread_store::MemoryStore;
 #[cfg(feature = "mysql")]

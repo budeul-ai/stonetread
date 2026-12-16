@@ -30,6 +30,7 @@ pub struct Runtime {
 
 /// What every clone of a Runtime shares.
 pub(crate) struct Inner {
+    definitions: Option<Arc<crate::definition::Definitions>>,
     engine: Engine,
     /// The raw store: the output part and the reads here use it; the engine writes through
     /// `Waking`.
@@ -49,8 +50,10 @@ impl Inner {
         store: Arc<dyn Store>,
         subscriptions: Subscriptions,
         tailer: EventTailer,
+        definitions: Option<Arc<crate::definition::Definitions>>,
     ) -> Self {
         Self {
+            definitions,
             engine,
             store,
             subscriptions,
@@ -136,6 +139,9 @@ impl Runtime {
         RuntimeBuilder::new()
     }
 
+    pub(crate) fn definitions(&self) -> Option<&crate::definition::Definitions> {
+        self.inner.definitions.as_deref()
+    }
     pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
         Self { inner }
     }
@@ -217,6 +223,51 @@ impl Runtime {
             .engine
             .start_task(thread, agent.into(), by, request_id, instruction)
             .await
+    }
+
+    /// Start a task with explicit context inheritance and result sharing.
+    /// Retry with the original instruction and the same options.
+    pub async fn start_task_with(
+        &self,
+        thread: &ThreadId,
+        agent: impl Into<AgentKey>,
+        by: &Author,
+        request_id: &str,
+        instruction: &str,
+        options: crate::TaskOptions,
+    ) -> Result<crate::TaskHandle> {
+        self.inner
+            .engine
+            .start_task_with(thread, agent.into(), by, request_id, instruction, options)
+            .await
+    }
+
+    /// Submit one public user message and its independent task atomically.
+    /// Retry with the same message ID, body, requester and options.
+    pub async fn start_task_for_message(
+        &self,
+        thread: &ThreadId,
+        agent: impl Into<AgentKey>,
+        by: &Author,
+        message: Message,
+        options: crate::TaskOptions,
+    ) -> Result<crate::TaskHandle> {
+        self.inner
+            .engine
+            .start_task_for_message(thread, agent.into(), by, message, options)
+            .await
+    }
+
+    /// Wait for the selected tasks of one requester, in request order.
+    /// Returns terminal snapshots including failed, expired and cancelled tasks.
+    pub async fn wait_tasks(
+        &self,
+        thread: &ThreadId,
+        tasks: impl IntoIterator<Item = impl AsRef<str>>,
+        by: &Author,
+    ) -> Result<Vec<crate::TaskSnapshot>> {
+        let ids: Vec<_> = tasks.into_iter().map(|id| id.as_ref().to_owned()).collect();
+        self.inner.engine.wait_tasks(thread, &ids, by).await
     }
 
     /// Reconnect to a persisted task without starting another run. The caller
@@ -731,6 +782,28 @@ impl Runtime {
             .await?;
         let at = after.map_or_else(Subscribe::join, Subscribe::after);
         self.subscribe(thread_id, at.until_idle()).await
+    }
+
+    /// Whether a named conversation exists and has not been deleted. An empty
+    /// conversation can be opened with `append(thread, [])` without invoking a model.
+    pub async fn thread_exists(&self, thread_id: &ThreadId) -> Result<bool> {
+        thread_id.validate()?;
+        Ok(self
+            .inner
+            .store
+            .thread(&crate::ExecutionScope::from(thread_id))
+            .await?
+            .is_some_and(|t| t.deleted_at.is_none()))
+    }
+
+    /// Read one conversation run immediately. Applications must authorize access
+    /// to the conversation before exposing the returned text or open questions.
+    pub async fn run_snapshot(
+        &self,
+        thread: &ThreadId,
+        run: &crate::RunId,
+    ) -> Result<crate::RunSnapshot> {
+        stonetread_agui::run_snapshot(self.inner.store.as_ref(), thread, run).await
     }
 
     /// The conversation as people see it, with the questions still open and the shared

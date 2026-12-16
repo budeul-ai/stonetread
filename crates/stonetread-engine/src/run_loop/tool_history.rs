@@ -47,16 +47,15 @@ impl ToolHistory {
         mut context: ModelToolContext,
     ) -> Result<ModelToolContext, Exit> {
         let members = &live.snapshot.tool_members;
-        if members.is_empty() {
-            return Ok(context);
-        }
         for tool in &request.tools {
             if let Some(member) = members.get(&tool.name) {
                 context.members.insert(tool.name.clone(), member.clone());
             }
         }
         let provider = &live.model.provider;
-        if context.members.is_empty() || !provider.uses_tool_history(&request.model) {
+        // A provider may need replay data for ordinary functions too (Gemini
+        // thought signatures). Tool groups are independent of this requirement.
+        if !provider.uses_tool_history(&request.model) {
             return Ok(context);
         }
         let current_scope = std::cell::OnceCell::new();

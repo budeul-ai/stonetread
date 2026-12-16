@@ -260,6 +260,9 @@ impl ToolCall {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct ToolOutput {
+    /// A snapshot committed atomically with this result, if present.
+    #[doc(hidden)]
+    pub activity: Option<(MessageId, String, JsonObject)>,
     /// The text the model reads, and a person sees on the tool's card.
     pub content: String,
 }
@@ -269,13 +272,26 @@ impl ToolOutput {
     pub fn new(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            activity: None,
         }
+    }
+
+    /// Publish an activity in the same durable write as the tool result.
+    #[must_use]
+    pub fn with_activity(
+        mut self,
+        id: MessageId,
+        kind: impl Into<String>,
+        content: JsonObject,
+    ) -> Self {
+        self.activity = Some((id, kind.into(), content));
+        self
     }
 
     /// A result that is data, written as compact JSON for the model to read.
     pub fn json(value: &impl Serialize) -> ToolResult<Self> {
         serde_json::to_string(value)
-            .map(|content| Self { content })
+            .map(Self::new)
             .map_err(|error| {
                 ToolError::new(format!("the result could not be written as JSON: {error}"))
             })
@@ -284,15 +300,13 @@ impl ToolOutput {
 
 impl From<String> for ToolOutput {
     fn from(content: String) -> Self {
-        Self { content }
+        Self::new(content)
     }
 }
 
 impl From<&str> for ToolOutput {
     fn from(content: &str) -> Self {
-        Self {
-            content: content.to_owned(),
-        }
+        Self::new(content)
     }
 }
 
@@ -303,7 +317,7 @@ impl From<Value> for ToolOutput {
             Value::String(text) => text,
             other => other.to_string(),
         };
-        Self { content }
+        Self::new(content)
     }
 }
 
@@ -450,6 +464,12 @@ enum ToolKind {
     },
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum OrderingMode {
+    Parallel,
+    Ordered,
+}
+
 #[derive(Clone)]
 struct ToolInner {
     // Runtime-only metadata. No type IDs or application values enter ToolSpec.
@@ -466,6 +486,7 @@ struct ToolInner {
     gate: Option<Arc<GateFn>>,
     /// `approval()`: kept apart from `gate`, so the two can be used together.
     approval: Option<Box<ApprovalPrompt>>,
+    ordering: OrderingMode,
     explicit_open: bool,
     idempotent: bool,
 }
@@ -702,10 +723,22 @@ impl Tool {
                 kind,
                 gate: None,
                 approval: None,
+                ordering: OrderingMode::Parallel,
                 explicit_open: false,
                 idempotent: false,
             }),
         }
+    }
+
+    /// Execute alone in model order through the commit of its result.
+    #[must_use]
+    pub fn ordered(mut self) -> Self {
+        Arc::make_mut(&mut self.inner).ordering = OrderingMode::Ordered;
+        self
+    }
+    #[must_use]
+    pub fn is_ordered(&self) -> bool {
+        self.inner.ordering == OrderingMode::Ordered
     }
 
     /// Bind this tool once to its execution destination. Repeating the same binding is
@@ -806,6 +839,16 @@ impl Tool {
     #[must_use]
     pub fn approval_with(mut self, policy: Approval) -> Self {
         self.set_approval(policy, false);
+        self
+    }
+
+    /// Require confirmation only when the existing policy would allow a call.
+    #[must_use]
+    pub fn require_approval(mut self) -> Self {
+        if self.inner.approval.is_none() {
+            Arc::make_mut(&mut self.inner).explicit_open = false;
+            self.set_approval(Approval::new(), false);
+        }
         self
     }
 
@@ -1460,6 +1503,8 @@ pub struct ToolContextParts {
     pub subagent_parent: Option<SubagentParent>,
     /// Independent task address, if any.
     pub team: Option<crate::TeamLink>,
+    /// Verified public question of a root task, if linked at submission.
+    pub task_source: Option<crate::TaskSource>,
 }
 
 impl ToolContextParts {
@@ -1486,6 +1531,7 @@ impl ToolContextParts {
             preparation: ToolPreparation::default(),
             subagent_parent: None,
             team: None,
+            task_source: None,
         }
     }
 }
@@ -1502,6 +1548,15 @@ impl fmt::Debug for ToolContextParts {
 }
 
 impl ToolContext {
+    /// Committed and pending activity snapshots in the current execution scope, in creation order.
+    pub async fn activities(&self, kind: &str) -> ToolResult<Vec<(MessageId, JsonObject)>> {
+        let host = self
+            .parts
+            .host
+            .as_ref()
+            .ok_or_else(|| ToolError::new("activities require a running tool"))?;
+        host.activities(kind).await
+    }
     /// The conversation ID, or `None` for an independent execution.
     #[must_use]
     pub fn conversation_id(&self) -> Option<&crate::ThreadId> {
@@ -1576,6 +1631,13 @@ impl ToolContext {
     #[must_use]
     pub fn team(&self) -> Option<&crate::TeamLink> {
         self.parts.team.as_ref()
+    }
+
+    /// The root task's original question, in the conversation identified by
+    /// [`Self::team`]. The model cannot set this address.
+    #[must_use]
+    pub fn task_source(&self) -> Option<&crate::TaskSource> {
+        self.parts.task_source.as_ref()
     }
 
     /// Parent of a synchronous delegation.
@@ -1701,6 +1763,16 @@ pub enum ToolEvent {
 
 /// What the engine does for a running tool.
 pub trait ToolHost: Send + Sync + 'static {
+    fn activities<'a>(
+        &'a self,
+        _kind: &'a str,
+    ) -> BoxFuture<'a, ToolResult<Vec<(MessageId, JsonObject)>>> {
+        Box::pin(async {
+            Err(ToolError::new(
+                "activity reads are unavailable on this host",
+            ))
+        })
+    }
     /// Stores a question that does not wait, with its card, and returns its id.
     fn post_question<'a>(
         &'a self,
@@ -2145,6 +2217,7 @@ mod tests {
             ToolOutput::new("3 results"),
             ToolOutput {
                 content: "3 results".into(),
+                activity: None,
             }
         );
     }

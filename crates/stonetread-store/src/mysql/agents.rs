@@ -1,0 +1,227 @@
+//! The head and the immutable revision commit in one transaction.
+use super::{MysqlStore, Res, store_failed};
+use crate::agents::{next, page, revision};
+use sqlx::types::Json;
+use std::sync::Arc;
+use stonetread_core::{
+    AgentKey, Author, Error, Result, StoreFuture,
+    definition::{
+        AgentRead, AgentRevision, AgentSource, AgentSpec, AgentStore, CheckedAgent, StoredAgent,
+    },
+};
+
+#[derive(Clone, Debug)]
+pub struct MysqlAgents(MysqlStore);
+
+impl MysqlStore {
+    #[must_use]
+    pub fn agents(&self) -> MysqlAgents {
+        MysqlAgents(self.clone())
+    }
+}
+
+impl MysqlAgents {
+    async fn write(
+        &self,
+        key: &AgentKey,
+        spec: Option<&AgentSpec>,
+        expected: Option<&str>,
+        by: &Author,
+    ) -> Result<String> {
+        key.validate()?;
+        by.validate()?;
+        if let Some(s) = spec {
+            s.validate()?;
+        }
+        self.0
+            .retry(|| Box::pin(self.transaction(key, spec, expected, by)))
+            .await
+    }
+
+    async fn transaction(
+        &self,
+        key: &AgentKey,
+        spec: Option<&AgentSpec>,
+        expected: Option<&str>,
+        by: &Author,
+    ) -> Res<String> {
+        let mut tx = self.0.pool.begin().await?;
+        let id = key.as_str().as_bytes();
+        let head: Option<(u64, bool)> = sqlx::query_as(
+            "SELECT revision, deleted_at IS NULL FROM st_agents WHERE agent_key=? FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let n = next(head, expected)?;
+        let now = super::tx::clock(&mut tx, self.0.clock.micros()).await?;
+        let timestamp = time::OffsetDateTime::from(now);
+        if let Some((old, _)) = head {
+            let changed = sqlx::query(
+                "UPDATE st_agents SET revision=?, spec=?, updated_at=?, deleted_at=?
+                 WHERE agent_key=? AND revision=? AND deleted_at IS NULL",
+            )
+            .bind(n)
+            .bind(spec.map(Json))
+            .bind(timestamp)
+            .bind(spec.is_none().then_some(timestamp))
+            .bind(id)
+            .bind(old)
+            .execute(&mut *tx)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::store("locked agent revision disappeared").into());
+            }
+        } else {
+            let insert = sqlx::query(
+                "INSERT INTO st_agents(agent_key,revision,spec,updated_at) VALUES (?,?,?,?)",
+            )
+            .bind(id)
+            .bind(n)
+            .bind(spec.map(Json))
+            .bind(timestamp)
+            .execute(&mut *tx)
+            .await;
+            if let Err(err) = insert {
+                if super::number(&err) == Some(1062) {
+                    return Err(Error::new(
+                        stonetread_core::ErrorCode::AgentAlreadyExists,
+                        "agent key already allocated",
+                    )
+                    .into());
+                }
+                return Err(err.into());
+            }
+        }
+        sqlx::query(
+            "INSERT INTO st_agent_revisions(agent_key,revision,spec,changed_by,changed_at)
+             VALUES(?,?,?,?,?)",
+        )
+        .bind(id)
+        .bind(n)
+        .bind(spec.map(Json))
+        .bind(by.id().as_bytes())
+        .bind(timestamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(n.to_string())
+    }
+    async fn save(
+        &self,
+        agent: CheckedAgent,
+        expected: Option<&str>,
+        by: &Author,
+    ) -> Result<StoredAgent> {
+        let spec = agent.into_spec();
+        let revision = self.write(&spec.key, Some(&spec), expected, by).await?;
+        Ok(StoredAgent { spec, revision })
+    }
+}
+impl AgentSource for MysqlAgents {
+    fn writable_store(&self) -> Option<Arc<dyn AgentStore>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
+        Box::pin(async move {
+            key.validate()?;
+            let row: Option<(u64, Json<AgentSpec>)> = sqlx::query_as(
+                "SELECT revision,spec FROM st_agents WHERE agent_key=? AND deleted_at IS NULL",
+            )
+            .bind(key.as_str().as_bytes())
+            .fetch_optional(&self.0.pool)
+            .await
+            .map_err(|_| stonetread_core::ResolveError::new("failed to read agent definition"))?;
+            Ok(row.map(|(revision, Json(spec))| StoredAgent {
+                revision: revision.to_string(),
+                spec,
+            }))
+        })
+    }
+}
+type Row = (u64, Option<Json<AgentSpec>>, Vec<u8>, time::OffsetDateTime);
+impl AgentStore for MysqlAgents {
+    fn create<'a>(&'a self, agent: CheckedAgent, by: &'a Author) -> StoreFuture<'a, StoredAgent> {
+        Box::pin(async move { self.save(agent, None, by).await })
+    }
+    fn update<'a>(
+        &'a self,
+        agent: CheckedAgent,
+        expected: &'a str,
+        by: &'a Author,
+    ) -> StoreFuture<'a, StoredAgent> {
+        Box::pin(async move { self.save(agent, Some(expected), by).await })
+    }
+    fn delete<'a>(
+        &'a self,
+        key: &'a AgentKey,
+        expected: &'a str,
+        by: &'a Author,
+    ) -> StoreFuture<'a, ()> {
+        Box::pin(async move { self.write(key, None, Some(expected), by).await.map(drop) })
+    }
+    fn list<'a>(
+        &'a self,
+        after: Option<&'a AgentKey>,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<StoredAgent>> {
+        Box::pin(async move {
+            if let Some(key) = after {
+                key.validate()?;
+            }
+            page(limit)?;
+            let rows: Vec<(u64, Json<AgentSpec>)> = sqlx::query_as(
+                "SELECT revision,spec FROM st_agents WHERE agent_key>? AND deleted_at IS NULL
+                 ORDER BY agent_key LIMIT ?",
+            )
+            .bind(after.map_or("", AgentKey::as_str).as_bytes())
+            .bind(limit)
+            .fetch_all(&self.0.pool)
+            .await
+            .map_err(store_failed)?;
+            Ok(rows
+                .into_iter()
+                .map(|(n, Json(spec))| StoredAgent {
+                    spec,
+                    revision: n.to_string(),
+                })
+                .collect())
+        })
+    }
+    fn history<'a>(
+        &'a self,
+        key: &'a AgentKey,
+        before: Option<&'a str>,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<AgentRevision>> {
+        Box::pin(async move {
+            key.validate()?;
+            page(limit)?;
+            let end = before.map(revision).transpose()?.unwrap_or(u64::MAX);
+
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT revision,spec,changed_by,changed_at FROM st_agent_revisions
+                 WHERE agent_key=? AND revision<? ORDER BY revision DESC LIMIT ?",
+            )
+            .bind(key.as_str().as_bytes())
+            .bind(end)
+            .bind(limit)
+            .fetch_all(&self.0.pool)
+            .await
+            .map_err(store_failed)?;
+            rows.into_iter()
+                .map(|(n, spec, by, at)| {
+                    Ok(AgentRevision {
+                        key: key.clone(),
+                        revision: n.to_string(),
+                        spec: spec.map(|v| v.0),
+                        changed_by: String::from_utf8(by)
+                            .map_err(|_| Error::store("invalid definition author"))?,
+                        changed_at: at.into(),
+                    })
+                })
+                .collect()
+        })
+    }
+}

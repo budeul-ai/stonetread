@@ -453,9 +453,30 @@ fn news_events(at: &ThreadMoment) -> Vec<Event> {
 
     // A run is in progress: the news goes inside it, written with its id (core A10).
     if at.running_run.is_some() {
+        let has_task = at
+            .news
+            .iter()
+            .any(|n| matches!(n, ThreadNews::TaskChanged { .. }));
         let mut events: Vec<Event> = messages
             .iter()
-            .map(|message| Event::custom(wire::MESSAGE_NEWS, message_value(message)))
+            .map(|message| {
+                let event = Event::custom(wire::MESSAGE_NEWS, message_value(message));
+                // A public question accompanies TaskChanged. An answer can also
+                // be published later, without another change of task status.
+                if has_task
+                    || message
+                        .id()
+                        .as_str()
+                        .starts_with(MessageId::TASK_RESULT_PREFIX)
+                {
+                    event.with_metadata(stonetread_core::JsonObject::from_iter([(
+                        wire::STONETREAD.into(),
+                        json!({"taskMessage": true}),
+                    )]))
+                } else {
+                    event
+                }
+            })
             .collect();
         events.extend(cards);
         events.extend(task_events);

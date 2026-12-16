@@ -1,5 +1,6 @@
 //! Durable transitions for one task tree. A state change is committed by one
 //! revision check, even when delivery and registering a wait race on two workers.
+use super::TaskOptions;
 use super::board::Board;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -63,6 +64,8 @@ pub(super) struct Job {
     pub read: BTreeSet<String>,
     pub turn: u32,
     pub step_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub published: bool,
 }
 
 impl Job {
@@ -78,6 +81,7 @@ impl Job {
             read: BTreeSet::new(),
             turn: 0,
             step_keys: BTreeSet::new(),
+            published: false,
         }
     }
     pub fn reference(&self) -> RunRef {
@@ -97,6 +101,14 @@ impl Job {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Team {
+    #[serde(default)]
+    pub options: TaskOptions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<stonetread_core::Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<stonetread_core::MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_hash: Option<String>,
     pub policy: Collaboration,
     pub by: Author,
     pub jobs: BTreeMap<String, Job>,
@@ -147,6 +159,10 @@ impl Team {
             output_tokens: 0,
         };
         Self {
+            options: TaskOptions::default(),
+            background: Vec::new(),
+            source_id: None,
+            question_hash: None,
             policy,
             by: by.clone(),
             jobs: BTreeMap::from([(root.into(), Job::new(view, 0, deadline))]),
@@ -179,6 +195,7 @@ impl Team {
             Some("team exceeded its storage budget".into()),
         );
         self.receipts.clear();
+        self.background.clear();
         self.board = Board::default();
         for job in self.jobs.values_mut() {
             job.input.clear();
@@ -312,6 +329,7 @@ impl Team {
         self.resume_ready(now);
     }
     pub fn finish_turn(&mut self, id: &str, answer: String, now: i64) -> Result<()> {
+        let publish = self.options.publish_result;
         let children = self.children(id);
         let j = self.job_mut(id)?;
         let pending: Vec<_> = children
@@ -335,6 +353,7 @@ impl Team {
             j.view.status = TaskStatus::Waiting;
         } else {
             j.view.status = TaskStatus::Completed;
+            j.published = publish && j.view.parent_id.is_none() && !answer.trim().is_empty();
             j.view.result = Some(crate::limits::tool_result(answer, 65536));
         }
         self.resume_ready(now);

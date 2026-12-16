@@ -3,6 +3,7 @@
 | 동작 | 구현과 회귀 테스트 |
 |---|---|
 | 같은 대화에서 한 번에 하나의 run만 시작한다. 독립 실행의 기록은 같은 이름의 대화에서 보이지 않는다. | [예약과 병합](../design/scheduling.md) · [동시 실행](../../crates/stonetread-store/tests/contract/concurrent.rs) · [독립 실행](../../crates/stonetread-store/tests/contract/standalone.rs) |
+| 같은 대화에서 독립 Task는 병행할 수 있다. 질문과 예약, 최종 답의 공개와 완료는 각각 함께 커밋한다. 공개하지 않은 작업 기록과 다른 요청의 스트림을 분리한다. | [작업 단위](../design/task-and-run.md) · [두 저장소에서 동시 요청](../../crates/stonetread/tests/teams/conversation.rs) · [저장 경합](../../crates/stonetread-store/tests/contract/teams.rs) |
 | 실행 본문은 쓰기를 RunPort에 맡긴다. 커밋 후 응답이 유실되면 저장된 결과를 복구한다. 인계 전 워커의 쓰기는 거부한다. | [쓰기 순서](../../crates/stonetread-engine/src/writer.rs) · [응답 유실 테스트](../../crates/stonetread-engine/tests/write_check.rs) |
 | 저장된 스냅샷이 있으면 인계 시 모델과 도구 설정을 복원한다. 과거 시도의 사용량도 합산한다. | [실행 준비](../../crates/stonetread-engine/src/assemble/prepare.rs) · [인계 테스트](../../crates/stonetread-engine/tests/loop_takeovers.rs) |
 | 도구 재시도 전에 원래 승인자를 복구하고 현재 정책과 유효한 승인을 대조한다. 독립 실행의 승인은 해당 실행 범위에서만 조회한다. | [승인 규칙](../design/permissions.md) · [재시도 테스트](../../crates/stonetread-engine/tests/loop_unknown.rs) |

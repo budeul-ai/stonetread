@@ -20,10 +20,7 @@ use crate::subscribe::{Frame, Subscription};
 /// stored event and the event as compact JSON for a catch-up event.
 #[must_use]
 pub fn frame(frame: &Frame) -> String {
-    let text = match frame.payload() {
-        Some(payload) => payload.to_owned(),
-        None => crate::wire::text(&frame.event),
-    };
+    let text = frame.text();
     let data = sse::frame(&text);
     match frame.seq {
         Some(seq) => format!("id: {seq}\n{data}"),
