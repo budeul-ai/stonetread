@@ -152,7 +152,8 @@ pub enum TeamMessage<'a> {
         seq: u64,
         message: &'a crate::Message,
     },
-    /// An explicitly authorized final answer, with a server-reserved ID.
+    /// An explicitly authorized final answer. Its reserved message ID and
+    /// `taskId` metadata must identify the same task in this team.
     Answer(&'a crate::Message),
 }
 

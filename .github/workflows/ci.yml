@@ -242,6 +242,13 @@ jobs:
         if: matrix.python == '3.14'
         with:
           node-version: "22"
+      - name: Run both offline parallel Task examples
+        if: matrix.python == '3.14'
+        run: |
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin runtime-tasks
+          .venv/bin/python -I ../../examples/handbook/python/runtime-tasks.py
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
       - name: Run the installed coding skill and README examples in both SDKs
         if: matrix.python == '3.14'
         run: .venv/bin/python -I ../../scripts/check-skill.py

@@ -107,10 +107,7 @@ pub(super) async fn capture(
                 m.seq == through
                     && m.role == Role::User
                     && m.author.as_ref() == Some(&team.by)
-                    && m.visible
-                    && m.for_agent.is_none()
-                    && !m.incomplete
-                    && m.in_context
+                    && m.is_public_task_text()
             })
             .ok_or_else(|| invalid("reply_to must identify the requester's public question"))?;
         team.source_id = Some(source.message.id);
@@ -135,13 +132,7 @@ fn public_context(
         let m = row.message;
         if row.seq <= after
             || row.seq > before
-            || !m.visible
-            || !m.in_context
-            || m.for_agent.is_some()
-            || m.incomplete
-            || m.content.trim().is_empty()
-            || !m.tool_calls.is_empty()
-            || m.question_id.is_some()
+            || !m.is_public_task_text()
             || row.run_id.as_ref().is_some_and(|id| running == Some(id))
         {
             continue;

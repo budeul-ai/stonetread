@@ -199,18 +199,8 @@ pub(crate) fn team_message(
                 || record.version != 0
                 || input.role != stonetread_core::Role::User
                 || input.author.is_none()
-                || input.incomplete
-                || !input.visible
-                || !input.in_context
-                || input.for_agent.is_some()
-                || input.question_id.is_some()
                 || input.id.is_server_reserved()
-                || !input.tool_calls.is_empty()
-                || input.tool_call_id.is_some()
-                || input.activity.is_some()
-                || input.approved_by.is_some()
-                || input.allowed_by.is_some()
-                || input.content.trim().is_empty()
+                || !input.is_public_task_text()
             {
                 return Err(Error::invalid_argument("invalid public task question"));
             }
@@ -220,7 +210,7 @@ pub(crate) fn team_message(
             if record.version == 0 {
                 return Err(Error::invalid_argument("a new task has no result"));
             }
-            task_result(result)
+            task_result(&record.root, result)
         }
     }
 }
@@ -230,25 +220,25 @@ pub(crate) fn duplicate_task_message() -> Error {
 }
 
 /// Publications use the engine's reserved IDs and never carry private tool data.
-fn task_result(result: &Message) -> Result<()> {
+fn task_result(root: &str, result: &Message) -> Result<()> {
     message(result)?;
+    // A result can reserve only the message ID of this root or one of its children.
+    let task = result
+        .id
+        .as_str()
+        .strip_prefix(stonetread_core::MessageId::TASK_RESULT_PREFIX)
+        .ok_or_else(|| Error::invalid_argument("invalid public task result ID"))?;
+    let child = task
+        .strip_prefix(root)
+        .and_then(|suffix| suffix.strip_prefix('.'))
+        .is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        });
     if result.role != stonetread_core::Role::Assistant
-        || !result
-            .id
-            .as_str()
-            .starts_with(stonetread_core::MessageId::TASK_RESULT_PREFIX)
+        || (task != root && !child)
+        || result.metadata.get("taskId").and_then(|id| id.as_str()) != Some(task)
         || result.author.is_none()
-        || result.content.trim().is_empty()
-        || !result.visible
-        || !result.in_context
-        || result.incomplete
-        || result.for_agent.is_some()
-        || !result.tool_calls.is_empty()
-        || result.tool_call_id.is_some()
-        || result.question_id.is_some()
-        || result.activity.is_some()
-        || result.allowed_by.is_some()
-        || result.approved_by.is_some()
+        || !result.is_public_task_text()
     {
         return Err(Error::invalid_argument("invalid public task result"));
     }

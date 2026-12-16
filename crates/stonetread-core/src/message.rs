@@ -298,6 +298,25 @@ impl Message {
         &self.content
     }
 
+    /// A plain public turn eligible for task context. A tool result, a reply
+    /// to an input request or an activity is never an original task question.
+    /// The caller still checks the conversation, author and sequence boundary.
+    #[must_use]
+    pub fn is_public_task_text(&self) -> bool {
+        matches!(self.role, Role::User | Role::Assistant)
+            && self.visible
+            && self.in_context
+            && !self.incomplete
+            && self.for_agent.is_none()
+            && self.tool_calls.is_empty()
+            && self.tool_call_id.is_none()
+            && self.question_id.is_none()
+            && self.activity.is_none()
+            && self.approved_by.is_none()
+            && self.allowed_by.is_none()
+            && !self.content.trim().is_empty()
+    }
+
     /// Whether `agent` reads it when a model request is built: it is in context, it is not
     /// incomplete, and it is for everyone or for that agent.
     #[must_use]

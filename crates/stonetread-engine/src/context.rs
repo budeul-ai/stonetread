@@ -61,23 +61,16 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
             FrameworkMessage::CompactionSummary,
             format!("{COMPACTION_PREFIX}{}", compaction.summary),
         ));
-        if let Some(kept) = input.kept {
-            messages.push(ChatMessage::user(format!(
-                "{}{}{}",
-                mark(&kept.message),
-                answering_prefix(input, kept),
-                kept.message.content
-            )));
-        }
     }
-    // Only resolve a link to a preceding user turn already sent to this
-    // model. Never look up a hidden or compacted message by a supplied ID.
+    // The question kept verbatim after a summary is a real user turn too.
+    // Resolve links only to preceding questions actually sent to this model.
+    let kept = input.compaction.and(input.kept);
     let mut questions = HashMap::new();
     let linked = input
         .messages
         .iter()
         .any(|m| m.role == Role::Assistant && m.metadata.contains_key("replyTo"));
-    for stored in input.messages {
+    for stored in kept.into_iter().chain(input.messages) {
         let message = &stored.message;
         if !message.is_read_by(input.agent) {
             continue;

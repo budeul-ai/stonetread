@@ -83,8 +83,12 @@ async fn main() -> anyhow::Result<()> {
             .any(|m| m.text().contains("장비 두 자리 제외"))
     );
     let history = requests[3].messages();
-    assert_eq!(Some(history[3].text()), tasks[1].result.as_deref());
-    assert_eq!(Some(history[4].text()), tasks[0].result.as_deref());
+    // 모델 입력에만 원래 질문자를 표시한다. 공개 순서는 B, A다.
+    let label = format!("(reply to [{}]) ", owner.id());
+    for (message, task) in history[3..5].iter().zip(tasks.iter().rev()) {
+        let answer = task.result.as_deref().expect("completed answer");
+        assert_eq!(message.text().strip_prefix(&label), Some(answer));
+    }
     assert!(
         !history
             .iter()

@@ -188,6 +188,71 @@ pub async fn publication_commits_once_with_its_revision(h: &Harness) {
     assert_eq!(events(h, "room").await.len(), 2);
 }
 
+/// A publication cannot consume another team's reserved message ID.
+pub async fn publication_matches_the_task_and_root(h: &Harness) {
+    use stonetread_core::Message;
+    let a = h.store.team_store().unwrap();
+    assert!(
+        a.save_team(team("room", "root"), vec![], &quiet)
+            .await
+            .unwrap()
+    );
+    let next = a.team("root").await.unwrap().unwrap();
+    let public = Message::assistant("Final")
+        .author(AGENT)
+        .id("st-msg-task-root")
+        .metadata("taskId", "root");
+    // A stale or misrouted result must not reserve another task's message ID.
+    for mismatched in [
+        public
+            .clone()
+            .id("st-msg-task-other")
+            .metadata("taskId", "other"),
+        public.clone().metadata("taskId", "root.1"),
+        public
+            .clone()
+            .id("st-msg-task-root.0")
+            .metadata("taskId", "root.0"),
+        public
+            .clone()
+            .id("st-msg-task-root.xyz")
+            .metadata("taskId", "root.xyz"),
+        Message::assistant("missing link")
+            .id("st-msg-task-root")
+            .author(AGENT),
+        public
+            .clone()
+            .id("st-msg-task-rooted")
+            .metadata("taskId", "rooted"),
+    ] {
+        let error = a
+            .save_team_with_message(
+                next.clone(),
+                vec![],
+                &quiet,
+                Some(stonetread_core::TeamMessage::Answer(&mismatched)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(a.team("root").await.unwrap().unwrap().version, 1);
+        assert_eq!(super::build::messages(h, "room").await.len(), 0);
+    }
+    // A separately authorized child can publish under the same root.
+    let child = public.id("st-msg-task-root.1").metadata("taskId", "root.1");
+    assert!(
+        a.save_team_with_message(
+            next,
+            vec![],
+            &quiet,
+            Some(stonetread_core::TeamMessage::Answer(&child)),
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(super::build::messages(h, "room").await[0].message, child);
+}
+
 /// A stale attempt must fail even when another worker also changed the revision.
 pub async fn only_a_live_writer_can_retry_a_revision_conflict(h: &Harness) {
     let active = super::build::running(h, "t-1", "foreground", AGENT, Some(KIM)).await;

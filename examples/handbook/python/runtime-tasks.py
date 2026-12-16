@@ -53,7 +53,10 @@ async def main() -> None:
         assert "팀 회의 준비" in model.requests[0].messages[0].text
         assert any("장비 두 자리 제외" in m.text for m in model.requests[2].messages)
         history = [m.text for m in model.requests[-1].messages]
-        assert history[-3:-1] == [second.result, first.result]
+        # 모델 입력에만 원래 질문자를 표시한다. 공개 순서는 B, A다.
+        assert history[-3:-1] == [
+            f"(reply to [{owner}]) {task.result}" for task in (second, first)
+        ]
         assert not any("10명" in text or "장비 두 자리 제외" in text for text in history)
         print(f"Task A (소나무실) · Run {a_runs}개")
         print(f"Task B (단풍실) · Run {b_runs}개")

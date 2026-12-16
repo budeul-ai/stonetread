@@ -262,6 +262,56 @@ async fn unsuccessful_task_never_admits_dependent_input(store: Shared, clock: Cl
     model.assert_done();
 }
 
+async fn task_replies_require_an_original_public_question(store: Shared, clock: ClockOffset) {
+    let model = ScriptedProvider::new().script("quick", [Reply::text("Done")]);
+    let rt = host(store, &clock, &model, Collaboration::new()).await;
+    let t = ThreadId::generate();
+    let by = author();
+    let mut tool = Message::user("tool output").author(&by);
+    tool.tool_call_id = Some("private-call".into());
+    let last = rt
+        .append(
+            &t,
+            [
+                Message::user("Available context").author(&by),
+                Message::user("input reply")
+                    .author(&by)
+                    .question_id("pending"),
+                tool,
+                Message::user("  ").author(&by),
+            ],
+        )
+        .await
+        .unwrap();
+    for seq in 2..=last {
+        let options = TaskOptions::new().reply_to(seq);
+        assert!(
+            rt.start_task_with(&t, "quick", &by, "wrong", "Ask", options)
+                .await
+                .is_err(),
+            "sequence {seq} is not a public question"
+        );
+    }
+    assert_eq!(rt.tasks(&t).await.unwrap(), [] as [TaskSnapshot; 0]);
+    let task = rt
+        .start_task_with(
+            &t,
+            "quick",
+            &by,
+            "new",
+            "Ask",
+            TaskOptions::new().inherit_context(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
+    let text = model_input(&model, "quick", 0);
+    assert!(text.contains("Available context"));
+    assert!(!text.contains("input reply") && !text.contains("tool output"));
+    rt.shutdown().await;
+    model.assert_done();
+}
+
 async fn public_questions_and_reservations_are_atomic(store: Shared, clock: ClockOffset) {
     let model =
         ScriptedProvider::new().script("quick", [Reply::text("First"), Reply::text("Second")]);
@@ -335,6 +385,7 @@ async fn public_questions_and_reservations_are_atomic(store: Shared, clock: Cloc
 }
 
 on_both_stores!(
+    task_replies_require_an_original_public_question,
     public_questions_and_reservations_are_atomic,
     parallel_tasks_keep_their_own_turns,
     share_only_selected_results,

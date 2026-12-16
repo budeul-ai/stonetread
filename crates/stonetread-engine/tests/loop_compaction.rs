@@ -251,6 +251,55 @@ async fn keep_recent_messages_stay_as_they_are() {
 }
 
 #[tokio::test]
+async fn reply_labels_survive_for_the_question_reinserted_after_compaction() {
+    let model = ScriptedProvider::new()
+        .spec(small_window())
+        .then_text("Summary")
+        .then_text("done");
+    let policy = policy(Compaction::auto().keep_recent(2), SummaryPolicy::cut());
+    let h = Harness::agents(
+        1,
+        Parts::new(&model).agent(agent("a").context_policy(policy).build().unwrap()),
+    )
+    .await;
+    let t = thread("linked");
+    thread_of(&h, &t, 6).await;
+    h.a()
+        .engine
+        .append(
+            &t,
+            vec![
+                said("lee", "old question").id("old"),
+                said("sam", "latest question").id("kept"),
+                Message::assistant("First")
+                    .author("a")
+                    .metadata("replyTo", "kept"),
+                Message::assistant("Second")
+                    .author("a")
+                    .metadata("replyTo", "old"),
+            ],
+        )
+        .await
+        .unwrap();
+    ran(&h, ask(&t, "a")).await;
+    let requests = model.requests();
+    let conversation = texts(&requests[1]);
+    assert!(
+        conversation
+            .iter()
+            .any(|s| s == "[user:sam] latest question")
+    );
+    assert!(
+        conversation
+            .iter()
+            .any(|s| s == "(reply to [user:sam]) First"),
+        "{conversation:?}"
+    );
+    assert!(conversation.iter().any(|s| s == "Second"));
+    assert!(!conversation.iter().any(|s| s.contains("user:lee")));
+}
+
+#[tokio::test]
 async fn compaction_is_per_agent() {
     let model = ScriptedProvider::new()
         .spec(small_window())
