@@ -16,7 +16,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `app-local-toolset` | `#[toolset]`으로 이슈 조회와 종료를 묶고 승인 후 변경된 상태를 확인한다. 외부 서비스 없이 실행할 수 있다. |
 | `app-toolset-responses` | `--features openai-responses`를 추가한다. 키 없이 로컬 HTTP 서버에서 세 전송 방식으로 단위를 변환한다. [실행 명령과 요청 JSON](https://budeul-ai.github.io/stonetread/components/model-provider/#tool-groups) |
 | `store-mysql`, `operations-takeover` | [Store](../../docs/components/store.mdx)의 전용 MySQL과 `STONETREAD_HANDBOOK_MYSQL_URL`. `operations-worker`는 변수가 없으면 메모리에서 실행한다. |
-| `gemini-approval` | `GEMINI_API_KEY`를 설정하면 실제 Gemini가 임의의 슬롯을 조회한다. 승인 대기 중 Runtime을 다시 열고, 승인 후 로컬 장부에 한 번만 기록했는지와 영수증을 검증한다. 기본값은 `gemini-3.5-flash`이며 `STONETREAD_GEMINI_MODEL`로 LOW 사고 수준을 지원하는 다른 Gemini 모델 ID를 지정할 수 있다. API 비용이 발생할 수 있다. [Rust](src/bin/gemini-approval.rs) · [Python](python/gemini-approval.py) |
+| `gemini-approval` | `GEMINI_API_KEY`를 설정하면 실제 Gemini가 임의의 슬롯을 조회한다. 승인 대기 중 Runtime을 다시 열고, 승인 후 로컬 장부에 한 번만 기록했는지와 영수증을 검증한다. 기본값은 `gemini-3.5-flash-lite`이며 `STONETREAD_GEMINI_MODEL`로 함수 호출과 JSON 응답을 함께 지원하는 다른 Gemini 모델 ID를 지정할 수 있다. API 비용이 발생할 수 있다. [Rust](src/bin/gemini-approval.rs) · [Python](python/gemini-approval.py) |
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |

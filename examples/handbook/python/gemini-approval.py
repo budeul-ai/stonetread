@@ -8,7 +8,7 @@ from stonetread import Agent, Answer, MemoryStore, Message, ModelParams, Runtime
 
 
 async def main() -> None:
-    model = os.environ.get("STONETREAD_GEMINI_MODEL", "gemini-3.5-flash")
+    model = os.environ.get("STONETREAD_GEMINI_MODEL", "gemini-3.5-flash-lite")
     slot = secrets.token_hex(5)
     ledger: list[str] = []
 
@@ -24,7 +24,7 @@ async def main() -> None:
             raise ValueError("unexpected or duplicate reservation")
         receipt = secrets.token_hex(6)
         ledger.append(receipt)
-        return receipt
+        return json.dumps({"receipt": receipt})
 
     def host() -> Runtime:
         agent = Agent(
@@ -33,10 +33,20 @@ async def main() -> None:
             tools=[lookup_slot, reserve_slot],
             instructions=(
                 "Call lookup_slot once, then reserve_slot with the returned slot ID. "
-                "After reservation, return only the exact receipt. Never invent a value."
+                "Return a JSON object with the exact receipt from reserve_slot. "
+                "Do not add any prefix or invent a value."
             ),
             max_steps=5,
-            params=ModelParams(max_tokens=1024, extra={"thinkingConfig": {"thinkingLevel": "LOW"}}),
+            params=ModelParams(max_tokens=1024, extra={
+                "thinkingConfig": {"thinkingLevel": "LOW"},
+                "responseMimeType": "application/json",
+                "responseJsonSchema": {
+                    "type": "object",
+                    "properties": {"receipt": {"type": "string", "description": "12 lowercase hex digits"}},
+                    "required": ["receipt"],
+                    "additionalProperties": False,
+                },
+            }),
         )
         return Runtime(
             store=store,
@@ -66,8 +76,11 @@ async def main() -> None:
         answer = await resumed.wait()
         assert answer.outcome == "succeeded", answer.error
         assert resumed.run_id != run.run_id
-        assert len(ledger) == 1 and answer.text.strip() == ledger[0], answer.text
-        print(f"after approval: {len(ledger)} reservation, receipt {answer.text}")
+        assert len(ledger) == 1, "expected one reservation"
+        assert json.loads(answer.text) == {"receipt": ledger[0]}, (
+            f"already reserved once with receipt {ledger[0]!r}, but the model replied {answer.text!r}"
+        )
+        print(f"after approval: {len(ledger)} reservation, receipt {ledger[0]}")
 
 
 if __name__ == "__main__":

@@ -156,6 +156,51 @@ fn replay() -> ModelRequest {
 }
 
 #[tokio::test]
+async fn response_schema_and_functions_travel_together_without_rewriting_the_reply() {
+    let server = MockServer::start().await;
+    let receipt = r#"{"receipt":"0a53c21eb748"}"#;
+    endpoint()
+        .respond_with(response(&[json!({"candidates":[{
+            "content":{"parts":[{"text":receipt}]}, "finishReason":"STOP"
+        }]})]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let schema = json!({"type":"object","properties":{"receipt":{"type":"string"}},
+        "required":["receipt"],"additionalProperties":false});
+    let params = ModelParams::new()
+        .extra("responseMimeType", "application/json")
+        .extra("responseJsonSchema", schema.clone());
+    let events = provider(&server)
+        .stream(request().tools([lookup()]).params(params))
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        events,
+        [
+            ModelEvent::Text(receipt.into()),
+            ModelEvent::Finish(FinishReason::Stop)
+        ]
+    );
+    let body = server.received_requests().await.unwrap()[0]
+        .body_json::<Value>()
+        .unwrap();
+    assert_eq!(
+        body["tools"][0]["functionDeclarations"][0]["name"],
+        "lookup"
+    );
+    assert_eq!(
+        body["generationConfig"],
+        json!({
+            "responseMimeType":"application/json", "responseJsonSchema":schema,
+        })
+    );
+}
+
+#[tokio::test]
 async fn parallel_parts_and_native_ids_round_trip_without_exposing_signatures() {
     let server = MockServer::start().await;
     let parts = [

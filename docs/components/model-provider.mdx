@@ -64,7 +64,7 @@ runtime = Runtime(
 
 Gemini가 반환한 [서명](https://ai.google.dev/gemini-api/docs/thought-signatures)과 함수 호출 ID는 모델 호출 기록에 보관한다. 대화 메시지와 AG-UI에는 넣지 않는다. 저장소를 유지한 채 같은 요청자가 승인하면 새 Run에서 원래 함수 호출과 도구 결과를 순서대로 복원한다. 현재 단계에 필요한 호출 기록이 없으면 오류로 종료한다. 이전 서명은 같은 모델과 엔드포인트에서만 복원한다. 승인 대기 중에는 모델과 도구 연결을 유지하고, 호출 기록의 보존 기간을 충분히 둔다.
 
-기본 모델은 `gemini-3.5-flash`다. `STONETREAD_GEMINI_MODEL` 환경 변수에 `gemini-3.5-flash-lite` 같은 모델 ID를 지정해 예제를 실행할 수도 있다. 아래 프로그램은 임의의 슬롯을 조회하고 로컬 장부에 예약을 기록한다. 실행 중 Runtime을 다시 열고 테스트 코드가 승인을 제출한다. 승인 전에는 기록이 없고 이후 단 한 건의 영수증이 응답과 일치해야 한다.
+승인 예제의 기본 모델은 `gemini-3.5-flash-lite`다. 다른 모델로 확인하려면 `STONETREAD_GEMINI_MODEL` 환경 변수에 모델 ID를 지정한다. 아래 프로그램은 임의의 슬롯을 조회하고 로컬 장부에 예약을 기록한다. 실행 중 Runtime을 다시 열고 테스트 코드가 승인을 제출한다. 승인 전에는 기록이 없고 이후 단 한 건의 영수증이 응답과 일치해야 한다. 두 예제는 [구조화된 응답](https://aistudio.google.com/docs/structured-output?generate-content=true#structured-outputs-with-tools)을 지원하는 모델에 `responseMimeType`과 `responseJsonSchema`를 전달한다. 저장 성공 여부는 장부에서 확인하고 응답의 `receipt`를 따로 대조한다. 답변 검증 실패를 이유로 쓰기 도구를 다시 실행하지 않는다.
 
 ```sh
 cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin gemini-approval

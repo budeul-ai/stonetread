@@ -1,5 +1,5 @@
 //! Use GEMINI_API_KEY for a live test. Only a local test ledger changes.
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -23,11 +23,18 @@ async fn reserve_slot(data: Data<Arc<Ledger>>, slot_id: String) -> ToolResult<St
     if slot_id != data.slot {
         return Err(ToolError::new("unexpected slot"));
     }
-    let receipt = RunId::generate().to_string();
+    // Like the Python example, use a fresh 12-digit hexadecimal test receipt.
+    let id = RunId::generate();
+    let receipt = id
+        .as_str()
+        .rsplit('-')
+        .next()
+        .expect("UUID suffix")
+        .to_owned();
     data.receipt
         .set(receipt.clone())
         .map_err(|_| ToolError::new("already recorded"))?;
-    Ok(receipt)
+    Ok(json!({"receipt":receipt}).to_string())
 }
 
 async fn host(
@@ -39,13 +46,21 @@ async fn host(
         .model(format!("gemini:{model}"))
         .instructions(concat!(
             "Call lookup_slot once, then reserve_slot with the returned slot ID. ",
-            "After reservation, return only the exact receipt. Never invent a value."
+            "Return a JSON object with the exact receipt from reserve_slot. ",
+            "Do not add any prefix or invent a value."
         ))
         .max_steps(5)
         .params(
             ModelParams::new()
                 .max_tokens(1024)
-                .extra("thinkingConfig", json!({"thinkingLevel": "LOW"})),
+                .extra("thinkingConfig", json!({"thinkingLevel": "LOW"}))
+                .extra("responseMimeType", "application/json")
+                .extra("responseJsonSchema", json!({
+                    "type": "object",
+                    "properties": {"receipt": {"type": "string", "description": "12 lowercase hex digits"}},
+                    "required": ["receipt"],
+                    "additionalProperties": false
+                })),
         )
         .tool(lookup_slot)
         .tool(reserve_slot)
@@ -63,8 +78,8 @@ async fn host(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let model =
-        std::env::var("STONETREAD_GEMINI_MODEL").unwrap_or_else(|_| "gemini-3.5-flash".to_owned());
+    let model = std::env::var("STONETREAD_GEMINI_MODEL")
+        .unwrap_or_else(|_| "gemini-3.5-flash-lite".to_owned());
     let store = MemoryStore::new();
     let ledger = Arc::new(Ledger {
         slot: RunId::generate().to_string(),
@@ -111,8 +126,17 @@ async fn main() -> anyhow::Result<()> {
     ensure!(result.outcome == Outcome::Succeeded, "{:?}", result.outcome);
     ensure!(next.run_id != run.run_id);
     let text = result.text();
-    ensure!(ledger.receipt.get().is_some_and(|r| text.trim() == r));
-    println!("after approval: 1 reservation, receipt {text}");
+    let receipt = ledger
+        .receipt
+        .get()
+        .context("approved reservation was not recorded")?;
+    let answer: serde_json::Value = serde_json::from_str(&text)
+        .context("reservation recorded but the model reply was not JSON")?;
+    ensure!(
+        answer == json!({"receipt": receipt}),
+        "already reserved once with receipt {receipt:?}, but the model replied {text:?}"
+    );
+    println!("after approval: 1 reservation, receipt {receipt}");
     rt.shutdown().await;
     Ok(())
 }
