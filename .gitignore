@@ -1,4 +1,8 @@
 /target
+/admin/target/
+/admin/dist/
+/admin/build/
+/admin/python/*.egg-info/
 # A standalone example package builds into its own directory.
 /examples/*/target/
 **/*.rs.bk

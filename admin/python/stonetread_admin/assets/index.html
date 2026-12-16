@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="ko">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width,initial-scale=1" />
+        <title>Agent 관리 · StoneTread</title>
+        <link rel="stylesheet" href="admin.css" />
+        <script type="module" src="admin.js"></script>
+    </head>
+    <body>
+        <aside class="rail" aria-label="Agent 목록">
+            <div class="brand">
+                <svg viewBox="0 0 34 34" width="32" aria-hidden="true">
+                    <path fill="#bdd2ff" d="M2 21h10v10H2zM13 10h10v10H13zM24 0h9v9h-9z" />
+                    <path fill="#7192ff" d="M14 23h18v8H14zM25 12h7v9h-7z" /></svg
+                >StoneTread <small>ADMIN</small>
+            </div>
+            <button id="new" class="primary" hidden><b aria-hidden="true">＋</b> 새 Agent</button>
+            <label class="search"
+                ><svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="10" cy="10" r="6.5" />
+                    <path d="m15 15 6 6" /></svg
+                ><input
+                    id="search"
+                    type="search"
+                    aria-label="Agent 검색"
+                    placeholder="이름 또는 키 검색"
+            /></label>
+            <div class="rail-label">
+                Agents <span id="count"></span
+                ><button id="refresh" aria-label="목록 새로고침" title="새로고침">↻</button>
+            </div>
+            <nav id="agents" aria-label="Agent 선택"></nav>
+            <button id="more" hidden>더 보기</button>
+            <div class="identity">
+                <span id="avatar"></span>
+                <div><strong id="author"></strong><small id="rights"></small></div>
+            </div>
+        </aside>
+        <main>
+            <div class="crumb">
+                <button id="menu" aria-label="목록 열기" aria-expanded="false">☰</button
+                ><strong id="scope">Agent 관리</strong> <span>/</span> <code id="key"></code>
+            </div>
+            <section id="heading">
+                <div class="initial" aria-hidden="true" id="symbol"></div>
+                <div class="title">
+                    <h1 id="title">Agent 관리</h1>
+                    <div id="subtitle"></div>
+                </div>
+                <span id="version" class="tag" hidden></span>
+                <button
+                    id="remove"
+                    class="danger"
+                    hidden
+                    data-agent-confirm="Agent 정의를 삭제합니다"
+                >
+                    삭제
+                </button>
+            </section>
+            <nav id="tabs" aria-label="관리 메뉴">
+                <button data-tab="editor" aria-pressed="true">정의</button>
+                <button data-tab="history" hidden>변경 이력</button>
+                <button data-tab="test" hidden>테스트 실행</button>
+            </nav>
+            <div id="notice" role="status" hidden></div>
+            <section id="conflict" class="card" hidden>
+                <h2>다른 편집자가 먼저 저장했습니다</h2>
+                <p>최신 게시본과 내 초안의 차이를 확인한 후 기준 버전을 선택하세요.</p>
+                <div id="conflict-diff"></div>
+                <div class="actions">
+                    <button id="discard">최신본으로 교체</button
+                    ><button id="rebase">내 초안 유지하고 기준 갱신</button>
+                </div>
+            </section>
+            <section id="editor" class="grid" hidden>
+                <div>
+                    <div class="card codebox">
+                        <header>
+                            <strong>Agent 정의</strong><span id="dirty" hidden>변경됨</span>
+                            <select id="format" aria-label="입력 형식">
+                                <option>YAML</option>
+                                <option>JSON</option>
+                            </select>
+                            <button id="copy">복사</button>
+                        </header>
+                        <div class="code-area">
+                            <pre id="paint" aria-hidden="true"></pre>
+                            <textarea
+                                id="source"
+                                aria-label="Agent 정의 편집기"
+                                autocomplete="off"
+                                autocapitalize="off"
+                                wrap="soft"
+                                spellcheck="false"
+                            ></textarea>
+                        </div>
+                        <footer><span id="size"></span><span>UTF-8</span></footer>
+                    </div>
+                    <div id="issues" role="alert" hidden></div>
+                    <div class="actions">
+                        <span id="state" role="status"></span>
+                        <button id="check">검사</button>
+                        <button
+                            id="save"
+                            class="primary"
+                            hidden
+                            data-agent-confirm="정의를 검사하고 새 버전으로 저장합니다"
+                        >
+                            저장
+                        </button>
+                    </div>
+                    <p class="note">
+                        저장하면 다음 실행부터 적용됩니다. YAML 주석과 서식은 저장되지 않습니다.
+                    </p>
+                </div>
+                <div class="inspector">
+                    <section class="card">
+                        <h2>실행 구성</h2>
+                        <div id="summary"></div>
+                    </section>
+                    <section class="card">
+                        <h2>카탈로그</h2>
+                        <p class="note">등록된 구현과 승인 조건을 확인하세요.</p>
+                        <div id="catalog"></div>
+                    </section>
+                </div>
+            </section>
+            <section id="history" hidden>
+                <div class="bar">
+                    <label
+                        >비교 기준
+                        <select id="base"></select></label
+                    ><label
+                        >비교 대상
+                        <select id="compare"></select
+                    ></label>
+                    <button id="older" hidden>이전 이력 더 보기</button>
+                </div>
+                <div class="card">
+                    <h2>버전별 변경 사항</h2>
+                    <div id="diff"></div>
+                </div>
+                <div class="actions">
+                    <button id="restore">비교 대상을 편집기로 가져오기</button>
+                </div>
+                <p class="note">
+                    편집기에서 저장하면 새 버전이 만들어집니다. 기존 이력은 유지됩니다.
+                </p>
+            </section>
+            <section class="card" id="test" hidden>
+                <h2>게시본 테스트</h2>
+                <p>앱이 연결한 테스트 실행기로 현재 저장된 버전만 실행합니다.</p>
+                <label
+                    >메시지<textarea
+                        rows="4"
+                        id="message"
+                        placeholder="테스트 메시지를 입력하세요"
+                        maxlength="8192"
+                    ></textarea>
+                </label>
+                <div class="actions">
+                    <button
+                        id="run"
+                        class="primary"
+                        data-agent-confirm="선택한 게시본을 테스트 실행합니다"
+                    >
+                        실행
+                    </button>
+                </div>
+                <pre id="output" role="status"></pre>
+            </section>
+            <dialog id="confirm">
+                <h2 id="question"></h2>
+                <p id="detail"></p>
+                <label id="verify" hidden
+                    >Agent 키를 입력하세요<input id="confirm-key" autocomplete="off"
+                /></label>
+                <div class="actions">
+                    <button id="cancel">취소</button
+                    ><button
+                        id="accept"
+                        class="primary"
+                        data-agent-confirm="선택한 변경을 확정합니다"
+                    >
+                        확인
+                    </button>
+                </div>
+            </dialog>
+        </main>
+    </body>
+</html>
