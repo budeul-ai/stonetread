@@ -133,14 +133,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cmp ../docs/static/img/stonetread.svg python/stonetread_admin/assets/stonetread.svg
       - run: node --check python/stonetread_admin/assets/admin.js
+      - run: node --test tests/*.test.mjs
       - run: uv sync --locked --python 3.14
       - name: Check the installed ASGI package and bundled editor
         run: |
           uv build --out-dir "$RUNNER_TEMP/wheels"
           uv pip install --reinstall --no-deps "$RUNNER_TEMP"/wheels/stonetread_admin-*.whl
           .venv/bin/python -I -m pytest -q tests
-          .venv/bin/python -I -m mypy --strict python
+          .venv/bin/python -I -m mypy --strict python examples/demo.py
 
   deskhand:
     runs-on: ubuntu-latest

@@ -27,6 +27,16 @@ from stonetread import (
 __all__ = ["Access", "Admin", "WritableSource"]
 
 
+ASSETS = {
+    "index.html": "text/html",
+    "admin.js": "text/javascript",
+    "form.mjs": "text/javascript",
+    "format.mjs": "text/javascript",
+    "admin.css": "text/css",
+    "stonetread.svg": "image/svg+xml",
+}
+
+
 @runtime_checkable
 class WritableSource(AgentSource, Protocol):
     """An SDK or host-backed versioned store. Updates and deletes compare atomically.
@@ -71,11 +81,27 @@ class Rejected(Exception):
         self.code = code
 
 
+def valid_id(value: str) -> bool:
+    return 1 <= len(value) <= 128 and all(33 <= ord(c) <= 126 for c in value)
+
+
+def valid_revision(value: str) -> bool:
+    return 1 <= len(value) <= 256 and all(33 <= ord(c) <= 126 and c != '"' for c in value)
+
+
 def expected(request: Request) -> str:
-    value = request.headers.get("if-match", "")
-    if not (3 <= len(value) <= 258 and value[0] == value[-1] == '"' and '"' not in value[1:-1]):
-        raise Rejected(428, "IF_MATCH_REQUIRED")
-    return value[1:-1]
+    values = request.headers.getlist("if-match")
+    if len(values) == 1:
+        tag = values[0]
+        if tag.startswith('"') and tag.endswith('"') and valid_revision(tag[1:-1]):
+            return tag[1:-1]
+    raise Rejected(428, "IF_MATCH_REQUIRED")
+
+
+def record(key: str, row: StoredAgent, status: int = 200) -> Response:
+    if row.spec.key != key or not valid_revision(row.revision):
+        raise Rejected(503, "STORE_FAILED")
+    return JSONResponse(row.to_dict(), status, headers={"ETag": f'"{row.revision}"'})
 
 
 async def body(request: Request, limit: int = 256 * 1024) -> bytes:
@@ -88,7 +114,7 @@ async def body(request: Request, limit: int = 256 * 1024) -> bytes:
 
 
 async def draft(request: Request) -> AgentSpec:
-    media = request.headers.get("content-type", "").partition(";")[0].strip()
+    media = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if media == "application/json":
         return AgentSpec.from_json(await body(request))
     if media == "application/yaml":
@@ -110,8 +136,8 @@ class Admin:
     def __init__(
         self,
         runtime: Runtime,
-        source: AgentSource,
-        authorize: Auth,
+        source: AgentSource | None = None,
+        authorize: Auth | None = None,
         *,
         read_only: bool = False,
         protected: Sequence[str] = (),
@@ -122,6 +148,10 @@ class Admin:
     ):
         if not callable(authorize):
             raise TypeError("authorize must authenticate every request")
+        if source is None:
+            source = runtime.agent_source
+        if source is None:
+            raise ValueError("configure an agent_source before mounting the admin")
         self.runtime = runtime
         self.source = source
         self.store = source if not read_only and isinstance(source, WritableSource) else None
@@ -142,14 +172,12 @@ class Admin:
         self.router = Router(
             routes=[
                 Route("/", self.handle),
-                Route("/index.html", self.handle),
-                Route("/admin.js", self.handle),
-                Route("/format.mjs", self.handle),
-                Route("/admin.css", self.handle),
+                *(Route("/" + name, self.handle) for name in ASSETS),
                 Route("/api/context", self.handle),
                 Route("/api/agents", self.handle, methods=["GET", "POST"]),
                 Route("/api/agent", self.handle, methods=["GET", "PUT", "DELETE"]),
                 Route("/api/history", self.handle),
+                Route("/api/parse", self.handle, methods=["POST"]),
                 Route("/api/check", self.handle, methods=["POST"]),
                 Route("/api/test", self.handle, methods=["POST"]),
             ]
@@ -188,20 +216,23 @@ class Admin:
         return response
 
     async def checked(self, user: Access, spec: AgentSpec) -> CheckedAgent:
+        # Resolve no delegation target outside the read scope, even during validation.
+        if self.keys is not None and (
+            spec.key not in self.keys or any(k not in self.keys for k in spec.uses()["subagents"])
+        ):
+            raise Rejected(404, "AGENT_NOT_FOUND")
         checked = await self.runtime.check_agent(spec)
         if self.policy is not None and await resolve(self.policy(user.author, checked)) is not True:
             raise forbidden()
         return checked
 
     async def row(self, key: str) -> StoredAgent:
-        if not key:
-            raise Rejected(400)
         if self.keys is not None and key not in self.keys:
             raise Rejected(404, "AGENT_NOT_FOUND")
         row = await self.source.get(key)
         if row is None:
             raise Rejected(404, "AGENT_NOT_FOUND")
-        if row.spec.key != key:
+        if row.spec.key != key or not valid_revision(row.revision):
             raise Rejected(503, "STORE_FAILED")
         return row
 
@@ -224,6 +255,8 @@ class Admin:
             rows = list(await self.source.list(after, 21))
         else:
             raise forbidden()
+        if any(not valid_id(r.spec.key) or not valid_revision(r.revision) for r in rows):
+            raise Rejected(503, "STORE_FAILED")
         return JSONResponse(
             {
                 "items": [
@@ -241,29 +274,27 @@ class Admin:
         asset = request.url.path.rsplit("/", 1)[-1]
         if asset == "":
             asset = "index.html"
-        media = {
-            "index.html": "text/html",
-            "admin.js": "text/javascript",
-            "format.mjs": "text/javascript",
-            "admin.css": "text/css",
-        }
-        if asset not in media and headers.get("x-stonetread-admin") != "1":
+        if asset not in ASSETS and headers.get("x-stonetread-admin") != "1":
             raise forbidden()
         user = await resolve(self.auth(request))
         if (
             not isinstance(user, Access)
             or not isinstance(user.author, str)
             or not all(isinstance(grant, bool) for grant in (user.edit, user.delete, user.test))
-            or not user.author
-            or len(user.author) > 128
-            or any(not 33 <= ord(c) <= 126 for c in user.author)
+            or not valid_id(user.author)
         ):
             raise Rejected(401, "UNAUTHORIZED")
-        if asset in media:
+        if asset in ASSETS:
             return Response(
-                files(__package__).joinpath("assets", asset).read_bytes(), media_type=media[asset]
+                files(__package__).joinpath("assets", asset).read_bytes(), media_type=ASSETS[asset]
             )
-        key = request.query_params.get("key", "")
+        query = request.query_params
+        key = query.get("key", "")
+        if asset in ("agent", "history", "test"):
+            if len(query.getlist("key")) != 1 or len(query.getlist("before")) > 1:
+                raise Rejected(400)
+            if not valid_id(key):
+                raise Rejected(400, "INVALID_ID")
         method = request.method
         if asset == "context":
             writable = self.store is not None
@@ -275,30 +306,39 @@ class Admin:
                     "edit": writable and user.edit,
                     "delete": writable and user.delete,
                     "test": self.tester is not None and user.test,
-                    "protected": self.protected,
+                    "protected": self.protected if writable and user.delete else (),
                     "history": writable,
                     "catalog": catalog.inventory() if catalog else None,
                 }
             )
         if asset == "agents" and method in ("GET", "HEAD"):
-            return await self.page(request.query_params.get("after"))
+            after = query.get("after")
+            if len(query.getlist("after")) > 1:
+                raise Rejected(400)
+            if after is not None and not valid_id(after):
+                raise Rejected(400, "INVALID_ID")
+            return await self.page(after)
         if asset == "agent" and method in ("GET", "HEAD"):
-            return JSONResponse((await self.row(key)).to_dict())
+            return record(key, await self.row(key))
+        if asset == "parse":
+            # Decode the draft only. The write endpoints still recheck policy and references.
+            return JSONResponse((await draft(request)).to_dict())
         if asset == "check":
             checked = await self.checked(user, await draft(request))
             return JSONResponse({"spec": checked.spec.to_dict(), "uses": checked.uses()})
         if asset == "test":
             if self.tester is None or not user.test:
                 raise forbidden()
-            row = await self.row(key)
-            if expected(request) != row.revision:
-                raise Rejected(409, "AGENT_REVISION_CONFLICT")
+            revision = expected(request)
             try:
                 message = (await body(request, 8192)).decode().strip()
             except UnicodeDecodeError as e:
                 raise Rejected(400) from e
             if not message:
                 raise Rejected(400)
+            row = await self.row(key)
+            if revision != row.revision:
+                raise Rejected(409, "AGENT_REVISION_CONFLICT")
             await self.checked(user, row.spec)
             return JSONResponse(
                 {"revision": row.revision, "text": await self.tester(user.author, row, message)}
@@ -307,9 +347,14 @@ class Admin:
         if store is None:
             raise forbidden()
         if asset == "history":
-            if not key:
-                raise Rejected(400)
-            rows = await store.history(key, request.query_params.get("before"), 11)
+            rows = await store.history(key, query.get("before"), 11)
+            if any(
+                h.key != key
+                or (h.spec is not None and h.spec.key != key)
+                or not valid_revision(h.revision)
+                for h in rows
+            ):
+                raise Rejected(503, "STORE_FAILED")
             return JSONResponse(
                 {
                     "items": [
@@ -325,20 +370,19 @@ class Admin:
                 }
             )
         if method == "DELETE":
-            if not key:
-                raise Rejected(400)
             if not user.delete or key in self.protected:
                 raise forbidden()
             await store.delete(key, expected(request), user.author)
             return Response(status_code=204)
         if not user.edit:
             raise forbidden()
+        revision = expected(request) if method == "PUT" else ""
         spec = await draft(request)
         if method == "PUT" and key != spec.key:
             raise Rejected(400)
         checked = await self.checked(user, spec)
         if method == "POST":
             created = await store.create(checked, user.author)
-            return JSONResponse(created.to_dict(), 201)
-        updated = await store.update(checked, expected(request), user.author)
-        return JSONResponse(updated.to_dict())
+            return record(spec.key, created, 201)
+        updated = await store.update(checked, revision, user.author)
+        return record(key, updated)

@@ -4,8 +4,8 @@ import pytest
 import httpx
 from starlette.applications import Starlette
 from starlette.routing import Mount
-from stonetread import AgentDir, Catalog, MemoryStore, Runtime
-from stonetread.testing import ScriptedProvider
+from stonetread import AgentDir, Catalog, MemoryStore, Message, Runtime, Skill, tool
+from stonetread.testing import ScriptedProvider, Text
 from stonetread_admin import Access, Admin
 
 YAML = "key: notes\nmodel: local\ninstructions: first\n"
@@ -50,7 +50,7 @@ async def test_mounted_console():
             html = await c.get("index.html")
             assert html.status_code == 200 and "StoneTread" in html.text
             assert "frame-ancestors 'none'" in html.headers["content-security-policy"]
-            for asset in ["admin.js", "format.mjs", "admin.css"]:
+            for asset in ["admin.js", "format.mjs", "form.mjs", "admin.css", "stonetread.svg"]:
                 assert (await c.get(asset)).status_code == 200
             assert (await c.get("api/context")).status_code == 403
             c.headers.update({"X-StoneTread-Admin": "1", "Content-Type": "application/yaml"})
@@ -103,7 +103,7 @@ async def test_read_only(tmp_path):
         catalog=Catalog(models={"local": ("scripted", "demo")}),
         agent_source=directory,
     ) as runtime:
-        site = Admin(runtime, directory, role)
+        site = Admin(runtime, authorize=role)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=site),
             headers={"Authorization": "editor", "X-StoneTread-Admin": "1"},
@@ -150,7 +150,7 @@ async def test_application_store_and_history_pagination():
         catalog=Catalog(models={"local": ("scripted", "demo")}),
         agent_source=source,
     ) as runtime:
-        site = Admin(runtime, source, authorize, protected=["notes00"])
+        site = Admin(runtime, authorize=authorize, protected=["notes00"])
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=site),
             headers={"Authorization": "editor", "X-StoneTread-Admin": "1"},
@@ -192,3 +192,176 @@ async def test_application_store_and_history_pagination():
             assert (await client.get("api/history?key=notes00")).status_code == 403
             assert (await client.get("api/agent?key=notes01")).status_code == 200
             assert (await client.post("api/agents", json=draft)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_catalog_picker_and_code_conversion_use_the_mounted_runtime():
+    @tool(open=True)
+    def health() -> str:
+        """Service health."""
+        raise AssertionError("selection must not call tools")
+
+    def connect(request):
+        raise AssertionError("selection must not connect accounts")
+
+    catalog = Catalog(
+        models={"local": ("scripted", "offline")},
+        tools=[health],
+        connectors={"github": connect},
+        skills=[Skill("ops", "Operations", "private instructions")],
+    )
+    db = MemoryStore()
+    agents = db.agents()
+    async with Runtime(
+        store=db, agent_source=agents, model_providers=[ScriptedProvider()], catalog=catalog
+    ) as runtime:
+        site = Admin(
+            runtime, agents, role, policy=lambda author, checked: checked.spec.key != "reserved"
+        )
+        async with httpx.AsyncClient(
+            base_url="http://localhost/",
+            transport=httpx.ASGITransport(app=site),
+            headers={"X-StoneTread-Admin": "1"},
+        ) as client:
+            assert (await client.post("api/parse", content=YAML)).status_code == 401
+            assert (await client.get("stonetread.svg")).status_code == 401
+            client.headers["Authorization"] = "editor"
+            assert (await client.get("stonetread.svg")).headers["content-type"] == "image/svg+xml"
+            assert (
+                (await client.get("form.mjs")).headers["content-type"].startswith("text/javascript")
+            )
+            response = await client.get("api/context")
+            assert "private instructions" not in response.text
+            choices = response.json()["catalog"]
+            assert choices["models"]["local"]["name"] == "offline"
+            assert choices["tools"][0]["name"] == "health"
+            assert choices["skills"][0]["name"] == "ops"
+            assert choices["toolsets"] == [{"name": "github", "connector": True}]
+            headers = {"content-type": "application/yaml"}
+            assert (
+                await client.post("api/parse", content=YAML + "key: again", headers=headers)
+            ).status_code == 422
+            assert (
+                await client.post(
+                    "api/parse",
+                    content=YAML.replace("first", "{file: private.md}"),
+                    headers=headers,
+                )
+            ).status_code == 422
+            assert (
+                await client.post("api/parse", content="x" * 262145, headers=headers)
+            ).status_code == 413
+            draft = {
+                "key": "reserved",
+                "model": "local",
+                "instructions": "test",
+                "tools": [{"use": "health", "approval": True}],
+                "skills": [{"use": "ops", "preload": True}],
+                "toolsets": [{"use": "github", "account": "team", "tools": []}],
+                "metadata": {"keep": True},
+            }
+            result = await client.post("api/parse", json=draft)
+            assert result.status_code == 200
+            assert (await client.post("api/agents", json=result.json())).status_code == 403
+            assert await agents.list() == []
+            draft["key"] = "notes"
+            parsed = (await client.post("api/parse", json=draft)).json()
+            checked = (await client.post("api/check", json=draft)).json()
+            assert checked["spec"] == parsed
+            assert checked["uses"]["connections"] == {"github": "team"}
+            assert checked["uses"]["members"] == {"github": []}
+            assert checked["uses"]["preloaded_skills"] == ["ops"]
+            assert checked["uses"]["approval_required"] == ["health"]
+            assert (await client.post("api/agents", json=draft)).json()["spec"] == parsed
+
+
+@pytest.mark.asyncio
+async def test_publish_to_the_runtime_and_run_with_an_etag():
+    store = MemoryStore()
+    provider = ScriptedProvider([Text("ok")])
+    async with Runtime(
+        store=store,
+        agent_source=store.agents(),
+        model_providers=[provider],
+        catalog=Catalog(models={"local": ("scripted", "demo")}),
+    ) as runtime:
+        site = Admin(runtime, authorize=role)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=site),
+            base_url="http://test",
+            headers={
+                "Authorization": "editor",
+                "X-StoneTread-Admin": "1",
+                "Content-Type": "application/yaml",
+            },
+        ) as c:
+            created = await c.post("/api/agents", content=YAML)
+            assert created.status_code == 201
+            tag = created.headers["etag"]
+            assert tag == '"1"'
+            route = "/api/agent?key=notes"
+            for values in ([], ['""'], ['"a b"'], ['W/"1"'], [tag, tag]):
+                rejected = await c.put(
+                    route, content=YAML, headers=[("If-Match", v) for v in values]
+                )
+                assert rejected.status_code == 428
+            updated = await c.put(
+                route, content=YAML.replace("first", "published"), headers={"If-Match": tag}
+            )
+            assert updated.headers["etag"] == '"2"' == (await c.get(route)).headers["etag"]
+            assert (await c.put(route, content=YAML, headers={"If-Match": tag})).status_code == 409
+            handle = await runtime.run("discussion", "notes", messages=[Message.user("go")])
+            assert (await handle.wait()).text == "ok"
+            assert "published" in provider.requests[0].instructions
+            for query, code in [
+                ("agent", "INVALID_ARGUMENT"),
+                ("agent?key=", "INVALID_ID"),
+                ("agent?key=bad%20id", "INVALID_ID"),
+                ("agent?key=a&key=b", "INVALID_ARGUMENT"),
+                ("history?key=", "INVALID_ID"),
+                ("agents?after=bad%20key", "INVALID_ID"),
+            ]:
+                response = await c.get("/api/" + query)
+                assert response.status_code == 400
+                assert response.json()["code"] == code
+
+
+@pytest.mark.asyncio
+async def test_hidden_subagents_have_no_lookup_or_test_side_effects():
+    reads = []
+
+    class Source:
+        async def get(self, key):
+            reads.append(key)
+            return None
+
+    async with Runtime(
+        store=MemoryStore(),
+        agent_source=Source(),
+        model_providers=[ScriptedProvider()],
+        catalog=Catalog(models={"local": ("scripted", "demo")}),
+    ) as runtime:
+        site = Admin(runtime, authorize=role, keys=["notes"], protected=["private"])
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=site),
+            base_url="http://test",
+            headers={
+                "X-StoneTread-Admin": "1",
+                "Authorization": "reader",
+                "Content-Type": "application/yaml",
+            },
+        ) as client:
+            for target in ["private", "missing"]:
+                response = await client.post(
+                    "/api/check", content=YAML + f"subagents: [{{key: {target}}}]"
+                )
+                assert response.status_code == 404
+            assert (await client.post("/api/check", content=YAML)).status_code == 200
+            assert (await client.get("/api/context")).json()["protected"] == []
+            assert reads == []
+
+
+def test_admin_requires_an_explicit_or_runtime_source():
+    runtime = Runtime(store=MemoryStore(), model_providers=[ScriptedProvider()])
+    with pytest.raises(ValueError, match="agent_source"):
+        Admin(runtime, authorize=role)

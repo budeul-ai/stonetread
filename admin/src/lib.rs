@@ -77,6 +77,24 @@ pub struct Admin {
 }
 
 impl Admin {
+    /// Mount the runtime's own definitions. Built-in database and memory stores
+    /// expose writes, subject to per-request grants. A directory exposes only
+    /// the current preloaded keys. Custom sources opt in via `writable_store`.
+    pub fn from_runtime<F, Fut>(runtime: Runtime, auth: F) -> stonetread::Result<Self>
+    where
+        F: Fn(HeaderMap) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Access>> + Send + 'static,
+    {
+        let source = runtime.agent_source().ok_or_else(|| {
+            Error::invalid_argument("configure an agent_source before mounting the admin")
+        })?;
+        let backend = match source.writable_store() {
+            Some(store) => Source::Store(store),
+            None => Source::ReadOnly(source, None),
+        };
+        Ok(Self::configured(runtime, backend, auth))
+    }
+
     /// Supply the same store that the runtime uses as its agent source.
     pub fn new<F, Fut>(runtime: Runtime, store: impl AgentStore, auth: F) -> Self
     where
@@ -169,34 +187,43 @@ impl Admin {
             .route("/index.html", get(index))
             .route(
                 "/admin.css",
-                get(|| async {
-                    (
-                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                        include_str!("../python/stonetread_admin/assets/admin.css"),
-                    )
-                }),
+                get(asset(
+                    "text/css; charset=utf-8",
+                    include_str!("../python/stonetread_admin/assets/admin.css"),
+                )),
             )
             .route(
                 "/admin.js",
-                get(|| async {
-                    (
-                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                        include_str!("../python/stonetread_admin/assets/admin.js"),
-                    )
-                }),
+                get(asset(
+                    JS,
+                    include_str!("../python/stonetread_admin/assets/admin.js"),
+                )),
+            )
+            .route(
+                "/form.mjs",
+                get(asset(
+                    JS,
+                    include_str!("../python/stonetread_admin/assets/form.mjs"),
+                )),
             )
             .route(
                 "/format.mjs",
-                get(|| async {
-                    (
-                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                        include_str!("../python/stonetread_admin/assets/format.mjs"),
-                    )
-                }),
+                get(asset(
+                    JS,
+                    include_str!("../python/stonetread_admin/assets/format.mjs"),
+                )),
+            )
+            .route(
+                "/stonetread.svg",
+                get(asset(
+                    "image/svg+xml",
+                    include_str!("../python/stonetread_admin/assets/stonetread.svg"),
+                )),
             )
             .route("/api/context", get(context))
             .route("/api/agents", get(list).post(create))
             .route("/api/agent", get(read).put(update).delete(delete))
+            .route("/api/parse", post(parse))
             .route("/api/check", post(check))
             .route("/api/history", get(history))
             .route("/api/test", post(test_run))
@@ -214,6 +241,7 @@ impl Admin {
     }
 
     async fn row(&self, key: &AgentKey) -> ApiResult<StoredAgent> {
+        key.validate()?;
         let row = match &self.source {
             Source::Store(s) => s.get(key).await,
             Source::ReadOnly(s, keys) => {
@@ -229,13 +257,24 @@ impl Admin {
         }
         .map_err(|_| UNAVAILABLE)?
         .ok_or(MISSING)?;
-        if row.spec.key != *key {
+        if row.spec.key != *key || !valid_revision(&row.revision) {
             return Err(UNAVAILABLE);
         }
         Ok(row)
     }
 
     async fn validate(&self, actor: &Author, spec: AgentSpec) -> ApiResult<CheckedAgent> {
+        // Runtime validation can read subagent descriptions. Enforce this mount's
+        // visibility before the runtime gets a chance to resolve any such keys.
+        if let Source::ReadOnly(_, Some(keys)) = &self.source
+            && (keys.binary_search(&spec.key).is_err()
+                || spec
+                    .subagents
+                    .iter()
+                    .any(|child| keys.binary_search(&child.key).is_err()))
+        {
+            return Err(MISSING);
+        }
         let checked = self.runtime.check_agent(spec).await?;
         if let Some(f) = &self.policy {
             f(actor, &checked)?;
@@ -251,6 +290,7 @@ type Reply = ApiResult<Json<Value>>;
 const FORBIDDEN: ApiError = ApiError(StatusCode::FORBIDDEN, "FORBIDDEN", None);
 const MISSING: ApiError = ApiError(StatusCode::NOT_FOUND, "AGENT_NOT_FOUND", None);
 const UNAVAILABLE: ApiError = ApiError(StatusCode::SERVICE_UNAVAILABLE, "STORE_FAILED", None);
+const TOO_LARGE: ApiError = ApiError(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE", None);
 const BAD: ApiError = ApiError(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", None);
 
 impl From<AgentSpecError> for ApiError {
@@ -286,12 +326,12 @@ impl IntoResponse for ApiError {
 }
 
 async fn guard(State(app): State<Admin>, mut req: Request, next: Next) -> Response {
+    let api = req.uri().path().starts_with("/api/");
     let headers = req.headers();
     if headers
         .get("sec-fetch-site")
         .is_some_and(|v| v != "same-origin" && v != "none")
-        || (req.uri().path().starts_with("/api/")
-            && headers.get("x-stonetread-admin").is_none_or(|v| v != "1"))
+        || (api && headers.get("x-stonetread-admin").is_none_or(|v| v != "1"))
     {
         return FORBIDDEN.into_response();
     }
@@ -307,7 +347,22 @@ async fn guard(State(app): State<Admin>, mut req: Request, next: Next) -> Respon
     }
     access.test &= app.test.is_some();
     req.extensions_mut().insert(access);
-    next.run(req).await
+    let response = next.run(req).await;
+    // Axum's query and body extractors normally return plain text, including
+    // fragments of submitted data. All API errors use the same JSON envelope.
+    if api
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_none_or(|v| v != "application/json")
+    {
+        match response.status() {
+            StatusCode::BAD_REQUEST => return BAD.into_response(),
+            StatusCode::PAYLOAD_TOO_LARGE => return TOO_LARGE.into_response(),
+            _ => (),
+        }
+    }
+    response
 }
 
 async fn response_headers(req: Request, next: Next) -> Response {
@@ -337,6 +392,15 @@ async fn response_headers(req: Request, next: Next) -> Response {
     response
 }
 
+const JS: &str = "text/javascript; charset=utf-8";
+
+fn asset(
+    media: &'static str,
+    content: &'static str,
+) -> impl Fn() -> std::future::Ready<Response> + Clone {
+    move || std::future::ready(([(header::CONTENT_TYPE, media)], content).into_response())
+}
+
 async fn index(OriginalUri(uri): OriginalUri) -> Response {
     let path = uri.path();
     if path.ends_with('/') || path.ends_with("/index.html") {
@@ -352,7 +416,7 @@ async fn context(State(app): State<Admin>, Extension(user): Extension<Access>) -
         "delete": user.delete,
         "test": user.test,
         "scope": app.scope_label,
-        "protected": app.protected,
+        "protected": if user.delete {app.protected.as_slice()} else {&[]},
         "history": matches!(app.source, Source::Store(_)),
         "catalog": app.runtime.catalog().map(stonetread::Catalog::inventory)
     }))
@@ -363,6 +427,9 @@ struct Cursor {
     after: Option<AgentKey>,
 }
 async fn list(State(app): State<Admin>, Query(q): Query<Cursor>) -> Reply {
+    if let Some(after) = &q.after {
+        after.validate()?;
+    }
     let limit = PAGE as usize;
     let mut rows = match &app.source {
         Source::Store(s) => s.list(q.after.as_ref(), PAGE + 1).await?,
@@ -390,6 +457,12 @@ async fn list(State(app): State<Admin>, Query(q): Query<Cursor>) -> Reply {
             rows
         }
     };
+    if rows
+        .iter()
+        .any(|r| r.spec.key.validate().is_err() || !valid_revision(&r.revision))
+    {
+        return Err(UNAVAILABLE);
+    }
     let more = rows.len() > limit;
     rows.truncate(limit);
     let items = rows
@@ -404,8 +477,21 @@ struct Target {
     key: AgentKey,
     before: Option<String>,
 }
-async fn read(State(app): State<Admin>, Query(q): Query<Target>) -> Reply {
-    Ok(Json(json!(app.row(&q.key).await?)))
+async fn read(State(app): State<Admin>, Query(q): Query<Target>) -> ApiResult<Response> {
+    record(&q.key, app.row(&q.key).await?, StatusCode::OK)
+}
+
+// The API accepts one strong entity tag, including opaque custom store revisions.
+fn valid_revision(value: &str) -> bool {
+    (1..=256).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic() && b != b'"')
+}
+
+fn record(key: &AgentKey, row: StoredAgent, status: StatusCode) -> ApiResult<Response> {
+    if &row.spec.key != key || !valid_revision(&row.revision) {
+        return Err(UNAVAILABLE);
+    }
+    let etag = format!("\"{}\"", row.revision);
+    Ok((status, [(header::ETAG, etag)], Json(row)).into_response())
 }
 
 fn draft(headers: &HeaderMap, body: Bytes) -> ApiResult<AgentSpec> {
@@ -415,8 +501,8 @@ fn draft(headers: &HeaderMap, body: Bytes) -> ApiResult<AgentSpec> {
         .and_then(|s| s.split(';').next())
         .map(str::trim);
     Ok(match media {
-        Some("application/json") => AgentSpec::from_json(body)?,
-        Some("application/yaml") => AgentSpec::from_yaml(body)?,
+        Some(m) if m.eq_ignore_ascii_case("application/json") => AgentSpec::from_json(body)?,
+        Some(m) if m.eq_ignore_ascii_case("application/yaml") => AgentSpec::from_yaml(body)?,
         _ => {
             return Err(ApiError(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -427,16 +513,24 @@ fn draft(headers: &HeaderMap, body: Bytes) -> ApiResult<AgentSpec> {
     })
 }
 fn expected(headers: &HeaderMap) -> ApiResult<&str> {
-    headers
-        .get(header::IF_MATCH)
+    let mut values = headers.get_all(header::IF_MATCH).iter();
+    values
+        .next()
+        .filter(|_| values.next().is_none())
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix('"')?.strip_suffix('"'))
-        .filter(|v| !v.is_empty() && v.len() <= 256 && !v.contains('"'))
+        .filter(|v| valid_revision(v))
         .ok_or(ApiError(
             StatusCode::PRECONDITION_REQUIRED,
             "IF_MATCH_REQUIRED",
             None,
         ))
+}
+
+// Convert an editor draft without resolving names or running the publication policy.
+// Check, create and update always perform their own full validation.
+async fn parse(headers: HeaderMap, body: Bytes) -> ApiResult<Json<AgentSpec>> {
+    Ok(Json(draft(&headers, body)?))
 }
 
 async fn check(
@@ -453,15 +547,17 @@ async fn create(
     Extension(u): Extension<Access>,
     headers: HeaderMap,
     body: Bytes,
-) -> ApiResult<(StatusCode, Json<Value>)> {
+) -> ApiResult<Response> {
     if !u.edit {
         return Err(FORBIDDEN);
     }
     let checked = app.validate(&u.author, draft(&headers, body)?).await?;
-    Ok((
+    let key = checked.spec().key.clone();
+    record(
+        &key,
+        app.store()?.create(checked, &u.author).await?,
         StatusCode::CREATED,
-        Json(json!(app.store()?.create(checked, &u.author).await?)),
-    ))
+    )
 }
 async fn update(
     State(app): State<Admin>,
@@ -469,20 +565,22 @@ async fn update(
     Query(q): Query<Target>,
     headers: HeaderMap,
     body: Bytes,
-) -> Reply {
+) -> ApiResult<Response> {
     if !u.edit {
         return Err(FORBIDDEN);
     }
+    q.key.validate()?;
+    let revision = expected(&headers)?;
     let spec = draft(&headers, body)?;
     if spec.key != q.key {
         return Err(BAD);
     }
     let checked = app.validate(&u.author, spec).await?;
-    Ok(Json(json!(
-        app.store()?
-            .update(checked, expected(&headers)?, &u.author)
-            .await?
-    )))
+    record(
+        &q.key,
+        app.store()?.update(checked, revision, &u.author).await?,
+        StatusCode::OK,
+    )
 }
 async fn delete(
     State(app): State<Admin>,
@@ -493,16 +591,25 @@ async fn delete(
     if !u.delete || app.protected.contains(&q.key) {
         return Err(FORBIDDEN);
     }
+    q.key.validate()?;
     app.store()?
         .delete(&q.key, expected(&headers)?, &u.author)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn history(State(app): State<Admin>, Query(q): Query<Target>) -> Reply {
+    q.key.validate()?;
     let mut rows = app
         .store()?
         .history(&q.key, q.before.as_deref(), 11)
         .await?;
+    if rows.iter().any(|r| {
+        r.key != q.key
+            || r.spec.as_ref().is_some_and(|s| s.key != q.key)
+            || !valid_revision(&r.revision)
+    }) {
+        return Err(UNAVAILABLE);
+    }
     let more = rows.len() > 10;
     rows.truncate(10);
     let items = rows
@@ -522,15 +629,15 @@ async fn test_run(
     body: Bytes,
 ) -> Reply {
     let runner = app.test.as_ref().filter(|_| u.test).ok_or(FORBIDDEN)?;
+    let revision = expected(&headers)?;
     if body.len() > 8192 {
-        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE", None));
+        return Err(TOO_LARGE);
     }
     let message = std::str::from_utf8(&body).map_err(|_| BAD)?.trim();
     if message.is_empty() {
         return Err(BAD);
     }
     let row = app.row(&q.key).await?;
-    let revision = expected(&headers)?;
     if row.revision != revision {
         return Err(ApiError(
             StatusCode::CONFLICT,
