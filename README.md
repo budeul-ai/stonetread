@@ -30,6 +30,15 @@ a restart. Your app authenticates participants and decides who can approve an ac
 The Rust crate includes MySQL and the tool macros. Enable `mcp` or `openai-responses` as needed.
 [Python wheels](https://pypi.org/project/stonetread/#files) support Linux x86_64 and macOS arm64, including free-threaded CPython.
 
+## Agent definitions in the development version
+
+Load a [YAML definition](examples/handbook/fixtures/agents/devops.yaml) from disk or use the
+[HTTP examples](examples/handbook/README.md#agents) to publish, revise and run agents without restarting a worker.
+The Rust SDK and Python bindings use the same parser, catalog and execution policies.
+The optional [StoneTread Admin](admin/README.md) module mounts a bundled editor in Axum or ASGI.
+The host supplies authentication, publishing policy and an optional isolated test runner.
+These APIs are not included in the published 0.1.0 package.
+
 ## QuickStart
 
 A writer agent wants to save **“Water basil”** in the Garden notebook. StoneTread pauses

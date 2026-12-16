@@ -141,9 +141,13 @@ Rust에서 OpenTelemetry로 실행을 추적하려면 [Runtime의 OTLP 예제](.
 
 v0.1.0 이후 추가된 [도구 호출 한도](../components/agents.mdx#tool-call-limits)는 Rust의 `max_tool_calls`와 `tool_call_limit`, Python의 `max_tool_calls`와 `tool_call_limits`로 지정한다. 두 설정은 독립적이며 생략하면 해당 한도가 없다. 같은 이름의 설정은 마지막 값이 적용된다.
 
+## 런타임 Agent 정의
+
+`RuntimeBuilder::catalog`로 구현 목록을 등록하고 `agent_source`로 정의를 불러온다. `agent_resolver`와 함께 등록할 수 없다. `Runtime::check_agent`로 정적 구성을 확인하고 `CheckedAgent::uses`로 실제 대상을 검사한다. `agent_policy`로 실행 권한을 확인하고 `agent_layer`로 앱 설정을 더한다. [파일과 DB 정의](agent-definitions.md)
+
 ## ModelProvider {#model-provider}
 
-`ModelProvider`는 `Runtime`에 등록한다. `provider:model`에서 접두사가 등록된 제공자 이름이면 그 제공자에 `model`을 전달한다. 전체 이름이 제공자 이름과 같으면 해당 제공자를 선택한다. 두 규칙에 해당하지 않으면 첫 번째 제공자가 전체 문자열을 모델 이름으로 받는다. [ModelProvider](../components/model-provider.mdx) · [모델 선택 구현](../../crates/stonetread-core/src/model.rs)
+`ModelProvider`는 `Runtime`에 등록한다. `provider:model`에서 접두사가 등록된 제공자 이름이면 그 제공자에 `model`을 전달한다. 전체 이름이 제공자 이름과 같으면 해당 제공자를 선택한다. 콜론이 없는 나머지 이름은 첫 제공자로 보낸다. 등록하지 않은 접두사는 오류다. 콜론을 포함한 모델은 `ollama:qwen3:8b`처럼 제공자를 붙인다. [ModelProvider](../components/model-provider.mdx) · [모델 선택 구현](../../crates/stonetread-core/src/model.rs)
 
 OpenAI Responses는 Rust에서 `openai-responses` 기능을 켜고 `openai_responses()?`, Python에서 `openai_responses()`로 등록한다. Rust의 `OpenAiCompatible::tool_policy`로 [모델별 그룹 전송과 지연 로딩](../components/model-provider.mdx#tool-groups)을 정한다. `Runtime::builder().tokenizer(model, counter)`는 [모델별 토큰 계산](../components/context.mdx)에 사용할 `TokenCounter`를 지정한다.
 
@@ -220,7 +224,7 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | `Message` | 메시지 ID, 발신 역할, 작성자, 내용. 화면 표시 여부와 모델 입력 포함 여부는 각각 `visible`, `in_context`로 구분한다. |
 | `RunHandle` | run ID와 실행 참조. `status`는 핸들을 만들었을 때의 상태이고, `current_status()`는 최신 상태를 조회한다. 병합된 run의 `wait()`는 작업을 이어받은 run의 결과를 반환한다. |
 | `RunResult` | 마지막 완성 답변, 메시지, 사용량, 대기 중인 질문과 클라이언트 도구 호출. Rust는 `result.text()`, Python은 `result.text`로 답변을 읽는다. |
-| `Frame` | AG-UI 이벤트와 선택적 `seq`. 재접속 커서는 화면에 적용한 마지막 순번이다. |
+| `Frame` | Rust는 `text()`, `kind()`, `event()?`를 제공한다. 모르는 종류는 `None`이다. Python은 `event` 딕셔너리를 제공한다. 선택적 `seq`가 있다. 재접속 커서는 화면에 적용한 마지막 순번이다. |
 
 성공·승인 대기·취소·실패는 각각 `succeeded`, `interrupted`, `cancelled`, `failed`로 구분한다. 브라우저 도구를 요청한 run은 성공으로 끝나면서 `client_tool_calls`를 남길 수 있다. 서버 도구의 승인 답은 질문 ID로, 클라이언트 도구의 결과는 tool call ID로 제출한다. [Thread & Message](../components/messages.mdx) · [실행 결과](../components/runtime.mdx) · [브라우저의 결과 제출](../components/client-tools.mdx)
 
@@ -265,6 +269,7 @@ Python에서는 API 호출 자체가 실패하면 예외가 발생한다. **이�
 | `INVALID_ID`, `INVALID_ARGUMENT` | ID 형식, 요청 본문, 중복 등록, 범위나 설정 조합 |
 | `THREAD_NOT_FOUND`, `RUN_NOT_FOUND` | 저장소와 실행 범위. 독립 작업을 조회할 때는 루트 run ID를 사용한다. |
 | `THREAD_ARCHIVED`, `THREAD_DELETED` | 대상 대화가 새 입력을 받을 수 있는지 여부 |
+| `AGENT_ALREADY_EXISTS`, `AGENT_REVISION_CONFLICT` | 사용 또는 삭제한 키의 중복 생성, 수정·삭제 시 버전 충돌 |
 | `AGENT_NOT_FOUND`, `AGENT_SETUP_FAILED`, `SKILL_NOT_FOUND` | agent 키, resolver·context source, 선택한 스킬 |
 | `QUESTION_NOT_PENDING`, `TOOL_CALL_NOT_FOUND` | 아직 답을 기다리는 질문 또는 결과를 기다리는 도구 호출인지 여부 |
 | `ANSWER_NOT_ALLOWED`, `REMEMBER_NOT_OFFERED` | 응답 권한과 해당 질문이 제공한 기억 범위 |

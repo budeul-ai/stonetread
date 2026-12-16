@@ -18,9 +18,11 @@
 [uv 빌드와 게시](https://docs.astral.sh/uv/guides/package/) ·
 [Maturin](https://www.maturin.rs/bindings.html)
 
-### 0.1.x 변경 기준
+### 버전별 호환성 검사
 
-[API 검사](../../.github/workflows/compatibility.yml)는 PR과 main에서 `v0.1.0` 태그의 소스를 꺼내 Rust 공개 항목을 `cargo-semver-checks`로, Python 공개 모듈·재노출 이름·네이티브 스텁을 Griffe로 대조한다. 첫 태그 전에는 후보 자체로 두 도구의 실행만 검증한다. 동작과 기본값은 아래 테스트로 확인한다.
+[API 검사](../../.github/workflows/compatibility.yml)는 현재 버전 계열의 첫 태그를 기준으로 Rust 공개 항목과 Python 공개 모듈·재노출 이름·네이티브 스텁을 대조한다. 새 계열의 첫 태그가 없을 때는 PR의 공통 조상 또는 직전 커밋을 사용한다. 0.1에서 0.2.0으로 전환할 때만 [공개 타입이 변경된](../design/agent-definitions.md#migration) `stonetread-core`와 `stonetread-agui`에 실제 버전 차이를 적용한다. 다른 크레이트와 이후 0.2.x 변경은 패치 호환성을 검사한다.
+
+`admin/`은 별도 Cargo 작업 공간이자 Python 패키지다. SDK 게시 작업에 포함되지 않으며 현재는 소스 체크아웃으로 연결한다.
 
 - 패치 릴리스에서는 공개 Rust API, Python import와 스텁, 기본 기능, 최소 도구 버전과 지원 플랫폼의 호환성을 확인한다.
   호환성을 깨는 변경은 영향과 전환 방법을 정리하고 0.2.0에서 검토한다.

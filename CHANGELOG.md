@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased · 0.2.0
+
+- Mount the optional `stonetread-admin` console from [admin/](admin/README.md) in Axum or ASGI. The host provides authentication, permissions, catalog scope and optional test execution. The SDK has no dependency on the console.
+- Rust code constructing `AgentSnapshot` directly must initialize `definition_revision` and `tool_budget`. Legacy serialized snapshots can omit both. Handle `ModelError::UnknownProvider` in exhaustive matches.
+- Load YAML or JSON agent definitions through a catalog and a directory, custom source, memory or MySQL. Migration 0010 adds agent revisions. Deleted keys stay reserved.
+- Check publishing and execution policies independently. A recovered run keeps its original model, instructions and limits, and respects newly restricted tools and delegations.
+- Rust consumers must pin `ag-ui` and, if used, `ag-ui-a2ui` to `=1.0.0-alpha.4`. Read `frame.event()?` as an option, or use `frame.text()` to forward extensions. Python keeps a dictionary.
+- Add an opt-in Rust `a2ui` feature and Python `stonetread.a2ui`. Rendered activities commit with tool results.
+- Explicit provider prefixes and repeated resolver registrations are now checked. Add the provider prefix to model IDs that contain a colon.
+
 ## 0.1.0
 
 The first [Rust](https://crates.io/crates/stonetread) and [Python](https://pypi.org/project/stonetread/) release.

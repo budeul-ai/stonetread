@@ -215,7 +215,7 @@ writer = Agent(
 
 ## 모델 선택과 요청 옵션
 
-- **모델 이름.** `office:minutes-v1`은 `office`에 `minutes-v1`을 요청한다. 일반 모델 이름은 첫 번째 제공자에 보낸다. 모델 이름 전체가 등록된 제공자 이름과 같으면 그 제공자를 사용한다. `ScriptedProvider`에 `scripted`를 지정하는 방식이다.
+- **모델 이름.** `office:minutes-v1`은 `office`에 `minutes-v1`을 요청한다. 미등록 접두사는 오류다. 모델 자체에 콜론이 있으면 `ollama:qwen3:8b`처럼 제공자 이름을 붙인다. 일반 모델 이름은 첫 번째 제공자에 보낸다. 모델 이름 전체가 등록된 제공자 이름과 같으면 그 제공자를 사용한다. `ScriptedProvider`에 `scripted`를 지정하는 방식이다.
 - **컨텍스트 창.** `ModelSpec.context_window`는 입력과 출력에 사용할 수 있는 토큰 수다. Runtime이 [자동 압축](context.mdx#긴-회의와-완료된-작업의-요약-설정하기) 여부를 계산할 때 사용한다.
 - **HTTP 요청 옵션.** `ModelParams`의 `temperature`, `top_p`, `max_tokens`를 지정하면 요청에 적용한다. agent에서 지정한 값이 모델 기본값보다 우선한다. 이 예시는 모델 서버에 `temperature: 0.25`와 `max_tokens: 512`를 보낸다.
 

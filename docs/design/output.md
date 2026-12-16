@@ -487,7 +487,7 @@ StoneTread는 AG-UI Rust SDK의 요청 디코더, 이벤트 타입, 재생과 �
 | 클라이언트 `Applier` | `join`의 대화를 도는 run의 이벤트로 채우기 |
 | `EventVerifier`(`seed`, `replay`)와 클라이언트 `Verifier` | 시험의 확인 |
 | `verify`를 켠 `RunProgress` | 운영의 확인. thread마다 하나이고 알리기만 한다 |
-| `axum::extract::decode_with_warnings` | run 요청 읽기(`receive`). 경고는 `tracing`으로 |
+| `RunAgentInput::decode` | run 요청 읽기(`receive`). 경고는 `tracing`으로 |
 | `encode::sse` | 맞는 곳의 SSE frame과 keep-alive |
 
 StoneTread가 저장과 전달의 경계를 정한다. 요청에서 답·사용자 메시지·도구 결과를 분류하고, thread마다 이벤트 순번을 부여해 SSE `id:`에 기록한다. `EventTailer`와 `Subscriptions`는 저장소를 공유하는 프로세스에 재생과 실시간 전달을 제공한다. 대화 스냅숏, 따라잡기, `until_idle`, 종료 이벤트는 이 구독 계층에서 구성한다.
