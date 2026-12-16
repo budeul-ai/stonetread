@@ -65,6 +65,7 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         agent_source=agents,
         agent_layer=project,
     ) as rt:
+        assert rt.agent_source is agents
         checked = await rt.check_agent(AgentSpec.from_yaml(BASE))
         assert checked.uses()["model"]["name"] == "local"
         one = await agents.create(checked, by="editor")

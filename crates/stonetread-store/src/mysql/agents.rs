@@ -2,6 +2,7 @@
 use super::{MysqlStore, Res, store_failed};
 use crate::agents::{next, page, revision};
 use sqlx::types::Json;
+use std::sync::Arc;
 use stonetread_core::{
     AgentKey, Author, Error, Result, StoreFuture,
     definition::{
@@ -118,6 +119,10 @@ impl MysqlAgents {
     }
 }
 impl AgentSource for MysqlAgents {
+    fn writable_store(&self) -> Option<Arc<dyn AgentStore>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
         Box::pin(async move {
             key.validate()?;

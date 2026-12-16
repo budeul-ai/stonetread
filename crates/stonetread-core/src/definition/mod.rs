@@ -33,6 +33,12 @@ pub trait AgentSource: Send + Sync + 'static {
     fn preloaded(&self) -> Vec<StoredAgent> {
         Vec::new()
     }
+
+    /// Opt in to versioned administration of the same definitions. The default
+    /// exposes no write capability, including for read-only source wrappers.
+    fn writable_store(&self) -> Option<Arc<dyn AgentStore>> {
+        None
+    }
 }
 
 impl<S: AgentSource + ?Sized> AgentSource for Arc<S> {
@@ -41,6 +47,9 @@ impl<S: AgentSource + ?Sized> AgentSource for Arc<S> {
     }
     fn preloaded(&self) -> Vec<StoredAgent> {
         (**self).preloaded()
+    }
+    fn writable_store(&self) -> Option<Arc<dyn AgentStore>> {
+        (**self).writable_store()
     }
 }
 

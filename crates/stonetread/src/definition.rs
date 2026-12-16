@@ -321,6 +321,13 @@ impl Runtime {
             .await
             .map(|(checked, _)| checked)
     }
+    /// The source used to resolve dynamic agents, if configured. Hosts can
+    /// mount administration without maintaining a second source or connection.
+    #[must_use]
+    pub fn agent_source(&self) -> Option<Arc<dyn AgentSource>> {
+        self.definitions()?.config.source.clone()
+    }
+
     #[must_use]
     pub fn catalog(&self) -> Option<&Catalog> {
         self.definitions()?.config.catalog.as_ref()

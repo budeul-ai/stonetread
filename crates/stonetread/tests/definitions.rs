@@ -63,7 +63,9 @@ fn strict_input_and_errors() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn lifecycle(store: impl AgentStore + Clone, reader: impl AgentSource) -> anyhow::Result<()> {
+async fn test_runtime(
+    reader: impl AgentSource,
+) -> anyhow::Result<(Runtime, MemoryStore, ScriptedProvider)> {
     let model = ScriptedProvider::new()
         .then_text("first")
         .then_text("second");
@@ -78,10 +80,21 @@ async fn lifecycle(store: impl AgentStore + Clone, reader: impl AgentSource) -> 
         })
         .build()
         .await?;
+    Ok((rt, runtime_store, model))
+}
+
+async fn lifecycle(store: impl AgentStore, reader: impl AgentSource) -> anyhow::Result<()> {
+    let (rt, runtime_store, model) = test_runtime(reader).await?;
     let key = AgentKey::from("devops");
     let editor = Author::user("editor");
     let v1 = rt.check_agent(spec("original")).await?;
-    let one = store.create(v1.clone(), &editor).await?;
+    // Admin discovers the exact source bound to this runtime, including across pools.
+    let mounted = rt
+        .agent_source()
+        .expect("runtime agent source")
+        .writable_store()
+        .expect("writable built-in store");
+    let one = mounted.create(v1.clone(), &editor).await?;
     assert_eq!(
         store
             .create(v1.clone(), &editor)
@@ -110,10 +123,9 @@ async fn lifecycle(store: impl AgentStore + Clone, reader: impl AgentSource) -> 
             .expect("found")
     );
     let v2 = rt.check_agent(spec("updated")).await?;
-    let peer = store.clone();
     let (a, b) = tokio::join!(
         store.update(v2.clone(), "1", &editor),
-        peer.update(v2, "1", &editor)
+        mounted.update(v2, "1", &editor)
     );
     let (Ok(next), Err(stale)) = (if a.is_ok() { (a, b) } else { (b, a) }) else {
         panic!("exactly one writer")
@@ -163,7 +175,7 @@ async fn lifecycle(store: impl AgentStore + Clone, reader: impl AgentSource) -> 
 #[tokio::test]
 async fn memory_lifecycle() -> anyhow::Result<()> {
     let store = MemoryStore::new();
-    Box::pin(lifecycle(store.agents(), store.clone().agents())).await
+    Box::pin(lifecycle(store.agents(), Arc::new(store.clone().agents()))).await
 }
 #[tokio::test]
 async fn mysql_lifecycle() -> anyhow::Result<()> {

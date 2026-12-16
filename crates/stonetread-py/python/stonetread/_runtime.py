@@ -892,6 +892,12 @@ class Runtime:
         return await self._rt().dispatch_handle(thread, message_id)
 
     @property
+    def agent_source(self) -> AgentSource | None:
+        """The same source used for dynamic agent resolution, if configured."""
+        source: AgentSource | None = self._config.get("agent_source")
+        return source
+
+    @property
     def catalog(self) -> Catalog | None:
         value: Catalog | None = self._config.get("catalog")
         return value
