@@ -14,7 +14,7 @@
 | 기본 제외 4건 | 성능 비교 2건과 별도 MySQL의 쓰기 권한 전환 1건은 따로 실행해 통과했다. 기존 `testing.rs`의 설명용 코드 블록 1건은 `ignore`로 남아 있다. |
 | AG-UI | HTTP/SSE 17개 시나리오와 JS 스트림 재생 276건 통과 |
 | Python | 3.14.2, 3.14.2t, 3.15.3, 3.15.3t 각각 wheel 테스트 487건 통과. mypy 71개 파일과 stubtest 통과 |
-| `stonetread-admin` | Rust 라우터 3건, Python 어댑터 및 브라우저 서식 변환 10건. SDK로 재파싱해 여러 줄 지침과 빈 도구 선택의 의미가 보존되는지 확인했다. |
+| `stonetread-admin` | Rust 라우터 8건, Python 어댑터·실행 예제·서식 변환 15건, 폼 선택 규칙 5건 통과. SDK로 재파싱해 여러 줄 지침과 빈 도구 선택의 의미가 보존되는지 확인했다. |
 | 로컬 메신저 | 루트 서버 34건, 연동 예제 22건 통과. 연동 예제는 전용 DB가 필요한 테스트까지 실행했다. |
 | 웹 | 41개 파일의 175건과 프로덕션 빌드 통과 |
 | 문서와 정적 검사 | Docusaurus, rustdoc, Rust 형식·Clippy, 기본 기능 제외 빌드 검사, cargo-deny 통과. 중복 의존성 경고가 있다. |
@@ -49,6 +49,10 @@
 관련 테스트는 [Agent 정의](../../crates/stonetread/tests/definitions.rs), [모델 선택](../../crates/stonetread/tests/runtime.rs), [워커 인계](../../crates/stonetread-engine/tests/loop_takeovers.rs), [화면 복원](../../crates/stonetread/tests/a2ui.rs), [DB 업그레이드](../../crates/stonetread-store/tests/mysql_upgrade.rs), [Python](../../crates/stonetread-py/tests/test_definitions.py)에 있다.
 
 ## 선택형 관리 화면 검증
+
+- Python 관리 API로 등록한 정의를 같은 MySQL에 연결한 Rust 서버가 읽었다. 두 API가 같은 `ETag`로 경쟁한 10쌍의 수정에서 10건만 성공했다. 이전 버전을 지정한 테스트 요청 10건은 실행 전에 거절됐다. 한 대화에서 실행한 Python Run 11건과 격리한 Rust 테스트 11건은 해당 게시본의 지침을 사용했다.
+- 잘못된 키, 중복 키 쿼리, 잘못된 버전 헤더와 크기를 초과한 요청에 두 어댑터가 같은 상태 코드와 JSON 오류를 반환했다. 제한된 읽기 범위 밖의 하위 에이전트는 검증 단계에서도 조회하지 않는다.
+- 폼에서 여러 도구와 스킬을 고른 뒤 YAML·JSON을 편집하고 다시 폼으로 돌아왔다. 승인, 연결 ID, 빈 허용 목록, 추가 메타데이터와 호출 한도가 보존됐다.
 
 - Rust가 제공하는 관리 화면에서 같은 게시본을 두 탭에서 수정했다. 한 탭이 v2를 저장하자 다른 탭은 충돌을 알리고 초안을 보존했다. 변경을 합쳐 v3로 저장한 뒤 v2를 편집기로 가져와 v4로 저장했다. 격리된 실행기에 v4의 지침이 전달됐다.
 - 삭제 전에는 키를 정확히 입력해야 한다. 보호한 키는 직접 삭제 API를 호출해도 거절된다. 저장한 키는 삭제 후에도 재사용하지 않는다.

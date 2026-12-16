@@ -2,6 +2,7 @@
 
 ## Unreleased · 0.2.0
 
+- Use `Admin::from_runtime(runtime, authenticate)` in Rust or `Admin(runtime, authorize=authenticate)` in Python to share the configured definition source and catalog. The API returns a revision ETag for conditional updates, deletes and preview runs.
 - Mount the optional `stonetread-admin` console from [admin/](admin/README.md) in Axum or ASGI. The host provides authentication, permissions, catalog scope and optional test execution. The SDK has no dependency on the console.
 - Rust code constructing `AgentSnapshot` directly must initialize `definition_revision` and `tool_budget`. Legacy serialized snapshots can omit both. Handle `ModelError::UnknownProvider` in exhaustive matches.
 - Load YAML or JSON agent definitions through a catalog and a directory, custom source, memory or MySQL. Migration 0010 adds agent revisions. Deleted keys stay reserved.

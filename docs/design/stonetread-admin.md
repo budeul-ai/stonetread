@@ -9,9 +9,19 @@ description: 선택 모듈 stonetread-admin을 Rust 또는 Python 앱에 연결�
 
 앱 운영자가 도구를 고르고 지침을 수정해 다음 실행에 반영하는 화면이다. 앱 개발자는 기존 서버에 경로 하나를 연결하고, 누가 어떤 정의를 보고 바꾸는지 결정한다. 설치하지 않은 앱에는 관리자 경로가 생기지 않는다.
 
-![검증한 YAML, 연결 계정, 추가 승인 범위를 한 화면에서 확인하는 관리 화면](./stonetread-admin.png)
+![런타임에 등록한 모델과 도구, 스킬과 연결 범위를 선택하는 에이전트 설정 폼](./stonetread-admin.png)
 
 위 예시는 모의 모델과 합성 데이터로 실행한 화면이다. 저장한 게시본을 테스트하는 탭은 앱에서 실행기를 연결하고 권한을 부여하면 표시된다.
+
+## 로컬 예제
+
+저장소 루트에서 실행하고 [로컬 관리 화면](http://127.0.0.1:8788/admin/)을 연다.
+
+```sh
+uv run --locked --project admin admin/examples/demo.py
+```
+
+**설정**에서 모델과 도구를 선택하고 **YAML / JSON**에서 같은 초안을 확인한다. 저장 후 **테스트 실행**을 열면 모의 모델이 실제로 받은 도구 이름과 지침이 표시된다. 예제는 로컬 사용자에게 편집 권한을 부여하며 종료하면 데이터가 사라진다. 합성 데이터로만 사용한다. 운영 앱은 자체 인증을 연결한다.
 
 ## 패키지와 책임
 
@@ -26,11 +36,11 @@ description: 선택 모듈 stonetread-admin을 Rust 또는 Python 앱에 연결�
 
 ## 연결 방법
 
-런타임을 만들 때 등록한 `agents = store.agents()`와 같은 저장소를 전달한다. 파일 소스나 앱이 구현한 조회 전용 소스는 편집을 허용하지 않는다. 앱은 세션을 확인해 작성자 ID와 작업 권한을 돌려준다. 인증 실패 시 두 언어 모두 `None`을 반환한다.
+런타임을 만들 때 `store.agents()`를 `agent_source`로 등록한다. 관리 모듈이 런타임에서 같은 정의 저장소와 카탈로그를 가져온다. 파일 소스나 앱이 구현한 조회 전용 소스는 편집을 허용하지 않는다. 앱은 세션을 확인해 작성자 ID와 작업 권한을 돌려준다. 인증 실패 시 두 언어 모두 `None`을 반환한다.
 
 ```rust
 // authenticate는 앱의 세션을 검증하고 Option<Access>를 반환하는 async 함수다.
-let admin = Admin::new(runtime.clone(), agents, authenticate)
+let admin = Admin::from_runtime(runtime.clone(), authenticate)?
     .protect(["support".into()]);
 let app = axum::Router::new().nest("/admin", admin.router());
 ```
@@ -39,10 +49,20 @@ let app = axum::Router::new().nest("/admin", admin.router());
 # authorize는 앱의 세션을 검증하고 Access 또는 None을 반환한다.
 from stonetread_admin import Admin
 
-app.mount("/admin", Admin(runtime, agents, authorize, protected=["support"]))
+app.mount("/admin", Admin(runtime, authorize=authorize, protected=["support"]))
 ```
 
 마운트한 앱에서 `/admin/index.html`을 연다. 운영·개발 환경과 프로젝트를 구별하려면 Rust의 `.scope_label(...)` 또는 Python의 `scope_label=...`로 표시할 이름을 전달한다. 이 값은 권한에 영향을 주지 않는다. Rust의 `Access::read(author).edit()`와 Python의 `Access(author, edit=True)`는 조회와 편집을 허용한다. 삭제와 테스트 권한은 기본값이 꺼져 있다. 읽기 전용은 Rust의 `Admin::directory` 또는 `Admin::read_only`, Python의 `Admin(..., read_only=True)`로 연결한다.
+
+메모리와 MySQL의 내장 정의 저장소는 버전 쓰기를 지원한다. Rust의 사용자 정의 소스는 `AgentSource::writable_store()`를 구현하거나 기존 `Admin::new(runtime, store, authenticate)`로 직접 연결한다. Python에서 `source`를 생략하면 `runtime.agent_source`가 사용된다. 정의 소스가 없으면 별도 저장소를 임의로 만들지 않고 설정 오류를 반환한다.
+
+## 등록 목록과 실행 권한
+
+- **모델**은 앱이 `Catalog`에 등록한 별칭을 조회한다. 직접 입력한 제공자와 모델 이름도 런타임 및 앱 정책이 검사한다.
+- **도구와 스킬**은 이름과 설명, 그룹에 포함된 도구, 추가 승인 및 미리 읽기 설정을 확인한다. 개별 정적 Agent에만 연결한 구현은 선택 목록에 공개되지 않는다.
+- **도구 모음**은 공유 연결과 사용자별 커넥터를 구분한다. 목록을 조회하거나 초안을 검사할 때 원격 서버에 접속하지 않는다. 연결 ID와 허용할 도구 이름을 지정할 수 있다. `tools`를 생략하면 앱이 허용한 범위를 쓰고 `tools: []`는 아무 도구도 허용하지 않는다.
+- **하위 에이전트**는 현재 관리 범위의 정의 목록에서 선택한다. 키를 명시한 읽기 전용 소스에서는 참조 대상을 조회하기 전에 동일한 범위 검사를 적용한다.
+- **실행 시점**에 원래 요청자의 권한과 연결을 확인한다. 편집자가 게시할 수 있는 권한과 대화 참여자의 실행 권한은 별개다.
 
 ## 화면과 서버 간 계약
 
@@ -53,6 +73,7 @@ app.mount("/admin", Admin(runtime, agents, authorize, protected=["support"]))
 | `GET /api/context` | 작업별 권한, 삭제 보호 키, 현재 카탈로그 |
 | `GET /api/agents?after=KEY` | 키 순서로 한 번에 최대 20개. 검색은 지금까지 불러온 항목을 대상으로 한다. |
 | `GET /api/agent?key=KEY` | 현재 정의와 버전 |
+| `POST /api/parse` | SDK로 원문 형식과 필드를 검사해 폼에 필요한 정의를 반환한다. 참조 해석과 게시 권한 검사는 수행하지 않는다. |
 | `POST /api/check` | 저장 없이 형식, 참조와 앱 정책을 검사한 결과 |
 | `POST /api/agents` | 새 키로 정의 등록 |
 | `PUT /api/agent?key=KEY` | `If-Match`가 일치하는 게시본 수정 |
@@ -60,12 +81,14 @@ app.mount("/admin", Admin(runtime, agents, authorize, protected=["support"]))
 | `GET /api/history?key=KEY&before=REV` | 최신순 이력과 작성자, 시각. 최대 10개 |
 | `POST /api/test?key=KEY` | `If-Match`가 일치하는 게시본과 최대 8 KiB의 메시지를 앱이 연결한 실행기에 전달 |
 
-권한 부족은 403, 요청 버전 누락은 428, 버전 충돌과 키 중복은 409다. 입력을 고쳐야 하는 경우 422와 함께 필드별 오류를 반환한다. 앱 사용자에게 제공할 공개 Agent 등록 API는 별도 인증과 저장 정책으로 구성할 수 있다. [HTTP 예제](agent-definitions.md#try-it)를 참고한다.
+단일 정의의 등록·조회·수정 응답에는 따옴표를 포함한 `ETag`가 있다. 이후 수정·삭제·테스트 요청의 `If-Match`에 그대로 보낸다. 사용자 정의 저장소의 버전 값은 공백과 큰따옴표를 제외한 출력 가능한 ASCII 문자 1~256개다.
+
+잘못된 키와 중복 쿼리 매개변수는 400, 권한 부족은 403, 요청 버전 누락과 잘못된 헤더는 428, 버전 충돌과 키 중복은 409다. 입력을 고쳐야 하는 경우 422와 함께 필드별 오류를 반환한다. 앱 사용자에게 제공할 공개 Agent 등록 API는 별도 인증과 저장 정책으로 구성할 수 있다. [HTTP 예제](agent-definitions.md#try-it)를 참고한다.
 
 ## 사용 흐름
 
 1. **찾기** — 이름이나 키로 조회한다. 목록은 표시 이름, 키와 버전을 보여 준다. 연결한 저장소에 읽기 권한이 있는 사용자만 들어온다.
-2. **작성** — 새 정의를 만들거나 저장된 정의를 연다. YAML과 JSON을 입력할 수 있다. 작성 중인 원문은 브라우저 메모리에만 둔다. 서버 파일을 읽는 `instructions.file`은 웹 입력에서 거절한다.
+2. **작성** — 새 정의를 만들거나 저장된 정의를 연다. 폼에서 선택해 입력하거나 YAML·JSON을 직접 수정한다. 폼에서 다루지 않는 메타데이터와 도구별 호출 한도도 보존한다. 작성 중인 원문은 브라우저 메모리에만 둔다. 서버 파일을 읽는 `instructions.file`은 웹 입력에서 거절한다.
 3. **검사** — 파싱한 뒤 모델 별칭, 그룹과 Skill에서 파생된 실제 도구, 커넥터와 승인 요구를 확인한다. 원격 연결이나 모델 호출은 발생하지 않는다. 검사만으로 편집 권한을 획득하지 않는다.
 4. **저장** — 현재 원문을 서버에서 다시 검사한다. 앱 정책과 버전 비교를 모두 통과하면 현재 정의와 이력을 함께 저장한다. 서버가 정한 작성자를 쓴다. DB에는 정규화한 JSON을 보관한다. YAML의 주석과 서식은 보존되지 않는다.
 5. **충돌 해결** — 409를 받으면 초안을 유지하고 최신본과 비교한다. 최신 버전을 확인한 사용자가 직접 병합한 뒤 다시 저장한다. 자동 덮어쓰기는 없다.
