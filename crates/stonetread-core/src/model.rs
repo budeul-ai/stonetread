@@ -494,6 +494,9 @@ pub enum ModelError {
     /// No registered provider serves the model.
     #[error("no provider serves the model `{0}`")]
     UnknownModel(String),
+    /// An explicit provider prefix must never fall back to another provider.
+    #[error("unknown model provider {0}")]
+    UnknownProvider(String),
     /// The provider is not set up.
     #[error("the model provider is not configured: {0}")]
     Config(String),
@@ -531,7 +534,11 @@ impl ModelError {
                         )
             }
             Self::Transport(_) => true,
-            Self::Protocol(_) | Self::UnknownModel(_) | Self::Config(_) | Self::Other(_) => false,
+            Self::Protocol(_)
+            | Self::UnknownModel(_)
+            | Self::UnknownProvider(_)
+            | Self::Config(_)
+            | Self::Other(_) => false,
         }
     }
 
@@ -546,6 +553,7 @@ impl ModelError {
             Self::Transport(_) => "model_unreachable",
             Self::Protocol(_) => "model_protocol_error",
             Self::UnknownModel(_) => "model_not_registered",
+            Self::UnknownProvider(_) => "unknown_provider",
             Self::Config(_) => "model_not_configured",
             Self::Other(_) => "model_failed",
         }
@@ -766,10 +774,12 @@ impl ModelRegistry {
                 .iter()
                 .find(|provider| provider.name() == wanted)
         };
-        let (provider, model) = if let Some((provider, model)) = name
-            .split_once(':')
-            .and_then(|(prefix, model)| named(prefix).map(|provider| (provider, model)))
-        {
+        let (provider, model) = if let Some((prefix, model)) = name.split_once(':') {
+            let provider =
+                named(prefix).ok_or_else(|| ModelError::UnknownProvider(prefix.to_owned()))?;
+            if model.trim().is_empty() {
+                return Err(ModelError::UnknownModel(name.to_owned()));
+            }
             (provider, model)
         } else if let Some(provider) = named(name) {
             (provider, name)
@@ -855,8 +865,11 @@ mod tests {
         let resolved = registry().resolve("qwen3.6-flash").unwrap();
         assert_eq!(resolved.provider.name(), "qwen");
         assert_eq!(resolved.model, "qwen3.6-flash");
-        // A colon whose prefix is not a provider is part of the model's name.
-        let resolved = registry().resolve("llama3:8b").unwrap();
+        assert!(matches!(
+            registry().resolve("llama3:8b"),
+            Err(ModelError::UnknownProvider(_))
+        ));
+        let resolved = registry().resolve("qwen:llama3:8b").unwrap();
         assert_eq!(resolved.provider.name(), "qwen");
         assert_eq!(resolved.model, "llama3:8b");
         assert!(matches!(

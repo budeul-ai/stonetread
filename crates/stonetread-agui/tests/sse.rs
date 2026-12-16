@@ -63,7 +63,7 @@ async fn h1_a_frame_is_an_id_line_and_the_librarys_data_frame() {
     let frames = until(&mut subscription, log.head().await).await;
     let content = frames
         .iter()
-        .find(|frame| frame.event.event_type().as_str() == "TEXT_MESSAGE_CONTENT")
+        .find(|frame| frame.known_event().event_type().as_str() == "TEXT_MESSAGE_CONTENT")
         .unwrap();
     let seq = content.seq.unwrap();
     let stored = log

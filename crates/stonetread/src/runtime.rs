@@ -30,6 +30,7 @@ pub struct Runtime {
 
 /// What every clone of a Runtime shares.
 pub(crate) struct Inner {
+    definitions: Option<Arc<crate::definition::Definitions>>,
     engine: Engine,
     /// The raw store: the output part and the reads here use it; the engine writes through
     /// `Waking`.
@@ -49,8 +50,10 @@ impl Inner {
         store: Arc<dyn Store>,
         subscriptions: Subscriptions,
         tailer: EventTailer,
+        definitions: Option<Arc<crate::definition::Definitions>>,
     ) -> Self {
         Self {
+            definitions,
             engine,
             store,
             subscriptions,
@@ -136,6 +139,9 @@ impl Runtime {
         RuntimeBuilder::new()
     }
 
+    pub(crate) fn definitions(&self) -> Option<&crate::definition::Definitions> {
+        self.inner.definitions.as_deref()
+    }
     pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
         Self { inner }
     }

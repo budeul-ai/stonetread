@@ -32,7 +32,7 @@ async fn main() -> stonetread::Result<()> {
             .await?;
         let mut pieces = Vec::new();
         while let Some(frame) = stream.next().await {
-            if let Event::TextMessageContent(content) = frame?.event {
+            if let Some(Event::TextMessageContent(content)) = frame?.event()? {
                 pieces.push(content.delta.chars().count());
             }
         }

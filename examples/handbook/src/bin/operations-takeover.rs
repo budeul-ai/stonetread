@@ -36,7 +36,7 @@ async fn first_pod(thread: &ThreadId) -> anyhow::Result<()> {
         )
         .await?;
     while let Some(frame) = events.next().await {
-        if matches!(frame?.event, Event::TextMessageContent(_)) {
+        if matches!(frame?.event()?, Some(Event::TextMessageContent(_))) {
             // 이 자식 프로세스만 shutdown 없이 종료해 pod의 갑작스러운 소실을 재현한다.
             process::exit(0);
         }

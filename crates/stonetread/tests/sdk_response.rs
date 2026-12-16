@@ -190,7 +190,7 @@ async fn stored_post_receipts_follow_absorption_and_survive_another_connection()
         let mut events = Vec::new();
         within("durable receipt replay", async {
             while let Some(frame) = replay.next().await {
-                events.push(frame.unwrap().event);
+                events.push(frame.unwrap().known_event());
             }
         })
         .await;
@@ -250,7 +250,7 @@ async fn a_post_resuming_two_agents_keeps_both_new_interrupts() -> anyhow::Resul
     let mut ids = Vec::new();
     within("both carriers", async {
         while let Some(frame) = stream.next().await {
-            match frame.unwrap().event {
+            match frame.unwrap().known_event() {
                 agui::Event::RunFinished(end) => {
                     let Some(ag_ui::RunOutcome::Interrupt { interrupts }) = end.outcome else {
                         panic!("expected two interrupts, got {end:?}");
@@ -317,7 +317,7 @@ async fn replay_after_pruning_restores_only_the_requested_runs_material() -> any
     let mut snapshot = None;
     let mut success = false;
     while let Some(frame) = replay.next().await {
-        match frame?.event {
+        match frame?.known_event() {
             agui::Event::MessagesSnapshot(value) => snapshot = Some(value.messages),
             agui::Event::RunFinished(value) => {
                 success = matches!(value.outcome, Some(ag_ui::RunOutcome::Success));

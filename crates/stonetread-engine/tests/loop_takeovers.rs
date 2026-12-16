@@ -854,3 +854,45 @@ async fn takeover_restores_a_committed_guarded_read_without_a_tool_binding(backe
     assert_eq!(calls[1].status, ToolCallStatus::Succeeded);
     assert_empty(&h.questions(&t).await);
 }
+
+crate::both!(takeover_does_not_restore_revoked_delegation_or_expand_call_limits);
+async fn takeover_does_not_restore_revoked_delegation_or_expand_call_limits(backend: Backend) {
+    use stonetread_core::Subagent;
+    let (tool, calls) = counting("search");
+    let model = ScriptedProvider::new()
+        .then(Reply::call("search", json!({})).and_call("search", json!({})))
+        .then_text("done");
+    let original = agent("a")
+        .tool(tool.clone())
+        .tool_call_limit("search", 1)
+        .subagent(Subagent::new("b").description("review"))
+        .build()
+        .unwrap();
+    let resolver = TestResolver::with(vec![original, agent("b").build().unwrap()]);
+    let Some(h) =
+        Harness::agents_on(backend, 2, Parts::new(&model).resolver(resolver.clone())).await
+    else {
+        return;
+    };
+    let pause = Hold::new();
+    h.a()
+        .store
+        .fault_next("prepare_run", Fault::HoldReply(pause.clone()));
+    let run = h.a().engine.run(ask(&thread("t"), "a")).await.unwrap();
+    pause.entered().await;
+    assert!(h.run(&run.run_ref()).await.agent_snapshot.is_some());
+    resolver.set(vec![
+        agent("a")
+            .tool(tool)
+            .tool_call_limit("search", 2)
+            .build()
+            .unwrap(),
+        agent("b").build().unwrap(),
+    ]);
+    take_over(&h, 0, 1).await;
+    pause.release();
+    assert_eq!(run.wait().await.unwrap().text(), "done");
+    let req = model.requests();
+    assert!(!req[0].tool_names().contains(&"delegate_task"));
+    assert_eq!(calls.get(), 1);
+}

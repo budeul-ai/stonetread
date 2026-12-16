@@ -5,6 +5,7 @@ const c = checker("r04 message without a run");
 const threadId = await scenario("quiet");
 const b = new ThreadAgent({ threadId, user: "user:2" });
 b.follow();
+await until("B has joined", () => b.events.some((e) => e.type === "RUN_FINISHED"));
 const a = new ThreadAgent({ threadId, initialMessages: [{ id: "u1", role: "user", content: "just a note" }] });
 let thrown = null;
 await a.runAgent().catch((e) => (thrown = e.message));

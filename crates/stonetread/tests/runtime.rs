@@ -2201,3 +2201,49 @@ async fn a_message_that_says_how_a_call_came_to_run_is_refused() -> stonetread::
     provider.assert_done();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_missing_snapshot_provider_never_falls_back_to_the_default() -> anyhow::Result<()> {
+    let pause = Pause::new();
+    let first = ScriptedProvider::new().then(Reply::text("held").pause_after(0, pause.clone()));
+    let other = ScriptedProvider::new();
+    let clock = ClockOffset::new();
+    let store = MemoryStore::with_clock(clock.clone());
+    let build = || {
+        Runtime::builder()
+            .clock(clock.clone())
+            .manual_ticks()
+            .store(store.clone())
+    };
+    let a = build()
+        .agent(
+            Agent::builder("worker")
+                .model("original:model:variant")
+                .build()?,
+        )
+        .model_provider(Named("original".into(), first.clone()))
+        .build()
+        .await?;
+    let b = build()
+        .agent(Agent::builder("worker").model("scripted").build()?)
+        .model_provider(other.clone())
+        .build()
+        .await?;
+    let handle = a
+        .run(RunRequest::new("snapshot", "worker").message(Message::user("go")))
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), pause.entered()).await?;
+    assert_eq!(first.requests()[0].request.model, "model:variant");
+    a.test_control().tick_flush().await;
+    a.test_control().kill().await;
+    pause.release();
+    clock.advance(Duration::from_secs(17));
+    b.test_control().tick_sweep().await;
+    let result = tokio::time::timeout(Duration::from_secs(10), handle.wait()).await??;
+    assert!(
+        matches!(result.outcome,Outcome::Failed(e) if e.code()==ErrorCode::ModelFailed && e.message().contains("original"))
+    );
+    assert!(other.requests().is_empty());
+    b.shutdown().await;
+    Ok(())
+}

@@ -45,6 +45,7 @@ use self::state::World;
 #[derive(Clone, Default)]
 pub struct MemoryStore {
     state: Arc<Mutex<World>>,
+    agents: crate::MemoryAgents,
     clock: ClockOffset,
 }
 
@@ -57,6 +58,11 @@ impl fmt::Debug for MemoryStore {
 }
 
 impl MemoryStore {
+    /// Shared definitions for every clone of this store.
+    #[must_use]
+    pub fn agents(&self) -> crate::MemoryAgents {
+        self.agents.clone()
+    }
     /// An empty store on the system's clock.
     #[must_use]
     pub fn new() -> Self {
@@ -69,6 +75,7 @@ impl MemoryStore {
     pub fn with_clock(clock: ClockOffset) -> Self {
         Self {
             state: Arc::default(),
+            agents: crate::MemoryAgents::new(),
             clock,
         }
     }

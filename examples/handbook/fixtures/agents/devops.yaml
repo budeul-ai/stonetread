@@ -1,0 +1,8 @@
+key: devops
+name: Operations
+description: 서비스의 현재 상태를 확인합니다.
+model: local
+instructions: { file: devops.md }
+tools: [service_status]
+metadata: { role: DevOps }
+max_steps: 3

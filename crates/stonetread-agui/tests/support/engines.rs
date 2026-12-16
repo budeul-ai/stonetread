@@ -609,7 +609,7 @@ pub fn interrupt_ids(event: &ag_ui::Event) -> Vec<String> {
 pub fn finishes(frames: &[stonetread_agui::Frame]) -> Vec<ag_ui::Event> {
     frames
         .iter()
-        .filter(|frame| matches!(frame.event, ag_ui::Event::RunFinished(_)))
-        .map(|frame| frame.event.clone())
+        .filter(|frame| matches!(frame.known_event(), ag_ui::Event::RunFinished(_)))
+        .map(|frame| frame.known_event().clone())
         .collect()
 }

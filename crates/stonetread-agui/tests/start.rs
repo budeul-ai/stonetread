@@ -47,7 +47,7 @@ impl Pod {
 fn snapshot_of(frames: &[Frame]) -> Vec<ag_ui::Message> {
     frames
         .iter()
-        .find_map(|frame| match &frame.event {
+        .find_map(|frame| match &frame.known_event() {
             ag_ui::Event::MessagesSnapshot(snapshot) => Some(snapshot.messages.clone()),
             _ => None,
         })
@@ -90,10 +90,13 @@ async fn b1_join_while_idle_is_four_events_from_the_store(backend: Backend) {
         ]
     );
     let catch_up = format!("catch-up t-1 {head}");
-    assert_eq!(as_json(&frames[0].event)["runId"], catch_up);
-    assert_eq!(as_json(&frames[2].event)["snapshot"], json!({ "a": 1 }));
+    assert_eq!(as_json(&frames[0].known_event())["runId"], catch_up);
     assert_eq!(
-        as_json(&frames[3].event)["outcome"],
+        as_json(&frames[2].known_event())["snapshot"],
+        json!({ "a": 1 })
+    );
+    assert_eq!(
+        as_json(&frames[3].known_event())["outcome"],
         json!({ "type": "success" })
     );
     assert_eq!(
@@ -156,7 +159,7 @@ async fn b2_join_while_idle_after_a_failed_run_carries_the_open_interrupts(backe
             "RUN_FINISHED"
         ]
     );
-    let outcome = &as_json(&frames[3].event)["outcome"];
+    let outcome = &as_json(&frames[3].known_event())["outcome"];
     assert_eq!(outcome["type"], "interrupt");
     assert_eq!(outcome["interrupts"][0]["id"], "c1");
     assert_eq!(outcome["interrupts"][0]["reason"], "approval");
@@ -196,7 +199,7 @@ async fn b4_join_on_a_thread_without_state_sends_an_empty_state(backend: Backend
     let mut subscription = pod.subscribe(&log, Subscribe::join()).await;
     let frames = until(&mut subscription, log.head().await).await;
     assert_eq!(
-        as_json(&frames[2].event),
+        as_json(&frames[2].known_event()),
         json!({ "type": "STATE_SNAPSHOT", "snapshot": {} })
     );
 }
@@ -363,14 +366,49 @@ async fn join_reads_past_a_short_page_and_restates_the_open_text_once() {
     assert!(probe.calls("events") > 1);
     let text: String = frames
         .iter()
-        .filter_map(|frame| match &frame.event {
-            ag_ui::Event::TextMessageContent(part) => Some(part.delta.as_str()),
+        .filter_map(|frame| match &frame.known_event() {
+            ag_ui::Event::TextMessageContent(part) => Some(part.delta.clone()),
             _ => None,
         })
         .collect();
     assert_eq!(text.len(), prefix.len() + 3);
     assert!(text.starts_with(&prefix) && text.ends_with("end"));
     assert_eq!(pod.tailer.check_failures(), 0);
+}
+
+#[tokio::test]
+async fn joining_preserves_input_between_assistant_steps() {
+    let log = Log::new();
+    log.person("u1", "first", "user:1").await;
+    let mut run = log.start("r", "assistant").await;
+    log.emit(&mut run, &text("a1", &["one"])).await;
+    log.step(
+        &mut run,
+        vec![Message::assistant("one").id("a1")],
+        vec![],
+        &[],
+    )
+    .await;
+    log.person("u2", "second", "user:1").await;
+    log.emit(
+        &mut run,
+        &[
+            RunEvent::TextStarted {
+                message: "a2".into(),
+            },
+            RunEvent::TextDelta {
+                message: "a2".into(),
+                delta: "two".into(),
+            },
+        ],
+    )
+    .await;
+    let pod = pod(&log.store);
+    let mut sub = pod.subscribe(&log, Subscribe::join()).await;
+    let frames = until(&mut sub, log.head().await).await;
+    let snapshot = snapshot_of(&frames);
+    let ids: Vec<_> = snapshot.iter().map(|m| m.id().as_str()).collect();
+    assert_eq!(ids, ["u1", "a1", "u2", "a2"]);
 }
 
 async fn b6_join_while_running_gives_the_finished_but_unstored_step(backend: Backend) {
@@ -389,7 +427,7 @@ async fn b6_join_while_running_gives_the_finished_but_unstored_step(backend: Bac
     assert_eq!(shown["plan-0"], r#"activity:{"steps":6}"#);
     let state = frames
         .iter()
-        .find_map(|frame| match &frame.event {
+        .find_map(|frame| match &frame.known_event() {
             ag_ui::Event::StateSnapshot(state) => Some(state.snapshot.clone()),
             _ => None,
         })
@@ -456,7 +494,7 @@ async fn b7_join_reads_the_conversation_at_one_moment(backend: Backend) {
     let live_starts = frames
         .iter()
         .filter(|frame| frame.seq.is_some_and(|seq| seq > position))
-        .filter(|frame| matches!(frame.event, ag_ui::Event::RunStarted(_)))
+        .filter(|frame| matches!(frame.known_event(), ag_ui::Event::RunStarted(_)))
         .count();
     assert_eq!(live_starts, 1);
 }
@@ -502,7 +540,7 @@ async fn b8_join_keeps_a_message_written_just_before_its_read(backend: Backend) 
     assert!(
         !frames
             .iter()
-            .any(|frame| matches!(frame.event, ag_ui::Event::Custom(_)))
+            .any(|frame| matches!(frame.known_event(), ag_ui::Event::Custom(_)))
     );
     check(&[], &events(&frames), true);
 }
@@ -542,12 +580,12 @@ async fn b9_join_while_running_with_an_open_approval_starts_with_a_catch_up_run(
             "TEXT_MESSAGE_CONTENT"
         ]
     );
-    let catch_up = as_json(&frames[0].event);
+    let catch_up = as_json(&frames[0].known_event());
     assert_eq!(catch_up["runId"], format!("catch-up t-1 {head}"));
-    let finished = as_json(&frames[1].event);
+    let finished = as_json(&frames[1].known_event());
     assert_eq!(finished["runId"], catch_up["runId"]);
     assert_eq!(finished["outcome"]["interrupts"][0]["id"], "c1");
-    assert_eq!(as_json(&frames[2].event)["runId"], "r2");
+    assert_eq!(as_json(&frames[2].known_event())["runId"], "r2");
     check(&[], &events(&frames), true);
     assert_eq!(pod.tailer.check_failures(), 0);
 }
@@ -836,7 +874,7 @@ async fn b16_after_n_inside_a_wrapping_run_resends_its_run_started_without_the_e
         ["RUN_STARTED", "ACTIVITY_SNAPSHOT", "RUN_FINISHED"]
     );
     assert_eq!(frames[0].seq, Some(n));
-    assert!(as_json(&frames[0].event).get("input").is_none());
+    assert!(as_json(&frames[0].known_event()).get("input").is_none());
     check(&log.conversation().await, &events(&frames), false);
 }
 
@@ -869,8 +907,8 @@ async fn reconnect_finds_the_latest_wrapping_run_across_a_byte_limit(backend: Ba
         let frames = until(&mut stream, head).await;
         assert_eq!(types(&frames), ["RUN_STARTED", "RUN_FINISHED"]);
         assert_eq!(frames[0].seq, Some(cursor));
-        assert_eq!(&as_json(&frames[0].event)["runId"], run_id);
-        assert!(as_json(&frames[0].event).get("input").is_none());
+        assert_eq!(&as_json(&frames[0].known_event())["runId"], run_id);
+        assert!(as_json(&frames[0].known_event()).get("input").is_none());
         assert_eq!(pod.tailer.check_failures(), 0);
     }
 }
@@ -1116,7 +1154,7 @@ async fn b22_a_subscription_to_an_unknown_thread_waits_for_its_first_event(backe
     pod.tailer.tick().await;
     let frames = until(&mut subscription, log.head().await).await;
     assert_eq!(frames[0].seq, Some(1));
-    let started = as_json(&frames[0].event);
+    let started = as_json(&frames[0].known_event());
     assert_eq!(started["type"], "RUN_STARTED");
     assert_eq!(started["input"]["messages"][0]["id"], "u1");
 }
@@ -1162,7 +1200,10 @@ async fn b31_close_ends_every_subscription_and_later_ones_at_once(backend: Backe
             ["RUN_STARTED", "CUSTOM", "RUN_FINISHED"],
             "between runs: a closing run"
         );
-        assert_eq!(as_json(&closing[1].event)["value"]["reason"], "shutdown");
+        assert_eq!(
+            as_json(&closing[1].known_event())["value"]["reason"],
+            "shutdown"
+        );
     }
     let error = pod
         .subscriptions

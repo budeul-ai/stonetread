@@ -117,6 +117,20 @@ impl ToolBudget {
             by_name: agent.tool_call_limits().clone(),
             pending: HashMap::new(),
         };
+        if let Some(limits) = owned
+            .record
+            .agent_snapshot
+            .as_ref()
+            .and_then(|s| s.tool_budget.as_ref())
+        {
+            if let Some(total) = &limits.total {
+                budget.remaining = Some(budget.remaining.map_or(*total, |v| v.min(*total)));
+            }
+            for (name, limit) in &limits.by_name {
+                let entry = budget.by_name.entry(name.clone()).or_insert(*limit);
+                *entry = (*entry).min(*limit);
+            }
+        }
         if budget.remaining.is_none() && budget.by_name.is_empty() {
             return Ok(budget);
         }

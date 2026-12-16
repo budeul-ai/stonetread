@@ -307,13 +307,34 @@ impl EngineBuilder {
         let models = providers
             .into_iter()
             .fold(ModelRegistry::new(), ModelRegistry::provider);
-        // A fixed agent's model spec is checked here, so a bad one is refused at build and not
-        // at the first run. A model that does not resolve keeps failing its runs at their start.
+        // Validate fixed providers before starting workers, including compaction.
+        let check_summary =
+            |policy: &stonetread_core::ContextPolicy| -> stonetread_core::Result<()> {
+                if let stonetread_core::Compaction::Auto {
+                    summary_model: Some(name),
+                    ..
+                } = &policy.compaction
+                {
+                    models
+                        .resolve(name)
+                        .map_err(|e| Error::invalid_argument(e.to_string()))?
+                        .spec
+                        .validate()?;
+                }
+                Ok(())
+            };
+        check_summary(&policy)?;
         for (key, agent) in &fixed {
             crate::assemble::check_tools(agent, &data, None, require_declared_permissions)
                 .map_err(Error::invalid_argument)?;
-            if let Ok(resolved) = models.resolve(agent.model()) {
-                resolved.spec.validate().map_err(|error| {
+            if let Some(policy) = agent.context_policy() {
+                check_summary(policy)?;
+            }
+            {
+                let selected = models
+                    .resolve(agent.model())
+                    .map_err(|e| Error::invalid_argument(e.to_string()))?;
+                selected.spec.validate().map_err(|error| {
                     Error::invalid_argument(format!(
                         "the model `{}` of agent `{key}`: {}",
                         agent.model(),

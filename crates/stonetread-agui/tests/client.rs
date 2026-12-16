@@ -226,7 +226,7 @@ async fn a4_after_n_mid_message_sends_no_text_twice(backend: Backend) {
     let held: Vec<ag_ui::Event> = seen
         .iter()
         .filter(|frame| frame.seq.is_some_and(|seq| seq <= n))
-        .map(|frame| frame.event.clone())
+        .map(|frame| frame.known_event().clone())
         .chain(events(&frames))
         .collect();
     assert_eq!(client(&[], &held).text_of("m1"), Some("Hello world"));
@@ -243,8 +243,8 @@ async fn a4_join_mid_message_sends_the_text_so_far_once(backend: Backend) {
     let mut frames = until(&mut joiner, log.head().await).await;
     let contents: Vec<Value> = frames
         .iter()
-        .filter(|frame| frame.event.event_type().as_str() == "TEXT_MESSAGE_CONTENT")
-        .map(|frame| as_json(&frame.event)["delta"].clone())
+        .filter(|frame| frame.known_event().event_type().as_str() == "TEXT_MESSAGE_CONTENT")
+        .map(|frame| as_json(&frame.known_event())["delta"].clone())
         .collect();
     assert_eq!(contents, [json!("Hello ")]);
     log.emit(
@@ -303,7 +303,7 @@ async fn a5_the_snapshot_holds_every_visible_message_with_its_message_seq(backen
         .await
         .unwrap();
     let frames = until(&mut joiner, log.head().await).await;
-    let ag_ui::Event::MessagesSnapshot(snapshot) = &frames[1].event else {
+    let ag_ui::Event::MessagesSnapshot(snapshot) = &frames[1].known_event() else {
         panic!()
     };
     let shown: Vec<(String, String, Value, Value)> = snapshot
@@ -414,7 +414,7 @@ async fn a6_every_run_finished_carries_the_open_interrupts(backend: Backend) {
         .await
         .unwrap();
     let frames = until(&mut joiner, log.head().await).await;
-    assert_eq!(interrupt_ids(&frames[3].event), ["c1"]);
+    assert_eq!(interrupt_ids(&frames[3].known_event()), ["c1"]);
 }
 
 async fn a7_an_answer_to_one_of_two_interrupts_keeps_the_other_on_the_wire(backend: Backend) {

@@ -373,6 +373,9 @@ fn builder_from(
                 }
                 builder
             }
+            "catalog" | "agent_source" | "agent_layer" | "agent_policy" => {
+                crate::definition::bind(builder, &key, &value, &mut handed)?
+            }
             "agent_resolver" => builder.agent_resolver(ResolverAdapter {
                 hook: handed.hook(Hook::method_or_callable(
                     &value,
@@ -467,7 +470,7 @@ fn start<'py>(
 type ShutdownTask = Shared<BoxFuture<'static, ()>>;
 
 /// The Python references traversed by GC and the loop registration of this Runtime.
-struct Handed {
+pub(crate) struct Handed {
     /// One reference each, made here and shared with the facade's adapters as the same `Arc`:
     /// so `__traverse__` visits each exactly once and the collector sees a cycle through a hook.
     /// The agents' tools are not here: an `Agent` and its `Tool`s may serve several Runtimes, and
@@ -485,7 +488,7 @@ impl Handed {
     }
 
     /// A hook handed to the facade: kept for the collector, and not called once closed.
-    fn hook(&mut self, mut hook: Hook) -> Hook {
+    pub(crate) fn hook(&mut self, mut hook: Hook) -> Hook {
         hook.bind(self.claim, &mut self.objects);
         hook
     }
@@ -744,6 +747,13 @@ pub(crate) fn subscribe_at(after: Option<u64>, beginning: bool, until_idle: bool
 
 #[pymethods]
 impl NativeRuntime {
+    fn check_agent<'py>(
+        &self,
+        py: Python<'py>,
+        spec: &crate::definition::PySpec,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::definition::check_agent(py, self.rt(py)?, spec)
+    }
     /// Stops the engine at once, without waiting for its runs (a Runtime collected without
     /// `shutdown()`). Nothing awaits.
     #[pyo3(name = "_close_now")]

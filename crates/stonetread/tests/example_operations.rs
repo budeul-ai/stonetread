@@ -398,7 +398,7 @@ async fn a_dead_pods_run_is_taken_over(
     let mut events = Vec::new();
     within("the whole stream", async {
         while let Some(frame) = frames.next().await {
-            events.push(support::sse::type_of(&frame.unwrap().event));
+            events.push(support::sse::type_of(&frame.unwrap().known_event()));
         }
     })
     .await;
@@ -712,7 +712,7 @@ async fn an_after_position_that_was_pruned_becomes_join() -> stonetread::Result<
     let first = within("the first frame", frames.next()).await.unwrap()?;
     assert_eq!(first.seq, None, "a catch-up, as for join");
     assert!(matches!(
-        first.event,
+        first.known_event(),
         stonetread::agui::Event::RunStarted(_)
     ));
     assert_eq!(runs(&store, &thread).await.len(), 1);

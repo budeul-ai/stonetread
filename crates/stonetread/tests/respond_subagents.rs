@@ -113,24 +113,30 @@ fn kind(event: &Event) -> String {
 fn verified(history: &[stonetread::agui::Message], frames: &[Frame]) {
     let mut check = StreamCheck::new(history);
     for frame in frames {
-        check.observe(&frame.event).unwrap_or_else(|error| {
+        check.observe(&frame.known_event()).unwrap_or_else(|error| {
             panic!(
                 "{error}\nstream: {:?}",
-                frames.iter().map(|f| kind(&f.event)).collect::<Vec<_>>()
+                frames
+                    .iter()
+                    .map(|f| kind(&f.known_event()))
+                    .collect::<Vec<_>>()
             )
         });
     }
     check.finish(false).unwrap();
     let starts = frames
         .iter()
-        .filter(|frame| matches!(frame.event, Event::RunStarted(_)))
+        .filter(|frame| matches!(frame.known_event(), Event::RunStarted(_)))
         .count();
     assert_eq!(starts, 1, "one run on the wire");
 }
 
 /// How the response ended: its `RUN_FINISHED`'s outcome type.
 fn outcome(frames: &[Frame]) -> String {
-    let last = frames.last().map(|frame| as_json(&frame.event)).unwrap();
+    let last = frames
+        .last()
+        .map(|frame| as_json(&frame.known_event()))
+        .unwrap();
     assert_eq!(last["type"], "RUN_FINISHED", "{last}");
     last["outcome"]["type"].as_str().unwrap().to_owned()
 }
@@ -140,7 +146,7 @@ fn outcome(frames: &[Frame]) -> String {
 fn subagents(frames: &[Frame]) -> BTreeMap<String, Vec<String>> {
     let mut told: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for frame in frames {
-        let event = as_json(&frame.event);
+        let event = as_json(&frame.known_event());
         let said = match event["type"].as_str().unwrap() {
             "SUBAGENT_STARTED" => "STARTED".to_owned(),
             "SUBAGENT_FINISHED" => format!(
@@ -161,7 +167,7 @@ fn subagents(frames: &[Frame]) -> BTreeMap<String, Vec<String>> {
 fn results(frames: &[Frame]) -> BTreeMap<String, (usize, String)> {
     let mut found: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for frame in frames {
-        let event = as_json(&frame.event);
+        let event = as_json(&frame.known_event());
         if event["type"] == "TOOL_CALL_RESULT" {
             let entry = found
                 .entry(event["toolCallId"].as_str().unwrap().to_owned())
@@ -176,7 +182,7 @@ fn results(frames: &[Frame]) -> BTreeMap<String, (usize, String)> {
 fn text(frames: &[Frame]) -> String {
     frames
         .iter()
-        .filter_map(|frame| match &frame.event {
+        .filter_map(|frame| match &frame.known_event() {
             Event::TextMessageContent(content) => Some(content.delta.clone()),
             _ => None,
         })
@@ -291,7 +297,7 @@ async fn one_sub_agent_and_the_response_read_again(store: Arc<dyn Store>) {
     let snapshot = restored
         .iter()
         .rev()
-        .find_map(|frame| match &frame.event {
+        .find_map(|frame| match &frame.known_event() {
             Event::MessagesSnapshot(snapshot) => {
                 Some(as_json(&Event::MessagesSnapshot(snapshot.clone())))
             }
@@ -468,7 +474,7 @@ async fn a_stop_while_the_child_works(store: Arc<dyn Store>) {
     );
     let error = frames
         .iter()
-        .map(|frame| as_json(&frame.event))
+        .map(|frame| as_json(&frame.known_event()))
         .find(|event| event["type"] == "SUBAGENT_ERROR")
         .unwrap();
     assert_eq!(
@@ -584,7 +590,7 @@ async fn a_client_tool_beside_the_delegate(store: Arc<dyn Store>) {
     let frames = respond(&rt, &thread, &first).await;
     verified(&[], &frames);
     assert_eq!(outcome(&frames), "success");
-    let last = as_json(&frames.last().unwrap().event);
+    let last = as_json(&frames.last().unwrap().known_event());
     let pending = last["outcome"]["pendingToolCallIds"]
         .as_array()
         .unwrap()
@@ -652,8 +658,8 @@ async fn a_client_tool_beside_the_delegate(store: Arc<dyn Store>) {
         let snapshot = restored
             .iter()
             .rev()
-            .find_map(|frame| match &frame.event {
-                Event::MessagesSnapshot(snapshot) => Some(&snapshot.messages),
+            .find_map(|frame| match &frame.known_event() {
+                Event::MessagesSnapshot(snapshot) => Some(snapshot.messages.clone()),
                 _ => None,
             })
             .unwrap();
@@ -696,7 +702,7 @@ async fn an_approval_beside_the_delegate(store: Arc<dyn Store>) {
     let frames = respond(&rt, &thread, &first).await;
     verified(&[], &frames);
     assert_eq!(outcome(&frames), "interrupt");
-    let last = as_json(&frames.last().unwrap().event);
+    let last = as_json(&frames.last().unwrap().known_event());
     let interrupts = last["outcome"]["interrupts"].as_array().unwrap().clone();
     assert_eq!(interrupts.len(), 1, "the approval alone: {interrupts:?}");
     let told = subagents(&frames);

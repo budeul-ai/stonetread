@@ -410,8 +410,8 @@ async fn g10_an_undecodable_event_leaves_the_last_delivered_cursor_intact(backen
     log.emit_drafts(
         &mut run,
         vec![EventDraft::new(
-            "NOPE",
-            serde_json::json!({ "type": "NOPE" }),
+            "TEXT_MESSAGE_CONTENT",
+            serde_json::json!({ "type": "TEXT_MESSAGE_CONTENT" }),
         )],
     )
     .await;
@@ -434,6 +434,44 @@ async fn g10_an_undecodable_event_leaves_the_last_delivered_cursor_intact(backen
     assert!(subscription.next().await.is_none());
 }
 
+async fn future_event_survives_live_after_and_join(backend: Backend) {
+    let log = backend.log().await;
+    let mut run = log.start("future", "assistant").await;
+    let n = log.head().await;
+    let (tailer, subs) = subscriptions(&log.store);
+    let mut live = subs
+        .subscribe(&log.thread, Subscribe::join())
+        .await
+        .unwrap();
+    until(&mut live, n).await;
+    let payload = serde_json::json!({"type":"FUTURE_EVENT","extra":{"v":42}});
+    log.emit_drafts(
+        &mut run,
+        vec![EventDraft::new("FUTURE_EVENT", payload.clone())],
+    )
+    .await;
+    log.emit(&mut run, &text("m1", &["after"])).await;
+    tailer.tick().await;
+    let mut after = subs
+        .subscribe(&log.thread, Subscribe::after(n))
+        .await
+        .unwrap();
+    for subscription in [&mut live, &mut after] {
+        let frames = until(subscription, log.head().await).await;
+        let future = frames.iter().find(|f| f.seq == Some(n + 1)).unwrap();
+        assert!(future.event().unwrap().is_none());
+        assert!(matches!(future.kind(),ag_ui::EventKind::Unknown(s) if s=="FUTURE_EVENT"));
+        assert_eq!(future.text(), payload.to_string());
+        assert!(frames.iter().any(|f| f.text().contains("after")));
+    }
+    for mode in [Subscribe::join(), Subscribe::after(n + 1)] {
+        let mut sub = subs.subscribe(&log.thread, mode).await.unwrap();
+        let frames = until(&mut sub, log.head().await).await;
+        assert!(frames.iter().any(|f| f.text().contains("after")));
+    }
+    assert_eq!(tailer.check_failures(), 0);
+}
+
 async fn g11_a_stored_event_goes_out_as_its_stored_text(backend: Backend) {
     let log = backend.log().await;
     let mut run = log.start("r1", "assistant").await;
@@ -451,7 +489,11 @@ async fn g11_a_stored_event_goes_out_as_its_stored_text(backend: Backend) {
     let stored = frames.last().unwrap();
     let sse = stonetread_agui::frame(stored);
     assert!(sse.contains(r#""futureField":1"#), "{sse}");
-    assert!(support::json(&stored.event).get("futureField").is_none());
+    assert!(
+        support::json(&stored.known_event())
+            .get("futureField")
+            .is_none()
+    );
 }
 
 async fn g12_a_check_failure_is_reported_and_the_event_still_sent(backend: Backend) {
@@ -808,6 +850,7 @@ on_both_stores!(
     g6_a_subscriber_behind_the_recent_events_reads_the_store,
     g7_a_subscriber_whose_next_event_was_pruned_ends,
     g10_an_undecodable_event_leaves_the_last_delivered_cursor_intact,
+    future_event_survives_live_after_and_join,
     g11_a_stored_event_goes_out_as_its_stored_text,
     g12_a_check_failure_is_reported_and_the_event_still_sent,
     g13_watch_yields_each_thread_that_moved,

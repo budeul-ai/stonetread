@@ -421,6 +421,21 @@ fn require_loop(py: Python<'_>, method: &str) -> PyResult<()> {
 
 #[pymethods]
 impl PyToolContext {
+    fn activities<'py>(&self, py: Python<'py>, kind: String) -> PyResult<Bound<'py, PyAny>> {
+        let cx = self.cx.clone();
+        errors::coroutine(
+            py,
+            async move { cx.activities(&kind).await.map_err(Failure::Tool) },
+            |py, rows| {
+                let out = pyo3::types::PyList::empty(py);
+                for (id, content) in rows {
+                    out.append((id.as_str(), convert::serialized(py, &content)?))?;
+                }
+                Ok(out.into_any())
+            },
+        )
+    }
+
     /// Hold the decorator's bound kwargs for this exact authorization and execution.
     #[pyo3(name = "_prepare_arguments")]
     fn prepare_arguments(&self, kwargs: Py<PyAny>, fingerprint: String) -> PyResult<()> {

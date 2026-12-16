@@ -267,7 +267,7 @@ async fn external_key_coexists_with_agui_request_and_history_keys() -> anyhow::R
             .await?;
         within("web admission or replay", async {
             while let Some(frame) = subscription.next().await {
-                if let stonetread::agui::Event::RunError(error) = frame?.event {
+                if let stonetread::agui::Event::RunError(error) = frame?.known_event() {
                     anyhow::bail!("web replay failed: {error:?}");
                 }
             }

@@ -95,6 +95,48 @@ fn fits(shared: &mut Shared, what: &str, value: &Value) -> bool {
 }
 
 impl ToolHost for Host {
+    fn activities<'a>(
+        &'a self,
+        kind: &'a str,
+    ) -> BoxFuture<'a, ToolResult<Vec<(stonetread_core::MessageId, JsonObject)>>> {
+        Box::pin(async move {
+            let query = stonetread_core::MessageQuery::new(&self.thread)
+                .roles([stonetread_core::Role::Activity])
+                .visible_only();
+            let stored = self
+                .store
+                .messages(&query)
+                .await
+                .map_err(|_| ToolError::new("could not read activities"))?;
+            let mut rows = indexmap::IndexMap::new();
+            for row in stored {
+                if let Some(a) = row.message.activity
+                    && a.kind == kind
+                {
+                    rows.insert(row.message.id, a.content);
+                }
+            }
+            for (id, current) in &self.shared().activities {
+                if current.kind != kind {
+                    rows.shift_remove(id);
+                    continue;
+                }
+                let mut content = current
+                    .content
+                    .clone()
+                    .or_else(|| rows.get(id).cloned())
+                    .unwrap_or_default();
+                for patch in &current.pending_patches {
+                    if let Some(updated) = apply_patch(&content, patch) {
+                        content = updated;
+                    }
+                }
+                rows.insert(id.clone(), content);
+            }
+            Ok(rows.into_iter().collect())
+        })
+    }
+
     fn post_question<'a>(
         &'a self,
         cx: &'a ToolContext,

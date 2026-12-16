@@ -7,7 +7,7 @@ sh crates/stonetread-agui/tests/js/run-real.sh
 sh crates/stonetread-agui/tests/js/run-replay.sh
 ```
 
-- **HTTP/SSE** starts the Rust `probe_server` on an available loopback port, runs all 16 scenarios in `real/`, and stops the server. These cover reconnects, approvals, client tools, worker takeover, shutdown and thread deletion.
+- **HTTP/SSE** starts the Rust `probe_server` on an available loopback port, runs all 17 scenarios in `real/`, and stops the server. These cover reconnects, approvals, client tools, worker takeover, shutdown and thread deletion.
 - **Stream replay** runs the adapter's Rust tests, reads their freshly exported event streams through the installed JavaScript client, and compares messages, shared state and pending interrupts with each case's expectations. A mismatch, a client error or an empty export fails the command.
 
 Install the pinned test clients with `npm ci --prefix crates/stonetread-agui/tests/js`. Both runners use Node.js and Cargo. Replay also uses `cargo nextest`. Without the local test installation the fallback is `../agent-navigator-web/node_modules` relative to the StoneTread repository root. To use another installation of the web app's dependencies, set `WEB_NODE_MODULES` to its absolute `node_modules` path. Replay uses `@ag-ui/client` and its RxJS dependency. The HTTP suite also uses the CopilotKit Core installation resolved through `@copilotkit/react-core`.

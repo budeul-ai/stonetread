@@ -47,6 +47,7 @@ pub mod dispatch;
 pub use dispatch::{
     DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
+pub mod definition;
 pub mod error;
 pub mod event;
 pub mod gate;

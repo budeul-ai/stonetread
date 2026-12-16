@@ -48,9 +48,35 @@ use stonetread_core::{
     Agent, AgentResolver, Author, ClockOffset, Error, ExecutionScope, ResolveError, RunRequest,
     RunStart, Store, Subscribe, Tool, ToolError, tools::ask_user,
 };
+use stonetread_core::{
+    EventDraft, EventTranslator, ReadBackBase, RunEvent, RunScope, StoredEvent, ThreadMoment,
+};
 use stonetread_engine::{Engine, EngineSettings, Incoming, TestControl};
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use stonetread_store::MemoryStore;
+
+/// Simulate a newer worker without extending the subscriber's protocol vocabulary.
+struct FutureWorker(Translator);
+impl EventTranslator for FutureWorker {
+    fn run_event(&self, run: &RunScope<'_>, event: &RunEvent) -> Vec<EventDraft> {
+        let mut wire = self.0.run_event(run, event);
+        if run.scope.to_string().starts_with("future-")
+            && matches!(event, RunEvent::RunStarted { .. })
+        {
+            wire.push(EventDraft::new(
+                "FUTURE_EVENT",
+                json!({"type":"FUTURE_EVENT","version":42}),
+            ));
+        }
+        wire
+    }
+    fn news(&self, at: &ThreadMoment) -> Vec<EventDraft> {
+        self.0.news(at)
+    }
+    fn read_back(&self, events: &[StoredEvent], base: &ReadBackBase) -> Vec<RunEvent> {
+        self.0.read_back(events, base)
+    }
+}
 
 /// One engine and what reads beside it in the same process.
 struct Pod {
@@ -136,7 +162,7 @@ impl App {
         let engine = Engine::builder()
             .store(store)
             .clock(self.clock.clone())
-            .translator(Arc::new(Translator::new()))
+            .translator(Arc::new(FutureWorker(Translator::new())))
             .settings(settings)
             .model_provider(Arc::new(self.model.clone()))
             .agent_resolver(resolver)
@@ -186,7 +212,7 @@ impl App {
                 scenario.pauses.push_back(held);
             }
             // One answer, no held point (prune, metadata).
-            "short" => {
+            "short" | "future" => {
                 script("x", vec![Reply::text("Short answer.")]);
                 scenario.on_runs.push_back(vec!["x"]);
             }

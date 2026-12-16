@@ -14,7 +14,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -24,17 +24,18 @@ publish = ["crates-io"]
 
 [workspace.dependencies]
 # ---- internal ----
-stonetread = { path = "crates/stonetread", version = "=0.1.0" }
-stonetread-core = { path = "crates/stonetread-core", version = "=0.1.0" }
-stonetread-macros = { path = "crates/stonetread-macros", version = "=0.1.0" }
-stonetread-mcp = { path = "crates/stonetread-mcp", version = "=0.1.0" }
-stonetread-model-provider = { path = "crates/stonetread-model-provider", version = "=0.1.0" }
-stonetread-engine = { path = "crates/stonetread-engine", version = "=0.1.0" }
-stonetread-store = { path = "crates/stonetread-store", version = "=0.1.0" }
-stonetread-agui = { path = "crates/stonetread-agui", version = "=0.1.0" }
+stonetread = { path = "crates/stonetread", version = "=0.2.0" }
+stonetread-core = { path = "crates/stonetread-core", version = "=0.2.0" }
+stonetread-macros = { path = "crates/stonetread-macros", version = "=0.2.0" }
+stonetread-mcp = { path = "crates/stonetread-mcp", version = "=0.2.0" }
+stonetread-model-provider = { path = "crates/stonetread-model-provider", version = "=0.2.0" }
+stonetread-engine = { path = "crates/stonetread-engine", version = "=0.2.0" }
+stonetread-store = { path = "crates/stonetread-store", version = "=0.2.0" }
+stonetread-agui = { path = "crates/stonetread-agui", version = "=0.2.0" }
 
 # ---- protocol ----
-ag-ui = { version = "1.0.0", default-features = false }
+ag-ui-a2ui = { version = "=1.0.0-alpha.4", features = ["ag-ui"] }
+ag-ui = { version = "=1.0.0-alpha.4", default-features = false }
 # MCP client for stonetread-mcp: Streamable HTTP over the workspace's reqwest, no server parts.
 rmcp = { version = "=3.10.0", default-features = false, features = [
   "client",
@@ -54,6 +55,7 @@ tokio-util = "0.7.20"
 time = { version = "0.3.55", features = ["formatting", "macros", "parsing", "serde-well-known"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+indexmap = "2.14.2"
 schemars = "1.2.3"
 serde_path_to_error = "0.1.20"
 strum = { version = "0.28.0", features = ["derive"] }

@@ -556,6 +556,7 @@ class RunStart:
     attempt: int
     root_run_id: str | None = None
     subagent_parent: SubagentParent | None = None
+    restored_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

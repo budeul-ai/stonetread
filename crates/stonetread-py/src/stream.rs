@@ -151,7 +151,14 @@ impl ResponseSubscription {
         errors::awaitable(py, async move { state.next().await }, |py, frame| {
             Record::new(py)
                 .set("seq", frame.seq)?
-                .set("event", convert::serialized(py, &frame.event)?)?
+                .set(
+                    "event",
+                    convert::serialized(
+                        py,
+                        &serde_json::from_str::<serde_json::Value>(&frame.text())
+                            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
+                    )?,
+                )?
                 .build("Frame")
         })
     }

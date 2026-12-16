@@ -283,8 +283,13 @@ pub(crate) async fn resume(live: &mut Live) -> Result<(), Exit> {
             continue;
         };
         // The snapshot's sub-agent, as the call was parked with it.
-        let Some(subagent) = live
-            .snapshot
+        let pinned = live
+            .owned
+            .record
+            .agent_snapshot
+            .as_ref()
+            .unwrap_or(&live.snapshot);
+        let Some(subagent) = pinned
             .subagents
             .iter()
             .find(|subagent| subagent.key == task.agent)

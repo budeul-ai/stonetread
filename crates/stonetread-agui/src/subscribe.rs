@@ -31,16 +31,50 @@ pub struct Frame {
     /// applied this frame: a stored event's own; `None` inside a catch-up, except its last
     /// frame, which carries the position the catch-up brings the subscriber to.
     pub seq: Option<u64>,
-    /// The event.
-    pub event: Event,
-    /// The stored payload as compact text, sent as it is; `None` for a catch-up event.
-    payload: Option<Arc<str>>,
+    kind: ag_ui::EventKind<'static>,
+    payload: Arc<str>,
 }
 
 impl Frame {
-    /// The stored payload's text, for a frame of a stored event.
-    pub(crate) fn payload(&self) -> Option<&str> {
-        self.payload.as_deref()
+    fn generated(seq: Option<u64>, event: &Event) -> Self {
+        Self {
+            seq,
+            kind: ag_ui::EventKind::Known(event.event_type()),
+            payload: wire::text(event).into(),
+        }
+    }
+
+    /// The compact stored JSON, including unknown fields.
+    #[must_use]
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(&self.payload)
+    }
+    /// Inspect the routing tag without decoding the payload again.
+    #[must_use]
+    pub fn kind(&self) -> ag_ui::EventKind<'_> {
+        match &self.kind {
+            ag_ui::EventKind::Known(tag) => ag_ui::EventKind::Known(*tag),
+            ag_ui::EventKind::Unknown(tag) => ag_ui::EventKind::Unknown(tag.as_ref().into()),
+        }
+    }
+    /// Decode a test fixture whose type is known in advance.
+    ///
+    /// # Panics
+    /// Panics if a fixture is invalid or uses a future event type.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn known_event(&self) -> Event {
+        self.event().expect("valid event").expect("known event")
+    }
+
+    /// An unrecognized event is a valid frame with no typed representation.
+    pub fn event(&self) -> Result<Option<Event>> {
+        match self.kind {
+            ag_ui::EventKind::Known(_) => wire::decode_text(&self.payload)
+                .map(Some)
+                .map_err(|e| Error::store(e.to_string())),
+            ag_ui::EventKind::Unknown(_) => Ok(None),
+        }
     }
 }
 
@@ -103,10 +137,8 @@ impl Subscriptions {
             .events
             .into_iter()
             .enumerate()
-            .map(|(index, event)| Frame {
-                seq: (index + 1 == count).then_some(position),
-                event,
-                payload: None,
+            .map(|(index, event)| {
+                Frame::generated((index + 1 == count).then_some(position), &event)
             })
             .collect();
         let delivery = Delivery {
@@ -601,10 +633,14 @@ async fn decoded(
                     break 'pages;
                 }
                 cursor = row.seq;
-                let Some(event) = Logged::read(thread_id, &row).1 else {
-                    return Err(Error::store(format!("event {cursor} does not decode")));
-                };
-                events.push(event);
+                let (logged, event) = Logged::read(thread_id, &row);
+                match (logged.kind, event) {
+                    (_, Some(event)) => events.push(event),
+                    (Some(ag_ui::EventKind::Unknown(_)), None) => {
+                        tracing::warn!(seq = cursor, "skipping an unknown event during projection");
+                    }
+                    _ => return Err(Error::store(format!("event {cursor} does not decode"))),
+                }
             }
         }
         if cursor >= through {
@@ -655,10 +691,11 @@ impl Closing {
 }
 
 /// Whether a run is open once a subscriber has applied `event`, after `open` before it.
-fn leaves_open(open: bool, event: &Event) -> bool {
+fn leaves_open(open: bool, event: &ag_ui::EventKind<'_>) -> bool {
+    use ag_ui::{EventKind::Known, EventType};
     match event {
-        Event::RunStarted(_) => true,
-        Event::RunFinished(_) | Event::RunError(_) => false,
+        Known(EventType::RunStarted) => true,
+        Known(EventType::RunFinished | EventType::RunError) => false,
         _ => open,
     }
 }
@@ -685,7 +722,7 @@ impl Delivery {
             // A join (including an after that fell back to one) only reaches the closing
             // cursor once its snapshot and open entities have all been sent. A plain
             // after(n) already has the content at n and can stop during the reopen.
-            let joining = catch_up.iter().any(|frame| matches!(frame.event, Event::MessagesSnapshot(_)));
+            let joining = catch_up.iter().any(|frame| matches!(frame.kind(), ag_ui::EventKind::Known(ag_ui::EventType::MessagesSnapshot)));
             for frame in catch_up {
                 if !joining && self.closed.is_cancelled() {
                     for frame in self.closing(Closing::Shutdown, open, yielded).await {
@@ -694,7 +731,7 @@ impl Delivery {
                     return;
                 }
                 yielded = true;
-                open = leaves_open(open, &frame.event);
+                open = leaves_open(open, &frame.kind());
                 yield Ok(frame);
             }
             // Since when the next event has been missing although it is not pruned.
@@ -749,14 +786,14 @@ impl Delivery {
                                 if self.closed.is_cancelled() {
                                     continue 'deliver;
                                 }
-                                if let Some(event) = logged.event() {
+                                if let Some(kind) = &logged.kind {
                                     self.position = logged.seq;
                                     yielded = true;
-                                    open = leaves_open(open, &event);
+                                    open = leaves_open(open, kind);
                                     yield Ok(Frame {
                                         seq: Some(logged.seq),
-                                        event,
-                                        payload: Some(Arc::clone(&logged.text)),
+                                        kind:kind.clone(),
+                                        payload: Arc::clone(&logged.text),
                                     });
                                 } else {
                                     yield Err(Error::store(format!("invalid stored event at sequence {}; last safe cursor {}", logged.seq, self.position)));
@@ -799,12 +836,8 @@ impl Delivery {
                                     continue 'deliver;
                                 }
                                 yielded = true;
-                                open = leaves_open(open, &event);
-                                yield Ok(Frame {
-                                    seq: (index + 1 == count).then_some(self.position),
-                                    event,
-                                    payload: None,
-                                });
+                                open = leaves_open(open, &ag_ui::EventKind::Known(event.event_type()));
+                                yield Ok(Frame::generated((index + 1 == count).then_some(self.position), &event));
                             }
                         }
                         return;
@@ -853,10 +886,8 @@ impl Delivery {
         events
             .into_iter()
             .enumerate()
-            .map(|(index, event)| Frame {
-                seq: (index + 1 == count).then_some(self.position),
-                event,
-                payload: None,
+            .map(|(index, event)| {
+                Frame::generated((index + 1 == count).then_some(self.position), &event)
             })
             .collect()
     }

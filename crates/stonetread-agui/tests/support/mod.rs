@@ -790,13 +790,16 @@ pub async fn to_end(subscription: &mut Subscription) -> Vec<Frame> {
 }
 
 pub fn events(frames: &[Frame]) -> Vec<ag_ui::Event> {
-    frames.iter().map(|frame| frame.event.clone()).collect()
+    frames
+        .iter()
+        .map(|frame| frame.known_event().clone())
+        .collect()
 }
 
 pub fn types(frames: &[Frame]) -> Vec<&'static str> {
     frames
         .iter()
-        .map(|frame| frame.event.event_type().as_str())
+        .map(|frame| frame.known_event().event_type().as_str())
         .collect()
 }
 

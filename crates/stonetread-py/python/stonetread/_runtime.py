@@ -30,6 +30,8 @@ from ._native import (
 from ._records import AguiRunOptions, Author, DispatchPlan, ThreadSnapshot
 
 if TYPE_CHECKING:
+    from ._definitions import AgentSource, AgentLayer
+    from ._native import AgentSpec, StoredAgent, CheckedAgent, Catalog
     from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext
     from ._records import (
         AcceptedMessage,
@@ -419,6 +421,10 @@ class Runtime:
         store: MemoryStore | MysqlStore | None = None,
         model_providers: Sequence[OpenAiCompatible | ScriptedProvider] = (),
         agents: Sequence[Agent] = (),
+        catalog: Catalog | None = None,
+        agent_source: AgentSource | None = None,
+        agent_layer: Callable[[RunStart, StoredAgent], AgentLayer | Awaitable[AgentLayer]] | None = None,
+        agent_policy: Callable[[RunStart, dict[str, Any]], bool | Awaitable[bool]] | None = None,
         agent_resolver: Callable[[RunStart], Agent | Awaitable[Agent]] | _Resolver | None = None,
         observers: Mapping[str, Callable[[Runtime, FinishedRun], None | Awaitable[None]] | _Observer] | None = None,
         data: Mapping[str, Any] | None = None,
@@ -467,6 +473,10 @@ class Runtime:
             "store": store,
             "model_providers": list(model_providers),
             "agents": list(agents),
+            "catalog": catalog,
+            "agent_source": agent_source,
+            "agent_layer": agent_layer,
+            "agent_policy": agent_policy,
             "agent_resolver": agent_resolver,
             "observers": dict(observers) if observers is not None else None,
             # Tools read `ctx.data[..]`: a read-only view of a shallow copy taken here.
@@ -880,6 +890,15 @@ class Runtime:
     async def dispatch_handle(self, thread: str, message_id: str) -> DispatchHandle:
         """Read the existing plan without adding messages or scheduling any work."""
         return await self._rt().dispatch_handle(thread, message_id)
+
+    @property
+    def catalog(self) -> Catalog | None:
+        value: Catalog | None = self._config.get("catalog")
+        return value
+
+    async def check_agent(self, spec: AgentSpec) -> CheckedAgent:
+        """Resolve and check the static definition without connecting to remote tools."""
+        return await self._rt().check_agent(spec)
 
     async def run(
         self,

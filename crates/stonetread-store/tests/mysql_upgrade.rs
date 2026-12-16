@@ -486,3 +486,38 @@ async fn usage_reads_legacy_run_totals_after_upgrade() {
     assert!(!report.active);
     assert_eq!(report.tasks, []);
 }
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn definitions_upgrade_from_nine_and_resume_interrupted_ddl() {
+    let Some(database) = TestDatabase::create("st_agents_upgrade").await else {
+        return;
+    };
+    let store = database.store();
+    store
+        .pool()
+        .execute(
+            "DROP TABLE st_agent_revisions; DROP TABLE st_agents;
+        DELETE FROM st_migrations WHERE version=10;
+        INSERT INTO st_execution_scopes(id,scope_key) VALUES(82,'survives')",
+        )
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.pool().execute("INSERT INTO st_agents(agent_key,revision,spec,updated_at) VALUES('kept',7,JSON_OBJECT(),UTC_TIMESTAMP(6));
+        DROP TABLE st_agent_revisions; UPDATE st_migrations SET success=FALSE WHERE version=10").await.unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let row: (u64, bool, i64) = sqlx::query_as(
+        "SELECT a.revision,m.success,(SELECT COUNT(*) FROM st_agent_revisions)
+          FROM st_agents a CROSS JOIN st_migrations m CROSS JOIN st_execution_scopes s
+          WHERE a.agent_key='kept' AND m.version=10 AND s.scope_key='survives'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(row, (7, true, 0));
+}

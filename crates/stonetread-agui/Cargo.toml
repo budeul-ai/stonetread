@@ -12,14 +12,17 @@ readme = "../README.md"
 publish.workspace = true
 
 [features]
+a2ui = ["dep:ag-ui-a2ui", "dep:sha2", "dep:hex"]
 # StreamCheck, EventTailer::tick and manual tailer ticks: for this crate's tests and the facade's.
 testing = []
 
 [dependencies]
+ag-ui-a2ui = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 # server: RunProgress, Prelude, EventVerifier, StateManager. verify: the checks, and RunProgress checking.
 # sse: encode::sse::{frame, comment}. client: Applier, client::verify::Verifier.
-# axum: axum::extract::decode_with_warnings (the request compatibility boundary is public only there).
-ag-ui = { workspace = true, features = ["server", "sse", "verify", "client", "axum"] }
+ag-ui = { workspace = true, features = ["server", "sse", "verify", "client"] }
 async-stream.workspace = true
 axum.workspace = true
 time.workspace = true
@@ -28,9 +31,9 @@ serde.workspace = true
 serde_json.workspace = true
 stonetread-core.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-tokio-util.workspace = true                                                            # CancellationToken
+tokio-util.workspace = true                                                    # CancellationToken
 tracing.workspace = true
-uuid.workspace = true                                                                  # ids of wrapping runs
+uuid.workspace = true                                                          # ids of wrapping runs
 
 [dev-dependencies]
 stonetread-agui = { path = ".", features = ["testing"] }

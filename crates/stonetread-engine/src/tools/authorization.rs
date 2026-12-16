@@ -201,10 +201,21 @@ async fn check_tool_gate(
                 toolset,
                 tool,
                 stale,
-            } => match toolset.declared_policy() {
-                Some(policy) => policy.evaluate(toolset.name(), tool, args, *stale),
-                None => toolset.gate(tool, args, ctx),
-            },
+            } => {
+                let decision = match toolset.declared_policy() {
+                    Some(policy) => policy.evaluate(toolset.name(), tool, args, *stale),
+                    None => toolset.gate(tool, args, ctx),
+                };
+                if matches!(decision, PermissionDecision::Open) && toolset.requires_approval() {
+                    PermissionDecision::approval(format!(
+                        "Run {}__{}?",
+                        toolset.name(),
+                        tool.name()
+                    ))
+                } else {
+                    decision
+                }
+            }
             _ => PermissionDecision::Open,
         }))
         .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))

@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use stonetread_core::{
-    ExecutionScope, MessageQuery, Result, RunId, Store, StoredEvent, ThreadHead,
+    Error, ExecutionScope, MessageQuery, Result, RunId, Store, StoredEvent, ThreadHead,
 };
 use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
@@ -87,6 +87,7 @@ pub(crate) struct Head {
 pub(crate) struct Logged {
     pub seq: u64,
     pub text: Arc<str>,
+    pub kind: Option<ag_ui::EventKind<'static>>,
 }
 
 /// What one kept event costs besides its text: the `Logged`, its `Arc`'s counts, and its slot.
@@ -94,31 +95,48 @@ const ENTRY_OVERHEAD: usize = std::mem::size_of::<Logged>()
     + 2 * std::mem::size_of::<usize>()
     + std::mem::size_of::<Arc<Logged>>();
 
+/// Header validity alone is insufficient for a known event. Validate its payload once
+/// at the log boundary so raw SSE and Python consumers get the same safe cursor.
+pub(crate) fn classify(text: &str) -> Result<(ag_ui::EventKind<'static>, Option<Event>)> {
+    use ag_ui::EventKind::{Known, Unknown};
+    let header = ag_ui::EventHeader::decode(text).map_err(|e| Error::store(e.to_string()))?;
+    match header.kind {
+        Known(tag) => Ok((
+            Known(tag),
+            Some(wire::decode_text(text).map_err(|e| Error::store(e.to_string()))?),
+        )),
+        Unknown(tag) => Ok((Unknown(tag.into_owned().into()), None)),
+    }
+}
 impl Logged {
     /// A stored event as kept, and decoded once for the reader that needs it now (the check, a
     /// catch-up). An event that does not decode is logged here.
     pub(crate) fn read(thread_id: &ExecutionScope, stored: &StoredEvent) -> (Self, Option<Event>) {
-        let event = match wire::decode(&stored.payload) {
-            Ok(event) => Some(event),
+        let text: Arc<str> = stored.payload.to_string().into();
+        let (kind, event) = match classify(&text) {
+            Ok((kind, event)) => (Some(kind), event),
             Err(error) => {
                 tracing::warn!(thread = %thread_id, seq = stored.seq, event_type = %stored.event_type, %error, "a stored event does not decode as an AG-UI event");
-                None
+                (None, None)
             }
         };
-        let logged = Self {
-            seq: stored.seq,
-            text: stored.payload.to_string().into(),
-        };
-        (logged, event)
-    }
-
-    /// The event, decoded from its text; `None` when it does not decode (logged when read).
-    pub(crate) fn event(&self) -> Option<Event> {
-        wire::decode_text(&self.text).ok()
+        (
+            Self {
+                seq: stored.seq,
+                text,
+                kind,
+            },
+            event,
+        )
     }
 
     fn bytes(&self) -> usize {
-        self.text.len() + ENTRY_OVERHEAD
+        self.text.len()
+            + ENTRY_OVERHEAD
+            + match &self.kind {
+                Some(ag_ui::EventKind::Unknown(t)) => t.len(),
+                _ => 0,
+            }
     }
 }
 
@@ -733,7 +751,7 @@ async fn read_job(store: SubscriptionReads, mut job: Job) -> Read {
             }
         }
     }
-    let seed = if job.seed_needed
+    let seed = if (job.seed_needed || events.iter().any(|(_, event)| event.is_none()))
         && events
             .iter()
             .any(|(_, event)| matches!(event, Some(Event::RunStarted(_))))
@@ -853,6 +871,9 @@ fn take_in(inner: &Inner, read: Read) {
             followed.recent.clear();
         }
         followed.known = logged.seq;
+        if event.is_none() {
+            followed.check = Check::Waiting;
+        }
         if let Some(event) = &event
             && let Some(error) = followed.check.observe(event, read.seed.as_deref())
         {
@@ -1095,10 +1116,16 @@ mod tests {
             .unwrap();
         let reopened = stream.next().await.unwrap().unwrap();
         assert_eq!(reopened.seq, Some(cursor));
-        assert!(matches!(reopened.event, ag_ui::Event::RunStarted(_)));
+        assert!(matches!(
+            reopened.event().unwrap().unwrap(),
+            ag_ui::Event::RunStarted(_)
+        ));
         let next = stream.next().await.unwrap().unwrap();
         assert_eq!(next.seq, Some(cursor + 1));
-        assert!(matches!(next.event, ag_ui::Event::Custom(_)));
+        assert!(matches!(
+            next.event().unwrap().unwrap(),
+            ag_ui::Event::Custom(_)
+        ));
     }
 
     /// A followed thread keeps at most `RECENT` events and
@@ -1168,7 +1195,7 @@ mod tests {
         assert_eq!(seen.last().unwrap().seq, Some(head));
         for (frame, stored) in seen.iter().zip(&stored) {
             assert_eq!(frame.seq, Some(stored.seq));
-            assert_eq!(frame.payload(), Some(stored.payload.to_string().as_str()));
+            assert_eq!(frame.text(), stored.payload.to_string());
         }
         tailer.close().await;
     }

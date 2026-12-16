@@ -19,3 +19,38 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |
 | `reference-approval-http` | [Python API 레퍼런스](../../docs/design/python-api.html)의 승인 요청을 두 번째 터미널에서 보낸다. |
+
+## 동적으로 Agent 등록하기 <a id="agents"></a>
+
+저장소의 개발 버전이 필요하다. [정의](fixtures/agents/devops.yaml)와 [지침](fixtures/agents/devops.md)을 두 언어에서 함께 사용한다. 두 예제는 외부 모델을 호출하지 않고 `서비스는 정상입니다.`를 출력한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin agents-yaml
+uv run --locked --project examples/handbook python examples/handbook/python/agents-yaml.py
+```
+
+### 로컬 HTTP 서버
+
+[Rust](src/bin/agent-definitions.rs)와 [FastAPI](python/agent-definitions.py) 중 하나를 실행한다. 두 예제 모두 `127.0.0.1:8789`에서 테스트용 계정 한 명과 대화 `t1`을 사용한다. 합성 데이터만 넣는다. 실제 서비스에서는 앱의 인증, 프로젝트 멤버십과 게시 권한 검사를 연결한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin agent-definitions
+# 또는
+uv run --locked --project examples/handbook python examples/handbook/python/agent-definitions.py
+```
+
+다른 터미널에서 다음 순서로 호출한다. 등록은 201을 반환한다. 첫 실행을 마친 뒤 수정하면 다음 실행에 바뀐 지침이 적용된다. Rust 로컬 모델은 검증용 지침을 그대로 출력하고 Python 모델은 고정된 답을 돌려준다.
+
+```sh
+base=http://127.0.0.1:8789
+auth='Authorization: Bearer demo-editor'
+curl -fsS -H "$auth" "$base/agents" --json '{"key":"devops","model":"local","instructions":"첫 번째 지침"}'
+curl -fsS -H "$auth" "$base/threads/t1/runs" --json '{"agent":"devops","message":"상태 확인"}'
+curl -fsS -H "$auth" -H 'If-Match: "1"' -X PUT "$base/agents/devops" --json '{"key":"devops","model":"local","instructions":"두 번째 지침"}'
+curl -fsS -H "$auth" "$base/threads/t1/runs" --json '{"agent":"devops","message":"다시 확인"}'
+curl -fsS -H "$auth" "$base/agents/devops/history"
+```
+
+수정 요청을 같은 버전으로 다시 보내면 409다. 최신 정의는 `GET /agents/devops`로 읽는다. 삭제는 `DELETE /agents/devops`에 현재 버전의 `If-Match`를 보내면 된다. 삭제된 키는 이전 승인이 남아 있을 수 있으므로 재사용할 수 없다.
+
+Rust 서버는 `STONETREAD_HANDBOOK_MYSQL_URL`에 전용 테스트 데이터베이스를 지정하면 마이그레이션을 적용하고 정의와 실행 이력을 그곳에 보관한다. 같은 URL을 쓰는 두 번째 서버를 `--bin agent-definitions -- 8790`으로 시작하면 다른 프로세스에서 등록한 정의를 실행할 수 있다.

@@ -20,14 +20,14 @@ use stonetread_core::{
 use crate::INPUT_LIMIT;
 use crate::wire::STONETREAD;
 
-/// A run request body as an AG-UI request: `ag_ui::axum::extract::decode_with_warnings`, each
+/// A run request body as an AG-UI request: `RunAgentInput::decode`, each
 /// warning logged at `debug` with the thread id when there is one. An empty or malformed body:
 /// `INVALID_ARGUMENT` with the library's message. A top-level `"state": null` is removed
 /// before decoding, treating it as an absent state.
 pub fn decode(body: &[u8]) -> Result<RunAgentInput> {
     let cleaned = without_null_state(body);
     let body = cleaned.as_deref().unwrap_or(body);
-    match ag_ui::axum::extract::decode_with_warnings(body) {
+    match RunAgentInput::decode(body) {
         Ok((input, warnings)) => {
             for warning in warnings {
                 tracing::debug!(thread = %input.thread_id.as_str(), %warning, "the AG-UI request was read with a warning");

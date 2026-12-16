@@ -9,6 +9,7 @@
 //! The transaction clock is `UTC_TIMESTAMP(6)` plus the [`ClockOffset`], read after the
 //! scope row is locked or evaluated in the SQL statement.
 
+pub(crate) mod agents;
 mod dispatch;
 mod grants;
 mod input;

@@ -47,7 +47,7 @@ async fn streaming(log: &Log) {
 
 /// The value of a `CUSTOM stonetread.closing`.
 fn closing_value(frame: &Frame) -> Value {
-    let event = as_json(&frame.event);
+    let event = as_json(&frame.known_event());
     assert_eq!(event["type"], "CUSTOM", "{event}");
     assert_eq!(event["name"], "stonetread.closing", "{event}");
     event["value"].clone()
@@ -102,13 +102,13 @@ async fn rv29_close_between_runs_sends_a_closing_run_with_the_open_interrupts(ba
         subscriptions.close();
         let rest = to_end(&mut subscription).await;
         assert_eq!(types(&rest), ["RUN_STARTED", "CUSTOM", "RUN_FINISHED"]);
-        let started = as_json(&rest[0].event);
+        let started = as_json(&rest[0].known_event());
         assert_eq!(started["runId"], format!("catch-up {} {head}", log.thread));
         assert_eq!(
             closing_value(&rest[1]),
             json!({ "reason": "shutdown", "lastEventSeq": head })
         );
-        let finished = as_json(&rest[2].event);
+        let finished = as_json(&rest[2].known_event());
         if waiting {
             assert_eq!(finished["outcome"]["type"], "interrupt", "{finished}");
             assert_eq!(finished["outcome"]["interrupts"][0]["id"], "c1");
@@ -172,7 +172,7 @@ async fn rv30_a_deleted_thread_says_closing_thread_deleted(backend: Backend) {
     );
     assert_eq!(closing_value(&between_rest[1])["reason"], "thread_deleted");
     assert_eq!(
-        as_json(&between_rest[2].event)["outcome"]["type"],
+        as_json(&between_rest[2].known_event())["outcome"]["type"],
         "success"
     );
     for thread in [&log.thread, &idle.thread] {
@@ -337,7 +337,7 @@ async fn rv34_a_dropped_pending_next_during_close_loses_no_closing() {
         assert!(ended, "round {round}: {:?}", types(&got));
         let closings = got
             .iter()
-            .filter(|frame| as_json(&frame.event)["name"] == "stonetread.closing")
+            .filter(|frame| as_json(&frame.known_event())["name"] == "stonetread.closing")
             .count();
         assert_eq!(closings, 1, "round {round}: {:?}", types(&got));
         check(&[], &events(&got), true);
@@ -490,7 +490,7 @@ async fn rv37_close_before_the_first_poll_sends_the_closing_run(backend: Backend
     let frames = to_end(&mut subscription).await;
     assert_eq!(types(&frames), ["RUN_STARTED", "CUSTOM", "RUN_FINISHED"]);
     assert_eq!(
-        as_json(&frames[0].event)["runId"],
+        as_json(&frames[0].known_event())["runId"],
         format!("catch-up {} {start}", log.thread)
     );
     assert_eq!(

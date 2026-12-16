@@ -36,7 +36,7 @@ impl Subscriptions {
         let closed = self.closed.clone();
         let tailer = self.tailer.clone();
         let projected = async_stream::try_stream! {
-            yield frame(Event::run_started(name.as_str(), id.as_str()));
+            yield frame(&Event::run_started(name.as_str(), id.as_str()));
             let mut visited = HashSet::new();
             let mut interrupted = Vec::new();
             let mut pending = Vec::new();
@@ -63,16 +63,16 @@ impl Subscriptions {
                         Some(Ok(Event::RunError(error))) => {
                             failed.get_or_insert(error);
                         }
-                        Some(Ok(event)) => yield frame(event),
+                        Some(Ok(event)) => yield frame(&event),
                         Some(Err(error)) => {
-                            yield frame(failure(&error));
+                            yield frame(&failure(&error));
                             return;
                         }
                     }
                 }
             }
             if let Some(error) = failed {
-                yield frame(Event::RunError(error));
+                yield frame(&Event::RunError(error));
                 return;
             }
             let outcome = if cancelled {
@@ -85,7 +85,7 @@ impl Subscriptions {
                 RunOutcome::Success
             };
             let finished = RunFinishedEvent::new(name.as_str(), id.as_str()).with_outcome(outcome);
-            yield frame(finished.into());
+            yield frame(&finished.into());
         };
         Ok(Subscription {
             thread_id: thread.clone(),
@@ -94,12 +94,8 @@ impl Subscriptions {
     }
 }
 
-fn frame(event: Event) -> Frame {
-    Frame {
-        seq: None,
-        event,
-        payload: None,
-    }
+fn frame(event: &Event) -> Frame {
+    Frame::generated(None, event)
 }
 
 fn failure(error: &Error) -> Event {
@@ -214,8 +210,12 @@ fn execution<'a>(
                         if row.run_id.as_ref() != Some(&id) {
                             continue;
                         }
-                        let event = wire::decode(&row.payload)
+                        let (_, event) = crate::tail::classify(&row.payload.to_string())
                             .map_err(|_| Error::store(format!("invalid stored event at sequence {}", row.seq)))?;
+                        let Some(event)=event else {
+                            tracing::warn!(seq=row.seq,"skipping an unknown event in a run response");
+                            continue
+                        };
                         match event {
                             Event::RunStarted(_) => {}
                             Event::RunFinished(end) => {

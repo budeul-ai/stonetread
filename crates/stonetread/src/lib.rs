@@ -45,6 +45,14 @@
 extern crate self as stonetread;
 
 mod builder;
+pub mod definition;
+#[cfg(feature = "mysql")]
+pub use definition::MysqlAgents;
+pub use definition::{
+    AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,
+    AgentStore, AgentUses, Catalog, CatalogBuilder, CheckedAgent, ConnectRequest, MemoryAgents,
+    StoredAgent,
+};
 mod hooks;
 mod observer;
 mod output;
@@ -54,6 +62,8 @@ mod subagent;
 mod task_watch;
 
 pub mod agui;
+#[cfg(feature = "a2ui")]
+pub use stonetread_agui::a2ui;
 pub mod artifact;
 pub mod callbacks;
 #[cfg(feature = "mcp")]
@@ -68,6 +78,7 @@ pub mod tools {
     pub use stonetread_core::tools::{AskUser, ask_user};
 }
 
+pub use stonetread_core::agent::ToolBudgetSnapshot;
 /// What a model provider is made of: implement [`ModelProvider`] with these (`ModelRequest`,
 /// `ModelStream`, `ModelEvent`, `ModelError`, `ChatMessage`, ..).
 pub use stonetread_core::model;

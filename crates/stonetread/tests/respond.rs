@@ -38,19 +38,19 @@ async fn all(mut frames: Subscription) -> Vec<Frame> {
 fn shape(frames: &[Frame]) -> Vec<(Option<u64>, String)> {
     frames
         .iter()
-        .map(|frame| (frame.seq, type_of(&frame.event)))
+        .map(|frame| (frame.seq, type_of(&frame.known_event())))
         .collect()
 }
 
 fn text(frames: &[Frame]) -> String {
-    shown_text(frames.iter().map(|frame| &frame.event))
+    shown_text(&frames.iter().map(Frame::known_event).collect::<Vec<_>>())
 }
 
 /// The stream is one a client accepts, and it ends between runs.
 fn checked(frames: &[Frame]) {
     let mut check = StreamCheck::new(&[]);
     for frame in frames {
-        check.observe(&frame.event).unwrap();
+        check.observe(&frame.known_event()).unwrap();
     }
     check.finish(false).unwrap();
 }
@@ -142,7 +142,7 @@ async fn respond_gives_the_stored_state_and_the_stream_of_the_two_steps() -> sto
     assert_eq!(text(&two), text(&one));
     assert_eq!(text(&one), "안녕하세요, 민수 님.");
     assert_eq!(one[0].seq, Some(1));
-    assert!(matches!(one[0].event, Event::RunStarted(_)));
+    assert!(matches!(one[0].known_event(), Event::RunStarted(_)));
     checked(&one);
     assert_eq!(stored(&a, &thread).await, stored(&b, &thread).await);
     let (runs_a, runs_b) = (
@@ -200,7 +200,7 @@ async fn respond_carries_on_the_answers_of_resume_and_starts_no_run() -> stonetr
     assert!(
         resumed
             .iter()
-            .any(|frame| matches!(&frame.event, Event::ToolCallResult(_)))
+            .any(|frame| matches!(&frame.known_event(), Event::ToolCallResult(_)))
     );
     assert!(
         resumed
@@ -370,7 +370,7 @@ async fn a_request_while_a_run_is_in_progress_is_merged_and_the_stream_covers_bo
     let second = all(second).await;
     checked(&second);
     assert!(matches!(
-        second.last().map(|frame| &frame.event),
+        second.last().map(Frame::known_event),
         Some(Event::RunFinished(_))
     ));
     checked(&all(first).await);
@@ -408,10 +408,10 @@ async fn an_unknown_agent_fails_the_run_not_the_call() -> stonetread::Result<()>
     .await;
     let error = frames
         .iter()
-        .find(|frame| matches!(frame.event, Event::RunError(_)))
+        .find(|frame| matches!(frame.known_event(), Event::RunError(_)))
         .expect("a RUN_ERROR");
     assert_eq!(
-        serde_json::to_value(&error.event).unwrap()["code"],
+        serde_json::to_value(error.known_event()).unwrap()["code"],
         "AGENT_NOT_FOUND"
     );
     assert_eq!(runtime.stored_messages(&thread).await?.len(), 1);
@@ -472,7 +472,7 @@ async fn a_request_with_nothing_new_starts_no_run_and_still_gets_a_stream() -> s
     assert!(!joined.is_empty());
     checked(&joined);
     assert!(matches!(
-        joined.last().map(|frame| &frame.event),
+        joined.last().map(Frame::known_event),
         Some(Event::RunFinished(_))
     ));
     let after = all(runtime
@@ -481,7 +481,7 @@ async fn a_request_with_nothing_new_starts_no_run_and_still_gets_a_stream() -> s
     .await;
     assert!(!after.is_empty());
     checked(&after);
-    assert!(matches!(after[0].event, Event::RunStarted(_)));
+    assert!(matches!(after[0].known_event(), Event::RunStarted(_)));
 
     assert_eq!(runs(&store, &thread).await.len(), 1);
     assert_eq!(runtime.last_event_seq(&thread).await?, before);
@@ -553,7 +553,7 @@ async fn a_request_with_a_new_message_and_an_answer_does_both() -> stonetread::R
     .await;
     let mut check = StreamCheck::new(&held);
     for frame in &frames {
-        check.observe(&frame.event).unwrap();
+        check.observe(&frame.known_event()).unwrap();
     }
     check.finish(false).unwrap();
     assert!(
@@ -562,7 +562,7 @@ async fn a_request_with_a_new_message_and_an_answer_does_both() -> stonetread::R
             .all(|frame| frame.seq.is_none_or(|seq| seq > position))
     );
     assert!(matches!(
-        frames.last().map(|frame| &frame.event),
+        frames.last().map(Frame::known_event),
         Some(Event::RunFinished(_))
     ));
     assert_eq!(text(&frames), "보냈고, 제목도 바꿨습니다");

@@ -29,6 +29,7 @@ use crate::runtime::{Inner, Runtime};
 /// a resolver.
 #[must_use]
 pub struct RuntimeBuilder {
+    definitions: crate::definition::Config,
     store: Option<Arc<dyn Store>>,
     providers: Vec<Arc<dyn ModelProvider>>,
     agents: Vec<Agent>,
@@ -57,6 +58,7 @@ impl std::fmt::Debug for RuntimeBuilder {
 impl RuntimeBuilder {
     pub(crate) fn new() -> Self {
         Self {
+            definitions: crate::definition::Config::default(),
             store: None,
             providers: Vec::new(),
             agents: Vec::new(),
@@ -106,10 +108,51 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Puts an agent together for each run whose key has no fixed agent. A second call replaces
-    /// the first.
+    /// Register implementations available to published definitions.
+    pub fn catalog(mut self, catalog: crate::Catalog) -> Self {
+        self.definitions.duplicate |= self.definitions.catalog.replace(catalog).is_some();
+        self
+    }
+
+    /// Resolve non-static agents just before execution, including recovery.
+    pub fn agent_source(mut self, source: impl crate::AgentSource) -> Self {
+        self.definitions.duplicate |= self.definitions.source.replace(Arc::new(source)).is_some();
+        self
+    }
+
+    /// Add application-owned settings after the stored definition is authorized.
+    pub fn agent_layer<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(crate::RunStart, crate::StoredAgent) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<crate::AgentLayer, crate::ResolveError>>
+            + Send
+            + 'static,
+    {
+        self.definitions.duplicate |= self
+            .definitions
+            .layer
+            .replace(Arc::new(move |s, a| f(s, a).boxed()))
+            .is_some();
+        self
+    }
+
+    /// Check access before opening connections. Re-check any additions made by a layer.
+    pub fn agent_policy<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(crate::RunStart, crate::AgentUses) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<(), crate::ResolveError>> + Send + 'static,
+    {
+        self.definitions.duplicate |= self
+            .definitions
+            .authorize
+            .replace(Arc::new(move |s, a| f(s, a).boxed()))
+            .is_some();
+        self
+    }
+
+    /// Puts an agent together for each run whose key has no fixed agent.
     pub fn agent_resolver(mut self, resolver: impl AgentResolver) -> Self {
-        self.resolver = Some(Arc::new(resolver));
+        self.definitions.duplicate |= self.resolver.replace(Arc::new(resolver)).is_some();
         self
     }
 
@@ -407,9 +450,27 @@ impl RuntimeBuilder {
         self
     }
 
+    async fn prepare_definitions(&mut self) -> Result<Option<Arc<crate::definition::Definitions>>> {
+        let config = std::mem::take(&mut self.definitions);
+        let models = self.providers.iter().cloned().fold(
+            stonetread_core::ModelRegistry::new(),
+            stonetread_core::ModelRegistry::provider,
+        );
+        crate::definition::Definitions::setup(
+            config,
+            models,
+            &self.agents,
+            self.data.clone(),
+            self.settings.require_declared_permissions,
+            self.settings.hook_timeout,
+            self.resolver.is_some(),
+        )
+        .await
+    }
+
     /// Checks everything, starts the background work, and returns the Runtime.
     /// `INVALID_ARGUMENT` names the setting that is wrong; nothing is left running then.
-    pub async fn build(self) -> Result<Runtime> {
+    pub async fn build(mut self) -> Result<Runtime> {
         // 1. The store, then the store's limits, before anything starts (core part C-4).
         let Some(store) = self.store.clone() else {
             return Err(Error::invalid_argument(
@@ -417,7 +478,9 @@ impl RuntimeBuilder {
             ));
         };
         self.check_limits()?;
+        let definitions = Box::pin(self.prepare_definitions()).await?;
         let Self {
+            definitions: _,
             store: _,
             providers,
             agents,
@@ -435,6 +498,12 @@ impl RuntimeBuilder {
             manual,
         } = self;
 
+        let resolver = resolver.or_else(|| {
+            definitions
+                .as_ref()
+                .filter(|d| d.has_source())
+                .map(|d| d.clone() as Arc<dyn AgentResolver>)
+        });
         // 2. The tailer. Never a struct literal of `TailerSettings`: its `testing` field would
         // break one as soon as the feature is unified on.
         #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
@@ -501,7 +570,13 @@ impl RuntimeBuilder {
         let subscriptions = Subscriptions::new(store.clone(), tailer.clone(), flush_interval);
 
         // 7. The Runtime, and the observers' cell.
-        let inner = Arc::new(Inner::new(engine, store, subscriptions, tailer));
+        let inner = Arc::new(Inner::new(
+            engine,
+            store,
+            subscriptions,
+            tailer,
+            definitions,
+        ));
         cell.set(&inner);
         Ok(Runtime::from_inner(inner))
     }

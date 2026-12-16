@@ -41,7 +41,7 @@ async fn ended(tailer: &EventTailer, reader: tokio::task::JoinHandle<Vec<Frame>>
 fn runs_in(frames: &[Frame]) -> Vec<String> {
     frames
         .iter()
-        .filter_map(|frame| match &frame.event {
+        .filter_map(|frame| match &frame.known_event() {
             ag_ui::Event::RunStarted(started) => Some(started.run_id.as_str().to_owned()),
             _ => None,
         })
@@ -102,7 +102,7 @@ async fn b23_until_idle_waits_for_a_queued_run_that_can_start(backend: Backend) 
     let frames = ended(&pod.tailer, reader).await;
     assert_eq!(runs_in(&frames), ["rx", "ry"]);
     assert_eq!(
-        frames.last().unwrap().event.event_type().as_str(),
+        frames.last().unwrap().known_event().event_type().as_str(),
         "RUN_FINISHED"
     );
     check(&[], &events(&frames), false);

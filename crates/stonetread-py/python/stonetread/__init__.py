@@ -4,9 +4,13 @@ An application holds one `Runtime`: the store, the model providers, the agents, 
 the background. It starts runs, answers questions, and streams each thread's events as AG-UI.
 """
 
-from . import tools
+from . import tools, a2ui
+from ._definitions import AgentLayer, AgentSource, AgentRevision, ConnectRequest, MemoryAgents, AgentSpecError
+from ._native import AgentSpec, AgentStore, StoredAgent, CheckedAgent, AgentDir, Catalog
 from ._errors import (
     AgentNotFoundError,
+    AgentRevisionConflictError,
+    AgentAlreadyExistsError,
     AgentSetupFailedError,
     AnswerNotAllowedError,
     InternalError,
@@ -118,6 +122,20 @@ from ._runtime import SSE_HEADERS, ResponseStream, Runtime, Stream
 from ._tool import tool
 
 __all__ = [
+    "AgentLayer",
+    "AgentSource",
+    "AgentRevision",
+    "ConnectRequest",
+    "MemoryAgents",
+    "AgentSpecError",
+    "AgentSpec",
+    "AgentStore",
+    "StoredAgent",
+    "CheckedAgent",
+    "AgentDir",
+    "Catalog",
+    "a2ui",
+
     "MAX_OUTPUT_PAGE_SCAN",
     "SSE_HEADERS",
     "AcceptedMessage",
@@ -125,6 +143,8 @@ __all__ = [
     "AguiRunOptions",
     "Agent",
     "AgentNotFoundError",
+    "AgentRevisionConflictError",
+    "AgentAlreadyExistsError",
     "AgentSetupFailedError",
     "Answer",
     "AnswerNotAllowedError",

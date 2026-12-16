@@ -1,0 +1,179 @@
+use super::{PyChecked, PyStored, optional, stored};
+use crate::{errors, store::PyMysqlStore};
+use pyo3::{prelude::*, types::PyList};
+use std::sync::Arc;
+use stonetread::{AgentKey, AgentRead, AgentSource, AgentStore, Author, MemoryAgents, MysqlStore};
+
+#[derive(Clone)]
+enum Backend {
+    Memory(MemoryAgents),
+    Mysql(String, Arc<tokio::sync::OnceCell<MysqlStore>>),
+}
+#[pyclass(frozen, module = "stonetread", name = "AgentStore")]
+#[derive(Clone)]
+pub(crate) struct PyAgents(Backend);
+
+impl PyAgents {
+    pub(crate) fn memory(agents: MemoryAgents) -> Self {
+        Self(Backend::Memory(agents))
+    }
+    pub(crate) fn mysql(store: &PyMysqlStore) -> Self {
+        let (url, cell) = store.parts();
+        Self(Backend::Mysql(url, cell))
+    }
+    async fn store(&self) -> stonetread::Result<Box<dyn AgentStore>> {
+        match &self.0 {
+            Backend::Memory(agents) => Ok(Box::new(agents.clone())),
+            Backend::Mysql(url, cell) => {
+                Ok(Box::new(PyMysqlStore::connected(url, cell).await?.agents()))
+            }
+        }
+    }
+}
+impl AgentSource for PyAgents {
+    fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
+        Box::pin(async move { self.store().await?.get(key).await })
+    }
+}
+#[pymethods]
+impl PyAgents {
+    #[new]
+    fn new() -> Self {
+        Self::memory(MemoryAgents::new())
+    }
+    fn get<'py>(&self, py: Python<'py>, key: String) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        errors::coroutine(
+            py,
+            async move {
+                Ok(AgentSource::get(&this, &key.into())
+                    .await
+                    .map_err(stonetread::Error::from)?)
+            },
+            optional,
+        )
+    }
+    fn create<'py>(
+        &self,
+        py: Python<'py>,
+        agent: &PyChecked,
+        by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        let checked = agent.0.clone();
+        errors::coroutine(
+            py,
+            async move {
+                Ok(this
+                    .store()
+                    .await?
+                    .create(checked, &Author::new(by))
+                    .await?)
+            },
+            stored,
+        )
+    }
+    fn update<'py>(
+        &self,
+        py: Python<'py>,
+        agent: &PyChecked,
+        expected: String,
+        by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        let checked = agent.0.clone();
+        errors::coroutine(
+            py,
+            async move {
+                Ok(this
+                    .store()
+                    .await?
+                    .update(checked, &expected, &Author::new(by))
+                    .await?)
+            },
+            stored,
+        )
+    }
+    fn delete<'py>(
+        &self,
+        py: Python<'py>,
+        key: String,
+        expected: String,
+        by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        errors::coroutine(
+            py,
+            async move {
+                Ok(this
+                    .store()
+                    .await?
+                    .delete(&key.into(), &expected, &Author::new(by))
+                    .await?)
+            },
+            errors::none,
+        )
+    }
+    #[pyo3(signature=(after=None,limit=50))]
+    fn list<'py>(
+        &self,
+        py: Python<'py>,
+        after: Option<String>,
+        limit: u32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        errors::coroutine(
+            py,
+            async move {
+                Ok(this
+                    .store()
+                    .await?
+                    .list(after.map(AgentKey::from).as_ref(), limit)
+                    .await?)
+            },
+            |py, rows| {
+                let out = PyList::empty(py);
+                for row in rows {
+                    out.append(Bound::new(py, PyStored(row))?)?;
+                }
+                Ok(out.into_any())
+            },
+        )
+    }
+    #[pyo3(signature=(key,before=None,limit=50))]
+    fn history<'py>(
+        &self,
+        py: Python<'py>,
+        key: String,
+        before: Option<String>,
+        limit: u32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        errors::coroutine(
+            py,
+            async move {
+                Ok(this
+                    .store()
+                    .await?
+                    .history(&key.into(), before.as_deref(), limit)
+                    .await?)
+            },
+            |py, rows| {
+                let out = PyList::empty(py);
+                let revision = py
+                    .import("stonetread._definitions")?
+                    .getattr("AgentRevision")?;
+                for row in rows {
+                    out.append(revision.call1((
+                        row.key.as_str(),
+                        row.revision,
+                        row.spec.map(super::PySpec),
+                        row.changed_by,
+                        time::OffsetDateTime::from(row.changed_at),
+                    ))?)?;
+                }
+                Ok(out.into_any())
+            },
+        )
+    }
+}

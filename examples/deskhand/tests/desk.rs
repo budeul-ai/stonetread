@@ -662,7 +662,9 @@ async fn support_calling_ops_hands_the_work_over() -> anyhow::Result<()> {
     let mut runs = 0;
     while let Some(frame) = frames.next().await {
         let frame = frame?;
-        if let stonetread::agui::Event::RunFinished(e) = &frame.event {
+        if let stonetread::agui::Event::RunFinished(e) =
+            &frame.event().expect("valid event").expect("known event")
+        {
             // The person's message goes out first in a wrapping run ("news <uuid>", output.md).
             if !e.run_id.to_string().starts_with("news ") {
                 runs += 1;
