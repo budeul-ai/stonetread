@@ -16,6 +16,7 @@
 
 #[cfg(feature = "a2ui")]
 pub mod a2ui;
+pub mod media;
 mod projection;
 mod reads;
 mod request;

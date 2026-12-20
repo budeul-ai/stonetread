@@ -19,7 +19,6 @@ pub struct ArtifactRef {
 
 /// The app derives the idempotency key and attribution from the authorized
 /// tool context. The default payload is text. Binary backends may use `[u8]`.
-#[derive(Clone, Copy)]
 pub struct ArtifactWrite<'a, Content: ?Sized = str> {
     pub task: &'a str,
     pub key: &'a str,
@@ -27,6 +26,13 @@ pub struct ArtifactWrite<'a, Content: ?Sized = str> {
     pub content: &'a Content,
     pub saved_by: &'a str,
     pub approved_by: Option<&'a str>,
+}
+
+impl<Content: ?Sized> Copy for ArtifactWrite<'_, Content> {}
+impl<Content: ?Sized> Clone for ArtifactWrite<'_, Content> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// Host-provided storage. Commit a receipt and edition together. The same
@@ -54,4 +60,160 @@ pub trait ArtifactStore<Content: ?Sized = str>: Send + Sync {
         name: &'a str,
         revision: Option<u32>,
     ) -> BoxFuture<'a, Result<Option<Self::Artifact>, Self::StorageError>>;
+}
+
+/// One immutable text revision. The host decides how to persist and authorize it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Edition {
+    pub reference: ArtifactRef,
+    pub content: String,
+    pub saved_by: String,
+    pub approved_by: Option<String>,
+}
+
+/// Transactional building block for a host-owned `ArtifactStore`. Serialize this
+/// together with the host's task state, then publish the new value after commit.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct RevisionLog {
+    entries: Vec<(String, Edition)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevisionError {
+    Invalid,
+    KeyConflict,
+    StaleRevision,
+    Full,
+}
+
+impl RevisionLog {
+    /// Check the idempotency key before the optimistic version. Zero means create.
+    pub fn append(
+        &mut self,
+        write: ArtifactWrite<'_>,
+        expected: Option<u32>,
+    ) -> Result<ArtifactRef, RevisionError> {
+        if [write.task, write.key, write.name, write.saved_by]
+            .iter()
+            .any(|s| s.trim().is_empty())
+        {
+            return Err(RevisionError::Invalid);
+        }
+        if let Some((_, old)) = self
+            .entries
+            .iter()
+            .find(|(key, e)| e.reference.task_id == write.task && key == write.key)
+        {
+            if old.reference.name != write.name
+                || old.content != write.content
+                || old.saved_by != write.saved_by
+                || old.approved_by.as_deref() != write.approved_by
+            {
+                return Err(RevisionError::KeyConflict);
+            }
+            return Ok(old.reference.clone());
+        }
+        let current = self
+            .read(write.task, write.name, None)
+            .map_or(0, |e| e.reference.revision);
+        if expected.is_some_and(|r| r != current) {
+            return Err(RevisionError::StaleRevision);
+        }
+        let reference = ArtifactRef {
+            task_id: write.task.into(),
+            name: write.name.into(),
+            revision: current.checked_add(1).ok_or(RevisionError::Full)?,
+        };
+        self.entries.push((
+            write.key.into(),
+            Edition {
+                reference: reference.clone(),
+                content: write.content.into(),
+                saved_by: write.saved_by.into(),
+                approved_by: write.approved_by.map(str::to_owned),
+            },
+        ));
+        Ok(reference)
+    }
+
+    /// All editions belonging to this task, newest first.
+    pub fn revisions(&self, task: &str) -> impl Iterator<Item = &Edition> {
+        self.entries
+            .iter()
+            .rev()
+            .map(|(_, e)| e)
+            .filter(move |e| e.reference.task_id == task)
+    }
+
+    #[must_use]
+    pub fn read(&self, task: &str, name: &str, revision: Option<u32>) -> Option<&Edition> {
+        self.revisions(task).find(|e| {
+            e.reference.name == name && revision.is_none_or(|r| e.reference.revision == r)
+        })
+    }
+
+    /// UTF-8 bytes held in strings, excluding serialization and allocation overhead.
+    #[must_use]
+    pub fn size_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|(key, e)| {
+                key.len()
+                    + e.reference.name.len()
+                    + e.content.len()
+                    + e.reference.task_id.len()
+                    + e.saved_by.len()
+                    + e.approved_by.as_ref().map_or(0, String::len)
+            })
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+    #[test]
+    fn retry_after_restore_and_exact_reads() {
+        let a = ArtifactWrite {
+            task: "t",
+            key: "a",
+            name: "draft",
+            content: "one",
+            saved_by: "editor",
+            approved_by: None,
+        };
+        let mut log = RevisionLog::default();
+        let first = log.append(a, Some(0)).unwrap();
+        let mut log: RevisionLog =
+            serde_json::from_str(&serde_json::to_string(&log).unwrap()).unwrap();
+        let b = ArtifactWrite {
+            key: "b",
+            content: "two",
+            ..a
+        };
+        assert_eq!(log.append(b, Some(0)), Err(RevisionError::StaleRevision));
+        assert_eq!(log.append(b, Some(1)).unwrap().revision, 2);
+        assert_eq!(log.append(a, Some(0)).unwrap(), first);
+        assert_eq!(
+            log.append(ArtifactWrite { key: "a", ..b }, None),
+            Err(RevisionError::KeyConflict)
+        );
+        assert_eq!(log.read("t", "draft", Some(1)).unwrap().content, "one");
+        assert!(log.read("t", "draft", Some(3)).is_none());
+        assert!(log.read("other", "draft", None).is_none());
+        assert_eq!(
+            log.append(ArtifactWrite { task: "other", ..a }, Some(0))
+                .unwrap()
+                .revision,
+            1
+        );
+        assert_eq!(
+            log.revisions("t")
+                .map(|e| e.reference.revision)
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(log.read("t", "draft", None).unwrap().content, "two");
+    }
 }

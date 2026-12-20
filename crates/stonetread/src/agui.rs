@@ -11,6 +11,7 @@
 
 #[cfg(feature = "testing")]
 pub use stonetread_agui::StreamCheck;
+pub use stonetread_agui::media;
 pub use stonetread_agui::{
     Event, EventKind, EventType, Input, InputLimit, Message, RunAgentInput, RunSnapshot,
     RunToolCall, Sse, ThreadSnapshot, Tool, decode, frame, last_event_id, sse,
