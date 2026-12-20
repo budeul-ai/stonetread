@@ -37,13 +37,13 @@ stonetread-agui = { path = "crates/stonetread-agui", version = "=0.2.0" }
 ag-ui-a2ui = { version = "=1.0.0-alpha.4", features = ["ag-ui"] }
 ag-ui = { version = "=1.0.0-alpha.4", default-features = false }
 # MCP client for stonetread-mcp: Streamable HTTP over the workspace's reqwest, no server parts.
-rmcp = { version = "=3.10.0", default-features = false, features = [
+rmcp = { version = "=3.15.0", default-features = false, features = [
   "client",
   "reqwest",
   "transport-streamable-http-client-reqwest",
 ] }
 # The SSE frame type in rmcp's HTTP backend trait; rmcp does not re-export it.
-sse-stream = "0.2.6"
+sse-stream = "0.3.0"
 
 # ---- async ----
 async-stream = "0.3.6"
@@ -60,9 +60,9 @@ schemars = "1.2.3"
 serde_path_to_error = "0.1.20"
 strum = { version = "0.28.0", features = ["derive"] }
 hex = "0.4.3"
-jsonschema = { version = "0.61.2", default-features = false }
+jsonschema = { version = "0.66.1", default-features = false }
 # RFC 6902 patches for the thread's shared state (the version ag-ui already brings in).
-json-patch = { version = "4.2.0", default-features = false }
+json-patch = { version = "6.0.0", default-features = false }
 unicode-segmentation = "1.12"
 uuid = { version = "1.29.2", features = ["v7"] }
 # Skill fingerprints (the same on every pod) and SKILL.md front matter.
@@ -94,7 +94,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 proc-macro-crate = "3.5.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
-syn = "2.0.119"
+syn = "3.0.10"
 
 # ---- diagnostics ----
 # Dev-only: the example pages' tests return `anyhow::Result`.
