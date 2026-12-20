@@ -16,6 +16,8 @@
 
 #[cfg(feature = "a2ui")]
 pub mod a2ui;
+mod activity;
+pub use activity::ToolActivity;
 pub mod media;
 mod projection;
 mod reads;

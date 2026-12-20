@@ -111,15 +111,8 @@ async fn render(
     let surface = args
         .into_spec(catalog.0.catalog_id())
         .with_version(catalog.version());
-    let call = cx.tool_call_id().as_str();
-    let short;
-    let id = if call.len() + SURFACE_ACTIVITY_TYPE.len() + 1 > stonetread_core::id::MAX_ID_LEN {
-        short = hex::encode(Sha256::digest(call.as_bytes()));
-        short.as_str()
-    } else {
-        call
-    };
-    let mut result = painter.settle(id, &assemble_ops(intent, &surface))?;
+    let call = activity_key(cx.tool_call_id().as_str());
+    let mut result = painter.settle(&call, &assemble_ops(intent, &surface))?;
     let Some(Event::ActivitySnapshot(snapshot)) = result.activities.pop() else {
         return Err(ToolError::new("missing surface snapshot"));
     };
@@ -128,4 +121,47 @@ async fn render(
         SURFACE_ACTIVITY_TYPE,
         snapshot.content,
     ))
+}
+
+fn activity_key(call: &str) -> std::borrow::Cow<'_, str> {
+    if call.len() + SURFACE_ACTIVITY_TYPE.len() + 1 > stonetread_core::id::MAX_ID_LEN {
+        hex::encode(Sha256::digest(call.as_bytes())).into()
+    } else {
+        call.into()
+    }
+}
+
+/// Find the most recent change to each surface in a visible thread.
+/// Use the tool result's sequence when both the result and a delayed activity
+/// describe the same change. Ignore ordinary text, including JSON-looking replies.
+/// Pair with [`surfaces_in`] to exclude deleted surfaces and check the catalog.
+#[must_use]
+pub fn surface_positions(
+    messages: &[stonetread_core::StoredMessage],
+) -> std::collections::BTreeMap<String, u64> {
+    use ag_ui_a2ui::adapters::agui::{operations_in, surface_activity_id};
+    let mut positions = std::collections::BTreeMap::new();
+    let mut painted = std::collections::HashSet::new();
+    for m in messages {
+        if m.incomplete || m.for_agent.is_some() || !m.visible {
+            continue;
+        }
+        let Some(wire) = crate::wire::message(m, Some(m.seq)) else {
+            continue;
+        };
+        let Some(operations) = operations_in(&wire) else {
+            continue;
+        };
+        if let Some(call) = &m.tool_call_id {
+            painted.insert(surface_activity_id(&activity_key(call.as_str())).to_string());
+        } else if painted.contains(m.id.as_str()) {
+            continue;
+        }
+        for operation in operations {
+            if let Some(surface) = operation.surface_id() {
+                positions.insert(surface.to_owned(), m.seq);
+            }
+        }
+    }
+    positions
 }

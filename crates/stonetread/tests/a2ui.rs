@@ -52,6 +52,7 @@ async fn retry_two_renders_then_update_and_join() -> anyhow::Result<()> {
         .create(rt.check_agent(s).await?, &Author::user("me"))
         .await?;
     let t = ThreadId::from("cart");
+    let mut last_position = 0;
     for (answer, expected) in [("painted", 2), ("updated", 3)] {
         let r = rt
             .run(RunRequest::new(&t, "shop").message(Message::user("render")))
@@ -60,6 +61,16 @@ async fn retry_two_renders_then_update_and_join() -> anyhow::Result<()> {
             .await?;
         assert_eq!(r.text(), answer, "{r:?}");
         assert_eq!(total(&rt, &t).await?, expected);
+        let history = rt.snapshot(&t).await?.messages;
+        let positions = a2ui::surface_positions(&history);
+        let expected_seq = history
+            .iter()
+            .rfind(|m| m.tool_call_id.is_some())
+            .expect("result")
+            .seq;
+        assert_eq!(positions["cart"], expected_seq);
+        assert!(expected_seq > last_position);
+        last_position = expected_seq;
     }
     assert_eq!(
         rt.snapshot(&t)
