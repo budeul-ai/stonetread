@@ -133,7 +133,7 @@ fn marker(method: &mut ImplItemFn) -> syn::Result<Option<Options>> {
 }
 
 fn owner(imp: &ItemImpl) -> syn::Result<&Ident> {
-    if let Some((_, path, _)) = &imp.trait_ {
+    if let Some((path, _)) = &imp.trait_ {
         return Err(Error::new_spanned(
             path,
             "#[toolset] requires an inherent impl",

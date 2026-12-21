@@ -524,9 +524,10 @@ fn check_signature(sig: &syn::Signature, method: bool) -> syn::Result<()> {
         ));
     }
     if method {
-        if !sig.receiver().is_some_and(|r| {
-            r.reference.is_some() && r.mutability.is_none() && r.colon_token.is_none()
-        }) {
+        if !sig
+            .receiver()
+            .is_some_and(|r| matches!(r.kind, syn::ReceiverKind::Reference(_, _, None)))
+        {
             return Err(Error::new_spanned(
                 &sig.inputs,
                 "a #[toolset] method must take `&self` first",

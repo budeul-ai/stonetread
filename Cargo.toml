@@ -42,8 +42,9 @@ rmcp = { version = "=3.15.0", default-features = false, features = [
   "reqwest",
   "transport-streamable-http-client-reqwest",
 ] }
-# The SSE frame type in rmcp's HTTP backend trait; rmcp does not re-export it.
-sse-stream = "0.3.0"
+# The SSE frame type in rmcp's HTTP backend trait; rmcp does not re-export it, so this is the
+# version rmcp uses.
+sse-stream = "0.2.6"
 
 # ---- async ----
 async-stream = "0.3.6"
@@ -62,7 +63,7 @@ strum = { version = "0.28.0", features = ["derive"] }
 hex = "0.4.3"
 jsonschema = { version = "0.66.1", default-features = false }
 # RFC 6902 patches for the thread's shared state (the version ag-ui already brings in).
-json-patch = { version = "6.0.0", default-features = false }
+json-patch = { version = "4.2.0", default-features = false }
 unicode-segmentation = "1.12"
 uuid = { version = "1.29.2", features = ["v7"] }
 # Skill fingerprints (the same on every pod) and SKILL.md front matter.

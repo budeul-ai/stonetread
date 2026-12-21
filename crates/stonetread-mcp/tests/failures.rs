@@ -645,11 +645,10 @@ fn html_page(status: u16) -> Raw {
     )
 }
 
-/// A refusal whose error page is over rmcp's 64 KiB limit for error bodies ran
-/// nothing, whatever its size. rmcp gives no status for it, so a 401 or 403 without a challenge
-/// and with such a page is "not sent" rather than asked again (the accepted gap).
+/// A refusal ran nothing, whatever the size of its error page. rmcp reads the first 64 KiB and
+/// keeps the status, so a 401 or 403 without a challenge is still a refusal of the credentials.
 #[tokio::test]
-async fn a_refusal_with_a_large_error_page_is_not_sent() {
+async fn a_refusal_with_a_large_error_page_is_sorted_by_its_status() {
     for status in [404u16, 400, 302, 401, 403] {
         let server = calls_answered_with(move |_| html_page(status)).await;
         let error = toolset(&server.url)
@@ -658,7 +657,14 @@ async fn a_refusal_with_a_large_error_page_is_not_sent() {
             .call(call("create_page", json!({})), &cx("alice"))
             .await
             .unwrap_err();
-        assert!(is_not_sent(&error), "{status}: {error:?}");
+        if matches!(status, 401 | 403) {
+            assert!(
+                matches!(error, ToolsetCallError::Unauthorized(_)),
+                "{status}: {error:?}"
+            );
+        } else {
+            assert!(is_not_sent(&error), "{status}: {error:?}");
+        }
         assert!(
             !error.message().contains("ran"),
             "{status}: {}",

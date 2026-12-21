@@ -11,7 +11,7 @@ SQLx는 쿼리를 바인딩한다. 어떤 상태와 이벤트를 같은 트랜�
 | Context | [tiktoken-rs](https://docs.rs/tiktoken-rs/0.12.1/tiktoken_rs/)와 [tokenizers](https://docs.rs/tokenizers/0.23.2/tokenizers/)를 모델별 선택 기능으로 지원 | 문맥 범위, 예산, 압축 시점, 인계 시 동일한 추정 방식 |
 | Runtime | Tokio와 현재 큐 유지. [backon](https://docs.rs/backon/1.7.0/backon/)은 기존 정책과 비교한 뒤 보류. [Apalis](https://docs.rs/apalis/1.3.0/apalis/)로 큐 교체는 보류 | 대화 직렬화, 병합, 선행 조건, 담당권과 인계 |
 | Model Provider | [LinesCodec](https://docs.rs/tokio-util/0.7.20/tokio_util/codec/struct.LinesCodec.html) 부분 활용. [async-openai](https://docs.rs/async-openai/0.43.0/async_openai/)는 Responses 전용 어댑터로 적용 | 모델 옵션, 조각 결합, 중간 실패와 사용량 처리 |
-| MCP | [rmcp](https://docs.rs/rmcp/3.10.0/rmcp/service/struct.Peer.html) 연결 유지. [lru](https://docs.rs/lru/0.19.2/lru/)는 마지막 목록에 한정. [moka](https://docs.rs/moka/0.12.16/moka/future/struct.Cache.html)는 동시 조회 묶기에 적용 | 목록별 만료·최대 개수, 이전 목록 사용 조건과 표시 |
+| MCP | [rmcp](https://docs.rs/rmcp/3.15.0/rmcp/service/struct.Peer.html) 연결 유지. [lru](https://docs.rs/lru/0.19.2/lru/)는 마지막 목록에 한정. [moka](https://docs.rs/moka/0.12.16/moka/future/struct.Cache.html)는 동시 조회 묶기에 적용 | 목록별 만료·최대 개수, 이전 목록 사용 조건과 표시 |
 | Storage | [SQLx QueryBuilder](https://docs.rs/sqlx/0.9.0/sqlx/struct.QueryBuilder.html)로 동적 바인딩 간소화 | 실행 범위 잠금, 원자적 기록, 일괄 쓰기, 재시도 가능 오류 |
 | SDK | Rust 함수 어댑터를 채택하고 [async-trait](https://docs.rs/async-trait/0.1.92/async_trait/)는 보류. [pyo3-async-runtimes](https://docs.rs/pyo3-async-runtimes/0.30.0/pyo3_async_runtimes/)는 Future 변환에 적용 | Rust·Python의 동일한 실행 결과, 대기 취소와 실제 취소 구분 |
 | Observability | [tracing-opentelemetry](https://docs.rs/tracing-opentelemetry/0.34.0/tracing_opentelemetry/)와 OTLP는 앱에서 선택 | 실행 단계, 상태와 측정 단위, 완료 이력 |
