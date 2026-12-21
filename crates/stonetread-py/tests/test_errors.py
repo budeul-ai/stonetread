@@ -173,7 +173,7 @@ async def test_a_hook_exception_is_logged_with_its_traceback(caplog: pytest.LogC
         await ask(rt)
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "lookup" in r.getMessage()]
     assert len(warnings) == 1
-    assert warnings[0].exc_info is not None
+    assert warnings[0].exc_info
     assert warnings[0].exc_info[0] is LookupError
     on_purpose = [r for r in caplog.records if "refuses" in r.getMessage()]
     assert [r.levelno for r in on_purpose] == [logging.DEBUG]
