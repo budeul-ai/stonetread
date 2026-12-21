@@ -114,7 +114,7 @@ result = await report.wait()
 
 ## 파일과 화면의 책임 범위
 
-앱은 선택적으로 Rust의 [ArtifactStore와 ArtifactRef](../../crates/stonetread/src/artifact.rs)를 사용한다. 저장소는 같은 작업과 호출 키에 같은 결과를 반환하며, 다른 입력이면 거절한다. 버전이 지정된 참조는 그 버전만 가리킨다. 파일의 보존 기간과 접근권, 실제 저장 공간은 앱이 관리한다.
+앱은 선택적으로 Rust의 [ArtifactStore와 ArtifactRef](../../crates/stonetread/src/artifact.rs)를 사용한다. 저장소는 같은 작업과 호출 키에 같은 결과를 반환하며, 다른 입력이면 거절한다. 버전이 지정된 참조는 그 버전만 가리킨다. 파일의 보존 기간과 접근권, 실제 저장 공간은 앱이 관리한다. 읽은 버전을 확인하고 저장하는 구현은 [문서 버전 예제](../../examples/handbook/src/bin/app-document-versions.rs)에 있다.
 
 브라우저는 [AG-UI의 TypeScript 클라이언트](https://docs.ag-ui.com/sdk/js/client/overview)를 사용할 수 있다. React 제품에서 [CopilotKit의 useAgent](https://docs.copilotkit.ai/backend/ag-ui)로 이벤트에 접근할 수 있다. 대화별 구독과 커서, `stonetread.message`·`stonetread.task` 확장 이벤트는 호스트의 연결 코드와 함께 검증한다. 한 대화를 떠날 때 이전 요청의 응답으로 새 화면을 갱신하지 않도록 한다.
 
