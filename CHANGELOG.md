@@ -2,6 +2,7 @@
 
 ## Unreleased · 0.2.0
 
+- Map mixed text and media input in its original order with `agui::media::map_content`. The application supplies the media policy. Publish a tool call's state and execution time with `agui::ToolActivity`, and restore A2UI surfaces at their place in a conversation with `a2ui::surface_positions`.
 - Use the native Gemini Developer API from Rust or Python with `gemini()` and a `gemini:<model-id>` agent. Stream text, call functions and resume after approval. Signed function turns stay in the model call record. [Provider guide](docs/components/model-provider.mdx#gemini)
 - Enable independent tasks for catalog or resolver agents with Rust `task_lead` or Python `task_leads`. When both a question and its public reply are in view, the model sees the recipient even if replies finished out of order.
 - Mount `RunApi` separately to create conversations, admit messages idempotently and resume the exact interrupted run. Read `run_snapshot` for the applied definition revision, visible response and continuation links.

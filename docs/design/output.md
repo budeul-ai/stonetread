@@ -496,3 +496,9 @@ StoneTread는 AG-UI Rust SDK의 요청 디코더, 이벤트 타입, 재생과 �
 StoneTread가 저장과 전달의 경계를 정한다. 요청에서 답·사용자 메시지·도구 결과를 분류하고, thread마다 이벤트 순번을 부여해 SSE `id:`에 기록한다. `EventTailer`와 `Subscriptions`는 저장소를 공유하는 프로세스에 재생과 실시간 전달을 제공한다. 대화 스냅숏, 따라잡기, `until_idle`, 종료 이벤트는 이 구독 계층에서 구성한다.
 
 재생은 이미 커밋한 payload를 그대로 보낸다. 따라잡기 프레임을 만들 때는 저장된 payload를 읽어 현재 상태에 적용한다. 클라이언트와 검증 조건은 [AG-UI Client Probes](../reference/agui-client-probes.md), 핸들러에서 쓰는 API는 [AG-UI & SSE](../components/streaming.mdx)에서 확인할 수 있다.
+
+### 도구 상태와 화면 위치 복원
+
+도구 진행 상황을 표시할 때 서버는 권한을 확인한 범위에서 공개할 호출만 선택한다. `agui::ToolActivity::from_record`에 저장된 호출과 공개용 이름을 넘기면 호출 ID, 상태, 요청 메시지 순번과 도구 순서가 남는다. 시작과 종료가 모두 기록된 경우 실행 시간도 밀리초로 제공한다. 인자, 계정, 오류 원문, 도구 결과 본문은 포함하지 않는다. `snapshot`에는 호출마다 고유하고 재접속해도 같은 활동 ID를 넘긴다. 승인 후 다른 실행이 끝낸 호출도 같은 `stonetread.tool` 활동을 갱신한다.
+
+`a2ui::surface_positions`는 저장된 대화에서 화면별 마지막 변경 순번을 구한다. 도구 결과와 나중에 기록된 활동이 같은 변경을 나타내면 도구 결과의 위치를 사용한다. 실제 화면은 `surfaces_in`으로 복원하고, 앱이 지원하는 카탈로그와 삭제 여부를 확인한 뒤 해당 위치에 표시한다.

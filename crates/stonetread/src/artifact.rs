@@ -19,7 +19,6 @@ pub struct ArtifactRef {
 
 /// The app derives the idempotency key and attribution from the authorized
 /// tool context. The default payload is text. Binary backends may use `[u8]`.
-#[derive(Clone, Copy)]
 pub struct ArtifactWrite<'a, Content: ?Sized = str> {
     pub task: &'a str,
     pub key: &'a str,
@@ -27,6 +26,13 @@ pub struct ArtifactWrite<'a, Content: ?Sized = str> {
     pub content: &'a Content,
     pub saved_by: &'a str,
     pub approved_by: Option<&'a str>,
+}
+
+impl<Content: ?Sized> Copy for ArtifactWrite<'_, Content> {}
+impl<Content: ?Sized> Clone for ArtifactWrite<'_, Content> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// Host-provided storage. Commit a receipt and edition together. The same
@@ -54,4 +60,24 @@ pub trait ArtifactStore<Content: ?Sized = str>: Send + Sync {
         name: &'a str,
         revision: Option<u32>,
     ) -> BoxFuture<'a, Result<Option<Self::Artifact>, Self::StorageError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `derive` would ask the content itself to be `Copy`, which text is not.
+    #[test]
+    fn a_text_write_can_be_reused_for_a_retry() {
+        let write = ArtifactWrite {
+            task: "task",
+            key: "call",
+            name: "draft",
+            content: "text",
+            saved_by: "editor",
+            approved_by: None,
+        };
+        let retry = write;
+        assert_eq!((write.key, write.content), (retry.key, retry.content));
+    }
 }
