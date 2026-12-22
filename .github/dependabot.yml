@@ -12,6 +12,9 @@ updates:
     ignore:
       - dependency-name: "ag-ui"
       - dependency-name: "ag-ui-a2ui"
+      # Their types cross into rmcp and ag-ui. Move them together with those crates.
+      - dependency-name: "sse-stream"
+      - dependency-name: "json-patch"
     directories:
       - "/"
       - "/admin"

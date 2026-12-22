@@ -58,13 +58,14 @@ fn http_error(error: &DynamicTransportError) -> Option<&StreamableHttpError<reqw
         .downcast_ref::<StreamableHttpError<reqwest::Error>>()
 }
 
-/// rmcp's limit on a success answer's body (rmcp 3.10.0, `MAX_JSON_RESPONSE_SIZE`) and on one
-/// SSE event (`DEFAULT_MAX_SSE_EVENT_SIZE`). A refusal's body is cut off at 64 KiB instead.
+/// rmcp's limit on a JSON answer's body (rmcp 3.15.0, `StreamableHttpResponseLimits`) and on one
+/// SSE event (`DEFAULT_MAX_SSE_EVENT_SIZE`). Of a refusal's error page rmcp keeps the status and
+/// the first 64 KiB.
 pub(crate) const SUCCESS_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Whether a success answer was larger than rmcp's 16 MiB limit: the tool ran and its result
-/// cannot be read. A refusal whose body is over rmcp's 64 KiB limit for error bodies
-/// is not this.
+/// cannot be read. rmcp gives the same error for a refusal with a JSON body over the limit, so
+/// that one is also said to have run; a refusal with any other body keeps its status.
 pub(crate) fn is_too_large(error: &DynamicTransportError) -> bool {
     matches!(
         http_error(error),
@@ -139,17 +140,6 @@ pub(crate) fn sort_transport(error: &DynamicTransportError, step: Step) -> Failu
             Failure::NotSent("the request to the tool server could not be made".into())
         }
         StreamableHttpError::UnexpectedServerResponse(text) => sort_status_text(text),
-        // Rmcp reads at most 64 KiB of a refusal (a 3xx or a 4xx without a usable
-        // body; 429 and 5xx keep their status) and then gives no status. A refusal ran
-        // nothing, so it is not sent. The gap rmcp leaves: a 401 or 403 without a challenge and
-        // with a body over 64 KiB is not sent rather than asked again; the next call asks the
-        // application anyway.
-        StreamableHttpError::ResponseBodyTooLarge { max_size } if *max_size < SUCCESS_BODY_LIMIT => {
-            Failure::NotSent(
-                "the tool server refused the request, and its error page was too large to read"
-                    .into(),
-            )
-        }
         _ => Failure::Unknown("the tool server's answer could not be read".into()),
     }
 }

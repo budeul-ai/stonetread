@@ -129,7 +129,7 @@ pub(crate) struct Backend {
     oversized: Oversized,
 }
 
-/// rmcp 3.10.0's error for an SSE event over its limit is private (`BoundedSseStreamError::
+/// rmcp 3.15.0's error for an SSE event over its limit is private (`BoundedSseStreamError::
 /// EventTooLarge`, client_side_sse.rs:20-26); only its text tells it apart. The test
 /// `an_sse_result_over_16_mib_is_said_to_have_run` fails if rmcp changes it.
 fn is_event_too_large(error: &SseError) -> bool {
