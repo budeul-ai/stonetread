@@ -2,7 +2,7 @@
 name = "room-booking"
 version = "0.1.0"
 requires-python = ">=3.14"
-dependencies = ["stonetread", "fastapi>=0.168.1,<0.170", "uvicorn>=0.58.0,<0.60"]
+dependencies = ["stonetread", "fastapi>=0.168.3,<0.170", "uvicorn>=0.58.0,<0.60"]
 
 [dependency-groups]
 dev = ["httpx2>=2.18.1,<3", "pytest>=9.2,<10"]
