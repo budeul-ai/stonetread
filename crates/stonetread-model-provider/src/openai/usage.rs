@@ -90,12 +90,18 @@ impl From<OpenAiUsage> for Usage {
             .or(input.cache_creation_tokens)
             .or(raw.cache_creation_tokens)
             .or(raw.cache_creation_input_tokens);
-        let breakdown = input
-            .cache_write_tokens_details
-            .or(raw.cache_write_tokens_details)
-            .or(input.cache_creation)
-            .or(raw.cache_creation)
-            .and_then(Lifetimes::counts);
+        // A compatible endpoint may send empty placeholders. Prefer the
+        // first recognized breakdown, including an explicit zero, without
+        // adding aliases together.
+        let breakdown = [
+            input.cache_write_tokens_details,
+            raw.cache_write_tokens_details,
+            input.cache_creation,
+            raw.cache_creation,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Lifetimes::counts);
         match (total, breakdown) {
             (Some(n), Some(w)) if w.total() <= n => usage.cache_writes(w.with(None, n - w.total())),
             (Some(n), _) => usage.cache_write_tokens(n),
@@ -132,6 +138,32 @@ mod tests {
         assert_eq!(chat.cache_writes.thirty_minutes, 2);
         assert_eq!(chat.cache_writes.twelve_hours, 5);
         assert_eq!(chat.cache_writes.unclassified, 2);
+    }
+
+    #[test]
+    fn empty_details_do_not_hide_a_reported_lifetime_breakdown() {
+        for empty in [
+            json!({}),
+            json!({"ttl_30m_tokens":null}),
+            json!({"unknown":9}),
+        ] {
+            let usage = parse(json!({
+                "prompt_tokens": 20, "cache_creation_input_tokens": 8,
+                "prompt_tokens_details": {"cached_tokens": 5, "cache_write_tokens_details": empty},
+                "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}
+            }));
+            assert_eq!(usage.cache_write(), Some(8));
+            assert_eq!(usage.uncached_input(), Some(7));
+            assert_eq!(
+                usage.cache_writes.by_ttl().collect::<Vec<_>>(),
+                [(Some(300), 3), (Some(3600), 4), (None, 1)]
+            );
+        }
+        let explicit = parse(json!({
+            "input_tokens_details": {"cache_write_tokens_details": {"ttl_30m_tokens":0}},
+            "cache_creation": {"ephemeral_5m_input_tokens": 3}
+        }));
+        assert_eq!(explicit.cache_write(), Some(0));
     }
 
     #[test]
