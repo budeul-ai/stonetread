@@ -517,8 +517,17 @@ pub(super) async fn record_response(
         }
         let (record, writes) = review.finish()?;
         if let Some(writes) = writes {
-            for (key, entry) in writes.entries(tx.scope.last_event_seq, tx.open_interrupts().await?)
-            {
+            // Keep client tools in the POST boundary, separate from thread-wide cards.
+            let questions = tx
+                .questions_where(
+                    "q.status = 'pending' AND q.blocking = 1 AND q.kind <> 'subagent'",
+                    &[],
+                )
+                .await?
+                .into_iter()
+                .map(|(_, q)| q.to_pending())
+                .collect();
+            for (key, entry) in writes.entries(tx.scope.last_event_seq, questions) {
                 save_receipt(&mut tx, &key, &entry).await?;
             }
         }

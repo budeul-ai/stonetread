@@ -47,10 +47,11 @@ impl Subscriptions {
                 }
             };
             let mut interrupted = Vec::new();
+            let mut pending = Vec::new();
             if runs.is_empty() {
                 interrupted.extend(admission.cards(|_| true));
+                pending.extend(client_calls(admission.open.iter()));
             }
-            let mut pending = Vec::new();
             let mut cancelled = false;
             let mut failed = None;
             for run in runs {
@@ -151,6 +152,15 @@ impl Admission {
             .collect()
     }
 
+    fn waiting(&self, select: impl Fn(&QuestionRecord) -> bool) -> Option<RunOutcome> {
+        let cards = self.cards(&select);
+        if !cards.is_empty() {
+            return Some(RunOutcome::interrupt(cards));
+        }
+        let ids = client_calls(self.open.iter().filter(|q| select(q)));
+        (!ids.is_empty()).then(|| RunOutcome::success_with_pending_tool_calls(ids))
+    }
+
     fn ended_before_post(&self, run: &RunRecord) -> bool {
         self.through
             .zip(run.last_event_seq)
@@ -164,15 +174,12 @@ impl Admission {
         if run.first_event_seq.is_some_and(|first| first <= through) {
             return None;
         }
-        let cards = self.cards(|q| q.agent == run.agent);
-        let outcome = if !cards.is_empty() {
-            RunOutcome::interrupt(cards)
-        } else if self.blocked_elsewhere.contains(&run.agent) {
-            // The message was queued successfully. Never expose another user's approval.
-            RunOutcome::Success
-        } else {
-            return None;
-        };
+        let outcome = self.waiting(|q| q.agent == run.agent).or_else(|| {
+            // The message was queued successfully. Never expose another user's question.
+            self.blocked_elsewhere
+                .contains(&run.agent)
+                .then_some(RunOutcome::Success)
+        })?;
         Some(
             RunFinishedEvent::new(run.scope.conversation_id()?.as_str(), run.run_id.as_str())
                 .with_outcome(outcome)
@@ -607,6 +614,14 @@ async fn restore_messages(
     Ok(messages)
 }
 
+fn client_calls<'a>(questions: impl Iterator<Item = &'a QuestionRecord>) -> Vec<ag_ui::ToolCallId> {
+    questions
+        .filter(|q| q.kind == QuestionKind::ClientTool && q.blocking)
+        .filter_map(|q| q.tool_call_id.as_ref())
+        .map(|id| ag_ui::ToolCallId::from(id.as_str()))
+        .collect()
+}
+
 async fn success(store: &SubscriptionReads, run: &RunRecord) -> Result<RunOutcome> {
     let query = ToolCallQuery::new(&run.scope)
         .run(&run.run_id)
@@ -634,13 +649,10 @@ async fn terminal(
                 .map_or_else(|| Event::run_error("run failed"), failure));
         }
         RunStatus::Cancelled => RunOutcome::Cancelled,
-        RunStatus::Interrupted if admission.ended_before_post(run) => {
-            let own = admission.cards(|q| q.run_id == run.run_id);
-            if own.is_empty() {
-                RunOutcome::Success
-            } else {
-                RunOutcome::interrupt(own)
-            }
+        RunStatus::Interrupted | RunStatus::Succeeded if admission.ended_before_post(run) => {
+            admission
+                .waiting(|q| q.run_id == run.run_id)
+                .unwrap_or(RunOutcome::Success)
         }
         RunStatus::Interrupted => {
             let mut query = QuestionQuery::new(&run.scope).blocking(true);
@@ -660,6 +672,20 @@ async fn terminal(
                 ));
             }
             RunOutcome::interrupt(own)
+        }
+        RunStatus::Succeeded if admission.through.is_some() => {
+            // This run ended after the POST. Reconstruct the calls it left for the client
+            // at that point even if a subsequent POST has already supplied their results.
+            let query = QuestionQuery::new(&run.scope)
+                .run(run.run_id.clone())
+                .kind(QuestionKind::ClientTool);
+            let questions = store.questions(&query).await?;
+            let ids = client_calls(questions.iter());
+            if ids.is_empty() {
+                RunOutcome::Success
+            } else {
+                RunOutcome::success_with_pending_tool_calls(ids)
+            }
         }
         RunStatus::Succeeded => success(store, run).await?,
         _ => return Err(Error::store("response target has no terminal outcome")),

@@ -608,7 +608,7 @@ impl Writes {
     pub fn entries(
         mut self,
         through_seq: u64,
-        open: Vec<stonetread_core::Interrupt>,
+        open: Vec<stonetread_core::PendingQuestion>,
     ) -> impl Iterator<Item = (String, Entry)> {
         // A new POST echoing an older message has its own boundary. A retry of the same
         // wire ID never writes a new receipt, even after an answer on another worker.

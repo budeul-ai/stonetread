@@ -275,7 +275,7 @@ impl Store for MemoryStore {
                     let (record, writes) = review.finish()?;
                     if let Some(writes) = writes {
                         let entries =
-                            writes.entries(tx.rows.last_event_seq, tx.rows.open_interrupts());
+                            writes.entries(tx.rows.last_event_seq, tx.rows.response_questions());
                         Arc::make_mut(&mut tx.rows.receipts).extend(entries);
                     }
                     Ok(record)

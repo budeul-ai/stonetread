@@ -504,10 +504,21 @@ async fn card_post_as(
     resume: serde_json::Value,
     author: &str,
 ) -> Vec<serde_json::Value> {
+    post_with_tools(rt, run, messages, resume, author, json!([])).await
+}
+
+async fn post_with_tools(
+    rt: &Runtime,
+    run: &str,
+    messages: serde_json::Value,
+    resume: serde_json::Value,
+    author: &str,
+    tools: serde_json::Value,
+) -> Vec<serde_json::Value> {
     let request = agui::decode(
         json!({
             "protocolVersion":"1.0","threadId":"cards","runId":run,"state":{},
-            "messages": messages, "tools":[], "context":[], "forwardedProps":{}, "resume":resume,
+            "messages": messages, "tools":tools, "context":[], "forwardedProps":{}, "resume":resume,
         })
         .to_string()
         .as_bytes(),
@@ -704,3 +715,162 @@ card_test!(open_card, card_boundary, false);
 card_test!(expired_card, card_boundary, true);
 card_test!(partial_card, one_of_two_expired);
 card_test!(private_card, other_requester);
+
+async fn client_opening(rt: &Runtime) -> Vec<serde_json::Value> {
+    post_with_tools(
+        rt,
+        "first",
+        json!([{"role":"user","id":"m1","content":"read"}]),
+        json!([]),
+        "sam",
+        json!([support::client_tool("screen")]),
+    )
+    .await
+}
+
+async fn queued_behind_client(
+    store: std::sync::Arc<dyn stonetread::Store>,
+    clock: stonetread::ClockOffset,
+    same_user: bool,
+) {
+    let model = ScriptedProvider::new()
+        .then_call("screen", json!({}))
+        .then_text("continued");
+    let rt = Runtime::builder()
+        .store(store)
+        .clock(clock)
+        .model_provider(model.clone())
+        .agent(scripted_agent("assistant", vec![]))
+        .build()
+        .await
+        .unwrap();
+    let first = client_opening(&rt).await;
+    let wire = &first.last().unwrap()["outcome"];
+    let id = wire["pendingToolCallIds"][0].as_str().unwrap();
+    assert_eq!(*wire, pending_call(id));
+    let next = json!([{"role":"user","id":"m2","content":"hello"}]);
+    let author = if same_user { "sam" } else { "pat" };
+    let queued = card_post_as(&rt, "next", next.clone(), json!([]), author).await;
+    assert_eq!(queued.len(), 2);
+    if same_user {
+        assert_eq!(queued[1]["outcome"], pending_call(id));
+        let result = card_post(&rt, "finish", client_result(id), json!([])).await;
+        assert!(
+            result.iter().any(|e| e["delta"] == "continued"),
+            "{result:?}"
+        );
+        assert_eq!(client_opening(&rt).await.last().unwrap()["outcome"], *wire);
+        assert_eq!(
+            card_post_as(&rt, "next", next, json!([]), author).await,
+            queued
+        );
+        model.assert_done();
+    } else {
+        assert_eq!(queued[1]["outcome"], json!({"type":"success"}));
+        assert!(!json!(queued).to_string().contains(id));
+    }
+    rt.shutdown().await;
+}
+
+fn pending_call(id: &str) -> serde_json::Value {
+    json!({"type":"success","pendingToolCallIds":[id]})
+}
+
+fn approve(id: &str) -> serde_json::Value {
+    json!([{"interruptId":id,"status":"resolved","payload":{"approved":true}}])
+}
+
+fn client_result(id: &str) -> serde_json::Value {
+    json!([{"role":"tool","id":"result","toolCallId":id,"content":"blue"}])
+}
+
+#[derive(Clone, Copy)]
+enum FirstReply {
+    Approval,
+    Client,
+    OneOfTwo,
+    Expired,
+}
+
+async fn partial_response(
+    store: std::sync::Arc<dyn stonetread::Store>,
+    clock: stonetread::ClockOffset,
+    first: FirstReply,
+) {
+    let second = if matches!(first, FirstReply::OneOfTwo) {
+        "save"
+    } else {
+        "screen"
+    };
+    let model = ScriptedProvider::new()
+        .then(Reply::call("send", json!({})).and_call(second, json!({})))
+        .then_text("continued");
+    let rt = Runtime::builder()
+        .store(store.clone())
+        .clock(clock.clone())
+        .manual_ticks()
+        .question_timeout(std::time::Duration::from_mins(15))
+        .model_provider(model.clone())
+        .agent(scripted_agent(
+            "assistant",
+            vec![approval_tool("send"), approval_tool("save")],
+        ))
+        .build()
+        .await
+        .unwrap();
+    let asked = client_opening(&rt).await;
+    let ids = cards(&asked);
+    let thread = ThreadId::from("cards");
+    let questions = rt.snapshot(&thread).await.unwrap().pending_questions;
+    assert_eq!(questions.len(), 2);
+    let call = questions
+        .iter()
+        .find(|q| q.tool.as_deref() == Some(second))
+        .unwrap();
+    let id = call.tool_call_id.as_ref().unwrap().as_str();
+    let empty = json!([]);
+    let (message, answer, last_message, last_answer) = match first {
+        FirstReply::Approval => (empty.clone(), approve(&ids[0]), client_result(id), empty),
+        FirstReply::Client => (client_result(id), empty.clone(), empty, approve(&ids[0])),
+        FirstReply::OneOfTwo => (empty.clone(), approve(&ids[0]), empty, approve(&ids[1])),
+        FirstReply::Expired => {
+            clock.advance(std::time::Duration::from_secs(901));
+            store
+                .expire_question(
+                    &stonetread::ExecutionScope::from(&thread),
+                    &ids[0].as_str().into(),
+                    std::time::Duration::from_mins(1),
+                    &|_| vec![],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let skip = json!([{"interruptId":ids[0],"status":"cancelled"}]);
+            let history = json!([{"role":"user","id":"m1","content":"read"}]);
+            (history, skip, client_result(id), empty)
+        }
+    };
+    let partial = card_post(&rt, "partial", message.clone(), answer.clone()).await;
+    match first {
+        FirstReply::Approval | FirstReply::Expired => {
+            assert_eq!(partial.last().unwrap()["outcome"], pending_call(id));
+        }
+        FirstReply::Client => assert_eq!(cards(&partial), ids),
+        FirstReply::OneOfTwo => assert_eq!(cards(&partial), ids[1..]),
+    }
+    assert_eq!(model.requests().len(), 1);
+    let done = card_post(&rt, "finish", last_message, last_answer).await;
+    assert!(done.iter().any(|e| e["delta"] == "continued"), "{done:?}");
+    assert_eq!(done.last().unwrap()["outcome"], json!({"type":"success"}));
+    assert_eq!(card_post(&rt, "partial", message, answer).await, partial);
+    assert_eq!(cards(&client_opening(&rt).await), ids);
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+card_test!(queued_client, queued_behind_client, true);
+card_test!(private_client, queued_behind_client, false);
+card_test!(approval_then_client, partial_response, FirstReply::Approval);
+card_test!(client_then_approval, partial_response, FirstReply::Client);
+card_test!(two_approvals, partial_response, FirstReply::OneOfTwo);
+card_test!(expiry_then_client, partial_response, FirstReply::Expired);
