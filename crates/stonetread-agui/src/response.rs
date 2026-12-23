@@ -105,6 +105,12 @@ impl Subscriptions {
                     }
                 }
             }
+            if !admission.suspended && let Some(post) = &admission.delegated
+                && let Err(error) = post.complete(&scope).await
+            {
+                yield frame(&failure(&error));
+                return;
+            }
             if let Some(error) = failed {
                 yield frame(&Event::RunError(error));
                 return;
@@ -247,6 +253,12 @@ fn execution<'a>(
         let mut ended: Option<(RunRecord, Option<RunOutcome>)> = None;
         loop {
             if let Some((finished, recorded)) = &ended {
+                if let Some(post) = &mut admission.delegated
+                    && (post.crossed_delegation()
+                        || (!open.open.is_empty() && delegation_calls::can_ask(finished)))
+                {
+                    post.record_position(finished);
+                }
                 match after_run(store, finished, admission).await? {
                     After::Suspend(stop) => {
                         admission.suspended = true;
@@ -296,6 +308,15 @@ fn execution<'a>(
                 let reference = RunRef::new(scope, id.clone());
                 let run = store.run(&reference).await?
                     .ok_or_else(|| Error::run_not_found(scope, &id))?;
+                // Direct approvals and pending client tools on this POST
+                // take precedence over a child asking in a separate scope.
+                if let Some(blocked) = admission.blocked(&run) {
+                    for event in open.suspend_all() {
+                        yield event;
+                    }
+                    yield blocked;
+                    return;
+                }
                 if after.is_none() && let Some(delegated) = &mut admission.delegated {
                     if let Some(stop) = delegated.before_run(store, &run).await? {
                         admission.suspended = true;
@@ -310,13 +331,6 @@ fn execution<'a>(
                         ended = Some((run, None));
                         continue;
                     }
-                }
-                if let Some(blocked) = admission.blocked(&run) {
-                    for event in open.suspend_all() {
-                        yield event;
-                    }
-                    yield blocked;
-                    return;
                 }
                 if let Some(target) = run.merged_into {
                     if !visited.insert(target.clone()) {
@@ -338,7 +352,9 @@ fn execution<'a>(
                         if head.deleted_at.is_some() {
                             Err(crate::snapshot::deleted(scope))?;
                         }
-                        if head.last_pruned_event_seq <= *cursor || !run.status.is_finished() {
+                        if head.last_pruned_event_seq <= *cursor || !run.status.is_finished()
+                            || admission.delegated.as_ref().is_some_and(|post| post.needs_journal(&run))
+                        {
                             Err(Error::store("response history is incomplete; reconnect to the conversation"))?;
                         }
                         // Later turns can change the shared conversation. Restore only the caller's
@@ -378,6 +394,11 @@ fn execution<'a>(
                                 break;
                             }
                             Event::RunError(_) => {
+                                if let Some(post) = &mut admission.delegated
+                                    && post.crossed_delegation()
+                                {
+                                    post.record_position(&run);
+                                }
                                 // A failed run abandons what it had open.
                                 yield event;
                                 return;

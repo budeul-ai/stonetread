@@ -115,7 +115,7 @@ impl DelegationCalls {
     }
 }
 
-fn can_ask(run: &RunRecord) -> bool {
+pub(super) fn can_ask(run: &RunRecord) -> bool {
     run.agent_snapshot.as_ref().is_some_and(|agent| {
         agent
             .subagents

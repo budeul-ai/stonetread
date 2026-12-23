@@ -4,10 +4,9 @@
 use serde_json::Value;
 use sqlx::types::Json;
 use stonetread_core::{
-    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, ExecutionScope,
-    InputOutcome, Message, QuestionId, QuestionKind, QuestionMessage, QuestionRecord,
-    QuestionStatus, Remember, RunStatus, StoredMessage, SubagentResult, ThreadInput, ThreadNews,
-    ToolCallStatus,
+    Answer, Author, ClientToolResult, Error, EventPlan, ExecutionScope, InputOutcome, Message,
+    QuestionId, QuestionKind, QuestionMessage, QuestionRecord, QuestionStatus, Remember, RunStatus,
+    StoredMessage, SubagentResult, ThreadInput, ThreadNews, ToolCallStatus,
 };
 
 use super::tx::{Tx, later};

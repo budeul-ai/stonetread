@@ -194,6 +194,15 @@ async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) 
     assert_eq!(outcome(&rest), "success");
     assert_eq!(text(&rest), "All done.");
     assert_eq!(policy.sent.load(Ordering::SeqCst), 1);
+    let terminal = store
+        .response_boundary(&ExecutionScope::from(&thread), &RunId::from("resume"))
+        .await
+        .unwrap()
+        .unwrap()
+        .end
+        .unwrap();
+    assert!(terminal.child.is_none());
+    assert!(terminal.through_seq > 0);
     delayed.extend(read(slow).await.unwrap());
     verified(&[], &delayed);
     assert_eq!(card(&delayed), ask);
@@ -221,6 +230,20 @@ async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) 
         assert!(!frame.text().contains("All done."));
     }
     assert_eq!(policy.sent.load(Ordering::SeqCst), 1);
+    // A partial history cannot reconstruct the suspended public call.
+    // Fail closed rather than letting a fresh snapshot expose a later answer.
+    policy.visible.store(true, Ordering::SeqCst);
+    store
+        .prune_events(&ExecutionScope::from(&thread), Duration::ZERO, 10_000)
+        .await
+        .unwrap();
+    let pruned = respond(&rt, &thread, &initial).await;
+    verified(&[], &pruned);
+    assert_eq!(
+        as_json(&pruned.last().unwrap().known_event())["code"],
+        "STORE_FAILED"
+    );
+    assert_eq!(text(&pruned), "");
     model.assert_done();
     rt.shutdown().await;
 }

@@ -33,6 +33,9 @@ pub(crate) struct Delegated {
     through: u64,
     end: Option<ResponseEnd>,
     resume: Option<RunId>,
+    // The normal terminal event of the final execution reached through a
+    // delegation. Save it once the complete POST has no more targets.
+    terminal: Option<ResponseEnd>,
 }
 
 /// One suspended child and its visible cards. The parked question belongs
@@ -54,11 +57,51 @@ impl Delegated {
             through: boundary.through_seq,
             end: boundary.end.clone(),
             resume: boundary.resume_parent.clone(),
+            terminal: None,
         }
     }
 
     pub(crate) fn resumes(&self, run: &RunId) -> bool {
         self.resume.as_ref() == Some(run)
+    }
+
+    pub(crate) fn record_position(&mut self, run: &RunRecord) {
+        self.terminal = Some(ResponseEnd {
+            parent: run.run_id.clone(),
+            through_seq: run.last_event_seq.unwrap_or(self.through),
+            child: None,
+            interrupts: Vec::new(),
+        });
+    }
+
+    pub(crate) fn crossed_delegation(&self) -> bool {
+        self.resume.is_some() || self.terminal.is_some()
+    }
+
+    pub(crate) fn needs_journal(&self, run: &RunRecord) -> bool {
+        self.resume.is_some()
+            || self
+                .end
+                .as_ref()
+                .is_some_and(|e| e.parent == run.run_id && e.child.is_some())
+    }
+
+    pub(crate) async fn complete(&self, scope: &ExecutionScope) -> Result<()> {
+        let Some(end) = &self.terminal else {
+            return Ok(());
+        };
+        let selected = match &self.end {
+            Some(saved) => saved.clone(),
+            None => {
+                self.policy
+                    .finish(scope, &self.request, end.clone())
+                    .await?
+            }
+        };
+        if &selected != end {
+            return Err(incomplete());
+        }
+        Ok(())
     }
 
     // Two connections can observe the same wire ID. Re-read after
