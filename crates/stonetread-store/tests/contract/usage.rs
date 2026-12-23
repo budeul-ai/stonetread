@@ -143,6 +143,10 @@ pub async fn team_status_and_tokens_do_not_depend_on_reconciliation(h: &Harness)
     assert_eq!(pending.tasks.len(), 3);
     none(&pending.runs);
     assert_eq!(pending.usage, Usage::default());
+    assert_eq!(
+        h.second.task_journal(id, "task.1", &by).await.unwrap(),
+        pending.into_task_journal("task.1"),
+    );
     for (task, turn, input) in [
         ("task", "task", 1),
         ("task.1", "task.1", 2),
@@ -171,6 +175,9 @@ pub async fn team_status_and_tokens_do_not_depend_on_reconciliation(h: &Harness)
         else {
             panic!("the task should start");
         };
+        let live = h.store.task_journal(id, task, &by).await.unwrap().unwrap();
+        assert!(live.unfinished);
+        assert_eq!(live.run_ids.last().unwrap().as_str(), turn);
         let mut done = finish(RunStatus::Succeeded);
         done.totals = RunTotals {
             steps: 1,
@@ -195,6 +202,12 @@ pub async fn team_status_and_tokens_do_not_depend_on_reconciliation(h: &Harness)
     assert_eq!(task.usage, Usage::new(10, 2));
     assert_eq!(task.subtree_usage, Usage::new(14, 3));
     assert_eq!(task, report.tasks[1]);
+    for key in ["task", "task.1", "task.2", "task.3", "Task.1", "missing"] {
+        assert_eq!(
+            h.second.task_journal(id, key, &by).await.unwrap(),
+            report.clone().into_task_journal(key),
+        );
+    }
     let output = serde_json::to_string(&report).unwrap();
     assert!(!output.contains("sensitive"));
     assert!(!output.contains(KIM));
@@ -207,4 +220,13 @@ pub async fn team_status_and_tokens_do_not_depend_on_reconciliation(h: &Harness)
     let absent = h.second.task_usage(id, "missing", &by).await.unwrap_err();
     assert_eq!(unauthorized.code(), absent.code());
     assert_eq!(unauthorized.message(), absent.message());
+    assert_eq!(
+        h.second.task_journal(id, "task.1", &other).await.unwrap(),
+        None
+    );
+    h.store.delete_thread(&thread("t-1"), &quiet).await.unwrap();
+    assert_eq!(
+        h.second.task_journal(id, "task.1", &by).await.unwrap(),
+        None
+    );
 }

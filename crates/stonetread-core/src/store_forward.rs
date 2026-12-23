@@ -326,6 +326,9 @@ macro_rules! forward_store_methods {
                 thread_id: &'a $crate::ExecutionScope,
             ) -> $crate::StoreFuture<'a, $crate::StoredConversation>;
             fn run<'a>(&'a self, run: &'a $crate::RunRef) -> $crate::StoreFuture<'a, Option<$crate::RunRecord>>;
+            fn task_journal<'a>(
+                &'a self, thread: &'a $crate::ThreadId, task_id: &'a str, by: &'a $crate::Author,
+            ) -> $crate::StoreFuture<'a, Option<$crate::store::TaskJournal>>;
             fn response_boundary<'a>(
                 &'a self,
                 scope: &'a $crate::ExecutionScope,

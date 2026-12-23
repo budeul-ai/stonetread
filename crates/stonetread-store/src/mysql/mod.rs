@@ -1014,8 +1014,24 @@ impl Store for MysqlStore {
         Box::pin(async move {
             thread.validate()?;
             by.validate()?;
-            self.retry(|| Box::pin(usage::thread_usage(self, thread, by)))
+            self.retry(|| Box::pin(usage::thread_usage(self, thread, by, None)))
                 .await
+        })
+    }
+
+    fn task_journal<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        task_id: &'a str,
+        by: &'a Author,
+    ) -> StoreFuture<'a, Option<stonetread_core::store::TaskJournal>> {
+        Box::pin(async move {
+            thread.validate()?;
+            by.validate()?;
+            let report = self
+                .retry(|| Box::pin(usage::thread_usage(self, thread, by, Some(task_id))))
+                .await?;
+            Ok(report.into_task_journal(task_id))
         })
     }
 

@@ -193,7 +193,7 @@ async fn update<T>(
 }
 
 fn root_of(id: &str) -> &str {
-    id.split_once('.').map_or(id, |(root, _)| root)
+    stonetread_core::TeamLink::root_of(id)
 }
 
 fn root_key(thread: &ThreadId, key: &str) -> String {

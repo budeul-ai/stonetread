@@ -29,24 +29,17 @@ impl Turns {
         task_id: &str,
         by: &Author,
     ) -> Result<Self> {
-        let report = store.thread_usage(thread, by).await?;
-        let Some(task) = report.tasks.into_iter().find(|t| t.task_id == task_id) else {
-            // Usage deliberately hides deleted threads. The subscription reports deletion.
+        let Some(task) = store.task_journal(thread, task_id, by).await? else {
+            // The store hides deleted threads. The subscription reports deletion.
             read_position(store, &ExecutionScope::from(thread)).await?;
             return Err(Error::invalid_argument("unknown task"));
         };
         let terminal = task.status.is_terminal();
-        // Cancellation and expiry can commit before the worker has closed its last turn.
-        let settling = terminal
-            && report
-                .runs
-                .iter()
-                .any(|r| r.task_id.as_deref() == Some(task_id) && !r.status.is_finished());
         Ok(Self {
             scope: ExecutionScope::standalone(&RunId::from(task.instance_id)),
             ids: task.run_ids.into_iter().collect(),
             terminal,
-            settling,
+            settling: terminal && task.unfinished,
         })
     }
 

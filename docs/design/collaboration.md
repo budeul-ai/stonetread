@@ -72,7 +72,7 @@ status = (await rt.task_usage(thread, task.id, by=owner)).status
 - 이미 정리된 범위로 돌아가거나 현재 기록보다 앞선 순번을 지정하면 `INVALID_ARGUMENT`다. 읽던 순번이 정리되면 저장소 오류로 끝난다. 먼저 `watch_tasks` 또는 `wait_tasks`로 상태와 결과를 복구한다. 재생이 필요하면 기존 표시를 초기화한 뒤 보관된 처음부터 읽는다.
 - 완료·실패·취소·만료된 작업은 마지막 실행이 정리된 뒤 남은 기록을 보내고 끝난다. Rust의 `until_idle()`을 지정해도 중간 대기 상태에서 닫지 않는다. 성공 여부는 Task 상태로 확인한다. 구독만 닫으면 실행은 계속된다.
 - 구독 중 대화가 삭제되거나 Runtime이 종료되면 `CUSTOM` `stonetread.closing`의 `reason`이 각각 `thread_deleted`, `shutdown`이다. 구독을 새로 열면 각각 `THREAD_DELETED`, `SHUT_DOWN` 오류다.
-- 사용자 정의 Store는 [요청자별 사용량](storage.md)을 지원해야 한다. 구독은 사용량 기록의 Task·인스턴스·실행 연결을 이용한다. [Rust와 두 저장소에서 검증한 예제](../../crates/stonetread/tests/task_events.rs) · [Python 예제](../../crates/stonetread-py/tests/test_subagents.py)
+- 구독은 `Store::task_journal`로 해당 작업의 상태와 실행 ID를 함께 읽는다. MemoryStore와 MySQL은 요청자의 해당 팀과 실행 기록만 조회한다. 사용자 정의 Store는 기본 구현이 [요청자별 사용량](storage.md)에서 같은 정보를 추출하므로 기존 `thread_usage` 구현을 그대로 쓸 수 있다. [Rust와 두 저장소에서 검증한 예제](../../crates/stonetread/tests/task_events.rs) · [Python 예제](../../crates/stonetread-py/tests/test_subagents.py)
 
 ## 앱에서 시작하기
 

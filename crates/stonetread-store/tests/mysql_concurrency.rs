@@ -1876,7 +1876,8 @@ async fn usage_has_one_snapshot_across_pools_and_concurrent_updates() {
             .await
             .unwrap();
             tokio::task::yield_now().await;
-            sqlx::query("UPDATE st_runs SET token_usage=JSON_SET(token_usage,'$.usage.input_tokens',?) WHERE id=101")
+            sqlx::query("UPDATE st_runs SET status=?, token_usage=JSON_SET(token_usage,'$.usage.input_tokens',?) WHERE id=101")
+                .bind(if waiting { "queued" } else { "succeeded" })
                 .bind(if waiting { 1_u64 } else { 2_u64 })
                 .execute(&mut *tx).await.unwrap();
             tx.commit().await.unwrap();
@@ -1903,6 +1904,14 @@ async fn usage_has_one_snapshot_across_pools_and_concurrent_updates() {
             assert_eq!((usage.cache_read(), usage.cache_write()), (None, None));
             assert_eq!(report.usage, task.subtree_usage);
             assert_eq!(report.runs.len(), 1);
+            let journal = reader
+                .task_journal(&ThreadId::from("thread"), "task", &Author::user("kim"))
+                .await
+                .unwrap()
+                .unwrap();
+            // This is a later snapshot. Its own status and run must agree.
+            assert_eq!(journal.unfinished, journal.status == TaskStatus::Waiting);
+            assert_eq!(journal.run_ids, ["task"]);
         }
     };
     tokio::time::timeout(Duration::from_secs(30), async {
