@@ -72,6 +72,12 @@ tokio = { workspace = true, features = ["signal", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# Decode the OTLP HTTP payload in the loopback test.
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = [
+  "gen-tonic-messages",
+  "trace",
+] }
+prost = { version = "0.14.6", default-features = false }
 schemars.workspace = true
 ag-ui = { workspace = true, features = ["http"] }
 stonetread = { path = ".", features = ["testing", "mcp"] }

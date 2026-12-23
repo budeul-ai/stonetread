@@ -133,6 +133,10 @@ impl ModelProvider for Gemini {
         "gemini"
     }
 
+    fn inference_operation(&self) -> &'static str {
+        "generate_content"
+    }
+
     fn model_spec(&self, model: &str) -> Option<ModelSpec> {
         self.models.get(model).cloned()
     }

@@ -10,6 +10,7 @@ use stonetread_core::{
     ToolCallQuery, ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolHost, ToolsetCall,
     ToolsetCallError,
 };
+use tracing::Instrument;
 
 use super::{
     Batch, Exec, choices_of, is_child, result_message, tool_context, unknown_rules, update,
@@ -130,7 +131,13 @@ pub(super) async fn run_calls(live: &mut Live, execs: Vec<Exec>) -> Result<(), E
             .partition(|exec| matches!(exec.kind, CallKind::Team(_)));
         let mut completed = Batch::default();
         for exec in commands {
-            match crate::team::execute(live, &exec).await {
+            let result = Box::pin(traced(
+                &exec,
+                crate::team::execute(live, &exec),
+                result_state,
+            ))
+            .await;
+            match result {
                 Ok(result) => completed.ran(live, &exec, ToolCallStatus::Succeeded, result, None),
                 Err(error) if error.code() == stonetread_core::ErrorCode::StoreFailed => {
                     return Err(Exit::Lost);
@@ -287,24 +294,95 @@ enum Ran {
     Unknown(Option<String>),
 }
 
+fn result_state<T, E>(result: &Result<T, E>) -> &'static str {
+    if result.is_ok() {
+        "succeeded"
+    } else {
+        "failed"
+    }
+}
+
+/// Capture the parent before spawning parallel work. Approval and client
+/// requests never reach this point. A retry shares the generated call ID.
+fn traced<T, F: Future<Output = T>>(
+    exec: &Exec,
+    call: F,
+    state: fn(&T) -> &'static str,
+) -> impl Future<Output = T> + use<T, F> {
+    let span = tracing::info_span!(
+        "stonetread.tool.execute",
+        gen_ai.operation.name = "execute_tool",
+        gen_ai.tool.name = crate::gen_ai::identifier(&exec.name),
+        gen_ai.tool.call.id = %exec.key,
+        retry = i64::from(exec.retries),
+        stonetread.outcome = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    let trace = ToolTrace {
+        span: span.clone(),
+        state: "aborted",
+    };
+    async move {
+        let mut trace = trace;
+        let result = call.await;
+        trace.state = state(&result);
+        result
+    }
+    .instrument(span)
+}
+
+struct ToolTrace {
+    span: tracing::Span,
+    state: &'static str,
+}
+
+impl Drop for ToolTrace {
+    fn drop(&mut self) {
+        let state = if std::thread::panicking() {
+            "panic"
+        } else {
+            self.state
+        };
+        crate::gen_ai::outcome(
+            &self.span,
+            state,
+            matches!(state, "panic" | "failed" | "unknown"),
+        );
+    }
+}
+
 fn spawn_call(
     live: &Live,
+    exec: Option<&Exec>,
     call: impl std::future::Future<Output = Ran> + Send + 'static,
 ) -> tokio::task::JoinHandle<Ran> {
     let timeout = live.owned.settings.tool_timeout;
-    tokio::spawn(
-        crate::run_loop::RUN_DATA.scope(live.parts.data.clone(), async move {
-            if let Some(timeout) = timeout {
-                tokio::time::timeout(timeout, call)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Ran::Unknown(Some("the tool exceeded its execution timeout".into()))
-                    })
-            } else {
-                call.await
-            }
-        }),
-    )
+    let task = crate::run_loop::RUN_DATA.scope(live.parts.data.clone(), async move {
+        if let Some(timeout) = timeout {
+            tokio::time::timeout(timeout, call)
+                .await
+                .unwrap_or_else(|_| {
+                    Ran::Unknown(Some("the tool exceeded its execution timeout".into()))
+                })
+        } else {
+            call.await
+        }
+    });
+    let Some(exec) = exec else {
+        return tokio::spawn(task);
+    };
+    tokio::spawn(traced(exec, task, |result| match result {
+        Ran::Activity(_)
+        | Ran::Content {
+            succeeded: true, ..
+        } => "succeeded",
+        Ran::Content {
+            succeeded: false, ..
+        } => "failed",
+        Ran::Unknown(_) => "unknown",
+        Ran::Stopped(_) => "cancelled",
+    }))
 }
 
 fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
@@ -329,7 +407,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
     match &exec.kind {
         CallKind::Server(tool) => {
             let tool = tool.clone();
-            spawn_call(live, async move {
+            spawn_call(live, Some(exec), async move {
                 match tool.call_for_attempt(cx, args).await {
                     Ok(output) if output.activity.is_some() => Ran::Activity(output),
                     Ok(output) => Ran::Content {
@@ -356,7 +434,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                 tool: tool.name().to_owned(),
                 arguments: args,
             };
-            spawn_call(live, async move {
+            spawn_call(live, Some(exec), async move {
                 match toolset.call(call, &cx).await {
                     Ok(output) => Ran::Content {
                         succeeded: !output.is_error,
@@ -380,7 +458,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         }
         CallKind::ReadSkill | CallKind::ReadSkillFile => {
             let read = skills::read(live, exec);
-            spawn_call(live, async move {
+            spawn_call(live, Some(exec), async move {
                 let result = read.await;
                 Ran::Content {
                     succeeded: result.is_ok(),
@@ -395,7 +473,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         | CallKind::BlockedToolset { .. }
         | CallKind::Missing => {
             let content = no_such_tool(&exec.name);
-            spawn_call(live, async move {
+            spawn_call(live, None, async move {
                 Ran::Content {
                     succeeded: false,
                     content,
@@ -418,7 +496,7 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
         running.push(async move { (index, handle.await) });
     }
     for exec in asks {
-        post_ask_user(live, exec).await?;
+        traced(exec, post_ask_user(live, exec), result_state).await?;
     }
     if execs.is_empty() {
         return Ok(Vec::new());

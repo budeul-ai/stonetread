@@ -523,13 +523,22 @@ fn spawn_body(
     // The run outlives admission. Link to the scheduling or takeover span without
     // keeping it and the caller's request open until the background body returns.
     let span = tracing::info_span!(
-        parent: None, "stonetread.run", run_id = %run.run_id, attempt, agent = %owned.record.agent
+        parent: None, "stonetread.run", run_id = %run.run_id, attempt, agent = %owned.record.agent,
+        gen_ai.operation.name = tracing::field::Empty,
+        gen_ai.agent.name = tracing::field::Empty,
+        stonetread.outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        error.type = tracing::field::Empty,
     );
     if !span.is_disabled() {
         span.follows_from(tracing::Span::current().id());
     }
     let body = tokio::spawn(tracing::Instrument::instrument(
-        async move { body.run(owned).await },
+        async move {
+            let end = body.run(owned).await;
+            crate::gen_ai::run_end(&end);
+            end
+        },
         span,
     ));
     let abort = body.abort_handle();

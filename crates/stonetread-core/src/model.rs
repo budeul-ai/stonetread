@@ -747,6 +747,12 @@ pub trait ModelProvider: Send + Sync {
     /// The provider's name, as it is recorded with each request.
     fn name(&self) -> &str;
 
+    /// Logical `GenAI` inference operation, used only for tracing. Providers that
+    /// use a different API may report e.g. `generate_content` instead of `chat`.
+    fn inference_operation(&self) -> &'static str {
+        "chat"
+    }
+
     /// Sends a request and returns the response as it streams. The stream ends with
     /// [`ModelEvent::Finish`], or with an error.
     fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>>;

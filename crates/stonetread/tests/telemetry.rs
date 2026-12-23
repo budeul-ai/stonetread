@@ -2,6 +2,9 @@
 #![cfg(feature = "telemetry")]
 #![allow(clippy::unwrap_used)]
 
+#[path = "telemetry/gen_ai.rs"]
+mod gen_ai;
+
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -207,6 +210,14 @@ async fn an_interrupted_dispatch_traces_admission_resumption_and_delivery() -> a
         .await?;
     let waiting = job.wait().await?;
     assert_eq!(waiting.status, DispatchStatus::WaitingInput);
+    assert!(
+        !collector
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.name == "stonetread.tool.execute")
+    );
     let id = waiting.steps[0].run_id.clone().unwrap();
     let handle = runtime.run_handle(&RunRef::new(&thread, id)).await?;
     let Outcome::Interrupted(asks) = handle.wait().await?.outcome else {
@@ -230,6 +241,13 @@ async fn an_interrupted_dispatch_traces_admission_resumption_and_delivery() -> a
     ] {
         assert!(spans.iter().any(|s| s.name == name), "missing {name}");
     }
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s.name == "stonetread.tool.execute")
+            .count(),
+        1
+    );
     for delivery in spans.iter().filter(|s| s.name == "stonetread.observer") {
         assert!(
             delivery
@@ -280,6 +298,10 @@ async fn sends_otlp_protobuf_to_the_configured_http_path_on_shutdown() -> anyhow
     use axum::body::Bytes;
     use axum::http::{HeaderMap, header};
     use axum::{Router, routing::post};
+    use opentelemetry_proto::tonic::{
+        collector::trace::v1::ExportTraceServiceRequest, common::v1::any_value::Value,
+    };
+    use prost::Message as _;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}/tenant/v1/traces", listener.local_addr()?);
@@ -304,16 +326,42 @@ async fn sends_otlp_protobuf_to_the_configured_http_path_on_shutdown() -> anyhow
     tokio::task::spawn_blocking(move || provider.shutdown()).await??;
     server.abort();
     let mut bytes = Vec::new();
+    let mut measurements = 0;
     while let Ok((headers, batch)) = rx.try_recv() {
         assert_eq!(headers[header::CONTENT_TYPE], "application/x-protobuf");
         bytes.extend_from_slice(&batch);
+        let request = ExportTraceServiceRequest::decode(batch)?;
+        for span in request
+            .resource_spans
+            .into_iter()
+            .flat_map(|r| r.scope_spans)
+            .flat_map(|s| s.spans)
+        {
+            for attr in span.attributes {
+                if attr.key == "gen_ai.usage.input_tokens" {
+                    assert_eq!(span.name, "stonetread.model");
+                    assert!(matches!(
+                        attr.value.and_then(|v| v.value),
+                        Some(Value::IntValue(_))
+                    ));
+                    measurements += 1;
+                }
+            }
+        }
     }
+    assert_eq!(measurements, 2);
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-prompt-sentinel"));
     for field in [
         "meeting-service",
         "trace-meeting",
         "stonetread.run",
         "stonetread.model",
         "stonetread.tool",
+        "stonetread.tool.execute",
+        "invoke_agent",
+        "chat",
+        "execute_tool",
+        "gen_ai.usage.input_tokens",
     ] {
         assert!(
             bytes.windows(field.len()).any(|s| s == field.as_bytes()),

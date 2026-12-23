@@ -74,6 +74,10 @@ impl RunBody for RunLoop {
             let mut work = Box::pin(async move {
                 match assemble::assemble(parts, run, budget).await {
                     Ok(mut live) => {
+                        // A takeover continues the same invocation on a new attempt.
+                        if matches!(live.owned.ownership, Ownership::Started) {
+                            crate::gen_ai::agent(live.key().as_str());
+                        }
                         let outcome = drive(&mut live).await;
                         finish(live, outcome).await
                     }

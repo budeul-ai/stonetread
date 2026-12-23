@@ -54,8 +54,10 @@ SQLx는 쿼리를 바인딩한다. 어떤 상태와 이벤트를 같은 트랜�
 | --- | --- |
 | `stonetread.dispatch`, `stonetread.answer` | 각각 계획 단계 수(`steps`), 답변 수(`count`) |
 | `stonetread.schedule`, `stonetread.takeover` | `run_id` |
-| `stonetread.run` | `run_id`, `attempt`, `agent` |
-| `stonetread.model`, `stonetread.tool` | 각각 `model_call_id`, 도구 호출 수(`count`) |
+| `stonetread.run` | `run_id`, `attempt`, `agent`, 최초 실행의 `invoke_agent` |
+| `stonetread.model` | `model_call_id`, 제공자와 모델 이름, [호출별 사용량](../components/runtime.mdx#genai-tracing) |
+| `stonetread.tool` | 단계별 도구 요청 수(`count`) |
+| `stonetread.tool.execute` | 실제 실행한 도구의 이름, 호출 ID와 재시도 횟수 |
 | `stonetread.observer` | `run_id`, `observer`, 이번 전달 전까지의 실패 횟수(`failures`) |
 
 Run은 독립적인 최상위 span을 만들고 스케줄링 또는 인계 span에 링크를 남긴다. 요청 span은 백그라운드 실행 중에도 끝날 수 있다. 모델과 도구 호출은 Run의 자식 span이다. 대화·Run ID는 메트릭의 분류 차원에서 제외한다. 전송기를 끄거나 전송에 실패해도 실행 완료와 DB 커밋은 같아야 한다.
