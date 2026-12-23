@@ -39,6 +39,8 @@ pub struct RuntimeBuilder {
     data: DataMap,
     gate: Option<Arc<AppGateFn>>,
     may_answer: Option<Arc<MayAnswerFn>>,
+    may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
+    delegated_approvals: bool,
     policy: ContextPolicy,
     speed: OutputSpeed,
     settings: EngineSettings,
@@ -57,6 +59,31 @@ impl std::fmt::Debug for RuntimeBuilder {
 }
 
 impl RuntimeBuilder {
+    /// Let independent tasks and sub-agents stop for human approval. Disabled by default.
+    /// Existing thread grants for tasks require a separate opt-in on the task.
+    pub fn delegated_approvals(mut self, enabled: bool) -> Self {
+        self.delegated_approvals = enabled;
+        self
+    }
+
+    /// Select who may see an approval's arguments. Defaults to the account owner,
+    /// or the requester when there is no owner. An answer still requires `may_answer`.
+    pub fn may_view_question<F, Fut>(mut self, check: F) -> Self
+    where
+        F: Fn(PendingQuestion, Author) -> Fut + Send + Sync + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: MayAnswerOutput,
+    {
+        self.may_view_question = Some(Arc::new(move |question, by| {
+            caught(
+                || check(question.clone(), by.clone()),
+                "may_view_question panicked",
+                MayAnswerOutput::into_allowed,
+            )
+        }));
+        self
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             definitions: crate::definition::Config::default(),
@@ -69,6 +96,8 @@ impl RuntimeBuilder {
             data: DataMap::new(),
             gate: None,
             may_answer: None,
+            may_view_question: None,
+            delegated_approvals: false,
             policy: ContextPolicy::default(),
             speed: OutputSpeed::Unlimited,
             settings: EngineSettings::default(),
@@ -492,27 +521,7 @@ impl RuntimeBuilder {
         };
         self.check_limits()?;
         let definitions = Box::pin(self.prepare_definitions()).await?;
-        let Self {
-            definitions: _,
-            store: _,
-            providers,
-            agents,
-            task_leads,
-            resolver,
-            observers,
-            data,
-            gate,
-            may_answer,
-            policy,
-            speed,
-            settings,
-            #[cfg(feature = "testing")]
-            clock,
-            #[cfg(feature = "testing")]
-            manual,
-        } = self;
-
-        let resolver = resolver.or_else(|| {
+        let resolver = self.resolver.or_else(|| {
             definitions
                 .as_ref()
                 .filter(|d| d.has_source())
@@ -521,10 +530,10 @@ impl RuntimeBuilder {
         // 2. The tailer. Never a struct literal of `TailerSettings`: its `testing` field would
         // break one as soon as the feature is unified on.
         #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
-        let mut tailer_settings = TailerSettings::new(settings.flush_interval);
+        let mut tailer_settings = TailerSettings::new(self.settings.flush_interval);
         #[cfg(feature = "testing")]
         {
-            tailer_settings.manual = manual;
+            tailer_settings.manual = self.manual;
         }
         let tailer = EventTailer::start(store.clone(), tailer_settings);
 
@@ -536,43 +545,47 @@ impl RuntimeBuilder {
         let cell = RuntimeCell::new();
 
         // 5. The engine.
-        let flush_interval = settings.flush_interval;
+        let flush_interval = self.settings.flush_interval;
         let mut engine = Engine::builder()
+            .delegated_approvals(self.delegated_approvals)
             .store(waking)
             .translator(Arc::new(Translator::new()))
-            .settings(settings)
-            .data(data)
-            .context_policy(policy)
-            .output_speed(speed);
+            .settings(self.settings)
+            .data(self.data)
+            .context_policy(self.policy)
+            .output_speed(self.speed);
         #[cfg(feature = "testing")]
         {
-            engine = engine.clock(clock);
-            if manual {
+            engine = engine.clock(self.clock);
+            if self.manual {
                 engine = engine.manual_ticks();
             }
         }
-        for provider in providers {
+        for provider in self.providers {
             engine = engine.model_provider(provider);
         }
-        for agent in agents {
+        for agent in self.agents {
             engine = engine.agent(agent);
         }
-        for (key, policy) in task_leads {
+        for (key, policy) in self.task_leads {
             engine = engine.task_lead(key, policy);
         }
         if let Some(resolver) = resolver {
             engine = engine.agent_resolver(resolver);
         }
-        for (name, observer) in observers {
+        for (name, observer) in self.observers {
             engine = engine.observer(
                 name.clone(),
                 Arc::new(ObserverAdapter::new(name, observer, cell.clone())),
             );
         }
-        if let Some(gate) = gate {
+        if let Some(gate) = self.gate {
             engine = engine.gate(gate);
         }
-        if let Some(may_answer) = may_answer {
+        if let Some(may_view_question) = self.may_view_question {
+            engine = engine.may_view_question(may_view_question);
+        }
+        if let Some(may_answer) = self.may_answer {
             engine = engine.may_answer(may_answer);
         }
         let engine = match engine.start().await {

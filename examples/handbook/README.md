@@ -13,6 +13,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | --- | --- |
 | `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
 | `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |
+| `runtime-task-approval` | [위임 승인](../../docs/design/delegated-approvals.md)을 켜고 같은 Task의 메일 요청 두 건 중 한 건만 허용한다. 실제 메일을 보내지 않고 도구별 결과와 메모리에 기록한 수신자를 대조한다. [Rust](src/bin/runtime-task-approval.rs) · [Python](python/runtime-task-approval.py) |
 | `app-local-toolset` | `#[toolset]`으로 이슈 조회와 종료를 묶고 승인 후 변경된 상태를 확인한다. 외부 서비스 없이 실행할 수 있다. |
 | `app-document-versions` | Rust 전용. 앱이 `ArtifactStore`를 구현해 문서의 버전을 보관한다. 읽은 뒤 바뀐 문서에는 저장을 거절하고, 같은 호출을 다시 받으면 처음 버전을 돌려준다. |
 | `app-toolset-responses` | `--features openai-responses`를 추가한다. 키 없이 로컬 HTTP 서버에서 세 전송 방식으로 단위를 변환한다. [실행 명령과 요청 JSON](https://budeul-ai.github.io/stonetread/components/model-provider/#tool-groups) |
@@ -25,7 +26,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 ## 동적으로 Agent 등록하기 <a id="agents"></a>
 
-저장소의 개발 버전이 필요하다. [정의](fixtures/agents/devops.yaml)와 [지침](fixtures/agents/devops.md)을 두 언어에서 함께 사용한다. 두 예제는 외부 모델을 호출하지 않고 `서비스는 정상입니다.`를 출력한다.
+[정의](fixtures/agents/devops.yaml)와 [지침](fixtures/agents/devops.md)을 두 언어에서 함께 사용한다. 두 예제는 외부 모델을 호출하지 않고 `서비스는 정상입니다.`를 출력한다.
 
 ```sh
 cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin agents-yaml

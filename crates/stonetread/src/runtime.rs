@@ -118,6 +118,39 @@ fn input_scope(thread: &ThreadId, by: &Author) -> Result<crate::ExecutionScope> 
     Ok(crate::ExecutionScope::from(thread))
 }
 
+// Only delegated answers require a receipt on the otherwise untracked paths.
+enum Admission {
+    Ordinary(Incoming),
+    Resumed(Received),
+}
+
+struct ResponseAccess {
+    engine: Engine,
+    by: Author,
+}
+
+impl stonetread_agui::ResponsePolicy for ResponseAccess {
+    fn requester(&self) -> &Author {
+        &self.by
+    }
+
+    fn can_view<'a>(
+        &'a self,
+        question: &'a stonetread_core::PendingQuestion,
+    ) -> futures::future::BoxFuture<'a, bool> {
+        self.engine.may_view_question(question, &self.by).boxed()
+    }
+
+    fn finish<'a>(
+        &'a self,
+        scope: &'a crate::ExecutionScope,
+        request: &'a crate::RunId,
+        end: stonetread_core::ResponseEnd,
+    ) -> futures::future::BoxFuture<'a, Result<stonetread_core::ResponseEnd>> {
+        self.engine.finish_response(scope, request, end).boxed()
+    }
+}
+
 fn incoming(read: stonetread_agui::ReadRequest) -> Incoming {
     Incoming {
         answers: read.answers,
@@ -178,14 +211,15 @@ impl Runtime {
         request: &RunAgentInput,
         by: &Author,
     ) -> Result<Received> {
-        self.inner
-            .engine
-            .receive(
-                &crate::ExecutionScope::from(thread_id),
-                self.read_input(thread_id, request, by).await?,
-                by,
-            )
-            .await
+        match self.read_input(thread_id, request, by, None).await? {
+            Admission::Ordinary(input) => {
+                self.inner
+                    .engine
+                    .receive(&crate::ExecutionScope::from(thread_id), input, by)
+                    .await
+            }
+            Admission::Resumed(received) => Ok(received),
+        }
     }
 
     async fn read_input(
@@ -193,11 +227,45 @@ impl Runtime {
         thread_id: &ThreadId,
         request: &RunAgentInput,
         by: &Author,
-    ) -> Result<Incoming> {
+        agent: Option<&AgentKey>,
+    ) -> Result<Admission> {
         let scope = input_scope(thread_id, by)?;
-        let read =
-            stonetread_agui::read_request(self.inner.store.as_ref(), &scope, request).await?;
-        Ok(incoming(read))
+        let (read, receipt) =
+            stonetread_agui::read_for_admission(self.inner.store.as_ref(), &scope, request).await?;
+        let Some((parent, submission)) = receipt else {
+            return Ok(Admission::Ordinary(incoming(read)));
+        };
+        if request.thread_id.as_str() != thread_id.as_str()
+            || agent.is_some_and(|key| key != &parent)
+        {
+            return Err(Error::invalid_argument(
+                "delegated answer does not belong to this route",
+            ));
+        }
+        let request_id = crate::RunId::parse(request.run_id.as_str())?;
+        let client_tools = read.client_tools.clone();
+        let runs = self
+            .inner
+            .engine
+            .record_agent_response(
+                &scope,
+                parent,
+                incoming(read),
+                by,
+                Some((request_id, submission)),
+            )
+            .await?;
+        let mut continued = Vec::new();
+        for run in runs {
+            continued.push(self.run_handle(&RunRef::new(&scope, run)).await?);
+        }
+        Ok(Admission::Resumed(Received {
+            messages: Vec::new(),
+            answers: Vec::new(),
+            client_tools,
+            continued,
+            skipped_answers: Vec::new(),
+        }))
     }
 
     /// Starts a run, or queues it behind the thread's running run, or merges it into the same
@@ -315,15 +383,15 @@ impl Runtime {
         request: &RunAgentInput,
         by: &Author,
     ) -> Result<()> {
-        let incoming = self.read_input(thread, request, by).await?;
+        let agent = agent.into();
+        let Admission::Ordinary(incoming) =
+            self.read_input(thread, request, by, Some(&agent)).await?
+        else {
+            return Ok(());
+        };
         self.inner
             .engine
-            .respond(
-                &crate::ExecutionScope::from(thread),
-                agent.into(),
-                incoming,
-                by,
-            )
+            .respond(&crate::ExecutionScope::from(thread), agent, incoming, by)
             .await
     }
 
@@ -345,19 +413,32 @@ impl Runtime {
         by: &Author,
         options: crate::AguiRunOptions,
     ) -> Result<Vec<crate::RunId>> {
+        self.record_submission(thread_id, agent.into(), request, by, options)
+            .await
+            .map(|(runs, _)| runs)
+    }
+
+    async fn record_submission(
+        &self,
+        thread_id: &ThreadId,
+        agent: AgentKey,
+        request: &RunAgentInput,
+        by: &Author,
+        options: crate::AguiRunOptions,
+    ) -> Result<(Vec<crate::RunId>, bool)> {
         if request.thread_id.as_str() != thread_id.as_str() {
             return Err(crate::Error::invalid_argument(
                 "request threadId differs from the route",
             ));
         }
         let id = crate::RunId::parse(request.run_id.as_str())?;
-        let agent = agent.into();
         agent.validate()?;
         options.validate()?;
         let scope = input_scope(thread_id, by)?;
-        let (read, submission) =
-            stonetread_agui::read_submission(self.inner.store.as_ref(), &scope, request).await?;
-        self.inner
+        let (read, submission, delegated) =
+            stonetread_agui::read_tracked(self.inner.store.as_ref(), &scope, request).await?;
+        let runs = self
+            .inner
             .engine
             .record_agent_response_with(
                 &scope,
@@ -367,7 +448,9 @@ impl Runtime {
                 Some((id, submission)),
                 options,
             )
-            .await
+            .await?;
+        let approval_only = delegated && runs.is_empty();
+        Ok((runs, approval_only))
     }
 
     /// Route all candidate messages outside the transaction. The store atomically schedules
@@ -379,7 +462,10 @@ impl Runtime {
         by: &Author,
         mut route: impl FnMut(&Message, &[crate::agui::Tool]) -> P,
     ) -> Result<Vec<crate::DispatchHandle>> {
-        let incoming = self.read_input(thread, request, by).await?;
+        let Admission::Ordinary(incoming) = self.read_input(thread, request, by, None).await?
+        else {
+            return Ok(Vec::new());
+        };
         let mut routes = std::collections::BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
         for message in &incoming.messages {
@@ -475,9 +561,24 @@ impl Runtime {
             .await
     }
 
-    /// Answers questions as `by`. Returns the handle of the run that carries the first answer
-    /// on (or reads it). `QUESTION_NOT_PENDING` for a question that is closed or unknown,
-    /// `ANSWER_NOT_ALLOWED` when `by` may not answer it; then nothing is stored.
+    /// The open tool approvals, policy inputs and retries visible to `by` in
+    /// this conversation and its delegated work. Authenticate `by` and check
+    /// access before calling. Submitting an answer checks permission again.
+    pub async fn questions_for(
+        &self,
+        thread: &ThreadId,
+        by: &Author,
+    ) -> Result<Vec<stonetread_core::PendingQuestion>> {
+        self.inner.engine.questions_for(thread, by).await
+    }
+
+    /// Answers questions as `by`. Conversation answers return the handle of
+    /// the run that carries the first answer on (or reads it).
+    /// Delegated answers must all belong to one asking run. A sub-agent
+    /// answer returns its waiting parent's handle. Task continuations stay
+    /// in the private journal. A closed or unknown question returns
+    /// `QUESTION_NOT_PENDING`. Unauthorized answers return `ANSWER_NOT_ALLOWED`.
+    /// Neither error stores an answer.
     pub async fn answer(
         &self,
         thread_id: &ThreadId,
@@ -492,7 +593,8 @@ impl Runtime {
     }
 
     /// Answers questions from this exact run, including an independent operation.
-    /// The returned continuation remains in the same execution scope.
+    /// A sub-agent answer returns its waiting parent's handle. Other
+    /// continuations remain in the original execution scope.
     pub async fn answer_run(
         &self,
         run: &RunRef,
@@ -749,8 +851,12 @@ impl Runtime {
                 .respond_run_with(thread_id, agent.into(), request, by, options)
                 .await;
         }
-        self.accept_agui_with(thread_id, agent, request, by, options)
+        let (_, approval_only) = self
+            .record_submission(thread_id, agent.into(), request, by, options)
             .await?;
+        if approval_only {
+            return self.approval_ack(thread_id, request);
+        }
         let at = after.map_or_else(Subscribe::join, Subscribe::after);
         self.subscribe(thread_id, at.until_idle()).await
     }
@@ -786,9 +892,30 @@ impl Runtime {
             .accept_agui_with(thread_id, agent, request, by, options)
             .await?;
         let id = crate::RunId::from(request.run_id.as_str());
-        self.inner
-            .subscriptions
-            .response(thread_id, id, targets, request.messages.clone())
+        let policy = self.inner.store.supports_delegated_approvals().then(|| {
+            Arc::new(ResponseAccess {
+                engine: self.inner.engine.clone(),
+                by: by.clone(),
+            }) as Arc<dyn stonetread_agui::ResponsePolicy>
+        });
+        self.inner.subscriptions.response_for(
+            thread_id,
+            id,
+            targets,
+            request.messages.clone(),
+            policy,
+        )
+    }
+
+    // An account owner may approve a tool without gaining access to the
+    // requester's thread. Never open a conversation cursor for this case.
+    fn approval_ack(&self, thread: &ThreadId, request: &RunAgentInput) -> Result<Subscription> {
+        self.inner.subscriptions.response(
+            thread,
+            crate::RunId::from(request.run_id.as_str()),
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
     /// Submit input and follow the entire conversation through idle using its durable cursor.
@@ -802,11 +929,21 @@ impl Runtime {
     ) -> Result<Subscription> {
         let agent = agent.into();
         agent.validate()?;
-        let incoming = self.read_input(thread_id, request, by).await?;
-        self.inner
-            .engine
-            .respond(&crate::ExecutionScope::from(thread_id), agent, incoming, by)
-            .await?;
+        match self
+            .read_input(thread_id, request, by, Some(&agent))
+            .await?
+        {
+            Admission::Ordinary(incoming) => {
+                self.inner
+                    .engine
+                    .respond(&crate::ExecutionScope::from(thread_id), agent, incoming, by)
+                    .await?;
+            }
+            Admission::Resumed(received) if received.continued.is_empty() => {
+                return self.approval_ack(thread_id, request);
+            }
+            Admission::Resumed(_) => {}
+        }
         let at = after.map_or_else(Subscribe::join, Subscribe::after);
         self.subscribe(thread_id, at.until_idle()).await
     }

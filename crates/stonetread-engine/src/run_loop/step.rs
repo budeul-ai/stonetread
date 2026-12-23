@@ -397,6 +397,7 @@ pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<Str
         tools: live.table.offered().cloned().collect(),
         table: &live.table,
         subagent: live.owned.record.request.subagent_parent.is_some(),
+        can_ask: !live.approval.origin.is_delegated() || live.approval.ask,
         model: &live.model.model,
         params: live.snapshot.params.clone(),
     })

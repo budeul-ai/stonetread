@@ -785,3 +785,6 @@ on_both_stores!(
     a_client_tool_beside_the_delegate,
     an_approval_beside_the_delegate,
 );
+
+#[path = "respond_subagents/approvals.rs"]
+mod approvals;

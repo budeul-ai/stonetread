@@ -364,6 +364,45 @@ impl Toolset for Remote {
     }
 }
 
+#[test]
+fn toolset_inventory_applies_the_approval_override_only_to_open_rules() -> anyhow::Result<()> {
+    let registry = catalog()
+        .toolset(Remote {
+            calls: Arc::default(),
+            id: "me".into(),
+            policy: ToolsetPolicy::closed("blocked")
+                .open(["search"])
+                .approval(["write"], Approval::new().remember_by_name())
+                .deny(["delete"], "blocked"),
+        })
+        .build()?;
+    for (require, expected) in [
+        (false, PermissionMode::Open),
+        (true, PermissionMode::Approval),
+    ] {
+        let spec = AgentSpec::from_yaml(format!(
+            "key: devops\nmodel: balanced\ninstructions: hello\ntoolsets: [{{use: github, approval: {require}}}]"
+        ))?;
+        let inventory = registry.prepare(&spec, None)?.0.build()?.permissions();
+        let find = |name: &str| {
+            inventory
+                .iter()
+                .find(|entry| entry.name == name)
+                .expect("rule")
+        };
+        assert_eq!(find("github__search").mode, expected);
+        assert!(find("github__search").remember.is_none());
+        assert_eq!(find("github__delete").mode, PermissionMode::Deny);
+        assert_eq!(find("github__*").mode, PermissionMode::Deny);
+        assert_eq!(find("github__write").mode, PermissionMode::Approval);
+        assert_eq!(
+            find("github__write").remember.as_ref().expect("offer").key,
+            "github__write"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn connectors_preserve_identity_and_recheck_approval() -> anyhow::Result<()> {
     for change in ["none", "account", "remove", "delete"] {

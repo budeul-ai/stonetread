@@ -51,6 +51,13 @@ impl Engine {
         routes: std::collections::BTreeMap<MessageId, DispatchPlan>,
     ) -> Result<Vec<DispatchHandle>> {
         self.inner.open()?;
+        if self
+            .resume_untracked(&ExecutionScope::from(thread), &incoming, by)
+            .await?
+            .is_some()
+        {
+            return Ok(Vec::new());
+        }
         let pending = Self::incoming_input(&ExecutionScope::from(thread), incoming, by)?;
         let (input, _) = self.inner.questions.prepare(pending).await?;
         let events = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);

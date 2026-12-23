@@ -6,6 +6,7 @@
 //! half-way works on a copy of the one thread it touches (see `state`) and keeps the copy only
 //! when it succeeds. There are no background tasks.
 
+mod delegated_response;
 mod dispatch;
 mod grants;
 mod input;
@@ -244,6 +245,22 @@ impl Store for MemoryStore {
         })
     }
 
+    fn supports_delegated_approvals(&self) -> bool {
+        true
+    }
+
+    fn finish_response<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        request: &'a RunId,
+        end: stonetread_core::ResponseEnd,
+    ) -> StoreFuture<'a, stonetread_core::ResponseEnd> {
+        Box::pin(async move {
+            crate::receipt::check_end(scope, request, &end)?;
+            self.with(|world, now| delegated_response::finish(world, now, scope, request, end))
+        })
+    }
+
     fn record_response<'a>(
         &'a self,
         input: ThreadInput,
@@ -257,7 +274,13 @@ impl Store for MemoryStore {
                 crate::receipt::ResponseInput::prepare(&mut input, agent, candidate_run_id)?;
             self.with(|world, now| {
                 request::refuse_closed(world, &input.scope)?;
+                if let Some(child) = input.delegated.clone() {
+                    return delegated_response::record(world, now, &response, input, &child, plan);
+                }
                 let thread = input.scope.clone();
+                let waiting_elsewhere = response
+                    .viewer()
+                    .is_some_and(|viewer| delegated_response::blocked(world, &thread, viewer, now));
                 world.transact(&thread, now, |tx| {
                     let existing = match response.request_key() {
                         Some(key) => crate::receipt::lookup(&tx.rows.receipts, key)?,
@@ -274,8 +297,11 @@ impl Store for MemoryStore {
                     }
                     let (record, writes) = review.finish()?;
                     if let Some(writes) = writes {
-                        let entries =
-                            writes.entries(tx.rows.last_event_seq, tx.rows.response_questions());
+                        let entries = writes.entries(
+                            tx.rows.last_event_seq,
+                            tx.rows.response_questions(),
+                            waiting_elsewhere,
+                        );
                         Arc::make_mut(&mut tx.rows.receipts).extend(entries);
                     }
                     Ok(record)
@@ -925,6 +951,18 @@ impl Store for MemoryStore {
         Box::pin(async move {
             crate::checks::questions_query(query)?;
             Ok(self.with(|world, _| reads::questions(world, query)))
+        })
+    }
+
+    fn delegated_questions<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        ids: &'a [QuestionId],
+    ) -> StoreFuture<'a, Vec<QuestionRecord>> {
+        Box::pin(async move {
+            thread.validate()?;
+            ids.iter().try_for_each(QuestionId::validate)?;
+            Ok(self.with(|world, _| reads::delegated_questions(world, thread, ids)))
         })
     }
 

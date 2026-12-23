@@ -296,6 +296,11 @@ pub type AppGateFn = dyn Fn(
     + Send
     + Sync;
 
+/// Check visibility separately from the policy on an actual answer.
+pub type MayViewQuestionFn = dyn Fn(&PendingQuestion, &Author) -> BoxFuture<'static, std::result::Result<bool, GateError>>
+    + Send
+    + Sync;
+
 /// Who may answer a question (Runtime `.may_answer(f)`).
 pub type MayAnswerFn = dyn Fn(
         &PendingQuestion,

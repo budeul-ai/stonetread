@@ -408,6 +408,10 @@ class Runtime:
     `await runtime.shutdown()`. Every setting is keyword-only; one left out takes the framework's
     default. Durations are seconds (`int` or `float`) or a `datetime.timedelta`.
 
+    Set `delegated_approvals=True` to let tasks and subagents ask for permission.
+    `may_view_question(question, by)` controls access to an approval card.
+    `may_answer(question, answer, by)` decides if the submitted answer is allowed.
+
     Async hooks run on the event loop that started this Runtime. Regular functions use a
     shared pool of up to 32 daemon threads. Each callback receives a fresh copy of the
     context variables captured by this Runtime at startup. A tool's synchronous gate runs
@@ -437,6 +441,8 @@ class Runtime:
         data: Mapping[str, Any] | None = None,
         gate: Callable[[ToolCall, ToolContext], PermissionDecision | Awaitable[PermissionDecision]] | None = None,
         may_answer: Callable[[PendingQuestion, Answer, Author], bool | Awaitable[bool]] | None = None,
+        may_view_question: Callable[[PendingQuestion, Author], bool | Awaitable[bool]] | None = None,
+        delegated_approvals: bool = False,
         require_declared_permissions: bool = False,
         context_policy: ContextPolicy | None = None,
         output_speed: OutputSpeed | None = None,
@@ -472,6 +478,8 @@ class Runtime:
             )
         if data is not None and not isinstance(data, Mapping):
             raise TypeError(f"data= is a dict, not {type(data).__name__}: data={{\"db\": db}}")
+        if not isinstance(delegated_approvals, bool):
+            raise TypeError("delegated_approvals must be a bool")
         if not isinstance(require_declared_permissions, bool):
             raise TypeError("require_declared_permissions must be a bool")
         if not isinstance(handle_signals, bool):
@@ -491,6 +499,8 @@ class Runtime:
             "data": MappingProxyType(dict(data)) if data is not None else None,
             "gate": gate,
             "may_answer": may_answer,
+            "may_view_question": may_view_question,
+            "delegated_approvals": delegated_approvals,
             "require_declared_permissions": require_declared_permissions,
             "context_policy": context_policy,
             "output_speed": output_speed,
@@ -846,25 +856,35 @@ class Runtime:
     async def start_task(
         self, thread: str, agent: str, instruction: str, *, by: str, request_id: str,
         inherit_context: bool = False, publish_result: bool = False, reply_to: int | None = None,
+        refuse_questions: bool = False, reuse_thread_grants: bool = False,
     ) -> TaskHandle:
         """Start a private task. Retry with the same request_id, instruction and options.
 
         inherit_context copies recent public text once. reply_to is the sequence of
         the original question and bounds the history before it. publish_result
         authorizes sharing the root's final answer with all conversation members.
+        refuse_questions prevents prompts in this tree. reuse_thread_grants
+        independently permits use of approvals remembered in this conversation.
         """
         return await self._rt().start_task(
             thread, agent, instruction, by, request_id,
             inherit_context=inherit_context, publish_result=publish_result, reply_to=reply_to,
+            refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
         )
 
     async def start_task_for_message(
         self, thread: str, agent: str, message: Message, *, by: str,
         inherit_context: bool = False, publish_result: bool = False,
+        refuse_questions: bool = False, reuse_thread_grants: bool = False,
     ) -> TaskHandle:
-        """Atomically admit a public question with its private task. Retry with the same message."""
+        """Atomically admit a public question with its private task.
+
+        Retry with the original message and options. Approval options apply to
+        the task tree in the same way as in start_task.
+        """
         return await self._rt().start_task_for_message(
             thread, agent, message, by, inherit_context=inherit_context, publish_result=publish_result,
+            refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
         )
 
     async def wait_tasks(
@@ -1015,11 +1035,21 @@ class Runtime:
         seq: int = await self._rt().append(thread, messages)
         return seq
 
+    async def questions_for(self, thread: str, *, by: str) -> list[PendingQuestion]:
+        """Return blocking tool questions visible to this authenticated user.
+
+        Check access to the thread before calling. The runtime checks the submitted
+        answer separately, including the user's current permission to answer.
+        """
+        return await self._rt().questions_for(thread, by)
+
     async def answer(self, thread: str | RunHandle | RunRef, answers: Sequence[Answer], *, by: str) -> RunHandle:
         """Answer questions in a conversation or on the run named by a handle or reference.
-        Returns the handle of the run that carries the first answer
-        on. `QuestionNotPendingError` for a question that is closed or unknown,
-        `AnswerNotAllowedError` when `by` may not answer it; then nothing is stored."""
+        For delegated work, group answers by the run that asked. A subagent
+        answer returns the waiting parent handle. A task answer returns the
+        private continuation. A closed question raises QuestionNotPendingError.
+        If by cannot answer, AnswerNotAllowedError is raised before writing.
+        """
         if isinstance(answers, Answer):
             raise TypeError("answers is a list: write [Answer.approve(..)]")
         _list(answers, "answers", "Answer.approve")

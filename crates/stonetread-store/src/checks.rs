@@ -59,6 +59,25 @@ pub(crate) fn calls_query(query: &ToolCallQuery) -> Result<()> {
     Ok(())
 }
 
+/// A journal's parent link must agree with the origin. In particular, a
+/// legacy question without an explicit delegation stays private.
+pub(crate) fn delegated_question(
+    q: &stonetread_core::QuestionRecord,
+    thread: &stonetread_core::ThreadId,
+) -> bool {
+    let origin = &q.body.origin;
+    q.gates_call
+        && q.is_interrupt()
+        && origin.thread.as_ref() == Some(thread)
+        && q.scope
+            .standalone_root()
+            .is_some_and(|root| match (&origin.task, &origin.subagent) {
+                (Some(_), None) => true,
+                (None, Some(child)) => root == child,
+                _ => false,
+            })
+}
+
 /// A question query: its thread, its tool call and every id of its list.
 pub(crate) fn questions_query(query: &QuestionQuery) -> Result<()> {
     query.scope.validate()?;
@@ -243,6 +262,93 @@ fn task_result(root: &str, result: &Message) -> Result<()> {
         return Err(Error::invalid_argument("invalid public task result"));
     }
     Ok(())
+}
+
+/// The engine may resolve several journals before submitting an answer.
+/// Bind the actual write to its chosen private scope under the store lock.
+pub(crate) fn private_answers(input: &ThreadInput, linked: bool) -> Result<()> {
+    if let Some(run) = &input.delegated
+        && (!linked
+            || run.scope != input.scope
+            || input.answers.is_empty()
+            || !input.messages.is_empty()
+            || !input.tool_results.is_empty()
+            || !input.subagent_results.is_empty())
+    {
+        return Err(Error::invalid_argument(
+            "invalid delegated answer scope or payload",
+        ));
+    }
+    Ok(())
+}
+
+/// One transaction can answer only one private turn. Check its owner
+/// and ancestor clocks once, under the lock held until the last answer.
+pub(crate) fn first_private_answer(
+    input: &ThreadInput,
+    question: &stonetread_core::QuestionRecord,
+    checked: &mut Option<stonetread_core::RunId>,
+) -> Result<bool> {
+    let id = &question.run_id;
+    if checked
+        .as_ref()
+        .or_else(|| input.delegated.as_ref().map(|run| &run.run_id))
+        .is_some_and(|asking| asking != id)
+    {
+        return Err(Error::invalid_argument("answers span delegated runs"));
+    }
+    if checked.is_some() {
+        return Ok(false);
+    }
+    *checked = Some(id.clone());
+    Ok(true)
+}
+
+/// The engine owns expiry ordering. A sweep can observe an earlier finish
+/// late, so only a new answer or start is judged by the transaction clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitCheck {
+    Commit,
+    Expire,
+}
+
+/// The linked job and every parent must still be active. The clock is
+/// projected under the owner lock, including time waiting on a human.
+/// Each parent has its own pause (e.g. wait-any with a running sibling).
+pub(crate) fn task_waits(
+    job: &Value,
+    id: &str,
+    link: &stonetread_core::TeamLink,
+    run: &stonetread_core::RunRecord,
+    check: WaitCheck,
+    now: time::UtcDateTime,
+) -> bool {
+    let view = &job["view"];
+    if check == WaitCheck::Commit {
+        let Some(deadline) = job["deadline"].as_i64() else {
+            return false;
+        };
+        let now = i64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX);
+        let pause = stonetread_core::store::task_pause_ms(
+            job["pauses"]["since"].as_i64(),
+            job["pauses"]["total"].as_i64().unwrap_or_default(),
+            now,
+        );
+        if deadline.saturating_add(pause) <= now {
+            return false;
+        }
+    }
+    let assigned = id != link.task
+        || (job["run"].as_str() == Some(run.run_id.as_str())
+            && view["instance_id"].as_str() == Some(link.instance.as_str())
+            && view["agent"].as_str() == Some(run.agent.as_str()));
+    assigned
+        && view["id"].as_str() == Some(id)
+        && view["root_id"].as_str() == Some(link.root.as_str())
+        && view["requested_by"].as_str()
+            == run.requested_by.as_ref().map(stonetread_core::Author::id)
+        && serde_json::from_value::<stonetread_core::TaskStatus>(view["status"].clone())
+            .is_ok_and(|status| !status.is_terminal())
 }
 
 /// Team runs use an instance's private journal. A follow-up can have a different run
@@ -453,6 +559,15 @@ pub(crate) fn step(step: &StepWrite) -> Result<()> {
     step.tool_calls.iter().try_for_each(new_call)?;
     events(&step.events)?;
     model_call_finish(step.model_call.as_ref())
+}
+
+/// One approval-bearing call guards the whole start batch. Otherwise a
+/// sibling in the batch could be left running when its owner was stopped.
+pub(crate) fn needs_owner_check(run: &RunRef, calls: &[ToolCallStart]) -> bool {
+    run.scope.standalone_root().is_some()
+        && calls
+            .iter()
+            .any(|call| call.allowed_by != stonetread_core::AllowedBy::Gate || call.retry)
 }
 
 pub(crate) fn starts(starts: &[ToolCallStart]) -> Result<()> {

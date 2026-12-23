@@ -23,6 +23,8 @@
 
 pub mod build;
 pub mod concurrent;
+pub mod delegated_receipts;
+pub mod delegated_storage;
 pub mod dispatch_answers;
 pub mod dispatch_stop;
 pub mod dispatch_subagents;
@@ -96,6 +98,20 @@ impl Harness {
 macro_rules! contract_tests {
     ($harness:path, $skip:meta) => {
         contract_tests! { @expand $harness, $skip;
+            delegated_storage: [
+                expired_parent_prevents_a_grant_before_the_sweep,
+                an_open_pause_extends_both_deadlines_at_commit,
+                cancelled_parent_stops_an_approved_batch_before_start,
+                the_same_child_can_continue_and_start_an_approved_call,
+                archival_rolls_back_private_and_public_questions_together,
+                archive_racing_an_answer_leaves_no_private_resume,
+                a_private_run_cannot_open_a_question_after_owner_deletion,
+                child_interrupt_waits_for_final_delivery,
+                partial_answer_remembers_in_parent_and_cancels_only_the_carrier,
+                archived_owner_never_resumes_a_child,
+                stopping_a_task_prevents_a_late_grant,
+                cancelling_the_first_team_run_reaches_its_approval_carrier,
+            ],
             time_and_keys: [
                 t1_now_is_utc,
                 t1_every_time_written_is_the_stores_clock,
@@ -113,6 +129,15 @@ macro_rules! contract_tests {
                 k5_an_archived_thread_refuses_requests_and_input,
                 k5_an_archived_thread_starts_no_run,
                 k5_a_deleted_thread_refuses_requests_and_input,
+            ],
+            delegated_receipts: [
+                concurrent_resume_is_one_answer_and_one_parent_receipt,
+                invalid_resume_cannot_leave_a_partial_effect,
+                first_end_wins_even_after_another_worker_answers,
+                approval_by_another_author_is_always_acknowledged_privately,
+                stale_end_is_ignored_even_before_the_sweep,
+                foreign_gate_is_pinned_at_admission_without_its_identity,
+                only_an_actual_foreign_approval_can_finish_a_queued_turn,
             ],
             requests: [
                 atomic_response_reservation,

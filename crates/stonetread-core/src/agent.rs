@@ -789,6 +789,8 @@ pub struct Subagent {
     pub timeout: Option<Duration>,
     /// What the child starts from.
     pub context: SubagentContext,
+    /// Never open an approval or input prompt on this delegation, including its descendants.
+    pub refuse_questions: bool,
 }
 
 impl Subagent {
@@ -801,6 +803,7 @@ impl Subagent {
             description: String::new(),
             timeout: None,
             context: SubagentContext::Task,
+            refuse_questions: false,
         }
     }
 
@@ -808,6 +811,13 @@ impl Subagent {
     #[must_use]
     pub fn description(mut self, text: impl Into<String>) -> Self {
         self.description = text.into();
+        self
+    }
+
+    /// Suppress new prompts for this target. Previously granted permissions still apply.
+    #[must_use]
+    pub fn refuse_questions(mut self, refuse: bool) -> Self {
+        self.refuse_questions = refuse;
         self
     }
 
@@ -864,6 +874,13 @@ pub struct SubagentSnapshot {
     /// What the child starts from.
     #[serde(default)]
     pub context: SubagentContext,
+    /// Effective refusal at preparation. Work prepared before 0.3 cannot start asking on takeover.
+    #[serde(default = "legacy_refusal")]
+    pub refuse_questions: bool,
+}
+
+fn legacy_refusal() -> bool {
+    true
 }
 
 impl SubagentSnapshot {
@@ -1853,6 +1870,7 @@ mod tests {
                 description: "Finds sources.".into(),
                 timeout_ms: 300_000,
                 context: SubagentContext::Conversation,
+                refuse_questions: false,
             }],
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -1862,6 +1880,21 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<AgentSnapshot>(json).unwrap(),
             snapshot
+        );
+    }
+
+    #[test]
+    fn an_older_subagent_snapshot_cannot_open_new_prompts() {
+        let prior: SubagentSnapshot = serde_json::from_value(serde_json::json!({
+            "key": "mail", "description": "Send mail", "timeout_ms": 300_000
+        }))
+        .unwrap();
+        assert!(prior.refuse_questions);
+        assert!(!Subagent::new("mail").refuse_questions);
+        assert!(
+            Subagent::new("mail")
+                .refuse_questions(true)
+                .refuse_questions
         );
     }
 

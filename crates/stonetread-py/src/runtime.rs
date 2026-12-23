@@ -295,6 +295,7 @@ fn apply_setting(
         "observer_retry_for" => builder.observer_retry_for(convert::duration(value, key)?),
         "store_retry_for" => builder.store_retry_for(convert::duration(value, key)?),
         "store_write_timeout" => builder.store_write_timeout(convert::duration(value, key)?),
+        "delegated_approvals" => builder.delegated_approvals(value.extract()?),
         "require_declared_permissions" => {
             if value.extract::<bool>()? {
                 builder.require_declared_permissions()
@@ -435,22 +436,23 @@ fn builder_from(
                 builder.data(PyData(data))
             }
             "gate" => {
-                if !value.is_callable() {
-                    return Err(PyTypeError::new_err(format!(
-                        "gate= is a function (call, ctx) -> PermissionDecision, not {}",
-                        type_name(&value)
-                    )));
-                }
-                builder.gate(hooks::app_gate(handed.hook(Hook::new(&value)?)))
+                let hook =
+                    handed.policy_hook(&value, "gate", "(call, ctx) -> PermissionDecision")?;
+                builder.gate(hooks::app_gate(hook))
+            }
+            "may_view_question" => {
+                let hook =
+                    handed.policy_hook(&value, "may_view_question", "(question, by) -> bool")?;
+                builder.may_view_question(move |q, by| {
+                    hooks::question_policy(hook.clone(), q, None, by)
+                })
             }
             "may_answer" => {
-                if !value.is_callable() {
-                    return Err(PyTypeError::new_err(format!(
-                        "may_answer= is a function (question, answer, by) -> bool, not {}",
-                        type_name(&value)
-                    )));
-                }
-                builder.may_answer(hooks::may_answer(handed.hook(Hook::new(&value)?)))
+                let hook =
+                    handed.policy_hook(&value, "may_answer", "(question, answer, by) -> bool")?;
+                builder.may_answer(move |q, answer, by| {
+                    hooks::question_policy(hook.clone(), q, Some(answer), by)
+                })
             }
             _ => apply_setting(builder, &key, &value)?,
         };
@@ -506,6 +508,21 @@ impl Handed {
             objects: Vec::new(),
             claim,
         }
+    }
+
+    fn policy_hook(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        name: &str,
+        signature: &str,
+    ) -> PyResult<Hook> {
+        if !value.is_callable() {
+            return Err(PyTypeError::new_err(format!(
+                "{name}= is a function {signature}, not {}",
+                type_name(value)
+            )));
+        }
+        Ok(self.hook(Hook::new(value)?))
     }
 
     /// A hook handed to the facade: kept for the collector, and not called once closed.
@@ -1034,8 +1051,8 @@ impl NativeRuntime {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to))]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to, refuse_questions, reuse_thread_grants))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
@@ -1047,10 +1064,14 @@ impl NativeRuntime {
         inherit_context: bool,
         publish_result: bool,
         #[pyo3(from_py_with = convert::numeric)] reply_to: Option<u64>,
+        refuse_questions: bool,
+        reuse_thread_grants: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut options = stonetread::TaskOptions::new()
             .inherit_context(inherit_context)
-            .publish_result(publish_result);
+            .publish_result(publish_result)
+            .refuse_questions(refuse_questions)
+            .reuse_thread_grants(reuse_thread_grants);
         if let Some(seq) = reply_to {
             options = options.reply_to(seq);
         }
@@ -1075,8 +1096,8 @@ impl NativeRuntime {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result))]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
+    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants))]
     fn start_task_for_message<'py>(
         &self,
         py: Python<'py>,
@@ -1086,10 +1107,14 @@ impl NativeRuntime {
         by: &Bound<'py, PyAny>,
         inherit_context: bool,
         publish_result: bool,
+        refuse_questions: bool,
+        reuse_thread_grants: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = stonetread::TaskOptions::new()
             .inherit_context(inherit_context)
-            .publish_result(publish_result);
+            .publish_result(publish_result)
+            .refuse_questions(refuse_questions)
+            .reuse_thread_grants(reuse_thread_grants);
         let thread = thread_id(thread);
         let by = author(by, "by")?;
         let input = convert::message_from_py(message)?;
@@ -1102,6 +1127,22 @@ impl NativeRuntime {
                     .await?)
             },
             crate::tasks::handle_to_py,
+        )
+    }
+
+    fn questions_for<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.questions_for(&thread, &by).await?) },
+            |py, questions| Ok(convert::pending_questions_to_py(py, &questions)?.into_any()),
         )
     }
 

@@ -84,7 +84,9 @@ impl RunHandle {
     /// 합친 run이 끝나기를 기다린다"). A run whose every open wait is for its sub-agents is
     /// followed to the run that carries it on once they are done (subagents.md "세워 두기"); a
     /// run that also waits for the caller (a client tool, an approval, an input) is its own
-    /// result at once. Does not wait for observers. The run may finish on another process:
+    /// result at once. A delegated approval also returns an interruption to
+    /// this trusted server API. Use the viewer-specific question list before
+    /// sending its contents to a user. Does not wait for observers. The run may finish on another process:
     /// besides this engine's own notice, the store is read again from every write cycle up to
     /// every second.
     pub async fn wait(&self) -> Result<RunResult> {
@@ -105,6 +107,18 @@ impl RunHandle {
                     return Ok(Read::Next(into));
                 }
                 if !record.status.is_finished() {
+                    // The same requester may send another message while an
+                    // earlier delegation is waiting for their answer. Never
+                    // disclose that earlier request's messages or usage.
+                    if record.status == RunStatus::Queued
+                        && record.requested_by.is_some()
+                        && record.request.team.is_none()
+                        && record.request.subagent_parent.is_none()
+                        && self.inner.delegated_approvals
+                        && let Some(result) = queued_interrupt(&*store, &record).await?
+                    {
+                        return Ok(Read::Done(result));
+                    }
                     return Ok(Read::Unfinished);
                 }
                 // A run that waits for its sub-agents is followed to the run that carries it
@@ -119,6 +133,7 @@ impl RunHandle {
                     Followed::Next(run_id) => Read::Next(run_id),
                     // The sub-agents may finish on another process.
                     Followed::Wait => Read::Unfinished,
+                    Followed::Interrupted(result) => Read::Done(result),
                 })
             };
             match crate::lease::within_store_deadline(deadline, read).await {
@@ -188,6 +203,8 @@ enum Followed {
     Stopped,
     /// It waits for sub-agents only: wait.
     Wait,
+    /// A child needs a person's input.
+    Interrupted(RunResult),
     /// Its waits are closed: this run carries it on.
     Next(RunId),
 }
@@ -222,6 +239,18 @@ async fn carried_on_by(store: &dyn Store, record: &RunRecord) -> Result<Followed
         .iter()
         .any(|question| question.status == QuestionStatus::Pending)
     {
+        if let Some(snapshot) = &record.agent_snapshot
+            && snapshot
+                .subagents
+                .iter()
+                .any(|target| !target.refuse_questions)
+            && let Some(asks) = child_questions(store, &record.scope, delegated).await?
+        {
+            let mut result = run_result(store, record).await?;
+            result.pending_questions.extend(asks.iter().cloned());
+            result.outcome = Outcome::Interrupted(asks);
+            return Ok(Followed::Interrupted(result));
+        }
         return Ok(Followed::Wait);
     }
     // The first run made to continue it: the one that read the results (C1).
@@ -239,6 +268,78 @@ async fn carried_on_by(store: &dyn Store, record: &RunRecord) -> Result<Followed
         }
         None => Followed::Result,
     })
+}
+
+/// A queued run has not produced any messages of its own. Only forward
+/// questions blocking the same agent and the same authenticated requester.
+async fn queued_interrupt(store: &dyn Store, record: &RunRecord) -> Result<Option<RunResult>> {
+    let query = QuestionQuery::new(&record.scope)
+        .agent(record.agent.clone())
+        .kind(QuestionKind::Subagent)
+        .status(QuestionStatus::Pending);
+    let questions = store.questions(&query).await?;
+    let parked = questions
+        .iter()
+        .filter(|q| q.body.requested_by == record.requested_by)
+        .collect();
+    Ok(child_questions(store, &record.scope, parked)
+        .await?
+        .map(|asks| RunResult {
+            pending_questions: asks.clone(),
+            outcome: Outcome::Interrupted(asks),
+            messages: Vec::new(),
+            usage: stonetread_core::Usage::default(),
+            client_tool_calls: Vec::new(),
+        }))
+}
+
+/// Return one answerable batch at a time. A child's complete chain shares
+/// its first run's scope. The ID of the current asking run can change.
+async fn child_questions(
+    store: &dyn Store,
+    scope: &ExecutionScope,
+    parked: Vec<&QuestionRecord>,
+) -> Result<Option<Vec<stonetread_core::PendingQuestion>>> {
+    for question in parked {
+        let Some(task) = &question.body.subagent else {
+            continue;
+        };
+        if question.status != QuestionStatus::Pending {
+            continue;
+        }
+        let child = ExecutionScope::standalone(&task.run_id);
+        let items = store
+            .questions(
+                &QuestionQuery::new(child)
+                    .agent(task.agent.clone())
+                    .blocking(true)
+                    .status(QuestionStatus::Pending),
+            )
+            .await?;
+        if items.is_empty() {
+            continue;
+        }
+        let now = store.now().await?;
+        if question.expires_at.is_some_and(|at| at <= now) {
+            continue;
+        }
+        let asks: Vec<_> = items
+            .iter()
+            .filter(|q| {
+                q.gates_call
+                    && q.is_interrupt()
+                    && q.expires_at.is_some_and(|at| at > now)
+                    && q.body.requested_by == question.body.requested_by
+                    && q.body.origin.subagent.as_ref() == Some(&task.run_id)
+                    && q.body.origin.thread.as_ref() == scope.conversation_id()
+            })
+            .map(QuestionRecord::to_pending)
+            .collect();
+        if !asks.is_empty() {
+            return Ok(Some(asks));
+        }
+    }
+    Ok(None)
 }
 
 /// What an observer is given about a finished run.

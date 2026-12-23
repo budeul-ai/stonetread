@@ -25,7 +25,10 @@ pub(super) struct PreparedAgent {
     pub(super) boundary: u64,
 }
 
-pub(super) async fn load(parts: &LoopParts, owned: &OwnedRun) -> Result<PreparedAgent, Exit> {
+pub(super) async fn load(
+    parts: &LoopParts,
+    owned: &OwnedRun,
+) -> Result<(PreparedAgent, crate::run_loop::ApprovalContext), Exit> {
     let record = &owned.record;
     let child = record.request.subagent_parent.is_some() || record.request.team.is_some();
     let start = RunStart::new(
@@ -54,8 +57,8 @@ pub(super) async fn load(parts: &LoopParts, owned: &OwnedRun) -> Result<Prepared
         Some(snapshot) => restore(parts, owned, agent, model, snapshot, child).await?,
         None => prepare_new(parts, owned, agent, model, &start, child).await?,
     };
-    prepared.bind_team_tools(owned, child).await?;
-    Ok(prepared)
+    let approval = Box::pin(prepared.bind_team_tools(owned, child)).await?;
+    Ok((prepared, approval))
 }
 
 async fn restore(
@@ -68,11 +71,17 @@ async fn restore(
 ) -> Result<PreparedAgent, Exit> {
     // A new delegation may not use a removed target or a revoked conversation grant.
     // Already parked calls recover against the durable original snapshot.
-    snapshot.subagents.retain(|old| {
-        agent
+    let enabled = subagents::approvals_enabled(owned);
+    snapshot.subagents.retain_mut(|old| {
+        let Some(now) = agent
             .subagents()
             .iter()
-            .any(|now| now.key == old.key && now.context == old.context)
+            .find(|now| now.key == old.key && now.context == old.context)
+        else {
+            return false;
+        };
+        old.refuse_questions |= now.refuse_questions || !enabled;
+        true
     });
     let mut table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
     if !snapshot.skills.is_empty() {
@@ -167,12 +176,7 @@ async fn prepare_new(
         } else {
             agent.background_agent().cloned()
         },
-        // A sub-agent's run hands no task on (subagents.md "깊이").
-        subagents: if record.request.subagent_parent.is_some() {
-            Vec::new()
-        } else {
-            subagents::snapshots(&agent, owned.settings.subagent_timeout)
-        },
+        subagents: subagents::snapshots(&agent, owned),
     };
     snapshot_tools(&agent, &mut snapshot);
     snapshot.client_tools = Box::pin(hooked(
@@ -247,7 +251,11 @@ fn snapshot_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
 
 impl PreparedAgent {
     /// Team tools depend on the current role and depth, including after takeover.
-    async fn bind_team_tools(&mut self, owned: &OwnedRun, child: bool) -> Result<(), Exit> {
+    async fn bind_team_tools(
+        &mut self,
+        owned: &OwnedRun,
+        child: bool,
+    ) -> Result<crate::run_loop::ApprovalContext, Exit> {
         if let Some(target) = &self.snapshot.background_agent {
             if child || self.agent.background_agent() != Some(target) {
                 return Err(setup_failed("background agent binding changed".into()));
@@ -259,18 +267,19 @@ impl PreparedAgent {
         }
         if let Some(link) = &owned.record.request.team {
             let inner = owned.engine.upgrade().ok_or(Exit::Lost)?;
-            let (policy, depth, source) = read(|| team::configuration(&inner, link)).await?;
-            self.table.task_source = source;
+            let role = read(|| team::configuration(&inner, link, &owned.record)).await?;
+            self.table.task_source = role.source;
             self.table.kinds.remove(subagents::DELEGATE);
             self.table
                 .offered
                 .retain(|tool| tool.name != subagents::DELEGATE);
-            self.table
-                .add_team_tools(team::specs(&self.snapshot, &policy, depth), |name| {
-                    format!("the tool '{name}' is reserved for team tasks")
-                })?;
+            self.table.add_team_tools(
+                team::specs(&self.snapshot, &role.policy, role.depth),
+                |name| format!("the tool '{name}' is reserved for team tasks"),
+            )?;
+            return Ok(role.approval);
         }
-        Ok(())
+        super::approval_context(owned).await
     }
 }
 

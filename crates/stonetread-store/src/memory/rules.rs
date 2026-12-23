@@ -202,6 +202,16 @@ pub(super) fn cancel_run(
     let Some(run) = tx.rows.run(run_id) else {
         return Ok(());
     };
+    // A partial answer can already have reserved the continuation. In that
+    // case the queued child is the one which owes its parent a cancellation.
+    let waiting_child = run.status == RunStatus::Interrupted
+        && run.request.subagent_parent.is_some()
+        && tx.rows.run_waits(run_id)
+        && !tx
+            .rows
+            .runs
+            .iter()
+            .any(|r| r.run.continues.as_ref() == Some(run_id));
     if let Some(id) = run.request.dispatch_id.clone() {
         super::dispatch::change(tx, &id, run_id, crate::dispatch::Change::Cancel)?;
     }
@@ -217,10 +227,10 @@ pub(super) fn cancel_run(
             }
             outcome.requested.push(run_ref);
         }
-        RunStatus::Queued => {
+        status if status == RunStatus::Queued || waiting_child => {
             run.status = RunStatus::Cancelled;
             run.finished_at = Some(now);
-            // X1: a queued child has no finish to write the delivery for its parent.
+            // X1: a stopped child has no later finish to write the delivery for its parent.
             if run.request.subagent_parent.is_some() {
                 super::writes::add_outbox_rows(
                     tx,

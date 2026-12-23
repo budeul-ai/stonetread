@@ -1329,3 +1329,39 @@ rust = "crates/stonetread/tests/task_events.rs::private_replay_and_steering"
 [[pair]]
 python = "crates/stonetread-py/tests/test_subagents.py::test_private_replay_and_steering_mysql"
 rust = "crates/stonetread/tests/task_events.rs::private_replay_and_steering_mysql"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_mixed_decisions"
+rust = "crates/stonetread/tests/delegated_approvals/tasks.rs::mixed_decisions"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_mixed_decisions_mysql"
+rust = "crates/stonetread/tests/delegated_approvals/tasks.rs::mixed_decisions"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_grant_options"
+rust = "crates/stonetread/tests/delegated_approvals/permissions.rs::grant_options"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_remember_on_the_originating_thread"
+rust = "crates/stonetread/tests/delegated_approvals/permissions.rs::remember_on_the_originating_thread"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_view_before_answer"
+rust = "crates/stonetread/tests/delegated_approvals/permissions.rs::view_before_answer"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_successive_approvals"
+rust = "crates/stonetread/tests/delegated_approvals/subagents.rs::successive_approvals"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_origin_and_the_standard_interrupt_encoder"
+why = "Reconstruct a Rust interrupt and the default approval policy from Python dataclasses and a Python UTC timestamp."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_delegated_approval_resume_and_visibility_replay"
+rust = "crates/stonetread/tests/respond_subagents/approvals.rs::delegated_approval_resume_and_visibility_replay"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_another_requester_only_gets_an_ack"
+rust = "crates/stonetread/tests/respond_subagents/approvals.rs::another_requester_only_gets_an_ack"

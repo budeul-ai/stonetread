@@ -1,0 +1,219 @@
+//! One entry per call, including calls that never reached the tool body.
+
+use serde::{Deserialize, Serialize};
+use stonetread_core::{
+    Author, CallOrigin, Error, ErrorCode, ExecutionScope, MessageQuery, QuestionId, QuestionKind,
+    QuestionQuery, Result, Role, RunId, Store, ToolCallId, ToolCallQuery, ToolCallRecord,
+    ToolCallStatus,
+};
+
+use super::{TaskHandle, decode, invalid, load, root_of};
+
+/// Why a tool call did not succeed. A missing reason is also valid for old records.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcomeReason {
+    UserRejected,
+    QuestionExpired,
+    QuestionsDisabled,
+    NoApprover,
+    QuestionLimit,
+    InsufficientTime,
+    PolicyDenied,
+    RecheckFailed,
+    Cancelled,
+    ToolFailed,
+    /// The tool might already have taken effect. A declined retry does not resolve this.
+    ResultUnknown,
+}
+
+impl ToolOutcomeReason {
+    pub(crate) const METADATA: &str = "stonetread.tool_outcome_reason";
+
+    /// Stable spelling for bindings and result message metadata.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserRejected => "user_rejected",
+            Self::QuestionExpired => "question_expired",
+            Self::QuestionsDisabled => "questions_disabled",
+            Self::NoApprover => "no_approver",
+            Self::QuestionLimit => "question_limit",
+            Self::InsufficientTime => "insufficient_time",
+            Self::PolicyDenied => "policy_denied",
+            Self::RecheckFailed => "recheck_failed",
+            Self::Cancelled => "cancelled",
+            Self::ToolFailed => "tool_failed",
+            Self::ResultUnknown => "result_unknown",
+        }
+    }
+}
+
+/// Latest known state of a call in an independent task. The `run_id` identifies
+/// the original turn, even if a later run executed the call after an approval.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskToolOutcome {
+    pub origin: CallOrigin,
+    pub run_id: RunId,
+    pub tool_call_id: ToolCallId,
+    pub tool: String,
+    pub status: ToolCallStatus,
+    pub reason: Option<ToolOutcomeReason>,
+}
+
+impl TaskHandle {
+    /// Read this requester's task and descendants in call creation order.
+    /// The caller authenticates `by` and checks access to the conversation.
+    /// Arguments, output, account details and free-form reasons stay private.
+    pub async fn tool_outcomes(&self, by: &Author) -> Result<Vec<TaskToolOutcome>> {
+        by.validate()?;
+        let record = load(&self.inner, root_of(&self.id)).await?;
+        let team = decode(&record)?;
+        if record.thread != self.thread || team.by != *by || !team.jobs.contains_key(&self.id) {
+            return Err(invalid("unknown task"));
+        }
+        let store = self.inner.store.as_ref();
+        let mut entries = Vec::new();
+        let mut pending = vec![self.id.clone()];
+        while let Some(id) = pending.pop() {
+            // An instance may be reused. Only query the turns the store linked
+            // to this requester, thread, task and private execution scope.
+            let view = &team.job(&id)?.view;
+            let journal = store
+                .task_journal(&self.thread, &id, by)
+                .await?
+                .filter(|j| j.instance_id == view.instance_id)
+                .ok_or_else(|| invalid("unknown task"))?;
+            let scope = ExecutionScope::standalone(&RunId::from(journal.instance_id));
+            let origin = team.call_origin(&self.thread, &id)?;
+            for run in journal.run_ids {
+                let query = ToolCallQuery::new(&scope).run(run);
+                for call in store.tool_calls(&query).await? {
+                    let reason = reason_for(store, &call).await?;
+                    entries.push((
+                        call.created_at,
+                        TaskToolOutcome {
+                            origin: origin.clone(),
+                            run_id: call.run_id,
+                            tool_call_id: call.tool_call_id,
+                            tool: call.name,
+                            status: call.status,
+                            reason,
+                        },
+                    ));
+                }
+            }
+            pending.extend(team.children(&id));
+        }
+        // The conversation may have been deleted during a long read.
+        if store
+            .thread(&ExecutionScope::from(&self.thread))
+            .await?
+            .is_none_or(|row| row.deleted_at.is_some())
+        {
+            return Err(Error::new(ErrorCode::ThreadDeleted, "thread was deleted"));
+        }
+        entries.sort_unstable_by(|(ta, a), (tb, b)| {
+            (ta, &a.run_id, &a.tool_call_id).cmp(&(tb, &b.run_id, &b.tool_call_id))
+        });
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+    }
+}
+
+async fn reason_for(store: &dyn Store, call: &ToolCallRecord) -> Result<Option<ToolOutcomeReason>> {
+    use ToolCallStatus::{Cancelled, Denied, Expired, Failed, Rejected, Unknown};
+    use ToolOutcomeReason as Why;
+    let started = call.started_at.is_some();
+    // A retry is offered only after a start. Its refusal or expiry says
+    // nothing about whether the first attempt took effect.
+    let reason = match call.status {
+        Unknown => Some(Why::ResultUnknown),
+        Expired | Rejected if started => Some(Why::ResultUnknown),
+        Rejected => Some(Why::UserRejected),
+        Expired => Some(Why::QuestionExpired),
+        Cancelled if started && call.retries == 0 => {
+            // Stopping a task closes even a pending retry as Cancelled. A
+            // tool can also report its own cancellation, so check which it was.
+            let query = QuestionQuery::new(&call.scope)
+                .ids([QuestionId::retry_of(&call.tool_call_id)])
+                .tool_call(&call.tool_call_id)
+                .kind(QuestionKind::Retry);
+            Some(if store.questions(&query).await?.is_empty() {
+                Why::Cancelled
+            } else {
+                Why::ResultUnknown
+            })
+        }
+        Cancelled => Some(Why::Cancelled),
+        Failed if started => Some(Why::ToolFailed),
+        Denied | Failed => {
+            // A recheck can fail in a different run. The store points to the
+            // exact result message. Do not infer the reason from the model text.
+            let Some(seq) = call.result_seq else {
+                return Ok(None);
+            };
+            let query = MessageQuery::new(&call.scope)
+                .after_seq(seq.saturating_sub(1))
+                .through_seq(seq)
+                .roles([Role::Tool]);
+            store
+                .messages(&query)
+                .await?
+                .iter()
+                .find(|m| m.seq == seq && m.tool_call_id.as_ref() == Some(&call.tool_call_id))
+                .and_then(|m| m.metadata.get(Why::METADATA))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+        }
+        _ => None,
+    };
+    Ok(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stonetread_core::RunsOn;
+    use stonetread_store::MemoryStore;
+    use time::UtcDateTime;
+
+    #[tokio::test]
+    async fn historical_denials_and_expired_retries_are_not_inferred_from_text() {
+        let store = MemoryStore::new();
+        let now = UtcDateTime::now();
+        let mut call = ToolCallRecord {
+            scope: "work".into(),
+            tool_call_id: "first".into(),
+            run_id: "run".into(),
+            message_seq: 1,
+            ordinal: 0,
+            name: "send".to_owned(),
+            arguments: "{}".to_owned(),
+            runs_on: RunsOn::Server,
+            account: None,
+            status: ToolCallStatus::Denied,
+            retries: 0,
+            allowed_by: None,
+            grant_id: None,
+            result_seq: None,
+            error: Some("questions_disabled".to_owned()),
+            created_at: now,
+            started_at: None,
+            finished_at: Some(now),
+        };
+        assert_eq!(reason_for(&store, &call).await.expect("old record"), None);
+        call.started_at = Some(now);
+        for status in [
+            ToolCallStatus::Rejected,
+            ToolCallStatus::Expired,
+            ToolCallStatus::Unknown,
+        ] {
+            call.status = status;
+            assert_eq!(
+                reason_for(&store, &call).await.expect("retry"),
+                Some(ToolOutcomeReason::ResultUnknown)
+            );
+        }
+    }
+}

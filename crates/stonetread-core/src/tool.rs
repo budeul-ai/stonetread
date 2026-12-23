@@ -1476,6 +1476,8 @@ impl ToolPreparation {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ToolContextParts {
+    /// The original call site across delegations.
+    pub origin: crate::CallOrigin,
     /// The named conversation or independent operation in which the tool runs.
     pub scope: ExecutionScope,
     /// The run that runs the call.
@@ -1518,6 +1520,7 @@ impl ToolContextParts {
         tool_call_id: ToolCallId,
     ) -> Self {
         Self {
+            origin: crate::CallOrigin::direct(&scope, &agent),
             scope,
             run_id,
             agent,
@@ -1548,6 +1551,12 @@ impl fmt::Debug for ToolContextParts {
 }
 
 impl ToolContext {
+    /// The verified source. A private journal may have an originating conversation.
+    #[must_use]
+    pub fn origin(&self) -> &crate::CallOrigin {
+        &self.parts.origin
+    }
+
     /// Committed and pending activity snapshots in the current execution scope, in creation order.
     pub async fn activities(&self, kind: &str) -> ToolResult<Vec<(MessageId, JsonObject)>> {
         let host = self

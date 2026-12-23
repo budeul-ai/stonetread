@@ -30,14 +30,13 @@ a restart. Your app authenticates participants and decides who can approve an ac
 The Rust crate includes MySQL and the tool macros. Enable `mcp` or `openai-responses` as needed.
 [Python wheels](https://pypi.org/project/stonetread/#files) support Linux x86_64 and macOS arm64, including free-threaded CPython.
 
-## Agent definitions in the development version
+## Agent definitions
 
 Load a [YAML definition](examples/handbook/fixtures/agents/devops.yaml) from disk or use the
 [HTTP examples](examples/handbook/README.md#agents) to publish, revise and run agents without restarting a worker.
 The Rust SDK and Python bindings use the same parser, catalog and execution policies.
 The optional [StoneTread Admin](admin/README.md) module mounts a bundled editor in Axum or ASGI.
 The host supplies authentication, publishing policy and an optional isolated test runner.
-These APIs are not included in the published 0.1.0 package.
 
 ## QuickStart
 
@@ -134,6 +133,18 @@ cargo run -- reject
 ```
 
 </details>
+
+## Approve delegated work
+
+In 0.3.0, enable `delegated_approvals` on the runtime to let an independent task or a
+subagent ask for approval. Both SDKs default to off. A task can reuse grants from the
+originating conversation only when you also opt in with `reuse_thread_grants`.
+
+A completed task can include a rejected tool call. The [Rust](examples/handbook/src/bin/runtime-task-approval.rs)
+and [Python](examples/handbook/python/runtime-task-approval.py) examples approve one recipient,
+reject another and check each call with `tool_outcomes`. Both use an in-memory mailbox.
+See [delegated approvals](https://budeul-ai.github.io/stonetread/design/delegated-approvals/)
+for visibility rules, reconnects and migration from 0.2.x.
 
 ## Skill for StoneTread users
 

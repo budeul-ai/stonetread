@@ -464,27 +464,15 @@ impl Log {
             .id(format!("card-{question}"))
             .author(Author::new(run.author.id()));
         // The card's event is made from the question as the store will hold it.
-        let pending = stonetread_core::PendingQuestion {
-            id: question_id,
-            kind: QuestionKind::Input,
-            blocking: false,
-            gates_call: false,
-            agent: run.author.id().into(),
-            run_id: run.run.run_id.clone(),
-            requested_by: body.requested_by.clone(),
-            message: body.message.clone(),
-            choices: body.choices.clone(),
-            response_schema: None,
-            tool: None,
-            arguments: None,
-            tool_call_id: None,
-            toolset: None,
-            account: None,
-            account_owner: None,
-            remember: None,
-            expires_at: None,
-            subagent: None,
-        };
+        let mut pending = stonetread_core::PendingQuestion::new(
+            question_id,
+            QuestionKind::Input,
+            run.author.id().into(),
+            run.run.run_id.clone(),
+        );
+        pending.requested_by.clone_from(&body.requested_by);
+        pending.message.clone_from(&body.message);
+        pending.choices.clone_from(&body.choices);
         let events = self.drafts(
             run,
             &[RunEvent::QuestionCard {

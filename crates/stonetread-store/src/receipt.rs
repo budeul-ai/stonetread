@@ -2,6 +2,11 @@
 //! its proof; per-effect keys point to that row, keeping large history submissions linear.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod delegated;
+pub(crate) use delegated::{
+    Viewer, bind_end, blocks, check_end, check_pending, mixed_input, not_waiting,
+};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,7 +20,7 @@ use stonetread_core::{
 #[serde(untagged)]
 pub(crate) enum Entry {
     Effect { request: String },
-    Request(Receipt),
+    Request(Box<Receipt>),
     External(ExternalReceipt),
 }
 
@@ -121,6 +126,9 @@ struct Proof {
     // Default admissions retain the on-disk shape of existing receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<String>,
+    // Binds a delegated answer to one child journal and the complete echoed input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegated: Option<String>,
     users: BTreeSet<String>,
     replies: BTreeMap<String, String>,
     answers: BTreeMap<String, String>,
@@ -283,6 +291,7 @@ impl Offered {
             .collect();
         Proof {
             options: self.all.options.clone(),
+            delegated: self.all.delegated.clone(),
             users,
             replies,
             answers: self.all.answers.clone(),
@@ -360,7 +369,7 @@ impl Receipt {
             return Err(conflict());
         }
         let kept = self.proof.as_mut().ok_or_else(conflict)?;
-        if kept.options != offered.all.options {
+        if kept.options != offered.all.options || kept.delegated != offered.all.delegated {
             return Err(conflict());
         }
         if offered
@@ -404,6 +413,7 @@ impl Receipt {
         if !self.same_owner(proposed)
             || !new_effects.is_empty()
             || proof.options != offered.all.options
+            || proof.delegated != offered.all.delegated
             || !proof.users.is_subset(&offered.all.users)
             || proof
                 .replies
@@ -435,6 +445,7 @@ impl ResponseInput {
             options.validate()?;
         }
         let request = crate::rules::response_candidate(input, agent, id)?;
+        let delegated = delegated::proof(input)?;
         let options = input
             .response_options
             .take()
@@ -446,6 +457,7 @@ impl ResponseInput {
             .transpose()?
             .map(|mut offered| {
                 offered.all.options = options.map(|value| fingerprint(serde_json::json!(value)));
+                offered.all.delegated = delegated;
                 (format!("r:{}", request.run_id), offered)
             });
         Ok(Self { request, tracked })
@@ -592,6 +604,7 @@ impl Review<'_> {
             key,
             effects: self.effects,
             receipt: self.receipt,
+            resume_parent: None,
         });
         Ok((record, writes))
     }
@@ -599,6 +612,7 @@ impl Review<'_> {
 
 /// A single request owns the proof. Stream its small effect pointers first.
 pub(crate) struct Writes {
+    resume_parent: Option<RunId>,
     key: String,
     effects: Vec<String>,
     receipt: Receipt,
@@ -609,12 +623,24 @@ impl Writes {
         mut self,
         through_seq: u64,
         open: Vec<stonetread_core::PendingQuestion>,
+        waiting_elsewhere: bool,
     ) -> impl Iterator<Item = (String, Entry)> {
         // A new POST echoing an older message has its own boundary. A retry of the same
         // wire ID never writes a new receipt, even after an answer on another worker.
         let mut interrupts = Vec::new();
         let mut blocked_elsewhere = BTreeSet::new();
-        for q in open {
+        // A non-requesting account owner receives an ACK, never other cards
+        // (including unrelated ones associated with the same agent).
+        let ack_only = self.receipt.runs.is_empty()
+            && self
+                .receipt
+                .proof
+                .as_ref()
+                .is_some_and(|p| p.delegated.is_some());
+        if waiting_elsewhere && !self.receipt.runs.is_empty() && self.resume_parent.is_none() {
+            blocked_elsewhere.insert(self.receipt.agent.clone());
+        }
+        for q in open.into_iter().filter(|_| !ack_only) {
             if self.receipt.runs.is_empty() && q.agent != self.receipt.agent {
                 continue;
             }
@@ -628,6 +654,8 @@ impl Writes {
             }
         }
         self.receipt.boundary = Some(stonetread_core::store::ResponseBoundary {
+            resume_parent: self.resume_parent,
+            end: None,
             through_seq,
             interrupts,
             blocked_elsewhere: blocked_elsewhere.into_iter().collect(),
@@ -638,7 +666,10 @@ impl Writes {
         self.effects
             .into_iter()
             .map(move |effect| (effect, pointer.clone()))
-            .chain(std::iter::once((self.key, Entry::Request(self.receipt))))
+            .chain(std::iter::once((
+                self.key,
+                Entry::Request(Box::new(self.receipt)),
+            )))
     }
 }
 
@@ -646,9 +677,9 @@ pub(crate) fn lookup(entries: &BTreeMap<String, Entry>, key: &str) -> Result<Opt
     match entries.get(key) {
         None => Ok(None),
         Some(Entry::External(_)) => Err(Error::internal("unexpected external receipt")),
-        Some(Entry::Request(receipt)) => Ok(Some(receipt.clone())),
+        Some(Entry::Request(receipt)) => Ok(Some(receipt.as_ref().clone())),
         Some(Entry::Effect { request }) => match entries.get(request) {
-            Some(Entry::Request(receipt)) => Ok(Some(receipt.clone())),
+            Some(Entry::Request(receipt)) => Ok(Some(receipt.as_ref().clone())),
             _ => Err(Error::internal("response receipt has no request record")),
         },
     }
@@ -657,6 +688,31 @@ pub(crate) fn lookup(entries: &BTreeMap<String, Entry>, key: &str) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_02_boundary_and_submission_remain_replayable() {
+        let json = serde_json::json!({
+            "agent": "a", "author": "sam", "runs": ["r"],
+            "proof": {"users": [], "replies": {}, "answers": {}, "tools": {}},
+            "boundary": {"through_seq": 7, "interrupts": ["prior"]}
+        });
+        let entry: Entry = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&entry).unwrap(), json);
+        let Entry::Request(prior) = entry else {
+            panic!("expected a request receipt");
+        };
+        let attempt = Offered::new(ResponseSubmission::default(), &[]).unwrap();
+        let replay = prior
+            .as_ref()
+            .clone()
+            .replay(&prior, &attempt, &[])
+            .unwrap();
+        let boundary = replay.boundary.unwrap();
+        assert_eq!(boundary.through_seq, 7);
+        assert_eq!(boundary.interrupts, ["prior"]);
+        assert!(boundary.end.is_none());
+        assert!(boundary.resume_parent.is_none());
+    }
 
     #[test]
     fn a_receipt_written_without_input_proof_cannot_confirm_a_retransmission() {

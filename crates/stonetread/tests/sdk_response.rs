@@ -1,5 +1,7 @@
 //! The public SDK correlates completion with the ID of the HTTP request it sent.
 #![allow(clippy::unwrap_used)]
+#[path = "sdk_response/delegated.rs"]
+mod delegated;
 mod support;
 
 use ag_ui::client::{RunEnd, Thread, transport::HttpTransport};

@@ -190,7 +190,7 @@ stonetread-agui가 쓰는 읽기다.
   interrupt를 닫는 답이 적는다. 시계가 가는 중에 그 thread에 기다리는 interrupt가 새로 생기면, 그것을 만드는
   트랜잭션이 그 thread의 열린 Client Tool 호출의 `expires_at`을 NULL로 되돌린다. 마지막 interrupt가 닫히면
   시계는 처음부터 다시 간다. 그래서 시계는 열린 interrupt가 없을 때만 간다.
-- **만료 시각은 묻는 코드가 정한다**(`.expires_in(d)`, Runtime의 기본값 `question_timeout`, 기본은 없다).
+- **만료 시각**은 `.expires_in(d)`, Runtime의 `question_timeout` 순서로 결정한다. 일반 대화에서는 기본 만료가 없으며 위임 질문에는 [별도 상한](delegated-approvals.md#clock)을 적용한다.
   Client Tool 호출은 `client_tool_timeout`이다. 만료(`expire_question`)가 호출을 `expired`로 두는 것은 질문이
   기다리는 것이고 호출이 그 종류를 기다리는 상태일 때뿐이다(Client Tool이면 `awaiting_client`, 그 밖은
   `awaiting_approval`).
@@ -204,6 +204,8 @@ stonetread-agui가 쓰는 읽기다.
   (`scope_id, tool_call_key`)로 찾는다.
 - 승인 질문의 `body`에는 화면이 그릴 것이 든다: 도구, 저장된 인자, Agent, 시킨 사람, Toolset과 계정, 계정의
   주인, 기억하게 내놓은 것(키, 누가 시키든인지). 한 번 쓰고 통째로 읽는 내용이라 JSON이다.
+
+위임 질문은 해당 Task나 하위 Agent의 실행 범위에 저장한다. 질문의 `origin`으로 원래 대화를 확인한다. 대화의 승인 목록을 읽을 때는 대화에 연결된 질문만 확인하고 열람 정책을 적용한다. 위임 질문에 답할 때는 같은 실행 범위와 질문 Run의 답을 한 트랜잭션으로 처리한다. [위임 질문의 저장과 인계](delegated-approvals.md#storage)
 
 ### tool call이 어떻게 허용됐는가
 

@@ -40,9 +40,12 @@ async fn main() -> st::Result<()> {
         .then_call("save", input.clone())
         .then_text("reused")
         .then_call("save", input)
-        .then_text("declined");
+        .then_text("declined")
+        .then_call("save", json!({"team": "summer"}))
+        .then_text("saved by task");
     let agent = Agent::builder("writer")
         .model("scripted")
+        .collaboration(Collaboration::new())
         .tool(save)
         .build()?;
     let runtime = Runtime::builder()
@@ -50,6 +53,7 @@ async fn main() -> st::Result<()> {
         .model_provider(model.clone())
         .agent(agent)
         .require_declared_permissions()
+        .delegated_approvals(true)
         .build()
         .await?;
     let who = Author::user("reader");
@@ -75,6 +79,32 @@ async fn main() -> st::Result<()> {
     let declined = runtime.answer_run(&run.run_ref(), [answer], &who).await?;
     assert_eq!(declined.wait().await?.text(), "declined");
     assert_eq!(WRITES.load(Ordering::SeqCst), 2);
+    // Exercise the public task API from the actual archives and the registry.
+    let thread = ThreadId::from("room");
+    let task = runtime
+        .start_task(&thread, "writer", &who, "audit", "Save a note")
+        .await?;
+    let questions = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        task.wait_for_questions(&who),
+    )
+    .await
+    .expect("approval deadline")?
+    .expect("expected a task question");
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].origin.task.as_deref(), Some(task.id()));
+    runtime
+        .answer(&thread, [Answer::approve(&questions[0].id)], &who)
+        .await?;
+    let done = tokio::time::timeout(std::time::Duration::from_secs(30), task.wait())
+        .await
+        .expect("task deadline")?;
+    assert_eq!(done.status, TaskStatus::Completed);
+    assert_eq!(
+        task.tool_outcomes(&who).await?[0].status,
+        st::ToolCallStatus::Succeeded
+    );
+    assert_eq!(WRITES.load(Ordering::SeqCst), 3);
     runtime.shutdown().await;
     model.assert_done();
     Ok(())

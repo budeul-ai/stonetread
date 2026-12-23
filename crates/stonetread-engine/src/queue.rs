@@ -802,7 +802,8 @@ fn complete_finish(inner: &Arc<Inner>, port: &RunPort, finish: &mut RunFinish) {
     }
     finish.observers = inner.observers.names();
     if port.is_subagent() {
-        // A sub-agent's end goes to its parent (subagents.md "결과 전달").
+        // The store drops this internal row if the final status is Interrupted.
+        // A concurrent stop may still turn that intent into Cancelled at commit.
         finish.observers.push(crate::subagents::OBSERVER.to_owned());
     }
     finish.observer_hold = OBSERVER_HOLD;
@@ -844,9 +845,10 @@ async fn after_finish(inner: &Arc<Inner>, key: &Key, finished: RunFinished, plac
         .await;
     }
     inner.notify();
-    inner
-        .observers
-        .deliver_finished(&run, finished.run.request.subagent_parent.is_some());
+    inner.observers.deliver_finished(
+        &run,
+        finished.run.request.subagent_parent.is_some() && status != RunStatus::Interrupted,
+    );
     start_next(inner, &run.scope, finished.queued).await;
 }
 

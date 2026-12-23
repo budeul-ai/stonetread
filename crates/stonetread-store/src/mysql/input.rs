@@ -4,14 +4,14 @@
 use serde_json::Value;
 use sqlx::types::Json;
 use stonetread_core::{
-    Answer, Author, ClientToolResult, ClosedQuestions, Error, EventPlan, ExecutionScope,
-    InputOutcome, Message, QuestionId, QuestionKind, QuestionMessage, QuestionRecord,
-    QuestionStatus, Remember, RunStatus, StoredMessage, SubagentResult, ThreadInput, ThreadNews,
-    ToolCallStatus,
+    Answer, Author, ClientToolResult, Error, EventPlan, ExecutionScope, InputOutcome, Message,
+    QuestionId, QuestionKind, QuestionMessage, QuestionRecord, QuestionStatus, Remember, RunStatus,
+    StoredMessage, SubagentResult, ThreadInput, ThreadNews, ToolCallStatus,
 };
 
 use super::tx::{Tx, later};
 use super::{MysqlStore, Res};
+use crate::checks::WaitCheck;
 use crate::rules::{
     Answering, Taken, answered_call, check_subagent_result, judge_answer, no_subagent_call,
     question_message, refuse_client_result, remembered, result_answer, result_id_taken,
@@ -22,11 +22,53 @@ use crate::rules::{
 // find that same scope; only ordinary conversation input can create a new conversation.
 async fn input_scope(store: &MysqlStore, id: &ExecutionScope) -> Res<Tx> {
     if let Some(root) = id.standalone_root() {
-        return Tx::scope(store, id)
+        return Tx::linked_scope(store, id)
             .await?
             .ok_or_else(|| Error::run_not_found(id, root).into());
     }
     Tx::scope_or_new(store, id).await
+}
+
+/// Read the team while the owning conversation is locked. Every team revision
+/// needs its exclusive lock. Read only the asking job and its ancestors.
+pub(super) async fn still_waiting(
+    tx: &mut Tx,
+    run: &stonetread_core::RunRecord,
+    check: WaitCheck,
+) -> Res<bool> {
+    if let Some(parent) = &run.request.subagent_parent {
+        return super::request::waits_for_child(tx, parent).await;
+    }
+    if let Some(link) = &run.request.team {
+        let mut id = link.task.clone();
+        // Collaboration allows at most sixteen delegations below the root.
+        for _ in 0..=16 {
+            let job: Option<Option<Json<Value>>> = sqlx::query_scalar(
+                "SELECT JSON_EXTRACT(state, CONCAT('$.jobs.', JSON_QUOTE(?))) \
+                 FROM st_agent_teams WHERE root_key=? AND scope_id=? AND active=1",
+            )
+            .bind(&id)
+            .bind(&link.root)
+            .bind(tx.scope.parent_id)
+            .fetch_optional(&mut *tx.conn)
+            .await?;
+            let Some(Json(job)) = job.flatten() else {
+                return Ok(false);
+            };
+            if !crate::checks::task_waits(&job, &id, link, run, check, tx.now) {
+                return Ok(false);
+            }
+            if id == link.root {
+                return Ok(true);
+            }
+            let Some(parent) = job["view"]["parent_id"].as_str() else {
+                return Ok(false);
+            };
+            parent.clone_into(&mut id);
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 pub(super) async fn record_input(
@@ -45,11 +87,13 @@ pub(super) async fn record_in(
     plan: EventPlan<'_>,
 ) -> Res<InputOutcome> {
     tx.refuse_closed()?;
+    crate::checks::private_answers(&input, tx.scope.parent_id.is_some())?;
     let interrupts_before = tx.interrupt_count().await?;
     let mut taken = Taken::default();
     let by = input.by.as_ref();
+    let mut asking = None;
     for answer in &input.answers {
-        take_answer(tx, answer, by, input.closed, &mut taken).await?;
+        take_answer(tx, answer, &input, &mut taken, &mut asking).await?;
     }
     for result in input.tool_results {
         take_tool_result(tx, result, by, &mut taken).await?;
@@ -133,18 +177,34 @@ pub(super) async fn record_in(
 async fn take_answer(
     tx: &mut Tx,
     answer: &Answer,
-    by: Option<&Author>,
-    closed: ClosedQuestions,
+    input: &ThreadInput,
     taken: &mut Taken,
+    asking_run_id: &mut Option<stonetread_core::RunId>,
 ) -> Res<()> {
+    let by = input.by.as_ref();
     let found = tx.question(answer.question_id.as_str()).await?;
+    if tx.scope.parent_id.is_some() {
+        let (_, question) = found
+            .as_ref()
+            .filter(|(_, q)| q.status == QuestionStatus::Pending && q.gates_call)
+            .ok_or_else(|| Error::question_not_pending(&answer.question_id))?;
+        if crate::checks::first_private_answer(input, question, asking_run_id)? {
+            let run = tx
+                .run(&question.run_id)
+                .await?
+                .ok_or_else(|| Error::question_not_pending(&answer.question_id))?;
+            if !still_waiting(tx, &run.run, WaitCheck::Commit).await? {
+                return Err(Error::question_not_pending(&answer.question_id).into());
+            }
+        }
+    }
     let Some(Answering {
         row: question_row,
         question,
         approves,
         reason,
         remembers,
-    }) = judge_answer(found, answer, closed, tx.now)?
+    }) = judge_answer(found, answer, input.closed, tx.now)?
     else {
         taken.outcome.skipped.push(answer.question_id.clone());
         return Ok(());
@@ -249,7 +309,7 @@ async fn remember(
         .requested_by(question, asking)?
         .map_or_else(String::new, |requester| requester.id().to_owned());
     let thread = match scope {
-        Remember::Thread => Some(tx.scope.id),
+        Remember::Thread => Some(tx.scope.parent_id.unwrap_or(tx.scope.id)),
         Remember::Always => None,
     };
     super::grants::upsert(
@@ -500,40 +560,190 @@ pub(super) async fn record_response(
     response: &crate::receipt::ResponseInput,
     plan: EventPlan<'_>,
 ) -> Res<stonetread_core::ResponseRecorded> {
-    let mut tx = input_scope(store, &input.scope).await?;
+    let mut tx = if input.delegated.is_some() {
+        Tx::scope(store, &input.scope)
+            .await?
+            .ok_or_else(|| Error::thread_not_found(&input.scope))?
+    } else {
+        input_scope(store, &input.scope).await?
+    };
     let result = async {
+        tx.refuse_closed()?;
         let existing = match response.request_key() {
             Some(key) => receipt(&mut tx, key).await?,
             None => None,
         };
-        let input = Box::pin(record_in(&mut tx, input, plan)).await?;
-        let reserved = match response.reservation(&input, existing.as_ref())? {
-            Some(run) => Some(super::request::request_in(&mut tx, run, plan).await?),
-            None => None,
+        let (record, writes) = if let Some(child) = input.delegated.clone() {
+            if let Some(prior) = existing {
+                return Ok(response.delegated_replay(prior)?);
+            }
+            Box::pin(delegated(store, &mut tx, input, &child, response, plan)).await?
+        } else {
+            let input = Box::pin(record_in(&mut tx, input, plan)).await?;
+            let reserved = match response.reservation(&input, existing.as_ref())? {
+                Some(run) => Some(super::request::request_in(&mut tx, run, plan).await?),
+                None => None,
+            };
+            let mut review = response.review(input, existing, reserved)?;
+            while let Some((key, verify)) = review.next_check() {
+                verify(receipt(&mut tx, &key).await?)?;
+            }
+            review.finish()?
         };
-        let mut review = response.review(input, existing, reserved)?;
-        while let Some((key, verify)) = review.next_check() {
-            verify(receipt(&mut tx, &key).await?)?;
-        }
-        let (record, writes) = review.finish()?;
         if let Some(writes) = writes {
             // Keep client tools in the POST boundary, separate from thread-wide cards.
-            let questions = tx
-                .questions_where(
-                    "q.status = 'pending' AND q.blocking = 1 AND q.kind <> 'subagent'",
-                    &[],
-                )
-                .await?
+            let open = tx
+                .questions_where("q.status = 'pending' AND q.blocking = 1", &[])
+                .await?;
+            let waiting_elsewhere = if let Some(viewer) = response.viewer() {
+                blocked(&mut tx, viewer, &open).await?
+            } else {
+                false
+            };
+            let questions = open
                 .into_iter()
+                .filter(|(_, q)| q.kind != QuestionKind::Subagent)
                 .map(|(_, q)| q.to_pending())
                 .collect();
-            for (key, entry) in writes.entries(tx.scope.last_event_seq, questions) {
+            for (key, entry) in
+                writes.entries(tx.scope.last_event_seq, questions, waiting_elsewhere)
+            {
                 save_receipt(&mut tx, &key, &entry).await?;
             }
         }
         Ok(record)
     }
     .await;
+    tx.finish(result).await
+}
+
+/// The child is locked only after its conversation. The receipt is written
+/// through the very same transaction, so even a late failure rolls back the
+/// answer, any remembered grant, and the newly reserved child continuation.
+async fn delegated(
+    store: &MysqlStore,
+    tx: &mut Tx,
+    mut input: ThreadInput,
+    child: &stonetread_core::RunRef,
+    response: &crate::receipt::ResponseInput,
+    plan: EventPlan<'_>,
+) -> Res<(
+    stonetread_core::ResponseRecorded,
+    Option<crate::receipt::Writes>,
+)> {
+    // A new message here would be rolled back with the whole request. Reuse the
+    // bulk history lookup instead of doing one read per user message.
+    let history = std::mem::take(&mut input.messages);
+    if !tx.store_messages(history, None).await?.is_empty() {
+        return Err(crate::receipt::mixed_input().into());
+    }
+    let input = response.child_input(input, child)?;
+    let private = tx.lock_child(&child.scope).await?;
+    tx.now = super::tx::clock(&mut tx.conn, store.clock.micros()).await?;
+    let conversation = std::mem::replace(&mut tx.scope, private);
+    let parent = tx
+        .run(&child.run_id)
+        .await?
+        .and_then(|row| row.run.request.subagent_parent)
+        .filter(|parent| parent.scope() == &conversation.key)
+        .ok_or_else(|| Error::invalid_argument("unknown delegated run"))?;
+    let outcome = record_in(tx, input, plan).await?;
+    tx.scope = conversation;
+    let run = tx.run_lean(parent.run_id()).await?;
+    let target = response.response_target(run.as_ref().map(|row| &row.run))?;
+    Ok(response.delegated_record(outcome, target, tx.scope.last_message_seq))
+}
+
+/// The conversation lock serializes admission and sealing with both private
+/// answers and delegated question creation. Query only a foreign parked
+/// subagent's live gates. Ordinary requests need no extra statement.
+async fn blocked(
+    tx: &mut Tx,
+    viewer: crate::receipt::Viewer<'_>,
+    open: &[(u64, QuestionRecord)],
+) -> Res<bool> {
+    use super::rows;
+    let sql = format!(
+        "SELECT {} FROM st_execution_scopes t JOIN st_questions q ON q.scope_id = t.id \
+         WHERE t.parent_scope_id = ? AND t.scope_key = ? AND t.deleted_at IS NULL \
+         AND q.status = 'pending' AND q.gates_call = 1 AND q.blocking = 1",
+        rows::QUESTION_COLUMNS,
+    );
+    for (_, park) in open {
+        let Some(child) = viewer.other_child(park, tx.now) else {
+            continue;
+        };
+        let scope = ExecutionScope::standalone(&child.run_id);
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(tx.scope.id)
+            .bind(scope.storage_key())
+            .fetch_all(&mut *tx.conn)
+            .await?;
+        for row in &rows {
+            if crate::receipt::blocks(park, &rows::question(row)?, tx.now) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(super) async fn finish_response(
+    store: &MysqlStore,
+    scope: &ExecutionScope,
+    request: &stonetread_core::RunId,
+    end: &stonetread_core::ResponseEnd,
+) -> Res<stonetread_core::ResponseEnd> {
+    let mut tx = Tx::scope(store, scope)
+        .await?
+        .ok_or_else(|| Error::thread_not_found(scope))?;
+    let result = async {
+        tx.refuse_closed()?;
+        let key = format!("r:{request}");
+        let Some(crate::receipt::Entry::Request(mut record)) = read_entry(&mut tx, &key).await? else {
+            return Err(Error::invalid_argument("untracked response").into());
+        };
+        if let Some(first) = record.boundary.as_ref().and_then(|b| b.end.as_ref()) {
+            return Ok(first.clone());
+        }
+        if record.queued_ack(end) {
+            let run = tx.run_lean(&end.parent).await?;
+            if let Some(viewer) = record.queued_viewer(end, run.as_ref().map(|r| &r.run))? {
+                let open = tx.questions_where("q.status = 'pending' AND q.kind = 'subagent'", &[]).await?;
+                if !blocked(&mut tx, viewer, &open).await? {
+                    return Err(crate::receipt::not_waiting().into());
+                }
+            }
+        }
+        if let Some(child) = &end.child {
+            let owner = tx.run_lean(&end.parent).await?;
+            record.check_end_owner(owner.as_ref().map(|row| &row.run))?;
+            let private = tx.lock_child(&child.scope).await?;
+            tx.now = super::tx::clock(&mut tx.conn, store.clock.micros()).await?;
+            let conversation = std::mem::replace(&mut tx.scope, private);
+            let asking = tx.run(&child.run_id).await?.ok_or_else(crate::receipt::not_waiting)?;
+            let parent = asking.run.request.subagent_parent.as_ref()
+                .filter(|p| p.scope() == &conversation.key && p.run_id() == &end.parent)
+                .ok_or_else(|| Error::invalid_argument("wrong delegated parent"))?;
+            if !super::request::waits_for_child(&mut tx, parent).await? {
+                return Err(crate::receipt::not_waiting().into());
+            }
+            let pending = tx.run_questions_where(asking.id, "q.status = 'pending'").await?;
+            crate::receipt::check_pending(scope, child, end, tx.now, pending.iter().map(|(_, q)| q))?;
+            tx.scope = conversation;
+        }
+        let selected = crate::receipt::bind_end(&mut record, tx.scope.last_event_seq, end.clone())?;
+        sqlx::query(
+            "UPDATE st_response_receipts SET receipt=JSON_SET(receipt, '$.boundary.end', CAST(? AS JSON)) \
+             WHERE scope_id=? AND receipt_key=?",
+        )
+        .bind(Json(&selected))
+        .bind(tx.scope.id)
+        .bind(key)
+        .execute(&mut *tx.conn)
+        .await?;
+        Ok(selected)
+    }.await;
     tx.finish(result).await
 }
 
@@ -585,7 +795,7 @@ async fn receipt(tx: &mut Tx, key: &str) -> Res<Option<crate::receipt::Receipt>>
             Some(Entry::External(_)) => {
                 return Err(Error::internal("unexpected external receipt").into());
             }
-            Some(Entry::Request(receipt)) => return Ok(Some(receipt)),
+            Some(Entry::Request(receipt)) => return Ok(Some(*receipt)),
             Some(Entry::Effect { request }) => at = request,
             None if at == key => return Ok(None),
             None => break,

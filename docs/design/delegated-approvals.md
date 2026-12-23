@@ -1,19 +1,17 @@
 ---
-sidebar_label: 위임 승인 제안 (0.3.0)
-description: StoneTread 0.3.0에서 독립 Task와 하위 Agent의 도구 승인을 선택적으로 켜는 설계. 권한, 실행 재개, 만료, AG-UI 재전송과 업그레이드를 다룬다.
+sidebar_label: 위임 승인
+description: StoneTread 0.3.0에서 독립 Task와 하위 Agent의 도구 승인을 선택적으로 켜는 방법과 열람 권한, 재개, 만료, AG-UI 재전송, 업그레이드를 설명한다.
 ---
 
 # 위임한 작업의 도구 승인
 
-> **0.3.0 설계 제안** · [#23](https://github.com/budeul-ai/stonetread/issues/23) · [#30](https://github.com/budeul-ai/stonetread/pull/30)
->
-> 기준 코드는 [`2846b7c`](https://github.com/budeul-ai/stonetread/commit/2846b7c9aed6300d3a856e7bc850cfeee7148eb9)다. 아래 새 API와 처리 규칙은 구현 전이다. 현재 SDK의 동작은 [승인](permissions.md), [독립 Task](collaboration.md), [하위 Agent](subagents.md)에서 확인할 수 있다.
+민수가 “지영에게 회의록을 보내 줘”라고 요청한다. 비서가 메일 Agent에게 맡긴 `send_mail`에 승인이 필요하다. **위임 승인을 켜면** 승인자가 수신자와 본문을 확인한 뒤 발송을 결정한다. 허용하면 저장한 호출을 이어서 실행한다. 거절하거나 기한이 지나면 앱에서 어떤 호출이 빠졌는지 확인할 수 있다.
 
-민수가 “지영에게 회의록을 보내 줘”라고 요청한다. 비서가 메일 Agent에게 일을 맡기면 지금은 `send_mail`이 거절돼도 업무가 완료로 보일 수 있다. 제안대로 앱이 위임 승인을 켜면 승인자가 수신자와 본문을 확인하고 결정한다. 허용하면 저장한 호출을 이어서 실행한다. 거절하거나 기한이 지나면 앱은 어느 호출이 실행되지 않았는지 확인할 수 있다.
+[실행 예제](#example) · [기존 동의 재사용](#model) · [열람과 답변](#security) · [0.2.x에서 업그레이드](#upgrade)
 
-## 제안 요약 {#decision}
+## 0.3.0 기본 동작 {#decision}
 
-| 결정 | 0.3.0 제안 |
+| 항목 | 처리 규칙 |
 | --- | --- |
 | 기본 동작 | `delegated_approvals(false)`가 기본이다. 앱이 켜면 독립 Task와 하위 Agent가 사람에게 물을 수 있다. |
 | 대화에서 받은 허용 | 새 Task의 `reuse_thread_grants(false)`가 기본이다. 위임 승인을 켜도 기존 대화의 허용 범위는 그대로다. |
@@ -21,13 +19,12 @@ description: StoneTread 0.3.0에서 독립 Task와 하위 Agent의 도구 승인
 | 기다리는 시간 | 독립 Task는 사람을 기다린 시간만큼 실행 기한을 연장하되 작업별 누적 연장은 최대 24시간이다. 일하는 형제 Task와 워커 임대 시간은 계속 흐른다. |
 | 완료의 의미 | Task의 종료 상태와 도구별 실행 결과를 함께 제공한다. 같은 도구를 세 번 호출했다면 세 건을 구분한다. |
 | 재접속 | 같은 AG-UI 요청은 처음 끝난 곳에서 다시 끝난다. 지금 볼 수 없는 카드의 내용은 다시 보내지 않는다. |
-| 적용 순서 | Rust 독립 Task를 먼저 검증하고, 하위 Agent와 AG-UI, Python까지 같은 규칙으로 제공한다. 0.3.0에서도 기본값을 유지한다. |
 
 `start_task`는 대화와 별도로 진행하는 **독립 Task**를 만든다. `spawn_agent`와 `followup_task`로 생긴 하위 Task도 이 규칙을 따른다. `delegate_task`는 부모가 결과를 기다리는 **하위 Agent**를 실행한다. 두 방식 모두 도구를 승인할 수 있지만 대기 시간과 결과를 전달하는 경로가 다르다.
 
 ## 0.2.x에서 확인한 문제 {#summary}
 
-같은 요청자와 Agent, 같은 승인 키로 모의 메일 도구를 한 번씩 호출했다. 사전 허용은 `NewGrant`로 등록했다. 아래는 기준 코드에서 Rust SDK, MemoryStore와 ScriptedProvider로 확인한 아홉 가지 결과다.
+[0.2.1](https://github.com/budeul-ai/stonetread/commit/2846b7c9aed6300d3a856e7bc850cfeee7148eb9)에서 같은 요청자와 Agent, 같은 승인 키로 모의 메일 도구를 한 번씩 호출했다. 사전 허용은 `NewGrant`로 등록했다. 아래는 Rust SDK, MemoryStore와 ScriptedProvider로 확인한 아홉 가지 결과다. 두 설정을 모두 끄면 이 동작을 유지한다.
 
 | 호출 경로 | 허용 없음 | 이 대화에서 허용 | 모든 대화에서 허용 |
 | --- | --- | --- | --- |
@@ -38,6 +35,15 @@ description: StoneTread 0.3.0에서 독립 Task와 하위 Agent의 도구 승인
 [승인 조회](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-engine/src/tools.rs#L457-L469)는 하위 Agent에게 부모 대화의 범위를, Task에는 독립 실행 범위를 사용한다. [호출 판단](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-engine/src/tools/step.rs#L227-L264)은 두 경로 모두 맞는 허용이 없으면 질문을 만들지 않고 `Denied`를 기록한다. 모델이 이 결과를 읽고 최종 답을 내면 Run은 성공할 수 있다. 앱이 업무 상태만 보면 메일 발송 여부를 놓친다.
 
 ## 앱에서 쓰는 방법 {#example}
+
+먼저 [Rust](../../examples/handbook/src/bin/runtime-task-approval.rs)와 [Python](../../examples/handbook/python/runtime-task-approval.py) 예제로 두 수신자 중 하나만 허용해 본다. 외부 모델이나 메일 계정 없이 저장소 루트에서 실행할 수 있다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin runtime-task-approval
+uv run --locked --project examples/handbook python examples/handbook/python/runtime-task-approval.py
+```
+
+두 프로그램은 `업무 완료 · 모의 발송 1건, 거절 1건`을 출력한다.
 
 도구 작성자는 기존 `#[tool(approval)]`, `Approval`, `gate`, `ToolsetPolicy`를 그대로 쓴다. 다음은 요청자가 모든 질문에 직접 답할 수 있는 Rust 앱의 예다. `builder`에는 저장소, 모델, 협업을 켠 메일 Agent가 등록돼 있다. `show_card`는 앱이 승인자의 실제 선택을 받아 `Answer`를 만든다.
 
@@ -63,7 +69,9 @@ show_result(done, calls);
 여러 사람이 쓰는 서버는 `questions_for`로 로그인한 사람의 목록을 조회한다. 질문을 볼 수 있는 사람과 작업을 맡긴 사람이 다를 수 있다. 요청자와 다른 계정 소유자에게는 승인 카드만 제공하고, 업무 이력과 실행 결과는 요청자에게만 제공한다.
 
 ```python
-# 0.3.0 제안. me는 서버가 인증한 사용자다.
+from stonetread import Answer, agui_interrupt
+
+# me는 서버가 인증한 사용자다.
 async def task_approvals(thread, me):
     questions = await rt.questions_for(thread, by=me)
     return {
@@ -104,7 +112,7 @@ async def decide(thread, me, question_id, approved):
 
 ## 공개 API {#api}
 
-다음은 추가할 Rust API의 서명이다. 기존 `answer`와 `answer_run`의 인자는 유지한다. 공개 레코드와 새 열거형은 이후 확장할 수 있게 `#[non_exhaustive]`로 선언한다.
+다음은 Rust의 주요 서명이다. `answer`와 `answer_run`은 기존 인자를 사용한다. 새 레코드와 상태의 `#[non_exhaustive]` 처리는 [전환 안내](#upgrade)를 참고한다.
 
 ```rust
 impl RuntimeBuilder {
@@ -112,7 +120,8 @@ impl RuntimeBuilder {
     pub fn may_view_question<F, Fut>(self, check: F) -> Self
     where
         F: Fn(PendingQuestion, Author) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = bool> + Send + 'static;
+        Fut: Future + Send + 'static,
+        Fut::Output: MayAnswerOutput;
 }
 impl TaskOptions {
     pub const fn refuse_questions(self, enabled: bool) -> Self;
@@ -148,7 +157,7 @@ impl PendingQuestion {
 - `PendingQuestion.origin`과 `ToolContext::origin()`은 엔진이 저장한 출처를 사용한다. `thread`는 일을 맡긴 원래 대화, `task`는 실제로 물은 Task ID, `subagent`는 하위 Agent의 첫 Run ID다. `path`는 위임한 순서대로 Agent 키를 담는다. 앱이 직접 맡기면 `[mail]`, 비서가 맡기면 `[assistant, mail]`이다. 모델 입력이나 화면의 메타데이터로 출처를 바꾸지 않는다.
 - 위임된 실행에서 `conversation_id()`는 계속 `None`이다. 원래 대화를 확인하는 도구와 `gate`는 `cx.origin().thread.as_ref()`를 쓴다. 대화 ID만으로 도구 접근을 허용하지 않는다.
 - `questions_for`는 대화와 그 대화에서 맡긴 작업의 열린 질문을 생성 시각과 질문 ID 순으로 돌려준다. `blocking && gates_call`인 승인, 정책 입력, 재실행 질문만 포함한다. `wait_for_questions`는 해당 Task와 그 자식에서 볼 수 있는 질문을 기다린다. 답하지 않고 다시 부르면 같은 질문을 주고 Task 종료 시 `None`을 준다. `task.wait()`와 `wait_tasks`는 종료까지, `RunRequest::wait_for`는 기존 선행 작업 조건이 결정될 때까지 기다린다.
-- Python은 `Runtime(delegated_approvals=False, may_view_question=...)`, `questions_for`, `wait_for_questions`, `tool_outcomes`, `q.origin`, `ctx.origin`, `q.default_may_answer(by)`, `agui_interrupt(q)`를 제공한다. 두 Task 시작 API에 `refuse_questions`와 `reuse_thread_grants`를, `Subagent`에 `refuse_questions`를 추가한다. Python의 출처 필드는 `thread_id`, `task_id`, `subagent_run_id`, `path`, `is_delegated`다.
+- Python은 `Runtime(..., delegated_approvals=False, may_view_question=...)`, `questions_for`, `wait_for_questions`, `tool_outcomes`, `q.origin`, `ctx.origin`, `q.default_may_answer(by)`, `agui_interrupt(q)`를 제공한다. 두 Task 시작 API에 `refuse_questions`와 `reuse_thread_grants`를, `Subagent`에 `refuse_questions`를 추가한다. Python의 출처 필드는 `thread_id`, `task_id`, `subagent_run_id`, `path`, `is_delegated`다.
 
 ## 누가 볼 수 있고 누가 답할 수 있나 {#security}
 
@@ -162,7 +171,7 @@ impl PendingQuestion {
 
 예를 들어 감사 담당자는 인자를 읽고 거절만 할 수 있다. 열람을 허용하고 실제 답이 거절일 때만 `may_answer`에서 허용한다. 목록을 만들 때 가상의 승인이나 빈 입력으로 `may_answer`를 호출하지 않는다. 기존에 `may_answer`에서 관리자를 추가했더라도 열람 대상은 자동으로 늘지 않는다. 기존 정책이 기본 대상의 열람까지 제한해야 한다면 위임을 켜기 전에 같은 제한을 `may_view_question`에도 적용한다.
 
-콜백은 여러 번 호출될 수 있다. 오류나 시간 초과가 생기면 목록에서 숨기고 답은 `ANSWER_NOT_ALLOWED`로 거절한다. 권한 콜백은 DB 잠금을 잡기 전에 하고, 저장할 때 질문의 출처·상태·기한과 실행 대상이 그대로인지 다시 본다. 로그와 알림에는 인자, 입력값, 계정 정보, 승인 문구를 싣지 않는다.
+콜백은 여러 번 호출될 수 있다. 오류나 시간 초과가 생기면 목록에서 숨기고 답은 `ANSWER_NOT_ALLOWED`로 거절한다. 권한 콜백은 DB 잠금을 잡기 전에 하고, 저장할 때 질문의 출처·상태·기한과 실행 대상이 그대로인지 다시 본다. 앱의 로그와 알림에는 인자, 입력값, 계정 정보, 승인 문구를 싣지 않는다.
 
 ### 전달 경로와 공개 범위 {#responsibility}
 
@@ -180,7 +189,7 @@ impl PendingQuestion {
 
 ## 호출별 결과 {#outcomes}
 
-`Completed`는 Task가 마지막 답을 냈다는 뜻이다. 메일 두 건 중 한 건만 발송된 경우도 표현할 수 있도록 `tool_outcomes`는 이름을 합치지 않고 호출별 최신 상태를 돌려준다. 초안의 `unapproved_tools()`는 이 조회로 대체한다.
+`Completed`는 Task가 마지막 답을 냈다는 뜻이다. 메일 두 건 중 한 건만 발송된 경우도 표현할 수 있도록 `tool_outcomes`는 이름을 합치지 않고 호출별 최신 상태를 돌려준다. `run_id`는 호출을 만든 Run의 ID다. 다른 Run이 승인 뒤에 실행하더라도 이 ID와 `tool_call_id`는 유지된다.
 
 ```rust
 pub struct TaskToolOutcome {
@@ -201,7 +210,7 @@ pub struct TaskToolOutcome {
 | `Rejected` | `UserRejected` | 사용자가 거절함 |
 | `Expired` | `QuestionExpired` | 답변 기한이 지남 |
 | `Denied` | `QuestionsDisabled`, `NoApprover`, `QuestionLimit`, `InsufficientTime` | 승인이 필요했으나 질문할 수 없었음 |
-| `Denied` | `PolicyDenied`, `RecheckFailed` | 처음부터 정책이 막았거나 실행 직전 조건이 달라짐 |
+| `Denied` 또는 `Failed` | `PolicyDenied`, `RecheckFailed` | 처음부터 정책이 막았거나 실행 직전 조건이 달라짐 |
 | `Cancelled` | `Cancelled` | 작업이 중지됨 |
 | `Failed` | `ToolFailed` | 도구 실행 오류 |
 | `Unknown` 또는 재실행 여부가 끝내 확인되지 않은 호출 | `ResultUnknown` | 이미 실행됐을 수 있어 확인 필요 |
@@ -241,7 +250,7 @@ Run C                                      대기 ────── 재검사�
 예를 들어 실행 시간이 30분인 Task가 10분 일한 뒤 2시간 동안 승인자를 기다리면 실행 시간은 20분 남는다. 같은 시각에 시작한 형제 Task가 계속 일했다면 원래 30분 기한을 적용한다. 한 Task에서 여러 승인을 거쳐도 총 경과 시간은 이 예에서 24시간 30분을 넘지 않는다.
 
 - R이 `Interrupted`로 끝난 시각부터 마지막 질문이 닫힌 시각까지 계산한다. 마지막 질문이 만료되면 스케줄러가 처리한 시각 대신 저장된 만료 시각을 쓴다. 부모는 실제로 해당 자식을 기다린 구간과 겹치는 시간만 인정한다. 겹치는 대기는 한 번만 센다. 메시지나 추가 지시로 부모가 깨어나면 그 시점에 연장을 멈춘다. 답변 뒤 워커를 기다리는 시간은 실행 시간에 포함한다.
-- 최초 기한과 누적 연장, 현재 대기 시작 시각을 저장한다. 자식의 실제 기한은 자기 기한과 부모의 유효 기한 중 이른 값이다. 저장소 시각이 기한에 도달하면 만료 처리가 늦어져도 새 답을 받을 수 없다. 부모가 먼저 종료되면 자식도 중지한다. 기한이 지났거나 대기 한도가 소진됐으면 새 질문을 열지 않는다. 만료가 이미 확정된 호출은 늦게 들어온 승인으로 실행하지 않는다.
+- 기한과 누적 연장, 현재 대기 시작 시각을 저장한다. 자식의 실제 기한은 자기 기한과 부모의 유효 기한 중 이른 값이다. 저장소 시각이 기한에 도달하면 만료 처리가 늦어져도 새 답을 받을 수 없다. 부모가 먼저 종료되면 자식도 중지한다. 기한이 지났거나 대기 한도가 소진됐으면 새 질문을 열지 않는다. 만료가 이미 확정된 호출은 늦게 들어온 승인으로 실행하지 않는다.
 - 스케줄러는 저장된 종료·답변 시각 순으로 기한 안에 끝난 Run과 대기 구간을 먼저 반영하고 만료를 판단한다. `steer`, 취소, 팀 명령, Run 시작이 먼저 기한을 발견해도 같은 계산을 거친다. 이 과정에서 새 Run을 먼저 시작하지 않는다. 처리 지연 때문에 제때 끝난 결과를 잃지 않는다.
 - 공유 업무의 임대가 풀렸으면 이전 토큰으로 완료할 수 없다. 임대가 필요한 동작은 재개 전에 소유권과 세대를 다시 확인한다. 워커 교체는 기존 임대 검사와 인계 절차를 따른다.
 
@@ -254,13 +263,13 @@ Run C                                      대기 ────── 재검사�
 `delegate_task`의 부모는 같은 대화에서 결과를 기다린다. 독립 Task의 기한 연장을 적용하지 않는다.
 
 - 질문 기한은 설정된 유효 시간과 **부모가 기다릴 남은 시간의 절반** 중 짧은 값이다. 기본 30분이면 첫 질문은 최대 15분이다. 다음 질문은 그때 남은 시간으로 다시 계산한다. 절반이 60초 미만이면 묻지 않는다. 요청자와 계정 소유자가 모두 없고 앱도 승인자를 정하지 않았으면 즉시 거절한다.
-- 하위 Agent의 `Interrupted`는 중간 상태다. [부모에게 결과를 전달하는 처리](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-engine/src/subagents.rs#L958-L976)는 최종 성공·실패·취소일 때만 예약한다. 부모는 최초 하위 Run ID로 이어지는 Run을 추적하고, 마지막 Run의 결과 또는 오류를 한 번만 받는다.
+- 하위 Agent의 `Interrupted`는 중간 상태다. [부모에게 결과를 전달하는 처리](https://github.com/budeul-ai/stonetread/blob/main/crates/stonetread-engine/src/subagents.rs)는 최종 성공·실패·취소일 때만 예약한다. 부모는 최초 하위 Run ID로 이어지는 Run을 추적하고, 마지막 Run의 결과 또는 오류를 한 번만 받는다.
 - `run.wait()`는 열려 있는 하위 질문을 담은 `Interrupted`를 반환한다. 승인하면 부모의 핸들로 이어 간다. 답이 없으면 만료 후 같은 핸들로 다시 기다릴 수 있다. 다른 요청자가 보낸 대기 메시지에는 이 질문을 돌려주지 않는다. 관리용 부모 Run의 `Succeeded`만으로 자식의 완료를 판단하지 않는다.
 - 부모를 취소하면 자식의 질문과 후속 Run을 닫는다. 자식만 취소하면 부모에게 취소 결과를 보낸다. 중단한 하위 Run과 아직 시작하지 않은 후속 Run에 대한 취소도 같은 처리를 거친다. 중복 취소는 추가 결과를 만들지 않는다.
 
 ## AG-UI 요청과 재접속 {#agui}
 
-**StoneTread가 요청별 응답 기록을 보완한다.** 시제품에서 실패한 경우는 같은 POST를 다시 보냈을 때 승인 카드에서 끝나던 응답이 권한 정책 변경 뒤 최종 답까지 진행한 경우다. SSE 커서로 이벤트를 이어 읽는 동작과 구분한다.
+**같은 POST를 다시 보내면 처음 전달한 응답의 종료 위치를 유지한다.** 그 뒤 승인자의 권한이 바뀌어도 후속 응답을 붙이지 않는다. 대화 이벤트를 이어 읽을 때는 SSE 커서를 쓴다.
 
 | 담당 | 책임 |
 | --- | --- |
@@ -270,32 +279,35 @@ Run C                                      대기 ────── 재검사�
 
 ### 전송 경로
 
-- **하위 Agent**의 질문은 `respond_run`과 커서 없는 AG-UI 1.0 `respond`에서 전달한다. 한 응답에는 하위 Agent 하나의 한 Run에서 나온 질문만 담는다. 둘 이상이면 생성 시각과 ID 순으로 고르고 나머지는 다음 응답이나 목록에서 받는다. 부모가 직접 물은 질문이 있으면 기존 부모 카드가 먼저다.
+- **하위 Agent**의 질문은 `respond_run`과 커서 없는 AG-UI 1.0 `respond`에서 전달한다. 한 응답에는 하위 Agent 하나의 한 Run에서 나온 질문만 담는다. 여러 자식이 물으면 열람할 수 있는 질문을 생성 시각과 ID 순으로 고르고 나머지는 다음 응답이나 목록에서 받는다. 부모가 직접 물은 질문이 있으면 기존 부모 카드가 먼저다.
 - **독립 Task**는 `WaitingInput` 상태를 알리고, 실제 카드와 답변은 `questions_for`와 `answer`로 처리한다. `agui::interrupt(&question)`와 Python `agui_interrupt`가 카드 모양을 만든다. Task 질문을 대화 `resume`에 넣으면 `INVALID_ARGUMENT`다.
 - **하위 Agent에 대한 답**은 새 `runId`의 `resume`으로 보낸다. `cancelled` 항목은 건너뛰고 열린 질문을 유지한다. 거절은 `resolved`와 `approved: false`다. 기존 이력은 다시 보낼 수 있다. 위임 답과 다른 실행 범위의 답, 새 사용자 메시지나 새 Client Tool 결과를 한 요청에 섞으면 쓰기 전에 거절한다. `receive`, `accept_agui`, `accept_agui_with`, `respond_thread`, `dispatch_agui`도 위임 답을 해석할 때 같은 검사와 원자적 저장을 거친다.
 
 ```text
 요청 A     RUN_STARTED
-           SUBAGENT_STARTED       subagentRunId=S
+           SUBAGENT_STARTED       subagentRunId=S, parentToolCallId=P
            SUBAGENT_FINISHED      suspended, interruptIds=[Q]
-           RUN_FINISHED           interrupt, id=Q, subagentRunId=S
+           RUN_FINISHED           interrupt, id=Q, subagentRunId=S, toolCallId=C
 
 요청 B     새 runId, resume에 Q의 답
            RUN_STARTED
            SUBAGENT_STARTED       subagentRunId=S
            SUBAGENT_FINISHED      success
+           delegate_task 호출과 결과 전달 (P)
            부모의 최종 답
            RUN_FINISHED           success
 ```
+
+부모가 맡긴 `delegate_task`의 호출 ID는 `P`이고 실제 승인을 요청한 자식 도구의 호출 ID는 `C`다. `resume`에는 질문 ID `Q`를 쓴다. 위임 승인을 켜면 `respond_run`은 자식의 시작·중단을 바로 알리고, 부모의 위임 호출 이벤트는 결과와 함께 보낸다. 이 순서로 Rust 클라이언트는 서버에서 실행 중인 위임을 자신이 답해야 할 Client Tool로 처리하지 않는다. 대화 구독의 기존 이벤트 순서는 유지한다.
 
 열린 다른 하위 Agent도 `RUN_FINISHED` 전에 `suspended`로 닫는다. 다른 사람의 질문 ID는 포함하지 않는다. `metadata.stonetread.origin`에는 허용된 카드에 한해 `threadId`, `taskId`, `path`를 해당하는 만큼 넣는다. 화면은 저장된 호출의 원문과 계정, 실행 Agent를 구분해 표시한다.
 
 ### 처음 응답이 끝난 위치를 고정하는 방법
 
-[기존 응답 기록](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-store/src/receipt.rs#L607-L634)의 `ResponseBoundary`는 요청 **접수 시점**의 대화 이벤트 순번과 열린 질문을 보관한다. 하위 Agent가 **접수 뒤** 별도 실행 범위에서 만드는 질문은 여기에 없다. 두 시점을 분리한다.
+[기존 응답 기록](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-store/src/receipt.rs#L607-L634)의 `ResponseBoundary`는 요청 **접수 시점**의 대화 이벤트 순번과 열린 질문을 보관한다. 하위 Agent가 **접수 뒤** 별도 실행 범위에서 만드는 질문은 `ResponseBoundary.end`에 참조로 저장한다.
 
 1. `respond_run`은 대화, 요청 `runId`, 인증한 요청자, Agent와 제출 내용을 기존 접수 기록과 대조한다. 기록된 요청과 충돌하면 거절한다. 위임 `resume`은 질문을 닫고 후속 Run을 예약하고 요청을 기록하는 일을 한 트랜잭션에서 처리한다. 같은 요청은 미결 여부를 검사하기 전에 기존 접수 기록으로 식별한다. 이미 저장한 답을 재적용하지 않는다.
-2. 최초로 응답을 끝낼 때 **종료 프레임을 전송하기 전**에 종료 위치를 요청 기록에 한 번만 저장한다. 따라간 부모 Run과 마지막 이벤트 순번, 종료 종류, 하위 실행 범위와 질문 Run, 해당 응답에서 공개할 질문 ID를 담는다. `interruptIds`를 포함한 `SUBAGENT_FINISHED`도 이 결정이 저장된 뒤에만 전송한다. 인자와 카드 본문은 복사하지 않는다. 같은 요청을 두 워커가 처리하면 먼저 커밋한 결정을 함께 사용한다. 저장 실패 시 성공이나 카드로 응답을 확정하지 않는다.
+2. 최초로 응답을 끝낼 때 **종료 프레임을 전송하기 전**에 종료 위치를 요청 기록에 한 번만 저장한다. `ResponseEnd`에 부모 Run과 마지막 이벤트 순번, 하위 실행 범위와 질문 Run, 해당 응답에서 공개할 질문 ID를 담는다. `interruptIds`를 포함한 `SUBAGENT_FINISHED`도 이 결정이 저장된 뒤에만 전송한다. 인자와 카드 본문은 복사하지 않는다. 같은 요청을 두 워커가 처리하면 먼저 커밋한 결정을 함께 사용한다. 저장 실패 시 성공이나 카드로 응답을 확정하지 않는다.
 3. 같은 요청을 재전송하면 저장된 위치까지만 읽는다. 과거에 선택한 카드의 **현재 열람 권한**만 다시 검사한다. 이후 허용된 질문을 원래 응답에 추가하거나 후속 Run까지 따라가지 않는다. 권한을 잃었으면 해당 질문 ID·본문·인자를 제외한다. 공개할 질문이 하나도 남지 않으면 `RUN_ERROR(ANSWER_NOT_ALLOWED)`로 그 자리에서 응답을 끝낸다. 실제 작업과 저장된 답은 바꾸지 않는다. 빈 `interrupts`를 보내지 않는다.
 4. 처음부터 다른 사람만 볼 수 있는 질문이면 카드 없이 하위 Agent를 `suspended`로 닫고 접수한 요청은 `RUN_FINISHED(success)`로 끝낸다. 이 종료는 요청 접수를 뜻한다. 실제 완료는 이후 부모의 결과로 확인한다. 같은 요청을 다시 보내도 카드가 추가되지 않는다.
 5. 새 `runId`는 현재 상태로 판단한다. 이미 닫힌 위임 질문에 새 답이 도착하면 `QUESTION_NOT_PENDING`을 반환한다. 같은 요청의 재전송은 저장된 결과를 따른다. 새 기기에서는 목록으로 미결 질문을 조회하고, 완료된 질문은 원래 응답에 보이더라도 다시 승인하지 않는다. 필요한 이력이 지워졌으면 재생할 수 없음을 알리고 새 조회로 복구한다.
@@ -310,12 +322,12 @@ Run C                                      대기 ────── 재검사�
 
 ## 저장과 복구 {#storage}
 
-기존 JSON과 실행 기록을 확장하는 방식으로 설계한다. **추가 SQL 마이그레이션은 현재 계획에 없다.** 구형 JSON에는 기본값을 적용한다. 저장 위치와 원자성은 MemoryStore와 MySQL에서 동일하게 검증한다.
+기존 JSON과 실행 기록을 확장한다. **0.2.x에서 추가 SQL 마이그레이션은 필요 없다.** 구형 JSON에는 기본값을 적용한다.
 
-| 저장 위치 | 새로 기록할 내용 | 기존 데이터 처리 |
+| 저장 위치 | 0.3.0에서 추가한 내용 | 기존 데이터 처리 |
 | --- | --- | --- |
 | `st_questions.body` | `origin`, 이 질문에서 실제로 허용한 기억 선택지 | 원래 실행 범위와 저장된 요청을 확인한다. 위임 관계를 확인할 수 없으면 대화에 노출하지 않는다. |
-| `st_agent_teams.state` | 일을 시작한 Agent, 요청 옵션, Task별 최초 기한·대기 시작과 누적 시간·거절 횟수·마지막으로 집계한 Run | 기존 기한 유지, 추가 시간 0, 새 기능 꺼짐 |
+| `st_agent_teams.state` | 일을 시작한 Agent, 요청 옵션, Task별 기한·대기 시작과 누적 시간·거절 횟수·마지막으로 집계한 Run | 기존 기한 유지, 추가 시간 0, 새 기능 꺼짐 |
 | Run의 설정과 `SubagentSnapshot` | 위임 질문 허용 여부와 하위 거절 설정, 출처 복원에 필요한 참조 | 새 위임 질문을 만들지 않는다. |
 | 도구 호출과 결과 메시지 | 기존 상태와 `result_seq`를 사용한다. `Denied`의 세부 사유는 엔진이 쓴 결과 메시지의 구조화된 메타데이터로 함께 저장한다. | 근거가 있는 상태만 사용한다. |
 | `st_response_receipts.receipt` | 기존 접수 정보, 위임 답변을 식별할 정보, 선택한 응답 종료 위치 | 기존 요청은 기존 재생 규칙을 따른다. |
@@ -324,18 +336,18 @@ Run C                                      대기 ────── 재검사�
 - 대화와 위임 실행을 함께 바꿀 때는 원래 대화, 필요한 팀 레코드, 위임 실행 범위 순으로 잠근다. 답변·만료·취소가 같은 순서를 사용한다. 대화 보관·삭제가 먼저 확정됐다면 새 후속 Run을 예약하지 않는다. 질문 ID만으로 다른 범위의 호출을 실행하지 않는다.
 - 질문 저장과 Run 종료, 답변과 후속 Run 예약, 중단된 하위 Agent의 취소와 부모 통지, AG-UI 위임 답과 요청 접수는 각각 함께 커밋한다. Task 상태는 버전 검사로 갱신하고, 충돌하면 다시 읽는다. 기존 [워커 인계와 쓰기 순서](runtime.md)를 지킨다.
 - 목록은 해당 대화에 연결된 미결 질문과 활성 작업으로 좁힌다. 결과 조회는 요청자와 Task에 속한 Run만 읽는다. [#34](https://github.com/budeul-ai/stonetread/pull/34)의 작업별 조회를 활용한다. 오래된 대화의 모든 완료 이력을 질문마다 읽지 않는다.
-- 사용자 정의 Store에는 위임 답의 원자적 처리와 요청별 종료 위치를 한 번만 확정하는 기능을 추가한다. 지원하지 않는 Store에서는 기본 동작을 유지하고 위임 승인을 켜면 시작 시 명시적으로 오류를 반환한다. 동시성·버전 검사 없이 여러 번의 단순 저장으로 대체하지 않는다.
+- 사용자 정의 Store는 `delegated_questions`로 원래 대화와 연결된 질문을 읽고, 위임 답과 접수 기록을 함께 저장하며, `finish_response`로 최초 종료 위치를 한 번만 확정해야 한다. 이 기능을 모두 구현한 뒤 `supports_delegated_approvals`에서 `true`를 반환한다. 지원하지 않는 저장소에서는 위임 승인을 켠 Runtime의 시작과 `reuse_thread_grants`를 켠 Task의 접수를 거절한다.
 
 ## 0.2.x에서 업그레이드 {#upgrade}
 
-- `v0.2.0`이 이미 배포됐다. 공개 `TaskStatus`에 `WaitingInput`을 넣고 `PendingQuestion`에 출처를 추가하는 변경은 0.3.0에서 제공한다. [API 호환성 검사](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/.github/workflows/compatibility.yml#L25-L65)는 0.2.x 패치 검사를 유지하고 0.3.0 전환에서 공개 변경을 허용할 크레이트와 항목을 별도로 검토한다. `v0.3.0` 태그 이후에는 해당 계열의 패치 호환성을 다시 검사한다.
-- Rust 앱은 상태 매칭에 `WaitingInput`과 향후 확장 처리를 넣고 질문 생성에는 `PendingQuestion::new`를 쓴다. `QuestionBody`, `SubagentSnapshot`, 응답 관련 공개 타입을 직접 만드는 코드와 사용자 정의 Store도 점검한다. Python 레코드와 스텁에 같은 기본값을 둔다.
+- Rust 앱은 `TaskStatus::WaitingInput`을 처리하고 `match`에 향후 상태를 받을 분기를 둔다. 테스트 질문은 `PendingQuestion::new`로 만든다. `QuestionBody`, `SubagentSnapshot`, `ResponseBoundary` 등 공개 타입을 직접 생성하는 코드와 [사용자 정의 Store](#storage)를 점검한다.
+- Python 앱은 `waiting_input` 상태를 구분한다. `question.origin`과 `ctx.origin`은 `CallOrigin`이며 위임 경로 `path`는 문자열 튜플이다. [Python 사용법](python-bindings.md)
 - 새 상태를 이해하지 못하는 워커와 혼용하지 않는다. 저장소 백업 후 기존 워커를 종료하고 같은 버전으로 교체한다. 기존 작업·미결 질문·응답 기록의 복구를 확인한 뒤 앱별로 켠다. 새 승인 요청을 중단할 때는 먼저 설정을 끄고 기존 질문을 처리하거나 취소한다. 새 상태가 남은 DB에 구버전 바이너리를 바로 연결하지 않는다.
 - 처음에는 두 설정을 끈 상태에서 동작을 확인한다. 승인 목록과 답변 경로가 있는 앱부터 `delegated_approvals`를 켠다. 하위 Agent에게 직접 승인이 필요한 일을 맡길 수 있다는 안내는 질문이 허용된 경우에만 모델에 제공한다. 대화에서 받은 과거 허용을 적용할 Task는 별도로 고른다. 자동 작업은 `refuse_questions`와 호출 결과 조회를 함께 사용한다.
 
-## 구현 순서와 완료 기준 {#order}
+## 변경 시 검증할 동작 {#order}
 
-각 단계는 앞 단계의 동작을 유지하며 검증한다. 해당 경로가 완성되기 전에는 외부에 활성화하지 않는다. 0.2.x에 먼저 적용할 수 있는 진단 개선도 이 문서에서는 0.3.0의 검증 범위에 포함한다.
+[설계 검토](https://github.com/budeul-ai/stonetread/pull/30)에서 정한 검증 범위다. SDK에 통합한 시나리오는 [위임 승인 테스트](https://github.com/budeul-ai/stonetread/tree/main/crates/stonetread/tests/delegated_approvals)를 참고한다.
 
 | 순서 | 구현 범위 | 먼저 통과할 검증 |
 | --- | --- | --- |
@@ -346,21 +358,21 @@ Run C                                      대기 ────── 재검사�
 | 5 | `delegate_task`와 부모 대기, 하위 취소·기한·결과 전달 | 연속 질문, 부모와 자식이 함께 묻는 경우, 부모의 중복 취소, 다른 요청자의 대기 메시지, 두 하위 Agent |
 | 6 | AG-UI 응답 기록과 `resume`, Python 바인딩, 예제·전환 문서 | [재전송 표](#agui) 전체, Rust와 JavaScript HTTP/SSE, Python wheel, CopilotKit과 Agent Navigator의 승인·거절·재접속 |
 
-저장·인계 검증에는 MemoryStore와 전용 MySQL을 모두 사용한다. 두 워커가 경쟁하거나 응답 직후 프로세스를 종료해도 질문과 후속 Run이 고립되지 않는지 확인한다. 기존 0.2.x 데이터 업그레이드, [범위별 테스트](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/docs/development/testing.md), 문서 빌드와 링크 검사를 함께 실행한다.
+저장·인계 검증에는 MemoryStore와 전용 MySQL을 모두 사용한다. 두 워커가 경쟁하거나 응답 직후 프로세스를 종료해도 질문과 후속 Run이 고립되지 않는지 확인한다. 기존 0.2.x 데이터 업그레이드, [범위별 테스트](https://github.com/budeul-ai/stonetread/blob/main/docs/development/testing.md), 문서 빌드와 링크 검사를 함께 실행한다.
 
 ## 범위 밖 {#out-of-scope}
 
 `ask_user`와 `post_question`으로 위임된 모델이 직접 대화를 시작하는 기능, 위임 명령 자체에 대한 승인, 여러 승인자의 정족수, 여러 대화의 통합 승인함, 독립 업무 간 기억 공유는 포함하지 않는다. 도구 실행 승인과 추가 업무 지시는 별개다.
 
-## 검증 근거와 남은 작업 {#verified}
+## 이전 버전의 검증 근거 {#verified}
 
-[이전 초안의 시제품 기록](https://github.com/budeul-ai/stonetread/blob/cffc4932e587763d166d328beb8999dc15edf8e7/docs/design/delegated-approvals.md#L358-L377)은 `fc2ea83` 기준이다. 실행 엔진과 AG-UI는 별도 시제품이었고 코드는 이 PR에 포함되지 않았다.
+[이전 초안의 시제품 기록](https://github.com/budeul-ai/stonetread/blob/cffc4932e587763d166d328beb8999dc15edf8e7/docs/design/delegated-approvals.md#L358-L377)은 `fc2ea83` 기준이다. 이때 실행 엔진과 AG-UI는 별도 시제품으로 검증했다. [원래 요청](https://github.com/budeul-ai/stonetread/issues/23)
 
 | 확인 대상 | 관찰한 결과 |
 | --- | --- |
 | 이전 Task·시계·하위 Agent 시제품 | MemoryStore와 MySQL에서 110개 시나리오 통과. 승인과 취소를 동시에 보낸 40개 Task에서 호출별 실행은 최대 1회였다. |
 | 이전 AG-UI 시제품 | 각 저장소에서 31개 중 30개 통과. `may_answer`가 바뀐 뒤 같은 요청의 종료 위치가 달라졌다. JavaScript 클라이언트 7개 시나리오는 MemoryStore에서만 통과했다. |
 | 이후 반영된 변경 | [#32](https://github.com/budeul-ai/stonetread/pull/32)가 독립 Task 구독, 대화 승인 응답과 워커 복구를 보완했다. [#34](https://github.com/budeul-ai/stonetread/pull/34)가 Client Tool 응답 뒤 재접속과 작업별 조회를 개선했다. |
-| `2846b7c` 기준 | [아홉 가지 현재 동작](#summary)과 [Task 질문 차단](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread/tests/teams.rs#L793-L867), [하위 Agent의 승인 범위](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-engine/tests/subagents.rs#L1149-L1240), [Skill의 승인 분리](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-engine/tests/subagents.rs#L3191-L3271) 테스트 3건을 MemoryStore에서 확인했다. |
+| `2846b7c` 기준 | [아홉 가지 기본 동작](#summary)과 [Task 질문 차단](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread/tests/teams.rs#L793-L867), [하위 Agent의 승인 범위](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-engine/tests/subagents.rs#L1149-L1240), [Skill의 승인 분리](https://github.com/budeul-ai/stonetread/blob/2846b7c9aed6300d3a856e7bc850cfeee7148eb9/crates/stonetread-engine/tests/subagents.rs#L3191-L3271) 테스트 3건을 MemoryStore에서 확인했다. |
 
-0.3.0에서 제안한 작업별 시간 계산, 권한 분리, 원자적 답변과 응답 종료 위치 저장은 새로 검증해야 한다. 이전 시제품 결과를 0.3.0 통합 테스트 통과로 계산하지 않는다.
+시제품 수치는 당시 버전에 한정된다. 0.3.0에서는 작업별 시간 계산, 권한 분리, 원자적 답변과 응답 종료 위치를 [별도로 검증한다](#order).

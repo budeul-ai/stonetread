@@ -98,6 +98,96 @@ async fn a_store_is_implemented_with_stonetread_alone() -> stonetread::Result<()
     Ok(())
 }
 
+/// A wrapper may forward event writes but implement its own reads. It must
+/// explicitly advertise delegated support only when both paths are ready.
+#[tokio::test]
+async fn a_store_wrapper_opts_into_delegated_approvals_explicitly() -> stonetread::Result<()> {
+    let store = Counted::default();
+    assert!(store.inner.supports_delegated_approvals());
+    assert!(!store.supports_delegated_approvals());
+    let model = ScriptedProvider::new()
+        .then_call("send", json!({}))
+        .then_text("sent");
+    let builder = || {
+        Runtime::builder()
+            .store(store.clone())
+            .model_provider(model.clone())
+            .agent(scripted_agent(
+                "assistant",
+                vec![support::approval_tool("send")],
+            ))
+    };
+    let error = builder()
+        .delegated_approvals(true)
+        .build()
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+
+    let runtime = builder().build().await?;
+    let thread = ThreadId::generate();
+    let by = Author::user("sam");
+    let run = runtime
+        .run(RunRequest::new(&thread, "assistant").message(Message::user("Send").author(&by)))
+        .await?;
+    let result = run.wait().await?;
+    let pending = runtime.questions_for(&thread, &by).await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(result.pending_questions, pending);
+    let resumed = runtime
+        .answer(&thread, [Answer::approve(&pending[0].id)], &by)
+        .await?;
+    assert_eq!(resumed.wait().await?.text(), "sent");
+    runtime.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+/// An exact private run reference cannot bypass the capability check, even
+/// when a second worker created the approval using a fully capable store.
+#[tokio::test]
+async fn exact_answer_requires_a_capable_store_for_a_delegated_run() -> stonetread::Result<()> {
+    let store = Counted::default();
+    let model = ScriptedProvider::new().then_call("send", json!({}));
+    let mail = Agent::builder("mail")
+        .model("scripted")
+        .collaboration(Collaboration::new())
+        .tool(support::approval_tool("send"))
+        .build()?;
+    let writer = support::builder(&store.inner, &model)
+        .delegated_approvals(true)
+        .agent(mail)
+        .build()
+        .await?;
+    let reader = Runtime::builder()
+        .store(store)
+        .model_provider(model.clone())
+        .agent(scripted_agent("mail", vec![]))
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    let by = Author::user("sam");
+    let task = writer
+        .start_task(&thread, "mail", &by, "one", "Send")
+        .await?;
+    let questions = support::within("approval", task.wait_for_questions(&by))
+        .await?
+        .unwrap();
+    let q = &questions[0];
+    let request = RunRef::standalone_child(task.snapshot().await?.instance_id, &q.run_id);
+    let error = reader
+        .answer_run(&request, [Answer::approve(&q.id)], &by)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert_eq!(writer.questions_for(&thread, &by).await?, questions);
+    task.cancel().await?;
+    reader.shutdown().await;
+    writer.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
 // ---- Toolset ----
 
 /// A toolset of one tool that echoes its arguments.

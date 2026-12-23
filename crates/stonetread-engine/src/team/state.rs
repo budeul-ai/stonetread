@@ -66,6 +66,15 @@ pub(super) struct Job {
     pub step_keys: BTreeSet<String>,
     #[serde(default)]
     pub published: bool,
+    /// Persist pauses between runs so another worker can close the same interval.
+    #[serde(default, skip_serializing_if = "super::clock::Pauses::is_empty")]
+    pub pauses: super::clock::Pauses,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged: Option<RunId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_questions: bool,
+    #[serde(default)]
+    pub rejections: u8,
 }
 
 impl Job {
@@ -82,6 +91,10 @@ impl Job {
             turn: 0,
             step_keys: BTreeSet::new(),
             published: false,
+            pauses: super::clock::Pauses::default(),
+            charged: None,
+            refuse_questions: false,
+            rejections: 0,
         }
     }
     pub fn reference(&self) -> RunRef {
@@ -103,6 +116,10 @@ impl Job {
 pub(super) struct Team {
     #[serde(default)]
     pub options: TaskOptions,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated_approvals: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_by: Option<stonetread_core::AgentKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<stonetread_core::Message>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +177,8 @@ impl Team {
         };
         Self {
             options: TaskOptions::default(),
+            delegated_approvals: false,
+            launched_by: None,
             background: Vec::new(),
             source_id: None,
             question_hash: None,
@@ -234,7 +253,10 @@ impl Team {
         if job.view.status.is_terminal() {
             return;
         }
-        if matches!(job.view.status, TaskStatus::Queued | TaskStatus::Running) {
+        if matches!(
+            job.view.status,
+            TaskStatus::Queued | TaskStatus::Running | TaskStatus::WaitingInput
+        ) {
             self.stops.insert(id.to_owned());
         }
         job.view.status = status;
@@ -266,6 +288,7 @@ impl Team {
     /// The check uses the same revision as completion and message delivery, so
     /// a result arriving before the wait is registered is visible too.
     pub fn resume_ready(&mut self, now: i64) {
+        self.refresh_pauses(now);
         let waiting: Vec<_> = self
             .jobs
             .iter()
@@ -286,7 +309,7 @@ impl Team {
                 })
                 .cloned()
                 .collect();
-            let timed_out = now >= wait.until;
+            let timed_out = now >= j.effective(wait.until, now);
             let enough = if wait.all {
                 finished.len() == wait.tasks.len()
             } else {
@@ -301,6 +324,10 @@ impl Team {
                 json!({"task_id":key,"instance_id":view.instance_id,"agent":view.agent,"status":view.status,"result":view.result,"error":view.error})
             }).collect();
             if let Some(job) = self.jobs.get_mut(&id) {
+                job.set_paused(false, now);
+                if steered {
+                    job.rejections = 0;
+                }
                 job.read.extend(finished);
                 let mail = std::mem::take(&mut job.mailbox);
                 let update =
@@ -310,13 +337,16 @@ impl Team {
                 ));
             }
         }
+        self.refresh_pauses(now);
     }
 
     pub fn expire(&mut self, now: i64) {
         let due: Vec<_> = self
             .jobs
             .iter()
-            .filter(|(_, job)| !job.view.status.is_terminal() && job.deadline <= now)
+            .filter(|(_, job)| {
+                !job.view.status.is_terminal() && job.effective(job.deadline, now) <= now
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {

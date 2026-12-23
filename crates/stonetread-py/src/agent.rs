@@ -282,13 +282,14 @@ pub(crate) struct PySubagent {
 #[pymethods]
 impl PySubagent {
     #[new]
-    #[pyo3(signature = (key, description, *, timeout=None, context="task"))]
+    #[pyo3(signature = (key, description, *, timeout=None, context="task", refuse_questions=false))]
     fn new(
         py: Python<'_>,
         key: String,
         #[pyo3(from_py_with = convert::text_arg)] description: String,
         timeout: Option<&Bound<'_, PyAny>>,
         context: &str,
+        refuse_questions: bool,
     ) -> PyResult<Self> {
         let context = match context {
             "task" => SubagentContext::Task,
@@ -300,7 +301,10 @@ impl PySubagent {
                 ));
             }
         };
-        let mut value = Subagent::new(key).description(description).context(context);
+        let mut value = Subagent::new(key)
+            .description(description)
+            .context(context)
+            .refuse_questions(refuse_questions);
         if let Some(duration) = convert::opt_duration(timeout, "timeout")? {
             value = value.timeout(duration);
         }
@@ -320,6 +324,11 @@ impl PySubagent {
     #[getter]
     fn timeout(&self) -> Option<f64> {
         self.value.timeout.map(convert::secs)
+    }
+
+    #[getter]
+    fn refuse_questions(&self) -> bool {
+        self.value.refuse_questions
     }
 
     #[getter]

@@ -482,7 +482,7 @@ impl RunWriter {
             self.lease.begin_finish(&key.0, key.1);
         }
         self.jobs.tracker.spawn(async move {
-            let completion = write.execute(&jobs, &key.0, fence, &author, drafts).await;
+            let completion = Box::pin(write.execute(&jobs, &key.0, fence, &author, drafts)).await;
             let _ = done.send(Done::Job {
                 key,
                 tag,

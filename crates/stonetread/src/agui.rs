@@ -14,5 +14,6 @@ pub use stonetread_agui::StreamCheck;
 pub use stonetread_agui::media;
 pub use stonetread_agui::{
     Event, EventKind, EventType, Input, InputLimit, Message, RunAgentInput, RunSnapshot,
-    RunToolCall, Sse, ThreadSnapshot, Tool, ToolActivity, decode, frame, last_event_id, sse,
+    RunToolCall, Sse, ThreadSnapshot, Tool, ToolActivity, decode, frame, interrupt, last_event_id,
+    sse,
 };

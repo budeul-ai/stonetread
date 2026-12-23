@@ -462,6 +462,12 @@ impl PyToolContext {
         convert::conversation_id(self.cx.scope())
     }
 
+    /// Original thread and delegation path, even for a private task run.
+    #[getter]
+    fn origin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::origin_to_py(py, self.cx.origin())
+    }
+
     /// The run and call that delegated this work, when the tool is running in a subagent.
     #[getter]
     fn subagent_parent<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

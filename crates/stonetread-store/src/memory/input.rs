@@ -12,11 +12,85 @@ use time::UtcDateTime;
 use super::request::refuse_closed;
 use super::rules::{pick_carrier, pick_reader, restart_client_tool_clock};
 use super::state::{GrantPut, Tx, World, id_only, later, message_key};
+use crate::checks::WaitCheck;
 use crate::rules::{
     Answering, Taken, answered_call, check_subagent_result, judge_answer, no_subagent_call,
     question_message, refuse_client_result, remembered, result_answer, result_id_taken,
     result_message, takes_result, unknown_call,
 };
+
+/// The private journal and the owning conversation share the world lock.
+pub(super) fn still_waiting(
+    world: &World,
+    now: UtcDateTime,
+    run: &stonetread_core::RunRecord,
+    check: WaitCheck,
+) -> bool {
+    if let Some(parent) = &run.request.subagent_parent {
+        return world
+            .scopes
+            .get(parent.scope())
+            .is_some_and(|state| state.rows.waits_for_child(parent, now));
+    }
+    if let Some(link) = &run.request.team {
+        let Some(team) = world
+            .teams
+            .get(&link.root)
+            .filter(|team| team.active && team.thread == link.thread)
+        else {
+            return false;
+        };
+        let mut id = link.task.as_str();
+        for _ in 0..=16 {
+            let job = &team.state["jobs"][id];
+            if !crate::checks::task_waits(job, id, link, run, check, now) {
+                return false;
+            }
+            if id == link.root {
+                return true;
+            }
+            let Some(parent) = job["view"]["parent_id"].as_str() else {
+                return false;
+            };
+            id = parent;
+        }
+        return false;
+    }
+    true
+}
+
+fn check_answers(world: &World, now: UtcDateTime, input: &ThreadInput) -> Result<()> {
+    if input.delegated.is_none() && input.scope.standalone_root().is_none() {
+        return Ok(());
+    }
+    let journal = world.scopes.get(&input.scope);
+    let owner = journal.and_then(|s| s.rows.parent.as_ref());
+    crate::checks::private_answers(input, owner.is_some())?;
+    let (Some(journal), Some(owner)) = (journal, owner) else {
+        return Ok(());
+    };
+    refuse_closed(world, owner)?;
+    let mut asking = None;
+    for answer in &input.answers {
+        let id = &answer.question_id;
+        let question = journal
+            .rows
+            .question(id)
+            .filter(|q| q.status == QuestionStatus::Pending && q.gates_call)
+            .ok_or_else(|| Error::question_not_pending(id))?;
+        if !crate::checks::first_private_answer(input, question, &mut asking)? {
+            continue;
+        }
+        let active = journal
+            .rows
+            .run(&question.run_id)
+            .is_some_and(|run| still_waiting(world, now, run, WaitCheck::Commit));
+        if !active {
+            return Err(Error::question_not_pending(id));
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn record_input(
     world: &mut World,
@@ -31,6 +105,7 @@ pub(super) fn record_input(
     {
         return Err(Error::run_not_found(&thread, root));
     }
+    check_answers(world, now, &input)?;
     world.transact(&thread, now, |tx| record_in(tx, input, plan))
 }
 
@@ -213,7 +288,7 @@ fn remember(
         account: account.unwrap_or_default(),
         requested_by,
         thread: match remember_scope {
-            Remember::Thread => Some(scope.clone()),
+            Remember::Thread => Some(tx.rows.parent.as_ref().unwrap_or(&scope).clone()),
             Remember::Always => None,
         },
         granted_by: id_only(grant.granted_by),

@@ -226,7 +226,8 @@ pub(crate) fn message(message: &Message, seq: Option<u64>) -> Option<ag_ui::Mess
 
 /// An open blocking question as an AG-UI interrupt (output.md "승인 질문이 싣는 것"; api.md "권한"
 /// `PendingQuestion`).
-pub(crate) fn interrupt(question: &PendingQuestion) -> ag_ui::Interrupt {
+#[must_use]
+pub fn interrupt(question: &PendingQuestion) -> ag_ui::Interrupt {
     let mut interrupt = ag_ui::Interrupt::new(question.id.as_str(), question.kind.as_str());
     if !question.message.is_empty() {
         interrupt.message = Some(question.message.clone());
@@ -243,6 +244,19 @@ pub(crate) fn interrupt(question: &PendingQuestion) -> ag_ui::Interrupt {
     let mut marks = JsonObject::new();
     marks.insert("agent".into(), json!(question.agent.as_str()));
     marks.insert("runId".into(), json!(question.run_id.as_str()));
+    if question.origin.is_delegated() {
+        let mut origin = json!({ "path": question.origin.path });
+        if let Some(thread) = &question.origin.thread {
+            origin["threadId"] = json!(thread.as_str());
+        }
+        if let Some(task) = &question.origin.task {
+            origin["taskId"] = json!(task);
+        }
+        if let Some(child) = &question.origin.subagent {
+            interrupt.subagent_run_id = Some(child.as_str().into());
+        }
+        marks.insert("origin".into(), origin);
+    }
     if let Some(by) = &question.requested_by {
         marks.insert("requestedBy".into(), person(by));
     }

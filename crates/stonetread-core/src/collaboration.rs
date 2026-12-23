@@ -92,10 +92,13 @@ impl Collaboration {
 /// The persisted state of an asynchronous task across all its runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TaskStatus {
     Queued,
     Running,
     Waiting,
+    /// A blocking approval or input needs an answer.
+    WaitingInput,
     Completed,
     Failed,
     Cancelled,

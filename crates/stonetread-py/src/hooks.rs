@@ -222,48 +222,53 @@ pub(crate) fn app_gate(
     }
 }
 
-/// `may_answer=`: `(question: PendingQuestion, answer: Answer, by: Author) -> bool`, sync or
-/// async. Anything but `True` or `False` is a failure, which means "may not".
-pub(crate) fn may_answer(
+/// Invoke either `may_view_question(question, by)` or `may_answer(question, answer, by)`.
+/// Both hooks must return a bool and may use the Runtime's asyncio loop.
+pub(crate) fn question_policy(
     hook: Hook,
-) -> impl Fn(PendingQuestion, Answer, Author) -> BoxFuture<'static, std::result::Result<bool, GateError>>
-+ Send
-+ Sync
-+ 'static {
-    move |question, answer, by| {
-        let hook = hook.clone();
-        Box::pin(async move {
-            let callback = hook
-                .callable()
-                .ok_or_else(|| GateError::new("the Runtime has closed"))?;
-            let called = bridge::call_python(
-                &hook,
-                move |py| {
-                    let question = convert::pending_question_to_py(py, &question)?;
-                    let answer = Bound::new(py, PyAnswer { value: answer })?;
-                    let by = convert::author_to_py(py, &by)?;
-                    PyTuple::new(py, [question, answer.into_any(), by])
-                },
-                move |py, result| match result {
-                    Ok(value) => {
-                        if let Ok(allowed) = value.cast::<PyBool>() {
-                            Ok(allowed.is_true())
-                        } else {
-                            let message = format!(
-                                "may_answer returns True or False, not {}",
-                                type_name(&value)
-                            );
-                            log_wrong_result(py, &callback, &message);
-                            Err(GateError::new(message))
-                        }
+    question: PendingQuestion,
+    answer: Option<Answer>,
+    by: Author,
+) -> BoxFuture<'static, std::result::Result<bool, GateError>> {
+    Box::pin(async move {
+        let callback = hook
+            .callable()
+            .ok_or_else(|| GateError::new("the Runtime has closed"))?;
+        let name = if answer.is_some() {
+            "may_answer"
+        } else {
+            "may_view_question"
+        };
+        let called = bridge::call_python(
+            &hook,
+            move |py| {
+                let question = convert::pending_question_to_py(py, &question)?;
+                let by = convert::author_to_py(py, &by)?;
+                match answer {
+                    Some(value) => {
+                        let answer = Bound::new(py, PyAnswer { value })?;
+                        PyTuple::new(py, [question, answer.into_any(), by])
                     }
-                    Err(error) => Err(GateError::new(errors::policy_error(py, &error))),
-                },
-            )
-            .await;
-            called.unwrap_or_else(|error| Err(GateError::new(error.message())))
-        })
-    }
+                    None => PyTuple::new(py, [question, by]),
+                }
+            },
+            move |py, result| match result {
+                Ok(value) => {
+                    if let Ok(allowed) = value.cast::<PyBool>() {
+                        Ok(allowed.is_true())
+                    } else {
+                        let message =
+                            format!("{name} returns True or False, not {}", type_name(&value));
+                        log_wrong_result(py, &callback, &message);
+                        Err(GateError::new(message))
+                    }
+                }
+                Err(error) => Err(GateError::new(errors::policy_error(py, &error))),
+            },
+        )
+        .await;
+        called.unwrap_or_else(|error| Err(GateError::new(error.message())))
+    })
 }
 
 // ---- skill loaders ----

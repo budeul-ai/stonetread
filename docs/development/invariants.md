@@ -6,7 +6,8 @@
 | 같은 대화에서 독립 Task는 병행할 수 있다. 질문과 예약, 최종 답의 공개와 완료는 각각 함께 커밋한다. 공개하지 않은 작업 기록과 다른 요청의 스트림을 분리한다. | [작업 단위](../design/task-and-run.md) · [두 저장소에서 동시 요청](../../crates/stonetread/tests/teams/conversation.rs) · [저장 경합](../../crates/stonetread-store/tests/contract/teams.rs) |
 | 실행 본문은 쓰기를 RunPort에 맡긴다. 커밋 후 응답이 유실되면 저장된 결과를 복구한다. 인계 전 워커의 쓰기는 거부한다. | [쓰기 순서](../../crates/stonetread-engine/src/writer.rs) · [응답 유실 테스트](../../crates/stonetread-engine/tests/write_check.rs) |
 | 저장된 스냅샷이 있으면 인계 시 모델과 도구 설정을 복원한다. 과거 시도의 사용량도 합산한다. | [실행 준비](../../crates/stonetread-engine/src/assemble/prepare.rs) · [인계 테스트](../../crates/stonetread-engine/tests/loop_takeovers.rs) |
-| 도구 재시도 전에 원래 승인자를 복구하고 현재 정책과 유효한 승인을 대조한다. 독립 실행의 승인은 해당 실행 범위에서만 조회한다. | [승인 규칙](../design/permissions.md) · [재시도 테스트](../../crates/stonetread-engine/tests/loop_unknown.rs) |
+| 도구 재시도 전에 원래 승인자를 복구하고 현재 정책과 유효한 승인을 대조한다. 독립 Task는 `reuse_thread_grants`를 명시한 경우에만 원래 대화의 허용을 조회한다. | [승인 규칙](../design/permissions.md) · [재시도 테스트](../../crates/stonetread-engine/tests/loop_unknown.rs) |
+| 위임 승인은 기본으로 꺼져 있다. 켜면 열람과 답변을 각각 검사하고 같은 질문에 답해도 후속 Run과 사용량을 중복 생성하지 않는다. 대화 구독에서 위임 질문의 인자를 공개하지 않는다. | [위임 승인](../design/delegated-approvals.md) · [위임 승인 테스트](../../crates/stonetread/tests/delegated_approvals.rs) |
 | 오래된 실행의 팀 변경을 거부한다. 정상 실행의 버전 충돌은 현재 상태를 다시 읽어 처리한다. 두 저장소의 결과가 같아야 한다. | [팀 저장 테스트](../../crates/stonetread-store/tests/contract/teams.rs) · [워커 재시도](../../crates/stonetread-engine/tests/team_retry.rs) |
 | 첫 후속 실행만 자식의 결과를 전달한다. 대화 구독은 실행 기록을 따르고 요청별 응답은 그 요청에 속한 실행만 따라간다. | [출력 설계](../design/output.md) · [응답 테스트](../../crates/stonetread/tests/respond_subagents.rs) |
 | 구독을 닫아도 실행은 계속된다. 요청자의 작업만 노출하며 삭제된 대화의 작업은 다시 표시하지 않는다. | [Rust 구독](../../crates/stonetread/tests/task_watch.rs) · [Python 구독](../../crates/stonetread-py/tests/test_subagents.py) |

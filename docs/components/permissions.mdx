@@ -126,6 +126,39 @@ assert (await continued.wait()).text == "공유했습니다."
 - **한 번 승인하거나 거절하기.** 일회성 승인은 `remember`를 생략한다. 이번 호출만 거절할 때는 `Answer::reject(question).reason("공유 보류")` 또는 `Answer.reject(question, reason="공유 보류")`를 보낸다. 모델은 거절 사유를 읽고 다음 단계를 진행한다. 이미 닫힌 질문에 다시 답하면 `QUESTION_NOT_PENDING`이다.
 - **승인 재사용.** 다음 호출의 Agent·키·계정·요청자와 실행 범위가 일치해야 한다. 기억을 제안하지 않은 질문에 `remember`를 보내면 `REMEMBER_NOT_OFFERED`다. 현재 호출 정책이 거절하면 저장된 Grant도 사용할 수 없다. [Permission 설계](../design/permissions.md)
 
+## 독립 Task의 승인과 거절 확인하기 {#task-approval}
+
+메일 Agent가 같은 차례에 `send_mail`을 두 번 호출한다. 예제에서는 사용자가 팀 주소만 허용하고 손님 주소를 거절한다. 실제 메일은 보내지 않는다. Task는 `completed`로 끝나지만 `tool_outcomes`에는 서로 다른 호출 ID로 성공과 거절이 각각 한 건 남는다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+rt.answer(&thread, answers, &owner).await?;
+let done = tokio::time::timeout(Duration::from_secs(10), task.wait()).await??;
+let calls = task.tool_outcomes(&owner).await?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/runtime-task-approval.rs)
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+await rt.answer(thread, answers, by=owner)
+done = await task.wait()
+calls = await task.tool_outcomes(by=owner)
+```
+
+[전체 코드](../../examples/handbook/python/runtime-task-approval.py)
+
+</TabItem>
+</Tabs>
+
+`delegated_approvals`는 Runtime에서 켠다. `wait_for_questions`는 해당 사용자가 볼 수 있는 질문을 반환하고, 작업이 끝나면 `None`을 반환한다. 앱은 사용자의 선택을 `answer`로 보내고 후속 실행이 끝난 뒤 호출 결과를 읽는다. 서버에서는 로그인한 사람의 `questions_for` 목록을 새로고침해 다른 기기에서도 카드를 복구한다.
+
+[열람과 답변 권한](../design/delegated-approvals.md#security) · [대화에서 받은 허용 재사용](../design/delegated-approvals.md#model) · [응답 만료와 재접속](../design/delegated-approvals.md#agui)
+
 ## 실행 대상이 바뀌는 서비스 {#tool-target}
 
 [로컬 도구 그룹](./tools.mdx#local-toolset)에서는 서비스가 실제로 접근하는 설정에서

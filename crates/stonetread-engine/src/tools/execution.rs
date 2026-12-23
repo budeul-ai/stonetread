@@ -13,14 +13,15 @@ use stonetread_core::{
 use tracing::Instrument;
 
 use super::{
-    Batch, Exec, choices_of, is_child, result_message, tool_context, unknown_rules, update,
+    Batch, Exec, ask_for_call, choices_of, is_child, result_message, tool_context, unknown_rules,
+    update,
 };
 use crate::assemble::CallKind;
 use crate::questions;
 use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
-    RESULT_UNKNOWN, RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_GRANT_GONE, SUBAGENT_CANNOT_ASK,
-    TOOL_CRASHED, asked, no_such_tool, tool_error, tool_said, tool_stopped, toolset_error,
+    RESULT_UNKNOWN, RESULT_UNKNOWN_AFTER_RETRY, RESULT_UNKNOWN_GRANT_GONE, TOOL_CRASHED, asked,
+    no_such_tool, tool_error, tool_said, tool_stopped, toolset_error,
 };
 use crate::skills;
 use crate::tool_host::Host;
@@ -31,6 +32,7 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
         return Ok(Vec::new());
     }
     crate::team::guard(live).await?;
+    crate::subagents::guard(live).await?;
     // No call is moved to `running` by a run that is stopped or near the end of its lease.
     crate::run_loop::may_start(live)?;
     let answers = live
@@ -38,25 +40,25 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
         .port
         .start_tool_calls(execs.iter().map(Exec::start).collect())
         .await?;
+    // Cancellation won under the store's parent and child locks after the
+    // guard. A mixed batch must still settle every call that did start.
+    if is_child(live)
+        && !answers.is_empty()
+        && answers.iter().all(|result| {
+            matches!(
+                result,
+                ToolCallStarted::WrongStatus(ToolCallStatus::Cancelled)
+            )
+        })
+    {
+        return Err(Exit::Cancelled);
+    }
     let timeout = live.question_timeout();
     let mut run = Vec::new();
     let mut batch = Batch::default();
     for (exec, answer) in execs.into_iter().zip(answers) {
         match answer {
             ToolCallStarted::Started => run.push(exec),
-            ToolCallStarted::GrantGone | ToolCallStarted::WrongStatus(ToolCallStatus::Pending)
-                if exec.allowed_by == AllowedBy::Grant && !exec.retry && is_child(live) =>
-            {
-                // A sub-agent whose grant is gone cannot ask.
-                batch.result(
-                    live,
-                    &exec.key,
-                    (ToolCallStatus::Pending, ToolCallStatus::Denied),
-                    SUBAGENT_CANNOT_ASK.to_owned(),
-                    Some(SUBAGENT_CANNOT_ASK.to_owned()),
-                    None,
-                );
-            }
             ToolCallStarted::GrantGone | ToolCallStarted::WrongStatus(ToolCallStatus::Pending)
                 if exec.allowed_by == AllowedBy::Grant && !exec.retry =>
             {
@@ -69,7 +71,9 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
                         exec.requested_by.as_ref(),
                         timeout,
                     );
-                    live.pending.questions.push(question);
+                    if let Some(reason) = ask_for_call(live, question) {
+                        batch.cannot_ask(live, &exec.key, reason);
+                    }
                 }
             }
             // Only a retry the engine did not count reaches this: its own reads never start a

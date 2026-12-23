@@ -84,6 +84,20 @@ async def main():
         assert (await rejected.wait()).text == "declined"
         assert saved == ["spring", "spring"]
     model.assert_done()
+    # Verify the wheel exposes the same delegated approval as the Rust archive.
+    model = ScriptedProvider([Call("save", {"team": "summer"}), Text("saved by task")])
+    writer = st.Agent("writer", model="scripted", tools=[save], collaboration=st.Collaboration())
+    async with asyncio.timeout(30), st.Runtime(
+        store=store, agents=[writer], model_providers=[model], delegated_approvals=True
+    ) as rt:
+        task = await rt.start_task("room", "writer", "Save a note", by=by, request_id="audit")
+        [card] = await task.wait_for_questions(by=by)
+        assert card.origin.task_id == task.id
+        await rt.answer("room", [st.Answer.approve(card.id)], by=by)
+        assert (await task.wait()).status == "completed"
+        [call] = await task.tool_outcomes(by=by)
+        assert call.status == "succeeded" and saved == ["spring", "spring", "summer"]
+    model.assert_done()
     assert sys._is_gil_enabled() == (not free_threaded)
 
 

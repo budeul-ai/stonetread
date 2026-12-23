@@ -218,7 +218,10 @@ async fn check_tool_gate(
             }
             _ => PermissionDecision::Open,
         }))
-        .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))
+        .unwrap_or_else(|_| {
+            tracing::warn!("tool permission check failed");
+            PermissionDecision::deny(PERMISSION_NOT_CHECKED)
+        })
     };
     let decision = if live.owned.signals.hook_timeout().is_some() {
         let kind = exec.kind.clone();
@@ -236,7 +239,10 @@ async fn check_tool_gate(
                 .map_err(|_| GateError::new("the gate did not return"))
         })
         .await?
-        .unwrap_or_else(|_| PermissionDecision::deny(PERMISSION_NOT_CHECKED))
+        .unwrap_or_else(|_| {
+            tracing::warn!("tool permission check failed");
+            PermissionDecision::deny(PERMISSION_NOT_CHECKED)
+        })
     } else {
         check(&exec.kind, &exec.args, cx)
     };
@@ -353,6 +359,9 @@ pub(crate) async fn gate_call(
                 ask.expires_in = ask.expires_in.or(live.question_timeout());
             }
         }
+    }
+    if app.as_ref().is_some_and(Result::is_err) {
+        tracing::warn!("runtime permission check failed");
     }
     let decision = combine(own, app, may_ask);
     if let (Some(target), Decision::Ask { input, .. }) = (target, &decision) {

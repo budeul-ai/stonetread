@@ -64,11 +64,16 @@ jobs:
         env:
           STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
           STONETREAD_REQUIRE_MYSQL: "1"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts --prefix crates/stonetread-agui/tests/js
       # Every test runs even after a failure, so one run shows everything that fails here.
       # Include real Responses, tokenizer and telemetry adapters in the integration suite.
       # The store job runs the excluded package. Export AG-UI fixtures once for JS replay.
       - run: cargo t --locked --all-features --exclude stonetread-store --no-fail-fast
         env:
+          STONETREAD_TEST_AGUI_JS: "1"
           STONETREAD_EXPORT_STREAMS: ${{ runner.temp }}/agui-streams-${{ github.run_attempt }}
           STONETREAD_TEST_MYSQL_URL: mysql://root:stonetread-root@127.0.0.1:3316
           STONETREAD_REQUIRE_MYSQL: "1"
@@ -81,10 +86,6 @@ jobs:
           for manifest in admin/Cargo.toml examples/*/Cargo.toml; do
             cargo deny --locked --manifest-path "$manifest" --config "$GITHUB_WORKSPACE/deny.toml" check advisories
           done
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-      - run: npm ci --ignore-scripts --prefix crates/stonetread-agui/tests/js
       - run: sh crates/stonetread-agui/tests/js/run-real.sh
       - name: Replay the exported Rust streams in the JS client
         run: node crates/stonetread-agui/tests/js/rust-replay.mjs "$RUNNER_TEMP/agui-streams-$GITHUB_RUN_ATTEMPT"
@@ -243,11 +244,13 @@ jobs:
         if: matrix.python == '3.14'
         with:
           node-version: "22"
-      - name: Run both offline parallel Task examples
+      - name: Run independent Task and approval examples in both SDKs
         if: matrix.python == '3.14'
         run: |
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin runtime-tasks
           .venv/bin/python -I ../../examples/handbook/python/runtime-tasks.py
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin runtime-task-approval
+          .venv/bin/python -I ../../examples/handbook/python/runtime-task-approval.py
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
       - name: Run the installed coding skill and README examples in both SDKs
