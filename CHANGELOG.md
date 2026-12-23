@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- Reconnect after a client tool response with a new request ID to receive the final answer. Replaying the original request ID still returns its saved response boundary.
+- Read usage for the subscribed task without scanning the entire thread in the built-in memory and MySQL stores. Custom stores keep the existing fallback. No database migration is required.
+- Preserve cache write retention buckets when an earlier provider field is empty. Explicit zero counts remain distinct from unreported usage.
+- Add OpenTelemetry GenAI attributes for agent invocations, inference, compaction and individual tool executions. Separate reported and estimated usage, retain links across worker handoffs and exclude pending or rejected approvals from tool execution counts. [Tracing guide](docs/components/runtime.mdx)
+
 ## 0.2.0
 
 - Return pending client tool IDs when the last blocking approval is resolved. Retrying a queued request replays the original outcome, even after the client has submitted its result.
