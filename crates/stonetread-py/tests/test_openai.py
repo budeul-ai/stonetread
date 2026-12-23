@@ -91,7 +91,11 @@ async def test_responses_provider_streams_text_and_usage(
                     "object": "response", "id": "resp_1", "model": "gpt", "created_at": 123,
                     "status": "completed", "output": [],
                     "usage": {"input_tokens": 8, "output_tokens": 3, "total_tokens": 11,
-                              "input_tokens_details": {"cached_tokens": 2},
+                              "input_tokens_details": {
+                                  "cached_tokens": 2, "cache_write_tokens": 4,
+                                  "cache_creation_tokens": 4,
+                                  "cache_write_tokens_details": {"ttl_30m_tokens": 3},
+                              },
                               "output_tokens_details": {"reasoning_tokens": 1}},
                 }},
             ]
@@ -120,6 +124,11 @@ async def test_responses_provider_streams_text_and_usage(
                 assert result.outcome == "succeeded", result.error
                 assert result.text == "서울"
                 assert (result.usage.input_tokens, result.usage.output_tokens) == (8, 3)
+                assert result.usage.source == "provider"
+                assert result.usage.cache_read_tokens == result.usage.cached_tokens == 2
+                assert result.usage.cache_write_tokens == 4
+                assert result.usage.uncached_input_tokens == 2
+                assert result.usage.cache_writes_by_ttl == ((1800, 3), (None, 1))
         finally:
             server.shutdown()
             thread.join()

@@ -164,7 +164,9 @@ impl TokenCounter {
         reasoning: impl IntoIterator<Item = &'a str>,
     ) -> Usage {
         let reasoning = self.fields(reasoning);
-        Usage::new(input, self.fields(content) + reasoning).reasoning_tokens(reasoning)
+        Usage::new(input, self.fields(content) + reasoning)
+            .reasoning_tokens(reasoning)
+            .estimated()
     }
 }
 

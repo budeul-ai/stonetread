@@ -18,11 +18,11 @@ use stonetread_core::{
     limits::MAX_PAYLOAD_BYTES,
     model::{
         ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelRequest,
-        ModelToolContext, ToolSpec, Usage,
+        ModelToolContext, ToolSpec,
     },
 };
 
-use super::{EventReader, clip};
+use super::{EventReader, OpenAiUsage, clip};
 
 fn message(role: Role, content: &str) -> InputItem {
     EasyInputMessage {
@@ -349,7 +349,7 @@ impl Reader {
 
     fn terminal(
         &mut self,
-        response: Response,
+        TerminalResponse { response, usage }: TerminalResponse,
         events: &mut Vec<ModelEvent>,
     ) -> Result<(), ModelError> {
         if let Some(error) = response.error {
@@ -429,12 +429,8 @@ impl Reader {
                 )));
             }
         });
-        if let Some(usage) = response.usage {
-            events.push(ModelEvent::Usage(
-                Usage::new(usage.input_tokens.into(), usage.output_tokens.into())
-                    .cached_tokens(usage.input_tokens_details.cached_tokens.into())
-                    .reasoning_tokens(usage.output_tokens_details.reasoning_tokens.into()),
-            ));
+        if let Some(usage) = usage {
+            events.push(ModelEvent::Usage(usage.into()));
         }
         Ok(())
     }
@@ -473,6 +469,22 @@ fn append(seen: &mut String, piece: &str) -> Result<(), ModelError> {
     Ok(())
 }
 
+// Keep native output validation while preserving cache details omitted by the
+// typed SDK. Only the terminal usage object is consumed by our adapter.
+#[derive(serde::Deserialize)]
+struct TerminalResponse {
+    usage: Option<OpenAiUsage>,
+    #[serde(flatten)]
+    response: Response,
+}
+
+#[derive(serde::Deserialize)]
+struct TerminalEvent {
+    #[serde(rename = "sequence_number")]
+    _sequence_number: u64,
+    response: TerminalResponse,
+}
+
 // Accept new tags without masking malformed events we consume. The SDK’s
 // closed enum rejects extensions, so use its payload types with an open tag.
 #[derive(serde::Deserialize)]
@@ -499,11 +511,11 @@ enum Event {
     #[serde(rename = "response.function_call_arguments.done")]
     FunctionCallArgumentsDone(wire::ResponseFunctionCallArgumentsDoneEvent),
     #[serde(rename = "response.completed")]
-    Completed(wire::ResponseCompletedEvent),
+    Completed(TerminalEvent),
     #[serde(rename = "response.incomplete")]
-    Incomplete(wire::ResponseIncompleteEvent),
+    Incomplete(TerminalEvent),
     #[serde(rename = "response.failed")]
-    Failed(wire::ResponseFailedEvent),
+    Failed(TerminalEvent),
     #[serde(rename = "error")]
     Error(wire::ResponseErrorEvent),
     #[serde(other)]
@@ -578,9 +590,9 @@ impl EventReader for Reader {
                     });
                 }
             }
-            Event::Completed(e) => self.terminal(e.response, &mut out)?,
-            Event::Incomplete(e) => self.terminal(e.response, &mut out)?,
-            Event::Failed(e) => self.terminal(e.response, &mut out)?,
+            Event::Completed(e) | Event::Incomplete(e) | Event::Failed(e) => {
+                self.terminal(e.response, &mut out)?;
+            }
             Event::Error(e) => {
                 return Err(ModelError::Api {
                     status: 200,

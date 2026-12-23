@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{Store, Usage};
+use stonetread::{CacheWrites, Store, Usage};
 use stonetread_store::testing::TestDatabase;
 
 fn tokens(n: u64) -> Usage {
     Usage::new(10 * n, 5 * n)
         .cached_tokens(3 * n)
+        .cache_writes(CacheWrites::default().with(Some(1800), n).with(None, n))
         .reasoning_tokens(n)
 }
 

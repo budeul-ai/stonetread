@@ -420,31 +420,121 @@ pub enum FinishReason {
     Other(String),
 }
 
-/// Tokens one request used.
+/// Origin of a token count. Older records retain their counts without claiming a source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UsageSource {
+    #[default]
+    Unknown,
+    Provider,
+    Estimated,
+    /// A total that includes different sources.
+    Mixed,
+}
+
+/// Cache writes classified by retention. Each input token belongs to at most one
+/// bucket. Missing or unrecognized lifetimes stay unclassified, even if a provider
+/// normally uses a certain lifetime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct CacheWrites {
+    pub five_minutes: u64,
+    pub thirty_minutes: u64,
+    pub one_hour: u64,
+    pub twelve_hours: u64,
+    pub unclassified: u64,
+}
+
+impl CacheWrites {
+    /// Add a disjoint set of writes. Pass the lifetime reported by the provider.
+    #[must_use]
+    pub fn with(mut self, ttl_seconds: Option<u32>, tokens: u64) -> Self {
+        let count = match ttl_seconds {
+            Some(300) => &mut self.five_minutes,
+            Some(1800) => &mut self.thirty_minutes,
+            Some(3600) => &mut self.one_hour,
+            Some(43200) => &mut self.twelve_hours,
+            _ => &mut self.unclassified,
+        };
+        *count = count.saturating_add(tokens);
+        self
+    }
+
+    /// Nonempty buckets as (lifetime in seconds, tokens). An unknown lifetime
+    /// has no duration. Use [Usage::cache_write] to check completeness.
+    pub fn by_ttl(&self) -> impl Iterator<Item = (Option<u32>, u64)> {
+        [
+            (Some(300), self.five_minutes),
+            (Some(1800), self.thirty_minutes),
+            (Some(3600), self.one_hour),
+            (Some(43_200), self.twelve_hours),
+            (None, self.unclassified),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n != 0)
+    }
+
+    /// All known writes, including those without lifetime information.
+    pub fn total(&self) -> u64 {
+        self.five_minutes
+            .saturating_add(self.thirty_minutes)
+            .saturating_add(self.one_hour)
+            .saturating_add(self.twelve_hours)
+            .saturating_add(self.unclassified)
+    }
+
+    fn add(&mut self, other: Self) {
+        self.five_minutes = self.five_minutes.saturating_add(other.five_minutes);
+        self.thirty_minutes = self.thirty_minutes.saturating_add(other.thirty_minutes);
+        self.one_hour = self.one_hour.saturating_add(other.one_hour);
+        self.twelve_hours = self.twelve_hours.saturating_add(other.twelve_hours);
+        self.unclassified = self.unclassified.saturating_add(other.unclassified);
+    }
+}
+
+/// Tokens a request used. Cache reads and writes are disjoint subsets of the
+/// input. Totals retain known counts even if one contributing call omitted them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Usage {
-    /// Input tokens.
+    /// Input tokens, including cache reads and writes.
     pub input_tokens: u64,
     /// Output tokens. Includes `reasoning_tokens`.
     pub output_tokens: u64,
     /// Output tokens spent thinking.
     pub reasoning_tokens: u64,
-    /// The part of `input_tokens` the provider read from its cache.
+    /// Known cache reads. Use [Self::cache_read] to distinguish missing from zero.
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub source: UsageSource,
+    /// Known cache writes. Use [Self::cache_write] to test completeness.
+    #[serde(default)]
+    pub cache_writes: CacheWrites,
+    #[serde(default)]
+    read_reported: bool,
+    #[serde(default)]
+    write_reported: bool,
 }
 
 impl Usage {
-    /// What a request used: its input and output tokens; none spent thinking, none read from
-    /// a cache.
+    /// Provider-reported input and output, with no reported cache breakdown yet.
     #[must_use]
     pub fn new(input_tokens: u64, output_tokens: u64) -> Self {
         Self {
             input_tokens,
             output_tokens,
-            reasoning_tokens: 0,
-            cached_tokens: 0,
+            source: UsageSource::Provider,
+            ..Self::default()
         }
+    }
+
+    /// Mark counts calculated locally in the absence of provider usage.
+    #[must_use]
+    pub fn estimated(mut self) -> Self {
+        self.source = UsageSource::Estimated;
+        self
     }
 
     /// Output tokens spent thinking (a part of `output_tokens`).
@@ -454,19 +544,65 @@ impl Usage {
         self
     }
 
-    /// The part of `input_tokens` the provider read from its cache.
+    /// Set the reported cache reads. An explicit zero is a cache miss.
     #[must_use]
     pub fn cached_tokens(mut self, tokens: u64) -> Self {
         self.cached_tokens = tokens;
+        self.read_reported = true;
         self
     }
 
-    /// Adds another request's usage to this one.
+    /// Set the reported total when no lifetime breakdown is available.
+    #[must_use]
+    pub fn cache_write_tokens(self, tokens: u64) -> Self {
+        self.cache_writes(CacheWrites::default().with(None, tokens))
+    }
+
+    /// Set the reported cache writes, grouped by lifetime.
+    #[must_use]
+    pub fn cache_writes(mut self, writes: CacheWrites) -> Self {
+        self.cache_writes = writes;
+        self.write_reported = true;
+        self
+    }
+
+    /// Total cache reads, if every contributing call reported them.
+    pub fn cache_read(&self) -> Option<u64> {
+        self.read_reported.then_some(self.cached_tokens)
+    }
+
+    /// Total cache writes, if every contributing call reported them.
+    pub fn cache_write(&self) -> Option<u64> {
+        self.write_reported.then(|| self.cache_writes.total())
+    }
+
+    /// Input outside the cache, if the counts are complete and consistent.
+    pub fn uncached_input(&self) -> Option<u64> {
+        self.input_tokens
+            .checked_sub(self.cache_read()?)?
+            .checked_sub(self.cache_write()?)
+    }
+
+    /// Adds another request's usage to this one. An empty accumulator contributes
+    /// neither an estimate nor a missing observation.
     pub fn add(&mut self, other: Usage) {
+        if other == Self::default() {
+            return;
+        }
+        if *self == Self::default() {
+            *self = other;
+            return;
+        }
+        if self.source != other.source {
+            self.source = UsageSource::Mixed;
+        }
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.cache_writes.add(other.cache_writes);
+        self.read_reported &= other.read_reported;
+        self.write_reported &= other.write_reported;
     }
 }
 
@@ -1000,6 +1136,55 @@ mod tests {
     }
 
     #[test]
+    fn usage_preserves_evidence_without_inventing_totals() {
+        let mut total = Usage::default();
+        let miss = Usage::new(100, 20).cached_tokens(0).cache_write_tokens(0);
+        total.add(miss);
+        total.add(Usage::default());
+        assert_eq!(total, miss);
+        assert_eq!(total.uncached_input(), Some(100));
+        let writes = CacheWrites::default()
+            .with(Some(300), 20)
+            .with(Some(43_200), 30)
+            .with(Some(10), 1);
+        total.add(Usage::new(100, 10).cached_tokens(25).cache_writes(writes));
+        assert_eq!(total.cache_write(), Some(51));
+        assert_eq!(total.cache_read(), Some(25));
+        assert_eq!(total.uncached_input(), Some(124));
+        assert_eq!(total.cache_writes.unclassified, 1);
+        assert_eq!(total.source, UsageSource::Provider);
+        total.add(Usage::new(2, 1).estimated());
+        assert_eq!(total.source, UsageSource::Mixed);
+        assert_eq!(total.cached_tokens, 25);
+        assert_eq!(total.cache_writes, writes);
+        assert_eq!(
+            (
+                total.cache_write(),
+                total.cache_read(),
+                total.uncached_input()
+            ),
+            (None, None, None)
+        );
+        let encoded = serde_json::to_vec(&total).unwrap();
+        assert_eq!(serde_json::from_slice::<Usage>(&encoded).unwrap(), total);
+    }
+
+    #[test]
+    fn inconsistent_or_oversized_cache_counts_do_not_wrap() {
+        let mut usage = Usage::new(10, 1).cached_tokens(8).cache_write_tokens(3);
+        assert_eq!(usage.uncached_input(), None);
+        usage.add(
+            Usage::new(u64::MAX, 0).cached_tokens(0).cache_writes(
+                CacheWrites::default()
+                    .with(Some(1800), u64::MAX)
+                    .with(Some(1800), 1),
+            ),
+        );
+        assert_eq!(usage.cache_write(), Some(u64::MAX));
+        assert_eq!(usage.uncached_input(), None);
+    }
+
+    #[test]
     fn usage_and_a_tool_call_built_with_new_equal_the_literal() {
         assert_eq!(
             Usage::new(100, 40).reasoning_tokens(10).cached_tokens(60),
@@ -1008,6 +1193,9 @@ mod tests {
                 output_tokens: 40,
                 reasoning_tokens: 10,
                 cached_tokens: 60,
+                read_reported: true,
+                source: UsageSource::Provider,
+                ..Usage::default()
             }
         );
         assert_eq!(

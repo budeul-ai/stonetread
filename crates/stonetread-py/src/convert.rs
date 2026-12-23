@@ -745,6 +745,14 @@ pub(crate) fn usage_to_py<'py>(py: Python<'py>, usage: &Usage) -> PyResult<Bound
         .set("output_tokens", usage.output_tokens)?
         .set("reasoning_tokens", usage.reasoning_tokens)?
         .set("cached_tokens", usage.cached_tokens)?
+        .set("source", serialized(py, &usage.source)?)?
+        .set("cache_read_tokens", usage.cache_read())?
+        .set("cache_write_tokens", usage.cache_write())?
+        .set("uncached_input_tokens", usage.uncached_input())?
+        .set(
+            "cache_writes_by_ttl",
+            PyTuple::new(py, usage.cache_writes.by_ttl().collect::<Vec<_>>())?,
+        )?
         .build("Usage")
 }
 

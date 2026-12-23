@@ -2746,28 +2746,23 @@ mod tests {
 
     #[test]
     fn run_totals_round_trip_through_json_in_their_stored_shape() {
-        let totals = RunTotals {
-            steps: 3,
-            usage: Usage {
-                input_tokens: 10,
-                output_tokens: 5,
-                reasoning_tokens: 2,
-                cached_tokens: 1,
+        let legacy = serde_json::json!({
+            "steps": 3,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "reasoning_tokens": 2,
+                "cached_tokens": 1,
             },
-        };
+        });
+        let totals: RunTotals = serde_json::from_value(legacy).unwrap();
+        assert_eq!(totals.steps, 3);
+        let usage = totals.usage;
+        assert_eq!((usage.input_tokens, usage.output_tokens), (10, 5));
+        assert_eq!((usage.reasoning_tokens, usage.cached_tokens), (2, 1));
+        assert_eq!(usage.source, crate::model::UsageSource::Unknown);
+        assert_eq!((usage.cache_read(), usage.cache_write()), (None, None));
         let json = serde_json::to_value(totals).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "steps": 3,
-                "usage": {
-                    "input_tokens": 10,
-                    "output_tokens": 5,
-                    "reasoning_tokens": 2,
-                    "cached_tokens": 1,
-                },
-            })
-        );
         assert_eq!(serde_json::from_value::<RunTotals>(json).unwrap(), totals);
     }
 

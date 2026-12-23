@@ -2,6 +2,7 @@
 
 ## Unreleased · 0.2.0
 
+- Distinguish reported, estimated and historical usage in Rust and Python. Read optional cache totals and retention buckets without counting alternate spellings twice. Existing JSON records and the four positional Python fields remain readable. [Accounting guide](docs/components/model-provider.mdx#cache-usage)
 - Map mixed text and media input in its original order with `agui::media::map_content`. The application supplies the media policy. Publish a tool call's state and execution time with `agui::ToolActivity`, and restore A2UI surfaces at their place in a conversation with `a2ui::surface_positions`.
 - Use the native Gemini Developer API from Rust or Python with `gemini()` and a `gemini:<model-id>` agent. Stream text, call functions and resume after approval. Signed function turns stay in the model call record. [Provider guide](docs/components/model-provider.mdx#gemini)
 - Enable independent tasks for catalog or resolver agents with Rust `task_lead` or Python `task_leads`. When both a question and its public reply are in view, the model sees the recipient even if replies finished out of order.

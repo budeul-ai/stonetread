@@ -173,19 +173,19 @@ struct Counts {
     #[serde(rename = "thoughtsTokenCount")]
     thoughts: u64,
     #[serde(rename = "cachedContentTokenCount")]
-    cached: u64,
+    cached: Option<u64>,
     #[serde(rename = "toolUsePromptTokenCount")]
     tool_inputs: u64,
 }
 
 impl From<Counts> for Usage {
     fn from(c: Counts) -> Usage {
-        Usage::new(
+        let usage = Usage::new(
             c.prompt.saturating_add(c.tool_inputs),
             c.candidates.saturating_add(c.thoughts),
         )
-        .cached_tokens(c.cached)
-        .reasoning_tokens(c.thoughts)
+        .reasoning_tokens(c.thoughts);
+        c.cached.map_or(usage, |n| usage.cached_tokens(n))
     }
 }
 
