@@ -44,6 +44,7 @@ jobs:
         run: |
           python3 scripts/release/verify.py manifest
           python3 -m unittest discover -s scripts/release
+          python3 scripts/release/notices.py
           rustfmt --edition 2024 --check scripts/release/consumer.rs
           shellcheck scripts/release/*.sh
       # `cargo lint` and `cargo t` leave stonetread-py out (.cargo/config.toml).

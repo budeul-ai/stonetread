@@ -8,10 +8,12 @@ from pathlib import Path
 
 # These crates omit the repository license from their .crate. Each text is
 # LICENSE at the revision recorded by Cargo in the package's .cargo_vcs_info.json.
+JSONSCHEMA = ("jsonschema", "0399b89fe0145d6be90492f513d6319b44d479bf")
 UPSTREAM = {
     "async-openai": ("async-openai", "e4daebb3ef3f4b89df9fbab5fb319bff077dcfce"),
-    "jsonschema-regex": ("jsonschema", "0e82636fde8b2afb5e712ede6c261166ea10fc17"),
-    "jsonschema-value": ("jsonschema", "0e82636fde8b2afb5e712ede6c261166ea10fc17"),
+    "jsonschema-graph": JSONSCHEMA,
+    "jsonschema-regex": JSONSCHEMA,
+    "jsonschema-value": JSONSCHEMA,
     "uuid-simd": ("simd", "d74c030d9dc4f3cae02146d1f497ff62726ef09a"),
     "vsimd": ("simd", "d74c030d9dc4f3cae02146d1f497ff62726ef09a"),
 }
