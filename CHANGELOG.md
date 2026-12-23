@@ -2,6 +2,7 @@
 
 ## 0.2.0
 
+- Return pending client tool IDs when the last blocking approval is resolved. Retrying a queued request replays the original outcome, even after the client has submitted its result.
 - Rebuild model input for each dispatched question using saved run associations, including after approval and compaction. Later queued questions stay out of the current turn. A custom store can override `Store::dispatch_links` to avoid listing every run in a thread. [Dispatch](docs/design/multi-agent.md)
 - Replay pending interruptions at the boundary of the accepted request. Answered, declined and expired cards close without disclosing another requester's questions. Built-in stores persist this boundary in the existing receipt. Custom stores that omit `Store::response_boundary` keep the previous replay behavior. [AG-UI output](docs/design/output.md)
 - Hand a team command that lost its worker lease back to recovery. A lease renewal racing the failed reservation can no longer turn that interruption into a permanent failure.

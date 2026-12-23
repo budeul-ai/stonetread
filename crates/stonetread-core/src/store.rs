@@ -878,7 +878,8 @@ pub struct SubagentResult {
 pub struct ResponseBoundary {
     /// The last committed event when this wire request was first accepted.
     pub through_seq: u64,
-    /// The approval, retry and input questions open at that instant.
+    /// Blocking questions for this caller at admission, including client tools.
+    /// Only approvals, retries and inputs become interrupt cards on the wire.
     pub interrupts: Vec<QuestionId>,
     /// Agents blocked by a different requester's card. Its ID and body stay private.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2475,7 +2476,7 @@ pub trait Store: Send + Sync + 'static {
         })
     }
 
-    /// The open interrupts and event boundary captured atomically with a wire request.
+    /// The open caller questions and event boundary captured atomically with a wire request.
     /// An older receipt or a store without this read keeps the original execution replay.
     fn response_boundary<'a>(
         &'a self,

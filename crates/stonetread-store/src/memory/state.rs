@@ -473,6 +473,14 @@ impl ScopeRows {
             .any(|question| question.blocking && question.run_id == *run_id)
     }
 
+    /// A POST can also be blocked by a tool result still owed by the client.
+    pub(super) fn response_questions(&self) -> Vec<stonetread_core::PendingQuestion> {
+        self.pending()
+            .filter(|q| q.blocking && q.kind != QuestionKind::Subagent)
+            .map(QuestionRecord::to_pending)
+            .collect()
+    }
+
     /// Pending blocking approvals, inputs and retries: the thread's open interrupts.
     pub(super) fn open_interrupts(&self) -> Vec<Interrupt> {
         self.pending()
