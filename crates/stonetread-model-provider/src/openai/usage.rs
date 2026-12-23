@@ -4,7 +4,7 @@ use serde::Deserialize;
 use stonetread_core::model::{CacheWrites, Usage};
 
 /// Deserialize the usage object in a Chat Completions or Responses event, then
-/// convert it to [Usage]. This lets custom transports share the streaming adapters'
+/// convert it to [`Usage`]. This lets custom transports share the streaming adapters'
 /// accounting. Input counts must already include cache reads and writes.
 #[derive(Debug, Deserialize)]
 pub struct OpenAiUsage {

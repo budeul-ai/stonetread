@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased · 0.2.0
+## 0.2.0
+
+- Rebuild model input for each dispatched question using saved run associations, including after approval and compaction. Later queued questions stay out of the current turn. A custom store can override `Store::dispatch_links` to avoid listing every run in a thread. [Dispatch](docs/design/multi-agent.md)
+- Replay pending interruptions at the boundary of the accepted request. Answered, declined and expired cards close without disclosing another requester's questions. Built-in stores persist this boundary in the existing receipt. Custom stores that omit `Store::response_boundary` keep the previous replay behavior. [AG-UI output](docs/design/output.md)
+- Hand a team command that lost its worker lease back to recovery. A lease renewal racing the failed reservation can no longer turn that interruption into a permanent failure.
 
 - Distinguish reported, estimated and historical usage in Rust and Python. Read optional cache totals and retention buckets without counting alternate spellings twice. Existing JSON records and the four positional Python fields remain readable. [Accounting guide](docs/components/model-provider.mdx#cache-usage)
 - Map mixed text and media input in its original order with `agui::media::map_content`. The application supplies the media policy. Publish a tool call's state and execution time with `agui::ToolActivity`, and restore A2UI surfaces at their place in a conversation with `a2ui::surface_positions`.

@@ -463,7 +463,7 @@ impl CacheWrites {
     }
 
     /// Nonempty buckets as (lifetime in seconds, tokens). An unknown lifetime
-    /// has no duration. Use [Usage::cache_write] to check completeness.
+    /// has no duration. Use [`Usage::cache_write`] to check completeness.
     pub fn by_ttl(&self) -> impl Iterator<Item = (Option<u32>, u64)> {
         [
             (Some(300), self.five_minutes),
@@ -477,6 +477,7 @@ impl CacheWrites {
     }
 
     /// All known writes, including those without lifetime information.
+    #[must_use]
     pub fn total(&self) -> u64 {
         self.five_minutes
             .saturating_add(self.thirty_minutes)
@@ -505,11 +506,11 @@ pub struct Usage {
     pub output_tokens: u64,
     /// Output tokens spent thinking.
     pub reasoning_tokens: u64,
-    /// Known cache reads. Use [Self::cache_read] to distinguish missing from zero.
+    /// Known cache reads. Use [`Self::cache_read`] to distinguish missing from zero.
     pub cached_tokens: u64,
     #[serde(default)]
     pub source: UsageSource,
-    /// Known cache writes. Use [Self::cache_write] to test completeness.
+    /// Known cache writes. Use [`Self::cache_write`] to test completeness.
     #[serde(default)]
     pub cache_writes: CacheWrites,
     #[serde(default)]
@@ -567,16 +568,19 @@ impl Usage {
     }
 
     /// Total cache reads, if every contributing call reported them.
+    #[must_use]
     pub fn cache_read(&self) -> Option<u64> {
         self.read_reported.then_some(self.cached_tokens)
     }
 
     /// Total cache writes, if every contributing call reported them.
+    #[must_use]
     pub fn cache_write(&self) -> Option<u64> {
         self.write_reported.then(|| self.cache_writes.total())
     }
 
     /// Input outside the cache, if the counts are complete and consistent.
+    #[must_use]
     pub fn uncached_input(&self) -> Option<u64> {
         self.input_tokens
             .checked_sub(self.cache_read()?)?
