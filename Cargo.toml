@@ -14,7 +14,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -24,14 +24,14 @@ publish = ["crates-io"]
 
 [workspace.dependencies]
 # ---- internal ----
-stonetread = { path = "crates/stonetread", version = "=0.2.0" }
-stonetread-core = { path = "crates/stonetread-core", version = "=0.2.0" }
-stonetread-macros = { path = "crates/stonetread-macros", version = "=0.2.0" }
-stonetread-mcp = { path = "crates/stonetread-mcp", version = "=0.2.0" }
-stonetread-model-provider = { path = "crates/stonetread-model-provider", version = "=0.2.0" }
-stonetread-engine = { path = "crates/stonetread-engine", version = "=0.2.0" }
-stonetread-store = { path = "crates/stonetread-store", version = "=0.2.0" }
-stonetread-agui = { path = "crates/stonetread-agui", version = "=0.2.0" }
+stonetread = { path = "crates/stonetread", version = "=0.2.1" }
+stonetread-core = { path = "crates/stonetread-core", version = "=0.2.1" }
+stonetread-macros = { path = "crates/stonetread-macros", version = "=0.2.1" }
+stonetread-mcp = { path = "crates/stonetread-mcp", version = "=0.2.1" }
+stonetread-model-provider = { path = "crates/stonetread-model-provider", version = "=0.2.1" }
+stonetread-engine = { path = "crates/stonetread-engine", version = "=0.2.1" }
+stonetread-store = { path = "crates/stonetread-store", version = "=0.2.1" }
+stonetread-agui = { path = "crates/stonetread-agui", version = "=0.2.1" }
 
 # ---- protocol ----
 ag-ui-a2ui = { version = "=1.0.0-alpha.4", features = ["ag-ui"] }
