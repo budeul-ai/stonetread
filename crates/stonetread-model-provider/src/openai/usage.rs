@@ -41,20 +41,24 @@ struct OutputDetails {
 
 #[derive(Debug, Deserialize)]
 struct Lifetimes {
-    ephemeral_5m_input_tokens: Option<u64>,
-    ttl_30m_tokens: Option<u64>,
-    ephemeral_1h_input_tokens: Option<u64>,
-    ttl_12h_tokens: Option<u64>,
+    #[serde(rename = "ephemeral_5m_input_tokens")]
+    five_minutes: Option<u64>,
+    #[serde(rename = "ttl_30m_tokens")]
+    thirty_minutes: Option<u64>,
+    #[serde(rename = "ephemeral_1h_input_tokens")]
+    one_hour: Option<u64>,
+    #[serde(rename = "ttl_12h_tokens")]
+    twelve_hours: Option<u64>,
 }
 
 impl Lifetimes {
     fn counts(self) -> Option<CacheWrites> {
         let mut writes = None;
         for (ttl, count) in [
-            (300, self.ephemeral_5m_input_tokens),
-            (1800, self.ttl_30m_tokens),
-            (3600, self.ephemeral_1h_input_tokens),
-            (43_200, self.ttl_12h_tokens),
+            (300, self.five_minutes),
+            (1800, self.thirty_minutes),
+            (3600, self.one_hour),
+            (43_200, self.twelve_hours),
         ] {
             if let Some(n) = count {
                 writes = Some(

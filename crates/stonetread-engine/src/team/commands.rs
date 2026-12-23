@@ -501,9 +501,9 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
         }
         // The lease may already have been renewed since the failed write. Older
         // stores do not mark this error, so also check the current store clock.
-        if std::error::Error::source(error)
-            .is_some_and(|cause| cause.is::<stonetread_core::store::ExpiredTeamLease>())
-        {
+        if std::error::Error::source(error).is_some_and(
+            <dyn std::error::Error + 'static>::is::<stonetread_core::store::ExpiredTeamLease>,
+        ) {
             return Err(Exit::Lost);
         }
         let now = read(|| live.store().now()).await?;

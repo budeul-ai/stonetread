@@ -539,7 +539,7 @@ fn spawn_body(
     let supervisor = inner.queue.supervisors.spawn(async move {
         let end = body.await;
         // Shutdown must still be able to abort the supervisor during a stuck finish or drain.
-        ended(&supervising, &key, &port, &signals, end, place).await;
+        Box::pin(ended(&supervising, &key, &port, &signals, end, place)).await;
         let mut bodies = supervising.queue.bodies();
         if bodies
             .get(&key.0)
