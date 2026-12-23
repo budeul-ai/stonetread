@@ -717,9 +717,13 @@ card_test!(partial_card, one_of_two_expired);
 card_test!(private_card, other_requester);
 
 async fn client_opening(rt: &Runtime) -> Vec<serde_json::Value> {
+    client_post(rt, "first").await
+}
+
+async fn client_post(rt: &Runtime, run: &str) -> Vec<serde_json::Value> {
     post_with_tools(
         rt,
-        "first",
+        run,
         json!([{"role":"user","id":"m1","content":"read"}]),
         json!([]),
         "sam",
@@ -874,3 +878,42 @@ card_test!(approval_then_client, partial_response, FirstReply::Approval);
 card_test!(client_then_approval, partial_response, FirstReply::Client);
 card_test!(two_approvals, partial_response, FirstReply::OneOfTwo);
 card_test!(expiry_then_client, partial_response, FirstReply::Expired);
+
+/// A fresh request echoing a closed client call should include the already
+/// committed answer. Redelivering the first POST still stops at the original call.
+async fn client_reconnected(
+    store: std::sync::Arc<dyn stonetread::Store>,
+    clock: stonetread::ClockOffset,
+) {
+    let model = ScriptedProvider::new()
+        .then_call("screen", json!({}))
+        .then_text("continued");
+    let rt = Runtime::builder()
+        .store(store)
+        .clock(clock)
+        .model_provider(model.clone())
+        .agent(scripted_agent("assistant", vec![]))
+        .build()
+        .await
+        .unwrap();
+    let first = client_opening(&rt).await;
+    let id = first.last().unwrap()["outcome"]["pendingToolCallIds"][0]
+        .as_str()
+        .unwrap();
+    let pending = client_post(&rt, "before").await;
+    assert_eq!(pending.last().unwrap()["outcome"], pending_call(id));
+    let done = card_post(&rt, "result", client_result(id), json!([])).await;
+    assert!(done.iter().any(|e| e["delta"] == "continued"));
+    let replay = client_post(&rt, "reconnect").await;
+    assert!(
+        replay.iter().any(|e| e["delta"] == "continued"),
+        "{replay:?}"
+    );
+    assert_eq!(replay.last().unwrap()["outcome"], json!({"type":"success"}));
+    assert_eq!(client_opening(&rt).await, first);
+    assert_eq!(client_post(&rt, "before").await, pending);
+    assert_eq!(client_post(&rt, "reconnect").await, replay);
+    rt.shutdown().await;
+    model.assert_done();
+}
+card_test!(client_reconnect, client_reconnected);
