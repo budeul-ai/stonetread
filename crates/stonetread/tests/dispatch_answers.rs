@@ -16,9 +16,9 @@ use stonetread_store::testing::TestDatabase;
 async fn dispatch_answers_keep_the_approved_call_and_its_failure_together() -> stonetread::Result<()>
 {
     tokio::time::timeout(Duration::from_secs(30), async {
-        check(Arc::new(MemoryStore::new())).await?;
+        Box::pin(check(Arc::new(MemoryStore::new()))).await?;
         if let Some(db) = TestDatabase::create("st_dispatch_answers").await {
-            check(Arc::new(db.store())).await?;
+            Box::pin(check(Arc::new(db.store()))).await?;
         }
         Ok(())
     })
