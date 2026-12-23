@@ -1,7 +1,7 @@
 """Python runtime, run handles, and event subscriptions.
 
 Run operations are coroutines, so `asyncio.create_task(runtime.run(..))` works.
-`subscribe`, `sse` and `watch` schedule registration and return async iterators.
+`subscribe`, `subscribe_task`, `sse` and `watch` schedule registration and return async iterators.
 """
 
 from __future__ import annotations
@@ -880,6 +880,22 @@ class Runtime:
     async def tasks(self, thread: str) -> list[TaskSnapshot]:
         """Read the tasks and subtasks in a conversation the application has authorized."""
         return await self._rt().tasks(thread)
+
+    def subscribe_task(
+        self, thread: str, task_id: str, *, by: str, after: int | None = None,
+    ) -> Stream[Frame]:
+        """Follow one requester's private task events across turns.
+
+        Authenticate by and authorize the conversation first. Replays retained frames by
+        default. Resume with the last applied frame's seq for that task. An expired or
+        future cursor raises InvalidArgumentError. Inspect task_usage for the final status.
+        Frames can contain private reasoning and tool payloads. Filter before displaying.
+        Closing this stream leaves the task running.
+        """
+        native = self._rt()
+        self._check_streams()
+        source, opening = native.subscribe_task(thread, task_id, by, after)
+        return Stream(source.next_frame, source.close, opening)
 
     async def watch_tasks(self, thread: str, *, by: str) -> AsyncGenerator[list[TaskSnapshot], None]:
         """Yield the requester's current tasks, then changed snapshots.

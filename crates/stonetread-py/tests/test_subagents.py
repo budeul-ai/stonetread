@@ -324,3 +324,63 @@ async def test_cancelling_task_watch_closes_only_the_generator() -> None:
             pause.release()
         assert (await task.wait()).result == "Done."
     model.assert_done()
+
+
+async def task_events(writer: MemoryStore | MysqlStore, reader: MemoryStore | MysqlStore) -> None:
+    pause = Pause()
+    model = ScriptedProvider([Reply(Text("Draft"), in_pieces=2).pause_after(1, pause), Text("Revised")])
+
+    def runtime(store: MemoryStore | MysqlStore) -> Runtime:
+        return Runtime(
+            store=store, agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
+            model_providers=[model], flush_interval=0.003, handle_signals=False,
+        )
+
+    async with asyncio.timeout(30), runtime(writer) as rt, runtime(reader) as observer:
+        task = await rt.start_task("room", "lead", "Review.", by="user:sam", request_id="one")
+        try:
+            await pause.entered()
+            for thread, task_id, owner in [
+                ("room", task.id, "user:pat"), ("other", task.id, "user:sam"), ("room", "unknown", "user:sam"),
+            ]:
+                with pytest.raises(InvalidArgumentError, match="unknown task"):
+                    await observer.subscribe_task(thread, task_id, by=owner).open()
+            stream = await observer.subscribe_task("room", task.id, by="user:sam").open()
+            seen = []
+            async for part in stream:
+                seen.append(part)
+                if part.event["type"] == "TEXT_MESSAGE_CONTENT":
+                    break
+            assert seen[-1].event["delta"] == "Dr"
+            await stream.aclose()
+            resume = await observer.subscribe_task("room", task.id, by="user:sam", after=seen[-1].seq).open()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(anext(resume), 0.04)
+            await task.steer("Revise.", by="user:sam", message_id="edit")
+        finally:
+            pause.release()
+        seen.extend([f async for f in resume])
+        assert "".join(f.event["delta"] for f in seen if f.event["type"] == "TEXT_MESSAGE_CONTENT") == "DraftRevised"
+        assert (await task.wait()).status == "completed"
+        assert [f async for f in rt.subscribe_task("room", task.id, by="user:sam")] == seen
+        assert [f async for f in rt.subscribe_task("room", task.id, by="user:sam", after=seen[-1].seq)] == []
+        with pytest.raises(InvalidArgumentError, match="invalid task cursor"):
+            await rt.subscribe_task("room", task.id, by="user:sam", after=2**64-1).open()
+        await rt.delete_thread("room")
+        with pytest.raises(ThreadDeletedError):
+            await rt.subscribe_task("room", task.id, by="user:sam").open()
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_private_replay_and_steering() -> None:
+    store = MemoryStore()
+    await task_events(store, store)
+
+
+@pytest.mark.mysql
+@pytest.mark.asyncio
+async def test_private_replay_and_steering_mysql(mysql_url: str) -> None:
+    writer = MysqlStore(mysql_url)
+    await writer.migrate()
+    await task_events(writer, MysqlStore(mysql_url))

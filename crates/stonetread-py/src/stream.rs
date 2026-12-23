@@ -136,6 +136,25 @@ impl ResponseSubscription {
         )?;
         Ok((Self { state }, opening))
     }
+
+    pub(crate) fn task(
+        py: Python<'_>,
+        facade: Arc<Facade>,
+        thread: ThreadId,
+        task_id: String,
+        by: Author,
+        after: Option<u64>,
+    ) -> PyResult<Opening<'_, Self>> {
+        let at = after.map_or_else(Subscribe::beginning, Subscribe::after);
+        let state = StreamState::new(None);
+        let opening = state.open(py, async move {
+            facade
+                .get()?
+                .subscribe_task(&thread, &task_id, &by, at)
+                .await
+        })?;
+        Ok((Self { state }, opening))
+    }
 }
 
 impl Drop for ResponseSubscription {

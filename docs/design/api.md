@@ -49,6 +49,8 @@
 | 진행 중인 작업에 지시 추가 | `task.steer(&user, message_id, text)` | `task.steer(text, by=user, message_id=message_id)` |
 | 현재 상태 조회 또는 종료 대기 | `task.snapshot()`, `task.wait()` | `task.snapshot()`, `task.wait()` |
 | 작업과 그 하위 작업 중지 | `task.cancel()` | `task.cancel()` |
+| 요청자별 작업 목록 구독 | `watch_tasks(&thread, &user)` | `watch_tasks(thread, by=user)` |
+| [한 작업의 비공개 이벤트 재생](collaboration.md#task-events) | `subscribe_task(&thread, task_id, &user, Subscribe::after(seq))` | `subscribe_task(thread, task_id, by=user, after=seq)` |
 | 작업별 실행 ID와 사용량 조회 | `task_usage(&thread, task_id, &user)` | `task_usage(thread, task_id, by=user)` |
 
 ### 외부 메시지 재전송

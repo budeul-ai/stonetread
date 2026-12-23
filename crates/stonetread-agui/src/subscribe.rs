@@ -3,6 +3,8 @@
 
 #[path = "response.rs"]
 mod response;
+#[path = "task_events.rs"]
+mod task_events;
 
 use std::future::Future;
 use std::pin::Pin;
