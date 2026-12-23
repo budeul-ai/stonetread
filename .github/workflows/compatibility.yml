@@ -37,8 +37,8 @@ jobs:
           fi
           echo "Compatibility baseline: $ref"
           base_version=$(git show "$ref:Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
-          if [[ $base_version == 0.1.* && $version == 0.2.0 ]]; then
-            echo 'TRANSITION_02=true' >> "$GITHUB_ENV"
+          if [[ $base_version == 0.2.* && $version == 0.3.0 ]]; then
+            echo 'TRANSITION_03=true' >> "$GITHUB_ENV"
           fi
           mkdir "$RUNNER_TEMP/baseline"
           git archive "$ref" | tar -x -C "$RUNNER_TEMP/baseline"
@@ -56,9 +56,9 @@ jobs:
         run: |
           args=(--all-features --baseline-root "$RUNNER_TEMP/baseline")
           exclude=(--exclude stonetread-py)
-          # Only the documented 0.1 -> 0.2 core and AG-UI changes need a breaking bump.
-          # Keep patch checks for every other crate and all subsequent 0.2 changes.
-          if [[ ${TRANSITION_02:-} == true ]]; then
+          # The 0.3 transition changes the public approval records and response API.
+          # Keep patch checks for every other crate and all subsequent 0.3 changes.
+          if [[ ${TRANSITION_03:-} == true ]]; then
             cargo semver-checks -p stonetread-agui -p stonetread-core "${args[@]}"
             exclude+=(--exclude stonetread-agui --exclude stonetread-core)
           fi
