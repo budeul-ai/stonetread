@@ -26,6 +26,22 @@ pub(super) fn proof(input: &ThreadInput) -> Result<Option<String>> {
         return Err(mixed_input());
     }
     Ok(input.submission.as_ref().map(|s| {
+        // Authentication supplies the sender. A refreshed display name does
+        // not change what was submitted over the wire.
+        let history: Vec<_> = input
+            .messages
+            .iter()
+            .map(|m| {
+                (
+                    &m.id,
+                    &m.role,
+                    &m.for_agent,
+                    &m.content,
+                    &m.question_id,
+                    &m.metadata,
+                )
+            })
+            .collect();
         fingerprint(serde_json::json!([
             run,
             s.user_ids,
@@ -33,7 +49,7 @@ pub(super) fn proof(input: &ThreadInput) -> Result<Option<String>> {
             s.answers,
             s.tools,
             s.last_tool,
-            input.messages,
+            history,
             input.client_tools,
         ]))
     }))
@@ -64,20 +80,20 @@ impl ResponseInput {
         child: &RunRef,
     ) -> Result<ThreadInput> {
         if let Some((_, offered)) = &self.tracked {
-            if let Some(id) = offered.all.answers.keys().find(|id| {
-                !input
-                    .answers
-                    .iter()
-                    .any(|a| a.question_id.as_str() == id.as_str())
-            }) {
-                return Err(Error::question_not_pending(&QuestionId::from(id.clone())));
+            let pending: std::collections::BTreeMap<_, _> = input
+                .answers
+                .iter()
+                .map(|a| (a.question_id.as_str(), a))
+                .collect();
+            for (id, digest) in &offered.all.answers {
+                let Some(answer) = pending.get(id.as_str()) else {
+                    return Err(Error::question_not_pending(&QuestionId::from(id.clone())));
+                };
+                if fingerprint(answer.to_stored()) != *digest {
+                    return Err(conflict());
+                }
             }
-            if input.answers.len() != offered.all.answers.len()
-                || input.answers.iter().any(|a| {
-                    offered.all.answers.get(a.question_id.as_str())
-                        != Some(&fingerprint(a.to_stored()))
-                })
-            {
+            if input.answers.len() != offered.all.answers.len() {
                 return Err(conflict());
             }
         }
@@ -186,17 +202,20 @@ pub(crate) fn bind_end(
 /// selected run's current open IDs while both journals are locked. A stale
 /// candidate must not turn a fresh request into a replay of a closed card.
 pub(crate) fn check_pending<'a>(
+    scope: &ExecutionScope,
     child: &RunRef,
     end: &ResponseEnd,
     now: time::UtcDateTime,
     questions: impl Iterator<Item = &'a stonetread_core::QuestionRecord>,
 ) -> Result<()> {
+    let thread = scope.validate_conversation()?;
     let pending = questions
         .filter(|q| {
             q.run_id == child.run_id
                 && q.status == stonetread_core::QuestionStatus::Pending
-                && q.gates_call
-                && q.is_interrupt()
+                && q.scope == child.scope
+                && q.body.origin.subagent.is_some()
+                && crate::checks::delegated_question(q, thread)
                 && q.expires_at.is_none_or(|at| at > now)
         })
         .map(|q| &q.question_id)

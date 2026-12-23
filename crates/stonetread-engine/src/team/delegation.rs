@@ -43,7 +43,12 @@ pub(crate) async fn configuration(
 ) -> Result<Configuration> {
     // Ordinary turns use the same revision read as the task role and source.
     let (row, team) = if run.continues.is_some() {
-        let (row, team, _) = scheduler::current(inner, &link.root, true).await?;
+        let (row, team, _) = scheduler::current(
+            inner,
+            &link.root,
+            Some(scheduler::Observe::Carrying(&link.task, &run.run_id)),
+        )
+        .await?;
         (row, team)
     } else {
         let row = load(inner, &link.root).await?;

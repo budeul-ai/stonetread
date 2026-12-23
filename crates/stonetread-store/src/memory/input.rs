@@ -12,6 +12,7 @@ use time::UtcDateTime;
 use super::request::refuse_closed;
 use super::rules::{pick_carrier, pick_reader, restart_client_tool_clock};
 use super::state::{GrantPut, Tx, World, id_only, later, message_key};
+use crate::checks::WaitCheck;
 use crate::rules::{
     Answering, Taken, answered_call, check_subagent_result, judge_answer, no_subagent_call,
     question_message, refuse_client_result, remembered, result_answer, result_id_taken,
@@ -23,6 +24,7 @@ pub(super) fn still_waiting(
     world: &World,
     now: UtcDateTime,
     run: &stonetread_core::RunRecord,
+    check: WaitCheck,
 ) -> bool {
     if let Some(parent) = &run.request.subagent_parent {
         return world
@@ -31,24 +33,44 @@ pub(super) fn still_waiting(
             .is_some_and(|state| state.rows.waits_for_child(parent, now));
     }
     if let Some(link) = &run.request.team {
-        return world.teams.get(&link.root).is_some_and(|team| {
-            team.active
-                && team.thread == link.thread
-                && crate::checks::task_waits(&team.state["jobs"][&link.task], link, run)
-        });
+        let Some(team) = world
+            .teams
+            .get(&link.root)
+            .filter(|team| team.active && team.thread == link.thread)
+        else {
+            return false;
+        };
+        let mut id = link.task.as_str();
+        for _ in 0..=16 {
+            let job = &team.state["jobs"][id];
+            if !crate::checks::task_waits(job, id, link, run, check, now) {
+                return false;
+            }
+            if id == link.root {
+                return true;
+            }
+            let Some(parent) = job["view"]["parent_id"].as_str() else {
+                return false;
+            };
+            id = parent;
+        }
+        return false;
     }
     true
 }
 
-pub(super) fn check_answers(world: &World, now: UtcDateTime, input: &ThreadInput) -> Result<()> {
-    let Some(journal) = world.scopes.get(&input.scope) else {
+fn check_answers(world: &World, now: UtcDateTime, input: &ThreadInput) -> Result<()> {
+    if input.delegated.is_none() && input.scope.standalone_root().is_none() {
         return Ok(());
-    };
-    let Some(owner) = &journal.rows.parent else {
+    }
+    let journal = world.scopes.get(&input.scope);
+    let owner = journal.and_then(|s| s.rows.parent.as_ref());
+    crate::checks::private_answers(input, owner.is_some())?;
+    let (Some(journal), Some(owner)) = (journal, owner) else {
         return Ok(());
     };
     refuse_closed(world, owner)?;
-    let mut asking = input.delegated.as_ref().map(|r| &r.run_id);
+    let mut asking = None;
     for answer in &input.answers {
         let id = &answer.question_id;
         let question = journal
@@ -56,14 +78,13 @@ pub(super) fn check_answers(world: &World, now: UtcDateTime, input: &ThreadInput
             .question(id)
             .filter(|q| q.status == QuestionStatus::Pending && q.gates_call)
             .ok_or_else(|| Error::question_not_pending(id))?;
-        if asking.is_some_and(|run| *run != question.run_id) {
-            return Err(Error::invalid_argument("answers span delegated runs"));
+        if !crate::checks::first_private_answer(input, question, &mut asking)? {
+            continue;
         }
-        asking = Some(&question.run_id);
         let active = journal
             .rows
             .run(&question.run_id)
-            .is_some_and(|run| still_waiting(world, now, run));
+            .is_some_and(|run| still_waiting(world, now, run, WaitCheck::Commit));
         if !active {
             return Err(Error::question_not_pending(id));
         }

@@ -233,8 +233,11 @@ async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: 
     } else {
         let (status, detail) = turn_failure(run);
         team.stop(id, status, Some(detail));
-        // Only the descendants still need cancellation and accounting.
-        team.stops.remove(id);
+        // A carrier may have cancelled itself at the task guard before
+        // running the approved calls. Drain those on its asking run too.
+        if run.status != RunStatus::Cancelled || run.continues.is_none() {
+            team.stops.remove(id);
+        }
         Ok(())
     }
 }
@@ -255,6 +258,7 @@ async fn drain_stops(inner: &Inner, row: &TeamRecord, team: &mut Team) -> Result
                 .filter(|r| owns(row, job, r));
             if owned.as_ref().is_some_and(|r| {
                 r.status == RunStatus::Interrupted
+                    || (r.status == RunStatus::Cancelled && r.continues.is_some())
                     || (!r.status.is_finished() && r.cancel_requested_at.is_none())
             }) {
                 let outcome = inner
@@ -302,19 +306,44 @@ async fn drain_stops(inner: &Inner, row: &TeamRecord, team: &mut Team) -> Result
     Ok(())
 }
 
+/// A run may finish, receive its first answer, and be continued between
+/// sweeps. Either the answerer or the carrier can bring the tree up to date.
+pub(super) enum Observe<'a> {
+    Asking(&'a str, &'a stonetread_core::RunId),
+    Carrying(&'a str, &'a stonetread_core::RunId),
+}
+
+impl Observe<'_> {
+    fn needs_refresh(&self, team: &Team) -> bool {
+        match *self {
+            Self::Asking(task, current) => team.jobs.get(task).is_some_and(|job| {
+                &job.run == current
+                    && matches!(job.view.status, TaskStatus::Queued | TaskStatus::Running)
+            }),
+            Self::Carrying(task, next) => team
+                .jobs
+                .get(task)
+                .is_some_and(|job| !job.view.status.is_terminal() && &job.run != next),
+        }
+    }
+}
+
 /// Refresh an overdue tree before a command can expire a turn. A carrier
-/// starting before the scheduler passes force=true. No queued work starts
+/// may also need to adopt its predecessor's reservation. No queued work starts
 /// here: a concurrent cancellation must not admit another model call.
 pub(super) async fn current(
     inner: &Inner,
     root: &str,
-    force: bool,
+    observe: Option<Observe<'_>>,
 ) -> Result<(TeamRecord, Team, i64)> {
     for _ in 0..32 {
         let row = load(inner, root).await?;
         let mut team = decode(&row)?;
         let now = now_ms(inner).await?;
-        if !row.active || (!force && !team.due(now)) {
+        let refresh = observe
+            .as_ref()
+            .is_some_and(|event| event.needs_refresh(&team));
+        if !row.active || (!refresh && !team.due(now)) {
             return Ok((row, team, now));
         }
         let scope = ExecutionScope::from(&row.thread);

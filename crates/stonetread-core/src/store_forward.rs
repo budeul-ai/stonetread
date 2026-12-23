@@ -18,8 +18,10 @@ pub use time::UtcDateTime;
 /// An inherent impl can expose just the reads used by subscriptions, e.g.
 /// `forward_store_methods!((pub(crate) inner); subscription_reads, event_pages);`.
 /// The `reads` group includes `subscription_reads`.
-/// [`Store::team_store`](crate::Store::team_store) is outside these groups.
-/// Forward it explicitly if the wrapper should expose the inner store's team support.
+/// [`Store::team_store`](crate::Store::team_store) and
+/// [`Store::supports_delegated_approvals`](crate::Store::supports_delegated_approvals)
+/// are outside these groups. Forward them explicitly only when the wrapper
+/// supports all the corresponding reads and writes.
 #[macro_export]
 macro_rules! forward_store_methods {
     ($receiver:tt; $($group:ident),+ $(,)?) => {
@@ -54,7 +56,6 @@ macro_rules! forward_store_methods {
                 input: $crate::ThreadInput,
                 plan: $crate::EventPlan<'a>,
             ) -> $crate::StoreFuture<'a, $crate::InputOutcome>;
-            fn supports_delegated_approvals(&self) -> bool;
             fn finish_response<'a>(
                 &'a self,
                 scope: &'a $crate::ExecutionScope,

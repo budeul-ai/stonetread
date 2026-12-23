@@ -9,7 +9,7 @@ use stonetread_core::{
     QuestionRecord, QuestionStatus, Result, RunRef, ThreadId,
 };
 
-use super::{Engine, Inner, TaskHandle, TaskStatus, decode, invalid, load, root_of};
+use super::{Engine, Inner, TaskHandle, TaskStatus, invalid, question_team, root_of};
 use crate::handle::RunHandle;
 
 impl Engine {
@@ -24,19 +24,27 @@ impl Engine {
         self.inner.open()?;
         thread.validate()?;
         by.validate()?;
+        self.inner.ensure_not_closed(thread).await?;
         let store = &self.inner.store;
         let mut questions = store
             .questions(&QuestionQuery::new(thread).status(QuestionStatus::Pending))
             .await?;
         if store.supports_delegated_approvals() {
             let private = store.delegated_questions(thread, &[]).await?;
-            // A stop can close the parent's parked question before its
-            // cancellation reaches the private journal.
-            let parked: HashSet<_> = questions
-                .iter()
-                .filter(|q| q.kind == QuestionKind::Subagent)
-                .filter_map(|q| q.body.subagent.as_ref().map(|child| child.run_id.clone()))
-                .collect();
+            // A stop or timeout can end the parent's wait before the
+            // sweeper closes the parked question or cancels the child.
+            let mut parked = HashSet::new();
+            if private.iter().any(|q| q.body.origin.subagent.is_some()) {
+                let now = store.now().await?;
+                for q in &questions {
+                    if q.kind == QuestionKind::Subagent
+                        && q.expires_at.is_none_or(|end| end > now)
+                        && let Some(child) = &q.body.subagent
+                    {
+                        parked.insert(child.run_id.clone());
+                    }
+                }
+            }
             let mut teams = std::collections::HashMap::new();
             for q in private {
                 let origin = &q.body.origin;
@@ -50,14 +58,11 @@ impl Engine {
                     let team = match teams.entry(root.to_owned()) {
                         std::collections::hash_map::Entry::Occupied(team) => team.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            let Some(row) = super::storage(&self.inner)?
-                                .team(root)
-                                .await?
-                                .filter(|row| row.thread == *thread && row.active)
-                            else {
+                            let (row, team) = question_team(&self.inner, root).await?;
+                            if row.thread != *thread || !row.active {
                                 continue;
-                            };
-                            entry.insert(decode(&row)?)
+                            }
+                            entry.insert(team)
                         }
                     };
                     let Some(job) = team.jobs.get(id) else {
@@ -82,7 +87,9 @@ impl Engine {
             }
         }
         let visible = visible_questions(&self.inner, questions, by).await?;
-        self.inner.ensure_not_closed(thread).await?;
+        if !visible.is_empty() {
+            self.inner.ensure_not_closed(thread).await?;
+        }
         Ok(visible)
     }
 
@@ -177,11 +184,10 @@ impl TaskHandle {
         loop {
             self.inner.open()?;
             changed.mark_unchanged();
-            let row = load(&self.inner, root_of(&self.id)).await?;
+            let (row, team) = question_team(&self.inner, root_of(&self.id)).await?;
             if row.thread != self.thread {
                 return Err(invalid("unknown task"));
             }
-            let team = decode(&row)?;
             if team.job(&self.id)?.view.status.is_terminal() {
                 return Ok(None);
             }

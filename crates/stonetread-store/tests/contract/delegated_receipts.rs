@@ -8,7 +8,7 @@ use stonetread_core::{
 use super::Harness;
 use super::build::{
     AGENT, KIM, LEE, OTHER_AGENT, POD_1, Writer, approval, approval_remembering, ending_on, finish,
-    input, messages, new_run, quiet, said, start, start_by, subagent, thread,
+    input, messages, new_run, none, quiet, said, start, start_by, subagent, thread,
 };
 
 fn open() -> ThreadInput {
@@ -123,7 +123,7 @@ pub async fn concurrent_resume_is_one_answer_and_one_parent_receipt(h: &Harness)
         .await
         .unwrap();
     assert_eq!(again.request_runs, ["parent"]);
-    assert!(again.input.continued.is_empty());
+    none(&again.input.continued);
     let prior = h
         .second
         .response_boundary(&t, &"B".into())
@@ -131,7 +131,7 @@ pub async fn concurrent_resume_is_one_answer_and_one_parent_receipt(h: &Harness)
         .unwrap()
         .unwrap();
     assert_eq!(prior.resume_parent.as_ref(), Some(&end.parent));
-    assert!(prior.interrupts.is_empty());
+    none(&prior.interrupts);
     assert_eq!(
         h.store
             .record_response(replay, AGENT.into(), "C".into(), &quiet)
@@ -248,13 +248,7 @@ pub async fn invalid_resume_cannot_leave_a_partial_effect(h: &Harness) {
                 .len(),
             1
         );
-        assert!(
-            h.second
-                .grants(&GrantQuery::new())
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        none(&h.second.grants(&GrantQuery::new()).await.unwrap());
         assert_eq!(messages(h, "t").await, before);
     }
     h.second
@@ -346,7 +340,7 @@ pub async fn approval_by_another_author_is_always_acknowledged_privately(h: &Har
         .record_response(approved().by(LEE), AGENT.into(), wire.clone(), &quiet)
         .await
         .unwrap();
-    assert!(outcome.request_runs.is_empty());
+    none(&outcome.request_runs);
     assert_eq!(outcome.input.continued.len(), 1);
     assert_eq!(
         outcome.input.continued[0]
@@ -363,15 +357,15 @@ pub async fn approval_by_another_author_is_always_acknowledged_privately(h: &Har
         .unwrap()
         .unwrap();
     assert!(original.resume_parent.is_none());
-    assert!(original.interrupts.is_empty());
-    assert!(original.blocked_elsewhere.is_empty());
+    none(&original.interrupts);
+    none(&original.blocked_elsewhere);
     let again = h
         .second
         .record_response(approved().by(LEE), AGENT.into(), wire, &quiet)
         .await
         .unwrap();
-    assert!(again.request_runs.is_empty());
-    assert!(again.input.continued.is_empty());
+    none(&again.request_runs);
+    none(&again.input.continued);
 }
 
 /// A response cannot newly expose an expired child merely because the

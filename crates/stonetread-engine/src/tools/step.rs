@@ -66,6 +66,7 @@ pub(crate) async fn run_step(live: &mut Live, calls: Vec<StoredCall>) -> Result<
     // Admit children first so they can work alongside the other tools.
     Box::pin(subagents::park(live, step.delegations)).await?;
     run_calls(live, step.ready).await?;
+    super::approvals::set_deadlines(live).await?;
     Ok(outcome(live))
 }
 
@@ -248,7 +249,7 @@ impl Step {
                     exec.requested_by.as_ref(),
                     timeout,
                 );
-                if let Some(reason) = ask_for_call(live, question).await? {
+                if let Some(reason) = ask_for_call(live, question) {
                     refused.cannot_ask(live, &exec.key, reason);
                 }
             }

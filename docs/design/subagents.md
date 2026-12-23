@@ -252,7 +252,7 @@ let lead = Agent::builder("lead")
 
 **나중에 들어온 화면.** `join`의 따라잡기는 아직 일하는 자식(대화의 `pending`인 `subagent` 질문)을 모두 알린다. 대화에 도는 run이 없으면 따라잡기 run의 스냅숏 뒤에, 자식마다 살아 있는 이벤트와 같은 필드와 표시(`state: "running"`)의 `SUBAGENT_STARTED`와 `SUBAGENT_FINISHED(suspended)`를 넣는다. 호출을 세워 두는 run이 도는 중에 들어오면, 그 run의 되풀이가 이미 나간 `SUBAGENT_STARTED`를 다시 내므로 뒤이어 오는 `SUBAGENT_FINISHED(suspended)`가 맞는다. 그 run이 열어 두지 않은 자식(앞선 run이 세워 둔 것)은 따라잡기 run에 넣는다. 어느 쪽이든 나중에 이어 가는 run의 다시 알림도 맞는 스트림이다.
 
-`delegate_task` 호출 자체는 여느 도구 호출처럼 `TOOL_CALL_START`·`TOOL_CALL_ARGS`·`TOOL_CALL_END`로 나간다. 인계의 `read_back`은 세 이벤트를 내부 이벤트로 되읽는다.
+대화 구독에서 `delegate_task` 호출은 여느 도구 호출처럼 `TOOL_CALL_START`·`TOOL_CALL_ARGS`·`TOOL_CALL_END`로 나간다. 위임 승인을 켠 `respond_run`은 이 세 이벤트를 위임 결과를 전송할 때까지 보류한다. 인계의 `read_back`은 세 이벤트를 내부 이벤트로 되읽는다.
 
 ## 앱이 읽는 것
 

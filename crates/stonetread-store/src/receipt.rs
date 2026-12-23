@@ -684,6 +684,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn version_02_boundary_and_submission_remain_replayable() {
+        let json = serde_json::json!({
+            "agent": "a", "author": "sam", "runs": ["r"],
+            "proof": {"users": [], "replies": {}, "answers": {}, "tools": {}},
+            "boundary": {"through_seq": 7, "interrupts": ["prior"]}
+        });
+        let entry: Entry = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&entry).unwrap(), json);
+        let Entry::Request(prior) = entry else {
+            panic!("expected a request receipt");
+        };
+        let attempt = Offered::new(ResponseSubmission::default(), &[]).unwrap();
+        let replay = prior
+            .as_ref()
+            .clone()
+            .replay(&prior, &attempt, &[])
+            .unwrap();
+        let boundary = replay.boundary.unwrap();
+        assert_eq!(boundary.through_seq, 7);
+        assert_eq!(boundary.interrupts, ["prior"]);
+        assert!(boundary.end.is_none());
+        assert!(boundary.resume_parent.is_none());
+    }
+
+    #[test]
     fn a_receipt_written_without_input_proof_cannot_confirm_a_retransmission() {
         let prior: Receipt =
             serde_json::from_value(serde_json::json!({"agent":"a","author":"sam","runs":["r"]}))

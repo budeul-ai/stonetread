@@ -105,6 +105,7 @@ pub(super) fn finish(
             return Err(receipt::not_waiting());
         }
         receipt::check_pending(
+            scope,
             child,
             &end,
             now,

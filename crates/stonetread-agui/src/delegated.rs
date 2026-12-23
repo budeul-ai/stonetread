@@ -61,6 +61,21 @@ impl Delegated {
         self.resume.as_ref() == Some(run)
     }
 
+    // Two connections can observe the same wire ID. Re-read after
+    // observing a formerly queued turn or a parent with child questions:
+    // the other connection may have sealed an end and a third request
+    // answered the child while this stream was back-pressured.
+    async fn refresh(&mut self, store: &SubscriptionReads, scope: &ExecutionScope) -> Result<()> {
+        if self.end.is_none() {
+            self.end = store
+                .response_boundary(scope, &self.request)
+                .await?
+                .ok_or_else(incomplete)?
+                .end;
+        }
+        Ok(())
+    }
+
     /// An end recorded for a previously queued request precedes *all*
     /// of that request's own events, even if it has since finished.
     fn queued_at_end(&self, run: &RunRecord, end: &ResponseEnd) -> bool {
@@ -69,10 +84,13 @@ impl Delegated {
     }
 
     pub(crate) async fn before_run(
-        &self,
+        &mut self,
         store: &SubscriptionReads,
         run: &RunRecord,
     ) -> Result<Option<Suspension>> {
+        if run.first_event_seq.is_none_or(|seq| seq > self.through) {
+            self.refresh(store, &run.scope).await?;
+        }
         if let Some(end) = &self.end {
             if end.child.is_some() && self.queued_at_end(run, end) {
                 return self.render(store, &run.scope, end).await.map(Some);
@@ -101,10 +119,11 @@ impl Delegated {
 
     /// Replay this exact earlier end before consulting live question state.
     pub(crate) async fn replay(
-        &self,
+        &mut self,
         store: &SubscriptionReads,
         run: &RunRecord,
     ) -> Result<Option<Suspension>> {
+        self.refresh(store, &run.scope).await?;
         if let Some(end) = &self.end
             && end.child.is_some()
             && end.parent == run.run_id
@@ -131,7 +150,9 @@ impl Delegated {
             let Some(task) = parent.body.subagent.as_ref() else {
                 continue;
             };
-            if parent.status != QuestionStatus::Pending {
+            if parent.status != QuestionStatus::Pending
+                || parent.body.requested_by.as_ref() != Some(self.policy.requester())
+            {
                 continue;
             }
             let query = QuestionQuery::new(ExecutionScope::standalone(&task.run_id))

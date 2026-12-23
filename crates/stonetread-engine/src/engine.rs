@@ -1013,15 +1013,23 @@ impl Engine {
             Some(question) => self.answer_parent(question).await?,
             None => None,
         };
-        let outcome = self
+        let (input, skipped) = self
             .inner
             .questions
-            .record(OutsideInput {
+            .prepare(OutsideInput {
                 by: Some(by.clone()),
                 answers,
                 ..OutsideInput::new(scope, ClosedQuestions::Fail)
             })
             .await?;
+        // The permission callbacks can outlive an ancestor's deadline. Settle
+        // any elapsed team timers before the answer creates a grant or carrier.
+        if let Some(question) = &asked
+            && question.body.origin.task.is_some()
+        {
+            crate::team::check_task_question(&self.inner, question).await?;
+        }
+        let outcome = self.inner.questions.commit(input, skipped).await?;
         let handles = queue::start_continued(&self.inner, outcome.continued).await;
         if let Some(parent) = parent {
             return Ok(parent);

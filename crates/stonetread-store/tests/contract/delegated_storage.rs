@@ -123,6 +123,16 @@ pub async fn child_interrupt_waits_for_final_delivery(h: &Harness) {
 
 pub async fn partial_answer_remembers_in_parent_and_cancels_only_the_carrier(h: &Harness) {
     let child = delegate(h, &["q1", "q2"]).await;
+    let mut wrong = approve(&child, "q1");
+    wrong.delegated = Some(RunRef::standalone_child("other", child.run_id.clone()));
+    assert_eq!(
+        h.second
+            .record_input(wrong, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
     let answered = h
         .second
         .record_input(approve(&child, "q1"), &quiet)
@@ -179,17 +189,36 @@ pub async fn archived_owner_never_resumes_a_child(h: &Harness) {
 }
 
 async fn task(h: &Harness) -> RunRef {
-    let team = TeamRecord {
+    task_with_parent(h, None).await
+}
+
+async fn task_with_parent(h: &Harness, parent_paused: Option<bool>) -> RunRef {
+    let root = if parent_paused.is_some() {
+        "root"
+    } else {
+        "task"
+    };
+    let now =
+        i64::try_from(h.store.now().await.unwrap().unix_timestamp_nanos() / 1_000_000).unwrap();
+    let mut team = TeamRecord {
         thread: "original".into(),
-        root: "task".into(),
+        root: root.into(),
         version: 0,
         active: true,
         state: json!({"jobs":{"task":{
-            "run":"task",
-            "view":{"id":"task","root_id":"task","instance_id":"task",
+            "run":"task","deadline":now + 60_000, "pauses":{"since":now,"total":0},
+            "view":{"id":"task","root_id":root,"instance_id":"task",
                     "status":"waiting_input","agent":AGENT,"requested_by":KIM}
         }}}),
     };
+    if let Some(paused) = parent_paused {
+        team.state["jobs"]["task"]["view"]["parent_id"] = json!(root);
+        team.state["jobs"][root] = json!({
+            "run":"root", "deadline":now + 60_000,
+            "pauses":{"since":paused.then_some(now),"total":0},
+            "view":{"id":root,"root_id":root,"status":"waiting","requested_by":KIM}
+        });
+    }
     let teams = h.store.team_store().unwrap();
     assert!(teams.save_team(team, vec![], &quiet).await.unwrap());
     let mut new = new_run("task", "task", AGENT, Some(KIM));
@@ -197,7 +226,7 @@ async fn task(h: &Harness) -> RunRef {
     new.messages.push(said("task", "Deliver mail"));
     new.request.team = Some(TeamLink {
         thread: "original".into(),
-        root: "task".into(),
+        root: root.into(),
         task: "task".into(),
         instance: "task".into(),
     });
@@ -393,4 +422,115 @@ pub async fn a_private_run_cannot_open_a_question_after_owner_deletion(h: &Harne
             .status,
         ToolCallStatus::Cancelled
     );
+}
+
+/// Recheck after a delegated carrier is already running. No other member
+/// of the batch may be left marked running if cancellation wins this race.
+pub async fn cancelled_parent_stops_an_approved_batch_before_start(h: &Harness) {
+    let child = delegate(h, &["q"]).await;
+    let answered = h
+        .store
+        .record_input(approve(&child, "q"), &quiet)
+        .await
+        .unwrap();
+    let carrier = answered.continued[0].run_ref();
+    let StartOutcome::Started(run) = h.store.start_run(&carrier, start_by(POD_1)).await.unwrap()
+    else {
+        panic!("carrier did not start");
+    };
+    let mut writer = Writer::of(&run);
+    writer.call(&*h.store, "other-call", &["open"]).await;
+    h.second
+        .cancel(
+            CancelTarget::Run(RunRef::new("original", "parent")),
+            CLIENT_TOOL_TIMEOUT,
+            &quiet,
+        )
+        .await
+        .unwrap();
+    let starts = writer
+        .start_calls(
+            &*h.store,
+            vec![
+                super::build::by_gate("open"),
+                super::build::by_approval("q"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        starts,
+        vec![stonetread_core::ToolCallStarted::WrongStatus(ToolCallStatus::Cancelled); 2]
+    );
+    let calls = h
+        .store
+        .tool_calls(&ToolCallQuery::new(&child.scope))
+        .await
+        .unwrap();
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.status == ToolCallStatus::Cancelled && call.started_at.is_none())
+    );
+}
+
+/// A normal carrier is allowed to start the stored call once.
+pub async fn the_same_child_can_continue_and_start_an_approved_call(h: &Harness) {
+    let child = delegate(h, &["q"]).await;
+    let answered = h
+        .store
+        .record_input(approve(&child, "q"), &quiet)
+        .await
+        .unwrap();
+    let carrier = answered.continued[0].run_ref();
+    let StartOutcome::Started(run) = h.store.start_run(&carrier, start_by(POD_1)).await.unwrap()
+    else {
+        panic!("carrier did not start");
+    };
+    let mut writer = Writer::of(&run);
+    let call = super::build::by_approval("q");
+    assert_eq!(
+        writer.start_calls(&*h.store, vec![call.clone()]).await,
+        [stonetread_core::ToolCallStarted::Started]
+    );
+    assert_eq!(
+        writer.start_calls(&*h.store, vec![call]).await,
+        [stonetread_core::ToolCallStarted::WrongStatus(
+            ToolCallStatus::Running
+        )]
+    );
+}
+
+/// A sibling can still finish a wait-any. The parent therefore earns no
+/// extension even though this child has a full day to wait on a person.
+pub async fn expired_parent_prevents_a_grant_before_the_sweep(h: &Harness) {
+    let child = task_with_parent(h, Some(false)).await;
+    h.advance(Duration::from_mins(2));
+    let error = h
+        .second
+        .record_input(approve(&child, "q"), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::QuestionNotPending);
+    none(&h.store.grants(&GrantQuery::new()).await.unwrap());
+    none(&h.store.startable_runs(10).await.unwrap());
+    assert_eq!(
+        h.store
+            .questions(&QuestionQuery::new(&child.scope))
+            .await
+            .unwrap()[0]
+            .status,
+        QuestionStatus::Pending
+    );
+}
+
+pub async fn an_open_pause_extends_both_deadlines_at_commit(h: &Harness) {
+    let child = task_with_parent(h, Some(true)).await;
+    h.advance(Duration::from_mins(2));
+    let accepted = h
+        .second
+        .record_input(approve(&child, "q"), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(accepted.continued.len(), 1);
+    assert_eq!(h.store.grants(&GrantQuery::new()).await.unwrap().len(), 1);
 }

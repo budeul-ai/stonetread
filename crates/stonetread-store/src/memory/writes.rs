@@ -304,7 +304,12 @@ pub(super) fn start_tool_calls(
                 super::request::refuse_closed(world, owner).is_err()
                     || journal.rows.run(&run.run_id).is_none_or(|record| {
                         record.cancel_requested_at.is_some()
-                            || !super::input::still_waiting(world, now, record)
+                            || !super::input::still_waiting(
+                                world,
+                                now,
+                                record,
+                                crate::checks::WaitCheck::Commit,
+                            )
                     })
             })
         });

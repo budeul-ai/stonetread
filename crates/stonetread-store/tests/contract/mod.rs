@@ -99,6 +99,10 @@ macro_rules! contract_tests {
     ($harness:path, $skip:meta) => {
         contract_tests! { @expand $harness, $skip;
             delegated_storage: [
+                expired_parent_prevents_a_grant_before_the_sweep,
+                an_open_pause_extends_both_deadlines_at_commit,
+                cancelled_parent_stops_an_approved_batch_before_start,
+                the_same_child_can_continue_and_start_an_approved_call,
                 archival_rolls_back_private_and_public_questions_together,
                 archive_racing_an_answer_leaves_no_private_resume,
                 a_private_run_cannot_open_a_question_after_owner_deletion,

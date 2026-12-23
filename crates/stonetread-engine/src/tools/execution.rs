@@ -71,7 +71,7 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
                         exec.requested_by.as_ref(),
                         timeout,
                     );
-                    if let Some(reason) = ask_for_call(live, question).await? {
+                    if let Some(reason) = ask_for_call(live, question) {
                         batch.cannot_ask(live, &exec.key, reason);
                     }
                 }

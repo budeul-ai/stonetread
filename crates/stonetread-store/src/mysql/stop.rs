@@ -194,7 +194,7 @@ async fn expire_in(
         && let Some(run) = tx.run(&question.run_id).await?
         && (tx.scope.archived
             || tx.scope.deleted
-            || !super::input::still_waiting(tx, &run.run).await?)
+            || !super::input::still_waiting(tx, &run.run, crate::checks::WaitCheck::Expire).await?)
     {
         let target = CancelTarget::Run(run.run.run_ref());
         Box::pin(cancel_in(tx, &target, client_tool_timeout, plan)).await?;

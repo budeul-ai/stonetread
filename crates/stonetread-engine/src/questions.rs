@@ -122,6 +122,14 @@ impl Questions {
     /// The answers skipped by the checks are in the outcome's `skipped`.
     pub(crate) async fn record(&self, input: OutsideInput) -> Result<InputOutcome> {
         let (input, skipped) = self.prepare(input).await?;
+        self.commit(input, skipped).await
+    }
+
+    pub(crate) async fn commit(
+        &self,
+        input: ThreadInput,
+        skipped: Vec<QuestionId>,
+    ) -> Result<InputOutcome> {
         let plan = |moment: &ThreadMoment| self.translator.news(moment);
         let mut outcome = self.store.record_input(input, &plan).await?;
         for id in skipped {
@@ -130,6 +138,27 @@ impl Questions {
             }
         }
         Ok(outcome)
+    }
+
+    // Only a single private turn may be answered in a delegated submission.
+    // An exact RunRef (answer_run) must not bypass the store capability check.
+    fn delegation(&self, questions: &[QuestionRecord]) -> Result<Option<RunRef>> {
+        let Some(asked) = questions.iter().find(|q| q.body.origin.is_delegated()) else {
+            return Ok(None);
+        };
+        if !self.store.supports_delegated_approvals() {
+            return Err(Error::invalid_argument(
+                "this store does not support delegated approvals",
+            ));
+        }
+        if questions.iter().any(|q| {
+            !q.body.origin.is_delegated() || q.run_id != asked.run_id || q.scope != asked.scope
+        }) {
+            return Err(Error::invalid_argument(
+                "delegated answers must belong to a single asking run",
+            ));
+        }
+        Ok(Some(RunRef::new(&asked.scope, &asked.run_id)))
     }
 
     pub(crate) async fn prepare(
@@ -151,6 +180,7 @@ impl Questions {
         let questions = self
             .named(&scope, &answers, &messages, &tool_results)
             .await?;
+        let delegated = self.delegation(&questions)?;
 
         // 2 and 3. Closed questions are skipped or fail the call; an answer to a question that
         // does not wait becomes the person's message (api.md "`answer()`").
@@ -234,18 +264,7 @@ impl Questions {
             .messages(messages)
             .closed(closed)
             .client_tool_timeout(self.client_tool_timeout);
-        // Only a single private turn may be answered in a delegated submission.
-        // The store checks this binding under the original parent's lock.
-        if let Some(asked) = questions.iter().find(|q| q.body.origin.is_delegated()) {
-            if questions.iter().any(|q| {
-                !q.body.origin.is_delegated() || q.run_id != asked.run_id || q.scope != asked.scope
-            }) {
-                return Err(Error::invalid_argument(
-                    "delegated answers must belong to a single asking run",
-                ));
-            }
-            input.delegated = Some(RunRef::new(&asked.scope, &asked.run_id));
-        }
+        input.delegated = delegated;
         input.by = by;
         input.client_tools = client_tools;
         input.question_messages.extend(ordinary);

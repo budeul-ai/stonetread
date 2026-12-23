@@ -1339,6 +1339,10 @@ python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_mixed_dec
 rust = "crates/stonetread/tests/delegated_approvals/tasks.rs::mixed_decisions"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_grant_options"
+rust = "crates/stonetread/tests/delegated_approvals/permissions.rs::grant_options"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_remember_on_the_originating_thread"
 rust = "crates/stonetread/tests/delegated_approvals/permissions.rs::remember_on_the_originating_thread"
 
@@ -1356,4 +1360,4 @@ why = "Reconstruct a Rust interrupt and the default approval policy from Python 
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_delegated_approval_resume_and_visibility_replay"
-rust = "crates/stonetread/tests/respond_subagents.rs::delegated_approval_resume_and_visibility_replay"
+rust = "crates/stonetread/tests/respond_subagents/approvals.rs::delegated_approval_resume_and_visibility_replay"

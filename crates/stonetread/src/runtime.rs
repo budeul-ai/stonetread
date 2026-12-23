@@ -414,7 +414,8 @@ impl Runtime {
         options: crate::AguiRunOptions,
     ) -> Result<Vec<crate::RunId>> {
         self.record_submission(thread_id, agent.into(), request, by, options)
-            .await.map(|(runs, _)| runs)
+            .await
+            .map(|(runs, _)| runs)
     }
 
     async fn record_submission(
@@ -436,7 +437,8 @@ impl Runtime {
         let scope = input_scope(thread_id, by)?;
         let (read, submission, delegated) =
             stonetread_agui::read_tracked(self.inner.store.as_ref(), &scope, request).await?;
-        let runs = self.inner
+        let runs = self
+            .inner
             .engine
             .record_agent_response_with(
                 &scope,
@@ -849,7 +851,8 @@ impl Runtime {
                 .respond_run_with(thread_id, agent.into(), request, by, options)
                 .await;
         }
-        let (_, approval_only) = self.record_submission(thread_id, agent.into(), request, by, options)
+        let (_, approval_only) = self
+            .record_submission(thread_id, agent.into(), request, by, options)
             .await?;
         if approval_only {
             return self.approval_ack(thread_id, request);
@@ -908,7 +911,10 @@ impl Runtime {
     // requester's thread. Never open a conversation cursor for this case.
     fn approval_ack(&self, thread: &ThreadId, request: &RunAgentInput) -> Result<Subscription> {
         self.inner.subscriptions.response(
-            thread, crate::RunId::from(request.run_id.as_str()), Vec::new(), Vec::new(),
+            thread,
+            crate::RunId::from(request.run_id.as_str()),
+            Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -923,14 +929,20 @@ impl Runtime {
     ) -> Result<Subscription> {
         let agent = agent.into();
         agent.validate()?;
-        if let Admission::Ordinary(incoming) = self
+        match self
             .read_input(thread_id, request, by, Some(&agent))
             .await?
         {
-            self.inner
-                .engine
-                .respond(&crate::ExecutionScope::from(thread_id), agent, incoming, by)
-                .await?;
+            Admission::Ordinary(incoming) => {
+                self.inner
+                    .engine
+                    .respond(&crate::ExecutionScope::from(thread_id), agent, incoming, by)
+                    .await?;
+            }
+            Admission::Resumed(received) if received.continued.is_empty() => {
+                return self.approval_ack(thread_id, request);
+            }
+            Admission::Resumed(_) => {}
         }
         let at = after.map_or_else(Subscribe::join, Subscribe::after);
         self.subscribe(thread_id, at.until_idle()).await

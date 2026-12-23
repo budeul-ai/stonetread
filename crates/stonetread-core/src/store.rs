@@ -68,6 +68,19 @@ use crate::tool::{AllowedBy, RunsOn, ToolCallStatus};
 /// What a store method returns.
 pub type StoreFuture<'a, T> = BoxFuture<'a, Result<T>>;
 
+/// Cumulative extension available to a single task in milliseconds.
+#[doc(hidden)]
+pub const TASK_PAUSE_LIMIT_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// The scheduler and a store accepting an answer project the same open pause.
+/// Closed intervals have already been added to the persisted deadline.
+#[doc(hidden)]
+#[must_use]
+pub fn task_pause_ms(since: Option<i64>, total: i64, now: i64) -> i64 {
+    let left = TASK_PAUSE_LIMIT_MS.saturating_sub(total).max(0);
+    since.map_or(0, |at| now.saturating_sub(at).clamp(0, left))
+}
+
 /// A run identified by its execution scope and ID. IDs are unique within a scope.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RunRef {
@@ -1538,10 +1551,16 @@ pub trait Store: Send + Sync + 'static {
     /// - **A5.** An approving answer with `remember` writes the grant in the same transaction:
     ///   agent = the asking agent; key and `any_requester` from the question's offer; account
     ///   = the call's (or none); requester = the asking run's, or anyone when offered; thread =
-    ///   this one for `Remember::Thread`, every thread for `Always`; `granted_by` = the
+    ///   the owning scope for `Remember::Thread` (the original conversation for a linked
+    ///   private journal, the journal itself for an independent run without a parent),
+    ///   every thread for `Always`; `granted_by` = the
     ///   answerer; `question_id`; `expires_at = now + offer.expires_in` when given. A live row
     ///   for the same five things is renewed, not duplicated (G3). A remembering answer with
     ///   `ThreadInput::by` none: `INVALID_ARGUMENT` (the grant needs who gave it).
+    ///   For delegated answers, lock the owner before the private journal. Verify that the
+    ///   owner is open, the parent still waits or the task and its ancestors are active
+    ///   and within their effective deadlines, and the answers belong to one asking run.
+    ///   A closed wait cannot create a grant or a continuation.
     /// - **A6.** A client tool result: the question `answered`, with the stored answer
     ///   `Answer::reply(id, Value::Null).to_stored()` (the result is in the tool message and
     ///   the call row, not copied into the question); the call from `awaiting_client` to
@@ -1734,9 +1753,11 @@ pub trait Store: Send + Sync + 'static {
     ///
     /// - **X1.** A stop is applied to a run like this: a running run gets
     ///   `cancel_requested_at`. A queued run becomes `cancelled`. If it is a sub-agent,
-    ///   the same write adds one immediately due [`SUBAGENT_OBSERVER`] row. A run in any
-    ///   other status keeps it. In every case the run's pending questions (blocking or not, a `subagent`
-    ///   one included) become `cancelled` and its calls in `awaiting_approval`,
+    ///   the same write adds one immediately due [`SUBAGENT_OBSERVER`] row. This also applies
+    ///   to an interrupted sub-agent still waiting for input without a queued carrier. If
+    ///   a partial answer reserved a carrier, only that carrier owes a cancellation delivery.
+    ///   Other finished runs keep their status. In every case the run's pending questions
+    ///   (blocking or not, a `subagent` one included) become `cancelled` and its calls in `awaiting_approval`,
     ///   `awaiting_client`, `awaiting_subagent` or `approved` become `cancelled`, and so does
     ///   the call of every blocking question it closes,
     ///   whichever run made the call. A stop reaches the step: `cancel(Run(r))` is applied to
@@ -1786,6 +1807,9 @@ pub trait Store: Send + Sync + 'static {
     ///   `requested_by_name` included, with `client_tools: None`) and returned. If the last
     ///   blocking question of a dispatch step expires without picking a carrier, an already
     ///   reserved carrier becomes ready. Without such a carrier the dispatch fails.
+    ///   A delegated expiry rechecks the owning wait under the same locks as an answer.
+    ///   If the owner is closed or stopped, cancel the interrupted step without reserving
+    ///   its continuation and return `None`.
     /// - **X3.** Closed questions are told through the `plan` (`news`: `Closed`), called only
     ///   when a question was closed (once per try of the transaction, its result used at most
     ///   once), and F5 applies.
@@ -1949,6 +1973,9 @@ pub trait Store: Send + Sync + 'static {
     ///   status is `WrongStatus` and is left alone. A second move of the same approved call
     ///   finds nothing. A call that is not in the thread: the whole write fails with
     ///   `TOOL_CALL_NOT_FOUND` and changes nothing.
+    ///   A delegated batch using an approval, a grant or a retry also checks the owning
+    ///   wait before starting. If the owner has stopped, cancel pending and approved
+    ///   calls in the batch and report `WrongStatus` for each call, with its stored status.
     /// - **S3.** With `AllowedBy::Grant` the same statement requires the grant to be live (not
     ///   revoked, not expired); otherwise `GrantGone` and the call is left alone.
     /// - **S4.** With `retry`, `retries` goes from 0 to 1 in the same statement and the call's
@@ -2112,9 +2139,12 @@ pub trait Store: Send + Sync + 'static {
     ///   thread's `running_run`. A status of `queued`, `running` or `merged`:
     ///   `INVALID_ARGUMENT`.
     ///
-    ///   An `Interrupted` finish of a run whose `cancel_requested_at` is set, as read in this
-    ///   transaction, is written as `Cancelled`. The same applies to a stopped dispatch run
-    ///   finishing with `Succeeded` and new client tool questions. This keeps a cancelled
+    ///   An `Interrupted` sub-agent omits only its internal [`SUBAGENT_OBSERVER`] row.
+    ///   Its terminal continuation delivers the result. A concurrent stop that changes
+    ///   the finish to `Cancelled` still creates the delivery.
+    ///   An `Interrupted` finish of a run whose `cancel_requested_at` is set or whose parent
+    ///   scope has closed, as read in this transaction, is written as `Cancelled`. The same
+    ///   applies to a stopped dispatch run finishing with `Succeeded` and new client tool questions. This keeps a cancelled
     ///   plan from reopening. Its `questions` are not stored. Each call a
     ///   dropped question names (`NewQuestion::tool_call`; the call is `pending` or `unknown`)
     ///   becomes `cancelled`. `error` and `summary` are not written. Everything else of the
@@ -2412,7 +2442,9 @@ pub trait Store: Send + Sync + 'static {
     ///   `subagent` question becomes `cancelled` and its `awaiting_subagent` call `cancelled`,
     ///   in the same write, with `ThreadNews::Closed` through the `plan`; the outcome lists
     ///   them (`closed_questions`, `cancelled_calls`), so that the caller stops their
-    ///   sub-agents. No run is asked to stop. Archiving again closes what was parked since.
+    ///   sub-agents. No foreground run is asked to stop. Archiving again closes what was parked since.
+    ///   Close outstanding approvals and their carriers in linked journals atomically.
+    ///   Each private journal receives only its own events through the plan.
     ///   The dispatch of a step that was parked is cancelled in the same write: nothing will
     ///   carry that step on. The run queued for that dispatch (the carrier an answer had
     ///   reserved for the step, C1) is cancelled with it and listed in `cancelled`.
@@ -2430,7 +2462,8 @@ pub trait Store: Send + Sync + 'static {
     /// - **D1.** `delete_thread` marks the thread, stops it (X1) and keeps the row; after
     ///   `purge_thread` returns false the thread has no messages, runs, calls, questions,
     ///   events, compactions or grants, and its id still cannot be used again (K5).
-    ///   `delete_thread` clears the thread's shared state. On a thread that is already deleted
+    ///   `delete_thread` clears the thread's shared state and closes private approvals as
+    ///   in K6. On a thread that is already deleted
     ///   it succeeds and changes nothing, so the caller can go on with the purge.
     fn delete_thread<'a>(
         &'a self,

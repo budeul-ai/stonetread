@@ -54,10 +54,10 @@ async fn checked(
     // W7: a run whose thread does not exist is lost.
     // A finish can open an approval. It must not race past an archive of
     // the owning conversation and leave a new orphaned question.
-    let locked = if kind != Write::Local {
-        Tx::linked_scope(store, &run.scope).await?
-    } else {
+    let locked = if kind == Write::Local {
         Tx::scope(store, &run.scope).await?
+    } else {
+        Tx::linked_scope(store, &run.scope).await?
     };
     let Some(mut tx) = locked else {
         return Ok(Err(Miss::Lost));
@@ -400,7 +400,12 @@ pub(super) async fn start_tool_calls(
             tx.scope.deleted
                 || tx.scope.archived
                 || record.run.cancel_requested_at.is_some()
-                || !super::input::still_waiting(&mut tx, &record.run).await?
+                || !super::input::still_waiting(
+                    &mut tx,
+                    &record.run,
+                    crate::checks::WaitCheck::Commit,
+                )
+                .await?
         } else {
             false
         };

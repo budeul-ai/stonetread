@@ -55,7 +55,8 @@ impl Event {
     }
 }
 
-async fn close_time(
+async fn resume_event(
+    inner: &Inner,
     store: &StoreReads,
     row: &TeamRecord,
     job: &Job,
@@ -65,9 +66,24 @@ async fn close_time(
     // Read the questions first. The transaction closing the first question
     // also reserves the carrier, so a concurrent answer cannot make us miss
     // both the open question and its successor.
-    let mut questions = store
-        .questions(&QuestionQuery::new(&run.scope).run(&run.run_id))
-        .await?;
+    let query = QuestionQuery::new(&run.scope).run(&run.run_id);
+    let mut questions = store.questions(&query).await?;
+    // A late command can precede the expiry sweep. Let the store arbitrate
+    // overdue questions against any concurrent answer. The scheduler only
+    // records the resulting reservation here, never starts a model turn.
+    let mut refresh = false;
+    for q in &questions {
+        if q.gates_call
+            && q.status == QuestionStatus::Pending
+            && q.expires_at.is_some_and(|end| millis(end) <= now)
+        {
+            inner.questions.expire(&run.scope, &q.question_id).await?;
+            refresh = true;
+        }
+    }
+    if refresh {
+        questions = store.questions(&query).await?;
+    }
     questions.retain(|q| q.gates_call && q.is_interrupt());
     if questions.is_empty() {
         return Err(Error::store("an interrupted task has no blocking question"));
@@ -148,7 +164,7 @@ pub(super) async fn collect(
                 if run.status == RunStatus::Interrupted
                     && let Some(event) = inner
                         .health
-                        .with_deadline(close_time(&store, row, job, &run, now))
+                        .with_deadline(resume_event(inner, &store, row, job, &run, now))
                         .await?
                 {
                     events.push(event);

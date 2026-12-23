@@ -15,6 +15,9 @@ use stonetread_core::{
     ToolCallQuery, ToolCallStatus,
 };
 
+#[path = "delegation_calls.rs"]
+mod delegation_calls;
+
 use super::{Frame, Subscription, Subscriptions};
 use crate::delegated::{Delegated, ResponsePolicy, Suspension};
 use crate::reads::SubscriptionReads;
@@ -55,7 +58,7 @@ impl Subscriptions {
         let projected = async_stream::try_stream! {
             yield frame(&Event::run_started(name.as_str(), id.as_str()));
             let mut visited = HashSet::new();
-            let admission = match Admission::read(&store, &scope, &id, policy).await {
+            let mut admission = match Admission::read(&store, &scope, &id, policy).await {
                 Ok(admission) => admission,
                 Err(error) => {
                     yield frame(&failure(&error));
@@ -71,7 +74,10 @@ impl Subscriptions {
             let mut cancelled = false;
             let mut failed = None;
             for run in runs {
-                let events = execution(&store, &scope, run, &mut visited, &history, &tailer, &admission);
+                if admission.suspended {
+                    break;
+                }
+                let events = execution(&store, &scope, run, &mut visited, &history, &tailer, &mut admission);
                 futures::pin_mut!(events);
                 loop {
                     let item = tokio::select! {
@@ -97,9 +103,6 @@ impl Subscriptions {
                             return;
                         }
                     }
-                }
-                if interrupted.iter().any(|card| card.subagent_run_id.is_some()) {
-                    break;
                 }
             }
             if let Some(error) = failed {
@@ -139,6 +142,7 @@ fn failure(error: &Error) -> Event {
 /// A new wire ID echoing an earlier message may instead have arrived after the answer.
 #[derive(Default)]
 struct Admission {
+    suspended: bool,
     delegated: Option<Delegated>,
     through: Option<u64>,
     open: Vec<QuestionRecord>,
@@ -164,6 +168,7 @@ impl Admission {
                 .await?
         };
         Ok(Self {
+            suspended: false,
             delegated,
             through: Some(boundary.through_seq),
             open,
@@ -226,7 +231,7 @@ fn execution<'a>(
     visited: &'a mut HashSet<RunId>,
     history: &'a [ag_ui::Message],
     tailer: &'a EventTailer,
-    admission: &'a Admission,
+    admission: &'a mut Admission,
 ) -> impl Stream<Item = Result<Event>> + 'a {
     async_stream::try_stream! {
         let mut after = None;
@@ -236,6 +241,7 @@ fn execution<'a>(
         let mut follow = tailer.follow(scope, false).await?;
         // The sub-agents this response opened and has not closed.
         let mut open = Subagents::default();
+        let mut calls = delegation_calls::DelegationCalls::default();
         // The followed run's end, once its events are read: the run and the outcome its
         // `RUN_FINISHED` recorded.
         let mut ended: Option<(RunRecord, Option<RunOutcome>)> = None;
@@ -243,6 +249,7 @@ fn execution<'a>(
             if let Some((finished, recorded)) = &ended {
                 match after_run(store, finished, admission).await? {
                     After::Suspend(stop) => {
+                        admission.suspended = true;
                         for event in open.interrupt(scope, &finished.run_id, &stop)? {
                             yield event;
                         }
@@ -289,8 +296,9 @@ fn execution<'a>(
                 let reference = RunRef::new(scope, id.clone());
                 let run = store.run(&reference).await?
                     .ok_or_else(|| Error::run_not_found(scope, &id))?;
-                if let Some(delegated) = &admission.delegated {
+                if after.is_none() && let Some(delegated) = &mut admission.delegated {
                     if let Some(stop) = delegated.before_run(store, &run).await? {
+                        admission.suspended = true;
                         for event in open.interrupt(scope, &run.run_id, &stop)? {
                             yield event;
                         }
@@ -377,6 +385,22 @@ fn execution<'a>(
                             // Task news written during this run belongs to the thread.
                             Event::Custom(ref custom) if wire::is_task_news(&custom.name, &event) => {}
                             other => {
+                                if admission.delegated.is_some() {
+                                    if calls.hold(store, &run, &other).await? {
+                                        continue;
+                                    }
+                                    match &other {
+                                        Event::SubagentStarted(start) => {
+                                            calls.restore(store, &run, start, history).await?;
+                                        }
+                                        Event::ToolCallResult(result) => {
+                                            for call in calls.before_result(&result.tool_call_id, history) {
+                                                yield call;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 if let Some(event) = open.pass(other) {
                                     yield event;
                                 }
@@ -469,7 +493,7 @@ impl Subagents {
         }
     }
 
-    /// A resume or a queued request may have joined after SUBAGENT_STARTED.
+    /// A resume or a queued request may have joined after `SUBAGENT_STARTED`.
     /// Re-announce the child in that case. Only this caller's suspension gets
     /// the IDs and the stored shared event is never modified.
     fn interrupt(
@@ -572,13 +596,8 @@ enum After {
 async fn after_run(
     store: &SubscriptionReads,
     run: &RunRecord,
-    admission: &Admission,
+    admission: &mut Admission,
 ) -> Result<After> {
-    if let Some(delegated) = &admission.delegated
-        && let Some(stop) = delegated.replay(store, run).await?
-    {
-        return Ok(After::Suspend(Box::new(stop)));
-    }
     let closed_at_admission =
         admission.ended_before_post(run) && !admission.open.iter().any(|q| q.run_id == run.run_id);
     let answered = run.status == RunStatus::Interrupted && closed_at_admission;
@@ -603,6 +622,12 @@ async fn after_run(
         .iter()
         .filter(|question| question.kind == QuestionKind::Subagent)
         .collect();
+    if !delegated.is_empty()
+        && let Some(post) = &mut admission.delegated
+        && let Some(stop) = post.replay(store, run).await?
+    {
+        return Ok(After::Suspend(Box::new(stop)));
+    }
     if !answered
         && !client_answered
         && questions

@@ -385,9 +385,6 @@ pub(crate) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
             if let Some(result) = team.receipts.get(&receipt) {
                 return Ok(Ok(result.clone()));
             }
-            // A recipient can expire before the next sweep. Commit that expiry
-            // even when it causes this new command to be refused.
-            team.expire(now);
             let result = team.command(&link.task, exec, &live.snapshot, now);
             if let Ok(value) = &result {
                 if let Some(background) = &background
@@ -423,7 +420,7 @@ pub(crate) async fn guard(live: &Live) -> Result<(), Exit> {
     if head.is_none_or(|h| h.archived_at.is_some() || h.deleted_at.is_some()) {
         return Err(Exit::Cancelled);
     }
-    let (_, team, now) = read(|| super::scheduler::current(&inner, &link.root, false)).await?;
+    let (_, team, now) = read(|| super::scheduler::current(&inner, &link.root, None)).await?;
     let job = team.job(&link.task).map_err(Exit::Failed)?;
     if job.run != record.run_id || job.view.status.is_terminal() || job.deadline <= now {
         return Err(Exit::Cancelled);

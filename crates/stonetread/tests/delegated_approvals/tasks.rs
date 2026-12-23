@@ -394,7 +394,113 @@ async fn waiting_parent_and_running_sibling_have_distinct_deadlines(app: App) {
     app.finish(rt).await;
 }
 
+async fn lost_worker_does_not_repeat_a_private_side_effect(app: App) {
+    lost_worker(app, false).await;
+}
+
+async fn cancelling_during_a_retry_preserves_the_unknown_result(app: App) {
+    lost_worker(app, true).await;
+}
+
+async fn lost_worker(app: App, cancel: bool) {
+    // The worker disappears after the tool has observed the call but before
+    // the result commits. The replacement must ask about this exact call.
+    let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let tool = Tool::builder("publish")
+        .description("Publish a notice.")
+        .function(move |cx, _| {
+            tx.send(cx.tool_call_id().clone()).unwrap();
+            std::future::pending::<ToolResult<String>>()
+        })
+        .approval();
+    let publisher = agent("news")
+        .collaboration(Collaboration::new())
+        .tool(tool)
+        .build()
+        .unwrap();
+    app.script("news", [Reply::call("publish", json!({}))]);
+    if !cancel {
+        app.script("news", [Reply::text("Unconfirmed")]);
+    }
+    let old = app
+        .builder(&app.store)
+        .agent(publisher.clone())
+        .build()
+        .await
+        .unwrap();
+    let original = old
+        .start_task(&app.thread, "news", &app.user, "publish", "Publish")
+        .await
+        .unwrap();
+    let first = app.question(&original).await;
+    app.answer(&old, Answer::approve(&first.id)).await;
+    let call = attempts.recv().await.unwrap();
+    old.test_control().kill().await;
+    drop(old);
+    app.clock.advance(Duration::from_secs(20));
+    let rt = app
+        .builder(&app.peer)
+        .agent(publisher)
+        .build()
+        .await
+        .unwrap();
+    let recovered = rt.task_handle(&app.thread, original.id()).await.unwrap();
+    rt.test_control().tick_sweep().await;
+    let retry = app.question(&recovered).await;
+    assert_eq!(retry.kind, QuestionKind::Retry);
+    assert_ne!(retry.id, first.id);
+    assert_eq!(retry.origin, first.origin);
+    assert_eq!(retry.tool_call_id.as_ref(), Some(&call));
+    if cancel {
+        recovered.cancel().await.unwrap();
+        assert_eq!(
+            recovered.wait().await.unwrap().status,
+            TaskStatus::Cancelled
+        );
+    } else {
+        app.answer(&rt, Answer::reject(retry.id)).await;
+        completed(&recovered).await;
+    }
+    assert!(attempts.try_recv().is_err());
+    let calls = recovered.tool_outcomes(&app.user).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_call_id, call);
+    assert_eq!(calls[0].reason, Some(ToolOutcomeReason::ResultUnknown));
+    app.finish(rt).await;
+}
+
+async fn delayed_sweep_cannot_extend_an_expired_question(app: App) {
+    app.script("mail", [send("expired")]);
+    let rt = app
+        .builder(&app.store)
+        .manual_ticks()
+        .operation_timeout(Duration::from_secs(60))
+        .question_timeout(Duration::from_secs(10))
+        .build()
+        .await
+        .unwrap();
+    let task = app.task(&rt, "late", TaskOptions::new()).await;
+    let q = app.question(&task).await;
+    app.clock.advance(Duration::from_secs(120));
+    // Cancellation is the first command after the worker wakes. The user
+    // waited 10 seconds, not the full two minutes since the last sweep.
+    task.cancel().await.unwrap();
+    assert_eq!(task.snapshot().await.unwrap().status, TaskStatus::Expired);
+    assert_eq!(
+        rt.answer(&app.thread, [Answer::approve(&q.id)], &app.user)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::QuestionNotPending
+    );
+    assert!(app.sent().is_empty());
+    app.finish(rt).await;
+}
+
 both!(
+    delayed_sweep_cannot_extend_an_expired_question,
+    lost_worker_does_not_repeat_a_private_side_effect,
+    cancelling_during_a_retry_preserves_the_unknown_result,
     mixed_decisions,
     answers_are_bound_to_one_task,
     concurrent_answers_on_two_workers,

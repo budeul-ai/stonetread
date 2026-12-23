@@ -316,7 +316,81 @@ async fn parent_question_then_two_children(app: App) {
     app.finish(rt).await;
 }
 
+// Approval is evaluated before ordinary calls start, but the user sees
+// the question only after all of those calls have finished.
+async fn mixed_step(app: &App, seconds: u64) -> (Runtime, RunHandle) {
+    let clock = app.clock.clone();
+    let slow = Tool::builder("prepare")
+        .description("Prepare the attachment.")
+        .function(move |_, _| {
+            clock.advance(Duration::from_secs(90));
+            std::future::ready(Ok::<_, ToolError>("Prepared"))
+        });
+    app.script("lead", [delegate("reports"), Reply::text("Done")]);
+    app.script(
+        "reports",
+        [
+            Reply::call("publish", json!({})).and_call("prepare", json!({})),
+            Reply::text("Report ready"),
+        ],
+    );
+    let target = Subagent::new("reports")
+        .description("Publish")
+        .timeout(Duration::from_secs(seconds));
+    let rt = app
+        .builder(&app.store)
+        .lease_duration(Duration::from_secs(300))
+        .agent(agent("lead").subagent(target).build().unwrap())
+        .agent(
+            agent("reports")
+                .tool(slow)
+                .tool(support::approval_tool("publish"))
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let parent = start(app, &rt).await;
+    (rt, parent)
+}
+
+async fn mixed_step_skips_a_question_with_too_little_time(app: App) {
+    let (rt, parent) = mixed_step(&app, 180).await;
+    // Only 90 seconds remain. Half of that is below the 60 second minimum.
+    assert_eq!(parent.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let child = rt.subagent_runs(&app.thread).await.unwrap().pop().unwrap();
+    let calls = app
+        .store
+        .tool_calls(&stonetread::store::ToolCallQuery::new(child.run.scope))
+        .await
+        .unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.name == "prepare" && c.status == ToolCallStatus::Succeeded)
+    );
+    assert!(calls.iter().any(|c| c.name == "publish"
+        && c.status == ToolCallStatus::Denied
+        && c.started_at.is_none()));
+    app.finish(rt).await;
+}
+
+async fn mixed_step_clips_the_card_to_the_remaining_parent_time(app: App) {
+    let (rt, parent) = mixed_step(&app, 270).await;
+    let q = interrupt(&parent).await;
+    // 270 seconds minus 90 seconds of work leaves at most 90 seconds for approval.
+    let remaining =
+        q.expires_at.unwrap().unix_timestamp() - app.store.now().await.unwrap().unix_timestamp();
+    assert!((60..=91).contains(&remaining), "{remaining}");
+    app.answer(&rt, Answer::approve(q.id)).await;
+    assert_eq!(parent.wait().await.unwrap().outcome, Outcome::Succeeded);
+    app.finish(rt).await;
+}
+
 both!(
+    mixed_step_skips_a_question_with_too_little_time,
+    mixed_step_clips_the_card_to_the_remaining_parent_time,
     parent_question_then_two_children,
     successive_approvals,
     three_refusals_stop_new_questions,

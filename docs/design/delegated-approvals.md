@@ -285,17 +285,20 @@ Run C                                      대기 ────── 재검사�
 
 ```text
 요청 A     RUN_STARTED
-           SUBAGENT_STARTED       subagentRunId=S
+           SUBAGENT_STARTED       subagentRunId=S, parentToolCallId=P
            SUBAGENT_FINISHED      suspended, interruptIds=[Q]
-           RUN_FINISHED           interrupt, id=Q, subagentRunId=S
+           RUN_FINISHED           interrupt, id=Q, subagentRunId=S, toolCallId=C
 
 요청 B     새 runId, resume에 Q의 답
            RUN_STARTED
            SUBAGENT_STARTED       subagentRunId=S
            SUBAGENT_FINISHED      success
+           delegate_task 호출과 결과 전달 (P)
            부모의 최종 답
            RUN_FINISHED           success
 ```
+
+부모가 맡긴 `delegate_task`의 호출 ID는 `P`이고 실제 승인을 요청한 자식 도구의 호출 ID는 `C`다. `resume`에는 질문 ID `Q`를 쓴다. 위임 승인을 켜면 `respond_run`은 자식의 시작·중단을 바로 알리고, 부모의 위임 호출 이벤트는 결과와 함께 보낸다. 이 순서로 Rust 클라이언트는 서버에서 실행 중인 위임을 자신이 답해야 할 Client Tool로 처리하지 않는다. 대화 구독의 기존 이벤트 순서는 유지한다.
 
 열린 다른 하위 Agent도 `RUN_FINISHED` 전에 `suspended`로 닫는다. 다른 사람의 질문 ID는 포함하지 않는다. `metadata.stonetread.origin`에는 허용된 카드에 한해 `threadId`, `taskId`, `path`를 해당하는 만큼 넣는다. 화면은 저장된 호출의 원문과 계정, 실행 Agent를 구분해 표시한다.
 

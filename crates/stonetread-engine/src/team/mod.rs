@@ -163,7 +163,7 @@ async fn update<T>(
     edit: impl Fn(&mut Team, i64) -> Result<T>,
 ) -> Result<T> {
     for attempt in 0..64 {
-        let (record, mut team, now) = scheduler::current(inner, root, false).await?;
+        let (record, mut team, now) = scheduler::current(inner, root, None).await?;
         let result = edit(&mut team, now)?;
         team.resume_ready(now);
         if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == record.state
@@ -178,6 +178,46 @@ async fn update<T>(
 
 fn root_of(id: &str) -> &str {
     stonetread_core::TeamLink::root_of(id)
+}
+
+/// A late viewer can be the first to notice an overdue ancestor. Drain
+/// expired runs even if the viewer never submits an answer.
+async fn question_team(inner: &Arc<Inner>, root: &str) -> Result<(TeamRecord, Team)> {
+    let (row, team, _) = scheduler::current(inner, root, None).await?;
+    if !team.stops.is_empty() {
+        kick(inner, root);
+    }
+    Ok((row, team))
+}
+
+/// Run after the application's authorization callbacks. A running sibling can
+/// keep an ancestor's deadline ticking while this task waits for input. Make
+/// sure any pending clock transitions are committed for the store to check
+/// again, under its write lock, before creating a grant or a continuation.
+pub(crate) async fn check_task_question(
+    inner: &Arc<Inner>,
+    question: &stonetread_core::QuestionRecord,
+) -> Result<()> {
+    let origin = &question.body.origin;
+    let closed = || Error::question_not_pending(&question.question_id);
+    let id = origin.task.as_deref().ok_or_else(closed)?;
+    let thread = origin.thread.as_ref().ok_or_else(closed)?;
+    inner.ensure_not_closed(thread).await?;
+    let root = root_of(id);
+    let event = scheduler::Observe::Asking(id, &question.run_id);
+    let (row, team, _) = scheduler::current(inner, root, Some(event)).await?;
+    if !team.stops.is_empty() {
+        kick(inner, root);
+    }
+    let job = team.jobs.get(id).ok_or_else(closed)?;
+    if row.thread != *thread
+        || !row.active
+        || job.view.status != TaskStatus::WaitingInput
+        || job.reference() != stonetread_core::RunRef::new(&question.scope, &question.run_id)
+    {
+        return Err(closed());
+    }
+    Ok(())
 }
 
 fn root_key(thread: &ThreadId, key: &str) -> String {
@@ -244,7 +284,7 @@ impl TaskHandle {
         self.inner.open()?;
         stonetread_core::MessageId::from(message_id).validate()?;
         let root = root_of(&self.id);
-        let delivered = update(&self.inner, root, origin, |team, now| {
+        let delivered = update(&self.inner, root, origin, |team, _| {
             if team.by.id() != by.id() {
                 return Err(invalid("only the original requester can steer a task"));
             }
@@ -259,11 +299,9 @@ impl TaskHandle {
                     ))
                 };
             }
-            // Commit expiry before rejecting a new instruction. Replayed
-            // receipts above still acknowledge earlier successful delivery.
-            let job = team.job(&self.id)?;
-            if job.effective(job.deadline, now) <= now {
-                team.expire(now);
+            // current() committed expiry before the edit. Replayed receipts
+            // above still acknowledge earlier successful delivery.
+            if team.job(&self.id)?.view.status == TaskStatus::Expired {
                 return Ok(false);
             }
             team.send(by.id(), &self.id, message, true)?;
@@ -310,8 +348,7 @@ impl TaskHandle {
     async fn cancel_from(&self, origin: Origin<'_>) -> Result<()> {
         self.inner.open()?;
         let root = root_of(&self.id);
-        update(&self.inner, root, origin, |team, now| {
-            team.expire(now);
+        update(&self.inner, root, origin, |team, _| {
             team.stop(&self.id, TaskStatus::Cancelled, None);
             Ok(())
         })

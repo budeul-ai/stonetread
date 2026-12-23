@@ -12,6 +12,7 @@ use stonetread_core::{
 
 use super::tx::{Tx, later};
 use super::{MysqlStore, Res};
+use crate::checks::WaitCheck;
 use crate::rules::{
     Answering, Taken, answered_call, check_subagent_result, judge_answer, no_subagent_call,
     question_message, refuse_client_result, remembered, result_answer, result_id_taken,
@@ -30,24 +31,43 @@ async fn input_scope(store: &MysqlStore, id: &ExecutionScope) -> Res<Tx> {
 }
 
 /// Read the team while the owning conversation is locked. Every team revision
-/// needs its exclusive lock. Read only the job that asked, not unrelated history.
-pub(super) async fn still_waiting(tx: &mut Tx, run: &stonetread_core::RunRecord) -> Res<bool> {
+/// needs its exclusive lock. Read only the asking job and its ancestors.
+pub(super) async fn still_waiting(
+    tx: &mut Tx,
+    run: &stonetread_core::RunRecord,
+    check: WaitCheck,
+) -> Res<bool> {
     if let Some(parent) = &run.request.subagent_parent {
         return super::request::waits_for_child(tx, parent).await;
     }
     if let Some(link) = &run.request.team {
-        let job: Option<Option<Json<Value>>> = sqlx::query_scalar(
-            "SELECT JSON_EXTRACT(state, CONCAT('$.jobs.', JSON_QUOTE(?))) \
-             FROM st_agent_teams WHERE root_key=? AND scope_id=? AND active=1",
-        )
-        .bind(&link.task)
-        .bind(&link.root)
-        .bind(tx.scope.parent_id)
-        .fetch_optional(&mut *tx.conn)
-        .await?;
-        return Ok(job
-            .flatten()
-            .is_some_and(|job| crate::checks::task_waits(&job, link, run)));
+        let mut id = link.task.clone();
+        // Collaboration allows at most sixteen delegations below the root.
+        for _ in 0..=16 {
+            let job: Option<Option<Json<Value>>> = sqlx::query_scalar(
+                "SELECT JSON_EXTRACT(state, CONCAT('$.jobs.', JSON_QUOTE(?))) \
+                 FROM st_agent_teams WHERE root_key=? AND scope_id=? AND active=1",
+            )
+            .bind(&id)
+            .bind(&link.root)
+            .bind(tx.scope.parent_id)
+            .fetch_optional(&mut *tx.conn)
+            .await?;
+            let Some(Json(job)) = job.flatten() else {
+                return Ok(false);
+            };
+            if !crate::checks::task_waits(&job, &id, link, run, check, tx.now) {
+                return Ok(false);
+            }
+            if id == link.root {
+                return Ok(true);
+            }
+            let Some(parent) = job["view"]["parent_id"].as_str() else {
+                return Ok(false);
+            };
+            parent.clone_into(&mut id);
+        }
+        return Ok(false);
     }
     Ok(true)
 }
@@ -68,12 +88,13 @@ pub(super) async fn record_in(
     plan: EventPlan<'_>,
 ) -> Res<InputOutcome> {
     tx.refuse_closed()?;
+    crate::checks::private_answers(&input, tx.scope.parent_id.is_some())?;
     let interrupts_before = tx.interrupt_count().await?;
     let mut taken = Taken::default();
     let by = input.by.as_ref();
-    let mut asking = input.delegated.as_ref().map(|r| r.run_id.clone());
+    let mut asking = None;
     for answer in &input.answers {
-        take_answer(tx, answer, by, input.closed, &mut taken, &mut asking).await?;
+        take_answer(tx, answer, &input, &mut taken, &mut asking).await?;
     }
     for result in input.tool_results {
         take_tool_result(tx, result, by, &mut taken).await?;
@@ -157,30 +178,25 @@ pub(super) async fn record_in(
 async fn take_answer(
     tx: &mut Tx,
     answer: &Answer,
-    by: Option<&Author>,
-    closed: ClosedQuestions,
+    input: &ThreadInput,
     taken: &mut Taken,
     asking_run_id: &mut Option<stonetread_core::RunId>,
 ) -> Res<()> {
+    let by = input.by.as_ref();
     let found = tx.question(answer.question_id.as_str()).await?;
     if tx.scope.parent_id.is_some() {
         let (_, question) = found
             .as_ref()
             .filter(|(_, q)| q.status == QuestionStatus::Pending && q.gates_call)
             .ok_or_else(|| Error::question_not_pending(&answer.question_id))?;
-        if asking_run_id
-            .as_ref()
-            .is_some_and(|run| *run != question.run_id)
-        {
-            return Err(Error::invalid_argument("answers span delegated runs").into());
-        }
-        *asking_run_id = Some(question.run_id.clone());
-        let run = tx
-            .run(&question.run_id)
-            .await?
-            .ok_or_else(|| Error::question_not_pending(&answer.question_id))?;
-        if !still_waiting(tx, &run.run).await? {
-            return Err(Error::question_not_pending(&answer.question_id).into());
+        if crate::checks::first_private_answer(input, question, asking_run_id)? {
+            let run = tx
+                .run(&question.run_id)
+                .await?
+                .ok_or_else(|| Error::question_not_pending(&answer.question_id))?;
+            if !still_waiting(tx, &run.run, WaitCheck::Commit).await? {
+                return Err(Error::question_not_pending(&answer.question_id).into());
+            }
         }
     }
     let Some(Answering {
@@ -189,7 +205,7 @@ async fn take_answer(
         approves,
         reason,
         remembers,
-    }) = judge_answer(found, answer, closed, tx.now)?
+    }) = judge_answer(found, answer, input.closed, tx.now)?
     else {
         taken.outcome.skipped.push(answer.question_id.clone());
         return Ok(());
@@ -665,7 +681,7 @@ pub(super) async fn finish_response(
                 return Err(crate::receipt::not_waiting().into());
             }
             let pending = tx.run_questions_where(asking.id, "q.status = 'pending'").await?;
-            crate::receipt::check_pending(child, end, tx.now, pending.iter().map(|(_, q)| q))?;
+            crate::receipt::check_pending(scope, child, end, tx.now, pending.iter().map(|(_, q)| q))?;
             tx.scope = conversation;
         }
         let selected = crate::receipt::bind_end(&mut record, tx.scope.last_event_seq, end.clone())?;

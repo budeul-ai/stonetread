@@ -44,6 +44,10 @@ def test_origin_and_the_standard_interrupt_encoder() -> None:
     assert marks["remember"] == {"key": "send", "anyRequester": True, "upto": "always", "expiresIn": 60000}
     assert marks["arguments"] == q.arguments
     assert "origin" not in agui_interrupt(replace(q, origin=CallOrigin()))["metadata"]["stonetread"]
+    schema = {"type": "string", "enum": ["one", "two"]}
+    prompt = replace(q, kind="input", remember=None, response_schema=schema, choices=("one", "two"))
+    assert agui_interrupt(prompt)["responseSchema"] == schema
+    assert agui_interrupt(prompt)["metadata"]["stonetread"]["choices"] == ["one", "two"]
     with pytest.raises(TypeError, match="delegated_approvals"):
         Runtime(delegated_approvals=1)  # type: ignore[arg-type]
 
@@ -122,6 +126,33 @@ async def test_mixed_decisions_mysql(mysql_url: str) -> None:
     store = MysqlStore(mysql_url)
     await store.migrate()
     await mixed_decisions(store)
+
+
+@pytest.mark.asyncio
+async def test_grant_options() -> None:
+    delivered: list[str | None] = []
+
+    @tool(approval=Approval(remember=True))
+    def send(ctx: ToolContext) -> str:
+        """Deliver the report."""
+        delivered.append(ctx.origin.task_id)
+        return "sent"
+
+    provider = ScriptedProvider([Call("send"), Text("Done")] * 2)
+    agent = Agent("mail", model="scripted", tools=[send], collaboration=Collaboration())
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), agents=[agent], model_providers=[provider], flush_interval=0.002,
+    ) as rt:
+        await rt.append("t", [Message.user("Report", author=OWNER)])
+        await rt.grant("mail", "send", requested_by=OWNER, granted_by=OWNER, thread="t")
+        for reuse in (False, True):
+            task = await rt.start_task("t", "mail", "Report", by=OWNER, request_id=str(reuse),
+                                       reuse_thread_grants=reuse)
+            assert await task.wait_for_questions(by=OWNER) is None
+            [result] = await task.tool_outcomes(by=OWNER)
+            assert result.status == ("succeeded" if reuse else "denied")
+            assert delivered == ([task.id] if reuse else [])
+    provider.assert_done()
 
 
 @pytest.mark.asyncio

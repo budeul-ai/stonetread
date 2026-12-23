@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
-    Author, CallOrigin, Error, ErrorCode, ExecutionScope, MessageQuery, Result, Role, RunId, Store,
-    ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus,
+    Author, CallOrigin, Error, ErrorCode, ExecutionScope, MessageQuery, QuestionId, QuestionKind,
+    QuestionQuery, Result, Role, RunId, Store, ToolCallId, ToolCallQuery, ToolCallRecord,
+    ToolCallStatus,
 };
 
 use super::{TaskHandle, decode, invalid, load, root_of};
@@ -132,6 +133,19 @@ async fn reason_for(store: &dyn Store, call: &ToolCallRecord) -> Result<Option<T
         Expired | Rejected if started => Some(Why::ResultUnknown),
         Rejected => Some(Why::UserRejected),
         Expired => Some(Why::QuestionExpired),
+        Cancelled if started && call.retries == 0 => {
+            // Stopping a task closes even a pending retry as Cancelled. A
+            // tool can also report its own cancellation, so check which it was.
+            let query = QuestionQuery::new(&call.scope)
+                .ids([QuestionId::retry_of(&call.tool_call_id)])
+                .tool_call(&call.tool_call_id)
+                .kind(QuestionKind::Retry);
+            Some(if store.questions(&query).await?.is_empty() {
+                Why::Cancelled
+            } else {
+                Why::ResultUnknown
+            })
+        }
         Cancelled => Some(Why::Cancelled),
         Failed if started => Some(Why::ToolFailed),
         Denied | Failed => {

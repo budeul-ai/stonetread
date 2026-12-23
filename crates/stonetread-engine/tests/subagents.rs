@@ -3292,7 +3292,7 @@ async fn a_child_approval_keeps_its_requester_and_delivers_the_final_error(backe
     let Some(h) = Harness::on(backend, 0).await else {
         return;
     };
-    let (send, sent) = support::tools::send_mail();
+    let (mail, sent) = support::tools::send_mail();
     let (parent, child) = providers(
         vec![
             delegate(RESEARCHER, "Send it."),
@@ -3310,7 +3310,7 @@ async fn a_child_approval_keeps_its_requester_and_delivers_the_final_error(backe
             &child,
             vec![
                 lead(researcher_subagent()).build().unwrap(),
-                researcher().tool(send).build().unwrap(),
+                researcher().tool(mail).build().unwrap(),
             ],
         ),
     )
@@ -3353,7 +3353,7 @@ async fn a_child_approval_keeps_its_requester_and_delivers_the_final_error(backe
         .await
         .unwrap()
         .unwrap();
-    assert!(again.messages.is_empty());
+    assert_empty(&again.messages);
     assert_eq!(interrupts(&again), questions);
 
     let resumed = engine
@@ -3392,7 +3392,7 @@ async fn a_child_rechecks_the_parent_after_an_approval_gate(backend: Backend) {
         return;
     };
     for expired in [false, true] {
-        let (send, sent) = support::tools::send_mail();
+        let (mail, sent) = support::tools::send_mail();
         let mut replies = vec![delegate(RESEARCHER, "Send mail")];
         if expired {
             replies.push(Reply::text("The deadline passed."));
@@ -3413,7 +3413,7 @@ async fn a_child_rechecks_the_parent_after_an_approval_gate(backend: Backend) {
                 lead(researcher_subagent().timeout(Duration::from_mins(5)))
                     .build()
                     .unwrap(),
-                researcher().tool(send).build().unwrap(),
+                researcher().tool(mail).build().unwrap(),
             ],
         )
         .async_gate(Arc::new(move |_, cx| {

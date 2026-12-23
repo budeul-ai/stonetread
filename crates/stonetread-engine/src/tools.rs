@@ -572,7 +572,7 @@ async fn unknown_rules(
             if let CallKind::Server(tool) = &next.kind {
                 tool.show_defaults(&next.args, &mut question.body.message);
             }
-            if ask_for_call(live, question).await?.is_some() {
+            if ask_for_call(live, question).is_some() {
                 // The first attempt might already have taken effect. Never report a denial here.
                 batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
                 batch.write(live).await?;
@@ -713,13 +713,13 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
         }
     }
     run_calls(live, again).await?;
-    if !pending.is_empty() {
-        run_step(live, pending).await?;
-    }
-    Ok(CarriedOn {
-        outcome: outcome(live),
-        any,
-    })
+    let outcome = if pending.is_empty() {
+        approvals::set_deadlines(live).await?;
+        outcome(live)
+    } else {
+        run_step(live, pending).await?
+    };
+    Ok(CarriedOn { outcome, any })
 }
 
 /// Approved calls this run carries: the re-check, then a start and a run.

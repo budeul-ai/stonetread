@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::state::{Job, TaskStatus, Team};
 
-const MAX_PAUSE_MS: i64 = 24 * 60 * 60 * 1_000;
+use stonetread_core::store::{TASK_PAUSE_LIMIT_MS, task_pause_ms};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Pauses {
@@ -21,12 +21,11 @@ impl Pauses {
     }
 
     fn left(&self) -> i64 {
-        MAX_PAUSE_MS.saturating_sub(self.total).max(0)
+        TASK_PAUSE_LIMIT_MS.saturating_sub(self.total).max(0)
     }
 
     fn current(&self, now: i64) -> i64 {
-        self.since
-            .map_or(0, |at| now.saturating_sub(at).clamp(0, self.left()))
+        task_pause_ms(self.since, self.total, now)
     }
 }
 
@@ -216,10 +215,10 @@ mod tests {
         set_status(&mut t, "a", TaskStatus::WaitingInput, 10);
         set_status(&mut t, "a", TaskStatus::Running, 80);
         set_status(&mut t, "a", TaskStatus::WaitingInput, 90);
-        assert_eq!(t.jobs["a"].latest_deadline(), 100 + MAX_PAUSE_MS);
-        set_status(&mut t, "a", TaskStatus::Running, MAX_PAUSE_MS + 20);
+        assert_eq!(t.jobs["a"].latest_deadline(), 100 + TASK_PAUSE_LIMIT_MS);
+        set_status(&mut t, "a", TaskStatus::Running, TASK_PAUSE_LIMIT_MS + 20);
         assert_eq!(t.jobs["a"].remaining_pause(), 0);
-        t.expire(MAX_PAUSE_MS + 100);
+        t.expire(TASK_PAUSE_LIMIT_MS + 100);
         assert!(t.jobs["a"].view.status.is_terminal());
         assert!(t.jobs["r"].view.status.is_terminal());
     }

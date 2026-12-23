@@ -302,7 +302,108 @@ async fn closed_thread_declines_an_answer_without_running(app: App) {
     app.model.assert_done();
 }
 
+// One unblocked sibling keeps the parent's clock running under wait(any).
+// A pending child card must not create a grant after that parent expired.
+async fn expired_parent_cannot_create_a_grant(app: App) {
+    let rt = app
+        .builder(&app.store)
+        .manual_ticks()
+        .operation_timeout(Duration::from_secs(60))
+        .agent(
+            agent("lead")
+                .collaboration(Collaboration::new())
+                .subagent(Subagent::new("mail").description("Send mail"))
+                .subagent(Subagent::new("research").description("Research"))
+                .build()
+                .unwrap(),
+        )
+        .agent(agent("research").build().unwrap())
+        .build()
+        .await
+        .unwrap();
+    for id in ["by-thread", "by-run", "by-list", "by-wait"] {
+        let spawn = |agent| Reply::call("spawn_agent", json!({"agent":agent, "task":"Work"}));
+        let wait = || {
+            Reply::call(
+                "wait_agent",
+                json!({"tasks":[],"mode":"any","timeout_ms":300_000}),
+            )
+        };
+        app.script("lead", [spawn("mail"), spawn("research"), wait()]);
+        app.script("research", [wait()]);
+        app.script("mail", [send("private")]);
+        let root = rt
+            .start_task_with(
+                &app.thread,
+                "lead",
+                &app.user,
+                id,
+                "Work",
+                TaskOptions::new().reuse_thread_grants(true),
+            )
+            .await
+            .unwrap();
+        let q = app.question(&root).await;
+        assert!(q.remember.is_some());
+        support::wait_until("both children parked", || async {
+            let tasks = rt.tasks(&app.thread).await.unwrap();
+            tasks
+                .iter()
+                .filter(|t| t.root_id == root.id() && t.status == TaskStatus::Waiting)
+                .count()
+                == 2
+        })
+        .await;
+        let child = q.origin.task.as_deref().unwrap();
+        let scope = rt
+            .task_handle(&app.thread, child)
+            .await
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap()
+            .instance_id;
+        app.clock.advance(Duration::from_secs(120));
+        // Each operation is the first one to observe this tree after its
+        // deadline. A prior read must not mask a stale write.
+        if id == "by-list" {
+            assert_eq!(app.questions(&rt).await, []);
+        } else if id == "by-wait" {
+            assert!(root.wait_for_questions(&app.user).await.unwrap().is_none());
+        } else {
+            let approve = Answer::approve(&q.id).remember(Remember::Thread);
+            let result = if id == "by-run" {
+                rt.answer_run(
+                    &RunRef::standalone_child(scope, &q.run_id),
+                    [approve],
+                    &app.user,
+                )
+                .await
+            } else {
+                rt.answer(&app.thread, [approve], &app.user).await
+            };
+            let grants = rt
+                .grants(GrantQuery::new().thread(&app.thread))
+                .await
+                .unwrap();
+            assert_eq!(
+                grants.len(),
+                0,
+                "an expired parent granted consent via {id}: {result:?}"
+            );
+            assert_eq!(result.unwrap_err().code(), ErrorCode::QuestionNotPending);
+        }
+        rt.test_control().tick_sweep().await;
+        assert_eq!(root.wait().await.unwrap().status, TaskStatus::Expired);
+        let usage = rt.task_usage(&app.thread, child, &app.user).await.unwrap();
+        assert_eq!(usage.run_ids, [q.run_id]);
+        assert!(app.sent().is_empty());
+    }
+    app.finish(rt).await;
+}
+
 both!(
+    expired_parent_cannot_create_a_grant,
     approval_does_not_override_a_changed_gate,
     closed_thread_declines_an_answer_without_running,
     grant_options,

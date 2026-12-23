@@ -19,37 +19,51 @@ fn mail(counter: Arc<AtomicUsize>) -> Tool {
         .approval()
 }
 
-async fn server() -> (
+async fn server(
+    parallel: bool,
+) -> (
     Runtime,
     String,
     tokio::task::JoinHandle<()>,
     Arc<AtomicUsize>,
 ) {
     let count = Arc::new(AtomicUsize::new(0));
-    let model = ScriptedProvider::new()
-        .script(
-            "assistant",
-            [
-                Reply::call(
-                    "delegate_task",
-                    json!({"agent":"mailer","task":"Send the message"}),
-                ),
-                Reply::text("Sent once."),
-            ],
-        )
-        .script(
-            "mailer",
-            [
-                Reply::call("send_mail", json!({"to":"sam"})),
-                Reply::text("Sent."),
-            ],
+    let mut delegate = Reply::call(
+        "delegate_task",
+        json!({"agent":"mailer","task":"Send the message"}),
+    );
+    if parallel {
+        delegate = delegate.and_call(
+            "delegate_task",
+            json!({"agent":"second","task":"Send the second message"}),
         );
+    }
+    let replies = || {
+        [
+            Reply::call("send_mail", json!({"to":"sam"})),
+            Reply::text("Sent."),
+        ]
+    };
+    let mut model = ScriptedProvider::new()
+        .script("assistant", [delegate, Reply::text("Sent once.")])
+        .script("mailer", replies());
+    if parallel {
+        model = model.script("second", replies());
+    }
     let rt = builder(&MemoryStore::new(), &model)
         .delegated_approvals(true)
         .agent(
             Agent::builder("assistant")
                 .model("scripted:assistant")
                 .subagent(Subagent::new("mailer").description("Handles mail"))
+                .subagent(Subagent::new("second").description("Second mailbox"))
+                .build()
+                .unwrap(),
+        )
+        .agent(
+            Agent::builder("second")
+                .model("scripted:second")
+                .tool(mail(count.clone()))
                 .build()
                 .unwrap(),
         )
@@ -100,7 +114,7 @@ async fn request_card(url: &str) -> (Thread<HttpTransport>, ag_ui::Interrupt) {
 
 #[tokio::test]
 async fn suspend_resume_and_replay_over_http() {
-    let (rt, url, server, count) = server().await;
+    let (rt, url, server, count) = server(false).await;
     let (mut client, card) = request_card(&url).await;
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let thread = ThreadId::from("mail");
@@ -132,7 +146,7 @@ async fn suspend_resume_and_replay_over_http() {
     assert!(client.messages().iter().any(
         |m| matches!(m,agui::Message::Assistant(a) if a.content.as_deref()==Some("Sent once."))
     ));
-    assert!(rt.questions_for(&thread, &by).await.unwrap().is_empty());
+    assert_eq!(rt.questions_for(&thread, &by).await.unwrap(), []);
     let (mut another, replayed) = request_card(&url).await;
     assert_eq!(replayed, card);
     another.set_next_run_id("resume");
@@ -154,8 +168,46 @@ async fn suspend_resume_and_replay_over_http() {
 }
 
 #[tokio::test]
+async fn two_suspended_children_can_be_answered_in_sequence() {
+    let (rt, url, server, count) = server(true).await;
+    let (mut client, first) = request_card(&url).await;
+    client.set_next_run_id("first");
+    let report = within(
+        "answer the first child",
+        client
+            .resume(&first, json!({"approved":true}))
+            .unwrap()
+            .collect_report(),
+    )
+    .await;
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    let RunEnd::Interrupted { interrupts } = report.end else {
+        panic!("missing second card: {report:?}");
+    };
+    assert_eq!(interrupts.len(), 1);
+    let second = &interrupts[0];
+    assert_ne!(first.subagent_run_id, second.subagent_run_id);
+    assert_ne!(first.id, second.id);
+    client.set_next_run_id("second");
+    let report = within(
+        "answer the second child",
+        client
+            .resume(second, json!({"approved":false}))
+            .unwrap()
+            .collect_report(),
+    )
+    .await;
+    assert!(matches!(report.end, RunEnd::Success { .. }), "{report:?}");
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert_eq!(client.unanswered_tool_calls(), [] as [ag_ui::ToolCallId; 0]);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    server.abort();
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn task_question_stays_out_of_the_conversation_resume() {
-    let (rt, url, server, count) = server().await;
+    let (rt, url, server, count) = server(false).await;
     let thread = ThreadId::from("task");
     let by = Author::user("sam");
     let task = rt
@@ -190,9 +242,10 @@ async fn task_question_stays_out_of_the_conversation_resume() {
 #[tokio::test]
 async fn installed_javascript_client() {
     if std::env::var_os("STONETREAD_TEST_AGUI_JS").is_none() {
+        eprintln!("SKIPPED JavaScript client (requires STONETREAD_TEST_AGUI_JS)");
         return;
     }
-    let (rt, url, server, count) = server().await;
+    let (rt, url, server, count) = server(false).await;
     let output = tokio::task::spawn_blocking(move || {
         std::process::Command::new("node")
             .current_dir(concat!(

@@ -7,19 +7,12 @@ use super::{Exit, Live, is_child, read};
 /// Every route to human approval goes through the same checks, including a
 /// revoked grant and a retry after loss of the worker. The policy fingerprint
 /// is that of the original gate, before clipping the displayed offer and TTL.
-pub(super) async fn ask_for_call(
+pub(super) fn ask_for_call(
     live: &mut Live,
     mut question: stonetread_core::NewQuestion,
-) -> Result<Option<crate::ToolOutcomeReason>, Exit> {
+) -> Option<crate::ToolOutcomeReason> {
     if is_child(live) {
         let policy = &live.approval;
-        let available = if let Some(deadline) = policy.deadline_ms {
-            let now = read(|| live.store().now()).await?;
-            let now = i64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX);
-            u64::try_from(deadline.saturating_sub(now)).unwrap_or_default()
-        } else {
-            u64::MAX
-        };
         let has_approver = question.body.account_owner.is_some()
             || question.body.requested_by.is_some()
             || live
@@ -27,39 +20,66 @@ pub(super) async fn ask_for_call(
                 .engine
                 .upgrade()
                 .is_some_and(|e| e.questions.has_approval_policy());
-        match delegated_timeout(
-            policy,
-            question.kind,
-            question.expires_in,
-            available,
-            has_approver,
-        ) {
-            Ok(ttl) => question.expires_in = Some(ttl),
-            Err(reason) => {
-                tracing::info!(?reason, "delegated call could not ask for approval");
-                return Ok(Some(reason));
-            }
+        if let Err(reason) = may_ask(policy, question.kind, has_approver) {
+            tracing::info!(?reason, "delegated call could not ask for approval");
+            return Some(reason);
         }
         if policy.origin.task.is_some() && !policy.reuse_thread_grants {
             question.body.remember = None;
         }
-        // Only private work needs an explicit link. Direct questions can reconstruct
-        // their origin from the journal and keep their original persisted shape.
+        // Direct questions can reconstruct their origin from the original journal.
         question.body.origin.clone_from(&policy.origin);
     }
     live.pending.questions.push(question);
-    Ok(None)
+    None
 }
 
-fn delegated_timeout(
+/// A sibling call in this step may run for minutes. Apply the remaining
+/// deadline only once the other tools have settled, using a single store time
+/// for every question in the batch. Never reopen the call to obtain new args.
+pub(super) async fn set_deadlines(live: &mut Live) -> Result<(), Exit> {
+    if !is_child(live) || live.pending.questions.is_empty() {
+        return Ok(());
+    }
+    let now = read(|| live.store().now()).await?;
+    let now = i64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX);
+    let available_ms = live.approval.deadline_ms.map_or(0, |end| {
+        u64::try_from(end.saturating_sub(now)).unwrap_or_default()
+    });
+    let mut refused = super::Batch::default();
+    for mut question in std::mem::take(&mut live.pending.questions) {
+        if question.gates_call
+            && let Some(call) = &question.tool_call_id
+        {
+            match delegated_timeout(&live.approval, question.expires_in, available_ms) {
+                Ok(ttl) => question.expires_in = Some(ttl),
+                Err(reason) => {
+                    tracing::info!(?reason, "delegated approval deadline elapsed");
+                    if question.kind == QuestionKind::Retry {
+                        refused.unknown(
+                            live,
+                            call,
+                            crate::sentences::RESULT_UNKNOWN.to_owned(),
+                            None,
+                        );
+                    } else {
+                        refused.cannot_ask(live, call, reason);
+                    }
+                    continue;
+                }
+            }
+        }
+        live.pending.questions.push(question);
+    }
+    refused.write(live).await
+}
+
+fn may_ask(
     policy: &crate::run_loop::ApprovalContext,
     kind: QuestionKind,
-    declared: Option<std::time::Duration>,
-    available_ms: u64,
     has_approver: bool,
-) -> Result<std::time::Duration, crate::ToolOutcomeReason> {
+) -> Result<(), crate::ToolOutcomeReason> {
     use crate::ToolOutcomeReason as Reason;
-    use std::time::Duration;
     if !policy.ask {
         return Err(Reason::QuestionsDisabled);
     }
@@ -69,6 +89,16 @@ fn delegated_timeout(
     if policy.limit_hit && kind != QuestionKind::Retry {
         return Err(Reason::QuestionLimit);
     }
+    Ok(())
+}
+
+fn delegated_timeout(
+    policy: &crate::run_loop::ApprovalContext,
+    declared: Option<std::time::Duration>,
+    available_ms: u64,
+) -> Result<std::time::Duration, crate::ToolOutcomeReason> {
+    use crate::ToolOutcomeReason as Reason;
+    use std::time::Duration;
     let max_ms = if policy.origin.subagent.is_some() {
         let half = available_ms / 2;
         if half < 60_000 {
@@ -102,8 +132,7 @@ mod tests {
             ..ApprovalContext::default()
         };
         policy.origin.subagent = Some(RunId::from("worker"));
-        let ask =
-            |time, expiry| delegated_timeout(&policy, QuestionKind::Approval, expiry, time, true);
+        let ask = |time, expiry| delegated_timeout(&policy, expiry, time);
         assert_eq!(ask(1_800_000, None), Ok(Duration::from_mins(15)));
         assert_eq!(ask(120_000, None), Ok(Duration::from_mins(1)));
         assert_eq!(ask(119_999, None), Err(Reason::InsufficientTime));
@@ -120,7 +149,8 @@ mod tests {
             ..ApprovalContext::default()
         };
         let ask = |policy: &ApprovalContext, kind, time, approver| {
-            delegated_timeout(policy, kind, None, time, approver)
+            may_ask(policy, kind, approver)?;
+            delegated_timeout(policy, None, time)
         };
         assert_eq!(
             ask(&policy, QuestionKind::Input, 5000, true),

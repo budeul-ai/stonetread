@@ -175,7 +175,7 @@ pub(super) fn expire_question(
         && question.expires_at.is_some_and(|at| at <= now)
         && let Some(run) = journal.rows.run(&question.run_id)
         && (super::request::refuse_closed(world, owner).is_err()
-            || !super::input::still_waiting(world, now, run))
+            || !super::input::still_waiting(world, now, run, crate::checks::WaitCheck::Expire))
     {
         let target = CancelTarget::Run(run.run_ref());
         cancel(world, now, &target, client_tool_timeout, plan)?;

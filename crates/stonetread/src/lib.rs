@@ -85,9 +85,10 @@ pub use stonetread_core::model;
 
 /// Records, queries and write results for implementing [`Store`].
 ///
-/// A wrapper can forward groups of methods to an existing store. Team support
-/// is optional and outside those groups. Forward [`Store::team_store`] explicitly
-/// to preserve it, or omit it to keep the default of `None`.
+/// A wrapper can forward groups of methods to an existing store. Team and
+/// delegated approval support are optional. Forward [`Store::team_store`] and
+/// [`Store::supports_delegated_approvals`] explicitly only if the wrapper
+/// supports the corresponding reads and writes.
 ///
 /// ```
 /// use stonetread::{MemoryStore, Runtime, Store, forward_store_methods};
@@ -106,10 +107,15 @@ pub use stonetread_core::model;
 ///     fn team_store(&self) -> Option<&dyn TeamStore> {
 ///         self.inner.team_store()
 ///     }
+///
+///     fn supports_delegated_approvals(&self) -> bool {
+///         self.inner.supports_delegated_approvals()
+///     }
 /// }
 ///
 /// let store = Wrapped { inner: MemoryStore::new() };
 /// assert!(store.team_store().is_some());
+/// assert!(store.supports_delegated_approvals());
 /// let builder = Runtime::builder().store(store);
 /// ```
 pub mod store {
