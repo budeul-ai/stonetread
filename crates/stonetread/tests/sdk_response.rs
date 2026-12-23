@@ -486,3 +486,221 @@ async fn verified_request_replays_on_mysql() -> anyhow::Result<()> {
     };
     verified_request_replays(Runtime::builder().store(db.store())).await
 }
+
+/// Read a single tracked POST to its terminal frame, using a caller-chosen wire ID.
+async fn card_post(
+    rt: &Runtime,
+    run: &str,
+    messages: serde_json::Value,
+    resume: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    card_post_as(rt, run, messages, resume, "sam").await
+}
+
+async fn card_post_as(
+    rt: &Runtime,
+    run: &str,
+    messages: serde_json::Value,
+    resume: serde_json::Value,
+    author: &str,
+) -> Vec<serde_json::Value> {
+    let request = agui::decode(
+        json!({
+            "protocolVersion":"1.0","threadId":"cards","runId":run,"state":{},
+            "messages": messages, "tools":[], "context":[], "forwardedProps":{}, "resume":resume,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut stream = rt
+        .respond(
+            &ThreadId::from("cards"),
+            "assistant",
+            &request,
+            &Author::user(author),
+            None,
+        )
+        .await
+        .unwrap();
+    within("the POST ends without a later answer", async {
+        let mut events = vec![];
+        while let Some(frame) = stream.next().await {
+            events.push(serde_json::to_value(frame.unwrap().known_event()).unwrap());
+        }
+        assert_eq!(events[0]["type"], "RUN_STARTED");
+        let end = events.last().unwrap();
+        assert_eq!(end["type"], "RUN_FINISHED", "{events:?}");
+        assert_eq!(end["runId"], run);
+        events
+    })
+    .await
+}
+
+fn cards(events: &[serde_json::Value]) -> Vec<String> {
+    events.last().unwrap()["outcome"]["interrupts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| i["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn card_boundary(
+    store: std::sync::Arc<dyn stonetread::Store>,
+    clock: stonetread::ClockOffset,
+    expire: bool,
+) {
+    use std::time::Duration;
+    let model = ScriptedProvider::new()
+        .then_call("send", json!({}))
+        .then_text("continued");
+    let rt = Runtime::builder()
+        .store(store)
+        .clock(clock.clone())
+        .model_provider(model.clone())
+        .question_timeout(Duration::from_mins(15))
+        .agent(scripted_agent("assistant", vec![approval_tool("send")]))
+        .build()
+        .await
+        .unwrap();
+    let first = json!({"role":"user","id":"m1","content":"send"});
+    let asked = card_post(&rt, "r1", json!([first]), json!([])).await;
+    let ids = cards(&asked);
+    assert_eq!(ids.len(), 1);
+    let skip = json!([{"interruptId":ids[0],"status":"cancelled"}]);
+    if expire {
+        clock.advance(Duration::from_secs(901));
+        let thread = ThreadId::from("cards");
+        support::wait_until("the automatic continuation", || async {
+            rt.stored_messages(&thread)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.content == "continued")
+                && rt.thread_activity(&thread).await.unwrap().is_idle()
+        })
+        .await;
+        let retry = card_post(&rt, "r2", json!([first]), skip).await;
+        assert!(cards(&retry).is_empty(), "{retry:?}");
+        assert!(retry.iter().any(|v| v["delta"] == "continued"), "{retry:?}");
+    } else {
+        let both = json!([first,{"role":"user","id":"m2","content":"status?"}]);
+        let blocked = card_post(&rt, "r2", both.clone(), skip.clone()).await;
+        assert_eq!(cards(&blocked), ids);
+        let approved = card_post(
+            &rt,
+            "r3",
+            both.clone(),
+            json!([{"interruptId":ids[0],"status":"resolved","payload":{"approved":true}}]),
+        )
+        .await;
+        assert!(
+            approved.iter().any(|v| v["delta"] == "continued"),
+            "{approved:?}"
+        );
+        let replay = card_post(&rt, "r2", both, skip).await;
+        assert_eq!(replay, blocked);
+    }
+    let original = card_post(&rt, "r1", json!([first]), json!([])).await;
+    assert_eq!(cards(&original), ids);
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+/// Drive just one expiry, without letting a sweep expire the second card as well.
+async fn one_of_two_expired(
+    store: std::sync::Arc<dyn stonetread::Store>,
+    clock: stonetread::ClockOffset,
+) {
+    use std::time::Duration;
+    let model =
+        ScriptedProvider::new().then(Reply::call("send", json!({})).and_call("post", json!({})));
+    let rt = Runtime::builder()
+        .store(store.clone())
+        .clock(clock.clone())
+        .manual_ticks()
+        .model_provider(model.clone())
+        .question_timeout(Duration::from_mins(15))
+        .agent(scripted_agent(
+            "assistant",
+            vec![approval_tool("send"), approval_tool("post")],
+        ))
+        .build()
+        .await
+        .unwrap();
+    let first = json!([{"role":"user","id":"both","content":"send and post"}]);
+    let asked = card_post(&rt, "both", first.clone(), json!([])).await;
+    let ids = cards(&asked);
+    assert_eq!(ids.len(), 2);
+    clock.advance(Duration::from_secs(901));
+    let scope = stonetread::ExecutionScope::from(&ThreadId::from("cards"));
+    store
+        .expire_question(
+            &scope,
+            &ids[0].as_str().into(),
+            Duration::from_secs(60),
+            &|_| vec![],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let skip = json!([{"interruptId":ids[0],"status":"cancelled"},{"interruptId":ids[1],"status":"cancelled"}]);
+    let reply = card_post(&rt, "partial", first.clone(), skip).await;
+    assert_eq!(cards(&reply), ids[1..]);
+    assert_eq!(cards(&card_post(&rt, "both", first, json!([])).await), ids);
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+async fn other_requester(
+    store: std::sync::Arc<dyn stonetread::Store>,
+    clock: stonetread::ClockOffset,
+) {
+    let model = ScriptedProvider::new().then_call("send", json!({}));
+    let rt = Runtime::builder()
+        .store(store)
+        .clock(clock)
+        .model_provider(model.clone())
+        .agent(scripted_agent("assistant", vec![approval_tool("send")]))
+        .build()
+        .await
+        .unwrap();
+    let input = json!([{"role":"user","id":"m1","content":"send"}]);
+    let asked = card_post(&rt, "owner", input, json!([])).await;
+    assert_eq!(cards(&asked).len(), 1);
+    let newer = json!([{"role":"user","id":"m2","content":"hello"}]);
+    let queued = card_post_as(&rt, "another", newer, json!([]), "pat").await;
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert_eq!(cards(&queued), Vec::<String>::new());
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+macro_rules! card_test {
+    ($name:ident, $check:ident $(, $expire:expr)?) => {
+        mod $name {
+            use super::*;
+            use stonetread::ClockOffset;
+            use std::sync::Arc;
+            #[tokio::test]
+            async fn memory() {
+                let clock = ClockOffset::new();
+                $check(Arc::new(MemoryStore::with_clock(clock.clone())), clock $(, $expire)?).await;
+            }
+            #[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+            #[tokio::test]
+            async fn mysql() {
+                let clock = ClockOffset::new();
+                let db = stonetread_store::testing::TestDatabase::create_with_clock(
+                    "st_card", clock.clone(),
+                ).await.unwrap();
+                $check(Arc::new(db.store()), clock $(, $expire)?).await;
+            }
+        }
+    }
+}
+card_test!(open_card, card_boundary, false);
+card_test!(expired_card, card_boundary, true);
+card_test!(partial_card, one_of_two_expired);
+card_test!(private_card, other_requester);

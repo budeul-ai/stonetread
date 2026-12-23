@@ -112,6 +112,8 @@ pub(crate) struct Receipt {
     runs: Vec<RunId>,
     #[serde(default)]
     proof: Option<Proof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<stonetread_core::store::ResponseBoundary>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -311,6 +313,7 @@ impl Receipt {
                 .into(),
             runs,
             proof: offered.map(|o| o.accepted(input)),
+            boundary: None,
         }
     }
 
@@ -602,7 +605,33 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
-    pub fn entries(self) -> impl Iterator<Item = (String, Entry)> {
+    pub fn entries(
+        mut self,
+        through_seq: u64,
+        open: Vec<stonetread_core::Interrupt>,
+    ) -> impl Iterator<Item = (String, Entry)> {
+        // A new POST echoing an older message has its own boundary. A retry of the same
+        // wire ID never writes a new receipt, even after an answer on another worker.
+        let mut interrupts = Vec::new();
+        let mut blocked_elsewhere = BTreeSet::new();
+        for q in open {
+            if self.receipt.runs.is_empty() && q.agent != self.receipt.agent {
+                continue;
+            }
+            if q.requested_by
+                .as_ref()
+                .is_some_and(|by| by.id() != self.receipt.author)
+            {
+                blocked_elsewhere.insert(q.agent);
+            } else {
+                interrupts.push(q.id);
+            }
+        }
+        self.receipt.boundary = Some(stonetread_core::store::ResponseBoundary {
+            through_seq,
+            interrupts,
+            blocked_elsewhere: blocked_elsewhere.into_iter().collect(),
+        });
         let pointer = Entry::Effect {
             request: self.key.clone(),
         };

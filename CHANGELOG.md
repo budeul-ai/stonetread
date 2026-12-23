@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased · 0.2.0
+## 0.2.0
 
+- Rebuild model input for each dispatched question using saved run associations, including after approval and compaction. Later queued questions stay out of the current turn. A custom store can override `Store::dispatch_links` to avoid listing every run in a thread. [Dispatch](docs/design/multi-agent.md)
+- Replay pending interruptions at the boundary of the accepted request. Answered, declined and expired cards close without disclosing another requester's questions. Built-in stores persist this boundary in the existing receipt. Custom stores that omit `Store::response_boundary` keep the previous replay behavior. [AG-UI output](docs/design/output.md)
+- Hand a team command that lost its worker lease back to recovery. A lease renewal racing the failed reservation can no longer turn that interruption into a permanent failure.
+
+- Distinguish reported, estimated and historical usage in Rust and Python. Read optional cache totals and retention buckets without counting alternate spellings twice. Existing JSON records and the four positional Python fields remain readable. [Accounting guide](docs/components/model-provider.mdx#cache-usage)
 - Map mixed text and media input in its original order with `agui::media::map_content`. The application supplies the media policy. Publish a tool call's state and execution time with `agui::ToolActivity`, and restore A2UI surfaces at their place in a conversation with `a2ui::surface_positions`.
 - Use the native Gemini Developer API from Rust or Python with `gemini()` and a `gemini:<model-id>` agent. Stream text, call functions and resume after approval. Signed function turns stay in the model call record. [Provider guide](docs/components/model-provider.mdx#gemini)
 - Enable independent tasks for catalog or resolver agents with Rust `task_lead` or Python `task_leads`. When both a question and its public reply are in view, the model sees the recipient even if replies finished out of order.
@@ -16,6 +21,7 @@
 - Explicit provider prefixes and repeated resolver registrations are now checked. Add the provider prefix to model IDs that contain a colon.
 - Rust and Python can admit a public question and its independent task together with `start_task_for_message`. A task can inherit recent public conversation text and share its completed answer automatically or after review.
 - Use `wait_tasks` to read terminal snapshots in input order, or `wait_for` to submit a conversation run after the selected tasks succeed. [Task and run examples](docs/design/task-and-run.md)
+- Follow one independent task across turns in Rust and Python with `subscribe_task`. Resume after the last applied event without exposing the private journal to conversation subscribers. [Examples](docs/design/collaboration.md#task-events)
 - Tools on a linked root task can read the verified source message ID and sequence from `task_source`. Shared task messages stay out of unrelated AG-UI response streams.
 
 ## 0.1.0

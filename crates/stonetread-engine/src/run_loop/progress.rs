@@ -9,6 +9,7 @@ use crate::budget::Budget;
 
 pub(crate) struct Progress {
     pub(super) totals: RunTotals,
+    pub(super) turns: Option<super::turns::Turns>,
     budget: Budget,
     /// Last input included by `prepare_run` or `begin_step`.
     pub(super) boundary: u64,
@@ -25,6 +26,7 @@ impl Progress {
     ) -> Result<Self, Exit> {
         let mut progress = Self {
             totals: RunTotals::default(),
+            turns: None,
             budget,
             boundary,
             inherited_steps: 0,

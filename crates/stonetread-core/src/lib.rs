@@ -98,9 +98,9 @@ pub use id::{
 pub use limits::MAX_ACCOUNT_LEN;
 pub use message::{Activity, Message, Role, StoredMessage};
 pub use model::{
-    ChatMessage, FinishReason, FrameworkMessage, ModelError, ModelEvent, ModelParams,
+    CacheWrites, ChatMessage, FinishReason, FrameworkMessage, ModelError, ModelEvent, ModelParams,
     ModelProvider, ModelRegistry, ModelRequest, ModelSpec, ModelStream, ResolvedModel, Thinking,
-    ToolCallRequest, ToolSpec, ToolSpecBuilder, Usage,
+    ToolCallRequest, ToolSpec, ToolSpecBuilder, Usage, UsageSource,
 };
 pub use policy::{
     Compaction, CompactionInput, CompactionOutput, ContextPolicy, CustomCompaction,

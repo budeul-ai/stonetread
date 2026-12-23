@@ -42,6 +42,38 @@ let research = Agent::builder("research")
 
 `thread_usage`는 요청자의 일반 실행과 동기 자식, 독립 팀의 사용량을 합쳐 보여준다. `task_usage`는 본인 작업의 직접 비용과 하위 합계를 구분한다. [사용량 집계 기준](storage.md)을 참고한다.
 
+## 한 작업의 비공개 이벤트 읽기 {#task-events}
+
+`subscribe_task`는 지정한 Task의 답변 조각과 도구 이벤트를 순서대로 읽는다. 다른 워커가 처리하는 Task에도 연결할 수 있다. 같은 작업이 추가 지시를 받거나 자식의 답을 기다렸다가 새 Run으로 이어져도 구독을 유지한다. 같은 인스턴스에 새로 맡긴 후속 Task와 자식 Task는 각각 따로 구독한다.
+
+**앱이 대화 접근권과 요청자 신원을 확인한 뒤 서버에서만 읽는다.** 다른 요청자의 작업과 없는 작업은 모두 `INVALID_ARGUMENT`다. 이벤트에는 도구 인자, 결과, 추론이 포함될 수 있다. 화면에 허용한 항목만 골라 전달한다. 이 기록에는 대화용 `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`가 없으므로 AG-UI 응답으로 그대로 전송하지 않는다.
+
+```rust
+let mut events = rt.subscribe_task(&thread, task.id(), &owner, Subscribe::beginning()).await?;
+while let Some(frame) = events.next().await {
+    let frame = frame?;
+    // 이 작업에서 화면에 반영한 마지막 frame.seq를 보관한다.
+}
+let status = rt.task_usage(&thread, task.id(), &owner).await?.status;
+```
+
+```python
+events = rt.subscribe_task(thread, task.id, by=owner)
+try:
+    async for frame in events:
+        # 이 작업에서 화면에 반영한 마지막 frame.seq를 보관한다.
+        cursor = frame.seq
+finally:
+    await events.aclose()
+status = (await rt.task_usage(thread, task.id, by=owner)).status
+```
+
+- Rust의 `Subscribe::beginning()`, `Subscribe::join()`과 Python의 기본값은 보관된 처음부터 읽는다. 같은 대화·요청자·Task의 마지막 순번이 `n`이면 Rust는 `Subscribe::after(n)`, Python은 `after=n`으로 **그 다음**부터 읽는다. 순번 사이에 다른 작업의 이벤트가 있어 번호가 건너뛸 수 있다. 다른 작업이나 대화의 커서를 재사용하지 않는다.
+- 이미 정리된 범위로 돌아가거나 현재 기록보다 앞선 순번을 지정하면 `INVALID_ARGUMENT`다. 읽던 순번이 정리되면 저장소 오류로 끝난다. 먼저 `watch_tasks` 또는 `wait_tasks`로 상태와 결과를 복구한다. 재생이 필요하면 기존 표시를 초기화한 뒤 보관된 처음부터 읽는다.
+- 완료·실패·취소·만료된 작업은 마지막 실행이 정리된 뒤 남은 기록을 보내고 끝난다. Rust의 `until_idle()`을 지정해도 중간 대기 상태에서 닫지 않는다. 성공 여부는 Task 상태로 확인한다. 구독만 닫으면 실행은 계속된다.
+- 구독 중 대화가 삭제되거나 Runtime이 종료되면 `CUSTOM` `stonetread.closing`의 `reason`이 각각 `thread_deleted`, `shutdown`이다. 구독을 새로 열면 각각 `THREAD_DELETED`, `SHUT_DOWN` 오류다.
+- 사용자 정의 Store는 [요청자별 사용량](storage.md)을 지원해야 한다. 구독은 사용량 기록의 Task·인스턴스·실행 연결을 이용한다. [Rust와 두 저장소에서 검증한 예제](../../crates/stonetread/tests/task_events.rs) · [Python 예제](../../crates/stonetread-py/tests/test_subagents.py)
+
 ## 앱에서 시작하기
 
 아래는 런타임에 모델 제공자와 저장소를 등록하는 부분을 생략한 Rust 예다. `lead`와 `mail`을 같은 Runtime에 등록한다.

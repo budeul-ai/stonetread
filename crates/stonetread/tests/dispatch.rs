@@ -389,3 +389,209 @@ async fn archived_plan_stops_waiting() {
     .await
     .unwrap();
 }
+
+async fn turn_host(store: Arc<dyn Store>, model: &ScriptedProvider, compact: bool) -> Runtime {
+    let mut builder = Runtime::builder()
+        .store(store)
+        .model_provider(model.clone())
+        .agent(support::scripted_agent(
+            "bot",
+            vec![support::approval_tool("publish")],
+        ))
+        .agent(support::scripted_agent("summary", vec![]));
+    if compact {
+        builder = builder.context_policy(
+            ContextPolicy::new().compaction(Compaction::custom("through-b", ThroughB)),
+        );
+    }
+    builder.build().await.unwrap()
+}
+
+/// A, B and C are all admitted before A can answer. The transcript stays in admission
+/// order; each model must see the input for its own plan next to its own actions.
+async fn queued_turns(store: Arc<dyn Store>, compact: bool) {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .then(Reply::text("answer-a").pause_after(0, pause.clone()))
+        .then_call("publish", serde_json::json!({}))
+        .then_text("answer-b")
+        .then_text("answer-c")
+        .then_text("summary-c");
+    let rt = turn_host(store.clone(), &model, compact).await;
+    let thread = ThreadId::generate();
+    let author = Author::user("sam");
+    let send = |id: &str| {
+        Message::user(format!("question-{id}"))
+            .id(id)
+            .author(&author)
+    };
+    let job = DispatchPlan::start("bot");
+    let a = rt.dispatch(&thread, send("a"), job.clone()).await.unwrap();
+    pause.entered().await;
+    let b = rt.dispatch(&thread, send("b"), job.clone()).await.unwrap();
+    rt.dispatch(&thread, send("c"), job.then_on_success("summary"))
+        .await
+        .unwrap();
+    pause.release();
+    assert_eq!(a.wait().await.unwrap().status, DispatchStatus::Succeeded);
+    assert_eq!(b.wait().await.unwrap().status, DispatchStatus::WaitingInput);
+    rt.shutdown().await;
+    // Reconstruct the projection on another worker, including the interrupted step.
+    let rt = turn_host(store, &model, compact).await;
+    let pending = rt.snapshot(&thread).await.unwrap().pending_questions;
+    rt.answer(&thread, [Answer::approve(&pending[0].id)], &author)
+        .await
+        .unwrap();
+    for id in ["b", "c"] {
+        let job = rt.dispatch_handle(&thread, id).await.unwrap();
+        assert_eq!(job.wait().await.unwrap().status, DispatchStatus::Succeeded);
+    }
+    let requests = model.requests();
+    let texts = |index: usize| support::request_text(&model, index);
+    let before = texts(1);
+    assert!(before.ends_with("question-b"), "{before}");
+    assert!(!before.contains("question-c"), "{before}");
+    if compact {
+        assert!(before.contains("old turns"), "{before}");
+    } else {
+        assert!(
+            before.find("question-a").unwrap() < before.find("answer-a").unwrap(),
+            "{before}"
+        );
+    }
+    let resumed = texts(2);
+    assert!(!resumed.contains("question-c"), "{resumed}");
+    assert!(
+        resumed.find("question-b").unwrap() < resumed.find("done").unwrap(),
+        "{resumed}"
+    );
+    assert!(
+        requests[2]
+            .messages()
+            .last()
+            .unwrap()
+            .text()
+            .contains("done")
+    );
+    let next = texts(3);
+    assert!(next.ends_with("question-c"), "{next}");
+    if !compact {
+        let positions = [
+            "question-a",
+            "answer-a",
+            "question-b",
+            "done",
+            "answer-b",
+            "question-c",
+        ]
+        .map(|s| next.find(s).unwrap());
+        assert!(positions.is_sorted(), "{next}");
+    }
+    let summary = texts(4);
+    assert!(
+        summary.find("question-c").unwrap() < summary.find("answer-c").unwrap(),
+        "{summary}"
+    );
+    let stored = rt.stored_messages(&thread).await.unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .take(3)
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        ["question-a", "question-b", "question-c"]
+    );
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+/// An interrupted step can have a tool result but no final answer.
+async fn cancelled_turn(store: Arc<dyn Store>) {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .then_call("publish", serde_json::json!({}))
+        .then(Reply::text("unpublished").pause_after(0, pause.clone()))
+        .then_text("answer-b");
+    let rt = turn_host(store, &model, false).await;
+    let thread = ThreadId::generate();
+    let author = Author::user("sam");
+    let job = DispatchPlan::start("bot");
+    let a = rt.dispatch(&thread, input("a"), job.clone()).await.unwrap();
+    assert_eq!(a.wait().await.unwrap().status, DispatchStatus::WaitingInput);
+    let b = rt
+        .dispatch(
+            &thread,
+            Message::user("question-b").id("b").author(&author),
+            job,
+        )
+        .await
+        .unwrap();
+    let pending = rt.snapshot(&thread).await.unwrap().pending_questions;
+    rt.answer(&thread, [Answer::approve(&pending[0].id)], &author)
+        .await
+        .unwrap();
+    pause.entered().await;
+    a.cancel().await.unwrap();
+    pause.release();
+    assert_eq!(a.wait().await.unwrap().status, DispatchStatus::Cancelled);
+    assert_eq!(b.wait().await.unwrap().status, DispatchStatus::Succeeded);
+    let next = support::request_text(&model, 2);
+    assert!(
+        next.contains("done") && next.ends_with("question-b"),
+        "{next}"
+    );
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+struct ThroughB;
+impl stonetread::CustomCompaction for ThroughB {
+    fn compact<'a>(
+        &'a self,
+        input: &'a stonetread::CompactionInput,
+    ) -> futures::future::BoxFuture<'a, Result<Option<stonetread::CompactionOutput>, ContextError>>
+    {
+        Box::pin(async move {
+            Ok(input
+                .messages
+                .iter()
+                .find(|m| m.content == "question-b")
+                .map(|m| stonetread::CompactionOutput::new(m.seq, "old turns")))
+        })
+    }
+}
+
+#[tokio::test]
+async fn queued_dispatch_order_in_memory() {
+    support::within(
+        "cancel after result",
+        Box::pin(cancelled_turn(Arc::new(MemoryStore::new()))),
+    )
+    .await;
+    for compact in [false, true] {
+        support::within(
+            "queued turns",
+            Box::pin(queued_turns(Arc::new(MemoryStore::new()), compact)),
+        )
+        .await;
+    }
+}
+#[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+#[tokio::test]
+async fn queued_dispatch_order_in_mysql() {
+    let db = TestDatabase::create("st_queued_dispatch").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        Box::pin(cancelled_turn(Arc::new(db.store()))),
+    )
+    .await
+    .unwrap();
+    for compact in [false, true] {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(queued_turns(Arc::new(db.store()), compact)),
+        )
+        .await
+        .unwrap();
+    }
+}

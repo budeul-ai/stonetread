@@ -79,10 +79,18 @@ pub async fn scoped_synchronous_runs_and_pending_wait(h: &Harness) {
         .await
         .unwrap();
     let result = h.store.thread_usage(&id, &by).await.unwrap();
-    assert_eq!(
-        result.usage,
-        Usage::new(24, 9).cached_tokens(5).reasoning_tokens(1)
-    );
+    // Only the parent reported cache reads. Preserve the known subset but
+    // do not imply a cache miss for the failed child.
+    let mut expected = Usage::new(20, 7).cached_tokens(5);
+    expected.add(Usage::new(4, 2).reasoning_tokens(1));
+    assert_eq!(result.usage, expected);
+    assert_eq!(result.usage.input_tokens, 24);
+    assert_eq!(result.usage.output_tokens, 9);
+    assert_eq!(result.usage.reasoning_tokens, 1);
+    assert_eq!(result.usage.cached_tokens, 5);
+    assert_eq!(result.usage.cache_read(), None);
+    assert_eq!(result.usage.cache_write(), None);
+    assert_eq!(result.usage.uncached_input(), None);
     assert_eq!(result.runs.len(), 2);
     assert_eq!(result.runs[0].kind, RunKind::Thread);
     assert_eq!(result.runs[1].kind, RunKind::Subagent);

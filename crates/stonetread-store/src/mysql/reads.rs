@@ -281,6 +281,30 @@ pub(super) async fn cancel_requests(store: &MysqlStore, runs: &[RunRef]) -> Res<
         .collect())
 }
 
+/// Project the dispatch keys only: a run's agent snapshot can be much larger than its answer.
+pub(super) async fn dispatch_links(
+    store: &MysqlStore,
+    scope: &ExecutionScope,
+    inputs: &[stonetread_core::MessageId],
+) -> Res<Vec<(RunId, stonetread_core::MessageId)>> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT r.run_key, CAST(r.dispatch_key AS CHAR CHARACTER SET utf8mb4) FROM st_runs r \
+         JOIN st_execution_scopes t ON t.id = r.scope_id WHERE t.scope_key = ",
+    );
+    sql.push_bind(scope.storage_key().into_owned())
+        .push(" AND r.dispatch_key IN (");
+    bind_text_list(&mut sql, inputs.iter().map(ToString::to_string).collect());
+    sql.push(")");
+    let rows: Vec<(String, String)> = sql.build_query_as().fetch_all(&store.pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(run, id)| (RunId::from(run), stonetread_core::MessageId::from(id)))
+        .collect())
+}
+
 /// Use the scoped run key and the continuation index without fetching run snapshots.
 pub(super) async fn first_continuation(
     store: &MysqlStore,

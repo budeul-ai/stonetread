@@ -287,6 +287,16 @@ pub async fn only_a_live_writer_can_retry_a_revision_conflict(h: &Harness) {
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert!(std::error::Error::source(&error).is_none());
+    h.advance(super::build::LEASE + Duration::from_secs(1));
+    let expired = teams
+        .save_team_checked(newer.clone(), vec![], &quiet, origin)
+        .await
+        .unwrap_err();
+    assert_eq!(expired.code(), ErrorCode::InvalidArgument);
+    assert!(std::error::Error::source(&expired).is_some_and(
+        <dyn std::error::Error + 'static>::is::<stonetread_core::store::ExpiredTeamLease>
+    ));
     let after = teams.team("root").await.unwrap().unwrap();
     assert_eq!(after.version, newer.version + 1);
     assert_eq!(after.state, newer.state);

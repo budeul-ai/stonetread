@@ -120,3 +120,42 @@ async def test_agui_dispatch_new_messages_only_and_rolls_back() -> None:
         assert result.message_id == "m2"
         assert result.final_message and result.final_message.text == "follow-up"
     model.assert_done()
+
+
+async def check_queued_turns(store: MemoryStore | MysqlStore) -> None:
+    pause = Pause()
+    model = ScriptedProvider([
+        Reply.text("answer-A").pause_after(0, pause), Text("answer-B"), Text("answer-C")
+    ])
+    plan = DispatchPlan.start("helper")
+    async with Runtime(
+        store=store, model_providers=[model], agents=[Agent("helper", model="scripted")]
+    ) as rt:
+        jobs = []
+        try:
+            for key in ("A", "B", "C"):
+                question = Message.user(f"question-{key}", author="user:sam", id=key)
+                jobs.append(await rt.dispatch("waiting", question, plan=plan))
+                if key == "A":
+                    await pause.entered()
+        finally:
+            pause.release()
+        for job in jobs:
+            assert (await job.wait()).status == "succeeded"
+        for i in (1, 2):
+            turns = [m.text.split()[-1] for m in model.requests[i].messages if m.role != "system"]
+            assert turns == ["question-A", "answer-A", "question-B", "answer-B", "question-C"][:2*i+1]
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_separates_queued_inputs() -> None:
+    await asyncio.wait_for(check_queued_turns(MemoryStore()), 15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.mysql
+async def test_dispatch_separates_queued_mysql_inputs(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await asyncio.wait_for(check_queued_turns(store), 30)

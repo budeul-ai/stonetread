@@ -667,6 +667,14 @@ python = "crates/stonetread-py/tests/test_dispatch.py::test_agui_dispatch_new_me
 rust = "crates/stonetread/tests/dispatch.rs::mixed_history"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_dispatch.py::test_dispatch_separates_queued_inputs"
+rust = "crates/stonetread/tests/dispatch.rs::queued_dispatch_order_in_memory"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_dispatch.py::test_dispatch_separates_queued_mysql_inputs"
+rust = "crates/stonetread/tests/dispatch.rs::queued_dispatch_order_in_mysql"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_external_intake.py::test_memory_deliveries_replay_across_runtimes"
 rust = "crates/stonetread/tests/external_intake.rs::memory_deliveries_replay_across_runtimes"
 
@@ -1313,3 +1321,11 @@ rust = "crates/stonetread/tests/definitions.rs::published_agent_accepts_tasks_by
 [[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_task_leads_require_one_resolver_and_a_unique_key"
 rust = "crates/stonetread/tests/definitions.rs::task_leads_require_one_resolver_and_a_unique_key"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_private_replay_and_steering"
+rust = "crates/stonetread/tests/task_events.rs::private_replay_and_steering"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_private_replay_and_steering_mysql"
+rust = "crates/stonetread/tests/task_events.rs::private_replay_and_steering_mysql"

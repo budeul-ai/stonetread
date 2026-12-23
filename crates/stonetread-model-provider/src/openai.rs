@@ -14,13 +14,15 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use stonetread_core::model::{
     ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelProvider, ModelRequest,
-    ModelSpec, ModelStream, ModelToolContext, Usage,
+    ModelSpec, ModelStream, ModelToolContext,
 };
 
 use crate::{QWEN_API_KEY, QWEN_BASE_URL, api_key};
 #[cfg(test)]
-use stonetread_core::model::Thinking;
+use stonetread_core::model::{Thinking, Usage};
 
+mod usage;
+pub use usage::OpenAiUsage;
 mod policy;
 pub use policy::{ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy};
 
@@ -540,21 +542,7 @@ impl EventReader for ChunkReader {
             }
         }
         if let Some(usage) = chunk.usage {
-            events.push(ModelEvent::Usage(
-                Usage::new(usage.prompt_tokens, usage.completion_tokens)
-                    .reasoning_tokens(
-                        usage
-                            .completion_tokens_details
-                            .unwrap_or_default()
-                            .reasoning_tokens,
-                    )
-                    .cached_tokens(
-                        usage
-                            .prompt_tokens_details
-                            .unwrap_or_default()
-                            .cached_tokens,
-                    ),
-            ));
+            events.push(ModelEvent::Usage(usage.into()));
         }
         Ok(events)
     }
@@ -565,7 +553,7 @@ struct Chunk {
     id: Option<String>,
     #[serde(default)]
     choices: Vec<Choice>,
-    usage: Option<WireUsage>,
+    usage: Option<OpenAiUsage>,
     error: Option<Value>,
     code: Option<Value>,
     message: Option<String>,
@@ -598,28 +586,6 @@ struct ToolCallDelta {
 struct FunctionDelta {
     name: Option<String>,
     arguments: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireUsage {
-    #[serde(default)]
-    prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-    prompt_tokens_details: Option<PromptDetails>,
-    completion_tokens_details: Option<CompletionDetails>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct PromptDetails {
-    #[serde(default)]
-    cached_tokens: u64,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct CompletionDetails {
-    #[serde(default)]
-    reasoning_tokens: u64,
 }
 
 #[cfg(test)]

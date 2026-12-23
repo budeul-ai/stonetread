@@ -110,6 +110,12 @@ impl RunRef {
     }
 }
 
+/// Error source when a team's step reservation lost its lease under the store lock.
+/// A concurrent renewal can make a subsequent read look active again.
+#[derive(Debug, thiserror::Error)]
+#[error("the initiating run is no longer active")]
+pub struct ExpiredTeamLease;
+
 /// What a writer has to match to write for a run (storage.md "쓰기 확인").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fence {
@@ -864,6 +870,19 @@ pub struct SubagentResult {
     pub message: Message,
     /// The call's `error`, for a call that did not succeed.
     pub error: Option<String>,
+}
+
+/// Where a tracked response began. Only question IDs are saved; the response reads
+/// the original questions in this scope, never a copy of their arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseBoundary {
+    /// The last committed event when this wire request was first accepted.
+    pub through_seq: u64,
+    /// The approval, retry and input questions open at that instant.
+    pub interrupts: Vec<QuestionId>,
+    /// Agents blocked by a different requester's card. Its ID and body stay private.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_elsewhere: Vec<AgentKey>,
 }
 
 /// The committed input and the run responsible for newly accepted ordinary messages.
@@ -2435,6 +2454,37 @@ pub trait Store: Send + Sync + 'static {
     ///   the first rows of that order.
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>>;
 
+    /// Run-to-input associations for dispatches in a model's message window. Include
+    /// every step and continuation. Stores can supply just the keys instead of snapshots.
+    fn dispatch_links<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        inputs: &'a [MessageId],
+    ) -> StoreFuture<'a, Vec<(RunId, MessageId)>> {
+        Box::pin(async move {
+            let wanted: std::collections::HashSet<_> = inputs.iter().collect();
+            Ok(self
+                .runs(&RunQuery::new(scope))
+                .await?
+                .into_iter()
+                .filter_map(|run| {
+                    let id = run.request.dispatch_id?;
+                    wanted.contains(&id).then_some((run.run_id, id))
+                })
+                .collect())
+        })
+    }
+
+    /// The open interrupts and event boundary captured atomically with a wire request.
+    /// An older receipt or a store without this read keeps the original execution replay.
+    fn response_boundary<'a>(
+        &'a self,
+        _scope: &'a ExecutionScope,
+        _request: &'a RunId,
+    ) -> StoreFuture<'a, Option<ResponseBoundary>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// The earliest run of this agent in this scope that continues `asking` (RD3).
     /// Only this run announces the sub-agents' results. Later readers of a non-blocking
     /// reply can have the same `continues` value. Backends can look up the key directly.
@@ -2746,28 +2796,23 @@ mod tests {
 
     #[test]
     fn run_totals_round_trip_through_json_in_their_stored_shape() {
-        let totals = RunTotals {
-            steps: 3,
-            usage: Usage {
-                input_tokens: 10,
-                output_tokens: 5,
-                reasoning_tokens: 2,
-                cached_tokens: 1,
+        let legacy = serde_json::json!({
+            "steps": 3,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "reasoning_tokens": 2,
+                "cached_tokens": 1,
             },
-        };
+        });
+        let totals: RunTotals = serde_json::from_value(legacy).unwrap();
+        assert_eq!(totals.steps, 3);
+        let usage = totals.usage;
+        assert_eq!((usage.input_tokens, usage.output_tokens), (10, 5));
+        assert_eq!((usage.reasoning_tokens, usage.cached_tokens), (2, 1));
+        assert_eq!(usage.source, crate::model::UsageSource::Unknown);
+        assert_eq!((usage.cache_read(), usage.cache_write()), (None, None));
         let json = serde_json::to_value(totals).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "steps": 3,
-                "usage": {
-                    "input_tokens": 10,
-                    "output_tokens": 5,
-                    "reasoning_tokens": 2,
-                    "cached_tokens": 1,
-                },
-            })
-        );
         assert_eq!(serde_json::from_value::<RunTotals>(json).unwrap(), totals);
     }
 

@@ -68,8 +68,9 @@ def test_openai_room_tool_round_trip(monkeypatch: pytest.MonkeyPatch, room: str)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured", ["settings", "environment"])
+@pytest.mark.parametrize("report_usage", [False, True])
 async def test_responses_provider_streams_text_and_usage(
-    monkeypatch: pytest.MonkeyPatch, configured: str,
+    monkeypatch: pytest.MonkeyPatch, configured: str, report_usage: bool,
 ) -> None:
     from stonetread import Agent, MemoryStore, Message, OpenAiCompatible, Runtime, openai_responses
 
@@ -84,17 +85,23 @@ async def test_responses_provider_streams_text_and_usage(
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            events = [
+            events: list[dict[str, Any]] = [
                 {"type": "response.output_text.delta", "sequence_number": 1,
                  "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "서울"},
                 {"type": "response.completed", "sequence_number": 2, "response": {
                     "object": "response", "id": "resp_1", "model": "gpt", "created_at": 123,
                     "status": "completed", "output": [],
                     "usage": {"input_tokens": 8, "output_tokens": 3, "total_tokens": 11,
-                              "input_tokens_details": {"cached_tokens": 2},
+                              "input_tokens_details": {
+                                  "cached_tokens": 2, "cache_write_tokens": 4,
+                                  "cache_creation_tokens": 4,
+                                  "cache_write_tokens_details": {"ttl_30m_tokens": 3},
+                              },
                               "output_tokens_details": {"reasoning_tokens": 1}},
                 }},
             ]
+            if not report_usage:
+                del events[-1]["response"]["usage"]
             for event in events:
                 self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode())
 
@@ -119,7 +126,20 @@ async def test_responses_provider_streams_text_and_usage(
                 result = await run.wait()
                 assert result.outcome == "succeeded", result.error
                 assert result.text == "서울"
-                assert (result.usage.input_tokens, result.usage.output_tokens) == (8, 3)
+                if report_usage:
+                    assert (result.usage.input_tokens, result.usage.output_tokens) == (8, 3)
+                    assert result.usage.source == "provider"
+                    assert result.usage.cache_read_tokens == result.usage.cached_tokens == 2
+                    assert result.usage.cache_write_tokens == 4
+                    assert result.usage.uncached_input_tokens == 2
+                    assert result.usage.cache_writes_by_ttl == ((1800, 3), (None, 1))
+                else:
+                    assert result.usage.source == "estimated"
+                    assert result.usage.input_tokens > 0
+                    assert result.usage.cache_read_tokens is None
+                    assert result.usage.cache_write_tokens is None
+                    assert result.usage.uncached_input_tokens is None
+                    assert result.usage.cache_writes_by_ttl == ()
         finally:
             server.shutdown()
             thread.join()

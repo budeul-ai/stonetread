@@ -434,7 +434,7 @@ async fn partial_stream_without_preflight_counts_the_request_and_cut_text() -> a
         .sum::<u64>();
     let calls = store.model_calls(&run.run_ref()).await?;
     assert!(calls[0].usage_estimated);
-    assert_eq!(calls[0].usage, Usage::new(input, 2));
+    assert_eq!(calls[0].usage, Usage::new(input, 2).estimated());
     assert_eq!(result.usage, calls[0].usage);
     model.assert_done();
     rt.shutdown().await;

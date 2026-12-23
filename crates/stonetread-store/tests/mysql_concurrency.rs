@@ -1836,7 +1836,7 @@ async fn a_write_cycle_is_one_round_trip() {
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_has_one_snapshot_across_pools_and_concurrent_updates() {
-    use stonetread_core::{Author, TaskStatus, Usage};
+    use stonetread_core::{Author, TaskStatus, UsageSource};
     let Some(db) = database().await else { return };
     let writer = db.store().await;
     writer.pool().execute(
@@ -1893,7 +1893,14 @@ async fn usage_has_one_snapshot_across_pools_and_concurrent_updates() {
             };
             let waiting = task.status == TaskStatus::Waiting;
             assert_eq!(report.active, waiting);
-            assert_eq!(task.usage, Usage::new(if waiting { 1 } else { 2 }, 1));
+            // The SQL fixture predates usage provenance. Updates only change
+            // input_tokens and must not turn it into a provider report.
+            let usage = task.usage;
+            assert_eq!(usage.input_tokens, if waiting { 1 } else { 2 });
+            assert_eq!(usage.output_tokens, 1);
+            assert_eq!((usage.reasoning_tokens, usage.cached_tokens), (0, 0));
+            assert_eq!(usage.source, UsageSource::Unknown);
+            assert_eq!((usage.cache_read(), usage.cache_write()), (None, None));
             assert_eq!(report.usage, task.subtree_usage);
             assert_eq!(report.runs.len(), 1);
         }

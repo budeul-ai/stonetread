@@ -41,7 +41,8 @@ mod sse;
 #[cfg(feature = "openai-responses")]
 pub use openai::openai_responses;
 pub use openai::{
-    OpenAiCompatible, ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy, openai, qwen_cloud,
+    OpenAiCompatible, OpenAiUsage, ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy, openai,
+    qwen_cloud,
 };
 
 /// The environment variable that holds the Qwen Cloud key.

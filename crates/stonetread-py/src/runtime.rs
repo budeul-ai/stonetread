@@ -1148,6 +1148,24 @@ impl NativeRuntime {
         )
     }
 
+    fn subscribe_task<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        task_id: String,
+        by: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = convert::numeric)] after: Option<u64>,
+    ) -> PyResult<Opening<'py, ResponseSubscription>> {
+        ResponseSubscription::task(
+            py,
+            self.facade.clone(),
+            thread_id(thread),
+            task_id,
+            author(by, "by")?,
+            after,
+        )
+    }
+
     fn watch_tasks<'py>(
         &self,
         py: Python<'py>,

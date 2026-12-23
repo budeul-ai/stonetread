@@ -317,12 +317,21 @@ class ThreadActivity:
 
 @dataclass(frozen=True, slots=True)
 class Usage:
-    """Tokens a run used."""
+    """Input includes cache reads and writes. Missing or partial counts are None.
+
+    cached_tokens and cache_writes_by_ttl retain known counts even for partial
+    reports. A bucket contains (retention in seconds or None, token count).
+    """
 
     input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
     cached_tokens: int = 0
+    source: Literal["unknown", "provider", "estimated", "mixed"] = "unknown"
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    uncached_input_tokens: int | None = None
+    cache_writes_by_ttl: tuple[tuple[int | None, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

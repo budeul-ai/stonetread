@@ -143,6 +143,22 @@ impl StoreReads {
         self.store.questions(query)
     }
 
+    pub(crate) fn dispatch_links<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        inputs: &'a [MessageId],
+    ) -> StoreFuture<'a, Vec<(stonetread_core::RunId, MessageId)>> {
+        self.store.dispatch_links(scope, inputs)
+    }
+
+    pub(crate) fn dispatch_snapshot<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        id: &'a MessageId,
+    ) -> StoreFuture<'a, stonetread_core::DispatchSnapshot> {
+        self.store.dispatch_snapshot(thread, id)
+    }
+
     /// The latest compaction summary of the agent in the thread.
     pub fn latest_compaction<'a>(
         &'a self,
