@@ -253,7 +253,7 @@ async fn read_own_calls(
 }
 
 async fn read_window(
-    live: &Live,
+    live: &mut Live,
     boundary: u64,
     mut history: Vec<StoredMessage>,
 ) -> Result<Window, Exit> {
@@ -289,6 +289,21 @@ async fn read_window(
             false
         }
     });
+    if let Some(target) = &live.owned.record.request.dispatch_id
+        && live.progress.turns.is_none()
+    {
+        live.progress.turns = Some(super::turns::Turns::load(live, target, &history).await?);
+    }
+    if let Some(turns) = &live.progress.turns {
+        history.retain(|row| {
+            if turns.deferred(row) {
+                first_unread = Some(first_unread.map_or(row.seq, |seq| seq.min(row.seq)));
+                false
+            } else {
+                true
+            }
+        });
+    }
     let messages = history;
     let calls = read_own_calls(live, &messages).await?;
     let mut question_ids: Vec<QuestionId> = messages
@@ -317,33 +332,11 @@ async fn read_window(
             .map(|question| (question.question_id.clone(), question))
             .collect()
     };
-    // The newest person message the run answers is always kept as written: when no person message up to the boundary is left after the
-    // compaction, the newest one before it is read.
     let kept = match &compaction {
-        Some(compaction)
-            if !messages.iter().any(|stored| {
-                stored.seq <= boundary
-                    && stored.message.role == Role::User
-                    && stored.message.visible
-                    && stored.message.is_read_by(live.key())
-            }) =>
-        {
-            let query = MessageQuery::new(thread)
-                .through_seq(compaction.through_seq.min(boundary))
-                .context_for(live.key().clone())
-                .roles([Role::User])
-                .visible_only();
-            read(|| live.store().messages(&query))
-                .await?
-                .into_iter()
-                .rfind(|stored| {
-                    stored.seq <= compaction.through_seq.min(boundary)
-                        && stored.message.role == Role::User
-                        && stored.message.visible
-                        && stored.message.is_read_by(live.key())
-                })
+        Some(summary) => {
+            kept_input(live, &messages, boundary, summary.through_seq.min(boundary)).await?
         }
-        _ => None,
+        None => None,
     };
     Ok(Window {
         compaction,
@@ -356,15 +349,48 @@ async fn read_window(
     })
 }
 
+/// Restore exactly the plan's input after compaction. Without a plan the newest
+/// visible person message is retained when none remain in the current window.
+async fn kept_input(
+    live: &Live,
+    messages: &[StoredMessage],
+    boundary: u64,
+    through: u64,
+) -> Result<Option<StoredMessage>, Exit> {
+    if let Some(turns) = &live.progress.turns {
+        return turns.restore(live, through).await;
+    }
+    let readable =
+        |row: &StoredMessage| row.role == Role::User && row.visible && row.is_read_by(live.key());
+    if messages
+        .iter()
+        .any(|row| row.seq <= boundary && readable(row))
+    {
+        return Ok(None);
+    }
+    let query = MessageQuery::new(&live.owned.record.scope)
+        .through_seq(through)
+        .context_for(live.key())
+        .roles([Role::User])
+        .visible_only();
+    Ok(read(|| live.store().messages(&query))
+        .await?
+        .into_iter()
+        .rfind(|row| row.seq <= through && readable(row)))
+}
+
 /// The step's request, with the name marks it put on others' messages (D34).
 pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<String>) {
+    let mut messages: Vec<_> = window.kept.iter().chain(&window.messages).collect();
+    if let Some(turns) = &live.progress.turns {
+        turns.order(&mut messages);
+    }
     build_request(&ContextInput {
         snapshot: &live.snapshot,
         agent: live.key(),
         run_id: &live.owned.record.run_id,
         compaction: window.compaction.as_ref(),
-        messages: &window.messages,
-        kept: window.kept.as_ref(),
+        messages: &messages,
         results: &window.results,
         calls: &window.calls,
         questions: &window.questions,

@@ -274,7 +274,9 @@ impl Store for MemoryStore {
                     }
                     let (record, writes) = review.finish()?;
                     if let Some(writes) = writes {
-                        Arc::make_mut(&mut tx.rows.receipts).extend(writes.entries());
+                        let entries =
+                            writes.entries(tx.rows.last_event_seq, tx.rows.open_interrupts());
+                        Arc::make_mut(&mut tx.rows.receipts).extend(entries);
                     }
                     Ok(record)
                 })
@@ -826,6 +828,51 @@ impl Store for MemoryStore {
                 id.validate()?;
             }
             Ok(self.with(|world, _| reads::runs(world, query)))
+        })
+    }
+
+    fn dispatch_links<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        inputs: &'a [stonetread_core::MessageId],
+    ) -> StoreFuture<'a, Vec<(RunId, stonetread_core::MessageId)>> {
+        Box::pin(async move {
+            scope.validate()?;
+            let wanted: std::collections::HashSet<_> = inputs.iter().collect();
+            let world = self.world();
+            let Some(state) = world.scopes.get(scope) else {
+                return Ok(Vec::new());
+            };
+            Ok(state
+                .rows
+                .runs
+                .iter()
+                .filter_map(|row| {
+                    let id = row.run.request.dispatch_id.as_ref()?;
+                    wanted
+                        .contains(id)
+                        .then(|| (row.run.run_id.clone(), id.clone()))
+                })
+                .collect())
+        })
+    }
+
+    fn response_boundary<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        request: &'a RunId,
+    ) -> StoreFuture<'a, Option<stonetread_core::store::ResponseBoundary>> {
+        Box::pin(async move {
+            scope.validate()?;
+            request.validate()?;
+            let world = self.world();
+            let Some(state) = world.scopes.get(scope) else {
+                return Ok(None);
+            };
+            Ok(match state.rows.receipts.get(&format!("r:{request}")) {
+                Some(crate::receipt::Entry::Request(receipt)) => receipt.boundary.clone(),
+                _ => None,
+            })
         })
     }
 

@@ -110,6 +110,12 @@ impl RunRef {
     }
 }
 
+/// Error source when a team's step reservation lost its lease under the store lock.
+/// A concurrent renewal can make a subsequent read look active again.
+#[derive(Debug, thiserror::Error)]
+#[error("the initiating run is no longer active")]
+pub struct ExpiredTeamLease;
+
 /// What a writer has to match to write for a run (storage.md "쓰기 확인").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fence {
@@ -864,6 +870,19 @@ pub struct SubagentResult {
     pub message: Message,
     /// The call's `error`, for a call that did not succeed.
     pub error: Option<String>,
+}
+
+/// Where a tracked response began. Only question IDs are saved; the response reads
+/// the original questions in this scope, never a copy of their arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseBoundary {
+    /// The last committed event when this wire request was first accepted.
+    pub through_seq: u64,
+    /// The approval, retry and input questions open at that instant.
+    pub interrupts: Vec<QuestionId>,
+    /// Agents blocked by a different requester's card. Its ID and body stay private.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_elsewhere: Vec<AgentKey>,
 }
 
 /// The committed input and the run responsible for newly accepted ordinary messages.
@@ -2434,6 +2453,37 @@ pub trait Store: Send + Sync + 'static {
     ///   first). `created_before` keeps the runs made strictly before its time. `limit` takes
     ///   the first rows of that order.
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>>;
+
+    /// Run-to-input associations for dispatches in a model's message window. Include
+    /// every step and continuation. Stores can supply just the keys instead of snapshots.
+    fn dispatch_links<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        inputs: &'a [MessageId],
+    ) -> StoreFuture<'a, Vec<(RunId, MessageId)>> {
+        Box::pin(async move {
+            let wanted: std::collections::HashSet<_> = inputs.iter().collect();
+            Ok(self
+                .runs(&RunQuery::new(scope))
+                .await?
+                .into_iter()
+                .filter_map(|run| {
+                    let id = run.request.dispatch_id?;
+                    wanted.contains(&id).then_some((run.run_id, id))
+                })
+                .collect())
+        })
+    }
+
+    /// The open interrupts and event boundary captured atomically with a wire request.
+    /// An older receipt or a store without this read keeps the original execution replay.
+    fn response_boundary<'a>(
+        &'a self,
+        _scope: &'a ExecutionScope,
+        _request: &'a RunId,
+    ) -> StoreFuture<'a, Option<ResponseBoundary>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// The earliest run of this agent in this scope that continues `asking` (RD3).
     /// Only this run announces the sub-agents' results. Later readers of a non-blocking

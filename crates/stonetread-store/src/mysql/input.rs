@@ -517,7 +517,8 @@ pub(super) async fn record_response(
         }
         let (record, writes) = review.finish()?;
         if let Some(writes) = writes {
-            for (key, entry) in writes.entries() {
+            for (key, entry) in writes.entries(tx.scope.last_event_seq, tx.open_interrupts().await?)
+            {
                 save_receipt(&mut tx, &key, &entry).await?;
             }
         }
@@ -525,6 +526,23 @@ pub(super) async fn record_response(
     }
     .await;
     tx.finish(result).await
+}
+
+pub(super) async fn response_boundary(
+    store: &MysqlStore,
+    scope: &ExecutionScope,
+    request: &stonetread_core::RunId,
+) -> Res<Option<stonetread_core::store::ResponseBoundary>> {
+    let row: Option<Option<Json<stonetread_core::store::ResponseBoundary>>> = sqlx::query_scalar(
+        "SELECT JSON_EXTRACT(r.receipt, '$.boundary') FROM st_response_receipts r \
+         JOIN st_execution_scopes s ON s.id = r.scope_id \
+         WHERE s.scope_key = ? AND r.receipt_key = ?",
+    )
+    .bind(scope.storage_key())
+    .bind(format!("r:{request}"))
+    .fetch_optional(&store.pool)
+    .await?;
+    Ok(row.flatten().map(|Json(boundary)| boundary))
 }
 
 pub(super) async fn save_receipt(tx: &mut Tx, key: &str, entry: &crate::receipt::Entry) -> Res<()> {

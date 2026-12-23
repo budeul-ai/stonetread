@@ -9,8 +9,9 @@ use ag_ui::{
 };
 use futures::{Stream, StreamExt};
 use stonetread_core::{
-    Error, ExecutionScope, MessageQuery, QuestionKind, QuestionQuery, QuestionStatus, Result,
-    RunId, RunRecord, RunRef, RunStatus, StoredMessage, ThreadId, ToolCallQuery, ToolCallStatus,
+    Error, ExecutionScope, MessageQuery, QuestionKind, QuestionQuery, QuestionRecord,
+    QuestionStatus, Result, RunId, RunRecord, RunRef, RunStatus, StoredMessage, ThreadId,
+    ToolCallQuery, ToolCallStatus,
 };
 
 use super::{Frame, Subscription, Subscriptions};
@@ -38,12 +39,22 @@ impl Subscriptions {
         let projected = async_stream::try_stream! {
             yield frame(&Event::run_started(name.as_str(), id.as_str()));
             let mut visited = HashSet::new();
+            let admission = match Admission::read(&store, &scope, &id).await {
+                Ok(admission) => admission,
+                Err(error) => {
+                    yield frame(&failure(&error));
+                    return;
+                }
+            };
             let mut interrupted = Vec::new();
+            if runs.is_empty() {
+                interrupted.extend(admission.cards(|_| true));
+            }
             let mut pending = Vec::new();
             let mut cancelled = false;
             let mut failed = None;
             for run in runs {
-                let events = execution(&store, &scope, run, &mut visited, &history, &tailer);
+                let events = execution(&store, &scope, run, &mut visited, &history, &tailer, &admission);
                 futures::pin_mut!(events);
                 loop {
                     let item = tokio::select! {
@@ -104,6 +115,72 @@ fn failure(error: &Error) -> Event {
         .into()
 }
 
+/// A repeated wire ID observes the same interrupts even after another POST resolved them.
+/// A new wire ID echoing an earlier message may instead have arrived after the answer.
+#[derive(Default)]
+struct Admission {
+    through: Option<u64>,
+    open: Vec<QuestionRecord>,
+    blocked_elsewhere: Vec<stonetread_core::AgentKey>,
+}
+
+impl Admission {
+    async fn read(store: &SubscriptionReads, scope: &ExecutionScope, id: &RunId) -> Result<Self> {
+        let Some(boundary) = store.response_boundary(scope, id).await? else {
+            return Ok(Self::default());
+        };
+        let open = if boundary.interrupts.is_empty() {
+            Vec::new()
+        } else {
+            store
+                .questions(&QuestionQuery::new(scope).ids(boundary.interrupts))
+                .await?
+        };
+        Ok(Self {
+            through: Some(boundary.through_seq),
+            open,
+            blocked_elsewhere: boundary.blocked_elsewhere,
+        })
+    }
+
+    fn cards(&self, select: impl Fn(&QuestionRecord) -> bool) -> Vec<ag_ui::Interrupt> {
+        self.open
+            .iter()
+            .filter(|q| q.is_interrupt() && select(q))
+            .map(|q| wire::interrupt(&q.to_pending()))
+            .collect()
+    }
+
+    fn ended_before_post(&self, run: &RunRecord) -> bool {
+        self.through
+            .zip(run.last_event_seq)
+            .is_some_and(|(through, last)| last <= through)
+    }
+
+    /// O3 blocks an agent's queued run. Leave it in the queue for the eventual answer,
+    /// but close this response with the questions that were blocking it at admission.
+    fn blocked(&self, run: &RunRecord) -> Option<Event> {
+        let through = self.through?;
+        if run.first_event_seq.is_some_and(|first| first <= through) {
+            return None;
+        }
+        let cards = self.cards(|q| q.agent == run.agent);
+        let outcome = if !cards.is_empty() {
+            RunOutcome::interrupt(cards)
+        } else if self.blocked_elsewhere.contains(&run.agent) {
+            // The message was queued successfully. Never expose another user's approval.
+            RunOutcome::Success
+        } else {
+            return None;
+        };
+        Some(
+            RunFinishedEvent::new(run.scope.conversation_id()?.as_str(), run.run_id.as_str())
+                .with_outcome(outcome)
+                .into(),
+        )
+    }
+}
+
 /// A merged reservation can acquire its final target after the POST commits. A run that ends
 /// `succeeded` waiting for nothing but its sub-agents is followed to the run that carries it on
 /// (subagents.md "AG-UI"), within the one run the response is on the wire.
@@ -115,6 +192,7 @@ fn execution<'a>(
     visited: &'a mut HashSet<RunId>,
     history: &'a [ag_ui::Message],
     tailer: &'a EventTailer,
+    admission: &'a Admission,
 ) -> impl Stream<Item = Result<Event>> + 'a {
     async_stream::try_stream! {
         let mut after = None;
@@ -129,12 +207,12 @@ fn execution<'a>(
         let mut ended: Option<(RunRecord, Option<RunOutcome>)> = None;
         loop {
             if let Some((finished, recorded)) = &ended {
-                match after_run(store, finished).await? {
+                match after_run(store, finished, admission).await? {
                     After::Done => {
                         for event in open.suspend_all() {
                             yield event;
                         }
-                        yield terminal(store, finished, recorded.clone()).await?;
+                        yield terminal(store, finished, recorded.clone(), admission).await?;
                         return;
                     }
                     After::Stopped => {
@@ -156,7 +234,7 @@ fn execution<'a>(
                             for event in open.suspend_all() {
                                 yield event;
                             }
-                            yield terminal(store, finished, recorded.clone()).await?;
+                            yield terminal(store, finished, recorded.clone(), admission).await?;
                             return;
                         }
                         id = carrier;
@@ -171,6 +249,13 @@ fn execution<'a>(
                 let reference = RunRef::new(scope, id.clone());
                 let run = store.run(&reference).await?
                     .ok_or_else(|| Error::run_not_found(scope, &id))?;
+                if let Some(blocked) = admission.blocked(&run) {
+                    for event in open.suspend_all() {
+                        yield event;
+                    }
+                    yield blocked;
+                    return;
+                }
                 if let Some(target) = run.merged_into {
                     if !visited.insert(target.clone()) {
                         for event in open.suspend_all() {
@@ -381,9 +466,22 @@ enum After {
 
 /// For a run that ended `succeeded` after parking `delegate_task` calls: the run that carries it on
 /// once its sub-agents are done, as `RunHandle::wait` follows it (subagents.md "세워 두기"). A
-/// run that also waited for the caller (a client tool, an approval, an input), and any other
-/// run, ends the response.
-async fn after_run(store: &SubscriptionReads, run: &RunRecord) -> Result<After> {
+/// run waiting for the caller ends the response unless the interrupt was already closed
+/// when this POST was accepted. In that case follow the answer recorded in its continuation.
+async fn after_run(
+    store: &SubscriptionReads,
+    run: &RunRecord,
+    admission: &Admission,
+) -> Result<After> {
+    if run.status == RunStatus::Interrupted
+        && admission.ended_before_post(run)
+        && !admission.open.iter().any(|q| q.run_id == run.run_id)
+    {
+        return Ok(store
+            .first_continuation(&run.scope, &run.agent, &run.run_id)
+            .await?
+            .map_or(After::Done, After::Next));
+    }
     // A stop while the parent still ran closed its parked calls. Their news is stored
     // after RUN_FINISHED, outside this response's run, so close them here as well.
     if run.status == RunStatus::Cancelled {
@@ -526,6 +624,7 @@ async fn terminal(
     store: &SubscriptionReads,
     run: &RunRecord,
     recorded: Option<RunOutcome>,
+    admission: &Admission,
 ) -> Result<Event> {
     let outcome = match run.status {
         RunStatus::Failed => {
@@ -535,6 +634,14 @@ async fn terminal(
                 .map_or_else(|| Event::run_error("run failed"), failure));
         }
         RunStatus::Cancelled => RunOutcome::Cancelled,
+        RunStatus::Interrupted if admission.ended_before_post(run) => {
+            let own = admission.cards(|q| q.run_id == run.run_id);
+            if own.is_empty() {
+                RunOutcome::Success
+            } else {
+                RunOutcome::interrupt(own)
+            }
+        }
         RunStatus::Interrupted => {
             let mut query = QuestionQuery::new(&run.scope).blocking(true);
             if let Some(RunOutcome::Interrupt { interrupts }) = recorded {

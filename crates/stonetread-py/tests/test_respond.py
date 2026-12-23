@@ -1,4 +1,5 @@
 """The atomic single-agent path returns one open subscription, including on replay."""
+import asyncio
 import datetime
 from collections import UserDict
 from collections.abc import Callable, Mapping
@@ -7,8 +8,8 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, InvalidArgumentError, MemoryStore, Runtime, ThreadSnapshot
-from stonetread.testing import ScriptedProvider, Text
+from stonetread import Agent, InvalidArgumentError, MemoryStore, Runtime, ThreadSnapshot, tool
+from stonetread.testing import Call, ScriptedProvider, Text
 
 
 @pytest.mark.asyncio
@@ -181,3 +182,36 @@ async def test_versioned_post_keeps_the_sdk_run_identity_and_readiness() -> None
             assert frames[0]["runId"] == frames[-1]["runId"] == wire_id
             assert frames[-1]["type"] == "RUN_FINISHED"
     assert not runtime.is_ready()
+
+
+@pytest.mark.asyncio
+async def test_queued_post_replays_the_open_card_even_after_approval() -> None:
+    @tool(approval=True)
+    async def send() -> str:
+        """Send after approval."""
+        return "done"
+
+    provider = ScriptedProvider([Call("send"), Text("sent")])
+    async with Runtime(store=MemoryStore(), model_providers=[provider], agents=[
+        Agent("a", model="scripted", tools=[send])
+    ]) as rt:
+        async def post(run: str, count: int, resume: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            stream = await rt.respond_run("t", "a", {
+                "threadId": "t", "runId": run, "protocolVersion": "1.0", "resume": resume,
+                "state": {}, "tools": [], "context": [], "forwardedProps": {},
+                "messages": [{"role": "user", "id": str(n), "content": f"action {n}"} for n in range(count)],
+            }, by="user:1")
+            return [f.event async for f in stream]
+
+        async with asyncio.timeout(10):
+            first = await post("first", 1, [])
+            card = first[-1]["outcome"]["interrupts"][0]["id"]
+            skip = [{"interruptId": card, "status": "cancelled"}]
+            blocked = await post("waiting", 2, skip)
+            assert blocked[-1]["outcome"]["interrupts"][0]["id"] == card
+            answered = await post("answer", 2, [
+                {"interruptId": card, "status": "resolved", "payload": {"approved": True}}
+            ])
+            assert any(e.get("delta") == "sent" for e in answered)
+            assert await post("waiting", 2, skip) == blocked
+    provider.assert_done()

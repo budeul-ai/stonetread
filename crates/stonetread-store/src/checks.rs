@@ -684,8 +684,14 @@ pub(crate) fn team_writer(
     }) {
         Ok(())
     } else {
-        Err(Error::invalid_argument(
-            "the initiating run is no longer active",
-        ))
+        let expired = stonetread_core::store::ExpiredTeamLease;
+        let error = Error::invalid_argument(expired.to_string());
+        Err(
+            if run.is_some_and(|r| r.lease_until.is_some_and(|end| end <= now)) {
+                error.with_source(expired)
+            } else {
+                error
+            },
+        )
     }
 }
