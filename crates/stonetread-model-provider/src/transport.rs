@@ -41,7 +41,7 @@ pub(crate) async fn send(
     reader: impl EventReader + Clone + Sync,
 ) -> Result<ModelStream, ModelError> {
     let mut attempt = 0;
-    loop {
+    let result = loop {
         let (error, retry_after) = match request
             .try_clone()
             .ok_or_else(|| ModelError::Config("model request cannot be retried".into()))?
@@ -51,7 +51,7 @@ pub(crate) async fn send(
             Ok(response) if response.status().is_success() => {
                 let wait = retry_after(&response);
                 match start_response(response, reader.clone()).await {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => break Ok(stream),
                     Err(failure) => (failure.error, wait.max(failure.retry_after)),
                 }
             }
@@ -59,18 +59,31 @@ pub(crate) async fn send(
             Err(error) => (ModelError::Transport(error.to_string()), None),
         };
         if attempt >= max_retries || !error.is_retryable() {
-            return Err(error);
+            break Err(error);
         }
         let wait = retry_after.unwrap_or_else(|| Duration::from_millis(250 << attempt.min(5)));
         // A long quota reset (for example a daily limit) exceeds the local
         // retry budget. Don't send another request ahead of the reset.
         if wait > Duration::from_secs(10) {
-            return Err(error);
+            break Err(error);
         }
         tracing::warn!(provider = %name, attempt, ?wait, "model request failed; trying again");
         tokio::time::sleep(wait).await;
         attempt += 1;
+    };
+    if attempt > 0
+        && let Some(span) = inference_span()
+    {
+        span.record("stonetread.model.retries", i64::from(attempt));
     }
+    result
+}
+
+// A provider may be called outside the engine or inside a wrapper. Don't
+// annotate an application's unrelated span if tracing is filtered.
+fn inference_span() -> Option<tracing::Span> {
+    let span = tracing::Span::current();
+    (span.metadata()?.name() == "stonetread.model").then_some(span)
 }
 
 // A provider may send its retry delay inside an SSE error frame. Keep it
@@ -131,6 +144,8 @@ async fn start_response(
 /// on its terminal marker or on EOF with a finish reason already received.
 pub(crate) trait EventReader: Send + 'static {
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError>;
+    /// The actual model returned by this response, when reported.
+    fn response_model(&self) -> Option<&str>;
     /// Hosted actions count as progress even when they produce no application event.
     fn observed(&self) -> bool {
         false
@@ -172,6 +187,15 @@ fn read_response(
         }
         if let Some(usage) = reader.finalize()? {
             yield Some(ModelEvent::Usage(usage));
+        }
+        // Only record metadata from the stream that survived retries.
+        if let Some(name) = reader.response_model()
+            && !name.is_empty() && name.len() <= 256
+            && !name.contains("://")
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.:/".contains(&c))
+            && let Some(span) = inference_span()
+        {
+            span.record("gen_ai.response.model", name);
         }
         let reason = reader.finish().ok_or_else(|| ModelError::Transport(
             "the response ended before the model finished".into(),

@@ -200,6 +200,7 @@ pub(super) struct Reader {
     calls: HashMap<u32, FunctionToolCall>,
     text: HashMap<(u32, u32), String>,
     finish: Option<FinishReason>,
+    response_model: Option<String>,
 }
 
 impl Reader {
@@ -362,6 +363,7 @@ impl Reader {
                 request_id: Some(response.id),
             });
         }
+        self.response_model = Some(response.model);
         let output = if self.native.is_some() && response.status == Status::Completed {
             Some(response.output.clone())
         } else {
@@ -523,6 +525,10 @@ enum Event {
 }
 
 impl EventReader for Reader {
+    fn response_model(&self) -> Option<&str> {
+        self.response_model.as_deref()
+    }
+
     fn observed(&self) -> bool {
         self.observed
     }

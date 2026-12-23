@@ -10,6 +10,7 @@ use stonetread_core::{
     Error, ErrorCode, FinishReason, Message, MessageId, ModelEvent, ModelRequest, RunEvent,
     ToolCallId, Usage,
 };
+use tracing::Instrument;
 
 use super::step::Pending;
 use super::{Exit, Live};
@@ -136,7 +137,6 @@ impl Open {
 }
 
 /// Streams the model's response into the run's events.
-#[tracing::instrument(name = "stonetread.model", skip_all, fields(model_call_id = pending.id()))]
 pub(super) async fn read(
     live: &mut Live,
     request: ModelRequest,
@@ -161,7 +161,12 @@ pub(super) async fn read(
         marks,
         held: String::new(),
     };
-    let result = receive(live, &request, &mut open, context, pending).await;
+    let span = crate::gen_ai::model(pending.id(), &live.model, "step");
+    let result = receive(live, &request, &mut open, context, pending)
+        .instrument(span.clone())
+        .await;
+    let state = result.as_ref().map_or_else(Cut::outcome, |_| "succeeded");
+    crate::gen_ai::outcome(&span, state, matches!(state, "incomplete" | "failed"));
     match &result {
         Err(Cut::Lost) => {
             // A refused event batch still leaves this worker responsible for usage.
@@ -192,6 +197,7 @@ pub(super) async fn read(
             .await
             .map_err(Exit::Failed)?,
     };
+    crate::gen_ai::usage(&span, usage);
     pending.record_usage(usage, estimated);
     let end = match result {
         Ok(finish) => Ok(finish),
@@ -247,6 +253,17 @@ enum Cut {
     Incomplete { reason: &'static str },
 }
 
+impl Cut {
+    fn outcome(&self) -> &'static str {
+        match self {
+            Self::Stopped => "cancelled",
+            Self::Lost => "lost",
+            Self::Incomplete { .. } => "incomplete",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
 // One table of model events, as the brief gives it.
 #[allow(clippy::too_many_lines)]
 async fn receive(
@@ -266,6 +283,7 @@ async fn receive(
         }
         started = async {
             pending.mark_dispatched();
+            crate::gen_ai::dispatched(&live.model);
             provider.stream_with_tools(request.clone(), context).await
         } => started,
     };

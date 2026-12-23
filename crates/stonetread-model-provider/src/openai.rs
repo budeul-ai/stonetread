@@ -374,6 +374,7 @@ struct ChunkReader {
     scope: policy::Scope,
     calls: HashMap<u32, ChatCall>,
     finish: Option<FinishReason>,
+    response_model: Option<String>,
     /// The end marker arrived.
     done: bool,
 }
@@ -475,6 +476,10 @@ impl ChunkReader {
 }
 
 impl EventReader for ChunkReader {
+    fn response_model(&self) -> Option<&str> {
+        self.response_model.as_deref()
+    }
+
     fn observed(&self) -> bool {
         !self.calls.is_empty()
     }
@@ -511,6 +516,11 @@ impl EventReader for ChunkReader {
             });
         }
 
+        if self.response_model.is_none()
+            && let Some(Value::String(name)) = chunk.model
+        {
+            self.response_model = Some(name);
+        }
         let mut events = Vec::new();
         if let Some(choice) = chunk.choices.into_iter().find(|choice| choice.index == 0) {
             let delta = choice.delta.unwrap_or_default();
@@ -551,6 +561,8 @@ impl EventReader for ChunkReader {
 #[derive(Debug, Deserialize)]
 struct Chunk {
     id: Option<String>,
+    // A non-string model from a compatible endpoint is irrelevant to decoding.
+    model: Option<Value>,
     #[serde(default)]
     choices: Vec<Choice>,
     usage: Option<OpenAiUsage>,

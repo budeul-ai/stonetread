@@ -29,6 +29,13 @@ use tracing_subscriber::{Layer, filter::filter_fn, registry::LookupSpan};
 ///
 /// Run IDs and attempt numbers are trace attributes. The layer omits source locations
 /// and thread names. Attach it to the subscriber used by all Runtime workers.
+///
+/// The [GenAI v0.1.0 conventions](https://github.com/open-telemetry/semantic-conventions-genai/tree/v0.1.0/docs/gen-ai)
+/// are in development. Count operations by `gen_ai.operation.name`. The
+/// `stonetread.tool` batch can include pending approvals, while each
+/// `stonetread.tool.execute` span describes one server-side attempt.
+/// Only provider-reported numeric usage goes to `gen_ai.usage.*`.
+/// Choose non-sensitive IDs and names for all traced resources.
 #[must_use]
 pub fn layer<S>(provider: &SdkTracerProvider) -> impl Layer<S> + use<S>
 where

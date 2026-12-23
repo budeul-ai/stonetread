@@ -13,6 +13,7 @@ use stonetread_core::{
     ModelCallFinish, ModelCallPurpose, ModelCallStart, ModelEvent, ModelRequest, NewCompaction,
     ResolvedModel, Role, RunEvent, StoredMessage, ToolCallStatus, Usage,
 };
+use tracing::Instrument;
 
 use crate::context::token_count;
 use crate::limits;
@@ -273,6 +274,37 @@ enum Summarized {
     Lost,
 }
 
+/// Summary inference has its own reservation and must not inflate the step's usage.
+async fn summary_call(
+    live: &Live,
+    model: &ResolvedModel,
+    request: ModelRequest,
+    tokenizer: &crate::TokenCounter,
+    id: u64,
+) -> Summarized {
+    let span = crate::gen_ai::model(id, model, "compaction");
+    let result = summarize(live, model, request, tokenizer)
+        .instrument(span.clone())
+        .await;
+    match &result {
+        Summarized::Lost => crate::gen_ai::outcome(&span, "lost", false),
+        Summarized::Failed { usage, .. } => {
+            let cancelled = live.owned.signals.is_cancelled();
+            crate::gen_ai::outcome(
+                &span,
+                if cancelled { "cancelled" } else { "failed" },
+                !cancelled,
+            );
+            crate::gen_ai::usage(&span, *usage);
+        }
+        Summarized::Done { usage, .. } => {
+            crate::gen_ai::outcome(&span, "succeeded", false);
+            crate::gen_ai::usage(&span, *usage);
+        }
+    }
+    result
+}
+
 /// The summary request, streamed; a stop or a failure gives the estimate (2.2.1's rule).
 async fn summarize(
     live: &Live,
@@ -293,6 +325,7 @@ async fn summarize(
             () = signals.cancelled() => break 'response Some("stopped".into()),
             started = async {
                 dispatched = true;
+                crate::gen_ai::dispatched(model);
                 model.provider.stream(request.clone()).await
             } => started,
         };
@@ -451,7 +484,8 @@ async fn auto(
             model: model.model.clone(),
         })
         .await?;
-    let (summary, usage, estimated) = match summarize(live, &model, request, &tokenizer).await {
+    let result = summary_call(live, &model, request, &tokenizer, id).await;
+    let (summary, usage, estimated) = match result {
         Summarized::Lost => return Err(Exit::Lost),
         Summarized::Failed {
             error,

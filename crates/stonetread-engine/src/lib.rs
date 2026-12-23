@@ -21,6 +21,7 @@ mod dispatch;
 pub use dispatch::DispatchHandle;
 mod engine;
 mod gates;
+mod gen_ai;
 mod handle;
 mod input;
 mod lease;

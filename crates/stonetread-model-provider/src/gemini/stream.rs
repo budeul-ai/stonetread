@@ -23,6 +23,7 @@ pub(super) struct Reader {
     calls: u32,
     ids: HashSet<String>,
     finish: Option<FinishReason>,
+    response_model: Option<String>,
     replay_bytes: usize,
     usage: Option<Usage>,
 }
@@ -38,6 +39,7 @@ impl Reader {
             calls: 0,
             ids: HashSet::new(),
             finish: None,
+            response_model: None,
             replay_bytes: 0,
             usage: None,
         }
@@ -190,11 +192,21 @@ impl From<Counts> for Usage {
 }
 
 impl EventReader for Reader {
+    fn response_model(&self) -> Option<&str> {
+        self.response_model.as_deref()
+    }
+
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError> {
         let mut chunk: Value =
             serde_json::from_str(payload).map_err(|_| protocol("invalid Gemini stream JSON"))?;
         if chunk.get("error").is_some() {
             return Err(transport::stream_error(payload));
+        }
+        if self.response_model.is_none() {
+            self.response_model = chunk
+                .get("modelVersion")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
         }
         let mut events = Vec::new();
         if chunk
