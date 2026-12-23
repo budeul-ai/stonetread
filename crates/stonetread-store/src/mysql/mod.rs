@@ -1129,6 +1129,31 @@ impl Store for MysqlStore {
         })
     }
 
+    fn dispatch_links<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        inputs: &'a [stonetread_core::MessageId],
+    ) -> StoreFuture<'a, Vec<(RunId, stonetread_core::MessageId)>> {
+        Box::pin(async move {
+            scope.validate()?;
+            self.retry(|| Box::pin(reads::dispatch_links(self, scope, inputs)))
+                .await
+        })
+    }
+
+    fn response_boundary<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        request: &'a RunId,
+    ) -> StoreFuture<'a, Option<stonetread_core::store::ResponseBoundary>> {
+        Box::pin(async move {
+            scope.validate()?;
+            request.validate()?;
+            self.retry(|| Box::pin(input::response_boundary(self, scope, request)))
+                .await
+        })
+    }
+
     fn first_continuation<'a>(
         &'a self,
         scope: &'a ExecutionScope,

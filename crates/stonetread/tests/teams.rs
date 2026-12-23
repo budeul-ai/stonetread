@@ -1277,7 +1277,72 @@ async fn late_team_commands_preserve_expiry(store: Shared, clock: ClockOffset) {
     }
 }
 
+/// The task writer checks lease expiry even before the next renewal or takeover.
+/// A stop requested by a different worker must still win over a new model step.
+async fn stalled_task_resumes_or_stops(store: Shared, clock: ClockOffset) {
+    use tokio::sync::{Semaphore, mpsc};
+
+    let (entered, mut runs) = mpsc::unbounded_channel();
+    let resume = Arc::new(Semaphore::new(0));
+    let block = resume.clone();
+    let model = ScriptedProvider::new().then_text("Recovered.");
+    let agent = Agent::builder("lead")
+        .model("scripted")
+        .collaboration(Collaboration::new())
+        .context_source(context_source_fn(move |start: &RunStart| {
+            let wait = block.clone();
+            entered
+                .send(RunRef::new(start.scope(), start.run_id()))
+                .unwrap();
+            async move {
+                wait.acquire().await.unwrap().forget();
+                Ok(ContextAddition::new())
+            }
+        }))
+        .build()
+        .unwrap();
+    let worker = Runtime::builder()
+        .store(store.clone())
+        .clock(clock.clone())
+        .manual_ticks()
+        .model_provider(model.clone())
+        .agent(agent)
+        .build()
+        .await
+        .unwrap();
+    for expected in [TaskStatus::Completed, TaskStatus::Cancelled] {
+        let task = start(&worker, &ThreadId::generate()).await;
+        let run = runs.recv().await.unwrap();
+        if expected == TaskStatus::Cancelled {
+            let other = Runtime::builder()
+                .store(store.clone())
+                .clock(clock.clone())
+                .manual_ticks()
+                .model_provider(model.clone())
+                .agent(support::scripted_agent("lead", vec![]))
+                .build()
+                .await
+                .unwrap();
+            other.cancel(&run).await.unwrap();
+            other.shutdown().await;
+        } else {
+            clock.advance(Duration::from_secs(61));
+        }
+        resume.add_permits(1);
+        support::wait_until("worker recovery", || async {
+            worker.test_control().tick_sweep().await;
+            task.snapshot().await.unwrap().status.is_terminal()
+        })
+        .await;
+        let done = task.snapshot().await.unwrap();
+        assert_eq!(done.status, expected, "{done:?}");
+    }
+    worker.shutdown().await;
+    model.assert_done();
+}
+
 on_both_stores!(
+    stalled_task_resumes_or_stops,
     late_control_preserves_expiry,
     late_team_commands_preserve_expiry,
     ordinary_conversation_can_launch_and_steer,

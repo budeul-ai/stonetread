@@ -20,12 +20,8 @@ pub(crate) struct ContextInput<'a> {
     pub(crate) agent: &'a AgentKey,
     pub(crate) run_id: &'a stonetread_core::RunId,
     pub(crate) compaction: Option<&'a CompactionRecord>,
-    /// The messages the agent may read now, in order: after the latest compaction, up to the
-    /// boundary, and the run's own.
-    pub(crate) messages: &'a [StoredMessage],
-    /// The newest person message the run answers, when the compaction covers it: sent as
-    /// written right after the summary.
-    pub(crate) kept: Option<&'a StoredMessage>,
+    /// Messages in model order, including the input restored across a summary.
+    pub(crate) messages: &'a [&'a StoredMessage],
     /// Tool messages by seq, wherever they are in the thread (a call's result is read with its
     /// call).
     pub(crate) results: &'a HashMap<u64, StoredMessage>,
@@ -64,13 +60,12 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
     }
     // The question kept verbatim after a summary is a real user turn too.
     // Resolve links only to preceding questions actually sent to this model.
-    let kept = input.compaction.and(input.kept);
     let mut questions = HashMap::new();
     let linked = input
         .messages
         .iter()
         .any(|m| m.role == Role::Assistant && m.metadata.contains_key("replyTo"));
-    for stored in kept.into_iter().chain(input.messages) {
+    for &stored in input.messages {
         let message = &stored.message;
         if !message.is_read_by(input.agent) {
             continue;

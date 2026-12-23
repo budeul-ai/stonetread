@@ -8,7 +8,9 @@ use super::{
 use crate::run_loop::{Exit, Live, read};
 use crate::tools::Exec;
 use serde_json::{Value, json};
-use stonetread_core::{AgentSnapshot, Collaboration, Error, Result, ToolSpec};
+use stonetread_core::{
+    AgentSnapshot, Collaboration, Error, ErrorCode, Result, RunStatus, ToolSpec,
+};
 
 pub(super) fn spec(
     name: &str,
@@ -441,7 +443,7 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
     let inner = live.owned.engine.upgrade().ok_or(Exit::Lost)?;
     let reference = record.run_ref();
     let key = format!("{}/{}", record.run_id, live.progress.step());
-    read(|| {
+    let result = read(|| {
         update(
             &inner,
             &link.root,
@@ -479,5 +481,35 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
             },
         )
     })
-    .await
+    .await;
+    // Team writes fence an expired lease immediately, even when the local renewal loop
+    // has not yet noticed a pause. Never turn a lost reservation into a failed task.
+    if let Err(Exit::Failed(error)) = &result
+        && error.code() == ErrorCode::InvalidArgument
+    {
+        let Some(current) = read(|| live.store().run(&reference)).await? else {
+            return Err(Exit::Lost);
+        };
+        if current.attempt != record.attempt
+            || current.status != RunStatus::Running
+            || current.lease_handed_over
+        {
+            return Err(Exit::Lost);
+        }
+        if current.cancel_requested_at.is_some() {
+            return Err(Exit::Cancelled);
+        }
+        // The lease may already have been renewed since the failed write. Older
+        // stores do not mark this error, so also check the current store clock.
+        if std::error::Error::source(error)
+            .is_some_and(|cause| cause.is::<stonetread_core::store::ExpiredTeamLease>())
+        {
+            return Err(Exit::Lost);
+        }
+        let now = read(|| live.store().now()).await?;
+        if current.lease_until.is_none_or(|end| end <= now) {
+            return Err(Exit::Lost);
+        }
+    }
+    result
 }

@@ -287,6 +287,11 @@ macro_rules! forward_store_methods {
                 &'a self, thread: &'a $crate::ThreadId, task_id: &'a str, by: &'a $crate::Author,
             ) -> $crate::StoreFuture<'a, $crate::TaskUsage>;
             fn runs<'a>(&'a self, query: &'a $crate::RunQuery) -> $crate::StoreFuture<'a, Vec<$crate::RunRecord>>;
+            fn dispatch_links<'a>(
+                &'a self,
+                scope: &'a $crate::ExecutionScope,
+                inputs: &'a [$crate::MessageId],
+            ) -> $crate::StoreFuture<'a, Vec<($crate::RunId, $crate::MessageId)>>;
             fn latest_compaction<'a>(
                 &'a self,
                 thread_id: &'a $crate::ExecutionScope,
@@ -321,6 +326,11 @@ macro_rules! forward_store_methods {
                 thread_id: &'a $crate::ExecutionScope,
             ) -> $crate::StoreFuture<'a, $crate::StoredConversation>;
             fn run<'a>(&'a self, run: &'a $crate::RunRef) -> $crate::StoreFuture<'a, Option<$crate::RunRecord>>;
+            fn response_boundary<'a>(
+                &'a self,
+                scope: &'a $crate::ExecutionScope,
+                request: &'a $crate::RunId,
+            ) -> $crate::StoreFuture<'a, Option<$crate::store::ResponseBoundary>>;
             fn first_continuation<'a>(
                 &'a self,
                 scope: &'a $crate::ExecutionScope,
