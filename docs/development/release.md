@@ -20,12 +20,12 @@
 
 ### 버전별 호환성 검사
 
-[API 검사](../../.github/workflows/compatibility.yml)는 현재 버전 계열의 첫 태그를 기준으로 Rust 공개 항목과 Python 공개 모듈·재노출 이름·네이티브 스텁을 대조한다. 새 계열의 첫 태그가 없을 때는 PR의 공통 조상 또는 직전 커밋을 사용한다. 0.1에서 0.2.0으로 전환할 때만 [공개 타입이 변경된](../design/agent-definitions.md#migration) `stonetread-core`와 `stonetread-agui`에 실제 버전 차이를 적용한다. 다른 크레이트와 이후 0.2.x 변경은 패치 호환성을 검사한다.
+[API 검사](../../.github/workflows/compatibility.yml)는 현재 버전 계열의 첫 태그를 기준으로 Rust 공개 항목과 Python 공개 모듈·재노출 이름·네이티브 스텁을 대조한다. 새 계열의 첫 태그가 없을 때는 PR의 공통 조상 또는 직전 커밋을 사용한다. 0.2.x에서 0.3.0으로 전환할 때는 [위임 승인에 필요한 공개 타입 변경](../design/delegated-approvals.md#upgrade)이 있는 `stonetread-core`와 `stonetread-agui`에 실제 버전 차이를 적용한다. 다른 크레이트와 이후 0.3.x 변경은 패치 호환성을 검사한다.
 
 `admin/`은 별도 Cargo 작업 공간이자 Python 패키지다. SDK 게시 작업에 포함되지 않으며 현재는 소스 체크아웃으로 연결한다.
 
 - 패치 릴리스에서는 공개 Rust API, Python import와 스텁, 기본 기능, 최소 도구 버전과 지원 플랫폼의 호환성을 확인한다.
-  호환성을 깨는 변경은 영향과 전환 방법을 정리하고 0.2.0에서 검토한다.
+  호환성을 깨는 변경은 영향과 전환 방법을 정리하고 다음 마이너 버전에서 검토한다.
 - 질문 지문과 승인 키를 바꿀 때 기존 미결 질문의 재개, 동의 범위와 철회를 검사한다.
   `upto`는 새 답변으로 생성할 동의의 상한이다. 저장된 Grant의 매칭 규칙은 그대로 유지한다.
 - 이미 배포한 MySQL 마이그레이션을 수정하지 않는다. 새 마이그레이션은 이전 상태에서 업그레이드하고
@@ -105,7 +105,7 @@ uv publish --dry-run --trusted-publishing never --no-attestations --publish-url 
 ## 태그로 게시하기
 
 1. `main`에 병합한 커밋의 CI·Docs·API compatibility를 확인한다. Actions에서 **Release → Run workflow**로 같은 커밋의 패키징을 미리 검증할 수 있다.
-2. 확정한 커밋에 `git tag v0.1.0 <commit>`으로 태그를 만들고 `git push origin refs/tags/v0.1.0`으로 푸시한다. 버전은 Cargo 워크스페이스와 일치해야 한다. [게시 조건 검사](../../scripts/release/authorize.sh)는 보호된 태그와 main에 포함된 커밋인지 확인하고 같은 SHA의 세 검사가 끝나기를 기다린다.
+2. 확정한 커밋에 `git tag v0.3.0 <commit>`으로 태그를 만들고 `git push origin refs/tags/v0.3.0`으로 푸시한다. 버전은 Cargo 워크스페이스와 일치해야 한다. [게시 조건 검사](../../scripts/release/authorize.sh)는 보호된 태그와 main에 포함된 커밋인지 확인하고 같은 SHA의 세 검사가 끝나기를 기다린다.
 3. Rust와 Python 배포본이 검증되면 [crates.io 게시](../../scripts/release/publish_crates.py) 후 PyPI 게시가 이어진다. Rust는 검증본과 바이트가 일치한 파일만 올린다. 0.1.0은 [신규 패키지 제한](https://crates.io/docs/rate-limits)에 따라 다섯 개를 게시하고 610초마다 하나씩 더 올린다.
 4. [공개 인덱스 검사](../../scripts/release/check_registries.py)가 파일 15개의 SHA-256을 비교한다. 각 레지스트리에서 SDK를 새로 설치하고 승인·재사용·철회·거절을 실행한 뒤 GitHub Release와 `SHA256SUMS`를 게시한다.
 

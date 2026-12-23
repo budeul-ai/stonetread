@@ -25,6 +25,7 @@ __all__ = [
     "AguiRunOptions",
     "Author",
     "Call",
+    "CallOrigin",
     "ChatMessage",
     "ClientToolResult",
     "ContextAddition",
@@ -57,6 +58,7 @@ __all__ = [
     "SubagentRun",
     "TaskSnapshot",
     "TaskSource",
+    "TaskToolOutcome",
     "TaskUsage",
     "TeamLink",
     "ThreadActivity",
@@ -79,6 +81,19 @@ Role = Literal["system", "developer", "user", "assistant", "tool", "reasoning", 
 Outcome = Literal["succeeded", "interrupted", "cancelled", "failed"]
 QuestionKind = Literal["approval", "input", "client_tool", "retry"]
 RunsOn = Literal["server", "client", "toolset"]
+TaskStatus = Literal[
+    "queued", "running", "waiting", "waiting_input", "completed", "cancelled", "expired", "failed",
+]
+ToolCallStatus = Literal[
+    "pending", "awaiting_approval", "awaiting_client", "approved", "running",
+    "succeeded", "failed", "rejected", "denied", "cancelled", "expired", "unknown",
+    "awaiting_subagent",
+]
+ToolOutcomeReason = Literal[
+    "user_rejected", "question_expired", "questions_disabled", "no_approver",
+    "question_limit", "insufficient_time", "policy_denied", "recheck_failed",
+    "cancelled", "tool_failed", "result_unknown",
+]
 
 
 class Author(str):
@@ -279,6 +294,33 @@ class TaskSource:
 
 
 @dataclass(frozen=True, slots=True)
+class CallOrigin:
+    """The conversation and delegation path verified by the runtime."""
+
+    thread_id: str | None = None
+    task_id: str | None = None
+    subagent_run_id: str | None = None
+    path: tuple[str, ...] = ()
+
+    @property
+    def is_delegated(self) -> bool:
+        """Whether a task or a subagent made this call."""
+        return self.task_id is not None or self.subagent_run_id is not None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskToolOutcome:
+    """One call in a task tree, without its arguments or result payload."""
+
+    origin: CallOrigin
+    run_id: str
+    tool_call_id: str
+    tool: str
+    status: ToolCallStatus
+    reason: ToolOutcomeReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TaskSnapshot:
     """One task, including any progress reported by its workers."""
 
@@ -289,7 +331,7 @@ class TaskSnapshot:
     requested_by: str | None
     agent: str
     instruction: str
-    status: Literal["queued", "running", "waiting", "completed", "cancelled", "expired", "failed"]
+    status: TaskStatus
     result: str | None
     error: str | None
     progress: tuple[str, ...]
@@ -357,7 +399,7 @@ class TaskUsage:
     parent_id: str | None
     instance_id: str
     agent: str
-    status: Literal["queued", "running", "waiting", "completed", "cancelled", "expired", "failed"]
+    status: TaskStatus
     usage: Usage
     subtree_usage: Usage
     run_ids: tuple[str, ...]
@@ -436,6 +478,13 @@ class PendingQuestion:
     account_owner: Author | None = None
     remember: RememberOffer | None = None
     expires_at: datetime.datetime | None = None
+    origin: CallOrigin = field(default_factory=CallOrigin)
+
+    def default_may_answer(self, by: str) -> bool:
+        """Apply the SDK's default answer policy, without invoking application hooks."""
+        from . import _native
+
+        return _native._default_may_answer(self, by)
 
 
 @dataclass(frozen=True, slots=True)
@@ -630,11 +679,7 @@ class RunToolCall(TypedDict):
 
     toolCallId: str
     name: str
-    status: Literal[
-        "pending", "awaiting_approval", "awaiting_client", "approved", "running",
-        "succeeded", "failed", "rejected", "denied", "cancelled", "expired", "unknown",
-        "awaiting_subagent",
-    ]
+    status: ToolCallStatus
 
 
 class RunSnapshot(TypedDict):

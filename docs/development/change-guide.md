@@ -8,6 +8,7 @@
 | 요청 접수와 중복 제거 | [SDK](../../crates/stonetread/src/runtime.rs) → [AG-UI 입력](../../crates/stonetread-agui/src/request.rs) → [접수 기록](../../crates/stonetread-store/src/receipt.rs) | SDK의 `sdk_response`, `external_intake` |
 | 예약, 인계, 모델, 도구 | [엔진 작업 안내](../../crates/stonetread-engine/AGENTS.md) | 엔진의 `queueing`, `loop_takeovers`, `loop_gates` |
 | 승인 재검사 | [재검사](../../crates/stonetread-engine/src/recheck.rs) → [저장소 승인 조회](../../crates/stonetread-core/src/store.rs) | 엔진의 `loop_unknown`, 저장소 공통 테스트의 `standalone::`, `grants::` |
+| 위임 승인 | [질문과 답변](../../crates/stonetread-engine/src/questions.rs) → [Task 재개](../../crates/stonetread-engine/src/team/scheduler.rs) → [하위 Agent 결과](../../crates/stonetread-engine/src/subagents.rs) | SDK의 `delegated_approvals`, `teams`, `respond_subagents` |
 | 작업 구독 | [Rust TaskWatch](../../crates/stonetread/src/task_watch.rs) → [Python 스트림](../../crates/stonetread-py/src/stream.rs) | SDK의 `task_watch`, Python의 `test_subagents.py` |
 | 후속 실행과 위임 | [RunHandle](../../crates/stonetread-engine/src/handle.rs), [결과 인계](../../crates/stonetread-engine/src/subagents.rs), [응답](../../crates/stonetread-agui/src/response.rs) | `subagents`, `respond_subagents`, 저장소의 `reads::` |
 | 저장 규칙, 스키마 | [저장소 작업 안내](../../crates/stonetread-store/AGENTS.md) | `contract_memory`, `contract_mysql`, `contract_mysql_app_pool`, `mysql_upgrade` |

@@ -39,6 +39,14 @@ while True:
 
 `runtime.subscribe_task(thread, task_id, by=owner, after=cursor)`는 [한 작업의 비공개 기록](collaboration.md#task-events)을 읽는 `Stream[Frame]`을 반환한다. 처음에는 `after`를 생략한다. 대화 구독과 달리 현재 상태를 재구성하지 않는다. `await stream.open()`에서 잘못된 작업이나 보존 범위를 벗어난 커서가 확인되면 `InvalidArgumentError`가 발생한다. 읽기 취소 후 같은 스트림에서 다음 프레임을 받을 수 있다. 더 읽지 않을 때는 `await stream.aclose()`로 닫는다.
 
+## 독립 Task와 하위 Agent의 도구 승인
+
+`Runtime(..., delegated_approvals=True)`로 위임 승인을 켠다. `start_task`와 `start_task_for_message`의 `refuse_questions=True`는 무인 작업을 위한 선택이다. `reuse_thread_grants=True`로 특정 Task가 원래 대화에서 받은 허용을 재사용하게 할 수 있다. 하위 Agent의 질문을 막을 때는 `Subagent(..., refuse_questions=True)`를 쓴다.
+
+`await runtime.questions_for(thread, by=me)`로 승인 화면에 표시할 질문을 가져온다. `may_view_question(question, by)`는 열람을, `may_answer(question, answer, by)`는 실제 답변을 검사한다. 두 정책 모두 `def`와 `async def`를 지원한다. `question.origin`과 `ctx.origin`에는 원래 대화와 작업, 하위 Agent의 첫 Run ID와 위임 경로가 있다.
+
+`await task.wait_for_questions(by=me)`는 열람할 수 있는 질문 목록을 반환한다. 작업이 끝나면 `None`을 반환한다. 답은 `await runtime.answer(thread, answers, by=me)`로 제출한다. `await task.tool_outcomes(by=owner)`는 요청자에게 호출별 상태와 사유를 준다. [실행 예제](../components/permissions.mdx#task-approval) · [재접속](delegated-approvals.md#agui)
+
 ## 구독과 재접속
 
 `subscribe()`, `sse()`, `watch()`는 구독 등록을 예약한다. ASGI 핸들러는 `await stream.open()`으로 등록을 끝낸 뒤 응답 헤더를 보낼 수 있다. 서버 예제는 삭제된 대화의 등록 오류(`THREAD_DELETED`)를 HTTP 410으로, 종료 중인 Runtime의 오류(`SHUT_DOWN`)를 503으로 반환한다. 커서가 이미 정리된 이벤트를 가리키면 서버는 현재 대화 상태로 다시 합류하는 프레임을 보낸다. 첫 읽기와 여러 `open()`은 같은 등록 작업을 기다린다. 소비를 끝내면 `aclose()`로 구독을 닫는다.

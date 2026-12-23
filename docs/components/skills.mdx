@@ -144,7 +144,7 @@ model = ScriptedProvider([
 - `remember_by_name()` 또는 `remember=True`의 키는 `skill.meeting-notes`다. `pin_content`는 여기에 `:`와 내용 지문의 앞 32자리를 붙인다. 기억 키가 있는 정적 Skill에서만 쓸 수 있다. [동의 범위와 승인 응답](permissions.mdx)
 - `read_skill`의 인자는 `name`, `read_skill_file`의 인자는 `name`과 `path`다. 두 도구 모두 [엄격한 함수 스키마](model-provider.mdx)를 지원하며 추가 인자를 보내면 승인 전에 호출을 거절한다.
 - 승인 선언이나 Runtime gate가 있으면 활성화 전에는 `read_skill_file`로 첨부를 읽을 수 없다. 파일 읽기는 별도 질문을 열지 않는다. 읽기가 성공한 다음 모델 요청에서 첨부와 전용 도구를 쓸 수 있다. 전용 도구는 실행 전에 자체 정책을 다시 확인한다.
-- 앱이 실행 요청에서 직접 선택한 Skill은 바로 활성화된다. 사용자에게 허용된 선택인지 앱에서 확인한다. `preload`와 `approval`은 함께 쓸 수 없다. 자식은 부모의 활성화를 물려받지 않으며 사람에게 질문할 수 없다.
+- 앱이 실행 요청에서 직접 선택한 Skill은 바로 활성화된다. 사용자에게 허용된 선택인지 앱에서 확인한다. `preload`와 `approval`은 함께 쓸 수 없다. 자식은 부모의 활성화를 물려받지 않는다. [위임 승인](../design/delegated-approvals.md)을 켜면 자식의 `read_skill`도 사람에게 승인을 요청할 수 있다.
 - 지연 로더는 승인 전에 본문을 가져오지 않는다. 승인이 필요하면 `.revision("v3")` 또는 `revision="v3"`로 실제로 읽을 불변 버전을 명시한다. 버전마다 동의를 받으려면 `remember="skill.notes.v3"`처럼 키에도 버전을 넣는다.
 
 ### 여러 패키지를 읽을 때

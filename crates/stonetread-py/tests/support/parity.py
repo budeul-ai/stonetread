@@ -41,6 +41,7 @@ FILES = {
     "test_dispatch.py": None,
     "test_external_intake.py": None,
     "test_subagents.py": None,
+    "test_delegated_approvals.py": None,
     "test_gemini.py": "gemini.rs",
     "test_definitions.py": "definitions.rs",
 }
@@ -74,8 +75,11 @@ def write() -> None:
         return f"crates/stonetread/tests/{file}::{name}"
 
     def exists(path: str) -> bool:
-        file, name = path.removeprefix("crates/stonetread/tests/").split("::")
-        return name in rust.get(file, [])
+        # A recorded pair can also point to a shared test body invoked by the
+        # memory and MySQL test harnesses, or to another crate's test suite.
+        file, name = path.split("::")
+        source = ROOT / file
+        return source.is_file() and bool(re.search(rf"\bfn {re.escape(name)}\(", source.read_text(encoding="utf-8")))
 
     pairs: list[tuple[str, str]] = []
     python_only: list[str] = []

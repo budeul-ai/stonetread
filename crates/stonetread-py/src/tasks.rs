@@ -108,6 +108,59 @@ impl PyTaskHandle {
         errors::coroutine(py, async move { Ok(task.wait().await?) }, snapshot_to_py)
     }
 
+    /// Wait for visible questions in this task tree, or None when it finishes.
+    #[pyo3(signature = (*, by))]
+    fn wait_for_questions<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.wait_for_questions(&by).await?) },
+            |py, questions| match questions {
+                Some(items) => Ok(convert::pending_questions_to_py(py, &items)?.into_any()),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
+    }
+
+    /// Return one outcome per tool call, without arguments or payloads.
+    #[pyo3(signature = (*, by))]
+    fn tool_outcomes<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.tool_outcomes(&by).await?) },
+            |py, calls| {
+                let list = PyList::empty(py);
+                for call in calls {
+                    list.append(
+                        Record::new(py)
+                            .set("origin", convert::origin_to_py(py, &call.origin)?)?
+                            .set("run_id", call.run_id.as_str())?
+                            .set("tool_call_id", call.tool_call_id.as_str())?
+                            .set("tool", call.tool)?
+                            .set("status", call.status.as_str())?
+                            .set(
+                                "reason",
+                                call.reason.map(stonetread::ToolOutcomeReason::as_str),
+                            )?
+                            .build("TaskToolOutcome")?,
+                    )?;
+                }
+                Ok(list.into_any())
+            },
+        )
+    }
+
     /// Deliver another instruction to this task. Retry with the original message id.
     #[pyo3(signature = (message, *, by, message_id))]
     fn steer<'py>(

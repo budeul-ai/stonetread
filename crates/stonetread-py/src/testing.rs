@@ -39,7 +39,7 @@ fn run_start(py: Python<'_>, agent: String, thread: String) -> PyResult<Bound<'_
 /// A `ToolContext` for calling a tool directly in a test: new thread, run and call ids unless
 /// given, not cancelled, and no host, so `post_question` raises `ToolError`.
 #[pyfunction]
-#[pyo3(signature = (agent, *, thread=None, run=None, tool_call=None, requested_by=None, approved_by=None, input=None, data=None))]
+#[pyo3(signature = (agent, *, thread=None, run=None, tool_call=None, requested_by=None, approved_by=None, input=None, data=None, origin=None))]
 #[allow(clippy::too_many_arguments)]
 fn tool_context(
     agent: String,
@@ -50,6 +50,7 @@ fn tool_context(
     approved_by: Option<&Bound<'_, PyAny>>,
     input: Option<&Bound<'_, PyAny>>,
     data: Option<&Bound<'_, PyAny>>,
+    origin: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyToolContext> {
     let mut cx = testing::tool_context(agent);
     if let Some(thread) = thread {
@@ -72,6 +73,9 @@ fn tool_context(
     }
     if let Some(data) = data.filter(|d| !d.is_none()) {
         cx = cx.data(PyData(Arc::new(data.clone().unbind())));
+    }
+    if let Some(origin) = origin {
+        cx = cx.origin(convert::origin_from_py(origin)?);
     }
     Ok(PyToolContext { cx: cx.build() })
 }

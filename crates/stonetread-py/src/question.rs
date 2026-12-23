@@ -1,4 +1,4 @@
-//! `Answer`: a person's answer to a blocking question.
+//! Questions, their AG-UI cards and answers.
 
 use pyo3::prelude::*;
 use stonetread::{Answer, AnswerKind, Remember};
@@ -113,6 +113,25 @@ impl PyAnswer {
     }
 }
 
+#[pyfunction(name = "_default_may_answer")]
+fn default_may_answer(question: &Bound<'_, PyAny>, by: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let question = convert::question_identity(question)?;
+    Ok(question.default_may_answer(&convert::author(by, "by")?))
+}
+
+/// Convert a question already visible to the current user into an AG-UI interrupt dictionary.
+#[pyfunction]
+fn agui_interrupt<'py>(
+    py: Python<'py>,
+    question: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let question = convert::pending_question_from_py(question)?;
+    convert::serialized(py, &stonetread::agui::interrupt(&question))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyAnswer>()
+    m.add_class::<PyAnswer>()?;
+    m.add_function(wrap_pyfunction!(default_may_answer, m)?)?;
+    m.add_function(wrap_pyfunction!(agui_interrupt, m)?)?;
+    Ok(())
 }

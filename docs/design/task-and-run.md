@@ -50,7 +50,7 @@
 - **독립 작업**은 `TaskHandle.wait()`가 반환한 스냅숏의 `status`를 확인한다. 현재 Run이 성공해도 미처 읽지 못한 지시나 자식의 결과를 기다리면 Task는 이어진다. `waiting` 동안에는 실행 자리를 쓰지 않는다.
 - **두 결과가 모두 필요한 질문**은 두 Task가 모두 `completed`일 때 접수한다. 하나라도 `failed`, `cancelled`, `expired`라면 이 예제는 C를 시작하지 않는다. `thread_activity().is_idle()`은 독립 작업 완료 여부를 알려 주지 않는다.
 
-사람의 승인이 필요한 작업은 [일반 대화의 승인 흐름](permissions.md)에서 처리한다. 협업 Task 안에서는 사용자에게 직접 승인을 요청할 수 없다.
+기본 설정에서는 Task에 유효한 사전 승인이 없으면 해당 도구를 실행하지 않는다. [위임 승인](delegated-approvals.md)을 켜면 사람을 기다리는 Task가 `waiting_input`이 된다. 승인 답은 `answer`로 보내고 `tool_outcomes`에서 개별 호출이 성공했는지 확인한다. 사람의 거절이나 기한 만료 뒤에도 모델이 답을 마치면 Task는 `completed`일 수 있다. [승인과 거절을 함께 처리하는 예제](../components/permissions.mdx#task-approval)
 
 ## 대화 상속과 답변 공개
 

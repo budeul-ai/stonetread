@@ -26,7 +26,7 @@
 - `resume`의 `remember`가 `"thread"`도 `"always"`도 아니면 요청 전체가 `INVALID_ARGUMENT`다.
 
 `resume`으로 온 답도 `answer()`와 같은 확인을 지난다(`may_answer`,
-[누가 답할 수 있는가](runtime.md#누가-답할-수-있는가)). 답마다 보는 차례는 셋이다.
+[누가 답할 수 있는가](runtime.md#누가-답할-수-있는가)). 일반 대화의 질문은 다음 순서로 검사한다.
 
 1. **질문이 아직 열려 있는가.** 이미 닫힌 질문의 답은 건너뛰고 요청의 나머지를 처리한다. 건너뛴 것은
    `Received.skipped_answers`에 있다. 두 화면이 같은 승인에 답했을 때 늦은 쪽의 새 메시지를 잃지 않는다.
@@ -55,6 +55,12 @@
 - 같은 `runId`와 같은 입력을 재전송하면 처음 응답의 종료 지점을 유지한다. 그 사이 다른 워커에서 승인하거나 만료시킨 카드와 이미 답한 Client Tool의 호출 ID도 첫 응답에 포함됐다면 다시 받는다.
 
 MemoryStore와 MySQL은 요청을 처음 기록하는 트랜잭션에서 이벤트 순번과 질문 ID를 함께 저장한다. 별도의 스키마 변경은 없다. 이전 접수 기록이나 `Store::response_boundary`를 구현하지 않은 사용자 정의 저장소는 기존 실행 이력으로 응답한다.
+
+### 위임 질문의 재접속
+
+위임 승인을 켠 경우 `respond_run`은 [하위 Agent가 요청한 승인](delegated-approvals.md#agui)을 `SUBAGENT_FINISHED(suspended)`의 `interruptIds`와 `RUN_FINISHED`의 카드로 연결한다. 새 `runId`의 `resume`으로 그 질문에 답한다. 이미 닫힌 위임 질문에 새 답을 제출하면 `QUESTION_NOT_PENDING`이다. 새 메시지나 다른 실행의 답은 별도 요청으로 보낸다. 처음부터 열람 가능한 카드가 없으면 접수 성공으로 응답을 닫는다. 동일 요청을 재전송하면 최초 종료 위치를 지키고 현재 열람 권한을 다시 확인한다. 이전에 표시한 카드를 모두 볼 수 없게 되면 `ANSWER_NOT_ALLOWED`로 응답을 닫는다.
+
+독립 Task의 카드에는 `questions_for`와 `answer`를 쓴다. 대화 `resume`에 Task의 질문을 넣으면 `INVALID_ARGUMENT`다. 새 화면은 로그인한 사람의 질문 목록을 조회한다. 대화 구독이나 스냅숏에 위임 질문의 인자를 싣지 않는다.
 
 ## 이벤트 기록
 

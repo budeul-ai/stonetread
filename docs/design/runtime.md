@@ -461,7 +461,7 @@ Agent에 등록된 도구인지 확인하고 인자를 검증한 뒤 정책을 �
 
 - `read_skill`에는 승인을 요구할 수 있다. `read_skill`에 입력을 요구하거나 Client Tool, `ask_user`, `read_skill_file`에 승인·입력을 요구하면 호출을 거절한다.
 - 대기 중인 승인·입력 호출의 상태는 `awaiting_approval`이다. 입력 질문은 승인을 겸한다. 도구는 답을 `cx.input()`으로 읽는다. [화면에 보내는 정보](output.md#승인-질문이-싣는-것)
-- 만료 시각은 질문의 `expires_in`, Runtime의 `question_timeout` 순으로 적용한다. 둘 다 없으면 만료되지 않는다. 승인·입력·재실행 질문이 만료되면 호출을 `expired`로 기록하고 결과를 전할 run을 예약한다. Client Tool이나 대기형 `ask_user`가 만료되면 다음 run에서 결과를 읽는다.
+- 만료 시각은 질문의 `expires_in`, Runtime의 `question_timeout` 순으로 적용한다. 둘 다 없으면 일반 대화 질문은 만료되지 않는다. 도구를 위임한 경우에는 [작업별 기한](delegated-approvals.md#clock)을 적용한다. 승인·입력·재실행 질문이 만료되면 호출을 `expired`로 기록하고 결과를 전할 run을 예약한다. Client Tool이나 대기형 `ask_user`가 만료되면 다음 run에서 결과를 읽는다.
 
 #### 기억한 승인
 
@@ -497,7 +497,7 @@ Agent에 등록된 도구인지 확인하고 인자를 검증한 뒤 정책을 �
 
 `answer`와 `receive`는 질문이 열려 있는지, 응답자가 허용되는지, 선택한 기억 범위가 제안 안에 있는지 순서대로 확인한다. `receive`는 이미 닫힌 질문의 `resume`을 `Received.skipped_answers`에 기록하고 넘어간다.
 
-`st_questions.gates_call`이 참이면 기본 응답자는 도구 계정의 소유자, 소유자가 없으면 요청자다. 둘 다 없으면 승인할 수 없다. 다른 질문에는 앱이 허용한 참가자가 답할 수 있다. `may_answer`를 등록하면 이 [기본 규칙](permissions.md#누가-답할-수-있는가-q4)을 대체한다. 거부하거나 검사에 실패하면 `ANSWER_NOT_ALLOWED`로 요청 전체를 거절한다.
+위임 질문은 현재의 [열람 권한](delegated-approvals.md#security)을 확인한 뒤 답변을 검사한다. `st_questions.gates_call`이 참이면 기본 응답자는 도구 계정의 소유자, 소유자가 없으면 요청자다. 둘 다 없으면 승인할 수 없다. 다른 질문에는 앱이 허용한 참가자가 답할 수 있다. `may_answer`를 등록하면 이 [기본 규칙](permissions.md#누가-답할-수-있는가-q4)을 대체한다. 거부하거나 검사에 실패하면 `ANSWER_NOT_ALLOWED`로 요청 전체를 거절한다.
 
 - 입력 질문에는 `reply` 또는 `reject`, 승인·재실행 질문에는 `approve` 또는 `reject`로 답한다. 유형이 맞지 않으면 `INVALID_ARGUMENT`다.
 - `receive`는 인증된 사용자가 보낸 Client Tool 결과도 `may_answer`에 `Answer::reply`로 전달한다. 앱이 직접 호출한 `submit_tool_results`에는 이 검사를 적용하지 않는다. 더는 기다리지 않는 결과와 중복 결과는 무시한다.

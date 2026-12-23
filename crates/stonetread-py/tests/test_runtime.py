@@ -112,6 +112,8 @@ async def test_runtime_forwards_every_native_setting() -> None:
         "data": {"app": object()},
         "gate": lambda call, ctx: PermissionDecision.open(),
         "may_answer": lambda question, answer, by: True,
+        "may_view_question": lambda question, by: True,
+        "delegated_approvals": True,
         "require_declared_permissions": True,
         "context_policy": ContextPolicy(),
         "output_speed": OutputSpeed.unlimited(),

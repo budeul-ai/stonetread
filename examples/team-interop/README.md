@@ -16,7 +16,7 @@ cargo test --locked
 | `ListTasks` | 요청자가 맡긴 루트 작업을 ID 순으로 나눠 보여 준다. `contextId`, `status`, `includeArtifacts`, `pageSize`, `pageToken`을 받는다. |
 | `CancelTask` | 진행 중인 루트 작업과 그 자식을 함께 중지한다. |
 
-`POST /rpc`는 `A2A-Version: 1.0`과 Bearer 토큰을 요구한다. 서버가 토큰마다 대화와 사용자를 지정한다. 다른 사용자의 작업과 자식 작업은 조회하거나 변경할 수 없다. 내부 대기 중인 작업은 `TASK_STATE_WORKING`, 만료는 `TASK_STATE_FAILED`로 표시한다.
+`POST /rpc`는 `A2A-Version: 1.0`과 Bearer 토큰을 요구한다. 서버가 토큰마다 대화와 사용자를 지정한다. 다른 사용자의 작업과 자식 작업은 조회하거나 변경할 수 없다. 자식 결과를 기다릴 때는 `TASK_STATE_WORKING`, 사람의 입력을 기다릴 때는 `TASK_STATE_INPUT_REQUIRED`, 만료는 `TASK_STATE_FAILED`로 표시한다. 이 예제에서는 위임 승인을 기본값인 꺼짐으로 둔다. 위임 승인을 켠 앱은 [승인 화면](../../docs/design/delegated-approvals.md)을 별도로 제공해야 한다.
 
 이 예제는 루프백 HTTP 전용이다. 스트리밍, 푸시, 파일, 대화 이력, 시간순 조회는 지원하지 않는다. 운영 환경의 TLS와 인증 서비스 연동, 규격 전체 적합성 시험은 범위에서 제외했다.
 

@@ -12,7 +12,7 @@ Subagent는 한 Agent가 일의 일부를 다른 Agent에게 맡기고 그 결�
 | 병렬 | 한 단계에서 `delegate_task`를 여러 번 부르면 자식들이 동시에 돈다. 부모는 모두 끝나야 다음 모델 요청으로 간다. |
 | 자식의 문맥 | 기본은 `task` 글과 자식 Agent 자신의 지침·도구뿐이다. `SubagentContext::Conversation`으로 등록한 Subagent의 자식은 부모 대화의 사본을 배경으로 먼저 읽는다. |
 | 자식의 실행 | 독립 실행 범위의 run. 자기 lease, 인계, 단계 한도, 예산을 가진다. |
-| 사람에게 묻기 | 자식은 묻지 못한다. 승인이 필요한 호출은 거절되고 그 사실이 자식의 모델에 전해진다. |
+| 사람에게 묻기 | 기본값에서는 사전 허용이 없는 승인 대상 호출을 거절한다. [위임 승인](delegated-approvals.md#delegate-task)을 켜면 자식의 도구 실행 전에 사람에게 물을 수 있다. |
 | 깊이 | 1. 자식에게는 `delegate_task`를 주지 않는다. |
 | 기다림 | 자식이 도는 동안 부모 Agent의 run은 그 대화에서 시작하지 않는다. 그사이 온 메시지는 결과와 함께 이어 가는 run이 읽는다. |
 | 화면 | 부모 대화의 스트림에 `SUBAGENT_STARTED`, `SUBAGENT_FINISHED`, `SUBAGENT_ERROR`가 나간다. 멈춘 자식도 스트림에서 닫히고, 나중에 들어온 화면도 일하는 자식을 본다. 자식의 글은 부모 스트림에 섞지 않는다. |
@@ -36,10 +36,11 @@ let lead = Agent::builder("lead")
 ```
 
 - `Subagent::new(key)`의 키는 Agent 키의 규칙을 따른다. `description`은 필수이고 최대 1,024자다. 설명이 없거나 같은 키를 두 번 등록하면 `Agent::build()`가 `INVALID_ARGUMENT`로 거절한다.
+- `Subagent::refuse_questions(true)` 또는 Python `Subagent(..., refuse_questions=True)`로 이 자식의 질문만 차단할 수 있다. 유효한 기존 허용은 적용한다.
 - `timeout`을 생략하면 `EngineSettings::subagent_timeout`(기본 30분)을 쓴다.
 - `context`는 자식이 무엇에서 시작하는지 정한다(아래 "자식의 문맥"). 생략하면 `SubagentContext::Task`다. 모델은 이것을 바꿀 수 없다.
 - Subagent가 하나라도 있으면 프레임워크가 `delegate_task` 도구를 그 Agent의 도구 목록에 더한다. 그 Agent 자신의 도구가 `delegate_task`라는 이름이면 `Agent::build()`가 `INVALID_ARGUMENT`로 거절한다(Subagent가 없는 Agent는 그 이름을 쓸 수 있다). Client Tool과 Toolset 도구는 run을 조립할 때에야 알 수 있으므로, 그 이름이면 그 run이 `TOOL_NAME_CONFLICT`로 실패한다.
-- 등록한 Subagent의 키와 설명, 기한, 문맥은 `AgentSnapshot`에 저장한다(`SubagentSnapshot`). 기한은 run이 시작할 때의 값으로 채워 둔다(`timeout_ms`). 인계받은 워커와 이어 가는 run은 스냅숏의 목록을 쓰므로, 그 사이에 Agent 정의가 바뀌어도 세워 둔 호출에는 영향이 없다.
+- 등록한 Subagent의 키와 설명, 기한, 문맥, 질문 제한을 `AgentSnapshot`에 저장한다(`SubagentSnapshot`). 기한은 run이 시작할 때의 값으로 채워 둔다(`timeout_ms`). 인계받은 워커와 이어 가는 run은 스냅숏의 목록을 쓰므로, 그 사이에 Agent 정의가 바뀌어도 세워 둔 호출에는 영향이 없다.
 
 ### 모델이 받는 도구
 
@@ -59,7 +60,7 @@ let lead = Agent::builder("lead")
 }
 ```
 
-설명 글은 `sentences.rs`에 두고 다음을 말한다. 맡은 Agent가 `task`만 읽어도 되도록 필요한 사실을 적을 것. 서로 독립인 일은 한 응답에서 여러 번 불러 동시에 맡길 것. 바로 다음 단계가 그 결과에 달린 급한 일과 사람의 승인이 필요한 일은 직접 할 것. 그 뒤에 `- researcher: 설명` 꼴로 목록을 붙인다.
+설명 글은 `sentences.rs`에 두고 다음을 말한다. 맡은 Agent가 `task`만 읽어도 되도록 필요한 사실을 적을 것. 서로 독립인 일은 한 응답에서 여러 번 불러 동시에 맡길 것. 바로 다음 단계가 그 결과에 달린 급한 일은 직접 할 것. 사람의 승인이 필요한 일은 부모에게 해당 도구가 있거나 어떤 자식도 승인을 요청할 수 없을 때 직접 할 것. 그 뒤에 `- researcher: 설명` 꼴로 목록을 붙인다.
 
 ## 호출 하나가 지나가는 길
 
@@ -70,14 +71,14 @@ let lead = Agent::builder("lead")
 | 3. 호출을 세워 둔다 | 부모 run | 저장소의 `park_subagents` 한 번으로: tool call은 `awaiting_subagent`, 질문은 호출의 질문 ID(`QuestionId::for_call`)로 `kind = subagent`·기다림·`expires_at = 지금 + timeout`이고 맡긴 일(`SubagentTask`)을 싣는다. `SUBAGENT_STARTED`가 나간다 |
 | 4. 자식 run을 접수한다 | 부모 run | 자식의 독립 실행 범위(부모 범위에 이어 둔다)와 줄 선 run. 3이 커밋된 뒤 접수 트랜잭션에서 부모가 보관·삭제되지 않았고 해당 질문이 열려 있고 기한이 남았는지 확인한다 |
 | 5. 부모 run이 끝난다 | 부모 run | 같은 단계의 다른 도구가 모두 끝나면 `succeeded`로 끝난다. 끝내기 전에 `SUBAGENT_FINISHED(suspended)`가 나간다. 끝 상태가 무엇이든 같다 |
-| 6. 자식이 돈다 | 자식 run | 자식 범위의 메시지와 도구 호출 |
-| 7. 자식이 끝난다 | 자식 run | 끝내는 트랜잭션이 `stonetread.subagent` 완료 알림 행을 함께 쓴다 |
+| 6. 자식이 돈다 | 자식 run | 자식 범위의 메시지와 도구 호출. 위임 승인을 기다리면 질문을 저장하고 `interrupted`로 끝난다. 후속 run도 같은 자식 범위에서 이어진다. |
+| 7. 자식이 최종 성공·실패·취소로 끝난다 | 자식 run | 끝내는 트랜잭션이 `stonetread.subagent` 완료 알림 행을 함께 쓴다 |
 | 8. 결과를 부모에 전한다 | 완료 알림 | 부모 범위에 도구 결과 메시지, tool call의 끝난 상태, 질문의 답. 마지막 결과가 오면 이어 가는 run을 예약한다. 일반 대화에서 부모가 아직 실행 중이면 예약은 부모가 끝날 때까지 미룬다 |
 | 9. 부모가 이어 간다 | 이어 가는 run | 세워 둔 호출이 모두 결과를 얻었으면 시작한다. 묻던 run을 잇는 첫 run만 `SUBAGENT_STARTED`(같은 ID)와 `SUBAGENT_FINISHED` 또는 `SUBAGENT_ERROR`, 이어서 `TOOL_CALL_RESULT`를 낸다. 묻던 run의 단계 수를 물려받는다 |
 
 #### gate
 
-`delegate_task`도 여느 도구처럼 앱의 gate(`Agent::gate`)를 지난다. 다만 사람의 답을 기다릴 수 없는 도구이므로 묻지 않는다.
+`delegate_task`도 여느 도구처럼 앱의 gate(`Agent::gate`)를 지난다. 이 표는 위임 명령 자체에 적용한다. 자식이 맡은 일에서 사용하는 도구에는 [위임 승인 규칙](delegated-approvals.md#model)을 적용한다.
 
 | gate의 답 | 결과 |
 | --- | --- |
@@ -99,7 +100,8 @@ let lead = Agent::builder("lead")
 
 | 대기 상태 | `RunHandle::wait()`의 동작 |
 | --- | --- |
-| 자식만 대기 | 모든 자식의 결과를 읽는 후속 run까지 따라간다. 저장소 오류는 다시 읽는다. |
+| 자식이 작업 중 | 모든 자식의 결과를 읽는 후속 run까지 따라간다. 저장소 오류는 다시 읽는다. |
+| 자식이 승인을 기다림 | `Interrupted`로 질문을 반환한다. 권한을 확인한 사람이 답하면 부모의 핸들로 이어 간다. |
 | Client Tool 결과나 사람의 승인·입력도 대기 | 앱이 답할 수 있도록 현재 run의 결과를 반환한다. |
 | 대기 중인 위임 취소 | `Outcome::Cancelled`를 반환한다. |
 
@@ -119,10 +121,9 @@ let lead = Agent::builder("lead")
 - **제한.** 부모가 적힌 run에서는 엔진이 다음을 적용한다.
   - `delegate_task`와 `ask_user`를 도구 목록에서 뺀다. 자식 Agent가 Subagent를 등록했어도 쓰지 않는다(자식의 스냅숏에는 Subagent가 없다).
   - 시스템 메시지에 승인 안내 줄을 넣지 않는다. 대신 아래 "자식의 문맥"의 줄을 붙인다.
-  - gate가 승인이나 입력을 요구하면 묻지 않고 거절한다. 기억한 승인(`Grant`)을 찾을 때는 부모 대화를 범위로 쓴다. 맞는 것이 있으면 실행한다. 없으면 모델은 "Not run: this call needs a person's approval, and a sub-agent cannot ask for one. Report this to the agent that gave you the task."를 읽는다.
-  - 결과를 모르는 호출을 다시 실행할지 묻지 않는다. 멱등으로 선언한 호출만 다시 실행하고, 나머지는 결과를 모른다는 글이 도구 결과가 된다. 인계 뒤 gate를 다시 볼 때도 기억한 승인은 부모 대화에서 찾는다. 사라졌으면 묻지 않고 위의 글로 거절한다.
-  - 도구가 `ToolContext`로 질문을 올리면(`post_question`) 아무것도 쓰지 않고 "a sub-agent cannot ask a person, so no question can be posted" 오류를 돌려준다.
-  - 그래서 자식 run은 `interrupted`로 끝나지 않는다.
+  - 부모 대화에서 자식 Agent의 허용을 찾는다. 적합한 허용이 없으면 기본적으로 거절하고 그 사실을 자식 모델에 전달한다. 위임 승인을 켜면 승인, 정책 입력 또는 재실행 질문을 남길 수 있다.
+  - 질문 기한은 부모가 기다릴 남은 시간의 절반을 넘지 않는다. 남은 시간의 절반이 60초 미만이면 질문하지 않는다. 결과를 모르는 호출은 [재실행 규칙](permissions.md)에 따르며, 승인 재전송은 재실행 동의로 사용하지 않는다.
+  - `post_question`은 위임 승인을 켜도 사용할 수 없다. 모델이 사용자에게 직접 묻는 일반 질문과 도구 실행을 위한 승인은 따로 다룬다.
 - **그 밖에는 여느 run이다.** `max_steps`, 작업 예산(`operation_*`), 압축, lease와 인계, `max_concurrent_runs`가 그대로 적용된다. 자식의 사용량은 자식의 `FinishedRun`에 있고 부모의 합계에는 넣지 않는다.
 
 #### 단계 한도
@@ -161,7 +162,7 @@ let lead = Agent::builder("lead")
 
 ### 결과 전달
 
-자식 run을 끝내는 트랜잭션은 `RunFinish::observers`에 `stonetread.subagent`를 더한다. 이 이름은 엔진이 등록한 내부 처리기의 것이고, `stonetread.`로 시작하는 observer 이름은 앱이 등록할 수 없다. 처리기는 끝난 자식에서 결과를 만들어 부모 범위에 기록한다.
+자식의 최종 결과를 저장하는 트랜잭션은 `stonetread.subagent` 알림을 기록한다. 승인을 기다리는 `interrupted` 단계에서는 부모에게 최종 결과를 전하지 않는다. 이 이름은 엔진이 등록한 내부 처리기의 것이고, `stonetread.`로 시작하는 observer 이름은 앱이 등록할 수 없다. 처리기는 끝난 자식에서 결과를 만들어 부모 범위에 기록한다.
 
 | 자식의 끝 | 부모의 tool call | 모델이 읽는 글 |
 | --- | --- | --- |
@@ -194,7 +195,7 @@ let lead = Agent::builder("lead")
 
 | 그 단계의 run이 기다리는 것 | 계획과 단계의 상태 | `job.wait()` |
 | --- | --- | --- |
-| 서브에이전트뿐 | `running`. 아무에게도 묻지 않으므로 `waiting_input`이 아니다 | 돌아오지 않고 계속 기다린다 |
+| 서브에이전트뿐 | `running`. 자식이 요청한 도구 승인은 `questions_for`로 확인한다. | 돌아오지 않고 계속 기다린다 |
 | 승인·입력·Client Tool 결과(서브에이전트와 함께여도) | `waiting_input` | 돌아온다. 답한 뒤 다시 부른다 |
 | 없음 | 이어 가는 run이 `ready`가 되어 시작한다 | 계획이 끝날 때까지 기다린다 |
 
@@ -243,7 +244,7 @@ let lead = Agent::builder("lead")
 
 **취소.** 질문을 닫고 후속 run이 없으면 같은 ID의 `SUBAGENT_STARTED`와 `SUBAGENT_ERROR`를 한 번씩 기록한다. 부모가 이미 종료됐다면 취소와 함께 저장한다. 부모가 아직 실행 중이면 `suspended`보다 먼저 취소가 보이지 않도록 부모의 종료 트랜잭션이 `RUN_FINISHED` 뒤에 두 이벤트를 쓴다(F6). 기한 만료와 정상 결과는 후속 run이 전달한다.
 
-**[요청별 응답](runtime.md#respond의-입력-접수와-run-예약).** 자식만 기다리면 `respond_run`은 `suspended`와 후속 run의 중복 시작 이벤트를 보류한다. 같은 응답 안에 자식의 시작·종료를 한 번씩 표시하고 `delegate_task` 결과와 부모의 답을 이어 보낸다.
+**[요청별 응답](runtime.md#respond의-입력-접수와-run-예약).** 자식이 승인을 요청하면 `respond_run`은 [위임 카드와 재전송 규칙](delegated-approvals.md#agui)을 따른다. 사람에게 묻지 않고 자식의 작업만 기다리면 `respond_run`은 `suspended`와 후속 run의 중복 시작 이벤트를 보류한다. 같은 응답 안에 자식의 시작·종료를 한 번씩 표시하고 `delegate_task` 결과와 부모의 답을 이어 보낸다.
 
 - 세워 둔 호출이 닫히고 이어 갈 run이 없으면(멈춤, 보관, 끝난 계획) 들고 있던 자식마다 `SUBAGENT_ERROR`(`code` = `CANCELLED`, 멈춤의 글)를 내고 `RUN_FINISHED`(outcome `cancelled`)로 끝난다.
 - 그 run이 Client Tool 결과, 승인, 입력도 기다리면 따라가지 않고 바로 끝난다. 들고 있던 `suspended`를 끝 프레임 앞에 낸다. 답을 보내는 다음 요청의 응답이 이어 가는 run을 따라간다.
@@ -262,12 +263,13 @@ let lead = Agent::builder("lead")
 | `Runtime::run_handle(&run_ref)` | 자식 run의 handle |
 | `Runtime::thread_activity(&thread)` | 대화가 아직 일하는지(`ThreadActivity`): 도는 run, 지금 시작할 수 있는 줄 선 run, 아직 시도하지 않은 observer, 자식을 기다리는 `delegate_task` 호출(`subagents_pending`). `is_idle()`은 넷 다 아닐 때 참이고, `until_idle`이 스트림을 닫는 기준과 같다 |
 
-`RunObserver`는 자식 run의 끝도 받는다. `FinishedRun::parent()`가 `Some`이면 서브에이전트의 run이다. `snapshot()`은 세워 둔 호출의 질문을 보이지 않는다. 일하는 자식은 `subagent_runs`와 스트림의 `SUBAGENT_*`로 본다.
+`RunObserver`는 자식 run의 끝도 받는다. 그룹 대화 화면에는 observer가 받은 질문 원문을 전송하지 않고 `questions_for`로 열람 권한을 검사한다. `FinishedRun::parent()`가 `Some`이면 서브에이전트의 run이다. `snapshot()`은 세워 둔 호출의 질문을 보이지 않는다. 일하는 자식은 `subagent_runs`와 스트림의 `SUBAGENT_*`로 본다.
 
 ## 설정
 
 | 설정 | 기본값 | 뜻 |
 | --- | --- | --- |
+| `delegated_approvals` | 꺼짐 | 자식이 도구 실행을 위해 사람의 답을 기다릴 수 있다. |
 | `subagent_timeout` | 30분 | Subagent에 `timeout`이 없을 때의 기한. 1초에서 24시간 |
 | `max_subagents_per_step` | 8 | 한 단계에서 세워 둘 수 있는 `delegate_task` 호출의 수. 1에서 64 |
 
@@ -305,7 +307,7 @@ MySQL은 `0008_subagents.sql` 한 번으로 `st_tool_calls.status`에 `awaiting_
 ## `delegate_task`의 범위
 
 - 부모 스트림에는 자식의 중간 글과 도구 호출을 싣지 않는다. 최종 답은 부모의 `TOOL_CALL_RESULT`로 전달되므로 사용자에게 보일 수 있다.
-- 자식이 사람에게 직접 승인이나 답을 구하는 기능은 제공하지 않는다.
+- 자식의 `ask_user`와 `post_question`은 허용하지 않는다. 도구 승인 요청은 위임 승인을 켜면 사용할 수 있다.
 - 비동기 위임, 추가 지시, 동료 간 메시지는 [비동기 협업](collaboration.md)에서 별도로 설정한다.
 - 결과를 읽는 run이 시작할 때 `SUBAGENT_FINISHED`와 `TOOL_CALL_RESULT`를 함께 낸다. 그래서 여럿에게 맡기면 가장 늦은 자식이 끝나야 화면이 앞선 자식들의 끝을 안다. 그 전에 알려면 앱이 `Runtime::subagent_runs`를 읽는다. 같은 까닭으로, 결과가 모두 들어온 뒤 이어 가는 run이 시작하기 전에 멈추면 보고 있던 화면에는 그 자식들이 `suspended`로 남는다. 새로 들어오거나 다시 읽는 화면은 스냅숏의 호출 결과를 보고, 일하는 자식이 없다고 안다.
 - 앱에서 결과 형식을 검증해야 한다. 자식의 마지막 답은 문자열이며 검증 실패를 자식에게 자동으로 돌려보내지 않는다.

@@ -11,10 +11,10 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
 use serde_json::{Map, Number, Value};
 use stonetread::{
-    Activity, Author, ClientToolResult, ContextAddition, ExecutionScope, FinishedRun, Grant,
-    Instruction, Message, Outcome, PendingQuestion, QuestionKind, RememberOffer, Role, RunId,
-    RunRef, RunResult, RunStart, RunStatus, RunSummary, RunsOn, StoredMessage, ThreadId, ToolCall,
-    Usage,
+    Activity, Author, CallOrigin, ClientToolResult, ContextAddition, ExecutionScope, FinishedRun,
+    Grant, Instruction, Message, Outcome, PendingQuestion, QuestionKind, RememberOffer, Role,
+    RunId, RunRef, RunResult, RunStart, RunStatus, RunSummary, RunsOn, StoredMessage, ThreadId,
+    ToolCall, Usage,
 };
 
 use crate::bridge::type_name;
@@ -683,6 +683,23 @@ fn remember_offer_to_py<'py>(
         .build("RememberOffer")
 }
 
+/// The runtime owns the path. Its Python representation is a tuple.
+pub(crate) fn origin_to_py<'py>(
+    py: Python<'py>,
+    origin: &CallOrigin,
+) -> PyResult<Bound<'py, PyAny>> {
+    let path = origin.path.iter().map(stonetread::AgentKey::as_str);
+    Record::new(py)
+        .set("thread_id", origin.thread.as_ref().map(ThreadId::as_str))?
+        .set("task_id", origin.task.as_deref())?
+        .set(
+            "subagent_run_id",
+            origin.subagent.as_ref().map(RunId::as_str),
+        )?
+        .set("path", PyTuple::new(py, path)?)?
+        .build("CallOrigin")
+}
+
 /// `PendingQuestion`.
 pub(crate) fn pending_question_to_py<'py>(
     py: Python<'py>,
@@ -699,6 +716,7 @@ pub(crate) fn pending_question_to_py<'py>(
     Record::new(py)
         .set("id", question.id.as_str())?
         .set("kind", question_kind(question.kind))?
+        .set("origin", origin_to_py(py, &question.origin)?)?
         .set("blocking", question.blocking)?
         .set("gates_call", question.gates_call)?
         .set("agent", question.agent.as_str())?
@@ -1006,6 +1024,82 @@ pub(crate) fn string(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
             PyTypeError::new_err(format!("{what} is a str, not {}", type_name(obj)))
         })?,
     )
+}
+
+/// For the test helper and AG-UI projection only. Answers never take an origin from Python.
+pub(crate) fn origin_from_py(obj: &Bound<'_, PyAny>) -> PyResult<CallOrigin> {
+    let field = |name| attr(obj, name, "CallOrigin");
+    let mut origin = CallOrigin::default();
+    origin.thread = opt_string(&field("thread_id")?)?.map(Into::into);
+    origin.task = opt_string(&field("task_id")?)?;
+    origin.subagent = opt_string(&field("subagent_run_id")?)?.map(Into::into);
+    origin.path = strings(&field("path")?, "CallOrigin.path")?
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    Ok(origin)
+}
+
+fn remember_from_py(obj: &Bound<'_, PyAny>) -> PyResult<RememberOffer> {
+    let field = |name| attr(obj, name, "RememberOffer");
+    let mut offer = RememberOffer::new(text_arg(&field("key")?)?);
+    offer.any_requester = field("any_requester")?.extract()?;
+    offer.upto = choice(
+        obj.py(),
+        "RememberOffer.upto",
+        &text_arg(&field("upto")?)?,
+        crate::question::REMEMBER,
+    )?;
+    offer.expires_in = opt_duration(Some(&field("expires_in")?), "RememberOffer.expires_in")?;
+    Ok(offer)
+}
+
+/// The policy only needs the question identity and its principals. In particular
+/// no tool payload or response schema needs to round-trip for each visibility check.
+pub(crate) fn question_identity(obj: &Bound<'_, PyAny>) -> PyResult<PendingQuestion> {
+    let field = |name| attr(obj, name, "PendingQuestion");
+    let kind = QuestionKind::parse(&text_arg(&field("kind")?)?)
+        .ok_or_else(|| PyTypeError::new_err("invalid PendingQuestion.kind"))?;
+    let mut q = PendingQuestion::new(
+        text_arg(&field("id")?)?.into(),
+        kind,
+        text_arg(&field("agent")?)?.into(),
+        text_arg(&field("run_id")?)?.into(),
+    );
+    q.origin = origin_from_py(&field("origin")?)?;
+    q.blocking = field("blocking")?.extract()?;
+    q.gates_call = field("gates_call")?.extract()?;
+    q.requested_by = opt_author(
+        Some(&field("requested_by")?),
+        "PendingQuestion.requested_by",
+    )?;
+    q.account_owner = opt_author(
+        Some(&field("account_owner")?),
+        "PendingQuestion.account_owner",
+    )?;
+    Ok(q)
+}
+
+pub(crate) fn pending_question_from_py(obj: &Bound<'_, PyAny>) -> PyResult<PendingQuestion> {
+    let field = |name| attr(obj, name, "PendingQuestion");
+    let mut q = question_identity(obj)?;
+    q.message = text_arg(&field("message")?)?;
+    q.choices = strings(&field("choices")?, "PendingQuestion.choices")?;
+    let schema = field("response_schema")?;
+    if !schema.is_none() {
+        q.response_schema = Some(to_json(&schema, "PendingQuestion.response_schema")?);
+    }
+    q.tool = opt_string(&field("tool")?)?;
+    q.arguments = opt_string(&field("arguments")?)?;
+    q.tool_call_id = opt_string(&field("tool_call_id")?)?.map(Into::into);
+    q.toolset = opt_string(&field("toolset")?)?;
+    q.account = opt_string(&field("account")?)?;
+    let remember = field("remember")?;
+    if !remember.is_none() {
+        q.remember = Some(remember_from_py(&remember)?);
+    }
+    q.expires_at = field("expires_at")?.extract()?;
+    Ok(q)
 }
 
 /// A `Message` record as core's `Message`.

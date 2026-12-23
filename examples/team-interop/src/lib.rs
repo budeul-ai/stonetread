@@ -289,9 +289,11 @@ fn state(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Queued => "TASK_STATE_SUBMITTED",
         TaskStatus::Running | TaskStatus::Waiting => "TASK_STATE_WORKING",
+        TaskStatus::WaitingInput => "TASK_STATE_INPUT_REQUIRED",
         TaskStatus::Completed => "TASK_STATE_COMPLETED",
         TaskStatus::Cancelled => "TASK_STATE_CANCELED",
         TaskStatus::Failed | TaskStatus::Expired => "TASK_STATE_FAILED",
+        _ => "TASK_STATE_UNSPECIFIED",
     }
 }
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Independent tasks and subagents can pause for tool approvals, gated input and retry decisions. Enable `delegated_approvals` to opt in. `refuse_questions` keeps unattended work from asking. A task reuses conversation grants only with `reuse_thread_grants`. Existing global grants retain their scope.
+- Use `questions_for` and `wait_for_questions` to find visible questions. `may_view_question` controls visibility and `may_answer` checks a submitted answer. `CallOrigin` links the question and tool context to the originating conversation and delegation path.
+- `TaskStatus::WaitingInput` (`waiting_input`) identifies a task waiting for a person. Check individual calls with `tool_outcomes`, including rejections, expiry and unknown results. A task can complete even when a tool did not run.
+- `respond_run` can return subagent interrupts. Replaying the same request respects its saved response boundary and current visibility. Independent tasks use `answer` separately. [AG-UI behavior](docs/design/delegated-approvals.md#agui)
+- **Upgrading from 0.2.x**  Update Rust matches on `TaskStatus`, use `PendingQuestion::new` when constructing questions, and check custom store support before enabling delegated approvals. Upgrade workers together. [Migration guide](docs/design/delegated-approvals.md#upgrade)
+
 ## 0.2.1
 
 - Reconnect after a client tool response with a new request ID to receive the final answer. Replaying the original request ID still returns its saved response boundary.

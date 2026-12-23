@@ -14,6 +14,7 @@ StoneTread는 모델 호출, 도구 실행, 사람의 승인, 실행 기록을 �
 | Rust 서비스에 도구를 묶고 승인한 뒤 실행하기 | [로컬 그룹과 실행 대상](components/tools.mdx#local-toolset) · [모델에 보낼 요청 비교](components/model-provider.mdx#tool-groups) |
 | 필요한 기능의 Rust 또는 Python 코드 찾기 | [Components](components/index.mdx) |
 | 메서드, 반환값, 오류 코드 확인하기 | [공개 API 레퍼런스](design/api.md) · [Python API 상세 레퍼런스](design/python-api.html) |
+| 독립 Task와 하위 Agent의 도구 승인 받기 | [위임 승인과 호출별 결과](design/delegated-approvals.md) · [두 수신자 예제](components/permissions.mdx#task-approval) |
 | 여러 워커가 같은 작업을 처리하는 방식 이해하기 | [프레임워크 구조](design/overview.md) · [실행과 인계](design/runtime.md) |
 
 각 Rust·Python 탭에서 **핵심 로직**을 읽고 **전체 코드**를 펼치면, 복사할 소스와 저장소 루트에서 실행할 명령이 함께 나온다.

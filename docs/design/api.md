@@ -48,10 +48,15 @@
 | 기존 작업 열기 | `task_handle(&thread, task_id)` | `task_handle(thread, task_id)` |
 | 진행 중인 작업에 지시 추가 | `task.steer(&user, message_id, text)` | `task.steer(text, by=user, message_id=message_id)` |
 | 현재 상태 조회 또는 종료 대기 | `task.snapshot()`, `task.wait()` | `task.snapshot()`, `task.wait()` |
+| 현재 사용자에게 보이는 도구 질문 조회 | `questions_for(&thread, &user)` | `questions_for(thread, by=user)` |
+| 해당 Task와 하위 Task의 질문 대기 | `task.wait_for_questions(&user)` | `task.wait_for_questions(by=user)` |
+| 요청자가 도구 호출별 상태·사유 조회 | `task.tool_outcomes(&user)` | `task.tool_outcomes(by=user)` |
 | 작업과 그 하위 작업 중지 | `task.cancel()` | `task.cancel()` |
 | 요청자별 작업 목록 구독 | `watch_tasks(&thread, &user)` | `watch_tasks(thread, by=user)` |
 | [한 작업의 비공개 이벤트 재생](collaboration.md#task-events) | `subscribe_task(&thread, task_id, &user, Subscribe::after(seq))` | `subscribe_task(thread, task_id, by=user, after=seq)` |
 | 작업별 실행 ID와 사용량 조회 | `task_usage(&thread, task_id, &user)` | `task_usage(thread, task_id, by=user)` |
+
+독립 Task에서 질문이 열리면 상태가 `waiting_input`이 된다. `task.wait()`는 종료를 기다린다. 승인 화면을 띄우려면 `wait_for_questions`나 `questions_for`를 사용한다. `TaskOptions::new().refuse_questions(true)`로 질문을 막을 수 있다. `.reuse_thread_grants(true)`로 원래 대화의 허용을 재사용할 수 있다. Python은 두 시작 API의 같은 이름의 키워드 인자를 받는다. 두 옵션의 기본값은 `false`다. [위임 승인](delegated-approvals.md)
 
 ### 외부 메시지 재전송
 
@@ -138,7 +143,8 @@ Rust의 `runtime.shutdown().await`와 Python의 `await runtime.shutdown()`이 �
 | `max_attempts` | 5 | 워커 실패 허용 한도. 정상 종료로 인계한 경우는 실패 횟수에서 제외한다. |
 | `shutdown_timeout` | 20초 | 종료 시 실행 중인 작업이 저장 지점에 도달하기를 기다리는 시간 |
 | `client_tool_timeout` | 60초 | 브라우저 도구의 결과를 기다리는 시간 |
-| `question_timeout` | 기본 만료 없음 | 질문 자체에 기간을 설정하지 않았을 때의 기본 만료 시간 |
+| `question_timeout` | 일반 질문은 기본 만료 없음 | 질문에 기간을 설정하지 않았을 때 적용한다. [위임 질문의 기한](delegated-approvals.md#clock)은 별도 상한이 있다. |
+| `delegated_approvals` | 꺼짐 | 독립 Task와 하위 Agent가 도구 승인, 정책 입력, 재실행 여부를 물을 수 있게 한다. |
 | `observer_retry_for` | 24시간 | 완료 시각을 기준으로 observer 전달을 재시도하는 기간 |
 | `store_write_timeout` | 15초 | 펜스로 보호하는 개별 쓰기, 소유권 변경·갱신, 커밋 확인 및 인계 복구 조회의 마감. 인계 이벤트는 페이지마다 적용한다. 결과를 모르는 쓰기는 같은 내용과 순번으로 재시도한다. |
 | `store_retry_for` | 기본 세 번 재시도 | 일시적인 `STORE_FAILED`를 처음 받은 뒤 펜스 쓰기에 쓸 총 재시도 시간. 양수이며 최대 24시간이다. 설정하면 50ms, 200ms, 이후 800ms 간격으로 남은 시간 안에서 재시도한다. |
@@ -225,7 +231,9 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | 전체 범위까지 제안 | `PermissionDecision::approval("공유?").remember("share").upto(Remember::Always)` | `PermissionDecision.approval("공유?", remember="share", upto="always")` |
 | 질문의 상한 | `question.remember.as_ref().map(|r| r.upto)` | `question.remember.upto if question.remember else None` |
 
-기본 상한 `thread`는 현재 실행 범위에만 동의를 만들 수 있게 한다. 기존 Grant 조회는 그대로다. [기억 키와 범위](declarative-permissions.md#upto)
+`may_view_question(question, by)`는 질문을 볼 수 있는지, `may_answer(question, answer, by)`는 실제 제출한 답을 허용할지 결정한다. 위임된 질문에 답하려면 두 검사를 모두 통과해야 한다. Rust `agui::interrupt(&question)`와 Python `agui_interrupt(question)`은 질문을 AG-UI 카드로 변환한다.
+
+기본 상한 `thread`는 해당 범위에만 동의를 만든다. 하위 Agent와 `reuse_thread_grants`를 켠 Task는 원래 대화의 허용을 쓴다. 이 옵션이 꺼진 Task는 새 승인에 기억 선택지를 제공하지 않는다. [기억 키와 범위](declarative-permissions.md#upto)
 
 ## Subagent
 
@@ -235,11 +243,12 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | --- | --- | --- |
 | 자식 등록 | `.subagent(Subagent::new("researcher").description("자료 조사"))` | `Agent(..., subagents=[Subagent("researcher", "자료 조사")])` |
 | 부모 대화 사본 전달 | `.context(SubagentContext::Conversation)` | `context="conversation"` |
+| 해당 자식의 질문 금지 | `.refuse_questions(true)` | `Subagent("researcher", "자료 조사", refuse_questions=True)` |
 | 위임 내역 조회 | `runtime.subagent_runs(&thread).await?` | `await runtime.subagent_runs(thread)` |
 | 자식의 메시지 조회 | `runtime.run_messages(&run_ref).await?` | `await runtime.run_messages(run_ref)` |
 | 대화 상태 확인 | `runtime.thread_activity(&thread).await?` | `await runtime.thread_activity(thread)` |
 
-자식만 기다릴 때 `wait()`는 결과를 읽는 후속 run까지 따라간다. 승인이나 Client Tool 결과도 필요하면 현재 run의 결과를 반환한다. 자식이 작업 중이면 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 기본 제한은 자식당 30분(`subagent_timeout`), 단계당 8건(`max_subagents_per_step`)이다. [부모 추적과 복구](subagents.md)
+자식만 기다릴 때 `wait()`는 결과를 읽는 후속 run까지 따라간다. 자식이 승인을 요청하면 `Interrupted`로 돌아와 앱이 답할 수 있다. 승인이나 Client Tool 결과도 필요하면 현재 run의 결과를 반환한다. 자식이 작업 중이면 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 기본 제한은 자식당 30분(`subagent_timeout`), 단계당 8건(`max_subagents_per_step`)이다. [부모 추적과 복구](subagents.md)
 
 ## Message, RunHandle, Frame
 
@@ -263,7 +272,7 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | 실행마다 agent 선택 | `agent_resolver_fn(f)` 또는 `AgentResolver::resolve` | 함수 또는 `resolve` 메서드 |
 | 실행 전 지침·참고 메시지 추가 | `context_source_fn(f)` 또는 `ContextSource::before_run` | 함수 또는 `before_run` 메서드 |
 | 실행 완료 후 앱 데이터 반영 | `run_observer_fn(f)` 또는 `RunObserver::run_finished` | 함수 또는 `run_finished` 메서드 |
-| 도구 실행과 권한 판단 | 서버 도구, 도구·앱 gate, `may_answer` | `@tool`, 도구·앱 gate, `may_answer` |
+| 도구 실행과 권한 판단 | 서버 도구, 도구·앱 gate, `may_view_question`, `may_answer` | `@tool`, 도구·앱 gate, `may_view_question`, `may_answer` |
 | 저장 계층·모델 프로토콜 확장 | `Store`, `ModelProvider`, `Toolset`, 사용자 정의 압축·요약 구현 | 제공되는 저장소·모델·MCP 클래스와 정책을 조합 |
 
 Rust에서는 [비동기 함수 등록 예제](../components/agents.mdx)를 참고한다. Python에서는 비동기 도구·콜백을 Runtime을 시작한 이벤트 루프에서 실행하고, 일반 동기 콜백에는 전용 worker를 사용한다. 도구에 지정한 동기 gate는 호출 즉시 결정을 반환해야 한다. [Python 바인딩](python-bindings.md)

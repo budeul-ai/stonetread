@@ -11,7 +11,7 @@
 | 한 대화의 다음 답변 받기 | `run`, `respond`, `accept_message` | [같은 Agent·요청자의 입력을 병합할 수 있다](scheduling.md). |
 | 여러 결과를 모은 뒤 답변하기 | [`delegate_task`](subagents.md) | 부모 Agent가 같은 단계의 모든 위임을 기다린다. |
 | 검색 성공 후 요약하기 | [`dispatch`](multi-agent.md) | 앱이 정의한 단계 순서와 승인 조건을 지킨다. |
-| 같은 대화 안에서 다른 일도 계속하기 | `start_task`와 `Collaboration` | 작업별로 보관하며, `wait_agent`를 호출한 작업만 실행 자리를 반환한다. |
+| 같은 대화 안에서 다른 일도 계속하기 | `start_task`와 `Collaboration` | 서로 다른 Task를 병행한다. 자식이나 승인자의 답을 기다리는 동안 실행 자리를 반환한다. |
 
 `Collaboration`은 등록된 Agent를 독립 작업의 리더로 사용할 수 있게 한다. 앱은 첫 요청에 대해 `start_task`를 호출한다. 일반 `run`과 `dispatch`의 동작은 유지되며, 그 단계 안에서 맡긴 `delegate_task`는 계속 결과를 기다린다. 독립 작업은 별도의 핸들과 완료 조건을 갖는다.
 
@@ -35,6 +35,16 @@ let research = Agent::builder("research")
 일반 대화 안에서 모델이 `start_task(instruction)`를 부르면 저장을 마친 뒤 작업 ID를 받는다. 이후 대화는 그대로 계속된다. `list_tasks()`는 이 대화에서 같은 요청자와 지정한 리더에 속한 작업의 주소와 상태를 최대 64개까지 보여준다. `steer_task(task_id, message)`와 `cancel_task(task_id)`로 대상을 지정한다. 호출을 재시도할 때 실행 ID와 도구 호출 ID로 같은 작업과 추가 지시를 찾는다. 대화에서 시작한 업무도 독립된 기한과 취소 범위를 갖는다.
 
 이 도구들은 요청자가 명시된 일반 대화에만 제공한다. 동기 자식, 팀 내부, dispatch 단계, 대화 없는 실행에 다시 제공하지 않는다. 대화에서 입력한 지시문과 도구 인자는 해당 대화의 다른 참여자에게도 보인다. 모델 도구로 만든 작업의 결과와 진행 보고는 비공개다. 앱은 [상속과 결과 공개 옵션](task-and-run.md)으로 공개 대화를 복사하거나 완료된 답을 명시적으로 게시할 수 있다.
+
+## 독립 Task에서 사람의 답을 받기
+
+Runtime에 `delegated_approvals`를 켜면 승인·호출 정책의 입력·재실행 질문을 남긴 Task는 `waiting_input`이 된다. 자식이나 메시지를 기다리는 `waiting`과 구분한다. 이때 모델 호출은 멈추지만 질문에 답하거나 Task를 취소할 수 있다. `steer`로 보낸 새 지시는 현재 승인 요청의 인자를 바꾸지 않는다.
+
+- 1인 앱은 `task.wait_for_questions`로 기다리고, 여러 사람이 쓰는 서버는 `questions_for`로 로그인한 사람의 미결 질문을 조회한다. 자식의 질문이 생겨도 부모 상태는 바뀌지 않을 수 있다.
+- 앱이 `answer`를 제출하면 같은 차례의 마지막 질문이 닫힌 뒤에 후속 Run이 시작한다. Task ID는 유지된다. [실행·대기 기한](delegated-approvals.md#clock)을 적용하며 다른 작업과 워커 임대 시간은 계속 흐른다.
+- `task.tool_outcomes`는 요청자에게 해당 Task와 자식의 호출별 상태를 반환한다. 작업이 끝났어도 도구가 거절됐거나 결과를 모를 수 있다. [결과 확인](delegated-approvals.md#outcomes)
+
+[무인 작업과 대화 허용의 재사용](delegated-approvals.md#model) · [Rust와 Python 예제](../components/permissions.mdx#task-approval)
 
 ## 상태 구독과 사용량
 
@@ -140,7 +150,7 @@ result = await report.wait()
 ## 문맥과 공개 범위
 
 - 각 인스턴스는 별도 비공개 실행 범위를 갖는다. 앱이 `inherit_context`를 켜면 최초 실행에서 앞선 공개 대화의 본문을 복사한다. 압축 요약은 복사하지 않는다. 자식의 기본 입력은 맡긴 글이다. `SubagentContext::Conversation`은 부모의 독립 업무에서 읽은 공개 대화만 배경으로 복사한다. 내부 수신함과 도구 결과, 압축 요약은 제외한다.
-- 사용자의 대화 접근권과 어떤 Agent에 어떤 도구를 허용할지는 앱이 정한다. 서버 도구는 `ToolContext.team()`에서 대화와 작업 주소를 확인한다. 호출 정책은 실행 시 적용한다. 비공개 작업에서는 사용자에게 직접 질문할 수 없고, 사람의 승인이 필요한 작업은 일반 대화의 승인 흐름에서 처리한다.
+- 사용자의 대화 접근권과 어떤 Agent에 어떤 도구를 허용할지는 앱이 정한다. 서버 도구는 `ToolContext.team()`에서 대화와 작업 주소를 확인한다. 호출 정책은 실행 시 적용한다. 비공개 작업에서 `ask_user`와 `post_question`은 사용할 수 없다. 도구 승인에는 [위임 질문의 열람·답변 정책](delegated-approvals.md#security)을 적용한다.
 - AG-UI의 `CUSTOM` 이벤트 `stonetread.task`는 작업 ID, 루트 ID, Agent와 상태만 공개한다. 앱은 권한을 검사한 뒤 `tasks` 또는 `snapshot`에서 진행 보고와 결과를 읽는다. 대화 재접속 시에도 같은 경로로 복원한다. 공유한 최종 답은 일반 assistant 메시지로 `read_output_page`와 대화 구독에 나타난다. 내부 메시지는 공개하지 않는다. 외부 채널 발송 및 중복 방지는 앱에서 담당한다.
 - `thread_activity`는 일반 대화와 동기 위임의 상태를 나타낸다. 별도 업무가 남았는지는 `tasks`에서 확인한다. 각 작업의 토큰 합계는 정산된 Run 기준이다.
 
@@ -160,6 +170,6 @@ result = await report.wait()
 
 팀이 활성 상태이면 `purge_standalone`은 대기 중인 부모와 후속 업무를 받을 수 있는 자식의 기록을 보존한다. 취소·만료 후에도 실행의 최종 사용량을 한 번만 반영한다. 팀에 토큰 한도를 지정하면 정산 중인 중단 요청을 처리한 뒤 다음 실행을 접수한다. 이미 진행 중인 모델 호출에 따라 합계가 한도를 초과할 수 있다.
 
-새 기능은 `Store::team_store`를 구현한 저장소에서 동작한다. MemoryStore는 같은 인스턴스를 공유할 때, MySQL은 여러 프로세스에서 같은 DB를 공유할 때 복구한다. 신규 마이그레이션은 main에 병합한 커밋으로 배포한다. 모든 워커가 새 실행 방식을 지원한 다음 기능을 켠다. 이전 버전으로 돌아가기 전에 새 업무 접수를 중단하고 미완료 업무를 정리한다.
+독립 Task에는 `Store::team_store`가 필요하다. 위임 승인을 켜려면 [추가 저장 동작](delegated-approvals.md#storage)도 지원해야 한다. MemoryStore는 같은 인스턴스를 공유할 때, MySQL은 여러 프로세스에서 같은 DB를 공유할 때 복구한다. 신규 마이그레이션은 main에 병합한 커밋으로 배포한다. 모든 워커가 새 실행 방식을 지원한 다음 기능을 켠다. 이전 버전으로 돌아가기 전에 새 업무 접수를 중단하고 미완료 업무를 정리한다.
 
 [복수 워커 및 SDK 통합 테스트](../../crates/stonetread/tests/teams.rs) · [저장소 테스트](../../crates/stonetread-store/tests/contract/teams.rs) · [A2A 및 ACP 연동 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/team-interop/README.md)

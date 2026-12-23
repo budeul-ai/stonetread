@@ -58,7 +58,7 @@ case "$mode" in
         ;;
     full)
         check 'Rust Clippy' cargo lint
-        check 'Rust workspace with doctests' env STONETREAD_EXPORT_STREAMS="$work/streams" \
+        check 'Rust workspace with doctests' env STONETREAD_EXPORT_STREAMS="$work/streams" STONETREAD_TEST_AGUI_JS=1 \
             cargo test --locked --workspace --exclude stonetread-py --all-features --no-fail-fast
         ;;
     agui)

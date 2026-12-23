@@ -14,6 +14,7 @@ from . import _native
 from ._native import Pause, ScriptedProvider, ScriptedToolset, ToolContext
 from ._records import (
     Call,
+    CallOrigin,
     ChatMessage,
     Reply,
     RunStart,
@@ -64,6 +65,7 @@ def tool_context(
     approved_by: str | None = None,
     input: Any = None,
     data: Mapping[str, Any] | None = None,
+    origin: CallOrigin | None = None,
 ) -> ToolContext:
     """A `ToolContext` for calling a tool directly (`await tool.call(ctx, {..})`, or
     `await my_tool.fn(ctx, ..)`): new ids unless given, not cancelled; `post_question` raises
@@ -80,4 +82,5 @@ def tool_context(
         approved_by=approved_by,
         input=input,
         data=proxy,
+        origin=origin,
     )

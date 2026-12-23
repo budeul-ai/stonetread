@@ -458,7 +458,7 @@ Runtime gate도 `read_skill`에 승인을 요구할 수 있다. 입력 질문은
 - Rust와 Python은 동일한 입력 조건에서 같은 질문과 기억 제안을 만든다. **최종 승인 지문은 호출 ID·검증 인자 지문·판정값이 모두 같을 때 비교한다.** 일반 Rust 도구는 인자 지문 자리에 `null`을, Python 어댑터는 검증된 인자의 해시를 넣는다. `adapter_digest_remains_compatible_with_stored_python_questions`를 유지한다.
 - 기존 `st_grants` 스키마와 매칭·선택 순서를 유지한다. 현재 실행 범위에 한정한 동의를 우선하고, 같은 범위에서는 특정 요청자에 대한 동의를 우선한다. 이미 열린 질문은 새 Grant가 생겨도 직접 답해야 한다. 만료·철회한 동의는 쓸 수 없다. 실행 시작 직전 Store가 동의를 다시 확인한다. 재시도에는 원래 승인자와 현재 유효한 Grant ID도 대조한다.
 - 요청자 없는 run에는 기억을 제안하지 않는다. 기존 동의는 모든 요청자에게 적용되는 경우에만 쓸 수 있다. 입력·재실행 질문에는 기억을 허용하지 않는다.
-- 자식은 사람에게 질문을 열지 않는다. `delegate_task`는 자식 Agent 키·원 요청자·부모 실행 범위로 동의를 찾는다. 부모 위임 정보가 없는 팀 작업은 자체 실행 범위를 쓴다. 필요한 승인이 없으면 그 호출을 거절한다.
+- `delegate_task`는 자식 Agent 키·원 요청자·부모 실행 범위로 동의를 찾는다. 독립 Task는 앱이 `reuse_thread_grants`를 명시한 경우에만 원래 대화의 허용을 재사용한다. 적합한 허용이 없으면 기본적으로 거절한다. [위임 승인](delegated-approvals.md#model)을 켜면 승인 질문을 열 수 있다.
 - 기존 [승인과 재검사](permissions.md), [실행과 인계](runtime.md), `docs/development/invariants.md`의 저장 순서를 따른다. 언어별로 별도 판정 로직이나 이전 API를 위한 별칭·변환 계층을 추가하지 않는다.
 
 ## 8. 범위 밖 {#out-of-scope}
