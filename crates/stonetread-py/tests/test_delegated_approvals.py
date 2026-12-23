@@ -325,3 +325,53 @@ async def test_delegated_approval_resume_and_visibility_replay() -> None:
         assert q.id not in str(redacted) and "private-address" not in str(redacted)
         assert delivered == ["private-address"]
     provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_another_requester_only_gets_an_ack() -> None:
+    delivered: list[str] = []
+
+    @tool(approval=True)
+    def deliver(address: str) -> str:
+        """Deliver to the recipient."""
+        delivered.append(address)
+        return "delivered"
+
+    provider = ScriptedProvider().script("lead", [
+        Call("delegate_task", {"agent": "worker", "task": "Deliver"}),
+        Text("One request done"), Text("Other request done"),
+    ]).script("worker", [Call("deliver", {"address": "private-address"}), Text("Sent")])
+    agents = [
+        Agent("lead", model="scripted:lead", subagents=[Subagent("worker", "Delivery")]),
+        Agent("worker", model="scripted:worker", tools=[deliver]),
+    ]
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), model_providers=[provider], agents=agents, flush_interval=0.002,
+        delegated_approvals=True,
+    ) as rt:
+        async def post(run: str, by: str, text: str) -> list[dict[str, Any]]:
+            stream = await rt.respond_run("t", "lead", {
+                "threadId": "t", "runId": run, "protocolVersion": "1.0",
+                "state": {}, "tools": [], "context": [], "forwardedProps": {},
+                "messages": [{"role": "user", "id": f"m-{run}", "content": text}],
+            }, by=by)
+            return [frame.event async for frame in stream]
+
+        first = await post("owner", OWNER, "Deliver")
+        [card] = first[-1]["outcome"]["interrupts"]
+        # The second user must receive an ACK before the original user answers.
+        other = "user:other"
+        ack = await asyncio.wait_for(post("other", other, "Hello"), timeout=5)
+        assert [event["type"] for event in ack] == ["RUN_STARTED", "RUN_FINISHED"]
+        assert ack[-1]["outcome"] == {"type": "success"}
+        assert all(value not in str(ack) for value in (card["id"], card["subagentRunId"], "private-address"))
+        assert not delivered and not await rt.questions_for("t", by=other)
+        queued = await rt.run_handle("t", "other")
+        assert await queued.current_status() == "queued"
+        parent = await rt.answer("t", [Answer.approve(card["id"])], by=OWNER)
+        assert (await parent.wait()).outcome == "succeeded"
+        assert (await queued.wait()).outcome == "succeeded"
+        assert await post("other", other, "Hello") == ack
+        assert [m.author for m in await rt.stored_messages("t") if m.id == "m-other"] == [other]
+        assert delivered == ["private-address"]
+    provider.assert_done()

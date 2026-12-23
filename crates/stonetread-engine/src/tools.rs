@@ -635,6 +635,17 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
     let mut pending = Vec::new();
     let mut any = false;
     for waiting in calls {
+        // A follow-up reuses an instance's history but has its own task ID.
+        // Even an idempotent call abandoned at the previous task's attempt
+        // limit must not be retried or re-authorized by a different task.
+        if let Some(team) = &live.owned.record.request.team
+            && waiting.call.run_id != live.owned.record.run_id
+            && !asking_run(live, &mut runs, &waiting.call.run_id)
+                .await?
+                .is_some_and(|run| run.request.team.as_ref() == Some(team))
+        {
+            continue;
+        }
         let id = waiting.call.tool_call_id.clone();
         // A run taken over after it parked its `delegate_task` calls ends as the parking run would
         // have: it never writes the result of one of them, though its question expired or its

@@ -152,3 +152,118 @@ async fn check_reuse(
 }
 
 both!(per_call_and_per_assignment);
+
+/// An exhausted carrier leaves an Unknown call with no result. Reusing
+/// the private journal grants access to history, never to that old action.
+async fn followup_never_retries_an_earlier_task(app: App) {
+    reused_after_failure(app, true).await;
+}
+
+async fn followup_never_prompts_for_an_earlier_task(app: App) {
+    reused_after_failure(app, false).await;
+}
+
+async fn reused_after_failure(app: App, idempotent: bool) {
+    let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let tool = Tool::builder("publish")
+        .description("Publish a notice.")
+        .function(move |cx, _| {
+            tx.send(cx.tool_call_id().clone()).unwrap();
+            std::future::pending::<ToolResult<String>>()
+        })
+        .approval();
+    let writer = agent("writer")
+        .tool(if idempotent { tool.idempotent() } else { tool })
+        .build()
+        .unwrap();
+    let lead = agent("lead")
+        .collaboration(Collaboration::new())
+        .subagent(Subagent::new("writer").description("Write notices."))
+        .build()
+        .unwrap();
+    let builder = |store| {
+        app.builder(store)
+            .agent(lead.clone())
+            .agent(writer.clone())
+            .max_attempts(1)
+    };
+    app.script(
+        "lead",
+        [
+            Reply::call("spawn_agent", json!({"agent":"writer","task":"Publish"})),
+            wait(),
+        ],
+    );
+    app.script(
+        "writer",
+        [Reply::call("publish", json!({})), Reply::text("Drafted")],
+    );
+    let old = builder(&app.store).build().await.unwrap();
+    let root = old
+        .start_task(&app.thread, "lead", &app.user, "notices", "Start")
+        .await
+        .unwrap();
+    let first = app.question(&root).await;
+    let original = first.origin.task.as_ref().unwrap();
+    let initial = old.task_handle(&app.thread, original).await.unwrap();
+    let prior = initial.snapshot().await.unwrap();
+    support::wait_until("lead waits for the original assignment", || async {
+        root.snapshot().await.unwrap().status == TaskStatus::Waiting
+    })
+    .await;
+    app.script(
+        "lead",
+        [
+            Reply::call(
+                "followup_task",
+                json!({"instance_id":prior.instance_id,"task":"Only draft"}),
+            ),
+            wait(),
+            Reply::text("Done"),
+        ],
+    );
+    app.answer(&old, Answer::approve(first.id)).await;
+    let call = started.recv().await.unwrap();
+    old.test_control().kill().await;
+    // Dropping the runtime first would explicitly hand over the lease and
+    // bypass the failed-attempt limit. Let the peer observe a real lapse.
+    let rt = builder(&app.peer).build().await.unwrap();
+    app.clock.advance(Duration::from_secs(17));
+    let recovered = rt.task_handle(&app.thread, root.id()).await.unwrap();
+    rt.test_control().tick_sweep().await;
+    let previous = rt.task_handle(&app.thread, original).await.unwrap();
+    let failed = previous.wait().await.unwrap();
+    assert_eq!(failed.status, TaskStatus::Failed);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with(ErrorCode::TooManyAttempts.as_str())
+    );
+    tokio::select! {
+        repeated = started.recv() => panic!("retried old task in follow-up: {repeated:?}"),
+        questions = recovered.wait_for_questions(&app.user) => assert_eq!(questions.unwrap(), None),
+    }
+    completed(&recovered).await;
+    let calls = previous.tool_outcomes(&app.user).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_call_id, call);
+    assert_eq!(calls[0].status, ToolCallStatus::Unknown);
+    let next = rt
+        .tasks(&app.thread)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.instance_id == prior.instance_id && t.id != prior.id)
+        .unwrap();
+    assert_eq!(next.status, TaskStatus::Completed);
+    assert_eq!(next.result.as_deref(), Some("Drafted"));
+    assert!(started.try_recv().is_err());
+    app.finish(rt).await;
+}
+
+both!(
+    followup_never_retries_an_earlier_task,
+    followup_never_prompts_for_an_earlier_task
+);

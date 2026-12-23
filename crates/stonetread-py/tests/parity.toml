@@ -1361,3 +1361,7 @@ why = "Reconstruct a Rust interrupt and the default approval policy from Python 
 [[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_delegated_approval_resume_and_visibility_replay"
 rust = "crates/stonetread/tests/respond_subagents/approvals.rs::delegated_approval_resume_and_visibility_replay"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_another_requester_only_gets_an_ack"
+rust = "crates/stonetread/tests/respond_subagents/approvals.rs::another_requester_only_gets_an_ack"

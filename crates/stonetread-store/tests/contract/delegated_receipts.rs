@@ -36,6 +36,12 @@ fn resume(answers: Vec<Answer>) -> ThreadInput {
 }
 
 async fn waiting(h: &Harness) -> ResponseEnd {
+    let (end, writer) = running_child(h).await;
+    interrupt(h, writer).await;
+    end
+}
+
+async fn running_child(h: &Harness) -> (ResponseEnd, Writer) {
     assert!(h.store.supports_delegated_approvals());
     h.store
         .record_response(open(), AGENT.into(), "parent".into(), &quiet)
@@ -43,7 +49,16 @@ async fn waiting(h: &Harness) -> ResponseEnd {
         .unwrap();
     let mut parent = start(h, "t", "parent").await;
     parent.call(&*h.store, "request", &["delegate"]).await;
-    parent.park(&*h.store, vec![subagent("delegate")]).await;
+    let mut park = subagent("delegate");
+    park.body.requested_by = Some(KIM.into());
+    park.body.subagent = Some(stonetread_core::SubagentTask {
+        agent: OTHER_AGENT.into(),
+        run_id: "child".into(),
+        description: "Send".into(),
+        message: "request".into(),
+        steps: 1,
+    });
+    parent.park(&*h.store, vec![park]).await;
     let parent = parent
         .finish(&*h.store, finish(RunStatus::Succeeded))
         .await
@@ -65,22 +80,28 @@ async fn waiting(h: &Harness) -> ResponseEnd {
     };
     let mut writer = Writer::of(&run);
     writer.call(&*h.store, "private", &["send", "check"]).await;
+    let end = ResponseEnd {
+        parent: parent.run_id,
+        through_seq: parent.last_event_seq.unwrap(),
+        child: Some(child),
+        interrupts: vec!["send".into(), "check".into()],
+    };
+    (end, writer)
+}
+
+async fn interrupt(h: &Harness, mut writer: Writer) {
     let mut questions = vec![
         approval_remembering("send", "mail", false),
         approval("check"),
     ];
     for q in &mut questions {
         q.body.origin.thread = Some("t".into());
-        q.body.origin.subagent = Some(child.run_id.clone());
+        q.body.origin.subagent = Some("child".into());
+        q.body.requested_by = Some(KIM.into());
+        q.expires_in = Some(std::time::Duration::from_mins(15));
         q.body.origin.path = vec![AGENT.into(), OTHER_AGENT.into()];
     }
     writer.finish(&*h.store, ending_on(questions)).await;
-    ResponseEnd {
-        parent: parent.run_id,
-        through_seq: parent.last_event_seq.unwrap(),
-        child: Some(child),
-        interrupts: vec!["send".into(), "check".into()],
-    }
 }
 
 fn approved() -> ThreadInput {
@@ -391,5 +412,106 @@ pub async fn stale_end_is_ignored_even_before_the_sweep(h: &Harness) {
             .unwrap()
             .end
             .is_none()
+    );
+}
+
+fn followup() -> ThreadInput {
+    let mut post = input("t", LEE)
+        .messages([said("B", "Another question")])
+        .client_tools([]);
+    post.submission = Some(ResponseSubmission {
+        user_ids: vec!["B".into()],
+        ..ResponseSubmission::default()
+    });
+    post
+}
+
+/// The server might not read this response until after a third request
+/// approves the private action. Never disclose a private question to Lee.
+pub async fn foreign_gate_is_pinned_at_admission_without_its_identity(h: &Harness) {
+    waiting(h).await;
+    let t = thread("t");
+    let id = RunId::from("followup");
+    let post = h
+        .store
+        .record_response(followup(), AGENT.into(), id.clone(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(post.request_runs, ["followup"]);
+    let original = h.store.response_boundary(&t, &id).await.unwrap().unwrap();
+    assert_eq!(original.blocked_elsewhere, [AGENT]);
+    none(&original.interrupts);
+    assert!(original.end.is_none());
+    assert!(original.resume_parent.is_none());
+    h.second
+        .record_response(approved(), AGENT.into(), "approved".into(), &quiet)
+        .await
+        .unwrap();
+    let repeated = h
+        .second
+        .record_response(followup(), AGENT.into(), id.clone(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(repeated.request_runs, post.request_runs);
+    assert_eq!(
+        h.second.response_boundary(&t, &id).await.unwrap(),
+        Some(original)
+    );
+    assert_eq!(
+        messages(h, "t")
+            .await
+            .iter()
+            .filter(|m| m.id == "B")
+            .count(),
+        1
+    );
+}
+
+/// A background subagent may ask only after the new request was accepted.
+/// Waiting on a running child alone must leave the stream open.
+pub async fn only_an_actual_foreign_approval_can_finish_a_queued_turn(h: &Harness) {
+    let (_, writer) = running_child(h).await;
+    let t = thread("t");
+    let id = RunId::from("followup");
+    h.store
+        .record_response(followup(), AGENT.into(), id.clone(), &quiet)
+        .await
+        .unwrap();
+    let original = h.store.response_boundary(&t, &id).await.unwrap().unwrap();
+    none(&original.blocked_elsewhere);
+    let end = ResponseEnd {
+        parent: id.clone(),
+        through_seq: original.through_seq,
+        child: None,
+        interrupts: Vec::new(),
+    };
+    assert_eq!(
+        h.store
+            .finish_response(&t, &id, end.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::QuestionNotPending
+    );
+    interrupt(h, writer).await;
+    assert_eq!(
+        h.second
+            .finish_response(&t, &id, end.clone())
+            .await
+            .unwrap(),
+        end
+    );
+    h.store
+        .record_response(approved(), AGENT.into(), "approved".into(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.store
+            .response_boundary(&t, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .end,
+        Some(end)
     );
 }

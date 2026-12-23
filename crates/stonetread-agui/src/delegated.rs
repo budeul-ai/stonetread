@@ -40,8 +40,10 @@ pub(crate) struct Delegated {
 
 /// One suspended child and its visible cards. The parked question belongs
 /// to the *parent* and only describes the subagent, not the private call.
+/// A queued POST from a different requester gets only a bare acknowledgement.
+#[derive(Default)]
 pub(crate) struct Suspension {
-    pub(crate) parked: PendingQuestion,
+    pub(crate) parked: Option<PendingQuestion>,
     pub(crate) cards: Vec<ag_ui::Interrupt>,
 }
 
@@ -65,10 +67,10 @@ impl Delegated {
         self.resume.as_ref() == Some(run)
     }
 
-    pub(crate) fn record_position(&mut self, run: &RunRecord) {
+    pub(crate) fn record_position(&mut self, id: &RunId, through: Option<u64>) {
         self.terminal = Some(ResponseEnd {
-            parent: run.run_id.clone(),
-            through_seq: run.last_event_seq.unwrap_or(self.through),
+            parent: id.clone(),
+            through_seq: through.unwrap_or(self.through),
             child: None,
             interrupts: Vec::new(),
         });
@@ -135,10 +137,7 @@ impl Delegated {
             self.refresh(store, &run.scope).await?;
         }
         if let Some(end) = &self.end {
-            if end.child.is_some() && self.queued_at_end(run, end) {
-                return self.render(store, &run.scope, end).await.map(Some);
-            }
-            return Ok(None);
+            return self.queued_end(store, run, end).await;
         }
         if run.status != RunStatus::Queued
             || run.requested_by.as_ref() != Some(self.policy.requester())
@@ -153,11 +152,42 @@ impl Delegated {
                     .status(QuestionStatus::Pending),
             )
             .await?;
-        let parked: Vec<_> = parents
+        if parents
             .iter()
-            .filter(|q| q.body.requested_by == run.requested_by)
-            .collect();
+            .any(|q| q.body.requested_by != run.requested_by)
+        {
+            // The other child may have asked after this POST was accepted.
+            // The store checks the live wait while committing the ACK. Never
+            // read that user's card or run their visibility hook here.
+            let ack = ResponseEnd {
+                parent: run.run_id.clone(),
+                through_seq: self.through,
+                child: None,
+                interrupts: Vec::new(),
+            };
+            return match self.policy.finish(&run.scope, &self.request, ack).await {
+                Ok(end) => self.queued_end(store, run, &end).await,
+                Err(e) if e.code() == ErrorCode::QuestionNotPending => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+        let parked: Vec<_> = parents.iter().collect();
         self.choose(store, &run.scope, &parked, self.through).await
+    }
+
+    async fn queued_end(
+        &self,
+        store: &SubscriptionReads,
+        run: &RunRecord,
+        end: &ResponseEnd,
+    ) -> Result<Option<Suspension>> {
+        if !self.queued_at_end(run, end) {
+            return Ok(None);
+        }
+        if end.child.is_some() {
+            return self.render(store, &run.scope, end).await.map(Some);
+        }
+        Ok((end.parent == run.run_id && !self.crossed_delegation()).then(Suspension::default))
     }
 
     /// Replay this exact earlier end before consulting live question state.
@@ -255,7 +285,7 @@ impl Delegated {
             Err(error) if error.code() == ErrorCode::QuestionNotPending => Ok(None),
             Err(error) => Err(error),
             Ok(winner) if winner == end => Ok(Some(Suspension {
-                parked: parent.to_pending(),
+                parked: Some(parent.to_pending()),
                 cards,
             })),
             Ok(winner) if winner.child.is_some() => {
@@ -318,7 +348,7 @@ impl Delegated {
             }
         }
         Ok(Suspension {
-            parked: parent.to_pending(),
+            parked: Some(parent.to_pending()),
             cards,
         })
     }

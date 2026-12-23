@@ -232,3 +232,104 @@ pub(crate) fn not_waiting() -> Error {
         "the delegated run is no longer waiting for this answer",
     )
 }
+
+/// The only information a different requester may receive about a private
+/// approval is that the same agent cannot start their queued turn yet.
+#[derive(Clone, Copy)]
+pub(crate) struct Viewer<'a> {
+    agent: &'a stonetread_core::AgentKey,
+    author: &'a str,
+}
+
+impl ResponseInput {
+    pub(crate) fn viewer(&self) -> Option<Viewer<'_>> {
+        self.tracked.as_ref()?;
+        Some(Viewer {
+            agent: &self.request.agent,
+            author: self.request.requested_by.as_ref()?.id(),
+        })
+    }
+}
+
+impl Receipt {
+    /// A normal terminal end has its own events. A queued ACK stops at the
+    /// admission cursor before this target's first event, and can only be
+    /// fixed while our turn still waits on the other person's approval.
+    pub(crate) fn queued_ack(&self, end: &ResponseEnd) -> bool {
+        end.child.is_none()
+            && end.interrupts.is_empty()
+            && self.runs.contains(&end.parent)
+            && self
+                .boundary
+                .as_ref()
+                .is_some_and(|b| b.resume_parent.is_none() && end.through_seq == b.through_seq)
+    }
+
+    pub(crate) fn queued_viewer(
+        &self,
+        end: &ResponseEnd,
+        run: Option<&RunRecord>,
+    ) -> Result<Option<Viewer<'_>>> {
+        let run = run.ok_or_else(not_waiting)?;
+        if run
+            .first_event_seq
+            .is_some_and(|seq| seq <= end.through_seq)
+        {
+            return Ok(None);
+        }
+        self.check_end_owner(Some(run))?;
+        if run.status != stonetread_core::RunStatus::Queued || run.cancel_requested_at.is_some() {
+            return Err(not_waiting());
+        }
+        Ok(Some(Viewer {
+            agent: &self.agent,
+            author: &self.author,
+        }))
+    }
+}
+
+impl Viewer<'_> {
+    /// A parked subagent alone never terminates the HTTP request.
+    pub(crate) fn other_child(
+        self,
+        park: &stonetread_core::QuestionRecord,
+        now: time::UtcDateTime,
+    ) -> Option<&stonetread_core::SubagentTask> {
+        if park.kind == stonetread_core::QuestionKind::Subagent
+            && park.status == stonetread_core::QuestionStatus::Pending
+            && park.blocking
+            && &park.agent == self.agent
+            && park
+                .body
+                .requested_by
+                .as_ref()
+                .is_some_and(|by| by.id() != self.author)
+            && park.expires_at.is_some_and(|at| at > now)
+        {
+            park.body.subagent.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+/// Match only the private, unexpired gate for this exact parked child.
+/// A task in another journal cannot make a queued POST complete.
+pub(crate) fn blocks(
+    parked: &stonetread_core::QuestionRecord,
+    question: &stonetread_core::QuestionRecord,
+    now: time::UtcDateTime,
+) -> bool {
+    let Some(task) = &parked.body.subagent else {
+        return false;
+    };
+    question.status == stonetread_core::QuestionStatus::Pending
+        && question.body.requested_by == parked.body.requested_by
+        && question.agent == task.agent
+        && question.body.origin.subagent.as_ref() == Some(&task.run_id)
+        && question.expires_at.is_some_and(|at| at > now)
+        && parked
+            .scope
+            .conversation_id()
+            .is_some_and(|thread| crate::checks::delegated_question(question, thread))
+}

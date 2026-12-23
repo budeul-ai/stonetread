@@ -63,10 +63,39 @@ pub(super) fn record(
             .get_mut(&thread)
             .expect("the child transaction cannot remove its locked parent")
             .rows;
-        let entries = writes.entries(rows.last_event_seq, rows.response_questions());
+        let entries = writes.entries(rows.last_event_seq, rows.response_questions(), false);
         Arc::make_mut(&mut rows.receipts).extend(entries);
     }
     Ok(record)
+}
+
+pub(super) fn blocked(
+    world: &World,
+    scope: &ExecutionScope,
+    viewer: receipt::Viewer<'_>,
+    now: UtcDateTime,
+) -> bool {
+    let Some(conversation) = world.scopes.get(scope) else {
+        return false;
+    };
+    conversation.rows.questions.iter().any(|row| {
+        let park = &row.question;
+        let Some(child) = viewer.other_child(park, now) else {
+            return false;
+        };
+        world
+            .scopes
+            .get(&ExecutionScope::standalone(&child.run_id))
+            .is_some_and(|journal| {
+                journal.rows.parent.as_ref() == Some(scope)
+                    && !journal.rows.standalone_purged
+                    && journal
+                        .rows
+                        .questions
+                        .iter()
+                        .any(|q| receipt::blocks(park, &q.question, now))
+            })
+    })
 }
 
 pub(super) fn finish(
@@ -87,6 +116,12 @@ pub(super) fn finish(
     };
     if let Some(first) = receipt.boundary.as_ref().and_then(|b| b.end.as_ref()) {
         return Ok(first.clone());
+    }
+    if receipt.queued_ack(&end)
+        && let Some(viewer) = receipt.queued_viewer(&end, conversation.rows.run(&end.parent))?
+        && !blocked(world, scope, viewer, now)
+    {
+        return Err(receipt::not_waiting());
     }
     if let Some(child) = &end.child {
         receipt.check_end_owner(conversation.rows.run(&end.parent))?;

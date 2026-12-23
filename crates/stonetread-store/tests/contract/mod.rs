@@ -136,6 +136,8 @@ macro_rules! contract_tests {
                 first_end_wins_even_after_another_worker_answers,
                 approval_by_another_author_is_always_acknowledged_privately,
                 stale_end_is_ignored_even_before_the_sweep,
+                foreign_gate_is_pinned_at_admission_without_its_identity,
+                only_an_actual_foreign_approval_can_finish_a_queued_turn,
             ],
             requests: [
                 atomic_response_reservation,

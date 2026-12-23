@@ -450,7 +450,181 @@ async fn parent_card_precedes_child(store: Arc<dyn Store>) {
     rt.shutdown().await;
 }
 
+/// The final error is a committed response even when the parent failed
+/// immediately after the initial read of its running continuation.
+async fn failed_continuation_replays_the_same_error(store: Arc<dyn Store>) {
+    let thread = ThreadId::generate();
+    let policy = Policy::new();
+    let model = ScriptedProvider::new()
+        .script(
+            "lead",
+            [
+                delegate("researcher", "Send it"),
+                Reply::fails(stonetread::model::ModelError::Other(
+                    "failed after resume".into(),
+                )),
+            ],
+        )
+        .script(
+            "researcher",
+            [
+                Reply::call("publish", json!({"draft":"memo"})),
+                Reply::text("ok"),
+            ],
+        );
+    let rt = policy.runtime(store.clone(), &model).await;
+    let first = respond(&rt, &thread, &start(&thread)).await;
+    let request = resume(&thread, "retry-error", &card(&first));
+    let response = respond(&rt, &thread, &request).await;
+    let error = as_json(&response.last().unwrap().known_event());
+    assert_eq!(error["type"], "RUN_ERROR");
+    assert_eq!(error["code"], "MODEL_FAILED");
+    let end = store
+        .response_boundary(&ExecutionScope::from(&thread), &RunId::from("retry-error"))
+        .await
+        .unwrap()
+        .unwrap()
+        .end
+        .unwrap();
+    let parent = store
+        .run(&RunRef::new(&thread, &end.parent))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(end.through_seq), parent.last_event_seq);
+    let replay = respond(&rt, &thread, &request).await;
+    assert_eq!(as_json(&replay.last().unwrap().known_event()), error);
+    assert_eq!(policy.sent.load(Ordering::SeqCst), 1);
+    model.assert_done();
+    rt.shutdown().await;
+}
+
+/// A second user sends a message to the same agent. Check both a question
+/// already open at admission and one the child leaves afterwards. A child
+/// merely doing work must not cause a premature acknowledgement.
+async fn another_requester_only_gets_an_ack(store: Arc<dyn Store>) {
+    enum Question {
+        BeforePost,
+        AfterPost,
+        Never,
+    }
+    for timing in [Question::BeforePost, Question::AfterPost, Question::Never] {
+        let thread = ThreadId::generate();
+        let policy = Policy::new();
+        let pause = Pause::new();
+        let child = if matches!(timing, Question::Never) {
+            vec![Reply::text("Work done.").pause_after(0, pause.clone())]
+        } else {
+            vec![
+                Reply::call("publish", json!({"draft":"private-memo"}))
+                    .pause_after(0, pause.clone()),
+                Reply::text("Work done."),
+            ]
+        };
+        let model = ScriptedProvider::new()
+            .script(
+                "lead",
+                [
+                    delegate("researcher", "Find it."),
+                    Reply::text("One done."),
+                    Reply::text("Both done."),
+                ],
+            )
+            .script("researcher", child);
+        let rt = policy.runtime(store.clone(), &model).await;
+        let first = read(
+            rt.respond_run(&thread, "lead", &start(&thread), &sam())
+                .await
+                .unwrap(),
+        );
+        pause.entered().await;
+        parked(&store, &thread).await;
+        if matches!(timing, Question::BeforePost) {
+            pause.release();
+            support::wait_until("the private question is visible", || async {
+                rt.questions_for(&thread, &sam()).await.unwrap().len() == 1
+            })
+            .await;
+        }
+        let other = Author::user("pat");
+        let request = post(
+            &thread,
+            "other",
+            json!([user("m2", "Hello")]),
+            json!([]),
+            json!([]),
+        );
+        let reader = read(
+            rt.respond_run(&thread, "lead", &request, &other)
+                .await
+                .unwrap(),
+        );
+        if !matches!(timing, Question::BeforePost) {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(!reader.is_finished(), "no approval has been requested yet");
+            pause.release();
+        }
+        let initial = first.await.unwrap();
+        let frames = reader.await.unwrap();
+        verified(&[], &frames);
+        assert_eq!(outcome(&frames), "success");
+        let queued = rt.run_handle(&RunRef::new(&thread, "other")).await.unwrap();
+        if matches!(timing, Question::Never) {
+            assert!(
+                !text(&frames).is_empty(),
+                "a normal child did not block on approval"
+            );
+        } else {
+            let ask = card(&initial);
+            assert_eq!(frames.len(), 2);
+            for frame in &frames {
+                for private in [
+                    "private-memo",
+                    ask["id"].as_str().unwrap(),
+                    ask["subagentRunId"].as_str().unwrap(),
+                ] {
+                    assert!(!frame.text().contains(private), "{frame:?}");
+                }
+            }
+            assert_eq!(queued.current_status().await.unwrap(), RunStatus::Queued);
+            assert_eq!(policy.sent.load(Ordering::SeqCst), 0);
+            let parent = rt
+                .answer(
+                    &thread,
+                    [Answer::approve(ask["id"].as_str().unwrap())],
+                    &sam(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(parent.wait().await.unwrap().outcome, Outcome::Succeeded);
+            assert_eq!(policy.sent.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(queued.wait().await.unwrap().outcome, Outcome::Succeeded);
+        let repeated = read(
+            rt.respond_run(&thread, "lead", &request, &other)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(repeated, frames);
+        assert_eq!(
+            rt.stored_messages(&thread)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|m| m.id.as_str() == "m2" && m.author.as_ref() == Some(&other))
+                .count(),
+            1
+        );
+        model.assert_done();
+        rt.shutdown().await;
+    }
+}
+
 on_both_stores!(
+    another_requester_only_gets_an_ack,
+    failed_continuation_replays_the_same_error,
     delegated_approval_resume_and_visibility_replay,
     delegated_answer_entrypoints,
     parallel_delegated_answers,

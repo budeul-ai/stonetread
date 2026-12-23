@@ -257,7 +257,7 @@ fn execution<'a>(
                     && (post.crossed_delegation()
                         || (!open.open.is_empty() && delegation_calls::can_ask(finished)))
                 {
-                    post.record_position(finished);
+                    post.record_position(&finished.run_id, finished.last_event_seq);
                 }
                 match after_run(store, finished, admission).await? {
                     After::Suspend(stop) => {
@@ -397,7 +397,9 @@ fn execution<'a>(
                                 if let Some(post) = &mut admission.delegated
                                     && post.crossed_delegation()
                                 {
-                                    post.record_position(&run);
+                                    // A live run may have failed since the status read.
+                                    // The committed error row is the precise replay boundary.
+                                    post.record_position(&run.run_id, Some(row.seq));
                                 }
                                 // A failed run abandons what it had open.
                                 yield event;
@@ -524,9 +526,11 @@ impl Subagents {
         stop: &Suspension,
     ) -> Result<Vec<Event>> {
         let mut events = Vec::new();
-        for event in crate::translate::subagent_working(&stop.parked) {
-            if let Some(event) = self.pass(event) {
-                events.push(event);
+        if let Some(parked) = &stop.parked {
+            for event in crate::translate::subagent_working(parked) {
+                if let Some(event) = self.pass(event) {
+                    events.push(event);
+                }
             }
         }
         for mut event in self.suspend_all() {

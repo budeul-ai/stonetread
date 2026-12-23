@@ -592,16 +592,22 @@ pub(super) async fn record_response(
         };
         if let Some(writes) = writes {
             // Keep client tools in the POST boundary, separate from thread-wide cards.
-            let questions = tx
-                .questions_where(
-                    "q.status = 'pending' AND q.blocking = 1 AND q.kind <> 'subagent'",
-                    &[],
-                )
-                .await?
+            let open = tx
+                .questions_where("q.status = 'pending' AND q.blocking = 1", &[])
+                .await?;
+            let waiting_elsewhere = if let Some(viewer) = response.viewer() {
+                blocked(&mut tx, viewer, &open).await?
+            } else {
+                false
+            };
+            let questions = open
                 .into_iter()
+                .filter(|(_, q)| q.kind != QuestionKind::Subagent)
                 .map(|(_, q)| q.to_pending())
                 .collect();
-            for (key, entry) in writes.entries(tx.scope.last_event_seq, questions) {
+            for (key, entry) in
+                writes.entries(tx.scope.last_event_seq, questions, waiting_elsewhere)
+            {
                 save_receipt(&mut tx, &key, &entry).await?;
             }
         }
@@ -648,6 +654,40 @@ async fn delegated(
     Ok(response.delegated_record(outcome, target, tx.scope.last_message_seq))
 }
 
+/// The conversation lock serializes admission and sealing with both private
+/// answers and delegated question creation. Query only a foreign parked
+/// subagent's live gates. Ordinary requests need no extra statement.
+async fn blocked(
+    tx: &mut Tx,
+    viewer: crate::receipt::Viewer<'_>,
+    open: &[(u64, QuestionRecord)],
+) -> Res<bool> {
+    use super::rows;
+    let sql = format!(
+        "SELECT {} FROM st_execution_scopes t JOIN st_questions q ON q.scope_id = t.id \
+         WHERE t.parent_scope_id = ? AND t.scope_key = ? AND t.deleted_at IS NULL \
+         AND q.status = 'pending' AND q.gates_call = 1 AND q.blocking = 1",
+        rows::QUESTION_COLUMNS,
+    );
+    for (_, park) in open {
+        let Some(child) = viewer.other_child(park, tx.now) else {
+            continue;
+        };
+        let scope = ExecutionScope::standalone(&child.run_id);
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(tx.scope.id)
+            .bind(scope.storage_key())
+            .fetch_all(&mut *tx.conn)
+            .await?;
+        for row in &rows {
+            if crate::receipt::blocks(park, &rows::question(row)?, tx.now) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) async fn finish_response(
     store: &MysqlStore,
     scope: &ExecutionScope,
@@ -665,6 +705,15 @@ pub(super) async fn finish_response(
         };
         if let Some(first) = record.boundary.as_ref().and_then(|b| b.end.as_ref()) {
             return Ok(first.clone());
+        }
+        if record.queued_ack(end) {
+            let run = tx.run_lean(&end.parent).await?;
+            if let Some(viewer) = record.queued_viewer(end, run.as_ref().map(|r| &r.run))? {
+                let open = tx.questions_where("q.status = 'pending' AND q.kind = 'subagent'", &[]).await?;
+                if !blocked(&mut tx, viewer, &open).await? {
+                    return Err(crate::receipt::not_waiting().into());
+                }
+            }
         }
         if let Some(child) = &end.child {
             let owner = tx.run_lean(&end.parent).await?;

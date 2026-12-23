@@ -278,6 +278,9 @@ impl Store for MemoryStore {
                     return delegated_response::record(world, now, &response, input, &child, plan);
                 }
                 let thread = input.scope.clone();
+                let waiting_elsewhere = response
+                    .viewer()
+                    .is_some_and(|viewer| delegated_response::blocked(world, &thread, viewer, now));
                 world.transact(&thread, now, |tx| {
                     let existing = match response.request_key() {
                         Some(key) => crate::receipt::lookup(&tx.rows.receipts, key)?,
@@ -294,8 +297,11 @@ impl Store for MemoryStore {
                     }
                     let (record, writes) = review.finish()?;
                     if let Some(writes) = writes {
-                        let entries =
-                            writes.entries(tx.rows.last_event_seq, tx.rows.response_questions());
+                        let entries = writes.entries(
+                            tx.rows.last_event_seq,
+                            tx.rows.response_questions(),
+                            waiting_elsewhere,
+                        );
                         Arc::make_mut(&mut tx.rows.receipts).extend(entries);
                     }
                     Ok(record)

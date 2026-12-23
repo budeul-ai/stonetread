@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod delegated;
-pub(crate) use delegated::{bind_end, check_end, check_pending, mixed_input, not_waiting};
+pub(crate) use delegated::{
+    Viewer, bind_end, blocks, check_end, check_pending, mixed_input, not_waiting,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -621,6 +623,7 @@ impl Writes {
         mut self,
         through_seq: u64,
         open: Vec<stonetread_core::PendingQuestion>,
+        waiting_elsewhere: bool,
     ) -> impl Iterator<Item = (String, Entry)> {
         // A new POST echoing an older message has its own boundary. A retry of the same
         // wire ID never writes a new receipt, even after an answer on another worker.
@@ -634,6 +637,9 @@ impl Writes {
                 .proof
                 .as_ref()
                 .is_some_and(|p| p.delegated.is_some());
+        if waiting_elsewhere && !self.receipt.runs.is_empty() && self.resume_parent.is_none() {
+            blocked_elsewhere.insert(self.receipt.agent.clone());
+        }
         for q in open.into_iter().filter(|_| !ack_only) {
             if self.receipt.runs.is_empty() && q.agent != self.receipt.agent {
                 continue;
