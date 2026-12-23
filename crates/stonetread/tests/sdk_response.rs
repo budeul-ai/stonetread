@@ -559,7 +559,7 @@ async fn card_boundary(
         .store(store)
         .clock(clock.clone())
         .model_provider(model.clone())
-        .question_timeout(Duration::from_secs(900))
+        .question_timeout(Duration::from_mins(15))
         .agent(scripted_agent("assistant", vec![approval_tool("send")]))
         .build()
         .await
@@ -621,7 +621,7 @@ async fn one_of_two_expired(
         .clock(clock.clone())
         .manual_ticks()
         .model_provider(model.clone())
-        .question_timeout(Duration::from_secs(900))
+        .question_timeout(Duration::from_mins(15))
         .agent(scripted_agent(
             "assistant",
             vec![approval_tool("send"), approval_tool("post")],
@@ -672,7 +672,7 @@ async fn other_requester(
     let newer = json!([{"role":"user","id":"m2","content":"hello"}]);
     let queued = card_post_as(&rt, "another", newer, json!([]), "pat").await;
     assert_eq!(queued.len(), 2, "{queued:?}");
-    assert!(cards(&queued).is_empty());
+    assert_eq!(cards(&queued), Vec::<String>::new());
     rt.shutdown().await;
     model.assert_done();
 }

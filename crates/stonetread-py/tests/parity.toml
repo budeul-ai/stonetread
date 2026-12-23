@@ -667,6 +667,14 @@ python = "crates/stonetread-py/tests/test_dispatch.py::test_agui_dispatch_new_me
 rust = "crates/stonetread/tests/dispatch.rs::mixed_history"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_dispatch.py::test_dispatch_separates_queued_inputs"
+rust = "crates/stonetread/tests/dispatch.rs::queued_dispatch_order_in_memory"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_dispatch.py::test_dispatch_separates_queued_mysql_inputs"
+rust = "crates/stonetread/tests/dispatch.rs::queued_dispatch_order_in_mysql"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_external_intake.py::test_memory_deliveries_replay_across_runtimes"
 rust = "crates/stonetread/tests/external_intake.rs::memory_deliveries_replay_across_runtimes"
 
