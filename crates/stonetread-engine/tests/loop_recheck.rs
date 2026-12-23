@@ -124,10 +124,10 @@ async fn refused_after_change(
 #[tokio::test]
 async fn e2_a_server_tool_no_longer_attached_is_refused() {
     let (mail, sent) = send_mail();
-    let (h, t, model) = refused_after_change(
+    let (h, t, model) = Box::pin(refused_after_change(
         agent("a").tool(mail).build().unwrap(),
         agent("a").build().unwrap(),
-    )
+    ))
     .await;
     let call = calls_named(&h, &t, "send_mail").await.remove(0);
     assert_eq!(call.status, ToolCallStatus::Denied);
@@ -147,10 +147,10 @@ async fn e5_a_server_tools_changed_schema_is_refused() {
         .input_schema(schema(&["to", "subject", "body", "cc"]))
         .function(|_cx, _args| async move { Ok::<_, ToolError>("sent") })
         .approval();
-    let (h, t, model) = refused_after_change(
+    let (h, t, model) = Box::pin(refused_after_change(
         agent("a").tool(mail).build().unwrap(),
         agent("a").tool(changed).build().unwrap(),
-    )
+    ))
     .await;
     let call = calls_named(&h, &t, "send_mail").await.remove(0);
     assert_eq!(call.status, ToolCallStatus::Denied);

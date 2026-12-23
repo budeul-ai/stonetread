@@ -57,9 +57,10 @@ async def test_tracked_admission_retries_the_same_skills_and_returns_the_reserve
 
 
 def total(usages: list[Usage]) -> Usage:
-    assert all(u.source == "estimated" for u in usages)
+    # The scripted provider emits a usage event for every reply.
+    assert all(u.source == "provider" for u in usages)
     return Usage(
-        source="estimated" if usages else "unknown",
+        source="provider" if usages else "unknown",
         input_tokens=sum(u.input_tokens for u in usages),
         output_tokens=sum(u.output_tokens for u in usages),
         reasoning_tokens=sum(u.reasoning_tokens for u in usages),
