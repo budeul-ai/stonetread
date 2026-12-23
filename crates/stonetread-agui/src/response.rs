@@ -480,14 +480,10 @@ async fn after_run(
     run: &RunRecord,
     admission: &Admission,
 ) -> Result<After> {
-    if run.status == RunStatus::Interrupted
-        && admission.ended_before_post(run)
-        && !admission.open.iter().any(|q| q.run_id == run.run_id)
-    {
-        return Ok(store
-            .first_continuation(&run.scope, &run.agent, &run.run_id)
-            .await?
-            .map_or(After::Done, After::Next));
+    let closed_at_admission =
+        admission.ended_before_post(run) && !admission.open.iter().any(|q| q.run_id == run.run_id);
+    if run.status == RunStatus::Interrupted && closed_at_admission {
+        return resume_answer(store, run).await;
     }
     // A stop while the parent still ran closed its parked calls. Their news is stored
     // after RUN_FINISHED, outside this response's run, so close them here as well.
@@ -500,13 +496,19 @@ async fn after_run(
     let questions = store
         .questions(&QuestionQuery::new(&run.scope).run(run.run_id.clone()))
         .await?;
+    // A client-only wait ends with success. Apply the same admission boundary as
+    // for approvals, including when the client and a sub-agent worked together.
+    if closed_at_admission
+        && questions
+            .iter()
+            .any(|q| q.blocking && q.kind == QuestionKind::ClientTool)
+    {
+        return resume_answer(store, run).await;
+    }
     let delegated: Vec<_> = questions
         .iter()
         .filter(|question| question.kind == QuestionKind::Subagent)
         .collect();
-    // A run that succeeded has a blocking question of its own besides its sub-agents' only
-    // when it ended on the client's tool. Whatever that question's status is now: the same
-    // request read again later, when that wait is long over, ends where it ended then.
     if delegated.is_empty()
         || questions
             .iter()
@@ -534,6 +536,13 @@ async fn after_run(
         }
         None => After::Done,
     })
+}
+
+async fn resume_answer(store: &SubscriptionReads, run: &RunRecord) -> Result<After> {
+    Ok(store
+        .first_continuation(&run.scope, &run.agent, &run.run_id)
+        .await?
+        .map_or(After::Done, After::Next))
 }
 
 /// Delivery stores a sub-agent's result outside any run (A11). Restore it only when

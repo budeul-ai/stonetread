@@ -215,3 +215,29 @@ async def test_queued_post_replays_the_open_card_even_after_approval() -> None:
             assert any(e.get("delta") == "sent" for e in answered)
             assert await post("waiting", 2, skip) == blocked
     provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_after_a_client_result_replays_the_answer_once() -> None:
+    provider = ScriptedProvider([Call("screen"), Text("continued")])
+    async with asyncio.timeout(10), Runtime(
+        store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]
+    ) as rt:
+        async def post(run: str, message: dict[str, str]) -> list[dict[str, Any]]:
+            stream = await rt.respond_run("t", "a", {
+                "threadId": "t", "runId": run, "protocolVersion": "1.0", "messages": [message],
+                "tools": [{"name": "screen", "description": "Read the screen.", "parameters": {"type": "object"}}],
+                "context": [], "forwardedProps": {}, "state": {},
+            }, by="user:1")
+            return [f.event async for f in stream]
+
+        question = {"role": "user", "id": "m", "content": "read"}
+        first = await post("initial", question)
+        [call_id] = first[-1]["outcome"]["pendingToolCallIds"]
+        await post("result", {"role": "tool", "id": "answer", "toolCallId": call_id, "content": "blue"})
+        replay = await post("reconnect", question)
+        assert "".join(e["delta"] for e in replay if e["type"] == "TEXT_MESSAGE_CONTENT") == "continued"
+        assert replay[-1]["outcome"] == {"type": "success"}
+        assert await post("initial", question) == first
+        assert await post("reconnect", question) == replay
+    provider.assert_done()

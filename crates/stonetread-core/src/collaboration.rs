@@ -132,6 +132,15 @@ pub struct TeamLink {
     pub instance: String,
 }
 
+impl TeamLink {
+    /// The root key shared by a task tree. A child appends a numeric suffix.
+    /// This is a lookup hint. The stored task and requester still have to match.
+    #[must_use]
+    pub fn root_of(task_id: &str) -> &str {
+        task_id.split_once('.').map_or(task_id, |(root, _)| root)
+    }
+}
+
 /// Versioned scheduler state. A single CAS covers the mailbox, waits and reservations.
 /// The engine bounds the number of tasks and the size of the serialized state.
 #[derive(Debug, Clone)]

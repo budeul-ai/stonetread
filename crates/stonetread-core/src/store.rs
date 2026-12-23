@@ -37,7 +37,7 @@ mod queries;
 mod usage;
 
 pub use queries::{MessageQuery, QuestionQuery, RunQuery, ToolCallQuery};
-pub use usage::{RunKind, RunUsage, TaskUsage, ThreadUsage};
+pub use usage::{RunKind, RunUsage, TaskJournal, TaskUsage, ThreadUsage};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -2312,6 +2312,23 @@ pub trait Store: Send + Sync + 'static {
             Err(Error::invalid_argument(
                 "this store does not support usage reports",
             ))
+        })
+    }
+
+    /// Read the task's journal and turn IDs from one requester-scoped snapshot.
+    /// Missing, deleted and other requesters' tasks all return `None`. A store
+    /// can narrow the read to one task while retaining the same ownership checks.
+    fn task_journal<'a>(
+        &'a self,
+        thread: &'a crate::ThreadId,
+        task_id: &'a str,
+        by: &'a Author,
+    ) -> StoreFuture<'a, Option<TaskJournal>> {
+        Box::pin(async move {
+            Ok(self
+                .thread_usage(thread, by)
+                .await?
+                .into_task_journal(task_id))
         })
     }
 

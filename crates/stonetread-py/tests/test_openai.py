@@ -68,9 +68,9 @@ def test_openai_room_tool_round_trip(monkeypatch: pytest.MonkeyPatch, room: str)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured", ["settings", "environment"])
-@pytest.mark.parametrize("report_usage", [False, True])
+@pytest.mark.parametrize("usage_case", ["missing", "direct", "fallback"])
 async def test_responses_provider_streams_text_and_usage(
-    monkeypatch: pytest.MonkeyPatch, configured: str, report_usage: bool,
+    monkeypatch: pytest.MonkeyPatch, configured: str, usage_case: str,
 ) -> None:
     from stonetread import Agent, MemoryStore, Message, OpenAiCompatible, Runtime, openai_responses
 
@@ -100,8 +100,12 @@ async def test_responses_provider_streams_text_and_usage(
                               "output_tokens_details": {"reasoning_tokens": 1}},
                 }},
             ]
-            if not report_usage:
+            if usage_case == "missing":
                 del events[-1]["response"]["usage"]
+            elif usage_case == "fallback":
+                usage = events[-1]["response"]["usage"]
+                usage["input_tokens_details"]["cache_write_tokens_details"] = {}
+                usage["cache_creation"] = {"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 2}
             for event in events:
                 self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode())
 
@@ -126,13 +130,16 @@ async def test_responses_provider_streams_text_and_usage(
                 result = await run.wait()
                 assert result.outcome == "succeeded", result.error
                 assert result.text == "서울"
-                if report_usage:
+                if usage_case != "missing":
                     assert (result.usage.input_tokens, result.usage.output_tokens) == (8, 3)
                     assert result.usage.source == "provider"
                     assert result.usage.cache_read_tokens == result.usage.cached_tokens == 2
                     assert result.usage.cache_write_tokens == 4
                     assert result.usage.uncached_input_tokens == 2
-                    assert result.usage.cache_writes_by_ttl == ((1800, 3), (None, 1))
+                    if usage_case == "fallback":
+                        assert result.usage.cache_writes_by_ttl == ((300, 1), (3600, 2), (None, 1))
+                    else:
+                        assert result.usage.cache_writes_by_ttl == ((1800, 3), (None, 1))
                 else:
                     assert result.usage.source == "estimated"
                     assert result.usage.input_tokens > 0

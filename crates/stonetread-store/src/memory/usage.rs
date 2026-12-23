@@ -2,11 +2,18 @@
 use super::state::World;
 use crate::usage::{Report, Run, Task};
 use serde::Deserialize;
+use std::ops::Bound::{Included, Unbounded};
 use stonetread_core::{
-    Author, Error, ExecutionScope, QuestionKind, QuestionStatus, Result, ThreadId, ThreadUsage,
+    Author, Error, ExecutionScope, QuestionKind, QuestionStatus, Result, TeamLink, ThreadId,
+    ThreadUsage,
 };
 
-pub(super) fn thread_usage(world: &World, thread: &ThreadId, by: &Author) -> Result<ThreadUsage> {
+pub(super) fn thread_usage(
+    world: &World,
+    thread: &ThreadId,
+    by: &Author,
+    task_id: Option<&str>,
+) -> Result<ThreadUsage> {
     let scope = ExecutionScope::from(thread);
     let Some(owner) = world.scopes.get(&scope).filter(|data| {
         data.rows
@@ -21,23 +28,28 @@ pub(super) fn thread_usage(world: &World, thread: &ThreadId, by: &Author) -> Res
             .as_ref()
             .is_some_and(|author| author.id() == by.id())
     };
-    let pending = owner.rows.questions.iter().any(|row| {
-        row.question.kind == QuestionKind::Subagent
-            && row.question.status == QuestionStatus::Pending
-            && owner.rows.run(&row.question.run_id).is_some_and(mine)
-    });
+    let pending = task_id.is_none()
+        && owner.rows.questions.iter().any(|row| {
+            row.question.kind == QuestionKind::Subagent
+                && row.question.status == QuestionStatus::Pending
+                && owner.rows.run(&row.question.run_id).is_some_and(mine)
+        });
     let mut report = Report::new(thread, pending);
-    for team in world
+    let root = task_id.map_or(Unbounded, |id| Included(TeamLink::root_of(id)));
+    for (_, team) in world
         .teams
-        .values()
-        .filter(|team| team.thread == *thread && team.state["by"]["id"] == by.id())
+        .range::<str, _>((root, root))
+        .filter(|(_, team)| team.thread == *thread && team.state["by"]["id"] == by.id())
     {
         let Some(jobs) = team.state["jobs"].as_object() else {
             continue;
         };
         for job in jobs.values() {
             let view = &job["view"];
-            if view["root_id"] != team.root || view["requested_by"] != by.id() {
+            if view["root_id"] != team.root
+                || view["requested_by"] != by.id()
+                || task_id.is_some_and(|id| view["id"] != id)
+            {
                 continue;
             }
             let task = Task::deserialize(view)
@@ -45,9 +57,16 @@ pub(super) fn thread_usage(world: &World, thread: &ThreadId, by: &Author) -> Res
             report.task(task, team.active);
         }
     }
-    let mut runs: Vec<_> = world
-        .scopes
-        .values()
+    let scopes = if let Some(id) = task_id {
+        let Some(journal) = report.task_scope(id) else {
+            return Ok(report.finish());
+        };
+        world.scopes.range(journal.clone()..=journal)
+    } else {
+        world.scopes.range(..)
+    };
+    let mut runs: Vec<_> = scopes
+        .map(|(_, data)| data)
         .filter(|data| {
             !data.rows.standalone_purged
                 && (data.rows.scope == scope || data.rows.parent.as_ref() == Some(&scope))

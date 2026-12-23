@@ -119,9 +119,21 @@ async fn resume(writer: impl stonetread::IntoStore, reader: impl stonetread::Int
         )
         .await
         .unwrap();
+    let observers = futures::future::try_join_all(
+        (0..4).map(|_| other.subscribe_task(&thread, task.id(), &owner, Subscribe::beginning())),
+    )
+    .await
+    .unwrap();
     task.steer(&owner, "request", "Revise.").await.unwrap();
     hold.release();
-    seen.extend(collect(next).await);
+    let (remaining, copies) = tokio::join!(
+        collect(next),
+        futures::future::join_all(observers.into_iter().map(collect))
+    );
+    seen.extend(remaining);
+    for copy in copies {
+        assert_eq!(copy, seen);
+    }
     assert_eq!(text(&seen), "DraftRevised");
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
     assert_eq!(

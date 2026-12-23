@@ -50,6 +50,17 @@ pub struct TaskUsage {
     pub run_ids: Vec<RunId>,
 }
 
+/// A requester's private turn IDs in one journal. A follow-up can reuse the
+/// instance, so reading by instance alone would mix different tasks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskJournal {
+    pub instance_id: String,
+    pub run_ids: Vec<RunId>,
+    pub status: TaskStatus,
+    /// Cancellation or expiry can commit before the worker closes its last turn.
+    pub unfinished: bool,
+}
+
 /// One consistent view of the requester's retained execution history in a conversation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadUsage {
@@ -63,4 +74,22 @@ pub struct ThreadUsage {
     pub runs: Vec<RunUsage>,
     /// Logical asynchronous tasks, including those between turns, ordered by task ID.
     pub tasks: Vec<TaskUsage>,
+}
+
+impl ThreadUsage {
+    /// Select one task and its turns from the same consistent snapshot.
+    #[must_use]
+    pub fn into_task_journal(self, task_id: &str) -> Option<TaskJournal> {
+        let task = self.tasks.into_iter().find(|t| t.task_id == task_id)?;
+        let unfinished = self
+            .runs
+            .iter()
+            .any(|r| r.task_id.as_deref() == Some(task_id) && !r.status.is_finished());
+        Some(TaskJournal {
+            instance_id: task.instance_id,
+            run_ids: task.run_ids,
+            status: task.status,
+            unfinished,
+        })
+    }
 }

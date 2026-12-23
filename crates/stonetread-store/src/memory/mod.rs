@@ -727,7 +727,21 @@ impl Store for MemoryStore {
         Box::pin(async move {
             thread.validate()?;
             by.validate()?;
-            usage::thread_usage(&self.world(), thread, by)
+            usage::thread_usage(&self.world(), thread, by, None)
+        })
+    }
+
+    fn task_journal<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        task_id: &'a str,
+        by: &'a Author,
+    ) -> StoreFuture<'a, Option<stonetread_core::store::TaskJournal>> {
+        Box::pin(async move {
+            thread.validate()?;
+            by.validate()?;
+            let report = usage::thread_usage(&self.world(), thread, by, Some(task_id))?;
+            Ok(report.into_task_journal(task_id))
         })
     }
 

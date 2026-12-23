@@ -71,6 +71,12 @@ impl Report {
         );
     }
 
+    /// Only query the private journal after checking the team and requester.
+    pub fn task_scope(&self, task_id: &str) -> Option<ExecutionScope> {
+        let instance = &self.tasks.get(task_id)?.instance_id;
+        Some(ExecutionScope::standalone(&RunId::from(instance.as_str())))
+    }
+
     /// Runs arrive in admission order, so a child cannot precede its parent. A task
     /// with several turns is grouped by its task ID, never just the instance ID.
     pub fn run(&mut self, run: Run) {

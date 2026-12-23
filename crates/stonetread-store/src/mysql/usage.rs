@@ -9,7 +9,9 @@ pub(super) async fn thread_usage(
     store: &MysqlStore,
     thread: &ThreadId,
     by: &Author,
+    task_id: Option<&str>,
 ) -> Res<ThreadUsage> {
+    let task_id = task_id.map(str::to_owned);
     let thread = thread.clone();
     let by = by.id().to_owned();
     consistent_read(store, move |conn| {
@@ -28,15 +30,30 @@ pub(super) async fn thread_usage(
                 return Ok(Report::new(&thread, false).finish());
             };
             let mut report = Report::new(&thread, pending);
-            tasks(conn, scope, &by, &mut report).await?;
-            runs(conn, scope, &by, &mut report).await?;
+            tasks(conn, scope, &by, &mut report, task_id.as_deref()).await?;
+            let journal = if let Some(id) = task_id {
+                let Some(journal) = report.task_scope(&id) else {
+                    return Ok(report.finish());
+                };
+                Some(journal.storage_key().into_owned())
+            } else {
+                None
+            };
+            runs(conn, scope, &by, &mut report, journal.as_deref()).await?;
             Ok(report.finish())
         })
     })
     .await
 }
 
-async fn tasks(conn: &mut MySqlConnection, scope: u64, by: &str, report: &mut Report) -> Res<()> {
+async fn tasks(
+    conn: &mut MySqlConnection,
+    scope: u64,
+    by: &str,
+    report: &mut Report,
+    task_id: Option<&str>,
+) -> Res<()> {
+    let root = task_id.map(TeamLink::root_of);
     let tasks = sqlx::query(
         "SELECT t.active, j.task_id, j.root_id, j.parent_id, j.instance_id, j.agent, j.task_status \
          FROM st_agent_teams t JOIN JSON_TABLE(t.state, '$.jobs.*.view' COLUMNS ( \
@@ -45,10 +62,15 @@ async fn tasks(conn: &mut MySqlConnection, scope: u64, by: &str, report: &mut Re
              agent VARCHAR(128) PATH '$.agent', task_status VARCHAR(24) PATH '$.status', \
              requested_by VARCHAR(128) PATH '$.requested_by' \
          )) j ON CAST(j.root_id AS BINARY) = t.root_key WHERE t.scope_id = ? \
+         AND (? IS NULL OR t.root_key = ?) AND (? IS NULL OR CAST(j.task_id AS BINARY) = CAST(? AS BINARY)) \
          AND CAST(t.state->>'$.by.id' AS BINARY) = CAST(? AS BINARY) \
          AND CAST(j.requested_by AS BINARY) = CAST(? AS BINARY)",
     )
     .bind(scope)
+    .bind(root)
+    .bind(root)
+    .bind(task_id)
+    .bind(task_id)
     .bind(by)
     .bind(by)
     .fetch_all(&mut *conn)
@@ -69,17 +91,25 @@ async fn tasks(conn: &mut MySqlConnection, scope: u64, by: &str, report: &mut Re
     Ok(())
 }
 
-async fn runs(conn: &mut MySqlConnection, scope: u64, by: &str, report: &mut Report) -> Res<()> {
+async fn runs(
+    conn: &mut MySqlConnection,
+    scope: u64,
+    by: &str,
+    report: &mut Report,
+    journal: Option<&str>,
+) -> Res<()> {
     let runs = sqlx::query(
         "SELECT s.scope_key, r.run_key, r.agent_key, r.status, r.token_usage, \
             r.request->>'$.subagent_parent.run_id' AS parent_key, r.request->'$.team' AS team_link \
          FROM st_execution_scopes s JOIN st_runs r ON r.scope_id = s.id \
          WHERE (s.id = ? OR s.parent_scope_id = ?) AND s.deleted_at IS NULL \
-            AND r.requested_by = ? ORDER BY r.id",
+            AND r.requested_by = ? AND (? IS NULL OR s.scope_key = ?) ORDER BY r.id",
     )
     .bind(scope)
     .bind(scope)
     .bind(by)
+    .bind(journal)
+    .bind(journal)
     .fetch_all(&mut *conn)
     .await?;
     for row in runs {
