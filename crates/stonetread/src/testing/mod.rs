@@ -66,9 +66,23 @@ pub struct TestToolContext {
 }
 
 impl TestToolContext {
+    /// Reproduce the original thread and private execution scope of a delegated tool.
+    pub fn origin(mut self, origin: crate::CallOrigin) -> Self {
+        if origin.is_delegated() {
+            self.parts.scope = crate::ExecutionScope::standalone(
+                origin.subagent.as_ref().unwrap_or(&self.parts.run_id),
+            );
+        } else if let Some(thread) = &origin.thread {
+            self.parts.scope = crate::ExecutionScope::from(thread);
+        }
+        self.parts.origin = origin;
+        self
+    }
+
     /// The thread the call is in.
     pub fn thread(mut self, thread: impl Into<ThreadId>) -> Self {
         self.parts.scope = crate::ExecutionScope::from(thread.into());
+        self.parts.origin = crate::CallOrigin::direct(&self.parts.scope, &self.parts.agent);
         self
     }
 

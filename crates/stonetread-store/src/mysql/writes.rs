@@ -36,16 +36,30 @@ fn unique_key_error(error: sqlx::Error, kind: &str, id: &str) -> super::Failure 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Local,
+    CheckOwner,
+    Finish,
+}
+
 /// The thread row, then the write check; `Err(miss)` when the write does not happen. The same
 /// number of statements as the check first: the lock, the clock, the check, the run row.
 async fn checked(
     store: &MysqlStore,
     run: &RunRef,
     fence: Fence,
-    finishing: bool,
+    kind: Write,
 ) -> Res<std::result::Result<(Tx, RunRow), Miss>> {
     // W7: a run whose thread does not exist is lost.
-    let Some(mut tx) = Tx::scope(store, &run.scope).await? else {
+    // A finish can open an approval. It must not race past an archive of
+    // the owning conversation and leave a new orphaned question.
+    let locked = if kind != Write::Local {
+        Tx::linked_scope(store, &run.scope).await?
+    } else {
+        Tx::scope(store, &run.scope).await?
+    };
+    let Some(mut tx) = locked else {
         return Ok(Err(Miss::Lost));
     };
     let done = sqlx::query(WRITE_CHECK)
@@ -74,7 +88,7 @@ async fn checked(
             Some((attempt, write_seq, RunStatus::parse(&status)?))
         });
         return Ok(Err(
-            judge(found, fence, finishing).unwrap_or(Miss::OutOfStep)
+            judge(found, fence, kind == Write::Finish).unwrap_or(Miss::OutOfStep)
         ));
     }
     // F7: the fenced writes read the run's ids, keys, agent, requester, attempt, status and
@@ -121,7 +135,7 @@ pub(super) async fn prepare_run(
     fence: Fence,
     preparation: RunPreparation,
 ) -> Res<Fenced<Prepared>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -170,7 +184,7 @@ pub(super) async fn begin_step(
     fence: Fence,
     step: StepStart,
 ) -> Res<Fenced<StepInput>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -285,7 +299,7 @@ pub(super) async fn write_step(
     fence: Fence,
     step: StepWrite,
 ) -> Res<Fenced<StepWritten>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -365,14 +379,34 @@ pub(super) async fn start_tool_calls(
     fence: Fence,
     calls: Vec<ToolCallStart>,
 ) -> Res<Fenced<Vec<ToolCallStarted>>> {
-    let (mut tx, _) = match checked(store, run, fence, false).await? {
+    let kind = if crate::checks::needs_owner_check(run, &calls) {
+        Write::CheckOwner
+    } else {
+        Write::Local
+    };
+    let (mut tx, mut record) = match checked(store, run, fence, kind).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
     let result: Res<_> = async {
+        let stopped = if kind == Write::CheckOwner && tx.scope.parent_id.is_some() {
+            // The normal write fence omits the request. Only a private batch
+            // that can reuse authorization needs to recheck the owning wait.
+            let Json(request) = sqlx::query_scalar("SELECT request FROM st_runs WHERE id=?")
+                .bind(record.id)
+                .fetch_one(&mut *tx.conn)
+                .await?;
+            record.run.request = request;
+            tx.scope.deleted
+                || tx.scope.archived
+                || record.run.cancel_requested_at.is_some()
+                || !super::input::still_waiting(&mut tx, &record.run).await?
+        } else {
+            false
+        };
         let mut started = Vec::new();
         for start in calls {
-            started.push(start_call(&mut tx, start).await?);
+            started.push(start_call(&mut tx, start, stopped).await?);
         }
         Ok(Fenced::Applied(started))
     }
@@ -383,7 +417,7 @@ pub(super) async fn start_tool_calls(
 /// S2, S3, S4, S6 for one call. With `AllowedBy::Grant`, the statement that marks the call
 /// running checks the grant is live, so a revoke committed just before stops it (storage.md
 /// "기억한 승인으로 실행할 때").
-async fn start_call(tx: &mut Tx, start: ToolCallStart) -> Res<ToolCallStarted> {
+async fn start_call(tx: &mut Tx, start: ToolCallStart, stopped: bool) -> Res<ToolCallStarted> {
     let found: Option<(String, u8)> = sqlx::query_as(
         "SELECT status, retries FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
     )
@@ -401,6 +435,21 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart) -> Res<ToolCallStarted> {
     };
     let current = ToolCallStatus::parse(&status)
         .ok_or_else(|| Error::store(format!("unknown tool call status `{status}`")))?;
+    if stopped {
+        if matches!(current, ToolCallStatus::Pending | ToolCallStatus::Approved) {
+            sqlx::query(
+                "UPDATE st_tool_calls SET status='cancelled', finished_at=? \
+                 WHERE scope_id=? AND tool_call_key=?",
+            )
+            .bind(time::OffsetDateTime::from(tx.now))
+            .bind(tx.scope.id)
+            .bind(start.tool_call_id.as_str())
+            .execute(&mut *tx.conn)
+            .await?;
+            return Ok(ToolCallStarted::WrongStatus(ToolCallStatus::Cancelled));
+        }
+        return Ok(ToolCallStarted::WrongStatus(current));
+    }
     let from_status = if start.retry {
         matches!(current, ToolCallStatus::Unknown | ToolCallStatus::Approved)
     } else {
@@ -455,7 +504,7 @@ pub(super) async fn update_tool_calls(
     updates: Vec<ToolCallUpdate>,
     events: Vec<EventDraft>,
 ) -> Res<Fenced<Vec<bool>>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -510,7 +559,7 @@ pub(super) async fn post_question(
     fence: Fence,
     post: PostQuestion,
 ) -> Res<Fenced<PostedQuestion>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -543,7 +592,7 @@ pub(super) async fn park_subagents(
     fence: Fence,
     park: SubagentPark,
 ) -> Res<Fenced<()>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -647,7 +696,7 @@ pub(super) async fn save_compaction(
     fence: Fence,
     compaction: NewCompaction,
 ) -> Res<Fenced<()>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -691,7 +740,7 @@ pub(super) async fn start_model_call(
     fence: Fence,
     call: ModelCallStart,
 ) -> Res<Fenced<u64>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -710,7 +759,7 @@ pub(super) async fn finish_model_call(
     fence: Fence,
     finish: ModelCallFinish,
 ) -> Res<Fenced<()>> {
-    let (mut tx, record) = match checked(store, run, fence, false).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -761,12 +810,13 @@ pub(super) async fn finish_run(
     finish: RunFinish,
     plan: EventPlan<'_>,
 ) -> Res<Fenced<RunFinished>> {
-    let (mut tx, record) = match checked(store, run, fence, true).await? {
+    let (mut tx, record) = match checked(store, run, fence, Write::Finish).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
     let mut finish = finish;
-    let dropped = crate::finish::stopped(&mut finish, &record.run);
+    let parent_closed = tx.scope.parent_id.is_some() && (tx.scope.deleted || tx.scope.archived);
+    let dropped = crate::finish::stopped(&mut finish, &record.run, parent_closed);
     let result: Res<_> = async {
         let first_written = tx.append_events(Some(record.id), finish.events).await?;
         tx.store_messages(finish.messages, Some(&record)).await?;

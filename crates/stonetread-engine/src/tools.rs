@@ -1,6 +1,7 @@
 //! Orchestrate new, approved and interrupted tool calls. The authorization module
 //! evaluates gate terms, and execution owns parallel batches and cancellation.
 
+mod approvals;
 mod authorization;
 mod execution;
 mod step;
@@ -24,6 +25,7 @@ use crate::recheck;
 use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{RESULT_UNKNOWN, no_such_tool, tool_said};
 use crate::subagents;
+use approvals::ask_for_call;
 use authorization::Authorization;
 pub(crate) use authorization::gate_call;
 use execution::run_calls;
@@ -261,6 +263,7 @@ fn tool_context(
         exec.key.clone(),
     );
     parts.requested_by.clone_from(&exec.requested_by);
+    parts.origin.clone_from(&live.approval.origin);
     parts.approved_by = approved_by;
     parts.input.clone_from(&exec.input);
     parts.team.clone_from(&record.request.team);
@@ -324,11 +327,40 @@ impl Batch {
         error: Option<String>,
         account: Option<String>,
     ) {
-        let (message, event) = result_message(live, call, content);
+        use ToolCallStatus::{Approved, Denied, Failed, Pending};
+        let reason = match (expect, status) {
+            (Pending, Denied) => Some(crate::ToolOutcomeReason::PolicyDenied),
+            (Approved, Denied | Failed) => Some(crate::ToolOutcomeReason::RecheckFailed),
+            (Pending, Failed) => Some(crate::ToolOutcomeReason::ToolFailed),
+            _ => None,
+        };
         let mut change = update(call, expect, status);
-        change.result = Some(message);
         change.error = error;
         change.account = account;
+        self.record_result(live, change, content, reason);
+    }
+
+    fn cannot_ask(&mut self, live: &Live, call: &ToolCallId, reason: crate::ToolOutcomeReason) {
+        let mut change = update(call, ToolCallStatus::Pending, ToolCallStatus::Denied);
+        let text = crate::sentences::SUBAGENT_CANNOT_ASK;
+        change.error = Some(text.to_owned());
+        self.record_result(live, change, text.to_owned(), Some(reason));
+    }
+
+    fn record_result(
+        &mut self,
+        live: &Live,
+        mut change: ToolCallUpdate,
+        content: String,
+        reason: Option<crate::ToolOutcomeReason>,
+    ) {
+        let (mut message, event) = result_message(live, &change.tool_call_id, content);
+        if live.owned.record.request.team.is_some()
+            && let Some(reason) = reason
+        {
+            message = message.metadata(crate::ToolOutcomeReason::METADATA, reason.as_str());
+        }
+        change.result = Some(message);
         self.updates.push(change);
         self.events.push(event);
     }
@@ -454,14 +486,19 @@ fn outcome(live: &Live) -> StepOutcome {
     }
 }
 
-/// A sub-agent's run: it never asks a person (subagents.md "제한").
+/// General-purpose `ask_user` and `post_question` are always unavailable in private work.
 fn is_child(live: &Live) -> bool {
     live.owned.record.request.subagent_parent.is_some() || live.owned.record.request.team.is_some()
 }
 
-/// Where a run's remembered approvals are looked up: its own conversation, or, for a
-/// sub-agent, its parent's (subagents.md "제한").
+/// A task can opt into its originating thread's grants independently of asking.
+/// A synchronous child has always used the parent's scope.
 pub(crate) fn grant_scope(live: &Live) -> stonetread_core::ExecutionScope {
+    if live.approval.reuse_thread_grants
+        && let Some(link) = &live.owned.record.request.team
+    {
+        return (&link.thread).into();
+    }
     match &live.owned.record.request.subagent_parent {
         Some(parent) => parent.scope().clone(),
         None => live.owned.record.scope.clone(),
@@ -524,12 +561,6 @@ async fn unknown_rules(
             batch.write(live).await?;
             Ok(None)
         }
-        carrying::Retry::Ask if is_child(live) => {
-            // A sub-agent does not ask whether to run a call again (subagents.md "제한").
-            batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
-            batch.write(live).await?;
-            Ok(None)
-        }
         carrying::Retry::Ask => {
             // Approved or allowed by a grant, and it may be run again: a person is asked (2.8).
             let mut question = questions::retry(
@@ -541,7 +572,11 @@ async fn unknown_rules(
             if let CallKind::Server(tool) = &next.kind {
                 tool.show_defaults(&next.args, &mut question.body.message);
             }
-            live.pending.questions.push(question);
+            if ask_for_call(live, question).await?.is_some() {
+                // The first attempt might already have taken effect. Never report a denial here.
+                batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
+                batch.write(live).await?;
+            }
             Ok(None)
         }
         carrying::Retry::Again => {

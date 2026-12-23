@@ -18,10 +18,10 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde_json::json;
 use stonetread_core::{
-    Agent, Answer, Author, ClientToolResult, ErrorCode, ExecutionScope, Message, MessageQuery,
-    ModelError, ModelProvider, ModelRequest, ModelSpec, ModelStream, NewGrant, Outcome,
-    QuestionKind, QuestionStatus, Role, RunId, RunRef, RunStatus, Subagent, SubagentContext,
-    SubagentParent, Tool, ToolCallStatus, ToolError, tools::ask_user,
+    Agent, AgentKey, Answer, Author, ClientToolResult, ErrorCode, ExecutionScope, Message,
+    MessageQuery, ModelError, ModelProvider, ModelRequest, ModelSpec, ModelStream, NewGrant,
+    Outcome, QuestionKind, QuestionStatus, Role, RunId, RunRef, RunStatus, Subagent,
+    SubagentContext, SubagentParent, Tool, ToolCallStatus, ToolError, tools::ask_user,
 };
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 use support::*;
@@ -3266,3 +3266,221 @@ async fn a_child_uses_only_its_own_skill_grant_in_the_parent_thread(backend: Bac
     let child_id = child_of(&h, &t, &call.tool_call_id).await;
     assert_empty(&h.questions(&ExecutionScope::standalone(&child_id)).await);
 }
+
+async fn approval_engine(h: &Harness, parts: &Parts) -> stonetread_engine::Engine {
+    parts
+        .apply(
+            stonetread_engine::Engine::builder()
+                .store(h.base.clone())
+                .translator(h.translator.clone())
+                .clock(h.clock.clone())
+                .delegated_approvals(true)
+                .settings(stonetread_engine::EngineSettings {
+                    lease_duration: Duration::from_hours(1),
+                    flush_interval: Duration::from_millis(2),
+                    ..stonetread_engine::EngineSettings::default()
+                }),
+        )
+        .start()
+        .await
+        .unwrap()
+}
+
+/// A second request by the same person can surface the pending question.
+/// The real result arrives after the carrier of the child's answer fails.
+async fn a_child_approval_keeps_its_requester_and_delivers_the_final_error(backend: Backend) {
+    let Some(h) = Harness::on(backend, 0).await else {
+        return;
+    };
+    let (send, sent) = support::tools::send_mail();
+    let (parent, child) = providers(
+        vec![
+            delegate(RESEARCHER, "Send it."),
+            Reply::text("The model failed."),
+        ],
+        vec![
+            Reply::call("send_mail", json!({"to":"kim", "subject":"s", "body":"b"})),
+            Reply::fails(model_down()),
+        ],
+    );
+    let engine = approval_engine(
+        &h,
+        &parts(
+            &parent,
+            &child,
+            vec![
+                lead(researcher_subagent()).build().unwrap(),
+                researcher().tool(send).build().unwrap(),
+            ],
+        ),
+    )
+    .await;
+    let t = thread("delegate-approval");
+    let request = |by: Author| ask(&t, LEAD).message(Message::user("Send.").author(by));
+    let first = engine.run(request(minsu())).await.unwrap();
+    let pending = tokio::time::timeout(PATIENCE, first.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let questions = interrupts(&pending);
+    assert_eq!(pending.pending_questions, questions);
+    assert_eq!(questions.len(), 1);
+    let q = &questions[0];
+    let root = q.origin.subagent.clone().unwrap();
+    assert_eq!(
+        q.origin.path,
+        [AgentKey::from(LEAD), AgentKey::from(RESEARCHER)]
+    );
+    assert_eq!(q.run_id, root);
+    assert_eq!(q.requested_by, Some(minsu()));
+    assert_eq!(sent.get(), 0);
+    let offered = &parent.requests_for(LEAD)[0].request.tools;
+    let description = &offered
+        .iter()
+        .find(|tool| tool.name == "delegate_task")
+        .unwrap()
+        .description;
+    assert!(description.contains("when you have the tool yourself"));
+    let other = engine.run(request(person("other"))).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), other.wait())
+            .await
+            .is_err()
+    );
+    engine.cancel(&other.run_ref()).await.unwrap();
+    let same = engine.run(request(minsu())).await.unwrap();
+    let again = tokio::time::timeout(PATIENCE, same.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(again.messages.is_empty());
+    assert_eq!(interrupts(&again), questions);
+
+    let resumed = engine
+        .answer(&t, vec![Answer::approve(q.id.clone())], &minsu())
+        .await
+        .unwrap();
+    assert_eq!(resumed.run_ref(), first.run_ref());
+    let done = tokio::time::timeout(PATIENCE, resumed.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.text(), "The model failed.");
+    assert_eq!(sent.get(), 1);
+    let events = payloads(&h.events(&t).await, "SUBAGENT_FINISHED");
+    let finish = events.last().unwrap();
+    assert_eq!(finish["end"]["code"], ErrorCode::ModelFailed.as_str());
+    let call = calls_named(&h, &t, "delegate_task").await.remove(0);
+    let result = h
+        .messages(&t)
+        .await
+        .into_iter()
+        .find(|m| Some(m.seq) == call.result_seq)
+        .unwrap();
+    assert_eq!(result.message.id.as_str(), format!("st-msg-{root}"));
+    assert_eq!(h.runs(&ExecutionScope::standalone(&root)).await.len(), 2);
+    parent.assert_done();
+    child.inner.assert_done();
+    engine.shutdown().await;
+}
+both!(a_child_approval_keeps_its_requester_and_delivers_the_final_error);
+
+/// Closing the parent while the approved call is being rechecked must
+/// suppress the call even before the next lease or expiry sweep.
+async fn a_child_rechecks_the_parent_after_an_approval_gate(backend: Backend) {
+    let Some(h) = Harness::on(backend, 0).await else {
+        return;
+    };
+    for expired in [false, true] {
+        let (send, sent) = support::tools::send_mail();
+        let mut replies = vec![delegate(RESEARCHER, "Send mail")];
+        if expired {
+            replies.push(Reply::text("The deadline passed."));
+        }
+        let (parent, child) = providers(
+            replies,
+            vec![Reply::call(
+                "send_mail",
+                json!({"to":"kim", "subject":"s", "body":"b"}),
+            )],
+        );
+        let paused = Hold::new();
+        let check = paused.clone();
+        let parts = parts(
+            &parent,
+            &child,
+            vec![
+                lead(researcher_subagent().timeout(Duration::from_mins(5)))
+                    .build()
+                    .unwrap(),
+                researcher().tool(send).build().unwrap(),
+            ],
+        )
+        .async_gate(Arc::new(move |_, cx| {
+            let check = check.clone();
+            Box::pin(async move {
+                if cx.approved_by().is_some() {
+                    check.wait().await;
+                }
+                Ok(stonetread_core::PermissionDecision::Open)
+            })
+        }));
+        let engine = approval_engine(&h, &parts).await;
+        let t = thread(if expired { "expired" } else { "cancelled" });
+        let first = engine
+            .run(ask(&t, LEAD).message(Message::user("Send.").author(minsu())))
+            .await
+            .unwrap();
+        let pending = tokio::time::timeout(PATIENCE, first.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let q = interrupts(&pending).remove(0);
+        let child_scope = ExecutionScope::standalone(&q.run_id);
+        engine
+            .answer(&t, vec![Answer::approve(q.id)], &minsu())
+            .await
+            .unwrap();
+        paused.entered().await;
+        if expired {
+            h.advance(Duration::from_secs(301));
+        } else {
+            engine.cancel(&first.run_ref()).await.unwrap();
+        }
+        paused.release();
+        let done = tokio::time::timeout(PATIENCE, first.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        if expired {
+            assert_eq!(done.text(), "The deadline passed.");
+            assert_eq!(
+                calls_named(&h, &t, "delegate_task").await[0].status,
+                ToolCallStatus::Expired
+            );
+        } else {
+            assert_eq!(done.outcome, Outcome::Cancelled);
+        }
+        wait_until(
+            "the interrupted child and its continuation settled",
+            || async {
+                h.runs(&child_scope)
+                    .await
+                    .iter()
+                    .all(|run| run.status.is_finished())
+            },
+        )
+        .await;
+        assert_eq!(sent.get(), 0);
+        assert!(
+            h.calls(&child_scope)
+                .await
+                .iter()
+                .all(|call| call.started_at.is_none())
+        );
+        parent.assert_done();
+        child.inner.assert_done();
+        engine.shutdown().await;
+    }
+}
+both!(a_child_rechecks_the_parent_after_an_approval_gate);

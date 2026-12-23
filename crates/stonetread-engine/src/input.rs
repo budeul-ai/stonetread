@@ -75,3 +75,108 @@ pub struct Received {
     /// `resume` entries that named a question no longer pending.
     pub skipped_answers: Vec<QuestionId>,
 }
+
+use stonetread_core::{
+    AgentKey, Author, ClosedQuestions, Error, ExecutionScope, Result, RunId, RunRef, ThreadInput,
+    store::ResponseEnd,
+};
+
+use crate::{Engine, questions::OutsideInput};
+
+impl Engine {
+    /// Seal a tracked POST's terminal position before any private IDs are sent.
+    /// A competing subscriber may have committed a different decision first.
+    #[doc(hidden)]
+    pub async fn finish_response(
+        &self,
+        scope: &ExecutionScope,
+        request: &RunId,
+        end: ResponseEnd,
+    ) -> Result<ResponseEnd> {
+        self.inner.open()?;
+        self.inner.store.finish_response(scope, request, end).await
+    }
+
+    /// The public conversation owns the receipt and any echoed history. Answers
+    /// belong to the child's private journal. Validate those in isolation so a
+    /// public replay can never become a new message inside the child's run.
+    pub(crate) async fn prepare_response(
+        &self,
+        mut input: OutsideInput,
+        tracked: bool,
+    ) -> Result<ThreadInput> {
+        let thread = input.scope.validate_conversation()?;
+        let Some(records) = self.delegated_answers(thread, &input.answers).await? else {
+            return self
+                .inner
+                .questions
+                .prepare(input)
+                .await
+                .map(|(input, _)| input);
+        };
+        let first = records
+            .first()
+            .ok_or_else(|| Error::invalid_argument("missing delegated answer"))?;
+        if first.body.origin.task.is_some() || first.body.origin.subagent.is_none() {
+            return Err(Error::invalid_argument(
+                "answer task questions with Runtime::answer",
+            ));
+        }
+        if !input.tool_results.is_empty() {
+            return Err(Error::invalid_argument(
+                "send client tool results separately from delegated answers",
+            ));
+        }
+        let child = RunRef::new(&first.scope, &first.run_id);
+        let parent = std::mem::replace(&mut input.scope, first.scope.clone());
+        let history = std::mem::take(&mut input.messages);
+        // With a wire ID, an already answered question may be a replay of the
+        // identical submission. The store checks that proof under the parent lock.
+        if !tracked {
+            input.closed = ClosedQuestions::Fail;
+        }
+        let (mut private, _) = self.inner.questions.prepare(input).await?;
+        private.scope = parent;
+        private.delegated = Some(child);
+        private.messages = history;
+        Ok(private)
+    }
+
+    /// Direct low-level Engine callers have no wire request ID. They still
+    /// receive the same parent handle and cannot mix new input with a resume.
+    pub(crate) async fn resume_untracked(
+        &self,
+        scope: &ExecutionScope,
+        incoming: &Incoming,
+        by: &Author,
+    ) -> Result<Option<Received>> {
+        if incoming.answers.is_empty() {
+            return Ok(None);
+        }
+        let Some(records) = self
+            .delegated_answers(scope.validate_conversation()?, &incoming.answers)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let agent: AgentKey = records
+            .first()
+            .and_then(|q| q.body.origin.path.first())
+            .cloned()
+            .ok_or_else(|| Error::store("missing parent agent for delegated question"))?;
+        let ids = self
+            .record_agent_response(scope, agent, incoming.clone(), by, None)
+            .await?;
+        let mut continued = Vec::new();
+        for id in ids {
+            continued.push(self.run_handle(&RunRef::new(scope, id)).await?);
+        }
+        Ok(Some(Received {
+            messages: Vec::new(),
+            answers: Vec::new(),
+            client_tools: incoming.client_tools.clone(),
+            continued,
+            skipped_answers: Vec::new(),
+        }))
+    }
+}

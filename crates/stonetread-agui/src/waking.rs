@@ -230,6 +230,19 @@ impl Store for Waking {
         })
     }
 
+    fn supports_delegated_approvals(&self) -> bool {
+        self.inner.supports_delegated_approvals()
+    }
+
+    fn finish_response<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        request: &'a RunId,
+        end: stonetread_core::ResponseEnd,
+    ) -> StoreFuture<'a, stonetread_core::ResponseEnd> {
+        self.inner.finish_response(scope, request, end)
+    }
+
     fn record_response<'a>(
         &'a self,
         input: ThreadInput,
@@ -238,11 +251,17 @@ impl Store for Waking {
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, ResponseRecorded> {
         let thread_id = input.scope.clone();
+        let child = input.delegated.as_ref().map(|run| run.scope.clone());
         Box::pin(async move {
             let result = self
                 .inner
                 .record_response(input, agent, candidate_run_id, plan)
                 .await;
+            if result.is_ok()
+                && let Some(child) = child
+            {
+                self.tailer.wake(&child);
+            }
             self.woke(&thread_id, result)
         })
     }

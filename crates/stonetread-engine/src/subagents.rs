@@ -7,27 +7,27 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use stonetread_core::{
-    Agent, AgentKey, Author, CancelTarget, DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode,
-    ExecutionScope, FinishedRun, Message, MessageId, MessageQuery, NewRun, ObserverError, Outcome,
-    QuestionId, QuestionKind, QuestionQuery, QuestionRecord, QuestionStatus, Result, Role,
-    RunEvent, RunFinishedHandler, RunId, RunQuery, RunRef, RunStatus, StoredRunRequest,
-    SubagentContext, SubagentEnd, SubagentParent, SubagentResult, SubagentSnapshot, SubagentTask,
-    ThreadMoment, ToolCallId, ToolCallQuery, ToolCallStatus, ToolSpec,
+    Agent, AgentKey, Answer, AnswerKind, Author, CallOrigin, CancelTarget,
+    DEFAULT_TOOL_RESULT_LIMIT, Error, ErrorCode, ExecutionScope, FinishedRun, Message, MessageId,
+    MessageQuery, NewRun, ObserverError, Outcome, QuestionId, QuestionKind, QuestionQuery,
+    QuestionRecord, QuestionStatus, Result, Role, RunEvent, RunFinishedHandler, RunId, RunQuery,
+    RunRecord, RunRef, RunStatus, StoredRunRequest, SubagentContext, SubagentEnd, SubagentParent,
+    SubagentResult, SubagentSnapshot, SubagentTask, ThreadMoment, ToolCallId, ToolCallQuery,
+    ToolCallStatus, ToolSpec,
 };
 
-use crate::body::{Ownership, StoreReads};
+use crate::body::{OwnedRun, Ownership, StoreReads};
 use crate::context::name_of;
 use crate::engine::Inner;
 use crate::run_loop::{Exit, Live, read};
 use crate::sentences::{
-    COMPACTION_PREFIX, DELEGATE_DESCRIPTION, EMPTY_TASK, SUBAGENT_BACKGROUND_PREFIX,
-    SUBAGENT_EXPIRED, SUBAGENT_NO_ANSWER, SUBAGENT_STOPPED, delegate_line, subagent_failed,
+    COMPACTION_PREFIX, EMPTY_TASK, SUBAGENT_BACKGROUND_PREFIX, SUBAGENT_EXPIRED,
+    SUBAGENT_NO_ANSWER, SUBAGENT_STOPPED, delegate_description, delegate_line, subagent_failed,
     subagent_not_started, unknown_subagent,
 };
 use crate::tools::Exec;
@@ -40,9 +40,132 @@ pub(crate) use stonetread_core::store::SUBAGENT_OBSERVER as OBSERVER;
 /// Observer names that start with this are the engine's; an application cannot register one.
 pub(crate) const OBSERVER_PREFIX: &str = "stonetread.";
 
-/// What a run's snapshot keeps of its agent's sub-agents, with the engine's timeout for those
-/// that give none.
-pub(crate) fn snapshots(agent: &Agent, default: Duration) -> Vec<SubagentSnapshot> {
+/// Apply a single question batch. Retry decisions protect uncertain effects
+/// and never count as a refusal of a new action.
+pub(crate) fn question_limit(previous: u8, questions: &[QuestionRecord]) -> u8 {
+    let mut refused = previous;
+    for question in questions
+        .iter()
+        .filter(|q| q.gates_call && matches!(q.kind, QuestionKind::Approval | QuestionKind::Input))
+    {
+        match question.status {
+            QuestionStatus::Expired => refused = 3,
+            QuestionStatus::Answered => {
+                let answer = question.answer.as_ref().and_then(|value| {
+                    Answer::from_stored(question.question_id.clone(), value.clone()).ok()
+                });
+                match answer.map(|a| a.kind) {
+                    Some(AnswerKind::Approve | AnswerKind::Reply(_)) => return 0,
+                    Some(AnswerKind::Reject { .. }) => refused = refused.saturating_add(1),
+                    None => refused = 3,
+                }
+            }
+            QuestionStatus::Pending | QuestionStatus::Cancelled => {}
+        }
+    }
+    refused.min(3)
+}
+
+/// Verify the immutable admission link and the parent's live wait, even if
+/// the expiry sweep has not yet visited this conversation.
+async fn parent_question(
+    store: &StoreReads,
+    record: &RunRecord,
+    parent: &SubagentParent,
+) -> Result<QuestionRecord> {
+    let questions = store
+        .questions(
+            &QuestionQuery::new(parent.scope())
+                .kind(QuestionKind::Subagent)
+                .run(parent.run_id().clone())
+                .ids([parent.question_id().clone()]),
+        )
+        .await?;
+    let now = store.now().await?;
+    questions
+        .into_iter()
+        .find(|q| {
+            q.status == QuestionStatus::Pending
+                && q.expires_at.is_some_and(|end| end > now)
+                && q.body.requested_by == record.requested_by
+                && q.tool_call_id.as_ref() == Some(parent.tool_call_id())
+                && q.body.subagent.as_ref().is_some_and(|task| {
+                    Some(&task.run_id) == record.scope.standalone_root()
+                        && task.agent == record.agent
+                })
+        })
+        .ok_or_else(|| Error::question_not_pending(parent.question_id()))
+}
+
+/// The parent can stop or time out while an application gate is rechecking
+/// an approval. Never start a new batch of tools for a closed delegation.
+pub(crate) async fn guard(live: &Live) -> Result<(), Exit> {
+    let record = &live.owned.record;
+    let Some(parent) = &record.request.subagent_parent else {
+        return Ok(());
+    };
+    match read(|| parent_question(live.store(), record, parent)).await {
+        Ok(_) => Ok(()),
+        Err(Exit::Failed(error)) if error.code() == ErrorCode::QuestionNotPending => {
+            Err(Exit::Cancelled)
+        }
+        Err(exit) => Err(exit),
+    }
+}
+
+/// The root of a child journal is stable even when a new run carries the
+/// answer. Only the original parked parent question defines its deadline.
+pub(crate) async fn approval_context(
+    inner: &Inner,
+    record: &RunRecord,
+    parent: &SubagentParent,
+) -> Result<crate::run_loop::ApprovalContext> {
+    let store = StoreReads::new(inner.store.clone());
+    let parked = parent_question(&store, record, parent).await?;
+    let mut origin = CallOrigin::direct(parent.scope(), &parked.agent);
+    origin.subagent = record.scope.standalone_root().cloned();
+    origin.path.push(record.agent.clone());
+    let deadline_ms = parked
+        .expires_at
+        .map(|at| i64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX));
+    let ask = parent.allows_questions() && inner.delegated_approvals && deadline_ms.is_some();
+    let limit_hit = if ask && record.continues.is_some() {
+        // One child per journal. RD3 orders its questions by creation, so a
+        // step's decisions remain together even when the answers raced.
+        let questions = store
+            .questions(&QuestionQuery::new(&record.scope).blocking(true))
+            .await?;
+        questions
+            .chunk_by(|a, b| a.run_id == b.run_id)
+            .fold(0, question_limit)
+            >= 3
+    } else {
+        false
+    };
+    Ok(crate::run_loop::ApprovalContext {
+        origin,
+        ask,
+        deadline_ms,
+        limit_hit,
+        ..crate::run_loop::ApprovalContext::default()
+    })
+}
+
+pub(crate) fn approvals_enabled(owned: &OwnedRun) -> bool {
+    owned
+        .engine
+        .upgrade()
+        .is_some_and(|inner| inner.delegated_approvals)
+}
+
+/// Pin target permissions and timeouts. A sub-agent's run cannot delegate
+/// again (subagents.md "깊이").
+pub(crate) fn snapshots(agent: &Agent, owned: &OwnedRun) -> Vec<SubagentSnapshot> {
+    if owned.record.request.subagent_parent.is_some() {
+        return Vec::new();
+    }
+    let default = owned.settings.subagent_timeout;
+    let enabled = approvals_enabled(owned);
     agent
         .subagents()
         .iter()
@@ -52,16 +175,21 @@ pub(crate) fn snapshots(agent: &Agent, default: Duration) -> Vec<SubagentSnapsho
             timeout_ms: u64::try_from(subagent.timeout.unwrap_or(default).as_millis())
                 .unwrap_or(u64::MAX),
             context: subagent.context,
+            refuse_questions: subagent.refuse_questions || !enabled,
         })
         .collect()
 }
 
 /// The `delegate_task` tool for these sub-agents (subagents.md "모델이 받는 도구").
 pub(crate) fn delegate_spec(subagents: &[SubagentSnapshot]) -> ToolSpec {
-    let mut description = DELEGATE_DESCRIPTION.to_owned();
+    let can_ask = subagents.iter().any(|subagent| !subagent.refuse_questions);
+    let mut description = delegate_description(can_ask);
     for subagent in subagents {
         description.push('\n');
         description.push_str(&delegate_line(subagent.key.as_str(), &subagent.description));
+        if can_ask && subagent.refuse_questions {
+            description.push_str(" (Cannot request approval.)");
+        }
     }
     ToolSpec::builder(DELEGATE)
         .description(description)
@@ -448,12 +576,15 @@ fn child_request(live: &Live, child: &Child, background: Option<String>) -> NewR
         messages,
         request: StoredRunRequest {
             requested_by_name: record.request.requested_by_name.clone(),
-            subagent_parent: Some(SubagentParent::new(
-                record.scope.clone(),
-                record.run_id.clone(),
-                child.call.clone(),
-                child.subagent.context,
-            )),
+            subagent_parent: Some(
+                SubagentParent::new(
+                    record.scope.clone(),
+                    record.run_id.clone(),
+                    child.call.clone(),
+                    child.subagent.context,
+                )
+                .with_questions(!child.subagent.refuse_questions),
+            ),
             ..StoredRunRequest::default()
         },
         starts_after: None,
@@ -591,7 +722,7 @@ const STOPPED_LOOKED_AT: usize = 64;
 /// Stops every child of the target that has not ended (subagents.md "부모의 중지"): the children
 /// of the `subagent` questions among `closed` (this stop closed them), and those of the target's
 /// `subagent` questions that were `cancelled` or `expired` before, at most the newest 64, whose
-/// child is still queued or running. So a stop is idempotent for the children: one whose
+/// child can still be running, waiting for approval or continuing. So a stop is idempotent for the children: one whose
 /// follow-up was lost (the process died, a read or a child's stop failed) reaches them when it is
 /// made again, and a child that ended is left alone. A read that fails is made again with the
 /// engine's waits; still failing, the children run on (logged) until a stop reaches them.
@@ -646,7 +777,12 @@ async fn children_to_stop(
     for child in children_of(scope, &earlier) {
         let run = child_ref(&child);
         match retried(|| inner.store.run(&run)).await {
-            Ok(Some(record)) if matches!(record.status, RunStatus::Queued | RunStatus::Running) => {
+            Ok(Some(record))
+                if matches!(
+                    record.status,
+                    RunStatus::Queued | RunStatus::Running | RunStatus::Interrupted
+                ) =>
+            {
                 children.push(child);
             }
             Ok(_) => {}
@@ -862,8 +998,14 @@ async fn announce(live: &mut Live, questions: &[QuestionRecord]) -> Result<(), E
             },
             ToolCallStatus::Failed => {
                 let child = child_ref(&task.run_id);
-                let child = read(|| live.store().run(&child)).await?;
-                match child.and_then(|child| child.error) {
+                let failed = RunQuery::new(&child.scope)
+                    .agent(task.agent.clone())
+                    .statuses([RunStatus::Failed])
+                    .limit(1);
+                // A failed approval continuation has its own run ID. There can
+                // be only one terminal failure in this delegation's journal.
+                let final_run = read(|| live.store().runs(&failed)).await?.pop();
+                match final_run.and_then(|child| child.error) {
                     Some(error) => SubagentEnd::Failed {
                         code: Some(error.code()),
                         message: error.message().to_owned(),
@@ -922,7 +1064,7 @@ impl RunFinishedHandler for Delivery {
                 &inner,
                 parent,
                 &run.agent,
-                &run.run_id,
+                run.scope.standalone_root().unwrap_or(&run.run_id),
                 &run.outcome,
                 run.text(),
             )
@@ -965,14 +1107,9 @@ pub(crate) async fn deliver(
             ToolCallStatus::Failed,
             subagent_failed(error.code(), error.message()),
         ),
-        // A sub-agent never asks a person; a run that did is a failure of the framework.
-        Outcome::Interrupted(_) => (
-            ToolCallStatus::Failed,
-            subagent_failed(
-                ErrorCode::Internal,
-                "the sub-agent stopped to wait for a person",
-            ),
-        ),
+        // A question is intermediate. The final carrier (or cancellation)
+        // alone can resolve the parent's parked call.
+        Outcome::Interrupted(_) => return Ok(()),
     };
     let end = End {
         status,

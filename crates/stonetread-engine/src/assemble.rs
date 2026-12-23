@@ -1034,19 +1034,43 @@ fn summary_mode(run: &SummaryPolicy, code_from: &SummaryPolicy, who: &str) -> Su
     }
 }
 
+/// Bind the origin before any tool or its gate can inspect a private execution.
+/// The role and the remaining question budget come from the stored assignment.
+async fn approval_context(owned: &OwnedRun) -> Result<crate::run_loop::ApprovalContext, Exit> {
+    let record = &owned.record;
+    if let Some(parent) = &record.request.subagent_parent {
+        let inner = owned.engine.upgrade().ok_or(Exit::Lost)?;
+        return match read(|| crate::subagents::approval_context(&inner, record, parent)).await {
+            Err(Exit::Failed(error))
+                if error.code() == stonetread_core::ErrorCode::QuestionNotPending =>
+            {
+                Err(Exit::Cancelled)
+            }
+            result => result,
+        };
+    }
+    Ok(crate::run_loop::ApprovalContext {
+        origin: stonetread_core::CallOrigin::direct(&record.scope, &record.agent),
+        ..crate::run_loop::ApprovalContext::default()
+    })
+}
+
 /// Build the local execution state from the newly committed or restored snapshot.
 pub(crate) async fn assemble(
     parts: Arc<LoopParts>,
     owned: OwnedRun,
     budget: crate::budget::Budget,
 ) -> Result<Live, Exit> {
-    let prepare::PreparedAgent {
-        agent,
-        snapshot,
-        model,
-        table,
-        boundary,
-    } = prepare::load(&parts, &owned).await?;
+    let (
+        prepare::PreparedAgent {
+            agent,
+            snapshot,
+            model,
+            table,
+            boundary,
+        },
+        approval,
+    ) = prepare::load(&parts, &owned).await?;
     let who = format!("{}/{}", owned.record.scope, owned.record.run_id);
     let engine_policy = agent.context_policy().unwrap_or(&parts.policy);
     let author = Author::new(owned.record.agent.as_str()).name(snapshot.name.clone());
@@ -1071,6 +1095,7 @@ pub(crate) async fn assemble(
     let progress = Progress::load(&owned, boundary, budget).await?;
     let tool_budget = crate::budget::ToolBudget::load(&owned, &agent).await?;
     let mut live = Live {
+        approval,
         tokenizer,
         owned,
         parts,

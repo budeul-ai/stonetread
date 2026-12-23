@@ -1,6 +1,12 @@
 //! Durable, opt-in task trees. A task handle is independent of the runs that
 //! execute its turns. Each agent instance owns one private journal.
+mod approvals;
 mod board;
+mod clock;
+mod delegation;
+pub(crate) use delegation::configuration;
+mod outcomes;
+pub use outcomes::{TaskToolOutcome, ToolOutcomeReason};
 mod commands;
 mod conversation;
 mod wait;
@@ -69,26 +75,6 @@ fn storage(inner: &Inner) -> Result<&dyn TeamStore> {
 fn decode(record: &TeamRecord) -> Result<Team> {
     serde_json::from_value(record.state.clone())
         .map_err(|e| Error::store(format!("invalid stored team: {e}")))
-}
-
-pub(crate) async fn configuration(
-    inner: &Inner,
-    link: &stonetread_core::TeamLink,
-) -> Result<(
-    stonetread_core::Collaboration,
-    u32,
-    Option<stonetread_core::TaskSource>,
-)> {
-    let team = decode(&load(inner, &link.root).await?)?;
-    let depth = team.job(&link.task)?.depth;
-    let source = if link.task == link.root {
-        team.source_id
-            .zip(team.options.reply_to)
-            .map(|(message_id, seq)| stonetread_core::TaskSource { message_id, seq })
-    } else {
-        None
-    };
-    Ok((team.policy, depth, source))
 }
 
 async fn now_ms(inner: &Inner) -> Result<i64> {
@@ -177,9 +163,7 @@ async fn update<T>(
     edit: impl Fn(&mut Team, i64) -> Result<T>,
 ) -> Result<T> {
     for attempt in 0..64 {
-        let record = load(inner, root).await?;
-        let mut team = decode(&record)?;
-        let now = now_ms(inner).await?;
+        let (record, mut team, now) = scheduler::current(inner, root, false).await?;
         let result = edit(&mut team, now)?;
         team.resume_ready(now);
         if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == record.state
@@ -277,7 +261,8 @@ impl TaskHandle {
             }
             // Commit expiry before rejecting a new instruction. Replayed
             // receipts above still acknowledge earlier successful delivery.
-            if team.job(&self.id)?.deadline <= now {
+            let job = team.job(&self.id)?;
+            if job.effective(job.deadline, now) <= now {
                 team.expire(now);
                 return Ok(false);
             }
@@ -373,6 +358,7 @@ impl Engine {
             by,
             TaskInput::Instruction {
                 request_id,
+                launcher: None,
                 text: instruction,
             },
             options,
@@ -419,6 +405,9 @@ impl Engine {
         options: TaskOptions,
         origin: Origin<'_>,
     ) -> Result<TaskHandle> {
+        if options.reuse_thread_grants && !self.inner.store.supports_delegated_approvals() {
+            return Err(invalid("store does not support delegated approvals"));
+        }
         let (request_id, instruction, question) = input.parts();
         self.inner.open()?;
         thread.validate()?;
@@ -448,6 +437,10 @@ impl Engine {
             deadline,
         );
         team.options = options;
+        team.delegated_approvals = self.inner.delegated_approvals && !options.refuse_questions;
+        if let TaskInput::Instruction { launcher, .. } = input {
+            team.launched_by = launcher.cloned();
+        }
         team.question_hash = question.map(conversation::fingerprint).transpose()?;
         let record = TeamRecord {
             thread: thread.clone(),

@@ -69,7 +69,7 @@ use crate::tool::{AllowedBy, RunsOn, ToolCallStatus};
 pub type StoreFuture<'a, T> = BoxFuture<'a, Result<T>>;
 
 /// A run identified by its execution scope and ID. IDs are unique within a scope.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RunRef {
     /// The named conversation or independent operation that contains the run.
     pub scope: ExecutionScope,
@@ -442,6 +442,11 @@ impl QuestionRecord {
     #[must_use]
     pub fn to_pending(&self) -> PendingQuestion {
         PendingQuestion {
+            origin: if self.body.origin == crate::CallOrigin::default() {
+                crate::CallOrigin::direct(&self.scope, &self.agent)
+            } else {
+                self.body.origin.clone()
+            },
             id: self.question_id.clone(),
             kind: self.kind,
             blocking: self.blocking,
@@ -712,6 +717,10 @@ pub struct ResponseSubmission {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ThreadInput {
+    /// The run that asked the delegated questions in `answers`. For `record_input`,
+    /// `scope` is that run's own journal. For `record_response`, `scope` is the
+    /// parent's conversation. Commit the private answers and public receipt together.
+    pub delegated: Option<RunRef>,
     /// Submitted material to correlate with its accepted work in `record_response`.
     pub submission: Option<ResponseSubmission>,
     /// Application-selected options for the ordinary response reservation only.
@@ -750,6 +759,7 @@ impl ThreadInput {
     pub fn new(scope: impl Into<ExecutionScope>) -> Self {
         Self {
             scope: scope.into(),
+            delegated: None,
             submission: None,
             response_options: None,
             by: None,
@@ -872,10 +882,31 @@ pub struct SubagentResult {
     pub error: Option<String>,
 }
 
+/// The first terminal decision of one wire request. A child with no disclosed
+/// questions means that another caller was entitled to see the card. Neither the
+/// prompt nor the arguments are copied into a conversation receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseEnd {
+    /// Parent run at the point where this response stopped.
+    pub parent: RunId,
+    /// Last conversation event read for that parent.
+    pub through_seq: u64,
+    /// Private journal and exact run that asked, if the parent is suspended.
+    pub child: Option<RunRef>,
+    /// IDs originally offered to this caller, subject to a fresh visibility check.
+    pub interrupts: Vec<QuestionId>,
+}
+
 /// Where a tracked response began. Only question IDs are saved; the response reads
 /// the original questions in this scope, never a copy of their arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseBoundary {
+    /// A delegated resume follows the waiting parent without replaying its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_parent: Option<RunId>,
+    /// Stable response end, chosen before disclosing any delegated interrupts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<ResponseEnd>,
     /// The last committed event when this wire request was first accepted.
     pub through_seq: u64,
     /// Blocking questions for this caller at admission, including client tools.
@@ -1662,10 +1693,35 @@ pub trait Store: Send + Sync + 'static {
         })
     }
 
+    /// Whether the store supports delegated question lookup, atomic parent and
+    /// child writes, and first-writer-wins response ends. Opt in explicitly.
+    fn supports_delegated_approvals(&self) -> bool {
+        false
+    }
+
+    /// Fix a tracked request's terminal event before sending it. Concurrent
+    /// writers and retries receive the same first committed end. The caller
+    /// still filters its question IDs using the current visibility policy.
+    fn finish_response<'a>(
+        &'a self,
+        _scope: &'a ExecutionScope,
+        _request: &'a RunId,
+        _end: ResponseEnd,
+    ) -> StoreFuture<'a, ResponseEnd> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support delegated response receipts",
+            ))
+        })
+    }
+
     /// Atomically apply input and reserve a response only for newly stored ordinary messages.
     /// Return the existing reservation for replayed messages and preserve its original agent.
     /// `input.response_options` follows the same merge and dependency rules as `request_run`.
     /// A tracked retry must specify the same options or the entire transaction rolls back.
+    /// With `input.delegated`, accept only answers to that subagent run plus
+    /// existing history. Reserve its private continuation and record its parent's
+    /// public response target together. A replay must never apply an answer again.
     fn record_response<'a>(
         &'a self,
         input: ThreadInput,
@@ -2547,6 +2603,23 @@ pub trait Store: Send + Sync + 'static {
     ///   `Some(list)`, only those questions, and an empty list matches nothing.
     fn questions<'a>(&'a self, query: &'a QuestionQuery) -> StoreFuture<'a, Vec<QuestionRecord>>;
 
+    /// Read only private blocking tool questions from journals linked to this
+    /// conversation. Verify the stored parent link as well as the question origin.
+    /// With no IDs return pending questions. With IDs return matching questions
+    /// including closed ones, so a redelivery can be distinguished from a new answer.
+    /// The engine checks visibility and expiration before presenting a card.
+    fn delegated_questions<'a>(
+        &'a self,
+        _thread: &'a crate::ThreadId,
+        _ids: &'a [QuestionId],
+    ) -> StoreFuture<'a, Vec<QuestionRecord>> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "the store does not support delegated approvals",
+            ))
+        })
+    }
+
     /// The latest compaction summary of the agent in the thread.
     ///
     /// - **RD6.** `latest_compaction` is the one with the highest `through_seq`.
@@ -2958,6 +3031,7 @@ mod tests {
             tool_call_id: Some("call-1".into()),
             body: QuestionBody {
                 message: "메일을 보낸다: team@example.com".into(),
+                origin: crate::CallOrigin::default(),
                 choices: vec!["예".into(), "아니오".into()],
                 response_schema: Some(serde_json::json!({ "type": "string" })),
                 tool: Some("send_mail".into()),
@@ -3221,6 +3295,7 @@ mod tests {
                 .client_tool_timeout(Duration::from_secs(30))
                 .client_tools([tool.clone()]),
             ThreadInput {
+                delegated: None,
                 submission: None,
                 response_options: None,
                 scope: ExecutionScope::from("t-1"),

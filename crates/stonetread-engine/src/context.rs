@@ -34,6 +34,7 @@ pub(crate) struct ContextInput<'a> {
     pub(crate) table: &'a crate::assemble::ToolTable,
     /// A sub-agent's run: its instructions end with the line that says whom it answers.
     pub(crate) subagent: bool,
+    pub(crate) can_ask: bool,
     pub(crate) model: &'a str,
     pub(crate) params: ModelParams,
 }
@@ -252,7 +253,7 @@ fn system_text(input: &ContextInput<'_>, named: bool) -> String {
     if named {
         parts.push(NAME_PREFIX_LINE.to_owned());
     }
-    if !input.subagent && input.table.approval_line() {
+    if input.can_ask && input.table.approval_line() {
         parts.push(APPROVAL_LINE.to_owned());
     }
     if input.subagent {

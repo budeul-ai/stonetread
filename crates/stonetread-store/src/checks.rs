@@ -59,6 +59,25 @@ pub(crate) fn calls_query(query: &ToolCallQuery) -> Result<()> {
     Ok(())
 }
 
+/// A journal's parent link must agree with the origin. In particular, a
+/// legacy question without an explicit delegation stays private.
+pub(crate) fn delegated_question(
+    q: &stonetread_core::QuestionRecord,
+    thread: &stonetread_core::ThreadId,
+) -> bool {
+    let origin = &q.body.origin;
+    q.gates_call
+        && q.is_interrupt()
+        && origin.thread.as_ref() == Some(thread)
+        && q.scope
+            .standalone_root()
+            .is_some_and(|root| match (&origin.task, &origin.subagent) {
+                (Some(_), None) => true,
+                (None, Some(child)) => root == child,
+                _ => false,
+            })
+}
+
 /// A question query: its thread, its tool call and every id of its list.
 pub(crate) fn questions_query(query: &QuestionQuery) -> Result<()> {
     query.scope.validate()?;
@@ -243,6 +262,25 @@ fn task_result(root: &str, result: &Message) -> Result<()> {
         return Err(Error::invalid_argument("invalid public task result"));
     }
     Ok(())
+}
+
+/// A team can stop a job before the cancellation reaches the private journal.
+/// A late answer must not reserve another turn or create a remembered grant.
+pub(crate) fn task_waits(
+    job: &Value,
+    link: &stonetread_core::TeamLink,
+    run: &stonetread_core::RunRecord,
+) -> bool {
+    let view = &job["view"];
+    job["run"].as_str() == Some(run.run_id.as_str())
+        && view["id"].as_str() == Some(link.task.as_str())
+        && view["root_id"].as_str() == Some(link.root.as_str())
+        && view["instance_id"].as_str() == Some(link.instance.as_str())
+        && view["agent"].as_str() == Some(run.agent.as_str())
+        && view["requested_by"].as_str()
+            == run.requested_by.as_ref().map(stonetread_core::Author::id)
+        && serde_json::from_value::<stonetread_core::TaskStatus>(view["status"].clone())
+            .is_ok_and(|status| !status.is_terminal())
 }
 
 /// Team runs use an instance's private journal. A follow-up can have a different run
@@ -453,6 +491,15 @@ pub(crate) fn step(step: &StepWrite) -> Result<()> {
     step.tool_calls.iter().try_for_each(new_call)?;
     events(&step.events)?;
     model_call_finish(step.model_call.as_ref())
+}
+
+/// One approval-bearing call guards the whole start batch. Otherwise a
+/// sibling in the batch could be left running when its owner was stopped.
+pub(crate) fn needs_owner_check(run: &RunRef, calls: &[ToolCallStart]) -> bool {
+    run.scope.standalone_root().is_some()
+        && calls
+            .iter()
+            .any(|call| call.allowed_by != stonetread_core::AllowedBy::Gate || call.retry)
 }
 
 pub(crate) fn starts(starts: &[ToolCallStart]) -> Result<()> {

@@ -488,6 +488,23 @@ impl Store for MysqlStore {
         })
     }
 
+    fn supports_delegated_approvals(&self) -> bool {
+        true
+    }
+
+    fn finish_response<'a>(
+        &'a self,
+        scope: &'a ExecutionScope,
+        request: &'a RunId,
+        end: stonetread_core::ResponseEnd,
+    ) -> StoreFuture<'a, stonetread_core::ResponseEnd> {
+        Box::pin(async move {
+            crate::receipt::check_end(scope, request, &end)?;
+            self.retry(|| Box::pin(input::finish_response(self, scope, request, &end)))
+                .await
+        })
+    }
+
     fn record_response<'a>(
         &'a self,
         input: ThreadInput,
@@ -1207,6 +1224,19 @@ impl Store for MysqlStore {
         Box::pin(async move {
             crate::checks::questions_query(query)?;
             self.retry(|| Box::pin(reads::questions(self, query))).await
+        })
+    }
+
+    fn delegated_questions<'a>(
+        &'a self,
+        thread: &'a stonetread_core::ThreadId,
+        ids: &'a [QuestionId],
+    ) -> StoreFuture<'a, Vec<QuestionRecord>> {
+        Box::pin(async move {
+            thread.validate()?;
+            ids.iter().try_for_each(QuestionId::validate)?;
+            self.retry(|| Box::pin(reads::delegated_questions(self, thread, ids)))
+                .await
         })
     }
 

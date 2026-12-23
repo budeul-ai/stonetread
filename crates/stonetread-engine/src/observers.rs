@@ -110,11 +110,14 @@ impl ObserverDispatcher {
         }
     }
 
-    /// A queued sub-agent's cancellation has an immediately due internal delivery (X1).
+    /// A queued or interrupted sub-agent has an immediately due cancellation delivery (X1).
     /// Claim it just as a sweep would. No application observer is called for an unstarted run.
     pub(crate) async fn deliver_cancelled_children(&self, cancelled: &[RunRef]) {
         let name = crate::subagents::OBSERVER;
-        for run in cancelled.iter().filter(|run| run.is_standalone_root()) {
+        for run in cancelled
+            .iter()
+            .filter(|run| run.scope.standalone_root().is_some())
+        {
             match self.store.claim_observer(run, name, OBSERVER_HOLD).await {
                 Ok(true) => {
                     let _ = self.spawn(run.clone(), name.to_owned(), self.subagents.clone(), 0);

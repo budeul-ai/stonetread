@@ -18,6 +18,59 @@ use crate::rules::{
     result_message, takes_result, unknown_call,
 };
 
+/// The private journal and the owning conversation share the world lock.
+pub(super) fn still_waiting(
+    world: &World,
+    now: UtcDateTime,
+    run: &stonetread_core::RunRecord,
+) -> bool {
+    if let Some(parent) = &run.request.subagent_parent {
+        return world
+            .scopes
+            .get(parent.scope())
+            .is_some_and(|state| state.rows.waits_for_child(parent, now));
+    }
+    if let Some(link) = &run.request.team {
+        return world.teams.get(&link.root).is_some_and(|team| {
+            team.active
+                && team.thread == link.thread
+                && crate::checks::task_waits(&team.state["jobs"][&link.task], link, run)
+        });
+    }
+    true
+}
+
+pub(super) fn check_answers(world: &World, now: UtcDateTime, input: &ThreadInput) -> Result<()> {
+    let Some(journal) = world.scopes.get(&input.scope) else {
+        return Ok(());
+    };
+    let Some(owner) = &journal.rows.parent else {
+        return Ok(());
+    };
+    refuse_closed(world, owner)?;
+    let mut asking = input.delegated.as_ref().map(|r| &r.run_id);
+    for answer in &input.answers {
+        let id = &answer.question_id;
+        let question = journal
+            .rows
+            .question(id)
+            .filter(|q| q.status == QuestionStatus::Pending && q.gates_call)
+            .ok_or_else(|| Error::question_not_pending(id))?;
+        if asking.is_some_and(|run| *run != question.run_id) {
+            return Err(Error::invalid_argument("answers span delegated runs"));
+        }
+        asking = Some(&question.run_id);
+        let active = journal
+            .rows
+            .run(&question.run_id)
+            .is_some_and(|run| still_waiting(world, now, run));
+        if !active {
+            return Err(Error::question_not_pending(id));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn record_input(
     world: &mut World,
     now: UtcDateTime,
@@ -31,6 +84,7 @@ pub(super) fn record_input(
     {
         return Err(Error::run_not_found(&thread, root));
     }
+    check_answers(world, now, &input)?;
     world.transact(&thread, now, |tx| record_in(tx, input, plan))
 }
 
@@ -213,7 +267,7 @@ fn remember(
         account: account.unwrap_or_default(),
         requested_by,
         thread: match remember_scope {
-            Remember::Thread => Some(scope.clone()),
+            Remember::Thread => Some(tx.rows.parent.as_ref().unwrap_or(&scope).clone()),
             Remember::Always => None,
         },
         granted_by: id_only(grant.granted_by),

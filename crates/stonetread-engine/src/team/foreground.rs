@@ -71,6 +71,7 @@ pub(super) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
                     owner,
                     super::conversation::TaskInput::Instruction {
                         request_id: &key,
+                        launcher: Some(&record.agent),
                         text: exec.args["instruction"].as_str().unwrap_or_default(),
                     },
                     super::TaskOptions::default(),

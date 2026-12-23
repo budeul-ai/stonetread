@@ -13,5 +13,9 @@ impl SubscriptionReads {
         Self { inner }
     }
 
+    pub(crate) async fn now(&self) -> stonetread_core::Result<time::UtcDateTime> {
+        self.inner.now().await
+    }
+
     forward_store_methods!((pub(crate) inner); subscription_reads, event_pages);
 }

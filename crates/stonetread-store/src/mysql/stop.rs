@@ -79,7 +79,9 @@ async fn cancel_in(
                 && let Some(found) = tx.run(&root.run_id).await?
                 && found.run.request.team.is_some()
             {
-                tx.cancel_run(&found, &mut outcome, &mut news).await?;
+                for stopped in stopped_with(tx, found).await? {
+                    tx.cancel_run(&stopped, &mut outcome, &mut news).await?;
+                }
             } else {
                 for run in tx.stoppable_runs().await? {
                     tx.cancel_run(&run, &mut outcome, &mut news).await?;
@@ -172,8 +174,10 @@ pub(super) async fn expire_question(
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
 ) -> Res<Option<ExpiredQuestion>> {
-    let mut tx = known(store, scope).await?;
-    let result = expire_in(&mut tx, question_id, client_tool_timeout, plan).await;
+    let Some(mut tx) = Tx::linked_scope(store, scope).await? else {
+        return Err(Error::thread_not_found(scope).into());
+    };
+    let result = Box::pin(expire_in(&mut tx, question_id, client_tool_timeout, plan)).await;
     tx.finish(result).await
 }
 
@@ -183,6 +187,19 @@ async fn expire_in(
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
 ) -> Res<Option<ExpiredQuestion>> {
+    if tx.scope.parent_id.is_some()
+        && let Some((_, question)) = tx.question(question_id.as_str()).await?
+        && question.status == QuestionStatus::Pending
+        && question.expires_at.is_some_and(|at| at <= tx.now)
+        && let Some(run) = tx.run(&question.run_id).await?
+        && (tx.scope.archived
+            || tx.scope.deleted
+            || !super::input::still_waiting(tx, &run.run).await?)
+    {
+        let target = CancelTarget::Run(run.run.run_ref());
+        Box::pin(cancel_in(tx, &target, client_tool_timeout, plan)).await?;
+        return Ok(None);
+    }
     let interrupts_before = tx.interrupt_count().await?;
     let Some(expired) = expire_due(tx, question_id).await? else {
         return Ok(None);
@@ -285,6 +302,22 @@ pub(super) async fn expire_due(
     }))
 }
 
+/// Cancel approval waits and their reservations in the same transaction
+/// as the conversation. Private question events stay in each child journal.
+async fn close_approvals(tx: &mut Tx, plan: EventPlan<'_>) -> Res<()> {
+    for child in tx.lock_approval_children().await? {
+        let owner = std::mem::replace(&mut tx.scope, child);
+        let mut stopped = CancelOutcome::default();
+        let mut events = Vec::new();
+        for run in tx.stoppable_runs().await? {
+            tx.cancel_run(&run, &mut stopped, &mut events).await?;
+        }
+        tx.tell(plan, events).await?;
+        tx.scope = owner;
+    }
+    Ok(())
+}
+
 pub(super) async fn archive_thread(
     store: &MysqlStore,
     scope: &ExecutionScope,
@@ -367,6 +400,7 @@ async fn archive_in(tx: &mut Tx, plan: EventPlan<'_>) -> Res<CancelOutcome> {
         tx.cancel_run(&carrier, &mut outcome, &mut news).await?;
     }
     tx.tell(plan, news).await?;
+    close_approvals(tx, plan).await?;
     Ok(outcome)
 }
 
@@ -399,6 +433,7 @@ async fn delete_in(tx: &mut Tx, plan: EventPlan<'_>) -> Res<CancelOutcome> {
         tx.cancel_run(&run, &mut outcome, &mut news).await?;
     }
     tx.tell(plan, news).await?;
+    close_approvals(tx, plan).await?;
     Ok(outcome)
 }
 

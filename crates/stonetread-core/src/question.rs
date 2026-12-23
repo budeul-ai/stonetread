@@ -157,10 +157,49 @@ pub struct PostedQuestion {
     pub id: QuestionId,
 }
 
+/// Where an invocation was requested, independent of its private execution journal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CallOrigin {
+    /// Original conversation, when present.
+    pub thread: Option<crate::ThreadId>,
+    /// The specific task, even when an instance was reused.
+    pub task: Option<String>,
+    /// First run of a synchronous delegation.
+    pub subagent: Option<RunId>,
+    /// Agent keys from the initiator through the executing agent.
+    pub path: Vec<AgentKey>,
+}
+
+impl CallOrigin {
+    /// A call created directly in this execution scope.
+    #[must_use]
+    pub fn direct(scope: &crate::ExecutionScope, agent: &AgentKey) -> Self {
+        Self {
+            thread: scope.conversation_id().cloned(),
+            path: vec![agent.clone()],
+            ..Self::default()
+        }
+    }
+
+    /// Whether a task or a sub-agent made the call.
+    #[must_use]
+    pub fn is_delegated(&self) -> bool {
+        self.task.is_some() || self.subagent.is_some()
+    }
+
+    fn empty(&self) -> bool {
+        self.thread.is_none() && !self.is_delegated() && self.path.is_empty()
+    }
+}
+
 /// What is stored in `st_questions.body`: written once, read whole. The client sees its
 /// pending-question projection.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuestionBody {
+    /// Trusted source of an approval. Older bodies have no origin.
+    #[serde(default, skip_serializing_if = "CallOrigin::empty")]
+    pub origin: CallOrigin,
     /// The question's text.
     pub message: String,
     /// The answers a person can pick from.
@@ -223,7 +262,11 @@ pub struct SubagentTask {
 /// argument of `may_answer`). The fields of api.md's table, plus `choices`, `response_schema`
 /// and `tool_call_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PendingQuestion {
+    /// Source of this question, including any delegation.
+    #[serde(default, skip_serializing_if = "CallOrigin::empty")]
+    pub origin: CallOrigin,
     /// The question's id.
     pub id: QuestionId,
     /// Its kind.
@@ -265,6 +308,42 @@ pub struct PendingQuestion {
     /// again (subagents.md "AG-UI").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentTask>,
+}
+
+impl PendingQuestion {
+    /// A minimal card for testing a policy. Approval and retry cards gate a call by default.
+    #[must_use]
+    pub fn new(id: QuestionId, kind: QuestionKind, agent: AgentKey, run_id: RunId) -> Self {
+        let gates_call = matches!(kind, QuestionKind::Approval | QuestionKind::Retry);
+        Self {
+            id,
+            kind,
+            agent,
+            run_id,
+            blocking: gates_call,
+            gates_call,
+            origin: CallOrigin::default(),
+            requested_by: None,
+            message: String::new(),
+            choices: Vec::new(),
+            response_schema: None,
+            tool: None,
+            arguments: None,
+            tool_call_id: None,
+            toolset: None,
+            account: None,
+            account_owner: None,
+            remember: None,
+            expires_at: None,
+            subagent: None,
+        }
+    }
+
+    /// The default authority on a gated call is its account owner or, absent one, its requester.
+    #[must_use]
+    pub fn default_may_answer(&self, by: &Author) -> bool {
+        !self.gates_call || self.account_owner.as_ref().or(self.requested_by.as_ref()) == Some(by)
+    }
 }
 
 /// An open blocking approval, input or retry question, as `Outcome::Interrupted` carries it.

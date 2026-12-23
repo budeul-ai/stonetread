@@ -357,6 +357,9 @@ pub struct SubagentParent {
     question_id: QuestionId,
     #[serde(default)]
     context: SubagentContext,
+    // A continuation stays subject to the original delegation's permission to ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allows_questions: bool,
 }
 
 impl SubagentParent {
@@ -375,7 +378,22 @@ impl SubagentParent {
             run_id,
             tool_call_id,
             context,
+            allows_questions: false,
         }
+    }
+
+    /// Pin the permission to ask before admitting the first child run.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_questions(mut self, enabled: bool) -> Self {
+        self.allows_questions = enabled;
+        self
+    }
+
+    /// Whether the admitting parent allowed this child to ask for approval.
+    #[must_use]
+    pub fn allows_questions(&self) -> bool {
+        self.allows_questions
     }
 
     /// The parent's scope: the conversation the `delegate_task` call was made in.
@@ -1011,6 +1029,14 @@ mod tests {
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["subagent_parent"]["context"], "conversation");
+        assert!(json["subagent_parent"].get("allows_questions").is_none());
+        let pinned = parent.clone().with_questions(true);
+        let stored = serde_json::to_value(&pinned).unwrap();
+        assert!(
+            serde_json::from_value::<SubagentParent>(stored)
+                .unwrap()
+                .allows_questions()
+        );
         let back = serde_json::from_value::<StoredRunRequest>(json).unwrap();
         assert_eq!(back.subagent_parent.as_ref(), Some(&parent));
         assert_eq!(

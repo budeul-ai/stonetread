@@ -26,6 +26,7 @@ pub(crate) struct Questions {
     store: Arc<dyn Store>,
     translator: Arc<dyn EventTranslator>,
     may_answer: Option<Arc<MayAnswerFn>>,
+    may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
     client_tool_timeout: Duration,
     hook_timeout: Option<Duration>,
 }
@@ -71,16 +72,47 @@ struct Check<'q> {
 }
 
 impl Questions {
+    /// A custom answer hook can depend on the submitted answer. Never call it with a fake answer.
+    pub(crate) async fn may_view_question(
+        &self,
+        q: &stonetread_core::PendingQuestion,
+        by: &Author,
+    ) -> bool {
+        if !q.blocking || !q.gates_call || by.validate().is_err() {
+            return false;
+        }
+        let Some(check) = &self.may_view_question else {
+            return q.default_may_answer(by);
+        };
+        let result = AssertUnwindSafe(async { check(q, by).await }).catch_unwind();
+        let decision = match self.hook_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, result).await.ok(),
+            None => Some(result.await),
+        };
+        if let Some(Ok(Ok(visible))) = decision {
+            visible
+        } else {
+            tracing::warn!("approval visibility check failed");
+            false
+        }
+    }
+
+    pub(crate) fn has_approval_policy(&self) -> bool {
+        self.may_answer.is_some() && self.may_view_question.is_some()
+    }
+
     pub(crate) fn new(
         store: Arc<dyn Store>,
         translator: Arc<dyn EventTranslator>,
         may_answer: Option<Arc<MayAnswerFn>>,
+        may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
         settings: &crate::EngineSettings,
     ) -> Self {
         Self {
             store,
             translator,
             may_answer,
+            may_view_question,
             client_tool_timeout: settings.client_tool_timeout,
             hook_timeout: settings.hook_timeout,
         }
@@ -202,6 +234,18 @@ impl Questions {
             .messages(messages)
             .closed(closed)
             .client_tool_timeout(self.client_tool_timeout);
+        // Only a single private turn may be answered in a delegated submission.
+        // The store checks this binding under the original parent's lock.
+        if let Some(asked) = questions.iter().find(|q| q.body.origin.is_delegated()) {
+            if questions.iter().any(|q| {
+                !q.body.origin.is_delegated() || q.run_id != asked.run_id || q.scope != asked.scope
+            }) {
+                return Err(Error::invalid_argument(
+                    "delegated answers must belong to a single asking run",
+                ));
+            }
+            input.delegated = Some(RunRef::new(&asked.scope, &asked.run_id));
+        }
         input.by = by;
         input.client_tools = client_tools;
         input.question_messages.extend(ordinary);
@@ -248,15 +292,27 @@ impl Questions {
         by: Option<&Author>,
     ) -> Result<()> {
         let by = by.ok_or_else(|| not_allowed(question, None))?;
+        if question.body.origin.is_delegated()
+            && !self.may_view_question(&question.to_pending(), by).await
+        {
+            return Err(not_allowed(question, Some(by)));
+        }
         let allowed = match &self.may_answer {
             Some(may_answer) => {
                 let check = hook_allows(may_answer.as_ref(), question, answer, by);
                 match self.hook_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, check).await.unwrap_or(false),
+                    Some(timeout) => {
+                        tokio::time::timeout(timeout, check)
+                            .await
+                            .unwrap_or_else(|_| {
+                                tracing::warn!("approval answer check timed out");
+                                false
+                            })
+                    }
                     None => check.await,
                 }
             }
-            None => default_may_answer(question, by),
+            None => question.to_pending().default_may_answer(by),
         };
         if allowed {
             Ok(())
@@ -445,25 +501,14 @@ async fn hook_allows(
     answer: &Answer,
     by: &Author,
 ) -> bool {
-    matches!(
+    if let Ok(Ok(allowed)) =
         AssertUnwindSafe(async { may_answer(&question.to_pending(), answer, by).await })
             .catch_unwind()
-            .await,
-        Ok(Ok(true))
-    )
-}
-
-/// The default rule when the application gave none (runtime.md "누가 답할 수 있는가";
-/// storage.md "질문": "1이면 계정의 주인, 없으면 시킨 사람, 둘 다 없으면 아무도 답하지 못한다").
-fn default_may_answer(question: &QuestionRecord, by: &Author) -> bool {
-    if !question.gates_call {
-        return true;
-    }
-    if let Some(owner) = &question.body.account_owner {
-        owner == by
-    } else if let Some(requester) = &question.body.requested_by {
-        requester == by
+            .await
+    {
+        allowed
     } else {
+        tracing::warn!("approval answer check failed");
         false
     }
 }
@@ -547,6 +592,7 @@ pub(crate) fn gate_question(
         gates_call: true,
         tool_call_id: Some(call.id.clone()),
         body: stonetread_core::QuestionBody {
+            origin: stonetread_core::CallOrigin::default(),
             message: ask.message.clone(),
             choices: Vec::new(),
             response_schema: if input {
@@ -719,25 +765,26 @@ pub(crate) fn as_pending(
     run: &stonetread_core::RunId,
 ) -> stonetread_core::PendingQuestion {
     let body = &question.body;
-    stonetread_core::PendingQuestion {
-        id: question.question_id.clone(),
-        kind: question.kind,
-        blocking: question.blocking,
-        gates_call: question.gates_call,
-        agent: agent.clone(),
-        run_id: run.clone(),
-        requested_by: body.requested_by.clone(),
-        message: body.message.clone(),
-        choices: body.choices.clone(),
-        response_schema: body.response_schema.clone(),
-        tool: body.tool.clone(),
-        arguments: body.arguments.clone(),
-        tool_call_id: question.tool_call_id.clone(),
-        toolset: body.toolset.clone(),
-        account: body.account.clone(),
-        account_owner: body.account_owner.clone(),
-        remember: body.remember.clone(),
-        expires_at: None,
-        subagent: body.subagent.clone(),
-    }
+    let mut pending = stonetread_core::PendingQuestion::new(
+        question.question_id.clone(),
+        question.kind,
+        agent.clone(),
+        run.clone(),
+    );
+    pending.origin.clone_from(&body.origin);
+    pending.blocking = question.blocking;
+    pending.gates_call = question.gates_call;
+    pending.requested_by.clone_from(&body.requested_by);
+    pending.message.clone_from(&body.message);
+    pending.choices.clone_from(&body.choices);
+    pending.response_schema.clone_from(&body.response_schema);
+    pending.tool.clone_from(&body.tool);
+    pending.arguments.clone_from(&body.arguments);
+    pending.tool_call_id.clone_from(&question.tool_call_id);
+    pending.toolset.clone_from(&body.toolset);
+    pending.account.clone_from(&body.account);
+    pending.account_owner.clone_from(&body.account_owner);
+    pending.remember.clone_from(&body.remember);
+    pending.subagent.clone_from(&body.subagent);
+    pending
 }

@@ -185,8 +185,20 @@ pub(crate) enum SummaryMode {
     },
 }
 
+/// Engine-side policy derived from the stored delegation, never from model input.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ApprovalContext {
+    pub(crate) origin: stonetread_core::CallOrigin,
+    pub(crate) ask: bool,
+    pub(crate) reuse_thread_grants: bool,
+    pub(crate) remaining_ms: Option<u64>,
+    pub(crate) deadline_ms: Option<i64>,
+    pub(crate) limit_hit: bool,
+}
+
 /// One run on this process.
 pub(crate) struct Live {
+    pub(crate) approval: ApprovalContext,
     pub(crate) tokenizer: crate::TokenCounter,
     pub(crate) owned: OwnedRun,
     pub(crate) parts: Arc<LoopParts>,

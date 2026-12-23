@@ -144,13 +144,13 @@ pub use observer::RunObserver;
 pub use output::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
-pub use stonetread_core::{Collaboration, TaskSource, TeamLink};
+pub use stonetread_core::{CallOrigin, Collaboration, TaskSource, TeamLink};
 pub use stonetread_core::{
     DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
 pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus};
-pub use stonetread_engine::{TokenCounter, WorkerStatus};
+pub use stonetread_engine::{TaskToolOutcome, TokenCounter, ToolOutcomeReason, WorkerStatus};
 pub use subagent::SubagentRun;
 pub use task_watch::TaskWatch;
 

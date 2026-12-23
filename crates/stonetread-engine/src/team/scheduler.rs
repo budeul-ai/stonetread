@@ -1,10 +1,14 @@
 //! A revision contains the next turn's input and its deterministic run ID.
 //! Replaying an admission or reconciling an already finished run is harmless.
 //! Local notifications reduce latency; the sweep is the recovery path.
+mod finished;
+
 use super::state::Job;
 use super::{Inner, TaskStatus, Team, decode, load, now_ms, save, storage};
+use crate::body::StoreReads;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use stonetread_core::{
     CancelTarget, Error, ErrorCode, ExecutionScope, Message, NewRun, Result, RunRecord, RunStatus,
     StoredRunRequest, TeamLink, TeamRecord,
@@ -18,6 +22,8 @@ use tokio_util::task::TaskTracker;
 pub(crate) struct Scheduler {
     cursor: tokio::sync::Mutex<String>,
     active: Mutex<HashMap<String, Worker>>,
+    // Suppress redundant private-run reads only for the exact quiet revision.
+    idle: Mutex<HashMap<String, (u64, Instant)>>,
     tasks: TaskTracker,
 }
 
@@ -27,6 +33,10 @@ struct Worker {
 }
 
 impl Scheduler {
+    fn idle(&self) -> MutexGuard<'_, HashMap<String, (u64, Instant)>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn active(&self) -> MutexGuard<'_, HashMap<String, Worker>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -107,8 +117,16 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) {
             } else {
                 String::new()
             };
+            let now = inner.clock.now();
+            let mut sleeping = inner.team_scheduler.idle();
+            sleeping.retain(|_, (_, until)| *until > now);
             for row in rows {
-                kick(inner, &row.root);
+                if sleeping
+                    .get(&row.root)
+                    .is_none_or(|(version, _)| *version != row.version)
+                {
+                    kick(inner, &row.root);
+                }
             }
         }
         Err(error) => tracing::warn!(%error,"cannot scan active task trees"),
@@ -149,7 +167,7 @@ fn reservation(record: &TeamRecord, team: &Team, job: &Job) -> NewRun {
 
 // Scope IDs are supplied by callers for ordinary standalone work too. Never
 // adopt, read results from, or interrupt a run on the strength of its ID alone.
-fn owns(row: &TeamRecord, job: &Job, run: &RunRecord) -> bool {
+pub(super) fn owns(row: &TeamRecord, job: &Job, run: &RunRecord) -> bool {
     run.request.team.as_ref().is_some_and(|link| {
         link.task == job.view.id
             && link.root == row.root
@@ -162,11 +180,15 @@ fn owns(row: &TeamRecord, job: &Job, run: &RunRecord) -> bool {
 }
 
 fn account_turn(team: &mut Team, id: &str, run: &RunRecord) -> Result<()> {
+    if team.job(id)?.charged.as_ref() == Some(&run.run_id) {
+        return Ok(());
+    }
     // A terminal run cannot replay its tool calls. Avoid retaining a copy of
     // every response for the entire lifetime of the team.
     let prefix = format!("call/{}/", run.run_id);
     team.receipts.retain(|key, _| !key.starts_with(&prefix));
     let job = team.job_mut(id)?;
+    job.charged = Some(run.run_id.clone());
     job.input.clear();
     if let Some(totals) = run.totals {
         job.view.input_tokens = job
@@ -217,64 +239,102 @@ async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: 
     }
 }
 
+/// The task may still point at its interrupted run. Stop that run first,
+/// then follow the carrier chosen by any answer committed just before us.
+/// The instance stays reserved while a stopped turn still owns its lease.
 async fn drain_stops(inner: &Inner, row: &TeamRecord, team: &mut Team) -> Result<()> {
+    let store = StoreReads::new(inner.store.clone());
     for id in team.stops.clone() {
-        let job = team.job(&id)?;
-        let run = job.reference();
-        let mut owned = inner
-            .health
-            .with_deadline(inner.store.run(&run))
-            .await?
-            .filter(|r| owns(row, job, r));
-        if owned
-            .as_ref()
-            .is_some_and(|r| !r.status.is_finished() && r.cancel_requested_at.is_none())
-        {
-            let outcome = inner
+        loop {
+            let job = team.job(&id)?;
+            let run = job.reference();
+            let mut owned = inner
                 .health
-                .with_deadline(inner.questions.cancel(CancelTarget::Run(run.clone())))
-                .await?;
-            crate::engine::stopped(inner, &outcome);
-            // A queued run can start or finish between the first read and cancellation.
-            owned = inner
-                .health
-                .with_deadline(inner.store.run(&run))
+                .with_deadline(store.run(&run))
                 .await?
                 .filter(|r| owns(row, job, r));
-        }
-        if let Some(record) = owned {
-            if !record.status.is_finished() {
-                continue;
+            if owned.as_ref().is_some_and(|r| {
+                r.status == RunStatus::Interrupted
+                    || (!r.status.is_finished() && r.cancel_requested_at.is_none())
+            }) {
+                let outcome = inner
+                    .health
+                    .with_deadline(inner.questions.cancel(CancelTarget::Run(run.clone())))
+                    .await?;
+                crate::engine::stopped(inner, &outcome);
+                owned = inner
+                    .health
+                    .with_deadline(store.run(&run))
+                    .await?
+                    .filter(|r| owns(row, job, r));
             }
-            // Commit usage and removing the stop together. Never reopen the task
-            // or publish a late answer while draining a cancelled turn.
-            // Older workers left the already charged failure in stops for
-            // one revision. Storage overflow also clears input, so require
-            // the task to carry this run's terminal failure as well.
-            let settled = job.input.is_empty() && record.status != RunStatus::Succeeded && {
-                let (status, detail) = turn_failure(&record);
-                job.view.status == status && job.view.error.as_ref() == Some(&detail)
-            };
-            if !settled {
-                account_turn(team, &id, &record)?;
+            if let Some(record) = owned {
+                if !record.status.is_finished() {
+                    break;
+                }
+                // Older workers left an already charged failure in stops for
+                // one revision. A new worker also persists the charged run ID.
+                let settled = job.input.is_empty() && record.status != RunStatus::Succeeded && {
+                    let (status, detail) = turn_failure(&record);
+                    job.view.status == status && job.view.error.as_ref() == Some(&detail)
+                };
+                if !settled {
+                    account_turn(team, &id, &record)?;
+                }
+                if record.status == RunStatus::Interrupted
+                    && let Some(next) = inner
+                        .health
+                        .with_deadline(store.first_continuation(
+                            &record.scope,
+                            &record.agent,
+                            &record.run_id,
+                        ))
+                        .await?
+                {
+                    team.job_mut(&id)?.run = next;
+                    continue;
+                }
             }
+            team.stops.remove(&id);
+            break;
         }
-        team.stops.remove(&id);
     }
     Ok(())
 }
 
+/// Refresh an overdue tree before a command can expire a turn. A carrier
+/// starting before the scheduler passes force=true. No queued work starts
+/// here: a concurrent cancellation must not admit another model call.
+pub(super) async fn current(
+    inner: &Inner,
+    root: &str,
+    force: bool,
+) -> Result<(TeamRecord, Team, i64)> {
+    for _ in 0..32 {
+        let row = load(inner, root).await?;
+        let mut team = decode(&row)?;
+        let now = now_ms(inner).await?;
+        if !row.active || (!force && !team.due(now)) {
+            return Ok((row, team, now));
+        }
+        let scope = ExecutionScope::from(&row.thread);
+        let head = inner.store.thread(&scope).await?;
+        if head.is_none_or(|h| h.archived_at.is_some() || h.deleted_at.is_some()) {
+            team.stop(root, TaskStatus::Cancelled, None);
+        }
+        finished::collect(inner, &row, &mut team, now).await?;
+        if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == row.state {
+            return Ok((row, team, now));
+        }
+        // This revision contains only transitions proven by committed run
+        // records. Reload on either success or conflict before applying edits.
+        save(inner, row, &team, None, None).await?;
+    }
+    Err(Error::store("too much contention while settling a task"))
+}
+
 /// Returns false if another writer changed the team before admission.
 async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64) -> Result<bool> {
-    // Act only on the reservations in this committed revision. A timeout,
-    // expiry or completion below may already create the next run in memory,
-    // but that ID and its exact input must win the CAS before admission.
-    let committed: Vec<_> = team
-        .jobs
-        .values()
-        .filter(|j| matches!(j.view.status, TaskStatus::Queued | TaskStatus::Running))
-        .map(|j| (j.view.id.clone(), j.run.clone()))
-        .collect();
     let scope = ExecutionScope::from(&row.thread);
     let head = inner
         .health
@@ -288,18 +348,14 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
     // step must read the committed totals, including the cancelled turn.
     let settling = !team.stops.is_empty();
     drain_stops(inner, row, team).await?;
-    team.expire(now);
-    for (id, reserved) in committed {
+    let committed = finished::collect(inner, row, team, now).await?;
+    for finished::Candidate { id, reserved, run } in committed {
         let job = team.job(&id)?;
         if job.view.status.is_terminal() || job.run != reserved {
             continue;
         }
         let reference = job.reference();
-        let run = if let Some(run) = inner
-            .health
-            .with_deadline(inner.store.run(&reference))
-            .await?
-        {
+        let run = if let Some(run) = run {
             run
         } else {
             if inner.settings.operation_max_tokens.is_some() && (settling || !team.stops.is_empty())
@@ -349,8 +405,11 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
             team.background.clear();
         }
         if run.status.is_finished() {
-            settle(inner, team, &id, &run, now).await?;
-        } else if run.status == RunStatus::Queued {
+            // A worker won the admission and already finished it. Re-read
+            // in timestamp order before settling this turn.
+            return Ok(false);
+        }
+        if run.status == RunStatus::Queued {
             if Box::pin(crate::queue::try_start(inner, &reference, Some(run)))
                 .await?
                 .is_some()
@@ -379,6 +438,12 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
             continue;
         }
         if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == row.state {
+            if team.idle_on_questions(now) {
+                inner.team_scheduler.idle().insert(
+                    row.root,
+                    (row.version, inner.clock.now() + Duration::from_secs(60)),
+                );
+            }
             return Ok(());
         }
         // Completing a large wait can take more space than the individual

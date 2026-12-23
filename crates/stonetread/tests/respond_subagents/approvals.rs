@@ -1,0 +1,308 @@
+//! The private child journal must never be copied into the public thread.
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[derive(Clone)]
+struct Policy {
+    visible: Arc<AtomicBool>,
+    allowed: Arc<AtomicBool>,
+    sent: Arc<AtomicUsize>,
+}
+
+impl Policy {
+    fn new() -> Self {
+        Self {
+            visible: Arc::new(AtomicBool::new(true)),
+            allowed: Arc::new(AtomicBool::new(true)),
+            sent: Arc::default(),
+        }
+    }
+
+    async fn runtime(&self, store: Arc<dyn Store>, model: &ScriptedProvider) -> Runtime {
+        let allowed = self.allowed.clone();
+        let visible = self.visible.clone();
+        let child = |key: &str| {
+            let sent = self.sent.clone();
+            let tool = Tool::builder("publish")
+                .description("Publish a memo.")
+                .input_schema(json!({"type":"object", "properties":{"draft":{"type":"string"}}}))
+                .function(move |_, _| {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    async { Ok::<_, ToolError>("delivered") }
+                })
+                .approval();
+            agent(key).tool(tool).build().unwrap()
+        };
+        Runtime::builder()
+            .delegated_approvals(true)
+            .store(store)
+            .model_provider(model.clone())
+            .flush_interval(Duration::from_millis(2))
+            .may_view_question(move |q, by| {
+                std::future::ready(q.default_may_answer(&by) && visible.load(Ordering::SeqCst))
+            })
+            .may_answer(move |q, _, by| {
+                std::future::ready(q.default_may_answer(&by) && allowed.load(Ordering::SeqCst))
+            })
+            .agent(
+                agent("lead")
+                    .subagent(Subagent::new("researcher").description("Research"))
+                    .subagent(Subagent::new("reviewer").description("Review"))
+                    .build()
+                    .unwrap(),
+            )
+            .agent(child("researcher"))
+            .agent(child("reviewer"))
+            .build()
+            .await
+            .unwrap()
+    }
+}
+
+fn one() -> ScriptedProvider {
+    ScriptedProvider::new()
+        .script(
+            "lead",
+            [delegate("researcher", "Find it."), Reply::text("All done.")],
+        )
+        .script(
+            "researcher",
+            [
+                Reply::call("publish", json!({"draft":"private-memo"})),
+                Reply::text("Work done."),
+            ],
+        )
+}
+
+fn start(thread: &ThreadId) -> RunAgentInput {
+    post(
+        thread,
+        "first",
+        json!([user("m1", "Go.")]),
+        json!([]),
+        json!([]),
+    )
+}
+
+fn card(frames: &[Frame]) -> Value {
+    assert_eq!(outcome(frames), "interrupt");
+    let value = as_json(&frames.last().unwrap().known_event());
+    let cards = value["outcome"]["interrupts"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    let card = &cards[0];
+    let owner = card["subagentRunId"].as_str().unwrap();
+    assert!(frames.iter().any(|frame| {
+        let event = as_json(&frame.known_event());
+        event["type"] == "SUBAGENT_FINISHED"
+            && event["subagentRunId"] == owner
+            && event["outcome"]["type"] == "suspended"
+            && event["outcome"]["interruptIds"] == json!([card["id"]])
+    }));
+    card.clone()
+}
+
+fn answer(card: &Value) -> Value {
+    json!({"interruptId": card["id"],"status":"resolved","payload":{"approved":true}})
+}
+
+fn resume(thread: &ThreadId, id: &str, card: &Value) -> RunAgentInput {
+    post(
+        thread,
+        id,
+        json!([user("m1", "Go.")]),
+        json!([answer(card)]),
+        json!([]),
+    )
+}
+
+async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) {
+    let thread = ThreadId::generate();
+    let policy = Policy::new();
+    let model = one();
+    let rt = policy.runtime(store.clone(), &model).await;
+    let initial = start(&thread);
+    let frames = respond(&rt, &thread, &initial).await;
+    verified(&[], &frames);
+    let ask = card(&frames);
+    let id = ask["id"].as_str().unwrap();
+    let marks = &ask["metadata"]["stonetread"];
+    assert_eq!(marks["origin"]["threadId"], thread.as_str());
+    assert_eq!(marks["origin"]["path"], json!(["lead", "researcher"]));
+    assert!(
+        marks["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("private-memo")
+    );
+    assert_eq!(policy.sent.load(Ordering::SeqCst), 0);
+    let history = held(&rt, &thread).await;
+    let public = serde_json::to_string(&rt.snapshot(&thread).await.unwrap()).unwrap();
+    assert!(!public.contains("private-memo") && !public.contains(id));
+    let reply = resume(&thread, "resume", &ask);
+
+    policy.allowed.store(false, Ordering::SeqCst);
+    assert_eq!(card(&respond(&rt, &thread, &initial).await), ask);
+    let denied = rt
+        .respond_run(&thread, "lead", &reply, &sam())
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), ErrorCode::AnswerNotAllowed);
+    policy.allowed.store(true, Ordering::SeqCst);
+
+    let mut mixed = reply.clone();
+    mixed.messages.push(ag_ui::Message::user("m2", "extra"));
+    assert_eq!(
+        rt.respond_run(&thread, "lead", &mixed, &sam())
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(policy.sent.load(Ordering::SeqCst), 0);
+    assert_eq!(rt.questions_for(&thread, &sam()).await.unwrap().len(), 1);
+
+    // Lose the whole response after the answer and its receipt committed.
+    drop(
+        rt.respond_run(&thread, "lead", &reply, &sam())
+            .await
+            .unwrap(),
+    );
+    let rest = respond(&rt, &thread, &reply).await;
+    verified(&history, &rest);
+    assert_eq!(outcome(&rest), "success");
+    assert_eq!(text(&rest), "All done.");
+    assert_eq!(policy.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(card(&respond(&rt, &thread, &initial).await), ask);
+    let late = resume(&thread, "late", &ask);
+    assert_eq!(
+        rt.respond_run(&thread, "lead", &late, &sam())
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::QuestionNotPending
+    );
+
+    policy.visible.store(false, Ordering::SeqCst);
+    let hidden = respond(&rt, &thread, &initial).await;
+    verified(&[], &hidden);
+    assert_eq!(
+        as_json(&hidden.last().unwrap().known_event())["code"],
+        "ANSWER_NOT_ALLOWED"
+    );
+    for frame in hidden {
+        assert!(!frame.text().contains(id));
+        assert!(!frame.text().contains("private-memo"));
+        assert!(!frame.text().contains("All done."));
+    }
+    assert_eq!(policy.sent.load(Ordering::SeqCst), 1);
+    model.assert_done();
+    rt.shutdown().await;
+}
+
+async fn delegated_answer_entrypoints(store: Arc<dyn Store>) {
+    for route in ["receive", "accept", "dispatch", "thread", "tracked"] {
+        let thread = ThreadId::generate();
+        let policy = Policy::new();
+        let model = one();
+        let rt = policy.runtime(store.clone(), &model).await;
+        let ask = card(&respond(&rt, &thread, &start(&thread)).await);
+        let reply = resume(&thread, "answer", &ask);
+        for _ in 0..2 {
+            match route {
+                "receive" => {
+                    let received = rt.receive(&thread, &reply, &sam()).await.unwrap();
+                    assert!(received.messages.is_empty());
+                    assert_eq!(received.continued.len(), 1);
+                    assert_eq!(received.continued[0].conversation_id(), Some(&thread));
+                }
+                "accept" => rt
+                    .accept_agui(&thread, "lead", &reply, &sam())
+                    .await
+                    .unwrap(),
+                "dispatch" => {
+                    let plans = rt
+                        .dispatch_agui(&thread, &reply, &sam(), |_, _| -> Option<DispatchPlan> {
+                            panic!("echoed history routed again")
+                        })
+                        .await
+                        .unwrap();
+                    assert!(plans.is_empty());
+                }
+                "thread" => drop(
+                    rt.respond_thread(&thread, "lead", &reply, &sam(), None)
+                        .await
+                        .unwrap(),
+                ),
+                _ => {
+                    let targets = rt
+                        .accept_agui_with(&thread, "lead", &reply, &sam(), AguiRunOptions::new())
+                        .await
+                        .unwrap();
+                    assert_eq!(targets.len(), 1);
+                }
+            }
+        }
+        let rest = respond(&rt, &thread, &reply).await;
+        assert_eq!(text(&rest), "All done.");
+        assert_eq!(policy.sent.load(Ordering::SeqCst), 1);
+        model.assert_done();
+        rt.shutdown().await;
+    }
+}
+
+async fn parallel_delegated_answers(store: Arc<dyn Store>) {
+    let thread = ThreadId::generate();
+    let policy = Policy::new();
+    let model = ScriptedProvider::new()
+        .script(
+            "lead",
+            [
+                delegate("researcher", "First")
+                    .and_call("delegate_task", json!({"agent":"reviewer","task":"Second"})),
+                Reply::text("Both done."),
+            ],
+        )
+        .script(
+            "researcher",
+            [
+                Reply::call("publish", json!({"draft":"A"})),
+                Reply::text("done"),
+            ],
+        )
+        .script(
+            "reviewer",
+            [
+                Reply::call("publish", json!({"draft":"B"})),
+                Reply::text("done"),
+            ],
+        );
+    let rt = policy.runtime(store.clone(), &model).await;
+    let initial = start(&thread);
+    let first = card(&respond(&rt, &thread, &initial).await);
+    support::wait_until("both children waiting", || async {
+        rt.questions_for(&thread, &sam()).await.unwrap().len() == 2
+    })
+    .await;
+    let history = held(&rt, &thread).await;
+    let b = resume(&thread, "b", &first);
+    let rest = respond(&rt, &thread, &b).await;
+    verified(&history, &rest);
+    let second = card(&rest);
+    assert_ne!(first["subagentRunId"], second["subagentRunId"]);
+    let c = resume(&thread, "c", &second);
+    let done = respond(&rt, &thread, &c).await;
+    verified(&history, &done);
+    assert_eq!(text(&done), "Both done.");
+    assert_eq!(card(&respond(&rt, &thread, &initial).await), first);
+    assert_eq!(card(&respond(&rt, &thread, &b).await), second);
+    assert_eq!(text(&respond(&rt, &thread, &c).await), "Both done.");
+    assert_eq!(policy.sent.load(Ordering::SeqCst), 2);
+    model.assert_done();
+    rt.shutdown().await;
+}
+
+on_both_stores!(
+    delegated_approval_resume_and_visibility_replay,
+    delegated_answer_entrypoints,
+    parallel_delegated_answers,
+);

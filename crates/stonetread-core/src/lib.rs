@@ -87,8 +87,8 @@ pub use event::{
     SubagentEnd, ThreadMoment, ThreadNews, WireOutcome,
 };
 pub use gate::{
-    AppGateFn, Approval, Ask, GateDecision, MayAnswerFn, PermissionDecision, PermissionInfo,
-    PermissionMode, PermissionSource, Remember, RememberInfo, RememberOffer,
+    AppGateFn, Approval, Ask, GateDecision, MayAnswerFn, MayViewQuestionFn, PermissionDecision,
+    PermissionInfo, PermissionMode, PermissionSource, Remember, RememberInfo, RememberOffer,
 };
 pub use grant::{Grant, GrantLookup, GrantQuery, NewGrant, check_grant_key};
 pub use id::{
@@ -108,8 +108,8 @@ pub use policy::{
     OutputSpeed, SummaryInput, SummaryOutput, SummaryPolicy,
 };
 pub use question::{
-    Answer, AnswerKind, ClientToolResult, Interrupt, PendingQuestion, PostedQuestion, Question,
-    QuestionBody, QuestionKind, QuestionStatus, SubagentTask,
+    Answer, AnswerKind, CallOrigin, ClientToolResult, Interrupt, PendingQuestion, PostedQuestion,
+    Question, QuestionBody, QuestionKind, QuestionStatus, SubagentTask,
 };
 pub use run::{
     AguiRunOptions, FinishedRun, Outcome, RunRequest, RunResult, RunStatus, RunSummary,
@@ -124,11 +124,12 @@ pub use store::{
     InputOutcome, IntoStore, LeaseState, MessageQuery, ModelCallFinish, ModelCallPurpose,
     ModelCallRecord, ModelCallStart, NewCompaction, NewQuestion, NewRun, NewToolCall, NotStartable,
     ObserverRow, PostQuestion, Prepared, PruneOutcome, QuestionMessage, QuestionQuery,
-    QuestionRecord, Release, RequestOutcome, ResponseRecorded, ResponseSubmission, RunFinish,
-    RunFinished, RunPreparation, RunQuery, RunRecord, RunRef, RunRequested, RunStartWrite,
-    RunTotals, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store, StoreFuture,
-    StoredConversation, SubagentPark, SubagentResult, ThreadActivity, ThreadHead, ThreadInput,
-    ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted, ToolCallUpdate,
+    QuestionRecord, Release, RequestOutcome, ResponseEnd, ResponseRecorded, ResponseSubmission,
+    RunFinish, RunFinished, RunPreparation, RunQuery, RunRecord, RunRef, RunRequested,
+    RunStartWrite, RunTotals, StartOutcome, StepInput, StepStart, StepWrite, StepWritten, Store,
+    StoreFuture, StoredConversation, SubagentPark, SubagentResult, ThreadActivity, ThreadHead,
+    ThreadInput, ThreadRecord, ToolCallQuery, ToolCallRecord, ToolCallStart, ToolCallStarted,
+    ToolCallUpdate,
 };
 pub use store::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use tool::{

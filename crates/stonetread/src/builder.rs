@@ -39,6 +39,8 @@ pub struct RuntimeBuilder {
     data: DataMap,
     gate: Option<Arc<AppGateFn>>,
     may_answer: Option<Arc<MayAnswerFn>>,
+    may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
+    delegated_approvals: bool,
     policy: ContextPolicy,
     speed: OutputSpeed,
     settings: EngineSettings,
@@ -57,6 +59,31 @@ impl std::fmt::Debug for RuntimeBuilder {
 }
 
 impl RuntimeBuilder {
+    /// Let independent tasks and sub-agents stop for human approval. Disabled by default.
+    /// Existing thread grants for tasks require a separate opt-in on the task.
+    pub fn delegated_approvals(mut self, enabled: bool) -> Self {
+        self.delegated_approvals = enabled;
+        self
+    }
+
+    /// Select who may see an approval's arguments. Defaults to the account owner,
+    /// or the requester when there is no owner. An answer still requires `may_answer`.
+    pub fn may_view_question<F, Fut>(mut self, check: F) -> Self
+    where
+        F: Fn(PendingQuestion, Author) -> Fut + Send + Sync + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: MayAnswerOutput,
+    {
+        self.may_view_question = Some(Arc::new(move |question, by| {
+            caught(
+                || check(question.clone(), by.clone()),
+                "may_view_question panicked",
+                MayAnswerOutput::into_allowed,
+            )
+        }));
+        self
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             definitions: crate::definition::Config::default(),
@@ -69,6 +96,8 @@ impl RuntimeBuilder {
             data: DataMap::new(),
             gate: None,
             may_answer: None,
+            may_view_question: None,
+            delegated_approvals: false,
             policy: ContextPolicy::default(),
             speed: OutputSpeed::Unlimited,
             settings: EngineSettings::default(),
@@ -504,6 +533,8 @@ impl RuntimeBuilder {
             gate,
             may_answer,
             policy,
+            may_view_question,
+            delegated_approvals,
             speed,
             settings,
             #[cfg(feature = "testing")]
@@ -538,6 +569,7 @@ impl RuntimeBuilder {
         // 5. The engine.
         let flush_interval = settings.flush_interval;
         let mut engine = Engine::builder()
+            .delegated_approvals(delegated_approvals)
             .store(waking)
             .translator(Arc::new(Translator::new()))
             .settings(settings)
@@ -571,6 +603,9 @@ impl RuntimeBuilder {
         }
         if let Some(gate) = gate {
             engine = engine.gate(gate);
+        }
+        if let Some(may_view_question) = may_view_question {
+            engine = engine.may_view_question(may_view_question);
         }
         if let Some(may_answer) = may_answer {
             engine = engine.may_answer(may_answer);

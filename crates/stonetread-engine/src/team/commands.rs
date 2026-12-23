@@ -176,6 +176,7 @@ impl Team {
                 .deadline
                 .min(now.saturating_add(i64::try_from(target.timeout_ms).unwrap_or(i64::MAX))),
         );
+        job.refuse_questions = parent.refuse_questions || target.refuse_questions;
         if followup {
             job.enqueue(instruction);
         }
@@ -422,13 +423,9 @@ pub(crate) async fn guard(live: &Live) -> Result<(), Exit> {
     if head.is_none_or(|h| h.archived_at.is_some() || h.deleted_at.is_some()) {
         return Err(Exit::Cancelled);
     }
-    let team =
-        super::decode(&read(|| super::load(&inner, &link.root)).await?).map_err(Exit::Failed)?;
+    let (_, team, now) = read(|| super::scheduler::current(&inner, &link.root, false)).await?;
     let job = team.job(&link.task).map_err(Exit::Failed)?;
-    if job.run != record.run_id
-        || job.view.status.is_terminal()
-        || job.deadline <= read(|| super::now_ms(&inner)).await?
-    {
+    if job.run != record.run_id || job.view.status.is_terminal() || job.deadline <= now {
         return Err(Exit::Cancelled);
     }
     Ok(())

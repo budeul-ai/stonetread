@@ -6,7 +6,7 @@ use stonetread_core::{
 };
 
 use super::{
-    Batch, Exec, StepOutcome, StoredCall, choices_of, is_child, outcome, parse_arguments,
+    Batch, Exec, StepOutcome, StoredCall, ask_for_call, choices_of, outcome, parse_arguments,
     run_calls, update,
 };
 use crate::assemble::CallKind;
@@ -14,8 +14,7 @@ use crate::gates::Decision;
 use crate::questions;
 use crate::run_loop::{Exit, Live};
 use crate::sentences::{
-    SUBAGENT_CANNOT_ASK, gate_refused, invalid_arguments, no_such_tool, too_many_subagents,
-    tool_error,
+    gate_refused, invalid_arguments, no_such_tool, too_many_subagents, tool_error,
 };
 use crate::subagents::{self, Delegation};
 
@@ -224,7 +223,7 @@ impl Step {
         }
     }
 
-    /// A child can use a remembered approval but cannot ask a person.
+    /// Check existing grants before deciding whether this execution may ask.
     async fn resolve_gates(&mut self, live: &mut Live) -> Result<Batch, Exit> {
         let mut refused = Batch::default();
         let timeout = live.question_timeout();
@@ -241,23 +240,17 @@ impl Step {
                 exec.approved_by = Some(grant.granted_by);
                 exec.ask = Some((input, ask));
                 self.ready.push(exec);
-            } else if is_child(live) {
-                refused.result(
-                    live,
-                    &exec.key,
-                    (ToolCallStatus::Pending, ToolCallStatus::Denied),
-                    SUBAGENT_CANNOT_ASK.to_owned(),
-                    Some(SUBAGENT_CANNOT_ASK.to_owned()),
-                    None,
-                );
             } else {
-                live.pending.questions.push(questions::gate_question(
+                let question = questions::gate_question(
                     &exec.shown(),
                     &ask,
                     input,
                     exec.requested_by.as_ref(),
                     timeout,
-                ));
+                );
+                if let Some(reason) = ask_for_call(live, question).await? {
+                    refused.cannot_ask(live, &exec.key, reason);
+                }
             }
         }
         Ok(refused)

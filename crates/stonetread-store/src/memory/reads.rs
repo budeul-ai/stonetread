@@ -225,6 +225,41 @@ pub(super) fn tool_calls(world: &World, query: &ToolCallQuery) -> Vec<ToolCallRe
     calls
 }
 
+/// Parent membership is recorded by private run admission, never by the caller.
+pub(super) fn delegated_questions(
+    world: &World,
+    thread: &stonetread_core::ThreadId,
+    ids: &[stonetread_core::QuestionId],
+) -> Vec<QuestionRecord> {
+    let parent = ExecutionScope::from(thread);
+    if world
+        .scopes
+        .get(&parent)
+        .and_then(|entry| entry.rows.conversation.as_ref())
+        .is_none_or(|row| row.deleted_at.is_some())
+    {
+        return Vec::new();
+    }
+    world
+        .scopes
+        .values()
+        .filter(|entry| {
+            entry.rows.parent.as_ref() == Some(&parent) && !entry.rows.standalone_purged
+        })
+        .flat_map(|entry| &entry.rows.questions)
+        .map(|row| &row.question)
+        .filter(|q| {
+            let selected = if ids.is_empty() {
+                q.status == QuestionStatus::Pending
+            } else {
+                ids.contains(&q.question_id)
+            };
+            selected && crate::checks::delegated_question(q, thread)
+        })
+        .cloned()
+        .collect()
+}
+
 pub(super) fn questions(world: &World, query: &QuestionQuery) -> Vec<QuestionRecord> {
     let Some(thread) = world.scopes.get(&query.scope) else {
         return Vec::new();

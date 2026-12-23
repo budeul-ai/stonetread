@@ -47,6 +47,7 @@ impl std::fmt::Debug for Engine {
 
 /// What every part of the engine shares.
 pub(crate) struct Inner {
+    pub(crate) delegated_approvals: bool,
     pub(crate) collaborators: HashMap<AgentKey, stonetread_core::Collaboration>,
     pub(crate) team_scheduler: crate::team::Scheduler,
     pub(crate) store: Arc<dyn Store>,
@@ -141,6 +142,8 @@ pub struct EngineBuilder {
     translator: Option<Arc<dyn EventTranslator>>,
     observers: Vec<(String, Arc<dyn RunFinishedHandler>)>,
     may_answer: Option<Arc<MayAnswerFn>>,
+    may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
+    delegated_approvals: bool,
     settings: EngineSettings,
     body: Option<Arc<dyn RunBody>>,
     manual: bool,
@@ -182,6 +185,18 @@ impl EngineBuilder {
         handler: Arc<dyn RunFinishedHandler>,
     ) -> Self {
         self.observers.push((name.into(), handler));
+        self
+    }
+
+    /// Allow a delegated tool to ask for approval or input. Off by default.
+    pub fn delegated_approvals(mut self, enabled: bool) -> Self {
+        self.delegated_approvals = enabled;
+        self
+    }
+
+    /// Authorize disclosure separately from an actual answer.
+    pub fn may_view_question(mut self, f: Arc<stonetread_core::MayViewQuestionFn>) -> Self {
+        self.may_view_question = Some(f);
         self
     }
 
@@ -370,29 +385,40 @@ impl EngineBuilder {
         }))
     }
 
-    /// Checks everything and starts the background tasks. `INVALID_ARGUMENT` names what is
-    /// wrong.
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn start(self) -> Result<Engine> {
-        let store = self.store;
-        let clock = self.clock;
-        let translator = self.translator;
-        let observers = self.observers;
-        let may_answer = self.may_answer;
-        let settings = self.settings;
-        let body = self.body;
-        let manual = self.manual;
-        let agents = self.agents;
-        let store = store.ok_or_else(|| Error::invalid_argument("an engine needs a store"))?;
-        let translator =
-            translator.ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
+    fn validate_delegation(&self) -> Result<()> {
+        if self.delegated_approvals
+            && self
+                .store
+                .as_ref()
+                .is_some_and(|store| !store.supports_delegated_approvals())
+        {
+            return Err(Error::invalid_argument(
+                "this store does not support delegated approvals",
+            ));
+        }
         if !self.task_leads.is_empty() && self.resolver.is_none() {
             return Err(Error::invalid_argument(
                 "task_lead requires an agent source or resolver",
             ));
         }
+        Ok(())
+    }
+
+    /// Checks everything and starts the background tasks. `INVALID_ARGUMENT` names what is
+    /// wrong.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn start(self) -> Result<Engine> {
+        self.validate_delegation()?;
+        let store = self
+            .store
+            .ok_or_else(|| Error::invalid_argument("an engine needs a store"))?;
+        let translator = self
+            .translator
+            .ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
+        let agents = self.agents;
+        let settings = self.settings;
         let collaborators = crate::team::policies(&agents, self.task_leads)?;
-        let body = match body {
+        let body = match self.body {
             Some(body) => body,
             None => Self::agent_loop(
                 self.providers,
@@ -410,14 +436,14 @@ impl EngineBuilder {
         };
         settings.validate()?;
         check_observers(
-            observers
+            self.observers
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .chain(settings.retired_observers.iter().map(String::as_str)),
         )?;
 
         let settings = Arc::new(settings);
-        let clock = LocalClock::new(clock);
+        let clock = LocalClock::new(self.clock);
         let freeze = Freeze::default();
         let health = Arc::new(Health::new(clock.clone(), settings.store_write_timeout));
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
@@ -441,10 +467,17 @@ impl EngineBuilder {
         let inner = Arc::new_cyclic(|engine| Inner {
             collaborators,
             team_scheduler: crate::team::Scheduler::default(),
-            questions: Questions::new(store.clone(), translator.clone(), may_answer, &settings),
+            delegated_approvals: self.delegated_approvals,
+            questions: Questions::new(
+                store.clone(),
+                translator.clone(),
+                self.may_answer,
+                self.may_view_question,
+                &settings,
+            ),
             observers: ObserverDispatcher::new(
                 store.clone(),
-                observers,
+                self.observers,
                 Arc::new(crate::subagents::Delivery {
                     inner: engine.clone(),
                 }),
@@ -473,7 +506,7 @@ impl EngineBuilder {
             done: std::sync::atomic::AtomicBool::new(false),
         });
 
-        start_workers(&inner, writer, writer_rx, manual);
+        start_workers(&inner, writer, writer_rx, self.manual);
         Ok(Engine { inner })
     }
 }
@@ -614,6 +647,15 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) -> Vec<JoinHandle<()>> {
 }
 
 impl Engine {
+    /// Check visibility using the same policy as the pending-approval list.
+    pub async fn may_view_question(
+        &self,
+        question: &stonetread_core::PendingQuestion,
+        by: &Author,
+    ) -> bool {
+        self.inner.questions.may_view_question(question, by).await
+    }
+
     /// A builder with the default settings.
     pub fn builder() -> EngineBuilder {
         EngineBuilder {
@@ -622,6 +664,8 @@ impl Engine {
             translator: None,
             observers: Vec::new(),
             may_answer: None,
+            may_view_question: None,
+            delegated_approvals: false,
             settings: EngineSettings::default(),
             body: None,
             manual: false,
@@ -737,6 +781,9 @@ impl Engine {
         by: &Author,
     ) -> Result<Received> {
         self.inner.open()?;
+        if let Some(received) = self.resume_untracked(scope, &incoming, by).await? {
+            return Ok(received);
+        }
         let tools = incoming.client_tools.clone();
         let input = Self::incoming_input(scope, incoming, by)?;
         let outcome = self.inner.questions.record(input).await?;
@@ -802,7 +849,7 @@ impl Engine {
         agent.validate()?;
         options.validate()?;
         let input = Self::incoming_input(scope, incoming, by)?;
-        let (input, _) = self.inner.questions.prepare(input).await?;
+        let input = self.prepare_response(input, request_id.is_some()).await?;
         let mut input = input.response_options(options);
         let candidate = if let Some((id, submission)) = request_id {
             input.submission = Some(submission);
@@ -900,7 +947,16 @@ impl Engine {
         answers: Vec<Answer>,
         by: &Author,
     ) -> Result<RunHandle> {
-        scope.validate_conversation()?;
+        self.inner.open()?;
+        let thread = scope.validate_conversation()?;
+        validate_answers(&answers)?;
+        by.validate()?;
+        self.inner.ensure_not_closed(thread).await?;
+        if let Some(delegated) = self.delegated_answers(thread, &answers).await?
+            && let Some(first) = delegated.first()
+        {
+            return self.answer_in_scope(&first.scope, answers, by).await;
+        }
         self.answer_in_scope(scope, answers, by).await
     }
 
@@ -953,6 +1009,10 @@ impl Engine {
             .await?
             .into_iter()
             .next();
+        let parent = match &asked {
+            Some(question) => self.answer_parent(question).await?,
+            None => None,
+        };
         let outcome = self
             .inner
             .questions
@@ -963,6 +1023,9 @@ impl Engine {
             })
             .await?;
         let handles = queue::start_continued(&self.inner, outcome.continued).await;
+        if let Some(parent) = parent {
+            return Ok(parent);
+        }
         // The run that carries the first answer on.
         match pick_carrying(&self.inner, asked.as_ref(), &handles).await {
             Some(handle) => Ok(handle),

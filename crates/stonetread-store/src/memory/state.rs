@@ -227,6 +227,19 @@ impl World {
         now: UtcDateTime,
         f: impl FnOnce(&mut Tx<'_>) -> Result<T>,
     ) -> Result<T> {
+        let (value, changes) = self.stage(scope, now, f)?;
+        self.commit(scope, changes);
+        Ok(value)
+    }
+
+    /// Stage one journal without publishing its events. Closing an owner and
+    /// its private approval journals must succeed or roll back together.
+    pub(super) fn stage<T>(
+        &mut self,
+        scope: &ExecutionScope,
+        now: UtcDateTime,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T>,
+    ) -> Result<(T, Changes)> {
         let empty = ScopeLog::default();
         let (rows, log) = match self.scopes.get(scope) {
             Some(thread) => (thread.rows.clone(), &thread.log),
@@ -247,12 +260,10 @@ impl World {
             model_call_ends: Vec::new(),
         };
         let value = f(&mut tx)?;
-        let changes = tx.into_changes();
-        self.commit(scope, changes);
-        Ok(value)
+        Ok((value, tx.into_changes()))
     }
 
-    fn commit(&mut self, scope: &ExecutionScope, changes: Changes) {
+    pub(super) fn commit(&mut self, scope: &ExecutionScope, changes: Changes) {
         let Changes {
             rows,
             new_messages,
@@ -605,7 +616,7 @@ pub(super) struct Tx<'w> {
 }
 
 /// What a transaction keeps when it commits.
-struct Changes {
+pub(super) struct Changes {
     rows: ScopeRows,
     new_messages: Vec<StoredMessage>,
     new_keys: HashMap<MessageKey, u64>,

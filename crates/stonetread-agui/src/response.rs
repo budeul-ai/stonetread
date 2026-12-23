@@ -2,6 +2,7 @@
 //! Conversation subscribers keep the original IDs and sequence numbers.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use ag_ui::{
     Event, RunErrorEvent, RunFinishedEvent, RunOutcome, SubagentErrorEvent, SubagentFinishedEvent,
@@ -15,6 +16,7 @@ use stonetread_core::{
 };
 
 use super::{Frame, Subscription, Subscriptions};
+use crate::delegated::{Delegated, ResponsePolicy, Suspension};
 use crate::reads::SubscriptionReads;
 use crate::{EventTailer, IDLE_POLL, PAGE, wire};
 
@@ -28,6 +30,20 @@ impl Subscriptions {
         runs: Vec<RunId>,
         history: Vec<ag_ui::Message>,
     ) -> Result<Subscription> {
+        self.response_for(thread, id, runs, history, None)
+    }
+
+    /// A tracked response with the caller's visibility policy. Only this path
+    /// can offer a private subagent interrupt.
+    #[doc(hidden)]
+    pub fn response_for(
+        &self,
+        thread: &ThreadId,
+        id: RunId,
+        runs: Vec<RunId>,
+        history: Vec<ag_ui::Message>,
+        policy: Option<Arc<dyn ResponsePolicy>>,
+    ) -> Result<Subscription> {
         if self.closed.is_cancelled() || !self.tailer.is_ready() {
             return Err(Error::shut_down());
         }
@@ -39,7 +55,7 @@ impl Subscriptions {
         let projected = async_stream::try_stream! {
             yield frame(&Event::run_started(name.as_str(), id.as_str()));
             let mut visited = HashSet::new();
-            let admission = match Admission::read(&store, &scope, &id).await {
+            let admission = match Admission::read(&store, &scope, &id, policy).await {
                 Ok(admission) => admission,
                 Err(error) => {
                     yield frame(&failure(&error));
@@ -82,6 +98,9 @@ impl Subscriptions {
                         }
                     }
                 }
+                if interrupted.iter().any(|card| card.subagent_run_id.is_some()) {
+                    break;
+                }
             }
             if let Some(error) = failed {
                 yield frame(&Event::RunError(error));
@@ -120,16 +139,23 @@ fn failure(error: &Error) -> Event {
 /// A new wire ID echoing an earlier message may instead have arrived after the answer.
 #[derive(Default)]
 struct Admission {
+    delegated: Option<Delegated>,
     through: Option<u64>,
     open: Vec<QuestionRecord>,
     blocked_elsewhere: Vec<stonetread_core::AgentKey>,
 }
 
 impl Admission {
-    async fn read(store: &SubscriptionReads, scope: &ExecutionScope, id: &RunId) -> Result<Self> {
+    async fn read(
+        store: &SubscriptionReads,
+        scope: &ExecutionScope,
+        id: &RunId,
+        policy: Option<Arc<dyn ResponsePolicy>>,
+    ) -> Result<Self> {
         let Some(boundary) = store.response_boundary(scope, id).await? else {
             return Ok(Self::default());
         };
+        let delegated = policy.map(|policy| Delegated::new(id, policy, &boundary));
         let open = if boundary.interrupts.is_empty() {
             Vec::new()
         } else {
@@ -138,6 +164,7 @@ impl Admission {
                 .await?
         };
         Ok(Self {
+            delegated,
             through: Some(boundary.through_seq),
             open,
             blocked_elsewhere: boundary.blocked_elsewhere,
@@ -215,6 +242,12 @@ fn execution<'a>(
         loop {
             if let Some((finished, recorded)) = &ended {
                 match after_run(store, finished, admission).await? {
+                    After::Suspend(stop) => {
+                        for event in open.interrupt(scope, &finished.run_id, &stop)? {
+                            yield event;
+                        }
+                        return;
+                    }
                     After::Done => {
                         for event in open.suspend_all() {
                             yield event;
@@ -256,6 +289,20 @@ fn execution<'a>(
                 let reference = RunRef::new(scope, id.clone());
                 let run = store.run(&reference).await?
                     .ok_or_else(|| Error::run_not_found(scope, &id))?;
+                if let Some(delegated) = &admission.delegated {
+                    if let Some(stop) = delegated.before_run(store, &run).await? {
+                        for event in open.interrupt(scope, &run.run_id, &stop)? {
+                            yield event;
+                        }
+                        return;
+                    }
+                    // A delegated resume starts at the parent suspension. Its
+                    // text and delegate_task calls belong to the previous POST.
+                    if delegated.resumes(&run.run_id) && run.status.is_finished() {
+                        ended = Some((run, None));
+                        continue;
+                    }
+                }
                 if let Some(blocked) = admission.blocked(&run) {
                     for event in open.suspend_all() {
                         yield event;
@@ -422,6 +469,51 @@ impl Subagents {
         }
     }
 
+    /// A resume or a queued request may have joined after SUBAGENT_STARTED.
+    /// Re-announce the child in that case. Only this caller's suspension gets
+    /// the IDs and the stored shared event is never modified.
+    fn interrupt(
+        &mut self,
+        scope: &ExecutionScope,
+        run: &RunId,
+        stop: &Suspension,
+    ) -> Result<Vec<Event>> {
+        let mut events = Vec::new();
+        for event in crate::translate::subagent_working(&stop.parked) {
+            if let Some(event) = self.pass(event) {
+                events.push(event);
+            }
+        }
+        for mut event in self.suspend_all() {
+            if let Event::SubagentFinished(e) = &mut event
+                && stop
+                    .cards
+                    .first()
+                    .and_then(|card| card.subagent_run_id.as_ref())
+                    == Some(&e.subagent_run_id)
+            {
+                e.outcome = Some(SubagentOutcome::suspended(
+                    stop.cards
+                        .iter()
+                        .map(|card| card.id.clone())
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            events.push(event);
+        }
+        let outcome = if stop.cards.is_empty() {
+            RunOutcome::Success
+        } else {
+            RunOutcome::interrupt(stop.cards.clone())
+        };
+        events.push(
+            RunFinishedEvent::new(scope.validate_conversation()?.as_str(), run.as_str())
+                .with_outcome(outcome)
+                .into(),
+        );
+        Ok(events)
+    }
+
     /// Each sub-agent still open, suspended: the run ended on something the caller does
     /// (a client tool, an approval, an input), and the response that brings the answer shows
     /// the rest.
@@ -461,6 +553,8 @@ impl Subagents {
 
 /// What follows the end of a run a response follows.
 enum After {
+    /// One private child has an approval for this request.
+    Suspend(Box<Suspension>),
     /// Its terminal frame: it waits for nothing, or for the caller too.
     Done,
     /// Its sub-agents work: look again later.
@@ -480,47 +574,66 @@ async fn after_run(
     run: &RunRecord,
     admission: &Admission,
 ) -> Result<After> {
+    if let Some(delegated) = &admission.delegated
+        && let Some(stop) = delegated.replay(store, run).await?
+    {
+        return Ok(After::Suspend(Box::new(stop)));
+    }
     let closed_at_admission =
         admission.ended_before_post(run) && !admission.open.iter().any(|q| q.run_id == run.run_id);
-    if run.status == RunStatus::Interrupted && closed_at_admission {
-        return resume_answer(store, run).await;
-    }
+    let answered = run.status == RunStatus::Interrupted && closed_at_admission;
     // A stop while the parent still ran closed its parked calls. Their news is stored
     // after RUN_FINISHED, outside this response's run, so close them here as well.
     if run.status == RunStatus::Cancelled {
         return Ok(After::Stopped);
     }
-    if run.status != RunStatus::Succeeded {
+    if run.status != RunStatus::Succeeded && !answered {
         return Ok(After::Done);
     }
     let questions = store
         .questions(&QuestionQuery::new(&run.scope).run(run.run_id.clone()))
         .await?;
-    // A client-only wait ends with success. Apply the same admission boundary as
-    // for approvals, including when the client and a sub-agent worked together.
-    if closed_at_admission
+    // A client-only wait ends with success. Apply the same admission
+    // boundary as for approvals, including when a child worked beside it.
+    let client_answered = closed_at_admission
         && questions
             .iter()
-            .any(|q| q.blocking && q.kind == QuestionKind::ClientTool)
-    {
-        return resume_answer(store, run).await;
-    }
+            .any(|q| q.blocking && q.kind == QuestionKind::ClientTool);
     let delegated: Vec<_> = questions
         .iter()
         .filter(|question| question.kind == QuestionKind::Subagent)
         .collect();
-    if delegated.is_empty()
-        || questions
+    if !answered
+        && !client_answered
+        && questions
             .iter()
-            .any(|question| question.blocking && question.kind != QuestionKind::Subagent)
+            .any(|q| q.blocking && q.kind != QuestionKind::Subagent)
     {
         return Ok(After::Done);
     }
     if delegated
         .iter()
-        .any(|question| question.status == QuestionStatus::Pending)
+        .any(|q| q.status == QuestionStatus::Pending)
     {
+        if let Some(post) = &admission.delegated
+            && let Some(stop) = post
+                .choose(
+                    store,
+                    &run.scope,
+                    &delegated,
+                    run.last_event_seq.unwrap_or_default(),
+                )
+                .await?
+        {
+            return Ok(After::Suspend(Box::new(stop)));
+        }
         return Ok(After::Wait);
+    }
+    if answered || client_answered {
+        return resume_answer(store, run).await;
+    }
+    if delegated.is_empty() {
+        return Ok(After::Done);
     }
     // The first run made to continue it reads the results (core C1).
     let first = store

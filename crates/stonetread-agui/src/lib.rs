@@ -17,7 +17,9 @@
 #[cfg(feature = "a2ui")]
 pub mod a2ui;
 mod activity;
+mod delegated;
 pub use activity::ToolActivity;
+pub use delegated::ResponsePolicy;
 pub mod media;
 mod projection;
 mod reads;
@@ -35,13 +37,16 @@ mod check;
 
 use std::time::Duration;
 
-pub use request::{Input, InputLimit, ReadRequest, decode, read_request, read_submission};
+pub use request::{
+    Input, InputLimit, ReadRequest, decode, read_for_admission, read_request, read_submission, read_tracked,
+};
 pub use snapshot::{RunSnapshot, RunToolCall, ThreadSnapshot, run_snapshot, snapshot};
 pub use sse::{Sse, frame, last_event_id, sse};
 pub use subscribe::{Frame, Subscription, Subscriptions, ThreadUpdated, ThreadWatch};
 pub use tail::{EventTailer, TailerSettings};
 pub use translate::Translator;
 pub use waking::Waking;
+pub use wire::interrupt;
 
 #[cfg(feature = "testing")]
 pub use check::StreamCheck;

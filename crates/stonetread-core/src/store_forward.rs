@@ -54,6 +54,13 @@ macro_rules! forward_store_methods {
                 input: $crate::ThreadInput,
                 plan: $crate::EventPlan<'a>,
             ) -> $crate::StoreFuture<'a, $crate::InputOutcome>;
+            fn supports_delegated_approvals(&self) -> bool;
+            fn finish_response<'a>(
+                &'a self,
+                scope: &'a $crate::ExecutionScope,
+                request: &'a $crate::RunId,
+                end: $crate::ResponseEnd,
+            ) -> $crate::StoreFuture<'a, $crate::ResponseEnd>;
             fn record_response<'a>(
                 &'a self,
                 input: $crate::ThreadInput,
@@ -276,6 +283,11 @@ macro_rules! forward_store_methods {
     (@group $receiver:tt reads) => {
         $crate::forward_store_methods!(@group $receiver subscription_reads);
         $crate::forward_store_methods!(@methods $receiver;
+            fn delegated_questions<'a>(
+                &'a self,
+                thread: &'a $crate::ThreadId,
+                ids: &'a [$crate::QuestionId],
+            ) -> $crate::StoreFuture<'a, Vec<$crate::QuestionRecord>>;
             fn scope_state<'a>(
                 &'a self,
                 scope: &'a $crate::ExecutionScope,

@@ -9,9 +9,13 @@ use stonetread_core::{
 
 use super::{Inner, TaskSnapshot, Team, invalid};
 
-/// Per-request choices made by the application. Both transfers default to off.
+/// Per-request choices made by the application. All options default to off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent, opt-in settings"
+)]
 pub struct TaskOptions {
     /// Copy recent public text once, before the task instruction.
     pub inherit_context: bool,
@@ -19,12 +23,33 @@ pub struct TaskOptions {
     pub publish_result: bool,
     /// Sequence of an existing public question from this requester, if any.
     pub reply_to: Option<u64>,
+    /// Never open a question for this task or its descendants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_questions: bool,
+    /// Use this conversation's grants when checking a call made by the task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_thread_grants: bool,
 }
 
 impl TaskOptions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Disable new questions for unattended work. A valid grant can still apply.
+    #[must_use]
+    pub const fn refuse_questions(mut self, enabled: bool) -> Self {
+        self.refuse_questions = enabled;
+        self
+    }
+
+    /// Let this task tree use and remember matching grants in its parent conversation.
+    /// This is independent of the runtime's permission to ask a person.
+    #[must_use]
+    pub const fn reuse_thread_grants(mut self, enabled: bool) -> Self {
+        self.reuse_thread_grants = enabled;
+        self
     }
 
     /// Give the root the preceding public conversation, excluding tool and hidden data.
@@ -221,14 +246,20 @@ pub(super) fn completed_text(task: &TaskSnapshot) -> Result<&str> {
 }
 
 pub(super) enum TaskInput<'a> {
-    Instruction { request_id: &'a str, text: &'a str },
+    Instruction {
+        request_id: &'a str,
+        text: &'a str,
+        launcher: Option<&'a stonetread_core::AgentKey>,
+    },
     Question(&'a Message),
 }
 
 impl<'a> TaskInput<'a> {
     pub fn parts(&self) -> (&'a str, &'a str, Option<&'a Message>) {
         match self {
-            Self::Instruction { request_id, text } => (request_id, text, None),
+            Self::Instruction {
+                request_id, text, ..
+            } => (request_id, text, None),
             Self::Question(message) => (message.id.as_str(), message.text(), Some(message)),
         }
     }
@@ -257,4 +288,43 @@ pub(super) fn verify_replay(original: &Team, candidate: &Team, root: &str) -> Re
         return Err(invalid("task id was already used with a different request"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    use stonetread_core::{Author, Collaboration};
+
+    #[test]
+    fn old_tasks_do_not_gain_questions_or_grants_and_options_are_part_of_replay() {
+        let team = Team::new(
+            "r",
+            "lead",
+            &Author::user("sam"),
+            "digest",
+            Collaboration::new(),
+            123,
+        );
+        let mut raw = serde_json::to_value(&team).unwrap();
+        for field in ["delegated_approvals", "launched_by"] {
+            raw.as_object_mut().unwrap().remove(field);
+        }
+        for field in ["charged", "pauses", "refuse_questions", "rejections"] {
+            raw["jobs"]["r"].as_object_mut().unwrap().remove(field);
+        }
+        raw["options"] = serde_json::json!({
+            "inherit_context":false, "publish_result":false, "reply_to":null
+        });
+        let original: Team = serde_json::from_value(raw).unwrap();
+        assert!(!original.delegated_approvals && !original.options.reuse_thread_grants);
+        verify_replay(&original, &team, "r").unwrap();
+        for options in [
+            TaskOptions::new().reuse_thread_grants(true),
+            TaskOptions::new().refuse_questions(true),
+        ] {
+            let mut candidate = team.clone();
+            candidate.options = options;
+            assert!(verify_replay(&original, &candidate, "r").is_err());
+        }
+    }
 }

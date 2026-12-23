@@ -121,7 +121,11 @@ impl Agent {
                 entries.push(entry("*", PermissionMode::Custom, None));
                 continue;
             };
+            // A definition can tighten an open toolset rule after policy evaluation.
+            // Keep explicit denials and the original offers of existing approvals.
+            let requires_approval = set.requires_approval();
             let rule_info = |name: &str, rule: Rule<'_>| match rule {
+                Rule::Open if requires_approval => entry(name, PermissionMode::Approval, None),
                 Rule::Open => entry(name, PermissionMode::Open, None),
                 Rule::Deny(_) => entry(name, PermissionMode::Deny, None),
                 Rule::Ask(approval) => entry(name, PermissionMode::Approval, approval),

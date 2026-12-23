@@ -12,9 +12,9 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::Value;
 use stonetread_core::{
-    Answer, ClientToolResult, Error, ErrorCode, ExecutionScope, JsonObject, Message, MessageId,
-    QuestionId, QuestionKind, QuestionQuery, ResponseSubmission, Result, Store, ToolCallId,
-    ToolCallQuery, ToolCallStatus, ToolSpec,
+    AgentKey, Answer, ClientToolResult, Error, ErrorCode, ExecutionScope, JsonObject, Message,
+    MessageId, QuestionId, QuestionKind, QuestionQuery, ResponseSubmission, Result, Store,
+    ToolCallId, ToolCallQuery, ToolCallStatus, ToolSpec,
 };
 
 use crate::INPUT_LIMIT;
@@ -156,7 +156,7 @@ pub async fn read_request(
     thread_id: &ExecutionScope,
     request: &RunAgentInput,
 ) -> Result<ReadRequest> {
-    let (input, _) = read_with_tools(store, thread_id, request).await?;
+    let (input, _, _) = read_with_tools(store, thread_id, request).await?;
     Ok(input)
 }
 
@@ -168,7 +168,45 @@ pub async fn read_submission(
     thread_id: &ExecutionScope,
     request: &RunAgentInput,
 ) -> Result<(ReadRequest, ResponseSubmission)> {
-    let (input, tools) = read_with_tools(store, thread_id, request).await?;
+    let (input, submission, _) = read_tracked(store, thread_id, request).await?;
+    Ok((input, submission))
+}
+
+/// Also report whether the incoming request answers a private question.
+/// An approver who receives an empty target list may only receive an ACK.
+#[doc(hidden)]
+pub async fn read_tracked(
+    store: &dyn Store,
+    thread_id: &ExecutionScope,
+    request: &RunAgentInput,
+) -> Result<(ReadRequest, ResponseSubmission, bool)> {
+    let (input, tools, parent) = read_with_tools(store, thread_id, request).await?;
+    let submission = evidence(&input, request, tools)?;
+    Ok((input, submission, parent.is_some()))
+}
+
+/// Read a normally untracked submission. A subagent answer is always tracked,
+/// including on receive and dispatch, so the private write and the public
+/// receipt are committed together. The parent agent comes from storage.
+#[doc(hidden)]
+pub async fn read_for_admission(
+    store: &dyn Store,
+    thread_id: &ExecutionScope,
+    request: &RunAgentInput,
+) -> Result<(ReadRequest, Option<(AgentKey, ResponseSubmission)>)> {
+    let (input, tools, parent) = read_with_tools(store, thread_id, request).await?;
+    let receipt = match parent {
+        Some(agent) => Some((agent, evidence(&input, request, tools)?)),
+        None => None,
+    };
+    Ok((input, receipt))
+}
+
+fn evidence(
+    input: &ReadRequest,
+    request: &RunAgentInput,
+    tools: Vec<&ag_ui::ToolMessage>,
+) -> Result<ResponseSubmission> {
     // Only a tool at the very end of the wire history can identify a tool-result retry.
     let last_tool = match request.messages.last() {
         Some(ag_ui::Message::Tool(tool)) => Some(ToolCallId::parse(tool.tool_call_id.as_str())?),
@@ -198,16 +236,16 @@ pub async fn read_submission(
             ));
         }
     }
-    Ok((input, submission))
+    Ok(submission)
 }
 
 async fn read_with_tools<'a>(
     store: &dyn Store,
     thread_id: &ExecutionScope,
     request: &'a RunAgentInput,
-) -> Result<(ReadRequest, Vec<&'a ag_ui::ToolMessage>)> {
+) -> Result<(ReadRequest, Vec<&'a ag_ui::ToolMessage>, Option<AgentKey>)> {
     thread_id.validate_conversation()?;
-    let answers = answers(store, thread_id, request).await?;
+    let (answers, parent) = answers(store, thread_id, request).await?;
     let tools: Vec<_> = request
         .messages
         .iter()
@@ -231,7 +269,7 @@ async fn read_with_tools<'a>(
             })
             .collect(),
     };
-    Ok((input, tools))
+    Ok((input, tools, parent))
 }
 
 /// Every `user` message, in order (api.md: "요청의 user 메시지를 모두 넘기고, 무엇이 새것인지는
@@ -326,21 +364,49 @@ async fn answers(
     store: &dyn Store,
     thread_id: &ExecutionScope,
     request: &RunAgentInput,
-) -> Result<Vec<Answer>> {
+) -> Result<(Vec<Answer>, Option<AgentKey>)> {
     let Some(resume) = request.resume.as_ref().filter(|resume| !resume.is_empty()) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
-    let query = QuestionQuery::new(thread_id).ids(
-        resume
-            .iter()
-            .map(|entry| QuestionId::from(entry.interrupt_id.as_str())),
-    );
-    let kinds: HashMap<QuestionId, QuestionKind> = store
+    let ids: Vec<_> = resume
+        .iter()
+        .filter(|entry| entry.status == ResumeStatus::Resolved)
+        .map(|entry| QuestionId::from(entry.interrupt_id.as_str()))
+        .collect();
+    if ids.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let query = QuestionQuery::new(thread_id).ids(ids.clone());
+    let mut kinds: HashMap<QuestionId, QuestionKind> = store
         .questions(&query)
         .await?
         .into_iter()
         .map(|question| (question.question_id, question.kind))
         .collect();
+    let mut parent = None;
+    if store.supports_delegated_approvals() {
+        let thread = thread_id.validate_conversation()?;
+        for question in store.delegated_questions(thread, &ids).await? {
+            let origin = &question.body.origin;
+            if origin.task.is_some() {
+                return Err(Error::invalid_argument(
+                    "answer task questions with Runtime::answer",
+                ));
+            }
+            if origin.subagent.is_none()
+                || origin.thread.as_ref() != Some(thread)
+                || kinds.insert(question.question_id, question.kind).is_some()
+            {
+                return Err(Error::invalid_argument("ambiguous delegated question"));
+            }
+            parent =
+                Some(
+                    origin.path.first().cloned().ok_or_else(|| {
+                        Error::store("missing parent agent for delegated question")
+                    })?,
+                );
+        }
+    }
     let mut answers = Vec::new();
     for entry in resume {
         let id = QuestionId::from(entry.interrupt_id.as_str());
@@ -361,7 +427,7 @@ async fn answers(
         };
         answers.push(answer);
     }
-    Ok(answers)
+    Ok((answers, parent))
 }
 
 /// A `remember` that is present must be `"thread"` or `"always"`: anything else would silently

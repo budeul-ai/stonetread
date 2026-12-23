@@ -1,0 +1,312 @@
+//! Permission boundaries at task admission, question display and answer time.
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use stonetread::AnswerKind;
+use stonetread::testing::ScriptedToolset;
+
+async fn grant_options(app: App) {
+    for ask in [false, true] {
+        let rt = app
+            .builder(&app.store)
+            .delegated_approvals(ask)
+            .build()
+            .await
+            .unwrap();
+        rt.append(&app.thread, [Message::user("Mail").author(&app.user)])
+            .await
+            .unwrap();
+        for grant in [false, true] {
+            let existing = if grant {
+                Some(
+                    rt.grant(
+                        NewGrant::new("mail", "mail.send")
+                            .thread(&app.thread)
+                            .requested_by(&app.user)
+                            .granted_by(&app.user),
+                    )
+                    .await
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            for reuse in [false, true] {
+                let id = format!("ask-{ask}-grant-{grant}-reuse-{reuse}");
+                let options = TaskOptions::new().reuse_thread_grants(reuse);
+                app.script("mail", [send(&id), Reply::text("Done")]);
+                let before = app.sent().len();
+                let task = app.task(&rt, &id, options).await;
+                if ask && !(reuse && grant) {
+                    let q = app.question(&task).await;
+                    assert_eq!(q.remember.is_some(), reuse);
+                    assert_eq!(app.sent().len(), before);
+                    app.answer(&rt, Answer::reject(q.id)).await;
+                }
+                completed(&task).await;
+                let outcomes = task.tool_outcomes(&app.user).await.unwrap();
+                assert_eq!(outcomes.len(), 1);
+                let status = if reuse && grant {
+                    ToolCallStatus::Succeeded
+                } else if ask {
+                    ToolCallStatus::Rejected
+                } else {
+                    ToolCallStatus::Denied
+                };
+                assert_eq!(outcomes[0].status, status, "{id}");
+                assert_eq!(
+                    app.sent().len(),
+                    before + usize::from(grant && reuse),
+                    "{id}"
+                );
+            }
+            if let Some(existing) = existing {
+                rt.revoke_grant(existing.id, &app.user).await.unwrap();
+            }
+        }
+        rt.shutdown().await;
+    }
+    app.model.assert_done();
+}
+
+async fn remember_on_the_originating_thread(app: App) {
+    let rt = app.builder(&app.store).build().await.unwrap();
+    let reuse = TaskOptions::new().reuse_thread_grants(true);
+    let unattended = reuse.refuse_questions(true);
+    app.script("mail", [send("one"), Reply::text("Sent")]);
+    let msg = Message::user("Make a delivery").id("user-request");
+    let task = rt
+        .start_task_for_message(&app.thread, "mail", &app.user, msg.clone(), reuse)
+        .await
+        .unwrap();
+    let q = app.question(&task).await;
+    assert!(q.remember.is_some());
+    for changed in [unattended, TaskOptions::new()] {
+        let retry = rt
+            .start_task_for_message(&app.thread, "mail", &app.user, msg.clone(), changed)
+            .await;
+        assert_eq!(retry.err().unwrap().code(), ErrorCode::InvalidArgument);
+    }
+    app.answer(&rt, Answer::approve(&q.id).remember(Remember::Thread))
+        .await;
+    completed(&task).await;
+    let grants = rt
+        .grants(GrantQuery::new().thread(&app.thread))
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].question_id.as_ref(), Some(&q.id));
+    assert_eq!(grants[0].requested_by.as_ref(), Some(&app.user));
+
+    // A worker allowed to reuse the requester's grant cannot use it for someone else.
+    app.script("mail", [send("other"), Reply::text("Done")]);
+    let other = rt
+        .start_task_with(
+            &app.thread,
+            "mail",
+            &Author::user("other"),
+            "other",
+            "Send",
+            unattended,
+        )
+        .await
+        .unwrap();
+    completed(&other).await;
+    assert_eq!(app.sent().len(), 1);
+    app.script("mail", [send("two"), Reply::text("Done")]);
+    completed(&app.task(&rt, "second", unattended).await).await;
+    assert_eq!(app.sent().len(), 2);
+    rt.revoke_grant(grants[0].id, &app.user).await.unwrap();
+    app.script("mail", [send("three"), Reply::text("Done")]);
+    let denied = app.task(&rt, "third", unattended).await;
+    completed(&denied).await;
+    assert_eq!(app.sent().len(), 2);
+    assert_eq!(
+        denied.tool_outcomes(&app.user).await.unwrap()[0].status,
+        ToolCallStatus::Denied
+    );
+    app.finish(rt).await;
+}
+
+async fn view_before_answer(app: App) {
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checked = checks.clone();
+    let rt = app
+        .builder(&app.store)
+        .may_view_question(|q, by| async move {
+            q.default_may_answer(&by) || by == Author::user("auditor")
+        })
+        .may_answer(move |q, answer, by| {
+            checked.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(
+                q.default_may_answer(&by) || matches!(answer.kind, AnswerKind::Reject { .. }),
+            )
+        })
+        .build()
+        .await
+        .unwrap();
+    app.script("mail", [send("private"), Reply::text("Done")]);
+    let task = app.task(&rt, "audit", TaskOptions::new()).await;
+    let q = app.question(&task).await;
+    let auditor = Author::user("auditor");
+    let outsider = Author::user("outsider");
+    assert_eq!(
+        rt.questions_for(&app.thread, &auditor).await.unwrap(),
+        std::slice::from_ref(&q)
+    );
+    assert_eq!(rt.questions_for(&app.thread, &outsider).await.unwrap(), []);
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        0,
+        "display must not simulate an answer"
+    );
+    assert_eq!(
+        rt.answer(&app.thread, [Answer::reject(&q.id)], &outsider)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::AnswerNotAllowed
+    );
+    assert_eq!(
+        rt.answer(&app.thread, [Answer::approve(&q.id)], &auditor)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::AnswerNotAllowed
+    );
+    assert_eq!(app.questions(&rt).await, std::slice::from_ref(&q));
+    rt.answer(&app.thread, [Answer::reject(q.id)], &auditor)
+        .await
+        .unwrap();
+    completed(&task).await;
+    assert!(app.sent().is_empty());
+    assert!(task.tool_outcomes(&auditor).await.is_err());
+    app.finish(rt).await;
+}
+
+async fn account_owner_gets_only_the_question(app: App) {
+    let owner = Author::user("owner");
+    let remote = ScriptedToolset::new("docs")
+        .tool("publish", "Publish")
+        .account("owner@example.org")
+        .account_owner(owner.clone());
+    app.script(
+        "notes",
+        [
+            Reply::call("docs__publish", json!({"text":"private"})),
+            Reply::text("Published"),
+        ],
+    );
+    let rt = app
+        .builder(&app.store)
+        .agent(
+            agent("notes")
+                .collaboration(Collaboration::new())
+                .toolset(remote.clone())
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let task = rt
+        .start_task(
+            &app.thread,
+            "notes",
+            &app.user,
+            "private-task",
+            "Post notes",
+        )
+        .await
+        .unwrap();
+    let questions = task.wait_for_questions(&owner).await.unwrap().unwrap();
+    let q = &questions[0];
+    assert_eq!(q.account_owner.as_ref(), Some(&owner));
+    assert_eq!(q.requested_by.as_ref(), Some(&app.user));
+    assert_eq!(app.questions(&rt).await, []);
+    assert_eq!(
+        rt.snapshot(&app.thread).await.unwrap().pending_questions,
+        []
+    );
+    assert_eq!(
+        rt.answer(&app.thread, [Answer::approve(&q.id)], &app.user)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::AnswerNotAllowed
+    );
+    assert_eq!(remote.calls().len(), 0);
+    rt.answer(&app.thread, [Answer::approve(&q.id)], &owner)
+        .await
+        .unwrap();
+    let done = completed(&task).await;
+    assert_eq!(done.requested_by.as_deref(), Some(app.user.id()));
+    assert_eq!(remote.calls().len(), 1);
+    assert_eq!(rt.questions_for(&app.thread, &owner).await.unwrap(), []);
+    assert!(task.tool_outcomes(&owner).await.is_err());
+    app.finish(rt).await;
+}
+
+async fn approval_does_not_override_a_changed_gate(app: App) {
+    let blocked = Arc::new(AtomicBool::new(false));
+    let current = blocked.clone();
+    let rt = app
+        .builder(&app.store)
+        .gate(move |_, _| {
+            std::future::ready(if current.load(Ordering::SeqCst) {
+                PermissionDecision::deny("Policy changed")
+            } else {
+                PermissionDecision::Open
+            })
+        })
+        .build()
+        .await
+        .unwrap();
+    app.script("mail", [send("review"), Reply::text("Blocked")]);
+    let task = app.task(&rt, "policy", TaskOptions::new()).await;
+    let q = app.question(&task).await;
+    blocked.store(true, Ordering::SeqCst);
+    app.answer(&rt, Answer::approve(q.id)).await;
+    completed(&task).await;
+    assert!(app.sent().is_empty());
+    let outcomes = task.tool_outcomes(&app.user).await.unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].status, ToolCallStatus::Denied);
+    assert_eq!(outcomes[0].reason, Some(ToolOutcomeReason::RecheckFailed));
+    app.finish(rt).await;
+}
+
+async fn closed_thread_declines_an_answer_without_running(app: App) {
+    let rt = app.builder(&app.store).build().await.unwrap();
+    app.script("mail", [send("private")]);
+    let task = app.task(&rt, "private", TaskOptions::new()).await;
+    let q = app.question(&task).await;
+    rt.archive_thread(&app.thread).await.unwrap();
+    assert_eq!(
+        rt.answer(&app.thread, [Answer::approve(&q.id)], &app.user)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::ThreadArchived
+    );
+    rt.delete_thread(&app.thread).await.unwrap();
+    assert_eq!(
+        rt.answer(&app.thread, [Answer::approve(q.id)], &app.user)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::ThreadDeleted
+    );
+    rt.test_control().tick_sweep().await;
+    assert!(app.sent().is_empty());
+    rt.shutdown().await;
+    app.model.assert_done();
+}
+
+both!(
+    approval_does_not_override_a_changed_gate,
+    closed_thread_declines_an_answer_without_running,
+    grant_options,
+    remember_on_the_originating_thread,
+    view_before_answer,
+    account_owner_gets_only_the_question,
+);

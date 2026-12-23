@@ -1,0 +1,215 @@
+//! A resume answers a private question, but the conversation owns the wire
+//! request and the response. Never index a private answer as a public effect.
+use stonetread_core::{
+    ClosedQuestions, Error, ExecutionScope, InputOutcome, QuestionId, ResponseEnd,
+    ResponseRecorded, Result, RunId, RunRecord, RunRef, ThreadInput,
+};
+
+use super::{Receipt, ResponseInput, Writes, conflict, fingerprint};
+
+pub(crate) fn mixed_input() -> Error {
+    Error::invalid_argument("a delegated resume cannot include new messages or other results")
+}
+
+/// Compare the material as submitted, before filtering answers a concurrent
+/// request may have closed. This proof never contains raw arguments or answers.
+pub(super) fn proof(input: &ThreadInput) -> Result<Option<String>> {
+    let Some(run) = &input.delegated else {
+        return Ok(None);
+    };
+    run.scope.validate()?;
+    run.run_id.validate()?;
+    if run.scope.standalone_root().is_none()
+        || !input.tool_results.is_empty()
+        || !input.subagent_results.is_empty()
+    {
+        return Err(mixed_input());
+    }
+    Ok(input.submission.as_ref().map(|s| {
+        fingerprint(serde_json::json!([
+            run,
+            s.user_ids,
+            s.question_replies,
+            s.answers,
+            s.tools,
+            s.last_tool,
+            input.messages,
+            input.client_tools,
+        ]))
+    }))
+}
+
+impl ResponseInput {
+    /// This lookup precedes all pending-status checks. A confirmed replay only
+    /// follows the original parent and does not schedule a second private turn.
+    pub(crate) fn delegated_replay(&self, existing: Receipt) -> Result<ResponseRecorded> {
+        let (_, offered) = self.tracked.as_ref().ok_or_else(conflict)?;
+        let empty = InputOutcome::default();
+        let proposed = Receipt::new(&self.request, &empty, None, Some(offered));
+        let receipt = existing.replay(&proposed, offered, &[])?;
+        // An account owner who is not the requester only receives an ACK.
+        // Keep that decision on replay even when the parent has since finished.
+        Ok(ResponseRecorded {
+            request_runs: receipt.runs,
+            input: empty,
+            response_run: None,
+        })
+    }
+
+    /// A thread and child are always locked in that order. Only the answers
+    /// cross scopes. Echoes have been verified in the parent's journal.
+    pub(crate) fn child_input(
+        &self,
+        mut input: ThreadInput,
+        child: &RunRef,
+    ) -> Result<ThreadInput> {
+        if let Some((_, offered)) = &self.tracked {
+            if let Some(id) = offered.all.answers.keys().find(|id| {
+                !input
+                    .answers
+                    .iter()
+                    .any(|a| a.question_id.as_str() == id.as_str())
+            }) {
+                return Err(Error::question_not_pending(&QuestionId::from(id.clone())));
+            }
+            if input.answers.len() != offered.all.answers.len()
+                || input.answers.iter().any(|a| {
+                    offered.all.answers.get(a.question_id.as_str())
+                        != Some(&fingerprint(a.to_stored()))
+                })
+            {
+                return Err(conflict());
+            }
+        }
+        if input.answers.is_empty() {
+            return Err(Error::invalid_argument(
+                "a delegated response needs an answer",
+            ));
+        }
+        input.scope = child.scope.clone();
+        input.closed = ClosedQuestions::Fail;
+        input.client_tools = None;
+        input.messages.clear();
+        input.question_messages.clear();
+        Ok(input)
+    }
+
+    /// A different approver may answer the card but must not acquire its
+    /// requester's conversation output by following this response.
+    pub(crate) fn response_target(&self, run: Option<&RunRecord>) -> Result<Option<RunId>> {
+        let run = run
+            .filter(|run| run.scope == self.request.scope && run.agent == self.request.agent)
+            .ok_or_else(|| Error::invalid_argument("wrong agent or thread for delegated resume"))?;
+        Ok((run.requested_by == self.request.requested_by).then(|| run.run_id.clone()))
+    }
+
+    pub(crate) fn delegated_record(
+        &self,
+        mut input: InputOutcome,
+        parent: Option<RunId>,
+        last_message_seq: u64,
+    ) -> (ResponseRecorded, Option<Writes>) {
+        let request_runs: Vec<_> = parent.iter().cloned().collect();
+        let writes = self.tracked.as_ref().map(|(key, offered)| {
+            let mut receipt = Receipt::new(&self.request, &input, None, Some(offered));
+            receipt.runs.clone_from(&request_runs);
+            Writes {
+                key: key.clone(),
+                effects: Vec::new(),
+                receipt,
+                resume_parent: parent,
+            }
+        });
+        input.last_message_seq = last_message_seq;
+        (
+            ResponseRecorded {
+                request_runs,
+                input,
+                response_run: None,
+            },
+            writes,
+        )
+    }
+}
+
+impl Receipt {
+    /// Queued input can be blocked by an earlier run not listed in this
+    /// request's targets. It must still have the same agent and requester.
+    pub(crate) fn check_end_owner(&self, parent: Option<&RunRecord>) -> Result<()> {
+        if self.runs.is_empty()
+            || !parent.is_some_and(|p| {
+                p.agent == self.agent
+                    && p.requested_by
+                        .as_ref()
+                        .is_some_and(|by| by.id() == self.author)
+            })
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_end(scope: &ExecutionScope, request: &RunId, end: &ResponseEnd) -> Result<()> {
+    scope.validate_conversation()?;
+    request.validate()?;
+    end.parent.validate()?;
+    if let Some(child) = &end.child {
+        child.scope.validate()?;
+        child.run_id.validate()?;
+        if child.scope.standalone_root().is_none() {
+            return Err(Error::invalid_argument("a child must have a private scope"));
+        }
+    }
+    end.interrupts.iter().try_for_each(QuestionId::validate)
+}
+
+/// Called under the conversation lock. Returning the stored value rather than
+/// blindly replacing it is what makes simultaneous readers converge.
+pub(crate) fn bind_end(
+    receipt: &mut Receipt,
+    through: u64,
+    end: ResponseEnd,
+) -> Result<ResponseEnd> {
+    let boundary = receipt.boundary.as_mut().ok_or_else(conflict)?;
+    if let Some(first) = &boundary.end {
+        return Ok(first.clone());
+    }
+    if end.through_seq > through {
+        return Err(Error::invalid_argument("response ends past the event head"));
+    }
+    boundary.end = Some(end.clone());
+    Ok(end)
+}
+
+/// A viewer may have raced another device's answer. Re-examine only the
+/// selected run's current open IDs while both journals are locked. A stale
+/// candidate must not turn a fresh request into a replay of a closed card.
+pub(crate) fn check_pending<'a>(
+    child: &RunRef,
+    end: &ResponseEnd,
+    now: time::UtcDateTime,
+    questions: impl Iterator<Item = &'a stonetread_core::QuestionRecord>,
+) -> Result<()> {
+    let pending = questions
+        .filter(|q| {
+            q.run_id == child.run_id
+                && q.status == stonetread_core::QuestionStatus::Pending
+                && q.gates_call
+                && q.is_interrupt()
+                && q.expires_at.is_none_or(|at| at > now)
+        })
+        .map(|q| &q.question_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    if pending.is_empty() || end.interrupts.iter().any(|id| !pending.contains(id)) {
+        return Err(not_waiting());
+    }
+    Ok(())
+}
+
+pub(crate) fn not_waiting() -> Error {
+    Error::new(
+        stonetread_core::ErrorCode::QuestionNotPending,
+        "the delegated run is no longer waiting for this answer",
+    )
+}

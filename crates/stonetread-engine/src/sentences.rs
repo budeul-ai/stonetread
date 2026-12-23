@@ -283,7 +283,16 @@ pub(crate) const STOPPED_NO_QUESTION: &str = "the run was stopped, so no questio
 // ---- 6.8 Sub-agents (subagents.md) ----
 
 /// The `delegate_task` tool's description, before the list of the agents it may name.
-pub(crate) const DELEGATE_DESCRIPTION: &str = "Hand one self-contained task to another agent and get its final answer back as this call's result. The agent may receive only `task`, so include the facts, file names and requirements it needs. Tasks that do not depend on each other can be handed out at once: call this tool several times in one response and they run side by side. Do it yourself when the very next step depends on the answer at once, and when the work needs a person's approval. The agents you can hand a task to:";
+pub(crate) fn delegate_description(can_ask: bool) -> String {
+    let approval = if can_ask {
+        "when you have the tool yourself and the work needs a person's approval"
+    } else {
+        "when the work needs a person's approval"
+    };
+    format!(
+        "Hand one self-contained task to another agent and get its final answer back as this call's result. The agent may receive only `task`, so include the facts, file names and requirements it needs. Tasks that do not depend on each other can be handed out at once: call this tool several times in one response and they run side by side. Do it yourself when the very next step depends on the answer at once, and {approval}. The agents you can hand a task to:"
+    )
+}
 
 /// One line of the `delegate_task` tool's list.
 pub(crate) fn delegate_line(agent: &str, description: &str) -> String {

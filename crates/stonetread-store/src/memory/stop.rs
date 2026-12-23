@@ -72,7 +72,9 @@ pub(super) fn cancel(
                     .run(&root.run_id)
                     .is_some_and(|r| r.request.team.is_some()) =>
             {
-                cancel_run(tx, &root.run_id, &mut outcome, &mut news)?;
+                for id in stopped_with(tx, &root.run_id) {
+                    cancel_run(tx, &id, &mut outcome, &mut news)?;
+                }
             }
             CancelTarget::Run(_) | CancelTarget::Thread(_) => {
                 let runs: Vec<_> = tx
@@ -166,6 +168,19 @@ pub(super) fn expire_question(
     plan: EventPlan<'_>,
 ) -> Result<Option<ExpiredQuestion>> {
     known(world, scope)?;
+    if let Some(journal) = world.scopes.get(scope)
+        && let Some(owner) = &journal.rows.parent
+        && let Some(question) = journal.rows.question(question_id)
+        && question.status == QuestionStatus::Pending
+        && question.expires_at.is_some_and(|at| at <= now)
+        && let Some(run) = journal.rows.run(&question.run_id)
+        && (super::request::refuse_closed(world, owner).is_err()
+            || !super::input::still_waiting(world, now, run))
+    {
+        let target = CancelTarget::Run(run.run_ref());
+        cancel(world, now, &target, client_tool_timeout, plan)?;
+        return Ok(None);
+    }
     world.transact(scope, now, |tx| {
         let interrupts_before = tx.rows.interrupt_count();
         let Some(expired) = expire_due(tx, question_id)? else {
@@ -262,6 +277,57 @@ pub(super) fn expire_due(
     }))
 }
 
+/// An answer can reserve its carrier just before archive/delete wins the
+/// conversation lock. Close both the questions and their already approved
+/// calls here, even if the worker crashes before cancelling private tasks.
+/// Keep the private journal's notifications out of the conversation.
+fn close_with_approvals(
+    world: &mut World,
+    now: UtcDateTime,
+    scope: &ExecutionScope,
+    plan: EventPlan<'_>,
+    close: impl FnOnce(&mut Tx<'_>) -> Result<CancelOutcome>,
+) -> Result<CancelOutcome> {
+    let (outcome, parent) = world.stage(scope, now, close)?;
+    let mut staged = Vec::new();
+    for child in children(world, scope) {
+        let rows = &world.scopes[&child].rows;
+        if rows.standalone_purged
+            || !(rows.interrupt_count() > 0
+                || rows
+                    .tool_calls
+                    .iter()
+                    .any(|call| call.status == ToolCallStatus::Approved)
+                || rows
+                    .runs
+                    .iter()
+                    .any(|row| row.run.status == RunStatus::Queued && row.run.continues.is_some()))
+        {
+            continue;
+        }
+        let ((), changes) = world.stage(&child, now, |tx| {
+            let mut stopped = empty_outcome();
+            let mut news = Vec::new();
+            let runs: Vec<_> = tx
+                .rows
+                .runs
+                .iter()
+                .map(|row| row.run.run_id.clone())
+                .collect();
+            for id in runs {
+                cancel_run(tx, &id, &mut stopped, &mut news)?;
+            }
+            tx.tell(plan, news)
+        })?;
+        staged.push((child, changes));
+    }
+    world.commit(scope, parent);
+    for (child, changes) in staged {
+        world.commit(&child, changes);
+    }
+    Ok(outcome)
+}
+
 pub(super) fn archive_thread(
     world: &mut World,
     now: UtcDateTime,
@@ -276,7 +342,7 @@ pub(super) fn archive_thread(
     {
         return Err(Error::thread_not_found(scope));
     }
-    world.transact(scope, now, |tx| {
+    close_with_approvals(world, now, scope, plan, |tx| {
         if let Some(conversation) = tx.rows.conversation.as_mut() {
             conversation.archived_at.get_or_insert(now);
         }
@@ -362,7 +428,7 @@ pub(super) fn delete_thread(
     plan: EventPlan<'_>,
 ) -> Result<CancelOutcome> {
     known(world, scope)?;
-    world.transact(scope, now, |tx| {
+    close_with_approvals(world, now, scope, plan, |tx| {
         let mut outcome = empty_outcome();
         let Some(conversation) = tx.rows.conversation.as_mut() else {
             return Err(Error::thread_not_found(scope));

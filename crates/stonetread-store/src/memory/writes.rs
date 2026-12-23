@@ -298,6 +298,16 @@ pub(super) fn start_tool_calls(
     fence: Fence,
     calls: Vec<ToolCallStart>,
 ) -> Result<Fenced<Vec<ToolCallStarted>>> {
+    let stopped = crate::checks::needs_owner_check(run, &calls)
+        && world.scopes.get(&run.scope).is_some_and(|journal| {
+            journal.rows.parent.as_ref().is_some_and(|owner| {
+                super::request::refuse_closed(world, owner).is_err()
+                    || journal.rows.run(&run.run_id).is_none_or(|record| {
+                        record.cancel_requested_at.is_some()
+                            || !super::input::still_waiting(world, now, record)
+                    })
+            })
+        });
     fenced(world, now, run, fence, |tx, _| {
         let mut started = Vec::new();
         for start in calls {
@@ -308,7 +318,7 @@ pub(super) fn start_tool_calls(
                     format!("tool call `{}` is not in the thread", start.tool_call_id),
                 ));
             };
-            started.push(start_call(call, start, grant_live, now));
+            started.push(start_call(call, start, grant_live, now, stopped));
         }
         Ok(started)
     })
@@ -320,7 +330,18 @@ fn start_call(
     start: ToolCallStart,
     grant_live: bool,
     now: UtcDateTime,
+    stopped: bool,
 ) -> ToolCallStarted {
+    if stopped {
+        if matches!(
+            call.status,
+            ToolCallStatus::Pending | ToolCallStatus::Approved
+        ) {
+            call.status = ToolCallStatus::Cancelled;
+            call.finished_at = Some(now);
+        }
+        return ToolCallStarted::WrongStatus(call.status);
+    }
     let from_status = if start.retry {
         matches!(
             call.status,
@@ -660,6 +681,21 @@ fn finish_subagents(
     Ok(news)
 }
 
+/// F1: cancel only those calls still waiting on an interrupt dropped by a stop.
+fn cancel_waiting_calls(tx: &mut Tx<'_>, dropped: &[stonetread_core::ToolCallId]) {
+    for call in &mut tx.rows.tool_calls {
+        if dropped.contains(&call.tool_call_id)
+            && matches!(
+                call.status,
+                ToolCallStatus::Pending | ToolCallStatus::Unknown
+            )
+        {
+            call.status = ToolCallStatus::Cancelled;
+            call.finished_at = Some(tx.now);
+        }
+    }
+}
+
 pub(super) fn finish_run(
     world: &mut World,
     now: UtcDateTime,
@@ -668,9 +704,14 @@ pub(super) fn finish_run(
     finish: RunFinish,
     plan: EventPlan<'_>,
 ) -> Result<Fenced<RunFinished>> {
+    let parent_closed = world
+        .scopes
+        .get(&run.scope)
+        .and_then(|journal| journal.rows.parent.as_ref())
+        .is_some_and(|owner| super::request::refuse_closed(world, owner).is_err());
     fenced_as(world, now, run, fence, true, |tx, record| {
         let mut finish = finish;
-        let dropped = crate::finish::stopped(&mut finish, &record);
+        let dropped = crate::finish::stopped(&mut finish, &record, parent_closed);
         let run_id = record.run_id.clone();
         let first_written = tx.append_events(Some(&run_id), finish.events);
         for message in finish.messages {
@@ -679,19 +720,8 @@ pub(super) fn finish_run(
         for update in finish.tool_call_updates {
             update_call(tx, &run_id, update)?;
         }
-        // F1: the calls the dropped questions named, while they wait, are cancelled.
         let now = tx.now;
-        for call in &mut tx.rows.tool_calls {
-            if dropped.contains(&call.tool_call_id)
-                && matches!(
-                    call.status,
-                    ToolCallStatus::Pending | ToolCallStatus::Unknown
-                )
-            {
-                call.status = ToolCallStatus::Cancelled;
-                call.finished_at = Some(now);
-            }
-        }
+        cancel_waiting_calls(tx, &dropped);
         add_questions(tx, &record, finish.questions, finish.client_tool_timeout)?;
         if tx
             .rows

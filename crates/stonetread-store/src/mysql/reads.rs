@@ -602,6 +602,34 @@ fn calls_statement(query: &ToolCallQuery) -> (String, Vec<Bind>) {
     (sql, binds)
 }
 
+/// Read the private journals admitted under this parent. Both pending status
+/// and exact question keys have indexes starting with the execution scope.
+pub(super) async fn delegated_questions(
+    store: &MysqlStore,
+    thread: &stonetread_core::ThreadId,
+    ids: &[stonetread_core::QuestionId],
+) -> Res<Vec<QuestionRecord>> {
+    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+        "SELECT {QUESTION_COLUMNS} FROM st_execution_scopes p \
+         JOIN st_execution_scopes t ON t.parent_scope_id = p.id \
+         JOIN st_questions q ON q.scope_id = t.id \
+         WHERE p.deleted_at IS NULL AND t.deleted_at IS NULL \
+         AND q.blocking = 1 AND q.gates_call = 1 AND p.scope_key = "
+    ));
+    sql.push_bind(ExecutionScope::from(thread).storage_key().into_owned());
+    if ids.is_empty() {
+        sql.push(" AND q.status = 'pending'");
+    } else {
+        sql.push(" AND q.question_key IN (");
+        bind_text_list(&mut sql, ids.iter().map(ToString::to_string).collect());
+        sql.push(")");
+    }
+    let found = sql.build().fetch_all(&store.pool).await?;
+    let mut questions = found.iter().map(rows::question).collect::<Res<Vec<_>>>()?;
+    questions.retain(|q| crate::checks::delegated_question(q, thread));
+    Ok(questions)
+}
+
 /// RD3: in the order they were made.
 pub(super) async fn questions(
     store: &MysqlStore,

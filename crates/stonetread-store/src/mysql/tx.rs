@@ -168,6 +168,7 @@ fn waits_of((pending, for_input): (i64, i64)) -> crate::dispatch::Waits {
 pub(super) struct ScopeRow {
     pub(super) id: u64,
     pub(super) key: ExecutionScope,
+    pub(super) parent_id: Option<u64>,
     pub(super) last_message_seq: u64,
     pub(super) last_event_seq: u64,
     pub(super) running_run_id: Option<u64>,
@@ -192,6 +193,7 @@ fn scope_row(row: &MySqlRow) -> Res<ScopeRow> {
     Ok(ScopeRow {
         id: row.try_get("id")?,
         key: ExecutionScope::from_storage_key(row.try_get("scope_key")?),
+        parent_id: row.try_get("parent_scope_id")?,
         last_message_seq: row.try_get("last_message_seq")?,
         last_event_seq: row.try_get("last_event_seq")?,
         running_run_id: row.try_get("running_run_id")?,
@@ -204,7 +206,7 @@ fn scope_row(row: &MySqlRow) -> Res<ScopeRow> {
     })
 }
 
-const LOCK_SCOPE: &str = "SELECT id, scope_key, last_message_seq, last_event_seq, running_run_id, \
+const LOCK_SCOPE: &str = "SELECT id, scope_key, parent_scope_id, last_message_seq, last_event_seq, running_run_id, \
      archived_at, deleted_at FROM st_execution_scopes WHERE scope_key = ? FOR UPDATE";
 
 /// The store's clock read in a transaction: the database's UTC time plus the offset (T1, T2).
@@ -222,6 +224,54 @@ impl Tx {
     pub(super) async fn scope(store: &MysqlStore, scope: &ExecutionScope) -> Res<Option<Self>> {
         let conn = store.pool.begin().await?;
         Self::scope_in(store, conn, scope).await
+    }
+
+    /// Starting, answering and expiring all serialize with the owning conversation's
+    /// archive/delete. Only lock the parent in this first read. The private journal
+    /// itself is locked second, just as in admission and purge.
+    pub(super) async fn linked_scope(
+        store: &MysqlStore,
+        key: &ExecutionScope,
+    ) -> Res<Option<Self>> {
+        if key.standalone_root().is_none() {
+            return Self::scope(store, key).await;
+        }
+        let mut conn = store.pool.begin().await?;
+        let owner: Option<(u64, bool, bool)> = sqlx::query_as(
+            "SELECT p.id, p.archived_at IS NOT NULL, p.deleted_at IS NOT NULL \
+             FROM st_execution_scopes t JOIN st_execution_scopes p ON p.id = t.parent_scope_id \
+             WHERE t.scope_key = ? FOR SHARE OF p",
+        )
+        .bind(key.storage_key())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(mut tx) = Self::scope_in(store, conn, key).await? else {
+            return Ok(None);
+        };
+        if tx.scope.parent_id != owner.map(|row| row.0) {
+            tx.abandon().await?;
+            return Err(Error::store("the private journal owner changed").into());
+        }
+        if let Some((_, archived, deleted)) = owner {
+            tx.scope.archived |= archived;
+            tx.scope.deleted |= deleted;
+        }
+        Ok(Some(tx))
+    }
+
+    /// Lock a previously admitted private journal in a response transaction
+    /// which already owns its conversation. Never create a journal from an answer.
+    pub(super) async fn lock_child(&mut self, key: &ExecutionScope) -> Res<ScopeRow> {
+        let found = sqlx::query(LOCK_SCOPE)
+            .bind(key.storage_key())
+            .fetch_optional(&mut *self.conn)
+            .await?;
+        found
+            .as_ref()
+            .map(scope_row)
+            .transpose()?
+            .filter(|scope| scope.parent_id == Some(self.scope.id))
+            .ok_or_else(|| Error::invalid_argument("unknown delegated run").into())
     }
 
     /// As [`scope`](Self::scope), in a transaction that has taken no lock yet.
@@ -367,9 +417,30 @@ impl Tx {
     /// D2: the sub-agents' scopes linked to this scope, locked after it, oldest first.
     pub(super) async fn lock_children(&mut self) -> Res<Vec<ScopeRow>> {
         let rows = sqlx::query(
-            "SELECT id, scope_key, last_message_seq, last_event_seq, running_run_id, \
+            "SELECT id, scope_key, parent_scope_id, last_message_seq, last_event_seq, running_run_id, \
              archived_at, deleted_at FROM st_execution_scopes FORCE INDEX (ix_scopes_parent) \
              WHERE parent_scope_id = ? ORDER BY id FOR UPDATE",
+        )
+        .bind(self.scope.id)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        rows.iter().map(scope_row).collect()
+    }
+
+    /// An archive or delete touches only private scopes with an open
+    /// approval, an approved call or a queued continuation. Its exclusive
+    /// owner lock excludes competing answers, expiries and child finishes.
+    pub(super) async fn lock_approval_children(&mut self) -> Res<Vec<ScopeRow>> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.scope_key, s.parent_scope_id, s.last_message_seq, s.last_event_seq, \
+             s.running_run_id, s.archived_at, s.deleted_at \
+             FROM st_execution_scopes s FORCE INDEX (ix_scopes_parent) \
+             WHERE s.parent_scope_id = ? AND s.deleted_at IS NULL AND ( \
+               EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id=s.id AND q.status='pending' \
+                       AND q.blocking=1 AND q.kind IN ('approval','input','retry')) \
+               OR EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.scope_id=s.id AND c.status='approved') \
+               OR EXISTS (SELECT 1 FROM st_runs r WHERE r.scope_id=s.id AND r.status='queued' \
+                          AND r.continues_run_id IS NOT NULL)) ORDER BY s.id FOR UPDATE OF s",
         )
         .bind(self.scope.id)
         .fetch_all(&mut *self.conn)
@@ -1149,6 +1220,25 @@ impl Tx {
 
     // ---- stopping ----
 
+    /// A partial answer has already queued a continuation. Only the final
+    /// child without a continuation owes a delivery when cancelled.
+    async fn waiting_child(&mut self, run: &RunRow) -> Res<bool> {
+        if run.run.status != RunStatus::Interrupted || self.scope.parent_id.is_none() {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM st_runs r WHERE r.id = ? \
+               AND JSON_CONTAINS_PATH(r.request, 'one', '$.subagent_parent') \
+               AND EXISTS(SELECT 1 FROM st_questions q WHERE q.run_id=r.id \
+                          AND q.status='pending' AND q.blocking=1) \
+               AND NOT EXISTS(SELECT 1 FROM st_runs c WHERE c.scope_id=r.scope_id \
+                              AND c.continues_run_id=r.id))",
+        )
+        .bind(run.id)
+        .fetch_one(&mut *self.conn)
+        .await?)
+    }
+
     /// X1 for one run: a running run gets `cancel_requested_at`, a queued run is cancelled, any
     /// other keeps its status; its pending questions are cancelled, and so are its calls and the
     /// calls of the blocking questions it closes that wait for a person, the client or a
@@ -1176,7 +1266,7 @@ impl Tx {
                 .await?;
                 outcome.requested.push(run_ref);
             }
-            RunStatus::Queued => {
+            status if status == RunStatus::Queued || self.waiting_child(run).await? => {
                 sqlx::query(
                     "UPDATE st_runs SET status = 'cancelled', finished_at = ? WHERE id = ?",
                 )
@@ -1184,10 +1274,10 @@ impl Tx {
                 .bind(run.id)
                 .execute(&mut *self.conn)
                 .await?;
-                // X1: a queued child has no finish to write the delivery for its parent.
+                // X1: a stopped child has no later finish to write the delivery for its parent.
                 // The lean row read for this stop omits the request. Check its sub-agent
                 // marker in storage: asynchronous team tasks also have a parent scope.
-                if run_ref.is_standalone_root() {
+                if self.scope.parent_id.is_some() {
                     sqlx::query(
                         "INSERT INTO st_observer_outbox (run_id, observer, next_attempt_at, created_at) \
                          SELECT id, ?, ?, ? FROM st_runs WHERE id = ? \

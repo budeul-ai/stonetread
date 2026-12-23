@@ -47,32 +47,28 @@ fn signed() -> Value {
 
 /// An approval with everything an approval can carry (output.md "승인 질문이 싣는 것").
 fn approval() -> PendingQuestion {
-    PendingQuestion {
-        id: "call-1".into(),
-        kind: QuestionKind::Approval,
-        blocking: true,
-        gates_call: true,
-        agent: "assistant".into(),
-        run_id: "r-0".into(),
-        requested_by: Some(Author::new("user:1").name("민수")),
-        message: "메일을 보낼까요?".into(),
-        choices: Vec::new(),
-        response_schema: None,
-        tool: Some("gmail__send".into()),
-        arguments: Some(r#"{"to":"a@b.c"}"#.into()),
-        tool_call_id: Some("call-1".into()),
-        toolset: Some("gmail".into()),
-        account: Some("work".into()),
-        account_owner: Some(Author::new("user:2").name("지영")),
-        remember: Some(
-            RememberOffer::new("gmail.send")
-                .upto(stonetread_core::Remember::Always)
-                .any_requester()
-                .expires_in(Duration::from_hours(1)),
-        ),
-        expires_at: Some(time::macros::utc_datetime!(2026-11-16 10:00)),
-        subagent: None,
-    }
+    let mut q = PendingQuestion::new(
+        "call-1".into(),
+        QuestionKind::Approval,
+        "assistant".into(),
+        "r-0".into(),
+    );
+    q.requested_by = Some(Author::new("user:1").name("민수"));
+    q.message = "메일을 보낼까요?".into();
+    q.tool = Some("gmail__send".into());
+    q.arguments = Some(r#"{"to":"a@b.c"}"#.into());
+    q.tool_call_id = Some("call-1".into());
+    q.toolset = Some("gmail".into());
+    q.account = Some("work".into());
+    q.account_owner = Some(Author::new("user:2").name("지영"));
+    q.remember = Some(
+        RememberOffer::new("gmail.send")
+            .upto(stonetread_core::Remember::Always)
+            .any_requester()
+            .expires_in(Duration::from_hours(1)),
+    );
+    q.expires_at = Some(time::macros::utc_datetime!(2026-11-16 10:00));
+    q
 }
 
 fn approval_json() -> Value {
@@ -97,27 +93,16 @@ fn approval_json() -> Value {
 }
 
 fn card_question() -> PendingQuestion {
-    PendingQuestion {
-        id: "call-7:q1".into(),
-        kind: QuestionKind::Input,
-        blocking: false,
-        gates_call: false,
-        agent: "planner".into(),
-        run_id: "r-3".into(),
-        requested_by: Some(Author::new("user:1").name("민수")),
-        message: "어느 날로 할까요?".into(),
-        choices: vec!["월".into(), "화".into()],
-        response_schema: None,
-        tool: None,
-        arguments: None,
-        tool_call_id: None,
-        toolset: None,
-        account: None,
-        account_owner: None,
-        remember: None,
-        expires_at: None,
-        subagent: None,
-    }
+    let mut q = PendingQuestion::new(
+        "call-7:q1".into(),
+        QuestionKind::Input,
+        "planner".into(),
+        "r-3".into(),
+    );
+    q.requested_by = Some(Author::new("user:1").name("민수"));
+    q.message = "어느 날로 할까요?".into();
+    q.choices = vec!["월".into(), "화".into()];
+    q
 }
 
 // ---- run_event, one row each ----
