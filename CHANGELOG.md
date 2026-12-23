@@ -17,6 +17,7 @@
 - Explicit provider prefixes and repeated resolver registrations are now checked. Add the provider prefix to model IDs that contain a colon.
 - Rust and Python can admit a public question and its independent task together with `start_task_for_message`. A task can inherit recent public conversation text and share its completed answer automatically or after review.
 - Use `wait_tasks` to read terminal snapshots in input order, or `wait_for` to submit a conversation run after the selected tasks succeed. [Task and run examples](docs/design/task-and-run.md)
+- Follow one independent task across turns in Rust and Python with `subscribe_task`. Resume after the last applied event without exposing the private journal to conversation subscribers. [Examples](docs/design/collaboration.md#task-events)
 - Tools on a linked root task can read the verified source message ID and sequence from `task_source`. Shared task messages stay out of unrelated AG-UI response streams.
 
 ## 0.1.0

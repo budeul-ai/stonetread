@@ -649,6 +649,33 @@ impl Runtime {
         self.inner.subscriptions.subscribe(&scope, at).await
     }
 
+    /// Follow the private events of **one** independent task across turns. The application
+    /// authenticates `by` and checks access to the conversation. Unknown tasks and tasks of
+    /// another requester both give `INVALID_ARGUMENT`. Requires requester-scoped usage reads.
+    ///
+    /// `beginning()` and `join()` replay the retained journal. Resume with `after(seq)` from
+    /// the same task. A stale or future cursor is rejected. No catch-up frames are synthesized.
+    /// Even with `until_idle()`, the stream follows a waiting task until it is terminal and
+    /// its last run has settled. Use [`Self::task_usage`] or [`Self::watch_tasks`] for status.
+    ///
+    /// Keep the private frames inside the trusted application. They may include
+    /// tool payloads and reasoning, and do not have conversation `RUN_STARTED`/`RUN_FINISHED`
+    /// wrappers. Project only permitted content before showing it. Dropping the subscription
+    /// does not cancel the task.
+    pub async fn subscribe_task(
+        &self,
+        thread: &ThreadId,
+        task_id: &str,
+        by: &Author,
+        at: Subscribe,
+    ) -> Result<Subscription> {
+        self.open()?;
+        self.inner
+            .subscriptions
+            .subscribe_task(thread, task_id, by, at)
+            .await
+    }
+
     /// One agent answers one AG-UI request: stores the request as [`receive`](Self::receive)
     /// does, starts a run of `agent` when the request brought a new message of the person, and
     /// returns the thread's events for the response. `agui::sse(events)` puts them on an SSE

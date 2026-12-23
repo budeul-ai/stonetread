@@ -1313,3 +1313,11 @@ rust = "crates/stonetread/tests/definitions.rs::published_agent_accepts_tasks_by
 [[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_task_leads_require_one_resolver_and_a_unique_key"
 rust = "crates/stonetread/tests/definitions.rs::task_leads_require_one_resolver_and_a_unique_key"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_private_replay_and_steering"
+rust = "crates/stonetread/tests/task_events.rs::private_replay_and_steering"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_private_replay_and_steering_mysql"
+rust = "crates/stonetread/tests/task_events.rs::private_replay_and_steering_mysql"
