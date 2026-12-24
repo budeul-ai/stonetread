@@ -134,9 +134,16 @@ cargo run -- reject
 
 </details>
 
+## Add task leads at runtime
+
+With an agent source or resolver, use [`task_lead_policy`](https://budeul-ai.github.io/stonetread/design/task-and-run/#task-lead-policy)
+to authorize each independent task for an agent added after startup. The callback
+receives the thread, agent key and requester. Return collaboration limits to allow
+the request. Fixed agents and explicit task leads keep their existing settings.
+
 ## Approve delegated work
 
-In 0.3.0, enable `delegated_approvals` on the runtime to let an independent task or a
+Enable `delegated_approvals` on the runtime to let an independent task or a
 subagent ask for approval. Both SDKs default to off. A task can reuse grants from the
 originating conversation only when you also opt in with `reuse_thread_grants`.
 

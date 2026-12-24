@@ -48,7 +48,7 @@ impl std::fmt::Debug for Engine {
 /// What every part of the engine shares.
 pub(crate) struct Inner {
     pub(crate) delegated_approvals: bool,
-    pub(crate) collaborators: HashMap<AgentKey, stonetread_core::Collaboration>,
+    pub(crate) collaborators: crate::team::Leads,
     pub(crate) team_scheduler: crate::team::Scheduler,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) translator: Arc<dyn EventTranslator>,
@@ -150,6 +150,7 @@ pub struct EngineBuilder {
     providers: Vec<Arc<dyn ModelProvider>>,
     agents: Vec<Agent>,
     task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
+    task_lead_policy: Option<Arc<crate::TaskLeadPolicyFn>>,
     resolver: Option<Arc<dyn AgentResolver>>,
     gate: Option<Arc<AppGateFn>>,
     data: DataMap,
@@ -248,6 +249,12 @@ impl EngineBuilder {
         policy: stonetread_core::Collaboration,
     ) -> Self {
         self.task_leads.push((key.into(), policy));
+        self
+    }
+
+    /// Fallback admission for explicit task requests to unregistered, resolved keys.
+    pub fn task_lead_policy(mut self, policy: Arc<crate::TaskLeadPolicyFn>) -> Self {
+        self.task_lead_policy = Some(policy);
         self
     }
 
@@ -396,9 +403,11 @@ impl EngineBuilder {
                 "this store does not support delegated approvals",
             ));
         }
-        if !self.task_leads.is_empty() && self.resolver.is_none() {
+        if (!self.task_leads.is_empty() || self.task_lead_policy.is_some())
+            && self.resolver.is_none()
+        {
             return Err(Error::invalid_argument(
-                "task_lead requires an agent source or resolver",
+                "task_lead and task_lead_policy require an agent source or resolver",
             ));
         }
         Ok(())
@@ -417,7 +426,8 @@ impl EngineBuilder {
             .ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
         let agents = self.agents;
         let settings = self.settings;
-        let collaborators = crate::team::policies(&agents, self.task_leads)?;
+        let collaborators =
+            crate::team::Leads::new(&agents, self.task_leads, self.task_lead_policy)?;
         let body = match self.body {
             Some(body) => body,
             None => Self::agent_loop(
@@ -672,6 +682,7 @@ impl Engine {
             providers: Vec::new(),
             agents: Vec::new(),
             task_leads: Vec::new(),
+            task_lead_policy: None,
             resolver: None,
             gate: None,
             data: DataMap::new(),

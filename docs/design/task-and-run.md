@@ -67,11 +67,47 @@
 
 질문과 공개 답변이 모두 모델의 현재 입력에 있으면 답변 앞에 `(reply to [user:sam])`처럼 원래 질문자를 표시한다. 두 사람이 같은 Agent에 질문하고 답변이 역순으로 끝나도 순서로 질문자를 추정할 필요가 없다. 표시 문구는 모델 입력에만 붙는다. 상속한 기록의 연결은 작업 안에서 새로 지정한 ID를 사용한다. 원문이 상속 범위를 벗어나면 해당 연결도 복사하지 않는다.
 
-파일·DB 정의나 resolver로 Agent를 만드는 경우 앱이 Rust의 `.task_lead("office", Collaboration::new())` 또는 Python의 `task_leads={"office": Collaboration()}`로 허용할 키를 등록한다. 매 실행에서 기존 정의와 권한을 확인한다. 코드로 등록한 Agent는 해당 Agent의 `collaboration`을 사용한다. 같은 키를 양쪽에 등록하면 시작 시 오류가 발생한다.
-
 새 공개 질문은 `start_task_for_message`로 제출한다. 사용자 메시지와 Task 예약이 같은 트랜잭션에서 저장된다. 메시지 ID가 요청 키이며 재전송할 때 원문, 메타데이터, 요청자, 대상과 옵션을 유지한다. 다른 호출이 먼저 메시지를 추가하면 새 순서에 맞춰 배경을 다시 읽는다. 이 API는 원문을 직접 연결하므로 `reply_to`를 따로 지정하지 않는다.
 
 기존에 저장한 질문에 답할 때는 `start_task_with` 또는 Python의 `start_task`에 `reply_to`를 지정한다. 재전송한 `append`의 반환값은 현재 대화의 마지막 순번일 수 있으므로 원래 메시지의 `seq`를 보관한다.
+
+### 독립 Task를 맡길 수 있는 Agent {#task-lead-policy}
+
+앱이 요청자를 인증하고 대화 접근권을 확인한다. 코드로 등록한 Agent는 해당 Agent의 `collaboration`을 사용한다. 파일·DB 정의나 resolver로 Agent를 만드는 경우 Rust의 `.task_lead("office", Collaboration::new())` 또는 Python의 `task_leads={"office": Collaboration()}`로 키를 등록한다. 같은 키를 양쪽에 등록하면 시작 시 오류가 발생한다.
+
+서버 시작 후 추가한 키에는 `task_lead_policy`를 쓸 수 있다. `agent_source` 또는 `agent_resolver`와 함께 등록한다. 다음 예제는 앱에서 관리하는 현재 허용 목록을 접수할 때마다 조회한다.
+
+**Rust**
+
+```rust
+let builder = Runtime::builder()
+    .agent_source(source)
+    .task_lead_policy(move |thread, key, by| {
+        let access = access.clone();
+        async move {
+            if !access.may_start(&thread, &key, &by).await? {
+                return Ok(None);
+            }
+            Ok(Some(Collaboration::new().max_tasks(1)))
+        }
+    });
+```
+
+**Python**
+
+```python
+async def task_lead_policy(thread: str, key: str, by: Author) -> Collaboration | None:
+    if await access.may_start(thread, key, by):
+        return Collaboration(max_tasks=1)
+    return None
+
+runtime = Runtime(store=store, model_providers=[model], agent_source=source,
+                  task_lead_policy=task_lead_policy)
+```
+
+- `start_task`, `start_task_with`, `start_task_for_message`로 제출한 미등록 키에만 호출한다. 고정 Agent와 `task_lead`의 설정은 그대로다. 모델이 호출하는 `start_task` 도구의 대상은 미리 등록해야 한다.
+- 기본값은 거부다. 허용할 때만 Rust는 `Ok(Some(Collaboration))`, Python은 `Collaboration`을 반환한다. 거부는 각각 `Ok(None)`, `None`이다. 거부, 조회 오류, 잘못된 한도, `hook_timeout` 초과 시 새 메시지와 Task를 저장하지 않는다.
+- 재전송도 권한을 확인한다. 같은 요청이면 기존 Task를 반환하며 최초 접수 때 저장한 한도를 유지한다. 복구 워커에도 정책을 등록한다. 이미 접수한 작업의 복구는 저장한 한도를 사용하므로 권한 회수 시 앱이 해당 작업을 취소하고 resolver와 도구에서 현재 권한을 확인한다.
 
 ### 두 질문을 보내고 결과 모으기
 

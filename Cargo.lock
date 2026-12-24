@@ -3038,7 +3038,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stonetread"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ag-ui",
  "anyhow",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-agui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ag-ui",
  "ag-ui-a2ui",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "hex",
@@ -3119,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "hex",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-macros"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3155,7 +3155,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-mcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "futures",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-model-provider"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-openai",
  "async-stream",
@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-py"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "http",
@@ -3218,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-store"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hex",
  "proptest",

@@ -1319,6 +1319,14 @@ python = "crates/stonetread-py/tests/test_definitions.py::test_published_agent_a
 rust = "crates/stonetread/tests/definitions.rs::published_agent_accepts_tasks_by_opt_in_and_retains_reply_links"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_task_lead_policy_checks_definitions_published_after_startup"
+rust = "crates/stonetread/tests/definitions.rs::task_lead_policy_checks_definitions_published_after_startup"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_task_lead_policy_rejects_invalid_returns_and_errors"
+rust = "crates/stonetread/tests/teams/leads.rs::policy_errors_admit_neither_message_nor_task"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_task_leads_require_one_resolver_and_a_unique_key"
 rust = "crates/stonetread/tests/definitions.rs::task_leads_require_one_resolver_and_a_unique_key"
 
