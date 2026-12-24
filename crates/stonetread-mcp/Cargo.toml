@@ -26,6 +26,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+# Keep the loopback TLS tests self-contained. The ephemeral CA and keys stay in memory.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 # In-process MCP 2026-07-28 servers for the tests.
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 # Whole runs through the engine (tests/through_the_engine*.rs).

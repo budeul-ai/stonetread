@@ -1,9 +1,16 @@
 //! `McpToolset`: the tools of an MCP server, reached over Streamable HTTP, as a StoneTread
 //! toolset (api.md "toolset"; skills-and-toolsets.md "toolset", "규칙", "MCP에서 쓰는 것").
 //!
-//! Uses MCP 2026-07-28 over Streamable HTTP. The framework fixes the tool list for each run
-//! and passes calls through the gates before this crate sends them. The application supplies
-//! credentials for each listing and call.
+//! To bind a user account, start with [`McpToolsetBuilder::for_account`]. For an operation
+//! authorized by the requesting account owner, see [`McpToolsetBuilder::call_once`]. Both
+//! use [`ProtocolRevision::Auto`] unless a revision is selected explicitly.
+//!
+//! The original builder defaults to MCP 2026-07-28. Select [`ProtocolRevision::V2025_11_25`] for
+//! stateless initialization or [`ProtocolRevision::Auto`] to negotiate with a verified legacy
+//! server before the first listing. The framework fixes the tool list for each run
+//! and checks its gates before dispatch. The application supplies credentials for each
+//! listing and call. [`McpToolset::call_raw`] runs one application-approved operation
+//! with a fresh listing, the same gate and a final application check.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -32,8 +39,9 @@
 //!
 //! # What is shared, and the limits
 //!
-//! - Clients and tool lists are process-wide. Every `McpToolset` with the same address, fixed
-//!   headers, account label and credential shares them; the credential counts as a keyed
+//! - For agent runs the client and list registries are process-wide. Reuse depends on the
+//!   address, fixed headers, client identity, protocol, trust root and retry settings.
+//!   The account and credential distinguish clients and private lists. A credential has a keyed
 //!   fingerprint that exists only in this process. A token refreshed every hour means a new
 //!   start and a new list read every hour. `.credentials(f)` needs `.account(label)`.
 //! - Concurrent requests for a missing list share a read when credential, chosen tools
@@ -44,14 +52,17 @@
 //! - One listing reads at most 1000 tools and 8 MiB of tool definitions (as JSON), over at most
 //!   100 pages; beyond that the list is unreadable (`TOOLSET_UNAVAILABLE`). Only what the
 //!   toolset offers is kept: the tools of `.tools([..])` the server lists, or its first 64.
-//! - The last list a credential read stands in only when the server did not answer. At most
+//! - With fixed revisions the last list may stand in when the server does not answer. At most
 //!   1000 fresh lists and 1000 last lists are kept (the oldest and the one used longest ago go
 //!   first), and a last list older than a day is dropped.
 //! - A client idle for 10 minutes is dropped, checked every minute; a failed start answers for
 //!   2 seconds for the calls queued behind it.
-//! - TLS checks certificates against the system's CA certificates. Without them (a slim Linux
-//!   image) `https://` servers are not reached, logged once, and `http://` servers work.
-//! - Everything is logged under the target `stonetread_mcp`; failures in detail at `debug`.
+//! - By default TLS uses the system root certificates. [`McpToolsetBuilder::tls_ca_pem`]
+//!   replaces them with a single root for a fixed HTTPS endpoint.
+//! - [`McpToolsetBuilder::retry_calls`] controls credential refresh and header negotiation.
+//!   Auto never retries a tool call. Its listings are private and use the negotiated revision.
+//!   Raw calls make one attempt and keep credentials out of the shared registries.
+//! - Avoid logging wire payloads. In particular, rmcp trace events may include tool data.
 
 mod config;
 mod connect;
@@ -62,5 +73,6 @@ mod render;
 mod toolset;
 
 pub use config::McpToolsetConfig;
+pub use connect::ProtocolRevision;
 pub use credentials::{CredentialPurpose, CredentialRequest};
 pub use toolset::{McpToolset, McpToolsetBuilder};

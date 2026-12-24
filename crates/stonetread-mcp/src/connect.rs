@@ -2,6 +2,7 @@
 //! (skills-and-toolsets.md "MCP에서 쓰는 것").
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -9,21 +10,63 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
-    ClientCapabilities, ClientConfig, ClientJsonRpcMessage, Implementation, ProtocolVersion,
-    RequestId,
+    ClientCapabilities, ClientConfig, ClientJsonRpcMessage, ClientNotification, ClientRequest,
+    Implementation, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerResult,
 };
 use rmcp::service::{ClientCacheConfig, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::NeverRetry;
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
-    StreamableHttpPostResponse,
+    StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 
 use crate::outcome::{Failure, sort_start};
 
-pub(crate) const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V_2026_07_28;
+mod negotiation;
+
+/// How to select a stateless Streamable HTTP revision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProtocolRevision {
+    /// Try `server/discover` first (up to 9 seconds and 1 MiB). A matching JSON-RPC
+    /// method-not-found response or a verified HTTP 400 unsupported-version response
+    /// listing 2025-11-25 allows one initialize handshake. Authentication failures,
+    /// timeouts and ambiguous errors stop negotiation. Tool calls are never replayed.
+    Auto,
+    /// Stateless `initialize` and `notifications/initialized`.
+    V2025_11_25,
+    /// Stateless `server/discover` with per-request metadata and schema-derived headers.
+    #[default]
+    V2026_07_28,
+}
+
+impl ProtocolRevision {
+    pub(crate) fn version(self) -> ProtocolVersion {
+        match self {
+            Self::V2025_11_25 => ProtocolVersion::V_2025_11_25,
+            Self::Auto | Self::V2026_07_28 => ProtocolVersion::V_2026_07_28,
+        }
+    }
+}
+
+/// These settings affect both connection and listing reuse. The PEM is a public root only.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Transport {
+    pub(crate) revision: ProtocolRevision,
+    pub(crate) ca_pem: Option<Arc<str>>,
+    pub(crate) retry_calls: bool,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            revision: ProtocolRevision::default(),
+            ca_pem: None,
+            retry_calls: true,
+        }
+    }
+}
 
 /// The requests whose SSE answer had an event over rmcp's 16 MiB limit. rmcp ends
 /// such a stream as if it had closed early; the call ran, and its result cannot be read.
@@ -47,19 +90,25 @@ impl Oversized {
     }
 }
 
+pub(crate) const INVALID_INITIALIZE: &str = "expected stateless MCP 2025-11-25 with tools";
+
 /// Maximum concurrent POSTs per connection, including list requests.
 const MAX_POSTS: usize = 16;
 
 /// One discovered client and the SSE responses it watches.
 pub(crate) struct Conn {
+    pub(crate) revision: ProtocolRevision,
     pub(crate) service: RunningService<RoleClient, ClientConfig>,
     pub(crate) oversized: Oversized,
+    pub(crate) listed: AtomicBool,
     pub(crate) posts: tokio::sync::Semaphore,
 }
 
 /// What a client is started with.
 pub(crate) struct Target<'a> {
     pub(crate) http: &'a reqwest::Client,
+    pub(crate) revision: ProtocolRevision,
+    pub(crate) retry_calls: bool,
     pub(crate) url: &'a str,
     pub(crate) headers: &'a HashMap<HeaderName, HeaderValue>,
     pub(crate) token: Option<&'a str>,
@@ -72,12 +121,16 @@ impl Target<'_> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(self.url)
             .custom_headers(self.headers.clone())
             .max_concurrent_requests(MAX_POSTS);
+        config.reinit_on_expired_session = false;
         if let Some(token) = self.token {
             config = config.auth_header(token);
         }
         // A broken answer is not resumed ("규칙", "끊긴 응답은 이어 받지 않는다").
         config.retry_config = Arc::new(NeverRetry::default());
         let backend = Backend {
+            allow_initialize: (self.revision == ProtocolRevision::Auto)
+                .then(|| Arc::new(AtomicBool::new(false))),
+            started: (!self.retry_calls).then(|| Arc::new(AtomicBool::new(false))),
             http: self.http.clone(),
             oversized: oversized.clone(),
         };
@@ -100,24 +153,52 @@ fn client_config(client_info: &(String, String)) -> ClientConfig {
     )
 }
 
-/// Opens a stateless MCP 2026-07-28 client using `server/discover`.
+/// Fixed revisions keep their own lifecycle. Auto alone may negotiate before the first list.
 pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
-    let lifecycle = ClientLifecycleMode::Discover {
-        preferred_versions: vec![PROTOCOL_VERSION],
+    let version = target.revision.version();
+    let lifecycle = match target.revision {
+        ProtocolRevision::Auto => ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        },
+        ProtocolRevision::V2025_11_25 => ClientLifecycleMode::Initialize,
+        ProtocolRevision::V2026_07_28 => ClientLifecycleMode::Discover {
+            preferred_versions: vec![version.clone()],
+        },
     };
     let oversized = Oversized::default();
     let service = client_config(target.client_info)
+        .with_protocol_version(version.clone())
         .serve_with_lifecycle(target.transport(&oversized), lifecycle)
         .await
-        .map_err(|error| sort_start(&error))?;
+        .map_err(|error| sort_start(&error, version.as_str()))?;
+    let info = service
+        .peer()
+        .peer_info()
+        .ok_or_else(|| Failure::NotSent("missing MCP server information".into()))?;
+    let revision = if info.protocol_version == ProtocolVersion::V_2025_11_25 {
+        ProtocolRevision::V2025_11_25
+    } else {
+        ProtocolRevision::V2026_07_28
+    };
+    if info.protocol_version != revision.version()
+        || info.capabilities.tools.is_none()
+        || (target.revision != ProtocolRevision::Auto && target.revision != revision)
+    {
+        return Err(Failure::NotSent(
+            "the server does not support the selected MCP revision and tools".into(),
+        ));
+    }
     // The toolset keeps its own list cache; rmcp's would hand back stale lists silently.
     service
         .peer()
         .set_response_cache_config(ClientCacheConfig::disabled())
         .await;
     Ok(Conn {
+        revision,
         service,
         oversized,
+        listed: AtomicBool::new(false),
         posts: tokio::sync::Semaphore::new(MAX_POSTS),
     })
 }
@@ -125,6 +206,10 @@ pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
 /// Watches POST response streams for oversized events. The tools transport is stateless.
 #[derive(Clone)]
 pub(crate) struct Backend {
+    // An Auto probe must identify a legacy peer before the one permitted initialize.
+    allow_initialize: Option<Arc<AtomicBool>>,
+    // rmcp can repeat discovery on a version error even with one preferred revision.
+    started: Option<Arc<AtomicBool>>,
     http: reqwest::Client,
     oversized: Oversized,
 }
@@ -145,16 +230,89 @@ impl StreamableHttpClient for Backend {
         message: ClientJsonRpcMessage,
         _session_id: Option<Arc<str>>,
         auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
+        mut custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let mut initializing = false;
         let id = match &message {
-            ClientJsonRpcMessage::Request(request) => Some(request.id.clone()),
+            ClientJsonRpcMessage::Request(request) => {
+                initializing = matches!(request.request, ClientRequest::InitializeRequest(_));
+                let discovering = matches!(request.request, ClientRequest::DiscoverRequest(_));
+                if initializing && let Some(allowed) = &self.allow_initialize {
+                    if !allowed.swap(false, Ordering::AcqRel) {
+                        return Err(StreamableHttpError::UnexpectedServerResponse(
+                            INVALID_INITIALIZE.into(),
+                        ));
+                    }
+                } else if (initializing || discovering)
+                    && self
+                        .started
+                        .as_ref()
+                        .is_some_and(|flag| flag.swap(true, Ordering::Relaxed))
+                {
+                    return Err(StreamableHttpError::UnexpectedServerResponse(
+                        "MCP startup retry disabled".into(),
+                    ));
+                }
+                if initializing {
+                    custom_headers.insert(
+                        HeaderName::from_static("mcp-protocol-version"),
+                        HeaderValue::from_static("2025-11-25"),
+                    );
+                }
+                if discovering && let Some(allowed) = &self.allow_initialize {
+                    let mut post = self
+                        .http
+                        .post(uri.as_ref())
+                        .header(http::header::ACCEPT, "application/json, text/event-stream")
+                        .headers(custom_headers.into_iter().collect())
+                        .json(&message);
+                    if let Some(token) = auth_header {
+                        post = post.bearer_auth(token);
+                    }
+                    return negotiation::discover(post, &request.id, allowed).await;
+                }
+                Some(request.id.clone())
+            }
             _ => None,
         };
+        let initialized = matches!(&message, ClientJsonRpcMessage::Notification(notification)
+            if matches!(notification.notification, ClientNotification::InitializedNotification(_)));
+        let mut limits = StreamableHttpResponseLimits::default();
+        if self.started.is_some() {
+            // Never carry an HTTP diagnostic body into rmcp's worker error logs.
+            limits.max_error_response_size = 0;
+        }
         let answer = self
             .http
-            .post_message(uri, message, None, auth_header, custom_headers)
+            .post_message_with_response_limits(
+                uri,
+                message,
+                None,
+                auth_header,
+                custom_headers,
+                limits,
+            )
             .await?;
+        if initialized && !matches!(answer, StreamableHttpPostResponse::Accepted) {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                INVALID_INITIALIZE.into(),
+            ));
+        }
+        if initializing {
+            // A legacy peer can propose a different version or issue a session ID. Refuse
+            // either before rmcp acknowledges the handshake or opens a session stream.
+            let (message, session) = answer.expect_initialized().await?;
+            if session.is_some()
+                || !matches!(&message, ServerJsonRpcMessage::Response(response)
+                if matches!(&response.result, ServerResult::InitializeResult(hello)
+                    if hello.protocol_version == ProtocolVersion::V_2025_11_25 && hello.capabilities.tools.is_some()))
+            {
+                return Err(StreamableHttpError::UnexpectedServerResponse(
+                    INVALID_INITIALIZE.into(),
+                ));
+            }
+            return Ok(StreamableHttpPostResponse::Json(message, None));
+        }
         Ok(match (answer, id) {
             (StreamableHttpPostResponse::Sse(stream, session), Some(id)) => {
                 let oversized = self.oversized.clone();
@@ -232,6 +390,46 @@ fn builder() -> reqwest::ClientBuilder {
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(30))
         .redirect(same_origin_redirects())
+}
+
+/// A private root replaces the platform roots. Neither redirects nor transport retries may
+/// replay a credential or a request. The ordinary toolset keeps its original shared client.
+pub(crate) fn direct_http(
+    url: &str,
+    pem: Option<&str>,
+) -> stonetread_core::Result<reqwest::Client> {
+    use stonetread_core::Error;
+    let mut client = builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    if let Some(pem) = pem {
+        let invalid = || {
+            Error::invalid_argument("MCP requires an HTTPS endpoint and one PEM root certificate")
+        };
+        let url = reqwest::Url::parse(url).map_err(|_| invalid())?;
+        let pem = pem.trim();
+        if url.scheme() != "https"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !pem.starts_with("-----BEGIN CERTIFICATE-----")
+            || !pem.ends_with("-----END CERTIFICATE-----")
+            || pem.matches("-----BEGIN ").count() != 1
+        {
+            return Err(invalid());
+        }
+        let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(|_| invalid())?;
+        if roots.len() != 1 {
+            return Err(invalid());
+        }
+        client = client
+            .tls_backend_rustls()
+            .https_only(true)
+            .tls_certs_only(roots);
+    }
+    client
+        .build()
+        .map_err(|_| Error::invalid_argument("could not configure the MCP HTTP client"))
 }
 
 /// The HTTP client every toolset of the process shares.

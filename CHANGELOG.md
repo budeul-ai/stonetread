@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2
+
+- Configure an MCP protocol revision and a dedicated TLS trust root on the Rust `McpToolset` builder. Keep the default 2026-07-28 behavior or select 2025-11-25 for servers that use initialization.
+- Opt into `ProtocolRevision::Auto` to negotiate before listing tools. Only a recognized legacy discovery rejection permits initialization. Auto never replays a tool call.
+- Bind a per-user account with `McpToolset::http(...).for_account(...).build()` and register multiple toolsets with `AgentBuilder::toolsets`. `McpToolsetBuilder::call_once` binds one credential to one authorized operation and skips retries.
+- Use `McpToolset::call_raw` for one tool call from an application approval flow. It checks the configured tool list, schema, credentials, gate and the application's final authorization before dispatch. The result stays available for application-specific filtering.
+- Use `retry_calls(false)` to disable call retries. The existing defaults and the Python API are unchanged.
+
 ## 0.3.1
 
 - Authorize independent tasks for agents added after startup with [`task_lead_policy`](docs/design/task-and-run.md#task-lead-policy) in Rust and Python. The application checks the thread, agent key and requester on each submission. Existing registrations keep their policies. Recovery uses the limits saved at admission.
