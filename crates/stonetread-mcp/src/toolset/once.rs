@@ -11,6 +11,46 @@ use stonetread_core::{
 use super::{McpToolsetBuilder, call_credential};
 use crate::credentials::CredentialRequest;
 
+/// The verified connection, its owner and a bearer token for one [`McpToolsetBuilder::call_once`].
+/// The token is borrowed for the call. The account is consumed and has no debug, cloning
+/// or serialization implementation.
+///
+/// ```compile_fail,E0277
+/// # use stonetread_mcp::CallAccount;
+/// fn printable<T: std::fmt::Debug>() {}
+/// printable::<CallAccount<'static>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use stonetread_mcp::CallAccount;
+/// fn duplicable<T: Clone>() {}
+/// duplicable::<CallAccount<'static>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use stonetread_mcp::CallAccount;
+/// fn serializable<T: serde::Serialize>() {}
+/// serializable::<CallAccount<'static>>();
+/// ```
+pub struct CallAccount<'a> {
+    id: String,
+    owner: Author,
+    token: &'a str,
+}
+
+impl<'a> CallAccount<'a> {
+    /// Bind an application-verified connection ID and owner to a token without a Bearer prefix.
+    /// Validation happens before the operation is sent.
+    #[must_use]
+    pub fn new(id: impl Into<String>, owner: Author, token: &'a str) -> Self {
+        Self {
+            id: id.into(),
+            owner,
+            token,
+        }
+    }
+}
+
 impl McpToolsetBuilder {
     /// Dispatch one operation the application authorized for the requesting account owner.
     /// The builder must specify `tools` and leave credentials, account, owner, gate and policy
@@ -25,27 +65,27 @@ impl McpToolsetBuilder {
     /// ```no_run
     /// # use serde_json::{Value, json};
     /// # use stonetread_core::{Author, ToolContext, ToolsetCall, ToolsetCallError};
-    /// # use stonetread_mcp::McpToolset;
+    /// # use stonetread_mcp::{CallAccount, McpToolset};
     /// # async fn lookup(token: &str, cx: &ToolContext, still_allowed: impl Future<Output = bool>)
     /// #     -> Result<Value, ToolsetCallError> {
+    /// let account = CallAccount::new("parcels-1", Author::user("sam"), token);
     /// let call = ToolsetCall {
     ///     tool: "track_parcel".into(), arguments: json!({"parcel":"123"}),
     /// };
     /// McpToolset::http("parcels", "https://parcels.example/mcp/")
     ///     .tools(["track_parcel"])
-    ///     .call_once("parcels-1", Author::user("sam"), token, call, cx, still_allowed)
+    ///     .call_once(account, call, cx, still_allowed)
     ///     .await
     /// # }
     /// ```
     pub async fn call_once(
         self,
-        account: impl Into<String>,
-        owner: Author,
-        token: &str,
+        account: CallAccount<'_>,
         call: ToolsetCall,
         cx: &ToolContext,
         before_call: impl Future<Output = bool>,
     ) -> Result<Value, ToolsetCallError> {
+        let CallAccount { id, owner, token } = account;
         if self.gate.is_some()
             || self.config.policy.is_some()
             || !self
@@ -72,7 +112,7 @@ impl McpToolsetBuilder {
         let context = cx.clone();
         let expected = call.clone();
         let toolset = self
-            .for_account(account, owner, credential)
+            .for_account(id, owner, credential)
             .retry_calls(false)
             .gate(move |tool, args, active| {
                 if same_operation(&context, &expected, active, tool.name(), args) {
@@ -81,7 +121,7 @@ impl McpToolsetBuilder {
                     PermissionDecision::deny("the approved operation changed")
                 }
             })
-            .build()
+            .build_inner(true)
             .map_err(|_| ToolsetCallError::NotSent("invalid single-call configuration".into()))?;
         // Keep the transport state machine off the caller’s stack.
         Box::pin(toolset.call_raw(call, cx, before_call)).await

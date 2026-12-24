@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -111,18 +111,34 @@ pub(crate) struct Conn {
 struct ListedTools {
     chosen: Chosen,
     names: HashSet<String>,
+    valid_until: Option<Instant>,
 }
 
 impl Conn {
     pub(crate) fn lists(&self, chosen: &Chosen, name: &str) -> bool {
         let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
-        &listed.chosen == chosen && listed.names.contains(name)
+        listed
+            .valid_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+            && &listed.chosen == chosen
+            && listed.names.contains(name)
     }
 
-    pub(crate) fn replace_listing(&self, chosen: &Chosen, tools: &[Tool]) {
-        let listing = ListedTools {
-            chosen: chosen.clone(),
-            names: tools.iter().map(|tool| tool.name.to_string()).collect(),
+    pub(crate) fn replace_listing(
+        &self,
+        chosen: &Chosen,
+        tools: &[Tool],
+        valid_until: Option<Instant>,
+    ) {
+        let listing = if valid_until.is_some_and(|until| Instant::now() < until) {
+            ListedTools {
+                chosen: chosen.clone(),
+                names: tools.iter().map(|tool| tool.name.to_string()).collect(),
+                valid_until,
+            }
+        } else {
+            // A zero-TTL or legacy listing serves only the operation reading it.
+            ListedTools::default()
         };
         *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = listing;
     }
@@ -245,6 +261,43 @@ fn is_event_too_large(error: &SseError) -> bool {
     matches!(error, SseError::Body(body) if body.to_string().starts_with("SSE event exceeded the maximum size"))
 }
 
+// rmcp's worker logs the Debug representation of an initial POST error. A malformed
+// 200 can contain a body preview even when the HTTP error-body limit is zero. Preserve
+// only the status and flags used by outcome classification, never remote diagnostics.
+fn startup_error(
+    error: StreamableHttpError<reqwest::Error>,
+) -> StreamableHttpError<reqwest::Error> {
+    use StreamableHttpError as HttpError;
+    use rmcp::transport::streamable_http_client::{
+        AuthRequiredError, HttpStatusError, InsufficientScopeError,
+    };
+    let invalid = || HttpError::UnexpectedServerResponse("invalid MCP startup response".into());
+    match error {
+        HttpError::UnexpectedServerResponse(text) => {
+            let status = text
+                .strip_prefix("HTTP ")
+                .and_then(|tail| tail.get(..3))
+                .and_then(|code| code.parse::<u16>().ok());
+            status.map_or_else(invalid, |code| {
+                HttpError::UnexpectedServerResponse(format!("HTTP {code}").into())
+            })
+        }
+        HttpError::AuthRequired(_) => {
+            HttpError::AuthRequired(AuthRequiredError::new(String::new()))
+        }
+        HttpError::InsufficientScope(_) => {
+            HttpError::InsufficientScope(InsufficientScopeError::new(String::new(), None))
+        }
+        HttpError::HttpStatus(status) => {
+            HttpStatusError::new(status.status, status.retry_after.map(|_| String::new())).into()
+        }
+        HttpError::Client(error) if error.is_redirect() => HttpError::Client(error.without_url()),
+        HttpError::ResponseBodyTooLarge { .. } | HttpError::TransportChannelClosed => error,
+        HttpError::ReservedHeaderConflict(_) => HttpError::ReservedHeaderConflict(String::new()),
+        _ => invalid(),
+    }
+}
+
 impl StreamableHttpClient for Backend {
     type Error = reqwest::Error;
 
@@ -257,10 +310,11 @@ impl StreamableHttpClient for Backend {
         mut custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let mut initializing = false;
+        let mut discovering = false;
         let id = match &message {
             ClientJsonRpcMessage::Request(request) => {
                 initializing = matches!(request.request, ClientRequest::InitializeRequest(_));
-                let discovering = matches!(request.request, ClientRequest::DiscoverRequest(_));
+                discovering = matches!(request.request, ClientRequest::DiscoverRequest(_));
                 if initializing && let Some(allowed) = &self.allow_initialize {
                     if !allowed.swap(false, Ordering::AcqRel) {
                         return Err(StreamableHttpError::UnexpectedServerResponse(
@@ -293,7 +347,9 @@ impl StreamableHttpClient for Backend {
                     if let Some(token) = auth_header {
                         post = post.bearer_auth(token);
                     }
-                    return negotiation::discover(post, &request.id, allowed).await;
+                    return negotiation::discover(post, &request.id, allowed)
+                        .await
+                        .map_err(startup_error);
                 }
                 Some(request.id.clone())
             }
@@ -302,7 +358,8 @@ impl StreamableHttpClient for Backend {
         let initialized = matches!(&message, ClientJsonRpcMessage::Notification(notification)
             if matches!(notification.notification, ClientNotification::InitializedNotification(_)));
         let mut limits = StreamableHttpResponseLimits::default();
-        if self.started.is_some() {
+        let startup = initializing || discovering || initialized;
+        if startup || self.started.is_some() {
             // Never carry an HTTP diagnostic body into rmcp's worker error logs.
             limits.max_error_response_size = 0;
         }
@@ -316,26 +373,27 @@ impl StreamableHttpClient for Backend {
                 custom_headers,
                 limits,
             )
-            .await?;
+            .await
+            .map_err(|error| if startup { startup_error(error) } else { error })?;
         if initialized && !matches!(answer, StreamableHttpPostResponse::Accepted) {
             return Err(StreamableHttpError::UnexpectedServerResponse(
                 INVALID_INITIALIZE.into(),
             ));
         }
-        if initializing {
-            // A legacy peer can propose a different version or issue a session ID. Refuse
-            // either before rmcp acknowledges the handshake or opens a session stream.
-            let (message, session) = answer.expect_initialized().await?;
-            if session.is_some()
-                || !matches!(&message, ServerJsonRpcMessage::Response(response)
+        if initializing || discovering {
+            // Decode the initial SSE response before the worker can log a parser diagnostic.
+            let (message, session) = answer.expect_initialized().await.map_err(startup_error)?;
+            if initializing
+                && (session.is_some()
+                    || !matches!(&message, ServerJsonRpcMessage::Response(response)
                 if matches!(&response.result, ServerResult::InitializeResult(hello)
-                    if hello.protocol_version == ProtocolVersion::V_2025_11_25 && hello.capabilities.tools.is_some()))
+                    if hello.protocol_version == ProtocolVersion::V_2025_11_25 && hello.capabilities.tools.is_some())))
             {
                 return Err(StreamableHttpError::UnexpectedServerResponse(
                     INVALID_INITIALIZE.into(),
                 ));
             }
-            return Ok(StreamableHttpPostResponse::Json(message, None));
+            return Ok(StreamableHttpPostResponse::Json(message, session));
         }
         Ok(match (answer, id) {
             (StreamableHttpPostResponse::Sse(stream, session), Some(id)) => {

@@ -2,10 +2,10 @@
 //! toolset (api.md "toolset"; skills-and-toolsets.md "toolset", "규칙", "MCP에서 쓰는 것").
 //!
 //! To bind a user account, start with [`McpToolsetBuilder::for_account`]. For an operation
-//! authorized by the requesting account owner, see [`McpToolsetBuilder::call_once`]. Both
-//! use [`ProtocolRevision::Auto`] unless a revision is selected explicitly.
+//! authorized by the requesting account owner, pass a [`CallAccount`] to
+//! [`McpToolsetBuilder::call_once`].
 //!
-//! The original builder defaults to MCP 2026-07-28. Select [`ProtocolRevision::V2025_11_25`] for
+//! All builders default to MCP 2026-07-28. Select [`ProtocolRevision::V2025_11_25`] for
 //! stateless initialization or [`ProtocolRevision::Auto`] to negotiate with a verified legacy
 //! server before the first listing. The framework fixes the tool list for each run
 //! and checks its gates before dispatch. The application supplies credentials for each
@@ -75,4 +75,4 @@ mod toolset;
 pub use config::McpToolsetConfig;
 pub use connect::ProtocolRevision;
 pub use credentials::{CredentialPurpose, CredentialRequest};
-pub use toolset::{McpToolset, McpToolsetBuilder};
+pub use toolset::{CallAccount, McpToolset, McpToolsetBuilder};

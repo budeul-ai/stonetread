@@ -106,6 +106,8 @@ async fn legacy_handshake_and_stateless_tool_call_interoperate_without_cache_hin
             "initialize",
             "notifications/initialized",
             "tools/list",
+            // A separate model call cannot reuse a legacy listing.
+            "tools/list",
             "tools/call"
         ]
     );
@@ -119,7 +121,7 @@ async fn legacy_handshake_and_stateless_tool_call_interoperate_without_cache_hin
         assert_eq!(request.header("mcp-name"), None);
     }
     set.list_tools(&run_start("alice")).await.unwrap();
-    assert_eq!(server.count("tools/list"), 2);
+    assert_eq!(server.count("tools/list"), 3);
 }
 
 #[tokio::test]
@@ -792,7 +794,7 @@ async fn explicit_selection_cannot_extend_another_toolsets_first_64() {
 }
 
 #[tokio::test]
-async fn a_completed_refresh_replaces_members_instead_of_accumulating_them() {
+async fn zero_ttl_forces_a_refresh_before_the_next_call_without_an_explicit_listing() {
     let server = server().await;
     *server.state.list_ttl_ms.lock().unwrap() = Some(0);
     let set = toolset(&server.url)
@@ -802,7 +804,6 @@ async fn a_completed_refresh_replaces_members_instead_of_accumulating_them() {
         .unwrap();
     set.list_tools(&run_start("alice")).await.unwrap();
     server.state.tools.lock().unwrap().clear();
-    set.list_tools(&run_start("alice")).await.unwrap();
     for _ in 0..2 {
         assert!(matches!(
             set.call(call("echo", json!({})), &cx("alice")).await,
@@ -810,4 +811,159 @@ async fn a_completed_refresh_replaces_members_instead_of_accumulating_them() {
         ));
     }
     assert_eq!(server.state.tool_calls(), 0);
+}
+
+#[tokio::test]
+async fn expired_call_preflight_cannot_authorize_a_removed_tool() {
+    let server = server().await;
+    *server.state.list_ttl_ms.lock().unwrap() = Some(20);
+    let set = toolset(&server.url)
+        .retry_calls(false)
+        .tools(["echo"])
+        .build()
+        .unwrap();
+    set.call(call("echo", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+    server.state.tools.lock().unwrap().clear();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let result = set.call(call("echo", json!({})), &cx("alice")).await;
+    assert!(matches!(result, Err(ToolsetCallError::ToolChanged(_))));
+    assert_eq!(server.state.list_calls(), 2);
+    assert_eq!(server.state.tool_calls(), 1);
+}
+
+#[tokio::test]
+async fn neither_fixed_nor_negotiated_legacy_connections_reuse_member_names() {
+    for revision in [V2025_11_25, Auto] {
+        let lists = AtomicUsize::new(0);
+        let server = raw_server(move |r| match r.rpc_method.as_str() {
+            "tools/list" if lists.fetch_add(1, Ordering::Relaxed) > 0 => {
+                Raw::result(&r.id, &json!({"tools":[]}))
+            }
+            _ => auto_legacy(r),
+        })
+        .await;
+        let set = toolset(&server.url)
+            .protocol_revision(revision)
+            .tools(["track"])
+            .build()
+            .unwrap();
+        set.list_tools(&run_start("alice")).await.unwrap();
+        let result = set.call(call("track", json!({})), &cx("alice")).await;
+        assert!(matches!(result, Err(ToolsetCallError::ToolChanged(_))));
+        assert_eq!(server.count("tools/list"), 2);
+        assert_eq!(server.count("tools/call"), 0);
+    }
+}
+
+#[tokio::test]
+async fn startup_diagnostics_do_not_expose_the_body_challenge_or_request_url() {
+    use stonetread_mcp::CallAccount;
+
+    let (log, _guard) = capture();
+    for revision in [V2026_07_28, V2025_11_25, Auto] {
+        for status in [200, 401, 403, 503] {
+            let server = raw_server(move |_| {
+                Raw::Respond(
+                    status,
+                    vec![
+                        ("content-type", "application/json".into()),
+                        (
+                            "www-authenticate",
+                            "Bearer realm=\"private-challenge\"".into(),
+                        ),
+                        ("retry-after", "private-retry-delay".into()),
+                    ],
+                    "private-startup-body".into(),
+                )
+            })
+            .await;
+            let result = toolset(&server.url)
+                .protocol_revision(revision)
+                .tools(["inspect"])
+                .call_once(
+                    CallAccount::new("one", Author::user("alice"), "private-credential"),
+                    inspect("owner", "repo"),
+                    &cx("alice"),
+                    ready(true),
+                )
+                .await
+                .unwrap_err();
+            if matches!(status, 401 | 403) {
+                assert!(matches!(result, ToolsetCallError::Unauthorized(_)));
+            } else {
+                assert!(matches!(result, ToolsetCallError::NotSent(_)));
+            }
+            assert_eq!(server.requests().len(), 1);
+            assert!(!format!("{result:?}").contains("private-"));
+        }
+    }
+    let url = "http://127.0.0.1:1/private-address";
+    let result = toolset(url)
+        .tools(["inspect"])
+        .call_once(
+            CallAccount::new("one", Author::user("alice"), "private-credential"),
+            inspect("owner", "repo"),
+            &cx("alice"),
+            ready(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(result, ToolsetCallError::NotSent(_)));
+    tokio::task::yield_now().await;
+    let captured = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    assert!(
+        !captured.contains("private-"),
+        "a startup diagnostic exposed remote data"
+    );
+}
+
+#[tokio::test]
+async fn the_first_page_can_expire_while_reading_the_rest_of_the_list() {
+    let first = AtomicUsize::new(0);
+    let server = raw_server(move |r| match r.rpc_method.as_str() {
+        "server/discover" => Raw::discover(&r.id),
+        "tools/list" if r.body["params"]["cursor"] == "next" => Raw::Later(
+            std::time::Duration::from_millis(40),
+            Box::new(Raw::result(
+                &r.id,
+                &json!({
+                    "tools":[], "ttlMs":60000, "cacheScope":"private"
+                }),
+            )),
+        ),
+        "tools/list" if first.fetch_add(1, Ordering::Relaxed) == 0 => Raw::result(
+            &r.id,
+            &json!({
+                "tools":[{"name":"track","inputSchema":{"type":"object"}}],
+                "ttlMs":5,"cacheScope":"private","nextCursor":"next"
+            }),
+        ),
+        "tools/list" => Raw::result(
+            &r.id,
+            &json!({
+                "tools":[], "ttlMs":60000, "cacheScope":"private"
+            }),
+        ),
+        _ => Raw::tool_text(&r.id, "unexpected call"),
+    })
+    .await;
+    let set = toolset(&server.url)
+        .protocol_revision(Auto)
+        .tools(["track"])
+        .build()
+        .unwrap();
+    assert_eq!(
+        set.list_tools(&run_start("alice"))
+            .await
+            .unwrap()
+            .tools
+            .len(),
+        1
+    );
+    let result = set.call(call("track", json!({})), &cx("alice")).await;
+    assert!(matches!(result, Err(ToolsetCallError::ToolChanged(_))));
+    assert_eq!(server.count("tools/list"), 3);
+    assert_eq!(server.count("tools/call"), 0);
 }

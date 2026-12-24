@@ -1,5 +1,7 @@
 //! Application-owned approvals use the same credentials, listing, gate and transport as a run.
 
+mod pool;
+
 use std::time::Duration;
 
 use rmcp::model::{ErrorCode, ServerResult};
@@ -19,14 +21,16 @@ impl McpToolset {
     ///
     /// Use the runtime context for **this** operation. The application must check the requester,
     /// account, tool and arguments before calling. This method gets a call credential once,
-    /// opens a fresh connection and checks the current list, schema and gate. An approval gate
+    /// negotiates a fresh MCP connection and checks the list, schema and gate. An approval gate
     /// requires `cx.approved_by()` to identify the account owner (or the requester when the
     /// toolset has no owner). Input and denial gates stop the call.
     ///
     /// `before_call` must recheck the exact grant and arguments just before dispatch. Returning
     /// false or timing out yields [`ToolsetCallError::NotSent`]. This method never reuses a
-    /// cached client or listing, follows a redirect or retries. The application records the
-    /// outcome, checks `isError` and controls result disclosure. Do not replay an unknown outcome.
+    /// cached MCP client or listing, follows a redirect or retries. An idle HTTPS transport
+    /// may be reused for the same account, credential, server and tool scope for up to 30 seconds.
+    /// The application records the outcome, checks `isError` and controls result disclosure.
+    /// Do not replay an unknown outcome.
     ///
     /// ```no_run
     /// # use serde_json::{Value, json};
@@ -68,9 +72,13 @@ impl McpToolset {
         {
             return Err(ToolsetCallError::NotSent("invalid MCP credential".into()));
         }
-        let conn = until_stopped(cx, self.start_client(token.as_deref(), self.timeout, false))
-            .await
-            .map_err(|error| redacted(&error))?;
+        let transport = pool::Transport::take(self, token.as_deref(), &call.tool, cx)?;
+        let conn = until_stopped(
+            cx,
+            self.start_client(&transport.http, token.as_deref(), self.timeout, false),
+        )
+        .await
+        .map_err(|error| redacted(&error))?;
         let pages = until_stopped(cx, self.read_pages(&conn, None))
             .await
             .map_err(before_dispatch)
@@ -108,7 +116,11 @@ impl McpToolset {
             .send(&conn, call_request(&call.tool, Some(arguments)), Some(cx))
             .await
             .map_err(|error| redacted(&error))?;
-        raw_result(answer)
+        let result = raw_result(answer)?;
+        if result.get("isError").is_none_or(|error| error == false) {
+            transport.release();
+        }
+        Ok(result)
     }
 }
 

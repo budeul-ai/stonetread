@@ -70,7 +70,7 @@ pub struct McpToolset {
 /// Builds an [`McpToolset`]; see [`McpToolset::http`].
 pub struct McpToolsetBuilder {
     config: McpToolsetConfig,
-    revision: Option<ProtocolRevision>,
+    revision: ProtocolRevision,
     ca_pem: Option<Arc<str>>,
     retry_calls: bool,
     account_binding: Option<Result<(String, Author, CredentialFn)>>,
@@ -89,7 +89,7 @@ impl McpToolset {
     pub fn from_config(config: McpToolsetConfig) -> McpToolsetBuilder {
         McpToolsetBuilder {
             config,
-            revision: None,
+            revision: ProtocolRevision::default(),
             ca_pem: None,
             retry_calls: true,
             account_binding: None,
@@ -100,12 +100,12 @@ impl McpToolset {
 }
 
 impl McpToolsetBuilder {
-    /// Select a fixed revision or [`ProtocolRevision::Auto`]. The default is 2026-07-28
-    /// unless using [`Self::for_account`] or [`Self::call_once`], which default to Auto.
+    /// All account configurations default to MCP 2026-07-28. Select a fixed revision
+    /// or explicitly enable negotiation with [`ProtocolRevision::Auto`].
     /// Auto negotiates once per connection and disables retries even with `retry_calls(true)`.
     #[must_use]
     pub fn protocol_revision(mut self, revision: ProtocolRevision) -> Self {
-        self.revision = Some(revision);
+        self.revision = revision;
         self
     }
 
@@ -126,8 +126,8 @@ impl McpToolsetBuilder {
         self
     }
 
-    /// Bind the account, approving owner and credential provider together. Defaults to
-    /// [`ProtocolRevision::Auto`]. An explicit revision takes precedence in either order.
+    /// Bind the account, approving owner and credential provider together. This leaves
+    /// the protocol unchanged. Set [`Self::protocol_revision`] before or after binding.
     /// Combining this with another account binding or separate account settings is an error.
     ///
     /// Use a connection ID verified for this endpoint and owner. Each provider captures
@@ -290,9 +290,15 @@ impl McpToolsetBuilder {
     /// `_`, an address that is not http(s), a refused or malformed header, a credential
     /// function without an account label, a time limit of zero, an invalid TLS configuration,
     /// and an empty client name.
-    pub fn build(mut self) -> Result<McpToolset> {
+    pub fn build(self) -> Result<McpToolset> {
+        self.build_inner(false)
+    }
+
+    // call_once obtains a scoped HTTP client only after resolving its single credential.
+    // The ordinary builder still validates its TLS configuration eagerly.
+    fn build_inner(mut self, single_call: bool) -> Result<McpToolset> {
         let mut config = self.config;
-        let default_revision = if let Some(binding) = self.account_binding {
+        if let Some(binding) = self.account_binding {
             if config.account.is_some()
                 || config.account_owner.is_some()
                 || self.credentials.is_some()
@@ -305,11 +311,8 @@ impl McpToolsetBuilder {
             config.account = Some(label);
             config.account_owner = Some(owner);
             self.credentials = Some(credentials);
-            ProtocolRevision::Auto
-        } else {
-            ProtocolRevision::default()
-        };
-        let revision = self.revision.unwrap_or(default_revision);
+        }
+        let revision = self.revision;
         let transport = Transport {
             revision,
             ca_pem: self.ca_pem,
@@ -342,7 +345,7 @@ impl McpToolsetBuilder {
             })
             .collect();
         header_key.sort();
-        let direct_http = (transport.ca_pem.is_some() || !transport.retry_calls)
+        let direct_http = (!single_call && (transport.ca_pem.is_some() || !transport.retry_calls))
             .then(|| connect::direct_http(&config.url, transport.ca_pem.as_deref()))
             .transpose()?;
         let idempotent = if transport.retry_calls {
@@ -480,8 +483,17 @@ impl McpToolset {
         }
         // Queueing for a shared client and discovery use one budget.
         let remaining = self.timeout.saturating_sub(began.elapsed());
+        let http = match &self.direct_http {
+            Some(client) => client,
+            None => registry().http.for_url(&self.account_key.url)?,
+        };
         let started = self
-            .start_client(token, remaining, self.account_key.transport.retry_calls)
+            .start_client(
+                http,
+                token,
+                remaining,
+                self.account_key.transport.retry_calls,
+            )
             .await;
         match started {
             Ok(conn) => {
@@ -501,21 +513,11 @@ impl McpToolset {
 
     async fn start_client(
         &self,
+        http: &reqwest::Client,
         token: Option<&str>,
         timeout: Duration,
         retry_calls: bool,
     ) -> std::result::Result<Conn, Failure> {
-        let ephemeral;
-        let http = match &self.direct_http {
-            Some(client) => client,
-            None if retry_calls => registry().http.for_url(&self.account_key.url)?,
-            None => {
-                ephemeral = connect::direct_http(&self.account_key.url, None).map_err(|_| {
-                    Failure::NotSent("could not configure the MCP HTTP client".into())
-                })?;
-                &ephemeral
-            }
-        };
         let target = Target {
             http,
             url: &self.account_key.url,
@@ -679,6 +681,8 @@ struct Pages {
     saw: bool,
     /// The shortest lifetime reported by any page.
     server_limit: Duration,
+    /// Earliest page expiration. A connection cannot reuse an expired tool name.
+    valid_until: Option<Instant>,
     /// Every page said `cacheScope: public`.
     public: bool,
 }
@@ -694,7 +698,7 @@ impl McpToolset {
     ) -> std::result::Result<(ListEntry, bool), Failure> {
         let pages = self.read_pages(conn, look_for).await?;
         if self.needs_listing(conn) {
-            conn.replace_listing(&self.chosen, &pages.tools);
+            conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
         }
         let entry = ListEntry::new(
             pages.tools,
@@ -722,6 +726,7 @@ impl McpToolset {
             bytes: 0,
             saw: false,
             server_limit: Duration::MAX,
+            valid_until: None,
             public: self.account_key.transport.revision != ProtocolRevision::Auto,
         };
         let mut cursor = None;
@@ -753,7 +758,17 @@ impl McpToolset {
                             .into(),
                     ));
                 };
-                pages.server_limit = pages.server_limit.min(Duration::from_millis(ttl_ms));
+                let lifetime = Duration::from_millis(ttl_ms);
+                pages.server_limit = pages.server_limit.min(lifetime);
+                if self.needs_listing(conn) {
+                    let now = Instant::now();
+                    let until = now.checked_add(lifetime).unwrap_or(now);
+                    pages.valid_until = Some(
+                        pages
+                            .valid_until
+                            .map_or(until, |earlier| earlier.min(until)),
+                    );
+                }
                 pages.public &= cache_scope == CacheScope::Public;
             }
             // Bounded in all, and only what can be offered is kept.
@@ -956,6 +971,8 @@ impl McpToolset {
 mod once;
 mod raw;
 
+pub use once::CallAccount;
+
 impl McpToolset {
     fn selected(&self, name: &str) -> bool {
         self.chosen.as_ref().is_none_or(|names| {
@@ -983,7 +1000,7 @@ impl McpToolset {
         let pages = until_stopped(cx, self.read_pages(conn, None))
             .await
             .map_err(before_dispatch)?;
-        conn.replace_listing(&self.chosen, &pages.tools);
+        conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
         // Check this read, even when another selection refreshes the connection concurrently.
         if !pages.tools.iter().any(|listed| listed.name == tool) {
             return Err(Failure::ToolGone(
