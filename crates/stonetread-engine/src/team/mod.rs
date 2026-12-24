@@ -14,6 +14,9 @@ pub use conversation::TaskOptions;
 pub(crate) use wait::wait_for_tasks;
 mod foreground;
 pub(crate) use foreground::foreground_specs;
+mod leads;
+pub(crate) use leads::Leads;
+pub use leads::TaskLeadPolicyFn;
 mod scheduler;
 mod state;
 
@@ -455,8 +458,15 @@ impl Engine {
         let policy = self
             .inner
             .collaborators
-            .get(&agent)
-            .ok_or_else(|| invalid("enable collaboration on the team lead"))?;
+            .resolve(
+                thread,
+                &agent,
+                by,
+                origin.is_none(),
+                self.inner.settings.hook_timeout,
+            )
+            .await?;
+        self.inner.open()?;
         let root = root_key(thread, request_id);
         let now = now_ms(&self.inner).await?;
         let duration = self
@@ -465,14 +475,7 @@ impl Engine {
             .operation_timeout
             .unwrap_or(self.inner.settings.subagent_timeout);
         let deadline = now.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
-        let mut team = Team::new(
-            &root,
-            agent.as_str(),
-            by,
-            instruction,
-            policy.clone(),
-            deadline,
-        );
+        let mut team = Team::new(&root, agent.as_str(), by, instruction, policy, deadline);
         team.options = options;
         team.delegated_approvals = self.inner.delegated_approvals && !options.refuse_questions;
         if let TaskInput::Instruction { launcher, .. } = input {

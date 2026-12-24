@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Authorize independent tasks for agents added after startup with [`task_lead_policy`](docs/design/task-and-run.md#task-lead-policy) in Rust and Python. The application checks the thread, agent key and requester on each submission. Existing registrations keep their policies. Recovery uses the limits saved at admission.
+
 ## 0.3.0
 
 - Independent tasks and subagents can pause for tool approvals, gated input and retry decisions. Enable `delegated_approvals` to opt in. `refuse_questions` keeps unattended work from asking. A task reuses conversation grants only with `reuse_thread_grants`. Existing global grants retain their scope.

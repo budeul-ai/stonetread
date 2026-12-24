@@ -15,6 +15,8 @@ import TabItem from '@theme/TabItem';
 
 저장소의 개발 버전에서 [YAML과 DB로 Agent 정의하기](../design/agent-definitions.md)를 지원한다. 앱은 구현을 `Catalog`에 등록하고, 정의는 이름으로 구현을 선택한다. `AgentDir`는 배포한 파일을 읽고 `store.agents()`는 실행 중에 게시한 정의를 읽고 쓴다. 고유 키와 이력을 보존하려면 같은 정의 저장소를 모든 워커에 연결한다. [로컬 YAML 예제](../design/agent-definitions.md#try-it)는 외부 API 키 없이 실행할 수 있다.
 
+실행 중 추가한 Agent에 독립 Task를 맡기려면 [`task_lead_policy`](../design/task-and-run.md#task-lead-policy)를 등록한다. 앱이 대화·Agent 키·요청자를 확인해 허용한 요청에만 협업 한도를 반환한다.
+
 ## 고정 Agent와 ModelProvider 등록하기 {#고정-agent와-제공자-등록하기}
 
 회의록 작성자의 키는 `writer`, 표시 이름은 `회의록 작성자`다. `ScriptedProvider`에 정한 답 하나를 등록하고 모델이 받는 지침과 결과 `금요일에 배포합니다.`를 확인한다. 이 예제는 외부 모델 계정 없이 실행할 수 있다.

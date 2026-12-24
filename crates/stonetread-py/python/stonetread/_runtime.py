@@ -412,6 +412,10 @@ class Runtime:
     `may_view_question(question, by)` controls access to an approval card.
     `may_answer(question, answer, by)` decides if the submitted answer is allowed.
 
+    `task_lead_policy(thread, agent, by)` can admit independent tasks for keys
+    supplied by an agent source or resolver. Return Collaboration to allow the
+    request, or None to deny it. Fixed agents and task_leads take precedence.
+
     Async hooks run on the event loop that started this Runtime. Regular functions use a
     shared pool of up to 32 daemon threads. Each callback receives a fresh copy of the
     context variables captured by this Runtime at startup. A tool's synchronous gate runs
@@ -432,6 +436,9 @@ class Runtime:
         model_providers: Sequence[Gemini | OpenAiCompatible | ScriptedProvider] = (),
         agents: Sequence[Agent] = (),
         task_leads: Mapping[str, Collaboration] | None = None,
+        task_lead_policy: Callable[
+            [str, str, Author], Collaboration | None | Awaitable[Collaboration | None]
+        ] | None = None,
         catalog: Catalog | None = None,
         agent_source: AgentSource | None = None,
         agent_layer: Callable[[RunStart, StoredAgent], AgentLayer | Awaitable[AgentLayer]] | None = None,
@@ -489,6 +496,7 @@ class Runtime:
             "model_providers": list(model_providers),
             "agents": list(agents),
             "task_leads": dict(task_leads) if task_leads is not None else None,
+            "task_lead_policy": task_lead_policy,
             "catalog": catalog,
             "agent_source": agent_source,
             "agent_layer": agent_layer,

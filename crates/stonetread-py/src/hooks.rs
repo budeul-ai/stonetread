@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::future::BoxFuture;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyTuple};
+use pyo3::types::{PyBool, PyString, PyTuple};
 use stonetread::mcp::{CredentialPurpose, CredentialRequest};
 use stonetread::{
     Agent, AgentResolver, Answer, Author, ContextAddition, ContextError, ContextSource,
@@ -77,6 +77,42 @@ impl AgentResolver for ResolverAdapter {
             called.unwrap_or_else(|error| Err(ResolveError::new(error.message())))
         })
     }
+}
+
+/// Check a proposed independent task before the SDK commits its reservation.
+pub(crate) async fn task_lead_policy(
+    hook: Hook,
+    thread: stonetread::ThreadId,
+    agent: stonetread::AgentKey,
+    by: Author,
+) -> Result<Option<stonetread::Collaboration>, ResolveError> {
+    bridge::call_python(
+        &hook,
+        move |py| {
+            PyTuple::new(
+                py,
+                [
+                    PyString::new(py, thread.as_str()).into_any(),
+                    PyString::new(py, agent.as_str()).into_any(),
+                    convert::author_to_py(py, &by)?,
+                ],
+            )
+        },
+        |py, result| {
+            let value = result.map_err(|e| ResolveError::new(errors::policy_error(py, &e)))?;
+            if value.is_none() {
+                return Ok(None);
+            }
+            value
+                .cast::<crate::tasks::PyCollaboration>()
+                .map(|policy| Some(policy.get().value.clone()))
+                .map_err(|_| {
+                    ResolveError::new("task_lead_policy must return Collaboration or None")
+                })
+        },
+    )
+    .await
+    .map_err(|e| ResolveError::new(e.message()))?
 }
 
 // ---- context sources ----

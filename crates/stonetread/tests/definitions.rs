@@ -283,6 +283,43 @@ async fn published_agent_accepts_tasks_by_opt_in_and_retains_reply_links() -> an
 }
 
 #[tokio::test]
+async fn task_lead_policy_checks_definitions_published_after_startup() -> anyhow::Result<()> {
+    let source = MemoryAgents::new();
+    let registry = source.clone();
+    let model = ScriptedProvider::new().then_text("Done");
+    let rt = Runtime::builder()
+        .store(MemoryStore::new())
+        .model_provider(model.clone())
+        .catalog(catalog().build()?)
+        .agent_source(source.clone())
+        .task_lead_policy(move |_, key, by| {
+            let registry = registry.clone();
+            async move {
+                let allowed = by == Author::user("sam") && registry.get(&key).await?.is_some();
+                Ok(allowed.then(|| Collaboration::new().max_tasks(1)))
+            }
+        })
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    let by = Author::user("sam");
+    let submit = |id| rt.start_task(&thread, "devops", &by, id, "Read");
+    assert!(submit("first").await.is_err());
+    let row = source
+        .create(rt.check_agent(spec("published")).await?, &by)
+        .await?;
+    let task = submit("first").await?;
+    assert_eq!(task.wait().await?.result.as_deref(), Some("Done"));
+    assert!(model.requests()[0].instructions().contains("published"));
+    source.delete(&row.spec.key, &row.revision, &by).await?;
+    assert!(submit("next").await.is_err());
+    assert_eq!(rt.tasks(&thread).await?.len(), 1);
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
 async fn task_leads_require_one_resolver_and_a_unique_key() -> anyhow::Result<()> {
     let base = || {
         Runtime::builder()

@@ -8,6 +8,8 @@ from stonetread import (
     AgentSpecError,
     AgentRevisionConflictError,
     AgentAlreadyExistsError,
+    AgentSetupFailedError,
+    Author,
     AgentLayer,
     AgentDir,
     StoredAgent,
@@ -136,6 +138,63 @@ async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links()
             "A", "B", "South", "North", "Combine"
         ]
     model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_task_lead_policy_checks_definitions_published_after_startup() -> None:
+    store = MemoryStore()
+    agents = store.agents()
+    model = ScriptedProvider([Text("Done")])
+
+    async def policy(thread: str, key: str, by: Author) -> Collaboration | None:
+        if thread == "room" and by.id == "user:sam" and await agents.get(key):
+            return Collaboration(max_tasks=1)
+        return None
+
+    async with Runtime(
+        store=store, catalog=catalog(), agent_source=agents,
+        model_providers=[model], task_lead_policy=policy,
+    ) as rt:
+        question = Message.user("Read", id="one")
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task_for_message("room", "devops", question, by="user:sam")
+        assert await rt.stored_messages("room") == []
+        await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), by="editor")
+        task = await rt.start_task_for_message("room", "devops", question, by="user:sam")
+        assert (await task.wait()).result == "Done"
+        retry = await rt.start_task_for_message("room", "devops", question, by="user:sam")
+        assert retry.id == task.id
+        for thread, author in [("room", "user:lee"), ("other", "user:sam")]:
+            with pytest.raises(InvalidArgumentError):
+                await rt.start_task(thread, "devops", "Read", by=author, request_id="next")
+        await agents.delete("devops", "1", by="editor")
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task_for_message("room", "devops", question, by="user:sam")
+        assert len(await rt.tasks("room")) == 1
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_task_lead_policy_rejects_invalid_returns_and_errors() -> None:
+    def policy(thread: str, key: str, by: Author) -> Any:
+        if key == "wrong":
+            return True
+        if key == "limits":
+            return Collaboration(max_tasks=0)
+        raise ValueError("private detail")
+
+    store = MemoryStore()
+    async with Runtime(
+        store=store, catalog=catalog(), agent_source=store.agents(),
+        model_providers=[ScriptedProvider()], task_lead_policy=policy,
+    ) as rt:
+        for key in ["wrong", "raises"]:
+            with pytest.raises(AgentSetupFailedError) as exc:
+                await rt.start_task("room", key, "Read", by="sam", request_id=key)
+            assert "private detail" not in str(exc.value)
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task("room", "limits", "Read", by="sam", request_id="limits")
+        assert await rt.tasks("room") == []
 
 
 @pytest.mark.asyncio

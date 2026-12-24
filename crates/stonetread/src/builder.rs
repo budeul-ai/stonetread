@@ -18,7 +18,7 @@ use stonetread_core::{
     IntoStore, MayAnswerFn, ModelProvider, OutputSpeed, PendingQuestion, Result, Store, ToolCall,
     ToolContext,
 };
-use stonetread_engine::{Engine, EngineSettings};
+use stonetread_engine::{Engine, EngineSettings, TaskLeadPolicyFn};
 
 use crate::hooks::{GateOutput, MayAnswerOutput};
 use crate::observer::{ObserverAdapter, RunObserver, RuntimeCell};
@@ -34,6 +34,7 @@ pub struct RuntimeBuilder {
     providers: Vec<Arc<dyn ModelProvider>>,
     agents: Vec<Agent>,
     task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
+    task_lead_policy: Option<Arc<TaskLeadPolicyFn>>,
     resolver: Option<Arc<dyn AgentResolver>>,
     observers: Vec<(String, Arc<dyn RunObserver>)>,
     data: DataMap,
@@ -91,6 +92,7 @@ impl RuntimeBuilder {
             providers: Vec::new(),
             agents: Vec::new(),
             task_leads: Vec::new(),
+            task_lead_policy: None,
             resolver: None,
             observers: Vec::new(),
             data: DataMap::new(),
@@ -147,6 +149,28 @@ impl RuntimeBuilder {
         policy: stonetread_core::Collaboration,
     ) -> Self {
         self.task_leads.push((key.into(), policy));
+        self
+    }
+
+    /// Opt in to independent tasks for keys discovered after startup. Called on
+    /// each explicit task submission, including retries, for keys not registered
+    /// by [`Self::agent`] or [`Self::task_lead`]. Requires an agent source or resolver.
+    ///
+    /// Authenticate the requester before submitting. Return `Ok(Some(limits))`
+    /// only for an authorized thread, agent and requester. `Ok(None)`, an error
+    /// or a hook timeout prevents admission. The winning reservation saves its
+    /// limits for recovery. Enforce current access in the resolver and tool gates
+    /// as well: a change here alone does not revoke an admitted task.
+    pub fn task_lead_policy<F, Fut>(mut self, policy: F) -> Self
+    where
+        F: Fn(crate::ThreadId, crate::AgentKey, Author) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<Option<crate::Collaboration>, crate::ResolveError>>
+            + Send
+            + 'static,
+    {
+        let policy: Arc<TaskLeadPolicyFn> =
+            Arc::new(move |thread, agent, by| policy(thread, agent, by).boxed());
+        self.definitions.duplicate |= self.task_lead_policy.replace(policy).is_some();
         self
     }
 
@@ -569,6 +593,9 @@ impl RuntimeBuilder {
         }
         for (key, policy) in self.task_leads {
             engine = engine.task_lead(key, policy);
+        }
+        if let Some(policy) = self.task_lead_policy {
+            engine = engine.task_lead_policy(policy);
         }
         if let Some(resolver) = resolver {
             engine = engine.agent_resolver(resolver);

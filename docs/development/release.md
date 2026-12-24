@@ -105,7 +105,7 @@ uv publish --dry-run --trusted-publishing never --no-attestations --publish-url 
 ## 태그로 게시하기
 
 1. `main`에 병합한 커밋의 CI·Docs·API compatibility를 확인한다. Actions에서 **Release → Run workflow**로 같은 커밋의 패키징을 미리 검증할 수 있다.
-2. 확정한 커밋에 `git tag v0.3.0 <commit>`으로 태그를 만들고 `git push origin refs/tags/v0.3.0`으로 푸시한다. 버전은 Cargo 워크스페이스와 일치해야 한다. [게시 조건 검사](../../scripts/release/authorize.sh)는 보호된 태그와 main에 포함된 커밋인지 확인하고 같은 SHA의 세 검사가 끝나기를 기다린다.
+2. 확정한 커밋에 `git tag v0.3.1 <commit>`으로 태그를 만들고 `git push origin refs/tags/v0.3.1`으로 푸시한다. 버전은 Cargo 워크스페이스와 일치해야 한다. [게시 조건 검사](../../scripts/release/authorize.sh)는 보호된 태그와 main에 포함된 커밋인지 확인하고 같은 SHA의 세 검사가 끝나기를 기다린다.
 3. Rust와 Python 배포본이 검증되면 [crates.io 게시](../../scripts/release/publish_crates.py) 후 PyPI 게시가 이어진다. Rust는 검증본과 바이트가 일치한 파일만 올린다. 0.1.0은 [신규 패키지 제한](https://crates.io/docs/rate-limits)에 따라 다섯 개를 게시하고 610초마다 하나씩 더 올린다.
 4. [공개 인덱스 검사](../../scripts/release/check_registries.py)가 파일 15개의 SHA-256을 비교한다. 각 레지스트리에서 SDK를 새로 설치하고 승인·재사용·철회·거절을 실행한 뒤 GitHub Release와 `SHA256SUMS`를 게시한다.
 

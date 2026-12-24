@@ -334,10 +334,19 @@ fn apply_setting(
     })
 }
 
-fn add_task_leads(
+fn task_leads(
     mut builder: RuntimeBuilder,
+    key: &str,
     value: &Bound<'_, PyAny>,
+    handed: &mut Handed,
 ) -> PyResult<RuntimeBuilder> {
+    if key == "task_lead_policy" {
+        let hook =
+            handed.policy_hook(value, key, "(thread, agent, by) -> Collaboration or None")?;
+        return Ok(builder.task_lead_policy(move |thread, agent, by| {
+            hooks::task_lead_policy(hook.clone(), thread, agent, by)
+        }));
+    }
     let leads = value.cast::<PyDict>().map_err(|_| {
         PyTypeError::new_err("task_leads must map agent keys to Collaboration settings")
     })?;
@@ -380,7 +389,7 @@ fn builder_from(
                 }
                 builder
             }
-            "task_leads" => add_task_leads(builder, &value)?,
+            "task_leads" | "task_lead_policy" => task_leads(builder, &key, &value, &mut handed)?,
             "agents" => {
                 let mut builder = builder;
                 for agent in value.try_iter()? {
