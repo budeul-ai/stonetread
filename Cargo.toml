@@ -37,7 +37,7 @@ stonetread-agui = { path = "crates/stonetread-agui", version = "=0.3.2" }
 ag-ui-a2ui = { version = "=1.0.0-alpha.4", features = ["ag-ui"] }
 ag-ui = { version = "=1.0.0-alpha.4", default-features = false }
 # MCP client for stonetread-mcp: Streamable HTTP over the workspace's reqwest, no server parts.
-rmcp = { version = "=3.15.0", default-features = false, features = [
+rmcp = { version = "=3.16.0", default-features = false, features = [
   "client",
   "reqwest",
   "transport-streamable-http-client-reqwest",
@@ -61,7 +61,7 @@ schemars = "1.2.3"
 serde_path_to_error = "0.1.20"
 strum = { version = "0.28.0", features = ["derive"] }
 hex = "0.4.3"
-jsonschema = { version = "0.66.1", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 # RFC 6902 patches for the thread's shared state (the version ag-ui already brings in).
 json-patch = { version = "4.2.0", default-features = false }
 unicode-segmentation = "1.12"
