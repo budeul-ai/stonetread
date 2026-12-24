@@ -11,7 +11,7 @@ use futures::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
     ClientCapabilities, ClientConfig, ClientJsonRpcMessage, ClientNotification, ClientRequest,
-    Implementation, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerResult,
+    Implementation, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerResult, Tool,
 };
 use rmcp::service::{ClientCacheConfig, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
@@ -23,6 +23,7 @@ use rmcp::transport::streamable_http_client::{
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 
 use crate::outcome::{Failure, sort_start};
+use crate::registry::Chosen;
 
 mod negotiation;
 
@@ -100,8 +101,31 @@ pub(crate) struct Conn {
     pub(crate) revision: ProtocolRevision,
     pub(crate) service: RunningService<RoleClient, ClientConfig>,
     pub(crate) oversized: Oversized,
-    pub(crate) listed: AtomicBool,
+    listed: Mutex<ListedTools>,
     pub(crate) posts: tokio::sync::Semaphore,
+}
+
+// Toolsets with different selections may share an rmcp connection. Only a positive
+// match from the latest complete listing for this selection can skip a preflight read.
+#[derive(Default)]
+struct ListedTools {
+    chosen: Chosen,
+    names: HashSet<String>,
+}
+
+impl Conn {
+    pub(crate) fn lists(&self, chosen: &Chosen, name: &str) -> bool {
+        let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        &listed.chosen == chosen && listed.names.contains(name)
+    }
+
+    pub(crate) fn replace_listing(&self, chosen: &Chosen, tools: &[Tool]) {
+        let listing = ListedTools {
+            chosen: chosen.clone(),
+            names: tools.iter().map(|tool| tool.name.to_string()).collect(),
+        };
+        *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = listing;
+    }
 }
 
 /// What a client is started with.
@@ -198,7 +222,7 @@ pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
         revision,
         service,
         oversized,
-        listed: AtomicBool::new(false),
+        listed: Mutex::default(),
         posts: tokio::sync::Semaphore::new(MAX_POSTS),
     })
 }

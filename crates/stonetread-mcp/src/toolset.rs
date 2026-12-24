@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -131,22 +130,37 @@ impl McpToolsetBuilder {
     /// [`ProtocolRevision::Auto`]. An explicit revision takes precedence in either order.
     /// Combining this with another account binding or separate account settings is an error.
     ///
+    /// Use a connection ID verified for this endpoint and owner. Each provider captures
+    /// that ID to select the credential. [`CredentialRequest::requested_by`] identifies the
+    /// requester, who may differ from the owner or be absent. Check the caller's access to
+    /// the bound connection in `load` before returning its credential.
+    ///
     /// ```no_run
-    /// # use stonetread_core::{Agent, Author, ToolError};
-    /// # use stonetread_mcp::{CredentialRequest, McpToolset};
-    /// # async fn load(_: CredentialRequest) -> Result<Option<String>, ToolError> {
-    /// #     Err(ToolError::new("supply the account credential"))
-    /// # }
-    /// let owner = Author::user("sam");
-    /// let parcels = McpToolset::http("parcels", "https://parcels.example/mcp/")
-    ///     .for_account("parcels-1", owner.clone(), load)
-    ///     .build()?;
-    /// let orders = McpToolset::http("orders", "https://orders.example/mcp/")
-    ///     .for_account("orders-1", owner, load)
-    ///     .build()?;
-    /// let agent = Agent::builder("assistant").name("Assistant").model("model")
-    ///     .toolsets([parcels, orders]).build()?;
-    /// # Ok::<(), stonetread_core::Error>(())
+    /// use stonetread_core::{Agent, Author, Error, ToolError};
+    /// use stonetread_mcp::{CredentialRequest, McpToolset};
+    ///
+    /// fn assistant<F, Fut>(
+    ///     owner: Author, parcels_id: String, orders_id: String, load: F,
+    /// ) -> Result<Agent, Error>
+    /// where
+    ///     F: Fn(String, CredentialRequest) -> Fut + Clone + Send + Sync + 'static,
+    ///     Fut: Future<Output = Result<Option<String>, ToolError>> + Send + 'static,
+    /// {
+    ///     let connect = |name: &str, url: &str, connection_id: String| {
+    ///         let load = load.clone();
+    ///         McpToolset::http(name, url)
+    ///             .for_account(connection_id.clone(), owner.clone(), move |request| {
+    ///                 load(connection_id.clone(), request)
+    ///             })
+    ///             .build()
+    ///     };
+    ///     let parcels = connect("parcels", "https://parcels.example/mcp/", parcels_id)?;
+    ///     let orders = connect("orders", "https://orders.example/mcp/", orders_id)?;
+    ///     Agent::builder("assistant")
+    ///         .model("model")
+    ///         .toolsets([parcels, orders])
+    ///         .build()
+    /// }
     /// ```
     #[must_use]
     pub fn for_account<F, Fut>(
@@ -679,6 +693,9 @@ impl McpToolset {
         look_for: Option<&str>,
     ) -> std::result::Result<(ListEntry, bool), Failure> {
         let pages = self.read_pages(conn, look_for).await?;
+        if self.needs_listing(conn) {
+            conn.replace_listing(&self.chosen, &pages.tools);
+        }
         let entry = ListEntry::new(
             pages.tools,
             pages.server_tools,
@@ -762,7 +779,6 @@ impl McpToolset {
             if let Some(next) = page.next_cursor {
                 cursor = Some(next);
             } else {
-                conn.listed.store(true, Ordering::Release);
                 return Ok(pages);
             }
         }
@@ -949,26 +965,30 @@ impl McpToolset {
         })
     }
 
-    // A cached public listing may have been read by another client. Prime this client's
-    // parameter headers before dispatch if a header-mismatch retry is not available.
+    fn needs_listing(&self, conn: &Conn) -> bool {
+        !self.account_key.transport.retry_calls || conn.revision == ProtocolRevision::V2025_11_25
+    }
+
+    // A public list may have come from another client. Ensure this client has the
+    // selected tool's parameter headers before dispatch, without a header-mismatch retry.
     async fn ensure_listing(
         &self,
         conn: &Conn,
         tool: &str,
         cx: &ToolContext,
     ) -> std::result::Result<(), Failure> {
-        let transport = &self.account_key.transport;
-        if (!transport.retry_calls || conn.revision == ProtocolRevision::V2025_11_25)
-            && !conn.listed.load(Ordering::Acquire)
-        {
-            let pages = until_stopped(cx, self.read_pages(conn, Some(tool)))
-                .await
-                .map_err(before_dispatch)?;
-            if !pages.saw {
-                return Err(Failure::ToolGone(
-                    "the server does not list this tool".into(),
-                ));
-            }
+        if !self.needs_listing(conn) || conn.lists(&self.chosen, tool) {
+            return Ok(());
+        }
+        let pages = until_stopped(cx, self.read_pages(conn, None))
+            .await
+            .map_err(before_dispatch)?;
+        conn.replace_listing(&self.chosen, &pages.tools);
+        // Check this read, even when another selection refreshes the connection concurrently.
+        if !pages.tools.iter().any(|listed| listed.name == tool) {
+            return Err(Failure::ToolGone(
+                "the server does not list this tool".into(),
+            ));
         }
         Ok(())
     }

@@ -684,3 +684,130 @@ fn auto_legacy(r: &RawRequest) -> Raw {
         legacy(r)
     }
 }
+
+#[tokio::test]
+async fn absent_members_never_dispatch_even_on_the_second_call() {
+    for revision in [Auto, V2026_07_28, V2025_11_25] {
+        let server = raw_server(move |r| match revision {
+            V2025_11_25 => legacy(r),
+            _ => modern(r),
+        })
+        .await;
+        let set = toolset(&server.url)
+            .protocol_revision(revision)
+            .retry_calls(false)
+            .account("same")
+            .credentials(always("sample"))
+            .tools(["missing"])
+            .build()
+            .unwrap();
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            answers.push(set.call(call("missing", json!({})), &cx("alice")).await);
+        }
+        assert_eq!(server.count("tools/call"), 0, "{revision:?}");
+        assert!(
+            answers
+                .iter()
+                .all(|r| matches!(r, Err(ToolsetCallError::ToolChanged(_))))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_listing_for_another_filter_credential_or_revision_cannot_authorize_a_missing_member() {
+    let server =
+        raw_server(
+            |r| match (r.header("authorization"), r.header("mcp-protocol-version")) {
+                (Some("Bearer secondary"), _) => auto_legacy(r),
+                (_, Some("2025-11-25")) => legacy(r),
+                _ => modern(r),
+            },
+        )
+        .await;
+    let configured = |revision, account: &'static str, token, name: &str| {
+        toolset(&server.url)
+            .protocol_revision(revision)
+            .retry_calls(false)
+            .account(account)
+            .credentials(always(token))
+            .tools([name])
+            .build()
+            .expect("valid settings")
+    };
+    let start = run_start("alice");
+    for set in [
+        configured(Auto, "primary", "primary", "inspect"),
+        configured(Auto, "secondary", "secondary", "track"),
+        configured(V2025_11_25, "primary", "primary", "track"),
+    ] {
+        assert_eq!(set.list_tools(&start).await.unwrap().tools.len(), 1);
+    }
+    let missing = configured(Auto, "primary", "primary", "track");
+    let wrong_version = configured(V2025_11_25, "primary", "primary", "inspect");
+    let wrong_account = configured(Auto, "secondary", "secondary", "inspect");
+    for (set, name) in [
+        (&missing, "track"),
+        (&wrong_version, "inspect"),
+        (&wrong_account, "inspect"),
+    ] {
+        let result = set.call(call(name, json!({})), &cx("alice")).await;
+        assert!(
+            matches!(result, Err(ToolsetCallError::ToolChanged(_))),
+            "{name}: {result:?}"
+        );
+    }
+    assert_eq!(server.count("tools/call"), 0);
+    configured(Auto, "primary", "primary", "inspect")
+        .call(inspect("owner", "repo"), &cx("alice"))
+        .await
+        .unwrap();
+    assert_eq!(server.count("tools/call"), 1);
+}
+
+#[tokio::test]
+async fn explicit_selection_cannot_extend_another_toolsets_first_64() {
+    let server = server().await;
+    *server.state.tools.lock().unwrap() = (0..65).map(|n| format!("tool-{n}")).collect();
+    let explicit = toolset(&server.url)
+        .tools(["tool-64"])
+        .retry_calls(false)
+        .build()
+        .unwrap();
+    let regular = toolset(&server.url).retry_calls(false).build().unwrap();
+    let listed = explicit.list_tools(&run_start("alice")).await.unwrap();
+    assert_eq!(listed.tools[0].name(), "tool-64");
+    for _ in 0..2 {
+        assert!(matches!(
+            regular.call(call("tool-64", json!({})), &cx("alice")).await,
+            Err(ToolsetCallError::ToolChanged(_))
+        ));
+    }
+    assert_eq!(server.state.tool_calls(), 0);
+    explicit
+        .call(call("tool-64", json!({})), &cx("alice"))
+        .await
+        .unwrap();
+    assert_eq!(server.state.tool_calls(), 1);
+}
+
+#[tokio::test]
+async fn a_completed_refresh_replaces_members_instead_of_accumulating_them() {
+    let server = server().await;
+    *server.state.list_ttl_ms.lock().unwrap() = Some(0);
+    let set = toolset(&server.url)
+        .protocol_revision(Auto)
+        .tools(["echo"])
+        .build()
+        .unwrap();
+    set.list_tools(&run_start("alice")).await.unwrap();
+    server.state.tools.lock().unwrap().clear();
+    set.list_tools(&run_start("alice")).await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            set.call(call("echo", json!({})), &cx("alice")).await,
+            Err(ToolsetCallError::ToolChanged(_))
+        ));
+    }
+    assert_eq!(server.state.tool_calls(), 0);
+}

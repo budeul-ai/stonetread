@@ -12,29 +12,39 @@ import TabItem from '@theme/TabItem';
 
 ## Rust에서 계정 연결하기 {#for-account}
 
-Rust SDK의 `mcp` 기능을 켜고 계정 ID, 소유자, 자격 증명 함수를 `for_account`에 전달한다. `load_parcels`는 앱이 검증한 연결에서 호출할 때마다 토큰을 읽는다. 인자는 `CredentialRequest`이고 반환값은 `Result<Option<String>, ToolError>`인 비동기 함수다.
+Rust SDK의 `mcp` 기능을 켜고 `McpToolset::http(name, url).for_account(connection_id, owner, credentials).build()?`로 계정을 연결한다. `connection_id`는 앱이 서버 주소와 소유자를 확인해 발급한 연결 ID다.
+
+서버가 여러 개면 각 콜백에 해당 연결 ID를 고정한다. 아래 예제는 배송 서버와 주문 서버에 서로 다른 ID를 지정하고 `toolsets`로 한 Agent에 등록한다.
 
 ```rust
-use stonetread::mcp::McpToolset;
-use stonetread::{Agent, Author};
+use stonetread::mcp::{CredentialRequest, McpToolset};
+use stonetread::{Agent, Author, Error, ToolError};
 
-let owner = Author::user("sam");
-let parcels = McpToolset::http("parcels", "https://parcels.example/mcp/")
-    .for_account("parcels-1", owner.clone(), load_parcels)
-    .build()?;
+fn assistant<F, Fut>(
+    owner: Author, parcels_id: String, orders_id: String, load: F,
+) -> Result<Agent, Error>
+where
+    F: Fn(String, CredentialRequest) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Result<Option<String>, ToolError>> + Send + 'static,
+{
+    let connect = |name: &str, url: &str, connection_id: String| {
+        let load = load.clone();
+        McpToolset::http(name, url)
+            .for_account(connection_id.clone(), owner.clone(), move |request| {
+                load(connection_id.clone(), request)
+            })
+            .build()
+    };
+    let parcels = connect("parcels", "https://parcels.example/mcp/", parcels_id)?;
+    let orders = connect("orders", "https://orders.example/mcp/", orders_id)?;
+    Agent::builder("assistant")
+        .model("model")
+        .toolsets([parcels, orders])
+        .build()
+}
 ```
 
-여러 서버를 연결하려면 각 계정의 자격 증명 함수를 따로 지정하고, 서로 다른 이름의 Toolset을 `toolsets`에 등록한다.
-
-```rust
-let orders = McpToolset::http("orders", "https://orders.example/mcp/")
-    .for_account("orders-1", owner, load_orders)
-    .build()?;
-let agent = Agent::builder("assistant")
-    .model("model")
-    .toolsets([parcels, orders])
-    .build()?;
-```
+`load`는 고정한 연결 ID로 해당 계정의 자격 증명을 찾고, 요청자가 이 연결을 사용할 수 있는지 확인한 뒤 토큰을 반환한다. `request.requested_by()`는 실행 요청자다. 연결 소유자와 다르거나 `None`일 수 있으므로 이 값으로 사용할 계정을 고르지 않는다.
 
 `for_account`는 [프로토콜 자동 협상](#transport-options)을 기본으로 사용한다. 기존 `account`·`account_owner`·`credentials` 방식도 유지한다. 두 방식을 섞거나 계정 ID 없이 `credentials`만 지정하면 빌드가 실패한다.
 
