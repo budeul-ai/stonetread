@@ -11,7 +11,7 @@ use rmcp::transport::DynamicTransportError;
 use rmcp::transport::streamable_http_client::StreamableHttpError;
 use stonetread_core::ToolsetCallError;
 
-use crate::connect::not_followed;
+use crate::connect::{INVALID_INITIALIZE, not_followed};
 
 /// How a failed step came out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +82,8 @@ pub(crate) enum Step {
 
 /// Sorts an error of the Streamable HTTP transport.
 pub(crate) fn sort_transport(error: &DynamicTransportError, step: Step) -> Failure {
-    tracing::debug!(error = %error, "MCP transport error");
+    // A transport diagnostic can contain a server's entire response body.
+    tracing::debug!(?step, "MCP transport error");
     let Some(http) = http_error(error) else {
         return Failure::Unknown("the connection to the tool server failed".into());
     };
@@ -139,6 +140,9 @@ pub(crate) fn sort_transport(error: &DynamicTransportError, step: Step) -> Failu
         | StreamableHttpError::TransportChannelClosed => {
             Failure::NotSent("the request to the tool server could not be made".into())
         }
+        StreamableHttpError::UnexpectedServerResponse(text) if text == INVALID_INITIALIZE => {
+            Failure::NotSent(INVALID_INITIALIZE.into())
+        }
         StreamableHttpError::UnexpectedServerResponse(text) => sort_status_text(text),
         _ => Failure::Unknown("the tool server's answer could not be read".into()),
     }
@@ -175,8 +179,11 @@ fn sort_status_text(text: &str) -> Failure {
 
 /// Sorts a failed start. A start sends no tool call, so nothing is "unknown" here: what would
 /// be unknown for a call is a server that did not answer the start.
-pub(crate) fn sort_start(error: &ClientInitializeError) -> Failure {
+pub(crate) fn sort_start(error: &ClientInitializeError, version: &str) -> Failure {
     match error {
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
+            sort_start(fallback, "2025-11-25")
+        }
         ClientInitializeError::TransportError { error, .. } => {
             match sort_transport(error, Step::Other) {
                 Failure::Unknown(_) => {
@@ -186,13 +193,13 @@ pub(crate) fn sort_start(error: &ClientInitializeError) -> Failure {
             }
         }
         ClientInitializeError::NoCompatibleProtocolVersion { .. } => {
-            Failure::NotSent("the tool server does not support MCP 2026-07-28".into())
+            Failure::NotSent(format!("the tool server does not support MCP {version}"))
         }
         ClientInitializeError::ConnectionClosed(_) => {
             Failure::NoAnswer("the tool server did not complete the MCP start".into())
         }
-        other => {
-            tracing::debug!(error = %other, "MCP start failed");
+        _ => {
+            tracing::debug!("MCP start failed");
             Failure::NotSent("the tool server did not complete the MCP start".into())
         }
     }

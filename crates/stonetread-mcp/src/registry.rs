@@ -14,7 +14,7 @@ use lru::LruCache;
 use moka::future::Cache;
 use rmcp::model::Tool;
 
-use crate::connect::{Conn, Http, http_client};
+use crate::connect::{Conn, Http, Transport, http_client};
 use crate::outcome::Failure;
 
 /// Close connections after this much time without a request.
@@ -39,8 +39,9 @@ pub(crate) type Chosen = Option<Arc<Vec<String>>>;
 
 /// The server, the fixed headers and the account: what "per account" means without the
 /// credential ("규칙": 서버 주소, 고정 헤더, 계정의 이름표).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct AccountKey {
+    pub(crate) transport: Transport,
     pub(crate) url: String,
     /// Sorted by name.
     pub(crate) headers: Vec<(String, String)>,
@@ -55,6 +56,7 @@ pub(crate) struct AccountKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ClientKey {
     pub(crate) account: AccountKey,
+    pub(crate) negotiated: Option<crate::ProtocolRevision>,
     fingerprint: Option<u128>,
 }
 
@@ -63,12 +65,16 @@ enum ListKey {
     /// A list the server called private.
     Private(ClientKey, Chosen),
     /// A list the server called public: the same for every account and credential.
-    Public {
-        url: String,
-        headers: Vec<(String, String)>,
-        client_info: (String, String),
-        chosen: Chosen,
-    },
+    Public(AccountKey, Chosen),
+}
+
+impl ListKey {
+    /// A public listing omits just the identity. All transport settings stay in the key.
+    fn public(key: &ClientKey, chosen: &Chosen) -> Self {
+        let mut endpoint = key.account.clone();
+        endpoint.account = None;
+        Self::Public(endpoint, chosen.clone())
+    }
 }
 
 /// A tool list as read from the server, cut to what one toolset chooses.
@@ -186,6 +192,7 @@ impl Registry {
     pub(crate) fn client_key(&self, account: &AccountKey, token: Option<&str>) -> ClientKey {
         ClientKey {
             account: account.clone(),
+            negotiated: None,
             fingerprint: token.map(|token| self.fingerprint(token)),
         }
     }
@@ -256,12 +263,7 @@ impl Registry {
             .get(&private)
             .filter(|entry| entry.is_fresh())
             .or_else(|| {
-                let public = ListKey::Public {
-                    url: key.account.url.clone(),
-                    headers: key.account.headers.clone(),
-                    client_info: key.account.client_info.clone(),
-                    chosen: chosen.clone(),
-                };
+                let public = ListKey::public(key, chosen);
                 lists.get(&public).filter(|entry| entry.is_fresh())
             })
             .cloned()
@@ -326,12 +328,7 @@ impl Registry {
         public: bool,
     ) {
         let list_key = if public {
-            ListKey::Public {
-                url: key.account.url.clone(),
-                headers: key.account.headers.clone(),
-                client_info: key.account.client_info.clone(),
-                chosen: chosen.clone(),
-            }
+            ListKey::public(key, chosen)
         } else {
             ListKey::Private(key.clone(), chosen.clone())
         };
@@ -403,6 +400,7 @@ mod tests {
 
     fn account(label: &str) -> AccountKey {
         AccountKey {
+            transport: Transport::default(),
             url: "http://127.0.0.1:1/mcp".into(),
             headers: Vec::new(),
             account: Some(label.into()),

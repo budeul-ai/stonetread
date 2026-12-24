@@ -119,11 +119,15 @@ Rust와 Python에서는 HTTP 서버 연결에 `McpToolset`, 네트워크 없는 
 
 ### MCP에서 쓰는 것
 
-`McpToolset`은 Streamable HTTP로 **MCP 2026-07-28**만 사용한다. 클라이언트는 `server/discover`로 지원 여부를 확인한 뒤 `tools/list`, `tools/call`을 보낸다. 세션 없이 요청하고, 목록이 여러 페이지이면 `nextCursor`를 따라간다. 고정 헤더는 계정 이외의 설정에 사용하고, bearer 인증은 `credentials` 콜백으로 제공한다.
+`McpToolset`의 기본 설정은 Streamable HTTP와 **MCP 2026-07-28**이다. 클라이언트는 `server/discover`로 지원 여부를 확인한 뒤 `tools/list`, `tools/call`을 보낸다. 세션 없이 요청하고, 목록이 여러 페이지이면 `nextCursor`를 따라간다. 고정 헤더는 계정 이외의 설정에 사용하고, bearer 인증은 `credentials` 콜백으로 제공한다.
+
+Rust 빌더에서 `protocol_revision(ProtocolRevision::V2025_11_25)`를 지정하면 세션 없이 `initialize`와 `notifications/initialized`를 사용한다. 이 버전의 도구 목록은 계정 간에 공유하지 않고 매번 새로 읽는다. `ProtocolRevision::Auto`는 서버가 구형임을 확인한 경우에만 초기화하고 협상된 버전과 자격별로 목록을 구분한다. 도구를 호출한 뒤에는 버전을 바꾸거나 재전송하지 않는다. [버전·TLS 설정](../components/mcp.mdx#transport-options)
 
 ### `rmcp` 위에서
 
-서버가 호출 전에 `Mcp-Param-*` 헤더 불일치(`-32020`)를 보고하면 목록을 갱신해 한 번 재시도한다. 응답 스트림이 실행 결과 없이 끊기면 처리 여부가 불명확한 호출이다. 읽은 텍스트 결과는 모델에 제공할 때 64 KiB로 제한한다.
+기본 설정에서 서버가 호출 전에 `Mcp-Param-*` 헤더 불일치(`-32020`)를 보고하면 목록을 갱신해 한 번 재시도한다. 응답 스트림이 실행 결과 없이 끊기면 처리 여부가 불명확한 호출이다. 읽은 텍스트 결과는 모델에 제공할 때 64 KiB로 제한한다.
+
+`retry_calls(false)`를 지정하면 토큰 갱신과 헤더 오류에 따른 재호출을 끈다. [소유자 단일 호출](../components/mcp.mdx#call-once)과 [기존 Toolset의 승인 규칙을 적용하는 호출](../components/mcp.mdx#call-raw)은 이 설정과 무관하게 연결과 목록을 새로 준비하고 한 번만 전송한다.
 
 #### 실패를 가르는 법
 
