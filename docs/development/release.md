@@ -35,7 +35,8 @@
 ## 릴리스 후보 준비
 
 1. 새 버전이 필요하면 워크스페이스 버전과 내부 의존성 8개의 `=X.Y.Z`를 함께 바꾸고
-   `cargo update --workspace`를 실행한다. 별도 워크스페이스인 `examples/deskhand`, `examples/handbook`,
+   `cargo update --workspace`를 실행한다. `admin/Cargo.toml`의 SDK 버전도 같은 값으로 맞춘다.
+   별도 워크스페이스인 `admin`, `examples/deskhand`, `examples/handbook`, `examples/museum`,
    `examples/team-interop`의 Cargo.lock도 갱신한다. Python 의존성이 바뀌면 바인딩과 예제의 `uv lock`을 실행한다.
 2. [변경 기록](../../CHANGELOG.md)과 설치 예제를 검토한다. Rust 최소 버전은 1.100이고
    개발·릴리스 도구는 [rust-toolchain.toml](../../rust-toolchain.toml)에 고정한다.

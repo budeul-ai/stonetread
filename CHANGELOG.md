@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.7
+
+- Inspect a task input and the run reserved for it in Rust and Python. A reserved run or a reply does not establish that the instruction was followed. Run preparation now exposes the task's team link.
+- Verify a persisted tool result against its original call, approval and reply. Follow run relationships across continuations without parsing stored messages.
+- Submit one host-selected server tool in Rust without a model step. The existing permission gate, answer and recovery paths handle it. Read its private result with the authenticated account owner, or the requester for an unbound call. Recheck remembered grants before delivery and disclosure.
+- Use isolated HTTP sessions and explicitly configured bearer-free accounts in agent MCP toolsets. An application with its own authorization and request ledger can make a single owner-scoped MCP call.
+- Configure Chat Completions headers, per-model response delivery, media selection and transport limits. Interrupted streams and incomplete responses are reported as failures.
+- Supply a job backend and schedule delayed jobs or follow-ups against the storage clock. A duplicate submission preserves the first deadline. Workers recheck the lease before entering a handler.
+- Align retention and deletion in memory and MySQL. No additional schema migration is required from 0.3.6. Upgrade all execution and recovery workers before admitting host-selected tool invocations. Drain those requests before rolling back.
+
 ## 0.3.6
 
 - Plan independent root tasks with `TaskGraph` in Rust and Python. Evaluate dependencies, usable results, capacity and pending cancellation from the application's current snapshot. The graph keeps no additional execution state.
