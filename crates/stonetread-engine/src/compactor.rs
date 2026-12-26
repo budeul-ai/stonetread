@@ -209,6 +209,34 @@ fn cut(live: &Live, window: &Window, keep_recent: u32) -> Option<u64> {
     None
 }
 
+/// A summary can outlive the task. Leave the private host observation
+/// and the associated arguments out of both compaction interfaces.
+fn compactable(live: &Live, window: &Window) -> Vec<StoredMessage> {
+    let hidden: HashSet<_> = window
+        .results
+        .values()
+        .filter(|row| !row.visible && row.role == Role::Tool)
+        .filter_map(|row| row.tool_call_id.as_ref())
+        .collect();
+    window
+        .messages
+        .iter()
+        .filter(|row| row.message.is_read_by(live.key()))
+        .filter(|row| {
+            row.tool_call_id
+                .as_ref()
+                .is_none_or(|id| !hidden.contains(id))
+        })
+        .cloned()
+        .map(|mut row| {
+            row.message
+                .tool_calls
+                .retain(|call| !hidden.contains(&call.id));
+            row
+        })
+        .collect()
+}
+
 /// The text of the summary request: the earlier summary and the messages up to `through` as
 /// the agent reads them, each cut.
 fn summary_text(live: &Live, window: &Window, through: u64) -> String {
@@ -216,11 +244,9 @@ fn summary_text(live: &Live, window: &Window, through: u64) -> String {
         first_unread: window.first_unread,
         kept: None,
         compaction: window.compaction.clone(),
-        messages: window
-            .messages
-            .iter()
+        messages: compactable(live, window)
+            .into_iter()
             .filter(|stored| stored.seq <= through)
-            .cloned()
             .collect(),
         results: window.results.clone(),
         calls: window.calls.clone(),
@@ -559,10 +585,8 @@ fn what_the_request_reads(live: &Live, window: &Window) -> Vec<StoredMessage> {
         .filter(|stored| is_own(live, stored))
         .flat_map(|stored| stored.message.tool_calls.iter().map(|call| &call.id))
         .collect();
-    window
-        .messages
-        .iter()
-        .filter(|stored| stored.message.is_read_by(live.key()))
+    compactable(live, window)
+        .into_iter()
         .filter(|stored| {
             let message = &stored.message;
             match message.role {
@@ -578,7 +602,6 @@ fn what_the_request_reads(live: &Live, window: &Window) -> Vec<StoredMessage> {
                 Role::User | Role::System | Role::Developer => true,
             }
         })
-        .cloned()
         .collect()
 }
 

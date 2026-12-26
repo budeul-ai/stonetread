@@ -208,6 +208,43 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// A hidden host result is scoped to its task. Recheck on every step,
+    /// including a cached transcript and a resumed continuation.
+    async fn check_observations(&mut self, live: &Live) -> Result<(), Exit> {
+        let mut removed = std::collections::HashSet::new();
+        for call in self.calls.values() {
+            if call.status != stonetread_core::ToolCallStatus::Unknown {
+                continue;
+            }
+            let Some(seq) = call.result_seq else { continue };
+            // A run can itself have written a final "reply unknown" message.
+            // Only an independent host observation needs the extra lookup.
+            if let Some(row) = self.results.get(&seq)
+                && (!stonetread_core::store::ToolObservation::needs_verification(row)
+                    || Box::pin(read(|| crate::team::may_read_observation(live, call, row)))
+                        .await?)
+            {
+                continue;
+            }
+            removed.insert(call.tool_call_id.clone());
+            self.results.remove(&seq);
+        }
+        if !removed.is_empty() {
+            self.calls.retain(|id, _| !removed.contains(id));
+            self.messages.retain_mut(|message| {
+                message
+                    .message
+                    .tool_calls
+                    .retain(|call| !removed.contains(&call.id));
+                message
+                    .tool_call_id
+                    .as_ref()
+                    .is_none_or(|id| !removed.contains(id))
+            });
+        }
+        Ok(())
+    }
+
     /// Transcript messages are append-only. An own step can be beyond an unread input.
     /// Retain only the contiguous prefix so a later merge still sees that intervening input.
     /// Mutable call and question records are read again on every step.
@@ -338,7 +375,7 @@ async fn read_window(
         }
         None => None,
     };
-    Ok(Window {
+    let mut window = Window {
         compaction,
         messages,
         first_unread,
@@ -346,7 +383,9 @@ async fn read_window(
         results,
         calls,
         questions,
-    })
+    };
+    window.check_observations(live).await?;
+    Ok(window)
 }
 
 /// Restore exactly the plan's input after compaction. Without a plan the newest

@@ -42,6 +42,17 @@ pub(crate) fn run(run: &RunRef) -> Result<()> {
     run.run_id.validate()
 }
 
+pub(crate) fn retry_target(
+    target: &stonetread_core::store::RetryTarget,
+    client_tool_timeout: std::time::Duration,
+) -> Result<()> {
+    run(&target.run)?;
+    target.approval.id.validate()?;
+    target.retry.id.validate()?;
+    target.retry.run_id.validate()?;
+    duration("the client tool timeout", client_tool_timeout)
+}
+
 /// Every run of a list.
 pub(crate) fn runs(runs: &[RunRef]) -> Result<()> {
     runs.iter().try_for_each(run)

@@ -16,7 +16,7 @@ use crate::plans::failed_without_error;
 use crate::wait::Waiter;
 mod results;
 pub use results::{RunToolOutcome, ToolResultRef, VerifiedToolResult};
-pub(crate) use results::{invocation_result, task_result};
+pub(crate) use results::{invocation_result, matches_call, task_result};
 
 /// A run that exists. The run goes on whether or not this is kept.
 #[derive(Clone)]

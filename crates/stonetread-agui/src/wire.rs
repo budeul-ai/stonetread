@@ -147,8 +147,11 @@ pub(crate) fn time(at: UtcDateTime) -> String {
 
 /// A stored message as an AG-UI message (output.md row `MESSAGES_SNAPSHOT`). `None` for a
 /// message that cannot be put on the wire (a tool message without its call, an activity
-/// without content); logged with a warning. Only visible messages are given to it.
+/// without content). Hidden rows are also filtered here, including in thread news.
 pub(crate) fn message(message: &Message, seq: Option<u64>) -> Option<ag_ui::Message> {
+    if !message.visible {
+        return None;
+    }
     let mut wire = JsonObject::new();
     wire.insert("id".into(), json!(message.id.as_str()));
     wire.insert("role".into(), json!(message.role.as_str()));
@@ -418,6 +421,16 @@ pub(crate) fn remember(offer: &stonetread_core::RememberOffer) -> Value {
 mod tests {
     use serde_json::json;
     use stonetread_core::{AllowedBy, Author, Message};
+
+    #[test]
+    fn private_observations_never_reach_public_messages() {
+        let observation = Message::tool("private-call", "internal receipt")
+            .visible(false)
+            .for_agent("desk");
+        for seq in [None, Some(11)] {
+            assert!(super::message(&observation, seq).is_none());
+        }
+    }
 
     /// A stored tool message of a call that ran says, in a snapshot
     /// (and in `stonetread.message`), how its call came to run and who approved it. Nothing else

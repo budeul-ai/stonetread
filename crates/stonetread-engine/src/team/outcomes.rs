@@ -71,7 +71,7 @@ pub struct TaskToolOutcome {
 }
 
 impl TaskHandle {
-    async fn outcome_team(&self, by: &Author) -> Result<Team> {
+    pub(super) async fn outcome_team(&self, by: &Author) -> Result<Team> {
         by.validate()?;
         let record = load(&self.inner, root_of(&self.id)).await?;
         let team = decode(&record)?;

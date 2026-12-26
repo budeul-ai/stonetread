@@ -26,7 +26,7 @@ pub(crate) struct Questions {
     store: Arc<dyn Store>,
     translator: Arc<dyn EventTranslator>,
     may_answer: Option<Arc<MayAnswerFn>>,
-    may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
+    visibility: QuestionVisibility,
     client_tool_timeout: Duration,
     hook_timeout: Option<Duration>,
 }
@@ -71,17 +71,20 @@ struct Check<'q> {
     answerer: Option<Author>,
 }
 
-impl Questions {
+/// The run body can check access to a previous question without getting a store writer.
+#[derive(Clone)]
+pub(crate) struct QuestionVisibility {
+    pub(crate) check: Option<Arc<stonetread_core::MayViewQuestionFn>>,
+    pub(crate) hook_timeout: Option<Duration>,
+}
+
+impl QuestionVisibility {
     /// A custom answer hook can depend on the submitted answer. Never call it with a fake answer.
-    pub(crate) async fn may_view_question(
-        &self,
-        q: &stonetread_core::PendingQuestion,
-        by: &Author,
-    ) -> bool {
+    pub(crate) async fn allows(&self, q: &stonetread_core::PendingQuestion, by: &Author) -> bool {
         if !q.blocking || !q.gates_call || by.validate().is_err() {
             return false;
         }
-        let Some(check) = &self.may_view_question else {
+        let Some(check) = &self.check else {
             return q.default_may_answer(by);
         };
         let result = AssertUnwindSafe(async { check(q, by).await }).catch_unwind();
@@ -97,22 +100,41 @@ impl Questions {
         }
     }
 
+    pub(crate) async fn allows_target(&self, target: &stonetread_core::store::RetryTarget) -> bool {
+        self.allows(&target.approval, &target.approved_by).await
+            && self.allows(&target.retry, &target.approved_by).await
+    }
+}
+
+impl Questions {
+    pub(crate) async fn may_view_question(
+        &self,
+        q: &stonetread_core::PendingQuestion,
+        by: &Author,
+    ) -> bool {
+        self.visibility.allows(q, by).await
+    }
+
+    pub(crate) async fn allows_target(&self, target: &stonetread_core::store::RetryTarget) -> bool {
+        self.visibility.allows_target(target).await
+    }
+
     pub(crate) fn has_approval_policy(&self) -> bool {
-        self.may_answer.is_some() && self.may_view_question.is_some()
+        self.may_answer.is_some() && self.visibility.check.is_some()
     }
 
     pub(crate) fn new(
         store: Arc<dyn Store>,
         translator: Arc<dyn EventTranslator>,
         may_answer: Option<Arc<MayAnswerFn>>,
-        may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
+        visibility: QuestionVisibility,
         settings: &crate::EngineSettings,
     ) -> Self {
         Self {
             store,
             translator,
             may_answer,
-            may_view_question,
+            visibility,
             client_tool_timeout: settings.client_tool_timeout,
             hook_timeout: settings.hook_timeout,
         }

@@ -222,7 +222,7 @@ async fn message(
         .filter(|m| m.seq == seq && m.role == role && !m.incomplete))
 }
 
-fn matches_call(source: &StoredMessage, call: &ToolCallRecord) -> bool {
+pub(crate) fn matches_call(source: &StoredMessage, call: &ToolCallRecord) -> bool {
     source.run_id.as_ref() == Some(&call.run_id)
         && source
             .tool_calls

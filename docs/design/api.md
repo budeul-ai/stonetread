@@ -58,6 +58,8 @@
 | 현재 사용자에게 보이는 도구 질문 조회 | `questions_for(&thread, &user)` | `questions_for(thread, by=user)` |
 | 해당 Task와 하위 Task의 질문 대기 | `task.wait_for_questions(&user)` | `task.wait_for_questions(by=user)` |
 | 요청자가 [도구 호출별 효과·상태·사유](delegated-approvals.md#outcomes) 조회 | `task.tool_outcomes(&user)` | `task.tool_outcomes(by=user)` |
+| 승인한 호출의 응답이 유실되면 [원본을 조회하고 같은 Task 재개](delegated-approvals.md#retry-observation) | `task.retry_target(&user, &question)`, `task.reconcile_retry(&user, &target, &observation)` | Rust 전용 |
+| 원 호출과 연결된 별도 관찰 조회 | `task.tool_observation(&user, &outcome)` | Rust 전용 |
 | [실행 관계](delegated-approvals.md#result-references) 조회 | `run.relations()` | `run.relations()` |
 | 원래 실행의 호출 상태 조회 | `run.tool_call(&id)` | `run.tool_call(id)` |
 | 승인된 범위에서 저장된 원문 대조 | `task.tool_result(&user, &entry)`, `run.tool_result(&id, Some(&user))` | `task.tool_result(entry, by=user)`, `run.tool_result(id, by=user)` |

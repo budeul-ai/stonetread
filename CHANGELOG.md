@@ -1,7 +1,14 @@
 # Changelog
 
+## 0.3.9
+
+- A Rust host can check a pending retry against an independent read of the original resource. `TaskHandle::retry_target`, `reconcile_retry` and `tool_observation` let the same task resume without resending the action. The original result stays unknown. A separate observation records the current state.
+- Memory and MySQL keep the observation, closed retry and continuation together using the current schema. Upgrade every worker that can take over a task before enabling this operation. Other stores must opt in.
+- The museum's `return_check` example exercises a lost reply, a restart, and an independent check against the circulation register after a single visit to the return desk.
+
 ## 0.3.8
 
+- `MemoryIndex` selects the latest authorized records within an input budget. The greenhouse example checks corrections, late arrivals and withdrawal across plots.
 - Rust hosts can withdraw a pending tool approval using the original run and question. This closes only that unstarted call. Other questions, grants and user decisions are preserved. Repeating the same withdrawal is safe after a lost reply or worker handoff.
 - Memory and MySQL stores support withdrawal without a schema change. Update all workers that can resume a run before enabling it. A custom store must implement the operation to support it.
 - Release verification checks the Python installer index as well as the release metadata before installing the published wheels.

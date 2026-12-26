@@ -207,20 +207,9 @@ async fn withdraw_in(
     let Some(run) = tx.run(&target.run_id).await? else {
         return Ok((false, None));
     };
-    let sql = format!(
-        "SELECT {} FROM st_tool_calls c JOIN st_execution_scopes t ON t.id = c.scope_id \
-        WHERE c.scope_id = ? AND c.tool_call_key = ?",
-        super::rows::CALL_COLUMNS
-    );
-    let Some(data) = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(tx.scope.id)
-        .bind(id.as_str())
-        .fetch_optional(&mut *tx.conn)
-        .await?
-    else {
+    let Some(call) = tx.tool_call(id).await? else {
         return Ok((false, None));
     };
-    let call = super::rows::tool_call(&data)?;
     if let crate::rules::Withdrawal::Unchanged(won) =
         crate::rules::withdrawal(target, expected, &run.run, &q, &call, tx.now)
     {

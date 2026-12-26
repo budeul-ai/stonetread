@@ -729,3 +729,51 @@ pub(crate) fn reserved(
     }
     Ok(requested.run)
 }
+
+/// A retry can belong to the continuation which dispatched the original call.
+/// A replay must identify both runs and the same private observation.
+pub(crate) enum Reconciliation {
+    Refuse,
+    Replay(u64),
+    Apply,
+}
+
+pub(crate) fn reconciliation(
+    target: &stonetread_core::store::RetryTarget,
+    original: &RunRecord,
+    asking: &RunRecord,
+    approval: &QuestionRecord,
+    retry: &QuestionRecord,
+    call: &stonetread_core::ToolCallRecord,
+    now: UtcDateTime,
+) -> Reconciliation {
+    use stonetread_core::store::RetryTarget;
+    if RetryTarget::from_records(original, asking, approval, retry, call).as_ref() != Some(target) {
+        return Reconciliation::Refuse;
+    }
+    match (retry.status, call.status, call.result_seq, call.finished_at) {
+        (QuestionStatus::Cancelled, ToolCallStatus::Unknown, Some(seq), Some(_))
+            if seq > call.message_seq =>
+        {
+            Reconciliation::Replay(seq)
+        }
+        (QuestionStatus::Pending, ToolCallStatus::AwaitingApproval, None, None)
+            if now >= target.reported_at
+                && original.cancel_requested_at.is_none()
+                && asking.cancel_requested_at.is_none()
+                && retry.expires_at.is_none_or(|end| end > now) =>
+        {
+            Reconciliation::Apply
+        }
+        _ => Reconciliation::Refuse,
+    }
+}
+
+/// The observation is private. `ThreadNews::Messages` is for visible messages
+/// only. The original tool call links to the observation by its result sequence.
+pub(crate) fn reconciliation_news(retry: &stonetread_core::PendingQuestion) -> Vec<ThreadNews> {
+    vec![ThreadNews::Closed {
+        question: retry.clone(),
+        status: QuestionStatus::Cancelled,
+    }]
+}

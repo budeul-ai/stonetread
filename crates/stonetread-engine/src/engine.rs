@@ -26,7 +26,7 @@ use crate::handle::RunHandle;
 use crate::input::{AcceptedMessage, ExternalMessage, Incoming, Received};
 use crate::lease::{Health, Lease};
 use crate::observers::ObserverDispatcher;
-use crate::questions::{OutsideInput, Questions};
+use crate::questions::{OutsideInput, QuestionVisibility, Questions};
 use crate::queue::{self, RunQueue};
 use crate::run_loop::{LoopParts, RunLoop};
 use crate::settings::{EngineSettings, SHUTDOWN_MARGIN, SHUTDOWN_TOOL_WAIT};
@@ -317,13 +317,14 @@ impl EngineBuilder {
         require_declared_permissions: bool,
         parts: (
             Option<Arc<AppGateFn>>,
+            QuestionVisibility,
             DataMap,
             ContextPolicy,
             OutputSpeed,
             Duration,
         ),
     ) -> Result<Arc<dyn RunBody>> {
-        let (gate, data, policy, speed, cancel_grace) = parts;
+        let (gate, visibility, data, policy, speed, cancel_grace) = parts;
         if providers.is_empty()
             && (!agents.iter().all(Agent::is_tool_only)
                 || resolver.is_some() && !tool_only_resolver
@@ -404,6 +405,7 @@ impl EngineBuilder {
                 resolver,
                 tool_only_resolver,
                 gate,
+                visibility,
                 require_declared_permissions,
                 data,
                 policy,
@@ -413,7 +415,7 @@ impl EngineBuilder {
         }))
     }
 
-    fn validate_delegation(&self) -> Result<()> {
+    fn validate_registration(&self) -> Result<()> {
         if self.delegated_approvals
             && self
                 .store
@@ -431,14 +433,19 @@ impl EngineBuilder {
                 "task_lead and task_lead_policy require an agent source or resolver",
             ));
         }
-        Ok(())
+        check_observers(
+            self.observers
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .chain(self.settings.retired_observers.iter().map(String::as_str)),
+        )
     }
 
     /// Checks everything and starts the background tasks. `INVALID_ARGUMENT` names what is
     /// wrong.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn start(self) -> Result<Engine> {
-        self.validate_delegation()?;
+        self.validate_registration()?;
         let store = self
             .store
             .ok_or_else(|| Error::invalid_argument("an engine needs a store"))?;
@@ -446,6 +453,10 @@ impl EngineBuilder {
             .translator
             .ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
         let settings = self.settings;
+        let visibility = QuestionVisibility {
+            check: self.may_view_question,
+            hook_timeout: settings.hook_timeout,
+        };
         let collaborators =
             crate::team::Leads::new(&self.agents, self.task_leads, self.task_lead_policy)?;
         let body = match self.body {
@@ -458,6 +469,7 @@ impl EngineBuilder {
                 settings.require_declared_permissions,
                 (
                     self.gate,
+                    visibility.clone(),
                     self.data,
                     self.policy,
                     self.speed,
@@ -466,12 +478,6 @@ impl EngineBuilder {
             )?,
         };
         settings.validate()?;
-        check_observers(
-            self.observers
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .chain(settings.retired_observers.iter().map(String::as_str)),
-        )?;
 
         let settings = Arc::new(settings);
         let clock = LocalClock::new(self.clock);
@@ -503,7 +509,7 @@ impl EngineBuilder {
                 store.clone(),
                 translator.clone(),
                 self.may_answer,
-                self.may_view_question,
+                visibility,
                 &settings,
             ),
             observers: ObserverDispatcher::new(
@@ -1010,7 +1016,11 @@ impl Engine {
                 "the store does not support delegated approvals",
             ));
         }
-        if expected.origin.task.is_some() && !self.prepare_task_withdrawal(run, expected).await? {
+        if expected.origin.task.is_some()
+            && !self
+                .prepare_task_closure(run, expected, stonetread_core::QuestionKind::Approval)
+                .await?
+        {
             return Ok(false);
         }
         let plan = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);

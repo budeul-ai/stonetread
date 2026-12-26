@@ -361,10 +361,8 @@ fn start_call(
         return ToolCallStarted::WrongStatus(call.status);
     }
     let from_status = if start.retry {
-        matches!(
-            call.status,
-            ToolCallStatus::Unknown | ToolCallStatus::Approved
-        )
+        call.status == ToolCallStatus::Approved
+            || call.status == ToolCallStatus::Unknown && call.result_seq.is_none()
     } else {
         match start.allowed_by {
             AllowedBy::Gate | AllowedBy::Grant => call.status == ToolCallStatus::Pending,

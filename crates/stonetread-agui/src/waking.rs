@@ -325,6 +325,22 @@ impl Store for Waking {
         })
     }
 
+    fn reconcile_retry<'a>(
+        &'a self,
+        target: &'a stonetread_core::store::RetryTarget,
+        observation: &'a stonetread_core::store::ToolObservation,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, (bool, Option<stonetread_core::RunRecord>)> {
+        Box::pin(async move {
+            let result = self
+                .inner
+                .reconcile_retry(target, observation, client_tool_timeout, plan)
+                .await;
+            self.woke(&target.run.scope, result)
+        })
+    }
+
     fn start_run<'a>(
         &'a self,
         run: &'a RunRef,

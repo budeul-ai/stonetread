@@ -16,17 +16,18 @@ impl Engine {
     /// The worker may have committed the question but not yet accounted
     /// for its pause. Only a matching stored card can select a tree to settle.
     /// The store still arbitrates the decision and deadline under its lock.
-    pub(crate) async fn prepare_task_withdrawal(
+    pub(crate) async fn prepare_task_closure(
         &self,
         run: &RunRef,
         expected: &PendingQuestion,
+        kind: QuestionKind,
     ) -> Result<bool> {
         let store = &self.inner.store;
         let timeout = self.inner.settings.store_write_timeout;
         let query = QuestionQuery::new(&run.scope)
             .run(&run.run_id)
             .ids([&expected.id])
-            .kind(QuestionKind::Approval);
+            .kind(kind);
         let found = within_store_deadline(timeout, store.questions(&query)).await?;
         let [question] = found.as_slice() else {
             return Ok(false);
