@@ -189,3 +189,6 @@ mod outcomes;
 
 #[path = "delegated_approvals/lookup.rs"]
 mod lookup;
+
+#[path = "delegated_approvals/timing.rs"]
+mod timing;
