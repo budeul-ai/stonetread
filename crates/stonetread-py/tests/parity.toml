@@ -3,6 +3,14 @@
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_tool_effects.py::test_tool_effects_are_bound_to_the_original_call"
+rust = "crates/stonetread/tests/tool_effects.rs::tool_effects_are_bound_to_the_original_call"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_effects.py::test_old_records_and_invalid_effects"
+rust = "crates/stonetread/tests/tool_effects.rs::historical"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_agent_tool_limits_require_positive_integer_counts_and_tool_names"
 rust = "crates/stonetread-engine/tests/loop_limits.rs::agent_tool_limits_validate_names_and_positive_counts"
 

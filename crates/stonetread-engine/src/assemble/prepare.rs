@@ -221,7 +221,7 @@ fn snapshot_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
         {
             continue;
         }
-        snapshot.tools.push(tool.spec());
+        snapshot.tools.push(tool.snapshot_spec());
         if let Some(member) = tool.member() {
             snapshot
                 .tool_members

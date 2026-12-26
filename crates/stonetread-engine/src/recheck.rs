@@ -213,12 +213,12 @@ pub(crate) async fn recheck(
         if changed_scope {
             return Ok(toolset_changed());
         }
-        // 2. The same input schema as the asking run's.
+        // 2. The same input schema and host effect as the asking run's.
         let asked = made_by
             .and_then(|snapshot| snapshot.toolsets.iter().find(|t| t.name == toolset))
             .and_then(|asked| asked.tools.iter().find(|t| t.name() == tool))
-            .map(stonetread_core::ToolsetTool::input_schema);
-        if asked != Some(listed.input_schema()) {
+            .map(|t| (t.input_schema(), t.declared_effect()));
+        if asked != Some((listed.input_schema(), listed.declared_effect())) {
             return Ok(toolset_changed());
         }
         // An account label the store cannot hold cannot be judged.
@@ -327,17 +327,16 @@ fn local_refusal(
             None,
         ));
     };
-    let asked = made_by
-        .and_then(|snapshot| snapshot.tools.iter().find(|spec| spec.name == exec.name))
-        .map(|spec| &spec.parameters);
+    let asked =
+        made_by.and_then(|snapshot| snapshot.tools.iter().find(|spec| spec.name == exec.name));
     // Compare both the stored row and the original snapshot. A missing
     // binding on either side is meaningful when upgrading an existing run.
     let target = made_by.and_then(|snapshot| snapshot.tool_targets.get(&exec.name));
     let member = made_by.and_then(|snapshot| snapshot.tool_members.get(&exec.name));
-    if changed_scope
-        || exec.runs_on != RunsOn::Server
-        || asked != Some(current)
-        || target != exec.account.as_ref()
+    if changed_scope || exec.runs_on != RunsOn::Server || asked.is_none_or(|spec| {
+        &spec.parameters != current
+            || matches!(&exec.kind, CallKind::Server(tool) if !tool.matches_snapshot_effect(spec))
+    }) || target != exec.account.as_ref()
         || target != live.snapshot.tool_targets.get(&exec.name)
         || member != live.snapshot.tool_members.get(&exec.name)
     {

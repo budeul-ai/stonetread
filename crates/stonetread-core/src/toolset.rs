@@ -16,11 +16,14 @@ use crate::agent::RunStart;
 use crate::error::{Error, ErrorCode, Result};
 use crate::gate::PermissionDecision;
 use crate::id::Author;
-use crate::tool::ToolContext;
+use crate::tool::{ToolContext, ToolEffect};
 
 /// A tool as its server describes it. The toolset's gate receives this.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolsetTool {
+    // Only a trusted host can bind this. Raw server listings are untrusted.
+    #[serde(skip)]
+    pub(crate) host_effect: ToolEffect,
     name: String,
     description: String,
     input_schema: Value,
@@ -36,6 +39,7 @@ impl ToolsetTool {
     pub fn builder(name: impl Into<String>) -> ToolsetToolBuilder {
         ToolsetToolBuilder {
             tool: Self {
+                host_effect: ToolEffect::Unknown,
                 name: name.into(),
                 description: String::new(),
                 input_schema: crate::model::no_arguments_schema(),
@@ -58,6 +62,19 @@ impl ToolsetTool {
     pub fn idempotent(mut self, yes: bool) -> Self {
         self.idempotent = yes;
         self
+    }
+
+    /// Bind a trusted host's classification, independently of server hints and permissions.
+    #[must_use]
+    pub fn effect(mut self, effect: ToolEffect) -> Self {
+        self.host_effect = effect;
+        self
+    }
+
+    /// The host's declaration. No MCP annotation supplies it.
+    #[must_use]
+    pub fn declared_effect(&self) -> ToolEffect {
+        self.host_effect
     }
 
     /// The bare name, as the server names it.
@@ -105,6 +122,13 @@ pub struct ToolsetToolBuilder {
 }
 
 impl ToolsetToolBuilder {
+    /// Set the host's effect declaration for this tool.
+    #[must_use]
+    pub fn effect(mut self, effect: ToolEffect) -> Self {
+        self.tool.host_effect = effect;
+        self
+    }
+
     /// The server's description.
     #[must_use]
     pub fn description(mut self, text: impl Into<String>) -> Self {

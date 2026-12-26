@@ -1,7 +1,7 @@
 //! `McpToolset`: the builder, the listing and the call (api.md "toolset";
 //! skills-and-toolsets.md "toolset", "규칙", "MCP에서 쓰는 것").
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,9 +16,9 @@ use rmcp::service::{Peer, PeerRequestOptions};
 use rmcp::{ServiceError, model::CacheScope};
 use serde_json::{Map, Value};
 use stonetread_core::{
-    Author, Error, PermissionDecision, Result, RunStart, ToolAnnotations, ToolContext, ToolError,
-    Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetPolicy,
-    ToolsetTool,
+    Author, Error, PermissionDecision, Result, RunStart, ToolAnnotations, ToolContext, ToolEffect,
+    ToolError, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,
+    ToolsetPolicy, ToolsetTool,
 };
 
 use crate::config::McpToolsetConfig;
@@ -63,6 +63,7 @@ pub struct McpToolset {
     /// Sorted, deduplicated tool names, also used as the registry key.
     chosen: Chosen,
     idempotent: HashSet<String>,
+    effects: BTreeMap<String, ToolEffect>,
     gate: Option<GateFn>,
     policy: ToolsetPolicy,
     warned_missing_rules: std::sync::Once,
@@ -72,6 +73,7 @@ pub struct McpToolset {
 /// Builds an [`McpToolset`]; see [`McpToolset::http`].
 pub struct McpToolsetBuilder {
     config: McpToolsetConfig,
+    effects: BTreeMap<String, ToolEffect>,
     revision: ProtocolRevision,
     ca_pem: Option<Arc<str>>,
     retry_calls: bool,
@@ -93,6 +95,7 @@ impl McpToolset {
     pub fn from_config(config: McpToolsetConfig) -> McpToolsetBuilder {
         McpToolsetBuilder {
             config,
+            effects: BTreeMap::new(),
             revision: ProtocolRevision::default(),
             ca_pem: None,
             retry_calls: true,
@@ -295,6 +298,14 @@ impl McpToolsetBuilder {
         self
     }
 
+    /// Declare one tool's possible effect by bare name. This neither selects
+    /// nor approves it. Server hints, caching and retries are independent.
+    #[must_use]
+    pub fn effect(mut self, name: impl Into<String>, effect: ToolEffect) -> Self {
+        self.effects.insert(name.into(), effect);
+        self
+    }
+
     /// Declare named rules and the fallback. Mutually exclusive with a custom gate.
     #[must_use]
     pub fn policy(mut self, policy: ToolsetPolicy) -> Self {
@@ -339,9 +350,30 @@ impl McpToolsetBuilder {
         self.build_inner(false)
     }
 
+    fn check_effects(&self) -> Result<()> {
+        for name in self.effects.keys() {
+            // Direct discovery also supports names that cannot be exposed
+            // unchanged in a model schema. The engine validates those separately.
+            if name.trim().is_empty()
+                || name.chars().any(char::is_control)
+                || self
+                    .config
+                    .tools
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(name))
+            {
+                return Err(Error::invalid_argument(
+                    "effect requires a valid selected tool name",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // Single operations obtain a scoped HTTP client only after verifying the credential.
     // The ordinary builder still validates its TLS configuration eagerly.
     fn build_inner(mut self, single_call: bool) -> Result<McpToolset> {
+        self.check_effects()?;
         let mut config = self.config;
         if let Some(binding) = self.account_binding {
             if config.account.is_some()
@@ -437,6 +469,7 @@ impl McpToolsetBuilder {
                 Arc::new(names)
             }),
             idempotent,
+            effects: self.effects,
             policy: config.policy.unwrap_or_default(),
             warned_missing_rules: std::sync::Once::new(),
             gate: self.gate,
@@ -1002,6 +1035,12 @@ impl McpToolset {
             passed_on
         });
         ToolsetTool::builder(tool.name.to_string())
+            .effect(
+                self.effects
+                    .get(tool.name.as_ref())
+                    .copied()
+                    .unwrap_or_default(),
+            )
             .description(tool.description.as_deref().unwrap_or_default())
             .input_schema(Value::Object((*tool.input_schema).clone()))
             .build()
@@ -1342,10 +1381,11 @@ impl Toolset for McpToolset {
     }
 
     fn policy_fingerprint(&self) -> Result<String> {
-        ToolsetPolicy::fingerprint(
+        ToolsetPolicy::fingerprint_with_effects(
             self.declared_policy(),
             self.chosen.as_deref().map(Vec::as_slice),
             &self.idempotent,
+            &self.effects,
         )
     }
 

@@ -260,6 +260,10 @@ impl ToolCallRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ToolSpec {
+    // Only the private run snapshot persists a host declaration. Client
+    // requests and model tool schemas cannot supply this property.
+    #[serde(skip)]
+    pub(crate) host_effect: crate::ToolEffect,
     /// The name the model calls it by.
     pub name: String,
     /// What it does.
@@ -273,6 +277,7 @@ impl ToolSpec {
     pub fn builder(name: impl Into<String>) -> ToolSpecBuilder {
         ToolSpecBuilder {
             spec: Self {
+                host_effect: crate::ToolEffect::Unknown,
                 name: name.into(),
                 description: String::new(),
                 parameters: no_arguments_schema(),
@@ -1268,6 +1273,7 @@ mod tests {
         assert_eq!(
             spec,
             ToolSpec {
+                host_effect: crate::ToolEffect::Unknown,
                 name: "search".into(),
                 description: "Search.".into(),
                 parameters: schema.clone(),

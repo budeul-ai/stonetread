@@ -27,6 +27,55 @@ use crate::run::SubagentParent;
 mod group;
 pub use group::{ToolGroup, ToolMember};
 
+/// A host's declaration of what a tool may do. It is independent of approval,
+/// retry policy, execution status and whether any change actually took effect.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[non_exhaustive]
+#[strum(serialize_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEffect {
+    /// Reads data without changing it.
+    ReadOnly,
+    /// Runs code in an isolated, disposable environment.
+    IsolatedExecution,
+    /// Changes files or other state in a retained workspace.
+    WorkspaceChange,
+    /// Publishes or changes data outside the workspace.
+    ExternalChange,
+    /// Changes a running service or its infrastructure.
+    OperationalChange,
+    /// Undeclared, unsupported or absent from older records.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ToolEffect {
+    /// The stable spelling used by stored snapshots and bindings.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.into()
+    }
+
+    /// Parse a known declaration from a trusted host.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        value.parse().ok()
+    }
+}
+
 /// Where a call runs, as SQL's `st_tool_calls.runs_on` spells it.
 #[derive(
     Debug,
@@ -489,6 +538,7 @@ struct ToolInner {
     ordering: OrderingMode,
     explicit_open: bool,
     idempotent: bool,
+    effect: ToolEffect,
 }
 
 #[derive(Clone)]
@@ -553,9 +603,17 @@ pub struct ToolBuilder {
     name: String,
     description: String,
     input_schema: Value,
+    effect: ToolEffect,
 }
 
 impl ToolBuilder {
+    /// Declare the effect for reporting. This does not grant execution or retries.
+    #[must_use]
+    pub fn effect(mut self, effect: ToolEffect) -> Self {
+        self.effect = effect;
+        self
+    }
+
     /// What the model is told the tool does.
     #[must_use]
     pub fn description(mut self, text: impl Into<String>) -> Self {
@@ -634,7 +692,8 @@ impl ToolBuilder {
             self.description,
             self.input_schema,
             ToolKind::Function(call),
-        );
+        )
+        .effect(self.effect);
         let bind: Arc<BindFn> = Arc::new(move |value, preparation| {
             let input = Input::<T>::read(value)?;
             if let Some(validate) = validate {
@@ -694,6 +753,7 @@ impl ToolBuilder {
             self.input_schema,
             ToolKind::Function(call),
         )
+        .effect(self.effect)
     }
 }
 
@@ -705,6 +765,7 @@ impl Tool {
             name: name.into(),
             description: String::new(),
             input_schema: crate::model::no_arguments_schema(),
+            effect: ToolEffect::Unknown,
         }
     }
 
@@ -726,6 +787,7 @@ impl Tool {
                 ordering: OrderingMode::Parallel,
                 explicit_open: false,
                 idempotent: false,
+                effect: ToolEffect::Unknown,
             }),
         }
     }
@@ -887,6 +949,35 @@ impl Tool {
     pub fn idempotent(mut self) -> Self {
         Arc::make_mut(&mut self.inner).idempotent = true;
         self
+    }
+
+    /// Declare the possible effect of this tool. Permission and retry rules stay unchanged.
+    #[must_use]
+    pub fn effect(mut self, effect: ToolEffect) -> Self {
+        Arc::make_mut(&mut self.inner).effect = effect;
+        self
+    }
+
+    /// The host declaration, defaulting to [`ToolEffect::Unknown`].
+    #[must_use]
+    pub fn declared_effect(&self) -> ToolEffect {
+        self.inner.effect
+    }
+
+    /// Preserve host metadata only inside the original run's private snapshot.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn snapshot_spec(&self) -> ToolSpec {
+        let mut spec = self.spec();
+        spec.host_effect = self.declared_effect();
+        spec
+    }
+
+    /// Compare the tool already selected by name, without scanning the catalog again.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn matches_snapshot_effect(&self, spec: &ToolSpec) -> bool {
+        self.declared_effect() == spec.host_effect
     }
 
     /// The name the model calls it by.
