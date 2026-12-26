@@ -7,7 +7,8 @@
 mod testing;
 
 use std::time::Duration;
-use stonetread_store::jobs::{JobState, JobStore, MemoryJobs, Pending, Settlement};
+use stonetread_store::ClockOffset;
+use stonetread_store::jobs::{JobPoll, JobState, JobStore, MemoryJobs, Pending, Settlement};
 
 fn request(id: char) -> Pending {
     Pending {
@@ -50,6 +51,7 @@ async fn shared(first: JobStore, second: JobStore) {
     let claim = winners.next().unwrap();
     assert!(winners.next().is_none());
     assert_eq!(claim.attempt, 1);
+    assert!(second.owns(&claim).await.unwrap());
     assert!(second.cancel(&one.route, &one.id).await.unwrap());
     assert!(!first.cancel(&one.route, &one.id).await.unwrap());
     assert_eq!(
@@ -65,6 +67,8 @@ async fn shared(first: JobStore, second: JobStore) {
     second.enqueue(&batch).await.unwrap();
     let fresh = first.claim(&route).await.unwrap().unwrap();
     // Same ID and attempt after pruning, different lease. No stale child.
+    assert!(!second.owns(&claim).await.unwrap());
+    assert!(second.owns(&fresh).await.unwrap());
     assert!(
         !first
             .settle(&claim, &Settlement::Success(std::slice::from_ref(&child)))
@@ -79,6 +83,7 @@ async fn shared(first: JobStore, second: JobStore) {
             .await
             .unwrap()
     );
+    assert!(!first.owns(&fresh).await.unwrap());
     assert!(first.enqueue(&[changed]).await.is_err());
     assert!(
         !first
@@ -184,4 +189,210 @@ async fn mysql_takeover_rejects_late_writes_and_exhausts_abandoned_attempts() {
     .await
     .unwrap();
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn memory_deadlines() {
+    let clock = ClockOffset::new();
+    let store = MemoryJobs::with_clock(clock.clone());
+    deadlines(store.into(), &clock).await;
+}
+
+#[cfg(feature = "mysql")]
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn mysql_deadlines() {
+    let Some(db) = testing::TestDatabase::create("st_jobs_deadlines").await else {
+        return;
+    };
+    deadlines(db.store().jobs().into(), db.clock()).await;
+}
+
+async fn deadlines(store: JobStore, clock: &ClockOffset) {
+    prune_oldest_first(&store, clock).await;
+    expired_and_retried(&store, clock).await;
+}
+
+async fn prune_oldest_first(store: &JobStore, clock: &ClockOffset) {
+    let first = request('z');
+    let second = request('y');
+    store
+        .enqueue(&[first.clone(), second.clone()])
+        .await
+        .unwrap();
+    assert!(store.cancel(&first.route, &first.id).await.unwrap());
+    clock.advance(Duration::from_secs(2));
+    assert!(store.cancel(&second.route, &second.id).await.unwrap());
+    assert_eq!(
+        store.prune(&first.route, Duration::ZERO, 1).await.unwrap(),
+        1
+    );
+    assert_unpublished(store, &first).await;
+    assert!(
+        store
+            .status(&second.route, &second.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store.prune(&second.route, Duration::ZERO, 1).await.unwrap(),
+        1
+    );
+}
+
+async fn expired_and_retried(store: &JobStore, clock: &ClockOffset) {
+    let routes = [request('a').route];
+    // A backlog of exhausted leases must not hide an immediately runnable job.
+    for key in ['a', 'b', 'c'] {
+        let job = Pending {
+            max_attempts: 1,
+            ..request(key)
+        };
+        store.enqueue(&[job]).await.unwrap();
+        store.claim(&routes).await.unwrap().unwrap();
+    }
+    clock.advance(Duration::from_secs(10));
+    let ready = request('d');
+    store.enqueue(std::slice::from_ref(&ready)).await.unwrap();
+    let claim = store
+        .claim(&routes)
+        .await
+        .unwrap()
+        .expect("ready job behind expired leases");
+    assert_eq!(claim.request.id, ready.id);
+    for key in ['a', 'b', 'c'] {
+        let status = store
+            .status(&routes[0], &request(key).id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, JobState::Failed);
+        assert_eq!(status.failure.as_deref(), Some("lease_expired"));
+    }
+
+    // A retry for a different registered route comes due before this lease.
+    let retry = Pending {
+        route: "s".repeat(64),
+        ..request('e')
+    };
+    let both = [routes[0].clone(), retry.route.clone()];
+    store.enqueue(std::slice::from_ref(&retry)).await.unwrap();
+    let attempt = store.claim(&both).await.unwrap().unwrap();
+    assert!(
+        store
+            .settle(&attempt, &Settlement::Retry("busy"))
+            .await
+            .unwrap()
+    );
+    assert!(!store.owns(&attempt).await.unwrap());
+    assert!(
+        matches!(store.poll(&both).await.unwrap(), JobPoll::Idle(Some(d)) if d <= Duration::from_secs(1))
+    );
+    assert!(
+        matches!(store.poll(&routes).await.unwrap(), JobPoll::Idle(Some(d)) if d > Duration::from_secs(1))
+    );
+    clock.advance(Duration::from_secs(2));
+    let next = store.claim(&both).await.unwrap().unwrap();
+    assert_eq!((&next.request.id, next.attempt), (&retry.id, 2));
+    assert!(store.cancel(&retry.route, &retry.id).await.unwrap());
+
+    // Only a live attempt can report an input conflict.
+    let children = [Pending {
+        payload: vec![2],
+        ..request('b')
+    }];
+    let conflict = Settlement::Success(&children);
+    assert_eq!(
+        store.settle(&claim, &conflict).await.unwrap_err().code(),
+        stonetread_core::ErrorCode::InvalidArgument
+    );
+    assert!(store.owns(&claim).await.unwrap());
+    clock.advance(Duration::from_secs(10));
+    assert!(!store.owns(&claim).await.unwrap());
+    assert!(!store.settle(&claim, &conflict).await.unwrap());
+
+    let takeover = store.claim(&both).await.unwrap().unwrap();
+    assert_eq!(takeover.attempt, 2);
+    clock.advance(Duration::from_secs(10));
+    assert!(matches!(store.poll(&both).await.unwrap(), JobPoll::Expired));
+    assert!(matches!(
+        store.poll(&both).await.unwrap(),
+        JobPoll::Idle(None)
+    ));
+    assert_eq!(
+        store
+            .prune(&routes[0], Duration::from_secs(5), 10)
+            .await
+            .unwrap(),
+        3
+    );
+}
+
+#[cfg(feature = "mysql")]
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn mysql_expiry_while_adding_children_rolls_back_the_whole_batch() {
+    for payload in [vec![1], vec![2]] {
+        expiry_during_insert(payload).await;
+    }
+}
+
+#[cfg(feature = "mysql")]
+async fn expiry_during_insert(payload: Vec<u8>) {
+    let Some(db) = testing::TestDatabase::create("st_jobs_locked").await else {
+        return;
+    };
+    let mysql = db.store();
+    let store: JobStore = mysql.jobs().into();
+    let parent = request('a');
+    let locked = request('z');
+    store.enqueue(std::slice::from_ref(&parent)).await.unwrap();
+    let claim = store
+        .claim(std::slice::from_ref(&parent.route))
+        .await
+        .unwrap()
+        .unwrap();
+    store.enqueue(std::slice::from_ref(&locked)).await.unwrap();
+
+    // The insert of b succeeds, then z waits for a concurrent writer.
+    let mut holder = mysql.pool().begin().await.unwrap();
+    sqlx::query("SELECT id FROM st_jobs WHERE id=? FOR UPDATE")
+        .bind(&locked.id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    // Whether z matches or conflicts, the expired parent must lose.
+    let children = [request('b'), Pending { payload, ..locked }];
+    let success = Settlement::Success(&children);
+    let expire = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM performance_schema.data_lock_waits w
+                     JOIN performance_schema.data_locks l ON l.engine_lock_id=w.requesting_engine_lock_id
+                     WHERE l.object_schema=DATABASE() AND l.object_name='st_jobs')"
+                ).fetch_one(mysql.pool()).await.unwrap();
+                if blocked { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("child insert blocked by holder");
+        db.clock().advance(Duration::from_secs(10));
+        holder.commit().await.unwrap();
+    };
+    let (settled, ()) = tokio::join!(store.settle(&claim, &success), expire);
+    assert!(!settled.unwrap());
+    assert_unpublished(&store, &children[0]).await;
+    let status = store
+        .status(&parent.route, &parent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, JobState::Running);
 }

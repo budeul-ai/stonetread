@@ -24,21 +24,18 @@
 //! Use `mysql_store.jobs()` for recovery across processes. Each attempt can run
 //! more than once after a crash. Use [`JobContext::id`] to deduplicate external
 //! effects. The queue only commits the winning attempt's follow-up events.
+mod attempt;
 mod worker;
 
 use futures::future::BoxFuture;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::{
-    any::TypeId,
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{any::TypeId, collections::BTreeMap, sync::Arc, time::Duration};
 use stonetread_core::{DataMap, Error, Result};
 use stonetread_store::jobs::Pending;
 
 pub use crate::job;
+pub use attempt::JobContext;
 #[cfg(feature = "mysql")]
 pub use stonetread_store::MysqlJobs;
 pub use stonetread_store::jobs::{JobState, JobStatus, JobStore, MemoryJobs};
@@ -338,63 +335,5 @@ impl Registry {
                 }
             })
             .collect())
-    }
-}
-
-/// Context for one worker attempt. The stable ID can be used to deduplicate writes.
-pub struct JobContext {
-    registry: Arc<Registry>,
-    id: String,
-    attempt: u16,
-    depth: u8,
-    children: Arc<Mutex<Vec<Pending>>>,
-}
-
-impl JobContext {
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-    #[must_use]
-    pub fn attempt(&self) -> u16 {
-        self.attempt
-    }
-
-    /// Look up an application service registered with [`Jobs::data`].
-    pub fn data<T: Send + Sync + 'static>(&self) -> std::result::Result<&T, JobError> {
-        self.registry
-            .data
-            .get::<T>()
-            .ok_or(JobError::stop("missing_job_data"))
-    }
-
-    /// Stage a child event. Keys are local to this job. Only a successful
-    /// attempt publishes the children, atomically with its receipt.
-    pub fn emit<E: Serialize + 'static>(&self, key: &str, event: E) -> JobResult {
-        let ids = self
-            .registry
-            .ids::<E>(key, &self.id)
-            .map_err(|_| JobError::stop("invalid_child_route"))?;
-        let pending = self
-            .registry
-            .requests(&ids, &event, self.depth + 1)
-            .map_err(|_| JobError::stop("invalid_child_event"))?;
-        let mut children = self
-            .children
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if children.len() + pending.len() > MAX_HANDLERS {
-            return Err(JobError::stop("too_many_children"));
-        }
-        for req in &pending {
-            if children
-                .iter()
-                .any(|old| old.id == req.id && old.payload != req.payload)
-            {
-                return Err(JobError::stop("conflicting_child_event"));
-            }
-        }
-        children.extend(pending);
-        Ok(())
     }
 }
