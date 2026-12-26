@@ -22,6 +22,103 @@ fn standalone(id: &str, message: Message) -> NewRun {
     request
 }
 
+pub async fn host_invocations_reserve_one_private_input_and_refuse_conflicting_replays(
+    h: &Harness,
+) {
+    let invoke = |edition: u64| {
+        stonetread_core::ToolInvocation::new(
+            "copy",
+            AGENT,
+            Author::user("reader"),
+            "folio",
+            json!({"edition":edition}),
+        )
+        .unwrap()
+    };
+    let input = invoke(1);
+    let root = input.root_id().clone();
+    let scope = ExecutionScope::standalone(&root);
+    assert!(h.store.tool_invocation(&root).await.unwrap().is_none());
+    assert_eq!(
+        h.second
+            .thread_heads(std::slice::from_ref(&scope))
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    let (one, two) = tokio::join!(
+        h.store.request_tool_invocation(input.clone(), &quiet),
+        h.second.request_tool_invocation(input.clone(), &quiet),
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_eq!(one.run.run_ref(), two.run.run_ref());
+    assert_eq!(one.run.run_ref(), RunRef::threadless(&root));
+    assert_ne!(one.how, two.how);
+    assert_eq!(
+        h.store.tool_invocation(&root).await.unwrap(),
+        Some(input.clone())
+    );
+    assert!(
+        h.store
+            .thread(&ExecutionScope::from(&ThreadId::from(root.as_str())))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let changed = invoke(2);
+    assert_eq!(changed.root_id(), &root);
+    assert_eq!(
+        h.second
+            .request_tool_invocation(changed, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert!(
+        h.store
+            .request_run(standalone(root.as_str(), Message::user("other")), &quiet)
+            .await
+            .is_err()
+    );
+    assert_eq!(h.second.tool_invocation(&root).await.unwrap(), Some(input));
+    let stale = stonetread_core::ToolInvocation::new(
+        "expired",
+        AGENT,
+        Author::user("reader"),
+        "folio",
+        json!({}),
+    )
+    .unwrap()
+    .expires_at(h.store.now().await.unwrap());
+    assert!(
+        h.second
+            .request_tool_invocation(stale.clone(), &quiet)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        h.store.tool_invocation(stale.root_id()).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        h.store
+            .thread_heads(&[ExecutionScope::standalone(stale.root_id())])
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        h.store
+            .run(&RunRef::threadless(stale.root_id()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 pub async fn standalone_runs_have_private_input_and_independent_leases(h: &Harness) {
     let named = thread("same-id");
     let first = standalone("same-id", said("known", "private"));

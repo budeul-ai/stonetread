@@ -168,7 +168,9 @@ pub use stonetread_engine::{RunRelations, RunToolOutcome, ToolResultRef, Verifie
 pub use stonetread_engine::{
     TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
 };
-pub use stonetread_engine::{TaskToolOutcome, TokenCounter, ToolOutcomeReason, WorkerStatus};
+pub use stonetread_engine::{
+    TaskToolOutcome, TokenCounter, ToolInvocationSnapshot, ToolOutcomeReason, WorkerStatus,
+};
 pub use subagent::SubagentRun;
 pub use task_graph::{TaskAction, TaskDecision, TaskGraph, TaskNode, TaskObservation, TaskPlan};
 pub use task_watch::TaskWatch;
@@ -200,8 +202,8 @@ pub use stonetread_core::{
     StoredMessage, Subagent, SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask,
     Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadActivity, ThreadId, Tool,
     ToolBuilder, ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolEffect, ToolError,
-    ToolEvent, ToolGroup, ToolMember, ToolResult, ToolTarget, Toolset, ToolsetPolicy, ToolsetTool,
-    ToolsetToolBuilder, Usage, UsageSource, load_skills_from_dir,
+    ToolEvent, ToolGroup, ToolInvocation, ToolMember, ToolResult, ToolTarget, Toolset,
+    ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, Usage, UsageSource, load_skills_from_dir,
 };
 pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,

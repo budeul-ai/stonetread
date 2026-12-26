@@ -203,6 +203,15 @@ impl Store for Waking {
         self.inner.dispatch_snapshot(thread, message)
     }
 
+    fn request_tool_invocation<'a>(
+        &'a self,
+        request: stonetread_core::ToolInvocation,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, RunRequested> {
+        // Standalone scopes have no public event subscription.
+        self.inner.request_tool_invocation(request, plan)
+    }
+
     fn accept_external_message<'a>(
         &'a self,
         request: ExternalMessageAdmission,

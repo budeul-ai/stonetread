@@ -15,8 +15,8 @@ use crate::engine::Inner;
 use crate::plans::failed_without_error;
 use crate::wait::Waiter;
 mod results;
-pub(crate) use results::task_result;
 pub use results::{RunToolOutcome, ToolResultRef, VerifiedToolResult};
+pub(crate) use results::{invocation_result, task_result};
 
 /// A run that exists. The run goes on whether or not this is kept.
 #[derive(Clone)]
@@ -99,6 +99,10 @@ impl RunHandle {
     /// sending its contents to a user. Does not wait for observers. The run may finish on another process:
     /// besides this engine's own notice, the store is read again from every write cycle up to
     /// every second.
+    ///
+    /// Host-selected invocations disclose only the outcome and usage here.
+    /// An interruption has an empty question list. Read private data using
+    /// `tool_invocation` and the authenticated account owner or requester.
     pub async fn wait(&self) -> Result<RunResult> {
         let mut waiter = Waiter::runs(&self.inner);
         let mut current = self.run_ref();
@@ -125,6 +129,21 @@ async fn observe(inner: &Inner, current: &RunRef) -> Result<Read> {
 }
 
 async fn follow(store: &dyn Store, record: &RunRecord, delegated_approvals: bool) -> Result<Read> {
+    if crate::invocation::private_scope(&record.scope) {
+        // A handle can be reopened with just a run ID. Never assemble a
+        // private question, call, result or free-form error for this reader.
+        return Ok(if record.status.is_finished() {
+            Read::Done(RunResult {
+                outcome: invocation_outcome(record),
+                usage: record.totals.map_or_default(|totals| totals.usage),
+                messages: Vec::new(),
+                client_tool_calls: Vec::new(),
+                pending_questions: Vec::new(),
+            })
+        } else {
+            Read::Unfinished
+        });
+    }
     if record.status == RunStatus::Merged
         && let Some(into) = record.merged_into.clone()
     {
@@ -356,26 +375,47 @@ async fn child_questions(
 
 /// What an observer is given about a finished run.
 pub(crate) async fn finished_run(store: &dyn Store, record: &RunRecord) -> Result<FinishedRun> {
-    let pending = if record.status == RunStatus::Interrupted {
-        pending_questions(store, record).await?
+    // A shared observer has no authenticated viewer either.
+    let (outcome, summary, messages) = if crate::invocation::private_scope(&record.scope) {
+        (invocation_outcome(record), None, Vec::new())
     } else {
-        Vec::new()
+        let pending = if record.status == RunStatus::Interrupted {
+            pending_questions(store, record).await?
+        } else {
+            Vec::new()
+        };
+        (
+            outcome(record, &pending),
+            record.summary.clone(),
+            run_messages(store, record).await?,
+        )
     };
-    let messages = run_messages(store, record).await?;
     let started_at = record.started_at.unwrap_or(record.created_at);
     Ok(FinishedRun::new(
         record.run_id.clone(),
         record.scope.clone(),
         record.agent.clone(),
         crate::plans::requester(record),
-        outcome(record, &pending),
-        record.summary.clone(),
+        outcome,
+        summary,
         record.totals.map_or_default(|totals| totals.usage),
         started_at,
         record.finished_at.unwrap_or(started_at),
         messages,
     )
     .with_parent(record.request.subagent_parent.clone()))
+}
+
+fn invocation_outcome(record: &RunRecord) -> Outcome {
+    if record.status == RunStatus::Failed {
+        let code = record
+            .error
+            .as_ref()
+            .map_or(stonetread_core::ErrorCode::Internal, Error::code);
+        Outcome::Failed(Error::new(code, "private tool invocation failed"))
+    } else {
+        outcome(record, &[])
+    }
 }
 
 /// Every pending question the run asked, blocking or not.

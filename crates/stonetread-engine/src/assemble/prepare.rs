@@ -20,7 +20,7 @@ use crate::{skills, subagents, team};
 pub(super) struct PreparedAgent {
     pub(super) agent: Agent,
     pub(super) snapshot: AgentSnapshot,
-    pub(super) model: ResolvedModel,
+    pub(super) driver: crate::run_loop::Driver,
     pub(super) table: ToolTable,
     pub(super) boundary: u64,
 }
@@ -45,8 +45,23 @@ pub(super) async fn load(
         Ownership::TakenOver(_) => record.agent_snapshot.clone(),
         Ownership::Started => None,
     };
+    if let Some(root) = record
+        .scope
+        .standalone_root()
+        .filter(|id| stonetread_core::ToolInvocation::is_root(id))
+    {
+        let request = read(|| owned.store.tool_invocation(root))
+            .await?
+            .ok_or_else(|| setup_failed("missing tool invocation".into()))?;
+        return super::invocation::prepare(parts, owned, start, request, kept).await;
+    }
     let start = start.with_restored_model(kept.as_ref().map(|s| s.model.as_str()));
     let agent = hooked(&owned.signals, resolve(parts, &start, kept.as_ref())).await??;
+    if agent.is_tool_only() {
+        return Err(setup_failed(
+            "a tool-only agent requires an explicit invocation".into(),
+        ));
+    }
     let model_name = kept
         .as_ref()
         .map_or_else(|| agent.model(), |snapshot| snapshot.model.as_str());
@@ -96,7 +111,7 @@ async fn restore(
     Ok(PreparedAgent {
         agent,
         snapshot,
-        model,
+        driver: crate::run_loop::Driver::Model(model),
         table,
         boundary: owned.record.input_through_seq,
     })
@@ -203,7 +218,7 @@ async fn prepare_new(
     Ok(PreparedAgent {
         agent,
         snapshot,
-        model,
+        driver: crate::run_loop::Driver::Model(model),
         table,
         boundary: prepared.input_through_seq,
     })

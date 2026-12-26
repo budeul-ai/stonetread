@@ -793,7 +793,7 @@ async fn receipt(tx: &mut Tx, key: &str) -> Res<Option<crate::receipt::Receipt>>
     let mut at = key.to_owned();
     for _ in 0..2 {
         match read_entry(tx, &at).await? {
-            Some(Entry::External(_)) => {
+            Some(Entry::External(_) | Entry::Invocation { .. }) => {
                 return Err(Error::internal("unexpected external receipt").into());
             }
             Some(Entry::Request(receipt)) => return Ok(Some(*receipt)),

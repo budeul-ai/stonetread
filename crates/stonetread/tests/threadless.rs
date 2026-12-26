@@ -50,6 +50,13 @@ async fn standalone_journal_is_inaccessible_to_conversation_operations() -> ston
     assert_eq!(run.conversation_id(), None);
     let key = RunRef::threadless("article");
     assert_eq!(run.run_ref(), key);
+    assert!(
+        runtime
+            .run_messages(&key)
+            .await?
+            .iter()
+            .any(|message| message.content == "draft")
+    );
     let scope = &key.scope;
     assert!(store.thread(scope).await?.is_none());
 

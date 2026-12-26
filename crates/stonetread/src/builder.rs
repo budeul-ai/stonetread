@@ -25,8 +25,8 @@ use crate::observer::{ObserverAdapter, RunObserver, RuntimeCell};
 use crate::runtime::{Inner, Runtime};
 
 /// What a [`Runtime`] is made from (api.md "`Runtime`"). Every setting has the default api.md
-/// gives; only the store is required, and the engine needs a model provider and an agent or
-/// a resolver.
+/// gives. Configure the store and an agent or resolver. Ordinary agents require
+/// a model provider. An exclusively tool-only host needs none.
 #[must_use]
 pub struct RuntimeBuilder {
     definitions: crate::definition::Config,
@@ -36,6 +36,7 @@ pub struct RuntimeBuilder {
     task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     task_lead_policy: Option<Arc<TaskLeadPolicyFn>>,
     resolver: Option<Arc<dyn AgentResolver>>,
+    tool_only_resolver: bool,
     observers: Vec<(String, Arc<dyn RunObserver>)>,
     data: DataMap,
     gate: Option<Arc<AppGateFn>>,
@@ -94,6 +95,7 @@ impl RuntimeBuilder {
             task_leads: Vec::new(),
             task_lead_policy: None,
             resolver: None,
+            tool_only_resolver: false,
             observers: Vec::new(),
             data: DataMap::new(),
             gate: None,
@@ -220,6 +222,14 @@ impl RuntimeBuilder {
     pub fn agent_resolver(mut self, resolver: impl AgentResolver) -> Self {
         self.definitions.duplicate |= self.resolver.replace(Arc::new(resolver)).is_some();
         self
+    }
+
+    /// Use a dynamic definition only for explicit `invoke_tool` requests.
+    /// The resolver must return a `tool_only()` agent. No model provider
+    /// is required unless another registered agent needs one.
+    pub fn tool_only_resolver(mut self, resolver: impl AgentResolver) -> Self {
+        self.tool_only_resolver = true;
+        self.agent_resolver(resolver)
     }
 
     /// A named observer of finished runs. May be called several times; a name is 1 to 64
@@ -598,7 +608,11 @@ impl RuntimeBuilder {
             engine = engine.task_lead_policy(policy);
         }
         if let Some(resolver) = resolver {
-            engine = engine.agent_resolver(resolver);
+            engine = if self.tool_only_resolver {
+                engine.tool_only_resolver(resolver)
+            } else {
+                engine.agent_resolver(resolver)
+            };
         }
         for (name, observer) in self.observers {
             engine = engine.observer(

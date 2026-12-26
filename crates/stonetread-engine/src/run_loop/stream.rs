@@ -161,7 +161,7 @@ pub(super) async fn read(
         marks,
         held: String::new(),
     };
-    let span = crate::gen_ai::model(pending.id(), &live.model, "step");
+    let span = crate::gen_ai::model(pending.id(), live.model(), "step");
     let result = receive(live, &request, &mut open, context, pending)
         .instrument(span.clone())
         .await;
@@ -274,7 +274,7 @@ async fn receive(
     pending: &mut Pending,
 ) -> Result<FinishReason, Cut> {
     let signals = live.owned.signals.clone();
-    let provider = live.model.provider.clone();
+    let provider = live.model().provider.clone();
     let started = tokio::select! {
         biased;
         () = signals.lost() => return Err(Cut::Lost),
@@ -283,7 +283,7 @@ async fn receive(
         }
         started = async {
             pending.mark_dispatched();
-            crate::gen_ai::dispatched(&live.model);
+            crate::gen_ai::dispatched(live.model());
             provider.stream_with_tools(request.clone(), context).await
         } => started,
     };

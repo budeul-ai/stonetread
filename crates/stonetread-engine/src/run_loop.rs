@@ -37,6 +37,7 @@ pub(crate) struct LoopParts {
     pub(crate) models: ModelRegistry,
     pub(crate) agents: HashMap<AgentKey, Agent>,
     pub(crate) resolver: Option<Arc<dyn AgentResolver>>,
+    pub(crate) tool_only_resolver: bool,
     pub(crate) gate: Option<Arc<AppGateFn>>,
     pub(crate) require_declared_permissions: bool,
     pub(crate) data: DataMap,
@@ -203,6 +204,12 @@ pub(crate) struct ApprovalContext {
     pub(crate) limit_hit: bool,
 }
 
+/// A host invocation never resolves a model or enters the model loop.
+pub(crate) enum Driver {
+    Model(ResolvedModel),
+    Tool(Arc<stonetread_core::ToolInvocation>),
+}
+
 /// One run on this process.
 pub(crate) struct Live {
     pub(crate) approval: ApprovalContext,
@@ -215,7 +222,7 @@ pub(crate) struct Live {
     pub(crate) snapshot: AgentSnapshot,
     pub(crate) compaction: CompactionMode,
     pub(crate) summary: SummaryMode,
-    pub(crate) model: ResolvedModel,
+    pub(crate) driver: Driver,
     pub(crate) author: Author,
     pub(crate) table: ToolTable,
     pub(crate) shared: Arc<Mutex<Shared>>,
@@ -248,6 +255,19 @@ pub(crate) struct DelegationState {
 }
 
 impl Live {
+    pub(crate) fn model(&self) -> &ResolvedModel {
+        match &self.driver {
+            Driver::Model(model) => model,
+            Driver::Tool(_) => unreachable!("private tool invocations do not run model steps"),
+        }
+    }
+
+    pub(crate) fn invocation(&self) -> Option<&stonetread_core::ToolInvocation> {
+        match &self.driver {
+            Driver::Model(_) => None,
+            Driver::Tool(request) => Some(request),
+        }
+    }
     pub(crate) fn store(&self) -> &crate::body::StoreReads {
         &self.owned.store
     }
@@ -293,6 +313,9 @@ where
 /// The run after assembly: carrying on, then steps.
 async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
     crate::team::guard(live).await?;
+    if let Driver::Tool(request) = &live.driver {
+        return Box::pin(crate::invocation::drive(live, request.clone())).await;
+    }
     let carried = tools::carry_on(live).await?;
     match carried.outcome {
         StepOutcome::Interrupted => return Ok(RunStatus::Interrupted),

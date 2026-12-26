@@ -315,6 +315,18 @@ pub(super) fn start_tool_calls(
             })
         });
     fenced(world, now, run, fence, |tx, _| {
+        let deadline =
+            crate::invocation::deadline(&run.scope, tx.rows.receipts.get(crate::invocation::KEY))?;
+        let stopped = stopped
+            || deadline.is_some_and(|end| end <= now)
+            || run
+                .scope
+                .standalone_root()
+                .is_some_and(stonetread_core::ToolInvocation::is_root)
+                && tx
+                    .rows
+                    .run(&run.run_id)
+                    .is_none_or(|r| r.cancel_requested_at.is_some());
         let mut started = Vec::new();
         for start in calls {
             let grant_live = start.grant_id.is_some_and(|id| tx.grant_is_live(id));
@@ -866,6 +878,8 @@ fn add_questions(
     client_tool_timeout: std::time::Duration,
 ) -> Result<()> {
     let now = tx.now;
+    let deadline =
+        crate::invocation::deadline(&run.scope, tx.rows.receipts.get(crate::invocation::KEY))?;
     let mut new_client_tools = Vec::new();
     for new in questions {
         if tx.rows.question(&new.question_id).is_some() {
@@ -909,7 +923,10 @@ fn add_questions(
             answered_at: None,
             answer_message_seq: None,
             read_by: None,
-            expires_at: new.expires_in.map(|expires_in| later(now, expires_in)),
+            expires_at: crate::invocation::clip(
+                new.expires_in.map(|expires_in| later(now, expires_in)),
+                deadline,
+            ),
             created_at: now,
         });
     }

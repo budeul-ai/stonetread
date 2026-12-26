@@ -1696,6 +1696,33 @@ pub trait Store: Send + Sync + 'static {
         Box::pin(async { Err(Error::invalid_argument("store does not support dispatch")) })
     }
 
+    /// Reserve a private operation and its immutable host input together. A replay
+    /// must match the entire invocation. Custom stores may decline this feature.
+    fn request_tool_invocation<'a>(
+        &'a self,
+        _request: crate::ToolInvocation,
+        _plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, RunRequested> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support tool invocations",
+            ))
+        })
+    }
+
+    /// Private admission input for a standalone operation, never user-supplied
+    /// messages. The same input is used for every continuation and takeover.
+    fn tool_invocation<'a>(
+        &'a self,
+        _root: &'a RunId,
+    ) -> StoreFuture<'a, Option<crate::ToolInvocation>> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support tool invocations",
+            ))
+        })
+    }
+
     /// Admits one external message and its response reservation in a single transaction.
     /// A replay in the same conversation and source returns the original receipt. Reusing
     /// the key for a different author ID, agent or text is `INVALID_ARGUMENT` and does not

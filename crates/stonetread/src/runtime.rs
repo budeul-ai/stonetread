@@ -275,6 +275,27 @@ impl Runtime {
         self.inner.engine.run(request).await
     }
 
+    /// Execute one host-selected server tool or toolset member in a private
+    /// scope without a model step. Authenticate the requester and authorize
+    /// the operation before submitting it. Identical submissions reattach.
+    /// The handle reports status only. Read the question and verified reply
+    /// through [`Self::tool_invocation`] for the authenticated viewer.
+    /// Answer an interruption with [`Self::answer_run`], using the asking run.
+    pub async fn invoke_tool(&self, request: crate::ToolInvocation) -> Result<RunHandle> {
+        self.inner.engine.invoke_tool(request).await
+    }
+
+    /// Current evidence and pending decision for a private invocation. Only
+    /// the authenticated account owner (or requester for unowned tools) can
+    /// read this view. Apply application access checks before disclosure.
+    pub async fn tool_invocation(
+        &self,
+        root: &crate::RunId,
+        by: &Author,
+    ) -> Result<crate::ToolInvocationSnapshot> {
+        self.inner.engine.tool_invocation(root, by).await
+    }
+
     /// Start an independent task in a conversation. The application authorizes
     /// the requester and chooses a lead configured with [`crate::Collaboration`].
     /// Retry the same request ID with the original agent, requester and instruction.
@@ -668,11 +689,13 @@ impl Runtime {
 
     /// The messages stored in a standalone run's scope, each with its `seq`: a sub-agent's task
     /// and what it wrote, to show its progress (`SubagentRun::run`), or a threadless run's.
+    /// A host-selected invocation is private. Use [`Self::tool_invocation`]
+    /// with the authenticated viewer instead.
     ///
     /// # Errors
     ///
     /// `INVALID_ID` for a malformed id; `INVALID_ARGUMENT` for a run in a conversation (read it
-    /// with `stored_messages`); `RUN_NOT_FOUND` when the run is not there.
+    /// with `stored_messages`); `RUN_NOT_FOUND` for a private invocation or an unknown run.
     pub async fn run_messages(&self, run: &RunRef) -> Result<Vec<StoredMessage>> {
         crate::subagent::messages(self.inner.store.as_ref(), run).await
     }

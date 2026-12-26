@@ -361,7 +361,7 @@ impl Batch {
         reason: Option<crate::ToolOutcomeReason>,
     ) {
         let (mut message, event) = result_message(live, &change.tool_call_id, content);
-        if live.owned.record.request.team.is_some()
+        if (live.owned.record.request.team.is_some() || live.invocation().is_some())
             && let Some(reason) = reason
         {
             message = message.metadata(crate::ToolOutcomeReason::METADATA, reason.as_str());
@@ -556,7 +556,7 @@ async fn unknown_rules(
     let stopped = made.is_some_and(|run| {
         run.status == stonetread_core::RunStatus::Cancelled || run.cancel_requested_at.is_some()
     });
-    if !retry_permitted(exec, made) {
+    if live.invocation().is_some() || !retry_permitted(exec, made) {
         batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
         batch.write(live).await?;
         return Ok(None);

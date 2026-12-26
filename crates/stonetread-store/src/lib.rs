@@ -27,6 +27,7 @@ mod finish;
 pub mod jobs;
 #[cfg(feature = "mysql")]
 pub use mysql::jobs::MysqlJobs;
+mod invocation;
 mod memory;
 #[cfg(feature = "mysql")]
 mod mysql;

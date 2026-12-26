@@ -128,6 +128,14 @@ impl Exec {
         };
         let grant = read(|| live.store().find_grant(&lookup)).await?;
         let matched = grant.filter(|grant| {
+            if live.invocation().is_some()
+                && (grant.requested_by != self.requested_by
+                    || grant.any_requester
+                    || Some(&grant.granted_by)
+                        != self.owner.as_ref().or(self.requested_by.as_ref()))
+            {
+                return false;
+            }
             // Ordinary lookups may fall back to anyone or every thread. A
             // resource offer must match the original person and scope exactly.
             if resource

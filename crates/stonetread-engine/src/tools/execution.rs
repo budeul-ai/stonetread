@@ -86,7 +86,7 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
         .await?;
     // Cancellation won under the store's parent and child locks after the
     // guard. A mixed batch must still settle every call that did start.
-    if is_child(live)
+    if (is_child(live) || live.invocation().is_some())
         && !answers.is_empty()
         && answers.iter().all(|result| {
             matches!(
@@ -456,7 +456,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         store: live.owned.store.clone(),
         thread: live.owned.record.scope.clone(),
         told_reserved: AtomicBool::new(false),
-        child: is_child(live),
+        child: is_child(live) || live.invocation().is_some(),
     });
     let cx = tool_context(live, exec, exec.approved_by.clone(), Some(host));
     let args = exec.args.clone();
@@ -597,11 +597,15 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
                     run = %live.owned.record.run_id,
                     tool = %exec.name,
                     call = %exec.key,
-                    "a tool panicked; its call failed"
+                    "a tool panicked after dispatch"
                 );
-                Ran::Content {
-                    succeeded: false,
-                    content: TOOL_CRASHED.to_owned(),
+                if live.invocation().is_some() {
+                    Ran::Unknown(None)
+                } else {
+                    Ran::Content {
+                        succeeded: false,
+                        content: TOOL_CRASHED.to_owned(),
+                    }
                 }
             }
             Err(_) => continue,

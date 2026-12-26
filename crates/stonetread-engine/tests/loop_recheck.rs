@@ -1131,6 +1131,9 @@ async fn a_failed_carrier_closes_the_approved_call_it_did_not_reach(backend: Bac
     let t = thread("t");
     let asks = interrupted(&h, &t, "a").await;
     resolver.fail_once(ResolveError::new("db down"));
+    // The first read of the approved call fails while finishing the failed
+    // continuation. Retry that read, never the resolver or the tool.
+    h.a().store.fault_next("tool_calls", Fault::Before);
     let carrier = h
         .a()
         .engine
@@ -1142,6 +1145,13 @@ async fn a_failed_carrier_closes_the_approved_call_it_did_not_reach(backend: Bac
         ErrorCode::AgentSetupFailed
     );
     let call = calls_named(&h, &t, "send_mail").await.remove(0);
+    assert!(
+        h.a()
+            .store
+            .calls_of("tool_calls")
+            .iter()
+            .any(|read| !read.ok)
+    );
     assert_eq!(
         (call.status, call.error.as_deref()),
         (ToolCallStatus::Failed, Some("AGENT_SETUP_FAILED"))

@@ -9,7 +9,7 @@ use stonetread_core::{
     AgentKey, AllowedBy, Author, Error, ExecutionScope, Message, MessageQuery, QuestionId,
     QuestionKind, QuestionQuery, QuestionStatus, Result, Role, RunId, RunRecord, RunRef, RunStatus,
     RunsOn, Store, StoredMessage, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord,
-    ToolCallStatus, ToolEffect,
+    ToolCallStatus, ToolEffect, ToolInvocation,
 };
 
 /// A single call as recorded on the originating run. No arguments, account
@@ -77,6 +77,9 @@ impl RunHandle {
     pub async fn tool_call(&self, id: &ToolCallId) -> Result<Option<RunToolOutcome>> {
         let store = self.inner.store.as_ref();
         let run = self.run_ref();
+        if crate::invocation::private_scope(&run.scope) {
+            return Ok(None);
+        }
         let Some(row) = crate::visibility::find_run(store, &run).await? else {
             return Ok(None);
         };
@@ -92,6 +95,7 @@ impl RunHandle {
     /// Authenticate the original requester and check application permissions
     /// first. None matches only a run with no requester. A missing or
     /// inconsistent record, rejection, or unknown effect has no verified reply.
+    /// Host invocations require the authenticated `tool_invocation` view.
     pub async fn tool_result(
         &self,
         id: &ToolCallId,
@@ -386,6 +390,11 @@ async fn resolve(
     if let Some(by) = by {
         by.validate()?;
     }
+    // A toolset's account owner may differ from the requester. The private
+    // view checks the receipt, the question policy and the decision first.
+    if crate::invocation::private_scope(&run.scope) {
+        return Ok(None);
+    }
     let Some(origin) = crate::visibility::find_run(store, run).await? else {
         return Ok(None);
     };
@@ -410,6 +419,33 @@ async fn resolve(
     .await;
     crate::visibility::ensure_run(store, &origin).await?;
     result
+}
+
+/// Share the same source, reply, continuation and approval verification as
+/// ordinary handles, after the host view has authenticated its viewer.
+pub(crate) async fn invocation_result(
+    store: &dyn Store,
+    origin: &RunRecord,
+    request: &ToolInvocation,
+    viewer: &Author,
+) -> Result<Option<VerifiedToolResult>> {
+    if origin.scope.standalone_root() != Some(request.root_id())
+        || origin.run_id != *request.root_id()
+        || origin.requested_by.as_ref() != Some(request.requested_by())
+        || request.account_owner().unwrap_or(request.requested_by()) != viewer
+        || origin.request.team.is_some()
+    {
+        return Ok(None);
+    }
+    read_result(
+        store,
+        origin,
+        &request.tool_call_id(),
+        Some(viewer),
+        None,
+        None,
+    )
+    .await
 }
 
 async fn read_result(

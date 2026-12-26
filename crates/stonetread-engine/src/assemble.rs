@@ -23,6 +23,7 @@ use crate::run_loop::{
 use crate::sentences::recent_run;
 use crate::skills;
 
+mod invocation;
 mod prepare;
 mod skill_access;
 pub(crate) use skill_access::same_exposure;
@@ -528,11 +529,21 @@ async fn resolve(
             format!("no agent `{key}` was found"),
         )));
     };
+    if parts.tool_only_resolver && start.tool_invocation().is_none() {
+        return Err(setup_failed(
+            "a tool-only resolver requires an explicit invocation".into(),
+        ));
+    }
     match AssertUnwindSafe(async { resolver.resolve(start).await })
         .catch_unwind()
         .await
     {
         Ok(Ok(agent)) => {
+            if parts.tool_only_resolver && !agent.is_tool_only() {
+                return Err(setup_failed(
+                    "a tool-only resolver returned a model agent".into(),
+                ));
+            }
             check_tools(
                 &agent,
                 &parts.data,
@@ -807,6 +818,12 @@ async fn skill_parts(
 async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot>, Exit> {
     let mut snapshots = Vec::new();
     for toolset in agent.toolsets() {
+        if start.tool_invocation().is_some_and(|request| {
+            stonetread_core::split_toolset_tool(request.tool())
+                .is_none_or(|(name, _)| name != toolset.name())
+        }) {
+            continue;
+        }
         if let Some(label) = toolset.account()
             && let Err(error) = stonetread_core::limits::check_toolset_account(label)
         {
@@ -1079,7 +1096,7 @@ pub(crate) async fn assemble(
         prepare::PreparedAgent {
             agent,
             snapshot,
-            model,
+            driver,
             table,
             boundary,
         },
@@ -1117,7 +1134,7 @@ pub(crate) async fn assemble(
         snapshot,
         compaction,
         summary,
-        model,
+        driver,
         author,
         table,
         progress,

@@ -311,6 +311,15 @@ impl Questions {
         by: Option<&Author>,
     ) -> Result<()> {
         let by = by.ok_or_else(|| not_allowed(question, None))?;
+        if question
+            .scope
+            .standalone_root()
+            .is_some_and(stonetread_core::ToolInvocation::is_root)
+            && (!question.to_pending().default_may_answer(by)
+                || !self.may_view_question(&question.to_pending(), by).await)
+        {
+            return Err(not_allowed(question, Some(by)));
+        }
         if question.body.origin.is_delegated()
             && !self.may_view_question(&question.to_pending(), by).await
         {

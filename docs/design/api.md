@@ -21,6 +21,8 @@
 | run이 속한 계획 찾기 | `dispatch_for_run(&run.run_ref())` | `dispatch_for_run(run)` |
 | 대화에서 run 시작 | `run(RunRequest::new(&thread, key).message(message))` | `run(thread, key, messages=[message])` |
 | 대화 없는 작업 시작 | `run(RunRequest::threadless(key).run_id(id).messages(messages))` | `run(agent=key, threadless=True, run_id=id, messages=messages)` |
+| 서버가 지정한 도구 한 건 실행 | [`invoke_tool(request)`](permissions.md#host-invocation) | Rust 전용 |
+| 단건 호출의 현재 실행·승인·결과 확인 | `tool_invocation(request.root_id(), &viewer)` | Rust 전용 |
 | 기존 run 열기 | `run_handle(&RunRef::new(&thread, id))` | `run_handle(thread, id)` |
 | 독립 작업의 루트 run 열기 | `run_handle(&RunRef::threadless(id))` | `run_handle(run_id=id)` |
 | 독립 작업의 후속 run 열기 | `run_handle(&RunRef::standalone_child(root, id))` | `run_handle(run_id=id, root_run_id=root)` |

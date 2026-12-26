@@ -374,6 +374,19 @@ pub(super) async fn write_step(
     tx.finish(result).await
 }
 
+async fn invocation_deadline(tx: &mut Tx) -> Res<Option<time::UtcDateTime>> {
+    if !tx
+        .scope
+        .key
+        .standalone_root()
+        .is_some_and(stonetread_core::ToolInvocation::is_root)
+    {
+        return Ok(None);
+    }
+    let entry = super::input::read_entry(tx, crate::invocation::KEY).await?;
+    Ok(crate::invocation::deadline(&tx.scope.key, entry.as_ref())?)
+}
+
 pub(super) async fn start_tool_calls(
     store: &MysqlStore,
     run: &RunRef,
@@ -390,7 +403,16 @@ pub(super) async fn start_tool_calls(
         Err(miss) => return Ok(miss.fenced()),
     };
     let result: Res<_> = async {
-        let stopped = if kind == Write::CheckOwner && tx.scope.parent_id.is_some() {
+        let stopped = if run
+            .scope
+            .standalone_root()
+            .is_some_and(stonetread_core::ToolInvocation::is_root)
+        {
+            record.run.cancel_requested_at.is_some()
+                || invocation_deadline(&mut tx)
+                    .await?
+                    .is_some_and(|end| end <= tx.now)
+        } else if kind == Write::CheckOwner && tx.scope.parent_id.is_some() {
             // The normal write fence omits the request. Only a private batch
             // that can reuse authorization needs to recheck the owning wait.
             let Json(request) = sqlx::query_scalar("SELECT request FROM st_runs WHERE id=?")
@@ -1067,6 +1089,11 @@ async fn add_questions(
     questions: Vec<NewQuestion>,
     client_tool_timeout: Duration,
 ) -> Res<()> {
+    let deadline = if questions.is_empty() {
+        None
+    } else {
+        invocation_deadline(tx).await?
+    };
     let mut new_client_tools = Vec::new();
     for new in questions {
         if tx.question(new.question_id.as_str()).await?.is_some() {
@@ -1097,7 +1124,10 @@ async fn add_questions(
         if new.kind == QuestionKind::ClientTool {
             new_client_tools.push(new.question_id.to_string());
         }
-        let expires_at = new.expires_in.map(|expires_in| later(tx.now, expires_in));
+        let expires_at = crate::invocation::clip(
+            new.expires_in.map(|expires_in| later(tx.now, expires_in)),
+            deadline,
+        );
         let blocking = new.blocking;
         insert_question(tx, run, new, blocking, expires_at).await?;
     }

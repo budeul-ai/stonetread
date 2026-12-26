@@ -50,6 +50,48 @@ Rust와 Python 모두 질문을 만들 때와 실행 직전에 승인 조건을 
 
 기억한 승인으로 질문 없이 실행한 호출을 인계받으면 최초 문구와 검증된 인자의 지문, 질문 당시의 소유자 ID가 저장돼 있지 않다. 실행 범위와 승인 ID로 승인자를 복구한 뒤 현재 정책을 다시 검사한다. 이때 조회한 유효한 승인의 ID와 승인자가 재검사 대상과 모두 같아야 재시도한다. 정책이 즉시 허용으로 바뀌었거나 기존 승인과 연결할 수 없으면 실행하지 않는다.
 
+### 서버가 지정한 단건 호출 {#host-invocation}
+
+Rust의 `Runtime::invoke_tool`은 서버가 검증한 요청 한 건을 독립 실행으로 접수한다. 일반 Agent의 등록된 서버 도구와 Toolset 멤버를 사용할 수 있다. 도구만 쓰는 앱은 `Agent::builder(key).tool_only()`로 모델 공급자 없이 구성한다. 모델 호출, 대화 생성, 기억·요약 조회, 위임은 일어나지 않는다. [박물관 자료실 예제](https://github.com/budeul-ai/stonetread/tree/main/examples/museum)는 신청자와 계정 소유자가 다른 경우를 다룬다.
+
+모델 공급자 없이 실행마다 정의를 조립할 때는 `Runtime::builder().tool_only_resolver(resolver)`를 사용한다. 이 resolver는 단건 요청에만 호출되고 `tool_only()`로 만든 Agent만 반환할 수 있다. 일반 `agent_resolver`와 모델을 쓰는 고정 Agent에는 모델 공급자가 필요하다.
+
+```rust
+use stonetread::{Answer, Author, Runtime, ToolInvocation};
+use serde_json::json;
+
+async fn submit(rt: &Runtime, applicant: Author, curator: Author) -> stonetread::Result<()> {
+    let input = ToolInvocation::new(
+        "request-42", "catalogue", applicant, "archive__copy",
+        json!({"artifact":"folio-18", "edition":1}),
+    )?.for_account("museum-1", curator.clone()).binding("policy-1");
+    rt.invoke_tool(input.clone()).await?.wait().await?;
+    let state = rt.tool_invocation(input.root_id(), &curator).await?;
+    if let Some(question) = state.question {
+        // 인증한 관리자가 이 판본을 확인하고 승인한 경우에만 실행한다.
+        rt.answer_run(&state.run, [Answer::approve(question.id)], &curator)
+            .await?.wait().await?;
+    }
+    Ok(())
+}
+```
+
+앱은 로그인한 요청자와 계정 소유자, 선택한 도구·대상·인자, 허용한 자료의 판본을 먼저 확인한다. 브라우저가 보낸 객체를 신뢰된 호출로 역직렬화하지 않는다. `for_account`의 이름표와 소유자는 등록한 Toolset과 일치해야 한다. 로컬 실행 대상은 `target(&target)`, 정책 판본은 Agent의 `definition_revision`에 대응하는 `binding`으로 고정한다. 동적 정의에서는 `RunStart::tool_invocation()`으로 원래 요청을 확인하고 현재 권한을 별도로 검사한다. 입력은 비공개 실행 기록에 보존하므로 자격과 비공개 원문 대신 불투명한 참조를 사용한다.
+
+같은 요청자와 요청 키를 다시 제출하면 기존 루트에 연결된다. 대상·판본·인자·기한을 바꾸면 거절한다. 기존 `PermissionDecision`, `Grant`, 질문 열람·응답 검사와 실행 직전 재검사를 거친다. 소유자가 지정된 호출은 그 소유자만 결정하며, 요청자와 승인자가 정확히 일치하는 유효한 동의만 재사용한다. 자동 허용을 기억한 승인으로 바꾸지 않는다. `Remember::Thread`의 범위는 이번 독립 실행에 한정된다.
+
+재시작 뒤에는 루트 ID와 인증된 소유자로 `tool_invocation`을 다시 읽는다. 계정이 없는 호출은 요청자만 읽는다. 단건 루트와 후속 실행은 일반 `Runtime::run_messages`, `RunHandle::tool_call`, `RunHandle::tool_result`, `ToolResultRef::resolve`에서 제외한다. 서버 전용 Store, 실행 핸들, 이벤트 원문을 사용자의 조회 API로 노출하지 않는다.
+
+단건을 접수하거나 실행 핸들을 다시 열어 `wait()`를 호출하면 실행 상태와 사용량만 확인할 수 있다. 공용 관찰자도 메시지·질문·결과 본문이나 오류 상세를 받지 않는다. `Outcome::Interrupted`의 목록은 비어 있으므로 승인 카드는 해당 사용자의 `tool_invocation`에서 읽는다. 일반 독립 실행과 하위 Agent의 메시지 조회는 그대로 사용할 수 있다.
+
+`status`는 실행의 상태다. 실제 결과는 `call.status`, `allowed_by`, `approved_by`, `grant_id`로 구분한다. `result`에는 원래 호출과 결과 메시지를 대조한 성공 응답만 들어간다. 전송 후 도구가 panic하거나 결과가 불명확하면 `Unknown`으로 남기고 멱등 도구라도 자동 재시도하지 않는다. 취소는 `cancel(&RunRef::threadless(root))`로 승인 이후 실행까지 중단한다. `expires_at`은 접수와 승인, 실행 시작의 절대 한도다. 두 저장소 모두 마이크로초 미만을 버려 기한이 늘어나지 않는다. 외부 전송과 결과 공개 시점의 권한 및 실제 반영 여부는 앱이 확인한다.
+
+질문을 읽는 사이 다른 워커가 응답·취소를 반영하면 실행과 호출의 변경을 확인해 최대 세 번까지 다시 읽는다. 그동안 계속 바뀌면 `STORE_FAILED`를 반환한다. 이 경우 조회만 다시 시도한다. 앱에서 실행 완료를 확정하거나 외부 요청을 다시 보내지 않는다.
+
+Memory와 MySQL은 기존 독립 실행과 응답 영수증을 원자적으로 저장한다. 사용자 정의 Store는 `request_tool_invocation`과 `tool_invocation`을 함께 구현한다. 지원하지 않으면 접수 전 거절한다. 일반 독립 실행에서는 `tool.v1.` 다음에 소문자 16진수 64개가 이어지는 루트 ID를 예약한다.
+
+모든 워커를 새 버전으로 교체한 뒤 단건 접수를 활성화한다. 이전 버전으로 되돌리기 전에는 신규 접수를 막고, 승인 대기·실행 중·복구 대상인 단건을 모두 종료하거나 이전 워커가 접근할 수 없는 별도 저장소에 격리한다. 이전 워커는 단건의 의미를 모르므로 미결 요청을 이어받게 하면 안 된다.
+
 ### 누가 답할 수 있는가 (Q4)
 
 [위임 승인](delegated-approvals.md#security)을 켠 앱은 열람 정책과 답변 정책을 따로 검사한다. `may_view_question`으로 카드와 인자를 볼 수 있는 사람을 정한다. `may_answer`에서 추가한 응답자에게 자동으로 열람을 허용하지 않는다. 위임 카드에 답하려면 현재 열람 권한도 있어야 한다.

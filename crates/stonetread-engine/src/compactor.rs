@@ -158,7 +158,7 @@ pub(crate) async fn maybe_compact(
             keep_recent,
             summary_model,
         } => {
-            let limit = f64::from(trigger_at) * f64::from(live.model.spec.context_window);
+            let limit = f64::from(trigger_at) * f64::from(live.model().spec.context_window);
             #[allow(clippy::cast_precision_loss)]
             if (tokens as f64) < limit {
                 return Ok(false);
@@ -420,7 +420,7 @@ fn resolve_summary_model(live: &Live, name: Option<&str>) -> Option<ResolvedMode
         Some(name) => live.parts.models.resolve(name)
             .inspect_err(|error| tracing::warn!(%error, "the summary model cannot be resolved; no compaction"))
             .ok(),
-        None => Some(live.model.clone()),
+        None => Some(live.model().clone()),
     }
 }
 
@@ -599,7 +599,7 @@ async fn custom(
         previous_summary: window.compaction.as_ref().map(|c| c.summary.clone()),
         previous_through_seq,
         estimated_tokens: tokens_before,
-        context_window: live.model.spec.context_window,
+        context_window: live.model().spec.context_window,
     };
     // A custom compaction cannot hold a stop: cut, the step is not
     // compacted and the run goes on by what fired.

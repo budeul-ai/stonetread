@@ -46,6 +46,9 @@ macro_rules! forward_store_methods {
             fn dispatch_input<'a>(&'a self,input:$crate::ThreadInput,routes: ::std::collections::BTreeMap<$crate::MessageId,$crate::DispatchPlan>,events:$crate::EventPlan<'a>) -> $crate::StoreFuture<'a,$crate::InputOutcome>;
             fn record_dispatch<'a>(&'a self,thread:&'a $crate::ThreadId,message:$crate::Message,dispatch:$crate::DispatchPlan,events:$crate::EventPlan<'a>) -> $crate::StoreFuture<'a,$crate::DispatchAdmission>;
             fn dispatch_snapshot<'a>(&'a self,thread:&'a $crate::ThreadId,message:&'a $crate::MessageId) -> $crate::StoreFuture<'a,$crate::DispatchSnapshot>;
+            fn request_tool_invocation<'a>(
+                &'a self, request: $crate::ToolInvocation, plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, $crate::RunRequested>;
             fn accept_external_message<'a>(
                 &'a self,
                 request: $crate::ExternalMessageAdmission,
@@ -289,6 +292,9 @@ macro_rules! forward_store_methods {
                 thread: &'a $crate::ThreadId,
                 ids: &'a [$crate::QuestionId],
             ) -> $crate::StoreFuture<'a, Vec<$crate::QuestionRecord>>;
+            fn tool_invocation<'a>(
+                &'a self, root: &'a $crate::RunId,
+            ) -> $crate::StoreFuture<'a, Option<$crate::ToolInvocation>>;
             fn scope_state<'a>(
                 &'a self,
                 scope: &'a $crate::ExecutionScope,
