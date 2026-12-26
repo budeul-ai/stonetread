@@ -261,6 +261,24 @@ impl ToolsetPolicy {
             .map_err(|_| Error::invalid_argument("cannot fingerprint toolset policy"))?;
         Ok(hex::encode(Sha256::digest(bytes)))
     }
+
+    /// Include host declarations in takeover checks without changing the
+    /// fingerprint of toolsets that have never made such a declaration.
+    #[doc(hidden)]
+    pub fn fingerprint_with_effects(
+        policy: Option<&Self>,
+        tools: Option<&[String]>,
+        idempotent: &HashSet<String>,
+        effects: &BTreeMap<String, crate::ToolEffect>,
+    ) -> Result<String> {
+        let original = Self::fingerprint(policy, tools, idempotent)?;
+        if effects.is_empty() {
+            return Ok(original);
+        }
+        let bytes = serde_json::to_vec(&("toolset.effects.v1", original, effects))
+            .map_err(|_| Error::invalid_argument("cannot fingerprint tool effects"))?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ from . import _native
 from ._errors import ToolError
 from ._invoke import is_async
 from ._native import Approval, PermissionDecision, Tool, ToolContext
+from ._records import ToolEffect
 
 __all__ = ["tool"]
 
@@ -375,6 +376,7 @@ def _make[F: Callable[..., Any]](
     open: bool,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None,
     idempotent: bool,
+    effect: ToolEffect,
     expose_defaults: bool,
     scope: dict[str, Any],
 ) -> Tool[F]:
@@ -505,6 +507,7 @@ def _make[F: Callable[..., Any]](
         approval=approval,
         open=open,
         idempotent=idempotent,
+        effect=effect,
         _fn=f,
         _before_app_gate=None if own_gate else tool_gate,
     )
@@ -525,6 +528,7 @@ def tool(
     open: bool = False,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None = None,
     idempotent: bool = False,
+    effect: ToolEffect = "unknown",
     expose_defaults: bool = False,
 ) -> _Decorator: ...
 
@@ -537,6 +541,7 @@ def tool(
     open: bool = False,
     gate: Callable[[dict[str, Any], ToolContext], PermissionDecision] | None = None,
     idempotent: bool = False,
+    effect: ToolEffect = "unknown",
     expose_defaults: bool = False,
 ) -> Tool[Any] | _Decorator:
     """Makes a `Tool` of a function: the name is the function's, the description its docstring,
@@ -553,7 +558,8 @@ def tool(
     `open=True` explicitly permits the call subject to the application gate. `gate=f`: `f(args: dict, ctx) -> PermissionDecision`
     decides per call; it is a plain `def` called at once, and must be a pure function of its
     arguments (no I/O, no locks, nothing that waits). `idempotent=True`: the call may be run again
-    once when its result is unknown.
+    once when its result is unknown. `effect` describes a possible effect for reporting.
+    Permission and retry behavior are independent of this declaration.
 
     `expose_defaults=True` publishes the function's scalar defaults in the model schema and
     automatic approval prompt. Use it only with public, non-sensitive defaults. Booleans,
@@ -563,10 +569,10 @@ def tool(
     The decorated object is a `Tool`; `tool.fn` is the original function.
     """
     if f is not None:
-        return _make(f, approval, open, gate, idempotent, expose_defaults, dict(sys._getframe(1).f_locals))
+        return _make(f, approval, open, gate, idempotent, effect, expose_defaults, dict(sys._getframe(1).f_locals))
 
     def decorate[F: Callable[..., Any]](f: F, /) -> Tool[F]:
-        return _make(f, approval, open, gate, idempotent, expose_defaults, dict(sys._getframe(1).f_locals))
+        return _make(f, approval, open, gate, idempotent, effect, expose_defaults, dict(sys._getframe(1).f_locals))
 
     return decorate
 

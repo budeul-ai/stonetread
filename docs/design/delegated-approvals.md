@@ -199,12 +199,31 @@ pub struct TaskToolOutcome {
     pub run_id: RunId,
     pub tool_call_id: ToolCallId,
     pub tool: String,
+    pub effect: ToolEffect,
+    pub toolset: Option<String>,
     pub status: ToolCallStatus,
     pub reason: Option<ToolOutcomeReason>,
 }
 ```
 
 해당 Task와 자식의 Run을 실제 소속으로 좁힌 뒤 호출 생성 시각, Run ID, 호출 ID 순으로 정렬한다. `followup_task`가 인스턴스를 재사용해도 이전 업무의 호출을 섞지 않는다. 요청자 확인은 `subscribe_task`와 같다. 호출 인자, 거절 사유 원문, 계정과 도구 출력은 포함하지 않는다. 대기 중인 상태도 현재 값으로 표시한다.
+
+**도구가 할 수 있는 일**은 호스트가 등록한다. `effect`는 이 선언을 호출을 만든 Run에 고정한다. `toolset`은 실행 위치와 당시 목록에서 확인한 도구 모음의 이름이다. 도구를 바꾸거나 제거해도 이미 끝난 호출의 분류를 다시 추정하지 않는다.
+
+| Rust `ToolEffect` | Python·JSON | 선언하는 내용 |
+|---|---|---|
+| `ReadOnly` | `read_only` | 자료 조회 |
+| `IsolatedExecution` | `isolated_execution` | 일회성 격리 환경에서 실행 |
+| `WorkspaceChange` | `workspace_change` | 보존하는 작업 공간의 파일이나 상태 변경 |
+| `ExternalChange` | `external_change` | 외부 자료 발행·변경 |
+| `OperationalChange` | `operational_change` | 실행 중인 서비스나 인프라 변경 |
+| `Unknown` | `unknown` | 미선언, 이전 기록, 지원하지 않는 분류 |
+
+Rust에서는 `Tool`과 `ToolsetTool` 또는 각각의 빌더에 `.effect(ToolEffect::ReadOnly)`를 붙인다. MCP와 `ScriptedToolset`의 빌더에서는 `.effect("publish", ToolEffect::ExternalChange)`처럼 모음 이름을 제외한 도구 이름을 사용한다. Python의 `@tool(effect="read_only")`, `Tool.function(..., effect="read_only")`와 `McpToolset(..., effects={"publish": "external_change"})`도 같은 규칙을 쓴다. 구성 파일을 읽을 때도 호스트가 `McpToolset.from_config(data, effects=...)`로 별도 지정한다.
+
+분류를 지정해도 게이트·승인·재시도 정책이 바뀌지 않는다. 모델의 입력, 클라이언트의 도구 정의, MCP 서버의 힌트는 분류의 근거로 쓰지 않는다. 이전 호출에 승인한 뒤 다른 분류로 바뀌었다면 재검사에서 실행을 거절한다. `effect=unknown`은 분류를 모른다는 뜻이고, `reason=result_unknown`은 실제 반영 여부를 모른다는 뜻이다. 예를 들어 발행 도구가 접수만 확인했다면 호출이 성공했어도 최종 발행은 외부 기록에서 확인해야 한다.
+
+저장은 기존 Run의 비공개 Agent 스냅숏을 사용한다. DB 스키마 변경은 없다. 이전 스냅숏과 효과 필드가 없는 호출 결과는 `Unknown`으로 읽는다. Rust의 `AgentSnapshot`과 `ToolCallRecord` 생성 형식은 유지한다. Python 결과에는 기본값이 있는 필드를 끝에 추가했다. 일반 Run을 조회할 때는 호출을 만든 스냅숏의 `tool_declaration(&call.name, call.runs_on)`으로 같은 내용을 얻는다.
 
 | 도구 상태 | `reason`의 예 | 화면에 표시할 의미 |
 | --- | --- | --- |

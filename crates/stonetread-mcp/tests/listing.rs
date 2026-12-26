@@ -12,12 +12,62 @@ use std::time::Duration;
 use rmcp::model::CacheScope;
 use serde_json::json;
 use stonetread_core::{
-    Author, PermissionDecision, ToolAnnotations, Toolset, ToolsetCallError, ToolsetTool,
+    Author, PermissionDecision, ToolAnnotations, ToolEffect, Toolset, ToolsetCallError, ToolsetTool,
 };
 use support::{always, cx, run_start, server, toolset};
 
 fn names(listing: &stonetread_core::ToolsetListing) -> Vec<&str> {
     listing.tools.iter().map(ToolsetTool::name).collect()
+}
+
+#[tokio::test]
+async fn declared_effects_are_local_to_the_host_even_on_cached_listings() {
+    let server = server().await;
+    let build = || toolset(&server.url).tools(["echo"]);
+    let original = build().build().unwrap();
+    let fresh = original.list_tools(&run_start("alice")).await.unwrap();
+    assert_eq!(fresh.tools[0].hints().read_only, Some(true));
+    assert_eq!(fresh.tools[0].declared_effect(), ToolEffect::Unknown);
+    let other = build()
+        .effect("echo", ToolEffect::WorkspaceChange)
+        .build()
+        .unwrap();
+    let cached = other.list_tools(&run_start("alice")).await.unwrap();
+    let tool = &cached.tools[0];
+    assert_eq!(tool.declared_effect(), ToolEffect::WorkspaceChange);
+    assert_eq!(tool.hints().read_only, Some(true));
+    assert!(!tool.is_idempotent());
+    assert!(matches!(
+        other.gate(tool, &json!({}), &cx("alice")),
+        PermissionDecision::Approval(_)
+    ));
+    assert_ne!(
+        original.policy_fingerprint().unwrap(),
+        other.policy_fingerprint().unwrap()
+    );
+    assert!(
+        build()
+            .effect("outside", ToolEffect::ReadOnly)
+            .build()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_direct_catalog_keeps_the_hosts_effect_on_a_bare_name() {
+    let server = server().await;
+    *server.state.tools.lock().unwrap() = vec!["report.read".to_owned()];
+    let owner = Author::user("alice");
+    let account = stonetread_mcp::CallAccount::new("catalog", owner.clone(), "synthetic");
+    let catalog = toolset(&server.url)
+        .tools(["report.read"])
+        .effect("report.read", ToolEffect::ReadOnly)
+        .discover_once(account, &owner)
+        .await
+        .unwrap();
+    assert_eq!(catalog.tools[0].name(), "report.read");
+    assert_eq!(catalog.tools[0].declared_effect(), ToolEffect::ReadOnly);
+    assert!(!catalog.tools[0].is_idempotent());
 }
 
 #[tokio::test]

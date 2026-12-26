@@ -56,6 +56,7 @@ from ._records import (
     ThreadUsage,
     WorkerStatus,
     ToolsetCall,
+    ToolEffect,
     ToolsetTool,
 )
 
@@ -711,7 +712,7 @@ class Tool[F = Callable[..., Any] | None]:
     def function[G: Callable[[ToolContext, Any], Any]](
         name: str, description: str, schema: Mapping[str, Any], f: G, *,
         gate: Callable[[Any, ToolContext], PermissionDecision] | None = None, approval: bool | Approval = False, open: bool = False,
-        idempotent: bool = False, _fn: None = None,
+        idempotent: bool = False, effect: ToolEffect = "unknown", _fn: None = None,
     ) -> Tool[G]: ...
     @staticmethod
     @overload
@@ -724,6 +725,7 @@ class Tool[F = Callable[..., Any] | None]:
         gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,
         approval: bool | Approval = False, open: bool = False,
         idempotent: bool = False,
+        effect: ToolEffect = "unknown",
         _fn: G,
         _before_app_gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,
     ) -> Tool[G]:
@@ -736,6 +738,8 @@ class Tool[F = Callable[..., Any] | None]:
     def input_schema(self) -> dict[str, Any]: ...
     @property
     def is_idempotent(self) -> bool: ...
+    @property
+    def effect(self) -> ToolEffect: ...
     @property
     def fn(self) -> F:
         """The function the tool was made from, for an application's own unit tests."""
@@ -767,12 +771,14 @@ class McpToolset:
         timeout: _Seconds | None = None,
         headers: Mapping[str, str] | None = None,
         client_info: tuple[str, str] | None = None,
+        effects: dict[str, ToolEffect] | None = None,
     ) -> McpToolset: ...
     @staticmethod
     def from_config(
         data: dict[str, Any],
         *,
         credentials: Callable[[CredentialRequest], str | None | Awaitable[str | None]] | None = None,
+        effects: dict[str, ToolEffect] | None = None,
     ) -> McpToolset: ...
     @property
     def name(self) -> str: ...
@@ -796,6 +802,7 @@ class ScriptedToolset:
         gate: Callable[[ToolsetTool, dict[str, Any], ToolContext], PermissionDecision] | None = None,
         policy: dict[str, Any] | None = None,
         idempotent: Sequence[str] | None = None,
+        effects: dict[str, ToolEffect] | None = None,
     ) -> ScriptedToolset: ...
     @property
     def name(self) -> str: ...

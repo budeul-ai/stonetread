@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
     Author, CallOrigin, Error, ErrorCode, ExecutionScope, MessageQuery, QuestionId, QuestionKind,
-    QuestionQuery, Result, Role, RunId, Store, ToolCallId, ToolCallQuery, ToolCallRecord,
-    ToolCallStatus,
+    QuestionQuery, Result, Role, RunId, RunRef, Store, ToolCallId, ToolCallQuery, ToolCallRecord,
+    ToolCallStatus, ToolEffect,
 };
 
 use super::{TaskHandle, decode, invalid, load, root_of};
@@ -59,6 +59,12 @@ pub struct TaskToolOutcome {
     pub run_id: RunId,
     pub tool_call_id: ToolCallId,
     pub tool: String,
+    /// The host declaration on the original turn. Independent of success.
+    #[serde(default)]
+    pub effect: ToolEffect,
+    /// Verified toolset membership from that turn's listing, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolset: Option<String>,
     pub status: ToolCallStatus,
     pub reason: Option<ToolOutcomeReason>,
 }
@@ -89,9 +95,20 @@ impl TaskHandle {
             let scope = ExecutionScope::standalone(&RunId::from(journal.instance_id));
             let origin = team.call_origin(&self.thread, &id)?;
             for run in journal.run_ids {
-                let query = ToolCallQuery::new(&scope).run(run);
-                for call in store.tool_calls(&query).await? {
+                let query = ToolCallQuery::new(&scope).run(&run);
+                let calls = store.tool_calls(&query).await?;
+                if calls.is_empty() {
+                    continue;
+                }
+                let snapshot = store
+                    .run(&RunRef::new(&scope, &run))
+                    .await?
+                    .and_then(|r| r.agent_snapshot);
+                for call in calls {
                     let reason = reason_for(store, &call).await?;
+                    let (effect, toolset) = snapshot
+                        .as_ref()
+                        .map_or_default(|s| s.tool_declaration(&call.name, call.runs_on));
                     entries.push((
                         call.created_at,
                         TaskToolOutcome {
@@ -99,6 +116,8 @@ impl TaskHandle {
                             run_id: call.run_id,
                             tool_call_id: call.tool_call_id,
                             tool: call.name,
+                            effect,
+                            toolset: toolset.map(str::to_owned),
                             status: call.status,
                             reason,
                         },
