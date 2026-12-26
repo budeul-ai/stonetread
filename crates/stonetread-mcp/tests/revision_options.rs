@@ -6,6 +6,8 @@ mod accounts;
 mod auto;
 #[path = "revision_options/catalog.rs"]
 mod catalog;
+#[path = "revision_options/session.rs"]
+mod session;
 mod support;
 
 use std::future::ready;
