@@ -1209,7 +1209,7 @@ class Runtime:
         thread: str | None = None,
         include_revoked: bool = False,
     ) -> list[Grant]:
-        """The remembered approvals that match."""
+        """List matching live approvals. Set include_revoked to also see expired and revoked rows."""
         grants: list[Grant] = await self._rt().grants(
             granted_by=granted_by, agent=agent, thread=thread, include_revoked=include_revoked
         )

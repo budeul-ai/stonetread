@@ -170,10 +170,16 @@ pub async fn g1_no_account_and_an_empty_account_are_the_same(h: &Harness) {
 /// G1: an expired grant no longer matches. Check group 21 (expired).
 pub async fn g1_an_expired_grant_no_longer_matches(h: &Harness) {
     threads(h).await;
-    h.store
+    let original = h
+        .store
         .put_grant(narrow(&ThreadId::from("t-3")).expires_in(Duration::from_secs(60)))
         .await
         .unwrap();
+    let query = GrantQuery::new().thread(&ThreadId::from("t-3"));
+    assert_eq!(
+        h.store.grants(&query).await.unwrap(),
+        std::slice::from_ref(&original)
+    );
     assert!(
         find(h, lookup(Some(ACCOUNT), Some(MINSU), "t-3"))
             .await
@@ -183,6 +189,11 @@ pub async fn g1_an_expired_grant_no_longer_matches(h: &Harness) {
     assert_eq!(
         find(h, lookup(Some(ACCOUNT), Some(MINSU), "t-3")).await,
         None
+    );
+    none(&h.store.grants(&query).await.unwrap());
+    assert_eq!(
+        h.store.grants(&query.include_revoked()).await.unwrap(),
+        [original]
     );
 }
 

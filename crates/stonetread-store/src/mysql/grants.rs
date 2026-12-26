@@ -99,7 +99,10 @@ pub(super) async fn grants(store: &MysqlStore, query: &GrantQuery) -> Res<Vec<Gr
     let mut condition = String::from("1 = 1");
     let mut binds: Vec<String> = Vec::new();
     if !query.include_revoked {
-        condition.push_str(" AND g.revoked_at IS NULL");
+        condition.push_str(
+            " AND g.revoked_at IS NULL \
+             AND (g.expires_at IS NULL OR g.expires_at > UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND)",
+        );
     }
     if let Some(by) = &query.granted_by {
         condition.push_str(" AND g.granted_by = ?");
@@ -119,6 +122,9 @@ pub(super) async fn grants(store: &MysqlStore, query: &GrantQuery) -> Res<Vec<Gr
     }
     let sql = format!("SELECT {GRANT_COLUMNS} FROM st_grants g WHERE {condition} ORDER BY g.id");
     let mut select = sqlx::query(AssertSqlSafe(sql));
+    if !query.include_revoked {
+        select = select.bind(store.clock.micros());
+    }
     for bind in &binds {
         select = select.bind(bind.as_str());
     }

@@ -688,7 +688,7 @@ impl Store for MemoryStore {
     fn grants<'a>(&'a self, query: &'a GrantQuery) -> StoreFuture<'a, Vec<Grant>> {
         Box::pin(async move {
             query.validate()?;
-            Ok(self.with(|world, _| grants::grants(world, query)))
+            Ok(self.with(|world, now| grants::grants(world, now, query)))
         })
     }
 
