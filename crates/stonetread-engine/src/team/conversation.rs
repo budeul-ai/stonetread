@@ -1,5 +1,6 @@
 //! The explicit, one-way transfers between a public conversation and a private task.
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +18,9 @@ use super::{Inner, TaskSnapshot, Team, invalid};
     reason = "independent, opt-in settings"
 )]
 pub struct TaskOptions {
+    /// Optional wall-clock limit for this task tree, measured from admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_timeout: Option<Duration>,
     /// Copy recent public text once, before the task instruction.
     pub inherit_context: bool,
     /// Store the root's final answer as an assistant message on completion.
@@ -38,6 +42,18 @@ impl TaskOptions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set a fixed deadline for this task tree (1 ms to 366 days). Queueing,
+    /// message waits and human decisions all count towards this limit.
+    /// The runtime's operation timeout still bounds actual execution time.
+    /// Reusing a request ID with the same options keeps the original deadline.
+    /// By default the root uses the operation or subagent timeout with credit
+    /// for eligible approval waits.
+    #[must_use]
+    pub const fn task_timeout(mut self, timeout: Duration) -> Self {
+        self.task_timeout = Some(timeout);
+        self
     }
 
     /// Disable new questions for unattended work. A valid grant can still apply.
@@ -333,6 +349,7 @@ mod approval_tests {
         assert!(!original.options.reuse_resource_grants);
         verify_replay(&original, &team, "r").unwrap();
         for options in [
+            TaskOptions::new().task_timeout(Duration::from_hours(1)),
             TaskOptions::new().reuse_thread_grants(true),
             TaskOptions::new().reuse_resource_grants(true),
             TaskOptions::new().refuse_questions(true),

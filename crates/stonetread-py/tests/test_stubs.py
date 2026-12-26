@@ -45,7 +45,7 @@ def test_callables_keep_their_signatures_and_invalid_hooks_are_rejected(tmp_path
         "assert_type(Subagent('child', 'Read', refuse_questions=True).refuse_questions, bool)\n"
         "async def task(rt: Runtime, ctx: ToolContext) -> None:\n"
         "    assert_type(ctx.origin, CallOrigin)\n"
-        "    t = await rt.start_task('t', 'a', 'Work', by='u', request_id='r', refuse_questions=False, reuse_thread_grants=True)\n"
+        "    t = await rt.start_task('t', 'a', 'Work', by='u', request_id='r', refuse_questions=False, reuse_thread_grants=True, task_timeout=7200)\n"
         "    assert_type(await t.deliver_event(by='u', source='s', event_id='e', reference='r'), TaskInputReceipt)\n"
         "    assert_type(await t.input_receipt(by='u', source='s', event_id='e'), TaskInputReceipt | None)\n"
         "    assert_type(await t.input_receipt(by='u', message_id='m'), TaskInputReceipt | None)\n"

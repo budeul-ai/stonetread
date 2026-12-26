@@ -422,6 +422,11 @@ impl Engine {
             return Err(invalid("store does not support delegated approvals"));
         }
         let (request_id, instruction, question) = input.parts();
+        if let Some(timeout) = options.task_timeout
+            && !(Duration::from_millis(1)..=Duration::from_hours(366 * 24)).contains(&timeout)
+        {
+            return Err(invalid("task_timeout must be between 1 ms and 366 days"));
+        }
         self.inner.open()?;
         thread.validate()?;
         agent.validate()?;
@@ -442,13 +447,15 @@ impl Engine {
         self.inner.open()?;
         let root = root_key(thread, request_id);
         let now = now_ms(&self.inner).await?;
-        let duration = self
-            .inner
-            .settings
-            .operation_timeout
+        let duration = options
+            .task_timeout
+            .or(self.inner.settings.operation_timeout)
             .unwrap_or(self.inner.settings.subagent_timeout);
         let deadline = now.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
         let mut team = Team::new(&root, agent.as_str(), by, instruction, policy, deadline);
+        if options.task_timeout.is_some() {
+            team.job_mut(&root)?.deadline_cap = Some(deadline);
+        }
         team.options = options;
         team.delegated_approvals = self.inner.delegated_approvals && !options.refuse_questions;
         if let TaskInput::Instruction { launcher, .. } = input {

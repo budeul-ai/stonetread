@@ -534,3 +534,23 @@ pub async fn an_open_pause_extends_both_deadlines_at_commit(h: &Harness) {
     assert_eq!(accepted.continued.len(), 1);
     assert_eq!(h.store.grants(&GrantQuery::new()).await.unwrap().len(), 1);
 }
+
+/// The question and the child's pause are still valid when the root's
+/// explicit wall-clock limit runs out. The scheduler has not swept it yet.
+pub async fn a_fixed_root_deadline_fences_an_answer_during_a_pause(h: &Harness) {
+    let child = task_with_parent(h, Some(true)).await;
+    let teams = h.store.team_store().unwrap();
+    let mut row = teams.team("root").await.unwrap().unwrap();
+    let parent = &mut row.state["jobs"]["root"];
+    parent["deadline_cap"] = parent["deadline"].clone();
+    assert!(teams.save_team(row, vec![], &quiet).await.unwrap());
+    h.advance(Duration::from_mins(2));
+    let error = h
+        .second
+        .record_input(approve(&child, "q"), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::QuestionNotPending);
+    none(&h.store.grants(&GrantQuery::new()).await.unwrap());
+    none(&h.store.startable_runs(10).await.unwrap());
+}

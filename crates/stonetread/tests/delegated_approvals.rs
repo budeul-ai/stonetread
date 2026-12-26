@@ -193,3 +193,6 @@ mod lookup;
 
 #[path = "delegated_approvals/resources.rs"]
 mod resources;
+
+#[path = "delegated_approvals/timing.rs"]
+mod timing;

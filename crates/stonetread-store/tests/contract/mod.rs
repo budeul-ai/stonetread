@@ -99,6 +99,7 @@ macro_rules! contract_tests {
     ($harness:path, $skip:meta) => {
         contract_tests! { @expand $harness, $skip;
             delegated_storage: [
+                a_fixed_root_deadline_fences_an_answer_during_a_pause,
                 expired_parent_prevents_a_grant_before_the_sweep,
                 an_open_pause_extends_both_deadlines_at_commit,
                 cancelled_parent_stops_an_approved_batch_before_start,

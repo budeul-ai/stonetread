@@ -1061,7 +1061,7 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to, refuse_questions, reuse_thread_grants))]
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to, refuse_questions, reuse_thread_grants, task_timeout=None))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
@@ -1075,6 +1075,7 @@ impl NativeRuntime {
         #[pyo3(from_py_with = convert::numeric)] reply_to: Option<u64>,
         refuse_questions: bool,
         reuse_thread_grants: bool,
+        task_timeout: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut options = stonetread::TaskOptions::new()
             .inherit_context(inherit_context)
@@ -1083,6 +1084,9 @@ impl NativeRuntime {
             .reuse_thread_grants(reuse_thread_grants);
         if let Some(seq) = reply_to {
             options = options.reply_to(seq);
+        }
+        if let Some(timeout) = convert::opt_duration(task_timeout, "task_timeout")? {
+            options = options.task_timeout(timeout);
         }
         let thread = thread_id(thread);
         let by = author(by, "by")?;
@@ -1106,7 +1110,7 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants))]
+    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, task_timeout=None))]
     fn start_task_for_message<'py>(
         &self,
         py: Python<'py>,
@@ -1118,12 +1122,16 @@ impl NativeRuntime {
         publish_result: bool,
         refuse_questions: bool,
         reuse_thread_grants: bool,
+        task_timeout: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let options = stonetread::TaskOptions::new()
+        let mut options = stonetread::TaskOptions::new()
             .inherit_context(inherit_context)
             .publish_result(publish_result)
             .refuse_questions(refuse_questions)
             .reuse_thread_grants(reuse_thread_grants);
+        if let Some(timeout) = convert::opt_duration(task_timeout, "task_timeout")? {
+            options = options.task_timeout(timeout);
+        }
         let thread = thread_id(thread);
         let by = author(by, "by")?;
         let input = convert::message_from_py(message)?;

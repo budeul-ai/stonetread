@@ -334,7 +334,9 @@ pub(crate) fn task_waits(
             job["pauses"]["total"].as_i64().unwrap_or_default(),
             now,
         );
-        if deadline.saturating_add(pause) <= now {
+        if deadline.saturating_add(pause) <= now
+            || job["deadline_cap"].as_i64().is_some_and(|end| end <= now)
+        {
             return false;
         }
     }

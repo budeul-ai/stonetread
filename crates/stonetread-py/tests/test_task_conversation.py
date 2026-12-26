@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
@@ -15,6 +16,27 @@ def host(store: MemoryStore | MysqlStore, model: ScriptedProvider) -> Runtime:
     agent = Agent("lead", model="scripted", collaboration=Collaboration())
     return Runtime(store=store, agents=[agent], model_providers=[model], max_concurrent_runs=2,
                    flush_interval=0.002)
+
+
+@pytest.mark.asyncio
+async def test_task_timeout_is_optional_and_bound_to_the_original_request() -> None:
+    model = ScriptedProvider([Text("First"), Text("Second")])
+    async with asyncio.timeout(20), host(MemoryStore(), model) as rt:
+        for timeout in (0, 0.00001, timedelta(days=367)):
+            with pytest.raises(InvalidArgumentError, match="task_timeout"):
+                await rt.start_task("t", "lead", "Read", by=OWNER, request_id="r", task_timeout=timeout)
+        task = await rt.start_task("t", "lead", "Read", by=OWNER, request_id="r", task_timeout=3600)
+        assert (await task.wait()).result == "First"
+        same = await rt.start_task("t", "lead", "Read", by=OWNER, request_id="r", task_timeout=timedelta(hours=1))
+        assert same.id == task.id
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task("t", "lead", "Read", by=OWNER, request_id="r")
+        q = Message.user("Review", id="q", author=OWNER)
+        second = await rt.start_task_for_message("t", "lead", q, by=OWNER, task_timeout=900.5)
+        assert (await second.wait()).result == "Second"
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task_for_message("t", "lead", q, by=OWNER, task_timeout=901)
+    model.assert_done()
 
 
 async def parallel(store: MemoryStore | MysqlStore) -> None:

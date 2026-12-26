@@ -30,14 +30,18 @@ impl Pauses {
 }
 
 impl Job {
+    fn capped(&self, deadline: i64) -> i64 {
+        deadline.min(self.deadline_cap.unwrap_or(i64::MAX))
+    }
+
     /// The open interval is projected at read time. Sweeps during a long wait
     /// need not rewrite the team's revision just to advance the clock.
     pub(super) fn effective(&self, deadline: i64, now: i64) -> i64 {
-        deadline.saturating_add(self.pauses.current(now))
+        self.capped(deadline.saturating_add(self.pauses.current(now)))
     }
 
     pub(super) fn latest_deadline(&self) -> i64 {
-        self.deadline.saturating_add(self.pauses.left())
+        self.capped(self.deadline.saturating_add(self.pauses.left()))
     }
 
     /// Called for an executing turn, after closing any wait of its predecessor.
@@ -52,7 +56,7 @@ impl Job {
             let added = self.pauses.current(now);
             self.pauses.since = None;
             self.pauses.total += added;
-            self.deadline = self.deadline.saturating_add(added);
+            self.deadline = self.capped(self.deadline.saturating_add(added));
             if let Some(wait) = &mut self.waiting {
                 wait.until = wait.until.saturating_add(added);
             }
@@ -103,6 +107,9 @@ impl Team {
             && self.jobs.values().all(|job| {
                 job.view.status.is_terminal()
                     || (job.pauses.since.is_some()
+                        && job
+                            .deadline_cap
+                            .is_none_or(|end| end.saturating_sub(now) >= 60_000)
                         && job.pauses.left() - job.pauses.current(now) >= 60_000)
             })
     }
