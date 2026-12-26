@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use sqlx::{AssertSqlSafe, MySql, Row, Transaction};
-use stonetread_core::{Error, Result, RunId};
+use stonetread_core::{Error, Result};
 
 use super::{Failure, MysqlStore, Res, store_failed, tx};
 use crate::jobs::{Claim, JobPoll, JobState, JobStatus, Pending, Settlement, conflict};
@@ -108,29 +108,24 @@ impl MysqlJobs {
             timeout_ms: row.try_get("timeout_ms")?,
         };
         let attempt: u16 = row.try_get("attempt")?;
-        if attempt >= request.max_attempts {
+        let Some(claim) = Claim::next(request, attempt) else {
             sqlx::query("UPDATE st_jobs SET state='failed', failure='lease_expired',
                 lease=NULL, due_at=NULL, payload=NULL, finished_at=UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND WHERE id=?")
-                .bind(offset).bind(&request.id).execute(&mut *tx).await?;
+                .bind(offset).bind(row.try_get::<String,_>("id")?).execute(&mut *tx).await?;
             tx.commit().await?;
             return Ok(JobPoll::Expired);
-        }
-        let token = RunId::generate().to_string();
+        };
         sqlx::query(
             "UPDATE st_jobs SET state='running', attempt=attempt+1, lease=?,
             due_at=UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND WHERE id=?",
         )
-        .bind(&token)
-        .bind(offset + tx::micros(request.lease_time()))
-        .bind(&request.id)
+        .bind(&claim.token)
+        .bind(offset + tx::micros(claim.request.lease_time()))
+        .bind(&claim.request.id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(JobPoll::Claimed(Claim {
-            request,
-            token,
-            attempt: attempt + 1,
-        }))
+        Ok(JobPoll::Claimed(claim))
     }
 
     // The sleep hint is a non-locking index read. Locking a future job

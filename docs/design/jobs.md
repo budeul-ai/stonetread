@@ -32,6 +32,28 @@ jobs.shutdown().await;
 
 앱의 자료 접근, 언어 모델, 검색 방식과 요약 정책은 함수 안에 둔다. 모델 호출이 필요 없는 앱도 같은 실행기를 쓴다.
 
+## 앱이 제공하는 저장소
+
+기본 저장소는 기존처럼 `Jobs::start(MemoryJobs::new())` 또는 `Jobs::start(store.jobs())`로 시작한다.
+다른 저장소나 관측용 래퍼에는 `stonetread::jobs::JobBackend`를 구현하고 `Jobs::start_with_backend(Arc::new(backend))`로 전달한다.
+등록 검사, 워커 수, 시간 제한, 실패한 시도의 후속 작업 폐기와 종료 처리는 같은 실행기가 맡는다.
+필요한 타입은 `stonetread::jobs`에서 가져올 수 있다.
+
+| 저장소가 처리하는 동작 | 지킬 조건 |
+|---|---|
+| `check`, `enqueue` | 워커를 시작하기 전에 연결을 확인한다. 배치 전체의 ID와 `Pending::fingerprint`를 대조한다. 충돌 시 아무것도 저장하지 않고 `jobs::conflict()`를 반환한다. |
+| `poll`, `owns` | 지정한 경로에서 실행할 시각이 된 작업만 고른다. 저장소 시각과 `Pending::lease_time`으로 만료를 정하고 `Claim::next`로 만든 새 실행권과 시도 번호를 함께 저장한다. 시도가 소진되면 실패로 종료한 뒤 `JobPoll::Expired`를 반환한다. |
+| `settle` | `Settlement::decision`으로 다음 상태와 재시도 간격을 구한다. 실행권을 먼저 대조하고, 후속 작업을 추가한 뒤 커밋하기 직전에도 만료·취소를 확인한다. 실행권을 잃으면 변경 없이 `false`를 반환한다. |
+| `status`, `cancel`, `prune` | 경로와 ID에 맞는 기록만 보거나 취소한다. 종료 시 본문을 지우고 정리 시점까지 지문을 보존한다. |
+
+[문서 색인 앱](../../examples/handbook/src/bin/app-index-jobs.rs)은 `JobStore`에 저장을 맡기고 앱에서 성공한 커밋만 센다.
+예제와 테스트는 외부 서비스 없이 다음 명령으로 실행한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin app-index-jobs
+cargo test --locked --manifest-path examples/handbook/Cargo.toml --bin app-index-jobs
+```
+
 ## 워커가 다음 작업을 고르는 방법
 
 저장소는 워커에 등록된 함수와 버전만 조회한다. 메모리는 함수와 버전별로 실행 예정 시각을 정렬하고, MySQL은 행 잠금으로 다른 워커와 선점을 조율한다. 저장소의 시계로 재시도 시각과 실행권 만료 시각을 판정한다.

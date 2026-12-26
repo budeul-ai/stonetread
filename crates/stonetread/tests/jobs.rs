@@ -70,7 +70,7 @@ fn setup(calls: &Arc<Calls>) -> Jobs {
 async fn exercise(store: JobStore, other: JobStore) -> stonetread::Result<()> {
     let calls = Arc::new(Calls::default());
     let jobs = setup(&calls).start(store.clone()).await?;
-    let peer = setup(&calls).start(other).await?;
+    let peer = setup(&calls).start_with_backend(Arc::new(other)).await?;
     let (left, right) = tokio::join!(
         jobs.emit("update", Changed(42)),
         peer.emit("update", Changed(42))
