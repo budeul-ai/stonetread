@@ -7,7 +7,10 @@
 //! Both keep the contract written on the trait (statements T1 to D1), which the suite in
 //! `tests/contract/` checks against each store.
 //!
-//! Feature `testing` (off by default; implies `mysql`) adds [`testing`]: a fresh MySQL
+//! Background [`jobs`] use a separate queue. Applications can implement [`jobs::JobBackend`]
+//! without implementing the conversation store.
+//!
+//! Feature `testing` (off by default; implies `mysql`) adds the `testing` module: a fresh MySQL
 //! database for one test, for the tests of every crate that runs against MySQL.
 
 // `testing` names this crate as other crates do, so that this crate's own tests can compile the

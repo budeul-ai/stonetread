@@ -1,11 +1,18 @@
 //! Public adapter boundary for durable application jobs.
-use super::{Claim, JobPoll, JobStatus, JobStore, Pending, Settlement, StoreFuture};
-use std::time::Duration;
+use super::{Claim, DelayedJobs, JobPoll, JobStatus, JobStore, Pending, Settlement, StoreFuture};
+use std::{sync::Arc, time::Duration};
 
 /// Storage operations for a group of job workers. Each write is one atomic operation.
 /// A backend shared by multiple workers uses a common storage clock for eligibility,
 /// expiry, retries and retention. Never hold a storage lock while running a handler.
 pub trait JobBackend: Send + Sync + 'static {
+    /// Opt into storage-clock scheduling after [`Self::check`] succeeds. The worker group
+    /// calls this once and shares the returned adapter with submitters and handlers.
+    /// Without it the SDK rejects positive delays before admission.
+    fn delayed(self: Arc<Self>) -> Option<Arc<dyn DelayedJobs>> {
+        None
+    }
+
     /// Check readiness before starting any worker.
     fn check(&self) -> StoreFuture<'_, ()>;
 
@@ -54,6 +61,10 @@ pub trait JobBackend: Send + Sync + 'static {
 }
 
 impl JobBackend for JobStore {
+    fn delayed(self: Arc<Self>) -> Option<Arc<dyn DelayedJobs>> {
+        Some(self)
+    }
+
     fn check(&self) -> StoreFuture<'_, ()> {
         Box::pin(self.check())
     }

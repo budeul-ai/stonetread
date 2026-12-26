@@ -1,8 +1,11 @@
 //! A separate queue for application functions. It never creates conversation rows.
 mod backend;
 mod memory;
+mod schedule;
 pub use backend::JobBackend;
 pub use memory::MemoryJobs;
+pub(crate) use schedule::{Batch, Commit};
+pub use schedule::{DelayedJobs, Scheduled};
 pub use stonetread_core::store::StoreFuture;
 
 use std::time::Duration;
@@ -125,7 +128,7 @@ pub fn conflict() -> Error {
 pub enum JobPoll {
     Claimed(Claim),
     Expired,
-    /// Time until the earliest known retry or lease expiry on these routes.
+    /// Time until the earliest known admission delay, retry or lease expiry on these routes.
     Idle(Option<Duration>),
 }
 
@@ -165,6 +168,9 @@ impl JobStore {
         }
     }
     pub async fn enqueue(&self, batch: &[Pending]) -> Result<()> {
+        self.insert(Batch::Immediate(batch)).await
+    }
+    async fn insert(&self, batch: Batch<'_>) -> Result<()> {
         match self {
             Self::Memory(memory) => memory.enqueue(batch),
             #[cfg(feature = "mysql")]
@@ -189,6 +195,9 @@ impl JobStore {
         }
     }
     pub async fn settle(&self, claim: &Claim, outcome: &Settlement<'_>) -> Result<bool> {
+        self.commit(claim, Commit::new(claim, outcome)).await
+    }
+    async fn commit(&self, claim: &Claim, outcome: Commit<'_>) -> Result<bool> {
         match self {
             Self::Memory(memory) => memory.settle(claim, outcome),
             #[cfg(feature = "mysql")]

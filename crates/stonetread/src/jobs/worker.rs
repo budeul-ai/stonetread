@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use futures::future::BoxFuture;
 use serde::Serialize;
 use stonetread_core::{Error, ErrorCode, FinishedRun, ObserverError, Result};
-use stonetread_store::jobs::{Claim, JobBackend, JobPoll, JobStatus, Settlement};
+use stonetread_store::jobs::{Claim, JobBackend, JobPoll, JobStatus, Scheduled, Settlement};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
@@ -34,14 +34,15 @@ pub struct JobQueue(Arc<Inner>);
 
 impl JobQueue {
     pub(super) async fn start(
-        registry: Arc<Registry>,
+        mut registry: Registry,
         store: Arc<dyn JobBackend>,
         concurrency: usize,
         poll: Duration,
     ) -> Result<Self> {
         store.check().await?;
+        registry.delayed = store.clone().delayed();
         let worker = Arc::new(Worker {
-            registry,
+            registry: Arc::new(registry),
             store,
             wake: Notify::new(),
             changed: Notify::new(),
@@ -67,20 +68,45 @@ impl JobQueue {
         key: &str,
         event: E,
     ) -> Result<Vec<JobId>> {
-        self.submit(self.ids::<E>(key)?, event).await
+        self.emit_after(key, event, Duration::ZERO).await
+    }
+
+    /// Submit an event for execution no earlier than `delay` after first admission,
+    /// measured by the backend clock. Identical retries retain the original due time.
+    /// A different payload or delay conflicts. Zero is equivalent to [`Self::emit`].
+    /// A backend without [`JobBackend::delayed`] rejects positive delays.
+    pub async fn emit_after<E: Serialize + Send + 'static>(
+        &self,
+        key: &str,
+        event: E,
+        delay: Duration,
+    ) -> Result<Vec<JobId>> {
+        self.submit(self.ids::<E>(key)?, event, delay).await
     }
 
     async fn submit<E: Serialize + Send + 'static>(
         &self,
         ids: Vec<JobId>,
         event: E,
+        delay: Duration,
     ) -> Result<Vec<JobId>> {
         if *self.0.stop.borrow() {
             return Err(Error::shut_down());
         }
         let worker = &self.0.worker;
         let batch = worker.registry.requests(&ids, &event, 0)?;
-        worker.store.enqueue(&batch).await?;
+        if delay.is_zero() {
+            worker.store.enqueue(&batch).await?;
+        } else {
+            let backend = worker.registry.delayed.as_ref().ok_or_else(|| {
+                Error::invalid_argument("job backend does not support delayed submissions")
+            })?;
+            let scheduled = batch
+                .into_iter()
+                .map(|req| Scheduled::new(req, delay))
+                .collect::<Result<Vec<_>>>()?;
+            backend.enqueue_after(&scheduled).await?;
+        }
         worker.wake.notify_one();
         Ok(ids)
     }
@@ -148,7 +174,9 @@ impl JobQueue {
 
     /// Remove at most `limit` terminal receipts of registered handlers. A pruned
     /// event key can start work again. Within each route the oldest receipts
-    /// go first. Retain receipts longer than the replay window.
+    /// go first. Retain receipts through the last possible retry, cancellation
+    /// and child execution. Use a fresh event key for a new occurrence: after
+    /// pruning, old IDs still address a reused key, including its surviving children.
     pub async fn prune(&self, age: Duration, limit: u32) -> Result<u64> {
         let worker = &self.0.worker;
         let mut left = limit;
@@ -206,7 +234,7 @@ where
                     .0
                     .ids_for_run::<E>(&RunRef::new(&run.scope, &run.run_id))?;
                 self.0
-                    .submit(ids, event)
+                    .submit(ids, event, Duration::ZERO)
                     .await
                     .map_err(|e| ObserverError::new(e.to_string()))?;
             }
@@ -278,13 +306,29 @@ impl Worker {
             outcome = attempt::run(&self.registry, claim) => outcome,
             () = self.revoked(claim) => return Ok(()),
         };
-        let settlement = match &outcome {
-            Ok(batch) => Settlement::Success(batch),
-            Err(e) if e.retry => Settlement::Retry(e.code()),
-            Err(e) => Settlement::Fail(e.code()),
+        let has_children = outcome.as_ref().is_ok_and(|batch| !batch.is_empty());
+        let result = match outcome {
+            Ok(batch) if batch.iter().any(|r| !r.delay().is_zero()) => {
+                if let Some(backend) = &self.registry.delayed {
+                    backend.settle_after(claim, &batch).await
+                } else {
+                    self.store
+                        .settle(claim, &Settlement::Fail("delayed_jobs_unsupported"))
+                        .await?;
+                    return Ok(());
+                }
+            }
+            Ok(batch) => {
+                let batch = batch
+                    .into_iter()
+                    .map(Scheduled::into_request)
+                    .collect::<Vec<_>>();
+                self.store.settle(claim, &Settlement::Success(&batch)).await
+            }
+            Err(e) if e.retry => self.store.settle(claim, &Settlement::Retry(e.code())).await,
+            Err(e) => self.store.settle(claim, &Settlement::Fail(e.code())).await,
         };
-        let has_children = matches!(settlement, Settlement::Success(batch) if !batch.is_empty());
-        match self.store.settle(claim, &settlement).await {
+        match result {
             Err(error) if has_children && error.code() == ErrorCode::InvalidArgument => {
                 self.store
                     .settle(claim, &Settlement::Fail("conflicting_child_event"))

@@ -8,13 +8,16 @@ use std::{
 
 use futures::FutureExt;
 use serde::Serialize;
-use stonetread_store::jobs::{Claim, Pending};
+use stonetread_store::jobs::{Claim, Scheduled};
 
 use super::{JobError, JobResult, Registry};
 
 const MAX_CHILDREN: usize = 64;
 
-pub(super) async fn run(registry: &Arc<Registry>, claim: &Claim) -> Result<Vec<Pending>, JobError> {
+pub(super) async fn run(
+    registry: &Arc<Registry>,
+    claim: &Claim,
+) -> Result<Vec<Scheduled>, JobError> {
     let req = &claim.request;
     let job = &registry.by_route[&req.route];
     let children = Arc::new(Mutex::new(Vec::new()));
@@ -46,7 +49,7 @@ pub struct JobContext {
     id: String,
     attempt: u16,
     depth: u8,
-    children: Arc<Mutex<Vec<Pending>>>,
+    children: Arc<Mutex<Vec<Scheduled>>>,
 }
 
 impl JobContext {
@@ -70,6 +73,21 @@ impl JobContext {
     /// Stage a child event. Keys are local to this job. Only a successful
     /// attempt publishes the children, atomically with its receipt.
     pub fn emit<E: Serialize + 'static>(&self, key: &str, event: E) -> JobResult {
+        self.emit_after(key, event, Duration::ZERO)
+    }
+
+    /// Stage a child whose delay starts when the parent succeeds. An unsuccessful
+    /// attempt publishes nothing. Reusing a key must match both payload and delay.
+    /// Zero behaves like [`Self::emit`]. Unsupported positive delays return an error.
+    pub fn emit_after<E: Serialize + 'static>(
+        &self,
+        key: &str,
+        event: E,
+        delay: Duration,
+    ) -> JobResult {
+        if !delay.is_zero() && self.registry.delayed.is_none() {
+            return Err(JobError::stop("delayed_jobs_unsupported"));
+        }
         let ids = self
             .registry
             .ids::<E>(key, &self.id)
@@ -86,12 +104,14 @@ impl JobContext {
         // against previous emits before changing the staged set.
         let mut additions = Vec::new();
         for req in pending {
-            if let Some(old) = children.iter().find(|old| old.id == req.id) {
-                if old.payload != req.payload {
+            if let Some(old) = children.iter().find(|old| old.request().id == req.id) {
+                if old.request().payload != req.payload || old.delay() != delay {
                     return Err(JobError::stop("conflicting_child_event"));
                 }
             } else {
-                additions.push(req);
+                additions.push(
+                    Scheduled::new(req, delay).map_err(|_| JobError::stop("invalid_job_delay"))?,
+                );
             }
         }
         if children.len() + additions.len() > MAX_CHILDREN {

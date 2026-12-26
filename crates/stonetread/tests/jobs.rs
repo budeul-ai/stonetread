@@ -1,5 +1,7 @@
 //! Exercise public usage, including actual background execution on two processes' pools.
 #![allow(clippy::unwrap_used)]
+#[path = "jobs/delayed.rs"]
+mod delayed;
 mod support;
 
 use serde::{Deserialize, Serialize};

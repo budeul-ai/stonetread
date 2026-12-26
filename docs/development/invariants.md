@@ -12,4 +12,5 @@
 | 오래된 실행의 팀 변경을 거부한다. 정상 실행의 버전 충돌은 현재 상태를 다시 읽어 처리한다. 두 저장소의 결과가 같아야 한다. | [팀 저장 테스트](../../crates/stonetread-store/tests/contract/teams.rs) · [워커 재시도](../../crates/stonetread-engine/tests/team_retry.rs) |
 | 첫 후속 실행만 자식의 결과를 전달한다. 대화 구독은 실행 기록을 따르고 요청별 응답은 그 요청에 속한 실행만 따라간다. | [출력 설계](../design/output.md) · [응답 테스트](../../crates/stonetread/tests/respond_subagents.rs) |
 | Job의 성공과 후속 작업은 유효한 실행권으로 함께 커밋한다. 같은 키를 정리 후 재사용해도 이전 실행권은 무효다. 마지막 시도 만료를 처리한 워커는 즉시 다음 작업을 찾는다. | [Job 설계](../design/jobs.md) · [워커 테스트](../../crates/stonetread/tests/jobs.rs) · [저장소 테스트](../../crates/stonetread-store/tests/jobs.rs) |
+| 같은 Job 키의 본문과 지연 시간은 최초 제출로 고정한다. 중복 제출이나 인계로 최초 예약을 미루지 않는다. 지연을 지원하지 않는 저장소는 양수 지연을 거절한다. | [예약과 재시작](../../crates/stonetread/tests/jobs/delayed.rs) · [예약 경합](../../crates/stonetread-store/tests/jobs/delayed.rs) · [외부 구현](../../examples/handbook/src/bin/app-index-jobs.rs) |
 | 구독을 닫아도 실행은 계속된다. 요청자의 작업만 노출하며 삭제된 대화의 작업은 다시 표시하지 않는다. | [Rust 구독](../../crates/stonetread/tests/task_watch.rs) · [Python 구독](../../crates/stonetread-py/tests/test_subagents.py) |
