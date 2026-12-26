@@ -198,30 +198,33 @@ async fn a_live_gate_and_the_whole_selected_definition_must_still_match_before_d
             serve(r)
         })
         .await;
-        let set = visitor(&server.url)
-            .gate(move |_, _, _| {
-                if withdrawn.load(Ordering::SeqCst) {
-                    PermissionDecision::deny("withdrawn")
-                } else {
-                    PermissionDecision::Open
-                }
-            })
-            .build()
-            .unwrap();
-        let tool = set
-            .list_tools(&run_start("alice"))
-            .await
-            .unwrap()
-            .tools
-            .remove(0);
-        let context = cx("alice");
+        let url = server.url.clone();
+        let pods = Pods::start(1, &ask(), move || {
+            let access = withdrawn.clone();
+            let set = visitor(&url)
+                .gate(move |_, _, _| {
+                    if access.load(Ordering::SeqCst) {
+                        PermissionDecision::deny("withdrawn")
+                    } else {
+                        PermissionDecision::Open
+                    }
+                })
+                .build()
+                .unwrap();
+            crate::support::engine::agent_with(set)
+        })
+        .await;
+        let thread = ExecutionScope::from(change);
         assert_eq!(
-            set.gate(&tool, &json!({}), &context),
-            PermissionDecision::Open
+            pods.run_to_end(&thread, "alice").await.outcome,
+            Outcome::Succeeded
         );
-        let first = set.call(call("track", json!({})), &context).await;
-        assert_eq!(first.is_ok(), change == "unchanged");
-        assert!(set.call(call("track", json!({})), &context).await.is_err());
+        let row = pods.call_of(&thread, "ext__track").await;
+        assert_eq!(
+            row.status == ToolCallStatus::Succeeded,
+            change == "unchanged"
+        );
+        pods.assert_script_used();
         assert_eq!(
             server.count("tools/call"),
             usize::from(change == "unchanged")
@@ -576,3 +579,36 @@ async fn approval_does_not_authorize_a_different_endpoint_with_the_same_account_
     }
     pods.assert_script_used();
 }
+
+#[tokio::test]
+async fn a_manually_prepared_context_never_claims_a_runtime_grant() {
+    let server = raw_server(serve).await;
+    let set = visitor(&server.url)
+        .gate(|_, _, _| PermissionDecision::Open)
+        .build()
+        .unwrap();
+    let tool = set
+        .list_tools(&run_start("alice"))
+        .await
+        .unwrap()
+        .tools
+        .remove(0);
+    let context = cx("alice");
+    assert!(context.recheck_grant().await.is_err());
+    assert_eq!(
+        set.gate(&tool, &json!({}), &context),
+        PermissionDecision::Open
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            set.call(call("track", json!({})), &context).await,
+            Err(ToolsetCallError::NotSent(_))
+        ));
+    }
+    assert_eq!(server.count("initialize"), 1);
+    assert_eq!(server.count("tools/call"), 0);
+    deleted(&server, 1).await;
+}
+
+#[path = "grant.rs"]
+mod grant;

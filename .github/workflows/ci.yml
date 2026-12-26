@@ -252,11 +252,12 @@ jobs:
           .venv/bin/python -I ../../examples/handbook/python/runtime-tasks.py
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin runtime-task-approval
           .venv/bin/python -I ../../examples/handbook/python/runtime-task-approval.py
-          cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-proof-desk --bin observatory
+          cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-proof-desk --bin observatory --bin reading-room
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-proof-desk
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin observatory
           cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-gallery-guide
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-gallery-guide
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin reading-room
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
       - name: Run the installed coding skill and README examples in both SDKs

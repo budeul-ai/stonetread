@@ -161,6 +161,12 @@ impl McpToolset {
                 "invalid tool schema or arguments".into(),
             ));
         }
+        // A remembered grant may have expired or been revoked during the
+        // credential request or tools/list. Also check the live application
+        // gate after the store read. Direct calls supply their own check.
+        if from_run && !self.grant_current(cx).await {
+            return Err(ToolsetCallError::NotSent("MCP grant unavailable".into()));
+        }
         let decision = self.configured_gate(&tool, &call.arguments, cx);
         if from_run && !self.still_matches(&tool, &call.arguments, cx, &decision) {
             return Err(ToolsetCallError::ToolChanged(

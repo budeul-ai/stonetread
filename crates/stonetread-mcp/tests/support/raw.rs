@@ -52,6 +52,8 @@ pub enum Raw {
     SseThenClose(Vec<String>),
     /// Wait this long, then answer as the inner one says.
     Later(std::time::Duration, Box<Raw>),
+    /// Hold a response until the test releases it, independently of wall time.
+    After(Arc<tokio::sync::Notify>, Box<Raw>),
 }
 
 impl Raw {
@@ -239,10 +241,17 @@ async fn serve(
         }
         seen.lock().unwrap().push(request.clone());
         let mut answer = script(&request);
-        while let Raw::Later(wait, then) = answer {
-            tokio::select! {
-                () = tokio::time::sleep(wait) => answer = *then,
-                () = ct.cancelled() => return,
+        loop {
+            match answer {
+                Raw::Later(wait, then) => tokio::select! {
+                    () = tokio::time::sleep(wait) => answer = *then,
+                    () = ct.cancelled() => return,
+                },
+                Raw::After(release, then) => tokio::select! {
+                    () = release.notified() => answer = *then,
+                    () = ct.cancelled() => return,
+                },
+                _ => break,
             }
         }
         match answer {
@@ -297,7 +306,7 @@ async fn serve(
                 let _ = stream.flush().await;
                 return;
             }
-            Raw::Later(..) => unreachable!("waited for above"),
+            Raw::Later(..) | Raw::After(..) => unreachable!("waited for above"),
         }
     }
 }
