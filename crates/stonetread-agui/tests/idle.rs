@@ -226,10 +226,19 @@ async fn a_late_subscriber_needs_a_fresh_idle_check_at_the_same_position() {
     let mut first = subscribe().await.unwrap();
     let mut late = subscribe().await.unwrap();
     assert!(futures::poll!(Box::pin(first.next())).is_pending());
-    tailer.tick().await;
+    let hold = Hold::new();
+    let blocked = hold.clone();
+    probe.after_activity(Box::new(move || {
+        Box::pin(async move { blocked.wait().await })
+    }));
+    let checking = tailer.tick();
+    tokio::pin!(checking);
+    assert!(futures::poll!(checking.as_mut()).is_pending());
     assert_eq!(probe.calls("thread_activity"), 1);
-    // Registered earlier, but this subscriber starts waiting after the first probe.
+    // The late reader must neither inherit nor invalidate the first reader's probe.
     assert!(futures::poll!(Box::pin(late.next())).is_pending());
+    hold.release();
+    checking.await;
     tailer.tick().await;
     assert_eq!(to_end(&mut first).await.len(), 2);
     assert!(futures::poll!(Box::pin(late.next())).is_pending());

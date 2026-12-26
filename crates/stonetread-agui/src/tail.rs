@@ -1031,9 +1031,13 @@ impl Follow {
         }
         let since = self.tailer.cycles();
         if let Some(followed) = self.tailer.inner.threads().get_mut(&self.thread_id) {
+            // A later subscriber needs a fresh probe, but unlike a write it must
+            // not invalidate the one already in flight for earlier subscribers.
+            if followed.idle.count == 0 {
+                followed.woken = true;
+            }
             followed.idle.count += 1;
             followed.idle.since = followed.idle.since.max(since);
-            followed.woken = true;
         }
         self.idle_since = Some(since);
         self.tailer.inner.wake.notify_one();
