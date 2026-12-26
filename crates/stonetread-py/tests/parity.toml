@@ -1339,6 +1339,34 @@ python = "crates/stonetread-py/tests/test_subagents.py::test_private_replay_and_
 rust = "crates/stonetread/tests/task_events.rs::private_replay_and_steering_mysql"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_validates_nodes_and_prerequisites"
+rust = "crates/stonetread/tests/task_graph.rs::validates_nodes_and_prerequisites"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_counts_reservations_and_waits_before_selecting_starts"
+rust = "crates/stonetread/tests/task_graph.rs::counts_reservations_and_waits_before_selecting_starts"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_failure_and_withheld_results_propagate_without_rewriting_history"
+rust = "crates/stonetread/tests/task_graph.rs::failure_and_withheld_results_propagate_without_rewriting_history"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_stop_requests_do_not_confirm_cancellation"
+rust = "crates/stonetread/tests/task_graph.rs::stop_requests_do_not_confirm_cancellation"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_needs_one_observation_per_node"
+rust = "crates/stonetread/tests/task_graph.rs::needs_one_observation_per_node"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_deep_graph_is_iterative"
+rust = "crates/stonetread/tests/task_graph.rs::deep_graph_is_iterative"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_recovers_existing_roots_and_confirms_cancellation"
+rust = "crates/stonetread/tests/task_graph.rs::recovers_existing_roots_and_confirms_cancellation"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_mixed_decisions"
 rust = "crates/stonetread/tests/delegated_approvals/tasks.rs::mixed_decisions"
 

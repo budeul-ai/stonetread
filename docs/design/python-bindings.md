@@ -37,6 +37,8 @@ while True:
 
 ## 독립 작업의 입력과 구독
 
+여러 루트 Task의 실행 순서는 [`TaskGraph`](task-and-run.md#task-graph)로 계산한다. `watch_tasks`로 받은 현재 상태를 각 노드의 `TaskObservation`에 넣고 `graph.plan(observations, max_active=2)`를 호출한다. 시작과 중단은 앱이 기존 Runtime API로 수행한다.
+
 앱이 확인한 알림은 `await task.deliver_event(by=owner, source="reports", event_id="e1", reference="r1")`로 보낸다. [입력 기록](collaboration.md#task-inputs)은 `await task.input_receipt(by=owner, source="reports", event_id="e1")`로 조회한다. 사용자가 `steer`로 보낸 지시는 출처와 사건 ID 대신 `message_id`를 지정한다.
 
 `runtime.subscribe_task(thread, task_id, by=owner, after=cursor)`는 [한 작업의 비공개 기록](collaboration.md#task-events)을 읽는 `Stream[Frame]`을 반환한다. 처음에는 `after`를 생략한다. 대화 구독과 달리 현재 상태를 재구성하지 않는다. `await stream.open()`에서 잘못된 작업이나 보존 범위를 벗어난 커서가 확인되면 `InvalidArgumentError`가 발생한다. 읽기 취소 후 같은 스트림에서 다음 프레임을 받을 수 있다. 더 읽지 않을 때는 `await stream.aclose()`로 닫는다.

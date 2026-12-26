@@ -54,6 +54,7 @@
 | 해당 Task와 하위 Task의 질문 대기 | `task.wait_for_questions(&user)` | `task.wait_for_questions(by=user)` |
 | 요청자가 도구 호출별 상태·사유 조회 | `task.tool_outcomes(&user)` | `task.tool_outcomes(by=user)` |
 | 작업과 그 하위 작업 중지 | `task.cancel()` | `task.cancel()` |
+| [독립 작업 간 의존·중단 판단](task-and-run.md#task-graph) | `TaskGraph::new(nodes)?.plan(states, limit)?` | `TaskGraph(nodes).plan(states, max_active=limit)` |
 | 요청자별 작업 목록 구독 | `watch_tasks(&thread, &user)` | `watch_tasks(thread, by=user)` |
 | [한 작업의 비공개 이벤트 재생](collaboration.md#task-events) | `subscribe_task(&thread, task_id, &user, Subscribe::after(seq))` | `subscribe_task(thread, task_id, by=user, after=seq)` |
 | 작업별 실행 ID와 사용량 조회 | `task_usage(&thread, task_id, &user)` | `task_usage(thread, task_id, by=user)` |

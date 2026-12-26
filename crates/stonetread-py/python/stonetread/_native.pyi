@@ -41,6 +41,9 @@ from ._records import (
     SubagentParent,
     SubagentRun,
     TaskInputReceipt,
+    TaskNode,
+    TaskObservation,
+    TaskPlan,
     TaskSnapshot,
     TaskSource,
     TaskToolOutcome,
@@ -98,6 +101,7 @@ __all__ = [
     "Skill",
     "SkillToolset",
     "Subagent",
+    "TaskGraph",
     "TaskHandle",
     "TaskSubscription",
     "load_skills_from_dir",
@@ -428,6 +432,16 @@ class SkillToolset:
     def toolsets(self) -> list[str]: ...
 
 def load_skills_from_dir(path: str | os.PathLike[str]) -> list[Skill]: ...
+
+@final
+class TaskGraph:
+    """Evaluate a complete snapshot of independent roots without starting work."""
+
+    def __new__(cls, nodes: Sequence[TaskNode]) -> TaskGraph: ...
+    def contains(self, node: str) -> bool: ...
+    def requires(self, node: str, ancestor: str) -> bool: ...
+    def plan(self, observations: dict[str, TaskObservation], max_active: int) -> TaskPlan: ...
+    def stop_all(self, observations: dict[str, TaskObservation]) -> TaskPlan: ...
 
 @final
 class Collaboration:

@@ -41,6 +41,7 @@ FILES = {
     "test_dispatch.py": None,
     "test_external_intake.py": None,
     "test_subagents.py": None,
+    "test_task_graph.py": "task_graph.rs",
     "test_delegated_approvals.py": None,
     "test_gemini.py": "gemini.rs",
     "test_definitions.py": "definitions.rs",

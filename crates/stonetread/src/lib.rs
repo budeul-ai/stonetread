@@ -59,6 +59,7 @@ mod output;
 mod runtime;
 mod signal;
 mod subagent;
+mod task_graph;
 mod task_watch;
 
 pub mod agui;
@@ -165,6 +166,7 @@ pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskOptions, TaskSnapsho
 pub use stonetread_engine::{TaskEvent, TaskInputKey, TaskInputReceipt, TaskInputStatus};
 pub use stonetread_engine::{TaskToolOutcome, TokenCounter, ToolOutcomeReason, WorkerStatus};
 pub use subagent::SubagentRun;
+pub use task_graph::{TaskAction, TaskDecision, TaskGraph, TaskNode, TaskObservation, TaskPlan};
 pub use task_watch::TaskWatch;
 
 pub use stonetread_agui::{
