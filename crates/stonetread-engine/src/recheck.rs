@@ -370,8 +370,7 @@ pub(crate) async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck
     // 4. No gate refuses now; a gate that asks raises no second question.
     // The gates cannot hold a stop here either.
     let decision = gate_call(live, exec, exec.approved_by.clone()).await?;
-    exec.resource_approval = matches!(&decision, Decision::Ask { input:false, ask, .. }
-        if ask.offer().is_some_and(stonetread_core::RememberOffer::is_resource));
+    exec.resource_approval = decision.resource_approval();
     let outcome = match &decision {
         Decision::Open => Recheck::Pass,
         Decision::Ask { .. } => Recheck::Asks,

@@ -426,7 +426,7 @@ async fn account_owner(app: App) {
                 .unwrap()
                 .pop()
                 .unwrap();
-            assert!(app.questions(&rt).await.is_empty());
+            assert_eq!(app.questions(&rt).await, []);
             let expected =
                 RememberOffer::for_resource("read", "record-5/version-1", Duration::from_secs(60))
                     .unwrap()
@@ -446,3 +446,6 @@ async fn account_owner(app: App) {
     }
     app.model.assert_done();
 }
+
+#[path = "resource_batches.rs"]
+mod batches;

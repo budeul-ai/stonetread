@@ -89,17 +89,10 @@ impl Exec {
         decision
     }
 
-    pub(super) fn resource_grant(&self) -> bool {
-        self.allowed_by == AllowedBy::Grant
-            && self.ask.as_ref().is_some_and(|(_, ask)| {
-                ask.offer()
-                    .is_some_and(stonetread_core::RememberOffer::is_resource)
-            })
-    }
-
     /// Only a gated call or an adapter with bound arguments needs a proof here.
     pub(super) async fn first_decision(&mut self, live: &Live) -> Result<Decision, Exit> {
         let decision = gate_call(live, self, None).await?;
+        self.resource_approval = decision.resource_approval();
         let checked = self.preparation.fingerprint();
         if matches!(decision, Decision::Ask { .. })
             || (matches!(decision, Decision::Open) && checked.is_some())
