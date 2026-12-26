@@ -69,15 +69,24 @@ async fn settle(tailer: &EventTailer) {
     }
 }
 
-/// Ticks until the reader has ended, 200 rounds at most.
-async fn ended(tailer: &EventTailer, reader: tokio::task::JoinHandle<Vec<Frame>>) -> Vec<Frame> {
-    for _ in 0..200 {
-        if reader.is_finished() {
-            return reader.await.unwrap();
+/// A count of yields can expire before a database round trip completes. Keep
+/// ticking the manual tailer until the reader finishes or its deadline expires.
+async fn ended(
+    tailer: &EventTailer,
+    mut reader: tokio::task::JoinHandle<Vec<Frame>>,
+) -> Vec<Frame> {
+    let mut ticks = tokio::time::interval(Duration::from_millis(5));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut reader => return result.unwrap(),
+                _ = ticks.tick() => tailer.tick().await,
+            }
         }
-        settle(tailer).await;
-    }
-    panic!("the subscription did not end");
+    })
+    .await
+    .expect("the subscription did not end")
 }
 
 /// Waits until the run has this status, 5 s at most.
