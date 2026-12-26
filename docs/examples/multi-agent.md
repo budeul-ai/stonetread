@@ -222,6 +222,43 @@ assert (await queued.wait()).outcome == "cancelled"
 
 이미 저장한 메시지와 완료된 run은 조회할 수 있다. 답을 쓰다 중지된 경우에는 저장한 부분에 `metadata.stonetread.incomplete`가 붙을 수 있다. 하나의 run만 취소하려면 Rust는 `runtime.cancel(&handle.run_ref())`, Python은 `runtime.cancel(handle)`을 호출한다.
 
+## 조류 도감의 인쇄 전 검토 {#proof-desk}
+
+편집부가 조류 도감 8쪽에 실릴 사진과 설명을 검토한다. 교정자는 새 이름이 두 줄로 갈라지지 않는지 확인한다. 도판 담당자는 같은 쪽의 사진이 인쇄 기준인 300 dpi를 충족하는지 확인한다. 두 검토를 동시에 시작하고, 통과한 경우에만 편집장이 한 건의 인쇄 의견을 편집부 대화에 공개한다.
+
+**Rust**
+
+```rust
+let graph = TaskGraph::new([
+    TaskNode::new("copy"),
+    TaskNode::new("art"),
+    TaskNode::new("editor").after(["copy", "art"]),
+])?;
+let plan = |c, a, e| graph.plan([("copy", c), ("art", a), ("editor", e)], 2);
+let pending = TaskObservation::pending;
+let initial = plan(pending(), pending(), pending())?;
+```
+
+[전체 코드](../../examples/handbook/src/bin/app-proof-desk.rs)
+
+앱을 따로 복사할 때는 [조판 모듈](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/app-proof-desk/typesetter.rs)도 `app-proof-desk/typesetter.rs`에 둔다. 모델 응답은 `ScriptedProvider`, 도판 보관함은 `ScriptedToolset`으로 재현한다. 외부 계정이나 API 키가 필요 없다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin app-proof-desk
+cargo test --locked --manifest-path examples/handbook/Cargo.toml --bin app-proof-desk
+```
+
+| 단계 | 실행하면서 확인하는 내용 |
+| --- | --- |
+| 조판 인계 | 첫 워커가 후속 작업을 등록한 직후 중단된다. 가상 시계를 앞으로 옮겨 실행권이 만료되면 다음 워커가 같은 조판 작업을 이어받는다. 성공한 시도의 교정지 한 장만 보관한다. |
+| 교정 재개 | `TaskEvent`로 교정지 번호를 보내면 `input_receipt`가 대기 중인 입력과 재개된 실행을 연결한다. 같은 이벤트를 다시 보내도 한 번만 반영되고 같은 키에 다른 번호를 보내면 거절된다. 마감 전에 도착했지만 처리되지 못한 통지는 `ClosedUnused`로 남는다. |
+| 판본별 열람 | 편집부가 도판의 판본으로 `RememberOffer::for_resource`를 만든다. 편집자가 이 대화에서 2분간 허용한 같은 판본을 `reuse_resource_grants(true)`로 다시 읽는다. 편집자나 판본이 바뀌거나 권한이 철회·만료되면 자동 조회할 수 없다. |
+| 인쇄 판단 | `tool_outcomes`에서 교정지 조회와 도판 조회의 실제 도구 모음, `ToolEffect`, 성공 여부를 확인한다. 앱이 판정한 해상도와 함께 `TaskObservation::usable`로 넘긴다. `TaskGraph`가 제안한 후속 단계에 따라 앱이 종합 작업을 시작하거나 건너뛴다. |
+
+실행 예제에서 360 dpi 도판은 인쇄 의견이 한 건 남고 150 dpi 도판은 보류된다. 테스트는 경계값 300 dpi와 299 dpi도 검증한다. 최종 의견을 두 번 공개해도 같은 메시지 ID를 받는다.
+
+예제의 `MemoryStore`와 `MemoryJobs`는 프로세스 안에서 저장소를 공유한다. 실제 서비스는 프로세스 종료 후에도 복구할 수 있도록 별도 저장소에 계획과 접수 ID를 보관한다. 외부 인쇄 요청처럼 재실행될 수 있는 동작에는 수신처에서도 `JobContext::id`로 중복을 확인해야 한다.
+
 ## 실행 순서와 권한 확인
 
 - 사람이 보낸 메시지의 글쓴이를 지정하고, 메시지 없이 인계하는 후속 run에는 `requested_by`를 명시한다.
