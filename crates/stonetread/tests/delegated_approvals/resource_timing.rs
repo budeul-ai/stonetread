@@ -42,11 +42,11 @@ async fn expired_approval(app: App) {
     let answer = Answer::approve(&q.id).remember(Remember::Thread);
     assert!(next.answer(&app.thread, [answer], &app.user).await.is_err());
     assert_eq!(t2.wait().await.unwrap().status, TaskStatus::Expired);
-    assert!(
+    assert_eq!(
         next.grants(GrantQuery::new().thread(&app.thread))
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        []
     );
     assert_eq!(service.calls(), 0);
     app.finish(next).await;
