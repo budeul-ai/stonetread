@@ -5,6 +5,15 @@ use crate::{RunsOn, ToolEffect};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 impl AgentSnapshot {
+    /// Register a read implemented by the runtime itself. Only call this
+    /// while building a new private snapshot, never when restoring one or
+    /// importing a client or remote tool specification.
+    #[doc(hidden)]
+    pub fn push_builtin_read(&mut self, mut spec: ToolSpec) {
+        spec.host_effect = ToolEffect::ReadOnly;
+        self.tools.push(spec);
+    }
+
     /// Resolve a recorded name and execution location against the original
     /// run. The toolset name is returned only for a matching listed member.
     /// Client tools and undeclared effects are always unknown.

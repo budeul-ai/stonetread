@@ -225,6 +225,8 @@ Rust에서는 `Tool`과 `ToolsetTool` 또는 각각의 빌더에 `.effect(ToolEf
 
 저장은 기존 Run의 비공개 Agent 스냅숏을 사용한다. DB 스키마 변경은 없다. 이전 스냅숏과 효과 필드가 없는 호출 결과는 `Unknown`으로 읽는다. Rust의 `AgentSnapshot`과 `ToolCallRecord` 생성 형식은 유지한다. Python 결과에는 기본값이 있는 필드를 끝에 추가했다. 일반 Run을 조회할 때는 호출을 만든 스냅숏의 `tool_declaration(&call.name, call.runs_on)`으로 같은 내용을 얻는다.
 
+0.3.10부터 새로 준비한 실행에서 SDK의 `read_skill`과 `read_skill_file`은 `ReadOnly`로 기록한다. [회의록 양식 예제](../../examples/handbook/src/bin/packaged-skill.rs)에서 보듯이 읽기 승인이 필요하면 여전히 사용자의 답변을 기다린다. 스킬을 읽고 활성화된 도구는 각각 자신의 선언을 사용한다. 이전 기록이나 같은 이름의 외부 도구는 이름만으로 분류하지 않는다.
+
 | 도구 상태 | `reason`의 예 | 화면에 표시할 의미 |
 | --- | --- | --- |
 | `Succeeded` | 없음 | 실행 성공 |

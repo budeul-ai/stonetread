@@ -311,7 +311,102 @@ async fn unconfirmed(store: Arc<dyn Store>) {
     model.assert_done();
 }
 
+async fn skill_reads(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
+    let thread = ThreadId::generate();
+    let reader = Author::user("reader");
+    let model = ScriptedProvider::new().script(
+        "lead",
+        [
+            Reply::call("read_skill", json!({"name":"meeting-notes"})),
+            Reply::call(
+                "read_skill_file",
+                json!({"name":"meeting-notes","path":"references/format.md"}),
+            ),
+            Reply::call("save_minutes", json!({})),
+            Reply::text("Done"),
+        ],
+    );
+    let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/skills/meeting-notes");
+    let runtime = host(store.clone(), &model)
+        .agent(
+            agent()
+                .skill(Skill::from_dir(&package).unwrap())
+                .tool(local("save_minutes").effect(ToolEffect::WorkspaceChange))
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let task = runtime
+        .start_task(&thread, "lead", &reader, "minutes", "Use the template")
+        .await
+        .unwrap();
+    assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
+    let calls = task.tool_outcomes(&reader).await.unwrap();
+    assert_eq!(calls.len(), 3);
+    let run = &RunRef::threadless(&calls[0].run_id);
+    let snapshot = store
+        .run(run)
+        .await
+        .unwrap()
+        .unwrap()
+        .agent_snapshot
+        .unwrap();
+    let mut old = serde_json::to_value(&snapshot).unwrap();
+    for spec in old["tools"].as_array_mut().unwrap() {
+        spec.as_object_mut().unwrap().remove("effect");
+    }
+    let old: AgentSnapshot = serde_json::from_value(old).unwrap();
+    let initial = &model.requests_for("lead")[0].request.tools;
+    for spec in initial {
+        let wire = serde_json::to_value(spec).unwrap();
+        assert!(wire.get("effect").is_none());
+        assert_eq!(spec, &serde_json::from_value(wire).unwrap());
+    }
+    for (name, expected) in [
+        ("read_skill", ToolEffect::ReadOnly),
+        ("read_skill_file", ToolEffect::ReadOnly),
+        ("save_minutes", ToolEffect::WorkspaceChange),
+    ] {
+        let call = calls.iter().find(|c| c.tool == name).unwrap();
+        assert_eq!(call.status, ToolCallStatus::Succeeded);
+        assert_eq!(call.effect, expected, "{name}");
+        assert_eq!(
+            snapshot.tool_declaration(name, RunsOn::Server),
+            (expected, None)
+        );
+        assert_eq!(
+            old.tool_declaration(name, RunsOn::Server),
+            (ToolEffect::Unknown, None)
+        );
+        assert_eq!(
+            snapshot.tool_declaration(name, RunsOn::Client),
+            (ToolEffect::Unknown, None)
+        );
+        assert_eq!(
+            snapshot.tool_declaration(name, RunsOn::Toolset),
+            (ToolEffect::Unknown, None)
+        );
+        let result = task.tool_result(&reader, call).await.unwrap().unwrap();
+        assert_eq!(result.call.effect, expected);
+    }
+    runtime.shutdown().await;
+    // The replacement worker has no package. The call's own snapshot is authoritative.
+    let reopened = host(peer, &model)
+        .agent(agent().build().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let handle = reopened.task_handle(&thread, task.id()).await.unwrap();
+    assert_eq!(handle.tool_outcomes(&reader).await.unwrap(), calls);
+    reopened.shutdown().await;
+    model.assert_done();
+}
+
 async fn suite(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
+    Box::pin(skill_reads(store.clone(), peer.clone())).await;
     Box::pin(declarations(store.clone(), peer.clone())).await;
     for remote in [false, true] {
         Box::pin(changed_approval(store.clone(), peer.clone(), remote)).await;
