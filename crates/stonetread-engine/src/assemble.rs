@@ -388,7 +388,7 @@ pub(crate) fn build_table(
                 full.clone(),
                 CallKind::Toolset {
                     toolset: toolset.clone(),
-                    tool: tool.clone(),
+                    tool: tool.for_gate(),
                     stale: listing.stale,
                 },
             );
@@ -844,6 +844,9 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                 toolset
                     .check_listing(&snapshot.tools)
                     .map_err(|e| setup_failed(e.to_string()))?;
+                if !toolset.allows_unknown_retry() {
+                    snapshot.forbid_unknown_retry();
+                }
             }
             failed => {
                 let reason = match failed {

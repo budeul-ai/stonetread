@@ -1885,6 +1885,22 @@ mod tests {
             serde_json::from_value::<AgentSnapshot>(json).unwrap(),
             snapshot
         );
+
+        // A host may forbid replay independently of the server's listing.
+        let mut listing = snapshot.toolsets[0].clone();
+        let initial = serde_json::to_value(&listing).unwrap();
+        assert!(initial["tools"][0].get("no_retry").is_none());
+        listing.forbid_unknown_retry();
+        let stored = serde_json::to_value(&listing).unwrap();
+        assert_eq!(stored["tools"][0]["no_retry"], true);
+        let restored: ToolsetSnapshot = serde_json::from_value(stored).unwrap();
+        assert!(restored.forbids_unknown_retry("search"));
+        assert!(!restored.forbids_unknown_retry("other"));
+        assert_eq!(restored.tools[0].for_gate(), snapshot.toolsets[0].tools[0]);
+        assert_eq!(
+            serde_json::to_value(&restored.tools[0]).unwrap(),
+            initial["tools"][0]
+        );
     }
 
     #[test]

@@ -21,6 +21,7 @@ struct State {
     owner: Option<&'static Author>,
     tools: Vec<ToolsetTool>,
     list_fails: bool,
+    allow_unknown_retry: bool,
     results: HashMap<String, Result<ToolsetOutput, ToolsetCallError>>,
     /// Results for the next calls of a tool, used once each before `results`.
     once: HashMap<String, std::collections::VecDeque<Result<ToolsetOutput, ToolsetCallError>>>,
@@ -55,6 +56,7 @@ impl TestToolset {
                 owner: None,
                 tools,
                 list_fails: false,
+                allow_unknown_retry: true,
                 results: HashMap::new(),
                 once: HashMap::new(),
                 holds: HashMap::new(),
@@ -132,6 +134,10 @@ impl TestToolset {
         self.state().list_fails = fails;
     }
 
+    pub fn allow_unknown_retry(&self, allow: bool) {
+        self.state().allow_unknown_retry = allow;
+    }
+
     pub fn calls(&self) -> Vec<ToolsetCall> {
         self.state().calls.clone()
     }
@@ -161,6 +167,10 @@ impl Toolset for TestToolset {
 
     fn account_owner(&self) -> Option<&Author> {
         self.state().owner
+    }
+
+    fn allows_unknown_retry(&self) -> bool {
+        self.state().allow_unknown_retry
     }
 
     fn list_tools<'a>(

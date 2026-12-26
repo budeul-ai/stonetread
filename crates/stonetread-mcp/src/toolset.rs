@@ -49,8 +49,8 @@ type GateFn = Arc<dyn Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecisi
 
 /// The tools of an MCP server, reached over Streamable HTTP, as an agent's toolset.
 ///
-/// Cheap to build: the application's resolver makes one per run. The started clients and the
-/// tool lists are shared by every `McpToolset` of the process.
+/// The application's resolver can build one per run. By default the process shares
+/// clients and lists. Isolated sessions and explicit bearer-free accounts opt out.
 pub struct McpToolset {
     name: String,
     headers: HashMap<HeaderName, HeaderValue>,
@@ -118,13 +118,16 @@ impl McpToolsetBuilder {
         self
     }
 
-    /// Require a fresh server-issued HTTP session for each explicit discovery
-    /// or raw call. Only [`ProtocolRevision::V2025_11_25`] supports this option.
-    /// Sessions never enter run toolsets, caches or connection pools. A missing
+    /// Require a fresh server-issued HTTP session for each listing and each
+    /// call. Only [`ProtocolRevision::V2025_11_25`] supports this option.
+    /// Sessions never enter snapshots, caches or connection pools. A missing
     /// session, expiry or transport failure never retries a call.
     ///
-    /// The caller verifies the owner and destination. For [`McpToolset::call_raw`]
-    /// specify `tools` and a gate. A session ID is required on the initialization
+    /// The caller verifies the owner and destination. For an agent or
+    /// [`McpToolset::call_raw`], bind the owner, specify `tools` and set a gate.
+    /// The requester and any approver must be that owner. The gate can run
+    /// several times, including after a fresh listing and before exposing the
+    /// result. Keep it free of side effects. A session ID is required on the initialization
     /// response and cannot be set by a header. Cleanup attempts one bounded
     /// DELETE on exit and does not change the outcome if it fails.
     ///
@@ -149,8 +152,10 @@ impl McpToolsetBuilder {
     }
 
     /// Bind an explicit owner for a server that receives no Authorization
-    /// header. Only direct discovery and raw calls are supported. Use
-    /// [`Self::for_account`] for a credential-protected endpoint.
+    /// header. Agent runs require explicit tools and a gate, and only the
+    /// owner may request or approve calls. Listings are private even when
+    /// the server advertises public caching. Use [`Self::for_account`] for
+    /// a credential-protected endpoint.
     #[must_use]
     pub fn for_account_without_bearer(mut self, id: impl Into<String>, owner: Author) -> Self {
         self.without_bearer = true;
@@ -1052,7 +1057,9 @@ impl McpToolset {
         &self,
         start: &RunStart,
     ) -> std::result::Result<ToolsetListing, ToolsetCallError> {
-        self.require_run_transport()?;
+        if self.private_transport() {
+            return Box::pin(self.private_listing(start)).await;
+        }
         let request = CredentialRequest::new(
             start.agent().clone(),
             start.requested_by().cloned(),
@@ -1082,6 +1089,7 @@ impl McpToolset {
 mod catalog;
 mod once;
 mod raw;
+mod scoped;
 mod session;
 use session::Channel;
 
@@ -1089,13 +1097,16 @@ pub use catalog::McpToolCatalog;
 pub use once::CallAccount;
 
 impl McpToolset {
-    fn require_run_transport(&self) -> std::result::Result<(), ToolsetCallError> {
-        if self.isolated_http_session || self.without_bearer {
-            return Err(ToolsetCallError::NotSent(
-                "this MCP configuration requires an explicit operation".into(),
-            ));
+    fn configured_gate(
+        &self,
+        tool: &ToolsetTool,
+        arguments: &Value,
+        cx: &ToolContext,
+    ) -> PermissionDecision {
+        match &self.gate {
+            Some(gate) => gate(tool, arguments, cx),
+            None => self.policy.evaluate(&self.name, tool, arguments, false),
         }
-        Ok(())
     }
 
     fn selected(&self, name: &str) -> bool {
@@ -1380,19 +1391,39 @@ impl Toolset for McpToolset {
         self.gate.is_none().then_some(&self.policy)
     }
 
+    fn check_policy(&self) -> Result<()> {
+        if self.private_transport() {
+            self.check_run_binding()?;
+        }
+        if let Some(policy) = self.declared_policy() {
+            policy.validate(self.name(), None)?;
+        }
+        Ok(())
+    }
+
+    fn allows_unknown_retry(&self) -> bool {
+        !self.private_transport()
+    }
+
     fn policy_fingerprint(&self) -> Result<String> {
-        ToolsetPolicy::fingerprint_with_effects(
+        let policy = ToolsetPolicy::fingerprint_with_effects(
             self.declared_policy(),
             self.chosen.as_deref().map(Vec::as_slice),
             &self.idempotent,
             &self.effects,
-        )
+        )?;
+        if self.private_transport() {
+            self.binding_fingerprint(&policy)
+        } else {
+            Ok(policy)
+        }
     }
 
     fn gate(&self, tool: &ToolsetTool, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
-        match &self.gate {
-            Some(gate) => gate(tool, arguments, cx),
-            None => self.policy.evaluate(&self.name, tool, arguments, false),
+        if self.private_transport() {
+            self.private_gate(tool, arguments, cx)
+        } else {
+            self.configured_gate(tool, arguments, cx)
         }
     }
 
@@ -1402,7 +1433,9 @@ impl Toolset for McpToolset {
         cx: &'a ToolContext,
     ) -> BoxFuture<'a, std::result::Result<ToolsetOutput, ToolsetCallError>> {
         Box::pin(async move {
-            self.require_run_transport()?;
+            if self.private_transport() {
+                return Box::pin(self.private_call(call, cx)).await;
+            }
             // Boxed: the call's state machine is large (clippy `large_futures`).
             Box::pin(self.call_tool(call, cx))
                 .await
