@@ -55,6 +55,22 @@ fn names(listing: &stonetread_core::ToolsetListing) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn catalog_limits_apply_across_pages_even_with_one_selected_tool() {
+    for (count, per_page, description) in [(1001, 500, 0), (3, 1, 3 * 1024 * 1024), (101, 1, 0)] {
+        let server = raw_server(paged(count, per_page, description)).await;
+        let error = toolset(&server.url)
+            .tools(["t-0"])
+            .build()
+            .unwrap()
+            .discover(&"assistant".into(), &stonetread_core::Author::user("alice"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolsetCallError::NotSent(_)), "{error:?}");
+        assert_eq!(server.count("tools/call"), 0);
+    }
+}
+
+#[tokio::test]
 async fn a_listing_of_more_than_1000_tools_is_unreadable() {
     let server = raw_server(paged(1200, 300, 0)).await;
     let error = toolset(&server.url)

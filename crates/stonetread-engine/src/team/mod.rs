@@ -5,6 +5,8 @@ mod board;
 mod clock;
 mod delegation;
 pub(crate) use delegation::configuration;
+mod inputs;
+pub use inputs::{TaskEvent, TaskInputKey, TaskInputReceipt, TaskInputStatus};
 mod outcomes;
 pub use outcomes::{TaskToolOutcome, ToolOutcomeReason};
 mod commands;
@@ -165,10 +167,25 @@ async fn update<T>(
     origin: Origin<'_>,
     edit: impl Fn(&mut Team, i64) -> Result<T>,
 ) -> Result<T> {
+    mutate(inner, root, origin, |_, team, now| {
+        let result = edit(team, now)?;
+        team.resume_ready(now);
+        Ok(result)
+    })
+    .await
+}
+
+// A mailbox delivery must read its receipt *after* applying the wake-up
+// in this same revision. The ordinary update path returns the edit result.
+async fn mutate<T>(
+    inner: &Inner,
+    root: &str,
+    origin: Origin<'_>,
+    edit: impl Fn(&ThreadId, &mut Team, i64) -> Result<T>,
+) -> Result<T> {
     for attempt in 0..64 {
         let (record, mut team, now) = scheduler::current(inner, root, None).await?;
-        let result = edit(&mut team, now)?;
-        team.resume_ready(now);
+        let result = edit(&record.thread, &mut team, now)?;
         if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == record.state
             || save(inner, record, &team, origin, None).await?
         {
@@ -271,52 +288,6 @@ impl TaskHandle {
             self.inner.open()?;
             let _ = tokio::time::timeout(Duration::from_millis(500), changed.changed()).await;
         }
-    }
-    /// Idempotent instruction targeted at this task. No other request can
-    /// absorb it, including another request by this author in this thread.
-    pub async fn steer(&self, by: &Author, message_id: &str, message: &str) -> Result<()> {
-        self.steer_from(by, message_id, message, None).await
-    }
-    async fn steer_from(
-        &self,
-        by: &Author,
-        message_id: &str,
-        message: &str,
-        origin: Origin<'_>,
-    ) -> Result<()> {
-        self.inner.open()?;
-        stonetread_core::MessageId::from(message_id).validate()?;
-        let root = root_of(&self.id);
-        let delivered = update(&self.inner, root, origin, |team, _| {
-            if team.by.id() != by.id() {
-                return Err(invalid("only the original requester can steer a task"));
-            }
-            let key = format!("user/{message_id}");
-            let value = serde_json::json!([self.id, message]);
-            if let Some(old) = team.receipts.get(&key) {
-                return if old == &value {
-                    Ok(true)
-                } else {
-                    Err(invalid(
-                        "this message id already targets another task or instruction",
-                    ))
-                };
-            }
-            // current() committed expiry before the edit. Replayed receipts
-            // above still acknowledge earlier successful delivery.
-            if team.job(&self.id)?.view.status == TaskStatus::Expired {
-                return Ok(false);
-            }
-            team.send(by.id(), &self.id, message, true)?;
-            team.receipts.insert(key, value);
-            Ok(true)
-        })
-        .await?;
-        kick(&self.inner, root);
-        if !delivered {
-            return Err(invalid("task deadline elapsed"));
-        }
-        Ok(())
     }
     /// Stable server message ID used if this task's result is published.
     #[must_use]

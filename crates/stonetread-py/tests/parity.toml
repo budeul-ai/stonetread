@@ -1373,3 +1373,11 @@ rust = "crates/stonetread/tests/respond_subagents/approvals.rs::delegated_approv
 [[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_another_requester_only_gets_an_ack"
 rust = "crates/stonetread/tests/respond_subagents/approvals.rs::another_requester_only_gets_an_ack"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_task_input_receipts"
+rust = "crates/stonetread/tests/teams/inputs.rs::task_input_receipts"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_task_input_receipts_mysql"
+rust = "crates/stonetread/tests/teams/inputs.rs::task_input_receipts_mysql"

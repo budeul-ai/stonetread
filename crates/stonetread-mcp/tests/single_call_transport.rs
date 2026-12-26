@@ -199,6 +199,34 @@ impl Endpoint {
 }
 
 #[tokio::test]
+async fn discovery_pins_the_verified_ca_and_uses_a_new_transport_for_each_read() {
+    let server = Endpoint::start(false).await;
+    let other = Endpoint::start(false).await;
+    let owner = Author::user("sam");
+    let account = || CallAccount::new("account", owner.clone(), "synthetic");
+    assert!(
+        server
+            .builder()
+            .tls_ca_pem(&other.pem)
+            .discover_once(account(), &owner)
+            .await
+            .is_err()
+    );
+    assert_eq!(server.count.posts.load(Relaxed), 0);
+    for i in 1..=2 {
+        let catalog = server
+            .builder()
+            .discover_once(account(), &owner)
+            .await
+            .unwrap();
+        assert_eq!(catalog.tools[0].name(), "track");
+        assert_eq!(server.count.connections.load(Relaxed), i);
+        assert_eq!(server.count.listings.load(Relaxed), i);
+        assert_eq!(server.count.calls.load(Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 #[ignore = "local TLS timings, no external server"]
 async fn single_call_cost() {
     const N: usize = 100;

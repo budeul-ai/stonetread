@@ -8,11 +8,12 @@ use stonetread_core::{
     Author, PermissionDecision, ToolContext, ToolError, ToolsetCall, ToolsetCallError, limits,
 };
 
-use super::{McpToolsetBuilder, call_credential};
+use super::{McpToolCatalog, McpToolsetBuilder, call_credential};
 use crate::credentials::CredentialRequest;
 
-/// The verified connection, its owner and a bearer token for one [`McpToolsetBuilder::call_once`].
-/// The token is borrowed for the call. The account is consumed and has no debug, cloning
+/// The verified connection, its owner and a bearer token for [`McpToolsetBuilder::call_once`]
+/// or [`McpToolsetBuilder::discover_once`].
+/// The token is borrowed for one operation. The account is consumed and has no debug, cloning
 /// or serialization implementation.
 ///
 /// ```compile_fail,E0277
@@ -52,6 +53,51 @@ impl<'a> CallAccount<'a> {
 }
 
 impl McpToolsetBuilder {
+    /// Inspect the verified owner's tools without starting a run or calling a tool.
+    ///
+    /// The application authenticates `requested_by` independently and verifies the server
+    /// address before sending a credential. The builder must not already have an account,
+    /// owner or credentials. A fresh connection reads all pages without using a cache,
+    /// retrying, or following redirects. See [`McpToolCatalog`] for selection and limits.
+    ///
+    /// ```no_run
+    /// # use stonetread_core::{Author, ToolsetCallError};
+    /// # use stonetread_mcp::{CallAccount, McpToolset, ProtocolRevision};
+    /// # async fn inspect(token: &str, requester: &Author) -> Result<(), ToolsetCallError> {
+    /// let account = CallAccount::new("parcels-1", Author::user("sam"), token);
+    /// let catalog = McpToolset::http("parcels", "https://parcels.example/mcp/")
+    ///     .protocol_revision(ProtocolRevision::Auto)
+    ///     .discover_once(account, requester)
+    ///     .await?;
+    /// let names: Vec<_> = catalog.tools.iter().map(|tool| tool.name()).collect();
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn discover_once(
+        self,
+        account: CallAccount<'_>,
+        requested_by: &Author,
+    ) -> Result<McpToolCatalog, ToolsetCallError> {
+        let CallAccount { id, owner, token } = account;
+        if requested_by != &owner
+            || self.account_binding.is_some()
+            || self.config.account.is_some()
+            || self.config.account_owner.is_some()
+            || self.credentials.is_some()
+        {
+            return Err(ToolsetCallError::NotSent(
+                "invalid MCP discovery authorization".into(),
+            ));
+        }
+        let set = self
+            .account(id)
+            .account_owner(owner)
+            .retry_calls(false)
+            .build_inner(true)
+            .map_err(|_| ToolsetCallError::NotSent("invalid MCP discovery configuration".into()))?;
+        Box::pin(set.fresh_catalog(Some(token))).await
+    }
+
     /// Dispatch one operation the application authorized for the requesting account owner.
     /// The builder must specify `tools` and leave credentials, account, owner, gate and policy
     /// unset. Uses [`Self::for_account`] and [`super::McpToolset::call_raw`]. The credential is

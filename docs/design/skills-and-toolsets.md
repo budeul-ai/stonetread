@@ -123,6 +123,8 @@ Rust와 Python에서는 HTTP 서버 연결에 `McpToolset`, 네트워크 없는 
 
 Rust 빌더에서 `protocol_revision(ProtocolRevision::V2025_11_25)`를 지정하면 세션 없이 `initialize`와 `notifications/initialized`를 사용한다. 이 버전의 도구 목록은 계정 간에 공유하지 않고 매번 새로 읽는다. `ProtocolRevision::Auto`는 서버가 구형임을 확인한 경우에만 초기화하고 협상된 버전과 자격별로 목록을 구분한다. 도구를 호출한 뒤에는 버전을 바꾸거나 재전송하지 않는다. [버전·TLS 설정](../components/mcp.mdx#transport-options)
 
+Rust 앱의 [연결 설정 화면](../components/mcp.mdx#discover-once)에서는 `discover_once` 또는 `discover`로 계정 소유자에게 도구 후보를 보여 준다. 매번 새 연결에서 전체 페이지를 읽는다. 이 목록은 실행 중인 Agent의 도구나 권한을 바꾸지 않는다.
+
 ### `rmcp` 위에서
 
 기본 설정에서 서버가 호출 전에 `Mcp-Param-*` 헤더 불일치(`-32020`)를 보고하면 목록을 갱신해 한 번 재시도한다. 응답 스트림이 실행 결과 없이 끊기면 처리 여부가 불명확한 호출이다. 읽은 텍스트 결과는 모델에 제공할 때 64 KiB로 제한한다.

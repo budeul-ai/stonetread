@@ -56,6 +56,7 @@ __all__ = [
     "StoredMessage",
     "SubagentParent",
     "SubagentRun",
+    "TaskInputReceipt",
     "TaskSnapshot",
     "TaskSource",
     "TaskToolOutcome",
@@ -318,6 +319,15 @@ class TaskToolOutcome:
     tool: str
     status: ToolCallStatus
     reason: ToolOutcomeReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskInputReceipt:
+    """Delivery to the scheduler, not a guarantee the model has read the input."""
+
+    status: Literal["queued", "scheduled", "closed_unused", "legacy_accepted"]
+    seq: int | None
+    run_id: str | None
 
 
 @dataclass(frozen=True, slots=True)

@@ -52,6 +52,44 @@ Runtime에 `delegated_approvals`를 켜면 승인·호출 정책의 입력·재�
 
 `thread_usage`는 요청자의 일반 실행과 동기 자식, 독립 팀의 사용량을 합쳐 보여준다. `task_usage`는 본인 작업의 직접 비용과 하위 합계를 구분한다. [사용량 집계 기준](storage.md)을 참고한다.
 
+## 실행 중인 업무에 외부 알림 보내기 {#task-inputs}
+
+사용자가 “이번 주만 조사해 줘”라고 지시하면 `steer`를 쓴다. 서버가 “분석 자료가 준비됐다”는 사실을 확인했다면 `deliver_event`로 **자료를 찾을 참조**만 보낸다. 앱이 발신 서비스의 신원과 대상 대화·업무의 접근권을 먼저 확인한다. 호출자의 `by`는 처음 업무를 맡긴 요청자와 일치해야 한다. 모델 도구와 AG-UI에는 이 메서드를 열지 않는다.
+
+```rust
+let task = rt.task_handle(&thread, &task_id).await?;
+let event = TaskEvent::new("reports", "job_39", "report_91")?;
+let accepted = task.deliver_event(&owner, event).await?;
+let latest = task.input_receipt(&owner, TaskInputKey::event("reports", "job_39")).await?;
+let note = task.input_receipt(&owner, TaskInputKey::steer("note-1")).await?;
+```
+
+```python
+task = await rt.task_handle(thread, task_id)
+accepted = await task.deliver_event(
+    by=owner, source="reports", event_id="job_39", reference="report_91",
+)
+latest = await task.input_receipt(by=owner, source="reports", event_id="job_39")
+note = await task.input_receipt(by=owner, message_id="note-1")
+```
+
+세 식별자에는 영문자·숫자·마침표·밑줄·하이픈을 쓴다. 빈 값은 허용하지 않는다. `source`는 64바이트, `event_id`는 128바이트, `reference`는 256바이트까지다. 참조에는 자격·주소·본문을 넣지 않는다. 자료를 읽는 도구는 실행 시점의 접근권을 별도로 검사한다.
+
+수신함에는 `{"kind":"event","seq":1,"source":"reports","event_id":"job_39","reference":"report_91"}`가 들어간다. 메시지를 기다리면 알림이 작업을 깨운다. 미완료 자식 전체를 기다리는 `all` 조건과 사람의 승인·입력 질문은 유지한다. 알림에 든 필드는 질문에 답하거나 권한을 부여할 수 없다.
+
+응답을 잃으면 같은 업무에 출처·사건 ID·참조를 그대로 보내면 된다. 이미 받은 키는 업무 종료 뒤에도 같은 순번과 현재 상태를 돌려준다. 참조가 바뀌면 거절한다. 이벤트 키는 해당 Task 안에서, 지시 ID는 같은 트리 전체에서 중복을 확인한다. 두 종류는 팀 메시지 한도와 순번을 공유한다. 최초 수신과 후속 실행 예약은 각각 팀 저장소의 같은 버전에서 수신 기록과 함께 반영된다.
+
+| `TaskInputReceipt.status` | 의미 |
+|---|---|
+| `queued` | 비공개 수신함에 저장했다. |
+| `scheduled` | `run_id`가 가리키는 실행의 입력으로 예약했다. 모델 호출 전에도 취소될 수 있다. |
+| `closed_unused` | 입력을 예약하기 전에 작업이 끝났다. |
+| `legacy_accepted` | 이전 버전에서 접수한 지시다. 순번과 실행 ID를 알 수 없다. |
+
+`input_receipt`는 키를 찾지 못하면 `None`을 돌려준다. `seq`는 팀 내 순번이고 `run_id`는 예약할 때 한 번 정한다. 원문과 참조는 조회 결과에서 빠진다. `watch_tasks`에는 모든 수신함 변화가 나타나지 않으므로 미결 키를 직접 조회한다. **실제 작업 성공과 외부 변경은 업무 결과에서 확인한다.**
+
+업그레이드 시 새 입력 추적을 사용하기 전에 모든 워커를 교체한다. 기존 팀의 지시 기록을 계속 읽을 수 있으며 새 SQL 표는 필요 없다. 구버전 워커가 진행 중인 팀을 다시 저장하면 새 수신 기록을 잃을 수 있다.
+
 ## 한 작업의 비공개 이벤트 읽기 {#task-events}
 
 `subscribe_task`는 지정한 Task의 답변 조각과 도구 이벤트를 순서대로 읽는다. 다른 워커가 처리하는 Task에도 연결할 수 있다. 같은 작업이 추가 지시를 받거나 자식의 답을 기다렸다가 새 Run으로 이어져도 구독을 유지한다. 같은 인스턴스에 새로 맡긴 후속 Task와 자식 Task는 각각 따로 구독한다.
