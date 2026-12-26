@@ -40,6 +40,7 @@ from ._records import (
     StoredMessage,
     SubagentParent,
     SubagentRun,
+    TaskInputObservation,
     TaskInputReceipt,
     TaskNode,
     TaskObservation,
@@ -862,6 +863,14 @@ class TaskHandle:
     def input_receipt(
         self, *, by: _AuthorLike, source: None = None, event_id: None = None, message_id: str,
     ) -> Coroutine[Any, Any, TaskInputReceipt | None]: ...
+    @overload
+    def input_observation(
+        self, *, by: _AuthorLike, source: str, event_id: str, message_id: None = None,
+    ) -> Coroutine[Any, Any, TaskInputObservation | None]: ...
+    @overload
+    def input_observation(
+        self, *, by: _AuthorLike, source: None = None, event_id: None = None, message_id: str,
+    ) -> Coroutine[Any, Any, TaskInputObservation | None]: ...
     def steer(self, message: str, *, by: _AuthorLike, message_id: str) -> Coroutine[Any, Any, None]: ...
     def cancel(self) -> Coroutine[Any, Any, None]: ...
 

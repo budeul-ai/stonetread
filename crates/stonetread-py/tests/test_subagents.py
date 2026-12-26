@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from stonetread import (
     Agent, Collaboration, FinishedRun, InvalidArgumentError, InvalidIdError, MemoryStore, Message, MysqlStore,
-    RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskInputReceipt, TaskSnapshot, TeamLink, ThreadDeletedError,
+    RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskInputObservation, TaskInputReceipt, TaskSnapshot, TeamLink, ThreadDeletedError,
     ToolContext, tool,
 )
 from support.wait import wait_until
@@ -91,6 +91,7 @@ async def delegate(store: MemoryStore | MysqlStore) -> None:
         [child] = [item for item in finished if item.agent == "worker"]
         [start] = started
         origin = child.subagent_parent
+        assert start.team is None
         assert origin and start.subagent_parent == origin and parent == [origin]
         assert origin.run == done.parent and origin.tool_call_id == done.tool_call_id
         assert origin.context == "conversation"
@@ -127,6 +128,10 @@ def test_collaboration_is_opt_in_with_tree_limits() -> None:
 
 async def collaborate(store: MemoryStore | MysqlStore) -> None:
     links: list[TeamLink | None] = []
+    starts: list[RunStart] = []
+
+    def prepare(start: RunStart) -> None:
+        starts.append(start)
 
     @tool
     async def outline(ctx: ToolContext) -> str:
@@ -144,12 +149,12 @@ async def collaborate(store: MemoryStore | MysqlStore) -> None:
         Reply.text("Figures verified.").pause_after(0, pause),
     ]).script("calendar", [Text("Monday.")])
     lead = Agent("lead", model="scripted:lead", tools=[outline], collaboration=Collaboration(),
-                 subagents=[Subagent("researcher", "Check sources.")])
+                 context_sources=[prepare], subagents=[Subagent("researcher", "Check sources.")])
 
     def host() -> Runtime:
         return Runtime(
             store=store, model_providers=[model], flush_interval=0.002, agents=[
-                lead, Agent("researcher", model="scripted:researcher"),
+                lead, Agent("researcher", model="scripted:researcher", context_sources=[prepare]),
                 Agent("calendar", model="scripted:calendar", collaboration=Collaboration()),
             ],
         )
@@ -163,6 +168,13 @@ async def collaborate(store: MemoryStore | MysqlStore) -> None:
             [link] = links
             assert link and link.thread_id == "thread" and link.task_id == link.root_id == report.id
             assert link.instance_id == (await report.snapshot()).instance_id
+            assert any(s.agent == "lead" and s.team == link for s in starts)
+            child_start = next(s for s in starts if s.agent == "researcher")
+            assert child_start.team and child_start.team.thread_id == link.thread_id
+            assert child_start.team.root_id == report.id and child_start.team.task_id != report.id
+            assert child_start.thread_id is None
+            # The first standalone run omits root_run_id when it equals run_id.
+            assert (child_start.root_run_id or child_start.run_id) == child_start.team.instance_id
             another = await rt.start_task("thread", "calendar", "Meeting?", by="user:sam", request_id="r2")
             assert another.id != report.id
             assert (await another.wait()).result == "Monday."
@@ -403,6 +415,9 @@ async def input_receipts(writer: MemoryStore | MysqlStore, reader: MemoryStore |
             await pause.entered()
             peer = await other.task_handle("room", task.id)
             assert await peer.input_receipt(by=by, source="checks", event_id="e1") is None
+            assert await peer.input_observation(by=by, source="checks", event_id="e1") is None
+            with pytest.raises(InvalidArgumentError):
+                await task.input_observation(by=by, message_id="m", event_id="e1")  # type: ignore[call-overload]
             with pytest.raises(InvalidArgumentError):
                 await task.input_receipt(by=by, source="checks")  # type: ignore[call-overload]
             with pytest.raises(InvalidArgumentError):
@@ -420,6 +435,10 @@ async def input_receipts(writer: MemoryStore | MysqlStore, reader: MemoryStore |
                 peer.deliver_event(by=by, source="checks", event_id="e1", reference="report_1"),
             )
             assert one == two == TaskInputReceipt("queued", 1, None)
+            observed = await task.input_observation(by=by, source="checks", event_id="e1")
+            assert observed == TaskInputObservation(one, None, False)
+            with pytest.raises(InvalidArgumentError):
+                await peer.input_observation(by="other", source="checks", event_id="e1")
             with pytest.raises(InvalidArgumentError):
                 await peer.input_receipt(by="other", source="checks", event_id="e1")
             with pytest.raises(InvalidArgumentError):
@@ -435,6 +454,11 @@ async def input_receipts(writer: MemoryStore | MysqlStore, reader: MemoryStore |
         assert len(usage.run_ids) == 2
         event = await peer.deliver_event(by=by, source="checks", event_id="e1", reference="report_1")
         assert event == TaskInputReceipt("scheduled", 1, usage.run_ids[1])
+        observed = await peer.input_observation(by=by, source="checks", event_id="e1")
+        assert observed == TaskInputObservation(event, "succeeded", True)
+        assert "report_1" not in repr(observed) and "Reviewed" not in repr(observed)
+        note = await task.input_observation(by=by, message_id="e1")
+        assert note == TaskInputObservation(TaskInputReceipt("scheduled", 2, usage.run_ids[1]), "succeeded", True)
         assert await task.input_receipt(by=by, message_id="e1") == TaskInputReceipt("scheduled", 2, usage.run_ids[1])
         assert sum(m.text.count("report_1") for m in model.requests[-1].messages) == 1
         assert sum(m.text.count("Check date") for m in model.requests[-1].messages) == 1
@@ -449,8 +473,21 @@ async def input_receipts(writer: MemoryStore | MysqlStore, reader: MemoryStore |
             assert (await cancelled.wait()).status == "cancelled"
             receipt = await cancelled.input_receipt(by=by, source="checks", event_id="e1")
             assert receipt == TaskInputReceipt("closed_unused", 1, None)
+            closed = await cancelled.input_observation(by=by, source="checks", event_id="e1")
+            assert closed == TaskInputObservation(receipt, None, False)
         finally:
             stopped.release()
+    async with runtime(writer) as restored:
+        reopened = await restored.task_handle("room", task.id)
+        assert await reopened.input_observation(by=by, message_id="e1") == note
+        instance = (await reopened.snapshot()).instance_id
+        cutoff = datetime.now(UTC) + timedelta(minutes=1)
+        while await restored.purge_standalone(instance, finished_before=cutoff, max_rows=1):
+            pass
+        assert await reopened.input_observation(by=by, source="checks", event_id="e1") == TaskInputObservation(event, None, False)
+        await restored.delete_thread("room")
+        with pytest.raises(ThreadDeletedError):
+            await reopened.input_observation(by=by, source="checks", event_id="e1")
     model.assert_done()
 
 

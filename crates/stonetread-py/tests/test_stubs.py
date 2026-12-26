@@ -30,7 +30,7 @@ def test_callables_keep_their_signatures_and_invalid_hooks_are_rejected(tmp_path
     program.write_text(
         "from typing import assert_type\n"
         "from stonetread import Agent, Answer, Approval, Author, PendingQuestion, PermissionInfo, ResponseStream, Runtime, Skill, tool\n"
-        "from stonetread import CallOrigin, Subagent, TaskInputReceipt, TaskToolOutcome, ToolContext, agui_interrupt\n"
+        "from stonetread import CallOrigin, Subagent, TaskInputObservation, TaskInputReceipt, TaskToolOutcome, ToolContext, agui_interrupt\n"
         "def view(q: PendingQuestion, by: Author) -> bool:\n"
         "    assert_type(q.origin, CallOrigin)\n"
         "    assert_type(q.origin.is_delegated, bool)\n"
@@ -54,6 +54,9 @@ def test_callables_keep_their_signatures_and_invalid_hooks_are_rejected(tmp_path
         "    assert_type(await t.deliver_event(by='u', source='s', event_id='e', reference='r'), TaskInputReceipt)\n"
         "    assert_type(await t.input_receipt(by='u', source='s', event_id='e'), TaskInputReceipt | None)\n"
         "    assert_type(await t.input_receipt(by='u', message_id='m'), TaskInputReceipt | None)\n"
+        "    assert_type(await t.input_observation(by='u', message_id='m'), TaskInputObservation | None)\n"
+        "    assert_type(await t.input_observation(by='u', source='s', event_id='e'), TaskInputObservation | None)\n"
+        "    await t.input_observation(by='u', event_id='e')  # type: ignore[call-overload]\n"
         "    await t.input_receipt(by='u', source='s', event_id='e', message_id=None)\n"
         "    await t.input_receipt(by='u', source=None, event_id=None, message_id='m')\n"
         "    await t.input_receipt(by='u', source='s')  # type: ignore[call-overload]\n"

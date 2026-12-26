@@ -15,6 +15,7 @@ fn key() -> TaskInputKey {
 
 async fn assert_inaccessible(task: &TaskHandle, by: &Author) {
     assert!(task.input_receipt(by, key()).await.is_err());
+    assert!(task.input_observation(by, key()).await.is_err());
     assert!(task.deliver_event(by, event("report_1")).await.is_err());
 }
 
@@ -28,7 +29,7 @@ async fn concurrent_delivery(first: Shared, second: Shared, clock: ClockOffset) 
         ],
     );
     let policy = Collaboration::new().max_messages(2);
-    let one = host(first, &clock, &model, policy.clone()).await;
+    let one = host(first.clone(), &clock, &model, policy.clone()).await;
     let two = host(second, &clock, &model, policy).await;
     let thread = ThreadId::generate();
     let by = author();
@@ -36,6 +37,7 @@ async fn concurrent_delivery(first: Shared, second: Shared, clock: ClockOffset) 
     pause.entered().await;
     let b = two.task_handle(&thread, a.id()).await.unwrap();
     assert_eq!(b.input_receipt(&by, key()).await.unwrap(), None);
+    assert_eq!(b.input_observation(&by, key()).await.unwrap(), None);
     assert_inaccessible(&b, &Author::user("pat")).await;
     let (x, y) = tokio::join!(
         a.deliver_event(&by, event("report_1")),
@@ -43,6 +45,16 @@ async fn concurrent_delivery(first: Shared, second: Shared, clock: ClockOffset) 
     );
     let queued = x.unwrap();
     assert_eq!(queued, y.unwrap());
+    let pending = b.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(pending.receipt, queued);
+    assert_eq!(
+        serde_json::to_value(&queued).unwrap(),
+        serde_json::json!({
+            "status":"queued", "seq":1, "run_id":null,
+        })
+    );
+    assert_eq!(pending.run_status, None);
+    assert!(!pending.has_output);
     assert_eq!(
         (queued.status, queued.seq, queued.run_id),
         (TaskInputStatus::Queued, Some(1), None)
@@ -71,6 +83,12 @@ async fn concurrent_delivery(first: Shared, second: Shared, clock: ClockOffset) 
         (saved.status, saved.seq),
         (TaskInputStatus::Scheduled, Some(1))
     );
+    let observed = b.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(observed.receipt, saved);
+    assert_eq!(observed.run_status, Some(RunStatus::Succeeded));
+    assert!(observed.has_output);
+    let json = serde_json::to_string(&observed).unwrap();
+    assert!(!json.contains("report_1") && !json.contains("Reviewed"));
     assert_eq!(
         b.deliver_event(&by, event("report_1")).await.unwrap(),
         saved
@@ -94,12 +112,22 @@ async fn concurrent_delivery(first: Shared, second: Shared, clock: ClockOffset) 
     assert_eq!(input.matches("report_1").count(), 1);
     assert_eq!(input.matches("Check the date.").count(), 1);
     assert!(input.contains("\"kind\":\"event\""), "{input}");
+    assert_inaccessible(&a, &Author::user("pat")).await;
+    check_private_reads(&first, &one, &two, &b).await;
+    one.shutdown().await;
+    two.shutdown().await;
+    model.assert_done();
+}
+
+async fn check_private_reads(store: &Shared, one: &Runtime, two: &Runtime, task: &TaskHandle) {
+    let thread = task.thread_id();
+    let by = author();
     assert_eq!(
-        one.stored_messages(&thread).await.unwrap(),
+        one.stored_messages(thread).await.unwrap(),
         Vec::<StoredMessage>::new()
     );
     let mut public = two
-        .subscribe(&thread, Subscribe::beginning().until_idle())
+        .subscribe(thread, Subscribe::beginning().until_idle())
         .await
         .unwrap();
     while let Some(frame) = public.next().await {
@@ -107,14 +135,19 @@ async fn concurrent_delivery(first: Shared, second: Shared, clock: ClockOffset) 
         let text = frame.text();
         assert!(!text.contains("report_1") && !text.contains("Check the date."));
     }
-    assert_inaccessible(&a, &Author::user("pat")).await;
-    one.archive_thread(&thread).await.unwrap();
-    assert_inaccessible(&b, &by).await;
-    one.delete_thread(&thread).await.unwrap();
-    assert_inaccessible(&b, &by).await;
-    one.shutdown().await;
-    two.shutdown().await;
-    model.assert_done();
+    one.archive_thread(thread).await.unwrap();
+    assert_inaccessible(task, &by).await;
+    // A deletion marker hides the receipt even while all private rows still exist.
+    store
+        .delete_thread(&ExecutionScope::from(thread), &|_| vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        task.input_observation(&by, key()).await.unwrap_err().code(),
+        ErrorCode::ThreadDeleted
+    );
+    one.delete_thread(thread).await.unwrap();
+    assert_inaccessible(task, &by).await;
 }
 
 #[tokio::test]
@@ -243,6 +276,10 @@ async fn reserved_input_survives_takeover(store: Shared, clock: ClockOffset) {
     );
     let done = task.wait().await.unwrap();
     assert_eq!(done.result.as_deref(), Some("Recovered"));
+    let observed = task.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(observed.receipt, scheduled);
+    assert_eq!(observed.run_status, Some(RunStatus::Succeeded));
+    assert!(observed.has_output);
     let usage = other.task_usage(&thread, &id, &by).await.unwrap();
     assert_eq!(usage.run_ids.len(), 2);
     assert_eq!(usage.run_ids.get(1), scheduled.run_id.as_ref());
@@ -262,7 +299,11 @@ async fn reservation_uses_the_first_eligible_turn(store: Shared, clock: ClockOff
         "lead",
         [
             wait("any").pause_after(0, first.clone()),
-            wait("any"),
+            // Nonempty text accompanying a tool call is still an intermediate step.
+            Reply::text("Waiting again.").and_call(
+                "wait_agent",
+                serde_json::json!({"tasks":[],"mode":"any","timeout_ms":90_000}),
+            ),
             Reply::text("Done."),
         ],
     );
@@ -289,6 +330,18 @@ async fn reservation_uses_the_first_eligible_turn(store: Shared, clock: ClockOff
     assert_ne!(saved.run_id, next.run_id);
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
     assert_eq!(task.deliver_event(&by, first_event).await.unwrap(), saved);
+    // The first reservation only asked the scheduler to wait. The later answer
+    // does not supply output for this earlier turn, even with the same event ID.
+    let earlier = task.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(earlier.receipt, saved);
+    assert!(!earlier.has_output);
+    let later = task
+        .input_observation(&by, TaskInputKey::event("other", "e1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(later.receipt, next);
+    assert!(later.has_output);
     assert!(
         task.deliver_event(&by, TaskEvent::new("other", "e2", "three").unwrap())
             .await
@@ -361,7 +414,149 @@ async fn waiting_for_an_event_releases_the_only_slot(store: Shared, clock: Clock
     model.assert_done();
 }
 
+async fn cancellation_never_promotes_a_receipt_to_output(store: Shared, clock: ClockOffset) {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new().script(
+        "lead",
+        [
+            wait("any"),
+            Reply::text("Unfinished").pause_after(0, pause.clone()),
+        ],
+    );
+    let rt = host(store, &clock, &model, Collaboration::new()).await;
+    let task = start(&rt, &ThreadId::generate()).await;
+    waiting(&task).await;
+    let by = author();
+    let scheduled = task.deliver_event(&by, event("report")).await.unwrap();
+    pause.entered().await;
+    let observed = task.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(observed.receipt, scheduled);
+    assert_eq!(observed.run_status, Some(RunStatus::Running));
+    assert!(!observed.has_output);
+    task.steer(&by, "note", "Still waiting").await.unwrap();
+    task.cancel().await.unwrap();
+    pause.release();
+    assert_eq!(task.wait().await.unwrap().status, TaskStatus::Cancelled);
+    let unused = task
+        .input_observation(&by, TaskInputKey::steer("note"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unused.receipt.status, TaskInputStatus::ClosedUnused);
+    assert_eq!(unused.run_status, None);
+    assert!(!unused.has_output);
+    support::wait_until("the cancelled turn to close", || async {
+        task.input_observation(&by, key())
+            .await
+            .unwrap()
+            .unwrap()
+            .run_status
+            == Some(RunStatus::Cancelled)
+    })
+    .await;
+    let closed = task.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(closed.receipt, scheduled);
+    assert!(!closed.has_output);
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+async fn receipt_survives_run_cleanup_but_not_conversation_deletion(
+    store: Shared,
+    clock: ClockOffset,
+) {
+    let model = ScriptedProvider::new().script("lead", [wait("any"), Reply::text("Done.")]);
+    let rt = host(store.clone(), &clock, &model, Collaboration::new()).await;
+    let by = author();
+    let thread = ThreadId::generate();
+    let task = start(&rt, &thread).await;
+    waiting(&task).await;
+    task.steer(&by, "note", "Private change").await.unwrap();
+    let done = task.wait().await.unwrap();
+    let key = || TaskInputKey::steer("note");
+    let before = task.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(before.run_status, Some(RunStatus::Succeeded));
+    assert!(before.has_output);
+    let instance = RunId::from(done.instance_id);
+    let cutoff = store.now().await.unwrap() + time::Duration::SECOND;
+    while rt.purge_standalone(&instance, cutoff, 1).await.unwrap() {}
+    let after = task.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(after.receipt, before.receipt);
+    assert_eq!(after.run_status, None);
+    assert!(!after.has_output);
+    rt.delete_thread(&thread).await.unwrap();
+    let error = task.input_observation(&by, key()).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ThreadDeleted);
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+async fn an_approval_continuation_does_not_supply_an_earlier_answer(
+    store: Shared,
+    clock: ClockOffset,
+) {
+    let model = ScriptedProvider::new().script(
+        "lead",
+        [
+            wait("any"),
+            Reply::call("lookup", serde_json::json!({})),
+            Reply::text("A later answer."),
+        ],
+    );
+    let lookup = Tool::builder("lookup")
+        .description("Read a report.")
+        .function(|_, _| async { Ok::<_, ToolError>("Found.") })
+        .approval();
+    let rt = Runtime::builder()
+        .store(store)
+        .clock(clock)
+        .delegated_approvals(true)
+        .model_provider(model.clone())
+        .agent(
+            Agent::builder("lead")
+                .model("scripted:lead")
+                .collaboration(Collaboration::new())
+                .tool(lookup)
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let thread = ThreadId::generate();
+    let by = author();
+    let task = start(&rt, &thread).await;
+    waiting(&task).await;
+    let receipt = task.deliver_event(&by, event("original")).await.unwrap();
+    let question = task
+        .wait_for_questions(&by)
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    assert_eq!(receipt.run_id.as_ref(), Some(&question.run_id));
+    let interrupted = task.input_observation(&by, key()).await.unwrap().unwrap();
+    assert_eq!(interrupted.run_status, Some(RunStatus::Interrupted));
+    assert!(!interrupted.has_output);
+    rt.answer(&thread, [Answer::approve(&question.id)], &by)
+        .await
+        .unwrap();
+    assert_eq!(
+        task.wait().await.unwrap().result.as_deref(),
+        Some("A later answer.")
+    );
+    assert_eq!(
+        task.input_observation(&by, key()).await.unwrap().unwrap(),
+        interrupted
+    );
+    rt.shutdown().await;
+    model.assert_done();
+}
+
 on_both_stores!(
+    an_approval_continuation_does_not_supply_an_earlier_answer,
+    cancellation_never_promotes_a_receipt_to_output,
+    receipt_survives_run_cleanup_but_not_conversation_deletion,
     waiting_for_an_event_releases_the_only_slot,
     an_event_honors_an_all_wait,
     reserved_input_survives_takeover,

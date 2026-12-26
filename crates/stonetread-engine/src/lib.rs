@@ -42,8 +42,8 @@ mod summarizer;
 mod takeover;
 mod team;
 pub use team::{
-    TaskEvent, TaskHandle, TaskInputKey, TaskInputReceipt, TaskInputStatus, TaskLeadPolicyFn,
-    TaskOptions, TaskSnapshot, TaskStatus, TaskToolOutcome, ToolOutcomeReason,
+    TaskEvent, TaskHandle, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
+    TaskLeadPolicyFn, TaskOptions, TaskSnapshot, TaskStatus, TaskToolOutcome, ToolOutcomeReason,
 };
 #[cfg(feature = "testing")]
 mod testing;

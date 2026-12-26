@@ -1007,6 +1007,7 @@ pub struct RunStart {
     requested_by: Option<Author>,
     attempt: u32,
     subagent_parent: Option<SubagentParent>,
+    team: Option<Arc<crate::TeamLink>>,
 }
 
 impl RunStart {
@@ -1039,6 +1040,7 @@ impl RunStart {
             attempt,
             restored_model: None,
             subagent_parent: None,
+            team: None,
         }
     }
 
@@ -1052,6 +1054,22 @@ impl RunStart {
     #[must_use]
     pub fn with_restored_model(mut self, model: Option<&str>) -> Self {
         self.restored_model = model.map(Arc::from);
+        self
+    }
+
+    /// The scheduler's task link when preparing one turn of a team task.
+    /// The thread, root task, target task and instance are independent of
+    /// model input. Ordinary conversations and unrelated standalone runs have
+    /// no link. Applications still check the requester and current permissions.
+    #[must_use]
+    pub fn team(&self) -> Option<&crate::TeamLink> {
+        self.team.as_deref()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_team(mut self, team: Option<crate::TeamLink>) -> Self {
+        self.team = team.map(Arc::new);
         self
     }
 

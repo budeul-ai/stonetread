@@ -312,7 +312,7 @@ async def test_connectors_and_custom_source() -> None:
         assert calls == ["github", "github"]
 
     # A custom resolver can also assemble the catalog outside a running Runtime.
-    from stonetread import Author, RunRef, SubagentParent
+    from stonetread import Author, RunRef, SubagentParent, TeamLink
 
     parent = SubagentParent(RunRef("t", "parent"), "c1", "c1", "task")
     start = RunStart(
@@ -343,6 +343,11 @@ async def test_connectors_and_custom_source() -> None:
     assert assembled.instructions[-1].text == "extra"
     assert seen[0].subagent_parent and seen[0].subagent_parent.run == parent.run
     assert seen[0].restored_model == "scripted:local"
+    assert seen[0].team is None
+    team = TeamLink("room", "root", "root.1", "root.1")
+    linked = RunStart(None, "turn", "devops", Author("me"), 1, root_run_id="root.1", team=team)
+    await custom.assemble(AgentSpec.from_yaml(BASE + "toolsets: [github]"), linked)
+    assert seen[-1].team == team and seen[-1].subagent_parent is None
 
 
 @pytest.mark.mysql

@@ -108,6 +108,29 @@ note = await task.input_receipt(by=owner, message_id="note-1")
 
 `input_receipt`는 키를 찾지 못하면 `None`을 돌려준다. `seq`는 팀 내 순번이고 `run_id`는 예약할 때 한 번 정한다. 원문과 참조는 조회 결과에서 빠진다. `watch_tasks`에는 모든 수신함 변화가 나타나지 않으므로 미결 키를 직접 조회한다. **실제 작업 성공과 외부 변경은 업무 결과에서 확인한다.**
 
+열람실에 자료 도착 알림을 보낸 뒤 방문 시간을 따로 보냈다고 하자. 현재 Task가 완료됐더라도 도착 알림을 처리한 실행은 대기만 했을 수 있다. 각 키에 대해 `input_observation`을 호출하면 `TaskInputObservation`에 원래 예약된 실행의 상태와 답변 유무가 담긴다.
+
+```rust
+let observed = task.input_observation(&owner, TaskInputKey::steer("note-1")).await?;
+if let Some(item) = observed {
+    assert!(!item.has_output || item.run_status == Some(RunStatus::Succeeded));
+}
+```
+
+```python
+observed = await task.input_observation(by=owner, message_id="note-1")
+if observed is not None:
+    assert not observed.has_output or observed.run_status == "succeeded"
+```
+
+- **`receipt`**에는 기존 수신 기록이 들어간다. 키가 없으면 관측값 전체가 `None`이다.
+- **`run_status`**는 수신 기록에 연결된 원래 Run의 상태다. 예약 전, 예약 직후 아직 실행 기록이 없을 때, 실행 이력을 정리한 뒤에는 `None`이다.
+- **`has_output`**은 그 Run이 성공했고 완전한 텍스트 답변이 남아 있을 때만 참이다. 도구 호출, 부분 응답, 승인 뒤 재개한 다른 Run의 답변은 세지 않는다. 여러 입력이 같은 Run에 배정될 수 있으므로 개별 지시의 반영이나 외부 변경 성공 여부는 앱이 따로 확인한다.
+
+호출자와 대화 접근 권한은 앱이 확인한다. SDK는 원래 요청자와 Task 소속을 검사한다. 보관하거나 삭제한 상위 대화에서는 기존 수신 기록 조회와 마찬가지로 접근이 거절된다. 사용자 정의 저장소에는 `Store::task_journal` 또는 이를 지원하는 `thread_usage`가 필요하다.
+
+[열람실 전체 예제](../../examples/handbook/src/bin/app-reading-room.rs)를 저장소 루트에서 `cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin app-reading-room`으로 실행할 수 있다.
+
 업그레이드 시 새 입력 추적을 사용하기 전에 모든 워커를 교체한다. 기존 팀의 지시 기록을 계속 읽을 수 있으며 새 SQL 표는 필요 없다. 구버전 워커가 진행 중인 팀을 다시 저장하면 새 수신 기록을 잃을 수 있다.
 
 ## 한 작업의 비공개 이벤트 읽기 {#task-events}
