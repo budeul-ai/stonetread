@@ -12,6 +12,10 @@ async fn assert_retained(rt: &Runtime, store: &Shared, instance: &RunId) {
     let cutoff = run.finished_at.unwrap() + time::Duration::SECOND;
     assert!(!rt.purge_standalone(instance, cutoff, 1024).await.unwrap());
     assert!(store.run(&first).await.unwrap().is_some());
+    let calls = store.model_calls(&first).await.unwrap();
+    assert!(!calls.is_empty(), "the task must have a model call");
+    assert_eq!(rt.prune_history(None, Some(cutoff), 1024).await.unwrap(), 0);
+    assert_eq!(store.model_calls(&first).await.unwrap().len(), calls.len());
 }
 
 async fn waiting_task_keeps_its_journal(store: Shared, clock: ClockOffset) {
@@ -55,6 +59,7 @@ async fn waiting_task_keeps_its_journal(store: Shared, clock: ClockOffset) {
     assert_eq!(completed.result.as_deref(), Some("Digest."));
     assert!(model_input(&model, "lead", 2).contains("Mail."));
     let cutoff = store.now().await.unwrap() + time::Duration::SECOND;
+    assert!(rt.prune_history(None, Some(cutoff), 1024).await.unwrap() > 0);
     for instance in [&lead, &mail] {
         while rt.purge_standalone(instance, cutoff, 1).await.unwrap() {}
         assert!(

@@ -429,7 +429,7 @@ run 종료를 커밋할 때 등록된 RunObserver마다 전달할 행을 만든�
 
 ### 만료된 승인과 종료된 모델 호출
 
-운영 앱이 `Runtime::prune_history(inactive_grants_before, completed_model_calls_before, max_rows)`를 호출하면 선택한 종류별 보존 기한을 적용한다. 생략한 종류는 그대로 두고 한 번에 삭제한 행 수를 돌려준다. 살아 있는 승인, 질문이나 도구 실행 감사 기록에 연결된 승인, 진행 중인 실행·열린 질문·미처리 도구·미전달 observer가 있는 범위의 모델 기록은 정리 대상에서 제외한다. run·사용량 합계·이벤트 순번은 계속 보존한다. 삭제된 scope의 tombstone은 ID와 순번을 영구 예약하는 계약이므로 이 API는 tombstone을 삭제하지 않는다.
+운영 앱이 `Runtime::prune_history(inactive_grants_before, completed_model_calls_before, max_rows)`를 호출하면 선택한 종류별 보존 기한을 적용한다. 생략한 종류는 그대로 두고 한 번에 삭제한 행 수를 돌려준다. 살아 있는 승인, 질문이나 도구 실행 감사 기록에 연결된 승인, 진행 중인 실행·열린 질문·미처리 도구·미전달 observer가 있는 범위의 모델 기록은 정리 대상에서 제외한다. 활성 팀의 Run도 보호한다. 마지막 Run이 끝났어도 이벤트를 기다리는 Task가 재개되면 압축을 포함한 모델 호출 수를 복원해야 한다. run·사용량 합계·이벤트 순번은 계속 보존한다. 삭제된 scope의 tombstone은 ID와 순번을 영구 예약하는 계약이므로 이 API는 tombstone을 삭제하지 않는다.
 
 ### 이벤트 지우기
 

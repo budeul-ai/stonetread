@@ -1,6 +1,6 @@
 //! Stopping, expiry, archiving and deleting: storage.md's rows 중지 and 만료, and "보관과 삭제".
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use stonetread_core::{
@@ -513,14 +513,27 @@ pub(super) fn purge_standalone(
 /// Whether a standalone operation still has work or a history newer than the cutoff.
 /// An active team can resume a waiting task or reuse a finished worker's journal.
 fn held(world: &World, rows: &super::state::ScopeRows, cutoff: UtcDateTime) -> bool {
+    unsettled(&world.teams, rows)
+        || rows
+            .runs
+            .iter()
+            .any(|row| row.run.finished_at.is_some_and(|at| at >= cutoff))
+}
+
+// A turn can be terminal while its task is waiting. Both retention paths
+// must preserve the model calls needed to reconstruct the next turn's limits.
+fn unsettled(
+    teams: &BTreeMap<String, stonetread_core::TeamRecord>,
+    rows: &super::state::ScopeRows,
+) -> bool {
     rows.runs.iter().any(|row| {
-        row.run.finished_at.is_none_or(|at| at >= cutoff)
+        row.run.finished_at.is_none()
             || row
                 .run
                 .request
                 .team
                 .as_ref()
-                .and_then(|link| world.teams.get(&link.root))
+                .and_then(|link| teams.get(&link.root))
                 .is_some_and(|team| team.active)
     }) || rows
         .questions
@@ -740,17 +753,7 @@ pub(super) fn prune_history(
                 break;
             }
             let rows = &scope.rows;
-            if rows.runs.iter().any(|row| row.run.finished_at.is_none())
-                || rows
-                    .questions
-                    .iter()
-                    .any(|q| q.question.status == QuestionStatus::Pending)
-                || rows
-                    .tool_calls
-                    .iter()
-                    .any(|c| !c.status.is_final() && c.result_seq.is_none())
-                || rows.outbox.iter().any(|o| o.abandoned_at.is_none())
-            {
+            if unsettled(&world.teams, rows) {
                 continue;
             }
             let old_runs: HashSet<_> = rows
