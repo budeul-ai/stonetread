@@ -49,6 +49,8 @@ def test_callables_keep_their_signatures_and_invalid_hooks_are_rejected(tmp_path
         "    assert_type(await t.deliver_event(by='u', source='s', event_id='e', reference='r'), TaskInputReceipt)\n"
         "    assert_type(await t.input_receipt(by='u', source='s', event_id='e'), TaskInputReceipt | None)\n"
         "    assert_type(await t.input_receipt(by='u', message_id='m'), TaskInputReceipt | None)\n"
+        "    await t.input_receipt(by='u', source='s', event_id='e', message_id=None)\n"
+        "    await t.input_receipt(by='u', source=None, event_id=None, message_id='m')\n"
         "    await t.input_receipt(by='u', source='s')  # type: ignore[call-overload]\n"
         "    await t.input_receipt(by='u', source='s', event_id='e', message_id='m')  # type: ignore[call-overload]\n"
         "    assert_type(await t.tool_outcomes(by='u'), list[TaskToolOutcome])\n"
