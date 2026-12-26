@@ -3,6 +3,44 @@ use super::*;
 use stonetread_store::jobs::{DelayedJobs, Scheduled};
 use testing::TestDatabase;
 
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn returning_a_rejected_settlement_releases_the_parent_for_immediate_takeover() {
+    let Some(db) = TestDatabase::create("st_jobs_release").await else {
+        return;
+    };
+    let store: JobStore = db.store().jobs().into();
+    let routes = [request('a').route];
+    for id in 'a'..='p' {
+        let parent = request(id);
+        store.enqueue(std::slice::from_ref(&parent)).await.unwrap();
+        let first = store.claim(&routes).await.unwrap().unwrap();
+        db.clock().advance(parent.lease_time());
+        assert!(
+            !store
+                .settle(&first, &Settlement::Success(&[]))
+                .await
+                .unwrap()
+        );
+        let takeover = store
+            .claim(&routes)
+            .await
+            .unwrap()
+            .expect("stale writer still holds the row");
+        assert_eq!(takeover.request.id, parent.id);
+        assert_eq!(takeover.attempt, 2);
+        assert!(
+            store
+                .settle(&takeover, &Settlement::Success(&[]))
+                .await
+                .unwrap()
+        );
+    }
+}
+
 pub(super) async fn blocked<T>(
     db: &TestDatabase,
     id: &str,

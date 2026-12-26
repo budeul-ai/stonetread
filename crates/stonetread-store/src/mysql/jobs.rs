@@ -6,6 +6,7 @@ use stonetread_core::{Error, Result};
 
 use super::{Failure, MysqlStore, Res, store_failed, tx};
 use crate::jobs::{Batch, Claim, Commit, JobPoll, JobState, JobStatus, Pending, conflict};
+use crate::rules::later;
 
 /// Background jobs in the same database as a migrated `MysqlStore`.
 #[derive(Clone, Debug)]
@@ -76,7 +77,7 @@ async fn insert(
         // DATETIME(6) cannot represent fractions of a microsecond. Never round down.
         let micros = u64::try_from(delay.as_nanos().div_ceil(1_000))
             .map_err(|_| Error::invalid_argument("job delay exceeds storage clock range"))?;
-        let due = tx::later(now, Duration::from_micros(micros));
+        let due = later(now, Duration::from_micros(micros));
         sqlx::query("UPDATE st_jobs SET due_at=? WHERE id=?")
             .bind(time::OffsetDateTime::from(due))
             .bind(id)
@@ -229,16 +230,21 @@ impl MysqlJobs {
                 .fetch_optional(&mut *tx)
                 .await?;
         if locked.is_none() || !self.lease_active(&mut tx, claim).await? {
+            // A dropped transaction only queues its rollback. A peer using
+            // SKIP LOCKED must be able to claim this expired job on return.
+            tx.rollback().await?;
             return Ok(false);
         }
         let now = match insert(&mut tx, children, &self.0.clock).await {
             Ok(now) => now,
             Err(error) => {
                 // A conflicting insert may itself have waited past expiry.
-                if matches!(error, Failure::Contract(_))
-                    && !self.lease_active(&mut tx, claim).await?
-                {
-                    return Ok(false);
+                if matches!(error, Failure::Contract(_)) {
+                    let active = self.lease_active(&mut tx, claim).await?;
+                    tx.rollback().await?;
+                    if !active {
+                        return Ok(false);
+                    }
                 }
                 return Err(error);
             }
@@ -257,13 +263,14 @@ impl MysqlJobs {
                 .is_terminal()
                 .then_some(time::OffsetDateTime::from(now)),
         )
-        .bind(delay.map(|d| time::OffsetDateTime::from(tx::later(now, d))))
+        .bind(delay.map(|d| time::OffsetDateTime::from(later(now, d))))
         .bind(&claim.request.id)
         .bind(&claim.token)
         .bind(offset)
         .execute(&mut *tx)
         .await?;
         if changed.rows_affected() != 1 {
+            tx.rollback().await?;
             return Ok(false);
         }
         tx.commit().await?;
@@ -311,6 +318,7 @@ impl MysqlJobs {
         .fetch_optional(&mut *tx)
         .await?;
         if locked.is_none() {
+            tx.rollback().await?;
             return Ok(false);
         }
         let changed = sqlx::query("UPDATE st_jobs SET state='cancelled', payload=NULL,
