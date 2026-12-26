@@ -56,7 +56,11 @@ __all__ = [
     "StoredMessage",
     "SubagentParent",
     "SubagentRun",
+    "TaskDecision",
     "TaskInputReceipt",
+    "TaskNode",
+    "TaskObservation",
+    "TaskPlan",
     "TaskSnapshot",
     "TaskSource",
     "TaskToolOutcome",
@@ -351,6 +355,44 @@ class TaskSnapshot:
     def is_terminal(self) -> bool:
         """Whether this task is finished. Follow-up work receives a new task ID."""
         return self.status in ("completed", "cancelled", "expired", "failed")
+
+
+@dataclass(frozen=True, slots=True)
+class TaskNode:
+    """One independent task and its prerequisite node keys."""
+
+    node: str
+    after: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TaskObservation:
+    """Use reserved while admission or outcome is uncertain. Stop is a request."""
+
+    state: TaskStatus | TaskSnapshot | Literal["pending", "reserved", "skipped"] = field(repr=False)
+    available: bool = field(default=True, kw_only=True)
+    usable: bool = field(default=True, kw_only=True)
+    stop: bool = field(default=False, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TaskDecision:
+    """An action for the host, with no private task text."""
+
+    node: str
+    action: Literal["start", "wait", "cancel", "skip", "settled"]
+    status: TaskStatus | None
+    ready: bool
+    blocked_by: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskPlan:
+    """Actions in declaration order and confirmed state before applying them."""
+
+    steps: tuple[TaskDecision, ...]
+    active: int
+    settled: bool
 
 
 @dataclass(frozen=True, slots=True)
