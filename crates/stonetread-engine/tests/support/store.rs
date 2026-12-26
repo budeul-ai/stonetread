@@ -981,6 +981,20 @@ impl Store for TestStore {
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
         Box::pin(self.call("runs", vec![], vec![], 0, self.inner.runs(query)))
     }
+    fn task_journal<'a>(
+        &'a self,
+        thread: &'a ThreadId,
+        task_id: &'a str,
+        by: &'a Author,
+    ) -> StoreFuture<'a, Option<stonetread_core::store::TaskJournal>> {
+        Box::pin(self.call(
+            "task_journal",
+            vec![],
+            vec![],
+            0,
+            self.inner.task_journal(thread, task_id, by),
+        ))
+    }
     fn first_continuation<'a>(
         &'a self,
         scope: &'a ExecutionScope,

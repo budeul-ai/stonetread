@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt};
 use stonetread_core::{
-    AgentKey, AllowedBy, Author, Error, ErrorCode, ExecutionScope, Message, MessageQuery,
-    QuestionId, QuestionKind, QuestionQuery, QuestionStatus, Result, Role, RunId, RunRecord,
-    RunRef, RunStatus, RunsOn, Store, StoredMessage, TeamLink, ToolCallId, ToolCallQuery,
-    ToolCallRecord, ToolCallStatus, ToolEffect,
+    AgentKey, AllowedBy, Author, Error, ExecutionScope, Message, MessageQuery, QuestionId,
+    QuestionKind, QuestionQuery, QuestionStatus, Result, Role, RunId, RunRecord, RunRef, RunStatus,
+    RunsOn, Store, StoredMessage, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord,
+    ToolCallStatus, ToolEffect,
 };
 
 /// A single call as recorded on the originating run. No arguments, account
@@ -77,15 +77,15 @@ impl RunHandle {
     pub async fn tool_call(&self, id: &ToolCallId) -> Result<Option<RunToolOutcome>> {
         let store = self.inner.store.as_ref();
         let run = self.run_ref();
-        let Some(row) = source_run(store, &run).await? else {
+        let Some(row) = crate::visibility::find_run(store, &run).await? else {
             return Ok(None);
         };
-        let Some(call) = lookup(store, &run, id).await? else {
-            return Ok(None);
+        let meta = match lookup(store, &run, id).await? {
+            Some(call) => Some(metadata(store, &row, &call).await?),
+            None => None,
         };
-        let meta = metadata(store, &row, &call).await?;
-        ensure_live(store, &row).await?;
-        Ok(Some(meta))
+        crate::visibility::ensure_run(store, &row).await?;
+        Ok(meta)
     }
 
     /// Explicitly read the original invocation and its successful response.
@@ -148,43 +148,6 @@ pub(crate) async fn task_result(
         None,
     )
     .await
-}
-
-async fn ensure_live(store: &dyn Store, run: &RunRecord) -> Result<()> {
-    // Store::thread is limited to named conversations. thread_heads also
-    // covers the private journal of a task or a standalone run.
-    let mut scopes = vec![run.scope.clone()];
-    if let Some(link) = &run.request.team {
-        scopes.push(ExecutionScope::from(&link.thread));
-    }
-    if let Some(parent) = &run.request.subagent_parent {
-        scopes.push(parent.scope().clone());
-    }
-    let heads = store.thread_heads(&scopes).await?;
-    if !scopes.iter().all(|scope| {
-        heads
-            .iter()
-            .any(|head| head.scope == *scope && head.deleted_at.is_none())
-    }) {
-        return Err(Error::new(
-            ErrorCode::ThreadDeleted,
-            "the execution journal was deleted",
-        ));
-    }
-    Ok(())
-}
-
-async fn source_run(store: &dyn Store, run: &RunRef) -> Result<Option<RunRecord>> {
-    run.scope.validate()?;
-    run.run_id.validate()?;
-    let row = store
-        .run(run)
-        .await?
-        .filter(|r| r.scope == run.scope && r.run_id == run.run_id);
-    if let Some(row) = &row {
-        ensure_live(store, row).await?;
-    }
-    Ok(row)
 }
 
 async fn lookup(
@@ -419,7 +382,7 @@ async fn resolve(
     if let Some(by) = by {
         by.validate()?;
     }
-    let Some(origin) = source_run(store, run).await? else {
+    let Some(origin) = crate::visibility::find_run(store, run).await? else {
         return Ok(None);
     };
     if origin.requested_by.as_ref() != by {
@@ -430,6 +393,30 @@ async fn resolve(
     if task.is_some_and(|(link, _)| origin.request.team.as_ref() != Some(link)) {
         return Ok(None);
     }
+    // The payload or its source may disappear between reads. Do not
+    // misreport a deleted conversation as a missing or changed result.
+    let result = read_result(
+        store,
+        &origin,
+        id,
+        by,
+        task.map(|(_, entry)| entry),
+        expected,
+    )
+    .await;
+    crate::visibility::ensure_run(store, &origin).await?;
+    result
+}
+
+async fn read_result(
+    store: &dyn Store,
+    origin: &RunRecord,
+    id: &ToolCallId,
+    by: Option<&Author>,
+    task: Option<&TaskToolOutcome>,
+    expected: Option<&ToolResultRef>,
+) -> Result<Option<VerifiedToolResult>> {
+    let run = &origin.run_ref();
     let journal = if let Some(link) = &origin.request.team {
         let Some(owner) = by else { return Ok(None) };
         let Some(journal) = store.task_journal(&link.thread, &link.task, owner).await? else {
@@ -461,11 +448,11 @@ async fn resolve(
     {
         return Ok(None);
     }
-    let meta = metadata(store, &origin, &call).await?;
-    if meta.reason.is_some() || task.is_some_and(|(_, outcome)| !matches_outcome(&meta, outcome)) {
+    let meta = metadata(store, origin, &call).await?;
+    if meta.reason.is_some() || task.is_some_and(|outcome| !matches_outcome(&meta, outcome)) {
         return Ok(None);
     }
-    if call.runs_on == RunsOn::Client && !client_answer(store, &origin, &call).await? {
+    if call.runs_on == RunsOn::Client && !client_answer(store, origin, &call).await? {
         return Ok(None);
     }
     let Some(source) = message(store, &run.scope, call.message_seq, Role::Assistant)
@@ -476,14 +463,14 @@ async fn resolve(
     };
     let Some(reply) = message(store, &run.scope, seq, Role::Tool)
         .await?
-        .filter(|reply| matches_reply(&origin, &call, reply))
+        .filter(|reply| matches_reply(origin, &call, reply))
     else {
         return Ok(None);
     };
     let result_run_status = if let Some(result) = &reply.run_id {
         let Some(status) = result_status(
             store,
-            &origin,
+            origin,
             result,
             journal.as_ref().map(|j| j.run_ids.as_slice()),
         )
@@ -495,11 +482,10 @@ async fn resolve(
     } else {
         None
     };
-    let reference = reference(&meta, &origin, &call, &source.message, &reply)?;
+    let reference = reference(&meta, origin, &call, &source.message, &reply)?;
     if expected.is_some_and(|saved| *saved != reference) {
         return Ok(None);
     }
-    ensure_live(store, &origin).await?;
     Ok(Some(VerifiedToolResult {
         reference,
         call: meta,

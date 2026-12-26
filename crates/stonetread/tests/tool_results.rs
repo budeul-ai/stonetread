@@ -10,13 +10,14 @@ use std::{
 };
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, ScriptedToolset};
-use stonetread::{Role, RunsOn, ToolCallStatus};
+use stonetread::{IntoStore, Role, RunsOn, ToolCallStatus};
+use stonetread_store::testing::TestDatabase;
 
 const INPUT: &str = "reader-private-5032";
 const OUTPUT: &str = "shelf-private-6073";
 
 fn host(
-    store: &MemoryStore,
+    store: &(impl IntoStore + Clone),
     model: &ScriptedProvider,
     calls: &Arc<AtomicUsize>,
 ) -> stonetread::RuntimeBuilder {
@@ -57,6 +58,22 @@ fn assert_redacted(data: &str) {
 #[tokio::test]
 async fn task_results_follow_approval_and_survive_restart() -> anyhow::Result<()> {
     let store = MemoryStore::new();
+    restart(&store, &store).await
+}
+
+#[tokio::test]
+#[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+async fn mysql_tool_result_revision_survives_a_new_pool_and_runtime() -> anyhow::Result<()> {
+    let Some(db) = TestDatabase::create("st_tool_revision").await else {
+        return Ok(());
+    };
+    restart(&db.store(), &db.second_store().await).await
+}
+
+async fn restart(
+    store: &(impl IntoStore + Clone),
+    reopened: &(impl IntoStore + Clone),
+) -> anyhow::Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let model = ScriptedProvider::new()
         .then(
@@ -64,7 +81,7 @@ async fn task_results_follow_approval_and_survive_restart() -> anyhow::Result<()
                 .and_call("hold", json!({"reader":"other"})),
         )
         .then_text("Ready");
-    let rt = host(&store, &model, &calls).build().await?;
+    let rt = host(store, &model, &calls).build().await?;
     let thread = ThreadId::generate();
     let owner = Author::user("desk-user");
     let task = rt
@@ -134,7 +151,7 @@ async fn task_results_follow_approval_and_survive_restart() -> anyhow::Result<()
     drop(rt);
     drop(task);
 
-    let restored = host(&store, &model, &calls).build().await?;
+    let restored = host(reopened, &model, &calls).build().await?;
     check_recovered(&restored, &thread, &id, &owner, yes, &encoded).await?;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     restored.shutdown().await;
@@ -176,6 +193,18 @@ async fn check_recovered(
     );
     let again = restored.task_handle(thread, id).await?;
     assert_eq!(again.tool_result(owner, yes).await?.unwrap().reference, old);
+    restored.archive_thread(thread).await?;
+    assert_eq!(
+        old.resolve(&original, Some(owner))
+            .await?
+            .unwrap()
+            .reference,
+        old
+    );
+    let stranger = Author::user("another-reader");
+    assert!(old.resolve(&original, Some(&stranger)).await.is_err());
+    assert!(again.tool_result(&stranger, yes).await.is_err());
+    assert!(again.tool_outcomes(&stranger).await.is_err());
     let meta = original.tool_call(&yes.tool_call_id).await?.unwrap();
     assert_eq!(meta, exact.call);
     assert_redacted(&serde_json::to_string(&meta)?);
@@ -195,6 +224,12 @@ async fn check_recovered(
         let changed: ToolResultRef = serde_json::from_value(value)?;
         assert!(changed.resolve(&original, Some(owner)).await?.is_none());
     }
+    restored.delete_thread(thread).await?;
+    assert!(!matches!(
+        old.resolve(&original, Some(owner)).await,
+        Ok(Some(_))
+    ));
+    assert!(original.relations().await.is_err());
     Ok(())
 }
 

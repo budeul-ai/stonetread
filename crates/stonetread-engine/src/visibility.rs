@@ -25,27 +25,41 @@ pub async fn ensure_thread(store: &dyn Store, thread: &ThreadId) -> Result<()> {
     Ok(())
 }
 
-/// Only persisted links connect a private run to a conversation. An independent
-/// operation may share its textual ID with an unrelated deleted thread.
-pub async fn ensure_run(store: &dyn Store, run: &RunRecord) -> Result<()> {
-    let thread = run
-        .scope
+// A private journal is attached only through its persisted task or
+// delegation. An unrelated conversation can have the same textual ID.
+pub(crate) fn run_thread(run: &RunRecord) -> Option<&ThreadId> {
+    run.scope
         .conversation_id()
         .or_else(|| run.request.team.as_ref().map(|link| &link.thread))
-        .or_else(|| run.request.subagent_parent.as_ref()?.conversation_id());
-    if let Some(thread) = thread {
+        .or_else(|| run.request.subagent_parent.as_ref()?.conversation_id())
+}
+
+/// Recheck the owning conversation after assembling a result, including
+/// when the run itself comes from a private execution scope.
+pub async fn ensure_run(store: &dyn Store, run: &RunRecord) -> Result<()> {
+    if let Some(thread) = run_thread(run) {
         ensure_thread(store, thread).await?;
     }
     Ok(())
 }
 
-pub(crate) async fn read_run(store: &dyn Store, run: &RunRef) -> Result<RunRecord> {
-    let record = store
-        .run(run)
-        .await?
-        .ok_or_else(|| Error::run_not_found(&run.scope, &run.run_id))?;
+pub(crate) async fn find_run(store: &dyn Store, run: &RunRef) -> Result<Option<RunRecord>> {
+    run.scope.validate()?;
+    run.run_id.validate()?;
+    let Some(record) = store.run(run).await? else {
+        return Ok(None);
+    };
+    if record.scope != run.scope || record.run_id != run.run_id {
+        return Err(Error::store("unexpected run identity"));
+    }
     ensure_run(store, &record).await?;
-    Ok(record)
+    Ok(Some(record))
+}
+
+pub(crate) async fn read_run(store: &dyn Store, run: &RunRef) -> Result<RunRecord> {
+    find_run(store, run)
+        .await?
+        .ok_or_else(|| Error::run_not_found(&run.scope, &run.run_id))
 }
 
 impl crate::engine::Inner {

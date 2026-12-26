@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 from stonetread import (
     Agent, Answer, ClientToolResult, Collaboration, DispatchPlan, InvalidArgumentError,
-    MemoryStore, Message, Runtime, ToolOutcomeUnknown, tool,
+    MemoryStore, Message, RunNotFoundError, Runtime, ThreadDeletedError, ToolOutcomeUnknown, tool,
 )
 from stonetread.testing import Call, Reply, ScriptedProvider, Text
 
@@ -64,6 +64,7 @@ async def test_task_results_follow_approval_and_survive_restart() -> None:
     async with asyncio.timeout(30), host() as rt:
         ref = pointer.run
         original = await rt.run_handle(ref.thread_id, ref.run_id, root_run_id=ref.root_run_id)
+        await rt.archive_thread("library")
         saved = await pointer.resolve(original, by=owner)
         assert saved and saved.content == "private-bin"
         assert saved.call == await original.tool_call(pointer.tool_call_id)
@@ -71,6 +72,11 @@ async def test_task_results_follow_approval_and_survive_restart() -> None:
         links = await original.relations()
         assert links.ancestors(pointer.result_run_id) == [pointer.result_run_id, ref.run_id]
         assert set(links.downstream([ref.run_id])) == {pointer.result_run_id, ref.run_id}
+        with pytest.raises(InvalidArgumentError):
+            await pointer.resolve(original, by="user:other")
+        await rt.delete_thread("library")
+        with pytest.raises((RunNotFoundError, ThreadDeletedError)):
+            await original.relations()
         assert staged == ["private-copy"]
     model.assert_done()
 

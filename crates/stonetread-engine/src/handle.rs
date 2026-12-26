@@ -73,7 +73,9 @@ impl RunHandle {
 
     /// Continuations and dispatch membership in this handle's scope.
     pub async fn relations(&self) -> Result<crate::RunRelations> {
-        crate::RunRelations::load(self.inner.store.as_ref(), &self.scope).await
+        let links = crate::RunRelations::load(self.inner.store.as_ref(), &self.scope).await?;
+        links.require(&self.run_id)?;
+        Ok(links)
     }
 
     /// The run's status as the store has it now: `Merged` for a run another took (`wait`

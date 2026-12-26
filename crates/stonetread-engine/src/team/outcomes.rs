@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
-    Author, CallOrigin, Error, ErrorCode, ExecutionScope, MessageQuery, QuestionId, QuestionKind,
-    QuestionQuery, Result, Role, RunId, RunRef, Store, ToolCallId, ToolCallQuery, ToolCallRecord,
-    ToolCallStatus, ToolEffect,
+    Author, CallOrigin, ExecutionScope, MessageQuery, QuestionId, QuestionKind, QuestionQuery,
+    Result, Role, RunId, RunRef, Store, ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus,
+    ToolEffect,
 };
 
 use super::{TaskHandle, Team, decode, invalid, load, root_of};
@@ -127,6 +127,16 @@ impl TaskHandle {
     pub async fn tool_outcomes(&self, by: &Author) -> Result<Vec<TaskToolOutcome>> {
         let team = self.outcome_team(by).await?;
         let store = self.inner.store.as_ref();
+        crate::visibility::ensure_thread(store, &self.thread).await?;
+        // Purging a journal during the read can look like an unknown task.
+        // Check the retained tombstone before returning either answer.
+        let result = self.read_outcomes(&team, by).await;
+        crate::visibility::ensure_thread(store, &self.thread).await?;
+        result
+    }
+
+    async fn read_outcomes(&self, team: &Team, by: &Author) -> Result<Vec<TaskToolOutcome>> {
+        let store = self.inner.store.as_ref();
         let mut entries = Vec::new();
         let mut pending = vec![self.id.clone()];
         while let Some(id) = pending.pop() {
@@ -171,14 +181,6 @@ impl TaskHandle {
                 }
             }
             pending.extend(team.children(&id));
-        }
-        // The conversation may have been deleted during a long read.
-        if store
-            .thread(&ExecutionScope::from(&self.thread))
-            .await?
-            .is_none_or(|row| row.deleted_at.is_some())
-        {
-            return Err(Error::new(ErrorCode::ThreadDeleted, "thread was deleted"));
         }
         entries.sort_unstable_by(|(ta, a), (tb, b)| {
             (ta, &a.run_id, &a.tool_call_id).cmp(&(tb, &b.run_id, &b.tool_call_id))

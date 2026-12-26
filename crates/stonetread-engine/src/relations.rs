@@ -2,9 +2,7 @@
 //! `starts_after` alone does not share either relation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use stonetread_core::{
-    Error, ErrorCode, ExecutionScope, MessageId, Result, RunId, RunQuery, Store,
-};
+use stonetread_core::{Error, ExecutionScope, MessageId, Result, RunId, RunQuery, Store};
 
 /// Read-only execution links in one named conversation or standalone journal.
 /// The caller authorizes access to the scope. Reload after the store advances.
@@ -29,13 +27,12 @@ impl RunRelations {
             dispatch: BTreeMap::new(),
             members: BTreeMap::new(),
         };
-        let mut scopes = BTreeSet::from([scope.clone()]);
+        // Keep the owner even if the private journal is purged during this
+        // read. Check each conversation once, after assembling the graph.
+        let mut threads = BTreeSet::from_iter(scope.conversation_id().cloned());
         for row in store.runs(&RunQuery::new(scope)).await? {
-            if let Some(link) = &row.request.team {
-                scopes.insert(ExecutionScope::from(&link.thread));
-            }
-            if let Some(parent) = &row.request.subagent_parent {
-                scopes.insert(parent.scope().clone());
+            if let Some(thread) = crate::visibility::run_thread(&row) {
+                threads.insert(thread.clone());
             }
             let id = row.run_id;
             if row.scope != *scope
@@ -58,15 +55,11 @@ impl RunRelations {
                 links.dispatch.insert(id, dispatch);
             }
         }
-        let scopes = scopes.into_iter().collect::<Vec<_>>();
-        let heads = store.thread_heads(&scopes).await?;
-        if heads.iter().any(|h| h.deleted_at.is_some())
-            || !links.previous.is_empty()
-                && scopes.iter().any(|s| !heads.iter().any(|h| h.scope == *s))
-        {
-            return Err(Error::new(ErrorCode::ThreadDeleted, "thread was deleted"));
+        let valid = links.validate();
+        for thread in threads {
+            crate::visibility::ensure_thread(store, &thread).await?;
         }
-        links.validate()?;
+        valid?;
         Ok(links)
     }
 
@@ -141,7 +134,7 @@ impl RunRelations {
         Ok(self.dispatch.get(run))
     }
 
-    fn require(&self, run: &RunId) -> Result<()> {
+    pub(crate) fn require(&self, run: &RunId) -> Result<()> {
         run.validate()?;
         if self.previous.contains_key(run) {
             Ok(())

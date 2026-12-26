@@ -253,6 +253,20 @@ async fn changed_approval(store: Arc<dyn Store>, peer: Arc<dyn Store>, remote: b
     assert_eq!(outcome.run_id, original.run_id);
     assert_eq!(outcome.effect, ToolEffect::ReadOnly);
     assert_eq!(outcome.status, ToolCallStatus::Denied);
+    assert!(
+        reopened
+            .tool_result(&user, &outcome)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reopened
+            .tool_result(&user, &original)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(counter.load(Ordering::SeqCst), 0);
     assert_eq!(first_set.calls().len() + second_set.calls().len(), 0);
     rt.shutdown().await;
