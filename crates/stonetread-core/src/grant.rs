@@ -13,11 +13,13 @@ use crate::error::{Error, Result};
 use crate::id::{AgentKey, Author, ExecutionScope, GrantId, MAX_ID_LEN, QuestionId, ThreadId};
 use crate::limits::{check_account, check_duration};
 
-/// Checks a grant key: the id rule, 1 to 128 printable ASCII characters without spaces
-/// (`st_grants.grant_key` is an ASCII column compared byte for byte). `INVALID_ARGUMENT`
-/// otherwise. The engine applies it to a key a gate offers.
+mod resource;
+
+/// Checks a grant key. Application keys are 1 to 128 printable ASCII characters
+/// without spaces. The runtime also accepts the opaque, versioned keys of
+/// [resource offers](crate::RememberOffer::for_resource).
 pub fn check_grant_key(key: &str) -> Result<()> {
-    if crate::limits::is_key(key, MAX_ID_LEN) {
+    if crate::limits::is_key(key, MAX_ID_LEN) || resource::lifetime(key).is_some() {
         Ok(())
     } else {
         let shown: String = key.chars().take(64).collect();
@@ -175,6 +177,11 @@ impl NewGrant {
             ));
         };
         check_grant_key(&self.key)?;
+        if resource::lifetime(&self.key).is_some() {
+            return Err(Error::invalid_argument(
+                "a resource grant requires an answer to its approval question",
+            ));
+        }
         if let Some(account) = &self.account {
             check_account(account)?;
         }

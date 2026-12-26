@@ -197,6 +197,7 @@ pub(crate) struct ApprovalContext {
     pub(crate) origin: stonetread_core::CallOrigin,
     pub(crate) ask: bool,
     pub(crate) reuse_thread_grants: bool,
+    pub(crate) resource_thread: Option<stonetread_core::ThreadId>,
     pub(crate) remaining_ms: Option<u64>,
     pub(crate) deadline_ms: Option<i64>,
     pub(crate) limit_hit: bool,

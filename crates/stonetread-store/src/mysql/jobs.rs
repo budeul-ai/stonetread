@@ -4,8 +4,8 @@ use std::time::Duration;
 use sqlx::{AssertSqlSafe, MySql, Row, Transaction};
 use stonetread_core::{Error, Result, RunId};
 
-use super::{MysqlStore, Res, store_failed, tx};
-use crate::jobs::{Claim, JobState, JobStatus, Pending, Settlement, conflict};
+use super::{Failure, MysqlStore, Res, store_failed, tx};
+use crate::jobs::{Claim, JobPoll, JobState, JobStatus, Pending, Settlement, conflict};
 
 /// Background jobs in the same database as a migrated `MysqlStore`.
 #[derive(Clone, Debug)]
@@ -71,14 +71,14 @@ impl MysqlJobs {
             .await
     }
 
-    pub(crate) async fn claim(&self, routes: &[String]) -> Result<Option<Claim>> {
+    pub(crate) async fn poll(&self, routes: &[String]) -> Result<JobPoll> {
         if routes.is_empty() {
-            return Ok(None);
+            return Ok(JobPoll::Idle(None));
         }
         self.0.retry(|| Box::pin(self.take(routes))).await
     }
 
-    async fn take(&self, routes: &[String]) -> Res<Option<Claim>> {
+    async fn take(&self, routes: &[String]) -> Res<JobPoll> {
         let mut tx = self.0.pool.begin().await?;
         let offset = self.0.clock.micros();
         // Only SQL placeholders are interpolated. A mixed deployment ignores jobs
@@ -89,13 +89,15 @@ impl MysqlJobs {
             ORDER BY due_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
             tx::marks(routes.len())
         );
+        let routes = tx::padded(routes.to_vec());
         let mut query = sqlx::query(AssertSqlSafe(sql));
-        for route in tx::padded(routes.to_vec()) {
+        for route in &routes {
             query = query.bind(route);
         }
         let Some(row) = query.bind(offset).fetch_optional(&mut *tx).await? else {
+            let wait = self.next_deadline(&mut tx, &routes).await?;
             tx.commit().await?;
-            return Ok(None);
+            return Ok(JobPoll::Idle(wait));
         };
         let request = Pending {
             id: row.try_get("id")?,
@@ -111,7 +113,7 @@ impl MysqlJobs {
                 lease=NULL, due_at=NULL, payload=NULL, finished_at=UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND WHERE id=?")
                 .bind(offset).bind(&request.id).execute(&mut *tx).await?;
             tx.commit().await?;
-            return Ok(None);
+            return Ok(JobPoll::Expired);
         }
         let token = RunId::generate().to_string();
         sqlx::query(
@@ -124,11 +126,55 @@ impl MysqlJobs {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(Some(Claim {
+        Ok(JobPoll::Claimed(Claim {
             request,
             token,
             attempt: attempt + 1,
         }))
+    }
+
+    // The sleep hint is a non-locking index read. Locking a future job
+    // would interfere with cancellation and completion by its owner.
+    async fn next_deadline(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        padded_routes: &[String],
+    ) -> Res<Option<Duration>> {
+        let sql = format!(
+            "SELECT TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND, due_at)
+             FROM st_jobs WHERE route IN ({}) AND due_at IS NOT NULL ORDER BY due_at LIMIT 1",
+            tx::marks(padded_routes.len())
+        );
+        let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).bind(self.0.clock.micros());
+        for route in padded_routes {
+            query = query.bind(route);
+        }
+        let wait: Option<i64> = query.fetch_optional(&mut **tx).await?;
+        // A due row may be locked by a peer. Avoid spinning on it.
+        Ok(wait.map(|us| Duration::from_micros(us.max(10_000).unsigned_abs())))
+    }
+
+    pub(crate) async fn owns(&self, claim: &Claim) -> Result<bool> {
+        let mut conn = self.0.pool.acquire().await.map_err(store_failed)?;
+        self.lease_active(&mut conn, claim)
+            .await
+            .map_err(store_failed)
+    }
+
+    async fn lease_active(
+        &self,
+        conn: &mut sqlx::MySqlConnection,
+        claim: &Claim,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM st_jobs
+            WHERE id=? AND lease=? AND due_at>UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND)",
+        )
+        .bind(&claim.request.id)
+        .bind(&claim.token)
+        .bind(self.0.clock.micros())
+        .fetch_one(conn)
+        .await
     }
 
     pub(crate) async fn settle(&self, claim: &Claim, outcome: &Settlement<'_>) -> Result<bool> {
@@ -141,19 +187,31 @@ impl MysqlJobs {
         let mut tx = self.0.pool.begin().await?;
         let offset = self.0.clock.micros();
         let (state, reason, delay) = outcome.decision(claim);
-        // Check the deadline after obtaining the lock, not at the start of a lock wait.
-        let locked: Option<String> =
-            sqlx::query_scalar("SELECT id FROM st_jobs WHERE id=? AND lease=? FOR UPDATE")
-                .bind(&claim.request.id)
-                .bind(&claim.token)
-                .fetch_optional(&mut *tx)
-                .await?;
+        // Reject a stale attempt before evaluating its child keys. The final
+        // UPDATE checks the deadline again after any lock waits and inserts.
+        let locked: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM st_jobs WHERE id=? AND lease=?
+                AND due_at>UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND FOR UPDATE",
+        )
+        .bind(&claim.request.id)
+        .bind(&claim.token)
+        .bind(offset)
+        .fetch_optional(&mut *tx)
+        .await?;
         if locked.is_none() {
             return Ok(false);
         }
-        if let Settlement::Success(children) = outcome {
-            insert(&mut tx, children, offset).await?;
+        if let Settlement::Success(children) = outcome
+            && let Err(error) = insert(&mut tx, children, offset).await
+        {
+            // A conflicting insert may itself have waited past expiry.
+            // Report the conflict only to a worker that still owns the job.
+            if matches!(error, Failure::Contract(_)) && !self.lease_active(&mut tx, claim).await? {
+                return Ok(false);
+            }
+            return Err(error);
         }
+        let offset = self.0.clock.micros();
         let changed = sqlx::query("UPDATE st_jobs SET state=?, failure=?, lease=NULL,
             payload=IF(?,NULL,payload), finished_at=IF(?,UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND,NULL),
             due_at=UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND

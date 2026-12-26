@@ -1,10 +1,11 @@
 //! A separate queue for application functions. It never creates conversation rows.
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+mod memory;
+pub use memory::MemoryJobs;
+
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use stonetread_core::{Error, Result, RunId};
+use stonetread_core::{Error, Result};
 
 #[cfg(feature = "mysql")]
 use crate::mysql::jobs::MysqlJobs;
@@ -92,113 +93,14 @@ pub(crate) fn conflict() -> Error {
     Error::invalid_argument("job key already used for different input")
 }
 
-struct Record {
-    request: Pending,
-    fingerprint: [u8; 32],
-    status: JobStatus,
-    due: Option<Instant>,
-    finished: Option<Instant>,
-    token: Option<String>,
-}
-
-impl Record {
-    fn finish(&mut self, state: JobState, reason: Option<&str>, delay: Option<Duration>) {
-        self.status.state = state;
-        self.status.failure = reason.map(str::to_owned);
-        self.token = None;
-        self.due = delay.map(|d| Instant::now() + d);
-        if state.is_terminal() {
-            self.finished = Some(Instant::now());
-            self.request.payload = Vec::new();
-        }
-    }
-}
-
-type Rows = BTreeMap<String, Record>;
-
-/// A queue shared by all clones in this process. Use MySQL for crash recovery.
-#[derive(Default, Clone)]
-pub struct MemoryJobs(Arc<Mutex<Rows>>);
-
-impl MemoryJobs {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Rows> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn insert(rows: &mut Rows, requests: &[Pending]) -> Result<()> {
-        let mut seen = BTreeMap::new();
-        for req in requests {
-            let hash = req.fingerprint();
-            if rows.get(&req.id).is_some_and(|row| row.fingerprint != hash)
-                || seen.insert(&req.id, hash).is_some_and(|prev| prev != hash)
-            {
-                return Err(conflict());
-            }
-        }
-        for req in requests {
-            rows.entry(req.id.clone()).or_insert_with(|| Record {
-                request: req.clone(),
-                fingerprint: req.fingerprint(),
-                status: JobStatus {
-                    state: JobState::Queued,
-                    attempt: 0,
-                    failure: None,
-                },
-                due: Some(Instant::now()),
-                finished: None,
-                token: None,
-            });
-        }
-        Ok(())
-    }
-
-    fn claim(&self, routes: &[String]) -> Option<Claim> {
-        let mut rows = self.lock();
-        let now = Instant::now();
-        let row = rows
-            .values_mut()
-            .filter(|r| r.due.is_some_and(|d| d <= now) && routes.contains(&r.request.route))
-            .min_by_key(|r| r.due)?;
-        if row.status.attempt >= row.request.max_attempts {
-            row.finish(JobState::Failed, Some("lease_expired"), None);
-            return None;
-        }
-        row.status.attempt += 1;
-        row.status.state = JobState::Running;
-        let token = RunId::generate().to_string();
-        row.token = Some(token.clone());
-        row.due = Some(now + row.request.lease_time());
-        Some(Claim {
-            request: row.request.clone(),
-            token,
-            attempt: row.status.attempt,
-        })
-    }
-
-    fn settle(&self, claim: &Claim, outcome: &Settlement<'_>) -> Result<bool> {
-        let mut rows = self.lock();
-        let id = &claim.request.id;
-        if !rows.get(id).is_some_and(|r| {
-            r.token.as_ref() == Some(&claim.token) && r.due.is_some_and(|d| d > Instant::now())
-        }) {
-            return Ok(false);
-        }
-        if let Settlement::Success(children) = outcome {
-            Self::insert(&mut rows, children)?;
-        }
-        let (state, reason, delay) = outcome.decision(claim);
-        if let Some(row) = rows.get_mut(id) {
-            row.finish(state, reason, delay);
-        }
-        Ok(true)
-    }
+/// One atomic queue operation. Expiring a final attempt is progress, even
+/// when there was no handler to run. Only an idle queue should sleep.
+#[doc(hidden)]
+pub enum JobPoll {
+    Claimed(Claim),
+    Expired,
+    /// Time until the earliest known retry or lease expiry on these routes.
+    Idle(Option<Duration>),
 }
 
 /// Storage selected when starting a worker group.
@@ -238,16 +140,32 @@ impl JobStore {
     }
     pub async fn enqueue(&self, batch: &[Pending]) -> Result<()> {
         match self {
-            Self::Memory(memory) => MemoryJobs::insert(&mut memory.lock(), batch),
+            Self::Memory(memory) => memory.enqueue(batch),
             #[cfg(feature = "mysql")]
             Self::Mysql(db) => db.enqueue(batch).await,
         }
     }
     pub async fn claim(&self, routes: &[String]) -> Result<Option<Claim>> {
+        loop {
+            match self.poll(routes).await? {
+                JobPoll::Claimed(claim) => return Ok(Some(claim)),
+                JobPoll::Expired => {}
+                JobPoll::Idle(_) => return Ok(None),
+            }
+        }
+    }
+    pub async fn poll(&self, routes: &[String]) -> Result<JobPoll> {
         match self {
-            Self::Memory(memory) => Ok(memory.claim(routes)),
+            Self::Memory(memory) => Ok(memory.poll(routes)),
             #[cfg(feature = "mysql")]
-            Self::Mysql(db) => db.claim(routes).await,
+            Self::Mysql(db) => db.poll(routes).await,
+        }
+    }
+    pub async fn owns(&self, claim: &Claim) -> Result<bool> {
+        match self {
+            Self::Memory(memory) => Ok(memory.owns(claim)),
+            #[cfg(feature = "mysql")]
+            Self::Mysql(db) => db.owns(claim).await,
         }
     }
     pub async fn settle(&self, claim: &Claim, outcome: &Settlement<'_>) -> Result<bool> {
@@ -259,45 +177,21 @@ impl JobStore {
     }
     pub async fn status(&self, route: &str, id: &str) -> Result<Option<JobStatus>> {
         match self {
-            Self::Memory(memory) => Ok(memory
-                .lock()
-                .get(id)
-                .filter(|r| r.request.route == route)
-                .map(|r| r.status.clone())),
+            Self::Memory(memory) => Ok(memory.status(route, id)),
             #[cfg(feature = "mysql")]
             Self::Mysql(db) => db.status(route, id).await,
         }
     }
     pub async fn cancel(&self, route: &str, id: &str) -> Result<bool> {
         match self {
-            Self::Memory(memory) => {
-                let mut rows = memory.lock();
-                let Some(row) = rows
-                    .get_mut(id)
-                    .filter(|r| r.request.route == route && !r.status.state.is_terminal())
-                else {
-                    return Ok(false);
-                };
-                row.finish(JobState::Cancelled, None, None);
-                Ok(true)
-            }
+            Self::Memory(memory) => Ok(memory.cancel(route, id)),
             #[cfg(feature = "mysql")]
             Self::Mysql(db) => db.cancel(route, id).await,
         }
     }
     pub async fn prune(&self, route: &str, age: Duration, limit: u32) -> Result<u64> {
         match self {
-            Self::Memory(memory) => {
-                let mut removed = 0;
-                memory.lock().retain(|_, row| {
-                    let expired = row.request.route == route
-                        && row.finished.is_some_and(|t| t.elapsed() >= age)
-                        && removed < limit;
-                    removed += u32::from(expired);
-                    !expired
-                });
-                Ok(removed.into())
-            }
+            Self::Memory(memory) => Ok(memory.prune(route, age, limit)),
             #[cfg(feature = "mysql")]
             Self::Mysql(db) => db.prune(route, age, limit).await,
         }
