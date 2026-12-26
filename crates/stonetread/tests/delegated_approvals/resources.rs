@@ -449,3 +449,6 @@ async fn account_owner(app: App) {
 
 #[path = "resource_batches.rs"]
 mod batches;
+
+#[path = "resource_timing.rs"]
+mod timing;
