@@ -174,6 +174,7 @@ async fn metadata(
     let (effect, toolset) = run
         .agent_snapshot
         .as_ref()
+        .filter(|snapshot| snapshot.key == run.agent)
         .map_or_default(|snapshot| snapshot.tool_declaration(&call.name, call.runs_on));
     Ok(RunToolOutcome {
         run: run.run_ref(),
@@ -339,6 +340,9 @@ fn reference(
     let bytes = serde_json::to_vec(&(
         "stonetread.tool-result.v1",
         meta,
+        run.agent_snapshot
+            .as_ref()
+            .map(|snapshot| (&snapshot.key, &snapshot.definition_revision)),
         &run.requested_by,
         &run.request.team,
         &run.request.subagent_parent,
@@ -417,6 +421,13 @@ async fn read_result(
     expected: Option<&ToolResultRef>,
 ) -> Result<Option<VerifiedToolResult>> {
     let run = &origin.run_ref();
+    if origin
+        .agent_snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.key != origin.agent)
+    {
+        return Ok(None);
+    }
     let journal = if let Some(link) = &origin.request.team {
         let Some(owner) = by else { return Ok(None) };
         let Some(journal) = store.task_journal(&link.thread, &link.task, owner).await? else {

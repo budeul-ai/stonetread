@@ -532,6 +532,26 @@ impl std::ops::Deref for Reads {
 }
 
 impl Reads {
+    fn run<'a>(
+        &'a self,
+        reference: &'a RunRef,
+    ) -> stonetread::store::StoreFuture<'a, Option<stonetread::store::RunRecord>> {
+        Box::pin(async move {
+            let mut row = stonetread::Store::run(&self.store, reference).await?;
+            if let Some(snapshot) = row
+                .as_mut()
+                .and_then(|record| record.agent_snapshot.as_mut())
+            {
+                match self.change.load(Ordering::SeqCst) {
+                    10 => snapshot.key = "other-agent".into(),
+                    11 => snapshot.definition_revision = Some("changed-definition".into()),
+                    _ => (),
+                }
+            }
+            Ok(row)
+        })
+    }
+
     fn messages<'a>(
         &'a self,
         query: &'a stonetread::store::MessageQuery,
@@ -623,7 +643,7 @@ async fn changed_source_or_unrelated_turn_never_resolves_a_saved_pointer() -> an
     wrong.result_seq += 1;
     assert!(wrong.resolve(&first, Some(&owner)).await?.is_none());
     assert_eq!(reads.payload_queries.load(Ordering::SeqCst), 0);
-    for change in 1..=9 {
+    for change in 1..=11 {
         reads.change.store(change, Ordering::SeqCst);
         assert!(
             saved.resolve(&first, Some(&owner)).await?.is_none(),
