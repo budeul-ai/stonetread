@@ -4,6 +4,8 @@
 mod accounts;
 #[path = "revision_options/auto.rs"]
 mod auto;
+#[path = "revision_options/catalog.rs"]
+mod catalog;
 mod support;
 
 use std::future::ready;

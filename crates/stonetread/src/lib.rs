@@ -156,6 +156,7 @@ pub use stonetread_core::{
 };
 pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus};
+pub use stonetread_engine::{TaskEvent, TaskInputKey, TaskInputReceipt, TaskInputStatus};
 pub use stonetread_engine::{TaskToolOutcome, TokenCounter, ToolOutcomeReason, WorkerStatus};
 pub use subagent::SubagentRun;
 pub use task_watch::TaskWatch;

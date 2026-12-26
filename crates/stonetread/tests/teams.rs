@@ -459,12 +459,15 @@ async fn peer_messages_stay_in_their_team(store: Shared, clock: ClockOffset) {
 /// A second assignment is a new task but reuses the child's private history.
 async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffset) {
     let paused = Pause::new();
+    let second = Pause::new();
     let model = ScriptedProvider::new()
         .script("lead", [spawn("mail"), wait("all")])
         .script(
             "mail",
             [
-                Reply::text("First finding.").pause_after(0, paused.clone()),
+                Reply::text("Preliminary.").pause_after(0, paused.clone()),
+                Reply::text("First finding."),
+                Reply::text("Revising.").pause_after(0, second.clone()),
                 Reply::text("Corrected finding."),
             ],
         );
@@ -481,6 +484,10 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
         .find(|t| t.agent == "mail")
         .unwrap()
         .instance_id;
+    let original = rt.task_handle(&thread, &instance).await.unwrap();
+    let by = author();
+    let event = |reference: &str| TaskEvent::new("checks", "event", reference).unwrap();
+    original.deliver_event(&by, event("rev_1")).await.unwrap();
     model.queue_for(
         "lead",
         Reply::call(
@@ -491,6 +498,23 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
     model.queue_for("lead", wait("all"));
     model.queue_for("lead", Reply::text("Final."));
     paused.release();
+    second.entered().await;
+    let next = rt
+        .tasks(&thread)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.agent == "mail" && t.id != original.id())
+        .unwrap();
+    let followup = rt.task_handle(&thread, &next.id).await.unwrap();
+    let key = TaskInputKey::event("checks", "event");
+    assert_eq!(
+        followup.input_receipt(&by, key.clone()).await.unwrap(),
+        None
+    );
+    let receipt = followup.deliver_event(&by, event("rev_2")).await.unwrap();
+    assert_eq!(receipt.status, TaskInputStatus::Queued);
+    second.release();
     let done = root.wait().await.unwrap();
     assert_eq!(done.status, TaskStatus::Completed, "{done:?}");
     let tasks = rt.tasks(&thread).await.unwrap();
@@ -501,7 +525,17 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
         mail.iter()
             .all(|t| t.instance_id == instance && t.status == TaskStatus::Completed)
     );
-    let previous = model_input(&model, "mail", 1);
+    let first = original
+        .input_receipt(&by, key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let next = followup.input_receipt(&by, key).await.unwrap().unwrap();
+    assert_eq!(next.status, TaskInputStatus::Scheduled);
+    assert_ne!(first.seq, next.seq);
+    assert_ne!(first.run_id, next.run_id);
+    assert_eq!(model_input(&model, "mail", 3).matches("rev_2").count(), 1);
+    let previous = model_input(&model, "mail", 2);
     assert!(previous.contains("First finding."));
     assert!(previous.contains("Check this again."));
     assert!(!previous.contains("Weekly digest"));
@@ -896,6 +930,9 @@ async fn recover_tree(first: Shared, second: Shared, clock: ClockOffset) {
     let id = task.id().to_owned();
     let previous = old.tasks(&thread).await.unwrap();
     assert_eq!(previous.len(), 2);
+    let event = TaskEvent::new("checks", "id", "waiting_report").unwrap();
+    let queued = task.deliver_event(&author(), event.clone()).await.unwrap();
+    assert_eq!(queued.status, TaskInputStatus::Queued);
     old.test_control().kill().await;
     paused.release();
     drop(task);
@@ -917,6 +954,10 @@ async fn recover_tree(first: Shared, second: Shared, clock: ClockOffset) {
     }
     let final_input = model_input(&model, "lead", 2);
     assert_eq!(final_input.matches("Recovered evidence.").count(), 1);
+    assert_eq!(final_input.matches("waiting_report").count(), 1);
+    let receipt = handle.deliver_event(&author(), event).await.unwrap();
+    assert_eq!(receipt.status, TaskInputStatus::Scheduled);
+    assert_eq!(receipt.seq, queued.seq);
     assert!(!final_input.contains("Discarded."));
     restarted.shutdown().await;
     model.assert_done();
@@ -1177,8 +1218,14 @@ async fn late_control_preserves_expiry(store: Shared, clock: ClockOffset) {
     let task = start(&rt, &ThreadId::generate()).await;
     paused.entered().await;
     task.steer(&author(), "on-time", "one").await.unwrap();
+    let event = TaskEvent::new("build", "job", "result").unwrap();
+    let receipt = task.deliver_event(&author(), event.clone()).await.unwrap();
+    assert_eq!(receipt.status, TaskInputStatus::Queued);
     clock.advance(Duration::from_secs(6));
     assert!(task.steer(&author(), "too-late", "two").await.is_err());
+    let unused = task.deliver_event(&author(), event).await.unwrap();
+    assert_eq!(unused.status, TaskInputStatus::ClosedUnused);
+    assert_eq!((unused.seq, unused.run_id), (receipt.seq, None));
     task.steer(&author(), "on-time", "one").await.unwrap();
     task.cancel().await.unwrap();
     assert_eq!(task.snapshot().await.unwrap().status, TaskStatus::Expired);
@@ -1400,3 +1447,6 @@ mod conversation;
 
 #[path = "teams/leads.rs"]
 mod leads;
+
+#[path = "teams/inputs.rs"]
+mod inputs;

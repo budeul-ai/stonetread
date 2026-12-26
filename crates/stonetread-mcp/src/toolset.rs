@@ -294,7 +294,7 @@ impl McpToolsetBuilder {
         self.build_inner(false)
     }
 
-    // call_once obtains a scoped HTTP client only after resolving its single credential.
+    // Single operations obtain a scoped HTTP client only after verifying the credential.
     // The ordinary builder still validates its TLS configuration eagerly.
     fn build_inner(mut self, single_call: bool) -> Result<McpToolset> {
         let mut config = self.config;
@@ -671,7 +671,7 @@ impl McpToolset {
 
 /// A list read in pages, with the server's cache hints.
 struct Pages {
-    /// What can be offered: the chosen tools, or the first 64.
+    /// Selected tools in server order. A run without a selection keeps the first 64.
     tools: Vec<Tool>,
     /// How many tools the server listed.
     server_tools: usize,
@@ -710,15 +710,21 @@ impl McpToolset {
         Ok((entry, pages.saw))
     }
 
-    /// Whether a tool the server lists is kept: one of `.tools([..])`, or one of the first 64.
-    fn keeps(&self, tool: &Tool, kept: usize) -> bool {
-        (self.chosen.is_some() || kept < MAX_TOOLS) && self.selected(&tool.name)
-    }
-
     async fn read_pages(
         &self,
         conn: &Conn,
         look_for: Option<&str>,
+    ) -> std::result::Result<Pages, Failure> {
+        self.read_selected_pages(conn, look_for, MAX_TOOLS).await
+    }
+
+    // Catalog inspection and runs enforce the same bounds on the entire listing.
+    // Only the default selection differs when no explicit .tools() was supplied.
+    async fn read_selected_pages(
+        &self,
+        conn: &Conn,
+        look_for: Option<&str>,
+        default_limit: usize,
     ) -> std::result::Result<Pages, Failure> {
         let mut pages = Pages {
             tools: Vec::new(),
@@ -787,7 +793,9 @@ impl McpToolset {
                     )));
                 }
                 pages.saw |= look_for.is_some_and(|name| tool.name == name);
-                if self.keeps(&tool, pages.tools.len()) {
+                if (self.chosen.is_some() || pages.tools.len() < default_limit)
+                    && self.selected(&tool.name)
+                {
                     pages.tools.push(tool);
                 }
             }
@@ -968,9 +976,11 @@ impl McpToolset {
 
 // ---- the call -----------------------------------------------------------------------------------
 
+mod catalog;
 mod once;
 mod raw;
 
+pub use catalog::McpToolCatalog;
 pub use once::CallAccount;
 
 impl McpToolset {

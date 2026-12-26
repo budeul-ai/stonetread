@@ -2,7 +2,9 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
-use stonetread::{Collaboration, TaskHandle, TaskSnapshot};
+use stonetread::{
+    Collaboration, TaskEvent, TaskHandle, TaskInputKey, TaskInputReceipt, TaskSnapshot,
+};
 
 use crate::convert::{self, Record};
 use crate::errors;
@@ -179,6 +181,60 @@ impl PyTaskHandle {
         )
     }
 
+    /// Add a server-verified event reference to this task's private mailbox.
+    #[pyo3(signature = (*, by, source, event_id, reference))]
+    fn deliver_event<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+        source: String,
+        event_id: String,
+        reference: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move {
+                let event = TaskEvent::new(source, event_id, reference)?;
+                Ok(task.deliver_event(&by, event).await?)
+            },
+            receipt_to_py,
+        )
+    }
+
+    /// Look up one event (`source` and `event_id`) or steering message (`message_id`).
+    #[pyo3(signature = (*, by, source=None, event_id=None, message_id=None))]
+    fn input_receipt<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+        source: Option<String>,
+        event_id: Option<String>,
+        message_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        let key = match (source, event_id, message_id) {
+            (Some(source), Some(id), None) => TaskInputKey::event(source, id),
+            (None, None, Some(id)) => TaskInputKey::steer(id),
+            _ => {
+                return Err(errors::invalid_argument(
+                    py,
+                    "supply either source and event_id or message_id",
+                ));
+            }
+        };
+        errors::coroutine(
+            py,
+            async move { Ok(task.input_receipt(&by, key).await?) },
+            |py, receipt| match receipt {
+                Some(receipt) => receipt_to_py(py, receipt),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
+    }
+
     /// Stable ID used if the final result is published.
     #[getter]
     fn result_message_id(&self) -> String {
@@ -210,6 +266,14 @@ impl PyTaskHandle {
 
 pub(crate) fn handle_to_py(py: Python<'_>, inner: TaskHandle) -> PyResult<Bound<'_, PyAny>> {
     Ok(Bound::new(py, PyTaskHandle { inner })?.into_any())
+}
+
+fn receipt_to_py(py: Python<'_>, receipt: TaskInputReceipt) -> PyResult<Bound<'_, PyAny>> {
+    Record::new(py)
+        .set("status", convert::serialized(py, &receipt.status)?)?
+        .set("seq", receipt.seq)?
+        .set("run_id", receipt.run_id.map(String::from))?
+        .build("TaskInputReceipt")
 }
 
 fn snapshot_to_py(py: Python<'_>, snapshot: TaskSnapshot) -> PyResult<Bound<'_, PyAny>> {

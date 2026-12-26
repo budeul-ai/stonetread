@@ -124,6 +124,35 @@ carrier = McpToolset.from_config(config, credentials=lambda request: "demo-token
 
 Rust는 `stonetread::mcp::McpToolsetConfig`를 직렬화한다. `validate()`는 네트워크 요청 없이 검사하고 `McpToolset::from_config(config).credentials(f).build()?`는 콜백까지 확인한다. Python은 같은 JSON 형태의 dict를 `McpToolset.from_config`로 전달한다. 설정의 `timeout`은 밀리초 정수이며 기본값은 30,000이다. [전체 필드와 검증](../design/declarative-permissions.md#mcp-config)
 
+## Rust에서 실행 전에 도구 고르기 {#discover-once}
+
+계정 연결 화면에서 서버의 도구를 보여 줄 때 `discover_once`를 쓴다. 앱은 허용한 서버 주소와 연결 소유자를 확인하고, 현재 사용자의 인증 결과를 `requester`로 전달한다. 두 사용자 ID가 다르면 서버에 요청하지 않는다.
+
+```rust
+use stonetread::{Author, ToolsetCallError};
+use stonetread::mcp::{CallAccount, McpToolCatalog, McpToolset, ProtocolRevision};
+
+async fn inspect(
+    connection_id: &str, owner: Author, token: &str, requester: &Author,
+) -> Result<McpToolCatalog, ToolsetCallError> {
+    let account = CallAccount::new(connection_id, owner, token);
+    McpToolset::http("carrier", "https://parcels.example/mcp/")
+        .protocol_revision(ProtocolRevision::Auto)
+        .discover_once(account, requester)
+        .await
+}
+```
+
+이미 `for_account`로 연결한 `McpToolset`은 `set.discover(&agent_key, &requester).await?`로 조회한다. 요청자가 계정 소유자일 때만 `ListTools` 용도의 자격 콜백을 한 번 호출한다. 공개 서버는 계정 없이 조회할 수 있다. 두 방식 모두 새 연결에서 목록만 읽고, 이전 응답을 재사용하거나 실패한 요청을 다시 보내지 않는다.
+
+- `catalog.revision`은 협상한 규격, `catalog.server_tools`는 전체 도구 수다. `catalog.tools`에서 각 도구의 `name()`, `description()`, `input_schema()`, `hints()`를 읽는다.
+- `.tools(...)`를 생략하면 실행 때의 기본 64개를 넘어 전체 목록을 조회한다. 지정하면 그중 서버에 있는 도구만 돌려준다. `catalog.is_filtered()`가 참이면 선택에서 빠진 도구가 있다.
+- 전체 목록이 1,000개, 100페이지, 도구 정의 JSON 합계 8 MiB 중 하나라도 넘거나 선택된 이름이 중복되면 조회가 실패한다. 일부 페이지만 성공해도 결과로 쓰지 않는다.
+
+시간 제한은 페이지마다 적용된다. 화면에서 전체 조회 시간을 제한하려면 `tokio::time::timeout`으로 조회를 감싼다.
+
+도구 설명과 힌트는 외부 자료다. 목록만 읽으면 실행 권한이 생기지 않는다. 앱이 사용자가 고른 도구 정의까지 고정하려면 [`call_raw`](#call-raw)의 `gate`에서 현재 정의와 저장한 판본을 비교한다. [`call_once`](#call-once)는 별도 `gate`를 받지 않는다.
+
 ## 원격 도구별로 정책 지정하기
 
 Rust의 `.policy(ToolsetPolicy::ask().open(["search"]))`와 Python의 `policy={"default": "ask", "open": ["search"]}`는 검색만 바로 허용한다. 원래 도구 이름, 신뢰를 명시한 읽기 힌트, 기본값 순으로 적용한다. 서버 장애로 이전 목록을 쓰면 힌트만으로 호출을 허용하지 않는다.

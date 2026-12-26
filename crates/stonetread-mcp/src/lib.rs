@@ -3,7 +3,8 @@
 //!
 //! To bind a user account, start with [`McpToolsetBuilder::for_account`]. For an operation
 //! authorized by the requesting account owner, pass a [`CallAccount`] to
-//! [`McpToolsetBuilder::call_once`].
+//! [`McpToolsetBuilder::call_once`]. To inspect its tools first, use
+//! [`McpToolsetBuilder::discover_once`] or [`McpToolset::discover`] without starting a run.
 //!
 //! All builders default to MCP 2026-07-28. Select [`ProtocolRevision::V2025_11_25`] for
 //! stateless initialization or [`ProtocolRevision::Auto`] to negotiate with a verified legacy
@@ -51,7 +52,8 @@
 //!   connection, each page of a listing, and each call.
 //! - One listing reads at most 1000 tools and 8 MiB of tool definitions (as JSON), over at most
 //!   100 pages; beyond that the list is unreadable (`TOOLSET_UNAVAILABLE`). Only what the
-//!   toolset offers is kept: the tools of `.tools([..])` the server lists, or its first 64.
+//!   toolset offers is kept for a run: the tools of `.tools([..])` the server lists, or its
+//!   first 64. [`McpToolCatalog`] reads all tools by default and never uses the registry.
 //! - With fixed revisions the last list may stand in when the server does not answer. At most
 //!   1000 fresh lists and 1000 last lists are kept (the oldest and the one used longest ago go
 //!   first), and a last list older than a day is dropped.
@@ -75,4 +77,4 @@ mod toolset;
 pub use config::McpToolsetConfig;
 pub use connect::ProtocolRevision;
 pub use credentials::{CredentialPurpose, CredentialRequest};
-pub use toolset::{CallAccount, McpToolset, McpToolsetBuilder};
+pub use toolset::{CallAccount, McpToolCatalog, McpToolset, McpToolsetBuilder};

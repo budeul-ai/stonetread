@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- Rust and Python applications can deliver an event reference to an independent task, then look up the input receipt after a disconnect. Delivery is scoped to the requester and the original task. An event cannot answer an approval.
+- In Rust, inspect an MCP server before starting a run with `discover_once` or `discover`. Inspection checks the account owner and returns the negotiated protocol revision and the selected tool definitions. It neither runs a tool nor populates the shared tool cache.
+
 ## 0.3.2
 
 - Configure an MCP protocol revision and a dedicated TLS trust root on the Rust `McpToolset` builder. Keep the default 2026-07-28 behavior or select 2025-11-25 for servers that use initialization.

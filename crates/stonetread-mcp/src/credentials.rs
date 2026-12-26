@@ -21,7 +21,7 @@ pub struct CredentialRequest {
 /// What the token is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialPurpose {
-    /// Reading the server's tool list while an agent is put together for a run.
+    /// Reading a catalog for the owner or preparing an agent's tools for a run.
     ListTools,
     /// Sending one call of this tool (its bare name).
     Call {
@@ -58,7 +58,8 @@ impl CredentialRequest {
         &self.agent
     }
 
-    /// Who asked for the run. `None` for a run nobody asked for by name.
+    /// The owner inspecting a catalog, or the requester of a run. `None` for a run
+    /// nobody asked for by name.
     #[must_use]
     pub fn requested_by(&self) -> Option<&Author> {
         self.requested_by.as_ref()

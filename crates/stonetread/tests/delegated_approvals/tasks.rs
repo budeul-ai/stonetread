@@ -248,6 +248,34 @@ async fn another_worker_resumes_stored_input(app: App) {
     app.finish(rt).await;
 }
 
+async fn event_cannot_resolve_or_revive_an_approval(app: App) {
+    app.script("mail", [send("do-not-send")]);
+    let rt = app.builder(&app.store).build().await.unwrap();
+    let task = app.task(&rt, "question", TaskOptions::new()).await;
+    let q = app.question(&task).await;
+    let event = TaskEvent::new("server", "note", "approved").unwrap();
+    let receipt = task.deliver_event(&app.user, event.clone()).await.unwrap();
+    assert_eq!(receipt.status, TaskInputStatus::Queued);
+    assert_eq!(q, app.question(&task).await);
+    assert_eq!(
+        task.snapshot().await.unwrap().status,
+        TaskStatus::WaitingInput
+    );
+    task.cancel().await.unwrap();
+    assert_eq!(task.wait().await.unwrap().status, TaskStatus::Cancelled);
+    assert_eq!(
+        task.deliver_event(&app.user, event).await.unwrap().status,
+        TaskInputStatus::ClosedUnused
+    );
+    assert!(
+        rt.answer(&app.thread, [Answer::approve(&q.id)], &app.user)
+            .await
+            .is_err()
+    );
+    assert!(app.sent().is_empty());
+    app.finish(rt).await;
+}
+
 async fn steer_does_not_edit_the_approved_call(app: App) {
     app.script(
         "mail",
@@ -256,6 +284,11 @@ async fn steer_does_not_edit_the_approved_call(app: App) {
     let rt = app.builder(&app.store).build().await.unwrap();
     let task = app.task(&rt, "steer", TaskOptions::new()).await;
     let q = app.question(&task).await;
+    let e = TaskEvent::new("reports", "s1", "delayed_report").unwrap();
+    assert_eq!(
+        task.deliver_event(&app.user, e).await.unwrap().status,
+        TaskInputStatus::Queued
+    );
     task.steer(&app.user, "s1", "Follow up later")
         .await
         .unwrap();
@@ -278,6 +311,15 @@ async fn steer_does_not_edit_the_approved_call(app: App) {
     let input = support::request_text(&app.model, 1);
     assert!(input.contains("delivered"));
     assert_eq!(input.matches("Follow up later").count(), 1);
+    assert_eq!(input.matches("delayed_report").count(), 1);
+    for key in [
+        TaskInputKey::event("reports", "s1"),
+        TaskInputKey::steer("s1"),
+    ] {
+        let receipt = task.input_receipt(&app.user, key).await.unwrap().unwrap();
+        assert_eq!(receipt.status, TaskInputStatus::Scheduled);
+        assert_eq!(receipt.run_id.as_ref(), usage.run_ids.get(2));
+    }
     app.finish(rt).await;
 }
 
@@ -507,6 +549,7 @@ both!(
     cancellation_closes_a_partly_answered_step,
     another_worker_resumes_stored_input,
     steer_does_not_edit_the_approved_call,
+    event_cannot_resolve_or_revive_an_approval,
     expiry_does_not_wait_for_the_sweeper,
     waiting_parent_and_running_sibling_have_distinct_deadlines,
 );

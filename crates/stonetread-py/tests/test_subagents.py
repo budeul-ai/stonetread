@@ -9,7 +9,7 @@ import pytest
 
 from stonetread import (
     Agent, Collaboration, FinishedRun, InvalidArgumentError, InvalidIdError, MemoryStore, Message, MysqlStore,
-    RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskSnapshot, TeamLink, ThreadDeletedError,
+    RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskInputReceipt, TaskSnapshot, TeamLink, ThreadDeletedError,
     ToolContext, tool,
 )
 from support.wait import wait_until
@@ -384,3 +384,85 @@ async def test_private_replay_and_steering_mysql(mysql_url: str) -> None:
     writer = MysqlStore(mysql_url)
     await writer.migrate()
     await task_events(writer, MysqlStore(mysql_url))
+
+
+async def input_receipts(writer: MemoryStore | MysqlStore, reader: MemoryStore | MysqlStore) -> None:
+    pause = Pause()
+    model = ScriptedProvider([Reply.text("Draft").pause_after(0, pause), Text("Reviewed")])
+    by = "user:sam"
+
+    def runtime(store: MemoryStore | MysqlStore) -> Runtime:
+        return Runtime(
+            store=store, agents=[Agent("lead", model="scripted", collaboration=Collaboration(max_messages=2))],
+            model_providers=[model], flush_interval=0.003, handle_signals=False,
+        )
+
+    async with asyncio.timeout(30), runtime(writer) as rt, runtime(reader) as other:
+        task = await rt.start_task("room", "lead", "Review", by=by, request_id="job")
+        try:
+            await pause.entered()
+            peer = await other.task_handle("room", task.id)
+            assert await peer.input_receipt(by=by, source="checks", event_id="e1") is None
+            with pytest.raises(InvalidArgumentError):
+                await task.input_receipt(by=by, source="checks")  # type: ignore[call-overload]
+            with pytest.raises(InvalidArgumentError):
+                await task.input_receipt(by=by, source="checks", event_id="e1", message_id="m")  # type: ignore[call-overload]
+            with pytest.raises(InvalidArgumentError):
+                await task.deliver_event(by=by, source="checks", event_id="e1", reference="not an ID")
+            with pytest.raises(InvalidArgumentError):
+                await task.deliver_event(by="other", source="checks", event_id="e1", reference="report")
+            # Creating the coroutine alone cannot send anything.
+            unsent = task.deliver_event(by=by, source="checks", event_id="discard", reference="unused")
+            unsent.close()
+            assert await task.input_receipt(by=by, source="checks", event_id="discard") is None
+            one, two = await asyncio.gather(
+                task.deliver_event(by=by, source="checks", event_id="e1", reference="report_1"),
+                peer.deliver_event(by=by, source="checks", event_id="e1", reference="report_1"),
+            )
+            assert one == two == TaskInputReceipt("queued", 1, None)
+            with pytest.raises(InvalidArgumentError):
+                await peer.input_receipt(by="other", source="checks", event_id="e1")
+            with pytest.raises(InvalidArgumentError):
+                await task.deliver_event(by=by, source="checks", event_id="e1", reference="report_2")
+            await peer.steer("Check date", by=by, message_id="e1")
+            assert await task.input_receipt(by=by, message_id="e1") == TaskInputReceipt("queued", 2, None)
+            with pytest.raises(InvalidArgumentError):
+                await task.deliver_event(by=by, source="more", event_id="e1", reference="over_quota")
+        finally:
+            pause.release()
+        assert (await peer.wait()).status == "completed"
+        usage = await rt.task_usage("room", task.id, by=by)
+        assert len(usage.run_ids) == 2
+        event = await peer.deliver_event(by=by, source="checks", event_id="e1", reference="report_1")
+        assert event == TaskInputReceipt("scheduled", 1, usage.run_ids[1])
+        assert await task.input_receipt(by=by, message_id="e1") == TaskInputReceipt("scheduled", 2, usage.run_ids[1])
+        assert sum(m.text.count("report_1") for m in model.requests[-1].messages) == 1
+        assert sum(m.text.count("Check date") for m in model.requests[-1].messages) == 1
+
+        stopped = Pause()
+        model.queue(Reply.text("unused").pause_after(0, stopped))
+        cancelled = await rt.start_task("room", "lead", "Stop", by=by, request_id="stop")
+        try:
+            await stopped.entered()
+            await cancelled.deliver_event(by=by, source="checks", event_id="e1", reference="stop")
+            await cancelled.cancel()
+            assert (await cancelled.wait()).status == "cancelled"
+            receipt = await cancelled.input_receipt(by=by, source="checks", event_id="e1")
+            assert receipt == TaskInputReceipt("closed_unused", 1, None)
+        finally:
+            stopped.release()
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_task_input_receipts() -> None:
+    store = MemoryStore()
+    await input_receipts(store, store)
+
+
+@pytest.mark.mysql
+@pytest.mark.asyncio
+async def test_task_input_receipts_mysql(mysql_url: str) -> None:
+    writer = MysqlStore(mysql_url)
+    await writer.migrate()
+    await input_receipts(writer, MysqlStore(mysql_url))

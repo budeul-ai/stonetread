@@ -47,6 +47,8 @@
 | 모두 성공한 뒤 다음 질문 접수 | `run(request.wait_for([&a, &b]))` | `run(thread, key, messages=[message], requested_by=user, wait_for=[a, b])` |
 | 기존 작업 열기 | `task_handle(&thread, task_id)` | `task_handle(thread, task_id)` |
 | 진행 중인 작업에 지시 추가 | `task.steer(&user, message_id, text)` | `task.steer(text, by=user, message_id=message_id)` |
+| [서버가 확인한 외부 알림 전달](collaboration.md#task-inputs) | `task.deliver_event(&user, TaskEvent::new(source, event_id, reference)?)` | `task.deliver_event(by=user, source=source, event_id=event_id, reference=reference)` |
+| 지시·알림 수신 기록 조회 | `task.input_receipt(&user, TaskInputKey::steer(id))` 또는 `TaskInputKey::event(source, event_id)` | `task.input_receipt(by=user, message_id=id)` 또는 `task.input_receipt(by=user, source=source, event_id=event_id)` |
 | 현재 상태 조회 또는 종료 대기 | `task.snapshot()`, `task.wait()` | `task.snapshot()`, `task.wait()` |
 | 현재 사용자에게 보이는 도구 질문 조회 | `questions_for(&thread, &user)` | `questions_for(thread, by=user)` |
 | 해당 Task와 하위 Task의 질문 대기 | `task.wait_for_questions(&user)` | `task.wait_for_questions(by=user)` |
