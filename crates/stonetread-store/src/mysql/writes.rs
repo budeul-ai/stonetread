@@ -21,8 +21,9 @@ use stonetread_core::{
 use time::UtcDateTime;
 
 use super::rows::{self, RunRow};
-use super::tx::{Tx, later};
+use super::tx::Tx;
 use super::{MysqlStore, Res};
+use crate::rules::later;
 use crate::rules::{Miss, judge};
 
 const WRITE_CHECK: &str = "UPDATE st_runs SET write_seq = write_seq + 1 WHERE scope_id = ? \

@@ -385,3 +385,25 @@ pub async fn k5_a_deleted_thread_refuses_requests_and_input(h: &Harness) {
     let refused = h.store.record_input(answer, &quiet).await.unwrap_err();
     assert_eq!(refused.code(), ErrorCode::ThreadDeleted);
 }
+
+/// Both backends store deadlines at the same precision as their UTC clock.
+pub async fn parity_lease_deadlines_use_whole_microseconds(h: &Harness) {
+    let row = queued(h, "lease", "one", AGENT, Some(KIM)).await;
+    let mut start = start_by(POD_1);
+    start.lease_duration = Duration::new(10, 123_456_789);
+    let StartOutcome::Started(started) = h.store.start_run(&row.run_ref(), start).await.unwrap()
+    else {
+        panic!("expected start")
+    };
+    let expected = started.started_at.unwrap() + TimeDelta::microseconds(10_123_456);
+    assert_eq!(started.lease_until, Some(expected));
+    assert_eq!(
+        h.second
+            .run(&row.run_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .lease_until,
+        Some(expected)
+    );
+}

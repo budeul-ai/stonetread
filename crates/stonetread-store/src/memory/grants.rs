@@ -6,7 +6,8 @@ use stonetread_core::{
 };
 use time::UtcDateTime;
 
-use super::state::{GrantPut, World, id_only, later};
+use super::state::{GrantPut, World, id_only};
+use crate::rules::later;
 
 /// G1, G2: a live row that matches the five things; this thread before every thread, then
 /// this requester before anyone.
@@ -92,14 +93,10 @@ pub(super) fn put_grant(world: &mut World, now: UtcDateTime, grant: &NewGrant) -
     // G4: an unknown thread, or a deleted one; an archived thread may take a grant.
     let scope = grant.thread.as_ref().map(ExecutionScope::from);
     if let Some(scope) = &scope {
-        let Some(conversation) = world
-            .scopes
-            .get(scope)
-            .and_then(|scope| scope.rows.conversation.as_ref())
-        else {
+        let Some(data) = world.scopes.get(scope) else {
             return Err(Error::thread_not_found(scope));
         };
-        if conversation.deleted_at.is_some() {
+        if data.rows.deleted_at.is_some() {
             return Err(Error::new(
                 ErrorCode::ThreadDeleted,
                 format!("thread `{scope}` is deleted"),

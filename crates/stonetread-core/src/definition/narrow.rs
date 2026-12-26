@@ -35,6 +35,9 @@ impl Toolset for Narrowed {
     fn requires_approval(&self) -> bool {
         self.approval || self.inner.requires_approval()
     }
+    fn allows_unknown_retry(&self) -> bool {
+        self.inner.allows_unknown_retry()
+    }
     fn policy_fingerprint(&self) -> crate::Result<String> {
         let params = (
             self.inner.policy_fingerprint()?,

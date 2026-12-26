@@ -17,13 +17,14 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `app-index-jobs` | [문서 색인과 재검토](src/bin/app-index-jobs.rs). 앱이 제공한 저장소 어댑터로 중복 이벤트와 후속 작업을 처리한다. |
 | `runtime-task-approval` | [위임 승인](../../docs/design/delegated-approvals.md)을 켜고 같은 Task의 메일 요청 두 건 중 한 건만 허용한다. 실제 메일을 보내지 않고 도구별 결과와 메모리에 기록한 수신자를 대조한다. [Rust](src/bin/runtime-task-approval.rs) · [Python](python/runtime-task-approval.py) |
 | `app-local-toolset` | `#[toolset]`으로 이슈 조회와 종료를 묶고 승인 후 변경된 상태를 확인한다. 외부 서비스 없이 실행할 수 있다. |
-| `app-document-versions` | Rust 전용. 앱이 `ArtifactStore`를 구현해 문서의 버전을 보관한다. 읽은 뒤 바뀐 문서에는 저장을 거절하고, 같은 호출을 다시 받으면 처음 버전을 돌려준다. |
+| `app-document-versions` | Rust 전용. 앱이 `ArtifactStore`를 구현해 문서의 버전을 보관한다. 읽은 뒤 바뀐 문서에는 저장을 거절하고, 같은 호출을 다시 받으면 처음 버전을 돌려준다. `cargo test --locked --manifest-path examples/handbook/Cargo.toml --bin app-document-versions`로 런타임 재시작 뒤에도 한 Task에서 저장 한도가 유지되는지 확인한다. |
+| `app-gallery-guide` | [호환 서버의 첨부와 응답 형식](https://budeul-ai.github.io/stonetread/components/model-provider/#chat-options). 로컬 모의 서버에서 전시 카드와 설명서를 전송하고 실제 소장품 조회 도구를 호출한다. SSE·JSON, 조회 전 오류, 실행 취소를 외부 키 없이 확인한다. [Rust 앱](src/bin/app-gallery-guide.rs) |
 | `app-toolset-responses` | `--features openai-responses`를 추가한다. 키 없이 로컬 HTTP 서버에서 세 전송 방식으로 단위를 변환한다. [실행 명령과 요청 JSON](https://budeul-ai.github.io/stonetread/components/model-provider/#tool-groups) |
 | `store-mysql`, `operations-takeover` | [Store](../../docs/components/store.mdx)의 전용 MySQL과 `STONETREAD_HANDBOOK_MYSQL_URL`. `operations-worker`는 변수가 없으면 메모리에서 실행한다. |
 | `gemini-approval` | `GEMINI_API_KEY`를 설정하면 실제 Gemini가 임의의 슬롯을 조회한다. 승인 대기 중 Runtime을 다시 열고, 승인 후 로컬 장부에 한 번만 기록했는지와 영수증을 검증한다. 기본값은 `gemini-3.5-flash-lite`이며 `STONETREAD_GEMINI_MODEL`로 함수 호출과 JSON 응답을 함께 지원하는 다른 Gemini 모델 ID를 지정할 수 있다. API 비용이 발생할 수 있다. [Rust](src/bin/gemini-approval.rs) · [Python](python/gemini-approval.py) |
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
-| `observatory` | [천문관 시간표](src/bin/observatory.rs)를 조회한다. 로컬 MCP 서버에 두 사용자가 접속하고, 조회 철회 및 세션 만료 시 추가 조회와 재전송이 없는지 검사한다. |
+| `observatory` | [천문관 시간표](src/bin/observatory.rs)를 `Agent::builder(...).toolset(...)`으로 조회한다. 두 사용자의 세션 격리와 승인·거절·철회, 401·404 후 재전송 방지와 세션 정리를 확인한다. |
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |
 | `reference-approval-http` | [Python API 레퍼런스](../../docs/design/python-api.html)의 승인 요청을 두 번째 터미널에서 보낸다. |
 

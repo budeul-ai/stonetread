@@ -12,7 +12,8 @@ use stonetread_core::{
 use time::UtcDateTime;
 
 use super::rules::{pick_reader, update_call};
-use super::state::{OutboxRow, Tx, World, later, message_key};
+use super::state::{OutboxRow, Tx, World, message_key};
+use crate::rules::later;
 
 /// Runs `write` in one transaction if the fence matches, after raising `write_seq`.
 fn fenced<T>(
@@ -667,7 +668,7 @@ fn finish_subagents(
     }
     // F1: the plan sees this run still in progress, and this run's new interrupts. F6: and
     // its parked calls closed while it ran or by this finish, which nothing has told.
-    let closed = tx.rows.standalone_purged || tx.rows.is_closed();
+    let closed = tx.rows.is_closed();
     let parked = tx
         .rows
         .questions
@@ -728,12 +729,7 @@ pub(super) fn finish_run(
         let now = tx.now;
         cancel_waiting_calls(tx, &dropped);
         add_questions(tx, &record, finish.questions, finish.client_tool_timeout)?;
-        if tx
-            .rows
-            .conversation
-            .as_ref()
-            .is_none_or(|thread| thread.deleted_at.is_none())
-        {
+        if tx.rows.deleted_at.is_none() {
             tx.rows.state = finish.state.or_else(|| tx.rows.state.take());
         }
         for (message_id, content) in finish.activities {

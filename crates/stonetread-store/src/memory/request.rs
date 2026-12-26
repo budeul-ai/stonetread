@@ -11,36 +11,10 @@ use crate::rules::{check_standalone_replay, queued_run, standalone_admission};
 
 /// K5: an archived thread takes no request and no input; a deleted one neither.
 pub(super) fn refuse_closed(world: &World, scope: &ExecutionScope) -> Result<()> {
-    if world
-        .scopes
-        .get(scope)
-        .is_some_and(|item| item.rows.standalone_purged)
-    {
-        return Err(Error::new(
-            stonetread_core::ErrorCode::ThreadDeleted,
-            format!("standalone operation `{scope}` is purged"),
-        ));
-    }
-    let Some(conversation) = world
-        .scopes
-        .get(scope)
-        .and_then(|scope| scope.rows.conversation.as_ref())
-    else {
+    let Some(data) = world.scopes.get(scope) else {
         return Ok(());
     };
-    if conversation.deleted_at.is_some() {
-        return Err(Error::new(
-            stonetread_core::ErrorCode::ThreadDeleted,
-            format!("thread `{scope}` is deleted"),
-        ));
-    }
-    if conversation.archived_at.is_some() {
-        return Err(Error::new(
-            stonetread_core::ErrorCode::ThreadArchived,
-            format!("thread `{scope}` is archived: no run starts in it"),
-        ));
-    }
-    Ok(())
+    crate::rules::refuse_closed(scope, data.rows.archived(), data.rows.deleted_at.is_some())
 }
 
 pub(super) fn request_run(

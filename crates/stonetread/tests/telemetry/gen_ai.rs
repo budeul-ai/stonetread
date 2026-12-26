@@ -405,3 +405,92 @@ async fn a_retry_before_output_has_one_generation_with_the_reported_model() -> a
     assert_eq!(attr(model, WRITE), Some(&Value::I64(10)));
     Ok(())
 }
+/// The response model and token counters survive the buffered path. Error
+/// details and an endpoint echoing an application header are not attributes.
+#[tokio::test]
+async fn chat_json_observes_usage_without_recording_transport_data() -> anyhow::Result<()> {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+    use stonetread::{ChatOptions, OpenAiCompatible};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let handler = post(
+        |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+            let tag = headers["x-catalog"].to_str().unwrap();
+            assert_eq!(tag, "PRIVATE-route");
+            assert_eq!(body["stream"], false);
+            if body["model"] == "busy" {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error":{"message":tag,"code":"PRIVATE-code"}})),
+                );
+            }
+            let model = if body["model"] == "mirror" {
+                tag
+            } else {
+                "served-local"
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"PRIVATE-response"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":15,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":2}}
+                })),
+            )
+        },
+    );
+    let app = Router::new().route("/chat/completions", handler);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let spans = capture(Box::pin(async {
+        let options = ChatOptions::new()
+            .header("x-catalog", "PRIVATE-route")?
+            .json_model("normal")
+            .json_model("mirror")
+            .json_model("busy");
+        let model = OpenAiCompatible::new("fixture", url, "PRIVATE-key")?.chat_options(options)?;
+        let mut builder = Runtime::builder()
+            .store(MemoryStore::new())
+            .model_provider(model);
+        for variant in ["normal", "mirror", "busy"] {
+            builder = builder.agent(
+                Agent::builder(variant)
+                    .model(format!("fixture:{variant}"))
+                    .build()?,
+            );
+        }
+        let rt = builder.build().await?;
+        for variant in ["normal", "mirror", "busy"] {
+            let run = RunRequest::new(ThreadId::generate(), variant)
+                .message(Message::user("PRIVATE-ticket"));
+            let outcome = rt.run(run).await?.wait().await?.outcome;
+            if variant == "busy" {
+                assert!(matches!(outcome, Outcome::Failed(_)));
+            } else {
+                assert_eq!(outcome, Outcome::Succeeded);
+            }
+        }
+        rt.shutdown().await;
+        Ok(())
+    }))
+    .await?;
+    server.abort();
+    let calls = named(&spans, "stonetread.model");
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        let requested = text(call, "gen_ai.request.model");
+        if requested == "normal" {
+            assert_eq!(text(call, "gen_ai.response.model"), "served-local");
+        } else {
+            assert!(attr(call, "gen_ai.response.model").is_none());
+        }
+        if requested != "busy" {
+            for (key, value) in [(INPUT, 15), (OUTPUT, 3), (READ, 4), (WRITE, 2)] {
+                assert_eq!(attr(call, key), Some(&Value::I64(value)));
+            }
+        }
+    }
+    Ok(())
+}

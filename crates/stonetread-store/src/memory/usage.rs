@@ -15,12 +15,11 @@ pub(super) fn thread_usage(
     task_id: Option<&str>,
 ) -> Result<ThreadUsage> {
     let scope = ExecutionScope::from(thread);
-    let Some(owner) = world.scopes.get(&scope).filter(|data| {
-        data.rows
-            .conversation
-            .as_ref()
-            .is_some_and(|row| row.deleted_at.is_none())
-    }) else {
+    let Some(owner) = world
+        .scopes
+        .get(&scope)
+        .filter(|data| data.rows.conversation.is_some() && data.rows.deleted_at.is_none())
+    else {
         return Ok(Report::new(thread, false).finish());
     };
     let mine = |run: &stonetread_core::RunRecord| {
@@ -68,7 +67,7 @@ pub(super) fn thread_usage(
     let mut runs: Vec<_> = scopes
         .map(|(_, data)| data)
         .filter(|data| {
-            !data.rows.standalone_purged
+            data.rows.deleted_at.is_none()
                 && (data.rows.scope == scope || data.rows.parent.as_ref() == Some(&scope))
         })
         .flat_map(|data| &data.rows.runs)

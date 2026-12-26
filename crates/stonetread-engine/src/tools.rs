@@ -521,6 +521,24 @@ fn choices_of(args: &Value) -> Vec<String> {
     })
 }
 
+// A later worker may tighten the policy but must not undo the original
+// refusal, including when a previously open gate left no approval question.
+fn retry_permitted(exec: &Exec, made: Option<&RunRecord>) -> bool {
+    if matches!(&exec.kind, CallKind::Toolset { toolset, .. } if !toolset.allows_unknown_retry()) {
+        return false;
+    }
+    if exec.runs_on == RunsOn::Toolset
+        && let Some((set, member)) = split_toolset_tool(&exec.name)
+        && let Some(original) = made.and_then(|run| run.agent_snapshot.as_ref())
+    {
+        return !original
+            .toolsets
+            .iter()
+            .any(|s| s.name == set && s.forbids_unknown_retry(member));
+    }
+    true
+}
+
 /// The unknown rules for a call that is `unknown` and has no result, decided by
 /// `carrying`'s functions. `made`: the run that made the call. What the tool said follows each
 /// sentence written here (D31). `Some`: the call was started again and is to run.
@@ -535,6 +553,11 @@ async fn unknown_rules(
     let stopped = made.is_some_and(|run| {
         run.status == stonetread_core::RunStatus::Cancelled || run.cancel_requested_at.is_some()
     });
+    if !retry_permitted(exec, made) {
+        batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
+        batch.write(live).await?;
+        return Ok(None);
+    }
     let idempotent = exec.kind.is_idempotent();
     if let Some(content) =
         carrying::unknown_is_final(stopped, exec.retries, idempotent, exec.allowed_by)
@@ -763,6 +786,18 @@ async fn carry_approved(
         exec.approved_by = approval.by;
         exec.retry = approval.retry;
         if exec.retry {
+            // A retry question may predate a stricter toolset configuration.
+            if !retry_permitted(&exec, asking.as_ref()) {
+                refusals.result(
+                    live,
+                    &call.tool_call_id,
+                    (ToolCallStatus::Approved, ToolCallStatus::Unknown),
+                    RESULT_UNKNOWN.to_owned(),
+                    None,
+                    None,
+                );
+                continue;
+            }
             exec.retries = 1;
         }
         exec.input = approval.input;

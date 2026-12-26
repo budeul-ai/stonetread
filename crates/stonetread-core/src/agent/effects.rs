@@ -1,6 +1,6 @@
 //! Effect declarations belong to the private run snapshot. Keep client and
 //! model schemas, remote listings and existing public snapshot literals intact.
-use super::{AgentSnapshot, ToolSpec, ToolsetTool, split_toolset_tool};
+use super::{AgentSnapshot, ToolSpec, ToolsetSnapshot, ToolsetTool, split_toolset_tool};
 use crate::{RunsOn, ToolEffect};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -34,16 +34,36 @@ impl AgentSnapshot {
     }
 }
 
+impl ToolsetSnapshot {
+    /// Pin the host's decision independently of later resolver changes.
+    #[doc(hidden)]
+    pub fn forbid_unknown_retry(&mut self) {
+        for member in &mut self.tools {
+            member.no_retry = true;
+        }
+    }
+
+    /// Whether this snapshot forbids replay of this member after an unknown result.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn forbids_unknown_retry(&self, name: &str) -> bool {
+        self.tools.iter().any(|t| t.name() == name && t.no_retry)
+    }
+}
+
 pub(super) trait Member {
     fn effect(&self) -> ToolEffect;
-    fn restore(self, effect: ToolEffect) -> Self;
+    fn no_retry(&self) -> bool {
+        false
+    }
+    fn restore(self, effect: ToolEffect, no_retry: bool) -> Self;
 }
 
 impl Member for ToolSpec {
     fn effect(&self) -> ToolEffect {
         self.host_effect
     }
-    fn restore(mut self, effect: ToolEffect) -> Self {
+    fn restore(mut self, effect: ToolEffect, _no_retry: bool) -> Self {
         self.host_effect = effect;
         self
     }
@@ -53,7 +73,11 @@ impl Member for ToolsetTool {
     fn effect(&self) -> ToolEffect {
         self.declared_effect()
     }
-    fn restore(self, effect: ToolEffect) -> Self {
+    fn no_retry(&self) -> bool {
+        self.no_retry
+    }
+    fn restore(mut self, effect: ToolEffect, no_retry: bool) -> Self {
+        self.no_retry = no_retry;
         ToolsetTool::effect(self, effect)
     }
 }
@@ -62,6 +86,8 @@ impl Member for ToolsetTool {
 struct Entry<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effect: Option<ToolEffect>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_retry: bool,
     #[serde(flatten)]
     tool: T,
 }
@@ -74,6 +100,7 @@ pub(super) fn serialize<T: Member + Serialize, S: Serializer>(
         let effect = tool.effect();
         Entry {
             effect: (effect != ToolEffect::Unknown).then_some(effect),
+            no_retry: tool.no_retry(),
             tool,
         }
     }))
@@ -84,6 +111,10 @@ pub(super) fn deserialize<'de, T: Member + Deserialize<'de>, D: Deserializer<'de
 ) -> Result<Vec<T>, D::Error> {
     Ok(Vec::<Entry<T>>::deserialize(de)?
         .into_iter()
-        .map(|entry| entry.tool.restore(entry.effect.unwrap_or_default()))
+        .map(|entry| {
+            entry
+                .tool
+                .restore(entry.effect.unwrap_or_default(), entry.no_retry)
+        })
         .collect())
 }

@@ -184,7 +184,7 @@ async fn owners_and_concurrent_calls_never_share_a_session() {
 }
 
 #[tokio::test]
-async fn persistent_tools_and_ambiguous_ownership_cannot_enter_an_isolated_session() {
+async fn unconfigured_or_ambiguous_ownership_cannot_enter_an_isolated_session() {
     let server = raw_server(serve).await;
     let bound = || {
         scoped(&server.url)
@@ -195,7 +195,15 @@ async fn persistent_tools_and_ambiguous_ownership_cannot_enter_an_isolated_sessi
         .gate(|_, _, _| PermissionDecision::Open)
         .build()
         .unwrap();
-    assert!(set.list_tools(&run_start("alice")).await.is_err());
+    assert!(set.list_tools(&run_start("bob")).await.is_err());
+    assert!(
+        bound()
+            .build()
+            .unwrap()
+            .list_tools(&run_start("alice"))
+            .await
+            .is_err()
+    );
     assert!(
         set.call(call("track", json!({})), &cx("alice"))
             .await
@@ -807,3 +815,6 @@ async fn short_credentials_match_explicit_echoes_without_blocking_normal_tool_na
         deleted(&server, 1).await;
     }
 }
+
+#[path = "session/agent.rs"]
+mod agent;

@@ -1925,3 +1925,49 @@ async fn usage_has_one_snapshot_across_pools_and_concurrent_updates() {
         .unwrap();
     assert_eq!(isolation, "READ-COMMITTED");
 }
+
+/// Pause at a connection boundary, without relying on which worker wins a race.
+/// A sorted read must not choose a queued ID and return its later running row.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn sorted_run_filters_and_rows_come_from_one_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(db) = database().await else { return };
+    let queued = contract::build::queued(&db.harness, "ordered", "one", AGENT, Some(KIM)).await;
+    let key = queued.run_ref();
+    let writer = db.store().await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let target = key.clone();
+    let pool = MysqlStore::pool_options()
+        .max_connections(1)
+        .before_acquire(move |_, _| {
+            let nth = counter.fetch_add(1, Ordering::SeqCst);
+            let writer = writer.clone();
+            let target = target.clone();
+            Box::pin(async move {
+                if nth == 1 {
+                    let result = writer.start_run(&target, start_by(POD_1)).await.unwrap();
+                    assert!(matches!(result, StartOutcome::Started(_)));
+                }
+                Ok(true)
+            })
+        })
+        .connect(&db.url)
+        .await
+        .unwrap();
+    let reader = MysqlStore::from_pool(pool).await.unwrap();
+    reads.store(0, Ordering::SeqCst);
+    let query = stonetread_core::RunQuery::new("ordered")
+        .statuses([RunStatus::Queued])
+        .highest_input_first()
+        .limit(1);
+    let rows = reader.runs(&query).await.unwrap();
+    // On an atomic implementation this second lookup triggers the competing start.
+    let current = reader.run(&key).await.unwrap().unwrap();
+    assert_eq!(current.status, RunStatus::Running);
+    assert_eq!(rows, [queued]);
+}

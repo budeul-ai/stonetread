@@ -631,3 +631,37 @@ pub async fn late_foreground_commands_cannot_launch_or_mutate_teams(h: &Harness)
     assert_eq!(unchanged.state, previous.state);
     assert_eq!(events(h, "t-1").await, before);
 }
+
+pub async fn parity_a_late_finish_cannot_restore_a_purged_childs_state(h: &Harness) {
+    let teams = h.store.team_store().unwrap();
+    let seed = team("parent", "root");
+    assert!(teams.save_team(seed.clone(), vec![], &quiet).await.unwrap());
+    let run = teams
+        .admit_team_run(task(&seed, "worker", "worker"), 1, &quiet)
+        .await
+        .unwrap()
+        .unwrap()
+        .run
+        .run_ref();
+    let StartOutcome::Started(row) = h.store.start_run(&run, start_by(POD_1)).await.unwrap() else {
+        panic!("expected start")
+    };
+    h.second
+        .delete_thread(&thread("parent"), &quiet)
+        .await
+        .unwrap();
+    assert!(h.second.purge_thread(&thread("parent"), 1).await.unwrap());
+    // Only the first event has gone. A previously fenced finish can still arrive.
+    let mut done = finish(RunStatus::Cancelled);
+    done.state = Some(json!({"stale":true}));
+    Writer::of(&row).finish(&*h.store, done).await;
+    assert_eq!(h.second.scope_state(&run.scope).await.unwrap(), None);
+    super::build::purge_all(h, "parent", 1).await;
+    assert_eq!(h.second.scope_state(&run.scope).await.unwrap(), None);
+    let heads = h
+        .second
+        .thread_heads(std::slice::from_ref(&run.scope))
+        .await
+        .unwrap();
+    assert!(heads[0].deleted_at.is_some());
+}

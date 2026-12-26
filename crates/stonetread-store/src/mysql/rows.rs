@@ -119,6 +119,43 @@ pub(super) const LEAN_RUN_COLUMNS: &str = "r.id, t.scope_key, r.run_key, r.agent
      r.lease_owner, r.attempt, r.failed_attempts, r.lease_handed_over, r.lease_until, \
      r.write_seq, r.cancel_requested_at, r.created_at, r.started_at, r.finished_at";
 
+/// Summary search does not need the stored request or agent snapshot.
+pub(super) const SUMMARY_COLUMNS: &str =
+    "r.id, t.scope_key, r.run_key, r.agent_key, r.summary, r.summary_usable, r.finished_at";
+
+pub(super) fn summary_row(row: &MySqlRow) -> Res<Option<RunSummary>> {
+    read_summary(
+        row,
+        &ExecutionScope::from_storage_key(row.try_get("scope_key")?),
+        &row.try_get::<String, _>("run_key")?.into(),
+        &row.try_get::<String, _>("agent_key")?.into(),
+        optional_utc(row, "finished_at")?,
+    )
+}
+
+fn read_summary(
+    row: &MySqlRow,
+    scope: &ExecutionScope,
+    run_id: &stonetread_core::RunId,
+    agent: &AgentKey,
+    finished_at: Option<UtcDateTime>,
+) -> Res<Option<RunSummary>> {
+    let usable: bool = row.try_get("summary_usable")?;
+    Ok(row
+        .try_get::<Option<Value>, _>("summary")?
+        .filter(|_| usable)
+        .and_then(|summary| {
+            Some(RunSummary {
+                scope: scope.clone(),
+                run_id: run_id.clone(),
+                agent: agent.clone(),
+                request: summary.get("request")?.as_str()?.to_owned(),
+                response: summary.get("response")?.as_str()?.to_owned(),
+                finished_at: finished_at?,
+            })
+        }))
+}
+
 /// A run row: its BIGINT id and the record.
 pub(super) struct RunRow {
     pub id: u64,
@@ -130,20 +167,7 @@ pub(super) fn run_row(row: &MySqlRow) -> Res<RunRow> {
     let run_id: stonetread_core::RunId = row.try_get::<String, _>("run_key")?.into();
     let agent: AgentKey = row.try_get::<String, _>("agent_key")?.into();
     let finished_at: Option<UtcDateTime> = optional_utc(row, "finished_at")?;
-    let summary_usable: bool = row.try_get("summary_usable")?;
-    let summary = row
-        .try_get::<Option<Value>, _>("summary")?
-        .filter(|_| summary_usable)
-        .and_then(|summary| {
-            Some(RunSummary {
-                scope: scope.clone(),
-                run_id: run_id.clone(),
-                agent: agent.clone(),
-                request: summary.get("request")?.as_str()?.to_owned(),
-                response: summary.get("response")?.as_str()?.to_owned(),
-                finished_at: finished_at?,
-            })
-        });
+    let summary = read_summary(row, &scope, &run_id, &agent, finished_at)?;
     let error = match row.try_get::<Option<String>, _>("error_code")? {
         Some(code) => {
             let message = row
