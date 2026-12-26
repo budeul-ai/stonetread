@@ -24,6 +24,9 @@ pub struct ToolsetTool {
     // Only a trusted host can bind this. Raw server listings are untrusted.
     #[serde(skip)]
     pub(crate) host_effect: ToolEffect,
+    // Only the private run snapshot may restore this host restriction.
+    #[serde(skip)]
+    pub(crate) no_retry: bool,
     name: String,
     description: String,
     input_schema: Value,
@@ -40,12 +43,23 @@ impl ToolsetTool {
         ToolsetToolBuilder {
             tool: Self {
                 host_effect: ToolEffect::Unknown,
+                no_retry: false,
                 name: name.into(),
                 description: String::new(),
                 input_schema: crate::model::no_arguments_schema(),
                 annotations: ToolAnnotations::default(),
                 idempotent: false,
             },
+        }
+    }
+
+    /// The original server declaration, without private retry metadata.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_gate(&self) -> Self {
+        Self {
+            no_retry: false,
+            ..self.clone()
         }
     }
 
@@ -426,6 +440,14 @@ pub trait Toolset: Send + Sync + 'static {
         false
     }
 
+    /// May the engine ever send a call again after an unknown outcome?
+    /// The default preserves the tool's retry and approval rules. Returning
+    /// false makes the outcome final even on recovery or an approved retry.
+    /// The application can then reconcile effects with the original service.
+    fn allows_unknown_retry(&self) -> bool {
+        true
+    }
+
     /// The toolset's own gate. The default asks for approval on every call, with the message
     /// "Run {toolset}__{tool}?".
     fn gate(
@@ -483,6 +505,9 @@ impl<T: Toolset + ?Sized> Toolset for std::sync::Arc<T> {
     }
     fn requires_approval(&self) -> bool {
         (**self).requires_approval()
+    }
+    fn allows_unknown_retry(&self) -> bool {
+        (**self).allows_unknown_retry()
     }
 
     fn gate(&self, tool: &ToolsetTool, args: &Value, cx: &ToolContext) -> PermissionDecision {

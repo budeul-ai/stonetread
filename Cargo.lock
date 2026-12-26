@@ -3264,6 +3264,7 @@ version = "0.3.6"
 dependencies = [
  "axum",
  "futures",
+ "hex",
  "http",
  "lru",
  "moka",
@@ -3272,6 +3273,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2",
  "sse-stream",
  "stonetread-core",
  "stonetread-engine",

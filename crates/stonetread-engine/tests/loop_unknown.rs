@@ -1090,6 +1090,50 @@ async fn sent_then_switched(backend: Backend, name: &str) -> Option<()> {
     Some(())
 }
 
+crate::both!(a_taker_cannot_relax_the_original_toolsets_replay_restriction);
+async fn a_taker_cannot_relax_the_original_toolsets_replay_restriction(backend: Backend) {
+    let hold = support::Hold::new();
+    let tools = on_kims_account(&hold);
+    tools.allow_unknown_retry(false);
+    let model = ScriptedProvider::new()
+        .then_call("n__w", json!({}))
+        .then_text("Checking the original service");
+    let Some(h) = Harness::agents_on(
+        backend,
+        2,
+        Parts::new(&model).agent(agent("a").toolset(tools.clone()).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("original");
+    let run = h
+        .a()
+        .engine
+        .run(
+            ask(&t, "a")
+                .message(stonetread_core::Message::user("Please send").author(minsu()))
+                .requested_by(minsu()),
+        )
+        .await
+        .unwrap();
+    hold.entered().await;
+    h.a().kill();
+    // Same account, policy and idempotent tool. The resolver now permits
+    // retries, but the owner of the original attempt explicitly forbade one.
+    tools.allow_unknown_retry(true);
+    hold.release();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+    let call = calls_named(&h, &t, "n__w").await.remove(0);
+    assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
+    assert_eq!(tools.calls().len(), 1);
+    assert_eq!(h.questions(&t).await.len(), 0);
+    assert_eq!(model.remaining(), 0);
+}
+
 crate::both!(a_sent_call_refused_at_its_retry_stays_unknown_and_says_so);
 /// An idempotent toolset call a gate opened, and an approved one.
 async fn a_sent_call_refused_at_its_retry_stays_unknown_and_says_so(backend: Backend) {

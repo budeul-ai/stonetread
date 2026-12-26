@@ -1,7 +1,10 @@
 //! A planetarium reads a public timetable over MCP. Each operation uses a
 //! short-lived session. The local service never receives a visitor credential.
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use anyhow::ensure;
@@ -13,7 +16,6 @@ use serde_json::{Value, json};
 use stonetread::mcp::{CallAccount, McpToolset, McpToolsetBuilder, ProtocolRevision};
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
-use stonetread::{ToolsetCall, ToolsetCallError};
 
 const SESSION: &str = "mcp-session-id";
 const ACCOUNT: &str = "public-timetable";
@@ -22,10 +24,14 @@ const ACCOUNT: &str = "public-timetable";
 struct Sky {
     open: BTreeSet<String>,
     issued: usize,
+    listed: BTreeSet<String>,
+    calls: BTreeSet<String>,
     reads: usize,
     closed: usize,
     expired: usize,
-    expire_next: bool,
+    refused: usize,
+    fail_next_call: Option<StatusCode>,
+    revoke_on_list: Option<Arc<AtomicBool>>,
 }
 
 type Service = Arc<Mutex<Sky>>;
@@ -59,19 +65,33 @@ async fn operation(
     }
     match body["method"].as_str() {
         Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
-        Some("tools/list") if std::mem::take(&mut sky.expire_next) => {
-            // A 404 retires the session at the server. The client must not
-            // renew it, resend the request or try to delete it again.
-            assert!(sky.open.remove(session));
-            sky.expired += 1;
-            StatusCode::NOT_FOUND.into_response()
+        Some("tools/list") => {
+            // The example has a single page. No session is reused by another run.
+            assert!(sky.listed.insert(session.to_owned()));
+            if let Some(allowed) = sky.revoke_on_list.take() {
+                allowed.store(false, Ordering::SeqCst);
+            }
+            reply(json!({"tools":[{
+                "name":"doors","description":"Local opening time for today's public show.",
+                "inputSchema":{"type":"object","additionalProperties":false}
+            }]}))
+            .into_response()
         }
-        Some("tools/list") => reply(json!({"tools":[{
-            "name":"doors","description":"Local opening time for today's public show.",
-            "inputSchema":{"type":"object","additionalProperties":false}
-        }]}))
-        .into_response(),
         Some("tools/call") if body["params"]["name"] == "doors" => {
+            assert!(sky.listed.contains(session));
+            assert!(sky.calls.insert(session.to_owned()));
+            match sky.fail_next_call.take() {
+                Some(StatusCode::NOT_FOUND) => {
+                    assert!(sky.open.remove(session));
+                    sky.expired += 1;
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Some(code) => {
+                    sky.refused += 1;
+                    return code.into_response();
+                }
+                None => {}
+            }
             sky.reads += 1;
             reply(json!({"content":[{"type":"text","text":"18:45"}],"isError":false}))
                 .into_response()
@@ -96,46 +116,35 @@ fn service(url: &str) -> McpToolsetBuilder {
         .timeout(Duration::from_secs(4))
 }
 
-async fn visit(url: &str, member: &str, consent: bool) -> anyhow::Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum Visit {
+    Read,
+    Reject,
+    Withdraw,
+    Expired,
+    Unauthorized,
+}
+
+async fn visit(url: &str, sky: &Service, member: &str, scenario: Visit) -> anyhow::Result<()> {
     let visitor = Author::user(member);
-    let owner = visitor.clone();
-    let endpoint = url.to_owned();
-    let tool = Tool::builder("show_time")
-        .description("Check when the planetarium opens today.")
-        .input_schema(json!({"type":"object","additionalProperties":false}))
-        .function(move |cx, _| {
-            let endpoint = endpoint.clone();
-            let owner = owner.clone();
-            async move {
-                // The runtime supplies the requester's actual execution context.
-                // Recheck the visitor's choice immediately before dispatch.
-                let account = CallAccount::without_bearer(ACCOUNT, owner);
-                let lookup = ToolsetCall {
-                    tool: "doors".into(),
-                    arguments: json!({}),
-                };
-                match service(&endpoint)
-                    .call_once(account, lookup, &cx, async { consent })
-                    .await
-                {
-                    Ok(value) if value["isError"] != true => value["content"][0]["text"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| ToolError::new("Missing time")),
-                    Err(ToolsetCallError::Unknown(_)) => {
-                        Err(ToolError::unknown("Time unconfirmed"))
-                    }
-                    _ => Err(ToolError::new("Timetable unavailable")),
-                }
+    let allowed = Arc::new(AtomicBool::new(true));
+    let access = allowed.clone();
+    let tools = service(url)
+        .for_account_without_bearer(ACCOUNT, visitor.clone())
+        .gate(move |tool, args, _| {
+            if access.load(Ordering::SeqCst) && tool.name() == "doors" && args == &json!({}) {
+                PermissionDecision::approval("Read the planetarium timetable?")
+            } else {
+                PermissionDecision::deny("Timetable access withdrawn")
             }
         })
-        .effect(ToolEffect::ReadOnly);
+        .build()?;
     let model = ScriptedProvider::new()
-        .then_call("show_time", json!({}))
+        .then_call("sky__doors", json!({}))
         .then_text("Done");
     let agent = Agent::builder("guide")
         .model("scripted")
-        .tool(tool)
+        .toolset(tools)
         .build()?;
     let rt = Runtime::builder()
         .agent(agent)
@@ -143,20 +152,55 @@ async fn visit(url: &str, member: &str, consent: bool) -> anyhow::Result<()> {
         .store(MemoryStore::new())
         .build()
         .await?;
-    let finished = rt
+    let thread = ThreadId::generate();
+    let first = rt
         .run(
-            RunRequest::new("lobby", "guide")
-                .message(Message::user("When can we enter?").author(&visitor)),
+            RunRequest::new(&thread, "guide")
+                .message(Message::user("When can we enter?").author(&visitor))
+                .requested_by(visitor.clone()),
         )
         .await?
         .wait()
         .await?;
-    ensure!(finished.outcome == Outcome::Succeeded);
+    let Outcome::Interrupted(asks) = first.outcome else {
+        anyhow::bail!("Missing visitor approval")
+    };
+    ensure!(asks.len() == 1);
+    let q = &asks[0];
+    ensure!(q.tool.as_deref() == Some("sky__doors") && q.account.as_deref() == Some(ACCOUNT));
+    ensure!(
+        q.requested_by.as_ref() == Some(&visitor) && q.account_owner.as_ref() == Some(&visitor)
+    );
+    // Another visitor cannot approve this operation, even at a public endpoint.
+    ensure!(
+        rt.answer(
+            &thread,
+            [Answer::approve(&q.id)],
+            &Author::user("bystander")
+        )
+        .await
+        .is_err()
+    );
+    let answer = match scenario {
+        Visit::Reject => Answer::reject(&q.id),
+        other => {
+            let mut service = sky.lock().unwrap();
+            match other {
+                Visit::Withdraw => service.revoke_on_list = Some(allowed),
+                Visit::Expired => service.fail_next_call = Some(StatusCode::NOT_FOUND),
+                Visit::Unauthorized => service.fail_next_call = Some(StatusCode::UNAUTHORIZED),
+                Visit::Read | Visit::Reject => {}
+            }
+            Answer::approve(&q.id)
+        }
+    };
+    let done = rt.answer(&thread, [answer], &visitor).await?.wait().await?;
+    ensure!(done.outcome == Outcome::Succeeded && done.pending_questions.is_empty());
     let observed = model.requests()[1]
         .messages()
         .iter()
         .any(|row| row.text().contains("18:45"));
-    ensure!(observed == consent);
+    ensure!(observed == (scenario == Visit::Read));
     rt.shutdown().await;
     model.assert_done();
     Ok(())
@@ -182,17 +226,17 @@ async fn example() -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("could not discover the public timetable"))?;
     ensure!(listing.tools.len() == 1 && listing.tools[0].name() == "doors");
     tokio::try_join!(
-        visit(&endpoint, "visitor", true),
-        visit(&endpoint, "guest", true)
+        visit(&endpoint, &sky, "visitor", Visit::Read),
+        visit(&endpoint, &sky, "guest", Visit::Read)
     )?;
-    visit(&endpoint, "visitor", false).await?;
-    sky.lock().unwrap().expire_next = true;
-    ensure!(
-        service(&endpoint)
-            .discover_once(account(), &owner)
-            .await
-            .is_err()
-    );
+    for scenario in [
+        Visit::Reject,
+        Visit::Withdraw,
+        Visit::Expired,
+        Visit::Unauthorized,
+    ] {
+        visit(&endpoint, &sky, "visitor", scenario).await?;
+    }
     tokio::time::timeout(Duration::from_secs(5), async {
         while !sky.lock().unwrap().open.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -201,9 +245,12 @@ async fn example() -> anyhow::Result<()> {
     .await?;
     server.abort();
     let state = sky.lock().unwrap();
-    ensure!((state.issued, state.closed, state.expired, state.reads) == (5, 4, 1, 2));
+    ensure!((state.reads, state.calls.len(), state.expired, state.refused) == (2, 4, 1, 1));
+    ensure!(state.issued == state.listed.len() && state.issued == state.closed + state.expired);
     println!(
-        "Planetarium opens at 18:45. Two visits, one withdrawal. Four sessions closed and one expired."
+        "Planetarium opens at 18:45. Two visitors, one rejection, one withdrawal. \
+        One 404 and one 401, no replay. {} sessions closed, {} expired.",
+        state.closed, state.expired
     );
     Ok(())
 }
@@ -216,7 +263,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn visitors_are_isolated_and_withdrawal_and_expiry_never_read_the_schedule() {
+    async fn visitor_approvals_are_isolated_and_failed_calls_are_never_replayed() {
         super::example().await.unwrap();
     }
 }
