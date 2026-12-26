@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.6
+
+- Plan independent root tasks with `TaskGraph` in Rust and Python. Evaluate dependencies, usable results, capacity and pending cancellation from the application's current snapshot. The graph keeps no additional execution state.
+- Set `task_timeout` to bound elapsed task time while retaining a separate active execution budget. With no explicit deadline the existing behavior is preserved.
+- Offer time-limited approval of an action on a specific resource revision. Root tasks must explicitly opt in to reuse it. Default grant listings omit expired approvals. Request `include_revoked` for historical rows.
+- Identify the original toolset and host-declared `ToolEffect` in task outcomes. Older records and undeclared effects are unknown. A declaration does not grant permission or change retry behavior.
+- Recover job leases consistently across workers, honor the store's next retry time, and commit each result together with its follow-up jobs.
+- Run the field guide proofing desk and observatory timetable examples without credentials. Upgrade all workers sharing a store before using new task options. No additional database migration is required from 0.3.5.
+
 ## 0.3.5
 
 - Opt into an isolated MCP 2025-11-25 HTTP session for each tool discovery or direct call. The session stays with that operation and is closed on a best-effort basis. Expired sessions do not cause another tool call.
