@@ -818,3 +818,6 @@ async fn short_credentials_match_explicit_echoes_without_blocking_normal_tool_na
 
 #[path = "session/agent.rs"]
 mod agent;
+
+#[path = "session/owner.rs"]
+mod owner_calls;

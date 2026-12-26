@@ -107,7 +107,7 @@ fn reflects(text: &str, secret: &str) -> bool {
     })
 }
 
-fn echoes(value: &Value, secret: &str) -> bool {
+pub(super) fn echoes(value: &Value, secret: &str) -> bool {
     match value {
         Value::String(text) => reflects(text, secret),
         Value::Array(items) => items.iter().any(|v| echoes(v, secret)),

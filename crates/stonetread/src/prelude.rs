@@ -27,8 +27,9 @@ pub use crate::{
 };
 pub use crate::{
     Collaboration, TaskAction, TaskDecision, TaskEvent, TaskGraph, TaskHandle, TaskInputKey,
-    TaskInputReceipt, TaskInputStatus, TaskNode, TaskObservation, TaskOptions, TaskPlan,
-    TaskSnapshot, TaskSource, TaskStatus, TaskToolOutcome, TaskWatch, TeamLink, ToolOutcomeReason,
+    TaskInputObservation, TaskInputReceipt, TaskInputStatus, TaskNode, TaskObservation,
+    TaskOptions, TaskPlan, TaskSnapshot, TaskSource, TaskStatus, TaskToolOutcome, TaskWatch,
+    TeamLink, ToolOutcomeReason,
 };
 pub use crate::{
     DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,

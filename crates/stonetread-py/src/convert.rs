@@ -928,6 +928,21 @@ pub(crate) fn finished_run_to_py<'py>(
         .build("FinishedRun")
 }
 
+pub(crate) fn team_to_py<'py>(
+    py: Python<'py>,
+    link: Option<&stonetread::TeamLink>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let Some(team) = link else {
+        return Ok(py.None().into_bound(py));
+    };
+    Record::new(py)
+        .set("thread_id", team.thread.as_str())?
+        .set("root_id", team.root.as_str())?
+        .set("task_id", team.task.as_str())?
+        .set("instance_id", team.instance.as_str())?
+        .build("TeamLink")
+}
+
 /// `RunStart`.
 pub(crate) fn run_start_to_py<'py>(
     py: Python<'py>,
@@ -940,6 +955,7 @@ pub(crate) fn run_start_to_py<'py>(
         .set("requested_by", opt_author_to_py(py, start.requested_by())?)?
         .set("attempt", start.attempt())?
         .set("restored_model", start.restored_model())?
+        .set("team", team_to_py(py, start.team())?)?
         .set(
             "subagent_parent",
             subagent_parent_to_py(py, start.subagent_parent())?,

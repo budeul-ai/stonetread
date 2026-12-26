@@ -13,6 +13,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | --- | --- |
 | `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
 | `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |
+| `visit-request` | [도서관 열람 신청](src/bin/visit-request.rs). 실행 준비 시 열람실 업무인지 확인하고, 자료 도착과 방문 시간 입력 중 어느 실행에 답변이 남았는지 구분한다. 메모리 저장소와 합성 모델을 쓴다. |
 | `app-proof-desk` | [조류 도감 인쇄 전 검토](https://budeul-ai.github.io/stonetread/examples/multi-agent/#proof-desk). 조판 인계와 도판 판본별 승인, 병렬 검토, 부적합 도판의 인쇄 보류를 외부 계정 없이 확인한다. [Rust 앱](src/bin/app-proof-desk.rs) · [조판 작업](src/bin/app-proof-desk/typesetter.rs) |
 | `app-index-jobs` | [문서 색인과 재검토](src/bin/app-index-jobs.rs). 앱이 제공한 저장소 어댑터로 중복 이벤트와 후속 작업을 처리한다. |
 | `runtime-task-approval` | [위임 승인](../../docs/design/delegated-approvals.md)을 켜고 같은 Task의 메일 요청 두 건 중 한 건만 허용한다. 실제 메일을 보내지 않고 도구별 결과와 메모리에 기록한 수신자를 대조한다. [Rust](src/bin/runtime-task-approval.rs) · [Python](python/runtime-task-approval.py) |
@@ -25,6 +26,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `gemini-approval` | `GEMINI_API_KEY`를 설정하면 실제 Gemini가 임의의 슬롯을 조회한다. 승인 대기 중 Runtime을 다시 열고, 승인 후 로컬 장부에 한 번만 기록했는지와 영수증을 검증한다. 기본값은 `gemini-3.5-flash-lite`이며 `STONETREAD_GEMINI_MODEL`로 함수 호출과 JSON 응답을 함께 지원하는 다른 Gemini 모델 ID를 지정할 수 있다. API 비용이 발생할 수 있다. [Rust](src/bin/gemini-approval.rs) · [Python](python/gemini-approval.py) |
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
+| `seed-kiosk` | [씨앗 도서관](src/bin/seed-kiosk.rs)이 모델·Agent 없이 `call_once_for`로 예약을 전송한다. 소유자 불일치, 인자 변경, 응답 유실 뒤 중복 접수를 확인한다. |
 | `reading-room` | [지도 열람실](src/bin/reading-room.rs)에서 한 판본의 열람만 허용한다. `ToolContext::recheck_grant()`로 스캔 전 철회와 스캔 뒤 공개 전 철회를 구분한다. |
 | `observatory` | [천문관 시간표](src/bin/observatory.rs)를 `Agent::builder(...).toolset(...)`으로 조회한다. 두 사용자의 세션 격리와 승인·거절·철회, 401·404 후 재전송 방지와 세션 정리를 확인한다. |
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |

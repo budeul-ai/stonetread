@@ -689,6 +689,13 @@ impl McpToolset {
             ));
         }
         let peer = conn.service.peer().clone();
+        // Owner operations can send a tool call without a runtime context.
+        // Determine ambiguous HTTP outcomes from the actual RPC method.
+        let step = if matches!(&request, ClientRequest::CallToolRequest(_)) {
+            Step::Call
+        } else {
+            Step::Other
+        };
         // This step fails only when the request never reached the client's worker.
         let handle = peer
             .send_request_with_option(request, PeerRequestOptions::with_timeout(remaining))
@@ -701,11 +708,6 @@ impl McpToolset {
                 Failure::NotSent("the request to the tool server could not be made".into())
             })?;
         let id = handle.id.clone();
-        let step = if cx.is_some() {
-            Step::Call
-        } else {
-            Step::Other
-        };
         let guard = CancelOnDrop {
             peer: Some(peer),
             id: id.clone(),
@@ -1094,7 +1096,7 @@ mod session;
 use session::Channel;
 
 pub use catalog::McpToolCatalog;
-pub use once::CallAccount;
+pub use once::{CallAccount, McpCallCheck};
 
 impl McpToolset {
     fn configured_gate(

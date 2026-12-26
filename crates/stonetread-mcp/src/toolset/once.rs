@@ -8,11 +8,11 @@ use stonetread_core::{
     Author, PermissionDecision, ToolContext, ToolError, ToolsetCall, ToolsetCallError, limits,
 };
 
-use super::{McpToolCatalog, McpToolsetBuilder, call_credential};
+use super::{McpToolCatalog, McpToolsetBuilder, call_credential, raw::Dispatch};
 use crate::credentials::CredentialRequest;
 
-/// The verified connection, its owner and optional bearer token for [`McpToolsetBuilder::call_once`]
-/// or [`McpToolsetBuilder::discover_once`].
+/// The verified connection, its owner and optional bearer token for [`McpToolsetBuilder::call_once`],
+/// [`McpToolsetBuilder::call_once_for`] or [`McpToolsetBuilder::discover_once`].
 /// The token is borrowed for one operation. The account is consumed and has no debug, cloning
 /// or serialization implementation.
 ///
@@ -64,7 +64,71 @@ impl<'a> CallAccount<'a> {
     }
 }
 
+/// The exact operation passed to [`McpToolsetBuilder::call_once_for`]'s last check.
+/// The application can compare these values with its original request and
+/// atomically claim the request ID. No token or approval identity is exposed.
+pub struct McpCallCheck {
+    request_id: String,
+    requested_by: Author,
+    account_id: String,
+    url: String,
+    call: ToolsetCall,
+}
+
+impl McpCallCheck {
+    /// The application's stable, local operation ID.
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    /// The authenticated requester, verified to be this account's owner.
+    #[must_use]
+    pub fn requested_by(&self) -> &Author {
+        &self.requested_by
+    }
+
+    /// The verified account's connection ID.
+    #[must_use]
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    /// The endpoint selected by the application.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The selected remote name and arguments after schema validation.
+    #[must_use]
+    pub fn call(&self) -> &ToolsetCall {
+        &self.call
+    }
+}
+
 impl McpToolsetBuilder {
+    fn unbound(&self) -> bool {
+        self.account_binding.is_none()
+            && self.config.account.is_none()
+            && self.config.account_owner.is_none()
+            && self.credentials.is_none()
+    }
+
+    fn accepts_once(&self, call: &ToolsetCall) -> bool {
+        self.unbound()
+            && self.gate.is_none()
+            && self.config.policy.is_none()
+            && self
+                .config
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.contains(&call.tool))
+            && !call.tool.trim().is_empty()
+            && call.arguments.is_object()
+            && limits::check_json("arguments", &call.arguments).is_ok()
+    }
+
     /// Inspect the verified owner's tools without starting a run or calling a tool.
     ///
     /// The application authenticates `requested_by` independently and verifies the server
@@ -91,12 +155,7 @@ impl McpToolsetBuilder {
         requested_by: &Author,
     ) -> Result<McpToolCatalog, ToolsetCallError> {
         let CallAccount { id, owner, token } = account;
-        if requested_by != &owner
-            || self.account_binding.is_some()
-            || self.config.account.is_some()
-            || self.config.account_owner.is_some()
-            || self.credentials.is_some()
-        {
+        if requested_by != &owner || !self.unbound() {
             return Err(ToolsetCallError::NotSent(
                 "invalid MCP discovery authorization".into(),
             ));
@@ -108,6 +167,82 @@ impl McpToolsetBuilder {
             .build_inner(true)
             .map_err(|_| ToolsetCallError::NotSent("invalid MCP discovery configuration".into()))?;
         Box::pin(set.fresh_catalog(token)).await
+    }
+
+    /// Send a single, already authorized owner operation outside a runtime.
+    ///
+    /// Authenticate the requester and verify the destination and authorization
+    /// before calling. Select the allowed `tools` explicitly. The builder must
+    /// have no account, credentials, gate or policy. No agent, approval identity,
+    /// grant or question is created. Use [`Self::call_once`] with an existing
+    /// [`ToolContext`] for a runtime operation.
+    ///
+    /// `request_id` is 1–128 printable ASCII bytes without spaces. It stays
+    /// local. After a fresh listing and schema check, `before_call` receives
+    /// the exact operation once. Revalidate access and claim the ID in the
+    /// application's own journal there. Returning false or timing out stops
+    /// dispatch. The SDK never resends a call or deduplicates separate invocations.
+    /// Withhold private results unless access is still valid. Reconcile uncertain
+    /// effects with the original service, including after dropping a future.
+    ///
+    /// ```no_run
+    /// # use serde_json::{Value, json};
+    /// # use stonetread_core::{Author, ToolsetCall, ToolsetCallError};
+    /// # use stonetread_mcp::{CallAccount, McpToolset, McpCallCheck};
+    /// # async fn submit(
+    /// #     token: &str, requester: &Author, request_id: &str,
+    /// #     claim: impl AsyncFnOnce(McpCallCheck) -> bool,
+    /// # ) -> Result<Value, ToolsetCallError> {
+    /// let account = CallAccount::new("stock-1", Author::user("sam"), token);
+    /// let call = ToolsetCall { tool: "reserve".into(), arguments: json!({"item": "A7"}) };
+    /// McpToolset::http("stock", "https://stock.example/mcp")
+    ///     .tools(["reserve"])
+    ///     .call_once_for(account, call, requester, request_id, |check| async move {
+    ///         claim(check).await
+    ///     })
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn call_once_for<Fut>(
+        self,
+        account: CallAccount<'_>,
+        call: ToolsetCall,
+        requested_by: &Author,
+        request_id: &str,
+        before_call: impl FnOnce(McpCallCheck) -> Fut,
+    ) -> Result<Value, ToolsetCallError>
+    where
+        Fut: Future<Output = bool>,
+    {
+        let CallAccount { id, owner, token } = account;
+        if requested_by != &owner
+            || requested_by.validate().is_err()
+            || request_id.is_empty()
+            || request_id.len() > limits::MAX_ID_LEN
+            || !request_id.bytes().all(|b| b.is_ascii_graphic())
+            || !self.accepts_once(&call)
+        {
+            return Err(ToolsetCallError::NotSent("invalid owner operation".into()));
+        }
+        let checked = McpCallCheck {
+            request_id: request_id.to_owned(),
+            requested_by: requested_by.clone(),
+            account_id: id.clone(),
+            url: self.config.url.clone(),
+            call: call.clone(),
+        };
+        let mut builder = self.account(id).account_owner(owner);
+        builder.without_bearer = token.is_none();
+        let set = builder.retry_calls(false).build_inner(true).map_err(|_| {
+            ToolsetCallError::NotSent("invalid owner operation configuration".into())
+        })?;
+        let source = Dispatch::Owner {
+            requester: requested_by,
+            token,
+        };
+        // Defer even the synchronous part of the callback until the live
+        // tool has been selected and the arguments validated.
+        Box::pin(set.dispatch_raw(call, source, async move { before_call(checked).await })).await
     }
 
     /// Dispatch one operation the application authorized for the requesting account owner.
@@ -144,16 +279,7 @@ impl McpToolsetBuilder {
         before_call: impl Future<Output = bool>,
     ) -> Result<Value, ToolsetCallError> {
         let CallAccount { id, owner, token } = account;
-        if self.gate.is_some()
-            || self.config.policy.is_some()
-            || !self
-                .config
-                .tools
-                .as_ref()
-                .is_some_and(|tools| tools.contains(&call.tool))
-            || call.tool.trim().is_empty()
-            || !call.arguments.is_object()
-            || limits::check_json("arguments", &call.arguments).is_err()
+        if !self.accepts_once(&call)
             || cx.is_cancelled()
             || cx.requested_by() != Some(&owner)
             || cx.approved_by().is_some_and(|by| by != &owner)

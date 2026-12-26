@@ -3,7 +3,10 @@
 //!
 //! To bind a user account, start with [`McpToolsetBuilder::for_account`]. For an operation
 //! authorized by the requesting account owner, pass a [`CallAccount`] to
-//! [`McpToolsetBuilder::call_once`]. To inspect its tools first, use
+//! [`McpToolsetBuilder::call_once`] with a runtime context or
+//! [`McpToolsetBuilder::call_once_for`] with a verified requester and local
+//! request ID. Only the runtime manages approval questions, grants and
+//! resumption. To inspect the available tools first, use
 //! [`McpToolsetBuilder::discover_once`] or [`McpToolset::discover`] without starting a run.
 //!
 //! All builders default to MCP 2026-07-28. Select [`ProtocolRevision::V2025_11_25`] for
@@ -87,4 +90,4 @@ mod toolset;
 pub use config::McpToolsetConfig;
 pub use connect::ProtocolRevision;
 pub use credentials::{CredentialPurpose, CredentialRequest};
-pub use toolset::{CallAccount, McpToolCatalog, McpToolset, McpToolsetBuilder};
+pub use toolset::{CallAccount, McpCallCheck, McpToolCatalog, McpToolset, McpToolsetBuilder};

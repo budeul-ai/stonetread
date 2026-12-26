@@ -482,15 +482,7 @@ impl PyToolContext {
     /// Stable task and agent instance identifiers when this tool belongs to a team.
     #[getter]
     fn team<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let Some(team) = self.cx.team() else {
-            return Ok(py.None().into_bound(py));
-        };
-        convert::Record::new(py)
-            .set("thread_id", team.thread.as_str())?
-            .set("root_id", team.root.as_str())?
-            .set("task_id", team.task.as_str())?
-            .set("instance_id", team.instance.as_str())?
-            .build("TeamLink")
+        convert::team_to_py(py, self.cx.team())
     }
 
     /// The original public question verified for this root task.

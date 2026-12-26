@@ -514,6 +514,20 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
     );
     let receipt = followup.deliver_event(&by, event("rev_2")).await.unwrap();
     assert_eq!(receipt.status, TaskInputStatus::Queued);
+    let previous = original
+        .input_observation(&by, key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = followup
+        .input_observation(&by, key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(previous.has_output);
+    assert_eq!(pending.receipt, receipt);
+    assert_eq!(pending.run_status, None);
+    assert!(!pending.has_output);
     second.release();
     let done = root.wait().await.unwrap();
     assert_eq!(done.status, TaskStatus::Completed, "{done:?}");
