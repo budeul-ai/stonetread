@@ -2,6 +2,7 @@
 
 mod approval;
 mod arguments;
+pub(crate) mod job;
 pub(crate) mod toolset;
 
 use proc_macro2::{Span, TokenStream};

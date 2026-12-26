@@ -21,6 +21,9 @@ pub use mysql::agents::MysqlAgents;
 mod checks;
 mod dispatch;
 mod finish;
+pub mod jobs;
+#[cfg(feature = "mysql")]
+pub use mysql::jobs::MysqlJobs;
 mod memory;
 #[cfg(feature = "mysql")]
 mod mysql;

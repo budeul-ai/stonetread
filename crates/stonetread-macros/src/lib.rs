@@ -76,3 +76,17 @@ pub fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
         Err(error) => error.to_compile_error().into(),
     }
 }
+
+/// Register an asynchronous function as a typed background job with `Jobs::on`.
+/// Write `async fn f([cx: JobContext,] event: E) -> JobResult`, where the event is
+/// owned, serializable and deserializable. `#[job]` uses the function name and
+/// version 1. Override them with `#[job(name = "index", version = 2)]`.
+/// `attempts` (default 3) includes the first execution. Set it to 1 to avoid
+/// replay after a crash. `timeout_ms` defaults to 30000.
+#[proc_macro_attribute]
+pub fn job(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match expand::job::expand(attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}

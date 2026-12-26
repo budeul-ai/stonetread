@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- Register typed background work with Rust `#[job]` and `Jobs::new().on(handler)`. An event can start multiple handlers. A successful handler can schedule the next steps atomically. Workers support bounded retries, lease recovery, cancellation and status checks.
+- Apply the additive MySQL migration 0011 with `MysqlStore::migrate` before enabling jobs. The in-process queue needs no database.
+
 ## 0.3.3
 
 - Rust and Python applications can deliver an event reference to an independent task, then look up the input receipt after a disconnect. Delivery is scoped to the requester and the original task. An event cannot answer an approval.

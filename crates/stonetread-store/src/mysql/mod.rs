@@ -13,6 +13,7 @@ pub(crate) mod agents;
 mod dispatch;
 mod grants;
 mod input;
+pub(crate) mod jobs;
 mod migrations;
 mod own;
 mod reads;
