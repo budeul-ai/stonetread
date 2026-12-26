@@ -71,7 +71,8 @@ pub mod jobs;
 #[cfg(feature = "mysql")]
 pub use jobs::MysqlJobs;
 pub use jobs::{
-    JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs, MemoryJobs,
+    JobBackend, JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs,
+    MemoryJobs,
 };
 #[cfg(feature = "mcp")]
 pub mod mcp;

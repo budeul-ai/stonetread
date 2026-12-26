@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use futures::future::BoxFuture;
 use serde::Serialize;
 use stonetread_core::{Error, ErrorCode, FinishedRun, ObserverError, Result};
-use stonetread_store::jobs::{Claim, JobPoll, JobStatus, JobStore, Settlement};
+use stonetread_store::jobs::{Claim, JobBackend, JobPoll, JobStatus, Settlement};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
@@ -14,7 +14,7 @@ use crate::{RunObserver, RunRef, Runtime};
 
 struct Worker {
     registry: Arc<Registry>,
-    store: JobStore,
+    store: Arc<dyn JobBackend>,
     wake: Notify,
     changed: Notify,
     cancelled: Notify,
@@ -35,7 +35,7 @@ pub struct JobQueue(Arc<Inner>);
 impl JobQueue {
     pub(super) async fn start(
         registry: Arc<Registry>,
-        store: JobStore,
+        store: Arc<dyn JobBackend>,
         concurrency: usize,
         poll: Duration,
     ) -> Result<Self> {
@@ -219,11 +219,18 @@ impl Worker {
     async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         while !*stop.borrow() {
             let wait = match self.store.poll(&self.registry.routes).await {
+                Ok(JobPoll::Claimed(claim))
+                    if !self.registry.by_route.contains_key(&claim.request.route) =>
+                {
+                    // A faulty adapter must not dispatch another queue's request or kill this worker.
+                    tracing::warn!("job backend returned an unregistered route");
+                    self.poll
+                }
                 Ok(JobPoll::Claimed(claim)) => {
                     // Pass the wake-up on so a burst can fill the worker group.
                     self.wake.notify_one();
                     if let Err(error) = self.execute(&claim).await {
-                        tracing::warn!(job_id = %claim.request.id, code = ?error.code(), "job settlement failed");
+                        tracing::warn!(job_id = %claim.request.id, code = ?error.code(), "job execution or settlement failed");
                     }
                     self.changed.notify_waiters();
                     continue;
@@ -262,6 +269,11 @@ impl Worker {
     }
 
     async fn execute(&self, claim: &Claim) -> Result<()> {
+        // A slow poll response can arrive after cancellation or takeover.
+        // Do not even construct the handler until this lease is confirmed.
+        if !self.store.owns(claim).await? {
+            return Ok(());
+        }
         let outcome = tokio::select! {
             outcome = attempt::run(&self.registry, claim) => outcome,
             () = self.revoked(claim) => return Ok(()),

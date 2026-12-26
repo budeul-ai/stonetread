@@ -1,11 +1,14 @@
 //! A separate queue for application functions. It never creates conversation rows.
+mod backend;
 mod memory;
+pub use backend::JobBackend;
 pub use memory::MemoryJobs;
+pub use stonetread_core::store::StoreFuture;
 
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use stonetread_core::{Error, Result};
+use stonetread_core::{Error, Result, RunId};
 
 #[cfg(feature = "mysql")]
 use crate::mysql::jobs::MysqlJobs;
@@ -37,11 +40,14 @@ pub struct JobStatus {
     pub failure: Option<String>,
 }
 
+/// One immutable request routed by the SDK. Keep the fingerprint after removing the payload.
 #[derive(Clone)]
-#[doc(hidden)]
 pub struct Pending {
+    /// Stable across retries and resubmissions. Unique within the backend.
     pub id: String,
+    /// Opaque queue, function name and schema version. Only matching workers may claim it.
     pub route: String,
+    /// Canonical JSON. Discard this data on terminal settlement or cancellation.
     pub payload: Vec<u8>,
     pub depth: u8,
     pub max_attempts: u16,
@@ -49,23 +55,40 @@ pub struct Pending {
 }
 
 impl Pending {
-    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+    /// Compare duplicate submissions even after the payload has been discarded.
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
         Sha256::digest(&self.payload).into()
     }
-    pub(crate) fn lease_time(&self) -> Duration {
+    /// Duration of a new lease, including time to commit the handler's result.
+    #[must_use]
+    pub fn lease_time(&self) -> Duration {
         // Leave the handler's timeout and completion write distinct deadlines.
         Duration::from_millis(u64::from(self.timeout_ms)) + Duration::from_secs(5)
     }
 }
 
-#[doc(hidden)]
+/// A single attempt. Fence writes with both the job ID and the fresh token.
 pub struct Claim {
     pub request: Pending,
     pub token: String,
     pub attempt: u16,
 }
 
-#[doc(hidden)]
+impl Claim {
+    /// Reserve the next attempt, or return `None` when the previous attempt was the last one.
+    /// The backend still checks the due time and persists the lease atomically.
+    #[must_use]
+    pub fn next(request: Pending, previous: u16) -> Option<Self> {
+        (previous < request.max_attempts).then(|| Self {
+            request,
+            token: RunId::generate().to_string(),
+            attempt: previous + 1,
+        })
+    }
+}
+
+/// A handler's result. Children are part of the successful parent's transaction.
 pub enum Settlement<'a> {
     Success(&'a [Pending]),
     Retry(&'a str),
@@ -73,11 +96,13 @@ pub enum Settlement<'a> {
 }
 
 impl<'a> Settlement<'a> {
-    pub(crate) fn decision(&self, claim: &Claim) -> (JobState, Option<&'a str>, Option<Duration>) {
+    /// State, public failure code and relative retry delay to persist for a live lease.
+    #[must_use]
+    pub fn decision(&self, claim: &Claim) -> (JobState, Option<&'a str>, Option<Duration>) {
         match self {
             Self::Success(_) => (JobState::Completed, None, None),
             Self::Retry(reason) if claim.attempt < claim.request.max_attempts => {
-                let delay = 1_u64 << (claim.attempt - 1).min(8);
+                let delay = 1_u64 << claim.attempt.saturating_sub(1).min(8);
                 (
                     JobState::Queued,
                     Some(reason),
@@ -89,13 +114,14 @@ impl<'a> Settlement<'a> {
     }
 }
 
-pub(crate) fn conflict() -> Error {
+/// Reject a conflicting event before publishing any part of its batch.
+#[must_use]
+pub fn conflict() -> Error {
     Error::invalid_argument("job key already used for different input")
 }
 
 /// One atomic queue operation. Expiring a final attempt is progress, even
 /// when there was no handler to run. Only an idle queue should sleep.
-#[doc(hidden)]
 pub enum JobPoll {
     Claimed(Claim),
     Expired,
@@ -146,13 +172,7 @@ impl JobStore {
         }
     }
     pub async fn claim(&self, routes: &[String]) -> Result<Option<Claim>> {
-        loop {
-            match self.poll(routes).await? {
-                JobPoll::Claimed(claim) => return Ok(Some(claim)),
-                JobPoll::Expired => {}
-                JobPoll::Idle(_) => return Ok(None),
-            }
-        }
+        JobBackend::claim(self, routes).await
     }
     pub async fn poll(&self, routes: &[String]) -> Result<JobPoll> {
         match self {
