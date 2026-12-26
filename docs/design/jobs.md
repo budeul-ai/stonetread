@@ -38,16 +38,16 @@ jobs.shutdown().await;
 let runtime = Runtime::builder()
     .observer("index", jobs.observer(|run| {
         let thread = run.scope.conversation_id()?;
-        Some((format!("{thread}/{}", run.run_id), RunEnded {
+        Some(RunEnded {
             thread: thread.to_string(),
             run: run.run_id.to_string(),
-        }))
+        })
     }))
     // 앱의 저장소, 모델, 에이전트를 설정한다.
     .build().await?;
 ```
 
-`RunEnded`는 앱에서 정의해서 등록한 이벤트다. 필요한 종료 상태만 고르고, 사용자가 정할 수 있는 ID를 결합할 때는 구분자가 겹치지 않도록 인코딩한다. SDK의 완료 알림은 [재시도 기한과 중복 전달](storage.md#observer)을 따른다. 종료할 때는 런타임의 알림을 먼저 마치고 작업 큐를 종료한다.
+`RunEnded`는 앱에서 정의해서 등록한 이벤트다. 앱이 필요한 종료 상태만 고른다. SDK는 실행 범위와 실행 ID로 중복을 처리한다. 같은 이벤트가 다시 와도 본문이 같아야 한다. `ids_for_run::<RunEnded>(&run.run_ref())`로 상태 조회에 필요한 ID를 얻는다. SDK의 완료 알림은 [재시도 기한과 중복 전달](storage.md#observer)을 따른다. 종료할 때는 런타임의 알림을 먼저 마치고 작업 큐를 종료한다.
 
 ## 운영 기준
 

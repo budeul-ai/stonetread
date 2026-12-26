@@ -213,11 +213,7 @@ async fn runtime_observer_waits_only_for_admission() -> stonetread::Result<()> {
         .agent(support::scripted_agent("writer", vec![]))
         .observer(
             "index",
-            jobs.observer(|run| {
-                run.scope
-                    .conversation_id()
-                    .map(|thread| (format!("{thread}/{}", run.run_id), 42_u32))
-            }),
+            jobs.observer(|run| run.scope.conversation_id().map(|_| 42_u32)),
         )
         .build()
         .await?;
@@ -228,7 +224,9 @@ async fn runtime_observer_waits_only_for_admission() -> stonetread::Result<()> {
     run.wait().await?;
     support::within("background job", observers_delivered(&runtime)).await?;
     support::within("background job", calls.started.notified()).await;
-    let ids = jobs.ids::<u32>(&format!("{thread}/{}", run.run_ref().run_id))?;
+    let ids = jobs.ids_for_run::<u32>(&run.run_ref())?;
+    let other = RunRef::new(ThreadId::generate(), run.run_ref().run_id);
+    assert_ne!(ids, jobs.ids_for_run::<u32>(&other)?);
     assert_eq!(
         jobs.status(&ids[0]).await?.unwrap().state,
         JobState::Running
