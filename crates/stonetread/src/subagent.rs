@@ -59,6 +59,15 @@ pub(crate) async fn runs(store: &dyn Store, thread_id: &ThreadId) -> Result<Vec<
 pub(crate) async fn messages(store: &dyn Store, run: &RunRef) -> Result<Vec<StoredMessage>> {
     run.scope.validate()?;
     run.run_id.validate()?;
+    // No authenticated viewer accompanies this API. Keep both the source
+    // and the continuation of a host invocation behind its owner view.
+    if run
+        .scope
+        .standalone_root()
+        .is_some_and(stonetread_core::ToolInvocation::is_root)
+    {
+        return Err(Error::run_not_found(&run.scope, &run.run_id));
+    }
     if run.scope.standalone_root() != Some(&run.run_id) {
         return Err(Error::invalid_argument(
             "`run_messages` reads a standalone run's own messages; a conversation's are read with `stored_messages`",

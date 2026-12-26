@@ -104,6 +104,26 @@ fn requester() -> Author {
 fn owner() -> Author {
     Author::user("curator")
 }
+
+async fn pending(
+    rt: &Runtime,
+    handle: &stonetread::RunHandle,
+    viewer: &Author,
+) -> stonetread::PendingQuestion {
+    let result = handle.wait().await.unwrap();
+    assert!(
+        matches!(result.outcome, stonetread::Outcome::Interrupted(ref questions) if questions.is_empty())
+    );
+    assert_eq!(result.pending_questions.len(), 0);
+    assert_eq!(result.messages.len(), 0);
+    assert_eq!(result.client_tool_calls.len(), 0);
+    rt.tool_invocation(handle.standalone_root().unwrap(), viewer)
+        .await
+        .unwrap()
+        .question
+        .unwrap()
+}
+
 fn order(key: &str) -> ToolInvocation {
     ToolInvocation::new(
         key,
@@ -147,8 +167,7 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
     let first = first.unwrap();
     assert_eq!(first.run_ref(), again.unwrap().run_ref());
     assert_eq!(first.run_ref(), RunRef::threadless(&root));
-    let waiting = first.wait().await.unwrap();
-    assert_eq!(waiting.pending_questions.len(), 1);
+    let question = pending(&rt, &first, &owner()).await;
     assert_eq!(set.calls().len(), 0);
     assert!(
         !rt.thread_exists(&ThreadId::from(root.as_str()))
@@ -163,7 +182,7 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
         ErrorCode::RunNotFound
     );
     let saved = rt.tool_invocation(&root, &owner()).await.unwrap();
-    let question = saved.question.unwrap();
+    assert_eq!(saved.question.unwrap().id, question.id);
     assert_eq!(question.expires_at, Some(deadline));
     assert_eq!(question.tool_call_id, Some(input.tool_call_id()));
     assert_eq!(question.requested_by, Some(requester()));
@@ -231,6 +250,16 @@ async fn assert_private_and_purge(
     let root = input.root_id().clone();
     // A standard result reader must not bypass the account owner's view.
     assert!(rt.tool_invocation(&root, &requester()).await.is_err());
+    for run in [&RunRef::threadless(&root), resumed] {
+        assert!(matches!(
+            rt.run_messages(run).await,
+            Err(error) if error.code() == ErrorCode::RunNotFound
+        ));
+        let wait = rt.run_handle(run).await.unwrap().wait().await.unwrap();
+        assert_eq!(wait.messages.len(), 0);
+        assert_eq!(wait.pending_questions.len(), 0);
+        assert_eq!(wait.client_tool_calls.len(), 0);
+    }
     assert!(
         handle
             .tool_call(&input.tool_call_id())
@@ -288,7 +317,7 @@ async fn the_owner_cannot_read_a_reply_without_its_exact_source_and_approval() {
         .unwrap();
     let input = order("verify-source");
     let run = rt.invoke_tool(input.clone()).await.unwrap();
-    let q = run.wait().await.unwrap().pending_questions.remove(0);
+    let q = pending(&rt, &run, &owner()).await;
     rt.answer_run(&run.run_ref(), [Answer::approve(q.id)], &owner())
         .await
         .unwrap()
@@ -324,6 +353,75 @@ async fn the_owner_cannot_read_a_reply_without_its_exact_source_and_approval() {
 }
 
 #[tokio::test]
+async fn a_shared_observer_only_receives_status_for_private_calls() {
+    use stonetread::{FinishedRun, Outcome, run_observer_fn};
+    let visible = Arc::new(AtomicBool::new(true));
+    let read = visible.clone();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = observed.clone();
+    let rt = host(Arc::new(MemoryStore::new()), collection(), "folio-7")
+        .may_view_question(move |_, _| std::future::ready(read.load(Ordering::SeqCst)))
+        .observer(
+            "status",
+            run_observer_fn(move |_: &Runtime, run: &FinishedRun| {
+                let received = received.clone();
+                let row = run.clone();
+                async move {
+                    received.lock().unwrap().push(row);
+                    Ok(())
+                }
+            }),
+        )
+        .build()
+        .await
+        .unwrap();
+    let input = order("observer");
+    let handle = rt.invoke_tool(input.clone()).await.unwrap();
+    let q = pending(&rt, &handle, &owner()).await;
+    let resumed = rt
+        .answer_run(&handle.run_ref(), [Answer::approve(q.id)], &owner())
+        .await
+        .unwrap();
+    assert_eq!(resumed.wait().await.unwrap().messages.len(), 0);
+    let stale = order("changed").binding("secret-host-detail");
+    let failed = rt.invoke_tool(stale).await.unwrap().wait().await.unwrap();
+    assert!(
+        matches!(failed.outcome, Outcome::Failed(ref e) if e.message() == "private tool invocation failed")
+    );
+    stonetread::testing::observers_delivered(&rt).await.unwrap();
+    let seen = std::mem::take(&mut *observed.lock().unwrap());
+    assert_eq!(seen.len(), 3);
+    assert!(
+        seen.iter()
+            .all(|row| row.messages().is_empty() && row.run_summary.is_none())
+    );
+    assert!(
+        seen.iter()
+            .any(|row| matches!(&row.outcome, Outcome::Interrupted(q) if q.is_empty()))
+    );
+    assert!(seen.iter().any(|row| {
+        matches!(&row.outcome, Outcome::Failed(e) if e.message() == "private tool invocation failed")
+    }));
+    assert!(
+        seen.iter()
+            .any(|row| matches!(&row.outcome, Outcome::Succeeded))
+    );
+    assert_eq!(
+        rt.tool_invocation(input.root_id(), &owner())
+            .await
+            .unwrap()
+            .result
+            .as_deref(),
+        Some("accepted")
+    );
+    visible.store(false, Ordering::SeqCst);
+    assert!(rt.tool_invocation(input.root_id(), &owner()).await.is_err());
+    assert!(rt.run_messages(&handle.run_ref()).await.is_err());
+    assert_eq!(resumed.wait().await.unwrap().messages.len(), 0);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_answer_committed_during_visibility_check_reloads_the_view_without_reexecution() {
     // Suspend only the reader. The writer can still check the same question and
     // commit its response and the entire continuation before the reader returns.
@@ -351,7 +449,7 @@ async fn an_answer_committed_during_visibility_check_reloads_the_view_without_re
         .unwrap();
     let request = order("overlap");
     let run = rt.invoke_tool(request.clone()).await.unwrap();
-    let q = run.wait().await.unwrap().pending_questions.remove(0);
+    let q = pending(&rt, &run, &owner()).await;
     once.store(true, Ordering::SeqCst);
     let by = owner();
     let (view, committed) = tokio::time::timeout(Duration::from_secs(12), async {
@@ -494,7 +592,7 @@ async fn binding_removal_owner_change_and_policy_recheck_prevent_dispatch() {
             .unwrap();
         let input = order(case);
         let handle = first.invoke_tool(input.clone()).await.unwrap();
-        let question = handle.wait().await.unwrap().pending_questions.remove(0);
+        let question = pending(&first, &handle, &owner()).await;
         first.shutdown().await;
         let changed = match case {
             "owner" => collection().account_owner(requester()),
@@ -561,7 +659,7 @@ async fn a_remembered_grant_is_explicit_revocable_and_cannot_bypass_the_gate() {
     let rt = builder(MemoryStore::new(), tool).build().await.unwrap();
     let by = requester();
     let first = rt.invoke_tool(local("one")).await.unwrap();
-    let question = first.wait().await.unwrap().pending_questions.remove(0);
+    let question = pending(&rt, &first, &by).await;
     rt.answer_run(
         &first.run_ref(),
         [Answer::approve(question.id).remember(Remember::Always)],
@@ -586,7 +684,7 @@ async fn a_remembered_grant_is_explicit_revocable_and_cannot_bypass_the_gate() {
         .await
         .unwrap();
     let third = rt.invoke_tool(local("three")).await.unwrap();
-    let question = third.wait().await.unwrap().pending_questions.remove(0);
+    let question = pending(&rt, &third, &by).await;
     rt.answer_run(&third.run_ref(), [Answer::reject(question.id)], &by)
         .await
         .unwrap()
@@ -677,7 +775,7 @@ async fn unknown_effect(crash: bool) {
     let rt = builder(MemoryStore::new(), tool).build().await.unwrap();
     let original = local("lost");
     let run = rt.invoke_tool(original.clone()).await.unwrap();
-    let question = run.wait().await.unwrap().pending_questions.remove(0);
+    let question = pending(&rt, &run, &requester()).await;
     rt.answer_run(&run.run_ref(), [Answer::approve(question.id)], &requester())
         .await
         .unwrap()
@@ -715,7 +813,7 @@ async fn visibility_is_required_and_a_permissive_hook_cannot_replace_the_account
         .unwrap();
     let input = order("visible");
     let root = rt.invoke_tool(input.clone()).await.unwrap();
-    let q = root.wait().await.unwrap().pending_questions.remove(0);
+    let q = pending(&rt, &root, &owner()).await;
     assert!(
         rt.answer_run(&root.run_ref(), [Answer::approve(&q.id)], &requester())
             .await
@@ -723,6 +821,19 @@ async fn visibility_is_required_and_a_permissive_hook_cannot_replace_the_account
     );
     visible.store(false, Ordering::SeqCst);
     assert!(rt.tool_invocation(input.root_id(), &owner()).await.is_err());
+    assert!(rt.run_messages(&root.run_ref()).await.is_err());
+    let reopened = rt
+        .run_handle(&root.run_ref())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        matches!(reopened.outcome, stonetread::Outcome::Interrupted(ref questions) if questions.is_empty())
+    );
+    assert_eq!(reopened.pending_questions.len(), 0);
+    assert_eq!(reopened.messages.len(), 0);
     assert!(
         rt.answer_run(&root.run_ref(), [Answer::approve(&q.id)], &owner())
             .await
@@ -752,7 +863,7 @@ async fn the_original_absolute_deadline_and_retention_survive_replay() {
     let deadline = store.now().await.unwrap() + Duration::from_secs(15);
     let input = local("ttl").expires_at(deadline);
     let root = rt.invoke_tool(input.clone()).await.unwrap();
-    let q = root.wait().await.unwrap().pending_questions.remove(0);
+    let q = pending(&rt, &root, &requester()).await;
     assert_eq!(q.expires_at, Some(deadline));
     clock.advance(Duration::from_secs(16));
     assert!(
@@ -775,9 +886,9 @@ async fn the_original_absolute_deadline_and_retention_survive_replay() {
     );
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let ok = local("purge");
-    let pending = rt.invoke_tool(ok.clone()).await.unwrap();
-    let ask = pending.wait().await.unwrap().pending_questions.remove(0);
-    rt.answer_run(&pending.run_ref(), [Answer::reject(ask.id)], &requester())
+    let handle = rt.invoke_tool(ok.clone()).await.unwrap();
+    let ask = pending(&rt, &handle, &requester()).await;
+    rt.answer_run(&handle.run_ref(), [Answer::reject(ask.id)], &requester())
         .await
         .unwrap()
         .wait()
@@ -833,7 +944,7 @@ async fn interrupted_dispatch(
         .await
         .unwrap();
     let root = first.invoke_tool(input.clone()).await.unwrap();
-    let q = root.wait().await.unwrap().pending_questions.remove(0);
+    let q = pending(&first, &root, &requester()).await;
     let next = first
         .answer_run(&root.run_ref(), [Answer::approve(q.id)], &requester())
         .await
@@ -1007,7 +1118,7 @@ async fn resolver_sees_the_same_target_and_edition_without_a_model_call() {
         .await
         .unwrap();
     let run = rt.invoke_tool(input.clone()).await.unwrap();
-    let q = run.wait().await.unwrap().pending_questions.remove(0);
+    let q = pending(&rt, &run, &requester()).await;
     assert_eq!(q.account.as_deref(), input.account());
     rt.answer_run(&run.run_ref(), [Answer::approve(q.id)], &requester())
         .await
@@ -1104,7 +1215,7 @@ async fn a_grant_from_someone_else_cannot_authorize_the_account() {
     .await
     .unwrap();
     let run = rt.invoke_tool(order("stale-consent")).await.unwrap();
-    assert_eq!(run.wait().await.unwrap().pending_questions.len(), 1);
+    let _ = pending(&rt, &run, &owner()).await;
     assert_eq!(tools.calls().len(), 0);
     rt.cancel(&run.run_ref()).await.unwrap();
     rt.shutdown().await;

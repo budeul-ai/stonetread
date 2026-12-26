@@ -80,7 +80,9 @@ async fn submit(rt: &Runtime, applicant: Author, curator: Author) -> stonetread:
 
 같은 요청자와 요청 키를 다시 제출하면 기존 루트에 연결된다. 대상·판본·인자·기한을 바꾸면 거절한다. 기존 `PermissionDecision`, `Grant`, 질문 열람·응답 검사와 실행 직전 재검사를 거친다. 소유자가 지정된 호출은 그 소유자만 결정하며, 요청자와 승인자가 정확히 일치하는 유효한 동의만 재사용한다. 자동 허용을 기억한 승인으로 바꾸지 않는다. `Remember::Thread`의 범위는 이번 독립 실행에 한정된다.
 
-재시작 뒤에는 루트 ID와 인증된 소유자로 `tool_invocation`을 다시 읽는다. 계정이 없는 호출은 요청자만 읽는다. 단건 루트와 후속 실행은 일반 `RunHandle::tool_call`, `RunHandle::tool_result`, `ToolResultRef::resolve`에서 제외한다. 서버 전용 Store, 실행 핸들, 이벤트 원문을 사용자의 조회 API로 노출하지 않는다.
+재시작 뒤에는 루트 ID와 인증된 소유자로 `tool_invocation`을 다시 읽는다. 계정이 없는 호출은 요청자만 읽는다. 단건 루트와 후속 실행은 일반 `Runtime::run_messages`, `RunHandle::tool_call`, `RunHandle::tool_result`, `ToolResultRef::resolve`에서 제외한다. 서버 전용 Store, 실행 핸들, 이벤트 원문을 사용자의 조회 API로 노출하지 않는다.
+
+단건을 접수하거나 실행 핸들을 다시 열어 `wait()`를 호출하면 실행 상태와 사용량만 확인할 수 있다. 공용 관찰자도 메시지·질문·결과 본문이나 오류 상세를 받지 않는다. `Outcome::Interrupted`의 목록은 비어 있으므로 승인 카드는 해당 사용자의 `tool_invocation`에서 읽는다. 일반 독립 실행과 하위 Agent의 메시지 조회는 그대로 사용할 수 있다.
 
 `status`는 실행의 상태다. 실제 결과는 `call.status`, `allowed_by`, `approved_by`, `grant_id`로 구분한다. `result`에는 원래 호출과 결과 메시지를 대조한 성공 응답만 들어간다. 전송 후 도구가 panic하거나 결과가 불명확하면 `Unknown`으로 남기고 멱등 도구라도 자동 재시도하지 않는다. 취소는 `cancel(&RunRef::threadless(root))`로 승인 이후 실행까지 중단한다. `expires_at`은 접수와 승인, 실행 시작의 절대 한도다. 두 저장소 모두 마이크로초 미만을 버려 기한이 늘어나지 않는다. 외부 전송과 결과 공개 시점의 권한 및 실제 반영 여부는 앱이 확인한다.
 

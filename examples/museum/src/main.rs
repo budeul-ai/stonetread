@@ -108,7 +108,9 @@ async fn main() -> stonetread::Result<()> {
     let first = open(store.clone(), collection.clone()).await?;
     let order = request("copy-1", &by, &curator)?;
     let handle = first.invoke_tool(order.clone()).await?;
-    handle.wait().await?;
+    let status = handle.wait().await?;
+    assert!(status.messages.is_empty() && status.pending_questions.is_empty());
+    assert!(first.run_messages(&handle.run_ref()).await.is_err());
     assert!(first.tool_invocation(order.root_id(), &by).await.is_err());
     first.shutdown().await;
 
