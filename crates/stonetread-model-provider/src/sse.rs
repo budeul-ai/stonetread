@@ -16,8 +16,23 @@ pub(crate) struct Payload {
 /// maximum payload size per line, without buffering an entire response or HTTP chunk.
 pub(crate) fn payloads(
     response: reqwest::Response,
+    mut remaining: Option<usize>,
 ) -> impl Stream<Item = Result<Payload, ModelError>> {
-    let bytes = response.bytes_stream().map_err(std::io::Error::other);
+    let bytes = response
+        .bytes_stream()
+        .map_err(std::io::Error::other)
+        .and_then(move |chunk| {
+            // Debit before parsing. Empty lines, comments and keepalives also consume bandwidth.
+            let result = match &mut remaining {
+                Some(left) if chunk.len() > *left => Err(std::io::ErrorKind::FileTooLarge.into()),
+                Some(left) => {
+                    *left -= chunk.len();
+                    Ok(chunk)
+                }
+                None => Ok(chunk),
+            };
+            future::ready(result)
+        });
     data_lines(StreamReader::new(bytes), MAX_PAYLOAD_BYTES)
 }
 
@@ -32,6 +47,9 @@ fn data_lines(
             Err(LinesCodecError::MaxLineLengthExceeded) => Some(Err(ModelError::Protocol(
                 format!("an SSE line exceeded {limit} bytes"),
             ))),
+            Err(LinesCodecError::Io(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+                Some(Err(ModelError::Protocol("SSE response too large".into())))
+            }
             Err(LinesCodecError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
                 Some(Err(ModelError::Protocol(
                     "an SSE line was not UTF-8".into(),

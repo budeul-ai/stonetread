@@ -55,7 +55,7 @@ pub(crate) async fn send(
                     Err(failure) => (failure.error, wait.max(failure.retry_after)),
                 }
             }
-            Ok(response) => api_error(response).await,
+            Ok(response) => api_error(response, reader.framing()).await,
             Err(error) => (ModelError::Transport(error.to_string()), None),
         };
         if attempt >= max_retries || !error.is_retryable() {
@@ -102,6 +102,53 @@ impl From<ModelError> for StreamFailure {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Framing {
+    Events(Option<usize>),
+    Json(usize),
+}
+
+impl Default for Framing {
+    fn default() -> Self {
+        Self::Events(None)
+    }
+}
+
+impl Framing {
+    pub(crate) fn configured(self) -> bool {
+        self.limit().is_some()
+    }
+    fn limit(self) -> Option<usize> {
+        match self {
+            Self::Json(limit) => Some(limit),
+            Self::Events(limit) => limit,
+        }
+    }
+}
+
+async fn json_payload(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<crate::sse::Payload, ModelError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ModelError::Transport("incomplete model response".into()))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            return Err(ModelError::Protocol("JSON response too large".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let data = String::from_utf8(bytes)
+        .map_err(|_| ModelError::Protocol("invalid JSON response encoding".into()))?;
+    Ok(crate::sse::Payload {
+        data,
+        error_event: false,
+    })
+}
+
 /// Inspect the first outcome before publishing anything. A transient first error can
 /// use the request's retry budget; an error after this point cannot replay output.
 async fn start_response(
@@ -117,9 +164,15 @@ async fn start_response(
         .next()
         .unwrap_or("")
         .trim();
-    if !media.eq_ignore_ascii_case("text/event-stream") {
+    if let Framing::Json(_) = reader.framing() {
+        if !media.eq_ignore_ascii_case("application/json")
+            && !media.to_ascii_lowercase().ends_with("+json")
+        {
+            return Err(ModelError::Protocol("expected a JSON model response".into()).into());
+        }
+    } else if !media.eq_ignore_ascii_case("text/event-stream") {
         if media.eq_ignore_ascii_case("application/json") {
-            let (error, retry_after) = api_error(response).await;
+            let (error, retry_after) = api_error(response, reader.framing()).await;
             return Err(StreamFailure { error, retry_after });
         }
         return Err(ModelError::Protocol(format!(
@@ -127,6 +180,13 @@ async fn start_response(
             clip(media)
         ))
         .into());
+    }
+    if let Some(limit) = reader.framing().limit()
+        && response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+    {
+        return Err(ModelError::Protocol("model response too large".into()).into());
     }
     let mut events = Box::pin(read_response(response, reader));
     let first = events
@@ -143,6 +203,9 @@ async fn start_response(
 /// A provider may publish trailing usage after its finish reason. End only
 /// on its terminal marker or on EOF with a finish reason already received.
 pub(crate) trait EventReader: Send + 'static {
+    fn framing(&self) -> Framing {
+        Framing::default()
+    }
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError>;
     /// The actual model returned by this response, when reported.
     fn response_model(&self) -> Option<&str>;
@@ -164,7 +227,10 @@ fn read_response(
     mut reader: impl EventReader,
 ) -> impl futures::Stream<Item = Result<Option<ModelEvent>, StreamFailure>> + Send + 'static {
     async_stream::try_stream! {
-        let mut lines = crate::sse::payloads(response);
+        let mut lines = match reader.framing() {
+            Framing::Events(limit)=>crate::sse::payloads(response,limit).boxed(),
+            Framing::Json(limit)=>futures::stream::once(json_payload(response,limit)).boxed(),
+        };
         while let Some(payload) = lines.next().await {
             let payload = payload?;
             let events = if payload.error_event {
@@ -221,8 +287,15 @@ pub(crate) fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
     Some(deadline.duration_since(now).unwrap_or_default())
 }
 
-async fn api_error(response: reqwest::Response) -> (ModelError, Option<Duration>) {
+async fn api_error(
+    response: reqwest::Response,
+    framing: Framing,
+) -> (ModelError, Option<Duration>) {
     const ERROR_BODY_LIMIT: usize = 16 * 1024;
+    let limit = framing
+        .limit()
+        .unwrap_or(ERROR_BODY_LIMIT)
+        .min(ERROR_BODY_LIMIT);
     let wait = retry_after(&response);
     let status = response.status().as_u16();
     let request_id = response
@@ -233,9 +306,9 @@ async fn api_error(response: reqwest::Response) -> (ModelError, Option<Duration>
     let mut bytes = Vec::new();
     let mut chunks = response.bytes_stream();
     while let Some(Ok(chunk)) = chunks.next().await {
-        let retain = chunk.len().min(ERROR_BODY_LIMIT - bytes.len());
+        let retain = chunk.len().min(limit - bytes.len());
         bytes.extend_from_slice(&chunk[..retain]);
-        if bytes.len() == ERROR_BODY_LIMIT {
+        if bytes.len() == limit {
             break;
         }
     }
