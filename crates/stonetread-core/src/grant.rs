@@ -200,8 +200,9 @@ impl NewGrant {
     }
 }
 
-/// Which remembered approvals to read (a settings screen). Live ones only, unless
-/// [`include_revoked`](Self::include_revoked).
+/// Which remembered approvals to read. By default, the store returns
+/// unrevoked approvals whose expiry is still in the future or unset.
+/// [`include_revoked`](Self::include_revoked) also returns historical rows.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct GrantQuery {
@@ -211,7 +212,7 @@ pub struct GrantQuery {
     pub agent: Option<AgentKey>,
     /// Those that hold in this named conversation only. `None`: any.
     pub thread: Option<ThreadId>,
-    /// Revoked ones too.
+    /// Include both revoked and expired approvals.
     pub include_revoked: bool,
 }
 
@@ -243,7 +244,7 @@ impl GrantQuery {
         self
     }
 
-    /// Revoked ones too.
+    /// Include both revoked and expired approvals.
     #[must_use]
     pub fn include_revoked(mut self) -> Self {
         self.include_revoked = true;

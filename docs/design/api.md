@@ -132,6 +132,8 @@ assert first.message_seq == retry.message_seq
 | 대화 보관 | `archive_thread(&thread)` | `archive_thread(thread)` |
 | 대화 삭제 | `delete_thread(&thread)` | `delete_thread(thread)` |
 
+`grants`는 저장소 시각을 기준으로 만료되거나 철회된 승인을 기본 목록에서 제외한다. 이력까지 조회하려면 Rust에서 `GrantQuery::new().include_revoked()`를, Python에서 `grants(include_revoked=True)`를 쓴다. 이력 조회로 해당 권한이 다시 활성화되지는 않는다.
+
 `run_summaries`에서 대화 목록을 생략하면 모든 대화를 대상으로 검색한다. 빈 목록을 명시하면 결과도 비어 있다. 독립 작업의 완료 요약은 observer가 받은 `FinishedRun`에서 읽는다. 보관된 대화는 새 실행을 받지 않고, 삭제된 대화는 같은 ID로 다시 만들 수 없다. [Store](../components/store.mdx) · [Permission](../components/permissions.mdx)
 
 ### 끝내기

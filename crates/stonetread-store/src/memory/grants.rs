@@ -50,17 +50,17 @@ pub(super) fn grant_approver(
         .map(|grant| grant.granted_by.clone())
 }
 
-pub(super) fn grants(world: &World, query: &GrantQuery) -> Vec<Grant> {
+pub(super) fn grants(world: &World, now: UtcDateTime, query: &GrantQuery) -> Vec<Grant> {
     world
         .grants
         .iter()
+        .filter(|row| query.include_revoked || row.is_live(now))
         .map(|row| &row.grant)
         .filter(|grant| {
-            (query.include_revoked || grant.revoked_at.is_none())
-                && grant
-                    .thread
-                    .as_ref()
-                    .is_none_or(|thread| thread.standalone_root().is_none())
+            grant
+                .thread
+                .as_ref()
+                .is_none_or(|thread| thread.standalone_root().is_none())
                 && query
                     .granted_by
                     .as_ref()
