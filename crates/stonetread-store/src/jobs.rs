@@ -222,6 +222,11 @@ impl From<MysqlJobs> for JobStore {
     }
 }
 
+// Keep the same asynchronous interface when only the synchronous memory backend is built.
+#[cfg_attr(
+    not(feature = "mysql"),
+    allow(clippy::unused_async, clippy::unused_async_trait_impl)
+)]
 #[doc(hidden)]
 impl JobStore {
     pub async fn check(&self) -> Result<()> {
