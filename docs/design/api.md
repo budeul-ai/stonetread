@@ -30,6 +30,7 @@
 | 대화의 대기·실행 작업 중지 | `cancel_thread(&thread)` | `cancel_thread(thread)` |
 | 메시지만 추가 | `append(&thread, messages)` | `append(thread, messages)` |
 | 특정 run의 질문에 답하기 | `answer_run(&run.run_ref(), answers, &user)` | `answer(run, answers, by=user)` |
+| 정책 변경으로 승인 질문 한 건 철회 | [`withdraw_approval(&run.run_ref(), &question)`](permissions.md#withdraw-approval) | Rust 전용 |
 | 대화에서 질문에 답하기 | `answer(&thread, answers, &user)` | `answer(thread, answers, by=user)` |
 | 브라우저 도구 결과 제출 | `submit_tool_results(&thread, results)` | `submit_tool_results(thread, results)` |
 

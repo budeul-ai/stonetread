@@ -180,6 +180,155 @@ fn expiring(question: NewQuestion, after: Duration) -> NewQuestion {
     }
 }
 
+fn recorded_approval(id: &str) -> NewQuestion {
+    let mut q = approval(id);
+    q.body.requested_by = Some(stonetread_core::Author::new(KIM));
+    q.body.tool = Some("send_mail".into());
+    q.body.arguments = Some(r#"{"to":"team@example.com"}"#.into());
+    q
+}
+
+pub async fn a_policy_withdrawal_preserves_siblings_and_the_client_clock(h: &Harness) {
+    let run = run_ref("t-1", "r-1");
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer
+        .call(&*h.store, "m1", &["first", "second", "client"])
+        .await;
+    writer
+        .finish(
+            &*h.store,
+            ending_on(vec![
+                recorded_approval("first"),
+                recorded_approval("second"),
+                client_tool("client"),
+            ]),
+        )
+        .await;
+    let get = async |id: &str| question_of(h, "t-1", id).await;
+    let q = get("first").await.to_pending();
+    let sibling = get("second").await;
+    let client = get("client").await;
+    assert_eq!(client.expires_at, None);
+    let invalid = h
+        .store
+        .withdraw_approval(&run, &q, CLIENT_TOOL_TIMEOUT, &|_| {
+            vec![super::build::draft(&"Z".repeat(512))]
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code(), stonetread_core::ErrorCode::InvalidArgument);
+    assert_eq!(get("first").await.status, QuestionStatus::Pending);
+    assert_eq!(
+        call_of(h, "t-1", "first").await.status,
+        ToolCallStatus::AwaitingApproval
+    );
+    assert!(
+        h.second
+            .first_continuation(&run.scope, &q.agent, &q.run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let news = Recorder::default();
+    let plan = news.news();
+    let (won, next) = h
+        .store
+        .withdraw_approval(&run, &q, CLIENT_TOOL_TIMEOUT, &plan)
+        .await
+        .unwrap();
+    assert!(won);
+    let carrier = next.unwrap();
+    assert_eq!(carrier.continues, Some(run.run_id.clone()));
+    assert_eq!(carrier.status, RunStatus::Queued);
+    let moment = news.moment();
+    assert!(
+        matches!(moment.news.as_slice(), [ThreadNews::Closed { question, status: QuestionStatus::Cancelled }] if question.id == q.id)
+    );
+    assert_eq!(moment.open_interrupts, [sibling.to_pending()]);
+    assert_eq!(get("second").await, sibling);
+    assert_eq!(get("client").await, client);
+    let closed = get("first").await;
+    let denied = call_of(h, "t-1", "first").await;
+    assert!(stonetread_core::store::approval_withdrawn(&closed, &denied));
+    assert_eq!(denied.allowed_by, None);
+    assert_eq!(denied.grant_id, None);
+    assert_eq!(
+        h.second
+            .withdraw_approval(&run, &q, CLIENT_TOOL_TIMEOUT, &quiet)
+            .await
+            .unwrap(),
+        (true, None)
+    );
+    let result = h
+        .second
+        .record_input(
+            answering("t-1", KIM, vec![Answer::approve("second")]),
+            &quiet,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.continued[0].run_id, carrier.run_id);
+    assert!(get("client").await.expires_at.is_some());
+    assert_eq!(get("first").await, closed);
+    assert_eq!(call_of(h, "t-1", "first").await, denied);
+}
+
+pub async fn withdrawal_cannot_replace_a_decision_or_an_overdue_approval(h: &Harness) {
+    let run = run_ref("t-1", "r-1");
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer
+        .call(&*h.store, "m1", &["answered", "overdue", "input"])
+        .await;
+    writer
+        .finish(
+            &*h.store,
+            ending_on(vec![
+                recorded_approval("answered"),
+                expiring(recorded_approval("overdue"), Duration::from_secs(30)),
+                ask_user("input"),
+            ]),
+        )
+        .await;
+    let take = async |id: &str| question_of(h, "t-1", id).await.to_pending();
+    let answered = take("answered").await;
+    let overdue = take("overdue").await;
+    let input = take("input").await;
+    h.store
+        .record_input(
+            answering("t-1", KIM, vec![Answer::reject("answered")]),
+            &quiet,
+        )
+        .await
+        .unwrap();
+    h.advance(Duration::from_secs(31));
+    for q in [answered, overdue, input] {
+        assert_eq!(
+            h.second
+                .withdraw_approval(&run, &q, CLIENT_TOOL_TIMEOUT, &quiet)
+                .await
+                .unwrap(),
+            (false, None)
+        );
+    }
+    assert_eq!(
+        call_of(h, "t-1", "answered").await.status,
+        ToolCallStatus::Rejected
+    );
+    assert_eq!(
+        question_of(h, "t-1", "answered").await.status,
+        QuestionStatus::Answered
+    );
+    assert_eq!(
+        question_of(h, "t-1", "input").await.status,
+        QuestionStatus::Pending
+    );
+    assert!(expire(h, "overdue").await.is_some());
+    assert_eq!(
+        call_of(h, "t-1", "overdue").await.status,
+        ToolCallStatus::Expired
+    );
+}
+
 async fn expire(h: &Harness, id: &str) -> Option<stonetread_core::ExpiredQuestion> {
     h.store
         .expire_question(&thread("t-1"), &id.into(), CLIENT_TOOL_TIMEOUT, &quiet)

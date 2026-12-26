@@ -335,7 +335,7 @@ impl Batch {
     ) {
         use ToolCallStatus::{Approved, Denied, Failed, Pending};
         let reason = match (expect, status) {
-            (Pending, Denied) => Some(crate::ToolOutcomeReason::PolicyDenied),
+            (Pending | Denied, Denied) => Some(crate::ToolOutcomeReason::PolicyDenied),
             (Approved, Denied | Failed) => Some(crate::ToolOutcomeReason::RecheckFailed),
             (Pending, Failed) => Some(crate::ToolOutcomeReason::ToolFailed),
             _ => None,
@@ -361,7 +361,9 @@ impl Batch {
         reason: Option<crate::ToolOutcomeReason>,
     ) {
         let (mut message, event) = result_message(live, &change.tool_call_id, content);
-        if (live.owned.record.request.team.is_some() || live.invocation().is_some())
+        if (live.owned.record.request.team.is_some()
+            || live.invocation().is_some()
+            || change.expect == [ToolCallStatus::Denied])
             && let Some(reason) = reason
         {
             message = message.metadata(crate::ToolOutcomeReason::METADATA, reason.as_str());

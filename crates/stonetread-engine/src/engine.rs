@@ -993,6 +993,43 @@ impl Engine {
         self.answer_in_scope(scope, answers, by).await
     }
 
+    /// Withdraw a pending approval when the host no longer permits the request.
+    /// Supply a trusted snapshot of the exact question in the asking run.
+    /// The operation never attributes an answer to a person.
+    pub async fn withdraw_approval(
+        &self,
+        run: &RunRef,
+        expected: &stonetread_core::PendingQuestion,
+    ) -> Result<bool> {
+        self.inner.open()?;
+        run.scope.validate()?;
+        run.run_id.validate()?;
+        expected.id.validate()?;
+        if expected.origin.is_delegated() && !self.inner.store.supports_delegated_approvals() {
+            return Err(Error::invalid_argument(
+                "the store does not support delegated approvals",
+            ));
+        }
+        if expected.origin.task.is_some() && !self.prepare_task_withdrawal(run, expected).await? {
+            return Ok(false);
+        }
+        let plan = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);
+        let (withdrawn, continued) = self
+            .inner
+            .store
+            .withdraw_approval(
+                run,
+                expected,
+                self.inner.settings.client_tool_timeout,
+                &plan,
+            )
+            .await?;
+        if let Some(next) = continued {
+            queue::start_continued(&self.inner, vec![next]).await;
+        }
+        Ok(withdrawn)
+    }
+
     /// Answers pending questions belonging to this exact run. Approval continuations
     /// stay in the original journal, with their own run IDs.
     pub async fn answer_run(

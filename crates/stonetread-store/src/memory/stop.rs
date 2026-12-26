@@ -159,6 +159,72 @@ fn stopped_with(tx: &Tx<'_>, run_id: &RunId) -> Vec<RunId> {
     runs
 }
 
+pub(super) fn withdraw_approval(
+    world: &mut World,
+    now: UtcDateTime,
+    target: &stonetread_core::RunRef,
+    expected: &stonetread_core::PendingQuestion,
+    client_tool_timeout: Duration,
+    plan: EventPlan<'_>,
+) -> Result<(bool, Option<stonetread_core::RunRecord>)> {
+    let Some(journal) = world.scopes.get(&target.scope) else {
+        return Ok((false, None));
+    };
+    let rows = &journal.rows;
+    if rows.is_closed()
+        || rows
+            .parent
+            .as_ref()
+            .is_some_and(|owner| super::request::refuse_closed(world, owner).is_err())
+    {
+        return Ok((false, None));
+    }
+    let Some(run) = rows.run(&target.run_id) else {
+        return Ok((false, None));
+    };
+    let Some(q) = rows.question(&expected.id) else {
+        return Ok((false, None));
+    };
+    let Some(call) = rows
+        .tool_calls
+        .iter()
+        .find(|c| q.tool_call_id.as_ref() == Some(&c.tool_call_id))
+    else {
+        return Ok((false, None));
+    };
+    if let crate::rules::Withdrawal::Unchanged(won) =
+        crate::rules::withdrawal(target, expected, run, q, call, now)
+    {
+        return Ok((won, None));
+    }
+    if !super::input::still_waiting(world, now, run, crate::checks::WaitCheck::Commit) {
+        return Ok((false, None));
+    }
+    let asked = q.to_pending();
+    let call_id = call.tool_call_id.clone();
+    world.transact(&target.scope, now, |tx| {
+        let interrupts_before = tx.rows.interrupt_count();
+        let missing = || Error::store("withdrawal lost its original wait");
+        tx.rows
+            .question_mut(&expected.id)
+            .ok_or_else(missing)?
+            .status = QuestionStatus::Cancelled;
+        let call = tx.rows.call_mut(&call_id).ok_or_else(missing)?;
+        call.status = ToolCallStatus::Denied;
+        call.finished_at = Some(now);
+        let id = pick_carrier(tx, &target.run_id)?.ok_or_else(missing)?;
+        restart_client_tool_clock(tx, interrupts_before, client_tool_timeout);
+        tx.tell(
+            plan,
+            vec![ThreadNews::Closed {
+                question: asked,
+                status: QuestionStatus::Cancelled,
+            }],
+        )?;
+        Ok((true, Some(tx.rows.run(&id).ok_or_else(missing)?.clone())))
+    })
+}
+
 pub(super) fn expire_question(
     world: &mut World,
     now: UtcDateTime,

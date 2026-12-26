@@ -314,7 +314,7 @@ pub(super) fn update_call(tx: &mut Tx<'_>, writer: &RunId, update: ToolCallUpdat
     if call.allowed_by.is_none() {
         call.allowed_by = update.allowed_by;
     }
-    if update.status.is_final() {
+    if update.status.is_final() && !(status == ToolCallStatus::Denied && update.status == status) {
         call.finished_at = Some(now);
     }
     let needs_result = call.result_seq.is_none();

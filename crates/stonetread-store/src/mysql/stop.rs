@@ -167,6 +167,101 @@ async fn stopped_with(tx: &mut Tx, found: RunRow) -> Res<Vec<RunRow>> {
     Ok(runs)
 }
 
+pub(super) async fn withdraw_approval(
+    store: &MysqlStore,
+    target: &stonetread_core::RunRef,
+    expected: &stonetread_core::PendingQuestion,
+    client_tool_timeout: Duration,
+    plan: EventPlan<'_>,
+) -> Res<(bool, Option<stonetread_core::RunRecord>)> {
+    let Some(mut tx) = Tx::linked_scope(store, &target.scope).await? else {
+        return Ok((false, None));
+    };
+    let result = Box::pin(withdraw_in(
+        &mut tx,
+        target,
+        expected,
+        client_tool_timeout,
+        plan,
+    ))
+    .await;
+    tx.finish(result).await
+}
+
+async fn withdraw_in(
+    tx: &mut Tx,
+    target: &stonetread_core::RunRef,
+    expected: &stonetread_core::PendingQuestion,
+    client_tool_timeout: Duration,
+    plan: EventPlan<'_>,
+) -> Res<(bool, Option<stonetread_core::RunRecord>)> {
+    if tx.scope.archived || tx.scope.deleted {
+        return Ok((false, None));
+    }
+    let Some((row, q)) = tx.question(expected.id.as_str()).await? else {
+        return Ok((false, None));
+    };
+    let Some(id) = &q.tool_call_id else {
+        return Ok((false, None));
+    };
+    let Some(run) = tx.run(&target.run_id).await? else {
+        return Ok((false, None));
+    };
+    let sql = format!(
+        "SELECT {} FROM st_tool_calls c JOIN st_execution_scopes t ON t.id = c.scope_id \
+        WHERE c.scope_id = ? AND c.tool_call_key = ?",
+        super::rows::CALL_COLUMNS
+    );
+    let Some(data) = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(tx.scope.id)
+        .bind(id.as_str())
+        .fetch_optional(&mut *tx.conn)
+        .await?
+    else {
+        return Ok((false, None));
+    };
+    let call = super::rows::tool_call(&data)?;
+    if let crate::rules::Withdrawal::Unchanged(won) =
+        crate::rules::withdrawal(target, expected, &run.run, &q, &call, tx.now)
+    {
+        return Ok((won, None));
+    }
+    if !super::input::still_waiting(tx, &run.run, crate::checks::WaitCheck::Commit).await? {
+        return Ok((false, None));
+    }
+    let interrupts_before = tx.interrupt_count().await?;
+    let closed =
+        sqlx::query("UPDATE st_questions SET status='cancelled' WHERE id=? AND status='pending'")
+            .bind(row)
+            .execute(&mut *tx.conn)
+            .await?;
+    let denied = sqlx::query(
+        "UPDATE st_tool_calls SET status='denied', finished_at=? \
+        WHERE scope_id=? AND tool_call_key=? AND status='awaiting_approval' AND started_at IS NULL",
+    )
+    .bind(time::OffsetDateTime::from(tx.now))
+    .bind(tx.scope.id)
+    .bind(id.as_str())
+    .execute(&mut *tx.conn)
+    .await?;
+    let missing = || Error::store("withdrawal lost its original wait");
+    if closed.rows_affected() != 1 || denied.rows_affected() != 1 {
+        return Err(missing().into());
+    }
+    let next = tx.pick_carrier(run.id).await?.ok_or_else(missing)?;
+    tx.restart_client_tool_clock(interrupts_before, client_tool_timeout)
+        .await?;
+    tx.tell(
+        plan,
+        vec![ThreadNews::Closed {
+            question: q.to_pending(),
+            status: QuestionStatus::Cancelled,
+        }],
+    )
+    .await?;
+    Ok((true, Some(tx.run(&next).await?.ok_or_else(missing)?.run)))
+}
+
 pub(super) async fn expire_question(
     store: &MysqlStore,
     scope: &ExecutionScope,

@@ -92,6 +92,33 @@ Memory와 MySQL은 기존 독립 실행과 응답 영수증을 원자적으로 �
 
 모든 워커를 새 버전으로 교체한 뒤 단건 접수를 활성화한다. 이전 버전으로 되돌리기 전에는 신규 접수를 막고, 승인 대기·실행 중·복구 대상인 단건을 모두 종료하거나 이전 워커가 접근할 수 없는 별도 저장소에 격리한다. 이전 워커는 단건의 의미를 모르므로 미결 요청을 이어받게 하면 안 된다.
 
+### 정책 변경으로 승인 질문 한 건 철회하기 {#withdraw-approval}
+
+자료실에서 A와 B의 반출을 함께 요청한 뒤 A가 보존 처리 대상이 되면, 서버는 먼저 A를 허용 목록에서 제거한다. 그다음 원래 A의 승인 질문과 실행을 지정해 `Runtime::withdraw_approval`을 호출한다. B의 질문은 그대로 남는다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/museum/examples/loans.rs)는 재시작 뒤 B만 반출하는 과정을 보여 준다.
+
+~~~rust
+use stonetread::{PendingQuestion, RunRef, Runtime};
+
+async fn withdraw(
+    runtime: &Runtime,
+    asking: &RunRef,
+    original: &PendingQuestion,
+) -> stonetread::Result<bool> {
+    runtime.withdraw_approval(asking, original).await
+}
+~~~
+
+앱이 정책을 변경할 권한과 해당 자원을 먼저 확인한다. 서버가 보관한 질문과 질문을 낸 실행의 `RunRef`를 사용한다. 클라이언트가 제출한 객체를 그대로 전달하거나 질문의 인자를 로그에 남기지 않는다. 위임된 Task라면 해당 Task의 `instance_id`와 질문의 `run_id`로 `RunRef::standalone_child`를 만든다. 같은 이름의 계정도 소유자가 다르면 다른 요청이다.
+
+- `true`는 이 질문을 정책으로 닫았거나 같은 철회를 이미 처리했다는 뜻이다. 저장 직후 응답이 유실되면 같은 실행과 질문으로 다시 호출한다. 원래 도구 요청은 새로 제출하지 않는다.
+- `false`는 다른 응답·중단·만료가 앞섰거나 원래 실행과 질문이 일치하지 않는 경우다. 입력·재시도 질문, 이미 시작된 도구 호출도 그대로 유지한다. 저장소 오류는 별도로 전달된다.
+- 질문은 `Cancelled`, 호출은 `Denied`와 `PolicyDenied`로 기록한다. 응답자·사용자 답변·새 동의는 기록하지 않는다. 사용자가 직접 거절하면 `Rejected`와 `UserRejected`가 남는다. 이미 발급한 동의는 별도로 [철회](declarative-permissions.md#narrowing)한다.
+- 다른 차단 질문이 남아 있으면 후속 실행은 계속 기다린다. 마지막 질문이 닫히면 같은 후속 실행이 재개된다. 이미 승인된 호출이 있는 경우 현재 gate와 전송 직전의 앱 권한 검사도 유지한다.
+
+Task 워커가 질문 저장 직후 중단되면 다음 워커가 원래 미결 질문을 대조하고 허용된 범위의 승인 대기 시간을 실행 예산 계산에서 제외한다. 질문의 만료 시각과 Task 전체 기한은 그대로 유지한다. 이미 철회한 질문을 다시 제출해도 다음 업무의 시간을 조정하지 않는다.
+
+사용자 정의 Store는 원자적으로 처리할 수 있을 때만 `withdraw_approval`을 구현한다. 기본 구현은 지원하지 않는다는 오류를 반환한다. 새 동작을 이해하지 못하는 워커는 질문 취소를 Task 중단으로 해석할 수 있다. 모든 워커를 교체한 뒤 기능을 활성화하고, 이전 버전으로 되돌리기 전에는 해당 Task의 처리를 마친다.
+
 ### 누가 답할 수 있는가 (Q4)
 
 [위임 승인](delegated-approvals.md#security)을 켠 앱은 열람 정책과 답변 정책을 따로 검사한다. `may_view_question`으로 카드와 인자를 볼 수 있는 사람을 정한다. `may_answer`에서 추가한 응답자에게 자동으로 열람을 허용하지 않는다. 위임 카드에 답하려면 현재 열람 권한도 있어야 한다.

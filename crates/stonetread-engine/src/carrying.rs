@@ -23,8 +23,9 @@ use crate::sentences::{
 };
 
 /// What an answer, an expiry or a lost result left: the statuses any run of the agent carries on.
-const LEFT: [ToolCallStatus; 4] = [
+const LEFT: [ToolCallStatus; 5] = [
     ToolCallStatus::Approved,
+    ToolCallStatus::Denied,
     ToolCallStatus::Rejected,
     ToolCallStatus::Expired,
     ToolCallStatus::Unknown,
@@ -166,6 +167,19 @@ pub(crate) fn next(waiting: &Waiting, run: &RunRecord) -> Result<Next> {
     use ToolCallStatus::{Approved, Expired, Pending, Rejected, Running, Succeeded, Unknown};
     let call = &waiting.call;
     Ok(match call.status {
+        ToolCallStatus::Denied
+            if waiting
+                .asked
+                .as_ref()
+                .is_some_and(|q| stonetread_core::store::approval_withdrawn(q, call)) =>
+        {
+            Next::Close {
+                from: ToolCallStatus::Denied,
+                to: ToolCallStatus::Denied,
+                content: crate::sentences::APPROVAL_WITHDRAWN.to_owned(),
+                error: None,
+            }
+        }
         Pending => Next::Gate,
         Running => Next::Unknown { was_running: true },
         Approved => {
@@ -310,6 +324,13 @@ pub(crate) fn stand_in(
     questions: &HashMap<QuestionId, QuestionRecord>,
 ) -> String {
     use ToolCallStatus::{Approved, AwaitingClient, Cancelled, Expired, Rejected, Unknown};
+    if call.status == ToolCallStatus::Denied
+        && questions
+            .get(&QuestionId::for_call(&call.tool_call_id))
+            .is_some_and(|q| stonetread_core::store::approval_withdrawn(q, call))
+    {
+        return crate::sentences::APPROVAL_WITHDRAWN.to_owned();
+    }
     if call.runs_on == RunsOn::Client {
         return match call.status {
             AwaitingClient => CLIENT_WAITING,

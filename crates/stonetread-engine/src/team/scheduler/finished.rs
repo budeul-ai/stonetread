@@ -88,20 +88,53 @@ async fn resume_event(
     if questions.is_empty() {
         return Err(Error::store("an interrupted task has no blocking question"));
     }
+    if questions
+        .iter()
+        .any(|q| q.status == QuestionStatus::Pending)
+    {
+        return Ok(None);
+    }
+    // A host can close a single approval without stopping its task. Read
+    // only these calls, once, and preserve the stored policy decision time.
+    let closed: Vec<_> = questions
+        .iter()
+        .filter(|q| q.status == QuestionStatus::Cancelled)
+        .filter_map(|q| q.tool_call_id.as_ref())
+        .collect();
+    let denied = if closed.is_empty() {
+        Vec::new()
+    } else {
+        store
+            .tool_calls(
+                &stonetread_core::ToolCallQuery::new(&run.scope)
+                    .run(&run.run_id)
+                    .ids(closed)
+                    .statuses([stonetread_core::ToolCallStatus::Denied]),
+            )
+            .await?
+    };
+    let mut stopped = false;
     let mut at = run.finished_at.map_or(now, millis);
     for question in &questions {
         let end = match question.status {
             QuestionStatus::Pending => return Ok(None),
             QuestionStatus::Expired => question.expires_at,
             QuestionStatus::Answered => question.answered_at,
-            QuestionStatus::Cancelled => None,
+            QuestionStatus::Cancelled => {
+                if let Some(call) = denied
+                    .iter()
+                    .find(|call| stonetread_core::store::approval_withdrawn(question, call))
+                {
+                    call.finished_at
+                } else {
+                    stopped = true;
+                    None
+                }
+            }
         };
         at = at.max(end.map_or(now, millis));
     }
-    let change = if questions
-        .iter()
-        .any(|q| q.status == QuestionStatus::Cancelled)
-    {
+    let change = if stopped {
         Change::Cancel
     } else {
         let next = store
