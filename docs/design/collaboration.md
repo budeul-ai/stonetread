@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | 한 대화의 다음 답변 받기 | `run`, `respond`, `accept_message` | [같은 Agent·요청자의 입력을 병합할 수 있다](scheduling.md). |
 | 여러 결과를 모은 뒤 답변하기 | [`delegate_task`](subagents.md) | 부모 Agent가 같은 단계의 모든 위임을 기다린다. |
+| 독립 루트 사이의 선행 조건과 동시 실행 한도 계산 | [`TaskGraph`](task-and-run.md#task-graph) | 앱이 전달한 각 루트의 최신 상태로 다음 시작과 중단을 판단한다. |
 | 검색 성공 후 요약하기 | [`dispatch`](multi-agent.md) | 앱이 정의한 단계 순서와 승인 조건을 지킨다. |
 | 같은 대화 안에서 다른 일도 계속하기 | `start_task`와 `Collaboration` | 서로 다른 Task를 병행한다. 자식이나 승인자의 답을 기다리는 동안 실행 자리를 반환한다. |
 

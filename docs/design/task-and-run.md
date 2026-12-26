@@ -166,3 +166,57 @@ first, second = await rt.wait_tasks(thread, [a, b], by=owner)
 대기는 **C의 입력과 실행을 저장하기 전**에 호출자 쪽에서 진행한다. 실행 자리를 차지하지 않는다. 대기 호출을 취소해도 A와 B는 계속된다. 앱 재시작 뒤에도 C를 보내야 하면 앱이 두 Task ID와 C의 입력, 고정 `run_id`를 보관한다. 같은 Store에서 그 ID로 대기를 다시 요청한다. 이미 접수한 C는 같은 `run_id`로 재전송하면 중복 실행되지 않는다. [메모리와 MySQL에서 재접속과 재전송을 확인하는 테스트](../../crates/stonetread/tests/teams/conversation.rs)
 
 기존 팀은 새 옵션이 모두 꺼진 상태로 읽는다. 모든 워커를 업그레이드한 뒤 새 옵션을 사용한다. 사용자 정의 저장소에서 공개 질문을 함께 접수하거나 결과를 공유하려면 `TeamStore::save_team_with_message`를 구현한다. 기본 구현은 이 두 방식의 접수를 거절한다.
+
+## 독립 루트 Task의 의존 관계 {#task-graph}
+
+두 자료를 따로 조사한 뒤 두 결과를 모두 사용할 수 있을 때만 검토를 맡긴다고 하자. 앱은 `TaskGraph`에 작업별 이름과 선행 조건을 등록하고, 상태가 바뀔 때마다 현재 관측값을 한 번씩 전달한다. Rust와 Python은 같은 Rust 구현으로 다음 동작을 계산한다.
+
+```rust
+use stonetread::{TaskAction, TaskGraph, TaskNode, TaskObservation, TaskStatus};
+
+let graph = TaskGraph::new([
+    TaskNode::new("notes"),
+    TaskNode::new("calendar"),
+    TaskNode::new("review").after(["notes", "calendar"]),
+])?;
+let plan = graph.plan([
+    ("notes", TaskObservation::task(TaskStatus::Completed)),
+    ("calendar", TaskObservation::task(TaskStatus::Completed)),
+    ("review", TaskObservation::pending()),
+], 2)?;
+assert_eq!(plan.steps[2].action, TaskAction::Start);
+```
+
+```python
+from stonetread import TaskGraph, TaskNode, TaskObservation
+
+graph = TaskGraph([
+    TaskNode("notes"),
+    TaskNode("calendar"),
+    TaskNode("review", after=("notes", "calendar")),
+])
+plan = graph.plan({
+    "notes": TaskObservation("completed"),
+    "calendar": TaskObservation("completed"),
+    "review": TaskObservation("pending"),
+}, max_active=2)
+assert plan.steps[2].action == "start"
+```
+
+그래프에는 비어 있지 않은 고유한 노드 키를 사용한다. 노드 순서와 관계없이 없는 선행 작업, 중복 연결, 자기 참조, 순환을 거절한다. `contains`로 키를 확인하고 `requires("review", "notes")`로 직간접 선행 관계를 조회한다. 평가하려면 등록한 모든 노드의 현재 상태가 필요하다.
+
+| Rust 동작 | Python 값 | 앱에서 처리할 일 |
+| --- | --- | --- |
+| `Start` | `start` | 기존 예약과 충돌하지 않는지 확인하고 작업별 요청 ID와 원래 입력을 먼저 저장한다. |
+| `Wait` | `wait` | 선행 작업, 실행 한도, 진행 중인 Task 또는 미확인 예약을 대조한다. |
+| `Cancel` | `cancel` | 기존 `task_handle`에 중단을 요청하고 실제 종료를 확인한다. 중단할 대상을 찾으려고 새 Task를 시작하지 않는다. |
+| `Skip` | `skip` | 예약하지 않은 작업을 종료로 기록하고 다음 평가에 `skipped`를 전달한다. |
+| `Settled` | `settled` | 이미 확인한 종료 상태를 유지한다. |
+
+- **실행 한도**는 이미 예약한 작업과 대기·승인 대기를 포함한 미종료 루트 수로 계산한다. 워커의 실행 슬롯 수와는 별개다. 여유가 있으면 등록 순서대로 시작한다. 한도가 0이면 새 시작만 멈춘다. 담당자가 잠시 바쁘면 `available(false)` 또는 `available=False`를 전달해 다른 작업이 먼저 시작하도록 한다.
+- **선행 조건**은 모든 선행 Task가 완료되고 결과를 사용할 수 있어야 충족된다. 실패·취소·만료 또는 `usable(false)`인 완료 결과는 그 경로의 후속 작업을 차단한다. Python에서는 `TaskObservation(snapshot, usable=False)`로 지정한다. 도구 효과가 불명확하거나 결과의 열람 권한이 사라졌는지는 앱이 확인한다. 그래프는 결과 본문을 후속 작업으로 전달하지 않는다.
+- **중단**은 노드별 `stop(true)` 또는 `stop=True`, 전체 `graph.stop_all(observations)`로 표현한다. 취소 요청 중인 작업도 종료가 확인될 때까지 한도를 차지한다. 중단 의사를 저장해 다음 평가에도 반영한다. 모든 노드의 종료가 확인되면 Rust의 `plan.is_settled()`, Python의 `plan.settled`가 참이다.
+- **복구**할 때는 앱이 최초 요청 ID, 대상, 지시문과 [작업별 기한](collaboration.md#time-limits)을 포함한 옵션을 유지한다. 접수 응답을 잃었으면 `reserved`로 두고 기존 요청을 대조한다. 다른 워커도 평가할 수 있으므로 같은 상태 판본에 한 번만 예약을 반영한다. 그래프 자체는 실행·저장·재시도를 수행하지 않는다. [Jobs](jobs.md)로 다시 평가할 때도 같은 요청 ID와 최신 상태를 사용한다.
+- **상태 수집**은 권한을 확인한 대화에서 `watch_tasks`와 `task_handle`을 사용한다. 최초 요청에 연결한 루트만 골라 Rust에서는 `TaskObservation::from_snapshot(&snapshot)?`, Python에서는 `TaskObservation(snapshot)`으로 넘긴다. 같은 루트를 두 노드에 연결하거나 자식 스냅숏을 넘기면 거절한다. 결과 확정이 남았으면 그동안 `reserved`를 유지한다.
+
+[SDK 통합 시험](../../crates/stonetread/tests/task_graph.rs)과 [Python 시험](../../crates/stonetread-py/tests/test_task_graph.py)에서 재접속, 접수 재전송과 중단 확인을 함께 검증한다.

@@ -25,9 +25,9 @@ pub use crate::{
     AgentStore, AgentUses, Catalog, CheckedAgent, ConnectRequest, MemoryAgents, StoredAgent,
 };
 pub use crate::{
-    Collaboration, TaskEvent, TaskHandle, TaskInputKey, TaskInputReceipt, TaskInputStatus,
-    TaskOptions, TaskSnapshot, TaskSource, TaskStatus, TaskToolOutcome, TaskWatch, TeamLink,
-    ToolOutcomeReason,
+    Collaboration, TaskAction, TaskDecision, TaskEvent, TaskGraph, TaskHandle, TaskInputKey,
+    TaskInputReceipt, TaskInputStatus, TaskNode, TaskObservation, TaskOptions, TaskPlan,
+    TaskSnapshot, TaskSource, TaskStatus, TaskToolOutcome, TaskWatch, TeamLink, ToolOutcomeReason,
 };
 pub use crate::{
     DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
