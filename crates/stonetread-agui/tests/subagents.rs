@@ -8,12 +8,14 @@ mod support;
 
 use std::time::Duration;
 
+use futures::TryStreamExt;
 use serde_json::{Value, json};
 use stonetread_agui::{EventTailer, Frame, Subscription, decode, read_request};
 use stonetread_core::{
-    Agent, Author, ErrorCode, ExecutionScope, Message, ModelError, RunRef, RunRequest, RunStatus,
-    Subagent, Subscribe, ToolCallId, ToolCallQuery,
+    Agent, Author, ErrorCode, ExecutionScope, Message, ModelError, Outcome, RunRef, RunRequest,
+    RunStatus, Subagent, Subscribe, ToolCallId, ToolCallQuery,
 };
+use stonetread_engine::RunHandle;
 use stonetread_model_provider::scripted::{Pause, Reply};
 use support::engines::{Engines, Model, Setup};
 use support::{Backend, check, client, digest, events, json as as_json, to_end};
@@ -54,9 +56,23 @@ fn ask(t: &ExecutionScope, text: &str) -> RunRequest {
     )
 }
 
-/// A subscription read to its end in its own task, so the test can tick while it waits.
-fn read_to_end(mut subscription: Subscription) -> tokio::task::JoinHandle<Vec<Frame>> {
-    tokio::spawn(async move { to_end(&mut subscription).await })
+/// These tests drive delivery explicitly. While a child is deliberately parked, avoid
+/// polling MySQL for cancellation every 2 ms and sweeping the whole database every 10 ms.
+fn streaming(model: &Model, backend: Backend) -> Setup {
+    let setup = Setup::new(1, model).manual_tailer();
+    match backend {
+        Backend::Memory => setup,
+        Backend::Mysql => setup.settings(|settings| {
+            settings.flush_interval = Duration::from_millis(25);
+            settings.sweep_interval = Duration::from_millis(250);
+        }),
+    }
+}
+
+/// Start reading now, including while children are parked and other clients join.
+/// Only `ended` starts the delivery deadline, once the test permits completion.
+fn read_to_end(subscription: Subscription) -> tokio::task::JoinHandle<Vec<Frame>> {
+    tokio::spawn(async move { subscription.try_collect().await.unwrap() })
 }
 
 /// Ticks the manual tailer a few times, letting the readers run between ticks.
@@ -69,39 +85,51 @@ async fn settle(tailer: &EventTailer) {
     }
 }
 
-/// A count of yields can expire before a database round trip completes. Keep
-/// ticking the manual tailer until the reader finishes or its deadline expires.
-async fn ended(
-    tailer: &EventTailer,
-    mut reader: tokio::task::JoinHandle<Vec<Frame>>,
-) -> Vec<Frame> {
+/// Keep delivering while waiting for either the engine or the reader.
+async fn ticking<T>(tailer: &EventTailer, ready: impl Future<Output = T>) -> T {
+    tokio::pin!(ready);
     let mut ticks = tokio::time::interval(Duration::from_millis(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            tokio::select! {
-                result = &mut reader => return result.unwrap(),
-                _ = ticks.tick() => tailer.tick().await,
-            }
+    loop {
+        tokio::select! {
+            result = &mut ready => return result,
+            _ = ticks.tick() => tailer.tick().await,
         }
-    })
-    .await
-    .expect("the subscription did not end")
+    }
 }
 
-/// Waits until the run has this status, 5 s at most.
+async fn ended(tailer: &EventTailer, reader: tokio::task::JoinHandle<Vec<Frame>>) -> Vec<Frame> {
+    tokio::time::timeout(Duration::from_secs(5), ticking(tailer, reader))
+        .await
+        .expect("the subscription did not end within 5 s")
+        .unwrap()
+}
+
+/// Bound each engine stage independently. Launching several children or committing
+/// the continuation can take multiple rounds of database writes under load.
+async fn wait_for<T>(stage: &str, ready: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), ready)
+        .await
+        .unwrap_or_else(|_| panic!("waited 20 s for {stage}"))
+}
+
+async fn continued(tailer: &EventTailer, run: &RunHandle) {
+    let result = wait_for(
+        "the parent to finish its continuation",
+        ticking(tailer, Box::pin(run.wait())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.outcome, Outcome::Succeeded);
+}
+
 async fn status_is(e: &Engines, run: &RunRef, status: RunStatus) {
-    for _ in 0..1_000 {
-        if e.status(run).await == status {
-            return;
+    wait_for(&format!("{} to become {status:?}", run.run_id), async {
+        while e.status(run).await != status {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!(
-        "{} never became {status:?}: {:?}",
-        run.run_id,
-        e.status(run).await
-    );
+    })
+    .await;
 }
 
 /// The thread's `delegate_task` call.
@@ -175,10 +203,9 @@ async fn a_delegate_is_announced_suspended_and_carried_on(backend: Backend) {
             Reply::text("10 billion").pause_after(0, pause.clone()),
         )
         .then_for("lead", Reply::text("It made 10 billion."));
-    let Some(e) = Setup::new(1, &model)
+    let Some(e) = streaming(&model, backend)
         .agent(lead())
         .agent(researcher())
-        .manual_tailer()
         .on(backend)
         .await
     else {
@@ -199,7 +226,7 @@ async fn a_delegate_is_announced_suspended_and_carried_on(backend: Backend) {
         .run(ask(&t, "How much did ACME make?"))
         .await
         .unwrap();
-    pause.entered().await;
+    wait_for("the child to pause", pause.entered()).await;
     status_is(&e, &run.run_ref(), RunStatus::Succeeded).await;
     settle(tailer).await;
     settle(tailer).await;
@@ -271,6 +298,7 @@ async fn a_delegate_is_announced_suspended_and_carried_on(backend: Backend) {
     assert_eq!(refused.code(), ErrorCode::ToolCallNotFound);
 
     pause.release();
+    continued(tailer, &run).await;
     let frames = ended(tailer, reader).await;
     let late = ended(tailer, late).await;
     check(&[], &events(&frames), false);
@@ -433,10 +461,9 @@ async fn a_stopped_sub_agent_is_closed_on_the_stream(backend: Backend) {
                 "researcher",
                 Reply::text("never").pause_after(0, pause.clone()),
             );
-        let Some(e) = Setup::new(1, &model)
+        let Some(e) = streaming(&model, backend)
             .agent(lead())
             .agent(researcher())
-            .manual_tailer()
             .on(backend)
             .await
         else {
@@ -452,7 +479,7 @@ async fn a_stopped_sub_agent_is_closed_on_the_stream(backend: Backend) {
                 .unwrap(),
         );
         let run = e.a().engine.run(ask(&t, "Go.")).await.unwrap();
-        pause.entered().await;
+        wait_for("the child to pause", pause.entered()).await;
         status_is(&e, &run.run_ref(), RunStatus::Succeeded).await;
         settle(tailer).await;
         // A screen that joins while the sub-agent works: its catch-up names it.
@@ -615,10 +642,9 @@ async fn a_sub_agent_stopped_while_its_run_parks_it_is_closed_after_the_run(back
                 "researcher",
                 Reply::text("never").pause_after(0, pause.clone()),
             );
-        let Some(e) = Setup::new(1, &model)
+        let Some(e) = streaming(&model, backend)
             .agent(lead_that_looks(entered.clone(), release.clone()))
             .agent(researcher())
-            .manual_tailer()
             .on(backend)
             .await
         else {
@@ -634,8 +660,8 @@ async fn a_sub_agent_stopped_while_its_run_parks_it_is_closed_after_the_run(back
                 .unwrap(),
         );
         let run = e.a().engine.run(ask(&t, "Go.")).await.unwrap();
-        entered.notified().await;
-        pause.entered().await;
+        wait_for("the tool to start", entered.notified()).await;
+        wait_for("the child to pause", pause.entered()).await;
         settle(tailer).await;
         let joined = read_to_end(
             e.a()
@@ -726,10 +752,9 @@ async fn a_screen_that_joins_while_the_calls_are_parked_sees_the_sub_agent(backe
             Reply::text("found").pause_after(0, pause.clone()),
         )
         .then_for("lead", Reply::text("Both done."));
-    let Some(e) = Setup::new(1, &model)
+    let Some(e) = streaming(&model, backend)
         .agent(lead)
         .agent(researcher())
-        .manual_tailer()
         .on(backend)
         .await
     else {
@@ -737,8 +762,8 @@ async fn a_screen_that_joins_while_the_calls_are_parked_sees_the_sub_agent(backe
     };
     let t = thread("t");
     let tailer = &e.a().tailer;
-    e.a().engine.run(ask(&t, "Go.")).await.unwrap();
-    tool_entered.notified().await;
+    let run = e.a().engine.run(ask(&t, "Go.")).await.unwrap();
+    wait_for("the tool to start", tool_entered.notified()).await;
     settle(tailer).await;
     // The parking run is in progress: its replay restates the sub-agent.
     let joined = read_to_end(
@@ -750,8 +775,9 @@ async fn a_screen_that_joins_while_the_calls_are_parked_sees_the_sub_agent(backe
     );
     settle(tailer).await;
     tool_release.notify_one();
-    pause.entered().await;
+    wait_for("the child to pause", pause.entered()).await;
     pause.release();
+    continued(tailer, &run).await;
     let joined = ended(tailer, joined).await;
     check(&[], &events(&joined), false);
     let child = only(&joined, &["SUBAGENT_STARTED"])[0]["subagentRunId"]
@@ -1126,12 +1152,11 @@ async fn several_sub_agents_finishing_in_another_order(backend: Backend) {
             Reply::text("written").pause_after(0, pauses[2].clone()),
         )
         .then_for("lead", Reply::text("All three are in."));
-    let Some(e) = Setup::new(1, &model)
+    let Some(e) = streaming(&model, backend)
         .agent(lead)
         .agent(researcher())
         .agent(reviewer())
         .agent(writer)
-        .manual_tailer()
         .on(backend)
         .await
     else {
@@ -1148,7 +1173,7 @@ async fn several_sub_agents_finishing_in_another_order(backend: Backend) {
     );
     let run = e.a().engine.run(ask(&t, "Go.")).await.unwrap();
     for pause in &pauses {
-        pause.entered().await;
+        wait_for("the child to pause", pause.entered()).await;
     }
     status_is(&e, &run.run_ref(), RunStatus::Succeeded).await;
     settle(tailer).await;
@@ -1174,24 +1199,31 @@ async fn several_sub_agents_finishing_in_another_order(backend: Backend) {
     assert_eq!(calls.len(), 3);
     for index in [2, 1, 0] {
         pauses[index].release();
-        for _ in 0..1_000 {
-            let done = e
-                .base
-                .tool_calls(&ToolCallQuery::new(&t))
-                .await
-                .unwrap()
-                .into_iter()
-                .any(|call| {
-                    call.tool_call_id == calls[index]
-                        && call.status == stonetread_core::ToolCallStatus::Succeeded
-                });
-            if done {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_for(
+            &format!("delegate call {} to succeed", calls[index]),
+            async {
+                loop {
+                    let done = e
+                        .base
+                        .tool_calls(&ToolCallQuery::new(&t))
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .any(|call| {
+                            call.tool_call_id == calls[index]
+                                && call.status == stonetread_core::ToolCallStatus::Succeeded
+                        });
+                    if done {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+        )
+        .await;
         settle(tailer).await;
     }
+    continued(tailer, &run).await;
     let frames = ended(tailer, live).await;
     let joined = ended(tailer, joined).await;
     let mut replaying = e
