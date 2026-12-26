@@ -236,3 +236,96 @@ async fn runtime_observer_waits_only_for_admission() -> stonetread::Result<()> {
     jobs.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn reused_id_and_attempt_do_not_keep_a_cancelled_handler_alive() -> stonetread::Result<()> {
+    let store = MemoryJobs::new();
+    let calls = Arc::new(Calls::default());
+    let queue = Jobs::new()
+        .data(calls.clone())
+        .on(hold)
+        .on(notify)
+        .on(audit)
+        .start(store.clone())
+        .await?;
+    let id = queue.emit("reused", 1_u32).await?.remove(0);
+    support::within("first handler", calls.started.notified()).await;
+
+    // A different worker group cancels and reuses the ID before the old
+    // handler's next check. Both handlers have attempt number one.
+    let peer = Jobs::new()
+        .data(calls.clone())
+        .on(hold)
+        .on(notify)
+        .start(store)
+        .await?;
+    assert!(peer.cancel(&id).await?);
+    assert_eq!(peer.prune(Duration::ZERO, 1).await?, 1);
+    assert_eq!(peer.emit("reused", 2_u32).await?, std::slice::from_ref(&id));
+    support::within("replacement handler", calls.started.notified()).await;
+    let next = queue.emit("only-on-first-worker", Changed(10)).await?;
+    let status = support::within("old worker to become available", queue.wait(&next[0])).await?;
+    assert_eq!(status.failure.as_deref(), Some("denied"));
+    assert_eq!(peer.status(&id).await?.unwrap().state, JobState::Running);
+    assert!(peer.cancel(&id).await?);
+    queue.shutdown().await;
+    peer.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_retry_does_not_wait_for_external_poll() -> stonetread::Result<()> {
+    let calls = Arc::new(Calls::default());
+    let jobs = Jobs::new()
+        .data(calls.clone())
+        .on(index)
+        .on(notify)
+        .poll_interval(Duration::from_secs(60))
+        .start(MemoryJobs::new())
+        .await?;
+    let ids = jobs.emit("local-retry", Changed(42)).await?;
+    let receipt = support::within("one-second retry", jobs.wait(&ids[0])).await?;
+    assert_eq!((receipt.state, receipt.attempt), (JobState::Completed, 2));
+    support::within("child", calls.done.notified()).await;
+    jobs.shutdown().await;
+    Ok(())
+}
+
+#[job]
+async fn fanout(cx: JobContext, _: bool) -> JobResult {
+    for i in 0..64 {
+        cx.emit(&i.to_string(), Indexed(42))?;
+    }
+    // Replaying a key doesn't create a 65th job. A conflict still fails.
+    cx.emit("0", Indexed(42))?;
+    assert_eq!(
+        cx.emit("0", Indexed(43)),
+        Err(JobError::stop("conflicting_child_event"))
+    );
+    assert_eq!(
+        cx.emit("extra", Indexed(42)),
+        Err(JobError::stop("too_many_children"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_distinct_children_count_towards_fanout() -> stonetread::Result<()> {
+    let calls = Arc::new(Calls::default());
+    let jobs = Jobs::new()
+        .data(calls.clone())
+        .on(fanout)
+        .on(notify)
+        .start(MemoryJobs::new())
+        .await?;
+    let ids = jobs.emit("batch", true).await?;
+    let receipt = support::within("fanout", jobs.wait(&ids[0])).await?;
+    assert_eq!(receipt.state, JobState::Completed, "{receipt:?}");
+    support::wait_until("all unique children", || async {
+        calls.notifications.load(Ordering::SeqCst) == 64
+    })
+    .await;
+    jobs.shutdown().await;
+    assert_eq!(jobs.prune(Duration::ZERO, 100).await?, 65);
+    Ok(())
+}

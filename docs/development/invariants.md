@@ -10,4 +10,5 @@
 | 위임 승인은 기본으로 꺼져 있다. 켜면 열람과 답변을 각각 검사하고 같은 질문에 답해도 후속 Run과 사용량을 중복 생성하지 않는다. 대화 구독에서 위임 질문의 인자를 공개하지 않는다. | [위임 승인](../design/delegated-approvals.md) · [위임 승인 테스트](../../crates/stonetread/tests/delegated_approvals.rs) |
 | 오래된 실행의 팀 변경을 거부한다. 정상 실행의 버전 충돌은 현재 상태를 다시 읽어 처리한다. 두 저장소의 결과가 같아야 한다. | [팀 저장 테스트](../../crates/stonetread-store/tests/contract/teams.rs) · [워커 재시도](../../crates/stonetread-engine/tests/team_retry.rs) |
 | 첫 후속 실행만 자식의 결과를 전달한다. 대화 구독은 실행 기록을 따르고 요청별 응답은 그 요청에 속한 실행만 따라간다. | [출력 설계](../design/output.md) · [응답 테스트](../../crates/stonetread/tests/respond_subagents.rs) |
+| Job의 성공과 후속 작업은 유효한 실행권으로 함께 커밋한다. 같은 키를 정리 후 재사용해도 이전 실행권은 무효다. 마지막 시도 만료를 처리한 워커는 즉시 다음 작업을 찾는다. | [Job 설계](../design/jobs.md) · [워커 테스트](../../crates/stonetread/tests/jobs.rs) · [저장소 테스트](../../crates/stonetread-store/tests/jobs.rs) |
 | 구독을 닫아도 실행은 계속된다. 요청자의 작업만 노출하며 삭제된 대화의 작업은 다시 표시하지 않는다. | [Rust 구독](../../crates/stonetread/tests/task_watch.rs) · [Python 구독](../../crates/stonetread-py/tests/test_subagents.py) |

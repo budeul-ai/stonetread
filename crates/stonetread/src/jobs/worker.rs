@@ -1,19 +1,15 @@
-use std::{
-    panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use futures::{FutureExt, future::BoxFuture};
+use futures::future::BoxFuture;
 use serde::Serialize;
 use stonetread_core::{Error, ErrorCode, FinishedRun, ObserverError, Result};
-use stonetread_store::jobs::{Claim, JobStatus, JobStore, Settlement};
+use stonetread_store::jobs::{Claim, JobPoll, JobStatus, JobStore, Settlement};
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
 };
 
-use super::{JobContext, JobError, JobId, Registry};
+use super::{JobId, Registry, attempt};
 use crate::{RunObserver, RunRef, Runtime};
 
 struct Worker {
@@ -151,7 +147,8 @@ impl JobQueue {
     }
 
     /// Remove at most `limit` terminal receipts of registered handlers. A pruned
-    /// event key can start work again. Retain receipts longer than the replay window.
+    /// event key can start work again. Within each route the oldest receipts
+    /// go first. Retain receipts longer than the replay window.
     pub async fn prune(&self, age: Duration, limit: u32) -> Result<u64> {
         let worker = &self.0.worker;
         let mut left = limit;
@@ -221,8 +218,8 @@ where
 impl Worker {
     async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         while !*stop.borrow() {
-            match self.store.claim(&self.registry.routes).await {
-                Ok(Some(claim)) => {
+            let wait = match self.store.poll(&self.registry.routes).await {
+                Ok(JobPoll::Claimed(claim)) => {
                     // Pass the wake-up on so a burst can fill the worker group.
                     self.wake.notify_one();
                     if let Err(error) = self.execute(&claim).await {
@@ -231,13 +228,20 @@ impl Worker {
                     self.changed.notify_waiters();
                     continue;
                 }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(code = ?error.code(), "job claim failed"),
-            }
+                Ok(JobPoll::Expired) => {
+                    self.changed.notify_waiters();
+                    continue;
+                }
+                Ok(JobPoll::Idle(next)) => next.map_or(self.poll, |d| d.min(self.poll)),
+                Err(error) => {
+                    tracing::warn!(code = ?error.code(), "job claim failed");
+                    self.poll
+                }
+            };
             tokio::select! {
                 _ = stop.changed() => break,
                 () = self.wake.notified() => (),
-                () = tokio::time::sleep(self.poll) => (),
+                () = tokio::time::sleep(wait) => (),
             }
         }
     }
@@ -250,56 +254,32 @@ impl Worker {
                 () = self.cancelled.notified() => (),
                 () = tokio::time::sleep(Duration::from_secs(1)) => (),
             }
-            let req = &claim.request;
-            if let Ok(status) = self.store.status(&req.route, &req.id).await
-                && status.is_none_or(|s| {
-                    s.state != super::JobState::Running || s.attempt != claim.attempt
-                })
-            {
+            // IDs and attempt numbers can both repeat after a prune.
+            if matches!(self.store.owns(claim).await, Ok(false)) {
                 return;
             }
         }
     }
 
     async fn execute(&self, claim: &Claim) -> Result<()> {
-        let req = &claim.request;
-        let job = &self.registry.by_route[&req.route];
-        let children = Arc::new(Mutex::new(Vec::new()));
-        let cx = JobContext {
-            registry: self.registry.clone(),
-            children: children.clone(),
-            id: req.id.clone(),
-            attempt: claim.attempt,
-            depth: req.depth,
-        };
-        let call =
-            AssertUnwindSafe(async move { (job.call)(cx, &req.payload).await }).catch_unwind();
-        let outcome = match tokio::select! {
-            outcome = tokio::time::timeout(Duration::from_millis(req.timeout_ms.into()), call) => outcome,
+        let outcome = tokio::select! {
+            outcome = attempt::run(&self.registry, claim) => outcome,
             () = self.revoked(claim) => return Ok(()),
-        } {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(JobError::stop("panic")),
-            Err(_) => Err(JobError::retry("timeout")),
         };
-        let staged = Arc::into_inner(children).map(|lock| {
-            lock.into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let settlement = match (outcome, &staged) {
-            (Ok(()), Some(batch)) => Settlement::Success(batch),
-            (Ok(()), None) => Settlement::Fail("job_context_escaped"),
-            (Err(e), _) if e.retry => Settlement::Retry(e.code()),
-            (Err(e), _) => Settlement::Fail(e.code()),
+        let settlement = match &outcome {
+            Ok(batch) => Settlement::Success(batch),
+            Err(e) if e.retry => Settlement::Retry(e.code()),
+            Err(e) => Settlement::Fail(e.code()),
         };
+        let has_children = matches!(settlement, Settlement::Success(batch) if !batch.is_empty());
         match self.store.settle(claim, &settlement).await {
-            Err(error) if error.code() == ErrorCode::InvalidArgument => {
+            Err(error) if has_children && error.code() == ErrorCode::InvalidArgument => {
                 self.store
                     .settle(claim, &Settlement::Fail("conflicting_child_event"))
                     .await?;
             }
             Err(error) => return Err(error),
-            Ok(true) if matches!(settlement, Settlement::Success(batch) if !batch.is_empty()) => {
+            Ok(true) if has_children => {
                 self.wake.notify_one();
             }
             _ => {}
