@@ -60,6 +60,8 @@
 
 독립 Task에서 질문이 열리면 상태가 `waiting_input`이 된다. `task.wait()`는 종료를 기다린다. 승인 화면을 띄우려면 `wait_for_questions`나 `questions_for`를 사용한다. `TaskOptions::new().refuse_questions(true)`로 질문을 막을 수 있다. `.reuse_thread_grants(true)`로 원래 대화의 허용을 재사용할 수 있다. Python은 두 시작 API의 같은 이름의 키워드 인자를 받는다. 두 옵션의 기본값은 `false`다. [위임 승인](delegated-approvals.md)
 
+독립 Task별 전체 기한은 [Task의 전체 기한과 실행 시간](collaboration.md#time-limits)에서 정한다. Rust는 `TaskOptions::new().task_timeout(Duration::from_hours(2))`, Python은 `task_timeout=7200`으로 2시간을 지정한다. 같은 요청을 재전송할 때도 최초 옵션을 유지한다.
+
 ### 외부 메시지 재전송
 
 외부 시스템이 같은 알림을 재전송할 수 있으면 `accept_message`를 사용한다. 앱이 인증한 작성자와 대화를 선택하고, 출처와 그 출처 안에서 안정적인 사건 키를 제공한다. 실행 ID는 엔진이 정한다. 첫 접수 때 외부 요청 키를 실제 실행 ID와 메시지 순번에 연결해 둔다. 응답이 유실되어 같은 대화·출처·키로 원문을 다시 보내면 처음 메시지의 순번과 그 입력을 처리하는 실행 핸들이 돌아온다. 같은 키의 본문·작성자 ID·에이전트가 바뀌면 `INVALID_ARGUMENT`로 거절한다.

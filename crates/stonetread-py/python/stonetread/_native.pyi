@@ -901,11 +901,12 @@ class NativeRuntime:
     def start_task(
         self, thread: str, agent: str, instruction: str, by: _AuthorLike, request_id: str, *,
         inherit_context: bool, publish_result: bool, reply_to: int | None,
-        refuse_questions: bool, reuse_thread_grants: bool,
+        refuse_questions: bool, reuse_thread_grants: bool, task_timeout: _Seconds | None = None,
     ) -> Awaitable[TaskHandle]: ...
     def start_task_for_message(
         self, thread: str, agent: str, message: Message, by: _AuthorLike, *,
         inherit_context: bool, publish_result: bool, refuse_questions: bool, reuse_thread_grants: bool,
+        task_timeout: _Seconds | None = None,
     ) -> Awaitable[TaskHandle]: ...
     def wait_tasks(self, thread: str, tasks: Sequence[str], by: _AuthorLike) -> Awaitable[list[TaskSnapshot]]: ...
     def task_handle(self, thread: str, task_id: str) -> Awaitable[TaskHandle]: ...

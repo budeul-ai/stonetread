@@ -91,7 +91,13 @@ impl RunBody for RunLoop {
             // uncertain outcomes of dispatched tools. Lease loss always takes precedence.
             tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(deadline) => {
+                // A resumed turn may have no budget left. An already elapsed
+                // timer can yield once before waking, enough to issue a call.
+                () = async {
+                    if deadline > tokio::time::Instant::now() {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                } => {
                     signals.fire_cancel();
                     match work.await {
                         RunEnd::Finished(mut finish) => {

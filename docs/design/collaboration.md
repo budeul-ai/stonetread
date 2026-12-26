@@ -52,6 +52,19 @@ Runtime에 `delegated_approvals`를 켜면 승인·호출 정책의 입력·재�
 
 `thread_usage`는 요청자의 일반 실행과 동기 자식, 독립 팀의 사용량을 합쳐 보여준다. `task_usage`는 본인 작업의 직접 비용과 하위 합계를 구분한다. [사용량 집계 기준](storage.md)을 참고한다.
 
+## Task의 전체 기한과 실행 시간 {#time-limits}
+
+외부 검사를 두 시간 동안 기다릴 수 있어도 Agent의 실제 실행은 3분으로 제한할 수 있다. Runtime을 만들 때 `operation_timeout`을 3분으로 설정한다. Rust의 `start_task_with`와 `start_task_for_message`에는 `TaskOptions::new().task_timeout(Duration::from_hours(2))`를 전달한다. Python은 `start_task`와 `start_task_for_message`의 `task_timeout=7200`으로 같은 시간을 지정한다.
+
+| 설정 | 시계가 흐르는 구간 |
+|---|---|
+| `task_timeout` | 접수부터 루트 Task가 끝날 때까지다. 큐, 외부 응답과 승인 대기를 포함하며 자식도 이 기한을 넘길 수 없다. 범위는 1밀리초에서 366일이다. |
+| `operation_timeout` | 각 Task의 Run이 실제로 실행된 시간의 합이다. 이벤트와 승인으로 다시 시작한 Run에도 앞서 쓴 시간을 반영한다. 실행 중 인계 시간은 포함한다. |
+| `question_timeout`, 도구의 `expires_in` | [질문의 응답 기한](delegated-approvals.md#clock)을 정한다. 전체 기한을 연장하지 않는다. |
+| `wait_agent`의 `timeout_ms` | 한 번의 대기 시간이다. 대기 중에는 모델 실행 자리를 반환한다. 대기가 먼저 끝나면 시간 초과를 알리는 Run을 예약한다. |
+
+같은 요청 ID와 옵션으로 재접수해도 최초에 저장한 기한을 유지한다. 다른 시간을 지정하면 거절한다. 전체 기한이 지나면 Task는 `Expired`가 되고 늦은 알림이나 승인으로 다시 실행하지 않는다. `task_timeout`을 생략하면 기존처럼 `operation_timeout` 또는 `subagent_timeout`을 루트 기한으로 쓰고 [승인 대기 시간](delegated-approvals.md#clock)을 반영한다.
+
 ## 실행 중인 업무에 외부 알림 보내기 {#task-inputs}
 
 사용자가 “이번 주만 조사해 줘”라고 지시하면 `steer`를 쓴다. 서버가 “분석 자료가 준비됐다”는 사실을 확인했다면 `deliver_event`로 **자료를 찾을 참조**만 보낸다. 앱이 발신 서비스의 신원과 대상 대화·업무의 접근권을 먼저 확인한다. 호출자의 `by`는 처음 업무를 맡긴 요청자와 일치해야 한다. 모델 도구와 AG-UI에는 이 메서드를 열지 않는다.
@@ -183,7 +196,7 @@ result = await report.wait()
 3. `claim_work`로 준비된 일을 선점한다. 임대는 기본 300초, 허용 범위는 1~3,600초다. 실행 주체는 엔진이 작업 ID에서 결정한다.
 4. `release_work`와 `complete_work`는 현재 담당자와 임대 토큰을 함께 확인한다. 기한이 지난 항목은 다른 작업이 선점할 수 있다. 이전 토큰으로 완료할 수 없다. 어느 일부터 맡을지와 결과의 품질 판단은 앱의 지침에 따른다.
 
-기본 상한은 루트 포함 작업 32개, 명시적 메시지 128개, 위임 깊이 1, 팀 전체 모델 단계 128개다. `max_tasks`, `max_messages`, `max_depth`, `max_steps`로 조정한다. 워커의 동시 실행 수는 기존 `max_concurrent_runs`를 따른다. 대기 중인 부모는 슬롯을 점유하지 않는다. 루트의 기한은 `operation_timeout` 또는 기본 Subagent 기한이다. 자식은 자기 기한과 부모 기한 중 이른 값을 사용한다.
+기본 상한은 루트 포함 작업 32개, 명시적 메시지 128개, 위임 깊이 1, 팀 전체 모델 단계 128개다. `max_tasks`, `max_messages`, `max_depth`, `max_steps`로 조정한다. 워커의 동시 실행 수는 기존 `max_concurrent_runs`를 따른다. 대기 중인 부모는 슬롯을 점유하지 않는다. 자식은 자기 기한과 [부모 기한](#time-limits) 중 이른 값을 사용한다.
 
 ## 문맥과 공개 범위
 

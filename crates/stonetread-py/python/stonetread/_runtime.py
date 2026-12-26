@@ -865,6 +865,7 @@ class Runtime:
         self, thread: str, agent: str, instruction: str, *, by: str, request_id: str,
         inherit_context: bool = False, publish_result: bool = False, reply_to: int | None = None,
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
+        task_timeout: Seconds | None = None,
     ) -> TaskHandle:
         """Start a private task. Retry with the same request_id, instruction and options.
 
@@ -873,26 +874,31 @@ class Runtime:
         authorizes sharing the root's final answer with all conversation members.
         refuse_questions prevents prompts in this tree. reuse_thread_grants
         independently permits use of approvals remembered in this conversation.
+        task_timeout sets an elapsed time limit including queueing, message
+        waits and approvals. operation_timeout still bounds actual execution.
         """
         return await self._rt().start_task(
             thread, agent, instruction, by, request_id,
             inherit_context=inherit_context, publish_result=publish_result, reply_to=reply_to,
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
+            task_timeout=task_timeout,
         )
 
     async def start_task_for_message(
         self, thread: str, agent: str, message: Message, *, by: str,
         inherit_context: bool = False, publish_result: bool = False,
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
+        task_timeout: Seconds | None = None,
     ) -> TaskHandle:
         """Atomically admit a public question with its private task.
 
-        Retry with the original message and options. Approval options apply to
+        Retry with the original message and options. Approval and timeout options apply to
         the task tree in the same way as in start_task.
         """
         return await self._rt().start_task_for_message(
             thread, agent, message, by, inherit_context=inherit_context, publish_result=publish_result,
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
+            task_timeout=task_timeout,
         )
 
     async def wait_tasks(

@@ -45,19 +45,13 @@ impl Budget {
             token_limit: settings.operation_max_tokens,
             deadline: None,
         };
-        let mut active = Duration::ZERO;
-        let checking_at = Instant::now();
-        let now = if settings.operation_timeout.is_some() {
-            Some(read(|| owned.store.now()).await?)
-        } else {
-            None
-        };
         let records = family(owned).await?;
+        if let Some(limit) = settings.operation_timeout {
+            let checking_at = Instant::now();
+            let active = active_time(owned, &records).await?;
+            budget.deadline = Some(checking_at + limit.saturating_sub(active));
+        }
         for record in records {
-            if let (Some(now), Some(start)) = (now, record.started_at) {
-                let end = record.finished_at.unwrap_or(now);
-                active = active.saturating_add(Duration::try_from(end - start).unwrap_or_default());
-            }
             if budget.calls_left.is_some() || budget.token_limit.is_some() {
                 let reference = record.run_ref();
                 let calls = read(|| owned.store.model_calls(&reference)).await?;
@@ -74,9 +68,6 @@ impl Budget {
                 }
             }
         }
-        budget.deadline = settings
-            .operation_timeout
-            .map(|limit| checking_at + limit.saturating_sub(active));
         Ok(budget)
     }
 
@@ -100,6 +91,35 @@ impl Budget {
         }
         Ok(())
     }
+}
+
+/// A message resumes a task in a fresh turn, outside the previous run's
+/// continuation chain. Charge its earlier execution once and leave the gaps
+/// between turns free. A follow-up can reuse the journal with a new task ID.
+async fn active_time(owned: &OwnedRun, runs: &[RunRecord]) -> Result<Duration, Exit> {
+    let now = read(|| owned.store.now()).await?;
+    let elapsed = |run: &RunRecord| {
+        run.started_at.map_or(Duration::ZERO, |start| {
+            Duration::try_from(run.finished_at.unwrap_or(now) - start).unwrap_or_default()
+        })
+    };
+    if let Some(link) = &owned.record.request.team
+        && !runs.iter().any(|run| run.run_id.as_str() == link.instance)
+    {
+        let query = RunQuery::new(&owned.record.scope).agent(owned.record.agent.clone());
+        let turns = read(|| owned.store.runs(&query)).await?;
+        return Ok(turns
+            .iter()
+            .filter(|r| {
+                r.request.team.as_ref() == Some(link) && r.requested_by == owned.record.requested_by
+            })
+            .map(elapsed)
+            .fold(Duration::ZERO, Duration::saturating_add));
+    }
+    Ok(runs
+        .iter()
+        .map(elapsed)
+        .fold(Duration::ZERO, Duration::saturating_add))
 }
 
 /// Charge model requests in the order in which the step was stored, before gates or parallel

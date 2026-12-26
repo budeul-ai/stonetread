@@ -57,6 +57,9 @@ pub(super) struct Job {
     pub view: TaskSnapshot,
     pub depth: u32,
     pub deadline: i64,
+    /// A fixed upper bound on approval credit. Children also check their ancestors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_cap: Option<i64>,
     pub run: RunId,
     pub input: String,
     pub mailbox: Vec<Value>,
@@ -87,6 +90,7 @@ impl Job {
             view,
             depth,
             deadline,
+            deadline_cap: None,
             mailbox: Vec::new(),
             input_receipts: Vec::new(),
             waiting: None,
