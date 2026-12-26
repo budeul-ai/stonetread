@@ -218,6 +218,19 @@ pub(crate) async fn reason_for(
         }
         Cancelled => Some(Why::Cancelled),
         Failed if started => Some(Why::ToolFailed),
+        // The policy transaction closes the call before the continuation
+        // writes its result. Even a failed continuation cannot undo it.
+        Denied if call.result_seq.is_none() => {
+            let query = QuestionQuery::new(&call.scope)
+                .ids([QuestionId::for_call(&call.tool_call_id)])
+                .kind(QuestionKind::Approval);
+            store
+                .questions(&query)
+                .await?
+                .iter()
+                .any(|q| stonetread_core::store::approval_withdrawn(q, call))
+                .then_some(Why::PolicyDenied)
+        }
         Denied | Failed => {
             // A recheck can fail in a different run. The store points to the
             // exact result message. Do not infer the reason from the model text.

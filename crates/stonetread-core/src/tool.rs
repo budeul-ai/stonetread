@@ -147,7 +147,7 @@ pub enum ToolCallStatus {
     Failed,
     /// A person said no.
     Rejected,
-    /// A gate refused; nobody was asked.
+    /// A gate refused or the host withdrew a pending approval before dispatch.
     Denied,
     /// The run or the thread was stopped before it ran.
     Cancelled,

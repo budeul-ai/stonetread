@@ -85,6 +85,13 @@ macro_rules! forward_store_methods {
                 client_tool_timeout: ::std::time::Duration,
                 plan: $crate::EventPlan<'a>,
             ) -> $crate::StoreFuture<'a, Option<$crate::ExpiredQuestion>>;
+            fn withdraw_approval<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+                expected: &'a $crate::PendingQuestion,
+                client_tool_timeout: ::std::time::Duration,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, (bool, Option<$crate::RunRecord>)>;
             fn start_run<'a>(
                 &'a self,
                 run: &'a $crate::RunRef,

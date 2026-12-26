@@ -43,6 +43,63 @@ pub(crate) fn refuse_closed(scope: &ExecutionScope, archived: bool, deleted: boo
     Ok(())
 }
 
+/// The scope lock protects the immutable card and the transition. Never
+/// accept a key alone, a different principal, or a retry of a sent call.
+pub(crate) enum Withdrawal {
+    Apply,
+    Unchanged(bool),
+}
+
+pub(crate) fn withdrawal(
+    target: &stonetread_core::RunRef,
+    expected: &stonetread_core::PendingQuestion,
+    run: &RunRecord,
+    q: &QuestionRecord,
+    call: &stonetread_core::ToolCallRecord,
+    now: UtcDateTime,
+) -> Withdrawal {
+    if run.run_ref() != *target
+        || q.scope != target.scope
+        || q.run_id != target.run_id
+        || q.agent != run.agent
+        || q.kind != QuestionKind::Approval
+        || !q.blocking
+        || !q.gates_call
+        || q.to_pending() != *expected
+        || q.body.requested_by != run.requested_by
+        || q.body.account != call.account
+        || q.body.tool.as_deref() != Some(&call.name)
+        || q.body.arguments.as_deref() != Some(&call.arguments)
+        || q.tool_call_id.as_ref() != Some(&call.tool_call_id)
+        || q.question_id != stonetread_core::QuestionId::for_call(&call.tool_call_id)
+        || call.scope != target.scope
+        || call.run_id != target.run_id
+        || call.started_at.is_some()
+        || call.retries != 0
+        || call.grant_id.is_some()
+        || call.allowed_by.is_some()
+    {
+        return Withdrawal::Unchanged(false);
+    }
+    if stonetread_core::store::approval_withdrawn(q, call) {
+        return Withdrawal::Unchanged(true);
+    }
+    if run.status != RunStatus::Interrupted
+        || run.cancel_requested_at.is_some()
+        || q.status != QuestionStatus::Pending
+        || q.answer.is_some()
+        || q.answered_by.is_some()
+        || q.answered_at.is_some()
+        || q.expires_at.is_some_and(|at| at <= now)
+        || call.status != ToolCallStatus::AwaitingApproval
+        || call.finished_at.is_some()
+        || call.result_seq.is_some()
+    {
+        return Withdrawal::Unchanged(false);
+    }
+    Withdrawal::Apply
+}
+
 // ---- the write check (storage.md "쓰기 확인") ----
 
 /// Why a fenced write does not happen.

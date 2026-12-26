@@ -192,6 +192,7 @@ pub(crate) const NOT_RUN_STOPPED: &str = "Not run: the work was stopped before t
 pub(crate) const NOT_RUN: &str = "Not run: this call did not run.";
 pub(crate) const NOT_RUN_APPROVED: &str =
     "Not run: this call was approved, but it has not been run.";
+pub(crate) const APPROVAL_WITHDRAWN: &str = "The application withdrew this approval after a policy change. The call did not run. Do not retry it.";
 pub(crate) const CLIENT_WAITING: &str = "No result yet: the person's screen has not sent one.";
 pub(crate) const CLIENT_STOPPED: &str = "No result: the work was stopped before the person's screen sent a result, and it is not known whether it ran the call.";
 

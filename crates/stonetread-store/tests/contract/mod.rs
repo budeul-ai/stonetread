@@ -383,6 +383,8 @@ macro_rules! contract_tests {
                 partial_purge_keeps_the_plan_until_the_run_is_gone,
             ],
             stop: [
+                a_policy_withdrawal_preserves_siblings_and_the_client_clock,
+                withdrawal_cannot_replace_a_decision_or_an_overdue_approval,
                 x1_cancelling_a_running_run_asks_its_owner_to_stop,
                 x1_cancelling_a_queued_run_cancels_it,
                 x1_a_finished_run_keeps_its_status_and_its_questions_are_cancelled,

@@ -77,7 +77,7 @@ pub enum QuestionStatus {
     Pending,
     /// Answered; the first answer won.
     Answered,
-    /// Closed by a stop.
+    /// Closed by a stop or an explicit policy withdrawal, without an answer.
     Cancelled,
     /// Nobody answered in time.
     Expired,

@@ -395,6 +395,23 @@ impl Store for MemoryStore {
         })
     }
 
+    fn withdraw_approval<'a>(
+        &'a self,
+        run: &'a RunRef,
+        expected: &'a stonetread_core::PendingQuestion,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, (bool, Option<RunRecord>)> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            expected.id.validate()?;
+            crate::checks::duration("the client tool timeout", client_tool_timeout)?;
+            self.with(|world, now| {
+                stop::withdraw_approval(world, now, run, expected, client_tool_timeout, plan)
+            })
+        })
+    }
+
     fn start_run<'a>(
         &'a self,
         run: &'a RunRef,

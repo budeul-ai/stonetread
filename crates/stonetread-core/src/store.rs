@@ -450,6 +450,26 @@ pub struct QuestionRecord {
     pub created_at: UtcDateTime,
 }
 
+/// A host withdrawal has no human decision. A run stop instead cancels
+/// the call itself, and an ordinary policy denial has no cancelled approval.
+#[doc(hidden)]
+#[must_use]
+pub fn approval_withdrawn(question: &QuestionRecord, call: &ToolCallRecord) -> bool {
+    question.kind == QuestionKind::Approval
+        && question.gates_call
+        && question.blocking
+        && question.status == QuestionStatus::Cancelled
+        && question.answer.is_none()
+        && question.answered_by.is_none()
+        && question.answered_at.is_none()
+        && question.scope == call.scope
+        && question.run_id == call.run_id
+        && question.tool_call_id.as_ref() == Some(&call.tool_call_id)
+        && call.status == ToolCallStatus::Denied
+        && call.started_at.is_none()
+        && call.finished_at.is_some()
+}
+
 impl QuestionRecord {
     /// The question as `snapshot().pending_questions` and `may_answer` see it.
     #[must_use]
@@ -1848,6 +1868,31 @@ pub trait Store: Send + Sync + 'static {
         client_tool_timeout: Duration,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, Option<ExpiredQuestion>>;
+
+    /// Withdraw one still-open approval when host policy no longer permits
+    /// the exact request. Compare the original run, full public question,
+    /// unstarted call and owning wait under the same lock as an answer (A2).
+    /// Commit a cancelled question without an answer, a denied call, a
+    /// single continuation reservation (C1), clock change (F5) and closed
+    /// notification (X3) together. Never write or revoke a grant here.
+    ///
+    /// The first value is true for this withdrawal or its exact replay.
+    /// The second is the continuation to wake only on a fresh transition.
+    /// A different decision, overdue or stale question changes nothing.
+    /// Custom stores opt in only if they support the atomic transition.
+    fn withdraw_approval<'a>(
+        &'a self,
+        _run: &'a RunRef,
+        _expected: &'a PendingQuestion,
+        _client_tool_timeout: Duration,
+        _plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, (bool, Option<RunRecord>)> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "this store does not support withdrawing an approval",
+            ))
+        })
+    }
 
     // ---- ownership ----
 

@@ -1387,7 +1387,11 @@ impl Tx {
         .bind(update.account)
         .bind(update.allowed_by.map(stonetread_core::AllowedBy::as_str))
         .bind(new_result)
-        .bind(update.status.is_final())
+        .bind(
+            update.status.is_final()
+                && !(status == "denied"
+                    && update.status == stonetread_core::ToolCallStatus::Denied),
+        )
         .bind(time::OffsetDateTime::from(self.now))
         .bind(self.scope.id)
         .bind(update.tool_call_id.as_str())

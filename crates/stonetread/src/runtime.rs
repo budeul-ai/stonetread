@@ -613,6 +613,25 @@ impl Runtime {
             .await
     }
 
+    /// Close one unstarted tool approval because host policy has changed.
+    /// This is a trusted host action. Authorize the policy change first and
+    /// use the original run and server-held question, never client input.
+    /// A host may withdraw a question it can no longer display to a user.
+    ///
+    /// Returns true if this exact approval was withdrawn, including replay.
+    /// An answered, expired, stopped, changed or unrelated question returns
+    /// false. No user decision is recorded. Other questions and grants are
+    /// untouched. The normal continuation waits for the remaining questions.
+    /// An answer that won the race is still subject to the tool's current
+    /// gate. Recheck live access before sending any external request.
+    pub async fn withdraw_approval(
+        &self,
+        run: &RunRef,
+        expected: &crate::PendingQuestion,
+    ) -> Result<bool> {
+        self.inner.engine.withdraw_approval(run, expected).await
+    }
+
     /// Answers questions from this exact run, including an independent operation.
     /// A sub-agent answer returns its waiting parent's handle. Other
     /// continuations remain in the original execution scope.

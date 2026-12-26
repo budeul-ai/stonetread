@@ -5,7 +5,7 @@ use crate::lease::within_store_deadline;
 use std::collections::HashSet;
 
 use stonetread_core::{
-    Answer, Author, Error, PendingQuestion, QuestionKind, QuestionQuery, QuestionRecord,
+    Answer, Author, Error, ErrorCode, PendingQuestion, QuestionKind, QuestionQuery, QuestionRecord,
     QuestionStatus, Result, RunRef, ThreadId,
 };
 
@@ -13,6 +13,66 @@ use super::{Engine, Inner, TaskHandle, TaskStatus, invalid, question_team, root_
 use crate::handle::RunHandle;
 
 impl Engine {
+    /// The worker may have committed the question but not yet accounted
+    /// for its pause. Only a matching stored card can select a tree to settle.
+    /// The store still arbitrates the decision and deadline under its lock.
+    pub(crate) async fn prepare_task_withdrawal(
+        &self,
+        run: &RunRef,
+        expected: &PendingQuestion,
+    ) -> Result<bool> {
+        let store = &self.inner.store;
+        let timeout = self.inner.settings.store_write_timeout;
+        let query = QuestionQuery::new(&run.scope)
+            .run(&run.run_id)
+            .ids([&expected.id])
+            .kind(QuestionKind::Approval);
+        let found = within_store_deadline(timeout, store.questions(&query)).await?;
+        let [question] = found.as_slice() else {
+            return Ok(false);
+        };
+        if question.scope != run.scope
+            || question.run_id != run.run_id
+            || !question.gates_call
+            || !question.blocking
+            || question.to_pending() != *expected
+        {
+            return Ok(false);
+        }
+        // A completed task may already be on another run. The transaction
+        // can recognize an exact replay without touching that later assignment.
+        if question.status != QuestionStatus::Pending {
+            return Ok(question.status == QuestionStatus::Cancelled);
+        }
+        if let Some(at) = question.expires_at
+            && at <= within_store_deadline(timeout, store.now()).await?
+        {
+            return Ok(false);
+        }
+        match super::check_task_question(&self.inner, question).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.code() == ErrorCode::QuestionNotPending => {
+                // A concurrent withdrawal may have completed the task while
+                // its clocks were being settled. Only a closed card can replay.
+                let closed = query.status(QuestionStatus::Cancelled);
+                Ok(!within_store_deadline(timeout, store.questions(&closed))
+                    .await?
+                    .is_empty())
+            }
+            Err(error)
+                if matches!(
+                    error.code(),
+                    ErrorCode::ThreadDeleted
+                        | ErrorCode::ThreadArchived
+                        | ErrorCode::ThreadNotFound
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Tool approvals, policy inputs and retries visible to `by`, including
     /// delegated jobs. The caller authenticates the viewer and authorizes
     /// access to this conversation or its approval inbox.

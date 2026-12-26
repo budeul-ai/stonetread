@@ -309,6 +309,22 @@ impl Store for Waking {
         })
     }
 
+    fn withdraw_approval<'a>(
+        &'a self,
+        run: &'a RunRef,
+        expected: &'a stonetread_core::PendingQuestion,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, (bool, Option<stonetread_core::RunRecord>)> {
+        Box::pin(async move {
+            let result = self
+                .inner
+                .withdraw_approval(run, expected, client_tool_timeout, plan)
+                .await;
+            self.woke(&run.scope, result)
+        })
+    }
+
     fn start_run<'a>(
         &'a self,
         run: &'a RunRef,

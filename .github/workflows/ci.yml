@@ -258,6 +258,7 @@ jobs:
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin runtime-task-approval
           .venv/bin/python -I ../../examples/handbook/python/runtime-task-approval.py
           cargo run --locked --manifest-path ../../examples/museum/Cargo.toml
+          cargo run --locked --manifest-path ../../examples/museum/Cargo.toml --example loans
           cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-proof-desk --bin observatory --bin reading-room --bin seed-kiosk
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-proof-desk
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin observatory
