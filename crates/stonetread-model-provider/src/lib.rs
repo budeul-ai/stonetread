@@ -6,7 +6,8 @@
 //! [`OpenAiCompatible`]. [`openai()`] and [`qwen_cloud`] configure it for OpenAI and Qwen Cloud.
 //! Enable the `openai-responses` feature to use `openai_responses()` or select
 //! `OpenAiCompatible::responses()` for a custom endpoint. All three adapters process
-//! one JSON object per SSE data line. Invalid UTF-8 or a line longer than
+//! one JSON object per SSE data line. [`ChatOptions`] also allows a complete JSON
+//! reply from selected Chat Completions models. Invalid UTF-8 or an SSE line longer than
 //! [`stonetread_core::limits::MAX_PAYLOAD_BYTES`] fails the request.
 //!
 //! ```no_run
@@ -41,8 +42,8 @@ mod sse;
 #[cfg(feature = "openai-responses")]
 pub use openai::openai_responses;
 pub use openai::{
-    OpenAiCompatible, OpenAiUsage, ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy, openai,
-    qwen_cloud,
+    ChatContent, ChatOptions, OpenAiCompatible, OpenAiUsage, ToolCapabilities, ToolEncoding,
+    ToolLoading, ToolPolicy, openai, qwen_cloud,
 };
 
 /// The environment variable that holds the Qwen Cloud key.

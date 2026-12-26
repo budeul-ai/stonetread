@@ -206,8 +206,8 @@ pub use stonetread_macros::{job, tool, toolset};
 #[cfg(feature = "openai-responses")]
 pub use stonetread_model_provider::openai_responses;
 pub use stonetread_model_provider::{
-    Gemini, OpenAiCompatible, OpenAiUsage, ToolCapabilities, ToolEncoding, ToolLoading, ToolPolicy,
-    gemini, openai, qwen_cloud,
+    ChatContent, ChatOptions, Gemini, OpenAiCompatible, OpenAiUsage, ToolCapabilities,
+    ToolEncoding, ToolLoading, ToolPolicy, gemini, openai, qwen_cloud,
 };
 pub use stonetread_store::MemoryStore;
 #[cfg(feature = "mysql")]

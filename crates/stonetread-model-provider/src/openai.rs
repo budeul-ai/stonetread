@@ -6,8 +6,7 @@ use std::time::{Duration, SystemTime};
 
 #[cfg(test)]
 use crate::transport::retry_delay;
-use crate::transport::{self, EventReader, clip, read_error};
-#[cfg(test)]
+use crate::transport::{self, EventReader, Framing, clip, read_error};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
@@ -21,6 +20,9 @@ use crate::{QWEN_API_KEY, QWEN_BASE_URL, api_key};
 #[cfg(test)]
 use stonetread_core::model::{Thinking, Usage};
 
+mod complete;
+mod options;
+pub use options::{ChatContent, ChatOptions};
 mod usage;
 pub use usage::OpenAiUsage;
 mod policy;
@@ -57,7 +59,8 @@ pub struct OpenAiCompatible {
     base_url: String,
     api_key: String,
     http: reqwest::Client,
-    max_retries: u32,
+    max_retries: Option<u32>,
+    chat: Option<ChatOptions>,
     token_limit_field: &'static str,
     thinking_field: Option<String>,
     models: HashMap<String, ModelSpec>,
@@ -83,7 +86,8 @@ impl OpenAiCompatible {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key: api_key.into(),
             http,
-            max_retries: 2,
+            max_retries: None,
+            chat: None,
             token_limit_field: "max_tokens",
             thinking_field: None,
             models: HashMap::new(),
@@ -102,10 +106,25 @@ impl OpenAiCompatible {
         self
     }
 
-    /// How many times a request that failed before answering is sent again. Default 2.
+    /// Configure a Chat Completions transport with explicit byte and time limits.
+    /// Configured transports require a finish reason, don't follow redirects
+    /// or retry implicitly, and do not expose remote error details.
+    /// Not compatible with the Responses API.
+    pub fn chat_options(mut self, options: ChatOptions) -> Result<Self, ModelError> {
+        if !matches!(self.api, Api::Chat) {
+            return Err(chat_only());
+        }
+        self.http = options.client(&self.base_url)?;
+        self.chat = Some(options);
+        Ok(self)
+    }
+
+    /// How many times a request that failed before answering is sent again.
+    /// Default 2, or 0 with [`Self::chat_options`]. Explicit values take
+    /// precedence in either builder order.
     #[must_use]
     pub fn max_retries(mut self, max_retries: u32) -> Self {
-        self.max_retries = max_retries;
+        self.max_retries = Some(max_retries);
         self
     }
 
@@ -132,6 +151,11 @@ impl OpenAiCompatible {
         self
     }
 
+    fn retries(&self) -> u32 {
+        self.max_retries
+            .unwrap_or(if self.chat.is_some() { 0 } else { 2 })
+    }
+
     fn params(&self, request: &ModelRequest) -> ModelParams {
         transport::params(request, self.models.get(&request.model))
     }
@@ -149,8 +173,13 @@ impl OpenAiCompatible {
             "messages".into(),
             Value::Array(request.messages.iter().map(wire_message).collect()),
         );
-        body.insert("stream".into(), json!(true));
-        body.insert("stream_options".into(), json!({ "include_usage": true }));
+        if matches!(self.framing(&request.model), Framing::Json(_)) {
+            body.insert("stream".into(), json!(false));
+            body.remove("stream_options");
+        } else {
+            body.insert("stream".into(), json!(true));
+            body.insert("stream_options".into(), json!({"include_usage":true}));
+        }
         if request.tools.is_empty() {
             // The tools offered by this run are authoritative, including an empty list.
             body.remove("tools");
@@ -188,6 +217,12 @@ impl OpenAiCompatible {
         Value::Object(body)
     }
 
+    fn framing(&self, model: &str) -> Framing {
+        self.chat
+            .as_ref()
+            .map_or_default(|config| config.framing(model))
+    }
+
     async fn send(
         &self,
         body: &Value,
@@ -199,8 +234,17 @@ impl OpenAiCompatible {
             Api::Responses => "responses",
         };
         let url = format!("{}/{path}", self.base_url);
-        let request = self.http.post(url).bearer_auth(&self.api_key).json(body);
-        transport::send(&self.name, request, self.max_retries, reader).await
+        let request = self.http.post(url).bearer_auth(&self.api_key);
+        let Some(config) = &self.chat else {
+            return transport::send(&self.name, request.json(body), self.retries(), reader).await;
+        };
+        let request = config.prepare(request, body, reader.framing())?;
+        let stream = transport::send(&self.name, request, self.retries(), reader)
+            .await
+            .map_err(options::private_error)?;
+        Ok(stream
+            .map(|event| event.map_err(options::private_error))
+            .boxed())
     }
 }
 
@@ -211,7 +255,7 @@ impl std::fmt::Debug for OpenAiCompatible {
             .field("name", &self.name)
             .field("api", &self.api)
             .field("base_url", &self.base_url)
-            .field("max_retries", &self.max_retries)
+            .field("max_retries", &self.retries())
             .field("thinking_field", &self.thinking_field)
             .finish_non_exhaustive()
     }
@@ -262,6 +306,89 @@ pub fn qwen_cloud() -> Result<OpenAiCompatible, ModelError> {
     Ok(OpenAiCompatible::new("qwen", base_url, api_key)?.thinking_field("enable_thinking"))
 }
 
+fn chat_only() -> ModelError {
+    ModelError::Config("Chat Completions options cannot be used with Responses".into())
+}
+
+impl OpenAiCompatible {
+    /// Replace one user message with application-vetted parts for this HTTP
+    /// request only. The recorder, subsequent calls and other users receive
+    /// no reference to the supplied parts. Call this from a provider wrapper
+    /// that has checked ownership and resolved the inputs for this turn.
+    /// If no options were specified, [`ChatOptions::default`] applies.
+    pub fn stream_with_content(
+        &self,
+        request: ModelRequest,
+        context: ModelToolContext,
+        parts: ChatContent,
+    ) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
+        Box::pin(async move {
+            if self.chat.is_none() {
+                return self
+                    .clone()
+                    .chat_options(ChatOptions::new())?
+                    .exchange(request, context, Some(parts))
+                    .await;
+            }
+            self.exchange(request, context, Some(parts)).await
+        })
+    }
+
+    async fn exchange(
+        &self,
+        mut request: ModelRequest,
+        context: ModelToolContext,
+        parts: Option<ChatContent>,
+    ) -> Result<ModelStream, ModelError> {
+        if self.chat.is_some() && !matches!(self.api, Api::Chat) {
+            return Err(chat_only());
+        }
+        let parts = parts.map(|v| v.bind(&request.messages)).transpose()?;
+        let policy = self
+            .tool_policies
+            .get(&request.model)
+            .copied()
+            .unwrap_or_default();
+        let params = self.params(&request);
+        let selection = policy.select(
+            &request,
+            &context,
+            &params.extra,
+            matches!(self.api, Api::Chat),
+        )?;
+        if !context.history.is_empty() || !context.members.is_empty() {
+            policy::filter_history(&mut request);
+        }
+        match self.api {
+            Api::Chat => {
+                let mut body = self.chat_body(&request, params, policy.strict);
+                if let Some(parts) = parts {
+                    parts.apply(&request.messages, &mut body)?;
+                }
+                self.send(
+                    &body,
+                    ChunkReader {
+                        scope: selection.scope,
+                        framing: self.framing(&request.model),
+                        protected: self
+                            .chat
+                            .as_ref()
+                            .map_or_default(|config| config.protected_values(&self.api_key)),
+                        ..ChunkReader::default()
+                    },
+                )
+                .await
+            }
+            #[cfg(feature = "openai-responses")]
+            Api::Responses => {
+                let (body, reader) =
+                    responses::prepare(self, &request, params, context, selection, policy.strict)?;
+                self.send(&body, reader).await
+            }
+        }
+    }
+}
+
 impl ModelProvider for OpenAiCompatible {
     fn name(&self) -> &str {
         &self.name
@@ -281,51 +408,10 @@ impl ModelProvider for OpenAiCompatible {
 
     fn stream_with_tools(
         &self,
-        mut request: ModelRequest,
+        request: ModelRequest,
         context: ModelToolContext,
     ) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
-        Box::pin(async move {
-            let policy = self
-                .tool_policies
-                .get(&request.model)
-                .copied()
-                .unwrap_or_default();
-            let params = self.params(&request);
-            let selection = policy.select(
-                &request,
-                &context,
-                &params.extra,
-                matches!(self.api, Api::Chat),
-            )?;
-            if !context.history.is_empty() || !context.members.is_empty() {
-                policy::filter_history(&mut request);
-            }
-            match self.api {
-                Api::Chat => {
-                    let body = self.chat_body(&request, params, policy.strict);
-                    self.send(
-                        &body,
-                        ChunkReader {
-                            scope: selection.scope,
-                            ..ChunkReader::default()
-                        },
-                    )
-                    .await
-                }
-                #[cfg(feature = "openai-responses")]
-                Api::Responses => {
-                    let (body, reader) = responses::prepare(
-                        self,
-                        &request,
-                        params,
-                        context,
-                        selection,
-                        policy.strict,
-                    )?;
-                    self.send(&body, reader).await
-                }
-            }
-        })
+        Box::pin(self.exchange(request, context, None))
     }
 
     fn model_spec(&self, model: &str) -> Option<ModelSpec> {
@@ -372,6 +458,8 @@ fn wire_message(message: &ChatMessage) -> Value {
 #[derive(Clone, Debug, Default)]
 struct ChunkReader {
     scope: policy::Scope,
+    framing: Framing,
+    protected: Vec<reqwest::header::HeaderValue>,
     calls: HashMap<u32, ChatCall>,
     finish: Option<FinishReason>,
     response_model: Option<String>,
@@ -387,6 +475,29 @@ struct ChatCall {
 }
 
 impl ChunkReader {
+    fn finish_reason(&self, reason: String) -> Result<FinishReason, ModelError> {
+        if !matches!(reason.as_str(), "length" | "content_filter") {
+            self.check_calls()?;
+        }
+        let strict = self.framing.configured();
+        Ok(match reason.as_str() {
+            "stop" if strict && !self.calls.is_empty() => {
+                return Err(ModelError::Protocol(
+                    "tool call with a text finish reason".into(),
+                ));
+            }
+            "stop" => FinishReason::Stop,
+            "tool_calls" | "function_call" if strict && self.calls.is_empty() => {
+                return Err(ModelError::Protocol("missing tool call".into()));
+            }
+            "tool_calls" | "function_call" => FinishReason::ToolCalls,
+            "length" => FinishReason::Length,
+            "content_filter" => FinishReason::ContentFilter,
+            _ if strict => return Err(ModelError::Protocol("unrecognized finish reason".into())),
+            _ => FinishReason::Other(reason),
+        })
+    }
+
     fn tool_index(&self, index: Option<u32>, id: Option<&str>) -> Result<u32, ModelError> {
         let known = id.and_then(|id| {
             self.calls
@@ -476,6 +587,10 @@ impl ChunkReader {
 }
 
 impl EventReader for ChunkReader {
+    fn framing(&self) -> Framing {
+        self.framing
+    }
+
     fn response_model(&self) -> Option<&str> {
         self.response_model.as_deref()
     }
@@ -490,22 +605,29 @@ impl EventReader for ChunkReader {
 
     fn finish(self) -> Option<FinishReason> {
         self.finish
-            .or_else(|| self.done.then_some(FinishReason::Stop))
+            .or_else(|| (self.done && !self.framing.configured()).then_some(FinishReason::Stop))
     }
 
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError> {
-        if payload == "[DONE]" {
+        if payload == "[DONE]" && !matches!(self.framing, Framing::Json(_)) {
             self.done = true;
             if self.finish.is_none() {
                 self.check_calls()?;
             }
             return Ok(Vec::new());
         }
-        let chunk: Chunk = serde_json::from_str(payload)
-            .map_err(|error| ModelError::Protocol(format!("{error}: {}", clip(payload))))?;
+        let chunk: Chunk = if matches!(self.framing, Framing::Json(_)) {
+            complete::decode(payload)?
+        } else {
+            serde_json::from_str(payload)
+                .map_err(|error| ModelError::Protocol(format!("{error}: {}", clip(payload))))?
+        };
         if chunk.error.is_some()
             || (chunk.choices.is_empty() && (chunk.code.is_some() || chunk.message.is_some()))
         {
+            if self.framing.configured() {
+                return Err(transport::stream_error(payload));
+            }
             let (code, message) = read_error(payload);
             // The service answered 200 and then failed inside the stream.
             return Err(ModelError::Api {
@@ -518,12 +640,36 @@ impl EventReader for ChunkReader {
 
         if self.response_model.is_none()
             && let Some(Value::String(name)) = chunk.model
+            && name.len() <= 256
+            && !self
+                .protected
+                .iter()
+                .filter_map(|h| h.to_str().ok())
+                .map(str::trim)
+                .any(|value| !value.is_empty() && name.contains(value))
         {
             self.response_model = Some(name);
         }
         let mut events = Vec::new();
-        if let Some(choice) = chunk.choices.into_iter().find(|choice| choice.index == 0) {
+        let mut choices = chunk.choices.into_iter().filter(|choice| choice.index == 0);
+        if let Some(choice) = choices.next() {
+            if self.framing.configured() && choices.next().is_some() {
+                return Err(ModelError::Protocol("duplicate first choice".into()));
+            }
             let delta = choice.delta.unwrap_or_default();
+            if self.framing.configured()
+                && self.finish.is_some()
+                && (choice.finish_reason.is_some()
+                    || delta.content.as_ref().is_some_and(|s| !s.is_empty())
+                    || delta
+                        .reasoning_content
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty()))
+            {
+                return Err(ModelError::Protocol(
+                    "model output after the finish reason".into(),
+                ));
+            }
             if let Some(piece) = delta.reasoning_content.filter(|piece| !piece.is_empty()) {
                 events.push(ModelEvent::Reasoning(piece));
             }
@@ -539,19 +685,13 @@ impl EventReader for ChunkReader {
                 self.tool_delta(call, &mut events)?;
             }
             if let Some(reason) = choice.finish_reason {
-                if !matches!(reason.as_str(), "length" | "content_filter") {
-                    self.check_calls()?;
-                }
-                self.finish = Some(match reason.as_str() {
-                    "stop" => FinishReason::Stop,
-                    "tool_calls" | "function_call" => FinishReason::ToolCalls,
-                    "length" => FinishReason::Length,
-                    "content_filter" => FinishReason::ContentFilter,
-                    _ => FinishReason::Other(reason),
-                });
+                self.finish = Some(self.finish_reason(reason)?);
             }
         }
-        if let Some(usage) = chunk.usage {
+        // Never let a trailing placeholder replace a provider's earlier report.
+        if let Some(usage) = chunk.usage
+            && (!self.framing.configured() || usage.has_counts())
+        {
             events.push(ModelEvent::Usage(usage.into()));
         }
         Ok(events)
