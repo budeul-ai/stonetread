@@ -1,12 +1,12 @@
 //! Resolve questions in private journals through their original conversation.
 //! A follow-up can reuse a journal, and a question ID is unique only in its scope.
 
+use crate::lease::within_store_deadline;
 use std::collections::HashSet;
-use std::time::Duration;
 
 use stonetread_core::{
-    Answer, Author, Error, ErrorCode, ExecutionScope, PendingQuestion, QuestionKind, QuestionQuery,
-    QuestionRecord, QuestionStatus, Result, RunRef, ThreadId,
+    Answer, Author, Error, PendingQuestion, QuestionKind, QuestionQuery, QuestionRecord,
+    QuestionStatus, Result, RunRef, ThreadId,
 };
 
 use super::{Engine, Inner, TaskHandle, TaskStatus, invalid, question_team, root_of};
@@ -158,68 +158,67 @@ impl Engine {
     }
 }
 
-impl Inner {
-    /// Check tombstones before a missing question is mistaken for a normal
-    /// closed one. The answer transaction repeats this check under lock.
-    pub(crate) async fn ensure_not_closed(&self, thread: &ThreadId) -> Result<()> {
-        if let Some(row) = self.store.thread(&ExecutionScope::from(thread)).await? {
-            if row.deleted_at.is_some() {
-                return Err(Error::new(ErrorCode::ThreadDeleted, "thread was deleted"));
-            }
-            if row.archived_at.is_some() {
-                return Err(Error::new(ErrorCode::ThreadArchived, "thread was archived"));
-            }
-        }
-        Ok(())
-    }
-}
-
 impl TaskHandle {
     /// Wait for visible tool questions from this task and its descendants, or
     /// return `None` once the task has ended. A still-open question is returned
     /// again until answered. Dropping the future leaves all work intact.
     pub async fn wait_for_questions(&self, by: &Author) -> Result<Option<Vec<PendingQuestion>>> {
         by.validate()?;
-        let mut changed = self.inner.changed.subscribe();
+        let mut waiter = crate::wait::Waiter::tasks(&self.inner);
         loop {
             self.inner.open()?;
-            changed.mark_unchanged();
-            let (row, team) = question_team(&self.inner, root_of(&self.id)).await?;
-            if row.thread != self.thread {
-                return Err(invalid("unknown task"));
+            waiter.begin();
+            if let Some(batch) = waiter.retryable(self.question_batch(by).await)?
+                && batch.as_ref().is_none_or(|questions| !questions.is_empty())
+            {
+                return Ok(batch);
             }
-            if team.job(&self.id)?.view.status.is_terminal() {
-                return Ok(None);
-            }
-            let mut questions = Vec::new();
-            let mut pending = vec![self.id.clone()];
-            while let Some(id) = pending.pop() {
-                let job = team.job(&id)?;
-                if job.view.status == TaskStatus::WaitingInput {
-                    let run = job.reference();
-                    let query = QuestionQuery::new(run.scope)
-                        .run(run.run_id)
-                        .status(QuestionStatus::Pending);
-                    let found = self.inner.store.questions(&query).await?;
-                    questions.extend(found.into_iter().filter(|q| {
-                        let origin = &q.body.origin;
-                        origin.thread.as_ref() == Some(&self.thread)
-                            && origin.task.as_ref() == Some(&id)
-                            && origin.subagent.is_none()
-                            && q.body.requested_by.as_ref() == Some(&team.by)
-                    }));
-                }
-                pending.extend(team.children(&id));
-            }
-            let visible = visible_questions(&self.inner, questions, by).await?;
-            if !visible.is_empty() {
-                self.inner.ensure_not_closed(&self.thread).await?;
-                return Ok(Some(visible));
-            }
-            // Other workers do not share this watch. Recheck their commits
-            // and changes to application visibility policy too.
-            let _ = tokio::time::timeout(Duration::from_millis(500), changed.changed()).await;
+            // Recheck commits from other workers and changes to the viewer policy.
+            waiter.pause().await?;
         }
+    }
+
+    // None is terminal. An empty batch means the task is still active but
+    // has no questions this caller may see.
+    async fn question_batch(&self, by: &Author) -> Result<Option<Vec<PendingQuestion>>> {
+        let timeout = self.inner.settings.store_write_timeout;
+        let (row, team) = within_store_deadline(
+            timeout,
+            Box::pin(question_team(&self.inner, root_of(&self.id))),
+        )
+        .await?;
+        if row.thread != self.thread {
+            return Err(invalid("unknown task"));
+        }
+        if team.job(&self.id)?.view.status.is_terminal() {
+            return Ok(None);
+        }
+        let mut questions = Vec::new();
+        let mut pending = vec![self.id.clone()];
+        while let Some(id) = pending.pop() {
+            let job = team.job(&id)?;
+            if job.view.status == TaskStatus::WaitingInput {
+                let run = job.reference();
+                let query = QuestionQuery::new(run.scope)
+                    .run(run.run_id)
+                    .status(QuestionStatus::Pending);
+                let found =
+                    within_store_deadline(timeout, self.inner.store.questions(&query)).await?;
+                questions.extend(found.into_iter().filter(|q| {
+                    let origin = &q.body.origin;
+                    origin.thread.as_ref() == Some(&self.thread)
+                        && origin.task.as_ref() == Some(&id)
+                        && origin.subagent.is_none()
+                        && q.body.requested_by.as_ref() == Some(&team.by)
+                }));
+            }
+            pending.extend(team.children(&id));
+        }
+        let visible = visible_questions(&self.inner, questions, by).await?;
+        if !visible.is_empty() {
+            within_store_deadline(timeout, self.inner.ensure_not_closed(&self.thread)).await?;
+        }
+        Ok(Some(visible))
     }
 }
 
@@ -235,7 +234,7 @@ async fn visible_questions(
     questions.sort_unstable_by(|a, b| {
         (a.created_at, &a.question_id).cmp(&(b.created_at, &b.question_id))
     });
-    let now = inner.store.now().await?;
+    let now = within_store_deadline(inner.settings.store_write_timeout, inner.store.now()).await?;
     let mut visible = Vec::new();
     for question in questions {
         if question.expires_at.is_some_and(|end| end <= now) {
@@ -248,7 +247,8 @@ async fn visible_questions(
     }
     // An asynchronous policy check can run past the expiration time.
     if visible.iter().any(|q| q.expires_at.is_some()) {
-        let now = inner.store.now().await?;
+        let now =
+            within_store_deadline(inner.settings.store_write_timeout, inner.store.now()).await?;
         visible.retain(|q| q.expires_at.is_none_or(|end| end > now));
     }
     Ok(visible)

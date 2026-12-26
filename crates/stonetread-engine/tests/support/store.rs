@@ -308,9 +308,74 @@ fn fenced(run: &RunRef, fence: Fence) -> Vec<(RunRef, Option<Fence>)> {
     vec![(run.clone(), Some(fence))]
 }
 
+impl TestStore {
+    fn teams_backend(&self) -> &dyn TeamStore {
+        self.inner
+            .team_store()
+            .expect("team operations are enabled")
+    }
+}
+
+impl TeamStore for TestStore {
+    fn team<'a>(&'a self, root: &'a str) -> StoreFuture<'a, Option<TeamRecord>> {
+        Box::pin(self.call("team", vec![], vec![], 0, self.teams_backend().team(root)))
+    }
+
+    fn teams<'a>(
+        &'a self,
+        thread: Option<&'a ThreadId>,
+        after: &'a str,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<TeamRecord>> {
+        self.teams_backend().teams(thread, after, limit)
+    }
+
+    fn save_team_checked<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        origin: Option<(&'a RunId, u32)>,
+    ) -> StoreFuture<'a, bool> {
+        self.teams_backend()
+            .save_team_checked(record, news, plan, origin)
+    }
+
+    fn save_team_for_run<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        origin: Option<(&'a RunRef, u32)>,
+    ) -> StoreFuture<'a, bool> {
+        self.teams_backend()
+            .save_team_for_run(record, news, plan, origin)
+    }
+
+    fn save_team_with_message<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        message: Option<TeamMessage<'a>>,
+    ) -> StoreFuture<'a, bool> {
+        self.teams_backend()
+            .save_team_with_message(record, news, plan, message)
+    }
+
+    fn admit_team_run<'a>(
+        &'a self,
+        request: NewRun,
+        version: u64,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<RunRequested>> {
+        self.teams_backend().admit_team_run(request, version, plan)
+    }
+}
+
 impl Store for TestStore {
     fn team_store(&self) -> Option<&dyn TeamStore> {
-        self.inner.team_store()
+        self.inner.team_store().map(|_| self as &dyn TeamStore)
     }
     fn now(&self) -> StoreFuture<'_, UtcDateTime> {
         Box::pin(self.call("now", vec![], vec![], 0, self.inner.now()))

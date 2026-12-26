@@ -10,6 +10,7 @@
 | 승인 재검사 | [재검사](../../crates/stonetread-engine/src/recheck.rs) → [저장소 승인 조회](../../crates/stonetread-core/src/store.rs) | 엔진의 `loop_unknown`, 저장소 공통 테스트의 `standalone::`, `grants::` |
 | 위임 승인 | [질문과 답변](../../crates/stonetread-engine/src/questions.rs) → [Task 재개](../../crates/stonetread-engine/src/team/scheduler.rs) → [하위 Agent 결과](../../crates/stonetread-engine/src/subagents.rs) | SDK의 `delegated_approvals`, `teams`, `respond_subagents` |
 | 백그라운드 Job | [워커](../../crates/stonetread/src/jobs/worker.rs) → [핸들러와 후속 작업](../../crates/stonetread/src/jobs/attempt.rs) → [실행권과 저장](../../crates/stonetread-store/src/jobs.rs) | SDK와 저장소의 `jobs` |
+| Task·Run 대기, 대화 삭제와 정리 재개 | [공통 대기](../../crates/stonetread-engine/src/wait.rs) · [조회 범위](../../crates/stonetread-engine/src/visibility.rs) · [대화 종료](../../crates/stonetread-engine/src/engine/threads.rs) | 엔진의 `task_run_lifecycle`, `queueing`, `shutdown`과 SDK의 `task_watch` |
 | 작업 구독 | [Rust TaskWatch](../../crates/stonetread/src/task_watch.rs) → [Python 스트림](../../crates/stonetread-py/src/stream.rs) | SDK의 `task_watch`, Python의 `test_subagents.py` |
 | 후속 실행과 위임 | [RunHandle](../../crates/stonetread-engine/src/handle.rs), [결과 인계](../../crates/stonetread-engine/src/subagents.rs), [응답](../../crates/stonetread-agui/src/response.rs) | `subagents`, `respond_subagents`, 저장소의 `reads::` |
 | 저장 규칙, 스키마 | [저장소 작업 안내](../../crates/stonetread-store/AGENTS.md) | `contract_memory`, `contract_mysql`, `contract_mysql_app_pool`, `mysql_upgrade` |

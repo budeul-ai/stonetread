@@ -51,6 +51,9 @@ mod throttle;
 mod tokenizer;
 mod tool_host;
 mod tools;
+#[doc(hidden)]
+pub mod visibility;
+mod wait;
 mod writer;
 
 // The body seam: what the lifecycle tests drive a scripted body through. The agent loop is the

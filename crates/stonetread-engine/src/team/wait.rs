@@ -1,14 +1,30 @@
 //! Waiting is a caller-side admission condition. No queued conversation input,
 //! worker lease, or execution slot exists until every required task succeeds.
 use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
 use stonetread_core::{Author, MessageId, Result, ThreadId};
 
 use super::{Engine, Inner, TaskHandle, TaskSnapshot, TaskStatus, decode, invalid, load, root_of};
+use crate::wait::Waiter;
 
 impl AsRef<str> for TaskHandle {
     fn as_ref(&self) -> &str {
         self.id()
+    }
+}
+
+impl TaskHandle {
+    /// Wait for this task, independently of other work in the conversation.
+    pub async fn wait(&self) -> Result<TaskSnapshot> {
+        let mut waiter = Waiter::tasks(&self.inner);
+        loop {
+            waiter.begin();
+            if let Some(view) = waiter.read(self.snapshot()).await?
+                && view.status.is_terminal()
+            {
+                return Ok(view);
+            }
+            waiter.pause().await?;
+        }
     }
 }
 
@@ -43,14 +59,20 @@ pub(crate) async fn wait_for_tasks(
         pending.entry(root_of(id)).or_default().push((index, id));
     }
     let mut results = vec![None; ids.len()];
-    let mut changed = inner.changed.subscribe();
-    while !pending.is_empty() {
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut waiter = Waiter::tasks(inner);
+    loop {
         inner.open()?;
-        changed.mark_unchanged();
+        waiter.begin();
         // One read per unresolved tree. A terminal snapshot never needs polling again.
         let mut remaining = BTreeMap::new();
         for (root, entries) in pending {
-            let row = load(inner, root).await?;
+            let Some(row) = waiter.read(load(inner, root)).await? else {
+                remaining.insert(root, entries);
+                continue;
+            };
             let team = decode(&row)?;
             if &row.thread != thread || team.by.id() != by.id() {
                 return Err(invalid("unknown task"));
@@ -75,9 +97,12 @@ pub(crate) async fn wait_for_tasks(
             }
         }
         pending = remaining;
-        if !pending.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_millis(500), changed.changed()).await;
+        let visible = waiter
+            .read(crate::visibility::ensure_thread(&*inner.store, thread))
+            .await?;
+        if pending.is_empty() && visible.is_some() {
+            return Ok(results.into_iter().flatten().collect());
         }
+        waiter.pause().await?;
     }
-    Ok(results.into_iter().flatten().collect())
 }

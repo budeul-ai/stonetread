@@ -199,3 +199,71 @@ async fn a_pending_watch_does_not_keep_the_runtime_alive() -> stonetread::Result
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_tombstone_hides_both_private_journals_and_public_messages() -> stonetread::Result<()> {
+    use stonetread::Store;
+
+    let store = MemoryStore::new();
+    let model = ScriptedProvider::new()
+        .script(
+            "lead",
+            [
+                Reply::call("delegate_task", json!({"agent":"reader","task":"lookup"})),
+                Reply::text("public"),
+                Reply::text("private"),
+            ],
+        )
+        .script("reader", [Reply::text("child")]);
+    let rt = host(store.clone(), &model).await;
+    let thread = ThreadId::generate();
+    let by = Author::user("sam");
+    let run = rt
+        .run(RunRequest::new(&thread, "lead").message(Message::user("question").author(by.clone())))
+        .await?;
+    assert_eq!(
+        support::within("foreground", run.wait()).await?.text(),
+        "public"
+    );
+    let child = rt.subagent_runs(&thread).await?.remove(0).run;
+    let child_handle = rt.run_handle(&child).await?;
+    let task = rt
+        .start_task(&thread, "lead", &by, "one", "private request")
+        .await?;
+    let instance = RunId::from(support::within("task", task.wait()).await?.instance_id);
+    let private = RunRef::new(ExecutionScope::standalone(&instance), instance);
+    for (reference, expected) in [(&child, "child"), (&private, "private")] {
+        let journal = rt.run_messages(reference).await?;
+        assert_eq!(journal.last().unwrap().message.text(), expected);
+    }
+    // Simulate a process stopping after the mark, before the first purge.
+    store
+        .delete_thread(&ExecutionScope::from(&thread), &|_| vec![])
+        .await?;
+    assert_eq!(
+        rt.stored_messages(&thread).await.unwrap_err().code(),
+        ErrorCode::ThreadDeleted
+    );
+    assert_eq!(
+        rt.subagent_runs(&thread).await.unwrap_err().code(),
+        ErrorCode::ThreadDeleted
+    );
+    for reference in [&child, &private] {
+        assert_eq!(
+            rt.run_messages(reference).await.unwrap_err().code(),
+            ErrorCode::ThreadDeleted
+        );
+    }
+    assert_eq!(
+        child_handle.wait().await.unwrap_err().code(),
+        ErrorCode::ThreadDeleted
+    );
+    assert_eq!(
+        rt.watch_tasks(&thread, &by).await.unwrap_err().code(),
+        ErrorCode::ThreadDeleted
+    );
+    rt.delete_thread(&thread).await?;
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
