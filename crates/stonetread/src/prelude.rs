@@ -17,8 +17,9 @@ pub use crate::{
     RunObserver, RunRef, RunRequest, RunResult, RunSnapshot, RunStart, RunStatus, Runtime, Skill,
     SkillToolset, StoredMessage, Subagent, SubagentContext, SubagentRun, Subscribe, Subscription,
     SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolEffect,
-    ToolError, ToolEvent, ToolGroup, ToolMember, ToolResult, ToolTarget, ToolsetPolicy, gemini,
-    load_skills_from_dir, openai, qwen_cloud, shutdown_signal, tool, toolset,
+    ToolError, ToolEvent, ToolGroup, ToolInvocation, ToolInvocationSnapshot, ToolMember,
+    ToolResult, ToolTarget, ToolsetPolicy, gemini, load_skills_from_dir, openai, qwen_cloud,
+    shutdown_signal, tool, toolset,
 };
 pub use crate::{
     AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,

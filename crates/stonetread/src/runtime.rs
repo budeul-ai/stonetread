@@ -275,6 +275,25 @@ impl Runtime {
         self.inner.engine.run(request).await
     }
 
+    /// Execute one host-selected server tool or toolset member in a private
+    /// scope without a model step. Authenticate the requester and authorize
+    /// the operation before submitting it. Identical submissions reattach.
+    /// Answer an interruption with [`Self::answer_run`], using the asking run.
+    pub async fn invoke_tool(&self, request: crate::ToolInvocation) -> Result<RunHandle> {
+        self.inner.engine.invoke_tool(request).await
+    }
+
+    /// Current evidence and pending decision for a private invocation. Only
+    /// the authenticated account owner (or requester for unowned tools) can
+    /// read this view. Apply application access checks before disclosure.
+    pub async fn tool_invocation(
+        &self,
+        root: &crate::RunId,
+        by: &Author,
+    ) -> Result<crate::ToolInvocationSnapshot> {
+        self.inner.engine.tool_invocation(root, by).await
+    }
+
     /// Start an independent task in a conversation. The application authorizes
     /// the requester and chooses a lead configured with [`crate::Collaboration`].
     /// Retry the same request ID with the original agent, requester and instruction.

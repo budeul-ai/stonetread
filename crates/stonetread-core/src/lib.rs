@@ -55,6 +55,8 @@ pub mod event;
 pub mod gate;
 pub mod grant;
 pub mod id;
+mod invocation;
+pub use invocation::ToolInvocation;
 pub mod limits;
 pub mod message;
 pub mod model;

@@ -170,6 +170,7 @@ macro_rules! contract_tests {
             ],
             standalone: [
                 parity_standalone_purge_marks_the_head_and_preserves_the_cutoff,
+                host_invocations_reserve_one_private_input_and_refuse_conflicting_replays,
                 standalone_runs_have_private_input_and_independent_leases,
                 standalone_admission_replays_or_rejects_the_original_immutable_input,
                 standalone_takeover_reuses_the_fenced_journal_and_hides_conversation_summaries,

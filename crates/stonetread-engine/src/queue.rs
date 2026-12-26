@@ -607,16 +607,20 @@ async fn ended(
         Err(error) if error.is_panic() => {
             // runtime.md "run을 돌리던 코드가 panic하면 그 run의 담당을 바로 내려놓는다".
             tracing::error!(run = %key.0.run_id, "a run's body panicked; its run is let go");
-            let _ = inner.writer.send(Command::Close(key.clone()));
-            inner
-                .lease
-                .release(&key.0, key.1, Release::AfterFailure)
-                .await;
-            inner.notify();
+            hand_over_failure(inner, key).await;
         }
         // Aborted by shutdown or by the process's death: what follows is theirs.
         Err(_) => {}
     }
+}
+
+async fn hand_over_failure(inner: &Arc<Inner>, key: &Key) {
+    let _ = inner.writer.send(Command::Close(key.clone()));
+    inner
+        .lease
+        .release(&key.0, key.1, Release::AfterFailure)
+        .await;
+    inner.notify();
 }
 
 /// The attempt is over here without a finish: only its own slot, lease entry and place.
@@ -645,7 +649,9 @@ async fn finish_run(
         port.hurry();
     }
     complete_finish(inner, port, &mut finish);
-    close_owed(inner, key, port, &mut finish).await;
+    if !close_owed(inner, key, port, &mut finish).await {
+        return;
+    }
     let accounting = RefusedUsage::of(&finish);
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, key, finished, place).await,
@@ -697,7 +703,9 @@ async fn finish_refused(
         refusal.message()
     )));
     complete_finish(inner, port, &mut finish);
-    close_owed(inner, key, port, &mut finish).await;
+    if !close_owed(inner, key, port, &mut finish).await {
+        return;
+    }
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, key, finished, place).await,
         Err(RunLost) => lost(inner, key),
@@ -707,27 +715,27 @@ async fn finish_refused(
 /// A carrier that fails leaves nothing in limbo: at a `Failed` finish of
 /// a run that continues an asking run, the agent's calls still `approved` without a result whose
 /// answering question's run is that asking run are closed in the same finish. By C4 no other
-/// carrier is queued for it, so this one was the last. A read that fails leaves them as they are
-/// (logged): the finish itself is written all the same.
-async fn close_owed(inner: &Arc<Inner>, key: &Key, port: &RunPort, finish: &mut RunFinish) {
+/// carrier is queued for it, so this one was the last. Retry only the reads.
+/// Never commit a terminal failure with unaccounted-for calls. If the store
+/// remains unavailable, release the attempt for ordinary fenced takeover.
+async fn close_owed(inner: &Arc<Inner>, key: &Key, port: &RunPort, finish: &mut RunFinish) -> bool {
     if finish.status != RunStatus::Failed {
-        return;
+        return true;
     }
     let code = finish
         .error
         .as_ref()
         .map_or(ErrorCode::Internal, Error::code);
-    match owed_closings(inner, &key.0, code).await {
-        Ok(closings) => {
-            for (update, event) in closings {
-                port.emit(event);
-                finish.tool_call_updates.push(update);
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, run = %key.0.run_id, "the approved calls a failed carrier owed could not be read; they stay approved");
-        }
+    let Ok(closings) = crate::run_loop::read(|| owed_closings(inner, &key.0, code)).await else {
+        tracing::warn!(run = %key.0.run_id, "could not read outstanding tool calls, releasing the attempt");
+        hand_over_failure(inner, key).await;
+        return false;
+    };
+    for (update, event) in closings {
+        port.emit(event);
+        finish.tool_call_updates.push(update);
     }
+    true
 }
 
 /// The closings of [`close_owed`]: each call's update with its result, and its `ToolResult`
@@ -742,6 +750,11 @@ async fn owed_closings(
     else {
         return Ok(Vec::new());
     };
+    if crate::invocation::private_scope(&run.scope) {
+        // A resolver can disappear after a worker has dispatched the call.
+        // Close this private call even if preparation failed before carry_on.
+        return crate::invocation::failed_closings(inner, &record).await;
+    }
     let Some(asking) = record.continues.clone() else {
         return Ok(Vec::new());
     };
@@ -1084,19 +1097,25 @@ async fn too_many_attempts(
     let key: Key = (run.clone(), record.attempt);
     // Every running call of the thread, whoever made it: one run of a thread runs at a time
     // (O2), so each is this run's doing.
-    let running = match within_store_deadline(
-        inner.settings.store_write_timeout,
-        inner
-            .store
-            .tool_calls(&ToolCallQuery::new(&run.scope).statuses([ToolCallStatus::Running])),
-    )
-    .await
-    {
-        Ok(calls) => calls,
-        Err(error) => {
-            tracing::warn!(%error, run = %run.run_id, "a run's calls could not be read; it stops here");
-            lost(inner, &key);
-            return;
+    let running = if crate::invocation::private_scope(&run.scope) {
+        // close_owed checks the full private call, including a running one.
+        // Do not write a second update without its result or reason.
+        Vec::new()
+    } else {
+        match within_store_deadline(
+            inner.settings.store_write_timeout,
+            inner
+                .store
+                .tool_calls(&ToolCallQuery::new(&run.scope).statuses([ToolCallStatus::Running])),
+        )
+        .await
+        {
+            Ok(calls) => calls,
+            Err(error) => {
+                tracing::warn!(%error, run = %run.run_id, "a run's calls could not be read; it stops here");
+                lost(inner, &key);
+                return;
+            }
         }
     };
     for finish in &repair.model_calls {
@@ -1130,7 +1149,9 @@ async fn too_many_attempts(
         })
         .collect();
     complete_finish(inner, port, &mut finish);
-    close_owed(inner, &key, port, &mut finish).await;
+    if !close_owed(inner, &key, port, &mut finish).await {
+        return;
+    }
     match port.finish(finish).await {
         Ok(finished) => after_finish(inner, &key, finished, place).await,
         Err(RunLost) => match signals.refusal() {

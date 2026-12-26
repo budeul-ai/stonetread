@@ -405,6 +405,13 @@ pub(crate) fn team_owner(
 }
 
 pub(crate) fn new_run(request: &NewRun) -> Result<()> {
+    if request
+        .scope
+        .standalone_root()
+        .is_some_and(stonetread_core::ToolInvocation::is_root)
+    {
+        return Err(Error::invalid_argument("reserved tool invocation scope"));
+    }
     if request.request.dispatch_id.is_some() {
         return Err(Error::invalid_argument(
             "dispatch runs require record_dispatch",

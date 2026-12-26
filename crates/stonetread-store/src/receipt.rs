@@ -19,7 +19,12 @@ use stonetread_core::{
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Entry {
-    Effect { request: String },
+    Invocation {
+        invocation: Box<stonetread_core::ToolInvocation>,
+    },
+    Effect {
+        request: String,
+    },
     Request(Box<Receipt>),
     External(ExternalReceipt),
 }
@@ -676,7 +681,9 @@ impl Writes {
 pub(crate) fn lookup(entries: &BTreeMap<String, Entry>, key: &str) -> Result<Option<Receipt>> {
     match entries.get(key) {
         None => Ok(None),
-        Some(Entry::External(_)) => Err(Error::internal("unexpected external receipt")),
+        Some(Entry::External(_) | Entry::Invocation { .. }) => {
+            Err(Error::internal("unexpected external receipt"))
+        }
         Some(Entry::Request(receipt)) => Ok(Some(receipt.as_ref().clone())),
         Some(Entry::Effect { request }) => match entries.get(request) {
             Some(Entry::Request(receipt)) => Ok(Some(receipt.as_ref().clone())),

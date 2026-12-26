@@ -23,6 +23,44 @@ pub(super) async fn request_run(
     tx.finish(result).await
 }
 
+pub(super) async fn invoke(
+    store: &MysqlStore,
+    input: &stonetread_core::ToolInvocation,
+    plan: EventPlan<'_>,
+) -> Res<RunRequested> {
+    use crate::invocation;
+    let run = invocation::new_run(input);
+    let mut tx = Tx::scope_or_new(store, &run.scope).await?;
+    let result = async {
+        let reserved = request_in(&mut tx, run, plan).await?;
+        let prior = super::input::read_entry(&mut tx, invocation::KEY).await?;
+        if let Some(entry) = invocation::receipt(input, &reserved, prior.as_ref(), tx.now)? {
+            super::input::save_receipt(&mut tx, invocation::KEY, &entry).await?;
+        }
+        Ok(reserved)
+    }
+    .await;
+    tx.finish(result).await
+}
+
+pub(super) async fn invocation(
+    store: &MysqlStore,
+    root: &RunId,
+) -> Res<Option<stonetread_core::ToolInvocation>> {
+    use crate::invocation;
+    let scope = stonetread_core::ExecutionScope::standalone(root);
+    let Some(mut tx) = Tx::scope(store, &scope).await? else {
+        return Ok(None);
+    };
+    let result = async {
+        tx.refuse_closed()?;
+        let entry = super::input::read_entry(&mut tx, invocation::KEY).await?;
+        Ok(invocation::read(root, entry.as_ref())?)
+    }
+    .await;
+    tx.finish(result).await
+}
+
 pub(super) async fn accept_external_message(
     store: &MysqlStore,
     admission: &crate::receipt::ExternalInput,

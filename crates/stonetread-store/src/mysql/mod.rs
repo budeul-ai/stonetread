@@ -466,6 +466,29 @@ impl Store for MysqlStore {
         })
     }
 
+    fn request_tool_invocation<'a>(
+        &'a self,
+        input: stonetread_core::ToolInvocation,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, RunRequested> {
+        Box::pin(async move {
+            input.validate()?;
+            self.retry(|| Box::pin(request::invoke(self, &input, plan)))
+                .await
+        })
+    }
+
+    fn tool_invocation<'a>(
+        &'a self,
+        root: &'a RunId,
+    ) -> StoreFuture<'a, Option<stonetread_core::ToolInvocation>> {
+        Box::pin(async move {
+            root.validate()?;
+            self.retry(|| Box::pin(request::invocation(self, root)))
+                .await
+        })
+    }
+
     fn accept_external_message<'a>(
         &'a self,
         request: stonetread_core::ExternalMessageAdmission,

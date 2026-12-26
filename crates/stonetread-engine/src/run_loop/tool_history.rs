@@ -52,7 +52,7 @@ impl ToolHistory {
                 context.members.insert(tool.name.clone(), member.clone());
             }
         }
-        let provider = &live.model.provider;
+        let provider = &live.model().provider;
         // A provider may need replay data for ordinary functions too (Gemini
         // thought signatures). Tool groups are independent of this requirement.
         if !provider.uses_tool_history(&request.model) {

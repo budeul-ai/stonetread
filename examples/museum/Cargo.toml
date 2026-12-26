@@ -1,0 +1,15 @@
+[package]
+name = "museum-approvals"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "A museum's catalogue reproduction requests, with a separate curator"
+
+[workspace]
+
+[dependencies]
+stonetread = { path = "../../crates/stonetread", default-features = false }
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }

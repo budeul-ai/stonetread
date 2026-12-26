@@ -205,6 +205,54 @@ impl Store for MemoryStore {
         })
     }
 
+    fn request_tool_invocation<'a>(
+        &'a self,
+        input: stonetread_core::ToolInvocation,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, RunRequested> {
+        Box::pin(async move {
+            use crate::invocation;
+            input.validate()?;
+            let run = invocation::new_run(&input);
+            let scope = run.scope.clone();
+            self.with(|world, now| {
+                request::refuse_closed(world, &scope)?;
+                world.transact(&scope, now, |tx| {
+                    let result = request::request_in(tx, run, plan)?;
+                    if let Some(entry) = invocation::receipt(
+                        &input,
+                        &result,
+                        tx.rows.receipts.get(invocation::KEY),
+                        now,
+                    )? {
+                        Arc::make_mut(&mut tx.rows.receipts)
+                            .insert(invocation::KEY.to_owned(), entry);
+                    }
+                    Ok(result)
+                })
+            })
+        })
+    }
+
+    fn tool_invocation<'a>(
+        &'a self,
+        root: &'a RunId,
+    ) -> StoreFuture<'a, Option<stonetread_core::ToolInvocation>> {
+        Box::pin(async move {
+            use crate::invocation;
+            root.validate()?;
+            let scope = ExecutionScope::standalone(root);
+            self.with(|world, _| {
+                request::refuse_closed(world, &scope)?;
+                let entry = world
+                    .scopes
+                    .get(&scope)
+                    .and_then(|s| s.rows.receipts.get(invocation::KEY));
+                invocation::read(root, entry)
+            })
+        })
+    }
+
     fn accept_external_message<'a>(
         &'a self,
         request: stonetread_core::ExternalMessageAdmission,

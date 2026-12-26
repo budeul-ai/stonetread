@@ -78,6 +78,13 @@ impl StoreReads {
         self.store.now()
     }
 
+    pub(crate) fn tool_invocation<'a>(
+        &'a self,
+        root: &'a stonetread_core::RunId,
+    ) -> StoreFuture<'a, Option<stonetread_core::ToolInvocation>> {
+        self.store.tool_invocation(root)
+    }
+
     pub(crate) fn scope_state<'a>(
         &'a self,
         scope: &'a ExecutionScope,

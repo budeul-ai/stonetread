@@ -136,7 +136,8 @@ impl Inner {
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// Builds an [`Engine`]. `store` and `translator` are required; without a `body`, the agent
-/// loop runs the runs, and needs a model provider and an agent or a resolver.
+/// loop needs an agent or a resolver. Only tool-only definitions may run
+/// without a model provider.
 #[must_use]
 pub struct EngineBuilder {
     store: Option<Arc<dyn Store>>,
@@ -154,6 +155,7 @@ pub struct EngineBuilder {
     task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     task_lead_policy: Option<Arc<crate::TaskLeadPolicyFn>>,
     resolver: Option<Arc<dyn AgentResolver>>,
+    tool_only_resolver: bool,
     gate: Option<Arc<AppGateFn>>,
     data: DataMap,
     policy: ContextPolicy,
@@ -262,6 +264,14 @@ impl EngineBuilder {
 
     /// Puts an agent together for each run whose key has no fixed agent.
     pub fn agent_resolver(mut self, resolver: Arc<dyn AgentResolver>) -> Self {
+        self.tool_only_resolver = false;
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// Resolve only explicit host invocations, returning a tool-only agent.
+    pub fn tool_only_resolver(mut self, resolver: Arc<dyn AgentResolver>) -> Self {
+        self.tool_only_resolver = true;
         self.resolver = Some(resolver);
         self
     }
@@ -303,6 +313,7 @@ impl EngineBuilder {
         providers: Vec<Arc<dyn ModelProvider>>,
         agents: Vec<Agent>,
         resolver: Option<Arc<dyn AgentResolver>>,
+        tool_only_resolver: bool,
         require_declared_permissions: bool,
         parts: (
             Option<Arc<AppGateFn>>,
@@ -313,7 +324,11 @@ impl EngineBuilder {
         ),
     ) -> Result<Arc<dyn RunBody>> {
         let (gate, data, policy, speed, cancel_grace) = parts;
-        if providers.is_empty() {
+        if providers.is_empty()
+            && (!agents.iter().all(Agent::is_tool_only)
+                || resolver.is_some() && !tool_only_resolver
+                || agents.is_empty() && resolver.is_none())
+        {
             return Err(Error::invalid_argument(
                 "the agent loop needs a model provider",
             ));
@@ -363,6 +378,9 @@ impl EngineBuilder {
         for (key, agent) in &fixed {
             crate::assemble::check_tools(agent, &data, None, require_declared_permissions)
                 .map_err(Error::invalid_argument)?;
+            if agent.is_tool_only() {
+                continue;
+            }
             if let Some(policy) = agent.context_policy() {
                 check_summary(policy)?;
             }
@@ -384,6 +402,7 @@ impl EngineBuilder {
                 models,
                 agents: fixed,
                 resolver,
+                tool_only_resolver,
                 gate,
                 require_declared_permissions,
                 data,
@@ -426,16 +445,16 @@ impl EngineBuilder {
         let translator = self
             .translator
             .ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
-        let agents = self.agents;
         let settings = self.settings;
         let collaborators =
-            crate::team::Leads::new(&agents, self.task_leads, self.task_lead_policy)?;
+            crate::team::Leads::new(&self.agents, self.task_leads, self.task_lead_policy)?;
         let body = match self.body {
             Some(body) => body,
             None => Self::agent_loop(
                 self.providers,
-                agents,
+                self.agents,
                 self.resolver,
+                self.tool_only_resolver,
                 settings.require_declared_permissions,
                 (
                     self.gate,
@@ -686,6 +705,7 @@ impl Engine {
             task_leads: Vec::new(),
             task_lead_policy: None,
             resolver: None,
+            tool_only_resolver: false,
             gate: None,
             data: DataMap::new(),
             policy: ContextPolicy::default(),

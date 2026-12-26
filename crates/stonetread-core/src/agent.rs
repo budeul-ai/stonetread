@@ -53,6 +53,7 @@ impl Instruction {
 /// An agent, ready to run. Built with [`Agent::builder`].
 #[derive(Clone)]
 pub struct Agent {
+    tool_only: bool,
     definition_revision: Option<String>,
     key: AgentKey,
     name: Option<String>,
@@ -98,6 +99,7 @@ impl Agent {
     pub fn builder(key: impl Into<AgentKey>) -> AgentBuilder {
         AgentBuilder {
             agent: Self {
+                tool_only: false,
                 definition_revision: None,
                 key: key.into(),
                 name: None,
@@ -146,6 +148,12 @@ impl Agent {
     #[must_use]
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Whether only a host-selected tool invocation may use this agent.
+    #[must_use]
+    pub fn is_tool_only(&self) -> bool {
+        self.tool_only
     }
 
     /// The model settings.
@@ -216,6 +224,25 @@ impl Agent {
     #[must_use]
     pub fn max_steps(&self) -> u32 {
         self.max_steps
+    }
+
+    fn check_model(&self) -> Result<()> {
+        if self.tool_only {
+            return if self.model.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::invalid_argument(
+                    "a tool-only agent cannot have a model",
+                ))
+            };
+        }
+        if self.model.trim().is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "agent `{}` needs a model",
+                self.key
+            )));
+        }
+        check_model_name(&self.model)
     }
 
     fn check_limits(&self) -> Result<()> {
@@ -410,6 +437,14 @@ impl AgentBuilder {
     #[must_use]
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.agent.model = model.into();
+        self
+    }
+
+    /// Register tools for explicit host invocations without a model provider.
+    /// Ordinary runs cannot use this definition.
+    #[must_use]
+    pub fn tool_only(mut self) -> Self {
+        self.agent.tool_only = true;
         self
     }
 
@@ -614,13 +649,7 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent> {
         let agent = self.agent;
         agent.key.validate()?;
-        if agent.model.trim().is_empty() {
-            return Err(Error::invalid_argument(format!(
-                "agent `{}` needs a model",
-                agent.key
-            )));
-        }
-        check_model_name(&agent.model)?;
+        agent.check_model()?;
         agent.check_limits()?;
         let mut tool_names = HashSet::new();
         for tool in &agent.tools {
@@ -1000,6 +1029,7 @@ pub struct ToolsetSnapshot {
 /// What a resolver and a context source are told about the run that is starting.
 #[derive(Debug, Clone)]
 pub struct RunStart {
+    invocation: Option<Arc<crate::ToolInvocation>>,
     restored_model: Option<Arc<str>>,
     scope: ExecutionScope,
     run_id: RunId,
@@ -1037,6 +1067,7 @@ impl RunStart {
             agent,
             requested_by,
             attempt,
+            invocation: None,
             restored_model: None,
             subagent_parent: None,
         }
@@ -1046,6 +1077,20 @@ impl RunStart {
     #[must_use]
     pub fn restored_model(&self) -> Option<&str> {
         self.restored_model.as_deref()
+    }
+
+    /// The fixed host request, including when an approval resumes on a new worker.
+    /// No client message or ordinary model call can populate this field.
+    #[must_use]
+    pub fn tool_invocation(&self) -> Option<&crate::ToolInvocation> {
+        self.invocation.as_deref()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_tool_invocation(mut self, invocation: Arc<crate::ToolInvocation>) -> Self {
+        self.invocation = Some(invocation);
+        self
     }
 
     #[doc(hidden)]
