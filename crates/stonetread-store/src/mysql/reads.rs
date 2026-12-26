@@ -13,7 +13,7 @@ use stonetread_core::{
 
 use super::rows::{
     self, CALL_COLUMNS, COMPACTION_COLUMNS, EVENT_COLUMNS, HEAD_COLUMNS, MESSAGE_COLUMNS,
-    MODEL_CALL_COLUMNS, QUESTION_COLUMNS, RUN_COLUMNS, THREAD_COLUMNS,
+    MODEL_CALL_COLUMNS, QUESTION_COLUMNS, RUN_COLUMNS, SUMMARY_COLUMNS, THREAD_COLUMNS,
 };
 use super::tx::{SMALL_SET, marks, padded, padded_len};
 use super::{MysqlStore, Res};
@@ -333,13 +333,14 @@ pub(super) async fn first_continuation(
 /// then the rows are read by id: a run row (with its request and snapshot) is too large to
 /// sort.
 pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRecord>> {
-    let columns = if query.highest_input_first {
-        "r.id"
+    let pick_ids = query.highest_input_first && query.limit.is_some();
+    let select = if pick_ids {
+        "WITH picked AS (SELECT r.id".to_owned()
     } else {
-        RUN_COLUMNS
+        format!("SELECT {RUN_COLUMNS}")
     };
     let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
-        "SELECT {columns} FROM st_runs r FORCE INDEX (ix_runs_scope) JOIN st_execution_scopes t ON t.id = r.scope_id WHERE t.scope_key = "
+        "{select} FROM st_runs r FORCE INDEX (ix_runs_scope) JOIN st_execution_scopes t ON t.id = r.scope_id WHERE t.scope_key = "
     ));
     sql.push_bind(query.scope.storage_key().into_owned());
     if let Some(agent) = &query.agent {
@@ -359,54 +360,31 @@ pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRec
     }
     if let Some(before) = query.created_before {
         sql.push(" AND r.created_at < ")
-            .push_bind(time::OffsetDateTime::from(before));
+            .push_bind(super::tx::strict_cutoff(before));
     }
-    sql.push(if query.highest_input_first {
-        " ORDER BY r.input_through_seq DESC, r.id DESC"
-    } else {
-        " ORDER BY r.id"
-    });
+    if !query.highest_input_first {
+        sql.push(" ORDER BY r.id");
+    } else if query.limit.is_some() {
+        sql.push(" ORDER BY r.input_through_seq DESC, r.id DESC");
+    }
     if let Some(limit) = query.limit {
         sql.push(" LIMIT ").push_bind(limit);
     }
-    let found = sql.build().fetch_all(&store.pool).await?;
-    if !query.highest_input_first {
-        return found
-            .iter()
-            .map(|row| rows::run_row(row).map(|row| row.run))
-            .collect();
+    // Keep the filter, top IDs and payloads in a single statement snapshot.
+    // The outer join need not preserve the order of the narrow selection.
+    if pick_ids {
+        sql.push(format!(") SELECT {RUN_COLUMNS} {PICKED_RUNS}"));
     }
-    let ids: Vec<u64> = found
-        .iter()
-        .map(|row| row.try_get(0))
-        .collect::<Result<_, _>>()?;
-    runs_in_order(store, &ids, Some).await
+    let found = sql.build().fetch_all(&store.pool).await?;
+    let mut runs = found.iter().map(rows::run_row).collect::<Res<Vec<_>>>()?;
+    if query.highest_input_first {
+        runs.sort_unstable_by_key(|r| std::cmp::Reverse((r.run.input_through_seq, r.id)));
+    }
+    Ok(runs.into_iter().map(|r| r.run).collect())
 }
 
-/// Fetch rows in a batch and restore the order selected by the ID-only query.
-async fn runs_in_order<T>(
-    store: &MysqlStore,
-    ids: &[u64],
-    project: impl Fn(RunRecord) -> Option<T>,
-) -> Res<Vec<T>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut binds = Vec::new();
-    let members = number_set(ids.to_vec(), &mut binds);
-    let sql = format!(
-        "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id WHERE r.id IN ({members})"
-    );
-    let mut by_id = HashMap::new();
-    for row in &query_with(sql, &binds).fetch_all(&store.pool).await? {
-        let found = rows::run_row(row)?;
-        by_id.insert(found.id, found.run);
-    }
-    Ok(ids
-        .iter()
-        .filter_map(|id| by_id.remove(id).and_then(&project))
-        .collect())
-}
+const PICKED_RUNS: &str = "FROM picked JOIN st_runs r ON r.id = picked.id
+    JOIN st_execution_scopes t ON t.id = r.scope_id";
 
 /// RD1, RD7: in `seq` order, with an assistant message's tool calls filled back in from their
 /// rows in ordinal order (`toolset` from the name, `account_owner` none).
@@ -782,12 +760,13 @@ pub(super) async fn run_summaries(
     if query.threads.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
-    // The order is found on the ids alone, then the rows are read by id: a run row (with its
-    // request and snapshot) is too large to sort (`ix_runs_summaries` gives the order when an
-    // agent is named).
+    // Select eligible IDs before LIMIT. Deletion keeps the conversation row
+    // and can leave summaries in place until the last purge chunk.
     let mut sql = String::from(
-        "SELECT r.id FROM st_runs r JOIN st_threads t ON t.id = r.scope_id \
-         WHERE r.status = 'succeeded' AND r.summary IS NOT NULL AND r.summary_usable",
+        "WITH picked AS (SELECT r.id FROM st_runs r JOIN st_threads t ON t.id = r.scope_id
+         JOIN st_execution_scopes owner ON owner.id = r.scope_id
+         WHERE owner.deleted_at IS NULL AND r.status = 'succeeded'
+           AND r.summary IS NOT NULL AND r.summary_usable",
     );
     let mut binds = Vec::new();
     if let Some(agent) = &query.agent {
@@ -801,18 +780,20 @@ pub(super) async fn run_summaries(
         );
         let _ = write!(sql, " AND t.thread_key IN ({members})");
     }
-    sql.push_str(" ORDER BY r.finished_at DESC, r.id DESC");
     if let Some(limit) = query.limit {
-        sql.push_str(" LIMIT ?");
+        sql.push_str(" ORDER BY r.finished_at DESC, r.id DESC LIMIT ?");
         binds.push(Bind::Number(u64::from(limit)));
     }
-    let ids: Vec<u64> = query_with(sql, &binds)
-        .fetch_all(&store.pool)
-        .await?
-        .iter()
-        .map(|row| row.try_get(0))
-        .collect::<Result<_, _>>()?;
-    runs_in_order(store, &ids, |run| run.summary).await
+    let _ = write!(sql, ") SELECT {SUMMARY_COLUMNS} {PICKED_RUNS}");
+    let rows = query_with(sql, &binds).fetch_all(&store.pool).await?;
+    let mut summaries = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(summary) = rows::summary_row(row)? {
+            summaries.push((row.try_get::<u64, _>("id")?, summary));
+        }
+    }
+    summaries.sort_unstable_by_key(|(id, summary)| std::cmp::Reverse((summary.finished_at, *id)));
+    Ok(summaries.into_iter().map(|(_, summary)| summary).collect())
 }
 
 #[cfg(test)]

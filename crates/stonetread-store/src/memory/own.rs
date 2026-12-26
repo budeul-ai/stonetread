@@ -7,7 +7,8 @@ use stonetread_core::{
 };
 use time::UtcDateTime;
 
-use super::state::{RunRow, World, later};
+use super::state::{RunRow, World};
+use crate::rules::later;
 
 pub(super) fn start_run(
     world: &mut World,

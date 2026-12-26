@@ -2,6 +2,7 @@
 //! The order of reads and writes inside a transaction stays with each store.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use stonetread_core::{
@@ -11,6 +12,36 @@ use stonetread_core::{
     RunRecord, RunStatus, StoredRunRequest, ThreadNews, ToolCallId, ToolCallStatus,
 };
 use time::UtcDateTime;
+
+/// T1/T2. Both store clocks and persisted durations have microsecond precision.
+pub(crate) fn micros(duration: Duration) -> i64 {
+    i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn later(now: UtcDateTime, duration: Duration) -> UtcDateTime {
+    now.saturating_add(time::Duration::microseconds(micros(duration)))
+}
+
+pub(crate) fn earlier(now: UtcDateTime, duration: Duration) -> UtcDateTime {
+    now.saturating_sub(time::Duration::microseconds(micros(duration)))
+}
+
+/// K5. Deletion wins if an archived conversation was subsequently deleted.
+pub(crate) fn refuse_closed(scope: &ExecutionScope, archived: bool, deleted: bool) -> Result<()> {
+    if deleted {
+        return Err(Error::new(
+            ErrorCode::ThreadDeleted,
+            format!("thread `{scope}` is deleted"),
+        ));
+    }
+    if archived {
+        return Err(Error::new(
+            ErrorCode::ThreadArchived,
+            format!("thread `{scope}` is archived: no run starts in it"),
+        ));
+    }
+    Ok(())
+}
 
 // ---- the write check (storage.md "쓰기 확인") ----
 

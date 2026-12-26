@@ -12,8 +12,9 @@ use time::UtcDateTime;
 
 use sqlx::AssertSqlSafe;
 
-use super::tx::{Tx, earlier, micros};
+use super::tx::{Tx, micros};
 use super::{MysqlStore, Res};
+use crate::rules::earlier;
 
 /// O2–O4, K5 on `r` and `t`. Dispatches must also satisfy `Record::ready_for`.
 /// Filter before LIMIT so a stale reservation never consumes a sweep slot.

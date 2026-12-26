@@ -2366,10 +2366,9 @@ pub trait Store: Send + Sync + 'static {
 
     /// The heads of several threads, in one read (the event tailer's poll).
     ///
-    /// - **RD4.** `thread_heads` leaves unknown thread ids out and promises no order. An empty
-    ///   list gives nothing. A
-    ///   deleted thread is returned with `deleted_at` set for as long as its row exists, also
-    ///   after its contents are purged (D1 keeps the row).
+    /// - **RD4.** `thread_heads` returns each known scope once, in no promised order.
+    ///   An empty list gives nothing. It includes the deletion timestamp after a
+    ///   conversation or private journal is purged (D1 and D2 keep the scope).
     fn thread_heads<'a>(
         &'a self,
         thread_ids: &'a [ExecutionScope],
@@ -2502,6 +2501,8 @@ pub trait Store: Send + Sync + 'static {
     /// Explicit administrative retention. A missing cutoff preserves that kind of
     /// history. Returns the number of rows removed. Live grants, referenced approvals
     /// and model diagnostics from operations with unsettled work are protected.
+    /// Cutoffs are exclusive. Eligible grants are removed first, then eligible model
+    /// calls in ascending finish time and ID order across all scopes.
     fn prune_history(
         &self,
         _inactive_grants_before: Option<time::UtcDateTime>,
@@ -2705,7 +2706,8 @@ pub trait Store: Send + Sync + 'static {
     ///
     /// - **RD9.** With `threads` `None`, `run_summaries` reads runs of any conversation.
     ///   With `Some(list)` it reads only runs of the named conversations in the list. An
-    ///   empty list matches nothing.
+    ///   empty list matches nothing. Exclude deleted conversations before applying
+    ///   the limit. Archived conversations remain readable.
     fn run_summaries<'a>(&'a self, query: &'a RunSummaryQuery) -> StoreFuture<'a, Vec<RunSummary>>;
 }
 

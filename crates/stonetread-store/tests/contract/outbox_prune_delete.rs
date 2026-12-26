@@ -11,8 +11,8 @@ use stonetread_core::{
 use super::Harness;
 use super::build::{
     AGENT, KIM, OBSERVER_HOLD, OTHER_AGENT, POD_1, Recorder, Writer, all_messages, answering,
-    approval, ended_on, events, finish, input, messages, new_run, none, questions, queued, quiet,
-    run, run_ref, running, runs, said, start_by, thread,
+    approval, draft, ended_on, events, finish, input, messages, new_run, none, questions, queued,
+    quiet, run, run_ref, running, runs, said, start_by, thread,
 };
 
 const DAY: Duration = Duration::from_hours(24);
@@ -570,4 +570,88 @@ pub async fn e1_pruning_an_unknown_thread_removes_nothing(h: &Harness) {
         (pruned.pruned_through, pruned.removed, pruned.more),
         (0, 0, false)
     );
+}
+
+async fn finished_call(h: &Harness, scope: &str) -> Writer {
+    let mut writer = running(h, scope, "r", AGENT, Some(KIM)).await;
+    let input = writer.begin_step(&*h.store, 1, false).await;
+    let mut done = finish(RunStatus::Succeeded);
+    done.model_call = Some(stonetread_core::ModelCallFinish {
+        id: input.model_call_id,
+        usage: stonetread_core::Usage::default(),
+        usage_estimated: false,
+        detail: None,
+    });
+    writer.finish(&*h.store, done).await;
+    writer
+}
+
+pub async fn parity_history_retention_is_oldest_first_across_scopes(h: &Harness) {
+    let old = finished_call(h, "z-old").await;
+    h.advance(Duration::from_secs(2));
+    let recent = finished_call(h, "a-new").await;
+    let cutoff = h.store.now().await.unwrap() + time::Duration::SECOND;
+    assert_eq!(
+        h.store.prune_history(None, Some(cutoff), 1).await.unwrap(),
+        1
+    );
+    none(&h.second.model_calls(&old.run).await.unwrap());
+    assert_eq!(h.second.model_calls(&recent.run).await.unwrap().len(), 1);
+    assert_eq!(
+        h.second.prune_history(None, Some(cutoff), 1).await.unwrap(),
+        1
+    );
+    none(&h.store.model_calls(&recent.run).await.unwrap());
+    assert_eq!(
+        h.store.prune_history(None, Some(cutoff), 1).await.unwrap(),
+        0
+    );
+}
+
+pub async fn parity_model_retention_uses_a_strict_cutoff(h: &Harness) {
+    let writer = finished_call(h, "history").await;
+    let at = h
+        .store
+        .run(&writer.run)
+        .await
+        .unwrap()
+        .unwrap()
+        .finished_at
+        .unwrap();
+    assert_eq!(h.store.prune_history(None, Some(at), 1).await.unwrap(), 0);
+    assert_eq!(
+        h.store
+            .prune_history(None, Some(at + time::Duration::NANOSECOND), 1)
+            .await
+            .unwrap(),
+        1
+    );
+    none(&h.second.model_calls(&writer.run).await.unwrap());
+}
+
+/// Removing events in chunks must advance the replay boundary even if
+/// cleanup is interrupted before the messages and runs are gone.
+pub async fn parity_purge_tracks_the_remaining_event_prefix(h: &Harness) {
+    let scope = thread("history");
+    let mut writer = running(h, "history", "r", AGENT, Some(KIM)).await;
+    h.advance(Duration::from_secs(1));
+    writer.flush(&*h.store, vec![draft("A"), draft("B")]).await;
+    writer.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    h.store.delete_thread(&scope, &quiet).await.unwrap();
+    let stored = events(h, "history").await;
+    assert!(stored.len() >= 3);
+    let last = stored.last().unwrap().seq;
+    for (index, removed) in stored.iter().enumerate() {
+        assert!(h.store.purge_thread(&scope, 1).await.unwrap());
+        let head = h.second.thread(&scope).await.unwrap().unwrap();
+        assert_eq!(head.last_event_seq, last);
+        assert_eq!(head.last_pruned_event_seq, removed.seq);
+        assert_eq!(
+            head.oldest_event_at,
+            stored.get(index + 1).map(|e| e.created_at)
+        );
+    }
+    super::build::purge_all(h, "history", 1).await;
+    h.advance(DAY + Duration::from_secs(1));
+    none(&h.store.threads_to_prune(DAY, 1).await.unwrap());
 }

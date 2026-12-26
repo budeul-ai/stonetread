@@ -9,7 +9,8 @@ use stonetread_core::{
 };
 use time::UtcDateTime;
 
-use super::state::{World, earlier, later};
+use super::state::World;
+use crate::rules::{earlier, later};
 
 /// O9: candidates only; `start_run` checks again.
 pub(super) fn startable_runs(world: &World, now: UtcDateTime, limit: u32) -> Vec<RunRef> {
@@ -151,12 +152,9 @@ pub(super) fn prune_events(
         .take_while(|event| event.seq < stop && event.created_at < cutoff)
         .count();
     let removed = old.min(to_usize(max_rows));
-    if let Some(last) = events.drain(..removed).next_back() {
-        rows.last_pruned_event_seq = last.seq;
-    }
-    rows.oldest_event_at = events.first().map(|event| event.created_at);
+    thread.remove_events(removed);
     PruneOutcome {
-        pruned_through: rows.last_pruned_event_seq,
+        pruned_through: thread.rows.last_pruned_event_seq,
         removed: u32::try_from(removed).unwrap_or(u32::MAX),
         more: old > removed,
     }

@@ -18,6 +18,7 @@ mod migrations;
 mod own;
 mod reads;
 mod request;
+mod retention;
 mod rows;
 mod stop;
 mod sweeps;
@@ -1092,13 +1093,9 @@ impl Store for MysqlStore {
         max_rows: u32,
     ) -> StoreFuture<'_, u32> {
         Box::pin(async move {
-            if max_rows == 0 {
-                return Err(stonetread_core::Error::invalid_argument(
-                    "history cleanup batch size must be positive",
-                ));
-            }
+            crate::checks::cleanup_batch("history cleanup", max_rows)?;
             self.retry(|| {
-                Box::pin(stop::prune_history(
+                Box::pin(retention::prune_history(
                     self,
                     inactive_grants_before,
                     completed_model_calls_before,
@@ -1117,11 +1114,7 @@ impl Store for MysqlStore {
     ) -> StoreFuture<'a, bool> {
         Box::pin(async move {
             root.validate()?;
-            if max_rows == 0 {
-                return Err(Error::invalid_argument(
-                    "standalone purge batch size must be positive",
-                ));
-            }
+            crate::checks::cleanup_batch("standalone purge", max_rows)?;
             self.retry(|| {
                 Box::pin(stop::purge_standalone(
                     self,

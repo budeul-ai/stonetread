@@ -88,7 +88,7 @@ pub(super) fn blocked(
             .get(&ExecutionScope::standalone(&child.run_id))
             .is_some_and(|journal| {
                 journal.rows.parent.as_ref() == Some(scope)
-                    && !journal.rows.standalone_purged
+                    && journal.rows.deleted_at.is_none()
                     && journal
                         .rows
                         .questions

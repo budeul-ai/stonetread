@@ -13,6 +13,7 @@ mod input;
 mod own;
 mod reads;
 mod request;
+mod retention;
 mod rules;
 mod state;
 mod stop;
@@ -199,7 +200,7 @@ impl Store for MemoryStore {
                 .ok_or_else(crate::dispatch::missing)?
                 .view(
                     conversation.archived_at.is_some(),
-                    conversation.deleted_at.is_some(),
+                    rows.deleted_at.is_some(),
                 )
         })
     }
@@ -807,13 +808,9 @@ impl Store for MemoryStore {
         max_rows: u32,
     ) -> StoreFuture<'_, u32> {
         Box::pin(async move {
-            if max_rows == 0 {
-                return Err(stonetread_core::Error::invalid_argument(
-                    "history cleanup batch size must be positive",
-                ));
-            }
+            crate::checks::cleanup_batch("history cleanup", max_rows)?;
             Ok(self.with(|world, now| {
-                stop::prune_history(
+                retention::prune_history(
                     world,
                     now,
                     inactive_grants_before,
@@ -832,11 +829,7 @@ impl Store for MemoryStore {
     ) -> StoreFuture<'a, bool> {
         Box::pin(async move {
             root.validate()?;
-            if max_rows == 0 {
-                return Err(stonetread_core::Error::invalid_argument(
-                    "standalone purge batch size must be positive",
-                ));
-            }
+            crate::checks::cleanup_batch("standalone purge", max_rows)?;
             Ok(self.with(|world, now| {
                 stop::purge_standalone(world, now, root, finished_before, max_rows)
             }))

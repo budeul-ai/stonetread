@@ -1,6 +1,6 @@
 //! Stopping, expiry, archiving and deleting: storage.md's rows 중지 and 만료, and "보관과 삭제".
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use stonetread_core::{
@@ -292,7 +292,7 @@ fn close_with_approvals(
     let mut staged = Vec::new();
     for child in children(world, scope) {
         let rows = &world.scopes[&child].rows;
-        if rows.standalone_purged
+        if rows.deleted_at.is_some()
             || !(rows.interrupt_count() > 0
                 || rows
                     .tool_calls
@@ -430,15 +430,14 @@ pub(super) fn delete_thread(
     known(world, scope)?;
     close_with_approvals(world, now, scope, plan, |tx| {
         let mut outcome = empty_outcome();
-        let Some(conversation) = tx.rows.conversation.as_mut() else {
+        if tx.rows.conversation.is_none() {
             return Err(Error::thread_not_found(scope));
-        };
+        }
         // D1: deleting a deleted thread changes nothing, so the caller can go on purging.
-        if conversation.deleted_at.is_some() {
+        if tx.rows.deleted_at.is_some() {
             return Ok(outcome);
         }
-        conversation.deleted_at = Some(now);
-        tx.rows.state = None;
+        tx.rows.mark_deleted(now);
         let mut news = Vec::new();
         let runs: Vec<_> = tx
             .rows
@@ -467,10 +466,10 @@ pub(super) fn purge_thread(
     let Some(thread) = world.scopes.get_mut(scope) else {
         return Ok(false);
     };
-    let Some(conversation) = &thread.rows.conversation else {
+    if thread.rows.conversation.is_none() {
         return Ok(false);
-    };
-    if conversation.deleted_at.is_none() {
+    }
+    if thread.rows.deleted_at.is_none() {
         return Err(Error::invalid_argument(format!(
             "thread `{scope}` is not deleted: its contents are not purged"
         )));
@@ -489,14 +488,14 @@ pub(super) fn purge_standalone(
     let Some(data) = world.scopes.get(&scope) else {
         return false;
     };
-    if !data.rows.standalone_purged {
+    if data.rows.deleted_at.is_none() {
         // D2: an operation is settled with its sub-agents.
-        if held(world, &data.rows, cutoff)
+        if super::retention::held(world, &data.rows, cutoff)
             || children(world, &scope).iter().any(|child| {
                 world
                     .scopes
                     .get(child)
-                    .is_some_and(|c| held(world, &c.rows, cutoff))
+                    .is_some_and(|c| super::retention::held(world, &c.rows, cutoff))
             })
         {
             return false;
@@ -504,46 +503,9 @@ pub(super) fn purge_standalone(
         let Some(data) = world.scopes.get_mut(&scope) else {
             return false;
         };
-        data.rows.standalone_purged = true;
-        data.rows.state = None;
+        data.rows.mark_deleted(now);
     }
     purge_tree(world, now, &scope, max_rows)
-}
-
-/// Whether a standalone operation still has work or a history newer than the cutoff.
-/// An active team can resume a waiting task or reuse a finished worker's journal.
-fn held(world: &World, rows: &super::state::ScopeRows, cutoff: UtcDateTime) -> bool {
-    unsettled(&world.teams, rows)
-        || rows
-            .runs
-            .iter()
-            .any(|row| row.run.finished_at.is_some_and(|at| at >= cutoff))
-}
-
-// A turn can be terminal while its task is waiting. Both retention paths
-// must preserve the model calls needed to reconstruct the next turn's limits.
-fn unsettled(
-    teams: &BTreeMap<String, stonetread_core::TeamRecord>,
-    rows: &super::state::ScopeRows,
-) -> bool {
-    rows.runs.iter().any(|row| {
-        row.run.finished_at.is_none()
-            || row
-                .run
-                .request
-                .team
-                .as_ref()
-                .and_then(|link| teams.get(&link.root))
-                .is_some_and(|team| team.active)
-    }) || rows
-        .questions
-        .iter()
-        .any(|row| row.question.status == QuestionStatus::Pending)
-        || rows
-            .tool_calls
-            .iter()
-            .any(|call| !call.status.is_final() && call.result_seq.is_none())
-        || rows.outbox.iter().any(|row| row.abandoned_at.is_none())
 }
 
 /// The sub-agents' scopes linked to `scope` (D2).
@@ -581,13 +543,12 @@ fn close_child(world: &mut World, now: UtcDateTime, child: &ExecutionScope) {
     if world
         .scopes
         .get(child)
-        .is_none_or(|data| data.rows.standalone_purged)
+        .is_none_or(|data| data.rows.deleted_at.is_some())
     {
         return;
     }
     let _ = world.transact(child, now, |tx| {
-        tx.rows.standalone_purged = true;
-        tx.rows.state = None;
+        tx.rows.mark_deleted(now);
         let runs: Vec<RunId> = tx
             .rows
             .runs
@@ -612,19 +573,18 @@ fn purge_contents(world: &mut World, scope: &ExecutionScope, budget: &mut usize)
         *budget -= n;
         n
     };
+    thread.remove_events(take(thread.log.events.len()));
     let rows = &mut thread.rows;
     let log = &mut thread.log;
-    for _ in 0..take(rows.receipts.len()) {
-        std::sync::Arc::make_mut(&mut rows.receipts).pop_first();
-    }
-    let n = take(log.events.len());
-    log.events.drain(..n);
     let n = take(rows.tool_calls.len());
     rows.tool_calls.drain(..n);
     let n = take(rows.outbox.len());
     rows.outbox.drain(..n);
     let n = take(log.model_calls.len());
     log.model_calls.drain(..n);
+    for _ in 0..take(rows.receipts.len()) {
+        std::sync::Arc::make_mut(&mut rows.receipts).pop_first();
+    }
     let n = take(rows.compactions.len());
     rows.compactions.drain(..n);
     let n = take(rows.questions.len());
@@ -708,72 +668,4 @@ fn empty_outcome() -> CancelOutcome {
         closed_questions: Vec::new(),
         cancelled_calls: Vec::new(),
     }
-}
-
-pub(super) fn prune_history(
-    world: &mut World,
-    now: UtcDateTime,
-    grants: Option<UtcDateTime>,
-    models: Option<UtcDateTime>,
-    max_rows: u32,
-) -> u32 {
-    let mut remaining = max_rows;
-    if let Some(cutoff) = grants {
-        let referenced: HashSet<_> = world
-            .scopes
-            .values()
-            .flat_map(|scope| {
-                scope
-                    .rows
-                    .tool_calls
-                    .iter()
-                    .filter_map(|call| call.grant_id)
-            })
-            .collect();
-        world.grants.retain(|row| {
-            let old = [row.grant.revoked_at, row.grant.expires_at]
-                .into_iter()
-                .flatten()
-                .any(|at| at < cutoff && at <= now);
-            if remaining > 0
-                && old
-                && row.grant.question_id.is_none()
-                && !referenced.contains(&row.grant.id)
-            {
-                remaining -= 1;
-                false
-            } else {
-                true
-            }
-        });
-    }
-    if let Some(cutoff) = models {
-        for scope in world.scopes.values_mut() {
-            if remaining == 0 {
-                break;
-            }
-            let rows = &scope.rows;
-            if unsettled(&world.teams, rows) {
-                continue;
-            }
-            let old_runs: HashSet<_> = rows
-                .runs
-                .iter()
-                .filter(|row| row.run.finished_at.is_some_and(|at| at < cutoff))
-                .map(|row| &row.run.run_id)
-                .collect();
-            scope.log.model_calls.retain(|call| {
-                if remaining > 0
-                    && call.finished_at.is_some_and(|at| at < cutoff)
-                    && old_runs.contains(&call.run_id)
-                {
-                    remaining -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-    }
-    max_rows - remaining
 }

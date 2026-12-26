@@ -495,28 +495,6 @@ pub(super) async fn purge_thread(
     tx.finish(result).await
 }
 
-/// Whether a standalone operation still has work or a history newer than the cutoff.
-/// An active team can resume a waiting task or reuse a finished worker's journal.
-const HELD: &str = "SELECT EXISTS(SELECT 1 FROM st_runs r WHERE r.scope_id=?
-          AND (r.finished_at IS NULL OR r.finished_at >= ?
-               OR EXISTS(SELECT 1 FROM st_agent_teams t
-                         WHERE t.root_key = CAST(r.request->>'$.team.root' AS BINARY) AND t.active = 1)))
-     OR EXISTS(SELECT 1 FROM st_questions WHERE scope_id=? AND status='pending')
-     OR EXISTS(SELECT 1 FROM st_tool_calls WHERE scope_id=? AND result_seq IS NULL
-            AND status NOT IN ('succeeded','failed','rejected','denied','cancelled','expired'))
-     OR EXISTS(SELECT 1 FROM st_runs r JOIN st_observer_outbox o ON o.run_id=r.id WHERE r.scope_id=? AND o.abandoned_at IS NULL)";
-
-async fn held(tx: &mut Tx, scope: u64, cutoff: UtcDateTime) -> Res<bool> {
-    Ok(sqlx::query_scalar(HELD)
-        .bind(scope)
-        .bind(time::OffsetDateTime::from(cutoff))
-        .bind(scope)
-        .bind(scope)
-        .bind(scope)
-        .fetch_one(&mut *tx.conn)
-        .await?)
-}
-
 pub(super) async fn purge_standalone(
     store: &MysqlStore,
     root: &RunId,
@@ -531,12 +509,12 @@ pub(super) async fn purge_standalone(
         if !tx.scope.deleted {
             // D2: an operation is settled with its sub-agents.
             let own = tx.scope.id;
-            let mut busy = held(&mut tx, own, cutoff).await?;
+            let mut busy = super::retention::held(&mut tx, own, cutoff).await?;
             for child in tx.lock_children().await? {
                 if busy {
                     break;
                 }
-                busy = held(&mut tx, child.id, cutoff).await?;
+                busy = super::retention::held(&mut tx, child.id, cutoff).await?;
             }
             if busy {
                 return Ok(false);
@@ -627,10 +605,17 @@ async fn purge_in(tx: &mut Tx, budget: &mut u64) -> Res<bool> {
     for statement in &PURGE_BY_THREAD[2..] {
         purge_some(tx, statement, id, budget).await?;
     }
-    // The column has no foreign key: it is cleared with the run.
+    // The scope outlives the rows. Rebuild both event markers from the
+    // first retained event and clear the running pointer with its run.
     sqlx::query(
-        "UPDATE st_execution_scopes SET running_run_id = NULL WHERE id = ? AND running_run_id IS NOT NULL \
-         AND NOT EXISTS (SELECT 1 FROM st_runs r WHERE r.id = running_run_id)",
+        "UPDATE st_execution_scopes s SET
+           running_run_id = (SELECT r.id FROM st_runs r WHERE r.id = s.running_run_id),
+           last_pruned_event_seq = COALESCE(
+             (SELECT e.seq - 1 FROM st_events e WHERE e.scope_id = s.id ORDER BY e.seq LIMIT 1),
+             s.last_event_seq),
+           oldest_event_at = (SELECT e.created_at FROM st_events e
+                              WHERE e.scope_id = s.id ORDER BY e.seq LIMIT 1)
+         WHERE s.id = ?",
     )
     .bind(id)
     .execute(&mut *tx.conn)
@@ -657,55 +642,6 @@ async fn purge_in(tx: &mut Tx, budget: &mut u64) -> Res<bool> {
     .fetch_one(&mut *tx.conn)
     .await?;
     Ok(left)
-}
-
-pub(super) async fn prune_history(
-    store: &MysqlStore,
-    grants: Option<UtcDateTime>,
-    models: Option<UtcDateTime>,
-    max_rows: u32,
-) -> Res<u32> {
-    let mut tx = store.pool.begin().await?;
-    let mut remaining = u64::from(max_rows);
-    if let Some(cutoff) = grants {
-        let now = super::tx::clock(&mut tx, store.clock.micros()).await?;
-        let removed = sqlx::query(
-            "DELETE FROM st_grants g WHERE
-            ((g.expires_at < ? AND g.expires_at <= ?) OR (g.revoked_at < ? AND g.revoked_at <= ?))
-            AND g.question_id IS NULL
-            AND NOT EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.grant_id=g.id)
-            ORDER BY g.id LIMIT ?",
-        )
-        .bind(time::OffsetDateTime::from(cutoff))
-        .bind(time::OffsetDateTime::from(now))
-        .bind(time::OffsetDateTime::from(cutoff))
-        .bind(time::OffsetDateTime::from(now))
-        .bind(remaining)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        remaining -= removed;
-    }
-    if let Some(cutoff) = models
-        && remaining > 0
-    {
-        let cutoff = time::OffsetDateTime::from(cutoff);
-        let removed=sqlx::query("DELETE FROM st_model_calls m WHERE m.finished_at < ? AND EXISTS (
-            SELECT 1 FROM st_runs r WHERE r.id=m.run_id AND r.finished_at < ?
-            AND NOT EXISTS (SELECT 1 FROM st_agent_teams t
-                 WHERE t.root_key=CAST(r.request->>'$.team.root' AS BINARY) AND t.active=1)
-            AND NOT EXISTS (SELECT 1 FROM st_runs a WHERE a.scope_id=r.scope_id AND a.finished_at IS NULL)
-            AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id=r.scope_id AND q.status='pending')
-            AND NOT EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.scope_id=r.scope_id AND c.result_seq IS NULL
-                  AND c.status NOT IN ('succeeded','failed','rejected','denied','cancelled','expired'))
-            AND NOT EXISTS (SELECT 1 FROM st_runs a JOIN st_observer_outbox o ON o.run_id=a.id
-                 WHERE a.scope_id=r.scope_id AND o.abandoned_at IS NULL))
-            ORDER BY m.finished_at, m.id LIMIT ?").bind(cutoff).bind(cutoff).bind(remaining)
-            .execute(&mut *tx).await?.rows_affected();
-        remaining -= removed;
-    }
-    tx.commit().await?;
-    Ok(max_rows - u32::try_from(remaining).unwrap_or(max_rows))
 }
 
 #[cfg(test)]
