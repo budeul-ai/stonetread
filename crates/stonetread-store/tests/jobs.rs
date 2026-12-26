@@ -2,6 +2,12 @@
 #![allow(clippy::unwrap_used)]
 
 #[cfg(feature = "mysql")]
+#[path = "jobs/clock.rs"]
+mod clock;
+#[path = "jobs/delayed.rs"]
+mod delayed;
+
+#[cfg(feature = "mysql")]
 #[allow(dead_code)]
 #[path = "../src/testing.rs"]
 mod testing;
@@ -362,12 +368,13 @@ async fn expired_and_retried(store: &JobStore, clock: &ClockOffset) {
 #[tokio::test]
 async fn mysql_expiry_while_adding_children_rolls_back_the_whole_batch() {
     for payload in [vec![1], vec![2]] {
-        expiry_during_insert(payload).await;
+        expiry_during_insert(payload.clone(), false).await;
+        expiry_during_insert(payload, true).await;
     }
 }
 
 #[cfg(feature = "mysql")]
-async fn expiry_during_insert(payload: Vec<u8>) {
+async fn expiry_during_insert(payload: Vec<u8>, delayed: bool) {
     let Some(db) = testing::TestDatabase::create("st_jobs_locked").await else {
         return;
     };
@@ -384,32 +391,22 @@ async fn expiry_during_insert(payload: Vec<u8>) {
     store.enqueue(std::slice::from_ref(&locked)).await.unwrap();
 
     // The insert of b succeeds, then z waits for a concurrent writer.
-    let mut holder = mysql.pool().begin().await.unwrap();
-    sqlx::query("SELECT id FROM st_jobs WHERE id=? FOR UPDATE")
-        .bind(&locked.id)
-        .fetch_one(&mut *holder)
-        .await
-        .unwrap();
     // Whether z matches or conflicts, the expired parent must lose.
     let children = [request('b'), Pending { payload, ..locked }];
-    let success = Settlement::Success(&children);
-    let expire = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let blocked: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM performance_schema.data_lock_waits w
-                     JOIN performance_schema.data_locks l ON l.engine_lock_id=w.requesting_engine_lock_id
-                     WHERE l.object_schema=DATABASE() AND l.object_name='st_jobs')"
-                ).fetch_one(mysql.pool()).await.unwrap();
-                if blocked { break; }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.expect("child insert blocked by holder");
-        db.clock().advance(Duration::from_secs(10));
-        holder.commit().await.unwrap();
+    let finish = async {
+        if delayed {
+            use stonetread_store::jobs::{DelayedJobs, Scheduled};
+            let batch = [
+                Scheduled::new(children[0].clone(), Duration::from_secs(30)).unwrap(),
+                Scheduled::new(children[1].clone(), Duration::ZERO).unwrap(),
+            ];
+            store.settle_after(&claim, &batch).await
+        } else {
+            store.settle(&claim, &Settlement::Success(&children)).await
+        }
     };
-    let (settled, ()) = tokio::join!(store.settle(&claim, &success), expire);
-    assert!(!settled.unwrap());
+    let settled = clock::blocked(&db, &children[1].id, finish, Some(Duration::from_secs(10))).await;
+    assert!(!settled);
     assert_unpublished(&store, &children[0]).await;
     let status = store
         .status(&parent.route, &parent.id)

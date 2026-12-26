@@ -38,8 +38,8 @@ pub use attempt::JobContext;
 #[cfg(feature = "mysql")]
 pub use stonetread_store::MysqlJobs;
 pub use stonetread_store::jobs::{
-    Claim, JobBackend, JobPoll, JobState, JobStatus, JobStore, MemoryJobs, Pending, Settlement,
-    StoreFuture, conflict,
+    Claim, DelayedJobs, JobBackend, JobPoll, JobState, JobStatus, JobStore, MemoryJobs, Pending,
+    Scheduled, Settlement, StoreFuture, conflict,
 };
 pub use worker::JobQueue;
 
@@ -238,6 +238,7 @@ impl Jobs {
         }
         let mut registry = Registry {
             data: self.data,
+            delayed: None,
             by_route: BTreeMap::new(),
             routes: Vec::new(),
         };
@@ -260,7 +261,7 @@ impl Jobs {
             registry.routes.push(route.clone());
             registry.by_route.insert(route, job);
         }
-        JobQueue::start(Arc::new(registry), store, self.concurrency, self.poll).await
+        JobQueue::start(registry, store, self.concurrency, self.poll).await
     }
 }
 
@@ -275,6 +276,7 @@ fn hash(fields: &[&str]) -> String {
 }
 
 struct Registry {
+    delayed: Option<Arc<dyn DelayedJobs>>,
     routes: Vec<String>,
     by_route: BTreeMap<String, Job>,
     data: DataMap,

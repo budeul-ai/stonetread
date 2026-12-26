@@ -5,7 +5,7 @@ use sqlx::{AssertSqlSafe, MySql, Row, Transaction};
 use stonetread_core::{Error, Result};
 
 use super::{Failure, MysqlStore, Res, store_failed, tx};
-use crate::jobs::{Claim, JobPoll, JobState, JobStatus, Pending, Settlement, conflict};
+use crate::jobs::{Batch, Claim, Commit, JobPoll, JobState, JobStatus, Pending, conflict};
 
 /// Background jobs in the same database as a migrated `MysqlStore`.
 #[derive(Clone, Debug)]
@@ -28,28 +28,62 @@ fn state_name(state: JobState) -> &'static str {
     }
 }
 
-async fn insert(tx: &mut Transaction<'_, MySql>, requests: &[Pending], offset: i64) -> Res<()> {
-    let mut batch: Vec<_> = requests.iter().collect();
-    batch.sort_unstable_by_key(|r| &r.id);
-    for r in batch {
-        let hash = r.fingerprint();
-        // A duplicate must have identical input even after we scrubbed the payload.
-        sqlx::query("INSERT INTO st_jobs(id,route,fingerprint,payload,depth,max_attempts,timeout_ms,state,due_at)
-            VALUES(?,?,?,?,?,?,?,'queued',UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND)
-            ON DUPLICATE KEY UPDATE id=id")
-            .bind(&r.id).bind(&r.route).bind(hash.as_slice()).bind(&r.payload)
-            .bind(r.depth).bind(r.max_attempts).bind(r.timeout_ms).bind(offset)
-            .execute(&mut **tx).await?;
-        let stored: Vec<u8> =
-            sqlx::query_scalar("SELECT fingerprint FROM st_jobs WHERE id=? FOR UPDATE")
-                .bind(&r.id)
-                .fetch_one(&mut **tx)
-                .await?;
-        if stored != hash {
-            return Err(conflict().into());
+// Claim the primary keys in a stable order, then stamp only this transaction's
+// inserts. A no-op upsert's affected-row count depends on CLIENT_FOUND_ROWS.
+async fn insert(
+    tx: &mut Transaction<'static, MySql>,
+    requests: Batch<'_>,
+    clock: &stonetread_core::ClockOffset,
+) -> Res<time::UtcDateTime> {
+    let mut batch: Vec<_> = requests.entries().collect();
+    batch.sort_unstable_by_key(|(r, _, _)| &r.id);
+    let mut new = Vec::new();
+    for (r, delay, hash) in batch {
+        let result = sqlx::query(
+            "INSERT INTO st_jobs(id,route,fingerprint,payload,depth,max_attempts,timeout_ms,state)
+             VALUES(?,?,?,?,?,?,?,'queued')",
+        )
+        .bind(&r.id)
+        .bind(&r.route)
+        .bind(hash.as_slice())
+        .bind(&r.payload)
+        .bind(r.depth)
+        .bind(r.max_attempts)
+        .bind(r.timeout_ms)
+        .execute(&mut **tx)
+        .await;
+        match result {
+            Ok(_) => new.push((&r.id, delay)),
+            Err(e) if super::number(&e) == Some(1062) => {
+                // A locking read sees a concurrent insert even if our snapshot predates it.
+                let stored: Vec<u8> =
+                    sqlx::query_scalar("SELECT fingerprint FROM st_jobs WHERE id=? FOR SHARE")
+                        .bind(&r.id)
+                        .fetch_one(&mut **tx)
+                        .await?;
+                if stored != hash {
+                    return Err(conflict().into());
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(())
+
+    // A later duplicate may have blocked longer than an earlier child's entire delay.
+    // The parent receipt and every new sibling share this post-lock storage instant.
+    let now = tx::clock(tx, clock.micros()).await?;
+    for (id, delay) in new {
+        // DATETIME(6) cannot represent fractions of a microsecond. Never round down.
+        let micros = u64::try_from(delay.as_nanos().div_ceil(1_000))
+            .map_err(|_| Error::invalid_argument("job delay exceeds storage clock range"))?;
+        let due = tx::later(now, Duration::from_micros(micros));
+        sqlx::query("UPDATE st_jobs SET due_at=? WHERE id=?")
+            .bind(time::OffsetDateTime::from(due))
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(now)
 }
 
 impl MysqlJobs {
@@ -58,12 +92,12 @@ impl MysqlJobs {
             .execute(&self.0.pool).await.map_err(store_failed)?;
         Ok(())
     }
-    pub(crate) async fn enqueue(&self, batch: &[Pending]) -> Result<()> {
+    pub(crate) async fn enqueue(&self, batch: Batch<'_>) -> Result<()> {
         self.0
             .retry(|| {
                 Box::pin(async {
                     let mut tx = self.0.pool.begin().await?;
-                    insert(&mut tx, batch, self.0.clock.micros()).await?;
+                    insert(&mut tx, batch, &self.0.clock).await?;
                     tx.commit().await?;
                     Ok(())
                 })
@@ -172,50 +206,63 @@ impl MysqlJobs {
         .await
     }
 
-    pub(crate) async fn settle(&self, claim: &Claim, outcome: &Settlement<'_>) -> Result<bool> {
+    pub(crate) async fn settle(&self, claim: &Claim, outcome: Commit<'_>) -> Result<bool> {
         self.0
             .retry(|| Box::pin(self.complete(claim, outcome)))
             .await
     }
 
-    async fn complete(&self, claim: &Claim, outcome: &Settlement<'_>) -> Res<bool> {
+    async fn complete(&self, claim: &Claim, outcome: Commit<'_>) -> Res<bool> {
         let mut tx = self.0.pool.begin().await?;
-        let offset = self.0.clock.micros();
-        let (state, reason, delay) = outcome.decision(claim);
+        let Commit {
+            state,
+            reason,
+            delay,
+            children,
+        } = outcome;
         // Reject a stale attempt before evaluating its child keys. The final
         // UPDATE checks the deadline again after any lock waits and inserts.
-        let locked: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM st_jobs WHERE id=? AND lease=?
-                AND due_at>UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND FOR UPDATE",
+        let locked: Option<String> =
+            sqlx::query_scalar("SELECT id FROM st_jobs WHERE id=? AND lease=? FOR UPDATE")
+                .bind(&claim.request.id)
+                .bind(&claim.token)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if locked.is_none() || !self.lease_active(&mut tx, claim).await? {
+            return Ok(false);
+        }
+        let now = match insert(&mut tx, children, &self.0.clock).await {
+            Ok(now) => now,
+            Err(error) => {
+                // A conflicting insert may itself have waited past expiry.
+                if matches!(error, Failure::Contract(_))
+                    && !self.lease_active(&mut tx, claim).await?
+                {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+        };
+        let offset = self.0.clock.micros();
+        let changed = sqlx::query(
+            "UPDATE st_jobs SET state=?, failure=?, lease=NULL,
+            payload=IF(?,NULL,payload), finished_at=?, due_at=?
+            WHERE id=? AND lease=? AND due_at>UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND",
         )
+        .bind(state_name(state))
+        .bind(reason)
+        .bind(state.is_terminal())
+        .bind(
+            state
+                .is_terminal()
+                .then_some(time::OffsetDateTime::from(now)),
+        )
+        .bind(delay.map(|d| time::OffsetDateTime::from(tx::later(now, d))))
         .bind(&claim.request.id)
         .bind(&claim.token)
         .bind(offset)
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await?;
-        if locked.is_none() {
-            return Ok(false);
-        }
-        if let Settlement::Success(children) = outcome
-            && let Err(error) = insert(&mut tx, children, offset).await
-        {
-            // A conflicting insert may itself have waited past expiry.
-            // Report the conflict only to a worker that still owns the job.
-            if matches!(error, Failure::Contract(_)) && !self.lease_active(&mut tx, claim).await? {
-                return Ok(false);
-            }
-            return Err(error);
-        }
-        let offset = self.0.clock.micros();
-        let changed = sqlx::query("UPDATE st_jobs SET state=?, failure=?, lease=NULL,
-            payload=IF(?,NULL,payload), finished_at=IF(?,UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND,NULL),
-            due_at=UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND
-            WHERE id=? AND lease=? AND due_at>UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND")
-            .bind(state_name(state)).bind(reason)
-            .bind(state.is_terminal()).bind(state.is_terminal()).bind(offset)
-            .bind(delay.map(|d| offset + tx::micros(d)))
-            .bind(&claim.request.id).bind(&claim.token).bind(offset)
-            .execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
             return Ok(false);
         }
@@ -250,11 +297,28 @@ impl MysqlJobs {
     }
 
     pub(crate) async fn cancel(&self, route: &str, id: &str) -> Result<bool> {
+        self.0.retry(|| Box::pin(self.cancel_once(route, id))).await
+    }
+
+    async fn cancel_once(&self, route: &str, id: &str) -> Res<bool> {
+        let mut tx = self.0.pool.begin().await?;
+        // A timestamp in a waiting UPDATE would shorten the receipt retention window.
+        let locked: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM st_jobs WHERE id=? AND route=? AND finished_at IS NULL FOR UPDATE",
+        )
+        .bind(id)
+        .bind(route)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            return Ok(false);
+        }
         let changed = sqlx::query("UPDATE st_jobs SET state='cancelled', payload=NULL,
             lease=NULL, failure=NULL, due_at=NULL, finished_at=UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND
             WHERE route=? AND id=? AND finished_at IS NULL")
             .bind(self.0.clock.micros()).bind(route).bind(id)
-            .execute(&self.0.pool).await.map_err(store_failed)?;
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(changed.rows_affected() == 1)
     }
 

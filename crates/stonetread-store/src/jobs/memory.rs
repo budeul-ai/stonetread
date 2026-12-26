@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use stonetread_core::{ClockOffset, Result};
 
-use super::{Claim, JobPoll, JobState, JobStatus, Pending, Settlement, conflict};
+use super::{Batch, Claim, Commit, JobPoll, JobState, JobStatus, Pending, conflict};
 
 struct Record {
     request: Pending,
@@ -28,24 +28,23 @@ impl Rows {
         self.start.elapsed() + Duration::from_micros(self.clock.micros().unsigned_abs())
     }
 
-    fn insert(&mut self, requests: &[Pending], now: Duration) -> Result<()> {
+    fn insert(&mut self, requests: Batch<'_>, now: Duration) -> Result<()> {
         // Validate the entire batch before changing either index.
         let mut new = BTreeMap::new();
-        for req in requests {
-            let hash = req.fingerprint();
+        for (req, delay, hash) in requests.entries() {
             if let Some(row) = self.records.get(&req.id) {
                 if row.fingerprint != hash {
                     return Err(conflict());
                 }
-            } else if new.entry(&req.id).or_insert((req, hash)).1 != hash {
+            } else if new.entry(&req.id).or_insert((req, hash, now + delay)).1 != hash {
                 return Err(conflict());
             }
         }
-        for (id, (req, fingerprint)) in new {
+        for (id, (req, fingerprint, due)) in new {
             self.due
                 .entry(req.route.clone())
                 .or_default()
-                .insert((now, id.clone()));
+                .insert((due, id.clone()));
             self.records.insert(
                 id.clone(),
                 Record {
@@ -56,7 +55,7 @@ impl Rows {
                         attempt: 0,
                         failure: None,
                     },
-                    due: Some(now),
+                    due: Some(due),
                     token: None,
                 },
             );
@@ -146,7 +145,7 @@ impl MemoryJobs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn enqueue(&self, batch: &[Pending]) -> Result<()> {
+    pub(super) fn enqueue(&self, batch: Batch<'_>) -> Result<()> {
         let mut rows = self.lock();
         let now = rows.now();
         rows.insert(batch, now)
@@ -184,17 +183,20 @@ impl MemoryJobs {
         rows.owns(claim, rows.now())
     }
 
-    pub(super) fn settle(&self, claim: &Claim, outcome: &Settlement<'_>) -> Result<bool> {
+    pub(super) fn settle(&self, claim: &Claim, outcome: Commit<'_>) -> Result<bool> {
         let mut rows = self.lock();
         let now = rows.now();
         if !rows.owns(claim, now) {
             return Ok(false);
         }
-        if let Settlement::Success(children) = outcome {
-            rows.insert(children, now)?;
-        }
-        let (state, reason, delay) = outcome.decision(claim);
-        rows.finish(&claim.request.id, now, state, reason, delay);
+        rows.insert(outcome.children, now)?;
+        rows.finish(
+            &claim.request.id,
+            now,
+            outcome.state,
+            outcome.reason,
+            outcome.delay,
+        );
         Ok(true)
     }
 
