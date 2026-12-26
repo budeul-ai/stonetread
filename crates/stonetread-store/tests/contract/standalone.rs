@@ -451,3 +451,43 @@ pub async fn standalone_retention_respects_the_cutoff_and_reserves_the_root(h: &
         ErrorCode::ThreadDeleted
     );
 }
+
+pub async fn parity_standalone_purge_marks_the_head_and_preserves_the_cutoff(h: &Harness) {
+    let request = standalone("same", said("input", "work"));
+    let scope = request.scope.clone();
+    let root = request.run_id.clone();
+    let run = h
+        .store
+        .request_run(request, &quiet)
+        .await
+        .unwrap()
+        .run
+        .run_ref();
+    let StartOutcome::Started(row) = h.store.start_run(&run, start_by(POD_1)).await.unwrap() else {
+        panic!("expected start")
+    };
+    let finished = Writer::of(&row)
+        .finish(&*h.store, finish(RunStatus::Succeeded))
+        .await
+        .run
+        .finished_at
+        .unwrap();
+    let head = async || {
+        h.second
+            .thread_heads(std::slice::from_ref(&scope))
+            .await
+            .unwrap()
+            .remove(0)
+    };
+    assert!(!h.store.purge_standalone(&root, finished, 1).await.unwrap());
+    assert_eq!(head().await.deleted_at, None);
+    let cutoff = finished + time::Duration::NANOSECOND;
+    assert!(h.store.purge_standalone(&root, cutoff, 1).await.unwrap());
+    let at = head()
+        .await
+        .deleted_at
+        .expect("a purged standalone scope has a tombstone");
+    while h.store.purge_standalone(&root, cutoff, 1).await.unwrap() {}
+    assert_eq!(head().await.deleted_at, Some(at));
+    assert!(h.store.run(&run).await.unwrap().is_none());
+}

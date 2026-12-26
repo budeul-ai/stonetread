@@ -9,9 +9,10 @@ use stonetread_core::{
     StoredMessage, SubagentResult, ThreadInput, ThreadNews, ToolCallStatus,
 };
 
-use super::tx::{Tx, later};
+use super::tx::Tx;
 use super::{MysqlStore, Res};
 use crate::checks::WaitCheck;
+use crate::rules::later;
 use crate::rules::{
     Answering, Taken, answered_call, check_subagent_result, judge_answer, no_subagent_call,
     question_message, refuse_client_result, remembered, result_answer, result_id_taken,

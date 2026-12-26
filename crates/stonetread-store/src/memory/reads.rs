@@ -47,8 +47,10 @@ pub(super) fn conversation(world: &World, scope: &ExecutionScope) -> Result<Stor
 }
 
 pub(super) fn thread_heads(world: &World, thread_ids: &[ExecutionScope]) -> Vec<ThreadHead> {
+    let mut seen = std::collections::HashSet::new();
     thread_ids
         .iter()
+        .filter(|scope| thread_ids.len() == 1 || seen.insert(*scope))
         .filter_map(|scope| world.scopes.get(scope))
         .map(|thread| {
             let record = &thread.rows;
@@ -57,7 +59,7 @@ pub(super) fn thread_heads(world: &World, thread_ids: &[ExecutionScope]) -> Vec<
                 last_event_seq: record.last_event_seq,
                 last_pruned_event_seq: record.last_pruned_event_seq,
                 running_run: record.running_run.clone(),
-                deleted_at: record.conversation.as_ref().and_then(|row| row.deleted_at),
+                deleted_at: record.deleted_at,
             }
         })
         .collect()
@@ -235,8 +237,7 @@ pub(super) fn delegated_questions(
     if world
         .scopes
         .get(&parent)
-        .and_then(|entry| entry.rows.conversation.as_ref())
-        .is_none_or(|row| row.deleted_at.is_some())
+        .is_none_or(|entry| entry.rows.deleted_at.is_some())
     {
         return Vec::new();
     }
@@ -244,7 +245,7 @@ pub(super) fn delegated_questions(
         .scopes
         .values()
         .filter(|entry| {
-            entry.rows.parent.as_ref() == Some(&parent) && !entry.rows.standalone_purged
+            entry.rows.parent.as_ref() == Some(&parent) && entry.rows.deleted_at.is_none()
         })
         .flat_map(|entry| &entry.rows.questions)
         .map(|row| &row.question)
@@ -370,12 +371,12 @@ pub(super) fn event_page(
 
 /// Newest first. A list of threads is a scope: an empty one matches nothing.
 pub(super) fn run_summaries(world: &World, query: &RunSummaryQuery) -> Vec<RunSummary> {
-    let mut found: Vec<(u64, RunSummary)> = Vec::new();
+    let mut found: Vec<(u64, &RunSummary)> = Vec::new();
     for (scope, thread) in &world.scopes {
         let Some(thread_id) = scope.conversation_id() else {
             continue;
         };
-        if thread.rows.conversation.is_none() {
+        if thread.rows.deleted_at.is_some() {
             continue;
         }
         if let Some(threads) = &query.threads
@@ -389,7 +390,7 @@ pub(super) fn run_summaries(world: &World, query: &RunSummaryQuery) -> Vec<RunSu
                 && query.agent.as_ref().is_none_or(|agent| run.agent == *agent)
                 && let Some(summary) = &run.summary
             {
-                found.push((row.order, summary.clone()));
+                found.push((row.order, summary));
             }
         }
     }
@@ -397,7 +398,7 @@ pub(super) fn run_summaries(world: &World, query: &RunSummaryQuery) -> Vec<RunSu
     found
         .into_iter()
         .take(limit(query.limit))
-        .map(|(_, summary)| summary)
+        .map(|(_, summary)| summary.clone())
         .collect()
 }
 

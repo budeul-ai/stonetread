@@ -727,3 +727,50 @@ pub async fn rd1_a_toolset_call_reads_back_with_its_toolset(h: &Harness) {
             .all(|call| call.account_owner.is_none())
     );
 }
+
+pub async fn parity_deleted_summaries_are_filtered_before_limit(h: &Harness) {
+    three_summaries(h).await;
+    h.store
+        .archive_thread(&thread("t-2"), &quiet)
+        .await
+        .unwrap();
+    h.store.delete_thread(&thread("t-3"), &quiet).await.unwrap();
+    // The summary row still exists until a purge removes the run.
+    assert!(super::build::run(h, "t-3", "r-1").await.summary.is_some());
+    let query = RunSummaryQuery::new().limit(1);
+    let latest = h.second.run_summaries(&query).await.unwrap();
+    assert_eq!(summary_threads(&latest), ["t-2"]);
+    let deleted = RunSummaryQuery::new().threads(["t-3"]);
+    none(&h.second.run_summaries(&deleted).await.unwrap());
+    purge_all(h, "t-3", 1).await;
+    assert_eq!(h.store.run_summaries(&query).await.unwrap(), latest);
+}
+
+pub async fn parity_repeated_scopes_have_one_head_each(h: &Harness) {
+    super::build::queued(h, "known", "r", AGENT, Some(KIM)).await;
+    for n in [2, 1025] {
+        let mut scopes = vec![thread("known"); n];
+        scopes.push(thread("missing"));
+        let heads = h.second.thread_heads(&scopes).await.unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].scope, thread("known"));
+    }
+}
+
+pub async fn parity_created_before_preserves_submicrosecond_cutoffs(h: &Harness) {
+    let run = super::build::queued(h, "known", "r", AGENT, Some(KIM)).await;
+    for query in [
+        RunQuery::new("known"),
+        RunQuery::new("known").highest_input_first().limit(1),
+    ] {
+        for (nanos, count) in [(-1, 0), (0, 0), (1, 1), (999, 1), (1000, 1)] {
+            let before = run.created_at + time::Duration::nanoseconds(nanos);
+            let rows = h
+                .second
+                .runs(&query.clone().created_before(before))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), count, "offset {nanos}ns");
+        }
+    }
+}

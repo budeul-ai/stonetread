@@ -8,8 +8,9 @@ use stonetread_core::{
 use time::UtcDateTime;
 
 use super::rows::{self, GRANT_COLUMNS};
-use super::tx::{clock, later};
+use super::tx::clock;
 use super::{MysqlStore, Res};
+use crate::rules::later;
 
 /// A remembered approval to write, in the schema's terms.
 pub(super) struct GrantPut<'a> {
