@@ -15,3 +15,12 @@
 중단 직전 사용한 커서, 저장된 이벤트 순번, 실제로 열린 메시지·도구 호출을 비교한다.
 [JS 테스트 안내](../../crates/stonetread-agui/tests/js/README.md)에 HTTP 시나리오별 결과와 단일 시나리오 실행법이 있다.
 [검증 명령](testing.md)의 MySQL 설정이 없으면 DB 테스트가 생략될 수 있다.
+
+[서브에이전트 구독 테스트](../../crates/stonetread-agui/tests/subagents.rs)가 MySQL에서만 시간 초과로 끝나면
+자식 실행이 멈춘 시점, 각 도구 결과가 저장된 시점, 마지막 구독이 닫힌 시점을 나눠 본다.
+테스트가 자식을 멈춰 두고 다른 화면의 재접속을 확인하는 동안에는 구독이 열려 있어야 한다.
+성공 경로에서는 이벤트를 계속 읽으면서 `RunHandle::wait()`로 후속 실행의 성공을 확인한다.
+엔진 단계별로 최대 20초를 기다리고, 실행이 완료된 뒤 구독이 5초 안에 닫히는지 확인한다.
+병렬 실행에서만 느려지면 같은 전용 DB에서
+`cargo test --locked -p stonetread-agui --test subagents -- --test-threads=1`과 병렬 실행을 비교한다.
+엔진의 `flush_interval`은 취소 요청 조회 주기이기도 하므로 대기 중인 실행이 많으면 이 조회 횟수도 함께 확인한다.

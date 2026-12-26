@@ -75,9 +75,8 @@ pub(crate) struct Head {
     pub deleted: bool,
     /// The tailer has been held at a gap above the pruned point for `GAP_WAIT`.
     pub stuck: bool,
-    /// The idle probe: the cycle that judged the thread, and whether it was idle with
-    /// every event up to `last_event_seq` read. Judged only while someone waits for it.
-    pub idle: Option<(u64, bool)>,
+    /// Cycle of a positive idle probe confirmed at exactly `last_event_seq`.
+    pub idle_cycle: Option<u64>,
 }
 
 /// One event of the log as the tailer keeps it: the stored payload once, as the compact text that
@@ -238,8 +237,7 @@ struct Followed {
     /// The thread was deleted and the events after `known` were purged before the tailer read
     /// them: what it read is all there is. It is not read again.
     gone: bool,
-    /// How many subscriptions wait for the idle probe.
-    idle_waiters: usize,
+    idle: IdleWaiters,
 }
 
 struct Inner {
@@ -332,6 +330,10 @@ impl EventTailer {
         !self.inner.closed.is_cancelled()
     }
 
+    pub(crate) async fn stopped(&self) {
+        self.inner.closed.cancelled().await;
+    }
+
     /// This process just wrote events of the thread: poll it at once (output.md "같은 pod의
     /// 구독자는 방금 쓴 묶음을 바로 받는다").
     pub fn wake(&self, thread_id: &ExecutionScope) {
@@ -339,7 +341,11 @@ impl EventTailer {
             let mut threads = self.inner.threads();
             threads
                 .get_mut(thread_id)
-                .map(|followed| followed.woken = true)
+                .map(|followed| {
+                    // A local run request can change activity without appending an event.
+                    followed.idle.pending = None;
+                    followed.woken = true;
+                })
                 .is_some()
         };
         if followed {
@@ -382,12 +388,7 @@ impl EventTailer {
         let inner = &self.inner;
         let jobs = plan(inner, &HashSet::new()).await;
         futures::stream::iter(jobs)
-            .map(|job| read_job(inner.store.clone(), job))
-            .buffer_unordered(TAIL_CONCURRENCY)
-            .for_each(|read| {
-                take_in(inner, read);
-                std::future::ready(())
-            })
+            .for_each_concurrent(TAIL_CONCURRENCY, |job| job.run(inner))
             .await;
     }
 
@@ -453,7 +454,7 @@ impl EventTailer {
                 check: Check::Waiting,
                 gap: None,
                 gone: false,
-                idle_waiters: 0,
+                idle: IdleWaiters::default(),
             },
         );
         Ok(self.follow_handle(thread_id, receiver, reads_events))
@@ -486,7 +487,7 @@ impl EventTailer {
         let mut threads = self.inner.threads();
         if let Some(followed) = threads.get_mut(thread_id) {
             if idle_waiter {
-                followed.idle_waiters = followed.idle_waiters.saturating_sub(1);
+                followed.idle.count = followed.idle.count.saturating_sub(1);
             }
             if reader {
                 followed.readers = followed.readers.saturating_sub(1);
@@ -507,7 +508,7 @@ fn head_of(head: ThreadHead) -> Head {
         running_run: head.running_run,
         deleted: head.deleted_at.is_some(),
         stuck: false,
-        idle: None,
+        idle_cycle: None,
     }
 }
 
@@ -526,7 +527,7 @@ async fn seed(
 }
 
 /// A read in flight in the loop: its thread, and the read's task.
-type InFlight = BoxFuture<'static, (ExecutionScope, std::result::Result<Read, JoinError>)>;
+type InFlight = BoxFuture<'static, (ExecutionScope, std::result::Result<(), JoinError>)>;
 
 /// The background loop: a cycle every `flush_interval` or on a wake; the moved threads' reads run
 /// as their own tasks, at most `TAIL_CONCURRENCY` at once, the others queued and started as reads
@@ -535,15 +536,16 @@ type InFlight = BoxFuture<'static, (ExecutionScope, std::result::Result<Read, Jo
 async fn poll_loop(inner: Arc<Inner>) {
     let mut reads: FuturesUnordered<InFlight> = FuturesUnordered::new();
     let mut busy: HashMap<ExecutionScope, AbortHandle> = HashMap::new();
-    let mut queued: VecDeque<Job> = VecDeque::new();
+    let mut queued: VecDeque<Work> = VecDeque::new();
     let mut next_cycle = Instant::now() + inner.settings.flush_interval;
     loop {
         // Start queued reads while there is room.
         while busy.len() < TAIL_CONCURRENCY
             && let Some(job) = queued.pop_front()
         {
-            let thread_id = job.thread_id.clone();
-            let task = tokio::spawn(read_job(inner.store.clone(), job));
+            let thread_id = job.thread_id().clone();
+            let worker = Arc::clone(&inner);
+            let task = tokio::spawn(async move { job.run(&worker).await });
             busy.insert(thread_id.clone(), task.abort_handle());
             reads.push(async move { (thread_id, task.await) }.boxed());
         }
@@ -551,14 +553,17 @@ async fn poll_loop(inner: Arc<Inner>) {
             () = inner.closed.cancelled() => break,
             Some((thread_id, read)) = reads.next(), if !reads.is_empty() => {
                 busy.remove(&thread_id);
-                match read {
-                    Ok(read) => take_in(&inner, read),
-                    Err(error) => {
-                        tracing::error!(thread = %thread_id, %error, "a tailer read failed; the thread is read again next cycle");
-                        if let Some(followed) = inner.threads().get_mut(&thread_id) {
-                            followed.woken = true;
-                        }
+                if let Err(error) = read {
+                    tracing::error!(thread = %thread_id, %error, "a tailer read failed; the thread is read again next cycle");
+                    if let Some(followed) = inner.threads().get_mut(&thread_id) {
+                        followed.woken = true;
                     }
+                } else if inner.threads().get(&thread_id).is_some_and(|followed| {
+                    followed.woken && followed.gap.is_none() && followed.retry.is_none()
+                }) {
+                    // A wake while queued or busy may already have been consumed by
+                    // a cycle that skipped this thread. It is eligible again now.
+                    inner.wake.notify_one();
                 }
                 continue;
             }
@@ -566,7 +571,7 @@ async fn poll_loop(inner: Arc<Inner>) {
             () = inner.wake.notified() => {}
         }
         let mut in_flight: HashSet<ExecutionScope> = busy.keys().cloned().collect();
-        in_flight.extend(queued.iter().map(|job| job.thread_id.clone()));
+        in_flight.extend(queued.iter().map(|job| job.thread_id().clone()));
         let jobs = tokio::select! {
             () = inner.closed.cancelled() => break,
             jobs = plan(&inner, &in_flight) => jobs,
@@ -580,8 +585,30 @@ async fn poll_loop(inner: Arc<Inner>) {
     }
 }
 
-/// What a cycle decided to read for one thread.
-struct Job {
+/// Both kinds of store work use the same per-thread exclusion and concurrency limit.
+enum Work {
+    Events(EventQuery),
+    Idle(ExecutionScope, IdleProbe),
+}
+
+impl Work {
+    fn thread_id(&self) -> &ExecutionScope {
+        match self {
+            Self::Events(job) => &job.thread_id,
+            Self::Idle(thread, _) => thread,
+        }
+    }
+
+    async fn run(self, inner: &Inner) {
+        match self {
+            Self::Events(job) => take_in(inner, read_events(&inner.store, job).await),
+            Self::Idle(thread, probe) => probe.run(inner, &thread).await,
+        }
+    }
+}
+
+/// One contiguous range to fetch for a conversation.
+struct EventQuery {
     thread_id: ExecutionScope,
     /// The last event already read.
     known: u64,
@@ -591,62 +618,85 @@ struct Job {
     seed_needed: bool,
 }
 
-struct Due {
-    thread_id: ExecutionScope,
-    known: u64,
-    seed_needed: bool,
-    probe: bool,
-    /// Some subscription reads the thread's events.
-    read: bool,
+impl Followed {
+    fn due(&self, now: Instant, idle_poll: Duration) -> bool {
+        if self.gone || self.retry.is_some_and(|(at, _)| now < at) {
+            return false;
+        }
+        let head = self.head.borrow();
+        self.woken
+            || head.running_run.is_some()
+            || self.idle.needs_probe(&head)
+            || self
+                .last_polled
+                .is_none_or(|at| now.duration_since(at) >= idle_poll)
+    }
+
+    /// Choose work using the current followers, including any who joined while the
+    /// batched query was in flight. Reading new events takes priority over closing.
+    fn plan(
+        &mut self,
+        thread_id: ExecutionScope,
+        mut head: Head,
+        now: Instant,
+        cycle: u64,
+    ) -> Option<Work> {
+        let pending = self.idle.pending.take();
+        if head.last_event_seq > self.known {
+            if self.readers > 0 {
+                return Some(Work::Events(EventQuery {
+                    thread_id,
+                    known: self.known,
+                    head,
+                    seed_needed: self.check.waiting(),
+                }));
+            }
+            // Only watches follow it: the head is all they need.
+            self.known = head.last_event_seq;
+            self.recent.clear();
+            self.check = Check::Waiting;
+        }
+        self.last_polled = Some(now);
+        if !head.deleted && head.running_run.is_none() {
+            head.idle_cycle = pending
+                .filter(|probe| probe.seq == head.last_event_seq)
+                .map(|probe| probe.cycle);
+        }
+        publish(self, &head);
+        if head.last_event_seq == self.known && self.idle.needs_probe(&head) {
+            return Some(Work::Idle(
+                thread_id,
+                IdleProbe {
+                    cycle,
+                    seq: self.known,
+                },
+            ));
+        }
+        None
+    }
 }
 
-/// One cycle's planning: the due threads' heads in one read, after the idle probe of the threads
-/// whose subscribers wait for it. A thread that did not move is published at once;
+/// Read all due heads in one batch. This also confirms completed idle probes.
+/// A thread that did not move is published at once;
 /// the moved ones are returned to be read (output.md "자기에게 붙은 구독자가 보는 thread들의 순번을 한
 /// 번의 조회로 확인하고, 움직인 thread의 새 이벤트만 읽는다").
-async fn plan(inner: &Inner, in_flight: &HashSet<ExecutionScope>) -> Vec<Job> {
+async fn plan(inner: &Inner, in_flight: &HashSet<ExecutionScope>) -> Vec<Work> {
     let cycle = inner.cycles.fetch_add(1, Ordering::SeqCst) + 1;
     let now = Instant::now();
-    let due: Vec<Due> = {
-        let mut threads = inner.threads();
-        threads
-            .iter_mut()
-            .filter(|(thread_id, followed)| {
-                !in_flight.contains(*thread_id)
-                    && !followed.gone
-                    && followed.retry.is_none_or(|(at, _)| now >= at)
-            })
-            .filter_map(|(thread_id, followed)| {
-                let head = followed.head.borrow();
-                let probe =
-                    followed.idle_waiters > 0 && head.running_run.is_none() && !head.deleted;
-                let due = followed.woken
-                    || head.running_run.is_some()
-                    || probe
-                    || followed
-                        .last_polled
-                        .is_none_or(|at| now.duration_since(at) >= inner.settings.idle_poll);
-                drop(head);
-                due.then(|| {
-                    followed.woken = false;
-                    Due {
-                        thread_id: thread_id.clone(),
-                        known: followed.known,
-                        seed_needed: followed.check.waiting(),
-                        probe,
-                        read: followed.readers > 0,
-                    }
-                })
-            })
-            .collect()
-    };
-    if due.is_empty() {
+    let ids: Vec<ExecutionScope> = inner
+        .threads()
+        .iter_mut()
+        .filter(|(id, followed)| {
+            !in_flight.contains(*id) && followed.due(now, inner.settings.idle_poll)
+        })
+        .map(|(id, followed)| {
+            followed.woken = false;
+            id.clone()
+        })
+        .collect();
+    if ids.is_empty() {
         return Vec::new();
     }
-    // The idle probe comes before the heads: a write between the two moves the head, so an idle
-    // verdict with an unchanged head means nothing was written since the probe.
-    let probes = probe_idle(inner, &due).await;
-    let ids: Vec<ExecutionScope> = due.iter().map(|due| due.thread_id.clone()).collect();
     let heads = match inner.store.thread_heads(&ids).await {
         Ok(heads) => heads,
         Err(error) => {
@@ -664,59 +714,59 @@ async fn plan(inner: &Inner, in_flight: &HashSet<ExecutionScope>) -> Vec<Job> {
         .into_iter()
         .map(|head| (head.scope.clone(), head_of(head)))
         .collect();
-    let mut jobs = Vec::new();
     let mut threads = inner.threads();
-    for due in due {
-        // A thread the store does not know keeps the head (0, 0, none): it can be followed
-        // before its first event (core RD4).
-        let mut head = heads.remove(&due.thread_id).unwrap_or_default();
-        head.idle = probes.get(&due.thread_id).map(|idle| (cycle, *idle));
-        if head.last_event_seq > due.known && due.read {
-            jobs.push(Job {
-                thread_id: due.thread_id,
-                known: due.known,
-                head,
-                seed_needed: due.seed_needed,
-            });
-        } else if let Some(followed) = threads.get_mut(&due.thread_id) {
-            followed.last_polled = Some(now);
-            if followed.readers == 0 && head.last_event_seq > followed.known {
-                // Only watches follow it: the head is all they need.
-                followed.known = head.last_event_seq;
-                followed.recent.clear();
-                followed.check = Check::Waiting;
-            }
-            publish(followed, &head);
-        }
-    }
-    jobs
-}
-
-/// The idle verdict of each due thread whose subscribers wait for one: one `thread_activity`
-/// read per thread, at most `TAIL_CONCURRENCY` at once.
-async fn probe_idle(inner: &Inner, due: &[Due]) -> HashMap<ExecutionScope, bool> {
-    let probing: Vec<ExecutionScope> = due
-        .iter()
-        .filter(|due| due.probe)
-        .map(|due| due.thread_id.clone())
-        .collect();
-    futures::stream::iter(probing)
-        .map(|thread_id| async move {
-            let activity = inner.store.thread_activity(&thread_id).await;
-            (thread_id, activity)
-        })
-        .buffer_unordered(TAIL_CONCURRENCY)
-        .filter_map(|(thread_id, activity)| async move {
-            match activity {
-                Ok(activity) => Some((thread_id, activity.is_idle())),
-                Err(error) => {
-                    tracing::warn!(thread = %thread_id, %error, "the idle probe failed; it is tried again next cycle");
-                    None
-                }
-            }
+    ids.into_iter()
+        .filter_map(|id| {
+            // An unknown thread can be followed before its first event (core RD4).
+            let head = heads.remove(&id).unwrap_or_default();
+            threads.get_mut(&id)?.plan(id, head, now, cycle)
         })
         .collect()
-        .await
+}
+
+/// Share checks across subscribers. A new waiter must get a newer check
+/// even if the preceding one was positive at the very same sequence.
+#[derive(Default)]
+struct IdleWaiters {
+    count: usize,
+    since: u64,
+    /// A positive result remains provisional until the next batched head read.
+    pending: Option<IdleProbe>,
+}
+
+impl IdleWaiters {
+    fn needs_probe(&self, head: &Head) -> bool {
+        self.count > 0
+            && !head.deleted
+            && head.running_run.is_none()
+            && head.idle_cycle.is_none_or(|cycle| cycle <= self.since)
+    }
+}
+
+struct IdleProbe {
+    cycle: u64,
+    seq: u64,
+}
+
+impl IdleProbe {
+    async fn run(self, inner: &Inner, thread: &ExecutionScope) {
+        match inner.store.thread_activity(thread).await {
+            Ok(activity) if activity.is_idle() => {
+                if let Some(followed) = inner.threads().get_mut(thread)
+                    && followed.idle.count > 0
+                    && followed.known == self.seq
+                    && !followed.woken
+                {
+                    followed.idle.pending = Some(self);
+                    followed.woken = true;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%thread, %error, "the idle probe failed; it is tried again next cycle");
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -728,14 +778,14 @@ enum ReadState {
 
 /// What one job read: each event as kept, and decoded once for the check.
 struct Read {
-    job: Job,
+    job: EventQuery,
     events: Vec<(Arc<Logged>, Option<Event>)>,
     state: ReadState,
     seed: Option<Vec<ag_ui::Message>>,
 }
 
-async fn read_job(store: SubscriptionReads, mut job: Job) -> Read {
-    let (events, state) = read_new(&store, &job).await;
+async fn read_events(store: &SubscriptionReads, mut job: EventQuery) -> Read {
+    let (events, state) = read_new(store, &job).await;
     if state == ReadState::Complete && !job.head.deleted && holed(&job, &events) {
         // Events missing below the head are a hole only when the thread is still there: another
         // process may have deleted it and purged them since its head was read.
@@ -756,7 +806,7 @@ async fn read_job(store: SubscriptionReads, mut job: Job) -> Read {
             .iter()
             .any(|(_, event)| matches!(event, Some(Event::RunStarted(_))))
     {
-        match seed(&store, &job.thread_id).await {
+        match seed(store, &job.thread_id).await {
             Ok(seed) => Some(seed),
             Err(error) => {
                 tracing::warn!(thread = %job.thread_id, %error, "the check's seed could not be read; it starts at a later RUN_STARTED");
@@ -776,7 +826,7 @@ async fn read_job(store: SubscriptionReads, mut job: Job) -> Read {
 
 /// Whether a complete read left events below the head missing: a jump in the sequence, or an end
 /// short of the head, that pruning does not explain.
-fn holed(job: &Job, events: &[(Arc<Logged>, Option<Event>)]) -> bool {
+fn holed(job: &EventQuery, events: &[(Arc<Logged>, Option<Event>)]) -> bool {
     if job.head.last_pruned_event_seq >= job.head.last_event_seq {
         return false;
     }
@@ -794,7 +844,7 @@ fn holed(job: &Job, events: &[(Arc<Logged>, Option<Event>)]) -> bool {
 /// some are left for the next cycle.
 async fn read_new(
     store: &SubscriptionReads,
-    job: &Job,
+    job: &EventQuery,
 ) -> (Vec<(Arc<Logged>, Option<Event>)>, ReadState) {
     let mut read = Vec::new();
     let mut after = job.known;
@@ -912,11 +962,8 @@ fn take_in(inner: &Inner, read: Read) {
         }
         None => followed.gap = None,
     }
-    if read.state != ReadState::Complete {
+    if read.state != ReadState::Complete || followed.idle.needs_probe(&read.job.head) {
         followed.woken = true;
-        if gap.is_none() && read.state == ReadState::MorePages {
-            inner.wake.notify_one();
-        }
     }
     publish(followed, &read.job.head);
 }
@@ -933,10 +980,9 @@ fn publish(followed: &mut Followed, store: &Head) {
         running_run: store.running_run.clone(),
         deleted: store.deleted && (followed.gone || followed.known >= store.last_event_seq),
         stuck,
-        // Idle only when every event up to the store's head is read.
-        idle: store
-            .idle
-            .map(|(cycle, idle)| (cycle, idle && followed.known >= store.last_event_seq)),
+        idle_cycle: store
+            .idle_cycle
+            .filter(|_| followed.known == store.last_event_seq),
     };
     followed.head.send_if_modified(|current| {
         if *current == published {
@@ -978,15 +1024,20 @@ impl Follow {
         }
     }
 
-    /// Asks the tailer to judge the thread idle every cycle from now on; returns the
-    /// cycle count when this follower began to wait: only a verdict of a later cycle counts.
+    /// Register once. Only a probe started in a later cycle can close this follower.
     pub(crate) fn want_idle(&mut self) -> u64 {
         if let Some(since) = self.idle_since {
             return since;
         }
         let since = self.tailer.cycles();
         if let Some(followed) = self.tailer.inner.threads().get_mut(&self.thread_id) {
-            followed.idle_waiters += 1;
+            // A later subscriber needs a fresh probe, but unlike a write it must
+            // not invalidate the one already in flight for earlier subscribers.
+            if followed.idle.count == 0 {
+                followed.woken = true;
+            }
+            followed.idle.count += 1;
+            followed.idle.since = followed.idle.since.max(since);
         }
         self.idle_since = Some(since);
         self.tailer.inner.wake.notify_one();

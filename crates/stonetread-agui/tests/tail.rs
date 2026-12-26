@@ -157,6 +157,37 @@ async fn g5_a_wake_delivers_without_waiting_for_a_poll() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_local_write_during_an_event_read_is_delivered_without_a_timer() {
+    let log = Log::new();
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let flush = Duration::from_secs(3600);
+    let tailer = EventTailer::start(Arc::clone(&store), TailerSettings::new(flush));
+    let subscriptions = Subscriptions::new(store, tailer.clone(), flush);
+    let woken = log.on(Arc::new(Waking::new(
+        Arc::clone(&log.store),
+        tailer.clone(),
+    )));
+    let mut stream = subscriptions
+        .subscribe(&log.thread, Subscribe::beginning())
+        .await
+        .unwrap();
+    probe.hold_events(log.thread.clone());
+    woken.person("u1", "first", "user:1").await;
+    // The paused clock advances only when the tailer is waiting again.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(probe.calls("events"), 1);
+    woken.person("u2", "second", "user:1").await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(probe.calls("events"), 1, "only one read per conversation");
+    probe.release_events();
+    let frames = until(&mut stream, log.head().await).await;
+    assert_eq!(frames.len(), 4);
+    assert_eq!(probe.calls("events"), 2);
+    tailer.close().await;
+}
+
 /// Each kind of write the engine makes through `Waking` reaches a subscriber on the same pod
 /// with no poll due: the loop sleeps an hour between cycles, so only a wake polls.
 async fn g5_every_write_that_appends_events_wakes_the_tailer(backend: Backend) {
@@ -587,6 +618,24 @@ async fn g13_watch_yields_each_thread_that_moved(backend: Backend) {
     let error = watch.next().await.unwrap().unwrap_err();
     assert_eq!(error.code(), stonetread_core::ErrorCode::ShutDown);
     assert!(watch.next().await.is_none());
+}
+
+#[tokio::test]
+async fn watches_report_shutdown_when_the_tailer_stops() {
+    let log = Log::new();
+    let (tailer, subscriptions) = subscriptions(&log.store);
+    let mut empty = subscriptions.watch(vec![]).await.unwrap();
+    let mut active = subscriptions.watch(vec![log.thread.clone()]).await.unwrap();
+    tailer.close().await;
+    for watch in [&mut empty, &mut active] {
+        let std::task::Poll::Ready(Some(Err(error))) = futures::poll!(Box::pin(watch.next()))
+        else {
+            panic!("a watch cannot make progress after the tailer has stopped");
+        };
+        assert_eq!(error.code(), ErrorCode::ShutDown);
+        assert!(watch.next().await.is_none());
+    }
+    assert!(matches!(subscriptions.watch(vec![]).await, Err(e) if e.code() == ErrorCode::ShutDown));
 }
 
 /// Which of the two entry points a racing reader calls.

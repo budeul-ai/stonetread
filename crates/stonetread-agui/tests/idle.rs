@@ -4,10 +4,13 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use stonetread_agui::{EventTailer, Frame, Subscription, Subscriptions};
-use stonetread_core::{RunRef, RunStatus, RunsOn, Subscribe};
+use stonetread_agui::{EventTailer, Frame, Subscription, Subscriptions, Waking};
+use stonetread_core::{RunRef, RunStatus, RunsOn, Store, Subscribe};
+use support::engines::Hold;
+use support::probe::Probe;
 use support::{
     Backend, Log, approval, call, calling, check, events, fast_subscriptions, text, to_end,
 };
@@ -136,6 +139,146 @@ async fn b24_until_idle_waits_until_observers_were_tried(backend: Backend) {
     assert_eq!(frames.len(), 4, "the catch-up, then the end");
 }
 
+async fn idle_verdict_does_not_cover_a_run_committed_during_the_probe(backend: Backend) {
+    let log = backend.log().await;
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let (tailer, subscriptions) = support::subscriptions(&store);
+    let mut sub = subscriptions
+        .subscribe(&log.thread, Subscribe::after(0).until_idle())
+        .await
+        .unwrap();
+    assert!(futures::poll!(Box::pin(sub.next())).is_pending());
+    let other = log.clone();
+    probe.after_activity(Box::new(move || {
+        Box::pin(async move {
+            finished_with_an_observer(&other).await;
+        })
+    }));
+    tailer.tick().await;
+    let head = log.head().await;
+    assert!(head > 0);
+    // Poll immediately after each tick. A later probe could hide a premature close.
+    let mut received = Vec::new();
+    for _ in 0..4 {
+        while let std::task::Poll::Ready(next) = futures::poll!(Box::pin(sub.next())) {
+            received.push(next.expect("the new run still has an observer").unwrap());
+        }
+        if received.last().is_some_and(|frame| frame.seq == Some(head)) {
+            break;
+        }
+        tailer.tick().await;
+    }
+    assert_eq!(received.last().unwrap().seq, Some(head));
+    check(&[], &events(&received), false);
+    log.store
+        .observer_delivered(&RunRef::new(&log.thread, "r1"), "obs")
+        .await
+        .unwrap();
+    settle(&tailer).await;
+    assert_eq!(to_end(&mut sub).await, []);
+}
+
+#[tokio::test]
+async fn a_local_run_request_can_invalidate_idle_without_appending_an_event() {
+    let log = Log::new();
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let (tailer, subscriptions) = support::subscriptions(&store);
+    let mut sub = subscriptions
+        .subscribe(&log.thread, Subscribe::after(0).until_idle())
+        .await
+        .unwrap();
+    assert!(futures::poll!(Box::pin(sub.next())).is_pending());
+    let writer = log.on(Arc::new(Waking::new(
+        Arc::clone(&log.store),
+        tailer.clone(),
+    )));
+    probe.after_activity(Box::new(move || {
+        Box::pin(async move {
+            writer.request("r1", "assistant", None).await;
+        })
+    }));
+    tailer.tick().await;
+    assert_eq!(log.head().await, 0);
+    assert!(
+        log.store
+            .thread_activity(&log.thread)
+            .await
+            .unwrap()
+            .startable
+    );
+    tailer.tick().await;
+    assert!(futures::poll!(Box::pin(sub.next())).is_pending());
+    let run = log.start_queued("r1", "assistant").await;
+    log.finish(run, RunStatus::Succeeded, vec![]).await;
+    settle(&tailer).await;
+    assert_eq!(runs_in(&to_end(&mut sub).await), ["r1"]);
+}
+
+#[tokio::test]
+async fn a_late_subscriber_needs_a_fresh_idle_check_at_the_same_position() {
+    let log = Log::new();
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let (tailer, subscriptions) = support::subscriptions(&store);
+    let subscribe = || subscriptions.subscribe(&log.thread, Subscribe::after(0).until_idle());
+    let mut first = subscribe().await.unwrap();
+    let mut late = subscribe().await.unwrap();
+    assert!(futures::poll!(Box::pin(first.next())).is_pending());
+    let hold = Hold::new();
+    let blocked = hold.clone();
+    probe.after_activity(Box::new(move || {
+        Box::pin(async move { blocked.wait().await })
+    }));
+    let checking = tailer.tick();
+    tokio::pin!(checking);
+    assert!(futures::poll!(checking.as_mut()).is_pending());
+    assert_eq!(probe.calls("thread_activity"), 1);
+    // The late reader must neither inherit nor invalidate the first reader's probe.
+    assert!(futures::poll!(Box::pin(late.next())).is_pending());
+    hold.release();
+    checking.await;
+    tailer.tick().await;
+    assert_eq!(to_end(&mut first).await.len(), 2);
+    assert!(futures::poll!(Box::pin(late.next())).is_pending());
+    tailer.tick().await;
+    assert_eq!(to_end(&mut late).await.len(), 2);
+    assert_eq!(probe.calls("thread_activity"), 2);
+}
+
+#[tokio::test]
+async fn a_blocked_idle_probe_does_not_stall_another_conversation() {
+    let log = Log::new();
+    let other = log.thread("other");
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let (tailer, subscriptions) = fast_subscriptions(&store);
+    let mut stalled = subscriptions
+        .subscribe(&log.thread, Subscribe::after(0).until_idle())
+        .await
+        .unwrap();
+    let hold = Hold::new();
+    let blocked = hold.clone();
+    probe.after_activity(Box::new(move || {
+        Box::pin(async move { blocked.wait().await })
+    }));
+    assert!(futures::poll!(Box::pin(stalled.next())).is_pending());
+    hold.entered().await;
+    let mut live = subscriptions
+        .subscribe(&other.thread, Subscribe::after(0).until_idle())
+        .await
+        .unwrap();
+    other.person("u1", "hello", "user:1").await;
+    tailer.wake(&other.thread);
+    let frames = to_end(&mut live).await;
+    assert_eq!(frames.last().unwrap().seq, Some(other.head().await));
+    assert!(futures::poll!(Box::pin(stalled.next())).is_pending());
+    hold.release();
+    to_end(&mut stalled).await;
+    tailer.close().await;
+}
+
 async fn b25_until_idle_does_not_wait_for_a_failing_observer(backend: Backend) {
     let log = backend.log().await;
     let run = finished_with_an_observer(&log).await;
@@ -221,6 +364,7 @@ async fn b29_until_idle_is_judged_when_first_polled(backend: Backend) {
 }
 
 on_both_stores!(
+    idle_verdict_does_not_cover_a_run_committed_during_the_probe,
     b23_until_idle_waits_for_a_queued_run_that_can_start,
     b24_until_idle_waits_until_observers_were_tried,
     b25_until_idle_does_not_wait_for_a_failing_observer,
