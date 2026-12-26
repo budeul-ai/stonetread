@@ -501,14 +501,14 @@ async fn definitions_upgrade_from_nine_and_resume_interrupted_ddl() {
         .pool()
         .execute(
             "DROP TABLE st_agent_revisions; DROP TABLE st_agents;
-        DELETE FROM st_migrations WHERE version=10;
+        DELETE FROM st_migrations WHERE version>=10;
         INSERT INTO st_execution_scopes(id,scope_key) VALUES(82,'survives')",
         )
         .await
         .unwrap();
     store.migrate().await.unwrap();
     store.pool().execute("INSERT INTO st_agents(agent_key,revision,spec,updated_at) VALUES('kept',7,JSON_OBJECT(),UTC_TIMESTAMP(6));
-        DROP TABLE st_agent_revisions; UPDATE st_migrations SET success=FALSE WHERE version=10").await.unwrap();
+        DROP TABLE st_agent_revisions; DELETE FROM st_migrations WHERE version>10; UPDATE st_migrations SET success=FALSE WHERE version=10").await.unwrap();
     store.migrate().await.unwrap();
     store.migrate().await.unwrap();
     let row: (u64, bool, i64) = sqlx::query_as(
@@ -520,4 +520,35 @@ async fn definitions_upgrade_from_nine_and_resume_interrupted_ddl() {
     .await
     .unwrap();
     assert_eq!(row, (7, true, 0));
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn jobs_upgrade_resumes_without_losing_admitted_work() {
+    let Some(db) = TestDatabase::create("st_jobs_upgrade").await else {
+        return;
+    };
+    let store = db.store();
+    store
+        .pool()
+        .execute("DROP TABLE st_jobs; DELETE FROM st_migrations WHERE version=11")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.pool().execute("INSERT INTO st_jobs (id,route,fingerprint,payload,depth,max_attempts,timeout_ms,state,due_at)
+         VALUES ('job','handler',UNHEX(SHA2('event',256)),'event',0,3,30000,'queued',UTC_TIMESTAMP(6));
+         UPDATE st_migrations SET success=FALSE WHERE version=11").await.unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let row: (bool, Vec<u8>) = sqlx::query_as(
+        "SELECT success,payload FROM st_migrations CROSS JOIN st_jobs
+          WHERE version=11 AND id='job' AND state='queued'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(row, (true, b"event".to_vec()));
 }
