@@ -55,6 +55,10 @@
 | 현재 사용자에게 보이는 도구 질문 조회 | `questions_for(&thread, &user)` | `questions_for(thread, by=user)` |
 | 해당 Task와 하위 Task의 질문 대기 | `task.wait_for_questions(&user)` | `task.wait_for_questions(by=user)` |
 | 요청자가 [도구 호출별 효과·상태·사유](delegated-approvals.md#outcomes) 조회 | `task.tool_outcomes(&user)` | `task.tool_outcomes(by=user)` |
+| [실행 관계](delegated-approvals.md#result-references) 조회 | `run.relations()` | `run.relations()` |
+| 원래 실행의 호출 상태 조회 | `run.tool_call(&id)` | `run.tool_call(id)` |
+| 승인된 범위에서 저장된 원문 대조 | `task.tool_result(&user, &entry)`, `run.tool_result(&id, Some(&user))` | `task.tool_result(entry, by=user)`, `run.tool_result(id, by=user)` |
+| 저장한 판본만 다시 읽기 | `pointer.resolve(&run, Some(&user))` | `pointer.resolve(run, by=user)` |
 | 작업과 그 하위 작업 중지 | `task.cancel()` | `task.cancel()` |
 | [독립 작업 간 의존·중단 판단](task-and-run.md#task-graph) | `TaskGraph::new(nodes)?.plan(states, limit)?` | `TaskGraph(nodes).plan(states, max_active=limit)` |
 | 요청자별 작업 목록 구독 | `watch_tasks(&thread, &user)` | `watch_tasks(thread, by=user)` |

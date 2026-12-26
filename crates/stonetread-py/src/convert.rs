@@ -1042,7 +1042,8 @@ pub(crate) fn string(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
     )
 }
 
-/// For the test helper and AG-UI projection only. Answers never take an origin from Python.
+/// Also used for result selection, where the engine rechecks the actual task.
+/// Answers never take an origin from Python.
 pub(crate) fn origin_from_py(obj: &Bound<'_, PyAny>) -> PyResult<CallOrigin> {
     let field = |name| attr(obj, name, "CallOrigin");
     let mut origin = CallOrigin::default();

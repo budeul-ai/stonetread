@@ -10,6 +10,7 @@ pub use inputs::{TaskEvent, TaskInputKey, TaskInputReceipt, TaskInputStatus};
 mod observation;
 pub use observation::TaskInputObservation;
 mod outcomes;
+pub(crate) use outcomes::reason_for;
 pub use outcomes::{TaskToolOutcome, ToolOutcomeReason};
 mod commands;
 mod conversation;

@@ -71,7 +71,8 @@ pub mod jobs;
 #[cfg(feature = "mysql")]
 pub use jobs::MysqlJobs;
 pub use jobs::{
-    JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs, MemoryJobs,
+    JobBackend, JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs,
+    MemoryJobs,
 };
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -163,6 +164,7 @@ pub use stonetread_core::{
 };
 pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus};
+pub use stonetread_engine::{RunRelations, RunToolOutcome, ToolResultRef, VerifiedToolResult};
 pub use stonetread_engine::{
     TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
 };

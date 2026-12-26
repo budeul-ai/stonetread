@@ -8,7 +8,9 @@ mod testing;
 
 use std::time::Duration;
 use stonetread_store::ClockOffset;
-use stonetread_store::jobs::{JobPoll, JobState, JobStore, MemoryJobs, Pending, Settlement};
+use stonetread_store::jobs::{
+    Claim, JobBackend, JobPoll, JobState, JobStore, MemoryJobs, Pending, Settlement,
+};
 
 fn request(id: char) -> Pending {
     Pending {
@@ -21,11 +23,31 @@ fn request(id: char) -> Pending {
     }
 }
 
-async fn assert_unpublished(store: &JobStore, req: &Pending) {
+async fn assert_unpublished(store: &dyn JobBackend, req: &Pending) {
     assert!(store.status(&req.route, &req.id).await.unwrap().is_none());
 }
 
+#[test]
+fn public_attempt_rules_match_the_built_in_stores() {
+    let req = request('p');
+    assert_eq!(req.lease_time(), Duration::from_secs(6));
+    let first = Claim::next(req.clone(), 0).unwrap();
+    let last = Claim::next(req.clone(), first.attempt).unwrap();
+    assert_ne!(first.token, last.token);
+    assert!(Claim::next(req, last.attempt).is_none());
+    assert_eq!(
+        Settlement::Retry("busy").decision(&first),
+        (JobState::Queued, Some("busy"), Some(Duration::from_secs(1)))
+    );
+    assert_eq!(
+        Settlement::Retry("busy").decision(&last),
+        (JobState::Failed, Some("busy"), None)
+    );
+}
+
 async fn shared(first: JobStore, second: JobStore) {
+    let first: &dyn JobBackend = &first;
+    let second: &dyn JobBackend = &second;
     first.check().await.unwrap();
     let one = request('a');
     let child = request('b');
@@ -44,7 +66,7 @@ async fn shared(first: JobStore, second: JobStore) {
             .await
             .is_err()
     );
-    assert_unpublished(&second, &child).await;
+    assert_unpublished(second, &child).await;
     assert!(second.claim(&["unused".into()]).await.unwrap().is_none());
     let (a, b) = tokio::join!(first.claim(&route), second.claim(&route));
     let mut winners = [a.unwrap(), b.unwrap()].into_iter().flatten();
@@ -75,7 +97,7 @@ async fn shared(first: JobStore, second: JobStore) {
             .await
             .unwrap()
     );
-    assert_unpublished(&second, &child).await;
+    assert_unpublished(second, &child).await;
     assert_eq!(first.prune(&one.route, Duration::ZERO, 1).await.unwrap(), 0);
     assert!(
         second

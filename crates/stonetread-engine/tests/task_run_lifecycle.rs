@@ -269,3 +269,258 @@ async fn task_wait_does_not_reread_completed_roots_when_visibility_check_fails()
     assert_eq!(reader.store.count("team"), 1);
     assert_eq!(reader.store.count("thread_heads"), 2);
 }
+
+fn lookup_parts(model: &ScriptedProvider) -> Parts {
+    use stonetread_core::{Tool, ToolEffect, ToolError};
+    let tool = Tool::builder("lookup")
+        .effect(ToolEffect::ReadOnly)
+        .description("Look up an item")
+        .function(|_, _| async { Ok::<_, ToolError>("private item") })
+        .open();
+    Parts::new(model).agent(
+        agent_own("desk")
+            .collaboration(Collaboration::new())
+            .tool(tool)
+            .build()
+            .unwrap(),
+    )
+}
+
+// A background task's private journal remains physically present while the
+// parent is being purged. Both the contents and relationship graph are private.
+async fn task_result_and_relationships_recheck_the_parent_at_return(backend: Backend) {
+    let model = ScriptedProvider::new().script(
+        "desk",
+        [Reply::call("lookup", json!({})), Reply::text("done")],
+    );
+    let Some(h) = Harness::agents_on(backend, 2, lookup_parts(&model)).await else {
+        return;
+    };
+    let scope = thread("parent");
+    let t = scope.validate_conversation().unwrap();
+    let by = person("reader");
+    let task = h
+        .a()
+        .engine
+        .start_task(t, "desk".into(), &by, "hold", "find")
+        .await
+        .unwrap();
+    assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
+    let call = task.tool_outcomes(&by).await.unwrap().remove(0);
+    let pointer = task
+        .tool_result(&by, &call)
+        .await
+        .unwrap()
+        .unwrap()
+        .reference;
+    let run = h.a().engine.run_handle(&pointer.run).await.unwrap();
+    h.b().engine.archive_thread(&scope).await.unwrap();
+    assert!(pointer.resolve(&run, Some(&by)).await.unwrap().is_some());
+    assert_eq!(
+        run.relations()
+            .await
+            .unwrap()
+            .ancestors(&run.run_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    h.a().store.forget();
+    assert!(task.tool_result(&person("other"), &call).await.is_err());
+    assert!(pointer.resolve(&run, Some(&person("other"))).await.is_err());
+    assert_eq!(h.a().store.count("messages"), 0);
+    h.a().store.fault_next("thread_heads", Fault::Before);
+    assert_eq!(
+        task.tool_result(&by, &call).await.unwrap_err().code(),
+        ErrorCode::StoreFailed
+    );
+    assert_eq!(h.a().store.count("messages"), 0);
+
+    let response = Hold::new();
+    let graph = Hold::new();
+    h.a()
+        .store
+        .fault_later("messages", 1, Fault::HoldReply(response.clone()));
+    h.a()
+        .store
+        .fault_next("runs", Fault::HoldReply(graph.clone()));
+    let read = {
+        let task = task.clone();
+        let call = call.clone();
+        let by = by.clone();
+        tokio::spawn(async move { task.tool_result(&by, &call).await })
+    };
+    let links = {
+        let run = run.clone();
+        tokio::spawn(async move { run.relations().await })
+    };
+    tokio::time::timeout(PATIENCE, async {
+        response.entered().await;
+        graph.entered().await;
+    })
+    .await
+    .unwrap();
+    h.b().store.fault_next("purge_thread", Fault::Before);
+    assert_eq!(
+        h.b().engine.delete_thread(&scope).await.unwrap_err().code(),
+        ErrorCode::StoreFailed
+    );
+    response.release();
+    graph.release();
+    deleted(read.await.unwrap());
+    deleted(links.await.unwrap());
+    deleted(task.tool_outcomes(&by).await);
+    deleted(run.tool_call(&call.tool_call_id).await);
+    deleted(pointer.resolve(&run, Some(&by)).await);
+    h.b().engine.delete_thread(&scope).await.unwrap();
+    assert!(
+        run.relations().await.is_err(),
+        "a purged private handle cannot describe a new, empty graph"
+    );
+    model.assert_done();
+}
+both!(task_result_and_relationships_recheck_the_parent_at_return);
+
+async fn named_deletion_during_lookup_keeps_an_unrelated_standalone_run(backend: Backend) {
+    use stonetread_core::RunRequest;
+    let model = ScriptedProvider::new().script(
+        "desk",
+        [
+            Reply::call("lookup", json!({})),
+            Reply::text("first"),
+            Reply::call("lookup", json!({})),
+            Reply::text("second"),
+        ],
+    );
+    let Some(h) = Harness::agents_on(backend, 2, lookup_parts(&model)).await else {
+        return;
+    };
+    let scope = thread("shared-id");
+    let by = person("reader");
+    let named = h
+        .a()
+        .engine
+        .run(
+            ask(&scope, "desk")
+                .run_id("named")
+                .requested_by(by.clone())
+                .message(said("reader", "read")),
+        )
+        .await
+        .unwrap();
+    named.wait().await.unwrap();
+    let own = h
+        .a()
+        .engine
+        .run(
+            RunRequest::threadless("desk")
+                .run_id("shared-id")
+                .requested_by(by.clone())
+                .message(said("reader", "read")),
+        )
+        .await
+        .unwrap();
+    own.wait().await.unwrap();
+    let id = h.calls(&scope).await.remove(0).tool_call_id;
+    let independent = h.calls(&own.scope).await.remove(0).tool_call_id;
+    let held = Hold::new();
+    h.a()
+        .store
+        .fault_next("messages", Fault::HoldReply(held.clone()));
+    let reader = {
+        let by = by.clone();
+        tokio::spawn(async move { named.tool_result(&id, Some(&by)).await })
+    };
+    tokio::time::timeout(PATIENCE, held.entered())
+        .await
+        .unwrap();
+    h.b().engine.delete_thread(&scope).await.unwrap();
+    held.release();
+    deleted(reader.await.unwrap());
+    assert!(
+        own.tool_result(&independent, Some(&by))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let links = own.relations().await.unwrap();
+    assert_eq!(links.ancestors(&own.run_id).unwrap(), [own.run_id]);
+    model.assert_done();
+}
+both!(named_deletion_during_lookup_keeps_an_unrelated_standalone_run);
+
+async fn subagent_tool_metadata_follows_its_conversation_during_purge(backend: Backend) {
+    use stonetread_core::Subagent;
+    let model = ScriptedProvider::new()
+        .script(
+            "counter",
+            [
+                Reply::call("delegate_task", json!({"agent":"desk","task":"Find"})),
+                Reply::text("Done"),
+            ],
+        )
+        .script(
+            "desk",
+            [Reply::call("lookup", json!({})), Reply::text("Found")],
+        );
+    let parts = lookup_parts(&model).agent(
+        agent_own("counter")
+            .subagent(Subagent::new("desk").description("Find"))
+            .build()
+            .unwrap(),
+    );
+    let Some(h) = Harness::agents_on(backend, 2, parts).await else {
+        return;
+    };
+    let scope = thread("request");
+    let by = person("reader");
+    ran(
+        &h,
+        ask(&scope, "counter")
+            .requested_by(by.clone())
+            .message(said("reader", "Find")),
+    )
+    .await;
+    let id = h
+        .questions(&scope)
+        .await
+        .into_iter()
+        .find_map(|q| q.body.subagent)
+        .unwrap()
+        .run_id;
+    let run = h
+        .a()
+        .engine
+        .run_handle(&RunRef::threadless(id))
+        .await
+        .unwrap();
+    let call = h.calls(&run.scope).await.remove(0).tool_call_id;
+    h.b().engine.archive_thread(&scope).await.unwrap();
+    assert!(run.tool_result(&call, Some(&by)).await.unwrap().is_some());
+    let held = Hold::new();
+    h.a()
+        .store
+        .fault_next("tool_calls", Fault::HoldReply(held.clone()));
+    let reader = tokio::spawn(async move { run.tool_call(&call).await });
+    tokio::time::timeout(PATIENCE, held.entered())
+        .await
+        .unwrap();
+    h.b().engine.delete_thread(&scope).await.unwrap();
+    held.release();
+    deleted(reader.await.unwrap());
+    model.assert_done();
+}
+both!(subagent_tool_metadata_follows_its_conversation_during_purge);
+
+#[tokio::test]
+async fn outcomes_report_parent_deletion_between_authorization_and_journal_read() {
+    let (h, task, _) = completed_task().await;
+    let journal = h.b().store.hold_next("task_journal");
+    let outcomes = tokio::spawn(async move { task.tool_outcomes(&person("sam")).await });
+    tokio::time::timeout(PATIENCE, journal.entered())
+        .await
+        .unwrap();
+    h.a().engine.delete_thread(&thread("room")).await.unwrap();
+    journal.release();
+    deleted(outcomes.await.unwrap());
+}

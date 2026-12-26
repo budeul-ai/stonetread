@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use stonetread_core::{ClockOffset, Result, RunId};
+use stonetread_core::{ClockOffset, Result};
 
 use super::{Claim, JobPoll, JobState, JobStatus, Pending, Settlement, conflict};
 
@@ -167,21 +167,16 @@ impl MemoryJobs {
         }
         let id = id.clone();
         let row = &rows.records[&id];
-        if row.status.attempt >= row.request.max_attempts {
+        let Some(claim) = Claim::next(row.request.clone(), row.status.attempt) else {
             rows.finish(&id, now, JobState::Failed, Some("lease_expired"), None);
             return JobPoll::Expired;
-        }
-        let deadline = now + row.request.lease_time();
+        };
+        let deadline = now + claim.request.lease_time();
         let row = rows.reschedule(&id, Some(deadline));
-        row.status.attempt += 1;
+        row.status.attempt = claim.attempt;
         row.status.state = JobState::Running;
-        let token = RunId::generate().to_string();
-        row.token = Some(token.clone());
-        JobPoll::Claimed(Claim {
-            request: row.request.clone(),
-            token,
-            attempt: row.status.attempt,
-        })
+        row.token = Some(claim.token.clone());
+        JobPoll::Claimed(claim)
     }
 
     pub(super) fn owns(&self, claim: &Claim) -> bool {

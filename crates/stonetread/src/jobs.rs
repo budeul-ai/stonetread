@@ -32,13 +32,15 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{any::TypeId, collections::BTreeMap, sync::Arc, time::Duration};
 use stonetread_core::{DataMap, Error, Result};
-use stonetread_store::jobs::Pending;
 
 pub use crate::job;
 pub use attempt::JobContext;
 #[cfg(feature = "mysql")]
 pub use stonetread_store::MysqlJobs;
-pub use stonetread_store::jobs::{JobState, JobStatus, JobStore, MemoryJobs};
+pub use stonetread_store::jobs::{
+    Claim, JobBackend, JobPoll, JobState, JobStatus, JobStore, MemoryJobs, Pending, Settlement,
+    StoreFuture, conflict,
+};
 pub use worker::JobQueue;
 
 const MAX_HANDLERS: usize = 64;
@@ -216,6 +218,13 @@ impl Jobs {
 
     /// Validate registrations and start workers. Apply MySQL migrations before starting.
     pub async fn start(self, store: impl Into<JobStore>) -> Result<JobQueue> {
+        let store: JobStore = store.into();
+        self.start_with_backend(Arc::new(store)).await
+    }
+
+    /// Start the same workers on an application-supplied [`JobBackend`].
+    /// A shared instance can serve multiple worker groups and queue names.
+    pub async fn start_with_backend(self, store: Arc<dyn JobBackend>) -> Result<JobQueue> {
         if self.handlers.is_empty()
             || self.handlers.len() > MAX_HANDLERS
             || !(1..=256).contains(&self.concurrency)
@@ -251,13 +260,7 @@ impl Jobs {
             registry.routes.push(route.clone());
             registry.by_route.insert(route, job);
         }
-        JobQueue::start(
-            Arc::new(registry),
-            store.into(),
-            self.concurrency,
-            self.poll,
-        )
-        .await
+        JobQueue::start(Arc::new(registry), store, self.concurrency, self.poll).await
     }
 }
 
