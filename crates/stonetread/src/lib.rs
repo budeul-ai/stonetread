@@ -68,6 +68,7 @@ pub use stonetread_agui::a2ui;
 pub mod artifact;
 pub mod callbacks;
 pub mod jobs;
+pub mod memory;
 #[cfg(feature = "mysql")]
 pub use jobs::MysqlJobs;
 pub use jobs::{
