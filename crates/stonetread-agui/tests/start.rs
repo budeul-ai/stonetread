@@ -1068,6 +1068,52 @@ async fn reconnect_joins_if_pruning_overtakes_its_first_read() {
     );
 }
 
+#[tokio::test]
+async fn reconnect_at_the_head_sees_a_new_message_pruned_during_registration() {
+    let log = Log::new();
+    one_finished_run(&log).await;
+    let head = log.head().await;
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let pod = pod(&store);
+    probe.hold_events(log.thread.clone());
+    let start = pod.subscribe(&log, Subscribe::after(head));
+    tokio::pin!(start);
+    assert!(futures::poll!(start.as_mut()).is_pending());
+    assert_eq!(probe.calls("events"), 1);
+    log.person("u2", "again", "user:1").await;
+    let pruned = log.prune().await;
+    assert!(pruned > head);
+    probe.release_events();
+    let mut stream = start.await;
+    assert_eq!(probe.calls("conversation"), 1);
+    let frames = until(&mut stream, pruned).await;
+    assert_eq!(digest(&snapshot_of(&frames))["u2"], "user:again");
+    check(&[], &events(&frames), false);
+}
+
+async fn join_recovers_when_the_running_run_finishes_and_is_pruned(backend: Backend) {
+    let log = backend.log().await;
+    log.person("u1", "hello", "user:1").await;
+    let run = log.start("r1", "assistant").await;
+    let probe = Probe::new(Arc::clone(&log.store));
+    let store: Arc<dyn Store> = probe.clone();
+    let other = log.clone();
+    probe.after_conversation(Box::new(move || {
+        async move {
+            other.finish(run, RunStatus::Succeeded, vec![]).await;
+            other.person("u2", "again", "user:1").await;
+            assert_eq!(other.prune().await, other.head().await);
+        }
+        .boxed()
+    }));
+    let pod = pod(&store);
+    let mut stream = pod.subscribe(&log, Subscribe::join()).await;
+    let frames = until(&mut stream, log.head().await).await;
+    assert_eq!(digest(&snapshot_of(&frames))["u2"], "user:again");
+    check(&[], &events(&frames), false);
+}
+
 async fn b20_after_n_beyond_the_head_becomes_join(backend: Backend) {
     let log = backend.log().await;
     one_finished_run(&log).await;
@@ -1413,6 +1459,7 @@ on_both_stores!(
     b17_after_n_of_a_run_that_later_failed_replays_up_to_n,
     b18_after_n_whose_run_lost_its_run_started_becomes_join,
     b19_after_n_below_the_pruned_position_becomes_join,
+    join_recovers_when_the_running_run_finishes_and_is_pruned,
     b20_after_n_beyond_the_head_becomes_join,
     b21_beginning_skips_to_the_first_kept_run_started,
     b22_a_subscription_to_an_unknown_thread_waits_for_its_first_event,

@@ -435,29 +435,32 @@ async fn open_interrupts(
 
 /// `join`: the catch-up for `H`, and delivery from `H + 1`.
 async fn join(store: &SubscriptionReads, thread_id: &ExecutionScope) -> Result<(CatchUp, u64)> {
-    let (stored, position) = read_stored(store, thread_id).await?;
-    let head = position.head;
-    let Some(running) = &position.running else {
-        return Ok((
-            projection::join_idle(thread_id.validate_conversation()?, head, &stored),
-            head,
-        ));
-    };
-    let run = RunRef::new(thread_id.clone(), running.clone());
-    let first = store.run(&run).await?.and_then(|run| run.first_event_seq);
-    let Some(first) = first else {
-        // `start_run` always sets it (M-8): a missing run or `None` is a store fault.
-        tracing::error!(thread = %thread_id, run = %running, "the running run has no first event; the catch-up is made as for an idle thread");
-        return Ok((
-            projection::join_idle(thread_id.validate_conversation()?, head, &stored),
-            head,
-        ));
-    };
-    // A running run's events are never pruned (core E1).
-    let events = decoded(store, thread_id, first.saturating_sub(1), head).await?;
-    let catch_up =
-        projection::join_running(thread_id.validate_conversation()?, head, &stored, &events);
-    Ok((catch_up, head))
+    let thread = thread_id.validate_conversation()?;
+    // A run can finish and lose its log between the snapshot and replay.
+    // Rebuild once, without mixing messages from different positions.
+    for _ in 0..2 {
+        let (stored, position) = read_stored(store, thread_id).await?;
+        let head = position.head;
+        if let Some(running) = position.running {
+            let run = RunRef::new(thread_id, &running);
+            if let Some(first) = store.run(&run).await?.and_then(|run| run.first_event_seq) {
+                let Some(events) = decoded(store, thread_id, first.saturating_sub(1), head).await?
+                else {
+                    continue;
+                };
+                return Ok((
+                    projection::join_running(thread, head, &stored, &events),
+                    head,
+                ));
+            }
+            // `start_run` always sets it (M-8): a missing run or `None` is a store fault.
+            tracing::error!(thread = %thread_id, run = %running, "the running run has no first event; the catch-up is made as for an idle thread");
+        }
+        return Ok((projection::join_idle(thread, head, &stored), head));
+    }
+    Err(Error::store(format!(
+        "thread `{thread_id}`: both join snapshots were pruned during replay"
+    )))
 }
 
 /// `after(n)` with `P <= n <= H`: `Some` catch-up (possibly empty), or `None` when it becomes a
@@ -474,7 +477,7 @@ async fn after(
         .await?;
     // The first head read and this read are separate. A pruner can remove the cursor
     // and its successor between them. Build the same snapshot as for an older cursor.
-    if around.is_empty() && n < position.head && n < read_position(store, thread_id).await?.pruned {
+    if around.is_empty() && n < read_position(store, thread_id).await?.pruned {
         return Ok(None);
     }
     let at_n = around.iter().find(|event| event.seq == n);
@@ -509,17 +512,8 @@ async fn after(
     };
     match first {
         Some(first) if first > position.pruned => {
-            let events = match decoded(store, thread_id, first - 1, n).await {
-                Ok(range) => range,
-                Err(error) => {
-                    // The run may have been pruned while its replay was being paged in.
-                    if error.code() == ErrorCode::StoreFailed
-                        && first <= read_position(store, thread_id).await?.pruned
-                    {
-                        return Ok(None);
-                    }
-                    return Err(error);
-                }
+            let Some(events) = decoded(store, thread_id, first - 1, n).await? else {
+                return Ok(None);
             };
             // First without a seed: only a run that answers an earlier run's call needs the
             // conversation (J3, J6). That first refusal is not a failure.
@@ -612,14 +606,15 @@ async fn beginning(
     Ok(position.head)
 }
 
-/// Replay needs a contiguous range. Retry a gap once, since pruning may race a read.
+/// Replay needs a contiguous range. Retry a gap once. Only confirmed pruning
+/// returns `None`; malformed events and other store faults remain errors.
 /// Decode one byte-limited page at a time so the raw log is never held twice.
 async fn decoded(
     store: &SubscriptionReads,
     thread_id: &ExecutionScope,
     after: u64,
     through: u64,
-) -> Result<Vec<Event>> {
+) -> Result<Option<Vec<Event>>> {
     for _ in 0..2 {
         let mut events = Vec::new();
         let mut cursor = after;
@@ -646,8 +641,11 @@ async fn decoded(
             }
         }
         if cursor >= through {
-            return Ok(events);
+            return Ok(Some(events));
         }
+    }
+    if after < read_position(store, thread_id).await?.pruned {
+        return Ok(None);
     }
     Err(Error::store(format!(
         "thread `{thread_id}`: events {}..={through} are not all there",
