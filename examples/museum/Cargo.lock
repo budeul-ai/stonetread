@@ -1762,7 +1762,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stonetread"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "futures",
  "hex",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-agui"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "ag-ui",
  "async-stream",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-core"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "futures",
  "hex",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-engine"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "futures",
  "hex",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-macros"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-model-provider"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-stream",
  "futures",
@@ -1869,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-store"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "hex",
  "serde",
