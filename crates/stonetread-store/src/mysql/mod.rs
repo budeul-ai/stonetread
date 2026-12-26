@@ -17,6 +17,7 @@ pub(crate) mod jobs;
 mod migrations;
 mod own;
 mod reads;
+mod reconcile;
 mod request;
 mod retention;
 mod rows;
@@ -614,6 +615,28 @@ impl Store for MysqlStore {
                     self,
                     run,
                     expected,
+                    client_tool_timeout,
+                    plan,
+                ))
+            })
+            .await
+        })
+    }
+
+    fn reconcile_retry<'a>(
+        &'a self,
+        target: &'a stonetread_core::store::RetryTarget,
+        observation: &'a stonetread_core::store::ToolObservation,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, (bool, Option<RunRecord>)> {
+        Box::pin(async move {
+            crate::checks::retry_target(target, client_tool_timeout)?;
+            self.retry(|| {
+                Box::pin(reconcile::record(
+                    self,
+                    target,
+                    observation,
                     client_tool_timeout,
                     plan,
                 ))

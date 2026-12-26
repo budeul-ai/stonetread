@@ -92,6 +92,13 @@ macro_rules! forward_store_methods {
                 client_tool_timeout: ::std::time::Duration,
                 plan: $crate::EventPlan<'a>,
             ) -> $crate::StoreFuture<'a, (bool, Option<$crate::RunRecord>)>;
+            fn reconcile_retry<'a>(
+                &'a self,
+                target: &'a $crate::store::RetryTarget,
+                observation: &'a $crate::store::ToolObservation,
+                client_tool_timeout: ::std::time::Duration,
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, (bool, Option<$crate::RunRecord>)>;
             fn start_run<'a>(
                 &'a self,
                 run: &'a $crate::RunRef,

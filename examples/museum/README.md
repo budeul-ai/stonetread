@@ -21,3 +21,17 @@ cargo run --offline --locked --manifest-path examples/museum/Cargo.toml --exampl
 ~~~
 
 The example checks the actual issue log and prints `Only folio B was issued.`
+
+## Checking a return after a lost reply
+
+A librarian approves one folio return. The desk records it, then loses the reply. A new runtime opens the same private task while a retry is pending. The host uses `retry_target` to recover the original approval and checks the call ID, caller, loan, item and time of receipt against the circulation register. It submits the one matching entry with `reconcile_retry`. A local scripted provider reads the private observation and reports the current state. No retry is approved or sent.
+
+~~~sh
+cargo run --offline --locked --manifest-path examples/museum/Cargo.toml --example return_check
+~~~
+
+The example checks that the desk received one write, the original outcome remains unknown, `tool_result` is empty and `tool_observation` resolves the separate register entry. Only the final answer is published.
+
+> The register now shows folio F-18 returned on loan L-17 (R-1). The original reply was lost.
+
+The runtime and register share in-memory data across this local restart. A deployed host needs durable storage, current access checks and a reliable way to correlate the service record with the approved operation. If the evidence is missing or ambiguous, leave the retry pending for review.

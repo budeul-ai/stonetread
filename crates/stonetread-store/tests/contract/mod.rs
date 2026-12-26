@@ -37,6 +37,7 @@ pub mod limits;
 pub mod outbox_prune_delete;
 pub mod ownership;
 pub mod reads;
+pub mod reconcile;
 pub mod requests;
 pub mod run_writes;
 pub mod standalone;
@@ -381,6 +382,13 @@ macro_rules! contract_tests {
                 stopping_first_run_cancels_partial_reply_reservation,
                 cancellation_before_expiry_closes_the_client_wait,
                 partial_purge_keeps_the_plan_until_the_run_is_gone,
+            ],
+            reconcile: [
+                a_stale_target_never_selects_the_call_by_its_key_alone,
+                closed_or_overdue_waits_cannot_be_reconciled,
+                a_real_answer_and_an_observation_cannot_both_win,
+                observation_preserves_the_original_decision_and_sibling_waits,
+                lost_observation_reply_recovers_exactly_once_and_rolls_back_bad_news,
             ],
             stop: [
                 a_policy_withdrawal_preserves_siblings_and_the_client_clock,

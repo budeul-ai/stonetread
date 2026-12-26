@@ -446,14 +446,14 @@ pub(super) async fn start_tool_calls(
 /// running checks the grant is live, so a revoke committed just before stops it (storage.md
 /// "기억한 승인으로 실행할 때").
 async fn start_call(tx: &mut Tx, start: ToolCallStart, stopped: bool) -> Res<ToolCallStarted> {
-    let found: Option<(String, u8)> = sqlx::query_as(
-        "SELECT status, retries FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
+    let found: Option<(String, u8, Option<u64>)> = sqlx::query_as(
+        "SELECT status, retries, result_seq FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
     )
     .bind(tx.scope.id)
     .bind(start.tool_call_id.as_str())
     .fetch_optional(&mut *tx.conn)
     .await?;
-    let Some((status, retries)) = found else {
+    let Some((status, retries, result_seq)) = found else {
         // S2: the whole write fails.
         return Err(Error::new(
             ErrorCode::ToolCallNotFound,
@@ -479,7 +479,8 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart, stopped: bool) -> Res<Too
         return Ok(ToolCallStarted::WrongStatus(current));
     }
     let from_status = if start.retry {
-        matches!(current, ToolCallStatus::Unknown | ToolCallStatus::Approved)
+        current == ToolCallStatus::Approved
+            || current == ToolCallStatus::Unknown && result_seq.is_none()
     } else {
         match start.allowed_by {
             AllowedBy::Gate | AllowedBy::Grant => current == ToolCallStatus::Pending,

@@ -182,6 +182,7 @@ pub use stonetread_agui::{
 // The types the extension traits (`Store`, `Toolset`, `CustomSummary`,..) and a tool's test
 // name.
 pub use stonetread_core::forward_store_methods;
+pub use stonetread_core::store::{RetryTarget, ToolObservation, VerifiedToolObservation};
 pub use stonetread_core::{
     Activity, AgentSnapshot, AllowedBy, AnswerKind, Ask, BuiltinContextSource, CompactionInput,
     CompactionOutput, CustomCompactionPolicy, CustomSummaryPolicy, DataMap, GrantLookup,

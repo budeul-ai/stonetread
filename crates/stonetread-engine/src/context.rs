@@ -72,6 +72,12 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
             continue;
         }
         if !message.visible {
+            // A private result still belongs only to its original tool block.
+            // Replaying it as an extra user message would also expose it after
+            // filtering out the call or compacting that part of the history.
+            if message.role == Role::Tool && message.tool_call_id.is_some() {
+                continue;
+            }
             // Hidden messages for this agent (memory.md).
             messages.push(framework_message(
                 FrameworkMessage::HiddenMessage,

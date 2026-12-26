@@ -34,9 +34,11 @@
 //! database clock plus a shared [`ClockOffset`], so a test moves time instead of sleeping.
 
 mod queries;
+mod reconciliation;
 mod usage;
 
 pub use queries::{MessageQuery, QuestionQuery, RunQuery, ToolCallQuery};
+pub use reconciliation::{RetryTarget, ToolObservation, VerifiedToolObservation};
 pub use usage::{RunKind, RunUsage, TaskJournal, TaskUsage, ThreadUsage};
 
 use std::collections::BTreeMap;
@@ -1890,6 +1892,26 @@ pub trait Store: Send + Sync + 'static {
         Box::pin(async {
             Err(Error::invalid_argument(
                 "this store does not support withdrawing an approval",
+            ))
+        })
+    }
+
+    /// Record a host's independent observation for a pending retry. Atomically
+    /// fence the exact original approval, call, waiting run and its deadline.
+    /// Keep the call unknown, cancel only the retry without an answer, store a
+    /// private tool message, and reserve its continuation exactly once. Return
+    /// true also for an identical replay. Only a new observation has a wakeup.
+    /// Stores must opt in and arbitrate against stop, expiry and user answers.
+    fn reconcile_retry<'a>(
+        &'a self,
+        _target: &'a RetryTarget,
+        _observation: &'a ToolObservation,
+        _client_tool_timeout: Duration,
+        _plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, (bool, Option<RunRecord>)> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "this store cannot reconcile a pending retry",
             ))
         })
     }

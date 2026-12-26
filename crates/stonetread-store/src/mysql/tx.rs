@@ -1336,6 +1336,24 @@ impl Tx {
         Ok(())
     }
 
+    /// Read the originating call, which can predate the run asking a retry.
+    pub(super) async fn tool_call(
+        &mut self,
+        id: &stonetread_core::ToolCallId,
+    ) -> Res<Option<stonetread_core::ToolCallRecord>> {
+        let sql = format!(
+            "SELECT {} FROM st_tool_calls c JOIN st_execution_scopes t ON t.id = c.scope_id \
+             WHERE c.scope_id = ? AND c.tool_call_key = ?",
+            rows::CALL_COLUMNS
+        );
+        let data = sqlx::query(AssertSqlSafe(sql))
+            .bind(self.scope.id)
+            .bind(id.as_str())
+            .fetch_optional(&mut *self.conn)
+            .await?;
+        data.as_ref().map(rows::tool_call).transpose()
+    }
+
     /// S5, S6, S7 for one update, written by the run `writer`. Whether the call was changed.
     pub(super) async fn update_call(
         &mut self,

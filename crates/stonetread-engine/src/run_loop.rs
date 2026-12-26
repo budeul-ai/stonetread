@@ -39,6 +39,7 @@ pub(crate) struct LoopParts {
     pub(crate) resolver: Option<Arc<dyn AgentResolver>>,
     pub(crate) tool_only_resolver: bool,
     pub(crate) gate: Option<Arc<AppGateFn>>,
+    pub(crate) visibility: crate::questions::QuestionVisibility,
     pub(crate) require_declared_permissions: bool,
     pub(crate) data: DataMap,
     pub(crate) policy: ContextPolicy,

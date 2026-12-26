@@ -94,25 +94,7 @@ async fn resume_event(
     {
         return Ok(None);
     }
-    // A host can close a single approval without stopping its task. Read
-    // only these calls, once, and preserve the stored policy decision time.
-    let closed: Vec<_> = questions
-        .iter()
-        .filter(|q| q.status == QuestionStatus::Cancelled)
-        .filter_map(|q| q.tool_call_id.as_ref())
-        .collect();
-    let denied = if closed.is_empty() {
-        Vec::new()
-    } else {
-        store
-            .tool_calls(
-                &stonetread_core::ToolCallQuery::new(&run.scope)
-                    .run(&run.run_id)
-                    .ids(closed)
-                    .statuses([stonetread_core::ToolCallStatus::Denied]),
-            )
-            .await?
-    };
+    let denied = withdrawn_calls(store, run, &questions).await?;
     let mut stopped = false;
     let mut at = run.finished_at.map_or(now, millis);
     for question in &questions {
@@ -121,7 +103,15 @@ async fn resume_event(
             QuestionStatus::Expired => question.expires_at,
             QuestionStatus::Answered => question.answered_at,
             QuestionStatus::Cancelled => {
-                if let Some(call) = denied
+                if question.kind == stonetread_core::QuestionKind::Retry {
+                    // Keep the evidence reads off the common task-scheduling future.
+                    let observed = Box::pin(super::super::reconciliation::observed_at(
+                        store, run, question,
+                    ))
+                    .await?;
+                    stopped |= observed.is_none();
+                    observed
+                } else if let Some(call) = denied
                     .iter()
                     .find(|call| stonetread_core::store::approval_withdrawn(question, call))
                 {
@@ -161,6 +151,34 @@ async fn resume_event(
         id: job.view.id.clone(),
         change,
     }))
+}
+
+/// A host can close a single approval without stopping its task. Read
+/// only these calls, once, and preserve the stored policy decision time.
+async fn withdrawn_calls(
+    store: &StoreReads,
+    run: &RunRecord,
+    questions: &[stonetread_core::QuestionRecord],
+) -> Result<Vec<stonetread_core::ToolCallRecord>> {
+    let closed: Vec<_> = questions
+        .iter()
+        .filter(|q| {
+            q.status == QuestionStatus::Cancelled
+                && q.kind == stonetread_core::QuestionKind::Approval
+        })
+        .filter_map(|q| q.tool_call_id.as_ref())
+        .collect();
+    if closed.is_empty() {
+        return Ok(Vec::new());
+    }
+    store
+        .tool_calls(
+            &stonetread_core::ToolCallQuery::new(&run.scope)
+                .run(&run.run_id)
+                .ids(closed)
+                .statuses([stonetread_core::ToolCallStatus::Denied]),
+        )
+        .await
 }
 
 /// A reservation from this committed revision that was not a finished turn.
