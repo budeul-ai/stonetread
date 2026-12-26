@@ -1,14 +1,14 @@
 //! `ScriptedToolset`: a toolset for tests (api.md "테스트용"; skills-and-toolsets.md "`Toolset`
 //! trait": "`McpToolset`(8단계)과 `ScriptedToolset`(7단계)이 구현한다").
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use stonetread_core::{
-    Author, PermissionDecision, RunStart, ToolContext, Toolset, ToolsetCall, ToolsetCallError,
-    ToolsetListing, ToolsetOutput, ToolsetPolicy, ToolsetTool,
+    Author, PermissionDecision, RunStart, ToolContext, ToolEffect, Toolset, ToolsetCall,
+    ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetPolicy, ToolsetTool,
 };
 
 type ToolsetGateFn = dyn Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync;
@@ -27,6 +27,7 @@ pub struct ScriptedToolset {
     account_owner: Option<Author>,
     gate: Option<Arc<ToolsetGateFn>>,
     idempotent: HashSet<String>,
+    effects: BTreeMap<String, ToolEffect>,
     calls: Arc<Mutex<Vec<ToolsetCall>>>,
 }
 
@@ -53,6 +54,7 @@ impl ScriptedToolset {
             account_owner: None,
             gate: None,
             idempotent: HashSet::new(),
+            effects: BTreeMap::new(),
             calls: Arc::default(),
         }
     }
@@ -124,6 +126,13 @@ impl ScriptedToolset {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// Declare a tool's effect independently of its gate and retry policy.
+    #[must_use]
+    pub fn effect(mut self, name: impl Into<String>, effect: ToolEffect) -> Self {
+        self.effects.insert(name.into(), effect);
+        self
+    }
 }
 
 impl ScriptedToolset {
@@ -154,6 +163,7 @@ impl Toolset for ScriptedToolset {
     ) -> BoxFuture<'a, std::result::Result<ToolsetListing, ToolsetCallError>> {
         let tools = self.tools.iter().map(|tool| {
             tool.clone()
+                .effect(self.effects.get(tool.name()).copied().unwrap_or_default())
                 .idempotent(self.idempotent.contains(tool.name()))
         });
         Box::pin(futures::future::ready(Ok(ToolsetListing::new(tools))))
@@ -169,6 +179,15 @@ impl Toolset for ScriptedToolset {
     }
 
     fn check_policy(&self) -> stonetread_core::Result<()> {
+        if self
+            .effects
+            .keys()
+            .any(|name| !self.tools.iter().any(|tool| tool.name() == name))
+        {
+            return Err(stonetread_core::Error::invalid_argument(
+                "effect requires a listed tool",
+            ));
+        }
         if let Some(policy) = &self.policy {
             if self.gate.is_some() {
                 return Err(stonetread_core::Error::invalid_argument(
@@ -182,7 +201,12 @@ impl Toolset for ScriptedToolset {
 
     fn policy_fingerprint(&self) -> stonetread_core::Result<String> {
         let tools: Vec<_> = self.tools.iter().map(|t| t.name().to_owned()).collect();
-        ToolsetPolicy::fingerprint(self.declared_policy(), Some(&tools), &self.idempotent)
+        ToolsetPolicy::fingerprint_with_effects(
+            self.declared_policy(),
+            Some(&tools),
+            &self.idempotent,
+            &self.effects,
+        )
     }
 
     fn gate(&self, tool: &ToolsetTool, args: &Value, cx: &ToolContext) -> PermissionDecision {

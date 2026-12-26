@@ -1,0 +1,89 @@
+//! Effect declarations belong to the private run snapshot. Keep client and
+//! model schemas, remote listings and existing public snapshot literals intact.
+use super::{AgentSnapshot, ToolSpec, ToolsetTool, split_toolset_tool};
+use crate::{RunsOn, ToolEffect};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+impl AgentSnapshot {
+    /// Resolve a recorded name and execution location against the original
+    /// run. The toolset name is returned only for a matching listed member.
+    /// Client tools and undeclared effects are always unknown.
+    #[must_use]
+    pub fn tool_declaration(&self, name: &str, runs_on: RunsOn) -> (ToolEffect, Option<&str>) {
+        match runs_on {
+            RunsOn::Server => {
+                let effect = self
+                    .tools
+                    .iter()
+                    .find(|t| t.name == name)
+                    .map_or(ToolEffect::Unknown, |t| t.host_effect);
+                (effect, None)
+            }
+            RunsOn::Toolset => split_toolset_tool(name)
+                .and_then(|(set, bare)| {
+                    let listing = self
+                        .toolsets
+                        .iter()
+                        .find(|s| s.name == set && !s.unavailable)?;
+                    let tool = listing.tools.iter().find(|t| t.name() == bare)?;
+                    Some((tool.declared_effect(), Some(listing.name.as_str())))
+                })
+                .unwrap_or_default(),
+            RunsOn::Client => (ToolEffect::Unknown, None),
+        }
+    }
+}
+
+pub(super) trait Member {
+    fn effect(&self) -> ToolEffect;
+    fn restore(self, effect: ToolEffect) -> Self;
+}
+
+impl Member for ToolSpec {
+    fn effect(&self) -> ToolEffect {
+        self.host_effect
+    }
+    fn restore(mut self, effect: ToolEffect) -> Self {
+        self.host_effect = effect;
+        self
+    }
+}
+
+impl Member for ToolsetTool {
+    fn effect(&self) -> ToolEffect {
+        self.declared_effect()
+    }
+    fn restore(self, effect: ToolEffect) -> Self {
+        ToolsetTool::effect(self, effect)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry<T> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect: Option<ToolEffect>,
+    #[serde(flatten)]
+    tool: T,
+}
+
+pub(super) fn serialize<T: Member + Serialize, S: Serializer>(
+    items: &[T],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(items.iter().map(|tool| {
+        let effect = tool.effect();
+        Entry {
+            effect: (effect != ToolEffect::Unknown).then_some(effect),
+            tool,
+        }
+    }))
+}
+
+pub(super) fn deserialize<'de, T: Member + Deserialize<'de>, D: Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Vec::<Entry<T>>::deserialize(de)?
+        .into_iter()
+        .map(|entry| entry.tool.restore(entry.effect.unwrap_or_default()))
+        .collect())
+}

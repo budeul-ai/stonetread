@@ -125,6 +125,7 @@ from ._records import (
     ThreadUsage,
     WorkerStatus,
     ToolCall,
+    ToolEffect,
     Usage,
 )
 from ._runtime import SSE_HEADERS, ResponseStream, Runtime, Stream
@@ -244,6 +245,7 @@ __all__ = [
     "ToolCall",
     "ToolCallNotFoundError",
     "ToolContext",
+    "ToolEffect",
     "ToolError",
     "ToolEvent",
     "ToolNameConflictError",

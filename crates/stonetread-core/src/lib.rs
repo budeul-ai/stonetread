@@ -134,8 +134,8 @@ pub use store::{
 pub use store::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use tool::{
     AllowedBy, DELEGATE_TOOL_NAME, Data, DataMap, Input, IntoTool, RESERVED_TOOL_NAMES, RunsOn,
-    Tool, ToolBuilder, ToolCall, ToolCallStatus, ToolContext, ToolContextParts, ToolEvent,
-    ToolGroup, ToolHost, ToolMember, ToolOutput, ToolPreparation, ToolTarget, tools,
+    Tool, ToolBuilder, ToolCall, ToolCallStatus, ToolContext, ToolContextParts, ToolEffect,
+    ToolEvent, ToolGroup, ToolHost, ToolMember, ToolOutput, ToolPreparation, ToolTarget, tools,
 };
 pub use toolset::{
     ToolAnnotations, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput,

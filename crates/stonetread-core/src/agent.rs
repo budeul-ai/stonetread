@@ -24,6 +24,8 @@ use crate::skill::{Skill, SkillSnapshot};
 use crate::tool::{DELEGATE_TOOL_NAME, IntoTool, RESERVED_TOOL_NAMES, Tool, ToolGroup, ToolMember};
 use crate::toolset::{Toolset, ToolsetTool, check_toolset_name, split_toolset_tool};
 
+mod effects;
+
 /// How many steps a run may take unless the agent says otherwise (api.md's example).
 const DEFAULT_MAX_STEPS: u32 = 20;
 
@@ -936,6 +938,7 @@ pub struct AgentSnapshot {
     /// The agent's layers, then what context sources added.
     pub instructions: Vec<Instruction>,
     /// The server tools: name, description, schema.
+    #[serde(with = "effects")]
     pub tools: Vec<ToolSpec>,
     /// Public group metadata by registered local tool name. Older runs used flat tools.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -988,6 +991,7 @@ pub struct ToolsetSnapshot {
     /// The MCP revision agreed with the server.
     pub revision: Option<String>,
     /// The tools, with their names and schemas fixed for the run.
+    #[serde(with = "effects")]
     pub tools: Vec<ToolsetTool>,
     /// The list could not be read; the run started without the toolset.
     pub unavailable: bool,

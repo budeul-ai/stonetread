@@ -150,6 +150,8 @@ impl PyTaskHandle {
                             .set("run_id", call.run_id.as_str())?
                             .set("tool_call_id", call.tool_call_id.as_str())?
                             .set("tool", call.tool)?
+                            .set("effect", call.effect.as_str())?
+                            .set("toolset", call.toolset)?
                             .set("status", call.status.as_str())?
                             .set(
                                 "reason",

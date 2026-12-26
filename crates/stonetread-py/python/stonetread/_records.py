@@ -72,6 +72,7 @@ __all__ = [
     "WorkerStatus",
     "ToolCall",
     "ToolCallRequest",
+    "ToolEffect",
     "ToolHints",
     "ToolsetCall",
     "ToolsetTool",
@@ -85,6 +86,11 @@ RunsOn = Literal["server", "client", "toolset"]
 TaskStatus = Literal[
     "queued", "running", "waiting", "waiting_input", "completed", "cancelled", "expired", "failed",
 ]
+ToolEffect = Literal[
+    "read_only", "isolated_execution", "workspace_change", "external_change",
+    "operational_change", "unknown",
+]
+
 ToolCallStatus = Literal[
     "pending", "awaiting_approval", "awaiting_client", "approved", "running",
     "succeeded", "failed", "rejected", "denied", "cancelled", "expired", "unknown",
@@ -319,6 +325,8 @@ class TaskToolOutcome:
     tool: str
     status: ToolCallStatus
     reason: ToolOutcomeReason | None = None
+    effect: ToolEffect = "unknown"
+    toolset: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -783,6 +791,7 @@ class ToolsetTool:
     input_schema: Mapping[str, Any]
     hints: ToolHints = field(default_factory=ToolHints)
     is_idempotent: bool = False
+    effect: ToolEffect = "unknown"
 
 
 @dataclass(frozen=True, slots=True)

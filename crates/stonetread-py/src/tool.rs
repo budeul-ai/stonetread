@@ -17,6 +17,11 @@ use crate::bridge::{self, CALLER_LOOP, HomeLoop, Hook, type_name};
 use crate::convert::{self, Record};
 use crate::errors::{self, Failure};
 
+pub(crate) fn declared_effect(py: Python<'_>, value: &str) -> PyResult<stonetread::ToolEffect> {
+    stonetread::ToolEffect::parse(value)
+        .ok_or_else(|| errors::invalid_argument(py, "invalid tool effect"))
+}
+
 static LOG_FAILURE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static LOG_WRONG: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
@@ -736,7 +741,7 @@ impl PyTool {
     /// in a worker thread). `gate` is a plain `def (arguments: dict, ctx) -> PermissionDecision`, called at once
     /// before each call; it must not wait on anything.
     #[staticmethod]
-    #[pyo3(signature = (name, description, schema, f, *, gate=None, approval=ApprovalArg::Flag(false), open=false, idempotent=false, _fn=None, _before_app_gate=None))]
+    #[pyo3(signature = (name, description, schema, f, *, gate=None, approval=ApprovalArg::Flag(false), open=false, idempotent=false, effect="unknown", _fn=None, _before_app_gate=None))]
     #[allow(clippy::too_many_arguments, clippy::used_underscore_binding)]
     fn function(
         name: String,
@@ -747,6 +752,7 @@ impl PyTool {
         approval: ApprovalArg<'_>,
         open: bool,
         idempotent: bool,
+        effect: &str,
         _fn: Option<Py<PyAny>>,
         _before_app_gate: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
@@ -757,10 +763,12 @@ impl PyTool {
             )));
         }
         stonetread::limits::check_tool_name(&name).map_err(|e| errors::to_py(schema.py(), &e))?;
+        let effect = declared_effect(schema.py(), effect)?;
         let schema = convert::to_json(schema, "schema")?;
         let hook = Hook::new(f)?;
         let call = tool_call(hook);
         let mut tool = Tool::builder(name)
+            .effect(effect)
             .description(description)
             .input_schema(schema)
             .function(call);
@@ -816,6 +824,12 @@ impl PyTool {
     #[getter]
     fn is_idempotent(&self) -> bool {
         self.tool.is_idempotent()
+    }
+
+    /// Host declaration used for reporting.
+    #[getter]
+    fn effect(&self) -> &'static str {
+        self.tool.declared_effect().as_str()
     }
 
     /// The function the tool was made from (`@tool` keeps the original), for an application's

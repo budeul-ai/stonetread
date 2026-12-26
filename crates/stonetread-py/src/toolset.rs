@@ -13,7 +13,7 @@ use crate::bridge::{Hook, type_name};
 use crate::convert::{self, Record};
 use crate::errors;
 use crate::hooks;
-use crate::tool::{sync_gate, toolset_gate};
+use crate::tool::{declared_effect, sync_gate, toolset_gate};
 
 /// `ToolsetTool`, with its hints (`ToolHints`).
 pub(crate) fn toolset_tool_to_py<'py>(
@@ -33,6 +33,7 @@ pub(crate) fn toolset_tool_to_py<'py>(
         .set("input_schema", convert::to_py(py, tool.input_schema())?)?
         .set("hints", hints)?
         .set("is_idempotent", tool.is_idempotent())?
+        .set("effect", tool.declared_effect().as_str())?
         .build("ToolsetTool")
 }
 
@@ -56,7 +57,16 @@ fn configured(
     py: Python<'_>,
     mut builder: McpToolsetBuilder,
     credentials: Option<&Bound<'_, PyAny>>,
+    effects: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyMcpToolset> {
+    if let Some(effects) = dict(effects, "effects")? {
+        for (key, value) in effects.copy()?.iter() {
+            builder = builder.effect(
+                convert::name(&key, "a tool name")?,
+                declared_effect(py, &convert::name(&value, "a tool effect")?)?,
+            );
+        }
+    }
     if let Some(credentials) = credentials.filter(|c| !c.is_none()) {
         if !credentials.is_callable() {
             return Err(PyTypeError::new_err(format!(
@@ -88,7 +98,7 @@ impl PyMcpToolset {
     #[new]
     #[pyo3(signature = (
         name, url, *, credentials=None, account=None, account_owner=None, tools=None, gate=None, policy=None,
-        idempotent=None, timeout=None, headers=None, client_info=None
+        idempotent=None, timeout=None, headers=None, client_info=None, effects=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -105,6 +115,7 @@ impl PyMcpToolset {
         timeout: Option<&Bound<'_, PyAny>>,
         headers: Option<&Bound<'_, PyAny>>,
         client_info: Option<(String, String)>,
+        effects: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let _tokio = crate::rt::handle()?.enter();
         let mut builder = McpToolset::http(name, url);
@@ -140,20 +151,21 @@ impl PyMcpToolset {
                 );
             }
         }
-        configured(py, builder, credentials)
+        configured(py, builder, credentials, effects)
     }
 
     /// Build from the non-secret JSON settings. Durations in data are milliseconds.
     #[staticmethod]
-    #[pyo3(signature = (data, *, credentials=None))]
+    #[pyo3(signature = (data, *, credentials=None, effects=None))]
     fn from_config(
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         credentials: Option<&Bound<'_, PyAny>>,
+        effects: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let _tokio = crate::rt::handle()?.enter();
         let config: McpToolsetConfig = parse(data, "MCP toolset configuration")?;
-        configured(py, McpToolset::from_config(config), credentials)
+        configured(py, McpToolset::from_config(config), credentials, effects)
     }
 
     /// The toolset's name: the prefix of its tools.
@@ -191,7 +203,7 @@ impl PyScriptedToolset {
     /// `tools` maps each bare tool name to its description; `results` maps a tool to what its
     /// calls return (a `str` as it is, anything else as JSON).
     #[new]
-    #[pyo3(signature = (name, *, tools, results=None, account=None, account_owner=None, gate=None, policy=None, idempotent=None))]
+    #[pyo3(signature = (name, *, tools, results=None, account=None, account_owner=None, gate=None, policy=None, idempotent=None, effects=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -202,8 +214,17 @@ impl PyScriptedToolset {
         gate: Option<&Bound<'_, PyAny>>,
         policy: Option<&Bound<'_, PyAny>>,
         idempotent: Option<&Bound<'_, PyAny>>,
+        effects: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut toolset = ScriptedToolset::new(name);
+        if let Some(effects) = dict(effects, "effects")? {
+            for (key, value) in effects.copy()?.iter() {
+                toolset = toolset.effect(
+                    convert::name(&key, "a tool name")?,
+                    declared_effect(value.py(), &convert::name(&value, "a tool effect")?)?,
+                );
+            }
+        }
         if let Some(policy) = policy {
             toolset = toolset.policy(parse::<ToolsetPolicy>(policy, "toolset policy")?);
         }

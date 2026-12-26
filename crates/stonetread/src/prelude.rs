@@ -16,8 +16,8 @@ pub use crate::{
     QuestionKind, Received, RecentRuns, Remember, RememberInfo, ResolveError, RunHandle, RunId,
     RunObserver, RunRef, RunRequest, RunResult, RunSnapshot, RunStart, RunStatus, Runtime, Skill,
     SkillToolset, StoredMessage, Subagent, SubagentContext, SubagentRun, Subscribe, Subscription,
-    SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolError,
-    ToolEvent, ToolGroup, ToolMember, ToolResult, ToolTarget, ToolsetPolicy, gemini,
+    SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolEffect,
+    ToolError, ToolEvent, ToolGroup, ToolMember, ToolResult, ToolTarget, ToolsetPolicy, gemini,
     load_skills_from_dir, openai, qwen_cloud, shutdown_signal, tool, toolset,
 };
 pub use crate::{

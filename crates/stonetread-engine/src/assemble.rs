@@ -261,6 +261,7 @@ fn matches_local_binding(tool: &Tool, spec: &ToolSpec, snapshot: &AgentSnapshot)
     let member = tool.member();
     target == snapshot.tool_targets.get(&spec.name).map(String::as_str)
         && member == snapshot.tool_members.get(&spec.name)
+        && tool.matches_snapshot_effect(spec)
         && ((target.is_none() && member.is_none()) || tool.input_schema() == &spec.parameters)
 }
 
@@ -316,6 +317,15 @@ fn local_kinds(agent: &Agent, snapshot: &AgentSnapshot, child: bool) -> HashMap<
     kinds
 }
 
+// Keep private snapshot attributes out of in-process model requests too.
+// Use the persisted schema even when newly attached code describes it differently.
+fn model_spec(spec: &ToolSpec) -> ToolSpec {
+    ToolSpec::builder(spec.name.clone())
+        .description(spec.description.clone())
+        .parameters(spec.parameters.clone())
+        .build()
+}
+
 /// The table of a snapshot, with the code of `agent` (at a takeover, "not
 /// attached" for what the agent no longer has). The client tools are the snapshot's, resolved
 /// at the run's start (step 7b). The snapshot's sub-agents add `delegate_task`; a sub-agent's own run
@@ -334,7 +344,7 @@ pub(crate) fn build_table(
         .tools
         .iter()
         .filter(|spec| !matches!(kinds.get(&spec.name), None | Some(CallKind::Missing)))
-        .cloned()
+        .map(model_spec)
         .collect();
     let toolsets: HashMap<String, Arc<dyn Toolset>> = agent
         .toolsets()
@@ -404,7 +414,7 @@ pub(crate) fn build_table(
         }
         kinds.insert(spec.name.clone(), CallKind::Client);
         runs_on.insert(spec.name.clone(), (RunsOn::Client, None));
-        offered.push(spec.clone());
+        offered.push(model_spec(spec));
     }
     add_delegate(snapshot, &client_names, &mut kinds, &mut offered)?;
     let mut table = ToolTable {
@@ -946,6 +956,7 @@ fn with_description_cut(tool: stonetread_core::ToolsetTool) -> stonetread_core::
     stonetread_core::ToolsetTool::builder(tool.name())
         .description(cut)
         .input_schema(tool.input_schema().clone())
+        .effect(tool.declared_effect())
         .build()
         .annotations(*tool.hints())
         .idempotent(tool.is_idempotent())

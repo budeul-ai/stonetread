@@ -193,8 +193,8 @@ pub use stonetread_core::{
     RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store,
     StoredMessage, Subagent, SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask,
     Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadActivity, ThreadId, Tool,
-    ToolBuilder, ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolError, ToolEvent,
-    ToolGroup, ToolMember, ToolResult, ToolTarget, Toolset, ToolsetPolicy, ToolsetTool,
+    ToolBuilder, ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolEffect, ToolError,
+    ToolEvent, ToolGroup, ToolMember, ToolResult, ToolTarget, Toolset, ToolsetPolicy, ToolsetTool,
     ToolsetToolBuilder, Usage, UsageSource, load_skills_from_dir,
 };
 pub use stonetread_engine::{
