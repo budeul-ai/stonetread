@@ -50,7 +50,7 @@ pub(crate) async fn send(
         {
             Ok(response) if response.status().is_success() => {
                 let wait = retry_after(&response);
-                match start_response(response, reader.clone()).await {
+                match start_response(response, reader.clone(), max_retries > 0).await {
                     Ok(stream) => break Ok(stream),
                     Err(failure) => (failure.error, wait.max(failure.retry_after)),
                 }
@@ -149,11 +149,28 @@ async fn json_payload(
     })
 }
 
-/// Inspect the first outcome before publishing anything. A transient first error can
-/// use the request's retry budget; an error after this point cannot replay output.
+// Some endpoints omit Content-Type for a complete answer. Only the
+// explicit JSON path may do so, and it still validates the whole reply.
+fn json_media(response: &reqwest::Response, media: &str) -> bool {
+    let mut types = response
+        .headers()
+        .get_all(reqwest::header::CONTENT_TYPE)
+        .iter();
+    let Some(value) = types.next() else {
+        return true;
+    };
+    types.next().is_none()
+        && (value.as_bytes().iter().all(u8::is_ascii_whitespace)
+            || media.eq_ignore_ascii_case("application/json")
+            || media.to_ascii_lowercase().ends_with("+json"))
+}
+
+/// Inspect the first outcome before a possible retry. Once handed off to
+/// the caller, even a stream error before the first byte cannot cause a resend.
 async fn start_response(
     response: reqwest::Response,
     reader: impl EventReader,
+    retry: bool,
 ) -> Result<ModelStream, StreamFailure> {
     let media = response
         .headers()
@@ -165,9 +182,7 @@ async fn start_response(
         .unwrap_or("")
         .trim();
     if let Framing::Json(_) = reader.framing() {
-        if !media.eq_ignore_ascii_case("application/json")
-            && !media.to_ascii_lowercase().ends_with("+json")
-        {
+        if !json_media(&response, media) {
             return Err(ModelError::Protocol("expected a JSON model response".into()).into());
         }
     } else if !media.eq_ignore_ascii_case("text/event-stream") {
@@ -188,13 +203,18 @@ async fn start_response(
     {
         return Err(ModelError::Protocol("model response too large".into()).into());
     }
+    let hand_off = !retry && matches!(reader.framing(), Framing::Events(Some(_)));
     let mut events = Box::pin(read_response(response, reader));
-    let first = events
-        .next()
-        .await
-        .ok_or_else(|| ModelError::Transport("the provider returned an empty stream".into()))??;
+    let first = if hand_off {
+        None
+    } else {
+        let event = events.next().await.ok_or_else(|| {
+            ModelError::Transport("the provider returned an empty stream".into())
+        })??;
+        Some(Ok(event))
+    };
     Ok(Box::pin(
-        futures::stream::once(async { Ok(first) })
+        futures::stream::iter(first)
             .chain(events)
             .filter_map(|result| std::future::ready(result.map_err(|f| f.error).transpose())),
     ))

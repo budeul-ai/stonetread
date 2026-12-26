@@ -501,11 +501,13 @@ async fn entire_chunked_bodies_are_limited_including_comments_and_split_utf8() {
 #[tokio::test]
 async fn dropping_a_stream_and_both_kinds_of_timeouts_release_the_socket() {
     timeout(Duration::from_secs(12), async {
-        for drop_early in [true, false] {
-            let (url, closed) = fragmented("text/event-stream", TEXT, true).await;
+        for (body, drop_early) in [("", true), ("", false), (TEXT, true), (TEXT, false)] {
+            let (url, closed) = fragmented("text/event-stream", body, true).await;
             let p = client(&url, options().read_timeout(Duration::from_millis(850)));
             let mut stream = p.stream(request("live")).await.unwrap();
-            assert!(matches!(stream.next().await, Some(Ok(ModelEvent::Text(_)))));
+            if !body.is_empty() {
+                assert!(matches!(stream.next().await, Some(Ok(ModelEvent::Text(_)))));
+            }
             if !drop_early {
                 assert!(matches!(
                     stream.next().await,
@@ -537,4 +539,102 @@ async fn no_header_can_be_forwarded_by_switching_the_api() {
         Err(ModelError::Config(_))
     ));
     assert!(host.received_requests().await.unwrap().is_empty());
+}
+#[tokio::test]
+async fn only_a_complete_json_reply_can_omit_the_media_type() {
+    let valid = complete().to_string();
+    for (model, kind, body, allowed) in [
+        ("print", "", valid.as_str(), true),
+        ("print", "Content-Type:  \r\n", valid.as_str(), true),
+        (
+            "print",
+            "Content-Type: text/plain\r\n",
+            valid.as_str(),
+            false,
+        ),
+        (
+            "print",
+            "Content-Type: text/event-stream\r\n",
+            valid.as_str(),
+            false,
+        ),
+        (
+            "print",
+            "Content-Type: \r\nContent-Type: text/plain\r\n",
+            valid.as_str(),
+            false,
+        ),
+        ("print", "", r#"{"choices":["#, false),
+        ("print", "", END, false),
+        ("live", "", END, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            consume(&mut socket).await;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{kind}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .into_inner()
+                .write_all(reply.as_bytes())
+                .await
+                .unwrap();
+        };
+        let p = client(&url, options());
+        let (result, ()) = tokio::join!(events(&p, request(model)), server);
+        if allowed {
+            assert_eq!(
+                result.unwrap(),
+                [
+                    ModelEvent::Text("허브".into()),
+                    ModelEvent::Finish(FinishReason::Stop)
+                ]
+            );
+        } else {
+            assert!(matches!(result, Err(ModelError::Protocol(_))), "{result:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_nonretrying_sse_stream_is_available_before_its_first_byte() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (send, first_poll) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        consume(&mut socket).await;
+        let mut socket = socket.into_inner();
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        first_poll.await.unwrap();
+        let usage = json!({"usage":{"prompt_tokens":5,"completion_tokens":2}});
+        let body = format!("{TEXT}data: {usage}\n\n{END}");
+        socket.write_all(body.as_bytes()).await.unwrap();
+    });
+    let p = client(&url, options());
+    let mut stream = timeout(Duration::from_secs(5), p.stream(request("live")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(10), stream.next())
+            .await
+            .is_err()
+    );
+    send.send(()).unwrap();
+    let result = stream.try_collect::<Vec<_>>().await.unwrap();
+    server.await.unwrap();
+    assert!(
+        matches!(result.as_slice(),[ModelEvent::Text(_), ModelEvent::Usage(u),ModelEvent::Finish(FinishReason::Stop)] if u.input_tokens==5 && u.output_tokens==2)
+    );
 }

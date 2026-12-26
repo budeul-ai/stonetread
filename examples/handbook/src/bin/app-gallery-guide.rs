@@ -146,10 +146,15 @@ async fn exhibit(
         )
     };
     if !sse {
-        return Json(
+        let mut response = Json(
             json!({"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage}),
         )
         .into_response();
+        // 인쇄용 서버는 JSON을 완성해 보내면서도 형식 헤더를 생략한다.
+        response
+            .headers_mut()
+            .remove(axum::http::header::CONTENT_TYPE);
+        return response;
     }
     let mut data = String::new();
     if finish == "tool_calls" {
