@@ -51,6 +51,21 @@ while True:
 
 `await task.wait_for_questions(by=me)`는 열람할 수 있는 질문 목록을 반환한다. 작업이 끝나면 `None`을 반환한다. 답은 `await runtime.answer(thread, answers, by=me)`로 제출한다. `await task.tool_outcomes(by=owner)`는 요청자에게 호출별 상태와 사유를 준다. [실행 예제](../components/permissions.mdx#task-approval) · [재접속](delegated-approvals.md#agui)
 
+### 도구 원문과 실행 관계
+
+`await run.tool_call(id)`로 호출 상태를 확인하고, 앱에서 현재 권한을 확인한 경우에만 `await run.tool_result(id, by=owner)` 또는 `await task.tool_result(entry, by=owner)`를 호출한다. Rust와 같은 저장 기록을 검사한다. `VerifiedToolResult`의 인자와 본문은 비공개다. 저장할 때는 `result.reference`만 남긴다.
+
+```python
+ref = pointer.run
+run = await runtime.run_handle(ref.thread_id, ref.run_id, root_run_id=ref.root_run_id)
+same = await pointer.resolve(run, by=owner)
+links = await run.relations()
+predecessors = links.ancestors(run.run_id)
+affected = links.downstream([run.run_id])
+```
+
+판본이 달라지면 `same`은 `None`이다. `ancestors`는 현재 실행부터 직전 실행을 따라가고, `downstream`은 후속 실행과 같은 dispatch의 모든 단계를 포함한다. [원문 대조와 기기 응답](delegated-approvals.md#result-references)에서 확인 범위를 설명한다.
+
 ## 구독과 재접속
 
 `subscribe()`, `sse()`, `watch()`는 구독 등록을 예약한다. ASGI 핸들러는 `await stream.open()`으로 등록을 끝낸 뒤 응답 헤더를 보낼 수 있다. 서버 예제는 삭제된 대화의 등록 오류(`THREAD_DELETED`)를 HTTP 410으로, 종료 중인 Runtime의 오류(`SHUT_DOWN`)를 503으로 반환한다. 커서가 이미 정리된 이벤트를 가리키면 서버는 현재 대화 상태로 다시 합류하는 프레임을 보낸다. 첫 읽기와 여러 `open()`은 같은 등록 작업을 기다린다. 소비를 끝내면 `aclose()`로 구독을 닫는다.

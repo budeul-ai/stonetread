@@ -7,7 +7,8 @@ use stonetread_core::{
     ToolCallStatus, ToolEffect,
 };
 
-use super::{TaskHandle, decode, invalid, load, root_of};
+use super::{TaskHandle, Team, decode, invalid, load, root_of};
+use crate::VerifiedToolResult;
 
 /// Why a tool call did not succeed. A missing reason is also valid for old records.
 #[non_exhaustive]
@@ -70,16 +71,61 @@ pub struct TaskToolOutcome {
 }
 
 impl TaskHandle {
-    /// Read this requester's task and descendants in call creation order.
-    /// The caller authenticates `by` and checks access to the conversation.
-    /// Arguments, output, account details and free-form reasons stay private.
-    pub async fn tool_outcomes(&self, by: &Author) -> Result<Vec<TaskToolOutcome>> {
+    async fn outcome_team(&self, by: &Author) -> Result<Team> {
         by.validate()?;
         let record = load(&self.inner, root_of(&self.id)).await?;
         let team = decode(&record)?;
         if record.thread != self.thread || team.by != *by || !team.jobs.contains_key(&self.id) {
             return Err(invalid("unknown task"));
         }
+        Ok(team)
+    }
+
+    /// Recheck an entry from this handle's tool outcomes before reading its
+    /// private arguments and committed reply. The entry is only a selector.
+    /// The application must authenticate the requester and authorize access
+    /// to the current conversation, tool and resource first.
+    pub async fn tool_result(
+        &self,
+        by: &Author,
+        outcome: &TaskToolOutcome,
+    ) -> Result<Option<VerifiedToolResult>> {
+        let team = self.outcome_team(by).await?;
+        let Some(id) = outcome.origin.task.as_deref() else {
+            return Ok(None);
+        };
+        let Some(job) = team.jobs.get(id) else {
+            return Ok(None);
+        };
+        if outcome.status != ToolCallStatus::Succeeded
+            || outcome.reason.is_some()
+            || team.call_origin(&self.thread, id)? != outcome.origin
+        {
+            return Ok(None);
+        }
+        // A handle for one child cannot select its parent or a sibling, even
+        // when both share an agent key or a private execution journal.
+        let mut parent = &job.view;
+        while parent.id != self.id {
+            let Some(key) = &parent.parent_id else {
+                return Ok(None);
+            };
+            parent = &team.job(key)?.view;
+        }
+        let link = stonetread_core::TeamLink {
+            thread: self.thread.clone(),
+            root: job.view.root_id.clone(),
+            task: id.to_owned(),
+            instance: job.view.instance_id.clone(),
+        };
+        crate::handle::task_result(self.inner.store.as_ref(), &link, by, outcome).await
+    }
+
+    /// Read this requester's task and descendants in call creation order.
+    /// The caller authenticates `by` and checks access to the conversation.
+    /// Arguments, output, account details and free-form reasons stay private.
+    pub async fn tool_outcomes(&self, by: &Author) -> Result<Vec<TaskToolOutcome>> {
+        let team = self.outcome_team(by).await?;
         let store = self.inner.store.as_ref();
         let mut entries = Vec::new();
         let mut pending = vec![self.id.clone()];
@@ -141,7 +187,10 @@ impl TaskHandle {
     }
 }
 
-async fn reason_for(store: &dyn Store, call: &ToolCallRecord) -> Result<Option<ToolOutcomeReason>> {
+pub(crate) async fn reason_for(
+    store: &dyn Store,
+    call: &ToolCallRecord,
+) -> Result<Option<ToolOutcomeReason>> {
     use ToolCallStatus::{Cancelled, Denied, Expired, Failed, Rejected, Unknown};
     use ToolOutcomeReason as Why;
     let started = call.started_at.is_some();

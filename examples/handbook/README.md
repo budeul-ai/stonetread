@@ -15,6 +15,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |
 | `app-proof-desk` | [조류 도감 인쇄 전 검토](https://budeul-ai.github.io/stonetread/examples/multi-agent/#proof-desk). 조판 인계와 도판 판본별 승인, 병렬 검토, 부적합 도판의 인쇄 보류를 외부 계정 없이 확인한다. [Rust 앱](src/bin/app-proof-desk.rs) · [조판 작업](src/bin/app-proof-desk/typesetter.rs) |
 | `runtime-task-approval` | [위임 승인](../../docs/design/delegated-approvals.md)을 켜고 같은 Task의 메일 요청 두 건 중 한 건만 허용한다. 실제 메일을 보내지 않고 도구별 결과와 메모리에 기록한 수신자를 대조한다. [Rust](src/bin/runtime-task-approval.rs) · [Python](python/runtime-task-approval.py) |
+| [`library-pickup`](src/bin/library-pickup.rs) | Rust 예제다. 예약 도서 두 권 중 한 권만 출고하도록 승인한다. 같은 저장소에서 런타임을 다시 열고 출고 기록과 기기의 바코드 응답을 대조한다. 바뀐 판본은 거절한다. 모의 서가와 스캐너로 오프라인에서 실행한다. |
 | `app-local-toolset` | `#[toolset]`으로 이슈 조회와 종료를 묶고 승인 후 변경된 상태를 확인한다. 외부 서비스 없이 실행할 수 있다. |
 | `app-document-versions` | Rust 전용. 앱이 `ArtifactStore`를 구현해 문서의 버전을 보관한다. 읽은 뒤 바뀐 문서에는 저장을 거절하고, 같은 호출을 다시 받으면 처음 버전을 돌려준다. |
 | `app-toolset-responses` | `--features openai-responses`를 추가한다. 키 없이 로컬 HTTP 서버에서 세 전송 방식으로 단위를 변환한다. [실행 명령과 요청 JSON](https://budeul-ai.github.io/stonetread/components/model-provider/#tool-groups) |

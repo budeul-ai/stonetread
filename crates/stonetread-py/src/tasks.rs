@@ -165,6 +165,24 @@ impl PyTaskHandle {
         )
     }
 
+    /// Authenticate the requester and apply application permissions before this private read.
+    #[pyo3(signature=(outcome, *, by))]
+    fn tool_result<'py>(
+        &self,
+        py: Python<'py>,
+        outcome: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        let outcome = crate::results::outcome(outcome)?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.tool_result(&by, &outcome).await?) },
+            crate::results::optional_result,
+        )
+    }
+
     /// Deliver another instruction to this task. Retry with the original message id.
     #[pyo3(signature = (message, *, by, message_id))]
     fn steer<'py>(

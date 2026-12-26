@@ -238,6 +238,26 @@ Rust에서는 `Tool`과 `ToolsetTool` 또는 각각의 빌더에 `.effect(ToolEf
 
 재실행을 거절하거나 재실행 질문이 만료돼도 최초 실행의 효과는 불명확할 수 있다. 이때 `ResultUnknown`을 우선한다. 과거 기록에서 세부 사유를 복원할 수 없으면 `reason`을 비워 둔다. 모델의 답변이나 오류 문장을 파싱해 판단하지 않는다.
 
+## 원 호출과 저장된 응답을 대조하는 방법 {#result-references}
+
+[도서관 예제](../../examples/handbook/src/bin/library-pickup.rs)는 예약 도서 출고를 승인한 뒤 런타임을 다시 열어 기기의 스캔과 출고 기록을 대조한다. 저장소 루트에서 아래 명령으로 실행한다.
+
+```sh
+cargo run --offline --locked --manifest-path examples/handbook/Cargo.toml --bin library-pickup
+```
+
+앱이 먼저 요청자를 인증하고 대화, 연결, 대상 자료의 현재 권한을 확인한다. 권한을 회수했으면 아래 원문 조회를 호출하지 않는다. 저장한 참조 자체에는 열람 권한이 없다.
+
+1. `task.tool_outcomes(&owner).await?`로 업무와 하위 업무의 상태를 확인한다. 일반 실행의 원 호출 한 건은 `run.tool_call(&id).await?`로 읽는다. 두 조회 모두 호출 인자와 결과 본문을 반환하지 않는다.
+2. 허용된 자료 한 건만 `task.tool_result(&owner, &entry).await?` 또는 `run.tool_result(&id, Some(&owner)).await?`로 읽는다. 요청자 없는 실행은 `None`을 넘긴다. SDK는 호출을 만든 실행, 호출 순서와 인자, 응답 순번, 승인 표시, 실행 연결을 대조한다. 다른 요청자는 거절하며 거절·만료·결과 불명이나 출처가 맞지 않는 호출에는 검증한 결과가 없다.
+3. 재조회용으로 `result.reference`만 보관한다. 처음 조회한 `ToolResultRef`의 `run`으로 핸들을 열고 `pointer.resolve(&run, Some(&owner)).await?`를 호출한다. 같은 저장소에 원문이 남아 있고 판본이 일치해야 한다. 응답이 바뀌거나 사라졌으면 확인을 보류한다. 조회 실패가 재실행 사유가 되지는 않는다.
+
+`VerifiedToolResult.arguments`와 `content`는 저장된 문자열이다. 저장 전에 적용한 출력 제한도 그대로 반영된다. 이 값은 공개 화면이나 로그에 그대로 옮기지 않는다. 승인한 사람과 요청자가 다를 수 있으므로 앱에 필요한 승인자 조건은 `approved_by`로 확인한다. 실제 외부 반영 여부와 응답의 업무상 의미도 앱이 판단한다.
+
+`run.relations().await?` 또는 `RunRelations::load(store, &scope).await?`는 한 실행 범위에서 당시의 관계를 읽는다. `ancestors(&id)`는 자신부터 `continues`를 역순으로 따라간다. `downstream(&ids)`는 시작점, 후속 실행과 같은 dispatch의 모든 단계를 포함한다. 자료 열람권을 회수할 때 이 범위를 사용할 수 있다. 단순한 실행 순서인 `starts_after`는 제외한다. 같은 dispatch라는 사실만으로 다른 단계가 해당 호출에 응답했다고 볼 수 없다.
+
+기기 결과는 실행 밖에서 들어온 응답이므로 `result_run_id`가 없다. SDK는 해당 호출의 기기 질문에 답이 기록됐는지 확인한다. 응답을 읽고 다음 차례를 실행한 Run은 실행 관계에서 확인한다.
+
 ## 독립 Task의 중단과 재개 {#task-states}
 
 한 Task에서 질문을 낸 Run을 R, 답을 받은 뒤 같은 차례를 이어 가는 Run을 C라고 하자. 사람을 기다리는 동안 실행 슬롯과 R의 워커 임대를 잡고 있지 않는다.

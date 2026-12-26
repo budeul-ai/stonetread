@@ -14,6 +14,9 @@ use stonetread_core::{
 use crate::engine::Inner;
 use crate::plans::failed_without_error;
 use crate::wait::Waiter;
+mod results;
+pub(crate) use results::task_result;
+pub use results::{RunToolOutcome, ToolResultRef, VerifiedToolResult};
 
 /// A run that exists. The run goes on whether or not this is kept.
 #[derive(Clone)]
@@ -66,6 +69,11 @@ impl RunHandle {
             scope: self.scope.clone(),
             run_id: self.run_id.clone(),
         }
+    }
+
+    /// Continuations and dispatch membership in this handle's scope.
+    pub async fn relations(&self) -> Result<crate::RunRelations> {
+        crate::RunRelations::load(self.inner.store.as_ref(), &self.scope).await
     }
 
     /// The run's status as the store has it now: `Merged` for a run another took (`wait`
