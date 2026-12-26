@@ -4,6 +4,34 @@
 
 [백그라운드 작업](jobs.md)을 등록하면 긴 문서 요약과 색인 갱신을 실행 완료 알림에서 분리할 수 있다.
 
+## 범위와 판본으로 기억 고르기
+
+[`MemoryIndex`](../../crates/stonetread/src/memory.rs)는 앱이 가져온 짧은 기록에서 모델 요청 한 번에 넣을 항목을 고른다. 수집·보관·공개 판정은 앱이 맡는다. 범위는 소유자가 확인된 서버 상태에서 정한다. 질문 본문이나 모델이 제시한 ID로 읽기 범위를 넓히지 않는다.
+
+```rust
+use stonetread::{memory::{MemoryIndex, MemoryRecord}, TokenCounter};
+
+let index = MemoryIndex::new([
+    MemoryRecord::new("east", "water", 1, "log-01", "아침에 물 주기"),
+    MemoryRecord::new("east", "water", 2, "log-19", "오늘은 급수 생략"),
+    MemoryRecord::withdrawn("west", "water", 5, "log-27"),
+])?;
+let notes = index.recall(["east"], 4, 128, &TokenCounter::default(), |record| {
+    readable_now(record.source()).then_some(record.revision())
+});
+```
+
+1. `(scope, key)`마다 가장 큰 판본만 고른다. 순서가 바뀌어도 같은 결과다. 동일 판본에서 원본이나 내용이 다르면 입력을 거절한다. 이전 기록이 다시 도착할 수 있으면 철회 판본도 함께 보관한다.
+2. 허용한 범위의 최신 항목에만 앱의 점수 함수를 호출한다. 원문을 읽을 수 없거나 만료됐으면 `None`을 반환한다. 철회·거절·예산 초과가 발생해도 이전 판본으로 돌아가지 않는다. 같은 점수는 범위와 키의 사전순으로 정렬한다.
+3. 완성된 JSON 배열의 토큰 수를 계산한다. 큰 항목을 자르지 않고 건너뛰어 다음 항목을 검토한다. `notes.json()`은 본문만 담고 비어 있으면 빈 문자열이다. 모델에는 참고 자료로만 표시한다. 출처와 판본은 앱이 `notes.entries()`에서 확인할 수 있다.
+4. 범위별로 후보 수와 길이를 제한해 읽는다. 저장 직전에는 원본 판본을 다시 확인한다. 모델 요청을 만들 때도 현재 권한으로 새로 선택한다. 권한 변경 후에도 계속 남는 대화 이력에 회수 가능한 외부 자료를 복사하지 않는다.
+
+[온실 예제](../../examples/handbook/src/bin/app-greenhouse.rs)는 식물 관리 기록을 이벤트로 갱신한다. 변경 직후 워커가 아직 문서를 고치지 않았을 때도 이전 기록을 넘기지 않는다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin app-greenhouse
+```
+
 ## run 전후의 확장 지점
 
 | 확장 지점 | 호출 시점 | 저장되는 것 |
