@@ -44,7 +44,7 @@ impl Transport {
         cx: &ToolContext,
     ) -> Result<Self, ToolsetCallError> {
         let account = &set.account_key;
-        let key = account.url.starts_with("https://").then(|| {
+        let key = (!set.without_bearer && account.url.starts_with("https://")).then(|| {
             // The account key covers the exact URL, headers, client identity, revision
             // setting, TLS root and retry setting. The effective revision is never cached.
             let scope = (

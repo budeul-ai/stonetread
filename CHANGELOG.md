@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.5
+
+- Opt into an isolated MCP 2025-11-25 HTTP session for each tool discovery or direct call. The session stays with that operation and is closed on a best-effort basis. Expired sessions do not cause another tool call.
+- Use an explicit account and owner without sending a Bearer credential to servers that do not accept one. The default transport remains stateless.
+
 ## 0.3.4
 
 - Register typed background work with Rust `#[job]` and `Jobs::new().on(handler)`. An event can start multiple handlers. A successful handler can schedule the next steps atomically. Workers support bounded retries, lease recovery, cancellation and status checks.

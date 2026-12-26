@@ -121,7 +121,9 @@ Rust와 Python에서는 HTTP 서버 연결에 `McpToolset`, 네트워크 없는 
 
 `McpToolset`의 기본 설정은 Streamable HTTP와 **MCP 2026-07-28**이다. 클라이언트는 `server/discover`로 지원 여부를 확인한 뒤 `tools/list`, `tools/call`을 보낸다. 세션 없이 요청하고, 목록이 여러 페이지이면 `nextCursor`를 따라간다. 고정 헤더는 계정 이외의 설정에 사용하고, bearer 인증은 `credentials` 콜백으로 제공한다.
 
-Rust 빌더에서 `protocol_revision(ProtocolRevision::V2025_11_25)`를 지정하면 세션 없이 `initialize`와 `notifications/initialized`를 사용한다. 이 버전의 도구 목록은 계정 간에 공유하지 않고 매번 새로 읽는다. `ProtocolRevision::Auto`는 서버가 구형임을 확인한 경우에만 초기화하고 협상된 버전과 자격별로 목록을 구분한다. 도구를 호출한 뒤에는 버전을 바꾸거나 재전송하지 않는다. [버전·TLS 설정](../components/mcp.mdx#transport-options)
+Rust 빌더에서 `protocol_revision(ProtocolRevision::V2025_11_25)`를 지정하면 기본적으로 세션 없이 `initialize`와 `notifications/initialized`를 사용한다. 이 버전의 도구 목록은 계정 간에 공유하지 않고 매번 새로 읽는다. `ProtocolRevision::Auto`는 서버가 구형임을 확인한 경우에만 초기화하고 협상된 버전과 자격별로 목록을 구분한다. 도구를 호출한 뒤에는 버전을 바꾸거나 재전송하지 않는다. [버전·TLS 설정](../components/mcp.mdx#transport-options)
+
+앱이 특정 작업을 위해서만 발급받는 [임시 HTTP 세션](../components/mcp.mdx#isolated-http-session)은 2025-11-25를 고정하고 `isolated_http_session(true)`를 지정할 때 지원한다. 초기화와 목록 조회, 필요한 호출, 종료까지 한 작업에 한정한다. 무인증 서버도 앱이 연결 소유자를 검증하고 `CallAccount::without_bearer` 또는 `for_account_without_bearer`를 명시해야 한다. 기존 공개 목록 조회에는 이 설정이 필요 없다.
 
 Rust 앱의 [연결 설정 화면](../components/mcp.mdx#discover-once)에서는 `discover_once` 또는 `discover`로 계정 소유자에게 도구 후보를 보여 준다. 매번 새 연결에서 전체 페이지를 읽는다. 이 목록은 실행 중인 Agent의 도구나 권한을 바꾸지 않는다.
 

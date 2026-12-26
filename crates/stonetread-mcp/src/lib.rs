@@ -13,6 +13,13 @@
 //! listing and call. [`McpToolset::call_raw`] runs one application-approved operation
 //! with a fresh listing, the same gate and a final application check.
 //!
+//! If a 2025-11-25 server assigns a session ID, explicitly enable
+//! [`McpToolsetBuilder::isolated_http_session`]. Each discovery or raw operation
+//! owns its connection and session until cleanup. For servers configured without
+//! a bearer token use [`CallAccount::without_bearer`] or
+//! [`McpToolsetBuilder::for_account_without_bearer`]. Neither mode is available
+//! for automatic agent runs.
+//!
 //! ```no_run
 //! use std::time::Duration;
 //!

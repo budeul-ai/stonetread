@@ -27,7 +27,7 @@ use crate::registry::Chosen;
 
 mod negotiation;
 
-/// How to select a stateless Streamable HTTP revision.
+/// How to select a Streamable HTTP revision. Sessions require a separate opt-in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ProtocolRevision {
     /// Try `server/discover` first (up to 9 seconds and 1 MiB). A matching JSON-RPC
@@ -35,7 +35,8 @@ pub enum ProtocolRevision {
     /// listing 2025-11-25 allows one initialize handshake. Authentication failures,
     /// timeouts and ambiguous errors stop negotiation. Tool calls are never replayed.
     Auto,
-    /// Stateless `initialize` and `notifications/initialized`.
+    /// `initialize` and `notifications/initialized`. Stateless unless explicitly
+    /// using [`crate::McpToolsetBuilder::isolated_http_session`].
     V2025_11_25,
     /// Stateless `server/discover` with per-request metadata and schema-derived headers.
     #[default]
@@ -184,7 +185,7 @@ pub(crate) const DEFAULT_CLIENT_NAME: &str = "mcp-client";
 /// The version sent with [`DEFAULT_CLIENT_NAME`].
 pub(crate) const DEFAULT_CLIENT_VERSION: &str = "0";
 
-fn client_config(client_info: &(String, String)) -> ClientConfig {
+pub(crate) fn client_config(client_info: &(String, String)) -> ClientConfig {
     // No capabilities: the server may not ask the person anything, make tasks or ask for
     // input ("MCP에서 쓰는 것": 서버가 사람에게 묻기는 받지 않는다; tasks는 나중).
     ClientConfig::new(

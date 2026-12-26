@@ -5,7 +5,7 @@ use std::fmt;
 
 use stonetread_core::{AgentKey, Author, ToolsetCallError, ToolsetTool};
 
-use super::{MAX_LISTED_TOOLS, McpToolset};
+use super::{Channel, MAX_LISTED_TOOLS, McpToolset, session::Session};
 use crate::connect;
 use crate::credentials::{CredentialPurpose, CredentialRequest};
 use crate::outcome::Failure;
@@ -90,6 +90,14 @@ impl McpToolset {
         if token.is_some_and(|t| t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic())) {
             return Err(ToolsetCallError::NotSent("invalid MCP credential".into()));
         }
+        if self.isolated_http_session {
+            let session = Box::pin(Session::open(self, token))
+                .await
+                .map_err(|error| discovery_error(&error))?;
+            let result = self.catalog_on(Channel::Isolated(&session)).await;
+            session.close().await;
+            return result;
+        }
         let http = connect::direct_http(
             &self.account_key.url,
             self.account_key.transport.ca_pem.as_deref(),
@@ -99,8 +107,12 @@ impl McpToolset {
             .start_client(&http, token, self.timeout, false)
             .await
             .map_err(|error| discovery_error(&error))?;
+        self.catalog_on(Channel::Stateless(&conn)).await
+    }
+
+    async fn catalog_on(&self, conn: Channel<'_>) -> Result<McpToolCatalog, ToolsetCallError> {
         let pages = self
-            .read_selected_pages(&conn, None, MAX_LISTED_TOOLS)
+            .read_selected_pages(conn, None, MAX_LISTED_TOOLS)
             .await
             .map_err(|error| discovery_error(&error))?;
         let mut names = HashSet::new();
@@ -112,7 +124,7 @@ impl McpToolset {
             return Err(ToolsetCallError::NotSent("ambiguous MCP tool names".into()));
         }
         Ok(McpToolCatalog {
-            revision: conn.revision.version().to_string(),
+            revision: conn.revision().version().to_string(),
             server_tools: pages.server_tools,
             tools: pages
                 .tools
