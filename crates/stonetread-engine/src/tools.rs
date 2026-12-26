@@ -115,6 +115,8 @@ pub(crate) struct Exec {
     pub(crate) runs_on: RunsOn,
     pub(crate) allowed_by: AllowedBy,
     pub(crate) grant_id: Option<GrantId>,
+    /// A resource approval never authorizes an automatic second attempt.
+    pub(crate) resource_approval: bool,
     /// A start of a call whose result was unknown.
     retry: bool,
     /// The call's `retries` once this start is made.
@@ -175,6 +177,7 @@ impl Exec {
             runs_on,
             allowed_by: AllowedBy::Gate,
             grant_id: None,
+            resource_approval: false,
             retry: false,
             retries: 0,
             requested_by,
@@ -493,7 +496,10 @@ fn is_child(live: &Live) -> bool {
 
 /// A task can opt into its originating thread's grants independently of asking.
 /// A synchronous child has always used the parent's scope.
-pub(crate) fn grant_scope(live: &Live) -> stonetread_core::ExecutionScope {
+pub(crate) fn grant_scope(live: &Live, resource: bool) -> stonetread_core::ExecutionScope {
+    if resource && let Some(thread) = &live.approval.resource_thread {
+        return thread.into();
+    }
     if live.approval.reuse_thread_grants
         && let Some(link) = &live.owned.record.request.team
     {
@@ -554,7 +560,8 @@ async fn unknown_rules(
         Err(exit) => return Err(exit),
     };
     let sent = exec.runs_on == RunsOn::Toolset;
-    match carrying::retry_after(checked, idempotent, exec.allowed_by, sent) {
+    let automatic = idempotent && !next.resource_approval;
+    match carrying::retry_after(checked, automatic, exec.allowed_by, sent) {
         carrying::Retry::Told(content, error) => {
             // `retries` stays 0: nothing started again.
             batch.unknown(live, &exec.key, tool_said(&content, said), error);

@@ -352,14 +352,16 @@ fn local_refusal(
 }
 
 /// Re-evaluates both policies and their grant or the person's saved authorization.
-async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck, Exit> {
+pub(crate) async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck, Exit> {
     // On takeover the gate needs the grant's approver before it can re-evaluate the
     // policy. Recovering that identity alone never authorizes a retry.
     if exec.allowed_by == AllowedBy::Grant && exec.approved_by.is_none() {
         let Some(id) = exec.grant_id else {
             return Ok(Recheck::GrantGone);
         };
-        let scope = grant_scope(live);
+        // Recovery only obtains an identity here. The fresh gate below
+        // determines whether this particular grant may use the parent scope.
+        let scope = grant_scope(live, true);
         let Some(by) = read(|| live.store().grant_approver(&scope, live.key(), id)).await? else {
             return Ok(Recheck::GrantGone);
         };
@@ -368,6 +370,7 @@ async fn recheck_gate(live: &Live, exec: &mut Exec) -> Result<Recheck, Exit> {
     // 4. No gate refuses now; a gate that asks raises no second question.
     // The gates cannot hold a stop here either.
     let decision = gate_call(live, exec, exec.approved_by.clone()).await?;
+    exec.resource_approval = decision.resource_approval();
     let outcome = match &decision {
         Decision::Open => Recheck::Pass,
         Decision::Ask { .. } => Recheck::Asks,

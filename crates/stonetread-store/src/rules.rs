@@ -389,6 +389,19 @@ pub(crate) fn remembered<'a>(
             "an answer that remembers an approval must say who gave it",
         ));
     };
+    if offer.is_resource()
+        && question
+            .body
+            .account_owner
+            .as_ref()
+            .or(question.body.requested_by.as_ref())
+            != Some(granted_by)
+    {
+        return Err(Error::new(
+            ErrorCode::AnswerNotAllowed,
+            "a resource approval must come from the account owner or, without an account owner, the requester",
+        ));
+    }
     Ok(Some(Remembered {
         offer,
         granted_by,

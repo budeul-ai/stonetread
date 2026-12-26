@@ -104,9 +104,10 @@ async def decide(thread, me, question_id, approved):
 
 - **일반 대화와 하위 Agent**는 기존 대화 범위를 유지한다. 하위 Agent는 자신에게 발급된 허용만 사용한다. 부모 Agent의 허용이 자식에게 넘어가지 않는다. 대화 없이 실행한 경우에도 기존 실행 범위를 유지한다.
 - **독립 Task**는 앱이 `start_task_with`나 `start_task_for_message`로 대화 허용 재사용을 선택할 수 있다. 선택은 그 Task 트리 안에서만 유효하다. 모델이 부르는 `start_task`로는 켤 수 없다. 새 루트 Task는 매번 기본값으로 시작한다.
-- **기억 선택지**는 Task에서 대화 허용 재사용을 끄면 이번 한 번만 제공한다. 켜면 해당 도구가 제안한 상한까지 선택할 수 있다. `Remember::Thread`는 일을 맡긴 원래 대화에 저장해 `grants`와 `revoke_grant`에서 관리한다. 저장한 정책 원문과 화면에 제안할 선택지를 구분해 실행 직전에는 원래 정책과 대조한다. 제안하지 않은 기억 범위는 `REMEMBER_NOT_OFFERED`로 거절한다. 이미 발급된 `always`는 두 설정과 무관하게 기존 일치 조건을 따른다.
+- **일반 승인 기억 선택지**는 Task에서 대화 허용 재사용을 끄면 이번 한 번만 제공한다. 켜면 해당 도구가 제안한 상한까지 선택할 수 있다. `Remember::Thread`는 일을 맡긴 원래 대화에 저장해 `grants`와 `revoke_grant`에서 관리한다. 저장한 정책 원문과 화면에 제안할 선택지를 구분해 실행 직전에는 원래 정책과 대조한다. 제안하지 않은 기억 범위는 `REMEMBER_NOT_OFFERED`로 거절한다. 이미 발급된 `always`는 두 설정과 무관하게 기존 일치 조건을 따른다.
+- **자원별 승인**은 Rust의 `TaskOptions::reuse_resource_grants(true)`와 `RememberOffer::for_resource`를 함께 사용한다. 동일 대화의 루트 Task만 이 승인을 사용할 수 있다. 일반 대화 승인과 독립적으로 선택하며 기본값은 꺼짐이다. [적용 조건과 예제](permissions.md#resource-grants)
 - **무인 작업**에는 `TaskOptions::refuse_questions(true)` 또는 `Subagent::refuse_questions(true)`를 적용한다. 자식은 상위의 거절 설정을 풀 수 없다. `delegate_task`, `spawn_agent`, `followup_task`에서 대상 설정도 확인한다. 이 옵션은 질문만 차단한다. 특정 행동 자체를 막으려면 `gate`에서 거절한다.
-- **허용 재검사**는 [기존 승인 규칙](permissions.md)을 따른다. 도구와 Runtime 정책 중 더 엄한 판단을 적용한다. 기억 가능한 승인에만 Grant를 조회한다. 키·대상·요청자·기간·철회를 확인하고 `any_requester`는 명시한 경우에만 적용한다. 사람의 입력값과 재실행 결정은 Grant로 대신할 수 없다. 실행 직전 Grant가 사라지면 같은 질문 허용 규칙을 다시 적용한다.
+- **허용 재검사**는 [기존 승인 규칙](permissions.md)을 따른다. 도구와 Runtime 정책 중 더 엄한 판단을 적용한다. 기억 가능한 승인에만 Grant를 조회한다. 키·대상·요청자·기간·철회를 확인하고 `any_requester`는 명시한 경우에만 적용한다. 사람의 입력값과 재실행 결정은 Grant로 대신할 수 없다. 실행 직전 일반 Grant가 사라지면 같은 질문 허용 규칙을 다시 적용한다. 이미 선택한 자원 Grant가 실행 대기 중 만료·철회되면 해당 호출은 재질문 없이 거절한다.
 
 예를 들어 야간 보고에는 `TaskOptions::new().refuse_questions(true)`를 쓴다. 사람이 그 대화에서 미리 허용한 호출까지 사용하려면 앱이 여기에 `.reuse_thread_grants(true)`를 명시한다. 설정을 바꿔도 이미 열린 질문을 저절로 승인하지 않는다.
 
@@ -126,6 +127,7 @@ impl RuntimeBuilder {
 impl TaskOptions {
     pub const fn refuse_questions(self, enabled: bool) -> Self;
     pub const fn reuse_thread_grants(self, enabled: bool) -> Self;
+    pub const fn reuse_resource_grants(self, enabled: bool) -> Self;
 }
 impl Subagent {
     pub fn refuse_questions(self, enabled: bool) -> Self;
@@ -362,7 +364,7 @@ Run C                                      대기 ────── 재검사�
 
 ## 범위 밖 {#out-of-scope}
 
-`ask_user`와 `post_question`으로 위임된 모델이 직접 대화를 시작하는 기능, 위임 명령 자체에 대한 승인, 여러 승인자의 정족수, 여러 대화의 통합 승인함, 독립 업무 간 기억 공유는 포함하지 않는다. 도구 실행 승인과 추가 업무 지시는 별개다.
+`ask_user`와 `post_question`으로 위임된 모델이 직접 대화를 시작하는 기능, 위임 명령 자체에 대한 승인, 여러 승인자의 정족수, 여러 대화의 통합 승인함, 서로 다른 대화 간 자원 승인 공유는 포함하지 않는다. 도구 실행 승인과 추가 업무 지시는 별개다.
 
 ## 이전 버전의 검증 근거 {#verified}
 

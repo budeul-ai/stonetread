@@ -11,6 +11,14 @@ pub(super) fn ask_for_call(
     live: &mut Live,
     mut question: stonetread_core::NewQuestion,
 ) -> Option<crate::ToolOutcomeReason> {
+    let resource = question
+        .body
+        .remember
+        .as_ref()
+        .is_some_and(stonetread_core::RememberOffer::is_resource);
+    if resource && live.approval.resource_thread.is_none() {
+        question.body.remember = None;
+    }
     if is_child(live) {
         let policy = &live.approval;
         let has_approver = question.body.account_owner.is_some()
@@ -24,7 +32,7 @@ pub(super) fn ask_for_call(
             tracing::info!(?reason, "delegated call could not ask for approval");
             return Some(reason);
         }
-        if policy.origin.task.is_some() && !policy.reuse_thread_grants {
+        if !resource && policy.origin.task.is_some() && !policy.reuse_thread_grants {
             question.body.remember = None;
         }
         // Direct questions can reconstruct their origin from the original journal.

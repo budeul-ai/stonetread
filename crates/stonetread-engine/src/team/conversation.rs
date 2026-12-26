@@ -14,7 +14,7 @@ use super::{Inner, TaskSnapshot, Team, invalid};
 #[non_exhaustive]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent, opt-in settings"
+    reason = "independent, opt-in settings"
 )]
 pub struct TaskOptions {
     /// Copy recent public text once, before the task instruction.
@@ -29,6 +29,9 @@ pub struct TaskOptions {
     /// Use this conversation's grants when checking a call made by the task.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reuse_thread_grants: bool,
+    /// Allow the root task to share only explicit resource offers in this conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_resource_grants: bool,
 }
 
 impl TaskOptions {
@@ -49,6 +52,16 @@ impl TaskOptions {
     #[must_use]
     pub const fn reuse_thread_grants(mut self, enabled: bool) -> Self {
         self.reuse_thread_grants = enabled;
+        self
+    }
+
+    /// Let this root task use and remember resource-scoped approvals in its
+    /// originating conversation. This does not enable ordinary thread grants,
+    /// or pass this permission to delegated children. The gate must supply a
+    /// [resource offer](stonetread_core::RememberOffer::for_resource) on each call.
+    #[must_use]
+    pub const fn reuse_resource_grants(mut self, enabled: bool) -> Self {
+        self.reuse_resource_grants = enabled;
         self
     }
 
@@ -317,9 +330,11 @@ mod approval_tests {
         });
         let original: Team = serde_json::from_value(raw).unwrap();
         assert!(!original.delegated_approvals && !original.options.reuse_thread_grants);
+        assert!(!original.options.reuse_resource_grants);
         verify_replay(&original, &team, "r").unwrap();
         for options in [
             TaskOptions::new().reuse_thread_grants(true),
+            TaskOptions::new().reuse_resource_grants(true),
             TaskOptions::new().refuse_questions(true),
         ] {
             let mut candidate = team.clone();

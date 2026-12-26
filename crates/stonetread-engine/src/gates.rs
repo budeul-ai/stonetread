@@ -16,6 +16,13 @@ pub(crate) enum Decision {
     Deny(String),
 }
 
+impl Decision {
+    pub(crate) fn resource_approval(&self) -> bool {
+        matches!(self, Self::Ask { input: false, ask, .. }
+            if ask.offer().is_some_and(stonetread_core::RememberOffer::is_resource))
+    }
+}
+
 /// The stricter of the two gates wins. `app` is `None` when there is no
 /// application gate, or when the own gate refused and it was not called. `may_ask` is false for
 /// client tools and the framework's tools, whose own gate is `Open`.
@@ -27,9 +34,12 @@ pub(crate) fn combine(
     // Checked first, on every gate result given: a gate that offers a key that is not a key
     // has failed, and a gate that fails refuses (runtime.md "gate가 실패하면 거절이다").
     let offers_a_bad_key = |gate: &PermissionDecision| match gate {
-        PermissionDecision::Approval(ask) | PermissionDecision::Input(ask) => ask
-            .offer()
-            .is_some_and(|offer| check_grant_key(&offer.key).is_err()),
+        PermissionDecision::Approval(ask) | PermissionDecision::Input(ask) => {
+            ask.offer().is_some_and(|offer| {
+                check_grant_key(&offer.key).is_err()
+                    || !offer.allows(stonetread_core::Remember::Thread)
+            })
+        }
         PermissionDecision::Open | PermissionDecision::Deny(_) => false,
     };
     if offers_a_bad_key(&own) || matches!(&app, Some(Ok(gate)) if offers_a_bad_key(gate)) {
@@ -90,6 +100,15 @@ fn joined(mut ask: Ask, other: &Ask, input: bool) -> Decision {
         ask.message.push_str(&other.message);
     }
     if input || ask.offer() != other.offer() {
+        // Dropping an ordinary offer makes it one-shot. Dropping a resource
+        // would also erase its version from the approval and retry fingerprint.
+        if [ask.offer(), other.offer()]
+            .into_iter()
+            .flatten()
+            .any(stonetread_core::RememberOffer::is_resource)
+        {
+            return Decision::Deny(PERMISSION_NOT_CHECKED.to_owned());
+        }
         ask.remember = None;
     }
     ask.expires_in = match (ask.expires_in, other.expires_in) {
@@ -218,6 +237,38 @@ mod tests {
             true,
         );
         assert_eq!(asks(&decision), (true, "which?\ntool?"));
+    }
+
+    #[test]
+    fn combined_gates_never_drop_the_bound_resource() {
+        let resource = |key| {
+            let offer = stonetread_core::RememberOffer::for_resource(
+                "read",
+                key,
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap();
+            PermissionDecision::Approval(Ask::new("Read?").remember(offer))
+        };
+        for other in [
+            PermissionDecision::approval("Read?"),
+            PermissionDecision::approval("Read?").remember("ordinary"),
+            PermissionDecision::input("Read?", serde_json::json!({"type":"string"})),
+            resource("doc/2"),
+        ] {
+            for (tool, app) in [
+                (resource("doc/1"), other.clone()),
+                (other, resource("doc/1")),
+            ] {
+                assert!(matches!(
+                    combine(tool, Some(Ok(app)), true),
+                    Decision::Deny(_)
+                ));
+            }
+        }
+        for other in [PermissionDecision::Open, resource("doc/1")] {
+            assert!(combine(resource("doc/1"), Some(Ok(other)), true).resource_approval());
+        }
     }
 
     #[test]

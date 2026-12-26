@@ -25,7 +25,7 @@ Tool의 호출 정책은 검증한 인자와 `ToolContext`를 읽는다. Toolset
 | 허용 | 허용 | 실행 |
 | 허용 | 승인 또는 입력 필요 | 앱이 만든 질문을 열고 대기 |
 | 승인 또는 입력 필요 | 허용 | 도구가 요구한 질문으로 대기 |
-| 승인 또는 입력 필요 | 승인 또는 입력 필요 | 두 정책의 문구를 함께 보여 주고 한 번 응답받는다. 입력이 있으면 그 값이 필요하며, 두 입력 스키마가 다르면 호출을 거절한다. 두 승인이 같은 기억 조건을 제시한 경우에만 Grant를 재사용한다. |
+| 승인 또는 입력 필요 | 승인 또는 입력 필요 | 두 정책의 문구를 함께 보여 주고 한 번 응답받는다. 입력이 있으면 그 값이 필요하며, 두 입력 스키마가 다르면 호출을 거절한다. 두 승인이 같은 기억 조건을 제시한 경우에만 Grant를 재사용한다. [자원 승인](#resource-grants)의 조건이 서로 다르면 실행을 거절한다. |
 | 어느 한쪽에서 거절하거나 정책 확인 실패 | | 호출을 `denied`로 기록하고 모델에 사유 전달 |
 
 Tool에 `approval`과 인자별 호출 정책을 함께 지정하면 거절, 입력, 승인, 허용 순서로 적용한다. `gate`가 Rust의 `PermissionDecision::input(..)` 또는 Python의 `PermissionDecision.input(...)`을 반환하면 사용자가 입력을 보낸다. 그 값은 Tool 본문에서 `cx.input()` 또는 `ctx.input`으로 읽는다. 클라이언트 도구, `ask_user`, `read_skill_file`에 앱의 호출 정책이 승인이나 입력을 요구하면 해당 호출은 거절된다. `read_skill`은 승인만 받는다.
@@ -84,6 +84,32 @@ Rust와 Python 모두 질문을 만들 때와 실행 직전에 승인 조건을 
 설정 화면에서는 `grants`로 조회하고 `revoke_grant`로 철회한다. 관리자가 `grant`로 사전 승인을 등록할 때도 요청자와 실행 범위를 명시한다. 철회와 호출 시작이 경합하면 Store가 실행 직전까지 Grant의 유효성을 확인한다.
 
 `upto`는 새 답에만 적용된다. 저장된 Grant의 매칭과 사전 승인은 유지한다. 예전 질문에 대한 답이 승인 재개 직전에 동의를 만들 수 있으므로 권한을 줄이려면 [키 교체와 미결 질문 처리](declarative-permissions.md#narrowing)를 확인한다. 두 정책이 모두 물으면 상한까지 같아야 제안을 남긴다. 기본 상한은 저장된 질문과 지문에서 생략하고 복구할 때 `thread`를 적용한다.
+
+### 같은 대화에서 한 자원만 다시 승인 없이 사용하기 {#resource-grants}
+
+Rust 앱이 독립 Task 사이에서 특정 문서의 미리보기만 다시 허용하려면 작업을 시작할 때와 도구 호출을 판정할 때 각각 범위를 지정한다. 대화의 일반 Grant를 공유하는 설정은 그대로 둔다.
+
+```rust
+use std::time::Duration;
+use stonetread::{Ask, PermissionDecision, RememberOffer, TaskOptions};
+
+fn preview(resource: &[u8]) -> stonetread::Result<PermissionDecision> {
+    let offer = RememberOffer::for_resource("preview", resource, Duration::from_secs(300))?;
+    Ok(PermissionDecision::Approval(
+        Ask::new("이 문서의 현재 버전을 5분 동안 미리 볼까요?").remember(offer),
+    ))
+}
+
+let options = TaskOptions::new().reuse_resource_grants(true);
+```
+
+- `resource`에는 앱이 확인한 업무 ID, 연결 판본, 문서 ID와 버전 등 승인 경계를 결정하는 값을 순서가 고정된 형태로 직렬화한다. 모델이 제시한 값은 먼저 원본과 대조한다. 도구 인자가 달라도 같은 범위로 승인할 수 있는지 앱의 gate에서 판단한다.
+- `action`은 공백 없는 ASCII 키다. 자원 바이트는 비어 있으면 안 되고 유효 기간은 양의 밀리초 단위다. 엔진은 실제 도구명, Toolset과 계정 소유자 ID를 추가해 불투명한 승인 키를 만든다. 자원 원문은 키에 남지 않는다. 질문의 `remember.key`는 발급된 Grant의 `key`와 일치한다. 질문을 보관하지 않은 관리 화면은 같은 `for_resource` 결과에 `bind_tool("docs__get", Some("docs"), account_owner)`를 한 번 적용해 키를 구한다. 로컬 도구에는 `bind_tool("preview", None, None)`을 사용한다. gate에서는 엔진이 바인딩하므로 원래 offer를 반환한다.
+- 처음에는 `delegated_approvals(true)`가 켜진 Runtime에서 `questions_for`로 질문을 읽는다. `offer.is_resource()`이면 이번 호출만 승인하거나 `Answer::approve(&q.id).remember(Remember::Thread)`로 기억할 수 있다. 외부 계정 소유자가 있으면 그 소유자, 없으면 원래 요청자만 기억할 수 있다. `Always`와 `any_requester`는 허용하지 않는다.
+- 다음 루트 Task에도 같은 옵션을 지정한다. 원래 대화, 담당 Agent, 요청자, 대상 계정, 승인자, 자원, 실제 도구, 동작과 기간이 모두 일치해야 한다. 자식 작업은 이 선택을 물려받지 않는다. 일반 대화 승인이나 `NewGrant`로 자원 승인을 대신할 수 없다. 화면에서는 `Grant::is_resource()`로 구분하고 `revoke_grant`로 철회한다.
+- Tool과 Runtime이 모두 질문하면 양쪽의 자원 제안이 같아야 한다. 한쪽만 자원을 지정하거나 자원·기간이 다르면 판본을 확인할 수 없어 차단한다. 한쪽이 `Open`이면 다른 쪽의 자원 조건을 적용한다.
+- 순차 도구가 앞에서 자원을 변경할 수 있어 첫 승인, 기억한 승인, 명시적 재실행 모두 실제 시작 직전에 조건을 다시 확인한다. 대기 중 판본이 바뀌거나 기억한 승인이 만료·철회되면 시작 전 호출은 거절하고 이미 실행한 호출은 결과 불명으로 남긴다. 새 요청은 현재 정책으로 판단한다.
+- 결과가 불명확하면 멱등성 선언이 있어도 자동 재실행하지 않는다. 재실행 질문은 별도 결정을 받아야 하고 기억할 수 없다. 같은 외부 효과를 새 호출 ID로 다시 요청하는 경우는 앱의 중복 처리 규칙으로 보호한다.
 
 ### 어느 계정으로 하는가 (Q6)
 

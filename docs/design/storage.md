@@ -234,7 +234,7 @@ stonetread-agui가 쓰는 읽기다.
 
 - **다시 실행은 한 번이고 호출에 센다**(`retries`, 0이나 1). 다시 `running`으로 적는 쓰기가 `retries = 0`일
   때만 1로 올린다. 어느 pod가 찾든 두 번째는 고칠 행을 찾지 못한다.
-- **`idempotent`로 선언한 도구**는 누가 허용했든 스스로 한 번 다시 실행한다.
+- **`idempotent`로 선언한 도구**는 한 번 자동 재실행할 수 있다. [자원 승인](permissions.md#resource-grants)이 필요했던 호출은 재실행 전에 새로 묻는다.
 - **그 밖에는 `allowed_by`가 정한다.** `approval`이나 `grant`면 사람에게 한 번 묻는다(`retry` 질문). `gate`면
   모델이 "결과를 알 수 없다"를 읽는다.
 - **상태의 길.** `unknown` → `awaiting_approval` → `approved` → `running`(`retries` 1) → 결과. 거절하면 호출은
@@ -257,8 +257,9 @@ thread에서다. 승인 선언이나 `gate`가 기억 키를 제안한 질문에
 | 어디서 | `scope_id` | 그 thread. NULL은 그 Agent 키를 쓰는 모든 thread다 |
 
 - **넓어지지 않는다.** 다른 Agent, 다른 계정, 다른 키에는 맞지 않는다. 계정은 바이트로 비교한다.
-- **키와 계정의 규칙.** 키는 id와 같은 규칙(공백 없는 인쇄할 수 있는 ASCII 1~128자)이고, 계정은 255자까지다.
+- **키와 계정의 규칙.** 앱이 지정하는 키는 공백 없는 ASCII 1~128자이고 계정은 255자까지다.
   넣을 때 Agent, 시킨 사람, 준 사람, thread의 id도 본다. 맞지 않으면 `INVALID_ARGUMENT`다.
+- [자원 승인](permissions.md#resource-grants)도 같은 행과 답변 트랜잭션을 사용한다. SDK가 만드는 키는 공백을 포함한 버전 접두어로 일반 앱 키와 구별한다. 원래 대화와 요청자 한 명, 응답 질문, 유한한 만료 시각이 필요하며 `NewGrant`로 발급할 수 없다.
 - **`''`는 언제나 "누가 시키든"이다.** 검사 제약 `ck_grants_requester`가 `any_requester`와 `requested_by`를
   묶는다: `any_requester = 1`이면 `''`, 0이면 `''`가 아닌 사람이다. run의 `requested_by`에서 `''`는 "시킨
   사람이 없다"는 뜻이라, 시킨 사람이 없는 run에는 기억할 것을 내놓지 않고(호출 정책이 기억을 제안해도 질문에 싣지

@@ -72,9 +72,27 @@ fn fingerprint(
 }
 
 impl Exec {
+    fn bind_resource(&self, mut decision: Decision) -> Decision {
+        if let Decision::Ask {
+            input: false, ask, ..
+        } = &mut decision
+            && let Some(offer) = &mut ask.remember
+            && offer.is_resource()
+        {
+            let Some(bound) =
+                offer.bind_tool(&self.name, self.toolset.as_deref(), self.owner.as_ref())
+            else {
+                return Decision::Deny(PERMISSION_NOT_CHECKED.to_owned());
+            };
+            *offer = bound;
+        }
+        decision
+    }
+
     /// Only a gated call or an adapter with bound arguments needs a proof here.
     pub(super) async fn first_decision(&mut self, live: &Live) -> Result<Decision, Exit> {
         let decision = gate_call(live, self, None).await?;
+        self.resource_approval = decision.resource_approval();
         let checked = self.preparation.fingerprint();
         if matches!(decision, Decision::Ask { .. })
             || (matches!(decision, Decision::Open) && checked.is_some())
@@ -97,15 +115,37 @@ impl Exec {
         let Some(offer) = ask.offer().filter(|_| !input) else {
             return Ok(None);
         };
+        let resource = offer.is_resource();
+        if resource && (live.approval.resource_thread.is_none() || self.requested_by.is_none()) {
+            return Ok(None);
+        }
         let lookup = GrantLookup {
             agent: live.key().clone(),
             key: offer.key.clone(),
             account: self.account.clone(),
             requested_by: self.requested_by.clone(),
-            scope: super::grant_scope(live),
+            scope: super::grant_scope(live, resource),
         };
         let grant = read(|| live.store().find_grant(&lookup)).await?;
-        Ok(grant.filter(|grant| grant_covers(self.account.as_deref(), joint, offer, grant)))
+        Ok(grant.filter(|grant| {
+            // Ordinary lookups may fall back to anyone or every thread. A
+            // resource offer must match the original person and scope exactly.
+            if resource
+                && (!grant.is_resource()
+                    || grant.thread.as_ref() != Some(&lookup.scope)
+                    || grant.agent != lookup.agent
+                    || grant.key != lookup.key
+                    || grant.requested_by != self.requested_by
+                    || Some(&grant.granted_by)
+                        != self.owner.as_ref().or(self.requested_by.as_ref()))
+            {
+                return false;
+            }
+            // The exact resource key includes the lifetime both gates offered.
+            // A renewed row keeps its first creation time, so comparing that
+            // time to a later expiry would reject a legitimate renewal.
+            grant_covers(self.account.as_deref(), joint && !resource, offer, grant)
+        }))
     }
 
     /// Keep the current proof for a possible retry question, even after takeover.
@@ -363,7 +403,7 @@ pub(crate) async fn gate_call(
     if app.as_ref().is_some_and(Result::is_err) {
         tracing::warn!("runtime permission check failed");
     }
-    let decision = combine(own, app, may_ask);
+    let decision = exec.bind_resource(combine(own, app, may_ask));
     if let (Some(target), Decision::Ask { input, .. }) = (target, &decision) {
         if *input {
             return Ok(Decision::Deny(crate::sentences::CANNOT_ASK.to_owned()));

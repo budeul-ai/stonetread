@@ -26,8 +26,52 @@ use crate::sentences::{
 use crate::skills;
 use crate::tool_host::Host;
 
+/// Earlier ordered tools may have changed a resource since this batch was
+/// approved. Both a remembered grant and a person's approval or retry must
+/// still match the original terms at the point of execution.
+async fn recheck_resources(live: &Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit> {
+    use crate::recheck::{Recheck, recheck_gate};
+    if !execs.iter().any(|exec| exec.resource_approval) {
+        return Ok(execs);
+    }
+    let mut ready = Vec::new();
+    let mut refused = Batch::default();
+    for mut exec in execs {
+        if exec.resource_approval {
+            exec.preparation = stonetread_core::ToolPreparation::default();
+            if !matches!(recheck_gate(live, &mut exec).await?, Recheck::Asks)
+                || !exec.resource_approval
+            {
+                refused.resource_changed(live, &exec);
+                continue;
+            }
+        }
+        ready.push(exec);
+    }
+    refused.write(live).await?;
+    Ok(ready)
+}
+
+impl Batch {
+    fn resource_changed(&mut self, live: &Live, exec: &Exec) {
+        use ToolCallStatus::{Approved, Denied, Pending, Unknown};
+        let from = if exec.allowed_by == AllowedBy::Grant {
+            Pending
+        } else {
+            Approved
+        };
+        let (to, message) = if exec.retry {
+            (Unknown, tool_said(RESULT_UNKNOWN, exec.said.as_deref()))
+        } else {
+            (Denied, crate::sentences::PERMISSION_NOT_CHECKED.to_owned())
+        };
+        self.result(live, &exec.key, (from, to), message, None, None);
+    }
+}
+
 /// One `start_tool_calls` for these calls, read by what was asked. Returns the calls to run.
 async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit> {
+    let execs = recheck_resources(live, execs).await?;
     if execs.is_empty() {
         return Ok(Vec::new());
     }
@@ -62,7 +106,13 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
             ToolCallStarted::GrantGone | ToolCallStarted::WrongStatus(ToolCallStatus::Pending)
                 if exec.allowed_by == AllowedBy::Grant && !exec.retry =>
             {
-                // The grant is gone: the call asks after all.
+                // Match the resource check above even if revocation won
+                // only at the store fence. Never reopen the old resource.
+                if exec.resource_approval {
+                    batch.resource_changed(live, &exec);
+                    continue;
+                }
+                // The ordinary grant is gone: the call asks after all.
                 if let Some((input, ask)) = &exec.ask {
                     let question = questions::gate_question(
                         &exec.shown(),

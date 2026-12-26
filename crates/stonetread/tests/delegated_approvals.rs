@@ -150,7 +150,8 @@ async fn completed(task: &TaskHandle) -> TaskSnapshot {
 }
 
 macro_rules! both {
-    ($($case:ident),* $(,)?) => {$(
+    ($($case:ident),* $(,)?) => { both!("st_delegated"; $($case),*); };
+    ($prefix:literal; $($case:ident),* $(,)?) => {$(
         mod $case {
             use super::*;
 
@@ -166,7 +167,7 @@ macro_rules! both {
             #[tokio::test]
             #[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
             async fn mysql() {
-                let Some(db) = TestDatabase::create("st_delegated").await else { return; };
+                let Some(db) = TestDatabase::create($prefix).await else { return; };
                 let app = App::new(Arc::new(db.store()), Arc::new(db.second_store().await), db.clock().clone());
                 tokio::time::timeout(Duration::from_secs(60), Box::pin(super::$case(app)))
                     .await.unwrap();
@@ -189,3 +190,6 @@ mod outcomes;
 
 #[path = "delegated_approvals/lookup.rs"]
 mod lookup;
+
+#[path = "delegated_approvals/resources.rs"]
+mod resources;
