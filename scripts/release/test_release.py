@@ -168,11 +168,25 @@ class RegistryChecks(unittest.TestCase):
                     "yanked": False,
                 })
 
-            def matches(rows):
-                get.return_value = io.BytesIO(json.dumps({"urls": rows}).encode())
+            index = [{"filename": row["filename"], "hashes": row["digests"], "yanked": False}
+                     for row in files]
+
+            def matches(rows, listed=index):
+                get.side_effect = [
+                    io.BytesIO(json.dumps({"urls": rows}).encode()),
+                    io.BytesIO(json.dumps({"files": listed}).encode()),
+                ]
                 return check_registries.pypi_matches(Path(tmp), "0.1.0")
 
             self.assertTrue(matches(files))
+            request = get.call_args.args[0]
+            self.assertEqual(request.full_url, "https://pypi.org/simple/stonetread/")
+            self.assertEqual(request.get_header("Accept"), "application/vnd.pypi.simple.v1+json")
+            self.assertTrue(matches(files, [*index, {"filename": "unrelated-version"}]))
+            self.assertFalse(matches(files, index[:-1]))
+            for change in [{"yanked": True}, {"yanked": "withdrawn"}, {"hashes": {"sha256": "changed"}}]:
+                with self.assertRaisesRegex(SystemExit, "Unexpected PyPI installer artifact"):
+                    matches(files, [index[0] | change, *index[1:]])
             self.assertFalse(matches(files[:-1]))
             for change in [{"yanked": True}, {"filename": "unverified"}, {"digests": {"sha256": "changed"}}]:
                 with self.assertRaisesRegex(SystemExit, "Unexpected PyPI artifact"):

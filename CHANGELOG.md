@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.8
+
+- Rust hosts can withdraw a pending tool approval using the original run and question. This closes only that unstarted call. Other questions, grants and user decisions are preserved. Repeating the same withdrawal is safe after a lost reply or worker handoff.
+- Memory and MySQL stores support withdrawal without a schema change. Update all workers that can resume a run before enabling it. A custom store must implement the operation to support it.
+- Release verification checks the Python installer index as well as the release metadata before installing the published wheels.
+
 ## 0.3.7
 
 - Inspect a task input and the run reserved for it in Rust and Python. A reserved run or a reply does not establish that the instruction was followed. Run preparation now exposes the task's team link.

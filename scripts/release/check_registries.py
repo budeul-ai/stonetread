@@ -6,7 +6,7 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import publish_crates
 import verify
@@ -29,7 +29,28 @@ def pypi_matches(directory, version):
         name = item["filename"]
         verify.check(not item["yanked"] and expected.get(name) == item["digests"]["sha256"],
                      f"Unexpected PyPI artifact {name}")
-    return set(expected) == {item["filename"] for item in files}
+    if set(expected) != {item["filename"] for item in files}:
+        return False
+
+    # The installer index can lag behind the version-specific JSON endpoint.
+    # Wait for the tested wheels there too. A mismatch is a hard error.
+    request = Request("https://pypi.org/simple/stonetread/",
+                      headers={"Accept": "application/vnd.pypi.simple.v1+json"})
+    try:
+        with urlopen(request, timeout=30) as response:
+            indexed = json.load(response)["files"]
+    except HTTPError as error:
+        if error.code == 404:
+            return False
+        raise
+    present = set()
+    for item in indexed:
+        name = item["filename"]
+        if name in expected:
+            verify.check(item["yanked"] is False and item["hashes"]["sha256"] == expected[name],
+                         f"Unexpected PyPI installer artifact {name}")
+            present.add(name)
+    return present == set(expected)
 
 
 def main():
