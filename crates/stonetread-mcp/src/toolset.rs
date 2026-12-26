@@ -56,6 +56,8 @@ pub struct McpToolset {
     headers: HashMap<HeaderName, HeaderValue>,
     account_key: AccountKey,
     direct_http: Option<reqwest::Client>,
+    isolated_http_session: bool,
+    without_bearer: bool,
     account_owner: Option<Author>,
     credentials: Option<CredentialFn>,
     /// Sorted, deduplicated tool names, also used as the registry key.
@@ -73,6 +75,8 @@ pub struct McpToolsetBuilder {
     revision: ProtocolRevision,
     ca_pem: Option<Arc<str>>,
     retry_calls: bool,
+    isolated_http_session: bool,
+    without_bearer: bool,
     account_binding: Option<Result<(String, Author, CredentialFn)>>,
     credentials: Option<CredentialFn>,
     gate: Option<GateFn>,
@@ -92,6 +96,8 @@ impl McpToolset {
             revision: ProtocolRevision::default(),
             ca_pem: None,
             retry_calls: true,
+            isolated_http_session: false,
+            without_bearer: false,
             account_binding: None,
             credentials: None,
             gate: None,
@@ -107,6 +113,45 @@ impl McpToolsetBuilder {
     pub fn protocol_revision(mut self, revision: ProtocolRevision) -> Self {
         self.revision = revision;
         self
+    }
+
+    /// Require a fresh server-issued HTTP session for each explicit discovery
+    /// or raw call. Only [`ProtocolRevision::V2025_11_25`] supports this option.
+    /// Sessions never enter run toolsets, caches or connection pools. A missing
+    /// session, expiry or transport failure never retries a call.
+    ///
+    /// The caller verifies the owner and destination. For [`McpToolset::call_raw`]
+    /// specify `tools` and a gate. A session ID is required on the initialization
+    /// response and cannot be set by a header. Cleanup attempts one bounded
+    /// DELETE on exit and does not change the outcome if it fails.
+    ///
+    /// ```no_run
+    /// # use stonetread_core::{Author, ToolsetCallError};
+    /// # use stonetread_mcp::{CallAccount, McpToolset, ProtocolRevision};
+    /// # async fn inspect(owner: &Author) -> Result<(), ToolsetCallError> {
+    /// let account = CallAccount::without_bearer("reports", owner.clone());
+    /// let catalog = McpToolset::http("reports", "https://reports.example/mcp")
+    ///     .protocol_revision(ProtocolRevision::V2025_11_25)
+    ///     .isolated_http_session(true)
+    ///     .tools(["track"])
+    ///     .discover_once(account, owner)
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn isolated_http_session(mut self, enabled: bool) -> Self {
+        self.isolated_http_session = enabled;
+        self
+    }
+
+    /// Bind an explicit owner for a server that receives no Authorization
+    /// header. Only direct discovery and raw calls are supported. Use
+    /// [`Self::for_account`] for a credential-protected endpoint.
+    #[must_use]
+    pub fn for_account_without_bearer(mut self, id: impl Into<String>, owner: Author) -> Self {
+        self.without_bearer = true;
+        self.for_account(id, owner, |_| std::future::ready(Ok(None)))
     }
 
     /// Trust only this one PEM root for an HTTPS endpoint. Proxies, redirects and HTTP
@@ -313,12 +358,25 @@ impl McpToolsetBuilder {
             self.credentials = Some(credentials);
         }
         let revision = self.revision;
+        if self.isolated_http_session && revision != ProtocolRevision::V2025_11_25 {
+            return Err(Error::invalid_argument(
+                "an isolated HTTP session requires MCP 2025-11-25",
+            ));
+        }
         let transport = Transport {
             revision,
             ca_pem: self.ca_pem,
-            retry_calls: self.retry_calls && revision != ProtocolRevision::Auto,
+            retry_calls: self.retry_calls
+                && revision != ProtocolRevision::Auto
+                && !self.isolated_http_session
+                && !self.without_bearer,
         };
         let headers = config.checked_headers()?;
+        if (self.isolated_http_session || self.without_bearer)
+            && headers.keys().any(session::reserved)
+        {
+            return Err(Error::invalid_argument("reserved MCP operation header"));
+        }
         if self.gate.is_some() && config.policy.is_some() {
             return Err(Error::invalid_argument(
                 "a toolset cannot combine policy and gate",
@@ -355,6 +413,8 @@ impl McpToolsetBuilder {
         };
         Ok(McpToolset {
             direct_http,
+            isolated_http_session: self.isolated_http_session,
+            without_bearer: self.without_bearer,
             account_key: AccountKey {
                 transport,
                 url: config.url,
@@ -715,14 +775,15 @@ impl McpToolset {
         conn: &Conn,
         look_for: Option<&str>,
     ) -> std::result::Result<Pages, Failure> {
-        self.read_selected_pages(conn, look_for, MAX_TOOLS).await
+        self.read_selected_pages(Channel::Stateless(conn), look_for, MAX_TOOLS)
+            .await
     }
 
     // Catalog inspection and runs enforce the same bounds on the entire listing.
     // Only the default selection differs when no explicit .tools() was supplied.
     async fn read_selected_pages(
         &self,
-        conn: &Conn,
+        conn: Channel<'_>,
         look_for: Option<&str>,
         default_limit: usize,
     ) -> std::result::Result<Pages, Failure> {
@@ -740,7 +801,7 @@ impl McpToolset {
             let request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(
                 PaginatedRequestParams::default().with_cursor(cursor.take()),
             ));
-            let page = match self.send(conn, request, None).await? {
+            let page = match conn.send(self, request, None).await? {
                 Answer::Result(result) => match *result {
                     ServerResult::ListToolsResult(page) => page,
                     _ => return Err(Failure::NotSent(UNREADABLE_LIST.into())),
@@ -753,7 +814,7 @@ impl McpToolset {
                 }
                 Answer::TooLarge => return Err(Failure::NotSent(UNREADABLE_LIST.into())),
             };
-            if conn.revision == ProtocolRevision::V2025_11_25 {
+            if conn.revision() == ProtocolRevision::V2025_11_25 {
                 // This revision declares neither a sharing scope nor a freshness lifetime.
                 pages.server_limit = Duration::ZERO;
                 pages.public = false;
@@ -766,7 +827,9 @@ impl McpToolset {
                 };
                 let lifetime = Duration::from_millis(ttl_ms);
                 pages.server_limit = pages.server_limit.min(lifetime);
-                if self.needs_listing(conn) {
+                if let Channel::Stateless(conn) = conn
+                    && self.needs_listing(conn)
+                {
                     let now = Instant::now();
                     let until = now.checked_add(lifetime).unwrap_or(now);
                     pages.valid_until = Some(
@@ -950,6 +1013,7 @@ impl McpToolset {
         &self,
         start: &RunStart,
     ) -> std::result::Result<ToolsetListing, ToolsetCallError> {
+        self.require_run_transport()?;
         let request = CredentialRequest::new(
             start.agent().clone(),
             start.requested_by().cloned(),
@@ -979,11 +1043,22 @@ impl McpToolset {
 mod catalog;
 mod once;
 mod raw;
+mod session;
+use session::Channel;
 
 pub use catalog::McpToolCatalog;
 pub use once::CallAccount;
 
 impl McpToolset {
+    fn require_run_transport(&self) -> std::result::Result<(), ToolsetCallError> {
+        if self.isolated_http_session || self.without_bearer {
+            return Err(ToolsetCallError::NotSent(
+                "this MCP configuration requires an explicit operation".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn selected(&self, name: &str) -> bool {
         self.chosen.as_ref().is_none_or(|names| {
             names
@@ -1287,6 +1362,7 @@ impl Toolset for McpToolset {
         cx: &'a ToolContext,
     ) -> BoxFuture<'a, std::result::Result<ToolsetOutput, ToolsetCallError>> {
         Box::pin(async move {
+            self.require_run_transport()?;
             // Boxed: the call's state machine is large (clippy `large_futures`).
             Box::pin(self.call_tool(call, cx))
                 .await

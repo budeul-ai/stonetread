@@ -43,6 +43,11 @@ pub enum Raw {
     Close,
     /// Send the status line and half of a body, then close.
     PartialThenClose,
+    /// Send headers and a partial JSON body, then either hang or disconnect.
+    PartialBody {
+        headers: Vec<(&'static str, String)>,
+        hang: bool,
+    },
     /// Answer `200 text/event-stream`, write these frames, then close the connection.
     SseThenClose(Vec<String>),
     /// Wait this long, then answer as the inner one says.
@@ -258,6 +263,21 @@ async fn serve(
                 return;
             }
             Raw::Close => return,
+            Raw::PartialBody { headers, hang } => {
+                let mut head = String::from(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 500\r\n",
+                );
+                for (name, value) in headers {
+                    let _ = write!(head, "{name}: {value}\r\n");
+                }
+                head.push_str("\r\n{");
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.flush().await;
+                if hang {
+                    ct.cancelled().await;
+                }
+                return;
+            }
             Raw::PartialThenClose => {
                 let _ = stream
                     .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 500\r\n\r\n{\"jsonrpc\":\"2.0\",")

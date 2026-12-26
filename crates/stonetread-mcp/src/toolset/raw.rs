@@ -11,7 +11,10 @@ use stonetread_core::limits::{
 };
 use stonetread_core::{PermissionDecision, ToolContext, Toolset, ToolsetCall, ToolsetCallError};
 
-use super::{Answer, McpToolset, before_dispatch, call_credential, call_request, until_stopped};
+use super::{
+    Answer, Channel, MAX_TOOLS, McpToolset, before_dispatch, call_credential, call_request,
+    session::Session, until_stopped,
+};
 use crate::outcome::Failure;
 
 impl McpToolset {
@@ -29,7 +32,12 @@ impl McpToolset {
     /// false or timing out yields [`ToolsetCallError::NotSent`]. This method never reuses a
     /// cached MCP client or listing, follows a redirect or retries. An idle HTTPS transport
     /// may be reused for the same account, credential, server and tool scope for up to 30 seconds.
-    /// The application records the outcome, checks `isError` and controls result disclosure.
+    /// Isolated sessions and explicit connections without a bearer require the
+    /// original owner, selected tools and an explicit gate. Neither reuses a
+    /// transport across calls. Session cleanup runs in the background so
+    /// a slow DELETE cannot delay the tool result. The application records
+    /// the outcome, checks
+    /// `isError` and controls result disclosure.
     /// Do not replay an unknown outcome.
     ///
     /// ```no_run
@@ -51,6 +59,24 @@ impl McpToolset {
         cx: &ToolContext,
         before_call: impl Future<Output = bool>,
     ) -> Result<Value, ToolsetCallError> {
+        if (self.isolated_http_session || self.without_bearer)
+            && (self.account_owner.is_none()
+                || self.account_key.account.is_none()
+                || self.chosen.is_none()
+                || self.gate.is_none()
+                || cx.requested_by() != self.account_owner.as_ref()
+                || cx
+                    .approved_by()
+                    .is_some_and(|by| Some(by) != self.account_owner.as_ref())
+                || cx.scope().validate().is_err()
+                || cx.run_id().validate().is_err()
+                || cx.agent().validate().is_err()
+                || cx.tool_call_id().validate().is_err())
+        {
+            return Err(ToolsetCallError::NotSent(
+                "invalid MCP operation authorization".into(),
+            ));
+        }
         if !self.selected(&call.tool) {
             return Err(not_selected());
         }
@@ -72,6 +98,18 @@ impl McpToolset {
         {
             return Err(ToolsetCallError::NotSent("invalid MCP credential".into()));
         }
+        if self.isolated_http_session {
+            let session = until_stopped(cx, Box::pin(Session::open(self, token.as_deref())))
+                .await
+                .map_err(|error| redacted(&error))?;
+            let result =
+                Box::pin(self.call_checked(Channel::Isolated(&session), call, cx, before_call))
+                    .await;
+            // Drop schedules one bounded DELETE. Do not let a stalled cleanup
+            // consume the caller's deadline after the tool already answered.
+            drop(session);
+            return result;
+        }
         let transport = pool::Transport::take(self, token.as_deref(), &call.tool, cx)?;
         let conn = until_stopped(
             cx,
@@ -79,7 +117,22 @@ impl McpToolset {
         )
         .await
         .map_err(|error| redacted(&error))?;
-        let pages = until_stopped(cx, self.read_pages(&conn, None))
+        let result =
+            Box::pin(self.call_checked(Channel::Stateless(&conn), call, cx, before_call)).await?;
+        if result.get("isError").is_none_or(|error| error == false) {
+            transport.release();
+        }
+        Ok(result)
+    }
+
+    async fn call_checked(
+        &self,
+        conn: Channel<'_>,
+        call: ToolsetCall,
+        cx: &ToolContext,
+        before_call: impl Future<Output = bool>,
+    ) -> Result<Value, ToolsetCallError> {
+        let pages = until_stopped(cx, self.read_selected_pages(conn, None, MAX_TOOLS))
             .await
             .map_err(before_dispatch)
             .map_err(|error| redacted(&error))?;
@@ -112,15 +165,11 @@ impl McpToolset {
         let Value::Object(arguments) = call.arguments else {
             unreachable!()
         };
-        let answer = self
-            .send(&conn, call_request(&call.tool, Some(arguments)), Some(cx))
+        let answer = conn
+            .send(self, call_request(&call.tool, Some(arguments)), Some(cx))
             .await
             .map_err(|error| redacted(&error))?;
-        let result = raw_result(answer)?;
-        if result.get("isError").is_none_or(|error| error == false) {
-            transport.release();
-        }
-        Ok(result)
+        raw_result(answer)
     }
 }
 

@@ -11,7 +11,7 @@ use stonetread_core::{
 use super::{McpToolCatalog, McpToolsetBuilder, call_credential};
 use crate::credentials::CredentialRequest;
 
-/// The verified connection, its owner and a bearer token for [`McpToolsetBuilder::call_once`]
+/// The verified connection, its owner and optional bearer token for [`McpToolsetBuilder::call_once`]
 /// or [`McpToolsetBuilder::discover_once`].
 /// The token is borrowed for one operation. The account is consumed and has no debug, cloning
 /// or serialization implementation.
@@ -36,7 +36,7 @@ use crate::credentials::CredentialRequest;
 pub struct CallAccount<'a> {
     id: String,
     owner: Author,
-    token: &'a str,
+    token: Option<&'a str>,
 }
 
 impl<'a> CallAccount<'a> {
@@ -47,7 +47,19 @@ impl<'a> CallAccount<'a> {
         Self {
             id: id.into(),
             owner,
-            token,
+            token: Some(token),
+        }
+    }
+
+    /// Explicitly omit the bearer header for one endpoint that does not use
+    /// token authentication. An empty or missing credential is never a signal
+    /// to switch to this mode. The requesting owner is still checked.
+    #[must_use]
+    pub fn without_bearer(id: impl Into<String>, owner: Author) -> Self {
+        Self {
+            id: id.into(),
+            owner,
+            token: None,
         }
     }
 }
@@ -89,13 +101,13 @@ impl McpToolsetBuilder {
                 "invalid MCP discovery authorization".into(),
             ));
         }
-        let set = self
-            .account(id)
-            .account_owner(owner)
+        let mut builder = self.account(id).account_owner(owner);
+        builder.without_bearer = token.is_none();
+        let set = builder
             .retry_calls(false)
             .build_inner(true)
             .map_err(|_| ToolsetCallError::NotSent("invalid MCP discovery configuration".into()))?;
-        Box::pin(set.fresh_catalog(Some(token))).await
+        Box::pin(set.fresh_catalog(token)).await
     }
 
     /// Dispatch one operation the application authorized for the requesting account owner.
@@ -154,11 +166,18 @@ impl McpToolsetBuilder {
                 "invalid single-call authorization".into(),
             ));
         }
-        let credential = one_credential(call_credential(cx, &call.tool), token);
+        let builder = if let Some(token) = token {
+            self.for_account(
+                id,
+                owner,
+                one_credential(call_credential(cx, &call.tool), token),
+            )
+        } else {
+            self.for_account_without_bearer(id, owner)
+        };
         let context = cx.clone();
         let expected = call.clone();
-        let toolset = self
-            .for_account(id, owner, credential)
+        let toolset = builder
             .retry_calls(false)
             .gate(move |tool, args, active| {
                 if same_operation(&context, &expected, active, tool.name(), args) {
