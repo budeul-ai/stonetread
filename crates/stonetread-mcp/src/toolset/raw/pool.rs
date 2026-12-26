@@ -7,7 +7,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lru::LruCache;
-use stonetread_core::{Author, ToolContext, ToolsetCallError};
+use stonetread_core::{Author, ToolsetCallError};
 use tokio::time::Instant;
 
 use crate::{McpToolset, connect};
@@ -41,7 +41,7 @@ impl Transport {
         set: &McpToolset,
         token: Option<&str>,
         tool: &str,
-        cx: &ToolContext,
+        requested_by: Option<&Author>,
     ) -> Result<Self, ToolsetCallError> {
         let account = &set.account_key;
         let key = (!set.without_bearer && account.url.starts_with("https://")).then(|| {
@@ -53,7 +53,7 @@ impl Transport {
                 &set.name,
                 &set.chosen,
                 set.account_owner.as_ref().map(Author::id),
-                cx.requested_by().map(Author::id),
+                requested_by.map(Author::id),
                 token,
                 tool,
             );

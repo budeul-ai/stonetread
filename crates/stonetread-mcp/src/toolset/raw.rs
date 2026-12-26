@@ -9,13 +9,73 @@ use serde_json::Value;
 use stonetread_core::limits::{
     MAX_TOOLSET_SCHEMA_BYTES, MAX_TOOLSET_SCHEMA_DEPTH, check_json, check_schema_value, json_depth,
 };
-use stonetread_core::{PermissionDecision, ToolContext, Toolset, ToolsetCall, ToolsetCallError};
+use stonetread_core::{
+    Author, PermissionDecision, ToolContext, Toolset, ToolsetCall, ToolsetCallError,
+};
 
 use super::{
     Answer, Channel, MAX_TOOLS, McpToolset, before_dispatch, call_credential, call_request,
     session::Session, until_stopped,
 };
 use crate::outcome::Failure;
+
+/// Only runtime dispatches carry an engine grant. An owner operation has
+/// its own mandatory application check and never constructs a run context.
+#[derive(Clone, Copy)]
+pub(super) enum Dispatch<'a> {
+    Run(&'a ToolContext),
+    Raw(&'a ToolContext),
+    Owner {
+        requester: &'a Author,
+        token: Option<&'a str>,
+    },
+}
+
+impl<'a> Dispatch<'a> {
+    fn authorized_for(self, set: &McpToolset) -> bool {
+        match self {
+            Self::Owner { requester, token } => {
+                set.account_owner() == Some(requester)
+                    && set.account_key.account.is_some()
+                    && set.chosen.is_some()
+                    && set.gate.is_none()
+                    && set.credentials.is_none()
+                    && set.without_bearer == token.is_none()
+            }
+            Self::Run(cx) | Self::Raw(cx) => {
+                !set.private_transport()
+                    || (set.account_key.account.is_some()
+                        && set.chosen.is_some()
+                        && set.gate.is_some()
+                        && set.owner_context(cx))
+            }
+        }
+    }
+
+    fn context(self) -> Option<&'a ToolContext> {
+        match self {
+            Self::Run(cx) | Self::Raw(cx) => Some(cx),
+            Self::Owner { .. } => None,
+        }
+    }
+
+    fn requester(self) -> Option<&'a Author> {
+        match self {
+            Self::Run(cx) | Self::Raw(cx) => cx.requested_by(),
+            Self::Owner { requester, .. } => Some(requester),
+        }
+    }
+
+    async fn prepare<T>(
+        self,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        match self.context() {
+            Some(cx) => until_stopped(cx, work).await,
+            None => work.await,
+        }
+    }
+}
 
 impl McpToolset {
     /// Run one application-selected tool in its own credential scope. Returns the JSON
@@ -59,22 +119,16 @@ impl McpToolset {
         cx: &ToolContext,
         before_call: impl Future<Output = bool>,
     ) -> Result<Value, ToolsetCallError> {
-        Box::pin(self.dispatch_raw(call, cx, before_call, false)).await
+        Box::pin(self.dispatch_raw(call, Dispatch::Raw(cx), before_call)).await
     }
 
     pub(super) async fn dispatch_raw(
         &self,
         call: ToolsetCall,
-        cx: &ToolContext,
+        source: Dispatch<'_>,
         before_call: impl Future<Output = bool>,
-        from_run: bool,
     ) -> Result<Value, ToolsetCallError> {
-        if self.private_transport()
-            && (self.account_key.account.is_none()
-                || self.chosen.is_none()
-                || self.gate.is_none()
-                || !self.owner_context(cx))
-        {
+        if !source.authorized_for(self) {
             return Err(ToolsetCallError::NotSent(
                 "invalid MCP operation authorization".into(),
             ));
@@ -82,7 +136,7 @@ impl McpToolset {
         if !self.selected(&call.tool) {
             return Err(not_selected());
         }
-        if cx.is_cancelled()
+        if source.context().is_some_and(ToolContext::is_cancelled)
             || !call.arguments.is_object()
             || check_json("arguments", &call.arguments).is_err()
         {
@@ -90,43 +144,56 @@ impl McpToolset {
                 "cancelled or invalid tool call".into(),
             ));
         }
-        let request = call_credential(cx, &call.tool);
-        let token = until_stopped(cx, self.token(&request))
-            .await
-            .map_err(|error| redacted(&error))?;
+        let provided;
+        let token = match source {
+            Dispatch::Owner { token, .. } => token,
+            Dispatch::Run(cx) | Dispatch::Raw(cx) => {
+                let request = call_credential(cx, &call.tool);
+                provided = until_stopped(cx, self.token(&request))
+                    .await
+                    .map_err(|error| redacted(&error))?;
+                provided.as_deref()
+            }
+        };
         if token
-            .as_deref()
             .is_some_and(|value| value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()))
         {
             return Err(ToolsetCallError::NotSent("invalid MCP credential".into()));
         }
         if self.isolated_http_session {
-            let session = until_stopped(cx, Box::pin(Session::open(self, token.as_deref())))
+            let session = source
+                .prepare(Box::pin(Session::open(self, token)))
                 .await
                 .map_err(|error| redacted(&error))?;
-            let result = Box::pin(self.call_checked(
-                Channel::Isolated(&session),
-                call,
-                cx,
-                before_call,
-                from_run,
-            ))
-            .await;
+            let result =
+                Box::pin(self.call_checked(Channel::Isolated(&session), call, source, before_call))
+                    .await;
             // Drop schedules one bounded DELETE. Do not let a stalled cleanup
             // consume the caller's deadline after the tool already answered.
             drop(session);
             return result;
         }
-        let transport = pool::Transport::take(self, token.as_deref(), &call.tool, cx)?;
-        let conn = until_stopped(
-            cx,
-            self.start_client(&transport.http, token.as_deref(), self.timeout, false),
-        )
-        .await
-        .map_err(|error| redacted(&error))?;
+        let transport = pool::Transport::take(self, token, &call.tool, source.requester())?;
+        let conn = source
+            .prepare(Box::pin(self.start_client(
+                &transport.http,
+                token,
+                self.timeout,
+                false,
+            )))
+            .await
+            .map_err(|error| redacted(&error))?;
         let result =
-            Box::pin(self.call_checked(Channel::Stateless(&conn), call, cx, before_call, from_run))
+            Box::pin(self.call_checked(Channel::Stateless(&conn), call, source, before_call))
                 .await?;
+        if let Dispatch::Owner {
+            token: Some(secret),
+            ..
+        } = source
+            && super::session::echoes(&result, secret)
+        {
+            return Err(ToolsetCallError::Unknown("MCP result withheld".into()));
+        }
         if result.get("isError").is_none_or(|error| error == false) {
             transport.release();
         }
@@ -137,11 +204,11 @@ impl McpToolset {
         &self,
         conn: Channel<'_>,
         call: ToolsetCall,
-        cx: &ToolContext,
+        source: Dispatch<'_>,
         before_call: impl Future<Output = bool>,
-        from_run: bool,
     ) -> Result<Value, ToolsetCallError> {
-        let pages = until_stopped(cx, self.read_selected_pages(conn, None, MAX_TOOLS))
+        let pages = source
+            .prepare(self.read_selected_pages(conn, None, MAX_TOOLS))
             .await
             .map_err(before_dispatch)
             .map_err(|error| redacted(&error))?;
@@ -164,30 +231,43 @@ impl McpToolset {
         // A remembered grant may have expired or been revoked during the
         // credential request or tools/list. Also check the live application
         // gate after the store read. Direct calls supply their own check.
-        if from_run && !self.grant_current(cx).await {
-            return Err(ToolsetCallError::NotSent("MCP grant unavailable".into()));
+        let refused = || ToolsetCallError::NotSent("tool call not authorized".into());
+        if let Some(cx) = source.context() {
+            let from_run = matches!(source, Dispatch::Run(_));
+            if from_run && !self.grant_current(cx).await {
+                return Err(ToolsetCallError::NotSent("MCP grant unavailable".into()));
+            }
+            let decision = self.configured_gate(&tool, &call.arguments, cx);
+            if from_run && !self.still_matches(&tool, &call.arguments, cx, &decision) {
+                return Err(ToolsetCallError::ToolChanged(
+                    "MCP tool or permission changed".into(),
+                ));
+            }
+            let allowed = match decision {
+                PermissionDecision::Open => true,
+                PermissionDecision::Approval(_) => cx.approved_by().is_some_and(|approver| {
+                    self.account_owner().or_else(|| cx.requested_by()) == Some(approver)
+                }),
+                PermissionDecision::Input(_) | PermissionDecision::Deny(_) => false,
+            };
+            if !allowed {
+                return Err(refused());
+            }
         }
-        let decision = self.configured_gate(&tool, &call.arguments, cx);
-        if from_run && !self.still_matches(&tool, &call.arguments, cx, &decision) {
-            return Err(ToolsetCallError::ToolChanged(
-                "MCP tool or permission changed".into(),
-            ));
-        }
-        let allowed = match decision {
-            PermissionDecision::Open => true,
-            PermissionDecision::Approval(_) => cx.approved_by().is_some_and(|approver| {
-                self.account_owner().or_else(|| cx.requested_by()) == Some(approver)
-            }),
-            PermissionDecision::Input(_) | PermissionDecision::Deny(_) => false,
-        };
-        if !allowed || !check(cx, self.timeout, before_call).await {
-            return Err(ToolsetCallError::NotSent("tool call not authorized".into()));
+        // No path, including a verified owner operation outside the runtime,
+        // can bypass the application's final check.
+        if !check(source.context(), self.timeout, before_call).await {
+            return Err(refused());
         }
         let Value::Object(arguments) = call.arguments else {
             unreachable!()
         };
         let answer = conn
-            .send(self, call_request(&call.tool, Some(arguments)), Some(cx))
+            .send(
+                self,
+                call_request(&call.tool, Some(arguments)),
+                source.context(),
+            )
             .await
             .map_err(|error| redacted(&error))?;
         raw_result(answer)
@@ -195,14 +275,18 @@ impl McpToolset {
 }
 
 async fn check(
-    cx: &ToolContext,
+    cx: Option<&ToolContext>,
     timeout: Duration,
     before_call: impl Future<Output = bool>,
 ) -> bool {
-    tokio::select! {
-        biased;
-        () = cx.cancelled() => false,
-        result = tokio::time::timeout(timeout, before_call) => result.unwrap_or(false),
+    let check = tokio::time::timeout(timeout, before_call);
+    match cx {
+        Some(cx) => tokio::select! {
+            biased;
+            () = cx.cancelled() => false,
+            result = check => result.unwrap_or(false),
+        },
+        None => check.await.unwrap_or(false),
     }
 }
 
