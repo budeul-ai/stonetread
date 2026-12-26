@@ -43,7 +43,7 @@ async fn validate(app: &App, rt: &Runtime) {
             ErrorCode::InvalidArgument
         );
     }
-    assert!(rt.tasks(&app.thread).await.unwrap().is_empty());
+    assert_eq!(rt.tasks(&app.thread).await.unwrap(), []);
 }
 
 async fn elapsed(app: App) {
