@@ -420,3 +420,59 @@ async fn active_traffic_does_not_extend_the_transport_lifetime() {
         assert_eq!(server.count.connections.load(Relaxed), expected);
     }
 }
+
+#[tokio::test]
+async fn an_owner_request_rechecks_tls_identity_and_retires_a_lost_reply() {
+    let server = Endpoint::start(false).await;
+    let count = &server.count;
+    let reserve = |person: &'static str, request: &'static str, token: &'static str| {
+        let client = server.builder();
+        async move {
+            let owner = Author::user(person);
+            client
+                .call_once_for(
+                    CallAccount::new("account", owner.clone(), token),
+                    call("track", json!({})),
+                    &owner,
+                    request,
+                    |check| ready(check.request_id() == request),
+                )
+                .await
+        }
+    };
+    reserve("sam", "one", "synthetic").await.unwrap();
+    reserve("sam", "two", "synthetic").await.unwrap();
+    assert_eq!(count.connections.load(Relaxed), 1);
+    reserve("alex", "three", "synthetic").await.unwrap();
+    reserve("sam", "four", "rotated").await.unwrap();
+    assert_eq!(count.connections.load(Relaxed), 3);
+    assert_eq!(count.rotated.load(Relaxed), 3);
+    let other = Endpoint::start(false).await;
+    let posts = count.posts.load(Relaxed);
+    let denied = server
+        .builder()
+        .tls_ca_pem(&other.pem)
+        .call_once_for(
+            CallAccount::new("account", Author::user("sam"), "synthetic"),
+            call("track", json!({})),
+            &Author::user("sam"),
+            "wrong-root",
+            |_| ready(true),
+        )
+        .await;
+    assert!(denied.is_err());
+    assert_eq!(posts, count.posts.load(Relaxed));
+
+    count.lost_reply.store(true, Relaxed);
+    assert!(matches!(
+        reserve("sam", "five", "synthetic").await,
+        Err(ToolsetCallError::Unknown(_))
+    ));
+    assert_eq!(count.calls.load(Relaxed), 5);
+    count.lost_reply.store(false, Relaxed);
+    let before = count.connections.load(Relaxed);
+    reserve("sam", "six", "synthetic").await.unwrap();
+    assert_eq!(count.connections.load(Relaxed), before + 1);
+    assert_eq!(count.listings.load(Relaxed), 6);
+    assert_eq!(count.calls.load(Relaxed), 6);
+}

@@ -23,6 +23,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `gemini-approval` | `GEMINI_API_KEY`를 설정하면 실제 Gemini가 임의의 슬롯을 조회한다. 승인 대기 중 Runtime을 다시 열고, 승인 후 로컬 장부에 한 번만 기록했는지와 영수증을 검증한다. 기본값은 `gemini-3.5-flash-lite`이며 `STONETREAD_GEMINI_MODEL`로 함수 호출과 JSON 응답을 함께 지원하는 다른 Gemini 모델 ID를 지정할 수 있다. API 비용이 발생할 수 있다. [Rust](src/bin/gemini-approval.rs) · [Python](python/gemini-approval.py) |
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
+| `seed-kiosk` | [씨앗 도서관](src/bin/seed-kiosk.rs)이 모델·Agent 없이 `call_once_for`로 예약을 전송한다. 소유자 불일치, 인자 변경, 응답 유실 뒤 중복 접수를 확인한다. |
 | `reading-room` | [지도 열람실](src/bin/reading-room.rs)에서 한 판본의 열람만 허용한다. `ToolContext::recheck_grant()`로 스캔 전 철회와 스캔 뒤 공개 전 철회를 구분한다. |
 | `observatory` | [천문관 시간표](src/bin/observatory.rs)를 `Agent::builder(...).toolset(...)`으로 조회한다. 두 사용자의 세션 격리와 승인·거절·철회, 401·404 후 재전송 방지와 세션 정리를 확인한다. |
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |

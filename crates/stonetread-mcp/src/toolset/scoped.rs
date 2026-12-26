@@ -203,7 +203,12 @@ impl McpToolset {
         // The raw path validates the live schema and rechecks the gate after
         // tools/list, immediately before tools/call. Never share this transport.
         let args = call.arguments.clone();
-        let value = Box::pin(self.dispatch_raw(call, cx, std::future::ready(true), true)).await?;
+        let value = Box::pin(self.dispatch_raw(
+            call,
+            super::raw::Dispatch::Run(cx),
+            std::future::ready(true),
+        ))
+        .await?;
         // The service already saw the request. Withhold the result, retain
         // the original grant on the call and never offer to send it again.
         if !self.grant_current(cx).await
