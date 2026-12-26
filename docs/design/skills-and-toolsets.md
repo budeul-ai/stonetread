@@ -91,7 +91,7 @@ Rust 서비스의 메서드를 묶는 [`#[toolset]`](../components/tools.mdx#loc
 
 작업별 목록은 `list_tools`에 전달된 `start.team()`에서 원 대화, 루트 Task, 대상 Task와 실행 인스턴스를 구분한다. 같은 인스턴스에서 후속 Task를 실행하면 대상 Task ID가 달라진다. 일반 대화와 팀에 속하지 않은 단독 실행에서는 `None`이다. `RunStart`에는 지시나 모델 답변을 추가하지 않는다.
 
-앱은 요청자와 현재 권한을 대조해 목록을 고르고, 호출 시에도 `ToolContext::team()`과 대상 권한을 확인한다. Python의 실행 준비 콜백에서는 `start.team`, 도구에서는 `ctx.team`을 사용한다. [열람실 예제](../../examples/handbook/src/bin/app-reading-room.rs)에서는 원래 열람실 업무인지 확인한 뒤 안내 문구를 추가한다.
+앱은 요청자와 현재 권한을 대조해 목록을 고르고, 호출 시에도 `ToolContext::team()`과 대상 권한을 확인한다. Python의 실행 준비 콜백에서는 `start.team`, 도구에서는 `ctx.team`을 사용한다. [열람실 예제](../../examples/handbook/src/bin/visit-request.rs)에서는 원래 열람실 업무인지 확인한 뒤 안내 문구를 추가한다.
 
 Rust와 Python에서는 HTTP 서버 연결에 `McpToolset`, 네트워크 없는 테스트에 `ScriptedToolset`을 쓴다. [McpToolset](../components/mcp.mdx) · [Skill과 Toolset 테스트](../examples/skills-and-toolsets.md#테스트)
 

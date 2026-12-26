@@ -129,7 +129,7 @@ if observed is not None:
 
 호출자와 대화 접근 권한은 앱이 확인한다. SDK는 원래 요청자와 Task 소속을 검사한다. 보관하거나 삭제한 상위 대화에서는 기존 수신 기록 조회와 마찬가지로 접근이 거절된다. 사용자 정의 저장소에는 `Store::task_journal` 또는 이를 지원하는 `thread_usage`가 필요하다.
 
-[열람실 전체 예제](../../examples/handbook/src/bin/app-reading-room.rs)를 저장소 루트에서 `cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin app-reading-room`으로 실행할 수 있다.
+[열람실 전체 예제](../../examples/handbook/src/bin/visit-request.rs)를 저장소 루트에서 `cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin visit-request`으로 실행할 수 있다.
 
 업그레이드 시 새 입력 추적을 사용하기 전에 모든 워커를 교체한다. 기존 팀의 지시 기록을 계속 읽을 수 있으며 새 SQL 표는 필요 없다. 구버전 워커가 진행 중인 팀을 다시 저장하면 새 수신 기록을 잃을 수 있다.
 
