@@ -475,6 +475,29 @@ struct ChatCall {
 }
 
 impl ChunkReader {
+    fn finish_reason(&self, reason: String) -> Result<FinishReason, ModelError> {
+        if !matches!(reason.as_str(), "length" | "content_filter") {
+            self.check_calls()?;
+        }
+        let strict = self.framing.configured();
+        Ok(match reason.as_str() {
+            "stop" if strict && !self.calls.is_empty() => {
+                return Err(ModelError::Protocol(
+                    "tool call with a text finish reason".into(),
+                ));
+            }
+            "stop" => FinishReason::Stop,
+            "tool_calls" | "function_call" if strict && self.calls.is_empty() => {
+                return Err(ModelError::Protocol("missing tool call".into()));
+            }
+            "tool_calls" | "function_call" => FinishReason::ToolCalls,
+            "length" => FinishReason::Length,
+            "content_filter" => FinishReason::ContentFilter,
+            _ if strict => return Err(ModelError::Protocol("unrecognized finish reason".into())),
+            _ => FinishReason::Other(reason),
+        })
+    }
+
     fn tool_index(&self, index: Option<u32>, id: Option<&str>) -> Result<u32, ModelError> {
         let known = id.and_then(|id| {
             self.calls
@@ -662,27 +685,13 @@ impl EventReader for ChunkReader {
                 self.tool_delta(call, &mut events)?;
             }
             if let Some(reason) = choice.finish_reason {
-                if !matches!(reason.as_str(), "length" | "content_filter") {
-                    self.check_calls()?;
-                }
-                self.finish = Some(match reason.as_str() {
-                    "stop" => FinishReason::Stop,
-                    "tool_calls" | "function_call"
-                        if self.framing.configured() && self.calls.is_empty() =>
-                    {
-                        return Err(ModelError::Protocol("missing tool call".into()));
-                    }
-                    "tool_calls" | "function_call" => FinishReason::ToolCalls,
-                    "length" => FinishReason::Length,
-                    "content_filter" => FinishReason::ContentFilter,
-                    _ if self.framing.configured() => {
-                        return Err(ModelError::Protocol("unrecognized finish reason".into()));
-                    }
-                    _ => FinishReason::Other(reason),
-                });
+                self.finish = Some(self.finish_reason(reason)?);
             }
         }
-        if let Some(usage) = chunk.usage {
+        // Never let a trailing placeholder replace a provider's earlier report.
+        if let Some(usage) = chunk.usage
+            && (!self.framing.configured() || usage.has_counts())
+        {
             events.push(ModelEvent::Usage(usage.into()));
         }
         Ok(events)

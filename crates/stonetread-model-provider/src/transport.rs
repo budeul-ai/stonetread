@@ -55,6 +55,18 @@ pub(crate) async fn send(
                     Err(failure) => (failure.error, wait.max(failure.retry_after)),
                 }
             }
+            // With private errors and no attempts left, an error body cannot
+            // affect retry timing or the public diagnosis. A slow peer should
+            // not keep the caller waiting after it already rejected the request.
+            Ok(response) if reader.framing().configured() && attempt == max_retries => (
+                ModelError::Api {
+                    status: response.status().as_u16(),
+                    code: None,
+                    message: "model request rejected".into(),
+                    request_id: None,
+                },
+                None,
+            ),
             Ok(response) => api_error(response, reader.framing()).await,
             Err(error) => (ModelError::Transport(error.to_string()), None),
         };

@@ -342,6 +342,35 @@ async fn no_redirect_no_implicit_resend_and_no_echoed_header_in_errors() {
     }
 }
 #[tokio::test]
+async fn final_http_rejection_does_not_wait_for_a_private_body() {
+    for (model, status) in [("live", 401u16), ("print", 429u16)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let provider = client(&url, options().read_timeout(Duration::from_secs(60))).max_retries(0);
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            consume(&mut socket).await;
+            let header = format!(
+                "HTTP/1.1 {status} Rejected\r\nContent-Length: 512\r\nx-request-id: {MARK}\r\n\r\n"
+            );
+            socket.get_mut().write_all(header.as_bytes()).await.unwrap();
+            // A server that never finishes its error body must still lose the connection.
+            assert!(matches!(socket.read(&mut [0; 1]).await, Ok(0) | Err(_)));
+        };
+        let error = timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(events(&provider, request(model)), server);
+            result.unwrap_err()
+        })
+        .await
+        .expect("the error body blocked a final status");
+        assert!(
+            matches!(error, ModelError::Api {status: actual, code: None, request_id: None, ..} if actual == status)
+        );
+    }
+}
+
+#[tokio::test]
 async fn request_bytes_include_attachments_and_are_checked_before_network_io() {
     let host = MockServer::start().await;
     post()
@@ -401,6 +430,70 @@ async fn a_stream_needs_a_finish_reason_and_never_retries_after_visible_output()
             assert!(matches!(failure, ModelError::Api { status: 503, .. }));
         }
     }
+}
+
+#[tokio::test]
+async fn unreported_usage_is_distinct_from_explicit_zero_and_cannot_replace_prior_counts() {
+    for (counts, reported) in [
+        (json!({}), false),
+        (json!({"total_tokens": 37}), false),
+        (json!({"input_tokens": 7}), false),
+        (json!({"completion_tokens": 0}), false),
+        (json!({"input_tokens": 0, "output_tokens": 0}), true),
+    ] {
+        let host = MockServer::start().await;
+        let mut answer = complete();
+        answer["usage"] = counts;
+        post()
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .expect(1)
+            .mount(&host)
+            .await;
+        let p = client(&host.uri(), options());
+        let response = events(&p, request("print")).await.unwrap();
+        assert_eq!(
+            response.iter().any(|v| matches!(v, ModelEvent::Usage(_))),
+            reported
+        );
+    }
+    let host = MockServer::start().await;
+    let first = json!({"usage":{"prompt_tokens":7,"completion_tokens":3}});
+    let empty = json!({"usage":{}});
+    let frames = format!("{TEXT}data: {first}\n\ndata: {empty}\n\n{END}");
+    post()
+        .respond_with(sse(&frames))
+        .expect(1)
+        .mount(&host)
+        .await;
+    let response = events(&client(&host.uri(), options()), request("live"))
+        .await
+        .unwrap();
+    let counts: Vec<_> = response
+        .iter()
+        .filter_map(|v| match v {
+            ModelEvent::Usage(u) => Some((u.input_tokens, u.output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts, [(7, 3)]);
+}
+
+#[tokio::test]
+async fn configured_stream_cannot_pair_a_complete_tool_call_with_a_text_stop() {
+    let host = MockServer::start().await;
+    let mut call = read_call();
+    call["index"] = json!(0);
+    let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]}}]});
+    post()
+        .respond_with(sse(&format!("data: {delta}\n\n{END}")))
+        .expect(1)
+        .mount(&host)
+        .await;
+    let provider = client(&host.uri(), options());
+    assert!(matches!(
+        events(&provider, request("live")).await,
+        Err(ModelError::Protocol(_))
+    ));
 }
 
 #[tokio::test]

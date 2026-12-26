@@ -9,9 +9,9 @@ use stonetread_core::model::{CacheWrites, Usage};
 #[derive(Debug, Deserialize)]
 pub struct OpenAiUsage {
     #[serde(default, alias = "input_tokens")]
-    prompt_tokens: u64,
+    prompt_tokens: Option<u64>,
     #[serde(default, alias = "output_tokens")]
-    completion_tokens: u64,
+    completion_tokens: Option<u64>,
     #[serde(alias = "prompt_tokens_details")]
     input_tokens_details: Option<InputDetails>,
     #[serde(alias = "completion_tokens_details")]
@@ -72,9 +72,19 @@ impl Lifetimes {
     }
 }
 
+impl OpenAiUsage {
+    pub(super) fn has_counts(&self) -> bool {
+        self.prompt_tokens.is_some() && self.completion_tokens.is_some()
+    }
+}
+
 impl From<OpenAiUsage> for Usage {
     fn from(raw: OpenAiUsage) -> Self {
-        let mut usage = Usage::new(raw.prompt_tokens, raw.completion_tokens);
+        // Preserve the existing conversion for callers processing partial counts.
+        let mut usage = Usage::new(
+            raw.prompt_tokens.unwrap_or_default(),
+            raw.completion_tokens.unwrap_or_default(),
+        );
         if let Some(n) = raw.output_tokens_details.and_then(|d| d.reasoning_tokens) {
             usage = usage.reasoning_tokens(n);
         }

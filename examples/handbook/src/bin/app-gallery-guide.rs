@@ -182,6 +182,8 @@ async fn exhibit(
             "data: {}\n\n",
             json!({"choices":[],"usage":usage})
         ));
+        // 마지막 빈 사용량 필드가 앞에서 받은 실제 사용량을 덮지 않아야 한다.
+        data.push_str("data: {\"choices\":[],\"usage\":{}}\n\n");
     }
     data.push_str("data: [DONE]\n\n");
     stream(data)
