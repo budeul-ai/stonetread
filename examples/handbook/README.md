@@ -16,6 +16,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `app-proof-desk` | [조류 도감 인쇄 전 검토](https://budeul-ai.github.io/stonetread/examples/multi-agent/#proof-desk). 조판 인계와 도판 판본별 승인, 병렬 검토, 부적합 도판의 인쇄 보류를 외부 계정 없이 확인한다. [Rust 앱](src/bin/app-proof-desk.rs) · [조판 작업](src/bin/app-proof-desk/typesetter.rs) |
 | `app-index-jobs` | [문서 색인과 재검토](src/bin/app-index-jobs.rs). 앱이 제공한 저장소 어댑터로 중복 이벤트와 후속 작업을 처리한다. |
 | `runtime-task-approval` | [위임 승인](../../docs/design/delegated-approvals.md)을 켜고 같은 Task의 메일 요청 두 건 중 한 건만 허용한다. 실제 메일을 보내지 않고 도구별 결과와 메모리에 기록한 수신자를 대조한다. [Rust](src/bin/runtime-task-approval.rs) · [Python](python/runtime-task-approval.py) |
+| [`library-pickup`](src/bin/library-pickup.rs) | Rust 예제다. 예약 도서 두 권 중 한 권만 출고하도록 승인한다. 같은 저장소에서 런타임을 다시 열고 출고 기록과 기기의 바코드 응답을 대조한다. 바뀐 판본은 거절한다. 모의 서가와 스캐너로 오프라인에서 실행한다. |
 | `app-local-toolset` | `#[toolset]`으로 이슈 조회와 종료를 묶고 승인 후 변경된 상태를 확인한다. 외부 서비스 없이 실행할 수 있다. |
 | `app-document-versions` | Rust 전용. 앱이 `ArtifactStore`를 구현해 문서의 버전을 보관한다. 읽은 뒤 바뀐 문서에는 저장을 거절하고, 같은 호출을 다시 받으면 처음 버전을 돌려준다. `cargo test --locked --manifest-path examples/handbook/Cargo.toml --bin app-document-versions`로 런타임 재시작 뒤에도 한 Task에서 저장 한도가 유지되는지 확인한다. |
 | `app-gallery-guide` | [호환 서버의 첨부와 응답 형식](https://budeul-ai.github.io/stonetread/components/model-provider/#chat-options). 로컬 모의 서버에서 전시 카드와 설명서를 전송하고 실제 소장품 조회 도구를 호출한다. SSE·JSON, 조회 전 오류, 실행 취소를 외부 키 없이 확인한다. [Rust 앱](src/bin/app-gallery-guide.rs) |

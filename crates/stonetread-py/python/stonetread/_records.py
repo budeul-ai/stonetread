@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from ._errors import StoneTreadError
-    from ._native import OutputSpeed, Pause, RunHandle
+    from ._native import OutputSpeed, Pause, RunHandle, VerifiedToolResult
 
 __all__ = [
     "AcceptedMessage",
@@ -70,6 +70,8 @@ __all__ = [
     "Text",
     "RunSnapshot",
     "RunToolCall",
+    "RunToolOutcome",
+    "ToolResultRef",
     "ThreadSnapshot",
     "ThreadUpdated",
     "ThreadUsage",
@@ -331,6 +333,40 @@ class TaskToolOutcome:
     reason: ToolOutcomeReason | None = None
     effect: ToolEffect = "unknown"
     toolset: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunToolOutcome:
+    """Metadata for one tool call on its original run. No arguments or reply."""
+
+    run: RunRef
+    agent: str
+    tool_call_id: str
+    tool: str
+    runs_on: RunsOn
+    effect: ToolEffect
+    toolset: str | None
+    status: ToolCallStatus
+    reason: ToolOutcomeReason | None
+    message_seq: int
+    result_seq: int | None
+    retries: int
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResultRef:
+    """One saved source revision. Recheck application permissions on each read."""
+
+    run: RunRef
+    tool_call_id: str
+    message_seq: int
+    result_seq: int
+    result_run_id: str | None
+    revision: str
+
+    async def resolve(self, handle: RunHandle, *, by: str | Author | None = None) -> VerifiedToolResult | None:
+        """Read the same revision from the original handle, including after restart."""
+        return await handle.tool_result(self, by=by)
 
 
 @dataclass(frozen=True, slots=True)

@@ -178,6 +178,54 @@ impl PyRunHandle {
         convert::run_ref_to_py(py, &self.handle.run_ref())
     }
 
+    /// Load the continuation and dispatch graph for this authorized scope.
+    fn relations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        errors::coroutine(
+            py,
+            async move { Ok(handle.relations().await?) },
+            |py, value| Ok(Bound::new(py, crate::results::PyRunRelations(value))?.into_any()),
+        )
+    }
+
+    /// Metadata for an original call without arguments or results.
+    fn tool_call<'py>(&self, py: Python<'py>, tool_call_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        errors::coroutine(
+            py,
+            async move { Ok(handle.tool_call(&tool_call_id.into()).await?) },
+            |py, value| match value {
+                Some(meta) => crate::results::call_to_py(py, &meta),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
+    }
+
+    /// Resolve a successful call by ID or an exact saved revision.
+    #[pyo3(signature=(call, *, by=None))]
+    fn tool_result<'py>(
+        &self,
+        py: Python<'py>,
+        call: &Bound<'py, PyAny>,
+        by: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let by = convert::opt_author(by, "by")?;
+        if let Some(pointer) = crate::results::reference(call)? {
+            return errors::coroutine(
+                py,
+                async move { Ok(pointer.resolve(&handle, by.as_ref()).await?) },
+                crate::results::optional_result,
+            );
+        }
+        let id = convert::text_arg(call)?.into();
+        errors::coroutine(
+            py,
+            async move { Ok(handle.tool_result(&id, by.as_ref()).await?) },
+            crate::results::optional_result,
+        )
+    }
+
     /// The run's status now, read from the store (`status` is the one when the handle was made).
     fn current_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.handle.clone();

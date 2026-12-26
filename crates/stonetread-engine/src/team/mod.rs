@@ -8,6 +8,7 @@ pub(crate) use delegation::configuration;
 mod inputs;
 pub use inputs::{TaskEvent, TaskInputKey, TaskInputReceipt, TaskInputStatus};
 mod outcomes;
+pub(crate) use outcomes::reason_for;
 pub use outcomes::{TaskToolOutcome, ToolOutcomeReason};
 mod commands;
 mod conversation;

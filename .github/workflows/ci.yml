@@ -248,6 +248,7 @@ jobs:
         if: matrix.python == '3.14'
         run: |
           cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-document-versions --bin store-summaries
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin library-pickup
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin runtime-tasks
           .venv/bin/python -I ../../examples/handbook/python/runtime-tasks.py
           cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-index-jobs

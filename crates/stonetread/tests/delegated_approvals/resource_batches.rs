@@ -161,6 +161,25 @@ async fn grant_lost(app: App, revoke: bool) {
     let results = active.tool_outcomes(&app.user).await.unwrap();
     assert_eq!(results[0].status, ToolCallStatus::Succeeded);
     assert_eq!(results[1].status, ToolCallStatus::Denied);
+    // A revoked or expired grant does not produce a result. Even a stale
+    // local copy marked successful must be checked against the stored call.
+    assert!(
+        active
+            .tool_result(&app.user, &results[1])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut stale = results[1].clone();
+    stale.status = ToolCallStatus::Succeeded;
+    stale.reason = None;
+    assert!(
+        active
+            .tool_result(&app.user, &stale)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(service.calls(), 1);
     let fresh = task(&app, &rt, "fresh", options()).await;
     let ask = app.question(&fresh).await;
