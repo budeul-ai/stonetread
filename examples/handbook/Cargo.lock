@@ -2559,6 +2559,7 @@ name = "stonetread-mcp"
 version = "0.3.6"
 dependencies = [
  "futures",
+ "hex",
  "http",
  "lru",
  "moka",
@@ -2566,6 +2567,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2",
  "sse-stream",
  "stonetread-core",
  "tokio",

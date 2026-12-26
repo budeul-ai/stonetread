@@ -584,3 +584,26 @@ pub async fn history_retention_preserves_live_grants_and_observer_cost_history(h
     none(&h.store.model_calls(&writer.run).await.unwrap());
     assert!(h.store.run(&writer.run).await.unwrap().is_some());
 }
+
+pub async fn parity_grant_retention_uses_a_strict_cutoff(h: &Harness) {
+    let by = Author::new(KIM);
+    let grant = NewGrant::new(AGENT, "one")
+        .requested_by(KIM)
+        .granted_by(KIM)
+        .every_thread();
+    let row = h.store.put_grant(grant).await.unwrap();
+    assert!(h.store.revoke_grant(row.id, &by).await.unwrap());
+    let query = GrantQuery::new().include_revoked();
+    let at = h.second.grants(&query).await.unwrap()[0]
+        .revoked_at
+        .unwrap();
+    assert_eq!(h.store.prune_history(Some(at), None, 1).await.unwrap(), 0);
+    assert_eq!(
+        h.store
+            .prune_history(Some(at + TimeDelta::NANOSECOND), None, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    none(&h.second.grants(&query).await.unwrap());
+}

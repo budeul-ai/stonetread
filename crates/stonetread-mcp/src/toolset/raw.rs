@@ -59,19 +59,21 @@ impl McpToolset {
         cx: &ToolContext,
         before_call: impl Future<Output = bool>,
     ) -> Result<Value, ToolsetCallError> {
-        if (self.isolated_http_session || self.without_bearer)
-            && (self.account_owner.is_none()
-                || self.account_key.account.is_none()
+        Box::pin(self.dispatch_raw(call, cx, before_call, false)).await
+    }
+
+    pub(super) async fn dispatch_raw(
+        &self,
+        call: ToolsetCall,
+        cx: &ToolContext,
+        before_call: impl Future<Output = bool>,
+        from_run: bool,
+    ) -> Result<Value, ToolsetCallError> {
+        if self.private_transport()
+            && (self.account_key.account.is_none()
                 || self.chosen.is_none()
                 || self.gate.is_none()
-                || cx.requested_by() != self.account_owner.as_ref()
-                || cx
-                    .approved_by()
-                    .is_some_and(|by| Some(by) != self.account_owner.as_ref())
-                || cx.scope().validate().is_err()
-                || cx.run_id().validate().is_err()
-                || cx.agent().validate().is_err()
-                || cx.tool_call_id().validate().is_err())
+                || !self.owner_context(cx))
         {
             return Err(ToolsetCallError::NotSent(
                 "invalid MCP operation authorization".into(),
@@ -102,9 +104,14 @@ impl McpToolset {
             let session = until_stopped(cx, Box::pin(Session::open(self, token.as_deref())))
                 .await
                 .map_err(|error| redacted(&error))?;
-            let result =
-                Box::pin(self.call_checked(Channel::Isolated(&session), call, cx, before_call))
-                    .await;
+            let result = Box::pin(self.call_checked(
+                Channel::Isolated(&session),
+                call,
+                cx,
+                before_call,
+                from_run,
+            ))
+            .await;
             // Drop schedules one bounded DELETE. Do not let a stalled cleanup
             // consume the caller's deadline after the tool already answered.
             drop(session);
@@ -118,7 +125,8 @@ impl McpToolset {
         .await
         .map_err(|error| redacted(&error))?;
         let result =
-            Box::pin(self.call_checked(Channel::Stateless(&conn), call, cx, before_call)).await?;
+            Box::pin(self.call_checked(Channel::Stateless(&conn), call, cx, before_call, from_run))
+                .await?;
         if result.get("isError").is_none_or(|error| error == false) {
             transport.release();
         }
@@ -131,6 +139,7 @@ impl McpToolset {
         call: ToolsetCall,
         cx: &ToolContext,
         before_call: impl Future<Output = bool>,
+        from_run: bool,
     ) -> Result<Value, ToolsetCallError> {
         let pages = until_stopped(cx, self.read_selected_pages(conn, None, MAX_TOOLS))
             .await
@@ -152,7 +161,19 @@ impl McpToolset {
                 "invalid tool schema or arguments".into(),
             ));
         }
-        let allowed = match self.gate(&tool, &call.arguments, cx) {
+        // A remembered grant may have expired or been revoked during the
+        // credential request or tools/list. Also check the live application
+        // gate after the store read. Direct calls supply their own check.
+        if from_run && !self.grant_current(cx).await {
+            return Err(ToolsetCallError::NotSent("MCP grant unavailable".into()));
+        }
+        let decision = self.configured_gate(&tool, &call.arguments, cx);
+        if from_run && !self.still_matches(&tool, &call.arguments, cx, &decision) {
+            return Err(ToolsetCallError::ToolChanged(
+                "MCP tool or permission changed".into(),
+            ));
+        }
+        let allowed = match decision {
             PermissionDecision::Open => true,
             PermissionDecision::Approval(_) => cx.approved_by().is_some_and(|approver| {
                 self.account_owner().or_else(|| cx.requested_by()) == Some(approver)

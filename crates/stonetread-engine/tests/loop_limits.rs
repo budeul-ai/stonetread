@@ -7,6 +7,8 @@
 )]
 
 mod support;
+#[path = "loop_limits/tasks.rs"]
+mod tasks;
 
 use std::sync::Arc;
 use std::time::Duration;

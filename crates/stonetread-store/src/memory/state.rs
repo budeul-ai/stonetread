@@ -5,7 +5,6 @@
 //! threads.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
 
 use stonetread_core::{
     AgentKey, Author, CompactionRecord, EventDraft, EventPlan, EventRange, ExecutionScope, Grant,
@@ -14,7 +13,7 @@ use stonetread_core::{
     RunRecord, RunStatus, StoredEvent, StoredMessage, ThreadMoment, ThreadNews, ThreadRecord,
     ToolCallRecord,
 };
-use time::{Duration as TimeDelta, UtcDateTime};
+use time::UtcDateTime;
 
 /// A message's key in its thread (`uq_messages_key`): the agent it is for ('' for every
 /// agent) and its id.
@@ -26,22 +25,6 @@ pub(super) fn message_key(message: &Message) -> MessageKey {
         .as_ref()
         .map_or_else(String::new, |agent| agent.as_str().to_owned());
     (agent, message.id.clone())
-}
-
-/// `now + by`, or the end of time.
-pub(super) fn later(now: UtcDateTime, by: Duration) -> UtcDateTime {
-    TimeDelta::try_from(by)
-        .ok()
-        .and_then(|by| now.checked_add(by))
-        .unwrap_or(UtcDateTime::MAX)
-}
-
-/// `now - by`, or the start of time.
-pub(super) fn earlier(now: UtcDateTime, by: Duration) -> UtcDateTime {
-    TimeDelta::try_from(by)
-        .ok()
-        .and_then(|by| now.checked_sub(by))
-        .unwrap_or(UtcDateTime::MIN)
 }
 
 /// An author as a column keeps it: the id, without the display name (`requested_by`,
@@ -95,6 +78,15 @@ pub(super) struct ScopeState {
 }
 
 impl ScopeState {
+    /// Both expiry and deletion remove a prefix. Keep the cursor and the
+    /// oldest remaining event in sync even between purge chunks.
+    pub(super) fn remove_events(&mut self, count: usize) {
+        if let Some(last) = self.log.events.drain(..count).next_back() {
+            self.rows.last_pruned_event_seq = last.seq;
+        }
+        self.rows.oldest_event_at = self.log.events.first().map(|event| event.created_at);
+    }
+
     /// Appends events straight to the log, for a write that cannot fail once it has started.
     pub(super) fn append_events(
         &mut self,
@@ -112,7 +104,8 @@ pub(super) struct ScopeRows {
     pub(super) scope: ExecutionScope,
     pub(super) conversation: Option<ConversationRow>,
     pub(super) admission: Option<[u8; 32]>,
-    pub(super) standalone_purged: bool,
+    /// Both conversation and private journal IDs stay reserved after purge.
+    pub(super) deleted_at: Option<UtcDateTime>,
     pub(super) dispatches: std::sync::Arc<
         BTreeMap<stonetread_core::MessageId, std::sync::Arc<crate::dispatch::Record>>,
     >,
@@ -137,7 +130,6 @@ pub(super) struct ScopeRows {
 #[derive(Clone)]
 pub(super) struct ConversationRow {
     pub(super) archived_at: Option<UtcDateTime>,
-    pub(super) deleted_at: Option<UtcDateTime>,
     created: UtcDateTime,
 }
 
@@ -352,14 +344,13 @@ impl ScopeRows {
     fn new(scope: ExecutionScope, now: UtcDateTime) -> Self {
         let conversation = scope.conversation_id().map(|_| ConversationRow {
             archived_at: None,
-            deleted_at: None,
             created: now,
         });
         Self {
             scope,
             conversation,
             admission: None,
-            standalone_purged: false,
+            deleted_at: None,
             dispatches: std::sync::Arc::default(),
             parent: None,
             receipts: std::sync::Arc::default(),
@@ -388,7 +379,7 @@ impl ScopeRows {
             running_run: self.running_run.clone(),
             state: self.state.clone(),
             archived_at: conversation.archived_at,
-            deleted_at: conversation.deleted_at,
+            deleted_at: self.deleted_at,
             created_at: conversation.created,
         })
     }
@@ -434,11 +425,20 @@ impl ScopeRows {
             .find(|call| call.tool_call_id == *call_id)
     }
 
-    /// Archived or deleted: no run starts (K5).
-    pub(super) fn is_closed(&self) -> bool {
+    pub(super) fn mark_deleted(&mut self, now: UtcDateTime) {
+        self.deleted_at.get_or_insert(now);
+        self.state = None;
+    }
+
+    pub(super) fn archived(&self) -> bool {
         self.conversation
             .as_ref()
-            .is_some_and(|row| row.archived_at.is_some() || row.deleted_at.is_some())
+            .is_some_and(|row| row.archived_at.is_some())
+    }
+
+    /// Archived or deleted: no run starts (K5).
+    pub(super) fn is_closed(&self) -> bool {
+        self.deleted_at.is_some() || self.archived()
     }
 
     fn pending(&self) -> impl Iterator<Item = &QuestionRecord> {
@@ -540,7 +540,7 @@ impl ScopeRows {
             let Some(parent) = world.scopes.get(scope) else {
                 return Some(NotStartable::ThreadClosed);
             };
-            if parent.rows.is_closed() || parent.rows.standalone_purged {
+            if parent.rows.is_closed() {
                 return Some(NotStartable::ThreadClosed);
             }
             if let Some(link) = &run.request.subagent_parent

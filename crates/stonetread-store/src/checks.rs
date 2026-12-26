@@ -21,6 +21,15 @@ use stonetread_core::{
     ToolCallQuery, ToolCallStart, ToolCallUpdate,
 };
 
+pub(crate) fn cleanup_batch(operation: &str, max_rows: u32) -> Result<()> {
+    if max_rows == 0 {
+        return Err(Error::invalid_argument(format!(
+            "{operation} batch size must be positive"
+        )));
+    }
+    Ok(())
+}
+
 /// A serializable value as JSON, for the size and depth checks.
 fn as_json(what: &str, value: &impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value)

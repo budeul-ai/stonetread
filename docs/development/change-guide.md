@@ -13,6 +13,7 @@
 | Task·Run 대기, 대화 삭제와 정리 재개 | [공통 대기](../../crates/stonetread-engine/src/wait.rs) · [조회 범위](../../crates/stonetread-engine/src/visibility.rs) · [대화 종료](../../crates/stonetread-engine/src/engine/threads.rs) | 엔진의 `task_run_lifecycle`, `queueing`, `shutdown`과 SDK의 `task_watch` |
 | 작업 구독 | [Rust TaskWatch](../../crates/stonetread/src/task_watch.rs) → [Python 스트림](../../crates/stonetread-py/src/stream.rs) | SDK의 `task_watch`, Python의 `test_subagents.py` |
 | 후속 실행과 위임 | [RunHandle](../../crates/stonetread-engine/src/handle.rs), [결과 인계](../../crates/stonetread-engine/src/subagents.rs), [응답](../../crates/stonetread-agui/src/response.rs) | `subagents`, `respond_subagents`, 저장소의 `reads::` |
+| 삭제 표시·이력 정리·시각 경계 | [공통 규칙](../../crates/stonetread-store/src/rules.rs) · [메모리](../../crates/stonetread-store/src/memory/retention.rs) · [MySQL](../../crates/stonetread-store/src/mysql/retention.rs) | 저장소 공통 테스트 `parity_`, `mysql_concurrency`의 `sorted_run_filters` |
 | 저장 규칙, 스키마 | [저장소 작업 안내](../../crates/stonetread-store/AGENTS.md) | `contract_memory`, `contract_mysql`, `contract_mysql_app_pool`, `mysql_upgrade` |
 | 구독과 재접속 | [AG-UI 작업 안내](../../crates/stonetread-agui/AGENTS.md) | `start`, `tail`, JS 재생 |
 | 모델 통신 | [OpenAI 호환 제공자](../../crates/stonetread-model-provider/src/openai.rs) | 제공자의 `protocols`, SDK의 `model_tool_roundtrip` |

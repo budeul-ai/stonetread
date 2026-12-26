@@ -233,3 +233,93 @@ async fn main() -> anyhow::Result<()> {
     runtime.shutdown().await;
     Ok(())
 }
+
+/// 검토 결과를 기다리는 동안 런타임을 다시 시작해도 한 업무의 초안 저장은 한 번으로 제한한다.
+#[tokio::test]
+async fn review_event_keeps_the_save_limit_after_restart() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use stonetread::ToolCallStatus;
+
+    let documents = Documents::default();
+    let store = MemoryStore::new();
+    let thread = ThreadId::from("notice");
+    let owner = Author::user("editor");
+    let draft = |content: &str, base: u32| json!({"name":"공지","content":content,"base":base});
+    let model = ScriptedProvider::new()
+        .then_call("save_draft", draft("초안", 0))
+        .then_call(
+            "wait_agent",
+            json!({"tasks":[],"mode":"any","timeout_ms":60000}),
+        )
+        .then_call("save_draft", draft("수정본", 1))
+        .then_text("검토가 끝났습니다.");
+    let writer = Agent::builder("writer")
+        .model("scripted")
+        .collaboration(Collaboration::new())
+        .tool(save_draft)
+        .tool_call_limit("save_draft", 1)
+        .build()?;
+    let app = || {
+        Runtime::builder()
+            .store(store.clone())
+            .model_provider(model.clone())
+            .agent(writer.clone())
+            .data(documents.clone())
+            .build()
+    };
+
+    let first = app().await?;
+    let task = first
+        .start_task(
+            &thread,
+            "writer",
+            &owner,
+            "draft-1",
+            "공지를 저장하고 검토 결과를 기다리세요.",
+        )
+        .await?;
+    let id = task.id().to_owned();
+    let mut watch = first.watch_tasks(&thread, &owner).await?;
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, async {
+        while let Some(update) = watch.next().await {
+            if update?
+                .iter()
+                .any(|t| t.id == id && t.status == TaskStatus::Waiting)
+            {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("검토 대기 전에 구독이 종료됐습니다.")
+    })
+    .await??;
+    drop((watch, task));
+    first.shutdown().await;
+    drop(first);
+
+    let second = app().await?;
+    let resumed = second.task_handle(&thread, &id).await?;
+    resumed
+        .deliver_event(&owner, TaskEvent::new("review", "done-1", "revision-1")?)
+        .await?;
+    let done = tokio::time::timeout(limit, resumed.wait()).await??;
+    assert_eq!(done.status, TaskStatus::Completed);
+    let calls = resumed
+        .tool_outcomes(&owner)
+        .await?
+        .into_iter()
+        .filter(|call| call.tool == "save_draft")
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].run_id, calls[1].run_id);
+    assert_eq!(calls[0].status, ToolCallStatus::Succeeded);
+    assert_eq!(calls[1].status, ToolCallStatus::Denied);
+    {
+        let editions = documents.0.lock().unwrap();
+        assert_eq!(editions.len(), 1);
+        assert_eq!(editions[0].1.content, "초안");
+    }
+    second.shutdown().await;
+    model.assert_done();
+    Ok(())
+}

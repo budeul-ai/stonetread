@@ -115,6 +115,7 @@ macro_rules! contract_tests {
             ],
             time_and_keys: [
                 t1_now_is_utc,
+                parity_lease_deadlines_use_whole_microseconds,
                 t1_every_time_written_is_the_stores_clock,
                 t2_advancing_the_offset_moves_the_clock_of_every_handle,
                 t2_absolute_times_are_computed_from_the_durations_given,
@@ -168,6 +169,7 @@ macro_rules! contract_tests {
                 r5_starts_after_a_merged_run_waits_for_the_run_it_merged_into,
             ],
             standalone: [
+                parity_standalone_purge_marks_the_head_and_preserves_the_cutoff,
                 standalone_runs_have_private_input_and_independent_leases,
                 standalone_admission_replays_or_rejects_the_original_immutable_input,
                 standalone_takeover_reuses_the_fenced_journal_and_hides_conversation_summaries,
@@ -405,6 +407,7 @@ macro_rules! contract_tests {
                 team_status_and_tokens_do_not_depend_on_reconciliation,
             ],
             teams: [
+                parity_a_late_finish_cannot_restore_a_purged_childs_state,
                 revision_guards_state_and_news,
                 publication_commits_once_with_its_revision,
                 publication_matches_the_task_and_root,
@@ -450,6 +453,7 @@ macro_rules! contract_tests {
                 sp1_a_standalone_parent_parks_carries_on_stops_and_is_purged,
             ],
             grants: [
+                parity_grant_retention_uses_a_strict_cutoff,
                 history_retention_preserves_live_grants_and_observer_cost_history,
                 g1_a_grant_matches_its_agent_key_account_requester_and_thread,
                 g1_the_account_is_compared_byte_for_byte,
@@ -468,6 +472,9 @@ macro_rules! contract_tests {
                 g6_purging_removes_the_threads_grants_and_unlinks_the_others,
             ],
             outbox_prune_delete: [
+                parity_history_retention_is_oldest_first_across_scopes,
+                parity_model_retention_uses_a_strict_cutoff,
+                parity_purge_tracks_the_remaining_event_prefix,
                 v1_due_observers_lists_rows_whose_time_has_come,
                 v1_an_abandoned_row_is_never_due,
                 v2_observers_untried_while_a_row_was_never_tried,
@@ -489,6 +496,9 @@ macro_rules! contract_tests {
                 e1_pruning_an_unknown_thread_removes_nothing,
             ],
             reads: [
+                parity_deleted_summaries_are_filtered_before_limit,
+                parity_repeated_scopes_have_one_head_each,
+                parity_created_before_preserves_submicrosecond_cutoffs,
                 rd1_messages_come_in_seq_order_by_their_filters,
                 rd1_paged_messages_keep_only_their_own_calls_in_order,
                 rd2_tool_calls_come_in_message_and_ordinal_order_by_their_filters,

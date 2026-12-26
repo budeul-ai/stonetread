@@ -388,7 +388,7 @@ pub(crate) fn build_table(
                 full.clone(),
                 CallKind::Toolset {
                     toolset: toolset.clone(),
-                    tool: tool.clone(),
+                    tool: tool.for_gate(),
                     stale: listing.stale,
                 },
             );
@@ -844,6 +844,9 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                 toolset
                     .check_listing(&snapshot.tools)
                     .map_err(|e| setup_failed(e.to_string()))?;
+                if !toolset.allows_unknown_retry() {
+                    snapshot.forbid_unknown_retry();
+                }
             }
             failed => {
                 let reason = match failed {
@@ -1070,7 +1073,7 @@ async fn approval_context(owned: &OwnedRun) -> Result<crate::run_loop::ApprovalC
 pub(crate) async fn assemble(
     parts: Arc<LoopParts>,
     owned: OwnedRun,
-    budget: crate::budget::Budget,
+    mut budget: crate::budget::Budget,
 ) -> Result<Live, Exit> {
     let (
         prepare::PreparedAgent {
@@ -1103,8 +1106,8 @@ pub(crate) async fn assemble(
         .settings
         .pinned_counter(&snapshot, &snapshot.model)
         .map_err(Exit::Failed)?;
+    let tool_budget = budget.load_tools(&owned, &agent).await?;
     let progress = Progress::load(&owned, boundary, budget).await?;
-    let tool_budget = crate::budget::ToolBudget::load(&owned, &agent).await?;
     let mut live = Live {
         approval,
         tokenizer,

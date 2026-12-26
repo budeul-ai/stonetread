@@ -23,25 +23,16 @@ use time::UtcDateTime;
 use super::rows::{self, LEAN_RUN_COLUMNS, QUESTION_COLUMNS, RUN_COLUMNS, RunRow};
 use super::{Failure, MysqlStore, Res};
 
-/// `d` in microseconds, for `INTERVAL ? MICROSECOND`.
-pub(super) fn micros(d: Duration) -> i64 {
-    i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
-}
+use crate::rules::later;
+pub(super) use crate::rules::micros;
 
-/// `now + d`, or the end of time.
-pub(super) fn later(now: UtcDateTime, d: Duration) -> UtcDateTime {
-    time::Duration::try_from(d)
-        .ok()
-        .and_then(|d| now.checked_add(d))
-        .unwrap_or(UtcDateTime::MAX)
-}
-
-/// `now - d`, or the start of time.
-pub(super) fn earlier(now: UtcDateTime, d: Duration) -> UtcDateTime {
-    time::Duration::try_from(d)
-        .ok()
-        .and_then(|d| now.checked_sub(d))
-        .unwrap_or(UtcDateTime::MIN)
+/// Bind a strict upper bound for DATETIME(6). For a stored microsecond
+/// timestamp `t`, `t < cutoff` iff `t < ceil_to_microsecond(cutoff)`. The same
+/// bound works for its complement `t >= cutoff`.
+pub(super) fn strict_cutoff(at: UtcDateTime) -> time::OffsetDateTime {
+    let extra = (1_000 - at.nanosecond() % 1_000) % 1_000;
+    at.saturating_add(time::Duration::nanoseconds(i64::from(extra)))
+        .into()
 }
 
 /// The length a list of `n` values is sent as: the next power of two (none stays none), so a
@@ -472,23 +463,7 @@ impl Tx {
 
     /// K5: an archived thread takes no request and no input; a deleted one neither.
     pub(super) fn refuse_closed(&self) -> Res<()> {
-        if self.scope.deleted {
-            return Err(Error::new(
-                stonetread_core::ErrorCode::ThreadDeleted,
-                format!("thread `{}` is deleted", self.scope.key),
-            )
-            .into());
-        }
-        if self.scope.archived {
-            return Err(Error::new(
-                stonetread_core::ErrorCode::ThreadArchived,
-                format!(
-                    "thread `{}` is archived: no run starts in it",
-                    self.scope.key
-                ),
-            )
-            .into());
-        }
+        crate::rules::refuse_closed(&self.scope.key, self.scope.archived, self.scope.deleted)?;
         Ok(())
     }
 

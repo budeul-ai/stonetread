@@ -8,7 +8,8 @@ use stonetread_core::{
     StoredRunRequest, ThreadNews, ToolCallStatus, ToolCallUpdate,
 };
 
-use super::state::{Tx, later, message_key};
+use super::state::{Tx, message_key};
+use crate::rules::later;
 
 /// A new queued run that carries the asking run on: its agent, requester and request, with
 /// `continues` (C1, C3).

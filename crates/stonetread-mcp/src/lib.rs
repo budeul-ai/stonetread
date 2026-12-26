@@ -14,11 +14,12 @@
 //! with a fresh listing, the same gate and a final application check.
 //!
 //! If a 2025-11-25 server assigns a session ID, explicitly enable
-//! [`McpToolsetBuilder::isolated_http_session`]. Each discovery or raw operation
-//! owns its connection and session until cleanup. For servers configured without
-//! a bearer token use [`CallAccount::without_bearer`] or
-//! [`McpToolsetBuilder::for_account_without_bearer`]. Neither mode is available
-//! for automatic agent runs.
+//! [`McpToolsetBuilder::isolated_http_session`]. Each listing and each call owns
+//! a separate session until cleanup. Use [`CallAccount::without_bearer`] or
+//! [`McpToolsetBuilder::for_account_without_bearer`] only for servers configured
+//! without a bearer token. Both options support agent runs with a bound owner,
+//! explicit tools and a gate. Only that owner may request and approve a call.
+//! The engine never retries an unknown result from either mode.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -47,7 +48,9 @@
 //!
 //! # What is shared, and the limits
 //!
-//! - For agent runs the client and list registries are process-wide. Reuse depends on the
+//! - Isolated HTTP sessions and explicit bearer-free accounts bypass the client and
+//!   list registries entirely, including stale lists. For other agent runs the
+//!   registries are process-wide. Reuse depends on the
 //!   address, fixed headers, client identity, protocol, trust root and retry settings.
 //!   The account and credential distinguish clients and private lists. A credential has a keyed
 //!   fingerprint that exists only in this process. A token refreshed every hour means a new
