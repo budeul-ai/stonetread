@@ -230,7 +230,7 @@ impl Worker {
                     // Pass the wake-up on so a burst can fill the worker group.
                     self.wake.notify_one();
                     if let Err(error) = self.execute(&claim).await {
-                        tracing::warn!(job_id = %claim.request.id, code = ?error.code(), "job settlement failed");
+                        tracing::warn!(job_id = %claim.request.id, code = ?error.code(), "job execution or settlement failed");
                     }
                     self.changed.notify_waiters();
                     continue;
@@ -269,6 +269,11 @@ impl Worker {
     }
 
     async fn execute(&self, claim: &Claim) -> Result<()> {
+        // A slow poll response can arrive after cancellation or takeover.
+        // Do not even construct the handler until this lease is confirmed.
+        if !self.store.owns(claim).await? {
+            return Ok(());
+        }
         let outcome = tokio::select! {
             outcome = attempt::run(&self.registry, claim) => outcome,
             () = self.revoked(claim) => return Ok(()),
