@@ -85,6 +85,30 @@ Rust와 Python 모두 질문을 만들 때와 실행 직전에 승인 조건을 
 
 `upto`는 새 답에만 적용된다. 저장된 Grant의 매칭과 사전 승인은 유지한다. 예전 질문에 대한 답이 승인 재개 직전에 동의를 만들 수 있으므로 권한을 줄이려면 [키 교체와 미결 질문 처리](declarative-permissions.md#narrowing)를 확인한다. 두 정책이 모두 물으면 상한까지 같아야 제안을 남긴다. 기본 상한은 저장된 질문과 지문에서 생략하고 복구할 때 `thread`를 적용한다.
 
+### 같은 대화에서 한 자원만 다시 승인 없이 사용하기 {#resource-grants}
+
+Rust 앱이 독립 Task 사이에서 특정 문서의 미리보기만 다시 허용하려면 작업을 시작할 때와 도구 호출을 판정할 때 각각 범위를 지정한다. 대화의 일반 Grant를 공유하는 설정은 그대로 둔다.
+
+```rust
+use std::time::Duration;
+use stonetread::{Ask, PermissionDecision, RememberOffer, TaskOptions};
+
+fn preview(resource: &[u8]) -> stonetread::Result<PermissionDecision> {
+    let offer = RememberOffer::for_resource("preview", resource, Duration::from_secs(300))?;
+    Ok(PermissionDecision::Approval(
+        Ask::new("이 문서의 현재 버전을 5분 동안 미리 볼까요?").remember(offer),
+    ))
+}
+
+let options = TaskOptions::new().reuse_resource_grants(true);
+```
+
+- `resource`에는 앱이 확인한 업무 ID, 연결 판본, 문서 ID와 버전 등 승인 경계를 결정하는 값을 순서가 고정된 형태로 직렬화한다. 모델이 제시한 값은 먼저 원본과 대조한다. 도구 인자가 달라도 같은 범위로 승인할 수 있는지 앱의 gate에서 판단한다.
+- `action`은 공백 없는 ASCII 키다. 자원 바이트는 비어 있으면 안 되고 유효 기간은 양의 밀리초 단위다. 엔진은 실제 도구명, Toolset과 계정 소유자 ID를 추가해 불투명한 승인 키를 만든다. 자원 원문은 키에 남지 않는다. 질문의 `remember.key`는 발급된 Grant의 `key`와 일치한다. 질문을 보관하지 않은 관리 화면은 같은 `for_resource` 결과에 `bind_tool("docs__get", Some("docs"), account_owner)`를 한 번 적용해 키를 구한다. 로컬 도구에는 `bind_tool("preview", None, None)`을 사용한다. gate에서는 엔진이 바인딩하므로 원래 offer를 반환한다.
+- 처음에는 `delegated_approvals(true)`가 켜진 Runtime에서 `questions_for`로 질문을 읽는다. `offer.is_resource()`이면 이번 호출만 승인하거나 `Answer::approve(&q.id).remember(Remember::Thread)`로 기억할 수 있다. 외부 계정 소유자가 있으면 그 소유자, 없으면 원래 요청자만 기억할 수 있다. `Always`와 `any_requester`는 허용하지 않는다.
+- 다음 루트 Task에도 같은 옵션을 지정한다. 원래 대화, 담당 Agent, 요청자, 대상 계정, 승인자, 자원, 실제 도구, 동작과 기간이 모두 일치해야 한다. 자식 작업은 이 선택을 물려받지 않는다. 일반 대화 승인이나 `NewGrant`로 자원 승인을 대신할 수 없다. 화면에서는 `Grant::is_resource()`로 구분하고 `revoke_grant`로 철회한다.
+- 승인 후 실행 직전에도 현재 정책과 승인 내용을 대조한다. 결과가 불명확하면 멱등성 선언이 있어도 자동 재실행하지 않는다. 재실행 질문은 별도 결정을 받아야 하고 기억할 수 없다. 같은 외부 효과를 새 호출 ID로 다시 요청하는 경우는 앱의 중복 처리 규칙으로 보호한다.
+
 ### 어느 계정으로 하는가 (Q6)
 
 로컬 도구는 서비스가 실제로 사용할 계정과 리소스를 고정한 설정에서 `ToolTarget`을 만든다. 예를 들어 `ToolTarget::new("issues", "org-7/repo-42/user-3")?`를 지정하면 승인 질문에 `local:v1:issues:org-7/repo-42/user-3`이 표시된다. 같은 `grant_key`를 쓰더라도 `repo-43`에는 기존 승인을 재사용할 수 없다. 실행 대상 키가 승인자를 정하지는 않는다. [실행 대상 설정과 업그레이드](../components/permissions.mdx#tool-target)

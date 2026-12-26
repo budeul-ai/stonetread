@@ -143,6 +143,9 @@ impl RememberOffer {
     /// Whether an approving answer may remember this offer with the given scope.
     #[must_use]
     pub fn allows(&self, scope: Remember) -> bool {
+        if self.is_resource() {
+            return scope == Remember::Thread && self.valid_resource_terms();
+        }
         !self.key.is_empty() && (scope == Remember::Thread || self.upto == Remember::Always)
     }
 

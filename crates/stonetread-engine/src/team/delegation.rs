@@ -71,6 +71,8 @@ pub(crate) async fn configuration(
         origin,
         ask: inner.delegated_approvals && team.delegated_approvals && !job.refuse_questions,
         reuse_thread_grants: team.options.reuse_thread_grants,
+        resource_thread: (team.options.reuse_resource_grants && link.task == link.root)
+            .then(|| link.thread.clone()),
         remaining_ms: Some(job.remaining_pause()),
         deadline_ms: Some(latest),
         limit_hit: job.rejections >= 3,

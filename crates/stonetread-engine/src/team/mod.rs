@@ -416,7 +416,9 @@ impl Engine {
         options: TaskOptions,
         origin: Origin<'_>,
     ) -> Result<TaskHandle> {
-        if options.reuse_thread_grants && !self.inner.store.supports_delegated_approvals() {
+        if (options.reuse_thread_grants || options.reuse_resource_grants)
+            && !self.inner.store.supports_delegated_approvals()
+        {
             return Err(invalid("store does not support delegated approvals"));
         }
         let (request_id, instruction, question) = input.parts();

@@ -27,9 +27,12 @@ pub(crate) fn combine(
     // Checked first, on every gate result given: a gate that offers a key that is not a key
     // has failed, and a gate that fails refuses (runtime.md "gate가 실패하면 거절이다").
     let offers_a_bad_key = |gate: &PermissionDecision| match gate {
-        PermissionDecision::Approval(ask) | PermissionDecision::Input(ask) => ask
-            .offer()
-            .is_some_and(|offer| check_grant_key(&offer.key).is_err()),
+        PermissionDecision::Approval(ask) | PermissionDecision::Input(ask) => {
+            ask.offer().is_some_and(|offer| {
+                check_grant_key(&offer.key).is_err()
+                    || !offer.allows(stonetread_core::Remember::Thread)
+            })
+        }
         PermissionDecision::Open | PermissionDecision::Deny(_) => false,
     };
     if offers_a_bad_key(&own) || matches!(&app, Some(Ok(gate)) if offers_a_bad_key(gate)) {

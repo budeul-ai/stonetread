@@ -26,8 +26,41 @@ use crate::sentences::{
 use crate::skills;
 use crate::tool_host::Host;
 
+/// Ordered calls may wait behind earlier tools in the same step. A resource
+/// may have changed while waiting. Re-run the current policy with the grant's
+/// approver and require the exact grant, in addition to the store's start fence.
+async fn recheck_resources(live: &Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit> {
+    use crate::recheck::{Recheck, recheck_gate};
+    if !execs.iter().any(Exec::resource_grant) {
+        return Ok(execs);
+    }
+    let mut ready = Vec::new();
+    let mut refused = Batch::default();
+    for mut exec in execs {
+        if exec.resource_grant() {
+            exec.preparation = stonetread_core::ToolPreparation::default();
+            if !matches!(recheck_gate(live, &mut exec).await?, Recheck::Asks) {
+                let reason = crate::sentences::PERMISSION_NOT_CHECKED.to_owned();
+                refused.result(
+                    live,
+                    &exec.key,
+                    (ToolCallStatus::Pending, ToolCallStatus::Denied),
+                    reason.clone(),
+                    Some(reason),
+                    None,
+                );
+                continue;
+            }
+        }
+        ready.push(exec);
+    }
+    refused.write(live).await?;
+    Ok(ready)
+}
+
 /// One `start_tool_calls` for these calls, read by what was asked. Returns the calls to run.
 async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit> {
+    let execs = recheck_resources(live, execs).await?;
     if execs.is_empty() {
         return Ok(Vec::new());
     }
