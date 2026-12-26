@@ -128,34 +128,23 @@ impl DispatchHandle {
                     && m.tool_calls.is_empty()
                     && !m.content.trim().is_empty()
             });
+            crate::visibility::ensure_thread(&**store, &self.thread).await?;
         }
         Ok(snapshot)
     }
 
     /// Wait for completion or a blocking input. Dropping this future leaves the plan running.
     pub async fn wait(&self) -> Result<DispatchSnapshot> {
-        let inner = &self.engine.inner;
-        let mut wake = inner.changed.subscribe();
-        let mut poll = inner
-            .settings
-            .flush_interval
-            .min(crate::settings::WAIT_POLL_MAX);
+        let mut waiter = crate::wait::Waiter::runs(&self.engine.inner);
         loop {
-            wake.mark_unchanged();
-            match crate::lease::within_store_deadline(
-                inner.settings.store_write_timeout,
-                self.snapshot(),
-            )
-            .await
+            waiter.begin();
+            if let Some(snapshot) = waiter.read(self.snapshot()).await?
+                && (snapshot.status.is_finished()
+                    || snapshot.status == DispatchStatus::WaitingInput)
             {
-                Ok(s) if s.status.is_finished() || s.status == DispatchStatus::WaitingInput => {
-                    return Ok(s);
-                }
-                Err(e) if e.code() != stonetread_core::ErrorCode::StoreFailed => return Err(e),
-                _ => inner.open()?,
+                return Ok(snapshot);
             }
-            let _ = tokio::time::timeout(poll, wake.changed()).await;
-            poll = (poll * 2).min(crate::settings::WAIT_POLL_MAX);
+            waiter.pause().await?;
         }
     }
 

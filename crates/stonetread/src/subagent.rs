@@ -51,6 +51,7 @@ pub(crate) async fn runs(store: &dyn Store, thread_id: &ThreadId) -> Result<Vec<
             status,
         });
     }
+    stonetread_engine::visibility::ensure_thread(store, thread_id).await?;
     Ok(runs)
 }
 
@@ -63,8 +64,13 @@ pub(crate) async fn messages(store: &dyn Store, run: &RunRef) -> Result<Vec<Stor
             "`run_messages` reads a standalone run's own messages; a conversation's are read with `stored_messages`",
         ));
     }
-    if store.run(run).await?.is_none() {
-        return Err(Error::run_not_found(&run.scope, &run.run_id));
-    }
-    store.messages(&MessageQuery::new(run.scope.clone())).await
+    let record = store
+        .run(run)
+        .await?
+        .ok_or_else(|| Error::run_not_found(&run.scope, &run.run_id))?;
+    let messages = store
+        .messages(&MessageQuery::new(run.scope.clone()))
+        .await?;
+    stonetread_engine::visibility::ensure_run(store, &record).await?;
+    Ok(messages)
 }

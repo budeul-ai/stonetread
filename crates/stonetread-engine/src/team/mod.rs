@@ -32,9 +32,7 @@ pub(crate) use scheduler::{Scheduler, kick, sweep};
 use sha2::{Digest, Sha256};
 pub use state::{TaskSnapshot, TaskStatus};
 use state::{Team, invalid, text};
-use stonetread_core::{
-    AgentKey, Author, Error, ErrorCode, Result, TeamRecord, TeamStore, ThreadId,
-};
+use stonetread_core::{AgentKey, Author, Error, Result, TeamRecord, TeamStore, ThreadId};
 
 pub(crate) fn policies(
     agents: &[stonetread_core::Agent],
@@ -267,27 +265,16 @@ impl TaskHandle {
         &self.thread
     }
 
-    /// The latest committed state of this task.
+    /// The latest committed state of this task. A deleted conversation's
+    /// remaining rows are inaccessible even before the purge finishes.
     pub async fn snapshot(&self) -> Result<TaskSnapshot> {
         let record = load(&self.inner, root_of(&self.id)).await?;
         if record.thread != self.thread {
             return Err(invalid("unknown task"));
         }
-        Ok(decode(&record)?.job(&self.id)?.view.clone())
-    }
-    /// Wait for this task, independently of other work in the conversation.
-    pub async fn wait(&self) -> Result<TaskSnapshot> {
-        let mut changed = self.inner.changed.subscribe();
-        loop {
-            changed.mark_unchanged();
-            match self.snapshot().await {
-                Ok(view) if view.status.is_terminal() => return Ok(view),
-                Err(e) if e.code() != ErrorCode::StoreFailed => return Err(e),
-                _ => {}
-            }
-            self.inner.open()?;
-            let _ = tokio::time::timeout(Duration::from_millis(500), changed.changed()).await;
-        }
+        let view = decode(&record)?.job(&self.id)?.view.clone();
+        crate::visibility::ensure_thread(&*self.inner.store, &self.thread).await?;
+        Ok(view)
     }
     /// Stable server message ID used if this task's result is published.
     #[must_use]
@@ -511,31 +498,60 @@ impl Engine {
     pub async fn tasks(&self, thread: &ThreadId) -> Result<Vec<TaskSnapshot>> {
         thread.validate()?;
         let mut tasks = Vec::new();
-        let mut after = String::new();
-        loop {
-            let page = storage(&self.inner)?
-                .teams(Some(thread), &after, 32)
-                .await?;
-            for record in &page {
-                after.clone_from(&record.root);
-                tasks.extend(decode(record)?.jobs.into_values().map(|j| j.view));
-            }
-            if page.len() < 32 {
-                break;
-            }
-        }
+        self.scan_teams(thread, |record| {
+            tasks.extend(decode(record)?.jobs.into_values().map(|j| j.view));
+            Ok(())
+        })
+        .await?;
+        crate::visibility::ensure_thread(&*self.inner.store, thread).await?;
         Ok(tasks)
     }
 
+    // Cancellation only needs active root IDs. Do not materialize private
+    // snapshots of every completed task or reopen each one as a public read.
     pub(crate) async fn stop_teams(&self, thread: &ThreadId) -> Result<()> {
         if self.inner.store.team_store().is_none() {
             return Ok(());
         }
-        for task in self.tasks(thread).await? {
-            if task.parent_id.is_none() && !task.status.is_terminal() {
-                self.task_handle(thread, &task.id).await?.cancel().await?;
+        let mut roots = Vec::new();
+        self.scan_teams(thread, |row| {
+            if row.active {
+                roots.push(row.root.clone());
             }
+            Ok(())
+        })
+        .await?;
+        for id in roots {
+            TaskHandle {
+                inner: self.inner.clone(),
+                thread: thread.clone(),
+                id,
+            }
+            .cancel()
+            .await?;
         }
         Ok(())
+    }
+
+    async fn scan_teams(
+        &self,
+        thread: &ThreadId,
+        mut visit: impl FnMut(&TeamRecord) -> Result<()>,
+    ) -> Result<()> {
+        let store = storage(&self.inner)?;
+        let mut after = String::new();
+        loop {
+            let page = store.teams(Some(thread), &after, 32).await?;
+            for record in &page {
+                if record.thread != *thread || record.root <= after {
+                    return Err(Error::store("invalid task page for conversation"));
+                }
+                visit(record)?;
+                after.clone_from(&record.root);
+            }
+            if page.len() < 32 {
+                return Ok(());
+            }
+        }
     }
 }

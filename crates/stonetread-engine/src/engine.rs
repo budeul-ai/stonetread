@@ -1,6 +1,8 @@
 //! `Engine`: the run lifecycle of one process, with its builder and the methods the facade's
 //! `Runtime` and the output part call (api.md "`Runtime`"; overview.md "뒤에서 도는 일").
 
+mod threads;
+
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 
@@ -18,7 +20,7 @@ use tokio::sync::{OnceCell, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use crate::body::{RunBody, RunSignals};
+use crate::body::RunBody;
 use crate::clock::{Freeze, LocalClock};
 use crate::handle::RunHandle;
 use crate::input::{AcceptedMessage, ExternalMessage, Incoming, Received};
@@ -27,7 +29,7 @@ use crate::observers::ObserverDispatcher;
 use crate::questions::{OutsideInput, Questions};
 use crate::queue::{self, RunQueue};
 use crate::run_loop::{LoopParts, RunLoop};
-use crate::settings::{EngineSettings, PURGE_ROWS, SHUTDOWN_MARGIN, SHUTDOWN_TOOL_WAIT};
+use crate::settings::{EngineSettings, SHUTDOWN_MARGIN, SHUTDOWN_TOOL_WAIT};
 use crate::writer::{Command, Jobs, RunWriter};
 
 /// The engine of one process: it starts, owns, writes and finishes runs. Cheap to clone;
@@ -1098,40 +1100,6 @@ impl Engine {
         Ok(())
     }
 
-    /// api.md `cancel_thread`: every run of the thread. A thread that does not exist yet is
-    /// `Ok(())`: there is nothing to stop.
-    pub async fn cancel_thread(&self, scope: &ExecutionScope) -> Result<()> {
-        self.cancel_foreground(scope).await?;
-        self.stop_teams(scope.validate_conversation()?).await
-    }
-
-    /// Stop the foreground and blocking delegations without stopping independent tasks.
-    pub async fn cancel_foreground(&self, scope: &ExecutionScope) -> Result<()> {
-        self.inner.open()?;
-        scope.validate_conversation()?;
-        let outcome = match self
-            .inner
-            .questions
-            .cancel(CancelTarget::Thread(scope.clone()))
-            .await
-        {
-            Ok(outcome) => outcome,
-            // A thread that does not exist yet has nothing to stop.
-            Err(error) if error.code() == stonetread_core::ErrorCode::ThreadNotFound => {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        self.stopped(&outcome);
-        crate::subagents::stop_children(
-            &self.inner,
-            crate::subagents::Stopped::Thread(scope),
-            &outcome.closed_questions,
-        )
-        .await;
-        Ok(())
-    }
-
     /// A stop received here is told to the runs this process holds at once (runtime.md "중지":
     /// "run을 돌리는 pod가 받은 중지는 바로 알린다"); other owners see it within a write cycle. The
     /// runs asked to stop may be others than the one named (a carrier, a merging run).
@@ -1139,17 +1107,15 @@ impl Engine {
         stopped(&self.inner, outcome);
     }
 
-    /// A handle on a run this process may never have seen: one read of its
-    /// row. Its `status` is the status at that read; `wait()` and `current_status()` are the
+    /// A handle on a run this process may never have seen. Its `status` is
+    /// the status at that read; `wait()` and `current_status()` are the
     /// usual ones. An unknown thread or run, or a purged thread, is `RUN_NOT_FOUND`. A read: it
     /// works after shutdown too.
     pub async fn run_handle(&self, run: &RunRef) -> Result<RunHandle> {
         run.scope.validate()?;
         run.run_id.validate()?;
-        match self.inner.store.run(run).await? {
-            Some(record) => Ok(RunHandle::new(&self.inner, &record)),
-            None => Err(Error::run_not_found(&run.scope, &run.run_id)),
-        }
+        let record = crate::visibility::read_run(&*self.inner.store, run).await?;
+        Ok(RunHandle::new(&self.inner, &record))
     }
 
     /// The remembered approvals that match (api.md `grants`).
@@ -1175,63 +1141,6 @@ impl Engine {
             .revoke_grant(grant_id, by)
             .await
             .map(|_| ())
-    }
-
-    /// api.md `archive_thread`: no run starts in it any more.
-    pub async fn archive_thread(&self, scope: &ExecutionScope) -> Result<()> {
-        self.inner.open()?;
-        scope.validate_conversation()?;
-        // The store closes the parked calls with the thread (core K6); nothing carries an
-        // archived thread on, so their sub-agents are stopped.
-        let outcome = self.inner.questions.archive_thread(scope).await?;
-        self.stop_teams(scope.validate_conversation()?).await?;
-        crate::subagents::stop_children(
-            &self.inner,
-            crate::subagents::Stopped::Thread(scope),
-            &outcome.closed_questions,
-        )
-        .await;
-        Ok(())
-    }
-
-    /// api.md `delete_thread`: marks the thread and stops it, then purges its contents in
-    /// chunks until nothing is left. Called again on a deleted thread, it purges what is left
-    /// (storage.md "보관과 삭제"). The purge starts only once the mark succeeded: on a thread
-    /// that is not deleted it would be refused.
-    pub async fn delete_thread(&self, scope: &ExecutionScope) -> Result<()> {
-        self.inner.open()?;
-        scope.validate_conversation()?;
-        // The runs held here in the thread lose their writes to the delete: they say so (D30).
-        // Marked before the mark is stored, so no write fenced out by it is told otherwise.
-        let held: Vec<RunSignals> = self
-            .inner
-            .lease
-            .runs()
-            .iter()
-            .filter(|run| &run.scope == scope)
-            .filter_map(|run| self.inner.lease.signals(run))
-            .collect();
-        let mark = |deleted| {
-            for signals in &held {
-                signals.mark_thread_deleted(deleted);
-            }
-        };
-        self.stop_teams(scope.validate_conversation()?).await?;
-        let children = crate::subagents::waiting_children(&self.inner, scope).await;
-        mark(true);
-        let outcome = match self.inner.questions.delete_thread(scope).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                mark(false);
-                return Err(error);
-            }
-        };
-        self.stopped(&outcome);
-        for child in children {
-            crate::subagents::stop_child(&self.inner, &child).await;
-        }
-        while self.inner.store.purge_thread(scope, PURGE_ROWS).await? {}
-        Ok(())
     }
 
     /// For `stonetread::testing::observers_delivered`: returns once no observer row is left

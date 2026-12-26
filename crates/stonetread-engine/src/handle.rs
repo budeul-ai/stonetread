@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use stonetread_core::{
-    Error, ErrorCode, ExecutionScope, FinishedRun, Message, MessageQuery, Outcome, QuestionKind,
+    Error, ExecutionScope, FinishedRun, Message, MessageQuery, Outcome, QuestionKind,
     QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunRef, RunResult,
     RunStatus, RunsOn, Store, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus,
     split_toolset_tool,
@@ -13,7 +13,7 @@ use stonetread_core::{
 
 use crate::engine::Inner;
 use crate::plans::failed_without_error;
-use crate::settings::WAIT_POLL_MAX;
+use crate::wait::Waiter;
 
 /// A run that exists. The run goes on whether or not this is kept.
 #[derive(Clone)]
@@ -72,11 +72,11 @@ impl RunHandle {
     /// follows it), `RUN_NOT_FOUND` when its thread was purged. A read: it works after the engine
     /// shut down.
     pub async fn current_status(&self) -> Result<RunStatus> {
-        let run = self.run_ref();
-        match self.inner.store.run(&run).await? {
-            Some(record) => Ok(record.status),
-            None => Err(Error::run_not_found(&run.scope, &run.run_id)),
-        }
+        Ok(
+            crate::visibility::read_run(&*self.inner.store, &self.run_ref())
+                .await?
+                .status,
+        )
     }
 
     /// Waits for the run to end and returns its result. A merged run is followed to the run
@@ -90,75 +90,76 @@ impl RunHandle {
     /// besides this engine's own notice, the store is read again from every write cycle up to
     /// every second.
     pub async fn wait(&self) -> Result<RunResult> {
-        let store = self.inner.store.clone();
-        let deadline = self.inner.settings.store_write_timeout;
-        let mut changed = self.inner.changed.subscribe();
-        let mut poll = self.inner.settings.flush_interval.min(WAIT_POLL_MAX);
+        let mut waiter = Waiter::runs(&self.inner);
         let mut current = self.run_ref();
         loop {
-            changed.mark_unchanged();
-            let read = async {
-                let Some(record) = store.run(&current).await? else {
-                    return Ok(Read::Gone);
-                };
-                if record.status == RunStatus::Merged
-                    && let Some(into) = record.merged_into.clone()
-                {
-                    return Ok(Read::Next(into));
-                }
-                if !record.status.is_finished() {
-                    // The same requester may send another message while an
-                    // earlier delegation is waiting for their answer. Never
-                    // disclose that earlier request's messages or usage.
-                    if record.status == RunStatus::Queued
-                        && record.requested_by.is_some()
-                        && record.request.team.is_none()
-                        && record.request.subagent_parent.is_none()
-                        && self.inner.delegated_approvals
-                        && let Some(result) = queued_interrupt(&*store, &record).await?
-                    {
-                        return Ok(Read::Done(result));
-                    }
-                    return Ok(Read::Unfinished);
-                }
-                // A run that waits for its sub-agents is followed to the run that carries it
-                // on (subagents.md "세워 두기").
-                Ok(match carried_on_by(&*store, &record).await? {
-                    Followed::Result => Read::Done(run_result(&*store, &record).await?),
-                    Followed::Stopped => {
-                        let mut result = run_result(&*store, &record).await?;
-                        result.outcome = Outcome::Cancelled;
-                        Read::Done(result)
-                    }
-                    Followed::Next(run_id) => Read::Next(run_id),
-                    // The sub-agents may finish on another process.
-                    Followed::Wait => Read::Unfinished,
-                    Followed::Interrupted(result) => Read::Done(result),
-                })
-            };
-            match crate::lease::within_store_deadline(deadline, read).await {
-                Ok(Read::Done(result)) => return Ok(result),
-                Ok(Read::Next(run_id)) => {
-                    current.run_id = run_id;
-                    continue;
-                }
-                // Another process can continue an unfinished run after this engine closes.
-                Ok(Read::Unfinished) => self.inner.open()?,
-                Ok(Read::Gone) => {
-                    return Err(Error::run_not_found(&current.scope, &current.run_id));
-                }
-                // A store that fails for a while does not end the wait (runtime.md "담당을 잃은
-                // run의 handle은 저장소를 보며 계속 기다린다"), wherever in the follow it fails.
-                Err(error) if error.code() == ErrorCode::StoreFailed => {
-                    self.inner.open()?;
-                    tracing::warn!(%error, "a waiting handle could not read its run");
-                }
-                Err(error) => return Err(error),
+            waiter.begin();
+            match waiter.read(observe(&self.inner, &current)).await? {
+                Some(Read::Done(result)) => return Ok(result),
+                Some(Read::Next(run_id)) => current.run_id = run_id,
+                Some(Read::Unfinished) | None => waiter.pause().await?,
             }
-            let _ = tokio::time::timeout(poll, changed.changed()).await;
-            poll = (poll * 2).min(WAIT_POLL_MAX);
         }
     }
+}
+
+async fn observe(inner: &Inner, current: &RunRef) -> Result<Read> {
+    let store = inner.store.as_ref();
+    let record = store
+        .run(current)
+        .await?
+        .ok_or_else(|| Error::run_not_found(&current.scope, &current.run_id))?;
+    let state = follow(store, &record, inner.delegated_approvals).await?;
+    crate::visibility::ensure_run(store, &record).await?;
+    Ok(state)
+}
+
+async fn follow(store: &dyn Store, record: &RunRecord, delegated_approvals: bool) -> Result<Read> {
+    if record.status == RunStatus::Merged
+        && let Some(into) = record.merged_into.clone()
+    {
+        return Ok(Read::Next(into));
+    }
+    if !record.status.is_finished() {
+        // The same requester may send another message while an
+        // earlier delegation is waiting for their answer. Never
+        // disclose that earlier request's messages or usage.
+        if record.status == RunStatus::Queued
+            && record.requested_by.is_some()
+            && record.request.team.is_none()
+            && record.request.subagent_parent.is_none()
+            && delegated_approvals
+            && let Some(result) = queued_interrupt(store, record).await?
+        {
+            return Ok(Read::Done(result));
+        }
+        return Ok(Read::Unfinished);
+    }
+    // Use the same question snapshot for the follow decision and result.
+    // A second query could see an answer that arrived between the two.
+    let questions = store
+        .questions(
+            &QuestionQuery::new(&record.scope)
+                .run(&record.run_id)
+                .agent(record.agent.clone()),
+        )
+        .await?;
+    let action = carried_on_by(store, record, &questions).await?;
+    match action {
+        Followed::Next(run_id) => return Ok(Read::Next(run_id)),
+        Followed::Wait => return Ok(Read::Unfinished),
+        _ => {}
+    }
+    let mut result = run_result(store, record, questions).await?;
+    match action {
+        Followed::Stopped => result.outcome = Outcome::Cancelled,
+        Followed::Interrupted(asks) => {
+            result.pending_questions.extend(asks.iter().cloned());
+            result.outcome = Outcome::Interrupted(asks);
+        }
+        _ => {}
+    }
+    Ok(Read::Done(result))
 }
 
 /// What one look of `wait` found.
@@ -169,15 +170,18 @@ enum Read {
     Unfinished,
     /// Follow this run.
     Next(RunId),
-    /// The run is not there.
-    Gone,
 }
 
 /// The result of a finished run, as the store has it. A parked `delegate_task` call's question is
 /// the engine's to close, not something the application answers: it is not listed.
-pub(crate) async fn run_result(store: &dyn Store, record: &RunRecord) -> Result<RunResult> {
-    let mut pending = pending_questions(store, record).await?;
-    pending.retain(|question| question.kind != QuestionKind::Subagent);
+async fn run_result(
+    store: &dyn Store,
+    record: &RunRecord,
+    mut pending: Vec<QuestionRecord>,
+) -> Result<RunResult> {
+    pending.retain(|question| {
+        question.status == QuestionStatus::Pending && question.kind != QuestionKind::Subagent
+    });
     let messages = run_messages(store, record).await?;
     let calls = store
         .tool_calls(
@@ -204,7 +208,7 @@ enum Followed {
     /// It waits for sub-agents only: wait.
     Wait,
     /// A child needs a person's input.
-    Interrupted(RunResult),
+    Interrupted(Vec<stonetread_core::PendingQuestion>),
     /// Its waits are closed: this run carries it on.
     Next(RunId),
 }
@@ -213,13 +217,14 @@ enum Followed {
 /// step also asked a person): its own result while it waits for the caller too (a client tool,
 /// an approval, an input), else wait while a sub-agent works, then the run that carries it on.
 /// Any other run is its own result.
-async fn carried_on_by(store: &dyn Store, record: &RunRecord) -> Result<Followed> {
+async fn carried_on_by(
+    store: &dyn Store,
+    record: &RunRecord,
+    questions: &[QuestionRecord],
+) -> Result<Followed> {
     if !matches!(record.status, RunStatus::Succeeded | RunStatus::Interrupted) {
         return Ok(Followed::Result);
     }
-    let questions = store
-        .questions(&QuestionQuery::new(&record.scope).run(record.run_id.clone()))
-        .await?;
     let delegated: Vec<&QuestionRecord> = questions
         .iter()
         .filter(|question| question.kind == QuestionKind::Subagent)
@@ -246,10 +251,7 @@ async fn carried_on_by(store: &dyn Store, record: &RunRecord) -> Result<Followed
                 .any(|target| !target.refuse_questions)
             && let Some(asks) = child_questions(store, &record.scope, delegated).await?
         {
-            let mut result = run_result(store, record).await?;
-            result.pending_questions.extend(asks.iter().cloned());
-            result.outcome = Outcome::Interrupted(asks);
-            return Ok(Followed::Interrupted(result));
+            return Ok(Followed::Interrupted(asks));
         }
         return Ok(Followed::Wait);
     }
@@ -366,19 +368,16 @@ pub(crate) async fn finished_run(store: &dyn Store, record: &RunRecord) -> Resul
     .with_parent(record.request.subagent_parent.clone()))
 }
 
-/// Every pending question the run asked, blocking or not. `QuestionQuery` has no run filter:
-/// the agent's are read and the run's kept.
+/// Every pending question the run asked, blocking or not.
 async fn pending_questions(store: &dyn Store, record: &RunRecord) -> Result<Vec<QuestionRecord>> {
-    Ok(store
+    store
         .questions(
             &QuestionQuery::new(&record.scope)
+                .run(&record.run_id)
                 .agent(record.agent.clone())
                 .status(QuestionStatus::Pending),
         )
-        .await?
-        .into_iter()
-        .filter(|question| question.run_id == record.run_id)
-        .collect())
+        .await
 }
 
 async fn run_messages(store: &dyn Store, record: &RunRecord) -> Result<Vec<Message>> {

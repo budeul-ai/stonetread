@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use futures::{Stream, StreamExt, stream};
 use stonetread_engine::Engine;
 
-use crate::{Author, Error, ErrorCode, ExecutionScope, Result, Runtime, TaskSnapshot, ThreadId};
+use crate::{Author, Error, ErrorCode, Result, Runtime, TaskSnapshot, ThreadId};
 
 /// The latest tasks of one requester, including their workers and finished tasks.
 /// The initial snapshot can be empty. Rapid changes may appear in a single update.
@@ -46,15 +46,6 @@ fn deleted(thread: &ThreadId) -> Error {
 
 async fn owned(engine: &Engine, thread: &ThreadId, owner: &str) -> Result<Vec<TaskSnapshot>> {
     let mut tasks = engine.tasks(thread).await?;
-    // A purge may still have uncollected team records after the thread is tombstoned.
-    if engine
-        .store()
-        .thread(&ExecutionScope::from(thread))
-        .await?
-        .is_some_and(|record| record.deleted_at.is_some())
-    {
-        return Err(deleted(thread));
-    }
     tasks.retain(|task| task.requested_by.as_deref() == Some(owner));
     Ok(tasks)
 }

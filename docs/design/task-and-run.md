@@ -52,6 +52,12 @@
 
 기본 설정에서는 Task에 유효한 사전 승인이 없으면 해당 도구를 실행하지 않는다. [위임 승인](delegated-approvals.md)을 켜면 사람을 기다리는 Task가 `waiting_input`이 된다. 승인 답은 `answer`로 보내고 `tool_outcomes`에서 개별 호출이 성공했는지 확인한다. 사람의 거절이나 기한 만료 뒤에도 모델이 답을 마치면 Task는 `completed`일 수 있다. [승인과 거절을 함께 처리하는 예제](../components/permissions.mdx#task-approval)
 
+### 기다리는 동안 저장소가 응답하지 않으면
+
+`TaskHandle.wait`, `wait_for_questions`, `wait_tasks`와 Run의 `wait_for`는 저장소 조회에 `store_write_timeout`을 적용한다. 조회가 시간 안에 끝나지 않거나 `STORE_FAILED`가 발생하면 변경 알림이나 다음 확인 시점에 다시 읽는다. 여러 Task를 기다리면 아직 끝나지 않은 루트만 다시 조회한다. 질문 열람 권한을 판단하는 앱 콜백에는 별도의 `hook_timeout`이 적용된다.
+
+이 제한은 개별 조회의 기한이다. 앱이 기다릴 전체 시간은 호출자가 정한다. 대기를 중단해도 이미 접수된 Task는 계속된다. 선행 Task의 성공을 확인하기 전에 대기를 중단하면 후속 Run과 입력은 저장되지 않는다.
+
 ## 대화 상속과 답변 공개
 
 `start_task`는 기본적으로 비공개다. Rust에서는 `start_task_with`에 `TaskOptions`를 전달한다. Python에서는 `start_task`의 키워드 인자로 선택한다. 모델이 대화에서 호출하는 `start_task` 도구는 이 옵션을 켤 수 없다.

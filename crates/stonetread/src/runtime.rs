@@ -985,7 +985,9 @@ impl Runtime {
         thread_id.validate()?;
         let scope = crate::ExecutionScope::from(thread_id);
 
-        self.inner.store.messages(&MessageQuery::new(scope)).await
+        let messages = self.inner.store.messages(&MessageQuery::new(scope)).await?;
+        stonetread_engine::visibility::ensure_thread(&*self.inner.store, thread_id).await?;
+        Ok(messages)
     }
 
     /// Reads committed public assistant text in a conversation the application has authorized.
