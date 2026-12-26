@@ -26,6 +26,7 @@ pub struct Probe {
     hidden_reads: AtomicUsize,
     before_conversation: Mutex<Option<Hook>>,
     after_conversation: Mutex<Option<Hook>>,
+    after_activity: Mutex<Option<Hook>>,
     held: tokio::sync::watch::Sender<Option<ExecutionScope>>,
     corrupt_answers: std::sync::atomic::AtomicBool,
 }
@@ -44,6 +45,7 @@ impl Probe {
             hidden_reads: AtomicUsize::new(usize::MAX),
             before_conversation: Mutex::new(None),
             after_conversation: Mutex::new(None),
+            after_activity: Mutex::new(None),
             held: tokio::sync::watch::Sender::new(None),
             corrupt_answers: std::sync::atomic::AtomicBool::new(false),
         })
@@ -114,6 +116,11 @@ impl Probe {
         *self.after_conversation.lock().unwrap() = Some(hook);
     }
 
+    /// Run after the store has decided whether the thread is idle, before returning it.
+    pub fn after_activity(&self, hook: Hook) {
+        *self.after_activity.lock().unwrap() = Some(hook);
+    }
+
     /// Every `every`-th read of events, heads, activity or runs waits `by` before it answers.
     pub fn delay_reads(&self, every: usize, by: Duration) {
         *self.delay.lock().unwrap() = Some((every, by));
@@ -146,7 +153,12 @@ impl Store for Probe {
             if let Some(wait) = wait {
                 tokio::time::sleep(wait).await;
             }
-            self.inner.thread_activity(thread_id).await
+            let result = self.inner.thread_activity(thread_id).await;
+            let after = self.after_activity.lock().unwrap().take();
+            if let Some(hook) = after {
+                hook().await;
+            }
+            result
         })
     }
 

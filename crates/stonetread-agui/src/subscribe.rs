@@ -167,7 +167,7 @@ impl Subscriptions {
             .iter()
             .map(|scope| scope.validate_conversation().cloned())
             .collect::<Result<Vec<_>>>()?;
-        if self.closed.is_cancelled() {
+        if self.closed.is_cancelled() || !self.tailer.is_ready() {
             return Err(Error::shut_down());
         }
         let mut seen = std::collections::HashSet::new();
@@ -202,25 +202,22 @@ impl Subscriptions {
             }
             .boxed()
         });
-        // One stream that never ends keeps the watch open when it has no thread left.
-        let open = futures::stream::pending().boxed();
-        let mut all = futures::stream::select_all(each.chain(std::iter::once(open)));
+        let mut all = futures::stream::select_all(each);
         let closed = self.closed.clone();
+        let tailer = self.tailer.clone();
         let updates = async_stream::stream! {
             loop {
+                // With no threads left, only shutdown or a stopped tailer can wake a watch.
                 tokio::select! {
                     biased;
-                    () = closed.cancelled() => {
-                        // Once, then the end.
-                        yield Err(Error::shut_down());
-                        break;
+                    () = closed.cancelled() => break,
+                    () = tailer.stopped() => break,
+                    Some(update) = all.next() => {
+                        yield Ok(update);
                     }
-                    update = all.next() => match update {
-                        Some(update) => yield Ok(update),
-                        None => break,
-                    },
                 }
             }
+            yield Err(Error::shut_down());
         };
         Ok(ThreadWatch {
             updates: Box::pin(updates),
@@ -819,7 +816,7 @@ impl Delivery {
                 }
                 if self.until_idle && head.running_run.is_none() {
                     let since = self.follow.want_idle();
-                    if head.idle.is_some_and(|(cycle, idle)| idle && cycle > since) {
+                    if self.position == head.last_event_seq && head.idle_cycle.is_some_and(|cycle| cycle > since) {
                         if !yielded {
                             // An `until_idle` subscription never ends empty.
                             let interrupts = match open_interrupts(&self.store, &ExecutionScope::from(&self.thread_id)).await {
