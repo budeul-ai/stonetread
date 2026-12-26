@@ -173,6 +173,14 @@ impl McpToolset {
                 .is_ok_and(|terms| cx.preparation().fingerprint() == Some(terms.as_str()))
     }
 
+    // Use the runtime's original grant. A slow or unavailable store cannot
+    // keep an HTTP session alive beyond the configured check timeout.
+    pub(super) async fn grant_current(&self, cx: &ToolContext) -> bool {
+        tokio::time::timeout(self.timeout, cx.recheck_grant())
+            .await
+            .is_ok_and(|result| result.is_ok())
+    }
+
     pub(super) async fn private_call(
         &self,
         call: ToolsetCall,
@@ -182,6 +190,7 @@ impl McpToolset {
         if !self.owner_context(cx)
             || checked.tool.name() != call.tool
             || checked.sent.swap(true, Ordering::Relaxed)
+            || !self.grant_current(cx).await
         {
             return Err(denied());
         }
@@ -195,12 +204,16 @@ impl McpToolset {
         // tools/list, immediately before tools/call. Never share this transport.
         let args = call.arguments.clone();
         let value = Box::pin(self.dispatch_raw(call, cx, std::future::ready(true), true)).await?;
-        if !self.still_matches(
-            &checked.tool,
-            &args,
-            cx,
-            &self.configured_gate(&checked.tool, &args, cx),
-        ) {
+        // The service already saw the request. Withhold the result, retain
+        // the original grant on the call and never offer to send it again.
+        if !self.grant_current(cx).await
+            || !self.still_matches(
+                &checked.tool,
+                &args,
+                cx,
+                &self.configured_gate(&checked.tool, &args, cx),
+            )
+        {
             return Err(ToolsetCallError::Unknown("MCP result withheld".into()));
         }
         let result: CallToolResult = serde_json::from_value(value)

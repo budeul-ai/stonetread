@@ -1648,6 +1648,30 @@ impl ToolContext {
         &self.parts.origin
     }
 
+    /// Check the remembered approval this running tool actually used.
+    ///
+    /// The runtime looks up the original grant again. A revoked, expired, changed
+    /// or replaced grant fails the check, as do cancellation and an unavailable
+    /// store or host. An open gate or one-time approval used no grant and succeeds.
+    /// This does not grant access, re-run a gate or authorize a different operation.
+    ///
+    /// Check after slow preparation, just before an external action, and again
+    /// before disclosing private results. If a request may already have reached
+    /// the service, withhold the result and reconcile it without resending.
+    pub async fn recheck_grant(&self) -> ToolResult<()> {
+        use futures::future::{Either, select};
+
+        let host = self
+            .parts
+            .host
+            .as_ref()
+            .ok_or_else(|| ToolError::new("grant checks require a running tool"))?;
+        match select(self.cancelled(), host.recheck_grant()).await {
+            Either::Right((result, _)) if !self.is_cancelled() => result,
+            _ => Err(ToolError::stopped("the tool was stopped")),
+        }
+    }
+
     /// Committed and pending activity snapshots in the current execution scope, in creation order.
     pub async fn activities(&self, kind: &str) -> ToolResult<Vec<(MessageId, JsonObject)>> {
         let host = self
@@ -1863,6 +1887,12 @@ pub enum ToolEvent {
 
 /// What the engine does for a running tool.
 pub trait ToolHost: Send + Sync + 'static {
+    /// Revalidate only the approval originally reused for this execution.
+    /// Hosts that cannot establish that decision fail closed.
+    fn recheck_grant(&self) -> BoxFuture<'_, ToolResult<()>> {
+        Box::pin(async { Err(ToolError::new("grant checks are unavailable on this host")) })
+    }
+
     fn activities<'a>(
         &'a self,
         _kind: &'a str,

@@ -115,6 +115,8 @@ pub(crate) struct Exec {
     pub(crate) runs_on: RunsOn,
     pub(crate) allowed_by: AllowedBy,
     pub(crate) grant_id: Option<GrantId>,
+    // A running attempt may check its grant again after slow preparation.
+    grant_binding: Option<Arc<crate::tool_host::GrantBinding>>,
     /// A resource approval never authorizes an automatic second attempt.
     pub(crate) resource_approval: bool,
     /// A start of a call whose result was unknown.
@@ -177,6 +179,7 @@ impl Exec {
             runs_on,
             allowed_by: AllowedBy::Gate,
             grant_id: None,
+            grant_binding: None,
             resource_approval: false,
             retry: false,
             retries: 0,

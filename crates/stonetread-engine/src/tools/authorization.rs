@@ -106,7 +106,7 @@ impl Exec {
     }
 
     pub(crate) async fn matching_grant(
-        &self,
+        &mut self,
         live: &Live,
         input: bool,
         ask: &Ask,
@@ -127,7 +127,7 @@ impl Exec {
             scope: super::grant_scope(live, resource),
         };
         let grant = read(|| live.store().find_grant(&lookup)).await?;
-        Ok(grant.filter(|grant| {
+        let matched = grant.filter(|grant| {
             // Ordinary lookups may fall back to anyone or every thread. A
             // resource offer must match the original person and scope exactly.
             if resource
@@ -145,7 +145,22 @@ impl Exec {
             // A renewed row keeps its first creation time, so comparing that
             // time to a later expiry would reject a legitimate renewal.
             grant_covers(self.account.as_deref(), joint && !resource, offer, grant)
-        }))
+        });
+        if let Some(row) = &matched {
+            if let Some(binding) = &self.grant_binding {
+                // A recheck can refuse this attempt, never substitute a new
+                // authorization while keeping the same call or grant ID.
+                if binding.lookup != lookup || binding.original != *row {
+                    return Ok(None);
+                }
+            } else {
+                self.grant_binding = Some(std::sync::Arc::new(crate::tool_host::GrantBinding {
+                    lookup,
+                    original: row.clone(),
+                }));
+            }
+        }
+        Ok(matched)
     }
 
     /// Keep the current proof for a possible retry question, even after takeover.

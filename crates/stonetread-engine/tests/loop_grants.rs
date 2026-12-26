@@ -1045,3 +1045,90 @@ async fn late_answer_uses_the_saved_offer_but_rechecks_the_current_declaration(b
         model.assert_done();
     }
 }
+
+crate::both!(a_running_tool_preserves_its_grant_when_a_late_lookup_fails_or_is_cancelled);
+async fn a_running_tool_preserves_its_grant_when_a_late_lookup_fails_or_is_cancelled(
+    backend: Backend,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stonetread_core::{Message, Tool, ToolError};
+
+    for cancel in [false, true] {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let writes = sent.clone();
+        let tool = Tool::builder("preview")
+            .description("Request a scan")
+            .function(move |cx, _| {
+                let writes = writes.clone();
+                async move {
+                    cx.recheck_grant().await?;
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, ToolError>("sent")
+                }
+            })
+            .gate(|_, _| PermissionDecision::approval("Preview?").remember("preview"));
+        let model = ScriptedProvider::new().then_call("preview", json!({}));
+        let model = if cancel {
+            model
+        } else {
+            model.then_text("The preview is unavailable.")
+        };
+        let Some(h) = Harness::agents_on(
+            backend,
+            1,
+            Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()),
+        )
+        .await
+        else {
+            return;
+        };
+        let grant = h
+            .a()
+            .engine
+            .grant(
+                NewGrant::new("a", "preview")
+                    .every_thread()
+                    .requested_by(minsu())
+                    .granted_by(minsu()),
+            )
+            .await
+            .unwrap();
+        let hold = Hold::new();
+        // The gate lookup succeeds. Fault only the running tool's check.
+        let fault = if cancel {
+            Fault::Hold(hold.clone())
+        } else {
+            Fault::Before
+        };
+        h.a().store.fault_later("find_grant", 1, fault);
+        let t = thread("recheck");
+        let run = h
+            .a()
+            .engine
+            .run(
+                ask(&t, "a")
+                    .message(Message::user("Map").author(minsu()))
+                    .requested_by(minsu()),
+            )
+            .await
+            .unwrap();
+        if cancel {
+            hold.entered().await;
+            h.a().engine.cancel(&run.run_ref()).await.unwrap();
+            assert_eq!(run.wait().await.unwrap().outcome, Outcome::Cancelled);
+            hold.release();
+        } else {
+            assert_eq!(run.wait().await.unwrap().outcome, Outcome::Succeeded);
+        }
+        let row = calls_named(&h, &t, "preview").await.remove(0);
+        assert_eq!(row.allowed_by, Some(AllowedBy::Grant));
+        assert_eq!(row.grant_id, Some(grant.id));
+        assert_eq!(row.retries, 0);
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert_eq!(h.questions(&t).await.len(), 0);
+        if !cancel {
+            assert_eq!(row.status, ToolCallStatus::Failed);
+        }
+    }
+}

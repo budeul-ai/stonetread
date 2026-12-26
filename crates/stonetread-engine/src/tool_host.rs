@@ -9,8 +9,9 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
-    AgentKey, Author, JsonObject, PostQuestion, PostedQuestion, Question, QuestionStatus, RunEvent,
-    RunId, ToolContext, ToolError, ToolEvent, ToolHost, ToolResult,
+    AgentKey, AllowedBy, Author, Grant, GrantLookup, JsonObject, PostQuestion, PostedQuestion,
+    Question, QuestionStatus, RunEvent, RunId, ToolContext, ToolError, ToolEvent, ToolHost,
+    ToolResult,
 };
 
 use crate::questions;
@@ -30,11 +31,20 @@ pub(crate) fn apply_patch(content: &JsonObject, patch: &[Value]) -> Option<JsonO
     }
 }
 
-/// One execution of one call.
 /// The prefix of StoneTread's own custom event names, which no tool may use.
 const RESERVED_PREFIX: &str = "stonetread.";
 
+/// Immutable evidence from the engine's original grant lookup. No handle or
+/// credentials are exposed to the tool, and only the store decides liveness.
+pub(crate) struct GrantBinding {
+    pub(crate) lookup: GrantLookup,
+    pub(crate) original: Grant,
+}
+
+/// One execution of one call.
 pub(crate) struct Host {
+    pub(crate) allowed_by: AllowedBy,
+    pub(crate) grant: Option<Arc<GrantBinding>>,
     pub(crate) port: RunPort,
     pub(crate) shared: Arc<Mutex<Shared>>,
     pub(crate) author: Author,
@@ -95,6 +105,27 @@ fn fits(shared: &mut Shared, what: &str, value: &Value) -> bool {
 }
 
 impl ToolHost for Host {
+    fn recheck_grant(&self) -> BoxFuture<'_, ToolResult<()>> {
+        Box::pin(async move {
+            if self.allowed_by != AllowedBy::Grant {
+                return Ok(());
+            }
+            let unavailable = || ToolError::new("the original grant could not be verified");
+            let binding = self.grant.as_ref().ok_or_else(unavailable)?;
+            let current = self
+                .store
+                .find_grant(&binding.lookup)
+                .await
+                .map_err(|_| unavailable())?;
+            // A broader fallback grant, another approver, and a renewal in
+            // place can all match the same lookup. None is the original row.
+            if current.as_ref() != Some(&binding.original) {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
+    }
+
     fn activities<'a>(
         &'a self,
         kind: &'a str,

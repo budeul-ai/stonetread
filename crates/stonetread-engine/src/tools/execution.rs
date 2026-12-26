@@ -441,6 +441,8 @@ fn spawn_call(
 
 fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
     let host: Arc<dyn ToolHost> = Arc::new(Host {
+        allowed_by: exec.allowed_by,
+        grant: exec.grant_binding.clone(),
         port: live.owned.port.clone(),
         shared: live.shared.clone(),
         author: live.author.clone(),
