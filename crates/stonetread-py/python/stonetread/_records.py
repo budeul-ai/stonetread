@@ -57,6 +57,7 @@ __all__ = [
     "SubagentParent",
     "SubagentRun",
     "TaskDecision",
+    "TaskInputObservation",
     "TaskInputReceipt",
     "TaskNode",
     "TaskObservation",
@@ -376,6 +377,15 @@ class TaskInputReceipt:
     status: Literal["queued", "scheduled", "closed_unused", "legacy_accepted"]
     seq: int | None
     run_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskInputObservation:
+    """Original receipt, status of its own turn, and whether a complete answer exists."""
+
+    receipt: TaskInputReceipt
+    run_status: Literal["queued", "running", "interrupted", "succeeded", "failed", "cancelled", "merged"] | None
+    has_output: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,6 +732,7 @@ class RunStart:
     root_run_id: str | None = None
     subagent_parent: SubagentParent | None = None
     restored_model: str | None = None
+    team: TeamLink | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

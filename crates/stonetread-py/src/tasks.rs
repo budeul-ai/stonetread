@@ -235,21 +235,42 @@ impl PyTaskHandle {
     ) -> PyResult<Bound<'py, PyAny>> {
         let task = self.inner.clone();
         let by = convert::author(by, "by")?;
-        let key = match (source, event_id, message_id) {
-            (Some(source), Some(id), None) => TaskInputKey::event(source, id),
-            (None, None, Some(id)) => TaskInputKey::steer(id),
-            _ => {
-                return Err(errors::invalid_argument(
-                    py,
-                    "supply either source and event_id or message_id",
-                ));
-            }
-        };
+        let key = input_key(py, source, event_id, message_id)?;
         errors::coroutine(
             py,
             async move { Ok(task.input_receipt(&by, key).await?) },
             |py, receipt| match receipt {
                 Some(receipt) => receipt_to_py(py, receipt),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
+    }
+
+    /// Check the reserved turn only. This does not infer that the input was used.
+    #[pyo3(signature = (*, by, source=None, event_id=None, message_id=None))]
+    fn input_observation<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+        source: Option<String>,
+        event_id: Option<String>,
+        message_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        let key = input_key(py, source, event_id, message_id)?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.input_observation(&by, key).await?) },
+            |py, result| match result {
+                Some(observation) => Record::new(py)
+                    .set("receipt", receipt_to_py(py, observation.receipt)?)?
+                    .set(
+                        "run_status",
+                        convert::serialized(py, &observation.run_status)?,
+                    )?
+                    .set("has_output", observation.has_output)?
+                    .build("TaskInputObservation"),
                 None => Ok(py.None().into_bound(py)),
             },
         )
@@ -286,6 +307,22 @@ impl PyTaskHandle {
 
 pub(crate) fn handle_to_py(py: Python<'_>, inner: TaskHandle) -> PyResult<Bound<'_, PyAny>> {
     Ok(Bound::new(py, PyTaskHandle { inner })?.into_any())
+}
+
+fn input_key(
+    py: Python<'_>,
+    source: Option<String>,
+    event_id: Option<String>,
+    message_id: Option<String>,
+) -> PyResult<TaskInputKey> {
+    match (source, event_id, message_id) {
+        (Some(source), Some(id), None) => Ok(TaskInputKey::event(source, id)),
+        (None, None, Some(id)) => Ok(TaskInputKey::steer(id)),
+        _ => Err(errors::invalid_argument(
+            py,
+            "supply either source and event_id or message_id",
+        )),
+    }
 }
 
 fn receipt_to_py(py: Python<'_>, receipt: TaskInputReceipt) -> PyResult<Bound<'_, PyAny>> {

@@ -38,6 +38,7 @@ pub(super) async fn load(
         record.requested_by.clone(),
         record.attempt,
     )
+    .with_team(record.request.team.clone())
     .with_subagent_parent(record.request.subagent_parent.clone());
     // The previous worker may have stopped before it committed the snapshot.
     let kept = match &owned.ownership {

@@ -366,6 +366,17 @@ impl PyCatalog {
                 context,
             ))
         };
+        let team = start.getattr("team")?;
+        let team = if team.is_none() {
+            None
+        } else {
+            Some(stonetread::TeamLink {
+                thread: team.getattr("thread_id")?.extract::<String>()?.into(),
+                root: team.getattr("root_id")?.extract()?,
+                task: team.getattr("task_id")?.extract()?,
+                instance: team.getattr("instance_id")?.extract()?,
+            })
+        };
         let who = start.getattr("requested_by")?;
         let start = RunStart::new(
             run.scope,
@@ -379,6 +390,7 @@ impl PyCatalog {
             start.getattr("attempt")?.extract()?,
         )
         .with_subagent_parent(parent)
+        .with_team(team)
         .with_restored_model(
             start
                 .getattr("restored_model")?
