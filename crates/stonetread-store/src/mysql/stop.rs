@@ -692,6 +692,8 @@ pub(super) async fn prune_history(
         let cutoff = time::OffsetDateTime::from(cutoff);
         let removed=sqlx::query("DELETE FROM st_model_calls m WHERE m.finished_at < ? AND EXISTS (
             SELECT 1 FROM st_runs r WHERE r.id=m.run_id AND r.finished_at < ?
+            AND NOT EXISTS (SELECT 1 FROM st_agent_teams t
+                 WHERE t.root_key=CAST(r.request->>'$.team.root' AS BINARY) AND t.active=1)
             AND NOT EXISTS (SELECT 1 FROM st_runs a WHERE a.scope_id=r.scope_id AND a.finished_at IS NULL)
             AND NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id=r.scope_id AND q.status='pending')
             AND NOT EXISTS (SELECT 1 FROM st_tool_calls c WHERE c.scope_id=r.scope_id AND c.result_seq IS NULL

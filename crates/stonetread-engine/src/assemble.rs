@@ -1070,7 +1070,7 @@ async fn approval_context(owned: &OwnedRun) -> Result<crate::run_loop::ApprovalC
 pub(crate) async fn assemble(
     parts: Arc<LoopParts>,
     owned: OwnedRun,
-    budget: crate::budget::Budget,
+    mut budget: crate::budget::Budget,
 ) -> Result<Live, Exit> {
     let (
         prepare::PreparedAgent {
@@ -1103,8 +1103,8 @@ pub(crate) async fn assemble(
         .settings
         .pinned_counter(&snapshot, &snapshot.model)
         .map_err(Exit::Failed)?;
+    let tool_budget = budget.load_tools(&owned, &agent).await?;
     let progress = Progress::load(&owned, boundary, budget).await?;
-    let tool_budget = crate::budget::ToolBudget::load(&owned, &agent).await?;
     let mut live = Live {
         approval,
         tokenizer,
