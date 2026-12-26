@@ -66,6 +66,12 @@ pub mod agui;
 pub use stonetread_agui::a2ui;
 pub mod artifact;
 pub mod callbacks;
+pub mod jobs;
+#[cfg(feature = "mysql")]
+pub use jobs::MysqlJobs;
+pub use jobs::{
+    JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs, MemoryJobs,
+};
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod prelude;
@@ -194,7 +200,7 @@ pub use stonetread_core::{
 pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,
 };
-pub use stonetread_macros::{tool, toolset};
+pub use stonetread_macros::{job, tool, toolset};
 #[cfg(feature = "openai-responses")]
 pub use stonetread_model_provider::openai_responses;
 pub use stonetread_model_provider::{
