@@ -250,7 +250,11 @@ fn snapshot_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
         }
     }
     if !agent.skills().is_empty() {
-        snapshot.tools.extend(skills::specs());
+        // Reading the selected instructions or a packaged file does not
+        // execute any tool the skill makes available for a later step.
+        for read in skills::read_specs() {
+            snapshot.push_builtin_read(read);
+        }
     }
     for set in &mut snapshot.toolsets {
         if agent.is_skill_candidate("", Some(&set.name)) {

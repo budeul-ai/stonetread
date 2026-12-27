@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.10
+
+- New run snapshots record the built-in `read_skill` and `read_skill_file` calls as `read_only`. Reading a skill still honors its approval policy. Each tool exposed by the skill retains its own effect.
+- Stored calls without an effect remain `unknown`, including after a worker handoff. No schema change is needed.
+
 ## 0.3.9
 
 - A Rust host can check a pending retry against an independent read of the original resource. `TaskHandle::retry_target`, `reconcile_retry` and `tool_observation` let the same task resume without resending the action. The original result stays unknown. A separate observation records the current state.

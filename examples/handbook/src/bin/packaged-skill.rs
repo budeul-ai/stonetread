@@ -1,4 +1,6 @@
+use anyhow::Context;
 use serde_json::json;
+use stonetread::ToolCallStatus;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 
@@ -49,11 +51,22 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("하나의 승인 질문이 필요합니다.");
     };
     assert_eq!(question.tool.as_deref(), Some("read_skill"));
+    // 읽는 동작이어도 소유자가 허용하기 전에는 내용을 열 수 없다.
+    let id = question.tool_call_id.as_ref().context("호출 ID 누락")?;
+    let pending = run.tool_call(id).await?.context("호출 기록 누락")?;
+    assert_eq!(pending.effect, ToolEffect::ReadOnly);
+    assert_eq!(pending.status, ToolCallStatus::AwaitingApproval);
+    assert!(pending.result_seq.is_none());
     let answer = Answer::approve(&question.id).remember(Remember::Thread);
     let resumed = runtime
         .answer_run(&run.run_ref(), [answer], &Author::user("lee"))
         .await?;
     let result = resumed.wait().await?;
+    let recorded = run.tool_call(id).await?.context("승인한 원 호출 누락")?;
+    assert_eq!(recorded.effect, ToolEffect::ReadOnly);
+    assert_eq!(recorded.status, ToolCallStatus::Succeeded);
+    assert_eq!(recorded.run, pending.run);
+    assert!(recorded.result_seq.is_some());
     let requests = model.requests();
     assert!(
         requests[1]

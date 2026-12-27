@@ -11,6 +11,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 | 실행하려는 예제 | 준비 |
 | --- | --- |
+| `packaged-skill` | [회의록 양식](src/bin/packaged-skill.rs)을 임시 폴더에 만들고 읽는다. 승인 대기 중에는 원래 호출에 읽기 분류만 있고, 사용자가 승인한 뒤에야 결과가 생긴다. |
 | `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
 | `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |
 | `visit-request` | [도서관 열람 신청](src/bin/visit-request.rs). 실행 준비 시 열람실 업무인지 확인하고, 자료 도착과 방문 시간 입력 중 어느 실행에 답변이 남았는지 구분한다. 메모리 저장소와 합성 모델을 쓴다. |
