@@ -137,6 +137,8 @@ Rust 앱의 [연결 설정 화면](../components/mcp.mdx#discover-once)에서는
 
 기본 설정에서 서버가 호출 전에 `Mcp-Param-*` 헤더 불일치(`-32020`)를 보고하면 목록을 갱신해 한 번 재시도한다. 응답 스트림이 실행 결과 없이 끊기면 처리 여부가 불명확한 호출이다. 읽은 텍스트 결과는 모델에 제공할 때 64 KiB로 제한한다.
 
+일반 POST의 프로토콜 메시지와 헤더는 `rmcp`가 조립한다. StoneTread는 크기를 제한한 JSON 본문과 SSE 메시지에서 중복 키를 검사한 뒤 `rmcp`에 전달한다. 모호한 오류 응답으로 헤더를 다시 협상하거나 이전 목록을 되살리지 않는다. [응답 검사와 목록 보관](../components/mcp.mdx#transport-options)
+
 `retry_calls(false)`를 지정하면 토큰 갱신과 헤더 오류에 따른 재호출을 끈다. [소유자 단일 호출](../components/mcp.mdx#call-once)과 [기존 Toolset의 승인 규칙을 적용하는 호출](../components/mcp.mdx#call-raw)은 이 설정과 무관하게 연결과 목록을 새로 준비하고 한 번만 전송한다.
 
 #### 실패를 가르는 법
@@ -147,6 +149,7 @@ Rust 앱의 [연결 설정 화면](../components/mcp.mdx#discover-once)에서는
 | HTTP 401 | 거절 사실을 콜백에 알려 새 토큰을 한 번 요청. 같은 토큰이거나 재인증도 거절되면 `TOOLSET_UNAUTHORIZED` |
 | HTTP 403 | `TOOLSET_UNAUTHORIZED` |
 | 서버에서 JSON-RPC 오류 또는 `isError` 결과를 수신 | 서버가 보낸 오류가 도구 결과가 된다. |
+| 도구 응답에 중복 키가 있거나 키 검사 상한 초과 | `unknown`과 안내를 함께 저장한다. 자동 재실행과 재시도 질문 모두 생략한다. |
 | 호출을 보낸 뒤 시간 초과·응답 단절, 처리 여부가 불명확한 5xx | `unknown`. 멱등성 선언과 기존 승인에 따라 재실행 또는 사용자 확인 여부를 정한다. |
 | 성공 응답이 16 MiB를 초과 | 실행됐으나 결과가 너무 커서 읽을 수 없다는 도구 오류 |
 

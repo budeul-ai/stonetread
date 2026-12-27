@@ -1,6 +1,5 @@
-//! Gate rmcp Auto's single transition to initialize. Its reqwest backend normally rewrites
-//! unrelated 4xx responses as correlated discovery errors, losing status and original ID.
-//! Preserve them for this one POST. All subsequent exchanges use rmcp's HTTP backend.
+//! Gate Auto's single transition to initialize. Keep both the HTTP status and the original
+//! response ID before deciding whether to allow a legacy handshake.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -166,10 +165,7 @@ async fn receive(request: RequestBuilder) -> Result<(StatusCode, Reply), Error> 
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((
-        status,
-        serde_json::from_slice(&bytes).map_err(|_| invalid())?,
-    ))
+    Ok((status, crate::wire::decode(&bytes).map_err(|_| invalid())?))
 }
 
 async fn sse(response: Response) -> Result<Reply, Error> {
@@ -189,7 +185,7 @@ async fn sse(response: Response) -> Result<Reply, Error> {
         if event.event.as_deref().is_some_and(|name| name != "message") {
             return Err(invalid());
         }
-        return serde_json::from_str(&data).map_err(|_| invalid());
+        return crate::wire::decode(data.as_bytes()).map_err(|_| invalid());
     }
     Err(invalid())
 }

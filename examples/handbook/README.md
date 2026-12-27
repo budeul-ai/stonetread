@@ -29,6 +29,8 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
 | `seed-kiosk` | [씨앗 도서관](src/bin/seed-kiosk.rs)이 모델·Agent 없이 `call_once_for`로 예약을 전송한다. 소유자 불일치, 인자 변경, 응답 유실 뒤 중복 접수를 확인한다. |
+| `rain-gauge` | [강우 관측소](src/bin/rain-gauge.rs)가 중복 키가 있는 접수 응답을 받는다. 같은 관측을 다시 보내지 않고 조회 도구로 원본을 대조한다. `cargo run --locked --offline --manifest-path examples/handbook/Cargo.toml --bin rain-gauge`로 실행한다. |
+| `exhibit-pass` | [전시장 안내 Agent](src/bin/exhibit-pass.rs)의 도구가 모순된 예약 응답에 `ToolContext::forbid_unknown_retry()`를 적용한다. 같은 Agent가 별도로 조회할 때는 기존 재시도가 동작한다. `cargo run --locked --offline --manifest-path examples/handbook/Cargo.toml --bin exhibit-pass`로 실행한다. |
 | `reading-room` | [지도 열람실](src/bin/reading-room.rs)에서 한 판본의 열람만 허용한다. `ToolContext::recheck_grant()`로 스캔 전 철회와 스캔 뒤 공개 전 철회를 구분한다. |
 | `observatory` | [천문관 시간표](src/bin/observatory.rs)를 `Agent::builder(...).toolset(...)`으로 조회한다. 두 사용자의 세션 격리와 승인·거절·철회, 401·404 후 재전송 방지와 세션 정리를 확인한다. |
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |

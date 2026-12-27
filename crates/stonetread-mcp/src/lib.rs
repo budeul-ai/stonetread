@@ -24,6 +24,12 @@
 //! explicit tools and a gate. Only that owner may request and approve a call.
 //! The engine never retries an unknown result from either mode.
 //!
+//! Duplicate JSON object keys invalidate an MCP reply before it is decoded,
+//! including errors and SSE messages. After dispatch, the toolset reports
+//! an unknown result and calls [`ToolContext::forbid_unknown_retry`](stonetread_core::ToolContext::forbid_unknown_retry)
+//! for that attempt. A new model call has its own ID. Applications still
+//! need to reconcile uncertain effects with the original service.
+//!
 //! ```no_run
 //! use std::time::Duration;
 //!
@@ -86,6 +92,7 @@ mod outcome;
 mod registry;
 mod render;
 mod toolset;
+mod wire;
 
 pub use config::McpToolsetConfig;
 pub use connect::ProtocolRevision;

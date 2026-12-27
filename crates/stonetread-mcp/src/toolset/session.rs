@@ -195,7 +195,7 @@ impl Session {
         // awaiting the body, even if the handshake later fails or is cancelled.
         self.headers.insert(SESSION, session);
         self.live.store(true, Ordering::Relaxed);
-        let answer = receive(response, &id).await?;
+        let answer = receive(response, &id, None).await?;
         if !matches!(&answer, Answer::Result(result)
             if matches!(result.as_ref(), ServerResult::InitializeResult(info)
                 if info.protocol_version == ProtocolVersion::V_2025_11_25 && info.capabilities.tools.is_some()))
@@ -259,7 +259,7 @@ impl Session {
         let request = ClientJsonRpcMessage::request(request, id.clone());
         let work = tokio::time::timeout(self.timeout, async {
             let response = self.post(request).await?;
-            receive(response, &id).await
+            receive(response, &id, cx).await
         });
         let result = if let Some(cx) = cx {
             tokio::select! {
@@ -320,7 +320,11 @@ impl Drop for Session {
     }
 }
 
-async fn receive(mut response: Response, id: &RequestId) -> Result<Answer, Failure> {
+async fn receive(
+    mut response: Response,
+    id: &RequestId,
+    cx: Option<&ToolContext>,
+) -> Result<Answer, Failure> {
     if response.status() != StatusCode::OK
         || response
             .content_length()
@@ -354,7 +358,7 @@ async fn receive(mut response: Response, id: &RequestId) -> Result<Answer, Failu
             if event.event.as_deref().is_some_and(|v| v != "message") {
                 return Err(unreadable());
             }
-            if let Some(result) = decode(data.as_bytes(), id)? {
+            if let Some(result) = decode(data.as_bytes(), id, cx)? {
                 return Ok(result);
             }
         }
@@ -370,11 +374,23 @@ async fn receive(mut response: Response, id: &RequestId) -> Result<Answer, Failu
         }
         bytes.extend_from_slice(&part);
     }
-    decode(&bytes, id)?.ok_or_else(unreadable)
+    decode(&bytes, id, cx)?.ok_or_else(unreadable)
 }
 
-fn decode(bytes: &[u8], id: &RequestId) -> Result<Option<Answer>, Failure> {
-    let message: ServerJsonRpcMessage = serde_json::from_slice(bytes).map_err(|_| unreadable())?;
+fn decode(
+    bytes: &[u8],
+    id: &RequestId,
+    cx: Option<&ToolContext>,
+) -> Result<Option<Answer>, Failure> {
+    let message: ServerJsonRpcMessage = crate::wire::decode(bytes).map_err(|problem| {
+        // A wrapper tool may use this transport inside its own attempt.
+        if problem == crate::wire::Rejection::Ambiguous
+            && let Some(cx) = cx
+        {
+            cx.forbid_unknown_retry();
+        }
+        unreadable()
+    })?;
     match message {
         ServerJsonRpcMessage::Response(reply) if &reply.id == id => {
             Ok(Some(Answer::Result(Box::new(reply.result))))

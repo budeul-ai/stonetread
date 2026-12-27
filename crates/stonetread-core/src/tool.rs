@@ -9,6 +9,7 @@ use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use futures::future::{BoxFuture, FutureExt};
@@ -702,6 +703,7 @@ impl ToolBuilder {
             }
             preparation
                 .0
+                .arguments
                 .set(PreparedArguments::Input(Box::new(Mutex::new(Some(input)))))
                 .map_err(|_| crate::Error::invalid_argument("the tool input was already bound"))
         });
@@ -1079,7 +1081,10 @@ impl Tool {
 
     fn ensure_arguments(&self, arguments: &Value, cx: &ToolContext) -> crate::Result<()> {
         if self.inner.binding.typed()
-            && matches!(cx.preparation().0.get(), Some(PreparedArguments::Input(_)))
+            && matches!(
+                cx.preparation().0.arguments.get(),
+                Some(PreparedArguments::Input(_))
+            )
         {
             return Ok(());
         }
@@ -1512,7 +1517,13 @@ pub struct ToolContext {
 /// The typed arguments bound by a tool adapter for one authorization and execution.
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct ToolPreparation(Arc<OnceLock<PreparedArguments>>);
+pub struct ToolPreparation(Arc<Attempt>);
+
+#[derive(Default)]
+struct Attempt {
+    arguments: OnceLock<PreparedArguments>,
+    no_retry: AtomicBool,
+}
 
 enum PreparedArguments {
     // Input<T> belongs to one attempt. A Mutex lets a gate borrow a Send-only
@@ -1525,8 +1536,14 @@ enum PreparedArguments {
 }
 
 impl ToolPreparation {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn forbids_unknown_retry(&self) -> bool {
+        self.0.no_retry.load(Ordering::Relaxed)
+    }
+
     fn input<T: Send + 'static>(&self) -> Option<MutexGuard<'_, Option<Input<T>>>> {
-        let PreparedArguments::Input(slot) = self.0.get()? else {
+        let PreparedArguments::Input(slot) = self.0.arguments.get()? else {
             return None;
         };
         slot.downcast_ref::<Mutex<Option<Input<T>>>>()?
@@ -1537,6 +1554,7 @@ impl ToolPreparation {
     /// Store the arguments and their fingerprint once.
     pub fn set<T: Any + Send + Sync>(&self, value: T, fingerprint: String) -> bool {
         self.0
+            .arguments
             .set(PreparedArguments::Adapter {
                 value: Box::new(value),
                 fingerprint,
@@ -1547,7 +1565,7 @@ impl ToolPreparation {
     /// The particular arguments the gate checked.
     #[must_use]
     pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
-        let PreparedArguments::Adapter { value, .. } = self.0.get()? else {
+        let PreparedArguments::Adapter { value, .. } = self.0.arguments.get()? else {
             return None;
         };
         value.downcast_ref()
@@ -1556,7 +1574,7 @@ impl ToolPreparation {
     /// The durable fingerprint of the checked arguments.
     #[must_use]
     pub fn fingerprint(&self) -> Option<&str> {
-        let PreparedArguments::Adapter { fingerprint, .. } = self.0.get()? else {
+        let PreparedArguments::Adapter { fingerprint, .. } = self.0.arguments.get()? else {
             return None;
         };
         Some(fingerprint)
@@ -1642,6 +1660,19 @@ impl fmt::Debug for ToolContextParts {
 }
 
 impl ToolContext {
+    /// Make an unknown result of this attempt final. Call before returning
+    /// [`ToolError::unknown`] or [`crate::ToolsetCallError::Unknown`] if the
+    /// service may have acted but its reply cannot safely authorize a retry.
+    ///
+    /// The runtime records the unknown result without resending the call or
+    /// opening a retry question, including for idempotent tools. This only
+    /// restricts retries. It grants no permission and cannot change a success.
+    /// Clones of this context share the decision. A worker lost before the
+    /// result is stored and a separate new call still follow the usual rules.
+    pub fn forbid_unknown_retry(&self) {
+        self.preparation().0.no_retry.store(true, Ordering::Relaxed);
+    }
+
     /// The verified source. A private journal may have an originating conversation.
     #[must_use]
     pub fn origin(&self) -> &crate::CallOrigin {
@@ -2034,6 +2065,22 @@ mod tests {
         let max = crate::limits::MAX_ACCOUNT_LEN - "local:v1:svc:".len();
         assert!(ToolTarget::new("svc", &"x".repeat(max)).is_ok());
         assert!(ToolTarget::new("svc", &"x".repeat(max + 1)).is_err());
+    }
+
+    #[test]
+    fn unknown_retry_is_restricted_only_for_the_shared_attempt() {
+        let first = context(DataMap::default());
+        let next = first.without_preparation();
+        assert!(!first.preparation().forbids_unknown_retry());
+        first.clone().forbid_unknown_retry();
+        first.forbid_unknown_retry();
+        assert!(first.preparation().forbids_unknown_retry());
+        assert!(!next.preparation().forbids_unknown_retry());
+        assert!(
+            !context(DataMap::default())
+                .preparation()
+                .forbids_unknown_retry()
+        );
     }
 
     fn context(data: DataMap) -> ToolContext {
