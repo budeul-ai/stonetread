@@ -724,6 +724,13 @@ impl McpToolset {
         };
         // Answered, or rmcp sent the cancellation itself when its time limit expired.
         guard.disarm();
+        // rmcp exposes JSON failures as send errors and closes rejected SSE
+        // streams. Both are replies to the same outbound request.
+        if response.is_err()
+            && let Some(issue) = conn.issues.take(&id)
+        {
+            return rejected_reply(conn, issue, step, cx);
+        }
         match response {
             Ok(result) => Ok(Answer::Result(Box::new(result))),
             Err(ServiceError::McpError(error)) => Ok(Answer::Rpc(error)),
@@ -733,16 +740,6 @@ impl McpToolset {
             ))),
             // After the send step: the answer was lost with its stream or its client.
             Err(ServiceError::TransportClosed) => {
-                // rmcp also closes the stream on rejected events. A listing did
-                // answer in this case, so a stale list cannot stand in for it.
-                match conn.issues.take(&id) {
-                    Some(connect::EventIssue::TooLarge) => return Ok(Answer::TooLarge),
-                    Some(connect::EventIssue::Invalid) if step == Step::Other => {
-                        conn.posts.close();
-                        return Err(Failure::NotSent(UNREADABLE_LIST.into()));
-                    }
-                    _ => {}
-                }
                 conn.posts.close();
                 Err(Failure::Unknown(
                     "the connection to the tool server closed before its answer".into(),
@@ -774,6 +771,29 @@ impl McpToolset {
     }
 }
 
+fn rejected_reply(
+    conn: &Conn,
+    issue: connect::EventIssue,
+    step: Step,
+    cx: Option<&ToolContext>,
+) -> std::result::Result<Answer, Failure> {
+    if matches!(issue, connect::EventIssue::TooLarge) {
+        return Ok(Answer::TooLarge);
+    }
+    conn.posts.close();
+    if step == Step::Other {
+        return Err(Failure::RejectedResponse(UNREADABLE_LIST.into()));
+    }
+    if matches!(issue, connect::EventIssue::Ambiguous)
+        && let Some(cx) = cx
+    {
+        cx.forbid_unknown_retry();
+    }
+    Err(Failure::Unknown(
+        "the tool server returned an unreadable response".into(),
+    ))
+}
+
 // ---- the tool list ------------------------------------------------------------------------------
 
 /// A list read in pages, with the server's cache hints.
@@ -803,7 +823,7 @@ impl McpToolset {
         conn: &Conn,
         look_for: Option<&str>,
     ) -> std::result::Result<(ListEntry, bool), Failure> {
-        let pages = self.read_pages(conn, look_for).await?;
+        let pages = self.read_pages(key, conn, look_for).await?;
         if self.needs_listing(conn) {
             conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
         }
@@ -819,11 +839,19 @@ impl McpToolset {
 
     async fn read_pages(
         &self,
+        key: &ClientKey,
         conn: &Conn,
         look_for: Option<&str>,
     ) -> std::result::Result<Pages, Failure> {
+        let began = Instant::now();
         self.read_selected_pages(Channel::Stateless(conn), look_for, MAX_TOOLS)
             .await
+            .inspect_err(|failure| {
+                if matches!(failure, Failure::RejectedResponse(_)) {
+                    registry().reject_list(key, &self.chosen, began);
+                    conn.replace_listing(&self.chosen, &[], None);
+                }
+            })
     }
 
     // Catalog inspection and runs enforce the same bounds on the entire listing.
@@ -851,7 +879,7 @@ impl McpToolset {
             let page = match conn.send(self, request, None).await? {
                 Answer::Result(result) => match *result {
                     ServerResult::ListToolsResult(page) => page,
-                    _ => return Err(Failure::NotSent(UNREADABLE_LIST.into())),
+                    _ => return Err(Failure::RejectedResponse(UNREADABLE_LIST.into())),
                 },
                 Answer::Rpc(error) => {
                     return Err(Failure::NotSent(format!(
@@ -859,7 +887,7 @@ impl McpToolset {
                         error.code.0, error.message
                     )));
                 }
-                Answer::TooLarge => return Err(Failure::NotSent(UNREADABLE_LIST.into())),
+                Answer::TooLarge => return Err(Failure::RejectedResponse(UNREADABLE_LIST.into())),
             };
             if conn.revision() == ProtocolRevision::V2025_11_25 {
                 // This revision declares neither a sharing scope nor a freshness lifetime.
@@ -867,7 +895,7 @@ impl McpToolset {
                 pages.public = false;
             } else {
                 let (Some(ttl_ms), Some(cache_scope)) = (page.ttl_ms, page.cache_scope) else {
-                    return Err(Failure::NotSent(
+                    return Err(Failure::RejectedResponse(
                         "the tool server omitted required MCP cache hints from its tool list"
                             .into(),
                     ));
@@ -892,12 +920,12 @@ impl McpToolset {
                 pages.server_tools += 1;
                 pages.bytes += json_size(&tool);
                 if pages.server_tools > MAX_LISTED_TOOLS {
-                    return Err(Failure::NotSent(format!(
+                    return Err(Failure::RejectedResponse(format!(
                         "the tool server lists more than {MAX_LISTED_TOOLS} tools, more than this client reads"
                     )));
                 }
                 if pages.bytes > MAX_LIST_BYTES {
-                    return Err(Failure::NotSent(format!(
+                    return Err(Failure::RejectedResponse(format!(
                         "the tool server's tool list is larger than {} MiB, more than this client reads",
                         MAX_LIST_BYTES / (1024 * 1024)
                     )));
@@ -915,7 +943,7 @@ impl McpToolset {
                 return Ok(pages);
             }
         }
-        Err(Failure::NotSent(format!(
+        Err(Failure::RejectedResponse(format!(
             "the tool server's tool list did not end after {MAX_LIST_PAGES} pages"
         )))
     }
@@ -1134,6 +1162,7 @@ impl McpToolset {
     // selected tool's parameter headers before dispatch, without a header-mismatch retry.
     async fn ensure_listing(
         &self,
+        key: &ClientKey,
         conn: &Conn,
         tool: &str,
         cx: &ToolContext,
@@ -1141,7 +1170,7 @@ impl McpToolset {
         if !self.needs_listing(conn) || conn.lists(&self.chosen, tool) {
             return Ok(());
         }
-        let pages = until_stopped(cx, self.read_pages(conn, None))
+        let pages = until_stopped(cx, self.read_pages(key, conn, None))
             .await
             .map_err(before_dispatch)?;
         conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
@@ -1183,7 +1212,7 @@ impl McpToolset {
             }
             let sent = match until_stopped(cx, self.conn(token.as_deref())).await {
                 Ok((key, conn)) => {
-                    self.ensure_listing(&conn, &call.tool, cx).await?;
+                    self.ensure_listing(&key, &conn, &call.tool, cx).await?;
                     let answer = self
                         .send(&conn, call_request(&call.tool, arguments.clone()), Some(cx))
                         .await;

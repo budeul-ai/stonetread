@@ -657,6 +657,20 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
                 }
                 batch.write(live).await
             }
+            Ran::Unknown(said) if exec.preparation.forbids_unknown_retry() => {
+                // Persist the final unknown and its result together. A new
+                // worker must never see a retryable unknown between writes.
+                let mut batch = Batch::default();
+                batch.result(
+                    live,
+                    &exec.key,
+                    (ToolCallStatus::Running, ToolCallStatus::Unknown),
+                    tool_said(RESULT_UNKNOWN, said.as_deref()),
+                    said,
+                    None,
+                );
+                batch.write(live).await
+            }
             Ran::Unknown(said) => {
                 let mut batch = Batch::default();
                 // What the tool said is the call's `error` (D31).

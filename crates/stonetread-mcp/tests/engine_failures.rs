@@ -3,6 +3,8 @@
 // Helpers outside `#[test]` functions unwrap as the tests do: a failure is a broken test.
 #![allow(clippy::unwrap_used)]
 
+#[path = "engine_failures/ambiguous.rs"]
+mod ambiguous;
 mod support;
 
 use std::sync::Arc;

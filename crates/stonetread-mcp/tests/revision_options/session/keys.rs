@@ -171,33 +171,114 @@ async fn duplicate_keys_end_the_stateless_stream_even_before_a_later_valid_resul
 
 #[tokio::test]
 async fn duplicate_keys_do_not_restore_a_stale_list() {
-    let reads = AtomicUsize::new(0);
-    let server = raw_server(move |r| match r.rpc_method.as_str() {
-        "tools/list" if reads.fetch_add(1, Ordering::SeqCst) == 0 => Raw::result(
-            &r.id,
-            &json!({"ttlMs":0,"cacheScope":"private",
+    for stream in [true, false] {
+        let reads = AtomicUsize::new(0);
+        let server = raw_server(move |r| match r.rpc_method.as_str() {
+            "tools/list" if reads.fetch_add(1, Ordering::SeqCst) == 0 => Raw::result(
+                &r.id,
+                &json!({"ttlMs":0,"cacheScope":"private",
                 "tools":[{"name":"inspect","inputSchema":{"type":"object"}}]}),
-        ),
-        "tools/list" => response(
-            r,
-            concat!(
-                r#"{"ttlMs":0,"cacheScope":"private","tools":[{"name":"inspect","#,
-                r#""inputSchema":{"type":"number","type":"object"}}]}"#
             ),
-            true,
-        ),
-        _ => modern(r),
-    })
-    .await;
-    let set = toolset(&server.url).build().unwrap();
-    let start = run_start("alice");
-    assert!(!set.list_tools(&start).await.unwrap().stale);
-    let second = set.list_tools(&start).await;
-    assert!(
-        matches!(second, Err(ToolsetCallError::NotSent(_))),
-        "{second:?}"
-    );
-    assert_eq!(server.count("tools/list"), 2);
+            "tools/list" if reads.load(Ordering::SeqCst) > 2 => {
+                Raw::Respond(429, vec![], String::new())
+            }
+            "tools/list" => response(
+                r,
+                concat!(
+                    r#"{"ttlMs":0,"cacheScope":"private","tools":[{"name":"inspect","#,
+                    r#""inputSchema":{"type":"number","type":"object"}}]}"#
+                ),
+                stream,
+            ),
+            _ => modern(r),
+        })
+        .await;
+        let set = toolset(&server.url).build().unwrap();
+        let start = run_start("alice");
+        assert!(!set.list_tools(&start).await.unwrap().stale);
+        let second = set.list_tools(&start).await;
+        assert!(
+            matches!(second, Err(ToolsetCallError::NotSent(_))),
+            "{second:?}"
+        );
+        assert_eq!(server.count("tools/list"), 2);
+        let third = set.list_tools(&start).await;
+        assert!(
+            matches!(third, Err(ToolsetCallError::NotSent(_))),
+            "{third:?}"
+        );
+        assert_eq!(server.count("tools/list"), 3);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_keys_reject_a_stateless_json_catalog_and_owner_call() {
+    for stage in ["tools/list", "tools/call"] {
+        let server = raw_server(move |r| match r.rpc_method.as_str() {
+            "tools/list" if stage == "tools/list" => response(
+                r,
+                concat!(
+                    r#"{"ttlMs":0,"cacheScope":"private","tools":[{"name":"inspect","#,
+                    r#""inputSchema":{"type":"string","type":"object"}}]}"#
+                ),
+                false,
+            ),
+            "tools/call" => response(
+                r,
+                concat!(
+                    r#"{"resultType":"complete","content":[],"structuredContent":{"ok":false,"#,
+                    r#""ok":true}}"#
+                ),
+                false,
+            ),
+            _ => modern(r),
+        })
+        .await;
+        let answer = toolset(&server.url)
+            .tools(["inspect"])
+            .call_once_for(public(), inspect("a", "b"), &owner(), "one", |_| async {
+                true
+            })
+            .await;
+        if stage == "tools/list" {
+            assert!(matches!(answer, Err(ToolsetCallError::NotSent(_))));
+            assert_eq!(server.count("tools/call"), 0);
+        } else {
+            assert!(matches!(answer, Err(ToolsetCallError::Unknown(_))));
+            assert_eq!(server.count("tools/call"), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_error_data_cannot_request_another_post() {
+    for status in [200, 400] {
+        let sent = AtomicUsize::new(0);
+        let server = raw_server(move |r| {
+            if r.rpc_method == "tools/call" && sent.fetch_add(1, Ordering::SeqCst) == 0 {
+                let reason =
+                    r#"{"code":-32020,"message":"mismatch","data":{"hint":"a","hint":"b"}}"#;
+                return Raw::Respond(
+                    status,
+                    vec![("content-type", "application/json".into())],
+                    format!(r#"{{"id":{},"jsonrpc":"2.0","error":{reason}}}"#, r.id),
+                );
+            }
+            modern(r)
+        })
+        .await;
+        let result = toolset(&server.url)
+            .build()
+            .unwrap()
+            .call(inspect("a", "b"), &cx("alice"))
+            .await;
+        assert!(
+            matches!(result, Err(ToolsetCallError::Unknown(_))),
+            "{result:?}"
+        );
+        assert_eq!(server.count("tools/call"), 1);
+        assert_eq!(server.count("tools/list"), 0);
+    }
 }
 
 #[tokio::test]

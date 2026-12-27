@@ -26,6 +26,7 @@ use crate::outcome::{Failure, sort_start};
 use crate::registry::Chosen;
 
 mod negotiation;
+mod post;
 
 /// How to select a Streamable HTTP revision. Sessions require a separate opt-in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -77,14 +78,15 @@ impl Default for Transport {
 pub(crate) enum EventIssue {
     TooLarge,
     Invalid,
+    Ambiguous,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct EventIssues(Arc<Mutex<HashMap<RequestId, EventIssue>>>);
 
 impl EventIssues {
-    // rmcp returns a typed message for JSON bodies, but exposes the original
-    // SSE data. Check it before either the startup or the request decoder.
+    // JSON replies are checked in post. Check SSE before either the startup
+    // or the request decoder can collapse duplicate keys.
     fn watch(
         &self,
         response: StreamableHttpPostResponse,
@@ -108,10 +110,14 @@ impl EventIssues {
             if (startup || message)
                 && let Some(data) = event.data.as_deref().map(str::trim_start)
                 && data.starts_with(['{', '['])
-                && !crate::wire::valid(data.as_bytes())
+                && let Err(problem) = crate::wire::check(data.as_bytes())
             {
                 if let Some(id) = &id {
-                    issues.mark(id.clone(), EventIssue::Invalid);
+                    let issue = match problem {
+                        crate::wire::Rejection::Ambiguous => EventIssue::Ambiguous,
+                        crate::wire::Rejection::Malformed => EventIssue::Invalid,
+                    };
+                    issues.mark(id.clone(), issue);
                 }
                 return Err(SseError::Body("unreadable MCP event".into()));
             }
@@ -266,7 +272,7 @@ pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
         .await
         .map_err(|error| {
             if issues.rejected_start() {
-                Failure::NotSent("the tool server returned invalid discovery data".into())
+                Failure::RejectedResponse("the tool server returned invalid discovery data".into())
             } else {
                 sort_start(&error, version.as_str())
             }
@@ -313,11 +319,8 @@ pub(crate) struct Backend {
     issues: EventIssues,
 }
 
-/// rmcp 3.15.0's error for an SSE event over its limit is private (`BoundedSseStreamError::
-/// EventTooLarge`, client_side_sse.rs:20-26); only its text tells it apart. The test
-/// `an_sse_result_over_16_mib_is_said_to_have_run` fails if rmcp changes it.
 fn is_event_too_large(error: &SseError) -> bool {
-    matches!(error, SseError::Body(body) if body.to_string().starts_with("SSE event exceeded the maximum size"))
+    matches!(error, SseError::Body(body) if matches!(body.downcast_ref::<post::StreamFault>(),Some(post::StreamFault::Limit)))
 }
 
 // rmcp's worker logs the Debug representation of an initial POST error. A malformed
@@ -364,9 +367,51 @@ impl StreamableHttpClient for Backend {
         &self,
         uri: Arc<str>,
         message: ClientJsonRpcMessage,
+        session: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session,
+            auth_header,
+            custom_headers,
+            StreamableHttpResponseLimits::default(),
+        )
+        .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let mut limits = StreamableHttpResponseLimits::default();
+        limits.max_sse_event_size = max_sse_event_size;
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session,
+            auth_header,
+            custom_headers,
+            limits,
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
         _session_id: Option<Arc<str>>,
         auth_header: Option<String>,
         mut custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let mut initializing = false;
         let mut discovering = false;
@@ -416,22 +461,17 @@ impl StreamableHttpClient for Backend {
         };
         let initialized = matches!(&message, ClientJsonRpcMessage::Notification(notification)
             if matches!(notification.notification, ClientNotification::InitializedNotification(_)));
-        let mut limits = StreamableHttpResponseLimits::default();
         let startup = initializing || discovering || initialized;
-        if startup || self.started.is_some() {
-            // Never carry an HTTP diagnostic body into rmcp's worker error logs.
-            limits.max_error_response_size = 0;
-        }
-        let answer = self
+        let mut request = self
             .http
-            .post_message_with_response_limits(
-                uri,
-                message,
-                None,
-                auth_header,
-                custom_headers,
-                limits,
-            )
+            .post(uri.as_ref())
+            .header(http::header::ACCEPT, "text/event-stream, application/json")
+            .headers(custom_headers.into_iter().collect())
+            .json(&message);
+        if let Some(auth) = auth_header {
+            request = request.bearer_auth(auth);
+        }
+        let answer = post::send(request, id.as_ref(), &self.issues, limits)
             .await
             .map_err(|error| if startup { startup_error(error) } else { error })?;
         if initialized && !matches!(answer, StreamableHttpPostResponse::Accepted) {

@@ -362,6 +362,33 @@ impl Registry {
         lock(&self.last_lists).put((key.clone(), chosen.clone()), last);
     }
 
+    /// An explicit invalid response supersedes the previous listing. An
+    /// outage alone does not. Keep valid lists completed after the start
+    /// of this read and never drop another credential's private fallback.
+    pub(crate) fn reject_list(&self, key: &ClientKey, chosen: &Chosen, began: Instant) {
+        let mut lists = lock(&self.lists);
+        for entry in [
+            ListKey::Private(key.clone(), chosen.clone()),
+            ListKey::public(key, chosen),
+        ] {
+            if lists
+                .get(&entry)
+                .is_some_and(|value| value.fetched_at <= began)
+            {
+                lists.remove(&entry);
+            }
+        }
+        drop(lists);
+        let lookup = (key.clone(), chosen.clone());
+        let mut last = lock(&self.last_lists);
+        if last
+            .peek(&lookup)
+            .is_some_and(|v| v.entry.fetched_at <= began)
+        {
+            last.pop(&lookup);
+        }
+    }
+
     /// The last list this credential read, unless it is older than a day. A fallback
     /// lookup changes eviction order but does not extend the maximum age.
     pub(crate) fn last_list(&self, key: &ClientKey, chosen: &Chosen) -> Option<ListEntry> {
@@ -436,6 +463,34 @@ mod tests {
         assert!(registry.last_list(&newest, &None).is_some());
         let first = registry.client_key(&account("x"), Some("tok-0"));
         assert!(registry.last_list(&first, &None).is_none());
+    }
+
+    #[test]
+    fn a_rejected_list_retires_only_older_entries_for_this_selection() {
+        let registry = Registry::new();
+        let owner = registry.client_key(&account("library"), Some("visitor-a"));
+        let other = registry.client_key(&account("library"), Some("visitor-b"));
+        let chosen = Some(Arc::new(vec!["status".into()]));
+        let entry = ListEntry::new(Vec::new(), 0, "2026-07-28".into(), Duration::from_mins(5));
+        registry.keep_list(&owner, &None, &entry, true);
+        registry.keep_list(&owner, &chosen, &entry, false);
+        registry.keep_list(&other, &None, &entry, false);
+        let began = Instant::now();
+        registry.reject_list(&owner, &None, began);
+        assert!(registry.fresh_list(&owner, &None).is_none());
+        assert!(registry.last_list(&owner, &None).is_none());
+        assert!(registry.fresh_list(&owner, &chosen).is_some());
+        assert!(registry.last_list(&owner, &chosen).is_some());
+        assert!(registry.fresh_list(&other, &None).is_some());
+        assert!(registry.last_list(&other, &None).is_some());
+
+        // Simulate a delayed failure from a read already in flight.
+        let mut newer = entry;
+        newer.fetched_at = began + Duration::from_millis(1);
+        registry.keep_list(&owner, &None, &newer, false);
+        registry.reject_list(&owner, &None, began);
+        assert!(registry.fresh_list(&owner, &None).is_some());
+        assert!(registry.last_list(&owner, &None).is_some());
     }
 
     #[test]

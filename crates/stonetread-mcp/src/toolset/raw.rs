@@ -301,7 +301,7 @@ fn redacted(failure: &Failure) -> ToolsetCallError {
         }
         Failure::Unknown(_) => ToolsetCallError::Unknown("MCP tool outcome unknown".into()),
         Failure::ToolGone(_) => not_selected(),
-        Failure::NotSent(_) | Failure::NoAnswer(_) => {
+        Failure::RejectedResponse(_) | Failure::NotSent(_) | Failure::NoAnswer(_) => {
             ToolsetCallError::NotSent("MCP call not sent".into())
         }
     }

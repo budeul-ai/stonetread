@@ -16,6 +16,8 @@ use crate::connect::{INVALID_INITIALIZE, not_followed};
 /// How a failed step came out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
+    /// A reply was received, but it cannot be trusted as discovery or a listing.
+    RejectedResponse(String),
     /// Nothing ran on the server: the call did not happen. `TOOLSET_UNAVAILABLE`.
     NotSent(String),
     /// Not sent either, because the server did not answer: no connection, a start that timed
@@ -39,7 +41,9 @@ impl Failure {
 
     pub(crate) fn into_error(self) -> ToolsetCallError {
         match self {
-            Self::NotSent(message) | Self::NoAnswer(message) => ToolsetCallError::NotSent(message),
+            Self::RejectedResponse(message) | Self::NotSent(message) | Self::NoAnswer(message) => {
+                ToolsetCallError::NotSent(message)
+            }
             Self::Unknown(message) => ToolsetCallError::Unknown(message),
             Self::Unauthorized { message, .. } => ToolsetCallError::Unauthorized(message),
             Self::ToolGone(message) => ToolsetCallError::ToolChanged(message),
@@ -51,20 +55,19 @@ const REFUSED_401: &str = "the tool server refused the credentials (HTTP 401)";
 const REFUSED_403: &str =
     "the tool server refused the request: the account lacks the permission (HTTP 403)";
 
-/// The error rmcp's reqwest backend reports, if it is one.
+/// The error from the Streamable HTTP backend, if it is one.
 fn http_error(error: &DynamicTransportError) -> Option<&StreamableHttpError<reqwest::Error>> {
     error
         .error
         .downcast_ref::<StreamableHttpError<reqwest::Error>>()
 }
 
-/// rmcp's limit on a JSON answer's body (rmcp 3.15.0, `StreamableHttpResponseLimits`) and on one
-/// SSE event (`DEFAULT_MAX_SSE_EVENT_SIZE`). Of a refusal's error page rmcp keeps the status and
-/// the first 64 KiB.
+/// The transport's limit for one complete JSON reply or SSE event. Ordinary
+/// HTTP diagnostics retain the status only, never the remote body.
 pub(crate) const SUCCESS_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Whether a success answer was larger than rmcp's 16 MiB limit: the tool ran and its result
-/// cannot be read. rmcp gives the same error for a refusal with a JSON body over the limit, so
+/// cannot be read. The transport gives the same error for a refusal with a JSON body over the limit, so
 /// that one is also said to have run; a refusal with any other body keeps its status.
 pub(crate) fn is_too_large(error: &DynamicTransportError) -> bool {
     matches!(

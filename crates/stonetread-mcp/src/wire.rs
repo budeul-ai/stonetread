@@ -10,22 +10,41 @@ use serde::de::{DeserializeOwned, DeserializeSeed, Error as _, MapAccess, SeqAcc
 // Finishing an object releases its keys; arrays do not grow the index.
 const MAX_LIVE_KEYS: usize = 65_536;
 
-pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
-    if !valid(bytes) {
-        return None;
-    }
-    serde_json::from_slice(bytes).ok()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rejection {
+    Ambiguous,
+    Malformed,
+}
+
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Rejection> {
+    check(bytes)?;
+    serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)
 }
 
 // Keep the original bytes for typed deserialization. No second JSON tree, user
 // supplied keys, or parser diagnostics are carried past the check.
-pub(crate) fn valid(bytes: &[u8]) -> bool {
+pub(crate) fn check(bytes: &[u8]) -> Result<(), Rejection> {
     let mut parser = serde_json::Deserializer::from_slice(bytes);
-    let mut budget = Keys(MAX_LIVE_KEYS);
-    budget.deserialize(&mut parser).is_ok() && parser.end().is_ok()
+    let mut budget = Keys {
+        remaining: MAX_LIVE_KEYS,
+        rejected: false,
+    };
+    budget
+        .deserialize(&mut parser)
+        .and_then(|()| parser.end())
+        .map_err(|_| {
+            if budget.rejected {
+                Rejection::Ambiguous
+            } else {
+                Rejection::Malformed
+            }
+        })
 }
 
-struct Keys(usize);
+struct Keys {
+    remaining: usize,
+    rejected: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for &mut Keys {
     type Value = ();
@@ -41,15 +60,16 @@ impl<'de> Visitor<'de> for &mut Keys {
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
         let mut names = HashSet::new();
-        let before = self.0;
+        let before = self.remaining;
         while let Some(name) = map.next_key::<String>()? {
-            if self.0 == 0 || !names.insert(name) {
+            if self.remaining == 0 || !names.insert(name) {
+                self.rejected = true;
                 return Err(M::Error::custom("ambiguous or oversized MCP object"));
             }
-            self.0 -= 1;
+            self.remaining -= 1;
             map.next_value_seed(&mut *self)?;
         }
-        self.0 = before;
+        self.remaining = before;
         Ok(())
     }
     fn visit_seq<S: SeqAccess<'de>>(self, mut sequence: S) -> Result<(), S::Error> {
@@ -79,6 +99,9 @@ impl<'de> Visitor<'de> for &mut Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn valid(bytes: &[u8]) -> bool {
+        check(bytes).is_ok()
+    }
 
     #[test]
     fn duplicate_keys_are_compared_decoded_within_one_object() {
