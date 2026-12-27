@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.14
+
+- Rust and Python hosts can use `Runtime.task_for_request` to look up the root task for an original request ID after losing its receipt. The lookup works for active and finished tasks and performs no submission.
+- Pass the authenticated requester after checking conversation access. Unknown requests and other requesters return `None`. Coordinate pending submissions with cancellation in the host. See the [museum example](examples/museum/examples/recall_crate.rs).
+- No store schema changes are required.
+
 ## 0.3.13
 
 - A Rust host can verify a lost reply without offering another send. Mark selected tools with `ToolsetToolBuilder::observe_only_on_unknown()` on a toolset that disallows unknown retries. This applies to one-time owner approvals on independent root tasks.
