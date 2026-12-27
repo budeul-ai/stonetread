@@ -18,6 +18,9 @@ use crate::questions;
 use crate::run_loop::{ActivitySoFar, Shared};
 use crate::writer::RunPort;
 
+mod attempt;
+pub(crate) use attempt::Binding;
+
 /// A JSON Patch applied to an activity's content; `None` when it does not apply or the result
 /// is not an object.
 pub(crate) fn apply_patch(content: &JsonObject, patch: &[Value]) -> Option<JsonObject> {
@@ -43,6 +46,7 @@ pub(crate) struct GrantBinding {
 
 /// One execution of one call.
 pub(crate) struct Host {
+    pub(crate) binding: std::sync::Weak<Binding>,
     pub(crate) allowed_by: AllowedBy,
     pub(crate) grant: Option<Arc<GrantBinding>>,
     pub(crate) port: RunPort,
@@ -105,6 +109,15 @@ fn fits(shared: &mut Shared, what: &str, value: &Value) -> bool {
 }
 
 impl ToolHost for Host {
+    fn inspect_attempt<'a>(
+        &'a self,
+        cx: &'a ToolContext,
+        name: &'a str,
+        arguments: &'a Value,
+    ) -> BoxFuture<'a, ToolResult<stonetread_core::ToolAttempt>> {
+        Box::pin(self.inspect(cx, name, arguments))
+    }
+
     fn recheck_grant(&self) -> BoxFuture<'_, ToolResult<()>> {
         Box::pin(async move {
             if self.allowed_by != AllowedBy::Grant {

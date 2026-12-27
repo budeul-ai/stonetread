@@ -212,6 +212,14 @@ let options = TaskOptions::new().reuse_resource_grants(true);
 
 재실행 질문에는 기존 Grant로 답할 수 없다. 사용자가 재실행을 거절하면 원래 호출 결과는 `unknown`으로 남는다. 재실행 뒤에도 결과를 모르면 다시 묻지 않는다. [Tool 재실행 예제](../examples/tools.md#결과를-모를-때)
 
+### 실행 중인 도구가 앞선 요청 확인하기
+
+Rust의 도구 본문은 `cx.inspect_attempt("release_key", &args).await?`로 현재 호출의 허용 근거(`allowed_by`), 사용한 Grant ID(`grant_id`), 같은 호출의 재시도 횟수(`retries`)를 읽을 수 있다. Toolset은 `"station__release_key"`처럼 등록된 전체 이름을 넣는다. 저장한 이름과 실행 인자 JSON이 일치해야 한다. 게이트 평가 중이거나 실행이 끝났거나 중간 기록을 확인할 수 없으면 오류를 반환한다.
+
+`prior_unknown`은 다른 호출 ID로 같은 요청자·Agent·도구·대상·계정 소유자·인자가 이미 `unknown`으로 기록됐는지 알려 준다. 독립 Task에서는 해당 Task의 이전 회차와 현재 회차만 조사한다. 일반 실행에서는 현재 Run과 `continues`로 이어진 선행 Run만 조사한다. 같은 대화의 별도 요청이나 같은 인스턴스의 새 Task는 제외한다. 원래 인자, 응답 본문, 계정 정보는 반환하지 않는다.
+
+이 값은 조회 시점의 기록이다. 병행 중인 두 호출은 모두 전송될 수 있다. 앱은 현재 권한과 `recheck_grant()`를 필요한 시점에 확인하고, 동시 실행은 외부 서비스의 중복 방지 기능으로 보호한다. [자전거 대여소 예제](../../examples/handbook/src/bin/bicycle-station.rs)는 두 번째 호출이 승인돼도 앞선 전송 결과가 불명이면 열쇠 배출을 보류한다.
+
 ## 권한 판단 예시 {#네-가지-경우}
 
 민수가 지영의 계정으로 Notion 페이지 작성을 요청했다. 현재 `gate` 콜백이 승인을 요청하면 기본 규칙상 지영이 답한다. 이어지는 호출에서 `requested_by`는 민수이고 `approved_by`는 지영이다. 그동안 계정이 바뀌었거나 앱의 호출 정책이 민수의 프로젝트 접근을 거절하면 요청을 보내지 않는다. 다른 워커가 실행을 맡아도 같은 호출과 질문을 Store에서 복구한다.
