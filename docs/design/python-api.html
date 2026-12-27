@@ -79,6 +79,7 @@ print(result.text)</code></pre><a href="#example-local-program">전체 코드</a
 <tr><th scope="row"><code>await runtime.thread_usage(thread, *, by) → ThreadUsage</code></th><td>해당 요청자의 대화 실행, 위임, 독립 업무를 합산한 사용량과 상태를 읽는다.</td></tr>
 <tr><th scope="row"><code>await runtime.task_usage(thread, task_id, *, by) → TaskUsage</code></th><td>지정한 작업의 사용량과 하위 업무를 포함한 합계를 구분해 반환한다.</td></tr>
 <tr><th scope="row"><code>await runtime.tasks(thread) → list[TaskSnapshot]</code></th><td>앱이 접근 권한을 확인한 대화에서 업무와 하위 작업의 상태, 진행 내역과 결과를 조회한다.</td></tr>
+<tr><th scope="row"><code>await runtime.task_for_request(thread, request_id, by) → TaskHandle | None</code></th><td>대화 접근 권한을 확인한 뒤 원 요청자로 최초 작업을 조회한다. 메시지로 시작했다면 메시지 ID를 쓴다. 미접수이거나 요청자가 다르면 <code>None</code>이다. 조회로 실행을 시작하지 않는다. 접수와 취소가 겹칠 수 있으면 앱에서 같은 요청의 처리 순서를 정한다.</td></tr>
 <tr><th scope="row"><code>await runtime.task_handle(thread, task_id) → TaskHandle</code></th><td>기존 업무를 다시 연다. <code>task_id</code>는 처음 받은 핸들의 <code>id</code>다.</td></tr>
 <tr><th scope="row"><code>await runtime.subagent_runs(thread) → list[SubagentRun]</code></th><td><code>delegate_task</code>로 맡긴 일마다 부모와 자식의 <code>RunRef</code>, 도구 호출 ID, Agent와 실행 상태를 조회한다.</td></tr>
 <tr><th scope="row"><code>await runtime.thread_activity(thread) → ThreadActivity</code></th><td>대화의 실행 상태를 확인한다. <code>subagents_pending</code>은 부모가 <code>delegate_task</code>의 결과를 기다리는지 알려 준다.</td></tr>

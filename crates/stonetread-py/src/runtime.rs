@@ -1267,6 +1267,26 @@ impl NativeRuntime {
         )
     }
 
+    fn task_for_request<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        request_id: String,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.task_for_request(&thread, &request_id, &by).await?) },
+            |py, task| match task {
+                Some(inner) => crate::tasks::handle_to_py(py, inner),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
+    }
+
     fn task_handle<'py>(
         &self,
         py: Python<'py>,

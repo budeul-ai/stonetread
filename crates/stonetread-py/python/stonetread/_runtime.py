@@ -933,6 +933,17 @@ class Runtime:
         """Wait for this requester's tasks and return terminal snapshots in input order."""
         return await self._rt().wait_tasks(thread, _task_ids(tasks), by)
 
+    async def task_for_request(self, thread: str, request_id: str, by: str) -> TaskHandle | None:
+        """Find the root task for a request ID, including a finished task.
+
+        Authorize access to the conversation first and pass the authenticated
+        requester as by. For start_task_for_message, use the original message ID.
+        Missing requests and requests by another author return None. A deleted
+        conversation raises ThreadDeletedError. This read never starts or
+        resumes a task. A concurrent submission may still commit afterwards.
+        """
+        return await self._rt().task_for_request(thread, request_id, by)
+
     async def task_handle(self, thread: str, task_id: str) -> TaskHandle:
         """Reconnect to an existing task without starting it again."""
         return await self._rt().task_handle(thread, task_id)

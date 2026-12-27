@@ -1453,3 +1453,11 @@ rust = "crates/stonetread/tests/teams/inputs.rs::task_input_receipts"
 [[pair]]
 python = "crates/stonetread-py/tests/test_subagents.py::test_task_input_receipts_mysql"
 rust = "crates/stonetread/tests/teams/inputs.rs::task_input_receipts_mysql"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_conversation.py::test_lookup_by_request_memory"
+rust = "crates/stonetread/tests/teams/lookup.rs::lookup_by_request"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_conversation.py::test_lookup_by_request_mysql"
+rust = "crates/stonetread/tests/teams/lookup.rs::lookup_by_request"

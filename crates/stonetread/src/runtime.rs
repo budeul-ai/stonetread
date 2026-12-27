@@ -359,6 +359,26 @@ impl Runtime {
         self.inner.engine.wait_tasks(thread, &ids, by).await
     }
 
+    /// Find the root task submitted with this request ID, including a finished
+    /// task. For [`Self::start_task_for_message`], pass the message ID.
+    ///
+    /// Authorize the conversation and pass the authenticated requester. This
+    /// read returns `None` for an unknown request or a different requester ID.
+    /// It does not submit, resume or cancel anything. A concurrent submission
+    /// may still commit after the read. Serialize cancellation with submission
+    /// in the application when a missing reservation must stay cancelled.
+    pub async fn task_for_request(
+        &self,
+        thread: &ThreadId,
+        request_id: &str,
+        by: &Author,
+    ) -> Result<Option<crate::TaskHandle>> {
+        self.inner
+            .engine
+            .task_for_request(thread, request_id, by)
+            .await
+    }
+
     /// Reconnect to a persisted task without starting another run. The caller
     /// must check access to the conversation before returning a handle.
     pub async fn task_handle(&self, thread: &ThreadId, task_id: &str) -> Result<crate::TaskHandle> {

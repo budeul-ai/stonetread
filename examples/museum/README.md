@@ -22,6 +22,16 @@ cargo run --offline --locked --manifest-path examples/museum/Cargo.toml --exampl
 
 The example checks the actual issue log and prints `Only folio B was issued.`
 
+## Recalling a crate after the shipping desk restarts
+
+The courier is awaiting approval. The conservator kept the original request ID but lost the Task ID. After restarting, the desk uses `task_for_request` to cancel that exact pickup. The condition survey in the same conversation stays complete. A visitor and an unknown request both receive no handle.
+
+~~~sh
+cargo run --offline --locked --manifest-path examples/museum/Cargo.toml --example recall_crate
+~~~
+
+The example checks that two tasks exist, the correct one was cancelled, and the courier received zero bookings. A real desk should serialize submission and cancellation of a given request so a late submission cannot race a missing lookup.
+
 ## Checking a return after a lost reply
 
 A librarian approves one folio return. The desk records it, then loses the reply. The toolset forbids resends and marks just the return action with `observe_only_on_unknown()`. A new runtime reopens the same private task, checks `is_observation_only()` and rejects a resend approval. The host uses `retry_target` to recover the original approval and checks the call ID, caller, loan, item and time of receipt against the circulation register. It submits the one matching entry with `reconcile_retry`. A local scripted provider reads the private observation and reports the current state.

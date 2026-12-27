@@ -488,6 +488,41 @@ impl Engine {
             id: root,
         })
     }
+    /// Read only the original reservation. A lookup cannot create a team,
+    /// wake its scheduler, or re-run admission against a different registry.
+    pub async fn task_for_request(
+        &self,
+        thread: &ThreadId,
+        request_id: &str,
+        by: &Author,
+    ) -> Result<Option<TaskHandle>> {
+        thread.validate()?;
+        stonetread_core::MessageId::from(request_id).validate()?;
+        by.validate()?;
+        let root = root_key(thread, request_id);
+        let record = storage(&self.inner)?.team(&root).await?;
+        let mut found = None;
+        if let Some(record) = record
+            && record.thread == *thread
+            && record.root == root
+        {
+            let team = decode(&record)?;
+            if team.by.id() == by.id() {
+                let job = &team.job(&root)?.view;
+                if job.parent_id.is_some() || job.id != root || job.root_id != root {
+                    return Err(Error::store("invalid stored root task"));
+                }
+                found = Some(TaskHandle {
+                    inner: self.inner.clone(),
+                    thread: thread.clone(),
+                    id: root,
+                });
+            }
+        }
+        crate::visibility::ensure_thread(&*self.inner.store, thread).await?;
+        Ok(found)
+    }
+
     /// Attach to an authorized task in the given conversation.
     pub async fn task_handle(&self, thread: &ThreadId, id: &str) -> Result<TaskHandle> {
         thread.validate()?;
