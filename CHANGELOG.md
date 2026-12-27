@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.11
+
+- The Rust MCP client rejects duplicate JSON keys in HTTP and SSE replies before interpreting the result or renegotiating a request. Invalid tool listings retire the affected cached selection. Other credentials and unrelated tool selections keep their own listings.
+- A Rust tool or toolset can call `ToolContext::forbid_unknown_retry()` before returning an unknown outcome. The runtime commits that decision and the result together, including for idempotent tools. An independent lookup can confirm the service state. A new call or a worker lost before that commit still requires normal reconciliation.
+- These changes preserve the existing storage schema. The `rain-gauge` and `exhibit-pass` examples exercise both the MCP client and the agent loop without live accounts.
+
 ## 0.3.10
 
 - New run snapshots record the built-in `read_skill` and `read_skill_file` calls as `read_only`. Reading a skill still honors its approval policy. Each tool exposed by the skill retains its own effect.
