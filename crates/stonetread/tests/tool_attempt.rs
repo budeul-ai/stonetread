@@ -12,6 +12,7 @@ use stonetread::{
     AllowedBy, IntoStore, Store, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
     ToolsetOutput, ToolsetTool,
 };
+use stonetread_store::testing::TestDatabase;
 
 #[path = "tool_attempt/history.rs"]
 mod history;
@@ -258,12 +259,25 @@ async fn inspection_does_not_renew_a_grant_or_outlive_a_cancelled_dispatch() -> 
 
 #[tokio::test]
 async fn approval_after_restart_and_a_grant_identify_different_starts() -> anyhow::Result<()> {
+    let store = MemoryStore::new();
+    check_restart(store.clone(), store).await
+}
+
+#[tokio::test]
+#[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+async fn mysql_attempt_and_grant_survive_an_independent_runtime() -> anyhow::Result<()> {
+    let Some(db) = TestDatabase::create("st_dispatch_proof").await else {
+        return Ok(());
+    };
+    check_restart(db.store(), db.second_store().await).await
+}
+
+async fn check_restart(store: impl IntoStore, reopened: impl IntoStore) -> anyhow::Result<()> {
     let log = Trace::default();
     let model = ScriptedProvider::new()
         .then_call(NAME, input())
         .then_call(NAME, input())
         .then_text("Done");
-    let store = MemoryStore::new();
     let agent = Agent::builder("desk")
         .model("scripted")
         .tool(
@@ -272,16 +286,14 @@ async fn approval_after_restart_and_a_grant_identify_different_starts() -> anyho
         )
         .build()?;
     let thread = ThreadId::generate();
-    let first = runtime(store.clone(), &model, agent.clone())
-        .build()
-        .await?;
+    let first = runtime(store, &model, agent.clone()).build().await?;
     let started = first.run(request(&thread)).await?;
     let Outcome::Interrupted(asks) = started.wait().await?.outcome else {
         panic!("expected an approval")
     };
     assert_eq!(log.attempts().len(), 0);
     first.shutdown().await;
-    let second = runtime(store.clone(), &model, agent).build().await?;
+    let second = runtime(reopened, &model, agent).build().await?;
     let next = second
         .answer(
             &thread,
@@ -316,6 +328,19 @@ async fn approval_after_restart_and_a_grant_identify_different_starts() -> anyho
 #[tokio::test]
 async fn a_team_event_sees_the_prior_turn_but_a_new_task_on_the_instance_does_not()
 -> anyhow::Result<()> {
+    check_turns(MemoryStore::new()).await
+}
+
+#[tokio::test]
+#[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+async fn mysql_reusing_an_instance_starts_a_new_task_history() -> anyhow::Result<()> {
+    let Some(db) = TestDatabase::create("st_dispatch_tasks").await else {
+        return Ok(());
+    };
+    check_turns(db.store()).await
+}
+
+async fn check_turns(store: impl IntoStore) -> anyhow::Result<()> {
     let log = Trace::default();
     let pause = Pause::new();
     let wait = || {
@@ -355,10 +380,7 @@ async fn a_team_event_sees_the_prior_turn_but_a_new_task_on_the_instance_does_no
         .model("scripted:desk")
         .tool(log.tool().open())
         .build()?;
-    let rt = runtime(MemoryStore::new(), &model, lead)
-        .agent(desk)
-        .build()
-        .await?;
+    let rt = runtime(store, &model, lead).agent(desk).build().await?;
     let thread = ThreadId::generate();
     let task = rt
         .start_task(&thread, "lead", &owner(), "station", "Open")
@@ -405,5 +427,73 @@ async fn a_team_event_sees_the_prior_turn_but_a_new_task_on_the_instance_does_no
     );
     rt.shutdown().await;
     model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_nonblocking_reply_continues_only_the_turn_that_asked() -> anyhow::Result<()> {
+    late_reply(MemoryStore::new()).await
+}
+
+#[tokio::test]
+#[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+async fn mysql_inspects_the_reader_after_its_dispatch_finishes() -> anyhow::Result<()> {
+    let Some(db) = TestDatabase::create("st_late_reader").await else {
+        return Ok(());
+    };
+    late_reply(db.store()).await
+}
+
+async fn late_reply(store: impl IntoStore) -> anyhow::Result<()> {
+    let log = Trace::default();
+    let model = ScriptedProvider::new()
+        .then_call(NAME, input())
+        .then_call(
+            "ask_user",
+            json!({"question":"Which entrance?", "wait":false}),
+        )
+        .then_text("Question posted")
+        .then_call(NAME, input())
+        .then_text("Separate request")
+        .then_call(NAME, input())
+        .then_text("Check the first request");
+    let agent = Agent::builder("desk")
+        .model("scripted")
+        .tool(log.tool().open())
+        .tool(stonetread::tools::ask_user())
+        .build()?;
+    let rt = runtime(store, &model, agent).build().await?;
+    let thread = ThreadId::generate();
+    let who = owner();
+    for id in ["one", "two"] {
+        let dispatch = rt
+            .dispatch(
+                &thread,
+                Message::user("Lookup").id(id).author(&who),
+                DispatchPlan::start("desk"),
+            )
+            .await?;
+        assert_eq!(dispatch.wait().await?.status, DispatchStatus::Succeeded);
+    }
+    let questions = rt.snapshot(&thread).await?.pending_questions;
+    assert_eq!(questions.len(), 1);
+    assert!(!questions[0].blocking);
+    let reader = rt
+        .answer(
+            &thread,
+            [Answer::reply(&questions[0].id, json!("North"))],
+            &who,
+        )
+        .await?;
+    assert_eq!(reader.wait().await?.outcome, Outcome::Succeeded);
+    rt.shutdown().await;
+    model.assert_done();
+    assert_eq!(
+        log.attempts()
+            .iter()
+            .map(|a| a.prior_unknown)
+            .collect::<Vec<_>>(),
+        [false, false, true]
+    );
     Ok(())
 }

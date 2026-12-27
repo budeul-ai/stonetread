@@ -202,14 +202,22 @@ impl Host {
         // can legitimately have had a different tool table, so only require
         // a declaration on a turn whose call is actually being compared.
         let mut chain = HashMap::from([(self.run.clone(), Some(true))]);
+        let mut dispatch = current.request.dispatch_id.clone();
         let mut next = current.continues.clone();
         while let Some(id) = next {
             if chain.contains_key(&id) || journal.as_ref().is_some_and(|j| !j.contains(&id)) {
                 return Err(unavailable());
             }
             let row = self.turn(cx, &id).await?;
-            if row.request.dispatch_id != current.request.dispatch_id {
-                return Err(unavailable());
+            if row.request.dispatch_id != dispatch {
+                // A late reply to a non-blocking question starts an ordinary reader
+                // that continues the asking turn outside the completed dispatch.
+                // Only its history may cross this edge. The current invocation
+                // must already belong to the reader or its own approval carrier.
+                if dispatch.is_some() || !chain.contains_key(&call.run_id) || journal.is_some() {
+                    return Err(unavailable());
+                }
+                dispatch = row.request.dispatch_id.clone();
             }
             chain.insert(id, binding.same_target(&row).ok());
             next = row.continues;
