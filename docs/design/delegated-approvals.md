@@ -270,7 +270,26 @@ cargo run --offline --locked --manifest-path examples/handbook/Cargo.toml --bin 
 
 ```sh
 cargo run --offline --locked --manifest-path examples/museum/Cargo.toml --example return_check
+cargo test --offline --locked --manifest-path examples/museum/Cargo.toml --example return_check
 ```
+
+### 재전송 없이 원본만 확인하기
+
+동적 Toolset에서 `allows_unknown_retry()`가 `false`이면 응답이 유실된 호출을 다시 보내지 않는다. 이 중 원본을 독립적으로 조회할 수 있는 동작에만 앱이 다음과 같이 표시한다.
+
+```rust
+let member = ToolsetTool::builder("return_folio")
+    .observe_only_on_unknown()
+    .build();
+```
+
+독립 루트 Task의 요청자가 이번 한 번만 승인했고 승인 시점과 실행 시점의 도구 목록이 모두 이 동작에 원본 조회를 허용해야 한다. 서버가 보내는 도구 설명과 힌트에는 이 권한이 없다. 기억한 동의·자동 허용·다른 사람의 승인·하위 Task에는 적용되지 않는다. 도구가 `cx.forbid_unknown_retry()`를 호출하면 확인을 기다리지 않고 미확인으로 끝난다.
+
+확인 대기는 기존 `QuestionKind::Retry`로 저장한다. 앱은 `question.is_observation_only()`가 참이면 **원본 확인 중** 상태와 **확인 대기 중단** 동작만 표시한다. `Answer::reject`로 대기를 끝낼 수 있다. `Answer::approve`나 사용자가 보낸 조회 결과는 거절한다. 재접속해도 원래 대기와 만료 시각이 유지된다. 거절·중단·만료 뒤에는 늦게 도착한 원본을 적용하지 않는다.
+
+같은 Task 안에서 모델이 새 호출 ID로 다시 요청하면 앱은 `cx.inspect_attempt(name, &args).await?.prior_unknown`과 원 서비스 기록을 대조한다. 인자가 다른 요청까지 같은 변경인지 판단하는 책임은 앱에 있다. [검사 범위와 동시 전송 제한](permissions.md)을 참고한다.
+
+### 원본 대조와 재개
 
 1. 앱이 소유자를 인증한다. 원래 요청자가 직접 승인한 서버 또는 Toolset 호출에서 처음 `Retry` 질문이 생기면, 그 Task의 `retry_target(&owner, &question)`으로 당시의 인자·계정·실행·전송 구간을 읽는다. 이 값은 서버에서만 사용한다. 자동 허용, 기억한 동의, 다른 승인자, 기기 도구, 이미 재시도한 요청은 지원하지 않는다.
 2. 앱이 현재 접근 권한을 확인하고 원 서비스에서 승인한 대상을 읽는다. 확인 대상이 여럿이거나 판본이 다르면 확인을 보류한다. 재전송 여부를 이 조회로 결정하지 않는다. 모델 출력이나 사용자가 제출한 JSON을 관찰로 받아들이지 않는다.

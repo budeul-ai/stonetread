@@ -391,6 +391,7 @@ pub(crate) fn judge_answer<R>(
             answer.question_id
         )));
     }
+    question.check_observation_answer(answer)?;
     crate::checks::answer_fits(question.kind, answer)?;
     if let stonetread_core::AnswerKind::Reply(value) = &answer.kind
         && let Some(schema) = &question.body.response_schema

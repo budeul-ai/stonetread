@@ -973,13 +973,7 @@ fn with_description_cut(tool: stonetread_core::ToolsetTool) -> stonetread_core::
         end -= 1;
     }
     let cut = format!("{}{marker}", &description[..end]);
-    stonetread_core::ToolsetTool::builder(tool.name())
-        .description(cut)
-        .input_schema(tool.input_schema().clone())
-        .effect(tool.declared_effect())
-        .build()
-        .annotations(*tool.hints())
-        .idempotent(tool.is_idempotent())
+    tool.with_description(cut)
 }
 
 /// `AGENT_SETUP_FAILED` with this message.

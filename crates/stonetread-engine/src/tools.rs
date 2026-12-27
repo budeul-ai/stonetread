@@ -122,6 +122,8 @@ pub(crate) struct Exec {
     pub(crate) resource_approval: bool,
     /// A start of a call whose result was unknown.
     retry: bool,
+    /// The original one-time approval can be checked without allowing a retry.
+    observe_only: bool,
     /// The call's `retries` once this start is made.
     retries: u8,
     pub(crate) requested_by: Option<Author>,
@@ -183,6 +185,7 @@ impl Exec {
             grant_binding: None,
             resource_approval: false,
             retry: false,
+            observe_only: false,
             retries: 0,
             requested_by,
             approved_by: None,
@@ -198,7 +201,7 @@ impl Exec {
     }
 
     /// From a stored call: its arguments, how it was allowed, the current code of its tool.
-    fn of_record(live: &Live, waiting: &Waiting, requested_by: Option<Author>) -> Self {
+    fn of_record(live: &Live, waiting: &Waiting, asking: Option<&RunRecord>) -> Self {
         let call = &waiting.call;
         let args = parse_arguments(&call.arguments)
             .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
@@ -206,7 +209,7 @@ impl Exec {
             call.into(),
             args,
             live.table.kind_at(&call.name, call.message_seq),
-            requested_by,
+            asking.and_then(crate::plans::requester),
         );
         exec.allowed_by = call.allowed_by.unwrap_or(AllowedBy::Gate);
         exec.grant_id = call.grant_id;
@@ -217,6 +220,15 @@ impl Exec {
             // the identity that was entitled to approve the call at the time.
             exec.owner.clone_from(&answered.body.account_owner);
             exec.authorization = Authorization::from_waiting(waiting, answered);
+            exec.observe_only = waiting.retry.is_none()
+                && asking.is_some_and(|original| {
+                    stonetread_core::store::RetryTarget::may_wait_for_observation(
+                        original,
+                        &live.owned.record,
+                        answered,
+                        call,
+                    )
+                });
         }
         exec.retries = call.retries;
         exec.said = carrying::said(call).map(str::to_owned);
@@ -559,12 +571,15 @@ async fn unknown_rules(
     let stopped = made.is_some_and(|run| {
         run.status == stonetread_core::RunStatus::Cancelled || run.cancel_requested_at.is_some()
     });
-    if live.invocation().is_some() || !retry_permitted(exec, made) {
+    let observe_only = exec.observe_only
+        && exec.allowed_by == AllowedBy::Approval
+        && matches!(&exec.kind, CallKind::Toolset { toolset, .. } if !toolset.allows_unknown_retry());
+    if live.invocation().is_some() || (!observe_only && !retry_permitted(exec, made)) {
         batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
         batch.write(live).await?;
         return Ok(None);
     }
-    let idempotent = exec.kind.is_idempotent();
+    let idempotent = !observe_only && exec.kind.is_idempotent();
     if let Some(content) =
         carrying::unknown_is_final(stopped, exec.retries, idempotent, exec.allowed_by)
     {
@@ -598,14 +613,16 @@ async fn unknown_rules(
             Ok(None)
         }
         carrying::Retry::Ask => {
-            // Approved or allowed by a grant, and it may be run again: a person is asked (2.8).
+            // A host-only wait uses the same expiry and recovery path.
             let mut question = questions::retry(
                 &next.shown(),
                 said,
                 exec.requested_by.as_ref(),
                 live.question_timeout(),
             );
-            if let CallKind::Server(tool) = &next.kind {
+            if observe_only {
+                question.body.wait_for_observation();
+            } else if let CallKind::Server(tool) = &next.kind {
                 tool.show_defaults(&next.args, &mut question.body.message);
             }
             if ask_for_call(live, question).is_some() {
@@ -747,8 +764,7 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
     for waiting in unknown {
         let call = &waiting.call;
         let made = asking_run(live, &mut runs, &call.run_id).await?.cloned();
-        let requested_by = made.as_ref().and_then(crate::plans::requester);
-        let mut exec = Exec::of_record(live, &waiting, requested_by);
+        let mut exec = Exec::of_record(live, &waiting, made.as_ref());
         exec.input = waiting.original_input().map_err(Exit::Failed)?;
         exec.approved_by = waiting.answered_by();
         if call.status == ToolCallStatus::Running {
@@ -783,11 +799,7 @@ async fn carry_approved(
     for (waiting, approval) in approved {
         let call = &waiting.call;
         let asking = asking_run(live, runs, &call.run_id).await?.cloned();
-        let mut exec = Exec::of_record(
-            live,
-            &waiting,
-            asking.as_ref().and_then(crate::plans::requester),
-        );
+        let mut exec = Exec::of_record(live, &waiting, asking.as_ref());
         exec.allowed_by = AllowedBy::Approval;
         exec.approved_by = approval.by;
         exec.retry = approval.retry;

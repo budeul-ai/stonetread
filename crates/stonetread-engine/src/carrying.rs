@@ -309,6 +309,9 @@ fn rejected_sentence(question: &QuestionRecord) -> Result<String> {
 /// `None`: it was answered "yes".
 fn declined_retry(question: &QuestionRecord) -> Result<Option<String>> {
     Ok(match stored_answer(question)?.kind {
+        AnswerKind::Reject { reason } if question.is_observation_only() => {
+            Some(crate::sentences::observation_declined(&reason))
+        }
         AnswerKind::Reject { reason } => Some(unknown_not_run_again(&reason)),
         _ => None,
     })
@@ -406,6 +409,9 @@ fn expired_sentence(waiting: &Waiting) -> &'static str {
             QuestionKind::Approval => APPROVAL_EXPIRED,
             QuestionKind::Input if question.gates_call => INPUT_EXPIRED,
             QuestionKind::Input => NOBODY_ANSWERED,
+            QuestionKind::Retry if question.is_observation_only() => {
+                crate::sentences::OBSERVATION_EXPIRED
+            }
             QuestionKind::Retry => RESULT_UNKNOWN_NOBODY_ANSWERED,
             QuestionKind::ClientTool => CLIENT_DID_NOT_ANSWER,
             QuestionKind::Subagent => SUBAGENT_EXPIRED,

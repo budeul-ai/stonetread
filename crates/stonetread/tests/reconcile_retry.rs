@@ -17,6 +17,9 @@ use stonetread::{
 };
 use tokio::time::timeout;
 
+#[path = "reconcile_retry/observe_only.rs"]
+mod observe_only;
+
 const WAIT: Duration = Duration::from_secs(15);
 const OBSERVATION: &str = "Return R-462 is in the register";
 const FINAL: &str = "The register lists R-462. The original reply was lost.";
@@ -81,6 +84,10 @@ impl Fixture {
                     .collaboration(Collaboration::new())
                     .tool(tool)
                     .toolset(Kiosk(self.calls.clone(), self.owner.clone()))
+                    .toolset(observe_only::Register(
+                        self.calls.clone(),
+                        self.owner.clone(),
+                    ))
                     .build()?,
             ))
     }

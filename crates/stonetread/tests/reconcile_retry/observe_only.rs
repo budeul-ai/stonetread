@@ -1,0 +1,401 @@
+use super::*;
+use stonetread::{ErrorCode, RunRef};
+
+const RETURN: &str = "register__receive";
+
+pub(super) struct Register(pub Arc<AtomicUsize>, pub Author);
+
+impl Toolset for Register {
+    fn name(&self) -> &'static str {
+        "register"
+    }
+    fn allows_unknown_retry(&self) -> bool {
+        false
+    }
+    fn account_owner(&self) -> Option<&Author> {
+        Some(&self.1)
+    }
+    fn account(&self) -> Option<&'static str> {
+        Some("reading-room")
+    }
+    fn list_tools<'a>(
+        &'a self,
+        start: &'a RunStart,
+    ) -> BoxFuture<'a, Result<ToolsetListing, ToolsetCallError>> {
+        Box::pin(async {
+            let tools = [
+                "receive",
+                "ordinary",
+                "final",
+                "automatic",
+                "remember",
+                "hold",
+                "changed",
+            ]
+            .map(|name| {
+                let tool = ToolsetTool::builder(name)
+                    .input_schema(loan_schema())
+                    .effect(ToolEffect::ExternalChange);
+                let withdrawn =
+                    name == "changed" && start.standalone_root() != Some(start.run_id());
+                let tool = if name == "ordinary" || withdrawn {
+                    tool
+                } else {
+                    tool.observe_only_on_unknown()
+                };
+                // Even an idempotent member cannot send again.
+                tool.build().idempotent(true)
+            });
+            Ok(ToolsetListing::new(tools))
+        })
+    }
+    fn gate(&self, tool: &ToolsetTool, _: &Value, _: &ToolContext) -> PermissionDecision {
+        match tool.name() {
+            "automatic" => PermissionDecision::Open,
+            "remember" => PermissionDecision::approval("Return?")
+                .remember("returns")
+                .upto(Remember::Thread),
+            _ => PermissionDecision::approval("Return?"),
+        }
+    }
+    fn call<'a>(
+        &'a self,
+        call: ToolsetCall,
+        cx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<ToolsetOutput, ToolsetCallError>> {
+        Box::pin(async move {
+            if call.tool == "final" {
+                cx.forbid_unknown_retry();
+            }
+            self.0.fetch_add(1, Ordering::SeqCst);
+            if call.tool == "hold" {
+                return std::future::pending().await;
+            }
+            Err(ToolsetCallError::Unknown("disconnected".into()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn restart_rejects_every_resend_and_accepts_one_host_read() -> Result<()> {
+    let app = Fixture::new();
+    let owner = &app.owner;
+    let first = app.builder()?.build().await?;
+    let (task, target) = app.pending(&first, "one", RETURN).await?;
+    let question = &target.retry;
+    assert!(!target.approval.is_observation_only());
+    assert!(question.is_observation_only());
+    assert!(question.message.contains("cannot be sent again"));
+    assert!(question.remember.is_none());
+    let id = task.id().to_owned();
+    first.shutdown().await;
+    drop((first, task));
+
+    let next = app
+        .builder()?
+        .may_view_question(|_, _| std::future::ready(true))
+        .may_answer(|_, _, _| std::future::ready(true))
+        .build()
+        .await?;
+    let task = next.task_handle(&app.thread, &id).await?;
+    let run = RunRef::new(&target.run.scope, &question.run_id);
+    let admin = Author::user("admin");
+    for by in [owner, &admin] {
+        for answer in [
+            Answer::approve(&question.id),
+            Answer::reply(&question.id, json!({"approved":true})),
+        ] {
+            let refused = next.answer(&app.thread, [answer.clone()], by).await;
+            assert_eq!(
+                refused.err().context("resend allowed")?.code(),
+                ErrorCode::InvalidArgument
+            );
+            assert!(next.answer_run(&run, [answer], by).await.is_err());
+        }
+    }
+    assert_eq!(app.question(&task, QuestionKind::Retry).await?, *question);
+    let read = observed()?;
+    assert!(task.reconcile_retry(&admin, &target, &read).await.is_err());
+    let mut forged = target.clone();
+    forged.retry.response_schema = None;
+    assert!(!task.reconcile_retry(owner, &forged, &read).await?);
+    assert_eq!(
+        task.retry_target(owner, question).await?.as_ref(),
+        Some(&target)
+    );
+    app.model.queue(Reply::text(FINAL));
+    assert!(task.reconcile_retry(owner, &target, &read).await?);
+    assert!(task.reconcile_retry(owner, &target, &read).await?);
+    app.completed(&task).await?;
+    assert!(
+        next.answer(&app.thread, [Answer::approve(&question.id)], owner)
+            .await
+            .is_err()
+    );
+    let call = task.tool_outcomes(owner).await?.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Unknown);
+    assert_eq!(call.reason, Some(ToolOutcomeReason::ResultUnknown));
+    assert!(task.tool_result(owner, &call).await?.is_none());
+    let verified = task.tool_observation(owner, &call).await?.context("read")?;
+    assert_eq!(verified.observation, read);
+    check_records(&app, &verified).await?;
+    check_model_input(&app, question)?;
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+    next.shutdown().await;
+    app.model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_marked_one_time_owner_approval_can_wait() -> Result<()> {
+    let app = Fixture::new();
+    let rt = app.builder()?.build().await?;
+    let owner = &app.owner;
+    for (key, tool) in [
+        ("unmarked", "register__ordinary"),
+        ("veto", "register__final"),
+        ("open", "register__automatic"),
+        ("remember", "register__remember"),
+        ("grant", "register__remember"),
+    ] {
+        app.model.queue(Reply::call(tool, json!({"loan":PRIVATE})));
+        app.model.queue(Reply::text("Not verified"));
+        let task = rt
+            .start_task_with(
+                &app.thread,
+                "desk",
+                owner,
+                key,
+                "Return",
+                TaskOptions::new().reuse_thread_grants(true),
+            )
+            .await?;
+        if !matches!(key, "grant" | "open") {
+            let q = app.question(&task, QuestionKind::Approval).await?;
+            let answer = Answer::approve(&q.id);
+            let answer = if key == "remember" {
+                answer.remember(Remember::Thread)
+            } else {
+                answer
+            };
+            rt.answer(&app.thread, [answer], owner).await?;
+        }
+        assert!(
+            timeout(WAIT, task.wait_for_questions(owner))
+                .await??
+                .is_none()
+        );
+        let call = task.tool_outcomes(owner).await?.remove(0);
+        assert_eq!(call.status, ToolCallStatus::Unknown);
+        assert!(task.tool_observation(owner, &call).await?.is_none());
+    }
+    assert_eq!(app.calls.load(Ordering::SeqCst), 5);
+    rt.shutdown().await;
+    app.model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_approval_cannot_outlive_a_changed_host_policy() -> Result<()> {
+    let app = Fixture::new();
+    let rt = app.builder()?.build().await?;
+    app.model
+        .queue(Reply::call("register__changed", json!({"loan":PRIVATE})));
+    app.model.queue(Reply::text("Check the updated policy."));
+    let task = rt
+        .start_task(&app.thread, "desk", &app.owner, "old", "Return")
+        .await?;
+    let q = app.question(&task, QuestionKind::Approval).await?;
+    rt.answer(&app.thread, [Answer::approve(&q.id)], &app.owner)
+        .await?;
+    assert!(
+        timeout(WAIT, task.wait_for_questions(&app.owner))
+            .await??
+            .is_none()
+    );
+    let call = task.tool_outcomes(&app.owner).await?.remove(0);
+    assert_eq!(call.status, ToolCallStatus::Denied);
+    assert_eq!(app.calls.load(Ordering::SeqCst), 0);
+    rt.shutdown().await;
+    app.model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ordinary_conversation_cannot_park_a_private_observation() -> Result<()> {
+    let app = Fixture::new();
+    let rt = app.builder()?.build().await?;
+    app.model
+        .queue(Reply::call(RETURN, json!({"loan":PRIVATE})));
+    app.model.queue(Reply::text("Check manually."));
+    let request = RunRequest::new(&app.thread, "desk")
+        .requested_by(app.owner.clone())
+        .message(Message::user("Return the folio").author(app.owner.clone()));
+    let Outcome::Interrupted(asks) = rt.run(request).await?.wait().await?.outcome else {
+        anyhow::bail!("expected initial approval")
+    };
+    assert_eq!(asks[0].kind, QuestionKind::Approval);
+    let carrier = rt
+        .answer(&app.thread, [Answer::approve(&asks[0].id)], &app.owner)
+        .await?;
+    assert_eq!(carrier.wait().await?.outcome, Outcome::Succeeded);
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+    rt.shutdown().await;
+    app.model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_approved_child_keeps_the_toolsets_final_unknown_policy() -> Result<()> {
+    let app = Fixture::new();
+    let lead = Agent::builder("lead")
+        .model("scripted:lead")
+        .collaboration(Collaboration::new())
+        .subagent(Subagent::new("desk").description("Check loans"))
+        .build()?;
+    let rt = app.builder()?.agent(lead).build().await?;
+    app.model.queue_for(
+        "lead",
+        Reply::call("spawn_agent", json!({"agent":"desk","task":"Return"})),
+    );
+    app.model.queue_for(
+        "lead",
+        Reply::call(
+            "wait_agent",
+            json!({"tasks":[],"mode":"all","timeout_ms":30000}),
+        ),
+    );
+    app.model.queue_for("lead", Reply::text("Check manually."));
+    app.model
+        .queue(Reply::call(RETURN, json!({"loan":PRIVATE})));
+    app.model.queue(Reply::text("Return unconfirmed."));
+    let root = rt
+        .start_task(&app.thread, "lead", &app.owner, "child", "Check the desk")
+        .await?;
+    let q = timeout(WAIT, root.wait_for_questions(&app.owner))
+        .await??
+        .context("child approval")?
+        .remove(0);
+    assert_ne!(q.origin.task.as_deref(), Some(root.id()));
+    assert_eq!(q.kind, QuestionKind::Approval);
+    rt.answer(&app.thread, [Answer::approve(&q.id)], &app.owner)
+        .await?;
+    assert!(
+        timeout(WAIT, root.wait_for_questions(&app.owner))
+            .await??
+            .is_none()
+    );
+    let calls = root.tool_outcomes(&app.owner).await?;
+    let call = calls
+        .iter()
+        .find(|c| c.tool == RETURN)
+        .context("original call")?;
+    assert_eq!(call.status, ToolCallStatus::Unknown);
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+    rt.shutdown().await;
+    app.model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_lost_during_delivery_leaves_the_same_call_for_verification() -> Result<()> {
+    let app = Fixture::new();
+    let owner = &app.owner;
+    let old = app.builder()?.manual_ticks().build().await?;
+    app.model
+        .queue(Reply::call("register__hold", json!({"loan":PRIVATE})));
+    let task = old
+        .start_task(&app.thread, "desk", owner, "handoff", "Return")
+        .await?;
+    let approval = app.question(&task, QuestionKind::Approval).await?;
+    old.answer(&app.thread, [Answer::approve(&approval.id)], owner)
+        .await?;
+    timeout(WAIT, async {
+        while app.calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    old.test_control().kill().await;
+    drop(old);
+    app.clock.advance(Duration::from_secs(20));
+    let new = app.builder()?.build().await?;
+    let next = new.task_handle(&app.thread, task.id()).await?;
+    new.test_control().tick_sweep().await;
+    let question = app.question(&next, QuestionKind::Retry).await?;
+    assert!(question.is_observation_only());
+    let target = next
+        .retry_target(owner, &question)
+        .await?
+        .context("recovered attempt")?;
+    assert_eq!(target.approval, approval);
+    app.model.queue(Reply::text(FINAL));
+    assert!(next.reconcile_retry(owner, &target, &observed()?).await?);
+    app.completed(&next).await?;
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+    new.shutdown().await;
+    app.model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_expired_declined_and_cancelled_waits_never_accept_late_evidence() -> Result<()> {
+    for action in ["revoked", "expired", "declined", "cancelled"] {
+        let app = Fixture::new();
+        let owner = &app.owner;
+        let visible = Arc::new(AtomicBool::new(true));
+        let access = visible.clone();
+        let rt = app
+            .builder()?
+            .manual_ticks()
+            .may_view_question(move |q, by| {
+                std::future::ready(
+                    q.default_may_answer(&by)
+                        && (q.kind != QuestionKind::Approval || access.load(Ordering::SeqCst)),
+                )
+            })
+            .build()
+            .await?;
+        let (task, target) = app.pending(&rt, action, RETURN).await?;
+        let question = &target.retry;
+        assert!(question.is_observation_only());
+        match action {
+            "revoked" => {
+                visible.store(false, Ordering::SeqCst);
+                assert!(task.retry_target(owner, question).await?.is_none());
+                assert!(!task.reconcile_retry(owner, &target, &observed()?).await?);
+                task.cancel().await?;
+            }
+            "expired" => {
+                app.model.queue(Reply::text("Check manually"));
+                app.clock.advance(Duration::from_secs(61));
+                assert!(!task.reconcile_retry(owner, &target, &observed()?).await?);
+                rt.test_control().tick_sweep().await;
+            }
+            "declined" => {
+                app.model.queue(Reply::text("Check manually"));
+                rt.answer(&app.thread, [Answer::reject(&question.id)], owner)
+                    .await?;
+            }
+            _ => task.cancel().await?,
+        }
+        let done = timeout(WAIT, task.wait()).await??;
+        if matches!(action, "expired" | "declined") {
+            assert_eq!(done.result.as_deref(), Some("Check manually"));
+            let requests = app.model.requests();
+            let Some(ChatMessage::Tool { content, .. }) = requests[1].messages().last() else {
+                anyhow::bail!("expected original tool result")
+            };
+            assert!(content.contains("verification") && !content.contains("run it again"));
+        }
+        assert!(task.retry_target(owner, question).await?.is_none());
+        assert!(!task.reconcile_retry(owner, &target, &observed()?).await?);
+        let call = task.tool_outcomes(owner).await?.remove(0);
+        assert_eq!(call.reason, Some(ToolOutcomeReason::ResultUnknown));
+        assert!(task.tool_observation(owner, &call).await?.is_none());
+        assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+        rt.shutdown().await;
+        app.model.assert_done();
+    }
+    Ok(())
+}
