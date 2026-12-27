@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.12
+
+- A running Rust tool can check the approval or grant behind its current start with `ToolContext::inspect_admission()`. `inspect_attempt()` also checks for earlier unknown outcomes in the same task or chain of continuations. The methods return execution metadata and leave permission checks and external reconciliation with the caller. The `bicycle-station` example exercises both methods.
+- The Python runtime now releases cancelled stream waiters and idle task watchers, and closes a coroutine returned by a cancelled synchronous hook. `Runtime.respond_with()` accepts per-run AG-UI options and supports replay after disconnect. The `trail-notice` example resumes a single notice without a second model request.
+- No store schema changes are required.
+
 ## 0.3.11
 
 - The Rust MCP client rejects duplicate JSON keys in HTTP and SSE replies before interpreting the result or renegotiating a request. Invalid tool listings retire the affected cached selection. Other credentials and unrelated tool selections keep their own listings.
