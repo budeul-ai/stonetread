@@ -383,7 +383,7 @@ pub(crate) async fn gate_call(
         None => None,
         Some(gate) => {
             let mut call =
-                ToolCall::new(exec.key.clone(), exec.name.clone(), exec.arguments.clone())
+                ToolCall::new(exec.key.clone(), exec.name.clone(), exec.arguments.as_str())
                     .runs_on(exec.runs_on);
             call.toolset.clone_from(&exec.toolset);
             call.account.clone_from(&exec.account);

@@ -109,7 +109,8 @@ pub(crate) struct Exec {
     pub(crate) message_seq: u64,
     pub(crate) key: ToolCallId,
     pub(crate) name: String,
-    arguments: String,
+    // Share the original bytes with the running body without copying a large payload.
+    arguments: Arc<String>,
     pub(crate) args: Value,
     pub(crate) kind: CallKind,
     pub(crate) runs_on: RunsOn,
@@ -173,7 +174,7 @@ impl Exec {
             message_seq,
             key,
             name,
-            arguments,
+            arguments: Arc::new(arguments),
             args,
             kind,
             runs_on,

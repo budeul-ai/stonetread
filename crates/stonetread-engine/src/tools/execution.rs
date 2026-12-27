@@ -439,8 +439,24 @@ fn spawn_call(
     }))
 }
 
-fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
+fn running_context(
+    live: &Live,
+    exec: &Exec,
+) -> (stonetread_core::ToolContext, Arc<crate::tool_host::Binding>) {
+    // Only the tool body owns this binding. A saved context cannot inspect
+    // the call after return, panic or timeout, even before the result write.
+    let binding = Arc::new(crate::tool_host::Binding {
+        attempt: live.owned.record.attempt,
+        id: exec.key.clone(),
+        name: exec.name.clone(),
+        arguments: exec.arguments.clone(),
+        runs_on: exec.runs_on,
+        retries: exec.retries,
+        account: exec.account.clone(),
+        owner: exec.owner.clone(),
+    });
     let host: Arc<dyn ToolHost> = Arc::new(Host {
+        binding: Arc::downgrade(&binding),
         allowed_by: exec.allowed_by,
         grant: exec.grant_binding.clone(),
         port: live.owned.port.clone(),
@@ -459,12 +475,19 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         child: is_child(live) || live.invocation().is_some(),
     });
     let cx = tool_context(live, exec, exec.approved_by.clone(), Some(host));
+    (cx, binding)
+}
+
+fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
+    let (cx, binding) = running_context(live, exec);
     let args = exec.args.clone();
     match &exec.kind {
         CallKind::Server(tool) => {
             let tool = tool.clone();
             spawn_call(live, Some(exec), async move {
-                match tool.call_for_attempt(cx, args).await {
+                let result = tool.call_for_attempt(cx, args).await;
+                drop(binding);
+                match result {
                     Ok(output) if output.activity.is_some() => Ran::Activity(output),
                     Ok(output) => Ran::Content {
                         succeeded: true,
@@ -491,7 +514,9 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                 arguments: args,
             };
             spawn_call(live, Some(exec), async move {
-                match toolset.call(call, &cx).await {
+                let result = toolset.call(call, &cx).await;
+                drop(binding);
+                match result {
                     Ok(output) => Ran::Content {
                         succeeded: !output.is_error,
                         content: output.content,

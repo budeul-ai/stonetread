@@ -120,6 +120,18 @@ impl StoreReads {
         self.store.runs(query)
     }
 
+    pub(crate) fn task_journal<'a>(
+        &'a self,
+        link: &'a stonetread_core::TeamLink,
+        by: &'a Author,
+    ) -> StoreFuture<'a, Option<stonetread_core::store::TaskJournal>> {
+        self.store.task_journal(&link.thread, &link.task, by)
+    }
+
+    pub(crate) async fn ensure_visible(&self, run: &RunRecord) -> stonetread_core::Result<()> {
+        crate::visibility::ensure_run(self.store.as_ref(), run).await
+    }
+
     pub(crate) fn first_continuation<'a>(
         &'a self,
         scope: &'a ExecutionScope,
