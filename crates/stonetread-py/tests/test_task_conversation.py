@@ -6,8 +6,12 @@ from datetime import timedelta
 
 import pytest
 
-from stonetread import Agent, Collaboration, InvalidArgumentError, MemoryStore, Message, MysqlStore, Runtime
-from stonetread.testing import Pause, Reply, ScriptedProvider, Text
+from stonetread import (
+    Agent, Author, Collaboration, InvalidArgumentError, InvalidIdError, MemoryStore, Message,
+    MysqlStore, Runtime, TaskHandle, ThreadDeletedError,
+)
+from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
+from support.wait import wait_until
 
 OWNER = "user:sam"
 
@@ -16,6 +20,69 @@ def host(store: MemoryStore | MysqlStore, model: ScriptedProvider) -> Runtime:
     agent = Agent("lead", model="scripted", collaboration=Collaboration())
     return Runtime(store=store, agents=[agent], model_providers=[model], max_concurrent_runs=2,
                    flush_interval=0.002)
+
+
+async def lookup_by_request(store: MemoryStore | MysqlStore) -> None:
+    model = ScriptedProvider([
+        Call("wait_agent", {"tasks": [], "mode": "any", "timeout_ms": 60000}),
+        Text("Filed"),
+    ])
+    async with asyncio.timeout(30), host(store, model) as rt:
+        assert await rt.task_for_request("room", "request-1", OWNER) is None
+        assert await rt.tasks("room") == []
+        for thread, key, by in [("", "key", OWNER), ("room", "", OWNER), ("room", "key", "")]:
+            with pytest.raises(InvalidIdError):
+                await rt.task_for_request(thread, key, by)
+        with pytest.raises(TypeError, match="by"):
+            await rt.task_for_request("room", "request-1", None)  # type: ignore[arg-type]
+        active = await rt.start_task("room", "lead", "Wait for updates.", by=OWNER, request_id="request-1")
+
+        async def waiting() -> bool:
+            return (await active.snapshot()).status == "waiting"
+
+        await wait_until(waiting, timeout=10)
+        question = Message.user("File this note", id="note-2", author=OWNER)
+        answered = await rt.start_task_for_message("room", "lead", question, by=OWNER)
+        assert (await answered.wait()).result == "Filed"
+        published = await rt.stored_messages("room")
+
+    async with asyncio.timeout(30), host(store, model) as restored:
+        assert await restored.task_for_request("room", "missing", OWNER) is None
+        assert await restored.task_for_request("another", "request-1", OWNER) is None
+        assert await restored.task_for_request("room", "request-1", by="user:other") is None
+        a, b = await asyncio.gather(
+            restored.task_for_request("room", "request-1", Author(OWNER, "New display name")),
+            restored.task_for_request("room", request_id="note-2", by=OWNER),
+        )
+        assert isinstance(a, TaskHandle) and isinstance(b, TaskHandle)
+        assert (a.thread_id, a.id, b.id) == ("room", active.id, answered.id)
+        assert (await a.snapshot()).status == "waiting"
+        assert (await b.snapshot()).result == "Filed"
+        assert len(await restored.tasks("room")) == 2
+        assert await restored.stored_messages("room") == published
+        assert len(model.requests) == 2
+        await a.cancel()
+        assert (await a.wait()).status == "cancelled"
+        cancelled = await restored.task_for_request("room", "request-1", OWNER)
+        assert cancelled is not None and (await cancelled.snapshot()).status == "cancelled"
+        await restored.delete_thread("room")
+        for key in ("request-1", "missing"):
+            with pytest.raises(ThreadDeletedError):
+                await restored.task_for_request("room", key, OWNER)
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_lookup_by_request_memory() -> None:
+    await lookup_by_request(MemoryStore())
+
+
+@pytest.mark.asyncio
+@pytest.mark.mysql
+async def test_lookup_by_request_mysql(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await lookup_by_request(store)
 
 
 @pytest.mark.asyncio

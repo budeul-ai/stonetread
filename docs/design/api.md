@@ -49,6 +49,7 @@
 | 여러 작업의 종료 상태 확인 | `wait_tasks(&thread, [&a, &b], &user)` | `wait_tasks(thread, [a, b], by=user)` |
 | 모두 성공한 뒤 다음 질문 접수 | `run(request.wait_for([&a, &b]))` | `run(thread, key, messages=[message], requested_by=user, wait_for=[a, b])` |
 | 기존 작업 열기 | `task_handle(&thread, task_id)` | `task_handle(thread, task_id)` |
+| 원 요청 ID로 최초 작업만 조회 | `task_for_request(&thread, request_id, &by)` | `task_for_request(thread, request_id, by)` |
 | 진행 중인 작업에 지시 추가 | `task.steer(&user, message_id, text)` | `task.steer(text, by=user, message_id=message_id)` |
 | [서버가 확인한 외부 알림 전달](collaboration.md#task-inputs) | `task.deliver_event(&user, TaskEvent::new(source, event_id, reference)?)` | `task.deliver_event(by=user, source=source, event_id=event_id, reference=reference)` |
 | 지시·알림 수신 기록 조회 | `task.input_receipt(&user, TaskInputKey::steer(id))` 또는 `TaskInputKey::event(source, event_id)` | `task.input_receipt(by=user, message_id=id)` 또는 `task.input_receipt(by=user, source=source, event_id=event_id)` |
