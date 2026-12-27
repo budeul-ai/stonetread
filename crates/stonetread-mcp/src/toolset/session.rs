@@ -374,7 +374,7 @@ async fn receive(mut response: Response, id: &RequestId) -> Result<Answer, Failu
 }
 
 fn decode(bytes: &[u8], id: &RequestId) -> Result<Option<Answer>, Failure> {
-    let message: ServerJsonRpcMessage = serde_json::from_slice(bytes).map_err(|_| unreadable())?;
+    let message: ServerJsonRpcMessage = crate::wire::decode(bytes).ok_or_else(unreadable)?;
     match message {
         ServerJsonRpcMessage::Response(reply) if &reply.id == id => {
             Ok(Some(Answer::Result(Box::new(reply.result))))

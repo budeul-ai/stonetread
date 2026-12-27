@@ -86,6 +86,7 @@ mod outcome;
 mod registry;
 mod render;
 mod toolset;
+mod wire;
 
 pub use config::McpToolsetConfig;
 pub use connect::ProtocolRevision;

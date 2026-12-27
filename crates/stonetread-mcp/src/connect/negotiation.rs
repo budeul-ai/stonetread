@@ -166,10 +166,7 @@ async fn receive(request: RequestBuilder) -> Result<(StatusCode, Reply), Error> 
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((
-        status,
-        serde_json::from_slice(&bytes).map_err(|_| invalid())?,
-    ))
+    Ok((status, crate::wire::decode(&bytes).ok_or_else(invalid)?))
 }
 
 async fn sse(response: Response) -> Result<Reply, Error> {
@@ -189,7 +186,7 @@ async fn sse(response: Response) -> Result<Reply, Error> {
         if event.event.as_deref().is_some_and(|name| name != "message") {
             return Err(invalid());
         }
-        return serde_json::from_str(&data).map_err(|_| invalid());
+        return crate::wire::decode(data.as_bytes()).ok_or_else(invalid);
     }
     Err(invalid())
 }

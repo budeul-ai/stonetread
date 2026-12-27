@@ -731,11 +731,18 @@ impl McpToolset {
                 "the tool server did not answer within {} seconds",
                 timeout.as_secs_f32()
             ))),
-            // An SSE answer whose event was over the limit: rmcp ends the stream as if it closed
-            // early, and the call ran.
-            Err(ServiceError::TransportClosed) if conn.oversized.take(&id) => Ok(Answer::TooLarge),
             // After the send step: the answer was lost with its stream or its client.
             Err(ServiceError::TransportClosed) => {
+                // rmcp also closes the stream on rejected events. A listing did
+                // answer in this case, so a stale list cannot stand in for it.
+                match conn.issues.take(&id) {
+                    Some(connect::EventIssue::TooLarge) => return Ok(Answer::TooLarge),
+                    Some(connect::EventIssue::Invalid) if step == Step::Other => {
+                        conn.posts.close();
+                        return Err(Failure::NotSent(UNREADABLE_LIST.into()));
+                    }
+                    _ => {}
+                }
                 conn.posts.close();
                 Err(Failure::Unknown(
                     "the connection to the tool server closed before its answer".into(),

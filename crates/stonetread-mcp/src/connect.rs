@@ -70,21 +70,73 @@ impl Default for Transport {
     }
 }
 
-/// The requests whose SSE answer had an event over rmcp's 16 MiB limit. rmcp ends
-/// such a stream as if it had closed early; the call ran, and its result cannot be read.
-#[derive(Clone, Default)]
-pub(crate) struct Oversized(Arc<Mutex<HashSet<RequestId>>>);
+/// rmcp reports an unreadable response stream as an early close. Retain
+/// the reason for this POST only. A rejected listing must not be mistaken
+/// for a missing answer and replaced with a stale tool list.
+#[derive(Clone, Copy)]
+pub(crate) enum EventIssue {
+    TooLarge,
+    Invalid,
+}
 
-impl Oversized {
-    fn mark(&self, id: RequestId) {
+#[derive(Clone, Default)]
+pub(crate) struct EventIssues(Arc<Mutex<HashMap<RequestId, EventIssue>>>);
+
+impl EventIssues {
+    // rmcp returns a typed message for JSON bodies, but exposes the original
+    // SSE data. Check it before either the startup or the request decoder.
+    fn watch(
+        &self,
+        response: StreamableHttpPostResponse,
+        id: Option<RequestId>,
+        startup: bool,
+    ) -> StreamableHttpPostResponse {
+        let StreamableHttpPostResponse::Sse(stream, session) = response else {
+            return response;
+        };
+        let issues = self.clone();
+        let watched = stream.map(move |frame| {
+            if !startup
+                && let (Some(id), Err(error)) = (&id, &frame)
+                && is_event_too_large(error)
+            {
+                issues.mark(id.clone(), EventIssue::TooLarge);
+            }
+            let event = frame?;
+            // Leave control frames and non-JSON heartbeats to rmcp.
+            let message = matches!(event.event.as_deref(), None | Some("" | "message"));
+            if (startup || message)
+                && let Some(data) = event.data.as_deref().map(str::trim_start)
+                && data.starts_with(['{', '['])
+                && !crate::wire::valid(data.as_bytes())
+            {
+                if let Some(id) = &id {
+                    issues.mark(id.clone(), EventIssue::Invalid);
+                }
+                return Err(SseError::Body("unreadable MCP event".into()));
+            }
+            Ok(event)
+        });
+        StreamableHttpPostResponse::Sse(watched.boxed(), session)
+    }
+
+    fn mark(&self, id: RequestId, issue: EventIssue) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id);
+            .insert(id, issue);
     }
 
-    /// Whether the answer to `id` was over the limit; forgets it.
-    pub(crate) fn take(&self, id: &RequestId) -> bool {
+    // Only initialization can receive events before the worker is ready.
+    fn rejected_start(&self) -> bool {
+        !self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    pub(crate) fn take(&self, id: &RequestId) -> Option<EventIssue> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -101,7 +153,7 @@ const MAX_POSTS: usize = 16;
 pub(crate) struct Conn {
     pub(crate) revision: ProtocolRevision,
     pub(crate) service: RunningService<RoleClient, ClientConfig>,
-    pub(crate) oversized: Oversized,
+    pub(crate) issues: EventIssues,
     listed: Mutex<ListedTools>,
     pub(crate) posts: tokio::sync::Semaphore,
 }
@@ -158,7 +210,7 @@ pub(crate) struct Target<'a> {
 }
 
 impl Target<'_> {
-    fn transport(&self, oversized: &Oversized) -> StreamableHttpClientTransport<Backend> {
+    fn transport(&self, issues: &EventIssues) -> StreamableHttpClientTransport<Backend> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(self.url)
             .custom_headers(self.headers.clone())
             .max_concurrent_requests(MAX_POSTS);
@@ -173,7 +225,7 @@ impl Target<'_> {
                 .then(|| Arc::new(AtomicBool::new(false))),
             started: (!self.retry_calls).then(|| Arc::new(AtomicBool::new(false))),
             http: self.http.clone(),
-            oversized: oversized.clone(),
+            issues: issues.clone(),
         };
         StreamableHttpClientTransport::with_client(backend, config)
     }
@@ -207,12 +259,18 @@ pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
             preferred_versions: vec![version.clone()],
         },
     };
-    let oversized = Oversized::default();
+    let issues = EventIssues::default();
     let service = client_config(target.client_info)
         .with_protocol_version(version.clone())
-        .serve_with_lifecycle(target.transport(&oversized), lifecycle)
+        .serve_with_lifecycle(target.transport(&issues), lifecycle)
         .await
-        .map_err(|error| sort_start(&error, version.as_str()))?;
+        .map_err(|error| {
+            if issues.rejected_start() {
+                Failure::NotSent("the tool server returned invalid discovery data".into())
+            } else {
+                sort_start(&error, version.as_str())
+            }
+        })?;
     let info = service
         .peer()
         .peer_info()
@@ -238,13 +296,13 @@ pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
     Ok(Conn {
         revision,
         service,
-        oversized,
+        issues,
         listed: Mutex::default(),
         posts: tokio::sync::Semaphore::new(MAX_POSTS),
     })
 }
 
-/// Watches POST response streams for oversized events. The tools transport is stateless.
+/// Checks POST response streams and records unusable events. The tools transport is stateless.
 #[derive(Clone)]
 pub(crate) struct Backend {
     // An Auto probe must identify a legacy peer before the one permitted initialize.
@@ -252,7 +310,7 @@ pub(crate) struct Backend {
     // rmcp can repeat discovery on a version error even with one preferred revision.
     started: Option<Arc<AtomicBool>>,
     http: reqwest::Client,
-    oversized: Oversized,
+    issues: EventIssues,
 }
 
 /// rmcp 3.15.0's error for an SSE event over its limit is private (`BoundedSseStreamError::
@@ -381,6 +439,7 @@ impl StreamableHttpClient for Backend {
                 INVALID_INITIALIZE.into(),
             ));
         }
+        let answer = self.issues.watch(answer, id, startup);
         if initializing || discovering {
             // Decode the initial SSE response before the worker can log a parser diagnostic.
             let (message, session) = answer.expect_initialized().await.map_err(startup_error)?;
@@ -396,20 +455,7 @@ impl StreamableHttpClient for Backend {
             }
             return Ok(StreamableHttpPostResponse::Json(message, session));
         }
-        Ok(match (answer, id) {
-            (StreamableHttpPostResponse::Sse(stream, session), Some(id)) => {
-                let oversized = self.oversized.clone();
-                let watched = stream.inspect(move |event| {
-                    if let Err(error) = event
-                        && is_event_too_large(error)
-                    {
-                        oversized.mark(id.clone());
-                    }
-                });
-                StreamableHttpPostResponse::Sse(watched.boxed(), session)
-            }
-            (answer, _) => answer,
-        })
+        Ok(answer)
     }
 
     fn delete_session(
