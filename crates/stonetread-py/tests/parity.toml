@@ -743,6 +743,18 @@ python = "crates/stonetread-py/tests/test_respond.py::test_respond_replay_reads_
 rust = "crates/stonetread/tests/respond.rs::a_request_with_nothing_new_starts_no_run_and_still_gets_a_stream"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_usage_and_admission.py::test_tracked_admission_retries_the_same_skills_and_returns_the_reserved_run"
+rust = "crates/stonetread/tests/respond.rs::accept_agui_records_options_and_replays_on_both_streams"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_usage_and_admission.py::test_tracked_admission_mysql"
+rust = "crates/stonetread/tests/respond.rs::accept_agui_records_options_and_replays_on_both_streams"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_respond.py::test_respond_with_tracks_a_cursor_request_across_disconnect"
+rust = "crates/stonetread/tests/respond.rs::accept_agui_records_options_and_replays_on_both_streams"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_respond.py::test_respond_run_replays_only_the_requested_unversioned_post"
 rust = "crates/stonetread/tests/sdk_response.rs::replay_after_pruning_restores_only_the_requested_runs_material"
 
@@ -1246,6 +1258,10 @@ rust = "crates/stonetread/tests/task_watch.rs::owner_progress_reconnect_and_dele
 python = "crates/stonetread-py/tests/test_subagents.py::test_cancelling_task_watch_closes_only_the_generator"
 why = "Cancelling an asyncio read closes the Python generator and leaves the underlying task running."
 
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_a_pending_task_watch_does_not_keep_the_runtime_alive"
+rust = "crates/stonetread/tests/task_watch.rs::a_pending_watch_does_not_keep_the_runtime_alive"
+
 [[python_only]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_runtime_forwards_every_native_setting"
 why = "Checks that every Python constructor keyword reaches the native builder except Python signal handling."
@@ -1421,6 +1437,10 @@ why = "Reconstruct a Rust interrupt and the default approval policy from Python 
 [[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_delegated_approval_resume_and_visibility_replay"
 rust = "crates/stonetread/tests/respond_subagents/approvals.rs::delegated_approval_resume_and_visibility_replay"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_respond_with_keeps_the_requesters_history_out_of_the_approval_receipt"
+rust = "crates/stonetread/tests/respond_subagents/approvals.rs::approver_without_requester_history"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_another_requester_only_gets_an_ack"

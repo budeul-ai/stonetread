@@ -126,6 +126,56 @@ async def test_aclose_ends_an_active_watch_read() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["close", "shutdown", "deleted"])
+async def test_cancelled_waiter_does_not_report_the_stream_outcome_to_the_loop(
+    monkeypatch: pytest.MonkeyPatch, end: str,
+) -> None:
+    waiter: asyncio.Task[Any]
+    loop = asyncio.get_running_loop()
+    errors: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: errors.append(context))
+    try:
+        async with runtime() as rt, asyncio.timeout(5):
+            if end == "deleted":
+                await rt.append("thread", [Message.user("hello")])
+                await rt.delete_thread("thread")
+                delivery = Delivery(monkeypatch, lambda value: isinstance(value, ThreadDeletedError))
+                stream = rt.sse("thread")
+                waiter = asyncio.create_task(stream.open())
+                await delivery.arrived.wait()
+            else:
+                watch = await rt.watch([]).open()
+                delivery = Delivery(monkeypatch, lambda value: isinstance(value, (ShutDownError, StopAsyncIteration)))
+                waiter = asyncio.create_task(anext(watch))
+            await asyncio.sleep(0)
+            assert not waiter.done()
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            if end == "shutdown":
+                await rt.shutdown()
+            elif end == "close":
+                await watch.aclose()
+            await delivery.arrived.wait()
+            delivery.send()
+            await asyncio.sleep(0)
+            if end == "deleted":
+                with pytest.raises(ThreadDeletedError):
+                    await stream.open()
+                await stream.aclose()
+            else:
+                if end == "shutdown":
+                    with pytest.raises(ShutDownError):
+                        await anext(watch)
+                with pytest.raises(StopAsyncIteration):
+                    await anext(watch)
+            assert errors == []
+    finally:
+        loop.set_exception_handler(previous)
+
+
+@pytest.mark.asyncio
 async def test_dropping_an_eager_stream_does_not_leave_an_unhandled_open_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

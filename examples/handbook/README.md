@@ -34,6 +34,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `reading-room` | [지도 열람실](src/bin/reading-room.rs)에서 한 판본의 열람만 허용한다. `ToolContext::recheck_grant()`로 스캔 전 철회와 스캔 뒤 공개 전 철회를 구분한다. |
 | `observatory` | [천문관 시간표](src/bin/observatory.rs)를 `Agent::builder(...).toolset(...)`으로 조회한다. 두 사용자의 세션 격리와 승인·거절·철회, 401·404 후 재전송 방지와 세션 정리를 확인한다. |
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |
+| [`trail-notice`](python/trail-notice.py) | Python으로 산책로 안내 문구를 요청한다. 연결이 끊긴 뒤 같은 Skill과 요청 ID로 대화 기록을 읽고 모델이 한 번만 호출됐는지 확인한다. 외부 계정 없이 실행한다. |
 | `reference-approval-http` | [Python API 레퍼런스](../../docs/design/python-api.html)의 승인 요청을 두 번째 터미널에서 보낸다. |
 
 ## 동적으로 Agent 등록하기 <a id="agents"></a>

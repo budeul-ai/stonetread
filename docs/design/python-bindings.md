@@ -41,6 +41,8 @@ Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행�
 
 여러 루트 Task의 실행 순서는 [`TaskGraph`](task-and-run.md#task-graph)로 계산한다. `watch_tasks`로 받은 현재 상태를 각 노드의 `TaskObservation`에 넣고 `graph.plan(observations, max_active=2)`를 호출한다. 시작과 중단은 앱이 기존 Runtime API로 수행한다.
 
+`watch_tasks()`의 읽기를 취소하면 해당 generator가 닫히고 Task는 계속 실행된다. 다시 구독하면 현재 목록부터 받는다. 구독이 열린 상태에서 Runtime이 종료되면 대기 중인 읽기에 `ShutDownError`가 전달된다.
+
 앱이 확인한 알림은 `await task.deliver_event(by=owner, source="reports", event_id="e1", reference="r1")`로 보낸다. [입력 기록](collaboration.md#task-inputs)은 `await task.input_receipt(by=owner, source="reports", event_id="e1")`로 조회한다. 사용자가 `steer`로 보낸 지시는 출처와 사건 ID 대신 `message_id`를 지정한다. 같은 인자로 `await task.input_observation(...)`을 호출하면 수신 기록과 그 실행의 `run_status`, `has_output`을 함께 받는다. 후속 실행의 응답은 포함하지 않는다.
 
 `runtime.subscribe_task(thread, task_id, by=owner, after=cursor)`는 [한 작업의 비공개 기록](collaboration.md#task-events)을 읽는 `Stream[Frame]`을 반환한다. 처음에는 `after`를 생략한다. 대화 구독과 달리 현재 상태를 재구성하지 않는다. `await stream.open()`에서 잘못된 작업이나 보존 범위를 벗어난 커서가 확인되면 `InvalidArgumentError`가 발생한다. 읽기 취소 후 같은 스트림에서 다음 프레임을 받을 수 있다. 더 읽지 않을 때는 `await stream.aclose()`로 닫는다.
@@ -85,9 +87,21 @@ async def events(thread: str, request: Request, after: int | None = None) -> Str
 
 `await runtime.respond_run(...)`은 요청 하나, `respond_thread(...)`는 대화 전체의 `ResponseStream`을 반환한다. `respond(...)`의 [자동 선택 기준](../components/streaming.mdx)은 Rust와 같다. 호출한 loop에서 스트림을 읽거나 SSE로 변환하고 닫는다. [HTTP 서버에 붙이기](../examples/server.md) · [원자적 접수](runtime.md#respond의-입력-접수와-run-예약)
 
+Skill, 출력 속도, 선행 Run을 지정하면서 구독을 열려면 `respond_with()`에 `AguiRunOptions`를 전달한다. 이미 구독이 열려 있으면 같은 옵션으로 `accept_agui_with()`를 호출해 실행 ID 목록만 받을 수 있다.
+
+```python
+from stonetread import AguiRunOptions
+
+options = AguiRunOptions(skills=["notice"])
+stream = await runtime.respond_with(thread, "guide", request, by=author, after=cursor, options=options)
+```
+
+AG-UI 1.0에서 `cursor=None`이면 요청별 응답을 받는다. 대화 전체를 처음부터 읽으려면 `0`, 이어받으려면 마지막으로 적용한 대화 이벤트의 `seq`를 보낸다. 어느 경우에도 경로와 본문의 `threadId`가 일치해야 한다. 재시도에서는 작성자, `runId`, 입력과 옵션을 유지한다. [산책로 안내판 재접속 예제](../../examples/handbook/python/trail-notice.py)
+
 ## 콜백과 수명
 
 - 비동기 콜백은 Runtime을 시작한 event loop에서 실행된다. 일반 `def` 콜백은 바인딩의 daemon worker에서 실행된다. 동기 tool 또는 toolset gate는 즉시 결과를 반환한다. 콜백은 `Runtime.start()`에서 복사해 둔 `ContextVar` 문맥에서 실행된다.
+- 실행 중인 `def` 콜백은 대기를 취소해도 끝까지 실행될 수 있다. 취소 후 반환한 새 coroutine은 실행하지 않고 닫는다.
 - Runtime은 `async with Runtime(...)`이나 `await runtime.shutdown()`으로 종료한다. 종료 요청이 여럿이어도 하나의 정리 작업에 합류하며, 그 작업은 대기자의 취소와 독립적으로 진행된다. 정리가 끝나면 소유한 콜백과 앱 데이터 참조를 놓는다. 완료된 run의 결과는 종료 뒤에도 읽을 수 있다. 도구 클로저가 Runtime을 직접 참조하는 앱은 명시적으로 종료해 순환 참조를 해제한다.
 - 신호 처리를 켠 Runtime은 SIGTERM과 SIGINT에 종료를 시작한다. `uvicorn` 같은 ASGI 서버와 함께 쓰는 예제는 [HTTP 서버 가이드](../examples/server.md)에 있다. 프로세스를 fork하는 서버는 부모에서 StoneTread의 Tokio runtime을 처음 사용하기 전에 fork하고, 각 자식에서 Runtime을 시작한다. 초기화 이후 fork했다면 자식에서 실행을 시도할 때 `RuntimeError`가 발생한다.
 - free-threaded CPython에서는 동기 도구가 worker thread 여럿에서 실행될 수 있다. `ctx.data`로 공유하는 변경 가능한 앱 상태는 앱이 동시 접근을 조정한다. PyO3 모듈을 불러와도 기본 설정의 free-threaded CPython은 GIL을 켜지 않는다. [바인딩 모듈](../../crates/stonetread-py/src/lib.rs)

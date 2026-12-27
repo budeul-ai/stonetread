@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -10,7 +12,7 @@ import pytest
 from stonetread import (
     Agent, Collaboration, FinishedRun, InvalidArgumentError, InvalidIdError, MemoryStore, Message, MysqlStore,
     RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskInputObservation, TaskInputReceipt, TaskSnapshot, TeamLink, ThreadDeletedError,
-    ToolContext, tool,
+    ShutDownError, ToolContext, tool,
 )
 from support.wait import wait_until
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, observers_delivered
@@ -308,6 +310,37 @@ async def test_task_watch_checks_owner_and_reports_deletion_once() -> None:
             await anext(updates)
         with pytest.raises(ThreadDeletedError):
             await anext(rt.watch_tasks("room", by="user:sam"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_a_pending_task_watch_does_not_keep_the_runtime_alive(shutdown: bool) -> None:
+    rt = Runtime(
+        store=MemoryStore(), model_providers=[ScriptedProvider()], handle_signals=False,
+        agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
+    )
+    await rt.start()
+    updates = rt.watch_tasks("room", by="user:sam")
+    assert await anext(updates) == []
+    reader = asyncio.create_task(anext(updates))
+    await asyncio.sleep(0)
+    assert not reader.done()
+    if shutdown:
+        await rt.shutdown()
+    owner = weakref.ref(rt)
+    del rt
+    gc.collect()
+    try:
+        assert owner() is None
+        with pytest.raises(ShutDownError):
+            await asyncio.wait_for(reader, 5)
+        with pytest.raises(StopAsyncIteration):
+            await anext(updates)
+    finally:
+        if remaining := owner():
+            await remaining.shutdown()
+        await asyncio.gather(reader, return_exceptions=True)
+        await updates.aclose()
 
 
 @pytest.mark.asyncio

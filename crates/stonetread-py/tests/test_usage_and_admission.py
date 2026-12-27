@@ -17,8 +17,7 @@ from stonetread import (
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 
 
-@pytest.mark.asyncio
-async def test_tracked_admission_retries_the_same_skills_and_returns_the_reserved_run() -> None:
+async def tracked_admission(store: MemoryStore | MysqlStore) -> None:
     model = ScriptedProvider([Text("Summary.")])
     agent = Agent("lead", model="scripted", skills=[Skill("brief", "Summarize.", "Always cite the ledger.")])
     request: dict[str, Any] = {
@@ -35,7 +34,7 @@ async def test_tracked_admission_retries_the_same_skills_and_returns_the_reserve
     with pytest.raises(TypeError, match="skills"):
         AguiRunOptions(skills="brief")
     async with asyncio.timeout(10), Runtime(
-        store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.002,
+        store=store, model_providers=[model], agents=[agent], flush_interval=0.002,
     ) as rt:
         with pytest.raises(InvalidArgumentError):
             await rt.accept_agui_with("other", "lead", request, by=owner, options=options)
@@ -48,12 +47,35 @@ async def test_tracked_admission_retries_the_same_skills_and_returns_the_reserve
             assert await rt.accept_agui_with("t", "lead", body, by=owner, options=options) == ids
         result = await (await rt.run_handle("t", ids[0])).wait()
         assert result.text == "Summary."
+        for after, body in ((None, json.dumps(request)), (0, json.dumps(request).encode())):
+            stream = await rt.respond_with("t", "lead", body, by=owner, after=after, options=options)
+            frames = [frame async for frame in stream]
+            assert frames[-1].event["type"] == "RUN_FINISHED"
+            assert frames[-1].event["runId"] == ids[0]
+            assert (frames[-1].seq is None) == (after is None)
+            assert "".join(f.event.get("delta", "") for f in frames) == result.text
+            with pytest.raises(InvalidArgumentError):
+                await rt.respond_with("t", "lead", request, by=owner, after=after)
+        assert len(model.requests) == 1
         assert model.requests[0].instructions.count("Always cite the ledger.") == 1
         assert "pick_date" in model.requests[0].tool_names
         with pytest.raises(InvalidArgumentError):
             await rt.accept_agui_with("t", "lead", request, by=owner)
         assert len(await rt.stored_messages("t")) == 2
     model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_tracked_admission_retries_the_same_skills_and_returns_the_reserved_run() -> None:
+    await tracked_admission(MemoryStore())
+
+
+@pytest.mark.mysql
+@pytest.mark.asyncio
+async def test_tracked_admission_mysql(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await tracked_admission(store)
 
 
 def total(usages: list[Usage]) -> Usage:
