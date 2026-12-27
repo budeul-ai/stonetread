@@ -56,7 +56,21 @@ impl ToolsetSnapshot {
     #[doc(hidden)]
     #[must_use]
     pub fn forbids_unknown_retry(&self, name: &str) -> bool {
-        self.tools.iter().any(|t| t.name() == name && t.no_retry)
+        self.tools
+            .iter()
+            .any(|t| t.name() == name && (t.no_retry || t.observe_only))
+    }
+
+    /// Both policies must be present on a current host listing.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn observes_unknown(&self, name: &str) -> bool {
+        !self.stale
+            && !self.unavailable
+            && self
+                .tools
+                .iter()
+                .any(|t| t.name() == name && t.no_retry && t.observe_only)
     }
 }
 
@@ -65,14 +79,17 @@ pub(super) trait Member {
     fn no_retry(&self) -> bool {
         false
     }
-    fn restore(self, effect: ToolEffect, no_retry: bool) -> Self;
+    fn observe_only(&self) -> bool {
+        false
+    }
+    fn restore(self, effect: ToolEffect, no_retry: bool, observe_only: bool) -> Self;
 }
 
 impl Member for ToolSpec {
     fn effect(&self) -> ToolEffect {
         self.host_effect
     }
-    fn restore(mut self, effect: ToolEffect, _no_retry: bool) -> Self {
+    fn restore(mut self, effect: ToolEffect, _no_retry: bool, _observe_only: bool) -> Self {
         self.host_effect = effect;
         self
     }
@@ -85,8 +102,12 @@ impl Member for ToolsetTool {
     fn no_retry(&self) -> bool {
         self.no_retry
     }
-    fn restore(mut self, effect: ToolEffect, no_retry: bool) -> Self {
+    fn observe_only(&self) -> bool {
+        self.observe_only
+    }
+    fn restore(mut self, effect: ToolEffect, no_retry: bool, observe_only: bool) -> Self {
         self.no_retry = no_retry;
+        self.observe_only = observe_only;
         ToolsetTool::effect(self, effect)
     }
 }
@@ -97,6 +118,8 @@ struct Entry<T> {
     effect: Option<ToolEffect>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     no_retry: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observe_only: bool,
     #[serde(flatten)]
     tool: T,
 }
@@ -110,6 +133,7 @@ pub(super) fn serialize<T: Member + Serialize, S: Serializer>(
         Entry {
             effect: (effect != ToolEffect::Unknown).then_some(effect),
             no_retry: tool.no_retry(),
+            observe_only: tool.observe_only(),
             tool,
         }
     }))
@@ -121,9 +145,11 @@ pub(super) fn deserialize<'de, T: Member + Deserialize<'de>, D: Deserializer<'de
     Ok(Vec::<Entry<T>>::deserialize(de)?
         .into_iter()
         .map(|entry| {
-            entry
-                .tool
-                .restore(entry.effect.unwrap_or_default(), entry.no_retry)
+            entry.tool.restore(
+                entry.effect.unwrap_or_default(),
+                entry.no_retry,
+                entry.observe_only,
+            )
         })
         .collect())
 }

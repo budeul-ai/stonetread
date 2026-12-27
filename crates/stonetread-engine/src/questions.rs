@@ -347,6 +347,7 @@ impl Questions {
         {
             return Err(not_allowed(question, Some(by)));
         }
+        question.check_observation_answer(answer)?;
         let allowed = match &self.may_answer {
             Some(may_answer) => {
                 let check = hook_allows(may_answer.as_ref(), question, answer, by);

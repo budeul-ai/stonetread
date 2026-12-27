@@ -5,11 +5,14 @@ use stonetread::model::{ChatMessage, ModelError, ModelProvider, ModelRequest, Mo
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 use stonetread::time::UtcDateTime;
-use stonetread::{RetryTarget, ToolCallStatus, ToolObservation};
+use stonetread::{
+    RetryTarget, ToolCallStatus, ToolObservation, Toolset, ToolsetCall, ToolsetCallError,
+    ToolsetListing, ToolsetOutput, ToolsetTool,
+};
 
 const LOAN: &str = "L-17";
 const FOLIO: &str = "F-18";
-const TOOL: &str = "return_folio";
+const TOOL: &str = "desk__return_folio";
 
 struct Entry {
     origin: CallOrigin,
@@ -27,50 +30,96 @@ struct Desk {
     register: Arc<Mutex<Vec<Entry>>>,
 }
 
-impl Desk {
-    fn tool(&self) -> Tool {
-        let desk = self.clone();
-        Tool::builder(TOOL)
-            .description("Record the return of one loaned folio")
-            .input_schema(json!({
-                "type":"object",
-                "properties":{"loan":{"type":"string"},"folio":{"type":"string"}},
-                "required":["loan","folio"],"additionalProperties":false
-            }))
-            .effect(ToolEffect::ExternalChange)
-            .function(move |cx, args| {
-                let desk = desk.clone();
-                async move {
-                    if cx.is_cancelled()
-                        || cx.requested_by() != Some(&desk.librarian)
-                        || cx.approved_by() != Some(&desk.librarian)
-                        || args != json!({"loan":LOAN,"folio":FOLIO})
-                    {
-                        return Err(ToolError::new("Check the librarian and the loan"));
-                    }
-                    let mut register = desk.register.lock().expect("register");
-                    let receipt = format!("R-{}", register.len() + 1);
-                    register.push(Entry {
-                        origin: cx.origin().clone(),
-                        call: cx.tool_call_id().clone(),
-                        owner: desk.librarian,
-                        arguments: args,
-                        received_at: UtcDateTime::now(),
-                        receipt,
-                    });
-                    Err::<String, _>(ToolError::unknown("Return desk disconnected"))
-                }
-            })
-            .approval()
+impl Toolset for Desk {
+    fn name(&self) -> &'static str {
+        "desk"
     }
 
+    fn account_owner(&self) -> Option<&Author> {
+        Some(&self.librarian)
+    }
+
+    fn account(&self) -> Option<&'static str> {
+        Some("circulation")
+    }
+
+    fn allows_unknown_retry(&self) -> bool {
+        false
+    }
+
+    fn list_tools<'a>(
+        &'a self,
+        _: &'a RunStart,
+    ) -> BoxFuture<'a, Result<ToolsetListing, ToolsetCallError>> {
+        Box::pin(async {
+            let tool = ToolsetTool::builder("return_folio")
+                .description("Record the return of one loaned folio")
+                .input_schema(json!({
+                    "type":"object",
+                    "properties":{"loan":{"type":"string"},"folio":{"type":"string"}},
+                    "required":["loan","folio"],"additionalProperties":false
+                }))
+                .effect(ToolEffect::ExternalChange)
+                .observe_only_on_unknown()
+                .build();
+            Ok(ToolsetListing::new([tool]))
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        call: ToolsetCall,
+        cx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<ToolsetOutput, ToolsetCallError>> {
+        Box::pin(async move {
+            let args = call.arguments;
+            if call.tool != "return_folio"
+                || cx.requested_by() != Some(&self.librarian)
+                || cx.approved_by() != Some(&self.librarian)
+                || args != json!({"loan":LOAN,"folio":FOLIO})
+            {
+                return Err(ToolsetCallError::NotSent(
+                    "Check the librarian and loan".into(),
+                ));
+            }
+            // A model can propose the action again under a fresh call ID.
+            // Here the same loan and folio identify the same business event.
+            let attempt = cx
+                .inspect_attempt(TOOL, &args)
+                .await
+                .map_err(|_| ToolsetCallError::NotSent("Cannot verify this attempt".into()))?;
+            if attempt.prior_unknown {
+                return Err(ToolsetCallError::NotSent("Check the register first".into()));
+            }
+            if attempt.admission.retries != 0 || cx.is_cancelled() {
+                return Err(ToolsetCallError::NotSent("Return stopped".into()));
+            }
+            let mut register = self.register.lock().expect("register");
+            let receipt = format!("R-{}", register.len() + 1);
+            register.push(Entry {
+                origin: cx.origin().clone(),
+                call: cx.tool_call_id().clone(),
+                owner: self.librarian.clone(),
+                arguments: args,
+                received_at: UtcDateTime::now(),
+                receipt,
+            });
+            Err(ToolsetCallError::Unknown("Return desk disconnected".into()))
+        })
+    }
+}
+
+impl Desk {
     // Only the trusted host reads the register. A partial or ambiguous match
     // leaves the decision open for a person to investigate.
     fn check(&self, by: &Author, target: &RetryTarget) -> Option<ToolObservation> {
         let approved = &target.approval;
         if by != &self.librarian
             || target.approved_by != *by
+            || !target.retry.is_observation_only()
             || approved.tool.as_deref() != Some(TOOL)
+            || approved.account.as_deref() != self.account()
+            || approved.account_owner.as_ref() != Some(by)
         {
             return None;
         }
@@ -133,16 +182,21 @@ impl ModelProvider for LocalModel {
     }
 }
 
-async fn open(store: MemoryStore, desk: &Desk) -> stonetread::Result<Runtime> {
+async fn open(
+    store: MemoryStore,
+    desk: &Desk,
+    model: impl ModelProvider + 'static,
+) -> stonetread::Result<Runtime> {
+    let model_name = model.name().to_owned();
     Runtime::builder()
         .store(store)
-        .model_provider(LocalModel)
+        .model_provider(model)
         .delegated_approvals(true)
         .agent(
             Agent::builder("desk")
-                .model("local")
+                .model(model_name)
                 .collaboration(Collaboration::new())
-                .tool(desk.tool())
+                .toolset(desk.clone())
                 .build()?,
         )
         .build()
@@ -158,7 +212,7 @@ async fn main() -> stonetread::Result<()> {
     };
     let store = MemoryStore::new();
     let thread = ThreadId::generate();
-    let first = open(store.clone(), &desk).await?;
+    let first = open(store.clone(), &desk, LocalModel).await?;
     let task = first
         .start_task(
             &thread,
@@ -180,19 +234,24 @@ async fn main() -> stonetread::Result<()> {
     let retry = task
         .wait_for_questions(&owner)
         .await?
-        .expect("retry")
+        .expect("waiting for the register")
         .remove(0);
-    assert_eq!(retry.kind, QuestionKind::Retry);
+    assert!(retry.is_observation_only());
     assert_eq!(task.snapshot().await?.status, TaskStatus::WaitingInput);
     let id = task.id().to_owned();
     first.shutdown().await;
     drop((first, task));
 
-    let next = open(store, &desk).await?;
+    let next = open(store, &desk, LocalModel).await?;
     let task = next.task_handle(&thread, &id).await?;
     assert_eq!(
         next.questions_for(&thread, &owner).await?,
         std::slice::from_ref(&retry)
+    );
+    assert!(
+        next.answer(&thread, [Answer::approve(&retry.id)], &owner)
+            .await
+            .is_err()
     );
     let target = task
         .retry_target(&owner, &retry)
@@ -205,6 +264,8 @@ async fn main() -> stonetread::Result<()> {
             "Check the register manually. No second return was sent.",
         ));
     };
+    assert!(task.reconcile_retry(&owner, &target, &current).await?);
+    // An uncertain submission can be repeated with exactly the same observation.
     assert!(task.reconcile_retry(&owner, &target, &current).await?);
     let done = task.wait().await?;
     assert_eq!(done.status, TaskStatus::Completed);
@@ -234,5 +295,63 @@ async fn main() -> stonetread::Result<()> {
     assert!(row.content.contains("R-1"));
     println!("{}", row.content);
     next.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_call_id_cannot_return_the_same_loan_twice() -> stonetread::Result<()> {
+    let owner = Author::user("librarian");
+    let desk = Desk {
+        librarian: owner.clone(),
+        register: Arc::default(),
+    };
+    let thread = ThreadId::generate();
+    let args = json!({"loan":LOAN,"folio":FOLIO});
+    let model = ScriptedProvider::new()
+        .then_call(TOOL, args.clone())
+        .then_call(TOOL, args)
+        .then_text("Checked the register. No second return was sent.");
+    let rt = open(MemoryStore::new(), &desk, model.clone()).await?;
+    let task = rt
+        .start_task(&thread, "desk", &owner, "repeat", "Return the folio")
+        .await?;
+    let approval = task
+        .wait_for_questions(&owner)
+        .await?
+        .expect("approval")
+        .remove(0);
+    rt.answer(&thread, [Answer::approve(&approval.id)], &owner)
+        .await?;
+    let wait = task
+        .wait_for_questions(&owner)
+        .await?
+        .expect("observation")
+        .remove(0);
+    let target = task.retry_target(&owner, &wait).await?.expect("target");
+    let check = desk.check(&owner, &target).expect("register");
+    assert!(task.reconcile_retry(&owner, &target, &check).await?);
+
+    // A fresh proposal could pass the normal approval gate. The host checks
+    // for a previous unknown attempt before making any external change.
+    let other = task
+        .wait_for_questions(&owner)
+        .await?
+        .expect("new proposal")
+        .remove(0);
+    assert_eq!(other.kind, QuestionKind::Approval);
+    assert_ne!(other.tool_call_id, approval.tool_call_id);
+    rt.answer(&thread, [Answer::approve(&other.id)], &owner)
+        .await?;
+    assert_eq!(task.wait().await?.status, TaskStatus::Completed);
+    let calls = task.tool_outcomes(&owner).await?;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].status, ToolCallStatus::Unknown);
+    assert_eq!(calls[1].status, ToolCallStatus::Failed);
+    assert!(model.requests().last().is_some_and(|r| matches!(
+        r.messages().last(),
+        Some(ChatMessage::Tool { content, .. }) if content.contains("Check the register first")
+    )));
+    assert_eq!(desk.register.lock().expect("register").len(), 1);
+    rt.shutdown().await;
     Ok(())
 }

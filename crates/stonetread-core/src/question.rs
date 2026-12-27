@@ -36,7 +36,8 @@ pub enum QuestionKind {
     Input,
     /// A tool the client runs, waiting for its result.
     ClientTool,
-    /// Run again a call whose result is unknown?
+    /// An unknown result. Check [`PendingQuestion::is_observation_only`]
+    /// before offering to run it again.
     Retry,
     /// A `delegate_task` call parked while a sub-agent's run does its task (subagents.md). Only the
     /// engine closes it, with the child's result; it is never an interrupt.
@@ -44,6 +45,12 @@ pub enum QuestionKind {
 }
 
 impl QuestionKind {
+    // Ordinary retries have no schema. Only the engine creates retry
+    // questions. Never infer this restriction from the displayed message.
+    pub(crate) fn observation_only(self, schema: Option<&Value>) -> bool {
+        self == Self::Retry && schema.is_some_and(|s| s["properties"]["approved"]["const"] == false)
+    }
+
     /// The SQL spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -239,6 +246,21 @@ pub struct QuestionBody {
     pub subagent: Option<SubagentTask>,
 }
 
+impl QuestionBody {
+    /// Restrict this retry to a refusal or a separate, trusted host read.
+    /// Keep the restriction in the stored and client-visible answer schema.
+    #[doc(hidden)]
+    pub fn wait_for_observation(&mut self) {
+        self.message = "The original reply is unknown. Waiting for independent verification. This action cannot be sent again. Reject to stop waiting.".into();
+        self.response_schema = Some(json!({
+            "type": "object",
+            "properties": {"approved": {"const": false}, "reason": {"type": "string"}},
+            "required": ["approved"],
+            "additionalProperties": false
+        }));
+    }
+}
+
 /// What a `subagent` question keeps of the task it waits for: enough to announce the child
 /// again when the run that carries the parent on reads its result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +333,13 @@ pub struct PendingQuestion {
 }
 
 impl PendingQuestion {
+    /// This pending retry only waits for a trusted host observation.
+    /// Offer a refusal to stop waiting. Approval cannot resend the call.
+    #[must_use]
+    pub fn is_observation_only(&self) -> bool {
+        self.kind.observation_only(self.response_schema.as_ref())
+    }
+
     /// A minimal card for testing a policy. Approval and retry cards gate a call by default.
     #[must_use]
     pub fn new(id: QuestionId, kind: QuestionKind, agent: AgentKey, run_id: RunId) -> Self {
@@ -378,7 +407,7 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// Approves, this once: for an approval or a retry question.
+    /// Approves once. An observation-only retry always rejects this answer.
     pub fn approve(question_id: impl Into<QuestionId>) -> Self {
         Self::of(question_id.into(), AnswerKind::Approve)
     }

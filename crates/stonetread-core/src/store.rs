@@ -473,6 +473,26 @@ pub fn approval_withdrawn(question: &QuestionRecord, call: &ToolCallRecord) -> b
 }
 
 impl QuestionRecord {
+    /// Restriction on the stored retry, independent of the current worker's policy.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_observation_only(&self) -> bool {
+        self.kind
+            .observation_only(self.body.response_schema.as_ref())
+    }
+
+    /// Check the stored restriction before consulting an answer hook and
+    /// again under the store lock. Only a host can provide an observation.
+    #[doc(hidden)]
+    pub fn check_observation_answer(&self, answer: &Answer) -> Result<()> {
+        if self.is_observation_only() && !matches!(answer.kind, crate::AnswerKind::Reject { .. }) {
+            return Err(Error::invalid_argument(
+                "this question only permits rejection while awaiting an independent observation",
+            ));
+        }
+        Ok(())
+    }
+
     /// The question as `snapshot().pending_questions` and `may_answer` see it.
     #[must_use]
     pub fn to_pending(&self) -> PendingQuestion {
@@ -1564,7 +1584,10 @@ pub trait Store: Send + Sync + 'static {
     ///   input question (a gate's input, a blocking `ask_user`) takes `Reply` or `Reject`, and
     ///   an `Approve` on it is `INVALID_ARGUMENT`; nothing is stored either way. The question
     ///   keeps the answer in its stored form (`Answer::to_stored`, which `Answer::from_stored`
-    ///   reads back as it was given), who gave it and when.
+    ///   reads back as it was given), who gave it and when. For an observation-only
+    ///   retry, call [`QuestionRecord::check_observation_answer`] under the lock.
+    ///   Only `Reject` is valid. An approval must fail with `INVALID_ARGUMENT`
+    ///   and leave the wait open for [`Store::reconcile_retry`].
     /// - **A4.** `remember` is taken only on an `Approve` answer to an `Approval` question that
     ///   offers a key and allows the chosen scope. Any other answer carrying `remember` is refused with
     ///   `REMEMBER_NOT_OFFERED` and nothing is stored: a `Reject` or a `Reply`, an answer to

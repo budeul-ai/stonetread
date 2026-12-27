@@ -58,6 +58,20 @@ pub(crate) const APPROVAL_EXPIRED: &str =
 /// The result is unknown (permissions.md "결과를 모를 때").
 pub(crate) const RESULT_UNKNOWN: &str = "The result of this call is unknown: it was started, but no result came back. It may or may not have taken effect.";
 
+pub(crate) const OBSERVATION_EXPIRED: &str =
+    "The verification deadline passed. The original result is unknown. Do not repeat the action.";
+
+pub(crate) fn observation_declined(reason: &str) -> String {
+    let mut message = String::from(
+        "A person stopped waiting for verification. The original result is unknown. Do not repeat the action.",
+    );
+    if !reason.trim().is_empty() {
+        message.push(' ');
+        message.push_str(reason);
+    }
+    message
+}
+
 /// A fixed sentence about a call whose result is unknown, followed by what the tool said when it
 /// could not tell whether its work happened (`ToolError::unknown`). Nothing is
 /// added when it said nothing.

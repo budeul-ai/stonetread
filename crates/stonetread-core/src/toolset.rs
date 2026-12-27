@@ -27,6 +27,9 @@ pub struct ToolsetTool {
     // Only the private run snapshot may restore this host restriction.
     #[serde(skip)]
     pub(crate) no_retry: bool,
+    // Host policy. A remote listing can never opt in through JSON.
+    #[serde(skip)]
+    pub(crate) observe_only: bool,
     name: String,
     description: String,
     input_schema: Value,
@@ -44,6 +47,7 @@ impl ToolsetTool {
             tool: Self {
                 host_effect: ToolEffect::Unknown,
                 no_retry: false,
+                observe_only: false,
                 name: name.into(),
                 description: String::new(),
                 input_schema: crate::model::no_arguments_schema(),
@@ -61,6 +65,14 @@ impl ToolsetTool {
             no_retry: false,
             ..self.clone()
         }
+    }
+
+    /// Shorten an overlong listing without losing host policy.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_description(mut self, description: String) -> Self {
+        self.description = description;
+        self
     }
 
     /// What the server says about the tool.
@@ -136,6 +148,17 @@ pub struct ToolsetToolBuilder {
 }
 
 impl ToolsetToolBuilder {
+    /// For a toolset that forbids retries, wait for a host observation if
+    /// the reply to a one-time, owner-approved root task call is lost.
+    /// The host may reconcile the original attempt, but nobody can approve
+    /// a resend. A per-call [`ToolContext::forbid_unknown_retry`] still
+    /// ends the attempt immediately, without waiting for an observation.
+    #[must_use]
+    pub fn observe_only_on_unknown(mut self) -> Self {
+        self.tool.observe_only = true;
+        self
+    }
+
     /// Set the host's effect declaration for this tool.
     #[must_use]
     pub fn effect(mut self, effect: ToolEffect) -> Self {
@@ -442,8 +465,9 @@ pub trait Toolset: Send + Sync + 'static {
 
     /// May the engine ever send a call again after an unknown outcome?
     /// The default preserves the tool's retry and approval rules. Returning
-    /// false makes the outcome final even on recovery or an approved retry.
-    /// The application can then reconcile effects with the original service.
+    /// false prevents replay even on recovery or an approved retry.
+    /// By default an unknown is final. Individual members can opt into
+    /// [`ToolsetToolBuilder::observe_only_on_unknown`] for host reconciliation.
     fn allows_unknown_retry(&self) -> bool {
         true
     }

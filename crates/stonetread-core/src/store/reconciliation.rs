@@ -78,7 +78,6 @@ fn describes(q: &QuestionRecord, run: &RunRecord, call: &ToolCallRecord) -> bool
 
 fn related_runs(first: &RunRecord, second: &RunRecord) -> bool {
     first.status == RunStatus::Interrupted
-        && second.status == RunStatus::Interrupted
         && first.scope == second.scope
         && first.agent == second.agent
         && second.continues.as_ref() == Some(&first.run_id)
@@ -90,7 +89,75 @@ fn related_runs(first: &RunRecord, second: &RunRecord) -> bool {
         && second.request.subagent_parent.is_none()
 }
 
+fn approved_once(original: &RunRecord, approval: &QuestionRecord, call: &ToolCallRecord) -> bool {
+    let Some(by) = &approval.answered_by else {
+        return false;
+    };
+    describes(approval, original, call)
+        && approval.kind == QuestionKind::Approval
+        && approval.question_id == QuestionId::for_call(&call.tool_call_id)
+        && approval.status == QuestionStatus::Answered
+        && approval.answered_at.is_some()
+        && approval.answer.as_ref() == Some(&Answer::approve(&approval.question_id).to_stored())
+        && approval
+            .body
+            .account_owner
+            .as_ref()
+            .is_none_or(|owner| owner == by)
+        && original.requested_by.as_ref() == Some(by)
+        && call.run_id == original.run_id
+        && call.retries == 0
+        && call.grant_id.is_none()
+}
+
+fn opted_in(
+    original: &RunRecord,
+    execution: &RunRecord,
+    approval: &QuestionRecord,
+    call: &ToolCallRecord,
+) -> bool {
+    let Some((set, member)) = crate::split_toolset_tool(&call.name) else {
+        return false;
+    };
+    call.runs_on == RunsOn::Toolset
+        && approval.body.toolset.as_deref() == Some(set)
+        && original
+            .request
+            .team
+            .as_ref()
+            .is_some_and(|link| link.task == link.root)
+        && [original, execution].iter().all(|run| {
+            run.agent_snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.key == run.agent
+                    && snapshot.toolsets.iter().any(|s| {
+                        s.name == set
+                            && s.account == call.account
+                            && s.owner_id.as_deref()
+                                == approval.body.account_owner.as_ref().map(Author::id)
+                            && s.observes_unknown(member)
+                    })
+            })
+        })
+}
+
 impl RetryTarget {
+    /// Check both private listings and the original decision while the
+    /// approval carrier is running, before parking it for a host read.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn may_wait_for_observation(
+        original: &RunRecord,
+        execution: &RunRecord,
+        approval: &QuestionRecord,
+        call: &ToolCallRecord,
+    ) -> bool {
+        execution.status == RunStatus::Running
+            && execution.cancel_requested_at.is_none()
+            && related_runs(original, execution)
+            && opted_in(original, execution, approval, call)
+            && approved_once(original, approval, call)
+    }
+
     /// Common store validation for a live request or a read after settlement.
     /// Stores must separately arbitrate cancellation, the deadline and any replay.
     #[doc(hidden)]
@@ -106,24 +173,16 @@ impl RetryTarget {
         let approved_at = approval.answered_at?;
         let started_at = call.started_at?;
         let reported_at = retry.created_at;
-        if !related_runs(original, asking)
-            || !describes(approval, original, call)
+        if asking.status != RunStatus::Interrupted
+            || !related_runs(original, asking)
+            || !approved_once(original, approval, call)
+            || (retry.is_observation_only() && !opted_in(original, asking, approval, call))
             || !describes(retry, asking, call)
-            || approval.kind != QuestionKind::Approval
             || retry.kind != QuestionKind::Retry
-            || approval.question_id != QuestionId::for_call(&call.tool_call_id)
             || retry.question_id != QuestionId::retry_of(&call.tool_call_id)
-            || approval.status != QuestionStatus::Answered
-            || approval.answer.as_ref() != Some(&Answer::approve(&approval.question_id).to_stored())
             || approval.body.authorization_fingerprint != retry.body.authorization_fingerprint
             || approval.body.toolset != retry.body.toolset
             || approval.body.account_owner != retry.body.account_owner
-            || approval
-                .body
-                .account_owner
-                .as_ref()
-                .is_some_and(|by| by != approved_by)
-            || original.requested_by.as_ref() != Some(approved_by)
             || retry.body.origin != approval.body.origin
             || retry.body.remember.is_some()
             || retry.answer.is_some()
@@ -131,9 +190,6 @@ impl RetryTarget {
             || retry.answered_at.is_some()
             || retry.answer_message_seq.is_some()
             || retry.read_by.is_some()
-            || call.run_id != original.run_id
-            || call.retries != 0
-            || call.grant_id.is_some()
             || call.allowed_by != Some(AllowedBy::Approval)
             || !matches!(call.runs_on, RunsOn::Toolset | RunsOn::Server)
             || (call.runs_on == RunsOn::Toolset) != retry.body.toolset.is_some()

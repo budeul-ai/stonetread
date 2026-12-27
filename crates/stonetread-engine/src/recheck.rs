@@ -213,12 +213,15 @@ pub(crate) async fn recheck(
         if changed_scope {
             return Ok(toolset_changed());
         }
-        // 2. The same input schema and host effect as the asking run's.
-        let asked = made_by
-            .and_then(|snapshot| snapshot.toolsets.iter().find(|t| t.name == toolset))
+        // 2. The original schema, effect and observation policy must still match.
+        let original =
+            made_by.and_then(|snapshot| snapshot.toolsets.iter().find(|t| t.name == toolset));
+        let asked = original
             .and_then(|asked| asked.tools.iter().find(|t| t.name() == tool))
             .map(|t| (t.input_schema(), t.declared_effect()));
-        if asked != Some((listed.input_schema(), listed.declared_effect())) {
+        if asked != Some((listed.input_schema(), listed.declared_effect()))
+            || original.is_some_and(|s| s.observes_unknown(tool)) != listing.observes_unknown(tool)
+        {
             return Ok(toolset_changed());
         }
         // An account label the store cannot hold cannot be judged.

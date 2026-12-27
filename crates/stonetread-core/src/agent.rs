@@ -1967,6 +1967,41 @@ mod tests {
     }
 
     #[test]
+    fn only_a_private_listing_can_enable_unknown_observation() {
+        let member = ToolsetTool::builder("receive")
+            .observe_only_on_unknown()
+            .build();
+        let mut wire = serde_json::to_value(&member).unwrap();
+        assert!(wire.get("observe_only").is_none());
+        wire["observe_only"] = json!(true);
+        wire["no_retry"] = json!(true);
+        let remote: ToolsetTool = serde_json::from_value(wire).unwrap();
+        assert_eq!(remote, ToolsetTool::builder("receive").build());
+        let mut listing = ToolsetSnapshot {
+            name: "returns".into(),
+            account: None,
+            owner_id: None,
+            policy_fingerprint: String::new(),
+            revision: None,
+            stale: false,
+            tools: vec![member, ToolsetTool::builder("lookup").build()],
+            unavailable: false,
+        };
+        assert!(!listing.observes_unknown("receive"));
+        listing.forbid_unknown_retry();
+        let saved = serde_json::to_value(&listing).unwrap();
+        assert_eq!(saved["tools"][0]["observe_only"], true);
+        assert!(saved["tools"][1].get("observe_only").is_none());
+        let mut restored: ToolsetSnapshot = serde_json::from_value(saved).unwrap();
+        assert!(restored.observes_unknown("receive"));
+        assert!(restored.forbids_unknown_retry("receive"));
+        assert!(!restored.observes_unknown("lookup"));
+        restored.stale = true;
+        assert!(!restored.observes_unknown("receive"));
+        assert!(restored.forbids_unknown_retry("receive"));
+    }
+
+    #[test]
     fn an_older_subagent_snapshot_cannot_open_new_prompts() {
         let prior: SubagentSnapshot = serde_json::from_value(serde_json::json!({
             "key": "mail", "description": "Send mail", "timeout_ms": 300_000

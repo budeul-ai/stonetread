@@ -64,15 +64,59 @@ async fn task(h: &Harness, id: &str) -> RunRef {
         .run_ref()
 }
 
-async fn writer(h: &Harness, run: &RunRef) -> Writer {
+async fn writer(h: &Harness, run: &RunRef, mode: Mode) -> Writer {
     let StartOutcome::Started(record) = h.store.start_run(run, start_by(POD_1)).await.unwrap()
     else {
         panic!("run remained blocked")
     };
-    Writer::of(&record)
+    let mut w = Writer::of(&record);
+    if matches!(mode, Mode::Observation) {
+        prepare_register(h, &mut w).await;
+    }
+    w
 }
 
-async fn waiting(h: &Harness, id: &str, private: bool, siblings: bool) -> RetryTarget {
+#[derive(Clone, Copy)]
+enum Mode {
+    Direct,
+    Private,
+    Observation,
+}
+
+async fn prepare_register(h: &Harness, w: &mut Writer) {
+    let mut agent = super::build::snapshot(AGENT);
+    let mut listing = stonetread_core::ToolsetSnapshot {
+        name: "catalog".into(),
+        account: Some("reader-card".into()),
+        owner_id: Some(KIM.into()),
+        policy_fingerprint: "v1".into(),
+        stale: false,
+        revision: None,
+        unavailable: false,
+        tools: vec![
+            stonetread_core::ToolsetTool::builder("reserve")
+                .observe_only_on_unknown()
+                .build(),
+        ],
+    };
+    listing.forbid_unknown_retry();
+    agent.toolsets.push(listing);
+    let preparation = stonetread_core::RunPreparation {
+        model: agent.model.clone(),
+        agent_snapshot: agent,
+        hidden_messages: vec![],
+    };
+    let saved = h
+        .store
+        .prepare_run(&w.run, w.fence, preparation)
+        .await
+        .unwrap();
+    assert!(matches!(saved, stonetread_core::Fenced::Applied(_)));
+    w.fence = w.fence.next();
+}
+
+async fn waiting(h: &Harness, id: &str, mode: Mode, siblings: bool) -> RetryTarget {
+    let private = !matches!(mode, Mode::Direct);
     let first = if private {
         task(h, id).await
     } else {
@@ -84,7 +128,7 @@ async fn waiting(h: &Harness, id: &str, private: bool, siblings: bool) -> RetryT
             .run_ref()
     };
     let scope = &first.scope;
-    let mut w = writer(h, &first).await;
+    let mut w = writer(h, &first, mode).await;
     let mut request = approval(CALL);
     let mut step = step_with_calls("request-step", &[CALL], RunsOn::Server);
     step.tool_calls[0].name = "reserve_volume".into();
@@ -109,6 +153,9 @@ async fn waiting(h: &Harness, id: &str, private: bool, siblings: bool) -> RetryT
     let mut again = retry(CALL);
     again.body = request.body.clone();
     again.body.message = "Send the request again?".into();
+    if matches!(mode, Mode::Observation) {
+        again.body.wait_for_observation();
+    }
     again.expires_in = Some(Duration::from_mins(3));
     w.finish(&*h.store, ending_on(vec![request])).await;
     let mut answer = ThreadInput::new(scope)
@@ -130,7 +177,7 @@ async fn waiting(h: &Harness, id: &str, private: bool, siblings: bool) -> RetryT
         current.state["jobs"][id]["run"] = json!(carrier.run_id);
         assert!(teams.save_team(current, vec![], &quiet).await.unwrap());
     }
-    let mut w = writer(h, &carrier).await;
+    let mut w = writer(h, &carrier, mode).await;
     assert_eq!(
         w.start_calls(&*h.store, vec![execute]).await,
         [ToolCallStarted::Started]
@@ -168,8 +215,44 @@ async fn waiting(h: &Harness, id: &str, private: bool, siblings: bool) -> RetryT
     .unwrap()
 }
 
+pub async fn observation_only_rejects_a_resend_under_the_store_lock(h: &Harness) {
+    let target = waiting(h, "return", Mode::Observation, false).await;
+    assert!(target.retry.is_observation_only());
+    let mut input = ThreadInput::new(&target.run.scope)
+        .by(KIM)
+        .answers([Answer::approve(RETRY)]);
+    input.delegated = Some(RunRef::new(&target.run.scope, &target.retry.run_id));
+    let err = h.second.record_input(input, &quiet).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    let proof = observation();
+    let (won, next) = h
+        .store
+        .reconcile_retry(&target, &proof, CLIENT_TOOL_TIMEOUT, &quiet)
+        .await
+        .unwrap();
+    assert!(won);
+    assert_eq!(next.unwrap().continues.as_ref(), Some(&target.retry.run_id));
+    assert_eq!(
+        h.second
+            .reconcile_retry(&target, &proof, CLIENT_TOOL_TIMEOUT, &quiet)
+            .await
+            .unwrap(),
+        (true, None)
+    );
+    let rows = h
+        .second
+        .tool_calls(&ToolCallQuery::new(&target.run.scope))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].status, rows[0].retries),
+        (ToolCallStatus::Unknown, 0)
+    );
+}
+
 pub async fn observation_preserves_the_original_decision_and_sibling_waits(h: &Harness) {
-    let target = waiting(h, "t", false, true).await;
+    let target = waiting(h, "t", Mode::Direct, true).await;
     let proof = observation();
     let original = question_of(h, "t", CALL).await;
     let sibling = question_of(h, "t", "sibling").await;
@@ -242,7 +325,7 @@ pub async fn observation_preserves_the_original_decision_and_sibling_waits(h: &H
 }
 
 pub async fn lost_observation_reply_recovers_exactly_once_and_rolls_back_bad_news(h: &Harness) {
-    let target = waiting(h, "t", false, false).await;
+    let target = waiting(h, "t", Mode::Direct, false).await;
     let proof = observation();
     let before = messages(h, "t").await;
     let invalid = h
@@ -316,7 +399,7 @@ pub async fn lost_observation_reply_recovers_exactly_once_and_rolls_back_bad_new
 }
 
 pub async fn a_stale_target_never_selects_the_call_by_its_key_alone(h: &Harness) {
-    let target = waiting(h, "book", true, false).await;
+    let target = waiting(h, "book", Mode::Private, false).await;
     let proof = observation();
     let mut stale = vec![target.clone(); 8];
     stale[0].approved_by = Author::new(LEE);
@@ -374,8 +457,12 @@ pub async fn closed_or_overdue_waits_cannot_be_reconciled(h: &Harness) {
         "task-deadline",
         "task-stop",
     ] {
-        let private = id.starts_with("task");
-        let target = waiting(h, id, private, false).await;
+        let mode = if id.starts_with("task") {
+            Mode::Private
+        } else {
+            Mode::Direct
+        };
+        let target = waiting(h, id, mode, false).await;
         let scope = &target.run.scope;
         let asking = RunRef::new(scope, &target.retry.run_id);
         match id {
@@ -434,7 +521,7 @@ pub async fn closed_or_overdue_waits_cannot_be_reconciled(h: &Harness) {
 pub async fn a_real_answer_and_an_observation_cannot_both_win(h: &Harness) {
     let proof = observation();
     for id in ["approve", "decline"] {
-        let target = waiting(h, id, false, false).await;
+        let target = waiting(h, id, Mode::Direct, false).await;
         let decision = if id == "approve" {
             Answer::approve(RETRY)
         } else {

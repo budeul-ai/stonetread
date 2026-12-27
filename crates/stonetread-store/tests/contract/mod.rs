@@ -384,6 +384,7 @@ macro_rules! contract_tests {
                 partial_purge_keeps_the_plan_until_the_run_is_gone,
             ],
             reconcile: [
+                observation_only_rejects_a_resend_under_the_store_lock,
                 a_stale_target_never_selects_the_call_by_its_key_alone,
                 closed_or_overdue_waits_cannot_be_reconciled,
                 a_real_answer_and_an_observation_cannot_both_win,
