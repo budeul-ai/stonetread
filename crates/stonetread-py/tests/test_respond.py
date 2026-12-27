@@ -8,8 +8,11 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, InvalidArgumentError, MemoryStore, Runtime, ThreadSnapshot, tool
-from stonetread.testing import Call, ScriptedProvider, Text
+from stonetread import (
+    Agent, AguiRunOptions, InvalidArgumentError, InvalidIdError, MemoryStore, Runtime, ThreadSnapshot, tool,
+)
+from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
+from support.sse import events as sse_events
 
 
 @pytest.mark.asyncio
@@ -31,6 +34,49 @@ async def test_respond_replay_reads_the_same_committed_response() -> None:
         stored = await rt.stored_messages("t")
         assert [m.content for m in stored] == ["hi", "hello"]
         assert all(m.created_at.tzinfo is datetime.timezone.utc for m in stored)
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_respond_with_tracks_a_cursor_request_across_disconnect() -> None:
+    pause = Pause()
+    provider = ScriptedProvider([Reply.text("hello").pause_after(0, pause)])
+    request = MappingProxyType({
+        "threadId": "t", "runId": "client", "messages": [{"id": "m", "role": "user", "content": "hi"}],
+        "tools": [], "context": [], "forwardedProps": {}, "state": {},
+    })
+    async with asyncio.timeout(10), Runtime(
+        store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")],
+    ) as rt:
+        with pytest.raises(TypeError, match="AguiRunOptions"):
+            await rt.respond_with("t", "a", request, by="user:1", options={})  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="boolean"):
+            await rt.respond_with("t", "a", request, by="user:1", after=True)
+        with pytest.raises(InvalidArgumentError, match="threadId"):
+            await rt.respond_with("other", "a", request, by="user:1", after=0)
+        with pytest.raises(InvalidIdError):
+            await rt.respond_with("t", "a", request, by="user:1", options=AguiRunOptions(starts_after="bad id"))
+        assert not await rt.stored_messages("t") and not await rt.stored_messages("other")
+
+        try:
+            stream = await rt.respond_with("t", "a", request, by="user:1", after=0)
+            await pause.entered()
+            async for frame in stream:
+                if frame.event.get("runId") == "client":
+                    break
+            else:
+                pytest.fail("the reserved run never started")
+            assert frame.event["type"] == "RUN_STARTED" and frame.seq is not None
+            await stream.aclose()
+            assert await rt.accept_agui_with("t", "a", request, by="user:1") == ["client"]
+            replay = await rt.respond_with("t", "a", request, by="user:1", after=frame.seq)
+        finally:
+            pause.release()
+        events = sse_events(b"".join([chunk async for chunk in replay.as_sse()]).decode())
+        assert events[0][1]["runId"] == events[-1][1]["runId"] == "client"
+        assert events[-1][1]["type"] == "RUN_FINISHED"
+        assert "".join(event.get("delta", "") for _, event in events) == "hello"
+        assert len(provider.requests) == 1
     provider.assert_done()
 
 

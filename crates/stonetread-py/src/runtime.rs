@@ -730,6 +730,21 @@ fn decode(py: Python<'_>, request: &Bound<'_, PyAny>) -> PyResult<agui::RunAgent
         .map_err(|error| errors::to_py(py, &error))
 }
 
+fn agui_options(
+    skills: &Bound<'_, PyAny>,
+    output_speed: Option<&PyOutputSpeed>,
+    starts_after: Option<String>,
+) -> PyResult<stonetread::AguiRunOptions> {
+    let mut options = stonetread::AguiRunOptions::new().skills(convert::strings(skills, "skills")?);
+    if let Some(speed) = output_speed {
+        options = options.output_speed(speed.value);
+    }
+    if let Some(after) = starts_after {
+        options = options.starts_after(after);
+    }
+    Ok(options)
+}
+
 fn output_cursor(py: Python<'_>, cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::OutputCursor> {
     if !cursor.is_instance(&convert::record_class(py, "OutputCursor")?)? {
         return Err(PyTypeError::new_err(
@@ -980,6 +995,36 @@ impl NativeRuntime {
         )
     }
 
+    #[pyo3(signature = (thread, agent, request, by, after=None, *, skills, output_speed, starts_after))]
+    #[allow(clippy::too_many_arguments)]
+    fn respond_with<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        agent: String,
+        request: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = convert::numeric)] after: Option<u64>,
+        skills: &Bound<'py, PyAny>,
+        output_speed: Option<&PyOutputSpeed>,
+        starts_after: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let input = decode(py, request)?;
+        let by = author(by, "by")?;
+        let thread = thread_id(thread);
+        let options = agui_options(skills, output_speed, starts_after)?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                Ok(runtime
+                    .respond_with(&thread, agent, &input, &by, after, options)
+                    .await?)
+            },
+            |py, stream| Ok(Bound::new(py, ResponseSubscription::new(stream))?.into_any()),
+        )
+    }
+
     fn receive<'py>(
         &self,
         py: Python<'py>,
@@ -1033,14 +1078,7 @@ impl NativeRuntime {
         let input = decode(py, request)?;
         let by = author(by, "by")?;
         let thread = thread_id(thread);
-        let mut options =
-            stonetread::AguiRunOptions::new().skills(convert::strings(skills, "skills")?);
-        if let Some(speed) = output_speed {
-            options = options.output_speed(speed.value);
-        }
-        if let Some(after) = starts_after {
-            options = options.starts_after(after);
-        }
+        let options = agui_options(skills, output_speed, starts_after)?;
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,

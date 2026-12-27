@@ -789,6 +789,24 @@ class Runtime:
         native = await self._rt().respond(thread, agent, body, by, after)
         return ResponseStream(native)
 
+    async def respond_with(
+        self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *,
+        by: str, after: int | None = None, options: AguiRunOptions = AguiRunOptions(),
+    ) -> ResponseStream:
+        """Track the submission as in accept_agui_with and open the stream selected by respond.
+
+        Reuse the same threadId, runId, input and options on retry, even when
+        resuming the conversation from the last applied event sequence in after.
+        """
+        if not isinstance(options, AguiRunOptions):
+            raise TypeError("options must be an AguiRunOptions")
+        body = dict(request) if isinstance(request, Mapping) else request
+        native = await self._rt().respond_with(
+            thread, agent, body, by, after, skills=options.skills,
+            output_speed=options.output_speed, starts_after=options.starts_after,
+        )
+        return ResponseStream(native)
+
     async def respond_run(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str) -> ResponseStream:
         """Stream this request's runId. Reuse the same IDs and body to replay a committed request."""
         body = dict(request) if isinstance(request, Mapping) else request

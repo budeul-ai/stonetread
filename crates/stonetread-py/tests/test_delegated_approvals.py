@@ -328,6 +328,48 @@ async def test_delegated_approval_resume_and_visibility_replay() -> None:
 
 
 @pytest.mark.asyncio
+async def test_respond_with_keeps_the_requesters_history_out_of_the_approval_receipt() -> None:
+    manager = "user:manager"
+    delivered: list[str] = []
+
+    @tool(approval=True)
+    def deliver(address: str) -> str:
+        """Deliver to the recipient."""
+        delivered.append(address)
+        return "delivered"
+
+    provider = ScriptedProvider().script("lead", [
+        Call("delegate_task", {"agent": "worker", "task": "Deliver"}), Text("Parent done"),
+    ]).script("worker", [Call("deliver", {"address": "private-address"}), Text("Sent")])
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), model_providers=[provider], delegated_approvals=True,
+        agents=[Agent("lead", model="scripted:lead", subagents=[Subagent("worker", "Delivery")]),
+                Agent("worker", model="scripted:worker", tools=[deliver])],
+        may_view_question=lambda q, by: by == manager,
+        may_answer=lambda q, answer, by: by == manager,
+    ) as rt:
+        body = {"threadId": "t", "protocolVersion": "1.0", "tools": [], "context": [], "state": {}, "forwardedProps": {}}
+        initial = await rt.respond_with("t", "lead", {
+            **body, "runId": "owner", "messages": [{"role": "user", "id": "m", "content": "Private request"}],
+        }, by=OWNER)
+        assert [f.event async for f in initial][-1]["outcome"] == {"type": "success"}
+        [question] = await rt.questions_for("t", by=manager)
+        reply = {
+            **body, "runId": "approval", "messages": [],
+            "resume": [{"interruptId": question.id, "status": "resolved", "payload": {"approved": True}}],
+        }
+        for after in (0, None, 0):
+            stream = await rt.respond_with("t", "lead", reply, by=manager, after=after)
+            ack = [frame.event async for frame in stream]
+            assert [e["type"] for e in ack] == ["RUN_STARTED", "RUN_FINISHED"]
+            assert ack[-1]["runId"] == "approval" and ack[-1]["outcome"] == {"type": "success"}
+            assert all(value not in str(ack) for value in (question.id, "Private request", "private-address"))
+        assert (await (await rt.run_handle("t", "owner")).wait()).text == "Parent done"
+        assert delivered == ["private-address"]
+    provider.assert_done()
+
+
+@pytest.mark.asyncio
 async def test_another_requester_only_gets_an_ack() -> None:
     delivered: list[str] = []
 
