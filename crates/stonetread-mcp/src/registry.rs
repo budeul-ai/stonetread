@@ -56,8 +56,19 @@ pub(crate) struct AccountKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ClientKey {
     pub(crate) account: AccountKey,
-    pub(crate) negotiated: Option<crate::ProtocolRevision>,
+    negotiated: Option<crate::ProtocolRevision>,
     fingerprint: Option<u128>,
+}
+
+impl ClientKey {
+    /// The connection slot is chosen before negotiation. Every Auto listing,
+    /// including a preflight or invalidation, uses the negotiated revision.
+    pub(crate) fn for_listing(mut self, conn: &Conn) -> Self {
+        if self.account.transport.revision == crate::ProtocolRevision::Auto {
+            self.negotiated = Some(conn.revision);
+        }
+        self
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

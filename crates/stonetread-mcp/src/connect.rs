@@ -109,7 +109,9 @@ impl EventIssues {
             let message = matches!(event.event.as_deref(), None | Some("" | "message"));
             if (startup || message)
                 && let Some(data) = event.data.as_deref().map(str::trim_start)
-                && data.starts_with(['{', '['])
+                // Bracketed heartbeats such as [keepalive] contain no objects.
+                // Arrays containing objects still need the same key checks.
+                && (data.starts_with('{') || data.starts_with('[') && data.contains('{'))
                 && let Err(problem) = crate::wire::check(data.as_bytes())
             {
                 if let Some(id) = &id {

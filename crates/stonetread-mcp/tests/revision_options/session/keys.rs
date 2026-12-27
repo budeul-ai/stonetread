@@ -170,6 +170,96 @@ async fn duplicate_keys_end_the_stateless_stream_even_before_a_later_valid_resul
 }
 
 #[tokio::test]
+async fn rediscovery_rejects_the_previous_list_even_if_the_next_start_is_busy() {
+    let starts = AtomicUsize::new(0);
+    let server = raw_server(move |r| match r.rpc_method.as_str() {
+        "server/discover" => match starts.fetch_add(1, Ordering::SeqCst) {
+            0 => modern(r),
+            1 => response(
+                r,
+                concat!(
+                    r#"{"resultType":"complete","supportedVersions":["2026-07-28"],"#,
+                    r#""capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private","#,
+                    r#""_meta":{"name":"first","name":"second"}}"#
+                ),
+                false,
+            ),
+            _ => Raw::Respond(429, vec![], String::new()),
+        },
+        "tools/list" => Raw::result(
+            &r.id,
+            &json!({"ttlMs":0,"cacheScope":"private",
+            "tools":[{"name":"inspect","inputSchema":{"type":"object"}}]}),
+        ),
+        // Retire the connection without invalidating the successful list.
+        "tools/call" => response(
+            r,
+            r#"{"content":[],"structuredContent":{"a":1,"a":2}}"#,
+            false,
+        ),
+        _ => modern(r),
+    })
+    .await;
+    let set = toolset(&server.url).build().unwrap();
+    let start = run_start("alice");
+    assert_eq!(set.list_tools(&start).await.unwrap().tools.len(), 1);
+    assert!(matches!(
+        set.call(inspect("a", "b"), &cx("alice")).await,
+        Err(ToolsetCallError::Unknown(_))
+    ));
+    assert!(matches!(
+        set.list_tools(&start).await,
+        Err(ToolsetCallError::NotSent(_))
+    ));
+    assert_eq!(server.count("server/discover"), 2);
+    // Wait for the transport's two-second failed-start cache to expire.
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    let third = set.list_tools(&start).await;
+    assert_eq!(server.count("server/discover"), 3);
+    assert_eq!(server.count("tools/list"), 1);
+    assert!(
+        matches!(third, Err(ToolsetCallError::NotSent(_))),
+        "{third:?}"
+    );
+}
+
+#[tokio::test]
+async fn bracketed_heartbeat_does_not_end_an_answer_or_mask_duplicates() {
+    for ambiguous in [false, true] {
+        let server = raw_server(move |r| match r.rpc_method.as_str() {
+            "tools/call" => {
+                let data = if ambiguous {
+                    r#"[{"a":1,"a":2}]"#
+                } else {
+                    "[keepalive]"
+                };
+                let reply = json!({
+                    "jsonrpc":"2.0", "id":r.id,
+                    "result":{"resultType":"complete","content":[{"type":"text","text":"received"}]}
+                });
+                Raw::SseThenClose(vec![
+                    format!("data: {data}\n\n"),
+                    Raw::sse_frame(None, &reply),
+                ])
+            }
+            _ => modern(r),
+        })
+        .await;
+        let result = toolset(&server.url)
+            .build()
+            .unwrap()
+            .call(inspect("a", "b"), &cx("alice"))
+            .await;
+        if ambiguous {
+            assert!(matches!(result, Err(ToolsetCallError::Unknown(_))));
+        } else {
+            assert_eq!(result.unwrap().content, "received");
+        }
+        assert_eq!(server.count("tools/call"), 1);
+    }
+}
+
+#[tokio::test]
 async fn duplicate_keys_do_not_restore_a_stale_list() {
     for stream in [true, false] {
         let reads = AtomicUsize::new(0);

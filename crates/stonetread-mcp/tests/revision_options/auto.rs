@@ -5,6 +5,64 @@ use super::{
     call, cx, inspect, json, legacy, modern, raw_server, ready, run_start, server, sse_server,
     toolset,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[tokio::test]
+async fn auto_invalid_preflight_retires_only_the_rejected_selection_after_reconnect() {
+    let reads = AtomicUsize::new(0);
+    let server = raw_server(move |r| {
+        if r.rpc_method != "tools/list" {
+            return modern(r);
+        }
+        let read = reads.fetch_add(1, Ordering::SeqCst);
+        if read == 2 {
+            let invalid = r#"{"tools":[],"tools":[],"ttlMs":60000,"cacheScope":"public"}"#;
+            return Raw::Respond(
+                200,
+                vec![("content-type", "application/json".into())],
+                format!(r#"{{"jsonrpc":"2.0","id":{},"result":{invalid}}}"#, r.id),
+            );
+        }
+        let mut tools = vec![json!({"name":"notes","inputSchema":{"type":"object"}})];
+        if read < 2 {
+            tools.push(json!({"name":"inspect","inputSchema":{"type":"object"}}));
+        }
+        Raw::result(
+            &r.id,
+            &json!({"tools":tools,"ttlMs":60000,"cacheScope":"public"}),
+        )
+    })
+    .await;
+    let selection = |tool: &'static str| {
+        toolset(&server.url)
+            .protocol_revision(Auto)
+            .account("library")
+            .credentials(always("sample"))
+            .tools([tool])
+            .gate(|_, _, _| PermissionDecision::Open)
+            .build()
+            .unwrap()
+    };
+    let (first, second) = (selection("inspect"), selection("notes"));
+    let start = run_start("alice");
+    assert_eq!(first.list_tools(&start).await.unwrap().tools.len(), 1);
+    assert_eq!(second.list_tools(&start).await.unwrap().tools.len(), 1);
+    assert_eq!(server.count("server/discover"), 1);
+    assert_eq!(server.count("tools/list"), 2);
+    // The shared connection has only seen the second selection most recently.
+    let result = first.call(call("inspect", json!({})), &cx("alice")).await;
+    assert!(matches!(result, Err(ToolsetCallError::NotSent(_))));
+    assert_eq!(server.count("tools/call"), 0);
+    assert_eq!(server.count("tools/list"), 3);
+    // Reconnect before inspecting either private list. The second is still fresh.
+    assert_eq!(second.list_tools(&start).await.unwrap().tools.len(), 1);
+    assert_eq!(server.count("server/discover"), 2);
+    assert_eq!(server.count("tools/list"), 3);
+    let updated = first.list_tools(&start).await.unwrap();
+    assert_eq!(server.count("tools/list"), 4);
+    assert!(!updated.stale && updated.tools.is_empty());
+    assert_eq!(server.count("tools/call"), 0);
+}
 
 #[tokio::test]
 async fn auto_uses_a_verified_legacy_signal_once_and_switches_all_metadata() {

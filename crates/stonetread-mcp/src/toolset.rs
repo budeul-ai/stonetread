@@ -553,7 +553,7 @@ impl McpToolset {
         Ok(given)
     }
 
-    /// The client for this credential, started when there is none.
+    /// The listing key and client for this credential, starting a client if needed.
     async fn conn(
         &self,
         token: Option<&str>,
@@ -571,7 +571,7 @@ impl McpToolset {
             .map_err(timed_out)?;
         match &*slot {
             SlotState::Ready(conn) if !conn.posts.is_closed() && !conn.service.is_closed() => {
-                return Ok((key, conn.clone()));
+                return Ok((key.for_listing(conn), conn.clone()));
             }
             // The start that just failed answers for those who queued behind it.
             SlotState::Failed { failure, at } if at.elapsed() < FAILED_START_MEMORY => {
@@ -585,6 +585,7 @@ impl McpToolset {
             Some(client) => client,
             None => registry().http.for_url(&self.account_key.url)?,
         };
+        let start_time = Instant::now();
         let started = self
             .start_client(
                 http,
@@ -597,9 +598,16 @@ impl McpToolset {
             Ok(conn) => {
                 let conn = Arc::new(conn);
                 *slot = SlotState::Ready(conn.clone());
-                Ok((key, conn))
+                Ok((key.for_listing(&conn), conn))
             }
             Err(failure) => {
+                // Fixed revisions can serve a previous list without reconnecting.
+                // Rejected discovery never reaches read_pages to retire that list.
+                if matches!(failure, Failure::RejectedResponse(_))
+                    && self.account_key.transport.revision != ProtocolRevision::Auto
+                {
+                    registry().reject_list(&key, &self.chosen, start_time);
+                }
                 *slot = SlotState::Failed {
                     failure: failure.clone(),
                     at: Instant::now(),
@@ -963,11 +971,10 @@ impl McpToolset {
         if self.account_key.transport.revision == ProtocolRevision::Auto {
             // Negotiate under the current identity before looking up a list. An Auto list
             // is private, keyed by the effective revision, with no stale fallback.
-            let (mut key, conn) = match self.conn(token.as_deref()).await {
+            let (key, conn) = match self.conn(token.as_deref()).await {
                 Ok(connection) => connection,
                 Err(error) => return (Err(error), None),
             };
-            key.negotiated = Some(conn.revision);
             let read = registry()
                 .list_or_read(&key, &self.chosen, self.timeout, || async {
                     self.read_list(&key, &conn, None)
