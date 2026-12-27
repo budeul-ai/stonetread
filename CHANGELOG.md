@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.13
+
+- A Rust host can verify a lost reply without offering another send. Mark selected tools with `ToolsetToolBuilder::observe_only_on_unknown()` on a toolset that disallows unknown retries. This applies to one-time owner approvals on independent root tasks.
+- Use `PendingQuestion::is_observation_only()` to show the option to stop waiting. The existing `retry_target` and `reconcile_retry` APIs record the observation separately and keep the original result unknown. The [museum example](examples/museum/examples/return_check.rs) demonstrates recovery after a lost reply.
+- No store schema changes are required.
+
 ## 0.3.12
 
 - A running Rust tool can check the approval or grant behind its current start with `ToolContext::inspect_admission()`. `inspect_attempt()` also checks for earlier unknown outcomes in the same task or chain of continuations. The methods return execution metadata and leave permission checks and external reconciliation with the caller. The `bicycle-station` example exercises both methods.
