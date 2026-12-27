@@ -177,6 +177,30 @@ class _Delivery(Protocol):
     def cancelled(self) -> bool: ...
 
 
+def _discard_worker_result(worker: Future[Any]) -> None:
+    # A running def hook can return a new coroutine after its waiter has left.
+    # Only close an unstarted coroutine. A Task or Future can have other owners.
+    if not worker.cancelled() and worker.exception() is None:
+        result = worker.result()
+        if inspect.iscoroutine(result) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
+            result.close()
+
+
+async def _call_worker(call: Callable[[], Any], done: _Delivery) -> Any:
+    worker = _workers.submit(contextvars.copy_context().run, call)
+    try:
+        result = await asyncio.wrap_future(worker)
+        # The Rust caller can retire while the worker is running, before
+        # Task.cancel() reaches this loop. Do not start the returned coroutine.
+        if done.cancelled():
+            raise asyncio.CancelledError
+        return result
+    except asyncio.CancelledError:
+        if not worker.cancel():
+            worker.add_done_callback(_discard_worker_result)
+        raise
+
+
 async def invoke(f: Callable[..., Any], is_async: bool, args: tuple[Any, ...], done: _Delivery) -> Any:
     """An async hook runs here, on the loop; a plain one in the binding's daemon pool. What a
     plain hook returns, if awaitable, is awaited here, on the loop."""
@@ -189,9 +213,7 @@ async def invoke(f: Callable[..., Any], is_async: bool, args: tuple[Any, ...], d
         if is_async:
             result = call()
         else:
-            result = await asyncio.get_running_loop().run_in_executor(
-                _workers, contextvars.copy_context().run, call
-            )
+            result = await _call_worker(call, done)
         if inspect.isawaitable(result):
             result = await result
         return result

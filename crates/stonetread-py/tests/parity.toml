@@ -1246,6 +1246,10 @@ rust = "crates/stonetread/tests/task_watch.rs::owner_progress_reconnect_and_dele
 python = "crates/stonetread-py/tests/test_subagents.py::test_cancelling_task_watch_closes_only_the_generator"
 why = "Cancelling an asyncio read closes the Python generator and leaves the underlying task running."
 
+[[pair]]
+python = "crates/stonetread-py/tests/test_subagents.py::test_a_pending_task_watch_does_not_keep_the_runtime_alive"
+rust = "crates/stonetread/tests/task_watch.rs::a_pending_watch_does_not_keep_the_runtime_alive"
+
 [[python_only]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_runtime_forwards_every_native_setting"
 why = "Checks that every Python constructor keyword reaches the native builder except Python signal handling."

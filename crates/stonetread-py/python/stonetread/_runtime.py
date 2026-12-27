@@ -267,6 +267,14 @@ def _observe_failure[T](future: asyncio.Future[T]) -> None:
         future.exception()
 
 
+async def _stream_result[T](future: asyncio.Future[T]) -> T:
+    # The stream owns this operation, even when the current waiter is cancelled.
+    # shield() can report its later exception to the loop as well as the next reader.
+    if not future.done():
+        await asyncio.wait((future,))
+    return future.result()
+
+
 class Stream[_Item]:
     """An async iterator with shared registration and explicit cleanup.
 
@@ -299,7 +307,7 @@ class Stream[_Item]:
 
     async def _wait_until_open(self) -> None:
         if self._opening is not None:
-            await asyncio.shield(self._opening)
+            await _stream_result(self._opening)
             self._opening = None
 
     async def open(self) -> Self:
@@ -333,7 +341,7 @@ class Stream[_Item]:
             if self._pending is None:
                 self._pending = asyncio.ensure_future(read())
                 self._pending.add_done_callback(_observe_failure)
-            item = await asyncio.shield(self._pending)
+            item = await _stream_result(self._pending)
         except asyncio.CancelledError:
             raise
         except BaseException:
@@ -361,7 +369,7 @@ class Stream[_Item]:
                 self._closing = asyncio.ensure_future(close())
                 self._closing.add_done_callback(_observe_failure)
         if self._closing is not None:
-            await asyncio.shield(self._closing)
+            await _stream_result(self._closing)
 
 
 class ResponseStream(Stream["Frame"]):
@@ -942,6 +950,10 @@ class Runtime:
         source, opening = native.watch_tasks(thread, by)
         updates = Stream(source.next_tasks, source.close, opening)
         try:
+            await updates.open()
+            # A suspended generator retains its locals. Once registered, the
+            # subscription can outlive the runtime and report its shutdown.
+            del self, native
             async for tasks in updates:
                 yield tasks
         finally:

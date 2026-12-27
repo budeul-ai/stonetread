@@ -7,6 +7,7 @@ import asyncio
 import contextvars
 import functools
 import gc
+import inspect
 import logging
 import threading
 import time
@@ -145,6 +146,59 @@ async def test_cancelling_before_first_poll_does_not_call_the_tool(monkeypatch: 
     assert calls == []
     assert await deliver.call(ctx, {"message": "wanted"}) == "sent"
     assert calls == ["wanted"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay_cancel", [False, True])
+async def test_cancelled_sync_hook_closes_its_late_coroutine(
+    monkeypatch: pytest.MonkeyPatch, delay_cancel: bool,
+) -> None:
+    from stonetread import _invoke
+
+    entered, release = threading.Event(), threading.Event()
+    stopped = asyncio.Event()
+    invoke = _invoke.invoke
+    ran = []
+
+    async def track(*args: Any) -> Any:
+        # In one ordering the asyncio cancellation arrives first. In the other,
+        # let the worker finish after Rust has already cancelled its delivery token.
+        try:
+            call = invoke(*args)
+            if delay_cancel:
+                return await asyncio.shield(call)
+            return await call
+        finally:
+            stopped.set()
+
+    async def body() -> str:
+        ran.append(True)
+        return "late"
+
+    result = body()
+
+    @tool
+    def delayed() -> Any:
+        """Produce a coroutine after the synchronous part returns."""
+        entered.set()
+        release.wait(5)
+        return result
+
+    monkeypatch.setattr(_invoke, "invoke", track)
+    try:
+        async with asyncio.timeout(5):
+            caller = asyncio.create_task(delayed.call(tool_context("a"), {}))
+            await wait_until(entered.is_set)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            await stopped.wait()
+            release.set()
+            await wait_until(lambda: inspect.getcoroutinestate(result) == inspect.CORO_CLOSED)
+            assert ran == []
+    finally:
+        release.set()
+        result.close()
 
 
 @pytest.mark.asyncio
