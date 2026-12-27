@@ -232,13 +232,34 @@ impl AllowedBy {
 /// information, never a permission or a reservation against concurrent calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ToolAttempt {
+pub struct ToolAdmission {
     /// How this dispatch was admitted.
     pub allowed_by: AllowedBy,
     /// The exact remembered approval used for this start, only for [`AllowedBy::Grant`].
     pub grant_id: Option<crate::GrantId>,
     /// Number of repeat starts of this same call after an unknown result.
     pub retries: u8,
+}
+
+impl ToolAdmission {
+    /// For hosts implementing [`ToolHost::inspect_admission`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(allowed_by: AllowedBy, grant_id: Option<crate::GrantId>, retries: u8) -> Self {
+        Self {
+            allowed_by,
+            grant_id,
+            retries,
+        }
+    }
+}
+
+/// A checked admission and the outcome of looking for an earlier equivalent call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ToolAttempt {
+    /// Authorization and retry count of this start.
+    pub admission: ToolAdmission,
     /// Another call to the same destination with equal JSON arguments is
     /// recorded as [`ToolCallStatus::Unknown`] in this operation.
     pub prior_unknown: bool,
@@ -248,16 +269,9 @@ impl ToolAttempt {
     /// For hosts implementing [`ToolHost::inspect_attempt`].
     #[doc(hidden)]
     #[must_use]
-    pub fn new(
-        allowed_by: AllowedBy,
-        grant_id: Option<crate::GrantId>,
-        retries: u8,
-        prior_unknown: bool,
-    ) -> Self {
+    pub fn new(admission: ToolAdmission, prior_unknown: bool) -> Self {
         Self {
-            allowed_by,
-            grant_id,
-            retries,
+            admission,
             prior_unknown,
         }
     }
@@ -1714,6 +1728,20 @@ impl ToolContext {
         &self.parts.origin
     }
 
+    /// Verify how the current invocation started. Pass its registered name
+    /// (`set__member` for a toolset) and the arguments delivered to the tool.
+    /// The built-in host follows only as far as the invocation's original
+    /// turn. It does not scan past outcomes or the task's journal.
+    /// Use [`Self::recheck_grant`] before acting on a remembered approval.
+    pub async fn inspect_admission(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> ToolResult<ToolAdmission> {
+        self.inspect(|host| host.inspect_admission(self, name, arguments))
+            .await
+    }
+
     /// Inspect this running call using its registered name (`set__member` for
     /// a toolset) and the JSON arguments supplied to the tool. A mismatch,
     /// missing history, a gate check or an inactive attempt fails the read.
@@ -1727,6 +1755,14 @@ impl ToolContext {
     /// attest an external result or replace [`Self::recheck_grant`]. Apply
     /// application permissions and remote idempotency separately.
     pub async fn inspect_attempt(&self, name: &str, arguments: &Value) -> ToolResult<ToolAttempt> {
+        self.inspect(|host| host.inspect_attempt(self, name, arguments))
+            .await
+    }
+
+    async fn inspect<'a, T: 'a>(
+        &'a self,
+        query: impl FnOnce(&'a dyn ToolHost) -> BoxFuture<'a, ToolResult<T>>,
+    ) -> ToolResult<T> {
         use futures::future::{Either, select};
 
         let host = self
@@ -1734,12 +1770,7 @@ impl ToolContext {
             .host
             .as_ref()
             .ok_or_else(|| ToolError::new("attempt checks require a running tool"))?;
-        match select(
-            self.cancelled(),
-            host.inspect_attempt(self, name, arguments),
-        )
-        .await
-        {
+        match select(self.cancelled(), query(host.as_ref())).await {
             Either::Right((result, _)) if !self.is_cancelled() => result,
             _ => Err(ToolError::stopped("the tool was stopped")),
         }
@@ -1984,6 +2015,17 @@ pub enum ToolEvent {
 
 /// What the engine does for a running tool.
 pub trait ToolHost: Send + Sync + 'static {
+    /// Check the current invocation. A host that implements full inspection
+    /// may provide a less expensive path for this subset.
+    fn inspect_admission<'a>(
+        &'a self,
+        cx: &'a ToolContext,
+        name: &'a str,
+        arguments: &'a Value,
+    ) -> BoxFuture<'a, ToolResult<ToolAdmission>> {
+        Box::pin(async move { Ok(self.inspect_attempt(cx, name, arguments).await?.admission) })
+    }
+
     /// Read only this active attempt after checking its binding and history.
     fn inspect_attempt<'a>(
         &'a self,

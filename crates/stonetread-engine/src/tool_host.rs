@@ -109,13 +109,26 @@ fn fits(shared: &mut Shared, what: &str, value: &Value) -> bool {
 }
 
 impl ToolHost for Host {
+    fn inspect_admission<'a>(
+        &'a self,
+        cx: &'a ToolContext,
+        name: &'a str,
+        arguments: &'a Value,
+    ) -> BoxFuture<'a, ToolResult<stonetread_core::ToolAdmission>> {
+        Box::pin(async move { Ok(self.inspect(cx, name, arguments, false).await?.0) })
+    }
+
     fn inspect_attempt<'a>(
         &'a self,
         cx: &'a ToolContext,
         name: &'a str,
         arguments: &'a Value,
     ) -> BoxFuture<'a, ToolResult<stonetread_core::ToolAttempt>> {
-        Box::pin(self.inspect(cx, name, arguments))
+        Box::pin(async move {
+            let (admission, prior) = self.inspect(cx, name, arguments, true).await?;
+            let unknown = prior.ok_or_else(|| ToolError::new("tool history is unavailable"))?;
+            Ok(stonetread_core::ToolAttempt::new(admission, unknown))
+        })
     }
 
     fn recheck_grant(&self) -> BoxFuture<'_, ToolResult<()>> {

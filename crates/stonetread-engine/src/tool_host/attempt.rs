@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 use stonetread_core::{
-    AllowedBy, Author, GrantId, RunId, RunRecord, RunRef, RunStatus, RunsOn, ToolAttempt,
+    AllowedBy, Author, GrantId, RunId, RunRecord, RunRef, RunStatus, RunsOn, ToolAdmission,
     ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus, ToolContext, ToolError, ToolResult,
     split_toolset_tool,
 };
@@ -84,7 +84,8 @@ impl Host {
         cx: &ToolContext,
         name: &str,
         args: &Value,
-    ) -> ToolResult<ToolAttempt> {
+        history: bool,
+    ) -> ToolResult<(ToolAdmission, Option<bool>)> {
         // Do not hold a strong reference across an await. Even an inspection
         // in another task must lose its binding when the tool body exits.
         let binding = self
@@ -130,7 +131,7 @@ impl Host {
             return Err(unavailable());
         }
         let prior = self
-            .prior_unknown(cx, &binding, &current, call, args)
+            .check_origin(cx, &binding, &current, call, args, history)
             .await?;
         self.store
             .ensure_visible(&current)
@@ -139,10 +140,8 @@ impl Host {
         if self.binding.strong_count() == 0 || !self.signals.may_start_work() {
             return Err(unavailable());
         }
-        Ok(ToolAttempt::new(
-            self.allowed_by,
-            grant,
-            binding.retries,
+        Ok((
+            ToolAdmission::new(self.allowed_by, grant, binding.retries),
             prior,
         ))
     }
@@ -189,22 +188,33 @@ impl Host {
         Err(unavailable())
     }
 
-    async fn prior_unknown(
+    async fn check_origin(
         &self,
         cx: &ToolContext,
         binding: &Binding,
         current: &RunRecord,
         call: &ToolCallRecord,
         args: &Value,
-    ) -> ToolResult<bool> {
-        let journal = self.task_turns(cx).await?;
-        // Check every link up to the root before deciding. A turn in between
+        history: bool,
+    ) -> ToolResult<Option<bool>> {
+        if !history && call.run_id == self.run {
+            return Ok(None);
+        }
+        let journal = if history {
+            self.task_turns(cx).await?
+        } else {
+            None
+        };
+        // Verify the original call even for an admission-only check. A turn in between
         // can legitimately have had a different tool table, so only require
         // a declaration on a turn whose call is actually being compared.
         let mut chain = HashMap::from([(self.run.clone(), Some(true))]);
         let mut dispatch = current.request.dispatch_id.clone();
         let mut next = current.continues.clone();
         while let Some(id) = next {
+            if !history && chain.contains_key(&call.run_id) {
+                break;
+            }
             if chain.contains_key(&id) || journal.as_ref().is_some_and(|j| !j.contains(&id)) {
                 return Err(unavailable());
             }
@@ -224,6 +234,9 @@ impl Host {
         }
         if chain.get(&call.run_id) != Some(&Some(true)) {
             return Err(unavailable());
+        }
+        if !history {
+            return Ok(None);
         }
         let mut query = ToolCallQuery::new(&self.thread)
             .agent(&self.agent)
@@ -256,9 +269,9 @@ impl Host {
                 continue;
             };
             if same_target && parse_arguments(&row.arguments).map_err(|_| unavailable())? == *args {
-                return Ok(true);
+                return Ok(Some(true));
             }
         }
-        Ok(false)
+        Ok(Some(false))
     }
 }

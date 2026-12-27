@@ -6,6 +6,7 @@ use stonetread::store::{RunRecord, StoreFuture, ToolCallQuery, ToolCallRecord};
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     MissingParent,
+    UnrelatedDispatch,
     WrongRequester,
     Cycle,
     StaleWorker,
@@ -44,6 +45,9 @@ impl Reads {
             let middle = row.status.is_finished() && row.continues.is_some();
             match FAULT.try_with(|fault| *fault) {
                 Ok(Fault::MissingParent) if middle => return Ok(None),
+                Ok(Fault::UnrelatedDispatch) if middle => {
+                    row.request.dispatch_id = Some("other-job".into());
+                }
                 Ok(Fault::WrongRequester) if middle => {
                     row.requested_by = Some(Author::user("other"));
                 }
@@ -128,8 +132,26 @@ impl Toolset for Rack {
                 return Err(ToolsetCallError::Unknown("lost reply".into()));
             }
             if info.prior_unknown {
+                // The current start does not require reading a previous call,
+                // even if a tool from the same request did not return a result.
+                for fault in [Fault::FailedRead, Fault::MissingParent, Fault::DamagedInput] {
+                    let start = FAULT
+                        .scope(fault, cx.inspect_admission(MEMBER, args))
+                        .await
+                        .unwrap();
+                    assert_eq!(start, info.admission);
+                }
+                for fault in [Fault::StaleWorker, Fault::WrongStart, Fault::WrongArguments] {
+                    assert!(
+                        FAULT
+                            .scope(fault, cx.inspect_admission(MEMBER, args))
+                            .await
+                            .is_err()
+                    );
+                }
                 for fault in [
                     Fault::MissingParent,
+                    Fault::UnrelatedDispatch,
                     Fault::Cycle,
                     Fault::WrongRequester,
                     Fault::StaleWorker,

@@ -37,15 +37,17 @@ impl Trace {
                 let log = log.clone();
                 async move {
                     let attempt = cx.inspect_attempt(NAME, &args).await?;
+                    assert_eq!(cx.inspect_admission(NAME, &args).await?, attempt.admission);
                     for (name, wrong) in
                         [("unlock", args.clone()), (NAME, json!({"locker":"other"}))]
                     {
+                        assert!(cx.inspect_admission(name, &wrong).await.is_err());
                         let error = cx.inspect_attempt(name, &wrong).await.unwrap_err();
                         assert!(!error.message().contains("locker"));
                     }
                     assert!(!format!("{attempt:?}").contains("locker-private"));
                     log.0.lock().unwrap().push((cx.clone(), attempt));
-                    if args == input() && !attempt.prior_unknown && attempt.retries == 0 {
+                    if args == input() && !attempt.prior_unknown && attempt.admission.retries == 0 {
                         cx.forbid_unknown_retry();
                         Err(ToolError::unknown("lost receipt"))
                     } else {
@@ -108,10 +110,13 @@ async fn a_new_request_in_the_same_thread_is_separate() -> anyhow::Result<()> {
     );
     assert!(
         seen.iter()
-            .all(|a| a.allowed_by == AllowedBy::Gate && a.retries == 0 && a.grant_id.is_none())
+            .all(|a| a.admission.allowed_by == AllowedBy::Gate
+                && a.admission.retries == 0
+                && a.admission.grant_id.is_none())
     );
     let saved = log.0.lock().unwrap()[0].0.clone();
     assert!(saved.inspect_attempt(NAME, &input()).await.is_err());
+    assert!(saved.inspect_admission(NAME, &input()).await.is_err());
     let fake = tool_context("desk")
         .thread(&thread)
         .run(saved.run_id())
@@ -142,7 +147,7 @@ async fn retry(ask: bool) -> anyhow::Result<()> {
         async move {
             let info = cx.inspect_attempt(NAME, &args).await?;
             log.0.lock().unwrap().push((cx, info));
-            if info.retries == 0 {
+            if info.admission.retries == 0 {
                 Err(ToolError::unknown("lost receipt"))
             } else {
                 Ok("recovered")
@@ -186,7 +191,7 @@ async fn retry(ask: bool) -> anyhow::Result<()> {
     assert_eq!(
         log.attempts()
             .iter()
-            .map(|a| (a.retries, a.prior_unknown))
+            .map(|a| (a.admission.retries, a.prior_unknown))
             .collect::<Vec<_>>(),
         [(0, false), (1, false)]
     );
@@ -197,7 +202,7 @@ async fn retry(ask: bool) -> anyhow::Result<()> {
         assert!(
             calls
                 .iter()
-                .all(|(_, a)| (a.allowed_by == AllowedBy::Approval) == ask)
+                .all(|(_, a)| (a.admission.allowed_by == AllowedBy::Approval) == ask)
         );
     }
     rt.shutdown().await;
@@ -240,7 +245,7 @@ async fn inspection_does_not_renew_a_grant_or_outlive_a_cancelled_dispatch() -> 
     rt.revoke_grant(grant.id, &owner()).await?;
     let info = cx.inspect_attempt(NAME, &json!({})).await.unwrap();
     assert_eq!(
-        (info.allowed_by, info.grant_id),
+        (info.admission.allowed_by, info.admission.grant_id),
         (AllowedBy::Grant, Some(grant.id))
     );
     assert!(cx.recheck_grant().await.is_err());
@@ -310,7 +315,13 @@ async fn check_restart(store: impl IntoStore, reopened: impl IntoStore) -> anyho
     let actual = log
         .attempts()
         .into_iter()
-        .map(|a| (a.allowed_by, a.grant_id, a.prior_unknown))
+        .map(|a| {
+            (
+                a.admission.allowed_by,
+                a.admission.grant_id,
+                a.prior_unknown,
+            )
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         actual,

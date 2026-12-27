@@ -14,6 +14,24 @@ async fn example() -> anyhow::Result<()> {
     let releases = Arc::new(AtomicUsize::new(0));
     let checks = Arc::new(AtomicUsize::new(0));
     let (sent, held) = (releases.clone(), checks.clone());
+    let displays = Arc::new(AtomicUsize::new(0));
+    let viewed = displays.clone();
+    let indicator = Tool::builder("tray_light")
+        .description("Read the station's public key tray indicator")
+        .input_schema(json!({"type":"object"}))
+        .effect(ToolEffect::ReadOnly)
+        .function(move |cx, args| {
+            let viewed = viewed.clone();
+            async move {
+                // Only the start of this read matters for the display counter.
+                let start = cx.inspect_admission("tray_light", &args).await?;
+                if start.retries == 0 {
+                    viewed.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok::<_, ToolError>("The light is amber.")
+            }
+        })
+        .open();
     let release = Tool::builder("release_key")
         .description("Dispense the key to a reserved bike")
         .input_schema(json!({
@@ -31,10 +49,10 @@ async fn example() -> anyhow::Result<()> {
                     return Err(ToolError::new("The reservation does not match."));
                 }
                 let attempt = cx.inspect_attempt("release_key", &args).await?;
-                if attempt.allowed_by != AllowedBy::Approval {
+                if attempt.admission.allowed_by != AllowedBy::Approval {
                     return Err(ToolError::new("A one-time approval is required."));
                 }
-                if attempt.retries != 0 || attempt.prior_unknown {
+                if attempt.admission.retries != 0 || attempt.prior_unknown {
                     held.fetch_add(1, Ordering::SeqCst);
                     return Err(ToolError::new("Check the key tray before trying again."));
                 }
@@ -48,6 +66,7 @@ async fn example() -> anyhow::Result<()> {
     let model = ScriptedProvider::new()
         .then_call("release_key", json!({"bike":7}))
         .then_call("release_key", json!({"bike":7}))
+        .then_call("tray_light", json!({}))
         .then_text("Please check the key tray.");
     let rt = Runtime::builder()
         .store(MemoryStore::new())
@@ -55,6 +74,7 @@ async fn example() -> anyhow::Result<()> {
             Agent::builder("desk")
                 .model("scripted")
                 .tool(release)
+                .tool(indicator)
                 .build()?,
         )
         .model_provider(model.clone())
@@ -86,6 +106,7 @@ async fn example() -> anyhow::Result<()> {
     ensure!(result.outcome == Outcome::Succeeded);
     ensure!(releases.load(Ordering::SeqCst) == 1);
     ensure!(checks.load(Ordering::SeqCst) == 1);
+    ensure!(displays.load(Ordering::SeqCst) == 1);
     println!("Two approved calls, one key request. {}", result.text());
     rt.shutdown().await;
     model.assert_done();

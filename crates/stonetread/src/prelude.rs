@@ -41,6 +41,8 @@ pub use crate::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
 #[cfg(feature = "mysql")]
 pub use crate::{MysqlAgents, MysqlJobs, MysqlStore};
 pub use crate::{RunKind, RunUsage, TaskUsage, ThreadUsage};
-pub use crate::{RunRelations, RunToolOutcome, ToolAttempt, ToolResultRef, VerifiedToolResult};
+pub use crate::{
+    RunRelations, RunToolOutcome, ToolAdmission, ToolAttempt, ToolResultRef, VerifiedToolResult,
+};
 pub use crate::{agent_resolver_fn, context_source_fn, run_observer_fn};
 pub use futures::future::BoxFuture;

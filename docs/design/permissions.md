@@ -214,7 +214,9 @@ let options = TaskOptions::new().reuse_resource_grants(true);
 
 ### 실행 중인 도구가 앞선 요청 확인하기
 
-Rust의 도구 본문은 `cx.inspect_attempt("release_key", &args).await?`로 현재 호출의 허용 근거(`allowed_by`), 사용한 Grant ID(`grant_id`), 같은 호출의 재시도 횟수(`retries`)를 읽을 수 있다. Toolset은 `"station__release_key"`처럼 등록된 전체 이름을 넣는다. 저장한 이름과 실행 인자 JSON이 일치해야 한다. 게이트 평가 중이거나 실행이 끝났거나 중간 기록을 확인할 수 없으면 오류를 반환한다.
+Rust의 도구 본문은 `cx.inspect_admission("tray_light", &args).await?`로 현재 호출의 허용 근거(`allowed_by`), 사용한 Grant ID(`grant_id`), 같은 호출의 재시도 횟수(`retries`)를 읽을 수 있다. 실행기는 이번 호출을 제안한 단계까지만 대조한다. 다른 호출의 결과와 Task 전체 이력을 읽지 않는다. Toolset은 `"station__release_key"`처럼 등록된 전체 이름을 넣는다. 저장한 이름과 실행 인자 JSON이 일치해야 한다. 게이트 평가 중이거나 실행이 끝났거나 이번 호출을 검증할 수 없으면 오류를 반환한다.
+
+앞선 실행 결과까지 필요하면 `cx.inspect_attempt("release_key", &args).await?`를 사용한다. `admission`에 같은 시작 정보가 담기고 `prior_unknown`에 앞선 호출의 확인 결과가 담긴다. 이미 종료한 단계에서 제기한 비차단 질문에 늦게 답하면 답변을 읽는 실행은 그 질문을 제기한 단계의 이력을 이어간다.
 
 `prior_unknown`은 다른 호출 ID로 같은 요청자·Agent·도구·대상·계정 소유자·인자가 이미 `unknown`으로 기록됐는지 알려 준다. 독립 Task에서는 해당 Task의 이전 회차와 현재 회차만 조사한다. 일반 실행에서는 현재 Run과 `continues`로 이어진 선행 Run만 조사한다. 같은 대화의 별도 요청이나 같은 인스턴스의 새 Task는 제외한다. 원래 인자, 응답 본문, 계정 정보는 반환하지 않는다.
 
