@@ -14,6 +14,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `packaged-skill` | [회의록 양식](src/bin/packaged-skill.rs)을 임시 폴더에 만들고 읽는다. 승인 대기 중에는 원래 호출에 읽기 분류만 있고, 사용자가 승인한 뒤에야 결과가 생긴다. |
 | `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
 | `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |
+| `print-shop` | [인쇄소의 스캐너와 라벨 프린터](src/bin/print-shop.rs). 같은 스캐너를 쓰는 두 작업에는 `exclusive`를 지정한다. 라벨은 병렬로 출력하고, 지도 스캔 취소가 확인되면 사진 스캔을 시작한다. 장비와 모델은 모의 실행한다. |
 | `visit-request` | [도서관 열람 신청](src/bin/visit-request.rs). 실행 준비 시 열람실 업무인지 확인하고, 자료 도착과 방문 시간 입력 중 어느 실행에 답변이 남았는지 구분한다. 메모리 저장소와 합성 모델을 쓴다. |
 | `app-proof-desk` | [조류 도감 인쇄 전 검토](https://budeul-ai.github.io/stonetread/examples/multi-agent/#proof-desk). 조판 인계와 도판 판본별 승인, 병렬 검토, 부적합 도판의 인쇄 보류를 외부 계정 없이 확인한다. [Rust 앱](src/bin/app-proof-desk.rs) · [조판 작업](src/bin/app-proof-desk/typesetter.rs) |
 | `app-greenhouse` | [온실의 교대 기록](src/bin/app-greenhouse.rs). 공개 SDK로 재배 구역별 기억을 고른다. 지연된 갱신이 최신 기록을 덮지 않는지, 철회 직후 메모가 사라지는지 확인한다. |

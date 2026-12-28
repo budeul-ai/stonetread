@@ -21,7 +21,13 @@ impl PyTaskGraph {
             let row = row?;
             let name = row.getattr("node")?.extract::<String>()?;
             let after = row.getattr("after")?.extract::<Vec<String>>()?;
-            entries.push(TaskNode::new(name).after(after));
+            let mut node = TaskNode::new(name).after(after);
+            if let Some(key) = row.getattr_opt("exclusive")?
+                && !key.is_none()
+            {
+                node = node.exclusive(key.extract::<String>()?);
+            }
+            entries.push(node);
         }
         let graph = TaskGraph::new(entries).map_err(|err| errors::to_py(py, &err))?;
         Ok(Self { graph })
