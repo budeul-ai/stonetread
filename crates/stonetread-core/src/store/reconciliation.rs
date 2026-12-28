@@ -121,11 +121,9 @@ fn opted_in(
     };
     call.runs_on == RunsOn::Toolset
         && approval.body.toolset.as_deref() == Some(set)
-        && original
-            .request
-            .team
-            .as_ref()
-            .is_some_and(|link| link.task == link.root)
+        // approved_once checks the exact task, requester and instance.
+        // related_runs binds the approval carrier to the same TeamLink.
+        && original.request.team.is_some()
         && [original, execution].iter().all(|run| {
             run.agent_snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.key == run.agent

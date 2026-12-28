@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.17
+
+- A Rust toolset that opts into `observe_only_on_unknown()` can now wait for a host observation in a child task after a one-time owner approval. Previously a lost reply ended the call without waiting for the host.
+- Use the task ID from the pending question's origin to reopen the child after a restart. The original call stays unknown, the observation is recorded separately and the operation cannot be resent. The [museum example](examples/museum/examples/return_check.rs) exercises this flow.
+- No store migration is required.
+
 ## 0.3.16
 
 - Rust and Python applications can give independent tasks a shared resource key with `TaskNode::exclusive` or `TaskNode(..., exclusive=...)`. For example, the [print shop](examples/handbook/src/bin/print-shop.rs) can print labels while a map uses the scanner. A photo can use that scanner once the map scan ends, even if it was cancelled.

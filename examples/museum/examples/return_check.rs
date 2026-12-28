@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use stonetread::model::{ChatMessage, ModelError, ModelProvider, ModelRequest, ModelStream};
 use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::testing::{Reply, ScriptedProvider};
 use stonetread::time::UtcDateTime;
 use stonetread::{
     RetryTarget, ToolCallStatus, ToolObservation, Toolset, ToolsetCall, ToolsetCallError,
@@ -193,6 +193,13 @@ async fn open(
         .model_provider(model)
         .delegated_approvals(true)
         .agent(
+            Agent::builder("curator")
+                .model(format!("{model_name}:curator"))
+                .collaboration(Collaboration::new())
+                .subagent(Subagent::new("desk").description("Record folio returns"))
+                .build()?,
+        )
+        .agent(
             Agent::builder("desk")
                 .model(model_name)
                 .collaboration(Collaboration::new())
@@ -353,5 +360,75 @@ async fn a_new_call_id_cannot_return_the_same_loan_twice() -> stonetread::Result
     )));
     assert_eq!(desk.register.lock().expect("register").len(), 1);
     rt.shutdown().await;
+    Ok(())
+}
+
+// The curator can see the pending question. Only the desk's own task can
+// match a register entry to that attempt, even after a restart.
+#[tokio::test(flavor = "current_thread")]
+async fn a_curator_delegates_the_return_without_inheriting_the_desk_account()
+-> stonetread::Result<()> {
+    let owner = Author::user("librarian");
+    let desk = Desk {
+        librarian: owner.clone(),
+        register: Arc::default(),
+    };
+    let model = ScriptedProvider::new();
+    model.queue_for(
+        "curator",
+        Reply::call(
+            "spawn_agent",
+            json!({"agent":"desk","task":"Return F-18 on loan L-17"}),
+        ),
+    );
+    model.queue_for(
+        "curator",
+        Reply::call(
+            "wait_agent",
+            json!({"tasks":[],"mode":"all","timeout_ms":30000}),
+        ),
+    );
+    model.queue_for("curator", Reply::text("The return is recorded."));
+    model.queue(Reply::call(TOOL, json!({"loan":LOAN,"folio":FOLIO})));
+    model.queue(Reply::text("The register confirms this return."));
+
+    let store = MemoryStore::new();
+    let thread = ThreadId::generate();
+    let first = open(store.clone(), &desk, model.clone()).await?;
+    let lead = first
+        .start_task(&thread, "curator", &owner, "return-18", "Check the loan")
+        .await?;
+    let approval = lead
+        .wait_for_questions(&owner)
+        .await?
+        .expect("approval")
+        .remove(0);
+    first
+        .answer(&thread, [Answer::approve(&approval.id)], &owner)
+        .await?;
+    let wait = lead
+        .wait_for_questions(&owner)
+        .await?
+        .expect("register")
+        .remove(0);
+    assert!(wait.is_observation_only());
+    let worker = wait.origin.task.as_deref().expect("child");
+    assert_ne!(worker, lead.id());
+    first.shutdown().await;
+
+    let next = open(store, &desk, model.clone()).await?;
+    let task = next.task_handle(&thread, worker).await?;
+    let parent = next.task_handle(&thread, lead.id()).await?;
+    let target = task
+        .retry_target(&owner, &wait)
+        .await?
+        .expect("approved call");
+    let read = desk.check(&owner, &target).expect("register entry");
+    assert!(!parent.reconcile_retry(&owner, &target, &read).await?);
+    assert!(task.reconcile_retry(&owner, &target, &read).await?);
+    assert_eq!(parent.wait().await?.status, TaskStatus::Completed);
+    assert_eq!(desk.register.lock().expect("register").len(), 1);
+    next.shutdown().await;
+    model.assert_done();
     Ok(())
 }

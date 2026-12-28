@@ -246,14 +246,14 @@ async fn an_ordinary_conversation_cannot_park_a_private_observation() -> Result<
 }
 
 #[tokio::test]
-async fn an_approved_child_keeps_the_toolsets_final_unknown_policy() -> Result<()> {
+async fn only_the_approved_child_can_accept_the_host_read_after_restart() -> Result<()> {
     let app = Fixture::new();
     let lead = Agent::builder("lead")
         .model("scripted:lead")
         .collaboration(Collaboration::new())
         .subagent(Subagent::new("desk").description("Check loans"))
         .build()?;
-    let rt = app.builder()?.agent(lead).build().await?;
+    let rt = app.builder()?.agent(lead.clone()).build().await?;
     app.model.queue_for(
         "lead",
         Reply::call("spawn_agent", json!({"agent":"desk","task":"Return"})),
@@ -265,10 +265,11 @@ async fn an_approved_child_keeps_the_toolsets_final_unknown_policy() -> Result<(
             json!({"tasks":[],"mode":"all","timeout_ms":30000}),
         ),
     );
-    app.model.queue_for("lead", Reply::text("Check manually."));
+    app.model
+        .queue_for("lead", Reply::text("Register checked."));
     app.model
         .queue(Reply::call(RETURN, json!({"loan":PRIVATE})));
-    app.model.queue(Reply::text("Return unconfirmed."));
+    app.model.queue(Reply::text(FINAL));
     let root = rt
         .start_task(&app.thread, "lead", &app.owner, "child", "Check the desk")
         .await?;
@@ -276,23 +277,63 @@ async fn an_approved_child_keeps_the_toolsets_final_unknown_policy() -> Result<(
         .await??
         .context("child approval")?
         .remove(0);
-    assert_ne!(q.origin.task.as_deref(), Some(root.id()));
+    let child_id = q.origin.task.as_deref().context("assigned child")?;
+    assert_ne!(child_id, root.id());
     assert_eq!(q.kind, QuestionKind::Approval);
     rt.answer(&app.thread, [Answer::approve(&q.id)], &app.owner)
         .await?;
-    assert!(
-        timeout(WAIT, root.wait_for_questions(&app.owner))
-            .await??
-            .is_none()
-    );
-    let calls = root.tool_outcomes(&app.owner).await?;
-    let call = calls
-        .iter()
-        .find(|c| c.tool == RETURN)
-        .context("original call")?;
-    assert_eq!(call.status, ToolCallStatus::Unknown);
-    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+    let owner = &app.owner;
+    let child = rt.task_handle(&app.thread, child_id).await?;
+    let wait = app.question(&child, QuestionKind::Retry).await?;
+    assert!(wait.is_observation_only());
+    assert_eq!(wait.origin, q.origin);
+    let target = child.retry_target(owner, &wait).await?.context("target")?;
+    let id = root.id().to_owned();
     rt.shutdown().await;
+    drop((root, child, rt));
+
+    let next = app.builder()?.agent(lead).build().await?;
+    let root = next.task_handle(&app.thread, &id).await?;
+    let child = next.task_handle(&app.thread, child_id).await?;
+    assert!(
+        next.answer(&app.thread, [Answer::approve(&wait.id)], owner)
+            .await
+            .is_err()
+    );
+    assert!(root.retry_target(owner, &wait).await?.is_none());
+    let read = observed()?;
+    assert!(!root.reconcile_retry(owner, &target, &read).await?);
+    let mut changed = target.clone();
+    changed.retry.origin.task = Some(id);
+    assert!(!child.reconcile_retry(owner, &changed, &read).await?);
+    assert_eq!(
+        child.retry_target(owner, &wait).await?,
+        Some(target.clone())
+    );
+    assert!(child.reconcile_retry(owner, &target, &read).await?);
+    assert!(child.reconcile_retry(owner, &target, &read).await?);
+    app.completed(&child).await?;
+    assert_eq!(
+        timeout(WAIT, root.wait()).await??.status,
+        TaskStatus::Completed
+    );
+    let calls = child.tool_outcomes(owner).await?;
+    let [call] = calls.as_slice() else {
+        anyhow::bail!("expected only the approved call")
+    };
+    assert_eq!(call.status, ToolCallStatus::Unknown);
+    assert!(child.tool_result(owner, call).await?.is_none());
+    assert_eq!(
+        child
+            .tool_observation(owner, call)
+            .await?
+            .context("read")?
+            .observation,
+        read
+    );
+    assert!(root.tool_observation(owner, call).await?.is_none());
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+    next.shutdown().await;
     app.model.assert_done();
     Ok(())
 }
