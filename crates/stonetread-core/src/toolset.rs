@@ -149,7 +149,7 @@ pub struct ToolsetToolBuilder {
 
 impl ToolsetToolBuilder {
     /// For a toolset that forbids retries, wait for a host observation if
-    /// the reply to a one-time, owner-approved root task call is lost.
+    /// the reply to a one-time, owner-approved task call is lost.
     /// The host may reconcile the original attempt, but nobody can approve
     /// a resend. A per-call [`ToolContext::forbid_unknown_retry`] still
     /// ends the attempt immediately, without waiting for an observation.
