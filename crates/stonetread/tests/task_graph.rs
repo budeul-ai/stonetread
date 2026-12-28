@@ -386,6 +386,25 @@ async fn host(store: MemoryStore, model: &ScriptedProvider) -> Runtime {
         .unwrap()
 }
 
+// Recreate the graph from one observed root, including after a restart.
+fn scanner_actions(current: &TaskSnapshot) -> Vec<A> {
+    let graph = TaskGraph::new([
+        TaskNode::new("photo").exclusive("flatbed"),
+        TaskNode::new("cover").exclusive("flatbed"),
+    ])
+    .unwrap();
+    let plan = graph
+        .plan(
+            [
+                ("photo", O::pending()),
+                ("cover", O::from_snapshot(current).unwrap()),
+            ],
+            2,
+        )
+        .unwrap();
+    actions(&plan)
+}
+
 #[tokio::test]
 async fn recovers_existing_roots_and_confirms_cancellation() {
     tokio::time::timeout(Duration::from_secs(20), recover())
@@ -451,24 +470,8 @@ async fn recover() {
     paused.entered().await;
     let live = resumed.task_handle(&thread, second.id()).await.unwrap();
     // On reconnect, the new graph only needs the existing root's snapshot.
-    let scanner = TaskGraph::new([
-        TaskNode::new("another").exclusive("flatbed"),
-        TaskNode::new("second").exclusive("flatbed"),
-    ])
-    .unwrap();
-    let scanner_plan = |snapshot: &stonetread::TaskSnapshot| {
-        scanner
-            .plan(
-                [
-                    ("another", O::pending()),
-                    ("second", O::from_snapshot(snapshot).unwrap()),
-                ],
-                2,
-            )
-            .unwrap()
-    };
     assert_eq!(
-        actions(&scanner_plan(&live.snapshot().await.unwrap())),
+        scanner_actions(&live.snapshot().await.unwrap()),
         [A::Wait, A::Wait]
     );
     let stop = graph
@@ -486,7 +489,7 @@ async fn recover() {
     paused.release();
     let cancelled = live.wait().await.unwrap();
     assert_eq!(cancelled.status, S::Cancelled);
-    assert_eq!(actions(&scanner_plan(&cancelled)), [A::Start, A::Settled]);
+    assert_eq!(scanner_actions(&cancelled), [A::Start, A::Settled]);
     assert!(
         graph
             .stop_all([
@@ -528,23 +531,6 @@ async fn restores_exclusive_key_while_approval_is_pending() {
                 )
                 .build()
         };
-        let assess = |current: &TaskSnapshot| {
-            let graph = TaskGraph::new([
-                TaskNode::new("photo").exclusive("flatbed"),
-                TaskNode::new("cover").exclusive("flatbed"),
-            ])
-            .unwrap();
-            let plan = graph
-                .plan(
-                    [
-                        ("photo", O::pending()),
-                        ("cover", O::from_snapshot(current).unwrap()),
-                    ],
-                    2,
-                )
-                .unwrap();
-            actions(&plan)
-        };
         let thread = ThreadId::generate();
         let by = Author::user("owner");
         let initial = open().await.unwrap();
@@ -557,7 +543,7 @@ async fn restores_exclusive_key_while_approval_is_pending() {
         assert_eq!(questions[0].kind, QuestionKind::Approval);
         let before = task.snapshot().await.unwrap();
         assert_eq!(before.status, S::WaitingInput);
-        assert_eq!(assess(&before), [A::Wait, A::Wait]);
+        assert_eq!(scanner_actions(&before), [A::Wait, A::Wait]);
         initial.shutdown().await;
         drop(task);
         drop(initial);
@@ -570,14 +556,14 @@ async fn restores_exclusive_key_while_approval_is_pending() {
         );
         let waiting = task.snapshot().await.unwrap();
         assert_eq!(waiting.status, S::WaitingInput);
-        assert_eq!(assess(&waiting), [A::Wait, A::Wait]);
+        assert_eq!(scanner_actions(&waiting), [A::Wait, A::Wait]);
         restored
             .answer(&thread, [Answer::approve(&questions[0].id)], &by)
             .await
             .unwrap();
         let done = task.wait().await.unwrap();
         assert_eq!(done.status, S::Completed);
-        assert_eq!(assess(&done), [A::Start, A::Settled]);
+        assert_eq!(scanner_actions(&done), [A::Start, A::Settled]);
         let calls = task.tool_outcomes(&by).await.unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].status, stonetread::ToolCallStatus::Succeeded);
