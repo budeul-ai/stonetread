@@ -588,8 +588,10 @@ impl Runtime {
             .await
     }
 
-    /// Adds messages without a run. Returns the thread's last message sequence number. A
-    /// message that answers a question that does not wait must have an author.
+    /// Adds messages without a run. Returns the thread's last message sequence number,
+    /// which can be later than a repeated message. Use [`Self::public_message`] to verify
+    /// the original visible row by ID after a lost response. A message that answers a
+    /// question that does not wait must have an author.
     pub async fn append(
         &self,
         thread_id: &ThreadId,
@@ -1050,6 +1052,31 @@ impl Runtime {
         let messages = self.inner.store.messages(&MessageQuery::new(scope)).await?;
         stonetread_engine::visibility::ensure_thread(&*self.inner.store, thread_id).await?;
         Ok(messages)
+    }
+
+    /// Read one stored message in an authorized conversation. Its ID must match
+    /// exactly, `visible` must be true and `for_agent` must be absent. Returns
+    /// `None` if the conversation or that public message does not exist.
+    ///
+    /// This is a host read. The row includes the store's projection of metadata
+    /// and tool calls. Authorize access separately and compare the expected author,
+    /// role, content and metadata before treating an append as acknowledged.
+    /// The ID alone does not prove that this was your message.
+    ///
+    /// The built-in stores seek by key. Without [`Store::supports_public_id_hint`],
+    /// the runtime scans bounded sequence ranges through [`Store::messages`],
+    /// including ranges whose results the application filtered out.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ID` for an invalid ID, `THREAD_DELETED` for a deleted
+    /// conversation and `SHUT_DOWN` after shutdown. Store failures propagate.
+    pub async fn public_message(
+        &self,
+        thread_id: &ThreadId,
+        id: impl Into<crate::MessageId>,
+    ) -> Result<Option<StoredMessage>> {
+        self.open()?;
+        crate::output::public_message(self.inner.store.as_ref(), thread_id, id.into()).await
     }
 
     /// Reads committed public assistant text in a conversation the application has authorized.

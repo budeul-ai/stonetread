@@ -2730,6 +2730,14 @@ pub trait Store: Send + Sync + 'static {
         })
     }
 
+    /// Whether [`Self::messages`] always applies [`MessageQuery::public_id_hint`]
+    /// before limiting rows. Only then does an empty result establish that
+    /// there is no matching public message anywhere in the requested range.
+    /// Wrappers that discard the hint should keep the default.
+    fn supports_public_id_hint(&self) -> bool {
+        false
+    }
+
     /// A thread's messages that match the query.
     ///
     /// - **RD1.** `messages` returns rows in `seq` order. An assistant message read back has
@@ -3098,6 +3106,7 @@ mod tests {
                 roles: Vec::new(),
                 context_for: None,
                 visible_only: false,
+                public_id_hint: None,
                 limit: None,
             }
         );
@@ -3345,6 +3354,7 @@ mod tests {
                 roles: vec![Role::User, Role::Assistant],
                 context_for: None,
                 visible_only: true,
+                public_id_hint: None,
                 limit: Some(20),
             }
         );

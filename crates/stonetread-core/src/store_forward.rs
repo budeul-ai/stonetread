@@ -18,7 +18,8 @@ pub use time::UtcDateTime;
 /// An inherent impl can expose just the reads used by subscriptions, e.g.
 /// `forward_store_methods!((pub(crate) inner); subscription_reads, event_pages);`.
 /// The `reads` group includes `subscription_reads`.
-/// [`Store::team_store`](crate::Store::team_store) and
+/// [`Store::team_store`](crate::Store::team_store),
+/// [`Store::supports_public_id_hint`](crate::Store::supports_public_id_hint) and
 /// [`Store::supports_delegated_approvals`](crate::Store::supports_delegated_approvals)
 /// are outside these groups. Forward them explicitly only when the wrapper
 /// supports all the corresponding reads and writes.

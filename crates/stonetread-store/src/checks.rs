@@ -15,10 +15,10 @@ use stonetread_core::limits::{
 };
 use stonetread_core::{
     Answer, AnswerKind, CancelTarget, ClientToolResult, Error, EventBatch, EventDraft, EventPlan,
-    ExecutionScope, GrantLookup, Message, ModelCallFinish, ModelCallStart, NewCompaction,
-    NewQuestion, NewRun, NewToolCall, PostQuestion, QuestionKind, QuestionQuery, Result, RunFinish,
-    RunPreparation, RunRef, RunStartWrite, StepWrite, SubagentPark, ThreadInput, ThreadMoment,
-    ToolCallQuery, ToolCallStart, ToolCallUpdate,
+    ExecutionScope, GrantLookup, Message, MessageQuery, ModelCallFinish, ModelCallStart,
+    NewCompaction, NewQuestion, NewRun, NewToolCall, PostQuestion, QuestionKind, QuestionQuery,
+    Result, RunFinish, RunPreparation, RunRef, RunStartWrite, StepWrite, SubagentPark, ThreadInput,
+    ThreadMoment, ToolCallQuery, ToolCallStart, ToolCallUpdate,
 };
 
 pub(crate) fn cleanup_batch(operation: &str, max_rows: u32) -> Result<()> {
@@ -61,6 +61,18 @@ pub(crate) fn runs(runs: &[RunRef]) -> Result<()> {
 /// Every thread of a list.
 pub(crate) fn threads(threads: &[ExecutionScope]) -> Result<()> {
     threads.iter().try_for_each(ExecutionScope::validate)
+}
+
+/// Both stores accept the same message keys, including on an empty thread.
+pub(crate) fn messages_query(query: &MessageQuery) -> Result<()> {
+    query.scope.validate()?;
+    if let Some(run) = &query.run {
+        run.validate()?;
+    }
+    if let Some(id) = &query.public_id_hint {
+        id.validate()?;
+    }
+    Ok(())
 }
 
 /// A tool call query: its thread, its run and every id of its list.

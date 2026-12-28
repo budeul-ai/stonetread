@@ -43,7 +43,7 @@ async fn standalone_journal_is_inaccessible_to_conversation_operations() -> ston
         .run(
             RunRequest::threadless("wiki")
                 .run_id("article")
-                .message(Message::user("sources")),
+                .message(Message::user("sources").id("source")),
         )
         .await?;
     assert_eq!(run.wait().await?.text(), "draft");
@@ -62,6 +62,7 @@ async fn standalone_journal_is_inaccessible_to_conversation_operations() -> ston
 
     let named = ThreadId::parse("article")?;
     assert!(store.thread(&ExecutionScope::from(&named)).await?.is_none());
+    assert!(runtime.public_message(&named, "source").await?.is_none());
     assert_eq!(
         runtime
             .run_summaries(stonetread::RunSummaryQuery::new().threads([&named]))
@@ -79,7 +80,17 @@ async fn standalone_journal_is_inaccessible_to_conversation_operations() -> ston
             .code(),
         ErrorCode::RunNotFound
     );
-    runtime.append(&named, [Message::user("unrelated")]).await?;
+    runtime
+        .append(&named, [Message::user("unrelated").id("source")])
+        .await?;
+    assert_eq!(
+        runtime
+            .public_message(&named, "source")
+            .await?
+            .expect("public message")
+            .content,
+        "unrelated"
+    );
     runtime.cancel_thread(&named).await?;
     runtime.delete_thread(&named).await?;
     assert_eq!(

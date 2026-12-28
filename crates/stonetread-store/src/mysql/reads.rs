@@ -407,28 +407,24 @@ pub(super) async fn messages(store: &MysqlStore, query: &MessageQuery) -> Res<Ve
 /// whose entries carry the primary key `(scope, seq)`, so they come in `seq` order too
 /// and only the run's rows are read, however long the thread.
 fn messages_statement(thread: u64, query: &MessageQuery) -> (String, Vec<Bind>) {
-    let (mut sql, mut binds) = match &query.run {
-        Some(run) => (
-            format!(
-                "SELECT {MESSAGE_COLUMNS} FROM st_messages m FORCE INDEX (ix_messages_run) \
-                 WHERE m.run_id = (SELECT mr.id FROM st_runs mr WHERE mr.scope_id = ? AND mr.run_key = ?) \
-                 AND m.scope_id = ? AND m.seq > ?"
-            ),
-            vec![
-                Bind::Number(thread),
-                Bind::Text(run.to_string()),
-                Bind::Number(thread),
-                Bind::Number(query.after_seq),
-            ],
-        ),
-        None => (
-            format!(
-                "SELECT {MESSAGE_COLUMNS} FROM st_messages m FORCE INDEX (PRIMARY) \
-                 WHERE m.scope_id = ? AND m.seq > ?"
-            ),
-            vec![Bind::Number(thread), Bind::Number(query.after_seq)],
-        ),
+    let index = match (&query.public_id_hint, &query.run) {
+        (Some(_), _) => "uq_messages_key",
+        (None, Some(_)) => "ix_messages_run",
+        (None, None) => "PRIMARY",
     };
+    let mut sql = format!(
+        "SELECT {MESSAGE_COLUMNS} FROM st_messages m FORCE INDEX ({index}) \
+         WHERE m.scope_id = ? AND m.seq > ?"
+    );
+    let mut binds = vec![Bind::Number(thread), Bind::Number(query.after_seq)];
+    if let Some(id) = &query.public_id_hint {
+        sql.push_str(" AND m.for_agent_key = '' AND m.message_key = ?");
+        binds.push(Bind::Text(id.to_string()));
+    }
+    if let Some(run) = &query.run {
+        sql.push_str(" AND m.run_id = (SELECT mr.id FROM st_runs mr WHERE mr.scope_id = ? AND mr.run_key = ?)");
+        binds.extend([Bind::Number(thread), Bind::Text(run.to_string())]);
+    }
     if let Some(through) = query.through_seq {
         sql.push_str(" AND m.seq <= ?");
         binds.push(Bind::Number(through));
@@ -441,7 +437,7 @@ fn messages_statement(thread: u64, query: &MessageQuery) -> (String, Vec<Bind>) 
         );
         binds.push(Bind::Text(agent.to_string()));
     }
-    if query.visible_only {
+    if query.visible_only || query.public_id_hint.is_some() {
         sql.push_str(" AND m.visible = 1");
     }
     if !query.roles.is_empty() {
@@ -854,6 +850,11 @@ mod tests {
         assert!(!extra.contains("filesort"), "{extra}");
         let (key, extra) = explain(MessageQuery::new("t-1")).await;
         assert_eq!(key.as_deref(), Some("PRIMARY"), "{extra}");
+        assert!(!extra.contains("filesort"), "{extra}");
+        let mut lookup = MessageQuery::new("t-1").visible_only().limit(100);
+        lookup.public_id_hint = Some("m-2999".into());
+        let (key, extra) = explain(lookup).await;
+        assert_eq!(key.as_deref(), Some("uq_messages_key"), "{extra}");
         assert!(!extra.contains("filesort"), "{extra}");
         pool.close().await;
     }

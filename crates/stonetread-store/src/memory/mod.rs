@@ -1004,12 +1004,13 @@ impl Store for MemoryStore {
         })
     }
 
+    fn supports_public_id_hint(&self) -> bool {
+        true
+    }
+
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
         Box::pin(async move {
-            query.scope.validate()?;
-            if let Some(id) = &query.run {
-                id.validate()?;
-            }
+            crate::checks::messages_query(query)?;
             Ok(self.with(|world, _| reads::messages(world, query)))
         })
     }
