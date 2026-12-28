@@ -243,6 +243,10 @@ impl Store for Waking {
         self.inner.supports_delegated_approvals()
     }
 
+    fn supports_public_id_hint(&self) -> bool {
+        self.inner.supports_public_id_hint()
+    }
+
     fn finish_response<'a>(
         &'a self,
         scope: &'a ExecutionScope,

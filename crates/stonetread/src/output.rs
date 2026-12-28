@@ -1,12 +1,68 @@
-//! Public text of committed assistant messages, paged by conversation message sequence.
+//! Public conversation messages by ID and committed assistant text by sequence.
 
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
-    Error, ErrorCode, ExecutionScope, MessageId, MessageQuery, Result, Role, Store, ThreadId,
+    Error, ErrorCode, ExecutionScope, MessageId, MessageQuery, Result, Role, Store, StoredMessage,
+    ThreadId,
 };
 
 /// Maximum number of message sequence positions inspected in one output page.
 pub const MAX_OUTPUT_PAGE_SCAN: u32 = 100;
+
+pub(crate) async fn public_message(
+    store: &dyn Store,
+    thread: &ThreadId,
+    id: MessageId,
+) -> Result<Option<StoredMessage>> {
+    thread.validate()?;
+    id.validate()?;
+    let mut query = MessageQuery::new(thread)
+        .visible_only()
+        .limit(MAX_OUTPUT_PAGE_SCAN);
+    query.public_id_hint = Some(id.clone());
+    // A projecting wrapper may filter an entire page after LIMIT. Without
+    // exact lookups, bound the scan once and advance by source positions.
+    let head = if store.supports_public_id_hint() {
+        None
+    } else {
+        match message_head(store, &query.scope).await {
+            Ok(head) => Some(head),
+            Err(err) if err.code() == ErrorCode::ThreadNotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    };
+    let found = loop {
+        if let Some(head) = head {
+            if query.after_seq >= head {
+                break None;
+            }
+            query.through_seq = Some(
+                query
+                    .after_seq
+                    .saturating_add(u64::from(MAX_OUTPUT_PAGE_SCAN))
+                    .min(head),
+            );
+        }
+        let rows = store.messages(&query).await?;
+        if rows.iter().any(|row| {
+            row.seq <= query.after_seq || query.through_seq.is_some_and(|end| row.seq > end)
+        }) {
+            return Err(Error::store("unexpected conversation message position"));
+        }
+        if let Some(row) = rows
+            .into_iter()
+            .find(|row| row.id == id && row.visible && row.for_agent.is_none())
+        {
+            break Some(row);
+        }
+        let Some(end) = query.through_seq else {
+            break None;
+        };
+        query.after_seq = end;
+    };
+    stonetread_engine::visibility::ensure_thread(store, thread).await?;
+    Ok(found)
+}
 
 /// A durable position in a single conversation. Persist this after processing the page.
 /// `through_seq` stays fixed until the scan of that snapshot is complete.

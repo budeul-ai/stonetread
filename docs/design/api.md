@@ -126,6 +126,7 @@ assert first.message_seq == retry.message_seq
 | 삭제되지 않은 대화인지 확인 | `thread_exists(&thread)` | `thread_exists(thread)` |
 | 대화의 특정 실행 상태와 질문 조회 | `run_snapshot(&thread, &run_id)` | `run_snapshot(thread, run_id)` |
 | 화면에 표시할 대화 조회 | `snapshot(&thread)` | `snapshot(thread)` |
+| 대화의 공개 메시지 한 건 대조 | `public_message(&thread, &message_id)` | — |
 | 숨은 메시지까지 저장 순서로 조회 | `stored_messages(&thread)` | `stored_messages(thread)` |
 | 마지막 이벤트 순번 조회 | `last_event_seq(&thread)` | `last_event_seq(thread)` |
 | 여러 대화의 변경 알림 받기 | `watch(threads)` | `await runtime.watch(threads).open()` |

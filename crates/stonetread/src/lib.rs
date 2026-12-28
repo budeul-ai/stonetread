@@ -98,6 +98,8 @@ pub use stonetread_core::model;
 /// delegated approval support are optional. Forward [`Store::team_store`] and
 /// [`Store::supports_delegated_approvals`] explicitly only if the wrapper
 /// supports the corresponding reads and writes.
+/// A wrapper preserving [`store::MessageQuery::public_id_hint`] can also
+/// forward [`Store::supports_public_id_hint`] to avoid scanning by sequence.
 ///
 /// ```
 /// use stonetread::{MemoryStore, Runtime, Store, forward_store_methods};
@@ -120,11 +122,16 @@ pub use stonetread_core::model;
 ///     fn supports_delegated_approvals(&self) -> bool {
 ///         self.inner.supports_delegated_approvals()
 ///     }
+///
+///     fn supports_public_id_hint(&self) -> bool {
+///         self.inner.supports_public_id_hint()
+///     }
 /// }
 ///
 /// let store = Wrapped { inner: MemoryStore::new() };
 /// assert!(store.team_store().is_some());
 /// assert!(store.supports_delegated_approvals());
+/// assert!(store.supports_public_id_hint());
 /// let builder = Runtime::builder().store(store);
 /// ```
 pub mod store {

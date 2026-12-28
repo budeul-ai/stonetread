@@ -137,15 +137,31 @@ pub(super) fn messages(world: &World, query: &MessageQuery) -> Vec<StoredMessage
     let Some(thread) = world.scopes.get(&query.scope) else {
         return Vec::new();
     };
-    let log = &thread.log.messages;
-    let from = log.partition_point(|message| message.seq <= query.after_seq);
+    let log = &thread.log;
+    let page = if let Some(id) = &query.public_id_hint {
+        let key = (String::new(), id.clone());
+        let Some(row) = log.message_keys.get(&key).and_then(|&seq| log.message(seq)) else {
+            return Vec::new();
+        };
+        if !row.visible || row.seq <= query.after_seq {
+            return Vec::new();
+        }
+        std::slice::from_ref(row)
+    } else {
+        let from = log
+            .messages
+            .partition_point(|message| message.seq <= query.after_seq);
+        &log.messages[from..]
+    };
+    let Some(start) = page.first() else {
+        return Vec::new();
+    };
     // Start both sorted lists at the page boundary. Only materialize calls for
     // messages that survived the filters and limit, while holding the store lock.
     let calls = &thread.rows.tool_calls;
-    let first = calls.partition_point(|call| call.message_seq <= query.after_seq);
+    let first = calls.partition_point(|call| call.message_seq < start.seq);
     let mut calls = calls[first..].iter().peekable();
-    log[from..]
-        .iter()
+    page.iter()
         .take_while(|message| {
             query
                 .through_seq

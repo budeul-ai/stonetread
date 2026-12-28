@@ -3,8 +3,8 @@
 use time::UtcDateTime;
 
 use crate::{
-    AgentKey, ExecutionScope, QuestionId, QuestionKind, QuestionStatus, Role, RunId, RunStatus,
-    ToolCallId, ToolCallStatus,
+    AgentKey, ExecutionScope, MessageId, QuestionId, QuestionKind, QuestionStatus, Role, RunId,
+    RunStatus, ToolCallId, ToolCallStatus,
 };
 
 /// Which messages to read.
@@ -25,6 +25,11 @@ pub struct MessageQuery {
     pub context_for: Option<AgentKey>,
     /// Only those a person sees.
     pub visible_only: bool,
+    /// Lookup hint for a visible message with this exact ID and no agent target.
+    /// A store may restrict the query to that key before applying the limit, or
+    /// return its usual pages. Callers must still verify the ID and audience.
+    /// Applications should use `Runtime::public_message` for a portable lookup.
+    pub public_id_hint: Option<MessageId>,
     /// At most this many.
     pub limit: Option<u32>,
 }
@@ -40,6 +45,7 @@ impl MessageQuery {
             roles: Vec::new(),
             context_for: None,
             visible_only: false,
+            public_id_hint: None,
             limit: None,
         }
     }

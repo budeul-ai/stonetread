@@ -76,6 +76,66 @@ pub async fn rd1_messages_come_in_seq_order_by_their_filters(h: &Harness) {
     assert_eq!(call.arguments, r#"{"to":"team@example.com"}"#);
 }
 
+/// Both built-in stores implement the exact-key hint before applying a page limit.
+pub async fn rd1_public_id_seeks_within_one_scope_and_preserves_projection(h: &Harness) {
+    assert!(h.store.supports_public_id_hint());
+    let mut private = new_run("room", "room", AGENT, Some(KIM));
+    private.scope = stonetread_core::ExecutionScope::standalone(&private.run_id);
+    private.messages.push(said("notice", "private journal"));
+    h.store.request_run(private, &quiet).await.unwrap();
+    let mut request = new_run("room", "public", AGENT, Some(KIM));
+    request.messages = vec![
+        said("notice", "only for one agent").for_agent(AGENT),
+        said("hidden", "unlisted").visible(false),
+        said("Notice", "different case"),
+        said("notice", "original")
+            .author(KIM)
+            .metadata("edition", 4),
+        said("only-targeted", "agent").for_agent(OTHER_AGENT),
+    ];
+    h.store.request_run(request, &quiet).await.unwrap();
+    let mut writer = super::build::start(h, "room", "public").await;
+    writer.call(&*h.store, "first", &["earlier"]).await;
+    writer.call(&*h.store, "second", &["a", "b"]).await;
+
+    let seek = |id: &str| {
+        let mut query = MessageQuery::new("room").visible_only().limit(1);
+        query.public_id_hint = Some(id.into());
+        query
+    };
+    let rows = h.store.messages(&all_messages("room")).await.unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(
+        h.second.messages(&seek("notice")).await.unwrap(),
+        rows[3..4]
+    );
+    assert_eq!(rows[3].content, "original");
+    let agent = seek("second").run("public").roles([Role::Assistant]);
+    assert_eq!(h.second.messages(&agent).await.unwrap(), rows[6..]);
+    assert_eq!(rows[6].tool_calls.len(), 2);
+    for query in [
+        seek("missing"),
+        seek("hidden"),
+        seek("only-targeted"),
+        seek("NOTICE"),
+        seek("notice").after_seq(4),
+        seek("notice").through_seq(3),
+        seek("notice").roles([Role::Assistant]),
+        seek("notice").limit(0),
+        seek("second").run("other"),
+    ] {
+        assert!(
+            h.store.messages(&query).await.unwrap().is_empty(),
+            "{query:?}"
+        );
+    }
+    assert_eq!(
+        h.store.messages(&seek("bad id")).await.unwrap_err().code(),
+        ErrorCode::InvalidId
+    );
+    assert_eq!(h.store.messages(&all_messages("room")).await.unwrap(), rows);
+}
+
 /// RD1: skip calls before the page and those on a message hidden inside the page.
 pub async fn rd1_paged_messages_keep_only_their_own_calls_in_order(h: &Harness) {
     let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
