@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.16
+
+- Rust and Python applications can give independent tasks a shared resource key with `TaskNode::exclusive` or `TaskNode(..., exclusive=...)`. For example, the [print shop](examples/handbook/src/bin/print-shop.rs) can print labels while a map uses the scanner. A photo can use that scanner once the map scan ends, even if it was cancelled.
+- `TaskGraph` counts reservations, pending approvals and cancellations in progress before choosing starts. Dependencies still determine which results a task needs. Resource decisions apply to the supplied graph snapshot. The host commits its reservations before dispatch.
+- Existing nodes keep their previous behavior. This release requires no store migration.
+
 ## 0.3.15
 
 - Rust applications can use `Runtime::public_message` to check a single conversation message by its ID after losing an acknowledgement. Authorize access to the conversation first, then compare the stored author, content and metadata with the intended message. See the [document notice example](examples/handbook/src/bin/document-notice.rs).
