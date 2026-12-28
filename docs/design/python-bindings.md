@@ -39,7 +39,7 @@ while True:
 
 Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행의 소속을 확인한다. 팀이 시작한 실행에는 원 대화와 루트·대상 Task, 인스턴스를 담은 `TeamLink`가 있다. 일반 대화와 별도 단독 실행은 `None`이다. 소속 정보만으로 접근을 허용하지 않고 요청자와 현재 권한도 대조한다.
 
-여러 루트 Task의 실행 순서는 [`TaskGraph`](task-and-run.md#task-graph)로 계산한다. `watch_tasks`로 받은 현재 상태를 각 노드의 `TaskObservation`에 넣고 `graph.plan(observations, max_active=2)`를 호출한다. 시작과 중단은 앱이 기존 Runtime API로 수행한다.
+여러 루트 Task의 실행 순서는 [`TaskGraph`](task-and-run.md#task-graph)로 계산한다. `watch_tasks`로 받은 현재 상태를 각 노드의 `TaskObservation`에 넣고 `graph.plan(observations, max_active=2)`를 호출한다. 시작과 중단은 앱이 기존 Runtime API로 수행한다. 같은 장비를 쓰는 독립 작업에는 [같은 자원 키](task-and-run.md#exclusive-resource)를 지정한다. 예를 들어 `TaskNode("map", exclusive="scanner")`와 `TaskNode("photo", exclusive="scanner")`는 순서를 기다리되 한 작업의 실패가 다른 작업으로 전파되지 않는다.
 
 `watch_tasks()`의 읽기를 취소하면 해당 generator가 닫히고 Task는 계속 실행된다. 다시 구독하면 현재 목록부터 받는다. 구독이 열린 상태에서 Runtime이 종료되면 대기 중인 읽기에 `ShutDownError`가 전달된다.
 

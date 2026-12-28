@@ -227,7 +227,7 @@ assert plan.steps[2].action == "start"
 | Rust 동작 | Python 값 | 앱에서 처리할 일 |
 | --- | --- | --- |
 | `Start` | `start` | 기존 예약과 충돌하지 않는지 확인하고 작업별 요청 ID와 원래 입력을 먼저 저장한다. |
-| `Wait` | `wait` | 선행 작업, 실행 한도, 진행 중인 Task 또는 미확인 예약을 대조한다. |
+| `Wait` | `wait` | 선행 작업, 실행 한도, 자원 점유, 진행 중인 Task 또는 미확인 예약을 대조한다. |
 | `Cancel` | `cancel` | 기존 `task_handle`에 중단을 요청하고 실제 종료를 확인한다. 중단할 대상을 찾으려고 새 Task를 시작하지 않는다. |
 | `Skip` | `skip` | 예약하지 않은 작업을 종료로 기록하고 다음 평가에 `skipped`를 전달한다. |
 | `Settled` | `settled` | 이미 확인한 종료 상태를 유지한다. |
@@ -239,3 +239,51 @@ assert plan.steps[2].action == "start"
 - **상태 수집**은 권한을 확인한 대화에서 `watch_tasks`와 `task_handle`을 사용한다. 최초 요청에 연결한 루트만 골라 Rust에서는 `TaskObservation::from_snapshot(&snapshot)?`, Python에서는 `TaskObservation(snapshot)`으로 넘긴다. 같은 루트를 두 노드에 연결하거나 자식 스냅숏을 넘기면 거절한다. 결과 확정이 남았으면 그동안 `reserved`를 유지한다.
 
 [SDK 통합 시험](../../crates/stonetread/tests/task_graph.rs)과 [Python 시험](../../crates/stonetread-py/tests/test_task_graph.py)에서 재접속, 접수 재전송과 중단 확인을 함께 검증한다.
+
+### 한 자원을 공유하는 독립 작업 {#exclusive-resource}
+
+인쇄소에서 지도와 사진은 같은 스캐너를 사용하고 라벨은 별도 프린터에서 출력한다. 동시 실행 한도가 2이면 지도 스캔과 라벨 출력이 먼저 시작된다. 지도 스캔이 실패해도 사진 스캔은 진행한다. 지도를 읽어야 하는 색인 작업에만 `after`를 지정한다.
+
+```rust
+use stonetread::{TaskAction, TaskGraph, TaskNode, TaskObservation};
+
+let graph = TaskGraph::new([
+    TaskNode::new("map").exclusive("flatbed"),
+    TaskNode::new("photo").exclusive("flatbed"),
+    TaskNode::new("labels").exclusive("printer"),
+    TaskNode::new("index").after(["map"]),
+])?;
+let plan = graph.plan(
+    ["map", "photo", "labels", "index"].map(|id| (id, TaskObservation::pending())),
+    2,
+)?;
+assert!(plan.steps[1].ready);
+assert_eq!(plan.steps[1].action, TaskAction::Wait);
+assert_eq!(plan.steps[2].action, TaskAction::Start);
+```
+
+```python
+from stonetread import TaskGraph, TaskNode, TaskObservation
+
+graph = TaskGraph([
+    TaskNode("map", exclusive="flatbed"),
+    TaskNode("photo", exclusive="flatbed"),
+    TaskNode("labels", exclusive="printer"),
+    TaskNode("index", after=("map",)),
+])
+state = {key: TaskObservation("pending") for key in ("map", "photo", "labels", "index")}
+plan = graph.plan(state, max_active=2)
+assert [step.action for step in plan.steps] == ["start", "wait", "start", "wait"]
+```
+
+노드에 선택적으로 자원 키 하나를 지정한다. 노드 이름과 같은 식별자 규칙을 적용한다. 공백 없는 출력 가능 ASCII 1~128바이트이며 대소문자를 구분한다. 키를 생략하면 자원 제한 없이 기존 선행 조건과 전체 한도를 적용한다.
+
+- **이미 점유한 자원**은 선언 순서와 관계없이 먼저 반영한다. 예약, 승인 대기, 취소 요청을 포함한 미종료 작업은 자원을 계속 차지한다. 복구 시 같은 키에 여러 작업이 이미 진행 중이면 모두 한도에 세고 모두 끝날 때까지 같은 키로 새로 시작하지 않는다.
+- **시작할 작업**은 각 빈 자원에서 선행 조건과 `available`을 만족하는 첫 번째 노드다. 전체 한도에 여유가 있어야 한다. 자원을 기다리는 노드도 `ready`가 참일 수 있다. 앱은 `action`이 시작을 가리킬 때만 예약한다.
+- **적용 범위**는 이번 그래프의 관측값에 한정된다. 다른 그래프나 프로세스에는 잠금이 생기지 않는다. 앱은 복구 시 같은 키와 노드 순서를 사용한다. 여러 워커가 같은 판본으로 계산하면 한 계획의 시작 예약만 원자적으로 반영하고 다른 워커는 최신 상태를 다시 읽는다.
+
+[인쇄소 예제](../../examples/handbook/src/bin/print-shop.rs)는 스캔 취소가 확정된 뒤 사진 스캔을 시작하고 지도 색인을 건너뛴다.
+
+```sh
+cargo run --locked --offline --manifest-path examples/handbook/Cargo.toml --bin print-shop
+```

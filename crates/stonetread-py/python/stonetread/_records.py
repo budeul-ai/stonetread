@@ -413,10 +413,15 @@ class TaskSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class TaskNode:
-    """One independent task and its prerequisite node keys."""
+    """One task, its prerequisites and an optional resource key local to this graph.
+
+    Nodes sharing an exclusive key run one at a time. Only after creates a
+    dependency on another node's result.
+    """
 
     node: str
     after: tuple[str, ...] = ()
+    exclusive: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

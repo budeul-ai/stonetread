@@ -9,6 +9,7 @@ use crate::{Error, MessageId, Result, TaskSnapshot, TaskStatus};
 pub struct TaskNode {
     node: String,
     after: Vec<String>,
+    exclusive: Option<String>,
 }
 
 impl TaskNode {
@@ -17,6 +18,7 @@ impl TaskNode {
         Self {
             node: node.into(),
             after: Vec::new(),
+            exclusive: None,
         }
     }
 
@@ -24,6 +26,15 @@ impl TaskNode {
     #[must_use]
     pub fn after(mut self, nodes: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.after.extend(nodes.into_iter().map(Into::into));
+        self
+    }
+
+    /// Share one resource with other nodes in this graph, one active root at a time.
+    /// The key follows the same identifier rules as node names. Setting it again
+    /// replaces the previous key. Only [`Self::after`] creates a dependency.
+    #[must_use]
+    pub fn exclusive(mut self, resource: impl Into<String>) -> Self {
+        self.exclusive = Some(resource.into());
         self
     }
 }
@@ -58,11 +69,15 @@ pub struct TaskGraph {
     index: BTreeMap<String, usize>,
     parents: Vec<Vec<usize>>,
     order: Vec<usize>,
+    // Each resource maps to its first declaration's index. Plans only need a
+    // local occupancy bit per index, with no lookups by resource name.
+    exclusive: Vec<Option<usize>>,
 }
 
 impl TaskGraph {
-    /// Reject empty graphs, invalid or duplicate keys, missing or repeated
-    /// dependencies, self-dependencies and cycles. References can point forward.
+    /// Reject empty graphs, invalid node or resource keys, duplicate node keys,
+    /// missing or repeated dependencies, self-dependencies and cycles.
+    /// References can point forward.
     pub fn new(nodes: impl IntoIterator<Item = TaskNode>) -> Result<Self> {
         let nodes: Vec<_> = nodes.into_iter().collect();
         if nodes.is_empty() {
@@ -71,8 +86,14 @@ impl TaskGraph {
             ));
         }
         let mut index = BTreeMap::new();
+        let mut resources = BTreeMap::new();
+        let mut exclusive = vec![None; nodes.len()];
         for (i, node) in nodes.iter().enumerate() {
             MessageId::from(&node.node).validate()?;
+            if let Some(resource) = &node.exclusive {
+                MessageId::from(resource).validate()?;
+                exclusive[i] = Some(*resources.entry(resource).or_insert(i));
+            }
             if index.insert(node.node.clone(), i).is_some() {
                 return Err(Error::invalid_argument("duplicate task graph node"));
             }
@@ -115,6 +136,7 @@ impl TaskGraph {
             index,
             parents,
             order,
+            exclusive,
         })
     }
 
@@ -151,6 +173,11 @@ impl TaskGraph {
     /// The limit counts reservations and all nonterminal roots, including
     /// approval waits and cancellation requests. Zero pauses new admissions.
     /// A lower limit never cancels an existing task on its own.
+    ///
+    /// Active nodes hold their [exclusive resource](TaskNode::exclusive) until
+    /// confirmed terminal. The first ready, available node for each free key
+    /// can start within the limit. This decision covers only this snapshot.
+    /// The host must commit reservations against the same revision before submission.
     pub fn plan<K: AsRef<str>>(
         &self,
         observations: impl IntoIterator<Item = (K, TaskObservation)>,
@@ -193,7 +220,8 @@ impl TaskGraph {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| Error::invalid_argument("missing node observation"))?;
-        let active = observations.iter().filter(|o| o.active()).count();
+        let mut active = 0;
+        let mut occupied = vec![false; observations.len()];
         let mut blocked = vec![false; observations.len()];
         let mut satisfied = vec![false; observations.len()];
         let mut steps: Vec<_> = self
@@ -213,6 +241,13 @@ impl TaskGraph {
         for &i in &self.order {
             let obs = &observations[i];
             let step = &mut steps[i];
+            let in_flight = obs.active();
+            if in_flight {
+                active += 1;
+                if let Some(slot) = self.exclusive[i] {
+                    occupied[slot] = true;
+                }
+            }
             let stopped = stop_all || obs.stop;
             if !stopped {
                 step.blocked_by = self.parents[i]
@@ -227,22 +262,29 @@ impl TaskGraph {
             if obs.terminal() {
                 step.action = TaskAction::Settled;
             } else if blocked[i] {
-                step.action = if obs.active() {
+                step.action = if in_flight {
                     TaskAction::Cancel
                 } else {
                     TaskAction::Skip
                 };
-            } else if !obs.active() {
+            } else if !in_flight {
                 step.ready = prerequisites;
             }
         }
         // Select only after counting later nodes that are already in flight.
         let mut capacity = max_active.saturating_sub(active);
-        for (step, obs) in steps.iter_mut().zip(observations) {
-            if step.ready && obs.available && capacity != 0 {
-                step.action = TaskAction::Start;
-                capacity -= 1;
+        for (i, (step, obs)) in steps.iter_mut().zip(observations).enumerate() {
+            if !step.ready || !obs.available || capacity == 0 {
+                continue;
             }
+            if let Some(slot) = self.exclusive[i] {
+                if occupied[slot] {
+                    continue;
+                }
+                occupied[slot] = true;
+            }
+            step.action = TaskAction::Start;
+            capacity -= 1;
         }
         Ok(TaskPlan { steps, active })
     }
@@ -400,7 +442,8 @@ pub struct TaskDecision {
     pub action: TaskAction,
     /// The original runtime status, if observed.
     pub status: Option<TaskStatus>,
-    /// Pending with satisfied dependencies, independent of capacity or availability.
+    /// Pending with satisfied dependencies, even if capacity, availability or
+    /// an exclusive resource prevents a start.
     pub ready: bool,
     /// First direct prerequisite that prevents execution, if any.
     pub blocked_by: Option<String>,

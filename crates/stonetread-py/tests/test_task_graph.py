@@ -8,10 +8,10 @@ from dataclasses import replace
 import pytest
 
 from stonetread import (
-    Agent, Collaboration, InvalidArgumentError, InvalidIdError, MemoryStore, Runtime,
-    TaskGraph, TaskNode, TaskObservation, TaskPlan,
+    Agent, Answer, Collaboration, InvalidArgumentError, InvalidIdError, MemoryStore, Runtime,
+    TaskGraph, TaskNode, TaskObservation, TaskPlan, TaskSnapshot, tool,
 )
-from stonetread.testing import Pause, Reply, ScriptedProvider, Text
+from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 
 
 def graph() -> TaskGraph:
@@ -31,12 +31,16 @@ def actions(plan: TaskPlan) -> list[str]:
 def test_validates_nodes_and_prerequisites() -> None:
     for nodes in [
         [], [TaskNode("")], [TaskNode("not valid")],
+        [TaskNode("a", exclusive="")], [TaskNode("a", exclusive="not valid")],
+        [TaskNode("a", exclusive="x" * 129)],
         [TaskNode("a"), TaskNode("a")], [TaskNode("a", ("missing",))],
         [TaskNode("a", ("a",))], [TaskNode("a"), TaskNode("b", ("a", "a"))],
         [TaskNode("a", ("b",)), TaskNode("b", ("a",))],
     ]:
         with pytest.raises((InvalidArgumentError, InvalidIdError)):
             TaskGraph(nodes)
+    with pytest.raises(TypeError):
+        TaskGraph([TaskNode("a", exclusive=42)])  # type: ignore[arg-type]
     topology = graph()
     assert topology.contains("audit") and not topology.contains("missing")
     assert topology.requires("publish", "collect")
@@ -58,6 +62,68 @@ def test_counts_reservations_and_waits_before_selecting_starts() -> None:
         assert "start" not in actions(topology.plan(state, 0))
     state["check"] = TaskObservation("pending", available=False)
     assert actions(topology.plan(state, 2)) == ["wait", "wait", "start", "settled", "wait"]
+
+
+def test_starts_one_available_node_per_exclusive_key() -> None:
+    topology = TaskGraph([
+        TaskNode("first", ("prep",), exclusive="scanner"),
+        TaskNode("second", exclusive="scanner"),
+        TaskNode("third", exclusive="scanner"),
+        TaskNode("print", exclusive="printer"),
+        TaskNode("prep"),
+    ])
+    assert not topology.requires("second", "first")
+    assert not topology.requires("first", "second")
+    pending = TaskObservation("pending")
+    state = {"prep": TaskObservation("completed"), "print": pending,
+             "third": pending, "second": pending, "first": pending}
+    plan = topology.plan(state, 3)
+    assert actions(plan) == ["start", "wait", "wait", "start", "settled"]
+    assert plan.steps[1].ready and plan.steps[1].blocked_by is None
+    assert plan.active == 0
+    recovered = topology.plan({
+        **state, "second": TaskObservation("reserved"), "third": TaskObservation("running"),
+    }, 3)
+    assert recovered.active == 2
+    assert actions(recovered) == ["wait", "wait", "wait", "start", "settled"]
+    state["first"] = TaskObservation("pending", available=False)
+    assert actions(topology.plan(state, 1)) == ["wait", "start", "wait", "wait", "settled"]
+    state["first"] = TaskObservation("pending", stop=True)
+    assert actions(topology.plan(state, 2)) == ["skip", "start", "wait", "start", "settled"]
+    state.update(first=pending, prep=pending)
+    assert actions(topology.plan(state, 3)) == ["wait", "start", "wait", "start", "start"]
+
+
+def test_holds_keys_until_terminal_without_propagating_unrelated_failures() -> None:
+    topology = TaskGraph([
+        TaskNode("next", exclusive="scanner"),
+        TaskNode("current", exclusive="scanner"),
+        TaskNode("review", after=("current",)),
+        TaskNode("print", exclusive="printer"),
+    ])
+    state = {name: TaskObservation("pending") for name in ("next", "review", "print")}
+    for busy in (TaskObservation("reserved"), TaskObservation("queued"), TaskObservation("running"),
+                 TaskObservation("waiting"), TaskObservation("waiting_input")):
+        state["current"] = replace(busy, available=False)
+        live = topology.plan(state, 3)
+        assert live.active == 1
+        assert actions(live) == ["wait", "wait", "wait", "start"]
+        state["current"] = replace(busy, stop=True)
+        stopping = topology.plan(state, 2)
+        assert actions(stopping) == ["wait", "cancel", "skip", "start"]
+        assert stopping.steps[0].blocked_by is None and stopping.steps[2].blocked_by == "current"
+        state["current"] = busy
+        stop = topology.stop_all(state)
+        assert actions(stop) == ["skip", "cancel", "skip", "skip"]
+        assert not stop.settled
+    for ended in (TaskObservation("failed"), TaskObservation("cancelled"), TaskObservation("expired"),
+                  TaskObservation("completed", usable=False), TaskObservation("skipped")):
+        state["current"] = ended
+        plan = topology.plan(state, 2)
+        assert actions(plan) == ["start", "settled", "skip", "start"]
+        assert plan.active == 0
+    state["current"] = TaskObservation("completed")
+    assert actions(topology.plan(state, 3)) == ["start", "settled", "start", "start"]
 
 
 def test_failure_and_withheld_results_propagate_without_rewriting_history() -> None:
@@ -159,12 +225,66 @@ async def test_recovers_existing_roots_and_confirms_cancellation() -> None:
             try:
                 await pause.entered()
                 live = await runtime.task_handle("thread", second.id)
-                stop = topology.stop_all({"first": observed, "second": TaskObservation(await live.snapshot())})
+                scanner = TaskGraph([
+                    TaskNode("another", exclusive="flatbed"),
+                    TaskNode("second", exclusive="flatbed"),
+                ])
+                state = {"another": TaskObservation("pending"), "second": TaskObservation(await live.snapshot())}
+                assert actions(scanner.plan(state, 2)) == ["wait", "wait"]
+                stop = topology.stop_all({"first": observed, "second": state["second"]})
                 assert not stop.settled and stop.steps[1].action == "cancel"
                 await live.cancel()
             finally:
                 pause.release()
             finished = await second.wait()
             assert finished.status == "cancelled"
+            state["second"] = TaskObservation(finished)
+            assert actions(scanner.plan(state, 2)) == ["start", "settled"]
             assert topology.stop_all({"first": observed, "second": TaskObservation(finished)}).settled
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_restores_exclusive_key_while_approval_is_pending() -> None:
+    @tool(approval=True)
+    async def scan(page: str) -> str:
+        """Scan the approved page."""
+        return page
+
+    store = MemoryStore()
+    model = ScriptedProvider([Reply(Call("scan", {"page": "cover"})), Text("Scanned.")])
+
+    def host() -> Runtime:
+        return Runtime(store=store, model_providers=[model], delegated_approvals=True,
+                       agents=[Agent("operator", model="scripted", tools=[scan], collaboration=Collaboration())])
+
+    def assess(current: TaskSnapshot) -> list[str]:
+        scanner = TaskGraph([
+            TaskNode("photo", exclusive="flatbed"),
+            TaskNode("cover", exclusive="flatbed"),
+        ])
+        return actions(scanner.plan({"photo": TaskObservation("pending"), "cover": TaskObservation(current)}, 2))
+
+    owner = "user:owner"
+    async with asyncio.timeout(25):
+        async with host() as initial:
+            task = await initial.start_task("order", "operator", "Scan cover", by=owner, request_id="batch-1")
+            questions = await task.wait_for_questions(by=owner)
+            assert questions is not None and len(questions) == 1 and questions[0].kind == "approval"
+            before = await task.snapshot()
+            assert before.status == "waiting_input"
+            assert assess(before) == ["wait", "wait"]
+
+        async with host() as restored:
+            same = await restored.task_handle("order", before.id)
+            assert await same.wait_for_questions(by=owner) == questions
+            waiting = await same.snapshot()
+            assert waiting.status == "waiting_input"
+            assert assess(waiting) == ["wait", "wait"]
+            await restored.answer("order", [Answer.approve(questions[0].id)], by=owner)
+            done = await same.wait()
+            assert done.status == "completed"
+            assert assess(done) == ["start", "settled"]
+            calls = await same.tool_outcomes(by=owner)
+            assert len(calls) == 1 and calls[0].status == "succeeded"
     model.assert_done()

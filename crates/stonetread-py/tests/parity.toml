@@ -1387,6 +1387,14 @@ python = "crates/stonetread-py/tests/test_task_graph.py::test_counts_reservation
 rust = "crates/stonetread/tests/task_graph.rs::counts_reservations_and_waits_before_selecting_starts"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_starts_one_available_node_per_exclusive_key"
+rust = "crates/stonetread/tests/task_graph.rs::starts_one_available_node_per_exclusive_key"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_holds_keys_until_terminal_without_propagating_unrelated_failures"
+rust = "crates/stonetread/tests/task_graph.rs::holds_keys_until_terminal_without_propagating_unrelated_failures"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_task_graph.py::test_failure_and_withheld_results_propagate_without_rewriting_history"
 rust = "crates/stonetread/tests/task_graph.rs::failure_and_withheld_results_propagate_without_rewriting_history"
 
@@ -1405,6 +1413,10 @@ rust = "crates/stonetread/tests/task_graph.rs::deep_graph_is_iterative"
 [[pair]]
 python = "crates/stonetread-py/tests/test_task_graph.py::test_recovers_existing_roots_and_confirms_cancellation"
 rust = "crates/stonetread/tests/task_graph.rs::recovers_existing_roots_and_confirms_cancellation"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_graph.py::test_restores_exclusive_key_while_approval_is_pending"
+rust = "crates/stonetread/tests/task_graph.rs::restores_exclusive_key_while_approval_is_pending"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_mixed_decisions"
