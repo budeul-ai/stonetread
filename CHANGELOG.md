@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.15
+
+- Rust applications can use `Runtime::public_message` to check a single conversation message by its ID after losing an acknowledgement. Authorize access to the conversation first, then compare the stored author, content and metadata with the intended message. See the [document notice example](examples/handbook/src/bin/document-notice.rs).
+- The lookup excludes hidden messages and messages directed to an agent. Memory and MySQL use the existing index. Store wrappers can opt into indexed reads by forwarding `supports_public_id_hint` when they preserve the hint. Other stores keep their filters and support lookup through bounded pages.
+- No store schema changes are required.
+
 ## 0.3.14
 
 - Rust and Python hosts can use `Runtime.task_for_request` to look up the root task for an original request ID after losing its receipt. The lookup works for active and finished tasks and performs no submission.
