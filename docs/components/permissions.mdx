@@ -186,6 +186,10 @@ let request = ToolInvocation::new("rehearsal-42", "studio", musician, "book", ar
     .with_connection(&card);
 ```
 
+도구가 `.remember("book")`을 제안한다면 설정 화면에서도 같은 연결과 대상으로 승인을 등록할 수 있다.
+`NewGrant::new("studio", "book").with_connection(&card).target(&room)`에 요청자·적용 범위·동의 제공자를 지정한다.
+`.account(card.id())`만 쓰면 소유자가 없는 연결에만 적용된다. SDK는 `granted_by`에서 소유자를 추론하지 않는다.
+
 [실행 예제](../../examples/handbook/src/bin/studio-connection.rs)에서 `cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin studio-connection`을 실행하면 실제 서비스나 모델 없이 소유자 승인과 한 건의 예약을 확인한다.
 
 </TabItem>

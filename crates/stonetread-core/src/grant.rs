@@ -125,7 +125,8 @@ impl NewGrant {
         }
     }
 
-    /// For calls on this account.
+    /// For a connection that has no owner. If the tool has a registered
+    /// owner, use [`Self::with_connection`] even when that owner grants access.
     #[must_use]
     pub fn account(mut self, account: impl Into<String>) -> Self {
         let account = account.into();

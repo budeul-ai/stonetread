@@ -223,12 +223,18 @@ async fn absent_credentials_are_never_anonymous_and_diagnostics_are_private() {
 #[test]
 fn the_verified_endpoint_can_be_selected_during_resolution() {
     let mut config = McpToolsetConfig::new("books", "https://library.example/mcp");
+    let north = stonetread_core::ToolTarget::new("library", "north").unwrap();
+    let south = stonetread_core::ToolTarget::new("library", "south").unwrap();
+    config.target = Some(north.clone());
     config.headers.insert("x-library".into(), "north".into());
     config.tools = Some(vec!["read".to_owned()]);
     let server = McpServer::from_config(config).unwrap();
     let toolset = server.bind(binding("alice")).unwrap();
     assert_eq!(toolset.account(), Some("c-alice"));
     assert_eq!(toolset.account_owner(), Some(&Author::user("alice")));
+    assert_eq!(toolset.target(), Some(&north));
+    assert!(server.bind(binding("alice").target(north)).is_ok());
+    assert!(server.bind(binding("alice").target(south)).is_err());
     // Conflicting approval sources do not widen a binding.
     assert!(
         server

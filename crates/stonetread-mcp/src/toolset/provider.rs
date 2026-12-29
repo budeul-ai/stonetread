@@ -68,7 +68,8 @@ impl McpServer {
     }
 
     /// Validate non-secret HTTP settings before publishing a server.
-    /// A shared configuration cannot select an account.
+    /// A shared configuration cannot select an account. A configured fixed
+    /// destination applies to every binding on this server.
     pub fn from_config(config: McpToolsetConfig) -> stonetread_core::Result<Self> {
         config.validate()?;
         if config.account.is_some() || config.account_owner.is_some() {
@@ -193,6 +194,16 @@ impl McpServer {
             .retry_calls(self.retry);
         builder.ca_pem.clone_from(&self.ca);
         if let Some(target) = binding.target {
+            if self
+                .config
+                .target
+                .as_ref()
+                .is_some_and(|fixed| *fixed != target)
+            {
+                return Err(Error::invalid_argument(
+                    "a binding cannot change the server's fixed target",
+                ));
+            }
             builder = builder.target(target);
         }
         builder.effects = binding.effects;
