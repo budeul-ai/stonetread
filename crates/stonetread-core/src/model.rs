@@ -720,6 +720,7 @@ pub struct ModelToolContext {
     /// internal tool call ID in each turn. Never send these keys to a model as metadata.
     pub history: std::collections::BTreeMap<String, serde_json::Value>,
     output: Arc<std::sync::OnceLock<serde_json::Value>>,
+    team: Option<Arc<crate::TeamLink>>,
 }
 
 impl ModelToolContext {
@@ -727,6 +728,24 @@ impl ModelToolContext {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The scheduler's task address for this model step, if any.
+    ///
+    /// The host can select task-local resources without putting identifiers
+    /// in the prompt. Ordinary runs and compaction have no task address.
+    /// Never serialize the link into a provider request or use it as proof
+    /// of access. Check the requester and current permissions separately.
+    #[must_use]
+    pub fn team(&self) -> Option<&crate::TeamLink> {
+        self.team.as_deref()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_team(mut self, team: Option<crate::TeamLink>) -> Self {
+        self.team = team.map(Arc::new);
+        self
     }
 
     /// Provide the ordered items needed to reconstruct a completed turn with tool calls.
@@ -995,6 +1014,23 @@ mod tests {
                 name: "scripted",
                 spec: None,
             }))
+    }
+
+    #[test]
+    fn provider_task_address_stays_with_the_call_and_out_of_replay() {
+        let link = crate::TeamLink {
+            thread: "room".into(),
+            root: "root".into(),
+            task: "second".into(),
+            instance: "first".into(),
+        };
+        let context = ModelToolContext::new().with_team(Some(link.clone()));
+        let wrapper = context.clone();
+        assert_eq!(wrapper.team(), Some(&link));
+        assert!(ModelToolContext::default().team().is_none());
+        assert!(wrapper.history.is_empty());
+        wrapper.record(serde_json::json!({"call":"ok"})).unwrap();
+        assert_eq!(context.recorded(), Some(&serde_json::json!({"call":"ok"})));
     }
 
     #[test]

@@ -144,6 +144,21 @@ api.stream_with_content(request, context, parts).await
 cargo test --locked --manifest-path examples/handbook/Cargo.toml --bin app-gallery-guide
 ```
 
+### 모델을 호출한 Task 알아내기
+
+`ModelProvider::stream_with_tools`에서 `context.team()`을 읽으면 현재 Task의 `TeamLink`를 얻는다.
+`thread`는 원 대화, `root`는 첫 Task, `task`는 이번 Task, `instance`는 실행 인스턴스 ID다.
+후속 업무는 같은 인스턴스에서 새 Task로 시작할 수 있으므로 `task`와 `instance`를 각각 대조한다.
+일반 대화와 독립 실행에는 이 값이 없다. 모델을 감싼 코드가 받은 문맥을 전달하면 인계 뒤에도 같은 Task를 식별할 수 있다.
+
+이 주소는 호스트에서만 사용한다. 원문이나 인증 정보는 담기지 않고 기본 모델 요청에도 실리지 않는다.
+자료를 읽기 전에는 요청자와 현재 접근 범위를 따로 확인한다.
+[로컬 예제](../../examples/handbook/src/bin/task-model.rs)는 같은 질문을 일반 대화와 Task에서 처리한다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin task-model
+```
+
 ## Responses API 선택하기
 
 기본 `openai()`는 Chat Completions를 사용한다. Responses API를 쓰려면 Rust에서 `openai-responses` 기능을 켜고, 두 SDK 모두 등록한 제공자 이름으로 모델을 지정한다. `model_id`에는 해당 서버가 제공하는 모델 ID를 넣는다.

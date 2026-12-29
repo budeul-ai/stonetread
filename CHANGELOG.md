@@ -6,6 +6,7 @@
 - Select skills when starting a root task with `TaskOptions::skill` or `skills=` in Python. Rust `TaskOptions` now owns that selection and implements `Clone` without `Copy`. A skill may name individual tools from a dynamic provider. The host still decides which tools each connection can use.
 - Use `ToolConnection` for the authenticated connection and its owner, and `ToolTarget` for a fixed destination. Approval, grant, tool call and observation records distinguish them. Review code constructing these records or matching grants.
 - Use `McpServer` with `McpBinding` to supply per-request credentials, a tool allowlist and policy. A pre-dispatch callback can recheck access on each call. A write marked `observe_only_on_unknown` requires an observation after an ambiguous result. Hosts can reconcile delegated calls with `RetryAccess::delegated`.
+- Rust model providers can use `ModelToolContext::team()` to locate the current task and instance across worker handoff. The standard HTTP adapters omit this local routing information. A role with no readable skill files no longer receives the file reader.
 - MySQL users should back up their store and stop old writers before upgrading. Apply migration 0012 through the SDK migrator before starting new writers. It revokes grants whose original connection owner and destination cannot be established. Ask for fresh approval in those cases.
 
 ## 0.3.17
