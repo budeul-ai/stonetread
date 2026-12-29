@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from stonetread import AgentSpec, Catalog, MemoryStore, Message, Runtime, Skill, StoredAgent, tool
+from stonetread import AgentSpec, AgentCatalog, MemoryStore, Message, Runtime, Skill, StoredAgent, tool
 from stonetread.testing import ScriptedProvider, ScriptedToolset, Text
 from stonetread_admin import Access, Admin
 
@@ -44,14 +44,14 @@ def authorize(request: Request) -> Access | None:
     return Access("user:editor", edit=True, delete=True, test=True)
 
 
-def catalog() -> Catalog:
+def catalog() -> AgentCatalog:
     github = ScriptedToolset(
         "github",
         tools={"issues": "이슈 목록", "pull_requests": "PR 목록"},
         account="incident-review",
         policy={"open": ["issues", "pull_requests"], "default": {"closed": "unavailable"}},
     )
-    return Catalog(
+    return AgentCatalog(
         models={"balanced": ("scripted", "local"), "fast": ("scripted", "small")},
         tools=[service_status, recent_deployments, log_search],
         skills=[
@@ -62,7 +62,7 @@ def catalog() -> Catalog:
             ),
             Skill("release-check", "배포 전후 확인 항목", "배포 전후의 응답 시간을 비교합니다."),
         ],
-        connectors={"github": lambda _: github},
+        toolset_providers={"github": lambda _: github},
     )
 
 

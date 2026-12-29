@@ -1,33 +1,34 @@
 ---
 name: stonetread
-description: Build, review, or debug applications using the StoneTread (스톤트레드) Rust or Python SDK. Use for StoneTread agents, tools and approvals, MCP connections, runtime skills, run recovery, and AG-UI streaming.
+description: Build, review or debug apps with StoneTread (스톤트레드) in Rust or Python. Covers YAML agents, catalogs, MCP, skill tools, task collaboration, approvals, recovery, Jobs and streaming.
 license: Apache-2.0
 ---
 
 # StoneTread
 
-Help the developer build an application with StoneTread. This package guides a coding assistant. The app separately depends on the SDK and chooses which runtime skills its agents can read.
+Inspect the app's manifest, lockfile, Runtime construction and tests. The examples target the 0.4 SDK. Check the installed version before using newer APIs. Keep the project's provider, storage and async framework.
 
-## Start in the application
+## Prove one request offline
 
-- Inspect the manifest, lockfile, existing Runtime setup and tests. Keep the project's language, dependency source, async framework, provider and store. These examples target StoneTread 0.1. Check the installed SDK when versions differ.
-- For a new example, prove one request with `MemoryStore` and `ScriptedProvider` before adding network services. Reuse an existing runtime in a server. The app authenticates callers, checks access to the conversation, selects the agent and resolves external accounts.
-- For tools, start with a declarative policy. Add a tool gate for argument-dependent rules and a Runtime gate for live access checks. Keep remote accounts separate.
-- Identify the observable result. An interrupted run may need an answer, and a successful run can include a declined tool call. Check the tool's effect separately.
+Start with [Rust](references/rust.md) or [Python](references/python.md). Pick the smallest observable behavior.
 
-## Choose only the relevant material
+- [One approval in Rust](assets/approval.rs) or [Python](assets/approval.py). Run with `approve` for `writes=1 grants=1` and `reject` for `writes=0 grants=0`. The CLI choice simulates an authorized person.
+- [One published role in Rust](assets/selected.rs) or [Python](assets/selected.py). Run without arguments for `tasks=2 replay=same tool=weekly`. Check the final model requests. Only the selected Skill exposes the counter.
 
-| Task | Read |
+Both use `MemoryStore` and `ScriptedProvider`. A network provider, database and paid credentials are optional follow-ups.
+
+## Follow the relevant path
+
+| Need | Read |
 | --- | --- |
-| Add the SDK, define a tool, run an offline example | [Rust](references/rust.md) or [Python](references/python.md) |
-| Choose `Approval` or a gate, answer a question, scope or revoke a grant | [Permissions](references/permissions.md) |
-| Choose a run API, handle retries, connect MySQL, stream or reconnect | [Runs and delivery](references/runs.md) |
-| Configure an MCP account or load a protected runtime skill | [MCP and skills](references/mcp-and-skills.md) |
+| Fixed Agent, YAML, published definitions, inventory and named resources | [Definitions](references/definitions.md) |
+| Connect an existing MCP server, select a user's account or expose a tool through a runtime Skill | [MCP and runtime Skills](references/mcp-and-skills.md) |
+| Tool policy, grants, revocation and pending answers | [Permissions](references/permissions.md) |
+| Root and child tasks, shared context, cancellation and background Jobs | [Collaboration](references/collaboration.md) |
+| Run handles, MySQL, AG-UI and SSE reconnection | [Runs and delivery](references/runs.md) |
 
-For a complete approval example, open [approval.rs](assets/approval.rs) or [approval.py](assets/approval.py) relative to this file. Run the two choices separately. `approve` should give `writes=1 grants=1` and `reject` should give `writes=0 grants=0`. The CLI choice simulates a person in an offline test. In a service, wait for an authorized person's decision.
+## Check the boundary
 
-## Verify the change
+The host authenticates actors, authorizes definitions, validates recipients and accounts and controls disclosure. The SDK runs the agent and persists its execution, questions and results. This installed guide is separate from the runtime Skills an application registers.
 
-Test the requested behavior using the app's own build and test commands. For a side effect, cover refusal as well as success. For recovery, keep the original identity and check for duplicate writes. Report which paths ran with scripted responses, a database, or a live provider. Keep credentials out of prompts, source and logs.
-
-[SDK overview](https://budeul-ai.github.io/stonetread/components/) · [API reference](https://budeul-ai.github.io/stonetread/design/api/) · [Source](https://github.com/budeul-ai/stonetread)
+Test replay, denial and revoked access. A finished task may include a declined or unconfirmed external operation. Report the observed effect separately. Keep private content and credentials out of logs. State whether verification used scripts, a real model, a database or live services.

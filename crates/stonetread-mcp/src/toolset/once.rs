@@ -118,6 +118,7 @@ impl McpToolsetBuilder {
     fn accepts_once(&self, call: &ToolsetCall) -> bool {
         self.unbound()
             && self.gate.is_none()
+            && self.recheck.is_none()
             && self.config.policy.is_none()
             && self
                 .config

@@ -123,6 +123,8 @@ impl Exec {
             agent: live.key().clone(),
             key: offer.key.clone(),
             account: self.account.clone(),
+            account_owner: self.owner.clone(),
+            target: self.target.clone(),
             requested_by: self.requested_by.clone(),
             scope: super::grant_scope(live, resource),
         };
@@ -152,7 +154,9 @@ impl Exec {
             // The exact resource key includes the lifetime both gates offered.
             // A renewed row keeps its first creation time, so comparing that
             // time to a later expiry would reject a legitimate renewal.
-            grant_covers(self.account.as_deref(), joint && !resource, offer, grant)
+            grant.target == self.target
+                && grant.account_owner == self.owner
+                && grant_covers(self.account.as_deref(), joint && !resource, offer, grant)
         });
         if let Some(row) = &matched {
             if let Some(binding) = &self.grant_binding {
@@ -341,12 +345,15 @@ pub(crate) async fn gate_call(
     exec: &Exec,
     approved_by: Option<Author>,
 ) -> Result<Decision, Exit> {
-    // An account the store cannot hold cannot be judged.
+    // A custom Toolset must still match the authenticated listing.
     if exec.runs_on == RunsOn::Toolset
-        && exec
-            .account
-            .as_deref()
-            .is_some_and(|label| stonetread_core::limits::check_toolset_account(label).is_err())
+        && !live.snapshot.matches_destination(
+            &exec.name,
+            exec.runs_on,
+            exec.account.as_deref(),
+            exec.owner.as_ref(),
+            exec.target.as_ref(),
+        )
     {
         return Ok(Decision::Deny(PERMISSION_NOT_CHECKED.to_owned()));
     }
@@ -388,6 +395,7 @@ pub(crate) async fn gate_call(
             call.toolset.clone_from(&exec.toolset);
             call.account.clone_from(&exec.account);
             call.account_owner.clone_from(&exec.owner);
+            call.target.clone_from(&exec.target);
             // The application's gate cannot hold a stop.
             Some(
                 await_gate(live, async {

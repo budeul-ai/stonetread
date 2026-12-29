@@ -331,6 +331,13 @@ impl Skill {
         matches!(self.source, Source::Lazy(_))
     }
 
+    /// The runtime can offer file reads without invoking a lazy body loader.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_files(&self) -> bool {
+        matches!(&self.source, Source::Read(content) if !content.files.is_empty())
+    }
+
     /// The fingerprint of the content as it was read. `None` for a lazy skill, whose
     /// fingerprint is known only once [`load`](Self::load) fetched the body.
     #[must_use]

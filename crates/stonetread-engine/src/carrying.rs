@@ -556,6 +556,8 @@ mod tests {
             arguments: "{}".into(),
             runs_on,
             account: None,
+            account_owner: None,
+            target: None,
             status,
             retries: 0,
             allowed_by: None,

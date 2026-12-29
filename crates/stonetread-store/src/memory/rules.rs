@@ -308,8 +308,10 @@ pub(super) fn update_call(tx: &mut Tx<'_>, writer: &RunId, update: ToolCallUpdat
     if update.error.is_some() {
         call.error = update.error;
     }
-    if call.account.is_none() {
+    if !call.has_destination() {
         call.account = update.account;
+        call.account_owner = update.account_owner.as_ref().map(super::state::id_only);
+        call.target = update.target;
     }
     if call.allowed_by.is_none() {
         call.allowed_by = update.allowed_by;

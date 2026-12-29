@@ -34,7 +34,7 @@ async fn runtime() -> Runtime {
         .store(store.clone())
         .agent_source(store.agents())
         .catalog(
-            Catalog::builder()
+            AgentCatalog::builder()
                 .model("local", "scripted", "offline")
                 .build()
                 .unwrap(),
@@ -347,7 +347,7 @@ async fn paginated_json_definitions_and_mount_boundaries() {
 async fn catalog_form_round_trips_and_checks_before_publication() {
     let store = MemoryStore::new();
     let agents = store.agents();
-    let catalog = Catalog::builder()
+    let catalog = AgentCatalog::builder()
         .model("local", "scripted", "offline")
         .tool(
             Tool::builder("status")
@@ -477,7 +477,7 @@ async fn publication_and_execution_share_the_runtime_source() {
         .store(store.clone())
         .agent_source(store.agents())
         .catalog(
-            Catalog::builder()
+            AgentCatalog::builder()
                 .model("local", "scripted", "demo")
                 .build()
                 .unwrap(),

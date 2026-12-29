@@ -38,6 +38,8 @@ fn lookup(account: Option<&str>, requested_by: Option<&str>, scope: &str) -> Gra
         agent: NOTE.into(),
         key: "notion.write".into(),
         account: account.map(Into::into),
+        account_owner: None,
+        target: None,
         requested_by: requested_by.map(Author::new),
         scope: scope.into(),
     }
@@ -490,21 +492,22 @@ pub async fn g6_purging_removes_the_threads_grants_and_unlinks_the_others(h: &Ha
     writer.call(&*h.store, "a-1", &["call-1", "call-2"]).await;
     let gated = |call| ToolCallUpdate {
         account: Some(ACCOUNT.into()),
+        account_owner: None,
+        target: None,
         result: None,
         ..result(call, &[ToolCallStatus::Pending], ToolCallStatus::Pending)
     };
     writer
         .update_calls(&*h.store, vec![gated("call-1"), gated("call-2")])
         .await;
-    writer
-        .finish(
-            &*h.store,
-            ending_on(vec![
-                approval_remembering("call-1", "mail.send", false),
-                approval_remembering("call-2", "notion.write", true),
-            ]),
-        )
-        .await;
+    let mut questions = vec![
+        approval_remembering("call-1", "mail.send", false),
+        approval_remembering("call-2", "notion.write", true),
+    ];
+    for question in &mut questions {
+        question.body.account = Some(ACCOUNT.into());
+    }
+    writer.finish(&*h.store, ending_on(questions)).await;
     h.store
         .record_input(
             answering(
@@ -606,4 +609,33 @@ pub async fn parity_grant_retention_uses_a_strict_cutoff(h: &Harness) {
         1
     );
     none(&h.second.grants(&query).await.unwrap());
+}
+
+/// One action and requester, two owners, two destinations. Each combination
+/// keeps an independent live row even when the connection label stays fixed.
+pub async fn g1_connection_owner_and_target_are_independent_in_live_grants(h: &Harness) {
+    use stonetread_core::{ToolConnection, ToolTarget};
+    threads(h).await;
+    let mut expected = Vec::new();
+    for owner in [Some(KIM), Some(HANA), None] {
+        let connection = ToolConnection::new(ACCOUNT, owner.map(Author::new)).unwrap();
+        for name in [None, Some("east"), Some("west")] {
+            let target = name.map(|n| ToolTarget::new("room", n).unwrap());
+            let mut input = narrow(&ThreadId::from("t-3")).with_connection(&connection);
+            let mut key = lookup(Some(ACCOUNT), Some(MINSU), "t-3");
+            key.account_owner = connection.owner().cloned();
+            if let Some(t) = &target {
+                input = input.target(t);
+                key.target = Some(t.clone());
+            }
+            assert!(find(h, key.clone()).await.is_none());
+            let grant = h.store.put_grant(input).await.unwrap();
+            assert_eq!(grant.target, target);
+            assert_eq!(grant.connection().as_ref(), Some(&connection));
+            expected.push((key, grant));
+        }
+    }
+    for (key, grant) in expected {
+        assert_eq!(h.second.find_grant(&key).await.unwrap(), Some(grant));
+    }
 }

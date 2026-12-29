@@ -124,6 +124,8 @@ async fn b2_never_two_writes_of_one_run_in_flight() {
             expect: vec![ToolCallStatus::Running],
             status: ToolCallStatus::Succeeded,
             account: None,
+            account_owner: None,
+            target: None,
             error: None,
             result: Some(stonetread_core::Message::tool(call, "done")),
             allowed_by: None,

@@ -46,6 +46,8 @@ pub(crate) struct AccountKey {
     /// Sorted by name.
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) account: Option<String>,
+    pub(crate) owner_id: Option<String>,
+    pub(crate) target: Option<stonetread_core::ToolTarget>,
     /// The `clientInfo` name and version the client starts with: a server may answer clients
     /// that use different identities differently.
     pub(crate) client_info: (String, String),
@@ -442,6 +444,8 @@ mod tests {
             url: "http://127.0.0.1:1/mcp".into(),
             headers: Vec::new(),
             account: Some(label.into()),
+            owner_id: None,
+            target: None,
             client_info: ("mcp-client".into(), "0".into()),
         }
     }
@@ -454,6 +458,23 @@ mod tests {
         assert!(a != registry.client_key(&account("x"), Some("tok-B")));
         assert!(a != registry.client_key(&account("y"), Some("tok-A")));
         assert!(a != registry.client_key(&account("x"), None));
+    }
+
+    #[test]
+    fn server_caches_cannot_cross_owners_or_fixed_destinations() {
+        let registry = Registry::new();
+        let mut binding = account("card");
+        binding.owner_id = Some("user:lee".into());
+        binding.target = Some(stonetread_core::ToolTarget::new("archive", "east").unwrap());
+        let one = registry.client_key(&binding, Some("same"));
+        let mut other = binding.clone();
+        other.owner_id = Some("user:kim".into());
+        assert!(one != registry.client_key(&other, Some("same")));
+        let mut other = binding.clone();
+        other.target = Some(stonetread_core::ToolTarget::new("archive", "west").unwrap());
+        assert!(one != registry.client_key(&other, Some("same")));
+        binding.target = None;
+        assert!(one != registry.client_key(&binding, Some("same")));
     }
 
     /// One process serving many users keeps a bounded number of lists.

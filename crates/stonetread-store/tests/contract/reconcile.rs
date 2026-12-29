@@ -30,7 +30,16 @@ fn observation() -> ToolObservation {
     .unwrap()
 }
 
-async fn task(h: &Harness, id: &str) -> RunRef {
+async fn first_run(h: &Harness, id: &str, private: bool) -> RunRef {
+    if !private {
+        return h
+            .store
+            .request_run(new_run(id, "original", AGENT, Some(KIM)), &quiet)
+            .await
+            .unwrap()
+            .run
+            .run_ref();
+    }
     let mut request = new_run(id, id, AGENT, Some(KIM));
     request.scope = ExecutionScope::standalone(&request.run_id);
     request.messages.push(said("request", "Reserve a volume"));
@@ -70,8 +79,8 @@ async fn writer(h: &Harness, run: &RunRef, mode: Mode) -> Writer {
         panic!("run remained blocked")
     };
     let mut w = Writer::of(&record);
-    if matches!(mode, Mode::Observation) {
-        prepare_register(h, &mut w).await;
+    if mode.observes() {
+        prepare_register(h, &mut w, mode.owner()).await;
     }
     w
 }
@@ -81,14 +90,29 @@ enum Mode {
     Direct,
     Private,
     Observation,
+    Delegated,
 }
 
-async fn prepare_register(h: &Harness, w: &mut Writer) {
+impl Mode {
+    fn observes(self) -> bool {
+        matches!(self, Self::Observation | Self::Delegated)
+    }
+    fn owner(self) -> &'static str {
+        if matches!(self, Self::Delegated) {
+            LEE
+        } else {
+            KIM
+        }
+    }
+}
+
+async fn prepare_register(h: &Harness, w: &mut Writer, owner: &str) {
     let mut agent = super::build::snapshot(AGENT);
     let mut listing = stonetread_core::ToolsetSnapshot {
         name: "catalog".into(),
         account: Some("reader-card".into()),
-        owner_id: Some(KIM.into()),
+        owner_id: Some(owner.into()),
+        target: None,
         policy_fingerprint: "v1".into(),
         stale: false,
         revision: None,
@@ -117,16 +141,7 @@ async fn prepare_register(h: &Harness, w: &mut Writer) {
 
 async fn waiting(h: &Harness, id: &str, mode: Mode, siblings: bool) -> RetryTarget {
     let private = !matches!(mode, Mode::Direct);
-    let first = if private {
-        task(h, id).await
-    } else {
-        h.store
-            .request_run(new_run(id, "original", AGENT, Some(KIM)), &quiet)
-            .await
-            .unwrap()
-            .run
-            .run_ref()
-    };
+    let first = first_run(h, id, private).await;
     let scope = &first.scope;
     let mut w = writer(h, &first, mode).await;
     let mut request = approval(CALL);
@@ -139,9 +154,12 @@ async fn waiting(h: &Harness, id: &str, mode: Mode, siblings: bool) -> RetryTarg
         request.body.origin.thread = Some("reader".into());
         request.body.origin.task = Some(id.into());
         request.body.toolset = Some("catalog".into());
-        request.body.account_owner = Some(Author::new(KIM));
+        request.body.account_owner = Some(Author::new(mode.owner()));
         request.body.account = Some("reader-card".into());
         execute.account.clone_from(&request.body.account);
+        execute
+            .account_owner
+            .clone_from(&request.body.account_owner);
         step.tool_calls[0].runs_on = RunsOn::Toolset;
         step.tool_calls[0].name = "catalog__reserve".into();
     }
@@ -153,13 +171,13 @@ async fn waiting(h: &Harness, id: &str, mode: Mode, siblings: bool) -> RetryTarg
     let mut again = retry(CALL);
     again.body = request.body.clone();
     again.body.message = "Send the request again?".into();
-    if matches!(mode, Mode::Observation) {
+    if mode.observes() {
         again.body.wait_for_observation();
     }
     again.expires_in = Some(Duration::from_mins(3));
     w.finish(&*h.store, ending_on(vec![request])).await;
     let mut answer = ThreadInput::new(scope)
-        .by(KIM)
+        .by(mode.owner())
         .answers([Answer::approve(CALL)]);
     if private {
         answer.delegated = Some(first.clone());
@@ -213,6 +231,72 @@ async fn waiting(h: &Harness, id: &str, mode: Mode, siblings: bool) -> RetryTarg
         calls.iter().find(|call| call.tool_call_id == CALL).unwrap(),
     )
     .unwrap()
+}
+
+pub async fn delegated_observation_preserves_the_requester_and_owner(h: &Harness) {
+    let target = waiting(h, "delegated", Mode::Delegated, false).await;
+    assert_eq!(target.approved_by, Author::new(LEE));
+    assert_eq!(target.approval.requested_by, Some(Author::new(KIM)));
+    assert_eq!(target.retry.account_owner, Some(Author::new(LEE)));
+    assert!(target.retry.is_observation_only());
+    let proof = observation();
+    let mut stale = vec![target.clone(); 4];
+    stale[0].approved_by = Author::new(KIM);
+    stale[1].approval.requested_by = Some(Author::new(LEE));
+    stale[2].retry.account_owner = Some(Author::new(KIM));
+    stale[3].retry.account = Some("other-card".into());
+    for changed in stale {
+        assert_eq!(
+            h.second
+                .reconcile_retry(&changed, &proof, CLIENT_TOOL_TIMEOUT, &quiet)
+                .await
+                .unwrap(),
+            (false, None)
+        );
+    }
+    let first = h
+        .store
+        .reconcile_retry(&target, &proof, CLIENT_TOOL_TIMEOUT, &quiet);
+    let duplicate = h
+        .second
+        .reconcile_retry(&target, &proof, CLIENT_TOOL_TIMEOUT, &quiet);
+    let (left, right) = tokio::join!(first, duplicate);
+    let ((accepted, first), (replayed, second)) = (left.unwrap(), right.unwrap());
+    assert!(accepted && replayed);
+    assert_ne!(first.is_some(), second.is_some());
+    let resumed = first.or(second).unwrap();
+    assert_eq!(resumed.requested_by, Some(Author::new(KIM)));
+    assert_eq!(resumed.continues, Some(target.retry.run_id.clone()));
+    let queries = h
+        .store
+        .questions(&QuestionQuery::new(&target.run.scope))
+        .await
+        .unwrap();
+    let approval = queries.iter().find(|q| q.question_id == CALL).unwrap();
+    assert_eq!(approval.answered_by, Some(Author::new(LEE)));
+    let retry = queries.iter().find(|q| q.question_id == RETRY).unwrap();
+    assert!(retry.answered_by.is_none() && retry.answer.is_none());
+    let calls = h
+        .store
+        .tool_calls(&ToolCallQuery::new(&target.run.scope))
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status, ToolCallStatus::Unknown);
+    assert_eq!(calls[0].retries, 0);
+
+    let original = h.store.run(&target.run).await.unwrap().unwrap();
+    let carrier = RunRef::new(&target.run.scope, &target.retry.run_id);
+    let current = h.store.run(&carrier).await.unwrap().unwrap();
+    let record =
+        |first, second| RetryTarget::from_records(first, second, approval, retry, &calls[0]);
+    assert_eq!(record(&original, &current), Some(target));
+    let mut changed = original.clone();
+    changed.agent_snapshot.as_mut().unwrap().toolsets[0].owner_id = Some(KIM.into());
+    assert!(record(&changed, &current).is_none());
+    let mut changed = current.clone();
+    changed.agent_snapshot.as_mut().unwrap().toolsets[0].account = Some("other-card".into());
+    assert!(record(&original, &changed).is_none());
 }
 
 pub async fn observation_only_rejects_a_resend_under_the_store_lock(h: &Harness) {

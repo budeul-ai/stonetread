@@ -5,11 +5,11 @@ description: Agent를 YAML 파일이나 DB에 저장하고 실행할 때 불러�
 
 # YAML과 DB로 Agent 정의하기
 
-**개발 버전에서 사용할 수 있다.** 0.1.0 배포본에는 포함되지 않는다. [로컬에서 실행하기](#try-it) · [구현 범위](#phases) · [ag-ui alpha.4와 A2UI](ag-ui-a2ui-upgrade.md) · 변경 전에 저장소의 `docs/development/invariants.md`를 읽는다.
+[로컬에서 실행하기](#try-it) · [구현 범위](#phases) · [ag-ui alpha.4와 A2UI](ag-ui-a2ui-upgrade.md)
 
 ## 한눈에 {#summary}
 
-Agent를 데이터로 저장하고 워커가 실행을 준비할 때 읽는다. 앱이 코드로 등록한 도구와 연결을 조합하므로 정의만 바뀌면 서버를 다시 시작할 필요가 없다.
+앱은 실행할 구현을 `AgentCatalog`에 등록하고, 편집한 `AgentSpec`과 판본은 `AgentStore`에 저장한다. 워커는 실행을 준비할 때 정의를 읽는다. 등록된 도구나 Skill을 다시 조합할 때는 새 정의만 발행하면 된다.
 
 ```yaml title="agents/devops.yaml"
 key: devops
@@ -25,11 +25,11 @@ metadata: { role: DevOps }
 ```
 
 ```rust
-let catalog = Catalog::builder()
+let catalog = AgentCatalog::builder()
     .tool(restart_service)                       // 코드로 만든 도구
     .skills(load_skills_from_dir("skills")?)
     .toolset(grafana)                            // 모두가 같은 연결을 쓰는 MCP 서버
-    .connector("github", connect_github)         // 요청한 사람마다 다른 연결을 쓰는 MCP 서버
+    .toolset_provider("github", connect_github)  // 요청한 사람마다 다른 연결을 쓰는 MCP 서버
     .build()?;
 
 let runtime = Runtime::builder()
@@ -46,7 +46,7 @@ runtime.run(RunRequest::new(&thread, "devops").message(message)).await?;
 | 이름 | 하는 일 |
 | --- | --- |
 | [`AgentSpec`](#spec) | Agent 하나를 설명하는 데이터. YAML과 JSON으로 읽는다. |
-| [`Catalog`](#catalog) | 정의에서 이름으로 부를 수 있는 도구, Skill, MCP 연결, 모델의 목록. 앱이 코드로 만든다. |
+| [`AgentCatalog`](#catalog) | 정의에서 이름으로 부를 수 있는 도구, Skill, MCP 연결, 모델의 목록. 앱이 코드로 만든다. |
 | [`AgentSource`](#source) | 키로 정의를 찾는 곳. 파일 폴더, DB, 앱의 테이블이 될 수 있다. |
 | [`AgentLayer`](#layer) | 실행할 때 앱이 덧붙이는 내용. 프로젝트 지침이나 담당자별 설정에 쓴다. |
 
@@ -70,7 +70,7 @@ HTTP 예제는 [handbook 실행 방법](https://github.com/budeul-ai/stonetread/
 | 프레임워크가 하는 일 | 앱이 하는 일 |
 | --- | --- |
 | 정의의 형식을 정하고 읽는다. | 정의의 내용을 쓴다. |
-| 정의가 부르는 이름이 `Catalog`에 있는지 저장할 때와 실행할 때 검사한다. | 도구를 구현하고 `Catalog`에 넣을 항목을 고른다. |
+| 정의가 부르는 이름이 `AgentCatalog`에 있는지 저장할 때와 실행할 때 검사한다. | 도구를 구현하고 `AgentCatalog`에 넣을 항목을 고른다. |
 | 실행할 때 정의, 도구, 연결, 추가 지침을 합쳐 Agent를 만든다. | 프로젝트나 담당자에 따라 덧붙일 내용을 정한다. |
 | 파일을 읽고 메모리와 MySQL 저장소에서 이력과 동시 수정 검사를 제공한다. | 어느 저장소를 쓸지, 앱의 테이블을 쓸지 정한다. |
 | 호출마다 승인과 거절 규칙을 적용한다. | 로그인, 조직, 누가 Agent를 만들고 고치고 실행할 수 있는지 검사한다. |
@@ -84,7 +84,7 @@ HTTP 예제는 [handbook 실행 방법](https://github.com/budeul-ai/stonetread/
 1. **승인 후 후속 Run은 최신 정의로 조립한다.** 같은 Run의 워커 인계는 저장된 모델·지침·입력 경계를 보존한다. 새 위임과 도구는 현재도 허용되는 것만 사용한다. 한도는 더 작은 값을 적용한다. 변경을 즉시 강제하려면 앱 gate 또는 취소를 이용한다.
 2. **모르는 이름은 오류다.** 없는 도구를 조용히 빼고 실행하지 않는다. 도구 코드를 먼저 배포하고, 그 도구를 부르는 정의를 나중에 저장한다.
 3. **정의는 권한을 좁힐 수만 있다.** 승인을 추가하거나 도구 일부만 고를 수 있다. 코드에 선언한 승인과 거절은 정의에서 풀 수 없다.
-4. **정의에는 서버 주소, 토큰, 환경 변수를 쓰지 않는다.** 이런 값은 `Catalog`를 만드는 코드에 둔다. 사용자가 API로 정의를 만들 때 임의의 서버로 요청을 보내게 하지 못한다.
+4. **정의에는 서버 주소, 토큰, 환경 변수를 쓰지 않는다.** 이런 값은 `AgentCatalog`를 만드는 코드에 둔다. 사용자가 API로 정의를 만들 때 임의의 서버로 요청을 보내게 하지 못한다.
 5. **DB와 API는 JSON을 쓴다.** YAML은 파일로 작성할 때만 쓴다. 두 형식은 같은 `AgentSpec`으로 읽힌다.
 6. **정적 Agent와 정의의 키는 분리한다.** 시작 시와 `check_agent`에서 중복을 검사한다. 외부 소스에 직접 쓰는 앱도 정적 키를 예약해야 한다. 정적 키는 실행 시 소스 조회보다 우선한다.
 7. **정의끼리 상속하거나 템플릿으로 합치지 않는다.** 공통 내용은 Skill로 만들거나 `AgentLayer`로 덧붙인다.
@@ -98,7 +98,7 @@ HTTP 예제는 [handbook 실행 방법](https://github.com/budeul-ai/stonetread/
 | `key` | O | 실행을 요청할 때 쓰는 식별자. `AgentKey` 규칙을 따른다. |
 | `name` | | 화면에 보이는 이름. 없으면 `key`를 쓴다. |
 | `description` | | 목록에 보일 설명. 다른 Agent가 이 Agent에게 일을 맡길 때 모델이 읽는 기본 설명이기도 하다. 1,024자 이하. |
-| `model` | O | `{ provider, name }` 또는 `Catalog`에 등록한 별칭. |
+| `model` | O | `{ provider, name }` 또는 `AgentCatalog`에 등록한 별칭. |
 | `params` | | `temperature`, `top_p`, `max_tokens`, `thinking`. |
 | `instructions` | O | 지침 문자열. 파일에서 읽을 때는 `{ file: 경로 }`. |
 | `tools` | | 도구나 도구 그룹의 이름, 또는 `{ use, approval }`. |
@@ -109,7 +109,7 @@ HTTP 예제는 [handbook 실행 방법](https://github.com/budeul-ai/stonetread/
 | `metadata` | | 앱이 쓰는 JSON 객체. 16 KB 이하. 모델에 보내지 않는다. |
 
 ```yaml
-model: balanced                 # Catalog에 등록한 별칭
+model: balanced                 # AgentCatalog에 등록한 별칭
 toolsets:
   - use: github
     account: conn_8f2           # 이 정의가 항상 쓸 연결 ID
@@ -133,7 +133,7 @@ subagents:
 | 문서는 하나만 받는다. 중복 키를 거절한다. | 어느 값이 쓰일지 모호하지 않다. |
 | `instructions.file`은 `AgentDir`만 허용한다. 정의 파일의 위치를 기준으로 읽고, 폴더 밖의 경로와 심볼릭 링크를 거절한다. | API로 받은 정의가 서버의 파일을 읽지 못한다. |
 
-`AgentDir`는 파일 내용을 읽어 `instructions`를 문자열로 바꾼다. 그래서 `Catalog`와 실행 경로는 항상 문자열 지침만 다룬다.
+`AgentDir`는 파일 내용을 읽어 `instructions`를 문자열로 바꾼다. 그래서 `AgentCatalog`와 실행 경로는 항상 문자열 지침만 다룬다.
 
 오류는 위치와 함께 돌려준다.
 
@@ -149,29 +149,45 @@ subagents:
 
 형식이 틀리면 첫 번째 오류 하나만 나온다. 형식이 맞으면 이름과 한도의 오류를 모두 모아서 돌려준다.
 
-## 2. Catalog {#catalog}
+## 2. AgentCatalog {#catalog}
 
-`Catalog`에 넣은 항목은 정의를 작성할 수 있는 모든 사람에게 공개된다. 앱 내부에서만 쓸 도구는 넣지 않는다.
+`AgentCatalog`에 넣은 항목은 정의를 작성할 수 있는 모든 사람에게 공개된다. 앱 내부에서만 쓸 도구는 넣지 않는다.
 
 | 메서드 | 정의에서 쓰는 곳 |
 | --- | --- |
 | `.tool(t)`, `.tools(ts)`, `.tool_group(g)` | `tools`. 그룹은 namespace로 부른다. |
 | `.toolset(t)` | `toolsets` |
-| `.connector(name, f)` | `toolsets` |
+| `.toolset_provider(name, f)` | `toolsets` |
 | `.skill(s)`, `.skills(ss)`, `.skill_toolset(b)` | `skills`. `skill_toolset`을 고르면 묶인 도구도 함께 붙는다. |
 | `.skill_tool(t)`, `.skill_toolset_source(t)` | Skill에서 이름으로만 참조하는 후보. 일반 도구에 노출하지 않는다. |
 | `.model(alias, provider, name)` | `model` |
 
-`build()`는 이름이 겹치는 항목을 모두 찾아 오류로 돌려준다. `toolset`과 `connector`는 같은 이름 공간을 쓴다. 도구와 도구 그룹도 마찬가지다.
+`build()`는 이름이 겹치는 항목을 모두 찾아 오류로 돌려준다. `toolset`과 `toolset_provider`는 같은 이름 공간을 쓴다. 도구와 도구 그룹도 마찬가지다.
 
 `catalog.inventory()`는 등록한 항목의 이름, 설명, 권한 선언을 직렬화할 수 있는 값으로 돌려준다. 정의를 작성하는 화면에서 선택 목록을 만들 때 쓴다.
+
+### Skill에서 실행별 도구를 직접 참조하기
+
+`calendar`를 동적 공급자로 등록했다면 회의실 조회 Skill은 `calendar__free`를, 예약 Skill은 `calendar__free`와 `calendar__book`을 참조할 수 있다. `AgentSpec.skills`에서 원하는 Skill을 고른다. 같은 제공자를 이 정의의 기본 `toolsets`에도 선언하면 검증 오류다. 다른 Agent는 해당 공급자를 일반 Toolset으로 쓸 수 있다.
+
+정의를 검사할 때는 등록과 참조 범위만 확인한다. `AgentUses.members`에 공급자별 멤버가 모이며 자격을 조회하지 않는다. 실행 준비 때는 해당 공급자를 한 번 호출해 요청자에게 허용된 연결을 받는다. 같은 멤버를 참조하는 Skill이 둘 이상 활성화돼도 모델에는 한 번 제공한다. 선택하지 않은 전용 도구를 직접 호출하면 거절한다.
+
+Skill을 활성화하기 전에도 준비 과정에서 공급자와 원격 목록을 조회할 수 있다. 모델 노출과 원격 목록 조회 시점을 구분한다. [Task 실행 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/room-skills.rs)에서 동적 등록, Skill 선택, 실제 호출의 별도 승인을 확인한다.
+
+### 등록을 바꿔야 할 때
+
+기존 자원만 조합하는 역할 변경에는 `check_agent`와 `AgentStore`의 판본 갱신을 쓴다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/README.md#catalog-turns)는 같은 워커에서 등록된 Skill을 교체하고, 등록하지 않은 이름은 기존 판본을 바꾸기 전에 거절한다. 새 구현 이름을 등록할 때는 그 이름을 포함한 `AgentCatalog`로 다음 워커를 준비한다.
+
+예제에서는 기존 작업을 모두 종료한 뒤 교체한다. 진행 중 작업이 있다면 기존 판본을 처리할 워커를 유지하거나 새 워커에서 그 판본도 복원할 수 있어야 한다. 승인·재개에 필요한 원래 구현을 제공할 수 없으면 새 구현으로 기존 승인을 실행하지 않는다. 이전 등록을 제거하기 전에 대기·인계 중인 작업을 확인한다. 접근 회수는 각 워커의 현재 정책에 바로 반영한다.
+
+`toolset_provider`는 사용자마다 다른 Toolset을 제공한다. Python에서는 `AgentCatalog(toolset_providers={...})`로 등록한다. 이름을 검사할 때는 제공 함수를 호출하지 않는다. 실행을 준비하거나 승인 후 재개할 때 `ToolsetRequest`의 요청자와 실제 접근 권한을 대조한다. `inventory()`의 `toolsets[].connector`는 기존 관리 화면에서 동적 공급자를 표시하는 불리언으로 유지한다.
 
 ### 요청한 사람의 계정으로 연결하기 {#connector}
 
 민수와 지영이 같은 `devops` Agent에게 이슈 생성을 요청했다. 민수의 요청은 민수의 GitHub 계정으로, 지영의 요청은 지영의 계정으로 실행해야 한다. 정의에는 `github`을 쓴다고만 적고, 어느 계정을 쓸지는 앱이 등록한 함수가 실행을 시작할 때 정한다.
 
 ```rust
-async fn connect_github(request: ConnectRequest) -> Result<Option<McpToolset>, ResolveError> {
+async fn connect_github(request: ToolsetRequest) -> Result<Option<McpToolset>, ResolveError> {
     let Some(person) = request.requested_by() else {
         return Ok(None);
     };
@@ -297,7 +313,7 @@ async def add_project(start: RunStart, agent: StoredAgent) -> AgentLayer:
 
 ### 직접 조립하기 {#custom-resolver}
 
-정의의 형식은 쓰되 조립을 직접 제어하려는 앱은 `AgentResolver`에서 `Catalog`를 부른다. Rust의 `catalog.assemble(&spec, &start).await?`는 `AgentBuilder`를, Python의 `await catalog.assemble(spec, start, layer=None)`은 `Agent`를 돌려준다.
+정의의 형식은 쓰되 조립을 직접 제어하려는 앱은 `AgentResolver`에서 `AgentCatalog`를 부른다. Rust의 `catalog.assemble(&spec, &start).await?`는 `AgentBuilder`를, Python의 `await catalog.assemble(spec, start, layer=None)`은 `Agent`를 돌려준다.
 
 `agent_source`와 `agent_resolver`를 함께 등록하면 `build()`가 실패한다. 어느 쪽이 먼저인지 외울 필요가 없다.
 
@@ -393,10 +409,10 @@ async def start_run(thread_id: str, body: NewRun, user: CurrentUser) -> dict[str
 정의의 해석, 검사, 조립은 Rust에 한 번만 구현한다. Python은 값을 넘기고 결과를 받는다.
 
 ```python
-catalog = Catalog(
+catalog = AgentCatalog(
     tools=[restart_service],
     toolsets=[grafana],
-    connectors={"github": connect_github},
+    toolset_providers={"github": connect_github},
     skills=load_skills_from_dir("skills"),
     models={"balanced": ("office", "example-model")},
 )

@@ -213,6 +213,9 @@ fn pending_view(question: &PendingQuestion) -> serde_json::Value {
     if let Some(account) = &question.account {
         view.insert("account".into(), json!(account));
     }
+    if let Some(target) = &question.target {
+        view.insert("target".into(), json!(target));
+    }
     if let Some(owner) = &question.account_owner {
         view.insert("accountOwner".into(), wire::person(owner));
     }

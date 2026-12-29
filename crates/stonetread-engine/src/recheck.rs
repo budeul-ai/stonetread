@@ -152,6 +152,8 @@ fn same_command(live: &Live, exec: &Exec, asking: &RunRecord) -> bool {
         || exec.runs_on != RunsOn::Server
         || exec.allowed_by != AllowedBy::Gate
         || exec.account.is_some()
+        || exec.owner.is_some()
+        || exec.target.is_some()
     {
         return false;
     }
@@ -210,7 +212,7 @@ pub(crate) async fn recheck(
         let Some(listed) = listing.tools.iter().find(|listed| listed.name() == tool) else {
             return Ok(toolset_changed());
         };
-        if changed_scope {
+        if changed_scope || !matches!(exec.kind, CallKind::Toolset { .. }) {
             return Ok(toolset_changed());
         }
         // 2. The original schema, effect and observation policy must still match.
@@ -238,7 +240,15 @@ pub(crate) async fn recheck(
         }
         // 3. The same account label and owner. Author equality compares only IDs.
         let owner = current.account_owner();
-        if exec.account.as_deref() != current.account() || exec.owner.as_ref() != owner {
+        if exec.account.as_deref() != current.account()
+            || exec.owner.as_ref() != owner
+            || exec.target.as_ref() != current.target()
+            || original.is_none_or(|s| {
+                s.account != exec.account
+                    || s.owner_id.as_deref() != exec.owner.as_ref().map(stonetread_core::Author::id)
+                    || s.target != exec.target
+            })
+        {
             return Ok(refuse(
                 ToolCallStatus::Denied,
                 toolset_error(ErrorCode::ToolsetAccountChanged, TOOLSET_ACCOUNT_CHANGED),
@@ -247,9 +257,6 @@ pub(crate) async fn recheck(
             ));
         }
         exec.owner = owner.cloned();
-        if !matches!(exec.kind, CallKind::Toolset { .. }) {
-            return Ok(toolset_changed());
-        }
     } else if let Some(denied) = local_refusal(live, exec, asking, changed_scope) {
         return Ok(denied);
     }
@@ -334,13 +341,20 @@ fn local_refusal(
         made_by.and_then(|snapshot| snapshot.tools.iter().find(|spec| spec.name == exec.name));
     // Compare both the stored row and the original snapshot. A missing
     // binding on either side is meaningful when upgrading an existing run.
-    let target = made_by.and_then(|snapshot| snapshot.tool_targets.get(&exec.name));
+    let matches = |snapshot: &stonetread_core::AgentSnapshot| {
+        snapshot.matches_destination(
+            &exec.name,
+            exec.runs_on,
+            exec.account.as_deref(),
+            exec.owner.as_ref(),
+            exec.target.as_ref(),
+        )
+    };
     let member = made_by.and_then(|snapshot| snapshot.tool_members.get(&exec.name));
     if changed_scope || exec.runs_on != RunsOn::Server || asked.is_none_or(|spec| {
         &spec.parameters != current
             || matches!(&exec.kind, CallKind::Server(tool) if !tool.matches_snapshot_effect(spec))
-    }) || target != exec.account.as_ref()
-        || target != live.snapshot.tool_targets.get(&exec.name)
+    }) || !made_by.is_some_and(matches) || !matches(&live.snapshot)
         || member != live.snapshot.tool_members.get(&exec.name)
     {
         return Some(refuse(

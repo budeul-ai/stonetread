@@ -59,6 +59,9 @@ pub(crate) struct Transport {
     pub(crate) revision: ProtocolRevision,
     pub(crate) ca_pem: Option<Arc<str>>,
     pub(crate) retry_calls: bool,
+    // Disable silent retries and redirects without refreshing the run's
+    // tool listing on takeover. Every explicit retry re-enters the gate.
+    pub(crate) guarded: bool,
 }
 
 impl Default for Transport {
@@ -67,6 +70,7 @@ impl Default for Transport {
             revision: ProtocolRevision::default(),
             ca_pem: None,
             retry_calls: true,
+            guarded: false,
         }
     }
 }
@@ -160,6 +164,7 @@ const MAX_POSTS: usize = 16;
 /// One discovered client and the SSE responses it watches.
 pub(crate) struct Conn {
     pub(crate) revision: ProtocolRevision,
+    retry_calls: bool,
     pub(crate) service: RunningService<RoleClient, ClientConfig>,
     pub(crate) issues: EventIssues,
     listed: Mutex<ListedTools>,
@@ -176,6 +181,10 @@ struct ListedTools {
 }
 
 impl Conn {
+    pub(crate) fn needs_listing(&self) -> bool {
+        !self.retry_calls || self.revision == ProtocolRevision::V2025_11_25
+    }
+
     pub(crate) fn lists(&self, chosen: &Chosen, name: &str) -> bool {
         let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
         listed
@@ -303,6 +312,7 @@ pub(crate) async fn start(target: &Target<'_>) -> Result<Conn, Failure> {
         .await;
     Ok(Conn {
         revision,
+        retry_calls: target.retry_calls,
         service,
         issues,
         listed: Mutex::default(),

@@ -180,22 +180,24 @@ async fn lifecycle(app: App) {
             .unwrap();
     assert_eq!(expected, *offer);
     assert_eq!(grant.granted_by, app.user);
-    let unattended = options().refuse_questions(true);
-    completed(&task(&app, &rt, "again", unattended).await).await;
+    let unattended = || options().refuse_questions(true);
+    completed(&task(&app, &rt, "again", unattended()).await).await;
     assert_eq!(service.calls(), 2);
     app.clock.advance(Duration::from_secs(61));
-    completed(&task(&app, &rt, "expired", unattended).await).await;
+    completed(&task(&app, &rt, "expired", unattended()).await).await;
     assert_eq!(service.calls(), 2);
     let renewed = remember(&app, &rt, "renew").await;
-    completed(&task(&app, &rt, "renewed", unattended).await).await;
+    completed(&task(&app, &rt, "renewed", unattended()).await).await;
     assert_eq!(service.calls(), 4);
     rt.revoke_grant(renewed.id, &app.user).await.unwrap();
-    completed(&task(&app, &rt, "revoked", unattended).await).await;
+    completed(&task(&app, &rt, "revoked", unattended()).await).await;
     assert_eq!(service.calls(), 4);
     app.finish(rt).await;
 }
 
 async fn check_manual_grants(app: &App, rt: &Runtime, grant: &Grant) {
+    assert_eq!(grant.account, None);
+    let target = grant.target.as_ref().unwrap();
     for other in [
         NewGrant::new("records", &grant.key)
             .thread(&app.thread)
@@ -205,14 +207,10 @@ async fn check_manual_grants(app: &App, rt: &Runtime, grant: &Grant) {
             .any_requester(),
     ] {
         assert_eq!(
-            rt.grant(
-                other
-                    .account(grant.account.as_ref().unwrap())
-                    .granted_by(&app.user)
-            )
-            .await
-            .unwrap_err()
-            .code(),
+            rt.grant(other.target(target).granted_by(&app.user))
+                .await
+                .unwrap_err()
+                .code(),
             ErrorCode::InvalidArgument
         );
     }
@@ -221,7 +219,7 @@ async fn check_manual_grants(app: &App, rt: &Runtime, grant: &Grant) {
             NewGrant::new("records", "read")
                 .every_thread()
                 .any_requester()
-                .account(grant.account.as_ref().unwrap())
+                .target(target)
                 .granted_by(&app.user),
         )
         .await
@@ -234,7 +232,7 @@ async fn scope(app: App) {
     let rt = service.runtime(&app, &app.store, "connection-1").await;
     let grant = remember(&app, &rt, "grant").await;
     check_manual_grants(&app, &rt, &grant).await;
-    let unattended = options().refuse_questions(true);
+    let unattended = || options().refuse_questions(true);
     for (id, opts) in [
         ("default", TaskOptions::new()),
         ("broad", TaskOptions::new().reuse_thread_grants(true)),
@@ -277,7 +275,7 @@ async fn scope(app: App) {
     ] {
         app.script(agent, [Reply::call(tool, json!({})), Reply::text("done")]);
         let t = rt
-            .start_task_with(&thread, agent, &by, id, "Inspect", unattended)
+            .start_task_with(&thread, agent, &by, id, "Inspect", unattended())
             .await
             .unwrap();
         completed(&t).await;
@@ -317,12 +315,12 @@ async fn scope(app: App) {
         ),
     ] {
         *service.policy.lock().unwrap() = policy;
-        completed(&task(&app, &rt, id, unattended).await).await;
+        completed(&task(&app, &rt, id, unattended()).await).await;
     }
     *service.policy.lock().unwrap() = Policy::default();
     rt.shutdown().await;
     let rt = service.runtime(&app, &app.peer, "connection-2").await;
-    completed(&task(&app, &rt, "connection", unattended).await).await;
+    completed(&task(&app, &rt, "connection", unattended()).await).await;
     assert_eq!(service.calls(), 1);
     app.finish(rt).await;
 }

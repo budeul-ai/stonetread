@@ -207,6 +207,8 @@ fn stored_call(call: &ToolCallRecord) -> ToolCall {
     {
         made = made.toolset(toolset);
     }
+    made.account_owner.clone_from(&call.account_owner);
+    made.target.clone_from(&call.target);
     if let Some(account) = &call.account {
         made = made.account(account.clone());
     }

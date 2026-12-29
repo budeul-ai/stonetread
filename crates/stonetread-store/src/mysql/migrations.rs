@@ -89,6 +89,11 @@ async fn apply_locked(conn: &mut MySqlConnection) -> std::result::Result<(), Mig
             "background jobs",
             include_str!("../../migrations/0011_jobs.sql"),
         ),
+        migration(
+            12,
+            "tool destinations",
+            include_str!("../../migrations/0012_tool_destinations.sql"),
+        ),
     ];
     let history: Vec<(i64, Vec<u8>, bool)> =
         sqlx::query_as("SELECT version, checksum, success FROM st_migrations ORDER BY version")
@@ -111,7 +116,7 @@ async fn apply_locked(conn: &mut MySqlConnection) -> std::result::Result<(), Mig
     // MySQL schema changes commit individually. Only an intact preceding history and the
     // exact resumable migration at its head can complete an interrupted DDL batch.
     if let Some((version, _, false)) = history.last()
-        && matches!(version, 2 | 4..=11)
+        && matches!(version, 2 | 4..=12)
         && history[..history.len() - 1].iter().all(|(_, _, ok)| *ok)
     {
         let migration = &migrations[history.len() - 1];

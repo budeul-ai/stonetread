@@ -38,7 +38,7 @@ async fn main() -> anyhow::Result<()> {
             "office",
             &owner,
             pine,
-            inherit.publish_result(true),
+            inherit.clone().publish_result(true),
         )
         .await?;
     tokio::time::timeout(Duration::from_secs(5), pause.entered()).await?;

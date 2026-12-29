@@ -52,6 +52,14 @@ impl ToolsetSnapshot {
         }
     }
 
+    /// Bind a host's member restrictions to this run, never the server listing.
+    #[doc(hidden)]
+    pub fn pin_retry_policy(&mut self, toolset: &dyn crate::Toolset) {
+        for member in &mut self.tools {
+            member.no_retry |= !toolset.allows_unknown_retry_for(member.name());
+        }
+    }
+
     /// Whether this snapshot forbids replay of this member after an unknown result.
     #[doc(hidden)]
     #[must_use]

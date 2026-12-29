@@ -51,6 +51,8 @@ fn describes(q: &QuestionRecord, run: &RunRecord, call: &ToolCallRecord) -> bool
         && q.blocking
         && q.gates_call
         && q.body.account == call.account
+        && q.body.account_owner == call.account_owner
+        && q.body.target == call.target
         && q.body.requested_by == run.requested_by
         && q.body.tool.as_ref() == Some(&call.name)
         && q.body.arguments.as_ref() == Some(&call.arguments)
@@ -89,52 +91,79 @@ fn related_runs(first: &RunRecord, second: &RunRecord) -> bool {
         && second.request.subagent_parent.is_none()
 }
 
-fn approved_once(original: &RunRecord, approval: &QuestionRecord, call: &ToolCallRecord) -> bool {
+fn approved_once(
+    original: &RunRecord,
+    execution: &RunRecord,
+    approval: &QuestionRecord,
+    call: &ToolCallRecord,
+    observation_only: bool,
+) -> bool {
     let Some(by) = &approval.answered_by else {
         return false;
     };
+    let Some(requester) = &original.requested_by else {
+        return false;
+    };
+    // Another person can approve only as the owner of an identified
+    // connection. A custom answer policy alone cannot extend this path.
+    if by != requester
+        && !call.account.as_deref().is_some_and(|id| {
+            !id.trim().is_empty() && crate::limits::check_toolset_account(id).is_ok()
+        })
+    {
+        return false;
+    }
     describes(approval, original, call)
         && approval.kind == QuestionKind::Approval
         && approval.question_id == QuestionId::for_call(&call.tool_call_id)
         && approval.status == QuestionStatus::Answered
         && approval.answered_at.is_some()
         && approval.answer.as_ref() == Some(&Answer::approve(&approval.question_id).to_stored())
-        && approval
-            .body
-            .account_owner
-            .as_ref()
-            .is_none_or(|owner| owner == by)
-        && original.requested_by.as_ref() == Some(by)
+        && approval.body.account_owner.as_ref().unwrap_or(requester) == by
         && call.run_id == original.run_id
         && call.retries == 0
         && call.grant_id.is_none()
+        && ((!observation_only && by == requester)
+            || matching_listings(original, execution, approval, call, observation_only))
 }
 
-fn opted_in(
+// Cross-owner reconciliation is restricted to an identified account on a
+// task. Both snapshots must agree on the owner, member and connection.
+fn matching_listings(
     original: &RunRecord,
     execution: &RunRecord,
     approval: &QuestionRecord,
     call: &ToolCallRecord,
+    observation_only: bool,
 ) -> bool {
     let Some((set, member)) = crate::split_toolset_tool(&call.name) else {
         return false;
     };
     call.runs_on == RunsOn::Toolset
         && approval.body.toolset.as_deref() == Some(set)
-        // approved_once checks the exact task, requester and instance.
-        // related_runs binds the approval carrier to the same TeamLink.
         && original.request.team.is_some()
         && [original, execution].iter().all(|run| {
-            run.agent_snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.key == run.agent
-                    && snapshot.toolsets.iter().any(|s| {
-                        s.name == set
-                            && s.account == call.account
-                            && s.owner_id.as_deref()
-                                == approval.body.account_owner.as_ref().map(Author::id)
-                            && s.observes_unknown(member)
-                    })
-            })
+            let Some(snapshot) = &run.agent_snapshot else {
+                return false;
+            };
+            let Some(listing) = snapshot.toolsets.iter().find(|s| s.name == set) else {
+                return false;
+            };
+            if snapshot.key != run.agent
+                || listing.account != call.account
+                || listing.target != call.target
+                || listing.owner_id.as_deref()
+                    != approval.body.account_owner.as_ref().map(Author::id)
+            {
+                return false;
+            }
+            if observation_only {
+                listing.observes_unknown(member)
+            } else {
+                !listing.unavailable
+                    && !listing.stale
+                    && listing.tools.iter().any(|t| t.name() == member)
+            }
         })
 }
 
@@ -152,8 +181,7 @@ impl RetryTarget {
         execution.status == RunStatus::Running
             && execution.cancel_requested_at.is_none()
             && related_runs(original, execution)
-            && opted_in(original, execution, approval, call)
-            && approved_once(original, approval, call)
+            && approved_once(original, execution, approval, call, true)
     }
 
     /// Common store validation for a live request or a read after settlement.
@@ -173,14 +201,20 @@ impl RetryTarget {
         let reported_at = retry.created_at;
         if asking.status != RunStatus::Interrupted
             || !related_runs(original, asking)
-            || !approved_once(original, approval, call)
-            || (retry.is_observation_only() && !opted_in(original, asking, approval, call))
+            || !approved_once(
+                original,
+                asking,
+                approval,
+                call,
+                retry.is_observation_only(),
+            )
             || !describes(retry, asking, call)
             || retry.kind != QuestionKind::Retry
             || retry.question_id != QuestionId::retry_of(&call.tool_call_id)
             || approval.body.authorization_fingerprint != retry.body.authorization_fingerprint
             || approval.body.toolset != retry.body.toolset
             || approval.body.account_owner != retry.body.account_owner
+            || approval.body.target != retry.body.target
             || retry.body.origin != approval.body.origin
             || retry.body.remember.is_some()
             || retry.answer.is_some()

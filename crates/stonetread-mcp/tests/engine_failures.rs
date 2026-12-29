@@ -5,6 +5,10 @@
 
 #[path = "engine_failures/ambiguous.rs"]
 mod ambiguous;
+#[path = "engine_failures/observe_only.rs"]
+mod observe_only;
+#[path = "engine_failures/recheck.rs"]
+mod recheck;
 mod support;
 
 use std::sync::Arc;

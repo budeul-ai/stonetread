@@ -101,10 +101,15 @@ async fn restore(
     });
     let mut table = build_table(&agent, &snapshot, parts.gate.is_some(), child)?;
     if !snapshot.skills.is_empty() {
-        let run = owned.record.run_ref();
         hooked(
             &owned.signals,
-            restore_bound_skills(&owned.store, &run, &mut snapshot, &agent, &mut table),
+            restore_bound_skills(
+                &owned.store,
+                &owned.record,
+                &mut snapshot,
+                &agent,
+                &mut table,
+            ),
         )
         .await??;
     }
@@ -174,6 +179,7 @@ async fn prepare_new(
         tools: Vec::new(),
         tool_members: BTreeMap::new(),
         tool_targets: BTreeMap::new(),
+        tool_connections: BTreeMap::new(),
         skills,
         preloaded_skill_bodies: preloaded,
         picked_skill_bodies: picked,
@@ -195,6 +201,7 @@ async fn prepare_new(
         subagents: subagents::snapshots(&agent, owned),
     };
     snapshot_tools(&agent, &mut snapshot);
+    super::skill_access::verify_task_picks(&owned.store, record, &snapshot).await?;
     snapshot.client_tools = Box::pin(hooked(
         &owned.signals,
         continuation_tools(&owned.store, record, &mut snapshot, &agent),
@@ -243,6 +250,11 @@ fn snapshot_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
                 .tool_members
                 .insert(name.to_owned(), member.clone());
         }
+        if let Some(connection) = tool.connection() {
+            snapshot
+                .tool_connections
+                .insert(name.to_owned(), connection.clone());
+        }
         if let Some(target) = tool.target() {
             snapshot
                 .tool_targets
@@ -252,7 +264,7 @@ fn snapshot_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
     if !agent.skills().is_empty() {
         // Reading the selected instructions or a packaged file does not
         // execute any tool the skill makes available for a later step.
-        for read in skills::read_specs() {
+        for read in skills::read_specs(agent.skills()) {
             snapshot.push_builtin_read(read);
         }
     }

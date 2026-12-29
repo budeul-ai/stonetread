@@ -614,6 +614,9 @@ pub(crate) fn needs_owner_check(run: &RunRef, calls: &[ToolCallStart]) -> bool {
 pub(crate) fn starts(starts: &[ToolCallStart]) -> Result<()> {
     for start in starts {
         start.tool_call_id.validate()?;
+        if let Some(owner) = &start.account_owner {
+            owner.validate()?;
+        }
         if let Some(account) = &start.account {
             check_account(account)?;
         }
@@ -623,6 +626,9 @@ pub(crate) fn starts(starts: &[ToolCallStart]) -> Result<()> {
 
 fn update(update: &ToolCallUpdate) -> Result<()> {
     update.tool_call_id.validate()?;
+    if let Some(owner) = &update.account_owner {
+        owner.validate()?;
+    }
     if let Some(account) = &update.account {
         check_account(account)?;
     }
@@ -770,6 +776,9 @@ pub(crate) fn lookup(lookup: &GrantLookup) -> Result<()> {
     lookup.scope.validate()?;
     if let Some(author) = &lookup.requested_by {
         author.validate()?;
+    }
+    if let Some(owner) = &lookup.account_owner {
+        owner.validate()?;
     }
     if let Some(account) = &lookup.account {
         check_account(account)?;

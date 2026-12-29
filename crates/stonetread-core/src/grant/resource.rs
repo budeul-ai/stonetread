@@ -66,7 +66,7 @@ impl RememberOffer {
     /// this for listing or revoking grants, never inside the gate itself.
     /// Pass the complete name (`"docs__get"`), the toolset name (`Some("docs")`),
     /// and the registered account owner (`None` by default). For local tools,
-    /// pass the registered name and two `None` values.
+    /// pass the registered name, `None` and the connection owner (if any).
     ///
     /// Returns `None` for an ordinary offer or an invalid binding. Match the
     /// agent, account, requester, conversation and approver separately.
@@ -82,7 +82,6 @@ impl RememberOffer {
             || toolset.is_some_and(|set| {
                 crate::split_toolset_tool(name).is_none_or(|(prefix, _)| prefix != set)
             })
-            || (toolset.is_none() && account_owner.is_some())
         {
             return None;
         }

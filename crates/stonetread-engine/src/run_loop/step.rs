@@ -141,7 +141,7 @@ impl Pending {
             }
         }
         // Clone the empty context before attaching history so only the provider owns its input.
-        let capture = ModelToolContext::new();
+        let capture = ModelToolContext::new().with_team(live.owned.record.request.team.clone());
         let context = tool_history
             .context(live, &window, &request, capture.clone())
             .await?;

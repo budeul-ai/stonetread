@@ -18,10 +18,10 @@ fn spec(text: &str) -> AgentSpec {
     AgentSpec::from_value(json!({"key":"devops","model":"balanced","instructions":text}))
         .expect("valid spec")
 }
-fn catalog() -> CatalogBuilder {
-    Catalog::builder().model("balanced", "scripted", "local")
+fn catalog() -> AgentCatalogBuilder {
+    AgentCatalog::builder().model("balanced", "scripted", "local")
 }
-use stonetread::CatalogBuilder;
+use stonetread::AgentCatalogBuilder;
 
 #[test]
 fn strict_input_and_errors() -> anyhow::Result<()> {
@@ -217,7 +217,7 @@ async fn published_agent_accepts_tasks_by_opt_in_and_retains_reply_links() -> an
             "devops",
             &sam,
             Message::user("A").id("first"),
-            options,
+            options.clone(),
         )
         .await?;
     assert_eq!(a.wait().await?.result.as_deref(), Some("North"));
@@ -227,7 +227,7 @@ async fn published_agent_accepts_tasks_by_opt_in_and_retains_reply_links() -> an
             "devops",
             &lee,
             Message::user("B").id("second"),
-            options,
+            options.clone(),
         )
         .await?;
     assert_eq!(b.wait().await?.result.as_deref(), Some("South"));
@@ -441,14 +441,14 @@ fn toolset_inventory_applies_the_approval_override_only_to_open_rules() -> anyho
 }
 
 #[tokio::test]
-async fn connectors_preserve_identity_and_recheck_approval() -> anyhow::Result<()> {
+async fn toolset_providers_preserve_identity_and_recheck_approval() -> anyhow::Result<()> {
     for change in ["none", "account", "remove", "delete"] {
         let calls = Arc::new(AtomicUsize::new(0));
         let connects = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
         let n = connects.clone();
         let registry = catalog()
-            .connector("github", move |req| {
+            .toolset_provider("github", move |req| {
                 assert_eq!(req.requested_by(), Some(&Author::user("me")));
                 let changed = n.fetch_add(1, Ordering::SeqCst) > 0 && change == "account";
                 let set = Remote {
@@ -459,6 +459,7 @@ async fn connectors_preserve_identity_and_recheck_approval() -> anyhow::Result<(
                 async move { Ok(Some(set)) }
             })
             .build()?;
+        assert_eq!(registry.inventory()["toolsets"][0]["connector"], true);
         let mut model = ScriptedProvider::new().then_call("github__search", json!({}));
         if change != "delete" {
             model = model.then_text("finished");
@@ -600,8 +601,10 @@ async fn invalid_provider_and_policy_do_not_call_model() -> anyhow::Result<()> {
     let model = ScriptedProvider::new();
     let agents = MemoryAgents::new();
     let registry = catalog()
-        .connector("github", |_| async {
-            Err::<Option<Remote>, _>(ResolveError::new("connector was invoked before policy"))
+        .toolset_provider("github", |_| async {
+            Err::<Option<Remote>, _>(ResolveError::new(
+                "toolset provider was invoked before policy",
+            ))
         })
         .build()?;
     let rt = Runtime::builder()
@@ -637,7 +640,7 @@ async fn missing_account_timeout_and_panic_are_scoped_to_one_run() -> anyhow::Re
     let model = ScriptedProvider::new().then_text("healthy");
     let agents = MemoryAgents::new();
     let registry = catalog()
-        .connector("github", |r| async move {
+        .toolset_provider("github", |r| async move {
             match r.account() {
                 Some("slow") => std::future::pending().await,
                 Some("panic") => panic!("test failure"),
@@ -923,7 +926,7 @@ async fn actual_account_is_authorized_before_listing_or_model_execution() -> any
         policy: ToolsetPolicy::ask(),
     };
     let registry = catalog()
-        .connector("github", move |_| {
+        .toolset_provider("github", move |_| {
             let set = remote.clone();
             async move { Ok(Some(set)) }
         })

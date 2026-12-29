@@ -23,6 +23,8 @@ pub(super) fn find_grant(world: &World, now: UtcDateTime, lookup: &GrantLookup) 
             grant.agent == lookup.agent
                 && grant.key == lookup.key
                 && grant.account.as_deref().unwrap_or_default() == account
+                && grant.account_owner == lookup.account_owner
+                && grant.target == lookup.target
                 && (grant.any_requester || grant.requested_by.as_ref().map(Author::id) == requester)
                 && grant
                     .thread
@@ -107,6 +109,8 @@ pub(super) fn put_grant(world: &mut World, now: UtcDateTime, grant: &NewGrant) -
         agent: grant.agent.clone(),
         key: grant.key.clone(),
         account: grant.account.clone().unwrap_or_default(),
+        account_owner: grant.account_owner.as_ref().map(id_only),
+        target: grant.target.clone(),
         requested_by: grant.requested_by.as_ref().map(id_only),
         thread: scope,
         granted_by: id_only(granted_by),

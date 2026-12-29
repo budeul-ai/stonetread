@@ -269,6 +269,8 @@ pub(super) fn write_step(
                     arguments: call.arguments,
                     runs_on: call.runs_on,
                     account: None,
+                    account_owner: None,
+                    target: None,
                     status: ToolCallStatus::Pending,
                     retries: 0,
                     allowed_by: None,
@@ -329,7 +331,7 @@ pub(super) fn start_tool_calls(
                     .is_none_or(|r| r.cancel_requested_at.is_some());
         let mut started = Vec::new();
         for start in calls {
-            let grant_live = start.grant_id.is_some_and(|id| tx.grant_is_live(id));
+            let grant_live = start.grant_id.is_some() && tx.grant_is_live(&start);
             let Some(call) = tx.rows.call_mut(&start.tool_call_id) else {
                 return Err(Error::new(
                     stonetread_core::ErrorCode::ToolCallNotFound,
@@ -375,7 +377,13 @@ fn start_call(
     if start.retry && call.retries > 0 {
         return ToolCallStarted::RetryUsed;
     }
-    if start.allowed_by == AllowedBy::Grant && !grant_live {
+    if start.allowed_by == AllowedBy::Grant
+        && (!grant_live
+            || call.has_destination()
+                && (call.account != start.account
+                    || call.target != start.target
+                    || call.account_owner != start.account_owner))
+    {
         return ToolCallStarted::GrantGone;
     }
     call.status = ToolCallStatus::Running;
@@ -387,8 +395,10 @@ fn start_call(
         // S4: a retry starts with no error: this attempt gives its own.
         call.error = None;
     }
-    if call.account.is_none() {
+    if !call.has_destination() {
         call.account = start.account;
+        call.account_owner = start.account_owner.as_ref().map(super::state::id_only);
+        call.target = start.target;
     }
     ToolCallStarted::Started
 }

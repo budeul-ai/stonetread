@@ -25,6 +25,8 @@ use crate::model::ToolSpec;
 use crate::question::{PostedQuestion, Question};
 use crate::run::SubagentParent;
 
+mod destination;
+pub use destination::{ToolConnection, ToolTarget};
 mod group;
 pub use group::{ToolGroup, ToolMember};
 
@@ -294,10 +296,13 @@ pub struct ToolCall {
     /// A toolset tool's toolset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolset: Option<String>,
-    /// The remote account or the [`ToolTarget`] key of a local tool.
+    /// Stable connection ID. A fixed destination is recorded separately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// The account's owner. Known when the call is gated; `None` when read back from the store.
+    /// Fixed execution destination, independent of the connection and arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ToolTarget>,
+    /// Owner of the authenticated connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_owner: Option<Author>,
 }
@@ -317,6 +322,7 @@ impl ToolCall {
             runs_on: RunsOn::Server,
             toolset: None,
             account: None,
+            target: None,
             account_owner: None,
         }
     }
@@ -335,7 +341,7 @@ impl ToolCall {
         self
     }
 
-    /// The remote account or the [`ToolTarget`] key of a local tool.
+    /// Stable connection ID. A fixed destination is recorded separately.
     #[must_use]
     pub fn account(mut self, account: impl Into<String>) -> Self {
         self.account = Some(account.into());
@@ -346,6 +352,19 @@ impl ToolCall {
     #[must_use]
     pub fn account_owner(mut self, owner: impl Into<Author>) -> Self {
         self.account_owner = Some(owner.into());
+        self
+    }
+
+    /// Verified connection supplied by the host. Contains no credentials.
+    #[must_use]
+    pub fn connection(&self) -> Option<ToolConnection> {
+        ToolConnection::from_binding(self.account.as_deref(), self.account_owner.as_ref())
+    }
+
+    /// Bind the fixed destination independently of the credential.
+    #[must_use]
+    pub fn target(mut self, target: ToolTarget) -> Self {
+        self.target = Some(target);
         self
     }
 
@@ -573,6 +592,7 @@ enum OrderingMode {
 struct ToolInner {
     // Runtime-only metadata. No type IDs or application values enter ToolSpec.
     membership: Option<Box<group::Membership>>,
+    connection: Option<ToolConnection>,
     target: Option<ToolTarget>,
     target_conflict: bool,
     required_data: Vec<(TypeId, &'static str)>,
@@ -597,46 +617,6 @@ struct ApprovalPrompt {
     inherited: bool,
     lead: String,
     order: Vec<String>,
-}
-
-/// The stable, non-secret identity of a local tool's execution destination.
-///
-/// Build the target and the client from the same immutable configuration. Include
-/// the account, tenant and resource IDs that select the destination. Never use
-/// credentials, mutable display names or untrusted model arguments. The key is
-/// stored with the run, approval questions and grants, outside the model schema.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ToolTarget(String);
-
-impl ToolTarget {
-    /// Reserved for local tools in the account column shared with remote toolsets.
-    pub(crate) const PREFIX: &str = "local:v1:";
-
-    /// Creates a target such as `ToolTarget::new("github", "org-7/repo-42/user-3")`.
-    /// Service and slash-separated IDs accept ASCII letters, digits, `-`, `_`, `.`.
-    /// The full account key must fit [`crate::limits::MAX_ACCOUNT_LEN`].
-    pub fn new(service: &str, target: &str) -> crate::Result<Self> {
-        fn segment(value: &str) -> bool {
-            !matches!(value, "" | "." | "..")
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        }
-        if !segment(service) || !target.split('/').all(segment) {
-            return Err(crate::Error::invalid_argument(
-                "a tool target needs a service and slash-separated stable IDs using ASCII letters, digits, '-', '_' or '.'",
-            ));
-        }
-        let key = format!("{}{service}:{target}", Self::PREFIX);
-        crate::limits::check_account(&key)?;
-        Ok(Self(key))
-    }
-
-    /// The account label used to match this target in approvals and grants.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 /// A tool the server runs. Cheap to clone.
@@ -824,6 +804,7 @@ impl Tool {
         Self {
             inner: Arc::new(ToolInner {
                 membership: None,
+                connection: None,
                 target: None,
                 target_conflict: false,
                 required_data: Vec::new(),
@@ -854,6 +835,28 @@ impl Tool {
         self.inner.ordering == OrderingMode::Ordered
     }
 
+    /// Bind this tool to a host-verified credential. The credential itself stays in the app.
+    #[must_use]
+    pub fn with_connection(mut self, connection: ToolConnection) -> Self {
+        self.bind_connection(connection);
+        self
+    }
+
+    fn bind_connection(&mut self, connection: ToolConnection) {
+        let inner = Arc::make_mut(&mut self.inner);
+        if let Some(original) = &inner.connection {
+            inner.target_conflict |= *original != connection;
+        } else {
+            inner.connection = Some(connection);
+        }
+    }
+
+    /// The connection selected for this implementation, if any.
+    #[must_use]
+    pub fn connection(&self) -> Option<&ToolConnection> {
+        self.inner.connection.as_ref()
+    }
+
     /// Bind this tool once to its execution destination. Repeating the same binding is
     /// safe. A different binding makes agent construction fail, even after regrouping.
     #[must_use]
@@ -874,9 +877,11 @@ impl Tool {
     }
 
     pub(crate) fn check_target(&self) -> crate::Result<()> {
-        if self.ask_user_wait().is_some() && (self.member().is_some() || self.target().is_some()) {
+        if self.ask_user_wait().is_some()
+            && (self.member().is_some() || self.connection().is_some() || self.target().is_some())
+        {
             return Err(crate::Error::invalid_argument(
-                "the built-in ask_user must be registered separately without a local target",
+                "the built-in ask_user must be registered separately without a connection or local target",
             ));
         }
         if self.inner.target_conflict {
@@ -1646,6 +1651,10 @@ pub struct ToolContextParts {
     pub requested_by: Option<Author>,
     /// The answerer, or who gave the remembered approval. `None` when a gate opened it.
     pub approved_by: Option<Author>,
+    /// Host-bound connection, never supplied by the model.
+    pub connection: Option<ToolConnection>,
+    /// Host-bound execution destination.
+    pub target: Option<ToolTarget>,
     /// The call.
     pub tool_call_id: ToolCallId,
     /// The person's answer, when the tool's gate asked with `PermissionDecision::input`.
@@ -1684,6 +1693,8 @@ impl ToolContextParts {
             agent,
             requested_by: None,
             approved_by: None,
+            connection: None,
+            target: None,
             tool_call_id,
             input: None,
             data: DataMap::new(),
@@ -1876,6 +1887,18 @@ impl ToolContext {
     #[must_use]
     pub fn approved_by(&self) -> Option<&Author> {
         self.parts.approved_by.as_ref()
+    }
+
+    /// Connection bound to this attempt, if any.
+    #[must_use]
+    pub fn connection(&self) -> Option<&ToolConnection> {
+        self.parts.connection.as_ref()
+    }
+
+    /// Fixed destination bound to this attempt, if any.
+    #[must_use]
+    pub fn target(&self) -> Option<&ToolTarget> {
+        self.parts.target.as_ref()
     }
 
     /// The address of the independent team task. Check the requesting user's
@@ -2501,6 +2524,7 @@ mod tests {
             toolset: None,
             account: None,
             account_owner: None,
+            target: None,
         };
         assert_eq!(call.arguments_json().unwrap(), json!({ "query": "봄" }));
         let broken = ToolCall {
@@ -2537,6 +2561,7 @@ mod tests {
                 toolset: Some("github".into()),
                 account: Some("work".into()),
                 account_owner: Some(Author::user("1")),
+                target: None,
             }
         );
         assert_eq!(ToolCall::new("c-1", "search", "{}").runs_on, RunsOn::Server);

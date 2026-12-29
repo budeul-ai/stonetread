@@ -61,7 +61,7 @@
 | `st_execution_scopes` | `scope_key`, `standalone_admission`, `parent_scope_id`(서브에이전트의 범위가 이어진 부모의 범위), `last_message_seq`, `last_event_seq`, `last_pruned_event_seq`, `oldest_event_at`, `running_run_id`, `archived_at`, `deleted_at` | `state`, `metadata` |
 | `st_runs` | `run_key`, `agent_key`, `continues_run_id`, `starts_after_run_id`, `status`, `merged_into_run_id`, `requested_by`, `model`, `input_through_seq`, `first_event_seq`, `last_event_seq`, `error_code`, `lease_owner`, `attempt`, `failed_attempts`(`max_attempts`에 드는 실패한 시도), `lease_handed_over`(종료할 때 담당을 넘긴 run이라 다음 인계를 실패로 세지 않는다), `lease_until`, `write_seq`, `cancel_requested_at`, 시각들 | `request`(시킨 사람의 표시 이름 `requested_by_name`도 든다. id는 컬럼 `requested_by`), `agent_snapshot`, `summary`, `token_usage`, `metadata` |
 | `st_messages` | `seq`, `message_key`, `run_id`, `role`, `author`, `in_context`, `visible`, `for_agent_key` | `body`: 말한 사람의 이름, 글, 그 메시지가 만든 tool call의 id, tool 메시지가 답하는 호출(실행한 호출의 결과면 그 호출이 어떻게 허용됐는지와 누가 승인했는지), activity의 종류와 내용, metadata(답이면 어느 질문의 답인지), 쓰다 만 것인지 |
-| `st_tool_calls` | `tool_call_key`, `run_id`, `name`, `runs_on`, `account`, `status`, `retries`, `allowed_by`, `grant_id`, `result_seq`, 시각들 | 없다. `arguments`는 모델이 낸 그대로의 글이다. 대개 JSON이지만 모델이 틀릴 수 있고, 모델에게 바뀌지 않은 채 돌아가야 한다 |
+| `st_tool_calls` | `tool_call_key`, `run_id`, `name`, `runs_on`, `account`, `account_owner`, `tool_target`, `status`, `retries`, `allowed_by`, `grant_id`, `result_seq`, 시각들 | 없다. `arguments`는 모델이 낸 그대로의 글이다. 대개 JSON이지만 모델이 틀릴 수 있고, 모델에게 바뀌지 않은 채 돌아가야 한다 |
 | `st_questions` | `question_key`, `run_id`, `agent_key`, `kind`, `blocking`, `gates_call`, `tool_call_key`, `status`, `answered_by`, `answered_at`, `answer_message_seq`, `read_by_run_id`, `expires_at` | `body`(화면에 보내는 것. 승인이면 계정의 주인과, 기억하게 내놓은 것(키, 누가 시키든인지)도 든다), `answer` |
 | `st_grants` | 모두 컬럼이다: `agent_key`, `grant_key`, `account`, `requested_by`, `any_requester`, `scope_id`, `granted_by`, `question_id`, `expires_at`, `revoked_at`, `revoked_by`, 그리고 가상 컬럼 `grant_scope`와 `live` | 없다 |
 | `st_events` | `seq`, `run_id`, `event_type` | `payload`: 보내는 이벤트 그대로 |
@@ -88,7 +88,7 @@ builder와 두 Store 구현은 `stonetread_core::limits`에 정의한 한도를 
 | Toolset의 이름 | 61자, 같은 글자, `__` 없이, `_`로 끝나지 않게 |
 | Toolset 도구의 입력 schema와 설명 | object schema, 32단계, JSON으로 64 KiB. 설명은 16 KiB. Engine이 목록을 읽을 때 본다 |
 | 이벤트의 종류 | 인쇄할 수 있는 ASCII 1~48바이트 |
-| 외부 계정의 이름표 또는 로컬 `ToolTarget` 키 | 접두어를 포함해 255자 |
+| 인증 연결 ID와 `ToolTarget` 키 각각 | 접두어를 포함해 255자 |
 | 담당하는 쪽(`worker_name`) | 128자 |
 | 오류의 글 | 65,535바이트. Engine은 더 긴 것을 잘라 맞춘다 |
 | 글 payload(메시지의 내용, 인자, 결과, 요약) | 16 MiB − 1바이트 |
@@ -225,8 +225,7 @@ stonetread-agui가 쓰는 읽기다.
   NULL이다.
 - **`grant_id`는 기록이고 외래 키가 아니다.** thread의 기억한 승인은 그 thread의 내용과 함께 지워지고, 그
   호출들도 함께 지워진다.
-- **`account`**에는 외부 Toolset의 계정 이름표 또는 로컬 도구의 `ToolTarget` 키를 저장한다. 승인 질문에 표시하고 실행 전에 같은 대상인지 비교한다. 즉시 허용한 호출에도 대상이 있으면 기록한다. 토큰·비밀번호는 넣지 않는다.
-  `local:v1:`은 로컬 도구용으로 예약한다. 기존 외부 계정과 수동 Grant에 같은 접두어가 있는지 [업그레이드 전에 확인한다](../components/permissions.mdx#tool-target).
+- **인증 연결과 대상.** `account`와 `account_owner`는 검증한 연결 ID와 소유자다. `tool_target`은 등록 시점에 고정한 대상이다. 승인 대기와 실제 전송 직전에 모두 대조한다. 토큰과 비밀번호를 저장하지 않는다.
 - **`approved`에서 `running`으로는 질문 하나마다 한 번만 간다.** `WHERE status = 'approved'`로 갱신해서 두
   번째는 고칠 행을 찾지 못한다. 옮기는 것은 담당을 가진 pod 하나다. 한 호출에 질문은 승인과 다시 실행할지
   묻는 질문 둘까지라서, 한 호출은 많아야 두 번 `running`이 된다.
@@ -250,9 +249,21 @@ stonetread-agui가 쓰는 읽기다.
 
 `Store::reconcile_retry`는 [원본 조회](delegated-approvals.md#retry-observation)를 마친 호스트만 사용한다. 원 승인·호출을 만든 실행, 실제 시도와 재시도 질문이 속한 후속 실행을 대조한다. 같은 범위에서 질문 답변과 동일한 잠금으로 취소, 만료, 기존 결과, 원래 승인자와 판본을 확인한다. 최초 호출의 승인 기록을 변경하지 않는다.
 
+요청자와 승인자가 다르면 원 Task에 저장한 두 도구 목록 모두에 같은 계정 소유자·연결 ID·멤버가 있어야 한다. 승인자의 ID는 단회 승인 기록에서 확인한다. 관찰이 확정돼도 작업과 후속 실행의 요청자는 처음 요청한 사람이다.
+
 Memory와 MySQL은 재시도 질문의 `cancelled`, 원 호출의 `unknown`, 비공개 도구 메시지와 그 순번, 후속 실행 예약을 한 번에 저장한다. `answered_by`와 `answer`는 비어 있다. 질문이 닫힌 사실만 공지한다. 일치하는 재접수는 기존 메시지의 내용·판본·순번과 기록 시각까지 확인하며 두 번째 실행을 만들지 않는다. 원 호출은 일반적인 `unknown` 안내 문장을 남길 수도 있어 상태와 결과 순번만으로 관찰이 있는지 판단할 수 없다.
 
 사용자 정의 저장소의 기본 구현은 미지원 오류를 반환한다. 스키마 변경은 없다. 모든 워커를 교체하고 앱에서 원본 조회를 켠다.
+
+### 도구 실행 범위 이전 {#tool-destinations}
+
+[0012](../../crates/stonetread-store/migrations/0012_tool_destinations.sql)는 호출과 승인에 인증 연결과 실행 대상 컬럼을 분리한다.
+기존 데이터 백업 후 모든 워커를 멈추고 마이그레이션을 적용한다. 새·구 버전의 쓰기 워커를 동시에 실행하지 않는다.
+
+- 로컬 `local:v1:` 대상은 호출과 승인에서 같은 키를 `tool_target`에 옮긴다. 질문 JSON에서는 `target`을 사용한다. 저장된 호스트 호출은 읽을 때 같은 형태로 복원한다.
+- 이전 외부 호출의 승인자와 소유자는 다를 수 있다. 이전 질문으로 검증된 연결 소유자가 있는 호출만 해당 소유자로 복원한다.
+- 기존 Grant 중 원 승인 질문과 호출에서 연결과 대상의 범위를 확인한 행을 보존한다. 기존 수동 승인이나 원 질문이 없어 범위를 확정할 수 없는 행은 이력에 남기고 `system:destination-upgrade`가 철회한 것으로 기록한다. 필요하면 새 권한을 받아 다시 등록한다.
+- 파기된 연결, 고정 대상 추가·삭제 또는 다른 소유자에 대한 기존 승인은 재사용할 수 없다. 이미 처리한 작업의 결과가 불명확하면 독립적으로 서비스 원본을 확인한다.
 
 ### 기억한 승인
 
@@ -263,7 +274,8 @@ thread에서다. 승인 선언이나 `gate`가 기억 키를 제안한 질문에
 | --- | --- | --- |
 | Agent | `agent_key` | 물은 Agent |
 | 키 | `grant_key` | 묻는 코드가 고른다. 같은 키를 주는 도구들이 동의 하나를 나눈다. 인자를 넣은 키(`github.push:acme/site`)는 덜 덮는다 |
-| 실행 대상 | `account` | `st_tool_calls.account`에 기록한 로컬 대상 키 또는 외부 계정 이름표. 대상이 없으면 `''` |
+| 인증 연결 | `account`, `account_owner` | 인증 연결 ID와 소유자 ID. 없는 값은 `''` |
+| 실행 대상 | `tool_target` | 고정 실행 대상 키. 없는 값은 `''` |
 | 시킨 사람 | `requested_by`, `any_requester` | 물은 run을 시킨 사람. 묻는 코드가 "누가 시키든"을 내놓았으면 `any_requester = 1`이고 `requested_by`는 `''`다 |
 | 어디서 | `scope_id` | 그 thread. NULL은 그 Agent 키를 쓰는 모든 thread다 |
 
@@ -287,12 +299,13 @@ thread에서다. 승인 선언이나 `gate`가 기억 키를 제안한 질문에
 ```sql
 SELECT id FROM st_grants
  WHERE agent_key = ? AND grant_key = ? AND account = ?
+   AND account_owner = ? AND tool_target = ?
    AND requested_by IN (?, '') AND grant_scope IN (?, 0)
    AND live = 1 AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))
  ORDER BY grant_scope DESC, requested_by DESC LIMIT 1;
 ```
 
-- **같은 것에 살아 있는 행은 하나다.** `uq_grants_live`(`agent_key, grant_key, account, requested_by,
+- **같은 것에 살아 있는 행은 하나다.** `uq_grants_live`(`agent_key, grant_key, account, account_owner, tool_target, requested_by,
   grant_scope, live`)가 지킨다. `grant_scope`는 `scope_id`가 NULL이면 0인 가상 컬럼이라, "모든 thread"인
   행 둘도 unique 키에서 부딪친다(NULL끼리는 부딪치지 않는다). `live`는 거두지 않은 동안만 1인 가상
   컬럼이라, 거둔 행은 새 행을 막지 않는다.

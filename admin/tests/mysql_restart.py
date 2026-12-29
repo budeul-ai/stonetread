@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
-from stonetread import Catalog, MysqlStore, Runtime, Tool, tool
+from stonetread import AgentCatalog, MysqlStore, Runtime, Tool, tool
 from stonetread.testing import ScriptedProvider, Text
 from stonetread_admin import RunApi
 
@@ -171,7 +171,7 @@ async def handoff(contract: str) -> None:
         store=store,
         agent_source=store.agents(),
         handle_signals=False,
-        catalog=Catalog(models={"local": ("scripted", "offline")}, tools=[binding]),
+        catalog=AgentCatalog(models={"local": ("scripted", "offline")}, tools=[binding]),
         model_providers=[ScriptedProvider([Text("demo response")])],
         require_declared_permissions=True,
     ) as runtime:

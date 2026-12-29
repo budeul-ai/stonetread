@@ -48,6 +48,7 @@ async fn fixture(app: Router) -> anyhow::Result<(Runtime, tokio::task::JoinHandl
     let provider = OpenAiCompatible::new("fixture", url, "test")?.max_retries(0);
     let agent = Agent::builder("assistant")
         .model("fixture")
+        .collaboration(Collaboration::new().max_tasks(1))
         .tool(scheduled_day)
         .build()?;
     let runtime = Runtime::builder()
@@ -186,4 +187,36 @@ async fn model_and_tool_share_the_call_reference_across_http_turns() {
     assert!(requests.try_recv().is_err());
     runtime.shutdown().await;
     server.abort();
+}
+
+#[tokio::test]
+async fn scheduler_addresses_are_absent_from_the_model_wire() -> anyhow::Result<()> {
+    let (send, mut calls) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            send.send(body).unwrap();
+            async {
+                let event = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {event}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        }),
+    );
+    let (runtime, server) = fixture(app).await?;
+    let room = ThreadId::from("host-private-room");
+    let task = runtime
+        .start_task(&room, "assistant", &Author::user("visitor"), "key", "Hi")
+        .await?;
+    let done = support::within("single model response", task.wait()).await?;
+    assert_eq!(done.result.as_deref(), Some("ok"));
+    let request = calls.recv().await.unwrap().to_string();
+    assert!(!request.contains(room.as_str()));
+    assert!(!request.contains(task.id()));
+    assert!(!request.contains(&done.instance_id));
+    runtime.shutdown().await;
+    server.abort();
+    Ok(())
 }

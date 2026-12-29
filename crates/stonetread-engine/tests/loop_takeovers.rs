@@ -579,8 +579,13 @@ async fn local_target_change_on_takeover_never_retries_an_unknown_call_elsewhere
     let (replacement, redirected) = counting("save");
     let service = |tool: stonetread_core::Tool, id| {
         let target = stonetread_core::ToolTarget::new("notes", id).unwrap();
+        let connection = stonetread_core::ToolConnection::new("card", minsu()).unwrap();
         agent("a")
-            .tool(tool.idempotent().with_target(target))
+            .tool(
+                tool.idempotent()
+                    .with_connection(connection)
+                    .with_target(target),
+            )
             .build()
             .unwrap()
     };
@@ -602,7 +607,14 @@ async fn local_target_change_on_takeover_never_retries_an_unknown_call_elsewhere
     run.wait().await.unwrap();
     let call = calls_named(&h, &t, "save").await.remove(0);
     assert_eq!((call.status, call.retries), (ToolCallStatus::Unknown, 0));
-    assert_eq!(call.account.as_deref(), Some("local:v1:notes:a"));
+    assert_eq!(
+        call.target
+            .as_ref()
+            .map(stonetread_core::ToolTarget::as_str),
+        Some("local:v1:notes:a")
+    );
+    assert_eq!(call.account.as_deref(), Some("card"));
+    assert_eq!(call.account_owner, Some(minsu()));
     assert_eq!((first.get(), redirected.get()), (1, 0));
     assert_empty(&model.requests()[1].request.tools);
     model.assert_done();
@@ -613,7 +625,7 @@ async fn remote_takeover_requires_the_same_account_owner_and_policy(backend: Bac
     use stonetread_core::ToolsetPolicy;
     use support::toolset::{TestToolset, toolset_tool};
 
-    for change in ["account", "owner", "policy"] {
+    for change in ["account", "owner", "policy", "target", "remove"] {
         let (other, unrelated) = counting("other");
         let make = |changed| {
             let label = if changed && change == "account" {
@@ -630,10 +642,18 @@ async fn remote_takeover_requires_the_same_account_owner_and_policy(backend: Bac
             if changed && change == "policy" {
                 policy = policy.trust_read_only_hint();
             }
-            let remote = TestToolset::new("docs", vec![toolset_tool("save", &[])])
+            let mut remote = TestToolset::new("docs", vec![toolset_tool("save", &[])])
                 .account(label)
                 .owner(person(owner))
                 .policy(policy);
+            if !changed || change != "remove" {
+                let id = if changed && change == "target" {
+                    "other"
+                } else {
+                    "original"
+                };
+                remote.target = Some(stonetread_core::ToolTarget::new("notes", id).unwrap());
+            }
             (
                 agent("a")
                     .tool(other.clone())

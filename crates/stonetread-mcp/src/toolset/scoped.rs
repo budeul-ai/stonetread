@@ -1,7 +1,9 @@
-//! Run-scoped checks for transports that must never use the shared registry.
+//! Authorization bound to each attempt, independently of any transport cache.
 //! Authorization is still the engine's. No connection or token is saved here.
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::FutureExt;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -10,7 +12,7 @@ use stonetread_core::{
     ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool, limits,
 };
 
-use super::{McpToolset, ProtocolRevision};
+use super::{McpCheckPhase, McpToolset, ProtocolRevision};
 use crate::render::{MAX_RESULT_BYTES, render};
 
 const REFUSED: &str = "MCP operation is not authorized for this account";
@@ -22,7 +24,7 @@ struct Checked {
     sent: AtomicBool,
 }
 
-fn digest(value: &impl serde::Serialize) -> Result<String> {
+pub(super) fn digest(value: &impl serde::Serialize) -> Result<String> {
     let bytes = serde_json::to_vec(value)
         .map_err(|_| Error::invalid_argument("invalid MCP authorization terms"))?;
     Ok(hex::encode(Sha256::digest(bytes)))
@@ -95,6 +97,7 @@ impl McpToolset {
             policy,
             &self.name,
             &binding.account,
+            &binding.target,
             self.account_owner.as_ref().map(Author::id),
             &binding.url,
             &binding.headers,
@@ -127,24 +130,29 @@ impl McpToolset {
         ))
     }
 
-    pub(super) fn private_gate(
+    pub(super) fn binds_gate(&self) -> bool {
+        self.private_transport()
+            || (self.gate.is_some() && (self.account().is_some() || self.recheck.is_some()))
+    }
+
+    pub(super) fn checked_gate(
         &self,
         tool: &ToolsetTool,
         args: &Value,
         cx: &ToolContext,
     ) -> PermissionDecision {
-        if self.check_run_binding().is_err()
-            || !self.owner_context(cx)
+        if (self.private_transport()
+            && (self.check_run_binding().is_err() || !self.owner_context(cx)))
             || !self.selected(tool.name())
             || !args.is_object()
         {
             return PermissionDecision::deny(REFUSED);
         }
         let decision = self.configured_gate(tool, args, cx);
-        if !matches!(
-            decision,
-            PermissionDecision::Open | PermissionDecision::Approval(_)
-        ) {
+        if let PermissionDecision::Deny(_) = &decision {
+            return decision;
+        }
+        if self.private_transport() && matches!(decision, PermissionDecision::Input(_)) {
             return PermissionDecision::deny(REFUSED);
         }
         let Ok(proof) = self.terms(tool, args, cx, &decision) else {
@@ -167,10 +175,65 @@ impl McpToolset {
         cx: &ToolContext,
         decision: &PermissionDecision,
     ) -> bool {
-        self.owner_context(cx)
+        (!self.private_transport() || self.owner_context(cx))
+            && !cx.is_cancelled()
             && self
                 .terms(tool, args, cx, decision)
                 .is_ok_and(|terms| cx.preparation().fingerprint() == Some(terms.as_str()))
+    }
+
+    // Application checks can access persistent state. Do not expose the
+    // result itself to the callback, and bound each wait including cancellation.
+    pub(super) async fn app_check(
+        &self,
+        phase: McpCheckPhase,
+        call: &ToolsetCall,
+        cx: &ToolContext,
+    ) -> bool {
+        let Some(check) = &self.recheck else {
+            return !cx.is_cancelled();
+        };
+        let checking =
+            AssertUnwindSafe(async { check(phase, call.clone(), cx.clone()).await }).catch_unwind();
+        tokio::select! {
+            biased;
+            () = cx.cancelled() => false,
+            checked = tokio::time::timeout(self.timeout, checking) => {
+                matches!(checked, Ok(Ok(true))) && !cx.is_cancelled()
+            }
+        }
+    }
+
+    pub(super) async fn current(
+        &self,
+        phase: McpCheckPhase,
+        call: &ToolsetCall,
+        cx: &ToolContext,
+    ) -> bool {
+        if !self.app_check(phase, call, cx).await
+            || (cx.approved_by().is_some() && !self.grant_current(cx).await)
+        {
+            return false;
+        }
+        if !self.binds_gate() {
+            return !cx.is_cancelled();
+        }
+        let Some(checked) = cx.preparation().get::<Checked>() else {
+            return false;
+        };
+        let tool = &checked.tool;
+        tool.name() == call.tool
+            && std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let decision = self.configured_gate(tool, &call.arguments, cx);
+                let satisfied = match decision {
+                    PermissionDecision::Open => true,
+                    PermissionDecision::Approval(_) => cx.approved_by().is_some(),
+                    PermissionDecision::Input(_) => cx.input().is_some(),
+                    PermissionDecision::Deny(_) => false,
+                };
+                satisfied && self.still_matches(tool, &call.arguments, cx, &decision)
+            }))
+            .unwrap_or(false)
     }
 
     // Use the runtime's original grant. A slow or unavailable store cannot
@@ -202,23 +265,16 @@ impl McpToolset {
         }
         // The raw path validates the live schema and rechecks the gate after
         // tools/list, immediately before tools/call. Never share this transport.
-        let args = call.arguments.clone();
         let value = Box::pin(self.dispatch_raw(
-            call,
+            call.clone(),
             super::raw::Dispatch::Run(cx),
             std::future::ready(true),
         ))
         .await?;
         // The service already saw the request. Withhold the result, retain
         // the original grant on the call and never offer to send it again.
-        if !self.grant_current(cx).await
-            || !self.still_matches(
-                &checked.tool,
-                &args,
-                cx,
-                &self.configured_gate(&checked.tool, &args, cx),
-            )
-        {
+        if !self.current(McpCheckPhase::BeforeResult, &call, cx).await {
+            cx.forbid_unknown_retry();
             return Err(ToolsetCallError::Unknown("MCP result withheld".into()));
         }
         let result: CallToolResult = serde_json::from_value(value)

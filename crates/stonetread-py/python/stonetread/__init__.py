@@ -5,8 +5,8 @@ the background. It starts runs, answers questions, and streams each thread's eve
 """
 
 from . import tools, a2ui
-from ._definitions import AgentLayer, AgentSource, AgentRevision, ConnectRequest, MemoryAgents, AgentSpecError
-from ._native import AgentSpec, AgentStore, StoredAgent, CheckedAgent, AgentDir, Catalog
+from ._definitions import AgentLayer, AgentSource, AgentRevision, ToolsetRequest, MemoryAgents, AgentSpecError
+from ._native import AgentSpec, AgentStore, StoredAgent, CheckedAgent, AgentDir, AgentCatalog
 from ._errors import (
     AgentNotFoundError,
     AgentRevisionConflictError,
@@ -73,7 +73,9 @@ from ._native import (
     load_skills_from_dir,
     SummaryPolicy,
     Tool,
+    ToolConnection,
     ToolContext,
+    ToolTarget,
     ToolEvent,
     agui_interrupt,
     last_event_id,
@@ -145,7 +147,7 @@ __all__ = [
     "AgentLayer",
     "AgentSource",
     "AgentRevision",
-    "ConnectRequest",
+    "ToolsetRequest",
     "MemoryAgents",
     "AgentSpecError",
     "AgentSpec",
@@ -153,7 +155,7 @@ __all__ = [
     "StoredAgent",
     "CheckedAgent",
     "AgentDir",
-    "Catalog",
+    "AgentCatalog",
     "a2ui",
 
     "MAX_OUTPUT_PAGE_SCAN",
@@ -264,7 +266,9 @@ __all__ = [
     "Tool",
     "ToolCall",
     "ToolCallNotFoundError",
+    "ToolConnection",
     "ToolContext",
+    "ToolTarget",
     "ToolEffect",
     "ToolError",
     "ToolEvent",

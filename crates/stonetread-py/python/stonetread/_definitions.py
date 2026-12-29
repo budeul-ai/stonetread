@@ -36,7 +36,9 @@ class AgentRevision:
 
 
 @dataclass(frozen=True, slots=True)
-class ConnectRequest:
+class ToolsetRequest:
+    """Inputs to a per-run toolset provider. Check account access against requested_by."""
+
     start: RunStart
     name: str
     account: str | None

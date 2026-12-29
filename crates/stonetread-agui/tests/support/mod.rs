@@ -409,6 +409,8 @@ impl Log {
             ],
             status: stonetread_core::ToolCallStatus::Succeeded,
             account: None,
+            account_owner: None,
+            target: None,
             error: None,
             result: Some(Message::tool(call, content).id(message).author(&run.author)),
             allowed_by: None,

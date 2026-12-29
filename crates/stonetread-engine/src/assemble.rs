@@ -140,10 +140,14 @@ impl ToolTable {
             } else {
                 let compatible = match self.kinds.get(&spec.name) {
                     Some(CallKind::Server(tool)) => tool.input_schema() == &spec.parameters,
-                    Some(CallKind::Toolset { toolset, .. }) => self
-                        .listings
-                        .get(toolset.name())
-                        .is_some_and(|listed| listed.account.as_deref() == toolset.account()),
+                    Some(CallKind::Toolset { toolset, .. }) => {
+                        self.listings.get(toolset.name()).is_some_and(|listed| {
+                            listed.account.as_deref() == toolset.account()
+                                && listed.owner_id.as_deref()
+                                    == toolset.account_owner().map(Author::id)
+                                && listed.target.as_ref() == toolset.target()
+                        })
+                    }
                     Some(CallKind::AskUser { .. }) => true,
                     _ => false,
                 };
@@ -261,9 +265,11 @@ fn matches_local_binding(tool: &Tool, spec: &ToolSpec, snapshot: &AgentSnapshot)
     let target = tool.target().map(stonetread_core::tool::ToolTarget::as_str);
     let member = tool.member();
     target == snapshot.tool_targets.get(&spec.name).map(String::as_str)
+        && tool.connection() == snapshot.tool_connections.get(&spec.name)
         && member == snapshot.tool_members.get(&spec.name)
         && tool.matches_snapshot_effect(spec)
-        && ((target.is_none() && member.is_none()) || tool.input_schema() == &spec.parameters)
+        && ((target.is_none() && tool.connection().is_none() && member.is_none())
+            || tool.input_schema() == &spec.parameters)
 }
 
 /// `delegate_task`, when the snapshot has sub-agents. subagents.md "선언": no other tool, of the
@@ -444,6 +450,7 @@ fn bind_toolset<'a>(
 ) -> Result<&'a Arc<dyn Toolset>, ErrorCode> {
     let current = current.ok_or(ErrorCode::ToolsetToolChanged)?;
     if snapshot.account.as_deref() != current.account()
+        || snapshot.target.as_ref() != current.target()
         || snapshot.owner_id.as_deref() != current.account_owner().map(Author::id)
     {
         return Err(ErrorCode::ToolsetAccountChanged);
@@ -832,10 +839,17 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                 toolset.name()
             )));
         }
+        if toolset
+            .account_owner()
+            .is_some_and(|owner| owner.validate().is_err())
+        {
+            return Err(setup_failed("invalid connection owner".into()));
+        }
         let mut snapshot = ToolsetSnapshot {
             name: toolset.name().to_owned(),
             account: toolset.account().map(str::to_owned),
             owner_id: toolset.account_owner().map(|owner| owner.id().to_owned()),
+            target: toolset.target().cloned(),
             policy_fingerprint: toolset
                 .policy_fingerprint()
                 .map_err(|e| setup_failed(e.to_string()))?,
@@ -861,9 +875,7 @@ async fn listings(agent: &Agent, start: &RunStart) -> Result<Vec<ToolsetSnapshot
                 toolset
                     .check_listing(&snapshot.tools)
                     .map_err(|e| setup_failed(e.to_string()))?;
-                if !toolset.allows_unknown_retry() {
-                    snapshot.forbid_unknown_retry();
-                }
+                snapshot.pin_retry_policy(toolset.as_ref());
             }
             failed => {
                 let reason = match failed {

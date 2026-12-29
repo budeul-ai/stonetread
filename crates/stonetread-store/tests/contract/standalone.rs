@@ -439,6 +439,8 @@ pub async fn a_remembered_standalone_approval_stays_in_its_execution_scope(h: &H
         agent: AGENT.into(),
         key: "send_mail".into(),
         account: None,
+        account_owner: None,
+        target: None,
         requested_by: Some(KIM.into()),
         scope: root.scope.clone(),
     };

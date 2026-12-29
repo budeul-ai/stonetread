@@ -1,6 +1,11 @@
 //! `McpToolset`: the tools of an MCP server, reached over Streamable HTTP, as a StoneTread
 //! toolset (api.md "toolset"; skills-and-toolsets.md "toolset", "규칙", "MCP에서 쓰는 것").
 //!
+//! For per-request access to several servers, use [`McpServer::provider`] with
+//! [`McpBinding`]. For asynchronous access checks before dispatch and disclosure,
+//! see [`McpToolsetBuilder::recheck`]. A task can forbid resending selected writes
+//! with [`McpToolsetBuilder::observe_only_on_unknown`].
+//!
 //! To bind a user account, start with [`McpToolsetBuilder::for_account`]. For an operation
 //! authorized by the requesting account owner, pass a [`CallAccount`] to
 //! [`McpToolsetBuilder::call_once`] with a runtime context or
@@ -97,4 +102,7 @@ mod wire;
 pub use config::McpToolsetConfig;
 pub use connect::ProtocolRevision;
 pub use credentials::{CredentialPurpose, CredentialRequest};
-pub use toolset::{CallAccount, McpCallCheck, McpToolCatalog, McpToolset, McpToolsetBuilder};
+pub use toolset::{
+    CallAccount, McpBinding, McpCallCheck, McpCheckPhase, McpServer, McpToolCatalog, McpToolset,
+    McpToolsetBuilder,
+};

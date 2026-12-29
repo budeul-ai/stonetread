@@ -207,6 +207,7 @@ pub fn snapshot(key: &AgentKey) -> AgentSnapshot {
         instructions: Vec::new(),
         tools: Vec::new(),
         tool_targets: std::collections::BTreeMap::new(),
+        tool_connections: std::collections::BTreeMap::new(),
         tool_members: std::collections::BTreeMap::new(),
         skills: Vec::new(),
         preloaded_skill_bodies: Vec::new(),
@@ -467,6 +468,8 @@ async fn perform(
                         allowed_by: AllowedBy::Gate,
                         grant_id: None,
                         account: None,
+                        account_owner: None,
+                        target: None,
                         retry: false,
                     }])
                     .await
@@ -491,6 +494,8 @@ async fn perform(
                         expect: vec![ToolCallStatus::Running],
                         status: ToolCallStatus::Succeeded,
                         account: None,
+                        account_owner: None,
+                        target: None,
                         error: None,
                         result: Some(result),
                         allowed_by: None,

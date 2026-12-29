@@ -13,7 +13,7 @@ import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import Any, ClassVar, Final, Literal, Never, Protocol, final, overload
 
-from ._definitions import AgentRevision, AgentLayer, ConnectRequest
+from ._definitions import AgentRevision, AgentLayer, ToolsetRequest
 from ._records import (
     AcceptedMessage,
     ExternalMessage,
@@ -71,7 +71,7 @@ __all__ = [
     "StoredAgent",
     "CheckedAgent",
     "AgentDir",
-    "Catalog",
+    "AgentCatalog",
     "UiCatalog",
     "render_tool",
     "user_action",
@@ -114,7 +114,9 @@ __all__ = [
     "ResponseSubscription",
     "SummaryPolicy",
     "Tool",
+    "ToolConnection",
     "ToolContext",
+    "ToolTarget",
     "ToolEvent",
     "WatchSubscription",
     "_call_soon",
@@ -658,6 +660,24 @@ class ToolEvent:
     def __eq__(self, other: object, /) -> bool: ...
 
 @final
+class ToolConnection:
+    """A stable ID and owner without credentials."""
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+    def __new__(cls, id: str, owner: _AuthorLike | None = None) -> ToolConnection: ...
+    @property
+    def id(self) -> str: ...
+    @property
+    def owner(self) -> Author | None: ...
+
+@final
+class ToolTarget:
+    """A fixed tool destination, independent of the authenticated connection."""
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+    def __new__(cls, service: str, target: str) -> ToolTarget: ...
+    @property
+    def key(self) -> str: ...
+
+@final
 class ToolContext:
     def activities(self, kind: str) -> Coroutine[Any, Any, list[tuple[str,dict[str,Any]]]]: ...
     def _prepare_arguments(self, kwargs: dict[str, Any], fingerprint: str) -> None: ...
@@ -665,6 +685,10 @@ class ToolContext:
     """What a tool and a gate read about the call. A plain `def` tool may use everything but the
     two awaitable methods, which are for `async def` tools."""
 
+    @property
+    def connection(self) -> ToolConnection | None: ...
+    @property
+    def target(self) -> ToolTarget | None: ...
     @property
     def thread_id(self) -> str | None: ...
     @property
@@ -735,6 +759,12 @@ class Tool[F = Callable[..., Any] | None]:
         _before_app_gate: Callable[[Any, ToolContext], PermissionDecision] | None = None,
     ) -> Tool[G]:
         """A tool from a function `f(ctx, arguments: dict)` and a hand-written schema."""
+    def with_connection(self, connection: ToolConnection) -> Tool[F]: ...
+    def with_target(self, target: ToolTarget) -> Tool[F]: ...
+    @property
+    def connection(self) -> ToolConnection | None: ...
+    @property
+    def target(self) -> ToolTarget | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -769,6 +799,8 @@ class McpToolset:
         credentials: Callable[[CredentialRequest], str | None | Awaitable[str | None]] | None = None,
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
+        connection: ToolConnection | None = None,
+        target: ToolTarget | None = None,
         tools: Sequence[str] | None = None,
         gate: Callable[[ToolsetTool, dict[str, Any], ToolContext], PermissionDecision] | None = None,
         policy: dict[str, Any] | None = None,
@@ -785,6 +817,10 @@ class McpToolset:
         credentials: Callable[[CredentialRequest], str | None | Awaitable[str | None]] | None = None,
         effects: dict[str, ToolEffect] | None = None,
     ) -> McpToolset: ...
+    @property
+    def connection(self) -> ToolConnection | None: ...
+    @property
+    def target(self) -> ToolTarget | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -804,6 +840,8 @@ class ScriptedToolset:
         results: Mapping[str, Any] | None = None,
         account: str | None = None,
         account_owner: _AuthorLike | None = None,
+        connection: ToolConnection | None = None,
+        target: ToolTarget | None = None,
         gate: Callable[[ToolsetTool, dict[str, Any], ToolContext], PermissionDecision] | None = None,
         policy: dict[str, Any] | None = None,
         idempotent: Sequence[str] | None = None,
@@ -970,12 +1008,13 @@ class NativeRuntime:
     def start_task(
         self, thread: str, agent: str, instruction: str, by: _AuthorLike, request_id: str, *,
         inherit_context: bool, publish_result: bool, reply_to: int | None,
-        refuse_questions: bool, reuse_thread_grants: bool, task_timeout: _Seconds | None = None,
+        refuse_questions: bool, reuse_thread_grants: bool,
+        skills: Sequence[str], task_timeout: _Seconds | None = None,
     ) -> Awaitable[TaskHandle]: ...
     def start_task_for_message(
         self, thread: str, agent: str, message: Message, by: _AuthorLike, *,
         inherit_context: bool, publish_result: bool, refuse_questions: bool, reuse_thread_grants: bool,
-        task_timeout: _Seconds | None = None,
+        skills: Sequence[str], task_timeout: _Seconds | None = None,
     ) -> Awaitable[TaskHandle]: ...
     def wait_tasks(self, thread: str, tasks: Sequence[str], by: _AuthorLike) -> Awaitable[list[TaskSnapshot]]: ...
     def task_for_request(self, thread: str, request_id: str, by: _AuthorLike) -> Awaitable[TaskHandle | None]: ...
@@ -1032,6 +1071,8 @@ class NativeRuntime:
         *,
         granted_by: _AuthorLike,
         account: str | None,
+        connection: ToolConnection | None,
+        target: ToolTarget | None,
         requested_by: _AuthorLike | None,
         any_requester: bool,
         thread: str | None,
@@ -1113,15 +1154,15 @@ class CheckedAgent:
     def uses(self) -> dict[str, Any]: ...
 
 @final
-class Catalog:
+class AgentCatalog:
     def __new__(
         cls, *, tools: Sequence[Tool] | None = None,
         toolsets: Sequence[McpToolset | ScriptedToolset | SkillToolset] | None = None,
         skills: Sequence[Skill | SkillToolset] | None = None,
         skill_tools: Sequence[Tool | McpToolset | ScriptedToolset] | None = None,
         models: Mapping[str,tuple[str,str]] | None = None,
-        connectors: Mapping[str,Callable[[ConnectRequest],McpToolset | ScriptedToolset | None | Awaitable[McpToolset | ScriptedToolset | None]]] | None = None,
-    ) -> Catalog: ...
+        toolset_providers: Mapping[str,Callable[[ToolsetRequest],McpToolset | ScriptedToolset | None | Awaitable[McpToolset | ScriptedToolset | None]]] | None = None,
+    ) -> AgentCatalog: ...
     def inventory(self) -> dict[str, Any]: ...
     def check(self, spec: AgentSpec) -> dict[str, Any]: ...
     def assemble(self, spec: AgentSpec, start: RunStart, layer: AgentLayer | None = None) -> Coroutine[Any, Any, Agent]: ...

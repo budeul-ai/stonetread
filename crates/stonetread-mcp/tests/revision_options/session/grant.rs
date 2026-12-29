@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use stonetread_core::{
     AllowedBy, ExecutionScope, NewGrant, Outcome, PermissionDecision, ToolCallStatus,
+    ToolConnection,
 };
 use tokio::sync::Notify;
 
@@ -13,7 +14,7 @@ use crate::support::engine::agent_with;
 
 fn grant() -> NewGrant {
     NewGrant::new("a", "reports.track")
-        .account("reports")
+        .with_connection(&ToolConnection::new("reports", owner()).expect("reports connection"))
         .every_thread()
         .requested_by(owner())
         .granted_by(owner())
@@ -114,7 +115,9 @@ async fn update(pods: &Pods, change: Change, id: stonetread_core::GrantId) {
             pods.a().revoke_grant(id, &owner()).await.expect("revoke");
             let replacement = match change {
                 Change::Fallback => NewGrant::new("a", "reports.track")
-                    .account("reports")
+                    .with_connection(
+                        &ToolConnection::new("reports", owner()).expect("reports connection"),
+                    )
                     .every_thread()
                     .any_requester()
                     .granted_by(owner()),

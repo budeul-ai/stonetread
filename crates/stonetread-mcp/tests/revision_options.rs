@@ -511,6 +511,7 @@ fn saved_configuration_and_public_struct_literals_remain_source_compatible() {
         url: "https://carrier.example/mcp".into(),
         account: None,
         account_owner: None,
+        target: None,
         tools: None,
         idempotent: vec![],
         policy: None,

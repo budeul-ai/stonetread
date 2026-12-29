@@ -16,14 +16,15 @@ pub use crate::{
     QuestionKind, Received, RecentRuns, Remember, RememberInfo, ResolveError, RunHandle, RunId,
     RunObserver, RunRef, RunRequest, RunResult, RunSnapshot, RunStart, RunStatus, Runtime, Skill,
     SkillToolset, StoredMessage, Subagent, SubagentContext, SubagentRun, Subscribe, Subscription,
-    SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolContext, ToolEffect,
-    ToolError, ToolEvent, ToolGroup, ToolInvocation, ToolInvocationSnapshot, ToolMember,
-    ToolResult, ToolTarget, ToolsetPolicy, gemini, load_skills_from_dir, openai, qwen_cloud,
-    shutdown_signal, tool, toolset,
+    SummaryPolicy, ThreadId, ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolConnection,
+    ToolContext, ToolEffect, ToolError, ToolEvent, ToolGroup, ToolInvocation,
+    ToolInvocationSnapshot, ToolMember, ToolResult, ToolTarget, ToolsetPolicy, gemini,
+    load_skills_from_dir, openai, qwen_cloud, shutdown_signal, tool, toolset,
 };
 pub use crate::{
-    AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,
-    AgentStore, AgentUses, Catalog, CheckedAgent, ConnectRequest, MemoryAgents, StoredAgent,
+    AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource,
+    AgentSpec, AgentSpecError, AgentStore, AgentUses, CheckedAgent, MemoryAgents, StoredAgent,
+    ToolsetRequest,
 };
 pub use crate::{
     Collaboration, TaskAction, TaskDecision, TaskEvent, TaskGraph, TaskHandle, TaskInputKey,

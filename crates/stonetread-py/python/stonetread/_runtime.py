@@ -31,8 +31,8 @@ from ._records import AguiRunOptions, Author, DispatchPlan, RunSnapshot, ThreadS
 
 if TYPE_CHECKING:
     from ._definitions import AgentSource, AgentLayer
-    from ._native import AgentSpec, StoredAgent, CheckedAgent, Catalog
-    from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext
+    from ._native import AgentSpec, StoredAgent, CheckedAgent, AgentCatalog
+    from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext, ToolConnection, ToolTarget
     from ._records import (
         AcceptedMessage,
         ClientToolResult,
@@ -447,7 +447,7 @@ class Runtime:
         task_lead_policy: Callable[
             [str, str, Author], Collaboration | None | Awaitable[Collaboration | None]
         ] | None = None,
-        catalog: Catalog | None = None,
+        catalog: AgentCatalog | None = None,
         agent_source: AgentSource | None = None,
         agent_layer: Callable[[RunStart, StoredAgent], AgentLayer | Awaitable[AgentLayer]] | None = None,
         agent_policy: Callable[[RunStart, dict[str, Any]], bool | Awaitable[bool]] | None = None,
@@ -891,7 +891,7 @@ class Runtime:
         self, thread: str, agent: str, instruction: str, *, by: str, request_id: str,
         inherit_context: bool = False, publish_result: bool = False, reply_to: int | None = None,
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
-        task_timeout: Seconds | None = None,
+        skills: Sequence[str] = (), task_timeout: Seconds | None = None,
     ) -> TaskHandle:
         """Start a private task. Retry with the same request_id, instruction and options.
 
@@ -900,6 +900,8 @@ class Runtime:
         authorizes sharing the root's final answer with all conversation members.
         refuse_questions prevents prompts in this tree. reuse_thread_grants
         independently permits use of approvals remembered in this conversation.
+        skills selects instructions the app authorizes this root to read.
+        These choices never authorize tool execution or grant access to children.
         task_timeout sets an elapsed time limit including queueing, message
         waits and approvals. operation_timeout still bounds actual execution.
         """
@@ -907,24 +909,24 @@ class Runtime:
             thread, agent, instruction, by, request_id,
             inherit_context=inherit_context, publish_result=publish_result, reply_to=reply_to,
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
-            task_timeout=task_timeout,
+            skills=skills, task_timeout=task_timeout,
         )
 
     async def start_task_for_message(
         self, thread: str, agent: str, message: Message, *, by: str,
         inherit_context: bool = False, publish_result: bool = False,
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
-        task_timeout: Seconds | None = None,
+        skills: Sequence[str] = (), task_timeout: Seconds | None = None,
     ) -> TaskHandle:
         """Atomically admit a public question with its private task.
 
-        Retry with the original message and options. Approval and timeout options apply to
+        Retry with the original message and selected skills. Approval and timeout options apply to
         the task tree in the same way as in start_task.
         """
         return await self._rt().start_task_for_message(
             thread, agent, message, by, inherit_context=inherit_context, publish_result=publish_result,
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
-            task_timeout=task_timeout,
+            skills=skills, task_timeout=task_timeout,
         )
 
     async def wait_tasks(
@@ -1021,8 +1023,8 @@ class Runtime:
         return source
 
     @property
-    def catalog(self) -> Catalog | None:
-        value: Catalog | None = self._config.get("catalog")
+    def catalog(self) -> AgentCatalog | None:
+        value: AgentCatalog | None = self._config.get("catalog")
         return value
 
     async def lookup_agent(self, key: str) -> StoredAgent | None:
@@ -1269,6 +1271,8 @@ class Runtime:
         *,
         granted_by: str,
         account: str | None = None,
+        connection: ToolConnection | None = None,
+        target: ToolTarget | None = None,
         requested_by: str | None = None,
         any_requester: bool = False,
         thread: str | None = None,
@@ -1282,6 +1286,8 @@ class Runtime:
             key,
             granted_by=granted_by,
             account=account,
+            connection=connection,
+            target=target,
             requested_by=requested_by,
             any_requester=any_requester,
             thread=thread,

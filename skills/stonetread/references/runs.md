@@ -8,10 +8,12 @@ Keep the thread ID (shared conversation), message ID (one input), run ID (execut
 | --- | --- | --- |
 | Record conversation without an agent reply | `append(&thread, messages)` | `append(thread, messages)` |
 | Ask one agent | `run(RunRequest::new(&thread, key).message(message))` | `run(thread, key, messages=[message])` |
-| Start an independent job | `run(RunRequest::threadless(key).run_id(id).messages(input))` | `run(agent=key, threadless=True, run_id=id, messages=input)` |
+| Run once without a conversation | `run(RunRequest::threadless(key).run_id(id).messages(input))` | `run(agent=key, threadless=True, run_id=id, messages=input)` |
 | Reopen a stored conversation run | `run_handle(&RunRef::new(&thread, id))` | `run_handle(thread, id)` |
-| Reopen an independent root | `run_handle(&RunRef::threadless(id))` | `run_handle(run_id=id)` |
+| Reopen a standalone run | `run_handle(&RunRef::threadless(id))` | `run_handle(run_id=id)` |
 | Execute a defined sequence of agents | `dispatch(&thread, message, plan)` | `dispatch(thread, message, plan=plan)` |
+
+For independent agent tasks and queued background work, see [Collaboration](collaboration.md).
 
 These are async methods on the runtime. Use `.await?` in Rust and `await` in Python. For redelivered external events, use `accept_message` with an `ExternalMessage` and the same stable source and event key. For a lost response, look up the original execution before starting another one.
 

@@ -285,6 +285,7 @@ pub fn snapshot(agent: &str) -> AgentSnapshot {
         instructions: Vec::new(),
         tools: Vec::new(),
         tool_targets: std::collections::BTreeMap::new(),
+        tool_connections: std::collections::BTreeMap::new(),
         tool_members: std::collections::BTreeMap::new(),
         client_tools: vec![
             stonetread_core::ToolSpec::builder("location")
@@ -389,7 +390,6 @@ pub fn approval_remembering(call: &str, key: &str, any_requester: bool) -> NewQu
     } else {
         offer
     });
-    asked.body.account = Some("team@example.com".into());
     asked
 }
 
@@ -501,6 +501,8 @@ pub fn by_gate(call: &str) -> ToolCallStart {
         allowed_by: stonetread_core::AllowedBy::Gate,
         grant_id: None,
         account: None,
+        account_owner: None,
+        target: None,
         retry: false,
     }
 }
@@ -524,6 +526,8 @@ pub fn result(
         expect: expect.to_vec(),
         status,
         account: None,
+        account_owner: None,
+        target: None,
         error: None,
         result: Some(Message::tool(call, "done").id(format!("result-{call}"))),
         allowed_by: None,

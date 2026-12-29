@@ -15,8 +15,8 @@ use pyo3::{
 };
 use std::sync::Arc;
 use stonetread::{
-    AgentDir, AgentKey, AgentLayer, AgentRead, AgentSource, AgentSpec, AgentSpecError, Catalog,
-    CheckedAgent, ResolveError, RunStart, Runtime, RuntimeBuilder, StoredAgent,
+    AgentCatalog, AgentDir, AgentKey, AgentLayer, AgentRead, AgentSource, AgentSpec,
+    AgentSpecError, CheckedAgent, ResolveError, RunStart, Runtime, RuntimeBuilder, StoredAgent,
 };
 
 mod stores;
@@ -235,12 +235,12 @@ impl AgentSource for Source {
     }
 }
 
-#[pyclass(frozen, module = "stonetread", name = "Catalog")]
-struct PyCatalog(Catalog);
+#[pyclass(frozen, module = "stonetread", name = "AgentCatalog")]
+struct PyAgentCatalog(AgentCatalog);
 #[pymethods]
-impl PyCatalog {
+impl PyAgentCatalog {
     #[new]
-    #[pyo3(signature=(*,tools=None,toolsets=None,skills=None,skill_tools=None,models=None,connectors=None))]
+    #[pyo3(signature=(*,tools=None,toolsets=None,skills=None,skill_tools=None,models=None,toolset_providers=None))]
     fn new(
         py: Python<'_>,
         tools: Option<&Bound<'_, PyAny>>,
@@ -248,9 +248,9 @@ impl PyCatalog {
         skills: Option<&Bound<'_, PyAny>>,
         skill_tools: Option<&Bound<'_, PyAny>>,
         models: Option<&Bound<'_, PyDict>>,
-        connectors: Option<&Bound<'_, PyDict>>,
+        toolset_providers: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let mut catalog = Catalog::builder();
+        let mut catalog = AgentCatalog::builder();
         if let Some(tools) = tools {
             for item in tools.try_iter()? {
                 catalog = catalog.tool(tool_from_py(&item?)?);
@@ -292,13 +292,13 @@ impl PyCatalog {
                 catalog = catalog.model(key.extract::<String>()?, provider, name);
             }
         }
-        if let Some(connectors) = connectors {
-            for (name, f) in connectors.iter() {
+        if let Some(toolset_providers) = toolset_providers {
+            for (name, f) in toolset_providers.iter() {
                 if !f.is_callable() {
-                    return Err(PyTypeError::new_err("connector must be callable"));
+                    return Err(PyTypeError::new_err("toolset provider must be callable"));
                 }
                 let hook = Hook::new(&f)?;
-                catalog = catalog.connector(name.extract::<String>()?, move |request| {
+                catalog = catalog.toolset_provider(name.extract::<String>()?, move |request| {
                     let hook = hook.clone();
                     async move {
                         bridge::call_python(
@@ -306,7 +306,7 @@ impl PyCatalog {
                             move |py| {
                                 let req = py
                                     .import("stonetread._definitions")?
-                                    .getattr("ConnectRequest")?
+                                    .getattr("ToolsetRequest")?
                                     .call1((
                                         convert::run_start_to_py(py, &request.start)?,
                                         request.name,
@@ -315,13 +315,15 @@ impl PyCatalog {
                                 PyTuple::new(py, [req])
                             },
                             |_, value| {
-                                let obj =
-                                    value.map_err(|_| ResolveError::new("connector failed"))?;
+                                let obj = value
+                                    .map_err(|_| ResolveError::new("toolset provider failed"))?;
                                 if obj.is_none() {
                                     Ok(None)
                                 } else {
                                     remote_toolset(&obj).map(Some).map_err(|_| {
-                                        ResolveError::new("connector returned an invalid toolset")
+                                        ResolveError::new(
+                                            "toolset provider returned an invalid toolset",
+                                        )
                                     })
                                 }
                             },
@@ -456,7 +458,7 @@ pub(crate) fn bind(
     handed: &mut Handed,
 ) -> PyResult<RuntimeBuilder> {
     Ok(match key {
-        "catalog" => b.catalog(value.cast::<PyCatalog>()?.get().0.clone()),
+        "catalog" => b.catalog(value.cast::<PyAgentCatalog>()?.get().0.clone()),
         "agent_source" => {
             if let Ok(dir) = value.cast::<PyDir>() {
                 b.agent_source(dir.get().0.clone())
@@ -578,7 +580,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyChecked>()?;
     m.add_class::<PyDir>()?;
     m.add_class::<PyAgents>()?;
-    m.add_class::<PyCatalog>()?;
+    m.add_class::<PyAgentCatalog>()?;
     m.add_class::<PyUi>()?;
     m.add_function(wrap_pyfunction!(render_tool, m)?)?;
     m.add_function(wrap_pyfunction!(user_action, m)?)?;

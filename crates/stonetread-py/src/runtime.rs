@@ -1147,7 +1147,7 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to, refuse_questions, reuse_thread_grants, task_timeout=None))]
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to, refuse_questions, reuse_thread_grants, skills, task_timeout=None))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
@@ -1161,9 +1161,11 @@ impl NativeRuntime {
         #[pyo3(from_py_with = convert::numeric)] reply_to: Option<u64>,
         refuse_questions: bool,
         reuse_thread_grants: bool,
+        skills: &Bound<'py, PyAny>,
         task_timeout: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut options = stonetread::TaskOptions::new()
+            .skills(convert::strings(skills, "skills")?)
             .inherit_context(inherit_context)
             .publish_result(publish_result)
             .refuse_questions(refuse_questions)
@@ -1196,7 +1198,7 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, task_timeout=None))]
+    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None))]
     fn start_task_for_message<'py>(
         &self,
         py: Python<'py>,
@@ -1208,9 +1210,11 @@ impl NativeRuntime {
         publish_result: bool,
         refuse_questions: bool,
         reuse_thread_grants: bool,
+        skills: &Bound<'py, PyAny>,
         task_timeout: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut options = stonetread::TaskOptions::new()
+            .skills(convert::strings(skills, "skills")?)
             .inherit_context(inherit_context)
             .publish_result(publish_result)
             .refuse_questions(refuse_questions)
@@ -1840,7 +1844,7 @@ impl NativeRuntime {
         )
     }
 
-    #[pyo3(signature = (agent, key, *, granted_by, account, requested_by, any_requester, thread, every_thread, expires_in))]
+    #[pyo3(signature = (agent, key, *, granted_by, account, connection, target, requested_by, any_requester, thread, every_thread, expires_in))]
     #[allow(clippy::too_many_arguments)]
     fn grant<'py>(
         &self,
@@ -1849,6 +1853,8 @@ impl NativeRuntime {
         key: String,
         granted_by: &Bound<'py, PyAny>,
         account: Option<String>,
+        connection: Option<&crate::tool::PyToolConnection>,
+        target: Option<&crate::tool::PyToolTarget>,
         requested_by: Option<&Bound<'py, PyAny>>,
         any_requester: bool,
         thread: Option<String>,
@@ -1856,8 +1862,18 @@ impl NativeRuntime {
         expires_in: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut grant = NewGrant::new(agent, key).granted_by(author(granted_by, "granted_by")?);
-        if let Some(account) = account {
+        if let Some(connection) = connection {
+            if account.is_some() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "connection cannot replace account",
+                ));
+            }
+            grant = grant.with_connection(&connection.0);
+        } else if let Some(account) = account {
             grant = grant.account(account);
+        }
+        if let Some(target) = target {
+            grant = grant.target(&target.0);
         }
         if let Some(by) = convert::opt_author(requested_by, "requested_by")? {
             grant = grant.requested_by(by);

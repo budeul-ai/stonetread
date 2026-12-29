@@ -1,17 +1,19 @@
 # Python apps
 
-Install and import `stonetread`. The repository's `stonetread-py` crate builds the native extension. Use CPython 3.14 or newer for 0.1. Check which interpreter runs the application, especially for free-threaded builds.
+Install and import `stonetread`. The repository's `stonetread-py` crate builds the native extension. Use CPython 3.14 or newer for 0.4. Check which interpreter runs the application, especially for free-threaded builds.
 
 ## Run the offline example
 
 For a fresh project run `uv init --python 3.14 note-agent` and `cd note-agent`. Copy [approval.py](../assets/approval.py) to `approval.py`. Keep the existing package manager and lockfile when integrating into an app.
 
-Run `uv add "stonetread>=0.1,<0.2"`. With a local checkout use `uv add /path/to/stonetread/crates/stonetread-py`. Building from source requires Rust 1.100+ and native build tools.
+Run `uv add "stonetread>=0.4,<0.5"`. With a local checkout use `uv add /path/to/stonetread/crates/stonetread-py`. Building from source requires Rust 1.100+ and native build tools.
 
 ```sh
 uv run python approval.py approve
 uv run python approval.py reject
 ```
+
+For a YAML role and a task, copy [selected.py](../assets/selected.py) to the project. Run `uv run python selected.py` and expect `tasks=2 replay=same tool=weekly`.
 
 For an import or wheel problem, check the actual installation first.
 

@@ -172,6 +172,45 @@ fn page_call() -> Reply {
     Reply::call("notion__create_page", json!({"title": "회의록"}))
 }
 
+crate::both!(changing_the_connection_during_the_start_write_prevents_dispatch);
+async fn changing_the_connection_during_the_start_write_prevents_dispatch(backend: Backend) {
+    let mut set = notion();
+    let target = stonetread_core::ToolTarget::new("rooms", "east").unwrap();
+    set.target = Some(target.clone());
+    let model = ScriptedProvider::new()
+        .then(page_call())
+        .then_text("not sent");
+    let Some(h) = Harness::agents_on(
+        backend,
+        1,
+        Parts::new(&model).agent(agent("a").toolset(set.clone()).build().unwrap()),
+    )
+    .await
+    else {
+        return;
+    };
+    let t = thread("t");
+    let q = interrupted(&h, &t, "a").await.remove(0);
+    assert_eq!(q.target.as_ref(), Some(&target));
+    let hold = h.a().store.hold_next("start_tool_calls");
+    let run = h
+        .a()
+        .engine
+        .answer(&t, vec![Answer::approve(q.id)], &person("jiyoung"))
+        .await
+        .unwrap();
+    hold.entered().await;
+    set.set_account(Some("changed"));
+    hold.release();
+    run.wait().await.unwrap();
+    assert_empty(&set.calls());
+    let row = calls_named(&h, &t, "notion__create_page").await.remove(0);
+    assert_eq!(row.status, ToolCallStatus::Failed);
+    assert_eq!(row.target, Some(target));
+    assert_eq!(row.account.as_deref(), Some("jiyoung@acme"));
+    model.assert_done();
+}
+
 /// Apply `change` before the original owner or requester answers the toolset question.
 async fn toolset_after(
     toolset: &TestToolset,
@@ -1293,12 +1332,25 @@ async fn local_target_cannot_be_changed_added_or_dropped_after_approval(backend:
         model.queue(Reply::text("다시 확인해 주세요."));
         let asks = interrupted(&h, &t, "a").await;
         let expected = first.map(|id| format!("local:v1:mail:{id}"));
-        assert_eq!(asks[0].account, expected);
+        assert_eq!(
+            asks[0]
+                .target
+                .as_ref()
+                .map(stonetread_core::ToolTarget::as_str),
+            expected.as_deref()
+        );
+        assert!(asks[0].account.is_none());
         assert_eq!(asks[0].account_owner, None);
         resolver.set(vec![after]);
         carried(&h, &t, vec![Answer::approve(&asks[0].id)], &minsu()).await;
         let call = calls_named(&h, &t, "send_mail").await.remove(0);
-        assert_eq!(call.account, expected);
+        assert_eq!(
+            call.target
+                .as_ref()
+                .map(stonetread_core::ToolTarget::as_str),
+            expected.as_deref()
+        );
+        assert!(call.account.is_none());
         assert_eq!(call.status, ToolCallStatus::Denied);
         assert_eq!((original.get(), replacement.get()), (0, 0));
         let requests = model.requests();

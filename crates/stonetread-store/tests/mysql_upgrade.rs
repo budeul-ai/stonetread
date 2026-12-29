@@ -534,12 +534,13 @@ async fn jobs_upgrade_resumes_without_losing_admitted_work() {
     let store = db.store();
     store
         .pool()
-        .execute("DROP TABLE st_jobs; DELETE FROM st_migrations WHERE version=11")
+        .execute("DROP TABLE st_jobs; DELETE FROM st_migrations WHERE version>=11")
         .await
         .unwrap();
     store.migrate().await.unwrap();
     store.pool().execute("INSERT INTO st_jobs (id,route,fingerprint,payload,depth,max_attempts,timeout_ms,state,due_at)
          VALUES ('job','handler',UNHEX(SHA2('event',256)),'event',0,3,30000,'queued',UTC_TIMESTAMP(6));
+         DELETE FROM st_migrations WHERE version>11;
          UPDATE st_migrations SET success=FALSE WHERE version=11").await.unwrap();
     store.migrate().await.unwrap();
     store.migrate().await.unwrap();
@@ -551,4 +552,84 @@ async fn jobs_upgrade_resumes_without_losing_admitted_work() {
     .await
     .unwrap();
     assert_eq!(row, (true, b"event".to_vec()));
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn tool_destinations_preserve_proven_scope_and_invalidate_ambiguous_grants() {
+    let Some(db) = previous_database("st_dest_upgrade").await else {
+        return;
+    };
+    let store = db.store();
+    store.pool().execute(r#"INSERT INTO st_tool_calls
+    (thread_id, message_seq, ordinal, tool_call_key, run_id, name, arguments, runs_on, account, status)
+    VALUES(71,4,0,'one',91,'enter','{}','server','local:v1:room:east','awaiting_approval'),
+          (71,4,1,'two',91,'doors__enter','{}','toolset','door-pass-1','succeeded');
+    INSERT INTO st_questions
+      (id,question_key,thread_id,run_id,agent_key,kind,tool_call_key,gates_call,body,status,answered_by)
+      VALUES(82,'local-qa',71,91,'agent','approval','one',1,
+             '{"message":"Local","account":"local:v1:room:east"}','answered','user:kim'),
+            (83,'owner-qa',71,91,'agent','approval','two',1,
+             '{"message":"External","account":"door-pass-1","account_owner":{"id":"user:lee"}}','answered','user:kim');
+    INSERT INTO st_grants (agent_key,grant_key,account,requested_by,thread_id,granted_by,question_id)
+    VALUES('agent','local','local:v1:room:east','user:k',71,'user:kim',82),
+          ('agent','remote','door-pass-1','user:k',71,'user:kim',83),
+          ('agent','missing','door-pass-2','user:k',71,'user:lee',NULL)"#).await.unwrap();
+    store.migrate().await.unwrap();
+    // Replay after every DDL and DML committed, before the migration receipt.
+    store
+        .pool()
+        .execute("UPDATE st_migrations SET success=FALSE WHERE version=12")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let local:(Option<String>,String,String)=sqlx::query_as("SELECT c.account,c.tool_target,q.body->>'$.target'
+        FROM st_tool_calls c JOIN st_questions q ON c.tool_call_key=q.tool_call_key WHERE c.tool_call_key='one'")
+        .fetch_one(store.pool()).await.unwrap();
+    assert_eq!(
+        local,
+        (
+            None,
+            "local:v1:room:east".into(),
+            "local:v1:room:east".into()
+        )
+    );
+    let owner: String =
+        sqlx::query_scalar("SELECT account_owner FROM st_tool_calls WHERE tool_call_key='two'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(owner, "user:lee");
+    let grants:Vec<(String,String,String,String,bool)>=sqlx::query_as(
+        "SELECT grant_key,account,account_owner,tool_target,revoked_at IS NULL FROM st_grants WHERE grant_key <> 'keep' ORDER BY grant_key")
+        .fetch_all(store.pool()).await.unwrap();
+    assert_eq!(
+        grants,
+        vec![
+            (
+                "local".into(),
+                String::new(),
+                String::new(),
+                "local:v1:room:east".into(),
+                true
+            ),
+            (
+                "missing".into(),
+                "door-pass-2".into(),
+                String::new(),
+                String::new(),
+                false
+            ),
+            (
+                "remote".into(),
+                "door-pass-1".into(),
+                "user:lee".into(),
+                String::new(),
+                true
+            ),
+        ]
+    );
 }

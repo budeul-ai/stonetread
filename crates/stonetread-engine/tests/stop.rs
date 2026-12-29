@@ -228,6 +228,8 @@ fn start_approved(id: &str) -> Act {
                     allowed_by: AllowedBy::Approval,
                     grant_id: None,
                     account: None,
+                    account_owner: None,
+                    target: None,
                     retry: false,
                 }])
                 .await?;
@@ -247,6 +249,8 @@ async fn a_stop_cancels_an_earlier_runs_call_that_its_question_names() {
         expect: vec![ToolCallStatus::Running],
         status: ToolCallStatus::Unknown,
         account: None,
+        account_owner: None,
+        target: None,
         error: None,
         result: None,
         allowed_by: None,

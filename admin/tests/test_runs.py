@@ -6,7 +6,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 from starlette.routing import Mount
-from stonetread import AgentSpec, Catalog, MemoryStore, Runtime, tool, tools
+from stonetread import AgentSpec, AgentCatalog, MemoryStore, Runtime, tool, tools
 from stonetread.testing import Call, ScriptedProvider, Text
 from stonetread_admin import Access, Admin, RunApi
 
@@ -91,7 +91,7 @@ def runtime(store, calls, script):
         store=store,
         agent_source=store.agents(),
         model_providers=[ScriptedProvider(script)],
-        catalog=Catalog(models={"local": ("scripted", "sample")}, tools=[record]),
+        catalog=AgentCatalog(models={"local": ("scripted", "sample")}, tools=[record]),
         agent_policy=lambda start, uses: start.requested_by == "user:caller",
         handle_signals=False,
     )
@@ -228,7 +228,7 @@ async def test_reply_must_name_the_waiting_input_run():
             store=store,
             agent_source=store.agents(),
             model_providers=[model],
-            catalog=Catalog(models={"local": ("scripted", "sample")}, tools=[tools.ask_user()]),
+            catalog=AgentCatalog(models={"local": ("scripted", "sample")}, tools=[tools.ask_user()]),
         ) as rt,
         client(rt, set()) as c,
     ):

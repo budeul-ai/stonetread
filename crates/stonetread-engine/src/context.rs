@@ -151,17 +151,34 @@ fn append_assistant(
         let Some(row) = input.calls.get(&call.id) else {
             return false;
         };
-        if row.runs_on != stonetread_core::RunsOn::Server {
+        if row.runs_on == stonetread_core::RunsOn::Client {
             return true;
         }
-        let target = input.snapshot.tool_targets.get(&call.name);
+        if row.runs_on == stonetread_core::RunsOn::Toolset {
+            // A carrier can write a refusal or an unresolved attempt for a tool
+            // it cannot use. Keep that explanation on this turn only. Completed
+            // service output must not cross a change of owner or destination.
+            let explained_here = matches!(
+                row.status,
+                stonetread_core::ToolCallStatus::Denied | stonetread_core::ToolCallStatus::Unknown
+            ) && row
+                .result_seq
+                .and_then(|seq| input.results.get(&seq))
+                .and_then(|result| result.run_id.as_ref())
+                == Some(input.run_id);
+            let invalid_here =
+                row.started_at.is_none() && !row.has_destination() && &row.run_id == input.run_id;
+            return explained_here || invalid_here || row.matches_destination(input.snapshot);
+        }
+        let bound = input.snapshot.tool_targets.contains_key(&call.name)
+            || input.snapshot.tool_connections.contains_key(&call.name);
         // A framework delegation never starts a local server tool. In particular,
         // its failed result can arrive outside the run and must reach the next step.
         if call.name == stonetread_core::DELEGATE_TOOL_NAME && !input.snapshot.subagents.is_empty()
         {
             return true;
         }
-        if row.started_at.is_none() && row.account.is_none() {
+        if row.started_at.is_none() && !row.has_destination() {
             // Invalid arguments or an unknown tool fail before a target is recorded.
             // Let the originating run repair them. An approval carrier can also write
             // a later failure, e.g. an agent setup error, which remains in the thread.
@@ -176,13 +193,14 @@ fn append_assistant(
             }
             // An approval carrier must be able to explain a missing unbound tool.
             if row.status == stonetread_core::ToolCallStatus::Denied
-                && target.is_none()
+                && !bound
                 && writer == Some(input.run_id)
             {
                 return true;
             }
         }
-        target == row.account.as_ref() && input.tools.iter().any(|tool| tool.name == call.name)
+        row.matches_destination(input.snapshot)
+            && input.tools.iter().any(|tool| tool.name == call.name)
     });
     let tool_calls: Vec<_> = calls
         .clone()

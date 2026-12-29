@@ -146,7 +146,7 @@ A2UI는 Agent가 화면을 JSON으로 설명하고 클라이언트가 그리는 
 use stonetread::a2ui;
 
 let widgets = a2ui::UiCatalog::from_json(include_str!("widgets-v1.json"))?;
-let catalog = Catalog::builder()
+let catalog = AgentCatalog::builder()
     .tool(a2ui::render_tool(widgets)?)
     .build()?;
 ```
@@ -160,7 +160,7 @@ tools: [render_a2ui]
 
 Python에서는 `stonetread.a2ui.render_tool(UiCatalog.from_json(text))`가 같은 일을 한다. Agent를 코드로 만드는 앱은 이 도구를 다른 도구처럼 `.tool(..)`에 넣는다.
 
-`UiCatalog`는 클라이언트가 그릴 수 있는 컴포넌트 목록이다. Agent 정의에 쓰는 [`Catalog`](agent-definitions.md#catalog)와 구분하기 위해 `ag_ui_a2ui`의 `CatalogDocument`를 이 이름으로 감싼다.
+`UiCatalog`는 클라이언트가 그릴 수 있는 컴포넌트 목록이다. Agent 정의에 쓰는 [`AgentCatalog`](agent-definitions.md#catalog)와 구분하기 위해 `ag_ui_a2ui`의 `CatalogDocument`를 이 이름으로 감싼다.
 
 ### 호출 하나의 처리 순서 {#surface-tool-flow}
 

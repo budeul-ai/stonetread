@@ -11,9 +11,12 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 | 실행하려는 예제 | 준비 |
 | --- | --- |
+| `reservation-receipt` | [방문자와 캘린더 소유자](src/bin/reservation-receipt.rs)가 다른 회의실 예약에서 응답이 끊긴다. 서비스의 예약은 한 건이고 SDK의 원 호출은 미확인 상태다. 기본은 메모리이며 `STONETREAD_HANDBOOK_MYSQL_URL`을 지정하면 전용 MySQL에 스키마를 적용하고 같은 검사를 실행한다. |
 | `packaged-skill` | [회의록 양식](src/bin/packaged-skill.rs)을 임시 폴더에 만들고 읽는다. 승인 대기 중에는 원래 호출에 읽기 분류만 있고, 사용자가 승인한 뒤에야 결과가 생긴다. |
 | `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
 | `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |
+| `room-skills` | [회의실 조회와 예약](src/bin/room-skills.rs)에서 같은 정의를 쓰는 두 사람의 모의 캘린더를 구분한다. 조회 전용 Task에는 예약 도구가 보이지 않는다. 예약은 소유자가 승인한 뒤 한 번 실행한다. |
+| `catalog-turns` | [자료실 두 곳](src/bin/catalog-turns.rs)이 담당자 정의를 공유해도 공개 이력이 섞이지 않는지 확인한다. 등록된 자원을 다시 조합하고, 새 Skill 등록이 필요한 경우에만 워커를 교체한다. [두 프로세스 시험](#catalog-turns)도 가능하다. |
 | `print-shop` | [인쇄소의 스캐너와 라벨 프린터](src/bin/print-shop.rs). 같은 스캐너를 쓰는 두 작업에는 `exclusive`를 지정한다. 라벨은 병렬로 출력하고, 지도 스캔 취소가 확인되면 사진 스캔을 시작한다. 장비와 모델은 모의 실행한다. |
 | `visit-request` | [도서관 열람 신청](src/bin/visit-request.rs). 실행 준비 시 열람실 업무인지 확인하고, 자료 도착과 방문 시간 입력 중 어느 실행에 답변이 남았는지 구분한다. 메모리 저장소와 합성 모델을 쓴다. |
 | `app-proof-desk` | [조류 도감 인쇄 전 검토](https://budeul-ai.github.io/stonetread/examples/multi-agent/#proof-desk). 조판 인계와 도판 판본별 승인, 병렬 검토, 부적합 도판의 인쇄 보류를 외부 계정 없이 확인한다. [Rust 앱](src/bin/app-proof-desk.rs) · [조판 작업](src/bin/app-proof-desk/typesetter.rs) |
@@ -29,6 +32,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `store-mysql`, `operations-takeover` | [Store](../../docs/components/store.mdx)의 전용 MySQL과 `STONETREAD_HANDBOOK_MYSQL_URL`. `operations-worker`는 변수가 없으면 메모리에서 실행한다. |
 | `gemini-approval` | `GEMINI_API_KEY`를 설정하면 실제 Gemini가 임의의 슬롯을 조회한다. 승인 대기 중 Runtime을 다시 열고, 승인 후 로컬 장부에 한 번만 기록했는지와 영수증을 검증한다. 기본값은 `gemini-3.5-flash-lite`이며 `STONETREAD_GEMINI_MODEL`로 함수 호출과 JSON 응답을 함께 지원하는 다른 Gemini 모델 ID를 지정할 수 있다. API 비용이 발생할 수 있다. [Rust](src/bin/gemini-approval.rs) · [Python](python/gemini-approval.py) |
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
+| `community-hall` | [공용 시설 예약](src/bin/community-hall.rs)에서 같은 함수로 MCP 서버 두 개를 등록하고 자식의 승인·거절·철회와 응답 유실 뒤 원본 확인을 검증한다. `cargo run --locked --offline --manifest-path examples/handbook/Cargo.toml --bin community-hall`로 실행한다. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
 | `seed-kiosk` | [씨앗 도서관](src/bin/seed-kiosk.rs)이 모델·Agent 없이 `call_once_for`로 예약을 전송한다. 소유자 불일치, 인자 변경, 응답 유실 뒤 중복 접수를 확인한다. |
 | `rain-gauge` | [강우 관측소](src/bin/rain-gauge.rs)가 중복 키가 있는 접수 응답을 받는다. 같은 관측을 다시 보내지 않고 조회 도구로 원본을 대조한다. `cargo run --locked --offline --manifest-path examples/handbook/Cargo.toml --bin rain-gauge`로 실행한다. |
@@ -39,6 +43,17 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `streaming-server`, `app-server` | [서버 가이드](../../docs/examples/server.md)에 있는 로컬 서버를 하나 실행하고 다른 터미널이나 브라우저에서 요청을 보낸다. |
 | [`trail-notice`](python/trail-notice.py) | Python으로 산책로 안내 문구를 요청한다. 연결이 끊긴 뒤 같은 Skill과 요청 ID로 대화 기록을 읽고 모델이 한 번만 호출됐는지 확인한다. 외부 계정 없이 실행한다. |
 | `reference-approval-http` | [Python API 레퍼런스](../../docs/design/python-api.html)의 승인 요청을 두 번째 터미널에서 보낸다. |
+
+## 저장한 대화와 정의 재사용하기 <a id="catalog-turns"></a>
+
+`cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin catalog-turns`는 모의 모델과 메모리 저장소만 쓴다. 서로 다른 독자의 공개 답변을 구분하고, 한 독자에게도 비공개 초안이 다음 독립 Task로 전달되지 않는지 확인한다. 같은 메시지를 재전송하면 원래 Task를 돌려준다.
+
+프로세스 재시작까지 확인하려면 비어 있는 전용 MySQL 데이터베이스를 준비하고 `DESK_MYSQL_URL`을 설정한다. `publish`가 테이블을 만들고 예제 자료를 쓴다. `reopen`은 같은 DB를 다시 열고 새 Skill을 등록한 뒤 첫 답변과 새 지침을 확인한다. 기존 앱의 DB에 실행하지 않는다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin catalog-turns -- publish
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin catalog-turns -- reopen
+```
 
 ## 동적으로 Agent 등록하기 <a id="agents"></a>
 

@@ -958,14 +958,21 @@ async fn a_remembered_approval_covers_only_the_same_local_target(backend: Backen
         .await
         .unwrap();
     assert_eq!(
-        grants[0].account.as_deref(),
+        grants[0]
+            .target
+            .as_ref()
+            .map(stonetread_core::ToolTarget::as_str),
         Some("local:v1:github:org-7/actor-a")
     );
-    assert_eq!(records[1].account, grants[0].account);
+    assert_eq!(records[1].target, grants[0].target);
+    assert!(records[1].account.is_none());
     resolver.set(vec![b]);
     let again = interrupts(&run_as(&h, &t, "a", Some(&minsu())).await);
     assert_eq!(
-        again[0].account.as_deref(),
+        again[0]
+            .target
+            .as_ref()
+            .map(stonetread_core::ToolTarget::as_str),
         Some("local:v1:github:org-7/actor-b")
     );
     assert_eq!(calls_b.get(), 0);

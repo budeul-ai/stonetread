@@ -18,7 +18,7 @@ async fn app(
     model: ScriptedProvider,
     calls: Arc<AtomicUsize>,
 ) -> (Runtime, Router) {
-    let catalog = Catalog::builder()
+    let catalog = AgentCatalog::builder()
         .model("local", "scripted", "offline")
         .tool(
             Tool::builder("record")

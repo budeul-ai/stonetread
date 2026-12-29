@@ -256,6 +256,7 @@ jobs:
           cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-index-jobs --bin app-greenhouse
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-index-jobs
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin runtime-task-approval
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin reservation-receipt
           .venv/bin/python -I ../../examples/handbook/python/runtime-task-approval.py
           cargo run --locked --manifest-path ../../examples/museum/Cargo.toml
           cargo run --locked --manifest-path ../../examples/museum/Cargo.toml --example loans
@@ -268,6 +269,8 @@ jobs:
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-gallery-guide
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin reading-room
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin seed-kiosk
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin room-skills
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin catalog-turns
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
       - name: Run the installed coding skill and README examples in both SDKs

@@ -13,13 +13,14 @@ from stonetread import (
     AgentLayer,
     AgentDir,
     StoredAgent,
-    ConnectRequest,
+    ToolsetRequest,
     Instruction,
-    Catalog,
+    AgentCatalog,
     Collaboration,
     InvalidArgumentError,
     Runtime,
     RunStart,
+    Skill,
     MemoryStore,
     Message,
     MysqlStore,
@@ -31,8 +32,8 @@ from stonetread.testing import ScriptedProvider, ScriptedToolset, Text, Call
 BASE = "key: devops\nmodel: balanced\ninstructions: original\n"
 
 
-def catalog() -> Catalog:
-    return Catalog(models={"balanced": ("scripted", "local")})
+def catalog() -> AgentCatalog:
+    return AgentCatalog(models={"balanced": ("scripted", "local")})
 
 
 def test_strict_input_and_errors() -> None:
@@ -136,6 +137,62 @@ async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links()
         ]
         assert [m.text for m in await rt.stored_messages("room")] == [
             "A", "B", "South", "North", "Combine"
+        ]
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_a_task_selects_skill_members_without_an_ordinary_toolset() -> None:
+    store = MemoryStore()
+    roles = store.agents()
+    service = ScriptedToolset(
+        "calendar", account="team", account_owner="sam",
+        tools={"free": "Find a room", "book": "Reserve one", "remove": "Cancel"},
+    )
+    lookup = Skill("lookup", "Lookup", "LOOKUP RULES", tools=["calendar__free"])
+    book = Skill("booking", "Bookings", "BOOKING RULES", tools=[*lookup.tools, "calendar__book"])
+    providers: list[str] = []
+
+    def connect(req: ToolsetRequest) -> ScriptedToolset:
+        assert req.requested_by == "sam" and req.account is None
+        providers.append(req.name)
+        return service
+
+    registry = AgentCatalog(
+        models={"balanced": ("scripted", "local")}, skills=[lookup, book],
+        toolset_providers={"calendar": connect},
+    )
+    model = ScriptedProvider([Text("basic"), Text("lookup"), Call("calendar__book", {}), Text("done")])
+    async with Runtime(
+        store=store, agent_source=roles, catalog=registry, model_providers=[model],
+        task_leads={"devops": Collaboration()}, delegated_approvals=True,
+    ) as rt:
+        spec = AgentSpec.from_yaml(BASE + "skills: [lookup, booking]")
+        await roles.create(await rt.check_agent(spec), by="editor")
+        assert not providers
+        for key, names in [("basic", []), ("lookup", ["lookup"])]:
+            task = await rt.start_task("room", "devops", "Find", request_id=key, by="sam", skills=names)
+            assert (await task.wait()).result == key
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task("room", "devops", "Find", request_id="lookup", by="sam")
+        q = Message.user("Book", id="booking")
+        task = await rt.start_task_for_message(
+            "room", "devops", q, by="sam", skills=["lookup", "booking", "lookup"],
+        )
+        qs = await task.wait_for_questions(by="sam")
+        assert qs and len(qs) == 1 and not service.calls
+        same = await rt.start_task_for_message("room", "devops", q, by="sam", skills=["lookup", "booking"])
+        assert task.id == same.id
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task_for_message("room", "devops", q, by="sam", skills=["booking"])
+        await rt.answer("room", [Answer.approve(qs[0].id)], by="sam")
+        assert (await task.wait()).result == "done"
+        assert len(service.calls) == 1
+        assert providers == ["calendar"] * 4
+        assert model.requests[2].instructions.count("LOOKUP RULES") == 1
+        assert "BOOKING RULES" in model.requests[3].instructions
+        assert [sorted(t for t in r.tool_names if t.startswith("calendar__")) for r in model.requests] == [
+            [], ["calendar__free"], ["calendar__book", "calendar__free"], ["calendar__book", "calendar__free"],
         ]
     model.assert_done()
 
@@ -257,7 +314,7 @@ async def test_render() -> None:
         [render(0, "Absent"), render(1), render(2), Text("done"), render(3), Text("done")]
     )
     store = MemoryStore()
-    registry = Catalog(
+    registry = AgentCatalog(
         tools=[a2ui.render_tool(a2ui.UiCatalog.basic().keeping(["Text"]))],
         models={"balanced": ("scripted", "local")},
     )
@@ -274,7 +331,7 @@ async def test_render() -> None:
 
 
 @pytest.mark.asyncio
-async def test_connectors_and_custom_source() -> None:
+async def test_toolset_providers_and_custom_source() -> None:
     calls: list[str] = []
     remote = ScriptedToolset(
         "github",
@@ -284,8 +341,9 @@ async def test_connectors_and_custom_source() -> None:
         policy={"open": ["search"], "default": {"closed": "no"}},
     )
 
-    async def connect(req: ConnectRequest) -> ScriptedToolset:
+    async def connect(req: ToolsetRequest) -> ScriptedToolset:
         assert req.requested_by == "me"
+        assert isinstance(req, ToolsetRequest)
         calls.append(req.name)
         return remote
 
@@ -295,7 +353,7 @@ async def test_connectors_and_custom_source() -> None:
                 AgentSpec.from_yaml(BASE + "toolsets: [{use: github, approval: true}]"), "r1"
             )
 
-    registry = Catalog(models={"balanced": ("scripted", "local")}, connectors={"github": connect})
+    registry = AgentCatalog(models={"balanced": ("scripted", "local")}, toolset_providers={"github": connect})
     model = ScriptedProvider([Call("github__search", {}), Text("found")])
     async with Runtime(
         store=MemoryStore(),
@@ -327,12 +385,12 @@ async def test_connectors_and_custom_source() -> None:
     )
     seen: list[RunStart] = []
 
-    def sync_connect(request: ConnectRequest) -> ScriptedToolset:
+    def sync_connect(request: ToolsetRequest) -> ScriptedToolset:
         seen.append(request.start)
         return remote
 
-    custom = Catalog(
-        models={"balanced": ("scripted", "local")}, connectors={"github": sync_connect}
+    custom = AgentCatalog(
+        models={"balanced": ("scripted", "local")}, toolset_providers={"github": sync_connect}
     )
     assembled = await custom.assemble(
         AgentSpec.from_yaml(BASE + "toolsets: [github]"),

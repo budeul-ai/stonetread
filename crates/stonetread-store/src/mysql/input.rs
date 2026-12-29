@@ -2,6 +2,7 @@
 //! `receive`, all in one transaction (A1 to A10, C1 to C3).
 
 use serde_json::Value;
+use sqlx::Row;
 use sqlx::types::Json;
 use stonetread_core::{
     Answer, Author, ClientToolResult, Error, EventPlan, ExecutionScope, InputOutcome, Message,
@@ -250,16 +251,23 @@ async fn move_call(
     let Some(call_id) = &question.tool_call_id else {
         return Ok(None);
     };
-    let found: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT status, account FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
+    let Some(row) = sqlx::query(
+        "SELECT status, account, account_owner, tool_target FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
     )
     .bind(tx.scope.id)
     .bind(call_id.as_str())
     .fetch_optional(&mut *tx.conn)
-    .await?;
-    let Some((status, account)) = found else {
+    .await? else {
         return Ok(None);
     };
+    let status: String = row.try_get("status")?;
+    let account: Option<String> = row.try_get("account")?;
+    crate::rules::check_remembered_destination(
+        question,
+        account.as_deref(),
+        row.try_get("account_owner")?,
+        row.try_get("tool_target")?,
+    )?;
     if status != ToolCallStatus::AwaitingApproval.as_str() {
         return Ok(account);
     }
@@ -320,6 +328,8 @@ async fn remember(
             agent: question.agent.as_str(),
             key: &grant.offer.key,
             account: account.as_deref().unwrap_or_default(),
+            account_owner: question.body.account_owner.as_ref(),
+            target: question.body.target.as_ref(),
             requested_by: &requested_by,
             thread,
             granted_by: grant.granted_by.id(),

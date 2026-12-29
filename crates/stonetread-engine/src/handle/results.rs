@@ -233,6 +233,8 @@ pub(crate) fn matches_call(source: &StoredMessage, call: &ToolCallRecord) -> boo
                     && tool.arguments == call.arguments
                     && tool.runs_on == call.runs_on
                     && tool.account == call.account
+                    && tool.account_owner == call.account_owner
+                    && tool.target == call.target
             })
 }
 
@@ -354,6 +356,8 @@ fn reference(
         (&source.id, &source.author),
         (
             &call.account,
+            call.account_owner.as_ref().map(stonetread_core::Author::id),
+            &call.target,
             call.ordinal,
             &call.arguments,
             call.allowed_by,

@@ -68,6 +68,8 @@ pub(crate) fn withdrawal(
         || q.to_pending() != *expected
         || q.body.requested_by != run.requested_by
         || q.body.account != call.account
+        || q.body.account_owner != call.account_owner
+        || q.body.target != call.target
         || q.body.tool.as_deref() != Some(&call.name)
         || q.body.arguments.as_deref() != Some(&call.arguments)
         || q.tool_call_id.as_ref() != Some(&call.tool_call_id)
@@ -431,6 +433,25 @@ pub(crate) fn judge_answer<R>(
         reason,
         remembers,
     }))
+}
+
+/// The approval shown to the user must identify the original call, including
+/// the absence of a connection, owner or fixed target.
+pub(crate) fn check_remembered_destination(
+    question: &QuestionRecord,
+    account: Option<&str>,
+    owner: Option<&str>,
+    target: Option<&str>,
+) -> Result<()> {
+    let q = &question.body;
+    if q.remember.is_some()
+        && (q.account.as_deref() != account
+            || q.account_owner.as_ref().map(Author::id) != owner
+            || q.target.as_ref().map(stonetread_core::ToolTarget::as_str) != target)
+    {
+        return Err(Error::invalid_argument("the approval destination changed"));
+    }
+    Ok(())
 }
 
 /// A3: the status an answered question moves its call to from `awaiting_approval` (an answer

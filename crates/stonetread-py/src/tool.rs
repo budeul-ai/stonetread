@@ -17,6 +17,53 @@ use crate::bridge::{self, CALLER_LOOP, HomeLoop, Hook, type_name};
 use crate::convert::{self, Record};
 use crate::errors::{self, Failure};
 
+/// Stable non-secret identifier of the selected connection and its actual owner.
+#[derive(PartialEq, Eq)]
+#[pyclass(frozen, module = "stonetread", eq, name = "ToolConnection")]
+pub(crate) struct PyToolConnection(pub(crate) stonetread::ToolConnection);
+
+#[pymethods]
+impl PyToolConnection {
+    #[new]
+    #[pyo3(signature=(id,owner=None))]
+    fn new(py: Python<'_>, id: String, owner: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let owner = convert::opt_author(owner, "owner")?;
+        stonetread::ToolConnection::new(id, owner)
+            .map(Self)
+            .map_err(|e| errors::to_py(py, &e))
+    }
+
+    #[getter]
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    #[getter]
+    fn owner<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::opt_author_to_py(py, self.0.owner())
+    }
+}
+
+/// Stable destination selected when configuring the tool, independent of its connection.
+#[derive(PartialEq, Eq)]
+#[pyclass(frozen, module = "stonetread", eq, name = "ToolTarget")]
+pub(crate) struct PyToolTarget(pub(crate) stonetread::ToolTarget);
+
+#[pymethods]
+impl PyToolTarget {
+    #[new]
+    fn new(py: Python<'_>, service: &str, target: &str) -> PyResult<Self> {
+        stonetread::ToolTarget::new(service, target)
+            .map(Self)
+            .map_err(|e| errors::to_py(py, &e))
+    }
+    /// Non-secret key used in approvals and grants.
+    #[getter]
+    fn key(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 pub(crate) fn declared_effect(py: Python<'_>, value: &str) -> PyResult<stonetread::ToolEffect> {
     stonetread::ToolEffect::parse(value)
         .ok_or_else(|| errors::invalid_argument(py, "invalid tool effect"))
@@ -461,6 +508,15 @@ impl PyToolContext {
             .map(|kwargs| kwargs.clone_ref(py))
     }
 
+    #[getter]
+    fn connection(&self) -> Option<PyToolConnection> {
+        self.cx.connection().cloned().map(PyToolConnection)
+    }
+    #[getter]
+    fn target(&self) -> Option<PyToolTarget> {
+        self.cx.target().cloned().map(PyToolTarget)
+    }
+
     /// The conversation id, or None for an independent run.
     #[getter]
     fn thread_id(&self) -> Option<&str> {
@@ -794,6 +850,30 @@ impl PyTool {
         })
     }
 
+    /// Return a new binding. The original Tool remains unchanged.
+    fn with_connection(&self, py: Python<'_>, connection: &PyToolConnection) -> Self {
+        Self {
+            tool: self.tool.clone().with_connection(connection.0.clone()),
+            function: self.function.as_ref().map(|f| f.clone_ref(py)),
+        }
+    }
+    /// Bind an immutable destination without replacing the credential.
+    fn with_target(&self, py: Python<'_>, target: &PyToolTarget) -> Self {
+        Self {
+            tool: self.tool.clone().with_target(target.0.clone()),
+            function: self.function.as_ref().map(|f| f.clone_ref(py)),
+        }
+    }
+
+    #[getter]
+    fn connection(&self) -> Option<PyToolConnection> {
+        self.tool.connection().cloned().map(PyToolConnection)
+    }
+    #[getter]
+    fn target(&self) -> Option<PyToolTarget> {
+        self.tool.target().cloned().map(PyToolTarget)
+    }
+
     /// The name the model calls it by.
     #[getter]
     fn name(&self) -> &str {
@@ -912,6 +992,8 @@ pub(crate) fn tool_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Tool> {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyToolConnection>()?;
+    m.add_class::<PyToolTarget>()?;
     m.add_class::<PyApproval>()?;
     m.add_class::<PyPermissionDecision>()?;
     m.add("GateDecision", m.py().get_type::<PyPermissionDecision>())?;

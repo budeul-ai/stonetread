@@ -3,11 +3,11 @@
 
 use std::collections::HashMap;
 use stonetread_core::{
-    Agent, AgentSnapshot, MessageQuery, Role, RunRef, Skill, SkillSnapshot, SkillToolset,
-    ToolCallQuery, ToolCallStatus, ToolsetSnapshot,
+    Agent, AgentSnapshot, MessageQuery, Role, RunRecord, RunRef, Skill, SkillSnapshot,
+    SkillToolset, ToolCallQuery, ToolCallStatus, ToolsetSnapshot,
 };
 
-use super::{ToolTable, bind_toolset, initial_activations};
+use super::{ToolTable, bind_toolset, initial_activations, setup_failed};
 use crate::run_loop::{Exit, read};
 use crate::skills;
 
@@ -91,20 +91,25 @@ impl ToolTable {
 /// Never invoke the loader for a skill awaiting its first approval.
 pub(super) async fn restore_bound_skills(
     store: &crate::body::StoreReads,
-    run: &RunRef,
+    run: &RunRecord,
     snapshot: &mut AgentSnapshot,
     agent: &Agent,
     table: &mut ToolTable,
 ) -> Result<(), Exit> {
-    restore_activations(store, run, &mut snapshot.skills).await?;
+    restore_activations(store, &run.run_ref(), &mut snapshot.skills).await?;
     table.active_from = initial_activations(&snapshot.skills);
+    let picks = task_picks(run);
+    if !picks.is_empty() && snapshot.definition_revision.as_deref() != agent.definition_revision() {
+        return Err(selection_changed());
+    }
     for prior in &mut snapshot.skills {
         let Some(source) = agent.skills().iter().find(|s| s.name() == prior.name) else {
             table.disable_skill(&prior.name);
             continue;
         };
         let now = snapshot_skill(agent, source, table.app_gate)?;
-        if (prior.guarded() || now.guarded())
+        let picked = picks.contains(&prior.name);
+        if (picked || prior.guarded() || now.guarded())
             && (!same_declaration(&now, prior)
                 || (!now.lazy && prior.fingerprint != now.fingerprint)
                 || !table.still_bound(prior))
@@ -112,7 +117,9 @@ pub(super) async fn restore_bound_skills(
             table.disable_skill(&prior.name);
             continue;
         }
-        if !now.lazy || (!prior.guarded() && prior.tools.is_empty() && prior.toolsets.is_empty()) {
+        if !now.lazy
+            || (!picked && !prior.guarded() && prior.tools.is_empty() && prior.toolsets.is_empty())
+        {
             continue;
         }
         if prior.active_from.is_none() {
@@ -124,12 +131,66 @@ pub(super) async fn restore_bound_skills(
             table.disable_skill(&prior.name);
         }
     }
+    if picks.iter().any(|name| table.blocked_skills.contains(name)) {
+        return Err(selection_changed());
+    }
+    Ok(())
+}
+
+fn task_picks(run: &RunRecord) -> &[String] {
+    if run.request.team.is_some() {
+        &run.request.skills
+    } else {
+        &[]
+    }
+}
+
+fn selection_changed() -> Exit {
+    setup_failed("the task's selected skill or its bindings changed".into())
+}
+
+/// An explicit pick belongs to the whole root task, including approval
+/// continuations and fresh turns after a steer. Compare against its first
+/// snapshot rather than authorizing a new body by name alone.
+pub(super) async fn verify_task_picks(
+    store: &crate::body::StoreReads,
+    run: &RunRecord,
+    snapshot: &AgentSnapshot,
+) -> Result<(), Exit> {
+    let picks = task_picks(run);
+    if picks.is_empty() {
+        return Ok(());
+    }
+    let root = run.scope.standalone_root().ok_or_else(selection_changed)?;
+    if root == &run.run_id {
+        return Ok(());
+    }
+    let first = RunRef::threadless(root);
+    let initial = read(|| store.run(&first))
+        .await?
+        .filter(|r| r.request.team == run.request.team && r.request.skills == run.request.skills)
+        .and_then(|r| r.agent_snapshot)
+        .ok_or_else(selection_changed)?;
+    if initial.definition_revision != snapshot.definition_revision
+        || !picks.iter().all(|name| {
+            let current = snapshot.skills.iter().find(|s| &s.name == name);
+            let original = initial.skills.iter().find(|s| &s.name == name);
+            current.zip(original).is_some_and(|(now, prior)| {
+                now.fingerprint.is_some()
+                    && now.fingerprint == prior.fingerprint
+                    && same_exposure(now, snapshot, prior, &initial)
+            })
+        })
+    {
+        return Err(selection_changed());
+    }
     Ok(())
 }
 
 fn same_toolset(now: &ToolsetSnapshot, old: &ToolsetSnapshot) -> bool {
     now.account == old.account
         && now.owner_id == old.owner_id
+        && now.target == old.target
         && now.policy_fingerprint == old.policy_fingerprint
         && now.unavailable == old.unavailable
         && now.stale == old.stale
@@ -148,6 +209,7 @@ pub(crate) fn same_exposure(
         && current.tools.iter().all(|name| {
             if let Some(tool) = snapshot.tools.iter().find(|tool| &tool.name == name) {
                 return snapshot.tool_targets.get(name) == parent.tool_targets.get(name)
+                    && snapshot.tool_connections.get(name) == parent.tool_connections.get(name)
                     && snapshot.tool_members.get(name) == parent.tool_members.get(name)
                     && parent.tools.iter().any(|previous| previous == tool);
             }

@@ -119,7 +119,20 @@ impl McpToolset {
         cx: &ToolContext,
         before_call: impl Future<Output = bool>,
     ) -> Result<Value, ToolsetCallError> {
-        Box::pin(self.dispatch_raw(call, Dispatch::Raw(cx), before_call)).await
+        if self.recheck.is_none() {
+            return Box::pin(self.dispatch_raw(call, Dispatch::Raw(cx), before_call)).await;
+        }
+        let outcome =
+            Box::pin(self.dispatch_raw(call.clone(), Dispatch::Raw(cx), before_call)).await;
+        if matches!(&outcome, Ok(_) | Err(ToolsetCallError::Unknown(_)))
+            && !self
+                .app_check(super::McpCheckPhase::BeforeResult, &call, cx)
+                .await
+        {
+            cx.forbid_unknown_retry();
+            return Err(ToolsetCallError::Unknown("MCP result withheld".into()));
+        }
+        outcome
     }
 
     pub(super) async fn dispatch_raw(
@@ -234,6 +247,12 @@ impl McpToolset {
         let refused = || ToolsetCallError::NotSent("tool call not authorized".into());
         if let Some(cx) = source.context() {
             let from_run = matches!(source, Dispatch::Run(_));
+            if !self
+                .app_check(super::McpCheckPhase::BeforeSend, &call, cx)
+                .await
+            {
+                return Err(refused());
+            }
             if from_run && !self.grant_current(cx).await {
                 return Err(ToolsetCallError::NotSent("MCP grant unavailable".into()));
             }
@@ -317,16 +336,9 @@ fn raw_result(answer: Answer) -> Result<Value, ToolsetCallError> {
             _ => Err(unknown()),
         },
         Answer::Rpc(error) if error.code == ErrorCode::METHOD_NOT_FOUND => Err(not_selected()),
-        Answer::Rpc(error)
-            if matches!(
-                error.code,
-                ErrorCode::INVALID_PARAMS | ErrorCode::HEADER_MISMATCH
-            ) =>
-        {
-            Err(ToolsetCallError::NotSent(
-                "MCP server refused the request".into(),
-            ))
-        }
+        Answer::Rpc(error) if super::rpc_refused(error.code) => Err(ToolsetCallError::NotSent(
+            "MCP server refused the request".into(),
+        )),
         Answer::Rpc(_) | Answer::TooLarge => Err(unknown()),
     }
 }

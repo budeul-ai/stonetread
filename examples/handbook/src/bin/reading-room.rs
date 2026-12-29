@@ -148,7 +148,7 @@ async fn read(revoke: Revoke) -> anyhow::Result<()> {
             &reader,
             "visit-1",
             "Show the map",
-            options,
+            options.clone(),
         )
         .await?;
     let questions = first

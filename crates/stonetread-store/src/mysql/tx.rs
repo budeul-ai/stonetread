@@ -1360,14 +1360,14 @@ impl Tx {
         writer: &RunRow,
         update: ToolCallUpdate,
     ) -> Res<bool> {
-        let current: Option<(String, Option<u64>)> = sqlx::query_as(
-            "SELECT status, result_seq FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
+        let current: Option<(String, Option<u64>,bool)> = sqlx::query_as(
+            "SELECT status, result_seq, account IS NULL AND account_owner IS NULL AND tool_target IS NULL FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
         )
         .bind(self.scope.id)
         .bind(update.tool_call_id.as_str())
         .fetch_optional(&mut *self.conn)
         .await?;
-        let Some((status, result_seq)) = current else {
+        let Some((status, result_seq, unbound)) = current else {
             return Ok(false);
         };
         if !update
@@ -1396,13 +1396,15 @@ impl Tx {
         }
         sqlx::query(
             "UPDATE st_tool_calls SET status = ?, error = COALESCE(?, error), \
-             account = COALESCE(account, ?), allowed_by = COALESCE(allowed_by, ?), \
+             account = IF(?, ?, account), account_owner = IF(?, ?, account_owner), tool_target=IF(?, ?, tool_target), allowed_by = COALESCE(allowed_by, ?), \
              result_seq = COALESCE(result_seq, ?), \
              finished_at = IF(?, ?, finished_at) WHERE scope_id = ? AND tool_call_key = ?",
         )
         .bind(update.status.as_str())
         .bind(update.error)
-        .bind(update.account)
+        .bind(unbound).bind(update.account)
+        .bind(unbound).bind(update.account_owner.as_ref().map(stonetread_core::Author::id))
+        .bind(unbound).bind(update.target.as_ref().map(stonetread_core::ToolTarget::as_str))
         .bind(update.allowed_by.map(stonetread_core::AllowedBy::as_str))
         .bind(new_result)
         .bind(

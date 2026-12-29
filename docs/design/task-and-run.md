@@ -77,6 +77,7 @@ Rust와 Python 모두 같은 요청자 ID에 속한 최초 Task의 핸들을 반
 
 | 선택 | 적용 시점과 범위 |
 | --- | --- |
+| `skill`·`skills` | 앱이 읽기를 허용한 Skill을 루트의 첫 모델 요청부터 활성화한다. 자식과 다른 Task에는 상속하지 않는다. 도구의 연결·승인 조건은 별도로 검사한다. |
 | `inherit_context` | 처음 접수할 때 이전 메시지 순번 64개 범위에서 공개된 사용자 발화와 Agent 답변을 최근 것부터 본문 합계 64 KiB까지 골라 원래 순서로 복사한다. 경계의 긴 본문은 UTF-8 문자 단위로 자른다. 이후 발화는 따라가지 않는다. |
 | `reply_to` | 이미 저장된 요청자의 질문을 **메시지 순번**으로 지정한다. 상속 범위는 해당 질문 직전까지다. 도구는 Rust의 `ctx.task_source()` 또는 Python의 `ctx.task_source`에서 엔진이 확인한 원문의 `message_id`와 `seq`를 얻는다. |
 | `publish_result` | 루트 Task가 완료되면 비어 있지 않은 최종 답 하나를 해당 대화의 assistant 메시지로 게시한다. 작업 완료, 메시지와 이벤트를 함께 커밋한다. |
@@ -89,6 +90,20 @@ Rust와 Python 모두 같은 요청자 ID에 속한 최초 Task의 핸들을 반
 새 공개 질문은 `start_task_for_message`로 제출한다. 사용자 메시지와 Task 예약이 같은 트랜잭션에서 저장된다. 메시지 ID가 요청 키이며 재전송할 때 원문, 메타데이터, 요청자, 대상과 옵션을 유지한다. 다른 호출이 먼저 메시지를 추가하면 새 순서에 맞춰 배경을 다시 읽는다. 이 API는 원문을 직접 연결하므로 `reply_to`를 따로 지정하지 않는다.
 
 기존에 저장한 질문에 답할 때는 `start_task_with` 또는 Python의 `start_task`에 `reply_to`를 지정한다. 재전송한 `append`의 반환값은 현재 대화의 마지막 순번일 수 있으므로 원래 메시지의 `seq`를 보관한다.
+
+### 사용자가 고른 Skill로 시작하기
+
+Rust의 `TaskOptions::new().skill("lookup").skill("booking")`과 Python의 `skills=["lookup", "booking"]`은 두 가지 접수 API에서 모두 사용할 수 있다. 같은 이름은 처음 나온 순서대로 한 번만 쓴다. 같은 요청 키의 재접수에서 선택이나 순서를 바꾸면 거절한다. Rust에서 같은 옵션을 여러 요청에 넘길 때는 목록을 소유하는 `TaskOptions`를 `clone()`한다.
+
+앱은 사용자가 해당 지침을 읽어도 되는지 먼저 확인한다. 일반 Run과 같이 앱이 선택한 Skill의 본문은 `read_skill` 질문 없이 제공된다. 읽기 승인이 필요하면 선택 목록에 넣지 않고 모델이 읽을 때 승인받는다. 실제 도구 호출은 여전히 원래 Gate를 통과해야 한다. 실행 시점에 Agent가 제공하지 않는 Skill을 고른 Task는 모델 호출 전에 실패한다.
+
+승인 후 재개하거나 추가 지시로 다음 실행을 시작할 때 첫 실행의 정의 판본, 고른 Skill의 본문과 도구 범위를 대조한다. 변경한 연결로 이전 작업을 실행하지 않는다. 최초 접수와 첫 실행 사이에 특정 판본을 써야 한다면 앱이 해당 판본으로 해석할 수 있는 Agent 키를 사용한다. [회의실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/room-skills.rs)는 같은 정의로 서로 다른 사용자의 계정을 선택한다.
+
+### 별개의 의뢰에서 이어지는 기록
+
+[자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/README.md#catalog-turns)는 같은 Agent를 쓰는 두 독자에게 앱이 서로 다른 Thread를 배정한다. `inherit_context`를 켜면 새 루트는 접수 당시 허용한 Thread의 공개 기록만 이어받는다. 같은 Thread의 다른 참여자가 쓴 내용도 포함될 수 있으므로 앱이 읽을 수 있는 대화를 먼저 확인한다. 이전 루트의 비공개 도구 결과, 미공개 초안과 실행 인스턴스는 새 루트로 옮기지 않는다.
+
+동시에 접수한 다른 요청은 별도 Task가 된다. 동일 대상에 동시 변경을 금지할 책임은 서비스에 있다. Task 취소는 해당 작업을 중단한다. 같은 팀 내 `close_agent`는 그 자식 인스턴스에 대한 `followup_task`를 막는다. 앱에서 담당자 사용 자체를 중지하려면 새로운 배정과 기존 요청의 재개 권한도 회수한다. 독립 루트 사이에서 영구한 비공개 실행 인스턴스를 공유하는 기능은 제공하지 않는다.
 
 ### 독립 Task를 맡길 수 있는 Agent {#task-lead-policy}
 

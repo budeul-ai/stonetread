@@ -144,8 +144,8 @@ async def test_runtime_forwards_every_native_setting() -> None:
         assert runtime._config == settings
 
     # A source and a custom resolver are mutually exclusive.
-    from stonetread import AgentLayer, Catalog, MemoryAgents
-    settings.update(agent_resolver=None, catalog=Catalog(), agent_source=MemoryAgents(),
+    from stonetread import AgentLayer, AgentCatalog, MemoryAgents
+    settings.update(agent_resolver=None, catalog=AgentCatalog(), agent_source=MemoryAgents(),
                     agent_policy=lambda start, uses: True,
                     agent_layer=lambda start, stored: AgentLayer())
     async with Runtime(**settings, handle_signals=False) as runtime:

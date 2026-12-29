@@ -24,6 +24,12 @@ fn scope(live: &Live) -> String {
         &live.snapshot.key,
         actor,
         &live.snapshot.tool_targets,
+        &live.snapshot.tool_connections,
+        live.snapshot
+            .toolsets
+            .iter()
+            .map(|set| (&set.name, &set.account, &set.owner_id, &set.target))
+            .collect::<Vec<_>>(),
         &live.snapshot.tool_members,
     );
     let data = serde_json::to_vec(&keys).expect("tool identity is a map of strings");

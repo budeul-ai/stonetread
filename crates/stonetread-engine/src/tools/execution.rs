@@ -454,6 +454,7 @@ fn running_context(
         retries: exec.retries,
         account: exec.account.clone(),
         owner: exec.owner.clone(),
+        target: exec.target.clone(),
     });
     let host: Arc<dyn ToolHost> = Arc::new(Host {
         binding: Arc::downgrade(&binding),
@@ -514,6 +515,20 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                 arguments: args,
             };
             spawn_call(live, Some(exec), async move {
+                // The start write can wait behind another transaction. Check a
+                // user-provided Toolset again before handing it any arguments.
+                if binding.account.as_deref() != toolset.account()
+                    || binding.owner.as_ref() != toolset.account_owner()
+                    || binding.target.as_ref() != toolset.target()
+                {
+                    return Ran::Content {
+                        succeeded: false,
+                        content: toolset_error(
+                            stonetread_core::ErrorCode::ToolsetAccountChanged,
+                            "the connection or destination changed before dispatch",
+                        ),
+                    };
+                }
                 let result = toolset.call(call, &cx).await;
                 drop(binding);
                 match result {

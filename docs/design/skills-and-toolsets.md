@@ -53,6 +53,8 @@
 
 ### 필요할 때 읽는다
 
+새 실행을 준비할 때 Agent에 연결한 Skill 중 하나라도 읽을 수 있는 첨부 텍스트 파일이 있으면 `read_skill_file`을 등록한다. 지연 로더는 목록을 준비할 때 실행하지 않는다. 두 읽기 도구의 이름은 첨부 유무와 무관하게 예약되며, 인계할 때는 저장한 실행의 도구 목록과 접근 조건을 다시 확인한다.
+
 | 요청 | 모델에 제공하는 결과 |
 | --- | --- |
 | `read_skill({"name": "meeting-notes"})` | 본문, 첨부 파일 경로 목록, 내용 지문 |
@@ -84,7 +86,7 @@ Rust 서비스의 메서드를 묶는 [`#[toolset]`](../components/tools.mdx#loc
 
 | Rust 메서드 | 역할 |
 | --- | --- |
-| `name`, `account`, `account_owner` | 도구 이름에 붙일 접두사, 외부 계정 이름표, 승인할 소유자 제공 |
+| `name`, `account`, `account_owner`, `target` | 도구 이름에 붙일 접두사, 인증 연결 ID와 소유자, 고정 실행 대상 |
 | `list_tools` | `RunStart`를 받아 `ToolsetListing` 반환 |
 | `gate` | `ToolsetTool`, 검증한 인자와 `ToolContext`를 받아 호출 전 실행 조건 결정. 기본값은 승인 요청 |
 | `call` | 선택된 도구와 인자, `ToolContext`로 실행하고 `ToolsetOutput` 또는 `ToolsetCallError` 반환 |

@@ -8,6 +8,38 @@ use stonetread_mcp::McpToolset;
 use support::{call, cx, run_start, server, toolset};
 
 #[tokio::test]
+async fn a_fixed_target_does_not_replace_the_account_or_owner() {
+    let target = stonetread_core::ToolTarget::new("archive", "east").unwrap();
+    let owner = stonetread_core::Author::user("lee");
+    let mut cfg = stonetread_mcp::McpToolsetConfig::new("archive", "https://archive.example/mcp");
+    cfg.target = Some(target.clone());
+    cfg.account = Some("card".to_owned());
+    cfg.account_owner = Some(owner.clone());
+    let mut data = serde_json::to_value(cfg).unwrap();
+    assert_eq!(data["target"], target.as_str());
+    let from_json = McpToolset::from_config(serde_json::from_value(data.clone()).unwrap())
+        .build()
+        .unwrap();
+    let a = McpToolset::http("archive", "https://archive.example/mcp")
+        .target(target.clone())
+        .for_account("card", owner.clone(), |_| async { Ok(None) })
+        .build()
+        .unwrap();
+    let b = McpToolset::http("archive", "https://archive.example/mcp")
+        .for_account("card", owner.clone(), |_| async { Ok(None) })
+        .target(target.clone())
+        .build()
+        .unwrap();
+    for set in [a, b, from_json] {
+        assert_eq!(set.account(), Some("card"));
+        assert_eq!(set.account_owner(), Some(&owner));
+        assert_eq!(set.target(), Some(&target));
+    }
+    data["target"] = json!("local:v1:archive:../west");
+    assert!(serde_json::from_value::<stonetread_mcp::McpToolsetConfig>(data).is_err());
+}
+
+#[tokio::test]
 async fn fixed_headers_go_with_every_request() {
     let server = server().await;
     let set = toolset(&server.url)

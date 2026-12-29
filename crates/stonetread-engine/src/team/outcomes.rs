@@ -275,6 +275,8 @@ mod tests {
             arguments: "{}".to_owned(),
             runs_on: RunsOn::Server,
             account: None,
+            account_owner: None,
+            target: None,
             status: ToolCallStatus::Denied,
             retries: 0,
             allowed_by: None,
